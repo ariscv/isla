@@ -189,8 +189,8 @@ fn instruction(sample: &Sample) -> Result<Instruction, String> {
 
 #[derive(Debug)]
 pub(super) struct PreparationError {
-    detail: String,
-    construction: Option<Box<Construction>>,
+    pub(super) detail: String,
+    pub(super) construction: Option<Box<Construction>>,
 }
 
 impl PreparationError {
@@ -565,6 +565,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         registers,
         satp,
         status,
+        virtual_address: va,
         instruction,
         expected,
         writes,
@@ -719,13 +720,19 @@ mod bridge_tests {
 }
 
 #[cfg(test)]
-mod construction_tests {
+pub(super) mod construction_tests {
     use super::*;
     use serde_json::json;
 
-    const ROOT: u64 = 0x91e3a000;
+    pub(in crate::isarch::fuzz::testcase) const ROOT: u64 = 0x91e3a000;
 
-    fn fixture(access: Access, width: u64, levels: usize, va: u64, register: u8) -> (Sample, Platform) {
+    pub(in crate::isarch::fuzz::testcase) fn fixture(
+        access: Access,
+        width: u64,
+        levels: usize,
+        va: u64,
+        register: u8,
+    ) -> (Sample, Platform) {
         let mut sample = crate::isarch::fuzz::tests::example_sample();
         let bits = |value: u64, width: usize| json!({"bits":format!("{value:0width$b}")});
         let (ctor, prefix, operands) = match access {
@@ -759,17 +766,19 @@ mod construction_tests {
         sample.result = json!({"ctor":"Retire_Success","value":{"unit":true}});
         sample.pre_memory.clear();
         sample.post_memory.clear();
-        let platform = serde_json::from_value(json!({
+        (sample, serde_json::from_value(fixture_platform()).unwrap())
+    }
+
+    pub(in crate::isarch::fuzz::testcase) fn fixture_platform() -> Value {
+        json!({
             "regions":[{"base":0x80100000u64,"size":0x1_00000000u64,"kind":"ram"}],
             "harness":{"reserved":[0x80000000u64,0x80100000u64]},
             "isa":{"svrsw60t59b":false,"standard_paging":true},
             "isla":{"scenario":{}}
-        }))
-        .unwrap();
-        (sample, platform)
+        })
     }
 
-    fn word(sample: &mut Sample, address: u64, value: u64) {
+    pub(in crate::isarch::fuzz::testcase) fn word(sample: &mut Sample, address: u64, value: u64) {
         for (offset, byte) in value.to_le_bytes().into_iter().enumerate() {
             let cell = MemoryCell { address: address + offset as u64, value: Some(byte), bytes: 1 };
             sample.pre_memory.push(cell.clone());
@@ -777,7 +786,7 @@ mod construction_tests {
         }
     }
 
-    fn fault(sample: &mut Sample, va: u64, ctor: &str) {
+    pub(in crate::isarch::fuzz::testcase) fn fault(sample: &mut Sample, va: u64, ctor: &str) {
         sample.result = json!({"ctor":"Memory_Exception","value":{"struct":{
             "tuple#%bv64_%union zExceptionType0":{"bits":format!("{va:064b}")},
             "tuple#%bv64_%union zExceptionType1":{"ctor":ctor,"value":{"unit":true}}

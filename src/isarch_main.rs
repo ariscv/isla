@@ -122,6 +122,7 @@ fn print_usage(opts: &getopts::Options, code: i32) -> ! {
                  选项：\n";
     eprintln!("fuzz 与 solve-state 共用全部探索参数，必须保留原 J1 的 IR、配置、指令和前态。");
     eprintln!("用法：isarch [探索参数] --fuzz-mode judge-only --fuzz-scenario ID --fuzz-corpus samples.jsonl --fuzz-inputs mutants.jsonl --fuzz-output /绝对路径/新目录 fuzz --clause STORE");
+    eprintln!("导出测试用例：isarch --fuzz-mode emit-testcase --fuzz-corpus corpus.jsonl --fuzz-inputs runtime.json --fuzz-output 新目录 fuzz");
     eprintln!("回放：将模式改为 replay-log，指定 --fuzz-mutations mutations.json；原始输入由同目录 judge-batches.json 定位，也可指定 --fuzz-inputs。");
     eprintln!(
         "campaign：--fuzz-budget 2000 --fuzz-control-percent 0；形态 A 固定类换取值，形态 B 选择同一路径的邻近类。"
@@ -476,12 +477,9 @@ fn isla_main() -> i32 {
     opts.optopt("", "check-samples-limit", "只检查前 N 个样本（正整数）", "<N>");
     opts.optopt("", "check-samples-report", "样本检查报告 JSON 文件；同时输出 stderr", "<path>");
     opts.optopt("", "check-samples-judge", "输出接纳路径、规范守卫向量和唯一后态 JSON Lines", "<path>");
-    opts.optopt("", "fuzz-mode", "fuzz 模式：judge-only、replay-log、campaign", "<mode>");
+    isarch::fuzz::add_testcase_cli(&mut opts);
     opts.optopt("", "fuzz-scenario", "场景配置 id，须区分不同 IR、配置、指令和前态语义", "<id>");
-    opts.optopt("", "fuzz-corpus", "需要当前模型重新认证的 corpus（samples v1）", "<samples.jsonl>");
-    opts.optopt("", "fuzz-inputs", "mutant 输入（samples v1）；回放时可由 judge-batches.json 定位", "<mutants.jsonl>");
     opts.optopt("", "fuzz-mutations", "Python 变异记录；读取父 corpus entry 并逐字节应用改动", "<mutations.json>");
-    opts.optopt("", "fuzz-output", "新建输出目录（绝对路径），输出 samples v1 / judged v1", "<directory>");
     opts.optopt("", "fuzz-seed", "随机数初值，每个 mutant 按场景与编号派生独立随机流，默认 0", "<u64>");
     opts.optopt("", "fuzz-batch-size", "批量大小，整批完成后更新调度，默认 256", "<number>");
     opts.optopt("", "fuzz-mutation-config", "字段名模式与变异权重 TOML；默认保持原取点", "<file.toml>");
@@ -532,6 +530,19 @@ fn isla_main() -> i32 {
 
     if std::env::args().any(|arg| arg == "--help" || arg == "-h") {
         print_usage(&opts, 0);
+    }
+    // 导出读取已经具体化的样本，在加载 IR 前完成。
+    if let Ok(matches) = opts.parse(std::env::args().skip(1)) {
+        if !matches.opt_present("version") {
+            match isarch::fuzz::try_emit_testcases(&matches) {
+                Ok(Some(exit_code)) => return exit_code,
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("{error}");
+                    return 1;
+                }
+            }
+        }
     }
     let mut hasher = Sha256::new();
     let (matches, arch) = opts::parse::<B129>(&mut hasher, &opts);

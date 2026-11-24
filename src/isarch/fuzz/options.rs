@@ -1,6 +1,37 @@
 //! 公共命令选项与模式约束。
 use std::path::PathBuf;
 
+pub fn add_testcase_cli(opts: &mut getopts::Options) {
+    opts.optopt("", "fuzz-mode", "fuzz 模式（含 emit-testcase）", "<mode>");
+    opts.optopt("", "fuzz-corpus", "corpus JSONL（samples v1）", "<samples.jsonl>");
+    opts.optopt("", "fuzz-inputs", "fuzz 输入文件（emit-testcase 使用 runtime JSON）", "<path>");
+    opts.optopt("", "fuzz-output", "新建 fuzz 输出目录", "<directory>");
+}
+
+pub(super) struct TestcaseExportOptions {
+    pub corpus: PathBuf,
+    pub runtime: PathBuf,
+    pub output: PathBuf,
+}
+
+impl TestcaseExportOptions {
+    pub fn parse(matches: &getopts::Matches) -> Result<Option<Self>, String> {
+        if matches.opt_str("fuzz-mode").as_deref() != Some("emit-testcase") {
+            return Ok(None);
+        }
+        if matches.free != ["fuzz"] {
+            return Err("emit-testcase 需要 fuzz 子命令，且不接受位置参数".into());
+        }
+        let required =
+            |name| matches.opt_str(name).map(PathBuf::from).ok_or_else(|| format!("emit-testcase 需要 --{name}"));
+        Ok(Some(Self {
+            corpus: required("fuzz-corpus")?,
+            runtime: required("fuzz-inputs")?,
+            output: required("fuzz-output")?,
+        }))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Mode {
     JudgeOnly,

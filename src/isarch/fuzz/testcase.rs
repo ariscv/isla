@@ -9,6 +9,9 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub(super) mod export;
+#[cfg(test)]
+mod export_tests;
 mod layout;
 mod sample;
 pub use layout::check_exit_layout;
@@ -117,6 +120,7 @@ pub struct Generated {
     pub registers: BTreeMap<String, u64>,
     pub satp: u64,
     pub status: u64,
+    pub virtual_address: u64,
     pub instruction: Instruction,
     pub expected: Expected,
     pub writes: Vec<Word>,
@@ -134,7 +138,15 @@ pub struct Built {
 }
 
 pub fn generate(sample: &Sample, platform: &Platform, mode: EntryMode) -> Result<Generated, String> {
-    let mut generated = sample::prepare(sample, platform, mode).map_err(sample::PreparationError::into_detail)?;
+    generate_with_record(sample, platform, mode).map_err(sample::PreparationError::into_detail)
+}
+
+fn generate_with_record(
+    sample: &Sample,
+    platform: &Platform,
+    mode: EntryMode,
+) -> Result<Generated, sample::PreparationError> {
+    let mut generated = sample::prepare(sample, platform, mode)?;
     let mut entry = format!(
         "    li t0, {:#x}\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, {:#x}\n    csrw mscratch, t0\n",
         generated.satp, generated.status
@@ -239,36 +251,76 @@ pub fn build_case(
 pub fn build(generated: &Generated, options: &TestcaseOptions, output: &Path) -> Result<Built, String> {
     std::fs::create_dir_all(output).map_err(|e| e.to_string())?;
     let output = std::fs::canonicalize(output).map_err(|e| e.to_string())?;
-    let assembly = output.join("program.S");
-    let linker = output.join("xiangshan.ld");
-    let elf = output.join("program.elf");
-    std::fs::write(&assembly, &generated.assembly).map_err(|e| e.to_string())?;
-    std::fs::write(&linker, &generated.linker).map_err(|e| e.to_string())?;
-    let arguments = vec![
+    let command = build_command(options, &output)?;
+    let built = build_program(generated, command, &output, &output)?;
+    super::io::write_json(&output.join("case.json"), &built);
+    Ok(built)
+}
+
+fn build_command(options: &TestcaseOptions, paths: &Path) -> Result<Vec<String>, String> {
+    let mut compiler = options.compiler.clone();
+    if compiler.is_relative() && compiler.parent() != Some(Path::new("")) {
+        compiler = std::env::current_dir().map_err(|e| e.to_string())?.join(compiler);
+    }
+    let mut command = vec![compiler.to_str().ok_or("编译器路径必须为 UTF-8")?.into()];
+    if paths.as_os_str().is_empty() {
+        // GCC 的随机临时对象文件名会进入 ELF 的 FILE 符号。
+        command.extend(["-save-temps=obj".into(), "-dumpdir".into(), "./".into()]);
+    }
+    command.extend([
         "-nostdlib".to_owned(),
         "-nostartfiles".into(),
         "-static".into(),
         "-fno-pic".into(),
         "-march=rv64gc".into(),
         "-mabi=lp64d".into(),
-        format!("-Wl,-T,{}", linker.display()),
+        format!("-Wl,-T,{}", paths.join("xiangshan.ld").display()),
         "-Wl,-e,_start".into(),
         "-o".into(),
-        elf.display().to_string(),
-        assembly.display().to_string(),
-    ];
-    let compiled =
-        Command::new(&options.compiler).args(&arguments).output().map_err(|e| format!("启动编译器失败：{e}"))?;
+        paths.join("program.elf").display().to_string(),
+        paths.join("program.S").display().to_string(),
+    ]);
+    Ok(command)
+}
+
+fn build_program(
+    generated: &Generated,
+    command: Vec<String>,
+    output: &Path,
+    argument_paths: &Path,
+) -> Result<Built, String> {
+    std::fs::write(output.join("program.S"), &generated.assembly).map_err(|e| e.to_string())?;
+    std::fs::write(output.join("xiangshan.ld"), &generated.linker).map_err(|e| e.to_string())?;
+    let compiler = &command[0];
+    let relative_paths = argument_paths.as_os_str().is_empty();
+    let tool = |program: &str| {
+        let mut command = Command::new(program);
+        if relative_paths {
+            command.current_dir(output).env("LC_ALL", "C");
+        }
+        command
+    };
+    let compiled = tool(compiler).args(&command[1..]).output();
+    if relative_paths {
+        for name in ["program.s", "program.o"] {
+            match std::fs::remove_file(output.join(name)) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(format!("清理编译中间文件 {name} 失败：{e}")),
+            }
+        }
+    }
+    let compiled = compiled.map_err(|e| format!("启动编译器失败：{e}"))?;
     let log = format!("{}{}", String::from_utf8_lossy(&compiled.stdout), String::from_utf8_lossy(&compiled.stderr));
     std::fs::write(output.join("build.log"), &log).map_err(|e| e.to_string())?;
     if !compiled.status.success() {
         return Err(format!("编译失败：{}\n{log}", compiled.status));
     }
     // 与旧 build_case 同样按 GCC 前缀寻找 binutils；不把命令或路径写死。
-    let compiler = options.compiler.to_str().ok_or("编译器路径必须为 UTF-8")?;
     let prefix = compiler.strip_suffix("gcc").ok_or("编译器名必须以 gcc 结尾，以定位配套 nm/objdump")?;
     let mut symbols = BTreeMap::new();
-    let nm = Command::new(format!("{prefix}nm")).arg("-n").arg(&elf).output().map_err(|e| e.to_string())?;
+    let elf_argument = argument_paths.join("program.elf");
+    let nm = tool(&format!("{prefix}nm")).arg("-n").arg(&elf_argument).output().map_err(|e| e.to_string())?;
     if !nm.status.success() {
         return Err(format!("nm 失败：{}", String::from_utf8_lossy(&nm.stderr)));
     }
@@ -283,9 +335,9 @@ pub fn build(generated: &Generated, options: &TestcaseOptions, output: &Path) ->
             }
         }
     }
-    let disassembly = Command::new(format!("{prefix}objdump"))
+    let disassembly = tool(&format!("{prefix}objdump"))
         .args(["-d", "-M", "no-aliases"])
-        .arg(&elf)
+        .arg(&elf_argument)
         .output()
         .map_err(|e| e.to_string())?;
     if !disassembly.status.success() {
@@ -297,9 +349,5 @@ pub fn build(generated: &Generated, options: &TestcaseOptions, output: &Path) ->
     if symbols.get("trap_handler").ok_or("缺少 trap_handler")? % 4 != 0 {
         return Err("handler 未按 4 字节对齐".into());
     }
-    let mut command = vec![compiler.to_owned()];
-    command.extend(arguments);
-    let built = Built { elf, symbols, build_command: command };
-    super::io::write_json(&output.join("case.json"), &built);
-    Ok(built)
+    Ok(Built { elf: output.join("program.elf"), symbols, build_command: command })
 }

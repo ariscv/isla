@@ -20,7 +20,7 @@ pub mod testcase;
 mod traits;
 mod value_features;
 pub use mutator_config::MutationConfig;
-pub use options::TestcaseOptions;
+pub use options::{add_testcase_cli, TestcaseOptions};
 
 use isla_lib::executor::samples::{Sample, SampleChecker};
 pub use options::{Mode, Options};
@@ -28,6 +28,10 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use sha2::{Digest, Sha256};
 pub use traits::*;
+
+pub fn try_emit_testcases(matches: &getopts::Matches) -> Result<Option<i32>, String> {
+    options::TestcaseExportOptions::parse(matches)?.map(|options| testcase::export::emit(&options)).transpose()
+}
 
 pub fn random_stream(seed: u64, scenario: &str, sample_id: u64) -> ChaCha8Rng {
     let mut digest = Sha256::new();
