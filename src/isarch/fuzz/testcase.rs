@@ -2,10 +2,12 @@
 
 use super::TestcaseOptions;
 use isla_lib::executor::samples::Sample;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -13,9 +15,31 @@ pub(super) mod export;
 #[cfg(test)]
 mod export_tests;
 mod layout;
+pub(super) mod run;
+#[cfg(test)]
+mod run_tests;
 mod sample;
 pub use layout::check_exit_layout;
 pub use sample::{Harness, PagingIsa, Platform, Region};
+
+pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+    fs::File::open(path)
+        .map_err(|e| format!("读取 {} 失败：{e}", path.display()))
+        .and_then(|file| serde_json::from_reader(file).map_err(|e| format!("解析 {} 失败：{e}", path.display())))
+}
+
+fn artifact_digest(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+    Ok(format!("{:x}", Sha256::digest(&bytes)))
+}
+
+fn artifact_integrity(directory: &Path, platform: &Path) -> Result<BTreeMap<&'static str, String>, String> {
+    ["sample.json", "program.elf", "symbols.txt", "objdump.txt"]
+        .into_iter()
+        .map(|name| artifact_digest(&directory.join(name)).map(|digest| (name, digest)))
+        .chain(std::iter::once(artifact_digest(platform).map(|digest| ("platform", digest))))
+        .collect()
+}
 
 pub(super) const FAILURE_REASONS: [&str; 7] =
     ["unexpected_trap", "missing_trap", "rd", "mepc", "cause", "tval", "memory"];
@@ -318,7 +342,6 @@ fn build_program(
     }
     // 与旧 build_case 同样按 GCC 前缀寻找 binutils；不把命令或路径写死。
     let prefix = compiler.strip_suffix("gcc").ok_or("编译器名必须以 gcc 结尾，以定位配套 nm/objdump")?;
-    let mut symbols = BTreeMap::new();
     let elf_argument = argument_paths.join("program.elf");
     let nm = tool(&format!("{prefix}nm")).arg("-n").arg(&elf_argument).output().map_err(|e| e.to_string())?;
     if !nm.status.success() {
@@ -326,15 +349,7 @@ fn build_program(
     }
     let nm = String::from_utf8(nm.stdout).map_err(|e| e.to_string())?;
     std::fs::write(output.join("symbols.txt"), &nm).map_err(|e| e.to_string())?;
-    for line in nm.lines() {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() == 3 {
-            let address = u64::from_str_radix(fields[0], 16).map_err(|e| e.to_string())?;
-            if symbols.insert(fields[2].to_owned(), address).is_some() {
-                return Err("出口静态检查：重复符号".into());
-            }
-        }
-    }
+    let symbols = parse_symbols(&nm)?;
     let disassembly = tool(&format!("{prefix}objdump"))
         .args(["-d", "-M", "no-aliases"])
         .arg(&elf_argument)
@@ -345,9 +360,28 @@ fn build_program(
     }
     let disassembly = String::from_utf8(disassembly.stdout).map_err(|e| e.to_string())?;
     std::fs::write(output.join("objdump.txt"), &disassembly).map_err(|e| e.to_string())?;
-    check_exit_layout(&disassembly, &symbols)?;
+    check_program_layout(&disassembly, &symbols)?;
+    Ok(Built { elf: output.join("program.elf"), symbols, build_command: command })
+}
+
+fn parse_symbols(nm: &str) -> Result<BTreeMap<String, u64>, String> {
+    let mut symbols = BTreeMap::new();
+    for line in nm.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() == 3 {
+            let address = u64::from_str_radix(fields[0], 16).map_err(|e| e.to_string())?;
+            if symbols.insert(fields[2].to_owned(), address).is_some() {
+                return Err("出口静态检查：重复符号".into());
+            }
+        }
+    }
+    Ok(symbols)
+}
+
+fn check_program_layout(disassembly: &str, symbols: &BTreeMap<String, u64>) -> Result<(), String> {
+    check_exit_layout(disassembly, symbols)?;
     if symbols.get("trap_handler").ok_or("缺少 trap_handler")? % 4 != 0 {
         return Err("handler 未按 4 字节对齐".into());
     }
-    Ok(Built { elf: output.join("program.elf"), symbols, build_command: command })
+    Ok(())
 }

@@ -6,6 +6,37 @@ pub fn add_testcase_cli(opts: &mut getopts::Options) {
     opts.optopt("", "fuzz-corpus", "corpus JSONL（samples v1）", "<samples.jsonl>");
     opts.optopt("", "fuzz-inputs", "fuzz 输入文件（emit-testcase 使用 runtime JSON）", "<path>");
     opts.optopt("", "fuzz-output", "新建 fuzz 输出目录", "<directory>");
+    opts.optopt("", "fuzz-testcase-dir", "run-testcase 读取的测试用例导出目录", "<directory>");
+    opts.optflag("", "fuzz-testcase-baseline", "run-testcase 额外使用 runtime 中的 unpatched emu");
+}
+
+pub(super) struct TestcaseRunOptions {
+    pub cases: PathBuf,
+    pub runtime: PathBuf,
+    pub output: PathBuf,
+    pub baseline: bool,
+}
+
+impl TestcaseRunOptions {
+    pub fn parse(matches: &getopts::Matches) -> Result<Option<Self>, String> {
+        if matches.opt_str("fuzz-mode").as_deref() != Some("run-testcase") {
+            if matches.opt_present("fuzz-testcase-dir") || matches.opt_present("fuzz-testcase-baseline") {
+                return Err("--fuzz-testcase-dir 和 --fuzz-testcase-baseline 仅用于 run-testcase".into());
+            }
+            return Ok(None);
+        }
+        if matches.free != ["fuzz"] || matches.opt_present("fuzz-corpus") {
+            return Err("run-testcase 需要 fuzz 子命令，输入来自 --fuzz-testcase-dir".into());
+        }
+        let required =
+            |name| matches.opt_str(name).map(PathBuf::from).ok_or_else(|| format!("run-testcase 需要 --{name}"));
+        Ok(Some(Self {
+            cases: required("fuzz-testcase-dir")?,
+            runtime: required("fuzz-inputs")?,
+            output: required("fuzz-output")?,
+            baseline: matches.opt_present("fuzz-testcase-baseline"),
+        }))
+    }
 }
 
 pub(super) struct TestcaseExportOptions {

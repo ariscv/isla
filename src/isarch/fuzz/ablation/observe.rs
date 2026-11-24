@@ -245,7 +245,7 @@ pub(super) fn observe_run(
 }
 
 /// 基础设施失败没有三方证据。参考侧引导所得的分歧也可以是完整观察。
-pub(super) fn complete_probe(result: &Value) -> bool {
+pub(in crate::isarch::fuzz) fn complete_probe(result: &Value) -> bool {
     let observation = &result["observation"];
     let side = result["isla_consistent_side"].as_str();
     super::complete_observation(result)

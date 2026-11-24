@@ -40,7 +40,45 @@ fn warmup(built: &Built, writes: usize) -> usize {
     prefix + writes.saturating_sub(1) * 5 + 6 - if writes == 0 { 5 } else { 0 }
 }
 
-pub(super) fn probe(
+pub(in crate::isarch::fuzz) fn probe_command(
+    runtime: &Runtime,
+    generated: &Generated,
+    built: &Built,
+    baseline: bool,
+) -> (Command, usize) {
+    let emulator =
+        if baseline { runtime.unpatched.as_ref().expect("对照运行需要 unpatched") } else { &runtime.emu };
+    let warmup = warmup(built, generated.writes.len());
+    let arguments = vec![
+        "--library-path".to_owned(),
+        runtime.library_path.display().to_string(),
+        emulator.display().to_string(),
+        "-i".into(),
+        built.elf.display().to_string(),
+        "--diff".into(),
+        if runtime.direct_difftest {
+            runtime.nemu.display().to_string()
+        } else {
+            runtime.observer.display().to_string()
+        },
+        "-C".into(),
+        "100000".into(),
+        "-W".into(),
+        warmup.to_string(),
+        "--force-dump-result".into(),
+    ];
+    let mut command = Command::new(&runtime.loader);
+    command
+        .args(arguments)
+        .env("LD_LIBRARY_PATH", &runtime.library_path)
+        .env("XIANGSHAN_DIFF_SO", &runtime.nemu)
+        .env("PAYLOAD_PC", format!("{:#x}", built.symbols["payload_ins"]))
+        .env("EXIT_LOW", format!("{:#x}", built.symbols["good_trap_ins"]))
+        .env("EXIT_HIGH", format!("{:#x}", built.symbols["fail_memory_trap"]));
+    (command, warmup)
+}
+
+pub(in crate::isarch::fuzz) fn probe(
     runtime: &Runtime,
     sample: &Sample,
     platform: &Platform,
@@ -54,22 +92,13 @@ pub(super) fn probe(
     let directory = fs::canonicalize(directory).unwrap();
     let stdout = fs::File::create(directory.join("stdout.log")).unwrap();
     let stderr = fs::File::create(directory.join("stderr.log")).unwrap();
-    let emulator = if baseline { &runtime.unpatched } else { &runtime.emu };
-    let warmup = warmup(built, generated.writes.len());
-    let arguments = vec![
-        "--library-path".to_owned(),
-        runtime.library_path.display().to_string(),
-        emulator.display().to_string(),
-        "-i".into(),
-        built.elf.display().to_string(),
-        "--diff".into(),
-        runtime.observer.display().to_string(),
-        "-C".into(),
-        "100000".into(),
-        "-W".into(),
-        warmup.to_string(),
-        "--force-dump-result".into(),
-    ];
+    let (mut command, warmup) = probe_command(runtime, generated, built, baseline);
+    let command_record = json!({
+        "program":command.get_program(),
+        "args":command.get_args().collect::<Vec<_>>(),
+        "env":command.get_envs().map(|(name,value)| (name.to_str().unwrap(),value.unwrap())).collect::<BTreeMap<_,_>>(),
+        "cwd":directory,"warmup":warmup
+    });
     let trace_path = directory.join("native-nemu-trace.jsonl");
     match fs::remove_file(&trace_path) {
         Ok(()) => {}
@@ -77,45 +106,44 @@ pub(super) fn probe(
         Err(error) => panic!("清理上次观察追踪失败：{error}"),
     }
     let started = Instant::now();
-    let mut child = Command::new(&runtime.loader)
-        .args(&arguments)
-        .current_dir(&directory)
-        .env("LD_LIBRARY_PATH", &runtime.library_path)
-        .env("XIANGSHAN_DIFF_SO", &runtime.nemu)
-        .env("PAYLOAD_PC", format!("{:#x}", built.symbols["payload_ins"]))
-        .env("EXIT_LOW", format!("{:#x}", built.symbols["good_trap_ins"]))
-        .env("EXIT_HIGH", format!("{:#x}", built.symbols["fail_memory_trap"]))
-        .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr)
-        .process_group(0)
-        .spawn()
-        .expect("启动emu失败");
+    let child =
+        command.current_dir(&directory).stdin(Stdio::null()).stdout(stdout).stderr(stderr).process_group(0).spawn();
     let mut timed_out = false;
-    let code = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status.code().map(i64::from).or_else(|| status.signal().map(|s| -i64::from(s)));
+    let mut spawn_error = None;
+    let code = match child {
+        Err(error) => {
+            spawn_error = Some(error.to_string());
+            None
         }
-        if STOP.load(Ordering::SeqCst) || started.elapsed() > Duration::from_secs(runtime.timeout_seconds) {
-            timed_out = true;
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGTERM);
+        Ok(mut child) => loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status.code().map(i64::from).or_else(|| status.signal().map(|s| -i64::from(s)));
             }
-            std::thread::sleep(Duration::from_millis(100));
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            if STOP.load(Ordering::SeqCst) || started.elapsed() > Duration::from_secs(runtime.timeout_seconds) {
+                timed_out = true;
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGTERM);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                child.wait().expect("回收emu失败");
+                break None;
             }
-            child.wait().expect("回收emu失败");
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10));
+        },
     };
     let out = fs::read_to_string(directory.join("stdout.log")).unwrap();
     let err = fs::read_to_string(directory.join("stderr.log")).unwrap();
     let log = format!("{out}\n{err}");
     let mut result = classify::classify_log(&log, code, &built.symbols);
+    let log_bucket = result["bucket"].clone();
+    let good_exit = result["good_trap"] == true
+        && result["hit_count"] == 1
+        && (runtime.direct_difftest || result["trap_symbol"] == "good_trap_ins");
     let trace = if !timed_out && log.contains("ECFG3_NATIVE child_status=0") && trace_path.exists() {
-        fs::read_to_string(trace_path)
+        fs::read_to_string(&trace_path)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).expect("NEMU追踪损坏"))
@@ -134,6 +162,14 @@ pub(super) fn probe(
             &log,
             &directory.display().to_string(),
         );
+    } else if runtime.direct_difftest && good_exit {
+        result["infrastructure"] = json!(false);
+        result["agree"] = json!(true);
+        result["bucket"] = json!("direct-difftest-agree");
+        result["direct_difftest"] = json!(true);
+    } else if runtime.direct_difftest && !timed_out && code.is_some() {
+        result["infrastructure"] = json!(false);
+        result["direct_difftest"] = json!(true);
     } else {
         result["infrastructure"] = json!(true);
         result["agree"] = json!(false);
@@ -150,7 +186,16 @@ pub(super) fn probe(
         .filter_map(|name| counters.get(name).map(|value| (name.clone(), *value)))
         .collect::<BTreeMap<_, _>>();
     result["elapsed_seconds"] = json!(started.elapsed().as_secs_f64());
-    result["command"] = json!({"program":runtime.loader,"args":arguments,"warmup":warmup});
+    result["command"] = command_record;
+    result["exit_code"] = json!(code);
+    result["timed_out"] = json!(timed_out);
+    result["spawn_error"] = json!(spawn_error);
+    result["good_exit"] = json!(good_exit);
+    result["log_bucket"] = log_bucket;
+    result["logs"] = json!({
+        "stdout":directory.join("stdout.log"),"stderr":directory.join("stderr.log"),
+        "native_trace":trace_path.is_file().then_some(trace_path),
+    });
     io::write_json(&directory.join("result.json"), &result);
     if !kept.is_empty() {
         io::write_json(&directory.join("perf-selected.json"), &kept);

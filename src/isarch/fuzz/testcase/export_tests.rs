@@ -104,6 +104,9 @@ fn export_cli_golden_and_byte_stability() {
     if compiler_available {
         assert_eq!(metadata["entry"]["address"], 0x80000000u64);
         assert!(metadata["build"]["compiler_version"].is_string());
+        assert_eq!(metadata["sample"], "sample.json");
+        let saved: Sample = serde_json::from_reader(fs::File::open(case.join("sample.json")).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(saved).unwrap(), serde_json::to_value(load(42)).unwrap());
         assert_eq!(
             summary["cases"][0]["files"],
             json!([
@@ -112,6 +115,7 @@ fn export_cli_golden_and_byte_stability() {
                 "objdump.txt",
                 "program.S",
                 "program.elf",
+                "sample.json",
                 "symbols.txt",
                 "xiangshan.ld"
             ])

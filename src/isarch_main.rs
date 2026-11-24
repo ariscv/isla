@@ -123,6 +123,7 @@ fn print_usage(opts: &getopts::Options, code: i32) -> ! {
     eprintln!("fuzz 与 solve-state 共用全部探索参数，必须保留原 J1 的 IR、配置、指令和前态。");
     eprintln!("用法：isarch [探索参数] --fuzz-mode judge-only --fuzz-scenario ID --fuzz-corpus samples.jsonl --fuzz-inputs mutants.jsonl --fuzz-output /绝对路径/新目录 fuzz --clause STORE");
     eprintln!("导出测试用例：isarch --fuzz-mode emit-testcase --fuzz-corpus corpus.jsonl --fuzz-inputs runtime.json --fuzz-output 新目录 fuzz");
+    eprintln!("运行测试用例：isarch -T 32 --fuzz-mode run-testcase --fuzz-testcase-dir 已导出目录 --fuzz-inputs runtime.json --fuzz-output 新目录 fuzz");
     eprintln!("回放：将模式改为 replay-log，指定 --fuzz-mutations mutations.json；原始输入由同目录 judge-batches.json 定位，也可指定 --fuzz-inputs。");
     eprintln!(
         "campaign：--fuzz-budget 2000 --fuzz-control-percent 0；形态 A 固定类换取值，形态 B 选择同一路径的邻近类。"
@@ -531,10 +532,13 @@ fn isla_main() -> i32 {
     if std::env::args().any(|arg| arg == "--help" || arg == "-h") {
         print_usage(&opts, 0);
     }
-    // 导出读取已经具体化的样本，在加载 IR 前完成。
+    // 导出和运行使用已经具体化的样本，在加载 IR 前完成。
     if let Ok(matches) = opts.parse(std::env::args().skip(1)) {
         if !matches.opt_present("version") {
-            match isarch::fuzz::try_emit_testcases(&matches) {
+            match isarch::fuzz::try_run_testcases(&matches).and_then(|result| match result {
+                Some(_) => Ok(result),
+                None => isarch::fuzz::try_emit_testcases(&matches),
+            }) {
                 Ok(Some(exit_code)) => return exit_code,
                 Ok(None) => {}
                 Err(error) => {

@@ -2,10 +2,10 @@
 mod baseline;
 mod classify;
 mod eligibility;
-mod emu;
+pub(super) mod emu;
 pub(super) mod input_domain;
 mod lineage;
-mod observe;
+pub(super) mod observe;
 mod perf;
 pub(super) mod reproducibility;
 
@@ -29,8 +29,8 @@ use std::{
     time::Instant,
 };
 
-static STOP: AtomicBool = AtomicBool::new(false);
-fn disable_core_dumps() {
+pub(super) static STOP: AtomicBool = AtomicBool::new(false);
+pub(super) fn disable_core_dumps() {
     let limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) }, 0);
 }
@@ -39,7 +39,7 @@ extern "C" fn stop(signal: i32) {
     STOP.store(true, Ordering::SeqCst);
 }
 
-fn install_stop_handlers() {
+pub(super) fn install_stop_handlers() {
     unsafe {
         libc::signal(libc::SIGTERM, stop as *const () as usize);
         libc::signal(libc::SIGINT, stop as *const () as usize);
@@ -245,7 +245,7 @@ pub(super) struct Runtime {
     pub loader: PathBuf,
     pub library_path: PathBuf,
     pub emu: PathBuf,
-    pub unpatched: PathBuf,
+    pub unpatched: Option<PathBuf>,
     pub nemu: PathBuf,
     pub observer: PathBuf,
     pub compiler: PathBuf,
@@ -257,6 +257,10 @@ pub(super) struct Runtime {
     pub arms: Vec<String>,
     pub workers: usize,
     pub timeout_seconds: u64,
+    /// 直接把匹配的 NEMU SO 传给 emu；仅记录 emu 的 GOODTRAP/DiffTest 结论，
+    /// 不启动本地三方观察子进程。
+    #[serde(default)]
+    pub direct_difftest: bool,
     #[serde(default)]
     pub first_request_only: bool,
     #[serde(default)]
@@ -278,25 +282,40 @@ fn default_arms() -> Vec<String> {
 }
 impl Runtime {
     fn read(path: &Path) -> Self {
-        let mut runtime: Self = serde_json::from_reader(fs::File::open(path).unwrap()).unwrap();
+        let runtime = Self::try_read(path).expect("读取消融运行配置失败");
+        assert!(runtime.unpatched.is_some(), "消融运行配置需要 unpatched");
+        runtime
+    }
+
+    pub(super) fn try_read(path: &Path) -> Result<Self, String> {
+        let path = fs::canonicalize(path).map_err(|e| format!("定位运行配置 {} 失败：{e}", path.display()))?;
+        let mut runtime: Self = testcase::read_json(&path)?;
         let base = path.parent().unwrap();
+        let normalize = |p: &mut PathBuf| -> Result<(), String> {
+            *p = fs::canonicalize(base.join(&*p)).map_err(|e| format!("定位运行配置路径 {} 失败：{e}", p.display()))?;
+            Ok(())
+        };
         for p in [
             &mut runtime.loader,
             &mut runtime.library_path,
             &mut runtime.emu,
-            &mut runtime.unpatched,
             &mut runtime.nemu,
             &mut runtime.observer,
             &mut runtime.platform,
             &mut runtime.signals,
         ] {
-            *p = fs::canonicalize(if p.is_absolute() { p.clone() } else { base.join(&*p) }).unwrap();
+            normalize(p)?;
+        }
+        if let Some(unpatched) = &mut runtime.unpatched {
+            normalize(unpatched)?;
         }
         // 保留编译器别名的文件名，L1据其前缀寻找配套nm／objdump。
         if !runtime.compiler.is_absolute() {
             runtime.compiler = base.join(&runtime.compiler);
         }
-        assert!(runtime.compiler.is_file(), "编译器不存在");
+        if !runtime.compiler.is_file() {
+            return Err(format!("编译器不存在：{}", runtime.compiler.display()));
+        }
         assert!(!(runtime.filter_only && runtime.first_request_only), "过滤与首请求诊断不能同时开启");
         if let Some(directory) = runtime.reuse_initial.as_mut() {
             if !directory.is_absolute() {
@@ -321,7 +340,7 @@ impl Runtime {
         );
         assert!(!runtime.seeds.is_empty() && runtime.workers > 0 && runtime.budget > 0);
         assert!(!runtime.first_request_only || runtime.budget == 1, "首请求诊断预算必须为1");
-        runtime
+        Ok(runtime)
     }
 }
 

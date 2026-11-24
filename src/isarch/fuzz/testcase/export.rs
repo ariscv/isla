@@ -1,11 +1,11 @@
 //! 将已具体化的 corpus entry 导出为可独立编译的 MPRV 测试用例。
 use super::{
-    build_command, build_program, generate_with_record, Access, EntryMode, Generated, Platform, StopReason,
-    TestcaseOptions, FAILURE_REASONS,
+    artifact_integrity, build_command, build_program, generate_with_record, read_json, Access, EntryMode, Generated,
+    Platform, StopReason, TestcaseOptions, FAILURE_REASONS,
 };
 use crate::isarch::fuzz::{ablation::input_domain::InputDomain, io, options::TestcaseExportOptions};
 use isla_lib::executor::samples::{Sample, Terminal};
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -21,12 +21,6 @@ struct Runtime {
     platform: PathBuf,
     compiler: Option<PathBuf>,
     input_domain: Option<InputDomain>,
-}
-
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
-    fs::File::open(path)
-        .map_err(|e| format!("读取 {} 失败：{e}", path.display()))
-        .and_then(|file| serde_json::from_reader(file).map_err(|e| format!("解析 {} 失败：{e}", path.display())))
 }
 
 fn construct(sample: &Sample, platform: &Platform, domain: &InputDomain) -> Result<Generated, Value> {
@@ -189,22 +183,25 @@ pub(in crate::isarch::fuzz) fn emit(options: &TestcaseExportOptions) -> Result<i
                     .as_ref()
                     .filter(|data| data.expected_bytes_match == Some(true))
                     .map(|data| data.leaf_pa);
-                io::write_json(
-                    &directory.join("metadata.json"),
-                    &json!({
-                        "schema_version":1,"case":case_name,"line":line,"source":source,
-                        "sample_id":sample.sample_id,"sample_schema_version":sample.schema_version,
-                        "path_signature":sample.path_signature,"class_id":sample.class_id,
-                        "entry_mode":"mprv","satp":generated.satp,"harness_mstatus":generated.status,
-                        "sample_mstatus":sample.pre_registers["mstatus"]["struct"]["bits"]["bits"],
-                        "entry":symbol("_start"),"payload":symbol("payload_ins"),
-                        "exit":{"good":symbol("good_trap_ins"),"failures":failures},
-                        "instruction":generated.instruction,"expected":generated.expected,
-                        "expected_virtual_address":generated.virtual_address,"expected_physical_address":physical_address,
-                        "writes":generated.writes,"pte_addresses":generated.pte_addresses,"construction":generated.construction,
-                        "build":{"command":command,"cwd":".","compiler_version":version,"elf":elf,"error":error}
-                    }),
-                );
+                let mut metadata = json!({
+                    "schema_version":1,"case":case_name,"line":line,"source":source,
+                    "sample_id":sample.sample_id,"sample_schema_version":sample.schema_version,
+                    "path_signature":sample.path_signature,"class_id":sample.class_id,
+                    "entry_mode":"mprv","satp":generated.satp,"harness_mstatus":generated.status,
+                    "sample_mstatus":sample.pre_registers["mstatus"]["struct"]["bits"]["bits"],
+                    "entry":symbol("_start"),"payload":symbol("payload_ins"),
+                    "exit":{"good":symbol("good_trap_ins"),"failures":failures},
+                    "instruction":generated.instruction,"expected":generated.expected,
+                    "expected_virtual_address":generated.virtual_address,"expected_physical_address":physical_address,
+                    "writes":generated.writes,"pte_addresses":generated.pte_addresses,"construction":generated.construction,
+                    "build":{"command":command,"cwd":".","compiler_version":version,"elf":elf,"error":error}
+                });
+                if error.is_none() {
+                    io::write_json(&directory.join("sample.json"), &sample);
+                    metadata["sample"] = json!("sample.json");
+                    metadata["integrity"] = json!(artifact_integrity(&directory, &platform_path)?);
+                }
+                io::write_json(&directory.join("metadata.json"), &metadata);
                 if error.is_none() {
                     "compiled"
                 } else {

@@ -33,6 +33,15 @@ pub fn try_emit_testcases(matches: &getopts::Matches) -> Result<Option<i32>, Str
     options::TestcaseExportOptions::parse(matches)?.map(|options| testcase::export::emit(&options)).transpose()
 }
 
+pub fn try_run_testcases(matches: &getopts::Matches) -> Result<Option<i32>, String> {
+    let Some(options) = options::TestcaseRunOptions::parse(matches)? else {
+        return Ok(None);
+    };
+    ablation::disable_core_dumps();
+    ablation::install_stop_handlers();
+    testcase::run::execute(&options).map(Some)
+}
+
 pub fn random_stream(seed: u64, scenario: &str, sample_id: u64) -> ChaCha8Rng {
     let mut digest = Sha256::new();
     digest.input(b"isarch-fuzz-v1\0");
