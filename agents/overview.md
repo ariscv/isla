@@ -1,5 +1,7 @@
 # 议题入口
 
+- 2026-11-19 [SMT 等价改写缺省开启](bv_rewrite_default_20261119/status.md)。候选通过定向测试和本机 PMP=2 有限签收。
+
 - 2026-11-08 [fuzz 序列 S1](path_merge_call_support/fuzz-seq-s1.md)：移除旧机器码与 x1 特例；纯 clause 加路径合并实测导出 LOAD 976、STORE 1421 条样本，rs1/rd/rs2 均见证全部 32 个编号。Sv39 180 秒预算未收敛；Bare 存在排除内存区域错误；make 验收仍遇到译码 Poison。
 
 - 2026-11-08 [fuzz 第 8 步](path_merge_call_support/fuzz-step8.md)：PPN 软偏好默认关闭，A/B 优先清零叶 PTE[53:46]、类要求时显式保留并计数；四场景×两初值×开关各 500 例，已知 emu 时间占比 27.28%→0.05%，开启组 1 条 R-XS-001、0 新分歧；覆盖下降照实列出。A/B 命中与唯一性 100%，42 的八组确定性通过；Rust 1150、Python 142+11，无所属残留。
@@ -37,3 +39,8 @@
 - 可复用代码事实见 [findings.md](findings.md)，其他既有议题继续按各自目录维护。
 
 - 2026-11-09 [执行帧 CoW 与回调隔离](cow-local-frame/status.md)：基于849900a6完成候选；frame6、trace执行器498/5忽略、数组内存34及axiomatic检查通过。
+
+- 2026-11-18 [配置统一迁移](config_layout_20261118/status.md)：solver/path_merge与局部/诊断分组候选及限定回归完成；树外配置迁移补丁待应用，未提交。
+
+
+- 2026-11-18 无 SMT 与内存修复配置整合：perf/nosmt-memory-20261118 合入 isarch@ae8db4b3，四个无SMT字段归 execution_limits.solver；限定回归、默认48945字节对照与30秒零check探针完成。只提交任务分支，不push；完整DAG、新版本PMP=2未验。父仓库 iter/result.md 同名章节记录证据。

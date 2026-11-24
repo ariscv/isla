@@ -1,8 +1,16 @@
 //! isarch 缓存适配：来源、文件发布、Target 数据和常驻路径。
 #[cfg(test)]
+#[path = "path_cache_memory_write_tests.rs"]
+mod memory_write_tests;
+#[cfg(test)]
+#[path = "path_cache/publish_tests.rs"]
+mod publish_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
+    use dto::TraceWriter;
     use isla_lib::{bitvector::b64::B64, ir::Symtab};
+    use std::time::{SystemTime, UNIX_EPOCH};
     #[test]
     fn 阶段日志立即落盘并保留顺序() {
         let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -24,6 +32,29 @@ mod tests {
         assert!(rows.iter().all(|row| row["since_start"].as_f64().unwrap() >= 0.0));
         fs::remove_dir_all(directory).unwrap();
     }
+    #[test]
+    fn solver_timeout_invalid_cache_is_rejected_before_loading_data() {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("output/path-cache/solver-invalid-test-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let shared = SharedState::<B64>::empty(Symtab::new());
+        for raw in [
+            json!({"schema_version":CACHE_SCHEMA_VERSION, "valid":false, "invalid_reasons":["solver_timeout_dropped_paths"]}),
+            json!({"schema_version":3, "errors":{"valid":false}}),
+        ] {
+            fs::write(directory.join("manifest.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
+            let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                load::<B64>(&directory, Encoding::Json, false, &shared, "generic", &Stages::new(None, Instant::now()))
+            }));
+            let Err(error) = error else {
+                panic!("已作废的缓存被接纳");
+            };
+            let message = error.downcast_ref::<String>().expect("期望明确的作废错误");
+            assert!(message.contains("路径缓存结果作废") && message.contains("--check-samples"));
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     #[should_panic(expected = "manifest")]
     fn 残缺目录必须拒绝() {
@@ -57,11 +88,102 @@ mod tests {
     }
 
     #[test]
+    fn arm_error_leaf_cache_preserves_type_and_excludes_normal_count() {
+        arm_error_cache_roundtrip(true);
+    }
+
+    #[test]
+    fn checked_arm_error_leaf_cache_publishes_and_loads_without_uncertified_flag() {
+        arm_error_cache_roundtrip(false);
+    }
+
+    #[test]
+    fn path_cache_save_validation_does_not_rebuild_all_events() {
+        let source = include_str!("../../isla-lib/src/executor/path_cache/validate.rs");
+        assert!(!source.contains("TraceReader"), "结构校验不能重建完整执行事件树");
+        let source = include_str!("path_cache/publish.rs");
+        assert!(!source.contains("TraceWriter"), "发布不能收集完整段 DTO");
+        assert!(!source.contains("Vec<CachedPath"), "发布不能收集完整路径 DTO");
+    }
+
+    fn arm_error_cache_roundtrip(uncertified: bool) {
+        use super::super::target::RV64;
+        use isla_lib::{
+            executor::samples::{SamplePath, Terminal},
+            ir::Val,
+            smt::{self, checkpoint},
+        };
+        smt::configure_tastic(smt::Tactic::Qfaufbv);
+        let shared = SharedState::<B64>::empty(Symtab::new());
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let path = SamplePath {
+            terminal: Terminal::ExecutionError { message: "失败臂".into(), location: "fixture.sail:42".into() },
+            pre: Default::default(),
+            post: Default::default(),
+            result: Val::Unit,
+            memory: vec![],
+            memory_guards: Default::default(),
+        };
+        let paths = vec![ResidentPath {
+            signature: 42,
+            checkpoint: checkpoint(&mut solver),
+            path,
+            records: Vec::new().into(),
+            pure_definitions: vec![],
+        }];
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "output/arm-error-cache-{}-{}",
+            uncertified,
+            std::process::id()
+        ));
+        assert!(!directory.exists());
+        let options = Options {
+            write: Some(directory.clone()),
+            format: vec![Encoding::Json, Encoding::Bin],
+            ..Default::default()
+        };
+        let summary = super::super::solve_summary::SolveSummary { uncertified, ..Default::default() }.json();
+        save(
+            &options,
+            "generic",
+            &paths,
+            &[Facts { guard_unique: false, post_unique: false, simple_pre: false }.into()],
+            &shared,
+            &RV64::default(),
+            &summary,
+            &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
+            &mut Timing::default(),
+            &Stages::new(None, Instant::now()),
+        );
+        let manifest: Value = serde_json::from_reader(File::open(directory.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["normal_paths"], 0);
+        assert_eq!(manifest["execution_error_paths"], 1);
+        assert_eq!(manifest["certification"] == "uncertified", uncertified);
+        let restored = load_for_judge::<B64>(
+            &directory,
+            Encoding::Bin,
+            uncertified,
+            &shared,
+            "generic",
+            &Stages::new(None, Instant::now()),
+        );
+        assert_eq!(restored.manifest.errors.uncertified, uncertified);
+        assert_eq!(restored.manifest.execution_error_paths, 1);
+        let json_paths: Envelope<dto::CachedPath<B64>> =
+            serde_json::from_reader(File::open(directory.join("paths.json")).unwrap()).unwrap();
+        let bin_paths: Envelope<dto::CachedPath<B64>> =
+            bincode::deserialize_from(File::open(directory.join("paths.bin")).unwrap()).unwrap();
+        assert_eq!(json_paths.entries, bin_paths.entries);
+        assert!(matches!(json_paths.entries[0].path.terminal, Terminal::ExecutionError { .. }));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn sail_exception_terminal_dual_encoding_and_old_schema_rejection() {
         use super::super::target::RV64;
         use isla_lib::{
             executor::samples::SamplePath,
-            ir::Val,
             smt::{self, checkpoint},
         };
         smt::configure_tastic(smt::Tactic::Qfaufbv);
@@ -82,7 +204,7 @@ mod tests {
             signature: 42,
             checkpoint: checkpoint(&mut solver),
             path,
-            records: vec![],
+            records: Vec::new().into(),
             pure_definitions: vec![],
         }];
         let directory =
@@ -110,7 +232,7 @@ mod tests {
         for encoding in [Encoding::Json, Encoding::Bin] {
             let loaded =
                 load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
-            assert_eq!(loaded.manifest.schema_version, 3);
+            assert_eq!(loaded.manifest.schema_version, CACHE_SCHEMA_VERSION);
             assert_eq!(loaded.manifest.normal_paths, 0);
             assert_eq!(loaded.manifest.model_exception_paths, 1);
             let restored = &loaded.paths[0].path;
@@ -131,9 +253,43 @@ mod tests {
                 json!({"SailException":{"throw_location":"fixture.sail:42"}})
             );
         }
+        let candidate_dir = directory.with_extension("uncertified");
+        let candidate_options = Options { write: Some(candidate_dir.clone()), ..options.clone() };
+        let mut candidate_summary = summary.clone();
+        candidate_summary["uncertified"] = json!(true);
+        candidate_summary["status"] = json!("partial");
+        save(
+            &candidate_options,
+            "generic",
+            &paths,
+            &[Facts { guard_unique: false, post_unique: false, simple_pre: false }.into()],
+            &shared,
+            &RV64::default(),
+            &candidate_summary,
+            &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
+            &mut Timing::default(),
+            &Stages::new(None, Instant::now()),
+        );
+        let candidate: Value =
+            serde_json::from_reader(File::open(candidate_dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(candidate["certification"], "uncertified");
+        assert_eq!(candidate["completeness"], "partial");
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load::<B64>(
+                &candidate_dir,
+                Encoding::Bin,
+                false,
+                &shared,
+                "generic",
+                &Stages::new(None, Instant::now())
+            )))
+            .is_err(),
+            "未认证缓存不能直接送入样例认证"
+        );
+        fs::remove_dir_all(candidate_dir).unwrap();
         let mut manifest: Value =
             serde_json::from_reader(File::open(directory.join("manifest.json")).unwrap()).unwrap();
-        for version in [1, 2] {
+        for version in [1, 2, 3] {
             manifest["schema_version"] = json!(version);
             fs::write(directory.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
             assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load::<B64>(
@@ -146,7 +302,135 @@ mod tests {
             )))
             .is_err());
         }
+        let mut writer = TraceWriter::default();
+        writer.capture(&paths[0].checkpoint);
+        let legacy_segments =
+            Envelope { batch_id: manifest["batch_id"].as_str().unwrap().into(), entries: writer.segments };
+        serde_json::to_writer(File::create(directory.join("segments.json")).unwrap(), &legacy_segments).unwrap();
+        bincode::serialize_into(File::create(directory.join("segments.bin")).unwrap(), &legacy_segments).unwrap();
+        for version in [4, 5] {
+            manifest["schema_version"] = json!(version);
+            fs::write(directory.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            let legacy =
+                load::<B64>(&directory, Encoding::Bin, true, &shared, "generic", &Stages::new(None, Instant::now()));
+            assert_eq!(legacy.manifest.schema_version, version);
+        }
+        manifest["schema_version"] = json!(3);
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        // 旧 JSON 的窄编号可直接读入；旧二进制的字段宽度不兼容。
+        let loaded =
+            load::<B64>(&directory, Encoding::Json, false, &shared, "generic", &Stages::new(None, Instant::now()));
+        assert_eq!(loaded.manifest.schema_version, 3);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn old_cache_filters_exception_values_and_keeps_facts_aligned() {
+        use super::super::{solve_summary::SolveSummary, target::RV64};
+        use isla_lib::{
+            executor::samples::{SamplePath, Terminal},
+            ir::Val,
+            smt::checkpoint,
+        };
+        let mut symtab = Symtab::new();
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let internal = symtab.intern("zError_internal_error");
+        let other = symtab.intern("zError_not_implemented");
+        let shared = SharedState::<B64>::empty(symtab);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::new(&context);
+        let paths: Vec<_> = (0..4)
+            .map(|index| ResidentPath {
+                signature: index,
+                checkpoint: checkpoint(&mut solver),
+                path: SamplePath {
+                    terminal: if index == 0 {
+                        Terminal::Normal
+                    } else {
+                        Terminal::SailException { throw_location: "throw.sail:1".into() }
+                    },
+                    pre: Default::default(),
+                    post: Default::default(),
+                    memory: vec![],
+                    memory_guards: Default::default(),
+                    result: Val::Ctor(
+                        if index == 3 { other } else { internal },
+                        Box::new(Val::String("site.sail:42: message".into())),
+                    ),
+                },
+                records: Vec::new().into(),
+                pure_definitions: vec![],
+            })
+            .collect();
+        let root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("output/filter-old-cache-{}", std::process::id()));
+        let directory = root.join("old");
+        let facts: Vec<Facts> = (0..4)
+            .map(|index| Facts { guard_unique: index == 0, post_unique: index == 3, simple_pre: false })
+            .collect();
+        let stages = Stages::new(None, Instant::now());
+        let source = json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}});
+        save(
+            &Options {
+                write: Some(directory.clone()),
+                format: vec![Encoding::Json, Encoding::Bin],
+                ..Default::default()
+            },
+            "generic",
+            &paths,
+            &facts.iter().cloned().map(Into::into).collect::<Vec<FastFacts>>(),
+            &shared,
+            &RV64::default(),
+            &SolveSummary { model_exception_paths: 3, ..Default::default() }.json(),
+            &source,
+            &mut Timing::default(),
+            &stages,
+        );
+        // 旧 schema=3 元数据没有过滤字段；路径格式和来源记录完全不改。
+        let mut manifest: Value =
+            serde_json::from_reader(File::open(directory.join("manifest.json")).unwrap()).unwrap();
+        manifest["errors"].as_object_mut().unwrap().remove("filtered-model-exception-paths");
+        manifest["errors"].as_object_mut().unwrap().remove("filtered-model-exception-sites");
+        fs::write(directory.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        for encoding in [Encoding::Json, Encoding::Bin] {
+            let mut loaded = load::<B64>(&directory, encoding, true, &shared, "generic", &stages);
+            let summary = loaded.filter_model_exceptions(&[], &shared);
+            assert_eq!(summary.model_exception_paths, 3);
+            assert_eq!(summary.filtered_model_exception_paths, 0);
+            assert_eq!(loaded.paths.len(), 4);
+            assert_eq!(loaded.facts, facts);
+            let mut loaded = load::<B64>(&directory, encoding, true, &shared, "generic", &stages);
+            let summary = loaded.filter_model_exceptions(&["Error_internal_error".into()], &shared);
+            assert_eq!(summary.model_exception_paths, 1);
+            assert_eq!(summary.filtered_model_exception_paths, 2);
+            assert_eq!(summary.filtered_model_exception_sites.values().copied().collect::<Vec<_>>(), vec![2]);
+            assert!(summary.filtered_model_exception_sites.keys().next().unwrap().contains("site.sail:42: message"));
+            assert_eq!(loaded.path_signatures, vec![0, 3]);
+            assert_eq!(loaded.paths.iter().map(|path| path.signature).collect::<Vec<_>>(), vec![0, 3]);
+            assert_eq!(loaded.facts, vec![facts[0].clone(), facts[3].clone()]);
+            assert_eq!(loaded.manifest.path_signatures, vec![0, 1, 2, 3], "保留原始缓存来源记录");
+            let new_directory = root.join(format!("filtered-{encoding:?}"));
+            save(
+                &Options {
+                    write: Some(new_directory.clone()),
+                    format: vec![Encoding::Json, Encoding::Bin],
+                    ..Default::default()
+                },
+                "generic",
+                &loaded.paths,
+                &loaded.facts.iter().cloned().map(Into::into).collect::<Vec<FastFacts>>(),
+                &shared,
+                &RV64::default(),
+                &summary.json(),
+                &source,
+                &mut Timing::default(),
+                &stages,
+            );
+            let mut roundtrip = load::<B64>(&new_directory, encoding, true, &shared, "generic", &stages);
+            let restored = roundtrip.filter_model_exceptions(&["Error_internal_error".into()], &shared);
+            assert_eq!(restored.json(), summary.json(), "重新读取不重复累计已过滤路径");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -171,6 +455,12 @@ mod tests {
         )
         .unwrap();
         target.model_bindings.push(("pma_regions.generic.size".into(), symbol));
+        solver.add_event(smt::Event::Fork(
+            u64::from(u32::MAX) + 1,
+            symbol,
+            0,
+            isla_lib::source_loc::SourceLoc::unknown(),
+        ));
         let paths = vec![ResidentPath {
             pure_definitions: vec![],
             signature: 42,
@@ -183,7 +473,7 @@ mod tests {
                 memory: vec![],
                 memory_guards: Default::default(),
             },
-            records: vec![],
+            records: Vec::new().into(),
         }];
         let facts = vec![Facts { guard_unique: true, post_unique: false, simple_pre: true }.into()];
         let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
@@ -240,7 +530,7 @@ mod tests {
         changed["schema_version"] = json!(1);
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&changed).unwrap()).unwrap();
         reject();
-        changed["schema_version"] = json!(3);
+        changed["schema_version"] = json!(CACHE_SCHEMA_VERSION);
         changed["paths"][0]["entries"] = json!(2);
         fs::write(directory.join("manifest.json"), serde_json::to_vec(&changed).unwrap()).unwrap();
         reject();
@@ -261,7 +551,10 @@ use super::{resident::ResidentPath, target::Target};
 use isla_lib::{
     bitvector::BV,
     executor::{
-        path_cache::{self as dto, CachedPath, Facts, NameEnvironment, Segment, TraceReader, TraceWriter},
+        path_cache::{
+            self as dto, CachedPath, Facts, LinkedSegment, NameEnvironment, PathValidator, Segment, TracePlan,
+            TraceReader,
+        },
         samples::fast::FastFacts,
     },
     ir::{Name, SharedState},
@@ -271,9 +564,9 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File},
-    io::{BufWriter, Write},
+    io::Write,
     path::{Path, PathBuf},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 
 /// 每个完成阶段立即追加一行，不依赖 campaign 的最终收尾。
@@ -304,6 +597,9 @@ impl Stages {
         eprintln!("[PATH_CACHE_STAGE] {text}");
     }
 }
+
+// schema 7 以段号引用共享前缀。schema 3–6 保存展开后的事件。
+const CACHE_SCHEMA_VERSION: u32 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoding {
@@ -404,12 +700,21 @@ pub struct SourceRecord {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct ExplorationSummary {
+    #[serde(default)]
+    pub uncertified: bool,
     pub sampled_paths: u64,
     pub errors: u64,
+    #[serde(default)]
+    // 已写出的诊断保留原标签，读回时无需猜测历史查询的具体原因。
+    pub failure_reasons: std::collections::BTreeMap<String, u64>,
     pub execution_timeouts: u64,
     pub smt_timeouts: u64,
     pub unfinished_paths: u64,
     pub model_exception_paths: u64,
+    #[serde(default)]
+    pub filtered_model_exception_paths: u64,
+    #[serde(default)]
+    pub filtered_model_exception_sites: std::collections::BTreeMap<String, u64>,
     pub assertion_filtered_paths: u64,
     pub omitted_cases: u64,
     pub model_query_timeouts: u64,
@@ -433,6 +738,8 @@ pub struct Manifest<B> {
     pub path_signatures: Vec<u64>,
     pub normal_paths: u64,
     pub model_exception_paths: u64,
+    #[serde(default)]
+    pub execution_error_paths: u64,
     pub pre_state: Vec<(Name, dto::value::Val<B>)>,
     pub pma_sizes: Vec<(String, u32)>,
     pub names: NameEnvironment,
@@ -462,10 +769,39 @@ pub struct Timing {
     pub unshared_segments: u64,
 }
 pub struct Loaded<B: BV> {
+    /// 当前策略下保留的路径清单；manifest 继续保留缓存原始来源记录。
+    pub path_signatures: Vec<u64>,
     pub paths: Vec<ResidentPath<B>>,
     pub facts: Vec<Facts>,
     pub manifest: Manifest<B>,
     pub timing: Timing,
+}
+impl<B: BV> Loaded<B> {
+    pub(super) fn filter_model_exceptions(
+        &mut self,
+        names: &[String],
+        shared: &SharedState<B>,
+    ) -> super::solve_summary::SolveSummary {
+        let mut summary = restored_summary(&self.manifest.errors);
+        assert_eq!(self.paths.len(), self.facts.len(), "缓存路径与分析结果数量不同");
+        let mut facts = std::mem::take(&mut self.facts).into_iter();
+        self.paths.retain(|path| {
+            let fact = facts.next().expect("缓存路径缺少分析结果");
+            if matches!(path.path.terminal, isla_lib::executor::samples::Terminal::SailException { .. }) {
+                if let Some(site) = isla_lib::executor::model_exception::filtered_site(names, &path.path.result, shared)
+                {
+                    summary.model_exception_paths =
+                        summary.model_exception_paths.checked_sub(1).expect("缓存异常终态计数不足");
+                    summary.record_filtered_model_exception(site);
+                    return false;
+                }
+            }
+            self.facts.push(fact);
+            true
+        });
+        self.path_signatures = self.paths.iter().map(|path| path.signature).collect();
+        summary
+    }
 }
 
 fn check_envelope<T>(envelope: &Envelope<T>, file: &DataFile, batch: &str) {
@@ -497,57 +833,21 @@ fn read_data<T: DeserializeOwned>(dir: &Path, files: &[DataFile], encoding: Enco
     check_envelope(&envelope, entry, batch);
     envelope.entries
 }
+fn read_segments<B: BV>(dir: &Path, manifest: &Manifest<B>, encoding: Encoding) -> Vec<LinkedSegment<B>> {
+    if manifest.schema_version < CACHE_SCHEMA_VERSION {
+        let segments: Vec<Segment<B>> = read_data(dir, &manifest.segments, encoding, &manifest.batch_id);
+        segments.into_iter().map(Into::into).collect()
+    } else {
+        read_data(dir, &manifest.segments, encoding, &manifest.batch_id)
+    }
+}
+
 fn extension(encoding: Encoding) -> &'static str {
     match encoding {
         Encoding::Json => "json",
         Encoding::Bin => "bin",
     }
 }
-fn write_data<T: Serialize>(
-    dir: &Path,
-    name: &str,
-    entries: Vec<T>,
-    formats: &[Encoding],
-    batch: &str,
-    timing: &mut Timing,
-    stages: &Stages,
-) -> Vec<DataFile> {
-    let count = entries.len() as u64;
-    let envelope = Envelope { batch_id: batch.into(), entries };
-    formats
-        .iter()
-        .map(|encoding| {
-            let started = Instant::now();
-            let file = format!("{name}.{}", extension(*encoding));
-            let mut output = BufWriter::new(File::create(dir.join(&file)).expect("创建缓存数据失败"));
-            match encoding {
-                Encoding::Json => serde_json::to_writer_pretty(&mut output, &envelope).expect("写入缓存 JSON 失败"),
-                Encoding::Bin => bincode::serialize_into(&mut output, &envelope).expect("写入缓存 bincode 失败"),
-            }
-            output.flush().expect("刷新缓存数据失败");
-            output.get_ref().sync_all().expect("同步缓存数据失败");
-            let seconds = started.elapsed().as_secs_f64();
-            let bytes = output.get_ref().metadata().expect("读取缓存文件大小失败").len();
-            match encoding {
-                Encoding::Json => {
-                    timing.json_write_seconds += seconds;
-                    timing.json_bytes += bytes;
-                }
-                Encoding::Bin => {
-                    timing.bin_write_seconds += seconds;
-                    timing.bin_bytes += bytes;
-                }
-            }
-            stages.record(
-                &format!("cache_write_{}", extension(*encoding)),
-                seconds,
-                json!({"file":file,"bytes":bytes,"entries":count}),
-            );
-            DataFile { file, encoding: *encoding, entries: count, batch_id: batch.into() }
-        })
-        .collect()
-}
-
 pub fn current_source() -> Value {
     use sha2::{Digest, Sha256};
     let mut source = super::solve_summary::input_manifest();
@@ -567,12 +867,54 @@ pub fn load<B: BV>(
     clause: &str,
     stages: &Stages,
 ) -> Loaded<B> {
+    load_inner(dir, encoding, crosscheck, shared, clause, stages, false)
+}
+
+/// 候选缓存只能送入真正重新求解的 judge；导样本和 fuzz 继续使用 load。
+pub fn load_for_judge<B: BV>(
+    dir: &Path,
+    encoding: Encoding,
+    crosscheck: bool,
+    shared: &SharedState<B>,
+    clause: &str,
+    stages: &Stages,
+) -> Loaded<B> {
+    load_inner(dir, encoding, crosscheck, shared, clause, stages, true)
+}
+
+fn load_inner<B: BV>(
+    dir: &Path,
+    encoding: Encoding,
+    crosscheck: bool,
+    shared: &SharedState<B>,
+    clause: &str,
+    stages: &Stages,
+    allow_uncertified: bool,
+) -> Loaded<B> {
     let started = Instant::now();
     let raw: Value =
         serde_json::from_reader(File::open(dir.join("manifest.json")).expect("缓存 manifest 缺失，目录尚未发布"))
             .expect("缓存 manifest 损坏");
-    assert_eq!(raw["schema_version"], json!(3), "缓存 schema 不兼容");
+    assert!(
+        raw["schema_version"] == json!(CACHE_SCHEMA_VERSION)
+            || raw["schema_version"] == json!(6)
+            || raw["schema_version"] == json!(5)
+            || raw["schema_version"] == json!(4)
+            || (raw["schema_version"] == json!(3) && encoding == Encoding::Json && !crosscheck),
+        "缓存 schema 不兼容。schema 3 请显式读取 JSON 且关闭双格式核对，或重新生成缓存"
+    );
+    assert!(
+        raw["valid"] != json!(false) && raw["errors"]["valid"] != json!(false),
+        "路径缓存结果作废，拒绝用于 judge、--check-samples 或 fuzz：{}",
+        raw["invalid_reasons"]
+    );
+    if !allow_uncertified {
+        assert_ne!(raw["certification"], json!("uncertified"), "未认证候选缓存必须先离线检查，不能直接用于样例或fuzz");
+    }
     let manifest: Manifest<B> = serde_json::from_value(raw).expect("缓存 manifest 字段损坏");
+    if !allow_uncertified {
+        assert!(!manifest.errors.uncertified, "未认证候选摘要不能作为已检查缓存读入");
+    }
     assert_eq!(manifest.bit_width, B::MAX_WIDTH, "缓存位宽不兼容");
     assert_eq!(manifest.current_ir_review, "未做当前 IR 复核", "缓存 IR 复核标注无效");
     assert!(matches!(manifest.completeness.as_str(), "complete" | "partial"), "缓存完整性标注无效");
@@ -592,14 +934,19 @@ pub fn load<B: BV>(
     let manifest_seconds = started.elapsed().as_secs_f64();
     stages.record("cache_manifest", manifest_seconds, json!({}));
     let parsing = Instant::now();
-    let segments: Vec<Segment<B>> = read_data(dir, &manifest.segments, encoding, &manifest.batch_id);
+    let segments = read_segments(dir, &manifest, encoding);
     let paths: Vec<CachedPath<B>> = read_data(dir, &manifest.paths, encoding, &manifest.batch_id);
     let exception_count = paths
         .iter()
         .filter(|path| matches!(path.path.terminal, isla_lib::executor::samples::Terminal::SailException { .. }))
         .count() as u64;
     assert_eq!(manifest.model_exception_paths, exception_count, "缓存异常终态计数不一致");
-    assert_eq!(manifest.normal_paths, paths.len() as u64 - exception_count, "缓存正常终态计数不一致");
+    let error_count = paths
+        .iter()
+        .filter(|path| matches!(path.path.terminal, isla_lib::executor::samples::Terminal::ExecutionError { .. }))
+        .count() as u64;
+    assert_eq!(manifest.execution_error_paths, error_count, "缓存执行错误叶子计数不一致");
+    assert_eq!(manifest.normal_paths, paths.len() as u64 - exception_count - error_count, "缓存正常终态计数不一致");
     assert_eq!(manifest.errors.model_exception_paths, exception_count, "缓存摘要异常终态计数不一致");
     let parse_seconds = parsing.elapsed().as_secs_f64();
     stages.record(
@@ -613,7 +960,7 @@ pub fn load<B: BV>(
             Encoding::Json => Encoding::Bin,
             Encoding::Bin => Encoding::Json,
         };
-        let other_segments = read_data(dir, &manifest.segments, other, &manifest.batch_id);
+        let other_segments = read_segments(dir, &manifest, other);
         let other_paths = read_data(dir, &manifest.paths, other, &manifest.batch_id);
         stages.record(
             &format!("cache_read_{}", extension(other)),
@@ -647,11 +994,19 @@ pub fn load<B: BV>(
         "缓存 manifest 路径清单不同"
     );
     let started = Instant::now();
-    dto::validate_paths(&segments, &paths, &manifest.names, &manifest.pre_state, &manifest.pma_sizes);
+    {
+        let mut validator = PathValidator::new(&manifest.names, &manifest.pre_state, &manifest.pma_sizes);
+        for segment in &segments {
+            validator.segment(segment);
+        }
+        for path in &paths {
+            validator.path(path);
+        }
+    }
     timing.validate_seconds = started.elapsed().as_secs_f64();
     stages.record("cache_validate", timing.validate_seconds, json!({"paths":paths.len(),"segments":segments.len()}));
     let started = Instant::now();
-    let reader = TraceReader::new(&segments);
+    let reader = TraceReader::from_linked(&segments);
     let mut facts = Vec::new();
     let restored_paths: Vec<ResidentPath<B>> = paths
         .iter()
@@ -662,30 +1017,27 @@ pub fn load<B: BV>(
                 pure_definitions: p.pure_definitions.clone(),
                 checkpoint: reader.restore(&p.checkpoint),
                 path: p.path.clone().into(),
-                records: p.records.iter().cloned().map(Into::into).collect(),
+                records: p.records.iter().cloned().map(Into::into).collect::<Vec<_>>().into(),
             }
         })
         .collect();
-    let mut roundtrip = TraceWriter::default();
+    let mut roundtrip = TracePlan::default();
     for ((expected, restored), fact) in paths.iter().zip(&restored_paths).zip(&facts) {
-        let actual = CachedPath {
-            signature: restored.signature,
-            pure_definitions: restored.pure_definitions.clone(),
-            checkpoint: roundtrip.capture(&restored.checkpoint),
-            path: restored.path.clone().into(),
-            records: restored.records.iter().cloned().map(Into::into).collect(),
-            facts: fact.clone(),
-        };
+        let actual = capture_path(restored, roundtrip.capture(&restored.checkpoint), fact.clone());
         assert_eq!(*expected, actual, "缓存重建后的路径 DTO 不同");
     }
-    assert_eq!(segments, roundtrip.segments, "缓存重建后的分段 DTO 不同");
+    let rebuilt = roundtrip.segments();
+    assert_eq!(segments.len(), rebuilt.len(), "缓存重建后的段数不同");
+    for (expected, actual) in segments.iter().zip(rebuilt) {
+        assert_eq!(*expected, actual, "缓存重建后的分段 DTO 不同");
+    }
     timing.rebuild_seconds = started.elapsed().as_secs_f64();
     stages.record(
         "dto_rebuild",
         timing.rebuild_seconds,
         json!({"dto_equal":true,"paths":paths.len(),"segments":segments.len()}),
     );
-    Loaded { paths: restored_paths, facts, manifest, timing }
+    Loaded { path_signatures: manifest.path_signatures.clone(), paths: restored_paths, facts, manifest, timing }
 }
 
 pub fn restore_target<B: BV>(manifest: &Manifest<B>, target: &mut dyn Target<B>) {
@@ -703,105 +1055,18 @@ pub fn restore_target<B: BV>(manifest: &Manifest<B>, target: &mut dyn Target<B>)
     target.restore_model_bindings(&bindings).expect("缓存模型绑定与当前 target 配置不匹配");
 }
 
-pub fn save<B: BV>(
-    options: &Options,
-    clause: &str,
-    paths: &[ResidentPath<B>],
-    facts: &[FastFacts],
-    shared: &SharedState<B>,
-    target: &dyn Target<B>,
-    summary: &Value,
-    source: &Value,
-    timing: &mut Timing,
-    stages: &Stages,
-) {
-    let started = Instant::now();
-    assert_eq!(paths.len(), facts.len(), "缓存事实与路径数不同");
-    let mut writer = TraceWriter::default();
-    let cached = paths
-        .iter()
-        .zip(facts)
-        .map(|(p, f)| CachedPath {
-            signature: p.signature,
-            pure_definitions: p.pure_definitions.clone(),
-            checkpoint: writer.capture(&p.checkpoint),
-            path: p.path.clone().into(),
-            records: p.records.iter().cloned().map(Into::into).collect(),
-            facts: f.clone().into(),
-        })
-        .collect::<Vec<_>>();
-    let names = NameEnvironment::capture(&shared.symtab, &shared.type_info);
-    let mut pre_state = target.pre_state().iter().map(|(n, v)| (*n, v.clone().into())).collect::<Vec<_>>();
-    pre_state.sort_by_key(|(n, _)| *n);
-    let pma_sizes = target
-        .model_bindings()
-        .iter()
-        .map(|(name, sym)| {
-            // 仅兼容历史 PMA 槽；新增种类的绑定必须明确设计缓存表达。
-            let region = name
-                .strip_prefix("pma_regions.")
-                .and_then(|name| name.strip_suffix(".size"))
-                .expect("当前缓存格式只能保存 PMA size 模型绑定");
-            (region.to_string(), sym.as_u32())
-        })
-        .collect::<Vec<_>>();
-    dto::validate_paths(&writer.segments, &cached, &names, &pre_state, &pma_sizes);
-    timing.capture_seconds = started.elapsed().as_secs_f64();
-    timing.paths = paths.len();
-    timing.segments = writer.segments.len();
-    timing.unshared_segments = cached.iter().map(|p| p.checkpoint.num).sum();
-    let started = Instant::now();
-    let dir = options.write.as_ref().unwrap();
-    fs::create_dir_all(dir.parent().unwrap()).expect("创建缓存父目录失败");
-    fs::create_dir(dir).expect("缓存写出目录必须是新目录");
-    let batch_id =
-        format!("{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
-    let deduplication_rate = if timing.unshared_segments == 0 {
-        None
-    } else {
-        Some(1.0 - timing.segments as f64 / timing.unshared_segments as f64)
-    };
-    stages.record("cache_capture", timing.capture_seconds, json!({"paths":timing.paths,"segments":timing.segments,"unshared_segments":timing.unshared_segments,"deduplication_rate":deduplication_rate}));
-    let segments = write_data(dir, "segments", writer.segments, &options.format, &batch_id, timing, stages);
-    let path_signatures = cached.iter().map(|p| p.signature).collect();
-    let model_exception_paths = cached
-        .iter()
-        .filter(|path| matches!(path.path.terminal, isla_lib::executor::samples::Terminal::SailException { .. }))
-        .count() as u64;
-    let normal_paths = cached.len() as u64 - model_exception_paths;
-    assert_eq!(summary["model-exception-paths"].as_u64(), Some(model_exception_paths), "缓存摘要异常终态计数不一致");
-    let paths = write_data(dir, "paths", cached, &options.format, &batch_id, timing, stages);
-    let complete = summary["status"] == "finished"
-        && summary["errors"].as_u64() == Some(0)
-        && summary["unfinished-paths"].as_u64() == Some(0);
-    let manifest = Manifest {
-        schema_version: 3,
-        bit_width: B::MAX_WIDTH,
-        batch_id,
-        source: serde_json::from_value(source.clone()).expect("缓存来源记录字段无效"),
-        current_ir_review: "未做当前 IR 复核".into(),
-        completeness: if complete { "complete" } else { "partial" }.into(),
-        errors: serde_json::from_value(summary.clone()).expect("缓存执行摘要字段无效"),
-        clause: clause.into(),
-        segments,
-        paths,
-        path_signatures,
-        normal_paths,
-        model_exception_paths,
-        pre_state,
-        pma_sizes,
-        names,
-    };
-    let mut output = BufWriter::new(File::create(dir.join("manifest.pending")).expect("创建 manifest 失败"));
-    serde_json::to_writer_pretty(&mut output, &manifest).expect("写入 manifest 失败");
-    output.flush().unwrap();
-    output.get_ref().sync_all().unwrap();
-    drop(output);
-    fs::rename(dir.join("manifest.pending"), dir.join("manifest.json")).expect("发布 manifest 失败");
-    File::open(dir).unwrap().sync_all().unwrap();
-    timing.write_seconds = started.elapsed().as_secs_f64();
-    stages.record("cache_write", timing.write_seconds, json!({"json_seconds":timing.json_write_seconds,"bin_seconds":timing.bin_write_seconds,"json_bytes":timing.json_bytes,"bin_bytes":timing.bin_bytes,"paths":timing.paths,"segments":timing.segments,"unshared_segments":timing.unshared_segments,"deduplication_rate":deduplication_rate}));
-    eprintln!("[PATH_CACHE_WRITE] {}", serde_json::to_string(timing).unwrap());
+mod publish;
+pub use publish::save;
+
+fn capture_path<B: BV>(path: &ResidentPath<B>, checkpoint: dto::CheckpointData, facts: Facts) -> CachedPath<B> {
+    CachedPath {
+        signature: path.signature,
+        pure_definitions: path.pure_definitions.clone(),
+        checkpoint,
+        path: path.path.clone().into(),
+        records: path.records.iter().cloned().map(Into::into).collect(),
+        facts,
+    }
 }
 
 pub fn analyze<B: BV>(paths: &[ResidentPath<B>], timing: &mut Timing) -> Vec<FastFacts> {
@@ -863,14 +1128,27 @@ impl<B: BV> Run<B> {
 pub(super) fn restored_summary(summary: &ExplorationSummary) -> super::solve_summary::SolveSummary {
     let field = |value: u64| value.try_into().expect("缓存执行摘要越界");
     super::solve_summary::SolveSummary {
+        solver_path_drops: Default::default(),
         applicable_batches: 1,
         inapplicable_batches: 0,
+        uncertified: summary.uncertified,
         sampled_paths: field(summary.sampled_paths),
         errors: field(summary.errors),
+        failure_reasons: summary
+            .failure_reasons
+            .iter()
+            .map(|(reason, count)| (reason.clone(), field(*count)))
+            .collect(),
         execution_timeouts: field(summary.execution_timeouts),
         smt_timeouts: field(summary.smt_timeouts),
         unfinished_paths: field(summary.unfinished_paths),
         model_exception_paths: field(summary.model_exception_paths),
+        filtered_model_exception_paths: field(summary.filtered_model_exception_paths),
+        filtered_model_exception_sites: summary
+            .filtered_model_exception_sites
+            .iter()
+            .map(|(site, count)| (site.clone(), field(*count)))
+            .collect(),
         assertion_filtered_paths: field(summary.assertion_filtered_paths),
         omitted_cases: field(summary.omitted_cases),
         model_query_timeouts: field(summary.model_query_timeouts),

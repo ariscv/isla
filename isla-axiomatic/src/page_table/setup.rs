@@ -1094,9 +1094,8 @@ fn eval_address_constraints<B: BV>(
 fn address_constraints_require_sat(result: SmtResult) -> Result<(), SetupError> {
     match result {
         SmtResult::Sat => Ok(()),
-        SmtResult::Unsat | SmtResult::Unknown => {
-            Err(SetupError::AddressError("No satisfiable set of addresses".to_string()))
-        }
+        SmtResult::Unproven(cause) => Err(SetupError::Exec(ExecError::Unproven(cause))),
+        SmtResult::Unsat => Err(SetupError::AddressError("No satisfiable set of addresses".to_string())),
         SmtResult::Error(error) => Err(SetupError::Exec(ExecError::Smt(error))),
     }
 }
@@ -1413,7 +1412,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use isla_lib::error::{ExecError, SmtError};
+    use isla_lib::error::{ExecError, SmtError, Z3Timeout};
     use isla_lib::smt::SmtResult;
     use isla_lib::source_loc::SourceLoc;
     use isla_lib::timeout::{SmtDumpSource, SmtOperation, SmtTimeout, TimeoutSmtDump};
@@ -1433,14 +1432,17 @@ mod tests {
         let timeout = Arc::new(SmtTimeout {
             source_loc: SourceLoc::unknown(),
             operation: SmtOperation::CheckSat,
+            query_purpose: "unclassified",
             limit: Duration::from_millis(5),
             operation_wall: Duration::from_millis(5),
             dump: Arc::new(TimeoutSmtDump::new(Arc::new(TestDump))),
         });
 
-        let error = address_constraints_require_sat(SmtResult::Error(SmtError::Timeout(timeout.clone())))
-            .expect_err("SMT timeout must not be reported as an unsatisfiable address set");
-        let SetupError::Exec(ExecError::Smt(SmtError::Timeout(actual))) = error else {
+        let error = address_constraints_require_sat(SmtResult::Error(SmtError::Z3Timeout(Z3Timeout::Interrupted(
+            timeout.clone(),
+        ))))
+        .expect_err("SMT timeout must not be reported as an unsatisfiable address set");
+        let SetupError::Exec(ExecError::Smt(SmtError::Z3Timeout(Z3Timeout::Interrupted(actual)))) = error else {
             panic!("SMT timeout lost its structured SetupError representation")
         };
         assert!(Arc::ptr_eq(&actual, &timeout));

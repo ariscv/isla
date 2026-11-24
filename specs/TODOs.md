@@ -1,5 +1,7 @@
 # 当前任务
 
+- 2026-11-19 [SMT 等价改写缺省开启](../agents/bv_rewrite_default_20261119/status.md)。基于 `c652949e` 的独立分支通过定向测试和本机 PMP=2 两输入有限签收，待合入。
+
 - 2026-11-08 [isarch 原生 fuzz 闭环烟雾测试](../agents/path_merge_call_support/fuzz-isarch-loop-smoke.md)：Sv39 generic STORE 原生闭环跑通（PASS）。完成 216 条 DAG 导出（12,690 守卫）；初始 corpus 认证 20/20 达成 100%；形态 A（16 例）与形态 B（4 例）全部成功生成并经快档与认证档双重接纳；退出码 0，总耗时 198.79s（变异判定循环 6.92s）。彻底封禁 `--fuzz-avoid-known-ppn-overflow` 与 `ordered_symbolic_retries`，修复初态 $x0$ 非唯一性与退出码逻辑。
 
 - 2026-11-08 [fuzz 序列 S1](../agents/path_merge_call_support/fuzz-seq-s1.md)：移除旧机器码与 x1 特例；纯 clause 加路径合并已见证全部 32 个寄存器编号。待处理：通用构造子原始样本含不可编码宽度、排除内存区域错误、make 验收译码 Poison；Sv39 180 秒预算未收敛。
@@ -46,3 +48,12 @@
 edee95d + 只读环境变量诊断，count/-T 64：Sv39 LOAD 16592 类（49s）、Sv48 LOAD 122654 类（454s）、Sv48 STORE 51638 类（97s），全部完整结束。原约束图每路径 1 分量；候选分组 Sv39 20/20 路径守卫域可乘，两个 Sv48 场景各 6 条路径不可乘，均有原求解器确认的缺失组合 UNSAT。未实现生产分解或紧凑输出；片段域与完整状态组合仍待验证。isla-lib 709 通过／既有 12 失败／6 忽略，格式检查与指定 target_f7 构建通过。[结果与设计](../agents/path_merge_call_support/enumeration.md)、[机器记录](../agents/path_merge_call_support/component-results.json)、[状态和下一步](../agents/path_merge_call_support/status.md)。
 
 - 2026-11-09 [执行帧 CoW 与回调隔离](../agents/cow-local-frame/status.md)：候选实现与限定验证完成，原仓库主线引用待可写环境快进。
+
+## 模型异常终态过滤（2026-11-17 独立候选）
+
+配置与 collector／旧缓存策略已完成；配置 1、exec 76＋7、samples 8＋1、path_cache 7、匹配 1、summary 2、CLI 27 项通过，debug CLI 构建与 fmt 通过。真实 PMP=2 缓存 T32／4090 读回 14.6835s 退出 0，四份异常过滤、站点计数 4，原有 41 超时／partial 保留；不改模型或基础配置，不提交／合入。见 [本轮计划与状态](../agents/model_exception_filter_20261117/status.md)。
+
+
+## 分段去重线开关迁移（2026-11-18）
+
+16项TOML／CLI迁移及默认对照、有限回归完成；PMP=2本机310秒仍在探索，语义复验未完成；Git操作按简报交Claude，无在途。见[状态](../agents/segdedup_flags_20261117/status.md)。

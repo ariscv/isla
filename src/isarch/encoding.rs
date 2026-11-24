@@ -1,7 +1,8 @@
 use super::is_mapping_rejection;
 use isla_lib::bitvector::BV;
 use isla_lib::error::ExecError;
-use isla_lib::executor::{execute_ir_function_with_checkpoint, Run};
+use isla_lib::executor::stats::solver_failures::is_solver_failure;
+use isla_lib::executor::{execute_ir_function_with_checkpoint_and_limits, Run, TaskState};
 use isla_lib::ir::{Bindings, SharedState, UVal, Val};
 use isla_lib::log;
 use isla_lib::primop_util::length_bits;
@@ -28,7 +29,7 @@ fn mapping_paths<B: BV>(
     isolated: &Checkpoint<B>,
 ) -> Result<MappingPaths<B>, ExecError> {
     let paths = Mutex::new(MappingPaths { encoded: Vec::new(), rejected: Vec::new(), error: None });
-    execute_ir_function_with_checkpoint(
+    execute_ir_function_with_checkpoint_and_limits(
         function_name,
         &[instruction.clone()],
         shared_state,
@@ -36,6 +37,16 @@ fn mapping_paths<B: BV>(
         lets,
         &paths,
         &|_, _, result, shared_state, mut solver, paths| {
+            if let Err((error, frame)) = &result {
+                if is_solver_failure(error) || matches!(error, ExecError::Unproven(_)) {
+                    frame.configure_timeout_smt_dump(error, shared_state);
+                    let mut paths = paths.lock().expect("编码收集器锁中毒");
+                    if paths.error.is_none() {
+                        paths.error = Some(error.clone());
+                    }
+                    return;
+                }
+            }
             let frame = match &result {
                 Ok((_, frame)) | Err((_, frame)) => frame,
             };
@@ -56,11 +67,11 @@ fn mapping_paths<B: BV>(
             // 可满足性只依赖断言，不需要为它重建未参与约束的终态运算。
             // 返回给最终状态求值的combined仍保留完整执行定义和事件。
             let mut verified = Solver::from_checkpoint(&ctx, combined.smt_for_inputs(&Default::default()));
-            let viability = match verified.check_sat(SourceLoc::unknown()) {
-                SmtResult::Sat => Ok(()),
-                SmtResult::Unsat => return,
-                SmtResult::Unknown => Err(ExecError::Z3Unknown),
-                SmtResult::Error(error) => Err(ExecError::Smt(error)),
+            let viability = match verified.check_candidate_sat(SourceLoc::unknown()) {
+                None | Some(SmtResult::Sat) => Ok(()),
+                Some(SmtResult::Unsat) => return,
+                Some(SmtResult::Unproven(error)) => Err(ExecError::Unproven(error)),
+                Some(SmtResult::Error(error)) => Err(ExecError::Smt(error)),
             };
             if let Err(error) = viability {
                 let mut paths = paths.lock().expect("编码收集器锁中毒");
@@ -102,6 +113,7 @@ fn mapping_paths<B: BV>(
         },
         start,
         None,
+        TaskState::new().for_validation(),
     );
     let mut paths = paths.into_inner().expect("编码收集器锁中毒");
     match paths.error.take() {
@@ -169,6 +181,7 @@ mod tests {
     use isla_lib::bitvector::b64::B64;
     use isla_lib::ir::ExitCause;
     use isla_lib::ir::{Def, Exp, IRTypeInfo, Instr, Loc, Name, SharedState, Symtab, Ty, UVal, RETURN};
+    use isla_lib::ir::{CURRENT_EXCEPTION, HAVE_EXCEPTION, THROW_LOCATION};
     use isla_lib::smt::smtlib::{self, Exp as SmtExp};
     use isla_lib::smt::Tactic;
     use std::collections::HashSet;
@@ -180,15 +193,15 @@ mod tests {
         let mut symtab = Symtab::new();
         let normal = symtab.intern("zencdec_forwards");
         let arg = symtab.intern("zargument");
-        let exception = symtab.intern("zcurrent_exception");
         let defs: Vec<Def<Name, B64>> = vec![
-            Def::Register(exception, Ty::String, vec![]),
             Def::Val(normal, vec![Ty::Unit], Ty::Bits(32)),
             Def::Fn(
                 normal,
                 vec![arg],
                 vec![
-                    Instr::Copy(Loc::Id(exception), Exp::String("core/types.sail:61: 非法架构".to_string()), loc),
+                    Instr::Copy(Loc::Id(HAVE_EXCEPTION), Exp::Bool(true), loc),
+                    Instr::Copy(Loc::Id(CURRENT_EXCEPTION), Exp::String("非法架构".to_string()), loc),
+                    Instr::Copy(Loc::Id(THROW_LOCATION), Exp::String("core/types.sail:61".to_string()), loc),
                     Instr::Arbitrary,
                 ],
             ),
@@ -204,9 +217,12 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let mut regs = RegisterBindings::new();
-        regs.insert(exception, false, UVal::Init(Val::String(String::new())));
-        let error = encoding_paths(&Val::Unit, &shared, &regs, &Bindings::default(), Checkpoint::new())
+        let lets = Bindings::from_iter([
+            (HAVE_EXCEPTION, UVal::Init(Val::Bool(false))),
+            (CURRENT_EXCEPTION, UVal::Init(Val::String(String::new()))),
+            (THROW_LOCATION, UVal::Init(Val::String(String::new()))),
+        ]);
+        let error = encoding_paths(&Val::Unit, &shared, &RegisterBindings::new(), &lets, Checkpoint::new())
             .err()
             .unwrap()
             .to_string();

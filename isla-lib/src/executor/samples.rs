@@ -23,6 +23,9 @@ pub mod fast;
 #[cfg(test)]
 #[path = "sample_fast_tests.rs"]
 mod fast_tests;
+#[cfg(test)]
+#[path = "sample_memory_write_tests.rs"]
+mod memory_write_tests;
 #[path = "sample_mutation.rs"]
 pub mod mutation;
 #[cfg(test)]
@@ -85,6 +88,11 @@ fn materialized<B: BV>(value: &Val<B>, model: &mut Model<B>, shared: &SharedStat
             Ok(if matches!(value, Val::Vector(_)) { json!({"vector":values}) } else { json!({"list":values}) })
         }
         Val::SymbolicCtor(..) => materialized(&model.get_val(value)?, model, shared),
+        Val::Guarded(guard, values) => {
+            let selected = model.select_guarded(*guard, values)?;
+            materialized(selected, model, shared)
+        }
+        Val::Poison => Err(ExecError::Type("样本包含活动的 Poison".into(), SourceLoc::unknown())),
         _ => Ok(encode(value, shared)),
     }
 }
@@ -98,7 +106,10 @@ fn decode<B: BV>(value: &Value, shared: &SharedState<B>) -> Val<B> {
         "bool" => Val::Bool(payload.as_bool().unwrap()),
         "bits" => {
             let text = payload.as_str().unwrap();
-            assert!(!text.is_empty() && text.len() <= B::MAX_WIDTH as usize, "样本位宽超出执行器能力");
+            assert!(text.len() <= B::MAX_WIDTH as usize, "样本位宽超出执行器能力");
+            if text.is_empty() {
+                return Val::Bits(B::zeros(0));
+            }
             Val::Bits(text.bytes().fold(B::zeros(text.len() as u32), |bits, bit| {
                 assert!(bit == b'0' || bit == b'1');
                 (bits << B::new(1, text.len() as u32)) | B::new(u64::from(bit == b'1'), text.len() as u32)
@@ -135,6 +146,11 @@ pub enum Terminal {
     Normal,
     SailException {
         throw_location: String,
+    },
+    /// 执行失败的候选叶子；只保存到达条件，不可导出为模型样本。
+    ExecutionError {
+        message: String,
+        location: String,
     },
 }
 
@@ -176,17 +192,12 @@ pub struct SamplePath<B: BV> {
     pub post: BTreeMap<String, Val<B>>,
     pub result: Val<B>,
     pub memory: Vec<Event<B>>,
-    /// 主迹访存序号对应的读条件；主迹保留并集，导出/成员检查仅绑定实际臂。
+    /// 主迹访存序号对应的读写条件；主迹保留并集，导出/成员检查仅绑定实际臂。
     pub memory_guards: BTreeMap<usize, Exp<Sym>>,
 }
 
 fn sat<B: BV>(solver: &mut Solver<B>) -> Result<bool, ExecError> {
-    match solver.check_sat(SourceLoc::unknown()) {
-        SmtResult::Sat => Ok(true),
-        SmtResult::Unsat => Ok(false),
-        SmtResult::Unknown => Err(ExecError::Z3Unknown),
-        SmtResult::Error(error) => Err(ExecError::Smt(error)),
-    }
+    solver.check_sat(SourceLoc::unknown()).is_sat()
 }
 
 fn equal<B: BV>(
@@ -195,13 +206,31 @@ fn equal<B: BV>(
     shared: &SharedState<B>,
     solver: &mut Solver<B>,
 ) -> Result<Exp<Sym>, ExecError> {
+    if let Val::Guarded(guard, values) = left {
+        return Ok(Exp::Ite(
+            Box::new(Exp::Var(*guard)),
+            Box::new(equal(&values.0, right, shared, solver)?),
+            Box::new(equal(&values.1, right, shared, solver)?),
+        )
+        .eval());
+    }
+    if matches!(left, Val::Poison) {
+        return Ok(Exp::Bool(false));
+    }
     if let Some(bits) = right.get("bits") {
         if let Val::Bits(value) = left {
             return Ok(Exp::Bool(concrete_bits(*value) == *right));
         }
-        let bits =
-            crate::bitvector::bit_vector_from_str(&format!("#b{}", bits.as_str().unwrap())).expect("样本位串无效");
-        return Ok(Exp::Eq(Box::new(smt_value(left, SourceLoc::unknown())?), Box::new(Exp::Bits(bits))));
+        let info = SourceLoc::unknown();
+        let bits = bits.as_str().unwrap();
+        if crate::primop_util::merge_bit_width(left, solver, info)?.map(|width| width as usize) != Some(bits.len()) {
+            return Ok(Exp::Bool(false));
+        }
+        if bits.is_empty() {
+            return Ok(Exp::Bool(true));
+        }
+        let bits = crate::bitvector::bit_vector_from_str(&format!("#b{bits}")).expect("样本位串无效");
+        return Ok(Exp::Eq(Box::new(smt_value(left, info)?), Box::new(Exp::Bits(bits))));
     }
     match left {
         Val::Struct(fields) if right.get("struct").is_some() => {
@@ -272,7 +301,7 @@ impl<B: BV> SamplePath<B> {
     /// 返回逐字节地址、值、活动条件及读写方向，供调用方构造通用输入约束。
     pub fn accesses(&self) -> Vec<(Exp<Sym>, Exp<Sym>, Exp<Sym>, bool)> {
         for index in self.memory_guards.keys() {
-            assert!(self.memory.get(*index).expect("读取条件的访存序号必须存在").is_memory_read());
+            assert!(self.memory.get(*index).expect("访存条件的序号必须存在").is_memory_read_or_write());
         }
         self.memory
             .iter()
@@ -280,10 +309,7 @@ impl<B: BV> SamplePath<B> {
             .flat_map(|(index, event)| {
                 bytes(event).into_iter().map(move |(address, value, commit, read)| {
                     let commit = match self.memory_guards.get(&index) {
-                        Some(guard) => {
-                            assert!(read, "带条件的访存必须是读取");
-                            Exp::And(Box::new(guard.clone()), Box::new(commit))
-                        }
+                        Some(guard) => Exp::And(Box::new(guard.clone()), Box::new(commit)),
                         None => commit,
                     };
                     (address, value, commit, read)
@@ -300,6 +326,12 @@ impl<B: BV> SamplePath<B> {
         signature: u64,
         class_id: Option<usize>,
     ) -> Result<Sample, ExecError> {
+        if let Terminal::ExecutionError { message, location } = &self.terminal {
+            return Err(ExecError::Type(
+                format!("执行错误叶子不能导出样本：{message}（{location}）"),
+                SourceLoc::unknown(),
+            ));
+        }
         model.set_complete_model(true);
         let mut registers = |values: &BTreeMap<String, Val<B>>| -> Result<BTreeMap<String, Value>, ExecError> {
             values.iter().map(|(name, value)| Ok((name.clone(), materialized(value, model, shared)?))).collect()
@@ -321,7 +353,7 @@ impl<B: BV> SamplePath<B> {
         let mut pre = BTreeMap::new();
         let mut post = BTreeMap::new();
         for index in self.memory_guards.keys() {
-            assert!(self.memory.get(*index).expect("读取条件的访存序号必须存在").is_memory_read());
+            assert!(self.memory.get(*index).expect("访存条件的序号必须存在").is_memory_read_or_write());
         }
         // 每个事件一次取提交条件、基址、整段数据；不对每个字节重复查询模型。
         // 拆字节及地址回绕与 accesses 的 SMT Extract/Bvadd 完全一致。
@@ -403,8 +435,10 @@ impl<B: BV> SamplePath<B> {
             }
         }
         let accesses = self.accesses();
+        let mut writes = Vec::new();
         for (address, value, commit, read) in &accesses {
             if !read {
+                writes.push((address, value, commit));
                 continue;
             }
             let condition = sample.pre_memory.iter().filter_map(|cell| cell.value.map(|byte| (cell, byte))).fold(
@@ -423,10 +457,26 @@ impl<B: BV> SamplePath<B> {
                     )
                 },
             );
+            // 较晚的已提交写覆盖较早的写。每个未覆盖的字节才绑定入口内存。
+            let condition = writes.iter().copied().fold(condition, |initial, (write_address, data, written)| {
+                let hit = Exp::And(
+                    Box::new(written.clone()),
+                    Box::new(Exp::Eq(Box::new(address.clone()), Box::new(write_address.clone()))),
+                );
+                Exp::Ite(
+                    Box::new(hit),
+                    Box::new(Exp::Eq(Box::new(value.clone()), Box::new(data.clone()))),
+                    Box::new(initial),
+                )
+            });
             solver.assert(Exp::Or(Box::new(Exp::Not(Box::new(commit.clone()))), Box::new(condition)));
         }
         if !sat(solver)? {
             return Ok(false);
+        }
+        // 先证明具体输入能到达，再报告真实错误；不可达叶子不参与接纳计数。
+        if let Terminal::ExecutionError { message, location } = &self.terminal {
+            return Err(ExecError::ReachableExecutionError { message: message.clone(), location: location.clone() });
         }
         Ok(true)
     }
@@ -505,7 +555,7 @@ impl<B: BV> SamplePath<B> {
                 SmtResult::Sat => {
                     return Err(ExecError::Type("类不唯一：前态未确定活动守卫".into(), SourceLoc::unknown()))
                 }
-                SmtResult::Unknown => return Err(ExecError::Z3Unknown),
+                SmtResult::Unproven(error) => return Err(ExecError::Unproven(error)),
                 SmtResult::Error(error) => return Err(ExecError::Smt(error)),
             }
             drop(timing);
@@ -596,7 +646,7 @@ impl<B: BV> SamplePath<B> {
                     // 后态取反查询保持原有逐字段顺序。
                     SmtResult::Unsat => (),
                     SmtResult::Sat => return Ok(Some(false)),
-                    SmtResult::Unknown => return Err(ExecError::Z3Unknown),
+                    SmtResult::Unproven(error) => return Err(ExecError::Unproven(error)),
                     SmtResult::Error(error) => return Err(ExecError::Smt(error)),
                 }
             }
@@ -735,6 +785,7 @@ pub struct SampleChecker {
     pub samples: Vec<Sample>,
     counts: Mutex<Vec<(usize, usize, usize)>>,
     inconsistent: Mutex<Vec<(u64, u64)>>,
+    execution_errors: Mutex<Vec<(u64, u64, String, String)>>,
     judge_output: Option<Mutex<std::fs::File>>,
 }
 impl SampleChecker {
@@ -743,6 +794,7 @@ impl SampleChecker {
             counts: Mutex::new(vec![(0, 0, 0); samples.len()]),
             samples,
             inconsistent: Mutex::new(Vec::new()),
+            execution_errors: Mutex::new(Vec::new()),
             judge_output: None,
         }
     }
@@ -765,35 +817,35 @@ impl SampleChecker {
     }
     fn load_mode(path: &std::path::Path, limit: Option<usize>, judge_only: bool) -> Result<Self, String> {
         let file = std::fs::File::open(path).map_err(|error| format!("读取样本失败：{error}"))?;
-        let samples = std::io::BufReader::new(file)
-            .lines()
-            .take(limit.unwrap_or(usize::MAX))
-            .enumerate()
-            .map(|(line, text)| {
-                let text = text.map_err(|error| error.to_string())?;
-                let sample: Sample = if judge_only {
-                    let mut input: Value =
-                        serde_json::from_str(&text).map_err(|error| format!("样本第{}行：{error}", line + 1))?;
-                    let fields = input.as_object_mut().ok_or("输入必须是 JSON 对象")?;
-                    for (name, value) in [
-                        ("post_registers", json!({})),
-                        ("post_memory", json!([])),
-                        ("result", Value::Null),
-                        ("ret_val", json!("")),
-                    ] {
-                        fields.insert(name.into(), value);
-                    }
-                    serde_json::from_value(input)
-                } else {
-                    serde_json::from_str(&text)
+        let lines = std::io::BufReader::new(file).lines();
+        let parse = |(line, text): (usize, std::io::Result<String>)| {
+            let text = text.map_err(|error| error.to_string())?;
+            let sample: Sample = if judge_only {
+                let mut input: Value =
+                    serde_json::from_str(&text).map_err(|error| format!("样本第{}行：{error}", line + 1))?;
+                let fields = input.as_object_mut().ok_or("输入必须是 JSON 对象")?;
+                for (name, value) in [
+                    ("post_registers", json!({})),
+                    ("post_memory", json!([])),
+                    ("result", Value::Null),
+                    ("ret_val", json!("")),
+                ] {
+                    fields.insert(name.into(), value);
                 }
-                .map_err(|error| format!("样本第{}行：{error}", line + 1))?;
-                if sample.schema_version != 1 {
-                    return Err("不支持的样本版本".into());
-                }
-                Ok(sample)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+                serde_json::from_value(input)
+            } else {
+                serde_json::from_str(&text)
+            }
+            .map_err(|error| format!("样本第{}行：{error}", line + 1))?;
+            if sample.schema_version != 1 {
+                return Err("不支持的样本版本".into());
+            }
+            Ok(sample)
+        };
+        let samples = match limit {
+            Some(limit) => lines.take(limit).enumerate().map(parse).collect::<Result<Vec<_>, String>>()?,
+            None => lines.enumerate().map(parse).collect::<Result<Vec<_>, String>>()?,
+        };
         let mut ids = std::collections::HashSet::new();
         for sample in &samples {
             if !ids.insert(sample.sample_id) {
@@ -813,7 +865,11 @@ impl SampleChecker {
         records: &[super::RegionMergeRecord<B>],
         consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
     ) -> Result<Option<JudgedSample>, ExecError> {
-        let judged = path.judge(solver, shared, &self.samples[index], records, signature, consume)?;
+        let judged = self.record_execution_error(
+            index,
+            signature,
+            path.judge(solver, shared, &self.samples[index], records, signature, consume),
+        )?;
         self.record_judged(index, judged.as_ref(), false)?;
         Ok(judged)
     }
@@ -829,9 +885,29 @@ impl SampleChecker {
         facts: &fast::FastFacts,
         consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
     ) -> Result<Option<JudgedSample>, ExecError> {
-        let judged = path.classify(solver, shared, &self.samples[index], records, signature, facts, consume)?;
+        let judged = self.record_execution_error(
+            index,
+            signature,
+            path.classify(solver, shared, &self.samples[index], records, signature, facts, consume),
+        )?;
         self.record_judged(index, judged.as_ref(), true)?;
         Ok(judged)
+    }
+
+    fn record_execution_error<T>(
+        &self,
+        index: usize,
+        signature: u64,
+        result: Result<Option<T>, ExecError>,
+    ) -> Result<Option<T>, ExecError> {
+        match result {
+            Err(ExecError::ReachableExecutionError { message, location }) => {
+                let sample_id = self.samples[index].sample_id;
+                self.execution_errors.lock().unwrap().push((sample_id, signature, message, location));
+                Ok(None)
+            }
+            result => result,
+        }
     }
 
     fn record_judged(&self, index: usize, judged: Option<&JudgedSample>, buffered: bool) -> Result<(), ExecError> {
@@ -892,7 +968,9 @@ impl SampleChecker {
             } else {
                 None
             };
-            if let Some(consistent) = path.check(solver, shared, sample)? {
+            if let Some(consistent) =
+                self.record_execution_error(index, signature, path.check(solver, shared, sample))?
+            {
                 if let Some(output) = &self.judge_output {
                     let mut output = output.lock().unwrap();
                     serde_json::to_writer(&mut *output, judged.as_ref().unwrap()).expect("judge 输出序列化失败");
@@ -914,15 +992,97 @@ impl SampleChecker {
         let counts = self.counts.lock().unwrap();
         let mut inconsistent = self.inconsistent.lock().unwrap().clone();
         inconsistent.sort();
-        json!({"schema_version":1,"sample_total":self.samples.len(),"samples":self.samples.iter().zip(counts.iter()).map(|(sample,(accepted,consistent,inconsistent))|json!({"sample_id":sample.sample_id,"accepted_paths":accepted,"consistent_paths":consistent,"inconsistent_paths":inconsistent})).collect::<Vec<_>>(),"unaccepted_sample_ids":self.samples.iter().zip(counts.iter()).filter(|(_,count)|count.0==0).map(|(sample,_)|sample.sample_id).collect::<Vec<_>>(),"inconsistent":inconsistent})
+        let mut errors = self.execution_errors.lock().unwrap().clone();
+        errors.sort_unstable();
+        let mut report = json!({"schema_version":1,"sample_total":self.samples.len(),"samples":self.samples.iter().zip(counts.iter()).map(|(sample,(accepted,consistent,inconsistent))|json!({"sample_id":sample.sample_id,"accepted_paths":accepted,"consistent_paths":consistent,"inconsistent_paths":inconsistent})).collect::<Vec<_>>(),"unaccepted_sample_ids":self.samples.iter().zip(counts.iter()).filter(|(_,count)|count.0==0).map(|(sample,_)|sample.sample_id).collect::<Vec<_>>(),"inconsistent":inconsistent});
+        if !errors.is_empty() {
+            report["execution_errors"] = json!(errors
+                .into_iter()
+                .map(|(sample_id, signature, message, location)| {
+                    json!({"sample_id":sample_id,"path_signature":signature,"message":message,"location":location})
+                })
+                .collect::<Vec<_>>());
+        }
+        report
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unknown_z3_acceptance_is_an_error() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = crate::smt::Context::new(crate::smt::Config::new());
+        let mut solver = Solver::<crate::bitvector::b64::B64>::new(&context);
+        let result = crate::smt::test_queries::with_results([Some(z3_sys::Z3_L_UNDEF)], || super::sat(&mut solver));
+        assert!(matches!(result, Err(ExecError::Smt(crate::error::SmtError::Z3Unknown(_)))));
+    }
+
     use super::*;
     use crate::bitvector::b64::B64;
     use crate::smt::{Config, Context};
+
+    #[test]
+    fn arm_error_leaf_judge_ignores_unsat_and_never_accepts_sat() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let input = solver.declare_const(crate::smt::smtlib::Ty::Bool, SourceLoc::unknown());
+        let mut path = SamplePath {
+            terminal: Terminal::Normal,
+            pre: BTreeMap::from([("x".into(), Val::Symbolic(input))]),
+            post: BTreeMap::new(),
+            result: Val::Unit,
+            memory: Vec::new(),
+            memory_guards: BTreeMap::new(),
+        };
+        let shared = SharedState::empty(crate::ir::Symtab::new());
+        assert!(sat(&mut solver).unwrap());
+        let mut sample = path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).unwrap();
+        sample.pre_registers.insert("x".into(), json!({"bool":false}));
+        let checker = SampleChecker::new(vec![sample]);
+        path.terminal =
+            Terminal::ExecutionError { message: "臂内类型错误".into(), location: "test.sail:4".into() };
+        solver.assert(Exp::Var(input));
+        assert!(checker
+            .judge_only(0, &path, &mut solver, &shared, 1, &[], |_, _| panic!("失败叶子不得具体化"))
+            .unwrap()
+            .is_none());
+        assert!(path.check(&mut solver, &shared, &checker.samples[0]).unwrap().is_none());
+        let mut reachable = checker.samples[0].clone();
+        reachable.pre_registers.insert("x".into(), json!({"bool":true}));
+        let error =
+            path.judge(&mut solver, &shared, &reachable, &[], 1, |_, _| panic!("失败叶子不得具体化")).err().unwrap();
+        assert!(error.to_string().contains("可达执行错误叶子"));
+        assert!(path.check(&mut solver, &shared, &reachable).is_err());
+        reachable.sample_id = 7;
+        let both = SampleChecker::new(vec![checker.samples[0].clone(), reachable.clone()]);
+        assert!(both
+            .judge_only(1, &path, &mut solver, &shared, 17, &[], |_, _| panic!("失败叶子不得具体化"))
+            .unwrap()
+            .is_none());
+        assert_eq!(both.report()["samples"][1]["accepted_paths"], 0);
+        assert_eq!(
+            both.report()["execution_errors"][0],
+            json!({
+                "sample_id":7, "path_signature":17, "message":"臂内类型错误", "location":"test.sail:4"
+            })
+        );
+        assert_eq!(solver.transaction_depth(), 0);
+        assert_eq!(checker.report()["samples"][0]["accepted_paths"], 0);
+        let facts: fast::FastFacts =
+            crate::executor::path_cache::Facts { guard_unique: true, post_unique: true, simple_pre: true }.into();
+        assert!(path
+            .classify(&mut solver, &shared, &checker.samples[0], &[], 1, &facts, |_, _| panic!("失败叶子不得具体化"))
+            .unwrap()
+            .is_none());
+        assert!(path
+            .classify(&mut solver, &shared, &reachable, &[], 1, &facts, |_, _| panic!("失败叶子不得具体化"))
+            .is_err());
+        assert_eq!(path.export_dag(&solver, &shared, &[], 1)["certification"], "uncertified");
+        assert!(sat(&mut solver).unwrap());
+        assert!(path.materialize(&mut Model::new(&solver), &shared, "fork", 1, None).is_err());
+    }
 
     #[test]
     fn samples_流式写出后原位补齐截断且不改变编号和文件长度() {
@@ -973,11 +1133,11 @@ mod tests {
             condition,
             source_loc: SourceLoc::unknown(),
             depth: 1,
-            dead: false,
+            outcome: crate::executor::RegionRecordOutcome::Merged,
             value_symbols: Default::default(),
             input_symbols: Default::default(),
-            single_arm_reads: Vec::new(),
-            memory_reads: Vec::new(),
+            single_arm_reads: Vec::new().into(),
+            memory_reads: Vec::new().into(),
         }
     }
 
@@ -1095,12 +1255,13 @@ mod tests {
     }
 
     #[test]
-    fn samples_judge_rejects_missing_pre_register_and_nonunique_post() {
+    fn samples_judge_completes_missing_pre_register_from_path_constraints() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);
-        let input = solver.declare_const(crate::smt::smtlib::Ty::Bool, SourceLoc::unknown());
-        let mut path = SamplePath {
+        let input = solver.declare_bitvector(8, SourceLoc::unknown());
+        solver.assert(Exp::Bvult(Box::new(Exp::Var(input)), Box::new(Exp::Bits64(B64::new(4, 8)))));
+        let path = SamplePath {
             terminal: Default::default(),
             pre: BTreeMap::from([("x".into(), Val::Symbolic(input))]),
             post: BTreeMap::new(),
@@ -1112,12 +1273,14 @@ mod tests {
         assert!(sat(&mut solver).unwrap());
         let mut sample = path.materialize(&mut Model::new(&mut solver), &shared, "fork", 1, None).unwrap();
         sample.pre_registers.clear();
-        let error = path.judge(&mut solver, &shared, &sample, &[], 1, |_, _| Ok(())).err().unwrap();
-        assert!(error.to_string().contains("缺少前态寄存器：x"));
+        let judged = path.judge(&mut solver, &shared, &sample, &[], 1, |_, _| Ok(())).unwrap().unwrap();
+        let value = u8::from_str_radix(judged.sample.pre_registers["x"]["bits"].as_str().unwrap(), 2).unwrap();
+        assert!(value < 4, "完整见证必须满足路径的 x < 4 约束");
         assert_eq!(solver.transaction_depth(), 0);
-        path.pre.clear();
-        let error = path.judge(&mut solver, &shared, &sample, &[], 1, |_, _| Ok(())).err().unwrap();
-        assert!(error.to_string().contains("后态不唯一"));
+
+        let mut conflicting = sample;
+        conflicting.pre_registers.insert("x".into(), json!({"bits":"11111111"}));
+        assert!(path.judge(&mut solver, &shared, &conflicting, &[], 1, |_, _| Ok(())).unwrap().is_none());
         assert_eq!(solver.transaction_depth(), 0);
     }
 
@@ -1356,9 +1519,8 @@ mod tests {
         std::fs::remove_file(file).unwrap();
     }
 
-    /// 规格将每次读绑定初始内存；改写后的再次读取无法满足该协议，明确保留证据。
     #[test]
-    fn samples_initial_memory_protocol_rejects_read_after_changed_write() {
+    fn samples_reads_after_changed_write_use_written_byte() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);
@@ -1398,7 +1560,7 @@ mod tests {
         let sample = path.materialize(&mut Model::new(&mut solver), &shared, "fork", 0, None).unwrap();
         assert_eq!(sample.pre_memory[0].value, Some(0));
         assert_eq!(sample.post_memory[0].value, Some(1));
-        assert_eq!(path.check(&mut solver, &shared, &sample).unwrap(), None);
+        assert_eq!(path.check(&mut solver, &shared, &sample).unwrap(), Some(true));
     }
 
     #[test]

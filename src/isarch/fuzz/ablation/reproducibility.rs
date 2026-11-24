@@ -37,7 +37,7 @@ pub(in crate::isarch::fuzz) fn run<B: BV>(
             guard_vector: parent_row.guard_vector,
         };
         let mut expected = None::<Value>;
-        for trial in 0..options.budget {
+        for trial in 0..options.budget.unwrap_or(2000) {
             let context = Context::new(Config::new());
             let mutator = SolverMutator::new(path, &context, shared, target, &options.mutation_config);
             let mut rng = random_stream(options.random_seed, &options.scenario, 0);

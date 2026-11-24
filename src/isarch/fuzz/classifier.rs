@@ -220,11 +220,7 @@ pub fn run<B: BV>(
     }
     let facts_started = Instant::now();
     let facts = if let Some(loaded) = &cache.loaded {
-        assert_eq!(
-            paths.iter().map(|p| p.signature).collect::<Vec<_>>(),
-            loaded.manifest.path_signatures,
-            "缓存路径顺序变化"
-        );
+        assert_eq!(paths.iter().map(|p| p.signature).collect::<Vec<_>>(), loaded.path_signatures, "缓存路径顺序变化");
         if cache.options.recompute_facts {
             let recomputed = crate::isarch::path_cache::analyze(&paths, &mut cache_timing);
             let verified =
@@ -494,12 +490,12 @@ mod sampling_tests {
             serde_json::from_str(r#"{"path_stride":4,"path_offset":1,"exclude_model_errors":true}"#).unwrap();
         assert_eq!((0..10).filter(|i| sampling.selected(*i)).collect::<Vec<_>>(), vec![1, 5, 9]);
         let mut limits = isla_lib::executor::ExecutionLimits::default();
-        limits.merge_enumeration.path_cap = 2;
+        limits.merge_enumeration.path_cap = Some(2);
         limits.merge_enumeration.sample_stride = 3;
         let configured = super::super::sampling::limits(&limits);
-        assert_eq!(configured.merge_enumeration.path_cap, 2);
+        assert_eq!(configured.merge_enumeration.path_cap, Some(2));
         assert_eq!(configured.merge_enumeration.sample_stride, 3);
-        assert_eq!(configured.merge_enumeration.class_cap, 1);
+        assert_eq!(configured.merge_enumeration.class_cap, Some(1));
     }
 }
 

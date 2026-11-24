@@ -56,6 +56,248 @@ fn smt_savepoint_commit_rollback_combinations() {
 }
 
 #[test]
+fn 根事务可导入重命名后的远端臂后缀() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let entry = crate::executor::region_arm::capture_arm_entry_checkpoint(&mut solver);
+    solver.start_transaction();
+    let arm_a = solver.new_logical_arm(None);
+    let arm_b = solver.new_logical_arm(None);
+    solver.with_logical_arm(arm_a, |solver| {
+        let local = solver.declare_bitvector(64, SourceLoc::unknown());
+        solver.assert(Exp::Eq(Box::new(Exp::Var(local)), Box::new(Exp::Bits64(B64::from_u64(1)))));
+    });
+
+    let mut remote_solver = Solver::<B64>::from_checkpoint(&ctx, entry);
+    remote_solver.start_transaction();
+    let remote = remote_solver.declare_bitvector(64, SourceLoc::unknown());
+    let remote_arm = remote_solver.new_logical_arm(None);
+    remote_solver.with_logical_arm(remote_arm, |solver| {
+        solver.assert(Exp::Eq(Box::new(Exp::Var(remote)), Box::new(Exp::Bits64(B64::from_u64(2)))));
+    });
+    let suffix = remote_solver.export_arm_suffix(remote_arm).unwrap();
+
+    let imported = Sym::from_u32(20);
+    let remap = SymRemap::from_pairs([(remote, imported)]);
+    let suffix = suffix
+        .iter()
+        .map(|item| ArmSuffixEvent {
+            guard: item.guard.as_ref().map(|guard| remap.exp(guard)),
+            event: remap.event(&item.event),
+            register_read_occurrence: item.register_read_occurrence,
+            cycle: item.cycle,
+        })
+        .collect::<Vec<_>>();
+
+    solver.import_arm_suffix(arm_b, suffix);
+    assert_eq!(solver.fresh(), Sym::from_u32(21), "导入后不得复用远端已定义的编号");
+    assert!(matches!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat));
+    solver.commit_transaction();
+    assert!(solver.committed_transaction_events().iter().any(|(_, event)| event.defines() == Some(imported)));
+}
+
+#[test]
+fn 远端臂导入保留寄存器读取投影序号() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut remote = Solver::<B64>::new(&ctx);
+    remote.start_transaction();
+    let remote_arm = remote.new_logical_arm(None);
+    remote.with_logical_arm(remote_arm, |solver| {
+        solver.add_region_register_read(Event::ReadReg(Name::from_u32(800), Vec::new(), Val::Bits(B64::zeros(64))), 7);
+    });
+    let suffix = remote.export_arm_suffix(remote_arm).unwrap();
+    assert_eq!(suffix[0].register_read_occurrence, Some(7));
+
+    let mut target = Solver::<B64>::new(&ctx);
+    target.start_transaction();
+    let target_arm = target.new_logical_arm(None);
+    target.import_arm_suffix(target_arm, suffix);
+    assert_eq!(target.export_arm_suffix(target_arm).unwrap()[0].register_read_occurrence, Some(7));
+}
+
+#[test]
+fn nested_remote_suffix_is_relative_to_the_savepoint_and_rolls_back_with_the_parent() {
+    configure_tastic(Tactic::Qfaufbv);
+    let loc = SourceLoc::unknown();
+    let ctx = Context::new(Config::new());
+    let mut receiver = Solver::<B64>::new(&ctx);
+    let parent_guard = receiver.declare_const(Ty::Bool, loc);
+    let child_guard = receiver.declare_const(Ty::Bool, loc);
+    let value = receiver.declare_const(Ty::Bool, loc);
+    let entry = receiver.arm_entry_checkpoint();
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    let remote_ctx = Context::new(config);
+    let mut remote = Solver::from_checkpoint(&remote_ctx, entry.clone());
+    let root = remote.start_transaction();
+    let parent = remote.new_logical_arm(None);
+    let suffix = remote.with_logical_arm(parent, |remote| {
+        remote.add_event(Event::Instr(Val::I64(10)));
+        remote.cycle_count();
+        let region = remote.start_transaction();
+        let child = remote.new_logical_arm(Some(parent));
+        remote.start_transaction_with_guard(Some(Var(child_guard)));
+        remote.with_logical_arm(child, |remote| {
+            remote.add_region_register_read(Event::ReadReg(Name::from_u32(40), vec![], Val::I64(4)), 7);
+            remote.cycle_count();
+            let alias = remote.define_const(Var(value), loc);
+            remote.assert(Var(alias));
+            remote.commit_transaction();
+        });
+        let suffix = remote.export_arm_suffix(child).unwrap();
+        assert_eq!(suffix.len(), 4);
+        assert!(suffix.iter().all(|item| item.guard == Some(Var(child_guard))));
+        remote.rollback_transaction(region);
+        suffix
+    });
+    remote.rollback_transaction(root);
+
+    let imported = Sym::from_u32(20);
+    let remote_symbol = suffix.iter().find_map(|item| item.event.defines()).unwrap();
+    let remap = SymRemap::from_pairs([(remote_symbol, imported)]);
+    let suffix: Vec<_> = suffix
+        .into_iter()
+        .map(|item| ArmSuffixEvent {
+            guard: item.guard.as_ref().map(|guard| remap.exp(guard)),
+            event: remap.event(&item.event),
+            ..item
+        })
+        .collect();
+    let reject_value = Not(Box::new(Var(value)));
+    let opposite_child = Not(Box::new(Var(child_guard)));
+    for commit in [false, true] {
+        let mut receiver = Solver::from_checkpoint(&ctx, entry.clone());
+        let root = receiver.start_transaction_with_guard(Some(Var(parent_guard)));
+        let parent = receiver.new_logical_arm(None);
+        let child = receiver.new_logical_arm(Some(parent));
+        let sibling = receiver.new_logical_arm(Some(parent));
+        receiver.with_logical_arm(parent, |receiver| {
+            receiver.cycle_count();
+            receiver.add_event(Event::Instr(Val::I64(10)));
+            receiver.start_transaction();
+            receiver.import_arm_suffix(child, suffix.iter().cloned());
+            assert_eq!(receiver.current_logical_arm(), Some(parent));
+            assert!(receiver.decls.contains_key(&imported));
+            let reject_in_child = And(Box::new(Var(child_guard)), Box::new(reject_value.clone()));
+            assert_eq!(receiver.check_sat_with(&reject_in_child, loc), Unsat);
+            assert_eq!(
+                receiver.check_sat_with(&And(Box::new(opposite_child.clone()), Box::new(reject_value.clone())), loc),
+                Sat
+            );
+            assert!(receiver.export_arm_suffix(sibling).is_none(), "兄弟臂不能导出远端臂的执行事件");
+            let snapshot = receiver.with_logical_arm(sibling, |s| s.arm_error_snapshot(sibling).0);
+            assert_eq!(snapshot.cycles, 1);
+            assert!(snapshot.trace().as_ref().unwrap().events_rev().all(|event| !matches!(event, Event::ReadReg(..))));
+            receiver.commit_transaction();
+            assert_eq!(receiver.get_cycle_count(), 2);
+            assert!(receiver.trace.head.is_empty(), "内层交付不能发布迹");
+            assert!(receiver.committed_transaction_events().is_empty());
+        });
+        if commit {
+            receiver.commit_transaction();
+            assert_eq!(receiver.get_cycle_count(), 2);
+            assert!(receiver.committed_transaction_events().iter().any(|(guard, event)| {
+                matches!(event, Event::ReadReg(..))
+                    && *guard == Some(And(Box::new(Var(parent_guard)), Box::new(Var(child_guard))))
+            }));
+        } else {
+            receiver.rollback_transaction(root);
+            assert_eq!(receiver.get_cycle_count(), 0);
+            assert!(!receiver.decls.contains_key(&imported));
+            assert!(receiver.transaction_events.is_empty());
+        }
+        let reject_in_parent_and_child =
+            And(Box::new(And(Box::new(Var(parent_guard)), Box::new(Var(child_guard)))), Box::new(reject_value.clone()));
+        assert_eq!(receiver.check_sat_with(&reject_in_parent_and_child, loc), if commit { Unsat } else { Sat });
+        let reject_in_other_parent = And(
+            Box::new(And(Box::new(Not(Box::new(Var(parent_guard)))), Box::new(Var(child_guard)))),
+            Box::new(reject_value.clone()),
+        );
+        assert_eq!(receiver.check_sat_with(&reject_in_other_parent, loc), Sat);
+    }
+}
+
+#[test]
+fn nested_remote_obligations_and_input_facts_use_the_local_ancestor_guard() {
+    configure_tastic(Tactic::Qfaufbv);
+    let loc = SourceLoc::unknown();
+    let ctx = Context::new(Config::new());
+    let remote_ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let parent = solver.declare_const(Ty::Bool, loc);
+    let child = solver.declare_const(Ty::Bool, loc);
+    let input_fact = solver.declare_const(Ty::Bool, loc);
+    let root = solver.start_transaction();
+    solver.with_deferred_region_queries(|solver| {
+        let owner = solver.new_logical_arm(None);
+        solver.start_transaction_with_guard(Some(Var(parent)));
+        solver.with_logical_arm(owner, |solver| {
+            let mut worker =
+                Solver::from_checkpoint(&remote_ctx, crate::executor::region_arm::capture_arm_entry_checkpoint(solver));
+            let remote_root = worker.start_transaction();
+            let (mut suffix, obligations) = worker.with_deferred_region_queries(|worker| {
+                let arm = worker.new_logical_arm(None);
+                worker.start_transaction_with_guard(Some(Var(child)));
+                worker.with_logical_arm(arm, |worker| {
+                    worker.defer_assertion(Var(parent), loc);
+                    worker.assert_region_input_fact(Var(input_fact));
+                    worker.commit_transaction();
+                });
+                (worker.export_arm_suffix(arm).unwrap(), worker.take_arm_assertions())
+            });
+            worker.rollback_transaction(remote_root);
+            let start = solver.next_join_symbol();
+            solver.reserve_join_symbols(start, worker.next_join_symbol());
+            let arm = solver.new_logical_arm(Some(owner));
+            solver.import_arm_assertions(obligations, &mut suffix);
+            solver.import_arm_suffix(arm, suffix);
+            solver.commit_transaction();
+        });
+        assert_eq!(solver.check_deferred_assertions(loc), Some(Unsat), "远端义务只覆盖父臂的到达域");
+
+        let sibling = And(Box::new(Not(Box::new(Var(parent)))), Box::new(Var(child)));
+        solver.start_transaction_with_guard(Some(sibling));
+        solver.defer_assertion(Var(input_fact), loc);
+        solver.commit_transaction();
+        assert_eq!(solver.check_deferred_assertions(loc), Some(Sat), "远端输入事实不能证明父臂外的义务");
+    });
+    solver.rollback_transaction(root);
+}
+
+#[test]
+fn nested_region_groups_remain_owned_by_the_parent_until_publication() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let root = solver.start_transaction();
+    solver.cycle_count();
+    let parent = solver.new_logical_arm(None);
+    let sibling = solver.new_logical_arm(None);
+    solver.with_logical_arm(parent, |solver| {
+        solver.start_transaction();
+        let a = solver.new_logical_arm(Some(parent));
+        let b = solver.new_logical_arm(Some(parent));
+        solver.with_logical_arm(a, |s| s.cycle_count());
+        solver.with_logical_arm(b, |s| s.add_event(Event::Instr(Val::I64(2))));
+        assert!(solver.commit_region_groups(&[a, b]).is_none());
+        assert_eq!(solver.transaction_depth(), 1);
+        assert!(solver.trace.head.is_empty());
+        assert_eq!(solver.with_logical_arm(a, |s| s.arm_error_snapshot(a).0).cycles, 2);
+        let own = solver.with_logical_arm(b, |s| s.arm_error_snapshot(b).0);
+        assert_eq!(own.cycles, 1);
+        assert!(own.trace().as_ref().unwrap().events_rev().any(|event| matches!(event, Event::Instr(Val::I64(2)))));
+    });
+    let sibling = solver.with_logical_arm(sibling, |s| s.arm_error_snapshot(sibling).0);
+    assert_eq!(sibling.cycles, 1);
+    assert!(sibling.trace().as_ref().unwrap().events_rev().all(|event| !matches!(event, Event::Instr(_))));
+    solver.rollback_transaction(root);
+    assert!(solver.trace.head.is_empty());
+    assert_eq!(solver.get_cycle_count(), 0);
+}
+
+#[test]
 fn smt_savepoint_three_levels_publish_events_in_order() {
     let ctx = Context::new(Config::new());
     for middle_commit in [false, true] {
@@ -105,7 +347,7 @@ fn smt_savepoint_restores_overwritten_symbols_and_attributes() {
     let function = solver.fresh();
     solver.add(DeclareFun(function, vec![Ty::Bool], Ty::Bool));
     let plain = solver.declare_const(Ty::BitVec(8), SourceLoc::unknown());
-    let ast = solver.decls[&sym].z3_ast;
+    let ast = solver.decls[&sym].ast().z3_ast;
     let fd = solver.func_decls[&function].z3_func_decl;
     let tx = solver.start_transaction();
     solver.add(DeclareConst(sym, Ty::Bool));
@@ -115,7 +357,7 @@ fn smt_savepoint_restores_overwritten_symbols_and_attributes() {
     assert!(solver.is_sail_bitvector(plain));
     solver.cycle_count();
     solver.rollback_transaction(tx);
-    assert_eq!(solver.decls[&sym].z3_ast, ast);
+    assert_eq!(solver.decls[&sym].ast().z3_ast, ast);
     assert_eq!(solver.func_decls[&function].z3_func_decl, fd);
     assert!(solver.is_sail_bitvector(sym));
     assert!(!solver.is_sail_bitvector(plain));
@@ -165,6 +407,7 @@ fn smt_savepoint_assert_after_inner_commit_is_buffered_in_parent() {
 
 #[test]
 fn smt_savepoint_restores_model_and_check_state() {
+    configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
     let sym = solver.declare_const(Ty::Bool, SourceLoc::unknown());
@@ -173,6 +416,7 @@ fn smt_savepoint_restores_model_and_check_state() {
     let original = solver.stashed_model;
     let outer = solver.start_transaction();
     solver.with_transaction_condition(&Not(Box::new(Var(sym))), |solver| {
+        assert!(!solver.has_stashed_model(), "臂内不能使用与臂条件矛盾的调用者模型");
         assert_eq!(solver.check_sat_with(&Var(other), SourceLoc::unknown()), Sat);
         let inner_model = solver.stashed_model;
         let inner = solver.start_transaction();
@@ -186,7 +430,9 @@ fn smt_savepoint_restores_model_and_check_state() {
         let mut model = solver.take_stashed_model().unwrap();
         assert_eq!(model.get_var(other).unwrap().unwrap_exp(), Bool(true));
     });
-    assert!(!solver.has_stashed_model());
+    // 只读臂退出时恢复调用者的见证和查询状态。
+    assert_eq!(solver.stashed_model, original);
+    assert!(solver.last_check_sat);
     solver.rollback_transaction(outer);
     assert_eq!(solver.stashed_model, original);
     assert!(solver.last_check_sat);
@@ -457,14 +703,25 @@ fn smt_rollback_direct_model_single_and_nested() {
 }
 
 #[test]
-#[should_panic(expected = "保存点嵌套深度超过上限")]
-fn smt_savepoint_depth_limit_panics() {
+fn region_util_savepoints_above_sixty_four_rollback_and_commit() {
+    configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
-    for depth in 0..=transaction::MAX_TRANSACTION_DEPTH {
+    let info = SourceLoc::unknown();
+    let flag = solver.declare_const(smtlib::Ty::Bool, info);
+    let outer = solver.start_transaction();
+    for depth in 1..96 {
         assert_eq!(solver.transaction_depth(), depth);
         solver.start_transaction();
     }
+    solver.assert(Var(flag));
+    while solver.transaction_depth() > 1 {
+        solver.commit_transaction();
+    }
+    assert_eq!(solver.check_sat_with(&Not(Box::new(Var(flag))), info), Unsat);
+    solver.rollback_transaction(outer);
+    assert_eq!(solver.transaction_depth(), 0);
+    assert_eq!(solver.check_sat_with(&Not(Box::new(Var(flag))), info), Sat);
 }
 
 // 条件查询使用真实 Z3，同时检查发布后的检查点重放，避免仅验证日志形状。
@@ -746,4 +1003,397 @@ fn smt_guarded_read_order_respects_guard_symbol_definition() {
     solver.commit_transaction();
     assert!(matches!(&solver.trace.head[1], Event::Smt(DeclareConst(sym, ..), ..) if *sym == guard));
     assert!(matches!(&solver.trace.head[2], Event::ReadReg(..)));
+}
+
+#[test]
+fn probe_transaction_snapshot_counts_guarded_assertions_without_solver_work() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let guard = solver.declare_const(smtlib::Ty::Bool, info);
+    let value = solver.declare_const(smtlib::Ty::Bool, info);
+    let outer = solver.start_transaction();
+    solver.start_transaction_with_guard(Some(Var(guard)));
+    solver.assert(Var(value));
+    let queries = test_query_count();
+    let before = solver.probe_transaction_snapshot();
+    assert_eq!(before["savepoint_count"], 2);
+    assert_eq!(before["buffered_assertion_count"], 1);
+    assert_eq!(before["prefix_assertions"][0]["nodes"], 1);
+    solver.commit_transaction();
+    let after = solver.probe_transaction_snapshot();
+    assert_eq!(after["savepoint_count"], 1);
+    assert_eq!(after["buffered_assertion_count"], 1);
+    assert_eq!(after["prefix_assertions"][0]["nodes"], 4);
+    assert_eq!(test_query_count(), queries, "诊断不得调用求解器");
+    assert_eq!(solver.transaction_depth(), 1, "诊断不得创建或丢弃保存点");
+    solver.rollback_transaction(outer);
+}
+
+#[test]
+fn logical_arm_interleaved_death_keeps_sibling_effects_and_frozen_obligations() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let a_reg = Name::from_u32(1);
+    let b_reg = Name::from_u32(2);
+    let child_reg = Name::from_u32(3);
+    for commit in [false, true] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let guard = solver.declare_const(Ty::Bool, info);
+        let root = solver.start_transaction();
+        solver.with_deferred_region_queries(|solver| {
+            let a = solver.new_logical_arm(None);
+            let b = solver.new_logical_arm(None);
+            let a_child = solver.new_logical_arm(Some(a));
+            solver.with_logical_arm(a, |solver| {
+                solver.with_transaction_condition(&Var(guard), |solver| {
+                    solver.cycle_count();
+                    solver.add_event(Event::WriteReg(a_reg, vec![], Val::Bool(true)));
+                    let required = solver.declare_const(Ty::Bool, info);
+                    solver.defer_assertion(Var(required), info);
+                });
+            });
+            solver.with_logical_arm(b, |solver| {
+                solver.with_transaction_condition(&Not(Box::new(Var(guard))), |solver| {
+                    solver.cycle_count();
+                    solver.add_event(Event::ReadReg(b_reg, vec![], Val::Bool(false)));
+                    // 原样发布 Cycle 事件不能被当成一次周期计数。
+                    solver.add_event(Event::Cycle);
+                });
+            });
+            solver.with_logical_arm(a_child, |solver| {
+                solver.with_transaction_condition(&Var(guard), |solver| {
+                    solver.cycle_count();
+                    solver.add_event(Event::WriteReg(child_reg, vec![], Val::Bool(true)));
+                });
+            });
+            solver.discard_logical_arm_effects(a);
+            solver.assert_region_exit(Not(Box::new(Var(guard))));
+            assert_eq!(solver.get_cycle_count(), 1);
+            assert_eq!(solver.check_deferred_assertions(info), Some(Sat), "后序死亡不能掩盖前序义务");
+        });
+        if commit {
+            solver.commit_transaction();
+            let events = solver.committed_transaction_events();
+            assert_eq!(events.iter().filter(|(_, e)| matches!(e, Event::Cycle)).count(), 2);
+            assert!(events.iter().any(|(g, e)| matches!(e, Event::ReadReg(r, ..) if *r==b_reg)
+                && g.as_ref() == Some(&Not(Box::new(Var(guard))))));
+            assert!(!events.iter().any(|(_, e)| matches!(e, Event::WriteReg(..))));
+            let point = checkpoint(&mut solver);
+            assert_eq!(Solver::from_checkpoint(&ctx, point).check_sat_with(&Var(guard), info), Unsat);
+        } else {
+            solver.rollback_transaction(root);
+            assert_eq!(solver.get_cycle_count(), 0);
+            assert_eq!(solver.check_sat_with(&Var(guard), info), Sat);
+        }
+    }
+}
+
+#[test]
+fn smt_savepoint_snapshots_only_declaration_changes_and_restores_nested_rebindings() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    for _ in 0..256 {
+        solver.declare_bitvector(8, info);
+    }
+    let value = solver.define_const(Bits64(B64::new(1, 8)), info);
+    let function = solver.fresh();
+    solver.add(DeclareFun(function, vec![Ty::Bool], Ty::Bool));
+    let original_function = solver.func_decls[&function].z3_func_decl;
+
+    let outer = solver.start_transaction();
+    assert_eq!(solver.probe_transaction_snapshot()["saved_decl_entries"], 0, "空保存点不应复制既有声明表");
+
+    solver.add(DefineConst(value, Bits64(B64::new(2, 8))));
+    let inner = solver.start_transaction();
+    solver.add(DefineConst(value, Bits64(B64::new(3, 8))));
+    solver.rollback_transaction(inner);
+    assert_eq!(solver.structural_i128(value), Some(2));
+
+    solver.start_transaction();
+    solver.add(DefineConst(value, Bits64(B64::new(4, 8))));
+    solver.add(DeclareFun(function, vec![Ty::Bool], Ty::BitVec(8)));
+    solver.mark_bitvector(value);
+    let added = solver.declare_bitvector(16, info);
+    solver.commit_transaction();
+    assert_eq!(solver.structural_i128(value), Some(4));
+    assert!(solver.is_sail_bitvector(value));
+    assert_ne!(solver.func_decls[&function].z3_func_decl, original_function);
+
+    solver.rollback_transaction(outer);
+    assert_eq!(solver.structural_i128(value), Some(1));
+    assert_eq!(solver.func_decls[&function].z3_func_decl, original_function);
+    assert!(!solver.is_sail_bitvector(value));
+    assert!(!solver.decls.contains_key(&added));
+    assert!(!solver.is_sail_bitvector(added));
+}
+
+fn arm_error_snapshot_fixture() -> (Checkpoint<B64>, Checkpoint<B64>, Sym) {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let flag = solver.declare_const(Ty::Bool, loc);
+    checkpoint(&mut solver);
+    let read = |region| Event::ReadMem {
+        value: Val::Bool(true),
+        read_kind: Val::Unit,
+        address: Val::Bits(B64::new(64, 64)),
+        bytes: 1,
+        tag_value: None,
+        opts: ReadOpts::default(),
+        region,
+    };
+    solver.start_transaction_with_guard(Some(Var(flag)));
+    solver.add_event(read("prefix"));
+    solver.commit_transaction();
+    solver.cycle_count();
+    let root = solver.start_transaction();
+    let left = solver.new_logical_arm(None);
+    let right = solver.new_logical_arm(None);
+    let (left, right) = solver.with_deferred_region_queries(|solver| {
+        let (left, left_guards) = solver.with_logical_arm(left, |solver| {
+            solver.with_transaction_condition(&Var(flag), |solver| {
+                solver.cycle_count();
+                solver.add_event(read("left"));
+            });
+            solver.with_transaction_condition(&Var(flag), |solver| solver.arm_error_snapshot(left))
+        });
+        let negative = Not(Box::new(Var(flag)));
+        let (right, right_guards) = solver.with_logical_arm(right, |solver| {
+            solver.with_transaction_condition(&negative, |solver| {
+                solver.add_event(read("right"));
+            });
+            solver.with_transaction_condition(&negative, |solver| solver.arm_error_snapshot(right))
+        });
+        assert_eq!(left_guards, [(1, Var(flag))]);
+        assert_eq!(right_guards, [(1, negative)]);
+        (left, right)
+    });
+    solver.rollback_transaction(root);
+    assert_eq!(left.cycles, 2);
+    assert_eq!(right.cycles, 1);
+    (left, right, flag)
+}
+
+#[test]
+fn arm_error_snapshots_share_growing_transaction_prefix() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    const M: usize = 257;
+    let mut counts = Vec::new();
+    for n in [4, 16, 64] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let root = solver.start_transaction();
+        let arm = solver.new_logical_arm(None);
+        let points = solver.with_logical_arm(arm, |solver| {
+            for i in 0..M {
+                solver.add_event(Event::Instr(Val::I64(i as i64)));
+            }
+            (0..n)
+                .map(|i| {
+                    solver.add_event(Event::Instr(Val::I64((M + i) as i64)));
+                    solver.arm_error_snapshot(arm).0
+                })
+                .collect::<Vec<_>>()
+        });
+        solver.rollback_transaction(root);
+        let mut unique = std::collections::HashSet::new();
+        for (i, point) in points.iter().enumerate() {
+            let trace = point.trace().as_ref().unwrap();
+            let events = trace.to_vec();
+            assert_eq!(events.len(), M + i + 1);
+            for (j, event) in events.into_iter().rev().enumerate() {
+                assert!(matches!(event, Event::Instr(Val::I64(v)) if *v == j as i64));
+                unique.insert(event as *const Event<B64>);
+            }
+        }
+        counts.push(unique.len());
+    }
+    assert_eq!(counts, [M + 4, M + 16, M + 64], "每个逻辑位置的事件在所有存活叶里只冻结一次");
+}
+
+#[test]
+fn arm_error_snapshots_freeze_rewritten_and_reused_slots() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let loc = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let flag = solver.declare_const(Ty::Bool, loc);
+    let root = solver.start_transaction();
+    let parent = solver.new_logical_arm(None);
+    let first = solver.new_logical_arm(Some(parent));
+    let second = solver.new_logical_arm(Some(parent));
+    solver.with_logical_arm(parent, |s| s.add_event(Event::Instr(Val::I64(0))));
+    let inner = solver.start_transaction();
+    let before = solver.with_logical_arm(first, |s| {
+        s.add_event(Event::Instr(Val::I64(1)));
+        s.with_transaction_condition(&Var(flag), |s| {
+            s.assert(Not(Box::new(Var(flag))));
+            s.arm_error_snapshot(first).0
+        })
+    });
+    let guarded = solver.with_logical_arm(first, |s| s.arm_error_snapshot(first).0);
+    solver.rollback_transaction(inner);
+    let value = solver.declare_const(Ty::BitVec(8), loc);
+    let after = solver.with_logical_arm(second, |s| {
+        s.add_event(Event::Instr(Val::I64(2)));
+        s.arm_error_snapshot(second).0
+    });
+    solver.mark_bitvector(value);
+    let tagged = solver.with_logical_arm(second, |s| s.arm_error_snapshot(second).0);
+    solver.rollback_transaction(root);
+    let labels = |point: &Checkpoint<B64>| {
+        point
+            .trace()
+            .as_ref()
+            .unwrap()
+            .head_events()
+            .filter_map(|e| if let Event::Instr(Val::I64(v)) = e { Some(*v) } else { None })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        [labels(&before), labels(&guarded), labels(&after), labels(&tagged)],
+        [vec![0, 1], vec![0, 1], vec![0, 2], vec![0, 2]]
+    );
+    assert_eq!(Solver::from_checkpoint(&ctx, before).check_sat(loc), Unsat);
+    let mut guarded = Solver::from_checkpoint(&ctx, guarded);
+    assert_eq!(guarded.check_sat_with(&Var(flag), loc), Unsat);
+    assert_eq!(guarded.check_sat_with(&Not(Box::new(Var(flag))), loc), Sat);
+    let mut replay = Solver::from_checkpoint(&ctx, after.clone());
+    assert!(!replay.is_sail_bitvector(value));
+    replay.mark_bitvector(value);
+    assert!(Solver::from_checkpoint(&ctx, checkpoint(&mut replay)).is_sail_bitvector(value));
+    assert!(!Solver::from_checkpoint(&ctx, after).is_sail_bitvector(value));
+    assert!(Solver::from_checkpoint(&ctx, tagged).is_sail_bitvector(value));
+}
+
+#[test]
+fn arm_error_snapshots_share_published_events() {
+    let (left, right, _) = arm_error_snapshot_fixture();
+    let read = |point: &Checkpoint<B64>| {
+        let event = point
+            .trace()
+            .as_ref()
+            .unwrap()
+            .to_vec()
+            .into_iter()
+            .find(|event| matches!(event, Event::ReadMem { region: "prefix", .. }))
+            .unwrap();
+        event as *const Event<B64>
+    };
+    assert_eq!(read(&left), read(&right), "同根错误叶只应持有一份事务前事件");
+}
+
+#[test]
+fn arm_error_snapshots_preserve_trace_cache_and_witness_bytes() {
+    use crate::executor::path_cache::{HeadPrefix, TracePlan, TraceReader, TraceWriter};
+
+    let (left, right, flag) = arm_error_snapshot_fixture();
+    let ctx = Context::new(Config::new());
+    let mut writer = TraceWriter::default();
+    let points = [writer.capture(&left), writer.capture(&right)];
+    let reader = TraceReader::new(&writer.segments);
+    let witness = |point| {
+        let mut replay = Solver::from_checkpoint(&ctx, point);
+        assert_eq!(replay.check_sat(SourceLoc::unknown()), Sat);
+        format!("{:?}", Model::new(&replay).get_val(&Val::Symbolic(flag)).unwrap())
+    };
+    let guards = [&left, &right].map(|point| {
+        point
+            .trace()
+            .as_ref()
+            .unwrap()
+            .events_with_guards_rev()
+            .map(|(event, guard)| format!("{event:?} @ {guard:?}"))
+            .collect::<Vec<_>>()
+    });
+    let mut plan = TracePlan::default();
+    assert_eq!([plan.capture(&left), plan.capture(&right)], points);
+    let linked = plan.segments().collect::<Vec<_>>();
+    assert!(matches!(&linked[1].head_prefix, Some(HeadPrefix::Define(events)) if events.len() == 2));
+    assert_eq!(linked[2].head_prefix, Some(HeadPrefix::Reference(1)));
+    let linked = TraceReader::from_linked(&linked);
+    let values = [witness(left), witness(right)];
+    assert_eq!(values, [witness(linked.restore(&points[0])), witness(linked.restore(&points[1]))]);
+    assert_eq!(values, [witness(reader.restore(&points[0])), witness(reader.restore(&points[1]))]);
+    let dto = (&points, &writer.segments);
+    let cache_json = serde_json::to_value(dto).unwrap();
+    let cache_bin = bincode::serialize(&dto).unwrap().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let actual = serde_json::json!({"cache": cache_json, "binary_hex": cache_bin, "events": guards, "witness": values});
+    assert_eq!(
+        serde_json::to_string_pretty(&actual).unwrap() + "\n",
+        include_str!("testdata/arm-error-snapshots.json")
+    );
+}
+
+#[test]
+fn region_arm_deferred_input_fact_and_exit_marker() {
+    configure_tastic(Tactic::Qfaufbv);
+    let info = SourceLoc::unknown();
+    let ctx = Context::new(Config::new());
+    let mut a = Solver::<B64>::new(&ctx);
+    let flag = a.declare_const(Ty::Bool, info);
+    let entry = a.arm_entry_checkpoint();
+    let execute_b = |b: &mut Solver<B64>| {
+        let arm = b.new_logical_arm(None);
+        b.start_transaction_with_guard(Some(Not(Box::new(Var(flag)))));
+        b.with_logical_arm(arm, |b| {
+            let value = b.declare_const(Ty::Bool, info);
+            b.defer_assertion(Var(value), info);
+            // 类型域事实在认证时全局有效，但仅在 B 的守卫内成立。
+            b.assert_region_input_fact(Var(value));
+            b.assert_region_exit(Bool(false));
+            b.commit_transaction();
+        });
+        arm
+    };
+    let certify = |solver: &mut Solver<B64>| {
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat), "类型域证明 B 的义务");
+        solver.defer_assertion(Var(flag), info);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Sat), "B 的正常出口不能裁掉根的反例");
+        solver.take_arm_assertions().unwrap()
+    };
+    let mut serial = Solver::from_checkpoint(&ctx, entry.clone());
+    let serial_root = serial.start_transaction();
+    let baseline = serial.with_deferred_region_queries(|serial| {
+        serial.assert_region_exit(Bool(false));
+        execute_b(serial);
+        certify(serial)
+    });
+    serial.rollback_transaction(serial_root);
+    let remote_ctx = Context::new(Config::new());
+    let mut b = Solver::from_checkpoint(&remote_ctx, entry);
+    let root = a.start_transaction();
+    let imported = a.with_deferred_region_queries(|a| {
+        a.assert_region_exit(Bool(false));
+        let local_start = a.next_join_symbol();
+        let remote_start = b.next_join_symbol();
+        let root_b = b.start_transaction();
+        let (mut suffix, mut deferred) = b.with_deferred_region_queries(|b| {
+            let arm = execute_b(b);
+            (b.export_arm_suffix(arm).unwrap(), b.take_arm_assertions().unwrap())
+        });
+        let remap = SymRemap::from_pairs(
+            (remote_start..b.next_join_symbol())
+                .enumerate()
+                .map(|(i, sym)| (Sym::from_u32(sym), Sym::from_u32(local_start + i as u32))),
+        );
+        b.rollback_transaction(root_b);
+        for item in &mut suffix {
+            item.event = remap.event(&item.event);
+            item.guard = item.guard.as_ref().map(|g| remap.exp(g));
+        }
+        deferred.remap_symbols(&remap);
+        let arm = a.new_logical_arm(None);
+        a.import_arm_assertions(Some(deferred), &mut suffix);
+        a.import_arm_suffix(arm, suffix);
+        certify(a)
+    });
+    a.rollback_transaction(root);
+    assert_eq!(baseline, imported, "逐项核对前序符号、错误条件符号、输入事实和出口标记");
 }

@@ -42,6 +42,7 @@ pub struct SmtCallSite {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SmtCallStats {
     pub calls: u64,
+    pub(crate) solver_checks: u64,
     pub wall: Duration,
     pub slowest: Option<SlowestSmtCall>,
     pub timeouts: u64,
@@ -54,6 +55,7 @@ impl SmtCallStats {
     pub const fn empty() -> Self {
         SmtCallStats {
             calls: 0,
+            solver_checks: 0,
             wall: Duration::ZERO,
             slowest: None,
             timeouts: 0,
@@ -64,6 +66,7 @@ impl SmtCallStats {
 
     pub fn record(&mut self, operation: SmtOperation, source_loc: SourceLoc, wall: Duration, timed_out: bool) {
         self.calls += 1;
+        self.solver_checks += u64::from(operation != SmtOperation::ModelEval);
         self.wall = self.wall.saturating_add(wall);
         if self.slowest.map_or(true, |slowest| wall > slowest.wall) {
             self.slowest = Some(SlowestSmtCall { operation, source_loc, wall });
@@ -122,7 +125,7 @@ pub struct PathTimeoutDiagnostic {
     pub smt_operation_limit: Option<Duration>,
     /// 这条路径累计执行的控制流步数（jump/goto/call）。死循环会让它无上界地增长，
     /// 而 Sail 里 trip count 具体的 `foreach` 只会给出与 num_elem 成比例的数量级。
-    pub control_flow_steps: u32,
+    pub control_flow_steps: u64,
     /// 撞上预算时停在哪条 IR 指令上，形如 `execute:1234`。
     pub position: String,
 }
@@ -269,7 +272,7 @@ impl SmtDumpNames {
         self.ir_names
             .get(&enum_id)
             .map(|name| format!("isla_{}__n{}", name, enum_id))
-            .unwrap_or_else(|| format!("isla_s{}", enum_id))
+            .unwrap_or_else(|| format!("isla_enum_n{}", enum_id))
     }
 
     pub(crate) fn enum_member_name(&self, enum_id: u32, member: usize, generated_symbol_id: u32) -> String {
@@ -277,7 +280,7 @@ impl SmtDumpNames {
             .get(&enum_id)
             .and_then(|members| members.get(member))
             .map(|name| format!("isla_{}__e{}_m{}", name, enum_id, member))
-            .unwrap_or_else(|| format!("isla_s{}", generated_symbol_id))
+            .unwrap_or_else(|| format!("isla_enum_e{}_m{}__s{}", enum_id, member, generated_symbol_id))
     }
 
     fn merge(&mut self, other: Self) {
@@ -351,6 +354,7 @@ impl fmt::Debug for TimeoutSmtDump {
 pub struct SmtTimeout {
     pub source_loc: SourceLoc,
     pub operation: SmtOperation,
+    pub query_purpose: &'static str,
     pub limit: Duration,
     pub operation_wall: Duration,
     pub dump: Arc<TimeoutSmtDump>,
@@ -415,6 +419,7 @@ mod tests {
     fn smt_stats(calls: u64, wall: u64, timeouts: u64, timeout_wall: u64, slowest: u64) -> SmtCallStats {
         SmtCallStats {
             calls,
+            solver_checks: calls,
             wall: secs(wall),
             slowest: Some(SlowestSmtCall {
                 operation: SmtOperation::CheckSatAssuming,

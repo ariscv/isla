@@ -35,7 +35,15 @@ impl<B: BV> Checkpoint<B> {
         Checkpoint {
             num: 1,
             next_var: self.next_var,
-            trace: Arc::new(Some(Trace { checkpoints: 0, head: events, tail: Arc::new(None) })),
+            trace: Arc::new(Some(Trace {
+                checkpoints: 0,
+                head: events,
+                event_guards: Vec::new(),
+                head_prefix: None,
+                projected: None,
+                tail: Arc::new(None),
+            })),
+            cycles: 0,
         }
     }
 }
@@ -119,7 +127,7 @@ fn shared_context_replay_preserves_independent_constraints_and_values() {
     original.assert_eq(Exp::Var(input), Exp::Bits64(B64::new(0x42, 8)));
     let cp = checkpoint(&mut original);
     let mut replay = Solver::from_checkpoint(original.context(), cp);
-    assert_eq!(original.decls.get(&value).unwrap().z3_ast, replay.decls.get(&value).unwrap().z3_ast);
+    assert_eq!(original.decls[&value].ast().z3_ast, replay.decls[&value].ast().z3_ast);
     replay.assert_eq(Exp::Var(input), Exp::Bits64(B64::new(0x43, 8)));
     assert_eq!(replay.check_sat(loc), SmtResult::Unsat);
     assert_eq!(original.check_sat(loc), SmtResult::Sat);

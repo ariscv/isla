@@ -113,6 +113,11 @@ where
 {
     use Val::*;
     match val {
+        Guarded(guard, values) => {
+            *guard = Sym { id: f(guard.id) };
+            renumber_val(&mut values.0, f);
+            renumber_val(&mut values.1, f);
+        }
         Symbolic(v) => *v = Sym { id: f(v.id) },
         MixedBits(segments) => segments.iter_mut().for_each(|segment| match segment {
             BitsSegment::Symbolic(v) => *v = Sym { id: f(v.id) },
@@ -240,6 +245,11 @@ fn uses_in_exp(uses: &mut HashMap<Sym, u32>, exp: &Exp<Sym>) {
 fn uses_in_value<B>(uses: &mut HashMap<Sym, u32>, val: &Val<B>) {
     use Val::*;
     match val {
+        Guarded(guard, values) => {
+            uses.insert(*guard, uses.get(guard).unwrap_or(&0) + 1);
+            uses_in_value(uses, &values.0);
+            uses_in_value(uses, &values.1);
+        }
         Symbolic(v) => {
             uses.insert(*v, uses.get(v).unwrap_or(&0) + 1);
         }
@@ -972,7 +982,7 @@ pub fn eval_carefully_part<B: BV, E: BorrowMut<Event<B>>>(
                 *exp = e.clone().eval();
                 match solver.check_sat_with(&Exp::Neq(Box::new(exp.clone()), Box::new(e.clone())), *info) {
                     Sat => panic!("Bad eval {:?} to {:?}", e, exp),
-                    Unknown => panic!("Difficult to check eval (!) {:?} to {:?}", e, exp),
+                    Unproven(cause) => panic!("无法检查 {e:?} 到 {exp:?} 的求值：{cause}"),
                     SmtResult::Error(error) => panic!("{}", crate::error::ExecError::Smt(error)),
                     Unsat => (),
                 };
@@ -985,7 +995,7 @@ pub fn eval_carefully_part<B: BV, E: BorrowMut<Event<B>>>(
                 *exp = e.clone().eval();
                 match solver.check_sat_with(&Exp::Neq(Box::new(exp.clone()), Box::new(e.clone())), *info) {
                     Sat => panic!("Bad eval {:?} to {:?}", e, exp),
-                    Unknown => panic!("Difficult to check eval (!) {:?} to {:?}", e, exp),
+                    Unproven(cause) => panic!("无法检查 {e:?} 到 {exp:?} 的求值：{cause}"),
                     SmtResult::Error(error) => panic!("{}", crate::error::ExecError::Smt(error)),
                     Unsat => (),
                 }
@@ -1376,6 +1386,10 @@ impl WriteVar for Loc<String> {
                             l = loc
                         }
                         Loc::Addr(loc) => l = loc,
+                        Loc::Index(loc, index) => {
+                            write!(buf, "(_ index {}) ", index)?;
+                            l = loc;
+                        }
                     }
                 }
                 write!(buf, "))")

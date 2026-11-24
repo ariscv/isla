@@ -121,7 +121,7 @@ fn region_m2_retained_unread_initial_is_published_without_read_event() {
 
 #[test]
 fn region_m2_long_finite_callee_preserves_masked_state_in_one_path() {
-    for (steps, expected_paths) in [(4200, 1), (9000, 2)] {
+    for (steps, expected_paths) in [(4200, 1), (9000, 1)] {
         let mut shared = empty_shared_state();
         shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
         let reg = shared.symtab.intern("zstate");
@@ -182,7 +182,9 @@ fn region_m2_vector_update_preflight_and_merge() {
     let program = diamond(update(0), update(1), vec![Instr::End]);
     let summaries = region_summary::function_effect_summaries(&shared, true);
     for (pc, instruction) in program.iter().enumerate() {
-        assert!(region_summary::instruction_effect(TOP_LEVEL_LET, pc, instruction, &shared, &summaries).is_none());
+        assert!(
+            region_summary::instruction_effect(TOP_LEVEL_LET, pc, instruction, &shared, &summaries, false).is_none()
+        );
     }
     let initial = Val::Vector(vec![Val::Bool(false), Val::Bool(false)]);
     let configure = |frame: &mut LocalFrame<'static, B64>| {
@@ -310,12 +312,37 @@ fn check_vector_update_error_rollback(symbolic_index: bool) {
         info(),
     )
     .unwrap();
-    assert!(matches!(outcome, region_merge::RegionResult::Rejected));
     let report = shared.execution_stats.merge_json();
-    assert_eq!(report["candidate_attempts"], 1, "必须通过静态预检并在运行时拒绝");
-    let reason = if symbolic_index { "retry_operand" } else { "incompatible_state" };
-    assert_eq!(report["failure_reasons"][reason], 1);
+    assert_eq!(report["candidate_attempts"], 1, "必须通过静态预检");
     assert_eq!(solver.transaction_depth(), 0);
+    if !symbolic_index {
+        assert!(matches!(outcome, region_merge::RegionResult::Merged));
+        assert_eq!(frame.regs().get_last_if_initialized(reg), Some(&Val::Bool(false)));
+        assert!(solver.check_sat_with(&smtlib::Exp::Var(condition), info()).is_unsat().unwrap());
+        let leaf = queue.pop().expect("必须交付独立的越界错误");
+        let failed = unfreeze_frame(&leaf.frame);
+        assert!(matches!(failed.arm_error(), Some(ExecError::OutOfBounds("vector_update"))));
+        assert!(failed.arm_error_certified());
+        assert_eq!(failed.regs().get_last_if_initialized(reg), Some(&Val::Bool(true)));
+        let mut replay = Solver::from_checkpoint(&context, leaf.checkpoint);
+        let (constraint, _) = leaf.fork_cond.unwrap();
+        replay.add(constraint);
+        assert!(replay.check_sat(info()).is_sat().unwrap());
+        assert!(replay
+            .check_sat_with(&smtlib::Exp::Not(Box::new(smtlib::Exp::Var(condition))), info())
+            .is_unsat()
+            .unwrap());
+        assert!(replay
+            .trace()
+            .to_vec()
+            .iter()
+            .any(|event| matches!(event, Event::WriteReg(name, _, Val::Bool(true)) if *name == reg)));
+        assert!(queue.is_empty());
+        return;
+    }
+    assert!(matches!(outcome, region_merge::RegionResult::Rejected));
+    assert_eq!(report["failure_reasons"]["SpeculativeRejectReason::RetryOperand"], 1);
+
     assert_eq!(solver.trace().to_vec().len(), before, "回滚不得泄漏定义和寄存器事件");
     assert_eq!(frame.pc, 0);
     assert_eq!(frame.regs().get_last_if_initialized(reg), Some(&Val::Bool(false)));
@@ -351,7 +378,12 @@ fn region_m2_vector_update_symbolic_length_rollback() {
 }
 
 #[test]
-fn region_m2_vector_update_out_of_bounds_rollback() {
+fn region_m2_vector_update_out_of_bounds_keeps_error_leaf() {
+    if !run_in_diagnostics_process(concat!(module_path!(), "::region_m2_vector_update_out_of_bounds_keeps_error_leaf"))
+    {
+        return;
+    }
+    crate::config::RegionOptions { arm_error_leaf: true, ..Default::default() }.configure();
     check_vector_update_error_rollback(false);
 }
 
@@ -535,16 +567,31 @@ fn region_m2_read_footprint_topology_and_write_cycle() {
         check(diamond(vec![read(regs[0]), read(regs[1])], vec![read(regs[1]), read(regs[2])], finish()), &shared, 1);
     assert_eq!(paths[0].records.last().unwrap().single_arm_reads.len(), 2);
     assert_eq!(paths[0].events.iter().filter(|event| matches!(event, Event::ReadReg(..))).count(), 3);
-    // 相反的共同读取和相反的写入偏序分别形成环，都必须拒绝。
+    // 相反的共同读取和写入次序只在严格模式触发拒绝。
     for write in [false, true] {
         let access = |reg| if write { Instr::Copy(Loc::Id(reg), Exp::Bool(true), info()) } else { read(reg) };
         let program = diamond(vec![access(regs[0]), access(regs[1])], vec![access(regs[1]), access(regs[0])], finish());
-        let forked = run(program.clone(), &shared, 1, false, |_| ());
-        let merged = run(program, &shared, 1, true, |_| ());
-        assert_eq!(equivalent_paths(&forked, &merged, 1, true), (2, 2));
-        equivalent_register_paths(&forked, &merged, 1);
+        let configure = |frame: &mut LocalFrame<'static, B64>| {
+            for reg in &regs {
+                frame.regs_mut().assign(*reg, Val::Bool(false), &shared);
+            }
+        };
+        let forked = run(program.clone(), &shared, 1, false, configure);
+        for ordered_events in [false, true] {
+            let mut limits = ExecutionLimits::default().with_region_global_state(true);
+            limits.ordered_events = ordered_events;
+            check_organizers(program.clone(), &shared, 1, limits, configure, |merged| {
+                assert_eq!(equivalent_paths(&forked, merged, 1, true), (2, if ordered_events { 2 } else { 1 }));
+                equivalent_register_paths(&forked, merged, 1);
+            });
+        }
     }
-    assert!(shared.execution_stats.merge_json()["failure_reasons"]["register_sequence"].as_u64().unwrap() >= 2);
+    assert!(
+        shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::RegisterSequence"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
 }
 
 #[test]
@@ -632,7 +679,7 @@ fn region_m2_nested_conditional_write_then_outer_read() {
 }
 
 #[test]
-fn region_m2_relaxed_and_address_writes_remain_rejected() {
+fn region_m2_address_writes_remain_rejected_and_relaxed_obeys_event_policy() {
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let reg = shared.symtab.intern("zstate");
@@ -650,17 +697,52 @@ fn region_m2_relaxed_and_address_writes_remain_rejected() {
         );
         let configure = |frame: &mut LocalFrame<'static, B64>| {
             frame.vars_mut().insert(reference, UVal::Init(Val::Ref(reg)));
-            if !address {
-                frame.regs_mut().insert(reg, true, UVal::Init(Val::Bool(false)));
-            }
+            frame.regs_mut().insert(reg, !address, UVal::Init(Val::Bool(false)));
         };
         let forked = run(program.clone(), &shared, 1, false, configure);
-        let merged = run(program, &shared, 1, true, configure);
-        assert_eq!(equivalent_paths(&forked, &merged, 1, true), (2, 2));
-        equivalent_register_paths(&forked, &merged, 1);
-        assert!(merged.iter().all(|path| path.records.is_empty()));
+        for ordered_events in [false, true] {
+            let mut limits = ExecutionLimits::default().with_region_global_state(true);
+            limits.ordered_events = ordered_events;
+            check_organizers(program.clone(), &shared, 1, limits, configure, |merged| {
+                assert_eq!(
+                    equivalent_paths(&forked, merged, 1, true),
+                    (2, if address || ordered_events { 2 } else { 1 })
+                );
+                equivalent_register_paths(&forked, merged, 1);
+            });
+        }
     }
-    assert!(shared.execution_stats.merge_json()["failure_reasons"]["relaxed_register"].as_u64().unwrap() > 0);
+    assert!(
+        shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::RelaxedRegister"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+}
+
+#[test]
+fn region_unordered_relaxed_reads_latest_even_when_history_is_visible() {
+    let mut shared = empty_shared_state();
+    let reg = shared.symtab.intern("zrelaxed_latest");
+    shared.registers.insert(reg, Ty::Bool);
+    let read = Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), info());
+    let program =
+        diamond(vec![read.clone()], vec![Instr::Copy(Loc::Id(reg), Exp::Bool(false), info()), read], vec![Instr::End]);
+    // 顺序寄存器的普通执行给出同一个“最新值”关系。
+    let reference = run(program.clone(), &shared, 1, false, |frame| {
+        frame.regs_mut().assign(reg, Val::Bool(true), &shared);
+    });
+    let configure = |frame: &mut LocalFrame<'static, B64>| {
+        frame.regs_mut().insert(reg, true, UVal::Init(Val::Bool(false)));
+        frame.regs_mut().assign(reg, Val::Bool(true), &shared);
+        frame.regs_mut().forget_last_reads();
+    };
+    check_organizers(program, &shared, 1, ExecutionLimits::default(), configure, |merged| {
+        assert_eq!(equivalent_paths(&reference, merged, 1, true), (2, 1));
+        equivalent_register_paths(&reference, merged, 1);
+        assert!(merged[0].registers.has_old_writes(reg), "无序合并仍需保留区域之外可能读到的历史");
+        assert_eq!(merged[0].events.iter().filter(|event| matches!(event, Event::ReadReg(..))).count(), 1);
+    });
 }
 
 #[test]
@@ -839,7 +921,13 @@ fn region_m2_pre_state_read_after_nested_join_widens_footprint_guard() {
         Instr::End,
     ];
     let forked = run(program.clone(), &shared, 2, false, |_| ());
+    use crate::executor::region_engine::{READ_FOOTPRINT_INPUTS, READ_FOOTPRINT_VISITS};
+    READ_FOOTPRINT_INPUTS.set(0);
+    READ_FOOTPRINT_VISITS.set(0);
     let merged = run(program, &shared, 2, true, |_| ());
+    let inputs = READ_FOOTPRINT_INPUTS.get();
+    assert!(inputs > 0, "夹具必须经过前态读取汇合");
+    assert_eq!(READ_FOOTPRINT_VISITS.get(), inputs, "确定单臂读取时无需重扫任一臂");
     assert_eq!(equivalent_paths(&forked, &merged, 2, true), (3, 1));
     equivalent_register_paths(&forked, &merged, 2);
     let root = merged[0].records.iter().find(|record| record.parent_record.is_none()).unwrap();
@@ -925,7 +1013,8 @@ fn region_m2_sequential_joins_keep_read_footprint_linear() {
     let function = shared.symtab.intern("zsequential_joins");
     let parameter = test_name(993);
     shared.registers.insert(reg, Ty::Bool);
-    let mut body = vec![Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), info())];
+    let read = Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), info());
+    let mut body = vec![read.clone(), read];
     // 一个外层推演内有连续的小菱形；没有新增读取，也没有新增输入。
     // 原实现每次汇合都把继承的同一读取条件复制两遍。
     for _ in 0..8 {
@@ -949,10 +1038,13 @@ fn region_m2_sequential_joins_keep_read_footprint_linear() {
     assert_eq!(equivalent_paths(&forked, &merged, 2, true), (3, 1));
     let root = merged[0].records.iter().find(|record| record.parent_record.is_none()).unwrap();
     let read = root.single_arm_reads.iter().find(|read| read.register == reg).unwrap();
-    let mut guard = read.guard.clone();
-    let mut nodes = 0;
-    guard.modify(&mut |_| nodes += 1);
-    assert!(nodes <= 32, "8次汇合没有新读取，条件却膨胀为{nodes}个节点");
+    assert_eq!(read.guard, smtlib::Exp::Var(root.condition), "同臂重复读取与继承的相同守卫应复用原条件");
+    assert!(
+        !merged[0].events.iter().any(|event| matches!(
+            event, Event::Smt(smtlib::Def::DefineConst(_, smtlib::Exp::Or(a, b)), ..) if a == b
+        )),
+        "没有新的可达读取时不应为相同守卫创建定义"
+    );
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
     let inputs: Vec<_> = (0..2).map(|_| solver.declare_const(smtlib::Ty::Bool, info())).collect();
@@ -967,4 +1059,42 @@ fn region_m2_sequential_joins_keep_read_footprint_linear() {
             .unwrap(),
         "共享条件必须精确保留外层读取守卫"
     );
+}
+
+#[test]
+fn region_m2_register_bindings_share_read_only_clones() {
+    let mut shared = empty_shared_state();
+    let strict = shared.symtab.intern("zstrict");
+    let relaxed = shared.symtab.intern("zrelaxed");
+    let unset = shared.symtab.intern("zunset");
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let mut original = RegisterBindings::new();
+    original.insert(strict, false, UVal::Init(Val::Bool(false)));
+    original.insert(relaxed, true, UVal::Init(Val::Bool(false)));
+    original.insert(unset, false, UVal::Uninit(&Ty::Bool));
+    let mut arm = original.clone();
+    assert!(std::ptr::eq(
+        original.get_last_if_initialized(strict).unwrap(),
+        arm.get(strict, &shared, &mut solver, info()).unwrap().unwrap(),
+    ));
+    assert!(std::ptr::eq(
+        original.get_last_if_initialized(relaxed).unwrap(),
+        arm.get_latest(relaxed, &shared, &mut solver, info()).unwrap().unwrap(),
+    ));
+
+    assert!(matches!(arm.get_latest(unset, &shared, &mut solver, info()).unwrap(), Some(Val::Symbolic(_))));
+    assert!(original.get_last_if_initialized(unset).is_none());
+    arm.assign(strict, Val::Bool(true), &shared);
+    assert_eq!(original.get_last_if_initialized(strict), Some(&Val::Bool(false)));
+    assert_eq!(arm.get_last_if_initialized(strict), Some(&Val::Bool(true)));
+
+    // 普通松弛读仍保存所选的值，且写入历史与父帧隔离。
+    assert_eq!(
+        original.iter().find(|(name, _)| **name == relaxed).unwrap().1.read_old_if_initialized().unwrap().len(),
+        0
+    );
+    arm.assign(relaxed, Val::Bool(true), &shared);
+    assert_eq!(arm.get(relaxed, &shared, &mut solver, info()).unwrap(), Some(&Val::Bool(true)));
+    assert_eq!(original.get(relaxed, &shared, &mut solver, info()).unwrap(), Some(&Val::Bool(false)));
 }

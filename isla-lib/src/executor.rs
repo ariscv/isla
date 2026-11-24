@@ -31,6 +31,7 @@
 
 //! This module implements the core of the symbolic execution engine.
 
+use crate::executor::stats::region_cost as cost;
 use crossbeam::deque::{Injector, Steal, Stealer, Worker};
 use crossbeam::queue::SegQueue;
 use std::borrow::Cow;
@@ -58,15 +59,21 @@ use crate::source_loc::SourceLoc;
 use crate::timeout::PathTimeoutDiagnostic;
 use crate::zencode;
 
+pub(crate) mod concrete_values;
 mod execution_limits;
 mod frame;
+mod merge_history;
 mod merge_record;
+pub mod model_exception;
 pub mod path_cache;
 mod path_timing;
+pub(crate) mod region_arm;
+mod region_engine;
 mod region_merge;
 mod region_summary;
 pub mod samples;
-pub use merge_record::{GuardedRegisterRead, MergeEnumeration, RegionMergeRecord};
+pub use merge_history::MergeHistory;
+pub use merge_record::{GuardedRegisterRead, MergeEnumeration, RegionMergeRecord, RegionRecordOutcome};
 pub use region_merge::validate_force_regions;
 mod speculation;
 pub mod stats;
@@ -82,6 +89,7 @@ pub use frame::{backtrace_string, freeze_frame, unfreeze_frame, Backtrace, Frame
 use frame::{pop_call_stack, push_call_stack};
 use path_timing::PathTimeout;
 pub use speculation::{SpeculationMode, SpeculationStats, SpeculativeRejectReason, FORCE_MERGE_EXIT_CODE};
+use stats::path_account;
 pub use task::{StopAction, StopConditions, Task, TaskId, TaskInterrupt, TaskState, WriteSet};
 
 /// Gets a value from a variable `Bindings` map. Note that this function is set up to handle the
@@ -132,6 +140,22 @@ fn get_and_initialize<'state, 'ir, B: BV>(
     })
 }
 
+/// 正常执行和有序区域保留模型规定的寄存器读，无序区域读当前臂的最新赋值。
+fn read_register<'a, 'ir, B: BV>(
+    regs: &'a mut RegisterBindings<'ir, B>,
+    access: Option<&region_merge::AccessLog<B>>,
+    id: Name,
+    shared: &SharedState<'ir, B>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Option<&'a Val<B>>, ExecError> {
+    if access.is_some_and(|log| !log.ordered_events) {
+        regs.get_latest(id, shared, solver, info)
+    } else {
+        regs.get(id, shared, solver, info)
+    }
+}
+
 fn get_id_and_initialize<'state, 'ir, B: BV>(
     id: Name,
     local_state: &'state mut LocalState<'ir, B>,
@@ -154,25 +178,32 @@ fn get_id_and_initialize<'state, 'ir, B: BV>(
             info,
         )? {
             Some(value) => Borrowed(value),
-            None => match local_state.regs.get(id, shared_state, solver, info)? {
+            None => match read_register(
+                &mut local_state.regs,
+                local_state.speculative_access.as_ref(),
+                id,
+                shared_state,
+                solver,
+                info,
+            )? {
                 Some(value) => {
                     if let Some(access) = &mut local_state.speculative_access {
                         if !access.writes.modified_regs.contains(&id) {
                             access.initial_registers.entry(id).or_insert_with(|| value.clone());
                         }
                     }
-                    let publish_read = if !for_write {
+                    if !for_write {
+                        stats::call_census::read(local_state.call_instance, id, value, &shared_state.symtab);
+                    }
+                    if !for_write {
+                        let traced = !shared_state.untraced_registers.contains(&id);
                         match &mut local_state.speculative_access {
-                            Some(access) => access.record_read(id, accessor.to_vec(), value.clone())?,
-                            None => true,
+                            Some(access) => access.record_read(id, accessor.to_vec(), value, traced, solver)?,
+                            None if traced => {
+                                solver.add_event(Event::ReadReg(id, accessor.to_vec(), value.clone()));
+                            }
+                            None => (),
                         }
-                    } else {
-                        false
-                    };
-                    let symbol = zencode::decode(shared_state.symtab.to_str(id));
-                    // HACK: Don't store the entire TLB in the trace
-                    if publish_read && symbol != "_TLB" {
-                        solver.add_event(Event::ReadReg(id, accessor.to_vec(), value.clone()));
                     }
                     Borrowed(value)
                 }
@@ -228,6 +259,17 @@ fn get_loc_and_initialize<'ir, B: BV>(
                 }
             } else {
                 panic!("Struct expression did not evaluate to a struct")
+            }
+        }
+        Loc::Index(loc, index) => {
+            // 配置表达式读取向量元素时，寄存器事件记录整个寄存器。
+            let vector =
+                get_loc_and_initialize(loc, local_state, shared_state, solver, &mut Vec::new(), info, for_write)?;
+            match vector {
+                Val::Vector(values) => {
+                    values.into_iter().nth(*index as usize).ok_or(ExecError::OutOfBounds("约束的向量下标"))?
+                }
+                _ => return Err(ExecError::Type("约束的下标引用需要向量".to_string(), info)),
             }
         }
         _ => panic!("Cannot get_loc_and_initialize"),
@@ -314,13 +356,15 @@ fn read_register_from_vector<'ir, B: BV>(
                 if regs.len() == 1 {
                     let zero = Eq(Box::new(Var(v)), Box::new(primop::smt_zeros(i128::from(len))));
                     let nonzero = Neq(Box::new(Var(v)), Box::new(primop::smt_zeros(i128::from(len))));
-                    let zero_sat = !solver.check_sat_with(&zero, info).is_unsat()?;
-                    let nonzero_sat = !solver.check_sat_with(&nonzero, info).is_unsat()?;
-                    if zero_sat && nonzero_sat {
-                        return Err(ExecError::SymbolicLength("read_register_from_vector", info));
-                    }
-                    if !zero_sat {
-                        return Err(ExecError::Type(invalid_index_argument.to_string(), info));
+                    if !solver.no_smt_safety(&zero, info) {
+                        let zero_sat = !solver.check_sat_with(&zero, info).is_unsat()?;
+                        let nonzero_sat = !solver.check_sat_with(&nonzero, info).is_unsat()?;
+                        if zero_sat && nonzero_sat {
+                            return Err(ExecError::SymbolicLength("read_register_from_vector", info));
+                        }
+                        if !zero_sat {
+                            return Err(ExecError::Type(invalid_index_argument.to_string(), info));
+                        }
                     }
                     ConcreteIndex(0)
                 } else {
@@ -328,14 +372,26 @@ fn read_register_from_vector<'ir, B: BV>(
                     if !(len < 128 && (1u128 << len) <= regs.len() as u128) {
                         let limit = smtlib::bits64(regs.len() as u64, len);
                         let in_bounds = Bvult(Box::new(Var(v)), Box::new(limit.clone()));
-                        let out_of_bounds = Bvuge(Box::new(Var(v)), Box::new(limit));
-                        let in_bounds_sat = !solver.check_sat_with(&in_bounds, info).is_unsat()?;
-                        let out_of_bounds_sat = !solver.check_sat_with(&out_of_bounds, info).is_unsat()?;
-                        if in_bounds_sat && out_of_bounds_sat {
-                            return Err(ExecError::SymbolicLength("read_register_from_vector", info));
-                        }
-                        if !in_bounds_sat {
-                            return Err(ExecError::Type(invalid_index_argument.to_string(), info));
+                        if solver.region_queries_deferred() {
+                            // 区域内不能用 general 查询判定范围；把原始位宽的安全条件登记为
+                            // 出口义务。defer_safety_check 同时在当前路径假设该条件，使随后
+                            // 的截断和 31 路 ITE 与普通路径相同；出口不能证明时区域仍会拒绝。
+                            assert!(solver.defer_safety_check(&in_bounds, true, "register_index_obligation", info));
+                        } else {
+                            let out_of_bounds = Bvuge(Box::new(Var(v)), Box::new(limit));
+                            let in_bounds_sat = solver
+                                .check_candidate_sat_with(&in_bounds, info)
+                                .map(|result| result.is_sat())
+                                .transpose()?
+                                .unwrap_or(true);
+                            let out_of_bounds_sat = !solver.no_smt_safety(&in_bounds, info)
+                                && !solver.check_sat_with(&out_of_bounds, info).is_unsat()?;
+                            if in_bounds_sat && out_of_bounds_sat {
+                                return Err(ExecError::SymbolicLength("read_register_from_vector", info));
+                            }
+                            if !in_bounds_sat {
+                                return Err(ExecError::Type(invalid_index_argument.to_string(), info));
+                            }
                         }
                     }
                     let v = fix_index_length(v, len, rib, solver, info);
@@ -354,31 +410,54 @@ fn read_register_from_vector<'ir, B: BV>(
     match index {
         ConcreteIndex(i) => {
             // This unwrap should be same as all register references must point to value registers
-            let value = local_state.regs.get(regs[i], shared_state, solver, info)?.unwrap().clone();
-            let publish = region_merge::record_read(local_state, regs[i], Vec::new(), value.clone())?;
-            if publish {
-                solver.add_event(Event::ReadReg(regs[i], Vec::new(), value.clone()));
-            }
+            let value = read_register(
+                &mut local_state.regs,
+                local_state.speculative_access.as_ref(),
+                regs[i],
+                shared_state,
+                solver,
+                info,
+            )?
+            .unwrap()
+            .clone();
+            stats::call_census::read(local_state.call_instance, regs[i], &value, &shared_state.symtab);
+            region_merge::record_read(local_state, regs[i], Vec::new(), &value, solver)?;
             Ok(value)
         }
         SymbolicIndex(i) => {
             // See above case for unwrap safety
-            let mut chain = local_state.regs.get(regs[0], shared_state, solver, info)?.unwrap().clone();
-            if local_state.speculative_access.is_some()
-                && region_merge::record_read(local_state, regs[0], Vec::new(), chain.clone())?
-            {
-                solver.add_event(Event::ReadReg(regs[0], Vec::new(), chain.clone()));
+            let mut chain = read_register(
+                &mut local_state.regs,
+                local_state.speculative_access.as_ref(),
+                regs[0],
+                shared_state,
+                solver,
+                info,
+            )?
+            .unwrap()
+            .clone();
+            stats::call_census::read(local_state.call_instance, regs[0], &chain, &shared_state.symtab);
+            if let Some(access) = &mut local_state.speculative_access {
+                access.record_read(regs[0], Vec::new(), &chain, true, solver)?;
             }
             let mut reg_values = vec![chain.clone()];
             for (j, reg) in regs[1..].iter().enumerate() {
                 let choice = solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
                     solver.define_const(Eq(Box::new(Var(i)), Box::new(Bits64(B64::new((j + 1) as u64, rib)))), info)
                 });
-                let value = local_state.regs.get(*reg, shared_state, solver, info)?.unwrap().clone();
-                if local_state.speculative_access.is_some()
-                    && region_merge::record_read(local_state, *reg, Vec::new(), value.clone())?
-                {
-                    solver.add_event(Event::ReadReg(*reg, Vec::new(), value.clone()));
+                let value = read_register(
+                    &mut local_state.regs,
+                    local_state.speculative_access.as_ref(),
+                    *reg,
+                    shared_state,
+                    solver,
+                    info,
+                )?
+                .unwrap()
+                .clone();
+                stats::call_census::read(local_state.call_instance, *reg, &value, &shared_state.symtab);
+                if let Some(access) = &mut local_state.speculative_access {
+                    access.record_read(*reg, Vec::new(), &value, true, solver)?;
                 }
                 reg_values.push(value.clone());
                 chain = match solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
@@ -482,13 +561,15 @@ fn write_register_from_vector<'ir, B: BV>(
                 if regs.len() == 1 {
                     let zero = Eq(Box::new(Var(v)), Box::new(primop::smt_zeros(i128::from(len))));
                     let nonzero = Neq(Box::new(Var(v)), Box::new(primop::smt_zeros(i128::from(len))));
-                    let zero_sat = !solver.check_sat_with(&zero, info).is_unsat()?;
-                    let nonzero_sat = !solver.check_sat_with(&nonzero, info).is_unsat()?;
-                    if zero_sat && nonzero_sat {
-                        return Err(ExecError::SymbolicLength("write_register_from_vector", info));
-                    }
-                    if !zero_sat {
-                        return Err(ExecError::Type(invalid_index_argument.to_string(), info));
+                    if !solver.no_smt_safety(&zero, info) {
+                        let zero_sat = !solver.check_sat_with(&zero, info).is_unsat()?;
+                        let nonzero_sat = !solver.check_sat_with(&nonzero, info).is_unsat()?;
+                        if zero_sat && nonzero_sat {
+                            return Err(ExecError::SymbolicLength("write_register_from_vector", info));
+                        }
+                        if !zero_sat {
+                            return Err(ExecError::Type(invalid_index_argument.to_string(), info));
+                        }
                     }
                     ConcreteIndex(0)
                 } else {
@@ -497,8 +578,13 @@ fn write_register_from_vector<'ir, B: BV>(
                         let limit = smtlib::bits64(regs.len() as u64, len);
                         let in_bounds = Bvult(Box::new(Var(v)), Box::new(limit.clone()));
                         let out_of_bounds = Bvuge(Box::new(Var(v)), Box::new(limit));
-                        let in_bounds_sat = !solver.check_sat_with(&in_bounds, info).is_unsat()?;
-                        let out_of_bounds_sat = !solver.check_sat_with(&out_of_bounds, info).is_unsat()?;
+                        let in_bounds_sat = solver
+                            .check_candidate_sat_with(&in_bounds, info)
+                            .map(|result| result.is_sat())
+                            .transpose()?
+                            .unwrap_or(true);
+                        let out_of_bounds_sat = !solver.no_smt_safety(&in_bounds, info)
+                            && !solver.check_sat_with(&out_of_bounds, info).is_unsat()?;
                         if in_bounds_sat && out_of_bounds_sat {
                             return Err(ExecError::SymbolicLength("write_register_from_vector", info));
                         }
@@ -555,7 +641,16 @@ fn write_register_from_vector<'ir, B: BV>(
                 });
                 let current_value = match updates.get(reg) {
                     Some(value) => value.clone(),
-                    None => local_state.regs.get(*reg, shared_state, solver, info)?.unwrap().clone(),
+                    None => read_register(
+                        &mut local_state.regs,
+                        local_state.speculative_access.as_ref(),
+                        *reg,
+                        shared_state,
+                        solver,
+                        info,
+                    )?
+                    .unwrap()
+                    .clone(),
                 };
                 if let Some(access) = &mut local_state.speculative_access {
                     access.initial_registers.entry(*reg).or_insert_with(|| current_value.clone());
@@ -637,6 +732,14 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
             for arg in unevaluated_args {
                 args.push(eval_exp(arg, local_state, shared_state, solver, info)?.into_owned());
             }
+            let resolve = if matches!(op, Op::Eq | Op::Neq) {
+                concrete_values::resolve_non_bit_choices
+            } else {
+                concrete_values::resolve
+            };
+            for value in &mut args {
+                resolve(value, &local_state.concrete_choices, solver, info)?;
+            }
             let result = match op {
                 Op::Lt => primop::op_lt(args[0].clone(), args[1].clone(), solver, info),
                 Op::Gt => primop::op_gt(args[0].clone(), args[1].clone(), solver, info),
@@ -707,18 +810,43 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                 Val::Ctor(ctor_b, v) if *ctor_a == ctor_b => Owned(*v),
                 Val::SymbolicCtor(tag, mut possibilities) => match possibilities.remove(ctor_a) {
                     Some(v) => {
+                        let defer_ctor_checks = crate::config::RegionOptions::current().defer_ctor_checks;
+                        if (defer_ctor_checks || !speculative || !solver.region_queries_deferred())
+                            && solver.path_implies_tag(tag, *ctor_a)
+                        {
+                            // 标签来自当前到达域；延迟模式继续由原出口认证整条路径。
+                            if let Some(result) = solver.check_sat_for_arm(info) {
+                                if result.is_unsat()? {
+                                    return Err(ExecError::Type(
+                                        format!("Constructors didn't match {:?}", ctor_a),
+                                        info,
+                                    ));
+                                }
+                            }
+                            crate::smt::probe_query_event(
+                                || serde_json::json!({"type":"ctor_guard_reuse", "source":info}),
+                            );
+                            return Ok(Owned(v));
+                        }
                         let matches_tag = smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(tag)), Box::new(ctor_a.to_smt()));
+                        if speculative
+                            && solver.defer_safety_check(&matches_tag, defer_ctor_checks, "ctor_obligation", info)
+                        {
+                            return Ok(Owned(v));
+                        }
                         let mismatch = smtlib::Exp::Not(Box::new(matches_tag.clone()));
-                        if speculative && !solver.check_sat_with(&mismatch, info).is_unsat()? {
-                            return Err(ExecError::IncompatibleMerge);
-                        }
-                        if solver.check_sat_with(&matches_tag, info).is_unsat()? {
-                            return Err(ExecError::Type(format!("Constructors didn't match {:?}", ctor_a), info));
-                        }
-                        if !speculative && solver.check_sat_with(&mismatch, info).is_sat()? {
-                            // 载荷表达式已缓存，两个任务重试时不会重复记录读取副作用。
-                            local_state.expression_retry_operands = Some(Vec::new());
-                            return Err(ExecError::RetryCondition(matches_tag, info));
+                        if !solver.no_smt_safety(&matches_tag, info) {
+                            if speculative && !solver.check_sat_with(&mismatch, info).is_unsat()? {
+                                return Err(ExecError::IncompatibleMerge);
+                            }
+                            if solver.check_sat_with(&matches_tag, info).is_unsat()? {
+                                return Err(ExecError::Type(format!("Constructors didn't match {:?}", ctor_a), info));
+                            }
+                            if !speculative && solver.check_sat_with(&mismatch, info).is_sat()? {
+                                // 载荷表达式已缓存，两个任务重试时不会重复记录读取副作用。
+                                local_state.expression_retry_operands = Some(Vec::new());
+                                return Err(ExecError::RetryCondition(matches_tag, info));
+                            }
                         }
                         Owned(v)
                     }
@@ -781,12 +909,18 @@ fn eval_exp<'state, 'ir, B: BV>(
     info: SourceLoc,
 ) -> Result<Cow<'state, Val<B>>, ExecError> {
     let key = exp as *const Exp<Name> as usize;
-    if let Some(value) = local_state.expression_values.get(&key) {
-        return Ok(Cow::Owned(value.clone()));
+    let mut value = if let Some(value) = local_state.expression_values.get(&key) {
+        value.clone()
+    } else {
+        let value = eval_exp_with_accessor(exp, local_state, shared_state, solver, &mut Vec::new(), info)?.into_owned();
+        local_state.expression_values.insert(key, value.clone());
+        value
+    };
+    if let Some(choices) = &local_state.concrete_choices {
+        if !choices.is_empty() {
+            concrete_values::select_known(&mut value, choices);
+        }
     }
-    let value = eval_exp_with_accessor(exp, local_state, shared_state, solver, &mut Vec::new(), info)?.into_owned();
-    // 任一后续子表达式或操作数都可能要求重试，成功求值的读取副作用只执行一次。
-    local_state.expression_values.insert(key, value.clone());
     Ok(Cow::Owned(value))
 }
 
@@ -811,9 +945,7 @@ fn assign_with_accessor<'ir, B: BV>(
             } else if local_state.lets.contains_key(id) {
                 local_state.lets.insert(*id, UVal::Init(v));
             } else {
-                let symbol = zencode::decode(shared_state.symtab.to_str(*id));
-                // HACK: Don't store the entire TLB in the trace
-                if symbol != "_TLB" && local_state.speculative_access.is_none() {
+                if !shared_state.untraced_registers.contains(id) && local_state.speculative_access.is_none() {
                     solver.add_event(Event::WriteReg(*id, accessor.to_vec(), v.clone()))
                 }
                 local_state.regs.assign(*id, v, shared_state);
@@ -854,7 +986,7 @@ fn assign_with_accessor<'ir, B: BV>(
 
         Loc::Addr(loc) => {
             if let Some(access) = &local_state.speculative_access {
-                if access.global_state {
+                if access.global_state || !access.writes_allowed {
                     return Err(access.reject(SpeculativeRejectReason::StateEffect));
                 }
             }
@@ -865,6 +997,7 @@ fn assign_with_accessor<'ir, B: BV>(
                 panic!("Cannot get address of non-reference {:?}", loc)
             }
         }
+        Loc::Index(..) => panic!("配置表达式的向量下标不能出现在 IR 赋值位置"),
     };
     Ok(())
 }
@@ -922,7 +1055,7 @@ pub fn interrupt_pending<'ir, B: BV>(
     info: SourceLoc,
 ) -> Result<bool, ExecError> {
     for interrupt in &task_state.interrupts {
-        let triggered = match Arc::make_mut(&mut frame.local_state).regs.get(
+        let triggered = match cost::make_mut(&mut frame.local_state).regs.get(
             interrupt.trigger_register,
             shared_state,
             solver,
@@ -953,7 +1086,7 @@ pub fn interrupt_pending<'ir, B: BV>(
                 }
             }
 
-            Arc::make_mut(&mut frame.taken_interrupts).push((task_id, interrupt.id));
+            cost::make_mut(&mut frame.taken_interrupts).push((task_id, interrupt.id));
 
             log_from!(tid, log::VERBOSE, "Injecting pending interrupt");
             for (loc, reset) in &interrupt.reset {
@@ -962,7 +1095,7 @@ pub fn interrupt_pending<'ir, B: BV>(
                 assign_with_accessor(
                     loc,
                     value.clone(),
-                    Arc::make_mut(&mut frame.local_state),
+                    cost::make_mut(&mut frame.local_state),
                     shared_state,
                     solver,
                     &mut accessor,
@@ -994,14 +1127,14 @@ pub fn reset_registers<'ir, B: BV>(
             assign_with_accessor(
                 loc,
                 value.clone(),
-                Arc::make_mut(&mut frame.local_state),
+                cost::make_mut(&mut frame.local_state),
                 shared_state,
                 solver,
                 &mut accessor,
                 info,
             )?;
             let reg_id = loc.id();
-            Arc::make_mut(&mut frame.local_state).regs.synchronize_register(reg_id);
+            cost::make_mut(&mut frame.local_state).regs.synchronize_register(reg_id);
             // Note that these are just the assumptions from reset_registers; there
             // may also be assumptions from default register values, recorded at the
             // top level.
@@ -1014,7 +1147,7 @@ pub fn reset_registers<'ir, B: BV>(
         assign_with_accessor(
             loc,
             value.clone(),
-            Arc::make_mut(&mut frame.local_state),
+            cost::make_mut(&mut frame.local_state),
             shared_state,
             solver,
             &mut accessor,
@@ -1028,7 +1161,7 @@ pub fn reset_registers<'ir, B: BV>(
                 Some(loc) => {
                     let value = get_loc_and_initialize(
                         &loc,
-                        Arc::make_mut(&mut frame.local_state),
+                        cost::make_mut(&mut frame.local_state),
                         shared_state,
                         solver,
                         &mut Vec::new(),
@@ -1056,7 +1189,7 @@ pub fn reset_registers<'ir, B: BV>(
             Some(loc) => {
                 let value = get_loc_and_initialize(
                     &loc,
-                    Arc::make_mut(&mut frame.local_state),
+                    cost::make_mut(&mut frame.local_state),
                     shared_state,
                     solver,
                     &mut Vec::new(),
@@ -1087,7 +1220,7 @@ pub fn reset_registers<'ir, B: BV>(
         let val_result = smt_exp_to_value(smt_result, solver)?;
         let f_name = shared_state.symtab.lookup(f);
         solver.add_event(Event::AssumeFun { name: f_name, args: val_args.clone(), return_value: val_result.clone() });
-        let asms = Arc::make_mut(&mut frame.function_assumptions).entry(f_name).or_default();
+        let asms = cost::make_mut(&mut frame.function_assumptions).entry(f_name).or_default();
         asms.push((val_args, val_result));
     }
     Ok(())
@@ -1115,7 +1248,14 @@ fn run<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         }
     });
     let mut frame = unfreeze_frame(frame);
-    frame.path_timing.start_active();
+    let account = if path_account::enabled() {
+        let at = Instant::now();
+        frame.path_timing.start_active_at(at, crate::timing::thread_cpu_time());
+        Some(path_account::TaskScope::start(frame.path_account.as_deref(), at, &shared_state.symtab))
+    } else {
+        frame.path_timing.start_active();
+        None
+    };
     #[cfg(feature = "tracetool")]
     if shared_state.trace.ftrace_enabled() && frame.trace_path.instruction_count == 0 {
         // 最外层入口不经过 IR Call；补入同一种 Function 事件，fork 恢复不重复记录。
@@ -1133,19 +1273,42 @@ fn run<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         shared_state,
         solver,
     );
-    frame.path_timing.pause_active();
+    if let Some(account) = account {
+        let at = Instant::now();
+        let cpu = crate::timing::thread_cpu_time();
+        let timing = frame.path_timing.snapshot_at(at, cpu);
+        frame.path_timing.pause_active_at(at, cpu);
+        frame.path_account = path_account::snapshot(at);
+        if matches!(&result, Ok(Run::Finished(_)) | Err(ExecError::Timeout)) {
+            let event = if result.is_ok() { "finished" } else { "timeout_final" };
+            emit_path_account(event, task_id, &frame, shared_state, timing, at);
+        }
+        drop(account);
+    } else {
+        frame.path_timing.pause_active();
+    }
+    if matches!(&result, Err(ExecError::Timeout)) {
+        enforce_path_timeout(
+            task_state.on_path_timeout,
+            timeout.limit().expect("路径到限必须有预算"),
+            frame.path_time_snapshot().active_wall,
+            "path_execution",
+            &frame,
+            shared_state,
+        );
+    }
     // collector 可能用完成帧继续执行，必须连同最后一次 fork 之后的 SMT 调用一起保留。
     frame.capture_path_smt_stats();
     #[cfg(feature = "tracetool")]
     if shared_state.trace.ftrace_enabled() {
-        Arc::make_mut(&mut frame.trace_path).capture_function_trace(solver.trace());
+        cost::make_mut(&mut frame.trace_path).capture_function_trace(solver.trace());
     }
 
     match result {
         Ok(run) => Ok((run, frame)),
         Err(err) => {
             err.assert_normal_execution();
-            Arc::make_mut(&mut frame.backtrace).push((frame.function_name, frame.pc));
+            cost::make_mut(&mut frame.backtrace).push((frame.function_name, frame.pc));
             Err((err, frame))
         }
     }
@@ -1159,6 +1322,15 @@ enum SpecialResult {
 
 trait ForkSink<'ir, 'task, B: BV> {
     fn submit(&self, task: Task<'ir, 'task, B>);
+
+    fn arm_scheduler(&self) -> Option<region_arm::Scheduler<'_, 'ir, B>> {
+        None
+    }
+
+    /// 错误叶跟随祖先区域事务，直到根区域提交才进入任务队列。
+    fn submit_consumer_error(&self, task: Task<'ir, 'task, B>) {
+        self.submit(task);
+    }
 }
 
 struct SingleForkSink<'a, 'ir, 'task, B: BV> {
@@ -1173,6 +1345,7 @@ impl<'a, 'ir, 'task, B: BV> ForkSink<'ir, 'task, B> for SingleForkSink<'a, 'ir, 
 
 struct MultiForkSink<'scope, 'env, 'ir, 'task, 'collector, B: BV, R> {
     runtime: Arc<MultiRuntime<'ir, 'task, 'collector, B, R>>,
+    arms: Option<region_arm::ArmQueue<'ir, B>>,
     scope: &'scope thread::Scope<'scope, 'env>,
 }
 
@@ -1185,6 +1358,24 @@ where
 {
     fn submit(&self, task: Task<'ir, 'task, B>) {
         self.runtime.submit(self.scope, task);
+    }
+
+    fn arm_scheduler(&self) -> Option<region_arm::Scheduler<'_, 'ir, B>> {
+        Some(region_arm::Scheduler { threads: self, queue: self.arms.as_ref()? })
+    }
+}
+
+impl<'scope, 'env, 'ir: 'scope, 'task: 'scope, 'collector: 'scope, B: BV, R: Send + Sync> region_arm::ArmThreads
+    for MultiForkSink<'scope, 'env, 'ir, 'task, 'collector, B, R>
+{
+    fn reserve(&self) -> Option<region_arm::ThreadSlot<'_>> {
+        self.runtime.try_reserve_thread().then(|| region_arm::ThreadSlot {
+            tid: self.runtime.next_tid.fetch_add(1, Ordering::Relaxed),
+            release: Some(Box::new(|| {
+                self.runtime.active_threads.fetch_sub(1, Ordering::AcqRel);
+                self.runtime.try_refill_threads(self.scope);
+            })),
+        })
     }
 }
 
@@ -1266,13 +1457,21 @@ impl<'ir, 'task, 'collector, B: BV + Send + Sync, R: Send + Sync> MultiRuntime<'
         'collector: 'scope,
     {
         let memory_task = stats::memory_stats::enabled().then(|| stats::memory_stats::begin_task(task.id.as_usize()));
-        let ctx = Context::new(Config::new());
+        let mut cfg = Config::new();
+        cfg.validation = task.state.validation;
+        let ctx = Context::new(cfg);
         let mut solver = Solver::from_checkpoint(&ctx, task.checkpoint);
         if let Some((def, event)) = task.fork_cond {
             solver.add_event(event);
             solver.add(def);
         }
-        let fork_sink = MultiForkSink { runtime: Arc::clone(&self), scope };
+        let arms = task
+            .state
+            .execution_limits
+            .as_ref()
+            .is_some_and(ExecutionLimits::can_schedule_region_arm)
+            .then(region_arm::ArmQueue::new);
+        let fork_sink = MultiForkSink { runtime: Arc::clone(&self), scope, arms };
         let result = run(
             tid,
             task.id,
@@ -1296,8 +1495,8 @@ impl<'ir, 'task, 'collector, B: BV + Send + Sync, R: Send + Sync> MultiRuntime<'
         'collector: 'scope,
     {
         self.shared_state.execution_stats.task_completed();
-        let remaining = self.pending_tasks.fetch_sub(1, Ordering::AcqRel) - 1;
         self.active_threads.fetch_sub(1, Ordering::AcqRel);
+        let remaining = self.pending_tasks.fetch_sub(1, Ordering::AcqRel) - 1;
 
         if remaining == 0 {
             let _finished = self.finished_mu.lock().unwrap();
@@ -1412,7 +1611,7 @@ fn run_special_primop<'ir, B: BV>(
                     tid,
                     loc,
                     Val::Vector(vec![Val::Poison; usize::try_from(len).map_err(|_| ExecError::Overflow)?]),
-                    Arc::make_mut(&mut frame.local_state),
+                    cost::make_mut(&mut frame.local_state),
                     shared_state,
                     solver,
                     info,
@@ -1425,22 +1624,23 @@ fn run_special_primop<'ir, B: BV>(
     } else if f == INTERNAL_VECTOR_UPDATE && args.len() == 3 {
         let args = symbolic_length::eval_operands(args, frame, shared_state, solver, info)?;
         let vector = primop::vector_update(args, solver, frame, info)?;
-        assign(tid, loc, vector, Arc::make_mut(&mut frame.local_state), shared_state, solver, info)?;
+        assign(tid, loc, vector, cost::make_mut(&mut frame.local_state), shared_state, solver, info)?;
         frame.pc += 1
     } else if f == RESET_REGISTERS {
         reset_registers(tid, frame, task_state, shared_state, solver, info)?;
         frame.regs_mut().synchronize();
-        assign(tid, loc, Val::Unit, Arc::make_mut(&mut frame.local_state), shared_state, solver, info)?;
+        assign(tid, loc, Val::Unit, cost::make_mut(&mut frame.local_state), shared_state, solver, info)?;
         frame.pc += 1
     } else if f == INTERRUPT_PENDING {
         let pending = interrupt_pending(tid, task_id, frame, task_state, shared_state, solver, info)?;
-        assign(tid, loc, Val::Bool(pending), Arc::make_mut(&mut frame.local_state), shared_state, solver, info)?;
+        assign(tid, loc, Val::Bool(pending), cost::make_mut(&mut frame.local_state), shared_state, solver, info)?;
         frame.pc += 1
     } else if f == ITE_PHI {
         let mut true_value = None;
         let mut symbolics = Vec::new();
         for cond in args.chunks_exact(2) {
-            let cond_var = match eval_exp(&cond[0], Arc::make_mut(&mut frame.local_state), shared_state, solver, info) {
+            let cond_var = match eval_exp(&cond[0], cost::make_mut(&mut frame.local_state), shared_state, solver, info)
+            {
                 Ok(cond_var) => cond_var.into_owned(),
                 // A variable not found error indicates that the block associated with this condition variable
                 // has not been executed
@@ -1450,7 +1650,7 @@ fn run_special_primop<'ir, B: BV>(
             match cond_var {
                 Val::Bool(true) => {
                     true_value = Some(
-                        eval_exp(&cond[1], Arc::make_mut(&mut frame.local_state), shared_state, solver, info)?
+                        eval_exp(&cond[1], cost::make_mut(&mut frame.local_state), shared_state, solver, info)?
                             .into_owned(),
                     )
                 }
@@ -1460,47 +1660,43 @@ fn run_special_primop<'ir, B: BV>(
             }
         }
         if let Some(true_value) = true_value {
-            assign(tid, loc, true_value, Arc::make_mut(&mut frame.local_state), shared_state, solver, info)?
+            assign(tid, loc, true_value, cost::make_mut(&mut frame.local_state), shared_state, solver, info)?
         } else {
             let symbolics = symbolics
                 .iter()
                 .map(|(sym, arg)| {
                     Ok((
                         *sym,
-                        eval_exp(arg, Arc::make_mut(&mut frame.local_state), shared_state, solver, info)?.into_owned(),
+                        eval_exp(arg, cost::make_mut(&mut frame.local_state), shared_state, solver, info)?.into_owned(),
                     ))
                 })
                 .collect::<Result<Vec<(Sym, Val<B>)>, _>>()?;
+            let mut symbolics = symbolics;
+            for (_, value) in &mut symbolics {
+                concrete_values::resolve(value, &frame.local_state.concrete_choices, solver, info)?;
+            }
             let result = ite_phi(&symbolics[0], &symbolics[1..], solver, info)?;
-            assign(tid, loc, result, Arc::make_mut(&mut frame.local_state), shared_state, solver, info)?
+            assign(tid, loc, result, cost::make_mut(&mut frame.local_state), shared_state, solver, info)?
         }
         frame.pc += 1
     } else if f == REG_DEREF && args.len() == 1 {
         if let Val::Ref(reg) =
-            eval_exp(&args[0], Arc::make_mut(&mut frame.local_state), shared_state, solver, info)?.into_owned()
+            eval_exp(&args[0], cost::make_mut(&mut frame.local_state), shared_state, solver, info)?.into_owned()
         {
-            let value = frame
-                .regs_mut()
-                .get(reg, shared_state, solver, info)?
-                .cloned()
-                .ok_or_else(|| ExecError::Type(format!("reg_deref {:?}", &reg), info))?;
-            let publish =
-                region_merge::record_read(Arc::make_mut(&mut frame.local_state), reg, Vec::new(), value.clone())?;
-            if publish {
-                solver.add_event(Event::ReadReg(reg, Vec::new(), value.clone()));
-            }
-            assign(tid, loc, value, Arc::make_mut(&mut frame.local_state), shared_state, solver, info)?;
+            let local = cost::make_mut(&mut frame.local_state);
+            let value =
+                read_register(&mut local.regs, local.speculative_access.as_ref(), reg, shared_state, solver, info)?
+                    .cloned()
+                    .ok_or_else(|| ExecError::Type(format!("reg_deref {:?}", &reg), info))?;
+            stats::call_census::read(frame.local_state.call_instance, reg, &value, &shared_state.symtab);
+            region_merge::record_read(cost::make_mut(&mut frame.local_state), reg, Vec::new(), &value, solver)?;
+            assign(tid, loc, value, cost::make_mut(&mut frame.local_state), shared_state, solver, info)?;
         } else {
             return Err(ExecError::Type(format!("reg_deref (not a register) {:?}", &f), info));
         };
         frame.pc += 1
     } else if (f == ABSTRACT_CALL || f == ABSTRACT_PRIMOP) && !args.is_empty() {
-        let mut args = args
-            .iter()
-            .map(|arg| {
-                eval_exp(arg, Arc::make_mut(&mut frame.local_state), shared_state, solver, info).map(Cow::into_owned)
-            })
-            .collect::<Result<Vec<Val<B>>, _>>()?;
+        let mut args = symbolic_length::eval_operands(args, frame, shared_state, solver, info)?;
         let abstracted_fn = match args.pop().unwrap() {
             Val::Ref(f) => f,
             _ => panic!("Invalid abstract call (no function name provided)"),
@@ -1517,7 +1713,7 @@ fn run_special_primop<'ir, B: BV>(
             args,
             return_value: return_value.clone(),
         });
-        assign(tid, loc, return_value, Arc::make_mut(&mut frame.local_state), shared_state, solver, info)?;
+        assign(tid, loc, return_value, cost::make_mut(&mut frame.local_state), shared_state, solver, info)?;
         frame.pc += 1
     } else if f == READ_REGISTER_FROM_VECTOR {
         assert!(args.len() == 2);
@@ -1525,8 +1721,8 @@ fn run_special_primop<'ir, B: BV>(
         let regs = operands.pop().unwrap();
         let n = operands.pop().unwrap();
         let value =
-            read_register_from_vector(n, regs, Arc::make_mut(&mut frame.local_state), shared_state, solver, info)?;
-        assign(tid, loc, value, Arc::make_mut(&mut frame.local_state), shared_state, solver, info)?;
+            read_register_from_vector(n, regs, cost::make_mut(&mut frame.local_state), shared_state, solver, info)?;
+        assign(tid, loc, value, cost::make_mut(&mut frame.local_state), shared_state, solver, info)?;
         frame.pc += 1
     } else if f == WRITE_REGISTER_FROM_VECTOR {
         assert!(args.len() == 3);
@@ -1534,17 +1730,17 @@ fn run_special_primop<'ir, B: BV>(
         let regs = operands.pop().unwrap();
         let value = operands.pop().unwrap();
         let n = operands.pop().unwrap();
-        write_register_from_vector(n, value, regs, Arc::make_mut(&mut frame.local_state), shared_state, solver, info)?;
-        assign(tid, loc, Val::Unit, Arc::make_mut(&mut frame.local_state), shared_state, solver, info)?;
+        write_register_from_vector(n, value, regs, cost::make_mut(&mut frame.local_state), shared_state, solver, info)?;
+        assign(tid, loc, Val::Unit, cost::make_mut(&mut frame.local_state), shared_state, solver, info)?;
         frame.pc += 1
     } else if f == INSTR_ANNOUNCE {
         assert!(args.len() == 1);
         let opcode = symbolic_length::eval_operands(args, frame, shared_state, solver, info)?.pop().unwrap();
         if let Some((arch_pc, limit)) = task_state.pc_limit {
-            if let Some(reg) = Arc::make_mut(&mut frame.local_state).regs.get(arch_pc, shared_state, solver, info)? {
+            if let Some(reg) = cost::make_mut(&mut frame.local_state).regs.get(arch_pc, shared_state, solver, info)? {
                 match reg {
                     Val::Bits(bv) => {
-                        let count = Arc::make_mut(&mut frame.pc_counts).entry(*bv).or_insert(0);
+                        let count = cost::make_mut(&mut frame.pc_counts).entry(*bv).or_insert(0);
                         *count += 1;
                         if *count > limit {
                             return Err(ExecError::PCLimitReached(bv.lower_u64()));
@@ -1568,7 +1764,7 @@ fn run_special_primop<'ir, B: BV>(
                         if solver.check_sat_with(&uniqueness, info).is_sat()? {
                             panic!("指令公告前必须将符号 PC 拆分为唯一候选");
                         }
-                        let count = Arc::make_mut(&mut frame.pc_counts).entry(bv).or_insert(0);
+                        let count = cost::make_mut(&mut frame.pc_counts).entry(bv).or_insert(0);
                         *count += 1;
                         if *count > limit {
                             return Err(ExecError::PCLimitReached(bv.lower_u64()));
@@ -1600,16 +1796,16 @@ fn run_special_primop<'ir, B: BV>(
             _ => (),
         };
         solver.add_event(Event::Instr(opcode));
-        assign(tid, loc, Val::Unit, Arc::make_mut(&mut frame.local_state), shared_state, solver, info)?;
+        assign(tid, loc, Val::Unit, cost::make_mut(&mut frame.local_state), shared_state, solver, info)?;
         frame.pc += 1
     } else if shared_state.type_info.union_ctors.contains(&f) {
         assert!(args.len() == 1);
-        let arg = eval_exp(&args[0], Arc::make_mut(&mut frame.local_state), shared_state, solver, info)?.into_owned();
+        let arg = eval_exp(&args[0], cost::make_mut(&mut frame.local_state), shared_state, solver, info)?.into_owned();
         assign(
             tid,
             loc,
             Val::Ctor(f, Box::new(arg)),
-            Arc::make_mut(&mut frame.local_state),
+            cost::make_mut(&mut frame.local_state),
             shared_state,
             solver,
             info,
@@ -1722,7 +1918,7 @@ macro_rules! btrace_push_branch_condition {
     ($frame:expr, $condition:expr) => {{
         #[cfg(feature = "tracetool")]
         {
-            Arc::make_mut(&mut $frame.trace_path).push_branch_condition($condition);
+            $crate::executor::stats::region_cost::make_mut(&mut $frame.trace_path).push_branch_condition($condition);
         }
         #[cfg(not(feature = "tracetool"))]
         {
@@ -1753,7 +1949,7 @@ macro_rules! btrace_record_jump {
     ($frame:expr, $pc:expr, $taken:expr, $state:expr) => {{
         #[cfg(feature = "tracetool")]
         if $state.trace.btrace_enabled() {
-            Arc::make_mut(&mut $frame.trace_path).record_jump(
+            cost::make_mut(&mut $frame.trace_path).record_jump(
                 $frame.function_name,
                 (*$frame.backtrace).clone(),
                 $pc as u64,
@@ -1765,6 +1961,51 @@ macro_rules! btrace_record_jump {
         #[cfg(not(feature = "tracetool"))]
         let _ = ($pc, $taken);
     }};
+}
+
+fn emit_path_account<B: BV>(
+    event: &str,
+    task: TaskId,
+    frame: &LocalFrame<B>,
+    shared: &SharedState<B>,
+    timing: crate::timeout::PathTimeSnapshot,
+    at: Instant,
+) {
+    let site = format!("{}:{}", zencode::decode(shared.symtab.to_str(frame.function_name)), frame.pc);
+    path_account::emit(
+        event,
+        timing,
+        at,
+        &site,
+        task.as_usize(),
+        frame.path_signature(),
+        frame.forks(),
+        frame.execution_limit_state.control_flow_steps(),
+        shared.symtab.files(),
+    );
+}
+
+/// 区域推演的拒绝由区域引擎处理，只有最终路径到限才调用此入口。
+pub fn enforce_path_timeout<B: BV>(
+    policy: crate::config::PathFailureAction,
+    limit: Duration,
+    elapsed: Duration,
+    purpose: &'static str,
+    frame: &LocalFrame<'_, B>,
+    shared: &SharedState<'_, B>,
+) {
+    if policy == crate::config::PathFailureAction::Panic {
+        stats::solver_failures::PathFailureDiagnostic::new(
+            frame,
+            shared,
+            SourceLoc::unknown(),
+            purpose,
+            SpeculativeRejectReason::PathTimeout,
+            elapsed,
+            Some(limit),
+        )
+        .panic(None);
+    }
 }
 
 /// 路径撞上 `--timeout` 预算时，输出这条路径的 SMT 用时构成与超时原因判定。
@@ -1790,7 +2031,7 @@ fn report_path_timeout<'ir, B: BV>(
         log_from!(tid, log::SYM_EXEC, line);
     }
     #[cfg(feature = "tracetool")]
-    Arc::make_mut(&mut frame.trace_path).record_summary(
+    cost::make_mut(&mut frame.trace_path).record_summary(
         frame.function_name,
         (*frame.backtrace).clone(),
         frame.pc as u64,
@@ -1834,7 +2075,7 @@ fn record_execution_limit<B: BV>(frame: &mut LocalFrame<'_, B>, reason: Executio
                 format!("max_path_depth exceeded: control_flow_steps={}, max_path_depth={}", actual, max)
             }
         };
-        Arc::make_mut(&mut frame.trace_path).record_summary(
+        cost::make_mut(&mut frame.trace_path).record_summary(
             frame.function_name,
             (*frame.backtrace).clone(),
             frame.pc as u64,
@@ -1905,7 +2146,13 @@ fn branch_decision<B: BV>(
                 | Instr::Exit(_, info) => *info,
                 Instr::Goto(_) | Instr::Arbitrary | Instr::End => SourceLoc::unknown(),
             };
-            Err(ExecError::SpeculativeReject { reason, function: frame.function_name, pc: frame.pc, location })
+            Err(ExecError::SpeculativeReject {
+                cause: None,
+                reason,
+                function: frame.function_name,
+                pc: frame.pc,
+                location,
+            })
         }
     }
 }
@@ -1923,14 +2170,25 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     shared_state: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
 ) -> Result<Run<B>, ExecError> {
+    if let Some(error) = frame.arm_error() {
+        return Err(error.clone());
+    }
+    if frame.local_state.concrete_choices.is_none()
+        && task_state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values)
+    {
+        cost::make_mut(&mut frame.local_state).concrete_choices = Some(HashMap::new());
+    }
+    let cost_scope = cost::Scope::enter(cost::Category::Interpreter);
+    let _ = &cost_scope;
     let fork_sink: &dyn ForkSink<'ir, 'task, B> =
         &stats::StatsForkSink { inner: fork_sink, stats: &shared_state.execution_stats };
     // 路径级 SMT 调用本身以线程局部方式计时；调度器会在 fork 时把累计值冻结在 Frame，
     // 因此任务恢复时必须先还原公共前缀，避免诊断漏掉 fork 前的求解时间。
     crate::smt::restore_path_smt_stats(frame.path_smt_stats.clone());
+    let mut instruction = None;
     loop {
         if frame.local_state.expression_retry_operands.is_some() {
-            Arc::make_mut(&mut frame.local_state).expression_retry_operands = None;
+            cost::make_mut(&mut frame.local_state).expression_retry_operands = None;
         }
         let error = match run_loop_inner(
             tid,
@@ -1943,67 +2201,163 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             task_state,
             shared_state,
             solver,
+            &mut instruction,
         ) {
-            Ok(result) => return Ok(result),
+            Ok(result) => {
+                if let Some(saved) = instruction.take() {
+                    saved.commit(frame, solver, fork_sink)?;
+                }
+                return Ok(result);
+            }
             Err(error) => error,
         };
-        let Some(operands) = frame.local_state.expression_retry_operands.clone() else { return Err(error) };
-        if matches!(
-            &error,
-            ExecError::SymbolicLength(..) | ExecError::IntegerConversion(..) | ExecError::RetryCondition(..)
-        ) {
-            if frame.region_execution.is_none() {
+        if let Some(rejection) = instruction
+            .as_ref()
+            .and_then(|_| region_merge::prefix_commit::Instruction::rejection(&error, frame, timeout))
+        {
+            instruction.take().unwrap().roll_back(rejection, frame, solver);
+            return Ok(Run::Suspended);
+        }
+        if matches!(error, ExecError::SolverDroppedPath)
+            || stats::solver_failures::handle_solver_path_failure(
+                solver.exploration_on_unknown(),
+                &error,
+                frame,
+                shared_state,
+            )
+        {
+            if let Some(saved) = instruction.take() {
+                saved.commit(frame, solver, fork_sink)?;
+            }
+            return Ok(Run::Dead);
+        }
+        let retry_sink: &dyn ForkSink<'ir, 'task, B> = instruction.as_ref().map_or(fork_sink, |saved| &saved.errors);
+        let retry = if let ExecError::ConcreteChoice(guard, info) = error {
+            concrete_values::retry(
+                guard,
+                info,
+                tid,
+                task_id,
+                task_fraction,
+                timeout,
+                stop_conditions,
+                retry_sink,
+                frame,
+                task_state,
+                shared_state,
+                solver,
+            )
+        } else {
+            let Some(operands) = frame.local_state.expression_retry_operands.clone() else {
+                if let Some(saved) = instruction.take() {
+                    saved.commit(frame, solver, fork_sink)?;
+                }
+                return Err(error);
+            };
+            if matches!(
+                &error,
+                ExecError::SymbolicLength(..) | ExecError::IntegerConversion(..) | ExecError::RetryCondition(..)
+            ) && frame.region_execution.is_none()
+            {
                 branch_decision(frame, task_state, SpeculativeRejectReason::ExpressionRetry)?;
             }
+            symbolic_length::retry_symbolic_length(
+                error,
+                &operands,
+                Some((tid, timeout)),
+                task_id,
+                task_fraction,
+                stop_conditions,
+                retry_sink,
+                frame,
+                task_state,
+                solver,
+                shared_state,
+            )
+        };
+        if let Some(saved) = instruction.take() {
+            if let Err(error) = &retry {
+                if let Some(rejection) = region_merge::prefix_commit::Instruction::rejection(error, frame, timeout) {
+                    saved.roll_back(rejection, frame, solver);
+                    return Ok(Run::Suspended);
+                }
+            }
+            saved.commit(frame, solver, fork_sink)?;
         }
-        if !symbolic_length::retry_symbolic_length(
-            error,
-            &operands,
-            task_id,
-            task_fraction,
-            stop_conditions,
-            fork_sink,
-            frame,
-            task_state,
-            solver,
-        )? {
-            return Ok(Run::Dead);
+        match retry {
+            Ok(true) if !frame.region_arrivals.is_empty() => return Ok(Run::Suspended),
+            Ok(true) => (),
+            Ok(false) | Err(ExecError::SolverDroppedPath) => return Ok(Run::Dead),
+            Err(error)
+                if stats::solver_failures::handle_solver_path_failure(
+                    solver.exploration_on_unknown(),
+                    &error,
+                    frame,
+                    shared_state,
+                ) =>
+            {
+                return Ok(Run::Dead);
+            }
+            Err(error) => return Err(error),
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
+fn run_loop_inner<'ir, 'task, B: BV>(
     tid: usize,
     task_id: TaskId,
     task_fraction: &mut Fraction,
     timeout: PathTimeout,
     stop_conditions: Option<&'task StopConditions>,
-    fork_sink: &S,
+    fork_sink: &dyn ForkSink<'ir, 'task, B>,
     frame: &mut LocalFrame<'ir, B>,
     task_state: &'task TaskState<B>,
     shared_state: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
+    instruction: &mut Option<Box<region_merge::prefix_commit::Instruction<'ir, 'task, B>>>,
 ) -> Result<Run<B>, ExecError> {
     let mut last_z3_reset = Instant::now();
     let limit_handler = task_state.execution_limits.as_ref().map(ExecutionLimitHandler::new);
 
     'main_loop: loop {
-        stats::memory_stats::poll(frame, solver);
-        if region_merge::step(frame)? {
+        region_engine::prefix_resume::next_instruction(frame, solver);
+        if let Some(saved) = instruction.take() {
+            saved.commit(frame, solver, fork_sink)?;
+        }
+        if !frame.region_arrivals.is_empty() {
             return Ok(Run::Suspended);
         }
+        stats::memory_stats::poll(frame, solver);
+        let region_step = region_merge::step(frame);
+        if matches!(&region_step, Err(ExecError::SpeculativeReject { reason: SpeculativeRejectReason::StepBudget, .. }))
+        {
+            stats::region_progress::exhausted(frame, &shared_state.symtab);
+        }
+        if region_step? {
+            return Ok(Run::Suspended);
+        }
+        *instruction = region_merge::prefix_commit::Instruction::start(frame, solver);
+        let scheduled_errors = instruction
+            .as_ref()
+            .map(|saved| region_merge::ScheduledErrors { errors: &saved.errors, scheduler: fork_sink.arm_scheduler() });
+        let fork_sink: &dyn ForkSink<'ir, 'task, B> =
+            scheduled_errors.as_ref().map_or(fork_sink, |errors| errors as &dyn ForkSink<'ir, 'task, B>);
         if frame.pc < frame.instrs.len() {
+            if stats::merge_diagnostics::enabled() && frame.region_execution.is_some() {
+                stats::merge_diagnostics::record_current_site(frame.function_name, frame.pc, &shared_state.symtab);
+            }
+            stats::region_progress::step(frame, &shared_state.symtab, solver);
             region_merge::preflight(frame, task_state, shared_state)?;
         }
         if matches!(&frame.pending_retry_operand, Some((pc, Val::Unit)) if *pc != frame.pc) {
             frame.pending_retry_operand = None;
             if frame.local_state.expression_retry_operands.is_some() {
-                Arc::make_mut(&mut frame.local_state).expression_retry_operands = None;
+                cost::make_mut(&mut frame.local_state).expression_retry_operands = None;
             }
         }
         if frame.pending_retry_operand.is_none() && !frame.local_state.expression_values.is_empty() {
-            Arc::make_mut(&mut frame.local_state).expression_values.clear();
+            cost::make_mut(&mut frame.local_state).expression_values.clear();
         }
         // Completion is checked before the soft timeout. Therefore a path that
         // finished its last IR instruction is reported as finished even if its
@@ -2015,10 +2369,30 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             return Ok(Run::Finished(Val::Unit));
         }
 
-        if timeout.timed_out_with(|| frame.path_timing.snapshot()) {
+        let timed_out = if path_account::active() {
+            let at = Instant::now();
+            let timing = frame.path_timing.snapshot_at(at, crate::timing::thread_cpu_time());
+            let timed_out = timeout.timed_out_with(|| timing);
+            let marked = path_account::mark(timing.active_wall);
+            if timed_out || marked {
+                let event = if !timed_out {
+                    "progress"
+                } else if frame.region_execution.is_some() {
+                    "timeout_region"
+                } else {
+                    "timeout"
+                };
+                emit_path_account(event, task_id, frame, shared_state, timing, at);
+            }
+            timed_out
+        } else {
+            timeout.timed_out_with(|| frame.path_timing.snapshot())
+        };
+        if timed_out {
             report_path_timeout(tid, timeout, frame, shared_state);
             return Err(ExecError::Timeout);
         }
+        path_account::step(frame.function_name, frame.pc);
 
         if last_z3_reset.elapsed() > Duration::from_millis(500) {
             //let mut vars = HashSet::default();
@@ -2028,7 +2402,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         };
 
         #[cfg(feature = "tracetool")]
-        Arc::make_mut(&mut frame.trace_path).record_instruction(
+        cost::make_mut(&mut frame.trace_path).record_instruction(
             frame.function_name,
             (*frame.backtrace).clone(),
             frame.pc as u64,
@@ -2038,7 +2412,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
 
         match &frame.instrs[frame.pc] {
             Instr::Decl(v, ty, _) => {
-                if let Some(access) = &mut Arc::make_mut(&mut frame.local_state).speculative_access {
+                if let Some(access) = &mut cost::make_mut(&mut frame.local_state).speculative_access {
                     access.initial_variables.remove(&(access.call_scope, frame.function_name, *v));
                 }
                 frame.vars_mut().insert(*v, UVal::Uninit(ty));
@@ -2047,36 +2421,66 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
 
             Instr::Init(var, _, exp, info) => {
                 let value =
-                    eval_exp(exp, Arc::make_mut(&mut frame.local_state), shared_state, solver, *info)?.into_owned();
-                region_merge::record_write(Arc::make_mut(&mut frame.local_state), *var, false)?;
+                    eval_exp(exp, cost::make_mut(&mut frame.local_state), shared_state, solver, *info)?.into_owned();
+                region_merge::record_write(cost::make_mut(&mut frame.local_state), *var, false)?;
                 frame.vars_mut().insert(*var, UVal::Init(value));
                 frame.pc += 1;
             }
 
             Instr::Jump(exp, target, info) => {
-                // 条件可能要求分叉重试；求值成功后再计入控制流和回跳预算。
-                let value =
-                    eval_exp(exp, Arc::make_mut(&mut frame.local_state), shared_state, solver, *info)?.into_owned();
+                // 已到循环头的续配帧保留同一次求值的条件和控制流计数。
+                let resumed = match &frame.pending_retry_operand {
+                    Some((pc, Val::Symbolic(value))) => {
+                        assert_eq!(*pc, frame.pc, "续配条件必须属于当前分支");
+                        Some(*value)
+                    }
+                    _ => None,
+                };
+                let value = match resumed {
+                    Some(value) => Val::Symbolic(value),
+                    None => {
+                        eval_exp(exp, cost::make_mut(&mut frame.local_state), shared_state, solver, *info)?.into_owned()
+                    }
+                };
+                // 只对本次条件做结构判定，可读取有限域前缀。不查询 SMT，也不重复求值 IR。
+                let value = if crate::config::RegionOptions::current().prune_constant_branches {
+                    match value {
+                        Val::Symbolic(v) => match solver.structural_bool(&smtlib::Exp::Var(v)) {
+                            Some(value) => {
+                                shared_state.execution_stats.folded_condition(value);
+                                Val::Bool(value)
+                            }
+                            None => Val::Symbolic(v),
+                        },
+                        value => value,
+                    }
+                } else {
+                    value
+                };
                 frame.pending_retry_operand = None;
                 if !frame.local_state.expression_values.is_empty() {
-                    Arc::make_mut(&mut frame.local_state).expression_values.clear();
+                    cost::make_mut(&mut frame.local_state).expression_values.clear();
                 }
                 if frame.local_state.expression_retry_operands.is_some() {
-                    Arc::make_mut(&mut frame.local_state).expression_retry_operands = None;
+                    cost::make_mut(&mut frame.local_state).expression_retry_operands = None;
                 }
                 let jump_pc = frame.pc;
-                let decision = match limit_handler.as_ref() {
-                    Some(handler) => handler.on_conditional_jump(
-                        Arc::make_mut(&mut frame.execution_limit_state),
-                        frame.function_name,
-                        frame.pc,
-                        *target,
-                        &frame.backtrace,
-                        *info,
-                    ),
-                    None => {
-                        Arc::make_mut(&mut frame.execution_limit_state).advance_control_flow();
-                        ExecutionLimitDecision::Continue
+                let decision = if resumed.is_some() {
+                    ExecutionLimitDecision::Continue
+                } else {
+                    match limit_handler.as_ref() {
+                        Some(handler) => handler.on_conditional_jump(
+                            cost::make_mut(&mut frame.execution_limit_state),
+                            frame.function_name,
+                            frame.pc,
+                            *target,
+                            &frame.backtrace,
+                            *info,
+                        ),
+                        None => {
+                            cost::make_mut(&mut frame.execution_limit_state).advance_control_flow();
+                            ExecutionLimitDecision::Continue
+                        }
                     }
                 };
                 match decision {
@@ -2092,7 +2496,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
 
                             let handler = limit_handler.as_ref().expect("limit decision requires active handler");
                             branch_decision(frame, task_state, SpeculativeRejectReason::LimitSampling)?;
-                            handler.commit_sample(Arc::make_mut(&mut frame.execution_limit_state), &sample);
+                            handler.commit_sample(cost::make_mut(&mut frame.execution_limit_state), &sample);
                             record_execution_limit(frame, reason, "sample_branch_condition");
                             let concrete_bool = if loop_limit_target(reason).is_some() {
                                 match concretize_loop_branch_with_sampling(v, solver, *info, &sample)? {
@@ -2149,28 +2553,66 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         let test_true = Var(v);
                         let test_false = Not(Box::new(Var(v)));
 
-                        let can_be_true = if frame.region_execution.is_some() {
-                            region_merge::feasible(frame, solver, &test_true, *info)?
-                        } else {
-                            solver.check_sat_with_for_branch(&test_true, *info, false).is_sat()?
+                        let branch_queries = stats::region_progress::QueryScope::enter("branch_feasibility");
+                        let can_be_true = match region_merge::feasible(frame, solver, &test_true, *info, shared_state) {
+                            Ok(feasible) => feasible,
+                            Err(error @ ExecError::SpeculativeReject { reason, .. })
+                                if frame.region_execution.is_some()
+                                    && reason.partial_commit(crate::config::RegionOptions::current())
+                                    && !region_merge::prefix_commit::can_capture(frame, reason) =>
+                            {
+                                // 内层区域尚未创建自己的事务；当前臂事务保留此前的推演，
+                                // 两个片段从这个分叉继续，仍由外层区域的工作栈持有。
+                                shared_state.execution_stats.merge_rejected(frame.function_name, frame.pc, &error);
+                                task_state.speculation_stats.record_reject(reason);
+                                region_merge::separate_nested_branch(v, *target, frame, solver)?;
+                                return Ok(Run::Suspended);
+                            }
+                            Err(error) => return Err(error),
                         };
-                        let can_be_false = if frame.region_execution.is_some() {
-                            region_merge::feasible(frame, solver, &test_false, *info)?
-                        } else {
-                            solver.check_sat_with_for_branch(&test_false, *info, false).is_sat()?
+                        let can_be_false = match region_merge::feasible(frame, solver, &test_false, *info, shared_state)
+                        {
+                            Ok(feasible) => feasible,
+                            Err(error @ ExecError::SpeculativeReject { reason, .. })
+                                if frame.region_execution.is_some()
+                                    && reason.partial_commit(crate::config::RegionOptions::current())
+                                    && !region_merge::prefix_commit::can_capture(frame, reason) =>
+                            {
+                                // 同上：不可行性查询尚未进入内层区域事务，不能回滚外层臂。
+                                shared_state.execution_stats.merge_rejected(frame.function_name, frame.pc, &error);
+                                task_state.speculation_stats.record_reject(reason);
+                                region_merge::separate_nested_branch(v, *target, frame, solver)?;
+                                return Ok(Run::Suspended);
+                            }
+                            Err(error) => return Err(error),
                         };
 
+                        stats::region_progress::branch_result(can_be_true, can_be_false);
+                        drop(branch_queries);
                         solver.note_jump_results(v, can_be_true, can_be_false);
                         if can_be_true && can_be_false {
+                            let prefix_resume = region_engine::prefix_resume::active(frame);
                             let mode = region_merge::policy(frame, task_state, *info);
-                            if mode == crate::config::MergeMode::Off && frame.region_execution.is_some() {
-                                let error = region_merge::reject(frame, SpeculativeRejectReason::PolicyOff);
+                            if !prefix_resume
+                                && mode == crate::config::MergeMode::Off
+                                && frame.region_execution.is_some()
+                            {
+                                let reason = SpeculativeRejectReason::PolicyOff;
+                                let error = region_merge::reject(frame, reason);
                                 if frame.region_execution.as_ref().unwrap().mode == crate::config::MergeMode::Force {
                                     speculation::force_failure(frame, task_state, shared_state, *info, &error);
                                 }
+                                if reason.verified_prefix(crate::config::RegionOptions::current())
+                                    && region_merge::can_split_nested_branch(frame, task_state)
+                                    && !region_merge::prefix_commit::can_capture(frame, reason)
+                                {
+                                    region_merge::separate_nested_branch(v, *target, frame, solver)?;
+                                    region_merge::record_local_rejection(frame, task_state, shared_state, &error);
+                                    return Ok(Run::Suspended);
+                                }
                                 return Err(error);
                             }
-                            if mode != crate::config::MergeMode::Off {
+                            if !prefix_resume && mode != crate::config::MergeMode::Off {
                                 match region_merge::try_region(
                                     v,
                                     *target,
@@ -2188,21 +2630,26 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                 )? {
                                     region_merge::RegionResult::Merged => continue 'main_loop,
                                     region_merge::RegionResult::Dead => return Ok(Run::Dead),
-                                    region_merge::RegionResult::Suspended => return Ok(Run::Suspended),
+                                    region_merge::RegionResult::Suspended
+                                    | region_merge::RegionResult::Separate { .. } => return Ok(Run::Suspended),
                                     region_merge::RegionResult::Rejected => (),
+                                    region_merge::RegionResult::GuardedExits
+                                    | region_merge::RegionResult::VerifiedPrefix(_) => {
+                                        unreachable!("区域必须发布分组出口")
+                                    }
                                 }
                             }
 
                             let decision = match limit_handler.as_ref() {
                                 Some(handler) => handler.on_branch_fork(
-                                    Arc::make_mut(&mut frame.execution_limit_state),
+                                    cost::make_mut(&mut frame.execution_limit_state),
                                     frame.function_name,
                                     frame.pc,
                                     &frame.backtrace,
                                     *info,
                                 ),
                                 None => ExecutionLimitDecision::Fork {
-                                    fork_id: Arc::make_mut(&mut frame.execution_limit_state).record_fork(),
+                                    fork_id: cost::make_mut(&mut frame.execution_limit_state).record_fork(),
                                 },
                             };
                             let fork_id = match decision {
@@ -2216,7 +2663,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                     let handler =
                                         limit_handler.as_ref().expect("limit decision requires active handler");
                                     branch_decision(frame, task_state, SpeculativeRejectReason::LimitSampling)?;
-                                    handler.commit_sample(Arc::make_mut(&mut frame.execution_limit_state), &sample);
+                                    handler.commit_sample(cost::make_mut(&mut frame.execution_limit_state), &sample);
                                     record_execution_limit(frame, reason, "sample_branch_condition");
                                     let concrete_bool = concretize_branch_with_sampling(v, solver, *info, &sample)?;
                                     if concrete_bool {
@@ -2239,13 +2686,21 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                 probe::taint_info(log::FORK, v, Some(shared_state), solver)
                             });
 
+                            if prefix_resume && frame.region_execution.is_some() {
+                                region_merge::separate_nested_branch(v, *target, frame, solver)?;
+                                for (side, part) in frame.region_arrivals.iter_mut().enumerate() {
+                                    cost::make_mut(&mut part.execution_limit_state).advance_path_signature(side == 0);
+                                }
+                                return Ok(Run::Suspended);
+                            }
+
                             let point = checkpoint(solver);
                             frame.capture_path_smt_stats();
                             let mut frozen =
                                 trace_fork_frame_with_branch_condition!(frame, frame.pc + 1, test_false.clone());
                             #[cfg(feature = "tracetool")]
                             if shared_state.trace.btrace_enabled() {
-                                Arc::make_mut(&mut frozen.trace_path).record_jump(
+                                cost::make_mut(&mut frozen.trace_path).record_jump(
                                     frozen.function_name,
                                     (*frozen.backtrace).clone(),
                                     jump_pc as u64,
@@ -2256,8 +2711,8 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                             }
                             // 父子路径的采样签名从这次 fork 起分叉，受限分支的具体化抽样
                             // 才会在不同路径上抽到不同方向。
-                            Arc::make_mut(&mut frozen.execution_limit_state).advance_path_signature(false);
-                            Arc::make_mut(&mut frame.execution_limit_state).advance_path_signature(true);
+                            cost::make_mut(&mut frozen.execution_limit_state).advance_path_signature(false);
+                            cost::make_mut(&mut frame.execution_limit_state).advance_path_signature(true);
                             task_fraction.halve();
                             fork_sink.submit(Task {
                                 id: task_id,
@@ -2305,14 +2760,14 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             Instr::Goto(target) => {
                 let decision = match limit_handler.as_ref() {
                     Some(handler) => handler.on_goto(
-                        Arc::make_mut(&mut frame.execution_limit_state),
+                        cost::make_mut(&mut frame.execution_limit_state),
                         frame.function_name,
                         frame.pc,
                         *target,
                         &frame.backtrace,
                     ),
                     None => {
-                        Arc::make_mut(&mut frame.execution_limit_state).advance_control_flow();
+                        cost::make_mut(&mut frame.execution_limit_state).advance_control_flow();
                         ExecutionLimitDecision::Continue
                     }
                 };
@@ -2329,12 +2784,31 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         panic!("goto returned an invalid execution-limit decision")
                     }
                 }
+                if *target < frame.pc {
+                    path_account::back_edge(frame.function_name);
+                }
                 frame.pc = *target;
             }
             Instr::Copy(loc, exp, info) => {
-                let value =
-                    eval_exp(exp, Arc::make_mut(&mut frame.local_state), shared_state, solver, *info)?.into_owned();
-                assign(tid, loc, value, Arc::make_mut(&mut frame.local_state), shared_state, solver, *info)?;
+                let mut value =
+                    eval_exp(exp, cost::make_mut(&mut frame.local_state), shared_state, solver, *info)?.into_owned();
+                if shared_state.registers.contains_key(&loc.id()) || matches!(loc, Loc::Addr(_)) {
+                    concrete_values::resolve(&mut value, &frame.local_state.concrete_choices, solver, *info)?;
+                }
+                assign(tid, loc, value, cost::make_mut(&mut frame.local_state), shared_state, solver, *info)?;
+                // Sail 的 throw 先写 current_exception，再把 have_exception 设为 true。
+                // 在异常状态生效时结束本路径，区域和普通执行都不执行后续传播。
+                if matches!(loc, Loc::Id(HAVE_EXCEPTION)) {
+                    if let Some(limits) =
+                        task_state.execution_limits.as_ref().filter(|l| !l.filter_model_exceptions.is_empty())
+                    {
+                        if let Some(result) =
+                            model_exception::discard_throw(frame, &limits.filter_model_exceptions, shared_state, *info)
+                        {
+                            return Ok(result);
+                        }
+                    }
+                }
                 frame.pc += 1;
             }
 
@@ -2345,7 +2819,11 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 {
                     branch_decision(frame, task_state, SpeculativeRejectReason::Assume)?;
                 }
-                let mut args = symbolic_length::eval_operands([arg], frame, shared_state, solver, *info)?;
+                let mut args = if std::ptr::fn_addr_eq(*f, primop::length::<B> as primop::Unary<B>) {
+                    symbolic_length::eval_operands_before_concrete_choice([arg], frame, shared_state, solver, *info)?
+                } else {
+                    symbolic_length::eval_operands([arg], frame, shared_state, solver, *info)?
+                };
                 assert_eq!(args.len(), 1, "一元算子必须有一个操作数");
                 let arg = args.pop().unwrap();
                 let value = match merge_record::evaluate_primop(
@@ -2372,6 +2850,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         if symbolic_length::retry_symbolic_length(
                             error,
                             &[arg],
+                            Some((tid, timeout)),
                             task_id,
                             task_fraction,
                             stop_conditions,
@@ -2379,6 +2858,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                             frame,
                             task_state,
                             solver,
+                            shared_state,
                         )? {
                             continue 'main_loop;
                         }
@@ -2386,7 +2866,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     }
                 };
                 frame.pending_retry_operand = None;
-                assign(tid, loc, value, Arc::make_mut(&mut frame.local_state), shared_state, solver, *info)?;
+                assign(tid, loc, value, cost::make_mut(&mut frame.local_state), shared_state, solver, *info)?;
                 frame.pc += 1;
             }
 
@@ -2402,7 +2882,36 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 {
                     branch_decision(frame, task_state, SpeculativeRejectReason::Assert)?;
                 }
-                let mut args = symbolic_length::eval_operands([arg1, arg2], frame, shared_state, solver, *info)?;
+                let compares_bits = [
+                    primop::eq_anything::<B> as primop::Binary<B>,
+                    primop::neq_anything::<B>,
+                    primop::eq_bits::<B>,
+                    primop::neq_bits::<B>,
+                ]
+                .into_iter()
+                .any(|comparison| std::ptr::fn_addr_eq(*f, comparison));
+                let compares_strings = std::ptr::fn_addr_eq(*f, primop::eq_string::<B> as primop::Binary<B>);
+                let mut args = if compares_bits || compares_strings {
+                    symbolic_length::eval_operands_before_concrete_choice(
+                        [arg1, arg2],
+                        frame,
+                        shared_state,
+                        solver,
+                        *info,
+                    )?
+                } else {
+                    symbolic_length::eval_operands([arg1, arg2], frame, shared_state, solver, *info)?
+                };
+                if compares_bits {
+                    for value in &mut args {
+                        concrete_values::resolve_non_bit_choices(
+                            value,
+                            &frame.local_state.concrete_choices,
+                            solver,
+                            *info,
+                        )?;
+                    }
+                }
                 assert_eq!(args.len(), 2, "二元算子必须有两个操作数");
                 let arg2 = args.pop().unwrap();
                 let arg1 = args.pop().unwrap();
@@ -2427,9 +2936,13 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         if frame.region_execution.is_some() && matches!(&error, ExecError::AssertionFailure(..)) {
                             let false_for_arm = match &arg1 {
                                 Val::Bool(value) => !value,
-                                Val::Symbolic(symbol) => {
-                                    !region_merge::feasible(frame, solver, &smtlib::Exp::Var(*symbol), *info)?
-                                }
+                                Val::Symbolic(symbol) => !region_merge::feasible(
+                                    frame,
+                                    solver,
+                                    &smtlib::Exp::Var(*symbol),
+                                    *info,
+                                    shared_state,
+                                )?,
                                 _ => false,
                             };
                             if !false_for_arm {
@@ -2449,6 +2962,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         if symbolic_length::retry_symbolic_length(
                             error,
                             &[arg1, arg2],
+                            Some((tid, timeout)),
                             task_id,
                             task_fraction,
                             stop_conditions,
@@ -2456,6 +2970,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                             frame,
                             task_state,
                             solver,
+                            shared_state,
                         )? {
                             continue 'main_loop;
                         }
@@ -2463,7 +2978,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     }
                 };
                 frame.pending_retry_operand = None;
-                assign(tid, loc, value, Arc::make_mut(&mut frame.local_state), shared_state, solver, *info)?;
+                assign(tid, loc, value, cost::make_mut(&mut frame.local_state), shared_state, solver, *info)?;
                 frame.pc += 1;
             }
 
@@ -2480,6 +2995,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         if matches!(
                             &error,
                             ExecError::SymbolicLength(..)
+                                | ExecError::SymbolicNatural { .. }
                                 | ExecError::IntegerConversion(..)
                                 | ExecError::RetryCondition(..)
                         ) {
@@ -2490,6 +3006,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         if symbolic_length::retry_symbolic_length(
                             error,
                             &args,
+                            Some((tid, timeout)),
                             task_id,
                             task_fraction,
                             stop_conditions,
@@ -2497,6 +3014,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                             frame,
                             task_state,
                             solver,
+                            shared_state,
                         )? {
                             continue 'main_loop;
                         }
@@ -2504,7 +3022,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     }
                 };
                 frame.pending_retry_operand = None;
-                assign(tid, loc, value, Arc::make_mut(&mut frame.local_state), shared_state, solver, *info)?;
+                assign(tid, loc, value, cost::make_mut(&mut frame.local_state), shared_state, solver, *info)?;
                 frame.pc += 1;
             }
 
@@ -2512,7 +3030,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 let value = merge_record::evaluate_primop(frame, solver, Some(*effect), |solver, frame| {
                     reset(&frame.memory, shared_state.typedefs(), solver)
                 })?;
-                assign(tid, loc, value, Arc::make_mut(&mut frame.local_state), shared_state, solver, *info)?;
+                assign(tid, loc, value, cost::make_mut(&mut frame.local_state), shared_state, solver, *info)?;
                 frame.pc += 1;
             }
 
@@ -2523,9 +3041,9 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     ExecutionLimitDecision::Continue
                 } else {
                     match limit_handler.as_ref() {
-                        Some(handler) => handler.on_call(Arc::make_mut(&mut frame.execution_limit_state)),
+                        Some(handler) => handler.on_call(cost::make_mut(&mut frame.execution_limit_state)),
                         None => {
-                            Arc::make_mut(&mut frame.execution_limit_state).advance_control_flow();
+                            cost::make_mut(&mut frame.execution_limit_state).advance_control_flow();
                             ExecutionLimitDecision::Continue
                         }
                     }
@@ -2561,7 +3079,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         };
                         if *f == INSTR_ANNOUNCE {
                             if let Some((arch_pc, _)) = task_state.pc_limit {
-                                let pc = Arc::make_mut(&mut frame.local_state)
+                                let pc = cost::make_mut(&mut frame.local_state)
                                     .regs
                                     .get(arch_pc, shared_state, solver, *info)?
                                     .cloned();
@@ -2570,8 +3088,10 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                         return Ok(Run::Dead);
                                     }
                                     branch_decision(frame, task_state, SpeculativeRejectReason::AnnouncePc)?;
-                                    if symbolic_length::fork_symbolic_value(
+                                    match symbolic_length::fork_symbolic_value(
                                         sym,
+                                        None,
+                                        None,
                                         operands.as_ref().unwrap(),
                                         *info,
                                         task_id,
@@ -2581,15 +3101,18 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                         frame,
                                         task_state,
                                         solver,
+                                        shared_state,
                                     )? {
-                                        continue 'main_loop;
+                                        symbolic_length::ValueRetry::Forked => continue 'main_loop,
+                                        symbolic_length::ValueRetry::Dead => return Ok(Run::Dead),
+                                        symbolic_length::ValueRetry::Unique => (),
                                     }
                                 }
                             }
                         }
                         if *f == INTERRUPT_PENDING {
                             for interrupt in &task_state.interrupts {
-                                let reg = Arc::make_mut(&mut frame.local_state)
+                                let reg = cost::make_mut(&mut frame.local_state)
                                     .regs
                                     .get(interrupt.trigger_register, shared_state, solver, *info)?
                                     .cloned();
@@ -2613,7 +3136,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                     {
                                         branch_decision(frame, task_state, SpeculativeRejectReason::Interrupt)?;
                                         let cond = solver.define_const(equal, *info);
-                                        symbolic_length::fork_retry_operand(
+                                        if !symbolic_length::fork_retry_operand(
                                             cond,
                                             smtlib::Exp::Var(cond),
                                             smtlib::Exp::Not(Box::new(smtlib::Exp::Var(cond))),
@@ -2626,7 +3149,10 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                             frame,
                                             task_state,
                                             solver,
-                                        )?;
+                                            shared_state,
+                                        )? {
+                                            return Ok(Run::Dead);
+                                        }
                                         continue 'main_loop;
                                     }
                                     break;
@@ -2647,7 +3173,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                 {
                                     branch_decision(frame, task_state, SpeculativeRejectReason::ZeroInstruction)?;
                                     let cond = solver.define_const(zero, *info);
-                                    symbolic_length::fork_retry_operand(
+                                    if !symbolic_length::fork_retry_operand(
                                         cond,
                                         smtlib::Exp::Var(cond),
                                         smtlib::Exp::Not(Box::new(smtlib::Exp::Var(cond))),
@@ -2660,7 +3186,10 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                         frame,
                                         task_state,
                                         solver,
-                                    )?;
+                                        shared_state,
+                                    )? {
+                                        return Ok(Run::Dead);
+                                    }
                                 }
                             }
                         }
@@ -2697,6 +3226,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                 if symbolic_length::retry_symbolic_length(
                                     error,
                                     &operands,
+                                    Some((tid, timeout)),
                                     task_id,
                                     task_fraction,
                                     stop_conditions,
@@ -2704,6 +3234,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                     frame,
                                     task_state,
                                     solver,
+                                    shared_state,
                                 )? {
                                     continue 'main_loop;
                                 }
@@ -2718,11 +3249,16 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         let mut args = args
                             .iter()
                             .map(|arg| {
-                                eval_exp(arg, Arc::make_mut(&mut frame.local_state), shared_state, solver, *info)
+                                eval_exp(arg, cost::make_mut(&mut frame.local_state), shared_state, solver, *info)
                                     .map(Cow::into_owned)
                             })
                             .collect::<Result<Vec<Val<B>>, _>>()?;
 
+                        if frame.function_assumptions.contains_key(f) {
+                            for arg in &mut args {
+                                concrete_values::resolve(arg, &frame.local_state.concrete_choices, solver, *info)?;
+                            }
+                        }
                         if frame.local_state.should_probe(shared_state, f) {
                             log_from!(tid, log::PROBE, probe::call_info(*f, &args, shared_state, *info));
                             probe::args_info(tid, &args, shared_state, solver)
@@ -2767,7 +3303,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                             ) {
                                                 SmtResult::Unsat => true,
                                                 SmtResult::Error(error) => return Err(ExecError::Smt(error)),
-                                                SmtResult::Sat | SmtResult::Unknown => false,
+                                                SmtResult::Sat | SmtResult::Unproven(_) => false,
                                             },
                                             Val::Bool(matches) => matches,
                                             _ => panic!("TODO"),
@@ -2782,7 +3318,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                         tid,
                                         loc,
                                         result.clone(),
-                                        Arc::make_mut(&mut frame.local_state),
+                                        cost::make_mut(&mut frame.local_state),
                                         shared_state,
                                         solver,
                                         *info,
@@ -2799,16 +3335,31 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         }
 
                         let caller_scope =
-                            Arc::make_mut(&mut frame.local_state).speculative_access.as_mut().map(|access| {
+                            cost::make_mut(&mut frame.local_state).speculative_access.as_mut().map(|access| {
                                 let caller = access.call_scope;
                                 access.call_scope = region_merge::fresh_call_scope();
                                 caller
                             });
+                        let caller_instance = frame.local_state.call_instance;
+                        let caller_loop_seen = frame.local_state.loop_attempt_seen;
+                        if stats::region_progress::enabled() || stats::call_census::enabled() {
+                            cost::make_mut(&mut frame.local_state).call_instance =
+                                stats::region_progress::fresh_invocation();
+                            cost::make_mut(&mut frame.local_state).loop_attempt_seen = false;
+                        }
+                        stats::call_census::enter(
+                            frame.local_state.call_instance,
+                            caller_instance,
+                            task_id.as_usize(),
+                            *f,
+                            &args,
+                            &shared_state.symtab,
+                        );
                         let caller_pc = frame.pc;
                         let caller_instrs = frame.instrs;
                         let caller_stack_call = frame.stack_call.clone();
                         push_call_stack(frame);
-                        Arc::make_mut(&mut frame.backtrace).push((frame.function_name, caller_pc));
+                        cost::make_mut(&mut frame.backtrace).push((frame.function_name, caller_pc));
                         frame.function_name = *f;
                         frame.vars_mut().insert(RETURN, UVal::Uninit(ret_ty));
 
@@ -2816,17 +3367,23 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         // the function we call returns
                         frame.stack_call = Some(Arc::new(move |ret, frame, shared_state, solver| {
                             pop_call_stack(frame);
+                            if stats::region_progress::enabled() || stats::call_census::enabled() {
+                                cost::make_mut(&mut frame.local_state).call_instance = caller_instance;
+                                cost::make_mut(&mut frame.local_state).loop_attempt_seen = caller_loop_seen;
+                            }
                             frame.set_probes(shared_state);
                             // could avoid putting caller_pc into the stack?
-                            if let Some((name, _)) = Arc::make_mut(&mut frame.backtrace).pop() {
+                            if let Some((name, _)) = cost::make_mut(&mut frame.backtrace).pop() {
                                 frame.function_name = name;
                             }
                             frame.pc = caller_pc + 1;
                             frame.instrs = caller_instrs;
                             frame.stack_call = caller_stack_call.clone();
                             if let Some(execution) = &frame.region_execution {
-                                let access = Arc::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap();
-                                access.call_scope = caller_scope.expect("推演返回必须恢复调用作用域");
+                                let access =
+                                    cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap();
+                                access.call_scope =
+                                    caller_scope.or(execution.catch_return).expect("推演返回必须恢复调用作用域");
                                 access.writes_allowed = frame.backtrace.len() == execution.write_depth;
                                 access.function = frame.function_name;
                                 access.pc = caller_pc;
@@ -2836,7 +3393,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                 tid,
                                 &loc.clone(),
                                 ret,
-                                Arc::make_mut(&mut frame.local_state),
+                                cost::make_mut(&mut frame.local_state),
                                 shared_state,
                                 solver,
                                 *info,
@@ -2855,10 +3412,21 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             Instr::End => match frame.vars().get(&RETURN) {
                 None => panic!("Return variable missing at end of function"),
                 Some(value) => {
-                    let value = match value {
+                    let mut value = match value {
                         UVal::Uninit(ty) => symbolic(ty, shared_state, solver, SourceLoc::unknown())?,
                         UVal::Init(value) => value.clone(),
                     };
+
+                    if frame.stack_call.is_none() {
+                        concrete_values::resolve_non_bit_choices(
+                            &mut value,
+                            &frame.local_state.concrete_choices,
+                            solver,
+                            SourceLoc::unknown(),
+                        )?;
+                    }
+                    stats::call_census::returned(frame.local_state.call_instance);
+                    stats::region_progress::loop_return(frame, &shared_state.symtab);
 
                     if frame.local_state.should_probe(shared_state, &frame.function_name) {
                         let symbol = zencode::decode(shared_state.symtab.to_str(frame.function_name));
@@ -2890,24 +3458,26 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             // certain bitvectors are non-symbolic, at the cost of
             // increasing the number of paths.
             Instr::Monomorphize(id, ty, info) => {
-                let val = get_id_and_initialize(
+                let mut val = get_id_and_initialize(
                     *id,
-                    Arc::make_mut(&mut frame.local_state),
+                    cost::make_mut(&mut frame.local_state),
                     shared_state,
                     solver,
                     &mut Vec::new(),
                     *info,
                     false,
-                )?;
-                let val = match val.as_ref() {
+                )?
+                .into_owned();
+                concrete_values::resolve(&mut val, &frame.local_state.concrete_choices, solver, *info)?;
+                let val = match &val {
                     Val::MixedBits(_) => {
-                        let normalized = replace_mixed_bits(val.as_ref().clone(), solver, *info)?;
+                        let normalized = replace_mixed_bits(val.clone(), solver, *info)?;
                         // 分叉快照必须引用规范化后的同一符号，重入时继续枚举其剩余取值。
                         assign(
                             tid,
                             &Loc::Id(*id),
                             normalized.clone(),
-                            Arc::make_mut(&mut frame.local_state),
+                            cost::make_mut(&mut frame.local_state),
                             shared_state,
                             solver,
                             *info,
@@ -2917,8 +3487,25 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     value => value.clone(),
                 };
                 if let Val::Symbolic(v) = val {
+                    if solver.no_smt() {
+                        if let Some(value) = solver.structural_scalar(v, ty) {
+                            assign(
+                                tid,
+                                &Loc::Id(*id),
+                                value,
+                                cost::make_mut(&mut frame.local_state),
+                                shared_state,
+                                solver,
+                                *info,
+                            )?;
+                            frame.pc += 1;
+                            continue 'main_loop;
+                        }
+                        return Err(ExecError::Smt(solver.no_smt_cannot_continue("monomorphize", *info)));
+                    }
                     use smtlib::bits64;
                     use smtlib::Def::*;
+                    let _scope = stats::region_progress::QueryScope::enter("concretization");
                     use smtlib::Exp::*;
 
                     if frame.region_execution.is_none() {
@@ -3013,29 +3600,30 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     };
 
                     let remainder = Neq(Box::new(Var(v)), Box::new(result_exp.clone()));
-                    let has_remainder = if frame.region_execution.is_some() {
-                        region_merge::feasible(frame, solver, &remainder, *info)?
-                    } else {
-                        solver.check_sat_with(&remainder, *info).is_sat()?
-                    };
+                    let has_remainder = region_merge::feasible(frame, solver, &remainder, *info, shared_state)?;
                     if has_remainder {
+                        if frame.region_execution.is_some() && region_engine::prefix_resume::active(frame) {
+                            let selected = Eq(Box::new(Var(v)), Box::new(result_exp));
+                            region_engine::prefix_resume::split_operand([selected, remainder], frame, solver)?;
+                            return Ok(Run::Suspended);
+                        }
                         branch_decision(frame, task_state, SpeculativeRejectReason::Monomorphize)?;
                         let decision = match limit_handler.as_ref() {
                             Some(handler) => handler.on_monomorphize_fork_at(
-                                Arc::make_mut(&mut frame.execution_limit_state),
+                                cost::make_mut(&mut frame.execution_limit_state),
                                 frame.function_name,
                                 frame.pc,
                                 &frame.backtrace,
                                 *info,
                             ),
                             None => ExecutionLimitDecision::Fork {
-                                fork_id: Arc::make_mut(&mut frame.execution_limit_state).record_fork(),
+                                fork_id: cost::make_mut(&mut frame.execution_limit_state).record_fork(),
                             },
                         };
                         let fork_id = match decision {
                             ExecutionLimitDecision::Fork { fork_id } => Some(fork_id),
                             ExecutionLimitDecision::KeepCurrentModel { reason } => {
-                                Arc::make_mut(&mut frame.execution_limit_state).record_kept_current_model();
+                                cost::make_mut(&mut frame.execution_limit_state).record_kept_current_model();
                                 record_execution_limit(frame, reason, "keep_current_model");
                                 None
                             }
@@ -3059,8 +3647,8 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                             // 与条件分支 fork 一样，让父子路径的采样签名从这里分叉。
                             frame.capture_path_smt_stats();
                             let mut child_frame = freeze_frame(frame);
-                            Arc::make_mut(&mut child_frame.execution_limit_state).advance_path_signature(false);
-                            Arc::make_mut(&mut frame.execution_limit_state).advance_path_signature(true);
+                            cost::make_mut(&mut child_frame.execution_limit_state).advance_path_signature(false);
+                            cost::make_mut(&mut frame.execution_limit_state).advance_path_signature(true);
                             fork_sink.submit(Task {
                                 id: task_id,
                                 fraction: child_frac,
@@ -3081,7 +3669,7 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         tid,
                         &Loc::Id(*id),
                         result_val,
-                        Arc::make_mut(&mut frame.local_state),
+                        cost::make_mut(&mut frame.local_state),
                         shared_state,
                         solver,
                         *info,
@@ -3096,7 +3684,12 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             // C++ compilers). The value should never be used, so we
             // return Val::Poison here.
             Instr::Arbitrary => {
-                branch_decision(frame, task_state, SpeculativeRejectReason::Arbitrary)?;
+                if !frame.region_execution.as_ref().is_some_and(|execution| {
+                    execution.catch_return.is_some() && frame.backtrace.len() == execution.entry_depth + 1
+                }) || frame.get_exception().is_none()
+                {
+                    branch_decision(frame, task_state, SpeculativeRejectReason::Arbitrary)?;
+                }
                 if frame.local_state.should_probe(shared_state, &frame.function_name) {
                     let symbol = zencode::decode(shared_state.symtab.to_str(frame.function_name));
                     log_from!(
@@ -3118,10 +3711,23 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
 
             Instr::Exit(cause, info) => {
+                if matches!(cause, ExitCause::MatchFailure)
+                    && task_state.execution_limits.as_ref().is_some_and(|limits| limits.filter_match_failures)
+                {
+                    return Ok(model_exception::discard_path(
+                        frame,
+                        shared_state,
+                        *info,
+                        model_exception::FilteredPath::MatchFailure,
+                    ));
+                }
                 // 区域推演把断言失败交给臂事务处理；普通推演与其他终止仍须拒绝。
                 if !matches!(cause, ExitCause::AssertionFailure)
                     || frame.region_execution.is_none()
-                    || !task_state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis)
+                    || (!solver.region_queries_deferred()
+                        && !crate::config::RegionOptions::current().arm_error_leaf
+                        && !task_state.observe_assertion_failures
+                        && !task_state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis))
                 {
                     branch_decision(frame, task_state, SpeculativeRejectReason::Exit)?;
                 }
@@ -3136,10 +3742,10 @@ fn run_loop_inner<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             frame.pending_retry_operand = None;
         }
         if !frame.local_state.expression_values.is_empty() {
-            Arc::make_mut(&mut frame.local_state).expression_values.clear();
+            cost::make_mut(&mut frame.local_state).expression_values.clear();
         }
         if frame.local_state.expression_retry_operands.is_some() {
-            Arc::make_mut(&mut frame.local_state).expression_retry_operands = None;
+            cost::make_mut(&mut frame.local_state).expression_retry_operands = None;
         }
     }
 }
@@ -3233,7 +3839,9 @@ fn start_single_with_timeout<'ir, B: BV, R>(
     queue.push(task);
     while let Some(mut task) = queue.pop() {
         let memory_task = stats::memory_stats::enabled().then(|| stats::memory_stats::begin_task(task.id.as_usize()));
-        let ctx = Context::new(Config::new());
+        let mut cfg = Config::new();
+        cfg.validation = task.state.validation;
+        let ctx = Context::new(cfg);
         let mut solver = Solver::from_checkpoint(&ctx, task.checkpoint);
         if let Some((def, event)) = task.fork_cond {
             solver.add_event(event);
@@ -3279,7 +3887,8 @@ fn do_work<'ir, 'task, B: BV, R>(
     collector: &Collector<'ir, B, R>,
 ) -> Fraction {
     let memory_task = stats::memory_stats::enabled().then(|| stats::memory_stats::begin_task(task.id.as_usize()));
-    let cfg = Config::new();
+    let mut cfg = Config::new();
+    cfg.validation = task.state.validation;
     let ctx = Context::new(cfg);
     let mut solver = Solver::from_checkpoint(&ctx, task.checkpoint);
     if let Some((def, event)) = task.fork_cond {
@@ -3357,6 +3966,7 @@ pub fn start_multi<'ir, 'collector, B: BV, R>(
 
         runtime.try_refill_threads(scope);
         runtime.wait_until_finished();
+        debug_assert_eq!(runtime.active_threads.load(Ordering::Acquire), 0);
     })
 }
 
@@ -3513,12 +4123,11 @@ pub fn all_unsat_collector<'ir, B: BV>(
                     solver.add(Assert(Not(Box::new(Var(v)))));
                     match solver.check_sat(SourceLoc::unknown()) {
                         SmtResult::Unsat => log_from!(tid, log::VERBOSE, "Got unsat"),
-                        SmtResult::Error(error) => {
-                            let error = ExecError::Smt(error);
+                        SmtResult::Unproven(error) | SmtResult::Error(error) => {
                             log_from!(tid, log::VERBOSE, format!("Got {}", error));
                             collected.store(false, Ordering::Release)
                         }
-                        SmtResult::Sat | SmtResult::Unknown => {
+                        SmtResult::Sat => {
                             log_from!(tid, log::VERBOSE, "Got sat");
                             collected.store(false, Ordering::Release)
                         }
@@ -3645,7 +4254,7 @@ pub fn trace_collector<'ir, B: BV>(
                     let error = ExecError::Smt(error);
                     collected.push(Err(TraceError::exec(error, backtrace)))
                 }
-                SmtResult::Unsat | SmtResult::Unknown => collected.push(Err(TraceError::exec(err, backtrace))),
+                SmtResult::Unsat | SmtResult::Unproven(_) => collected.push(Err(TraceError::exec(err, backtrace))),
             }
             submit_trace_for_local_frame(&frame, shared_state);
         }
@@ -3680,7 +4289,7 @@ pub fn trace_value_collector<'ir, B: BV>(
                     let error = ExecError::Smt(error);
                     collected.push(Err(TraceError::exec(error, backtrace)))
                 }
-                SmtResult::Unsat | SmtResult::Unknown => collected.push(Err(TraceError::exec(err, backtrace))),
+                SmtResult::Unsat | SmtResult::Unproven(_) => collected.push(Err(TraceError::exec(err, backtrace))),
             }
             submit_trace_for_local_frame(&frame, shared_state);
         }
@@ -3952,8 +4561,16 @@ mod tests {
     // 源位宽由操作数决定；宽输入、负数与溢出测试不能将源位宽传作该参数。
     mod boundary_regression_tests;
     mod cow_tests;
+    mod merge_history_tests;
     mod nested_enum_tests;
+    mod nested_merge_failure_tests;
+    mod read_size_tests;
+    mod region_any_depth_tests;
+    mod region_arm_runtime_tests;
+    mod region_arm_tests;
+    mod region_join_plan_tests;
     mod region_measurement_tests;
+    mod region_memory_write_tests;
     mod region_merge_tests;
     mod review27_tests;
     mod review28_tests;
@@ -3963,7 +4580,9 @@ mod tests {
     mod review32_tests;
     mod review33_tests;
     mod review35_tests;
+    mod slice_endpoint_tests;
     mod symbolic_ctor_unwrap_tests;
+    mod symbolic_finite_domain_tests;
     mod task_queue_tests;
     mod union_vector_tests;
 
@@ -3971,12 +4590,15 @@ mod tests {
         use super::*;
 
         #[test]
-        fn 合并写入必须保留特殊寄存器事件过滤() {
+        fn 未配置过滤时合并写入必须保留所有寄存器事件() {
             let mut observed = Vec::new();
-            for enabled in [false, true] {
+            for (enabled, filtered) in [(false, false), (true, false), (false, true), (true, true)] {
                 let mut shared = empty_shared_state();
                 let encoded = zencode::encode("_TLB");
                 let reg = shared.symtab.intern(&encoded);
+                if filtered {
+                    shared.untraced_registers.insert(reg);
+                }
                 let cond = test_name(620);
                 let mut frame = make_frame(vec![
                     Instr::Decl(cond, Ty::Bool, info()),
@@ -3998,10 +4620,12 @@ mod tests {
                     let merges = events.iter().filter(|event| matches!(event, Event::Merge(..))).count();
                     out.lock().unwrap().push((writes, merges));
                 });
-                observed.push((enabled, out.into_inner().unwrap()));
+                observed.push((enabled, filtered, out.into_inner().unwrap()));
             }
             eprintln!("特殊寄存器写轨迹：{observed:?}");
-            assert!(observed.iter().all(|(_, paths)| paths.iter().all(|(writes, _)| *writes == 0)));
+            assert!(observed
+                .iter()
+                .all(|(_, filtered, paths)| paths.iter().all(|(writes, _)| *writes == usize::from(!filtered))));
         }
 
         #[test]
@@ -4237,6 +4861,7 @@ mod tests {
                 assert!(symbolic_length::retry_symbolic_length(
                     ExecError::SymbolicLength(op, info()),
                     &operands,
+                    None,
                     TaskId::fresh(),
                     &mut fraction,
                     None,
@@ -4244,6 +4869,7 @@ mod tests {
                     &mut frame,
                     &state,
                     &mut solver,
+                    &empty_shared_state(),
                 )
                 .unwrap());
                 let child = queue.pop().expect("未固定长度必须拆为当前候选与剩余候选");
@@ -4281,6 +4907,7 @@ mod tests {
             symbolic_length::retry_symbolic_length(
                 ExecError::SymbolicLength("read_mem_address", info()),
                 &operands,
+                None,
                 TaskId::fresh(),
                 &mut fraction,
                 None,
@@ -4288,6 +4915,7 @@ mod tests {
                 &mut frame,
                 &state,
                 &mut solver,
+                &empty_shared_state(),
             )
             .unwrap();
         }
@@ -4482,6 +5110,7 @@ mod tests {
                     assert!(symbolic_length::retry_symbolic_length(
                         ExecError::SymbolicLength(op, info()),
                         &operands,
+                        None,
                         TaskId::fresh(),
                         &mut fraction,
                         None,
@@ -4489,6 +5118,7 @@ mod tests {
                         &mut frame,
                         &state,
                         &mut solver,
+                        &empty_shared_state(),
                     )
                     .unwrap());
                     let child = queue.pop().expect("合法与排除子域必须一次拆开");
@@ -4537,6 +5167,7 @@ mod tests {
                 assert!(symbolic_length::retry_symbolic_length(
                     ExecError::SymbolicLength(op, info()),
                     &operands,
+                    None,
                     TaskId::fresh(),
                     &mut fraction,
                     None,
@@ -4544,6 +5175,7 @@ mod tests {
                     &mut frame,
                     &state,
                     &mut solver,
+                    &empty_shared_state(),
                 )
                 .unwrap());
                 let child = queue.pop().expect("地址零必须留在区域外路径");
@@ -4680,11 +5312,14 @@ mod tests {
         #[test]
         fn 合并必须沿用特殊寄存器轨迹过滤() {
             let mut observations = Vec::new();
-            for enabled in [false, true] {
+            for (enabled, filtered) in [(false, false), (true, false), (false, true), (true, true)] {
                 for name in ["_TLB", "core_TLB", "_TLB_cache", "ordinary_reg"] {
                     let mut shared = empty_shared_state();
                     let encoded = zencode::encode(name);
                     let reg = shared.symtab.intern(&encoded);
+                    if filtered {
+                        shared.untraced_registers.insert(reg);
+                    }
                     let cond = test_name(580);
                     let value = test_name(581);
                     let mut frame = make_frame(vec![
@@ -4718,7 +5353,7 @@ mod tests {
                     );
                     let counts = out.into_inner().unwrap();
                     assert_eq!(counts.len(), if enabled { 1 } else { 2 }, "开启合并时必须确实合流");
-                    let expected = usize::from(name != "_TLB");
+                    let expected = usize::from(!filtered);
                     assert!(
                         counts.iter().all(|count| *count == expected),
                         "{name}，合并={enabled}，读取次数={counts:?}"
@@ -4763,6 +5398,7 @@ mod tests {
                     assert!(symbolic_length::retry_symbolic_length(
                         ExecError::SymbolicLength(op, info()),
                         &operands,
+                        None,
                         TaskId::fresh(),
                         &mut fraction,
                         None,
@@ -4770,6 +5406,7 @@ mod tests {
                         &mut frame,
                         &state,
                         &mut solver,
+                        &empty_shared_state(),
                     )
                     .unwrap());
                     let child = queue.pop().unwrap();
@@ -4826,6 +5463,7 @@ mod tests {
             let result = symbolic_length::retry_symbolic_length(
                 ExecError::SymbolicLength("read_mem_address", info()),
                 &[Val::Unit, Val::I128(64), Val::Symbolic(address), Val::I128(1)],
+                None,
                 TaskId::fresh(),
                 &mut fraction,
                 None,
@@ -4833,6 +5471,7 @@ mod tests {
                 &mut frame,
                 &state,
                 &mut solver,
+                &empty_shared_state(),
             );
             assert!(matches!(result, Err(ExecError::SymbolicLength("read_mem_address", _))));
             assert!(queue.is_empty(), "不支持的符号区域内部访问不得启动单点枚举");
@@ -4859,8 +5498,10 @@ mod tests {
                     Instr::End,
                 ]);
                 frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B64::new(42, 8))));
-                let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                let mut limits = ExecutionLimits::default().with_path_merging(enabled);
+                // 严格模式保留每次读取，默认模式记录去重后的前态足迹。
+                limits.ordered_events = true;
+                let state = TaskState::new().with_execution_limits(limits);
                 let out = Mutex::new(Vec::new());
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, solver, out| {
                     assert!(matches!(result, Ok((Run::Finished(_), _))));
@@ -5228,7 +5869,7 @@ mod tests {
                 });
                 let counts = out.into_inner().unwrap();
                 eprintln!("合并={enabled}，各路径寄存器读取次数={counts:?}");
-                if counts != vec![1, 1] {
+                if counts != vec![1; if enabled { 1 } else { 2 }] {
                     failures.push((enabled, counts));
                 }
             }
@@ -5536,7 +6177,7 @@ mod tests {
                                 index.clone(),
                                 Val::Bits(B129::new(7, 8)),
                                 refs,
-                                Arc::make_mut(&mut frame.local_state),
+                                cost::make_mut(&mut frame.local_state),
                                 &shared,
                                 &mut solver,
                                 info(),
@@ -5545,7 +6186,7 @@ mod tests {
                             read_register_from_vector(
                                 index.clone(),
                                 refs,
-                                Arc::make_mut(&mut frame.local_state),
+                                cost::make_mut(&mut frame.local_state),
                                 &shared,
                                 &mut solver,
                                 info(),
@@ -5710,7 +6351,7 @@ mod tests {
                             Val::I64(2),
                             Val::Bits(B64::new(7, 8)),
                             refs,
-                            Arc::make_mut(&mut frame.local_state),
+                            cost::make_mut(&mut frame.local_state),
                             &shared,
                             &mut solver,
                             info(),
@@ -5719,7 +6360,7 @@ mod tests {
                         read_register_from_vector(
                             Val::I64(2),
                             refs,
-                            Arc::make_mut(&mut frame.local_state),
+                            cost::make_mut(&mut frame.local_state),
                             &shared,
                             &mut solver,
                             info(),
@@ -5757,7 +6398,7 @@ mod tests {
                         index,
                         Val::Bits(B129::new(7, 8)),
                         refs,
-                        Arc::make_mut(&mut frame.local_state),
+                        cost::make_mut(&mut frame.local_state),
                         &shared,
                         &mut solver,
                         info(),
@@ -5766,7 +6407,7 @@ mod tests {
                     read_register_from_vector(
                         index,
                         refs,
-                        Arc::make_mut(&mut frame.local_state),
+                        cost::make_mut(&mut frame.local_state),
                         &shared,
                         &mut solver,
                         info(),
@@ -6192,7 +6833,7 @@ mod tests {
                             Val::Symbolic(index),
                             Val::Bits(B64::new(7, 8)),
                             refs,
-                            Arc::make_mut(&mut frame.local_state),
+                            cost::make_mut(&mut frame.local_state),
                             &shared,
                             &mut solver,
                             info(),
@@ -6201,7 +6842,7 @@ mod tests {
                         read_register_from_vector(
                             Val::Symbolic(index),
                             refs,
-                            Arc::make_mut(&mut frame.local_state),
+                            cost::make_mut(&mut frame.local_state),
                             &shared,
                             &mut solver,
                             info(),
@@ -6220,7 +6861,7 @@ mod tests {
                     if result.is_err() {
                         for reg in regs {
                             assert_eq!(
-                                Arc::make_mut(&mut frame.local_state)
+                                cost::make_mut(&mut frame.local_state)
                                     .regs
                                     .get(reg, &shared, &mut solver, info())
                                     .unwrap()
@@ -6265,7 +6906,7 @@ mod tests {
             let result = read_register_from_vector(
                 Val::Symbolic(index),
                 Val::Vector(vec![Val::Ref(reg)]),
-                Arc::make_mut(&mut frame.local_state),
+                cost::make_mut(&mut frame.local_state),
                 &shared,
                 &mut solver,
                 info(),
@@ -6299,7 +6940,7 @@ mod tests {
                 Val::Symbolic(index),
                 Val::Bits(B64::new(7, 8)),
                 Val::Vector(vec![Val::Ref(reg)]),
-                Arc::make_mut(&mut frame.local_state),
+                cost::make_mut(&mut frame.local_state),
                 &shared,
                 &mut solver,
                 info(),
@@ -6310,7 +6951,7 @@ mod tests {
                 "混合索引必须触发自适应分叉，保留索引 0 的合法路径"
             );
             assert_eq!(
-                Arc::make_mut(&mut frame.local_state).regs.get(reg, &shared, &mut solver, info()).unwrap().unwrap(),
+                cost::make_mut(&mut frame.local_state).regs.get(reg, &shared, &mut solver, info()).unwrap().unwrap(),
                 &Val::Bits(B64::new(42, 8)),
                 "等待索引拆分时不得提前修改寄存器"
             );
@@ -6455,6 +7096,100 @@ mod tests {
         use super::*;
 
         #[test]
+        fn read_register_vector_deferred_mixed_index_is_rejected_at_region_exit() {
+            crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+            let ctx = Context::new(Config::new());
+            let mut solver = Solver::<B64>::new(&ctx);
+            let mut shared = empty_shared_state();
+            let mut frame = make_frame(vec![Instr::End]);
+            let info = info();
+            let index = solver.declare_const(smtlib::Ty::BitVec(8), info);
+            let regs: Vec<_> = (0..31)
+                .map(|i| shared.symtab.intern(Box::leak(format!("zgetx_mixed_reg{i}").into_boxed_str())))
+                .collect();
+            for (i, reg) in regs.iter().enumerate() {
+                frame.regs_mut().insert(*reg, false, UVal::Init(Val::Bits(B64::new(i as u64, 8))));
+            }
+            solver.assert(smtlib::Exp::Or(
+                Box::new(smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(index)), Box::new(smtlib::bits64(0, 8)))),
+                Box::new(smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(index)), Box::new(smtlib::bits64(31, 8)))),
+            ));
+            let transaction = solver.start_transaction();
+            solver.with_deferred_region_queries(|solver| {
+                crate::smt::reset_test_mandatory_query_count();
+                let value = read_register_from_vector(
+                    Val::Symbolic(index),
+                    Val::Vector(regs.iter().copied().map(Val::Ref).collect()),
+                    cost::make_mut(&mut frame.local_state),
+                    &shared,
+                    solver,
+                    info,
+                );
+                assert!(value.is_ok(), "区域内必须保留符号索引读取，出口再认证范围");
+                assert_eq!(crate::smt::test_mandatory_query_count(), 0, "区域内不得发起 general 查询");
+                assert_eq!(solver.check_deferred_assertions(info), Some(SmtResult::Sat), "越界候选必须在出口拒绝");
+            });
+            solver.rollback_transaction(transaction);
+        }
+
+        #[test]
+        fn read_register_vector_deferred_in_bounds_index_preserves_ite_and_reads() {
+            crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+            let ctx = Context::new(Config::new());
+            let mut solver = Solver::<B64>::new(&ctx);
+            let mut shared = empty_shared_state();
+            let mut frame = make_frame(vec![Instr::End]);
+            let info = info();
+            let index = solver.declare_const(smtlib::Ty::BitVec(8), info);
+            let regs: Vec<_> = (0..31)
+                .map(|i| shared.symtab.intern(Box::leak(format!("zgetx_in_bounds_reg{i}").into_boxed_str())))
+                .collect();
+            for (i, reg) in regs.iter().enumerate() {
+                frame.regs_mut().insert(*reg, false, UVal::Init(Val::Bits(B64::new(42 + i as u64, 8))));
+            }
+            solver.assert(smtlib::Exp::Bvult(Box::new(smtlib::Exp::Var(index)), Box::new(smtlib::bits64(31, 8))));
+            solver.start_transaction();
+            let value = solver
+                .with_deferred_region_queries(|solver| {
+                    crate::smt::reset_test_mandatory_query_count();
+                    let value = read_register_from_vector(
+                        Val::Symbolic(index),
+                        Val::Vector(regs.iter().copied().map(Val::Ref).collect()),
+                        cost::make_mut(&mut frame.local_state),
+                        &shared,
+                        solver,
+                        info,
+                    )?;
+                    assert_eq!(crate::smt::test_mandatory_query_count(), 0, "区域内不得发起 general 查询");
+                    assert_eq!(
+                        solver.check_deferred_assertions(info),
+                        Some(SmtResult::Unsat),
+                        "已受约束的索引必须通过出口认证"
+                    );
+                    Ok::<_, ExecError>(value)
+                })
+                .unwrap();
+            solver.commit_transaction();
+            assert!(
+                solver.trace().to_vec().iter().any(|event| matches!(
+                    event,
+                    Event::Abstract { name, args, .. }
+                        if *name == READ_REGISTER_FROM_VECTOR
+                            && matches!(args.as_slice(), [_, _, Val::Vector(values)] if values.len() == regs.len())
+                )),
+                "符号索引必须在抽象事件中保留所有候选寄存器的读取足迹"
+            );
+            for (i, expected) in (42u64..73).enumerate() {
+                let branch = solver.start_transaction();
+                solver
+                    .assert(smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(index)), Box::new(smtlib::bits64(i as u64, 8))));
+                assert_eq!(solver.check_sat(info), SmtResult::Sat);
+                assert_eq!(Model::new(&solver).get_val(&value).unwrap(), Val::Bits(B64::new(expected, 8)));
+                solver.rollback_transaction(branch);
+            }
+        }
+
+        #[test]
         fn singleton_register_vector_symbolic_read_and_write() {
             for width in [8, 64, 128] {
                 for index in [0, 1] {
@@ -6471,7 +7206,7 @@ mod tests {
                     let read = read_register_from_vector(
                         Val::Symbolic(sym),
                         refs.clone(),
-                        Arc::make_mut(&mut frame.local_state),
+                        cost::make_mut(&mut frame.local_state),
                         &shared,
                         &mut solver,
                         info(),
@@ -6480,7 +7215,7 @@ mod tests {
                         Val::Symbolic(sym),
                         Val::Bits(B64::new(7, 8)),
                         refs,
-                        Arc::make_mut(&mut frame.local_state),
+                        cost::make_mut(&mut frame.local_state),
                         &shared,
                         &mut solver,
                         info(),
@@ -6493,7 +7228,7 @@ mod tests {
                         assert!(matches!(write, Err(ExecError::Type(..))));
                     }
                     assert_eq!(
-                        Arc::make_mut(&mut frame.local_state)
+                        cost::make_mut(&mut frame.local_state)
                             .regs
                             .get(reg, &shared, &mut solver, info())
                             .unwrap()
@@ -7457,7 +8192,7 @@ mod tests {
                             ),
                             Instr::End,
                         ],
-                        ExecutionLimits::default().with_path_merging(enabled),
+                        retry_test_limits(enabled),
                         empty_shared_state(),
                     );
                     let values: Vec<_> = results
@@ -7993,19 +8728,19 @@ mod tests {
             let shared = empty_shared_state();
             let reg = test_name(460);
             let mut frame = make_frame(vec![]);
-            Arc::make_mut(&mut frame.local_state).regs.insert(reg, false, UVal::Init(Val::I128(0)));
+            cost::make_mut(&mut frame.local_state).regs.insert(reg, false, UVal::Init(Val::I128(0)));
             let index = solver.declare_const(smtlib::Ty::BitVec(1), info());
             write_register_from_vector(
                 Val::Symbolic(index),
                 Val::I128(7),
                 Val::Vector(vec![Val::Ref(reg), Val::Ref(reg)]),
-                Arc::make_mut(&mut frame.local_state),
+                cost::make_mut(&mut frame.local_state),
                 &shared,
                 &mut solver,
                 info(),
             )
             .unwrap();
-            let result = Arc::make_mut(&mut frame.local_state)
+            let result = cost::make_mut(&mut frame.local_state)
                 .regs
                 .get(reg, &shared, &mut solver, info())
                 .unwrap()
@@ -8091,7 +8826,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    retry_test_limits(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -8133,7 +8868,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    retry_test_limits(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -8346,7 +9081,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    retry_test_limits(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -8488,7 +9223,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    retry_test_limits(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     lets,
@@ -8625,7 +9360,7 @@ mod tests {
                         Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    retry_test_limits(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     lets,
@@ -8822,7 +9557,7 @@ mod tests {
                         Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    retry_test_limits(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -8963,7 +9698,7 @@ mod tests {
                         ),
                         Instr::End,
                     ],
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    retry_test_limits(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -9031,24 +9766,30 @@ mod tests {
                 } else {
                     Exp::Id(data)
                 };
-                let results = run_all_with_bindings(
-                    vec![
-                        Instr::Decl(data, Ty::Bits(1), info()),
-                        Instr::Decl(vector, Ty::Vector(Box::new(Ty::Bool)), info()),
-                        Instr::Call(Loc::Id(vector), false, op, vec![arg], info()),
-                        Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
-                        Instr::End,
-                    ],
-                    ExecutionLimits::default().with_max_path_depth(1),
-                    empty_shared_state(),
-                    RegisterBindings::new(),
-                    HashMap::default(),
+                let frame = make_frame(vec![
+                    Instr::Decl(data, Ty::Bits(1), info()),
+                    Instr::Decl(vector, Ty::Vector(Box::new(Ty::Bool)), info()),
+                    Instr::Call(Loc::Id(vector), false, op, vec![arg], info()),
+                    Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
+                    Instr::End,
+                ]);
+                let state = TaskState::new()
+                    .with_execution_limits(ExecutionLimits::default().with_max_path_depth(1))
+                    .with_zero_announce_exit(op == INSTR_ANNOUNCE);
+                let count = AtomicUsize::new(0);
+                start_single(
+                    frame.task(TaskId::fresh(), &state),
+                    &empty_shared_state(),
+                    &count,
+                    &|_, _, result, _, _, count| {
+                        assert!(
+                            matches!(result, Ok((Run::Finished(_) | Run::Exit, _))),
+                            "内部重试不能重复计入 Call 深度"
+                        );
+                        count.fetch_add(1, Ordering::Relaxed);
+                    },
                 );
-                assert_eq!(results.len(), 2);
-                assert!(
-                    results.iter().all(|r| matches!(r, Ok(Run::Finished(_) | Run::Exit))),
-                    "内部重试不能重复计入 Call 深度"
-                );
+                assert_eq!(count.load(Ordering::Relaxed), 2);
             }
         }
 
@@ -9224,11 +9965,11 @@ mod tests {
 
         #[test]
         fn zero_instruction_announce() {
-            for enabled in [false, true] {
-                let branch = test_name(310);
-                let data = test_name(311);
-                let results = run_all_with_bindings(
-                    vec![
+            for merge in [false, true] {
+                for sentinel in [None, Some(true)] {
+                    let branch = test_name(310);
+                    let data = test_name(311);
+                    let frame = make_frame(vec![
                         Instr::Decl(branch, Ty::Bool, info()),
                         Instr::Decl(data, Ty::Bits(8), info()),
                         Instr::Jump(Exp::Id(branch), 5, info()),
@@ -9237,17 +9978,32 @@ mod tests {
                         Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(1, 8)), info()),
                         Instr::Call(Loc::Id(RETURN), false, INSTR_ANNOUNCE, vec![Exp::Id(data)], info()),
                         Instr::End,
-                    ],
-                    ExecutionLimits::default().with_path_merging(enabled),
-                    empty_shared_state(),
-                    RegisterBindings::new(),
-                    HashMap::default(),
-                );
-                let exits = results.iter().filter(|r| matches!(r, Ok(Run::Exit))).count();
-                let finished = results.iter().filter(|r| matches!(r, Ok(Run::Finished(_)))).count();
-                eprintln!("合并={enabled}，Exit={exits}，Finished={finished}");
-                assert_eq!(exits, 1, "必须保留零指令的停止路径");
-                assert_eq!(finished, 1, "必须保留非零指令的继续路径");
+                    ]);
+                    let mut state =
+                        TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(merge));
+                    if let Some(sentinel) = sentinel {
+                        state = state.with_zero_announce_exit(sentinel);
+                    }
+                    let (mut exits, mut finished) = (0, 0);
+                    let results = std::sync::Mutex::new(Vec::new());
+                    start_single(
+                        frame.task(TaskId::fresh(), &state),
+                        &empty_shared_state(),
+                        &results,
+                        &|_, _, result, _, _, results| {
+                            results.lock().unwrap().push(result.map(|(run, _)| run).map_err(|(error, _)| error));
+                        },
+                    );
+                    for result in results.into_inner().unwrap() {
+                        match result {
+                            Ok(Run::Exit) => exits += 1,
+                            Ok(Run::Finished(_)) => finished += 1,
+                            _ => panic!("指令公告结果异常"),
+                        }
+                    }
+                    assert_eq!(exits, usize::from(sentinel == Some(true)));
+                    assert_eq!(finished, if sentinel == Some(true) || merge { 1 } else { 2 });
+                }
             }
         }
 
@@ -10353,8 +11109,13 @@ mod tests {
             for reg in [left, right] {
                 frame.regs_mut().insert(reg, false, UVal::Init(Val::Bool(true)));
             }
+            // 此处验证只能交付单个结果时的拒绝与回滚。
+            let mut limits = ExecutionLimits::default();
+            limits.ordered_events = true;
+            limits.max_region_fragments = Some(1);
+            let handler = ExecutionLimitHandler::new(&limits);
             assert_eq!(
-                merge_region_for_test(cond, 4, &mut frame, &shared, &mut solver, info(), None, None).unwrap(),
+                merge_region_for_test(cond, 4, &mut frame, &shared, &mut solver, info(), Some(&handler), None).unwrap(),
                 None
             );
             assert!(
@@ -10494,9 +11255,10 @@ mod tests {
                 merge_region_for_test(cond, 3, &mut frame, &shared, &mut solver, info(), None, None).unwrap(),
                 Some(4)
             );
-            let value = eval_exp(&Exp::Id(RETURN), Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info())
-                .unwrap()
-                .into_owned();
+            let value =
+                eval_exp(&Exp::Id(RETURN), cost::make_mut(&mut frame.local_state), &shared, &mut solver, info())
+                    .unwrap()
+                    .into_owned();
             let result = add(value, Val::I128(1), &mut solver, info());
             assert!(result.is_ok());
         }
@@ -10589,7 +11351,13 @@ mod tests {
             ]);
             frame.regs_mut().insert(left, false, UVal::Init(Val::Bits(B64::new(0, 8))));
             frame.regs_mut().insert(right, false, UVal::Init(Val::Bits(B64::new(0, 8))));
-            let merged = merge_region_for_test(cond, 4, &mut frame, &shared, &mut solver, info(), None, None).unwrap();
+            // 此处验证只能交付单个结果时的拒绝与回滚。
+            let mut limits = ExecutionLimits::default();
+            limits.ordered_events = true;
+            limits.max_region_fragments = Some(1);
+            let handler = ExecutionLimitHandler::new(&limits);
+            let merged =
+                merge_region_for_test(cond, 4, &mut frame, &shared, &mut solver, info(), Some(&handler), None).unwrap();
             let events = solver.trace().to_vec();
             let writes: Vec<_> = events
                 .iter()
@@ -10625,9 +11393,10 @@ mod tests {
                 merge_region_for_test(cond, 3, &mut frame, &shared, &mut solver, info(), None, None).unwrap(),
                 Some(4)
             );
-            let value = eval_exp(&Exp::Id(RETURN), Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info())
-                .unwrap()
-                .into_owned();
+            let value =
+                eval_exp(&Exp::Id(RETURN), cost::make_mut(&mut frame.local_state), &shared, &mut solver, info())
+                    .unwrap()
+                    .into_owned();
             assert_eq!(solver.check_sat(info()), crate::smt::SmtResult::Sat);
             let result = Model::new(&solver).get_val(&value).unwrap();
             eprintln!("合并结果物化：{result:?}，原始值域={{1,2}}");
@@ -10653,7 +11422,7 @@ mod tests {
             ]);
             frame.regs_mut().insert(reg, false, UVal::Uninit(&Ty::Bool));
             let cond_value =
-                eval_exp(&Exp::Id(reg), Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info())
+                eval_exp(&Exp::Id(reg), cost::make_mut(&mut frame.local_state), &shared, &mut solver, info())
                     .unwrap()
                     .into_owned();
             let Val::Symbolic(cond) = cond_value else { panic!("条件必须是符号布尔值") };
@@ -10759,7 +11528,7 @@ mod tests {
                 Some(4)
             );
             let result =
-                eval_exp(&Exp::Id(RETURN), Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info())
+                eval_exp(&Exp::Id(RETURN), cost::make_mut(&mut frame.local_state), &shared, &mut solver, info())
                     .unwrap()
                     .into_owned();
             let Val::Symbolic(result) = result else { panic!("必须是符号结果") };
@@ -10913,9 +11682,10 @@ mod tests {
                 merge_region_for_test(cond, 3, &mut frame, &shared, &mut solver, info(), None, None).unwrap(),
                 Some(4)
             );
-            let value = eval_exp(&Exp::Id(RETURN), Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info())
-                .unwrap()
-                .into_owned();
+            let value =
+                eval_exp(&Exp::Id(RETURN), cost::make_mut(&mut frame.local_state), &shared, &mut solver, info())
+                    .unwrap()
+                    .into_owned();
             let shift = *crate::primop::binary_primops::<B64>().get("shiftr").unwrap();
             for n in [1, 2] {
                 assert_eq!(
@@ -11022,7 +11792,7 @@ mod tests {
                 ];
                 let results = run_all_with_bindings(
                     instrs,
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    retry_test_limits(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -11297,7 +12067,7 @@ mod tests {
                 ];
                 let results = run_all_with_bindings(
                     instrs,
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    retry_test_limits(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -12209,6 +12979,7 @@ fn zcaller(za, zb) {
             function_assumptions: Vec::new(),
             register_renames: HashMap::new(),
             ignored_registers: HashSet::new(),
+            untraced_registers: HashSet::new(),
             relaxed_registers: HashSet::new(),
             probes: HashSet::new(),
             probe_functions: HashSet::new(),
@@ -12444,7 +13215,7 @@ fn zcaller(za, zb) {
         let instrs: Vec<Instr<Name, B64>> = Vec::new();
         let function = shared_state.symtab.lookup("zcache_ok");
         let mut frame = LocalFrame::new(function, &[], &Ty::Unit, None, &instrs);
-        Arc::make_mut(&mut frame.trace_path).record(function, Vec::new(), 0);
+        cost::make_mut(&mut frame.trace_path).record(function, Vec::new(), 0);
 
         btrace_push_branch_condition!(&mut frame, smtlib::Exp::<Sym>::Bool(true));
         let forked = trace_fork_frame_with_branch_condition!(&frame, 7, smtlib::Exp::<Sym>::Bool(false));
@@ -12474,7 +13245,7 @@ fn zcaller(za, zb) {
 
         let instrs: Vec<Instr<Name, B64>> = Vec::new();
         let mut frame = LocalFrame::new(shared_state.symtab.lookup("zcache_ok"), &[], &Ty::Unit, None, &instrs);
-        Arc::make_mut(&mut frame.trace_path).record(shared_state.symtab.lookup("zcache_ok"), Vec::new(), 3);
+        cost::make_mut(&mut frame.trace_path).record(shared_state.symtab.lookup("zcache_ok"), Vec::new(), 3);
 
         submit_trace_for_local_frame(&frame, &shared_state);
         shared_state.trace.dump();
@@ -12504,14 +13275,14 @@ fn zcaller(za, zb) {
         let zpc_lookup = shared_state.symtab.lookup("zpc_lookup");
 
         let mut first_frame = LocalFrame::new(zcache_ok, &[], &Ty::Unit, None, &instrs);
-        Arc::make_mut(&mut first_frame.trace_path).push_branch_condition(smtlib::Exp::<Sym>::Bool(true));
-        Arc::make_mut(&mut first_frame.trace_path).record(zcache_ok, Vec::new(), 0);
-        Arc::make_mut(&mut first_frame.trace_path).record(zcache_ok, Vec::new(), 3);
+        cost::make_mut(&mut first_frame.trace_path).push_branch_condition(smtlib::Exp::<Sym>::Bool(true));
+        cost::make_mut(&mut first_frame.trace_path).record(zcache_ok, Vec::new(), 0);
+        cost::make_mut(&mut first_frame.trace_path).record(zcache_ok, Vec::new(), 3);
 
         let mut error_like_frame = LocalFrame::new(zpc_lookup, &[], &Ty::Unit, None, &instrs);
-        Arc::make_mut(&mut error_like_frame.trace_path).push_branch_condition(smtlib::Exp::<Sym>::Bool(false));
-        Arc::make_mut(&mut error_like_frame.trace_path).record(zpc_lookup, Vec::new(), 1);
-        Arc::make_mut(&mut error_like_frame.trace_path).record(zpc_lookup, Vec::new(), 5);
+        cost::make_mut(&mut error_like_frame.trace_path).push_branch_condition(smtlib::Exp::<Sym>::Bool(false));
+        cost::make_mut(&mut error_like_frame.trace_path).record(zpc_lookup, Vec::new(), 1);
+        cost::make_mut(&mut error_like_frame.trace_path).record(zpc_lookup, Vec::new(), 5);
         let frozen_error_like_frame = freeze_frame(&error_like_frame);
 
         submit_trace_for_local_frame(&first_frame, &shared_state);
@@ -12706,9 +13477,23 @@ fn zcaller(za, zb) {
         handler: Option<&ExecutionLimitHandler<'_>>,
         limited_pc: Option<Name>,
     ) -> Result<Option<usize>, ExecError> {
+        // 旧夹具把入口写为恒真占位符。CFG 会剪去恒真分支的另一臂，
+        // 因此用与传入条件一致的符号读取建立真实的两臂区域。
+        if let Instr::Jump(Exp::Bool(true), jump_target, location) = frame.instrs[frame.pc] {
+            assert_eq!(jump_target, target);
+            let flag = test_name(9000);
+            let mut instrs = frame.instrs.to_vec();
+            instrs[frame.pc] = Instr::Jump(Exp::Id(flag), jump_target, location);
+            frame.instrs = Box::leak(instrs.into_boxed_slice());
+            assert!(frame.vars_mut().insert(flag, UVal::Init(Val::Symbolic(condition))).is_none());
+        }
         shared.function_regions.lock().unwrap().clear();
-        let limits =
+        let mut limits =
             handler.map_or_else(ExecutionLimits::default, |handler| handler.config.clone()).with_path_merging(true);
+        // 旧菱形兼容夹具的拒绝和事件断言以严格次序为判据。
+        if handler.is_none() {
+            limits.ordered_events = true;
+        }
         let mut state = TaskState::new().with_execution_limits(limits);
         state.pc_limit = limited_pc.map(|pc| (pc, usize::MAX));
         let queue = Worker::new_lifo();
@@ -12735,8 +13520,20 @@ fn zcaller(za, zb) {
         Ok(match result {
             region_merge::RegionResult::Merged => Some(frame.pc),
             region_merge::RegionResult::Dead | region_merge::RegionResult::Rejected => None,
-            region_merge::RegionResult::Suspended => panic!("最外层不能挂起循环分叉"),
+            region_merge::RegionResult::Suspended
+            | region_merge::RegionResult::GuardedExits
+            | region_merge::RegionResult::VerifiedPrefix(_)
+            | region_merge::RegionResult::Separate { .. } => {
+                panic!("最外层不能挂起区域片段")
+            }
         })
+    }
+
+    fn retry_test_limits(path_merging: bool) -> ExecutionLimits {
+        // 这些旧重试夹具逐个检查具体候选。指令级汇合另由 region_consumer_tests 验证。
+        let mut limits = ExecutionLimits::default().with_path_merging(path_merging);
+        limits.merge_concrete_values = false;
+        limits
     }
 
     fn make_frame_with_bindings<'ir>(
@@ -12755,6 +13552,16 @@ fn zcaller(za, zb) {
         instrs: Vec<Instr<Name, B64>>,
         limits: ExecutionLimits,
         shared_state: SharedState<'ir, B64>,
+        regs: RegisterBindings<'ir, B64>,
+        lets: Bindings<'ir, B64>,
+    ) -> Vec<Result<Run<B64>, ExecError>> {
+        run_all_with_shared_bindings(instrs, limits, &shared_state, regs, lets)
+    }
+
+    fn run_all_with_shared_bindings<'ir>(
+        instrs: Vec<Instr<Name, B64>>,
+        limits: ExecutionLimits,
+        shared_state: &SharedState<'ir, B64>,
         regs: RegisterBindings<'ir, B64>,
         lets: Bindings<'ir, B64>,
     ) -> Vec<Result<Run<B64>, ExecError>> {
@@ -12784,12 +13591,148 @@ fn zcaller(za, zb) {
                 &SingleForkSink { queue: &queue },
                 &mut task_frame,
                 task.state,
-                &shared_state,
+                shared_state,
                 &mut solver,
             ));
         }
 
         results
+    }
+
+    mod path_failure_policy_tests;
+
+    #[test]
+    fn unknown_z3_jump_drops_only_the_indeterminate_side() {
+        let mut shared = empty_shared_state();
+        shared.symtab.set_files(vec!["branch.sail"]);
+        let source = SourceLoc::new(0, 7, 3, 7, 9);
+        let flag = test_name(100);
+        let program = vec![
+            Instr::Decl(flag, Ty::Bool, info()),
+            Instr::Jump(Exp::Id(flag), 4, source),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+            Instr::End,
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+            Instr::End,
+        ];
+        let run = |results| {
+            crate::smt::test_queries::with_results(results, || {
+                run_all_with_shared_bindings(
+                    program.clone(),
+                    ExecutionLimits::default(),
+                    &shared,
+                    RegisterBindings::new(),
+                    Bindings::default(),
+                )
+            })
+        };
+        path_failure_policy_tests::with_solver_dead(|| {
+            let paths = run(vec![Some(z3_sys::Z3_L_UNDEF)]);
+            assert!(matches!(paths.as_slice(), [Ok(Run::Finished(Val::Bool(false)))]));
+            let drops = shared.execution_stats.solver_path_drops_since(0);
+            assert_eq!(drops.count, 1);
+            assert_eq!(drops.first_locations[0].sail_location, "branch.sail:7");
+            assert_eq!(drops.first_locations[0].purpose, "branch_feasibility");
+            let paths = run(vec![Some(z3_sys::Z3_L_UNDEF), Some(z3_sys::Z3_L_UNDEF)]);
+            assert!(matches!(paths.as_slice(), [Ok(Run::Dead)]));
+            assert_eq!(shared.execution_stats.solver_path_drops_since(1).count, 2);
+        });
+    }
+
+    #[test]
+    fn unknown_z3_assertion_drops_the_path() {
+        let shared = empty_shared_state();
+        let flag = test_name(100);
+        let program = vec![
+            Instr::Decl(flag, Ty::Bool, info()),
+            Instr::PrimopBinary(
+                Loc::Id(RETURN),
+                primop::optimistic_assert::<B64>,
+                Exp::Id(flag),
+                Exp::String("assertion".into()),
+                info(),
+            ),
+            Instr::End,
+        ];
+        let paths = path_failure_policy_tests::with_solver_dead(|| {
+            crate::smt::test_queries::with_results([Some(z3_sys::Z3_L_UNDEF)], || {
+                run_all_with_shared_bindings(
+                    program,
+                    ExecutionLimits::default(),
+                    &shared,
+                    RegisterBindings::new(),
+                    Bindings::default(),
+                )
+            })
+        });
+        assert!(matches!(paths.as_slice(), [Ok(Run::Dead)]));
+        let drops = shared.execution_stats.solver_path_drops_since(0);
+        assert_eq!(drops.count, 1);
+        assert_eq!(drops.first_locations[0].purpose, "assertion");
+    }
+
+    #[test]
+    fn unknown_z3_in_validation_reaches_the_collector() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let shared = empty_shared_state();
+        let flag = test_name(100);
+        let frame =
+            make_frame(vec![Instr::Decl(flag, Ty::Bool, info()), Instr::Jump(Exp::Id(flag), 2, info()), Instr::End]);
+        let state = TaskState::new().for_validation();
+        let results = std::cell::RefCell::new(Vec::new());
+        crate::smt::test_queries::with_results([Some(z3_sys::Z3_L_UNDEF)], || {
+            start_single(frame.task(TaskId::fresh(), &state), &shared, &results, &|_, _, result, _, _, results| {
+                results.borrow_mut().push(result.map(|(run, _)| run).map_err(|(error, _)| error));
+            });
+        });
+        assert!(matches!(results.into_inner().as_slice(), [Err(ExecError::Smt(crate::error::SmtError::Z3Unknown(_)))]));
+        assert_eq!(shared.execution_stats.solver_path_drop_count(), 0);
+    }
+
+    #[test]
+    fn unknown_z3_length_candidate_retains_the_remainder() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let shared = empty_shared_state();
+        let mut config = Config::new();
+        config.solver_options.on_unknown = crate::config::PathFailureAction::Dead;
+        let context = Context::new(config);
+        let mut solver = Solver::new(&context);
+        let symbol = solver.declare_const(smtlib::Ty::BitVec(1), info());
+        assert!(solver.check_sat(info()).is_sat().unwrap());
+        let original = {
+            let mut model = Model::new(&solver);
+            model.set_complete_model(true);
+            model.get_var(symbol).unwrap().unwrap_exp()
+        };
+        let mut frame = make_frame(vec![Instr::End]);
+        let state = TaskState::new();
+        let queue = Worker::new_lifo();
+        crate::smt::test_queries::with_unknown_purposes(&["concretization"], || {
+            assert!(matches!(
+                symbolic_length::fork_symbolic_value(
+                    symbol,
+                    None,
+                    None,
+                    &[Val::Symbolic(symbol)],
+                    info(),
+                    TaskId::fresh(),
+                    &mut Fraction::one(),
+                    None,
+                    &SingleForkSink { queue: &queue },
+                    &mut frame,
+                    &state,
+                    &mut solver,
+                    &shared,
+                )
+                .unwrap(),
+                symbolic_length::ValueRetry::Forked
+            ));
+        });
+        let eq = smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(symbol)), Box::new(original));
+        assert_eq!(solver.check_sat_with(&eq, info()), SmtResult::Unsat);
+        assert_eq!(solver.check_sat(info()), SmtResult::Sat);
+        assert!(queue.is_empty());
+        assert_eq!(shared.execution_stats.solver_path_drop_count(), 1);
     }
 
     #[test]
@@ -12845,7 +13788,7 @@ fn zcaller(za, zb) {
         .unwrap();
         let names: Vec<Name> = (100..104).map(test_name).collect();
         for (i, name) in names.iter().enumerate() {
-            Arc::make_mut(&mut frame.local_state).regs.insert(
+            cost::make_mut(&mut frame.local_state).regs.insert(
                 *name,
                 false,
                 UVal::Init(Val::Bits(B64::new(i as u64, 8))),
@@ -12857,7 +13800,7 @@ fn zcaller(za, zb) {
                 n,
                 Val::Bits(B64::new(99, 8)),
                 refs,
-                Arc::make_mut(&mut frame.local_state),
+                cost::make_mut(&mut frame.local_state),
                 &shared,
                 &mut solver,
                 info(),
@@ -12870,9 +13813,15 @@ fn zcaller(za, zb) {
                 assert_eq!(actual, Val::Bits(B64::new(if i == 2 { 99 } else { i as u64 }, 8)));
             }
         } else {
-            let actual =
-                read_register_from_vector(n, refs, Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info())
-                    .unwrap();
+            let actual = read_register_from_vector(
+                n,
+                refs,
+                cost::make_mut(&mut frame.local_state),
+                &shared,
+                &mut solver,
+                info(),
+            )
+            .unwrap();
             assert_eq!(solver.check_sat(info()), crate::smt::SmtResult::Sat);
             assert_eq!(Model::new(&solver).get_val(&actual).unwrap(), Val::Bits(B64::new(2, 8)));
         }
@@ -13101,6 +14050,7 @@ fn zcaller(za, zb) {
             let mut frame = make_frame(vec![Instr::End]);
             frame.set_speculation_mode(SpeculationMode::On);
             let error = ExecError::SpeculativeReject {
+                cause: None,
                 reason: SpeculativeRejectReason::Exit,
                 function: frame.function_name,
                 pc: 0,
@@ -13211,13 +14161,20 @@ fn zcaller(za, zb) {
                 if reason == AnnouncePc {
                     state = state.with_pc_limit(reg, 1);
                 }
+                if reason == ZeroInstruction {
+                    state = state.with_zero_announce_exit(true);
+                }
                 if reason == Interrupt {
                     state.add_interrupt(TaskInterrupt::new(1, reg, B64::new(1, 2), HashMap::new()));
+                }
+                if reason == SymbolicJump {
+                    // 即使允许普通区域交付多组，显式推演也必须在分叉前拒绝。
+                    state = state.with_execution_limits(ExecutionLimits::default().with_path_merging(true));
                 }
                 if matches!(reason, LimitSampling | LimitTruncation) {
                     let mut limits = ExecutionLimits::default().with_max_path_depth(0);
                     limits.on_limit_reached =
-                        if reason == LimitSampling { LimitBehavior::Concretize } else { LimitBehavior::Truncate };
+                        Some(if reason == LimitSampling { LimitBehavior::Concretize } else { LimitBehavior::Truncate });
                     state = state.with_execution_limits(limits);
                 }
                 state.speculation_stats = SpeculationStats::new(true);
@@ -13227,7 +14184,7 @@ fn zcaller(za, zb) {
                     0,
                     TaskId::fresh(),
                     &mut fraction,
-                    PathTimeout::unlimited(),
+                    crate::executor::PathTimeout::unlimited(),
                     None,
                     &sink,
                     &mut frame,
@@ -13240,7 +14197,8 @@ fn zcaller(za, zb) {
                 assert_eq!(
                     state.speculation_stats().reject_json(),
                     serde_json::json!({
-                        "total": 1, "reason_counts": {reason.to_string(): 1}
+                        "total": 1, "reason_counts": {reason.to_string(): 1},
+                        "category_counts": std::collections::BTreeMap::from([(reason.category(), 1)])
                     })
                 );
             }
@@ -13270,6 +14228,7 @@ fn zcaller(za, zb) {
                             ExecError::RetryCondition(condition, info())
                         },
                         &[],
+                        None,
                         TaskId::fresh(),
                         &mut fraction,
                         None,
@@ -13277,9 +14236,12 @@ fn zcaller(za, zb) {
                         &mut frame,
                         &state,
                         &mut solver,
+                        &empty_shared_state(),
                     ),
                     SymbolicValueEnumeration => symbolic_length::fork_symbolic_value(
                         sym,
+                        None,
+                        None,
                         &[],
                         info(),
                         TaskId::fresh(),
@@ -13289,7 +14251,9 @@ fn zcaller(za, zb) {
                         &mut frame,
                         &state,
                         &mut solver,
-                    ),
+                        &empty_shared_state(),
+                    )
+                    .map(|retry| retry == symbolic_length::ValueRetry::Forked),
                     RetryOperand => symbolic_length::fork_retry_operand(
                         sym,
                         condition.clone(),
@@ -13303,8 +14267,8 @@ fn zcaller(za, zb) {
                         &mut frame,
                         &state,
                         &mut solver,
-                    )
-                    .map(|()| true),
+                        &empty_shared_state(),
+                    ),
                     _ => panic!("测试位置未覆盖"),
                 };
                 assert_rejected(
@@ -13368,7 +14332,7 @@ fn zcaller(za, zb) {
                 } else {
                     ExecutionLimits::default().with_max_backjumps_per_loop(0)
                 };
-                limits.on_limit_reached = LimitBehavior::Concretize;
+                limits.on_limit_reached = Some(LimitBehavior::Concretize);
                 let state = TaskState::new().with_execution_limits(limits);
                 let instr = if call {
                     Instr::Call(Loc::Id(RETURN), false, INTERNAL_VECTOR_INIT, vec![Exp::I64(1)], info())
@@ -13733,7 +14697,7 @@ fn zcaller(za, zb) {
     }
 
     struct ForkCountCaptureSink<'a> {
-        child_fork_counts: &'a std::sync::Mutex<Vec<u32>>,
+        child_fork_counts: &'a std::sync::Mutex<Vec<u64>>,
     }
 
     impl<'a, 'ir, 'task> ForkSink<'ir, 'task, B64> for ForkCountCaptureSink<'a> {
@@ -14464,7 +15428,14 @@ fn zsteptest(zu) {
 }
 "#;
         let (shared_state, regs, lets) = shared_state_and_bindings_from_ir(STEPT_IR);
-        let task_state = TaskState::new();
+        let limits = ExecutionLimits::default().with_config(
+            &crate::config::ExecutionLimitsConfig {
+                on_path_timeout: crate::config::PathFailureAction::Dead,
+                ..Default::default()
+            },
+            &shared_state.symtab,
+        );
+        let task_state = TaskState::new().with_execution_limits(limits);
         let collected: Arc<std::sync::Mutex<u32>> = Arc::new(std::sync::Mutex::new(0));
 
         execute_ir_function_with_checkpoint_multi_thread(
@@ -14711,7 +15682,14 @@ fn zmemreadfork(zu) {
     fn start_single_timeout_none_is_unlimited() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let shared_state = empty_shared_state();
-        let task_state = TaskState::new();
+        let limits = ExecutionLimits::default().with_config(
+            &crate::config::ExecutionLimitsConfig {
+                on_path_timeout: crate::config::PathFailureAction::Dead,
+                ..Default::default()
+            },
+            &shared_state.symtab,
+        );
+        let task_state = TaskState::new().with_execution_limits(limits);
         let timeout_hits = std::sync::Mutex::new(0);
         let finished_hits = std::sync::Mutex::new(0);
 
@@ -14832,7 +15810,7 @@ fn zmemreadfork(zu) {
             for suffix in 0..4 {
                 let mut branch = frame.clone().with_path_root(root, 3);
                 for bit in (0..2).rev() {
-                    Arc::make_mut(&mut branch.execution_limit_state).advance_path_signature(suffix & (1 << bit) != 0);
+                    cost::make_mut(&mut branch.execution_limit_state).advance_path_signature(suffix & (1 << bit) != 0);
                 }
                 assert!(signatures.insert(branch.path_signature()), "不同入口和分叉序列不能共用签名");
                 assert_eq!(branch.forks(), 0, "入口身份不得消耗分叉预算");
@@ -14906,7 +15884,7 @@ fn zmemreadfork(zu) {
         instrs
     }
 
-    fn run_worker_invariant_limit_program(num_threads: usize) -> Vec<(String, u32)> {
+    fn run_worker_invariant_limit_program(num_threads: usize) -> Vec<(String, u64)> {
         let shared_state = empty_shared_state();
         let instrs: &'static [Instr<Name, B64>] = Box::leak(worker_invariant_limit_program().into_boxed_slice());
         let ret_ty: &'static Ty<Name> = Box::leak(Box::new(Ty::Bool));
@@ -14915,7 +15893,7 @@ fn zmemreadfork(zu) {
             ExecutionLimits::default().with_max_forks_per_branch(1).with_limit_behavior(LimitBehavior::Truncate),
         );
         let task = frame.task_with_checkpoint(TaskId::from_usize(0), &task_state, Checkpoint::new());
-        let collected: Arc<std::sync::Mutex<Vec<(String, u32)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected: Arc<std::sync::Mutex<Vec<(String, u64)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
 
         start_multi(
             num_threads,
@@ -14963,7 +15941,7 @@ fn zmemreadfork(zu) {
         instrs
     }
 
-    fn run_worker_invariant_sampling_program(num_threads: usize) -> Vec<(i64, u32)> {
+    fn run_worker_invariant_sampling_program(num_threads: usize) -> Vec<(i64, u64)> {
         let shared_state = empty_shared_state();
         let instrs: &'static [Instr<Name, B64>] = Box::leak(worker_invariant_sampling_program().into_boxed_slice());
         let ret_ty: &'static Ty<Name> = Box::leak(Box::new(Ty::I64));
@@ -14972,7 +15950,7 @@ fn zmemreadfork(zu) {
             ExecutionLimits::default().with_max_forks_per_path(1).with_limit_behavior(LimitBehavior::Concretize),
         );
         let task = frame.task_with_checkpoint(TaskId::from_usize(0), &task_state, Checkpoint::new());
-        let collected: Arc<std::sync::Mutex<Vec<(i64, u32)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected: Arc<std::sync::Mutex<Vec<(i64, u64)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
 
         start_multi(
             num_threads,
@@ -15182,7 +16160,7 @@ fn zmemreadfork(zu) {
                     Instr::PrimopBinary(Loc::Id(RETURN), pow, Exp::I128(3), Exp::Id(exponent), info()),
                     Instr::End,
                 ],
-                ExecutionLimits::default().with_path_merging(true),
+                retry_test_limits(true),
                 empty_shared_state(),
                 RegisterBindings::new(),
                 HashMap::default(),
@@ -15287,7 +16265,7 @@ fn zmemreadfork(zu) {
             let old_ctor = Val::Ctor(test_name(181), Box::new(old_struct.clone()));
             let new_ctor = Val::Ctor(test_name(182), Box::new(new_struct.clone()));
             let matching_ctor = Val::Ctor(test_name(181), Box::new(new_struct.clone()));
-            for (case, (old, new)) in [
+            for (old, new) in [
                 (old_struct, new_struct),
                 (old_ctor.clone(), matching_ctor),
                 (old_ctor.clone(), new_ctor.clone()),
@@ -15295,10 +16273,7 @@ fn zmemreadfork(zu) {
                     Val::Struct(HashMap::from_iter([(field, old_ctor)])),
                     Val::Struct(HashMap::from_iter([(field, new_ctor)])),
                 ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            ] {
                 for width in [64, 128] {
                     let index = solver.declare_const(smtlib::Ty::BitVec(width), info());
                     // 此处验证合法元素的递归更新；越界分叉由独立回归测试检查。
@@ -15312,30 +16287,6 @@ fn zmemreadfork(zu) {
                         &mut frame,
                         info(),
                     );
-                    if case >= 2 {
-                        assert!(matches!(actual, Err(ExecError::SymbolicLength("vector_update", _))));
-                        // 不同标签要求拆分索引；每个唯一候选重试后保留正确的具体元素。
-                        for candidate in [0, 1] {
-                            let mut retry_solver = Solver::<B64>::new(&ctx);
-                            let retry_index = retry_solver.declare_const(smtlib::Ty::BitVec(width), info());
-                            retry_solver.assert_eq(smtlib::Exp::Var(retry_index), smtlib::bits64(candidate, width));
-                            let actual = crate::primop::vector_update(
-                                vec![
-                                    Val::Vector(vec![old.clone(), old.clone()]),
-                                    Val::Symbolic(retry_index),
-                                    new.clone(),
-                                ],
-                                &mut retry_solver,
-                                &mut frame,
-                                info(),
-                            )
-                            .unwrap();
-                            let mut expected = vec![old.clone(), old.clone()];
-                            expected[candidate as usize] = new.clone();
-                            assert_eq!(actual, Val::Vector(expected));
-                        }
-                        continue;
-                    }
                     let actual = actual.unwrap();
                     let Val::Vector(items) = actual else { panic!("向量更新必须返回向量") };
                     for (i, item) in items.into_iter().enumerate() {
@@ -15387,7 +16338,7 @@ fn zmemreadfork(zu) {
                     Some(4)
                 );
                 let f = *crate::primop::binary_primops::<B64>().get(op).unwrap();
-                let input = eval_exp(&Exp::Id(x), Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info())
+                let input = eval_exp(&Exp::Id(x), cost::make_mut(&mut frame.local_state), &shared, &mut solver, info())
                     .unwrap()
                     .into_owned();
                 let actual = f(input, Val::I128(amount), &mut solver, info()).unwrap();
@@ -15838,7 +16789,7 @@ fn zmemreadfork(zu) {
                 ];
                 let results = run_all_with_bindings(
                     instrs,
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    retry_test_limits(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -15927,7 +16878,7 @@ fn zmemreadfork(zu) {
                 ];
                 let results = run_all_with_bindings(
                     instrs,
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    retry_test_limits(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -16015,7 +16966,7 @@ fn zmemreadfork(zu) {
                 ];
                 let results = run_all_with_bindings(
                     instrs,
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    retry_test_limits(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -16116,7 +17067,7 @@ fn zmemreadfork(zu) {
                 ];
                 let results = run_all_with_bindings(
                     instrs,
-                    ExecutionLimits::default().with_path_merging(enabled),
+                    retry_test_limits(enabled),
                     empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
@@ -16219,7 +17170,7 @@ fn zmemreadfork(zu) {
             ];
             let results = run_all_with_bindings(
                 instrs,
-                ExecutionLimits::default().with_path_merging(enabled),
+                retry_test_limits(enabled),
                 empty_shared_state(),
                 RegisterBindings::new(),
                 HashMap::default(),
@@ -16255,10 +17206,10 @@ fn zmemreadfork(zu) {
             merge_region_for_test(cond, 3, &mut frame, &shared, &mut solver, info(), None, None).unwrap(),
             Some(4)
         );
-        let xv = eval_exp(&Exp::Id(x), Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info())
+        let xv = eval_exp(&Exp::Id(x), cost::make_mut(&mut frame.local_state), &shared, &mut solver, info())
             .unwrap()
             .into_owned();
-        let yv = eval_exp(&Exp::Id(y), Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info())
+        let yv = eval_exp(&Exp::Id(y), cost::make_mut(&mut frame.local_state), &shared, &mut solver, info())
             .unwrap()
             .into_owned();
         let unequal = smtlib::Exp::Neq(
@@ -16731,7 +17682,7 @@ fn zmemreadfork(zu) {
             merge_region_for_test(cond, 3, &mut frame, &shared, &mut solver, info(), None, None).unwrap(),
             Some(4)
         );
-        let result = eval_exp(&Exp::Id(RETURN), Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info())
+        let result = eval_exp(&Exp::Id(RETURN), cost::make_mut(&mut frame.local_state), &shared, &mut solver, info())
             .unwrap()
             .into_owned();
         let trace = solver.trace().to_vec();
@@ -16762,7 +17713,7 @@ fn zmemreadfork(zu) {
             if symmetric {
                 assert_eq!(merged, Some(4));
                 let value =
-                    eval_exp(&Exp::Id(RETURN), Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info())
+                    eval_exp(&Exp::Id(RETURN), cost::make_mut(&mut frame.local_state), &shared, &mut solver, info())
                         .unwrap()
                         .into_owned();
                 let rv = frame.regs().get_last_if_initialized(reg).unwrap();
@@ -16816,7 +17767,7 @@ fn zmemreadfork(zu) {
             ];
             let results = run_all_with_bindings(
                 instrs,
-                ExecutionLimits::default().with_path_merging(enabled),
+                retry_test_limits(enabled),
                 empty_shared_state(),
                 RegisterBindings::new(),
                 HashMap::default(),
@@ -16906,7 +17857,7 @@ fn zmemreadfork(zu) {
             merge_region_for_test(condition, 3, &mut frame, &shared, &mut solver, info(), None, None).unwrap(),
             Some(4)
         );
-        let merged = eval_exp(&Exp::Id(result), Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info())
+        let merged = eval_exp(&Exp::Id(result), cost::make_mut(&mut frame.local_state), &shared, &mut solver, info())
             .unwrap()
             .into_owned();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsigned(merged, &mut solver, info())));

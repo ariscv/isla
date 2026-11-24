@@ -82,6 +82,20 @@ pub fn print_version() -> ! {
     exit(0)
 }
 
+pub fn add_path_merge_flags(opts: &mut Options) {
+    opts.optflag("", "path-merging", "启用自适应区域路径合并");
+    opts.optflag("", "no-path-merging", "关闭区域路径合并");
+}
+
+pub fn path_merge_cli(matches: &getopts::Matches) -> Result<Option<bool>, &'static str> {
+    match (matches.opt_present("path-merging"), matches.opt_present("no-path-merging")) {
+        (true, true) => Err("--path-merging 与 --no-path-merging 不能同时使用"),
+        (true, false) => Ok(Some(true)),
+        (false, true) => Ok(Some(false)),
+        (false, false) => Ok(None),
+    }
+}
+
 pub fn common_opts() -> Options {
     let mut opts = Options::new();
     opts.optopt("T", "threads", "use this many worker threads", "<n>");
@@ -398,6 +412,28 @@ pub fn parse_with_arch<'ir, B: BV>(
             eprintln!("Function {} could not be found when processing --abstract option", arg)
         }
     });
+
+    if merged_config.get("linearize").is_some() {
+        let cli_targets: Vec<_> = matches
+            .opt_strs("partial-linearize")
+            .into_iter()
+            .chain(matches.opt_strs("linearize"))
+            .filter_map(|name| symtab.get(&zencode::encode(&name)))
+            .collect();
+        if let Err(error) = ir::linearize_policy::rewrite_configured(
+            &mut arch,
+            &mut symtab,
+            &type_info,
+            &isa_config,
+            &merged_config,
+            &cli_targets,
+            matches.opt_present("test-linearize"),
+            num_threads,
+        ) {
+            eprintln!("{error}");
+            exit(1);
+        }
+    }
 
     if matches.opt_present("fork-assertions") {
         ir::assertions_to_jumps(&mut arch)

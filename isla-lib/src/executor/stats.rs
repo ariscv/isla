@@ -1,11 +1,19 @@
 //! 可选执行统计；所有线程共享，拒绝统一使用推演原因标签。
+pub(crate) mod call_census;
 pub mod memory_stats;
 pub mod merge_diagnostics;
 pub(crate) mod merge_timing;
 #[cfg(test)]
 mod merge_timing_tests;
+pub(crate) mod path_account;
+pub(crate) mod region_cost;
+pub(crate) mod region_progress;
+pub mod solver_failures;
+use super::model_exception::FilteredPath;
+use super::speculation::reason_category_counts;
 use super::{ForkSink, SpeculativeRejectReason, Task};
 use crate::bitvector::BV;
+use crate::config::RegionOptions;
 use crate::ir::{Instr, Name, Symtab};
 use crate::smt::Event;
 use crate::source_loc::SourceLoc;
@@ -13,6 +21,7 @@ use crate::zencode;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// 取得 IR 指令携带的 Sail 源码位置，供执行统计与异常诊断共用。
@@ -43,6 +52,8 @@ struct RuleStats {
 
 #[derive(Default, Serialize)]
 struct MergeStats {
+    folded_true_conditions: usize,
+    folded_false_conditions: usize,
     attempts: usize,
     successes: usize,
     failures: usize,
@@ -87,8 +98,35 @@ struct RejectSite {
     location: SourceLoc,
 }
 
+#[derive(Default)]
+struct FilterCounts {
+    arms: AtomicUsize,
+    paths: AtomicUsize,
+}
+
+impl FilterCounts {
+    fn record(&self, in_region: bool) {
+        let counter = if in_region { &self.arms } else { &self.paths };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn json(&self, arm_key: &str, path_key: &str) -> Option<Value> {
+        let arms = self.arms.load(Ordering::Relaxed);
+        let paths = self.paths.load(Ordering::Relaxed);
+        (arms != 0 || paths != 0).then(|| json!({arm_key: arms, path_key: paths}))
+    }
+
+    fn reset(&self) {
+        self.arms.store(0, Ordering::Relaxed);
+        self.paths.store(0, Ordering::Relaxed);
+    }
+}
+
 pub struct ExecutionStats {
+    solver_path_drops: Mutex<Vec<solver_failures::SolverPathDrop>>,
     enabled: bool,
+    filtered_model_exceptions: FilterCounts,
+    filtered_match_failures: FilterCounts,
     snapshot_symbols: Mutex<Option<(Vec<String>, Vec<String>)>>,
     merge: Mutex<MergeStats>,
     forks: Mutex<HashMap<(Name, SourceLoc), usize>>,
@@ -102,11 +140,24 @@ impl Default for ExecutionStats {
 impl ExecutionStats {
     pub fn new(enabled: bool) -> Self {
         Self {
+            solver_path_drops: Mutex::default(),
             enabled,
+            filtered_model_exceptions: FilterCounts::default(),
+            filtered_match_failures: FilterCounts::default(),
             snapshot_symbols: Mutex::new(None),
             merge: Mutex::new(MergeStats::default()),
             forks: Mutex::new(HashMap::new()),
             rejections: Mutex::new(HashMap::new()),
+        }
+    }
+    pub(super) fn folded_condition(&self, value: bool) {
+        if self.enabled {
+            let mut merge = self.merge.lock().unwrap();
+            if value {
+                merge.folded_true_conditions += 1;
+            } else {
+                merge.folded_false_conditions += 1;
+            }
         }
     }
     pub fn enabled(&self) -> bool {
@@ -189,14 +240,38 @@ impl ExecutionStats {
     }
     /// 正常收尾与 Force 强退共用，确保强退不依赖析构或 worker panic。
     pub fn print<B>(&self, shared: &crate::ir::SharedState<B>) {
-        merge_diagnostics::print();
+        merge_diagnostics::print(self);
+        eprintln!("[PARTIAL_COMMIT_CATEGORIES] {}", json!(RegionOptions::current().partial_commit_categories()));
+        if let Some(counts) = self.model_exception_filter_counts() {
+            eprintln!("[MODEL_EXCEPTION_THROW_FILTER] {counts}");
+        }
+        if let Some(counts) = self.match_failure_filter_counts() {
+            eprintln!("[MATCH_FAILURE_FILTER] {counts}");
+        }
         if self.enabled {
             eprintln!("[MERGE_STATS] {}", self.merge_json());
             eprintln!("[FORK_STATS] {}", self.fork_json(&shared.symtab));
+        }
+        if self.enabled || !self.rejections.lock().unwrap().is_empty() {
             eprintln!("[SPECULATION_REJECT_STATS] {}", self.arm_unsupported_json(&shared.symtab));
         }
     }
+    pub(super) fn filtered_path<B: BV>(&self, in_region: bool, reason: &FilteredPath<'_, B>) {
+        match reason {
+            FilteredPath::ModelException { .. } => &self.filtered_model_exceptions,
+            FilteredPath::MatchFailure => &self.filtered_match_failures,
+        }
+        .record(in_region);
+    }
+    pub(super) fn model_exception_filter_counts(&self) -> Option<Value> {
+        self.filtered_model_exceptions.json("filtered_model_exception_arms", "filtered_model_exception_paths_at_throw")
+    }
+    pub(super) fn match_failure_filter_counts(&self) -> Option<Value> {
+        self.filtered_match_failures.json("filtered_match_failure_arms", "filtered_match_failure_paths")
+    }
     pub fn reset(&self) {
+        self.filtered_model_exceptions.reset();
+        self.filtered_match_failures.reset();
         let mut merge = self.merge.lock().unwrap();
         let rules = merge.rules.keys().map(|index| (*index, RuleStats::default())).collect();
         *merge = MergeStats { rules, ..MergeStats::default() };
@@ -241,11 +316,15 @@ impl ExecutionStats {
         }
     }
     pub(super) fn merge_rejected(&self, function: Name, branch_pc: usize, error: &crate::error::ExecError) {
-        let crate::error::ExecError::SpeculativeReject { reason, function: rejected_function, pc, location } = error
+        let crate::error::ExecError::SpeculativeReject { reason, function: rejected_function, pc, location, .. } =
+            error
         else {
             panic!("统计必须记录推演拒绝");
         };
-        if self.enabled {
+        // 启用部分提交时，即使关闭性能统计，收尾仍须保留未判定的原因和位置。
+        if self.enabled
+            || (reason.is_indeterminate() && reason.verified_prefix(crate::config::RegionOptions::current()))
+        {
             *self.merge.lock().unwrap().failure_reasons.entry(*reason).or_default() += 1;
             *self
                 .rejections
@@ -282,7 +361,28 @@ impl ExecutionStats {
         self.forks.lock().unwrap().values().sum()
     }
     pub fn merge_json(&self) -> Value {
-        serde_json::to_value(&*self.merge.lock().unwrap()).unwrap()
+        let mut stats = {
+            let merge = self.merge.lock().unwrap();
+            let mut stats = serde_json::to_value(&*merge).unwrap();
+            stats["category_counts"] = json!(reason_category_counts(&merge.failure_reasons));
+            for (index, rule) in &merge.rules {
+                stats["rules"][index.to_string()]["category_counts"] =
+                    json!(reason_category_counts(&rule.failure_reasons));
+            }
+            stats
+        };
+        let drops = self.solver_path_drops_since(0);
+        if drops.count > 0 {
+            stats["solver_timeout_dropped_paths"] = json!(drops.count);
+            stats["solver_timeout_drop_locations"] = json!(drops.first_locations);
+        }
+        for counts in [self.model_exception_filter_counts(), self.match_failure_filter_counts()] {
+            if let Some(Value::Object(counts)) = counts {
+                stats.as_object_mut().unwrap().extend(counts);
+            }
+        }
+        stats["concrete_values"] = super::concrete_values::snapshot();
+        stats
     }
     pub fn fork_json(&self, symtab: &Symtab<'_>) -> Value {
         let forks = self.forks.lock().unwrap();
@@ -316,7 +416,10 @@ impl ExecutionStats {
                 .then_with(|| a.0.reason.cmp(&b.0.reason))
         });
         let top: Vec<_> = entries.into_iter().take(30).map(|(site,count,function)| json!({"reason":site.reason,"function":function,"branch_pc":site.branch_pc,"rejected_function":zencode::decode(symtab.to_str(site.rejected_function)),"target_pc":site.rejected_pc,"source_loc":site.location,"location":site.location.location_string(symtab.files()),"count":count})).collect();
-        json!({"total":total,"unique_locations":rejections.len(),"reason_counts":counts,"top":top})
+        json!({
+            "total": total, "unique_locations": rejections.len(), "top": top,
+            "reason_counts": counts, "category_counts": reason_category_counts(&counts)
+        })
     }
 }
 /// 复用实际的 fork 提交入口，覆盖 Jump、Monomorphize 和操作数重试。
@@ -335,6 +438,14 @@ impl<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized> ForkSink<'ir, 'task
             self.stats.record_fork(task.frame.function_name, *info);
         }
         self.inner.submit(task);
+    }
+
+    fn arm_scheduler(&self) -> Option<super::region_arm::Scheduler<'_, 'ir, B>> {
+        self.inner.arm_scheduler()
+    }
+
+    fn submit_consumer_error(&self, task: Task<'ir, 'task, B>) {
+        self.inner.submit_consumer_error(task);
     }
 }
 
@@ -360,6 +471,7 @@ mod tests {
     }
     fn rejection(function: Name, pc: usize) -> crate::error::ExecError {
         crate::error::ExecError::SpeculativeReject {
+            cause: None,
             reason: SpeculativeRejectReason::StateEffect,
             function,
             pc,
@@ -397,12 +509,52 @@ mod tests {
         });
         assert_eq!(stats.merge_json()["attempts"], 40);
         assert_eq!(stats.merge_json()["negative_cache_hits"], 40);
-        assert_eq!(stats.merge_json()["failure_reasons"]["state_effect"], 40);
+        assert_eq!(stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::StateEffect"], 40);
         assert_eq!(stats.arm_unsupported_json(&symtab)["top"][0]["target_pc"], 2);
         stats.reset();
         assert_eq!(stats.merge_json()["attempts"], 0);
         assert_eq!(stats.arm_unsupported_json(&symtab)["total"], 0);
     }
+    #[test]
+    fn stats_snapshot_groups_rejection_counts_by_category() {
+        use SpeculativeRejectReason::*;
+        let stats = ExecutionStats::new(true);
+        let mut symtab = Symtab::new();
+        let name = symtab.intern("zfunction");
+        stats.prepare_merge_rules(2);
+        for (reason, count) in [(UnknownFiniteDomain, 2), (UnknownZ3, 3), (Z3Timeout, 4)] {
+            let rejection = crate::error::ExecError::SpeculativeReject {
+                cause: None,
+                reason,
+                function: name,
+                pc: 2,
+                location: SourceLoc::unknown(),
+            };
+            for _ in 0..count {
+                stats.merge_rejected(name, 1, &rejection);
+                stats.rule_attempt(Some(0));
+                stats.rule_finished(Some(0), Some(reason));
+            }
+        }
+        stats.prepare_snapshot(&symtab);
+
+        let (merge, _, arms) = stats.snapshot_json();
+        let reasons = json!({
+            "SpeculativeRejectReason::UnknownFiniteDomain": 2,
+            "SpeculativeRejectReason::UnknownZ3": 3,
+            "SpeculativeRejectReason::Z3Timeout": 4
+        });
+        let categories = json!({"Indeterminate": 5, "Limit": 4});
+        assert_eq!(merge["failure_reasons"], reasons);
+        assert_eq!(merge["category_counts"], categories);
+        assert_eq!(merge["rules"]["0"]["failure_reasons"], reasons);
+        assert_eq!(merge["rules"]["0"]["category_counts"], categories);
+        assert_eq!(merge["rules"]["1"]["category_counts"], json!({}));
+        assert_eq!(arms["reason_counts"], reasons);
+        assert_eq!(arms["category_counts"], categories);
+        assert_eq!(arms["total"], 9);
+    }
+
     #[test]
     fn stats_snapshot_owns_names_and_locations() {
         let stats = std::sync::Arc::new(ExecutionStats::new(true));
@@ -416,6 +568,7 @@ mod tests {
             let location = SourceLoc::new(0, 12, 1, 12, 8);
             stats.record_fork(name, location);
             let rejection = crate::error::ExecError::SpeculativeReject {
+                cause: None,
                 reason: SpeculativeRejectReason::StateEffect,
                 function: name,
                 pc: 2,
@@ -426,7 +579,7 @@ mod tests {
         }
         let snapshot = std::thread::spawn(move || stats.snapshot_json()).join().unwrap();
         assert_eq!(snapshot.1["top"][0]["function"], "function");
-        assert_eq!(snapshot.2["top"][0]["reason"], "state_effect");
+        assert_eq!(snapshot.2["top"][0]["reason"], "SpeculativeRejectReason::StateEffect");
         assert_eq!(snapshot.1["top"][0]["location"], "区域.sail 12:1 - 12:8");
         assert_eq!(snapshot.2["top"][0]["rejected_function"], "function");
     }

@@ -32,7 +32,7 @@ static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 thread_local! { static TASK: Cell<Option<(usize, usize)>> = const { Cell::new(None) }; }
 #[derive(Default)]
 struct State {
-    active: HashMap<usize, (usize, Option<(Instant, usize, usize, SolverMemory)>)>,
+    active: HashMap<usize, (usize, Option<(Instant, usize, usize, SolverMemory, Option<usize>)>)>,
     queue: Option<(Instant, usize, usize, usize, usize)>,
     resident_seen: HashSet<usize>,
     resident_bytes: usize,
@@ -43,6 +43,8 @@ pub struct SolverMemory {
     pub bytes: usize,
     pub layers: Vec<Value>,
     pub model_caches: usize,
+    pub buffered_events_bytes: usize,
+    pub event_guard_bytes: usize,
 }
 pub fn configure(enabled: bool) {
     if enabled {
@@ -93,7 +95,7 @@ pub fn poll<B: BV>(frame: &LocalFrame<B>, solver: &Solver<B>) {
         let checkpoint_bytes = solver.estimated_trace_bytes(&mut seen);
         let tables = solver.memory_stats();
         STATE.get().unwrap().lock().unwrap().active.get_mut(&id).unwrap().1 =
-            Some((Instant::now(), frame_bytes, checkpoint_bytes, tables));
+            Some((Instant::now(), frame_bytes, checkpoint_bytes, tables, super::merge_timing::live_attempt()));
     }
 }
 pub(crate) fn queue_sample<'a, 'ir, 'task, B: BV + 'a>(
@@ -122,7 +124,12 @@ pub fn reset_resident() {
     state.resident_count = 0;
     state.resident_bytes = 0;
 }
-pub fn retain<B: BV>(checkpoint: &Checkpoint<B>, path: &SamplePath<B>, records: &[RegionMergeRecord<B>], extra: usize) {
+pub fn retain<B: BV>(
+    checkpoint: &Checkpoint<B>,
+    path: &SamplePath<B>,
+    records: &super::super::MergeHistory<B>,
+    extra: usize,
+) {
     if !enabled() {
         return;
     }
@@ -141,12 +148,15 @@ pub fn snapshot() -> Value {
     let mut models = 0;
     let mut samples = Vec::new();
     for (execution, (id, sample)) in &state.active {
-        if let Some((at, frames, checkpoints, solver)) = sample {
+        if let Some((at, frames, checkpoints, solver, attempt)) = sample {
             frame_bytes += frames;
             checkpoint_bytes += checkpoints;
             solver_bytes += solver.bytes;
             models += solver.model_caches;
-            samples.push(json!({"execution":execution,"task":id,"age_seconds":now.duration_since(*at).as_secs_f64(),"savepoint_depth":solver.layers.len()-1,"layers":solver.layers}));
+            samples.push(json!({"execution":execution,"task":id,"attempt":attempt,"age_seconds":now.duration_since(*at).as_secs_f64(),
+                "frame_bytes":frames,"checkpoint_bytes":checkpoints,"solver_container_bytes":solver.bytes,
+                "buffered_events_bytes":solver.buffered_events_bytes,"event_guard_bytes":solver.event_guard_bytes,
+                "savepoint_depth":solver.layers.len()-1,"layers":solver.layers}));
         }
     }
     let queue = state.queue.map(|(at,active,count,frames,checkpoints)| json!({"age_seconds":now.duration_since(at).as_secs_f64(),"active_at_census":active,"tasks":count,"frame_bytes":frames,"checkpoint_bytes":checkpoints}));
@@ -164,7 +174,14 @@ pub fn print() {
         return;
     }
     EPOCH.fetch_add(1, Ordering::Relaxed);
+    let _scope = super::path_account::Scope::enter(super::path_account::Category::Log);
     eprintln!("[MEMORY_STATS] {}", snapshot());
+    if crate::smt::no_smt::options().bv_rewrite.enabled() {
+        eprintln!("{}", crate::smt::rewrite::diagnostics());
+    }
+    if crate::smt::no_smt::options().no_smt {
+        eprintln!("{}", crate::smt::no_smt::diagnostics());
+    }
 }
 
 /// HashMap 的 capacity 只估算可装载 payload，不冒充实际 bucket/control 分配。
@@ -186,11 +203,18 @@ pub fn value_heap_bytes<B: BV>(value: &Val<B>) -> usize {
     }
 }
 pub fn exp_heap_bytes<V>(exp: &Exp<V>) -> usize {
+    exp_stats(exp).1
+}
+
+/// 只读统计原始表达式树节点数与堆载荷；不克隆表达式、不翻译SMT。
+pub fn exp_stats<V>(exp: &Exp<V>) -> (usize, usize) {
     use Exp::*;
     // SMT 表达式可呈长链；诊断遍历不用宿主调用栈。
     let mut pending = vec![exp];
     let mut bytes = 0;
+    let mut nodes = 0;
     while let Some(exp) = pending.pop() {
+        nodes += 1;
         bytes += size_of::<Exp<V>>();
         match exp {
             Bits(v) => bytes += v.capacity(),
@@ -251,7 +275,7 @@ pub fn exp_heap_bytes<V>(exp: &Exp<V>) -> usize {
             Var(_) | Bits64(_) | Enum(_) | Bool(_) | FPConstant(..) | FPRoundingMode(_) => (),
         }
     }
-    bytes - size_of::<Exp<V>>()
+    (nodes, bytes - size_of::<Exp<V>>())
 }
 pub fn event_heap_bytes<B: BV>(event: &Event<B>) -> usize {
     use Event::*;
@@ -285,29 +309,30 @@ pub fn event_heap_bytes<B: BV>(event: &Event<B>) -> usize {
         _ => 0,
     }
 }
-pub fn records_bytes<B: BV>(records: &[RegionMergeRecord<B>]) -> usize {
-    records.len() * size_of::<RegionMergeRecord<B>>()
-        + records
-            .iter()
-            .map(|r| {
-                r.value_symbols.capacity() * size_of::<Sym>()
-                    + r.input_symbols.capacity() * size_of::<Sym>()
-                    + r.single_arm_reads.capacity() * size_of::<crate::executor::GuardedRegisterRead<B>>()
-                    + r.single_arm_reads
-                        .iter()
-                        .map(|read| {
-                            read.accessor.capacity() * size_of::<crate::smt::Accessor>()
-                                + value_heap_bytes(&read.value)
-                                + exp_heap_bytes(&read.guard)
-                        })
-                        .sum::<usize>()
-                    + r.memory_reads.capacity() * size_of::<(usize, Exp<Sym>, Event<B>)>()
-                    + r.memory_reads
-                        .iter()
-                        .map(|(_, guard, event)| exp_heap_bytes(guard) + event_heap_bytes(event))
-                        .sum::<usize>()
-            })
-            .sum::<usize>()
+/// 逻辑载荷字节：共享载荷仍按每个逻辑出现计算，不能当作物理堆或 RSS。
+pub fn records_bytes<'a, B: BV + 'a>(records: impl IntoIterator<Item = &'a RegionMergeRecord<B>>) -> usize {
+    records
+        .into_iter()
+        .map(|r| {
+            size_of::<RegionMergeRecord<B>>()
+                + r.value_symbols.capacity() * size_of::<Sym>()
+                + r.input_symbols.capacity() * size_of::<Sym>()
+                + r.single_arm_reads.len() * size_of::<crate::executor::GuardedRegisterRead<B>>()
+                + r.single_arm_reads
+                    .iter()
+                    .map(|read| {
+                        read.accessor.capacity() * size_of::<crate::smt::Accessor>()
+                            + value_heap_bytes(&read.value)
+                            + exp_heap_bytes(&read.guard)
+                    })
+                    .sum::<usize>()
+                + r.memory_reads.len() * size_of::<(usize, Exp<Sym>, Event<B>)>()
+                + r.memory_reads
+                    .iter()
+                    .map(|(_, guard, event)| exp_heap_bytes(guard) + event_heap_bytes(event))
+                    .sum::<usize>()
+        })
+        .sum::<usize>()
 }
 fn sample_path_bytes<B: BV>(path: &SamplePath<B>) -> usize {
     size_of_val(path)
@@ -332,11 +357,11 @@ fn bindings_bytes<B: BV>(bindings: &crate::ir::Bindings<B>) -> usize {
             })
             .sum::<usize>()
 }
-fn state_bytes<B: BV>(state: &LocalState<B>) -> usize {
+fn state_bytes<B: BV>(state: &LocalState<B>, seen: &mut HashSet<usize>) -> usize {
     size_of_val(state)
         + bindings_bytes(&state.vars)
         + bindings_bytes(&state.lets)
-        + state.regs.estimated_bytes()
+        + state.regs.estimated_bytes(seen)
         + state.pure_definitions.capacity() * size_of::<(u32, u32)>()
         + map_bytes::<usize, Val<B>>(state.expression_values.capacity())
         + state.expression_values.values().map(value_heap_bytes).sum::<usize>()
@@ -349,7 +374,7 @@ fn shared_bytes<B: BV>(
 ) -> usize {
     let mut bytes = 0;
     if seen.insert(std::sync::Arc::as_ptr(state) as usize) {
-        bytes += state_bytes(state);
+        bytes += state_bytes(state, seen);
     }
     if seen.insert(std::sync::Arc::as_ptr(stack) as usize) {
         bytes += size_of_val(stack.as_ref())
@@ -362,7 +387,6 @@ fn frame_bytes<B: BV>(frame: &Frame<B>, seen: &mut HashSet<usize>) -> usize {
     size_of_val(frame)
         + shared_bytes(&frame.local_state, &frame.stack_vars, seen)
         + records_bytes(&frame.region_merge_records)
-        + (frame.region_merge_records.capacity() - frame.region_merge_records.len()) * size_of::<RegionMergeRecord<B>>()
         + if seen.insert(std::sync::Arc::as_ptr(&frame.memory) as usize) {
             frame.memory.estimated_bytes(seen)
         } else {
@@ -378,7 +402,6 @@ fn local_frame_bytes<B: BV>(frame: &LocalFrame<B>, seen: &mut HashSet<usize>) ->
     size_of_val(frame)
         + shared_bytes(&frame.local_state, &frame.stack_vars, seen)
         + records_bytes(&frame.region_merge_records)
-        + (frame.region_merge_records.capacity() - frame.region_merge_records.len()) * size_of::<RegionMergeRecord<B>>()
         + if seen.insert(std::sync::Arc::as_ptr(&frame.memory) as usize) {
             frame.memory.estimated_bytes(seen)
         } else {
@@ -457,7 +480,8 @@ mod tests {
             Instant::now(),
             10,
             20,
-            SolverMemory { bytes: 30, layers: vec![json!({"layer":0})], model_caches: 1 },
+            SolverMemory { bytes: 30, layers: vec![json!({"layer":0})], model_caches: 1, ..Default::default() },
+            None,
         ));
         let frame = LocalFrame::<B64>::new(crate::ir::RETURN, &[], &crate::ir::Ty::Unit, None, &[]);
         let task_state = crate::executor::TaskState::new();

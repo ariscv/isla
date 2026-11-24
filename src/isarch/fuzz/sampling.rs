@@ -62,7 +62,7 @@ pub(super) fn limits(source: &ExecutionLimits) -> ExecutionLimits {
     let mut limits = source.clone();
     limits.merge_enumeration.enabled = true;
     limits.merge_enumeration.mode = isla_lib::config::MergeEnumerationMode::Samples;
-    limits.merge_enumeration.class_cap = 1;
+    limits.merge_enumeration.class_cap = Some(1);
     // 路径间并行；保留调用方的每路径上限和输出步长。
     limits.merge_enumeration.enumeration_threads = 1;
     limits.merge_enumeration.max_output_bytes = None;
@@ -311,12 +311,13 @@ mod tests {
                 condition: guard,
                 source_loc: info,
                 depth: 1,
-                dead: false,
+                outcome: isla_lib::executor::RegionRecordOutcome::Merged,
                 value_symbols: Default::default(),
                 input_symbols: Default::default(),
-                single_arm_reads: Vec::new(),
-                memory_reads: Vec::new(),
-            }],
+                single_arm_reads: Vec::new().into(),
+                memory_reads: Vec::new().into(),
+            }]
+            .into(),
             signature: 17,
             pure_definitions: vec![],
         };

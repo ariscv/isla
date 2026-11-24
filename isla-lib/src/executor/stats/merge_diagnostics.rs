@@ -1,8 +1,10 @@
 //! 显式开启的通用合并诊断；不发查询，不初始化值，不参与事务或缓存。
 use crate::bitvector::BV;
-use crate::error::ExecError;
+use crate::error::{ExecError, IslaError};
+use crate::executor::model_exception::FilteredPath;
 use crate::ir::{BitsSegment, Name, Symtab, Ty, UVal, Val};
-use crate::smt::{smtlib, Solver};
+use crate::smt::smtlib;
+use crate::source_loc::SourceLoc;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -88,8 +90,11 @@ struct TraceState {
     swapped: bool,
 }
 thread_local! {
+    static ARM_PARENT: Cell<Option<usize>> = const { Cell::new(None) };
     static TRACE: RefCell<Option<TraceState>> = const { RefCell::new(None) };
     static ATTEMPTS: RefCell<Vec<Attempt>> = const { RefCell::new(Vec::new()) };
+    // 延后查询只持有 Sail 位置；解释器在每条 IR 指令前补入当前函数和 pc。
+    static CURRENT_SITE: RefCell<Option<Value>> = const { RefCell::new(None) };
     // 测试在当前线程开启递归观察，避免修改进程开关影响并行用例。
     static TEST_TRACE: Cell<bool> = const { Cell::new(false) };
 }
@@ -186,7 +191,12 @@ pub(crate) fn with_swapped<T>(action: impl FnOnce() -> T) -> T {
 }
 
 /// 首个错误在原递归返回处保存；外层错误映射不能覆盖叶子位置。
-pub(crate) fn failed<B: BV>(left: &Val<B>, right: &Val<B>, solver: &Solver<B>, error: &ExecError) {
+pub(crate) fn failed<B: BV>(
+    left: &Val<B>,
+    right: &Val<B>,
+    solver: &dyn crate::primop_util::merge_terms::MergeTerms<B>,
+    error: &ExecError,
+) {
     if !trace_enabled() {
         return;
     }
@@ -253,8 +263,9 @@ fn sort_name(sort: &smtlib::Ty) -> String {
         _ => bounded_debug(sort, 64),
     }
 }
-fn shape<B: BV>(value: &Val<B>, solver: &Solver<B>) -> Value {
+fn shape<B: BV>(value: &Val<B>, solver: &dyn crate::primop_util::merge_terms::MergeTerms<B>) -> Value {
     let kind = match value {
+        Val::Guarded(..) => "Guarded",
         Val::Symbolic(_) => "Symbolic",
         Val::I64(_) => "I64",
         Val::I128(_) => "I128",
@@ -276,7 +287,7 @@ fn shape<B: BV>(value: &Val<B>, solver: &Solver<B>) -> Value {
     match value {
         Val::Symbolic(sym) => {
             result["symbol"] = json!(sym.id);
-            if let Some(sort) = solver.scalar_sort(*sym) {
+            if let Some(sort) = solver.sort(*sym) {
                 result["sort"] = json!(sort_name(&sort));
                 if let smtlib::Ty::BitVec(n) = sort {
                     result["width"] = json!(n);
@@ -287,7 +298,8 @@ fn shape<B: BV>(value: &Val<B>, solver: &Solver<B>) -> Value {
             result["width"] = json!(bits.len());
             result["sort"] = json!(format!("BV{}", bits.len()));
         }
-        Val::I64(_) => {
+        Val::I64(value) => {
+            result["literal"] = json!(value);
             result["width"] = json!(64);
             result["sort"] = json!("BV64");
         }
@@ -295,13 +307,17 @@ fn shape<B: BV>(value: &Val<B>, solver: &Solver<B>) -> Value {
             result["width"] = json!(128);
             result["sort"] = json!("BV128");
         }
+        Val::String(value) => {
+            result["literal"] = json!(value.chars().take(192).collect::<String>());
+            result["literal_truncated"] = json!(value.chars().count() > 192);
+        }
         Val::Bool(_) => result["sort"] = json!("Bool"),
         Val::MixedBits(parts) => {
             let mut width = Some(0u32);
             for part in parts {
                 let n = match part {
                     BitsSegment::Concrete(bits) => Some(bits.len()),
-                    BitsSegment::Symbolic(sym) => match solver.scalar_sort(*sym) {
+                    BitsSegment::Symbolic(sym) => match solver.sort(*sym) {
                         Some(smtlib::Ty::BitVec(n)) => Some(n),
                         _ => None,
                     },
@@ -409,7 +425,11 @@ impl<'a, B> RawValue<'a, B> {
         matches!(self, Self::Missing)
     }
 }
-pub(crate) fn describe_raw<B: BV>(value: RawValue<B>, solver: &Solver<B>, symtab: &Symtab) -> Value {
+pub(crate) fn describe_raw<B: BV>(
+    value: RawValue<B>,
+    solver: &dyn crate::primop_util::merge_terms::MergeTerms<B>,
+    symtab: &Symtab,
+) -> Value {
     match value {
         RawValue::Missing => json!({"raw":"Missing"}),
         RawValue::Uninit(ty) => json!({"raw":"Uninit","decl_type":type_string(ty,symtab)}),
@@ -417,10 +437,18 @@ pub(crate) fn describe_raw<B: BV>(value: RawValue<B>, solver: &Solver<B>, symtab
     }
 }
 #[cfg(test)]
-pub(crate) fn describe_uval<B: BV>(value: Option<&UVal<B>>, solver: &Solver<B>, symtab: &Symtab) -> Value {
+pub(crate) fn describe_uval<B: BV>(
+    value: Option<&UVal<B>>,
+    solver: &dyn crate::primop_util::merge_terms::MergeTerms<B>,
+    symtab: &Symtab,
+) -> Value {
     describe_raw(RawValue::from_uval(value), solver, symtab)
 }
-pub(crate) fn describe_value<B: BV>(value: Option<&Val<B>>, solver: &Solver<B>, symtab: &Symtab) -> Value {
+pub(crate) fn describe_value<B: BV>(
+    value: Option<&Val<B>>,
+    solver: &dyn crate::primop_util::merge_terms::MergeTerms<B>,
+    symtab: &Symtab,
+) -> Value {
     match value {
         Some(value) => decode_shape(shape(value, solver), symtab),
         None => Value::Null,
@@ -462,38 +490,214 @@ fn difference(left: &Value, right: &Value) -> &'static str {
     "unsupported_value"
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FailurePhase {
+    Admission,
+    ArmExecution,
+    StateMerge,
+    LoopFold,
+    ExitObligation,
+    ExitCertification,
+    BudgetOrDepth,
+}
+
 struct Attempt {
     id: usize,
     parent: Option<usize>,
     task: usize,
     origin: Value,
     root: Option<usize>,
+    root_started: Option<Instant>,
+    trace_start: Option<(Instant, SourceLoc)>,
+    outcome: &'static str,
+    rejection_reason: Option<super::SpeculativeRejectReason>,
+    failure: Option<Value>,
+    nested_failure: Option<Value>,
+    first_indeterminate: Option<Value>,
+    phase_at: Option<(super::SpeculativeRejectReason, Name, usize, FailurePhase)>,
 }
+
 pub(crate) struct AttemptGuard {
     timing: super::merge_timing::AttemptGuard,
 }
 impl AttemptGuard {
-    pub fn start(task: usize, function: Name, pc: usize, symtab: &Symtab) -> Self {
+    pub fn start(
+        task: usize,
+        function: Name,
+        pc: usize,
+        symtab: &Symtab,
+        info: SourceLoc,
+        callers: &[(Name, usize)],
+    ) -> Self {
         let origin = json!({"function":name_string(function,symtab),"function_id":function.as_u32(),"pc":pc});
-        let timing = super::merge_timing::AttemptGuard::start(origin.clone());
+        let id = NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed);
+        let timing = super::merge_timing::AttemptGuard::start(id, task, origin.clone());
         ATTEMPTS.with(|stack| {
             let mut stack = stack.borrow_mut();
-            let parent = stack.last().map(|attempt| attempt.id);
-            stack.push(Attempt { id: NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed), parent, task, origin, root: None });
+            let parent = stack.last().map(|attempt| attempt.id).or_else(arm_parent);
+            let root_started = (parent.is_none() && enabled()).then(Instant::now);
+            let trace_start = (parent.is_none() && MODE.load(Ordering::Relaxed) == 2).then(|| (Instant::now(), info));
+            if trace_start.is_some() {
+                let callers: Vec<_> =
+                    callers.iter().map(|(name, pc)| json!({"function":name_string(*name,symtab),"pc":pc})).collect();
+                eprintln!(
+                    "{}",
+                    json!({"schema":1,"kind":"merge_root_start","attempt":id,"task":task,
+                    "origin":origin,"location":info,"callers":callers})
+                );
+            }
+            stack.push(Attempt {
+                id,
+                parent,
+                task,
+                origin,
+                root: None,
+                root_started,
+                trace_start,
+                outcome: "unfinished",
+                failure: None,
+                nested_failure: None,
+                first_indeterminate: None,
+                rejection_reason: None,
+                phase_at: None,
+            });
         });
         Self { timing }
     }
-    pub fn finish(&mut self, reason: Option<super::SpeculativeRejectReason>) {
-        self.timing.finish(reason.map_or_else(|| "success".into(), |reason| reason.to_string()));
+
+    pub fn finish_local_rejection(&mut self, reason: super::SpeculativeRejectReason) {
+        self.timing.finish(reason.to_string());
+        ATTEMPTS.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            let attempt = stack.last_mut().unwrap();
+            attempt.root = None;
+            attempt.outcome = "separate";
+        });
+    }
+
+    pub fn finish_segmented(&mut self) {
+        self.timing.finish("segmented".into());
+        ATTEMPTS.with(|stack| stack.borrow_mut().last_mut().unwrap().outcome = "segmented");
+    }
+
+    pub fn finish_verified_prefix(&mut self, error: &ExecError, symtab: &Symtab) {
+        self.finish_with_rejection(FailurePhase::ArmExecution, error, error, symtab, "partial_commit_prefix");
+    }
+
+    pub fn finish_success(&mut self, dead: bool) {
+        self.timing.finish("success".into());
+        ATTEMPTS.with(|stack| stack.borrow_mut().last_mut().unwrap().outcome = if dead { "dead" } else { "success" });
+    }
+
+    pub fn finish_rejected(&mut self, phase: FailurePhase, rejection: &ExecError, error: &ExecError, symtab: &Symtab) {
+        self.finish_with_rejection(phase, rejection, error, symtab, "rejected");
+    }
+
+    fn finish_with_rejection(
+        &mut self,
+        phase: FailurePhase,
+        rejection: &ExecError,
+        error: &ExecError,
+        symtab: &Symtab,
+        outcome: &'static str,
+    ) {
+        let ExecError::SpeculativeReject { reason, function, pc, .. } = rejection else {
+            unreachable!("区域拒绝必须携带执行位置");
+        };
+        self.timing.finish(if outcome == "rejected" { reason.to_string() } else { outcome.to_owned() });
+        if MODE.load(Ordering::Relaxed) != 2 {
+            return;
+        }
+        let location = if error.source_loc().is_unknown() { rejection.source_loc() } else { error.source_loc() };
+        let phase = match reason {
+            super::SpeculativeRejectReason::StepBudget | super::SpeculativeRejectReason::NestingLimit => {
+                FailurePhase::BudgetOrDepth
+            }
+            _ => phase,
+        };
+        let site = json!({"function":name_string(*function,symtab),"pc":pc,"location":location});
+        ATTEMPTS.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            let depth = stack.len();
+            if reason.is_indeterminate() {
+                let root = stack.first_mut().unwrap();
+                root.first_indeterminate.get_or_insert_with(|| {
+                    let detail = error.query_failure().map(|cause| cause.diagnostic());
+                    json!({"reason":reason, "function":site["function"], "pc":pc, "location":location,
+                        "purpose":detail.as_ref().and_then(|value|value.get("purpose")).cloned().unwrap_or(json!(phase)), "depth":depth})
+                });
+            }
+            let attempt = stack.last_mut().unwrap();
+            let phase = attempt
+                .phase_at
+                .filter(|(r, name, at, _)| (r, name, at) == (reason, function, pc))
+                .map_or(phase, |(_, _, _, phase)| phase);
+            attempt.rejection_reason = Some(*reason);
+            let reason = json!(reason);
+            attempt.outcome = outcome;
+            // 只沿同一次拒绝向外关联，已处理的子区域失败不能覆盖外层的退出认证。
+            attempt.failure = attempt
+                .nested_failure
+                .take()
+                .filter(|failure| failure["reason"] == reason && failure["at"] == site)
+                .or_else(|| {
+                    Some(json!({"attempt":attempt.id,"origin":attempt.origin,
+                    "depth":depth,"stage":phase,"reason":reason,"at":site,"cause":error.query_failure().map(|cause|cause.diagnostic()),"error":bounded_debug(error,256)}))
+                });
+        });
     }
 }
+
+pub(crate) fn note_failure_phase(phase: FailurePhase, error: &ExecError) {
+    if MODE.load(Ordering::Relaxed) == 2 {
+        if let ExecError::SpeculativeReject { reason, function, pc, .. } = error {
+            ATTEMPTS.with(|stack| {
+                if let Some(attempt) = stack.borrow_mut().last_mut() {
+                    attempt.phase_at = Some((*reason, *function, *pc, phase));
+                }
+            });
+        }
+    }
+}
+
 impl Drop for AttemptGuard {
     fn drop(&mut self) {
         ATTEMPTS.with(|stack| {
             let mut stack = stack.borrow_mut();
             let attempt = stack.pop().unwrap();
-            if let (Some(parent), Some(root)) = (stack.last_mut(), attempt.root) {
-                parent.root = Some(root);
+            if let Some(parent) = stack.last_mut() {
+                if let Some(root) = attempt.root {
+                    parent.root = Some(root);
+                }
+                if attempt.failure.is_some() {
+                    parent.nested_failure = attempt.failure;
+                }
+                return;
+            }
+            let first_indeterminate = if matches!(attempt.outcome, "rejected" | "partial_commit_prefix")
+                && attempt.rejection_reason.is_some_and(super::SpeculativeRejectReason::is_indeterminate)
+            {
+                attempt.first_indeterminate.clone()
+            } else {
+                None
+            };
+            if let Some((started, location)) = attempt.trace_start {
+                eprintln!(
+                    "{}",
+                    json!({"schema":1,"kind":"merge_root_end",
+                    "attempt":attempt.id,"task":attempt.task,"origin":attempt.origin,"location":location,
+                    "outcome":attempt.outcome,"elapsed_seconds":started.elapsed().as_secs_f64(),
+                    "failure":attempt.failure,"first_indeterminate":first_indeterminate})
+                );
+            }
+            if let (Some(first_indeterminate), Some(started)) = (first_indeterminate, attempt.root_started) {
+                COUNTS.get().unwrap().lock().unwrap().record_first_indeterminate_root(
+                    &attempt.origin,
+                    attempt.rejection_reason.unwrap(),
+                    &first_indeterminate,
+                    started.elapsed().as_secs_f64(),
+                );
             }
         });
     }
@@ -518,12 +722,123 @@ pub(crate) fn emit(mut record: Value) {
         eprintln!("{line}");
     }
 }
+
+pub(crate) fn record_prefix_commit(rejection: &ExecError, records: usize, symtab: &Symtab) {
+    let ExecError::SpeculativeReject { reason, function, pc, location, .. } = rejection else {
+        unreachable!("切点必须报告失败指令");
+    };
+    let (attempt, parent_attempt) =
+        ATTEMPTS.with(|stack| stack.borrow().last().map_or((None, None), |attempt| (Some(attempt.id), attempt.parent)));
+    eprintln!(
+        "{}",
+        json!({
+            "schema":1,"kind":"partial_commit_prefix","fixed_records":records,
+            "reason":format!("SpeculativeRejectReason::{reason:?}"), "function":name_string(*function,symtab),
+            "pc":pc,"location":location,"cause":rejection.query_failure().map(|cause|cause.diagnostic()),
+            "attempt":attempt,"parent_attempt":parent_attempt
+        })
+    );
+}
+/// 每次真实区域尝试都记一票；关闭合并诊断时调用方不加锁。
+pub(crate) fn record_depth(depth: usize, call_depth: usize, transaction_depth: usize) {
+    let mut counts = COUNTS.get().unwrap().lock().unwrap();
+    *counts.depths.entry(depth).or_default() += 1;
+    counts.max_call_depth = counts.max_call_depth.max(call_depth);
+    counts.max_transaction_depth = counts.max_transaction_depth.max(transaction_depth);
+}
+
+pub(in crate::executor) fn filtered_path<B: BV>(
+    frame: &super::super::LocalFrame<B>,
+    shared: &crate::ir::SharedState<B>,
+    location: SourceLoc,
+    reason: FilteredPath<'_, B>,
+) {
+    if MODE.load(Ordering::Relaxed) != 2 {
+        return;
+    }
+    let symtab = &shared.symtab;
+    let site = |function, pc, loc: SourceLoc| {
+        json!({
+            "function":name_string(function, symtab), "pc":pc,
+            "location":loc, "sail":loc.location_string(symtab.files())
+        })
+    };
+    let caller = frame.backtrace.last().map(|&(function, pc)| {
+        let loc =
+            shared.functions.get(&function).and_then(|(_, _, body)| body.get(pc)).and_then(super::instr_source_loc);
+        site(function, pc, loc.unwrap_or(SourceLoc::unknown()))
+    });
+    let attempt = ATTEMPTS.with(|stack| stack.borrow().last().map(|attempt| attempt.id));
+    let suffix = if frame.region_execution.is_some() { "arm" } else { "path" };
+    let mut record = json!({"schema":1, "caller":caller, "attempt":attempt});
+    let location = site(frame.function_name, frame.pc, location);
+    match reason {
+        FilteredPath::ModelException { constructor, payload } => {
+            record["kind"] = json!(format!("filtered_model_exception_{suffix}"));
+            record["constructor"] = json!(constructor);
+            record["payload"] = json!(payload.to_str(shared));
+            record["throw"] = location;
+        }
+        FilteredPath::MatchFailure => {
+            record["kind"] = json!(format!("filtered_match_failure_{suffix}"));
+            record["exit"] = location;
+        }
+    }
+    eprintln!("{record}");
+}
+
+/// 仅在诊断打开时记录解释器刚执行到的 IR 位置，避免正常执行的额外 TLS 操作。
+pub(crate) fn record_current_site(function: Name, pc: usize, symtab: &Symtab) {
+    if !enabled() {
+        return;
+    }
+    CURRENT_SITE.with(|site| *site.borrow_mut() = Some(json!({"function":name_string(function, symtab),"pc":pc})));
+}
+
+/// 每个 B 使用独占的一次性 worker。内层尝试继续挂在 A 的根下，耗时仍按各自线程计量。
+pub(crate) fn set_arm_parent(parent: Option<usize>) {
+    ARM_PARENT.set(parent);
+}
+
+pub(super) fn arm_parent() -> Option<usize> {
+    ARM_PARENT.get()
+}
+
+pub(crate) fn root_attempt() -> Option<usize> {
+    if !enabled() {
+        return None;
+    }
+    arm_parent().or_else(|| ATTEMPTS.with(|stack| stack.borrow().first().map(|attempt| attempt.id)))
+}
+
+pub(crate) fn record_deferred_query(purpose: &str, info: crate::source_loc::SourceLoc, returns_unknown: bool) {
+    if !enabled() {
+        return;
+    }
+    if returns_unknown {
+        let site =
+            CURRENT_SITE.with(|site| site.borrow().clone()).unwrap_or_else(|| json!({"function":null,"pc":null}));
+        ATTEMPTS.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            let depth = stack.len();
+            if let Some(root) = stack.first_mut() {
+                root.first_indeterminate.get_or_insert_with(|| {
+                    json!({"reason":super::SpeculativeRejectReason::UnknownDeferredMode,"purpose":purpose,"location":info,"function":site["function"],"pc":site["pc"],"depth":depth})
+                });
+            }
+        });
+    }
+    let mut counts = COUNTS.get().unwrap().lock().unwrap();
+    let key = json!({"purpose":purpose,"location":info}).to_string();
+    *counts.blocked_queries.entry(key).or_default() += 1;
+}
+
 pub(crate) fn unattributed_error(function: Name, pc: usize, error: &ExecError, symtab: &Symtab) {
     let recorded = ATTEMPTS.with(|stack| stack.borrow().last().is_some_and(|attempt| attempt.root.is_some()));
     if !recorded {
         emit(json!({"stage":"execute_arm","at":{"function":name_string(function,symtab),"pc":pc},
             "slot":null,"path":null,"left":null,"right":null,"difference":"unsupported_value",
-            "error":bounded_debug(error,256),"reason":"incompatible_state"}));
+            "error":bounded_debug(error,256),"reason":super::SpeculativeRejectReason::IncompatibleState}));
     }
 }
 
@@ -555,17 +870,22 @@ pub(crate) fn execute_arm_error(function: Name, pc: usize, error: &ExecError, sy
     if !enabled()
         || matches!(
             error,
-            ExecError::SpeculativeReject { .. } | ExecError::Smt(_) | ExecError::Timeout | ExecError::Z3Unknown
+            ExecError::SpeculativeReject { .. } | ExecError::Smt(_) | ExecError::Timeout | ExecError::Unproven(_)
         )
     {
         return;
     }
     emit(json!({"stage":"execute_arm","at":{"function":name_string(function,symtab),"pc":pc},
         "slot":null,"path":null,"left":null,"right":null,"difference":"unsupported_value",
-        "error":bounded_debug(error,256),"reason":"incompatible_state"}));
+        "error":bounded_debug(error,256),"reason":super::SpeculativeRejectReason::IncompatibleState}));
 }
 
 pub(super) struct DiagnosticCounts {
+    blocked_queries: BTreeMap<String, u64>,
+    first_indeterminate_roots: BTreeMap<String, (u64, f64)>,
+    depths: BTreeMap<usize, u64>,
+    max_call_depth: usize,
+    max_transaction_depth: usize,
     mode: Mode,
     keys: BTreeMap<String, (u64, u8)>,
     differences: BTreeMap<String, u64>,
@@ -579,6 +899,11 @@ pub(super) struct DiagnosticCounts {
 impl DiagnosticCounts {
     pub fn new(mode: Mode) -> Self {
         Self {
+            blocked_queries: BTreeMap::new(),
+            first_indeterminate_roots: BTreeMap::new(),
+            depths: BTreeMap::new(),
+            max_call_depth: 0,
+            max_transaction_depth: 0,
             mode,
             keys: BTreeMap::new(),
             differences: BTreeMap::new(),
@@ -590,6 +915,18 @@ impl DiagnosticCounts {
             oversized: 0,
         }
     }
+    fn record_first_indeterminate_root(
+        &mut self,
+        root: &Value,
+        reason: super::SpeculativeRejectReason,
+        first_indeterminate: &Value,
+        elapsed_seconds: f64,
+    ) {
+        let key = json!({"root":root,"reason":reason,"first_indeterminate":{"reason":first_indeterminate["reason"],"purpose":first_indeterminate["purpose"],"location":first_indeterminate["location"]}}).to_string();
+        let entry = self.first_indeterminate_roots.entry(key).or_default();
+        entry.0 += 1;
+        entry.1 += elapsed_seconds;
+    }
     pub fn record(&mut self, record: &Value) -> Option<String> {
         if self.mode == Mode::Off {
             return None;
@@ -597,7 +934,7 @@ impl DiagnosticCounts {
         self.total += 1;
         *self.differences.entry(record["difference"].as_str().unwrap().to_string()).or_default() += 1;
         let key = json!({"stage":record["stage"],"origin":record["origin"],"at":record["at"],
-            "reason":record["reason"],"slot":record["slot"],"path":record["path"],"left_shape":record["left"]["shape"],
+            "error":record["error"],"reason":record["reason"],"slot":record["slot"],"path":record["path"],"left_shape":record["left"]["shape"],
             "right_shape":record["right"]["shape"],"left_sort":record["left"]["sort"],
             "right_sort":record["right"]["sort"],"left_raw":record["left"]["raw"],"right_raw":record["right"]["raw"],"difference":record["difference"]})
         .to_string();
@@ -649,7 +986,7 @@ impl DiagnosticCounts {
     }
 }
 /// 每组累计快照带编号；末行是完整组的标记，不清空计数。
-fn print_with_trigger(trigger: &str) {
+fn print_with_trigger(trigger: &str, stats: &super::ExecutionStats) {
     if !enabled() {
         return;
     }
@@ -668,15 +1005,55 @@ fn print_with_trigger(trigger: &str) {
         )
         .unwrap();
     }
+    writeln!(
+        out,
+        "{}",
+        json!({"kind":"region_depth_summary","snapshot":snapshot,
+        "depths":counts.depths,"max_depth":counts.depths.keys().next_back(),
+        "max_call_depth":counts.max_call_depth,"max_transaction_depth":counts.max_transaction_depth})
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{}",
+        json!({"kind":"region_deferred_query_summary","snapshot":snapshot,
+        "queries":counts.blocked_queries.iter().map(|(key,count)|
+            json!({"key":serde_json::from_str::<Value>(key).unwrap(),"count":count})).collect::<Vec<_>>()})
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{}",
+        json!({"kind":"region_first_indeterminate_summary","snapshot":snapshot,
+        "roots":counts.first_indeterminate_roots.iter().map(|(key,(count,root_wall_seconds))|
+            json!({"key":serde_json::from_str::<Value>(key).unwrap(),"count":count,"root_wall_seconds":root_wall_seconds})).collect::<Vec<_>>()})
+    )
+    .unwrap();
+    if crate::config::RegionOptions::current().progress {
+        writeln!(out, "{}", super::super::symbolic_length::finite_domain_diagnostics(trigger)).unwrap();
+    }
+    for (kind, filters) in [
+        ("filtered_model_exception_summary", stats.model_exception_filter_counts()),
+        ("filtered_match_failure_summary", stats.match_failure_filter_counts()),
+    ] {
+        if let Some(mut filters) = filters {
+            filters["schema"] = json!(1);
+            filters["kind"] = json!(kind);
+            filters["snapshot"] = json!(snapshot);
+            filters["trigger"] = json!(trigger);
+            writeln!(out, "{filters}").unwrap();
+        }
+    }
     super::merge_timing::write_snapshot(&mut out, snapshot, trigger);
     let mut totals = counts.totals();
     totals["snapshot"] = json!(snapshot);
     totals["trigger"] = json!(trigger);
+    totals["concrete_values"] = super::super::concrete_values::snapshot();
     writeln!(out, "{totals}").unwrap();
     out.flush().unwrap();
 }
-pub(crate) fn print() {
-    print_with_trigger("final");
+pub(crate) fn print(stats: &super::ExecutionStats) {
+    print_with_trigger("final", stats);
 }
 
 static TERMINATION: AtomicI32 = AtomicI32::new(0);
@@ -727,7 +1104,7 @@ impl SnapshotReporter {
                 if diagnostic {
                     let signal = TERMINATION.swap(0, Ordering::Relaxed);
                     if signal != 0 {
-                        print_with_trigger("signal");
+                        print_with_trigger("signal", &stats);
                         super::memory_stats::print();
                         // 恢复原动作后重新投递，保留默认的信号退出状态或原处理器行为。
                         let previous = &handlers.iter().find(|(number, _)| *number == signal).unwrap().1;
@@ -739,7 +1116,7 @@ impl SnapshotReporter {
                     }
                 }
                 if Instant::now() >= deadline {
-                    print_with_trigger("periodic");
+                    print_with_trigger("periodic", &stats);
                     super::memory_stats::print();
                     if stats.enabled() {
                         let (merge, forks, arms) = stats.snapshot_json();

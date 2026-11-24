@@ -1,5 +1,7 @@
 # 验证记录
 
+- 2026-11-19 [SMT 等价改写缺省开启](../agents/bv_rewrite_default_20261119/result.md)。Isla `c652949e` 加候选补丁，Z3 5.4.0。SMT 改写 6 项，库和 CLI 配置 81＋9 项，区域库与集成测试 257＋1 项，`nested_merge_` property 54 项通过。本机 T32 的 LOAD PMP=2 常驻判定退出 0，完成 4,859 条路径的 9,718 次输入绑定，接纳和执行结果与历史参照一致。
+
 - 2026-11-08 [fuzz 第 6a 步](../agents/path_merge_call_support/fuzz-step6a.md)：枚举允许集合已实现；四场景 E2 5000 个 corpus entry 的第 0 步与独立检查全通过，122 条 DAG 重读一致；Sv39 LOAD 1359/200/26，E0 samples 逐字节一致，Rust 1148/0/6；Sv48 LOAD 首轮超时、单进程 64 线程完成。
 
 - 2026-11-08 [fuzz 第 5 步](../agents/path_merge_call_support/fuzz-step5.md)：基线 e08f4fd 加本轮修改；两场景各两初值、两调度共 8000 例，6725 一致、1275 全部被 R-XS-001 归类、0 新分歧、0 基础设施失败。STORE 新增桶 4679→4498、已知时间占比 22.06%→17.86%；LOAD 5321→5377、10.29%→11.74%，两项收益未同时达成。Rust 1142/0/6 既有忽略，Python 原有 127 与 worker 6 项通过，MRET 退出 0/4 条用例但保留既有 partial；1000 例硬件反馈重跑的 50 个正式产物逐字节一致，无所属进程残留；无 Git 写操作。
@@ -277,3 +279,21 @@ Sv39 STORE 同一新 IR／config-xs、380 个 corpus entry＋1000 个 mutant＋�
 预算缩至每设置 500 例，真实 6000 例加历史抽样 2000 例；每组命令和统计在本树 output/fuzz-step8/。只记录新分歧，不新增或放宽规则。
 
 - 2026-11-09 执行帧 CoW 候选（基线849900a6）：默认frame6通过，tracetool执行器498通过/5忽略，数组内存34通过，axiomatic检查通过；无新增性能或make验收。[范围与命令](../agents/cow-local-frame/status.md)。
+
+## 2026-11-17 模型异常终态过滤（独立未提交候选）
+
+96c41a82 加本轮工作树增量：配置 1、exec 76＋7、samples 8＋1、path_cache 7、匹配 1、summary 2、CLI 27 项与 debug 构建／fmt 通过。先失败后通过；IR 缺失及测试夹具初始化失败的初轮日志保留。真实 PMP=2 四终态过滤经 1 项 scheduler T32／4090 读回验证，14.6835s／退出 0／站点计数 4，原 41 超时及 partial 保留；无性能签收。见 [详细结果](../agents/model_exception_filter_20261117/result-section.md)。
+
+
+## 2026-11-18 分段去重线配置迁移
+
+a286b00c＋dbfc6e70源码整合＋本轮迁移：区域111通过5忽略、去重义务14、查询32、配置3、CLI2；exec76通过7缺IR失败、samples8、path_cache7，release／fmt通过。默认样本逐字节相同。单次本机T32／64GiB／judge310秒未进入resident，124退出、后态未比较，无遗留。不签整体合入PASS，Git写操作留Claude。[验证与边界](../agents/segdedup_flags_20261117/status.md)。
+
+## 2026-11-18 配置统一迁移候选
+
+fe2c9e08加本轮未提交差异：配置63、区域118通过/5忽略、去重义务14、共享历史4、限制31、CLI3、isarch配置应用9、样本8、缓存7、主入口27通过；release isarch及isla-execute-function、fmt通过。ITYPE/0x00000013/T32两侧48945字节一致；78份现存workaround和混合规则运行时策略一致。全exec debug180秒/release90秒未完成，基线integration夹具编译错误；树外迁移仅提供补丁，不能签全仓迁移PASS。[状态与证据](../agents/config_layout_20261118/status.md)。
+
+
+## 2026-11-18：无 SMT 与内存修复并入新配置结构
+
+任务分支 perf/nosmt-memory-20261118 在6ff879d5上合入固定isarch@ae8db4b3，并将四个无SMT开关迁到execution_limits.solver。限定验证：config66、区域121（5忽略）、去重义务18、共享历史5、执行限制31、CLI5、缓存7、resident3、summary3、配置应用9、样本8、主入口27均通过；cargo fmt及release构建通过。ITYPE/0x00000013两侧48945字节一致；本机T32的LOAD30秒包装/50秒scheduler外限，真实check0，72个sail_exception候选全标uncertified，退出124，无manifest/完整DAG。旧位置明确报错；无新版本PMP=2签收。只提交任务分支、不push。父仓库报告与文本证据位于agents/fuzz_strategy_20261112/exp/fullsym-timeout/iter/result.md及raw/nosmt-merge-newconfig-20261118/。

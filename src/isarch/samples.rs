@@ -12,6 +12,8 @@ use std::path::PathBuf;
 
 #[derive(Default)]
 pub struct SampleOptions {
+    pub witness_randomization_seed: Option<u64>,
+    pub filter_model_exceptions: Vec<String>,
     pub path_cache: super::path_cache::Options,
     pub fuzz: Option<super::fuzz::Options>,
     pub check: Option<PathBuf>,
@@ -21,10 +23,20 @@ pub struct SampleOptions {
     pub resident: Option<PathBuf>,
     pub resident_out: Option<PathBuf>,
     pub resident_fast: bool,
+    pub resident_batch_size: Option<usize>,
 }
 
 impl SampleOptions {
     pub fn validate(&self) -> Result<(), String> {
+        if self.resident_batch_size == Some(0) {
+            return Err("judge resident 批大小必须大于零".into());
+        }
+        if self.resident_batch_size.is_some() && (self.resident.is_none() || self.resident_fast) {
+            return Err("judge resident 批大小仅适用于普通 --judge-resident".into());
+        }
+        if self.filter_model_exceptions.iter().any(|name| name.trim().is_empty() || name != name.trim()) {
+            return Err("异常过滤必须使用非空构造子名称，且不得有首尾空格".into());
+        }
         if self.path_cache.dag_only
             && (self.path_cache.write.is_none()
                 || self.fuzz.is_some()
@@ -33,8 +45,8 @@ impl SampleOptions {
         {
             return Err("--path-cache-only 只支持独立缓存写出；请读回缓存后导出或认证".into());
         }
-        if self.path_cache.enabled() && self.resident.is_some() {
-            return Err("缓存选项不能与旧常驻 judge 同时运行".into());
+        if self.path_cache.write.is_some() && self.resident.is_some() {
+            return Err("缓存写出不能与常驻 judge 同时运行".into());
         }
         if self.resident_fast && self.resident.is_none() {
             return Err("--judge-resident-fast 需要 --judge-resident".into());
@@ -71,6 +83,8 @@ impl SampleOptions {
 }
 
 pub struct SampleSession {
+    pub witness_randomization_seed: Option<u64>,
+    pub filter_model_exceptions: Vec<String>,
     pub path_cache: super::path_cache::Options,
     pub fuzz: Option<super::fuzz::Session>,
     pub writer: Option<SampleOutputs>,
@@ -78,6 +92,7 @@ pub struct SampleSession {
     pub resident: Option<SampleChecker>,
     pub retain_solutions: bool,
     pub resident_fast: bool,
+    pub resident_batch_size: Option<usize>,
 }
 impl SampleSession {
     pub fn new(options: &SampleOptions, enumeration: Option<&MergeEnumerationConfig>) -> Result<Self, String> {
@@ -127,14 +142,24 @@ impl SampleSession {
                 }
             })
             .transpose()?;
-        if enumeration.and_then(|config| config.max_output_bytes).is_some_and(|limit| limit < 1024) {
+        let limit = enumeration.and_then(|config| config.max_output_bytes);
+        if limit.is_some_and(|limit| limit < 1024) {
             return Err("max_output_bytes 至少为1024，必须容纳文件头和正常结束标记".into());
         }
-        let writer = (!configured.is_empty()).then(|| match enumeration.and_then(|config| config.max_output_bytes) {
-            Some(limit) => SampleOutputs::open_budget(&configured, limit),
-            None => SampleOutputs::open(&configured),
+        let streaming = configured.len() == 1 && enumeration.is_some_and(MergeEnumerationConfig::streams_binary);
+        if limit.is_some() && !counting && !streaming {
+            return Err("max_output_bytes 要求只启用一个 binary 后端且 sample_stride=1".into());
+        }
+        let writer = (!configured.is_empty()).then(|| {
+            if streaming {
+                SampleOutputs::open_streaming(&configured[0].path, limit)
+            } else {
+                SampleOutputs::open(&configured)
+            }
         });
         Ok(Self {
+            witness_randomization_seed: options.witness_randomization_seed,
+            filter_model_exceptions: options.filter_model_exceptions.clone(),
             path_cache: options.path_cache.clone(),
             fuzz: options.fuzz.as_ref().map(super::fuzz::Session::new).transpose()?,
             writer,
@@ -142,6 +167,7 @@ impl SampleSession {
             resident,
             retain_solutions: outputs.is_empty(),
             resident_fast: options.resident_fast,
+            resident_batch_size: options.resident_batch_size,
         })
     }
     pub fn enabled(&self) -> bool {
@@ -231,7 +257,8 @@ pub fn export_cached_path_randomized<B: BV>(
         false,
         randomization,
     )?;
-    if enumeration.is_none() {
+    // 关闭枚举时只输出每条缓存路径的一个模型。judge 已使用上方的原路径约束。
+    if enumeration.is_none() && writer.stop_reason().is_none() {
         assert_eq!(
             solver.check_sat(isla_lib::source_loc::SourceLoc::unknown()),
             isla_lib::smt::SmtResult::Sat,
@@ -241,8 +268,8 @@ pub fn export_cached_path_randomized<B: BV>(
         model.set_complete_model(true);
         let mut sample = path.path.materialize(&mut model, shared, "merge", path.signature, None)?;
         sample.isa_state = isa_state(target, &sample, &mut model, shared)?;
-        writer.append(output_path, 0, &[], sample);
-        if writer.grouped() {
+        let accepted = writer.append(output_path, 0, &[], sample);
+        if writer.grouped() && accepted {
             writer.finish_class(
                 output_path,
                 None,
@@ -295,7 +322,7 @@ pub fn path<B: BV>(
             _ => (),
         }
     }
-    let memory = events.into_iter().rev().filter(|event| event.is_memory_read_or_write()).cloned().collect();
+    let memory: Vec<_> = events.into_iter().rev().filter(|event| event.is_memory_read_or_write()).cloned().collect();
     let post = frame
         .regs()
         .iter()
@@ -307,19 +334,37 @@ pub fn path<B: BV>(
         .collect();
     pre.insert("$instruction".into(), instruction.clone());
     // 注意（ATTENTION）：合并路径的内存读取为并集语义；需要精确内存读序列时不可信。
-    // 样本按保存的 guard 过滤未执行臂；实际发生的每次读仍绑定 pre_memory，
-    // 沿用既有初始内存规则及“写后读不同值”限制。原始主迹本身仍是并集。
-    let memory_guards = frame
+    // 按访存条件投影实际执行的读写。写后读取由样本校验按字节绑定最近一次写。
+    let mut memory_guards: BTreeMap<_, _> = frame
         .region_merge_records()
         .iter()
         .flat_map(|record| record.memory_reads.iter().map(|(index, guard, _)| (*index, guard.clone())))
+        .chain(frame.arm_error_memory_guards().iter().cloned())
         .collect();
-    SamplePath {
-        terminal: match frame.get_exception() {
-            Some((_, location)) => {
-                isla_lib::executor::samples::Terminal::SailException { throw_location: location.into() }
+    if isla_lib::config::RegionOptions::current().partial_commit_prefix {
+        // 切点保留已有合并记录。补录来自主迹、尚未由记录覆盖的访存守卫。
+        for (index, (_, guard)) in
+            trace.events_with_guards_rev().filter(|(event, _)| event.is_memory_read_or_write()).enumerate()
+        {
+            if let Some(guard) = guard {
+                memory_guards.entry(memory.len() - 1 - index).or_insert_with(|| guard.clone());
             }
-            None => isla_lib::executor::samples::Terminal::Normal,
+        }
+    }
+    SamplePath {
+        terminal: if let Some(error) = frame.arm_error() {
+            use isla_lib::error::IslaError;
+            isla_lib::executor::samples::Terminal::ExecutionError {
+                message: error.to_string(),
+                location: error.source_loc().location_string(shared.symtab.files()),
+            }
+        } else {
+            match frame.get_exception() {
+                Some((_, location)) => {
+                    isla_lib::executor::samples::Terminal::SailException { throw_location: location.into() }
+                }
+                None => isla_lib::executor::samples::Terminal::Normal,
+            }
         },
         pre,
         post,
@@ -455,6 +500,19 @@ mod tests {
     }
 
     #[test]
+    fn resident_allows_cache_read_but_rejects_cache_write() {
+        let mut options = SampleOptions {
+            resident: Some("in.jsonl".into()),
+            resident_out: Some("out.jsonl".into()),
+            ..Default::default()
+        };
+        options.path_cache.read = Some("cache".into());
+        assert!(options.validate().is_ok());
+        options.path_cache.write = Some("new-cache".into());
+        assert!(options.validate().is_err());
+    }
+
+    #[test]
     fn resident_fast_requires_resident_input() {
         assert!(SampleOptions { resident_fast: true, ..Default::default() }.validate().is_err());
         assert!(SampleOptions {
@@ -553,6 +611,28 @@ mod tests {
         let session = SampleSession::new(&SampleOptions::default(), Some(&config)).unwrap();
         assert!(session.writer.is_none());
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn samples_a1_单二进制无预算时仍使用流式文件() {
+        let root = std::env::temp_dir().join(format!("samples-a1-stream-{}", std::process::id()));
+        let path = root.join("samples.bin");
+        let config = MergeEnumerationConfig {
+            enabled: true,
+            outputs: vec![SampleOutputConfig { format: SampleOutputFormat::Binary, path: path.clone() }],
+            ..Default::default()
+        };
+        let options = SampleOptions::default();
+        let session = SampleSession::new(&options, Some(&config)).unwrap();
+        session.finish(&options, true);
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path.with_extension("summary.json")).unwrap()).unwrap();
+        assert_eq!(summary["max_output_bytes"], serde_json::Value::Null);
+        assert_eq!(summary["truncated"], false);
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 2);
+        assert_eq!(&bytes[bytes.len() - 8..], &u64::MAX.to_le_bytes());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -1,0 +1,3 @@
+(declare-const path_a (_ BitVec 2))
+(declare-const path_z (_ BitVec 2))
+(and (distinct path_a #b00) (distinct path_z #b00))

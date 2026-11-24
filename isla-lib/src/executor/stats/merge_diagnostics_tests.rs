@@ -6,7 +6,7 @@ use crate::ir::{Symtab, Ty, UVal, Val};
 use crate::primop_util::merge_val;
 use crate::smt::{smtlib, Config, Context, Solver};
 use crate::source_loc::SourceLoc;
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[test]
 fn merge_diagnostics_value_failures_and_paths() {
@@ -99,7 +99,14 @@ fn merge_diagnostics_snapshot_child() {
     configure(&mode).unwrap();
     let stats = std::sync::Arc::new(super::ExecutionStats::new(false));
     let reporter = SnapshotReporter::start(stats, std::time::Duration::from_millis(20));
-    emit(json!({"stage":"merge_states","difference":"missing_arm","reason":"incompatible_state"}));
+    emit(
+        json!({"stage":"merge_states","difference":"missing_arm","reason":"SpeculativeRejectReason::IncompatibleState"}),
+    );
+    if enabled() {
+        record_depth(23, 7, 44);
+        record_depth(23, 9, 48);
+        record_deferred_query("range_proof", SourceLoc::unknown(), true);
+    }
     if std::env::var_os("MERGE_DIAG_SIGNAL_CHILD").is_some() {
         println!("ready");
         use std::io::Write;
@@ -130,6 +137,15 @@ fn merge_diagnostics_periodic_output_and_off() {
             assert!(text.is_empty(), "关闭时不得输出诊断：{text}");
         } else {
             assert!(!summaries.is_empty(), "周期快照未输出：{text}");
+            let rows: Vec<serde_json::Value> =
+                text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+            let depth = rows.iter().find(|row| row["kind"] == "region_depth_summary").unwrap();
+            assert_eq!(depth["depths"]["23"], 2);
+            assert_eq!(depth["max_depth"], 23);
+            assert_eq!(depth["max_call_depth"], 9);
+            assert_eq!(depth["max_transaction_depth"], 48);
+            let blocked = rows.iter().find(|row| row["kind"] == "region_deferred_query_summary").unwrap();
+            assert_eq!(blocked["queries"][0]["count"], 1);
             assert!(text
                 .lines()
                 .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -172,4 +188,90 @@ fn merge_diagnostics_sigterm_flushes_before_exit() {
             .any(|s| s["kind"] == "merge_value_summary" && s["total"] == 1 && s["trigger"] == "signal"),
         "{text}"
     );
+}
+
+#[test]
+fn merge_diagnostics_root_preserves_nested_rejection() {
+    use crate::error::ExecError;
+    use crate::executor::SpeculativeRejectReason;
+
+    let args = ["merge_diagnostics_root_preserves_nested_rejection", "--nocapture", "--test-threads=1"];
+    if std::env::args().skip(1).eq(args.map(str::to_owned)) {
+        configure("detail").unwrap();
+        let mut symtab = Symtab::new();
+        let function = symtab.intern("zcaller");
+        let info = SourceLoc::unknown();
+        let rejection = ExecError::SpeculativeReject {
+            cause: None,
+            reason: SpeculativeRejectReason::StateEffect,
+            function,
+            pc: 20,
+            location: info,
+        };
+        let mut root = AttemptGuard::start(1, function, 10, &symtab, info, &[(function, 8)]);
+        {
+            let mut child = AttemptGuard::start(1, function, 20, &symtab, info, &[]);
+            child.finish_rejected(FailurePhase::ArmExecution, &rejection, &rejection, &symtab);
+        }
+        root.finish_rejected(FailurePhase::ArmExecution, &rejection, &rejection, &symtab);
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap()).args(args).output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stderr).unwrap();
+    let rows: Vec<Value> = text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    let started = rows.iter().find(|row| row["kind"] == "merge_root_start").expect(&text);
+    let ended = rows.iter().find(|row| row["kind"] == "merge_root_end").expect(&text);
+    assert_eq!(started["attempt"], ended["attempt"]);
+    assert_eq!(started["origin"]["pc"], 10);
+    assert_eq!(started["callers"][0]["pc"], 8);
+    assert_eq!(ended["outcome"], "rejected");
+    assert_eq!(ended["failure"]["origin"]["pc"], 20);
+    assert_eq!(ended["failure"]["reason"], "SpeculativeRejectReason::StateEffect");
+}
+
+#[test]
+fn merge_diagnostics_root_records_first_indeterminate_query() {
+    use crate::error::ExecError;
+    use crate::executor::SpeculativeRejectReason;
+
+    let args = ["merge_diagnostics_root_records_first_indeterminate_query", "--nocapture", "--test-threads=1"];
+    if std::env::args().skip(1).eq(args.map(str::to_owned)) {
+        configure("detail").unwrap();
+        let mut symtab = Symtab::new();
+        let function = symtab.intern("zcaller");
+        let info = SourceLoc::unknown();
+        let rejection = ExecError::SpeculativeReject {
+            cause: None,
+            reason: SpeculativeRejectReason::UnknownDeferredMode,
+            function,
+            pc: 20,
+            location: info,
+        };
+        let mut root = AttemptGuard::start(1, function, 10, &symtab, info, &[]);
+        record_current_site(function, 17, &symtab);
+        record_deferred_query("general", info, true);
+        root.finish_rejected(FailurePhase::ArmExecution, &rejection, &rejection, &symtab);
+        drop(root);
+        print(&super::ExecutionStats::new(false));
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap()).args(args).output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stderr).unwrap();
+    let rows: Vec<Value> = text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    let ended = rows.iter().find(|row| row["kind"] == "merge_root_end").expect(&text);
+    let summary = rows.iter().find(|row| row["kind"] == "region_first_indeterminate_summary").expect(&text);
+    assert_eq!(summary["roots"][0]["key"]["reason"], "SpeculativeRejectReason::UnknownDeferredMode");
+    assert_eq!(
+        summary["roots"][0]["key"]["first_indeterminate"]["reason"],
+        "SpeculativeRejectReason::UnknownDeferredMode"
+    );
+    assert_eq!(ended["failure"]["reason"], "SpeculativeRejectReason::UnknownDeferredMode");
+    assert_eq!(ended["first_indeterminate"]["reason"], "SpeculativeRejectReason::UnknownDeferredMode");
+    assert_eq!(ended["first_indeterminate"]["purpose"], "general");
+    assert_eq!(ended["first_indeterminate"]["function"], "caller");
+    assert_eq!(ended["first_indeterminate"]["pc"], 17);
+    assert_eq!(ended["first_indeterminate"]["depth"], 1);
+    assert!(ended["first_indeterminate"]["location"].is_object());
 }

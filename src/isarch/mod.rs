@@ -8,6 +8,8 @@ pub mod fuzz;
 pub mod memory_builder;
 pub mod memory_model;
 pub mod path_cache;
+pub mod path_merge_options;
+pub mod region_options;
 mod representation;
 pub mod samples;
 mod solve_summary;
@@ -19,7 +21,7 @@ use crate::isarch::args::{ArgStruct, InstructionMap};
 use isla_lib::bitvector::BV;
 use isla_lib::dprint::colors;
 use isla_lib::error::{ExecError, IslaError};
-use isla_lib::executor::{backtrace_string, execute_ir_function, LocalFrame, Run};
+use isla_lib::executor::{backtrace_string, execute_ir_function_with_limits, LocalFrame, Run, TaskState};
 use isla_lib::ir::UVal;
 use isla_lib::register::RegisterBindings;
 use isla_lib::smt::{checkpoint, Config, Context, Model};
@@ -165,14 +167,14 @@ fn run_mapping<B: BV>(
     lets: &Bindings<B>,
 ) -> Result<Option<Val<B>>, ExecError> {
     let collected = Arc::new(Mutex::new(MappingCollector { values: Vec::new(), first_error: None, rejected: 0 }));
-    execute_ir_function(
+    execute_ir_function_with_limits(
         function_name,
         &[arg],
         shared_state,
         regs,
         lets,
         &collected,
-        &|thread, task_id, exec_result, shared_state, mut solver, collected| {
+        &|_, _, exec_result, shared_state, mut solver, collected| {
             let frame = match &exec_result {
                 Ok((_, frame)) | Err((_, frame)) => frame,
             };
@@ -190,7 +192,7 @@ fn run_mapping<B: BV>(
                     let concrete = match solver.check_sat(SourceLoc::unknown()) {
                         isla_lib::smt::SmtResult::Sat => Model::new(&solver).get_val(&ret_val),
                         isla_lib::smt::SmtResult::Unsat => Err(ExecError::NoModel),
-                        isla_lib::smt::SmtResult::Unknown => Err(ExecError::Z3Unknown),
+                        isla_lib::smt::SmtResult::Unproven(error) => Err(ExecError::Unproven(error)),
                         isla_lib::smt::SmtResult::Error(error) => Err(ExecError::Smt(error)),
                     };
                     concrete.and_then(|value| {
@@ -225,6 +227,7 @@ fn run_mapping<B: BV>(
                 Err(error) => collected.record_error(error),
             }
         },
+        TaskState::new().for_validation(),
     );
     let mut state = Arc::try_unwrap(collected)
         .unwrap_or_else(|_| panic!("mapping collector 仍被共享"))
@@ -312,8 +315,8 @@ pub fn generate_default_value<B: BV>(ty: &Ty<Name>, shared_state: &SharedState<B
 pub fn get_default_arg_all<'ir, B: BV>(
     instruction_name: &str, //like "zRTYPE/zMRET/zSTORE"
     shared_state: &'ir SharedState<'ir, B>,
-    regs: &RegisterBindings<B>,
-    lets: &Bindings<B>,
+    _: &RegisterBindings<B>,
+    _: &Bindings<B>,
 ) -> Vec<ArgStruct<'ir, B>> {
     // 查找指令的构造函数名称
     let encoded_name = format!("{}", instruction_name);
@@ -355,7 +358,7 @@ fn print_frame_args<B: BV>(
             return Err(ExecError::Smt(error));
         }
         isla_lib::smt::SmtResult::Unsat => return Err(ExecError::NoModel),
-        isla_lib::smt::SmtResult::Unknown => return Err(ExecError::Z3Unknown),
+        isla_lib::smt::SmtResult::Unproven(error) => return Err(ExecError::Unproven(error)),
     }
 
     let mut model = Model::new(&solver);
@@ -603,8 +606,8 @@ pub fn generate_symbolic_value<B: BV>(
 pub fn get_symbolic_arg_all<'ir, B: BV>(
     instruction_name: &str, //like "zRTYPE/zMRET/zSTORE"
     shared_state: &'ir SharedState<'ir, B>,
-    regs: &RegisterBindings<B>,
-    lets: &Bindings<B>,
+    _: &RegisterBindings<B>,
+    _: &Bindings<B>,
 ) -> Vec<ArgStruct<'ir, B>> {
     // 查找指令的构造函数名称
     let encoded_name = format!("{}", instruction_name);
@@ -853,10 +856,10 @@ pub fn ir_assembly_names_to_InstructionMap_step1_symbolic_exec<'ir, B: BV>(
 }
 #[allow(non_snake_case)]
 pub fn ir_assembly_names_to_InstructionMap_step2_merge<'ir, B: BV>(
-    instruction_name: &str,
+    _: &str,
     shared_state: &'ir SharedState<'ir, B>,
-    regs: &RegisterBindings<B>,
-    lets: &Bindings<B>,
+    _: &RegisterBindings<B>,
+    _: &Bindings<B>,
     arg_structs: Vec<(String, ArgStruct<'ir, B>)>,
 ) -> InstructionMap<'ir, B> {
     let arg_structs_splited: Vec<(Option<&str>, &ArgStruct<'ir, B>)> = arg_structs
@@ -1193,11 +1196,14 @@ mod tests {
         let timeout = Arc::new(SmtTimeout {
             source_loc: SourceLoc::unknown(),
             operation: SmtOperation::CheckSat,
+            query_purpose: "unclassified",
             limit: Duration::from_secs(1),
             operation_wall: Duration::from_secs(1),
             dump: Arc::new(TimeoutSmtDump::new(Arc::new(NamesTimeoutDump))),
         });
-        let error = ExecError::Smt(isla_lib::error::SmtError::Timeout(timeout.clone()));
+        let error = ExecError::Smt(isla_lib::error::SmtError::Z3Timeout(isla_lib::error::Z3Timeout::Interrupted(
+            timeout.clone(),
+        )));
 
         configure_nested_timeout_smt_dump(&error, &nested_frame, &shared_state);
 

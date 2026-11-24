@@ -67,7 +67,8 @@ use std::ptr;
 use std::sync::{Arc, OnceLock};
 
 use crate::bitvector::BV;
-use crate::error::{ExecError, SmtError};
+use crate::error::{ExecError, SmtError, Z3QueryFailure, Z3Timeout};
+use crate::executor::stats::region_progress::{WorkKind, WorkTimer};
 use crate::ir::{Loc, Name, Symtab, Val};
 use crate::source_loc::SourceLoc;
 use crate::timeout::SmtOperation;
@@ -88,6 +89,123 @@ impl Sym {
 
     pub fn as_u32(self) -> u32 {
         self.id
+    }
+}
+
+/// 跨 Context 导入远端区域臂时使用的确定性 alpha 重命名。
+///
+/// 未列出的符号属于入口前缀，保持原编号；列出的符号必须只映射一次，重复或
+/// 目标冲突都是协议错误。
+#[derive(Clone, Debug, Default)]
+pub struct SymRemap {
+    symbols: HashMap<Sym, Sym>,
+}
+
+impl SymRemap {
+    pub fn from_pairs(pairs: impl IntoIterator<Item = (Sym, Sym)>) -> Self {
+        let mut symbols = HashMap::new();
+        let mut targets = HashSet::new();
+        for (from, to) in pairs {
+            assert!(symbols.insert(from, to).is_none(), "同一远端符号不得重复重命名");
+            assert!(targets.insert(to), "两个远端符号不得映射到同一目标符号");
+        }
+        Self { symbols }
+    }
+
+    pub fn for_region_arms<R: Ord, A: Ord>(first_target: Sym, mut arms: Vec<(R, A, Vec<Sym>)>) -> Self {
+        arms.sort_by(|(region_a, arm_a, _), (region_b, arm_b, _)| (region_a, arm_a).cmp(&(region_b, arm_b)));
+        let mut next = first_target.id;
+        let mut pairs = Vec::new();
+        for (_, _, symbols) in arms {
+            let mut previous: Option<Sym> = None;
+            for source in symbols {
+                assert!(previous.is_none_or(|prior| prior.id < source.id), "逻辑臂内符号必须按创建次序严格递增");
+                previous = Some(source);
+                let target = Sym::from_u32(next);
+                next = next.checked_add(1).expect("区域臂符号编号溢出");
+                pairs.push((source, target));
+            }
+        }
+        Self::from_pairs(pairs)
+    }
+
+    pub fn get(&self, symbol: Sym) -> Sym {
+        self.symbols.get(&symbol).copied().unwrap_or(symbol)
+    }
+
+    pub fn exp(&self, exp: &smtlib::Exp<Sym>) -> smtlib::Exp<Sym> {
+        let mut mapped = exp.clone();
+        mapped.modify(&mut |term| {
+            if let smtlib::Exp::Var(symbol) | smtlib::Exp::App(symbol, _) = term {
+                *symbol = self.get(*symbol);
+            }
+        });
+        mapped
+    }
+
+    pub fn def(&self, definition: &smtlib::Def) -> smtlib::Def {
+        use smtlib::Def;
+        match definition {
+            Def::DeclareConst(symbol, ty) => Def::DeclareConst(self.get(*symbol), ty.clone()),
+            Def::DeclareFun(symbol, args, result) => Def::DeclareFun(self.get(*symbol), args.clone(), result.clone()),
+            Def::DefineConst(symbol, exp) => Def::DefineConst(self.get(*symbol), self.exp(exp)),
+            Def::DefineEnum(name, members) => Def::DefineEnum(*name, *members),
+            Def::Assert(exp) => Def::Assert(self.exp(exp)),
+        }
+    }
+
+    pub fn event<B: BV>(&self, event: &Event<B>) -> Event<B> {
+        use Event::*;
+        match event {
+            Smt(definition, attributes, location) => Smt(self.def(definition), *attributes, *location),
+            Fork(id, condition, branch, location) => Fork(*id, self.get(*condition), *branch, *location),
+            Merge(id, paths, location) => Merge(*id, *paths, *location),
+            Function { name, call } => Function { name: *name, call: *call },
+            Abstract { name, primitive, args, return_value } => Abstract {
+                name: *name,
+                primitive: *primitive,
+                args: args.iter().map(|value| value.remap_symbols(self)).collect(),
+                return_value: return_value.remap_symbols(self),
+            },
+            ReadReg(name, accessors, value) => ReadReg(*name, accessors.clone(), value.remap_symbols(self)),
+            WriteReg(name, accessors, value) => WriteReg(*name, accessors.clone(), value.remap_symbols(self)),
+            AssumeReg(name, accessors, value) => AssumeReg(*name, accessors.clone(), value.remap_symbols(self)),
+            ReadMem { value, read_kind, address, bytes, tag_value, opts, region } => ReadMem {
+                value: value.remap_symbols(self),
+                read_kind: read_kind.remap_symbols(self),
+                address: address.remap_symbols(self),
+                bytes: *bytes,
+                tag_value: tag_value.as_ref().map(|value| value.remap_symbols(self)),
+                opts: opts.clone(),
+                region,
+            },
+            WriteMem { value, write_kind, address, data, bytes, tag_value, opts, region } => WriteMem {
+                value: self.get(*value),
+                write_kind: write_kind.remap_symbols(self),
+                address: address.remap_symbols(self),
+                data: data.remap_symbols(self),
+                bytes: *bytes,
+                tag_value: tag_value.as_ref().map(|value| value.remap_symbols(self)),
+                opts: opts.clone(),
+                region,
+            },
+            MarkReg { regs, mark } => MarkReg { regs: regs.clone(), mark: mark.clone() },
+            AddressAnnounce { address } => AddressAnnounce { address: address.remap_symbols(self) },
+            Branch { address } => Branch { address: address.remap_symbols(self) },
+            Cycle => Cycle,
+            Instr(value) => Instr(value.remap_symbols(self)),
+            Assume(exp) => Assume(exp.clone()),
+            AssumeFun { name, args, return_value } => AssumeFun {
+                name: *name,
+                args: args.iter().map(|value| value.remap_symbols(self)).collect(),
+                return_value: return_value.remap_symbols(self),
+            },
+            UseFunAssumption { name, args, return_value } => UseFunAssumption {
+                name: *name,
+                args: args.iter().map(|value| value.remap_symbols(self)).collect(),
+                return_value: return_value.remap_symbols(self),
+            },
+        }
     }
 }
 
@@ -187,22 +305,41 @@ impl fmt::Debug for EnumMember {
     }
 }
 mod dump;
+mod error_snapshot;
+mod logical_arm;
+mod proof_budget;
 mod transaction;
-use transaction::SolverSavepoint;
-pub use transaction::{SolverTransaction, MAX_TRANSACTION_DEPTH};
+mod witness;
+mod witness_shadow;
+pub(crate) use logical_arm::LogicalArm;
+pub use transaction::SolverTransaction;
+use transaction::{DeclarationUndo, SolverSavepoint};
+pub use witness::WitnessRandomization;
 mod dependencies;
 pub mod smtlib;
 mod tactic;
 pub use tactic::Tactic;
 mod dedup;
+mod deferred_assertions;
+pub(crate) use deferred_assertions::DeferredArmAssertions;
+#[cfg(test)]
+pub(crate) use deferred_assertions::{reset_test_mandatory_query_count, test_mandatory_query_count};
+mod finite_domain;
+pub(crate) use finite_domain::{FiniteDomain, OperandBounds, ScalarChoice, ScalarLayout};
+mod arm_error_replay;
+pub mod no_smt;
 mod query;
+pub(crate) use query::ArmErrorQueries;
 mod z3_timeout;
+mod z3_version;
+pub use dump::configure_slow_query_dump;
 use dump::{timeout_dump_from_checkpoint, SmtDumpRequest, Z3SymbolNamer};
 use smtlib::*;
 use z3_timeout::{
     timeout_Z3_model_eval, timeout_Z3_solver_check, timeout_Z3_solver_check_assumptions,
     timeout_Z3_solver_check_deadline, timeout_error as z3_timeout_error, Z3TimeoutError,
 };
+use z3_version::MIN_Z3_VERSION;
 
 /// Snapshot of interaction with underlying solver that can be
 /// efficiently cloned and shared between threads.
@@ -211,11 +348,12 @@ pub struct Checkpoint<B> {
     num: usize,
     next_var: u32,
     trace: Arc<Option<Trace<B>>>,
+    cycles: i128,
 }
 
 impl<B> Checkpoint<B> {
     pub fn new() -> Self {
-        Checkpoint { num: 0, next_var: 0, trace: Arc::new(None) }
+        Checkpoint { num: 0, next_var: 0, trace: Arc::new(None), cycles: 0 }
     }
 
     pub fn trace(&self) -> &Option<Trace<B>> {
@@ -239,8 +377,11 @@ impl<B: BV> Checkpoint<B> {
         let inputs = instruction.symbolic_variables();
         let mut pure_symbols = HashSet::new();
         let mut events = Vec::new();
+        let mut event_guards = Vec::new();
         if let Some(trace) = self.trace.as_ref().as_ref() {
-            for mut event in trace.to_vec().into_iter().rev().cloned() {
+            let events_with_guards: Vec<_> = trace.events_with_guards_rev().collect();
+            for (event, guard) in events_with_guards.into_iter().rev() {
+                let mut event = event.clone();
                 let keep = match &mut event {
                     Event::Smt(Def::DeclareConst(sym, _), _, _) => {
                         if inputs.contains(sym) {
@@ -259,6 +400,9 @@ impl<B: BV> Checkpoint<B> {
                     _ => true,
                 };
                 if keep {
+                    if let Some(guard) = guard {
+                        event_guards.push((events.len(), guard.clone()));
+                    }
                     events.push(event);
                 }
             }
@@ -266,7 +410,15 @@ impl<B: BV> Checkpoint<B> {
         Checkpoint {
             num: 1,
             next_var: self.next_var,
-            trace: Arc::new(Some(Trace { checkpoints: 0, head: events, tail: Arc::new(None) })),
+            trace: Arc::new(Some(Trace {
+                checkpoints: 0,
+                head: events,
+                event_guards,
+                head_prefix: None,
+                projected: None,
+                tail: Arc::new(None),
+            })),
+            cycles: 0,
         }
     }
 
@@ -279,17 +431,22 @@ impl<B: BV> Checkpoint<B> {
         let mut cursor = candidate.trace.clone();
         while !Arc::ptr_eq(&cursor, &base.trace) {
             let segment = cursor.as_ref().as_ref().expect("候选 checkpoint 缺少辅助基点祖先");
-            suffix.push(segment.head.clone());
+            suffix.push((
+                segment.head.clone(),
+                segment.event_guards.clone(),
+                segment.head_prefix.clone(),
+                segment.projected.clone(),
+            ));
             cursor = segment.tail.clone();
         }
         assert_eq!(suffix.len(), candidate.num - base.num, "候选 checkpoint 链长度不一致");
         let mut trace = self.trace.clone();
         let mut num = self.num;
-        for head in suffix.into_iter().rev() {
-            trace = Arc::new(Some(Trace { checkpoints: num, head, tail: trace }));
+        for (head, event_guards, head_prefix, projected) in suffix.into_iter().rev() {
+            trace = Arc::new(Some(Trace { checkpoints: num, head, event_guards, head_prefix, projected, tail: trace }));
             num += 1;
         }
-        Checkpoint { num, next_var: candidate.next_var, trace }
+        Checkpoint { num, next_var: candidate.next_var, trace, cycles: candidate.cycles }
     }
 }
 
@@ -378,7 +535,7 @@ impl DefAttrs {
 pub enum Event<B> {
     Smt(Def, DefAttrs, SourceLoc),
     /// Fork ID, assertion, branch number, source location
-    Fork(u32, Sym, u32, SourceLoc),
+    Fork(u64, Sym, u32, SourceLoc),
     /// Fork group ID, number of merged paths, source location
     Merge(u32, usize, SourceLoc),
     /// Used to delimit function calls and returns in the trace
@@ -438,6 +595,16 @@ pub enum Event<B> {
         args: Vec<Val<B>>,
         return_value: Val<B>,
     },
+}
+
+/// 远端区域臂交付的一个事务后缀事件。读取投影序号不属于 `Event` 本身，
+/// 因而必须与事件一同移交，不能在 A 侧按到达顺序重新猜测。
+#[derive(Clone, Debug)]
+pub(crate) struct ArmSuffixEvent<B> {
+    pub(crate) guard: Option<Exp<Sym>>,
+    pub(crate) event: Event<B>,
+    pub(crate) register_read_occurrence: Option<usize>,
+    pub(crate) cycle: bool,
 }
 
 impl<B: BV> Event<B> {
@@ -615,53 +782,187 @@ pub type EvPath<B> = Vec<Event<B>>;
 pub struct Trace<B> {
     checkpoints: usize,
     head: Vec<Event<B>>,
+    // 仅诊断开启时保存，按本段主迹位置排序，随检查点跨线程共享。
+    event_guards: Vec<(usize, Exp<Sym>)>,
+    // 同一逻辑段可由根事务共享的已发布事件和本叶事件组成。
+    head_prefix: Option<Arc<TraceHead<B>>>,
+    projected: Option<Arc<error_snapshot::Segment<B>>>,
     tail: Arc<Option<Trace<B>>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TraceHead<B> {
+    pub(crate) events: Vec<Event<B>>,
+    event_guards: Vec<(usize, Exp<Sym>)>,
+    memory_events_before_arm: usize,
+}
+
+impl<B> Trace<B> {
+    fn local_events(&self) -> impl DoubleEndedIterator<Item = &Event<B>> {
+        self.projected.iter().flat_map(|s| s.iter()).chain(&self.head)
+    }
+
+    fn local_len(&self) -> usize {
+        self.projected.as_ref().map_or(0, |s| s.len) + self.head.len()
+    }
+
+    fn head_events(&self) -> impl DoubleEndedIterator<Item = &Event<B>> {
+        self.head_prefix.as_ref().into_iter().flat_map(|prefix| &prefix.events).chain(self.local_events())
+    }
+
+    fn head_event(&self, mut index: usize) -> &Event<B> {
+        if let Some(prefix) = &self.head_prefix {
+            if index < prefix.events.len() {
+                return &prefix.events[index];
+            }
+            index -= prefix.events.len();
+        }
+        if let Some(s) = &self.projected {
+            if index < s.len {
+                return s.event(index);
+            }
+            index -= s.len;
+        }
+        &self.head[index]
+    }
 }
 
 impl<B: BV> Trace<B> {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        Trace { checkpoints: 0, head: Vec::new(), tail: Arc::new(None) }
+        Trace {
+            checkpoints: 0,
+            head: Vec::new(),
+            event_guards: Vec::new(),
+            head_prefix: None,
+            projected: None,
+            tail: Arc::new(None),
+        }
     }
 
     pub fn checkpoint(&mut self, next_var: u32) -> Checkpoint<B> {
         let mut head = Vec::new();
         mem::swap(&mut self.head, &mut head);
-        let tail = Arc::new(Some(Trace { checkpoints: self.checkpoints, head, tail: self.tail.clone() }));
+        let tail = Arc::new(Some(Trace {
+            checkpoints: self.checkpoints,
+            head,
+            event_guards: mem::take(&mut self.event_guards),
+            head_prefix: self.head_prefix.take(),
+            projected: self.projected.take(),
+            tail: self.tail.clone(),
+        }));
         self.checkpoints += 1;
         self.tail = tail.clone();
-        Checkpoint { num: self.checkpoints, trace: tail, next_var }
+        Checkpoint { num: self.checkpoints, trace: tail, next_var, cycles: 0 }
     }
 
-    pub fn to_vec<'a>(&'a self) -> Vec<&'a Event<B>> {
-        let mut vec: Vec<&'a Event<B>> = Vec::new();
+    fn events_rev(&self) -> impl Iterator<Item = &Event<B>> {
+        std::iter::successors(Some(self), |trace| trace.tail.as_ref().as_ref())
+            .flat_map(|trace| trace.head_events().rev())
+    }
 
-        let mut current_head = &self.head;
-        let mut current_tail = self.tail.as_ref();
-        loop {
-            for def in current_head.iter().rev() {
-                vec.push(def)
+    fn record_event_guards(&mut self, offset: usize, events: &[(Option<Exp<Sym>>, Event<B>)]) {
+        let register_reads = TRACE_EVENT_GUARDS.get().is_some();
+        self.event_guards.extend(events.iter().enumerate().filter_map(|(index, (guard, event))| {
+            if event.is_memory_read_or_write() || (register_reads && matches!(event, Event::ReadReg(..))) {
+                guard.as_ref().map(|guard| (offset + index, guard.clone()))
+            } else {
+                None
             }
-            match current_tail {
-                Some(trace) => {
-                    current_head = &trace.head;
-                    current_tail = trace.tail.as_ref();
-                }
-                None => return vec,
-            }
+        }));
+    }
+
+    /// 返回逆时间顺序的主迹及已记录的事件条件。
+    pub fn events_with_guards_rev(&self) -> impl Iterator<Item = (&Event<B>, Option<&Exp<Sym>>)> {
+        fn guarded_rev<'a, B: 'a>(
+            len: usize,
+            events: impl DoubleEndedIterator<Item = &'a Event<B>> + 'a,
+            guards: &'a [(usize, Exp<Sym>)],
+        ) -> impl Iterator<Item = (&'a Event<B>, Option<&'a Exp<Sym>>)> {
+            let mut guards = guards.iter().rev().peekable();
+            (0..len).rev().zip(events.rev()).map(move |(index, event)| {
+                let guard = if guards.peek().is_some_and(|(position, _)| *position == index) {
+                    guards.next().map(|(_, guard)| guard)
+                } else {
+                    None
+                };
+                (event, guard)
+            })
+        }
+
+        std::iter::successors(Some(self), |trace| trace.tail.as_ref().as_ref()).flat_map(|trace| {
+            guarded_rev(trace.local_len(), trace.local_events(), &trace.event_guards).chain(
+                trace
+                    .head_prefix
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|prefix| guarded_rev(prefix.events.len(), prefix.events.iter(), &prefix.event_guards)),
+            )
+        })
+    }
+
+    pub fn to_vec(&self) -> Vec<&Event<B>> {
+        self.events_rev().collect()
+    }
+}
+
+static TRACE_EVENT_GUARDS: OnceLock<()> = OnceLock::new();
+
+/// 在启动 worker 前开启寄存器读取条件的诊断记录。访存条件始终保存。
+pub fn enable_trace_event_guards() {
+    TRACE_EVENT_GUARDS.get_or_init(|| ());
+}
+
+/// 求解选项；有限域识别和枚举沿用路径合并配置的缺省值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SolverOptions {
+    pub on_unknown: crate::config::PathFailureAction,
+    pub skip_branch_checks: bool,
+    pub skip_bool_proofs: bool,
+    pub no_smt: bool,
+    pub keep_bool_proofs: bool,
+    pub finite_domain_enumeration: bool,
+    pub bv_rewrite: rewrite::BvRewrite,
+}
+
+impl Default for SolverOptions {
+    fn default() -> Self {
+        Self {
+            on_unknown: Default::default(),
+            skip_branch_checks: false,
+            skip_bool_proofs: false,
+            no_smt: false,
+            keep_bool_proofs: false,
+            finite_domain_enumeration: crate::config::PathMergeConfig::default().finite_domain_enumeration,
+            bv_rewrite: Default::default(),
         }
     }
 }
 
-/// Config is a wrapper around the `Z3_config` type from the C
-/// API. `Z3_del_config` is called when it is dropped.
+static SOLVER_OPTIONS: OnceLock<SolverOptions> = OnceLock::new();
+
+/// CLI 在启动 worker 前设置；单测通过 Config 独立设置，避免全局交叉影响。
+pub fn configure_solver_options(options: SolverOptions) {
+    assert_eq!(*SOLVER_OPTIONS.get_or_init(|| options), options, "求解选项不能在运行中改变");
+}
+
+/// Z3 配置及执行选项；释放时清理 Z3 配置句柄。
 pub struct Config {
+    pub solver_options: SolverOptions,
+    pub(crate) validation: bool,
     z3_cfg: Z3_config,
+    rlimit: Option<u32>,
+    native_timeout: Option<Duration>,
 }
 
 impl Config {
     pub fn new() -> Self {
-        unsafe { Config { z3_cfg: Z3_mk_config() } }
+        let solver_options = SOLVER_OPTIONS.get().copied().unwrap_or_default();
+        #[cfg(test)]
+        let solver_options = test_queries::solver_options().unwrap_or(solver_options);
+        unsafe {
+            Config { z3_cfg: Z3_mk_config(), solver_options, validation: false, rlimit: None, native_timeout: None }
+        }
     }
 }
 
@@ -679,6 +980,17 @@ impl Default for Config {
 
 impl Config {
     pub fn set_param_value(&mut self, id: &str, value: &str) {
+        match id {
+            "rlimit" => self.rlimit = value.parse::<u32>().ok().filter(|limit| *limit != 0),
+            "timeout" => {
+                self.native_timeout = value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|limit| *limit != 0 && *limit != u32::MAX)
+                    .map(|limit| Duration::from_millis(u64::from(limit)))
+            }
+            _ => (),
+        }
         let id = CString::new(id).unwrap();
         let value = CString::new(value).unwrap();
         unsafe { Z3_set_param_value(self.z3_cfg, id.as_ptr(), value.as_ptr()) }
@@ -700,12 +1012,13 @@ pub fn global_set_param_value(id: &str, value: &str) {
 
 /// Context is a wrapper around `Z3_context`.
 pub struct Context {
+    solver_options: SolverOptions,
+    validation: bool,
     z3_ctx: Z3_context,
+    rlimit: Option<u32>,
+    native_timeout: Option<Duration>,
     enum_cache: RefCell<HashMap<EnumSortKey, Enum>>,
 }
-
-// 最低运行时版本对应官方提交 d6c9b4fbb31cb76e35cc325dd7e64b7c26c7d70f。
-const MIN_Z3_VERSION: (c_uint, c_uint, c_uint, c_uint) = (5, 4, 0, 0);
 
 fn z3_version_supported(version: (c_uint, c_uint, c_uint, c_uint)) -> bool {
     version >= MIN_Z3_VERSION
@@ -721,7 +1034,16 @@ impl Context {
             assert!(z3_version_supported((major, minor, build, revision)),
                 "运行时 Z3 版本 {major}.{minor}.{build}.{revision} 低于最低版本 {min_major}.{min_minor}.{min_build}.{min_revision}");
         });
-        unsafe { Context { z3_ctx: Z3_mk_context_rc(cfg.z3_cfg), enum_cache: RefCell::new(HashMap::new()) } }
+        unsafe {
+            Context {
+                solver_options: cfg.solver_options,
+                validation: cfg.validation,
+                z3_ctx: Z3_mk_context_rc(cfg.z3_cfg),
+                rlimit: cfg.rlimit,
+                native_timeout: cfg.native_timeout,
+                enum_cache: RefCell::new(HashMap::new()),
+            }
+        }
     }
 
     fn error(&self) -> ExecError {
@@ -1011,13 +1333,37 @@ macro_rules! z3_float_binary_op {
 }
 
 mod arithmetic;
+mod const_binding;
+use const_binding::ConstBinding;
+pub mod rewrite;
+#[cfg(test)]
+mod rewrite_tests;
 
 static PUSH_ITE_BV: &[u8] = b"push_ite_bv\0";
 static BV_LE_EXTRA: &[u8] = b"bv_le_extra\0";
 static BV_SORT_AC: &[u8] = b"bv_sort_ac\0";
 
+#[cfg(test)]
+thread_local! {
+    static AST_SIMPLIFY_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
 impl<'ctx> Ast<'ctx> {
+    /// 位向量排序的位宽；非位向量返回 None。
+    pub(crate) fn bv_width(&self) -> Option<u32> {
+        unsafe {
+            let sort = Z3_get_sort(self.ctx.z3_ctx, self.z3_ast);
+            (Z3_get_sort_kind(self.ctx.z3_ctx, sort) == SortKind::BV)
+                .then(|| Z3_get_bv_sort_size(self.ctx.z3_ctx, sort))
+        }
+    }
+
     fn simplify(&mut self) {
+        #[cfg(test)]
+        AST_SIMPLIFY_CALLS.set(AST_SIMPLIFY_CALLS.get() + 1);
+        let cost_scope =
+            crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Simplify);
+        let _ = &cost_scope;
         unsafe {
             if SMT_CONFIG.get().is_some_and(|config| config.tactic == Tactic::Default) {
                 let z3_ast = Z3_simplify(self.ctx.z3_ctx, self.z3_ast);
@@ -1394,6 +1740,10 @@ impl<'ctx> Ast<'ctx> {
         z3_unary_op!(Z3_mk_fpa_is_infinite, self)
     }
 
+    fn mk_fpa_is_nan_raw(&self) -> Self {
+        z3_unary_op!(Z3_mk_fpa_is_nan, self)
+    }
+
     fn mk_fpa_is_nan(&self) -> Self {
         unsafe {
             let ctx = self.ctx.z3_ctx;
@@ -1426,8 +1776,8 @@ impl<'ctx> Ast<'ctx> {
                         {
                             // 对所有精度和舍入模式，NaN仅来自NaN输入、0/0或无穷/无穷。
                             // 数值结果仍使用原除法；分类查询无需构造其数值除法器。
-                            let left_nan = z3_unary_op!(Z3_mk_fpa_is_nan, left);
-                            let right_nan = z3_unary_op!(Z3_mk_fpa_is_nan, right);
+                            let left_nan = left.mk_fpa_is_nan_raw();
+                            let right_nan = right.mk_fpa_is_nan_raw();
                             let both_zero = left.mk_fpa_is_zero().mk_and(&right.mk_fpa_is_zero());
                             let both_infinite = left.mk_fpa_is_infinite().mk_and(&right.mk_fpa_is_infinite());
                             return left_nan.mk_or(&right_nan).mk_or(&both_zero).mk_or(&both_infinite);
@@ -1436,7 +1786,7 @@ impl<'ctx> Ast<'ctx> {
                 }
             }
         }
-        z3_unary_op!(Z3_mk_fpa_is_nan, self)
+        self.mk_fpa_is_nan_raw()
     }
 
     fn mk_fpa_is_negative(&self) -> Self {
@@ -1673,6 +2023,12 @@ impl PerformanceInfo {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REPLAY_SOLVERS: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static REPLAY_SMT_EVENTS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// The Solver type handles all interaction with Z3. It mimics
 /// interacting with Z3 via the subset of the SMTLIB 2.0 format we
 /// care about.
@@ -1731,7 +2087,7 @@ pub struct Solver<'ctx, B> {
     next_var: u32,
     def_attrs: DefAttrs,
     cycles: i128,
-    decls: HashMap<Sym, Ast<'ctx>>,
+    decls: HashMap<Sym, ConstBinding<'ctx>>,
     sail_bitvectors: HashSet<Sym>,
     func_decls: HashMap<Sym, FuncDecl<'ctx>>,
     enums: Enums<'ctx>,
@@ -1749,17 +2105,30 @@ pub struct Solver<'ctx, B> {
     /// 最后一次 check（含 `check_sat_with` 的 assumption 查询）是否返回 Sat。
     last_check_sat: bool,
     knowledge: dedup::Knowledge,
+    /// 活动区域尚未在出口验证；内部查询只允许返回 Unknown。
+    deferred_region_queries: bool,
+    ordinary_region_resume_queries: bool,
+    boolean_proof_active: bool,
+    deferred_assertions: Option<deferred_assertions::DeferredAssertions<B>>,
     /// 最近一次返回 Sat 的 check 所产生的模型（已 inc_ref）。断言集此后未变时
     /// 与当前状态一致，可直接取用而不必重解。注意 Z3 在后续 Unsat check 后会
     /// 丢弃自己的"最后模型"，所以必须由本侧缓存；`Def::Assert` 使其失效。
     stashed_model: Option<Z3_model>,
-    savepoints: Vec<SolverSavepoint<'ctx>>,
+    shadow_witnesses: witness_shadow::Bank<'ctx>,
+    savepoints: Vec<SolverSavepoint<'ctx, B>>,
+    declaration_undo: Vec<DeclarationUndo<'ctx>>,
+    // 批量错误叶认证独占的翻译器。每条断言在当时的符号绑定下冻结。
+    replay_assertions: Option<Vec<Ast<'ctx>>>,
     transaction_events: Vec<Event<B>>,
+    finite_prefix: Option<finite_domain::PrefixIndex<'ctx>>,
+    logical_arms: logical_arm::LogicalArms,
     // 与缓冲事件一一对应；不改变 Event，避免波及全部迹消费方。
     transaction_event_guards: Vec<Option<Exp<Sym>>>,
     committed_transaction_events: Vec<(Option<Exp<Sym>>, Event<B>)>,
     last_committed_transaction: Option<(SolverTransaction, usize)>,
     transaction_conditions: Vec<Exp<Sym>>,
+    // 与条件栈对齐：None 已创建 native scope；Some 持有创建时绑定的延迟 guard。
+    transaction_condition_scopes: Vec<Option<Ast<'ctx>>>,
 }
 
 impl<B> Drop for Solver<'_, B> {
@@ -1861,7 +2230,7 @@ pub(crate) fn model_bits_to_bv<B: BV>(bits: &[bool]) -> Result<B, ExecError> {
     Ok(bitvector)
 }
 
-/// thread-interrupt wrapper 在 ModelEval 超时时构造最终 `SmtError::Timeout`
+/// thread-interrupt wrapper 在 ModelEval 超时时构造最终 `SmtError::Z3Timeout`
 /// 所需的调用边界信息。它不是另一套错误类型。
 struct ModelEvalTimeoutContext {
     started: Instant,
@@ -1889,9 +2258,15 @@ impl<'ctx, B: BV> Model<'ctx, B> {
         self.complete_model = b;
     }
 
-    fn model_eval_timeout_error(&self, timeout: &ModelEvalTimeoutContext) -> ExecError {
+    fn model_eval_timeout_error(&self, timeout: &ModelEvalTimeoutContext, limit: std::time::Duration) -> ExecError {
         let dump = timeout_dump_from_checkpoint(self.solver.checkpoint_snapshot(), timeout.dump_request.clone());
-        ExecError::Smt(z3_timeout_error(SmtOperation::ModelEval, SourceLoc::unknown(), timeout.started.elapsed(), dump))
+        ExecError::Smt(z3_timeout_error(
+            SmtOperation::ModelEval,
+            SourceLoc::unknown(),
+            timeout.started.elapsed(),
+            limit,
+            dump,
+        ))
     }
 
     fn eval_with_timeout(
@@ -1904,7 +2279,7 @@ impl<'ctx, B: BV> Model<'ctx, B> {
         match timeout_Z3_model_eval(self.ctx.z3_ctx, self.z3_model, ast, model_completion, result, SourceLoc::unknown())
         {
             Ok(evaluated) => Ok(evaluated),
-            Err(Z3TimeoutError::Interrupted) => Err(self.model_eval_timeout_error(timeout_context)),
+            Err(Z3TimeoutError::Interrupted(limit)) => Err(self.model_eval_timeout_error(timeout_context, limit)),
         }
     }
 
@@ -1949,7 +2324,7 @@ impl<'ctx, B: BV> Model<'ctx, B> {
         }
         let var_ast = match self.solver.decls.get(&var) {
             None => return Err(ExecError::Type(format!("Unbound variable {:?}", &var), SourceLoc::unknown())),
-            Some(ast) => ast.clone(),
+            Some(binding) => binding.ast(),
         };
         let value = self.get_ast(var_ast, SmtDumpRequest::GetValues { expressions: vec![Exp::Var(var)] })?;
         if matches!(&value, ModelVal::Exp(Exp::Bits(_) | Exp::Bits64(_) | Exp::Bool(_) | Exp::Enum(_))) {
@@ -1960,21 +2335,14 @@ impl<'ctx, B: BV> Model<'ctx, B> {
 
     /// 只读取输出多样化支持的 enum、bool 和 bitvector；其它合法 SMT sort 不参与取值选择。
     pub fn get_finite_domain_var(&mut self, var: Sym) -> Result<Option<ModelVal>, ExecError> {
-        let var_ast = match self.solver.decls.get(&var) {
-            None => return Err(ExecError::Type(format!("Unbound variable {:?}", &var), SourceLoc::unknown())),
-            Some(ast) => ast.clone(),
+        let Some(binding) = self.solver.decls.get(&var) else {
+            return Err(ExecError::Type(format!("Unbound variable {:?}", &var), SourceLoc::unknown()));
         };
-        let sort_kind = unsafe {
-            let sort = Z3_get_sort(self.ctx.z3_ctx, var_ast.z3_ast);
-            Z3_inc_ref(self.ctx.z3_ctx, Z3_sort_to_ast(self.ctx.z3_ctx, sort));
-            let sort_kind = Z3_get_sort_kind(self.ctx.z3_ctx, sort);
-            Z3_dec_ref(self.ctx.z3_ctx, Z3_sort_to_ast(self.ctx.z3_ctx, sort));
-            sort_kind
-        };
+        let sort_kind = unsafe { Z3_get_sort_kind(self.ctx.z3_ctx, binding.sort()) };
 
         match sort_kind {
             SortKind::Bool | SortKind::BV | SortKind::Datatype => {
-                self.get_ast(var_ast, SmtDumpRequest::GetValues { expressions: vec![Exp::Var(var)] }).map(Some)
+                self.get_ast(binding.ast(), SmtDumpRequest::GetValues { expressions: vec![Exp::Var(var)] }).map(Some)
             }
             SortKind::Array | SortKind::FloatingPoint | SortKind::RoundingMode => Ok(None),
             _ => panic!("不支持的符号常量 sort: {:?}", sort_kind),
@@ -1986,12 +2354,27 @@ impl<'ctx, B: BV> Model<'ctx, B> {
         self.get_ast(ast, SmtDumpRequest::GetValues { expressions: vec![exp.clone()] })
     }
 
+    pub(crate) fn select_guarded<'a>(
+        &mut self,
+        guard: Sym,
+        values: &'a (Val<B>, Val<B>),
+    ) -> Result<&'a Val<B>, ExecError> {
+        let Val::Bool(selected) = self.get_val(&Val::Symbolic(guard))? else {
+            panic!("备选值的守卫必须为布尔值")
+        };
+        Ok(if selected { &values.0 } else { &values.1 })
+    }
+
     pub fn get_val(&mut self, var: &Val<B>) -> Result<Val<B>, ExecError> {
         use crate::ir::Val::*;
         // 物化必须为自由变量补全模型，不能把未约简的 ITE 当作任意值。
         let complete_model = self.complete_model;
         self.complete_model = true;
         let result = (|| match var {
+            Guarded(guard, values) => {
+                let selected = self.select_guarded(*guard, values)?;
+                self.get_val(selected)
+            }
             Symbolic(sym) => {
                 let model_val = self.get_var(*sym)?;
                 match model_val {
@@ -2241,18 +2624,177 @@ impl<'ctx, B: BV> Model<'ctx, B> {
 pub enum SmtResult {
     Sat,
     Unsat,
-    Unknown,
+    /// 可选证明或暂缓查询没有结论，调用方可以保留原符号表达式。
+    Unproven(SmtError),
     Error(SmtError),
 }
 
 use SmtResult::*;
+
+fn z3_query_error(
+    source_loc: SourceLoc,
+    wall: Duration,
+    native_timeout: Option<Duration>,
+    reason: String,
+    rlimit_exhausted: bool,
+) -> SmtError {
+    let purpose = crate::executor::stats::region_progress::query_label();
+    let mut query = Z3QueryFailure { source_loc, wall, limit: None, reason, purpose };
+    match query.reason.trim() {
+        "max. resource limit exceeded"
+        | "(resource limits reached)"
+        | "max. memory exceeded"
+        | "out of memory"
+        | "memout"
+        | "max-conflicts-reached"
+        | "max. scopes exceeded"
+        | "max. steps exceeded"
+        | "max. frames exceeded" => SmtError::Z3ResourceExhausted(query),
+        "canceled" | "sat.canceled" if rlimit_exhausted => SmtError::Z3ResourceExhausted(query),
+        "timeout" => {
+            query.limit = native_timeout;
+            SmtError::Z3Timeout(Z3Timeout::Native(query))
+        }
+        "interrupted" | "interrupted from keyboard" | "canceled" | "sat.canceled" => {
+            SmtError::Z3Timeout(Z3Timeout::Native(query))
+        }
+        _ => SmtError::Z3Unknown(query),
+    }
+}
+
+fn z3_reason_unknown(ctx: &Context, solver: Z3_solver) -> String {
+    unsafe { CStr::from_ptr(Z3_solver_get_reason_unknown(ctx.z3_ctx, solver)).to_string_lossy().into_owned() }
+}
+
+#[cfg(test)]
+pub(crate) mod test_queries {
+    use super::{SolverOptions, SourceLoc};
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    thread_local! {
+        static OPTIONS: Cell<Option<SolverOptions>> = const { Cell::new(None) };
+        static RESULTS: RefCell<VecDeque<Option<z3_sys::Z3_lbool>>> = const { RefCell::new(VecDeque::new()) };
+        static OBSERVED_BRANCHES: RefCell<Option<ObservedBranches>> = const { RefCell::new(None) };
+        static PURPOSES: RefCell<VecDeque<&'static str>> = const { RefCell::new(VecDeque::new()) };
+    }
+
+    pub(super) fn solver_options() -> Option<SolverOptions> {
+        OPTIONS.get()
+    }
+
+    pub(crate) fn with_solver_options<T>(options: SolverOptions, run: impl FnOnce() -> T) -> T {
+        struct Reset(Option<SolverOptions>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                OPTIONS.set(self.0);
+            }
+        }
+        let _reset = Reset(OPTIONS.replace(Some(options)));
+        run()
+    }
+
+    pub(crate) fn with_results<T>(
+        results: impl IntoIterator<Item = Option<z3_sys::Z3_lbool>>,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        RESULTS.with(|slot| {
+            assert!(slot.borrow().is_empty());
+            slot.borrow_mut().extend(results);
+        });
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                RESULTS.with(|slot| slot.borrow_mut().clear());
+            }
+        }
+        let _reset = Reset;
+        let result = run();
+        RESULTS.with(|slot| assert!(slot.borrow().is_empty(), "部分注入查询未被消费"));
+        result
+    }
+
+    pub(crate) fn with_unknown_purposes<T>(purposes: &[&'static str], run: impl FnOnce() -> T) -> T {
+        PURPOSES.with(|slot| {
+            assert!(slot.borrow().is_empty());
+            slot.borrow_mut().extend(purposes);
+        });
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                PURPOSES.with(|slot| slot.borrow_mut().clear());
+            }
+        }
+        let _reset = Reset;
+        let result = run();
+        PURPOSES.with(|slot| assert!(slot.borrow().is_empty(), "部分注入查询未被消费：{:?}", slot.borrow()));
+        result
+    }
+
+    #[derive(Default)]
+    pub(crate) struct ObservedBranches {
+        pub(crate) queried: Vec<SourceLoc>,
+        pub(crate) rejected: Option<SourceLoc>,
+        inject: Option<(usize, &'static str)>,
+    }
+
+    pub(crate) fn with_observed_branches<T>(inject: Option<usize>, run: impl FnOnce() -> T) -> (T, ObservedBranches) {
+        with_observed_branch_failure(inject.map(|query| (query, "测试注入")), run)
+    }
+
+    pub(crate) fn with_observed_branch_failure<T>(
+        inject: Option<(usize, &'static str)>,
+        run: impl FnOnce() -> T,
+    ) -> (T, ObservedBranches) {
+        assert!(OBSERVED_BRANCHES.replace(Some(ObservedBranches { inject, ..Default::default() })).is_none());
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                OBSERVED_BRANCHES.take();
+            }
+        }
+        let _reset = Reset;
+        let result = run();
+        (result, OBSERVED_BRANCHES.take().unwrap())
+    }
+
+    pub(super) fn take_unknown_reason(info: SourceLoc) -> Option<&'static str> {
+        let label = crate::executor::stats::region_progress::query_label();
+        if label == "branch_feasibility" && info != SourceLoc::unknown() {
+            let reason = OBSERVED_BRANCHES.with_borrow_mut(|slot| {
+                let observed = slot.as_mut()?;
+                let sequence = observed.queried.len();
+                observed.queried.push(info);
+                let (_, reason) = observed.inject.filter(|(query, _)| *query == sequence)?;
+                observed.rejected = Some(info);
+                Some(reason)
+            });
+            if reason.is_some() {
+                return reason;
+            }
+        }
+        PURPOSES.with(|slot| {
+            let mut list = slot.borrow_mut();
+            if list.front().is_some_and(|purpose| *purpose == label) {
+                list.pop_front();
+                Some("测试注入")
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(super) fn next() -> Option<z3_sys::Z3_lbool> {
+        RESULTS.with(|slot| slot.borrow_mut().pop_front().flatten())
+    }
+}
 
 impl SmtResult {
     pub fn is_sat(&self) -> Result<bool, ExecError> {
         match self {
             Sat => Ok(true),
             Unsat => Ok(false),
-            Unknown => Err(ExecError::Z3Unknown),
+            Unproven(error) => Err(ExecError::Unproven(error.clone())),
             Error(error) => Err(ExecError::Smt(error.clone())),
         }
     }
@@ -2261,13 +2803,14 @@ impl SmtResult {
         match self {
             Sat => Ok(false),
             Unsat => Ok(true),
-            Unknown => Err(ExecError::Z3Unknown),
+            Unproven(error) => Err(ExecError::Unproven(error.clone())),
             Error(error) => Err(ExecError::Smt(error.clone())),
         }
     }
 
+    /// Z3 返回 UNDEF，且没有超时、中断或资源耗尽原因时为真。
     pub fn is_unknown(&self) -> bool {
-        matches!(self, Unknown)
+        matches!(self, Unproven(SmtError::Z3Unknown(_)) | Error(SmtError::Z3Unknown(_)))
     }
 }
 
@@ -2460,6 +3003,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn new_with_symbol_namer(ctx: &'ctx Context, symbol_namer: Z3SymbolNamer, seed: Option<u32>) -> Self {
+        #[cfg(test)]
+        REPLAY_SOLVERS.set(REPLAY_SOLVERS.get() + 1);
         let config = SMT_CONFIG.get().expect("SMT 尚未初始化，请在程序启动时调用 smt::configure_tastic");
         unsafe {
             // Default 使用原生 solver，其余策略仍显式指定 tactic；均不按 logic 限制枚举支持。
@@ -2487,13 +3032,26 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 asserts_since_check: 0,
                 last_check_sat: false,
                 knowledge: dedup::Knowledge::default(),
+                deferred_region_queries: false,
+                ordinary_region_resume_queries: false,
+                boolean_proof_active: false,
+                deferred_assertions: None,
                 stashed_model: None,
+                shadow_witnesses: witness_shadow::Bank::new(ctx),
                 savepoints: Vec::new(),
+                declaration_undo: Vec::new(),
+                replay_assertions: None,
                 transaction_events: Vec::new(),
+                finite_prefix: ctx
+                    .solver_options
+                    .finite_domain_enumeration
+                    .then(|| finite_domain::PrefixIndex::new(ctx)),
+                logical_arms: logical_arm::LogicalArms::default(),
                 transaction_event_guards: Vec::new(),
                 committed_transaction_events: Vec::new(),
                 last_committed_transaction: None,
                 transaction_conditions: Vec::new(),
+                transaction_condition_scopes: Vec::new(),
             }
         }
     }
@@ -2508,7 +3066,56 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         Sym { id: n }
     }
 
+    pub(crate) fn arm_entry_checkpoint(&mut self) -> Checkpoint<B> {
+        let mut entry = checkpoint(self);
+        entry.cycles = self.cycles;
+        entry
+    }
+
+    pub(crate) fn arm_context_options(&self) -> (SolverOptions, bool) {
+        (self.ctx.solver_options, self.ctx.validation)
+    }
+
+    pub(crate) fn next_join_symbol(&self) -> u32 {
+        self.next_var
+    }
+
+    /// 计划完成后预留定义编号，发布各步时可与正常事务产生的编号交错。
+    pub(crate) fn reserve_join_symbols(&mut self, start: u32, end: u32) {
+        assert_eq!(self.next_var, start, "汇合计划期间不得修改求解器");
+        assert!(end >= start);
+        self.next_var = end;
+    }
+
+    pub(crate) fn add_join_definition(&mut self, def: Def, bits: bool, info: SourceLoc) {
+        if bits {
+            self.with_def_attrs(self.def_attrs.sail_bitvector(), |solver| solver.add_with_location(def, info));
+        } else {
+            self.add_with_location(def, info);
+        }
+    }
+
+    /// 翻译两个位向量操作数，位宽不同则在交给 Z3 之前 panic，并报出算子名、
+    /// 两个位宽和被翻译的表达式（Z3 自身的 C 错误只给出排序，且直接结束进程）。
+    fn translate_same_width_pair(&self, op: &str, lhs: &Exp<Sym>, rhs: &Exp<Sym>) -> (Ast<'ctx>, Ast<'ctx>) {
+        let (left, right) = (self.translate_exp(lhs), self.translate_exp(rhs));
+        let (left_width, right_width) = (left.bv_width(), right.bv_width());
+        if left_width != right_width {
+            panic!(
+                "位向量操作数位宽不一致：{op} 的左操作数位宽 {left_width:?}，右操作数位宽 {right_width:?}；\
+                 左 {:.300}；右 {:.300}",
+                format!("{lhs:?}"),
+                format!("{rhs:?}")
+            );
+        }
+        (left, right)
+    }
+
     fn translate_exp(&self, exp: &Exp<Sym>) -> Ast<'ctx> {
+        let cost_scope =
+            crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Translate);
+        let _ = &cost_scope;
+        crate::executor::stats::region_cost::count(crate::executor::stats::region_cost::Category::Translate, 1, 0);
         use Exp::*;
         if matches!(
             exp,
@@ -2522,10 +3129,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         ) {
             self.floating_point_seen.set(true);
         }
-        match exp {
+        let ast = match exp {
             Var(v) => match self.decls.get(v) {
                 None => panic!("Could not get Z3 func_decl {}", *v),
-                Some(ast) => ast.clone(),
+                Some(binding) => binding.ast(),
             },
             Bits(bv) => Ast::mk_bv(self.ctx, bv.len().try_into().unwrap(), bv),
             Bits64(bv) => Ast::mk_bv_u64(self.ctx, bv.len(), bv.lower_u64()),
@@ -2533,39 +3140,117 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             Bool(b) => Ast::mk_bool(self.ctx, *b),
             Not(exp) => Ast::mk_not(&self.translate_exp(exp)),
             Eq(lhs, rhs) => Ast::mk_eq(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Neq(lhs, rhs) => Ast::mk_not(&Ast::mk_eq(&self.translate_exp(lhs), &self.translate_exp(rhs))),
+            Neq(lhs, rhs) => {
+                let equality = self.translate_exp(lhs).mk_eq(&self.translate_exp(rhs));
+                rewrite::apply(equality, self.ctx.solver_options.bv_rewrite).mk_not()
+            }
             And(lhs, rhs) => Ast::mk_and(&self.translate_exp(lhs), &self.translate_exp(rhs)),
             Or(lhs, rhs) => Ast::mk_or(&self.translate_exp(lhs), &self.translate_exp(rhs)),
             Bvnot(exp) => Ast::mk_bvnot(&self.translate_exp(exp)),
-            Bvand(lhs, rhs) => Ast::mk_bvand(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvor(lhs, rhs) => Ast::mk_bvor(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvxor(lhs, rhs) => Ast::mk_bvxor(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvnand(lhs, rhs) => Ast::mk_bvnand(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvnor(lhs, rhs) => Ast::mk_bvnor(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvxnor(lhs, rhs) => Ast::mk_bvxnor(&self.translate_exp(lhs), &self.translate_exp(rhs)),
+            Bvand(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvand", lhs, rhs);
+                Ast::mk_bvand(&lhs, &rhs)
+            }
+            Bvor(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvor", lhs, rhs);
+                Ast::mk_bvor(&lhs, &rhs)
+            }
+            Bvxor(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvxor", lhs, rhs);
+                Ast::mk_bvxor(&lhs, &rhs)
+            }
+            Bvnand(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvnand", lhs, rhs);
+                Ast::mk_bvnand(&lhs, &rhs)
+            }
+            Bvnor(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvnor", lhs, rhs);
+                Ast::mk_bvnor(&lhs, &rhs)
+            }
+            Bvxnor(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvxnor", lhs, rhs);
+                Ast::mk_bvxnor(&lhs, &rhs)
+            }
             Bvneg(exp) => Ast::mk_bvneg(&self.translate_exp(exp)),
-            Bvadd(lhs, rhs) => Ast::mk_bvadd(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvsub(lhs, rhs) => Ast::mk_bvsub(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvmul(lhs, rhs) => Ast::mk_bvmul(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvudiv(lhs, rhs) => Ast::mk_bvudiv(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvsdiv(lhs, rhs) => Ast::mk_bvsdiv(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvurem(lhs, rhs) => Ast::mk_bvurem(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvsrem(lhs, rhs) => Ast::mk_bvsrem(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvsmod(lhs, rhs) => Ast::mk_bvsmod(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvult(lhs, rhs) => Ast::mk_bvult(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvslt(lhs, rhs) => Ast::mk_bvslt(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvule(lhs, rhs) => Ast::mk_bvule(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvsle(lhs, rhs) => Ast::mk_bvsle(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvuge(lhs, rhs) => Ast::mk_bvuge(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvsge(lhs, rhs) => Ast::mk_bvsge(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvugt(lhs, rhs) => Ast::mk_bvugt(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvsgt(lhs, rhs) => Ast::mk_bvsgt(&self.translate_exp(lhs), &self.translate_exp(rhs)),
+            Bvadd(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvadd", lhs, rhs);
+                Ast::mk_bvadd(&lhs, &rhs)
+            }
+            Bvsub(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvsub", lhs, rhs);
+                Ast::mk_bvsub(&lhs, &rhs)
+            }
+            Bvmul(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvmul", lhs, rhs);
+                Ast::mk_bvmul(&lhs, &rhs)
+            }
+            Bvudiv(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvudiv", lhs, rhs);
+                Ast::mk_bvudiv(&lhs, &rhs)
+            }
+            Bvsdiv(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvsdiv", lhs, rhs);
+                Ast::mk_bvsdiv(&lhs, &rhs)
+            }
+            Bvurem(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvurem", lhs, rhs);
+                Ast::mk_bvurem(&lhs, &rhs)
+            }
+            Bvsrem(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvsrem", lhs, rhs);
+                Ast::mk_bvsrem(&lhs, &rhs)
+            }
+            Bvsmod(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvsmod", lhs, rhs);
+                Ast::mk_bvsmod(&lhs, &rhs)
+            }
+            Bvult(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvult", lhs, rhs);
+                Ast::mk_bvult(&lhs, &rhs)
+            }
+            Bvslt(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvslt", lhs, rhs);
+                Ast::mk_bvslt(&lhs, &rhs)
+            }
+            Bvule(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvule", lhs, rhs);
+                Ast::mk_bvule(&lhs, &rhs)
+            }
+            Bvsle(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvsle", lhs, rhs);
+                Ast::mk_bvsle(&lhs, &rhs)
+            }
+            Bvuge(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvuge", lhs, rhs);
+                Ast::mk_bvuge(&lhs, &rhs)
+            }
+            Bvsge(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvsge", lhs, rhs);
+                Ast::mk_bvsge(&lhs, &rhs)
+            }
+            Bvugt(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvugt", lhs, rhs);
+                Ast::mk_bvugt(&lhs, &rhs)
+            }
+            Bvsgt(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvsgt", lhs, rhs);
+                Ast::mk_bvsgt(&lhs, &rhs)
+            }
             Extract(hi, lo, bv) => self.translate_exp(bv).extract(*hi, *lo),
             ZeroExtend(i, bv) => self.translate_exp(bv).zero_extend(*i),
             SignExtend(i, bv) => self.translate_exp(bv).sign_extend(*i),
-            Bvshl(lhs, rhs) => Ast::mk_bvshl(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvlshr(lhs, rhs) => Ast::mk_bvlshr(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Bvashr(lhs, rhs) => Ast::mk_bvashr(&self.translate_exp(lhs), &self.translate_exp(rhs)),
+            Bvshl(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvshl", lhs, rhs);
+                Ast::mk_bvshl(&lhs, &rhs)
+            }
+            Bvlshr(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvlshr", lhs, rhs);
+                Ast::mk_bvlshr(&lhs, &rhs)
+            }
+            Bvashr(lhs, rhs) => {
+                let (lhs, rhs) = self.translate_same_width_pair("bvashr", lhs, rhs);
+                Ast::mk_bvashr(&lhs, &rhs)
+            }
             Concat(lhs, rhs) => Ast::mk_concat(&self.translate_exp(lhs), &self.translate_exp(rhs)),
             Ite(cond, t, f) => self.translate_exp(cond).ite(&self.translate_exp(t), &self.translate_exp(f)),
             App(f, args) => {
@@ -2663,14 +3348,22 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 &self.translate_exp(y),
                 &self.translate_exp(z),
             ),
-        }
+        };
+        rewrite::apply(ast, self.ctx.solver_options.bv_rewrite)
     }
 
     fn z3_assert(&mut self, exp: &Exp<Sym>) {
+        let cost_scope = crate::executor::stats::region_cost::Scope::enter(
+            crate::executor::stats::region_cost::Category::ReplayAssert,
+        );
+        let _ = &cost_scope;
+        crate::executor::stats::region_cost::count(crate::executor::stats::region_cost::Category::ReplayAssert, 1, 0);
         let mut ast = self.translate_exp(exp);
         ast.simplify();
-        unsafe {
-            Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, ast.z3_ast);
+        if let Some(assertions) = &mut self.replay_assertions {
+            assertions.push(ast);
+        } else {
+            unsafe { Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, ast.z3_ast) };
         }
     }
 
@@ -2684,6 +3377,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn add_internal(&mut self, def: &Def, info: SourceLoc) {
+        let cost_scope = crate::executor::stats::region_cost::Scope::enter(
+            crate::executor::stats::region_cost::Category::Definitions,
+        );
+        let _ = &cost_scope;
         match &def {
             Def::Assert(exp) => {
                 self.knowledge.constrain();
@@ -2711,12 +3408,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 self.performance_info.add_var_node(*v, info);
                 let fd = FuncDecl::new(self.ctx, *v, &self.enums, &[], ty, &self.symbol_namer);
-                if self.decls.insert(*v, Ast::mk_constant(&fd)).is_some() {
-                    self.knowledge.constrain();
-                    self.clear_stashed_model();
-                }
+                self.bind_constant(*v, ConstBinding::new(Ast::mk_constant(&fd), false));
                 if self.def_attrs.attrs & 2 != 0 {
-                    self.sail_bitvectors.insert(*v);
+                    self.tag_bitvector(*v);
                 }
             }
             Def::DeclareFun(v, arg_tys, result_ty) => {
@@ -2727,15 +3421,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     self.performance_info.add_var_node(*v, info);
                 }
                 let fd = FuncDecl::new(self.ctx, *v, &self.enums, arg_tys, result_ty, &self.symbol_namer);
-                if self.func_decls.insert(*v, fd).is_some() {
+                let previous = self.func_decls.insert(*v, fd);
+                if previous.is_some() {
                     self.knowledge.constrain();
                     self.clear_stashed_model();
                 }
+                if self.tracks_declarations() {
+                    self.declaration_undo.push(DeclarationUndo::Function(*v, previous));
+                }
             }
             Def::DefineConst(v, exp) => {
-                // DefineConst 降级为化简后的表达式 AST，既不是 DeclareConst + Assert，
-                // 也不向 Z3 solver 加约束；臂 pop 后符号表中的定义仍然有效。
-                // 原有提交只发布定义日志；检查点重放再按同样方式建立符号表。
+                // DefineConst 将定义时翻译的表达式绑定到符号表，臂退出后仍可读取。
+                // 提交发布定义日志，检查点重放按同样方式重建绑定。
                 if cfg!(feature = "smtperf") {
                     self.performance_info.add_var_node(*v, info);
                     for used in exp.variables().iter() {
@@ -2743,15 +3440,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         self.performance_info.add_var_edge(used, v)
                     }
                 }
-                let mut ast = self.translate_exp(exp);
-                ast.simplify();
-                // 改绑已有符号可能改变缓冲断言的含义，不能沿用改绑前的见证。
-                if self.decls.insert(*v, ast).is_some() {
-                    self.knowledge.constrain();
-                    self.clear_stashed_model();
-                }
+                // 翻译时冻结操作数的绑定，第一次取值时再化简。
+                let ast = self.translate_exp(exp);
+                self.bind_constant(*v, ConstBinding::new(ast, true));
                 if self.def_attrs.attrs & 2 != 0 {
-                    self.sail_bitvectors.insert(*v);
+                    self.tag_bitvector(*v);
                 }
             }
             Def::DefineEnum(name, size) => {
@@ -2764,42 +3457,31 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     // matches constructors through recognizers from the model
                     // value's own sort.
                     let members: Vec<Sym> = (0..*size).map(|_| self.fresh()).collect();
-                    self.enums.add_enum(*name, &members, &self.symbol_namer)
+                    self.enums.add_enum(*name, &members, &self.symbol_namer);
+                    if self.replay_assertions.is_some() {
+                        self.declaration_undo.push(DeclarationUndo::ReplayEnum(*name));
+                    }
                 }
             }
         }
     }
 
-    pub fn length(&mut self, v: Sym) -> Option<u32> {
-        match self.decls.get(&v) {
-            Some(ast) => unsafe {
-                let z3_ctx = self.ctx.z3_ctx;
-                let z3_sort = Z3_get_sort(z3_ctx, ast.z3_ast);
-                Z3_inc_ref(z3_ctx, Z3_sort_to_ast(z3_ctx, z3_sort));
-                if Z3_get_sort_kind(z3_ctx, z3_sort) == SortKind::BV {
-                    let sz = Z3_get_bv_sort_size(z3_ctx, z3_sort);
-                    Z3_dec_ref(z3_ctx, Z3_sort_to_ast(z3_ctx, z3_sort));
-                    Some(sz)
-                } else {
-                    Z3_dec_ref(z3_ctx, Z3_sort_to_ast(z3_ctx, z3_sort));
-                    None
-                }
-            },
-            None => None,
-        }
+    pub fn length(&self, v: Sym) -> Option<u32> {
+        let sort = self.decls.get(&v)?.sort();
+        let ctx = self.ctx.z3_ctx;
+        unsafe { (Z3_get_sort_kind(ctx, sort) == SortKind::BV).then(|| Z3_get_bv_sort_size(ctx, sort)) }
     }
 
     pub fn is_bool(&self, v: Sym) -> bool {
-        let ast = self.decls.get(&v).expect("布尔类型查询必须引用已声明符号");
-        unsafe { Z3_get_sort_kind(self.ctx.z3_ctx, Z3_get_sort(self.ctx.z3_ctx, ast.z3_ast)) == SortKind::Bool }
+        let sort = self.decls.get(&v).expect("布尔类型查询必须引用已声明符号").sort();
+        unsafe { Z3_get_sort_kind(self.ctx.z3_ctx, sort) == SortKind::Bool }
     }
 
     /// 只读查询标量 sort，供原语准入和复合值结构检查复用。
     pub(crate) fn scalar_sort(&self, v: Sym) -> Option<Ty> {
-        let ast = self.decls.get(&v)?;
+        let sort = self.decls.get(&v)?.sort();
         unsafe {
             let ctx = self.ctx.z3_ctx;
-            let sort = Z3_get_sort(ctx, ast.z3_ast);
             match Z3_get_sort_kind(ctx, sort) {
                 SortKind::Bool => Some(Ty::Bool),
                 SortKind::BV => Some(Ty::BitVec(Z3_get_bv_sort_size(ctx, sort))),
@@ -2814,17 +3496,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub fn is_bitvector(&mut self, v: Sym) -> bool {
-        match self.decls.get(&v) {
-            Some(ast) => unsafe {
-                let z3_ctx = self.ctx.z3_ctx;
-                let z3_sort = Z3_get_sort(z3_ctx, ast.z3_ast);
-                Z3_inc_ref(z3_ctx, Z3_sort_to_ast(z3_ctx, z3_sort));
-                let result = Z3_get_sort_kind(z3_ctx, z3_sort) == SortKind::BV;
-                Z3_dec_ref(z3_ctx, Z3_sort_to_ast(z3_ctx, z3_sort));
-                result
-            },
-            None => false,
-        }
+        self.decls
+            .get(&v)
+            .is_some_and(|binding| unsafe { Z3_get_sort_kind(self.ctx.z3_ctx, binding.sort()) == SortKind::BV })
     }
 
     pub fn with_def_attrs<F, A>(&mut self, attrs: DefAttrs, f: F) -> A
@@ -2874,19 +3548,42 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.with_def_attrs(self.def_attrs.sail_bitvector(), |solver| solver.define_const(exp, info))
     }
 
+    fn tracks_declarations(&self) -> bool {
+        !self.savepoints.is_empty() || self.replay_assertions.is_some()
+    }
+
+    fn bind_constant(&mut self, sym: Sym, binding: ConstBinding<'ctx>) {
+        // 改绑可能改变缓冲断言的含义，清除已有见证。
+        let previous = self.decls.insert(sym, binding);
+        if previous.is_some() {
+            self.knowledge.constrain();
+            self.clear_stashed_model();
+        }
+        if self.tracks_declarations() {
+            self.declaration_undo.push(DeclarationUndo::Constant(sym, previous));
+        }
+    }
+
+    fn tag_bitvector(&mut self, sym: Sym) {
+        if self.sail_bitvectors.insert(sym) && self.tracks_declarations() {
+            self.declaration_undo.push(DeclarationUndo::Bitvector(sym));
+        }
+    }
+
     /// 标记已有位向量，并同步定义属性，使检查点重放保留类别。
     pub fn mark_bitvector(&mut self, sym: Sym) {
         assert!(self.length(sym).is_some(), "只能标记已定义的位向量");
         if self.is_sail_bitvector(sym) {
             return;
         }
-        let defines_sym = |event: &&mut Event<B>| matches!(event, Event::Smt(Def::DefineConst(v, _) | Def::DeclareConst(v, _), _, _) if *v == sym);
+        let defines_sym = |event: &Event<B>| matches!(event, Event::Smt(Def::DefineConst(v, _) | Def::DeclareConst(v, _), _, _) if *v == sym);
         if let Some(savepoint) = self.savepoints.last_mut() {
-            if let Some(Event::Smt(_, attrs, _)) =
-                self.transaction_events[savepoint.events_len..].iter_mut().rev().find(defines_sym)
-            {
+            if let Some(offset) = self.transaction_events[savepoint.events_len..].iter().rposition(defines_sym) {
+                let index = savepoint.events_len + offset;
+                self.invalidate_error_snapshot(index);
+                let Event::Smt(_, attrs, _) = &mut self.transaction_events[index] else { unreachable!() };
                 *attrs = attrs.sail_bitvector();
-                self.sail_bitvectors.insert(sym);
+                self.tag_bitvector(sym);
             } else {
                 // 不支持改写本层之外的定义属性：这会修改父层或已发布的日志，
                 // 无法通过本层缓冲回滚。因此保留 invalid，而非拒绝普通 Assert。
@@ -2896,13 +3593,31 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let mut trace = &mut self.trace;
         loop {
-            if let Some(Event::Smt(_, attrs, _)) = trace.head.iter_mut().rev().find(defines_sym) {
+            if let Some(Event::Smt(_, attrs, _)) = trace.head.iter_mut().rev().find(|event| defines_sym(event)) {
                 *attrs = attrs.sail_bitvector();
                 break;
             }
+            if trace.projected.iter().flat_map(|s| s.iter()).any(defines_sym) {
+                // 回放后的属性改写只作用于这条迹；其余错误叶仍持有冻结段。
+                let mut head: Vec<_> = trace.projected.take().unwrap().iter().cloned().collect();
+                let Event::Smt(_, attrs, _) = head.iter_mut().rev().find(|e| defines_sym(e)).unwrap() else {
+                    unreachable!()
+                };
+                *attrs = attrs.sail_bitvector();
+                head.append(&mut trace.head);
+                trace.head = head;
+                break;
+            }
+            if let Some(prefix) = &mut trace.head_prefix {
+                if let Some(index) = prefix.events.iter().rposition(defines_sym) {
+                    let Event::Smt(_, attrs, _) = &mut Arc::make_mut(prefix).events[index] else { unreachable!() };
+                    *attrs = attrs.sail_bitvector();
+                    break;
+                }
+            }
             trace = Arc::make_mut(&mut trace.tail).as_mut().expect("已定义符号必须存在于轨迹中");
         }
-        self.sail_bitvectors.insert(sym);
+        self.tag_bitvector(sym);
     }
 
     pub fn is_sail_bitvector(&self, sym: Sym) -> bool {
@@ -2925,7 +3640,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     pub fn cycle_count(&mut self) {
         self.cycles += 1;
-        self.add_event(Event::Cycle)
+        self.add_event(Event::Cycle);
+        self.logical_arms.mark_cycle(self.transaction_events.len());
     }
 
     pub fn get_cycle_count(&self) -> i128 {
@@ -2934,21 +3650,37 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     fn add_event_internal(&mut self, event: &Event<B>) {
         if let Event::Smt(def, attrs, info) = event {
+            #[cfg(test)]
+            REPLAY_SMT_EVENTS.set(REPLAY_SMT_EVENTS.get() + 1);
             self.with_def_attrs(*attrs, |solver| solver.add_internal(def, *info))
         };
     }
 
     /// 保存点内的全部事件共用缓冲出口；只有最外层提交才发布到迹。
     pub fn add_event(&mut self, event: Event<B>) {
+        let cost_scope = crate::executor::stats::region_cost::Scope::enter(
+            crate::executor::stats::region_cost::Category::EventBuffer,
+        );
+        let _ = &cost_scope;
         self.add_event_internal(&event);
         if self.savepoints.is_empty() {
+            if let Some(prefix) = &mut self.finite_prefix {
+                prefix.push(self.trace.checkpoints, self.trace.head.len(), &event);
+            }
             self.trace.head.push(event);
         } else if !matches!(&event, Event::Smt(..))
             || !self.transaction_invalid()
             || matches!(&event, Event::Smt(Def::DefineEnum(..), ..))
         {
+            if let Some(prefix) = &mut self.finite_prefix {
+                prefix.push(finite_domain::BUFFERED, self.transaction_events.len(), &event);
+            }
             self.transaction_events.push(event);
             self.transaction_event_guards.push(None);
+            self.logical_arms.record_event();
+        } else if let Some(prefix) = &mut self.finite_prefix {
+            // 即使失效保存点不记录 SMT 事件，add_event_internal 仍可能修改符号绑定。
+            prefix.invalidate_candidates();
         }
     }
 
@@ -3033,48 +3765,73 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // another trace, so until we need to do that we'll check it's
         // empty:
         assert!(self.trace.checkpoints == 0 && self.trace.head.is_empty());
-        let mut checkpoints: Vec<&[Event<B>]> = Vec::with_capacity(num);
+        let mut checkpoints = Vec::with_capacity(num);
         let mut next = &*trace;
         loop {
             match next {
                 None => break,
                 Some(tr) => {
-                    checkpoints.push(&tr.head);
+                    checkpoints.push(tr);
                     next = &*tr.tail
                 }
             }
         }
         assert!(checkpoints.len() == num);
-        for events in checkpoints.iter().rev() {
-            for event in *events {
-                self.add_event_internal(event)
+        for (segment, trace) in checkpoints.into_iter().rev().enumerate() {
+            for (offset, event) in trace.head_events().enumerate() {
+                self.add_event_internal(event);
+                if let Some(prefix) = &mut self.finite_prefix {
+                    prefix.push(segment, offset, event);
+                }
             }
         }
         self.trace.checkpoints = num;
         self.trace.tail = trace
     }
 
-    pub fn from_checkpoint(ctx: &'ctx Context, Checkpoint { num, next_var, trace }: Checkpoint<B>) -> Self {
+    pub fn from_checkpoint(ctx: &'ctx Context, Checkpoint { num, next_var, trace, cycles }: Checkpoint<B>) -> Self {
         let mut solver = Solver::new(ctx);
         solver.replay(num, trace);
         solver.next_var = next_var;
+        solver.cycles = cycles;
         solver
     }
 
     /// 按样本随机选项重放检查点，并保留原路径的符号编号边界。
     pub fn from_checkpoint_for_samples(
         ctx: &'ctx Context,
-        Checkpoint { num, next_var, trace }: Checkpoint<B>,
+        Checkpoint { num, next_var, trace, cycles }: Checkpoint<B>,
         random_seed: Option<u32>,
     ) -> Self {
         let mut solver = Self::new_for_samples(ctx, random_seed);
         solver.replay(num, trace);
         solver.next_var = next_var;
+        solver.cycles = cycles;
         solver
+    }
+
+    pub fn exploration_on_unknown(&self) -> Option<crate::config::PathFailureAction> {
+        (!self.ctx.validation).then_some(self.ctx.solver_options.on_unknown)
+    }
+
+    pub fn branch_checks_skipped(&self) -> bool {
+        self.ctx.solver_options.skip_branch_checks || self.no_smt()
     }
 
     pub fn check_sat_with(&mut self, exp: &Exp<Sym>, info: SourceLoc) -> SmtResult {
         self.check_sat_with_strategy(exp, info, query::QueryPurpose::General)
+    }
+
+    /// 已处理的范围条件无需立即发出反例查询。
+    pub(crate) fn range_check_handled(&mut self, condition: &Exp<Sym>, info: SourceLoc) -> bool {
+        matches!(condition, Exp::Bool(true))
+            || self.defer_safety_check(
+                condition,
+                crate::config::RegionOptions::current().defer_range_proofs,
+                "range_obligation",
+                info,
+            )
+            || self.no_smt_safety(condition, info)
     }
 
     /// 整数转换及向量边界证明复用完整查询与超时机制；default使用同Config/种子的新solver。
@@ -3085,18 +3842,65 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 布尔恒值及推演可行性证明：复杂目标按成本选择完整快照，其余复用原查询。
     pub(crate) fn check_sat_with_for_bool(&mut self, exp: &Exp<Sym>, info: SourceLoc) -> SmtResult {
-        self.check_sat_with_strategy(exp, info, query::QueryPurpose::BooleanProof)
+        if self.ctx.solver_options.skip_bool_proofs || (self.no_smt() && !self.ctx.solver_options.keep_bool_proofs) {
+            return Unproven(SmtError::DeferredQuery { source_loc: info, purpose: "boolean_proof" });
+        }
+        let previous = self.deferred_region_queries;
+        let active = self.boolean_proof_active;
+        if self.no_smt() {
+            self.deferred_region_queries = false;
+            self.boolean_proof_active = true;
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.check_sat_with_strategy(exp, info, query::QueryPurpose::BooleanProof)
+        }));
+        self.deferred_region_queries = previous;
+        self.boolean_proof_active = active;
+        match result {
+            Ok(value) => value,
+            Err(error) => std::panic::resume_unwind(error),
+        }
     }
 
     fn check_sat_with_strategy(&mut self, exp: &Exp<Sym>, info: SourceLoc, purpose: query::QueryPurpose) -> SmtResult {
+        let label = match purpose {
+            query::QueryPurpose::General => "general",
+            query::QueryPurpose::RangeProof => "range_proof",
+            query::QueryPurpose::BooleanProof => "boolean_proof",
+            query::QueryPurpose::BranchFeasibility => "branch_feasibility",
+        };
+        if self.no_smt() && !matches!(purpose, query::QueryPurpose::BooleanProof) {
+            return Error(self.no_smt_cannot_continue("mandatory_query", info));
+        }
+        if self.deferred_region_queries
+            && (!self.ordinary_region_resume_queries || matches!(purpose, query::QueryPurpose::BooleanProof))
+        {
+            if !matches!(purpose, query::QueryPurpose::BooleanProof) {
+                self.note_deferred_mandatory_query(label, info, true);
+            }
+            return Unproven(SmtError::DeferredQuery { source_loc: info, purpose: label });
+        }
+        let query_scope = crate::executor::stats::region_progress::QueryScope::fallback(label);
+        #[cfg(test)]
+        if let Some(reason) = test_queries::take_unknown_reason(info) {
+            return Error(z3_query_error(info, Duration::ZERO, None, reason.into(), false));
+        }
+
+        let proof_limit = if matches!(&purpose, query::QueryPurpose::BooleanProof) && self.transaction_depth() > 0 {
+            proof_budget::limit()
+        } else {
+            None
+        };
         let started = Instant::now();
         self.performance_info.start();
 
         // 先做无上下文的等价化简，恒假目标不必反复求解整个路径。
         // 恒真目标仍检查当前断言集，不能把不可满足的路径当作 Sat。
+        let translation = WorkTimer::start(WorkKind::TargetTranslate);
         let mut ast = self.translate_exp(exp);
         ast.simplify();
-        if let Some(value) = ast.get_bool_value() {
+        drop(translation);
+        if let Some(value) = ast.get_bool_value().filter(|value| !*value || proof_limit.is_none()) {
             let result = if value {
                 self.check_sat(info)
             } else {
@@ -3127,7 +3931,32 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let pending = self.transaction_assertions();
         let mut assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
         assumptions.push(ast.z3_ast);
-        let query = self.query_solver(&assumptions, purpose.requests_snapshot(self, &ast));
+        if self.witness_fast_sat(&assumptions) {
+            self.knowledge.literal = dedup::literal(exp);
+            self.performance_info.assign_cost(exp);
+            return Sat;
+        }
+        let query = if let Some(limit) = proof_limit {
+            let setup = WorkTimer::start(WorkKind::QuerySetup);
+            let query = self.independent_query(&assumptions, Some(limit));
+            drop(setup);
+            query
+        } else {
+            self.query_solver(&assumptions, purpose.requests_snapshot(self, &ast))
+        };
+        let diagnostic_dump = self.diagnostic_query_dump(exp);
+        let diagnostic_pair = diagnostic_dump.as_ref().is_some_and(dump::wants_same_context_pair);
+        let diagnostic_before = diagnostic_pair.then(|| self.diagnostic_solver_stats(query.z3_solver));
+        let shadow = self.shadow_probe(query.z3_solver, query.assumptions(&assumptions));
+        let budget_profile = if matches!(&purpose, query::QueryPurpose::BooleanProof) && self.transaction_depth() > 0 {
+            proof_budget::Token::begin(self.ctx, query.z3_solver, proof_limit)
+        } else {
+            None
+        };
+        let diagnostic_started = diagnostic_dump.as_ref().map(|_| Instant::now());
+        let slow_query = self.slow_query_begin(query.z3_solver);
+        let resource_budget = query.resource_budget(proof_limit);
+        let check_started = Instant::now();
         let z3_result = match timeout_Z3_solver_check_assumptions(
             self.ctx.z3_ctx,
             query.z3_solver,
@@ -3135,21 +3964,61 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             info,
         ) {
             Ok(result) => result,
-            Err(Z3TimeoutError::Interrupted) => {
+            Err(Z3TimeoutError::Interrupted(limit)) => {
+                if let Some(profile) = budget_profile {
+                    profile.finish(Z3_L_UNDEF);
+                }
+                if let Some(shadow) = shadow {
+                    shadow.finish(Z3_L_UNDEF);
+                }
                 // 超时中断不改断言集：既有缓存模型（若有）仍满足当前断言，保持有效。
                 self.last_check_sat = false;
                 self.asserts_since_check = 0;
                 let dump =
                     timeout_dump_from_checkpoint(self.checkpoint_snapshot(), SmtDumpRequest::CheckSatWith(exp.clone()));
-                return Error(z3_timeout_error(SmtOperation::CheckSatAssuming, info, started.elapsed(), dump));
+                return Error(z3_timeout_error(SmtOperation::CheckSatAssuming, info, started.elapsed(), limit, dump));
             }
         };
+        let check_elapsed = check_started.elapsed();
+        self.slow_query_finish(slow_query, query.z3_solver, Some(exp), info, z3_result);
+        if let Some(profile) = budget_profile {
+            profile.finish(z3_result);
+        }
+        if let Some(shadow) = shadow {
+            shadow.finish(z3_result);
+        }
+        if let Some(mut point) = diagnostic_dump {
+            point["kind"] = serde_json::json!("query_replay_result");
+            point["check_milliseconds"] =
+                serde_json::json!(diagnostic_started.unwrap().elapsed().as_secs_f64() * 1000.0);
+            point["result"] = serde_json::json!(if z3_result == Z3_L_TRUE {
+                "sat"
+            } else if z3_result == Z3_L_FALSE {
+                "unsat"
+            } else {
+                "unknown"
+            });
+            if diagnostic_pair {
+                point["original_statistics_before"] = diagnostic_before.unwrap();
+                point["original_statistics_after"] = self.diagnostic_solver_stats(query.z3_solver);
+                point["original_uses_main_solver"] = serde_json::json!(query.z3_solver == self.z3_solver);
+                point["fresh_same_context"] =
+                    self.diagnostic_fresh_query(query.z3_solver, query.assumptions(&assumptions), 1000);
+            }
+            eprintln!("{point}");
+        }
         let result = if z3_result == Z3_L_TRUE {
             Sat
         } else if z3_result == Z3_L_FALSE {
             Unsat
         } else {
-            Unknown
+            let error = query.failure(info, check_elapsed, resource_budget);
+            // 显式限额只约束可选折叠，耗尽时保留原布尔表达式。
+            if proof_limit.is_some() {
+                Unproven(error)
+            } else {
+                Error(error)
+            }
         };
 
         self.record_check_result(&result, query.z3_solver);
@@ -3157,6 +4026,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.knowledge.literal = dedup::literal(exp);
         }
         self.performance_info.assign_cost(exp);
+        drop(query_scope);
         result
     }
 
@@ -3165,6 +4035,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub fn check_sat(&mut self, info: SourceLoc) -> SmtResult {
+        if self.no_smt() && !self.boolean_proof_active {
+            return Error(self.no_smt_cannot_continue("model_or_general_query", info));
+        }
+        if self.deferred_region_queries && !self.ordinary_region_resume_queries {
+            self.note_deferred_mandatory_query("model_or_general", info, true);
+            return Unproven(SmtError::DeferredQuery { source_loc: info, purpose: "model_or_general" });
+        }
+        let query_scope = crate::executor::stats::region_progress::QueryScope::fallback("arm_close_or_general");
         // 模型缓存由新增断言、臂条件及提交/回滚统一维护，仍有效即有 Sat 见证。
         if self.has_stashed_model() {
             self.last_check_sat = true;
@@ -3174,26 +4052,41 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let started = Instant::now();
         let pending = self.transaction_assertions();
         let assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
+        if self.witness_fast_sat(&assumptions) {
+            return Sat;
+        }
         let query = self.query_solver(&assumptions, false);
+        let shadow = self.shadow_probe(query.z3_solver, query.assumptions(&assumptions));
+        let slow_query = self.slow_query_begin(query.z3_solver);
+        let resource_budget = query.resource_budget(None);
+        let check_started = Instant::now();
         let z3_result =
             match timeout_Z3_solver_check(self.ctx.z3_ctx, query.z3_solver, query.assumptions(&assumptions), info) {
                 Ok(result) => result,
-                Err(Z3TimeoutError::Interrupted) => {
+                Err(Z3TimeoutError::Interrupted(limit)) => {
+                    if let Some(shadow) = shadow {
+                        shadow.finish(Z3_L_UNDEF);
+                    }
                     // 超时中断不改断言集：既有缓存模型（若有）仍满足当前断言，保持有效。
                     self.last_check_sat = false;
                     self.asserts_since_check = 0;
                     let dump = timeout_dump_from_checkpoint(self.checkpoint_snapshot(), SmtDumpRequest::CheckSat);
-                    return Error(z3_timeout_error(SmtOperation::CheckSat, info, started.elapsed(), dump));
+                    return Error(z3_timeout_error(SmtOperation::CheckSat, info, started.elapsed(), limit, dump));
                 }
             };
+        if let Some(shadow) = shadow {
+            shadow.finish(z3_result);
+        }
         let result = if z3_result == Z3_L_TRUE {
             Sat
         } else if z3_result == Z3_L_FALSE {
             Unsat
         } else {
-            Unknown
+            Error(query.failure(info, check_started.elapsed(), resource_budget))
         };
+        self.slow_query_finish(slow_query, query.z3_solver, None, info, z3_result);
         self.record_check_result(&result, query.z3_solver);
+        drop(query_scope);
         result
     }
 
@@ -3212,6 +4105,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     Z3_model_inc_ref(self.ctx.z3_ctx, model);
                     self.clear_stashed_model();
                     self.stashed_model = Some(model);
+                    if witness_shadow::enabled() {
+                        self.shadow_witnesses.remember(model);
+                    }
                 }
             }
         }
@@ -3276,10 +4172,24 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// feature 时无法中断 Z3，退化为普通 `check_sat`（deadline 不生效，
     /// 与 `--smt-timeout` 在该构建下的既有行为一致）。
     pub fn check_sat_deadline(&mut self, info: SourceLoc, deadline: Duration) -> SmtResult {
+        if self.no_smt() && !self.boolean_proof_active {
+            return Error(self.no_smt_cannot_continue("model_query_deadline", info));
+        }
+        if self.deferred_region_queries && !self.ordinary_region_resume_queries {
+            self.note_deferred_mandatory_query("model_or_general", info, true);
+            return Unproven(SmtError::DeferredQuery { source_loc: info, purpose: "model_or_general" });
+        }
         let started = Instant::now();
         let pending = self.transaction_assertions();
         let assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
+        if self.witness_fast_sat(&assumptions) {
+            return Sat;
+        }
         let query = self.query_solver(&assumptions, false);
+        let shadow = self.shadow_probe(query.z3_solver, query.assumptions(&assumptions));
+        let _query_scope = crate::executor::stats::region_progress::QueryScope::fallback("terminal_model");
+        let resource_budget = query.resource_budget(None);
+        let check_started = Instant::now();
         let z3_result = match timeout_Z3_solver_check_deadline(
             self.ctx.z3_ctx,
             query.z3_solver,
@@ -3288,32 +4198,42 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             deadline,
         ) {
             Ok(result) => result,
-            Err(Z3TimeoutError::Interrupted) => {
+            Err(Z3TimeoutError::Interrupted(limit)) => {
+                if let Some(shadow) = shadow {
+                    shadow.finish(Z3_L_UNDEF);
+                }
                 // 超时中断不改断言集：既有缓存模型（若有）仍满足当前断言，保持有效。
                 self.last_check_sat = false;
                 self.asserts_since_check = 0;
                 let dump = timeout_dump_from_checkpoint(self.checkpoint_snapshot(), SmtDumpRequest::CheckSat);
-                return Error(z3_timeout_error(SmtOperation::CheckSat, info, started.elapsed(), dump));
+                return Error(z3_timeout_error(SmtOperation::CheckSat, info, started.elapsed(), limit, dump));
             }
         };
+        if let Some(shadow) = shadow {
+            shadow.finish(z3_result);
+        }
         let result = if z3_result == Z3_L_TRUE {
             Sat
         } else if z3_result == Z3_L_FALSE {
             Unsat
         } else {
-            Unknown
+            Error(query.failure(info, check_started.elapsed(), resource_budget))
         };
         self.record_check_result(&result, query.z3_solver);
         result
     }
 
-    pub fn dump_solver(&mut self, filename: &str) {
-        let mut file = std::fs::File::create(filename).expect("Failed to open solver dump file");
+    /// 输出当前求解器的声明与断言，供外部工具重放。
+    pub fn write_smtlib(&self, mut output: impl Write) -> std::io::Result<()> {
         unsafe {
-            let s = Z3_solver_to_string(self.ctx.z3_ctx, self.z3_solver);
-            let cs = CStr::from_ptr(s);
-            file.write_all(cs.to_bytes()).expect("Failed to write solver dump");
+            let text = Z3_solver_to_string(self.ctx.z3_ctx, self.z3_solver);
+            output.write_all(CStr::from_ptr(text).to_bytes())
         }
+    }
+
+    pub fn dump_solver(&mut self, filename: &str) {
+        let file = std::fs::File::create(filename).expect("Failed to open solver dump file");
+        self.write_smtlib(file).expect("Failed to write solver dump");
     }
 
     pub fn dump_solver_with(&mut self, filename: &str, exp: &Exp<Sym>) {
@@ -3352,7 +4272,7 @@ pub fn restore_path_smt_stats(stats: crate::timeout::SmtCallStats) {
     z3_timeout::restore_path_smt_stats(stats)
 }
 
-/// 已配置的单次 SMT operation deadline（`--smt-timeout`）。
+/// 单次 SMT 调用的实际限时。线程中断构建缺省 60 秒，直接调用构建无单次限时。
 pub fn configured_smt_operation_timeout() -> Option<std::time::Duration> {
     z3_timeout::configured_operation_timeout()
 }
@@ -3367,7 +4287,7 @@ pub(crate) fn take_smtperf_report() -> Option<String> {
 }
 
 pub fn checkpoint<B: BV>(solver: &mut Solver<B>) -> Checkpoint<B> {
-    assert_eq!(solver.transaction_depth(), 0, "保存点内不能发布检查点");
+    assert!(solver.savepoints.is_empty(), "普通任务检查点需要关闭全部保存点");
     solver.last_committed_transaction = None;
     solver.committed_transaction_events.clear();
     solver.trace.checkpoint(solver.next_var)
@@ -3620,7 +4540,7 @@ mod tests {
                 Z3_inc_ref(ctx, application);
                 let value = Ast { z3_ast: application, ctx: &context };
                 Z3_dec_ref(ctx, declaration_ast);
-                let expected = z3_unary_op!(Z3_mk_fpa_is_nan, value);
+                let expected = value.mk_fpa_is_nan_raw();
                 assert!(
                     Z3_is_eq_ast(ctx, value.mk_fpa_is_nan().z3_ast, expected.z3_ast),
                     "同名同签名的未解释函数必须保持原有NaN判定"
@@ -3930,6 +4850,7 @@ mod tests {
         Arc::new(SmtTimeout {
             source_loc: SourceLoc::new(0, 1, 0, 1, 1),
             operation: SmtOperation::CheckSat,
+            query_purpose: "unclassified",
             limit: Duration::from_secs(10),
             operation_wall: Duration::from_secs(11),
             dump: Arc::new(TimeoutSmtDump::new(Arc::new(FixedDump))),
@@ -3949,14 +4870,16 @@ mod tests {
     #[test]
     fn smt_timeout_result_preserves_error_artifact_identity() {
         let timeout = timeout_artifact();
-        let same = SmtResult::Error(SmtError::Timeout(timeout.clone()));
-        let same_again = SmtResult::Error(SmtError::Timeout(timeout.clone()));
-        let different = SmtResult::Error(SmtError::Timeout(timeout_artifact()));
+        let same = SmtResult::Error(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout.clone())));
+        let same_again = SmtResult::Error(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout.clone())));
+        let different = SmtResult::Error(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout_artifact())));
 
         assert_eq!(same, same_again);
         assert_ne!(same, different);
         match same.is_sat() {
-            Err(ExecError::Smt(SmtError::Timeout(error))) => assert!(Arc::ptr_eq(&error, &timeout)),
+            Err(ExecError::Smt(SmtError::Z3Timeout(Z3Timeout::Interrupted(error)))) => {
+                assert!(Arc::ptr_eq(&error, &timeout))
+            }
             result => panic!("unexpected timeout conversion: {:?}", result),
         }
     }
@@ -4663,15 +5586,26 @@ impl<B> Checkpoint<B> {
         (self.num, self.next_var, &self.trace)
     }
     pub(crate) fn from_path_cache_parts(num: usize, next_var: u32, trace: Arc<Option<Trace<B>>>) -> Self {
-        Self { num, next_var, trace }
+        Self { num, next_var, trace, cycles: 0 }
     }
 }
 impl<B> Trace<B> {
-    pub(crate) fn path_cache_parts(&self) -> (usize, &[Event<B>], &Arc<Option<Trace<B>>>) {
-        (self.checkpoints, &self.head, &self.tail)
+    pub(crate) fn path_cache_parts(&self) -> (usize, impl Iterator<Item = &Event<B>>, &Arc<Option<Trace<B>>>) {
+        (self.checkpoints, self.head_events(), &self.tail)
     }
-    pub(crate) fn from_path_cache_parts(checkpoints: usize, head: Vec<Event<B>>, tail: Arc<Option<Trace<B>>>) -> Self {
-        Self { checkpoints, head, tail }
+    pub(crate) fn path_cache_head(&self) -> (usize, impl Iterator<Item = &Event<B>>, Option<&Arc<TraceHead<B>>>) {
+        (self.local_len(), self.local_events(), self.head_prefix.as_ref())
+    }
+    pub(crate) fn path_cache_prefix(events: Vec<Event<B>>) -> Arc<TraceHead<B>> {
+        Arc::new(TraceHead { events, event_guards: Vec::new(), memory_events_before_arm: 0 })
+    }
+    pub(crate) fn from_path_cache_parts(
+        checkpoints: usize,
+        head: Vec<Event<B>>,
+        head_prefix: Option<Arc<TraceHead<B>>>,
+        tail: Arc<Option<Trace<B>>>,
+    ) -> Self {
+        Self { checkpoints, head, event_guards: Vec::new(), head_prefix, projected: None, tail }
     }
 }
 
@@ -4700,6 +5634,22 @@ fn estimated_tail_bytes<B: BV>(tail: &Arc<Option<Trace<B>>>, seen: &mut HashSet<
         };
         bytes += trace.head.capacity() * std::mem::size_of::<Event<B>>()
             + trace.head.iter().map(crate::executor::stats::memory_stats::event_heap_bytes).sum::<usize>();
+        if let Some(projected) = &trace.projected {
+            bytes += error_snapshot::Segment::estimated_bytes(projected, seen);
+        }
+        if let Some(prefix) = &trace.head_prefix {
+            if seen.insert(Arc::as_ptr(prefix) as usize) {
+                bytes += std::mem::size_of::<TraceHead<B>>()
+                    + prefix.events.capacity() * std::mem::size_of::<Event<B>>()
+                    + prefix.events.iter().map(crate::executor::stats::memory_stats::event_heap_bytes).sum::<usize>()
+                    + prefix.event_guards.capacity() * std::mem::size_of::<(usize, Exp<Sym>)>()
+                    + prefix
+                        .event_guards
+                        .iter()
+                        .map(|(_, guard)| crate::executor::stats::memory_stats::exp_heap_bytes(guard))
+                        .sum::<usize>();
+            }
+        }
         tail = &trace.tail;
     }
     bytes
@@ -4712,3 +5662,6 @@ impl<B: BV> Solver<'_, B> {
             + estimated_tail_bytes(&self.trace.tail, seen)
     }
 }
+
+// 有界短探针的只读逐查询诊断。
+pub(crate) use z3_timeout::{probe_query_event, probe_query_timings_enabled, thread_smt_check_count, ArmErrorSmtCall};

@@ -2,8 +2,17 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[path = "ptwalk_bound_tests.rs"]
+mod ptwalk_bound_tests;
+
 #[path = "region_loop_merge_tests.rs"]
 mod loop_merge_tests;
+
+#[path = "region_loop_exit_tests.rs"]
+mod loop_exit_tests;
+
+#[path = "region_loop_segment_tests.rs"]
+mod loop_segment_tests;
 
 #[path = "region_loop_round_review_tests.rs"]
 mod loop_round_review_tests;
@@ -11,12 +20,57 @@ mod loop_round_review_tests;
 #[path = "region_global_state_tests.rs"]
 mod global_state_tests;
 
+#[path = "region_callee_write_tests.rs"]
+mod callee_write_tests;
+
+#[path = "region_poison_slots_tests.rs"]
+mod poison_slots_tests;
+
+#[path = "region_filtered_match_tests.rs"]
+mod filtered_match_tests;
+
+#[path = "region_filtered_exception_tests.rs"]
+mod filtered_exception_tests;
+
+#[path = "region_exception_catch_tests.rs"]
+mod exception_catch_tests;
+
+#[path = "region_admission_tests.rs"]
+mod admission_tests;
+
+// 调试构建的真实执行循环需要大于 libtest 默认线程栈。只扩大已复现的深夹具，
+// 不改变整个测试进程或产品的栈设置。
+fn run_deep_region_test(test: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(test).unwrap().join().unwrap();
+}
+
 type Formula = smtlib::Exp<Sym>;
 
-struct Path {
-    records: Vec<RegionMergeRecord<B64>>,
-    value: Val<B64>,
-    events: Vec<Event<B64>>,
+// 任意测试的 SMT 查询都可能写入进程级诊断。在只运行本用例的进程内启用诊断。
+pub(super) fn run_in_diagnostics_process(test_path: &str) -> bool {
+    let (_, test_name) = test_path.split_once("::").unwrap();
+    let args = ["--exact", test_name, "--nocapture", "--test-threads=1"];
+    if std::env::args_os().skip(1).eq(args.map(std::ffi::OsStr::new)) {
+        return true;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap()).args(args).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout.lines().any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")),
+        "诊断子进程必须执行并通过一项测试（{}）\n{stdout}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+pub(super) struct Path {
+    pub(super) records: MergeHistory<B64>,
+    pub(super) value: Val<B64>,
+    exception: Option<Val<B64>>,
+    pub(super) events: Vec<Event<B64>>,
     variables: Bindings<'static, B64>,
     registers: RegisterBindings<'static, B64>,
     lets: Bindings<'static, B64>,
@@ -37,7 +91,7 @@ fn paths_with_memory(
     paths_with_state(instrs, shared, inputs, ExecutionLimits::default().with_path_merging(merge), memory, |_| ())
 }
 
-fn paths_with_state(
+pub(super) fn paths_with_state(
     instrs: Vec<Instr<Name, B64>>,
     shared: &SharedState<'static, B64>,
     inputs: usize,
@@ -45,6 +99,54 @@ fn paths_with_state(
     memory: crate::memory::Memory<B64>,
     configure: impl FnOnce(&mut LocalFrame<'static, B64>),
 ) -> Vec<Path> {
+    paths_with_state_in_order(instrs, shared, inputs, limits, memory, configure, false)
+}
+
+pub(super) fn paths_with_state_in_order(
+    instrs: Vec<Instr<Name, B64>>,
+    shared: &SharedState<'static, B64>,
+    inputs: usize,
+    limits: ExecutionLimits,
+    memory: crate::memory::Memory<B64>,
+    configure: impl FnOnce(&mut LocalFrame<'static, B64>),
+    reverse: bool,
+) -> Vec<Path> {
+    paths_with_solver_state_in_order(
+        instrs,
+        shared,
+        inputs,
+        limits,
+        memory,
+        |frame, _| configure(frame),
+        false,
+        reverse,
+    )
+    .0
+}
+
+fn paths_with_solver_state(
+    instrs: Vec<Instr<Name, B64>>,
+    shared: &SharedState<'static, B64>,
+    inputs: usize,
+    limits: ExecutionLimits,
+    memory: crate::memory::Memory<B64>,
+    configure: impl FnOnce(&mut LocalFrame<'static, B64>, &mut Solver<B64>),
+    collect_type_errors: bool,
+) -> (Vec<Path>, usize, serde_json::Value) {
+    paths_with_solver_state_in_order(instrs, shared, inputs, limits, memory, configure, collect_type_errors, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paths_with_solver_state_in_order(
+    instrs: Vec<Instr<Name, B64>>,
+    shared: &SharedState<'static, B64>,
+    inputs: usize,
+    limits: ExecutionLimits,
+    memory: crate::memory::Memory<B64>,
+    configure: impl FnOnce(&mut LocalFrame<'static, B64>, &mut Solver<B64>),
+    collect_type_errors: bool,
+    reverse: bool,
+) -> (Vec<Path>, usize, serde_json::Value) {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
     let mut solver = Solver::new(&context);
@@ -58,34 +160,41 @@ fn paths_with_state(
         let symbol = solver.declare_const(smtlib::Ty::Bool, info());
         frame.vars_mut().insert(test_name(900 + index as u32), UVal::Init(Val::Symbolic(symbol)));
     }
-    configure(&mut frame);
-    let state = TaskState::new().with_execution_limits(limits);
-    let output = Mutex::new(Vec::new());
+    configure(&mut frame, &mut solver);
+    let mut state = TaskState::new().with_execution_limits(limits).with_region_observations(reverse, false);
+    state.speculation_stats = speculation::SpeculationStats::new(true);
+    let output = Mutex::new((Vec::new(), 0));
     start_single(
         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
         shared,
         &output,
-        &|_, _, result, _, mut solver, output| match result {
-            Ok((Run::Finished(value), frame)) => match solver.check_sat(info()) {
-                SmtResult::Sat => output.lock().unwrap().push(Path {
-                    records: frame.region_merge_records().to_vec(),
+        &move |_, _, result, _, mut solver, output| match result {
+            Ok((Run::Finished(value), frame)) => match solver.check_candidate_sat(info()) {
+                Some(SmtResult::Sat) | None => output.lock().unwrap().0.push(Path {
+                    records: frame.region_merge_records().clone(),
                     value,
+                    exception: frame.get_exception().map(|(value, _)| value.clone()),
                     events: solver.trace().to_vec().into_iter().rev().cloned().collect(),
                     variables: frame.vars().clone(),
                     registers: frame.regs().clone(),
                     lets: frame.lets().clone(),
                     checkpoint: checkpoint(&mut solver),
                 }),
-                SmtResult::Unsat => (),
+                Some(SmtResult::Unsat) => (),
                 result => panic!("完成路径的可满足性查询失败：{result:?}"),
             },
             Ok((Run::Dead, _)) | Err((ExecError::AssertionFailure(..), _)) => (),
-            Err((ExecError::Type(..), _)) if solver.check_sat(info()).is_unsat().unwrap() => (),
+            Err((ExecError::Type(..), _)) if matches!(solver.check_candidate_sat(info()), Some(SmtResult::Unsat)) => (),
+            Err((ExecError::Type(..), _)) if collect_type_errors => {
+                output.lock().unwrap().1 += 1;
+            }
+
             Err((error, _)) => panic!("差分执行失败：{error:?}"),
             _ => panic!("差分执行未正常返回"),
         },
     );
-    output.into_inner().unwrap()
+    let (paths, type_errors) = output.into_inner().unwrap();
+    (paths, type_errors, state.speculation_stats().reject_json()["reason_counts"].clone())
 }
 
 fn import(path: &Path, inputs: &[Sym], solver: &mut Solver<B64>) -> (Formula, Formula) {
@@ -122,7 +231,8 @@ fn import_values(path: &Path, inputs: &[Sym], solver: &mut Solver<B64>, values: 
             }
             Event::Smt(Def::Assert(exp), _, _) => {
                 if let Some((symbol, value)) = auxiliary(exp, inputs.len()) {
-                    definitions.insert(symbol, value);
+                    // 候选守卫可约束已经定义的中间值；它不能改写该值的定义。
+                    definitions.entry(symbol).or_insert(value);
                 }
             }
             _ => (),
@@ -174,19 +284,110 @@ fn differential(
     inputs: usize,
     complete: bool,
 ) -> (usize, usize) {
-    let forked = paths(instrs.clone(), shared, inputs, false);
-    let merged = paths(instrs, shared, inputs, true);
-    if merged.len() == 1 {
-        assert!(!merged[0].records.is_empty(), "单路径用例必须实际完成区域合并，不能仅普通剪枝");
-    }
-    equivalent_paths(&forked, &merged, inputs, complete)
+    differential_organizers(instrs, shared, inputs, complete, ExecutionLimits::default())
+}
+
+fn differential_organizers(
+    instrs: Vec<Instr<Name, B64>>,
+    shared: &SharedState<'static, B64>,
+    inputs: usize,
+    complete: bool,
+    limits: ExecutionLimits,
+) -> (usize, usize) {
+    let memory = crate::memory::Memory::new();
+    let forked = paths_with_state(
+        instrs.clone(),
+        shared,
+        inputs,
+        limits.clone().with_path_merging(false),
+        memory.clone(),
+        |_| (),
+    );
+    let [recursive, _] = check_organizers(
+        instrs,
+        shared,
+        inputs,
+        limits,
+        |_| (),
+        |merged| {
+            equivalent_paths(&forked, merged, inputs, complete);
+            if merged.len() == 1 {
+                assert!(!merged[0].records.is_empty(), "单路径用例必须实际完成区域合并");
+            }
+        },
+    );
+    (forked.len(), recursive.len())
+}
+
+fn check_organizers(
+    instrs: Vec<Instr<Name, B64>>,
+    shared: &SharedState<'static, B64>,
+    inputs: usize,
+    limits: ExecutionLimits,
+    configure: impl Fn(&mut LocalFrame<'static, B64>),
+    check: impl Fn(&[Path]),
+) -> [Vec<Path>; 2] {
+    use crate::config::MergeStrategy::{Flat, Recursive};
+    let [(stack, stack_rejections), (queue, queue_rejections)] = [Recursive, Flat].map(|strategy| {
+        let mut limits = limits.clone().with_path_merging(true);
+        limits.merge_strategy = strategy;
+        let (paths, _, rejections) = paths_with_solver_state(
+            instrs.clone(),
+            shared,
+            inputs,
+            limits,
+            crate::memory::Memory::new(),
+            |frame, _| configure(frame),
+            false,
+        );
+        check(&paths);
+        (paths, rejections)
+    });
+    let counts = |paths: &[Path]| {
+        let mut records: Vec<_> = paths.iter().map(|path| path.records.len()).collect();
+        records.sort_unstable();
+        records
+    };
+    assert_eq!(counts(&stack), counts(&queue), "两个组织者的完成路径数和每条路径的记录数必须一致");
+    assert_eq!(stack_rejections, queue_rejections, "两个组织者的拒绝类别与次数必须一致");
+    [stack, queue]
+}
+
+#[test]
+fn unordered_register_reads_observe_same_arm_writes() {
+    let mut shared = empty_shared_state();
+    let reg = shared.symtab.intern("zunordered_local_value");
+    shared.registers.insert(reg, Ty::Bool);
+    // 两条臂先读入口值，再各写两次。最后一次写入必须是后续读取的值。
+    let local = test_name(1389);
+    let program = vec![
+        Instr::Decl(local, Ty::Bool, info()),
+        Instr::Copy(Loc::Id(local), Exp::Id(reg), info()),
+        Instr::Jump(input(0), 7, info()),
+        Instr::Copy(Loc::Id(reg), Exp::Bool(true), info()),
+        Instr::Copy(Loc::Id(reg), Exp::Bool(false), info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), info()),
+        Instr::Goto(10),
+        Instr::Copy(Loc::Id(reg), Exp::Bool(false), info()),
+        Instr::Copy(Loc::Id(reg), Exp::Bool(true), info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), info()),
+        Instr::End,
+    ];
+    let mut limits = ExecutionLimits::default();
+    assert!(!limits.ordered_events);
+    assert_eq!(differential_organizers(program.clone(), &shared, 1, true, limits.clone()), (2, 1));
+    limits.ordered_events = true;
+    assert_eq!(differential_organizers(program, &shared, 1, true, limits), (2, 2));
 }
 
 /// 也供预期拒绝合并的用例复用等价判据，拒绝行为由用例另外检查。
-fn equivalent_paths(forked: &[Path], merged: &[Path], inputs: usize, complete: bool) -> (usize, usize) {
+pub(super) fn equivalent_paths(forked: &[Path], merged: &[Path], inputs: usize, complete: bool) -> (usize, usize) {
     use smtlib::Exp::*;
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-    let context = Context::new(Config::new());
+    let mut config = Config::new();
+    // 差分判据离线验证守卫，执行候选时可以关闭求解。
+    config.solver_options.no_smt = false;
+    let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let input_symbols: Vec<_> = (0..inputs).map(|_| solver.declare_const(smtlib::Ty::Bool, info())).collect();
     let relation = |paths: &[Path], solver: &mut Solver<B64>| {
@@ -221,12 +422,271 @@ fn equivalent_paths(forked: &[Path], merged: &[Path], inputs: usize, complete: b
     (forked.len(), merged.len())
 }
 
-fn input(index: u32) -> Exp<Name> {
+pub(super) fn input(index: u32) -> Exp<Name> {
     Exp::Id(test_name(900 + index))
 }
 
+#[test]
+fn region_merge_grouped_arrivals_keep_guards_and_register_traces() {
+    let mut shared = empty_shared_state();
+    let slot = shared.symtab.intern("zgrouped_string");
+    let register_a = shared.symtab.intern("zgrouped_reg_a");
+    let register_b = shared.symtab.intern("zgrouped_reg_b");
+    shared.registers.insert(register_a, Ty::Bool);
+    shared.registers.insert(register_b, Ty::Bool);
+    let store = |value: Exp<Name>| Instr::Copy(Loc::Id(slot), value, info());
+    let write = |reg, value| Instr::Copy(Loc::Id(reg), Exp::Bool(value), info());
+    let strings = |names: [&str; 4]| names.map(|name| Exp::String(name.into()));
+    for (values, ty, expected) in [
+        (strings(["a", "b", "a", "b"]), Ty::String, 2),
+        (strings(["a", "a", "a", "a"]), Ty::String, 1),
+        (strings(["a", "b", "c", "d"]), Ty::String, 4),
+        // 具体机器整数不在字符串分桶键中，需实际试合并并回滚不兼容组。
+        ([Exp::I64(1), Exp::I64(2), Exp::I64(1), Exp::I64(2)], Ty::I64, 2),
+    ] {
+        let compare = if ty == Ty::String {
+            Instr::PrimopBinary(
+                Loc::Id(RETURN),
+                primop::binary_primops()["eq_string"],
+                Exp::Id(slot),
+                Exp::String("a".into()),
+                info(),
+            )
+        } else {
+            Instr::Copy(Loc::Id(RETURN), Exp::Call(Op::Eq, vec![Exp::Id(slot), Exp::I64(1)]), info())
+        };
+        let [a, b, c, d] = values;
+        let program = vec![
+            Instr::Decl(slot, ty, info()),
+            Instr::Jump(input(0), 9, info()),
+            Instr::Jump(input(1), 6, info()),
+            store(a),
+            write(register_a, false),
+            Instr::Goto(8),
+            store(b),
+            write(register_b, false),
+            Instr::Goto(16),
+            Instr::Jump(input(1), 13, info()),
+            store(c),
+            write(register_a, true),
+            Instr::Goto(15),
+            store(d),
+            write(register_b, true),
+            Instr::Goto(16),
+            compare,
+            Instr::End,
+        ];
+        let run = |limits| {
+            paths_with_state(program.clone(), &shared, 2, limits, crate::memory::Memory::new(), |frame| {
+                for register in [register_a, register_b] {
+                    frame.regs_mut().insert(register, false, UVal::Init(Val::Bool(false)));
+                }
+            })
+        };
+        let ordinary = run(ExecutionLimits::default().with_path_merging(false));
+        for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
+            let mut limits = ExecutionLimits::default().with_path_merging(true);
+            // 显式关闭具体值合并，验证活跃字符串参与分组时的守卫和写入归属。
+            limits.merge_concrete_values = false;
+            limits.merge_strategy = strategy;
+            let grouped = run(limits);
+            assert_eq!(equivalent_paths(&ordinary, &grouped, 2, true), (4, expected), "{strategy:?}");
+            equivalent_register_paths(&ordinary, &grouped, 2);
+            if expected == 2 {
+                let mut footprints: Vec<_> = grouped
+                    .iter()
+                    .map(|path| {
+                        let writes: Vec<_> = path
+                            .events
+                            .iter()
+                            .filter_map(|event| match event {
+                                Event::WriteReg(reg, _, _) => Some(*reg),
+                                _ => None,
+                            })
+                            .collect();
+                        assert!(!path.records.is_empty());
+                        assert_eq!(writes.len(), 1, "每组只发布自身的寄存器写入");
+                        writes[0]
+                    })
+                    .collect();
+                footprints.sort_unstable();
+                assert_eq!(footprints, [register_a, register_b]);
+            }
+        }
+    }
+}
+
+#[test]
+fn region_merge_each_string_group_keeps_its_register_read() {
+    let no_smt =
+        run_in_diagnostics_process(concat!(module_path!(), "::region_merge_each_string_group_keeps_its_register_read"));
+    if no_smt {
+        crate::smt::configure_solver_options(crate::smt::SolverOptions { no_smt: true, ..Default::default() });
+    }
+    check_group_register_reads(false, false);
+    check_group_register_reads(false, true);
+    check_group_register_reads(true, false);
+}
+
+fn check_group_register_reads(repeated: bool, omit_one: bool) {
+    let mut shared = empty_shared_state();
+    let slot = shared.symtab.intern("zgroup_read_string");
+    let register = shared.symtab.intern("zgroup_read_reg");
+    let bit = shared.symtab.intern("zgroup_read_bit");
+    shared.registers.insert(register, Ty::Bool);
+    let read =
+        || Instr::PrimopUnary(Loc::Id(bit), primop::unary_primops()["isla_bool_to_bit"], Exp::Id(register), info());
+    let second_read = |next| if repeated { read() } else { Instr::Goto(next) };
+    let store = |value: &str| Instr::Copy(Loc::Id(slot), Exp::String(value.into()), info());
+    let program = vec![
+        Instr::Decl(slot, Ty::String, info()),
+        Instr::Decl(bit, Ty::Bits(1), info()),
+        Instr::Jump(input(0), 12, info()),
+        Instr::Jump(input(1), 8, info()),
+        read(),
+        store("a"),
+        second_read(7),
+        Instr::Goto(11),
+        if omit_one { Instr::Goto(9) } else { read() },
+        store("b"),
+        second_read(11),
+        Instr::Goto(21),
+        Instr::Jump(input(1), 17, info()),
+        read(),
+        store("c"),
+        second_read(16),
+        Instr::Goto(20),
+        read(),
+        store("d"),
+        second_read(20),
+        Instr::Goto(21),
+        Instr::PrimopBinary(
+            Loc::Id(RETURN),
+            primop::binary_primops()["eq_string"],
+            Exp::Id(slot),
+            Exp::String("b".into()),
+            info(),
+        ),
+        Instr::End,
+    ];
+    let run = |limits| paths_with_state(program.clone(), &shared, 2, limits, crate::memory::Memory::new(), |_| ());
+    let read_counts = |paths: &[Path]| {
+        let mut counts = paths
+            .iter()
+            .map(|path| {
+                let reads: Vec<_> = path
+                    .events
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, event)| match event {
+                        Event::ReadReg(reg, accessor, Val::Symbolic(value))
+                            if *reg == register && accessor.is_empty() =>
+                        {
+                            Some((index, *value))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if let Some((read, value)) = reads.first() {
+                    let (use_index, _) = path.events.iter().enumerate().find(|(_, event)| {
+                        matches!(event, Event::Smt(Def::DefineConst(_, exp), ..) if exp.variables().contains(value))
+                    }).expect("夹具必须通过 SMT 定义使用读取的寄存器值");
+                    assert!(*read < use_index, "首个读取必须位于依赖其值的定义之前");
+                }
+                if let Some(root) = path.records.last() {
+                    assert_eq!(
+                        reads.len(),
+                        root.single_arm_reads.iter().filter(|read| read.register == register).count()
+                    );
+                }
+                let Val::Bool(is_b) = path.value else { panic!("字符串比较必须返回具体布尔值") };
+                (is_b, reads.len())
+            })
+            .collect::<Vec<_>>();
+        counts.sort_unstable();
+        counts
+    };
+    let ordinary = run(ExecutionLimits::default().with_path_merging(false));
+    let expected = read_counts(&ordinary);
+    let count = if repeated { 2 } else { 1 };
+    assert_eq!(expected, [(false, count), (false, count), (false, count), (true, if omit_one { 0 } else { count })]);
+    let mut observed = Vec::new();
+    for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
+        let mut limits = ExecutionLimits::default().with_path_merging(true);
+        limits.merge_strategy = strategy;
+        limits.ordered_events = repeated;
+        // 本夹具要把四个不同字符串保持成四组，逐组检查读事件；缺省的具体值合并会把它们并成一条。
+        limits.merge_concrete_values = false;
+        let grouped = run(limits);
+        assert_eq!(equivalent_paths(&ordinary, &grouped, 2, true), (4, 4), "{strategy:?}");
+        assert!(grouped.iter().all(|path| !path.records.is_empty()), "{strategy:?}");
+        observed.push((strategy, read_counts(&grouped)));
+    }
+    assert!(observed.iter().all(|(_, counts)| *counts == expected), "分叉 {expected:?}，分组 {observed:?}");
+}
+
+#[test]
+fn incompatible_register_orders_keep_each_paths_original_events() {
+    for write in [false, true] {
+        let mut shared = empty_shared_state();
+        let a = shared.symtab.intern("zordered_a");
+        let b = shared.symtab.intern("zordered_b");
+        let access = |reg| {
+            if write {
+                Instr::Copy(Loc::Id(reg), Exp::Bool(true), info())
+            } else {
+                Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), info())
+            }
+        };
+        let program = vec![
+            Instr::Jump(input(0), 5, info()),
+            access(a),
+            access(b),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+            Instr::Goto(8),
+            access(b),
+            access(a),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+            Instr::End,
+        ];
+        let run = |enabled| {
+            let mut limits = ExecutionLimits::default().with_path_merging(enabled);
+            limits.ordered_events = true;
+            paths_with_state(program.clone(), &shared, 1, limits, crate::memory::Memory::new(), |frame| {
+                for reg in [a, b] {
+                    frame.regs_mut().insert(reg, false, UVal::Init(Val::Bool(false)));
+                }
+            })
+        };
+        let plain = run(false);
+        let groups = run(true);
+        assert_eq!(equivalent_paths(&plain, &groups, 1, true), (2, 2));
+        equivalent_register_paths(&plain, &groups, 1);
+        for path in &groups {
+            assert!(path.records.iter().any(|r| r.branch_pc == 0 && r.outcome == RegionRecordOutcome::Projected));
+        }
+        for path in plain.iter().chain(&groups) {
+            let expected = match path.value {
+                Val::Bool(false) => [a, b],
+                Val::Bool(true) => [b, a],
+                _ => panic!("每个组必须保留独立返回值"),
+            };
+            let events: Vec<_> = path
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::ReadReg(reg, _, _) if !write => Some(*reg),
+                    Event::WriteReg(reg, _, _) if write => Some(*reg),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(events, expected);
+        }
+    }
+}
+
 /// 每条分叉路径都与覆盖它的合并路径比较完整最终寄存器映射，结构字段递归展开。
-fn equivalent_register_paths(forked: &[Path], merged: &[Path], inputs: usize) {
+pub(super) fn equivalent_register_paths(forked: &[Path], merged: &[Path], inputs: usize) {
     use smtlib::Exp::*;
     fn fields(value: &Val<B64>, result: &mut Vec<Formula>) {
         match value {
@@ -372,7 +832,7 @@ fn region_merge_undeclared_call_rejected_only_when_reached() {
     let summaries = region_summary::function_effect_summaries(&shared, false);
     assert_eq!(summaries[&function].effect, primop::Effect::Unknown);
     for instr in [call, Instr::Call(Loc::Id(RETURN), false, function, vec![Exp::Bool(true)], info())] {
-        assert!(region_summary::instruction_effect(TOP_LEVEL_LET, 0, &instr, &shared, &summaries).is_none());
+        assert!(region_summary::instruction_effect(TOP_LEVEL_LET, 0, &instr, &shared, &summaries, false).is_none());
         let mut frame = make_frame(vec![
             Instr::Jump(input(0), 3, info()),
             Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
@@ -706,7 +1166,7 @@ pub(super) fn check_region_effect_rejection_and_negative_cache() {
     let report = shared.execution_stats.merge_json();
     assert_eq!(report["negative_cache_hits"], 1);
     let detail = shared.execution_stats.arm_unsupported_json(&shared.symtab);
-    assert_eq!(detail["top"][0]["reason"], "state_effect");
+    assert_eq!(detail["top"][0]["reason"], "SpeculativeRejectReason::StateEffect");
     assert_eq!(detail["top"][0]["target_pc"], 3);
     assert_eq!(detail["top"][0]["location"], "region.sail 17:1 - 17:8");
 }
@@ -779,7 +1239,7 @@ pub(super) fn check_region_read_after_write_location() {
         .unwrap()
         .is_none());
     let report = shared.execution_stats.arm_unsupported_json(&shared.symtab);
-    assert_eq!(report["top"][0]["reason"], "register_read_after_write");
+    assert_eq!(report["top"][0]["reason"], "SpeculativeRejectReason::RegisterReadAfterWrite");
     assert_eq!(report["top"][0]["source_loc"], serde_json::json!(source));
 }
 
@@ -839,7 +1299,8 @@ fn region_merge_inner_commit_then_outer_rollback_with_assertion() {
         }
         // 寄存器由入口初始化；外层的写后读只能在内层已提交之后触发拒绝。
         // 此处先用真实执行直接检查拒绝不会泄漏到调度边界。
-        let limits = ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(true);
+        let mut limits = ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(true);
+        limits.ordered_events = true;
         let forked = paths(program.clone(), &shared, 3, false);
         let merged =
             paths_with_state(program.clone(), &shared, 3, limits.clone(), crate::memory::Memory::new(), |_| ());
@@ -899,7 +1360,10 @@ fn region_merge_inner_commit_then_outer_rollback_with_assertion() {
         );
         assert_eq!(*output.lock().unwrap(), 2);
         assert!(
-            shared.execution_stats.merge_json()["failure_reasons"]["register_read_after_write"].as_u64().unwrap() > 0
+            shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::RegisterReadAfterWrite"]
+                .as_u64()
+                .unwrap()
+                > 0
         );
     }
 }
@@ -907,15 +1371,20 @@ fn region_merge_inner_commit_then_outer_rollback_with_assertion() {
 fn policy_limits(shared: &SharedState<B64>, rules: Vec<(Name, crate::config::MergeMode)>) -> ExecutionLimits {
     use crate::config::{ExecutionLimitsConfig, MergePolicyConfig, MergePolicySelectorConfig};
     let config = ExecutionLimitsConfig {
-        merge_policy: Some(
-            rules
-                .into_iter()
-                .map(|(name, mode)| MergePolicyConfig {
-                    mode,
-                    selector: MergePolicySelectorConfig::Function(shared.symtab.to_str(name).to_owned()),
-                })
-                .collect(),
-        ),
+        path_merge: crate::config::PathMergeConfig {
+            regions: Some(
+                rules
+                    .into_iter()
+                    .map(|(name, mode)| {
+                        crate::config::PathMergeRegionConfig::MergePolicy(MergePolicyConfig {
+                            mode,
+                            selector: MergePolicySelectorConfig::Function(shared.symtab.to_str(name).to_owned()),
+                        })
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        },
         ..ExecutionLimitsConfig::default()
     };
     ExecutionLimits::default().with_config(&config, &shared.symtab)
@@ -1032,12 +1501,12 @@ fn region_merge_force_process_failure_and_off_conflict() {
             .map(|line| serde_json::from_str(line).unwrap())
             .expect("强退前必须报告规则统计");
         if case == "off" {
-            assert_eq!(stats["rules"]["0"]["failure_reasons"]["policy_off"], 1);
+            assert_eq!(stats["rules"]["0"]["failure_reasons"]["SpeculativeRejectReason::PolicyOff"], 1);
         }
         assert_eq!(diagnostic["kind"], "force_region_merge_failure");
         assert!(diagnostic["rule"].is_u64());
         if case == "off" {
-            assert_eq!(diagnostic["reason"], "policy_off");
+            assert_eq!(diagnostic["reason"], "SpeculativeRejectReason::PolicyOff");
             assert!(!diagnostic["force_origin"].is_null());
         }
     }
@@ -1135,7 +1604,7 @@ fn region_merge_callee_have_exception_write_rejects() {
     assert!(merge_region_for_test(condition, 3, &mut frame, &shared, &mut solver, info(), None, None)
         .unwrap()
         .is_none());
-    assert_eq!(shared.execution_stats.merge_json()["failure_reasons"]["callee_state_write"], 1);
+    assert_eq!(shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::CalleeStateWrite"], 1);
 }
 
 #[test]
@@ -1206,7 +1675,7 @@ fn region_merge_non_returning_helper_exempts_effects_but_rejects_executed_exit()
         assert_eq!(result.is_some(), !execute_exception);
         if execute_exception {
             let stats = shared.execution_stats.arm_unsupported_json(&shared.symtab);
-            assert_eq!(stats["top"][0]["reason"], "region_escaped");
+            assert_eq!(stats["top"][0]["reason"], "SpeculativeRejectReason::RegionEscaped");
             assert_eq!(stats["top"][0]["rejected_function"], "region_pure_helper");
             assert_eq!(stats["top"][0]["target_pc"], 3);
             assert!(frame.region_merge_records().is_empty(), "拒绝后必须回滚合并记录");
@@ -1364,11 +1833,66 @@ fn region_merge_unique_monomorphize_and_retry_in_real_arms() {
 }
 
 #[test]
+fn default_symbolic_dag_merges_a_diamond_and_honors_explicit_disable() {
+    let shared = empty_shared_state();
+    let program = vec![
+        Instr::Jump(input(0), 3, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(4),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::End,
+    ];
+    let disabled = crate::config::ExecutionLimitsConfig {
+        path_merge: crate::config::PathMergeConfig { enabled: Some(false), ..Default::default() },
+        ..Default::default()
+    };
+    for (config, expected_paths) in [(None, 1), (Some(&disabled), 2)] {
+        let results = paths_with_state(
+            program.clone(),
+            &shared,
+            1,
+            ExecutionLimits::for_symbolic_dag(config, &shared.symtab),
+            crate::memory::Memory::new(),
+            |_| {},
+        );
+        assert_eq!(results.len(), expected_paths);
+        assert_eq!(results.iter().map(|path| path.records.len()).sum::<usize>(), usize::from(config.is_none()));
+    }
+}
+
+#[test]
+fn region_merge_retry_joins_all_candidates() {
+    let shared = empty_shared_state();
+    let length = test_name(990);
+    let result = test_name(991);
+    let program = vec![
+        Instr::Decl(length, Ty::I128, info()),
+        Instr::Decl(result, Ty::I128, info()),
+        Instr::Jump(input(0), 7, info()),
+        Instr::PrimopUnary(Loc::Id(length), primop::unary_primops()["isla_bool_to_bit"], input(1), info()),
+        Instr::PrimopUnary(Loc::Id(length), primop::unary_primops()["sail_unsigned"], Exp::Id(length), info()),
+        Instr::PrimopBinary(
+            Loc::Id(result),
+            primop::binary_primops()["pow_int"],
+            Exp::I128(3),
+            Exp::Id(length),
+            info(),
+        ),
+        Instr::Goto(8),
+        Instr::Copy(Loc::Id(result), Exp::I128(3), info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Call(Op::Eq, vec![Exp::Id(result), Exp::I128(3)]), info()),
+        Instr::End,
+    ];
+    assert_eq!(differential(program, &shared, 2, true), (3, 1));
+}
+
+#[test]
 fn region_merge_unique_retry_gate_preserves_guard_checkpoint_and_fraction() {
     let shared = empty_shared_state();
     let mut frame = make_frame(vec![Instr::Jump(input(0), 1, info()), Instr::End]);
     frame.speculation_mode = SpeculationMode::On;
     frame.region_execution = Some(region_merge::RegionExecution {
+        remote_cancel: None,
         region: Arc::new(crate::ir::regions::Region {
             branch_pc: 0,
             has_back_edge: false,
@@ -1378,12 +1902,16 @@ fn region_merge_unique_retry_gate_preserves_guard_checkpoint_and_fraction() {
             local_variables: Default::default(),
         }),
         entry_depth: 0,
+        catch_return: None,
         write_depth: 0,
         depth: 1,
-        remaining: Arc::new(AtomicUsize::new(10)),
+        remaining: Some(Arc::new(AtomicUsize::new(10))),
+        iteration_budget: None,
+        additional_fragments: None,
         mode: crate::config::MergeMode::Adaptive,
         origin: (frame.function_name, 0, info()),
         pending_branch: None,
+        verified_prefix: None,
     });
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
@@ -1406,6 +1934,7 @@ fn region_merge_unique_retry_gate_preserves_guard_checkpoint_and_fraction() {
         &mut frame,
         &state,
         &mut solver,
+        &empty_shared_state(),
     )
     .unwrap();
     assert!(queue.is_empty());
@@ -1449,7 +1978,7 @@ fn region_merge_nested_single_read_keeps_complete_guard() {
             };
             let exact = smtlib::Exp::And(Box::new(smtlib::Exp::Var(g)), Box::new(smtlib::Exp::Var(h)));
             for record in frame.region_merge_records() {
-                for read in &record.single_arm_reads {
+                for read in record.single_arm_reads.iter() {
                     assert!(
                         solver
                             .check_sat_with(
@@ -1630,7 +2159,7 @@ fn region_merge_prior_fresh_definitions_remain_dependencies_after_next_merge() {
     let merged = paths(program, &shared, 2, true);
     assert_eq!(merged.len(), 1);
     assert!(merged[0].records.len() >= 2);
-    for record in &merged[0].records {
+    for record in merged[0].records.iter() {
         assert!(
             record.input_symbols.iter().all(|symbol| symbol.id < 2),
             "历史纯原语的新鲜定义不能在后续区域提交后重新变成自由输入"
@@ -1660,7 +2189,7 @@ fn region_merge_force_static_validation_before_execution() {
     assert_eq!(diagnostic["rule"], 0);
     assert_eq!(diagnostic["function"], "loop");
     assert_eq!(diagnostic["branch_pc"], 0);
-    assert_eq!(diagnostic["reason"], "has_back_edge");
+    assert_eq!(diagnostic["reason"], "SpeculativeRejectReason::HasBackEdge");
 }
 
 #[test]
@@ -1768,7 +2297,8 @@ fn region_merge_real_ir_effects() {
                 if let Instr::Call(_, _, callee, _, _) = instr {
                     if shared.type_info.union_ctors.contains(callee) {
                         constructors += 1;
-                        let rejection = region_summary::instruction_effect(function, pc, instr, &shared, &summaries);
+                        let rejection =
+                            region_summary::instruction_effect(function, pc, instr, &shared, &summaries, false);
                         eprintln!(
                             "构造子 const_primops={configured} {name} pc={pc} {}: {rejection:?}",
                             shared.symtab.to_str(*callee)
@@ -1964,7 +2494,7 @@ fn region_merge_force_toml_exits_with_rule_stats() {
     let path = std::env::temp_dir().join(format!("isla-i3-force-{}.toml", std::process::id()));
     std::fs::write(
         &path,
-        "[execution_limits]\n[[execution_limits.merge_policy]]\nmode = \"force\"\nfunction = \"force_rejected\"\n",
+        "[execution_limits.path_merge]\nordered_events = true\n[[execution_limits.path_merge.regions]]\nkind = \"merge_policy\"\nmode = \"force\"\nfunction = \"force_rejected\"\n",
     )
     .unwrap();
     let started = Instant::now();
@@ -1984,7 +2514,7 @@ fn region_merge_force_toml_exits_with_rule_stats() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     let diagnostic: serde_json::Value = stderr.lines().find_map(|line| serde_json::from_str(line).ok()).unwrap();
     assert_eq!(diagnostic["rule"], 0);
-    assert_eq!(diagnostic["reason"], "register_read_after_write");
+    assert_eq!(diagnostic["reason"], "SpeculativeRejectReason::RegisterReadAfterWrite");
     let report: serde_json::Value = stderr
         .lines()
         .find_map(|line| line.strip_prefix("[MERGE_STATS] "))
@@ -1992,7 +2522,7 @@ fn region_merge_force_toml_exits_with_rule_stats() {
         .expect("Force 强退前必须输出统计");
     assert_eq!(report["rules"]["0"]["attempts"], 1);
     assert_eq!(report["rules"]["0"]["successes"], 0);
-    assert_eq!(report["rules"]["0"]["failure_reasons"]["register_read_after_write"], 1);
+    assert_eq!(report["rules"]["0"]["failure_reasons"]["SpeculativeRejectReason::RegisterReadAfterWrite"], 1);
 }
 
 #[test]
@@ -2316,7 +2846,7 @@ fn region_merge_f2_pow_before_region_inputs() {
     assert_eq!(merged.len(), 1);
     assert_eq!(
         merged[0].records[0].input_symbols,
-        HashSet::from([Sym { id: 0 }, Sym { id: 1 }]),
+        HashSet::from([Sym { id: 0 }, Sym { id: 1 }]).into(),
         "区域前纯计算也必须展开到原始输入"
     );
     assert_eq!(differential(program, &shared, 2, true), (2, 1));
@@ -2333,7 +2863,7 @@ fn region_merge_f2_pow_before_region_inputs() {
     ];
     let merged = paths(program, &shared, 1, true);
     assert_eq!(merged.len(), 1);
-    assert_eq!(merged[0].records[0].input_symbols, HashSet::from([Sym { id: 0 }, Sym { id: 1 }]));
+    assert_eq!(merged[0].records[0].input_symbols, HashSet::from([Sym { id: 0 }, Sym { id: 1 }]).into());
 }
 
 fn f2_error(case: &str) -> ExecError {
@@ -2343,24 +2873,13 @@ fn f2_error(case: &str) -> ExecError {
     if case == "assertion" {
         return ExecError::AssertionFailure(None, info());
     }
-    struct Dump;
-    impl crate::timeout::SmtDumpSource for Dump {
-        fn materialize(&self) -> Result<String, String> {
-            Ok("(check-sat)".into())
-        }
-    }
-    ExecError::Smt(crate::error::SmtError::Timeout(Arc::new(crate::timeout::SmtTimeout {
-        source_loc: info(),
-        operation: crate::timeout::SmtOperation::CheckSat,
-        limit: Duration::from_millis(1),
-        operation_wall: Duration::from_millis(1),
-        dump: Arc::new(crate::timeout::TimeoutSmtDump::new(Arc::new(Dump))),
-    })))
+    ExecError::Smt(crate::error::SmtError::NoSmt { reason: "test", source_loc: info() })
 }
 
 #[test]
 fn region_merge_f2_force_and_adaptive_errors() {
     if let Ok(case) = std::env::var("ISLA_F2_ERROR_CHILD") {
+        crate::config::RegionOptions { arm_error_leaf: false, ..Default::default() }.configure();
         let mut shared = empty_shared_state();
         let root = shared.symtab.intern("zf2errors");
         shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
@@ -2440,10 +2959,10 @@ fn region_merge_f2_force_and_adaptive_errors() {
                 let diagnostic: serde_json::Value =
                     stderr.lines().find_map(|line| serde_json::from_str(line).ok()).unwrap();
                 let reason = match case {
-                    "timeout" => "timeout",
-                    "smt" => "smt_error",
-                    "assertion" => "symbolic_assertion",
-                    _ => "step_budget",
+                    "timeout" => "SpeculativeRejectReason::PathTimeout",
+                    "smt" => "SpeculativeRejectReason::UnknownDeferredMode",
+                    "assertion" => "SpeculativeRejectReason::SymbolicAssertion",
+                    _ => "SpeculativeRejectReason::StepBudget",
                 };
                 assert_eq!(diagnostic["reason"], reason);
                 assert!(stderr.contains("[MERGE_STATS]"));
@@ -2540,8 +3059,8 @@ fn assert_merge_enumeration_reference(
         }
     }
     let mut limits = state.execution_limits.as_ref().unwrap().clone();
-    limits.merge_enumeration.class_cap = usize::MAX;
-    limits.merge_enumeration.path_cap = usize::MAX;
+    limits.merge_enumeration.class_cap = None;
+    limits.merge_enumeration.path_cap = None;
     let reference_state = TaskState::new().with_execution_limits(limits);
     let reference = frame.enumerate_merges_blocking(solver, &reference_state, shared, result).unwrap().unwrap();
     let mut count_limits = reference_state.execution_limits.as_ref().unwrap().clone();
@@ -2635,7 +3154,7 @@ fn assert_merge_enumeration_reference(
     let config = &state.execution_limits.as_ref().unwrap().merge_enumeration;
     let remaining = actual.len() < expected.len()
         || output["guard_classes"].as_array().unwrap().iter().any(|c| c["truncated"] == true);
-    assert_eq!(output["path_truncated"], total == config.path_cap && remaining);
+    assert_eq!(output["path_truncated"], Some(total) == config.path_cap && remaining);
     if !remaining {
         assert_eq!(actual, expected);
     }
@@ -2691,19 +3210,19 @@ fn merge_enumeration_nested_context_and_fork_inheritance() {
     assert_eq!(output["enumerated_total"], 3);
     assert_eq!(output["path_truncated"], false);
     assert_eq!(before, solver.trace().to_vec().len(), "枚举不得污染路径求解器");
-    for path_cap in 1..=4 {
+    for path_cap in [None, Some(1), Some(2), Some(3), Some(4)] {
         let mut count_limits = state.execution_limits.as_ref().unwrap().clone();
         count_limits.merge_enumeration.mode = crate::config::MergeEnumerationMode::Count;
-        count_limits.merge_enumeration.class_cap = 1;
+        count_limits.merge_enumeration.class_cap = Some(1);
         count_limits.merge_enumeration.path_cap = path_cap;
         let counted = first
             .enumerate_merges(&mut solver, &TaskState::new().with_execution_limits(count_limits), &shared, &path.value)
             .unwrap()
             .unwrap();
-        assert_eq!(counted["counted_classes"], path_cap.min(3));
-        assert_eq!(counted["counted_paths"], path_cap.min(3));
+        assert_eq!(counted["counted_classes"], path_cap.map_or(3, |cap| cap.min(3)));
+        assert_eq!(counted["counted_paths"], path_cap.map_or(3, |cap| cap.min(3)));
         assert_eq!(counted["truncated_classes"], 0);
-        assert_eq!(counted["path_truncated"], path_cap < 3);
+        assert_eq!(counted["path_truncated"], path_cap.is_some_and(|cap| cap < 3));
     }
     // 在已完成的合并历史之后真正 fork：两条任务都继承历史，但各自使用自己的约束。
     let mut fork = make_frame(vec![
@@ -2765,24 +3284,24 @@ fn merge_enumeration_coupled_slices_caps_and_failure_result() {
         condition,
         source_loc: info(),
         depth: 1,
-        dead: false,
-        value_symbols: HashSet::new(),
-        input_symbols: HashSet::new(),
-        single_arm_reads: vec![],
-        memory_reads: Vec::new(),
+        outcome: crate::executor::RegionRecordOutcome::Merged,
+        value_symbols: HashSet::new().into(),
+        input_symbols: HashSet::new().into(),
+        single_arm_reads: vec![].into(),
+        memory_reads: Vec::new().into(),
     });
     let mut rollback_limits = ExecutionLimits::default();
     rollback_limits.merge_enumeration.enabled = true;
     let rollback_state = TaskState::new().with_execution_limits(rollback_limits);
     let before = solver.trace().to_vec().len();
     let error = frame.enumerate_merges_with(&mut solver, &rollback_state, &shared, &Val::Unit, &mut |_, _, _| {
-        Err(ExecError::Z3Unknown)
+        Err(ExecError::Unproven(crate::error::SmtError::DeferredQuery { source_loc: info(), purpose: "enumeration" }))
     });
-    assert!(matches!(error, Err(ExecError::Z3Unknown)));
+    assert!(matches!(error, Err(ExecError::Unproven(crate::error::SmtError::DeferredQuery { .. }))));
     assert_eq!(solver.transaction_depth(), 0);
     assert_eq!(solver.trace().to_vec().len(), before);
     for (class_cap, path_cap, count, truncated) in
-        [(10, 10, 3, false), (2, 10, 2, true), (10, 1, 1, true), (3, 3, 3, false)]
+        [(None, None, 3, false), (Some(2), None, 2, true), (None, Some(1), 1, true), (Some(3), Some(3), 3, false)]
     {
         let mut limits = ExecutionLimits::default();
         limits.merge_enumeration =
@@ -2794,7 +3313,7 @@ fn merge_enumeration_coupled_slices_caps_and_failure_result() {
         assert_merge_enumeration_reference(&frame, &mut solver, &state, &shared, &failure, &output);
         assert_eq!(output["enumerated_total"], count);
         assert_eq!(output["guard_classes"][0]["truncated"], truncated);
-        assert_eq!(output["path_truncated"], path_cap == 1);
+        assert_eq!(output["path_truncated"], path_cap == Some(1));
         let mut count_limits = state.execution_limits.as_ref().unwrap().clone();
         count_limits.merge_enumeration.mode = crate::config::MergeEnumerationMode::Count;
         let counted = frame
@@ -2804,7 +3323,7 @@ fn merge_enumeration_coupled_slices_caps_and_failure_result() {
         assert_eq!(counted["counted_classes"], 1);
         assert_eq!(counted["counted_paths"], count);
         assert_eq!(counted["truncated_classes"], usize::from(truncated));
-        assert_eq!(counted["path_truncated"], path_cap == 1);
+        assert_eq!(counted["path_truncated"], path_cap == Some(1));
         let class = &output["guard_classes"][0];
         assert_eq!(output["tested_slices"].as_array().unwrap().len(), 2, "未被测试的高两位不参与展开");
         let mut found = HashSet::new();
@@ -2878,11 +3397,11 @@ fn merge_enumeration_extract_of_derived_symbol() {
         condition: guard,
         source_loc: info(),
         depth: 1,
-        dead: false,
-        value_symbols: HashSet::new(),
-        input_symbols: HashSet::new(),
-        single_arm_reads: vec![],
-        memory_reads: Vec::new(),
+        outcome: crate::executor::RegionRecordOutcome::Merged,
+        value_symbols: HashSet::new().into(),
+        input_symbols: HashSet::new().into(),
+        single_arm_reads: vec![].into(),
+        memory_reads: Vec::new().into(),
     });
     let mut limits = ExecutionLimits::default();
     limits.merge_enumeration.enabled = true;
@@ -2893,7 +3412,7 @@ fn merge_enumeration_extract_of_derived_symbol() {
     assert_eq!(output["enumerated_total"], 4, "必须阻断派生表达式的真实两位取值");
     let mut limits = ExecutionLimits::default();
     limits.merge_enumeration.enabled = true;
-    limits.merge_enumeration.class_cap = 2;
+    limits.merge_enumeration.class_cap = Some(2);
     let limited = TaskState::new().with_execution_limits(limits);
     let output = frame.enumerate_merges(&mut solver, &limited, &shared, &Val::Unit).unwrap().unwrap();
     assert_eq!(output["enumerated_total"], 3);
@@ -2927,16 +3446,20 @@ fn merge_enumeration_f5_深守卫与记录倒序不依赖保存点栈深度() {
             condition: guard,
             source_loc: info(),
             depth: id + 1,
-            dead: false,
-            value_symbols: HashSet::new(),
-            input_symbols: HashSet::new(),
-            single_arm_reads: vec![],
-            memory_reads: vec![],
+            outcome: crate::executor::RegionRecordOutcome::Merged,
+            value_symbols: HashSet::new().into(),
+            input_symbols: HashSet::new().into(),
+            single_arm_reads: vec![].into(),
+            memory_reads: vec![].into(),
         });
     }
     let mut limits = ExecutionLimits::default();
-    limits.merge_enumeration =
-        crate::config::MergeEnumerationConfig { enabled: true, class_cap: 1, path_cap: 2, ..Default::default() };
+    limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+        enabled: true,
+        class_cap: Some(1),
+        path_cap: Some(2),
+        ..Default::default()
+    };
     let state = TaskState::new().with_execution_limits(limits);
     let before = solver.trace().to_vec().len();
     let output = frame.enumerate_merges(&mut solver, &state, &shared, &Val::Unit).unwrap().unwrap();
@@ -2974,16 +3497,20 @@ fn merge_enumeration_f5_单路径16384类且每类只消费一次模型() {
             condition,
             source_loc: info(),
             depth: 1,
-            dead: false,
-            value_symbols: HashSet::new(),
-            input_symbols: HashSet::new(),
-            single_arm_reads: vec![],
-            memory_reads: vec![],
+            outcome: crate::executor::RegionRecordOutcome::Merged,
+            value_symbols: HashSet::new().into(),
+            input_symbols: HashSet::new().into(),
+            single_arm_reads: vec![].into(),
+            memory_reads: vec![].into(),
         });
     }
     let mut limits = ExecutionLimits::default();
-    limits.merge_enumeration =
-        crate::config::MergeEnumerationConfig { enabled: true, class_cap: 1, path_cap: 16384, ..Default::default() };
+    limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+        enabled: true,
+        class_cap: Some(1),
+        path_cap: Some(16384),
+        ..Default::default()
+    };
     let state = TaskState::new().with_execution_limits(limits);
     let before = solver.trace().to_vec().len();
     let mut calls = 0;
@@ -3027,11 +3554,11 @@ fn merge_enumeration_多分区耦合守卫规范编号与计数() {
             condition,
             source_loc: info(),
             depth: 1,
-            dead: false,
-            value_symbols: HashSet::new(),
-            input_symbols: HashSet::new(),
-            single_arm_reads: vec![],
-            memory_reads: vec![],
+            outcome: crate::executor::RegionRecordOutcome::Merged,
+            value_symbols: HashSet::new().into(),
+            input_symbols: HashSet::new().into(),
+            single_arm_reads: vec![].into(),
+            memory_reads: vec![].into(),
         });
     }
     use smtlib::Exp::*;
@@ -3045,8 +3572,8 @@ fn merge_enumeration_多分区耦合守卫规范编号与计数() {
             let mut limits = ExecutionLimits::default();
             limits.merge_enumeration = crate::config::MergeEnumerationConfig {
                 enabled: true,
-                class_cap: 1,
-                path_cap: cap,
+                class_cap: Some(1),
+                path_cap: Some(cap),
                 enumeration_threads: threads,
                 ..Default::default()
             };
@@ -3117,8 +3644,7 @@ fn merge_enumeration_多分区耦合守卫规范编号与计数() {
     let mut limits = ExecutionLimits::default();
     limits.merge_enumeration = crate::config::MergeEnumerationConfig {
         enabled: true,
-        class_cap: usize::MAX,
-        path_cap: 1,
+        path_cap: Some(1),
         enumeration_threads: 4,
         ..Default::default()
     };
@@ -3173,8 +3699,12 @@ fn merge_enumeration_real_ir_pte_is_invalid() {
         [(false, 1024, 65536), (true, 1024, 65536), (true, usize::MAX, usize::MAX), (true, 2, 5)]
     {
         let mut limits = ExecutionLimits::default().with_path_merging(merge);
-        limits.merge_enumeration =
-            crate::config::MergeEnumerationConfig { enabled: merge, class_cap, path_cap, ..Default::default() };
+        limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+            enabled: merge,
+            class_cap: Some(class_cap),
+            path_cap: Some(path_cap),
+            ..Default::default()
+        };
         let state = TaskState::new().with_execution_limits(limits);
         let mut frame = LocalFrame::new(function, args, ret_ty, None, body);
         frame.add_regs(&initialized.regs).add_lets(&initialized.lets);
@@ -3242,8 +3772,8 @@ fn merge_enumeration_real_ir_pte_is_invalid() {
                             prediction_limits.merge_enumeration = crate::config::MergeEnumerationConfig {
                                 enabled: true,
                                 mode: crate::config::MergeEnumerationMode::Predict,
-                                predict_probes: 256,
-                                predict_domain_cap: domain_cap,
+                                predict_probes: Some(256),
+                                predict_domain_cap: Some(domain_cap),
                                 enumeration_threads: 4,
                                 ..Default::default()
                             };
@@ -3305,7 +3835,7 @@ fn sample_run<'ir>(
     use crate::executor::samples::{SampleChecker, SamplePath};
     let mut limits = ExecutionLimits::default().with_path_merging(merge);
     limits.merge_enumeration.enabled = merge;
-    limits.merge_enumeration.path_cap = 10;
+    limits.merge_enumeration.path_cap = Some(10);
     let state = std::sync::Arc::new(TaskState::new().with_execution_limits(limits));
     let collector_state = state.clone();
     let checker = std::sync::Arc::new(SampleChecker::new(samples.to_vec()));
@@ -3563,6 +4093,79 @@ fn region_merge_f4_union_success_domain_unwrap() {
         Instr::End,
     ];
     assert_eq!(differential(program, &shared, 2, false), (1, 1));
+}
+
+#[test]
+fn matched_constructor_reuses_guard_and_preserves_path_validation() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let mut shared = empty_shared_state();
+    let some = shared.symtab.intern("zSome");
+    let none = shared.symtab.intern("zNone");
+    let value = shared.symtab.intern("zresult");
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let tag = solver.declare_const(Name::smt_ty(), info());
+    let mut frame = make_frame(vec![Instr::End]);
+    frame.vars_mut().insert(
+        value,
+        UVal::Init(Val::SymbolicCtor(tag, [(some, Val::Bool(true)), (none, Val::Unit)].into_iter().collect())),
+    );
+    let mismatch = Exp::Kind(some, Box::new(Exp::Id(value)));
+    let Val::Symbolic(mismatch) =
+        eval_exp(&mismatch, Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info()).unwrap().into_owned()
+    else {
+        panic!("标签测试必须为符号值");
+    };
+    let point = crate::smt::checkpoint(&mut solver);
+    let unwrap = Exp::Unwrap(some, Box::new(Exp::Id(value)));
+    let guard = Formula::Not(Box::new(Formula::Var(mismatch)));
+    let tx = solver.start_transaction_with_guard(Some(guard.clone()));
+    assert_eq!(solver.check_sat(info()), SmtResult::Sat);
+    let checks = crate::smt::thread_smt_check_count();
+    let result = eval_exp(&unwrap, Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info()).unwrap();
+    assert_eq!(result.into_owned(), Val::Bool(true));
+    assert_eq!(crate::smt::thread_smt_check_count() - checks, 0, "活动臂标签已知，解包无需查询");
+    solver.rollback_transaction(tx);
+    assert!(!solver.path_implies_tag(tag, some), "回滚后不能继续复用标签");
+    // 模拟下一条 IR 指令，清掉前一条指令的操作数缓存。
+    Arc::make_mut(&mut frame.local_state).expression_values.clear();
+    assert!(matches!(
+        eval_exp(&unwrap, Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info()),
+        Err(ExecError::RetryCondition(..))
+    ));
+    let mut resumed = Solver::from_checkpoint(&context, point.clone());
+    let other = resumed.declare_const(smtlib::Ty::Bool, info());
+    let joined =
+        resumed.start_transaction_with_guard(Some(Formula::Or(Box::new(guard.clone()), Box::new(Formula::Var(other)))));
+    assert!(!resumed.path_implies_tag(tag, some), "汇合守卫只在一个来路成立时不能用于解包");
+    resumed.rollback_transaction(joined);
+    resumed.assert(guard.clone());
+    assert_eq!(resumed.check_sat(info()), SmtResult::Sat);
+    let checks = crate::smt::thread_smt_check_count();
+    let result = eval_exp(&unwrap, Arc::make_mut(&mut frame.local_state), &shared, &mut resumed, info()).unwrap();
+    assert_eq!(result.into_owned(), Val::Bool(true));
+    assert_eq!(crate::smt::thread_smt_check_count() - checks, 0, "任务恢复后应从断言复用标签");
+    resumed.assert(Formula::Bool(false));
+    Arc::make_mut(&mut frame.local_state).expression_values.clear();
+    assert!(matches!(
+        eval_exp(&unwrap, Arc::make_mut(&mut frame.local_state), &shared, &mut resumed, info()),
+        Err(ExecError::Type(..))
+    ));
+
+    let mut config = Config::new();
+    config.solver_options.no_smt = true;
+    let context = Context::new(config);
+    let mut deferred = Solver::from_checkpoint(&context, point);
+    deferred.with_deferred_region_queries(|deferred| {
+        let tx = deferred.start_transaction_with_guard(Some(guard));
+        let checks = crate::smt::thread_smt_check_count();
+        let result = eval_exp(&unwrap, Arc::make_mut(&mut frame.local_state), &shared, deferred, info()).unwrap();
+        assert_eq!(result.into_owned(), Val::Bool(true));
+        assert_eq!(crate::smt::thread_smt_check_count() - checks, 0);
+        assert_eq!(deferred.region_definition_footprint()["assertion_expression_nodes"], 0);
+        assert!(deferred.check_sat_for_arm(info()).is_none(), "无 SMT 的守卫蕴含不认证路径");
+        deferred.rollback_transaction(tx);
+    });
 }
 
 #[test]
@@ -3940,7 +4543,7 @@ fn region_merge_f4_special_calls_still_rejected_statically() {
     let shared = empty_shared_state();
     for name in [RESET_REGISTERS, INTERRUPT_PENDING, INSTR_ANNOUNCE, ABSTRACT_CALL, ABSTRACT_PRIMOP] {
         let instr = Instr::Call(Loc::Id(RETURN), false, name, Vec::new(), info());
-        let reject = region_summary::instruction_effect(TOP_LEVEL_LET, 0, &instr, &shared, &HashMap::new());
+        let reject = region_summary::instruction_effect(TOP_LEVEL_LET, 0, &instr, &shared, &HashMap::new(), false);
         assert!(reject.is_some(), "可执行特殊调用不能当成无实现 Unknown：{name:?}");
     }
 }
@@ -4030,11 +4633,11 @@ fn merge_enumeration_class_cap_1_完整代表跨线程逐字节一致且取规�
                 condition,
                 source_loc: info(),
                 depth: 1,
-                dead: false,
-                value_symbols: HashSet::new(),
-                input_symbols: HashSet::new(),
-                single_arm_reads: vec![],
-                memory_reads: vec![],
+                outcome: crate::executor::RegionRecordOutcome::Merged,
+                value_symbols: HashSet::new().into(),
+                input_symbols: HashSet::new().into(),
+                single_arm_reads: vec![].into(),
+                memory_reads: vec![].into(),
             });
         }
         let path = SamplePath {
@@ -4062,8 +4665,8 @@ fn merge_enumeration_class_cap_1_完整代表跨线程逐字节一致且取规�
         let mut limits = ExecutionLimits::default();
         limits.merge_enumeration = crate::config::MergeEnumerationConfig {
             enabled: true,
-            class_cap: 1,
-            path_cap: 100,
+            class_cap: Some(1),
+            path_cap: Some(100),
             enumeration_threads: threads,
             ..Default::default()
         };
@@ -4139,11 +4742,11 @@ fn merge_enumeration_stride_只消费dfs序号倍数且预算不变() {
             condition,
             source_loc: info(),
             depth: 1,
-            dead: false,
-            value_symbols: HashSet::new(),
-            input_symbols: HashSet::new(),
-            single_arm_reads: vec![],
-            memory_reads: vec![],
+            outcome: crate::executor::RegionRecordOutcome::Merged,
+            value_symbols: HashSet::new().into(),
+            input_symbols: HashSet::new().into(),
+            single_arm_reads: vec![].into(),
+            memory_reads: vec![].into(),
         });
         // 守卫的派生依赖实际测试四位，类内也有多个解。
         let masked = solver.define_const(Extract(3, 0, Box::new(Var(input))), info());
@@ -4153,8 +4756,8 @@ fn merge_enumeration_stride_只消费dfs序号倍数且预算不变() {
         limits.merge_enumeration = crate::config::MergeEnumerationConfig {
             enabled: true,
             sample_stride: stride,
-            class_cap,
-            path_cap,
+            class_cap: Some(class_cap),
+            path_cap: Some(path_cap),
             enumeration_threads,
             ..Default::default()
         };
@@ -4282,8 +4885,10 @@ fn merge_enumeration_budget_边枚举边回调并正常截断回滚() {
     let mut limits = ExecutionLimits::default();
     limits.merge_enumeration = crate::config::MergeEnumerationConfig {
         enabled: true,
-        class_cap: usize::MAX,
-        path_cap: usize::MAX,
+        outputs: vec![crate::config::SampleOutputConfig {
+            format: crate::config::SampleOutputFormat::Binary,
+            path: "samples.bin".into(),
+        }],
         max_output_bytes: Some(25_000_000_000),
         ..Default::default()
     };
@@ -4328,21 +4933,26 @@ fn merge_enumeration_budget_256组合及多线程守卫规范编号() {
         condition,
         source_loc: info(),
         depth: 1,
-        dead: false,
-        value_symbols: HashSet::new(),
-        input_symbols: HashSet::new(),
-        single_arm_reads: vec![],
-        memory_reads: vec![],
+        outcome: crate::executor::RegionRecordOutcome::Merged,
+        value_symbols: HashSet::new().into(),
+        input_symbols: HashSet::new().into(),
+        single_arm_reads: vec![].into(),
+        memory_reads: vec![].into(),
     });
     let mut reference = None;
-    for threads in [1, 4] {
+    for (threads, stream) in [(1, false), (4, false), (1, true), (4, true)] {
+        let outputs = stream
+            .then(|| crate::config::SampleOutputConfig {
+                format: crate::config::SampleOutputFormat::Binary,
+                path: "samples.bin".into(),
+            })
+            .into_iter()
+            .collect();
         let mut limits = ExecutionLimits::default();
         limits.merge_enumeration = crate::config::MergeEnumerationConfig {
             enabled: true,
-            class_cap: usize::MAX,
-            path_cap: usize::MAX,
             enumeration_threads: threads,
-            max_output_bytes: Some(25_000_000_000),
+            outputs,
             ..Default::default()
         };
         let values = Mutex::new(BTreeMap::new());
@@ -4361,6 +4971,8 @@ fn merge_enumeration_budget_256组合及多线程守卫规范编号() {
             )
             .unwrap()
             .unwrap();
+        assert!(output["class_cap"].is_null());
+        assert!(output["path_cap"].is_null());
         assert_eq!(output["counted_paths"], 256);
         assert_eq!(output["path_truncated"], false);
         assert_eq!(
@@ -4403,18 +5015,21 @@ fn merge_enumeration_budget_路径上限恰好落在类末仍标记后续类截�
         condition,
         source_loc: info(),
         depth: 1,
-        dead: false,
-        value_symbols: HashSet::new(),
-        input_symbols: HashSet::new(),
-        single_arm_reads: vec![],
-        memory_reads: vec![],
+        outcome: crate::executor::RegionRecordOutcome::Merged,
+        value_symbols: HashSet::new().into(),
+        input_symbols: HashSet::new().into(),
+        single_arm_reads: vec![].into(),
+        memory_reads: vec![].into(),
     });
     let mut limits = ExecutionLimits::default();
     limits.merge_enumeration = crate::config::MergeEnumerationConfig {
         enabled: true,
-        class_cap: usize::MAX,
-        path_cap: 256,
+        path_cap: Some(256),
         enumeration_threads: 1,
+        outputs: vec![crate::config::SampleOutputConfig {
+            format: crate::config::SampleOutputFormat::Binary,
+            path: "samples.bin".into(),
+        }],
         max_output_bytes: Some(25_000_000_000),
         ..Default::default()
     };
@@ -4457,9 +5072,11 @@ fn default_complex_feasibility_keeps_three_results_and_rollback() {
     }
     crate::smt::configure_tastic(crate::smt::Tactic::Default);
     let frame = make_frame(vec![]);
+    let shared = SharedState::<B64>::empty(Symtab::new());
     for limited in [false, true] {
         let mut config = Config::new();
         if limited {
+            config.solver_options.on_unknown = crate::config::PathFailureAction::Dead;
             config.set_param_value("rlimit", "1");
         }
         let context = Context::new(config);
@@ -4474,18 +5091,25 @@ fn default_complex_feasibility_keeps_three_results_and_rollback() {
         let condition = Formula::Eq(Box::new(Formula::Var(value)), Box::new(crate::primop_util::smt_i128(17)));
         let tx = solver.start_transaction_with_guard(Some(condition.clone()));
         if limited {
-            assert!(matches!(
-                region_merge::feasible(&frame, &mut solver, &condition, info()),
-                Err(ExecError::SpeculativeReject { reason: SpeculativeRejectReason::SolverUnknown, .. })
-            ));
+            let result = solver.check_sat_with_for_branch(&condition, info(), true).unwrap();
+            assert!(matches!(result, SmtResult::Error(crate::error::SmtError::Z3ResourceExhausted(_))));
+            assert!(!region_merge::path_is_feasible(result, &frame, &solver, &shared).unwrap());
+            assert_eq!(shared.execution_stats.solver_path_drop_count(), 1);
         } else {
-            assert!(region_merge::feasible(&frame, &mut solver, &condition, info()).unwrap());
-            assert!(!region_merge::feasible(&frame, &mut solver, &Formula::Not(Box::new(condition.clone())), info())
-                .unwrap());
+            assert!(region_merge::feasible(&frame, &mut solver, &condition, info(), &shared).unwrap());
+            assert!(!region_merge::feasible(
+                &frame,
+                &mut solver,
+                &Formula::Not(Box::new(condition.clone())),
+                info(),
+                &shared
+            )
+            .unwrap());
         }
         solver.rollback_transaction(tx);
         if !limited {
-            assert!(region_merge::feasible(&frame, &mut solver, &Formula::Not(Box::new(condition)), info()).unwrap());
+            assert!(region_merge::feasible(&frame, &mut solver, &Formula::Not(Box::new(condition)), info(), &shared)
+                .unwrap());
         }
     }
 }
@@ -4493,10 +5117,15 @@ fn default_complex_feasibility_keeps_three_results_and_rollback() {
 /// 同一合成程序比较诊断开关、结果域、原拒绝理由及完整 SMT／事件轨迹。
 #[test]
 fn merge_diagnostics_execution_is_observational() {
+    if !run_in_diagnostics_process(concat!(module_path!(), "::merge_diagnostics_execution_is_observational")) {
+        return;
+    }
     use crate::executor::stats::merge_diagnostics as diag;
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let slot = shared.symtab.intern("zdiagnostic_slot");
+    let mut limits = ExecutionLimits::default().with_path_merging(true);
+    limits.merge_concrete_values = false;
     let program = vec![
         Instr::Jump(input(0), 3, info()),
         Instr::Copy(Loc::Id(slot), Exp::I64(0), info()),
@@ -4506,17 +5135,10 @@ fn merge_diagnostics_execution_is_observational() {
         Instr::End,
     ];
     let run = || {
-        paths_with_state(
-            program.clone(),
-            &shared,
-            1,
-            ExecutionLimits::default().with_path_merging(true),
-            crate::memory::Memory::new(),
-            |frame| {
-                frame.vars_mut().insert(slot, UVal::Uninit(&Ty::I64));
-                frame.vars_mut().insert(RETURN, UVal::Init(Val::Bool(false)));
-            },
-        )
+        paths_with_state(program.clone(), &shared, 1, limits.clone(), crate::memory::Memory::new(), |frame| {
+            frame.vars_mut().insert(slot, UVal::Uninit(&Ty::I64));
+            frame.vars_mut().insert(RETURN, UVal::Init(Val::Bool(false)));
+        })
     };
     diag::configure("off").unwrap();
     let query_start = crate::smt::test_query_count();
@@ -4541,9 +5163,16 @@ fn merge_diagnostics_execution_is_observational() {
     let exclusive_queries: u64 = outcomes.iter().map(|row| row["exclusive"]["queries"]["sum"].as_u64().unwrap()).sum();
     assert_eq!(root_queries, exclusive_queries);
     assert_eq!(root_queries + timing["outside_smt"]["queries"]["sum"].as_u64().unwrap(), on_queries as u64);
-    assert!(timing["outcomes"].as_array().unwrap().iter().any(|row| row["outcome"] == "incompatible_state"));
+    let incompatible = SpeculativeRejectReason::IncompatibleState.to_string();
+    assert!(outcomes.iter().any(|row| row["outcome"] == incompatible));
     assert_eq!(measured["differences"]["concrete_required"], 1);
-    assert_eq!(measured["keys"][0]["key"]["slot"]["name"], "diagnostic_slot");
+    let cause = measured["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"]["difference"] == "concrete_required")
+        .expect("必须保留实际拒绝的槽位诊断");
+    assert_eq!(cause["key"]["slot"]["name"], "diagnostic_slot");
     diag::configure("off").unwrap();
     assert_eq!(off.len(), 2);
     assert_eq!(on.len(), off.len());
@@ -4561,27 +5190,20 @@ fn merge_diagnostics_execution_is_observational() {
         );
     }
     shared.function_regions.lock().unwrap().clear();
-    // 一臂仍为原始 Uninit，正常初始化成为 Poison 后不能和字符串合流。
+    // 汇合后要读取这个槽。一臂仍为原始 Uninit，正常初始化成为 Poison 后不能和字符串合流。
     diag::configure("detail").unwrap();
     let uninit = vec![
         Instr::Jump(input(0), 3, info()),
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
         Instr::Goto(4),
         Instr::Copy(Loc::Id(slot), Exp::String("value".into()), info()),
-        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Id(slot), info()),
         Instr::End,
     ];
-    let result = paths_with_state(
-        uninit,
-        &shared,
-        1,
-        ExecutionLimits::default().with_path_merging(true),
-        crate::memory::Memory::new(),
-        |frame| {
-            frame.vars_mut().insert(slot, UVal::Uninit(&Ty::String));
-            frame.vars_mut().insert(RETURN, UVal::Init(Val::Bool(false)));
-        },
-    );
+    let result = paths_with_state(uninit, &shared, 1, limits.clone(), crate::memory::Memory::new(), |frame| {
+        frame.vars_mut().insert(slot, UVal::Uninit(&Ty::String));
+        frame.vars_mut().insert(RETURN, UVal::Init(Val::Bool(false)));
+    });
     assert_eq!(result.len(), 2);
     assert_eq!(diag::summary_for_test()["differences"]["init_mismatch"], 1);
     diag::configure("detail").unwrap();
@@ -4599,19 +5221,25 @@ fn merge_diagnostics_execution_is_observational() {
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
         Instr::End,
     ];
-    let result = paths_with_state(
-        nested,
-        &shared,
-        2,
-        ExecutionLimits::default().with_path_merging(true),
-        crate::memory::Memory::new(),
-        |frame| {
-            frame.vars_mut().insert(slot, UVal::Uninit(&Ty::I64));
+    let run_nested = |initial, limits| {
+        paths_with_state(nested.clone(), &shared, 2, limits, crate::memory::Memory::new(), |frame| {
+            frame.vars_mut().insert(slot, initial);
             frame.vars_mut().insert(RETURN, UVal::Init(Val::Bool(false)));
-        },
-    );
-    assert_eq!(result.len(), 3);
-    assert!(diag::summary_for_test()["propagated"].as_u64().unwrap() > 0, "嵌套失败必须区分根因和向外传播");
+        })
+    };
+    // 内层的 0 和 1 不能直接汇合。外层的未初始化 I64 可提供符号值，具体的 0 只能与 0 汇合。
+    for (initial, expected) in [(UVal::Uninit(&Ty::I64), 1), (UVal::Init(Val::I64(0)), 2)] {
+        diag::configure("off").unwrap();
+        let ordinary = run_nested(initial.clone(), limits.clone().with_path_merging(false));
+        let without_diagnostics = run_nested(initial.clone(), limits.clone());
+        diag::configure("detail").unwrap();
+        let result = run_nested(initial, limits.clone());
+        let diagnostics = diag::summary_for_test();
+        assert!(diagnostics["differences"]["local_join_rejected"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(diagnostics["propagated"], 0, "局部拒绝不应记作祖先的传播原因");
+        assert_eq!(equivalent_paths(&ordinary, &result, 2, true), (3, expected));
+        assert_eq!(equivalent_paths(&without_diagnostics, &result, 2, true), (expected, expected));
+    }
     diag::configure("detail").unwrap();
     shared.function_regions.lock().unwrap().clear();
     shared.registers.insert(slot, Ty::I64);
@@ -4619,7 +5247,7 @@ fn merge_diagnostics_execution_is_observational() {
         program,
         &shared,
         1,
-        ExecutionLimits::default().with_path_merging(true).with_region_global_state(true),
+        limits.clone().with_region_global_state(true),
         crate::memory::Memory::new(),
         |_| (),
     );
@@ -4681,3 +5309,1257 @@ fn dedup_executor_guard_change_prunes_poison_before_execution() {
     ];
     assert_eq!(differential(program, &shared, 1, true), (2, 1));
 }
+
+#[test]
+fn deferred_exit_merge_preserves_relation_and_dead_guard() {
+    const CHILD: &str = "ISLA_EXIT_CHECK_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        for enabled in ["0", "1"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "executor::tests::region_merge_tests::deferred_exit_merge_preserves_relation_and_dead_guard",
+                    "--nocapture",
+                ])
+                .env(CHILD, enabled)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    }
+    crate::config::RegionOptions { defer_exit_check: std::env::var(CHILD).unwrap() == "1", ..Default::default() }
+        .configure();
+    let shared = empty_shared_state();
+    // 内层否定条件与入口条件矛盾，其返回值必须永远不能被观察到。
+    let program = vec![
+        Instr::Jump(input(0), 3, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(8),
+        Instr::Jump(Exp::Call(Op::Not, vec![input(0)]), 6, info()),
+        Instr::Copy(Loc::Id(RETURN), input(1), info()),
+        Instr::Goto(8),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::Goto(8),
+        Instr::End,
+    ];
+    assert_eq!(differential(program, &shared, 2, true), (2, 1));
+}
+
+#[test]
+fn deferred_assert_obligation_keeps_safe_and_rejects_failing_arms() {
+    const CHILD: &str = "ISLA_ASSERT_OBLIGATION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "executor::tests::region_merge_tests::deferred_assert_obligation_keeps_safe_and_rejects_failing_arms",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    crate::config::RegionOptions { defer_exit_check: true, ..crate::config::RegionOptions::current().clone() }
+        .configure();
+    let mut shared = empty_shared_state();
+    shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
+    let tmp = test_name(1900);
+    let safe = vec![
+        Instr::Jump(input(0), 3, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(9),
+        Instr::Jump(Exp::Call(Op::Not, vec![input(0)]), 6, info()),
+        Instr::Copy(Loc::Id(RETURN), input(1), info()),
+        Instr::Goto(9),
+        Instr::PrimopBinary(
+            Loc::Id(tmp),
+            primop::pessimistic_assert::<B64>,
+            Exp::Bool(false),
+            Exp::String("死臂断言".into()),
+            info(),
+        ),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::Goto(9),
+        Instr::End,
+    ];
+    assert_eq!(differential(safe, &shared, 2, true), (2, 1));
+    let mut shared = empty_shared_state();
+    shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
+    let failing = vec![
+        Instr::Decl(tmp, Ty::Unit, info()),
+        Instr::Jump(input(0), 4, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(6),
+        Instr::PrimopBinary(
+            Loc::Id(tmp),
+            primop::pessimistic_assert::<B64>,
+            input(1),
+            Exp::String("可失败断言".into()),
+            info(),
+        ),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::End,
+    ];
+    let forked = paths(failing.clone(), &shared, 2, false);
+    let merged = paths(failing, &shared, 2, true);
+    equivalent_paths(&forked, &merged, 2, false);
+    assert!(
+        shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::SymbolicAssertion"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+}
+
+#[test]
+fn deferred_narrowing_merges_safe_arms_and_reexecutes_overflow() {
+    if !run_in_diagnostics_process(concat!(
+        module_path!(),
+        "::deferred_narrowing_merges_safe_arms_and_reexecutes_overflow"
+    )) {
+        return;
+    }
+    crate::config::RegionOptions { defer_exit_check: true, ..Default::default() }.configure();
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    for no_smt in [false, true] {
+        let mut config = Config::new();
+        config.solver_options.no_smt = no_smt;
+        let context = Context::new(config);
+        for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
+            for (structural, overflow) in [(true, false), (false, false), (false, true)] {
+                if no_smt && overflow {
+                    continue;
+                }
+                let slot = test_name(1840);
+                let program = vec![
+                    Instr::Jump(input(0), 3, info()),
+                    Instr::Copy(Loc::Id(RETURN), Exp::I64(0), info()),
+                    Instr::Goto(4),
+                    Instr::PrimopUnary(Loc::Id(RETURN), primop::unary_primops()["%i->%i64"], Exp::Id(slot), info()),
+                    Instr::End,
+                ];
+                let mut frame = make_frame(program);
+                let mut solver = Solver::new(&context);
+                let guard = solver.declare_const(smtlib::Ty::Bool, info());
+                let wide = if structural {
+                    let bits = solver.declare_bitvector(5, info());
+                    let zext = solver.define_const(Formula::ZeroExtend(123, Box::new(Formula::Var(bits))), info());
+                    solver.define_const(
+                        Formula::Bvsub(Box::new(Formula::Var(zext)), Box::new(smtlib::bits64(1, 128))),
+                        info(),
+                    )
+                } else {
+                    let raw = solver.declare_bitvector(128, info());
+                    let value = if overflow { 1 << 63 } else { 5 };
+                    solver.assert(Formula::Eq(Box::new(Formula::Var(raw)), Box::new(smtlib::bits64(value, 128))));
+                    raw
+                };
+                frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(guard)));
+                frame.vars_mut().insert(slot, UVal::Init(Val::Symbolic(wide)));
+                let mut limits = ExecutionLimits::default().with_path_merging(true);
+                limits.merge_strategy = strategy;
+                let state = TaskState::new().with_execution_limits(limits);
+                let shared = empty_shared_state();
+                let queue = Worker::new_lifo();
+                let sink = SingleForkSink { queue: &queue };
+                queue.push(frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)));
+                let before = crate::smt::test_query_count();
+                let mut merged = 0;
+                let mut normal = 0;
+                let mut errors = 0;
+                while let Some(mut task) = queue.pop() {
+                    let mut solver = Solver::from_checkpoint(&context, task.checkpoint);
+                    if let Some((def, event)) = task.fork_cond {
+                        solver.add_event(event);
+                        solver.add(def);
+                    }
+                    let mut frame = unfreeze_frame(&task.frame);
+                    match run_loop(
+                        0,
+                        task.id,
+                        &mut task.fraction,
+                        PathTimeout::unlimited(),
+                        None,
+                        &sink,
+                        &mut frame,
+                        &state,
+                        &shared,
+                        &mut solver,
+                    ) {
+                        Ok(Run::Finished(_)) => {
+                            normal += 1;
+                            merged += usize::from(!frame.region_merge_records().is_empty());
+                        }
+                        Err(ExecError::Overflow) => errors += 1,
+                        Ok(_) => panic!("区域窄化应运行到终态"),
+                        Err(error) => panic!("区域窄化产生意外错误：{error:?}"),
+                    }
+                }
+                assert_eq!((normal, merged, errors), (1, usize::from(!overflow), usize::from(overflow)));
+                if no_smt {
+                    assert_eq!(crate::smt::test_query_count(), before);
+                }
+            }
+        }
+    }
+}
+
+// 区域配置按进程冻结；每项回归独立子进程，不污染并行区域套件。
+fn dead_arm_candidate_child(test: &str) -> bool {
+    const CHILD: &str = "ISLA_DEAD_ARM_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        crate::config::RegionOptions { defer_exit_check: true, ..crate::config::RegionOptions::current().clone() }
+            .configure();
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("executor::tests::region_merge_tests::{test}"), "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+// 每轮先检查死臂，再检查匹配/提前返回。后续轮的死臂只能限制继续前沿。
+fn dead_arm_three_round_program() -> Vec<Instr<Name, B64>> {
+    let counter = test_name(1910);
+    let unit = test_name(1911);
+    let at = |n| Exp::Call(Op::Eq, vec![Exp::Id(counter), Exp::I128(n)]);
+    let select = |offset| {
+        let term = |n| Exp::Call(Op::And, vec![at(n), input(offset + n as u32)]);
+        Exp::Call(Op::Or, vec![term(0), Exp::Call(Op::Or, vec![term(1), term(2)])])
+    };
+    vec![
+        Instr::Init(counter, Ty::I128, Exp::I128(0), info()),
+        Instr::Decl(unit, Ty::Unit, info()),
+        Instr::Jump(at(3), 14, info()),
+        Instr::Jump(select(0), 11, info()),
+        Instr::Jump(select(3), 16, info()),
+        Instr::PrimopBinary(
+            Loc::Id(counter),
+            primop::binary_primops()["add_int"],
+            Exp::Id(counter),
+            Exp::I128(1),
+            info(),
+        ),
+        Instr::Goto(2),
+        Instr::Arbitrary,
+        Instr::Arbitrary,
+        Instr::Arbitrary,
+        Instr::Arbitrary,
+        Instr::PrimopBinary(
+            Loc::Id(unit),
+            primop::optimistic_assert::<B64>,
+            Exp::Bool(false),
+            Exp::String("常量假死臂".into()),
+            info(),
+        ),
+        Instr::Goto(18),
+        Instr::Arbitrary,
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(18),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::Goto(18),
+        Instr::End,
+    ]
+}
+
+#[test]
+fn deferred_dead_arm_three_rounds_equivalent() {
+    if !dead_arm_candidate_child("deferred_dead_arm_three_rounds_equivalent") {
+        return;
+    }
+    let mut shared = empty_shared_state();
+    shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
+    let program = dead_arm_three_round_program();
+    let run = |merge| {
+        paths_with_state(
+            program.clone(),
+            &shared,
+            6,
+            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            crate::memory::Memory::new(),
+            |_| (),
+        )
+    };
+    let forked = run(false);
+    let merged = run(true);
+    assert!(forked.iter().all(|p| matches!(p.value, Val::Bool(_) | Val::Symbolic(_))), "枚举返回必须为布尔");
+    assert!(merged.iter().all(|p| matches!(p.value, Val::Bool(_) | Val::Symbolic(_))), "候选回退不得留下Unit返回");
+    equivalent_paths(&forked, &merged, 6, false);
+    assert_eq!(merged.len(), 1, "三轮必须实际合并，不能靠普通枚举掩盖回退");
+    assert!(!merged[0].records.is_empty(), "三轮的返回前沿必须包含已提交合并记录");
+    assert_eq!(
+        shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::SymbolicAssertion"]
+            .as_u64()
+            .unwrap_or(0),
+        0
+    );
+}
+
+#[test]
+fn deferred_dead_arm_write_after_assertion_still_rejected() {
+    if !dead_arm_candidate_child("deferred_dead_arm_write_after_assertion_still_rejected") {
+        return;
+    }
+    let mut shared = empty_shared_state();
+    shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
+    let unit = test_name(1920);
+    for condition in [input(1)] {
+        let mut frame = make_frame(vec![
+            Instr::Jump(input(0), 3, info()),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+            Instr::Goto(6),
+            Instr::PrimopBinary(
+                Loc::Id(unit),
+                primop::optimistic_assert::<B64>,
+                condition,
+                Exp::String("写出前断言".into()),
+                info(),
+            ),
+            Instr::PrimopVariadic(Loc::Id(unit), primop::variadic_primops()["platform_write_mem"], Vec::new(), info()),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+            Instr::End,
+        ]);
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::new(&ctx);
+        let guard = solver.declare_const(smtlib::Ty::Bool, info());
+        let before = solver.trace().to_vec().len();
+        let state = TaskState::new()
+            .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(true));
+        let queue = Worker::new_lifo();
+        let sink = SingleForkSink { queue: &queue };
+        let outcome = region_merge::try_region(
+            guard,
+            3,
+            0,
+            TaskId::fresh(),
+            &mut Fraction::one(),
+            PathTimeout::unlimited(),
+            None,
+            &sink,
+            &mut frame,
+            &state,
+            &shared,
+            &mut solver,
+            info(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, region_merge::RegionResult::Rejected));
+        assert!(frame.region_merge_records().is_empty());
+        assert_eq!(solver.transaction_depth(), 0);
+        assert_eq!(solver.trace().to_vec().len(), before, "拒绝必须回滚，不能发布写出");
+    }
+    assert!(
+        shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::StateEffect"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+}
+
+#[test]
+fn deferred_dead_arm_early_return_keeps_later_false_arm_input() {
+    if !dead_arm_candidate_child("deferred_dead_arm_early_return_keeps_later_false_arm_input") {
+        return;
+    }
+    let shared = empty_shared_state();
+    let program = dead_arm_three_round_program();
+    let run = |merge| {
+        paths_with_state(
+            program.clone(),
+            &shared,
+            6,
+            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+            crate::memory::Memory::new(),
+            |_| (),
+        )
+    };
+    let forked = run(false);
+    let merged = run(true);
+    assert!(forked.iter().all(|p| matches!(p.value, Val::Bool(_) | Val::Symbolic(_))), "枚举返回必须为布尔");
+    assert!(merged.iter().all(|p| matches!(p.value, Val::Bool(_) | Val::Symbolic(_))), "候选回退不得留下Unit返回");
+    equivalent_paths(&forked, &merged, 6, false);
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::new(&context);
+    let inputs: Vec<_> = (0..6).map(|_| solver.declare_const(smtlib::Ty::Bool, info())).collect();
+    // 第0轮匹配并返回；第1轮的死臂不可误删这个输入。
+    for (sym, value) in inputs.iter().zip([false, true, false, true, false, false]) {
+        solver.assert(smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(*sym)), Box::new(smtlib::Exp::Bool(value))));
+    }
+    for paths in [&forked, &merged] {
+        let conditions = paths.iter().map(|path| import(path, &inputs, &mut solver).0).collect::<Vec<_>>();
+        let domain =
+            conditions.into_iter().fold(smtlib::Exp::Bool(false), |a, b| smtlib::Exp::Or(Box::new(a), Box::new(b)));
+        assert!(solver.check_sat_with(&domain, info()).is_sat().unwrap(), "前轮提前返回必须保留");
+    }
+    assert_eq!(merged.len(), 1, "必须实际合并后验证完整到达守卫");
+}
+
+#[test]
+fn deferred_dead_arm_symbolic_obligation_unchanged() {
+    if !dead_arm_candidate_child("deferred_dead_arm_symbolic_obligation_unchanged") {
+        return;
+    }
+    std::env::set_var("ISLA_ASSERT_OBLIGATION_CHILD", "1");
+    deferred_assert_obligation_keeps_safe_and_rejects_failing_arms();
+}
+
+/// 每臂一万步；默认预算无法完成，关闭后必须保留全部输入和返回关系。
+#[test]
+fn region_merge_configurable_budget_long_region_equivalence() {
+    let length = 10_000;
+    let mut code = vec![Instr::Jump(input(0), length + 2, info())];
+    code.extend((0..length).map(|_| Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info())));
+    code.push(Instr::Goto(2 * length + 2));
+    code.extend((0..length).map(|_| Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info())));
+    code.push(Instr::End);
+    let forked = paths(code.clone(), &empty_shared_state(), 1, false);
+    for budget in [None, Some(8192), Some(32768), Some(-1)] {
+        let mut shared = empty_shared_state();
+        shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
+        let config = crate::config::ExecutionLimitsConfig {
+            path_merge: crate::config::PathMergeConfig {
+                enabled: Some(true),
+                step_budget: budget,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let limits = ExecutionLimits::default().with_config(&config, &shared.symtab);
+        let merged = paths_with_state(code.clone(), &shared, 1, limits, crate::memory::Memory::new(), |_| ());
+        let enough = matches!(budget, None | Some(-1 | 32768));
+        assert_eq!(merged.len(), if enough { 1 } else { 2 }, "budget={budget:?}");
+        let report = shared.execution_stats.merge_json();
+        assert_eq!(
+            report["failure_reasons"]["SpeculativeRejectReason::StepBudget"].as_u64().unwrap_or(0),
+            if enough { 0 } else { 1 }
+        );
+        assert_eq!(report["successes"].as_u64().unwrap(), if enough { 1 } else { 0 });
+        if enough {
+            assert!(!merged[0].records.is_empty());
+        }
+        equivalent_paths(&forked, &merged, 1, true);
+    }
+}
+
+// T1–T5 在独立进程中比较未配置、显式关闭和开启，配置直接通过 RegionOptions 安装。
+fn lazy_scope_child(test: &str) -> Option<bool> {
+    const CHILD: &str = "ISLA_LAZY_SCOPE_TEST_CHILD";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let mut options = crate::config::RegionOptions { defer_exit_check: true, ..Default::default() };
+        match mode.as_str() {
+            "default" => (),
+            "false" => options.lazy_z3_scope = false,
+            "true" => options.lazy_z3_scope = true,
+            _ => panic!("未知测试配置"),
+        }
+        options.configure();
+        return Some(options.lazy_z3_scope);
+    }
+    for mode in ["default", "false", "true"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("executor::tests::region_merge_tests::{test}"), "--nocapture"])
+            .env(CHILD, mode)
+            .env("ISLA_DEAD_ARM_TEST_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "模式{mode}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    None
+}
+
+#[test]
+fn lazy_scope_t1_loop_match_equivalence() {
+    if lazy_scope_child("lazy_scope_t1_loop_match_equivalence").is_none() {
+        return;
+    }
+    deferred_dead_arm_three_rounds_equivalent();
+}
+
+#[test]
+fn lazy_scope_t2_early_return_full_guard() {
+    if lazy_scope_child("lazy_scope_t2_early_return_full_guard").is_none() {
+        return;
+    }
+    deferred_dead_arm_early_return_keeps_later_false_arm_input();
+}
+
+#[test]
+fn lazy_scope_t3_query_exit_materialization() {
+    let Some(lazy) = lazy_scope_child("lazy_scope_t3_query_exit_materialization") else {
+        return;
+    };
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let a = solver.declare_const(smtlib::Ty::Bool, info());
+    let b = solver.declare_const(smtlib::Ty::Bool, info());
+    let root = solver.start_transaction();
+    solver.with_deferred_region_queries(|solver| {
+        solver.start_transaction_with_guard(Some(Formula::Var(a)));
+        assert_eq!(
+            solver.probe_transaction_snapshot()["native_condition_scopes"],
+            usize::from(!lazy),
+            "延迟路径不应创建 native scope"
+        );
+        solver.assert(Formula::Var(b));
+        assert_eq!(
+            solver.check_sat(info()),
+            crate::smt::SmtResult::Unproven(crate::error::SmtError::DeferredQuery {
+                source_loc: info(),
+                purpose: "model_or_general"
+            }),
+            "defer 必需查询仍拒绝"
+        );
+    });
+    // 离开 defer，臂仍活跃：差异检查必须同时看到创建时的 a 与缓冲的 b。
+    let expected = Formula::And(Box::new(Formula::Var(a)), Box::new(Formula::Var(b)));
+    assert_eq!(solver.check_sat_with(&Formula::Not(Box::new(expected)), info()), crate::smt::SmtResult::Unsat);
+    solver.commit_transaction();
+    // 臂提交后只约束 a→b，不得遗留无条件 a。
+    let outside = Formula::And(
+        Box::new(Formula::Not(Box::new(Formula::Var(a)))),
+        Box::new(Formula::Not(Box::new(Formula::Var(b)))),
+    );
+    assert_eq!(solver.check_sat_with(&outside, info()), crate::smt::SmtResult::Sat);
+    solver.rollback_transaction(root);
+    assert_eq!(solver.transaction_depth(), 0);
+}
+
+#[test]
+fn lazy_scope_t4_effect_and_obligation_unchanged() {
+    if lazy_scope_child("lazy_scope_t4_effect_and_obligation_unchanged").is_none() {
+        return;
+    }
+    deferred_dead_arm_write_after_assertion_still_rejected();
+    deferred_dead_arm_symbolic_obligation_unchanged();
+}
+
+#[test]
+fn lazy_scope_t5_native_pairing_and_guard_binding() {
+    let Some(lazy) = lazy_scope_child("lazy_scope_t5_native_pairing_and_guard_binding") else {
+        return;
+    };
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let a = solver.declare_const(smtlib::Ty::Bool, info());
+    let root = solver.start_transaction();
+    let native = solver.start_transaction_with_guard(Some(Formula::Var(a)));
+    assert_eq!(
+        solver.probe_transaction_snapshot()["native_condition_scopes"],
+        1,
+        "即使 lazy 开启，defer 外仍创建 native scope"
+    );
+    solver.with_deferred_region_queries(|solver| {
+        // 创建时是 native，关闭时在 defer 内，仍须 pop。
+        solver.rollback_transaction(native);
+        solver.with_transaction_condition(&Formula::Var(a), |solver| {
+            let arm = solver.start_transaction_with_guard(Some(Formula::Var(a)));
+            solver.add(smtlib::Def::DefineConst(a, Formula::Bool(false)));
+            solver.rollback_transaction(arm);
+            assert_eq!(solver.probe_transaction_snapshot()["native_condition_scopes"], usize::from(!lazy));
+        });
+    });
+    // 内层改绑回滚后，原始 a 两值都可达。
+    assert_eq!(solver.check_sat_with(&Formula::Var(a), info()), crate::smt::SmtResult::Sat);
+    assert_eq!(solver.check_sat_with(&Formula::Not(Box::new(Formula::Var(a))), info()), crate::smt::SmtResult::Sat);
+    let arm = solver.with_deferred_region_queries(|solver| {
+        let arm = solver.start_transaction_with_guard(Some(Formula::Var(a)));
+        solver.add(smtlib::Def::DefineConst(a, Formula::Bool(false)));
+        arm
+    });
+    assert_eq!(solver.check_sat(info()), crate::smt::SmtResult::Sat, "延迟 guard 须保持创建时绑定");
+    solver.rollback_transaction(arm);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        solver.with_deferred_region_queries(|solver| {
+            solver.with_transaction_condition(&Formula::Var(a), |solver| {
+                solver.start_transaction_with_guard(Some(Formula::Var(a)));
+                panic!("验证嵌套 scope 的异常清理");
+            });
+        })
+    }));
+    assert!(caught.is_err());
+    assert_eq!(solver.transaction_depth(), 1);
+    solver.rollback_transaction(root);
+    assert_eq!(solver.check_sat_with(&Formula::Not(Box::new(Formula::Var(a))), info()), crate::smt::SmtResult::Sat);
+}
+
+#[path = "flat_region_merge_tests.rs"]
+mod flat_region_merge_tests;
+#[test]
+fn region_util_default_step_budget_is_unlimited() {
+    assert_eq!(TaskState::<B64>::new().region_step_budget(), None);
+    assert_eq!(ExecutionLimits::default().region_step_budget, None);
+    let mut config = crate::config::ExecutionLimitsConfig::default();
+    config.path_merge.step_budget = Some(8192);
+    assert_eq!(ExecutionLimits::default().with_config(&config, &Symtab::new()).region_step_budget, Some(8192));
+}
+
+#[test]
+fn region_util_depth_above_sixteen_keeps_all_input_behavior() {
+    const CHILD: &str = "REGION_UTIL_DEPTH_TEST_CHILD";
+    let Ok(mode) = std::env::var(CHILD) else {
+        for mode in ["default", "16", "32", "64", "-1"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "executor::tests::region_merge_tests::region_util_depth_above_sixteen_keeps_all_input_behavior",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+    run_deep_region_test(move || check_region_util_depth(mode));
+}
+
+fn check_region_util_depth(mode: String) {
+    let mut options = crate::config::RegionOptions::default();
+    if mode != "default" {
+        options.max_merge_depth = Some(mode.parse().unwrap());
+    }
+    options.configure();
+    fn emit(level: u32, code: &mut Vec<Instr<Name, B64>>) {
+        let branch = code.len();
+        code.push(Instr::Jump(input(level), 0, info()));
+        if level < 39 {
+            emit(level + 1, code);
+        } else {
+            code.push(Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()));
+        }
+        let end = code.len();
+        code.push(Instr::Goto(0));
+        let taken = code.len();
+        code.push(Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()));
+        code[branch] = Instr::Jump(input(level), taken, info());
+        code[end] = Instr::Goto(code.len());
+    }
+    let mut code = Vec::new();
+    emit(0, &mut code);
+    code.push(Instr::End);
+    let shared = empty_shared_state();
+    let forked = paths(code.clone(), &shared, 40, false);
+    let merged = paths(code, &shared, 40, true);
+    equivalent_paths(&forked, &merged, 40, true);
+    assert_eq!(forked.len(), 41);
+    let depth = merged.iter().flat_map(|p| p.records.iter()).map(|r| r.depth).max().unwrap();
+    eprintln!("模式={mode} 普通路径={} 合并路径={} 最大深度={depth}", forked.len(), merged.len());
+    if mode == "16" || mode == "32" {
+        assert!(merged.len() > 1);
+        assert!(depth <= mode.parse::<usize>().unwrap());
+    } else {
+        assert_eq!(merged.len(), 1);
+        assert_eq!(depth, 40);
+    }
+}
+
+#[test]
+fn no_smt_stage1_synthetic_jump_keeps_full_guards() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    for skip in [false, true] {
+        let mut cfg = Config::new();
+        cfg.solver_options.skip_branch_checks = skip;
+        let context = Context::new(cfg);
+        let mut solver = Solver::<B64>::new(&context);
+        let condition = solver.declare_const(smtlib::Ty::Bool, info());
+        solver.assert(smtlib::Exp::Var(condition));
+        let mut frame = make_frame(vec![
+            Instr::Jump(input(0), 3, info()),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+            Instr::Goto(4),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+            Instr::End,
+        ]);
+        frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
+        let state = TaskState::new();
+        let shared = empty_shared_state();
+        let queue = Worker::new_lifo();
+        assert!(matches!(
+            run_loop(
+                0,
+                TaskId::fresh(),
+                &mut Fraction::one(),
+                PathTimeout::unlimited(),
+                None,
+                &SingleForkSink { queue: &queue },
+                &mut frame,
+                &state,
+                &shared,
+                &mut solver
+            ),
+            Ok(Run::Finished(_))
+        ));
+        assert_eq!(queue.is_empty(), !skip);
+        if skip {
+            let child = queue.pop().unwrap();
+            let Some((Def::Assert(guard), _)) = child.fork_cond else { panic!("候选必须保留分叉守卫") };
+            let verification = Context::new(Config::new());
+            let mut replay = Solver::from_checkpoint(&verification, child.checkpoint);
+            replay.assert(guard);
+            assert_eq!(replay.check_sat(info()), SmtResult::Unsat);
+            // 子任务是未剪枝的不可行臂；完整前态和负守卫必须留下矛盾。
+            assert_eq!(solver.check_sat(info()), SmtResult::Sat);
+        }
+    }
+}
+
+#[test]
+fn no_smt_candidate_merge_does_not_check_assertion_or_exit() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let mut cfg = Config::new();
+    cfg.solver_options.no_smt = true;
+    let context = Context::new(cfg);
+    let mut solver = Solver::<B64>::new(&context);
+    let condition = solver.declare_const(smtlib::Ty::Bool, info());
+    let mut frame = make_frame(vec![
+        Instr::Jump(input(0), 3, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(4),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::End,
+    ]);
+    frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
+    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let shared = empty_shared_state();
+    let queue = Worker::new_lifo();
+    assert!(matches!(
+        run_loop(
+            0,
+            TaskId::fresh(),
+            &mut Fraction::one(),
+            PathTimeout::unlimited(),
+            None,
+            &SingleForkSink { queue: &queue },
+            &mut frame,
+            &state,
+            &shared,
+            &mut solver
+        ),
+        Ok(Run::Finished(_))
+    ));
+    assert_eq!(crate::smt::path_smt_stats().calls, 0);
+    assert!(queue.is_empty());
+    assert!(!frame.region_merge_records().is_empty());
+    assert!(!solver.has_stashed_model());
+}
+
+/// 部分提交开关的缺省回归基线：根出口认证失败仍须整根回滚。
+/// 后续仅在显式开启开关的独立夹具中改为检查 Separate 发布的前沿。
+#[test]
+fn partial_commit_default_keeps_root_exit_rollback() {
+    if !dead_arm_candidate_child("partial_commit_default_keeps_root_exit_rollback") {
+        return;
+    }
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.skip_branch_checks = true;
+    config.solver_options.skip_bool_proofs = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let condition = solver.declare_const(smtlib::Ty::Bool, info());
+    solver.assert(smtlib::Exp::Bool(false));
+    let mut frame = make_frame(vec![
+        Instr::Jump(input(0), 3, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(4),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::End,
+    ]);
+    frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
+    let original_vars = frame.vars().clone();
+    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let mut shared = empty_shared_state();
+    shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
+    let queue = Worker::new_lifo();
+    let result = region_merge::try_region(
+        condition,
+        3,
+        0,
+        TaskId::fresh(),
+        &mut Fraction::one(),
+        PathTimeout::unlimited(),
+        None,
+        &SingleForkSink { queue: &queue },
+        &mut frame,
+        &state,
+        &shared,
+        &mut solver,
+        info(),
+    );
+    assert!(matches!(result, Ok(region_merge::RegionResult::Rejected)), "必须拒绝推演");
+    assert_eq!(
+        shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::ExitUnsat"].as_u64(),
+        Some(1),
+        "必须在不可满足出口处拒绝：{}",
+        shared.execution_stats.merge_json()
+    );
+    assert_eq!(frame.pc, 0, "拒绝后必须恢复入口执行位置");
+    assert_eq!(frame.vars().len(), original_vars.len(), "拒绝后不能留下推演绑定");
+    for (name, value) in &original_vars {
+        if let UVal::Init(value) = value {
+            assert!(
+                matches!(frame.vars().get(name), Some(UVal::Init(actual)) if actual == value),
+                "拒绝后不能留下已回滚定义的新符号"
+            );
+        }
+    }
+    assert!(frame.region_merge_records().is_empty());
+    assert_eq!(solver.transaction_depth(), 0);
+    // 普通执行接续仍须保留原始输入声明，不能因推演污染而缺声明。
+    let resumed = run_loop(
+        0,
+        TaskId::fresh(),
+        &mut Fraction::one(),
+        PathTimeout::unlimited(),
+        None,
+        &SingleForkSink { queue: &queue },
+        &mut frame,
+        &state,
+        &shared,
+        &mut solver,
+    );
+    assert!(
+        matches!(resumed, Ok(Run::Finished(_)) | Err(ExecError::AssertionFailure(..))),
+        "普通执行只能正常结束或命中原断言"
+    );
+}
+
+#[path = "region_engine_tests.rs"]
+mod region_engine_tests;
+
+// 固定整改前的出口处理：相同IR在两种模式都合并，只有普通模式查询并取得认证。
+#[test]
+fn unify_characterization_region_exit_in_both_modes() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    for no_smt in [false, true] {
+        let mut cfg = Config::new();
+        cfg.solver_options.no_smt = no_smt;
+        let context = Context::new(cfg);
+        let mut solver = Solver::<B64>::new(&context);
+        let condition = solver.declare_const(smtlib::Ty::Bool, info());
+        let mut frame = make_frame(vec![
+            Instr::Jump(input(0), 3, info()),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+            Instr::Goto(4),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+            Instr::End,
+        ]);
+        frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
+        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+        let shared = empty_shared_state();
+        let queue = Worker::new_lifo();
+        crate::smt::reset_path_smt_stats();
+        assert!(matches!(
+            run_loop(
+                0,
+                TaskId::fresh(),
+                &mut Fraction::one(),
+                PathTimeout::unlimited(),
+                None,
+                &SingleForkSink { queue: &queue },
+                &mut frame,
+                &state,
+                &shared,
+                &mut solver
+            ),
+            Ok(Run::Finished(_))
+        ));
+        assert!(queue.is_empty());
+        assert!(!frame.region_merge_records().is_empty());
+        assert_eq!(crate::smt::path_smt_stats().calls == 0, no_smt);
+        assert_eq!(solver.has_stashed_model(), !no_smt);
+    }
+}
+
+#[path = "prune_constant_branch_tests.rs"]
+mod prune_constant_branch_tests;
+// 子进程只通过测试名称选择模式，不引入运行时环境变量。
+#[test]
+fn arm_error_leaf_modes() {
+    for mode in [
+        "normal",
+        "immediate_live",
+        "deferred_dead",
+        "deferred_live",
+        "nosmt",
+        "flat",
+        "disabled",
+        "structural_dead",
+        "rollback",
+    ] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("executor::tests::region_merge_tests::arm_error_leaf_{mode}_child"),
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{mode}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+#[test]
+fn arm_error_leaf_batches_check_each_full_guard_and_release_native_state() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "executor::tests::region_merge_tests::arm_error_leaf_batch_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+#[ignore]
+fn arm_error_leaf_batch_child() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Default);
+    crate::config::RegionOptions { arm_error_batch_size: 2.try_into().unwrap(), ..Default::default() }.configure();
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = info();
+    let input = solver.declare_const(smtlib::Ty::Bool, loc);
+    // 兄弟叶共享已冻结的类型和定义，再用自己的断言与同编号守卫覆盖后缀。
+    for _ in 0..128 {
+        solver.define_const(smtlib::Exp::Var(input), loc);
+    }
+    let mut work = (0, 0);
+    let entry = checkpoint(&mut solver);
+    let solvers_before = crate::smt::REPLAY_SOLVERS.get();
+    let mut queries = solver.arm_error_queries(4).unwrap();
+    work.0 += crate::smt::REPLAY_SOLVERS.get() - solvers_before;
+    for (index, (prefix, condition, expected)) in [
+        (true, true, SmtResult::Sat),
+        (false, false, SmtResult::Sat),
+        (false, true, SmtResult::Unsat),
+        (true, true, SmtResult::Sat),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let polarity = |positive| {
+            if positive {
+                smtlib::Exp::Var(input)
+            } else {
+                smtlib::Exp::Not(Box::new(smtlib::Exp::Var(input)))
+            }
+        };
+        let mut failed = Solver::from_checkpoint(&ctx, entry.clone());
+        failed.assert(polarity(prefix));
+        let guard = failed.define_const(polarity(condition), loc);
+        let failed_at = checkpoint(&mut failed);
+        let before = (crate::smt::REPLAY_SOLVERS.get(), crate::smt::REPLAY_SMT_EVENTS.get());
+        let checked = solver.check_arm_error(guard, &failed_at, loc, Some(&mut queries));
+        work.0 += crate::smt::REPLAY_SOLVERS.get() - before.0;
+        work.1 += crate::smt::REPLAY_SMT_EVENTS.get() - before.1;
+        assert_eq!(checked, Some(expected));
+        if index % 2 == 0 {
+            assert!(queries.used_for_last_check(), "错误叶应在批次求解器中检查");
+        }
+        assert_eq!(checked, solver.check_arm_error(guard, &failed_at, loc, None));
+        assert_eq!(queries.batch_released(), index % 2 == 1, "批满后应立即释放原生求解器");
+    }
+    assert_eq!(work, (1, 129 + 4 * 2), "认证求解器和 SMT 回放事件计数");
+    for batch in [None, Some(&mut queries)] {
+        crate::smt::test_queries::with_results([Some(z3_sys::Z3_L_UNDEF)], || {
+            assert!(solver.check_arm_error(input, &entry, loc, batch).unwrap().is_unknown());
+        });
+    }
+}
+
+fn arm_error_leaf_fixture(mode: &str) {
+    crate::config::RegionOptions {
+        arm_error_leaf: mode != "disabled",
+        defer_exit_check: mode.starts_with("deferred"),
+        no_smt: mode == "nosmt",
+        ..Default::default()
+    }
+    .configure();
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.no_smt = ["nosmt", "flat", "structural_dead", "rollback"].contains(&mode);
+    let ctx = Context::new(config);
+    let mut solver = Solver::<B64>::new(&ctx);
+    let condition = if mode == "structural_dead" {
+        solver.define_const(smtlib::Exp::Bool(false), info())
+    } else {
+        solver.declare_const(smtlib::Ty::Bool, info())
+    };
+    if !["immediate_live", "deferred_live", "nosmt", "flat"].contains(&mode) {
+        solver.assert(smtlib::Exp::Not(Box::new(smtlib::Exp::Var(condition))));
+    }
+    let read = |address| {
+        Instr::PrimopVariadic(
+            Loc::Id(test_name(999)),
+            primop::variadic_primops()["platform_read_mem"],
+            vec![Exp::Unit, Exp::I128(64), Exp::Bits(B64::new(address, 64)), Exp::I128(1)],
+            info(),
+        )
+    };
+    let mut frame = make_frame(vec![
+        Instr::Jump(input(0), 4, info()),
+        read(0x1000),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(7),
+        read(0x1008),
+        Instr::PrimopUnary(Loc::Id(RETURN), primop::not_bool::<B64>, Exp::I128(1), info()),
+        Instr::Goto(7),
+        Instr::End,
+    ]);
+    frame.memory_mut().add_symbolic_region(0x1000..0x1010);
+    frame.vars_mut().insert(test_name(999), UVal::Uninit(&Ty::Bits(8)));
+    frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
+    if mode == "rollback" {
+        // 先缓冲 then 的失败叶子，再由 else 的未实现调用触发整体拒绝。
+        // 使用已分类的真实原语构成错误，拒绝用运行时控制信号直接传给白名单。
+        let mut instrs = frame.instrs.to_vec();
+        instrs[1] = Instr::Copy(Loc::Id(RETURN), Exp::Id(test_name(7777)), info());
+        frame.instrs = Box::leak(instrs.into_boxed_slice());
+    }
+    let mut shared = empty_shared_state();
+    shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
+    let mut limits = ExecutionLimits::default().with_path_merging(true);
+    if mode == "flat" {
+        limits.merge_strategy = crate::config::MergeStrategy::Flat;
+    }
+    let state = TaskState::new().with_execution_limits(limits);
+    let queue = Worker::new_lifo();
+    let sink = SingleForkSink { queue: &queue };
+    let stats_sink = stats::StatsForkSink { inner: &sink, stats: &shared.execution_stats };
+    let result = region_merge::try_region(
+        condition,
+        4,
+        0,
+        TaskId::fresh(),
+        &mut Fraction::one(),
+        PathTimeout::unlimited(),
+        None,
+        &stats_sink,
+        &mut frame,
+        &state,
+        &shared,
+        &mut solver,
+        info(),
+    )
+    .unwrap();
+    if ["immediate_live", "deferred_live", "nosmt", "flat"].contains(&mode) {
+        assert!(matches!(result, region_merge::RegionResult::Merged));
+        let leaf = queue.pop().expect("可达失败必须保留为独立错误叶");
+
+        assert!(matches!(leaf.fork_cond, Some((_, Event::Fork(_, _, 0, _)))), "失败前沿须走真实分叉提交接口");
+        let error_frame = unfreeze_frame(&leaf.frame);
+        assert!(matches!(error_frame.arm_error(), Some(ExecError::Type(..))));
+        assert_eq!(error_frame.arm_error_certified(), matches!(mode, "immediate_live" | "deferred_live"));
+        assert_ne!(error_frame.path_signature(), frame.path_signature(), "失败与正常前沿签名不可相同");
+        let checked_context = Context::new(Config::new());
+        let mut replay = Solver::from_checkpoint(&checked_context, leaf.checkpoint);
+        let addresses = |solver: &Solver<B64>| {
+            solver
+                .trace()
+                .to_vec()
+                .iter()
+                .filter_map(|event| match event {
+                    Event::ReadMem { address: Val::Bits(address), .. } => Some(address.lower_u64()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(addresses(&solver), [0x1000]);
+        assert_eq!(addresses(&replay), [0x1008]);
+        // 独立快照不应被正常域的 !condition 排除。
+        assert!(replay.check_sat(info()).is_sat().unwrap());
+        assert!(replay
+            .check_sat_with(&smtlib::Exp::Not(Box::new(smtlib::Exp::Var(condition))), info())
+            .is_unsat()
+            .unwrap());
+        assert!(queue.is_empty());
+    } else if ["normal", "deferred_dead", "structural_dead"].contains(&mode) {
+        assert!(matches!(result, region_merge::RegionResult::Merged), "不可行错误臂应在出口丢弃");
+        assert!(queue.is_empty());
+    } else {
+        assert!(matches!(result, region_merge::RegionResult::Rejected), "关闭错误叶或整次事务拒绝时不交付缓冲错误");
+        assert!(queue.is_empty());
+        assert_eq!(frame.pc, 0);
+    }
+}
+#[test]
+#[ignore]
+fn arm_error_leaf_normal_child() {
+    arm_error_leaf_fixture("normal")
+}
+#[test]
+#[ignore]
+fn arm_error_leaf_immediate_live_child() {
+    arm_error_leaf_fixture("immediate_live")
+}
+
+#[test]
+#[ignore]
+fn arm_error_leaf_deferred_dead_child() {
+    arm_error_leaf_fixture("deferred_dead")
+}
+#[test]
+#[ignore]
+fn arm_error_leaf_deferred_live_child() {
+    arm_error_leaf_fixture("deferred_live")
+}
+#[test]
+#[ignore]
+fn arm_error_leaf_nosmt_child() {
+    arm_error_leaf_fixture("nosmt")
+}
+#[test]
+#[ignore]
+fn arm_error_leaf_disabled_child() {
+    arm_error_leaf_fixture("disabled")
+}
+
+#[test]
+#[ignore]
+fn arm_error_leaf_structural_dead_child() {
+    arm_error_leaf_fixture("structural_dead")
+}
+
+#[test]
+#[ignore]
+fn arm_error_leaf_rollback_child() {
+    arm_error_leaf_fixture("rollback")
+}
+
+#[test]
+#[ignore]
+fn arm_error_leaf_flat_child() {
+    arm_error_leaf_fixture("flat")
+}
+
+#[path = "region_concrete_values_tests.rs"]
+mod region_concrete_values_tests;
+#[path = "region_consumer_tests.rs"]
+mod region_consumer_tests;
+
+#[test]
+fn region_merge_checks_callee_state_effect_when_reached() {
+    use crate::config::ExecutionLimitsConfig;
+
+    let mut shared = empty_shared_state();
+    let library = ExecutionLimits::default();
+    assert!(!library.path_merging);
+    assert!(library.defer_call_effect_checks);
+    let defaults = ExecutionLimitsConfig::default();
+    for config in [None, Some(&defaults)] {
+        let limits = ExecutionLimits::for_symbolic_dag(config, &shared.symtab);
+        assert!(limits.path_merging && limits.defer_call_effect_checks);
+    }
+    let callee = helper(&mut shared);
+    let (params, ty, body) = shared.functions.get_mut(&callee).unwrap();
+    let argument = params[0].0;
+    let print = primop::unary_primops()["print"];
+    let action = Instr::PrimopUnary(Loc::Id(RETURN), print, Exp::String("不应输出".into()), info());
+    *body = Box::leak(
+        vec![
+            Instr::Jump(Exp::Id(argument), 2, info()),
+            Instr::Goto(3),
+            action.clone(),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+            Instr::End,
+        ]
+        .into_boxed_slice(),
+    );
+    let (params, ty) = (params.clone(), *ty);
+    let wrapper = shared.symtab.intern("zregion_effect_wrapper");
+    let wrapper_body = Box::leak(
+        vec![Instr::Call(Loc::Id(RETURN), false, callee, vec![Exp::Id(argument)], info()), Instr::End]
+            .into_boxed_slice(),
+    );
+    shared.functions.insert(wrapper, (params, ty, wrapper_body));
+
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    for strategy in ["recursive", "flat"] {
+        for no_smt in [false, true] {
+            for (option, effect, merge) in [
+                ("defer_call_effect_checks = false", Some(false), false),
+                ("", Some(false), true),
+                ("defer_call_effect_checks = true", Some(true), false),
+                ("defer_call_effect_checks = true", None, false),
+            ] {
+                let toml = format!("[path_merge]\nstrategy = \"{strategy}\"\n{option}");
+                let config: ExecutionLimitsConfig = toml::from_str(&toml).unwrap();
+                let limits = ExecutionLimits::default().with_config(&config, &shared.symtab);
+                let handler = ExecutionLimitHandler::new(&limits);
+                let mut solver_config = Config::new();
+                solver_config.solver_options.no_smt = no_smt;
+                let context = Context::new(solver_config);
+                let mut solver = Solver::new(&context);
+                let condition = solver.declare_const(smtlib::Ty::Bool, info());
+                let mut frame = make_frame(vec![
+                    Instr::Jump(input(0), 3, info()),
+                    Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+                    Instr::Goto(4),
+                    effect.map_or_else(
+                        || action.clone(),
+                        |reaches| Instr::Call(Loc::Id(RETURN), false, wrapper, vec![Exp::Bool(reaches)], info()),
+                    ),
+                    Instr::End,
+                ]);
+                let result =
+                    merge_region_for_test(condition, 3, &mut frame, &shared, &mut solver, info(), Some(&handler), None)
+                        .unwrap();
+                assert_eq!(result, merge.then_some(4), "{strategy} no_smt={no_smt} {option} effect={effect:?}");
+                if !merge {
+                    assert!(frame.region_merge_records().is_empty());
+                    assert_eq!(frame.pc, 0, "原推演回滚到分支入口");
+                }
+            }
+        }
+    }
+}
+
+#[path = "region_union_width_tests.rs"]
+mod region_union_width_tests;
+
+#[path = "region_prefix_commit_tests.rs"]
+mod region_prefix_commit_tests;

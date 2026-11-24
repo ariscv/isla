@@ -92,7 +92,16 @@ impl Dependencies {
             Val::Vector(values) | Val::List(values) => {
                 values.iter().fold(Exp::Bool(true), |a, v| and(a, self.value(v)))
             }
-            Val::SymbolicCtor(..) => Exp::Bool(false),
+            Val::Guarded(guard, values) => {
+                let active = Exp::Ite(
+                    Box::new(Exp::Var(*guard)),
+                    Box::new(self.value(&values.0)),
+                    Box::new(self.value(&values.1)),
+                )
+                .eval();
+                and(self.symbol(*guard), active)
+            }
+            Val::SymbolicCtor(..) | Val::Poison => Exp::Bool(false),
             _ => value.symbolic_variables().into_iter().fold(Exp::Bool(true), |a, symbol| and(a, self.symbol(symbol))),
         }
     }
@@ -100,7 +109,7 @@ impl Dependencies {
 
 fn simple<B: BV>(value: &Val<B>) -> bool {
     match value {
-        Val::SymbolicCtor(..) | Val::Poison => false,
+        Val::Guarded(..) | Val::SymbolicCtor(..) | Val::Poison => false,
         Val::Struct(fields) => fields.values().all(simple),
         Val::Ctor(_, value) => simple(value),
         Val::Vector(values) | Val::List(values) => values.iter().all(simple),
@@ -119,6 +128,9 @@ impl FastFacts {
         records: &[super::super::RegionMergeRecord<B>],
     ) -> Result<Self, ExecError> {
         assert_eq!(solver.transaction_depth(), 0);
+        if matches!(path.terminal, super::Terminal::ExecutionError { .. }) {
+            return Ok(Self { guard_unique: false, post_unique: false, simple_pre: false });
+        }
         let simple_pre = path.pre.values().all(simple);
         let mut dependencies = Dependencies {
             definitions: HashMap::new(),
@@ -170,7 +182,7 @@ impl FastFacts {
                 Exp::Bool(value) => Ok(value),
                 condition => match solver.check_sat_with(&Exp::Not(Box::new(condition)), SourceLoc::unknown()) {
                     SmtResult::Unsat => Ok(true),
-                    SmtResult::Sat | SmtResult::Unknown => Ok(false),
+                    SmtResult::Sat | SmtResult::Unproven(_) => Ok(false),
                     SmtResult::Error(error) => Err(ExecError::Smt(error)),
                 },
             }
@@ -245,6 +257,9 @@ impl<B: BV> SamplePath<B> {
         facts: &FastFacts,
         consume: impl FnMut(&mut Sample, &mut Model<B>) -> Result<(), ExecError>,
     ) -> Result<Option<JudgedSample>, ExecError> {
+        if matches!(self.terminal, super::Terminal::ExecutionError { .. }) {
+            return self.judge(solver, shared, input, records, signature, consume);
+        }
         let mut memory = BTreeMap::new();
         let mut functional = true;
         for cell in &input.pre_memory {
@@ -255,7 +270,14 @@ impl<B: BV> SamplePath<B> {
                 }
             }
         }
-        if !facts.is_complete() || !functional {
+        // 整段快档依赖每个读取字节均由入口前态决定。写后的读取由逐字节绑定认证，
+        // 包括旧缓存中仍声明快档可用的路径。
+        let mut writes = false;
+        let reads_after_writes = self.memory.iter().any(|event| {
+            writes |= event.is_memory_write();
+            writes && event.is_memory_read()
+        });
+        if !facts.is_complete() || !functional || reads_after_writes {
             return self.judge(solver, shared, input, records, signature, consume);
         }
         assert_eq!(solver.transaction_depth(), 0, "快档必须在路径结束后运行");
@@ -310,7 +332,7 @@ impl<B: BV> SamplePath<B> {
                 Ok(Some(self.concretize_judged(solver, shared, input.sample_id, records, signature, consume)?.0))
             }
             SmtResult::Unsat => Ok(None),
-            SmtResult::Unknown => Err(ExecError::Z3Unknown),
+            SmtResult::Unproven(error) => Err(ExecError::Unproven(error)),
             SmtResult::Error(error) => Err(ExecError::Smt(error)),
         }
     }

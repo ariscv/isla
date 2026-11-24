@@ -3,7 +3,7 @@
 //! 前半部分封装 thread-interrupt 状态与 watchdog；后半部分集中封装所有受保护的
 //! `Z3_*` 调用。local/thread-interrupt 的执行差异只在这些 wrapper 内选择。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::convert::TryInto;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -15,6 +15,9 @@ use z3_sys::{
 };
 
 use crate::error::SmtError;
+#[cfg(feature = "smt-thread-interrupt")]
+use crate::error::Z3Timeout;
+use crate::executor::stats::path_account;
 use crate::log;
 use crate::source_loc::SourceLoc;
 #[cfg(feature = "smt-thread-interrupt")]
@@ -42,7 +45,7 @@ pub(super) fn last_solver_query() -> (usize, usize) {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Z3TimeoutError {
     #[cfg_attr(not(feature = "smt-thread-interrupt"), allow(dead_code))]
-    Interrupted,
+    Interrupted(Duration),
 }
 
 #[cfg(feature = "smt-thread-interrupt")]
@@ -66,20 +69,107 @@ impl Z3InterruptHandle {
     }
 }
 
-static OPERATION_TIMEOUT: OnceLock<Duration> = OnceLock::new();
+static OPERATION_TIMEOUT: OnceLock<Option<Duration>> = OnceLock::new();
 
-/// 已配置的单次 SMT operation deadline；未配置 `--smt-timeout` 时为 `None`。
+/// 单次 SMT 调用的实际限时。直接调用构建无单次限时。
 pub fn configured_operation_timeout() -> Option<Duration> {
-    OPERATION_TIMEOUT.get().copied()
+    #[cfg(feature = "smt-thread-interrupt")]
+    {
+        // 非 isarch 入口未调用配置接口时沿用原线程中断策略。
+        OPERATION_TIMEOUT.get().copied().unwrap_or(Some(Duration::from_secs(60)))
+    }
+    #[cfg(not(feature = "smt-thread-interrupt"))]
+    {
+        None
+    }
 }
 
 // 每条路径的 SMT 调用统计。一个 worker 线程同一时刻只推进一条路径；调度器在 fork 时
 // 将其冻结到 Frame，并在任务恢复时写回这个线程局部变量。统计本身只有几个标量，始终开启。
 thread_local! {
     static PATH_SMT_STATS: RefCell<SmtCallStats> = const { RefCell::new(SmtCallStats::empty()) };
+    // 实际完成的查询属于当前线程，路径恢复和事务回滚不能抹去这部分工作。
+    static THREAD_SMT_CHECKS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// 有界短探针逐查询记录；开关关闭时不计算事件、时钟或快照。
+pub(crate) fn probe_query_timings_enabled() -> bool {
+    crate::config::RegionOptions::current().probe_query_timings
+}
+pub(crate) fn probe_query_event(event: impl FnOnce() -> serde_json::Value) {
+    if !probe_query_timings_enabled() {
+        return;
+    }
+    let _scope = path_account::Scope::enter(path_account::Category::Log);
+    static START: OnceLock<Instant> = OnceLock::new();
+    static EMITTED: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
+    let clock = START.get_or_init(Instant::now);
+    let event = event();
+    let (bucket, limit) = match event["type"].as_str() {
+        Some("check") => (0, 200_000),
+        Some("round") => (1, 8192),
+        _ => (2, 250_000),
+    };
+    let ordinal = EMITTED[bucket].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if ordinal <= limit {
+        let event = if ordinal == limit {
+            serde_json::json!({"type":"truncated", "bucket":bucket,"limit":limit})
+        } else {
+            event
+        };
+        eprintln!(
+            "{}",
+            serde_json::json!({"kind":"probe_query_event",
+            "wall_seconds":clock.elapsed().as_secs_f64(),
+            "thread":format!("{:?}",std::thread::current().id()), "event":event})
+        );
+    }
+}
+
+/// 并行错误叶先带回调用记录，由发布者按叶顺序计数和输出。
+#[derive(Clone, Copy)]
+pub(crate) struct ArmErrorSmtCall {
+    operation: SmtOperation,
+    source: SourceLoc,
+    wall: Duration,
+    timed_out: bool,
+}
+
+thread_local! {
+    static ARM_ERROR_CALL: Cell<Option<Option<ArmErrorSmtCall>>> = const { Cell::new(None) };
+}
+
+impl ArmErrorSmtCall {
+    pub(crate) fn capture<T>(check: impl FnOnce() -> T) -> (T, Option<Self>) {
+        assert!(ARM_ERROR_CALL.replace(Some(None)).is_none(), "错误叶只可登记一次调用");
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ARM_ERROR_CALL.set(None);
+            }
+        }
+        let _reset = Reset;
+        let result = check();
+        (result, ARM_ERROR_CALL.take().unwrap())
+    }
+
+    pub(crate) fn publish(self) {
+        record_path_smt_call(self.operation, self.source, self.wall, self.timed_out);
+    }
 }
 
 fn record_path_smt_call(operation: SmtOperation, source_loc: SourceLoc, wall: Duration, timed_out: bool) {
+    if let Some(previous) = ARM_ERROR_CALL.get() {
+        assert!(previous.is_none(), "单个错误叶只能触发一次增量 SMT 查询");
+        ARM_ERROR_CALL.set(Some(Some(ArmErrorSmtCall { operation, source: source_loc, wall, timed_out })));
+        return;
+    }
+    if matches!(operation, SmtOperation::CheckSat | SmtOperation::CheckSatAssuming) {
+        THREAD_SMT_CHECKS.with(|checks| checks.set(checks.get() + 1));
+        probe_query_event(
+            || serde_json::json!({"type":"check", "operation":format!("{operation:?}"), "seconds":wall.as_secs_f64(), "source":source_loc, "timed_out":timed_out}),
+        );
+    }
     PATH_SMT_STATS.with(|stats| stats.borrow_mut().record(operation, source_loc, wall, timed_out));
     crate::executor::stats::merge_timing::record_smt_call(operation, wall);
     // 只持久记录慢查询，避免全量SMT样本随长任务占用额外内存。
@@ -107,8 +197,13 @@ pub fn path_smt_stats() -> SmtCallStats {
     PATH_SMT_STATS.with(|stats| stats.borrow().clone())
 }
 
+pub(crate) fn thread_smt_check_count() -> u64 {
+    THREAD_SMT_CHECKS.with(Cell::get)
+}
+
 /// 用调度快照恢复当前线程正在推进的路径级 SMT 统计。
 pub fn restore_path_smt_stats(stats: SmtCallStats) {
+    probe_query_event(|| serde_json::json!({"type":"task_restore"}));
     PATH_SMT_STATS.with(|current| *current.borrow_mut() = stats)
 }
 
@@ -176,49 +271,45 @@ pub(super) fn take_smtperf_report() -> String {
     solve_timing_report(&timings)
 }
 
-#[cfg(feature = "smt-thread-interrupt")]
-fn operation_timeout() -> Duration {
-    OPERATION_TIMEOUT.get().copied().unwrap_or(Duration::from_secs(60))
-}
-
 pub fn configure_z3_timeout(timeout: Option<Duration>) {
     if let Some(timeout) = timeout {
-        assert!(!timeout.is_zero(), "Z3 timeout must be non-zero");
         assert!(timeout.as_millis() > 0, "Z3 timeout must be at least one millisecond");
-        if let Some(configured) = OPERATION_TIMEOUT.get() {
-            assert_eq!(*configured, timeout, "Z3 timeout was configured more than once with different values");
-        } else {
-            OPERATION_TIMEOUT.set(timeout).expect("Z3 timeout configuration changed concurrently");
-        }
     }
+    let configured = OPERATION_TIMEOUT.get_or_init(|| timeout);
+    assert_eq!(*configured, timeout, "Z3 timeout was configured more than once with different values");
 }
 
 pub(super) fn timeout_error(
     operation: SmtOperation,
     source_loc: SourceLoc,
     operation_wall: Duration,
+    limit: Duration,
     dump: Arc<TimeoutSmtDump>,
 ) -> SmtError {
     #[cfg(feature = "smt-thread-interrupt")]
     {
-        SmtError::Timeout(Arc::new(SmtTimeout {
+        SmtError::Z3Timeout(Z3Timeout::Interrupted(Arc::new(SmtTimeout {
             source_loc,
             operation,
-            limit: operation_timeout(),
+            query_purpose: crate::executor::stats::region_progress::query_label(),
+            limit,
             operation_wall,
             dump,
-        }))
+        })))
     }
     #[cfg(not(feature = "smt-thread-interrupt"))]
     {
-        drop((operation, source_loc, operation_wall, dump));
+        drop((operation, source_loc, operation_wall, limit, dump));
         panic!("local Z3 wrapper reported an interrupt")
     }
 }
 
 #[cfg(feature = "smt-thread-interrupt")]
 fn thread_interrupt_call<T>(context: Z3_context, call: impl FnOnce() -> T) -> Result<T, Z3TimeoutError> {
-    thread_interrupt_call_with_timeout(context, operation_timeout(), call)
+    match configured_operation_timeout() {
+        Some(timeout) => thread_interrupt_call_with_timeout(context, timeout, call),
+        None => Ok(call()),
+    }
 }
 
 #[cfg(feature = "smt-thread-interrupt")]
@@ -275,17 +366,30 @@ fn thread_interrupt_call_with_timeout<T>(
         result
     });
     if call_state.load(std::sync::atomic::Ordering::Acquire) == INTERRUPTING {
-        Err(Z3TimeoutError::Interrupted)
+        Err(Z3TimeoutError::Interrupted(duration))
     } else {
         Ok(result)
     }
 }
 
 macro_rules! interruptible_z3_call {
-    ($operation:expr, $source_loc:expr, $context:expr, $call:expr) => {{
+    ($operation:expr, $source_loc:expr, $context:expr, $formula_size:expr, $call:expr) => {{
         let started = Instant::now();
-        let result = interruptible_z3_call!($context, $call);
+        let account = path_account::Scope::smt(started);
+        let result = interruptible_z3_call!($context, {
+            let timer = crate::executor::stats::region_progress::WorkTimer::start(
+                if matches!($operation, SmtOperation::ModelEval) {
+                    crate::executor::stats::region_progress::WorkKind::ModelEval
+                } else {
+                    crate::executor::stats::region_progress::WorkKind::Z3Check
+                },
+            );
+            let value = $call;
+            drop(timer);
+            value
+        });
         let elapsed = started.elapsed();
+        account.finish_query(started, elapsed, $operation, $source_loc, $formula_size);
         record_path_smt_call($operation, $source_loc, elapsed, result.is_err());
         #[cfg(feature = "smtperf")]
         record_solve_result($operation, elapsed, &result);
@@ -303,6 +407,16 @@ macro_rules! interruptible_z3_call {
     }};
 }
 
+fn formula_size(context: Z3_context, solver: Z3_solver, assumptions: usize) -> (u32, usize) {
+    unsafe {
+        let vector = z3_sys::Z3_solver_get_assertions(context, solver);
+        z3_sys::Z3_ast_vector_inc_ref(context, vector);
+        let assertions = z3_sys::Z3_ast_vector_size(context, vector);
+        z3_sys::Z3_ast_vector_dec_ref(context, vector);
+        (assertions, assumptions)
+    }
+}
+
 #[allow(non_snake_case)]
 pub(super) fn timeout_Z3_solver_check(
     context: Z3_context,
@@ -315,18 +429,28 @@ pub(super) fn timeout_Z3_solver_check(
         TEST_QUERY_COUNT.with(|count| count.set(count.get() + 1));
         last.set(Some((solver as usize, assumptions.len())));
     });
+    #[cfg(test)]
+    if let Some(result) = super::test_queries::next() {
+        return Ok(result);
+    }
     let count = assumptions.len().try_into().expect("Z3 查询假设数量超出上限");
-    interruptible_z3_call!(SmtOperation::CheckSat, source_loc, context, unsafe {
-        if assumptions.is_empty() {
-            Z3_solver_check(context, solver)
-        } else {
-            Z3_solver_check_assumptions(context, solver, count, assumptions.as_ptr())
+    interruptible_z3_call!(
+        SmtOperation::CheckSat,
+        source_loc,
+        context,
+        || { Some(formula_size(context, solver, assumptions.len())) },
+        unsafe {
+            if assumptions.is_empty() {
+                Z3_solver_check(context, solver)
+            } else {
+                Z3_solver_check_assumptions(context, solver, count, assumptions.as_ptr())
+            }
         }
-    })
+    )
 }
 
 /// 带独立 deadline 的 `Z3_solver_check`：与全局 `--smt-timeout` 相互独立，
-/// 供需要单独预算的查询（如 solve-state 的路径终值物化）使用。未启用
+/// 供需要单独预算的查询（如 solve-state 的路径返回值具体化）使用。未启用
 /// `smt-thread-interrupt` 时无法中断，deadline 不生效。
 #[allow(non_snake_case)]
 pub(super) fn timeout_Z3_solver_check_deadline(
@@ -342,13 +466,23 @@ pub(super) fn timeout_Z3_solver_check_deadline(
         last.set(Some((solver as usize, assumptions.len())));
     });
     let started = Instant::now();
+    #[cfg(test)]
+    if let Some(result) = super::test_queries::next() {
+        return Ok(result);
+    }
     let count = assumptions.len().try_into().expect("Z3 查询假设数量超出上限");
+    let account = path_account::Scope::smt(started);
     let check = || unsafe {
-        if assumptions.is_empty() {
+        let timer = crate::executor::stats::region_progress::WorkTimer::start(
+            crate::executor::stats::region_progress::WorkKind::Z3Check,
+        );
+        let result = if assumptions.is_empty() {
             Z3_solver_check(context, solver)
         } else {
             Z3_solver_check_assumptions(context, solver, count, assumptions.as_ptr())
-        }
+        };
+        drop(timer);
+        result
     };
     let result = {
         #[cfg(feature = "smt-thread-interrupt")]
@@ -361,7 +495,11 @@ pub(super) fn timeout_Z3_solver_check_deadline(
             Ok(check())
         }
     };
-    record_path_smt_call(SmtOperation::CheckSat, source_loc, started.elapsed(), result.is_err());
+    let elapsed = started.elapsed();
+    account.finish_query(started, elapsed, SmtOperation::CheckSat, source_loc, || {
+        Some(formula_size(context, solver, assumptions.len()))
+    });
+    record_path_smt_call(SmtOperation::CheckSat, source_loc, elapsed, result.is_err());
     #[cfg(feature = "smtperf")]
     record_solve_result(SmtOperation::CheckSat, started.elapsed(), &result);
     result
@@ -379,14 +517,24 @@ pub(super) fn timeout_Z3_solver_check_assumptions(
         TEST_QUERY_COUNT.with(|count| count.set(count.get() + 1));
         last.set(Some((solver as usize, assumptions.len())));
     });
+    #[cfg(test)]
+    if let Some(result) = super::test_queries::next() {
+        return Ok(result);
+    }
     let count = assumptions.len().try_into().expect("Z3 查询假设数量超出上限");
-    interruptible_z3_call!(SmtOperation::CheckSatAssuming, source_loc, context, unsafe {
-        if assumptions.is_empty() {
-            Z3_solver_check(context, solver)
-        } else {
-            Z3_solver_check_assumptions(context, solver, count, assumptions.as_ptr())
+    interruptible_z3_call!(
+        SmtOperation::CheckSatAssuming,
+        source_loc,
+        context,
+        || { Some(formula_size(context, solver, assumptions.len())) },
+        unsafe {
+            if assumptions.is_empty() {
+                Z3_solver_check(context, solver)
+            } else {
+                Z3_solver_check_assumptions(context, solver, count, assumptions.as_ptr())
+            }
         }
-    })
+    )
 }
 
 #[allow(non_snake_case)]
@@ -398,7 +546,7 @@ pub(super) fn timeout_Z3_model_eval(
     result: &mut Z3_ast,
     source_loc: SourceLoc,
 ) -> Result<bool, Z3TimeoutError> {
-    interruptible_z3_call!(SmtOperation::ModelEval, source_loc, context, unsafe {
+    interruptible_z3_call!(SmtOperation::ModelEval, source_loc, context, || None, unsafe {
         Z3_model_eval(context, model, ast, model_completion, result)
     })
 }
@@ -419,10 +567,12 @@ mod direct_tests {
     #[test]
     #[should_panic(expected = "local Z3 wrapper reported an interrupt")]
     fn direct_timeout_error_panics() {
+        assert_eq!(configured_operation_timeout(), None);
         timeout_error(
             SmtOperation::CheckSat,
             SourceLoc::unknown(),
             Duration::from_secs(1),
+            Duration::from_millis(100),
             Arc::new(TimeoutSmtDump::new(Arc::new(TestDump))),
         );
     }
@@ -441,7 +591,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(40));
             7
         });
-        assert_eq!(result, Err(Z3TimeoutError::Interrupted));
+        assert_eq!(result, Err(Z3TimeoutError::Interrupted(Duration::from_millis(10))));
         assert!(started.elapsed() >= Duration::from_millis(40));
     }
 }
@@ -457,7 +607,7 @@ mod smtperf_tests {
     #[test]
     fn smtperf_wrapper_only_records_completed_solve_times() {
         let completed = Ok(Z3_L_TRUE);
-        let timed_out: Result<Z3_lbool, Z3TimeoutError> = Err(Z3TimeoutError::Interrupted);
+        let timed_out: Result<Z3_lbool, Z3TimeoutError> = Err(Z3TimeoutError::Interrupted(Duration::from_millis(10)));
 
         record_solve_result(SmtOperation::CheckSat, Duration::from_millis(7), &completed);
         record_solve_result(SmtOperation::CheckSatAssuming, Duration::from_secs(10), &timed_out);

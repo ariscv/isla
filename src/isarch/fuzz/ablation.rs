@@ -190,7 +190,7 @@ pub(super) fn mutation_probe<B: BV>(
                 input_domain::InputDomain::compile_optional(input_domain.as_ref(), &path.path, shared)
                     .expect("探针输入域无效"),
             );
-        for i in 0..options.budget.min(16) {
+        for i in 0..options.budget.unwrap_or(2000).min(16) {
             let id = attempted as u64;
             let mut rng = random_stream(options.random_seed, &options.scenario, id);
             let record = json!({"sample_id":id,"target_identity":identity,"operator":"A"});

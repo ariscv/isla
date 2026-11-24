@@ -76,12 +76,14 @@
 
 use ahash;
 use std::collections::{hash_map, HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::bitvector::BV;
 use crate::error::ExecError;
+use crate::executor::stats::region_cost as cost;
 use crate::ir::*;
 use crate::primop_util::{ite_choice, symbolic};
-use crate::smt::{Solver, Sym};
+use crate::smt::{smtlib::Exp, Solver, Sym};
 use crate::source_loc::SourceLoc;
 use crate::zencode;
 
@@ -91,10 +93,18 @@ enum RelaxedVal<'ir, B> {
     Init { last_write: Val<B>, last_read: Option<Val<B>>, old_writes: Vec<Val<B>> },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Initialization {
+    Value,
+    Reserved,
+    Guarded(Sym),
+}
+
 #[derive(Clone, Debug)]
 pub struct Register<'ir, B> {
     relaxed: bool,
     value: RelaxedVal<'ir, B>,
+    initialization: Initialization,
 }
 
 impl<'ir, B: BV> RelaxedVal<'ir, B> {
@@ -193,12 +203,29 @@ impl<'ir, B: BV> RelaxedVal<'ir, B> {
 }
 
 impl<'ir, B: BV> Register<'ir, B> {
+    pub(crate) fn remap_symbols(&mut self, remap: &crate::smt::SymRemap) {
+        match &mut self.value {
+            RelaxedVal::Uninit(_) => (),
+            RelaxedVal::Init { last_write, last_read, old_writes } => {
+                *last_write = last_write.remap_symbols(remap);
+                *last_read = last_read.as_ref().map(|value| value.remap_symbols(remap));
+                for value in old_writes {
+                    *value = value.remap_symbols(remap);
+                }
+            }
+        }
+        if let Initialization::Guarded(symbol) = &mut self.initialization {
+            *symbol = remap.get(*symbol);
+        }
+    }
+
     pub fn read<'a>(
         &'a mut self,
         shared_state: &SharedState<'ir, B>,
         solver: &mut Solver<B>,
         info: SourceLoc,
     ) -> Result<&'a Val<B>, ExecError> {
+        self.initialization = Initialization::Value;
         if self.relaxed {
             self.value.read(shared_state, solver, info)
         } else {
@@ -227,7 +254,17 @@ impl<'ir, B: BV> Register<'ir, B> {
         }
     }
 
+    /// 取得读写语义上的初始化位。区域为另一臂预留的入口值仍可保持未初始化。
+    pub fn initialization(&self) -> Val<B> {
+        match self.initialization {
+            Initialization::Value => Val::Bool(self.read_last_if_initialized().is_some()),
+            Initialization::Reserved => Val::Bool(false),
+            Initialization::Guarded(guard) => Val::Symbolic(guard),
+        }
+    }
+
     pub fn write(&mut self, value: Val<B>) {
+        self.initialization = Initialization::Value;
         if self.relaxed {
             self.value.write(value)
         } else {
@@ -271,7 +308,8 @@ impl<'ir, B: BV> Register<'ir, B> {
 
 #[derive(Clone)]
 pub struct RegisterBindings<'ir, B> {
-    map: HashMap<Name, Register<'ir, B>, ahash::RandomState>,
+    // 帧只改局部变量时，各臂继续共享只读寄存器表。
+    map: Arc<HashMap<Name, Register<'ir, B>, ahash::RandomState>>,
 }
 
 /// An iterator over registers in a [RegisterBindings]
@@ -280,20 +318,30 @@ pub struct Iter<'a, 'ir, B> {
 }
 
 impl<'ir, B: BV> RegisterBindings<'ir, B> {
+    pub(crate) fn remap_symbols(&mut self, remap: &crate::smt::SymRemap) {
+        for register in cost::make_mut(&mut self.map).values_mut() {
+            register.remap_symbols(remap);
+        }
+    }
+
     pub fn new() -> Self {
-        RegisterBindings { map: HashMap::default() }
+        RegisterBindings { map: Arc::default() }
     }
 
     pub fn insert(&mut self, id: Name, relaxed: bool, v: UVal<'ir, B>) {
         match v {
             UVal::Uninit(ty) => {
-                self.map.insert(id, Register { relaxed, value: RelaxedVal::Uninit(ty) });
+                cost::make_mut(&mut self.map).insert(
+                    id,
+                    Register { relaxed, value: RelaxedVal::Uninit(ty), initialization: Initialization::Value },
+                );
             }
             UVal::Init(value) => {
-                self.map.insert(
+                cost::make_mut(&mut self.map).insert(
                     id,
                     Register {
                         relaxed,
+                        initialization: Initialization::Value,
                         value: RelaxedVal::Init { last_write: value, last_read: None, old_writes: Vec::new() },
                     },
                 );
@@ -302,7 +350,7 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
     }
 
     pub fn insert_register(&mut self, id: Name, v: Register<'ir, B>) {
-        self.map.insert(id, v);
+        cost::make_mut(&mut self.map).insert(id, v);
     }
 
     pub fn get<'a>(
@@ -312,18 +360,141 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         solver: &mut Solver<B>,
         info: SourceLoc,
     ) -> Result<Option<&'a Val<B>>, ExecError> {
-        if let Some(reg) = self.map.get_mut(&id) {
-            let val = reg.read(shared_state, solver, info)?;
-            Ok(Some(val))
-        } else {
-            Ok(None)
+        let Some(register) = self.map.get(&id) else { return Ok(None) };
+        if !register.relaxed
+            && register.initialization == Initialization::Value
+            && register.read_last_if_initialized().is_some()
+        {
+            return Ok(self.get_last_if_initialized(id));
+        }
+        let register = cost::make_mut(&mut self.map).get_mut(&id).unwrap();
+        register.read(shared_state, solver, info).map(Some)
+    }
+
+    /// 无序区域只读取已写入的最新值。普通执行仍调用 get。
+    pub(crate) fn get_latest<'a>(
+        &'a mut self,
+        id: Name,
+        shared_state: &SharedState<'ir, B>,
+        solver: &mut Solver<B>,
+        info: SourceLoc,
+    ) -> Result<Option<&'a Val<B>>, ExecError> {
+        let Some(register) = self.map.get(&id) else { return Ok(None) };
+        if register.initialization == Initialization::Value && register.read_last_if_initialized().is_some() {
+            return Ok(self.get_last_if_initialized(id));
+        }
+        let register = cost::make_mut(&mut self.map).get_mut(&id).unwrap();
+        register.initialization = Initialization::Value;
+        register.value.read_last(shared_state, solver, info).map(Some)
+    }
+
+    pub(crate) fn merge_initial(
+        &mut self,
+        id: Name,
+        shared: &SharedState<'ir, B>,
+        terms: &mut dyn crate::primop_util::merge_terms::MergeTerms<B>,
+        info: SourceLoc,
+    ) -> Result<Val<B>, ExecError> {
+        let initial = match &self.map[&id].value {
+            RelaxedVal::Init { last_write, .. } => return Ok(last_write.clone()),
+            RelaxedVal::Uninit(ty) => crate::primop_util::symbolic_terms(ty, shared.typedefs(), terms, info)?,
+        };
+        self.assign(id, initial.clone(), shared);
+        Ok(initial)
+    }
+
+    pub(crate) fn reserve_initial(&mut self, id: Name, value: Val<B>) {
+        let register = cost::make_mut(&mut self.map).get_mut(&id).expect("区域入口必须有寄存器");
+        assert!(register.read_last_if_initialized().is_none());
+        register.write(value);
+        register.initialization = Initialization::Reserved;
+    }
+
+    pub(crate) fn merge_initialization(
+        &mut self,
+        id: Name,
+        condition: Sym,
+        left: &Self,
+        right: &Self,
+        solver: &mut dyn crate::primop_util::merge_terms::MergeTerms<B>,
+        info: SourceLoc,
+    ) {
+        let terms = [left, right].map(|bindings| match bindings.map[&id].initialization() {
+            Val::Bool(value) => Exp::Bool(value),
+            Val::Symbolic(guard) => Exp::Var(guard),
+            _ => unreachable!("初始化位必须是布尔值"),
+        });
+        let [a, b] = terms;
+        let value = if a == b { a } else { Exp::Ite(Box::new(Exp::Var(condition)), Box::new(a), Box::new(b)).eval() };
+        let initialization = match value {
+            Exp::Bool(true) => Initialization::Value,
+            Exp::Bool(false) => Initialization::Reserved,
+            Exp::Var(guard) => Initialization::Guarded(guard),
+            value => Initialization::Guarded(solver.define_const(value, info)),
+        };
+        if self.map[&id].initialization != initialization {
+            cost::make_mut(&mut self.map).get_mut(&id).unwrap().initialization = initialization;
         }
     }
 
-    /// 复用 SMT 配置表达式的寄存器与字段引用，在当前寄存器符号上施加约束。
+    /// 外层可能继续用普通的 relaxed 读。历史逐项带合并守卫，缺项重复同臂的最新值。
+    pub(crate) fn merge_relaxed(
+        &mut self,
+        id: Name,
+        condition: Sym,
+        left: &Self,
+        right: &Self,
+        solver: &mut dyn crate::primop_util::merge_terms::MergeTerms<B>,
+        info: SourceLoc,
+    ) -> Result<(), ExecError> {
+        use crate::primop_util::{ite_choice_terms, merge_val_mode};
+        let entry = self.map.get(&id).expect("区域基帧必须有寄存器");
+        assert!(entry.relaxed && left.map[&id].relaxed && right.map[&id].relaxed);
+        let [left, right] = [&left.map[&id].value, &right.map[&id].value].map(|value| match value {
+            RelaxedVal::Uninit(_) => &entry.value,
+            _ => value,
+        });
+        let RelaxedVal::Init { last_write: a, last_read: ra, old_writes: ha } = left else {
+            panic!("汇合前必须补齐惰性入口值")
+        };
+        let RelaxedVal::Init { last_write: b, last_read: rb, old_writes: hb } = right else {
+            panic!("汇合前必须补齐惰性入口值")
+        };
+        let last_write = merge_val_mode::<B, false>(condition, a, b, solver, info)?;
+        let last_read = if ra.is_some() || rb.is_some() {
+            let ra = match ra {
+                Some(read) => read.clone(),
+                None => ite_choice_terms(a, ha, solver, info)?,
+            };
+            let rb = match rb {
+                Some(read) => read.clone(),
+                None => ite_choice_terms(b, hb, solver, info)?,
+            };
+            Some(merge_val_mode::<B, false>(condition, &ra, &rb, solver, info)?)
+        } else {
+            None
+        };
+        let old_writes = (0..ha.len().max(hb.len()))
+            .map(|index| {
+                merge_val_mode::<B, false>(
+                    condition,
+                    ha.get(index).unwrap_or(a),
+                    hb.get(index).unwrap_or(b),
+                    solver,
+                    info,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        cost::make_mut(&mut self.map).get_mut(&id).unwrap().value =
+            RelaxedVal::Init { last_write, last_read, old_writes };
+        Ok(())
+    }
+
+    /// 在当前寄存器符号上施加 SMT 配置约束，允许引用具体的顶层 let。
     pub fn apply_constraints(
         &mut self,
         constraints: &[crate::smt::smtlib::Exp<Loc<String>>],
+        lets: &Bindings<'ir, B>,
         shared_state: &SharedState<'ir, B>,
         solver: &mut Solver<B>,
         info: SourceLoc,
@@ -334,21 +505,39 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
                     .symtab
                     .get_loc(reference)
                     .ok_or_else(|| ExecError::Unreachable(format!("初态约束引用不存在的位置 {reference}")))?;
-                let mut fields = Vec::new();
+                let mut projections = Vec::new();
                 let mut root = &loc;
-                while let Loc::Field(parent, field) = root {
-                    fields.push(*field);
-                    root = parent;
+                let name = loop {
+                    match root {
+                        Loc::Id(name) => break *name,
+                        Loc::Field(parent, _) | Loc::Index(parent, _) => {
+                            projections.push(root);
+                            root = parent;
+                        }
+                        Loc::Addr(_) => panic!("初态约束不能读取地址位置"),
+                    }
+                };
+                let (mut value, is_let) = match self.get(name, shared_state, solver, info)? {
+                    Some(value) => (value, false),
+                    None => match lets.get(&name) {
+                        Some(UVal::Init(value)) => (value, true),
+                        _ => {
+                            return Err(ExecError::Unreachable(format!(
+                                "初态约束需要寄存器或已初始化的顶层 let：{reference}"
+                            )))
+                        }
+                    },
+                };
+                for projection in projections.into_iter().rev() {
+                    value = match (projection, value) {
+                        (Loc::Field(_, field), Val::Struct(members)) => members.get(field),
+                        (Loc::Index(_, index), Val::Vector(values)) => values.get(*index as usize),
+                        _ => None,
+                    }
+                    .ok_or_else(|| ExecError::Type(format!("初态约束引用无效字段或向量元素：{reference}"), info))?;
                 }
-                let Loc::Id(name) = root else { panic!("初态约束不能读取地址位置") };
-                let mut value = self
-                    .get(*name, shared_state, solver, info)?
-                    .ok_or_else(|| ExecError::Unreachable(format!("初态约束引用非寄存器位置 {reference}")))?;
-                for field in fields.into_iter().rev() {
-                    let Val::Struct(members) = value else {
-                        panic!("初态约束的字段引用必须指向结构体")
-                    };
-                    value = members.get(&field).expect("初态约束引用的结构字段不存在");
+                if is_let && value.is_symbolic() {
+                    return Err(ExecError::Type(format!("初态约束需要具体的顶层 let：{reference}"), info));
                 }
                 crate::primop_util::smt_value(value, info)
             })?;
@@ -372,19 +561,19 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
     }
 
     pub fn forget_last_reads(&mut self) {
-        for reg in self.map.values_mut() {
+        for reg in cost::make_mut(&mut self.map).values_mut() {
             reg.forget_last_read()
         }
     }
 
     pub fn synchronize(&mut self) {
-        for reg in self.map.values_mut() {
+        for reg in cost::make_mut(&mut self.map).values_mut() {
             reg.synchronize()
         }
     }
 
     pub fn synchronize_register(&mut self, id: Name) {
-        if let Some(reg) = self.map.get_mut(&id) {
+        if let Some(reg) = cost::make_mut(&mut self.map).get_mut(&id) {
             reg.synchronize()
         }
     }
@@ -402,7 +591,7 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
     }
 
     pub fn assign(&mut self, id: Name, v: Val<B>, shared_state: &SharedState<'ir, B>) {
-        if let Some(reg) = self.map.get_mut(&id) {
+        if let Some(reg) = cost::make_mut(&mut self.map).get_mut(&id) {
             reg.write(v)
         } else {
             let symbol = zencode::decode(shared_state.symtab.to_str(id));
@@ -439,8 +628,11 @@ impl<'a, 'ir, B: BV> IntoIterator for &'a RegisterBindings<'ir, B> {
 }
 
 impl<B: BV> RegisterBindings<'_, B> {
-    pub(crate) fn estimated_bytes(&self) -> usize {
+    pub(crate) fn estimated_bytes(&self, seen: &mut HashSet<usize>) -> usize {
         use crate::executor::stats::memory_stats::{map_bytes, value_heap_bytes};
+        if !seen.insert(Arc::as_ptr(&self.map) as usize) {
+            return 0;
+        }
         map_bytes::<Name, Register<B>>(self.map.capacity())
             + self
                 .map

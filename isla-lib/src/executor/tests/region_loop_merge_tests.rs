@@ -114,7 +114,12 @@ fn region_merge_loop_pessimistic_symbolic_assertion_is_rejected() {
             differential(program, &shared, 3, false);
         }
         if symbolic {
-            assert!(shared.execution_stats.merge_json()["failure_reasons"]["symbolic_assertion"].as_u64().unwrap() > 0);
+            assert!(
+                shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::SymbolicAssertion"]
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
         }
     }
 }
@@ -260,9 +265,10 @@ fn region_premerge_review_loop_options_keep_shared_cache_separate() {
     for order in [[false, true, false], [true, false, true]] {
         let shared = empty_shared_state();
         let program = vec![
-            Instr::Jump(input(0), 3, info()),
-            Instr::Exit(crate::ir::ExitCause::AssertionFailure, info()),
-            Instr::Goto(4),
+            Instr::Jump(input(0), 4, info()),
+            Instr::Jump(input(0), 1, info()),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+            Instr::Goto(5),
             Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
             Instr::End,
         ];
@@ -275,12 +281,15 @@ fn region_premerge_review_loop_options_keep_shared_cache_separate() {
                 crate::memory::Memory::new(),
                 |_| (),
             );
-            assert_eq!(result.len(), 1);
-            assert_eq!(!result[0].records.is_empty(), enabled, "默认旧模式与新模式不能复用对方的区域边界");
+            assert!(!result.is_empty());
+            let mut cache = shared.function_regions.lock().unwrap();
+            let region = cache.get_mut(&(TOP_LEVEL_LET, enabled)).unwrap().region(0);
+            if enabled {
+                assert!(region.unwrap().has_back_edge);
+            } else {
+                assert_eq!(region, Err(crate::ir::regions::RegionRejection::HasBackEdge));
+            }
         }
-        let cache = shared.function_regions.lock().unwrap();
-        assert!(cache.contains_key(&(TOP_LEVEL_LET, false)));
-        assert!(cache.contains_key(&(TOP_LEVEL_LET, true)));
     }
 }
 
@@ -395,7 +404,10 @@ fn region_crossing_loop_nontermination_rolls_back_inner_commits() {
     )
     .unwrap();
     assert!(matches!(result, region_merge::RegionResult::Rejected));
-    assert!(shared.execution_stats.merge_json()["failure_reasons"]["step_budget"].as_u64().unwrap() > 0);
+    assert!(
+        shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::StepBudget"].as_u64().unwrap()
+            > 0
+    );
     assert!(shared.execution_stats.merge_json()["successes"].as_u64().unwrap() > 0);
     assert_eq!(frame.pc, 0);
     assert_eq!(format!("{:?}", frame.vars()), before_vars);
@@ -421,8 +433,11 @@ fn region_crossing_loop_budget_rejection_preserves_complete_execution() {
     let program = crossing_loop_program(false);
     let forked = paths(program.clone(), &shared, 3, false);
     for budget in [0, 12] {
-        let rejected_before =
-            shared.execution_stats.merge_json()["failure_reasons"]["step_budget"].as_u64().unwrap_or(0);
+        let successes_before = shared.execution_stats.merge_json()["successes"].as_u64().unwrap();
+        let rejected_before = shared.execution_stats.merge_json()["failure_reasons"]
+            ["SpeculativeRejectReason::StepBudget"]
+            .as_u64()
+            .unwrap_or(0);
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
         let mut solver = Solver::new(&context);
@@ -448,7 +463,8 @@ fn region_crossing_loop_budget_rejection_preserves_complete_execution() {
                 assert!(frame.region_execution.is_none());
                 if solver.check_sat(info()).is_sat().unwrap() {
                     output.lock().unwrap().push(Path {
-                        records: frame.region_merge_records().to_vec(),
+                        exception: frame.get_exception().map(|(value, _)| value.clone()),
+                        records: frame.region_merge_records().clone(),
                         value,
                         events: solver.trace().to_vec().into_iter().rev().cloned().collect(),
                         variables: frame.vars().clone(),
@@ -460,9 +476,23 @@ fn region_crossing_loop_budget_rejection_preserves_complete_execution() {
             },
         );
         equivalent_paths(&forked, &output.into_inner().unwrap(), 3, true);
-        assert!(
-            shared.execution_stats.merge_json()["failure_reasons"]["step_budget"].as_u64().unwrap() > rejected_before
-        );
+        if budget == 0 {
+            assert!(
+                shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::StepBudget"]
+                    .as_u64()
+                    .unwrap()
+                    > rejected_before
+            );
+        } else {
+            // 预算按完整轮续配；12足以容纳本夹具一轮，不能再要求累计预算失败。
+            assert_eq!(
+                shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::StepBudget"]
+                    .as_u64()
+                    .unwrap(),
+                rejected_before
+            );
+            assert!(shared.execution_stats.merge_json()["successes"].as_u64().unwrap() > successes_before);
+        }
     }
 }
 
@@ -600,7 +630,8 @@ fn bounded_iteration_paths(program: Vec<Instr<Name, B64>>, groups: &[usize], exp
     }
 
     vec![Path {
-        records: frame.region_merge_records().to_vec(),
+        exception: None,
+        records: frame.region_merge_records().clone(),
         value,
         events: solver.trace().to_vec().into_iter().rev().cloned().collect(),
         variables: frame.vars().clone(),
@@ -655,4 +686,46 @@ fn region_loop_rounds_nested_loops_keep_distinct_levels() {
     assert!(merged[0].records.iter().filter(|record| record.branch_pc == 1).all(|record| record.depth == 1));
     assert!(merged[0].records.iter().filter(|record| record.branch_pc == 3).all(|record| record.depth == 2));
     assert!(merged[0].records.iter().any(|record| record.branch_pc == 3));
+}
+
+#[test]
+fn region_merge_unlimited_budget_applies_to_independent_loop_rounds() {
+    let mut code = crossing_loop_program(false);
+    let extra = 10_000;
+    for instr in &mut code {
+        match instr {
+            Instr::Jump(_, target, _) | Instr::Goto(target) if *target >= 8 => *target += extra,
+            _ => (),
+        }
+    }
+    code.splice(8..8, (0..extra).map(|_| Instr::Copy(Loc::Id(RETURN), input(0), info())));
+    let forked = paths(code.clone(), &empty_shared_state(), 3, false);
+    for budget in [None, Some(8192), Some(-1)] {
+        let mut shared = empty_shared_state();
+        shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
+        let config = crate::config::ExecutionLimitsConfig {
+            path_merge: crate::config::PathMergeConfig {
+                enabled: Some(true),
+                step_budget: budget,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let limits = ExecutionLimits::default()
+            .with_config(&config, &shared.symtab)
+            .with_region_loop_analysis(true)
+            .with_region_global_state(true);
+        let merged = paths_with_state(code.clone(), &shared, 3, limits, crate::memory::Memory::new(), |_| ());
+        equivalent_paths(&forked, &merged, 3, true);
+        let failures = shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::StepBudget"]
+            .as_u64()
+            .unwrap_or(0);
+        if budget == Some(8192) {
+            assert!(failures > 0, "{:?}", shared.execution_stats.merge_json());
+        } else {
+            assert_eq!(failures, 0);
+            assert_eq!(merged.len(), 1);
+            assert!(!merged[0].records.is_empty());
+        }
+    }
 }

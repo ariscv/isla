@@ -1,5 +1,9 @@
 # Findings
 
+## SMT 等价改写的缺省值
+
+`BvRewrite::default()` 同时供 TOML 求解配置、区域选项和直接构造的求解配置使用。空规则列表显式解析为禁用值。普通求解和无 SMT 的结构判定共用 `Solver::translate_exp`，所以无需各自设置缺省。 [实现与验证](bv_rewrite_default_20261119/result.md)
+
 ## 寄存器向量选择与自约束符号读
 
 - `primop_util::build_vector_ite` 在递归合并时拒绝不同构造子标签及 `SymbolicCtor`，返回 `IncompatibleMerge`。寄存器向量读写与普通向量读写应使用此接口，以便沿用索引拆分并保留错误标签解包路径；通用 `build_ite` 仍用于允许符号构造子的寄存器历史选择等场景。
@@ -543,3 +547,37 @@ timeout --signal=TERM --kill-after=5s 590s \
 ## 2026-11-09 执行帧 CoW 的回调隔离
 
 冻结／恢复以外，LocalFrame::clone 与 new_call 也会复制内存；有状态 &self 回调必须在这四个入口隔离。默认关闭未知回调的共享，SeqMemory／ImmutablePageTables 显式确认纯读取。Clone 必须独立复制路径私有状态。详见 [实现与测试](cow-local-frame/status.md)。
+
+## 模型异常终态过滤的收集边界（2026-11-17 独立候选）
+
+适用本工作树 96c41a82 加本轮未提交改动。`Run::Finished` 的 `frame.get_exception()` 可在见证查询及 `ResidentPath` 保存前识别 Sail 异常；`ExecError` 不走此过滤。缓存 `SamplePath.result` 保存异常值，配合 `Terminal::SailException` 可重用同一构造子匹配策略。筛选缓存路径必须同时筛选 facts 与当前路径签名；原始 manifest 保留来源记录，不能用原始路径签名断言筛选后的路径数。见 [状态](model_exception_filter_20261117/status.md)。
+
+
+## 2026-11-18：区域候选和诊断统一从显式配置读取
+
+适用a286b00c＋dbfc6e70工作目录整合＋未提交segdedup-flags迁移：16项新增功能／诊断使用config::RegionOptions，TOML在[execution_limits.region_options]，isarch CLI逐字段覆盖，initialize_architecture在创建共享状态前冻结配置；求解热路径只读该配置，不读环境变量。4项新增测试内部通信仍保留。区域111／去重义务14／查询32通过；PMP=2本机310秒未进入resident，不能继承历史后态PASS。[状态](segdedup_flags_20261117/status.md)。
+
+## 2026-11-18：execution_limits 配置分组迁移候选
+
+适用本工作树 fe2c9e08 加本轮未提交差异。配置只保留 solver 与 path_merge 两个新增分组；RegionOptions 继续作为进程冻结的运行时快照，已不是TOML配置表。局部规则统一到 path_merge.regions，显式kind区分limit_filter/branch_limit/fork_limit/merge_policy；with_config仍先应用筛选范围并清除预置预算，再应用本配置的覆盖，策略编号仍按merge_policy子序列计数。默认运行时预算8192不变。 8192 是该冻结版本的缺省值。0c985a9f 经 220d30c1 进入后续版本，省略 `step_budget` 即不限。78份现存workaround及混合规则转换后运行时策略逐项一致；树外实际配置尚未应用补丁，不转署正式主线。[状态](config_layout_20261118/status.md)。
+
+
+## 2026-11-18：无 SMT 字段合入统一配置布局
+
+适用 perf/nosmt-memory-20261118 合入 ae8db4b3 后的候选。四字段 no_smt、skip_branch_checks、skip_bool_proofs、no_smt_keep_bool_proofs 只在 execution_limits.solver，RegionOptions::from_config 同时构造执行器与主入口的求解器快照；无旧表或别名。自动文本合并不会补全快照初始化和主入口读取，需要显式迁移。配置66、区域121/5忽略、去重义务18、共享历史5等限定回归通过；默认ITYPE与ae8db4b3基线48945字节相同，本机30秒LOAD真实check0、72候选全部uncertified。限时124、无缓存manifest或完整DAG，不移署旧PMP=2语义结论。父仓库报告：agents/fuzz_strategy_20261112/exp/fullsym-timeout/iter/result.md「无 SMT 与内存修复并入新配置结构」。
+
+## 2026-11-18：Sail 异常在抛出处终止路径
+
+Sail IR 先设置 `current_exception`，再用 `have_exception = true` 生效。执行器在第二次写入后用配置的完整构造子名匹配，直接返回 `Run::Dead`。普通执行结束，区域的直线与循环臂事务都复用 `commit_dead_transaction`。
+
+区域对静态终止调用继续使用完整 CFG 判断。确认路径只能到达匹配构造子写入与异常标志写入的连续序列，或到达已证明的终止调用时，才执行该调用。显式 `exit match` 仍形成单独的拒绝。终态收集和旧缓存回读使用同一构造子匹配，现场诊断另记推演臂和普通路径。
+
+## 2026-11-18：Sail match 失败在退出指令处丢弃
+
+Sail IR 的 `exit match` 由解析器标记为 `ExitCause::MatchFailure`。`filter_match_failures` 分派在普通错误／区域拒绝之前，沿用抛出模型异常的计数、诊断和 `Run::Dead`。终止调用的静态准入识别同一退出类型。普通 `exit` 和断言仍使用各自的类型。
+
+## 2026-11-18：共用 Jump 可以读取符号包装后的布尔恒值
+
+适用 fc7cc763 的 fold-const 候选。`Solver::structural_bool` 虽定义于 `smt/no_smt.rs`，本身不检查 no_smt 模式，也不调用 SMT check 或使用路径前提/模型；普通SMT、defer及无SMT均可用。Jump 对已求值 `Val::Symbolic` 在执行限制决策前读取此接口，Some转Bool即可复用既有单臂跳转和追踪；None保留原符号判定。不得重跑可能记录读取的IR表达式。五种独立进程模式的恒真/恒假/未知测试通过，具体Bool原路径无需修改。生产实现无模型名或位置特判，也无新增 no_smt/skip_* 分叉。无SMT仍使用Z3 AST构造/化简，局部结构证明不改变整路径未认证标记。
+
+性能不由局部剪枝数推出：五分钟LOAD已定位解包叶子归零，但正常终态685→128；待本轮全部结果收尾后以任务报告为准，当前不建议启用默认。

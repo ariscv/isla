@@ -84,10 +84,8 @@ COUNTER=output/.solve_progress_counter
 # isarch 多线程执行的工作线程数（-T），默认 64；单测可 `make solve-X THREADS=110` 覆盖
 THREADS ?= 64
 # solve 使用的 IR；默认的 ./rv64d.ir 已是 VLEN=128、ELEN=64，其 SHA-256 与
-# 对应生成来源见 ir/provenance/manifest.json；源码预算配置由模型仓统一维护。
+# 对应生成来源见 ir/provenance/manifest.json。
 IR_FILE ?= ./rv64d.ir
-# 独立工作树可显式指定对应的模型目录。
-SAIL_RISCV_DIR ?= ../sail-riscv
 # solve 使用的 ISA 配置；默认与既有行为一致。内存符号化验收用：
 # `make solve-C_LD SOLVE_CONFIG=./configs/riscv64_difftest_mem.toml`
 SOLVE_CONFIG ?=
@@ -98,114 +96,36 @@ FTRACE ?= 0
 BTRACE ?= 0
 CARGO_TRACE_FEATURE = $(if $(filter 1 yes true on,$(ITRACE) $(FTRACE) $(BTRACE)),--features tracetool,)
 # 使用官方 Z3 5.4.0.0（提交 d6c9b4fbb）。
-# z3-sys 通过 -lz3 链接，构建时与运行时都固定到同一版本化前缀；可用 Z3_PREFIX 覆盖。
+# Cargo 构建脚本从此前缀选择共享库并写入 RUNPATH。
 Z3_PREFIX ?= $(HOME)/.local/opt/z3-official-d6c9b4fbb
-Z3_RUSTFLAGS = -L native=$(Z3_PREFIX)/lib -C link-arg=-Wl,-rpath,$(Z3_PREFIX)/lib
 # 命令行不传 --tastic 时由 Isla 使用 default；make 为已有 Clause 写明具体策略。
 # 浮点计算使用 qffp；其余（含浮点访存）保留 qfaufbv。命令行 TASTIC=... 可覆盖。
 TASTIC ?=
 $(addprefix solve-,$(ALL)): TASTIC = qfaufbv
 $(addprefix solve-,$(filter-out $(MEMORY),$(FD_FLOAT))): TASTIC = qffp
-# 可选的独立 execution-limit TOML；下方从 Sail-RISC-V 加载各 clause 的 workaround。
+# 可显式指定独立执行限制 TOML。缺省使用主 ISA 配置中的设置。
 EXECUTION_LIMITS_CONFIG ?=
-solve-VVTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vvtype.toml
-solve-MASKTYPEI: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/masktypei.toml
-solve-MASKTYPEV: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/masktypev.toml
-solve-MASKTYPEX: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/masktypex.toml
-solve-MVVTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/mvvtype.toml
-solve-MVXTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/mvxtype.toml
-solve-VXTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vxtype.toml
 solve-VXTYPE: OUTER_TIMEOUT = 90m
 solve-VXTYPE: SOLVE_TIMEOUT = 85m
-solve-MVXMATYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/mvxmatype.toml
-solve-NISTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/nistype.toml
-solve-NITYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/nitype.toml
-solve-VITYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vitype.toml
-solve-VIMSTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vimstype.toml
-solve-VICMPTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vicmptype.toml
-solve-VVCMPTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vvcmptype.toml
-solve-VXCMPTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vxcmptype.toml
-solve-VXMTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vxmtype.toml
-solve-VXSG: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vxsg.toml
-solve-NVTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/nvtype.toml
-solve-NXSTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/nxstype.toml
-solve-NXTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/nxtype.toml
-solve-VIMTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vimtype.toml
-solve-VIMCTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vimctype.toml
-solve-VVMCTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vvmctype.toml
-solve-VXMCTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vxmctype.toml
-solve-VXMSTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vxmstype.toml
-solve-VVMSTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vvmstype.toml
-solve-VVMTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vvmtype.toml
-solve-VMTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vmtype.toml
-solve-VISG: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/visg.toml
-solve-MVVCOMPRESS: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/mvvcompress.toml
-solve-VMVRTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vmvrtype.toml
-solve-VEXTTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vexttype.toml
-solve-RIVVTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/rivvtype.toml
-solve-RMVVTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/rmvvtype.toml
-solve-VANDN_VV: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vandn_vv.toml
-solve-VANDN_VX: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vandn_vx.toml
-solve-VCLMULH_VV: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vclmulh_vv.toml
-solve-VCLMULH_VX: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vclmulh_vx.toml
-solve-VCLMUL_VV: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vclmul_vv.toml
-solve-VCLMUL_VX: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vclmul_vx.toml
-solve-VBREV_V: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vbrev_v.toml
-solve-VBREV8_V: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vbrev8_v.toml
-solve-VREV8_V: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vrev8_v.toml
-solve-VCLZ_V: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vclz_v.toml
-solve-VCTZ_V: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vctz_v.toml
-solve-VROL_VV: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vrol_vv.toml
-solve-VROL_VX: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vrol_vx.toml
-solve-VROR_VI: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vror_vi.toml
-solve-VROR_VV: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vror_vv.toml
-solve-VROR_VX: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vror_vx.toml
-solve-VWSLL_VI: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vwsll_vi.toml
-solve-VWSLL_VV: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vwsll_vv.toml
-solve-VWSLL_VX: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vwsll_vx.toml
-solve-VAESDF: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vaesdf.toml
-solve-VAESDM: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vaesdm.toml
-solve-VAESEF: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vaesef.toml
-solve-VAESEM: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vaesem.toml
-solve-VAESKF1_VI: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vaeskf1_vi.toml
-solve-VAESKF2_VI: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vaeskf2_vi.toml
-solve-VGHSH_VV: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vghsh_vv.toml
-solve-VGMUL_VV: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vgmul_vv.toml
-solve-VSM3C_VI: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vsm3c_vi.toml
-solve-VSM3ME_VV: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vsm3me_vv.toml
-solve-VSM4K_VI: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vsm4k_vi.toml
-solve-VSHA2MS_VV: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vsha2ms_vv.toml
-solve-ZVKSHA2TYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/zvksha2type.toml
-solve-ZVKSM4RTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/zvksm4rtype.toml
-solve-ZVABDTYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/zvabdtype.toml
 solve-ZVABDTYPE: ISA_CONFIG = ./configs/riscv64_difftest_vabs_v.toml
-solve-ZVWABDATYPE: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/zvwabdatatype.toml
 solve-ZVWABDATYPE: ISA_CONFIG = ./configs/riscv64_difftest_vabs_v.toml
 solve-VFMERGE: ISA_CONFIG = ./configs/riscv64_difftest_fd.toml
 solve-VFMV: ISA_CONFIG = ./configs/riscv64_difftest_fd.toml
 solve-VFMVFS: ISA_CONFIG = ./configs/riscv64_difftest_fd.toml
 solve-VFMVSF: ISA_CONFIG = ./configs/riscv64_difftest_fd.toml
-solve-VCPOP_V: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vcpop_v.toml
-solve-VCPOP_M: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vcpop_m.toml
-solve-VFIRST_M: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vfirst_m.toml
-solve-VMSBF_M: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vmsbf_m.toml
-solve-VMSIF_M: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vmsif_m.toml
-solve-VMSOF_M: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vmsof_m.toml
-solve-VIOTA_M: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/viota_m.toml
-solve-VABS_V: EXECUTION_LIMITS_CONFIG = $(SAIL_RISCV_DIR)/configs/isla/workarounds/vabs_v.toml
 solve-VABS_V: ISA_CONFIG = ./configs/riscv64_difftest_vabs_v.toml
 # Z3 timeout wrapper 的实现由构建 feature 选择。
 Z3_TIMEOUT_IMPL ?= thread_interrupt
+# 只在显式配置时为单次 Z3 调用安装限时。
+SMT_TIMEOUT ?=
 ifeq ($(Z3_TIMEOUT_IMPL),direct)
 CARGO_SMT_FEATURE =
-SMT_TIMEOUT ?=
 else ifeq ($(Z3_TIMEOUT_IMPL),thread_interrupt)
 CARGO_SMT_FEATURE = --features smt-thread-interrupt
-SMT_TIMEOUT ?= 1m
 else
 $(error Z3_TIMEOUT_IMPL 必须是 direct 或 thread_interrupt)
 endif
-# 外层命令、isarch 符号执行和单条 Z3 operation 的默认验收时间上限。
+# Make 的进程外限与 isarch 单路径活跃限时。
 # OUTER_TIMEOUT 是整条 solve-% 命令的墙上时钟上限；SOLVE_TIMEOUT 透传给 isarch 的
 # --timeout，是**单条路径**的活跃墙上时钟预算（executor::PathTimeout），不是全局上限。
 OUTER_TIMEOUT ?= 60m
@@ -219,7 +139,7 @@ TOTAL_FD_NONMEM_RV64=$(words $(FD_NONMEM_RV64))
 TOTAL_MEMORY=$(words $(MEMORY))
 
 build-isarch:
-	RUSTFLAGS="$(RUSTFLAGS) $(Z3_RUSTFLAGS)" cargo build --release --bin isarch $(CARGO_TRACE_FEATURE) $(CARGO_SMT_FEATURE)
+	cargo --config 'env.ISLA_Z3_PREFIX="$(abspath $(Z3_PREFIX))"' build --release --bin isarch $(CARGO_TRACE_FEATURE) $(CARGO_SMT_FEATURE)
 
 # 给AI看的：如无明确的理由，禁止再增加timeout时间（60s）
 #

@@ -1,9 +1,8 @@
-//! 求解器保存点及旧单层事务接口。日志共用一个缓冲，各层只保存起始偏移。
+//! 求解器保存点及事务交付。日志共用一个缓冲，各层保存自己的起始偏移。
 use super::*;
+use finite_domain::BUFFERED;
+use std::cell::OnceCell;
 use std::sync::atomic::{AtomicU64, Ordering};
-
-/// 完整快照的显式资源上限；达到上限仍可提交/回滚，新增一层则 panic。
-pub const MAX_TRANSACTION_DEPTH: usize = 64;
 
 static NEXT_TRANSACTION_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -11,8 +10,21 @@ static NEXT_TRANSACTION_ID: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SolverTransaction {
     id: u64,
-    depth: usize,
+    has_parent: bool,
     pub(super) head_len: usize,
+}
+
+/// 同一最外层汇合组的已提交条件事件和周期。
+pub(crate) struct RegionGroupEffects<B> {
+    events: Vec<(Option<Exp<Sym>>, Event<B>)>,
+    cycles: i128,
+}
+
+struct RegisterReadSelection<'events, B> {
+    value: &'events Val<B>,
+    first: usize,
+    // 该组第一次读取的位置，以及组内所有等价读取的条件。
+    selected: Option<(usize, Option<Exp<Sym>>)>,
 }
 
 // 独立持有保存点的模型引用，提交、回滚以及带活动保存点销毁 Solver 都会正确释放。
@@ -29,14 +41,23 @@ impl Drop for SavedModel<'_> {
     }
 }
 
-pub(super) struct SolverSavepoint<'ctx> {
+/// 保存点只记偏移；子层提交后，父层仍能撤销子层的声明变更。
+pub(super) enum DeclarationUndo<'ctx> {
+    Constant(Sym, Option<ConstBinding<'ctx>>),
+    Bitvector(Sym),
+    ReplayEnum(Name),
+    Function(Sym, Option<FuncDecl<'ctx>>),
+}
+
+pub(super) struct SolverSavepoint<'ctx, B> {
     token: SolverTransaction,
+    pub(super) operand_bound: Option<Box<finite_domain::OperandBound>>,
+    arm_error_prefix: OnceCell<Arc<TraceHead<B>>>,
+    arm_error_blocks: RefCell<error_snapshot::SnapshotBlocks<B>>,
     pub(super) events_len: usize,
     // 只表示不支持的操作；新层继承父层状态，普通断言不会置位。
     pub(super) invalid: bool,
-    decls: HashMap<Sym, Ast<'ctx>>,
-    sail_bitvectors: HashSet<Sym>,
-    func_decls: HashMap<Sym, FuncDecl<'ctx>>,
+    declaration_undo_len: usize,
     def_attrs: DefAttrs,
     cycles: i128,
     asserts_since_check: usize,
@@ -46,39 +67,53 @@ pub(super) struct SolverSavepoint<'ctx> {
     model: SavedModel<'ctx>,
     performance_info: PerformanceInfo,
     smt_stats: crate::timeout::SmtCallStats,
+    path_account: Option<crate::executor::stats::path_account::Watermark>,
     condition_depth: usize,
     guard: Option<Exp<Sym>>,
     order_register_reads: bool,
+    pub(super) deferred_obligations_len: usize,
+    deferred_input_facts_len: usize,
+}
+
+fn restore_binding<T>(bindings: &mut HashMap<Sym, T>, sym: Sym, previous: Option<T>) {
+    let replaced = match previous {
+        Some(value) => bindings.insert(sym, value),
+        None => bindings.remove(&sym),
+    };
+    assert!(replaced.is_some(), "撤销的声明必须存在");
 }
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
+    /// 仅显式探针读取：断言树节点与保存点表项，不建快照、不翻译表达式、不查询。
+    pub(crate) fn probe_transaction_snapshot(&self) -> serde_json::Value {
+        let mut count = 0;
+        let mut prefix = Vec::new();
+        for (index, event) in self.transaction_events.iter().enumerate() {
+            if let Event::Smt(Def::Assert(exp), _, location) = event {
+                count += 1;
+                if prefix.len() < 4096 {
+                    prefix.push(serde_json::json!({"event_index":index,
+                        "nodes":crate::executor::stats::memory_stats::exp_stats(exp).0,
+                        "source":location}));
+                }
+            }
+        }
+        serde_json::json!({"savepoint_count":self.savepoints.len(),
+            "native_condition_scopes":unsafe { Z3_solver_get_num_scopes(self.ctx.z3_ctx, self.z3_solver) },
+            "saved_decl_entries":self.declaration_undo.iter().filter(|entry| matches!(entry, DeclarationUndo::Constant(_, Some(_)))).count(),
+            "saved_function_entries":self.declaration_undo.iter().filter(|entry| matches!(entry, DeclarationUndo::Function(_, Some(_)))).count(),
+            "declaration_undo_entries":self.declaration_undo.len(),
+            "saved_assert_counters":self.savepoints.iter().map(|s|s.asserts_since_check).sum::<usize>(),
+            "buffered_event_count":self.transaction_events.len(),"buffered_assertion_count":count,
+            "omitted_assertions":count-prefix.len(),"prefix_assertions":prefix})
+    }
+
+    fn lazy_condition_scopes(&self) -> bool {
+        self.deferred_region_queries && crate::config::RegionOptions::current().lazy_z3_scope
+    }
+
     pub fn transaction_depth(&self) -> usize {
         self.savepoints.len()
-    }
-
-    /// 标记当前逻辑臂的事件起点；不创建求解器保存点或臂条件。
-    pub(crate) fn transaction_effect_mark(&self) -> usize {
-        assert!(!self.savepoints.is_empty(), "逻辑臂标记必须位于事务中");
-        self.transaction_events.len()
-    }
-
-    /// 整条逻辑臂已证明死亡后撤去其事件足迹。定义与死亡约束仍保留，
-    /// 因为外层求解和其他已保留约束可能引用这些符号；最外层回滚仍会全部撤销。
-    pub(crate) fn discard_transaction_effects_since(&mut self, start: usize) {
-        assert!(!self.savepoints.is_empty(), "丢弃死臂足迹必须位于事务中");
-        assert!(self.savepoints.iter().all(|point| start >= point.events_len), "死臂后缀不能越过活动保存点");
-        assert!(start <= self.transaction_events.len(), "死臂事件起点越界");
-        assert_eq!(self.transaction_events.len(), self.transaction_event_guards.len(), "事件条件必须对齐");
-        let retained: Vec<_> = self
-            .transaction_events
-            .drain(start..)
-            .zip(self.transaction_event_guards.drain(start..))
-            .filter(|(event, _)| matches!(event, Event::Smt(..)))
-            .collect();
-        for (event, guard) in retained {
-            self.transaction_events.push(event);
-            self.transaction_event_guards.push(guard);
-        }
     }
 
     /// 在保存点内用同一 Context、同一断言集做只读增量查询。
@@ -128,25 +163,26 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 创建可嵌套的分支臂保存点。None 表示无条件层；Some(g) 在结束本层时配对 pop。
     pub fn start_transaction_with_guard(&mut self, guard: Option<Exp<Sym>>) -> SolverTransaction {
-        assert!(
-            self.transaction_depth() < MAX_TRANSACTION_DEPTH,
-            "保存点嵌套深度超过上限 {}（当前 {}）",
-            MAX_TRANSACTION_DEPTH,
-            self.transaction_depth()
+        let cost_scope = crate::executor::stats::region_cost::Scope::enter(
+            crate::executor::stats::region_cost::Category::EventBuffer,
         );
+        let _ = &cost_scope;
+
         // 先翻译，非法符号不能留下半初始化的保存点或 Z3 scope。
         let condition = guard.as_ref().map(|exp| self.translate_exp(exp));
+        let lazy = self.lazy_condition_scopes();
         let token = SolverTransaction {
             // 全局唯一编号也能拒绝已销毁求解器的旧句柄，且不引入裸指针的 Send/Sync 限制。
             id: NEXT_TRANSACTION_ID
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .expect("保存点编号溢出"),
-            depth: self.transaction_depth() + 1,
+            has_parent: !self.savepoints.is_empty(),
             head_len: self.trace.head.len(),
         };
-        if self.savepoints.is_empty() {
+        if !token.has_parent {
             assert!(self.transaction_events.is_empty(), "保存点栈与缓冲必须同时清空");
             assert!(self.transaction_event_guards.is_empty(), "事件及其条件必须同时清空");
+            assert!(self.declaration_undo.is_empty(), "根保存点之间不得保留声明撤销记录");
             self.last_committed_transaction = None;
             self.committed_transaction_events.clear();
         }
@@ -156,46 +192,99 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // next_var 不回退：符号已经交给调用方，复用编号会让旧值错误引用新定义。
         // 枚举 sort 是 Context 的全局注册状态，不能撤销；其定义在回滚时仍须可重放。
         // z3_solver/ctx/symbol_namer 不变，迹在活动保存点期间不发布也不能建检查点。
-        // 完整复制符号表也覆盖对已有 Sym 的重定义，不能只删除新鲜编号区间。
-        // 每层复制符号表、函数表、位向量集合和性能图：时间/空间为当前状态规模，
-        // 总成本随路径规模和嵌套深度增长。后续可改为逐项记录旧值的增量撤销日志，
-        // 提交合并父层日志、回滚按逆序恢复；届时仍须处理已有 Sym 重定义和模型引用。
-        self.savepoints.push(SolverSavepoint {
-            token,
-            events_len: self.transaction_events.len(),
-            invalid: self.transaction_invalid(),
-            decls: self.decls.clone(),
-            sail_bitvectors: self.sail_bitvectors.clone(),
-            func_decls: self.func_decls.clone(),
-            def_attrs: self.def_attrs,
-            cycles: self.cycles,
-            asserts_since_check: self.asserts_since_check,
-            floating_point_seen: self.floating_point_seen.get(),
-            last_check_sat: self.last_check_sat,
-            knowledge: self.knowledge,
-            model: SavedModel { model: self.stashed_model, ctx: self.ctx },
-            performance_info: self.performance_info.clone(),
-            smt_stats: path_smt_stats(),
-            condition_depth: self.transaction_conditions.len(),
-            guard,
-            order_register_reads: false,
-        });
+        // 声明变更日志也记录已有 Sym 的旧绑定，支持嵌套提交后回滚外层。
+        {
+            let snapshot_scope = crate::executor::stats::region_cost::Scope::enter(
+                crate::executor::stats::region_cost::Category::Savepoint,
+            );
+            let _ = &snapshot_scope;
+            self.savepoints.push(SolverSavepoint {
+                token,
+                operand_bound: None,
+                arm_error_prefix: OnceCell::new(),
+                arm_error_blocks: RefCell::default(),
+                events_len: self.transaction_events.len(),
+                invalid: self.transaction_invalid(),
+                declaration_undo_len: self.declaration_undo.len(),
+                def_attrs: self.def_attrs,
+                cycles: self.cycles,
+                asserts_since_check: self.asserts_since_check,
+                floating_point_seen: self.floating_point_seen.get(),
+                last_check_sat: self.last_check_sat,
+                knowledge: self.knowledge,
+                model: SavedModel { model: self.stashed_model, ctx: self.ctx },
+                performance_info: self.performance_info.clone(),
+                smt_stats: path_smt_stats(),
+                path_account: crate::executor::stats::path_account::watermark(),
+                condition_depth: self.transaction_conditions.len(),
+                guard,
+                order_register_reads: false,
+                deferred_input_facts_len: self
+                    .deferred_assertions
+                    .as_ref()
+                    .map_or(0, |state| state.arm.input_facts.len()),
+                deferred_obligations_len: self
+                    .deferred_assertions
+                    .as_ref()
+                    .map_or(0, |state| state.arm.obligations.len()),
+            });
+        }
         if let Some(condition) = condition {
             let sat = self.guard_known_sat(self.savepoints.last().unwrap().guard.as_ref().unwrap());
             self.knowledge.change();
             self.knowledge.sat = sat;
             self.clear_stashed_model();
             self.last_check_sat = false;
-            unsafe {
-                Z3_solver_push(self.ctx.z3_ctx, self.z3_solver);
-                Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, condition.z3_ast);
+            if !lazy {
+                unsafe {
+                    let native_scope = crate::executor::stats::region_cost::Scope::enter(
+                        crate::executor::stats::region_cost::Category::NativeScope,
+                    );
+                    let _ = &native_scope;
+
+                    Z3_solver_push(self.ctx.z3_ctx, self.z3_solver);
+                    crate::executor::stats::region_cost::count(
+                        crate::executor::stats::region_cost::Category::ReplayAssert,
+                        1,
+                        0,
+                    );
+                    Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, condition.z3_ast);
+                }
             }
+            self.transaction_condition_scopes.push(if lazy { Some(condition) } else { None });
             self.transaction_conditions.push(self.savepoints.last().unwrap().guard.clone().unwrap());
+            if let Some(prefix) = &mut self.finite_prefix {
+                prefix.guards_changed(self.transaction_conditions.len());
+            }
         }
         token
     }
 
+    pub(super) fn rewind_declarations(&mut self, len: usize) {
+        while self.declaration_undo.len() > len {
+            match self.declaration_undo.pop().unwrap() {
+                DeclarationUndo::Constant(sym, previous) => restore_binding(&mut self.decls, sym, previous),
+                DeclarationUndo::Bitvector(sym) => {
+                    assert!(self.sail_bitvectors.remove(&sym), "撤销的位向量标记必须存在");
+                }
+                DeclarationUndo::ReplayEnum(name) => self.enums.enums.remove(&name).unwrap().dec_refs(self.ctx.z3_ctx),
+                DeclarationUndo::Function(sym, previous) => restore_binding(&mut self.func_decls, sym, previous),
+            }
+        }
+    }
+
     pub fn rollback_transaction(&mut self, tx: SolverTransaction) {
+        let cost_scope =
+            crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Release);
+        let _ = &cost_scope;
+        if crate::executor::stats::region_cost::enabled() {
+            crate::executor::stats::region_cost::count(
+                crate::executor::stats::region_cost::Category::Release,
+                self.decls.len() + self.func_decls.len() + self.sail_bitvectors.len(),
+                self.decls.capacity() * std::mem::size_of::<(Sym, ConstBinding<'ctx>)>(),
+            );
+        }
+
         let savepoint = self.savepoints.last().expect("没有可回滚的保存点");
         assert_eq!(savepoint.token, tx, "必须回滚当前求解器最内层的保存点");
         assert_eq!(
@@ -206,13 +295,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assert_eq!(self.trace.head.len(), tx.head_len, "保存点期间不能改写已发布的迹");
         let mut savepoint = self.savepoints.pop().unwrap();
         if savepoint.guard.is_some() {
-            unsafe { Z3_solver_pop(self.ctx.z3_ctx, self.z3_solver, 1) };
+            if self.transaction_condition_scopes.pop().expect("条件作用域必须对齐").is_none() {
+                unsafe {
+                    let native_scope = crate::executor::stats::region_cost::Scope::enter(
+                        crate::executor::stats::region_cost::Category::NativeScope,
+                    );
+                    let _ = &native_scope;
+                    Z3_solver_pop(self.ctx.z3_ctx, self.z3_solver, 1)
+                }
+            }
             self.transaction_conditions.pop().unwrap();
         }
         self.clear_stashed_model();
-        self.decls = savepoint.decls;
-        self.sail_bitvectors = savepoint.sail_bitvectors;
-        self.func_decls = savepoint.func_decls;
+        self.rewind_declarations(savepoint.declaration_undo_len);
         self.def_attrs = savepoint.def_attrs;
         self.cycles = savepoint.cycles;
         self.asserts_since_check = savepoint.asserts_since_check;
@@ -221,7 +316,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.knowledge = savepoint.knowledge;
         self.stashed_model = savepoint.model.model.take();
         self.performance_info = savepoint.performance_info;
+        if let Some(state) = &mut self.deferred_assertions {
+            state.arm.obligations.truncate(savepoint.deferred_obligations_len);
+            state.arm.input_facts.truncate(savepoint.deferred_input_facts_len);
+        }
+        if let Some(saved) = savepoint.path_account {
+            crate::executor::stats::path_account::rollback(saved);
+        }
         restore_path_smt_stats(savepoint.smt_stats);
+        if let Some(prefix) = &mut self.finite_prefix {
+            prefix.guards_changed(self.transaction_conditions.len());
+            prefix.remove_suffix(BUFFERED, &self.transaction_events, savepoint.events_len);
+        }
+        self.invalidate_error_snapshot(savepoint.events_len);
         // 只保留本层的全局枚举定义；内层回滚也不能提前发布到迹。
         let enums: Vec<_> = self
             .transaction_events
@@ -229,14 +336,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .zip(self.transaction_event_guards.drain(savepoint.events_len..))
             .filter(|(event, _)| matches!(event, Event::Smt(Def::DefineEnum(..), ..)))
             .collect();
+        self.logical_arms.truncate(savepoint.events_len);
         for (event, _) in enums {
             self.transaction_events.push(event);
             // 枚举 sort 是 Context 全局状态，不属于已回滚的分支臂。
             self.transaction_event_guards.push(None);
+            self.logical_arms.record_global_event();
         }
         if self.savepoints.is_empty() {
+            // 查询前缀只供活动区域复用；回滚后不能让辅助solver继续持有废弃AST。
+            self.region_query = None;
             self.trace.head.append(&mut self.transaction_events);
             self.transaction_event_guards.clear();
+            self.logical_arms.clear();
         }
     }
 
@@ -246,22 +358,49 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 臂条件只在推演期间生效；正常返回、Err 返回及 panic 展开均配对 pop。
     pub(crate) fn with_transaction_condition<T>(&mut self, condition: &Exp<Sym>, f: impl FnOnce(&mut Self) -> T) -> T {
+        let cost_scope =
+            crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Guard);
+        let _ = &cost_scope;
         assert!(!self.savepoints.is_empty(), "推测臂条件必须位于事务中");
+        let deferred_ast = self.lazy_condition_scopes().then(|| self.translate_exp(condition));
+        let native = deferred_ast.is_none();
         let saved = self.knowledge;
+        // 暂时加入的臂条件不能使用调用者见证；纯定义范围退出后可归还它。
+        // SavedModel接管同一引用，不复制模型；断言或改绑均会改变constraints版本。
+        let mut caller_model = SavedModel { model: self.stashed_model.take(), ctx: self.ctx };
+        let caller_last_check_sat = self.last_check_sat;
         let sat = self.guard_known_sat(condition);
         self.knowledge.change();
         self.knowledge.sat = sat;
         self.clear_stashed_model();
         self.last_check_sat = false;
-        unsafe { Z3_solver_push(self.ctx.z3_ctx, self.z3_solver) };
+        if native {
+            unsafe {
+                let native_scope = crate::executor::stats::region_cost::Scope::enter(
+                    crate::executor::stats::region_cost::Category::NativeScope,
+                );
+                let _ = &native_scope;
+                Z3_solver_push(self.ctx.z3_ctx, self.z3_solver)
+            }
+        }
+        self.transaction_condition_scopes.push(deferred_ast);
         self.transaction_conditions.push(condition.clone());
+        if let Some(prefix) = &mut self.finite_prefix {
+            prefix.guards_changed(self.transaction_conditions.len());
+        }
         let depth = self.transaction_depth();
         let events_len = self.transaction_events.len();
         // 翻译条件也可能 panic，必须一并纳入清理范围。
+        drop(cost_scope);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.z3_assert(condition);
+            if native {
+                self.z3_assert(condition);
+            }
             f(self)
         }));
+        let cost_scope =
+            crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Guard);
+        let _ = &cost_scope;
         let balanced = self.transaction_depth() == depth;
         // panic 或遗漏结束内层保存点时，先在所属臂条件内撤销它们，避免恢复带已退出条件的模型。
         while self.transaction_depth() > depth {
@@ -273,11 +412,23 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let unchanged = self.knowledge.constraints == saved.constraints;
         self.knowledge.sat = unchanged && (self.knowledge.sat || saved.sat);
         self.knowledge.change();
-        self.guard_transaction_events(events_len, condition);
-        unsafe { Z3_solver_pop(self.ctx.z3_ctx, self.z3_solver, 1) };
+        if self.transaction_condition_scopes.pop().expect("条件作用域必须对齐").is_none() {
+            unsafe {
+                let native_scope = crate::executor::stats::region_cost::Scope::enter(
+                    crate::executor::stats::region_cost::Category::NativeScope,
+                );
+                let _ = &native_scope;
+                Z3_solver_pop(self.ctx.z3_ctx, self.z3_solver, 1)
+            }
+        }
         self.transaction_conditions.pop().unwrap();
+        self.guard_transaction_events(events_len, condition);
         self.clear_stashed_model();
         self.last_check_sat = false;
+        if unchanged && balanced && result.is_ok() {
+            self.stashed_model = caller_model.model.take();
+            self.last_check_sat = caller_last_check_sat && self.has_stashed_model();
+        }
         match result {
             Ok(value) => {
                 assert!(balanced, "退出臂条件前必须结束其内层保存点");
@@ -288,6 +439,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub fn commit_transaction(&mut self) {
+        let cost_scope = crate::executor::stats::region_cost::Scope::enter(
+            crate::executor::stats::region_cost::Category::EventBuffer,
+        );
+        let _ = &cost_scope;
         let savepoint = self.savepoints.last().expect("没有可提交的保存点");
         assert!(!self.transaction_invalid(), "不能提交失效的保存点");
         assert_eq!(
@@ -301,13 +456,46 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.knowledge.sat = unchanged && (self.knowledge.sat || savepoint.knowledge.sat);
         self.knowledge.change();
         if let Some(guard) = &savepoint.guard {
-            unsafe { Z3_solver_pop(self.ctx.z3_ctx, self.z3_solver, 1) };
+            if self.transaction_condition_scopes.pop().expect("条件作用域必须对齐").is_none() {
+                unsafe {
+                    let native_scope = crate::executor::stats::region_cost::Scope::enter(
+                        crate::executor::stats::region_cost::Category::NativeScope,
+                    );
+                    let _ = &native_scope;
+                    Z3_solver_pop(self.ctx.z3_ctx, self.z3_solver, 1)
+                }
+            }
             self.transaction_conditions.pop().unwrap();
             self.guard_transaction_events(savepoint.events_len, guard);
             // 已缓存的模型满足全部前提、活动臂条件与缓冲断言。
             // 撤去 g 并把 c 改为 g→c 只会弱化约束，同一见证仍然有效。
         }
         if self.savepoints.is_empty() {
+            self.declaration_undo.clear();
+            // 最外层已提交，辅助solver的旧scope与学习状态不再属于活动区域。
+            // 主solver和其模型各自持有引用；释放辅助资源不改变已提交约束。
+            self.region_query = None;
+            if let Some(prefix) = &mut self.finite_prefix {
+                prefix.remove_suffix(BUFFERED, &self.transaction_events, 0);
+            }
+            if self.logical_arms.has_register_reads() {
+                let mut reads = self.project_register_reads(None);
+                let mut owners = self.logical_arms.group_events(None).enumerate();
+                self.transaction_events.retain(|_| {
+                    let (index, (_, _, read)) = owners.next().unwrap();
+                    read.is_none() || reads.contains_key(&index)
+                });
+                let mut owners = self.logical_arms.group_events(None).enumerate();
+                self.transaction_event_guards.retain_mut(|guard| {
+                    let (index, (_, _, read)) = owners.next().unwrap();
+                    if let Some(condition) = reads.remove(&index) {
+                        *guard = condition;
+                        true
+                    } else {
+                        read.is_none()
+                    }
+                });
+            }
             if savepoint.order_register_reads {
                 order_register_reads(&mut self.transaction_events, &mut self.transaction_event_guards, 0);
             }
@@ -329,10 +517,263 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             self.committed_transaction_events =
                 self.transaction_event_guards.drain(..).zip(self.transaction_events.iter().cloned()).collect();
+            let start = self.trace.head.len();
+            self.trace.record_event_guards(start, &self.committed_transaction_events);
             self.trace.head.append(&mut self.transaction_events);
+            self.index_published_suffix(start);
             self.last_committed_transaction = Some((savepoint.token, self.trace.head.len()));
+            self.logical_arms.clear();
         }
         // 内层提交保留定义、带条件事件与统计；父层回滚仍可完整撤销。
+    }
+
+    /// 内层各组保留逻辑臂身份，供父层继续执行和回滚。发布独立迹需要关闭全部保存点。
+    pub(crate) fn commit_region_groups(&mut self, arms: &[LogicalArm]) -> Option<Vec<RegionGroupEffects<B>>> {
+        let savepoint = self.savepoints.last().expect("交付汇合组必须位于保存点内");
+        if savepoint.token.has_parent {
+            self.commit_transaction();
+            return None;
+        }
+        assert!(!savepoint.order_register_reads && savepoint.guard.is_none(), "组迹从无条件区域入口分离");
+        let prefix = savepoint.token.head_len;
+        let groups = arms.iter().map(|arm| self.project_logical_arm(*arm)).collect();
+        self.commit_transaction();
+        self.remove_published_suffix(prefix);
+        self.trace.head.truncate(prefix);
+        self.trace.event_guards.retain(|(index, _)| *index < prefix);
+        self.trace.checkpoint(self.next_var);
+        self.last_committed_transaction = None;
+        Some(groups)
+    }
+
+    fn project_logical_arm(&self, arm: LogicalArm) -> RegionGroupEffects<B> {
+        let mut events = Vec::new();
+        let cycles = self.visit_logical_arm(arm, |_, event, guard| events.push((guard.cloned(), event.clone())));
+        RegionGroupEffects { events, cycles }
+    }
+
+    /// 冻结或发布的迹包含逻辑臂的共同前缀，周期也从已发布迹的末尾起算。
+    fn visit_logical_arm(&self, arm: LogicalArm, mut visit: impl FnMut(usize, &Event<B>, Option<&Exp<Sym>>)) -> i128 {
+        assert_eq!(self.transaction_events.len(), self.transaction_event_guards.len());
+        let mut cycles = self.savepoints.first().expect("投影必须处于区域事务中").cycles;
+        let mut reads = self.project_register_reads(Some(arm));
+        for (index, ((event, guard), (selected, cycle, read))) in self
+            .transaction_events
+            .iter()
+            .zip(&self.transaction_event_guards)
+            .zip(self.logical_arms.group_events(Some(arm)))
+            .enumerate()
+        {
+            cycles += i128::from(selected && cycle);
+            if read.is_some() {
+                if let Some(condition) = reads.remove(&index) {
+                    visit(index, event, condition.as_ref());
+                }
+            } else if selected || matches!(event, Event::Smt(..)) {
+                visit(index, event, guard.as_ref());
+            }
+        }
+        cycles
+    }
+
+    pub(crate) fn add_region_register_read(&mut self, event: Event<B>, occurrence: usize) {
+        self.add_event(event);
+        self.logical_arms.mark_register_read(occurrence);
+    }
+
+    /// 将已 alpha 重命名的远端臂事件加入当前保存点。
+    ///
+    /// 后缀携带纯 SMTLIB 和执行迹数据，断言已应用远端臂的守卫。当前保存点提交时
+    /// 再应用本地守卫，事件仍由它的父保存点管理。
+    pub(crate) fn import_arm_suffix(&mut self, arm: LogicalArm, suffix: impl IntoIterator<Item = ArmSuffixEvent<B>>) {
+        assert!(!self.savepoints.is_empty() && !self.transaction_invalid(), "远端臂需要有效的保存点");
+        let mut next_var = self.next_var;
+        self.with_logical_arm(arm, |solver| {
+            for item in suffix {
+                let event = &item.event;
+                assert_eq!(item.cycle, matches!(event, Event::Cycle), "周期标记必须与事件对齐");
+                assert_eq!(
+                    item.register_read_occurrence.is_some(),
+                    matches!(event, Event::ReadReg(..)),
+                    "读取投影必须与 ReadReg 对齐"
+                );
+                if item.cycle {
+                    solver.cycles += 1;
+                }
+                if let Some(symbol) = event.defines() {
+                    next_var = next_var.max(symbol.id.checked_add(1).expect("远端符号编号溢出"));
+                }
+                solver.add_event(item.event);
+                *solver.transaction_event_guards.last_mut().expect("导入事件必须进入事务缓冲") = item.guard;
+                if let Some(occurrence) = item.register_read_occurrence {
+                    solver.logical_arms.mark_register_read(occurrence);
+                }
+                if item.cycle {
+                    solver.logical_arms.mark_cycle(solver.transaction_events.len());
+                }
+            }
+        });
+        self.next_var = next_var;
+    }
+
+    /// 导出当前保存点内一个逻辑臂可见的纯数据后缀及读取投影元数据。
+    pub(crate) fn export_arm_suffix(&self, arm: LogicalArm) -> Option<Vec<ArmSuffixEvent<B>>> {
+        let start = self.savepoints.last().expect("远端臂导出必须位于保存点内").events_len;
+        self.transaction_events[start..]
+            .iter()
+            .zip(&self.transaction_event_guards[start..])
+            .zip(self.logical_arms.group_events(Some(arm)).skip(start))
+            .map(|((event, guard), (selected, cycle, read))| {
+                // 死臂也可能定义存活义务引用的符号。未选中的非 SMT 事件需要原来的投影位置。
+                (selected || matches!(event, Event::Smt(..))).then(|| ArmSuffixEvent {
+                    guard: guard.clone(),
+                    event: event.clone(),
+                    register_read_occurrence: read.map(|value| value.get() - 1),
+                    cycle,
+                })
+            })
+            .collect()
+    }
+
+    /// 只合并组内实际读取的同值同序号事件。跨组复用较早的位置时，
+    /// 保持读取在引用其值的定义前，并遵守组内非 SMT 事件的顺序。
+    fn project_register_reads(&self, arm: Option<LogicalArm>) -> HashMap<usize, Option<Exp<Sym>>> {
+        let mut reads: HashMap<_, Vec<RegisterReadSelection<'_, B>>> = HashMap::new();
+        for (index, ((event, guard), (selected, _, occurrence))) in self
+            .transaction_events
+            .iter()
+            .zip(&self.transaction_event_guards)
+            .zip(self.logical_arms.group_events(arm))
+            .enumerate()
+        {
+            let Some(occurrence) = occurrence else { continue };
+            let Event::ReadReg(register, accessor, value) = event else {
+                unreachable!("只有寄存器读取拥有读取序号")
+            };
+            let candidates = reads.entry((*register, accessor.as_slice(), occurrence)).or_default();
+            let entry = if let Some(entry) = candidates.iter_mut().find(|entry| entry.value == value) {
+                entry
+            } else {
+                candidates.push(RegisterReadSelection { value, first: index, selected: None });
+                candidates.last_mut().unwrap()
+            };
+            if selected {
+                match &mut entry.selected {
+                    None => entry.selected = Some((index, guard.clone())),
+                    Some((_, condition)) => {
+                        *condition = match (condition.take(), guard) {
+                            (Some(left), Some(right)) if &left != right => {
+                                Some(Exp::Or(Box::new(left), Box::new(right.clone())))
+                            }
+                            (Some(left), Some(_)) => Some(left),
+                            _ => None,
+                        };
+                    }
+                }
+            }
+        }
+        let mut selected: HashMap<_, _> = reads
+            .into_values()
+            .flatten()
+            .filter_map(|entry| entry.selected.map(|(index, guard)| (index, (entry.first, guard))))
+            .collect();
+
+        if selected.is_empty() {
+            return HashMap::new();
+        }
+        let mut projected = HashMap::with_capacity(selected.len());
+        let mut next = 0;
+        for (index, (event, (visible, _, read))) in
+            self.transaction_events.iter().zip(self.logical_arms.group_events(arm)).enumerate()
+        {
+            if let Some((first, guard)) = selected.remove(&index) {
+                let position = if first >= next { first } else { index };
+                projected.insert(position, guard);
+                next = position + 1;
+            } else if visible && read.is_none() && !matches!(event, Event::Smt(..)) {
+                next = index + 1;
+            }
+        }
+        projected
+    }
+
+    pub(super) fn invalidate_error_snapshot(&mut self, start: usize) {
+        if let Some(root) = self.savepoints.first_mut() {
+            root.arm_error_blocks.get_mut().truncate(start);
+        }
+    }
+
+    /// 在排除正常域之前，冻结当前臂的前缀和完整到达条件。
+    pub(crate) fn arm_error_snapshot(&self, arm: LogicalArm) -> (Checkpoint<B>, Vec<(usize, Exp<Sym>)>) {
+        assert_eq!(self.current_logical_arm(), Some(arm));
+        let root = self.savepoints.first().expect("错误叶必须处于根保存点内");
+        let prefix = root.arm_error_prefix.get_or_init(|| {
+            Arc::new(TraceHead {
+                events: self.trace.head.clone(),
+                event_guards: self.trace.event_guards.clone(),
+                memory_events_before_arm: self
+                    .trace
+                    .events_rev()
+                    .filter(|event| event.is_memory_read_or_write())
+                    .count(),
+            })
+        });
+        let mut selected = vec![false; self.transaction_events.len()];
+        let mut event_guards = Vec::new();
+        let mut guards = Vec::new();
+        let mut offset = 0;
+        let mut memory_index = prefix.memory_events_before_arm;
+        let cycles = self.visit_logical_arm(arm, |index, event, guard| {
+            selected[index] = true;
+            let memory = event.is_memory_read_or_write();
+            if let Some(guard) = guard {
+                if memory || (TRACE_EVENT_GUARDS.get().is_some() && matches!(event, Event::ReadReg(..))) {
+                    event_guards.push((offset, guard.clone()));
+                }
+                if memory {
+                    guards.push((memory_index, guard.clone()));
+                }
+            }
+            memory_index += usize::from(memory);
+            offset += 1;
+        });
+        let projected = root.arm_error_blocks.borrow_mut().project(&self.transaction_events, &selected);
+        let mut trace = Trace {
+            checkpoints: self.trace.checkpoints,
+            head: Vec::with_capacity(self.transaction_conditions.len()),
+            event_guards,
+            head_prefix: Some(prefix.clone()),
+            projected,
+            tail: self.trace.tail.clone(),
+        };
+        trace.head.extend(
+            self.transaction_conditions
+                .iter()
+                .cloned()
+                .map(|guard| Event::Smt(Def::Assert(guard), DefAttrs::default(), SourceLoc::unknown())),
+        );
+        let mut point = trace.checkpoint(self.next_var);
+        point.cycles = cycles;
+        (point, guards)
+    }
+
+    /// 各组共用事务前的迹和已提交 SMT 约束，分别发布组内非 SMT 事件。
+    pub(crate) fn select_region_group(&mut self, effects: RegionGroupEffects<B>) {
+        assert!(self.savepoints.is_empty(), "切换已发布的组迹需要关闭全部保存点");
+        self.remove_published_suffix(0);
+        self.trace.head = effects.events.iter().map(|(_, event)| event.clone()).collect();
+        self.trace.event_guards.clear();
+        self.trace.record_event_guards(0, &effects.events);
+        self.index_published_suffix(0);
+        self.committed_transaction_events = effects.events;
+        self.cycles = effects.cycles;
+    }
+
+    pub(crate) fn region_group_checkpoint(&self) -> Checkpoint<B> {
+        assert!(self.savepoints.is_empty(), "普通任务检查点需要关闭全部保存点");
+        let mut point = self.trace.clone().checkpoint(self.next_var);
+        point.cycles = self.cycles;
+        point
     }
 
     /// 提交已判死的臂：撤销本层全部状态，仅向父层加入 g→false。
@@ -358,15 +799,44 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    /// 最近一次最外层提交在发布时的带条件事件快照，供合并记录读取。
-    /// 主迹仍按访问足迹并集发布；快照不受旧执行器提交后替换寄存器事件的影响。
-    /// 开始下一个最外层事务或发布检查点时清空；嵌套条件以合取表示。
-    /// SMT 声明与定义仍无条件生效，其事件 guard 只记录分支来源。
+    /// 读取当前层可能随事务交付的内存写入。
+    pub(crate) fn transaction_has_memory_writes(&self) -> bool {
+        let start = self.savepoints.last().expect("检查事务效果需要活动保存点").events_len;
+        self.transaction_events[start..].iter().any(Event::is_memory_write)
+    }
+
+    /// 最近一次最外层提交的带条件事件，用于收集合并记录。新根事务或普通检查点发布后清空。
     pub fn committed_transaction_events(&self) -> &[(Option<Exp<Sym>>, Event<B>)] {
         &self.committed_transaction_events
     }
 
     fn guard_transaction_events(&mut self, start: usize, guard: &Exp<Sym>) {
+        self.invalidate_error_snapshot(start);
+        if let Some(prefix) = &mut self.finite_prefix {
+            prefix.guarded_suffix(start, self.transaction_conditions.len());
+        }
+        let cost_scope =
+            crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Guard);
+        let _ = &cost_scope;
+        if crate::executor::stats::region_cost::enabled() {
+            let diagnostic = crate::executor::stats::region_cost::Scope::enter(
+                crate::executor::stats::region_cost::Category::Diagnostics,
+            );
+            let g = crate::executor::stats::memory_stats::exp_stats(guard).0;
+            let mut nodes = g * (self.transaction_events.len() - start);
+            for event in &self.transaction_events[start..] {
+                if let Event::Smt(Def::Assert(exp), ..) = event {
+                    nodes += g + crate::executor::stats::memory_stats::exp_stats(exp).0;
+                }
+            }
+            crate::executor::stats::region_cost::count(
+                crate::executor::stats::region_cost::Category::Guard,
+                nodes,
+                nodes * std::mem::size_of::<Exp<Sym>>(),
+            );
+            drop(diagnostic);
+        }
+
         assert_eq!(self.transaction_events.len(), self.transaction_event_guards.len(), "事件条件必须对齐");
         for (event, condition) in
             self.transaction_events[start..].iter_mut().zip(&mut self.transaction_event_guards[start..])
@@ -384,20 +854,31 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 查询所有尚未发布的断言。AST 必须存活到 Z3 check 返回，不能只收集裸指针。
     pub(super) fn transaction_assertions(&self) -> Vec<Ast<'ctx>> {
-        self.transaction_events
+        let cost_scope = crate::executor::stats::region_cost::Scope::enter(
+            crate::executor::stats::region_cost::Category::ReplayAssert,
+        );
+        let _ = &cost_scope;
+        let timer = WorkTimer::start(WorkKind::BufferTranslate);
+        assert_eq!(self.transaction_conditions.len(), self.transaction_condition_scopes.len(), "条件作用域必须对齐");
+        let assertions = self
+            .transaction_events
             .iter()
             .filter_map(|event| match event {
                 Event::Smt(Def::Assert(exp), ..) => Some(self.translate_exp(exp)),
                 _ => None,
             })
-            .collect()
+            .chain(self.transaction_condition_scopes.iter().flatten().cloned())
+            .collect();
+        drop(timer);
+        assertions
     }
 
     /// 内层整理请求无副作用：只追加事件，不修改父层偏移，也不提前跨臂移动读取。
     /// 最外层提交前的请求延迟到发布时执行；内层调用方在最外层另行请求整理。
     /// 同时保留旧执行器在提交后补发合并寄存器事件、再调用此方法的契约。
+    #[cfg(test)]
     pub(crate) fn order_transaction_register_reads(&mut self, tx: SolverTransaction) {
-        if tx.depth != 1 {
+        if tx.has_parent {
             return;
         }
         if let Some(savepoint) = self.savepoints.first_mut() {
@@ -410,17 +891,59 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 旧执行器显式调用此整理口，用补发的合并读取替换两臂的原始读写，
         // 随后再补发合并写入。commit 出口本身始终发布全部缓冲事件。
         // 只清理本次提交区间的寄存器事件，保留其他事件和真正重复的合并读取。
+        self.remove_published_suffix(tx.head_len);
+        let start = tx.head_len;
+        let mut removed = 0;
+        let mut previous_guards = self
+            .trace
+            .event_guards
+            .split_off(self.trace.event_guards.partition_point(|(index, _)| *index < start))
+            .into_iter()
+            .peekable();
         let published: Vec<_> = self
             .trace
             .head
-            .drain(tx.head_len..published_end)
-            .filter(|event| !matches!(event, Event::ReadReg(..) | Event::WriteReg(..)))
+            .drain(start..published_end)
+            .enumerate()
+            .filter_map(|(offset, event)| {
+                let index = start + offset;
+                let guard = if previous_guards.peek().is_some_and(|(position, _)| *position == index) {
+                    previous_guards.next()
+                } else {
+                    None
+                };
+                if matches!(event, Event::ReadReg(..) | Event::WriteReg(..)) {
+                    removed += 1;
+                    None
+                } else {
+                    if let Some((_, guard)) = guard {
+                        self.trace.event_guards.push((index - removed, guard));
+                    }
+                    Some(event)
+                }
+            })
             .collect();
-        self.trace.head.splice(tx.head_len..tx.head_len, published);
+        self.trace.event_guards.extend(previous_guards.map(|(index, guard)| (index - removed, guard)));
+        self.trace.head.splice(start..start, published);
         self.last_committed_transaction = None;
         // 发布后的兼容整理不修改发布时快照；主迹的新增合并事件没有臂条件。
         let mut guards = vec![None; self.trace.head.len()];
         order_register_reads(&mut self.trace.head, &mut guards, tx.head_len);
+        self.index_published_suffix(tx.head_len);
+    }
+
+    fn remove_published_suffix(&mut self, start: usize) {
+        if let Some(prefix) = &mut self.finite_prefix {
+            prefix.remove_suffix(self.trace.checkpoints, &self.trace.head, start);
+        }
+    }
+
+    fn index_published_suffix(&mut self, start: usize) {
+        if let Some(prefix) = &mut self.finite_prefix {
+            for (offset, event) in self.trace.head.iter().enumerate().skip(start) {
+                prefix.push(self.trace.checkpoints, offset, event);
+            }
+        }
     }
 }
 
@@ -463,31 +986,36 @@ impl<B: BV> Solver<'_, B> {
             serde_json::json!({"layer":0,"decls_capacity":self.decls.capacity(),"sail_bitvectors_capacity":self.sail_bitvectors.capacity(),"func_decls_capacity":self.func_decls.capacity()}),
         ];
         let mut bytes = size_of_val(self)
-            + map_bytes::<Sym, Ast>(self.decls.capacity())
+            + map_bytes::<Sym, ConstBinding>(self.decls.capacity())
             + self.sail_bitvectors.capacity() * size_of::<Sym>()
             + map_bytes::<Sym, FuncDecl>(self.func_decls.capacity());
         let mut models = usize::from(self.stashed_model.is_some());
-        bytes += self.savepoints.capacity() * size_of::<SolverSavepoint>();
+        bytes += self.savepoints.capacity() * size_of::<SolverSavepoint<B>>()
+            + self.declaration_undo.capacity() * size_of::<DeclarationUndo>();
         for (index, point) in self.savepoints.iter().enumerate() {
-            layers.push(serde_json::json!({"layer":index+1,"decls_capacity":point.decls.capacity(),"sail_bitvectors_capacity":point.sail_bitvectors.capacity(),"func_decls_capacity":point.func_decls.capacity()}));
-            bytes += map_bytes::<Sym, Ast>(point.decls.capacity())
-                + point.sail_bitvectors.capacity() * size_of::<Sym>()
-                + map_bytes::<Sym, FuncDecl>(point.func_decls.capacity())
-                + point.guard.as_ref().map_or(0, exp_heap_bytes);
+            let end =
+                self.savepoints.get(index + 1).map_or(self.declaration_undo.len(), |child| child.declaration_undo_len);
+            layers.push(serde_json::json!({"layer":index+1,"declaration_undo_entries":end-point.declaration_undo_len}));
+            bytes += point.guard.as_ref().map_or(0, exp_heap_bytes);
             models += usize::from(point.model.model.is_some());
         }
-        bytes += self.transaction_events.capacity() * size_of::<Event<B>>()
-            + self.transaction_events.iter().map(event_heap_bytes).sum::<usize>()
-            + self.transaction_event_guards.capacity() * size_of::<Option<Exp<Sym>>>()
-            + self.transaction_event_guards.iter().flatten().map(exp_heap_bytes).sum::<usize>()
+        let buffered_events_bytes = self.transaction_events.capacity() * size_of::<Event<B>>()
+            + self.transaction_events.iter().map(event_heap_bytes).sum::<usize>();
+        let event_guard_bytes = self.transaction_event_guards.capacity() * size_of::<Option<Exp<Sym>>>()
+            + self.transaction_event_guards.iter().flatten().map(exp_heap_bytes).sum::<usize>();
+        bytes += buffered_events_bytes
+            + event_guard_bytes
+            + self.logical_arms.heap_bytes()
+            + self.finite_prefix.as_ref().map_or(0, finite_domain::PrefixIndex::heap_bytes)
             + self.committed_transaction_events.capacity() * size_of::<(Option<Exp<Sym>>, Event<B>)>()
             + self
                 .committed_transaction_events
                 .iter()
                 .map(|(g, e)| g.as_ref().map_or(0, exp_heap_bytes) + event_heap_bytes(e))
                 .sum::<usize>()
+            + self.transaction_condition_scopes.capacity() * size_of::<Option<Ast>>()
             + self.transaction_conditions.capacity() * size_of::<Exp<Sym>>()
             + self.transaction_conditions.iter().map(exp_heap_bytes).sum::<usize>();
-        SolverMemory { bytes, layers, model_caches: models }
+        SolverMemory { bytes, layers, model_caches: models, buffered_events_bytes, event_guard_bytes }
     }
 }

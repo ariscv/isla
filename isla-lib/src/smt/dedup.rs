@@ -32,37 +32,62 @@ pub(super) fn literal(exp: &Exp<Sym>) -> Option<(Sym, bool)> {
     }
 }
 impl<B: BV> Solver<'_, B> {
+    pub(crate) fn region_queries_deferred(&self) -> bool {
+        self.deferred_region_queries
+    }
+
     pub(crate) fn check_sat_with_for_branch(
         &mut self,
         exp: &Exp<Sym>,
         info: SourceLoc,
         speculative: bool,
-    ) -> SmtResult {
-        // 这里只回答可行性，不承诺交付模型。普通查询与最终取值仍用原接口。
-        if literal(exp).is_some_and(|(sym, _)| self.knowledge.both == Some((sym, self.knowledge.version))) {
-            return Sat;
+    ) -> Option<SmtResult> {
+        let deferred = self.deferred_region_queries && !self.ordinary_region_resume_queries;
+        let skip_query = deferred || self.branch_checks_skipped();
+        // 延后或关闭查询时也要排除表达式恒假的分支。恒真只说明本条件，
+        // 当前路径仍须由原有的出口检查或认证入口判定。
+        if skip_query && self.translate_exp(exp).structural_bool() == Some(false) {
+            return Some(Unsat);
         }
-        if speculative {
-            self.check_sat_with_for_bool(exp, info)
+        if self.finite_domain_enabled() && self.finite_domain_bool(exp) == Some(false) {
+            self.note_finite_domain_use("finite_domain_dead_condition", info);
+            return Some(Unsat);
+        }
+        // 这里只回答可行性，不承诺交付模型。普通查询与最终取值仍用原接口。
+        if skip_query {
+            if deferred {
+                self.note_deferred_mandatory_query("branch_feasibility", info, false);
+            }
+            return None;
+        }
+        if literal(exp).is_some_and(|(sym, _)| self.knowledge.both == Some((sym, self.knowledge.version))) {
+            return Some(Sat);
+        }
+        Some(if speculative {
+            // 分支可行性必须完整判定；仅复用复杂查询策略，不复用可选常量证明预算。
+            self.check_sat_with_strategy(exp, info, query::QueryPurpose::BranchFeasibility)
         } else {
             self.check_sat_with(exp, info)
-        }
+        })
     }
     pub(crate) fn note_bool_proof(&mut self, sym: Sym, both: bool) {
         self.knowledge.both = both.then_some((sym, self.knowledge.version));
     }
     pub(crate) fn note_jump_results(&mut self, sym: Sym, a: bool, b: bool) {
-        if a && b {
+        if !self.deferred_region_queries && !self.branch_checks_skipped() && a && b {
             self.knowledge.both = Some((sym, self.knowledge.version));
         }
     }
-    pub(crate) fn check_sat_for_arm(&mut self, info: SourceLoc) -> SmtResult {
+    pub(crate) fn check_sat_for_arm(&mut self, info: SourceLoc) -> Option<SmtResult> {
+        if self.deferred_region_queries || !self.validates_candidates() {
+            return None;
+        }
         // 入口已证可行之后，仅新增定义与纯定义提交不会缩小解集。
         // 真正断言、符号改绑与带约束的嵌套提交均清除此标记。
         if self.knowledge.sat {
-            return Sat;
+            return Some(Sat);
         }
-        self.check_sat(info)
+        Some(self.check_sat(info))
     }
     pub(super) fn guard_known_sat(&self, guard: &Exp<Sym>) -> bool {
         literal(guard).is_some_and(|lit| {

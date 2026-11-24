@@ -204,7 +204,7 @@ mod tests {
                 memory: vec![],
                 memory_guards: BTreeMap::new(),
             },
-            records: vec![],
+            records: vec![].into(),
             signature: 7,
             pure_definitions: vec![],
         }

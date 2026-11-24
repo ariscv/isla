@@ -133,7 +133,8 @@ pub(super) fn replace_witness<B: BV>(
         match solver.check_sat_with(&domain, SourceLoc::unknown()) {
             SmtResult::Unsat => return Ok(Replacement::EmptyInDomain),
             SmtResult::Sat => (),
-            SmtResult::Unknown => return Ok(Replacement::BudgetExhausted),
+            SmtResult::Unproven(_) => return Ok(Replacement::BudgetExhausted),
+            SmtResult::Error(error) if solver_budget_error(&error) => return Ok(Replacement::BudgetExhausted),
             SmtResult::Error(error) => return Err(ExecError::Smt(error)),
         }
         let mut mutator = PathMutator::new(&path.path, &mut solver, &[]).with_input_domain(domain);
@@ -153,9 +154,14 @@ pub(super) fn replace_witness<B: BV>(
         Ok(Replacement::BudgetExhausted)
     };
     match solve() {
-        Err(ExecError::Z3Unknown | ExecError::Smt(SmtError::Timeout(_))) => Ok(Replacement::BudgetExhausted),
+        Err(ExecError::Smt(error)) if solver_budget_error(&error) => Ok(Replacement::BudgetExhausted),
         result => result,
     }
+}
+
+/// Z3 超时、资源耗尽或 unknown 都只表示本次求解预算用完。
+fn solver_budget_error(error: &SmtError) -> bool {
+    matches!(error, SmtError::Z3Timeout(_) | SmtError::Z3ResourceExhausted(_) | SmtError::Z3Unknown(_))
 }
 
 #[cfg(test)]

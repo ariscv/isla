@@ -63,6 +63,7 @@ use crate::zencode;
 
 mod dead_formatting;
 pub mod linearize;
+pub mod linearize_policy;
 pub mod partial_linearize;
 pub mod regions;
 pub mod serialize;
@@ -199,20 +200,21 @@ pub enum Loc<A> {
     Id(A),
     Field(Box<Loc<A>>, A),
     Addr(Box<Loc<A>>),
+    Index(Box<Loc<A>>, u32),
 }
 
 impl<A: Clone> Loc<A> {
     pub fn id(&self) -> A {
         match self {
             Loc::Id(id) => id.clone(),
-            Loc::Field(loc, _) | Loc::Addr(loc) => loc.id(),
+            Loc::Field(loc, _) | Loc::Addr(loc) | Loc::Index(loc, _) => loc.id(),
         }
     }
 
     pub fn id_mut(&mut self) -> &mut A {
         match self {
             Loc::Id(id) => id,
-            Loc::Field(loc, _) | Loc::Addr(loc) => loc.id_mut(),
+            Loc::Field(loc, _) | Loc::Addr(loc) | Loc::Index(loc, _) => loc.id_mut(),
         }
     }
 }
@@ -223,6 +225,7 @@ impl fmt::Display for Loc<String> {
             Loc::Id(a) => write!(f, "{}", zencode::decode(a)),
             Loc::Field(loc, a) => write!(f, "{}.{}", loc, a),
             Loc::Addr(a) => write!(f, "{}*", a),
+            Loc::Index(loc, index) => write!(f, "{}[{}]", loc, index),
         }
     }
 }
@@ -283,6 +286,8 @@ pub enum Val<B> {
     Bits(B),
     MixedBits(Vec<BitsSegment<B>>),
     String(String),
+    /// 布尔守卫选取备选值。不同位宽的备选各自保留原生位宽。
+    Guarded(Sym, Box<(Val<B>, Val<B>)>),
     Unit,
     Vector(Vec<Val<B>>),
     List(Vec<Val<B>>),
@@ -304,6 +309,43 @@ impl<B: BV> From<&BitsSegment<B>> for Val<B> {
 }
 
 impl<B: BV> Val<B> {
+    /// 用于将远端区域臂导回 A 的求解器。只改符号标识，不改变值的结构或位宽。
+    pub fn remap_symbols(&self, remap: &crate::smt::SymRemap) -> Self {
+        use Val::*;
+        match self {
+            Symbolic(symbol) => Symbolic(remap.get(*symbol)),
+            I64(value) => I64(*value),
+            I128(value) => I128(*value),
+            Bool(value) => Bool(*value),
+            Bits(value) => Bits(*value),
+            MixedBits(parts) => MixedBits(
+                parts
+                    .iter()
+                    .map(|part| match part {
+                        BitsSegment::Symbolic(symbol) => BitsSegment::Symbolic(remap.get(*symbol)),
+                        BitsSegment::Concrete(value) => BitsSegment::Concrete(*value),
+                    })
+                    .collect(),
+            ),
+            String(value) => String(value.clone()),
+            Guarded(guard, values) => {
+                Guarded(remap.get(*guard), Box::new((values.0.remap_symbols(remap), values.1.remap_symbols(remap))))
+            }
+            Unit => Unit,
+            Vector(values) => Vector(values.iter().map(|value| value.remap_symbols(remap)).collect()),
+            List(values) => List(values.iter().map(|value| value.remap_symbols(remap)).collect()),
+            Enum(member) => Enum(*member),
+            Struct(values) => Struct(values.iter().map(|(name, value)| (*name, value.remap_symbols(remap))).collect()),
+            Ctor(name, value) => Ctor(*name, Box::new(value.remap_symbols(remap))),
+            SymbolicCtor(discriminant, values) => SymbolicCtor(
+                remap.get(*discriminant),
+                values.iter().map(|(name, value)| (*name, value.remap_symbols(remap))).collect(),
+            ),
+            Ref(name) => Ref(*name),
+            Poison => Poison,
+        }
+    }
+
     pub fn parse_bits_literal(bits: String) -> Self {
         match B::from_str_long(&bits) {
             Some(ParsedBits::Short(bv)) => Val::Bits(bv),
@@ -336,6 +378,11 @@ impl<B: BV> Val<B> {
     pub fn collect_symbolic_variables(&self, vars: &mut HashSet<Sym, ahash::RandomState>) {
         use Val::*;
         match self {
+            Guarded(guard, values) => {
+                vars.insert(*guard);
+                values.0.collect_symbolic_variables(vars);
+                values.1.collect_symbolic_variables(vars);
+            }
             Symbolic(v) => {
                 vars.insert(*v);
             }
@@ -408,6 +455,13 @@ impl<B: BV> Val<B> {
                         write!(buf, " @ ")?
                     }
                 }
+                write!(buf, ")")
+            }
+            Guarded(guard, values) => {
+                write!(buf, "(ite v{} ", guard)?;
+                values.0.write(buf, shared_state)?;
+                write!(buf, " ")?;
+                values.1.write(buf, shared_state)?;
                 write!(buf, ")")
             }
             String(s) => write!(buf, "\"{}\"", s),
@@ -1062,6 +1116,7 @@ impl<'ir> Symtab<'ir> {
             Id(v) => Id(self.get(v)?),
             Field(loc, field) => Field(Box::new(self.get_loc(loc)?), self.get(field)?),
             Addr(loc) => Addr(Box::new(self.get_loc(loc)?)),
+            Index(loc, index) => Index(Box::new(self.get_loc(loc)?), *index),
         })
     }
 
@@ -1082,6 +1137,7 @@ pub fn loc_string(loc: &Loc<Name>, symtab: &Symtab) -> String {
         Loc::Id(a) => zencode::decode(symtab.to_str(*a)),
         Loc::Field(loc, a) => format!("{}.{}", loc_string(loc, symtab), zencode::decode(symtab.to_str(*a))),
         Loc::Addr(a) => format!("{}*", loc_string(a, symtab)),
+        Loc::Index(loc, index) => format!("{}[{}]", loc_string(loc, symtab), index),
     }
 }
 
@@ -1170,6 +1226,8 @@ pub struct SharedState<'ir, B> {
     pub reset_constraints: Vec<smtlib::Exp<Loc<String>>>,
     /// 由入口在完成初态注入后施加，不参与模型 reset。
     pub initial_constraints: Vec<smtlib::Exp<Loc<String>>>,
+    /// 只过滤寄存器读写事件，不改变执行状态与访问足迹。
+    pub untraced_registers: HashSet<Name>,
     /// `function_assumptions` are used to assume that a function applied to the
     /// given arguments has the given result, skipping execution
     /// derived from the ISA config
@@ -1229,7 +1287,7 @@ impl IRTypeInfo {
 impl<'ir, B: BV> SharedState<'ir, B> {
     /// 两个命令入口共用的加载期策略校验；源码区域只匹配真实 Jump。
     pub fn validate_merge_policy(&self, config: &crate::config::ExecutionLimitsConfig) -> Result<(), String> {
-        self.execution_stats.prepare_merge_rules(config.merge_policy.as_ref().map_or(0, Vec::len));
+        self.execution_stats.prepare_merge_rules(config.path_merge.policies().len());
         let functions = self.functions.keys().copied().collect();
         let locations: Vec<_> = self
             .functions
@@ -1267,6 +1325,7 @@ impl<'ir, B: BV> SharedState<'ir, B> {
             reset_registers: Vec::new(),
             reset_constraints: Vec::new(),
             initial_constraints: Vec::new(),
+            untraced_registers: HashSet::new(),
             function_assumptions: Vec::new(),
         }
     }
@@ -1330,6 +1389,7 @@ impl<'ir, B: BV> SharedState<'ir, B> {
             reset_registers,
             reset_constraints,
             initial_constraints: Vec::new(),
+            untraced_registers: HashSet::new(),
             function_assumptions,
         }
     }

@@ -150,14 +150,14 @@ fn try_concretize_bool_exp<B: BV>(exp: Exp<Sym>, solver: &mut Solver<B>, info: S
                 both = true;
                 solver.define_const(exp, info)
             }
-            SmtResult::Unknown => solver.define_const(exp, info),
+            SmtResult::Unproven(_) => solver.define_const(exp, info),
             SmtResult::Error(error) => return Err(ExecError::Smt(error)),
         }
     } else {
         match solver.check_sat_with_for_bool(&Exp::Not(Box::new(exp.clone())), info) {
             SmtResult::Unsat => return Ok(Val::Bool(true)),
             SmtResult::Sat => (),
-            SmtResult::Unknown => {
+            SmtResult::Unproven(_) => {
                 let sym = solver.define_const(exp, info);
                 solver.note_bool_proof(sym, false);
                 return Ok(Val::Symbolic(sym));
@@ -170,7 +170,7 @@ fn try_concretize_bool_exp<B: BV>(exp: Exp<Sym>, solver: &mut Solver<B>, info: S
                 both = true;
                 solver.define_const(exp, info)
             }
-            SmtResult::Unknown => solver.define_const(exp, info),
+            SmtResult::Unproven(_) => solver.define_const(exp, info),
             SmtResult::Error(error) => return Err(ExecError::Smt(error)),
         }
     };
@@ -224,6 +224,38 @@ macro_rules! unary_primop_copy {
     };
 }
 
+/// 表达式的位宽；位宽未知（例如非位向量）时返回 None。
+fn exp_bit_width<B: BV>(exp: &Exp<Sym>, solver: &Solver<B>) -> Option<u32> {
+    match exp {
+        Exp::Var(sym) => solver.length(*sym),
+        Exp::Bits(bits) => Some(bits.len() as u32),
+        Exp::Bits64(bits) => Some(bits.len()),
+        _ => None,
+    }
+}
+
+/// 两个操作数位宽已知却不一致时返回类型错误，并带上算子名和 Sail 站点。
+/// 区域内按具体值拆分的不可行臂会带来这种组合（例如 Sv48 的 36 位 vpn 对 Sv39 的 27 位掩码）；
+/// 返回错误使该臂被拒绝并回到按守卫拆分，不把排序错误留给 Z3 的 C 错误处理（它直接结束进程）。
+/// 翻译入口另有同样核对，作为绕过原语时的兜底。
+fn check_same_width<B: BV>(
+    op: &str,
+    lhs: &Exp<Sym>,
+    rhs: &Exp<Sym>,
+    solver: &Solver<B>,
+    info: SourceLoc,
+) -> Result<(), ExecError> {
+    if let (Some(left), Some(right)) = (exp_bit_width(lhs, solver), exp_bit_width(rhs, solver)) {
+        if left != right {
+            return Err(ExecError::Type(
+                format!("{op} 的操作数位宽不一致：左 {left}，右 {right}；左 {lhs:?}，右 {rhs:?}"),
+                info,
+            ));
+        }
+    }
+    Ok(())
+}
+
 macro_rules! binary_primop_copy {
     ($f:ident, $name:expr, $unwrap:path, $wrap:path, $concrete_op:path, $smt_op:path, $to_symbolic:path) => {
         binary_primop_copy!($f, $name, $unwrap, $wrap, $concrete_op, $smt_op, $to_symbolic, define_const);
@@ -232,13 +264,19 @@ macro_rules! binary_primop_copy {
         pub fn $f<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
             match (replace_mixed_bits(x, solver, info)?, replace_mixed_bits(y, solver, info)?) {
                 (Val::Symbolic(x), Val::Symbolic(y)) => {
-                    solver.$define($smt_op(Box::new(Exp::Var(x)), Box::new(Exp::Var(y))), info).into()
+                    let (lhs, rhs) = (Exp::Var(x), Exp::Var(y));
+                    check_same_width(&$name, &lhs, &rhs, solver, info)?;
+                    solver.$define($smt_op(Box::new(lhs), Box::new(rhs)), info).into()
                 }
                 (Val::Symbolic(x), $unwrap(y)) => {
-                    solver.$define($smt_op(Box::new(Exp::Var(x)), Box::new($to_symbolic(y))), info).into()
+                    let (lhs, rhs) = (Exp::Var(x), $to_symbolic(y));
+                    check_same_width(&$name, &lhs, &rhs, solver, info)?;
+                    solver.$define($smt_op(Box::new(lhs), Box::new(rhs)), info).into()
                 }
                 ($unwrap(x), Val::Symbolic(y)) => {
-                    solver.$define($smt_op(Box::new($to_symbolic(x)), Box::new(Exp::Var(y))), info).into()
+                    let (lhs, rhs) = ($to_symbolic(x), Exp::Var(y));
+                    check_same_width(&$name, &lhs, &rhs, solver, info)?;
+                    solver.$define($smt_op(Box::new(lhs), Box::new(rhs)), info).into()
                 }
                 ($unwrap(x), $unwrap(y)) => Ok($wrap($concrete_op(x, y))),
                 (_, _) => Err(ExecError::Type($name, info)),
@@ -292,10 +330,17 @@ pub(crate) fn optimistic_assert<B: BV>(
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
+    let _scope = crate::executor::stats::region_progress::QueryScope::enter("assertion");
     let message = match message {
         Val::String(message) => Some(message),
         _ => None,
     };
+    if let Val::Symbolic(v) = &x {
+        if solver.defer_symbolic_assertion(Exp::Var(*v), info) {
+            return Ok(Val::Unit);
+        }
+    }
+
     match x {
         Val::Symbolic(v) => {
             let test_true = Box::new(Exp::Var(v));
@@ -325,10 +370,17 @@ pub(crate) fn pessimistic_assert<B: BV>(
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
+    let _scope = crate::executor::stats::region_progress::QueryScope::enter("assertion");
     let message = match message {
         Val::String(message) => Some(message),
         _ => None,
     };
+    if let Val::Symbolic(v) = &x {
+        if solver.defer_symbolic_assertion(Exp::Var(*v), info) {
+            return Ok(Val::Unit);
+        }
+    }
+
     match x {
         Val::Symbolic(v) => {
             let test_false = Exp::Not(Box::new(Exp::Var(v)));
@@ -379,8 +431,20 @@ pub(crate) fn integer_conversion_in_range<B: BV>(
     let value = replace_mixed_bits(value.clone(), solver, info)?;
     let Val::Symbolic(sym) = value else { return Ok(None) };
     let Some(width) = solver.length(sym) else { return Ok(None) };
+    if narrow && width == 128 && solver.scalar_fits_i64(sym) {
+        return Ok(None);
+    }
+    if narrow && solver.scalar_domain_within_i64(sym, info) {
+        // `%i` 到 `%i64` 的窄化前先检查可表示性。精确有限域的每个值都能放入 i64 时，
+        // 该检查已由结构化枚举证明，不能在延后区域退回到通用求解器。
+        solver.note_finite_domain_use("finite_domain_i128_to_i64", info);
+        return Ok(None);
+    }
     let range = if narrow {
         assert_eq!(width, 128, "整数窄化的输入必须是 128 位");
+        if !crate::config::RegionOptions::current().symbolic_scalar_resolver && solver.structural_fits_i64(sym) {
+            return Ok(None);
+        }
         Exp::Eq(
             Box::new(Exp::Var(sym)),
             Box::new(Exp::SignExtend(64, Box::new(Exp::Extract(63, 0, Box::new(Exp::Var(sym)))))),
@@ -420,7 +484,9 @@ fn check_integer_conversion<B: BV>(
     info: SourceLoc,
 ) -> Result<(), ExecError> {
     if let Some(in_range) = integer_conversion_in_range(f, value, solver, info)? {
-        if solver.check_sat_with_for_range(&Exp::Not(Box::new(in_range.clone())), info).is_sat()? {
+        if !solver.range_check_handled(&in_range, info)
+            && solver.check_sat_with_for_range(&Exp::Not(Box::new(in_range.clone())), info).is_sat()?
+        {
             if !solver.check_sat_with_for_range(&in_range, info).is_sat()? {
                 return Err(ExecError::Overflow);
             }
@@ -1031,8 +1097,13 @@ fn sub_nat<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc)
 
 // Bitvector operations
 
-fn length<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+pub(crate) fn length<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
     match x {
+        Val::Guarded(guard, values) => {
+            let yes = guarded_comparison_arm(guard, length(values.0, solver, info), info)?;
+            let no = guarded_comparison_arm(guard, length(values.1, solver, info), info)?;
+            crate::primop_util::build_ite(guard, &yes, &no, solver, info)
+        }
         Val::Symbolic(v) => match solver.length(v) {
             Some(len) => Ok(Val::I128(i128::from(len))),
             None => Err(ExecError::Type(format!("length (solver cannot determine length) {:?}", &v), info)),
@@ -1046,7 +1117,15 @@ fn length<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<V
     }
 }
 
-fn eq_bits<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+pub(crate) fn eq_bits<B: BV>(
+    x: Val<B>,
+    y: Val<B>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
+    if matches!(x, Val::Guarded(..)) || matches!(y, Val::Guarded(..)) {
+        return compare_guarded(x, y, solver, info, eq_bits);
+    }
     let x_len = length_bits(&x, solver, info)?;
     let y_len = length_bits(&y, solver, info)?;
     if x_len != y_len {
@@ -1060,7 +1139,12 @@ fn eq_bits<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc)
     try_concretize_bool_exp(Exp::Eq(Box::new(smt_value(&x, info)?), Box::new(smt_value(&y, info)?)), solver, info)
 }
 
-fn neq_bits<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+pub(crate) fn neq_bits<B: BV>(
+    x: Val<B>,
+    y: Val<B>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
     not_bool(eq_bits(x, y, solver, info)?, solver, info)
 }
 unary_primop_copy!(not_bits, "not_bits".to_string(), Val::Bits, Val::Bits, B::not, Exp::Bvnot, define_bitvector);
@@ -1249,7 +1333,7 @@ fn smt_i128_width<V>(value: i128, width: u32) -> Option<Exp<V>> {
 }
 
 /// 把模型里的位向量按二进制补码还原成 i128，是 `smt_i128_width` 的逆运算。
-fn i128_from_model_bits(bits: &[bool]) -> Option<i128> {
+pub(crate) fn i128_from_model_bits(bits: &[bool]) -> Option<i128> {
     let width = bits.len();
     if width == 0 || width > 128 {
         return None;
@@ -1284,11 +1368,46 @@ pub(crate) fn proven_symbolic_i128<B: BV>(
     info: SourceLoc,
 ) -> Result<Option<i128>, ExecError> {
     let Some(width) = solver.length(sym) else { return Ok(None) };
+    use crate::smt::FiniteDomain;
+    let domain = solver.resolve_scalar(sym, info);
+    match &domain {
+        FiniteDomain::Known(values) | FiniteDomain::Bounded(values) if values.len() == 1 => {
+            if matches!(&domain, FiniteDomain::Bounded(_)) && !solver.region_queries_deferred() {
+                // 单值上界只证明取值。可查询的普通路径仍沿用前缀可行性检查。
+                match solver.check_candidate_sat(info) {
+                    None | Some(SmtResult::Sat) => (),
+                    Some(SmtResult::Unsat | SmtResult::Unproven(_)) => return Ok(None),
+                    Some(SmtResult::Error(error)) => return Err(ExecError::Smt(error)),
+                }
+            }
+            let concrete = match &values[0] {
+                Exp::Bits64(value) => Some(value.signed()),
+                Exp::Bits(bits) => i128_from_model_bits(bits),
+                _ => unreachable!("已知有限域必须只包含位向量常量"),
+            };
+            if concrete.is_some() {
+                solver.note_finite_domain_use("finite_domain_concrete_i128", info);
+            }
+            return Ok(concrete);
+        }
+        FiniteDomain::Known(_) => return Ok(None),
+        FiniteDomain::Bounded(_) | FiniteDomain::Unknown => (),
+    }
+    if solver.no_smt() {
+        return Ok(solver.structural_i128(sym));
+    }
+    if solver.region_queries_deferred()
+        && (crate::config::RegionOptions::current().symbolic_scalar_resolver
+            || matches!(domain, FiniteDomain::Bounded(_)))
+    {
+        // 多值上界不能证明唯一，延后区域也无法取模型。把原符号交给消费者按守卫重试。
+        return Ok(None);
+    }
 
     // 取模型前必须先 check-sat；路径已经不可满足时没有模型可取，保持符号量交给调用方。
     match solver.check_sat(info) {
         SmtResult::Sat => (),
-        SmtResult::Unsat | SmtResult::Unknown => return Ok(None),
+        SmtResult::Unsat | SmtResult::Unproven(_) => return Ok(None),
         SmtResult::Error(error) => return Err(ExecError::Smt(error)),
     }
 
@@ -1312,7 +1431,7 @@ pub(crate) fn proven_symbolic_i128<B: BV>(
     // Unsat 表示 sym 不可能取别的值；Sat 表示还有别的取值，Unknown 同样不能安全具体化。
     match solver.check_sat_with(&Exp::Neq(Box::new(Exp::Var(sym)), Box::new(candidate_exp)), info) {
         SmtResult::Unsat => Ok(Some(candidate)),
-        SmtResult::Sat | SmtResult::Unknown => Ok(None),
+        SmtResult::Sat | SmtResult::Unproven(_) => Ok(None),
         SmtResult::Error(error) => Err(ExecError::Smt(error)),
     }
 }
@@ -1662,6 +1781,11 @@ fn slice<B: BV>(
     slice_internal(args[0].clone(), args[1].clone(), args[2].clone(), solver, info)
 }
 
+/// Sail 切片用高低端点的差决定结果位宽。
+pub(crate) fn subrange_width(high: Sym, low: Sym) -> Exp<Sym> {
+    Exp::Bvadd(Box::new(Exp::Bvsub(Box::new(Exp::Var(high)), Box::new(Exp::Var(low)))), Box::new(smt_i128(1)))
+}
+
 pub fn subrange_internal<B: BV>(
     bits: Val<B>,
     high: Val<B>,
@@ -1669,8 +1793,28 @@ pub fn subrange_internal<B: BV>(
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    let high = concretize_proven_i128(high, solver, info)?;
-    let low = concretize_proven_i128(low, solver, info)?;
+    // 同一有限域输入派生的两个端点可能各自只有保守的 Bounded 集合；分别用模型法
+    // 具体化会在延后区域制造强制查询。保留相关性，随后由 high - low + 1 联合推导长度。
+    let preserve_correlated_bounded_endpoints = solver.region_queries_deferred()
+        && matches!(&high, Val::Symbolic(sym) if matches!(solver.resolve_scalar(*sym, info), FiniteDomain::Bounded(values) if values.len() > 1))
+        && matches!(&low, Val::Symbolic(sym) if matches!(solver.resolve_scalar(*sym, info), FiniteDomain::Bounded(values) if values.len() > 1));
+    let high = if preserve_correlated_bounded_endpoints { high } else { concretize_proven_i128(high, solver, info)? };
+    let low = if preserve_correlated_bounded_endpoints { low } else { concretize_proven_i128(low, solver, info)? };
+    let symbolic_width = match (&high, &low) {
+        (Val::Symbolic(high), Val::Symbolic(low)) => Some(solver.define_const(subrange_width(*high, *low), info)),
+        _ => None,
+    };
+    let finite_width = if preserve_correlated_bounded_endpoints {
+        let width = symbolic_width.expect("相关端点必须有符号切片长度");
+        match solver.resolve_scalar(width, info) {
+            FiniteDomain::Known(values) | FiniteDomain::Bounded(values) if values.len() == 1 => {
+                Some(concretize_proven_i128(Val::Symbolic(width), solver, info)?)
+            }
+            _ => Some(Val::Symbolic(width)),
+        }
+    } else {
+        None
+    };
     if let (Val::I128(high), Val::I128(low)) = (&high, &low) {
         let width = length_bits(&bits, solver, info)?;
         if *low < 0 || high < low || *high >= i128::from(width) {
@@ -1680,6 +1824,26 @@ pub fn subrange_internal<B: BV>(
         let source_width = length_bits(&bits, solver, info)?;
         let high = smt_value(&high, info)?;
         let low = smt_value(&low, info)?;
+        let finite_candidates_satisfy = |sym, predicate: &dyn Fn(i128) -> bool| match solver.resolve_scalar(sym, info) {
+            FiniteDomain::Known(values) | FiniteDomain::Bounded(values) if !values.is_empty() => {
+                values.iter().all(|value| {
+                    let value = match value {
+                        Exp::Bits64(value) => Some(i128::from(value.signed())),
+                        Exp::Bits(bits) => i128_from_model_bits(bits),
+                        _ => None,
+                    };
+                    value.is_some_and(predicate)
+                })
+            }
+            _ => false,
+        };
+        let correlated_bounds_proven = match (&high, &low, &finite_width) {
+            (Exp::Var(high), Exp::Var(low), Some(Val::I128(width))) if *width > 0 => {
+                finite_candidates_satisfy(*high, &|value| value < i128::from(source_width))
+                    && finite_candidates_satisfy(*low, &|value| value >= 0)
+            }
+            _ => false,
+        };
         let out_of_bounds = Exp::Or(
             Box::new(Exp::Bvsge(Box::new(high.clone()), Box::new(smt_i128(i128::from(source_width))))),
             Box::new(Exp::Or(
@@ -1687,7 +1851,12 @@ pub fn subrange_internal<B: BV>(
                 Box::new(Exp::Bvsgt(Box::new(low), Box::new(high))),
             )),
         );
-        if !solver.check_sat_with(&out_of_bounds, info).is_unsat()? {
+        if !correlated_bounds_proven
+            && solver.finite_domain_predicate(&out_of_bounds) != Some(false)
+            && !solver.range_check_handled(&Exp::Not(Box::new(out_of_bounds.clone())), info)
+            && !solver.no_smt_safety(&Exp::Not(Box::new(out_of_bounds.clone())), info)
+            && !solver.check_sat_with(&out_of_bounds, info).is_unsat()?
+        {
             if solver.check_sat_with(&Exp::Not(Box::new(out_of_bounds)), info).is_unsat()? {
                 return Err(ExecError::Type("vector_subrange bounds out of range".to_string(), info));
             }
@@ -1720,15 +1889,13 @@ pub fn subrange_internal<B: BV>(
             )
         }
         (bits, Val::Symbolic(high), Val::Symbolic(low)) => {
-            let width = solver.define_const(
-                Exp::Bvadd(
-                    Box::new(Exp::Bvsub(Box::new(Exp::Var(high)), Box::new(Exp::Var(low)))),
-                    Box::new(smt_i128(1)),
-                ),
-                info,
-            );
-
-            let width = concretize_proven_i128(Val::Symbolic(width), solver, info)?;
+            let width = match finite_width {
+                Some(width) => width,
+                None => {
+                    let width = symbolic_width.unwrap_or_else(|| solver.define_const(subrange_width(high, low), info));
+                    concretize_proven_i128(Val::Symbolic(width), solver, info)?
+                }
+            };
             panic_if_negative_concretized_nat("subrange_internal", &width);
 
             match width {
@@ -2315,7 +2482,9 @@ pub(crate) fn vector_access<B: BV>(
                 } else {
                     Exp::Bvult(Box::new(Exp::Var(*index)), Box::new(smt_u64_width(u64::from(length), width)))
                 };
-                if solver.check_sat_with_for_range(&Exp::Not(Box::new(in_bounds.clone())), info).is_sat()? {
+                if !solver.range_check_handled(&in_bounds, info)
+                    && solver.check_sat_with_for_range(&Exp::Not(Box::new(in_bounds.clone())), info).is_sat()?
+                {
                     if !solver.check_sat_with_for_range(&in_bounds, info).is_sat()? {
                         return Err(ExecError::OutOfBounds("vector_access"));
                     }
@@ -2403,7 +2572,9 @@ pub(crate) fn vector_access<B: BV>(
             } else {
                 Exp::Bvult(Box::new(Exp::Var(n)), Box::new(smt_u64_width(len, width)))
             };
-            if solver.check_sat_with_for_range(&Exp::Not(Box::new(in_bounds.clone())), info).is_sat()? {
+            if !solver.range_check_handled(&in_bounds, info)
+                && solver.check_sat_with_for_range(&Exp::Not(Box::new(in_bounds.clone())), info).is_sat()?
+            {
                 if !solver.check_sat_with_for_range(&in_bounds, info).is_sat()? {
                     return Err(ExecError::OutOfBounds("vector_access"));
                 }
@@ -2461,7 +2632,9 @@ fn check_slice_update_bounds<B: BV>(
     };
     assert!(matches!(width, 64 | 128), "更新索引必须是机器整数或整数");
     let in_bounds = Exp::Bvule(Box::new(index), Box::new(smt_u64_width(u64::from(max_index), width)));
-    if solver.check_sat_with_for_range(&Exp::Not(Box::new(in_bounds.clone())), info).is_sat()? {
+    if !solver.range_check_handled(&in_bounds, info)
+        && solver.check_sat_with_for_range(&Exp::Not(Box::new(in_bounds.clone())), info).is_sat()?
+    {
         if !solver.check_sat_with_for_range(&in_bounds, info).is_sat()? {
             return Err(ExecError::OutOfBounds("vector_update"));
         }
@@ -2803,7 +2976,9 @@ pub fn vector_update<B: BV>(
                     Box::new(Exp::Var(n)),
                     Box::new(smt_u64_width(u64::try_from(vec.len()).unwrap(), width)),
                 );
-                if solver.check_sat_with_for_range(&Exp::Not(Box::new(in_bounds.clone())), info).is_sat()? {
+                if !solver.range_check_handled(&in_bounds, info)
+                    && solver.check_sat_with_for_range(&Exp::Not(Box::new(in_bounds.clone())), info).is_sat()?
+                {
                     if !solver.check_sat_with_for_range(&in_bounds, info).is_sat()? {
                         return Err(ExecError::OutOfBounds("vector_update"));
                     }
@@ -2963,11 +3138,32 @@ fn unimplemented<B: BV>(
     Err(ExecError::Unimplemented)
 }
 
-fn eq_string<B: BV>(lhs: Val<B>, rhs: Val<B>, _: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
-    match (lhs, rhs) {
-        (Val::String(lhs), Val::String(rhs)) => Ok(Val::Bool(lhs == rhs)),
-        (lhs, rhs) => Err(ExecError::Type(format!("eq_string {:?} {:?}", &lhs, &rhs), info)),
+pub(crate) fn eq_string<B: BV>(
+    lhs: Val<B>,
+    rhs: Val<B>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
+    fn compare<B: BV>(
+        lhs: &Val<B>,
+        rhs: &Val<B>,
+        solver: &mut Solver<B>,
+        info: SourceLoc,
+    ) -> Result<Val<B>, ExecError> {
+        let (guard, yes, no) = match (lhs, rhs) {
+            (Val::String(lhs), Val::String(rhs)) => return Ok(Val::Bool(lhs == rhs)),
+            (Val::Guarded(left_guard, left), Val::Guarded(right_guard, right)) if left_guard == right_guard => {
+                (left_guard, (&left.0, &right.0), (&left.1, &right.1))
+            }
+            (Val::Guarded(guard, values), rhs) => (guard, (&values.0, rhs), (&values.1, rhs)),
+            (lhs, Val::Guarded(guard, values)) => (guard, (lhs, &values.0), (lhs, &values.1)),
+            _ => return Err(ExecError::Type(format!("eq_string {lhs:?} {rhs:?}"), info)),
+        };
+        let yes = compare(yes.0, yes.1, solver, info)?;
+        let no = compare(no.0, no.1, solver, info)?;
+        crate::primop_util::build_ite(*guard, &yes, &no, solver, info)
     }
+    compare(&lhs, &rhs, solver, info)
 }
 
 fn concat_str<B: BV>(lhs: Val<B>, rhs: Val<B>, _: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
@@ -3014,12 +3210,53 @@ fn string_to_i128<B: BV>(s: Val<B>, _: &mut Solver<B>, info: SourceLoc) -> Resul
     }
 }
 
+// 如果某个备选比较会失败，交给当前指令的候选事务保存错误叶。
+fn guarded_comparison_arm<B: BV>(
+    guard: Sym,
+    result: Result<Val<B>, ExecError>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
+    result.map_err(|error| match error {
+        ExecError::Type(..) | ExecError::SymbolicLength(..) | ExecError::ConcreteChoice(..) => {
+            ExecError::ConcreteChoice(guard, info)
+        }
+        _ => error,
+    })
+}
+
+fn compare_guarded<B: BV>(
+    left: Val<B>,
+    right: Val<B>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+    compare: Binary<B>,
+) -> Result<Val<B>, ExecError> {
+    let (guard, yes, no) = match (left, right) {
+        (Val::Guarded(a, left), Val::Guarded(b, right)) if a == b => (a, (left.0, right.0), (left.1, right.1)),
+        (Val::Guarded(guard, values), right) => (guard, (values.0, right.clone()), (values.1, right)),
+        (left, Val::Guarded(guard, values)) => (guard, (left.clone(), values.0), (left, values.1)),
+        _ => unreachable!("比较的至少一个操作数必须有守卫"),
+    };
+    match solver.structural_bool(&Exp::Var(guard)) {
+        Some(true) => compare(yes.0, yes.1, solver, info),
+        Some(false) => compare(no.0, no.1, solver, info),
+        None => {
+            let yes = guarded_comparison_arm(guard, compare(yes.0, yes.1, solver, info), info)?;
+            let no = guarded_comparison_arm(guard, compare(no.0, no.1, solver, info), info)?;
+            crate::primop_util::build_ite(guard, &yes, &no, solver, info)
+        }
+    }
+}
+
 pub fn eq_anything<B: BV>(
     lhs: Val<B>,
     rhs: Val<B>,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
+    if matches!(lhs, Val::Guarded(..)) || matches!(rhs, Val::Guarded(..)) {
+        return compare_guarded(lhs, rhs, solver, info, eq_anything);
+    }
     if let (Some(left), Some(right)) = (merge_bit_width(&lhs, solver, info)?, merge_bit_width(&rhs, solver, info)?) {
         if left != right {
             return Ok(Val::Bool(false));
@@ -3090,14 +3327,23 @@ pub fn eq_anything<B: BV>(
                     Box::new(Exp::Eq(Box::new(Exp::Var(l_sym)), Box::new(id.to_smt()))),
                     Box::new(Exp::Eq(Box::new(Exp::Var(r_sym)), Box::new(id.to_smt()))),
                 );
-                if solver.check_sat_with(&both_tags, info).is_unsat()? {
+                if solver
+                    .check_candidate_sat_with(&both_tags, info)
+                    .map(|result| result.is_unsat())
+                    .transpose()?
+                    .unwrap_or(false)
+                {
                     continue;
                 }
                 common = true;
                 let payload = match eq_anything(left, right.clone(), solver, info) {
                     Ok(payload) => payload,
                     Err(ExecError::Type(..))
-                        if !solver.check_sat_with(&Exp::Not(Box::new(both_tags)), info).is_unsat()? =>
+                        if solver
+                            .check_candidate_sat_with(&Exp::Not(Box::new(both_tags)), info)
+                            .map(|result| result.is_sat())
+                            .transpose()?
+                            .unwrap_or(true) =>
                     {
                         return Err(ExecError::SymbolicLength("eq_anything", info));
                     }
@@ -3131,13 +3377,22 @@ pub fn eq_anything<B: BV>(
         | (Val::Ctor(id, payload), Val::SymbolicCtor(sym, constructors)) => {
             let Some(value) = constructors.get(&id) else { return Ok(Val::Bool(false)) };
             let equal_tag = Exp::Eq(Box::new(Exp::Var(sym)), Box::new(id.to_smt()));
-            if solver.check_sat_with(&equal_tag, info).is_unsat()? {
+            if solver
+                .check_candidate_sat_with(&equal_tag, info)
+                .map(|result| result.is_unsat())
+                .transpose()?
+                .unwrap_or(false)
+            {
                 return Ok(Val::Bool(false));
             }
             let equal_payload = match eq_anything(value.clone(), *payload, solver, info) {
                 Ok(payload) => payload,
                 Err(ExecError::Type(..))
-                    if !solver.check_sat_with(&Exp::Not(Box::new(equal_tag.clone())), info).is_unsat()? =>
+                    if solver
+                        .check_candidate_sat_with(&Exp::Not(Box::new(equal_tag.clone())), info)
+                        .map(|result| result.is_sat())
+                        .transpose()?
+                        .unwrap_or(true) =>
                 {
                     return Err(ExecError::SymbolicLength("eq_anything", info));
                 }
@@ -3162,7 +3417,12 @@ pub fn eq_anything<B: BV>(
     }
 }
 
-fn neq_anything<B: BV>(lhs: Val<B>, rhs: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+pub(crate) fn neq_anything<B: BV>(
+    lhs: Val<B>,
+    rhs: Val<B>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
     if let (Some(left), Some(right)) = (merge_bit_width(&lhs, solver, info)?, merge_bit_width(&rhs, solver, info)?) {
         if left != right {
             return Ok(Val::Bool(true));
@@ -4076,6 +4336,10 @@ fn expect_concrete_len<B: BV>(
     info: SourceLoc,
 ) -> Result<usize, ExecError> {
     let value = concretize_proven_i128(value, solver, info)?;
+    concrete_len(value, name, info)
+}
+
+fn concrete_len<B: BV>(value: Val<B>, name: &'static str, info: SourceLoc) -> Result<usize, ExecError> {
     panic_if_negative_concretized_nat(name, &value);
     match value {
         Val::I128(value) => usize::try_from(value).map_err(|_| ExecError::Overflow),
@@ -4564,21 +4828,40 @@ fn choice<B: BV>(xs: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<
     }
 }
 
+fn read_mem_byte_count<B: BV>(
+    value: Val<B>,
+    operation: &'static str,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<i128, ExecError> {
+    let value = concretize_proven_i128(value, solver, info)?;
+    if let Val::Symbolic(symbol) = value {
+        // 符号内存使用非空位向量保存读数据，按字节展开后位宽须能用 u32 表示。
+        return Err(ExecError::SymbolicNatural {
+            symbol,
+            minimum: 1,
+            maximum: u32::MAX / 8,
+            operation,
+            location: info,
+        });
+    }
+    let bytes = i128::try_from(concrete_len(value, operation, info)?).unwrap();
+    if crate::config::RegionOptions::current().symbolic_scalar_resolver
+        && !(1..=i128::from(u32::MAX / 8)).contains(&bytes)
+    {
+        return Err(ExecError::Overflow);
+    }
+    Ok(bytes)
+}
+
 fn read_mem<B: BV>(
     args: Vec<Val<B>>,
     solver: &mut Solver<B>,
     frame: &mut LocalFrame<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    let bytes = expect_concrete_len(args[3].clone(), "read_mem", solver, info)?;
-    frame.memory().read(
-        args[0].clone(),
-        args[2].clone(),
-        Val::I128(bytes.try_into().unwrap()),
-        solver,
-        false,
-        ReadOpts::default(),
-    )
+    let bytes = read_mem_byte_count(args[3].clone(), "read_mem", solver, info)?;
+    frame.memory().read(args[0].clone(), args[2].clone(), Val::I128(bytes), solver, false, ReadOpts::default())
 }
 
 fn read_mem_ifetch<B: BV>(
@@ -4587,15 +4870,8 @@ fn read_mem_ifetch<B: BV>(
     frame: &mut LocalFrame<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    let bytes = expect_concrete_len(args[3].clone(), "read_mem_ifetch", solver, info)?;
-    frame.memory().read(
-        args[0].clone(),
-        args[2].clone(),
-        Val::I128(bytes.try_into().unwrap()),
-        solver,
-        false,
-        ReadOpts::ifetch(),
-    )
+    let bytes = read_mem_byte_count(args[3].clone(), "read_mem_ifetch", solver, info)?;
+    frame.memory().read(args[0].clone(), args[2].clone(), Val::I128(bytes), solver, false, ReadOpts::ifetch())
 }
 
 fn read_mem_exclusive<B: BV>(
@@ -4604,15 +4880,8 @@ fn read_mem_exclusive<B: BV>(
     frame: &mut LocalFrame<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    let bytes = expect_concrete_len(args[3].clone(), "read_mem_exclusive", solver, info)?;
-    frame.memory().read(
-        args[0].clone(),
-        args[2].clone(),
-        Val::I128(bytes.try_into().unwrap()),
-        solver,
-        false,
-        ReadOpts::exclusive(),
-    )
+    let bytes = read_mem_byte_count(args[3].clone(), "read_mem_exclusive", solver, info)?;
+    frame.memory().read(args[0].clone(), args[2].clone(), Val::I128(bytes), solver, false, ReadOpts::exclusive())
 }
 
 fn read_memt<B: BV>(
@@ -4621,15 +4890,8 @@ fn read_memt<B: BV>(
     frame: &mut LocalFrame<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    let bytes = expect_concrete_len(args[2].clone(), "platform_read_memt", solver, info)?;
-    frame.memory().read(
-        args[0].clone(),
-        args[1].clone(),
-        Val::I128(bytes.try_into().unwrap()),
-        solver,
-        true,
-        ReadOpts::default(),
-    )
+    let bytes = read_mem_byte_count(args[2].clone(), "platform_read_memt", solver, info)?;
+    frame.memory().read(args[0].clone(), args[1].clone(), Val::I128(bytes), solver, true, ReadOpts::default())
 }
 
 fn bad_read<B: BV>(_: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {
@@ -4642,7 +4904,7 @@ fn write_mem<B: BV>(
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.memory_mut().write(args[0].clone(), args[2].clone(), args[4].clone(), solver, None, WriteOpts::default())
+    frame.write_ram(args[0].clone(), args[2].clone(), args[4].clone(), solver)
 }
 
 fn write_mem_exclusive<B: BV>(
@@ -5115,16 +5377,26 @@ fn isla_count_ones<B: BV>(bits: Val<B>, solver: &mut Solver<B>, info: SourceLoc)
     match bits {
         Val::Bits(bits) => Ok(Val::I128(bits.to_vec().iter().filter(|bit| **bit).count() as i128)),
         bits @ (Val::Symbolic(_) | Val::MixedBits(_)) => {
+            fn sum_bits(input: &Exp<Sym>, start: u32, end: u32, width: u32) -> Exp<Sym> {
+                match end - start {
+                    0 => smt_zeros(i128::from(width)),
+                    1 => Exp::ZeroExtend(width - 1, Box::new(Exp::Extract(start, start, Box::new(input.clone())))),
+                    _ => {
+                        let mid = start + (end - start) / 2;
+                        Exp::Bvadd(
+                            Box::new(sum_bits(input, start, mid, width)),
+                            Box::new(sum_bits(input, mid, end, width)),
+                        )
+                    }
+                }
+            }
+
             let bits_exp = smt_value(&bits, info)?;
             // 计数和任意前缀和均在 0..=len 内，按此范围累加不会溢出。
             // 先扩成 128 位再相加会让含枚举状态的求解器证明大量不可达进位。
             let count_width = (u32::BITS - len.leading_zeros()).max(1);
-            let mut count = smt_zeros(i128::from(count_width));
-            for bit in 0..len {
-                let bit_value =
-                    Exp::ZeroExtend(count_width - 1, Box::new(Exp::Extract(bit, bit, Box::new(bits_exp.clone()))));
-                count = Exp::Bvadd(Box::new(count), Box::new(bit_value));
-            }
+            // 平衡加法树给递归翻译和化简保留对数深度。
+            let count = sum_bits(&bits_exp, 0, len, count_width);
             solver.define_const(Exp::ZeroExtend(128 - count_width, Box::new(count)), info).into()
         }
         value => Err(ExecError::Type(format!("isla_count_ones {:?}", value), info)),
@@ -6439,6 +6711,60 @@ mod tests {
         Ok(())
     }
 
+    /// 页表 walker 的 level 同时决定两个端点。残余路径条件使单个端点只能得到 Bounded，
+    /// 但它们的差仍精确为 8，因此切片长度可在延后区域中结构化具体化为 9。端点的保守
+    /// 联集含有超出 27 位来源的值，故边界检查必须登记为出口义务，不能退回强制查询。
+    #[test]
+    fn subrange_uses_correlated_bounded_endpoints_in_deferred_region() -> Result<(), ExecError> {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let mut config = Config::new();
+        config.solver_options.finite_domain_enumeration = true;
+        let context = Context::new(config);
+        let mut solver = Solver::<B64>::new(&context);
+        let info = SourceLoc::unknown();
+        let level = solver.declare_bitvector(8, info);
+        solver.assert(
+            [2, 3, 4]
+                .into_iter()
+                .map(|value| Exp::Eq(Box::new(Exp::Var(level)), Box::new(Exp::Bits64(B64::new(value, 8)))))
+                .reduce(|lhs, rhs| Exp::Or(Box::new(lhs), Box::new(rhs)))
+                .unwrap(),
+        );
+        let level = solver.define_const(Exp::ZeroExtend(120, Box::new(Exp::Var(level))), info);
+        let size = solver.define_const(smt_i128(9), info);
+        let next = solver.define_const(Exp::Bvadd(Box::new(Exp::Var(level)), Box::new(smt_i128(1))), info);
+        let high = solver.define_const(
+            Exp::Bvsub(Box::new(Exp::Bvmul(Box::new(Exp::Var(next)), Box::new(Exp::Var(size)))), Box::new(smt_i128(1))),
+            info,
+        );
+        let low = solver.define_const(Exp::Bvmul(Box::new(Exp::Var(level)), Box::new(Exp::Var(size))), info);
+        let unrelated = solver.declare_bitvector(128, info);
+        solver.assert(Exp::Bvuge(Box::new(Exp::Var(unrelated)), Box::new(smt_i128(7))));
+        let bits = solver.declare_bitvector(27, info);
+        assert!(matches!(solver.finite_domain(high), FiniteDomain::Bounded(values) if values.len() == 3));
+        assert!(matches!(solver.finite_domain(low), FiniteDomain::Bounded(values) if values.len() == 3));
+        let width = solver.define_const(subrange_width(high, low), info);
+        assert!(matches!(solver.finite_domain(width), FiniteDomain::Bounded(values) if values == vec![smt_i128(9)]));
+
+        crate::smt::reset_test_mandatory_query_count();
+        let transaction = solver.start_transaction();
+        let result = solver.with_deferred_region_queries(|solver| {
+            match subrange_internal(Val::Symbolic(bits), Val::Symbolic(high), Val::Symbolic(low), solver, info)? {
+                Val::Symbolic(slice) => assert_eq!(solver.length(slice), Some(9)),
+                value => panic!("expected symbolic 9-bit slice, got {value:?}"),
+            }
+            Ok(())
+        });
+        solver.rollback_transaction(transaction);
+        result?;
+        assert_eq!(
+            crate::smt::test_mandatory_query_count(),
+            0,
+            "相关端点的有限域长度推导及保守边界检查不得在延后区域请求模型"
+        );
+        Ok(())
+    }
+
     #[test]
     fn integer_equality_matches_concretized_bitvector_representation() -> Result<(), ExecError> {
         use crate::bitvector::b129::B129;
@@ -6548,6 +6874,49 @@ mod tests {
 
         let _ =
             expect_concrete_len(Val::Symbolic(value), "expect_concrete_len test", &mut solver, SourceLoc::unknown());
+    }
+
+    // long5 的报错形态：36 位符号值与 27 位全零常量相与（Sv48 的 vpn 对 Sv39 宽度的掩码）。
+    #[test]
+    fn and_bits_rejects_symbolic_and_constant_width_mismatch() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let cfg = Config::new();
+        let ctx = Context::new(cfg);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let vpn = solver.declare_const(Ty::BitVec(36), SourceLoc::unknown());
+        let result = and_bits(Val::Symbolic(vpn), Val::Bits(B64::zeros(27)), &mut solver, SourceLoc::unknown());
+        match result {
+            Err(ExecError::Type(message, _)) => assert!(message.contains("左 36，右 27"), "{message}"),
+            other => panic!("位宽不一致应返回类型错误：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn and_bits_accepts_matching_widths() -> Result<(), ExecError> {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let cfg = Config::new();
+        let ctx = Context::new(cfg);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let vpn = solver.declare_const(Ty::BitVec(36), SourceLoc::unknown());
+        let mask = solver.declare_const(Ty::BitVec(36), SourceLoc::unknown());
+        and_bits(Val::Symbolic(vpn), Val::Symbolic(mask), &mut solver, SourceLoc::unknown())?;
+        and_bits(Val::Symbolic(vpn), Val::Bits(B64::zeros(36)), &mut solver, SourceLoc::unknown())?;
+        Ok(())
+    }
+
+    // 翻译入口的兜底检查：绕过原语直接构造不一致的表达式也在交给 Z3 前 panic。
+    #[test]
+    #[should_panic(expected = "位向量操作数位宽不一致：bvand 的左操作数位宽 Some(36)，右操作数位宽 Some(27)")]
+    fn translation_panics_on_bvand_width_mismatch() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let cfg = Config::new();
+        let ctx = Context::new(cfg);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let vpn = solver.declare_const(Ty::BitVec(36), SourceLoc::unknown());
+        solver.assert(Exp::Eq(
+            Box::new(Exp::Bvand(Box::new(Exp::Var(vpn)), Box::new(smt_zeros(27)))),
+            Box::new(smt_zeros(36)),
+        ));
     }
 
     #[test]
@@ -6711,6 +7080,98 @@ mod tests {
             let count = isla_count_ones(Val::Symbolic(input), &mut solver, SourceLoc::unknown())?;
             i128_to_i64(count, &mut solver, SourceLoc::unknown())?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn i128_to_i64_keeps_previous_range_decisions() -> Result<(), ExecError> {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let info = SourceLoc::unknown();
+        for finite in [false, true] {
+            let mut config = Config::new();
+            config.solver_options.finite_domain_enumeration = finite;
+            let ctx = Context::new(config);
+            for values in [
+                vec![],
+                vec![i64::MIN as i128, i64::MAX as i128],
+                vec![8, i64::MAX as i128 + 1],
+                vec![i64::MIN as i128 - 1],
+                vec![i128::MAX, i128::MIN],
+            ] {
+                let mut solver = Solver::<B64>::new(&ctx);
+                let sym = solver.declare_bitvector(128, info);
+                if let Some(domain) = values
+                    .iter()
+                    .map(|value| Exp::Eq(Box::new(Exp::Var(sym)), Box::new(smt_i128(*value))))
+                    .reduce(|a, b| Exp::Or(Box::new(a), Box::new(b)))
+                {
+                    solver.assert(domain);
+                }
+                // 当前输入是自由的 128 位声明，位宽本身不能排除溢出。
+                // 原判定仅在精确有限域已证明全体可表示时省去守卫。
+                let expected_guard =
+                    !(finite && !values.is_empty() && values.iter().all(|v| i64::try_from(*v).is_ok()));
+                let guard = integer_conversion_in_range(i128_to_i64::<B64>, &Val::Symbolic(sym), &mut solver, info)?;
+                assert_eq!(guard.is_some(), expected_guard, "finite={finite}, values={values:?}");
+                if let Some(guard) = guard {
+                    let signed_roundtrip = Exp::SignExtend(64, Box::new(Exp::Extract(63, 0, Box::new(Exp::Var(sym)))));
+                    assert_eq!(guard, Exp::Eq(Box::new(Exp::Var(sym)), Box::new(signed_roundtrip)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn i128_to_i64_uses_known_arithmetic_domain_without_a_solver_check() -> Result<(), ExecError> {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let mut config = Config::new();
+        config.solver_options.finite_domain_enumeration = true;
+        let context = Context::new(config);
+        let mut solver = Solver::<B64>::new(&context);
+        let info = SourceLoc::unknown();
+        let level = solver.declare_bitvector(64, info);
+        let sv_width = solver.declare_bitvector(64, info);
+        for (symbol, values) in [(level, &[0, 1, 2, 3][..]), (sv_width, &[32, 39, 48, 57][..])] {
+            solver.assert(
+                values
+                    .iter()
+                    .map(|value| Exp::Eq(Box::new(Exp::Var(symbol)), Box::new(smtlib::bits64(*value, 64))))
+                    .reduce(|left, right| Exp::Or(Box::new(left), Box::new(right)))
+                    .unwrap(),
+            );
+        }
+        let level = solver.define_const(Exp::SignExtend(64, Box::new(Exp::Var(level))), info);
+        let width = solver.define_const(Exp::SignExtend(64, Box::new(Exp::Var(sv_width))), info);
+        let vpn_i_size = solver.define_const(
+            Exp::Ite(
+                Box::new(Exp::Eq(Box::new(Exp::Var(width)), Box::new(smt_i128(32)))),
+                Box::new(smt_i128(9)),
+                Box::new(smt_i128(10)),
+            ),
+            info,
+        );
+        let next_level = solver.define_const(Exp::Bvadd(Box::new(Exp::Var(level)), Box::new(smt_i128(1))), info);
+        let previous_level = solver.define_const(Exp::Bvsub(Box::new(Exp::Var(level)), Box::new(smt_i128(1))), info);
+        let high = solver.define_const(
+            Exp::Bvsub(
+                Box::new(Exp::Bvmul(Box::new(Exp::Var(next_level)), Box::new(Exp::Var(vpn_i_size)))),
+                Box::new(smt_i128(1)),
+            ),
+            info,
+        );
+        assert!(matches!(solver.finite_domain(previous_level), crate::smt::FiniteDomain::Known(_)));
+        assert!(matches!(solver.finite_domain(high), crate::smt::FiniteDomain::Known(_)));
+        let before = crate::smt::test_query_count();
+        let Val::Symbolic(narrow) = i128_to_i64(Val::Symbolic(high), &mut solver, info)? else {
+            panic!("符号 %i 窄化必须保持符号表示")
+        };
+        assert_eq!(crate::smt::test_query_count() - before, 0);
+        assert!(matches!(solver.finite_domain(narrow), crate::smt::FiniteDomain::Known(_)));
+        let Val::Symbolic(roundtrip) = i64_to_i128(Val::Symbolic(narrow), &mut solver, info)? else {
+            panic!("符号 %i64 扩展必须保持符号表示")
+        };
+        assert!(matches!(solver.finite_domain(roundtrip), crate::smt::FiniteDomain::Known(_)));
         Ok(())
     }
 
@@ -7947,3 +8408,30 @@ mod tests {
 #[cfg(test)]
 #[path = "primop/effects_tests.rs"]
 mod effects_tests;
+
+#[cfg(test)]
+mod no_smt_stage1_tests {
+    use super::*;
+    use crate::bitvector::b64::B64;
+    use crate::smt::{configure_tastic, path_smt_stats, reset_path_smt_stats, Config, Context, Tactic};
+
+    #[test]
+    fn no_smt_stage1_bool_skip_preserves_symbolic_expression() {
+        configure_tastic(Tactic::Qfaufbv);
+        let info = SourceLoc::unknown();
+        let mut cfg = Config::new();
+        cfg.solver_options.skip_bool_proofs = true;
+        let context = Context::new(cfg);
+        let mut solver = Solver::<B64>::new(&context);
+        let bit = solver.declare_const(smtlib::Ty::Bool, info);
+        solver.assert(Exp::Var(bit));
+        reset_path_smt_stats();
+        let value = try_concretize_bool_exp(Exp::Var(bit), &mut solver, info).unwrap();
+        assert!(matches!(value, Val::Symbolic(_)));
+        assert_eq!(path_smt_stats().calls, 0);
+        assert_eq!(
+            solver.check_sat_with(&Exp::Not(Box::new(smt_value(&value, info).unwrap())), info),
+            SmtResult::Unsat
+        );
+    }
+}

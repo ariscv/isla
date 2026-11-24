@@ -86,9 +86,15 @@ impl<B> TaskInterrupt<B> {
 }
 
 pub struct TaskState<B> {
+    #[cfg(test)]
+    pub(super) arm_test_hook: Option<std::sync::Arc<dyn Fn(&str) -> Result<(), crate::error::ExecError> + Send + Sync>>,
+    pub(super) validation: bool,
+    pub(super) reverse_region_ready: bool,
+    pub(super) observe_assertion_failures: bool,
     pub(super) force_regions_validated: std::sync::OnceLock<()>,
     pub(super) region_effect_summaries: std::sync::OnceLock<HashMap<Name, super::region_summary::FunctionEffect>>,
-    pub(super) region_step_budget: usize,
+    pub(super) filtered_terminal_calls: std::sync::OnceLock<HashSet<Name>>,
+    region_step_budget: Option<usize>,
     pub(super) region_negative_cache: std::sync::Mutex<HashMap<(Name, usize), super::region_summary::CachedReject>>,
     pub(super) speculation_stats: SpeculationStats,
     pub(super) reset_registers: HashMap<Loc<Name>, Reset<B>>,
@@ -98,6 +104,7 @@ pub struct TaskState<B> {
     // IR program counter in the frame.
     pub(super) pc_limit: Option<(Name, usize)>,
     pub(super) execution_limits: Option<ExecutionLimits>,
+    pub(super) on_path_timeout: crate::config::PathFailureAction,
     // Exit if we ever announce an instruction with all bits set to zero
     pub(super) zero_announce_exit: bool,
     pub(super) interrupts: Vec<TaskInterrupt<B>>,
@@ -106,7 +113,16 @@ pub struct TaskState<B> {
 impl<B> TaskState<B> {
     /// 全部嵌套区域与调用共享该步数预算；零预算明确表示立即拒绝推演。
     pub fn with_region_step_budget(self, region_step_budget: usize) -> Self {
-        Self { region_step_budget, ..self }
+        Self { region_step_budget: Some(region_step_budget), ..self }
+    }
+
+    pub(super) fn region_step_budget(&self) -> Option<usize> {
+        // 显式内部预算覆盖运行时配置，保留零预算拒绝等测试接口的调用顺序。
+        self.region_step_budget.map(Some).unwrap_or_else(|| {
+            self.execution_limits
+                .as_ref()
+                .map_or(super::region_merge::DEFAULT_REGION_STEP_BUDGET, |limits| limits.region_step_budget)
+        })
     }
 
     pub fn speculation_stats(&self) -> &SpeculationStats {
@@ -116,17 +132,34 @@ impl<B> TaskState<B> {
     pub fn new() -> Self {
         super::merge_record::initialize();
         TaskState {
+            #[cfg(test)]
+            arm_test_hook: None,
+            validation: false,
+            reverse_region_ready: false,
+            observe_assertion_failures: false,
             force_regions_validated: std::sync::OnceLock::new(),
             region_effect_summaries: std::sync::OnceLock::new(),
-            region_step_budget: super::region_merge::DEFAULT_REGION_STEP_BUDGET,
+            filtered_terminal_calls: std::sync::OnceLock::new(),
+            region_step_budget: None,
             region_negative_cache: std::sync::Mutex::new(HashMap::new()),
             speculation_stats: SpeculationStats::default(),
             reset_registers: HashMap::new(),
             pc_limit: None,
             execution_limits: None,
-            zero_announce_exit: true,
+            on_path_timeout: Default::default(),
+            zero_announce_exit: false,
             interrupts: Vec::new(),
         }
+    }
+
+    /// 验收任务把求解器错误交给调用方，不触发探索丢弃或全局停止。
+    pub fn for_validation(self) -> Self {
+        Self { validation: true, ..self }
+    }
+
+    /// 场景使用同一份 IR 的相反就绪顺序，核对到达顺序对汇合结果的影响。
+    pub fn with_region_observations(self, reverse_region_ready: bool, observe_assertion_failures: bool) -> Self {
+        Self { reverse_region_ready, observe_assertion_failures, ..self }
     }
 
     pub fn with_reset_registers(self, reset_registers: HashMap<Loc<Name>, Reset<B>>) -> Self {
@@ -138,8 +171,9 @@ impl<B> TaskState<B> {
     }
 
     pub fn with_execution_limits(self, limits: ExecutionLimits) -> Self {
+        let on_path_timeout = limits.on_path_timeout;
         let execution_limits = limits.is_active().then_some(limits);
-        TaskState { execution_limits, ..self }
+        TaskState { execution_limits, on_path_timeout, ..self }
     }
 
     pub fn with_zero_announce_exit(self, b: bool) -> Self {

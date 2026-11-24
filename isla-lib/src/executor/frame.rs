@@ -29,6 +29,7 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+use crate::executor::stats::region_cost as cost;
 use ahash;
 
 use std::collections::{HashMap, HashSet};
@@ -36,16 +37,17 @@ use std::mem;
 use std::sync::Arc;
 
 use crate::bitvector::BV;
-use crate::error::{ExecError, SmtError};
+use crate::error::{ExecError, SmtError, Z3Timeout};
 use crate::executor::execution_limits::ExecutionLimitPathState;
 use crate::executor::path_timing::{PathTimeTotals, PathTiming};
+use crate::executor::stats::path_account;
 use crate::executor::task::{Task, TaskId, TaskState, WriteSet};
 use crate::executor::SpeculationMode;
 use crate::fraction::Fraction;
 use crate::ir::*;
 use crate::memory::Memory;
 use crate::register::RegisterBindings;
-use crate::smt::{Checkpoint, Solver, Sym};
+use crate::smt::{smtlib, Checkpoint, Solver, Sym};
 use crate::timeout::{SmtCallStats, SmtDumpNames};
 #[cfg(feature = "tracetool")]
 use crate::tracetool::TracePerPath;
@@ -57,6 +59,10 @@ pub struct LocalDebugProbes {
 
 #[derive(Clone)]
 pub struct LocalState<'ir, B> {
+    pub(super) call_instance: usize,
+    pub(super) loop_attempt_seen: bool,
+    /// 当前路径继承的根区域拒绝次数；仅用于终态来源诊断。
+    pub(super) region_fallbacks: usize,
     pub(super) vars: Bindings<'ir, B>,
     pub(super) regs: RegisterBindings<'ir, B>,
     pub(super) lets: Bindings<'ir, B>,
@@ -65,12 +71,41 @@ pub struct LocalState<'ir, B> {
     pub(super) pure_definitions: Vec<(u32, u32)>,
     pub(super) enumerate_merges: bool,
     pub(super) speculative_access: Option<super::region_merge::AccessLog<B>>,
+    // 只保存本路径断言过的具体候选决定。
+    pub(super) concrete_choices: Option<HashMap<Sym, bool>>,
     // 表达式地址在 IR 生命周期内稳定；缓存只跨同一条指令的分叉重试。
     pub(super) expression_values: HashMap<usize, Val<B>>,
     pub(super) expression_retry_operands: Option<Vec<Val<B>>>,
 }
 
 impl<'ir, B: BV> LocalState<'ir, B> {
+    fn remap_symbols(&mut self, remap: &crate::smt::SymRemap) {
+        for value in self.vars.values_mut().chain(self.lets.values_mut()) {
+            if let UVal::Init(value) = value {
+                *value = value.remap_symbols(remap);
+            }
+        }
+        self.regs.remap_symbols(remap);
+        for value in self.expression_values.values_mut() {
+            *value = value.remap_symbols(remap);
+        }
+        if let Some(values) = &mut self.expression_retry_operands {
+            for value in values {
+                *value = value.remap_symbols(remap);
+            }
+        }
+        if let Some(access) = &mut self.speculative_access {
+            *access = access.remap_symbols(remap);
+        }
+        if let Some(choices) = &mut self.concrete_choices {
+            *choices = choices.drain().map(|(symbol, choice)| (remap.get(symbol), choice)).collect();
+        }
+        for (start, end) in &mut self.pure_definitions {
+            *start = remap.get(Sym::from_u32(*start)).as_u32();
+            *end = remap.get(Sym::from_u32(*end)).as_u32();
+        }
+    }
+
     pub fn should_probe(&self, shared_state: &SharedState<'ir, B>, id: &Name) -> bool {
         if !self.probes.probe_this_function {
             return false;
@@ -126,13 +161,17 @@ pub struct Frame<'ir, B> {
     // 若在 Frame 中再缓存一份条件，fork、事务回滚和 checkpoint 恢复时可能出现两份约束不一致。
     pub(super) path_time_totals: PathTimeTotals,
     pub(super) path_smt_stats: SmtCallStats,
+    pub(super) path_account: Option<Arc<path_account::Totals>>,
     pub(super) function_name: Name,
     pub(super) pc: usize,
     pub(super) speculation_mode: SpeculationMode,
     // 符号悲观断言拒绝后，按普通分叉重跑到原区域汇合点。
     pub(super) region_replay: Option<(usize, crate::ir::regions::RegionPoint)>,
+    pub(super) prefix_resume: Option<super::region_engine::prefix_resume::Site>,
     pub(super) region_execution: Option<super::region_merge::RegionExecution>,
-    pub(super) region_merge_records: Vec<super::RegionMergeRecord<B>>,
+    pub(super) region_merge_records: super::MergeHistory<B>,
+    pub(super) arm_error: Option<(ExecError, bool)>,
+    pub(super) arm_error_memory_guards: Arc<[(usize, smtlib::Exp<Sym>)]>,
     pub(super) pending_retry_operand: Option<(usize, Val<B>)>,
     pub(super) execution_limit_state: Arc<ExecutionLimitPathState>,
     pub(super) local_state: Arc<LocalState<'ir, B>>,
@@ -164,13 +203,19 @@ pub struct Frame<'ir, B> {
 pub fn unfreeze_frame<'ir, B: BV>(frame: &Frame<'ir, B>) -> LocalFrame<'ir, B> {
     LocalFrame {
         path_timing: PathTiming::from_snapshot(frame.path_time_totals),
+        path_account: frame.path_account.clone(),
         path_smt_stats: frame.path_smt_stats.clone(),
         function_name: frame.function_name,
         pc: frame.pc,
         speculation_mode: frame.speculation_mode,
         region_execution: frame.region_execution.clone(),
+        prefix_resume: frame.prefix_resume,
         region_replay: frame.region_replay,
         region_merge_records: frame.region_merge_records.clone(),
+        region_arrivals: Vec::new(),
+        region_arm: None,
+        arm_error: frame.arm_error.clone(),
+        arm_error_memory_guards: frame.arm_error_memory_guards.clone(),
         pending_retry_operand: frame.pending_retry_operand.clone(),
         execution_limit_state: Arc::clone(&frame.execution_limit_state),
         local_state: Arc::clone(&frame.local_state),
@@ -193,14 +238,20 @@ pub fn unfreeze_frame<'ir, B: BV>(frame: &Frame<'ir, B>) -> LocalFrame<'ir, B> {
 pub struct LocalFrame<'ir, B> {
     pub(super) path_timing: PathTiming,
     pub(super) path_smt_stats: SmtCallStats,
+    pub(super) path_account: Option<Arc<path_account::Totals>>,
     pub(super) function_name: Name,
     pub(super) pc: usize,
     pub(super) speculation_mode: SpeculationMode,
     // 符号悲观断言拒绝后，按普通分叉重跑到原区域汇合点。
     pub(super) region_replay: Option<(usize, crate::ir::regions::RegionPoint)>,
     pub(super) region_execution: Option<super::region_merge::RegionExecution>,
-    pub(super) region_merge_records: Vec<super::RegionMergeRecord<B>>,
-    // 使用 Vector 保存同一条 primop 的全部已求值操作数，重试时不能重新生成 Undefined。
+    pub(super) prefix_resume: Option<super::region_engine::prefix_resume::Site>,
+    /// 未能汇合的已到达片段，仅在活动区域的挂起边界上传递。
+    pub(super) region_arrivals: Vec<LocalFrame<'ir, B>>,
+    pub(super) region_arm: Option<crate::smt::LogicalArm>,
+    pub(super) region_merge_records: super::MergeHistory<B>,
+    pub(super) arm_error: Option<(ExecError, bool)>,
+    pub(super) arm_error_memory_guards: Arc<[(usize, smtlib::Exp<Sym>)]>,
     pub(super) pending_retry_operand: Option<(usize, Val<B>)>,
     pub(super) execution_limit_state: Arc<ExecutionLimitPathState>,
     pub(super) local_state: Arc<LocalState<'ir, B>>,
@@ -232,15 +283,32 @@ pub struct LocalFrame<'ir, B> {
 // 内存读取可能通过内部可变性更新路径状态，不能直接派生共享 Arc 的 Clone。
 impl<'ir, B: Clone> Clone for LocalFrame<'ir, B> {
     fn clone(&self) -> Self {
+        assert!(self.region_arrivals.is_empty(), "挂起片段必须移动，不能复制");
+        let cost_scope = cost::Scope::enter(cost::Category::FrameClone);
+        let _ = &cost_scope;
+        if cost::enabled() {
+            cost::count(
+                cost::Category::FrameClone,
+                self.region_merge_records.len(),
+                self.region_merge_records.len() * std::mem::size_of::<super::RegionMergeRecord<B>>(),
+            );
+        }
+
         Self {
             path_timing: self.path_timing.clone(),
+            path_account: self.path_account.clone(),
             path_smt_stats: self.path_smt_stats.clone(),
             function_name: self.function_name,
             pc: self.pc,
             speculation_mode: self.speculation_mode,
+            prefix_resume: self.prefix_resume,
             region_replay: self.region_replay,
             region_execution: self.region_execution.clone(),
+            region_arrivals: Vec::new(),
+            region_arm: self.region_arm,
             region_merge_records: self.region_merge_records.clone(),
+            arm_error: self.arm_error.clone(),
+            arm_error_memory_guards: self.arm_error_memory_guards.clone(),
             pending_retry_operand: self.pending_retry_operand.clone(),
             execution_limit_state: self.execution_limit_state.clone(),
             local_state: self.local_state.clone(),
@@ -259,15 +327,27 @@ impl<'ir, B: Clone> Clone for LocalFrame<'ir, B> {
 }
 
 pub fn freeze_frame<'ir, B: BV>(frame: &LocalFrame<'ir, B>) -> Frame<'ir, B> {
+    assert!(frame.region_arrivals.is_empty(), "区域内片段不能向普通任务池发布");
+    let _scope = path_account::Scope::enter(path_account::Category::Frame);
+    let (path_time_totals, path_account) = if path_account::active() {
+        let now = std::time::Instant::now();
+        (frame.path_timing.snapshot_at(now, crate::timing::thread_cpu_time()), path_account::snapshot(now))
+    } else {
+        (frame.path_timing.fork_snapshot(), frame.path_account.clone())
+    };
     Frame {
-        path_time_totals: frame.path_timing.fork_snapshot(),
+        path_time_totals,
+        path_account,
         path_smt_stats: frame.path_smt_stats.clone(),
         function_name: frame.function_name,
         pc: frame.pc,
         speculation_mode: frame.speculation_mode,
         region_execution: frame.region_execution.clone(),
+        prefix_resume: frame.prefix_resume,
         region_replay: frame.region_replay,
         region_merge_records: frame.region_merge_records.clone(),
+        arm_error: frame.arm_error.clone(),
+        arm_error_memory_guards: frame.arm_error_memory_guards.clone(),
         pending_retry_operand: frame.pending_retry_operand.clone(),
         execution_limit_state: Arc::clone(&frame.execution_limit_state),
         local_state: Arc::clone(&frame.local_state),
@@ -285,7 +365,55 @@ pub fn freeze_frame<'ir, B: BV>(frame: &LocalFrame<'ir, B>) -> Frame<'ir, B> {
 }
 
 impl<'ir, B: BV> LocalFrame<'ir, B> {
-    pub fn region_merge_records(&self) -> &[super::RegionMergeRecord<B>] {
+    /// 远端臂到达 A 前的纯数据 alpha 重命名。
+    ///
+    /// 接收者已确认调用续体归位。只改写入口后新增的合并记录。
+    pub(crate) fn remap_symbols(&mut self, remap: &crate::smt::SymRemap, history_prefix: usize) {
+        assert!(self.region_arrivals.is_empty(), "远端到达帧不得携带内层片段");
+        assert!(self.arm_error.is_none(), "远端到达帧不得携带错误叶");
+        cost::make_mut(&mut self.local_state).remap_symbols(remap);
+        if let Some(execution) = &mut self.region_execution {
+            execution.remap_symbols(remap);
+        }
+        #[cfg(feature = "tracetool")]
+        cost::make_mut(&mut self.trace_path).remap_branch_conditions(remap);
+        self.region_merge_records.remap_suffix(history_prefix, remap);
+        self.arm_error_memory_guards = Arc::from(
+            self.arm_error_memory_guards.iter().map(|(index, guard)| (*index, remap.exp(guard))).collect::<Vec<_>>(),
+        );
+        if let Some((_, value)) = &mut self.pending_retry_operand {
+            *value = value.remap_symbols(remap);
+        }
+        for bindings in Arc::make_mut(&mut self.stack_vars) {
+            for value in bindings.values_mut() {
+                if let UVal::Init(value) = value {
+                    *value = value.remap_symbols(remap);
+                }
+            }
+        }
+        for alternatives in Arc::make_mut(&mut self.function_assumptions).values_mut() {
+            for (args, result) in alternatives {
+                for argument in args {
+                    *argument = argument.remap_symbols(remap);
+                }
+                *result = result.remap_symbols(remap);
+            }
+        }
+    }
+
+    pub fn arm_error_memory_guards(&self) -> &[(usize, smtlib::Exp<Sym>)] {
+        &self.arm_error_memory_guards
+    }
+
+    pub fn arm_error(&self) -> Option<&ExecError> {
+        self.arm_error.as_ref().map(|(error, _)| error)
+    }
+
+    pub fn arm_error_certified(&self) -> bool {
+        self.arm_error.as_ref().is_some_and(|(_, certified)| *certified)
+    }
+
+    pub fn region_merge_records(&self) -> &super::MergeHistory<B> {
         &self.region_merge_records
     }
 
@@ -355,14 +483,14 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
 
     pub fn configure_timeout_smt_dump(&self, error: &ExecError, shared_state: &SharedState<'ir, B>) {
         let dump = match error {
-            ExecError::Smt(SmtError::Timeout(timeout)) => &timeout.dump,
+            ExecError::Smt(SmtError::Z3Timeout(Z3Timeout::Interrupted(timeout))) => &timeout.dump,
             _ => return,
         };
         dump.configure_names(self.smt_dump_names(shared_state));
     }
 
     pub fn vars_mut(&mut self) -> &mut Bindings<'ir, B> {
-        &mut Arc::make_mut(&mut self.local_state).vars
+        &mut cost::make_mut(&mut self.local_state).vars
     }
 
     pub fn vars(&self) -> &Bindings<'ir, B> {
@@ -385,7 +513,11 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         self.execution_limit_state.has_sampled_branch()
     }
 
-    pub fn forks(&self) -> u32 {
+    pub fn region_fallbacks(&self) -> usize {
+        self.local_state.region_fallbacks
+    }
+
+    pub fn forks(&self) -> u64 {
         self.execution_limit_state.total_forks()
     }
 
@@ -400,7 +532,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
     /// 单入口保留原签名；入口编号必须来自确定顺序，不能使用 worker 或 TaskId。
     pub fn with_path_root(mut self, index: usize, roots: usize) -> Self {
         assert!(roots > 0 && index < roots, "路径入口编号越界");
-        let state = Arc::make_mut(&mut self.execution_limit_state);
+        let state = cost::make_mut(&mut self.execution_limit_state);
         assert_eq!(state.total_forks(), 0, "只能给尚未分叉的初始帧设置入口");
         assert_eq!(state.control_flow_steps(), 0, "只能在执行开始前设置路径入口");
         assert_eq!(state.path_signature(), 0, "路径入口只能设置一次");
@@ -412,7 +544,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
     }
 
     pub fn regs_mut(&mut self) -> &mut RegisterBindings<'ir, B> {
-        &mut Arc::make_mut(&mut self.local_state).regs
+        &mut cost::make_mut(&mut self.local_state).regs
     }
 
     pub fn regs(&self) -> &RegisterBindings<'ir, B> {
@@ -421,13 +553,13 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
 
     pub fn add_regs(&mut self, regs: &RegisterBindings<'ir, B>) -> &mut Self {
         for (k, v) in regs {
-            Arc::make_mut(&mut self.local_state).regs.insert_register(*k, v.clone())
+            cost::make_mut(&mut self.local_state).regs.insert_register(*k, v.clone())
         }
         self
     }
 
     pub fn lets_mut(&mut self) -> &mut Bindings<'ir, B> {
-        &mut Arc::make_mut(&mut self.local_state).lets
+        &mut cost::make_mut(&mut self.local_state).lets
     }
 
     pub fn lets(&self) -> &Bindings<'ir, B> {
@@ -436,7 +568,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
 
     pub fn add_lets(&mut self, lets: &Bindings<'ir, B>) -> &mut Self {
         for (k, v) in lets {
-            Arc::make_mut(&mut self.local_state).lets.insert(*k, v.clone());
+            cost::make_mut(&mut self.local_state).lets.insert(*k, v.clone());
         }
         self
     }
@@ -463,7 +595,20 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
     }
 
     pub fn memory_mut(&mut self) -> &mut Memory<B> {
-        Arc::make_mut(&mut self.memory)
+        cost::make_mut(&mut self.memory)
+    }
+
+    pub(crate) fn write_ram(
+        &mut self,
+        kind: Val<B>,
+        address: Val<B>,
+        data: Val<B>,
+        solver: &mut Solver<B>,
+    ) -> Result<Val<B>, ExecError> {
+        if self.region_execution.is_some() && !self.memory.speculative_ram_write(&address, &data, solver)? {
+            return Err(super::region_merge::reject(self, super::SpeculativeRejectReason::StateEffect));
+        }
+        self.memory_mut().write(kind, address, data, solver, None, crate::smt::WriteOpts::default())
     }
 
     pub fn set_memory(&mut self, memory: Memory<B>) -> &mut Self {
@@ -506,16 +651,29 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
 
         LocalFrame {
             path_timing: PathTiming::default(),
+            path_account: None,
             path_smt_stats: SmtCallStats::empty(),
             function_name: name,
             pc: 0,
             speculation_mode: SpeculationMode::Off,
             region_execution: None,
+            region_arrivals: Vec::new(),
+            region_arm: None,
+            prefix_resume: None,
             region_replay: None,
-            region_merge_records: Vec::new(),
+            region_merge_records: super::MergeHistory::default(),
+            arm_error: None,
+            arm_error_memory_guards: Arc::from([]),
             pending_retry_operand: None,
             execution_limit_state: Arc::new(ExecutionLimitPathState::default()),
             local_state: Arc::new(LocalState {
+                call_instance: if super::stats::region_progress::enabled() {
+                    super::stats::region_progress::fresh_invocation()
+                } else {
+                    0
+                },
+                loop_attempt_seen: false,
+                region_fallbacks: 0,
                 vars,
                 regs,
                 lets,
@@ -523,6 +681,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
                 speculative_access: None,
                 pure_definitions: Vec::new(),
                 enumerate_merges: false,
+                concrete_choices: None,
                 expression_values: HashMap::new(),
                 expression_retry_operands: None,
             }),
@@ -540,7 +699,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
     }
 
     pub fn write_set_mut(&mut self) -> Option<&mut WriteSet> {
-        Arc::make_mut(&mut self.local_state).speculative_access.as_mut().map(|access| &mut access.writes)
+        cost::make_mut(&mut self.local_state).speculative_access.as_mut().map(|access| &mut access.writes)
     }
 
     pub fn write_set(&self) -> Option<&WriteSet> {
@@ -552,16 +711,16 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         &self.local_state.pure_definitions
     }
 
-    pub fn merge_history(&self) -> (Vec<super::RegionMergeRecord<B>>, Vec<(u32, u32)>) {
+    pub fn merge_history(&self) -> (super::MergeHistory<B>, Vec<(u32, u32)>) {
         (self.region_merge_records.clone(), self.local_state.pure_definitions.clone())
     }
 
-    pub fn restore_merge_history(&mut self, history: (Vec<super::RegionMergeRecord<B>>, Vec<(u32, u32)>)) {
+    pub fn restore_merge_history(&mut self, history: (super::MergeHistory<B>, Vec<(u32, u32)>)) {
         assert!(
             self.region_merge_records.is_empty() && self.local_state.pure_definitions.is_empty(),
             "只向新帧恢复合并历史"
         );
-        (self.region_merge_records, Arc::make_mut(&mut self.local_state).pure_definitions) = history;
+        (self.region_merge_records, cost::make_mut(&mut self.local_state).pure_definitions) = history;
     }
 
     pub fn new_call(
@@ -573,18 +732,21 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         instrs: &'ir [Instr<Name, B>],
     ) -> Self {
         let mut new_frame = LocalFrame::new(name, args, ret_ty, vals, instrs);
+        cost::make_mut(&mut new_frame.local_state).concrete_choices = self.local_state.concrete_choices.clone();
         new_frame.speculation_mode = self.speculation_mode;
         new_frame.region_execution = self.region_execution.clone();
+        new_frame.region_arm = self.region_arm;
         new_frame.region_replay = self.region_replay;
         new_frame.region_merge_records = self.region_merge_records.clone();
-        Arc::make_mut(&mut new_frame.local_state).speculative_access = self.local_state.speculative_access.clone();
-        Arc::make_mut(&mut new_frame.local_state).pure_definitions = self.local_state.pure_definitions.clone();
-        Arc::make_mut(&mut new_frame.local_state).enumerate_merges = self.local_state.enumerate_merges;
+        cost::make_mut(&mut new_frame.local_state).speculative_access = self.local_state.speculative_access.clone();
+        cost::make_mut(&mut new_frame.local_state).pure_definitions = self.local_state.pure_definitions.clone();
+        cost::make_mut(&mut new_frame.local_state).enumerate_merges = self.local_state.enumerate_merges;
         new_frame.path_timing = self.path_timing.clone();
+        new_frame.path_account = self.path_account.clone();
         new_frame.path_smt_stats = self.path_smt_stats.clone();
         new_frame.execution_limit_state = self.execution_limit_state.clone();
-        Arc::make_mut(&mut new_frame.local_state).regs = self.local_state.regs.clone();
-        Arc::make_mut(&mut new_frame.local_state).lets = self.local_state.lets.clone();
+        cost::make_mut(&mut new_frame.local_state).regs = self.local_state.regs.clone();
+        cost::make_mut(&mut new_frame.local_state).lets = self.local_state.lets.clone();
         new_frame.memory = Memory::fork_for_frame(&self.memory);
         #[cfg(feature = "tracetool")]
         {
@@ -600,7 +762,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         checkpoint: Checkpoint<B>,
     ) -> Task<'ir, 'task, B> {
         let mut frame = freeze_frame(self);
-        Arc::make_mut(&mut frame.local_state).enumerate_merges = state
+        cost::make_mut(&mut frame.local_state).enumerate_merges = state
             .execution_limits
             .as_ref()
             .is_some_and(|limits| limits.merge_enumeration.enabled || limits.collect_merge_definitions);
@@ -626,7 +788,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
             self.backtrace.iter().any(|(n, _)| shared_state.probe_functions.contains(n))
         };
 
-        Arc::make_mut(&mut self.local_state).probes.probe_this_function = should_probe_here
+        cost::make_mut(&mut self.local_state).probes.probe_this_function = should_probe_here
     }
 }
 
@@ -643,7 +805,7 @@ impl<'ir, B: BV> Frame<'ir, B> {
         self.execution_limit_state.has_sampled_branch()
     }
 
-    pub fn forks(&self) -> u32 {
+    pub fn forks(&self) -> u64 {
         self.execution_limit_state.total_forks()
     }
 }
@@ -651,11 +813,11 @@ impl<'ir, B: BV> Frame<'ir, B> {
 pub(super) fn push_call_stack<B: BV>(frame: &mut LocalFrame<'_, B>) {
     let mut vars = HashMap::default();
     mem::swap(&mut vars, frame.vars_mut());
-    Arc::make_mut(&mut frame.stack_vars).push(vars)
+    cost::make_mut(&mut frame.stack_vars).push(vars)
 }
 
 pub(super) fn pop_call_stack<B: BV>(frame: &mut LocalFrame<'_, B>) {
-    if let Some(mut vars) = Arc::make_mut(&mut frame.stack_vars).pop() {
+    if let Some(mut vars) = cost::make_mut(&mut frame.stack_vars).pop() {
         mem::swap(&mut vars, frame.vars_mut())
     }
 }
@@ -743,6 +905,8 @@ mod tests {
 
     impl Clone for CountingReader {
         fn clone(&self) -> Self {
+            let cost_scope = cost::Scope::enter(cost::Category::FrameClone);
+            let _ = &cost_scope;
             Self(std::sync::atomic::AtomicU64::new(self.0.load(std::sync::atomic::Ordering::SeqCst)))
         }
     }
@@ -794,7 +958,7 @@ mod tests {
             assert!(Arc::ptr_eq(parent_bytes, sibling_bytes));
         }
 
-        Arc::make_mut(&mut child).write_byte(0x1000, 99);
+        cost::make_mut(&mut child).write_byte(0x1000, 99);
         assert_eq!(child.read_initial(0x1000, 1).unwrap(), Val::Bits(B64::new(99, 8)));
         assert_eq!(parent.read_initial(0x1000, 1).unwrap(), Val::Bits(B64::new(42, 8)));
         assert_eq!(sibling.read_initial(0x1000, 1).unwrap(), Val::Bits(B64::new(42, 8)));
@@ -985,8 +1149,8 @@ mod trace_tests {
 
         let mut local = LocalFrame::new(Name::from_u32(0), &[], &Ty::Unit, None, instrs_ref);
 
-        Arc::make_mut(&mut local.trace_path).record(Name::from_u32(1), vec![(Name::from_u32(10), 1)], 10);
-        Arc::make_mut(&mut local.trace_path).record(Name::from_u32(2), vec![(Name::from_u32(20), 2)], 20);
+        cost::make_mut(&mut local.trace_path).record(Name::from_u32(1), vec![(Name::from_u32(10), 1)], 10);
+        cost::make_mut(&mut local.trace_path).record(Name::from_u32(2), vec![(Name::from_u32(20), 2)], 20);
         assert_eq!(local.trace_path.record_count(), 2);
 
         let frozen = freeze_frame(&local);
@@ -999,9 +1163,9 @@ mod trace_tests {
         let mut fork_a = unfreeze_frame(&frozen);
         let mut fork_b = unfreeze_frame(&frozen);
 
-        Arc::make_mut(&mut fork_a.trace_path).record(Name::from_u32(3), vec![(Name::from_u32(30), 3)], 30);
-        Arc::make_mut(&mut fork_b.trace_path).record(Name::from_u32(4), vec![(Name::from_u32(40), 4)], 40);
-        Arc::make_mut(&mut fork_b.trace_path).record(Name::from_u32(5), vec![(Name::from_u32(50), 5)], 50);
+        cost::make_mut(&mut fork_a.trace_path).record(Name::from_u32(3), vec![(Name::from_u32(30), 3)], 30);
+        cost::make_mut(&mut fork_b.trace_path).record(Name::from_u32(4), vec![(Name::from_u32(40), 4)], 40);
+        cost::make_mut(&mut fork_b.trace_path).record(Name::from_u32(5), vec![(Name::from_u32(50), 5)], 50);
 
         assert_eq!(fork_a.trace_path.record_count(), 3);
         assert_eq!(fork_b.trace_path.record_count(), 4);
@@ -1032,9 +1196,9 @@ mod trace_tests {
         let caller = symtab.intern("zsharing_caller");
         let instrs: Vec<Instr<Name, B64>> = Vec::new();
         let mut parent = LocalFrame::new(function, &[], &Ty::Unit, None, &instrs);
-        Arc::make_mut(&mut parent.trace_path).record_summary(function, vec![(caller, 8)], 0, "parent-summary");
-        Arc::make_mut(&mut parent.trace_path).push_branch_condition(smtlib::Exp::Bool(true));
-        Arc::make_mut(&mut parent.trace_path).record_branch_edge(function, vec![(caller, 8)], 0, 7, true);
+        cost::make_mut(&mut parent.trace_path).record_summary(function, vec![(caller, 8)], 0, "parent-summary");
+        cost::make_mut(&mut parent.trace_path).push_branch_condition(smtlib::Exp::Bool(true));
+        cost::make_mut(&mut parent.trace_path).record_branch_edge(function, vec![(caller, 8)], 0, 7, true);
         let identity = parent.trace_path.prefix_identity_for_test();
         assert!(identity.iter().all(|pointer| !pointer.is_null()));
         let frozen = freeze_frame(&parent);
@@ -1043,12 +1207,12 @@ mod trace_tests {
         for path in [&*frozen.trace_path, &left.trace_path, &right.trace_path] {
             assert_eq!(path.prefix_identity_for_test(), identity);
         }
-        Arc::make_mut(&mut left.trace_path).record_summary(function, vec![(caller, 9)], 7, "left-summary");
-        Arc::make_mut(&mut left.trace_path).push_branch_condition(smtlib::Exp::Bool(false));
-        Arc::make_mut(&mut left.trace_path).record_branch_edge(function, vec![(caller, 9)], 7, 8, false);
-        Arc::make_mut(&mut right.trace_path).record_summary(function, vec![(caller, 10)], 7, "right-summary");
-        Arc::make_mut(&mut right.trace_path).push_branch_condition(smtlib::Exp::Bool(true));
-        Arc::make_mut(&mut right.trace_path).record_branch_edge(function, vec![(caller, 10)], 7, 12, true);
+        cost::make_mut(&mut left.trace_path).record_summary(function, vec![(caller, 9)], 7, "left-summary");
+        cost::make_mut(&mut left.trace_path).push_branch_condition(smtlib::Exp::Bool(false));
+        cost::make_mut(&mut left.trace_path).record_branch_edge(function, vec![(caller, 9)], 7, 8, false);
+        cost::make_mut(&mut right.trace_path).record_summary(function, vec![(caller, 10)], 7, "right-summary");
+        cost::make_mut(&mut right.trace_path).push_branch_condition(smtlib::Exp::Bool(true));
+        cost::make_mut(&mut right.trace_path).record_branch_edge(function, vec![(caller, 10)], 7, 12, true);
         let filename = std::env::temp_dir().join(format!("itrace_shared_frame_{}.txt", std::process::id()));
         let handler = TraceHandler::default();
         handler.set_path(Some(filename.clone()));
@@ -1094,7 +1258,7 @@ mod trace_tests {
     fn new_call_carries_trace_path() {
         let instrs: Vec<Instr<Name, B64>> = vec![];
         let mut local = LocalFrame::new(Name::from_u32(0), &[], &Ty::Unit, None, &instrs);
-        Arc::make_mut(&mut local.trace_path).record(Name::from_u32(1), vec![], 10);
+        cost::make_mut(&mut local.trace_path).record(Name::from_u32(1), vec![], 10);
 
         let callee = local.new_call(Name::from_u32(99), &[], &Ty::Unit, None, &instrs);
         assert_eq!(callee.trace_path.record_count(), 1);

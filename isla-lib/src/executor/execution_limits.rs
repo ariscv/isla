@@ -32,8 +32,11 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
-use crate::config::{ExecutionLimitsConfig, LimitBehaviorConfig, MergeMode, MergePolicySelectorConfig};
+use crate::config::{
+    ExecutionLimitsConfig, LimitBehaviorConfig, MergeMode, MergePolicySelectorConfig, PathMergeRegionConfig,
+};
 use crate::ir::{Name, Symtab};
 use crate::source_loc::{SourceLoc, SourceRegion, SourceRegionSpec};
 
@@ -84,6 +87,7 @@ struct MergePolicy {
 
 #[derive(Clone, Debug)]
 pub struct ExecutionLimits {
+    pub on_path_timeout: crate::config::PathFailureAction,
     /// 当前路径内，**单个分支点**允许的 fork 次数上限。
     ///
     /// 计数是"路径 × 分支点(`ControlFlowScope`)"局部的：一条路径第一次到达某分支点时
@@ -118,20 +122,38 @@ pub struct ExecutionLimits {
     /// 受限分支具体化时使用的可复现抽样 seed。
     pub branch_sampling_seed: u64,
     pub path_merging: bool,
+    /// 仅供最外层两臂区域任务化使用；默认关闭，不改变原有串行路径。
+    pub arms_as_tasks: bool,
+    pub parallel: crate::config::PathMergeParallelConfig,
+    pub merge_strategy: crate::config::MergeStrategy,
+    pub ordered_events: bool,
+    pub max_region_fragments: Option<usize>,
+    /// 已选定的 Sail 异常构造子，在设置 have_exception 时过滤。
+    pub filter_model_exceptions: Arc<[String]>,
+    pub filter_match_failures: bool,
+    /// 普通区域共享，按轮折叠循环逐轮续配；None 表示关闭步数预算。
+    pub region_step_budget: Option<usize>,
+    pub merge_poison_slots: bool,
     /// 区域内按前态足迹合并全局状态；需要精确寄存器事件顺序的调用方保持关闭。
     pub region_global_state: bool,
     /// 启用断言死端过滤、重新声明槽位活跃性和预算内含回边区域推演。
     pub region_loop_analysis: bool,
+    /// 延后拆分区域中的不同具体字符串和机器整数，缺省开启。
+    pub merge_concrete_values: bool,
+    pub(super) defer_call_effect_checks: bool,
     pub merge_enumeration: crate::config::MergeEnumerationConfig,
     /// 缓存即使暂不枚举，也必须保存纯计算定义来源。
     pub collect_merge_definitions: bool,
     merge_policy: Vec<MergePolicy>,
-    pub on_limit_reached: LimitBehavior,
+    /// 只有显式额度触限时才读取。省略策略沿用该额度的截断行为。
+    pub on_limit_reached: Option<LimitBehavior>,
 }
 
 impl Default for ExecutionLimits {
     fn default() -> Self {
+        let merge = crate::config::PathMergeConfig::default();
         ExecutionLimits {
+            on_path_timeout: Default::default(),
             max_forks_per_branch: None,
             max_forks_per_path: None,
             max_backjumps_per_loop: None,
@@ -144,17 +166,48 @@ impl Default for ExecutionLimits {
             call_context_depth: None,
             branch_sampling_seed: 0x4953_4c41_5f4c_494d,
             path_merging: false,
+            arms_as_tasks: merge.arms_as_tasks,
+            parallel: merge.parallel,
+            merge_strategy: Default::default(),
+            ordered_events: false,
+            max_region_fragments: None,
+            filter_model_exceptions: Arc::from([]),
+            filter_match_failures: false,
+            region_step_budget: super::region_merge::DEFAULT_REGION_STEP_BUDGET,
+            merge_poison_slots: merge.merge_poison_slots,
             region_global_state: false,
             region_loop_analysis: false,
+            merge_concrete_values: merge.merge_concrete_values,
+            defer_call_effect_checks: merge.defer_call_effect_checks,
             merge_enumeration: Default::default(),
             collect_merge_definitions: false,
             merge_policy: Vec::new(),
-            on_limit_reached: LimitBehavior::Truncate,
+            on_limit_reached: None,
         }
     }
 }
 
 impl ExecutionLimits {
+    pub(super) fn can_schedule_region_arm(&self) -> bool {
+        // 有限片段预算由两臂按串行顺序扣除。Force 的失败也必须基于 A 提升初值后的真实前态。
+        self.arms_as_tasks
+            && self.max_region_fragments.is_none()
+            && !self.merge_policy.iter().any(|rule| rule.mode == MergeMode::Force)
+    }
+
+    /// 完整符号探索默认尝试区域合并；库的通用入口仍可独立选择。
+    pub fn for_symbolic_dag(config: Option<&ExecutionLimitsConfig>, symtab: &Symtab) -> Self {
+        let mut limits = Self::default().with_path_merging(true);
+        if let Some(config) = config {
+            limits = limits.with_config(config, symtab);
+            if config.path_merge.enabled == Some(false) {
+                limits.merge_policy.clear();
+            }
+        }
+        let enabled = limits.path_merging;
+        limits.with_region_global_state(enabled).with_region_loop_analysis(enabled)
+    }
+
     pub fn with_max_forks_per_branch(self, max_forks_per_branch: u32) -> Self {
         ExecutionLimits { max_forks_per_branch: Some(max_forks_per_branch), ..self }
     }
@@ -187,7 +240,7 @@ impl ExecutionLimits {
     }
 
     pub fn with_limit_behavior(self, on_limit_reached: LimitBehavior) -> Self {
-        ExecutionLimits { on_limit_reached, ..self }
+        ExecutionLimits { on_limit_reached: Some(on_limit_reached), ..self }
     }
 
     pub fn with_max_fork_pct_per_branch(self, max_fork_pct_per_branch: f64) -> Self {
@@ -239,10 +292,21 @@ impl ExecutionLimits {
 
     /// 将配置 DTO 覆盖到运行时策略，并在这里一次性解析配置中的源码 region。
     pub fn with_config(mut self, config: &ExecutionLimitsConfig, symtab: &Symtab) -> Self {
+        self.on_path_timeout = config.on_path_timeout;
         if config.enabled == Some(false) {
-            return ExecutionLimits::default();
+            return ExecutionLimits {
+                on_path_timeout: self.on_path_timeout,
+                filter_match_failures: config.filter_match_failures,
+                ..ExecutionLimits::default()
+            };
         }
 
+        self.filter_model_exceptions = config.filter_model_exceptions.clone().into();
+        self.filter_match_failures = config.filter_match_failures;
+        self.merge_concrete_values = config.path_merge.merge_concrete_values;
+        self.arms_as_tasks = config.path_merge.arms_as_tasks;
+        self.parallel = config.path_merge.parallel;
+        self.defer_call_effect_checks = config.path_merge.defer_call_effect_checks;
         if let Some(value) = config.max_forks_per_branch {
             self = self.with_max_forks_per_branch(value);
         }
@@ -267,7 +331,18 @@ impl ExecutionLimits {
         if let Some(value) = config.branch_sampling_seed {
             self = self.with_branch_sampling_seed(value);
         }
-        if let Some(value) = config.path_merging {
+        if let Some(value) = config.path_merge.step_budget {
+            self.region_step_budget = crate::config::parse_region_step_budget(value).expect("区域预算配置必须已校验");
+        }
+        self.merge_poison_slots = config.path_merge.merge_poison_slots;
+        self.max_region_fragments = config.path_merge.fragment_limit().expect("区域片段上限必须已校验");
+        if let Some(value) = config.path_merge.strategy {
+            self.merge_strategy = value;
+        }
+        if let Some(value) = config.path_merge.ordered_events {
+            self.ordered_events = value;
+        }
+        if let Some(value) = config.path_merge.enabled {
             self = self.with_path_merging(value);
         }
         if let Some(value) = config.on_limit_reached {
@@ -276,34 +351,57 @@ impl ExecutionLimits {
                 LimitBehaviorConfig::Concretize => LimitBehavior::Concretize,
             });
         }
-        if let Some(region_specs) = &config.regions {
-            self = self.with_region_specs(region_specs, symtab);
-            self.branch_region_limits.clear();
-            self.region_fork_limits.clear();
-        }
-        if let Some(region_limits) = &config.branch_region_limits {
-            self.branch_region_limits.clear();
-            self.branch_region_limits.extend(region_limits.iter().filter_map(|limit| {
-                limit.region.resolve(symtab.files()).map(|region| (region, limit.max_forks_per_branch))
-            }));
-        }
-        if let Some(region_limits) = &config.region_fork_limits {
-            self.region_fork_limits.clear();
-            self.region_fork_limits.extend(region_limits.iter().filter_map(|limit| {
-                limit.region.resolve(symtab.files()).map(|region| RegionForkLimit {
-                    region,
-                    max_forks_per_region: limit.max_forks_per_region,
-                    sample_bias: limit
-                        .sample_bias
-                        .map(|(denominator, direction)| SampleBias { denominator, direction }),
+        if let Some(rules) = &config.path_merge.regions {
+            let filters = rules
+                .iter()
+                .filter_map(|rule| match rule {
+                    PathMergeRegionConfig::LimitFilter(spec) => Some(spec.clone()),
+                    _ => None,
                 })
-            }));
+                .collect::<Vec<_>>();
+            if !filters.is_empty() {
+                self = self.with_region_specs(&filters, symtab);
+                self.branch_region_limits.clear();
+                self.region_fork_limits.clear();
+            }
+            let branch_limits = rules
+                .iter()
+                .filter_map(|rule| match rule {
+                    PathMergeRegionConfig::BranchLimit(limit) => Some(limit),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !branch_limits.is_empty() {
+                self.branch_region_limits.clear();
+                self.branch_region_limits.extend(branch_limits.into_iter().filter_map(|limit| {
+                    limit.region.resolve(symtab.files()).map(|region| (region, limit.max_forks_per_branch))
+                }));
+            }
+            let fork_limits = rules
+                .iter()
+                .filter_map(|rule| match rule {
+                    PathMergeRegionConfig::ForkLimit(limit) => Some(limit),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !fork_limits.is_empty() {
+                self.region_fork_limits.clear();
+                self.region_fork_limits.extend(fork_limits.into_iter().filter_map(|limit| {
+                    limit.region.resolve(symtab.files()).map(|region| RegionForkLimit {
+                        region,
+                        max_forks_per_region: limit.max_forks_per_region,
+                        sample_bias: limit
+                            .sample_bias
+                            .map(|(denominator, direction)| SampleBias { denominator, direction }),
+                    })
+                }));
+            }
         }
-
-        if let Some(config) = &config.merge_enumeration {
-            self.merge_enumeration = config.clone();
+        if let Some(enumeration) = &config.path_merge.enumeration {
+            self.merge_enumeration = enumeration.clone();
         }
-        if let Some(rules) = &config.merge_policy {
+        let rules = config.path_merge.policies();
+        if !rules.is_empty() {
             self.merge_policy = rules
                 .iter()
                 .enumerate()
@@ -420,6 +518,8 @@ impl ExecutionLimits {
             || !self.region_fork_limits.is_empty()
             || !self.merge_policy.is_empty()
             || self.path_merging
+            || !self.filter_model_exceptions.is_empty()
+            || self.filter_match_failures
             || self.merge_enumeration.enabled
     }
 }
@@ -455,18 +555,18 @@ impl ControlFlowScope {
 /// 因此各路径独立演化。
 #[derive(Clone, Debug, Default)]
 pub(super) struct ExecutionLimitPathState {
-    control_flow_steps: u32,
-    total_forks: u32,
-    pub(super) loop_counts: HashMap<ControlFlowScope, u32>,
-    branch_forks: HashMap<ControlFlowScope, u32>,
-    region_forks: HashMap<(usize, ControlFlowScope), u32>,
-    sample_ordinals: HashMap<ControlFlowScope, u32>,
+    control_flow_steps: u64,
+    total_forks: u64,
+    pub(super) loop_counts: HashMap<ControlFlowScope, u64>,
+    branch_forks: HashMap<ControlFlowScope, u64>,
+    region_forks: HashMap<(usize, ControlFlowScope), u64>,
+    sample_ordinals: HashMap<ControlFlowScope, u64>,
     sampled_execution_domain: bool,
     path_signature: u64,
 }
 
 impl ExecutionLimitPathState {
-    pub(super) fn total_forks(&self) -> u32 {
+    pub(super) fn total_forks(&self) -> u64 {
         self.total_forks
     }
 
@@ -490,26 +590,26 @@ impl ExecutionLimitPathState {
     }
 
     /// 这条路径迄今执行过的控制流步数（jump/goto/call）。
-    pub(super) fn control_flow_steps(&self) -> u32 {
+    pub(super) fn control_flow_steps(&self) -> u64 {
         self.control_flow_steps
     }
 
-    pub(super) fn advance_control_flow(&mut self) -> u32 {
+    pub(super) fn advance_control_flow(&mut self) -> u64 {
         self.control_flow_steps = self.control_flow_steps.checked_add(1).expect("control-flow step count overflow");
         self.control_flow_steps
     }
 
-    pub(super) fn record_fork(&mut self) -> u32 {
+    pub(super) fn record_fork(&mut self) -> u64 {
         let fork_id = self.total_forks;
         self.total_forks = self.total_forks.checked_add(1).expect("path fork count overflow");
         fork_id
     }
 
-    fn branch_forks(&self, scope: &ControlFlowScope) -> u32 {
+    fn branch_forks(&self, scope: &ControlFlowScope) -> u64 {
         self.branch_forks.get(scope).copied().unwrap_or(0)
     }
 
-    fn region_forks(&self, region: usize, scope: &ControlFlowScope) -> u32 {
+    fn region_forks(&self, region: usize, scope: &ControlFlowScope) -> u64 {
         self.region_forks.get(&(region, scope.clone())).copied().unwrap_or(0)
     }
 
@@ -518,7 +618,7 @@ impl ExecutionLimitPathState {
         *count = count.checked_add(1).expect("region fork count overflow");
     }
 
-    fn sample_ordinal(&self, scope: &ControlFlowScope) -> u32 {
+    fn sample_ordinal(&self, scope: &ControlFlowScope) -> u64 {
         self.sample_ordinals.get(scope).copied().unwrap_or(0)
     }
 
@@ -533,11 +633,11 @@ impl ExecutionLimitPathState {
 /// 执行限制触发的具体原因，携带当前值与阈值，用于构造 `ExecError` 和 itrace 记录。
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(super) enum ExecutionLimitReason {
-    MaxForksPerPath { actual: u32, max: u32 },
-    MaxForksPerBranch { actual: u32, max: u32 },
-    MaxForksPerRegion { region: usize, actual: u32, max: u32 },
-    MaxForkPctPerBranch { branch_actual: u32, path_actual: u32, max_pct: f64, check_delay: u32 },
-    MaxBackjumpsPerLoop { target: usize, actual: u32, max: u32 },
+    MaxForksPerPath { actual: u64, max: u32 },
+    MaxForksPerBranch { actual: u64, max: u32 },
+    MaxForksPerRegion { region: usize, actual: u64, max: u32 },
+    MaxForkPctPerBranch { branch_actual: u64, path_actual: u64, max_pct: f64, check_delay: u32 },
+    MaxBackjumpsPerLoop { target: usize, actual: u64, max: u32 },
     MaxPathDepth { actual: u64, max: u64 },
 }
 
@@ -549,7 +649,7 @@ pub(super) enum ExecutionLimitReason {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct BranchSample {
     scope: ControlFlowScope,
-    ordinal: u32,
+    ordinal: u64,
     preferred: bool,
 }
 
@@ -568,7 +668,7 @@ impl BranchSample {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum ExecutionLimitDecision {
     Continue,
-    Fork { fork_id: u32 },
+    Fork { fork_id: u64 },
     Truncate(ExecutionLimitReason),
     ConcretizeBranch { reason: ExecutionLimitReason, sample: BranchSample },
     KeepCurrentModel { reason: ExecutionLimitReason },
@@ -602,22 +702,8 @@ impl<'config> ExecutionLimitHandler<'config> {
         if let Some(max) = self.config.max_backjumps_per_loop {
             if target <= pc {
                 let loop_scope = self.loop_scope(function_name, target, backtrace, source_location);
-                if self.config.applies_to(&loop_scope) {
-                    let actual = {
-                        let count = path.loop_counts.entry(loop_scope).or_insert(0);
-                        *count = count.checked_add(1).expect("loop backjump count overflow");
-                        *count
-                    };
-                    if actual > max {
-                        return self.conditional_limit(
-                            path,
-                            function_name,
-                            pc,
-                            backtrace,
-                            source_location,
-                            ExecutionLimitReason::MaxBackjumpsPerLoop { target, actual, max },
-                        );
-                    }
+                if let Some(reason) = self.backjump_limit(path, loop_scope, target, max) {
+                    return self.conditional_limit(path, function_name, pc, backtrace, source_location, reason);
                 }
             }
         }
@@ -641,19 +727,8 @@ impl<'config> ExecutionLimitHandler<'config> {
             if target <= pc {
                 // Goto 没有 SourceLoc；配置源码 region 时不会命中，region 为空时仍按全局限制处理。
                 let loop_scope = self.loop_scope(function_name, target, backtrace, SourceLoc::unknown());
-                if self.config.applies_to(&loop_scope) {
-                    let actual = {
-                        let count = path.loop_counts.entry(loop_scope).or_insert(0);
-                        *count = count.checked_add(1).expect("loop backjump count overflow");
-                        *count
-                    };
-                    if actual > max {
-                        return ExecutionLimitDecision::Truncate(ExecutionLimitReason::MaxBackjumpsPerLoop {
-                            target,
-                            actual,
-                            max,
-                        });
-                    }
+                if let Some(reason) = self.backjump_limit(path, loop_scope, target, max) {
+                    return ExecutionLimitDecision::Truncate(reason);
                 }
             }
         }
@@ -689,7 +764,7 @@ impl<'config> ExecutionLimitHandler<'config> {
             if max_forks_per_branch.is_some() || percentage_applies {
                 let branch_actual = path.branch_forks(&scope);
                 if let Some(max) = max_forks_per_branch {
-                    if branch_actual >= max {
+                    if branch_actual >= u64::from(max) {
                         return self.branch_limit(
                             path,
                             scope,
@@ -700,7 +775,7 @@ impl<'config> ExecutionLimitHandler<'config> {
                 if let Some(max_pct) = self.config.max_fork_pct_per_branch.filter(|_| percentage_applies) {
                     let path_actual = path.total_forks;
                     let check_delay = self.config.max_fork_pct_check_delay.unwrap_or(0);
-                    if path_actual > check_delay && (branch_actual as f64) > (path_actual as f64) * max_pct {
+                    if path_actual > u64::from(check_delay) && (branch_actual as f64) > (path_actual as f64) * max_pct {
                         return self.branch_limit(
                             path,
                             scope,
@@ -726,7 +801,7 @@ impl<'config> ExecutionLimitHandler<'config> {
             (!region_budgets.is_empty()).then(|| self.branch_scope(function_name, pc, backtrace, source_location));
         for &(region, max) in &region_budgets {
             let actual = path.region_forks(region, region_scope.as_ref().unwrap());
-            if actual >= max {
+            if actual >= u64::from(max) {
                 let scope = branch_scope.unwrap_or_else(|| region_scope.as_ref().unwrap().clone());
                 return self.branch_limit(path, scope, ExecutionLimitReason::MaxForksPerRegion { region, actual, max });
             }
@@ -759,7 +834,7 @@ impl<'config> ExecutionLimitHandler<'config> {
         let max_forks_per_branch = self.config.max_forks_per_branch_for_scope(&scope);
         if let Some(max) = max_forks_per_branch {
             let actual = path.branch_forks(&scope);
-            if actual >= max {
+            if actual >= u64::from(max) {
                 return self.monomorphize_limit(ExecutionLimitReason::MaxForksPerBranch { actual, max });
             }
         }
@@ -767,7 +842,7 @@ impl<'config> ExecutionLimitHandler<'config> {
         let region_budgets = self.config.region_fork_budgets(source_location);
         for &(region, max) in &region_budgets {
             let actual = path.region_forks(region, &scope);
-            if actual >= max {
+            if actual >= u64::from(max) {
                 return self.monomorphize_limit(ExecutionLimitReason::MaxForksPerRegion { region, actual, max });
             }
         }
@@ -788,19 +863,41 @@ impl<'config> ExecutionLimitHandler<'config> {
     }
 
     fn advance_control_flow(&self, path: &mut ExecutionLimitPathState) -> Option<ExecutionLimitReason> {
-        let actual = path.advance_control_flow() as u64;
+        let actual = path.advance_control_flow();
         self.config
             .max_path_depth
             .and_then(|max| (actual > max).then_some(ExecutionLimitReason::MaxPathDepth { actual, max }))
     }
 
-    fn record_path_fork(path: &mut ExecutionLimitPathState) -> u32 {
+    fn record_path_fork(path: &mut ExecutionLimitPathState) -> u64 {
         path.record_fork()
+    }
+
+    fn backjump_limit(
+        &self,
+        path: &mut ExecutionLimitPathState,
+        scope: ControlFlowScope,
+        target: usize,
+        max: u32,
+    ) -> Option<ExecutionLimitReason> {
+        if !self.config.applies_to(&scope) {
+            return None;
+        }
+        let count = path.loop_counts.entry(scope).or_insert(0);
+        // 额度是 u32，触限尝试不写回计数；用宽计数显示首次超额的编号。
+        let actual = *count + 1;
+        if actual > u64::from(max) {
+            Some(ExecutionLimitReason::MaxBackjumpsPerLoop { target, actual, max })
+        } else {
+            *count = actual;
+            None
+        }
     }
 
     fn path_fork_limit(&self, path: &ExecutionLimitPathState) -> Option<ExecutionLimitReason> {
         self.config.max_forks_per_path.and_then(|max| {
-            (path.total_forks >= max).then_some(ExecutionLimitReason::MaxForksPerPath { actual: path.total_forks, max })
+            (path.total_forks >= u64::from(max))
+                .then_some(ExecutionLimitReason::MaxForksPerPath { actual: path.total_forks, max })
         })
     }
 
@@ -814,8 +911,8 @@ impl<'config> ExecutionLimitHandler<'config> {
         reason: ExecutionLimitReason,
     ) -> ExecutionLimitDecision {
         match self.config.on_limit_reached {
-            LimitBehavior::Truncate => ExecutionLimitDecision::Truncate(reason),
-            LimitBehavior::Concretize => {
+            None | Some(LimitBehavior::Truncate) => ExecutionLimitDecision::Truncate(reason),
+            Some(LimitBehavior::Concretize) => {
                 let scope = self.branch_scope(function_name, pc, backtrace, source_location);
                 ExecutionLimitDecision::ConcretizeBranch { reason, sample: self.branch_sample(path, scope) }
             }
@@ -829,8 +926,8 @@ impl<'config> ExecutionLimitHandler<'config> {
         reason: ExecutionLimitReason,
     ) -> ExecutionLimitDecision {
         match self.config.on_limit_reached {
-            LimitBehavior::Truncate => ExecutionLimitDecision::Truncate(reason),
-            LimitBehavior::Concretize => {
+            None | Some(LimitBehavior::Truncate) => ExecutionLimitDecision::Truncate(reason),
+            Some(LimitBehavior::Concretize) => {
                 ExecutionLimitDecision::ConcretizeBranch { reason, sample: self.branch_sample(path, scope) }
             }
         }
@@ -838,8 +935,8 @@ impl<'config> ExecutionLimitHandler<'config> {
 
     fn monomorphize_limit(&self, reason: ExecutionLimitReason) -> ExecutionLimitDecision {
         match self.config.on_limit_reached {
-            LimitBehavior::Truncate => ExecutionLimitDecision::Truncate(reason),
-            LimitBehavior::Concretize => ExecutionLimitDecision::KeepCurrentModel { reason },
+            None | Some(LimitBehavior::Truncate) => ExecutionLimitDecision::Truncate(reason),
+            Some(LimitBehavior::Concretize) => ExecutionLimitDecision::KeepCurrentModel { reason },
         }
     }
 
@@ -852,7 +949,12 @@ impl<'config> ExecutionLimitHandler<'config> {
         // "具体化抽样"就退化成"把这个分支钉死成一个取值"。
         path.path_signature.hash(&mut hasher);
         scope.hash(&mut hasher);
-        pair_ordinal.hash(&mut hasher);
+        // 保留旧编号范围的采样序列。
+        if let Ok(pair_ordinal) = u32::try_from(pair_ordinal) {
+            pair_ordinal.hash(&mut hasher);
+        } else {
+            pair_ordinal.hash(&mut hasher);
+        }
         let mixed = splitmix64(hasher.finish());
         let preferred = match self.config.sample_bias(scope.source_location) {
             // 配了偏置就不做奇偶交替：交替会把比例硬拉回 50/50，抵消偏置。
@@ -939,17 +1041,20 @@ mod tests {
     #[test]
     fn execution_limits_keeps_local_merge_policy_with_global_merging_off() {
         use crate::bitvector::b64::B64;
-        use crate::config::MergePolicyConfig;
+        use crate::config::{MergePolicyConfig, PathMergeConfig};
         use crate::executor::TaskState;
 
         let mut symtab = Symtab::new();
         let function = symtab.intern("zf");
         for mode in [MergeMode::Force, MergeMode::Adaptive, MergeMode::Off] {
             let config = ExecutionLimitsConfig {
-                merge_policy: Some(vec![MergePolicyConfig {
-                    mode,
-                    selector: MergePolicySelectorConfig::Function("zf".to_string()),
-                }]),
+                path_merge: PathMergeConfig {
+                    regions: Some(vec![PathMergeRegionConfig::MergePolicy(MergePolicyConfig {
+                        mode,
+                        selector: MergePolicySelectorConfig::Function("zf".to_string()),
+                    })]),
+                    ..Default::default()
+                },
                 ..ExecutionLimitsConfig::default()
             };
             let limits = ExecutionLimits::default().with_config(&config, &symtab);
@@ -962,20 +1067,32 @@ mod tests {
 
     #[test]
     fn path_merging_rule_indices_keep_toml_order_after_unmatched_region() {
-        use crate::config::MergePolicyConfig;
+        use crate::config::{MergePolicyConfig, PathMergeConfig};
         let mut symtab = Symtab::new();
         let function = symtab.intern("zf");
         let config = ExecutionLimitsConfig {
-            merge_policy: Some(vec![
-                MergePolicyConfig {
-                    mode: MergeMode::Off,
-                    selector: MergePolicySelectorConfig::Region(SourceRegionSpec::new("missing.sail", (1, 0), (2, 0))),
-                },
-                MergePolicyConfig {
-                    mode: MergeMode::Force,
-                    selector: MergePolicySelectorConfig::Function("zf".into()),
-                },
-            ]),
+            path_merge: PathMergeConfig {
+                regions: Some(
+                    vec![
+                        MergePolicyConfig {
+                            mode: MergeMode::Off,
+                            selector: MergePolicySelectorConfig::Region(SourceRegionSpec::new(
+                                "missing.sail",
+                                (1, 0),
+                                (2, 0),
+                            )),
+                        },
+                        MergePolicyConfig {
+                            mode: MergeMode::Force,
+                            selector: MergePolicySelectorConfig::Function("zf".into()),
+                        },
+                    ]
+                    .into_iter()
+                    .map(PathMergeRegionConfig::MergePolicy)
+                    .collect(),
+                ),
+                ..Default::default()
+            },
             ..ExecutionLimitsConfig::default()
         };
         let limits = ExecutionLimits::default().with_config(&config, &symtab);
@@ -1001,7 +1118,7 @@ mod tests {
         assert_eq!(limits.max_backjumps_per_loop, Some(5));
         assert_eq!(limits.max_path_depth, Some(100));
         assert_eq!(limits.call_context_depth, Some(2));
-        assert_eq!(limits.on_limit_reached, LimitBehavior::Concretize);
+        assert_eq!(limits.on_limit_reached, Some(LimitBehavior::Concretize));
     }
 
     #[test]
@@ -1056,7 +1173,14 @@ mod tests {
         let mut symtab = Symtab::new();
         symtab.set_files(vec!["configured.sail"]);
         let config = ExecutionLimitsConfig {
-            regions: Some(vec![SourceRegionSpec::new("configured.sail", (10, 0), (20, 0))]),
+            path_merge: crate::config::PathMergeConfig {
+                regions: Some(vec![PathMergeRegionConfig::LimitFilter(SourceRegionSpec::new(
+                    "configured.sail",
+                    (10, 0),
+                    (20, 0),
+                ))]),
+                ..Default::default()
+            },
             ..ExecutionLimitsConfig::default()
         };
         let limits = ExecutionLimits::default()
@@ -1362,6 +1486,41 @@ mod tests {
             ExecutionLimitDecision::Truncate(ExecutionLimitReason::MaxForkPctPerBranch { .. })
         ));
         assert!(matches!(branch(&handler, &mut sibling_path), ExecutionLimitDecision::Fork { .. }));
+    }
+
+    #[test]
+    fn unlimited_execution_crosses_32_bit_counts() {
+        let limits = ExecutionLimits::default().with_limit_behavior(LimitBehavior::Truncate);
+        let handler = ExecutionLimitHandler::new(&limits);
+        let mut path = ExecutionLimitPathState {
+            control_flow_steps: u32::MAX.into(),
+            total_forks: u32::MAX.into(),
+            ..Default::default()
+        };
+
+        assert_eq!(handler.on_call(&mut path), ExecutionLimitDecision::Continue);
+        assert_eq!(path.control_flow_steps(), u64::from(u32::MAX) + 1);
+        assert!(matches!(branch(&handler, &mut path), ExecutionLimitDecision::Fork { .. }));
+        assert!(matches!(monomorphize(&handler, &mut path), ExecutionLimitDecision::Fork { .. }));
+        assert_eq!(path.total_forks(), u64::from(u32::MAX) + 2);
+        assert!(!path.has_sampled_branch());
+    }
+
+    #[test]
+    fn maximum_backjump_budget_reports_next_attempt() {
+        let limits = ExecutionLimits::default().with_max_backjumps_per_loop(u32::MAX);
+        let handler = ExecutionLimitHandler::new(&limits);
+        let function = Name::from_u32(3);
+        let target = 10;
+        let mut path = ExecutionLimitPathState::default();
+        let scope = handler.loop_scope(function, target, &[], SourceLoc::unknown());
+        path.loop_counts.insert(scope, u32::MAX.into());
+        let ExecutionLimitDecision::Truncate(ExecutionLimitReason::MaxBackjumpsPerLoop { actual, max, .. }) =
+            handler.on_goto(&mut path, function, target, target, &[])
+        else {
+            panic!("最后一次允许的回跳之后必须触限");
+        };
+        assert_eq!(actual, u64::from(max) + 1);
     }
 
     #[test]

@@ -36,7 +36,6 @@
 
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::Path;
 use std::process::exit;
 use std::time::Duration;
 
@@ -93,6 +92,16 @@ fn parse_subcommand(matches: &getopts::Matches) -> Result<Subcommand, String> {
 }
 
 fn main() {
+    // 调试构建的 worker 会展开栈。路径策略要求整个命令立即失败，不能等待其他 worker。
+    let print_panic = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        print_panic(panic);
+        if panic.payload().downcast_ref::<String>().is_some_and(|message| {
+            message.starts_with(isla_lib::executor::stats::solver_failures::PATH_LIMIT_PANIC_PREFIX)
+        }) {
+            exit(101);
+        }
+    }));
     let code = isla_main();
     unsafe { isla_lib::smt::finalize_solver() };
     exit(code)
@@ -172,14 +181,14 @@ fn print_usage(opts: &getopts::Options, code: i32) -> ! {
 #[allow(dead_code)]
 fn cmd_tree<B: isla_lib::bitvector::BV>(
     matches: getopts::Matches,
-    shared_state: &&isla_lib::ir::SharedState<B>,
-    regs: &isla_lib::register::RegisterBindings<B>,
-    lets: &Bindings<B>,
-    iarch_config: isla_lib::init::InitArchWithConfig<B>,
-    source_path: Option<std::path::PathBuf>,
+    _: &&isla_lib::ir::SharedState<B>,
+    _: &isla_lib::register::RegisterBindings<B>,
+    _: &Bindings<B>,
+    _: isla_lib::init::InitArchWithConfig<B>,
+    _: Option<std::path::PathBuf>,
 ) -> i32 {
     let instruction = &matches.free[1];
-    let graphviz = matches.opt_present("graphviz");
+    matches.opt_present("graphviz");
 
     log!(log::VERBOSE, &format!("Analyzing instruction: {}", instruction));
 
@@ -248,13 +257,13 @@ fn cmd_tree<B: isla_lib::bitvector::BV>(
 #[allow(dead_code)]
 fn cmd_solve_state<B: isla_lib::bitvector::BV>(
     matches: getopts::Matches,
-    iarch: &isla_lib::init::Initialized<B>,
-    arch: Vec<isla_lib::ir::Def<isla_lib::ir::Name, B>>,
-    isa_config: isla_lib::config::ISAConfig<B>,
-    source_path: Option<std::path::PathBuf>,
+    _: &isla_lib::init::Initialized<B>,
+    _: Vec<isla_lib::ir::Def<isla_lib::ir::Name, B>>,
+    _: isla_lib::config::ISAConfig<B>,
+    _: Option<std::path::PathBuf>,
 ) -> i32 {
     let instruction = &matches.free[1];
-    let init_isa_with_config = matches.opt_present("init-isa-with-config");
+    matches.opt_present("init-isa-with-config");
 
     log!(log::VERBOSE, &format!("Solving state for instruction: {}", instruction));
 
@@ -377,28 +386,6 @@ fn parse_timeout_smt_output(
     Ok(isarch::exec::TimeoutSmtOutput::new(file, stdout, trace))
 }
 
-fn validate_execution_limits_ir(config: &ExecutionLimitsConfig, arch_path: &Path) -> Result<Option<String>, String> {
-    let Some(expected) = config.ir_sha256.as_deref() else {
-        return Ok(None);
-    };
-    let contents =
-        std::fs::read(arch_path).map_err(|error| format!("无法读取 IR {}：{}", arch_path.display(), error))?;
-    let actual = format!("{:x}", Sha256::digest(&contents));
-    if config.strict {
-        config.validate_ir_sha256(&actual).map_err(|error| format!("{}（IR 文件：{}）", error, arch_path.display()))?;
-        Ok(None)
-    } else if expected.eq_ignore_ascii_case(&actual) {
-        Ok(None)
-    } else {
-        Ok(Some(format!(
-            "IR SHA-256 不匹配：期望 {}，实际 {}（IR 文件：{}）；继续执行",
-            expected,
-            actual,
-            arch_path.display()
-        )))
-    }
-}
-
 fn parse_trace_options(matches: &getopts::Matches) -> Result<isla_lib::tracetool::TraceOptions, String> {
     let instruction_path = matches.opt_str("itrace");
     let output = matches.opt_str("trace-output");
@@ -426,21 +413,59 @@ fn parse_trace_options(matches: &getopts::Matches) -> Result<isla_lib::tracetool
     Ok(options)
 }
 
+fn resolve_witness_randomization(cli: Option<&str>, config: Option<&toml::Value>) -> Result<Option<u64>, String> {
+    let seed = match cli {
+        Some("off") => None,
+        Some("auto") => Some(rand::random()),
+        Some(seed) => Some(seed.parse().map_err(|_| "--witness-randomization 需要 off、auto 或 u64")?),
+        None => match config {
+            Some(toml::Value::Boolean(true)) => Some(rand::random()),
+            Some(toml::Value::Integer(seed)) => {
+                Some(u64::try_from(*seed).map_err(|_| "witness_randomization 需要非负的固定随机种子")?)
+            }
+            None | Some(toml::Value::Boolean(false)) => None,
+            Some(_) => return Err("witness_randomization 需要布尔值或非负整数".into()),
+        },
+    };
+    if let Some(seed) = seed {
+        eprintln!("见证随机种子 {seed}");
+    }
+    Ok(seed)
+}
+
 fn isla_main() -> i32 {
     let mut opts = opts::common_opts();
     isarch::path_cache::Options::add_cli(&mut opts);
+    isarch::region_options::add_cli(&mut opts);
+    isarch::path_merge_options::add_cli(&mut opts);
+    opts.optopt("", "region-step-budget", "区域合并步数预算，默认-1关闭，覆盖TOML", "<正整数|-1>");
+    opts.optmulti(
+        "",
+        "filter-model-exception",
+        "过滤指定 Sail 异常构造子，可重复；整体覆盖 TOML 集合",
+        "<constructor>",
+    );
+    opts.optflag("", "filter-match-failures", "在 Sail match 失败出口丢弃路径，默认关闭");
     opts.optflag("", "memory-stats", "周期输出 Rust 内存估算、采样年龄及 RSS；默认关闭");
     opts.optopt("", "merge-diagnostics", "合并拒绝诊断，默认 off", "off|summary|detail");
     opts.optflag("", "init-isa-with-config", "使用配置默认值初始化ISA");
     opts.optflag("g", "graphviz", "输出 Graphviz 格式");
     opts.optopt("", "timeout", "超时时间，默认秒；支持 s/m/h 后缀", "<n[s|m|h]>");
-    opts.optopt("", "smt-timeout", "单次 Z3 operation 的 soft interrupt 超时时间", "<n[s|m|h]>");
+    opts.optopt("", "slow-query-dump-dir", "返回慢查询的完整SMT及统计目录；默认关闭", "<path>");
+    opts.optopt("", "slow-query-threshold", "返回慢查询的耗时阈值；默认20s", "<n[s|m|h]>");
+    opts.optopt("", "slow-query-dump-limit", "慢查询最多导出份数；默认5", "<n>");
+    let smt_timeout_help = if cfg!(feature = "smt-thread-interrupt") {
+        "单次 Z3 调用的软中断限时，缺省不限。终态专用限时独立生效"
+    } else {
+        "当前构建直接调用 Z3，此选项不生效"
+    };
+    opts.optopt("", "smt-timeout", smt_timeout_help, "<n[s|m|h]>");
     opts.optopt("", "timeout-smt-output", "timeout SMT2 输出目标，逗号分隔：file,stdout,itrace", "<destinations>");
     opts.optopt("", "timeout-smt-dir", "timeout SMT2 文件输出目录", "<path>");
     opts.optopt(
         "",
         "execution-limits-config",
-        "加载独立的执行限制 TOML 配置；Force 合并失败立即以退出码 86 终止",
+        "用独立 TOML 整体替换 -C 的 execution_limits。缺省使用 -C 的设置。Force 合并失败时退出码为 86",
         "<path>",
     );
     opts.optmulti("", "clause", "指定要符号执行的clause名", "<name>");
@@ -460,7 +485,7 @@ fn isla_main() -> i32 {
     opts.optopt("", "fuzz-seed", "随机数初值，每个 mutant 按场景与编号派生独立随机流，默认 0", "<u64>");
     opts.optopt("", "fuzz-batch-size", "批量大小，整批完成后更新调度，默认 256", "<number>");
     opts.optopt("", "fuzz-mutation-config", "字段名模式与变异权重 TOML；默认保持原取点", "<file.toml>");
-    opts.optopt("", "fuzz-budget", "campaign 的 mutant 预算，默认 2000", "<number>");
+    opts.optopt("", "fuzz-budget", "campaign 的变异体数量上限，缺省不限", "<number>");
     opts.optopt(
         "",
         "fuzz-control-percent",
@@ -489,17 +514,20 @@ fn isla_main() -> i32 {
     opts.optopt("", "judge-resident", "", "<mutants.jsonl>");
     opts.optopt("", "judge-resident-out", "", "<judged.jsonl>");
     opts.optflag("", "judge-resident-fast", "");
+    opts.optopt("", "judge-resident-batch-size", "resident judge 每批恢复的路径数，默认等于 -T", "<number>");
     opts.optmulti("", "prestate", "定向固定完整顶层寄存器初态（需单一--clause）", "<reg>=<value>");
     opts.optopt("", "encoding-slices-config", "加载编码分片 TOML（[[encoding_slices]]，叠加到 -C 配置之上）", "<file>");
     opts.optflag("", "all", "执行所有clause");
-    opts.optflag(
-        "",
-        "path-merging",
-        "启用自适应区域路径合并；ISLA_MERGE_RECORDS=<路径> 输出 JSON Lines，ISLA_STATS=1 输出规则统计",
-    );
+    opts::add_path_merge_flags(&mut opts);
     opts.optopt("", "itrace", "把完整逐指令轨迹写入文件，可与 ftrace/btrace 组合", "<path>");
     opts.optflag("", "ftrace", "记录函数调用和返回");
     opts.optflag("", "btrace", "输出静态分支清单和实际条件分支轨迹");
+    opts.optopt(
+        "",
+        "witness-randomization",
+        "solve-state 的 gen 代表值随机化，接受 off、auto 或固定随机种子",
+        "<mode>",
+    );
     opts.optopt("", "trace-output", "ftrace/btrace 的输出文件；与 --itrace 共用时路径须一致", "<path>");
 
     if std::env::args().any(|arg| arg == "--help" || arg == "-h") {
@@ -567,6 +595,10 @@ fn isla_main() -> i32 {
         }
     };
 
+    if matches.opt_present("witness-randomization") && !matches!(subcommand, Subcommand::SolveState { .. }) {
+        eprintln!("--witness-randomization 仅用于 solve-state");
+        return 1;
+    }
     let fuzz_options = if matches!(subcommand, Subcommand::Fuzz { .. }) {
         match isarch::fuzz::Options::parse(&matches) {
             Ok(options) => Some(options),
@@ -590,10 +622,65 @@ fn isla_main() -> i32 {
         None
     };
 
+    let region_step_budget = match matches
+        .opt_str("region-step-budget")
+        .map(|text| {
+            let value = text.parse::<i64>().map_err(|_| "--region-step-budget 必须为整数".to_string())?;
+            isla_lib::config::parse_region_step_budget(value)?;
+            Ok::<_, String>(value)
+        })
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
+
     isla_lib::smt::configure_z3_timeout(smt_timeout);
+    if let Some(directory) = matches.opt_str("slow-query-dump-dir") {
+        let threshold = match parse_duration_arg(
+            "--slow-query-threshold",
+            Some(&matches.opt_str("slow-query-threshold").unwrap_or_else(|| "20s".into())),
+            false,
+        ) {
+            Ok(Some(value)) if !value.is_zero() => value,
+            _ => {
+                eprintln!("--slow-query-threshold 必须大于0且为合法时长");
+                return 1;
+            }
+        };
+        let limit = match matches.opt_str("slow-query-dump-limit").unwrap_or_else(|| "5".into()).parse::<usize>() {
+            Ok(value) if value > 0 => value,
+            _ => {
+                eprintln!("--slow-query-dump-limit 必须为正整数");
+                return 1;
+            }
+        };
+        isla_lib::smt::configure_slow_query_dump(directory.into(), threshold, limit);
+    } else if matches.opt_present("slow-query-threshold") || matches.opt_present("slow-query-dump-limit") {
+        eprintln!("慢查询诊断参数需要 --slow-query-dump-dir");
+        return 1;
+    }
 
     let CommonOpts { num_threads, mut arch, symtab, type_info, mut isa_config, merged_config, source_path } =
         opts::parse_with_arch(&mut hasher, &opts, &matches, &arch);
+
+    let witness_randomization_seed = if matches!(subcommand, Subcommand::SolveState { .. }) {
+        match resolve_witness_randomization(
+            matches.opt_str("witness-randomization").as_deref(),
+            merged_config.get("witness_randomization"),
+        ) {
+            Ok(seed) => seed,
+            Err(error) => {
+                eprintln!("{error}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
 
     if matches!(subcommand, Subcommand::SolveState { .. } | Subcommand::Fuzz { .. }) {
         // solve-state 必须同时保留符号 assert 的 true/false 两臂。
@@ -611,22 +698,57 @@ fn isla_main() -> i32 {
         isa_config.execution_limits = Some(config);
     }
 
-    if matches.opt_present("path-merging") {
-        let mut limits = isa_config.execution_limits.take().unwrap_or_default();
-        limits.path_merging = Some(true);
+    match opts::path_merge_cli(&matches) {
+        Ok(Some(enabled)) => {
+            isa_config.execution_limits.get_or_insert_with(ExecutionLimitsConfig::default).path_merge.enabled =
+                Some(enabled);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    }
+
+    let had_limits = isa_config.execution_limits.is_some();
+    let mut limits = isa_config.execution_limits.take().unwrap_or_default();
+    limits.filter_match_failures |= matches.opt_present("filter-match-failures");
+    if let Err(error) = isarch::path_merge_options::apply_cli(&matches, &mut limits) {
+        eprintln!("{error}");
+        return 1;
+    }
+    if let Err(error) = isarch::region_options::apply_cli(&matches, &mut limits) {
+        eprintln!("{error}");
+        return 1;
+    }
+    let solver_region_options = isla_lib::config::RegionOptions::from_config(&limits);
+    if let Err(error) = isarch::region_options::validate_no_smt_mode(&matches, &solver_region_options) {
+        eprintln!("{error}");
+        return 1;
+    }
+    isla_lib::smt::configure_solver_options(isla_lib::smt::SolverOptions {
+        on_unknown: limits.solver.on_unknown,
+        skip_branch_checks: solver_region_options.skip_branch_checks,
+        skip_bool_proofs: solver_region_options.skip_bool_proofs,
+        no_smt: solver_region_options.no_smt,
+        keep_bool_proofs: solver_region_options.no_smt_keep_bool_proofs,
+        finite_domain_enumeration: limits.path_merge.finite_domain_enumeration,
+        bv_rewrite: solver_region_options.bv_rewrite,
+    });
+    if solver_region_options.no_smt {
+        eprintln!("未认证候选构造：no_smt=true keep_bool_proofs={}", solver_region_options.no_smt_keep_bool_proofs);
+    }
+    if had_limits || limits != ExecutionLimitsConfig::default() {
         isa_config.execution_limits = Some(limits);
     }
 
-    let configured_arch_path = arch_path.as_deref().expect("-A/--arch 在解析 execution limits 前必须存在");
-    if let Some(config) = isa_config.execution_limits.as_ref() {
-        match validate_execution_limits_ir(config, configured_arch_path) {
-            Ok(Some(warning)) => eprintln!("警告：{}", warning),
-            Ok(None) => {}
-            Err(error) => {
-                eprintln!("{}", error);
-                return 1;
-            }
+    if let Some(value) = region_step_budget {
+        let limits = isa_config.execution_limits.get_or_insert_with(Default::default);
+        if limits.enabled == Some(false) {
+            eprintln!("execution_limits.enabled=false 时不能指定 --region-step-budget");
+            return 1;
         }
+        limits.path_merge.step_budget = Some(value);
     }
 
     let assertion_mode = AssertionMode::Optimistic;
@@ -677,7 +799,11 @@ fn isla_main() -> i32 {
             eprintln!("{}", error);
             return 1;
         }
-        let limits = isla_lib::executor::ExecutionLimits::default().with_config(config, &shared_state.symtab);
+        let limits = if matches!(subcommand, Subcommand::SolveState { .. }) {
+            isla_lib::executor::ExecutionLimits::for_symbolic_dag(Some(config), &shared_state.symtab)
+        } else {
+            isla_lib::executor::ExecutionLimits::default().with_config(config, &shared_state.symtab)
+        };
         if let Err(error) = isla_lib::executor::validate_force_regions(shared_state, &limits) {
             eprintln!("{}", error);
             return isla_lib::executor::FORCE_MERGE_EXIT_CODE;
@@ -757,6 +883,16 @@ fn isla_main() -> i32 {
             }
             let fixed_inputs = isarch::exec::FixedSolveInputs { instruction, prestate };
             let sample_options = isarch::samples::SampleOptions {
+                witness_randomization_seed,
+                filter_model_exceptions: if matches.opt_present("filter-model-exception") {
+                    matches.opt_strs("filter-model-exception")
+                } else {
+                    isa_config
+                        .execution_limits
+                        .as_ref()
+                        .map(|config| config.filter_model_exceptions.clone())
+                        .unwrap_or_default()
+                },
                 path_cache: isarch::path_cache::Options::parse(&matches),
                 fuzz: fuzz_options,
                 check: matches.opt_str("check-samples").map(std::path::PathBuf::from),
@@ -773,6 +909,16 @@ fn isla_main() -> i32 {
                 resident: matches.opt_str("judge-resident").map(std::path::PathBuf::from),
                 resident_out: matches.opt_str("judge-resident-out").map(std::path::PathBuf::from),
                 resident_fast: matches.opt_present("judge-resident-fast"),
+                resident_batch_size: match matches.opt_str("judge-resident-batch-size") {
+                    Some(text) => match text.parse::<usize>() {
+                        Ok(size) if size > 0 => Some(size),
+                        _ => {
+                            eprintln!("--judge-resident-batch-size 必须为正整数");
+                            return 1;
+                        }
+                    },
+                    None => isa_config.execution_limits.as_ref().and_then(|config| config.judge_resident_batch_size),
+                },
             };
             if let Err(error) = sample_options.validate() {
                 eprintln!("{error}");
@@ -858,11 +1004,7 @@ fn isla_main() -> i32 {
                 }
                 _ => panic!("不支持 XLEN={} 的 solve-state", xlen),
             };
-            if success {
-                0
-            } else {
-                1
-            }
+            isarch::exec::exploration_exit_code(if success { 0 } else { 1 }, shared_state)
         }
     }
 }
@@ -870,7 +1012,16 @@ fn isla_main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn path_merge_cli_supports_explicit_disable() {
+        let mut opts = getopts::Options::new();
+        opts::add_path_merge_flags(&mut opts);
+        assert_eq!(opts::path_merge_cli(&opts.parse(Vec::<String>::new()).unwrap()), Ok(None));
+        assert_eq!(opts::path_merge_cli(&opts.parse(["--path-merging"]).unwrap()), Ok(Some(true)));
+        assert_eq!(opts::path_merge_cli(&opts.parse(["--no-path-merging"]).unwrap()), Ok(Some(false)));
+        assert!(opts::path_merge_cli(&opts.parse(["--path-merging", "--no-path-merging"]).unwrap()).is_err());
+    }
 
     #[test]
     fn fuzz_inherits_solve_state_filters() {
@@ -933,7 +1084,7 @@ mod tests {
                 "未匹配任何 IR 分支",
             ),
         ] {
-            let text = format!("[execution_limits]\nstrict = true\nir_sha256 = \"{}\"\n[[execution_limits.merge_policy]]\nmode = \"adaptive\"\n{}", "0".repeat(64), rule);
+            let text = format!("[execution_limits]\nstrict = true\nir_sha256 = \"{}\"\n[[execution_limits.path_merge.regions]]\nkind = \"merge_policy\"\nmode = \"adaptive\"\n{}", "0".repeat(64), rule);
             let path = std::env::temp_dir().join(format!("i3-loaded-policy-{}.toml", std::process::id()));
             std::fs::write(&path, text).unwrap();
             let config = ExecutionLimitsConfig::from_file(&path).unwrap();
@@ -977,47 +1128,6 @@ mod tests {
     fn parse_tastic_option() {
         let matches = make_matches(&["--tastic", "qfaufbv", "list-instructions"]);
         assert_eq!(matches.opt_str("tastic").as_deref(), Some("qfaufbv"));
-    }
-
-    #[test]
-    fn strict_execution_limits_rejects_changed_ir() {
-        let path = std::env::temp_dir().join(format!(
-            "isarch-strict-limits-{}-{}.ir",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-        ));
-        std::fs::write(&path, "changed IR").unwrap();
-        let config = ExecutionLimitsConfig {
-            strict: true,
-            ir_sha256: Some("0000000000000000000000000000000000000000000000000000000000000000".to_string()),
-            ..ExecutionLimitsConfig::default()
-        };
-
-        let error = validate_execution_limits_ir(&config, &path).unwrap_err();
-
-        std::fs::remove_file(&path).unwrap();
-        assert!(error.contains("IR SHA-256 不匹配"));
-    }
-
-    #[test]
-    fn non_strict_execution_limits_warns_changed_ir() {
-        let path = std::env::temp_dir().join(format!(
-            "isarch-warning-limits-{}-{}.ir",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-        ));
-        std::fs::write(&path, "changed IR").unwrap();
-        let config = ExecutionLimitsConfig {
-            strict: false,
-            ir_sha256: Some("0000000000000000000000000000000000000000000000000000000000000000".to_string()),
-            ..ExecutionLimitsConfig::default()
-        };
-
-        let warning = validate_execution_limits_ir(&config, &path).unwrap().expect("IR 哈希不匹配应当告警");
-
-        std::fs::remove_file(&path).unwrap();
-        assert!(warning.contains("IR SHA-256 不匹配"));
-        assert!(warning.contains("继续执行"));
     }
 
     #[test]

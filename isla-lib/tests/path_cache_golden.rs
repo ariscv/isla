@@ -1,10 +1,12 @@
 //! 固定输入与人工核对的预期文件互为独立对照，不读取真实 IR。
+mod path_cache_common;
+
 use isla_lib::{
     bitvector::{b64::B64, BV},
     executor::{
         path_cache::{self as cache, CachedPath, Facts, Segment, TraceReader, TraceWriter},
         samples::{fast::FastFacts, SamplePath},
-        GuardedRegisterRead, RegionMergeRecord,
+        GuardedRegisterRead, RegionMergeRecord, RegionRecordOutcome,
     },
     ir::{regions::RegionPoint, BitsSegment, SharedState, Symtab, Val},
     smt::{
@@ -14,10 +16,12 @@ use isla_lib::{
     },
     source_loc::SourceLoc,
 };
+use path_cache_common::validate_cache;
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io::{self, Write},
+    sync::Arc,
 };
 
 struct Path {
@@ -121,9 +125,9 @@ fn fixture() -> (SharedState<'static, B64>, Vec<Path>) {
             condition,
             source_loc: loc,
             depth: usize::from(parent.is_some()),
-            dead: arm == "else",
-            value_symbols: [result].into_iter().collect(),
-            input_symbols: [input, condition].into_iter().collect(),
+            outcome: if arm == "else" { RegionRecordOutcome::Dead } else { RegionRecordOutcome::Merged },
+            value_symbols: Arc::new(HashSet::from([result])),
+            input_symbols: Arc::new(HashSet::from([input, condition])),
             single_arm_reads: if parent.is_none() {
                 vec![GuardedRegisterRead {
                     register,
@@ -131,10 +135,15 @@ fn fixture() -> (SharedState<'static, B64>, Vec<Path>) {
                     value: Val::Symbolic(input),
                     guard: Exp::Var(condition),
                 }]
+                .into()
             } else {
-                vec![]
+                Arc::default()
             },
-            memory_reads: if parent.is_none() { vec![(0, Exp::Var(condition), read.clone())] } else { vec![] },
+            memory_reads: if parent.is_none() {
+                vec![(0, Exp::Var(condition), read.clone())].into()
+            } else {
+                Arc::default()
+            },
         })
         .collect();
     let small = SamplePath {
@@ -248,13 +257,8 @@ fn json_file(value: &impl Serialize) -> Vec<u8> {
 fn 正向序列化逐字节符合预期文件() {
     let (shared, paths) = fixture();
     let (segments, paths) = capture(&paths);
-    cache::validate_paths(
-        &segments,
-        &paths,
-        &cache::NameEnvironment::capture(&shared.symtab, &shared.type_info),
-        &[],
-        &[],
-    );
+    let names = cache::NameEnvironment::capture(&shared.symtab, &shared.type_info);
+    validate_cache(&segments, &paths, &names, &[]);
     assert_eq!(json_file(&segments), include_bytes!("path_cache_golden/segments.json"));
     assert_eq!(json_file(&paths), include_bytes!("path_cache_golden/paths.json"));
 }
@@ -340,13 +344,8 @@ fn 反向预期文件重建核心字段及_dag_一致() {
         bincode::deserialize(&bincode::serialize(&(segments.clone(), paths.clone())).unwrap()).unwrap()
     );
     let (shared, originals) = fixture();
-    cache::validate_paths(
-        &segments,
-        &paths,
-        &cache::NameEnvironment::capture(&shared.symtab, &shared.type_info),
-        &[],
-        &[],
-    );
+    let names = cache::NameEnvironment::capture(&shared.symtab, &shared.type_info);
+    validate_cache(&segments, &paths, &names, &[]);
     assert_eq!(originals.len(), paths.len());
     let reader = TraceReader::new(&segments);
     let restored = paths
@@ -391,7 +390,7 @@ fn 反向预期文件重建核心字段及_dag_一致() {
                     x.condition,
                     x.source_loc,
                     x.depth,
-                    x.dead
+                    x.outcome
                 ),
                 (
                     y.record_id,
@@ -403,19 +402,19 @@ fn 反向预期文件重建核心字段及_dag_一致() {
                     y.condition,
                     y.source_loc,
                     y.depth,
-                    y.dead
+                    y.outcome
                 )
             );
             assert_eq!((&x.value_symbols, &x.input_symbols), (&y.value_symbols, &y.input_symbols));
             assert_eq!(x.single_arm_reads.len(), y.single_arm_reads.len());
-            for (u, v) in x.single_arm_reads.iter().zip(&y.single_arm_reads) {
+            for (u, v) in x.single_arm_reads.iter().zip(y.single_arm_reads.iter()) {
                 assert_eq!(
                     (&u.register, &u.accessor, &u.value, &u.guard),
                     (&v.register, &v.accessor, &v.value, &v.guard)
                 );
             }
             assert_eq!(x.memory_reads.len(), y.memory_reads.len());
-            for ((i, g, e), (j, h, f)) in x.memory_reads.iter().zip(&y.memory_reads) {
+            for ((i, g, e), (j, h, f)) in x.memory_reads.iter().zip(y.memory_reads.iter()) {
                 assert_eq!((i, g), (j, h));
                 assert_event(e, f);
             }

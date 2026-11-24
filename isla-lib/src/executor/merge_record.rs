@@ -32,6 +32,15 @@ pub struct GuardedRegisterRead<B> {
     pub guard: smtlib::Exp<Sym>,
 }
 
+/// 区分通过的汇合、两臂均死亡，以及未合并片段的守卫与事件投影。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionRecordOutcome {
+    Merged,
+    Dead,
+    Projected,
+}
+
 #[derive(Clone, Debug)]
 pub struct RegionMergeRecord<B> {
     pub record_id: usize,
@@ -44,16 +53,73 @@ pub struct RegionMergeRecord<B> {
     pub condition: Sym,
     pub source_loc: SourceLoc,
     pub depth: usize,
-    /// 两臂都死亡时没有存活合并值，但剪枝本身仍是一次成功提交。
-    pub dead: bool,
+    pub outcome: RegionRecordOutcome,
     /// 合并值中的符号；最外层提交后展开 DefineConst 依赖，得到自由输入。
-    pub value_symbols: HashSet<Sym>,
+    pub value_symbols: Arc<HashSet<Sym>>,
     /// 仅输出开启时计算；关闭时保留空集，避免扫描完整执行迹。
-    pub input_symbols: HashSet<Sym>,
-    pub single_arm_reads: Vec<GuardedRegisterRead<B>>,
+    pub input_symbols: Arc<HashSet<Sym>>,
+    /// 整段读取载荷不可变共享；重命名记录不会复制 value、访问路径或守卫。
+    pub single_arm_reads: Arc<[GuardedRegisterRead<B>]>,
     /// (主迹访存序号, 完整保护条件, ReadMem)。仅最外层记录保存，包含嵌套条件。
     /// 注意（ATTENTION）：合并路径的内存读取为并集语义；需要精确内存读序列时不可信。
-    pub memory_reads: Vec<(usize, smtlib::Exp<Sym>, Event<B>)>,
+    pub memory_reads: Arc<[(usize, smtlib::Exp<Sym>, Event<B>)]>,
+}
+
+impl<B> RegionMergeRecord<B> {
+    pub(crate) fn remap_symbols(&self, remap: &crate::smt::SymRemap) -> Self
+    where
+        B: BV,
+    {
+        Self {
+            record_id: self.record_id,
+            parent_record: self.parent_record,
+            arm: self.arm,
+            function: self.function,
+            branch_pc: self.branch_pc,
+            join: self.join,
+            condition: remap.get(self.condition),
+            source_loc: self.source_loc,
+            depth: self.depth,
+            outcome: self.outcome,
+            value_symbols: Arc::new(self.value_symbols.iter().map(|symbol| remap.get(*symbol)).collect()),
+            input_symbols: Arc::new(self.input_symbols.iter().map(|symbol| remap.get(*symbol)).collect()),
+            single_arm_reads: Arc::from(
+                self.single_arm_reads
+                    .iter()
+                    .map(|read| GuardedRegisterRead {
+                        register: read.register,
+                        accessor: read.accessor.clone(),
+                        value: read.value.remap_symbols(remap),
+                        guard: remap.exp(&read.guard),
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            memory_reads: Arc::from(
+                self.memory_reads
+                    .iter()
+                    .map(|(index, guard, event)| (*index, remap.exp(guard), remap.event(event)))
+                    .collect::<Vec<_>>(),
+            ),
+        }
+    }
+
+    /// 更新位置元数据后，复用仍完全相同的历史前缀；载荷身份只用于共享判定。
+    pub(super) fn same_occurrence(&self, other: &Self) -> bool {
+        self.record_id == other.record_id
+            && self.parent_record == other.parent_record
+            && self.arm == other.arm
+            && self.function == other.function
+            && self.branch_pc == other.branch_pc
+            && self.join == other.join
+            && self.condition == other.condition
+            && self.source_loc == other.source_loc
+            && self.depth == other.depth
+            && self.outcome == other.outcome
+            && Arc::ptr_eq(&self.value_symbols, &other.value_symbols)
+            && Arc::ptr_eq(&self.input_symbols, &other.input_symbols)
+            && Arc::ptr_eq(&self.single_arm_reads, &other.single_arm_reads)
+            && Arc::ptr_eq(&self.memory_reads, &other.memory_reads)
+    }
 }
 
 pub(super) fn publish<B: BV>(
@@ -78,12 +144,14 @@ pub(super) fn publish<B: BV>(
         })
         .collect();
     for record in records.iter_mut() {
-        record.input_symbols = record
-            .value_symbols
-            .iter()
-            .flat_map(|symbol| references.dependencies(*symbol))
-            .filter(|symbol| declared.contains(symbol) && !derived.contains(symbol))
-            .collect();
+        record.input_symbols = Arc::new(
+            record
+                .value_symbols
+                .iter()
+                .flat_map(|symbol| references.dependencies(*symbol))
+                .filter(|symbol| declared.contains(symbol) && !derived.contains(symbol))
+                .collect(),
+        );
     }
     emit_records(records, task_id, shared, solver);
 }
@@ -234,7 +302,7 @@ fn emit_records<B: BV>(records: &[RegionMergeRecord<B>], task_id: TaskId, shared
             "function":zencode::decode(shared.symtab.to_str(record.function)), "branch_pc":record.branch_pc, "join":join,
             "source_loc":record.source_loc, "location":record.source_loc.location_string(shared.symtab.files()),
             "condition":symbol_json(record.condition, &smtlib::Ty::Bool), "input_symbols":inputs,
-            "single_arm_reads":reads, "memory_reads":memory_reads, "depth":record.depth, "outcome":if record.dead { "dead" } else { "merged" }});
+            "single_arm_reads":reads, "memory_reads":memory_reads, "depth":record.depth, "outcome":record.outcome});
         let mut line = serde_json::to_vec(&value).expect("合并记录必须可序列化");
         line.push(b'\n');
         output.lock().unwrap().write_all(&line).expect("写入 ISLA_MERGE_RECORDS 失败");
