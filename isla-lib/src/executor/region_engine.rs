@@ -80,7 +80,18 @@ pub(super) fn advance_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized
                 let location = error.source_loc();
                 let selector = solver.define_const(reach.clone(), location);
                 let mut failed = arm.clone();
-                publish_register_writes(&mut failed, shared, solver);
+                // 认证只依赖失败点的断言。含向量的写入连同原写序冻结，
+                // 在失败叶实际交付时才生成外部寄存器值。
+                let defer_writes =
+                    failed.local_state.speculative_access.as_ref().unwrap().writes.register_write_order.iter().any(
+                        |reg| {
+                            !shared.untraced_registers.contains(reg)
+                                && failed.regs().get_last_if_initialized(*reg).is_some_and(Val::contains_overlay_vector)
+                        },
+                    );
+                if !defer_writes {
+                    publish_register_writes(&mut failed, shared, solver);
+                }
                 let (checkpoint, memory_guards) = solver.arm_error_snapshot(owner);
                 failed.arm_error = Some((error.clone(), false));
                 failed.arm_error_memory_guards = memory_guards.into();

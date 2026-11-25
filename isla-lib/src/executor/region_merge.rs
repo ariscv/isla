@@ -1162,6 +1162,13 @@ pub(super) fn publish_arm_errors<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
                 return;
             }
         }
+        if task.frame.local_state.speculative_access.is_some() {
+            let mut failed = unfreeze_frame(&task.frame);
+            task.checkpoint.finish_error_writes(solver.context(), |leaf_solver| {
+                publish_register_writes(&mut failed, shared, leaf_solver)
+            });
+            task.frame.local_state = failed.local_state;
+        }
         task.frame.arm_error.as_mut().unwrap().1 = matches!(checked, Some(SmtResult::Sat));
         *id = cost::make_mut(&mut frame.execution_limit_state).record_fork();
         task.frame.execution_limit_state = frame.execution_limit_state.clone();

@@ -317,6 +317,11 @@ pub struct Iter<'a, 'ir, B> {
     iterator: hash_map::Iter<'a, Name, Register<'ir, B>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXPANDED_REGISTER_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'ir, B: BV> RegisterBindings<'ir, B> {
     pub(crate) fn remap_symbols(&mut self, remap: &crate::smt::SymRemap) {
         for register in cost::make_mut(&mut self.map).values_mut() {
@@ -329,6 +334,8 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         if !self.get_last_if_initialized(name).is_some_and(Val::contains_overlay_vector) {
             return;
         }
+        #[cfg(test)]
+        EXPANDED_REGISTER_WRITES.set(EXPANDED_REGISTER_WRITES.get() + 1);
         let register = cost::make_mut(&mut self.map).get_mut(&name).unwrap();
         let RelaxedVal::Init { last_write, last_read, .. } = &mut register.value else { unreachable!() };
         let same_read = last_read.as_ref() == Some(last_write);
