@@ -2469,6 +2469,32 @@ impl<'ctx, B: BV> Model<'ctx, B> {
             Poison => Ok(Poison),
 
             // 递归处理复合类型
+            OverlayVector(vector) => {
+                let mut slots: Vec<_> = vector.base.iter().collect();
+                for write in &vector.writes {
+                    if let Some(guard) = write.guard {
+                        match self.get_val(&Symbolic(guard))? {
+                            Bool(false) => continue,
+                            Bool(true) => (),
+                            _ => unreachable!("写日志的守卫必须是布尔值"),
+                        }
+                    }
+                    let slot = match write.index {
+                        crate::ir::VectorIndex::Concrete(i) => i,
+                        crate::ir::VectorIndex::Symbolic(index) => {
+                            let bits = match self.get_var(index)? {
+                                ModelVal::Exp(Exp::Bits(bits)) => bits,
+                                ModelVal::Exp(Exp::Bits64(bits)) => bits.to_vec(),
+                                _ => unreachable!("向量下标必须是位向量"),
+                            };
+                            usize::try_from(crate::primop::i128_from_model_bits(&bits).expect("下标超出整数范围"))
+                                .expect("下标必须能表示为 usize")
+                        }
+                    };
+                    slots[slot] = &write.value;
+                }
+                Ok(Vector(slots.into_iter().map(|v| self.get_val(v)).collect::<Result<_, _>>()?))
+            }
             Vector(vals) => {
                 let mut new_vals = Vec::with_capacity(vals.len());
                 for val in vals {

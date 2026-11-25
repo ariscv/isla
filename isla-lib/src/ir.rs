@@ -267,6 +267,28 @@ pub enum BitsSegment<B> {
     Concrete(B),
 }
 
+/// 写入时已检查下标范围。不同宽度的符号下标在读取时按无符号数比较。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VectorIndex {
+    Concrete(usize),
+    Symbolic(Sym),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VectorWrite<B> {
+    pub(crate) index: VectorIndex,
+    pub(crate) guard: Option<Sym>,
+    pub(crate) value: Val<B>,
+}
+
+/// base 是第一次延迟写入之前的各槽；日志按执行顺序保存。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayVector<B> {
+    pub(crate) base: Arc<Vec<Val<B>>>,
+    pub(crate) uniform_base: bool,
+    pub(crate) writes: Vec<VectorWrite<B>>,
+}
+
 /// A value is either a symbolic value, represented as `Symbolic(n)`
 /// for where n is the identifier of the variable in the SMT solver,
 /// or one of the concrete values in this enum.
@@ -296,6 +318,7 @@ pub enum Val<B> {
     },
     Unit,
     Vector(Vec<Val<B>>),
+    OverlayVector(Box<OverlayVector<B>>),
     List(Vec<Val<B>>),
     Enum(EnumMember),
     Struct(HashMap<Name, Val<B>, ahash::RandomState>),
@@ -339,6 +362,22 @@ impl<B: BV> Val<B> {
                 Guarded(remap.get(*guard), Box::new((values.0.remap_symbols(remap), values.1.remap_symbols(remap))))
             }
             Unit => Unit,
+            OverlayVector(vector) => OverlayVector(Box::new(crate::ir::OverlayVector {
+                uniform_base: vector.uniform_base,
+                base: Arc::new(vector.base.iter().map(|value| value.remap_symbols(remap)).collect()),
+                writes: vector
+                    .writes
+                    .iter()
+                    .map(|write| VectorWrite {
+                        index: match write.index {
+                            VectorIndex::Concrete(i) => VectorIndex::Concrete(i),
+                            VectorIndex::Symbolic(s) => VectorIndex::Symbolic(remap.get(s)),
+                        },
+                        guard: write.guard.map(|s| remap.get(s)),
+                        value: write.value.remap_symbols(remap),
+                    })
+                    .collect(),
+            })),
             Vector(values) => Vector(values.iter().map(|value| value.remap_symbols(remap)).collect()),
             List(values) => List(values.iter().map(|value| value.remap_symbols(remap)).collect()),
             Enum(member) => Enum(*member),
@@ -408,6 +447,18 @@ impl<B: BV> Val<B> {
                 }
             }
             I64(_) | I128(_) | Bool(_) | Bits(_) | Enum(_) | String(_) | Unit | Ref(_) | Poison => (),
+            OverlayVector(vector) => {
+                for value in vector.base.iter() {
+                    value.collect_symbolic_variables(vars);
+                }
+                for write in &vector.writes {
+                    if let VectorIndex::Symbolic(index) = write.index {
+                        vars.insert(index);
+                    }
+                    vars.extend(write.guard);
+                    write.value.collect_symbolic_variables(vars);
+                }
+            }
             Vector(vals) | List(vals) => vals.iter().for_each(|val| val.collect_symbolic_variables(vars)),
             Struct(vals) => vals.iter().for_each(|(_, val)| val.collect_symbolic_variables(vars)),
             Ctor(_, val) => val.collect_symbolic_variables(vars),
@@ -435,10 +486,25 @@ impl<B: BV> Val<B> {
     pub fn contains_sym_bits(&self) -> bool {
         match self {
             Val::SymBits { .. } => true,
+            Val::OverlayVector(vector) => {
+                vector.base.iter().any(Val::contains_sym_bits)
+                    || vector.writes.iter().any(|write| write.value.contains_sym_bits())
+            }
             Val::Guarded(_, values) => values.0.contains_sym_bits() || values.1.contains_sym_bits(),
             Val::Struct(values) | Val::SymbolicCtor(_, values) => values.values().any(Val::contains_sym_bits),
             Val::Vector(values) | Val::List(values) => values.iter().any(Val::contains_sym_bits),
             Val::Ctor(_, value) => value.contains_sym_bits(),
+            _ => false,
+        }
+    }
+
+    pub fn contains_overlay_vector(&self) -> bool {
+        match self {
+            Val::OverlayVector(_) => true,
+            Val::Guarded(_, values) => values.0.contains_overlay_vector() || values.1.contains_overlay_vector(),
+            Val::Struct(values) | Val::SymbolicCtor(_, values) => values.values().any(Val::contains_overlay_vector),
+            Val::Vector(values) | Val::List(values) => values.iter().any(Val::contains_overlay_vector),
+            Val::Ctor(_, value) => value.contains_overlay_vector(),
             _ => false,
         }
     }
@@ -510,6 +576,7 @@ impl<B: BV> Val<B> {
                 }
                 write!(buf, ")")
             }
+            OverlayVector(_) => Err(Error::new(ErrorKind::InvalidData, "输出的向量必须已经展开")),
             Vector(vec) => {
                 write!(buf, "(_ vec ")?;
                 if let Some((last, elems)) = vec.split_last() {
@@ -599,13 +666,13 @@ impl<B: BV> Val<B> {
             }
             (Val::String(_), Ty::String) => Ok(()),
             (Val::Unit, Ty::Unit) => Ok(()),
-            (Val::Vector(_), Ty::Vector(_)) => Ok(()), // TODO: element type
-            (Val::Vector(_), Ty::FixedVector(_, _)) => Ok(()), // TODO: element type
-            (Val::List(_), Ty::List(_)) => Ok(()),     // TODO: element type
-            (Val::Enum(_), Ty::Enum(_)) => Ok(()),     // TODO: element type
-            (Val::Struct(_), Ty::Struct(_)) => Ok(()), // TODO: element type
-            (Val::Ctor(_, _), _) => Ok(()),            // TODO
-            (Val::Ref(_), _) => Ok(()),                // TODO
+            (Val::Vector(_) | Val::OverlayVector(_), Ty::Vector(_)) => Ok(()), // TODO: element type
+            (Val::Vector(_) | Val::OverlayVector(_), Ty::FixedVector(_, _)) => Ok(()), // TODO: element type
+            (Val::List(_), Ty::List(_)) => Ok(()),                             // TODO: element type
+            (Val::Enum(_), Ty::Enum(_)) => Ok(()),                             // TODO: element type
+            (Val::Struct(_), Ty::Struct(_)) => Ok(()),                         // TODO: element type
+            (Val::Ctor(_, _), _) => Ok(()),                                    // TODO
+            (Val::Ref(_), _) => Ok(()),                                        // TODO
             (Val::Poison, _) => Ok(()),
             (_, _) => Err(format!("value {} doesn't appear to match type {:?}", self.to_string(shared_state), ty)),
         }

@@ -275,7 +275,7 @@ fn shape<B: BV>(value: &Val<B>, solver: &dyn crate::primop_util::merge_terms::Me
         Val::MixedBits(_) => "MixedBits",
         Val::String(_) => "String",
         Val::Unit => "Unit",
-        Val::Vector(_) => "Vector",
+        Val::OverlayVector(_) | Val::Vector(_) => "Vector",
         Val::List(_) => "List",
         Val::Enum(_) => "Enum",
         Val::Struct(_) => "Struct",
@@ -345,6 +345,7 @@ fn shape<B: BV>(value: &Val<B>, solver: &dyn crate::primop_util::merge_terms::Me
             result["ctor_ids"] = json!(first.iter().map(|n| n.as_u32()).collect::<Vec<_>>());
             result["ctor_count"] = json!(ctors.len());
         }
+        Val::OverlayVector(vector) => result["length"] = json!(vector.base.len()),
         Val::Vector(values) | Val::List(values) => result["length"] = json!(values.len()),
         Val::Struct(fields) => {
             let mut first = Vec::new();

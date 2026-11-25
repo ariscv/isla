@@ -113,6 +113,7 @@ where
 {
     use Val::*;
     match val {
+        OverlayVector(_) => unreachable!("执行迹中的向量必须已经展开"),
         Guarded(guard, values) => {
             *guard = Sym { id: f(guard.id) };
             renumber_val(&mut values.0, f);
@@ -249,6 +250,7 @@ fn uses_in_exp(uses: &mut HashMap<Sym, u32>, exp: &Exp<Sym>) {
 fn uses_in_value<B>(uses: &mut HashMap<Sym, u32>, val: &Val<B>) {
     use Val::*;
     match val {
+        OverlayVector(_) => unreachable!("执行迹中的向量必须已经展开"),
         Guarded(guard, values) => {
             uses.insert(*guard, uses.get(guard).unwrap_or(&0) + 1);
             uses_in_value(uses, &values.0);

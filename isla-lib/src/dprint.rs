@@ -274,6 +274,7 @@ impl<B: BV> Val<B> {
             }
             Val::String(s) => format!("{}\"{}\"", indent_str, s),
             Val::Unit => format!("{}()", indent_str),
+            Val::OverlayVector(vector) => format!("{indent_str}{vector:?}"),
             Val::Vector(vec) => {
                 if vec.is_empty() {
                     format!("{}[]", indent_str)
@@ -463,7 +464,7 @@ impl<B: BV> Val<B> {
             Enum(_) => "Enum".to_string(),
             Unit => "Unit".to_string(),
             List(_) => "List".to_string(),
-            Vector(_) => "Vector".to_string(),
+            Vector(_) | OverlayVector(_) => "Vector".to_string(),
             Struct(_) => "Struct".to_string(),
             Ctor(_, _) => "Ctor".to_string(),
             SymbolicCtor(_, _) => "SymbolicCtor".to_string(),

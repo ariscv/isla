@@ -12,9 +12,7 @@ pub(super) fn lookup_bits<B: BV>(
 ) -> Result<Val<B>, ExecError> {
     let index = expect_bits_arg(index, "lookup_bits index", solver, info)?;
     let width = length_bits(&index, solver, info)?;
-    let Val::Vector(table) = table else {
-        return Err(ExecError::Type("lookup_bits requires a vector table".to_string(), info));
-    };
+    let table = expect_vector_arg(table, "lookup_bits table", solver, info)?;
     if width == 0 || width >= usize::BITS || table.len() != (1usize << width) {
         return Err(ExecError::Type(
             "lookup_bits requires exactly 2^K entries for a positive K-bit index".to_string(),

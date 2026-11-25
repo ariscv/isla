@@ -120,7 +120,7 @@ pub fn smt_ones<V>(i: i128) -> Exp<V> {
     }
 }
 
-fn smt_u64_width<V>(value: u64, width: u32) -> Exp<V> {
+pub(crate) fn smt_u64_width<V>(value: u64, width: u32) -> Exp<V> {
     if width <= 64 {
         bits64(value, width)
     } else {
@@ -1119,6 +1119,7 @@ pub(crate) fn length<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) 
             segments.iter().try_fold(0, |n, segment| Ok(n + i128::from(segment_length(segment, solver, info)?)))?,
         )),
         Val::Vector(v) => Ok(Val::I128(v.len() as i128)),
+        Val::OverlayVector(v) => Ok(Val::I128(v.base.len() as i128)),
         _ => Err(ExecError::Type(format!("length {:?}", &x), info)),
     }
 }
@@ -3392,6 +3393,8 @@ pub fn eq_anything<B: BV>(
         return sym_bits::compare(&lhs, &rhs, None, solver, info);
     }
     let (mut lhs, mut rhs) = (lhs, rhs);
+    materialize_overlays(&mut lhs, solver, info)?;
+    materialize_overlays(&mut rhs, solver, info)?;
     sym_bits::concretize(&mut lhs, solver, info)?;
     sym_bits::concretize(&mut rhs, solver, info)?;
     if let (Some(left), Some(right)) = (merge_bit_width(&lhs, solver, info)?, merge_bit_width(&rhs, solver, info)?) {
@@ -4459,9 +4462,15 @@ fn select_value<B: BV>(
     }
 }
 
-fn expect_vector_arg<B: BV>(value: Val<B>, name: &str, info: SourceLoc) -> Result<Vec<Val<B>>, ExecError> {
+fn expect_vector_arg<B: BV>(
+    value: Val<B>,
+    name: &str,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Vec<Val<B>>, ExecError> {
     match value {
         Val::Vector(values) => Ok(values),
+        Val::OverlayVector(v) => overlay_vector::materialize(&v, solver, info),
         value => Err(ExecError::Type(format!("{} {:?}", name, value), info)),
     }
 }
@@ -4486,7 +4495,7 @@ fn concrete_len<B: BV>(value: Val<B>, name: &'static str, info: SourceLoc) -> Re
     }
 }
 
-fn bitvec_value_count(width: u32) -> Option<usize> {
+pub(crate) fn bitvec_value_count(width: u32) -> Option<usize> {
     if width >= usize::BITS {
         None
     } else {
@@ -4560,7 +4569,7 @@ fn isla_vector_access_or_default_internal<B: BV>(
     }
 
     let valid_len = expect_concrete_len(args[0].clone(), "isla_vector_access_or_default", solver, info)?;
-    let values = expect_vector_arg(args[1].clone(), "isla_vector_access_or_default vector", info)?;
+    let values = expect_vector_arg(args[1].clone(), "isla_vector_access_or_default vector", solver, info)?;
     let index = expect_bits_arg(args[2].clone(), "isla_vector_access_or_default index", solver, info)?;
     let default = expect_bits_arg(args[3].clone(), "isla_vector_access_or_default default", solver, info)?;
 
@@ -4626,8 +4635,8 @@ fn isla_vector_select_internal<B: BV>(
     }
 
     let mask = expect_bits_arg(args[0].clone(), "isla_vector_select mask", solver, info)?;
-    let false_values = expect_vector_arg(args[1].clone(), "isla_vector_select false vector", info)?;
-    let true_values = expect_vector_arg(args[2].clone(), "isla_vector_select true vector", info)?;
+    let false_values = expect_vector_arg(args[1].clone(), "isla_vector_select false vector", solver, info)?;
+    let true_values = expect_vector_arg(args[2].clone(), "isla_vector_select true vector", solver, info)?;
     let len = length_bits(&mask, solver, info)? as usize;
 
     if false_values.len() != len || true_values.len() != len {
@@ -4748,8 +4757,8 @@ fn isla_masktypei_result_internal<B: BV>(
     let num_elem = concrete_i128_arg(&args[0]);
     let vm_val = expect_bits_arg(args[4].clone(), "isla_masktypei_result vm", solver, info)?;
     let imm_val = expect_bits_arg(args[5].clone(), "isla_masktypei_result imm", solver, info)?;
-    let vs2_val = expect_vector_arg(args[6].clone(), "isla_masktypei_result vs2", info)?;
-    let vd_val = expect_vector_arg(args[7].clone(), "isla_masktypei_result vd", info)?;
+    let vs2_val = expect_vector_arg(args[6].clone(), "isla_masktypei_result vs2", solver, info)?;
+    let vd_val = expect_vector_arg(args[7].clone(), "isla_masktypei_result vd", solver, info)?;
     let len = length_bits(&vm_val, solver, info)? as usize;
 
     if let Some(num_elem) = num_elem {
@@ -4812,9 +4821,9 @@ fn isla_masktypev_result_internal<B: BV>(
 
     let num_elem = concrete_i128_arg(&args[0]);
     let vm_val = expect_bits_arg(args[4].clone(), "isla_masktypev_result vm", solver, info)?;
-    let vs1_val = expect_vector_arg(args[5].clone(), "isla_masktypev_result vs1", info)?;
-    let vs2_val = expect_vector_arg(args[6].clone(), "isla_masktypev_result vs2", info)?;
-    let vd_val = expect_vector_arg(args[7].clone(), "isla_masktypev_result vd", info)?;
+    let vs1_val = expect_vector_arg(args[5].clone(), "isla_masktypev_result vs1", solver, info)?;
+    let vs2_val = expect_vector_arg(args[6].clone(), "isla_masktypev_result vs2", solver, info)?;
+    let vd_val = expect_vector_arg(args[7].clone(), "isla_masktypev_result vd", solver, info)?;
     let len = length_bits(&vm_val, solver, info)? as usize;
 
     if let Some(num_elem) = num_elem {
@@ -4941,7 +4950,7 @@ fn isla_pack_vreg_internal<B: BV>(
     let sew = u32::try_from(sew).map_err(|_| ExecError::Overflow)?;
     let vlen = expect_concrete_len(args[1].clone(), "isla_pack_vreg", solver, info)?;
     let vlen = u32::try_from(vlen).map_err(|_| ExecError::Overflow)?;
-    let values = expect_vector_arg(args[2].clone(), "isla_pack_vreg vector", info)?;
+    let values = expect_vector_arg(args[2].clone(), "isla_pack_vreg vector", solver, info)?;
 
     pack_vreg_values(sew, vlen, values, solver, info)
 }
@@ -5770,14 +5779,11 @@ fn isla_rev8<B: BV>(bits: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Re
 }
 
 fn isla_vector_rev8<B: BV>(input: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
-    match input {
-        Val::Vector(values) => values
-            .into_iter()
-            .map(|value| isla_rev8(value, solver, info))
-            .collect::<Result<Vec<_>, _>>()
-            .map(Val::Vector),
-        value => Err(ExecError::Type(format!("isla_vector_rev8 {:?}", value), info)),
-    }
+    expect_vector_arg(input, "isla_vector_rev8", solver, info)?
+        .into_iter()
+        .map(|value| isla_rev8(value, solver, info))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Val::Vector)
 }
 
 fn xperm_concrete<B: BV>(rs1: B, rs2: B, elem_width: u32) -> Result<B, ExecError> {

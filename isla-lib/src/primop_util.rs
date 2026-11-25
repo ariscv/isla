@@ -43,7 +43,9 @@ use crate::smt::smtlib::{self, bits64, Exp};
 use crate::smt::{Solver, Sym};
 use crate::source_loc::SourceLoc;
 
+pub(crate) use overlay_vector::materialize_overlays;
 pub(crate) mod merge_terms;
+pub(crate) mod overlay_vector;
 use merge_terms::MergeTerms;
 
 #[allow(clippy::needless_range_loop)]
@@ -285,9 +287,13 @@ pub(crate) fn build_ite_terms<B: BV>(
 // 只检查结构与已有 sort，不声明符号、不查询模型。先检查整组候选，
 // 避免更新到一半才发现共享标签的载荷不能用现有表示承载。
 pub(crate) fn vector_ite_compatible<B: BV>(values: &[&Val<B>], solver: &Solver<B>) -> bool {
-    fn scalar_sort<B: BV>(value: &Val<B>, solver: &Solver<B>) -> Option<smtlib::Ty> {
+    vector_ite_compatible_mode(values, solver, false)
+}
+
+fn vector_ite_compatible_mode<B: BV>(values: &[&Val<B>], solver: &dyn MergeTerms<B>, strict: bool) -> bool {
+    fn scalar_sort<B: BV>(value: &Val<B>, solver: &dyn MergeTerms<B>) -> Option<smtlib::Ty> {
         match value {
-            Val::Symbolic(sym) => solver.scalar_sort(*sym),
+            Val::Symbolic(sym) => solver.sort(*sym),
             Val::Bool(_) => Some(smtlib::Ty::Bool),
             Val::I64(_) => Some(smtlib::Ty::BitVec(64)),
             Val::I128(_) => Some(smtlib::Ty::BitVec(128)),
@@ -297,7 +303,7 @@ pub(crate) fn vector_ite_compatible<B: BV>(values: &[&Val<B>], solver: &Solver<B
                 let width = segments.iter().try_fold(0u32, |width, segment| {
                     let length = match segment {
                         BitsSegment::Concrete(bits) => bits.len(),
-                        BitsSegment::Symbolic(sym) => match solver.scalar_sort(*sym) {
+                        BitsSegment::Symbolic(sym) => match solver.sort(*sym) {
                             Some(smtlib::Ty::BitVec(width)) => width,
                             _ => return None,
                         },
@@ -331,7 +337,11 @@ pub(crate) fn vector_ite_compatible<B: BV>(values: &[&Val<B>], solver: &Solver<B
                 return false;
             };
             fields.keys().all(|key| {
-                vector_ite_compatible(&structs.iter().map(|fields| &fields[key]).collect::<Vec<_>>(), solver)
+                vector_ite_compatible_mode(
+                    &structs.iter().map(|fields| &fields[key]).collect::<Vec<_>>(),
+                    solver,
+                    strict,
+                )
             })
         }
         Val::Vector(elements) => {
@@ -346,7 +356,11 @@ pub(crate) fn vector_ite_compatible<B: BV>(values: &[&Val<B>], solver: &Solver<B
                 return false;
             };
             (0..elements.len()).all(|index| {
-                vector_ite_compatible(&vectors.iter().map(|elements| &elements[index]).collect::<Vec<_>>(), solver)
+                vector_ite_compatible_mode(
+                    &vectors.iter().map(|elements| &elements[index]).collect::<Vec<_>>(),
+                    solver,
+                    strict,
+                )
             })
         }
         Val::Ctor(..) | Val::SymbolicCtor(..) => {
@@ -354,7 +368,7 @@ pub(crate) fn vector_ite_compatible<B: BV>(values: &[&Val<B>], solver: &Solver<B
             for value in values {
                 match value {
                     Val::Ctor(tag, payload) => payloads.entry(*tag).or_default().push(payload),
-                    Val::SymbolicCtor(tag, cases) if solver.scalar_sort(*tag) == Some(Name::smt_ty()) => {
+                    Val::SymbolicCtor(tag, cases) if solver.sort(*tag) == Some(Name::smt_ty()) => {
                         for (tag, payload) in cases {
                             payloads.entry(*tag).or_default().push(payload);
                         }
@@ -363,9 +377,17 @@ pub(crate) fn vector_ite_compatible<B: BV>(values: &[&Val<B>], solver: &Solver<B
                 }
             }
             // 不同标签的载荷独立保存；只有共享标签才需要同形状 ITE。
-            payloads.values().all(|values| vector_ite_compatible(values, solver))
+            payloads.values().all(|values| vector_ite_compatible_mode(values, solver, strict))
         }
         _ => {
+            // 区域汇合保留不同机器整数及混合位串的既有处理方式。
+            if strict && values.iter().any(|v| matches!(v, Val::I64(_) | Val::I128(_) | Val::MixedBits(_))) {
+                let mut concrete = values.iter().copied().filter(|v| !matches!(v, Val::Symbolic(_)));
+                let first = concrete.next().unwrap();
+                if concrete.any(|v| v != first) {
+                    return false;
+                }
+            }
             let sort = scalar_sort(first, solver);
             sort.is_some() && values.iter().all(|value| scalar_sort(value, solver) == sort)
         }
@@ -380,6 +402,12 @@ pub(crate) fn build_vector_ite<B: BV>(
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
     if !vector_ite_compatible(&[lhs, rhs], solver) {
+        if lhs.contains_overlay_vector() || rhs.contains_overlay_vector() {
+            let (mut left, mut right) = (lhs.clone(), rhs.clone());
+            materialize_overlays(&mut left, solver, info)?;
+            materialize_overlays(&mut right, solver, info)?;
+            return build_vector_ite(b, &left, &right, solver, info);
+        }
         return Err(ExecError::IncompatibleMerge);
     }
     // 标签仍走既有 Kind / Unwrap 检查；不在此处假定任何标签已匹配。
@@ -418,6 +446,9 @@ fn build_ite_with_inner<B: BV>(
     let is_list = matches!(lhs, Val::List(_));
     match (lhs, rhs) {
         (Val::Unit, Val::Unit) => Ok(Val::Unit),
+        (Val::OverlayVector(_), Val::Vector(_) | Val::OverlayVector(_)) | (Val::Vector(_), Val::OverlayVector(_)) => {
+            overlay_vector::merge(b, lhs, rhs, solver, info, merge_payload, false)
+        }
         (Val::Vector(lhs), Val::Vector(rhs)) | (Val::List(lhs), Val::List(rhs)) if lhs.len() == rhs.len() => lhs
             .iter()
             .zip(rhs)
@@ -1034,6 +1065,12 @@ fn merge_val_inner_mode<B: BV, const CONCRETE: bool>(
         }
 
         // 向量长度保持具体，元素递归沿用路径合流的严格类型与整数限制。
+        (Val::OverlayVector(_), Val::Vector(_) | Val::OverlayVector(_)) | (Val::Vector(_), Val::OverlayVector(_)) => {
+            if val_a == val_b {
+                return Ok(val_a.clone());
+            }
+            overlay_vector::merge(cond, val_a, val_b, solver, info, merge_val_mode::<B, CONCRETE>, true)
+        }
         (Val::Vector(_), Val::Vector(_)) => {
             build_ite_with(cond, val_a, val_b, solver, info, merge_val_mode::<B, CONCRETE>)
         }
