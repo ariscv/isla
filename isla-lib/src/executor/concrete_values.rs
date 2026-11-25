@@ -41,6 +41,19 @@ pub(super) fn resolve_non_bit_choices<B: BV>(
     Ok(())
 }
 
+fn contains_choice<B: BV>(value: &Val<B>) -> bool {
+    match value {
+        Val::Guarded(..) => true,
+        Val::OverlayVector(vector) => {
+            vector.base.iter().any(contains_choice) || vector.writes.iter().any(|write| contains_choice(&write.value))
+        }
+        Val::Vector(values) | Val::List(values) => values.iter().any(contains_choice),
+        Val::Struct(fields) | Val::SymbolicCtor(_, fields) => fields.values().any(contains_choice),
+        Val::Ctor(_, value) => contains_choice(value),
+        _ => false,
+    }
+}
+
 fn resolve_value<B: BV>(
     value: &mut Val<B>,
     choices: &HashMap<Sym, bool>,
@@ -53,6 +66,11 @@ fn resolve_value<B: BV>(
         return Ok(());
     }
     match value {
+        Val::OverlayVector(_) if contains_choice(value) => {
+            // 写日志中已覆盖的具体候选不能触发额外拆分。
+            crate::primop_util::materialize_overlays(value, solver, info)?;
+            resolve_value(value, choices, solver, info, preserve_widths)
+        }
         Val::Guarded(guard, values) => {
             let selected = choices
                 .get(guard)
@@ -242,6 +260,16 @@ pub(super) fn retry<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
 /// 复制仍可携带未知候选；已在本路径选择的守卫则立即还原具体叶子。
 pub(super) fn select_known<B: BV>(value: &mut Val<B>, choices: &HashMap<Sym, bool>) {
     match value {
+        Val::OverlayVector(vector) => {
+            if vector.base.iter().any(contains_choice) {
+                for value in std::sync::Arc::make_mut(&mut vector.base) {
+                    select_known(value, choices);
+                }
+            }
+            for write in &mut vector.writes {
+                select_known(&mut write.value, choices);
+            }
+        }
         Val::Guarded(guard, values) => {
             if let Some(selected) = choices.get(guard) {
                 *value = if *selected { values.0.clone() } else { values.1.clone() };

@@ -293,10 +293,13 @@ fn check_union_vector_delivery(fragment_limit: Option<usize>) {
     )
     .unwrap();
     let mut symbols = HashSet::default();
-    updated.collect_symbolic_variables(&mut symbols);
+    let observed = primop::vector_access(updated, Val::I128(0), &mut solver, info()).unwrap();
+    observed.collect_symbolic_variables(&mut symbols);
+    symbols.remove(&index);
     assert!(!symbols.is_empty());
     solver.rollback_transaction(tx);
     assert!(symbols.iter().all(|sym| solver.scalar_sort(*sym).is_none()));
+    assert_eq!(solver.scalar_sort(index), Some(smtlib::Ty::BitVec(128)));
     assert_eq!(format!("{:?}", solver.trace().to_vec()), before);
     let mut limits = ExecutionLimits::default().with_path_merging(true);
     limits.max_region_fragments = fragment_limit;
@@ -342,15 +345,16 @@ fn check_union_vector_delivery(fragment_limit: Option<usize>) {
                 .check_sat_with(&S::Neq(Box::new(S::Var(condition)), Box::new(S::Bool(flag))), info())
                 .is_unsat()
                 .unwrap());
-            let UVal::Init(Val::Vector(values)) = &group.vars()[&vector] else { panic!("片段必须保留向量") };
+            let UVal::Init(values) = &group.vars()[&vector] else { panic!("片段必须保留向量") };
             for selected in 0..2 {
                 let tx = group_solver.start_transaction();
                 group_solver.assert_eq(S::Var(index), smt_i128(selected));
                 assert!(group_solver.check_sat(info()).is_sat().unwrap());
-                for (position, actual) in values.iter().enumerate() {
-                    let expected =
-                        if flag && position as i128 == selected { item(Val::Bits(B64::new(7, 8))) } else { empty() };
-                    for difference in differences(actual, &expected) {
+                for position in 0..2 {
+                    let actual =
+                        primop::vector_access(values.clone(), Val::I128(position), &mut group_solver, info()).unwrap();
+                    let expected = if flag && position == selected { item(Val::Bits(B64::new(7, 8))) } else { empty() };
+                    for difference in differences(&actual, &expected) {
                         assert!(group_solver.check_sat_with(&difference, info()).is_unsat().unwrap());
                     }
                 }
@@ -482,4 +486,129 @@ fn union_vector_nested_union_and_enum_payload_keep_sorts_and_kind() {
         assert_eq!(Model::new(&solver).get_val(&kind).unwrap(), Val::Bool(!flag), "Kind 为标签不匹配");
         solver.rollback_transaction(tx);
     }
+}
+
+/// 直接回放原始 SMT 事件。第一个查询检查前提有模型，第二个查询寻找不同结果。
+fn check_vector_oracle(solver: &mut Solver<B64>, difference: S<Sym>) {
+    use crate::simplify::{write_events_with_opts, WriteOpts};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let shared = empty_shared_state();
+    let mut commands = Vec::new();
+    let events = solver.trace().to_vec().into_iter().rev().cloned().collect::<Vec<_>>();
+    write_events_with_opts(&mut commands, &events, &shared, &WriteOpts::smtlib()).unwrap();
+    writeln!(commands, "(check-sat)").unwrap();
+    let counterexample = Event::Smt(smtlib::Def::Assert(difference), Default::default(), info());
+    write_events_with_opts(&mut commands, &[counterexample], &shared, &WriteOpts::smtlib()).unwrap();
+    writeln!(commands, "(check-sat)").unwrap();
+    let mut z3 =
+        Command::new("z3").args(["-in", "-smt2"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    z3.stdin.take().unwrap().write_all(&commands).unwrap();
+    let result = z3.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8(result.stdout).unwrap().lines().collect::<Vec<_>>(), ["sat", "unsat"]);
+    assert!(result.status.success());
+}
+
+/// 对照旧逐槽构造：均匀读 63 个定义，两次符号写入再做分支汇合。
+#[test]
+fn overlay_vector_cost_and_guarded_read() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let mut frame = make_frame(vec![Instr::End]);
+    let i = solver.declare_const(smtlib::Ty::BitVec(64), info());
+    let j = solver.declare_const(smtlib::Ty::BitVec(64), info());
+    let arm = solver.declare_const(smtlib::Ty::Bool, info());
+    for n in [i, j] {
+        solver.assert(S::Bvult(Box::new(S::Var(n)), Box::new(smt_i64(64))));
+    }
+    let defs = |s: &Solver<B64>| {
+        s.trace().to_vec().iter().filter(|e| matches!(e, Event::Smt(smtlib::Def::DefineConst(..), ..))).count()
+    };
+    let start = defs(&solver);
+    let base = Val::Vector(vec![Val::I64(0); 64]);
+    let read = primop::vector_access(base.clone(), Val::Symbolic(j), &mut solver, info()).unwrap();
+    assert_eq!(read, Val::I64(0));
+    let after_read = defs(&solver);
+    let common =
+        primop::vector_update(vec![base, Val::Symbolic(i), Val::I64(1)], &mut solver, &mut frame, info()).unwrap();
+    let left = primop::vector_update(vec![common.clone(), Val::I128(0), Val::I64(2)], &mut solver, &mut frame, info())
+        .unwrap();
+    let right =
+        primop::vector_update(vec![common, Val::Symbolic(j), Val::I64(3)], &mut solver, &mut frame, info()).unwrap();
+    let after_writes = defs(&solver);
+    let joined = crate::primop_util::merge_val(arm, &left, &right, &mut solver, info()).unwrap();
+    let after_join = defs(&solver);
+    let result = primop::vector_access(joined, Val::Symbolic(j), &mut solver, info()).unwrap();
+    let counts = [after_read - start, after_writes - after_read, after_join - after_writes, defs(&solver) - after_join];
+    eprintln!("均匀读／连续写／分支汇合／汇合后读的定义数 {counts:?}");
+    // 枚举单槽语义：左臂对槽 0 的写覆盖共同写入，右臂在 j 的写总是命中。
+    let eq = |a, b| Box::new(S::Eq(Box::new(a), Box::new(b)));
+    let shared = S::Ite(eq(S::Var(j), S::Var(i)), Box::new(smt_i64(1)), Box::new(smt_i64(0)));
+    let lhs = S::Ite(eq(S::Var(j), smt_i64(0)), Box::new(smt_i64(2)), Box::new(shared));
+    let oracle = S::Ite(Box::new(S::Var(arm)), Box::new(lhs), Box::new(smt_i64(3)));
+    let diff = S::Neq(Box::new(smt_value(&result, info()).unwrap()), Box::new(oracle));
+    check_vector_oracle(&mut solver, diff);
+    assert_eq!(counts[0], 0);
+    assert_eq!(counts[1], 0);
+    assert!(counts[2] + counts[3] < 16);
+    // 两臂都用具体下标覆盖槽 0；该槽的两个不同机器整数必须沿用严格合并规则。
+    let rhs = primop::vector_update(vec![right, Val::I128(0), Val::I64(4)], &mut solver, &mut frame, info()).unwrap();
+    assert!(matches!(
+        crate::primop_util::merge_val(arm, &left, &rhs, &mut solver, info()),
+        Err(ExecError::IncompatibleMerge)
+    ));
+}
+
+#[test]
+fn overlay_vector_long_history_preserves_nonuniform_base_and_last_write() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let mut frame = make_frame(vec![Instr::End]);
+    let j = solver.declare_const(smtlib::Ty::BitVec(2), info());
+    let mut values = Val::Vector((0..4).map(Val::I64).collect());
+    let mut expected = S::ZeroExtend(62, Box::new(S::Var(j)));
+    // 定义不同的下标符号；每次写都可独立命中读槽，覆盖日志折叠前后的顺序。
+    for data in 4..44 {
+        let slot = solver.declare_const(smtlib::Ty::BitVec(2), info());
+        let index = solver.define_const(S::ZeroExtend(62, Box::new(S::Var(slot))), info());
+        values =
+            primop::vector_update(vec![values, Val::Symbolic(index), Val::I64(data)], &mut solver, &mut frame, info())
+                .unwrap();
+        expected = S::Ite(
+            Box::new(S::Eq(Box::new(S::Var(slot)), Box::new(S::Var(j)))),
+            Box::new(smt_i64(data)),
+            Box::new(expected),
+        );
+    }
+    let result = primop::vector_access(values, Val::Symbolic(j), &mut solver, info()).unwrap();
+    let difference = S::Neq(Box::new(smt_value(&result, info()).unwrap()), Box::new(expected));
+    check_vector_oracle(&mut solver, difference);
+}
+
+#[test]
+fn overlay_vector_symbolic_index_selects_nested_vectors() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let mut frame = make_frame(vec![Instr::End]);
+    let outer = solver.declare_const(smtlib::Ty::BitVec(1), info());
+    let inner = solver.declare_const(smtlib::Ty::BitVec(1), info());
+    let index = solver.define_const(S::ZeroExtend(63, Box::new(S::Var(inner))), info());
+    let base = Val::Vector(vec![Val::I64(0); 2]);
+    let updated =
+        primop::vector_update(vec![base.clone(), Val::Symbolic(index), Val::I64(1)], &mut solver, &mut frame, info())
+            .unwrap();
+    let row =
+        primop::vector_access(Val::Vector(vec![updated, base]), Val::Symbolic(outer), &mut solver, info()).unwrap();
+    let result = primop::vector_access(row, Val::I128(0), &mut solver, info()).unwrap();
+    let zero = |n| S::Eq(Box::new(S::Var(n)), Box::new(smtlib::bits64(0, 1)));
+    let expected = S::Ite(
+        Box::new(S::And(Box::new(zero(outer)), Box::new(zero(inner)))),
+        Box::new(smt_i64(1)),
+        Box::new(smt_i64(0)),
+    );
+    check_vector_oracle(&mut solver, S::Neq(Box::new(smt_value(&result, info()).unwrap()), Box::new(expected)));
 }

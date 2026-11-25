@@ -120,7 +120,7 @@ pub fn smt_ones<V>(i: i128) -> Exp<V> {
     }
 }
 
-fn smt_u64_width<V>(value: u64, width: u32) -> Exp<V> {
+pub(crate) fn smt_u64_width<V>(value: u64, width: u32) -> Exp<V> {
     if width <= 64 {
         bits64(value, width)
     } else {
@@ -1119,6 +1119,7 @@ pub(crate) fn length<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) 
             segments.iter().try_fold(0, |n, segment| Ok(n + i128::from(segment_length(segment, solver, info)?)))?,
         )),
         Val::Vector(v) => Ok(Val::I128(v.len() as i128)),
+        Val::OverlayVector(v) => Ok(Val::I128(v.base.len() as i128)),
         _ => Err(ExecError::Type(format!("length {:?}", &x), info)),
     }
 }
@@ -2685,58 +2686,7 @@ pub(crate) fn vector_access<B: BV>(
             Some(bit) => Ok(Val::Bits(bit)),
             None => Err(ExecError::Type(format!("vector_access {:?} {:?}", &bits, &n), info)),
         },
-        (Val::Vector(vec), Val::I128(n)) => {
-            let index = usize::try_from(n).map_err(|_| ExecError::OutOfBounds("vector_access"))?;
-            vec.get(index).cloned().ok_or(ExecError::OutOfBounds("vector_access"))
-        }
-        (Val::Vector(vec), Val::Symbolic(n)) => {
-            if vec.is_empty() {
-                return Err(ExecError::OutOfBounds("vector_access"));
-            }
-            let width = solver.length(n).expect("向量索引必须具有位宽");
-            let len = u64::try_from(vec.len()).unwrap();
-            let in_bounds = if width < 64 && len >= (1u64 << width) {
-                Exp::Bool(true)
-            } else {
-                Exp::Bvult(Box::new(Exp::Var(n)), Box::new(smt_u64_width(len, width)))
-            };
-            if !solver.range_check_handled(&in_bounds, info)
-                && solver.check_sat_with_for_range(&Exp::Not(Box::new(in_bounds.clone())), info).is_sat()?
-            {
-                if !solver.check_sat_with_for_range(&in_bounds, info).is_sat()? {
-                    return Err(ExecError::OutOfBounds("vector_access"));
-                }
-                return Err(ExecError::SymbolicLength("vector_access", info));
-            }
-            let candidates = bitvec_value_count(width).map_or(vec.len(), |count| vec.len().min(count));
-            if vector_ite_compatible(&vec[..candidates].iter().collect::<Vec<_>>(), solver) {
-                let mut it = vec[..candidates].iter().enumerate().rev();
-                let mut result = it.next().unwrap().1.clone();
-                for (i, item) in it {
-                    let cond = solver.define_const(
-                        Exp::Eq(Box::new(Exp::Var(n)), Box::new(smt_u64_width(i.try_into().unwrap(), width))),
-                        info,
-                    );
-                    result = build_vector_ite(cond, item, &result, solver, info)?;
-                }
-                return Ok(result);
-            }
-            // 具体结构不能用 ITE 表达时，只拆分索引；唯一索引直接返回原元素。
-            // 索引是无符号值，先零扩展，避免整数具体化把窄索引最高位解释成符号位。
-            let index = if width < 128 {
-                solver.define_const(Exp::ZeroExtend(128 - width, Box::new(Exp::Var(n))), info)
-            } else {
-                n
-            };
-            match proven_symbolic_i128(index, solver, info)? {
-                Some(index) => {
-                    let index = usize::try_from(index).map_err(|_| ExecError::OutOfBounds("vector_access"))?;
-                    vec.get(index).cloned().ok_or(ExecError::OutOfBounds("vector_access"))
-                }
-                None => Err(ExecError::SymbolicLength("vector_access", info)),
-            }
-        }
-
+        (v @ (Val::Vector(_) | Val::OverlayVector(_)), n) => overlay_vector::read(v, n, solver, info),
         (vec, n) => Err(ExecError::Type(format!("vector_access {:?} {:?}", &vec, &n), info)),
     }
 }
@@ -3080,65 +3030,17 @@ pub fn vector_update<B: BV>(
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
     // We could support some MixedBits cases directly, if necessary
-    let arg0 = args[0].clone();
-    let arg0 = replace_mixed_bits(arg0, solver, info)?;
+    if matches!(args[0], Val::Vector(_) | Val::OverlayVector(_)) {
+        if !matches!(args[1], Val::I64(_) | Val::I128(_) | Val::Symbolic(_)) {
+            return Err(ExecError::Type(format!("vector_update (index) {:?}; args {:?}", &args[1], &args), info));
+        }
+        let mut args = args.into_iter();
+        let v = args.next().unwrap();
+        let index = args.next().unwrap();
+        return overlay_vector::update(v, &index, args.next().unwrap(), solver, info);
+    }
+    let arg0 = replace_mixed_bits(args[0].clone(), solver, info)?;
     match arg0 {
-        Val::Vector(mut vec) => match args[1] {
-            Val::I128(n) => {
-                let index = usize::try_from(n).map_err(|_| ExecError::OutOfBounds("vector_update"))?;
-                *vec.get_mut(index).ok_or(ExecError::OutOfBounds("vector_update"))? = args[2].clone();
-                Ok(Val::Vector(vec))
-            }
-            Val::I64(n) => {
-                let index = usize::try_from(n).map_err(|_| ExecError::OutOfBounds("vector_update"))?;
-                *vec.get_mut(index).ok_or(ExecError::OutOfBounds("vector_update"))? = args[2].clone();
-                Ok(Val::Vector(vec))
-            }
-            Val::Symbolic(n) => {
-                let width = solver.length(n).expect("向量索引必须是位向量");
-                assert!(matches!(width, 64 | 128), "向量索引必须是 64 位或 128 位整数");
-                if vec.is_empty() {
-                    return Err(ExecError::OutOfBounds("vector_update"));
-                }
-                let in_bounds = Exp::Bvult(
-                    Box::new(Exp::Var(n)),
-                    Box::new(smt_u64_width(u64::try_from(vec.len()).unwrap(), width)),
-                );
-                if !solver.range_check_handled(&in_bounds, info)
-                    && solver.check_sat_with_for_range(&Exp::Not(Box::new(in_bounds.clone())), info).is_sat()?
-                {
-                    if !solver.check_sat_with_for_range(&in_bounds, info).is_sat()? {
-                        return Err(ExecError::OutOfBounds("vector_update"));
-                    }
-                    return Err(ExecError::SymbolicLength("vector_update", info));
-                }
-                if vec.iter().all(|item| vector_ite_compatible(&[&args[2], item], solver)) {
-                    for (i, item) in vec.iter_mut().enumerate() {
-                        let is_i = solver.define_const(
-                            Exp::Eq(
-                                Box::new(Exp::Var(n)),
-                                Box::new(if width == 64 {
-                                    smt_i64(i.try_into().unwrap())
-                                } else {
-                                    smt_i128(i as i128)
-                                }),
-                            ),
-                            info,
-                        );
-                        *item = build_vector_ite(is_i, &args[2], item, solver, info)?;
-                    }
-                    return Ok(Val::Vector(vec));
-                }
-                match proven_symbolic_i128(n, solver, info)? {
-                    Some(index) => {
-                        vec[usize::try_from(index).unwrap()] = args[2].clone();
-                        Ok(Val::Vector(vec))
-                    }
-                    None => Err(ExecError::SymbolicLength("vector_update", info)),
-                }
-            }
-            _ => Err(ExecError::Type(format!("vector_update (index) {:?}; args {:?}", &args[1], &args), info)),
-        },
         Val::Bits(_) => {
             // If the argument is a bitvector then `vector_update` is a special case of `set_slice`
             // where the update is a bitvector of length 1
@@ -3392,6 +3294,8 @@ pub fn eq_anything<B: BV>(
         return sym_bits::compare(&lhs, &rhs, None, solver, info);
     }
     let (mut lhs, mut rhs) = (lhs, rhs);
+    materialize_overlays(&mut lhs, solver, info)?;
+    materialize_overlays(&mut rhs, solver, info)?;
     sym_bits::concretize(&mut lhs, solver, info)?;
     sym_bits::concretize(&mut rhs, solver, info)?;
     if let (Some(left), Some(right)) = (merge_bit_width(&lhs, solver, info)?, merge_bit_width(&rhs, solver, info)?) {
@@ -4459,9 +4363,15 @@ fn select_value<B: BV>(
     }
 }
 
-fn expect_vector_arg<B: BV>(value: Val<B>, name: &str, info: SourceLoc) -> Result<Vec<Val<B>>, ExecError> {
+fn expect_vector_arg<B: BV>(
+    value: Val<B>,
+    name: &str,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Vec<Val<B>>, ExecError> {
     match value {
         Val::Vector(values) => Ok(values),
+        Val::OverlayVector(v) => overlay_vector::materialize(&v, solver, info),
         value => Err(ExecError::Type(format!("{} {:?}", name, value), info)),
     }
 }
@@ -4486,7 +4396,7 @@ fn concrete_len<B: BV>(value: Val<B>, name: &'static str, info: SourceLoc) -> Re
     }
 }
 
-fn bitvec_value_count(width: u32) -> Option<usize> {
+pub(crate) fn bitvec_value_count(width: u32) -> Option<usize> {
     if width >= usize::BITS {
         None
     } else {
@@ -4560,7 +4470,7 @@ fn isla_vector_access_or_default_internal<B: BV>(
     }
 
     let valid_len = expect_concrete_len(args[0].clone(), "isla_vector_access_or_default", solver, info)?;
-    let values = expect_vector_arg(args[1].clone(), "isla_vector_access_or_default vector", info)?;
+    let values = expect_vector_arg(args[1].clone(), "isla_vector_access_or_default vector", solver, info)?;
     let index = expect_bits_arg(args[2].clone(), "isla_vector_access_or_default index", solver, info)?;
     let default = expect_bits_arg(args[3].clone(), "isla_vector_access_or_default default", solver, info)?;
 
@@ -4626,8 +4536,8 @@ fn isla_vector_select_internal<B: BV>(
     }
 
     let mask = expect_bits_arg(args[0].clone(), "isla_vector_select mask", solver, info)?;
-    let false_values = expect_vector_arg(args[1].clone(), "isla_vector_select false vector", info)?;
-    let true_values = expect_vector_arg(args[2].clone(), "isla_vector_select true vector", info)?;
+    let false_values = expect_vector_arg(args[1].clone(), "isla_vector_select false vector", solver, info)?;
+    let true_values = expect_vector_arg(args[2].clone(), "isla_vector_select true vector", solver, info)?;
     let len = length_bits(&mask, solver, info)? as usize;
 
     if false_values.len() != len || true_values.len() != len {
@@ -4748,8 +4658,8 @@ fn isla_masktypei_result_internal<B: BV>(
     let num_elem = concrete_i128_arg(&args[0]);
     let vm_val = expect_bits_arg(args[4].clone(), "isla_masktypei_result vm", solver, info)?;
     let imm_val = expect_bits_arg(args[5].clone(), "isla_masktypei_result imm", solver, info)?;
-    let vs2_val = expect_vector_arg(args[6].clone(), "isla_masktypei_result vs2", info)?;
-    let vd_val = expect_vector_arg(args[7].clone(), "isla_masktypei_result vd", info)?;
+    let vs2_val = expect_vector_arg(args[6].clone(), "isla_masktypei_result vs2", solver, info)?;
+    let vd_val = expect_vector_arg(args[7].clone(), "isla_masktypei_result vd", solver, info)?;
     let len = length_bits(&vm_val, solver, info)? as usize;
 
     if let Some(num_elem) = num_elem {
@@ -4812,9 +4722,9 @@ fn isla_masktypev_result_internal<B: BV>(
 
     let num_elem = concrete_i128_arg(&args[0]);
     let vm_val = expect_bits_arg(args[4].clone(), "isla_masktypev_result vm", solver, info)?;
-    let vs1_val = expect_vector_arg(args[5].clone(), "isla_masktypev_result vs1", info)?;
-    let vs2_val = expect_vector_arg(args[6].clone(), "isla_masktypev_result vs2", info)?;
-    let vd_val = expect_vector_arg(args[7].clone(), "isla_masktypev_result vd", info)?;
+    let vs1_val = expect_vector_arg(args[5].clone(), "isla_masktypev_result vs1", solver, info)?;
+    let vs2_val = expect_vector_arg(args[6].clone(), "isla_masktypev_result vs2", solver, info)?;
+    let vd_val = expect_vector_arg(args[7].clone(), "isla_masktypev_result vd", solver, info)?;
     let len = length_bits(&vm_val, solver, info)? as usize;
 
     if let Some(num_elem) = num_elem {
@@ -4941,7 +4851,7 @@ fn isla_pack_vreg_internal<B: BV>(
     let sew = u32::try_from(sew).map_err(|_| ExecError::Overflow)?;
     let vlen = expect_concrete_len(args[1].clone(), "isla_pack_vreg", solver, info)?;
     let vlen = u32::try_from(vlen).map_err(|_| ExecError::Overflow)?;
-    let values = expect_vector_arg(args[2].clone(), "isla_pack_vreg vector", info)?;
+    let values = expect_vector_arg(args[2].clone(), "isla_pack_vreg vector", solver, info)?;
 
     pack_vreg_values(sew, vlen, values, solver, info)
 }
@@ -5770,14 +5680,11 @@ fn isla_rev8<B: BV>(bits: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Re
 }
 
 fn isla_vector_rev8<B: BV>(input: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
-    match input {
-        Val::Vector(values) => values
-            .into_iter()
-            .map(|value| isla_rev8(value, solver, info))
-            .collect::<Result<Vec<_>, _>>()
-            .map(Val::Vector),
-        value => Err(ExecError::Type(format!("isla_vector_rev8 {:?}", value), info)),
-    }
+    expect_vector_arg(input, "isla_vector_rev8", solver, info)?
+        .into_iter()
+        .map(|value| isla_rev8(value, solver, info))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Val::Vector)
 }
 
 fn xperm_concrete<B: BV>(rs1: B, rs2: B, elem_width: u32) -> Result<B, ExecError> {

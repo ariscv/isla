@@ -12,9 +12,8 @@ pub(super) fn stable_pack<B: BV>(
     }
     let mut args = args.into_iter();
     let mask = expect_bits_arg(args.next().unwrap(), "stable_pack mask", solver, info)?;
-    let (Val::Vector(source), Val::Vector(old)) = (args.next().unwrap(), args.next().unwrap()) else {
-        return Err(ExecError::Type("stable_pack requires vectors".to_string(), info));
-    };
+    let source = expect_vector_arg(args.next().unwrap(), "stable_pack source", solver, info)?;
+    let old = expect_vector_arg(args.next().unwrap(), "stable_pack old", solver, info)?;
     let n = length_bits(&mask, solver, info)?;
     if source.len() != n as usize || old.len() != n as usize {
         return Err(ExecError::Type("stable_pack requires matching mask and vector lengths".to_string(), info));

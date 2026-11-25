@@ -874,3 +874,63 @@ fn region_sym_bits_concretizes_at_boundaries() {
     sizes.sort_unstable();
     assert_eq!(sizes, [8, 16]);
 }
+
+#[test]
+fn overlay_vector_materializes_in_events_cache_and_return() {
+    let mut shared = empty_shared_state();
+    let ty = Ty::FixedVector(4, Box::new(Ty::I64));
+    let reg = shared.symtab.intern("zslots");
+    shared.registers.insert(reg, ty.clone());
+    let observe = shared.symtab.intern("zobserve_slots");
+    shared.externs.insert(observe, (Box::leak(Box::new([ty])), &Ty::Unit, "observe_slots"));
+    let [source, index, result] = [1810, 1811, 1812].map(test_name);
+    let (paths, _, _) = paths_with_solver_state(
+        vec![
+            Instr::PrimopVariadic(
+                Loc::Id(source),
+                primop::vector_update,
+                vec![Exp::Id(source), Exp::Id(index), Exp::I64(7)],
+                info(),
+            ),
+            Instr::Call(Loc::Id(result), false, ABSTRACT_PRIMOP, vec![Exp::Id(source), Exp::Ref(observe)], info()),
+            Instr::Copy(Loc::Id(reg), Exp::Id(source), info()),
+            Instr::Copy(Loc::Id(source), Exp::Id(reg), info()),
+            Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), info()),
+            Instr::End,
+        ],
+        &shared,
+        0,
+        ExecutionLimits::default().with_path_merging(false),
+        crate::memory::Memory::new(),
+        |frame, solver| {
+            let narrow = solver.declare_const(smtlib::Ty::BitVec(2), info());
+            let wide = solver.define_const(smtlib::Exp::ZeroExtend(62, Box::new(smtlib::Exp::Var(narrow))), info());
+            frame.vars_mut().insert(source, UVal::Init(Val::Vector(vec![Val::I64(0); 4])));
+            frame.vars_mut().insert(index, UVal::Init(Val::Symbolic(wide)));
+            frame.vars_mut().insert(result, UVal::Init(Val::Unit));
+        },
+        false,
+    );
+    assert_eq!(paths.len(), 1);
+    let path = &paths[0];
+    assert!(matches!(&path.value, Val::Vector(v) if v.len() == 4));
+    let mut exits = [false; 3];
+    for event in &path.events {
+        let (slot, value) = match event {
+            Event::Abstract { name, args, .. } if *name == observe => (0, &args[0]),
+            Event::WriteReg(name, _, value) if *name == reg => (1, value),
+            Event::ReadReg(name, _, value) if *name == reg => (2, value),
+            _ => continue,
+        };
+        assert!(matches!(value, Val::Vector(v) if v.len() == 4));
+        if slot > 0 {
+            assert_eq!(value, &path.value, "同次寄存器写入和随后的读取必须共享展开结果");
+        }
+        let cached = path_cache::event::Event::from(event.clone());
+        let bytes = bincode::serialize(&cached).unwrap();
+        let restored: path_cache::event::Event<B64> = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(format!("{:?}", Event::from(restored)), format!("{event:?}"));
+        exits[slot] = true;
+    }
+    assert_eq!(exits, [true; 3]);
+}

@@ -2514,6 +2514,32 @@ impl<'ctx, B: BV> Model<'ctx, B> {
             Poison => Ok(Poison),
 
             // 递归处理复合类型
+            OverlayVector(vector) => {
+                let mut slots: Vec<_> = vector.base.iter().collect();
+                for write in &vector.writes {
+                    if let Some(guard) = write.guard {
+                        match self.get_val(&Symbolic(guard))? {
+                            Bool(false) => continue,
+                            Bool(true) => (),
+                            _ => unreachable!("写日志的守卫必须是布尔值"),
+                        }
+                    }
+                    let slot = match write.index {
+                        crate::ir::VectorIndex::Concrete(i) => i,
+                        crate::ir::VectorIndex::Symbolic(index) => {
+                            let bits = match self.get_var(index)? {
+                                ModelVal::Exp(Exp::Bits(bits)) => bits,
+                                ModelVal::Exp(Exp::Bits64(bits)) => bits.to_vec(),
+                                _ => unreachable!("向量下标必须是位向量"),
+                            };
+                            usize::try_from(crate::primop::i128_from_model_bits(&bits).expect("下标超出整数范围"))
+                                .expect("下标必须能表示为 usize")
+                        }
+                    };
+                    slots[slot] = &write.value;
+                }
+                Ok(Vector(slots.into_iter().map(|v| self.get_val(v)).collect::<Result<_, _>>()?))
+            }
             Vector(vals) => {
                 let mut new_vals = Vec::with_capacity(vals.len());
                 for val in vals {
@@ -3700,7 +3726,44 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 保存点内的全部事件共用缓冲出口；只有最外层提交才发布到迹。
-    pub fn add_event(&mut self, event: Event<B>) {
+    pub fn add_event(&mut self, mut event: Event<B>) {
+        // 所有携带执行值的事件在入迹前展开向量，定义与事件落在同一事务。
+        let mut materialize = |value: &mut Val<B>| {
+            crate::primop_util::materialize_overlays(value, self, SourceLoc::unknown())
+                .expect("已验证的向量写日志必须能在事件出口展开");
+        };
+        match &mut event {
+            Event::ReadReg(_, _, value)
+            | Event::WriteReg(_, _, value)
+            | Event::AssumeReg(_, _, value)
+            | Event::Instr(value)
+            | Event::Branch { address: value }
+            | Event::AddressAnnounce { address: value } => materialize(value),
+            Event::Abstract { args, return_value, .. }
+            | Event::AssumeFun { args, return_value, .. }
+            | Event::UseFunAssumption { args, return_value, .. } => {
+                for value in args {
+                    materialize(value);
+                }
+                materialize(return_value);
+            }
+            Event::ReadMem { value, read_kind, address, tag_value, .. }
+            | Event::WriteMem { data: value, write_kind: read_kind, address, tag_value, .. } => {
+                materialize(read_kind);
+                materialize(address);
+                materialize(value);
+                if let Some(tag) = tag_value {
+                    materialize(tag);
+                }
+            }
+            Event::Smt(..)
+            | Event::Fork(..)
+            | Event::Merge(..)
+            | Event::Cycle
+            | Event::Function { .. }
+            | Event::MarkReg { .. }
+            | Event::Assume(_) => (),
+        }
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::EventBuffer,
         );

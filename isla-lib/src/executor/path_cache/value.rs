@@ -77,6 +77,7 @@ impl<B> From<crate::ir::Val<B>> for Val<B> {
             crate::ir::Val::MixedBits(field0) => Val::MixedBits(field0.into_iter().map(|item| (item).into()).collect()),
             crate::ir::Val::String(field0) => Val::String(field0),
             crate::ir::Val::Unit => Val::Unit,
+            crate::ir::Val::OverlayVector(_) => panic!("路径缓存只能接收已展开的向量"),
             crate::ir::Val::Vector(field0) => Val::Vector(field0.into_iter().map(|item| (item).into()).collect()),
             crate::ir::Val::List(field0) => Val::List(field0.into_iter().map(|item| (item).into()).collect()),
             crate::ir::Val::Enum(field0) => Val::Enum((field0).into()),

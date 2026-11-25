@@ -6677,3 +6677,94 @@ mod region_union_width_tests;
 
 #[path = "region_prefix_commit_tests.rs"]
 mod region_prefix_commit_tests;
+
+// 错误臂保留完整后态和写入顺序，先认证其可达性才能展开写日志。
+#[test]
+fn overlay_error_snapshot_only_publishes_reachable_writes() {
+    if !run_in_diagnostics_process(concat!(module_path!(), "::overlay_error_snapshot_only_publishes_reachable_writes"))
+    {
+        return;
+    }
+    crate::config::RegionOptions { arm_error_leaf: true, defer_exit_check: true, ..Default::default() }.configure();
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    for live in [false, true] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        solver.cycle_count();
+        let branch = solver.declare_const(smtlib::Ty::Bool, info());
+        let index = solver.declare_const(smtlib::Ty::BitVec(64), info());
+        solver.assert(smtlib::Exp::Bvult(Box::new(smtlib::Exp::Var(index)), Box::new(smtlib::bits64(4, 64))));
+        if !live {
+            solver.assert(smtlib::Exp::Not(Box::new(smtlib::Exp::Var(branch))));
+        }
+        let mut shared = empty_shared_state();
+        let reg = shared.symtab.intern("zoverlayErrorReg");
+        shared.registers.insert(reg, Ty::Vector(Box::new(Ty::Bool)));
+        let values = test_name(1501);
+        let mut frame = make_frame(vec![
+            Instr::Jump(input(0), 3, info()),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+            Instr::Goto(6),
+            Instr::Copy(Loc::Id(reg), Exp::Id(values), info()),
+            Instr::PrimopUnary(Loc::Id(RETURN), primop::not_bool::<B64>, Exp::I128(1), info()),
+            Instr::Goto(6),
+            Instr::End,
+        ]);
+        let base = Val::Vector(vec![Val::Bool(false); 4]);
+        let updated = primop::vector_update(
+            vec![base.clone(), Val::Symbolic(index), Val::Bool(true)],
+            &mut solver,
+            &mut frame,
+            info(),
+        )
+        .unwrap();
+        frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(branch)));
+        frame.vars_mut().insert(values, UVal::Init(updated));
+        frame.regs_mut().insert(reg, false, UVal::Init(base));
+        let limits = ExecutionLimits::default().with_path_merging(true).with_region_global_state(true);
+        let state = TaskState::new().with_execution_limits(limits);
+        let queue = Worker::new_lifo();
+        crate::register::EXPANDED_REGISTER_WRITES.set(0);
+        let result = region_merge::try_region(
+            branch,
+            3,
+            0,
+            TaskId::fresh(),
+            &mut Fraction::one(),
+            PathTimeout::unlimited(),
+            None,
+            &SingleForkSink { queue: &queue },
+            &mut frame,
+            &state,
+            &shared,
+            &mut solver,
+            info(),
+        )
+        .unwrap();
+        assert!(matches!(result, region_merge::RegionResult::Merged));
+        assert_eq!(crate::register::EXPANDED_REGISTER_WRITES.get(), usize::from(live));
+        if live {
+            let task = queue.pop().expect("可达错误叶必须提交");
+            let val = unfreeze_frame(&task.frame).regs().get_last_if_initialized(reg).unwrap().clone();
+            let Val::Vector(ref slots) = val else { panic!("已发布寄存器必须使用普通向量") };
+            let trace = task.checkpoint.trace().as_ref().unwrap().to_vec();
+            let writes: Vec<_> = trace
+                .iter()
+                .filter_map(|ev| match ev {
+                    Event::WriteReg(id, _, v) if *id == reg => Some(v),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(writes, vec![&val]);
+            let mut restored = Solver::from_checkpoint(&ctx, task.checkpoint);
+            assert_eq!(restored.get_cycle_count(), 1, "重新发布错误叶须保留入口周期");
+            for (i, slot) in slots.iter().enumerate() {
+                let expected =
+                    smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(index)), Box::new(smtlib::bits64(i as u64, 64)));
+                let diff = smtlib::Exp::Neq(Box::new(smt_value(slot, info()).unwrap()), Box::new(expected));
+                assert!(restored.check_sat_with(&diff, info()).is_unsat().unwrap());
+            }
+        }
+        assert!(queue.is_empty());
+    }
+}
