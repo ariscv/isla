@@ -95,6 +95,14 @@ fn joint_sparse_rebuild_preserves_simultaneous_pairs_and_binders() {
     }
     assert_eq!(PROJECT_SUBSTITUTIONS.get(), 24);
     assert!(calls < roots.len() / 2, "原生代入次数 {calls}");
+    // 整场控制启用时也必须尊重同时代入、共享节点及量词绑定。
+    let from = [x.z3_ast, y.z3_ast];
+    let to = [y.z3_ast, z.z3_ast];
+    for root in &roots {
+        let expected = root.substitute_many(&from, &to).unwrap();
+        let _scope = crate::executor::program_control::CheckScope::enter(true);
+        assert_eq!(root.substitute_many(&from, &to).unwrap().z3_ast, expected.z3_ast);
+    }
 }
 
 #[test]
@@ -350,4 +358,46 @@ fn symbolic_boolean_absorbers_and_reflexive_equality_keep_literal_structure() {
         assert_eq!(candidate.z3_ast, native.z3_ast);
         assert_eq!(AST_SIMPLIFY_CALLS.get(), 0);
     }
+}
+
+#[test]
+fn program_timeout_discards_inflight_rewrite() {
+    // 整场时钟和信号处理器属于进程，避免影响同一测试进程中的并行探索。
+    const NAME: &str = "smt::finite_domain::incremental_rewrite_tests::program_timeout_discards_inflight_rewrite";
+    if std::env::var_os("ISLA_TEST_SIMPLIFY_CHILD").is_none() {
+        for tactic in ["default", "qfaufbv", "substitute"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env("ISLA_TEST_SIMPLIFY_CHILD", tactic)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        }
+        return;
+    }
+    use crate::executor::program_control::{CheckScope, ProgramControl};
+    use std::time::{Duration, Instant};
+    let tactic = std::env::var("ISLA_TEST_SIMPLIFY_CHILD").unwrap();
+    configure_tastic(if tactic == "default" { Tactic::Default } else { Tactic::Qfaufbv });
+    let ctx = Context::new(Config::new());
+    let one = Ast::mk_bv_u64(&ctx, 64, 1);
+    let mut term = one.clone();
+    for _ in 0..250_000 {
+        term = term.mk_bvadd(&one);
+    }
+    let original = term.z3_ast;
+    let zero = Ast::mk_bv_u64(&ctx, 64, 0);
+    let mut control = ProgramControl::install();
+    let _scope = CheckScope::enter(true);
+    let started = Instant::now();
+    control.set_timeout(started, Duration::from_millis(5));
+    if tactic == "substitute" {
+        assert!(term.substitute(&one, &zero).is_none());
+    } else {
+        assert!(!term.simplify_native());
+    }
+    eprintln!("{tactic}: rewrite {:?}, deadline 5ms", started.elapsed());
+    assert_eq!(term.z3_ast, original, "到限的化简不得替换输入");
+    assert!(crate::executor::program_control::reason().is_some());
 }

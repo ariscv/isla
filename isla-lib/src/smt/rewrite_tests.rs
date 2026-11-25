@@ -252,34 +252,20 @@ fn verified_small_fixpoint_is_shared_by_plain_simplification() {
 }
 
 #[test]
-fn program_timeout_discards_native_simplification() {
-    // 整场时钟和信号处理器属于进程，避免影响同一测试进程中的并行探索。
-    const NAME: &str = "smt::rewrite_tests::program_timeout_discards_native_simplification";
-    if std::env::var_os("ISLA_TEST_SIMPLIFY_CHILD").is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", NAME, "--nocapture"])
-            .env("ISLA_TEST_SIMPLIFY_CHILD", "1")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        eprint!("{}", String::from_utf8_lossy(&output.stderr));
-        return;
-    }
-    use crate::executor::program_control::{CheckScope, ProgramControl};
-    use std::time::{Duration, Instant};
+#[ignore = "手工计时：同一表达式、同一线程比较登记开销"]
+fn program_call_simplification_cost() {
+    use crate::executor::program_control::CheckScope;
+    use std::time::Instant;
+    configure_tastic(Tactic::Default);
     let ctx = Context::new(Config::new());
     let one = Ast::mk_bv_u64(&ctx, 64, 1);
-    let mut term = one.clone();
-    for _ in 0..250_000 {
-        term = term.mk_bvadd(&one);
+    let sum = one.mk_bvadd(&one);
+    for enabled in [false, true, true, false, false, true] {
+        let _scope = CheckScope::enter(enabled);
+        let start = Instant::now();
+        for _ in 0..100_000 {
+            assert!(std::hint::black_box(sum.clone()).simplify_native());
+        }
+        eprintln!("登记={enabled} 每次化简 {:.2} ns", start.elapsed().as_nanos() as f64 / 100_000.0);
     }
-    let original = term.z3_ast;
-    let mut control = ProgramControl::install();
-    let _scope = CheckScope::enter(true);
-    let started = Instant::now();
-    control.set_timeout(started, Duration::from_millis(5));
-    assert!(!term.simplify_native());
-    eprintln!("native simplify {:?}, deadline 5ms", started.elapsed());
-    assert_eq!(term.z3_ast, original, "到限的化简不得替换输入");
-    assert!(crate::executor::program_control::reason().is_some());
 }

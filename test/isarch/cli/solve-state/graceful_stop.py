@@ -12,7 +12,7 @@ from pathlib import Path
 p = argparse.ArgumentParser(description=__doc__)
 for field in ("binary", "ir", "config", "out"):
     p.add_argument(field, type=lambda s: Path(s).resolve())
-p.add_argument("mode", choices=("timeout", "term", "int", "queued", "replace", "zero"))
+p.add_argument("mode", choices=("timeout", "term", "int", "queued", "replace", "zero", "simplify"))
 a = p.parse_args()
 a.out.mkdir(parents=True)
 (a.out / "output").mkdir()
@@ -37,6 +37,14 @@ if a.mode == "queued":
   return = zRETIRE_SUCCESS;
   end;
 }"""
+env = os.environ.copy()
+if a.mode == "simplify":
+    body = body.replace("0x0000000000000000", "0x0000000035ab1234")
+    gate = a.out / "simplify-gate.so"
+    subprocess.run(["cc", "-O2", "-shared", "-fPIC", Path(__file__).with_name("simplify_gate.c"),
+                    "-ldl", "-o", gate], check=True)
+    env["LD_PRELOAD"] = str(gate)
+
 ir, replaced = re.subn(r"(?ms)^fn zexecute\(.*?^\}", body, a.ir.read_text())
 assert replaced == 1
 (a.out / "fixture.ir").write_text(ir)
@@ -54,7 +62,7 @@ if a.mode == "replace":
 def run(label, args, expected=0, send=None):
     logfile = a.out / (label + ".log")
     with logfile.open("w") as log:
-        child = subprocess.Popen(command + args, cwd=a.out, stdout=log, stderr=subprocess.STDOUT)
+        child = subprocess.Popen(command + args, cwd=a.out, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
             if send:
                 deadline = time.monotonic() + 20
@@ -86,16 +94,21 @@ if not slow:
     assert zero["completeness"] == "complete" and zero["normal_paths"] == 2
 else:
     send = {"term": signal.SIGTERM, "int": signal.SIGINT, "replace": signal.SIGTERM}.get(a.mode)
-    if a.mode in ("timeout", "queued"):
+    if a.mode in ("timeout", "queued", "simplify"):
         (a.out / "config.toml").write_text(config + '\n[run_control]\nprogram_timeout = "6s"\n')
     options = ["--merge-diagnostics", "summary"] if a.mode == "int" else []
     manifest = capture("partial", options, 124, send)
-    assert manifest["completeness"] == "partial" and manifest["normal_paths"] == 1
+    assert manifest["completeness"] == "partial" and manifest["normal_paths"] == (0 if a.mode == "simplify" else 1)
     assert manifest["execution_error_paths"] == 0 and manifest["errors"]["errors"] == 0
     stopped = 2 if a.mode == "queued" else 1
     assert manifest["errors"]["unfinished-paths"] == stopped
     assert manifest["category_counts"]["ProgramStop"] == stopped
-    assert manifest["stop_reason"] == {"int": "SIGINT", "term": "SIGTERM", "replace": "SIGTERM", "timeout": "program-timeout", "queued": "program-timeout"}[a.mode]
+    assert manifest["stop_reason"] == {"simplify": "program-timeout", "int": "SIGINT", "term": "SIGTERM", "replace": "SIGTERM", "timeout": "program-timeout", "queued": "program-timeout"}[a.mode]
+    if a.mode == "simplify":
+        log = (a.out / "partial.log").read_text()
+        assert "fixture entered Z3_simplify" in log and "fixture interrupted Z3_simplify" in log
+        print("simplify PASS")
+        raise SystemExit(0)
     command[0] = str(a.binary)
     read = ["--path-cache-read", "partial", "--path-cache-encoding", "bin", "--path-cache-recompute-facts"]
     (a.out / "config.toml").write_text(config + """
