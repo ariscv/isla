@@ -91,6 +91,8 @@ struct ScalarUpperBound {
     candidates: Vec<Exp<Sym>>,
 }
 
+type DefinitionProjection = (Exp<Sym>, Option<Exp<Sym>>);
+
 pub(in crate::smt) struct PrefixIndex<'ctx> {
     choice_epoch: u64,
     choice_assertions: Vec<u64>,
@@ -103,6 +105,8 @@ pub(in crate::smt) struct PrefixIndex<'ctx> {
     symbols: ahash::AHashMap<Sym, Position>,
     symbol_upper_bounds: RefCell<HashMap<Sym, ScalarUpperBound>>,
     rebindings: usize,
+    // 守卫和断言不改变定义。符号绑定回退或重绑时统一清空。
+    pub(super) definitions: RefCell<HashMap<Sym, Vec<DefinitionProjection>>>,
     bounds: RefCell<HashMap<Sym, (usize, Bound)>>,
     guard_bounds: RefCell<Vec<GuardBounds>>,
     assertions: Vec<Position>,
@@ -259,6 +263,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             symbols: Default::default(),
             symbol_upper_bounds: Default::default(),
             rebindings: 0,
+            definitions: RefCell::default(),
             bounds: Default::default(),
             guard_bounds: RefCell::default(),
             assertions: Vec::new(),
@@ -363,8 +368,10 @@ impl<'ctx> PrefixIndex<'ctx> {
         self.bool_symbols.truncate(self.bool_symbols.partition_point(|(position, _)| *position < first));
         let mut reversed = reversed.peekable();
         let has_suffix = reversed.peek().is_some();
+        let mut removed_binding = false;
         for (segment, index, event) in reversed {
             if let Some((sym, _)) = binding(event) {
+                removed_binding = true;
                 if self.incremental_choices {
                     self.choice_binding_revision = self.next_choice_epoch();
                 }
@@ -383,6 +390,9 @@ impl<'ctx> PrefixIndex<'ctx> {
                 }
             }
         }
+        if removed_binding {
+            self.definitions.get_mut().clear();
+        }
         if has_suffix {
             let retained = self.assertions.len();
             self.symbol_upper_bounds
@@ -394,6 +404,7 @@ impl<'ctx> PrefixIndex<'ctx> {
     }
 
     pub(in crate::smt) fn invalidate_candidates(&mut self) {
+        self.definitions.get_mut().clear();
         if self.incremental_choices {
             self.choice_binding_revision = self.next_choice_epoch();
         }
@@ -508,7 +519,22 @@ impl<'ctx> PrefixIndex<'ctx> {
                         .sum::<usize>()
             })
             .sum::<usize>();
-        self.arm_facts.borrow().heap_bytes()
+        let definitions = self.definitions.borrow();
+        let definition_bytes = map_bytes::<Sym, Vec<DefinitionProjection>>(definitions.capacity())
+            + definitions
+                .values()
+                .map(|entries| {
+                    entries.capacity() * size_of::<DefinitionProjection>()
+                        + entries
+                            .iter()
+                            .map(|(expression, value)| {
+                                exp_heap_bytes(expression) + value.as_ref().map_or(0, exp_heap_bytes)
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>();
+        definition_bytes
+            + self.arm_facts.borrow().heap_bytes()
             + map_bytes::<Sym, ScalarLayout>(self.layouts.capacity())
             + map_bytes::<Z3_ast, usize>(self.asts.stable.borrow().capacity())
             + layers.capacity() * size_of::<GuardBounds>()
@@ -589,8 +615,6 @@ pub(super) struct PathConditions<'a, B> {
     buffered: &'a [Event<B>],
     guards: &'a [Exp<Sym>],
     published: OnceCell<Vec<&'a Trace<B>>>,
-    // 同一前缀借用期间定义和绑定固定，只保留各符号最近的候选投影。
-    pub(super) definitions: RefCell<HashMap<Sym, (Exp<Sym>, Option<Exp<Sym>>)>>,
 }
 
 impl<'a, B: BV> PathConditions<'a, B> {
@@ -603,7 +627,6 @@ impl<'a, B: BV> PathConditions<'a, B> {
             buffered: &solver.transaction_events,
             guards: &solver.transaction_conditions,
             published: OnceCell::new(),
-            definitions: RefCell::default(),
         })
     }
 

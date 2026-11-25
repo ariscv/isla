@@ -671,24 +671,37 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             .flatten();
                         direct.or_else(|| {
                             let unbounded = self.ctx.has_unbounded_rewriting();
-                            if unbounded {
-                                if let Some((previous, value)) = prefix.definitions.borrow().get(&current) {
-                                    if previous == &expression {
-                                        return value.clone();
-                                    }
+                            let cacheable = unbounded && !self.replaying_arm_entry;
+                            if cacheable {
+                                let cache = prefix.index.definitions.borrow();
+                                if let Some((_, value)) = cache
+                                    .get(&current)
+                                    .and_then(|entries| entries.iter().rev().find(|(expr, _)| expr == &expression))
+                                {
+                                    return value.clone();
                                 }
                             }
                             let mut ast = self.translate_exp(&expression);
-                            let value = ast.finite_bits().or_else(|| {
-                                // 位向量无法投影成布尔字面量。布尔式继续使用第一遍的残余。
-                                if unbounded && ast.bv_width().is_some() {
-                                    None
-                                } else {
-                                    ast.structural_bool().map(Exp::Bool)
-                                }
+                            let evaluator = ground::AstEvaluator::new(self.ctx);
+                            let literal = cacheable.then(|| evaluator.projected_literal(ast.z3_ast)).flatten();
+                            let certified = literal.is_some();
+                            let value = literal.or_else(|| {
+                                ast.finite_bits().or_else(|| {
+                                    if unbounded && ast.bv_width().is_some() {
+                                        None
+                                    } else {
+                                        ast.structural_bool().map(Exp::Bool)
+                                    }
+                                })
                             });
-                            if unbounded {
-                                prefix.definitions.borrow_mut().insert(current, (expression, value.clone()));
+                            if cacheable && (certified || (value.is_none() && evaluator.varies(ast.z3_ast))) {
+                                let mut cache = prefix.index.definitions.borrow_mut();
+                                let entries = cache.entry(current).or_default();
+                                // 每个定义只留最近八种赋值，淘汰只影响下次是否重新计算。
+                                if entries.len() == 8 {
+                                    entries.remove(0);
+                                }
+                                entries.push((expression, value.clone()));
                             }
                             value
                         })

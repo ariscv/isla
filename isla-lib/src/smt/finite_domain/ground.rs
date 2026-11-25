@@ -487,3 +487,81 @@ impl<'a> AstEvaluator<'a> {
         })
     }
 }
+
+impl AstEvaluator<'_> {
+    /// 只把由字面量、已选条件臂和吸收元直接算出的值当作稳定的投影。
+    pub(super) fn projected_literal(&self, root: Z3_ast) -> Option<Exp<Sym>> {
+        let value = self.project_value(root, None, &mut 64)?;
+        Some(match value {
+            Value::Bool(truth) => Exp::Bool(truth),
+            Value::Bits(bits) => crate::primop_util::smt_sbits(bits),
+        })
+    }
+
+    /// 两组具体赋值得到不同结果，就能证明残余在任何引用状态下都不是常量。
+    pub(super) fn varies(&self, root: Z3_ast) -> bool {
+        let Some(first) = self.project_value(root, Some(false), &mut 64) else { return false };
+        self.project_value(root, Some(true), &mut 64).is_some_and(|other| first != other)
+    }
+
+    // 探测预算只限制求证开销。未得到证明时，调用者继续执行原生投影。
+    fn project_value(&self, root: Z3_ast, fill: Option<bool>, remaining: &mut usize) -> Option<Value> {
+        *remaining = remaining.checked_sub(1)?;
+        let z3 = self.ctx.z3_ctx;
+        let term = unsafe { self.term(root) };
+        let mut value = |node| self.project_value(node, fill, remaining);
+        let Some(term) = term else {
+            let fill = fill?;
+            unsafe {
+                if !Z3_is_app(z3, root) {
+                    return None;
+                }
+                let app = Z3_to_app(z3, root);
+                if Z3_get_app_num_args(z3, app) != 0
+                    || rewrite::decl_kind_raw(z3, Z3_get_app_decl(z3, app))
+                        != self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3)
+                {
+                    return None;
+                }
+                let sort = Z3_get_sort(z3, root);
+                return match Z3_get_sort_kind(z3, sort) {
+                    SortKind::Bool => Some(Value::Bool(fill)),
+                    SortKind::BV => {
+                        let width = Z3_get_bv_sort_size(z3, sort);
+                        (width <= B129::MAX_WIDTH)
+                            .then(|| Value::Bits(if fill { B129::ones(width) } else { B129::zeros(width) }))
+                    }
+                    _ => None,
+                };
+            }
+        };
+        match term {
+            Term::Constant(v) => Some(v),
+            Term::Alias(node) => value(node),
+            Term::Unary(op, a) => op.apply(&[value(a)?]),
+            Term::Ternary(Op::Ite, cond, a, b) => {
+                let chosen = if a == b || value(cond)?.boolean()? { a } else { b };
+                value(chosen)
+            }
+            Term::Binary(Op::Eq, a, b) if a == b => Some(Value::Bool(true)),
+            Term::Binary(op @ (Op::And | Op::Or), a, b) => {
+                let absorbing = matches!(op, Op::Or);
+                let first = value(a).and_then(Value::boolean);
+                if first == Some(absorbing) {
+                    return Some(Value::Bool(absorbing));
+                }
+                let second = value(b)?.boolean()?;
+                (first.is_some() || second == absorbing).then_some(Value::Bool(second))
+            }
+            Term::Binary(op, a, b) => op.apply(&[value(a)?, value(b)?]),
+            Term::Many(op, nodes) => {
+                if nodes.len() > 64 {
+                    return None;
+                }
+                let args: Vec<_> = nodes.into_iter().map(value).collect::<Option<_>>()?;
+                op.apply(&args)
+            }
+            Term::Ternary(..) => None,
+        }
+    }
+}

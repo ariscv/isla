@@ -307,7 +307,8 @@ fn projection_matches_recursive_definition_walk_on_a_diamond() {
     assert_eq!(actual.get(&right), Some(&None));
     assert_eq!(actual.get(&unknown), Some(&None));
     assert_eq!((PROJECT_TRANSLATIONS.get(), subs), (reference_translations, reference_subs));
-    assert_eq!(bools + 1, reference_bools);
+    // 布尔守卫直接求值；位向量残余也无需再探测布尔值。
+    assert_eq!((reference_bools, bools), (2, 0));
 }
 
 fn projection_counts<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {

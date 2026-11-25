@@ -420,3 +420,71 @@ fn narrow_reuses_decided_boolean_subgraphs_below_nested_guards() {
         assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "同组断言应共享子式的真值");
     }
 }
+
+#[test]
+fn definition_projection_across_queries_retains_alternating_assignments() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    let target = solver.define_const(Ite(Box::new(eq(x, 1)), Box::new(bits64(9, 8)), Box::new(Var(y))), info);
+    for round in 0..2 {
+        for n in [1, 2] {
+            let prefix = PathConditions::new(&solver).unwrap();
+            let mut assigned = HashMap::from([(x, Some(bits64(n, 8)))]);
+            AST_SIMPLIFY_CALLS.set(0);
+            assert_eq!(
+                solver.project_finite_definition(target, &prefix, &mut assigned),
+                (n == 1).then(|| bits64(9, 8))
+            );
+            if round == 1 {
+                assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "另一候选和新增断言不改变本候选的定义投影");
+            }
+        }
+        solver.assert(eq(y, 5));
+    }
+}
+
+#[test]
+fn projections_discard_bindings_replaced_after_rollback() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let first = solver.start_transaction();
+    let y = solver.define_const(bits64(3, 8), info);
+    let expr = Ite(Box::new(eq(x, 1)), Box::new(Var(y)), Box::new(bits64(0, 8)));
+    let target = solver.define_const(expr.clone(), info);
+    let project = |solver: &Solver<B64>| {
+        let prefix = PathConditions::new(solver).unwrap();
+        solver.project_finite_definition(target, &prefix, &mut HashMap::from([(x, Some(bits64(1, 8)))]))
+    };
+    assert_eq!(project(&solver), Some(bits64(3, 8)));
+    solver.rollback_transaction(first);
+    let second = solver.start_transaction();
+    solver.add(Def::DefineConst(y, bits64(7, 8)));
+    solver.add(Def::DefineConst(target, expr));
+    assert_eq!(project(&solver), Some(bits64(7, 8)));
+    solver.rollback_transaction(second);
+}
+
+#[test]
+fn projection_rechecks_extract_after_ite_reference_counts_change() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let [a, b, c] = std::array::from_fn(|_| solver.declare_const(Ty::Bool, info));
+    let choice = |g, a, b| Ite(Box::new(Var(g)), Box::new(a), Box::new(b));
+    let arms = |x: Exp<Sym>| [choice(a, x.clone(), bits64(0x25, 8)), choice(b, bits64(0x35, 8), x)];
+    let [left, right] = arms(Var(x));
+    let target = solver.define_const(Extract(2, 0, Box::new(choice(c, left, right))), info);
+    let prefix = PathConditions::new(&solver).unwrap();
+    let project =
+        || solver.project_finite_definition(target, &prefix, &mut HashMap::from([(x, Some(bits64(0x15, 8)))]));
+    let pins = arms(bits64(0x15, 8)).map(|expr| solver.translate_exp(&expr));
+    assert_eq!(project(), None);
+    drop(pins);
+    assert_eq!(project(), Some(bits64(5, 3)));
+}
