@@ -1155,3 +1155,34 @@ impl Drop for SnapshotReporter {
 pub(crate) fn summary_for_test() -> Value {
     COUNTS.get().unwrap().lock().unwrap().summary().unwrap()
 }
+
+#[test]
+fn stop_skips_periodic_snapshots_and_preserves_final_counts() {
+    let name = std::thread::current().name().unwrap().to_owned();
+    if std::env::var_os("ISLA_TEST_STOP_SNAPSHOT").is_some() {
+        let _control = crate::executor::program_control::ProgramControl::install();
+        configure("detail").unwrap();
+        let stats = super::ExecutionStats::new(false);
+        record_depth(3, 4, 5);
+        print_with_trigger("periodic", &stats);
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        print_with_trigger("periodic", &stats);
+        print(&stats);
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--nocapture"])
+        .env("ISLA_TEST_STOP_SNAPSHOT", "1")
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+    let stderr = String::from_utf8(child.stderr).unwrap();
+    let rows: Vec<Value> = stderr.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    let triggers: Vec<_> = rows
+        .iter()
+        .filter(|row| row["kind"] == "merge_value_summary")
+        .map(|row| row["trigger"].as_str().unwrap())
+        .collect();
+    assert_eq!(triggers, ["periodic", "final"]);
+    assert!(rows.iter().filter(|row| row["kind"] == "region_depth_summary").all(|row| row["depths"]["3"] == 1));
+}

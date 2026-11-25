@@ -348,6 +348,42 @@ impl Drop for QueryScope {
 mod tests {
     use super::*;
     #[test]
+    fn stop_skips_region_details_but_restores_the_worker() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        if std::env::var_os("ISLA_TEST_STOP_REGION_DETAILS").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env("ISLA_TEST_STOP_REGION_DETAILS", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let rows: Vec<Value> = stderr.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+            let details: Vec<_> = rows.iter().filter(|row| row["kind"] == "region_progress").collect();
+            assert_eq!(details.len(), 1, "到限后仍输出了区域进度明细");
+            assert_eq!(details[0]["origin"], "完成");
+            return;
+        }
+
+        let _control = crate::executor::program_control::ProgramControl::install();
+        for origin in ["完成", "到限"] {
+            let guard = AttemptGuard::start(json!(origin));
+            ROOT.with(|root| {
+                let mut root = root.borrow_mut();
+                let progress = root.as_mut().unwrap();
+                progress.counts.steps = 256;
+                progress.back_edges.push(json!({"pc": 1}));
+            });
+            if origin == "到限" {
+                assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            }
+            drop(guard);
+            assert_eq!(DEPTH.get(), 0);
+            assert!(ROOT.with(|root| root.borrow().is_none()));
+        }
+    }
+
+    #[test]
     fn region_progress_query_scope_restores_outer_classification() {
         assert_eq!(query_label(), "unclassified");
         {
