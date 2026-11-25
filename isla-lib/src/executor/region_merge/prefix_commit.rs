@@ -105,9 +105,13 @@ impl<'ir, 'task, B: BV> Instruction<'ir, 'task, B> {
     }
 
     #[inline(never)]
-    pub fn roll_back(self: Box<Self>, rejection: ExecError, frame: &mut LocalFrame<'ir, B>, solver: &mut Solver<B>) {
+    pub fn restore(self: Box<Self>, frame: &mut LocalFrame<'ir, B>, solver: &mut Solver<B>) {
         solver.rollback_transaction(self.transaction);
         *frame = self.frame;
+    }
+
+    pub fn roll_back(self: Box<Self>, rejection: ExecError, frame: &mut LocalFrame<'ir, B>, solver: &mut Solver<B>) {
+        self.restore(frame, solver);
         frame.region_execution.as_mut().unwrap().verified_prefix.as_mut().unwrap().rejection = Some(rejection);
     }
 }

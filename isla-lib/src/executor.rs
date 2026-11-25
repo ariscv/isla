@@ -2280,7 +2280,7 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         if frame.local_state.expression_retry_operands.is_some() {
             cost::make_mut(&mut frame.local_state).expression_retry_operands = None;
         }
-        let error = match run_loop_inner(
+        let result = run_loop_inner(
             tid,
             task_id,
             task_fraction,
@@ -2292,14 +2292,21 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             shared_state,
             solver,
             &mut instruction,
-        ) {
+        );
+        if program_control::interrupted() || matches!(result, Err(ExecError::ProgramStopped)) {
+            // 先撤销未完成的指令，所属区域随后才能回滚它自己的保存点。
+            if let Some(saved) = instruction.take() {
+                saved.restore(frame, solver);
+            }
+            return Err(ExecError::ProgramStopped);
+        }
+        let error = match result {
             Ok(result) => {
                 if let Some(saved) = instruction.take() {
                     saved.commit(frame, solver, fork_sink)?;
                 }
                 return Ok(result);
             }
-            Err(_) if program_control::interrupted() => return Err(ExecError::ProgramStopped),
             Err(error) => error,
         };
         if let Some(rejection) = instruction
