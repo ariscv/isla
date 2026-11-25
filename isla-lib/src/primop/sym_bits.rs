@@ -30,6 +30,10 @@ pub(crate) fn concrete_length<B: BV>(
 /// 边界只拆分位宽，承载数据仍保留原有符号关系。
 pub(crate) fn concretize<B: BV>(value: &mut Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<(), ExecError> {
     match value {
+        Val::OverlayVector(_) if value.contains_sym_bits() => {
+            crate::primop_util::materialize_overlays(value, solver, info)?;
+            concretize(value, solver, info)?;
+        }
         Val::SymBits { data, len, cap } => {
             let length = concrete_length(*len, *cap, solver, info)?;
             *value = if length == 0 {

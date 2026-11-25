@@ -3652,7 +3652,44 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 保存点内的全部事件共用缓冲出口；只有最外层提交才发布到迹。
-    pub fn add_event(&mut self, event: Event<B>) {
+    pub fn add_event(&mut self, mut event: Event<B>) {
+        // 所有携带执行值的事件在入迹前展开向量，定义与事件落在同一事务。
+        let mut materialize = |value: &mut Val<B>| {
+            crate::primop_util::materialize_overlays(value, self, SourceLoc::unknown())
+                .expect("已验证的向量写日志必须能在事件出口展开");
+        };
+        match &mut event {
+            Event::ReadReg(_, _, value)
+            | Event::WriteReg(_, _, value)
+            | Event::AssumeReg(_, _, value)
+            | Event::Instr(value)
+            | Event::Branch { address: value }
+            | Event::AddressAnnounce { address: value } => materialize(value),
+            Event::Abstract { args, return_value, .. }
+            | Event::AssumeFun { args, return_value, .. }
+            | Event::UseFunAssumption { args, return_value, .. } => {
+                for value in args {
+                    materialize(value);
+                }
+                materialize(return_value);
+            }
+            Event::ReadMem { value, read_kind, address, tag_value, .. }
+            | Event::WriteMem { data: value, write_kind: read_kind, address, tag_value, .. } => {
+                materialize(read_kind);
+                materialize(address);
+                materialize(value);
+                if let Some(tag) = tag_value {
+                    materialize(tag);
+                }
+            }
+            Event::Smt(..)
+            | Event::Fork(..)
+            | Event::Merge(..)
+            | Event::Cycle
+            | Event::Function { .. }
+            | Event::MarkReg { .. }
+            | Event::Assume(_) => (),
+        }
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::EventBuffer,
         );

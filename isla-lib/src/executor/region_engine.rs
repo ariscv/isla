@@ -271,9 +271,10 @@ pub(super) fn publish_region_records<B: BV>(
     start: usize,
     task: TaskId,
     shared: &SharedState<B>,
-    solver: &Solver<B>,
+    solver: &mut Solver<B>,
 ) {
     if super::merge_record::enabled() {
+        frame.region_merge_records.materialize_reads(start, solver);
         frame.region_merge_records.edit_suffix(start, |records| {
             super::merge_record::publish(records, &frame.local_state.pure_definitions, task, shared, solver)
         });
@@ -638,6 +639,7 @@ pub(super) fn publish_register_writes<B: BV>(
     let access = cost::make_mut(&mut frame.local_state).speculative_access.take().unwrap();
     for reg in access.writes.register_write_order {
         if !shared.untraced_registers.contains(&reg) {
+            frame.regs_mut().materialize_last_write(reg, solver, SourceLoc::unknown());
             let value = frame.regs().get_last_if_initialized(reg).unwrap().clone();
             solver.add_event(Event::WriteReg(reg, Vec::new(), value));
         }
@@ -647,6 +649,11 @@ pub(super) fn publish_register_writes<B: BV>(
 /// 配置注入的具体枚举可能从未经过 IR 常量读取；登记必须进入当前合并事务的事件迹。
 fn register_value_enums<B: BV>(value: &Val<B>, types: &IRTypeInfo, solver: &mut dyn MergeTerms<B>) {
     match value {
+        Val::OverlayVector(vector) => {
+            for value in vector.base.iter().chain(vector.writes.iter().map(|write| &write.value)) {
+                register_value_enums(value, types, solver);
+            }
+        }
         Val::Enum(member) => {
             let name = member.enum_id.to_name();
             solver.get_enum(name, types.enums[&name].len());

@@ -268,6 +268,7 @@ fn get_loc_and_initialize<'ir, B: BV>(
             let vector =
                 get_loc_and_initialize(loc, local_state, shared_state, solver, &mut Vec::new(), info, for_write)?;
             match vector {
+                Val::OverlayVector(_) => primop::vector_access(vector, Val::I128(i128::from(*index)), solver, info)?,
                 Val::Vector(values) => {
                     values.into_iter().nth(*index as usize).ok_or(ExecError::OutOfBounds("约束的向量下标"))?
                 }
@@ -615,10 +616,11 @@ fn write_register_from_vector<'ir, B: BV>(
         ConcreteIndex(i) => {
             // This unwrap should be same as all register references must point to value registers
             region_merge::record_write(local_state, regs[i], true)?;
-            local_state.regs.assign(regs[i], value.clone(), shared_state);
             if local_state.speculative_access.is_none() {
-                solver.add_event(Event::WriteReg(regs[i], Vec::new(), value));
+                crate::primop_util::materialize_overlays(&mut value, solver, info)?;
+                solver.add_event(Event::WriteReg(regs[i], Vec::new(), value.clone()));
             }
+            local_state.regs.assign(regs[i], value, shared_state);
         }
         SymbolicIndex(i) => {
             if regs.iter().any(|reg| local_state.regs.is_relaxed(*reg) || local_state.regs.has_old_writes(*reg)) {
@@ -742,6 +744,9 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                 concrete_values::resolve
             };
             for value in &mut args {
+                if !matches!(op, Op::Bvaccess) {
+                    crate::primop_util::materialize_overlays(value, solver, info)?;
+                }
                 resolve(value, &local_state.concrete_choices, solver, info)?;
                 if !matches!(
                     op,
@@ -895,15 +900,17 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                 },
 
                 non_struct => {
+                    let mut observed = non_struct.into_owned();
+                    crate::primop_util::materialize_overlays(&mut observed, solver, info)?;
                     return Err(ExecError::Type(
                         format!(
                             "When accessing field {} struct expression {:?} did not evaluate to a struct, instead {}",
                             shared_state.symtab.to_str(*field),
                             exp,
-                            non_struct.as_ref().to_string(shared_state)
+                            observed.to_string(shared_state)
                         ),
                         info,
-                    ))
+                    ));
                 }
             }
         }
@@ -974,6 +981,7 @@ fn assign_with_accessor<'ir, B: BV>(
                 local_state.lets.insert(*id, UVal::Init(v));
             } else {
                 if !shared_state.untraced_registers.contains(id) && local_state.speculative_access.is_none() {
+                    crate::primop_util::materialize_overlays(&mut v, solver, info)?;
                     solver.add_event(Event::WriteReg(*id, accessor.to_vec(), v.clone()))
                 }
                 local_state.regs.assign(*id, v, shared_state);
@@ -1328,6 +1336,16 @@ fn run<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             &frame,
             shared_state,
         );
+    }
+    // 后态只在完成路径和交付的错误叶可供缓存、样本和外部状态收集器读取。
+    if matches!(&result, Ok(Run::Finished(value)) if !matches!(value, Val::Poison)) || frame.arm_error().is_some() {
+        frame.regs_mut().materialize_post_state(solver, SourceLoc::unknown());
+        frame.region_merge_records.materialize_reads(0, solver);
+        if frame.get_exception().is_some_and(|(value, _)| value.contains_overlay_vector()) {
+            let Some(UVal::Init(value)) = frame.lets_mut().get_mut(&CURRENT_EXCEPTION) else { unreachable!() };
+            crate::primop_util::materialize_overlays(value, solver, SourceLoc::unknown())
+                .expect("异常载荷中的向量必须能展开");
+        }
     }
     // collector 可能用完成帧继续执行，必须连同最后一次 fork 之后的 SMT 调用一起保留。
     frame.capture_path_smt_stats();
@@ -2932,6 +2950,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 } else {
                     symbolic_length::eval_operands([arg], frame, shared_state, solver, *info)?
                 };
+                if !std::ptr::fn_addr_eq(*f, primop::length::<B> as primop::Unary<B>) {
+                    crate::primop_util::materialize_overlays(&mut args[0], solver, *info)?;
+                }
                 if !primop::sym_bits::supports_unary(*f) {
                     primop::sym_bits::concretize(&mut args[0], solver, *info)?;
                 }
@@ -3013,6 +3034,11 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 } else {
                     symbolic_length::eval_operands([arg1, arg2], frame, shared_state, solver, *info)?
                 };
+                if !std::ptr::fn_addr_eq(*f, primop::vector_access::<B> as primop::Binary<B>) {
+                    for value in &mut args {
+                        crate::primop_util::materialize_overlays(value, solver, *info)?;
+                    }
+                }
                 if compares_bits {
                     for value in &mut args {
                         concrete_values::resolve_non_bit_choices(
@@ -3100,6 +3126,11 @@ fn run_loop_inner<'ir, 'task, B: BV>(
 
             Instr::PrimopVariadic(loc, f, args, info) => {
                 let mut args = symbolic_length::eval_operands(args, frame, shared_state, solver, *info)?;
+                if !std::ptr::fn_addr_eq(*f, primop::vector_update::<B> as primop::Variadic<B>) {
+                    for value in &mut args {
+                        crate::primop_util::materialize_overlays(value, solver, *info)?;
+                    }
+                }
                 if !primop::sym_bits::supports_variadic(*f) {
                     for value in &mut args {
                         primop::sym_bits::concretize(value, solver, *info)?;
@@ -3197,6 +3228,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                             let mut operands =
                                 symbolic_length::eval_operands(args, frame, shared_state, solver, *info)?;
                             for value in &mut operands {
+                                if *f != INTERNAL_VECTOR_UPDATE {
+                                    crate::primop_util::materialize_overlays(value, solver, *info)?;
+                                }
                                 primop::sym_bits::concretize(value, solver, *info)?;
                             }
                             Some(operands)
@@ -3391,7 +3425,11 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                             }
                         }
                         if frame.local_state.should_probe(shared_state, f) {
-                            log_from!(tid, log::PROBE, probe::call_info(*f, &args, shared_state, *info));
+                            let mut observed = args.clone();
+                            for value in &mut observed {
+                                crate::primop_util::materialize_overlays(value, solver, *info)?;
+                            }
+                            log_from!(tid, log::PROBE, probe::call_info(*f, &observed, shared_state, *info));
                             probe::args_info(tid, &args, shared_state, solver)
                         }
 
@@ -3551,6 +3589,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     };
 
                     if frame.stack_call.is_none() {
+                        crate::primop_util::materialize_overlays(&mut value, solver, SourceLoc::unknown())?;
                         concrete_values::resolve_non_bit_choices(
                             &mut value,
                             &frame.local_state.concrete_choices,
@@ -3564,10 +3603,12 @@ fn run_loop_inner<'ir, 'task, B: BV>(
 
                     if frame.local_state.should_probe(shared_state, &frame.function_name) {
                         let symbol = zencode::decode(shared_state.symtab.to_str(frame.function_name));
+                        let mut observed = value.clone();
+                        crate::primop_util::materialize_overlays(&mut observed, solver, SourceLoc::unknown())?;
                         log_from!(
                             tid,
                             log::PROBE,
-                            &format!("Returning {} = {}", symbol, value.to_string(shared_state))
+                            &format!("Returning {} = {}", symbol, observed.to_string(shared_state))
                         );
                         probe::args_info(tid, std::slice::from_ref(&value), shared_state, solver)
                     }
@@ -12340,6 +12381,8 @@ mod tests {
                     info(),
                 )
                 .unwrap();
+                let mut result = result;
+                crate::primop_util::materialize_overlays(&mut result, &mut solver, info()).unwrap();
                 let Val::Vector(values) = result else { panic!("必须返回向量") };
                 for candidate in [0, 1] {
                     let selected = smtlib::Exp::Eq(
@@ -16491,7 +16534,8 @@ fn zmemreadfork(zu) {
                         &mut frame,
                         info(),
                     );
-                    let actual = actual.unwrap();
+                    let mut actual = actual.unwrap();
+                    crate::primop_util::materialize_overlays(&mut actual, &mut solver, info()).unwrap();
                     let Val::Vector(items) = actual else { panic!("向量更新必须返回向量") };
                     for (i, item) in items.into_iter().enumerate() {
                         let selected = smtlib::Exp::Eq(

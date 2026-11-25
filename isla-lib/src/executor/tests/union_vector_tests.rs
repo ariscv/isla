@@ -293,10 +293,13 @@ fn check_union_vector_delivery(fragment_limit: Option<usize>) {
     )
     .unwrap();
     let mut symbols = HashSet::default();
-    updated.collect_symbolic_variables(&mut symbols);
+    let observed = primop::vector_access(updated, Val::I128(0), &mut solver, info()).unwrap();
+    observed.collect_symbolic_variables(&mut symbols);
+    symbols.remove(&index);
     assert!(!symbols.is_empty());
     solver.rollback_transaction(tx);
     assert!(symbols.iter().all(|sym| solver.scalar_sort(*sym).is_none()));
+    assert_eq!(solver.scalar_sort(index), Some(smtlib::Ty::BitVec(128)));
     assert_eq!(format!("{:?}", solver.trace().to_vec()), before);
     let mut limits = ExecutionLimits::default().with_path_merging(true);
     limits.max_region_fragments = fragment_limit;
@@ -342,15 +345,16 @@ fn check_union_vector_delivery(fragment_limit: Option<usize>) {
                 .check_sat_with(&S::Neq(Box::new(S::Var(condition)), Box::new(S::Bool(flag))), info())
                 .is_unsat()
                 .unwrap());
-            let UVal::Init(Val::Vector(values)) = &group.vars()[&vector] else { panic!("片段必须保留向量") };
+            let UVal::Init(values) = &group.vars()[&vector] else { panic!("片段必须保留向量") };
             for selected in 0..2 {
                 let tx = group_solver.start_transaction();
                 group_solver.assert_eq(S::Var(index), smt_i128(selected));
                 assert!(group_solver.check_sat(info()).is_sat().unwrap());
-                for (position, actual) in values.iter().enumerate() {
-                    let expected =
-                        if flag && position as i128 == selected { item(Val::Bits(B64::new(7, 8))) } else { empty() };
-                    for difference in differences(actual, &expected) {
+                for position in 0..2 {
+                    let actual =
+                        primop::vector_access(values.clone(), Val::I128(position), &mut group_solver, info()).unwrap();
+                    let expected = if flag && position == selected { item(Val::Bits(B64::new(7, 8))) } else { empty() };
+                    for difference in differences(&actual, &expected) {
                         assert!(group_solver.check_sat_with(&difference, info()).is_unsat().unwrap());
                     }
                 }

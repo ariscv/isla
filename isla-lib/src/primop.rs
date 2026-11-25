@@ -2686,58 +2686,7 @@ pub(crate) fn vector_access<B: BV>(
             Some(bit) => Ok(Val::Bits(bit)),
             None => Err(ExecError::Type(format!("vector_access {:?} {:?}", &bits, &n), info)),
         },
-        (Val::Vector(vec), Val::I128(n)) => {
-            let index = usize::try_from(n).map_err(|_| ExecError::OutOfBounds("vector_access"))?;
-            vec.get(index).cloned().ok_or(ExecError::OutOfBounds("vector_access"))
-        }
-        (Val::Vector(vec), Val::Symbolic(n)) => {
-            if vec.is_empty() {
-                return Err(ExecError::OutOfBounds("vector_access"));
-            }
-            let width = solver.length(n).expect("向量索引必须具有位宽");
-            let len = u64::try_from(vec.len()).unwrap();
-            let in_bounds = if width < 64 && len >= (1u64 << width) {
-                Exp::Bool(true)
-            } else {
-                Exp::Bvult(Box::new(Exp::Var(n)), Box::new(smt_u64_width(len, width)))
-            };
-            if !solver.range_check_handled(&in_bounds, info)
-                && solver.check_sat_with_for_range(&Exp::Not(Box::new(in_bounds.clone())), info).is_sat()?
-            {
-                if !solver.check_sat_with_for_range(&in_bounds, info).is_sat()? {
-                    return Err(ExecError::OutOfBounds("vector_access"));
-                }
-                return Err(ExecError::SymbolicLength("vector_access", info));
-            }
-            let candidates = bitvec_value_count(width).map_or(vec.len(), |count| vec.len().min(count));
-            if vector_ite_compatible(&vec[..candidates].iter().collect::<Vec<_>>(), solver) {
-                let mut it = vec[..candidates].iter().enumerate().rev();
-                let mut result = it.next().unwrap().1.clone();
-                for (i, item) in it {
-                    let cond = solver.define_const(
-                        Exp::Eq(Box::new(Exp::Var(n)), Box::new(smt_u64_width(i.try_into().unwrap(), width))),
-                        info,
-                    );
-                    result = build_vector_ite(cond, item, &result, solver, info)?;
-                }
-                return Ok(result);
-            }
-            // 具体结构不能用 ITE 表达时，只拆分索引；唯一索引直接返回原元素。
-            // 索引是无符号值，先零扩展，避免整数具体化把窄索引最高位解释成符号位。
-            let index = if width < 128 {
-                solver.define_const(Exp::ZeroExtend(128 - width, Box::new(Exp::Var(n))), info)
-            } else {
-                n
-            };
-            match proven_symbolic_i128(index, solver, info)? {
-                Some(index) => {
-                    let index = usize::try_from(index).map_err(|_| ExecError::OutOfBounds("vector_access"))?;
-                    vec.get(index).cloned().ok_or(ExecError::OutOfBounds("vector_access"))
-                }
-                None => Err(ExecError::SymbolicLength("vector_access", info)),
-            }
-        }
-
+        (v @ (Val::Vector(_) | Val::OverlayVector(_)), n) => overlay_vector::read(v, n, solver, info),
         (vec, n) => Err(ExecError::Type(format!("vector_access {:?} {:?}", &vec, &n), info)),
     }
 }
@@ -3081,65 +3030,17 @@ pub fn vector_update<B: BV>(
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
     // We could support some MixedBits cases directly, if necessary
-    let arg0 = args[0].clone();
-    let arg0 = replace_mixed_bits(arg0, solver, info)?;
+    if matches!(args[0], Val::Vector(_) | Val::OverlayVector(_)) {
+        if !matches!(args[1], Val::I64(_) | Val::I128(_) | Val::Symbolic(_)) {
+            return Err(ExecError::Type(format!("vector_update (index) {:?}; args {:?}", &args[1], &args), info));
+        }
+        let mut args = args.into_iter();
+        let v = args.next().unwrap();
+        let index = args.next().unwrap();
+        return overlay_vector::update(v, &index, args.next().unwrap(), solver, info);
+    }
+    let arg0 = replace_mixed_bits(args[0].clone(), solver, info)?;
     match arg0 {
-        Val::Vector(mut vec) => match args[1] {
-            Val::I128(n) => {
-                let index = usize::try_from(n).map_err(|_| ExecError::OutOfBounds("vector_update"))?;
-                *vec.get_mut(index).ok_or(ExecError::OutOfBounds("vector_update"))? = args[2].clone();
-                Ok(Val::Vector(vec))
-            }
-            Val::I64(n) => {
-                let index = usize::try_from(n).map_err(|_| ExecError::OutOfBounds("vector_update"))?;
-                *vec.get_mut(index).ok_or(ExecError::OutOfBounds("vector_update"))? = args[2].clone();
-                Ok(Val::Vector(vec))
-            }
-            Val::Symbolic(n) => {
-                let width = solver.length(n).expect("向量索引必须是位向量");
-                assert!(matches!(width, 64 | 128), "向量索引必须是 64 位或 128 位整数");
-                if vec.is_empty() {
-                    return Err(ExecError::OutOfBounds("vector_update"));
-                }
-                let in_bounds = Exp::Bvult(
-                    Box::new(Exp::Var(n)),
-                    Box::new(smt_u64_width(u64::try_from(vec.len()).unwrap(), width)),
-                );
-                if !solver.range_check_handled(&in_bounds, info)
-                    && solver.check_sat_with_for_range(&Exp::Not(Box::new(in_bounds.clone())), info).is_sat()?
-                {
-                    if !solver.check_sat_with_for_range(&in_bounds, info).is_sat()? {
-                        return Err(ExecError::OutOfBounds("vector_update"));
-                    }
-                    return Err(ExecError::SymbolicLength("vector_update", info));
-                }
-                if vec.iter().all(|item| vector_ite_compatible(&[&args[2], item], solver)) {
-                    for (i, item) in vec.iter_mut().enumerate() {
-                        let is_i = solver.define_const(
-                            Exp::Eq(
-                                Box::new(Exp::Var(n)),
-                                Box::new(if width == 64 {
-                                    smt_i64(i.try_into().unwrap())
-                                } else {
-                                    smt_i128(i as i128)
-                                }),
-                            ),
-                            info,
-                        );
-                        *item = build_vector_ite(is_i, &args[2], item, solver, info)?;
-                    }
-                    return Ok(Val::Vector(vec));
-                }
-                match proven_symbolic_i128(n, solver, info)? {
-                    Some(index) => {
-                        vec[usize::try_from(index).unwrap()] = args[2].clone();
-                        Ok(Val::Vector(vec))
-                    }
-                    None => Err(ExecError::SymbolicLength("vector_update", info)),
-                }
-            }
-            _ => Err(ExecError::Type(format!("vector_update (index) {:?}; args {:?}", &args[1], &args), info)),
-        },
         Val::Bits(_) => {
             // If the argument is a bitvector then `vector_update` is a special case of `set_slice`
             // where the update is a bitvector of length 1

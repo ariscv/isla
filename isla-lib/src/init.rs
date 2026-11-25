@@ -115,7 +115,16 @@ fn initialize_letbinding<'ir, B: BV>(
                         });
                         state.insert(*id, UVal::Init(value));
                     } else if let Some(value) = frame.vars().get(id) {
-                        state.insert(*id, value.clone());
+                        let mut binding = value.clone();
+                        if let UVal::Init(value) = &mut binding {
+                            crate::primop_util::materialize_overlays(
+                                value,
+                                &mut solver,
+                                crate::source_loc::SourceLoc::unknown(),
+                            )
+                            .expect("顶层初始化值中的向量必须能展开");
+                        }
+                        state.insert(*id, binding);
                     } else {
                         let symbol = zencode::decode(shared_state.symtab.to_str(*id));
                         log!(log::VERBOSE, &format!("No value for symbol {}", symbol))
