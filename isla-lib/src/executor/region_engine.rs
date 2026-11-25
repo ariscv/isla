@@ -650,7 +650,7 @@ pub(super) fn publish_register_writes<B: BV>(
     let access = cost::make_mut(&mut frame.local_state).speculative_access.take().unwrap();
     for reg in access.writes.register_write_order {
         if !shared.untraced_registers.contains(&reg) {
-            frame.regs_mut().materialize_last_write(reg, solver, SourceLoc::unknown());
+            frame.regs_mut().prepare_write_event(reg, solver, SourceLoc::unknown());
             let value = frame.regs().get_last_if_initialized(reg).unwrap().clone();
             solver.add_event(Event::WriteReg(reg, Vec::new(), value));
         }

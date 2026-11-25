@@ -261,6 +261,11 @@ pub(super) fn retry<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
 pub(super) fn select_known<B: BV>(value: &mut Val<B>, choices: &HashMap<Sym, bool>) {
     match value {
         Val::OverlayVector(vector) => {
+            if vector.published.is_some()
+                && (vector.writes.iter().any(|w| contains_choice(&w.value)) || vector.base.iter().any(contains_choice))
+            {
+                vector.published = None;
+            }
             if vector.base.iter().any(contains_choice) {
                 for value in std::sync::Arc::make_mut(&mut vector.base) {
                     select_known(value, choices);

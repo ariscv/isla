@@ -330,7 +330,7 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
     }
 
     /// 覆写表示时保留 relaxed 寄存器的历史和初始化条件。
-    pub(crate) fn materialize_last_write(&mut self, name: Name, solver: &mut Solver<B>, info: SourceLoc) {
+    pub(crate) fn prepare_write_event(&mut self, name: Name, solver: &mut Solver<B>, info: SourceLoc) {
         if !self.get_last_if_initialized(name).is_some_and(Val::contains_overlay_vector) {
             return;
         }
@@ -339,7 +339,7 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         let register = cost::make_mut(&mut self.map).get_mut(&name).unwrap();
         let RelaxedVal::Init { last_write, last_read, .. } = &mut register.value else { unreachable!() };
         let same_read = last_read.as_ref() == Some(last_write);
-        crate::primop_util::materialize_overlays(last_write, solver, info)
+        crate::primop_util::prepare_register_event(last_write, solver, info)
             .expect("已验证的向量写日志必须能在寄存器出口展开");
         if same_read {
             *last_read = Some(last_write.clone());
@@ -350,11 +350,22 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         let changed: Vec<_> = self
             .iter()
             .filter_map(|(name, reg)| {
-                reg.read_last_if_initialized().is_some_and(Val::contains_overlay_vector).then_some(*name)
+                let RelaxedVal::Init { last_write, last_read, old_writes } = &reg.value else { return None };
+                std::iter::once(last_write)
+                    .chain(last_read)
+                    .chain(old_writes)
+                    .any(Val::contains_overlay_vector)
+                    .then_some(*name)
             })
             .collect();
         for name in changed {
-            self.materialize_last_write(name, solver, info);
+            let reg = cost::make_mut(&mut self.map).get_mut(&name).unwrap();
+            if let RelaxedVal::Init { last_write, last_read, old_writes } = &mut reg.value {
+                for value in std::iter::once(last_write).chain(last_read.iter_mut()).chain(old_writes) {
+                    crate::primop_util::materialize_overlays(value, solver, info)
+                        .expect("寄存器后态和历史写入必须能展开");
+                }
+            }
         }
     }
 

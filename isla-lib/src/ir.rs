@@ -282,12 +282,22 @@ pub(crate) struct VectorWrite<B> {
 }
 
 /// base 是第一次延迟写入之前的各槽；日志按执行顺序保存。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct OverlayVector<B> {
     pub(crate) base: Arc<Vec<Val<B>>>,
     pub(crate) uniform_base: bool,
     pub(crate) writes: Vec<VectorWrite<B>>,
+    /// 寄存器事件已发布的普通向量。只随当前帧的值复制，不在兄弟臂之间回填。
+    pub(crate) published: Option<Arc<Vec<Val<B>>>>,
 }
+
+impl<B: PartialEq> PartialEq for OverlayVector<B> {
+    fn eq(&self, other: &Self) -> bool {
+        self.uniform_base == other.uniform_base && self.base == other.base && self.writes == other.writes
+    }
+}
+
+impl<B: Eq> Eq for OverlayVector<B> {}
 
 /// A value is either a symbolic value, represented as `Symbolic(n)`
 /// for where n is the identifier of the variable in the SMT solver,
@@ -363,6 +373,7 @@ impl<B: BV> Val<B> {
             }
             Unit => Unit,
             OverlayVector(vector) => OverlayVector(Box::new(crate::ir::OverlayVector {
+                published: None, // 导入臂使用新符号，在目的检查点重新展开。
                 uniform_base: vector.uniform_base,
                 base: Arc::new(vector.base.iter().map(|value| value.remap_symbols(remap)).collect()),
                 writes: vector
@@ -448,7 +459,7 @@ impl<B: BV> Val<B> {
             }
             I64(_) | I128(_) | Bool(_) | Bits(_) | Enum(_) | String(_) | Unit | Ref(_) | Poison => (),
             OverlayVector(vector) => {
-                for value in vector.base.iter() {
+                for value in vector.base.iter().chain(vector.published.iter().flat_map(|slots| slots.iter())) {
                     value.collect_symbolic_variables(vars);
                 }
                 for write in &vector.writes {
