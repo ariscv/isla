@@ -617,7 +617,7 @@ fn write_register_from_vector<'ir, B: BV>(
             // This unwrap should be same as all register references must point to value registers
             region_merge::record_write(local_state, regs[i], true)?;
             if local_state.speculative_access.is_none() {
-                crate::primop_util::materialize_overlays(&mut value, solver, info)?;
+                crate::primop_util::prepare_register_event(&mut value, solver, info)?;
                 solver.add_event(Event::WriteReg(regs[i], Vec::new(), value.clone()));
             }
             local_state.regs.assign(regs[i], value, shared_state);
@@ -984,7 +984,7 @@ fn assign_with_accessor<'ir, B: BV>(
                 local_state.lets.insert(*id, UVal::Init(v));
             } else {
                 if !shared_state.untraced_registers.contains(id) && local_state.speculative_access.is_none() {
-                    crate::primop_util::materialize_overlays(&mut v, solver, info)?;
+                    crate::primop_util::prepare_register_event(&mut v, solver, info)?;
                     solver.add_event(Event::WriteReg(*id, accessor.to_vec(), v.clone()))
                 }
                 local_state.regs.assign(*id, v, shared_state);

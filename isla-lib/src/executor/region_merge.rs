@@ -1165,7 +1165,8 @@ pub(super) fn publish_arm_errors<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
         if task.frame.local_state.speculative_access.is_some() {
             let mut failed = unfreeze_frame(&task.frame);
             task.checkpoint.finish_error_writes(solver.context(), |leaf_solver| {
-                publish_register_writes(&mut failed, shared, leaf_solver)
+                publish_register_writes(&mut failed, shared, leaf_solver);
+                failed.regs_mut().materialize_post_state(leaf_solver, SourceLoc::unknown());
             });
             task.frame.local_state = failed.local_state;
         }

@@ -145,25 +145,56 @@ pub(crate) fn materialize_overlays<B: BV>(
     solver: &mut dyn MergeTerms<B>,
     info: SourceLoc,
 ) -> Result<(), ExecError> {
-    if let Val::OverlayVector(vector) = value {
-        *value = Val::Vector(materialize(vector, solver, info)?);
-    }
+    project_overlays::<B, false>(value, solver, info)
+}
+
+/// 将发布的普通槽保存在这份执行值上，随后的读事件可以复用同一批定义。
+pub(crate) fn prepare_register_event<B: BV>(
+    value: &mut Val<B>,
+    solver: &mut dyn MergeTerms<B>,
+    info: SourceLoc,
+) -> Result<(), ExecError> {
+    project_overlays::<B, true>(value, solver, info)
+}
+
+fn project_overlays<B: BV, const KEEP_LOG: bool>(
+    value: &mut Val<B>,
+    solver: &mut dyn MergeTerms<B>,
+    info: SourceLoc,
+) -> Result<(), ExecError> {
     match value {
+        Val::OverlayVector(vector) => {
+            if let Some(slots) = &vector.published {
+                if !KEEP_LOG {
+                    *value = Val::Vector(slots.as_ref().clone());
+                }
+            } else {
+                let mut slots = materialize(vector, solver, info)?;
+                for slot in &mut slots {
+                    materialize_overlays(slot, solver, info)?;
+                }
+                if KEEP_LOG {
+                    vector.published = Some(Arc::new(slots));
+                } else {
+                    *value = Val::Vector(slots);
+                }
+            }
+        }
         Val::Guarded(_, values) => {
-            materialize_overlays(&mut values.0, solver, info)?;
-            materialize_overlays(&mut values.1, solver, info)?;
+            project_overlays::<B, KEEP_LOG>(&mut values.0, solver, info)?;
+            project_overlays::<B, KEEP_LOG>(&mut values.1, solver, info)?;
         }
         Val::Struct(fields) | Val::SymbolicCtor(_, fields) => {
             for value in fields.values_mut() {
-                materialize_overlays(value, solver, info)?;
+                project_overlays::<B, KEEP_LOG>(value, solver, info)?;
             }
         }
         Val::Vector(values) | Val::List(values) => {
             for value in values {
-                materialize_overlays(value, solver, info)?;
+                project_overlays::<B, KEEP_LOG>(value, solver, info)?;
             }
         }
-        Val::Ctor(_, payload) => materialize_overlays(payload, solver, info)?,
+        Val::Ctor(_, payload) => project_overlays::<B, KEEP_LOG>(payload, solver, info)?,
         _ => (),
     }
     Ok(())
@@ -296,9 +327,12 @@ pub(crate) fn update<B: BV>(
     }
     let mut overlay = match v {
         Val::OverlayVector(v) => v,
-        Val::Vector(base) => Box::new(OverlayVector { uniform_base, base: Arc::new(base), writes: Vec::new() }),
+        Val::Vector(base) => {
+            Box::new(OverlayVector { published: None, uniform_base, base: Arc::new(base), writes: Vec::new() })
+        }
         _ => unreachable!(),
     };
+    overlay.published = None;
     overlay.writes.push(VectorWrite { index, guard: None, value });
     bounded(overlay, solver, info)
 }
@@ -376,5 +410,5 @@ pub(super) fn merge<B: BV>(
             writes.push(entry);
         }
     }
-    bounded(Box::new(OverlayVector { base: Arc::clone(base), uniform_base, writes }), solver, info)
+    bounded(Box::new(OverlayVector { published: None, base: Arc::clone(base), uniform_base, writes }), solver, info)
 }

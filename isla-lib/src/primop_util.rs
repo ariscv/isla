@@ -43,7 +43,7 @@ use crate::smt::smtlib::{self, bits64, Exp};
 use crate::smt::{Solver, Sym};
 use crate::source_loc::SourceLoc;
 
-pub(crate) use overlay_vector::materialize_overlays;
+pub(crate) use overlay_vector::{materialize_overlays, prepare_register_event};
 pub(crate) mod merge_terms;
 pub(crate) mod overlay_vector;
 use merge_terms::MergeTerms;
