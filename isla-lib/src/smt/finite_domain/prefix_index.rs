@@ -589,6 +589,8 @@ pub(super) struct PathConditions<'a, B> {
     buffered: &'a [Event<B>],
     guards: &'a [Exp<Sym>],
     published: OnceCell<Vec<&'a Trace<B>>>,
+    // 同一前缀借用期间定义和绑定固定，只保留各符号最近的候选投影。
+    pub(super) definitions: RefCell<HashMap<Sym, (Exp<Sym>, Option<Exp<Sym>>)>>,
 }
 
 impl<'a, B: BV> PathConditions<'a, B> {
@@ -601,6 +603,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
             buffered: &solver.transaction_events,
             guards: &solver.transaction_conditions,
             published: OnceCell::new(),
+            definitions: RefCell::default(),
         })
     }
 

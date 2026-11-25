@@ -351,3 +351,25 @@ fn symbolic_boolean_absorbers_and_reflexive_equality_keep_literal_structure() {
         assert_eq!(AST_SIMPLIFY_CALLS.get(), 0);
     }
 }
+
+#[test]
+fn repeated_definition_projection_keeps_candidate_inputs_separate() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    let target = solver.define_const(Ite(Box::new(eq(x, 1)), Box::new(bits64(9, 8)), Box::new(Var(y))), info);
+    let prefix = PathConditions::new(&solver).unwrap();
+    for n in [1, 2, 1, 0] {
+        let expected = (n == 1).then(|| bits64(9, 8));
+        for repeat in [false, true] {
+            let mut projected = HashMap::from([(x, Some(bits64(n, 8)))]);
+            AST_SIMPLIFY_CALLS.set(0);
+            assert_eq!(solver.project_finite_definition(target, &prefix, &mut projected), expected);
+            if repeat {
+                assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "同一定义和候选的二次投影应复用结果");
+            }
+        }
+    }
+}

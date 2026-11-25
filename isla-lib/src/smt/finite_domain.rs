@@ -670,8 +670,27 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             })
                             .flatten();
                         direct.or_else(|| {
+                            let unbounded = self.ctx.has_unbounded_rewriting();
+                            if unbounded {
+                                if let Some((previous, value)) = prefix.definitions.borrow().get(&current) {
+                                    if previous == &expression {
+                                        return value.clone();
+                                    }
+                                }
+                            }
                             let mut ast = self.translate_exp(&expression);
-                            ast.finite_bits().or_else(|| ast.structural_bool().map(Exp::Bool))
+                            let value = ast.finite_bits().or_else(|| {
+                                // 位向量无法投影成布尔字面量。布尔式继续使用第一遍的残余。
+                                if unbounded && ast.bv_width().is_some() {
+                                    None
+                                } else {
+                                    ast.structural_bool().map(Exp::Bool)
+                                }
+                            });
+                            if unbounded {
+                                prefix.definitions.borrow_mut().insert(current, (expression, value.clone()));
+                            }
+                            value
                         })
                     } else {
                         None
