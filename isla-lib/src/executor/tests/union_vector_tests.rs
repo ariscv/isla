@@ -612,3 +612,130 @@ fn overlay_vector_symbolic_index_selects_nested_vectors() {
     );
     check_vector_oracle(&mut solver, S::Neq(Box::new(smt_value(&result, info()).unwrap()), Box::new(expected)));
 }
+
+/// 调用者在两臂分别写入有改动和无改动的向量，另一函数按独立下标读取。
+#[test]
+fn published_overlay_register_read_in_callee() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let mut shared = empty_shared_state();
+    let reg = shared.symtab.intern("zsavedSlots");
+    let reader = shared.symtab.intern("zreadSlot");
+    let [value, base, idx, param] = [1510, 1511, 1512, 1513].map(test_name);
+    shared.registers.insert(reg, Ty::FixedVector(64, Box::new(Ty::I64)));
+    let body = Box::leak(Box::new([
+        Instr::PrimopBinary(Loc::Id(RETURN), primop::vector_access, Exp::Id(reg), Exp::Id(param), info()),
+        Instr::End,
+    ]));
+    shared.functions.insert(reader, (vec![(param, &Ty::I64)], &Ty::I64, body));
+    let mut frame = make_frame(vec![
+        Instr::Jump(Exp::Bool(true), 3, info()),
+        Instr::Copy(Loc::Id(reg), Exp::Id(base), info()),
+        Instr::Goto(4),
+        Instr::Copy(Loc::Id(reg), Exp::Id(value), info()),
+        Instr::Call(Loc::Id(RETURN), false, reader, vec![Exp::Id(idx)], info()),
+        Instr::End,
+    ]);
+    let arm = solver.declare_const(smtlib::Ty::Bool, info());
+    let write = solver.declare_const(smtlib::Ty::BitVec(64), info());
+    let read = solver.declare_const(smtlib::Ty::BitVec(6), info());
+    solver.assert(S::Bvult(Box::new(S::Var(write)), Box::new(smt_i64(64))));
+    let empty = Val::Vector(vec![Val::I64(0); 64]);
+    let updated =
+        primop::vector_update(vec![empty.clone(), Val::Symbolic(write), Val::I64(7)], &mut solver, &mut frame, info())
+            .unwrap();
+    frame.regs_mut().insert(reg, false, UVal::Init(empty.clone()));
+    frame.vars_mut().insert(base, UVal::Init(empty));
+    frame.vars_mut().insert(value, UVal::Init(updated));
+    frame.vars_mut().insert(idx, UVal::Init(Val::Symbolic(read)));
+    assert_eq!(merge_region_for_test(arm, 3, &mut frame, &shared, &mut solver, info(), None, None).unwrap(), Some(4));
+
+    let execution = frame.regs().get_last_if_initialized(reg).unwrap().clone();
+    assert!(
+        matches!(&execution, Val::OverlayVector(v) if v.uniform_base && v.writes.len() == 1),
+        "区域发布后应保留一笔带守卫的写日志"
+    );
+    let dense = solver
+        .trace()
+        .to_vec()
+        .into_iter()
+        .find_map(|e| match e {
+            Event::WriteReg(id, _, v @ Val::Vector(_)) if *id == reg => Some(v.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    // 放弃第二笔同下标写入及其事件，再用原帧执行读取。
+    let tx = solver.start_transaction_with_guard(Some(S::Bool(true)));
+    let mut speculative = frame.clone();
+    let second = primop::vector_update(
+        vec![execution, Val::Symbolic(write), Val::I64(11)],
+        &mut solver,
+        &mut speculative,
+        info(),
+    )
+    .unwrap();
+    assign(0, &Loc::Id(reg), second, cost::make_mut(&mut speculative.local_state), &shared, &mut solver, info())
+        .unwrap();
+    let newest = speculative.regs().get_last_if_initialized(reg).unwrap().clone();
+    assert_eq!(primop::vector_access(newest, Val::Symbolic(write), &mut solver, info()).unwrap(), Val::I64(11));
+    solver.rollback_transaction(tx);
+
+    let defs = |s: &Solver<B64>| {
+        s.trace().to_vec().iter().filter(|e| matches!(e, Event::Smt(smtlib::Def::DefineConst(..), ..))).count()
+    };
+    let start = defs(&solver);
+    let state = TaskState::new();
+    let result = run_loop(
+        0,
+        TaskId::fresh(),
+        &mut Fraction::one(),
+        PathTimeout::unlimited(),
+        None,
+        &SingleForkSink { queue: &Worker::new_lifo() },
+        &mut frame,
+        &state,
+        &shared,
+        &mut solver,
+    )
+    .unwrap();
+    let Run::Finished(result) = result else { panic!("读取函数必须正常返回") };
+    let count = defs(&solver) - start;
+    eprintln!("发布后跨函数读取（含读事件）新增 {count} 个定义");
+    assert!(count <= 6, "含读事件的一次符号读新增 {count} 个定义");
+    let reference = primop::vector_access(dense, Val::Symbolic(read), &mut solver, info()).unwrap();
+    let value = smt_value(&result, info()).unwrap();
+    let expected = S::Ite(
+        Box::new(S::And(
+            Box::new(S::Var(arm)),
+            Box::new(S::Eq(Box::new(S::Var(write)), Box::new(S::ZeroExtend(58, Box::new(S::Var(read)))))),
+        )),
+        Box::new(smt_i64(7)),
+        Box::new(smt_i64(0)),
+    );
+    // 固定抽样便于复现，每个槽均检查命中、未命中和关闭写守卫。
+    for slot in [0_u64, 63, 31, 29, 3, 40, 43] {
+        for (other, enabled) in [(slot, true), ((slot + 1) % 64, true), (slot, false)] {
+            let tx = solver.start_transaction_with_guard(Some(S::Bool(true)));
+            solver.assert_eq(S::Var(write), smt_i64(slot as i64));
+            solver.assert_eq(S::Var(read), smtlib::bits64(other, 6));
+            solver.assert_eq(S::Var(arm), S::Bool(enabled));
+            assert!(solver.check_sat(info()).is_sat().unwrap());
+            let mut model = Model::new(&solver);
+            let expected = Val::Bits(B64::new(if slot == other && enabled { 7 } else { 0 }, 64));
+            assert_eq!(model.get_val(&reference).unwrap(), expected);
+            assert_eq!(model.get_val(&result).unwrap(), expected);
+            drop(model);
+            solver.rollback_transaction(tx);
+        }
+    }
+    // 全部合法下标及两种臂选择，包括两个端点与相等／不等下标。
+    check_vector_oracle(
+        &mut solver,
+        S::Or(
+            Box::new(S::Neq(Box::new(value.clone()), Box::new(smt_value(&reference, info()).unwrap()))),
+            Box::new(S::Neq(Box::new(value), Box::new(expected))),
+        ),
+    );
+}
