@@ -1045,7 +1045,7 @@ unsafe extern "C" fn z3_error_handler(ctx: Z3_context, code: ErrorCode) {
     {
         return;
     }
-    eprintln!("Error: {}", message.to_string_lossy());
+    println!("Error: {}", message.to_string_lossy());
     std::process::exit(1);
 }
 

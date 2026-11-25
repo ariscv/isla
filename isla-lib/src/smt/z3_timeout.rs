@@ -112,7 +112,7 @@ pub(super) fn program_call<T>(context: Z3_context, call: impl FnOnce() -> T) -> 
     SLOT.with(|slot| {
         {
             let mut active = slot.0.lock().unwrap();
-            if program_control::reason().is_some() {
+            if program_control::stopping() {
                 return None;
             }
             *active = Some(Z3InterruptHandle::from_context(context));
@@ -120,7 +120,7 @@ pub(super) fn program_call<T>(context: Z3_context, call: impl FnOnce() -> T) -> 
         let guard = ActiveCall(&slot.0);
         let value = call();
         drop(guard);
-        program_control::reason().is_none().then_some(value)
+        (!program_control::stopping()).then_some(value)
     })
 }
 

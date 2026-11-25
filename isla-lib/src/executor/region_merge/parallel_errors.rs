@@ -115,5 +115,10 @@ fn check<B: BV>(task: &Task<B>, solver: &Solver<B>, queries: Option<&mut ArmErro
             return Some(SmtResult::Error(cause));
         }
     }
-    solver.check_arm_error(*guard, &task.checkpoint, *location, queries)
+    let result = solver.check_arm_error(*guard, &task.checkpoint, *location, queries);
+    if program_control::interrupted() {
+        Some(SmtResult::Error(SmtError::ProgramStopped))
+    } else {
+        result
+    }
 }

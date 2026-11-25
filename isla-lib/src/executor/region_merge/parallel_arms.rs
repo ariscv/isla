@@ -263,7 +263,11 @@ fn run_b<'ir, B: BV>(
             ArmCost::sample(&cost.body, body.unwrap());
         }
     }
-    result
+    if program_control::interrupted() {
+        Err(ExecError::ProgramStopped)
+    } else {
+        result
+    }
 }
 
 fn guard_available(guard: &smtlib::Exp<Sym>, start: u32, defined: &HashSet<Sym>) -> bool {

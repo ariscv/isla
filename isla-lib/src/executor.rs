@@ -1270,7 +1270,6 @@ fn run<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     shared_state: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
 ) -> Result<(Run<B>, LocalFrame<'ir, B>), (ExecError, LocalFrame<'ir, B>)> {
-    let _checks = program_control::CheckScope::enter(task_state.stopped_paths.is_some());
     task_state.force_regions_validated.get_or_init(|| {
         if let Some(limits) = &task_state.execution_limits {
             if let Err(diagnostic) = validate_force_regions(shared_state, limits) {
@@ -1305,7 +1304,7 @@ fn run<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         shared_state,
         solver,
     );
-    let result = if task_state.stopping() { Err(ExecError::ProgramStopped) } else { result };
+    let result = if program_control::interrupted() { Err(ExecError::ProgramStopped) } else { result };
     if let Some(account) = account {
         let at = Instant::now();
         let cpu = crate::timing::thread_cpu_time();
@@ -1537,6 +1536,8 @@ impl<'ir, 'task, 'collector, B: BV + Send + Sync, R: Send + Sync> MultiRuntime<'
         let mut cfg = Config::new();
         cfg.validation = task.state.validation;
         let ctx = Context::new(cfg);
+        let checks =
+            program_control::CheckScope::enter(task.state.stopped_paths.is_some() && task.frame.arm_error.is_none());
         let mut solver = Solver::from_checkpoint(&ctx, task.checkpoint);
         if let Some((def, event)) = task.fork_cond {
             solver.add_event(event);
@@ -1562,6 +1563,7 @@ impl<'ir, 'task, 'collector, B: BV + Send + Sync, R: Send + Sync> MultiRuntime<'
             self.shared_state,
             &mut solver,
         );
+        drop(checks);
         (self.collector)(tid, task.id, result, self.shared_state, solver, self.collected.as_ref());
         drop(memory_task);
     }
@@ -2297,6 +2299,7 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 }
                 return Ok(result);
             }
+            Err(_) if program_control::interrupted() => return Err(ExecError::ProgramStopped),
             Err(error) => error,
         };
         if let Some(rejection) = instruction
@@ -3992,6 +3995,8 @@ fn start_single_with_timeout<'ir, B: BV, R>(
         let mut cfg = Config::new();
         cfg.validation = task.state.validation;
         let ctx = Context::new(cfg);
+        let checks =
+            program_control::CheckScope::enter(task.state.stopped_paths.is_some() && task.frame.arm_error.is_none());
         let mut solver = Solver::from_checkpoint(&ctx, task.checkpoint);
         if let Some((def, event)) = task.fork_cond {
             solver.add_event(event);
@@ -4010,6 +4015,7 @@ fn start_single_with_timeout<'ir, B: BV, R>(
             shared_state,
             &mut solver,
         );
+        drop(checks);
         collector(0, task.id, result, shared_state, solver, collected);
         drop(memory_task);
     }
@@ -4040,6 +4046,8 @@ fn do_work<'ir, 'task, B: BV, R>(
     let mut cfg = Config::new();
     cfg.validation = task.state.validation;
     let ctx = Context::new(cfg);
+    let checks =
+        program_control::CheckScope::enter(task.state.stopped_paths.is_some() && task.frame.arm_error.is_none());
     let mut solver = Solver::from_checkpoint(&ctx, task.checkpoint);
     if let Some((def, event)) = task.fork_cond {
         solver.add_event(event);
@@ -4058,6 +4066,7 @@ fn do_work<'ir, 'task, B: BV, R>(
         shared_state,
         &mut solver,
     );
+    drop(checks);
     collector(tid, task.id, result, shared_state, solver, collected);
     drop(memory_task);
     task.fraction
@@ -14061,6 +14070,40 @@ fn zcaller(za, zb) {
                 assert!(task.checkpoint.trace().is_some(), "子任务必须携带检查点");
                 self.1.lock().unwrap().push(task.fraction);
             }
+        }
+
+        #[test]
+        fn program_stop_preserves_delivered_error_leaf() {
+            if std::env::var_os("ISLA_TEST_STOPPED_LEAF").is_none() {
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env("ISLA_TEST_STOPPED_LEAF", "1")
+                    .output()
+                    .unwrap();
+                assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+                return;
+            }
+            crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+            let ctx = Context::new(Config::new());
+            let mut solver = Solver::<B64>::new(&ctx);
+            let mut control = program_control::ProgramControl::install();
+            let state = TaskState::new().with_program_control();
+            let mut frame = make_frame(vec![Instr::End]);
+            frame.arm_error = Some((ExecError::AssertionFailure(None, info()), true));
+            control.set_timeout(Instant::now() - Duration::from_secs(1), Duration::from_millis(1));
+            let result = run(
+                0,
+                TaskId::fresh(),
+                &mut Fraction::one(),
+                PathTimeout::unlimited(),
+                None,
+                &CountingSink::default(),
+                &freeze_frame(&frame),
+                &state,
+                &empty_shared_state(),
+                &mut solver,
+            );
+            assert!(matches!(result, Err((ExecError::AssertionFailure(..), _))));
         }
 
         fn assert_rejected(

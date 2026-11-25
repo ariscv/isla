@@ -26,19 +26,24 @@ pub fn reason() -> Option<&'static str> {
 }
 
 thread_local! {
+    static INTERRUPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CHECKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// 仅允许中断探索中的查询。收集器和缓存读回保留独立的验证 Context。
-pub(crate) struct CheckScope(bool);
+/// 探索可以中断。已交付的终态、收集器及缓存读回继续使用完整结果。
+pub(crate) struct CheckScope {
+    checks: bool,
+    interrupted: bool,
+}
 impl CheckScope {
     pub(crate) fn enter(enabled: bool) -> Self {
-        Self(CHECKS.replace(enabled))
+        Self { checks: CHECKS.replace(enabled), interrupted: INTERRUPTED.replace(false) }
     }
 }
 impl Drop for CheckScope {
     fn drop(&mut self) {
-        CHECKS.set(self.0);
+        CHECKS.set(self.checks);
+        INTERRUPTED.set(self.interrupted);
     }
 }
 pub(crate) fn checks_enabled() -> bool {
@@ -46,7 +51,16 @@ pub(crate) fn checks_enabled() -> bool {
 }
 
 pub(crate) fn stopping() -> bool {
-    checks_enabled() && reason().is_some()
+    let stop = checks_enabled() && reason().is_some();
+    if stop {
+        INTERRUPTED.set(true);
+    }
+    stop
+}
+
+// 信号可能恰好在调用完成后送达。只将实际放弃过计算的任务改为 ProgramStopped。
+pub(crate) fn interrupted() -> bool {
+    INTERRUPTED.get()
 }
 
 pub struct ProgramControl {
