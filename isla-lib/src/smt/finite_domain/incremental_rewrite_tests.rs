@@ -365,7 +365,7 @@ fn program_timeout_discards_inflight_rewrite() {
     // 整场时钟和信号处理器属于进程，避免影响同一测试进程中的并行探索。
     const NAME: &str = "smt::finite_domain::incremental_rewrite_tests::program_timeout_discards_inflight_rewrite";
     if std::env::var_os("ISLA_TEST_SIMPLIFY_CHILD").is_none() {
-        for tactic in ["default", "qfaufbv", "substitute"] {
+        for tactic in ["default", "qfaufbv", "substitute", "batch"] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", NAME, "--nocapture"])
                 .env("ISLA_TEST_SIMPLIFY_CHILD", tactic)
@@ -388,16 +388,156 @@ fn program_timeout_discards_inflight_rewrite() {
     }
     let original = term.z3_ast;
     let zero = Ast::mk_bv_u64(&ctx, 64, 0);
+    let roots = [term.mk_eq(&Ast::mk_bv_u64(&ctx, 64, 250_001)), term.mk_eq(&zero)];
     let mut control = ProgramControl::install();
     let _scope = CheckScope::enter(true);
     let started = Instant::now();
     control.set_timeout(started, Duration::from_millis(5));
     if tactic == "substitute" {
         assert!(term.substitute(&one, &zero).is_none());
+    } else if tactic == "batch" {
+        assert!(batch::assigned_bools(&[&roots[0], &roots[1]]).is_none());
     } else {
         assert!(!term.simplify_native());
     }
     eprintln!("{tactic}: rewrite {:?}, deadline 5ms", started.elapsed());
     assert_eq!(term.z3_ast, original, "到限的化简不得替换输入");
     assert!(crate::executor::program_control::reason().is_some());
+}
+
+#[test]
+fn repeated_definition_projection_keeps_candidate_inputs_separate() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    let target = solver.define_const(Ite(Box::new(eq(x, 1)), Box::new(bits64(9, 8)), Box::new(Var(y))), info);
+    let prefix = PathConditions::new(&solver).unwrap();
+    for n in [1, 2, 1, 0] {
+        let expected = (n == 1).then(|| bits64(9, 8));
+        for repeat in [false, true] {
+            let mut projected = HashMap::from([(x, Some(bits64(n, 8)))]);
+            AST_SIMPLIFY_CALLS.set(0);
+            assert_eq!(solver.project_finite_definition(target, &prefix, &mut projected), expected);
+            if repeat {
+                assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "同一定义和候选的二次投影应复用结果");
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_folds_decided_disjunct_among_symbolic_operands() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    let original = solver.translate_exp(&Or(Box::new(eq(y, 7)), Box::new(Not(Box::new(eq(x, 9))))));
+    let anchor = solver.translate_exp(&Var(x));
+    let rewrites = rewrites::Rewrites::new(&ctx);
+    for n in [1, 9] {
+        let candidate = Ast::mk_bv_u64(&ctx, 8, n);
+        let pairs = [(anchor.z3_ast, candidate.z3_ast)];
+        let mut deps = rewrites::InputDependencies::new([(0, anchor.z3_ast)].into_iter());
+        let (unchanged, truth, residual) = reference_narrow(&original, &pairs);
+        AST_SIMPLIFY_CALLS.set(0);
+        let (new_unchanged, new_truth, new_residual) = rewrites.narrow(&pairs, &original, &mut deps).unwrap();
+        assert_eq!((new_unchanged, new_truth, new_residual.z3_ast), (unchanged, truth, residual.z3_ast));
+        if n == 1 {
+            assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "代入后已成立的析取应直接得到真");
+        }
+    }
+}
+
+#[test]
+fn narrow_reuses_decided_boolean_subgraphs_below_nested_guards() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let x = solver.declare_bitvector(8, SourceLoc::unknown());
+    let open = solver.declare_bitvector(8, SourceLoc::unknown());
+    let free = solver.translate_exp(&Var(open));
+    let anchor = solver.translate_exp(&Var(x));
+    let value = Ast::mk_bv_u64(&ctx, 8, 7);
+    let shared = (0..16).fold(anchor.mk_eq(&value), |inner, i| inner.mk_or(&free.mk_eq(&Ast::mk_bv_u64(&ctx, 8, i))));
+    let rewrites = rewrites::Rewrites::new(&ctx);
+    let pairs = [(anchor.z3_ast, value.z3_ast)];
+    let mut deps = rewrites::InputDependencies::new([(0, anchor.z3_ast)].into_iter());
+    for i in 0..16 {
+        let guard = shared.mk_or(&free.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 32 + i)));
+        let (unchanged, truth, expected) = reference_narrow(&guard, &pairs);
+        AST_SIMPLIFY_CALLS.set(0);
+        let (same, actual, residual) = rewrites.narrow(&pairs, &guard, &mut deps).unwrap();
+        assert_eq!((same, actual, residual.z3_ast), (unchanged, truth, expected.z3_ast));
+        assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "同组断言应共享子式的真值");
+    }
+}
+
+#[test]
+fn definition_projection_across_queries_retains_alternating_assignments() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    let target = solver.define_const(Ite(Box::new(eq(x, 1)), Box::new(bits64(9, 8)), Box::new(Var(y))), info);
+    for round in 0..2 {
+        for n in [1, 2] {
+            let prefix = PathConditions::new(&solver).unwrap();
+            let mut assigned = HashMap::from([(x, Some(bits64(n, 8)))]);
+            AST_SIMPLIFY_CALLS.set(0);
+            assert_eq!(
+                solver.project_finite_definition(target, &prefix, &mut assigned),
+                (n == 1).then(|| bits64(9, 8))
+            );
+            if round == 1 {
+                assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "另一候选和新增断言不改变本候选的定义投影");
+            }
+        }
+        solver.assert(eq(y, 5));
+    }
+}
+
+#[test]
+fn projections_discard_bindings_replaced_after_rollback() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let first = solver.start_transaction();
+    let y = solver.define_const(bits64(3, 8), info);
+    let expr = Ite(Box::new(eq(x, 1)), Box::new(Var(y)), Box::new(bits64(0, 8)));
+    let target = solver.define_const(expr.clone(), info);
+    let project = |solver: &Solver<B64>| {
+        let prefix = PathConditions::new(solver).unwrap();
+        solver.project_finite_definition(target, &prefix, &mut HashMap::from([(x, Some(bits64(1, 8)))]))
+    };
+    assert_eq!(project(&solver), Some(bits64(3, 8)));
+    solver.rollback_transaction(first);
+    let second = solver.start_transaction();
+    solver.add(Def::DefineConst(y, bits64(7, 8)));
+    solver.add(Def::DefineConst(target, expr));
+    assert_eq!(project(&solver), Some(bits64(7, 8)));
+    solver.rollback_transaction(second);
+}
+
+#[test]
+fn projection_rechecks_extract_after_ite_reference_counts_change() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let [a, b, c] = std::array::from_fn(|_| solver.declare_const(Ty::Bool, info));
+    let choice = |g, a, b| Ite(Box::new(Var(g)), Box::new(a), Box::new(b));
+    let arms = |x: Exp<Sym>| [choice(a, x.clone(), bits64(0x25, 8)), choice(b, bits64(0x35, 8), x)];
+    let [left, right] = arms(Var(x));
+    let target = solver.define_const(Extract(2, 0, Box::new(choice(c, left, right))), info);
+    let prefix = PathConditions::new(&solver).unwrap();
+    let project =
+        || solver.project_finite_definition(target, &prefix, &mut HashMap::from([(x, Some(bits64(0x15, 8)))]));
+    let pins = arms(bits64(0x15, 8)).map(|expr| solver.translate_exp(&expr));
+    assert_eq!(project(), None);
+    drop(pins);
+    assert_eq!(project(), Some(bits64(5, 3)));
 }

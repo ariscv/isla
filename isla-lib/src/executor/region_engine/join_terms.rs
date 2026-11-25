@@ -109,7 +109,10 @@ impl<B: BV> MergeTerms<B> for Terms<'_, '_, B> {
         self.operations.push(Operation::Fact(exp));
     }
 
-    fn assume_reg(&mut self, reg: Name, value: Val<B>) {
+    fn assume_reg(&mut self, reg: Name, mut value: Val<B>) {
+        // 定义在计划中占号，发布事件时才分配会与后续计划符号冲突。
+        crate::primop_util::materialize_overlays(&mut value, self, SourceLoc::unknown())
+            .expect("向量初值必须能在汇合计划内展开");
         self.operations.push(Operation::AssumeReg(reg, value));
     }
 

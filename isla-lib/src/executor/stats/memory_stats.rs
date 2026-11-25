@@ -192,6 +192,15 @@ pub fn value_heap_bytes<B: BV>(value: &Val<B>) -> usize {
     match value {
         Val::String(s) => s.capacity(),
         Val::MixedBits(v) => v.capacity() * size_of::<crate::ir::BitsSegment<B>>(),
+        Val::OverlayVector(v) => {
+            // 与普通向量一样统计逻辑载荷，共享基值按当前值计入。
+            size_of::<crate::ir::OverlayVector<B>>()
+                + size_of::<Vec<Val<B>>>()
+                + v.base.capacity() * size_of::<Val<B>>()
+                + v.base.iter().map(value_heap_bytes).sum::<usize>()
+                + v.writes.capacity() * size_of::<crate::ir::VectorWrite<B>>()
+                + v.writes.iter().map(|write| value_heap_bytes(&write.value)).sum::<usize>()
+        }
         Val::Vector(v) | Val::List(v) => {
             v.capacity() * size_of::<Val<B>>() + v.iter().map(value_heap_bytes).sum::<usize>()
         }

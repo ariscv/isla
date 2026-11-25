@@ -385,16 +385,20 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             for fixed in &evaluated.fixed {
                 projected.insert(fixed.sym, Some(Exp::Bool(fixed.truth)));
             }
-            for &(sym, node) in &predicates {
-                if let Some(value) = evaluated.values.get(&node) {
-                    let Some(truth) = required_constant(value.clone().structural_bool(), "已求值的布尔节点必须为常量")
-                    else {
-                        return false;
-                    };
-                    projected.insert(sym, Some(Exp::Bool(truth)));
-                }
+            let (symbols, roots): (Vec<_>, Vec<_>) = predicates
+                .iter()
+                .filter_map(|(sym, node)| evaluated.values.get(node).map(|value| (*sym, value)))
+                .unzip();
+            let Some(truths) = batch::assigned_bools(&roots) else {
+                return false;
+            };
+            for (sym, truth) in symbols.into_iter().zip(truths) {
+                projected.insert(sym, Some(Exp::Bool(truth)));
             }
-            possible[index] = !self.solver.transaction_conditions.iter().rev().any(|guard| {
+            let contradicted = self.solver.transaction_conditions.iter().rev().any(|guard| {
+                if stopping() {
+                    return true;
+                }
                 let reduced = guard
                     .map_var(&mut |sym| {
                         Ok::<_, std::convert::Infallible>(
@@ -406,6 +410,10 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                     .unwrap();
                 self.solver.translate_exp(&reduced).structural_bool() == Some(false)
             });
+            if stopping() {
+                return false;
+            }
+            possible[index] = !contradicted;
             !possible.iter().all(|&v| v)
         });
         if stopping() {

@@ -5,6 +5,9 @@ use smtlib::Exp::{And, Eq, Not, Var};
 fn contains_poison<B: BV>(value: &Val<B>) -> bool {
     match value {
         Val::Poison => true,
+        Val::OverlayVector(vector) => {
+            vector.base.iter().any(contains_poison) || vector.writes.iter().any(|write| contains_poison(&write.value))
+        }
         Val::Ctor(_, payload) => contains_poison(payload),
         Val::Struct(fields) | Val::SymbolicCtor(_, fields) => fields.values().any(contains_poison),
         Val::List(values) | Val::Vector(values) => values.iter().any(contains_poison),
@@ -79,7 +82,7 @@ pub(super) fn prepare_local<'slot, 'ir, B: BV>(
     b: &mut Option<Cow<'slot, UVal<'ir, B>>>,
     uninit_is_poison: bool,
     condition: Sym,
-    solver: &dyn crate::primop_util::merge_terms::MergeTerms<B>,
+    solver: &mut dyn crate::primop_util::merge_terms::MergeTerms<B>,
     reads_guarded: impl Fn(Option<(&[SlotProjection], Name)>) -> bool,
 ) -> Option<&'ir Ty<Name>> {
     match (a.as_deref(), b.as_deref()) {
@@ -94,6 +97,9 @@ pub(super) fn prepare_local<'slot, 'ir, B: BV>(
                 let slot = slot.as_mut().unwrap();
                 if matches!(slot.as_ref(), UVal::Init(value) if contains_poison(value)) {
                     let UVal::Init(value) = slot.to_mut() else { unreachable!() };
+                    // 活动性判定以具体元素投影为单位，不能把写日志的位置当作向量下标。
+                    crate::primop_util::materialize_overlays(value, solver, SourceLoc::unknown())
+                        .expect("含 Poison 的写日志必须能展开");
                     prune_inactive(value, &guard, &mut Vec::new(), solver, &|path, ctor| {
                         reads_guarded(Some((path, ctor)))
                     });

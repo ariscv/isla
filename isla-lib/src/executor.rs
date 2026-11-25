@@ -268,6 +268,7 @@ fn get_loc_and_initialize<'ir, B: BV>(
             let vector =
                 get_loc_and_initialize(loc, local_state, shared_state, solver, &mut Vec::new(), info, for_write)?;
             match vector {
+                Val::OverlayVector(_) => primop::vector_access(vector, Val::I128(i128::from(*index)), solver, info)?,
                 Val::Vector(values) => {
                     values.into_iter().nth(*index as usize).ok_or(ExecError::OutOfBounds("约束的向量下标"))?
                 }
@@ -615,10 +616,11 @@ fn write_register_from_vector<'ir, B: BV>(
         ConcreteIndex(i) => {
             // This unwrap should be same as all register references must point to value registers
             region_merge::record_write(local_state, regs[i], true)?;
-            local_state.regs.assign(regs[i], value.clone(), shared_state);
             if local_state.speculative_access.is_none() {
-                solver.add_event(Event::WriteReg(regs[i], Vec::new(), value));
+                crate::primop_util::materialize_overlays(&mut value, solver, info)?;
+                solver.add_event(Event::WriteReg(regs[i], Vec::new(), value.clone()));
             }
+            local_state.regs.assign(regs[i], value, shared_state);
         }
         SymbolicIndex(i) => {
             if regs.iter().any(|reg| local_state.regs.is_relaxed(*reg) || local_state.regs.has_old_writes(*reg)) {
@@ -742,6 +744,9 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                 concrete_values::resolve
             };
             for value in &mut args {
+                if !matches!(op, Op::Bvaccess) {
+                    crate::primop_util::materialize_overlays(value, solver, info)?;
+                }
                 resolve(value, &local_state.concrete_choices, solver, info)?;
                 if !matches!(
                     op,
@@ -831,8 +836,12 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                 Val::SymbolicCtor(tag, mut possibilities) => match possibilities.remove(ctor_a) {
                     Some(v) => {
                         let defer_ctor_checks = crate::config::RegionOptions::current().defer_ctor_checks;
+                        let matches_tag = smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(tag)), Box::new(ctor_a.to_smt()));
                         if (defer_ctor_checks || !speculative || !solver.region_queries_deferred())
-                            && solver.path_implies_tag(tag, *ctor_a)
+                            && (solver.path_implies_tag(tag, *ctor_a)
+                                || (solver.validates_candidates()
+                                    && !solver.region_queries_deferred()
+                                    && solver.latest_guard_matches(&matches_tag)))
                         {
                             // 标签来自当前到达域；延迟模式继续由原出口认证整条路径。
                             if let Some(result) = solver.check_sat_for_arm(info) {
@@ -848,7 +857,6 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                             );
                             return Ok(Owned(v));
                         }
-                        let matches_tag = smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(tag)), Box::new(ctor_a.to_smt()));
                         if speculative
                             && solver.defer_safety_check(&matches_tag, defer_ctor_checks, "ctor_obligation", info)
                         {
@@ -895,15 +903,17 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                 },
 
                 non_struct => {
+                    let mut observed = non_struct.into_owned();
+                    crate::primop_util::materialize_overlays(&mut observed, solver, info)?;
                     return Err(ExecError::Type(
                         format!(
                             "When accessing field {} struct expression {:?} did not evaluate to a struct, instead {}",
                             shared_state.symtab.to_str(*field),
                             exp,
-                            non_struct.as_ref().to_string(shared_state)
+                            observed.to_string(shared_state)
                         ),
                         info,
-                    ))
+                    ));
                 }
             }
         }
@@ -974,6 +984,7 @@ fn assign_with_accessor<'ir, B: BV>(
                 local_state.lets.insert(*id, UVal::Init(v));
             } else {
                 if !shared_state.untraced_registers.contains(id) && local_state.speculative_access.is_none() {
+                    crate::primop_util::materialize_overlays(&mut v, solver, info)?;
                     solver.add_event(Event::WriteReg(*id, accessor.to_vec(), v.clone()))
                 }
                 local_state.regs.assign(*id, v, shared_state);
@@ -1329,6 +1340,16 @@ fn run<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             shared_state,
         );
     }
+    // 后态只在完成路径和交付的错误叶可供缓存、样本和外部状态收集器读取。
+    if matches!(&result, Ok(Run::Finished(value)) if !matches!(value, Val::Poison)) || frame.arm_error().is_some() {
+        frame.regs_mut().materialize_post_state(solver, SourceLoc::unknown());
+        frame.region_merge_records.materialize_reads(0, solver);
+        if frame.get_exception().is_some_and(|(value, _)| value.contains_overlay_vector()) {
+            let Some(UVal::Init(value)) = frame.lets_mut().get_mut(&CURRENT_EXCEPTION) else { unreachable!() };
+            crate::primop_util::materialize_overlays(value, solver, SourceLoc::unknown())
+                .expect("异常载荷中的向量必须能展开");
+        }
+    }
     // collector 可能用完成帧继续执行，必须连同最后一次 fork 之后的 SMT 调用一起保留。
     frame.capture_path_smt_stats();
     #[cfg(feature = "tracetool")]
@@ -1362,6 +1383,11 @@ trait ForkSink<'ir, 'task, B: BV> {
 
     fn arm_scheduler(&self) -> Option<region_arm::Scheduler<'_, 'ir, B>> {
         None
+    }
+
+    /// 恢复另一编码入口的同一段续执行，不产生 Sail Fork 事件。
+    fn submit_entry_continuation(&self, task: Task<'ir, 'task, B>) {
+        self.submit(task);
     }
 
     /// 错误叶跟随祖先区域事务，直到根区域提交才进入任务队列。
@@ -2498,6 +2524,38 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             report_path_timeout(tid, timeout, frame, shared_state);
             return Err(ExecError::Timeout);
         }
+        if frame.at_shared_entry_boundary() {
+            assert!(frame.region_execution.is_none(), "共用访存返回后应回到原执行入口");
+            // 原符号在共用访存结束前未参与执行。恢复入口身份和约束后继续正常执行，
+            // 这次调度不产生 Sail 分支或 guard，也不消耗分支额度。
+            let (mut unsigned, signedness) = frame.detach_unsigned_entry().unwrap();
+            let (signed_sat, unsigned_sat) = solver.shared_entry_feasibility(signedness);
+            let predicate = smtlib::Exp::Var(signedness);
+            match (signed_sat.is_sat()?, unsigned_sat.is_sat()?) {
+                (false, false) => return Ok(Run::Dead),
+                (true, false) => solver.assert(smtlib::Exp::Not(Box::new(predicate))),
+                (false, true) => {
+                    *frame = unsigned;
+                    solver.assert(predicate);
+                }
+                (true, true) => {
+                    let info = SourceLoc::unknown();
+                    unsigned.capture_path_smt_stats();
+                    let unsigned_checkpoint = checkpoint(solver).with_assertion(predicate.clone(), info);
+                    solver.assert(smtlib::Exp::Not(Box::new(predicate)));
+                    task_fraction.halve();
+                    fork_sink.submit_entry_continuation(Task {
+                        id: task_id,
+                        fraction: task_fraction.clone(),
+                        frame: freeze_frame(&unsigned),
+                        checkpoint: unsigned_checkpoint,
+                        fork_cond: None,
+                        state: task_state,
+                        stop_conditions,
+                    });
+                }
+            }
+        }
         path_account::step(frame.function_name, frame.pc);
 
         if last_z3_reset.elapsed() > Duration::from_millis(500) {
@@ -2943,6 +3001,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 } else {
                     symbolic_length::eval_operands([arg], frame, shared_state, solver, *info)?
                 };
+                if !std::ptr::fn_addr_eq(*f, primop::length::<B> as primop::Unary<B>) {
+                    crate::primop_util::materialize_overlays(&mut args[0], solver, *info)?;
+                }
                 if !primop::sym_bits::supports_unary(*f) {
                     primop::sym_bits::concretize(&mut args[0], solver, *info)?;
                 }
@@ -3024,6 +3085,11 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 } else {
                     symbolic_length::eval_operands([arg1, arg2], frame, shared_state, solver, *info)?
                 };
+                if !std::ptr::fn_addr_eq(*f, primop::vector_access::<B> as primop::Binary<B>) {
+                    for value in &mut args {
+                        crate::primop_util::materialize_overlays(value, solver, *info)?;
+                    }
+                }
                 if compares_bits {
                     for value in &mut args {
                         concrete_values::resolve_non_bit_choices(
@@ -3111,6 +3177,11 @@ fn run_loop_inner<'ir, 'task, B: BV>(
 
             Instr::PrimopVariadic(loc, f, args, info) => {
                 let mut args = symbolic_length::eval_operands(args, frame, shared_state, solver, *info)?;
+                if !std::ptr::fn_addr_eq(*f, primop::vector_update::<B> as primop::Variadic<B>) {
+                    for value in &mut args {
+                        crate::primop_util::materialize_overlays(value, solver, *info)?;
+                    }
+                }
                 if !primop::sym_bits::supports_variadic(*f) {
                     for value in &mut args {
                         primop::sym_bits::concretize(value, solver, *info)?;
@@ -3208,6 +3279,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                             let mut operands =
                                 symbolic_length::eval_operands(args, frame, shared_state, solver, *info)?;
                             for value in &mut operands {
+                                if *f != INTERNAL_VECTOR_UPDATE {
+                                    crate::primop_util::materialize_overlays(value, solver, *info)?;
+                                }
                                 primop::sym_bits::concretize(value, solver, *info)?;
                             }
                             Some(operands)
@@ -3402,7 +3476,11 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                             }
                         }
                         if frame.local_state.should_probe(shared_state, f) {
-                            log_from!(tid, log::PROBE, probe::call_info(*f, &args, shared_state, *info));
+                            let mut observed = args.clone();
+                            for value in &mut observed {
+                                crate::primop_util::materialize_overlays(value, solver, *info)?;
+                            }
+                            log_from!(tid, log::PROBE, probe::call_info(*f, &observed, shared_state, *info));
                             probe::args_info(tid, &args, shared_state, solver)
                         }
 
@@ -3562,6 +3640,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     };
 
                     if frame.stack_call.is_none() {
+                        crate::primop_util::materialize_overlays(&mut value, solver, SourceLoc::unknown())?;
                         concrete_values::resolve_non_bit_choices(
                             &mut value,
                             &frame.local_state.concrete_choices,
@@ -3575,10 +3654,12 @@ fn run_loop_inner<'ir, 'task, B: BV>(
 
                     if frame.local_state.should_probe(shared_state, &frame.function_name) {
                         let symbol = zencode::decode(shared_state.symtab.to_str(frame.function_name));
+                        let mut observed = value.clone();
+                        crate::primop_util::materialize_overlays(&mut observed, solver, SourceLoc::unknown())?;
                         log_from!(
                             tid,
                             log::PROBE,
-                            &format!("Returning {} = {}", symbol, value.to_string(shared_state))
+                            &format!("Returning {} = {}", symbol, observed.to_string(shared_state))
                         );
                         probe::args_info(tid, std::slice::from_ref(&value), shared_state, solver)
                     }
@@ -12357,6 +12438,8 @@ mod tests {
                     info(),
                 )
                 .unwrap();
+                let mut result = result;
+                crate::primop_util::materialize_overlays(&mut result, &mut solver, info()).unwrap();
                 let Val::Vector(values) = result else { panic!("必须返回向量") };
                 for candidate in [0, 1] {
                     let selected = smtlib::Exp::Eq(
@@ -16542,7 +16625,8 @@ fn zmemreadfork(zu) {
                         &mut frame,
                         info(),
                     );
-                    let actual = actual.unwrap();
+                    let mut actual = actual.unwrap();
+                    crate::primop_util::materialize_overlays(&mut actual, &mut solver, info()).unwrap();
                     let Val::Vector(items) = actual else { panic!("向量更新必须返回向量") };
                     for (i, item) in items.into_iter().enumerate() {
                         let selected = smtlib::Exp::Eq(

@@ -423,6 +423,51 @@ impl<B: BV> Checkpoint<B> {
         }
     }
 
+    /// 将新增约束及输出投影到共同基点的符号，供不同编码分支比较。
+    /// 编码若引入新的自由符号，则没有可直接在基点重放的公式。
+    pub fn project_smt_suffix(&self, base: &Self, output: Exp<Sym>) -> Option<(Exp<Sym>, Exp<Sym>)> {
+        let mut definitions = std::collections::HashMap::new();
+        let mut assertions = Vec::new();
+        let mut cursor = &self.trace;
+        while !Arc::ptr_eq(cursor, &base.trace) {
+            let segment = cursor.as_ref().as_ref().expect("候选 checkpoint 缺少共同基点祖先");
+            for event in segment.head_events() {
+                match event {
+                    Event::Smt(Def::DefineConst(sym, exp), ..) => {
+                        definitions.insert(*sym, exp);
+                    }
+                    Event::Smt(Def::Assert(exp), ..) => assertions.push(exp),
+                    _ => (),
+                }
+            }
+            cursor = &segment.tail;
+        }
+        let guard = assertions.into_iter().rev().fold(Exp::Bool(true), |guard, assertion| {
+            Exp::And(Box::new(assertion.clone_expand(&definitions)), Box::new(guard))
+        });
+        let output = output.clone_expand(&definitions);
+        let is_projected = |exp: &Exp<Sym>| {
+            let mut valid = true;
+            exp.clone().modify(&mut |part| match part {
+                Exp::Var(sym) | Exp::App(sym, _) if sym.as_u32() >= base.next_var => valid = false,
+                _ => (),
+            });
+            valid
+        };
+        (is_projected(&guard) && is_projected(&output)).then_some((guard.eval(), output))
+    }
+
+    /// 把一条已验证的入口约束加到共享检查点，保留公共迹与符号声明。
+    pub fn with_assertion(&self, assertion: Exp<Sym>, info: SourceLoc) -> Self {
+        let mut trace = Trace::new();
+        trace.checkpoints = self.num;
+        trace.tail = self.trace.clone();
+        trace.head.push(Event::Smt(Def::Assert(assertion), DefAttrs::default(), info));
+        let mut point = trace.checkpoint(self.next_var);
+        point.cycles = self.cycles;
+        point
+    }
+
     /// 将辅助 checkpoint 从 base 开始新增的事件接到完整执行 checkpoint。
     pub fn with_suffix_from(&self, base: &Self, candidate: &Self) -> Self {
         assert_eq!(self.next_var, base.next_var, "执行与辅助基点的符号编号不一致");
@@ -2486,6 +2531,32 @@ impl<'ctx, B: BV> Model<'ctx, B> {
             Poison => Ok(Poison),
 
             // 递归处理复合类型
+            OverlayVector(vector) => {
+                let mut slots: Vec<_> = vector.base.iter().collect();
+                for write in &vector.writes {
+                    if let Some(guard) = write.guard {
+                        match self.get_val(&Symbolic(guard))? {
+                            Bool(false) => continue,
+                            Bool(true) => (),
+                            _ => unreachable!("写日志的守卫必须是布尔值"),
+                        }
+                    }
+                    let slot = match write.index {
+                        crate::ir::VectorIndex::Concrete(i) => i,
+                        crate::ir::VectorIndex::Symbolic(index) => {
+                            let bits = match self.get_var(index)? {
+                                ModelVal::Exp(Exp::Bits(bits)) => bits,
+                                ModelVal::Exp(Exp::Bits64(bits)) => bits.to_vec(),
+                                _ => unreachable!("向量下标必须是位向量"),
+                            };
+                            usize::try_from(crate::primop::i128_from_model_bits(&bits).expect("下标超出整数范围"))
+                                .expect("下标必须能表示为 usize")
+                        }
+                    };
+                    slots[slot] = &write.value;
+                }
+                Ok(Vector(slots.into_iter().map(|v| self.get_val(v)).collect::<Result<_, _>>()?))
+            }
             Vector(vals) => {
                 let mut new_vals = Vec::with_capacity(vals.len());
                 for val in vals {
@@ -3331,15 +3402,44 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         rewrite::apply(ast, self.ctx.solver_options.bv_rewrite)
     }
 
+    /// 取零扩展新增的高位时，不必先把整个绑定展开成 concat。
+    /// 只在构造定义时使用，公开的结构读取和臂重放仍保留原来的 AST。
+    fn definition_ast(&self, exp: &Exp<Sym>) -> Ast<'ctx> {
+        if let Exp::Extract(hi, lo, operand) = exp {
+            if let Exp::Var(sym) = operand.as_ref() {
+                if !self.replaying_arm_entry && self.ctx.has_unbounded_rewriting() {
+                    let value = self.decls[sym].current_ast();
+                    if let Some(zero) = value.zero_extension_slice(*hi, *lo) {
+                        return zero;
+                    }
+                }
+            }
+        }
+        self.translate_exp(exp)
+    }
+
     fn z3_assert(&mut self, exp: &Exp<Sym>) {
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::ReplayAssert,
         );
         let _ = &cost_scope;
         crate::executor::stats::region_cost::count(crate::executor::stats::region_cost::Category::ReplayAssert, 1, 0);
-        let mut ast = self.translate_exp(exp);
-        // B 臂的入口只需恢复等价的断言。原生求解器在消费这些 AST 时处理它们。
-        if !self.replaying_arm_entry || self.replay_assertions.is_none() {
+        // 只有直接交给原生求解器的断言只消费真值。缓冲断言还要供事务、
+        // 结构查询和重放读取；有界上下文也保留原来的化简及失败行为。
+        let native =
+            self.replay_assertions.is_none() && !self.replaying_arm_entry && self.ctx.has_unbounded_rewriting();
+        let mut ast = match dedup::literal(exp).filter(|_| native) {
+            Some((sym, positive)) => {
+                let value = self.decls[&sym].current_ast();
+                if positive {
+                    value
+                } else {
+                    value.mk_not()
+                }
+            }
+            None => self.translate_exp(exp),
+        };
+        if !native && (!self.replaying_arm_entry || self.replay_assertions.is_none()) {
             ast.simplify();
         }
         if let Some(assertions) = &mut self.replay_assertions {
@@ -3423,7 +3523,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     }
                 }
                 // 翻译时冻结操作数的绑定，重放保留未折叠的原始表达式。
-                let ast = self.translate_exp(exp);
+                let ast = self.definition_ast(exp);
                 let keep_replay = self.replaying_arm_entry && self.replay_assertions.is_some();
                 let binding = ConstBinding::new(ast, true, keep_replay);
                 self.bind_constant(*v, binding);
@@ -3643,7 +3743,44 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 保存点内的全部事件共用缓冲出口；只有最外层提交才发布到迹。
-    pub fn add_event(&mut self, event: Event<B>) {
+    pub fn add_event(&mut self, mut event: Event<B>) {
+        // 所有携带执行值的事件在入迹前展开向量，定义与事件落在同一事务。
+        let mut materialize = |value: &mut Val<B>| {
+            crate::primop_util::materialize_overlays(value, self, SourceLoc::unknown())
+                .expect("已验证的向量写日志必须能在事件出口展开");
+        };
+        match &mut event {
+            Event::ReadReg(_, _, value)
+            | Event::WriteReg(_, _, value)
+            | Event::AssumeReg(_, _, value)
+            | Event::Instr(value)
+            | Event::Branch { address: value }
+            | Event::AddressAnnounce { address: value } => materialize(value),
+            Event::Abstract { args, return_value, .. }
+            | Event::AssumeFun { args, return_value, .. }
+            | Event::UseFunAssumption { args, return_value, .. } => {
+                for value in args {
+                    materialize(value);
+                }
+                materialize(return_value);
+            }
+            Event::ReadMem { value, read_kind, address, tag_value, .. }
+            | Event::WriteMem { data: value, write_kind: read_kind, address, tag_value, .. } => {
+                materialize(read_kind);
+                materialize(address);
+                materialize(value);
+                if let Some(tag) = tag_value {
+                    materialize(tag);
+                }
+            }
+            Event::Smt(..)
+            | Event::Fork(..)
+            | Event::Merge(..)
+            | Event::Cycle
+            | Event::Function { .. }
+            | Event::MarkReg { .. }
+            | Event::Assume(_) => (),
+        }
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::EventBuffer,
         );
@@ -3800,6 +3937,37 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     pub fn exploration_on_unknown(&self) -> Option<crate::config::PathFailureAction> {
         (!self.ctx.validation).then_some(self.ctx.solver_options.on_unknown)
+    }
+
+    /// 恢复两个原编码时，只额外检查依赖符号位的路径。其余路径的两支与公共前缀
+    /// 等可满足，沿用正常终态或错误叶的可行性检查。
+    pub fn shared_entry_feasibility(&mut self, sign: Sym) -> (SmtResult, SmtResult) {
+        assert!(self.savepoints.is_empty(), "共享入口必须在区域事务提交后恢复");
+        let unsigned = Exp::Var(sign);
+        if let Some(value) = self.structural_bool(&unsigned) {
+            return if value { (Unsat, Sat) } else { (Sat, Unsat) };
+        }
+        let mut needed = HashSet::default();
+        let mut depends_on_sign = false;
+        for event in self.trace.events_rev() {
+            match event {
+                Event::Smt(Def::Assert(assertion), ..) => assertion.collect_variables(&mut needed),
+                Event::Smt(Def::DefineConst(sym, exp), ..) if needed.remove(sym) => exp.collect_variables(&mut needed),
+                Event::Smt(Def::DeclareConst(sym, _), ..) if *sym == sign => break,
+                _ => (),
+            }
+            if needed.contains(&sign) {
+                depends_on_sign = true;
+                break;
+            }
+        }
+        if !depends_on_sign {
+            return (Sat, Sat);
+        }
+
+        let info = SourceLoc::unknown();
+        let signed = Exp::Not(Box::new(unsigned.clone()));
+        (self.check_sat_with(&signed, info), self.check_sat_with(&unsigned, info))
     }
 
     pub fn branch_checks_skipped(&self) -> bool {
@@ -4702,6 +4870,27 @@ mod tests {
     use super::Def::*;
     use super::Exp::*;
     use super::*;
+
+    #[test]
+    fn shared_entry_restores_only_satisfiable_signedness_sides() {
+        configure_tastic(Tactic::Qfaufbv);
+        let loc = SourceLoc::unknown();
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let sign = solver.declare_const(Ty::Bool, loc);
+        let other = solver.declare_const(Ty::Bool, loc);
+        let alias = solver.define_const(Exp::Not(Box::new(Exp::Var(sign))), loc);
+
+        // 引用符号位的定义尚未进入任何路径断言，两个编码保持可行。
+        solver.assert(Exp::Var(other));
+        let independent = checkpoint(&mut solver);
+        assert_eq!(solver.shared_entry_feasibility(sign), (Sat, Sat));
+
+        // 约束通过定义间接限制符号位，不能恢复已经不可达的无符号编码。
+        let mut pinned = Solver::from_checkpoint(&ctx, independent);
+        pinned.assert(Exp::Var(alias));
+        assert_eq!(pinned.shared_entry_feasibility(sign), (Sat, Unsat));
+    }
 
     #[cfg(not(feature = "smtperf"))]
     #[test]

@@ -327,6 +327,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
             let partition = match op {
                 "vector_access" | "vector_update" => {
                     let len = match &operands[0] {
+                        Val::OverlayVector(vector) => u64::try_from(vector.base.len()).unwrap(),
                         Val::Vector(values) => u64::try_from(values.len()).unwrap(),
                         bits => u64::from(crate::primop_util::length_bits(bits, solver, info)?),
                     };
@@ -562,6 +563,9 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                             .then_some(0..=i128::from(max))
                     }
                     ("slice_internal", _, _) => Some(0..=i128::from(u32::MAX)),
+                    ("vector_access" | "vector_update", 1, [Val::OverlayVector(vector), ..]) => {
+                        Some(0..=i128::try_from(vector.base.len()).unwrap() - 1)
+                    }
                     ("vector_access" | "vector_update", 1, [Val::Vector(elements), ..]) => {
                         Some(0..=i128::try_from(elements.len()).unwrap() - 1)
                     }

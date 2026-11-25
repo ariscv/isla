@@ -317,10 +317,44 @@ pub struct Iter<'a, 'ir, B> {
     iterator: hash_map::Iter<'a, Name, Register<'ir, B>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXPANDED_REGISTER_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'ir, B: BV> RegisterBindings<'ir, B> {
     pub(crate) fn remap_symbols(&mut self, remap: &crate::smt::SymRemap) {
         for register in cost::make_mut(&mut self.map).values_mut() {
             register.remap_symbols(remap);
+        }
+    }
+
+    /// 覆写表示时保留 relaxed 寄存器的历史和初始化条件。
+    pub(crate) fn materialize_last_write(&mut self, name: Name, solver: &mut Solver<B>, info: SourceLoc) {
+        if !self.get_last_if_initialized(name).is_some_and(Val::contains_overlay_vector) {
+            return;
+        }
+        #[cfg(test)]
+        EXPANDED_REGISTER_WRITES.set(EXPANDED_REGISTER_WRITES.get() + 1);
+        let register = cost::make_mut(&mut self.map).get_mut(&name).unwrap();
+        let RelaxedVal::Init { last_write, last_read, .. } = &mut register.value else { unreachable!() };
+        let same_read = last_read.as_ref() == Some(last_write);
+        crate::primop_util::materialize_overlays(last_write, solver, info)
+            .expect("已验证的向量写日志必须能在寄存器出口展开");
+        if same_read {
+            *last_read = Some(last_write.clone());
+        }
+    }
+
+    pub(crate) fn materialize_post_state(&mut self, solver: &mut Solver<B>, info: SourceLoc) {
+        let changed: Vec<_> = self
+            .iter()
+            .filter_map(|(name, reg)| {
+                reg.read_last_if_initialized().is_some_and(Val::contains_overlay_vector).then_some(*name)
+            })
+            .collect();
+        for name in changed {
+            self.materialize_last_write(name, solver, info);
         }
     }
 
@@ -528,6 +562,12 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
                         }
                     },
                 };
+                let mut projected;
+                if !projections.is_empty() && value.contains_overlay_vector() {
+                    projected = value.clone();
+                    crate::primop_util::materialize_overlays(&mut projected, solver, info)?;
+                    value = &projected;
+                }
                 for projection in projections.into_iter().rev() {
                     value = match (projection, value) {
                         (Loc::Field(_, field), Val::Struct(members)) => members.get(field),

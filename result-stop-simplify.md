@@ -85,3 +85,34 @@
 - 量词子树仍调用原生 `Z3_substitute`。登记能阻止启动和丢弃迟到结果，但一笔已经进入的量词代入只能在 FFI 自行返回后收口。Rust 的宽节点参数收集和 `Z3_update_term` 也以单个节点为检查粒度。[子图代入](isla-lib/src/smt/finite_domain/rewrites.rs)
 - 大检查点的事件重放、有限域选择图的建立与可达性扫描、宽节点的单步运算和 AST 引用释放仍有不轮询的区段。原生求解器的 `assert/push/pop` 涉及内部化和作用域维护，诊断中的求解器、模型及 AST 转文本也没有本次化简探针所验证的毫秒级保证。[选择图与枚举](isla-lib/src/smt/finite_domain/arithmetic.rs) · [求解器操作](isla-lib/src/smt/query.rs) · [重放与诊断](isla-lib/src/smt.rs)
 - 到限后需要完成的缓存序列化、同步和 manifest 发布继续受外限约束。早期 900 秒定位和最终版 600 秒运行分别有 54.74 和 42.51 秒花在缓存写出，这部分时间计入整场收尾。此次验收针对 partial 发布，缓存读回样本的语义验证另有既有流程。[最终阶段计时](artifacts/load-600-rollback/output/path-cache-stages.jsonl)
+
+## 合并本地 isarch 后的复验（2026-11-25）
+
+**已在 `perf/stop-simplify-20261125` 合入本地 `isarch` 的 `8a78be14`。功能回归全部通过，900 秒 LOAD 的 60 秒发布门槛两轮均未达标。** 首轮保存了 6 条正常终态，在到限后 82.33 秒发布。第二轮写完分片后卡在文件系统同步，外限内只有 `manifest.pending`。两轮 scheduler 作业均已回收。 [首轮调度记录](artifacts/stop-rebase/load/scheduler-result.json) · [重跑调度记录](artifacts/stop-rebase/load-retry/scheduler-result.json)
+
+### 冲突处理
+
+- 首次读先尝试复用终端选择，普通表达式继续走小式子化简。停止检查安排在写回前。到限的绑定保留原 AST 和 `pending`，之后仍可重新化简。新增测试覆盖终端选择和普通表达式两条路径。 [常量绑定](isla-lib/src/smt/const_binding.rs) · [终端选择](isla-lib/src/smt/rewrite.rs) · [首次读定向日志](artifacts/stop-rebase/verify/fr.log)
+- 有限域保留每组 32 个布尔根的批量化简，以及联合重写中共享布尔子式真值的优化。批量化简中断时整次结果返回未完成，枚举回调返回 `false`，原候选集合继续保留。联合重写也只收录完整结果，通用代入沿用可停止的逐节点遍历。新增测试用 25 万层表达式验证批量化简到限时能退出。 [批量化简](isla-lib/src/smt/finite_domain/batch.rs) · [枚举](isla-lib/src/smt/finite_domain/arithmetic.rs) · [联合重写](isla-lib/src/smt/finite_domain/rewrites.rs) · [停止定向日志](artifacts/stop-rebase/verify/ss.log)
+
+### 功能验收
+
+| 项目 | 结果 |
+| --- | --- |
+| `cargo fmt --all`、格式检查、Git 差异检查 | 通过 |
+| `cargo test --locked --offline --release -j16 -p isla-lib --lib`，8 个测试线程 | 1468 通过，27 忽略，按简报过滤已知的 `i128_to_i64_uses_known_arithmetic_domain_without_a_solver_check`。 [日志](artifacts/stop-rebase/verify/lib.log) |
+| FD、FR、SS 的原有回归与本次合并补测 | FD 74 通过、1 忽略，FR 18 通过、1 忽略，SS 5 通过。停止夹具观测到原生化简中断后发布 partial。 [FD](artifacts/stop-rebase/verify/fd.log) · [FR](artifacts/stop-rebase/verify/fr.log) · [SS](artifacts/stop-rebase/verify/ss.log) · [停止夹具](artifacts/stop-rebase/verify/fixture.log) |
+| Sail I1–I6、MRET | B64 下关闭合并、递归合并和平铺合并共 18 项通过。T64 的 `make solve-MRET` 冒烟退出 0。 [Sail](artifacts/stop-rebase/verify/sail.log) · [MRET](artifacts/stop-rebase/verify/mret.log) |
+
+合并父提交为 `1281e552` 和 `8a78be14`，受测源码树为 `5cdfa126ebd464e999aec7ec1de48bdc3e9c9194`。用 rustc 1.93.1、Z3 5.4.0（`d6c9b4fbb`）和缺省 Cargo features 构建 release 二进制。 [版本记录](artifacts/stop-rebase/verify/provenance.txt) · [构建](artifacts/stop-rebase/verify/build.log) · [定向命令](artifacts/stop-rebase/verify/verify-targeted.sh) · [运行命令](artifacts/stop-rebase/verify/verify-runtime.sh)
+
+### 900 秒 LOAD
+
+两轮均由 scheduler 的 `t1` 会话固定在 `public-Super-Server`，使用同一合并版二进制、T64、默认 tactic 和原 900 秒验收的 RV64D IR、`scenario-B-retry.toml` 与诊断开关。整场限时 900 秒，逐路径限时 7200 秒，外限 1000 秒。沿用同一数据盘和缓存发布流程。监视器每约 80 毫秒检查正式文件名，发布时刻按子进程启动后的墙钟计算。两轮观测只读取文件和进程状态。 [IR 来源](../isla-long-1125b-20261125/artifacts/input-provenance.txt) · [实参](artifacts/stop-rebase/load/argv.json) · [监视器](artifacts/stop-rebase/load/observe.py) · [首轮队列项](artifacts/stop-rebase/load/batch.json) · [重跑队列项](artifacts/stop-rebase/load-retry/batch.json)
+
+| 运行 | 到限后发布正式 manifest | 正常终态 / ProgramStop | 退出证据 |
+| --- | ---: | --- | --- |
+| 首轮 | 82.33 秒 | 6 / 3，执行错误 0 | isarch 于 989.61 秒主动退出 124。 [发布时间](artifacts/stop-rebase/load/publication.json) · [manifest](artifacts/stop-rebase/load/cache/LOAD/manifest.json) · [进程退出](artifacts/stop-rebase/load/exit.json) |
+| 同盘重跑 | 1000 秒外限内未发布 | 正常终态日志 6 条，停止汇总 3 条在途路径 | 外限返回 124，监督进程清理残余进程组。 [日志](artifacts/stop-rebase/load-retry/raw.log) · [进程观测](artifacts/stop-rebase/load-retry/final-process-observation.txt) · [调度记录](artifacts/stop-rebase/load-retry/scheduler-result.json) |
+
+首轮约在第 915.86 秒开始写缓存，两个分片的程序计时合计 0.06 秒，缓存写出阶段合计 70.72 秒。此前通过的 SS 版本在相同量级的分片上，缓存写出阶段耗时 13.11 秒。重跑于第 937.23 秒写完两个分片，第 976 秒左右主线程仍在内核 `barrier_all_devices` 等待，分片、`manifest.pending` 和缓存目录的文件描述符仍开着。第二轮据此保留为发布未达标。60 秒门槛需要在数据盘同步延迟缓解后同参复验。若验收要求覆盖持续的同步等待，需要另行确定缓存持久化策略。 [首轮阶段计时](artifacts/stop-rebase/load/output/path-cache-stages.jsonl) · [此前 SS 阶段计时](artifacts/stop2/release/output/path-cache-stages.jsonl) · [重跑阶段计时](artifacts/stop-rebase/load-retry/output/path-cache-stages.jsonl) · [重跑进程观测](artifacts/stop-rebase/load-retry/final-process-observation.txt)

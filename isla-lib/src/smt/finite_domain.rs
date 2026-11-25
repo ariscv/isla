@@ -3,6 +3,7 @@ use super::*;
 use crate::executor::program_control::{checks_enabled, stopping};
 
 mod arithmetic;
+mod batch;
 pub(super) mod ground;
 mod guard_conflict;
 mod prefix_index;
@@ -327,7 +328,9 @@ impl<'ctx> Ast<'ctx> {
                 // Z3 5.4 的 expr_safe_replace 不检查取消。复用逐节点代入，量词仍交给 Z3 处理绑定。
                 let replacements: Vec<_> = old.iter().copied().zip(new.iter().copied()).collect();
                 let mut dependencies = rewrites::InputDependencies::new(old.iter().copied().enumerate());
-                return rewrites::Rewrites::new(self.ctx).substitute_subgraphs(self, &replacements, &mut dependencies);
+                return rewrites::Rewrites::new(self.ctx)
+                    .substitute_subgraphs(self, &replacements, &mut dependencies, false)
+                    .map(|(ast, _)| ast);
             }
             let z3_ast = z3_timeout::program_call(z3, || {
                 Z3_substitute(z3, self.z3_ast, old.len().try_into().unwrap(), old.as_ptr(), new.as_ptr())
@@ -388,6 +391,21 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let implied =
             prefix.path_guards().any(|guard| implies_equality(guard, &lhs, &rhs, &prefix, false, &mut visited));
         implied
+    }
+
+    /// 比较活动臂或已发布路径的最近守卫。两棵 AST 相同只证明蕴含。
+    pub(crate) fn latest_guard_matches(&self, condition: &Exp<Sym>) -> bool {
+        if self.transaction_invalid() {
+            return false;
+        }
+        let Some(prefix) = PathConditions::new(self) else { return false };
+        let Some(guard) = prefix.path_guards().next() else { return false };
+        // 例如标签为 ite(g, A, B) 时，tag ≠ B 和 tag = A 都能化简为 g。
+        let mut asserted = self.translate_exp(guard);
+        let mut target = self.translate_exp(condition);
+        asserted.simplify();
+        target.simplify();
+        asserted.z3_ast == target.z3_ast
     }
 
     /// 指令级重试也能利用已有的穷尽约束。默认不维护全路径索引时，
@@ -690,11 +708,50 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             .ctx
                             .solver_options
                             .finite_domain_ground_eval
-                            .then(|| ground::eval_assertion(definition, |sym| projected[&sym].as_ref(), |_| None))
+                            .then(|| {
+                                let assigned = |sym: Sym| projected[&sym].as_ref();
+                                if self.ctx.has_unbounded_rewriting() {
+                                    ground::eval_projected(definition, assigned)
+                                } else {
+                                    ground::eval_assertion(definition, assigned, |_| None).map(Exp::Bool)
+                                }
+                            })
                             .flatten();
-                        direct.map(Exp::Bool).or_else(|| {
+                        direct.or_else(|| {
+                            let unbounded = self.ctx.has_unbounded_rewriting();
+                            let cacheable = unbounded && !self.replaying_arm_entry;
+                            if cacheable {
+                                let cache = prefix.index.definitions.borrow();
+                                if let Some((_, value)) = cache
+                                    .get(&current)
+                                    .and_then(|entries| entries.iter().rev().find(|(expr, _)| expr == &expression))
+                                {
+                                    return value.clone();
+                                }
+                            }
                             let mut ast = self.translate_exp(&expression);
-                            ast.finite_bits().or_else(|| ast.structural_bool().map(Exp::Bool))
+                            let evaluator = ground::AstEvaluator::new(self.ctx);
+                            let literal = cacheable.then(|| evaluator.projected_literal(ast.z3_ast)).flatten();
+                            let certified = literal.is_some();
+                            let value = literal.or_else(|| {
+                                ast.finite_bits().or_else(|| {
+                                    if unbounded && ast.bv_width().is_some() {
+                                        None
+                                    } else {
+                                        ast.structural_bool().map(Exp::Bool)
+                                    }
+                                })
+                            });
+                            if cacheable && (certified || (value.is_none() && evaluator.varies(ast.z3_ast))) {
+                                let mut cache = prefix.index.definitions.borrow_mut();
+                                let entries = cache.entry(current).or_default();
+                                // 每个定义只留最近八种赋值，淘汰只影响下次是否重新计算。
+                                if entries.len() == 8 {
+                                    entries.remove(0);
+                                }
+                                entries.push((expression, value.clone()));
+                            }
+                            value
                         })
                     } else {
                         None

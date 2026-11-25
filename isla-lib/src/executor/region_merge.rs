@@ -193,10 +193,12 @@ impl<B: BV> AccessLog<B> {
         self.initial_registers.entry(reg).or_insert_with(|| value.clone());
         self.writes.read_regs.insert(reg);
         self.read_guards.push(self.guard.clone().expect("区域读取必须有臂条件"));
+        let mut observed = value.clone();
         if traced {
-            solver.add_region_register_read(Event::ReadReg(reg, accessor.clone(), value.clone()), occurrence);
+            crate::primop_util::materialize_overlays(&mut observed, solver, self.location)?;
+            solver.add_region_register_read(Event::ReadReg(reg, accessor.clone(), observed.clone()), occurrence);
         }
-        self.reads.push((reg, accessor, value.clone()));
+        self.reads.push((reg, accessor, observed));
         Ok(())
     }
 
@@ -216,6 +218,13 @@ impl<B: BV> AccessLog<B> {
 fn assert_initial_type<B: BV>(value: &Val<B>, solver: &mut Solver<B>) {
     use smtlib::Exp::{Bool, Eq, Or, Var};
     match value {
+        Val::OverlayVector(_) => {
+            // 只提升实际槽中的标签约束，守卫为假的写入不限制初态。
+            let mut initial = value.clone();
+            crate::primop_util::materialize_overlays(&mut initial, solver, SourceLoc::unknown())
+                .expect("向量初值必须能展开");
+            assert_initial_type(&initial, solver);
+        }
         Val::SymbolicCtor(tag, possibilities) => {
             let valid = possibilities.keys().fold(Bool(false), |valid, ctor| {
                 Or(Box::new(valid), Box::new(Eq(Box::new(Var(*tag)), Box::new(ctor.to_smt()))))
@@ -1152,6 +1161,13 @@ pub(super) fn publish_arm_errors<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
             ) {
                 return;
             }
+        }
+        if task.frame.local_state.speculative_access.is_some() {
+            let mut failed = unfreeze_frame(&task.frame);
+            task.checkpoint.finish_error_writes(solver.context(), |leaf_solver| {
+                publish_register_writes(&mut failed, shared, leaf_solver)
+            });
+            task.frame.local_state = failed.local_state;
         }
         task.frame.arm_error.as_mut().unwrap().1 = matches!(checked, Some(SmtResult::Sat));
         *id = cost::make_mut(&mut frame.execution_limit_state).record_fork();

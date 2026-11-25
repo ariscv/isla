@@ -60,6 +60,33 @@ impl<B> Default for MergeHistory<B> {
     }
 }
 impl<B> MergeHistory<B> {
+    /// 未追踪的寄存器读取只在足迹公开时展开。同一份读取在多条记录中共用定义。
+    pub(super) fn materialize_reads(&mut self, start: usize, solver: &mut crate::smt::Solver<B>)
+    where
+        B: crate::bitvector::BV,
+    {
+        let mut expanded = Vec::new();
+        self.edit_occurrences(start, |record| {
+            if !record.single_arm_reads.iter().any(|read| read.value.contains_overlay_vector()) {
+                return None;
+            }
+            let mut record = record.clone();
+            for read in Arc::make_mut(&mut record.single_arm_reads) {
+                if read.value.contains_overlay_vector() {
+                    if let Some((_, plain)) = expanded.iter().find(|(value, _)| value == &read.value) {
+                        read.value = crate::ir::Val::clone(plain);
+                    } else {
+                        let before = read.value.clone();
+                        crate::primop_util::materialize_overlays(&mut read.value, solver, record.source_loc)
+                            .expect("区域读取足迹中的向量必须能展开");
+                        expanded.push((before, read.value.clone()));
+                    }
+                }
+            }
+            Some(record)
+        });
+    }
+
     pub(super) fn remap_suffix(&mut self, start: usize, remap: &crate::smt::SymRemap)
     where
         B: crate::bitvector::BV,
