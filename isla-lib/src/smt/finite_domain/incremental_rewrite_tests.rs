@@ -397,3 +397,26 @@ fn narrow_folds_decided_disjunct_among_symbolic_operands() {
         }
     }
 }
+
+#[test]
+fn narrow_reuses_decided_boolean_subgraphs_below_nested_guards() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let x = solver.declare_bitvector(8, SourceLoc::unknown());
+    let open = solver.declare_bitvector(8, SourceLoc::unknown());
+    let free = solver.translate_exp(&Var(open));
+    let anchor = solver.translate_exp(&Var(x));
+    let value = Ast::mk_bv_u64(&ctx, 8, 7);
+    let shared = (0..16).fold(anchor.mk_eq(&value), |inner, i| inner.mk_or(&free.mk_eq(&Ast::mk_bv_u64(&ctx, 8, i))));
+    let rewrites = rewrites::Rewrites::new(&ctx);
+    let pairs = [(anchor.z3_ast, value.z3_ast)];
+    let mut deps = rewrites::InputDependencies::new([(0, anchor.z3_ast)].into_iter());
+    for i in 0..16 {
+        let guard = shared.mk_or(&free.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 32 + i)));
+        let (unchanged, truth, expected) = reference_narrow(&guard, &pairs);
+        AST_SIMPLIFY_CALLS.set(0);
+        let (same, actual, residual) = rewrites.narrow(&pairs, &guard, &mut deps);
+        assert_eq!((same, actual, residual.z3_ast), (unchanged, truth, expected.z3_ast));
+        assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "同组断言应共享子式的真值");
+    }
+}

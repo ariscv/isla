@@ -161,7 +161,7 @@ pub(super) fn is_literal_shape(ast: &Ast) -> bool {
     }
 }
 
-unsafe fn literal_bool(z3: Z3_context, node: Z3_ast) -> Option<bool> {
+pub(super) unsafe fn literal_bool(z3: Z3_context, node: Z3_ast) -> Option<bool> {
     match Z3_get_bool_value(z3, node) {
         Z3_L_TRUE => Some(true),
         Z3_L_FALSE => Some(false),
@@ -169,27 +169,8 @@ unsafe fn literal_bool(z3: Z3_context, node: Z3_ast) -> Option<bool> {
     }
 }
 
-// 只检查析取的浅层布尔常量。更深处和含未知项的残余继续按原结构化简。
-pub(super) fn disjunction_truth(root: &Ast) -> Option<bool> {
-    if !root.ctx.has_unbounded_rewriting() || !root.rewrite_kind(DeclKind::OR) {
-        return None;
-    }
-    unsafe fn known(z3: Z3_context, node: Z3_ast, depth: usize) -> Option<bool> {
-        if let Some(value) = literal_bool(z3, node) {
-            return Some(value);
-        }
-        if depth == 0 || Z3_get_ast_kind(z3, node) != AstKind::App {
-            return None;
-        }
-        let app = Z3_to_app(z3, node);
-        let arg = |i: usize| Z3_get_app_arg(z3, app, i as u32);
-        fold_bool(z3, app, arg, |i| known(z3, arg(i), depth - 1))
-    }
-    unsafe { known(root.ctx.z3_ctx, root.z3_ast, 4) }
-}
-
 // 只折叠 Z3 化简器直接消去的常量布尔运算。未判定时保留原始代入式。
-unsafe fn fold_bool(
+pub(super) unsafe fn fold_bool(
     z3: Z3_context,
     app: Z3_app,
     arg: impl Fn(usize) -> Z3_ast,
