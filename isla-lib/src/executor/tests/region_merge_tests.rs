@@ -4169,6 +4169,55 @@ fn matched_constructor_reuses_guard_and_preserves_path_validation() {
 }
 
 #[test]
+fn unwrap_reuses_simplified_tag_only_when_guard_selects_one_payload() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let mut shared = empty_shared_state();
+    let left = shared.symtab.intern("zLeft");
+    let right = shared.symtab.intern("zRight");
+    let third = shared.symtab.intern("zThird");
+    let value = shared.symtab.intern("zvalue");
+    let context = Context::new(Config::new());
+    for three_tags in [true, false] {
+        let mut solver = Solver::<B64>::new(&context);
+        let other = if three_tags {
+            Formula::Var(solver.choice(right.to_smt(), third.to_smt(), info()))
+        } else {
+            right.to_smt()
+        };
+        let tag = solver.choice(left.to_smt(), other, info());
+        let mut payloads: HashMap<_, _, ahash::RandomState> =
+            [(left, Val::Bool(true)), (right, Val::Unit)].into_iter().collect();
+        if three_tags {
+            payloads.insert(third, Val::Unit);
+        }
+        let mut frame = make_frame(vec![Instr::End]);
+        frame.vars_mut().insert(value, UVal::Init(Val::SymbolicCtor(tag, payloads)));
+        solver.assert(Formula::Neq(Box::new(Formula::Var(tag)), Box::new(right.to_smt())));
+        assert_eq!(solver.check_sat(info()), SmtResult::Sat);
+        let checks = crate::smt::thread_smt_check_count();
+        let unwrap = Exp::Unwrap(left, Box::new(Exp::Id(value)));
+        let result = eval_exp(&unwrap, Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info());
+        if three_tags {
+            assert!(matches!(result, Err(ExecError::RetryCondition(..))), "排除 Right 后仍可能为 Third");
+            assert!(crate::smt::thread_smt_check_count() > checks, "未命中时仍需原生求解并分叉");
+        } else {
+            assert_eq!(result.unwrap().into_owned(), Val::Bool(true));
+            assert_eq!(crate::smt::thread_smt_check_count() - checks, 0, "复用化简后的守卫和已有可满足性证明");
+            Arc::make_mut(&mut frame.local_state).expression_values.clear();
+            solver.assert(Formula::Bool(false));
+            solver.assert(Formula::Neq(Box::new(Formula::Var(tag)), Box::new(right.to_smt())));
+            assert!(
+                matches!(
+                    eval_exp(&unwrap, Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info()),
+                    Err(ExecError::Type(..))
+                ),
+                "标签相同也必须排除不可满足的前缀"
+            );
+        }
+    }
+}
+
+#[test]
 fn region_merge_f4_unreachable_unknown_extern() {
     let mut shared = empty_shared_state();
     let unknown = shared.symtab.intern("zf4unknown");

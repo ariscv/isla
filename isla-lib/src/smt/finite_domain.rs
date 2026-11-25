@@ -375,6 +375,21 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         implied
     }
 
+    /// 比较活动臂或已发布路径的最近守卫。两棵 AST 相同只证明蕴含。
+    pub(crate) fn latest_guard_matches(&self, condition: &Exp<Sym>) -> bool {
+        if self.transaction_invalid() {
+            return false;
+        }
+        let Some(prefix) = PathConditions::new(self) else { return false };
+        let Some(guard) = prefix.path_guards().next() else { return false };
+        // 例如标签为 ite(g, A, B) 时，tag ≠ B 和 tag = A 都能化简为 g。
+        let mut asserted = self.translate_exp(guard);
+        let mut target = self.translate_exp(condition);
+        asserted.simplify();
+        target.simplify();
+        asserted.z3_ast == target.z3_ast
+    }
+
     /// 指令级重试也能利用已有的穷尽约束。默认不维护全路径索引时，
     /// 只在这次重试的作用域内建立索引，后续的保存点操作走同一入口。
     pub(crate) fn with_finite_domain<T>(&mut self, use_domain: impl FnOnce(&mut Self) -> T) -> T {

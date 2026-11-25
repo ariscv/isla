@@ -836,8 +836,12 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                 Val::SymbolicCtor(tag, mut possibilities) => match possibilities.remove(ctor_a) {
                     Some(v) => {
                         let defer_ctor_checks = crate::config::RegionOptions::current().defer_ctor_checks;
+                        let matches_tag = smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(tag)), Box::new(ctor_a.to_smt()));
                         if (defer_ctor_checks || !speculative || !solver.region_queries_deferred())
-                            && solver.path_implies_tag(tag, *ctor_a)
+                            && (solver.path_implies_tag(tag, *ctor_a)
+                                || (solver.validates_candidates()
+                                    && !solver.region_queries_deferred()
+                                    && solver.latest_guard_matches(&matches_tag)))
                         {
                             // 标签来自当前到达域；延迟模式继续由原出口认证整条路径。
                             if let Some(result) = solver.check_sat_for_arm(info) {
@@ -853,7 +857,6 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                             );
                             return Ok(Owned(v));
                         }
-                        let matches_tag = smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(tag)), Box::new(ctor_a.to_smt()));
                         if speculative
                             && solver.defer_safety_check(&matches_tag, defer_ctor_checks, "ctor_obligation", info)
                         {
