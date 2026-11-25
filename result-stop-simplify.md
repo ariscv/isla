@@ -1,6 +1,8 @@
 # LOAD 整场停止与化简中断
 
-**最终版在本机 T64 的真实 LOAD 中，600 秒到限后 51.56 秒完成退出，退出码 124。** 进程启动后约 648.8 秒首次观察到正式 manifest，外限为 700 秒。发布的 partial 缓存保留 0 条正常终态，另有 7 条在途路径记为 `ProgramStop`。最终版这次没有观察到原生化简中的上下文收到中断。`paths.bin` 和 `segments.bin` 只有文件头，从这份缓存无法抽取正常路径。最终版 900 秒复验已提交，在等 scheduler 写回。[最终 manifest](artifacts/load-600-rollback/cache/LOAD/manifest.json) · [最终退出记录](artifacts/load-600-rollback/exit.json) · [发布观测](artifacts/load-600-rollback/publication.json) · [最终版 900 秒队列项](artifacts/load-900-rollback/batch.json)
+**最终版在本机 T64 的真实 LOAD 中，600 秒到限后 51.56 秒完成退出，退出码 124。** 进程启动后约 648.8 秒首次观察到正式 manifest，外限为 700 秒。发布的 partial 缓存保留 0 条正常终态，另有 7 条在途路径记为 `ProgramStop`。最终版这次没有观察到原生化简中的上下文收到中断。`paths.bin` 和 `segments.bin` 只有文件头，从这份缓存无法抽取正常路径。[最终 manifest](artifacts/load-600-rollback/cache/LOAD/manifest.json) · [最终退出记录](artifacts/load-600-rollback/exit.json) · [发布观测](artifacts/load-600-rollback/publication.json)
+
+**最终版 900 秒复验未通过。** 1000 秒外限到达时仍未发布 manifest。监督进程在 1010.38 秒回收作业，外层 `timeout` 返回 124 并由监督进程清理残余进程组。没有 isarch 的独立退出记录。 [900 秒队列项](artifacts/load-900-rollback/batch.json) · [监督记录](artifacts/load-900-rollback/scheduler-result.json)
 
 ## 真实 LOAD
 
@@ -11,11 +13,13 @@
 | 600 秒初测 | 674.41 / 700 | 6 / 5 | 未逐调用分类 | 58.01 | [实参](artifacts/load-600/argv.json) · [退出](artifacts/load-600/exit.json) · [manifest](artifacts/load-600/cache/LOAD/manifest.json) · [调度](artifacts/load-600/scheduler-result.json) |
 | 900 秒定位 | 959.96 / 1000 | 6 / 5 | 4 个 | 54.74 | [实参](artifacts/load-900/argv.json) · [退出](artifacts/load-900/exit.json) · [manifest](artifacts/load-900/cache/LOAD/manifest.json) · [调度](artifacts/load-900/scheduler-result.json) |
 | 600 秒最终版 | 651.56 / 700 | 0 / 7 | 0 个 | 42.51 | [实参](artifacts/load-600-rollback/argv.json) · [退出](artifacts/load-600-rollback/exit.json) · [manifest](artifacts/load-600-rollback/cache/LOAD/manifest.json) · [调度](artifacts/load-600-rollback/scheduler-result.json) |
-| 900 秒最终版 | 待写回 / 1000 | 待写回 | 待写回 | — | [队列项](artifacts/load-900-rollback/batch.json) |
+| 900 秒最终版 | 外限 1000，监督进程 1010.38 | 未发布 | 未观察到 | 无记录 | [原始日志](artifacts/load-900-rollback/raw.log) · [监督进程](artifacts/load-900-rollback/output/process/LOAD_STOP_SIMPLIFY_900_ROLLBACK-1079471.json) · [调度](artifacts/load-900-rollback/scheduler-result.json) |
+
+最终版 900 秒运行的最后一次执行探针在 896.18 秒返回，最后可读的周期快照中，7 个已提交任务有 0 个完成。日志末尾在写第 19 次周期快照里的 `merge_timing_site`，最后一行截断。没有 `SS_INTERRUPT`、程序停止汇总或缓存写出阶段记录。该时间点没有线程栈，无法从最后一行确定其余线程在做什么。这一档表明，600 秒通过后，真实 LOAD 在其他到限时刻仍可能耗尽收尾窗。两个实验均保留原有诊断，结果已足以区分化简中断能力和整场发布的可靠性，本轮据此结束实测。若继续定位，可在外限前采集各线程栈，并对照缓存写出阶段的时刻。[900 秒原始日志](artifacts/load-900-rollback/raw.log) · [外限记录](artifacts/load-900-rollback/output/status.timeout.log)
 
 另外，终态保护版 `14cedf53` 在一次真实 600 秒复验中触发保存点断言，627.57 秒以 SIGABRT 退出，没有发布缓存。执行器在内层指令提前返回时遗留了保存点，外层随即回滚错误的事务。最终版 `3dd72355` 先撤销被中断指令的事务，恢复帧后再让所属区域回滚。完整保留此次失败记录。[失败日志](artifacts/load-600-final/raw.log) · [失败退出](artifacts/load-600-final/exit.json)
 
-对发布了缓存的运行均检查了 `manifest.json`、`paths.bin`、`segments.bin`，manifest 的停止原因均为 `program-timeout`。scheduler 把业务退出码 124 分类为 `timeout`，可根据独立的子进程退出记录核对墙钟耗时。上表总耗时包含落盘与退出，写出阶段按程序内部计时。共享机 CPU 与存储负载会影响墙钟。所有真实 LOAD 都开启与 1125b 相同的诊断。900 秒定位与最终版的中断计数取自动态库的调用观测。此前两小时 LOAD 的最后一次采栈距到限约 600 秒，本次结论覆盖实际观测到的中断窗口。[最终阶段日志](artifacts/load-600-rollback/output/path-cache-stages.jsonl) · [历史报告](../../agents/fuzz_strategy_20261112/exp/fullsym-timeout/iter/result-long-1125b.md)
+对发布了缓存的运行均检查了 `manifest.json`、`paths.bin`、`segments.bin`，manifest 的停止原因均为 `program-timeout`。前三行有独立的子进程退出记录，确认程序主动退出 124。最后一行只有外限记录。上表总耗时包含落盘与退出，写出阶段按程序内部计时。共享机 CPU 与存储负载会影响墙钟。所有真实 LOAD 都开启与 1125b 相同的诊断。900 秒定位与最终版的中断计数取自动态库的调用观测。此前两小时 LOAD 的最后一次采栈距到限约 600 秒，本次结论覆盖实际观测到的中断窗口。[最终阶段日志](artifacts/load-600-rollback/output/path-cache-stages.jsonl) · [历史报告](../../agents/fuzz_strategy_20261112/exp/fullsym-timeout/iter/result-long-1125b.md)
 
 ## Z3 的实际返回值
 
