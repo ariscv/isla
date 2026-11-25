@@ -542,7 +542,7 @@ impl AttemptGuard {
             if trace_start.is_some() {
                 let callers: Vec<_> =
                     callers.iter().map(|(name, pc)| json!({"function":name_string(*name,symtab),"pc":pc})).collect();
-                crate::log::json_detail(|| {
+                crate::log::json_detail("", || {
                     json!({"schema":1,"kind":"merge_root_start","attempt":id,"task":task,
                     "origin":origin,"location":info,"callers":callers})
                 });
@@ -683,7 +683,7 @@ impl Drop for AttemptGuard {
                 None
             };
             if let Some((started, location)) = attempt.trace_start {
-                crate::log::json_detail(|| {
+                crate::log::json_detail("", || {
                     json!({"schema":1,"kind":"merge_root_end",
                     "attempt":attempt.id,"task":attempt.task,"origin":attempt.origin,"location":location,
                     "outcome":attempt.outcome,"elapsed_seconds":started.elapsed().as_secs_f64(),
@@ -729,15 +729,14 @@ pub(crate) fn record_prefix_commit(rejection: &ExecError, records: usize, symtab
     };
     let (attempt, parent_attempt) =
         ATTEMPTS.with(|stack| stack.borrow().last().map_or((None, None), |attempt| (Some(attempt.id), attempt.parent)));
-    eprintln!(
-        "{}",
+    crate::log::json_detail("", || {
         json!({
             "schema":1,"kind":"partial_commit_prefix","fixed_records":records,
             "reason":format!("SpeculativeRejectReason::{reason:?}"), "function":name_string(*function,symtab),
             "pc":pc,"location":location,"cause":rejection.query_failure().map(|cause|cause.diagnostic()),
             "attempt":attempt,"parent_attempt":parent_attempt
         })
-    );
+    });
 }
 /// 每次真实区域尝试都记一票；关闭合并诊断时调用方不加锁。
 pub(crate) fn record_depth(depth: usize, call_depth: usize, transaction_depth: usize) {
@@ -858,6 +857,7 @@ pub(crate) fn propagated() {
             counts.details_emitted += 1;
             drop(counts);
             crate::log::json_detail(
+                "",
                 || json!({"schema":1,"kind":"merge_value_propagated","attempt":attempt,"propagated_from":root}),
             );
         } else if counts.mode == Mode::Detail {
@@ -1138,9 +1138,9 @@ impl SnapshotReporter {
                     super::memory_stats::print();
                     if stats.enabled() {
                         let (merge, forks, arms) = stats.snapshot_json();
-                        eprintln!("[MERGE_STATS_SNAPSHOT] {}", merge);
-                        eprintln!("[FORK_STATS_SNAPSHOT] {}", forks);
-                        eprintln!("[ARM_UNSUPPORTED_SNAPSHOT] {}", arms);
+                        crate::log::json_detail("[MERGE_STATS_SNAPSHOT] ", || merge);
+                        crate::log::json_detail("[FORK_STATS_SNAPSHOT] ", || forks);
+                        crate::log::json_detail("[ARM_UNSUPPORTED_SNAPSHOT] ", || arms);
                     }
                     deadline = Instant::now() + interval;
                 }

@@ -275,3 +275,46 @@ fn merge_diagnostics_root_records_first_indeterminate_query() {
     assert_eq!(ended["first_indeterminate"]["depth"], 1);
     assert!(ended["first_indeterminate"]["location"].is_object());
 }
+
+#[test]
+fn stop_skips_deferred_exit_and_prefix_details() {
+    let name = std::thread::current().name().unwrap().to_owned();
+    if std::env::var_os("ISLA_TEST_STOP_EXIT_DETAILS").is_some() {
+        use crate::executor::{program_control, SpeculativeRejectReason};
+        configure("detail").unwrap();
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut symtab = Symtab::new();
+        let info = SourceLoc::unknown();
+        let rejection = crate::error::ExecError::SpeculativeReject {
+            cause: None,
+            reason: SpeculativeRejectReason::StateEffect,
+            function: symtab.intern("zcaller"),
+            pc: 1,
+            location: info,
+        };
+        let _control = program_control::ProgramControl::install();
+        for stop in [false, true] {
+            solver.with_deferred_region_queries(|solver| {
+                solver.note_deferred_mandatory_query("test", info, false);
+                if stop {
+                    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+                }
+            });
+            record_prefix_commit(&rejection, 1, &symtab);
+        }
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--nocapture"])
+        .env("ISLA_TEST_STOP_EXIT_DETAILS", "1")
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+    let stderr = String::from_utf8(child.stderr).unwrap();
+    let rows: Vec<Value> = stderr.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+    for kind in ["region_deferred_exit", "partial_commit_prefix"] {
+        assert_eq!(rows.iter().filter(|row| row["kind"] == kind).count(), 1, "{kind}");
+    }
+}

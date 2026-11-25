@@ -143,14 +143,13 @@ impl<B: BV> Solver<'_, B> {
                 && (!state.arm.obligations.is_empty() || !state.arm.blocked.is_empty())
                 && LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 128
             {
-                eprintln!(
-                    "{}",
+                crate::log::json_detail("", || {
                     serde_json::json!({"kind":"region_deferred_exit",
                     "obligations":state.arm.obligations.len(),"blocked_queries":state.arm.blocked,
                     "first_blocked_source":state.arm.first_blocked,"verification_seconds":state.verification_seconds,
                     "verification_result":state.verification_result,
                     "attempt":crate::executor::stats::merge_diagnostics::root_attempt()})
-                );
+                });
             }
         }
         match result {
@@ -371,9 +370,9 @@ impl<B: BV> Solver<'_, B> {
         }));
         let point = Checkpoint { num: state.entry.num + 1, next_var: self.next_var, trace, cycles: 0 };
         if diagnostic {
-            eprintln!(
-                "{}",
-                serde_json::json!({"kind":"region_assert_obligation_start", "obligations":obligation_count, "definition_events":count, "definition_expression_nodes":definition_nodes, "obligation_expression_nodes":crate::executor::stats::memory_stats::exp_stats(&bad).0})
+            crate::log::json_detail(
+                "",
+                || serde_json::json!({"kind":"region_assert_obligation_start", "obligations":obligation_count, "definition_events":count, "definition_expression_nodes":definition_nodes, "obligation_expression_nodes":crate::executor::stats::memory_stats::exp_stats(&bad).0}),
             );
         }
         let replay_started = Instant::now();
@@ -424,9 +423,9 @@ impl<B: BV> Solver<'_, B> {
         state.verification_seconds += seconds;
         state.verification_result = Some(format!("{result:?}"));
         if diagnostic {
-            eprintln!(
-                "{}",
-                serde_json::json!({"kind":"region_assert_obligation_check","obligations":obligation_count,"definition_events":count,"definition_expression_nodes":definition_nodes,"obligation_expression_nodes":crate::executor::stats::memory_stats::exp_stats(&bad).0,"seconds":seconds,"replay_seconds":replay_seconds,"check_seconds":check_seconds,"result":format!("{result:?}")})
+            crate::log::json_detail(
+                "",
+                || serde_json::json!({"kind":"region_assert_obligation_check","obligations":obligation_count,"definition_events":count,"definition_expression_nodes":definition_nodes,"obligation_expression_nodes":crate::executor::stats::memory_stats::exp_stats(&bad).0,"seconds":seconds,"replay_seconds":replay_seconds,"check_seconds":check_seconds,"result":format!("{result:?}")}),
             );
         }
         Some(result)

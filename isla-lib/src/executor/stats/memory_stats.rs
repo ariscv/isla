@@ -175,12 +175,12 @@ pub fn print() {
     }
     EPOCH.fetch_add(1, Ordering::Relaxed);
     let _scope = super::path_account::Scope::enter(super::path_account::Category::Log);
-    eprintln!("[MEMORY_STATS] {}", snapshot());
+    crate::log::json_detail("[MEMORY_STATS] ", snapshot);
     if crate::smt::no_smt::options().bv_rewrite.enabled() {
-        eprintln!("{}", crate::smt::rewrite::diagnostics());
+        crate::log::json_detail("", crate::smt::rewrite::diagnostics);
     }
     if crate::smt::no_smt::options().no_smt {
-        eprintln!("{}", crate::smt::no_smt::diagnostics());
+        crate::log::json_detail("", crate::smt::no_smt::diagnostics);
     }
 }
 

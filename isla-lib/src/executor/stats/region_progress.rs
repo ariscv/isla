@@ -220,6 +220,7 @@ impl Drop for AttemptGuard {
                         crate::executor::stats::path_account::Category::Log,
                     );
                     crate::log::json_detail(
+                        "",
                         || json!({"kind":"region_progress","origin":p.origin,"outcome":p.outcome,"counts":p.counts,"work_seconds":p.work,"query_footprint":p.footprint,"sites":p.sites,"query_phases":p.phases,"branch_results":p.branches,"back_edges":p.back_edges,"initial":p.initial,"call_instance":p.call_instance,"exhausted":p.exhausted,"note":"每个根尝试；真实Z3查询不含模型求值；步数含嵌套区域；回边仅记录实际执行前的无条件后跳"}),
                     );
                 }
@@ -283,7 +284,7 @@ pub(crate) fn step<B: BV>(frame: &LocalFrame<B>, symtab: &Symtab, solver: &crate
                     let _log = crate::executor::stats::path_account::Scope::enter(
                         crate::executor::stats::path_account::Category::Log,
                     );
-                    crate::log::json_detail(|| json!({"kind":"region_iteration","origin":p.origin,"call_instance":p.call_instance,"edge":edge}));
+                    crate::log::json_detail("", || json!({"kind":"region_iteration","origin":p.origin,"call_instance":p.call_instance,"edge":edge}));
                 }
                 p.back_edges.push(edge);
             }
@@ -407,6 +408,7 @@ pub(crate) fn loop_return<B: BV>(frame: &LocalFrame<B>, symtab: &Symtab) {
         let _log =
             crate::executor::stats::path_account::Scope::enter(crate::executor::stats::path_account::Category::Log);
         crate::log::json_detail(
+            "",
             || json!({"kind":"loop_call_return","call_instance":frame.local_state.call_instance,"function":crate::zencode::decode(symtab.to_str(frame.function_name)),"integers":integers(frame,symtab)}),
         );
     }

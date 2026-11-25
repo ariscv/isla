@@ -111,9 +111,9 @@ pub fn set_flags(flags: u32) {
 }
 
 /// 可选的逐事件诊断。先在内存组成整行，避免 JSON 每个字段各写一次 stderr。
-pub(crate) fn json_detail(record: impl FnOnce() -> serde_json::Value) {
+pub(crate) fn json_detail(prefix: &str, record: impl FnOnce() -> serde_json::Value) {
     if crate::executor::program_control::reason().is_none() {
-        let line = format!("{}\n", record());
+        let line = format!("{prefix}{}\n", record());
         if crate::executor::program_control::reason().is_none() {
             eprint!("{line}");
         }

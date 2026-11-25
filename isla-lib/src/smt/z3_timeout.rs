@@ -183,7 +183,7 @@ pub(crate) fn probe_query_event(event: impl FnOnce() -> serde_json::Value) {
         } else {
             event
         };
-        crate::log::json_detail(|| {
+        crate::log::json_detail("", || {
             serde_json::json!({"kind":"probe_query_event",
             "wall_seconds":clock.elapsed().as_secs_f64(),
             "thread":format!("{:?}",std::thread::current().id()), "event":event})
