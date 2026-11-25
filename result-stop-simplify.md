@@ -1,4 +1,44 @@
-# LOAD 整场停止与化简中断
+# LOAD 到限后的 partial manifest
+
+## 第二轮结论
+
+**最终版 `2fc1f112` 通过 900 秒真实 LOAD 的 60 秒发布验收。** 正式 partial manifest 首次在第 911.03 秒可见，距 900 秒限时 11.03 秒，程序在第 916.39 秒主动退出 124。[发布观测](artifacts/stop2/release/publication.json) · [manifest](artifacts/stop2/release/cache/LOAD/manifest.json) · [子进程退出](artifacts/stop2/release/exit.json)
+
+最终版保留 6 条正常终态，另将 5 条在途路径记为 `ProgramStop`。第 895 秒的全线程栈显示 5 个执行线程都在原生化简，观测器在 5 个不同上下文上记录到了化简中断。第 903 秒的文件描述符观测已能看到分片、pending manifest 和缓存目录在同步。包含发布后目录同步在内，程序内部计得写出阶段 13.11 秒。第二个独立监视器也在第 911.09 秒看到了正式 manifest。[895 秒栈](artifacts/stop2/release/stacks-895.log) · [900 秒栈](artifacts/stop2/release/stacks-900.log) · [903 秒同步对象](artifacts/stop2/release/stacks-903.log) · [原生中断记录](artifacts/stop2/release/raw.log) · [发布阶段](artifacts/stop2/release/output/path-cache-stages.jsonl) · [独立监视](artifacts/stop2/release/kernel-watch.json)
+
+两项回归测试复现了旧行为。发出停止信号后，旧版仍会再输出一组周期快照和一份区域回边明细。两项在候选版转绿。最终累计统计、区域进度栈清理、缓存格式和已交付的路径仍走原流程。本轮 900 秒实验共用相同的 IR、配置和 T64 实参，均由 scheduler 在本机执行。[基线红测](artifacts/stop2/red.log) · [候选绿测](artifacts/stop2/green.log) · [实参](artifacts/stop2/diag/argv.json)
+
+| 版本与运行 | 900 秒后首次看到正式 manifest | 正常 / ProgramStop | 退出 |
+| --- | ---: | ---: | --- |
+| 基线 `3dd72355`，诊断场 | 1000 秒外限内未发布 | 无 manifest | 外层 timeout 返回 124，监督进程清理残余进程组 |
+| 基线 `3dd72355`，同盘重试 | 50.80 秒 | 6 / 5 | isarch 于 960.89 秒退出 124 |
+| 中间修复版 `cab4b9b7` | 1000 秒外限内未发布 | 无 manifest | 监督进程清理残余进程组 |
+| 最终版 `2fc1f112` | 11.03 秒 | 6 / 5 | isarch 于 916.39 秒退出 124 |
+
+### 到限时线程在做什么
+
+- 诊断场在第 898 秒取得 10 个线程的栈。当时有一个执行线程还在 `Z3_solver_check_assumptions`。第 902 秒同样取得全部 10 个线程的栈，7 个执行线程全部在诊断计数或 stderr 输出路径上，周期诊断线程在 `merge_timing::write_snapshot → write`。快照代码在持有两张统计表的锁和 stderr 锁时逐字段输出 JSON，足以拖住其他线程。[898 秒栈](artifacts/stop2/diag/stacks-898.log) · [902 秒栈](artifacts/stop2/diag/stacks-902.log)
+- 第 956.62 秒的最后一次完整栈显示，主线程在 `MultiRuntime::wait_until_finished`，最后一个执行线程在 `region_progress::AttemptGuard::drop → stderr → write`。此时内核把该线程标为 D，等待点为 `handle_reserve_ticket`。从第 888 秒开始的独立内核采样也反复看到写入等待。此时尚无缓存阶段记录。较后的 GDB 附加只留下线程枚举；观测器自身写盘也曾拖延采样。后续场改为先经内存管道收栈，由专门线程保存，GDB 超时后恢复目标进程。原生中断观测器也向同一 stderr 写入命中记录，可能增加少量 I/O 等待。[最后完整栈](artifacts/stop2/diag/stacks-937.log) · [实际采样时刻与线程状态](artifacts/stop2/diag/workers-937.json) · [内核采样](artifacts/stop2/diag/kernel-watch.json) · [调度退出](artifacts/stop2/diag/scheduler-result.json)
+- 同盘重试在第 899 秒看到 5 个执行线程都在 `Z3_simplify`。第 903 秒五者都已离开 Z3，进入区域退出诊断的 stderr 路径，原生观测器记录到一个中断命中化简。该次成功发布。这两个基线实验的到限后取样均把主要等待指向诊断 I/O。[重试 899 秒栈](artifacts/stop2/disk-retry/stacks-899.log) · [903 秒栈](artifacts/stop2/disk-retry/stacks-903.log) · [原始日志](artifacts/stop2/disk-retry/raw.log) · [发布](artifacts/stop2/disk-retry/publication.json) · [独立退出](artifacts/stop2/disk-retry/exit.json)
+- 同盘 64 KiB 探针测得创建并写入 14.64 秒，文件同步 30.46 秒，随后目录同步小于 1 毫秒。当时 Btrfs 的数据块已分配空间使用约 92%，元数据使用约 75%。磁盘仍有空间，分配等待和同步延迟都实际存在。按简报保留原盘重试，避免改变验收条件。[探针与磁盘状态](artifacts/stop2/disk-before.json)
+
+### 中间修复版的复验
+
+第一版修复已使上面两项定点测试通过，但真实 LOAD 仍超时。第 899 秒，周期报告线程还在通过 stderr 逐字段输出另一类 JSON，6 个工作线程在等待自己的查询明细输出。第 904.89 秒采样时，有线程在 Z3 上下文析构、提交事务的 `Z3_solver_assert`、Rust 事务回滚和表达式释放中。第 930 和 957 秒均见同一个执行线程在文件描述符 2 上写入 5 字节，内核等待点是 `handle_reserve_ticket`。日志最后几行是已验证前缀和延迟查询的退出摘要。取栈时 GDB 遇到 D 状态线程，在 10 秒内无法停止所有线程；最后有用户态调用帧的记录是第 904.89 秒。无法从这一次栈单独确定原生清理耗时。[899 秒](artifacts/stop2/final/stacks-899.log) · [904.89 秒](artifacts/stop2/final/stacks-903.log) · [957 秒内核记录](artifacts/stop2/final/workers-957.json) · [日志](artifacts/stop2/final/raw.log) · [监督记录](artifacts/stop2/final/scheduler-result.json)
+
+### 修复与验证
+
+`cab4b9b7` 将诊断 JSON 行与整组快照先拼在内存，再写到 stderr；写盘时不持有供执行线程更新的统计锁。周期线程在停止后退出，正在组装的周期快照可以整组丢弃。区域退出先恢复根槽和深度，再检查停止状态，跳过回边明细。查询计数与最终累计统计继续保留。正常运行仍按原格式输出。[周期快照](isla-lib/src/executor/stats/merge_diagnostics.rs) · [计时行](isla-lib/src/executor/stats/merge_timing.rs) · [区域退出](isla-lib/src/executor/stats/region_progress.rs) · [逐事件日志](isla-lib/src/log.rs)
+
+`2fc1f112` 把延迟查询、已验证前缀以及周期内存与执行统计也接入逐行输出。新增测试在旧版复现，修复后三项一起通过。复验在工作线程已处于内核不可中断等待时读取系统调用与文件去向，避免全停式 GDB 附加进一步拉长等待。[新红测](artifacts/stop2/red2.log) · [三项绿测](artifacts/stop2/green2.log) · [最终观测方法](artifacts/stop2/observe3.py)
+
+全库未过滤已知项，结果为 1445 通过、1 失败、27 忽略。唯一失败项为 `i128_to_i64_uses_known_arithmetic_domain_without_a_solver_check`，基线单独运行也在同一有限域断言失败。Sail I1–I6 三种模式共 18 项通过，MRET 冒烟通过。已运行 `cargo fmt --all`、格式检查和差异空白检查。[全库结果](artifacts/stop2/verify2/lib.log) · [基线失败](artifacts/stop2/base-known-test.log) · [Sail](artifacts/stop2/verify2/sail.log) · [MRET](artifacts/stop2/verify2/mret.log) · [命令](artifacts/stop2/verify2/verify.sh)
+
+60 秒按 900 秒限时到正式文件名首次可见的墙钟差计算。程序退出和调度器回收分别记时。已经进入内核的写入或同步调用只能等文件系统返回，磁盘挂起时仍无法承诺固定发布上界。缓存保留原有持久化顺序。第一轮记录和其他尚未证明毫秒级可中断的原生调用见下文。
+
+---
+
+## 第一轮记录（实现版本 3dd72355）
 
 **最终版在本机 T64 的真实 LOAD 中，600 秒到限后 51.56 秒完成退出，退出码 124。** 进程启动后约 648.8 秒首次观察到正式 manifest，外限为 700 秒。发布的 partial 缓存保留 0 条正常终态，另有 7 条在途路径记为 `ProgramStop`。最终版这次没有观察到原生化简中的上下文收到中断。`paths.bin` 和 `segments.bin` 只有文件头，从这份缓存无法抽取正常路径。[最终 manifest](artifacts/load-600-rollback/cache/LOAD/manifest.json) · [最终退出记录](artifacts/load-600-rollback/exit.json) · [发布观测](artifacts/load-600-rollback/publication.json)
 
