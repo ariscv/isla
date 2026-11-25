@@ -142,18 +142,15 @@ impl Counts {
     fn end_live(&mut self, id: usize) {
         self.live.remove(&id).expect("结束的区域必须曾登记为在途");
     }
-    fn live_rows(&self, now: Instant) -> Vec<Value> {
-        self.live
-            .iter()
-            .map(|(id, row)| {
-                json!({
-                    "attempt":id, "parent_attempt":row.parent, "task":row.task, "origin":row.origin,
-                    "current":row.position, "steps":row.steps, "live_forks":row.forks,
-                    "wall_seconds":now.duration_since(row.started).as_secs_f64(),
-                    "sample_age_seconds":now.duration_since(row.sampled).as_secs_f64()
-                })
+    fn live_rows(&self, now: Instant) -> impl ExactSizeIterator<Item = Value> + '_ {
+        self.live.iter().map(move |(id, row)| {
+            json!({
+                "attempt":id, "parent_attempt":row.parent, "task":row.task, "origin":row.origin,
+                "current":row.position, "steps":row.steps, "live_forks":row.forks,
+                "wall_seconds":now.duration_since(row.started).as_secs_f64(),
+                "sample_age_seconds":now.duration_since(row.sampled).as_secs_f64()
             })
-            .collect()
+        })
     }
     pub(super) fn begin(&mut self) {
         self.started += 1;
@@ -178,15 +175,12 @@ impl Counts {
             })
             .collect()
     }
-    pub(super) fn site_rows(&self) -> Vec<Value> {
-        self.sites
-            .iter()
-            .map(|(key, costs)| {
-                let mut value = costs.json();
-                value["key"] = serde_json::from_str(key).unwrap();
-                value
-            })
-            .collect()
+    pub(super) fn site_rows(&self) -> impl ExactSizeIterator<Item = Value> + '_ {
+        self.sites.iter().map(move |(key, costs)| {
+            let mut value = costs.json();
+            value["key"] = serde_json::from_str(key).unwrap();
+            value
+        })
     }
     pub(super) fn summary(&self) -> Value {
         json!({"schema":1,"kind":"merge_timing_summary","started":self.started,"finished":self.finished,
@@ -360,16 +354,23 @@ pub(crate) fn record_smt_call(operation: SmtOperation, wall: Duration) {
         counts.outside.record(measure);
     }
 }
-/// 在同一诊断snapshot与stderr锁内输出；有界位置表单行输出。
-pub(super) fn write_snapshot(out: &mut impl std::io::Write, snapshot: usize, trigger: &str) {
+/// 将计时行写入内存。到限后调用方可丢弃尚未发布的周期快照。
+pub(super) fn write_snapshot(out: &mut Vec<u8>, snapshot: usize, trigger: &str, stopped: impl Fn() -> bool) {
+    use std::io::Write;
     let counts = COUNTS.get().unwrap().lock().unwrap();
     for mut row in counts.site_rows() {
+        if stopped() {
+            return;
+        }
         row["schema"] = json!(1);
         row["kind"] = json!("merge_timing_site");
         row["snapshot"] = json!(snapshot);
         writeln!(out, "{row}").unwrap();
     }
     for mut row in counts.live_rows(Instant::now()) {
+        if stopped() {
+            return;
+        }
         row["schema"] = json!(1);
         row["kind"] = json!("merge_inflight");
         row["snapshot"] = json!(snapshot);
@@ -396,7 +397,7 @@ mod tests {
         counts.begin_live(10, None, 3, json!({"function":"outer","pc":5}), start, 4, 1);
         counts.begin_live(11, Some(10), 3, json!({"function":"inner","pc":7}), start, 9, 2);
         counts.sample_live(&[10, 11], 19, 4, json!({"function":"leaf","pc":13}), start);
-        let rows = counts.live_rows(start + Duration::from_secs(8));
+        let rows: Vec<_> = counts.live_rows(start + Duration::from_secs(8)).collect();
         assert_eq!(rows[0]["steps"], 15);
         assert_eq!(rows[0]["live_forks"], 3);
         assert_eq!(rows[1]["steps"], 10);

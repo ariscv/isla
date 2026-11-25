@@ -200,6 +200,10 @@ impl Drop for AttemptGuard {
         DEPTH.with(|d| d.set(d.get().checked_sub(1).expect("诊断尝试栈失衡")));
         if self.root {
             let p = ROOT.with(|r| r.borrow_mut().take());
+            // 深度和根槽已经恢复。停止时不再输出可能很大的回边、查询和整数明细。
+            if crate::executor::program_control::reason().is_some() {
+                return;
+            }
             if let Some(p) = &p {
                 if let Some(probe) = &p.probe {
                     crate::smt::probe_query_event(|| {
@@ -215,9 +219,8 @@ impl Drop for AttemptGuard {
                     let _log = crate::executor::stats::path_account::Scope::enter(
                         crate::executor::stats::path_account::Category::Log,
                     );
-                    eprintln!(
-                        "{}",
-                        json!({"kind":"region_progress","origin":p.origin,"outcome":p.outcome,"counts":p.counts,"work_seconds":p.work,"query_footprint":p.footprint,"sites":p.sites,"query_phases":p.phases,"branch_results":p.branches,"back_edges":p.back_edges,"initial":p.initial,"call_instance":p.call_instance,"exhausted":p.exhausted,"note":"每个根尝试；真实Z3查询不含模型求值；步数含嵌套区域；回边仅记录实际执行前的无条件后跳"})
+                    crate::log::json_detail(
+                        || json!({"kind":"region_progress","origin":p.origin,"outcome":p.outcome,"counts":p.counts,"work_seconds":p.work,"query_footprint":p.footprint,"sites":p.sites,"query_phases":p.phases,"branch_results":p.branches,"back_edges":p.back_edges,"initial":p.initial,"call_instance":p.call_instance,"exhausted":p.exhausted,"note":"每个根尝试；真实Z3查询不含模型求值；步数含嵌套区域；回边仅记录实际执行前的无条件后跳"}),
                     );
                 }
             }
@@ -280,7 +283,7 @@ pub(crate) fn step<B: BV>(frame: &LocalFrame<B>, symtab: &Symtab, solver: &crate
                     let _log = crate::executor::stats::path_account::Scope::enter(
                         crate::executor::stats::path_account::Category::Log,
                     );
-                    eprintln!("{}",json!({"kind":"region_iteration","origin":p.origin,"call_instance":p.call_instance,"edge":edge}));
+                    crate::log::json_detail(|| json!({"kind":"region_iteration","origin":p.origin,"call_instance":p.call_instance,"edge":edge}));
                 }
                 p.back_edges.push(edge);
             }
@@ -403,9 +406,8 @@ pub(crate) fn loop_return<B: BV>(frame: &LocalFrame<B>, symtab: &Symtab) {
     if enabled() && frame.region_execution.is_none() && frame.local_state.loop_attempt_seen {
         let _log =
             crate::executor::stats::path_account::Scope::enter(crate::executor::stats::path_account::Category::Log);
-        eprintln!(
-            "{}",
-            json!({"kind":"loop_call_return","call_instance":frame.local_state.call_instance,"function":crate::zencode::decode(symtab.to_str(frame.function_name)),"integers":integers(frame,symtab)})
+        crate::log::json_detail(
+            || json!({"kind":"loop_call_return","call_instance":frame.local_state.call_instance,"function":crate::zencode::decode(symtab.to_str(frame.function_name)),"integers":integers(frame,symtab)}),
         );
     }
 }

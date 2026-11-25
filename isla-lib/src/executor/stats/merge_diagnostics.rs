@@ -542,11 +542,10 @@ impl AttemptGuard {
             if trace_start.is_some() {
                 let callers: Vec<_> =
                     callers.iter().map(|(name, pc)| json!({"function":name_string(*name,symtab),"pc":pc})).collect();
-                eprintln!(
-                    "{}",
+                crate::log::json_detail(|| {
                     json!({"schema":1,"kind":"merge_root_start","attempt":id,"task":task,
                     "origin":origin,"location":info,"callers":callers})
-                );
+                });
             }
             stack.push(Attempt {
                 id,
@@ -684,13 +683,12 @@ impl Drop for AttemptGuard {
                 None
             };
             if let Some((started, location)) = attempt.trace_start {
-                eprintln!(
-                    "{}",
+                crate::log::json_detail(|| {
                     json!({"schema":1,"kind":"merge_root_end",
                     "attempt":attempt.id,"task":attempt.task,"origin":attempt.origin,"location":location,
                     "outcome":attempt.outcome,"elapsed_seconds":started.elapsed().as_secs_f64(),
                     "failure":attempt.failure,"first_indeterminate":first_indeterminate})
-                );
+                });
             }
             if let (Some(first_indeterminate), Some(started)) = (first_indeterminate, attempt.root_started) {
                 COUNTS.get().unwrap().lock().unwrap().record_first_indeterminate_root(
@@ -719,7 +717,8 @@ pub(crate) fn emit(mut record: Value) {
     });
     record["schema"] = json!(1);
     record["kind"] = json!("merge_value_reject");
-    if let Some(line) = COUNTS.get().unwrap().lock().unwrap().record(&record) {
+    let line = COUNTS.get().unwrap().lock().unwrap().record(&record);
+    if let Some(line) = line.filter(|_| crate::executor::program_control::reason().is_none()) {
         eprintln!("{line}");
     }
 }
@@ -857,9 +856,9 @@ pub(crate) fn propagated() {
         counts.propagated += 1;
         if counts.mode == Mode::Detail && counts.details_emitted < 1000 {
             counts.details_emitted += 1;
-            eprintln!(
-                "{}",
-                json!({"schema":1,"kind":"merge_value_propagated","attempt":attempt,"propagated_from":root})
+            drop(counts);
+            crate::log::json_detail(
+                || json!({"schema":1,"kind":"merge_value_propagated","attempt":attempt,"propagated_from":root}),
             );
         } else if counts.mode == Mode::Detail {
             counts.details_suppressed += 1;
@@ -988,16 +987,21 @@ impl DiagnosticCounts {
 }
 /// 每组累计快照带编号；末行是完整组的标记，不清空计数。
 fn print_with_trigger(trigger: &str, stats: &super::ExecutionStats) {
-    if !enabled() {
+    let stopped = || trigger == "periodic" && crate::executor::program_control::reason().is_some();
+    if !enabled() || stopped() {
         return;
     }
     use std::io::Write;
-    static SNAPSHOT: AtomicUsize = AtomicUsize::new(0);
+    // 仅排序快照发布。执行线程更新计数时不等待文件写入。
+    static NEXT_SNAPSHOT: Mutex<usize> = Mutex::new(0);
+    let mut next = NEXT_SNAPSHOT.lock().unwrap();
+    let snapshot = *next;
     let counts = COUNTS.get().unwrap().lock().unwrap();
-    let snapshot = SNAPSHOT.fetch_add(1, Ordering::Relaxed);
-    // 整组持有 stderr 锁，避免 worker 日志插入 JSON 行。
-    let mut out = std::io::stderr().lock();
+    let mut out = Vec::new();
     for (key, (count, _)) in &counts.keys {
+        if stopped() {
+            return;
+        }
         writeln!(
             out,
             "{}",
@@ -1045,13 +1049,20 @@ fn print_with_trigger(trigger: &str, stats: &super::ExecutionStats) {
             writeln!(out, "{filters}").unwrap();
         }
     }
-    super::merge_timing::write_snapshot(&mut out, snapshot, trigger);
     let mut totals = counts.totals();
+    super::merge_timing::write_snapshot(&mut out, snapshot, trigger, stopped);
+    drop(counts);
+    if stopped() {
+        return;
+    }
     totals["snapshot"] = json!(snapshot);
     totals["trigger"] = json!(trigger);
     totals["concrete_values"] = super::super::concrete_values::snapshot();
     writeln!(out, "{totals}").unwrap();
-    out.flush().unwrap();
+    if !stopped() {
+        std::io::stderr().lock().write_all(&out).unwrap();
+        *next += 1;
+    }
 }
 pub(crate) fn print(stats: &super::ExecutionStats) {
     print_with_trigger("final", stats);
@@ -1116,8 +1127,14 @@ impl SnapshotReporter {
                         return;
                     }
                 }
+                if crate::executor::program_control::reason().is_some() {
+                    return;
+                }
                 if Instant::now() >= deadline {
                     print_with_trigger("periodic", &stats);
+                    if crate::executor::program_control::reason().is_some() {
+                        return;
+                    }
                     super::memory_stats::print();
                     if stats.enabled() {
                         let (merge, forks, arms) = stats.snapshot_json();

@@ -163,7 +163,7 @@ pub(crate) fn probe_query_timings_enabled() -> bool {
     crate::config::RegionOptions::current().probe_query_timings
 }
 pub(crate) fn probe_query_event(event: impl FnOnce() -> serde_json::Value) {
-    if !probe_query_timings_enabled() {
+    if !probe_query_timings_enabled() || crate::executor::program_control::reason().is_some() {
         return;
     }
     let _scope = path_account::Scope::enter(path_account::Category::Log);
@@ -183,12 +183,11 @@ pub(crate) fn probe_query_event(event: impl FnOnce() -> serde_json::Value) {
         } else {
             event
         };
-        eprintln!(
-            "{}",
+        crate::log::json_detail(|| {
             serde_json::json!({"kind":"probe_query_event",
             "wall_seconds":clock.elapsed().as_secs_f64(),
             "thread":format!("{:?}",std::thread::current().id()), "event":event})
-        );
+        });
     }
 }
 
@@ -240,7 +239,7 @@ fn record_path_smt_call(operation: SmtOperation, source_loc: SourceLoc, wall: Du
     PATH_SMT_STATS.with(|stats| stats.borrow_mut().record(operation, source_loc, wall, timed_out));
     crate::executor::stats::merge_timing::record_smt_call(operation, wall);
     // 只持久记录慢查询，避免全量SMT样本随长任务占用额外内存。
-    if wall >= Duration::from_secs(1) {
+    if wall >= Duration::from_secs(1) && crate::executor::program_control::reason().is_none() {
         crate::log!(
             log::VERBOSE,
             format!(
