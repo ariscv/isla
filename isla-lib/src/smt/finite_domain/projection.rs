@@ -129,7 +129,15 @@ impl AnchorProjection {
                     continue;
                 }
                 let args: Vec<_> = children.map(|k| rebuilt.get(&k).map_or(k, |(a, _)| a.z3_ast)).collect();
-                let folded = fold_bool(z3, app, &args, rebuilt);
+                let folded = fold_bool(
+                    z3,
+                    app,
+                    |i| args[i],
+                    |i| {
+                        let original = Z3_get_app_arg(z3, app, i as u32);
+                        rebuilt.get(&original).and_then(|(_, b)| *b).or_else(|| literal_bool(z3, args[i]))
+                    },
+                );
                 let replacement = Z3_update_term(z3, node, args.len().try_into().unwrap(), args.as_ptr());
                 Z3_inc_ref(z3, replacement);
                 rebuilt.insert(node, (Ast { ctx, z3_ast: replacement }, folded));
@@ -153,30 +161,29 @@ pub(super) fn is_literal_shape(ast: &Ast) -> bool {
     }
 }
 
-// 只折叠 Z3 化简器直接消去的常量布尔运算。未判定时返回原始代入式，
-// 保留 structural_bool 的比较识别能力以及化简后的字面量。
-unsafe fn fold_bool(
+pub(super) unsafe fn literal_bool(z3: Z3_context, node: Z3_ast) -> Option<bool> {
+    match Z3_get_bool_value(z3, node) {
+        Z3_L_TRUE => Some(true),
+        Z3_L_FALSE => Some(false),
+        _ => None,
+    }
+}
+
+// 只折叠 Z3 化简器直接消去的常量布尔运算。未判定时保留原始代入式。
+pub(super) unsafe fn fold_bool(
     z3: Z3_context,
     app: Z3_app,
-    args: &[Z3_ast],
-    rebuilt: &HashMap<Z3_ast, (Ast<'_>, Option<bool>)>,
+    arg: impl Fn(usize) -> Z3_ast,
+    child: impl Fn(usize) -> Option<bool>,
 ) -> Option<bool> {
     let kind = rewrite::decl_kind_raw(z3, Z3_get_app_decl(z3, app));
-    let child = |i: usize| {
-        let original = Z3_get_app_arg(z3, app, i as u32);
-        rebuilt.get(&original).and_then(|(_, b)| *b).or_else(|| match Z3_get_bool_value(z3, args[i]) {
-            Z3_L_TRUE => Some(true),
-            Z3_L_FALSE => Some(false),
-            _ => None,
-        })
-    };
     if kind == DeclKind::EQ as u32 {
-        if args[0] == args[1] {
+        if arg(0) == arg(1) {
             return Some(true);
         }
-        if Z3_is_numeral_ast(z3, args[0])
-            && Z3_is_numeral_ast(z3, args[1])
-            && Z3_get_sort_kind(z3, Z3_get_sort(z3, args[0])) == SortKind::BV
+        if Z3_is_numeral_ast(z3, arg(0))
+            && Z3_is_numeral_ast(z3, arg(1))
+            && Z3_get_sort_kind(z3, Z3_get_sort(z3, arg(0))) == SortKind::BV
         {
             return Some(false);
         }
@@ -187,7 +194,7 @@ unsafe fn fold_bool(
     } else if kind == DeclKind::AND as u32 || kind == DeclKind::OR as u32 {
         let absorbing = kind == DeclKind::OR as u32;
         let mut all_constant = true;
-        for i in 0..args.len() {
+        for i in 0..Z3_get_app_num_args(z3, app) as usize {
             match child(i) {
                 Some(b) if b == absorbing => return Some(b),
                 None => all_constant = false,

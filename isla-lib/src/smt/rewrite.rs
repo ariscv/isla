@@ -245,7 +245,7 @@ pub(super) struct SmallSimplifications {
 }
 
 impl SmallSimplifications {
-    fn uninterpreted_kind(&mut self, z3: Z3_context) -> u32 {
+    pub(super) fn uninterpreted_kind(&mut self, z3: Z3_context) -> u32 {
         // z3-sys 的编号早于当前 libz3，通过未解释常量读取本库的实际值。
         *self.uninterpreted_kind.get_or_insert_with(|| unsafe {
             let sort = Z3_mk_bool_sort(z3);
