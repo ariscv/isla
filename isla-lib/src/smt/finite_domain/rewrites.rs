@@ -188,11 +188,14 @@ impl<'ctx> Rewrites<'ctx> {
                 };
             }
             let mut residual = self.substitute_subgraphs(original, replacements, dependencies);
-            Narrowed {
-                unchanged: residual.z3_ast == original.z3_ast,
-                truth: residual.structural_bool(),
-                residual: self.joint.current.asts.keep(residual),
-            }
+            let unchanged = residual.z3_ast == original.z3_ast;
+            let truth = if let Some(truth) = projection::disjunction_truth(&residual) {
+                residual = Ast::mk_bool(original.ctx, truth);
+                Some(truth)
+            } else {
+                residual.structural_bool()
+            };
+            Narrowed { unchanged, truth, residual: self.joint.current.asts.keep(residual) }
         });
         if present.is_none() {
             let mut tables = self.joint.current.entries.borrow_mut();

@@ -373,3 +373,27 @@ fn repeated_definition_projection_keeps_candidate_inputs_separate() {
         }
     }
 }
+
+#[test]
+fn narrow_folds_decided_disjunct_among_symbolic_operands() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    let original = solver.translate_exp(&Or(Box::new(eq(y, 7)), Box::new(Not(Box::new(eq(x, 9))))));
+    let anchor = solver.translate_exp(&Var(x));
+    let rewrites = rewrites::Rewrites::new(&ctx);
+    for n in [1, 9] {
+        let candidate = Ast::mk_bv_u64(&ctx, 8, n);
+        let pairs = [(anchor.z3_ast, candidate.z3_ast)];
+        let mut deps = rewrites::InputDependencies::new([(0, anchor.z3_ast)].into_iter());
+        let (unchanged, truth, residual) = reference_narrow(&original, &pairs);
+        AST_SIMPLIFY_CALLS.set(0);
+        let (new_unchanged, new_truth, new_residual) = rewrites.narrow(&pairs, &original, &mut deps);
+        assert_eq!((new_unchanged, new_truth, new_residual.z3_ast), (unchanged, truth, residual.z3_ast));
+        if n == 1 {
+            assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "代入后已成立的析取应直接得到真");
+        }
+    }
+}
