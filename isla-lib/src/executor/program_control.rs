@@ -45,6 +45,10 @@ pub(crate) fn checks_enabled() -> bool {
     CHECKS.get()
 }
 
+pub(crate) fn stopping() -> bool {
+    checks_enabled() && reason().is_some()
+}
+
 pub struct ProgramControl {
     previous: Vec<(i32, libc::sigaction)>,
     timer: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,

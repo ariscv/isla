@@ -428,7 +428,7 @@ unsafe fn copy_constants(ctx: &Context, source: Z3_model) -> ModelCopy<'_> {
 }
 unsafe fn evaluate_bool(ctx: &Context, model: Z3_model, ast: Z3_ast, completion: bool) -> Option<bool> {
     let mut result = std::ptr::null_mut();
-    if !Z3_model_eval(ctx.z3_ctx, model, ast, completion, &mut result) {
+    if !z3_timeout::program_call(ctx.z3_ctx, || Z3_model_eval(ctx.z3_ctx, model, ast, completion, &mut result))? {
         return None;
     }
     assert!(!result.is_null(), "模型求值成功必须给出AST");

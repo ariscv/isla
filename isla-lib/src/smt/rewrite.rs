@@ -299,28 +299,29 @@ impl Ast<'_> {
         }
     }
 
-    pub(super) fn simplify_with_verified_fixpoint(&mut self) {
+    pub(super) fn simplify_with_verified_fixpoint(&mut self) -> bool {
         if !self.ctx.has_unbounded_rewriting() {
-            self.simplify_native();
-            return;
+            return self.simplify_native();
         }
         let default_params = SMT_CONFIG.get().is_some_and(|config| config.tactic == Tactic::Default);
         let key = (self.z3_ast, default_params);
         let verified = self.ctx.small_simplifications.borrow().outputs.get(&key).copied();
         if verified == Some(true) {
-            return;
+            return true;
         }
-        self.simplify_native();
+        if !self.simplify_native() {
+            return false;
+        }
         if verified == Some(false) && self.z3_ast == key.0 {
             self.ctx.small_simplifications.borrow_mut().outputs.insert(key, true);
         }
+        true
     }
 
     /// 在首次读定义、数据相等和扩展检查中共用小式子的精确输入。
-    pub(super) fn simplify_small(&mut self) {
+    pub(super) fn simplify_small(&mut self) -> bool {
         if !self.ctx.has_unbounded_rewriting() {
-            self.simplify_native();
-            return;
+            return self.simplify_native();
         }
         let default_params = SMT_CONFIG.get().is_some_and(|config| config.tactic == Tactic::Default);
         let key = (self.z3_ast, default_params);
@@ -332,15 +333,16 @@ impl Ast<'_> {
                 Z3_dec_ref(z3, self.z3_ast);
             }
             self.z3_ast = result;
-            return;
+            return true;
         }
         let uninterpreted_kind = table.uninterpreted_kind(z3);
         if !small_rewrite_input(z3, self.z3_ast, uninterpreted_kind) {
-            self.simplify_native();
-            return;
+            return self.simplify_native();
         }
         let original = self.clone();
-        self.simplify_native();
+        if !self.simplify_native() {
+            return false;
+        }
         // 保留至多 8,192 对小输入和结果。大图仍走原生入口，避免占用长根的缓存空间。
         const SMALL_REWRITE_LIMIT: usize = 8_192;
         if table.entries.len() >= SMALL_REWRITE_LIMIT {
@@ -356,6 +358,7 @@ impl Ast<'_> {
         if small_rewrite_input(z3, self.z3_ast, uninterpreted_kind) {
             table.outputs.entry(output).or_insert(false);
         }
+        true
     }
 }
 

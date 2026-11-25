@@ -1305,6 +1305,7 @@ fn run<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         shared_state,
         solver,
     );
+    let result = if task_state.stopping() { Err(ExecError::ProgramStopped) } else { result };
     if let Some(account) = account {
         let at = Instant::now();
         let cpu = crate::timing::thread_cpu_time();

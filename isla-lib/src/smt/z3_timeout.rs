@@ -64,39 +64,75 @@ impl Z3InterruptHandle {
     }
 }
 
-// 登记和移除持同一把锁；中断线程离开锁后，调用方才可销毁 Context。
-static PROGRAM_CHECKS: std::sync::Mutex<Vec<Z3InterruptHandle>> = std::sync::Mutex::new(Vec::new());
+// 每个调用线程只登记一个槽。不同 worker 在热路径上不竞争同一把锁。
+// 槽锁覆盖中断本身，确保返回调用方时不存在仍在使用旧 Context 的中断线程。
+type CallSlot = std::sync::Mutex<Option<Z3InterruptHandle>>;
+static PROGRAM_CHECKS: std::sync::Mutex<Vec<Arc<CallSlot>>> = std::sync::Mutex::new(Vec::new());
 
-pub(crate) fn interrupt_program_checks() {
-    for handle in PROGRAM_CHECKS.lock().unwrap().iter() {
-        handle.interrupt();
+struct ThreadSlot(Arc<CallSlot>);
+
+impl ThreadSlot {
+    fn new() -> Self {
+        let slot = Arc::new(CallSlot::default());
+        PROGRAM_CHECKS.lock().unwrap().push(slot.clone());
+        Self(slot)
     }
 }
 
-fn solver_check(context: Z3_context, solver: Z3_solver, assumptions: &[Z3_ast], count: u32) -> Z3_lbool {
+impl Drop for ThreadSlot {
+    fn drop(&mut self) {
+        PROGRAM_CHECKS.lock().unwrap().retain(|slot| !Arc::ptr_eq(slot, &self.0));
+    }
+}
+
+thread_local! {
+    static SLOT: ThreadSlot = ThreadSlot::new();
+}
+
+pub(crate) fn interrupt_program_checks() {
+    for slot in PROGRAM_CHECKS.lock().unwrap().iter() {
+        if let Some(handle) = slot.lock().unwrap().as_ref() {
+            handle.interrupt();
+        }
+    }
+}
+
+struct ActiveCall<'a>(&'a CallSlot);
+impl Drop for ActiveCall<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().take();
+    }
+}
+
+pub(super) fn program_call<T>(context: Z3_context, call: impl FnOnce() -> T) -> Option<T> {
     use crate::executor::program_control;
-    let call = || unsafe {
+    if !program_control::checks_enabled() {
+        return Some(call());
+    }
+    SLOT.with(|slot| {
+        {
+            let mut active = slot.0.lock().unwrap();
+            if program_control::reason().is_some() {
+                return None;
+            }
+            *active = Some(Z3InterruptHandle::from_context(context));
+        }
+        let guard = ActiveCall(&slot.0);
+        let value = call();
+        drop(guard);
+        program_control::reason().is_none().then_some(value)
+    })
+}
+
+fn solver_check(context: Z3_context, solver: Z3_solver, assumptions: &[Z3_ast], count: u32) -> Z3_lbool {
+    program_call(context, || unsafe {
         if assumptions.is_empty() {
             Z3_solver_check(context, solver)
         } else {
             Z3_solver_check_assumptions(context, solver, count, assumptions.as_ptr())
         }
-    };
-    if !program_control::checks_enabled() {
-        return call();
-    }
-    {
-        let mut active = PROGRAM_CHECKS.lock().unwrap();
-        if program_control::reason().is_some() {
-            return z3_sys::Z3_L_UNDEF;
-        }
-        active.push(Z3InterruptHandle::from_context(context));
-    }
-    let result = call();
-    let mut active = PROGRAM_CHECKS.lock().unwrap();
-    let index = active.iter().position(|handle| handle.context == context).unwrap();
-    active.swap_remove(index);
-    result
+    })
+    .unwrap_or(z3_sys::Z3_L_UNDEF)
 }
 
 static OPERATION_TIMEOUT: OnceLock<Option<Duration>> = OnceLock::new();

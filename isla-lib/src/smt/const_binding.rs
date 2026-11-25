@@ -36,7 +36,10 @@ impl<'ctx> ConstBinding<'ctx> {
     pub(super) fn ast(&self) -> Ast<'ctx> {
         let mut ast = self.current_ast();
         if self.pending.replace(false) {
-            ast.simplify_small();
+            if !ast.simplify_small() {
+                self.pending.set(true);
+                return ast;
+            }
             unsafe {
                 Z3_inc_ref(self.ctx.z3_ctx, ast.z3_ast);
                 Z3_dec_ref(self.ctx.z3_ctx, self.value.replace(ast.z3_ast));

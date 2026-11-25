@@ -1038,6 +1038,17 @@ fn z3_version_supported(version: (c_uint, c_uint, c_uint, c_uint)) -> bool {
     version >= MIN_Z3_VERSION
 }
 
+// Z3 的缺省处理器会 exit(1)。仅整场停止引起的 canceled 交回调用点处理。
+unsafe extern "C" fn z3_error_handler(ctx: Z3_context, code: ErrorCode) {
+    let message = CStr::from_ptr(Z3_get_error_msg(ctx, code));
+    if crate::executor::program_control::stopping() && code == ErrorCode::Exception && message.to_bytes() == b"canceled"
+    {
+        return;
+    }
+    eprintln!("Error: {}", message.to_string_lossy());
+    std::process::exit(1);
+}
+
 impl Context {
     pub fn new(cfg: Config) -> Self {
         static VERSION_CHECK: std::sync::Once = std::sync::Once::new();
@@ -1049,10 +1060,12 @@ impl Context {
                 "运行时 Z3 版本 {major}.{minor}.{build}.{revision} 低于最低版本 {min_major}.{min_minor}.{min_build}.{min_revision}");
         });
         unsafe {
+            let z3_ctx = Z3_mk_context_rc(cfg.z3_cfg);
+            Z3_set_error_handler(z3_ctx, Some(z3_error_handler));
             Context {
                 solver_options: cfg.solver_options,
                 validation: cfg.validation,
-                z3_ctx: Z3_mk_context_rc(cfg.z3_cfg),
+                z3_ctx,
                 rlimit: cfg.rlimit,
                 native_timeout: cfg.native_timeout,
                 enum_cache: RefCell::new(HashMap::new()),
@@ -1385,44 +1398,45 @@ impl<'ctx> Ast<'ctx> {
         }
     }
 
-    fn simplify(&mut self) {
-        self.simplify_with_verified_fixpoint();
+    fn simplify(&mut self) -> bool {
+        self.simplify_with_verified_fixpoint()
     }
 
-    fn simplify_native(&mut self) {
+    // false 表示当前探索已停止。只有完整结果才能替换输入。
+    fn simplify_native(&mut self) -> bool {
         #[cfg(test)]
         AST_SIMPLIFY_CALLS.set(AST_SIMPLIFY_CALLS.get() + 1);
         let cost_scope =
             crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Simplify);
         let _ = &cost_scope;
         unsafe {
-            if SMT_CONFIG.get().is_some_and(|config| config.tactic == Tactic::Default) {
-                let z3_ast = Z3_simplify(self.ctx.z3_ctx, self.z3_ast);
-                assert!(!z3_ast.is_null(), "Z3 化简未完成：{:?}", self.ctx.error());
-                Z3_inc_ref(self.ctx.z3_ctx, z3_ast);
-                Z3_dec_ref(self.ctx.z3_ctx, self.z3_ast);
-                self.z3_ast = z3_ast;
-                return;
-            }
-            let z3_params = Z3_mk_params(self.ctx.z3_ctx);
-            let push_ite_bv =
-                Z3_mk_string_symbol(self.ctx.z3_ctx, CStr::from_bytes_with_nul_unchecked(PUSH_ITE_BV).as_ptr());
-            let bv_le_extra =
-                Z3_mk_string_symbol(self.ctx.z3_ctx, CStr::from_bytes_with_nul_unchecked(BV_LE_EXTRA).as_ptr());
-            let bv_sort_ac =
-                Z3_mk_string_symbol(self.ctx.z3_ctx, CStr::from_bytes_with_nul_unchecked(BV_SORT_AC).as_ptr());
-            Z3_params_inc_ref(self.ctx.z3_ctx, z3_params);
-            Z3_params_set_bool(self.ctx.z3_ctx, z3_params, push_ite_bv, true);
-            Z3_params_set_bool(self.ctx.z3_ctx, z3_params, bv_le_extra, true);
-            Z3_params_set_bool(self.ctx.z3_ctx, z3_params, bv_sort_ac, true);
+            let z3 = self.ctx.z3_ctx;
+            let default = SMT_CONFIG.get().is_some_and(|config| config.tactic == Tactic::Default);
+            let result = if default {
+                z3_timeout::program_call(z3, || Z3_simplify(z3, self.z3_ast))
+            } else {
+                let z3_params = Z3_mk_params(self.ctx.z3_ctx);
+                let push_ite_bv =
+                    Z3_mk_string_symbol(self.ctx.z3_ctx, CStr::from_bytes_with_nul_unchecked(PUSH_ITE_BV).as_ptr());
+                let bv_le_extra =
+                    Z3_mk_string_symbol(self.ctx.z3_ctx, CStr::from_bytes_with_nul_unchecked(BV_LE_EXTRA).as_ptr());
+                let bv_sort_ac =
+                    Z3_mk_string_symbol(self.ctx.z3_ctx, CStr::from_bytes_with_nul_unchecked(BV_SORT_AC).as_ptr());
+                Z3_params_inc_ref(self.ctx.z3_ctx, z3_params);
+                Z3_params_set_bool(self.ctx.z3_ctx, z3_params, push_ite_bv, true);
+                Z3_params_set_bool(self.ctx.z3_ctx, z3_params, bv_le_extra, true);
+                Z3_params_set_bool(self.ctx.z3_ctx, z3_params, bv_sort_ac, true);
 
-            let z3_ast = Z3_simplify_ex(self.ctx.z3_ctx, self.z3_ast, z3_params);
-            assert!(!z3_ast.is_null(), "Z3 化简未完成：{:?}", self.ctx.error());
-            Z3_inc_ref(self.ctx.z3_ctx, z3_ast);
-            Z3_dec_ref(self.ctx.z3_ctx, self.z3_ast);
-            self.z3_ast = z3_ast;
-
-            Z3_params_dec_ref(self.ctx.z3_ctx, z3_params);
+                let result = z3_timeout::program_call(z3, || Z3_simplify_ex(z3, self.z3_ast, z3_params));
+                Z3_params_dec_ref(z3, z3_params);
+                result
+            };
+            let Some(ast) = result else { return false };
+            assert!(!ast.is_null(), "Z3 化简未完成：{:?}", self.ctx.error());
+            Z3_inc_ref(z3, ast);
+            Z3_dec_ref(z3, self.z3_ast);
+            self.z3_ast = ast;
+            true
         }
     }
 
@@ -2315,8 +2329,11 @@ impl<'ctx, B: BV> Model<'ctx, B> {
         result: &mut Z3_ast,
         timeout_context: &ModelEvalTimeoutContext,
     ) -> Result<bool, ExecError> {
-        match timeout_Z3_model_eval(self.ctx.z3_ctx, self.z3_model, ast, model_completion, result, SourceLoc::unknown())
-        {
+        let evaluated = z3_timeout::program_call(self.ctx.z3_ctx, || {
+            timeout_Z3_model_eval(self.ctx.z3_ctx, self.z3_model, ast, model_completion, result, SourceLoc::unknown())
+        })
+        .ok_or(ExecError::ProgramStopped)?;
+        match evaluated {
             Ok(evaluated) => Ok(evaluated),
             Err(Z3TimeoutError::Interrupted(limit)) => Err(self.model_eval_timeout_error(timeout_context, limit)),
         }
@@ -3869,7 +3886,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 恒真目标仍检查当前断言集，不能把不可满足的路径当作 Sat。
         let translation = WorkTimer::start(WorkKind::TargetTranslate);
         let mut ast = self.translate_exp(exp);
-        ast.simplify();
+        if !ast.simplify() {
+            return SmtResult::Error(SmtError::ProgramStopped);
+        }
         drop(translation);
         if let Some(value) = ast.get_bool_value().filter(|value| !*value || proof_limit.is_none()) {
             let result = if value {

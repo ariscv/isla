@@ -200,7 +200,7 @@ impl Ast<'_> {
         // 化简可能释放输入。先保活原 AST；失败退出时也由 Ast 释放。
         let input = self.clone();
         let truth = self.structural_bool_uncached();
-        if self.ctx.has_unbounded_rewriting() {
+        if self.ctx.has_unbounded_rewriting() && !crate::executor::program_control::stopping() {
             // 每个 Context 只保留近期精确输入，限制键和值最多持有 32,768 个引用。
             // 一个长根可产生大量唯一残余，不能把它们保留至整个 Context 退出。
             const MAX_ENTRIES: usize = 16_384;
@@ -228,7 +228,7 @@ impl Ast<'_> {
             }
         }
         // 原生 Z3 在超时、步数耗尽或中断时报告失败。此处只有成功返回才入表。
-        self.simplify();
+        self.simplify().then_some(())?;
         self.get_bool_value().or_else(|| unsafe { structural_comparison(self.ctx, self.z3_ast) })
     }
 

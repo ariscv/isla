@@ -278,7 +278,7 @@ fn program_timeout_discards_native_simplification() {
     let _scope = CheckScope::enter(true);
     let started = Instant::now();
     control.set_timeout(started, Duration::from_millis(5));
-    term.simplify_native();
+    assert!(!term.simplify_native());
     eprintln!("native simplify {:?}, deadline 5ms", started.elapsed());
     assert_eq!(term.z3_ast, original, "到限的化简不得替换输入");
     assert!(crate::executor::program_control::reason().is_some());
