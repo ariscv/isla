@@ -157,7 +157,8 @@ impl<B: BV> Solver<'_, B> {
             let mut can_reuse_witness = self.has_stashed_model();
             for (index, original) in assertions.iter().chain(&binding).enumerate() {
                 let is_path_fact = index < assertions.len();
-                let mut residual = if is_path_fact { original.substitute(&anchor, &value) } else { original.clone() };
+                let mut residual =
+                    if is_path_fact { original.substitute(&anchor, &value).unwrap() } else { original.clone() };
                 let unchanged = residual.z3_ast == original.z3_ast && is_path_fact;
                 match residual.structural_bool() {
                     Some(false) => continue 'candidate,
@@ -174,7 +175,7 @@ impl<B: BV> Solver<'_, B> {
                     }
                 }
             }
-            let value = match target_ast.substitute(&anchor, &value).finite_bits() {
+            let value = match target_ast.substitute(&anchor, &value).unwrap().finite_bits() {
                 Some(value) => value,
                 None if !free => {
                     let mut projected = HashMap::from([(source, Some(candidate))]);

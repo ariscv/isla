@@ -149,18 +149,18 @@ impl<'ctx> Rewrites<'ctx> {
         anchor: Z3_ast,
         value: Z3_ast,
         root: Z3_ast,
-        compute: impl FnOnce() -> ProjectedFact,
-    ) -> ProjectedFact {
+        compute: impl FnOnce() -> Option<ProjectedFact>,
+    ) -> Option<ProjectedFact> {
         let key = (anchor, value, root);
         if let Some(&fact) = self.single.current.entries.borrow().get(&key) {
-            return fact;
+            return Some(fact);
         }
-        let fact = self.single.previous.entries.borrow().get(&key).copied().unwrap_or_else(compute);
+        let fact = self.single.previous.entries.borrow().get(&key).copied().map(Some).unwrap_or_else(compute)?;
         for key in [anchor, value, root].into_iter().chain(fact.literal) {
             self.single.current.asts.retain(key);
         }
         self.single.current.entries.borrow_mut().insert(key, fact);
-        fact
+        Some(fact)
     }
 
     pub(super) fn narrow(
@@ -168,32 +168,33 @@ impl<'ctx> Rewrites<'ctx> {
         replacements: &[Replacement],
         original: &Ast<'ctx>,
         dependencies: &mut InputDependencies,
-    ) -> (bool, Option<bool>, Ast<'ctx>) {
+    ) -> Option<(bool, Option<bool>, Ast<'ctx>)> {
         if replacements.is_empty() {
             let (truth, residual) = self.simplified(original.clone());
-            return (true, truth, residual);
+            return (!stopping()).then_some((true, truth, residual));
         }
         let find = |g: &Generation<Vec<Replacement>, ByAssertion>| {
             g.entries.borrow().get(replacements).and_then(|m| m.get(&original.z3_ast)).copied()
         };
         let present = find(&self.joint.current);
-        let fact = present.or_else(|| find(&self.joint.previous)).unwrap_or_else(|| {
+        let fact = present.or_else(|| find(&self.joint.previous)).map(Some).unwrap_or_else(|| {
             if let Some((truth, changed)) =
                 ground::AstEvaluator::new(original.ctx).evaluate(original.z3_ast, replacements)
             {
-                return Narrowed {
+                return Some(Narrowed {
                     unchanged: !changed,
                     truth: Some(truth),
                     residual: self.joint.current.asts.keep(Ast::mk_bool(original.ctx, truth)),
-                };
+                });
             }
-            let mut residual = self.substitute_subgraphs(original, replacements, dependencies);
-            Narrowed {
-                unchanged: residual.z3_ast == original.z3_ast,
-                truth: residual.structural_bool(),
-                residual: self.joint.current.asts.keep(residual),
+            let mut residual = self.substitute_subgraphs(original, replacements, dependencies)?;
+            let unchanged = residual.z3_ast == original.z3_ast;
+            let truth = residual.structural_bool();
+            if stopping() {
+                return None;
             }
-        });
+            Some(Narrowed { unchanged, truth, residual: self.joint.current.asts.keep(residual) })
+        })?;
         if present.is_none() {
             let mut tables = self.joint.current.entries.borrow_mut();
             if !tables.contains_key(replacements) {
@@ -207,7 +208,7 @@ impl<'ctx> Rewrites<'ctx> {
             self.joint.current.asts.retain(fact.residual);
             tables.get_mut(replacements).unwrap().insert(original.z3_ast, fact);
         }
-        (fact.unchanged, fact.truth, self.joint.current.asts.get(fact.residual))
+        Some((fact.unchanged, fact.truth, self.joint.current.asts.get(fact.residual)))
     }
 
     pub(super) fn after_narrow(&self, truth: Option<bool>, residual: Ast<'ctx>) -> (Option<bool>, Ast<'ctx>) {
@@ -234,6 +235,9 @@ impl<'ctx> Rewrites<'ctx> {
             (value.structural_bool(), self.simplified.current.asts.keep(value))
         });
         self.simplified.current.asts.retain(raw);
+        if stopping() {
+            return (None, self.simplified.current.asts.get(raw));
+        }
         self.simplified.current.entries.borrow_mut().insert(key, (truth, raw));
         (truth, self.simplified.current.asts.get(raw))
     }
@@ -254,12 +258,15 @@ impl InputDependencies {
         Self { anchors, nodes: Default::default() }
     }
 
-    pub(super) fn mask(&mut self, root: Z3_ast, z3: Z3_context) -> u128 {
+    pub(super) fn mask(&mut self, root: Z3_ast, z3: Z3_context) -> Option<u128> {
         if let Some(&mask) = self.nodes.get(&root) {
-            return mask;
+            return Some(mask);
         }
         let mut pending = vec![(root, false)];
         while let Some((node, expanded)) = pending.pop() {
+            if stopping() {
+                return None;
+            }
             if self.nodes.contains_key(&node) {
                 continue;
             }
@@ -287,25 +294,25 @@ impl InputDependencies {
             }
             self.nodes.insert(node, mask);
         }
-        self.nodes[&root]
+        Some(self.nodes[&root])
     }
 }
 
 impl<'ctx> Rewrites<'ctx> {
-    fn substitute_subgraphs(
+    pub(super) fn substitute_subgraphs(
         &self,
         original: &Ast<'ctx>,
         replacements: &[Replacement],
         dependencies: &mut InputDependencies,
-    ) -> Ast<'ctx> {
+    ) -> Option<Ast<'ctx>> {
         // 一个长式约有 18,000 个节点。保留约三个长式的改写条目，
         // 在整次重建完成后统一释放，工作表仍可覆盖单个更大的输入。
         const SUBGRAPH_LIMIT: usize = 65_536;
         let z3 = original.ctx.z3_ctx;
         let root = original.z3_ast;
         let active = replacements.iter().fold(0, |mask, (from, _)| mask | dependencies.anchors[from]);
-        if dependencies.mask(root, z3) & active == 0 {
-            return original.clone();
+        if dependencies.mask(root, z3)? & active == 0 {
+            return Some(original.clone());
         }
         let mut tables = self.subgraphs.entries.borrow_mut();
         let asts = &self.subgraphs.asts;
@@ -313,6 +320,9 @@ impl<'ctx> Rewrites<'ctx> {
         let mut done = ahash::AHashMap::new();
         let mut pending = vec![(root, false)];
         while let Some((node, expanded)) = pending.pop() {
+            if stopping() {
+                return None;
+            }
             if done.contains_key(&node) {
                 continue;
             }
@@ -366,7 +376,7 @@ impl<'ctx> Rewrites<'ctx> {
                 } else if Z3_get_ast_kind(z3, node) == AstKind::Quantifier {
                     let (from, to): (Vec<_>, Vec<_>) = replacements.iter().copied().unzip();
                     asts.retain(node);
-                    asts.keep(asts.get(node).substitute_many(&from, &to))
+                    asts.keep(asts.get(node).substitute_many(&from, &to)?)
                 } else {
                     node
                 }
@@ -392,6 +402,6 @@ impl<'ctx> Rewrites<'ctx> {
             asts.release_all();
             self.subgraph_count.set(0);
         }
-        result
+        Some(result)
     }
 }

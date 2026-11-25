@@ -304,6 +304,9 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
         let mut assignments = vec![None; self.state.inputs.len()];
         let mut stack: Vec<(usize, usize)> = Vec::new();
         loop {
+            if stopping() {
+                return false;
+            }
             let mut evaluated = Evaluated::default();
             let result = root.evaluate(self.solver.ctx, &assignments, &mut evaluated).and_then(|value| {
                 if let Some(compared) = compared {
@@ -312,7 +315,8 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                 Ok(value)
             });
             match result {
-                Err(index) => stack.push((index, 0)),
+                Err(EvaluationPending::Input(index)) => stack.push((index, 0)),
+                Err(EvaluationPending::Stopped) => return false,
                 Ok(value) => {
                     if !accept(value, &stack, &assignments, &evaluated) {
                         return false;
@@ -354,7 +358,9 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             })
             .collect();
         self.visit(root, compared.map(|(_, expr)| expr), |mut ast, stack, _, evaluated| {
-            let value = ast.finite_bits().expect("长度候选必须为位向量常量");
+            let Some(value) = required_constant(ast.finite_bits(), "长度候选必须为位向量常量") else {
+                return false;
+            };
             let Some(index) = values.iter().position(|v| v == &value) else {
                 return true;
             };
@@ -364,7 +370,11 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             let mut projected = HashMap::from([(target, Some(value))]);
             if let Some((sym, expr)) = compared {
                 let mut ast = evaluated.values[&std::ptr::from_ref(expr)].clone();
-                projected.insert(sym, Some(ast.finite_bits().expect("比较操作数必须为位向量常量")));
+                let Some(constant) = required_constant(ast.finite_bits(), "比较操作数必须为位向量常量")
+                else {
+                    return false;
+                };
+                projected.insert(sym, Some(constant));
             }
             for &(input, next) in stack {
                 let input = &self.state.inputs[input];
@@ -377,7 +387,10 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             }
             for &(sym, node) in &predicates {
                 if let Some(value) = evaluated.values.get(&node) {
-                    let truth = value.clone().structural_bool().expect("已求值的布尔节点必须为常量");
+                    let Some(truth) = required_constant(value.clone().structural_bool(), "已求值的布尔节点必须为常量")
+                    else {
+                        return false;
+                    };
                     projected.insert(sym, Some(Exp::Bool(truth)));
                 }
             }
@@ -395,9 +408,17 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             });
             !possible.iter().all(|&v| v)
         });
+        if stopping() {
+            return;
+        }
         let mut possible = possible.into_iter();
         values.retain(|_| possible.next().unwrap());
     }
+}
+
+enum EvaluationPending {
+    Input(usize),
+    Stopped,
 }
 
 impl Expression {
@@ -433,15 +454,19 @@ impl Expression {
         ctx: &'ctx Context,
         assignments: &[Option<Ast<'ctx>>],
         cache: &mut Evaluated<'ctx>,
-    ) -> Result<Ast<'ctx>, usize> {
+    ) -> Result<Ast<'ctx>, EvaluationPending> {
         if let Some(value) = cache.values.get(&(self as *const Self)) {
             return Ok(value.clone());
         }
         let value = match self {
             Self::Constant(value) => value.get(ctx),
-            Self::Input(index) => assignments[*index].clone().ok_or(*index)?,
+            Self::Input(index) => assignments[*index].clone().ok_or(EvaluationPending::Input(*index))?,
             Self::Select(guard, yes, no) => {
-                let guard = guard.evaluate(ctx, assignments, cache)?.structural_bool().expect("有限域守卫必须为常量");
+                let guard = required_constant(
+                    guard.evaluate(ctx, assignments, cache)?.structural_bool(),
+                    "有限域守卫必须为常量",
+                )
+                .ok_or(EvaluationPending::Stopped)?;
                 (if guard { yes } else { no }).evaluate(ctx, assignments, cache)?
             }
             Self::FixedSelect(fixed, selected) => {
@@ -607,7 +632,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 上界缓存只做有限的预计算。达到缓存预算时，继续用原入口完整推导。
         let mut remaining = 512;
         let complete = graph.visit(&root, None, |mut value, _, _, _| {
-            let constant = value.finite_bits().expect("标量上界必须为位向量常量");
+            let Some(constant) = required_constant(value.finite_bits(), "标量上界必须为位向量常量") else {
+                return false;
+            };
             if seen.insert(value.z3_ast, value).is_none() {
                 output.push(constant);
             }
@@ -730,7 +757,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             let mut relevant_facts = Vec::new();
             for (index, (exp, ast)) in facts.iter().enumerate() {
-                let mask = dependencies.mask(ast.z3_ast, ast.ctx.z3_ctx);
+                let mask = dependencies.mask(ast.z3_ast, ast.ctx.z3_ctx)?;
                 let is_guard = index >= prefix.ordinary_assertion_count();
                 let depends = !stage1 || mask != 0 || source_uses_input(exp, prefix, &mut source_dependencies);
                 if !depends {
@@ -803,7 +830,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 // 幸存组仍按原顺序合取残余，绑定的化简结果已在重写表内。
                 if !free_replacements.is_empty()
                     && bindings.iter().any(|binding| {
-                        let (_, truth, fact) = rewrites.narrow(&free_replacements, binding, &mut binding_dependencies);
+                        let Some((_, truth, fact)) =
+                            rewrites.narrow(&free_replacements, binding, &mut binding_dependencies)
+                        else {
+                            return false;
+                        };
                         rewrites.after_narrow(truth, fact).0 == Some(false)
                     })
                 {
@@ -835,7 +866,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         &free_replacements
                     };
                     let inputs = if source.is_some() { &mut dependencies } else { &mut binding_dependencies };
-                    let (unchanged, mut truth, mut fact) = rewrites.narrow(relevant, original, inputs);
+                    let Some((unchanged, mut truth, mut fact)) = rewrites.narrow(relevant, original, inputs) else {
+                        return false;
+                    };
                     reuse_witness &= unchanged;
                     if truth.is_none() {
                         if let Some((source, _, _)) = source.filter(|(_, _, depends)| *depends && !projected.is_empty())
@@ -851,7 +884,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                 })
                                 .unwrap();
                             if changed {
-                                let mut other = self.translate_exp(&substituted).substitute_many(&anchors, &values);
+                                let Some(mut other) =
+                                    self.translate_exp(&substituted).substitute_many(&anchors, &values)
+                                else {
+                                    return false;
+                                };
                                 if let Some(current) = other.structural_bool() {
                                     truth = Some(current);
                                     fact = other;
@@ -893,6 +930,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 true
             });
+            if stopping() {
+                return None;
+            }
             if graph.incremental && completed {
                 // 缓存容量只影响复用；全部可行候选仍交给调用方。
                 if graph.state.outputs.len() == 64 {

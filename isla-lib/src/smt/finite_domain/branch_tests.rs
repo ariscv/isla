@@ -36,13 +36,13 @@ impl<B: BV> Solver<'_, B> {
                 if *candidate.excluded.get_or_insert_with(|| {
                     prefix.assertions().any(|fact| {
                         let original = self.translate_projection_assertion(fact);
-                        let mut narrowed = original.substitute(&anchor, &value);
+                        let mut narrowed = original.substitute(&anchor, &value).unwrap();
                         narrowed.z3_ast != original.z3_ast && narrowed.structural_bool() == Some(false)
                     })
                 }) {
                     continue;
                 }
-                match predicate.substitute(&anchor, &value).structural_bool() {
+                match predicate.substitute(&anchor, &value).unwrap().structural_bool() {
                     Some(current) if result.is_none() || result == Some(current) => result = Some(current),
                     _ => {
                         undecided = true;

@@ -19,7 +19,7 @@ fn native_config() -> Config {
 
 fn reference_narrow<'ctx>(original: &Ast<'ctx>, replacements: &[(Z3_ast, Z3_ast)]) -> (bool, Option<bool>, Ast<'ctx>) {
     let (from, to): (Vec<_>, Vec<_>) = replacements.iter().copied().unzip();
-    let mut residual = original.substitute_many(&from, &to);
+    let mut residual = original.substitute_many(&from, &to).unwrap();
     let unchanged = residual.z3_ast == original.z3_ast;
     let truth = residual.reference_structural_bool();
     (unchanged, truth, residual)
@@ -47,7 +47,7 @@ fn branch_sparse_rebuild_shares_neighbouring_assertions() {
     PROJECT_SUBSTITUTIONS.set(0);
     let old = prefix.assertions().any(|exp| {
         let original = solver.translate_projection_assertion(exp);
-        let mut residual = original.substitute(&anchor, &candidate);
+        let mut residual = original.substitute(&anchor, &candidate).unwrap();
         original.z3_ast != residual.z3_ast && residual.reference_structural_bool() == Some(false)
     });
     assert_eq!(PROJECT_SUBSTITUTIONS.get(), 32);
@@ -86,7 +86,7 @@ fn joint_sparse_rebuild_preserves_simultaneous_pairs_and_binders() {
     let rewrites = rewrites::Rewrites::new(&ctx);
     PROJECT_SUBSTITUTIONS.set(0);
     let mut deps = rewrites::InputDependencies::new(pairs.iter().map(|&(from, _)| from).enumerate());
-    let actual: Vec<_> = roots.iter().map(|root| rewrites.narrow(&pairs, root, &mut deps)).collect();
+    let actual: Vec<_> = roots.iter().map(|root| rewrites.narrow(&pairs, root, &mut deps).unwrap()).collect();
     let calls = PROJECT_SUBSTITUTIONS.get();
     PROJECT_SUBSTITUTIONS.set(0);
     for (root, (unchanged, truth, actual)) in roots.iter().zip(actual) {
@@ -276,7 +276,7 @@ fn compare_joint<'ctx>(
     let pairs: Vec<_> = replacements.iter().map(|(a, b)| (a.z3_ast, b.z3_ast)).collect();
     if let Some(rewrites) = rewrites {
         let mut deps = rewrites::InputDependencies::new(pairs.iter().map(|&(source, _)| source).enumerate());
-        rewrites.narrow(&pairs, &original, &mut deps)
+        rewrites.narrow(&pairs, &original, &mut deps).unwrap()
     } else {
         reference_narrow(&original, &pairs)
     }

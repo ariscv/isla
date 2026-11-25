@@ -1,5 +1,6 @@
 //! 从当前路径提取位向量的有限值域。只化简表达式，不做 SMT 查询。
 use super::*;
+use crate::executor::program_control::{checks_enabled, stopping};
 
 mod arithmetic;
 pub(super) mod ground;
@@ -29,6 +30,12 @@ pub(super) struct OperandBound {
     sym: Sym,
     site: SourceLoc,
     values: Vec<Exp<Sym>>,
+}
+
+// 完整枚举对常量形状有严格要求，整场中止时调用方须放弃整组候选。
+fn required_constant<T>(value: Option<T>, invariant: &str) -> Option<T> {
+    assert!(value.is_some() || stopping(), "{invariant}");
+    value
 }
 
 type Bound = Option<Vec<Exp<Sym>>>;
@@ -302,22 +309,31 @@ impl ProjectionLiterals {
 }
 
 impl<'ctx> Ast<'ctx> {
-    fn substitute(&self, old: &Self, new: &Self) -> Self {
+    fn substitute(&self, old: &Self, new: &Self) -> Option<Self> {
         self.substitute_many(&[old.z3_ast], &[new.z3_ast])
     }
 
-    fn substitute_many(&self, old: &[Z3_ast], new: &[Z3_ast]) -> Self {
+    fn substitute_many(&self, old: &[Z3_ast], new: &[Z3_ast]) -> Option<Self> {
         if old.is_empty() {
-            return self.clone();
+            return Some(self.clone());
         }
         #[cfg(test)]
         PROJECT_SUBSTITUTIONS.set(PROJECT_SUBSTITUTIONS.get() + 1);
         assert_eq!(old.len(), new.len());
         unsafe {
-            let z3_ast =
-                Z3_substitute(self.ctx.z3_ctx, self.z3_ast, old.len().try_into().unwrap(), old.as_ptr(), new.as_ptr());
+            let z3 = self.ctx.z3_ctx;
+            if checks_enabled() && Z3_is_app(z3, self.z3_ast) && Z3_get_app_num_args(z3, Z3_to_app(z3, self.z3_ast)) > 0
+            {
+                // Z3 5.4 的 expr_safe_replace 不检查取消。复用逐节点代入，量词仍交给 Z3 处理绑定。
+                let replacements: Vec<_> = old.iter().copied().zip(new.iter().copied()).collect();
+                let mut dependencies = rewrites::InputDependencies::new(old.iter().copied().enumerate());
+                return rewrites::Rewrites::new(self.ctx).substitute_subgraphs(self, &replacements, &mut dependencies);
+            }
+            let z3_ast = z3_timeout::program_call(z3, || {
+                Z3_substitute(z3, self.z3_ast, old.len().try_into().unwrap(), old.as_ptr(), new.as_ptr())
+            })?;
             Z3_inc_ref(self.ctx.z3_ctx, z3_ast);
-            Self { z3_ast, ctx: self.ctx }
+            Some(Self { z3_ast, ctx: self.ctx })
         }
     }
 
@@ -325,7 +341,7 @@ impl<'ctx> Ast<'ctx> {
         let unbounded = self.ctx.has_unbounded_rewriting();
         let literal = unsafe { Z3_is_numeral_ast(self.ctx.z3_ctx, self.z3_ast) };
         if !unbounded || !literal {
-            self.simplify_small();
+            self.simplify_small().then_some(())?;
         }
         let width = unsafe {
             let ctx = self.ctx.z3_ctx;
@@ -347,7 +363,7 @@ impl<'ctx> Ast<'ctx> {
         for low in (0..width).step_by(64) {
             let size = (width - low).min(64);
             let mut part = self.extract(low + size - 1, low);
-            part.simplify();
+            part.simplify().then_some(())?;
             let word = part.get_numeral_u64().expect("常量的位向量切片必须能读取");
             bits.extend((0..size).map(|index| word >> index & 1 != 0));
         }
@@ -440,17 +456,20 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let mut independent = None;
             let mut independent_truth = None;
             for candidate in candidates {
+                if stopping() {
+                    return None;
+                }
                 let value = self.translate_exp(&candidate.value);
                 if *candidate.excluded.get_or_insert_with(|| prefix.excludes_branch_candidate(self, &anchor, &value)) {
                     continue;
                 }
                 let truth = if *independent.get_or_insert_with(|| {
                     let mut dependencies = rewrites::InputDependencies::new(std::iter::once((0, anchor.z3_ast)));
-                    dependencies.mask(predicate.z3_ast, self.ctx.z3_ctx) == 0
+                    dependencies.mask(predicate.z3_ast, self.ctx.z3_ctx) == Some(0)
                 }) {
                     *independent_truth.get_or_insert_with(|| predicate.clone().structural_bool())
                 } else {
-                    predicate.substitute(&anchor, &value).structural_bool()
+                    predicate.substitute(&anchor, &value)?.structural_bool()
                 };
                 match truth {
                     Some(current) if result.is_none() || result == Some(current) => result = Some(current),
@@ -472,7 +491,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let prefix = PathConditions::new(self)?;
         let mut answer = None;
         self.combined_values(&prefix, exp, |mut value, _| {
-            let current = value.structural_bool().expect("有限域谓词必须为布尔常量");
+            let Some(current) = required_constant(value.structural_bool(), "有限域谓词必须为布尔常量")
+            else {
+                return false;
+            };
             if answer.is_some_and(|previous| previous != current) {
                 answer = None;
                 false
@@ -526,6 +548,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return answer.clone();
         }
         let answer = self.compute_finite_domain(&prefix, sym);
+        if stopping() {
+            return FiniteDomain::Unknown;
+        }
         if self.decls.contains_key(&sym) {
             prefix.index.domains.borrow_mut().insert(key, answer.clone());
         }
@@ -548,6 +573,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut seen = HashSet::new();
         let mut best = FiniteDomain::Unknown;
         while let Some(subject) = pending.pop() {
+            if stopping() {
+                return FiniteDomain::Unknown;
+            }
             if !seen.insert(subject) {
                 continue;
             }
@@ -584,7 +612,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if self
             .combined_values(prefix, &Exp::Var(sym), |mut value, certified| {
                 exact &= certified;
-                let constant = value.finite_bits().expect("有限域表达式必须为位向量常量");
+                let Some(constant) = required_constant(value.finite_bits(), "有限域表达式必须为位向量常量")
+                else {
+                    return false;
+                };
                 if seen.insert(value.z3_ast, value).is_none() {
                     values.push(constant);
                 }
@@ -768,9 +799,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut independent_residual = false;
         for (&key, is_guard) in assertions.iter().rev().map(|k| (k, false)).chain(guards.iter().map(|k| (k, true))) {
             let facts = if is_guard { &mut *active } else { &mut *ordinary };
-            if probe.as_ref().is_some_and(|p| facts.contains_anchor(key, &anchor, p, &mut independent)) {
-                dependent.push((key, is_guard));
-                continue;
+            if stopping() {
+                return FiniteDomain::Unknown;
+            }
+            if let Some(probe) = &probe {
+                let Some(related) = facts.contains_anchor(key, &anchor, probe, &mut independent) else {
+                    return FiniteDomain::Unknown;
+                };
+                if related {
+                    dependent.push((key, is_guard));
+                    continue;
+                }
             }
             let (truth, residual) = prefix.index.rewrites.for_assertion(is_guard).simplified(asts.get(key));
             let residual = &residual.z3_ast;
@@ -788,6 +827,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut admissible = Vec::new();
         let mut exact = true;
         'candidate: for candidate in candidates {
+            if stopping() {
+                return FiniteDomain::Unknown;
+            }
             let value = self.translate_exp(&candidate);
             let binding = (!free).then(|| Ast::mk_eq(&anchor, &value));
             let mut rebuilt = HashMap::new();
@@ -799,11 +841,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             });
             let mut literals = ProjectionLiterals::new();
             let mut can_reuse_witness = self.has_stashed_model();
-            for fact in path_facts.chain(binding.into_iter().map(|mut eq| ProjectedFact {
-                truth: eq.structural_bool(),
-                literal: bool_literals.get_key_value(&eq.z3_ast).map(|(&key, _)| key),
-                unchanged: false,
+            for fact in path_facts.chain(binding.into_iter().map(|mut eq| {
+                Some(ProjectedFact {
+                    truth: eq.structural_bool(),
+                    literal: bool_literals.get_key_value(&eq.z3_ast).map(|(&key, _)| key),
+                    unchanged: false,
+                })
             })) {
+                let Some(fact) = fact else { return FiniteDomain::Unknown };
                 match fact.truth {
                     Some(false) => continue 'candidate,
                     Some(true) => (),
@@ -816,7 +861,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     }
                 }
             }
-            let value = match target_ast.substitute(&anchor, &value).finite_bits() {
+            let Some(mut target_value) = target_ast.substitute(&anchor, &value) else { return FiniteDomain::Unknown };
+            let value = match target_value.finite_bits() {
                 Some(value) => value,
                 None if !free => {
                     let mut projected = HashMap::from([(source, Some(candidate))]);
@@ -866,7 +912,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let mut witnessed = Vec::new();
             self.combined_values(prefix, &Exp::Var(target), |mut value, certified| {
                 if certified {
-                    let value = value.finite_bits().expect("有限域表达式必须为位向量常量");
+                    let Some(value) = required_constant(value.finite_bits(), "有限域表达式必须为位向量常量")
+                    else {
+                        return false;
+                    };
                     if admissible.contains(&value) && !witnessed.contains(&value) {
                         witnessed.push(value);
                     }

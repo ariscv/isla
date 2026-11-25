@@ -28,7 +28,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut stack: Vec<(usize, usize)> = Vec::new();
         loop {
             match root.evaluate(self.ctx, &assignments, &mut Evaluated::default()) {
-                Err(index) => stack.push((index, 0)),
+                Err(EvaluationPending::Input(index)) => stack.push((index, 0)),
+                Err(EvaluationPending::Stopped) => return None,
                 Ok(value) => {
                     let mut projected = HashMap::new();
                     let mut anchors = Vec::new();
@@ -60,9 +61,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         facts.iter().map(|(exp, ast)| (Some(*exp), ast)).chain(bindings.iter().map(|ast| (None, ast)))
                     {
                         let mut fact = if source.is_some() {
-                            original.substitute_many(&anchors, &values)
+                            original.substitute_many(&anchors, &values).unwrap()
                         } else {
-                            original.substitute_many(&free_anchors, &free_values)
+                            original.substitute_many(&free_anchors, &free_values).unwrap()
                         };
                         reuse_witness &= fact.z3_ast == original.z3_ast;
                         if fact.structural_bool().is_none() {
@@ -78,7 +79,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                     })
                                     .unwrap();
                                 if changed {
-                                    let mut other = self.translate_exp(&substituted).substitute_many(&anchors, &values);
+                                    let mut other =
+                                        self.translate_exp(&substituted).substitute_many(&anchors, &values).unwrap();
                                     if other.structural_bool().is_some() {
                                         fact = other;
                                         reuse_witness = false;

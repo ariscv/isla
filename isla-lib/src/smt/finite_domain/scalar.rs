@@ -305,7 +305,10 @@ impl<B: BV> Solver<'_, B> {
                                     Cast::Unsigned(n) => ast.zero_extend(n),
                                 };
                             }
-                            let value = ast.finite_bits().expect("有限输入的位宽转换应得到常量");
+                            let Some(value) = required_constant(ast.finite_bits(), "有限输入的位宽转换应得到常量")
+                            else {
+                                return Vec::new();
+                            };
                             if !values.contains(&value) {
                                 values.push(value);
                             }

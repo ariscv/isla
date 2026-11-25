@@ -89,7 +89,7 @@ fn ground_assertions_match_z3_for_thousands_of_assignments() {
             let to = concrete.iter().map(|ast| ast.z3_ast).collect::<Vec<_>>();
             let replacements = from.iter().copied().zip(to.iter().copied()).collect::<Vec<_>>();
             let ast = solver.translate_exp(&assertion);
-            let expected = ast.substitute_many(&from, &to).structural_bool().expect("具体断言应可判定");
+            let expected = ast.substitute_many(&from, &to).unwrap().structural_bool().expect("具体断言应可判定");
             let assignments = pairs.into_iter().collect::<HashMap<_, _>>();
             let prefix = PathConditions::new(&solver).unwrap();
             assert_eq!(
@@ -121,7 +121,7 @@ fn ground_assertions_decline_unknowns_and_keep_the_z3_result() {
     let value = Ast::mk_bv_u64(&ctx, 8, 2);
     let original = solver.translate_exp(&division);
     assert_eq!(AstEvaluator::new(&ctx).evaluate(original.z3_ast, &[(anchor.z3_ast, value.z3_ast)]), None);
-    assert_eq!(original.substitute(&anchor, &value).structural_bool(), Some(true));
+    assert_eq!(original.substitute(&anchor, &value).unwrap().structural_bool(), Some(true));
 }
 
 #[test]
@@ -272,7 +272,7 @@ fn ground_call_site_timings() {
         let mut projection = AnchorProjection::default();
         let mut independent = HashSet::new();
         for &root in &roots {
-            assert!(projection.contains_anchor(root, &anchor, &values[0], &mut independent));
+            assert!(projection.contains_anchor(root, &anchor, &values[0], &mut independent).unwrap());
         }
         let timed = |operation: &str, mut call: std::boxed::Box<dyn FnMut() -> usize + '_>| {
             let now = Instant::now();
@@ -306,6 +306,7 @@ fn ground_call_site_timings() {
                                             replacements.iter().map(|&(from, _)| from).enumerate(),
                                         ),
                                     )
+                                    .unwrap()
                                     .1
                                     == Some(true)
                             })
@@ -324,7 +325,8 @@ fn ground_call_site_timings() {
                         roots
                             .iter()
                             .filter(|&&r| {
-                                projection.project_assertion(asts, r, &anchor, v, &mut rebuilt).truth == Some(true)
+                                projection.project_assertion(asts, r, &anchor, v, &mut rebuilt).unwrap().truth
+                                    == Some(true)
                             })
                             .count()
                     })
@@ -365,7 +367,7 @@ fn ground_assertions_respect_overlapping_ast_replacements() {
     let replace = [(sum.z3_ast, three.z3_ast), (x.z3_ast, one.z3_ast)];
     for (replacements, expected) in [(identity, None), (replace, Some(true))] {
         let (from, to): (Vec<_>, Vec<_>) = replacements.into_iter().unzip();
-        assert_eq!(assertion.substitute_many(&from, &to).structural_bool(), expected);
+        assert_eq!(assertion.substitute_many(&from, &to).unwrap().structural_bool(), expected);
         assert_eq!(
             AstEvaluator::new(&ctx).evaluate(assertion.z3_ast, &replacements),
             expected.map(|value| (value, true))

@@ -764,17 +764,24 @@ impl<'a, B: BV> PathConditions<'a, B> {
             };
             let mut independent = HashSet::new();
             for (index, &key) in roots.iter().enumerate().skip(facts.indexed) {
-                if facts.projection.contains_anchor(key, anchor, value, &mut independent) {
+                let Some(related) = facts.projection.contains_anchor(key, anchor, value, &mut independent) else {
+                    return false;
+                };
+                if related {
                     facts.related.push((index, key));
                 }
+                facts.indexed = index + 1;
             }
-            facts.indexed = roots.len();
             let result = facts.related[checked..].iter().find_map(|&(index, key)| {
-                let fact = self.index.rewrites.for_assertion(is_guard).single(anchor.z3_ast, value.z3_ast, key, || {
-                    facts.projection.project_assertion(asts, key, anchor, value, &mut rebuilt)
-                });
+                let fact =
+                    self.index.rewrites.for_assertion(is_guard).single(anchor.z3_ast, value.z3_ast, key, || {
+                        facts.projection.project_assertion(asts, key, anchor, value, &mut rebuilt)
+                    })?;
                 (!fact.unchanged && fact.truth == Some(false)).then_some(index)
             });
+            if stopping() {
+                return false;
+            }
             let progress = result.map_or(BranchCheck::Checked(facts.related.len()), BranchCheck::ExcludedAt);
             facts.candidates.insert(owners.keep(value.clone()), progress);
             if result.is_some() {

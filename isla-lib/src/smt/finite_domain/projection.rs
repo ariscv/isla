@@ -23,14 +23,17 @@ impl AnchorProjection {
         anchor: &Ast,
         probe: &Ast,
         independent: &mut HashSet<Z3_ast>,
-    ) -> bool {
+    ) -> Option<bool> {
         if let Some(&found) = self.dependencies.get(&root) {
-            return found;
+            return Some(found);
         }
         let ctx = anchor.ctx;
         let z3 = ctx.z3_ctx;
         let mut pending = vec![(root, false)];
         while let Some((node, expanded)) = pending.pop() {
+            if stopping() {
+                return None;
+            }
             if independent.contains(&node) || self.affected.contains(&node) {
                 continue;
             }
@@ -53,7 +56,7 @@ impl AnchorProjection {
                         // 带绑定器的子树由 Z3 处理绑定深度及量词模式。
                         _ => {
                             Z3_inc_ref(z3, node);
-                            (Ast { ctx, z3_ast: node }).substitute(anchor, probe).z3_ast != node
+                            (Ast { ctx, z3_ast: node }).substitute(anchor, probe)?.z3_ast != node
                         }
                     }
                 }
@@ -66,7 +69,7 @@ impl AnchorProjection {
         }
         let found = self.affected.contains(&root);
         self.dependencies.insert(root, found);
-        found
+        Some(found)
     }
 
     pub(super) fn project_assertion<'ctx>(
@@ -76,23 +79,23 @@ impl AnchorProjection {
         anchor: &Ast<'ctx>,
         value: &Ast<'ctx>,
         rebuilt: &mut HashMap<Z3_ast, (Ast<'ctx>, Option<bool>)>,
-    ) -> ProjectedFact {
+    ) -> Option<ProjectedFact> {
         let replacement = [(anchor.z3_ast, value.z3_ast)];
         let replacements = if value.z3_ast == anchor.z3_ast { &replacement[..0] } else { &replacement };
         if let Some((truth, changed)) = ground::AstEvaluator::new(asts.ctx).evaluate(root, replacements) {
-            return ProjectedFact { truth: Some(truth), literal: None, unchanged: !changed };
+            return Some(ProjectedFact { truth: Some(truth), literal: None, unchanged: !changed });
         }
         let (mut residual, folded) = if value.z3_ast == anchor.z3_ast {
             (asts.get(root), None)
         } else {
-            self.rebuild(root, anchor, value, rebuilt)
+            self.rebuild(root, anchor, value, rebuilt)?
         };
         let unchanged = residual.z3_ast == root;
         let truth = folded.or_else(|| residual.structural_bool());
         // DeclareConst 的布尔字面量只可能是零元应用或其否定。复杂残余
         // 只记“非字面量”，缓存不保活其表达式。字面量仍在每次调用按当前声明查找。
         let literal = (truth.is_none() && is_literal_shape(&residual)).then(|| asts.keep(residual));
-        ProjectedFact { truth, literal, unchanged }
+        (!stopping()).then_some(ProjectedFact { truth, literal, unchanged })
     }
 
     // 同一候选的断言共用重建的子式。复杂残余继续使用精确的原始结构。
@@ -102,11 +105,14 @@ impl AnchorProjection {
         anchor: &Ast<'ctx>,
         value: &Ast<'ctx>,
         rebuilt: &mut HashMap<Z3_ast, (Ast<'ctx>, Option<bool>)>,
-    ) -> (Ast<'ctx>, Option<bool>) {
+    ) -> Option<(Ast<'ctx>, Option<bool>)> {
         let ctx = anchor.ctx;
         let z3 = ctx.z3_ctx;
         let mut pending = vec![(root, false)];
         while let Some((node, expanded)) = pending.pop() {
+            if stopping() {
+                return None;
+            }
             if rebuilt.contains_key(&node) {
                 continue;
             }
@@ -117,7 +123,7 @@ impl AnchorProjection {
             unsafe {
                 if Z3_get_ast_kind(z3, node) != AstKind::App {
                     Z3_inc_ref(z3, node);
-                    let residual = (Ast { ctx, z3_ast: node }).substitute(anchor, value);
+                    let residual = (Ast { ctx, z3_ast: node }).substitute(anchor, value)?;
                     rebuilt.insert(node, (residual, None));
                     continue;
                 }
@@ -135,7 +141,7 @@ impl AnchorProjection {
                 rebuilt.insert(node, (Ast { ctx, z3_ast: replacement }, folded));
             }
         }
-        rebuilt[&root].clone()
+        Some(rebuilt[&root].clone())
     }
 
     pub(super) fn heap_bytes(&self) -> usize {

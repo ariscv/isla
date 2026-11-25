@@ -85,6 +85,9 @@ fn evaluate<K: Copy, I: Hash + Eq>(
     let mut values = Vec::new();
     let mut memo = ahash::AHashMap::<I, Option<Value>>::new();
     while let Some(step) = pending.pop() {
+        if stopping() {
+            return None;
+        }
         match step {
             Step::Visit(node) => {
                 if let Some(&value) = memo.get(&key(node)) {
