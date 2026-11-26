@@ -793,7 +793,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
                 let Some(related) = facts.projection.contains_anchor(key, anchor, value, &mut independent) else {
                     return false;
                 };
-                if related {
+                if related && !facts.projection.has_independent_witness(solver.ctx, key, anchor.z3_ast) {
                     facts.related.push((index, key));
                 }
                 facts.indexed = index + 1;

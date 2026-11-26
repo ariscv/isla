@@ -299,3 +299,31 @@ fn arm_error_guard_detects_short_circuit_conflict() {
     solver.rollback_transaction(tx);
     assert!(!solver.arm_error_guard_is_dead(&failure));
 }
+
+#[test]
+fn candidate_exclusion_skips_assertions_with_an_independent_witness() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut s = Solver::<B64>::new(&ctx);
+    let site = SourceLoc::unknown();
+    let x = s.declare_bitvector(8, site);
+    let independent = s.declare_const(Ty::Bool, site);
+    // 取 independent=false 就能满足整条断言，对 x 的任意候选都成立。
+    s.assert(not(Exp::And(Box::new(Exp::Var(independent)), Box::new(eq(x, 1)))));
+    let anchor = s.translate_exp(&Exp::Var(x));
+    let query = |s: &Solver<B64>, v| {
+        let p = PathConditions::new(s).unwrap();
+        p.excludes_branch_candidate(s, &anchor, &Ast::mk_bv_u64(&ctx, 8, v))
+    };
+    let before = STRUCTURAL_BOOLS.get();
+    for v in 0..32 {
+        assert!(!query(&s, v));
+    }
+    assert_eq!(STRUCTURAL_BOOLS.get() - before, 0, "单条断言的独立见证适用于全部候选");
+    // 这份见证只属于首条断言。另一条活动守卫仍能排除某个候选。
+    let arm = s.start_transaction_with_guard(Some(not(eq(x, 1))));
+    assert!(query(&s, 1));
+    assert!(!query(&s, 2));
+    s.rollback_transaction(arm);
+    assert!(!query(&s, 1));
+}

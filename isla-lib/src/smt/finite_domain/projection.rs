@@ -72,6 +72,40 @@ impl AnchorProjection {
         Some(found)
     }
 
+    /// 若一个独立的析取项有见证，代入锚点的任何值都不能把整条断言变成假。
+    /// 此结论仅用于单条断言的候选排除，不能用来认证多个断言的合取。
+    pub(super) fn has_independent_witness(&self, ctx: &Context, root: Z3_ast, anchor: Z3_ast) -> bool {
+        if !ctx.has_unbounded_rewriting() {
+            return false;
+        }
+        let z3 = ctx.z3_ctx;
+        let mut pending = std::collections::VecDeque::from([(root, true)]);
+        let mut seen = HashSet::new();
+        while let Some((node, desired)) = pending.pop_front() {
+            if !seen.insert((node, desired)) || node == anchor {
+                continue;
+            }
+            if stopping() {
+                return false;
+            }
+            unsafe {
+                if Z3_get_ast_kind(z3, node) != AstKind::App {
+                    continue;
+                }
+                let app = Z3_to_app(z3, node);
+                let kind = rewrite::decl_kind_raw(z3, Z3_get_app_decl(z3, app));
+                if kind == DeclKind::NOT as u32 {
+                    pending.push_back((Z3_get_app_arg(z3, app, 0), !desired));
+                } else if kind == (if desired { DeclKind::OR } else { DeclKind::AND }) as u32 {
+                    pending.extend((0..Z3_get_app_num_args(z3, app)).map(|i| (Z3_get_app_arg(z3, app, i), desired)));
+                } else if !self.affected.contains(&node) && ground::AstEvaluator::new(ctx).has_witness(node, desired) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(super) fn project_assertion<'ctx>(
         &mut self,
         asts: &ProjectionAsts<'ctx>,

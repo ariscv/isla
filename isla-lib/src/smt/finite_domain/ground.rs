@@ -501,6 +501,12 @@ impl AstEvaluator<'_> {
         })
     }
 
+    pub(super) fn has_witness(&self, root: Z3_ast, desired: bool) -> bool {
+        [false, true]
+            .into_iter()
+            .any(|fill| self.project_value(root, Some(fill), &mut 64).and_then(Value::boolean) == Some(desired))
+    }
+
     /// 两组具体赋值得到不同结果，就能证明残余在任何引用状态下都不是常量。
     pub(super) fn varies(&self, root: Z3_ast) -> bool {
         let Some(first) = self.project_value(root, Some(false), &mut 64) else { return false };
