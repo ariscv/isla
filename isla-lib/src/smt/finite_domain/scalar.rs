@@ -527,11 +527,20 @@ impl<B: BV> Solver<'_, B> {
 
     pub(crate) fn scalar_domain_within_i64(&self, sym: Sym, site: SourceLoc) -> bool {
         let fits = |value: &Exp<Sym>| signed(value).is_some_and(|n| i64::try_from(n).is_ok());
-        if enabled()
-            && self.ctx.has_unbounded_rewriting()
-            && PathConditions::new(self).is_some_and(|prefix| self.choice_values_within(&prefix, sym, fits))
-        {
-            return true;
+        if enabled() && self.ctx.has_unbounded_rewriting() {
+            if let Some(prefix) = PathConditions::new(self) {
+                if self.choice_values_within(&prefix, sym, fits) {
+                    return true;
+                }
+                // 此处只需可表示性。出口可检查原到达域中的溢出，生成条件后再加入正常路径。
+                if prefix.definition(sym).is_some()
+                    && self.region_queries_deferred()
+                    && !self.no_smt()
+                    && crate::config::RegionOptions::current().defer_range_proofs
+                {
+                    return false;
+                }
+            }
         }
         match self.resolve_scalar(sym, site) {
             FiniteDomain::Known(values) => values.iter().all(fits),

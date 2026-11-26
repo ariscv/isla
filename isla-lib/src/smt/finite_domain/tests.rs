@@ -1556,3 +1556,46 @@ fn narrowing_checks_the_range_before_projecting_unrelated_path_assertions() {
     solver.rollback_transaction(guard);
     assert!(!solver.scalar_domain_within_i64(result, site), "回滚后自由输入可能溢出");
 }
+
+#[test]
+fn uncertain_narrowing_checks_the_original_domain_at_region_exit() {
+    if !resolver_test("uncertain_narrowing_checks_the_original_domain_at_region_exit") {
+        return;
+    }
+    use crate::ir::Val;
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let site = SourceLoc::unknown();
+    for exclude_overflow in [false, true] {
+        let mut s = Solver::<B64>::new(&ctx);
+        let x = s.declare_bitvector(128, site);
+        let (one, high) = (crate::primop_util::smt_i128(1), crate::primop_util::smt_i128(i128::from(i64::MAX)));
+        s.assert(Or(
+            Box::new(Eq(Box::new(Var(x)), Box::new(one.clone()))),
+            Box::new(Eq(Box::new(Var(x)), Box::new(high.clone()))),
+        ));
+        let y = s.declare_bitvector(128, site);
+        s.assert(Or(
+            Box::new(Eq(Box::new(Var(y)), Box::new(one.clone()))),
+            Box::new(Eq(Box::new(Var(y)), Box::new(crate::primop_util::smt_i128(4)))),
+        ));
+        let product = s.define_const(Bvmul(Box::new(Var(x)), Box::new(Var(y))), site);
+        let tx = s.start_transaction();
+        s.with_deferred_region_queries(|s| {
+            if exclude_overflow {
+                s.assert(Bvslt(Box::new(Var(x)), Box::new(high)));
+            }
+            let before = arithmetic::COMBINED_VALUES_CALLS.get();
+            let narrow = crate::primop::unary_primops()["%i->%i64"];
+            assert!(narrow(Val::Symbolic(product), s, site).is_ok());
+            assert_eq!(arithmetic::COMBINED_VALUES_CALLS.get() - before, 0, "窄化只需要可表示性，出口能检查剩余候选");
+            s.assert_region_exit(Bool(false));
+            assert_eq!(
+                s.check_deferred_assertions(site),
+                Some(if exclude_overflow { SmtResult::Unsat } else { SmtResult::Sat })
+            );
+        });
+        s.rollback_transaction(tx);
+    }
+}
