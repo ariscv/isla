@@ -4,6 +4,9 @@ use std::rc::Rc;
 
 type Formula = Exp<Sym>;
 
+// 只给可选的上界证明计预算，完整有限域推导不受影响。
+const SCALAR_PROOF_BUDGET: usize = 512;
+
 #[cfg(test)]
 thread_local! {
     pub(super) static COMBINED_VALUES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -630,6 +633,26 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
+    /// 若连忽略断言相关性所得的上界都满足消费者，便无需逐组证明可达性。
+    pub(super) fn choice_values_within(
+        &self,
+        prefix: &PathConditions<'_, B>,
+        sym: Sym,
+        fits: impl Fn(&Formula) -> bool,
+    ) -> bool {
+        self.with_choice_graph(prefix, |graph| {
+            let Some(root) = graph.build(&Exp::Var(sym)) else { return false };
+            let mut remaining = SCALAR_PROOF_BUDGET;
+            graph.visit(&root, None, |mut value, _, _, _| {
+                if remaining == 0 {
+                    return false;
+                }
+                remaining -= 1;
+                value.finite_bits().as_ref().is_some_and(&fits)
+            })
+        })
+    }
+
     pub(super) fn scalar_definition_upper(&self, prefix: &PathConditions<'_, B>, sym: Sym, count: usize) -> Bound {
         let mut state = ChoiceGraph::default();
         let mut graph =
@@ -638,7 +661,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut seen = HashMap::new();
         let mut output = Vec::new();
         // 上界缓存只做有限的预计算。达到缓存预算时，继续用原入口完整推导。
-        let mut remaining = 512;
+        let mut remaining = SCALAR_PROOF_BUDGET;
         let complete = graph.visit(&root, None, |mut value, _, _, _| {
             let Some(constant) = required_constant(value.finite_bits(), "标量上界必须为位向量常量") else {
                 return false;

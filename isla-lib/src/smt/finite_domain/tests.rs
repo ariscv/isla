@@ -1530,3 +1530,29 @@ fn scalar_resolver_certifies_declared_choice_arm_before_publish() {
         );
     }
 }
+
+#[test]
+fn narrowing_checks_the_range_before_projecting_unrelated_path_assertions() {
+    if !resolver_test("narrowing_checks_the_range_before_projecting_unrelated_path_assertions") {
+        return;
+    }
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let site = SourceLoc::unknown();
+    let x = solver.declare_bitvector(128, site);
+    let value = |v| Eq(Box::new(Var(x)), Box::new(bits64(v, 128)));
+    let y = solver.declare_bitvector(128, site);
+    let result = solver.define_const(Bvadd(Box::new(Var(x)), Box::new(Var(y))), site);
+    let guard = solver.start_transaction_with_guard(Some(Or(Box::new(value(4)), Box::new(value(7)))));
+    solver.assert(Or(
+        Box::new(Eq(Box::new(Var(y)), Box::new(bits64(1, 128)))),
+        Box::new(Eq(Box::new(Var(y)), Box::new(bits64(8, 128)))),
+    ));
+    let before = PROJECT_TRANSLATIONS.get();
+    assert!(solver.scalar_domain_within_i64(result, site));
+    assert_eq!(PROJECT_TRANSLATIONS.get() - before, 0, "所有算术候选均可表示，无需投影路径断言");
+    solver.rollback_transaction(guard);
+    assert!(!solver.scalar_domain_within_i64(result, site), "回滚后自由输入可能溢出");
+}

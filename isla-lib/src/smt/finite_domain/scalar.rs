@@ -526,11 +526,16 @@ impl<B: BV> Solver<'_, B> {
     }
 
     pub(crate) fn scalar_domain_within_i64(&self, sym: Sym, site: SourceLoc) -> bool {
+        let fits = |value: &Exp<Sym>| signed(value).is_some_and(|n| i64::try_from(n).is_ok());
+        if enabled()
+            && self.ctx.has_unbounded_rewriting()
+            && PathConditions::new(self).is_some_and(|prefix| self.choice_values_within(&prefix, sym, fits))
+        {
+            return true;
+        }
         match self.resolve_scalar(sym, site) {
-            FiniteDomain::Known(values) => values.iter().all(|v| signed(v).is_some_and(|v| i64::try_from(v).is_ok())),
-            FiniteDomain::Bounded(values) if enabled() => {
-                values.iter().all(|v| signed(v).is_some_and(|v| i64::try_from(v).is_ok()))
-            }
+            FiniteDomain::Known(values) => values.iter().all(fits),
+            FiniteDomain::Bounded(values) if enabled() => values.iter().all(fits),
             _ => false,
         }
     }
