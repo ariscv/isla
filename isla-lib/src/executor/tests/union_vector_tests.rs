@@ -704,6 +704,21 @@ fn published_overlay_register_read_in_callee() {
     let count = defs(&solver) - start;
     eprintln!("发布后跨函数读取（含读事件）新增 {count} 个定义");
     assert!(count <= 6, "含读事件的一次符号读新增 {count} 个定义");
+    // 读下标和写下标的最低位可以单独传播，其余位仍须全部相等。
+    let low_bit = |e: &S<Sym>| matches!(e, S::Extract(0, 0, _));
+    assert!(
+        solver.trace().to_vec().iter().any(|event| {
+            let Event::Smt(smtlib::Def::DefineConst(_, expr), ..) = event else { return false };
+            let mut found = false;
+            expr.clone().modify(&mut |term| {
+                if let S::Eq(left, right) = term {
+                    found |= low_bit(left) && low_bit(right);
+                }
+            });
+            found
+        }),
+        "写日志的符号读应单独比较最低位"
+    );
     let reference = primop::vector_access(dense, Val::Symbolic(read), &mut solver, info()).unwrap();
     let value = smt_value(&result, info()).unwrap();
     let expected = S::Ite(
@@ -715,7 +730,12 @@ fn published_overlay_register_read_in_callee() {
         Box::new(smt_i64(0)),
     );
     // 固定抽样便于复现，每个槽均检查命中、未命中和关闭写守卫。
-    for slot in [0_u64, 63, 31, 29, 3, 40, 43] {
+    let mut random = 0x1234_5678_u32;
+    let samples = (0..8).map(|_| {
+        random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+        u64::from(random >> 26)
+    });
+    for slot in [0, 63].into_iter().chain(samples) {
         for (other, enabled) in [(slot, true), ((slot + 1) % 64, true), (slot, false)] {
             let tx = solver.start_transaction_with_guard(Some(S::Bool(true)));
             solver.assert_eq(S::Var(write), smt_i64(slot as i64));
