@@ -1558,6 +1558,33 @@ fn narrowing_checks_the_range_before_projecting_unrelated_path_assertions() {
 }
 
 #[test]
+fn narrowing_proof_handles_deep_definitions_on_a_small_stack() {
+    if !resolver_test("narrowing_proof_handles_deep_definitions_on_a_small_stack") {
+        return;
+    }
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            use Exp::*;
+            configure_tastic(Tactic::Qfaufbv);
+            let ctx = Context::new(Config::new());
+            let mut solver = Solver::<B64>::new(&ctx);
+            let site = SourceLoc::unknown();
+            let mut result = solver.declare_bitvector(128, site);
+            for _ in 0..5000 {
+                result = solver.define_const(Bvadd(Box::new(Var(result)), Box::new(bits64(1, 128))), site);
+            }
+            solver.assert(Eq(Box::new(Var(result)), Box::new(bits64(7, 128))));
+            assert!(!solver.scalar_fits_i64(result), "定义本身无法证明可表示性");
+            let narrow = crate::primop::unary_primops()["%i->%i64"];
+            assert!(narrow(crate::ir::Val::Symbolic(result), &mut solver, site).is_ok());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn uncertain_narrowing_checks_the_original_domain_at_region_exit() {
     if !resolver_test("uncertain_narrowing_checks_the_original_domain_at_region_exit") {
         return;

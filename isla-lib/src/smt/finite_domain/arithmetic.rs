@@ -6,6 +6,7 @@ type Formula = Exp<Sym>;
 
 // 只给可选的上界证明计预算，完整有限域推导不受影响。
 const SCALAR_PROOF_BUDGET: usize = 512;
+const SCALAR_PROOF_DEPTH: usize = 128;
 
 #[cfg(test)]
 thread_local! {
@@ -640,6 +641,25 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         sym: Sym,
         fits: impl Fn(&Formula) -> bool,
     ) -> bool {
+        // 在递归构图之前，用定义内的节点数保守估计每条引用链所需的栈深。
+        // 只有做过更深的检查，才可以跳过同一符号的共享子图。
+        use crate::executor::stats::memory_stats::exp_stats;
+        let mut checked = HashMap::new();
+        let mut pending = vec![(sym, SCALAR_PROOF_DEPTH)];
+        while let Some((symbol, remaining)) = pending.pop() {
+            if stopping() {
+                return false;
+            }
+            let Some(definition) = prefix.definition(symbol) else { continue };
+            let previous = checked.entry(symbol).or_insert(usize::MAX);
+            if *previous <= remaining {
+                continue;
+            }
+            *previous = remaining;
+            let Some(remaining) = remaining.checked_sub(exp_stats(definition).0) else { return false };
+            pending.extend(definition.variables().into_iter().map(|input| (input, remaining)));
+        }
+
         self.with_choice_graph(prefix, |graph| {
             let Some(root) = graph.build(&Exp::Var(sym)) else { return false };
             let mut remaining = SCALAR_PROOF_BUDGET;
