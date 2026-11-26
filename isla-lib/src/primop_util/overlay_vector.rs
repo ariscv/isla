@@ -64,7 +64,19 @@ fn same_index<B: BV>(a: VectorIndex, b: VectorIndex, solver: &dyn MergeTerms<B>)
                     Exp::ZeroExtend(extra, Box::new(Exp::Var(sym)))
                 }
             };
-            Exp::Eq(Box::new(extend(a, wb.saturating_sub(wa))), Box::new(extend(b, wa.saturating_sub(wb))))
+            let a = extend(a, wb.saturating_sub(wa));
+            let b = extend(b, wa.saturating_sub(wb));
+            if wa.min(wb) == 1 {
+                return Exp::Eq(Box::new(a), Box::new(b));
+            }
+            // 将最低位单独交给布尔传播；高位仍完整比较，包括不同位宽时补的零。
+            let equal_slice = |high, low| {
+                Exp::Eq(
+                    Box::new(Exp::Extract(high, low, Box::new(a.clone()))),
+                    Box::new(Exp::Extract(high, low, Box::new(b.clone()))),
+                )
+            };
+            Exp::And(Box::new(equal_slice(wa.max(wb) - 1, 1)), Box::new(equal_slice(0, 0)))
         }
         (Concrete(i), Symbolic(n)) | (Symbolic(n), Concrete(i)) => {
             let width = solver.length(n).unwrap();
