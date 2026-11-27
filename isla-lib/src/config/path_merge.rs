@@ -169,7 +169,7 @@ pub struct PathMergeConfig {
     pub prefix_compact: bool,
     /// 扩展循环逐轮折叠形状。默认开启。
     pub loop_fold_shapes: bool,
-    /// 跨过纯包装调用，在变长临时值用完后汇合。默认关闭。
+    /// 跨过纯包装调用，在变长临时值用完后汇合。默认开启。
     pub width_closed_continuation: bool,
     pub diagnostics: PathMergeDiagnostics,
     pub regions: Option<Vec<PathMergeRegionConfig>>,
@@ -216,7 +216,7 @@ impl Default for PathMergeConfig {
             witness_eval: false,
             prefix_compact: true,
             loop_fold_shapes: true,
-            width_closed_continuation: false,
+            width_closed_continuation: true,
             diagnostics: PathMergeDiagnostics::default(),
             regions: None,
             enumeration: None,
