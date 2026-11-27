@@ -17,7 +17,7 @@ pub(super) fn constraint_binary<B: BV>(f: primop::Binary<B>) -> bool {
 
 /// 效应等级与静态拒绝证据分别保存：寄存器读可以推演，带条件约束也可重放。
 /// 因此 C4 的 WritesState（例如 assume）不必然带有静态拒绝证据。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct FunctionEffect {
     pub effect: Effect,
     pub non_returning: bool,
@@ -237,6 +237,7 @@ pub(super) fn function_effect_summaries<B: BV>(
                 if matches!(root, Some(Loc::Addr(_))) || (!global_state && !register_write) {
                     rejection = Some(CachedReject {
                         reason: SpeculativeRejectReason::CalleeStateWrite,
+                        detail: RejectionDetail::General,
                         function: *function,
                         pc,
                         location: stats::instr_source_loc(instr).unwrap_or(SourceLoc::unknown()),
@@ -259,7 +260,7 @@ pub(super) fn function_effect_summaries<B: BV>(
             for node in &component {
                 let function = graph[*node];
                 for callee in graph.neighbors(*node) {
-                    let effect = summaries[&graph[callee]];
+                    let effect = summaries[&graph[callee]].clone();
                     changed |= summaries.get_mut(&function).unwrap().join(effect);
                 }
             }
@@ -290,10 +291,14 @@ pub(super) fn instruction_effect<B: BV>(
         Instr::Call(_, _, function, _, _) if shared.functions.contains_key(function) => {
             let summary = summaries.get(function).expect("IR 函数必须有收敛的效应摘要");
             // 只延后普通函数的传递效应。直接原语和特殊调用仍在执行前拦截。
-            return summary.rejection.filter(|rejection| {
-                !summary.non_returning
-                    && !(defer_call_effect_checks && rejection.reason == SpeculativeRejectReason::StateEffect)
-            });
+            return summary
+                .rejection
+                .as_ref()
+                .filter(|rejection| {
+                    !summary.non_returning
+                        && !(defer_call_effect_checks && rejection.reason == SpeculativeRejectReason::StateEffect)
+                })
+                .cloned();
         }
         Instr::Call(
             _,
@@ -311,8 +316,29 @@ pub(super) fn instruction_effect<B: BV>(
     }
     // Unknown 没有可执行实现；保留摘要等级，只有实际到达时才拒绝推演。
     (!matches!(direct_effect(instr, shared), Effect::Pure | Effect::Unknown | Effect::ReadsMemory)).then(|| {
+        let detail = match instr {
+            Instr::PrimopUnary(_, f, ..) => {
+                RejectionDetail::StaticPrimitive(effects::unary_effect_name(*f).expect("一元原语必须有注册名").into())
+            }
+            Instr::PrimopBinary(_, f, ..) => {
+                RejectionDetail::StaticPrimitive(effects::binary_effect_name(*f).expect("二元原语必须有注册名").into())
+            }
+            Instr::PrimopVariadic(_, f, ..) => RejectionDetail::StaticPrimitive(
+                effects::variadic_effect_name(*f).expect("多元原语必须有注册名").into(),
+            ),
+            Instr::PrimopReset(..) => RejectionDetail::StateEffect(StateEffectReason::StaticReset),
+            Instr::Call(_, _, name, ..) => RejectionDetail::StaticPrimitive(
+                shared
+                    .externs
+                    .get(name)
+                    .map_or_else(|| zencode::decode(shared.symtab.to_str(*name)), |(_, _, primop)| (*primop).to_owned())
+                    .into(),
+            ),
+            _ => unreachable!("只有原语或特殊调用具有直接拒绝效应"),
+        };
         CachedReject {
             reason: SpeculativeRejectReason::StateEffect,
+            detail,
             function: function_name,
             pc,
             location: stats::instr_source_loc(instr).unwrap_or(SourceLoc::unknown()),
@@ -320,18 +346,20 @@ pub(super) fn instruction_effect<B: BV>(
     })
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct CachedReject {
     pub reason: SpeculativeRejectReason,
+    pub detail: RejectionDetail,
     pub function: Name,
     pub pc: usize,
     pub location: SourceLoc,
 }
 impl CachedReject {
-    pub(super) fn error(self) -> ExecError {
+    pub(super) fn error<B: BV>(self, frame: &LocalFrame<B>) -> ExecError {
         ExecError::SpeculativeReject {
             cause: None,
             reason: self.reason,
+            provenance: RejectionProvenance::new(self.detail, RejectionStage::StaticAdmission, frame.region_arm),
             function: self.function,
             pc: self.pc,
             location: self.location,

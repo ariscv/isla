@@ -492,6 +492,7 @@ mod tests {
     fn rejection(function: Name, pc: usize) -> crate::error::ExecError {
         crate::error::ExecError::SpeculativeReject {
             cause: None,
+            provenance: Default::default(),
             reason: SpeculativeRejectReason::StateEffect,
             function,
             pc,
@@ -545,6 +546,7 @@ mod tests {
         for (reason, count) in [(UnknownFiniteDomain, 2), (UnknownZ3, 3), (Z3Timeout, 4)] {
             let rejection = crate::error::ExecError::SpeculativeReject {
                 cause: None,
+                provenance: Default::default(),
                 reason,
                 function: name,
                 pc: 2,
@@ -589,6 +591,7 @@ mod tests {
             stats.record_fork(name, location);
             let rejection = crate::error::ExecError::SpeculativeReject {
                 cause: None,
+                provenance: Default::default(),
                 reason: SpeculativeRejectReason::StateEffect,
                 function: name,
                 pc: 2,

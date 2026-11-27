@@ -526,7 +526,7 @@ fn region_m2_callee_address_and_other_write_effects_stay_in_summary() {
     ] {
         shared.functions.get_mut(&callee).unwrap().2 = Box::leak(vec![instruction, Instr::End].into_boxed_slice());
         let summaries = region_summary::function_effect_summaries(&shared, true);
-        assert_eq!(summaries[&callee].rejection.unwrap().reason, reason);
+        assert_eq!(summaries[&callee].rejection.as_ref().unwrap().reason, reason);
     }
 }
 

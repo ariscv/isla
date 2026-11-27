@@ -124,6 +124,7 @@ pub(super) struct AccessLog<B> {
     pub function: Name,
     pub pc: usize,
     pub location: SourceLoc,
+    pub arm: Option<crate::smt::LogicalArm>,
     pub writes_allowed: bool,
     pub global_state: bool,
     pub ordered_events: bool,
@@ -155,6 +156,7 @@ impl<B: BV> AccessLog<B> {
             function: self.function,
             pc: self.pc,
             location: self.location,
+            arm: self.arm,
             writes_allowed: self.writes_allowed,
             global_state: self.global_state,
             ordered_events: self.ordered_events,
@@ -203,9 +205,14 @@ impl<B: BV> AccessLog<B> {
     }
 
     pub fn reject(&self, reason: SpeculativeRejectReason) -> ExecError {
+        self.reject_with_detail(reason, RejectionDetail::General)
+    }
+
+    pub fn reject_with_detail(&self, reason: SpeculativeRejectReason, detail: RejectionDetail) -> ExecError {
         ExecError::SpeculativeReject {
             cause: None,
             reason,
+            provenance: RejectionProvenance::new(detail, RejectionStage::ArmExecution, self.arm),
             function: self.function,
             pc: self.pc,
             location: self.location,
@@ -250,9 +257,23 @@ fn assert_initial_type<B: BV>(value: &Val<B>, solver: &mut Solver<B>) {
 }
 
 pub(super) fn reject<B: BV>(frame: &LocalFrame<B>, reason: SpeculativeRejectReason) -> ExecError {
+    reject_with_detail(frame, reason, RejectionDetail::General)
+}
+
+pub(super) fn reject_with_detail<B: BV>(
+    frame: &LocalFrame<B>,
+    reason: SpeculativeRejectReason,
+    detail: RejectionDetail,
+) -> ExecError {
+    let stage = if matches!(detail, RejectionDetail::RetryOperand(_)) {
+        RejectionStage::CandidateRetry
+    } else {
+        RejectionStage::ArmExecution
+    };
     ExecError::SpeculativeReject {
         cause: None,
         reason,
+        provenance: RejectionProvenance::new(detail, stage, frame.region_arm),
         function: frame.function_name,
         pc: frame.pc,
         location: frame.instrs.get(frame.pc).and_then(stats::instr_source_loc).unwrap_or(SourceLoc::unknown()),
@@ -262,6 +283,7 @@ pub(super) fn reject<B: BV>(frame: &LocalFrame<B>, reason: SpeculativeRejectReas
 pub(super) fn reject_query<B: BV>(frame: &LocalFrame<B>, cause: crate::error::SmtError) -> ExecError {
     ExecError::SpeculativeReject {
         reason: cause.reject_reason(),
+        provenance: RejectionProvenance::new(RejectionDetail::General, RejectionStage::ArmExecution, frame.region_arm),
         location: cause.source_loc(),
         function: frame.function_name,
         pc: frame.pc,
@@ -416,6 +438,7 @@ pub(super) fn step<B: BV>(frame: &mut LocalFrame<B>) -> Result<bool, ExecError> 
     log.function = frame.function_name;
     log.pc = frame.pc;
     log.location = location;
+    log.arm = frame.region_arm;
     log.writes_allowed = depth == execution.write_depth;
     // 回边这一步仍须先成功扣费；只有当前轮确已完成，才授予下一轮预算。
     // 即使后续条件已具体化、不再产生pending_branch，也不能丢掉轮次边界。
@@ -450,13 +473,21 @@ pub(super) fn preflight<B: BV>(
         }
         // 保留 Custom 设备原有的推演准入限制。
         if memory.regions().iter().any(|region| matches!(region, crate::memory::Region::Custom(..))) {
-            return Err(reject(frame, SpeculativeRejectReason::StateEffect));
+            return Err(reject_with_detail(
+                frame,
+                SpeculativeRejectReason::StateEffect,
+                RejectionDetail::StateEffect(StateEffectReason::CustomRegion),
+            ));
         }
     }
     if frame.region_execution.as_ref().unwrap().remote_cancel.is_some()
         && !parallel_arms::transferable_instruction(frame, shared, variadic_effect)
     {
-        return Err(reject(frame, SpeculativeRejectReason::StateEffect));
+        return Err(reject_with_detail(
+            frame,
+            SpeculativeRejectReason::StateEffect,
+            RejectionDetail::StateEffect(StateEffectReason::RemoteArmNotTransferable),
+        ));
     }
     let global_state = state.execution_limits.as_ref().is_some_and(|limits| limits.region_global_state);
     let summaries = state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global_state));
@@ -482,7 +513,11 @@ pub(super) fn preflight<B: BV>(
         cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap().writes_allowed = true;
     }
     if variadic_effect == Some(primop::Effect::WritesMemory) && frame.memory().ram_version().is_none() {
-        return Err(reject(frame, SpeculativeRejectReason::StateEffect));
+        return Err(reject_with_detail(
+            frame,
+            SpeculativeRejectReason::StateEffect,
+            RejectionDetail::StateEffect(StateEffectReason::MissingRamVersion),
+        ));
     }
     let defer_call_effect_checks =
         state.execution_limits.as_ref().is_some_and(|limits| limits.defer_call_effect_checks);
@@ -494,7 +529,7 @@ pub(super) fn preflight<B: BV>(
         summaries,
         defer_call_effect_checks,
     ) {
-        return Err(rejection.error());
+        return Err(rejection.error(frame));
     }
     Ok(())
 }
@@ -645,17 +680,28 @@ pub(super) fn record_local_rejection<B: BV>(
     shared.execution_stats.merge_rejected(frame.function_name, frame.pc, rejection);
     state.speculation_stats.record_reject(reason);
     if diagnostics::enabled() {
-        diagnostics::emit(serde_json::json!({
-            "stage":"local_arm_rejected",
-            "difference":"local_arm_rejected",
-            "reason":reason,"cause":error.query_failure().map(|cause|cause.diagnostic()),"error":error.to_string(),
-            "at":{"function":diagnostics::name_string(frame.function_name, &shared.symtab),
-                "pc":frame.pc,"location":error.source_loc()}
-        }));
+        let stage = if reason == SpeculativeRejectReason::RetryOperand {
+            RejectionStage::CandidateRetry
+        } else {
+            RejectionStage::FinalDelivery
+        };
+        diagnostics::emit_rejection(
+            || {
+                serde_json::json!({
+                    "stage":"local_arm_rejected",
+                    "difference":"local_arm_rejected",
+                    "cause":error.query_failure().map(|cause|cause.diagnostic()),"error":error.to_string(),
+                })
+            },
+            rejection,
+            &shared.symtab,
+            stage,
+        );
     }
 }
 
 pub(super) fn separate_nested_retry<B: BV>(
+    operand: RetryOperandKind,
     guards: [smtlib::Exp<Sym>; 2],
     frame: &mut LocalFrame<B>,
     state: &TaskState<B>,
@@ -664,7 +710,9 @@ pub(super) fn separate_nested_retry<B: BV>(
 ) -> Result<(), ExecError> {
     let pc = frame.pc;
     separate_nested_fragments(frame, solver, guards.map(|guard| (pc, guard)))?;
-    record_local_rejection(frame, state, shared, &reject(frame, SpeculativeRejectReason::RetryOperand));
+    let error =
+        reject_with_detail(frame, SpeculativeRejectReason::RetryOperand, RejectionDetail::RetryOperand(operand));
+    record_local_rejection(frame, state, shared, &error);
     Ok(())
 }
 
@@ -751,7 +799,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
         .map(|(rule, _)| rule);
     shared.execution_stats.rule_attempt(rule);
     let key = (frame.function_name, frame.pc);
-    let cached = state.region_negative_cache.lock().unwrap().get(&key).copied();
+    let cached = state.region_negative_cache.lock().unwrap().get(&key).cloned();
     let candidate = if frame.region_replay.is_some() {
         Err(reject(frame, SpeculativeRejectReason::SymbolicAssertion))
     } else if frame.execution_limit_state.has_sampled_branch() {
@@ -760,7 +808,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
         match cached {
             Some(cached) => {
                 shared.execution_stats.merge_cache_hit();
-                Err(cached.error())
+                Err(cached.error(frame))
             }
             None => region(
                 frame,
@@ -778,7 +826,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                         state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global_state)),
                         defer_call_effect_checks,
                     ) {
-                        return Err(rejection.error());
+                        return Err(rejection.error(frame));
                     }
                 }
                 Ok(region)
@@ -792,22 +840,26 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
     // 准入拒绝没有子事务，执行拒绝必须先撤销子事务，再向父区域交付片段。
     let mut arm_execution_rolled_back = false;
     let result = match candidate {
-        Err(error) => {
-            if let ExecError::SpeculativeReject { reason, function, pc, location, .. } = error {
+        Err(mut error) => {
+            if let ExecError::SpeculativeReject { reason, function, pc, location, provenance, .. } = &mut error {
+                provenance.stage = RejectionStage::StaticAdmission;
                 if !matches!(
                     reason,
                     SpeculativeRejectReason::SamplingState | SpeculativeRejectReason::SymbolicAssertion
                 ) {
-                    state
-                        .region_negative_cache
-                        .lock()
-                        .unwrap()
-                        .insert(key, CachedReject { reason, function, pc, location });
+                    state.region_negative_cache.lock().unwrap().insert(
+                        key,
+                        CachedReject {
+                            reason: *reason,
+                            function: *function,
+                            pc: *pc,
+                            location: *location,
+                            detail: provenance.detail.clone(),
+                        },
+                    );
                 }
-                Err(CachedReject { reason, function, pc, location }.error())
-            } else {
-                Err(error)
             }
+            Err(error)
         }
         Ok(region) => {
             if region.has_back_edge && super::stats::region_progress::enabled() {
@@ -815,14 +867,20 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
             }
             shared.execution_stats.merge_candidate();
             if crate::config::RegionOptions::current().merge_depth_limit().is_some_and(|limit| depth > limit) {
-                if diagnostics::enabled() {
-                    diagnostics::emit(serde_json::json!({"stage":"region_admission",
-                        "at":{"function":diagnostics::name_string(frame.function_name,&shared.symtab),
-                            "pc":frame.pc,"location":info,"region_depth":depth,
-                            "call_depth":frame.backtrace.len(),"transaction_depth":solver.transaction_depth()},
-                        "difference":SpeculativeRejectReason::NestingLimit,"reason":SpeculativeRejectReason::NestingLimit}));
-                }
-                Err(reject(frame, SpeculativeRejectReason::NestingLimit))
+                let mut error = reject(frame, SpeculativeRejectReason::NestingLimit);
+                let ExecError::SpeculativeReject { provenance, .. } = &mut error else { unreachable!() };
+                provenance.stage = RejectionStage::StaticAdmission;
+                diagnostics::emit_rejection(
+                    || {
+                        serde_json::json!({"stage":"region_admission",
+                    "region_depth":depth,"call_depth":frame.backtrace.len(),"transaction_depth":solver.transaction_depth(),
+                    "difference":SpeculativeRejectReason::NestingLimit})
+                    },
+                    &error,
+                    &shared.symtab,
+                    RejectionStage::StaticAdmission,
+                );
+                Err(error)
             } else {
                 let record_start = frame.region_merge_records.len();
                 failure_phase = FailurePhase::ArmExecution;
@@ -880,11 +938,18 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                         let reason = error.rejection_reason().expect("切点必须记录拒绝原因");
                         state.speculation_stats.record_reject(reason);
                         shared.execution_stats.merge_rejected(key.0, key.1, error);
-                        diagnostics::emit(serde_json::json!({
-                            "stage":"verified_prefix_candidate", "difference":"verified_prefix_candidate",
-                            "reason":reason, "cause":error.query_failure().map(|cause|cause.diagnostic()),
-                            "error":error.to_string(), "location":error.source_loc(),
-                        }));
+                        diagnostics::emit_rejection(
+                            || {
+                                serde_json::json!({
+                                    "stage":"verified_prefix_candidate", "difference":"verified_prefix_candidate",
+                                    "cause":error.query_failure().map(|cause|cause.diagnostic()),
+                                    "error":error.to_string(), "location":error.source_loc(),
+                                })
+                            },
+                            error,
+                            &shared.symtab,
+                            RejectionStage::CandidateRetry,
+                        );
                         failure_phase = FailurePhase::ExitCertification;
                         let candidate = candidate_frame.as_mut().expect("切点必须有可认证候选");
                         prefix_commit::certify_groups(candidate, solver, info, timeout)?;
@@ -1264,6 +1329,7 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
             function: frame.function_name,
             pc: frame.pc,
             location: info,
+            arm: frame.region_arm,
             writes_allowed: true,
             global_state: state.execution_limits.as_ref().is_some_and(|limits| limits.region_global_state),
             ordered_events: state.execution_limits.as_ref().is_some_and(|limits| limits.ordered_events),
@@ -1631,19 +1697,26 @@ pub fn validate_force_regions<B: BV>(shared: &SharedState<B>, limits: &Execution
                             let error = ExecError::SpeculativeReject {
                                 cause: None,
                                 reason,
+                                provenance: RejectionProvenance::new(
+                                    RejectionDetail::General,
+                                    RejectionStage::StaticAdmission,
+                                    None,
+                                ),
                                 function: *function,
                                 pc,
                                 location: *info,
                             };
-                            shared.execution_stats.print(shared);
-                            return Err(speculation::force_diagnostic(
+                            let diagnostic = speculation::force_diagnostic(
                                 limits.merge_rule(*function, *info).map(|(rule, _)| rule),
                                 &zencode::decode(shared.symtab.to_str(*function)),
                                 pc,
                                 *info,
                                 &error,
                                 None,
-                            ));
+                                &shared.symtab,
+                            );
+                            shared.execution_stats.print(shared);
+                            return Err(diagnostic);
                         }
                     }
                 }
@@ -1721,15 +1794,21 @@ pub(super) fn fold_loop_exit<'ir, B: BV>(
     let _ = &cost_scope;
     for exit in [&previous, &next] {
         let access = exit.local_state.speculative_access.as_ref().unwrap();
-        if !matches!(exit.instrs.get(exit.pc), Some(Instr::End))
-            || (access.ordered_events && !access.global_state && !access.writes.modified_regs.is_empty())
-            || (loop_writes_memory
-                && !(crate::config::RegionOptions::current().loop_fold_shapes && exit.memory.ram_version().is_some()))
+        let detail = if !matches!(exit.instrs.get(exit.pc), Some(Instr::End)) {
+            StateEffectReason::LoopExitShape
+        } else if access.ordered_events && !access.global_state && !access.writes.modified_regs.is_empty() {
+            StateEffectReason::LoopRegisterOrder
+        } else if loop_writes_memory
+            && !(crate::config::RegionOptions::current().loop_fold_shapes && exit.memory.ram_version().is_some())
         {
-            let error = reject(exit, SpeculativeRejectReason::StateEffect);
-            diagnostics::note_failure_phase(diagnostics::FailurePhase::LoopFold, &error);
-            return Err(error);
-        }
+            StateEffectReason::LoopMemoryWrite
+        } else {
+            continue;
+        };
+        let error =
+            reject_with_detail(exit, SpeculativeRejectReason::StateEffect, RejectionDetail::StateEffect(detail));
+        diagnostics::note_failure_phase(diagnostics::FailurePhase::LoopFold, &error);
+        return Err(error);
     }
     fold_exit_frontiers(previous, next, history_ids, base, region, state, shared, solver, info)
 }
@@ -2069,6 +2148,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                             &mut exit_prefix,
                             &mut exit_ids,
                             work.original,
+                            &shared.symtab,
                             solver,
                             |previous, next, ids, solver| {
                                 fold_loop_exit(
@@ -2198,6 +2278,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                             &mut exit_prefix,
                             &mut exit_ids,
                             exit,
+                            &shared.symtab,
                             solver,
                             |previous, next, ids, solver| {
                                 fold_loop_exit(
@@ -2321,7 +2402,11 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     continue;
                 }
                 if !exit_prefix.is_empty() && !(expanded && region.branch_pc != root_branch) {
-                    return Err(reject(&arm, SpeculativeRejectReason::StateEffect));
+                    return Err(reject_with_detail(
+                        &arm,
+                        SpeculativeRejectReason::StateEffect,
+                        RejectionDetail::StateEffect(StateEffectReason::LoopExitPrefix),
+                    ));
                 }
                 if exit_prefix.is_empty()
                     && exit_spine
@@ -2495,6 +2580,14 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         Ok(output) => output,
         Err(error) => {
             solver.rollback_transaction(tx);
+            if matches!(&error, ExecError::SpeculativeReject { .. }) {
+                diagnostics::emit_rejection(
+                    || serde_json::json!({"stage":"consumer_retry_rejected","difference":"consumer_retry_rejected"}),
+                    &error,
+                    &shared.symtab,
+                    RejectionStage::CandidateRetry,
+                );
+            }
             if can_split_locally && error.rejection_reason() == Some(SpeculativeRejectReason::RetryOperand) {
                 // 原来的具体化入口仍持有完整的互补守卫和操作数。
                 return Ok(None);

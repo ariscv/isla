@@ -6,6 +6,12 @@ use std::num::NonZeroUsize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LogicalArm(NonZeroUsize);
 
+impl LogicalArm {
+    pub(crate) fn id(self) -> usize {
+        self.0.get()
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct EffectOwner {
     arm: Option<LogicalArm>,

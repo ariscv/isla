@@ -197,14 +197,26 @@ pub(super) fn retry<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         if resume {
             super::region_engine::prefix_resume::split_operand([positive, negative], frame, solver)?;
         } else {
-            region_merge::separate_nested_retry([positive, negative], frame, state, shared, solver)?;
+            region_merge::separate_nested_retry(
+                RetryOperandKind::GuardedValue,
+                [positive, negative],
+                frame,
+                state,
+                shared,
+                solver,
+            )?;
         }
         for (side, part) in frame.region_arrivals.iter_mut().enumerate() {
             cost::make_mut(&mut part.local_state).concrete_choices.as_mut().unwrap().insert(guard, side == 0);
         }
         return Ok(true);
     }
-    branch_decision(frame, state, SpeculativeRejectReason::RetryOperand)?;
+    branch_decision_with_detail(
+        frame,
+        state,
+        SpeculativeRejectReason::RetryOperand,
+        RejectionDetail::RetryOperand(RetryOperandKind::GuardedValue),
+    )?;
     let decision = match state.execution_limits.as_ref() {
         Some(limits) => ExecutionLimitHandler::new(limits).on_monomorphize_fork_at(
             cost::make_mut(&mut frame.execution_limit_state),

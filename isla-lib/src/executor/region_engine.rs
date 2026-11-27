@@ -297,6 +297,7 @@ pub(super) fn append_loop_exit<'ir, B: BV>(
     exits: &mut Vec<LocalFrame<'ir, B>>,
     history_ids: &mut Option<HashSet<usize>>,
     next: LocalFrame<'ir, B>,
+    symtab: &Symtab,
     solver: &mut Solver<B>,
     fold: impl FnOnce(
         LocalFrame<'ir, B>,
@@ -322,10 +323,12 @@ pub(super) fn append_loop_exit<'ir, B: BV>(
             {
                 return Err(error);
             }
-            if let ExecError::SpeculativeReject { reason, function, pc, location, .. } = &error {
-                diagnostics::emit(serde_json::json!({"stage":"loop_fold_rejected","difference":"loop_fold_rejected",
-                    "reason":reason,"at":{"function_id":function.as_u32(),"pc":pc,"location":location}}));
-            }
+            diagnostics::emit_rejection(
+                || serde_json::json!({"stage":"loop_fold_rejected","difference":"loop_fold_rejected"}),
+                &error,
+                symtab,
+                RejectionStage::FinalDelivery,
+            );
             charge_fragment_growth(&next, 1)?;
             exits.extend([previous, next]);
             *history_ids = None;
@@ -412,12 +415,12 @@ pub(super) fn finish_arrivals<'ir, B: BV>(
         }
         join_groups::Joined::Groups { frames: groups, reason } => {
             let error = reject(base, reason);
-            if let ExecError::SpeculativeReject { function, pc, location, .. } = &error {
-                diagnostics::emit(
-                    serde_json::json!({"stage":"local_join_rejected","difference":"local_join_rejected","reason":reason,
-                    "at":{"function":diagnostics::name_string(*function,&shared.symtab),"pc":pc,"location":location}}),
-                );
-            }
+            diagnostics::emit_rejection(
+                || serde_json::json!({"stage":"local_join_rejected","difference":"local_join_rejected"}),
+                &error,
+                &shared.symtab,
+                RejectionStage::FinalDelivery,
+            );
             let merged_groups = groups.len() < count;
             shared.execution_stats.merge_rejected(frame.function_name, region.branch_pc, &error);
             state.speculation_stats.record_reject(reason);
@@ -1151,6 +1154,7 @@ fn prepare_state<'ir, B: BV>(
         function: lhs.function,
         pc: lhs.pc,
         location: lhs.location,
+        arm: base.region_arm,
         writes_allowed: lhs.writes_allowed,
         global_state: lhs.global_state,
         ordered_events: lhs.ordered_events,

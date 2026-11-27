@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use super::execution_limits::{ExecutionLimitDecision, ExecutionLimitHandler};
 use super::{
-    branch_decision, btrace_push_branch_condition, execution_limit_error, freeze_frame, record_execution_limit,
-    trace_fork_frame_with_branch_condition, ForkSink, Frame, LocalFrame, SpeculativeRejectReason, StopConditions, Task,
-    TaskId, TaskState,
+    branch_decision, branch_decision_with_detail, btrace_push_branch_condition, execution_limit_error, freeze_frame,
+    record_execution_limit, trace_fork_frame_with_branch_condition, ForkSink, Frame, LocalFrame, RejectionDetail,
+    RetryOperandKind, SpeculativeRejectReason, StopConditions, Task, TaskId, TaskState,
 };
 use crate::bitvector::BV;
 use crate::error::ExecError;
 use crate::fraction::Fraction;
-use crate::ir::{Exp, Name, SharedState, Val};
+use crate::ir::{Exp, Instr, Name, SharedState, Val};
 use crate::primop;
 use crate::smt::{checkpoint, smtlib, Event, FiniteDomain, Model, ModelVal, Solver};
 use crate::source_loc::SourceLoc;
@@ -125,9 +125,14 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
         }
         _ => (),
     }
+    let predicate_operand = match &error {
+        ExecError::IntegerConversion(..) => RetryOperandKind::IntegerConversion,
+        _ => RetryOperandKind::Condition,
+    };
     if let ExecError::IntegerConversion(in_range, info) | ExecError::RetryCondition(in_range, info) = error {
         let cond = solver.define_const(in_range, info);
         return retry_partition(
+            predicate_operand,
             consumer,
             None,
             cond,
@@ -176,6 +181,21 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
     if !finite_enabled && solver.no_smt() {
         return Err(ExecError::Smt(solver.no_smt_cannot_continue(op, info)));
     }
+    let operand = match op {
+        "read_mem_address" | "write_mem_address" | "read_memt_address" | "write_memt_address" => {
+            RetryOperandKind::Address
+        }
+        "vector_access" | "vector_update" | "read_register_from_vector" | "write_register_from_vector" => {
+            RetryOperandKind::Index
+        }
+        primop::sym_bits::LENGTH_BOUNDARY => match &frame.instrs[frame.pc] {
+            Instr::PrimopVariadic(_, f, ..) if primop::variadic_effect(*f) == Some(primop::Effect::WritesMemory) => {
+                RetryOperandKind::WriteWidth
+            }
+            _ => RetryOperandKind::Scalar,
+        },
+        _ => RetryOperandKind::Scalar,
+    };
     if let ExecError::SymbolicNatural { symbol, minimum, maximum, .. } = error {
         let range = i128::from(minimum)..=i128::from(maximum);
         let bounds = if op == primop::sym_bits::LENGTH_BOUNDARY {
@@ -187,6 +207,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
             OperandBounds::RequireWithin(range)
         };
         return match fork_symbolic_value(
+            operand,
             symbol,
             Some(bounds),
             consumer,
@@ -224,6 +245,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
             };
             if finite {
                 match fork_symbolic_value(
+                    operand,
                     width,
                     Some(OperandBounds::Established(valid)),
                     consumer,
@@ -372,6 +394,11 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                                 u32::try_from(bytes).expect("内存访问字节数必须能用 u32 表示")
                             } else {
                                 return match fork_symbolic_value(
+                                    if matches!(op, "write_mem_address" | "write_memt_address") {
+                                        RetryOperandKind::WriteWidth
+                                    } else {
+                                        RetryOperandKind::ReadWidth
+                                    },
                                     *bytes_sym,
                                     None,
                                     consumer,
@@ -410,6 +437,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                             && solver.check_sat_with(&excluded, info).is_sat()?
                         {
                             return retry_partition(
+                                operand,
                                 consumer,
                                 None,
                                 sym,
@@ -452,6 +480,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                             && solver.check_sat_with(&outside_region, info).is_sat()?
                         {
                             return fork_retry_operand(
+                                operand,
                                 sym,
                                 in_region,
                                 outside_region,
@@ -488,6 +517,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                             && solver.check_sat_with(&opposite, info).is_sat()?
                         {
                             return fork_retry_operand(
+                                operand,
                                 sym,
                                 condition,
                                 opposite,
@@ -522,6 +552,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                     // 先完整分离两类候选，再由消费者拒绝非法索引或处理默认符号内存。
                     let local = consumer.filter(|_| matches!(solver.resolve_scalar(sym, info), FiniteDomain::Known(_)));
                     return retry_partition(
+                        operand,
                         local,
                         None,
                         sym,
@@ -593,6 +624,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                 None
             };
             match fork_symbolic_value(
+                operand,
                 sym,
                 bounds,
                 consumer,
@@ -628,6 +660,7 @@ use crate::smt::OperandBounds;
 /// 将符号值拆为当前候选和剩余候选；唯一值不需要分叉。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn fork_symbolic_value<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
+    operand: RetryOperandKind,
     sym: crate::smt::Sym,
     bounds: Option<OperandBounds>,
     consumer: Option<(usize, super::PathTimeout)>,
@@ -658,7 +691,11 @@ pub(super) fn fork_symbolic_value<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> 
         let crate::smt::ScalarChoice { values, bounded, restricted, pass_bound, requires_checked_replay } = choice;
         if requires_checked_replay {
             // 撤销本次推演及其范围假设。普通路径从原前缀按模型拆分候选和补集。
-            return Err(super::region_merge::reject(frame, SpeculativeRejectReason::RetryOperand));
+            return Err(super::region_merge::reject_with_detail(
+                frame,
+                SpeculativeRejectReason::RetryOperand,
+                RejectionDetail::RetryOperand(operand),
+            ));
         }
         let Some(candidate) = values.first() else { return Ok(ValueRetry::Dead) };
         if values.len() == 1 {
@@ -680,7 +717,11 @@ pub(super) fn fork_symbolic_value<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> 
                 || !task_state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values))
         {
             // 事务只拥有当前推演臂，两边可行时交回区域外重放。
-            return Err(super::region_merge::reject(frame, SpeculativeRejectReason::RetryOperand));
+            return Err(super::region_merge::reject_with_detail(
+                frame,
+                SpeculativeRejectReason::RetryOperand,
+                RejectionDetail::RetryOperand(operand),
+            ));
         }
         let equal = Eq(Box::new(Var(sym)), Box::new(candidate.clone()));
         let remainder = Neq(Box::new(Var(sym)), Box::new(candidate.clone()));
@@ -708,6 +749,7 @@ pub(super) fn fork_symbolic_value<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> 
         }
         return Ok(
             if retry_partition(
+                operand,
                 consumer,
                 (pass_bound && in_region && solver.region_queries_deferred()).then_some(values),
                 sym,
@@ -804,6 +846,7 @@ pub(super) fn fork_symbolic_value<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> 
     }
 
     if !fork_retry_operand(
+        operand,
         sym,
         equal,
         remainder,
@@ -836,6 +879,7 @@ fn cache_retry_operand<B: BV>(frame: &mut LocalFrame<'_, B>, operands: &[Val<B>]
 /// 单点模型枚举仍由普通执行调度，允许其它路径在枚举期间继续。
 #[allow(clippy::too_many_arguments)]
 fn retry_partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
+    operand: RetryOperandKind,
     consumer: Option<(usize, super::PathTimeout)>,
     split: Option<Vec<smtlib::Exp<crate::smt::Sym>>>,
     sym: crate::smt::Sym,
@@ -870,7 +914,7 @@ fn retry_partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         }
     }
     fork_retry_operand(
-        sym, equal, remainder, operands, info, task_id, fraction, stop, sink, frame, state, solver, shared,
+        operand, sym, equal, remainder, operands, info, task_id, fraction, stop, sink, frame, state, solver, shared,
     )
 }
 
@@ -879,6 +923,7 @@ fn retry_partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
 /// 两个守卫皆不可达时直接报告路径死亡。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn fork_retry_operand<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
+    operand: RetryOperandKind,
     sym: crate::smt::Sym,
     equal: smtlib::Exp<crate::smt::Sym>,
     remainder: smtlib::Exp<crate::smt::Sym>,
@@ -904,10 +949,14 @@ pub(super) fn fork_retry_operand<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
                 return Ok(true);
             }
             if !crate::config::RegionOptions::current().partial_commit_retry_operand {
-                return Err(super::region_merge::reject(frame, SpeculativeRejectReason::RetryOperand));
+                return Err(super::region_merge::reject_with_detail(
+                    frame,
+                    SpeculativeRejectReason::RetryOperand,
+                    RejectionDetail::RetryOperand(operand),
+                ));
             }
             cache_retry_operand(frame, operands);
-            super::region_merge::separate_nested_retry([equal, remainder], frame, task_state, shared, solver)?;
+            super::region_merge::separate_nested_retry(operand, [equal, remainder], frame, task_state, shared, solver)?;
             return Ok(true);
         }
         if !selected && !other {
@@ -917,7 +966,12 @@ pub(super) fn fork_retry_operand<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
         solver.assert(if selected { equal } else { remainder });
         return Ok(true);
     }
-    branch_decision(frame, task_state, SpeculativeRejectReason::RetryOperand)?;
+    branch_decision_with_detail(
+        frame,
+        task_state,
+        SpeculativeRejectReason::RetryOperand,
+        RejectionDetail::RetryOperand(operand),
+    )?;
     let decision = match task_state.execution_limits.as_ref() {
         Some(limits) => ExecutionLimitHandler::new(limits).on_monomorphize_fork_at(
             Arc::make_mut(&mut frame.execution_limit_state),

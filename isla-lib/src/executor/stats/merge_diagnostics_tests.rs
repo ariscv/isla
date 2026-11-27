@@ -203,6 +203,7 @@ fn merge_diagnostics_root_preserves_nested_rejection() {
         let info = SourceLoc::unknown();
         let rejection = ExecError::SpeculativeReject {
             cause: None,
+            provenance: Default::default(),
             reason: SpeculativeRejectReason::StateEffect,
             function,
             pc: 20,
@@ -243,6 +244,7 @@ fn merge_diagnostics_root_records_first_indeterminate_query() {
         let info = SourceLoc::unknown();
         let rejection = ExecError::SpeculativeReject {
             cause: None,
+            provenance: Default::default(),
             reason: SpeculativeRejectReason::UnknownDeferredMode,
             function,
             pc: 20,
@@ -289,6 +291,7 @@ fn stop_skips_deferred_exit_and_prefix_details() {
         let info = SourceLoc::unknown();
         let rejection = crate::error::ExecError::SpeculativeReject {
             cause: None,
+            provenance: Default::default(),
             reason: SpeculativeRejectReason::StateEffect,
             function: symtab.intern("zcaller"),
             pc: 1,

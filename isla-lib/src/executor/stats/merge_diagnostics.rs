@@ -2,6 +2,7 @@
 use crate::bitvector::BV;
 use crate::error::{ExecError, IslaError};
 use crate::executor::model_exception::FilteredPath;
+use crate::executor::{RejectionDetail, RejectionStage};
 use crate::ir::{BitsSegment, Name, Symtab, Ty, UVal, Val};
 use crate::smt::smtlib;
 use crate::source_loc::SourceLoc;
@@ -607,6 +608,14 @@ impl AttemptGuard {
             unreachable!("区域拒绝必须携带执行位置");
         };
         self.timing.finish(if outcome == "rejected" { reason.to_string() } else { outcome.to_owned() });
+        let child = ATTEMPTS.with(|stack| stack.borrow().last().unwrap().parent.is_some());
+        let mut metadata = json!({});
+        attach_rejection(
+            &mut metadata,
+            rejection,
+            symtab,
+            if child { RejectionStage::ChildPropagation } else { RejectionStage::FinalDelivery },
+        );
         if MODE.load(Ordering::Relaxed) != 2 {
             return;
         }
@@ -618,7 +627,7 @@ impl AttemptGuard {
             _ => phase,
         };
         let site = json!({"function":name_string(*function,symtab),"pc":pc,"location":location});
-        ATTEMPTS.with(|stack| {
+        let failure = ATTEMPTS.with(|stack| {
             let mut stack = stack.borrow_mut();
             let depth = stack.len();
             if reason.is_indeterminate() {
@@ -635,18 +644,27 @@ impl AttemptGuard {
                 .filter(|(r, name, at, _)| (r, name, at) == (reason, function, pc))
                 .map_or(phase, |(_, _, _, phase)| phase);
             attempt.rejection_reason = Some(*reason);
-            let reason = json!(reason);
             attempt.outcome = outcome;
             // 只沿同一次拒绝向外关联，已处理的子区域失败不能覆盖外层的退出认证。
-            attempt.failure = attempt
+            let mut failure = attempt
                 .nested_failure
                 .take()
-                .filter(|failure| failure["reason"] == reason && failure["at"] == site)
-                .or_else(|| {
-                    Some(json!({"attempt":attempt.id,"origin":attempt.origin,
-                    "depth":depth,"stage":phase,"reason":reason,"at":site,"cause":error.query_failure().map(|cause|cause.diagnostic()),"error":bounded_debug(error,256)}))
+                .filter(|failure| failure["rejection_id"] == metadata["rejection_id"])
+                .unwrap_or_else(|| {
+                    json!({"attempt":attempt.id,"origin":attempt.origin,
+                    "depth":depth,"stage":phase,"cause":error.query_failure().map(|cause|cause.diagnostic()),"error":bounded_debug(error,256)})
                 });
+            failure.as_object_mut().unwrap().extend(std::mem::take(metadata.as_object_mut().unwrap()));
+            let report_child = child && failure["first_observation"] == true;
+            attempt.failure = Some(failure.clone());
+            report_child.then_some(failure)
         });
+        if let Some(mut failure) = failure {
+            failure["phase"] = failure["stage"].take();
+            failure["stage"] = json!("nested_region_rejected");
+            failure["difference"] = json!("nested_region_rejected");
+            emit(failure);
+        }
     }
 }
 
@@ -718,9 +736,56 @@ pub(crate) fn emit(mut record: Value) {
     });
     record["schema"] = json!(1);
     record["kind"] = json!("merge_value_reject");
+    if record["subreason"].is_null() {
+        record["subreason"] =
+            record.get("reason").filter(|reason| !reason.is_null()).unwrap_or(&record["difference"]).clone();
+    }
     let line = COUNTS.get().unwrap().lock().unwrap().record(&record);
     if let Some(line) = line.filter(|_| crate::executor::program_control::reason().is_none()) {
         eprintln!("{line}");
+    }
+}
+
+pub(crate) fn emit_rejection(
+    record: impl FnOnce() -> Value,
+    error: &ExecError,
+    symtab: &Symtab,
+    stage: RejectionStage,
+) {
+    if enabled() {
+        let mut record = record();
+        attach_rejection(&mut record, error, symtab, stage);
+        emit(record);
+    }
+}
+
+pub(crate) fn attach_rejection(record: &mut Value, error: &ExecError, symtab: &Symtab, stage: RejectionStage) {
+    let ExecError::SpeculativeReject { reason, provenance, function, pc, location, .. } = error else {
+        unreachable!("区域拒绝必须携带执行位置");
+    };
+    record["reason"] = json!(reason);
+    record["subreason"] = match &provenance.detail {
+        RejectionDetail::General => json!(reason),
+        RejectionDetail::StateEffect(cause) => json!(cause),
+        RejectionDetail::RetryOperand(operand) => json!(operand),
+        RejectionDetail::StaticPrimitive(primitive) => {
+            record["primitive"] = json!(primitive.as_ref());
+            json!("static_primitive")
+        }
+    };
+    record["at"] = json!({"function":name_string(*function,symtab),"pc":pc,"location":location});
+    record["origin_stage"] = json!(provenance.stage);
+    record["rejection_stage"] = json!(stage);
+    let event = provenance.event.as_ref().expect("诊断启用时产生的推演拒绝必须有事件");
+    record["rejection_id"] = json!(event.id);
+    record["origin_attempt"] = json!(event.attempt);
+    record["root_attempt"] = json!(event.root_attempt);
+    record["fragment"] = json!(event.fragment);
+    let first = !event.counted.swap(true, Ordering::Relaxed);
+    record["first_observation"] = json!(first);
+    if first {
+        let subreason = record["subreason"].as_str().expect("子原因必须有固定名称");
+        *COUNTS.get().unwrap().lock().unwrap().rejection_counts.entry(subreason.to_owned()).or_default() += 1;
     }
 }
 
@@ -731,12 +796,16 @@ pub(crate) fn record_prefix_commit(rejection: &ExecError, records: usize, symtab
     let (attempt, parent_attempt) =
         ATTEMPTS.with(|stack| stack.borrow().last().map_or((None, None), |attempt| (Some(attempt.id), attempt.parent)));
     crate::log::json_detail("", || {
-        json!({
+        let mut record = json!({
             "schema":1,"kind":"partial_commit_prefix","fixed_records":records,
             "reason":format!("SpeculativeRejectReason::{reason:?}"), "function":name_string(*function,symtab),
             "pc":pc,"location":location,"cause":rejection.query_failure().map(|cause|cause.diagnostic()),
             "attempt":attempt,"parent_attempt":parent_attempt
-        })
+        });
+        if enabled() {
+            attach_rejection(&mut record, rejection, symtab, RejectionStage::FinalDelivery);
+        }
+        record
     });
 }
 /// 每次真实区域尝试都记一票；关闭合并诊断时调用方不加锁。
@@ -809,6 +878,10 @@ pub(crate) fn root_attempt() -> Option<usize> {
         return None;
     }
     arm_parent().or_else(|| ATTEMPTS.with(|stack| stack.borrow().first().map(|attempt| attempt.id)))
+}
+
+pub(crate) fn current_attempt() -> Option<usize> {
+    ATTEMPTS.with(|stack| stack.borrow().last().map(|attempt| attempt.id)).or_else(arm_parent)
 }
 
 pub(crate) fn record_deferred_query(purpose: &str, info: crate::source_loc::SourceLoc, returns_unknown: bool) {
@@ -890,6 +963,7 @@ pub(super) struct DiagnosticCounts {
     mode: Mode,
     keys: BTreeMap<String, (u64, u8)>,
     differences: BTreeMap<String, u64>,
+    rejection_counts: BTreeMap<String, u64>,
     total: u64,
     other: u64,
     details_emitted: u64,
@@ -908,6 +982,7 @@ impl DiagnosticCounts {
             mode,
             keys: BTreeMap::new(),
             differences: BTreeMap::new(),
+            rejection_counts: BTreeMap::new(),
             total: 0,
             other: 0,
             details_emitted: 0,
@@ -935,7 +1010,8 @@ impl DiagnosticCounts {
         self.total += 1;
         *self.differences.entry(record["difference"].as_str().unwrap().to_string()).or_default() += 1;
         let key = json!({"stage":record["stage"],"origin":record["origin"],"at":record["at"],
-            "error":record["error"],"reason":record["reason"],"slot":record["slot"],"path":record["path"],"left_shape":record["left"]["shape"],
+            "error":record["error"],"reason":record["reason"],"subreason":record["subreason"],"primitive":record["primitive"],
+            "slot":record["slot"],"path":record["path"],"left_shape":record["left"]["shape"],
             "right_shape":record["right"]["shape"],"left_sort":record["left"]["sort"],
             "right_sort":record["right"]["sort"],"left_raw":record["left"]["raw"],"right_raw":record["right"]["raw"],"difference":record["difference"]})
         .to_string();
@@ -968,7 +1044,7 @@ impl DiagnosticCounts {
     }
     fn totals(&self) -> Value {
         json!({"schema":1,"kind":"merge_value_summary","total":self.total,
-            "differences":self.differences,"propagated":self.propagated,"other":self.other,
+            "differences":self.differences,"rejection_counts":self.rejection_counts,"propagated":self.propagated,"other":self.other,
             "details_emitted":self.details_emitted,"details_suppressed":self.details_suppressed,
             "oversized":self.oversized,"key_count":self.keys.len()})
     }

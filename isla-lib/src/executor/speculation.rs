@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -105,6 +106,96 @@ speculative_reject_reasons! {
     Assert => SemanticPolicy,
     Arbitrary => SemanticPolicy,
     Exit => SemanticPolicy,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StateEffectReason {
+    ZeroByteWrite,
+    OpaqueRangeOverlap,
+    MissingRamVersion,
+    CustomRegion,
+    RemoteArmNotTransferable,
+    LoopMemoryWrite,
+    LoopExitShape,
+    LoopRegisterOrder,
+    LoopExitPrefix,
+    StaticReset,
+    IndirectWriteDepth,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RetryOperandKind {
+    WriteWidth,
+    ReadWidth,
+    Address,
+    IntegerConversion,
+    Condition,
+    GuardedValue,
+    Index,
+    Scalar,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) enum RejectionDetail {
+    #[default]
+    General,
+    StateEffect(StateEffectReason),
+    StaticPrimitive(Arc<str>),
+    RetryOperand(RetryOperandKind),
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RejectionStage {
+    StaticAdmission,
+    CandidateRetry,
+    ArmExecution,
+    ChildPropagation,
+    FinalDelivery,
+}
+
+#[derive(Debug)]
+pub(crate) struct RejectionEvent {
+    pub id: usize,
+    pub attempt: Option<usize>,
+    pub root_attempt: Option<usize>,
+    pub fragment: Option<usize>,
+    pub counted: AtomicBool,
+}
+
+/// 错误及其副本共用事件。关闭诊断时无需分配事件。
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct RejectionProvenance {
+    pub(crate) detail: RejectionDetail,
+    pub(crate) stage: RejectionStage,
+    pub(crate) event: Option<Arc<RejectionEvent>>,
+}
+
+impl RejectionProvenance {
+    pub(crate) fn new(detail: RejectionDetail, stage: RejectionStage, arm: Option<crate::smt::LogicalArm>) -> Self {
+        use super::stats::merge_diagnostics as diagnostics;
+        static NEXT_REJECTION: AtomicUsize = AtomicUsize::new(1);
+        let event = diagnostics::enabled().then(|| {
+            Arc::new(RejectionEvent {
+                id: NEXT_REJECTION.fetch_add(1, Ordering::Relaxed),
+                attempt: diagnostics::current_attempt(),
+                root_attempt: diagnostics::root_attempt(),
+                fragment: arm.map(crate::smt::LogicalArm::id),
+                counted: AtomicBool::new(false),
+            })
+        });
+        Self { detail, stage, event }
+    }
+}
+
+#[cfg(test)]
+impl Default for RejectionProvenance {
+    fn default() -> Self {
+        Self::new(RejectionDetail::General, RejectionStage::ArmExecution, None)
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -556,6 +647,7 @@ pub(super) fn force_diagnostic(
     location: crate::source_loc::SourceLoc,
     error: &crate::error::ExecError,
     origin: Option<(String, usize, crate::source_loc::SourceLoc)>,
+    symtab: &crate::ir::Symtab,
 ) -> String {
     use crate::error::ExecError;
     let (reason, rejected_function, rejected_pc, rejected_location) = match error {
@@ -566,11 +658,15 @@ pub(super) fn force_diagnostic(
         ExecError::Timeout => (SpeculativeRejectReason::PathTimeout, None, pc, location),
         _ => (SpeculativeRejectReason::IncompatibleState, None, pc, location),
     };
-    json!({"kind":"force_region_merge_failure", "rule":rule, "function":function,
+    let mut record = json!({"kind":"force_region_merge_failure", "rule":rule, "function":function,
         "branch_pc":pc, "source_loc":location, "reason":reason,
         "rejected_function_id":rejected_function, "rejected_pc":rejected_pc,
-        "rejected_source_loc":rejected_location, "force_origin":origin, "cause":error.query_failure().map(|cause|cause.diagnostic()), "error":error.to_string()})
-    .to_string()
+        "rejected_source_loc":rejected_location, "force_origin":origin, "cause":error.query_failure().map(|cause|cause.diagnostic()), "error":error.to_string()});
+    use super::stats::merge_diagnostics as diagnostics;
+    if diagnostics::enabled() && matches!(error, ExecError::SpeculativeReject { .. }) {
+        diagnostics::attach_rejection(&mut record, error, symtab, RejectionStage::FinalDelivery);
+    }
+    record.to_string()
 }
 
 pub(super) fn force_failure<B: crate::bitvector::BV>(
@@ -617,6 +713,7 @@ pub(super) fn force_failure<B: crate::bitvector::BV>(
         location,
         error,
         origin,
+        &shared.symtab,
     );
     eprintln!("{}", diagnostic);
     shared.execution_stats.print(shared);

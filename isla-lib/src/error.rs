@@ -320,6 +320,7 @@ pub enum ExecError {
     SpeculativeReject {
         cause: Option<Box<SmtError>>,
         reason: crate::executor::SpeculativeRejectReason,
+        provenance: crate::executor::RejectionProvenance,
         function: Name,
         pc: usize,
         location: SourceLoc,
@@ -493,7 +494,7 @@ impl fmt::Display for ExecError {
             Type(msg, _) => write!(f, "Type error: {}", msg),
             VariableNotFound(v, _) => write!(f, "Variable {} not found", v),
             Unimplemented => write!(f, "Unimplemented"),
-            SpeculativeReject { reason, function, pc, location, cause } => {
+            SpeculativeReject { reason, function, pc, location, cause, .. } => {
                 write!(f, "拒绝推演: {}，函数 {:?}，pc {}，位置 {:?}", reason, function, pc, location)?;
                 if let Some(cause) = cause {
                     write!(f, "，{cause}")?;

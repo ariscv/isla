@@ -174,7 +174,15 @@ fn run_b<'ir, B: BV>(
         });
         let dead = match result {
             Ok(live) => !live,
-            Err(ExecError::SpeculativeReject { .. }) => return Ok(None),
+            Err(error @ ExecError::SpeculativeReject { .. }) => {
+                diagnostics::emit_rejection(
+                    || serde_json::json!({"stage":"remote_arm_rejected","difference":"remote_arm_rejected"}),
+                    &error,
+                    &shared.symtab,
+                    RejectionStage::ChildPropagation,
+                );
+                return Ok(None);
+            }
             Err(e) => return Err(e),
         };
         if dead {

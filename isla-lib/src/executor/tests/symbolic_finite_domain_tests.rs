@@ -246,6 +246,7 @@ fn check_region_retry_and_rollback(partial_commit: bool) {
     let mut fraction = Fraction::one();
     let mut retry = |solver: &mut Solver<B64>, arm: &mut LocalFrame<'static, B64>| {
         symbolic_length::fork_symbolic_value(
+            RetryOperandKind::Scalar,
             symbol,
             None,
             None,

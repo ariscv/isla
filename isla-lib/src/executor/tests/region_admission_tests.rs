@@ -1,6 +1,469 @@
 use super::*;
+use crate::config::MergeMode;
+use crate::ir::regions::{Region, RegionKind, RegionPoint};
+use stats::merge_diagnostics::{self as diagnostics, AttemptGuard, FailurePhase};
 
 const DEFERRED_WRITE_BASE: u64 = 0x1000;
+
+fn rejection_diagnostic_process() -> Option<Vec<serde_json::Value>> {
+    let test_name = std::thread::current().name().unwrap().to_owned();
+    let args = ["--exact", &test_name, "--nocapture", "--test-threads=1"];
+    if std::env::args_os().skip(1).eq(args.map(std::ffi::OsStr::new)) {
+        return None;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap()).args(args).output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    Some(stderr.lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
+}
+
+#[test]
+fn diagnostics_region_rejection_keeps_the_origin_across_attempts() {
+    let Some(rows) = rejection_diagnostic_process() else {
+        diagnostics::configure("detail").unwrap();
+        let mut shared = empty_shared_state();
+        let function = shared.symtab.intern("zreject_origin");
+        let mut frame = make_frame(deferred_write_program());
+        frame.function_name = function;
+        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+        let region = Arc::new(Region {
+            branch_pc: 0,
+            join: RegionPoint::Instruction(3),
+            has_back_edge: false,
+            nodes: [1, 2].into_iter().collect(),
+            kind: RegionKind::Reconvergent,
+            local_variables: Default::default(),
+        });
+        let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, &state, info());
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let transaction = solver.start_transaction();
+        let owner = solver.new_logical_arm(None);
+        let mut arm = region_engine::branch_arm(&base, 2, Formula::Bool(true), owner);
+        let mut root = AttemptGuard::start(1, function, 0, &shared.symtab, info(), &[]);
+        let error = {
+            let mut child = AttemptGuard::start(1, function, 1, &shared.symtab, info(), &[]);
+            let error = region_merge::preflight(&mut arm, &state, &shared).unwrap_err();
+            child.finish_rejected(FailurePhase::ArmExecution, &error, &error, &shared.symtab);
+            error
+        };
+        root.finish_rejected(FailurePhase::ArmExecution, &error.clone(), &error, &shared.symtab);
+        drop(root);
+        solver.rollback_transaction(transaction);
+        diagnostics::print(&shared.execution_stats);
+        return;
+    };
+    let failure = &rows.iter().find(|row| row["kind"] == "merge_root_end").unwrap()["failure"];
+    assert_eq!(failure["subreason"], "missing_ram_version");
+    assert_eq!(failure["at"]["function"], "reject_origin");
+    assert_eq!(failure["at"]["pc"], 2);
+    assert_eq!(failure["origin_stage"], "arm_execution");
+    assert_eq!(failure["rejection_stage"], "final_delivery");
+    assert_eq!(failure["fragment"], 1);
+    assert!(failure["rejection_id"].is_number());
+    let summary = rows.iter().find(|row| row["kind"] == "merge_value_summary").unwrap();
+    assert_eq!(summary["rejection_counts"]["missing_ram_version"], 1);
+}
+
+#[test]
+fn diagnostics_loop_exit_prefix_rejection_keeps_the_continuing_fragment() {
+    let Some(rows) = rejection_diagnostic_process() else {
+        diagnostics::configure("detail").unwrap();
+        crate::config::RegionOptions { loop_fold_shapes: false, ..Default::default() }.configure();
+        run_deep_region_test(|| {
+            let mut shared = empty_shared_state();
+            let function = shared.symtab.intern("zloop_prefix_fixture");
+            let counter = test_name(2271);
+            let choices = test_name(2272);
+            let condition = test_name(2273);
+            let written = test_name(2274);
+            let equal_to = |n| Exp::Call(Op::Eq, vec![Exp::Id(counter), Exp::I128(n)]);
+            let program = vec![
+                Instr::Init(counter, Ty::I128, Exp::I128(0), info()),
+                Instr::Jump(equal_to(3), 11, info()),
+                Instr::PrimopBinary(
+                    Loc::Id(condition),
+                    primop::binary_primops()["vector_access"],
+                    Exp::Id(choices),
+                    Exp::Id(counter),
+                    info(),
+                ),
+                Instr::Jump(Exp::Id(condition), 9, info()),
+                Instr::Jump(equal_to(0), 6, info()),
+                Instr::PrimopVariadic(
+                    Loc::Id(written),
+                    primop::variadic_primops()["platform_write_mem"],
+                    vec![
+                        Exp::Unit,
+                        Exp::I128(64),
+                        Exp::Bits(B64::new(DEFERRED_WRITE_BASE, 64)),
+                        Exp::I128(1),
+                        Exp::Bits(B64::new(0xab, 8)),
+                    ],
+                    info(),
+                ),
+                Instr::PrimopBinary(
+                    Loc::Id(counter),
+                    primop::binary_primops()["add_int"],
+                    Exp::Id(counter),
+                    Exp::I128(1),
+                    info(),
+                ),
+                Instr::Goto(1),
+                Instr::Arbitrary,
+                Instr::Copy(Loc::Id(RETURN), Exp::Id(counter), info()),
+                Instr::Goto(13),
+                Instr::Copy(Loc::Id(RETURN), Exp::I128(3), info()),
+                Instr::Goto(13),
+                Instr::End,
+            ];
+            let limits = ExecutionLimits::default()
+                .with_path_merging(true)
+                .with_region_loop_analysis(true)
+                .with_region_global_state(true);
+            let (paths, _, _) = paths_with_solver_state(
+                program,
+                &shared,
+                3,
+                limits,
+                crate::memory::Memory::new(),
+                |frame, solver| {
+                    frame.function_name = function;
+                    let values = (900..903)
+                        .map(|id| {
+                            let UVal::Init(value) = &frame.vars()[&test_name(id)] else {
+                                panic!("循环条件必须是符号布尔值");
+                            };
+                            value.clone()
+                        })
+                        .collect();
+                    frame.vars_mut().insert(choices, UVal::Init(Val::Vector(values)));
+                    frame.vars_mut().insert(condition, UVal::Uninit(&Ty::Bool));
+                    frame.vars_mut().insert(written, UVal::Uninit(&Ty::Bool));
+                    frame.memory_mut().add_zero_region(DEFERRED_WRITE_BASE..DEFERRED_WRITE_BASE + 1);
+                    crate::memory::install_seq_memory(frame.memory_mut(), 64, solver, true);
+                },
+                false,
+            );
+            assert!(!paths.is_empty());
+        });
+        return;
+    };
+    let failure = rows
+        .iter()
+        .filter(|row| row["kind"] == "merge_root_end")
+        .map(|row| &row["failure"])
+        .find(|failure| failure["subreason"] == "loop_exit_prefix")
+        .unwrap_or_else(|| panic!("第二轮写入必须拒绝继续折叠：{rows:?}"));
+    assert_eq!(failure["at"]["function"], "loop_prefix_fixture");
+    assert_eq!(failure["at"]["pc"], 3);
+    assert!(failure["fragment"].is_number());
+}
+
+fn assert_rejection_origin(
+    error: &ExecError,
+    shared: &SharedState<B64>,
+    subreason: &str,
+    function: &str,
+    pc: usize,
+    stage: &str,
+) -> serde_json::Value {
+    let mut record = serde_json::json!({});
+    diagnostics::attach_rejection(&mut record, error, &shared.symtab, RejectionStage::FinalDelivery);
+    assert_eq!(record["subreason"], subreason);
+    assert_eq!(record["at"]["function"], function);
+    assert_eq!(record["at"]["pc"], pc);
+    assert_eq!(record["at"]["location"], serde_json::json!(error.source_loc()));
+    assert_eq!(record["origin_stage"], stage);
+    record
+}
+
+#[derive(Clone)]
+struct PureDevice;
+
+impl crate::memory::CustomRegion<B64> for PureDevice {
+    fn is_pure_reader(&self) -> bool {
+        true
+    }
+
+    fn read(&self, _: Val<B64>, _: u64, _: u32, _: &mut Solver<B64>, _: bool) -> Result<Val<B64>, ExecError> {
+        panic!("预检必须在设备访问前拒绝")
+    }
+
+    fn write(
+        &mut self,
+        _: Val<B64>,
+        _: u64,
+        _: Val<B64>,
+        _: &mut Solver<B64>,
+        _: Option<Val<B64>>,
+    ) -> Result<Val<B64>, ExecError> {
+        panic!("预检必须在设备访问前拒绝")
+    }
+
+    fn initial_value(&self, _: u64, _: u32) -> Option<B64> {
+        None
+    }
+
+    fn region_name(&self) -> &'static str {
+        "test_device"
+    }
+
+    fn clone_dyn(&self) -> Box<dyn Send + Sync + crate::memory::CustomRegion<B64>> {
+        Box::new(self.clone())
+    }
+}
+
+#[test]
+fn diagnostics_state_effect_rejections_name_the_instruction() {
+    if !run_in_diagnostics_process(concat!(
+        module_path!(),
+        "::diagnostics_state_effect_rejections_name_the_instruction"
+    )) {
+        return;
+    }
+    diagnostics::configure("summary").unwrap();
+    let mut shared = empty_shared_state();
+    let function = shared.symtab.intern("zstate_effect_fixture");
+    let mut limits = ExecutionLimits::default().with_path_merging(true);
+    limits.ordered_events = true;
+    let state = TaskState::new().with_execution_limits(limits);
+    let region = Arc::new(Region {
+        branch_pc: 0,
+        join: RegionPoint::FunctionExit,
+        has_back_edge: true,
+        nodes: (1..5).collect(),
+        kind: RegionKind::Reconvergent,
+        local_variables: Default::default(),
+    });
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let mut frame = make_frame(deferred_write_program());
+    frame.function_name = function;
+    let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, &state, info());
+    let tx = solver.start_transaction();
+    let owner = solver.new_logical_arm(None);
+    let arm = region_engine::branch_arm(&base, 2, Formula::Bool(true), owner);
+    let check = |error, subreason, pc| {
+        let record = assert_rejection_origin(&error, &shared, subreason, "state_effect_fixture", pc, "arm_execution");
+        assert_eq!(record["reason"], "SpeculativeRejectReason::StateEffect");
+        assert_eq!(record["fragment"], 1);
+    };
+
+    let mut remote = arm.clone();
+    remote.region_execution.as_mut().unwrap().remote_cancel =
+        Some(region_arm::Cancellation::new(Arc::new(AtomicBool::new(false)), None));
+    check(region_merge::preflight(&mut remote, &state, &shared).unwrap_err(), "remote_arm_not_transferable", 2);
+
+    let mut custom = arm.clone();
+    custom.pc = 3;
+    custom.memory_mut().add_region(crate::memory::Region::Custom(0..8, Box::new(PureDevice)));
+    check(region_merge::preflight(&mut custom, &state, &shared).unwrap_err(), "custom_region", 3);
+
+    let mut writing = arm.clone();
+    crate::memory::install_seq_memory(writing.memory_mut(), 64, &mut solver, true);
+    let address = Val::Bits(B64::new(DEFERRED_WRITE_BASE, 64));
+    check(
+        writing.write_ram(Val::Unit, address.clone(), Val::Bits(B64::zeros(0)), &mut solver).unwrap_err(),
+        "zero_byte_write",
+        2,
+    );
+    writing.memory_mut().add_region(crate::memory::Region::Constrained(
+        DEFERRED_WRITE_BASE..DEFERRED_WRITE_BASE + 1,
+        Arc::new(|_| panic!("重叠检查不得读取不透明区")),
+    ));
+    check(
+        writing.write_ram(Val::Unit, address, Val::Bits(B64::zeros(8)), &mut solver).unwrap_err(),
+        "opaque_range_overlap",
+        2,
+    );
+
+    let mut indirect = arm.clone();
+    indirect.region_execution.as_mut().unwrap().write_depth = 1;
+    region_merge::step(&mut indirect).unwrap();
+    check(
+        assign(
+            0,
+            &Loc::Addr(Box::new(Loc::Id(RETURN))),
+            Val::Unit,
+            cost::make_mut(&mut indirect.local_state),
+            &shared,
+            &mut solver,
+            info(),
+        )
+        .unwrap_err(),
+        "indirect_write_depth",
+        2,
+    );
+
+    for (pc, writes_register, writes_memory, subreason) in [
+        (2, false, false, "loop_exit_shape"),
+        (5, true, true, "loop_register_order"),
+        (5, false, true, "loop_memory_write"),
+    ] {
+        let mut exit = arm.clone();
+        exit.pc = pc;
+        if writes_register {
+            cost::make_mut(&mut exit.local_state)
+                .speculative_access
+                .as_mut()
+                .unwrap()
+                .writes
+                .modified_regs
+                .insert(RETURN);
+        }
+        let error = region_merge::fold_loop_exit(
+            exit.clone(),
+            exit,
+            &mut None,
+            &base,
+            &region,
+            writes_memory,
+            &state,
+            &shared,
+            &mut solver,
+            info(),
+        )
+        .err()
+        .expect("该前沿必须拒绝折叠");
+        check(error, subreason, pc);
+    }
+    solver.rollback_transaction(tx);
+
+    for (pc, instruction, subreason, primitive) in [
+        (
+            6,
+            Instr::PrimopUnary(Loc::Id(RETURN), primop::unary_primops()["print"], Exp::String("诊断".into()), info()),
+            "static_primitive",
+            Some("print"),
+        ),
+        (
+            7,
+            Instr::PrimopReset(Loc::Id(RETURN), Arc::new(|_, _, _| Ok(Val::Unit)), primop::Effect::WritesState, info()),
+            "static_reset",
+            None,
+        ),
+    ] {
+        let rejection = region_summary::instruction_effect(function, pc, &instruction, &shared, &HashMap::new(), false)
+            .expect("直接效应必须在区域准入时拒绝")
+            .error(&base);
+        let record =
+            assert_rejection_origin(&rejection, &shared, subreason, "state_effect_fixture", pc, "static_admission");
+        assert_eq!(record["primitive"].as_str(), primitive);
+    }
+}
+
+#[test]
+fn diagnostics_retry_rejections_name_the_operand_and_instruction() {
+    if !run_in_diagnostics_process(concat!(
+        module_path!(),
+        "::diagnostics_retry_rejections_name_the_operand_and_instruction"
+    )) {
+        return;
+    }
+    diagnostics::configure("summary").unwrap();
+    crate::config::RegionOptions { partial_commit_retry_operand: false, ..Default::default() }.configure();
+    let mut shared = empty_shared_state();
+    let function = shared.symtab.intern("zretry_fixture");
+    let mut limits = ExecutionLimits::default().with_path_merging(true);
+    limits.merge_concrete_values = false;
+    let state = TaskState::new().with_execution_limits(limits);
+    let region = Arc::new(Region {
+        branch_pc: 0,
+        join: RegionPoint::Instruction(3),
+        has_back_edge: false,
+        nodes: [1, 2].into_iter().collect(),
+        kind: RegionKind::Reconvergent,
+        local_variables: Default::default(),
+    });
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let guard = solver.declare_const(smtlib::Ty::Bool, info());
+    let address = solver.declare_bitvector(64, info());
+    let scalar = solver.declare_bitvector(2, info());
+    let mut frame = make_frame(deferred_write_program());
+    frame.function_name = function;
+    frame.memory_mut().add_symbolic_region(0..2);
+    let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, &state, info());
+    let tx = solver.start_transaction();
+    let owner = solver.new_logical_arm(None);
+    let mut arm = region_engine::branch_arm(&base, 2, Formula::Bool(true), owner);
+    let queue = Worker::new_lifo();
+    let sink = SingleForkSink { queue: &queue };
+    for (error, operands, subreason) in [
+        (ExecError::RetryCondition(Formula::Var(guard), info()), vec![], "condition"),
+        (ExecError::IntegerConversion(Formula::Var(guard), info()), vec![], "integer_conversion"),
+        (ExecError::SymbolicLength("zeros", info()), vec![Val::Symbolic(scalar)], "scalar"),
+        (
+            ExecError::SymbolicLength("vector_access", info()),
+            vec![Val::Vector(vec![Val::Bool(false); 2]), Val::Symbolic(scalar)],
+            "index",
+        ),
+        (
+            ExecError::SymbolicLength("write_mem_address", info()),
+            vec![Val::Unit, Val::I128(64), Val::Symbolic(address), Val::I128(1)],
+            "address",
+        ),
+        (
+            ExecError::SymbolicLength("read_mem_address", info()),
+            vec![Val::Unit, Val::I128(64), Val::Symbolic(address), Val::Symbolic(scalar)],
+            "read_width",
+        ),
+        (
+            ExecError::SymbolicNatural {
+                symbol: scalar,
+                minimum: 0,
+                maximum: 3,
+                operation: primop::sym_bits::LENGTH_BOUNDARY,
+                location: info(),
+            },
+            vec![],
+            "write_width",
+        ),
+    ] {
+        let result = solver
+            .with_logical_arm(owner, |solver| {
+                symbolic_length::retry_symbolic_length(
+                    error,
+                    &operands,
+                    None,
+                    TaskId::fresh(),
+                    &mut Fraction::one(),
+                    None,
+                    &sink,
+                    &mut arm,
+                    &state,
+                    solver,
+                    &shared,
+                )
+            })
+            .unwrap_err();
+        let record = assert_rejection_origin(&result, &shared, subreason, "retry_fixture", 2, "candidate_retry");
+        assert_eq!(record["reason"], "SpeculativeRejectReason::RetryOperand");
+        assert_eq!(record["fragment"], 1);
+    }
+    let error = solver
+        .with_logical_arm(owner, |solver| {
+            concrete_values::retry(
+                guard,
+                info(),
+                0,
+                TaskId::fresh(),
+                &mut Fraction::one(),
+                PathTimeout::unlimited(),
+                None,
+                &sink,
+                &mut arm,
+                &state,
+                &shared,
+                solver,
+            )
+        })
+        .unwrap_err();
+    assert_rejection_origin(&error, &shared, "guarded_value", "retry_fixture", 2, "candidate_retry");
+    assert!(queue.is_empty());
+    solver.rollback_transaction(tx);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeferredWriteWidths {

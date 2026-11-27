@@ -248,6 +248,7 @@ fn check_direct_cut(case: CutCase) {
                         pc: failure_pc,
                         location: info(),
                         cause: None,
+                        provenance: Default::default(),
                     });
                 }
                 solver.check_sat(info()).is_sat()?;

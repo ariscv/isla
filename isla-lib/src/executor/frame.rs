@@ -641,8 +641,14 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         data: Val<B>,
         solver: &mut Solver<B>,
     ) -> Result<Val<B>, ExecError> {
-        if self.region_execution.is_some() && !self.memory.speculative_ram_write(&address, &data, solver)? {
-            return Err(super::region_merge::reject(self, super::SpeculativeRejectReason::StateEffect));
+        if self.region_execution.is_some() {
+            if let Some(reason) = self.memory.speculative_ram_write_rejection(&address, &data, solver)? {
+                return Err(super::region_merge::reject_with_detail(
+                    self,
+                    super::SpeculativeRejectReason::StateEffect,
+                    super::RejectionDetail::StateEffect(reason),
+                ));
+            }
         }
         self.memory_mut().write(kind, address, data, solver, None, crate::smt::WriteOpts::default())
     }

@@ -44,6 +44,7 @@ use std::sync::Arc;
 
 use crate::bitvector::BV;
 use crate::error::ExecError;
+use crate::executor::StateEffectReason;
 use crate::ir;
 use crate::ir::Val;
 use crate::log;
@@ -353,46 +354,49 @@ impl<B: BV> Memory<B> {
     }
 
     /// 已声明可回滚的回调才可推演写。设备或任意生成器覆盖的字节仍须走设备边界。
-    pub(crate) fn speculative_ram_write(
+    pub(crate) fn speculative_ram_write_rejection(
         &self,
         address: &Val<B>,
         data: &Val<B>,
         solver: &mut Solver<B>,
-    ) -> Result<bool, ExecError> {
+    ) -> Result<Option<StateEffectReason>, ExecError> {
         if self.ram_version().is_none() {
-            return Ok(false);
+            return Ok(Some(StateEffectReason::MissingRamVersion));
         }
         let bytes = data_bytes(data, solver)?;
         if bytes == 0 {
-            return Ok(false);
+            return Ok(Some(StateEffectReason::ZeroByteWrite));
         }
         let opaque = self.regions.iter().filter_map(|region| match region {
             Region::Custom(range, _) | Region::Constrained(range, _) => Some(range),
             _ => None,
         });
         if opaque.clone().next().is_none() {
-            return Ok(true);
+            return Ok(None);
         }
         let loc = SourceLoc::unknown();
-        match address {
+        let overlaps = match address {
             Val::Bits(address) if address.len() >= 64 => {
-                Ok(!opaque.into_iter().any(|range| access_overlaps(range, address.lower_u64(), bytes)))
+                opaque.into_iter().any(|range| access_overlaps(range, address.lower_u64(), bytes))
             }
             _ => {
                 let address = replace_mixed_bits(address.clone(), solver, loc)?;
                 let address = crate::primop_util::smt_value(&address, loc)?;
                 let disjoint = smt_disjoint_ranges(opaque, &address, bytes, solver).unwrap();
-                if let Some(disjoint) = solver.structural_bool(&disjoint) {
-                    return Ok(disjoint);
-                }
-                let overlaps = crate::smt::smtlib::Exp::Not(Box::new(disjoint));
-                match solver.check_candidate_sat_with(&overlaps, loc) {
-                    Some(SmtResult::Unsat) => Ok(true),
-                    None | Some(SmtResult::Sat | SmtResult::Unproven(_)) => Ok(false),
-                    Some(SmtResult::Error(error)) => Err(ExecError::Smt(error)),
+                match solver.structural_bool(&disjoint) {
+                    Some(disjoint) => !disjoint,
+                    None => {
+                        let overlaps = crate::smt::smtlib::Exp::Not(Box::new(disjoint));
+                        match solver.check_candidate_sat_with(&overlaps, loc) {
+                            Some(SmtResult::Unsat) => false,
+                            None | Some(SmtResult::Sat | SmtResult::Unproven(_)) => true,
+                            Some(SmtResult::Error(error)) => return Err(ExecError::Smt(error)),
+                        }
+                    }
                 }
             }
-        }
+        };
+        Ok(overlaps.then_some(StateEffectReason::OpaqueRangeOverlap))
     }
 
     pub fn regions(&self) -> &[Region<B>] {

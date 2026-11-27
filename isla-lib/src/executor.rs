@@ -88,6 +88,10 @@ pub use execution_limits::{ExecutionLimits, LimitBehavior, SampleBias};
 pub use frame::{backtrace_string, freeze_frame, unfreeze_frame, Backtrace, Frame, LocalFrame, LocalState};
 use frame::{pop_call_stack, push_call_stack};
 use path_timing::PathTimeout;
+#[doc(hidden)]
+pub use speculation::RejectionProvenance;
+pub(crate) use speculation::StateEffectReason;
+use speculation::{RejectionDetail, RejectionStage, RetryOperandKind};
 pub use speculation::{SpeculationMode, SpeculationStats, SpeculativeRejectReason, FORCE_MERGE_EXIT_CODE};
 use stats::path_account;
 pub use task::{StopAction, StopConditions, Task, TaskId, TaskInterrupt, TaskState, WriteSet};
@@ -1026,7 +1030,10 @@ fn assign_with_accessor<'ir, B: BV>(
         Loc::Addr(loc) => {
             if let Some(access) = &local_state.speculative_access {
                 if access.global_state || !access.writes_allowed {
-                    return Err(access.reject(SpeculativeRejectReason::StateEffect));
+                    return Err(access.reject_with_detail(
+                        SpeculativeRejectReason::StateEffect,
+                        RejectionDetail::StateEffect(StateEffectReason::IndirectWriteDepth),
+                    ));
                 }
             }
             if let Val::Ref(reg) = get_loc_and_initialize(loc, local_state, shared_state, solver, accessor, info, true)?
@@ -2244,31 +2251,21 @@ fn branch_decision<B: BV>(
     task_state: &TaskState<B>,
     reason: SpeculativeRejectReason,
 ) -> Result<(), ExecError> {
+    branch_decision_with_detail(frame, task_state, reason, RejectionDetail::General)
+}
+
+fn branch_decision_with_detail<B: BV>(
+    frame: &LocalFrame<'_, B>,
+    task_state: &TaskState<B>,
+    reason: SpeculativeRejectReason,
+    detail: RejectionDetail,
+) -> Result<(), ExecError> {
     match frame.speculation_mode {
         SpeculationMode::Off => Ok(()),
         SpeculationMode::On => {
             task_state.speculation_stats.record_reject(reason);
-            let location = match frame.instrs.get(frame.pc).expect("拒绝推演时 pc 必须有效") {
-                Instr::Decl(_, _, info)
-                | Instr::Init(_, _, _, info)
-                | Instr::Jump(_, _, info)
-                | Instr::Copy(_, _, info)
-                | Instr::Monomorphize(_, _, info)
-                | Instr::Call(_, _, _, _, info)
-                | Instr::PrimopUnary(_, _, _, info)
-                | Instr::PrimopBinary(_, _, _, _, info)
-                | Instr::PrimopVariadic(_, _, _, info)
-                | Instr::PrimopReset(_, _, _, info)
-                | Instr::Exit(_, info) => *info,
-                Instr::Goto(_) | Instr::Arbitrary | Instr::End => SourceLoc::unknown(),
-            };
-            Err(ExecError::SpeculativeReject {
-                cause: None,
-                reason,
-                function: frame.function_name,
-                pc: frame.pc,
-                location,
-            })
+            assert!(frame.pc < frame.instrs.len(), "拒绝推演时 pc 必须有效");
+            Err(region_merge::reject_with_detail(frame, reason, detail))
         }
     }
 }
@@ -2343,6 +2340,12 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             timeout,
             &shared_state.execution_stats,
         ) {
+            stats::merge_diagnostics::emit_rejection(
+                || serde_json::json!({"stage":"retry_fragment_reclaimed","difference":"retry_fragment_reclaimed"}),
+                &error,
+                &shared_state.symtab,
+                RejectionStage::CandidateRetry,
+            );
             return Ok(Run::Dead);
         }
         if let Some(rejection) = instruction
@@ -2424,6 +2427,12 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 &shared_state.execution_stats,
             )
         }) {
+            stats::merge_diagnostics::emit_rejection(
+                || serde_json::json!({"stage":"retry_fragment_reclaimed","difference":"retry_fragment_reclaimed"}),
+                retry.as_ref().unwrap_err(),
+                &shared_state.symtab,
+                RejectionStage::CandidateRetry,
+            );
             return Ok(Run::Dead);
         }
         if let Some(saved) = instruction.take() {
@@ -3322,6 +3331,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                     }
                                     branch_decision(frame, task_state, SpeculativeRejectReason::AnnouncePc)?;
                                     match symbolic_length::fork_symbolic_value(
+                                        RetryOperandKind::Scalar,
                                         sym,
                                         None,
                                         None,
@@ -3370,6 +3380,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                         branch_decision(frame, task_state, SpeculativeRejectReason::Interrupt)?;
                                         let cond = solver.define_const(equal, *info);
                                         if !symbolic_length::fork_retry_operand(
+                                            RetryOperandKind::Condition,
                                             cond,
                                             smtlib::Exp::Var(cond),
                                             smtlib::Exp::Not(Box::new(smtlib::Exp::Var(cond))),
@@ -3407,6 +3418,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                     branch_decision(frame, task_state, SpeculativeRejectReason::ZeroInstruction)?;
                                     let cond = solver.define_const(zero, *info);
                                     if !symbolic_length::fork_retry_operand(
+                                        RetryOperandKind::Condition,
                                         cond,
                                         smtlib::Exp::Var(cond),
                                         smtlib::Exp::Not(Box::new(smtlib::Exp::Var(cond))),
@@ -14034,6 +14046,7 @@ fn zcaller(za, zb) {
         crate::smt::test_queries::with_unknown_purposes(&["concretization"], || {
             assert!(matches!(
                 symbolic_length::fork_symbolic_value(
+                    RetryOperandKind::Scalar,
                     symbol,
                     None,
                     None,
@@ -14409,6 +14422,7 @@ fn zcaller(za, zb) {
             frame.set_speculation_mode(SpeculationMode::On);
             let error = ExecError::SpeculativeReject {
                 cause: None,
+                provenance: Default::default(),
                 reason: SpeculativeRejectReason::Exit,
                 function: frame.function_name,
                 pc: 0,
@@ -14599,6 +14613,7 @@ fn zcaller(za, zb) {
                         &empty_shared_state(),
                     ),
                     SymbolicValueEnumeration => symbolic_length::fork_symbolic_value(
+                        RetryOperandKind::Scalar,
                         sym,
                         None,
                         None,
@@ -14615,6 +14630,7 @@ fn zcaller(za, zb) {
                     )
                     .map(|retry| retry == symbolic_length::ValueRetry::Forked),
                     RetryOperand => symbolic_length::fork_retry_operand(
+                        RetryOperandKind::Condition,
                         sym,
                         condition.clone(),
                         smtlib::Exp::Not(Box::new(condition)),

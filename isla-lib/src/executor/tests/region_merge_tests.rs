@@ -1926,6 +1926,7 @@ fn region_merge_unique_retry_gate_preserves_guard_checkpoint_and_fraction() {
     let queue = Worker::new_lifo();
     let mut fraction = Fraction::one();
     symbolic_length::fork_retry_operand(
+        RetryOperandKind::Condition,
         symbol,
         smtlib::Exp::Var(symbol),
         smtlib::Exp::Not(Box::new(smtlib::Exp::Var(symbol))),
@@ -2394,7 +2395,7 @@ fn region_merge_real_ir_effects() {
             if name != "zpt_walk" {
                 assert!(summaries[&function].rejection.is_none(), "{name} 不应再有静态拒绝证据");
             } else {
-                let rejection = summaries[&function].rejection.expect("pt_walk 仍含不可推演的调用");
+                let rejection = summaries[&function].rejection.as_ref().expect("pt_walk 仍含不可推演的调用");
                 eprintln!(
                     "pt_walk 剩余传递拒绝 const_primops={configured}: {} pc={} {:?}",
                     shared.symtab.to_str(rejection.function),
