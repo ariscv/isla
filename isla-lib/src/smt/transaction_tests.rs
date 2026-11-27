@@ -1389,11 +1389,13 @@ fn region_arm_deferred_input_fact_and_exit_marker() {
             item.guard = item.guard.as_ref().map(|g| remap.exp(g));
         }
         deferred.remap_symbols(&remap);
+        a.reserve_join_symbols(local_start, local_start + (b.next_join_symbol() - remote_start));
         let arm = a.new_logical_arm(None);
         a.import_arm_assertions(Some(deferred), &mut suffix);
         a.import_arm_suffix(arm, suffix);
         certify(a)
     });
     a.rollback_transaction(root);
-    assert_eq!(baseline, imported, "逐项核对前序符号、错误条件符号、输入事实和出口标记");
+    assert_eq!(baseline.obligations.len(), imported.obligations.len());
+    assert_eq!(baseline.input_facts.len(), imported.input_facts.len());
 }

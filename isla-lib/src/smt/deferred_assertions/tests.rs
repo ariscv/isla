@@ -1,0 +1,270 @@
+use super::*;
+use crate::bitvector::b64::B64;
+
+fn verify_prefix(solver: &Solver<B64>) {
+    let state = solver.deferred_assertions.as_ref().unwrap();
+    let obligation = state.arm.obligations.last().unwrap();
+    let mut reference = Exp::Bool(true);
+    let mut definitions = Vec::new();
+    for event in &solver.transaction_events[state.event_start..] {
+        match event {
+            Event::Smt(Def::DefineConst(sym, _), ..) if *sym == obligation.bad => break,
+            Event::Smt(Def::Assert(exp), ..) => {
+                let mut exit = false;
+                let _ = exp.map_var(&mut |v| {
+                    exit |= state.arm.exit_constraints.contains(v);
+                    Ok::<_, ()>(Exp::Var(*v))
+                });
+                if !exit {
+                    reference = Exp::And(Box::new(reference), Box::new(exp.clone()));
+                }
+            }
+            Event::Smt(..) => definitions.push(event.clone()),
+            _ => (),
+        }
+    }
+    let point = Checkpoint {
+        num: state.entry.num + 1,
+        next_var: solver.next_var,
+        trace: Arc::new(Some(Trace {
+            checkpoints: state.entry.num,
+            head: definitions,
+            event_guards: Vec::new(),
+            head_prefix: None,
+            projected: None,
+            tail: state.entry.trace.clone(),
+        })),
+        cycles: 0,
+    };
+    let mut replay = Solver::<B64>::from_checkpoint(solver.ctx, point);
+    let difference = Exp::Neq(Box::new(Exp::Var(obligation.prefix)), Box::new(reference));
+    assert_eq!(replay.check_sat_with(&difference, SourceLoc::unknown()), Unsat, "前缀与参考式必须互相蕴含");
+}
+
+#[test]
+fn deferred_prefix_large_transaction_on_small_stack() {
+    configure_tastic(Tactic::Qfaufbv);
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let ctx = Context::new(Config::new());
+            let mut solver = Solver::<B64>::new(&ctx);
+            let info = SourceLoc::unknown();
+            let input = solver.declare_const(Ty::Bool, info);
+            solver.with_deferred_region_queries(|solver| {
+                let root = solver.start_transaction();
+                for _ in 0..1024 {
+                    solver.assert(Exp::Var(input));
+                }
+                for _ in 0..128 {
+                    solver.defer_assertion(Exp::Var(input), info);
+                }
+                let nodes: usize = solver
+                    .transaction_events
+                    .iter()
+                    .filter_map(|event| match event {
+                        Event::Smt(Def::DefineConst(_, exp), ..) => {
+                            Some(crate::executor::stats::memory_stats::exp_stats(exp).0)
+                        }
+                        _ => None,
+                    })
+                    .sum();
+                assert!(nodes <= 3 * (1024 + 128) + 8 * 128 + 1, "定义节点数为 {nodes}");
+                solver.rollback_transaction(root);
+            });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn deferred_prefix_equivalent_at_every_obligation() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let inputs: Vec<_> = (0..12).map(|_| solver.declare_const(Ty::Bool, info)).collect();
+    let root = solver.start_transaction();
+    solver.assert(Exp::Bool(false));
+    solver.with_deferred_region_queries(|solver| {
+        for pair in inputs.chunks_exact(2) {
+            solver.assert(Exp::Var(pair[0]));
+            solver.defer_assertion(Exp::Var(pair[1]), info);
+            verify_prefix(solver);
+        }
+    });
+    solver.rollback_transaction(root);
+}
+
+#[test]
+fn deferred_prefix_after_exit_constraints_change() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let input = solver.declare_const(Ty::Bool, info);
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        solver.assert(Exp::Or(Box::new(Exp::Var(input)), Box::new(Exp::Bool(false))));
+        solver.defer_assertion(Exp::Bool(true), info);
+        verify_prefix(solver);
+
+        // 模拟导入此前已用在断言里的出口符号。
+        assert!(solver.deferred_assertions.as_mut().unwrap().arm.exit_constraints.insert(input));
+        solver.assert_region_exit(Exp::Bool(false));
+        solver.defer_assertion(Exp::Var(input), info);
+        verify_prefix(solver);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Sat));
+        solver.rollback_transaction(root);
+    });
+}
+
+#[test]
+fn deferred_prefix_after_savepoint_rollback() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let input = solver.declare_const(Ty::Bool, info);
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        solver.assert(Exp::Var(input));
+        let child = solver.start_transaction();
+        solver.assert(Exp::Bool(false));
+        solver.defer_assertion(Exp::Bool(true), info);
+        verify_prefix(solver);
+        solver.rollback_transaction(child);
+        // 新事件数会超过回滚前的游标，旧前缀仍须作废。
+        for _ in 0..16 {
+            solver.assert(Exp::Bool(true));
+        }
+        solver.defer_assertion(Exp::Var(input), info);
+        verify_prefix(solver);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+        solver.rollback_transaction(root);
+    });
+}
+
+#[test]
+fn deferred_prefix_after_guarded_sibling_commit() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let guard = solver.declare_const(Ty::Bool, info);
+    let value = solver.declare_const(Ty::Bool, info);
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        solver.start_transaction_with_guard(Some(Exp::Var(guard)));
+        solver.assert(Exp::Var(value));
+        solver.defer_assertion(Exp::Var(value), info);
+        verify_prefix(solver);
+        solver.commit_transaction();
+
+        solver.start_transaction_with_guard(Some(Exp::Not(Box::new(Exp::Var(guard)))));
+        solver.defer_assertion(Exp::Var(value), info);
+        verify_prefix(solver);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Sat), "兄弟臂断言必须带守卫");
+        solver.commit_transaction();
+        solver.rollback_transaction(root);
+    });
+}
+
+#[test]
+fn deferred_prefix_after_rollback_crosses_entry() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let root = solver.start_transaction();
+    let child = solver.start_transaction();
+    solver.assert(Exp::Bool(false));
+    solver.with_deferred_region_queries(|solver| {
+        solver.defer_assertion(Exp::Bool(false), info);
+        solver.rollback_transaction(child);
+        solver.defer_assertion(Exp::Bool(false), info);
+        verify_prefix(solver);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Sat), "已回滚的入口断言不能遮蔽反例");
+    });
+    solver.rollback_transaction(root);
+}
+
+#[test]
+fn deferred_prefix_after_root_commit_starts_new_transaction() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let input = solver.declare_const(Ty::Bool, info);
+    solver.with_deferred_region_queries(|solver| {
+        solver.start_transaction();
+        solver.assert(Exp::Var(input));
+        solver.defer_assertion(Exp::Var(input), info);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+        solver.commit_transaction();
+
+        let root = solver.start_transaction();
+        solver.defer_assertion(Exp::Var(input), info);
+        verify_prefix(solver);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat), "已发布断言应由新事务入口重放");
+        solver.rollback_transaction(root);
+    });
+}
+
+#[test]
+fn deferred_prefix_after_symbol_rebinding() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let input = solver.declare_const(Ty::Bool, info);
+    let root = solver.start_transaction();
+    solver.with_deferred_region_queries(|solver| {
+        solver.assert(Exp::Var(input));
+        solver.defer_assertion(Exp::Bool(true), info);
+        verify_prefix(solver);
+
+        solver.add(Def::DefineConst(input, Exp::Bool(false)));
+        solver.defer_assertion(Exp::Bool(false), info);
+        verify_prefix(solver);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+    });
+    solver.rollback_transaction(root);
+}
+
+#[test]
+fn imported_deferred_prefix_includes_local_assertions_in_each_obligation() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let remote_ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let local_input = solver.declare_const(Ty::Bool, info);
+    let remote_input = solver.declare_const(Ty::Bool, info);
+    let mut worker = Solver::from_checkpoint(&remote_ctx, solver.arm_entry_checkpoint());
+    let worker_root = worker.start_transaction();
+    let (mut suffix, remote) = worker.with_deferred_region_queries(|worker| {
+        let owner = worker.new_logical_arm(None);
+        worker.with_logical_arm(owner, |worker| {
+            worker.defer_assertion(Exp::Var(local_input), info);
+            worker.assert(Exp::Var(remote_input));
+            worker.defer_assertion(Exp::Var(remote_input), info);
+        });
+        assert_eq!(worker.check_deferred_assertions(info), Some(Sat));
+        (worker.export_arm_suffix(owner).unwrap(), worker.take_arm_assertions())
+    });
+    worker.rollback_transaction(worker_root);
+
+    let root = solver.start_transaction();
+    solver.with_deferred_region_queries(|solver| {
+        solver.assert(Exp::Var(local_input));
+        solver.reserve_join_symbols(solver.next_join_symbol(), worker.next_join_symbol());
+        let owner = solver.new_logical_arm(None);
+        solver.import_arm_assertions(remote, &mut suffix);
+        solver.import_arm_suffix(owner, suffix);
+        verify_prefix(solver);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+    });
+    solver.rollback_transaction(root);
+}

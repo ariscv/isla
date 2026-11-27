@@ -218,70 +218,15 @@ pub fn exp_heap_bytes<V>(exp: &Exp<V>) -> usize {
 /// 只读统计原始表达式树节点数与堆载荷；不克隆表达式、不翻译SMT。
 pub fn exp_stats<V>(exp: &Exp<V>) -> (usize, usize) {
     use Exp::*;
-    // SMT 表达式可呈长链；诊断遍历不用宿主调用栈。
-    let mut pending = vec![exp];
     let mut bytes = 0;
     let mut nodes = 0;
-    while let Some(exp) = pending.pop() {
+    for exp in exp.subexpressions() {
         nodes += 1;
         bytes += size_of::<Exp<V>>();
         match exp {
             Bits(v) => bytes += v.capacity(),
-            Not(a) | Bvnot(a) | Bvneg(a) | Extract(_, _, a) | ZeroExtend(_, a) | SignExtend(_, a) | FPUnary(_, a) => {
-                pending.push(a)
-            }
-            Eq(a, b)
-            | Neq(a, b)
-            | And(a, b)
-            | Or(a, b)
-            | Bvand(a, b)
-            | Bvor(a, b)
-            | Bvxor(a, b)
-            | Bvnand(a, b)
-            | Bvnor(a, b)
-            | Bvxnor(a, b)
-            | Bvadd(a, b)
-            | Bvsub(a, b)
-            | Bvmul(a, b)
-            | Bvudiv(a, b)
-            | Bvsdiv(a, b)
-            | Bvurem(a, b)
-            | Bvsrem(a, b)
-            | Bvsmod(a, b)
-            | Bvult(a, b)
-            | Bvslt(a, b)
-            | Bvule(a, b)
-            | Bvsle(a, b)
-            | Bvuge(a, b)
-            | Bvsge(a, b)
-            | Bvugt(a, b)
-            | Bvsgt(a, b)
-            | Bvshl(a, b)
-            | Bvlshr(a, b)
-            | Bvashr(a, b)
-            | Concat(a, b)
-            | Select(a, b)
-            | FPBinary(_, a, b)
-            | FPRoundingUnary(_, a, b) => {
-                pending.push(a);
-                pending.push(b);
-            }
-            Ite(a, b, c) | Store(a, b, c) | FPRoundingBinary(_, a, b, c) => {
-                pending.push(a);
-                pending.push(b);
-                pending.push(c);
-            }
-            FPfma(a, b, c, d) => {
-                pending.push(a);
-                pending.push(b);
-                pending.push(c);
-                pending.push(d);
-            }
-            App(_, args) | Distinct(args) => {
-                bytes += (args.capacity() - args.len()) * size_of::<Exp<V>>();
-                pending.extend(args);
-            }
-            Var(_) | Bits64(_) | Enum(_) | Bool(_) | FPConstant(..) | FPRoundingMode(_) => (),
+            App(_, args) | Distinct(args) => bytes += (args.capacity() - args.len()) * size_of::<Exp<V>>(),
+            _ => (),
         }
     }
     (nodes, bytes - size_of::<Exp<V>>())

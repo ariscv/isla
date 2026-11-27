@@ -20,9 +20,29 @@ pub(crate) fn test_mandatory_query_count() -> u64 {
 pub(super) struct DeferredAssertions<B> {
     entry: Checkpoint<B>,
     event_start: usize,
+    prefix: DeferredPrefix,
     pub(super) arm: DeferredArmAssertions,
     verification_seconds: f64,
     verification_result: Option<String>,
+}
+
+struct DeferredPrefix {
+    scanned: usize,
+    anchor_event: Option<usize>,
+    exit_constraints_len: usize,
+    steps: Vec<PrefixStep>,
+}
+
+struct PrefixStep {
+    assertion_event: usize,
+    definition_event: usize,
+    sym: Sym,
+}
+
+impl DeferredPrefix {
+    fn new(event_start: usize) -> Self {
+        Self { scanned: event_start, anchor_event: None, exit_constraints_len: 0, steps: Vec::new() }
+    }
 }
 
 /// 只携带当前臂在执行顺序中已冻结的数据。认证入口和 Z3 状态属于最外层 A。
@@ -31,6 +51,7 @@ pub(super) struct DeferredAssertions<B> {
 pub(crate) struct DeferredArmAssertions {
     pub(super) obligations: Vec<DeferredObligation>,
     pub(super) input_facts: Vec<Exp<Sym>>,
+    prefix_anchor: Option<Sym>,
     exit_constraints: HashSet<Sym>,
     blocked: BTreeMap<&'static str, usize>,
     first_blocked: Option<SourceLoc>,
@@ -45,6 +66,7 @@ pub(super) struct DeferredObligation {
 
 impl DeferredArmAssertions {
     pub(crate) fn remap_symbols(&mut self, remap: &SymRemap) {
+        self.prefix_anchor = self.prefix_anchor.map(|sym| remap.get(sym));
         for item in &mut self.obligations {
             item.prefix = remap.get(item.prefix);
             item.bad = remap.get(item.bad);
@@ -56,7 +78,7 @@ impl DeferredArmAssertions {
     }
 }
 
-// 前序断言与臂守卫都从 true 左折叠，替换起点即可恢复串行顺序。
+// 臂守卫从 true 左折叠，替换起点即可恢复串行顺序。
 fn prepend_conjunction(exp: &mut Exp<Sym>, prefix: &Exp<Sym>) {
     let mut first = exp;
     while let Exp::And(left, _) = first {
@@ -68,7 +90,10 @@ fn prepend_conjunction(exp: &mut Exp<Sym>, prefix: &Exp<Sym>) {
 
 impl<B: BV> Solver<'_, B> {
     pub(crate) fn take_arm_assertions(&mut self) -> Option<DeferredArmAssertions> {
-        self.deferred_assertions.as_mut().map(|state| std::mem::take(&mut state.arm))
+        self.deferred_assertions.as_mut().map(|state| {
+            state.prefix = DeferredPrefix::new(state.event_start);
+            std::mem::take(&mut state.arm)
+        })
     }
 
     /// B 从私有检查点执行。补齐 A 中排在 B 前面的断言和活动的祖先守卫，
@@ -84,14 +109,16 @@ impl<B: BV> Solver<'_, B> {
             self.transaction_conditions.iter().cloned().fold(Exp::Bool(true), |a, b| Exp::And(Box::new(a), Box::new(b)))
         });
         if !remote.obligations.is_empty() {
-            let mut prefixes: HashSet<_> = remote.obligations.iter().map(|item| item.prefix).collect();
+            let mut anchor = Some(remote.prefix_anchor.expect("远端义务必须引用前缀起点"));
             let mut bad: HashSet<_> =
                 ancestors.iter().flat_map(|_| remote.obligations.iter().map(|item| item.bad)).collect();
-            let prior = self.preceding_assertions();
+            let prior = self.preceding_prefix(SourceLoc::unknown());
             for item in suffix {
                 if let Event::Smt(Def::DefineConst(sym, exp), ..) = &mut item.event {
-                    if prefixes.remove(sym) {
-                        prepend_conjunction(exp, &prior);
+                    if anchor == Some(*sym) {
+                        assert_eq!(*exp, Exp::Bool(true), "远端前缀起点必须从 true 开始");
+                        *exp = Exp::Var(prior);
+                        anchor = None;
                     } else if bad.remove(sym) {
                         let Exp::And(_, rest) = exp else { unreachable!("义务反例必须包含前序断言") };
                         let Exp::And(guard, _) = rest.as_mut() else { unreachable!("义务反例必须包含守卫") };
@@ -99,7 +126,7 @@ impl<B: BV> Solver<'_, B> {
                     }
                 }
             }
-            assert!(prefixes.is_empty() && bad.is_empty(), "每项义务的前序和反例定义必须随臂交付");
+            assert!(anchor.is_none() && bad.is_empty(), "前缀起点和反例定义必须随臂交付");
         }
         if let Some(ancestors) = &ancestors {
             for fact in &mut remote.input_facts {
@@ -120,6 +147,63 @@ impl<B: BV> Solver<'_, B> {
         }
     }
 
+    pub(super) fn rewind_deferred_prefix(&mut self, start: usize, rollback: bool) {
+        let Some(state) = &mut self.deferred_assertions else { return };
+        let prefix = &mut state.prefix;
+        prefix.scanned = prefix.scanned.min(start).max(state.event_start);
+        while prefix
+            .steps
+            .last()
+            .is_some_and(|step| step.assertion_event >= start || (rollback && step.definition_event >= start))
+        {
+            prefix.scanned = prefix.scanned.min(prefix.steps.pop().unwrap().assertion_event);
+        }
+        if rollback && prefix.anchor_event.is_some_and(|index| index >= start) {
+            assert!(prefix.steps.is_empty(), "回滚前缀起点时不得留下后继定义");
+            prefix.anchor_event = None;
+            state.arm.prefix_anchor = None;
+        }
+    }
+
+    pub(super) fn invalidate_deferred_prefix(&mut self) {
+        if let Some(state) = &mut self.deferred_assertions {
+            state.prefix.steps.clear();
+            state.prefix.scanned = state.event_start;
+        }
+    }
+
+    pub(super) fn compact_deferred_prefix(&mut self, removed: &[bool], start: usize) {
+        let Some(state) = &mut self.deferred_assertions else { return };
+        let prefix = &mut state.prefix;
+        let removed: Vec<_> =
+            removed.iter().enumerate().skip(start).filter_map(|(i, &drop)| drop.then_some(i)).collect();
+        let offset = |index| index - removed.partition_point(|&i| i < index);
+        state.event_start = offset(state.event_start);
+        prefix.scanned = offset(prefix.scanned);
+        prefix.anchor_event = prefix.anchor_event.map(offset);
+        let first = prefix.steps.partition_point(|step| step.definition_event < start);
+        for step in &mut prefix.steps[first..] {
+            step.assertion_event = offset(step.assertion_event);
+            step.definition_event = offset(step.definition_event);
+        }
+    }
+
+    pub(super) fn rebase_deferred_assertions(&mut self, start: usize) {
+        let Some(state) = self.deferred_assertions.as_ref() else { return };
+        if !self.savepoints.is_empty() && state.event_start <= start {
+            return;
+        }
+        let entry = self.checkpoint_snapshot();
+        let state = self.deferred_assertions.as_mut().unwrap();
+        state.entry = entry;
+        state.event_start = self.transaction_events.len();
+        state.prefix = DeferredPrefix::new(state.event_start);
+        state.arm.obligations.clear();
+        state.arm.input_facts.clear();
+        state.arm.exit_constraints.clear();
+        state.arm.prefix_anchor = None;
+    }
+
     /// 嵌套区域复用同一义务集合；作用域退出或panic时清理，不能泄漏到普通执行。
     pub(crate) fn with_deferred_region_queries<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let previous = self.deferred_region_queries;
@@ -128,6 +212,7 @@ impl<B: BV> Solver<'_, B> {
             self.deferred_assertions = Some(DeferredAssertions {
                 entry: self.checkpoint_snapshot(),
                 event_start: self.transaction_events.len(),
+                prefix: DeferredPrefix::new(self.transaction_events.len()),
                 arm: DeferredArmAssertions::default(),
                 verification_seconds: 0.0,
                 verification_result: None,
@@ -211,9 +296,8 @@ impl<B: BV> Solver<'_, B> {
             .iter()
             .cloned()
             .fold(Exp::Bool(true), |a, b| Exp::And(Box::new(a), Box::new(b)));
-        let preceding = self.preceding_assertions();
-        let prefix = self.define_const(preceding, info);
-        let bad = self.define_const(
+        let prefix = self.preceding_prefix(info);
+        let bad = self.define_deferred_const(
             Exp::And(
                 Box::new(Exp::Var(prefix)),
                 Box::new(Exp::And(Box::new(guard), Box::new(Exp::Not(Box::new(condition.clone()))))),
@@ -225,24 +309,52 @@ impl<B: BV> Solver<'_, B> {
         self.assert(condition);
     }
 
-    fn preceding_assertions(&self) -> Exp<Sym> {
+    fn define_deferred_const(&mut self, exp: Exp<Sym>, info: SourceLoc) -> Sym {
+        #[cfg(test)]
+        return self.with_def_attrs(self.def_attrs.deferred_obligation(), |solver| solver.define_const(exp, info));
+        #[cfg(not(test))]
+        self.define_const(exp, info)
+    }
+
+    fn preceding_prefix(&mut self, info: SourceLoc) -> Sym {
         // 只取在本义务之前出现的断言；已提交的兄弟臂断言已带守卫。
         // 当前活动臂中的断言由本义务的完整guard限制，不能拿自己的c证明自己。
-        let state = self.deferred_assertions.as_ref().unwrap();
-        let mut preceding = Exp::Bool(true);
-        for event in &self.transaction_events[state.event_start..] {
-            if let Event::Smt(Def::Assert(exp), ..) = event {
-                let mut exit = false;
-                let _ = exp.map_var(&mut |v| {
-                    exit |= state.arm.exit_constraints.contains(v);
-                    Ok::<_, ()>(Exp::Var(*v))
-                });
-                if !exit {
-                    preceding = Exp::And(Box::new(preceding), Box::new(exp.clone()));
-                }
-            }
+        let end = self.transaction_events.len();
+        if self.deferred_assertions.as_ref().unwrap().arm.prefix_anchor.is_none() {
+            let sym = self.define_deferred_const(Exp::Bool(true), info);
+            let state = self.deferred_assertions.as_mut().unwrap();
+            state.arm.prefix_anchor = Some(sym);
+            state.prefix.anchor_event = Some(end);
         }
-        preceding
+        let state = self.deferred_assertions.as_mut().unwrap();
+        let prefix = &mut state.prefix;
+        // 活动臂的出口集合只增长。交付和重建入口时同时清空集合及缓存。
+        if prefix.exit_constraints_len != state.arm.exit_constraints.len() {
+            prefix.steps.clear();
+            prefix.scanned = state.event_start;
+            prefix.exit_constraints_len = state.arm.exit_constraints.len();
+        }
+        let mut sym = prefix.steps.last().map_or_else(|| state.arm.prefix_anchor.unwrap(), |step| step.sym);
+        for index in prefix.scanned..end {
+            let Event::Smt(Def::Assert(exp), ..) = &self.transaction_events[index] else { continue };
+            let markers = &self.deferred_assertions.as_ref().unwrap().arm.exit_constraints;
+            if !markers.is_empty()
+                && exp.subexpressions().any(|part| matches!(part, Exp::Var(v) if markers.contains(v)))
+            {
+                continue;
+            }
+            let conjunction = Exp::And(Box::new(Exp::Var(sym)), Box::new(exp.clone()));
+            let definition_event = self.transaction_events.len();
+            sym = self.define_deferred_const(conjunction, info);
+            self.deferred_assertions.as_mut().unwrap().prefix.steps.push(PrefixStep {
+                assertion_event: index,
+                definition_event,
+                sym,
+            });
+        }
+        // 本轮在末尾只追加定义，下轮从新事件起扫描。
+        self.deferred_assertions.as_mut().unwrap().prefix.scanned = self.transaction_events.len();
+        sym
     }
 
     /// 首次符号化/提升初始值的类型域事实，与假设断言成功分开。
@@ -431,3 +543,6 @@ impl<B: BV> Solver<'_, B> {
         Some(result)
     }
 }
+
+#[cfg(test)]
+mod tests;

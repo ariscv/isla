@@ -1,5 +1,6 @@
 //! 从普通任务入口核对两臂执行、事件、合并记录及可达返回值。
 use super::*;
+use crate::smt::SymRemap;
 use std::collections::BTreeSet;
 
 type Hook = Arc<dyn Fn(&str) -> Result<(), ExecError> + Send + Sync>;
@@ -9,6 +10,28 @@ struct Observation {
     records: Vec<String>,
     events: Vec<String>,
     results: BTreeSet<(bool, bool, bool)>,
+}
+
+fn observable_trace<'a>(
+    solver: &'a Solver<'_, B64>,
+) -> (SymRemap, Vec<(&'a Event<B64>, Option<&'a smtlib::Exp<Sym>>)>) {
+    let mut events: Vec<_> = solver.trace().events_with_guards_rev().collect();
+    let len = events.len();
+    events.retain(|(event, _)| !matches!(event, Event::Smt(_, attrs, _) if attrs.is_deferred_obligation()));
+    let remap = if len == events.len() {
+        SymRemap::default()
+    } else {
+        // 认证用定义由定向测试核对。其余事件按发布顺序为符号统一编号。
+        SymRemap::from_pairs(
+            events
+                .iter()
+                .rev()
+                .filter_map(|(event, _)| event.defines())
+                .enumerate()
+                .map(|(index, sym)| (sym, Sym::from_u32(u32::try_from(index).unwrap()))),
+        )
+    };
+    (remap, events)
 }
 
 fn diamond(workers: usize, enabled: bool, hook: Option<Hook>) -> (Vec<Observation>, serde_json::Value) {
@@ -231,6 +254,7 @@ fn diamond_case_repeated(
                 }
                 _ => panic!("菱形程序应正常完成或交付已认证的错误叶"),
             };
+            let (remap, events) = observable_trace(&solver);
             let records = frame
                 .region_merge_records
                 .iter()
@@ -238,6 +262,7 @@ fn diamond_case_repeated(
                     let parent = r
                         .parent_record
                         .map(|id| frame.region_merge_records.iter().position(|p| p.record_id == id).unwrap());
+                    let r = r.remap_symbols(&remap);
                     let values: BTreeSet<_> = r.value_symbols.iter().map(|s| s.as_u32()).collect();
                     let inputs: BTreeSet<_> = r.input_symbols.iter().map(|s| s.as_u32()).collect();
                     format!(
@@ -259,7 +284,10 @@ fn diamond_case_repeated(
                     )
                 })
                 .collect();
-            let events = solver.trace().events_with_guards_rev().map(|(e, g)| format!("{e:?}/{g:?}")).collect();
+            let events = events
+                .into_iter()
+                .map(|(e, g)| format!("{:?}/{:?}", remap.event(e), g.map(|g| remap.exp(g))))
+                .collect();
             let mut results = BTreeSet::new();
             use smtlib::Exp::{And, Bool, Eq, Var};
             for flag in [true, false] {
@@ -656,15 +684,15 @@ fn check_deferred_indices(nested: bool, name: &str) {
             usize::from(parallel) * (1 + usize::from(nested)),
             "B 必须被 A 实际导入"
         );
-        solver
-            .trace()
-            .events_with_guards_rev()
+        let (remap, events) = observable_trace(&solver);
+        events
+            .into_iter()
             .filter(|(e, _)| matches!(e, Event::Smt(..)))
-            .map(|(e, g)| format!("{e:?}/{g:?}"))
+            .map(|(e, g)| format!("{:?}/{:?}", remap.event(e), g.map(|g| remap.exp(g))))
             .collect::<Vec<_>>()
     };
     for safe in [true, false] {
-        assert_eq!(execute(false, safe), execute(true, safe), "逐项比较义务定义及其守卫");
+        assert_eq!(execute(false, safe), execute(true, safe), "逐项比较发布的 SMT 事件及其守卫");
     }
 }
 

@@ -572,6 +572,17 @@ impl DefAttrs {
         DefAttrs { attrs: self.attrs | 2 }
     }
 
+    /// 只供延后义务认证使用的定义。
+    #[cfg(test)]
+    fn deferred_obligation(self) -> Self {
+        DefAttrs { attrs: self.attrs | 4 }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_deferred_obligation(self) -> bool {
+        self.attrs & 4 != 0
+    }
+
     pub fn is_uninteresting(self) -> bool {
         self.attrs & 1 > 0
     }
@@ -3505,6 +3516,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let fd = FuncDecl::new(self.ctx, *v, &self.enums, arg_tys, result_ty, &self.symbol_namer);
                 let previous = self.func_decls.insert(*v, fd);
                 if previous.is_some() {
+                    self.invalidate_deferred_prefix();
                     self.knowledge.constrain();
                     self.clear_stashed_model();
                 }
@@ -3642,6 +3654,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 改绑可能改变缓冲断言的含义，清除已有见证。
         let previous = self.decls.insert(sym, binding);
         if previous.is_some() {
+            self.invalidate_deferred_prefix();
             self.knowledge.constrain();
             self.clear_stashed_model();
         }
@@ -5882,6 +5895,8 @@ mod transaction_tests;
 // 私有属性只通过缓存镜像受控进出，不向调用方暴露核心字段。
 impl From<DefAttrs> for crate::executor::path_cache::event::DefAttrs {
     fn from(value: DefAttrs) -> Self {
+        #[cfg(test)]
+        let value = DefAttrs { attrs: value.attrs & !4 };
         Self { bits: value.attrs }
     }
 }

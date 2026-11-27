@@ -320,6 +320,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             state.arm.obligations.truncate(savepoint.deferred_obligations_len);
             state.arm.input_facts.truncate(savepoint.deferred_input_facts_len);
         }
+        self.rewind_deferred_prefix(savepoint.events_len, true);
         if let Some(saved) = savepoint.path_account {
             crate::executor::stats::path_account::rollback(saved);
         }
@@ -350,6 +351,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.transaction_event_guards.clear();
             self.logical_arms.clear();
         }
+        self.rebase_deferred_assertions(savepoint.events_len);
     }
 
     pub fn transaction_invalid(&self) -> bool {
@@ -523,6 +525,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.index_published_suffix(start);
             self.last_committed_transaction = Some((savepoint.token, self.trace.head.len()));
             self.logical_arms.clear();
+            self.rebase_deferred_assertions(0);
         }
         // 内层提交保留定义、带条件事件与统计；父层回滚仍可完整撤销。
     }
@@ -543,6 +546,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.trace.event_guards.retain(|(index, _)| *index < prefix);
         self.trace.checkpoint(self.next_var);
         self.last_committed_transaction = None;
+        self.rebase_deferred_assertions(0);
         Some(groups)
     }
 
@@ -812,6 +816,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     fn guard_transaction_events(&mut self, start: usize, guard: &Exp<Sym>) {
         self.invalidate_error_snapshot(start);
+        self.rewind_deferred_prefix(start, false);
         if let Some(prefix) = &mut self.finite_prefix {
             prefix.guarded_suffix(start, self.transaction_conditions.len());
         }

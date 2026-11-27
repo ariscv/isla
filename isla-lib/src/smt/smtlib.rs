@@ -847,6 +847,77 @@ impl<'a, V: 'a> Exp<V> {
     }
 }
 
+impl<V> Exp<V> {
+    /// 遍历表达式本身及其子表达式，长链的遍历栈保存在堆上。
+    pub(crate) fn subexpressions(&self) -> impl Iterator<Item = &Self> {
+        use Exp::*;
+        let mut root = Some(self);
+        let mut pending = Vec::new();
+        std::iter::from_fn(move || {
+            let exp = root.take().or_else(|| pending.pop())?;
+            match exp {
+                Not(a)
+                | Bvnot(a)
+                | Bvneg(a)
+                | Extract(_, _, a)
+                | ZeroExtend(_, a)
+                | SignExtend(_, a)
+                | FPUnary(_, a) => pending.push(a),
+                Eq(a, b)
+                | Neq(a, b)
+                | And(a, b)
+                | Or(a, b)
+                | Bvand(a, b)
+                | Bvor(a, b)
+                | Bvxor(a, b)
+                | Bvnand(a, b)
+                | Bvnor(a, b)
+                | Bvxnor(a, b)
+                | Bvadd(a, b)
+                | Bvsub(a, b)
+                | Bvmul(a, b)
+                | Bvudiv(a, b)
+                | Bvsdiv(a, b)
+                | Bvurem(a, b)
+                | Bvsrem(a, b)
+                | Bvsmod(a, b)
+                | Bvult(a, b)
+                | Bvslt(a, b)
+                | Bvule(a, b)
+                | Bvsle(a, b)
+                | Bvuge(a, b)
+                | Bvsge(a, b)
+                | Bvugt(a, b)
+                | Bvsgt(a, b)
+                | Bvshl(a, b)
+                | Bvlshr(a, b)
+                | Bvashr(a, b)
+                | Concat(a, b)
+                | Select(a, b)
+                | FPBinary(_, a, b)
+                | FPRoundingUnary(_, a, b) => {
+                    pending.push(b);
+                    pending.push(a);
+                }
+                Ite(a, b, c) | Store(a, b, c) | FPRoundingBinary(_, a, b, c) => {
+                    pending.push(c);
+                    pending.push(b);
+                    pending.push(a);
+                }
+                FPfma(a, b, c, d) => {
+                    pending.push(d);
+                    pending.push(c);
+                    pending.push(b);
+                    pending.push(a);
+                }
+                App(_, args) | Distinct(args) => pending.extend(args.iter().rev()),
+                Var(_) | Bits(_) | Bits64(_) | Enum(_) | Bool(_) | FPConstant(..) | FPRoundingMode(_) => (),
+            }
+            Some(exp)
+        })
+    }
+}
+
 impl Exp<Sym> {
     pub fn clone_expand(&self, defs: &HashMap<Sym, &Exp<Sym>>) -> Self {
         self.map_var(&mut |v| {
@@ -862,92 +933,10 @@ impl Exp<Sym> {
         let cost_scope =
             crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Traverse);
         let _ = &cost_scope;
-        crate::executor::stats::region_cost::count(crate::executor::stats::region_cost::Category::Traverse, 1, 0);
-        use Exp::*;
-        match self {
-            Var(v) => {
-                vars.insert(*v);
-            }
-            Bits(_) | Bits64(_) | Enum(_) | Bool(_) | FPConstant(..) | FPRoundingMode(_) => (),
-            Not(exp)
-            | Bvnot(exp)
-            | Bvneg(exp)
-            | Extract(_, _, exp)
-            | ZeroExtend(_, exp)
-            | SignExtend(_, exp)
-            | FPUnary(_, exp) => exp.collect_variables(vars),
-            Eq(lhs, rhs)
-            | Neq(lhs, rhs)
-            | And(lhs, rhs)
-            | Or(lhs, rhs)
-            | Bvand(lhs, rhs)
-            | Bvor(lhs, rhs)
-            | Bvxor(lhs, rhs)
-            | Bvnand(lhs, rhs)
-            | Bvnor(lhs, rhs)
-            | Bvxnor(lhs, rhs)
-            | Bvadd(lhs, rhs)
-            | Bvsub(lhs, rhs)
-            | Bvmul(lhs, rhs)
-            | Bvudiv(lhs, rhs)
-            | Bvsdiv(lhs, rhs)
-            | Bvurem(lhs, rhs)
-            | Bvsrem(lhs, rhs)
-            | Bvsmod(lhs, rhs)
-            | Bvult(lhs, rhs)
-            | Bvslt(lhs, rhs)
-            | Bvule(lhs, rhs)
-            | Bvsle(lhs, rhs)
-            | Bvuge(lhs, rhs)
-            | Bvsge(lhs, rhs)
-            | Bvugt(lhs, rhs)
-            | Bvsgt(lhs, rhs)
-            | Bvshl(lhs, rhs)
-            | Bvlshr(lhs, rhs)
-            | Bvashr(lhs, rhs)
-            | Concat(lhs, rhs)
-            | FPBinary(_, lhs, rhs) => {
-                lhs.collect_variables(vars);
-                rhs.collect_variables(vars);
-            }
-            Ite(cond, then_exp, else_exp) => {
-                cond.collect_variables(vars);
-                then_exp.collect_variables(vars);
-                else_exp.collect_variables(vars)
-            }
-            App(_, args) => {
-                for exp in args {
-                    exp.collect_variables(vars)
-                }
-            }
-            Select(array, index) => {
-                array.collect_variables(vars);
-                index.collect_variables(vars);
-            }
-            Store(array, index, val) => {
-                array.collect_variables(vars);
-                index.collect_variables(vars);
-                val.collect_variables(vars);
-            }
-            Distinct(exps) => {
-                for exp in exps {
-                    exp.collect_variables(vars)
-                }
-            }
-            FPRoundingUnary(_, rm, exp) => {
-                rm.collect_variables(vars);
-                exp.collect_variables(vars);
-            }
-            FPRoundingBinary(_, rm, lhs, rhs) => {
-                rm.collect_variables(vars);
-                lhs.collect_variables(vars);
-                rhs.collect_variables(vars);
-            }
-            FPfma(rm, x, y, z) => {
-                rm.collect_variables(vars);
-                x.collect_variables(vars);
-                y.collect_variables(vars);
-                z.collect_variables(vars);
+        for exp in self.subexpressions() {
+            crate::executor::stats::region_cost::count(crate::executor::stats::region_cost::Category::Traverse, 1, 0);
+            if let Exp::Var(var) = exp {
+                vars.insert(*var);
             }
         }
     }
