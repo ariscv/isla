@@ -2,28 +2,28 @@
 use isla_lib::config::ExecutionLimitsConfig;
 
 const BOOL_OPTIONS: &[(&str, &str, &str)] = &[
-    ("partial_commit_unknown_z3", "partial-commit-unknown-z3", "嵌套区域遇到 Z3 未判定时在外层保留两个片段；默认关闭"),
-    ("partial_commit_z3_timeout", "partial-commit-z3-timeout", "嵌套区域遇到 Z3 超时时在外层保留两个片段；默认关闭"),
+    ("partial_commit_unknown_z3", "partial-commit-unknown-z3", "嵌套区域遇到 Z3 未判定时在外层保留两个片段；默认开启"),
+    ("partial_commit_z3_timeout", "partial-commit-z3-timeout", "嵌套区域遇到 Z3 超时时在外层保留两个片段；默认开启"),
     (
         "partial_commit_z3_resource_exhausted",
         "partial-commit-z3-resource-exhausted",
-        "嵌套区域遇到 Z3 资源耗尽时在外层保留两个片段；默认关闭",
+        "嵌套区域遇到 Z3 资源耗尽时在外层保留两个片段；默认开启",
     ),
     (
         "partial_commit_finite_domain",
         "partial-commit-finite-domain",
-        "嵌套区域遇到有限域推导不足时在外层保留两个片段；默认关闭",
+        "嵌套区域遇到有限域推导不足时在外层保留两个片段；默认开启",
     ),
     (
         "partial_commit_deferred_mode",
         "partial-commit-deferred-mode",
-        "嵌套区域遇到延后模式限制时在外层保留两个片段；默认关闭",
+        "嵌套区域遇到延后模式限制时在外层保留两个片段；默认开启",
     ),
-    ("partial_commit_retry_operand", "partial-commit-retry-operand", "操作数重试有互补守卫时在区域臂内分片，默认关闭"),
-    ("partial_commit_prefix", "partial-commit-prefix", "在当前区域保留已经验证的执行前缀，默认关闭"),
-    ("partial_commit_structure", "partial-commit-structure", "在区域结构屏障处保存前缀，默认关闭"),
-    ("partial_commit_state_effect", "partial-commit-state-effect", "在状态效应执行前保存前缀，默认关闭"),
-    ("partial_commit_control", "partial-commit-control", "在可恢复的控制指令前保存前缀，默认关闭"),
+    ("partial_commit_retry_operand", "partial-commit-retry-operand", "操作数重试有互补守卫时在区域臂内分片，默认开启"),
+    ("partial_commit_prefix", "partial-commit-prefix", "在当前区域保留已经验证的执行前缀，默认开启"),
+    ("partial_commit_structure", "partial-commit-structure", "在区域结构屏障处保存前缀，默认开启"),
+    ("partial_commit_state_effect", "partial-commit-state-effect", "在状态效应执行前保存前缀，默认开启"),
+    ("partial_commit_control", "partial-commit-control", "在可恢复的控制指令前保存前缀，默认开启"),
     ("symbolic_scalar_resolver", "symbolic-scalar-resolver", "使用随臂符号标量具体化，默认开启"),
     ("incremental_choice_dag", "region-incremental-choice-dag", "在当前臂复用增量选择图，默认关闭"),
     ("coi_query_slicing", "region-coi-query-slicing", "切片检查分支和出口可行性，默认关闭"),
@@ -237,7 +237,7 @@ mod tests {
         assert!(limits.path_merge.symbolic_scalar_resolver);
         assert!(limits.path_merge.loop_fold_shapes);
         assert!(limits.path_merge.prefix_compact);
-        assert!(!limits.path_merge.partial_commit_prefix);
+        assert!(limits.path_merge.partial_commit_prefix);
         assert!(!limits.path_merge.arms_as_tasks);
 
         cli(

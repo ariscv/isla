@@ -2795,8 +2795,16 @@ end_column = 0
             ("partial_commit_z3_resource_exhausted", Z3ResourceExhausted),
             ("partial_commit_deferred_mode", UnknownDeferredMode),
         ];
+        let defaults = RegionOptions::default();
+        for (_, reason) in switches {
+            assert!(reason.partial_commit(&defaults), "{reason:?}");
+        }
         for (field, enabled) in switches {
-            let config = merge_config(&format!("[execution_limits.path_merge]\n{field}=true")).unwrap();
+            let mut toml = String::from("[execution_limits.path_merge]\n");
+            for (switch, _) in switches {
+                toml.push_str(&format!("{switch}={}\n", switch == field));
+            }
+            let config = merge_config(&toml).unwrap();
             let options = RegionOptions::from_config(&config);
             for (_, reason) in switches {
                 assert_eq!(reason.partial_commit(&options), reason == enabled);
@@ -2808,13 +2816,13 @@ end_column = 0
 
     #[test]
     fn region_options_toml_accepts_switches_and_limits() {
-        assert!(!RegionOptions::default().partial_commit_retry_operand);
-        assert!(!RegionOptions::default().partial_commit_prefix);
-        assert!(!RegionOptions::default().partial_commit_structure);
-        assert!(!RegionOptions::default().partial_commit_state_effect);
-        assert!(!RegionOptions::default().partial_commit_control);
-        let retry = merge_config("[execution_limits.path_merge]\npartial_commit_retry_operand=true").unwrap();
-        assert!(RegionOptions::from_config(&retry).partial_commit_retry_operand);
+        assert!(RegionOptions::default().partial_commit_retry_operand);
+        assert!(RegionOptions::default().partial_commit_prefix);
+        assert!(RegionOptions::default().partial_commit_structure);
+        assert!(RegionOptions::default().partial_commit_state_effect);
+        assert!(RegionOptions::default().partial_commit_control);
+        let retry = merge_config("[execution_limits.path_merge]\npartial_commit_retry_operand=false").unwrap();
+        assert!(!RegionOptions::from_config(&retry).partial_commit_retry_operand);
         assert!(merge_config(
             "[execution_limits.path_merge]\ndefer_exit_check=true\npartial_commit_unknown_z3=true\nwitness_eval=true\n[execution_limits.solver]\nbool_proof_rlimit=1"
         )
@@ -2829,14 +2837,14 @@ end_column = 0
         assert!(config.path_merge.symbolic_scalar_resolver);
         assert!(config.path_merge.loop_fold_shapes);
         assert!(config.path_merge.prefix_compact);
-        assert!(!config.path_merge.partial_commit_prefix);
+        assert!(config.path_merge.partial_commit_prefix);
         assert!(!config.path_merge.arms_as_tasks);
 
         let options = RegionOptions::from_config(&config);
         assert!(options.symbolic_scalar_resolver);
         assert!(options.loop_fold_shapes);
         assert!(options.prefix_compact);
-        assert!(!options.partial_commit_prefix);
+        assert!(options.partial_commit_prefix);
     }
 
     #[test]
@@ -2947,16 +2955,16 @@ obligation_dump_dir = "obligations"
                 no_smt: true,
                 no_smt_keep_bool_proofs: false,
                 defer_exit_check: true,
-                partial_commit_finite_domain: false,
-                partial_commit_unknown_z3: false,
-                partial_commit_z3_timeout: false,
-                partial_commit_z3_resource_exhausted: false,
-                partial_commit_deferred_mode: false,
-                partial_commit_retry_operand: false,
-                partial_commit_prefix: false,
-                partial_commit_structure: false,
-                partial_commit_state_effect: false,
-                partial_commit_control: false,
+                partial_commit_finite_domain: true,
+                partial_commit_unknown_z3: true,
+                partial_commit_z3_timeout: true,
+                partial_commit_z3_resource_exhausted: true,
+                partial_commit_deferred_mode: true,
+                partial_commit_retry_operand: true,
+                partial_commit_prefix: true,
+                partial_commit_structure: true,
+                partial_commit_state_effect: true,
+                partial_commit_control: true,
                 lazy_z3_scope: true,
                 witness_eval: true,
                 prefix_compact: true,

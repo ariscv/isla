@@ -206,35 +206,20 @@ mod tests {
         assert_eq!(
             report(&options),
             json!({
-                "Indeterminate": false, "Limit": false, "NeedsConcretization": false,
+                "Indeterminate": true, "Limit": true, "NeedsConcretization": true,
+                "StateIncompatible": true, "Unsupported": true, "SemanticPolicy": true, "ProgramStop": false
+            })
+        );
+        options.partial_commit_prefix = false;
+        assert_eq!(
+            report(&options),
+            json!({
+                "Indeterminate": true, "Limit": true, "NeedsConcretization": true,
                 "StateIncompatible": false, "Unsupported": false, "SemanticPolicy": false, "ProgramStop": false
             })
         );
         options.partial_commit_prefix = true;
         assert_eq!(report(&options), report(&RegionOptions::default()));
-
-        options.partial_commit_prefix = false;
-        options.partial_commit_finite_domain = true;
-        options.partial_commit_z3_timeout = true;
-        options.partial_commit_retry_operand = true;
-        options.partial_commit_structure = true;
-        options.partial_commit_state_effect = true;
-        options.partial_commit_control = true;
-        assert_eq!(
-            report(&options),
-            json!({
-                "Indeterminate": true, "Limit": true, "NeedsConcretization": true,
-                "StateIncompatible": false, "Unsupported": false, "SemanticPolicy": false, "ProgramStop": false
-            })
-        );
-        options.partial_commit_prefix = true;
-        assert_eq!(
-            report(&options),
-            json!({
-                "Indeterminate": true, "Limit": true, "NeedsConcretization": true,
-                "StateIncompatible": true, "Unsupported": true, "SemanticPolicy": true, "ProgramStop": false
-            })
-        );
     }
 
     #[test]
