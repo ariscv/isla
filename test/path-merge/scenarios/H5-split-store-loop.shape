@@ -1,0 +1,2 @@
+(declare-const path_low (_ BitVec 2))
+true

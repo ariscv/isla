@@ -1,0 +1,39 @@
+// --- TOML
+// title = "零至三次迭代之后执行公共尾段"
+// intent = "二位输入直接指定迭代次数。每轮留下独立 RAM 写，所有输入均执行同一尾段。"
+// inputs = { path_n = 2 }
+// sequential_ram = true
+// expect_paths_unmerged = 4
+// expect_paths_merged = 1
+// tail_function = "loop_tail"
+// must_merge = "无回跳预算时，四个正常出口共用一条路径和一次尾段推演。"
+// expected_outcomes = [
+//   { input = [0], values = { out_value = "#b00" }, writes = [{ address = "0x50ff", bytes = 1, data = "0x5f" }] },
+//   { input = [1], values = { out_value = "#b01" }, writes = [{ address = "0x5000", bytes = 1, data = "0x51" }, { address = "0x50ff", bytes = 1, data = "0x5f" }] },
+//   { input = [2], values = { out_value = "#b10" }, writes = [{ address = "0x5000", bytes = 1, data = "0x51" }, { address = "0x5001", bytes = 1, data = "0x51" }, { address = "0x50ff", bytes = 1, data = "0x5f" }] },
+//   { input = [3], values = { out_value = "#b11" }, writes = [{ address = "0x5000", bytes = 1, data = "0x51" }, { address = "0x5001", bytes = 1, data = "0x51" }, { address = "0x5002", bytes = 1, data = "0x51" }, { address = "0x50ff", bytes = 1, data = "0x5f" }] },
+// ]
+// ---
+default Order dec
+$include <prelude.sail>
+
+val store = {c: "platform_write_mem"} : (unit, int, bits(64), int(1), bits(8)) -> bool
+register path_n : bits(2)
+register out_value : bits(2)
+
+function loop_tail(n : bits(2)) -> bits(2) = {
+  let _ = store((), 64, 0x00000000000050FF, 1, 0x5F);
+  n
+}
+
+function prop(n : bits(2)) -> bool = {
+  path_n = n;
+  let 'count = unsigned(n);
+  var i : bits(2) = 0b00;
+  while unsigned(i) < count do {
+    let _ = store((), 64, 0x0000000000005000 + sail_zero_extend(i, 64), 1, 0x51);
+    i = i + 0b01
+  };
+  out_value = loop_tail(i);
+  out_value == n
+}
