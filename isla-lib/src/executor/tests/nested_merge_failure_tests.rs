@@ -466,6 +466,13 @@ fn nested_failure_defer_and_immediate_control() {
 
 #[test]
 fn unknown_z3_nested_arm_keeps_root_and_survivor() {
+    if !super::region_merge_tests::run_in_diagnostics_process(concat!(
+        module_path!(),
+        "::unknown_z3_nested_arm_keeps_root_and_survivor"
+    )) {
+        return;
+    }
+    RegionOptions { partial_commit_unknown_z3: false, ..Default::default() }.configure();
     for strategy in strategies() {
         let mut shared = empty_shared_state();
         shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
@@ -498,6 +505,13 @@ fn unknown_z3_nested_arm_keeps_root_and_survivor() {
 
 #[test]
 fn unknown_z3_nested_arm_panics_in_both_organizers() {
+    if !super::region_merge_tests::run_in_diagnostics_process(concat!(
+        module_path!(),
+        "::unknown_z3_nested_arm_panics_in_both_organizers"
+    )) {
+        return;
+    }
+    RegionOptions { partial_commit_unknown_z3: false, ..Default::default() }.configure();
     for strategy in strategies() {
         let mut shared = empty_shared_state();
         shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));

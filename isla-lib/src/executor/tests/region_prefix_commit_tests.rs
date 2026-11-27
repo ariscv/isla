@@ -455,12 +455,17 @@ fn prefix_routes_all_rejection_reasons_at_a_safe_instruction_boundary() {
 }
 
 #[test]
-fn prefix_disabled_by_default_replays_the_root() {
-    if !run_in_diagnostics_process(concat!(module_path!(), "::prefix_disabled_by_default_replays_the_root")) {
+fn prefix_replays_the_root_when_disabled() {
+    if !run_in_diagnostics_process(concat!(module_path!(), "::prefix_replays_the_root_when_disabled")) {
         return;
     }
-    crate::config::RegionOptions { defer_exit_check: true, partial_commit_deferred_mode: true, ..Default::default() }
-        .configure();
+    crate::config::RegionOptions {
+        defer_exit_check: true,
+        partial_commit_deferred_mode: true,
+        partial_commit_prefix: false,
+        ..Default::default()
+    }
+    .configure();
     run_deep_region_test(|| check_direct_cut(CutCase::Disabled));
 }
 

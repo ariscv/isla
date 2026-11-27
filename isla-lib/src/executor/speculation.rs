@@ -360,15 +360,28 @@ mod tests {
         ];
         let reasons: Vec<_> =
             categories.iter().flat_map(|(_, reasons)| reasons.iter()).chain(&excluded).copied().collect();
-        let master = RegionOptions { partial_commit_prefix: true, ..RegionOptions::default() };
+        let disabled = RegionOptions {
+            partial_commit_prefix: false,
+            partial_commit_finite_domain: false,
+            partial_commit_unknown_z3: false,
+            partial_commit_z3_timeout: false,
+            partial_commit_z3_resource_exhausted: false,
+            partial_commit_deferred_mode: false,
+            partial_commit_retry_operand: false,
+            partial_commit_structure: false,
+            partial_commit_state_effect: false,
+            partial_commit_control: false,
+            ..Default::default()
+        };
+        let master = RegionOptions { partial_commit_prefix: true, ..disabled.clone() };
         for reason in &reasons {
-            assert!(!reason.verified_prefix(&RegionOptions::default()), "{reason:?}");
+            assert!(!reason.verified_prefix(&disabled), "{reason:?}");
             assert!(!reason.verified_prefix(&master), "{reason:?}");
-            assert!(!reason.split_admission(&RegionOptions::default()), "{reason:?}");
+            assert!(!reason.split_admission(&disabled), "{reason:?}");
             assert!(!reason.split_admission(&master), "{reason:?}");
         }
         for (enable, accepted) in categories {
-            let mut options = RegionOptions::default();
+            let mut options = disabled.clone();
             enable(&mut options);
             for reason in &reasons {
                 assert!(!reason.verified_prefix(&options), "{reason:?}");

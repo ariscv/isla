@@ -193,15 +193,34 @@ fn symbolic_finite_domain_unknown_reports_error_and_does_not_certify() {
 
 #[test]
 fn symbolic_finite_domain_region_preserves_retry_and_rollback() {
-    if !run_in_diagnostics_process(concat!(
+    if run_in_diagnostics_process(concat!(
         module_path!(),
         "::symbolic_finite_domain_region_preserves_retry_and_rollback"
     )) {
-        return;
+        check_region_retry_and_rollback(true);
     }
-    crate::config::RegionOptions { symbolic_scalar_resolver: false, ..Default::default() }.configure();
+}
+
+#[test]
+fn symbolic_finite_domain_region_rejects_retry_when_partial_commit_is_disabled() {
+    if run_in_diagnostics_process(concat!(
+        module_path!(),
+        "::symbolic_finite_domain_region_rejects_retry_when_partial_commit_is_disabled"
+    )) {
+        check_region_retry_and_rollback(false);
+    }
+}
+
+fn check_region_retry_and_rollback(partial_commit: bool) {
+    use crate::config::{MergeMode, RegionOptions};
     use crate::smt::FiniteDomain;
     use symbolic_length::ValueRetry;
+    let mut options = RegionOptions { symbolic_scalar_resolver: false, ..Default::default() };
+    if !partial_commit {
+        options.partial_commit_retry_operand = false;
+    }
+    options.configure();
+
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let mut cfg = Config::new();
     cfg.solver_options.no_smt = true;
@@ -209,35 +228,23 @@ fn symbolic_finite_domain_region_preserves_retry_and_rollback() {
     let context = Context::new(cfg);
     let mut solver = Solver::<B64>::new(&context);
     let symbol = solver.declare_bitvector(64, info());
-    let mut frame = make_frame(vec![Instr::End]);
-    frame.region_execution = Some(region_merge::RegionExecution {
-        remote_cancel: None,
-        region: Arc::new(crate::ir::regions::Region {
-            branch_pc: 0,
-            has_back_edge: false,
-            join: crate::ir::regions::RegionPoint::Instruction(0),
-            nodes: Default::default(),
-            kind: crate::ir::regions::RegionKind::Reconvergent,
-            local_variables: Default::default(),
-        }),
-        entry_depth: 0,
-        catch_return: None,
-        write_depth: 0,
-        depth: 1,
-        remaining: None,
-        iteration_budget: None,
-        additional_fragments: None,
-        mode: crate::config::MergeMode::Adaptive,
-        origin: (frame.function_name, 0, info()),
-        pending_branch: None,
-        verified_prefix: None,
-    });
+    let condition = solver.declare_const(smtlib::Ty::Bool, info());
+    let guard = Formula::Var(condition);
 
     let shared = empty_shared_state();
-    let state = TaskState::new();
+    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let frame = make_frame(vec![
+        Instr::Jump(super::region_merge_tests::input(0), 2, info()),
+        Instr::Goto(3),
+        Instr::Goto(3),
+        Instr::End,
+    ]);
+    let summaries = region_summary::function_effect_summaries(&shared, false);
+    let region = region_merge::region(&frame, &shared, &summaries, false).unwrap();
+    let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, &state, info());
     let queue = Worker::new_lifo();
     let mut fraction = Fraction::one();
-    let mut retry = |solver: &mut Solver<B64>| {
+    let mut retry = |solver: &mut Solver<B64>, arm: &mut LocalFrame<'static, B64>| {
         symbolic_length::fork_symbolic_value(
             symbol,
             None,
@@ -248,48 +255,82 @@ fn symbolic_finite_domain_region_preserves_retry_and_rollback() {
             &mut fraction,
             None,
             &SingleForkSink { queue: &queue },
-            &mut frame,
+            arm,
             &state,
             solver,
             &shared,
         )
     };
 
-    // 同一个消费者在有 Z3 的延后区域内也能区分推导不足与普通必需查询。
+    // 与实际区域一致，各求解器在根事务内分配逻辑臂，并在带守卫的臂保存点内运行。
     let mut config = Config::new();
     config.solver_options.finite_domain_enumeration = true;
     let query_context = Context::new(config);
     let mut query_solver = Solver::<B64>::new(&query_context);
     assert_eq!(query_solver.declare_bitvector(64, info()), symbol);
-    let tx = query_solver.start_transaction();
+    assert_eq!(query_solver.declare_const(smtlib::Ty::Bool, info()), condition);
+    let root = query_solver.start_transaction();
+    let owner = query_solver.new_logical_arm(query_solver.current_logical_arm());
+    let mut arm = region_engine::branch_arm(&base, 2, guard.clone(), owner);
+    let tx = query_solver.start_transaction_with_guard(Some(guard.clone()));
     let before = crate::smt::test_query_count();
-    query_solver.with_deferred_region_queries(|solver| {
-        let Err(missing) = retry(solver) else { panic!("无有限域的延后枚举必须拒绝") };
-        assert_eq!(missing.rejection_reason(), Some(SpeculativeRejectReason::UnknownFiniteDomain));
-        assert_eq!(missing.query_failure().unwrap().diagnostic()["symbol"], symbol.as_u32());
-        let mandatory = solver.check_sat(info()).is_sat().unwrap_err();
-        assert_eq!(mandatory.rejection_reason(), Some(SpeculativeRejectReason::UnknownDeferredMode));
+    query_solver.with_logical_arm(owner, |solver| {
+        // 同一个消费者在有 Z3 的延后区域内区分推导不足与普通必需查询。
+        solver.with_deferred_region_queries(|solver| {
+            let Err(missing) = retry(solver, &mut arm) else { panic!("无有限域的延后枚举必须拒绝") };
+            assert_eq!(missing.rejection_reason(), Some(SpeculativeRejectReason::UnknownFiniteDomain));
+            assert_eq!(missing.query_failure().unwrap().diagnostic()["symbol"], symbol.as_u32());
+            let mandatory = solver.check_sat(info()).is_sat().unwrap_err();
+            assert_eq!(mandatory.rejection_reason(), Some(SpeculativeRejectReason::UnknownDeferredMode));
+        });
+        solver.rollback_transaction(tx);
     });
-    query_solver.rollback_transaction(tx);
+    query_solver.rollback_transaction(root);
     assert_eq!(crate::smt::test_query_count(), before);
-    let tx = solver.start_transaction();
-    four_lengths(&mut solver, symbol);
+
+    let root = solver.start_transaction();
+    let owner = solver.new_logical_arm(solver.current_logical_arm());
+    let mut arm = region_engine::branch_arm(&base, 2, guard.clone(), owner);
+    let arm_tx = solver.start_transaction_with_guard(Some(guard.clone()));
     let start = crate::smt::test_query_count();
-    assert!(matches!(
-        retry(&mut solver),
-        Err(ExecError::SpeculativeReject { reason: SpeculativeRejectReason::RetryOperand, .. })
-    ));
-    let inner = solver.start_transaction_with_guard(Some(equal(symbol, 4)));
-    assert!(matches!(retry(&mut solver), Ok(ValueRetry::Unique)));
-    let zeros = primop::unary_primops::<B64>()["zeros"];
-    assert_eq!(zeros(Val::Symbolic(symbol), &mut solver, info()).unwrap(), Val::Bits(B64::zeros(4)));
-    solver.rollback_transaction(inner);
-    assert!(matches!(solver.finite_domain(symbol), FiniteDomain::Known(values) if values.len() == 4));
-    solver.rollback_transaction(tx);
-    assert!(matches!(solver.finite_domain(symbol), FiniteDomain::Unknown));
-    let after = solver.start_transaction_with_guard(Some(equal(symbol, 9)));
-    assert_eq!(zeros(Val::Symbolic(symbol), &mut solver, info()).unwrap(), Val::Bits(B64::zeros(9)));
-    solver.rollback_transaction(after);
+    solver.with_logical_arm(owner, |solver| {
+        let tx = solver.start_transaction();
+        four_lengths(solver, symbol);
+        let result = retry(solver, &mut arm);
+        if partial_commit {
+            assert!(matches!(result, Ok(ValueRetry::Forked)));
+            let arrivals = std::mem::take(&mut arm.region_arrivals);
+            let [selected, remaining] = arrivals.as_slice() else { panic!("重试必须保存两个互补片段") };
+            let selected_guard = equal(symbol, 1);
+            let remaining_guard = Formula::Neq(Box::new(Formula::Var(symbol)), Box::new(smtlib::bits64(1, 64)));
+            assert_ne!(selected.region_arm.unwrap(), remaining.region_arm.unwrap());
+            for (part, branch_guard) in [(selected, selected_guard), (remaining, remaining_guard)] {
+                assert_ne!(part.region_arm.unwrap(), owner);
+                assert_eq!(part.pc, arm.pc);
+                let access = part.local_state.speculative_access.as_ref().unwrap();
+                assert_eq!(access.guard, Some(Formula::And(Box::new(guard.clone()), Box::new(branch_guard))));
+            }
+        } else {
+            assert!(matches!(
+                result,
+                Err(ExecError::SpeculativeReject { reason: SpeculativeRejectReason::RetryOperand, .. })
+            ));
+            assert!(arm.region_arrivals.is_empty());
+        }
+        let inner = solver.start_transaction_with_guard(Some(equal(symbol, 4)));
+        assert!(matches!(retry(solver, &mut arm), Ok(ValueRetry::Unique)));
+        let zeros = primop::unary_primops::<B64>()["zeros"];
+        assert_eq!(zeros(Val::Symbolic(symbol), solver, info()).unwrap(), Val::Bits(B64::zeros(4)));
+        solver.rollback_transaction(inner);
+        assert!(matches!(solver.finite_domain(symbol), FiniteDomain::Known(values) if values.len() == 4));
+        solver.rollback_transaction(tx);
+        assert!(matches!(solver.finite_domain(symbol), FiniteDomain::Unknown));
+        let after = solver.start_transaction_with_guard(Some(equal(symbol, 9)));
+        assert_eq!(zeros(Val::Symbolic(symbol), solver, info()).unwrap(), Val::Bits(B64::zeros(9)));
+        solver.rollback_transaction(after);
+        solver.rollback_transaction(arm_tx);
+    });
+    solver.rollback_transaction(root);
     assert!(queue.is_empty());
     assert!(fraction.is_one());
     assert_eq!(crate::smt::test_query_count() - start, 0);

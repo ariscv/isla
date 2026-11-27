@@ -1514,7 +1514,11 @@ fn region_merge_force_process_failure_and_off_conflict() {
 
 #[test]
 fn region_merge_policy_inheritance_and_global_off() {
-    use crate::config::MergeMode;
+    if !run_in_diagnostics_process(concat!(module_path!(), "::region_merge_policy_inheritance_and_global_off")) {
+        return;
+    }
+    use crate::config::{MergeMode, RegionOptions};
+    RegionOptions { partial_commit_control: false, ..Default::default() }.configure();
     for (outer, inner, expected) in
         [(MergeMode::Adaptive, Some(MergeMode::Off), 3), (MergeMode::Adaptive, None, 1), (MergeMode::Force, None, 1)]
     {
@@ -6116,13 +6120,9 @@ fn check_region_util_depth(mode: String) {
     assert_eq!(forked.len(), 41);
     let depth = merged.iter().flat_map(|p| p.records.iter()).map(|r| r.depth).max().unwrap();
     eprintln!("模式={mode} 普通路径={} 合并路径={} 最大深度={depth}", forked.len(), merged.len());
-    if mode == "16" || mode == "32" {
-        assert!(merged.len() > 1);
-        assert!(depth <= mode.parse::<usize>().unwrap());
-    } else {
-        assert_eq!(merged.len(), 1);
-        assert_eq!(depth, 40);
-    }
+    // 达到深度上限时，父区域仍可保留前缀并汇合所有输入。
+    assert_eq!(merged.len(), 1);
+    assert_eq!(depth, options.merge_depth_limit().unwrap_or(40).min(40));
 }
 
 #[test]
