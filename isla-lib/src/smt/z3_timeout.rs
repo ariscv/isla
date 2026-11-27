@@ -5,6 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::convert::TryInto;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -126,6 +127,9 @@ pub(super) fn program_call<T>(context: Z3_context, call: impl FnOnce() -> T) -> 
 
 fn solver_check(context: Z3_context, solver: Z3_solver, assumptions: &[Z3_ast], count: u32) -> Z3_lbool {
     program_call(context, || unsafe {
+        if let Some(counter) = NATIVE_CHECK_COUNT.get() {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
         if assumptions.is_empty() {
             Z3_solver_check(context, solver)
         } else {
@@ -133,6 +137,18 @@ fn solver_check(context: Z3_context, solver: Z3_solver, assumptions: &[Z3_ast], 
         }
     })
     .unwrap_or(z3_sys::Z3_L_UNDEF)
+}
+
+static NATIVE_CHECK_COUNT: OnceLock<AtomicU64> = OnceLock::new();
+
+/// 为一次独立执行启用原生 Z3 检查计数，覆盖所有工作线程。
+pub fn enable_native_check_count() {
+    assert!(NATIVE_CHECK_COUNT.set(AtomicU64::new(0)).is_ok(), "原生检查计数只能启用一次");
+}
+
+/// 读取被测执行的原生检查次数，计算点在 FFI 调用前。
+pub fn native_check_count() -> u64 {
+    NATIVE_CHECK_COUNT.get().expect("须先启用原生检查计数").load(Ordering::Relaxed)
 }
 
 static OPERATION_TIMEOUT: OnceLock<Option<Duration>> = OnceLock::new();

@@ -4479,6 +4479,8 @@ pub fn path_smt_stats() -> crate::timeout::SmtCallStats {
     z3_timeout::path_smt_stats()
 }
 
+pub use z3_timeout::{enable_native_check_count, native_check_count};
+
 /// 恢复某条已调度路径的 SMT 统计快照。
 pub fn restore_path_smt_stats(stats: crate::timeout::SmtCallStats) {
     z3_timeout::restore_path_smt_stats(stats)

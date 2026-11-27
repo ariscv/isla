@@ -27,8 +27,10 @@ pub fn add_options(opts: &mut getopts::Options) {
     opts.optopt("", "dump-assertions", "将失败断言的守卫和观测寄存器写入 JSON", "<文件>");
     opts.optflag("", "reverse-region-ready", "逆转同一分叉片段的就绪顺序");
     opts.optflag("", "observe-assertion-failures", "将可达断言失败导出为独立场景终态");
+    opts.optflag("", "observe-uncaught-exceptions", "将未捕获的 Sail 异常导出为独立场景终态");
     opts.optflag("", "sequential-ram", "用顺序字节数组建模 RAM 读写");
     opts.optflag("", "scenario-observations", "在路径 JSON 中保留场景观测、访存和寄存器读事件");
+    opts.optopt("", "scenario-stats", "输出被测执行的区域尝试数和原生 Z3 检查数", "<文件>");
     opts.optopt("", "merge-diagnostics", "输出区域合并诊断，默认 off", "off|summary|detail");
 }
 
@@ -41,6 +43,8 @@ pub struct PathOptions {
     sequential_ram: bool,
     reverse_region_ready: bool,
     observe_assertion_failures: bool,
+    observe_uncaught_exceptions: bool,
+    scenario_stats: Option<PathBuf>,
 }
 
 impl PathOptions {
@@ -52,8 +56,12 @@ impl PathOptions {
         let dump_assertions = matches.opt_str("dump-assertions").map(PathBuf::from);
         let scenario_observations = matches.opt_present("scenario-observations");
         let observe_assertion_failures = matches.opt_present("observe-assertion-failures");
+        let observe_uncaught_exceptions = matches.opt_present("observe-uncaught-exceptions");
         if observe_assertion_failures && !scenario_observations {
             return Err("--observe-assertion-failures 需要 --scenario-observations".into());
+        }
+        if observe_uncaught_exceptions && !scenario_observations {
+            return Err("--observe-uncaught-exceptions 需要 --scenario-observations".into());
         }
         if scenario_observations && dump.is_none() {
             return Err("--scenario-observations 需要 --dump-paths".to_string());
@@ -74,6 +82,8 @@ impl PathOptions {
             sequential_ram: matches.opt_present("sequential-ram"),
             reverse_region_ready: matches.opt_present("reverse-region-ready"),
             observe_assertion_failures,
+            observe_uncaught_exceptions,
+            scenario_stats: matches.opt_str("scenario-stats").map(PathBuf::from),
         })
     }
 
@@ -101,6 +111,10 @@ impl PathOptions {
     }
 
     pub fn run<'ir, B: BV>(&self, threads: usize, task: Task<'ir, '_, B>, shared: &SharedState<'ir, B>) -> i32 {
+        if self.scenario_stats.is_some() {
+            assert!(shared.execution_stats.enabled(), "--scenario-stats 需要 ISLA_STATS=1");
+            isla_lib::smt::enable_native_check_count();
+        }
         let (passed, path_status) = if self.expected.is_none() && !self.print && self.dump.is_none() {
             let result = Arc::new(AtomicBool::new(true));
             executor::start_multi(threads, None, vec![task], shared, result.clone(), &executor::all_unsat_collector);
@@ -116,10 +130,24 @@ impl PathOptions {
                 assertions: self.dump_assertions.as_ref().map(|_| Mutex::new(Vec::new())),
                 scenario_observations: self.scenario_observations,
                 observe_assertion_failures: self.observe_assertion_failures,
+                observe_uncaught_exceptions: self.observe_uncaught_exceptions,
             });
             executor::start_multi(threads, None, vec![task], shared, collected.clone(), &collect_path);
             (collected.passed.load(Ordering::Acquire), self.report(&collected))
         };
+        if let Some(file) = &self.scenario_stats {
+            let data = serde_json::json!({
+                "region_attempts": shared.execution_stats.merge_json()["attempts"],
+                "native_z3_checks": isla_lib::smt::native_check_count(),
+            });
+            let result = File::create(file)
+                .map_err(serde_json::Error::io)
+                .and_then(|file| serde_json::to_writer_pretty(file, &data));
+            if let Err(error) = result {
+                eprintln!("无法写入场景计数 JSON {}：{error}", file.display());
+                return 3;
+            }
+        }
         println!("{}", if passed { "ok" } else { "fail" });
         if path_status == 0 {
             i32::from(!passed)
@@ -195,11 +223,19 @@ struct PathSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     terminal: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    exception: Option<ExceptionSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     memory_events: Option<Vec<MemoryEvent>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory_event_guards: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     register_reads: Option<Vec<RegisterRead>>,
+}
+
+#[derive(Serialize)]
+struct ExceptionSummary {
+    constructor: String,
+    payload: String,
 }
 
 #[derive(Serialize)]
@@ -230,6 +266,7 @@ struct PathResults {
     assertions: Option<Mutex<Vec<PathSummary>>>,
     scenario_observations: bool,
     observe_assertion_failures: bool,
+    observe_uncaught_exceptions: bool,
 }
 
 fn value_expression<B: BV>(
@@ -352,6 +389,17 @@ fn path_summary<B: BV>(
             .map(|(name, register)| (name, value_expression(&register.initialization(), solver, shared, &mut observed)))
             .collect()
     });
+    let exception = if scenario_observations && matches!(value, Val::Poison) {
+        let (Val::Ctor(name, payload), _) = frame.get_exception().expect("异常出口须保留异常值") else {
+            panic!("可观测异常须保留单一的 Sail 构造子");
+        };
+        Some(ExceptionSummary {
+            constructor: zencode::decode(shared.symtab.to_str(*name)),
+            payload: value_expression(payload, solver, shared, &mut observed),
+        })
+    } else {
+        None
+    };
     let return_value = value_expression(value, solver, shared, &mut observed);
     let mut guard = Vec::new();
     solver.write_smtlib(&mut guard).unwrap();
@@ -362,7 +410,8 @@ fn path_summary<B: BV>(
         register_writes,
         register_values,
         register_initialized,
-        terminal: None,
+        terminal: exception.as_ref().map(|_| "uncaught_exception"),
+        exception,
         memory_events,
         memory_event_guards,
         register_reads,
@@ -407,8 +456,17 @@ fn collect_path<'ir, B: BV>(
 ) {
     match &result {
         Ok((Run::Finished(value), frame)) => {
+            let poison = collected.scenario_observations && matches!(value, Val::Poison);
+            if poison && (!collected.observe_uncaught_exceptions || frame.get_exception().is_none()) {
+                eprintln!("场景遇到未登记的异常或无值终态：{:?}", frame.get_exception());
+                collected.incomplete.store(true, Ordering::Release);
+                return;
+            }
             match if collected.scenario_observations && solver.coi_query_slicing_enabled() {
                 let mut symbols = value.symbolic_variables();
+                if poison {
+                    frame.get_exception().unwrap().0.collect_symbolic_variables(&mut symbols);
+                }
                 for (_, register) in frame.regs().iter() {
                     register.collect_symbolic_variables(&mut symbols);
                 }
@@ -432,6 +490,9 @@ fn collect_path<'ir, B: BV>(
                     eprintln!("路径求解失败：{error}");
                     collected.incomplete.store(true, Ordering::Release);
                 }
+            }
+            if poison {
+                return;
             }
         }
         Ok((Run::Dead, _)) => (),
