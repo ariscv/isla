@@ -472,64 +472,52 @@ unsafe fn missing_scalars(ctx: &Context, model: Z3_model, root: Z3_ast) -> Optio
     Some(decls)
 }
 pub(super) struct Token {
-    metadata: serde_json::Value,
+    probe: Probe,
     evaluation: serde_json::Value,
-    local_completion: Option<serde_json::Value>,
     started: Instant,
+}
+enum Probe {
+    Region { metadata: serde_json::Value, local_completion: Option<serde_json::Value> },
+    Depth0 { source: SourceLoc, operation: SmtOperation, purpose: &'static str },
 }
 impl Token {
     pub fn finish(self, result: Z3_lbool) {
+        let seconds = self.started.elapsed().as_secs_f64();
         let claim = self.evaluation["sat_claim"].as_bool().unwrap();
-        let local_claim = self
-            .local_completion
-            .as_ref()
-            .is_some_and(|d| d["class"] == "A_new_variables" || d["class"] == "already_satisfied");
-        let row = serde_json::json!({"local_completion":self.local_completion,"local_false_sat":local_claim && result==Z3_L_FALSE,"kind":"region_witness_shadow","query":self.metadata,"evaluation":self.evaluation,"native_result":if result==Z3_L_TRUE{"sat"}else if result==Z3_L_FALSE{"unsat"}else{"unknown"},"native_milliseconds":self.started.elapsed().as_secs_f64()*1000.0,"false_sat":claim && result==Z3_L_FALSE});
-        eprintln!("{row}");
-        assert!(!((claim || local_claim) && result == Z3_L_FALSE), "影子见证判SAT而原Z3判UNSAT，必须停止实验");
+        let native_result = if result == Z3_L_TRUE {
+            "sat"
+        } else if result == Z3_L_FALSE {
+            "unsat"
+        } else {
+            "unknown"
+        };
+        match self.probe {
+            Probe::Region { metadata, local_completion } => {
+                let local_claim = local_completion
+                    .as_ref()
+                    .is_some_and(|d| d["class"] == "A_new_variables" || d["class"] == "already_satisfied");
+                let row = serde_json::json!({"local_completion":local_completion,"local_false_sat":local_claim && result==Z3_L_FALSE,"kind":"region_witness_shadow","query":metadata,"evaluation":self.evaluation,"native_result":native_result,"native_milliseconds":seconds*1000.0,"false_sat":claim && result==Z3_L_FALSE});
+                eprintln!("{row}");
+                assert!(!((claim || local_claim) && result == Z3_L_FALSE), "影子见证判SAT而原Z3判UNSAT，必须停止实验");
+            }
+            Probe::Depth0 { source, operation, purpose } => {
+                // 到限后仍结算已发出的查询，中断结果计为 unknown。
+                crate::log::with_path_account(|| {
+                    let row = serde_json::json!({
+                        "kind": "depth0_check", "source": source,
+                        "operation": format!("{operation:?}"), "purpose": purpose,
+                        "pool_claim": claim, "pool_size": self.evaluation["pool_size"],
+                        "eval_ms": self.evaluation["eval_milliseconds"],
+                        "native_result": native_result, "seconds": seconds,
+                    });
+                    eprintln!("{row}");
+                });
+            }
+        }
     }
 }
 impl<'ctx, B: BV> Solver<'ctx, B> {
-    /// 不使用旧模型的有效标记：每次重新核验真实断言及全部缓冲条件。
-    pub(super) fn witness_fast_sat(&mut self, assumptions: &[Z3_ast], entry_branch: bool) -> bool {
-        // 顶层分支也能使用更早的见证；与臂内一样，命中前核验完整前提。
-        if !entry_branch && (!fast_enabled() || self.transaction_depth() == 0) {
-            return false;
-        }
-        let metadata = crate::executor::stats::region_progress::query_metadata();
-        unsafe {
-            let assertions = Z3_solver_get_assertions(self.ctx.z3_ctx, self.z3_solver);
-            Z3_ast_vector_inc_ref(self.ctx.z3_ctx, assertions);
-            let mut terms = (0..Z3_ast_vector_size(self.ctx.z3_ctx, assertions))
-                .map(|i| Z3_ast_vector_get(self.ctx.z3_ctx, assertions, i))
-                .collect::<Vec<_>>();
-            terms.extend_from_slice(assumptions);
-            let (evaluation, model) = self.shadow_witnesses.prove(&terms);
-            Z3_ast_vector_dec_ref(self.ctx.z3_ctx, assertions);
-            let Some(mut model) = model else {
-                return false;
-            };
-            self.clear_stashed_model();
-            self.stashed_model = Some(model.model);
-            self.shadow_witnesses.remember(model.model);
-            model.model = std::ptr::null_mut();
-            self.knowledge.sat = true;
-            self.last_check_sat = true;
-            self.asserts_since_check = 0;
-            if let Some(metadata) = metadata {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"kind":"region_witness_fast","query":metadata,"evaluation":evaluation})
-                );
-            }
-            true
-        }
-    }
-    pub(super) fn shadow_probe(&self, solver: Z3_solver, assumptions: &[Z3_ast]) -> Option<Token> {
-        if !shadow_enabled() && !local_shadow_enabled() {
-            return None;
-        }
-        let metadata = crate::executor::stats::region_progress::query_metadata()?;
+    fn with_witness_terms<T>(&self, solver: Z3_solver, assumptions: &[Z3_ast], run: impl FnOnce(&[Z3_ast]) -> T) -> T {
         unsafe {
             let assertions = Z3_solver_get_assertions(self.ctx.z3_ctx, solver);
             Z3_ast_vector_inc_ref(self.ctx.z3_ctx, assertions);
@@ -537,12 +525,63 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 .map(|i| Z3_ast_vector_get(self.ctx.z3_ctx, assertions, i))
                 .collect::<Vec<_>>();
             terms.extend_from_slice(assumptions);
-            let evaluation = self.shadow_witnesses.evaluate(&terms);
-            let local_completion = local_shadow_enabled()
-                .then(|| self.shadow_witnesses.local_completion(&terms, 10, self.stashed_model).0);
+            let result = run(&terms);
             Z3_ast_vector_dec_ref(self.ctx.z3_ctx, assertions);
-            Some(Token { metadata, evaluation, local_completion, started: Instant::now() })
+            result
         }
+    }
+
+    pub(super) fn depth0_probe(
+        &self,
+        assumptions: &[Z3_ast],
+        source: SourceLoc,
+        operation: SmtOperation,
+    ) -> Option<Token> {
+        if self.transaction_depth() != 0 || !z3_timeout::probe_query_active() {
+            return None;
+        }
+        // 用主求解器的断言及完整假设，以与实际快速检查相同的顺序求值。
+        let evaluation =
+            self.with_witness_terms(self.z3_solver, assumptions, |terms| self.shadow_witnesses.evaluate(terms));
+        let purpose = crate::executor::stats::region_progress::query_label();
+        Some(Token { probe: Probe::Depth0 { source, operation, purpose }, evaluation, started: Instant::now() })
+    }
+
+    /// 不使用旧模型的有效标记：每次重新核验真实断言及全部缓冲条件。
+    pub(super) fn witness_fast_sat(&mut self, assumptions: &[Z3_ast], entry_branch: bool) -> bool {
+        // 顶层分支也能使用更早的见证；与臂内一样，命中前核验完整前提。
+        if !entry_branch && (!fast_enabled() || self.transaction_depth() == 0) {
+            return false;
+        }
+        let metadata = crate::executor::stats::region_progress::query_metadata();
+        let (evaluation, model) =
+            self.with_witness_terms(self.z3_solver, assumptions, |terms| self.shadow_witnesses.prove(terms));
+        let Some(mut model) = model else {
+            return false;
+        };
+        self.clear_stashed_model();
+        self.stashed_model = Some(model.model);
+        self.shadow_witnesses.remember(model.model);
+        model.model = std::ptr::null_mut();
+        self.knowledge.sat = true;
+        self.last_check_sat = true;
+        self.asserts_since_check = 0;
+        if let Some(metadata) = metadata {
+            eprintln!("{}", serde_json::json!({"kind":"region_witness_fast","query":metadata,"evaluation":evaluation}));
+        }
+        true
+    }
+    pub(super) fn shadow_probe(&self, solver: Z3_solver, assumptions: &[Z3_ast]) -> Option<Token> {
+        if !shadow_enabled() && !local_shadow_enabled() {
+            return None;
+        }
+        let metadata = crate::executor::stats::region_progress::query_metadata()?;
+        self.with_witness_terms(solver, assumptions, |terms| {
+            let evaluation = self.shadow_witnesses.evaluate(terms);
+            let local_completion =
+                local_shadow_enabled().then(|| self.shadow_witnesses.local_completion(terms, 10, self.stashed_model).0);
+            Some(Token { probe: Probe::Region { metadata, local_completion }, evaluation, started: Instant::now() })
+        })
     }
 }
 

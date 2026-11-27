@@ -4149,13 +4149,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let diagnostic_started = diagnostic_dump.as_ref().map(|_| Instant::now());
         let slow_query = self.slow_query_begin(query.z3_solver);
         let resource_budget = query.resource_budget(proof_limit);
+        let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSatAssuming);
         let check_started = Instant::now();
-        let z3_result = match timeout_Z3_solver_check_assumptions(
+        let native = timeout_Z3_solver_check_assumptions(
             self.ctx.z3_ctx,
             query.z3_solver,
             query.assumptions(&assumptions),
             info,
-        ) {
+        );
+        let check_elapsed = check_started.elapsed();
+        if let Some(depth0) = depth0 {
+            depth0.finish(native.unwrap_or(Z3_L_UNDEF));
+        }
+        let z3_result = match native {
             Ok(result) => result,
             Err(Z3TimeoutError::Interrupted(limit)) => {
                 if let Some(profile) = budget_profile {
@@ -4172,7 +4178,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return Error(z3_timeout_error(SmtOperation::CheckSatAssuming, info, started.elapsed(), limit, dump));
             }
         };
-        let check_elapsed = check_started.elapsed();
         self.slow_query_finish(slow_query, query.z3_solver, Some(exp), info, z3_result);
         if let Some(profile) = budget_profile {
             profile.finish(z3_result);
@@ -4252,21 +4257,25 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let shadow = self.shadow_probe(query.z3_solver, query.assumptions(&assumptions));
         let slow_query = self.slow_query_begin(query.z3_solver);
         let resource_budget = query.resource_budget(None);
+        let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSat);
         let check_started = Instant::now();
-        let z3_result =
-            match timeout_Z3_solver_check(self.ctx.z3_ctx, query.z3_solver, query.assumptions(&assumptions), info) {
-                Ok(result) => result,
-                Err(Z3TimeoutError::Interrupted(limit)) => {
-                    if let Some(shadow) = shadow {
-                        shadow.finish(Z3_L_UNDEF);
-                    }
-                    // 超时中断不改断言集：既有缓存模型（若有）仍满足当前断言，保持有效。
-                    self.last_check_sat = false;
-                    self.asserts_since_check = 0;
-                    let dump = timeout_dump_from_checkpoint(self.checkpoint_snapshot(), SmtDumpRequest::CheckSat);
-                    return Error(z3_timeout_error(SmtOperation::CheckSat, info, started.elapsed(), limit, dump));
+        let native = timeout_Z3_solver_check(self.ctx.z3_ctx, query.z3_solver, query.assumptions(&assumptions), info);
+        if let Some(depth0) = depth0 {
+            depth0.finish(native.unwrap_or(Z3_L_UNDEF));
+        }
+        let z3_result = match native {
+            Ok(result) => result,
+            Err(Z3TimeoutError::Interrupted(limit)) => {
+                if let Some(shadow) = shadow {
+                    shadow.finish(Z3_L_UNDEF);
                 }
-            };
+                // 超时中断不改断言集：既有缓存模型（若有）仍满足当前断言，保持有效。
+                self.last_check_sat = false;
+                self.asserts_since_check = 0;
+                let dump = timeout_dump_from_checkpoint(self.checkpoint_snapshot(), SmtDumpRequest::CheckSat);
+                return Error(z3_timeout_error(SmtOperation::CheckSat, info, started.elapsed(), limit, dump));
+            }
+        };
         if let Some(shadow) = shadow {
             shadow.finish(z3_result);
         }
@@ -4382,14 +4391,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let shadow = self.shadow_probe(query.z3_solver, query.assumptions(&assumptions));
         let _query_scope = crate::executor::stats::region_progress::QueryScope::fallback("terminal_model");
         let resource_budget = query.resource_budget(None);
+        let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSat);
         let check_started = Instant::now();
-        let z3_result = match timeout_Z3_solver_check_deadline(
+        let native = timeout_Z3_solver_check_deadline(
             self.ctx.z3_ctx,
             query.z3_solver,
             query.assumptions(&assumptions),
             info,
             deadline,
-        ) {
+        );
+        if let Some(depth0) = depth0 {
+            depth0.finish(native.unwrap_or(Z3_L_UNDEF));
+        }
+        let z3_result = match native {
             Ok(result) => result,
             Err(Z3TimeoutError::Interrupted(limit)) => {
                 if let Some(shadow) = shadow {

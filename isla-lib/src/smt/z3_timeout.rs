@@ -162,8 +162,11 @@ thread_local! {
 pub(crate) fn probe_query_timings_enabled() -> bool {
     crate::config::RegionOptions::current().probe_query_timings
 }
+pub(super) fn probe_query_active() -> bool {
+    probe_query_timings_enabled() && crate::executor::program_control::reason().is_none()
+}
 pub(crate) fn probe_query_event(event: impl FnOnce() -> serde_json::Value) {
-    if !probe_query_timings_enabled() || crate::executor::program_control::reason().is_some() {
+    if !probe_query_active() {
         return;
     }
     let _scope = path_account::Scope::enter(path_account::Category::Log);
