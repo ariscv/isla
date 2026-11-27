@@ -3171,6 +3171,28 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         (left, right)
     }
 
+    fn translate_boolean_left_spine(&self, mut exp: &Exp<Sym>) -> Ast<'ctx> {
+        // 循环臂守卫和义务析取都是左折叠。保留操作数次序和结合方式，逐层从内向外翻译。
+        let mut spine = Vec::new();
+        while let Exp::And(left, right) | Exp::Or(left, right) = exp {
+            spine.push((matches!(exp, Exp::And(..)), right.as_ref()));
+            exp = left;
+        }
+        if !spine.is_empty() {
+            crate::executor::stats::region_cost::count(
+                crate::executor::stats::region_cost::Category::Translate,
+                spine.len(),
+                0,
+            );
+        }
+        let mut ast = self.translate_exp(exp);
+        for (and, right) in spine.into_iter().rev() {
+            let right = self.translate_exp(right);
+            ast = if and { ast.mk_and(&right) } else { ast.mk_or(&right) };
+        }
+        ast
+    }
+
     fn translate_exp(&self, exp: &Exp<Sym>) -> Ast<'ctx> {
         let cost_scope =
             crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Translate);
@@ -3205,8 +3227,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let equality = self.translate_exp(lhs).mk_eq(&self.translate_exp(rhs));
                 rewrite::apply(equality, self.ctx.solver_options.bv_rewrite).mk_not()
             }
-            And(lhs, rhs) => Ast::mk_and(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Or(lhs, rhs) => Ast::mk_or(&self.translate_exp(lhs), &self.translate_exp(rhs)),
+            And(lhs, rhs) => Ast::mk_and(&self.translate_boolean_left_spine(lhs), &self.translate_exp(rhs)),
+            Or(lhs, rhs) => Ast::mk_or(&self.translate_boolean_left_spine(lhs), &self.translate_exp(rhs)),
             Bvnot(exp) => Ast::mk_bvnot(&self.translate_exp(exp)),
             Bvand(lhs, rhs) => {
                 let (lhs, rhs) = self.translate_same_width_pair("bvand", lhs, rhs);

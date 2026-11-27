@@ -79,6 +79,31 @@ fn deferred_prefix_large_transaction_on_small_stack() {
 }
 
 #[test]
+fn deferred_prefix_long_guard_on_small_stack() {
+    configure_tastic(Tactic::Qfaufbv);
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let ctx = Context::new(Config::new());
+            let mut solver = Solver::<B64>::new(&ctx);
+            let info = SourceLoc::unknown();
+            let input = solver.declare_const(Ty::Bool, info);
+            let guard = (0..128).fold(Exp::Var(input), |prior, _| Exp::And(Box::new(prior), Box::new(Exp::Bool(true))));
+            let root = solver.start_transaction();
+            solver.with_deferred_region_queries(|solver| {
+                solver.start_transaction_with_guard(Some(guard));
+                solver.defer_assertion(Exp::Var(input), info);
+                assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+                solver.commit_transaction();
+            });
+            solver.rollback_transaction(root);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn deferred_prefix_equivalent_at_every_obligation() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
