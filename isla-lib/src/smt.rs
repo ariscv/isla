@@ -4124,7 +4124,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let pending = self.transaction_assertions();
         let mut assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
         assumptions.push(ast.z3_ast);
-        if self.witness_fast_sat(&assumptions, matches!(purpose, query::QueryPurpose::EntryBranchFeasibility)) {
+        if self.witness_fast_sat(
+            &assumptions,
+            matches!(purpose, query::QueryPurpose::EntryBranchFeasibility),
+            info,
+            SmtOperation::CheckSatAssuming,
+        ) {
             self.knowledge.literal = dedup::literal(exp);
             self.performance_info.assign_cost(exp);
             return Sat;
@@ -4250,7 +4255,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let started = Instant::now();
         let pending = self.transaction_assertions();
         let assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
-        if self.witness_fast_sat(&assumptions, false) {
+        if self.witness_fast_sat(&assumptions, false, info, SmtOperation::CheckSat) {
             return Sat;
         }
         let query = self.query_solver(&assumptions, false);
@@ -4384,12 +4389,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let started = Instant::now();
         let pending = self.transaction_assertions();
         let assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
-        if self.witness_fast_sat(&assumptions, false) {
+        let _query_scope = crate::executor::stats::region_progress::QueryScope::fallback("terminal_model");
+        if self.witness_fast_sat(&assumptions, false, info, SmtOperation::CheckSat) {
             return Sat;
         }
         let query = self.query_solver(&assumptions, false);
         let shadow = self.shadow_probe(query.z3_solver, query.assumptions(&assumptions));
-        let _query_scope = crate::executor::stats::region_progress::QueryScope::fallback("terminal_model");
         let resource_budget = query.resource_budget(None);
         let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSat);
         let check_started = Instant::now();
@@ -5197,6 +5202,8 @@ mod tests {
         let ctx = Context::new(cfg);
         let mut solver = Solver::<B64>::new(&ctx);
         let x = solver.declare_const(smtlib::Ty::BitVec(8), SourceLoc::unknown());
+        let y = solver.declare_const(smtlib::Ty::BitVec(8), SourceLoc::unknown());
+        solver.assert(Bvult(Box::new(Var(x)), Box::new(Var(y))));
         let check_sat_loc = SourceLoc::new(1, 30, 2, 30, 40);
         let check_sat_with_loc = SourceLoc::new(1, 41, 6, 41, 20);
 
@@ -5208,12 +5215,14 @@ mod tests {
         assert_eq!(slowest.operation, SmtOperation::CheckSat);
         assert_eq!(slowest.source_loc, check_sat_loc);
 
-        // check_sat_with 的位置来自调用点的 SourceLoc，用于定位最慢的那次求解。
-        let exp = Eq(Box::new(Var(x)), Box::new(bits64(0, 8)));
-        assert_eq!(solver.check_sat_with(&exp, check_sat_with_loc), SmtResult::Sat);
+        // 互斥的不等式需要原生检查，才能检验 check_sat_with 的调用点统计。
+        let exp = Bvult(Box::new(Var(y)), Box::new(Var(x)));
+        assert_eq!(solver.check_sat_with(&exp, check_sat_with_loc), SmtResult::Unsat);
         let two_calls = path_smt_stats();
-        // 空模型没有给 x 赋值：先做一次模型求值，再完整求解新条件。
+        // 两次原生检查之间还有一次缓存模型求值。
         assert_eq!(two_calls.calls, 3);
+        assert_eq!(two_calls.solver_checks, 2);
+        assert!(two_calls.hottest_sites(2).iter().any(|site| site.source_loc == check_sat_with_loc));
         assert!(two_calls.wall >= one_call.wall);
         assert!(matches!(
             two_calls.slowest.map(|slowest| slowest.source_loc),

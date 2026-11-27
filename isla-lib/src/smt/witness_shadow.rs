@@ -221,6 +221,54 @@ impl Drop for Bank<'_> {
 mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
+
+    #[test]
+    fn depth0_second_branch_uses_pool_without_native_check() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_const(Ty::BitVec(8), info);
+        let branch = |value| Exp::Eq(Box::new(Exp::Var(x)), Box::new(Exp::Bits64(B64::new(value, 8))));
+        assert_eq!(solver.transaction_depth(), 0);
+
+        let before = test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&branch(3), info, true), Some(Sat));
+        assert_eq!(test_query_count(), before + 1, "首个分支必须实际求解");
+        assert_eq!(solver.check_sat_with_for_branch(&branch(4), info, true), Some(Sat));
+        assert_eq!(test_query_count(), before + 1, "第二个分支应复用池中见证");
+        assert_eq!(solver.cached_bool_value(&branch(4)).unwrap(), Some(true));
+
+        drop(solver.take_stashed_model().unwrap());
+        assert_eq!(solver.check_sat(info), Sat);
+        drop(solver.take_stashed_model().unwrap());
+        assert_eq!(solver.check_sat_deadline(info, Duration::from_secs(1)), Sat);
+        assert_eq!(test_query_count(), before + 1, "取走缓存模型后仍可使用见证池");
+    }
+
+    #[test]
+    fn depth0_unsat_reaches_native_check_despite_existing_witness() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_const(Ty::BitVec(8), info);
+        let y = solver.declare_const(Ty::BitVec(8), info);
+        let lt = |a, b| Exp::Bvult(Box::new(Exp::Var(a)), Box::new(Exp::Var(b)));
+        solver.assert(lt(x, y));
+        assert_eq!(solver.check_sat(info), Sat);
+        assert_eq!(solver.transaction_depth(), 0);
+
+        let before = test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&lt(y, x), info, true), Some(Unsat));
+        assert_eq!(test_query_count(), before + 1, "见证冲突时必须完整检查");
+
+        solver.assert(lt(y, x));
+        assert_eq!(solver.check_sat(info), Unsat);
+        assert_eq!(solver.check_sat_deadline(info, Duration::from_secs(1)), Unsat);
+        assert_eq!(test_query_count(), before + 3);
+    }
+
     #[test]
     fn witness_local_completion_solves_only_new_variables_and_preserves_source() {
         configure_tastic(Tactic::Qfaufbv);
@@ -548,9 +596,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 不使用旧模型的有效标记：每次重新核验真实断言及全部缓冲条件。
-    pub(super) fn witness_fast_sat(&mut self, assumptions: &[Z3_ast], entry_branch: bool) -> bool {
-        // 顶层分支也能使用更早的见证；与臂内一样，命中前核验完整前提。
-        if !entry_branch && (!fast_enabled() || self.transaction_depth() == 0) {
+    pub(super) fn witness_fast_sat(
+        &mut self,
+        assumptions: &[Z3_ast],
+        entry_branch: bool,
+        source: SourceLoc,
+        operation: SmtOperation,
+    ) -> bool {
+        let depth0 = self.transaction_depth() == 0;
+        if !depth0 && !entry_branch && !fast_enabled() {
             return false;
         }
         let metadata = crate::executor::stats::region_progress::query_metadata();
@@ -568,6 +622,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.asserts_since_check = 0;
         if let Some(metadata) = metadata {
             eprintln!("{}", serde_json::json!({"kind":"region_witness_fast","query":metadata,"evaluation":evaluation}));
+        }
+        if depth0 && z3_timeout::probe_query_active() {
+            crate::log::with_path_account(|| {
+                let row = serde_json::json!({
+                    "kind": "depth0_witness_fast", "source": source,
+                    "operation": format!("{operation:?}"),
+                    "purpose": crate::executor::stats::region_progress::query_label(),
+                    "entry_branch": entry_branch,
+                    "evaluation": evaluation,
+                });
+                eprintln!("{row}");
+            });
         }
         true
     }
