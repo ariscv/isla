@@ -2181,8 +2181,7 @@ fn region_merge_force_static_validation_before_execution() {
             Vec::new(),
             &Ty::Bool,
             Box::leak(
-                vec![Instr::Jump(Exp::Bool(true), 3, info()), Instr::Goto(0), Instr::End, Instr::End]
-                    .into_boxed_slice(),
+                vec![Instr::Jump(input(0), 3, info()), Instr::Goto(0), Instr::End, Instr::End].into_boxed_slice(),
             ),
         ),
     );
@@ -2194,6 +2193,86 @@ fn region_merge_force_static_validation_before_execution() {
     assert_eq!(diagnostic["function"], "loop");
     assert_eq!(diagnostic["branch_pc"], 0);
     assert_eq!(diagnostic["reason"], "SpeculativeRejectReason::HasBackEdge");
+}
+
+#[test]
+fn region_merge_force_preflight_shares_constant_return_pruning() {
+    use crate::config::MergeMode;
+    use crate::ir::regions::RegionPoint;
+
+    const BRANCH_PC: usize = 0;
+    const CONSTANT_PC: usize = 5;
+    let fixture = |condition| {
+        let mut shared = empty_shared_state();
+        let function = shared.symtab.intern("zforce_constant_region");
+        let helper = shared.symtab.intern("zforce_constant_helper");
+        let flag = test_name(1030);
+        let program = vec![
+            Instr::Jump(input(0), 3, info()),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+            Instr::Goto(10),
+            Instr::Decl(flag, Ty::Bool, info()),
+            Instr::Call(Loc::Id(flag), false, helper, vec![], info()),
+            Instr::Jump(Exp::Id(flag), 9, info()),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+            Instr::Goto(10),
+            Instr::End,
+            Instr::Goto(5),
+            Instr::End,
+        ];
+        shared.functions.insert(
+            helper,
+            (
+                vec![],
+                &Ty::Bool,
+                Box::leak(
+                    vec![Instr::Copy(Loc::Id(RETURN), Exp::Bool(condition), info()), Instr::End].into_boxed_slice(),
+                ),
+            ),
+        );
+        shared.functions.insert(function, (vec![], &Ty::Bool, Box::leak(program.clone().into_boxed_slice())));
+        (shared, function, program)
+    };
+
+    let mut expected = None;
+    for (preflight_first, preflight_last) in [(false, false), (true, false), (false, true)] {
+        let (shared, function, program) = fixture(false);
+        let mut force = policy_limits(&shared, vec![(function, MergeMode::Force)]);
+        force.region_loop_analysis = false;
+        let mut adaptive = ExecutionLimits::default().with_path_merging(true);
+        adaptive.region_loop_analysis = force.region_loop_analysis;
+        validate_force_regions(&shared, &adaptive).unwrap();
+        assert!(shared.function_regions.lock().unwrap().is_empty());
+        if preflight_first {
+            validate_force_regions(&shared, &force).unwrap();
+        }
+        let paths = paths_with_state(program, &shared, 1, adaptive, crate::memory::Memory::new(), |frame| {
+            frame.function_name = function;
+        });
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].records.len(), 1);
+        if preflight_last {
+            validate_force_regions(&shared, &force).unwrap();
+        }
+        let mut cache = shared.function_regions.lock().unwrap();
+        let analysis = cache.get_mut(&(function, force.region_loop_analysis)).unwrap();
+        let constant_edges: Vec<_> = analysis.cfg().successors(CONSTANT_PC).collect();
+        assert_eq!(constant_edges.len(), 1);
+        assert_eq!(constant_edges[0].0, RegionPoint::Instruction(6));
+        let region = analysis.region(BRANCH_PC).unwrap();
+        assert_eq!(region.join, RegionPoint::Instruction(10));
+        assert!(!region.nodes.contains(&9));
+        let shape = (constant_edges, region.nodes.clone(), region.join);
+        assert_eq!(expected.get_or_insert(shape.clone()), &shape);
+    }
+
+    let (shared, function, _) = fixture(true);
+    let mut force = policy_limits(&shared, vec![(function, MergeMode::Force)]);
+    force.region_loop_analysis = false;
+    let error: serde_json::Value = serde_json::from_str(&validate_force_regions(&shared, &force).unwrap_err()).unwrap();
+    assert_eq!(error["function"], "force_constant_region");
+    assert_eq!(error["branch_pc"], BRANCH_PC);
+    assert_eq!(error["reason"], "SpeculativeRejectReason::NoJoin");
 }
 
 #[test]

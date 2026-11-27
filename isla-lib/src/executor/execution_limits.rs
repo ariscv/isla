@@ -422,6 +422,10 @@ impl ExecutionLimits {
         self
     }
 
+    pub(super) fn has_force_merge_policy(&self) -> bool {
+        self.merge_policy.iter().any(|rule| rule.mode == MergeMode::Force)
+    }
+
     /// 返回分支点的配置策略：源码区域 > 当前函数 > 推演区域继承值 > 全局默认。
     /// 多个区域命中时按行列坐标跨度选最小者；同跨度的交叉区域按起止坐标稳定排序。
     /// 此查询只描述策略，不启用合并；执行前须调用配置的 validate_merge_policy。

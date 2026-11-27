@@ -499,6 +499,30 @@ pub(super) fn preflight<B: BV>(
     Ok(())
 }
 
+fn function_regions<B: BV>(
+    instrs: &[Instr<Name, B>],
+    shared: &SharedState<B>,
+    summaries: &HashMap<Name, FunctionEffect>,
+    loop_analysis: bool,
+) -> FunctionRegions<B> {
+    FunctionRegions::with_options(
+        instrs,
+        RegionOptions {
+            bounded_loops: loop_analysis,
+            filter_assertion_failures: loop_analysis,
+            recreated_slot_liveness: loop_analysis,
+            have_exception: Some(shared.symtab.lookup(shared.symtab.to_str(HAVE_EXCEPTION))),
+            terminal_calls: &summaries
+                .iter()
+                .filter_map(|(name, summary)| summary.non_returning.then_some(*name))
+                .collect::<Vec<_>>(),
+        },
+    )
+    .with_constant_returns(
+        summaries.iter().filter_map(|(name, summary)| summary.constant_return.map(|value| (*name, value))).collect(),
+    )
+}
+
 fn with_function_regions<'ir, B: BV, T>(
     frame: &LocalFrame<'ir, B>,
     shared: &SharedState<'ir, B>,
@@ -507,27 +531,9 @@ fn with_function_regions<'ir, B: BV, T>(
     f: impl FnOnce(&mut FunctionRegions<B>) -> T,
 ) -> T {
     let mut cache = shared.function_regions.lock().unwrap();
-    let analysis = cache.entry((frame.function_name, loop_analysis)).or_insert_with(|| {
-        FunctionRegions::with_options(
-            frame.instrs,
-            RegionOptions {
-                bounded_loops: loop_analysis,
-                filter_assertion_failures: loop_analysis,
-                recreated_slot_liveness: loop_analysis,
-                have_exception: Some(shared.symtab.lookup(shared.symtab.to_str(HAVE_EXCEPTION))),
-                terminal_calls: &summaries
-                    .iter()
-                    .filter_map(|(name, summary)| summary.non_returning.then_some(*name))
-                    .collect::<Vec<_>>(),
-            },
-        )
-        .with_constant_returns(
-            summaries
-                .iter()
-                .filter_map(|(name, summary)| summary.constant_return.map(|value| (*name, value)))
-                .collect(),
-        )
-    });
+    let analysis = cache
+        .entry((frame.function_name, loop_analysis))
+        .or_insert_with(|| function_regions(frame.instrs, shared, summaries, loop_analysis));
     f(analysis)
 }
 
@@ -1597,6 +1603,9 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
 
 /// 执行前只校验显式 Force 命中的结构；调用方负责配置名称、源码范围和哈希校验。
 pub fn validate_force_regions<B: BV>(shared: &SharedState<B>, limits: &ExecutionLimits) -> Result<(), String> {
+    if !limits.has_force_merge_policy() {
+        return Ok(());
+    }
     let summaries = std::sync::OnceLock::new();
     for (function, (_, _, body)) in &shared.functions {
         for (pc, instr) in body.iter().enumerate() {
@@ -1606,19 +1615,7 @@ pub fn validate_force_regions<B: BV>(shared: &SharedState<B>, limits: &Execution
                     let regions = cache.entry((*function, limits.region_loop_analysis)).or_insert_with(|| {
                         let summaries =
                             summaries.get_or_init(|| function_effect_summaries(shared, limits.region_global_state));
-                        FunctionRegions::with_options(
-                            body,
-                            RegionOptions {
-                                bounded_loops: limits.region_loop_analysis,
-                                filter_assertion_failures: limits.region_loop_analysis,
-                                recreated_slot_liveness: limits.region_loop_analysis,
-                                have_exception: Some(HAVE_EXCEPTION),
-                                terminal_calls: &summaries
-                                    .iter()
-                                    .filter_map(|(name, summary)| summary.non_returning.then_some(*name))
-                                    .collect::<Vec<_>>(),
-                            },
-                        )
+                        function_regions(body, shared, summaries, limits.region_loop_analysis)
                     });
                     match regions.region(pc) {
                         Ok(_) | Err(RegionRejection::ExceptionCheck) => (),
