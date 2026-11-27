@@ -1,25 +1,31 @@
-# Path merge 场景测试
+# 路径合并场景测试
 
 [scenarios/](scenarios/) 下每个 `.sail` 文件定义一个独立场景。文件开头的 Sail 注释是 TOML 元数据，下面是可编译的 Sail。添加守卫断言时，再放一个同名的 `.shape`。这些场景复用 property 的 Sail 插件、`--expect-paths`、`--dump-paths` 和 [守卫检查器](../property/include/check_paths.rb)。既有 S1–S6 用例、原命令和设计依据见 [内层合并验收](../property/README-nested-merge.md)及[骨架审核](REVIEW.md)。
 
 ## 运行
 
-在 Isla 工作树根目录运行。使用 Python 3.11+、Ruby、Sail、与 Sail 匹配的 Isla Sail 插件、官方 Z3 动态库和命令行程序。以下命令把构建和结果放在工作树的 `output/`。本仓可把 `scenario_out` 指到数据盘上已有的输出目录。
+从上层目录运行。需要 Python 3.11+、Ruby、Sail 和官方 Z3。Make 构建 Sail 插件和两种位宽的 property 程序。缺省把结果写入 Isla 工作树的 `output/path-merge-scenarios/`。
 
 ```sh
-scenario_z3="$HOME/.local/opt/z3-official-d6c9b4fbb"
-export LIBRARY_PATH="$scenario_z3/lib"
-export LD_LIBRARY_PATH="$scenario_z3/lib"
-export PATH="$scenario_z3/bin:$PATH"
-scenario_out="$PWD/output/path-merge-scenarios"
-make -C isla-sail
-CARGO_TARGET_DIR="$scenario_out/target" cargo build --locked --bin isla-property --bin isla-property129
-python3 test/path-merge/run_scenarios.py --bitvector both \
-  --property-bin-dir "$scenario_out/target/debug" \
-  --output-dir "$scenario_out/runs" --markdown "$scenario_out/scenarios.md"
+make -C isla test-path-merge
+make -C isla test-path-merge PATH_MERGE_FILTER='^(C8|C9|C10|D6)-' \
+  PATH_MERGE_OUTPUT_DIR="$PWD/isla/output/path-merge-event-guards"
 ```
 
-`--path-merge-filter '^(C8|C9|C10|D6)-'` 只运行逐事件守卫的四个场景。`--path-merge-filter '^I' --bitvector 64` 运行内层拒绝、片段分组和已完成前缀的场景。默认运行 B64，`--bitvector 129` 选 B129，`--bitvector both` 运行两种位向量实现。每次 property 执行固定 `-T 2`。`--timeout` 给每个 Sail、property、Z3 或形状检查命令设墙钟外限，默认 30 秒。`--scenarios-dir` 可指定独立场景目录。`--plugin` 可选已构建的兼容插件。每个实际运行的场景保留 Sail 编译日志、IR、三种配置、路径 JSON 和日志。
+Make 用 `--bitvector both` 运行 B64 和 B129，将 `PATH_MERGE_FILTER` 透传给 `--path-merge-filter`。直接调用 `python3 test/path-merge/run_scenarios.py` 时缺省运行 B64，可用 `--bitvector 129` 单选 B129。`--scenarios-dir` 可指定独立场景目录，`--plugin` 可指定已构建的兼容插件。每次 property 执行固定 `-T 2`。`--timeout` 给每条外部命令设墙钟外限，缺省为 30 秒。
+
+每个场景编译一次 IR，再以通用缺省（`default`）和长跑配置（`long`）各运行 `off`、`recursive` 和 `flat`。长跑配置沿用 STORE 长跑的十项部分提交选项与 `arm_error_leaf`、`defer_exit_check`、`lazy_z3_scope`、`witness_eval`，四项策略在通用配置中缺省关闭。两套配置都继承代码缺省的 `width_closed_continuation=true`。场景的 `path_merge` 表逐项覆盖配置。E5 显式选择即时认证，以复验位宽断言和译址出口的汇合。 [长跑配置](long.toml) · [通用缺省](../../isla-lib/src/config/path_merge.rs) · [E5](scenarios/E5-translate-result.sail)
+
+| 有效选项 | property B64 | property B129 | isarch `solve-state` 符号 DAG |
+| --- | --- | --- | --- |
+| 路径合并的启用来源 | 运行器逐模式写入 `enabled`，入口也接受 `--path-merging` | 同 B64 | 缺省开启，可由配置、命令行和局部规则控制 |
+| `region_loop_analysis` | 跟随合并开关 | 同 B64 | 跟随合并开关 |
+| `region_global_state` | 库缺省 `false` | 同 B64 | 跟随合并开关，参与区域访问记录初始化 |
+| 求解器选项 | 从配置复制 `incremental_choice_dag`、`coi_query_slicing`；其余采用求解器缺省 | 同 B64 | 应用完整的求解配置，含未知结果策略、无 SMT、有限域和位向量改写 |
+| 断言与过滤 | 缺省悲观断言；夹具采用 plain 配置，按场景导出失败断言或未捕获异常 | 同 B64 | 乐观断言；按配置过滤模式匹配失败和指定模型异常，可应用函数或源码范围规则 |
+| 顺序 RAM | 由场景 `sequential_ram` 启用 64 位地址的顺序数组；安装参数中的独占写选项为 `false` | 同 B64 | 在构造出的初始内存上缺省安装顺序数组，独占写选项为 `true`；`ISLA_RISCV_MEMORY_MODEL=fresh` 关闭数组 |
+
+入口设置和区域初始化见源码。 [property B64](../../src/property.rs) · [property B129](../../src/property129.rs) · [路径收集与 RAM](../../src/property/paths.rs) · [isarch 求解配置](../../src/isarch_main.rs) · [符号 DAG 执行限额](../../isla-lib/src/executor/execution_limits.rs) · [区域访问记录](../../isla-lib/src/executor/region_merge.rs) · [isarch 顺序内存](../../src/isarch/memory_model.rs)
 
 纯 JSON 夹具可用同一个 Z3 运行，无需编译 Sail 或 property。
 
@@ -57,6 +63,11 @@ python3 -m unittest discover -s test/path-merge
 | `merge_concrete_values` | 省略时使用执行器缺省值。I1–I4 显式关闭，保留不同字符串造成的状态不兼容。 |
 | `expect_local_rejection` | 递归和平铺模式均须观察到指定枚举原因的内层区域拒绝。通过 property 共用的 `--merge-diagnostics detail` 读取拒绝诊断。 |
 | `expect_prefix_rejection` | 支持 `UnknownDeferredMode`。递归和平铺都启用延后检查和前缀提交，验证指定拒绝后的固化诊断、完成路径中的合并记录及失败点之前的区域运行次数。 |
+| `path_merge` | 逐项覆盖两套配置的标量选项。`enabled` 和 `strategy` 由运行模式指定。 |
+| `const_primops` | 原语名到 Isla 值字符串的表，写入顶层 `[const_primops]`。 |
+| `expected_outcomes` | 按 `inputs` 顺序枚举全部有限输入，逐项指定输出寄存器值和有序写入序列。写入需给出十六进制地址、字节数和十六进制数据。未捕获异常还需指定构造子和标量载荷。 |
+| `root_rejection` | 核对目标入口函数、分叉 PC、拒绝 PC、阶段和原因。已标记 `xfail` 的场景在出现叶数或形状差距时核对该诊断。 |
+| `tail_function` | 统计公共尾段函数的实际进入次数，并在每种模式下核对其等于期望的正常路径数。 |
 | `status`、`reason` | 默认 `ready`。标 `todo` 或 `xfail` 时填写原因。 |
 
 访存事件比较地址、宽度、读写数据、标签及访问类型。遇到抽象内存的读值时，把能决定该字节的自由量登记为输入。C3 把高七位限制为零，将最低位作为输入。C10 检查 `x=1` 恰好有一笔读，`x=0` 的访存序列为空。D6 检查四个路径组的每个可达输入都恰好读一次 `R`。[C3](scenarios/C3-symbolic-memory-read.sail) · [C10](scenarios/C10-load-conditional.sail) · [D6](scenarios/D6-four-register-reads.sail)
@@ -70,6 +81,7 @@ python3 -m unittest discover -s test/path-merge
 - 守卫为 `true` 时，该事件在这条路径的全部可达输入上生效。其余条件可以是由外层 SMT-LIB 声明并约束的布尔别名。条件访存并集中，每一笔读写都有自己对应的条件。
 - `register_initialized` 保存寄存器的布尔初始化位，可引用同一守卫文本中的符号。
 - `terminal: "assertion_failure"` 标记启用断言观测时导出的失败叶。失败叶同样保存到达条件和失败前的访存事件。
+- `terminal: "uncaught_exception"` 标记 Sail 把仍带异常的 `arbitrary` 传到顶层的终态。`exception` 保存构造子和载荷，守卫、寄存器及先前事件照常导出。正常路径数与异常终态分开统计。
 
 设置 `assertion_inputs` 的场景另用 `--dump-assertions` 导出失败断言。Z3 验证失败叶各自可达、守卫互斥，且正常出口与失败域分开。B11 的普通出口只覆盖 `x=1`，一条独立失败叶覆盖 `x=0`。 [B11](scenarios/B11-assert-leaf.sail)
 
@@ -86,6 +98,8 @@ python3 -m unittest discover -s test/path-merge
 | TODO | 仅显示原因，跳过编译和执行。 |
 
 整次运行存在 FAIL 或 XPASS 时退出 1。入口参数或必需工具文件有误时退出 2。Markdown 可用于逐场景审阅，其中包含源码、预期、实测和诊断。
+
+输出目录按场景保留 Sail 日志和 IR，按位宽、配置、模式保留配置、日志、路径和计数 JSON。`results.json` 汇总每次被测执行的区域尝试数和原生 Z3 检查数。计数覆盖执行器及完成路径的可行性检查，Python 和 Ruby 重放的 Z3 调用在独立进程中。计数仅供诊断。
 
 ## 场景索引
 
@@ -130,6 +144,9 @@ python3 -m unittest discover -s test/path-merge
 - [B10 两臂执行不同次数的有界循环](scenarios/B10-unequal-loops.sail)
 - [B11 失败断言是独立错误出口](scenarios/B11-assert-leaf.sail)
 - [B12 调用方捕获臂内异常](scenarios/B12-caught-exception.sail)
+- [B13 循环提前返回并保留此前写入](scenarios/B13-loop-early-store-return.sail)
+- [B14 零至三次迭代后只推演一次公共尾段](scenarios/B14-bounded-loop-common-tail.sail)
+- [B15 透明包装转发且祖先只捕获 E](scenarios/B15-transparent-exception-wrapper.sail)
 
 ### C 状态与事件
 
@@ -147,6 +164,8 @@ python3 -m unittest discover -s test/path-merge
 - [C12 覆盖局部变量](scenarios/C12-local-reassign.sail)
 - [C13 分支内同名 let](scenarios/C13-let-scope.sail)
 - [C14 交换独立寄存器的写序后合为一条](scenarios/C14-register-order.sail)
+- [C15 不可达重置原语的准入](scenarios/C15-unreachable-reset.sail)
+- [C16 两种错误来源汇合并保留设备和故障状态](scenarios/C16-shared-fault.sail)
 
 ### D 汇合点分组
 
@@ -190,6 +209,9 @@ A3 在旧缺省下有两条完成路径，标为 XFAIL。缺省开启且字符�
 
 - [H1 读取一或两字节](scenarios/H1-symbolic-read-size.sail)
 - [H2 写入一或两字节](scenarios/H2-symbolic-write-size.sail)
+- [H3 符号写宽 RAM 写与设备寄存器写](scenarios/H3-symbolic-store-or-device.sail)
+- [H4 译址提前返回与带守卫写入](scenarios/H4-translate-store-exit.sail)
+- [H5 非对齐拆分循环及长跑配置栈溢出](scenarios/H5-split-store-loop.sail)
 
 ## I 组 内层拒绝与已完成前缀
 
@@ -198,3 +220,4 @@ A3 在旧缺省下有两条完成路径，标为 XFAIL。缺省开启且字符�
 - [I3 双臂各产生两个到达片段，同标签的片段合为两组](scenarios/I3-fewest-paths-equivalent-fragments.sail)
 - [I4 三种不同标签分为三组](scenarios/I4-no-over-merge-distinct-labels.sail)
 - [I5 已完成内层汇合后，恢复执行一次需要模型的格式化原语](scenarios/I5-prefix-kept-after-midregion-failure.sail)
+- [I8 两个顺序区域在第二个字符串活跃时的分组](scenarios/I8-sequential-top-level-product.sail)

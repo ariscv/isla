@@ -1,0 +1,16 @@
+# 2026-11-26 STORE 长跑的模型无关路径合并策略。
+[execution_limits.path_merge]
+partial_commit_prefix = true
+partial_commit_finite_domain = true
+partial_commit_deferred_mode = true
+partial_commit_unknown_z3 = true
+partial_commit_z3_resource_exhausted = true
+partial_commit_z3_timeout = true
+partial_commit_structure = true
+partial_commit_state_effect = true
+partial_commit_control = true
+partial_commit_retry_operand = true
+arm_error_leaf = true
+defer_exit_check = true
+lazy_z3_scope = true
+witness_eval = true

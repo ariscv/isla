@@ -1,8 +1,13 @@
 """用最小路径 JSON 检查逐输入的事件投影。"""
 
+import tempfile
+import tomllib
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from run_scenarios import CheckError, semantic_difference, summarize_paths
+from run_scenarios import (CheckError, DEFAULTS, ModeResult, config_text, read_scene,
+                           run_profile, semantic_difference, summarize_paths, verify_expected_outcomes)
 
 
 def memory_read(data, guard, address="#x10"):
@@ -71,6 +76,77 @@ class ProjectEvents(unittest.TestCase):
         groups[1]["register_reads"] = [{**read, "guard_smtlib": "(= x #b0)"}]
         with self.assertRaisesRegex(CheckError, r"输入 \(1,\).*R.*实际 0"):
             self.summarize(groups, register_reads={"R": 1})
+
+    def test_independent_spec_rejects_shared_missing_input(self):
+        scene = {**DEFAULTS, **self.scene, "expected_outcomes": [
+            {"input": [0], "values": {"out_value": "#b0"}, "writes": []},
+            {"input": [1], "values": {"out_value": "#b1"}, "writes": []},
+        ]}
+        outcomes = self.summarize(self.baseline[:1])
+        with self.assertRaisesRegex(CheckError, "输入域"):
+            verify_expected_outcomes(scene, outcomes)
+
+    def test_independent_spec_checks_address_width_data_and_order(self):
+        first = {**memory_read("#xaa", "true")[1], "operation": "write"}
+        second = {**first, "address": "#x20", "data": "#xbb"}
+        outcomes = self.summarize([path(memory=[("true", first), ("true", second)])])
+        row = {"input": [0], "values": {"out_value": "#b0"}, "writes": [
+            {"address": "0x10", "bytes": 1, "data": "0xaa"},
+            {"address": "0x20", "bytes": 1, "data": "0xbb"},
+        ]}
+        scene = {**DEFAULTS, **self.scene, "expected_outcomes": [
+            row, {**row, "input": [1], "values": {"out_value": "#b1"}},
+        ]}
+        verify_expected_outcomes(scene, outcomes)
+        for writes in (list(reversed(row["writes"])), row["writes"][:1],
+                       [{**row["writes"][0], "bytes": 2}, row["writes"][1]]):
+            with self.subTest(writes=writes), self.assertRaisesRegex(CheckError, "写入序列"):
+                verify_expected_outcomes({**scene, "expected_outcomes": [
+                    {**row, "writes": writes}, scene["expected_outcomes"][1],
+                ]}, outcomes)
+
+
+class SceneConfiguration(unittest.TestCase):
+    def parse(self, header):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "C15-reset.sail"
+            source.write_text("// --- TOML\n" + "".join(f"// {line}\n" for line in header.splitlines()) +
+                              "// ---\n", encoding="utf-8")
+            return read_scene(source)
+
+    def test_long_profile_and_per_option_override(self):
+        scene = self.parse('path_merge = { defer_exit_check = false, max_merge_depth = 2 }\n'
+                           'const_primops = { "external.name" = "undefined : %bool" }')
+        config = tomllib.loads(config_text(scene, "long", "flat"))
+        self.assertEqual(Path(config["includes"][-1]).name, "long.toml")
+        self.assertEqual(config["execution_limits"]["path_merge"], {
+            "enabled": True, "strategy": "flat", "ordered_events": False,
+            "defer_exit_check": False, "max_merge_depth": 2,
+        })
+        self.assertEqual(config["const_primops"], {"external.name": "undefined : %bool"})
+        self.assertEqual(len(tomllib.loads(config_text(scene, "default", "off"))["includes"]), 1)
+
+    def test_invalid_primitive_and_mode_override_are_rejected(self):
+        for header in ('const_primops = { p = false }', 'path_merge = { strategy = "flat" }'):
+            with self.subTest(header=header), self.assertRaises(CheckError):
+                self.parse(header)
+
+
+class ExpectedShapeFailure(unittest.TestCase):
+    def results(self, *, errors=(), changed=False):
+        baseline = ({(0,): True}, [((0,),)])
+        merged = ({(0,): False}, [((0,),)]) if changed else baseline
+        with tempfile.TemporaryDirectory() as directory, patch("run_scenarios.run_mode", side_effect=[
+            ModeResult(observations=baseline),
+            ModeResult(observations=merged, assertions=["形状不符"], errors=list(errors)),
+            ModeResult(observations=merged, assertions=["形状不符"]),
+        ]):
+            return run_profile({**DEFAULTS, "status": "xfail"}, None, "default", None, Path(directory), 30)
+
+    def test_only_shape_difference_is_expected(self):
+        self.assertEqual([result.status for result in self.results().values()], ["PASS", "XFAIL", "XFAIL"])
+        self.assertEqual(self.results(errors=["执行异常"])["recursive"].status, "FAIL")
+        self.assertEqual(self.results(changed=True)["recursive"].status, "FAIL")
 
 
 if __name__ == "__main__":

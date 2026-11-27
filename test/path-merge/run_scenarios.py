@@ -4,6 +4,7 @@
 import argparse
 import itertools
 import json
+import os
 import re
 import subprocess
 import sys
@@ -15,6 +16,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 PROPERTY = HERE.parent / "property"
 MODES = ("off", "recursive", "flat")
+PROFILES = ("default", "long")
 NAME = re.compile(r"[A-Za-z_]\w*\Z", re.ASCII)
 SCALAR = r"(?:true|false|#[bx][0-9a-fA-F]+)"
 TERM = re.compile(rf"{SCALAR}|[A-Za-z_][\w!]*", re.ASCII)
@@ -43,6 +45,11 @@ DEFAULTS = {
     "expect_local_rejection": None,
     "expect_prefix_rejection": None,
     "require_coi_slice": False,
+    "path_merge": {},
+    "const_primops": {},
+    "expected_outcomes": [],
+    "root_rejection": None,
+    "tail_function": None,
 }
 
 
@@ -53,6 +60,18 @@ class CheckError(Exception):
 def require(condition, detail):
     if not condition:
         raise CheckError(detail)
+
+
+def input_domain(scene):
+    return list(itertools.product(*(range(1 << width) for width in scene["inputs"].values())))
+
+
+def valid_scalar(value):
+    return isinstance(value, str) and re.fullmatch(r"true|false|#b[01]+|#x[0-9a-fA-F]+", value)
+
+
+def valid_hex(value):
+    return isinstance(value, str) and re.fullmatch(r"0x[0-9a-fA-F]+", value)
 
 
 def read_scene(path):
@@ -110,13 +129,59 @@ def read_scene(path):
             "assertion_failures 必须列出断言失败对应的完整输入")
     names = [*inputs, observe, *registers]
     require(len(names) == len(set(names)), "inputs、observe、registers 的寄存器名须各不相同")
+    primops = scene["const_primops"]
+    require(isinstance(primops, dict) and all(name and isinstance(value, str) for name, value in primops.items()),
+            "const_primops 须为原语名到值字符串的表")
+    overrides = scene["path_merge"]
+    require(isinstance(overrides, dict) and all(NAME.fullmatch(key) and type(value) in (bool, int, str)
+                                               for key, value in overrides.items())
+            and not (overrides.keys() & {"enabled", "strategy"}),
+            "path_merge 须逐项设置路径合并标量选项，enabled 和 strategy 由运行模式指定")
+    rejection = scene["root_rejection"]
+    require(rejection is None or (isinstance(rejection, dict)
+            and rejection.keys() == {"function", "branch_pc", "pc", "stage", "reason"}
+            and all(isinstance(rejection[key], str) and NAME.fullmatch(rejection[key])
+                    for key in ("function", "stage", "reason"))
+            and all(type(rejection[key]) is int and rejection[key] >= 0 for key in ("branch_pc", "pc"))),
+            "root_rejection 须登记根入口、拒绝指令、阶段和原因")
+    tail = scene["tail_function"]
+    require(tail is None or (isinstance(tail, str) and NAME.fullmatch(tail)), "tail_function 须为函数名")
+    expected = scene["expected_outcomes"]
+    require(isinstance(expected, list), "expected_outcomes 须逐项列出输入、值和写入序列")
+    if expected:
+        domain = set(input_domain(scene))
+        seen = set()
+        for row in expected:
+            require(isinstance(row, dict) and row.keys() - {"input", "values", "writes", "exception"} == set()
+                    and {"input", "values", "writes"} <= row.keys(), "逐输入规格须包含 input、values 和 writes")
+            values, writes = row["values"], row["writes"]
+            require(isinstance(row["input"], list) and all(type(value) is int for value in row["input"]),
+                    "规格输入须为整数列表")
+            key = tuple(row["input"])
+            require(key in domain and key not in seen, f"规格输入越界或重复 {key}")
+            seen.add(key)
+            require(isinstance(values, dict) and values.keys() == {observe, *registers}
+                    and all(valid_scalar(value) for value in values.values()),
+                    f"规格输入 {key} 须列出全部观测寄存器的布尔值或位向量")
+            require(isinstance(writes, list) and all(isinstance(write, dict)
+                    and write.keys() == {"address", "bytes", "data"}
+                    and valid_hex(write["address"]) and valid_hex(write["data"])
+                    and type(write["bytes"]) is int and write["bytes"] > 0
+                    and int(write["data"], 16) < 1 << (8 * write["bytes"]) for write in writes),
+                    f"规格输入 {key} 须按顺序列出各笔写入的地址、字节数和数据")
+            if "exception" in row:
+                exception = row["exception"]
+                require(isinstance(exception, dict) and exception.keys() == {"constructor", "payload"}
+                        and isinstance(exception["constructor"], str) and NAME.fullmatch(exception["constructor"])
+                        and valid_scalar(exception["payload"]), f"规格输入 {key} 须登记异常构造子和标量载荷")
+        require(seen == domain, f"逐输入规格未覆盖全域，缺少 {sorted(domain - seen)}")
     scene["source"] = source[header.end():]
     return scene
 
 
-def run(command, seconds, *, cwd=None, script=None):
+def run(command, seconds, *, cwd=None, script=None, env=None):
     try:
-        return subprocess.run(command, input=script, capture_output=True, text=True, cwd=cwd,
+        return subprocess.run(command, input=script, capture_output=True, text=True, cwd=cwd, env=env,
                               timeout=seconds, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise CheckError(f"{Path(command[0]).name} 执行失败（外限 {seconds}s）\n{error}") from error
@@ -157,10 +222,16 @@ def model_values(guard, requests, seconds):
 def path_outcomes(path, scene, domain, seconds):
     inputs = scene["inputs"]
     terminal = path.get("terminal")
-    names = [] if terminal else [scene["observe"], *scene["registers"]]
+    names = [] if terminal == "assertion_failure" else [scene["observe"], *scene["registers"]]
     registers = path["register_values"]
     input_terms = [register_term(registers, name) for name in inputs]
-    state_terms = [path["return_value"], *(register_term(registers, name) for name in names)]
+    state_terms = [register_term(registers, name) for name in names]
+    if terminal != "uncaught_exception":
+        names.insert(0, "prop")
+        state_terms.insert(0, path["return_value"])
+    if terminal == "uncaught_exception":
+        state_terms.append(path["exception"]["payload"])
+        names.append("exception_payload")
     for name in scene["initialized_registers"]:
         state_terms.append(register_term(path["register_initialized"], name))
         names.append(f"initialized({name})")
@@ -235,9 +306,11 @@ def path_outcomes(path, scene, domain, seconds):
             active_memory.sort(key=lambda event: json.dumps(event, sort_keys=True))
         if not scene["ordered_events"]:
             active_reads.sort(key=lambda event: (event["register"], event["accessors"], event["data"]))
-        outcomes[values] = {"值": dict(zip(["prop", *names], observed)), "访存": active_memory, "ReadReg": active_reads}
+        outcomes[values] = {"值": dict(zip(names, observed)), "访存": active_memory, "ReadReg": active_reads}
         if terminal is not None:
             outcomes[values]["终态"] = terminal
+        if terminal == "uncaught_exception":
+            outcomes[values]["异常构造子"] = path["exception"]["constructor"]
     result = replay(guard, f"(assert (or {' '.join(mismatches)}))\n(check-sat)", seconds)
     require(result == "unsat", f"观测或事件生效条件无法证明唯一（{result}）。把自由选择或访存读值登记为输入")
     for values, outcome in outcomes.items():
@@ -249,7 +322,7 @@ def path_outcomes(path, scene, domain, seconds):
 
 def assertion_partition(assertions, scene, seconds):
     inputs = scene["inputs"]
-    domain = list(itertools.product(*(range(1 << width) for width in inputs.values())))
+    domain = input_domain(scene)
     reached = set()
     for leaf in assertions:
         terms = [register_term(leaf["register_values"], name) for name in inputs]
@@ -267,8 +340,7 @@ def assertion_partition(assertions, scene, seconds):
 
 
 def summarize_paths(paths, scene, seconds):
-    inputs = scene["inputs"]
-    domain = list(itertools.product(*(range(1 << width) for width in inputs.values())))
+    domain = input_domain(scene)
     outcomes, partition = {}, []
     for path in paths:
         values = path_outcomes(path, scene, domain, seconds)
@@ -281,6 +353,44 @@ def summarize_paths(paths, scene, seconds):
     failures = [key for key, value in outcomes.items() if value.get("终态") == "assertion_failure"]
     require(sorted(failures) == sorted(map(tuple, scene["assertion_failures"])), f"断言错误输入与预期不一致 {failures}")
     return outcomes, sorted(partition)
+
+
+def bits(term):
+    return int(term[2:], 2 if term.startswith("#b") else 16)
+
+
+def scalar(term):
+    if term in ("true", "false"):
+        return term
+    return (len(term[2:]) * (1 if term.startswith("#b") else 4), bits(term))
+
+
+def verify_expected_outcomes(scene, outcomes):
+    expected = {tuple(row["input"]): row for row in scene["expected_outcomes"]}
+    if not expected:
+        return
+    require(expected.keys() == outcomes.keys(),
+            f"规格与执行的输入域不同，缺少 {sorted(expected.keys() - outcomes.keys())}，"
+            f"多出 {sorted(outcomes.keys() - expected.keys())}")
+    for inputs, row in expected.items():
+        outcome = outcomes[inputs]
+        exception = row.get("exception")
+        if exception is not None:
+            require(outcome.get("终态") == "uncaught_exception"
+                    and outcome["异常构造子"] == exception["constructor"]
+                    and scalar(outcome["值"]["exception_payload"]) == scalar(exception["payload"]),
+                    f"输入 {inputs} 的未捕获异常与规格不同 {outcome}")
+        else:
+            require("终态" not in outcome and outcome["值"]["prop"] == "true",
+                    f"输入 {inputs} 应到达返回 true 的正常出口，实际 {outcome}")
+        for name, value in row["values"].items():
+            actual = outcome["值"][name]
+            require(scalar(actual) == scalar(value), f"输入 {inputs} 的 {name} 期望 {value}，实际 {actual}")
+        writes = [(bits(event["address"]), event["bytes"], bits(event["data"])) for event in outcome["访存"]
+                  if event["operation"] == "write"]
+        expected_writes = [(int(write["address"], 16), write["bytes"], int(write["data"], 16))
+                           for write in row["writes"]]
+        require(writes == expected_writes, f"输入 {inputs} 的写入序列期望 {expected_writes}，实际 {writes}")
 
 
 def semantic_difference(baseline, other):
@@ -297,6 +407,8 @@ class ModeResult:
     observations: tuple | None = None
     errors: list = field(default_factory=list)
     assertions: list = field(default_factory=list)
+    diagnostics: dict | None = None
+    reverse_diagnostics: dict | None = None
 
 
 def rejects_as(row, reason):
@@ -305,50 +417,85 @@ def rejects_as(row, reason):
     return observed.replace("_", "").casefold() == reason.casefold()
 
 
-def run_mode(scene, shape, mode, binary, directory, seconds, *, reverse=False):
+def config_text(scene, profile, mode):
+    enabled = mode != "off"
+    includes = [str(ROOT / "configs/plain.toml")]
+    if profile == "long":
+        includes.append(str(HERE / "long.toml"))
+    options = {"enabled": enabled, "strategy": mode if enabled else "recursive",
+               "ordered_events": scene["ordered_events"]}
+    if scene["merge_concrete_values"] is not None:
+        options["merge_concrete_values"] = scene["merge_concrete_values"]
+    if scene["assertion_inputs"] is not None:
+        options["arm_error_leaf"] = True
+    if enabled and scene["expect_prefix_rejection"] is not None:
+        options.update(defer_exit_check=True, partial_commit_deferred_mode=True, partial_commit_prefix=True)
+    diagnostics = {}
+    if enabled and scene["require_coi_slice"]:
+        options.update(incremental_choice_dag=True, coi_query_slicing=True, defer_exit_check=True)
+        diagnostics["probe_query_timings"] = True
+    if scene["tail_function"]:
+        diagnostics["call_census"] = True
+    options.update(scene["path_merge"])
+    settings = [f"includes = {json.dumps(includes, ensure_ascii=False)}"]
+    for table, values in (("execution_limits.path_merge", options),
+                          ("execution_limits.path_merge.diagnostics", diagnostics),
+                          ("const_primops", scene["const_primops"])):
+        if values:
+            settings.append(f"\n[{table}]")
+            settings.extend(f"{json.dumps(key, ensure_ascii=False)} = {json.dumps(value, ensure_ascii=False)}"
+                            for key, value in values.items())
+    return "\n".join(settings) + "\n"
+
+
+def matches_root_rejection(row, expected):
+    if row.get("kind") != "merge_root_end" or not row.get("failure"):
+        return False
+    origin, failure = row["origin"], row["failure"]
+    return (origin["function"] == expected["function"] and origin["pc"] == expected["branch_pc"]
+            and failure["at"]["function"] == expected["function"] and failure["at"]["pc"] == expected["pc"]
+            and failure["stage"] == expected["stage"] and rejects_as(failure, expected["reason"]))
+
+
+def run_mode(scene, shape, profile, mode, binary, directory, seconds, *, reverse=False):
     result = ModeResult()
     output_name = f"{mode}-reverse" if reverse else mode
     target = directory / f"{output_name}.paths.json"
     target.unlink(missing_ok=True)
+    stats = directory / f"{output_name}.stats.json"
+    stats.unlink(missing_ok=True)
     config = directory / f"{mode}.toml"
     enabled = mode != "off"
     expected = scene["expect_paths_merged" if enabled else "expect_paths_unmerged"]
-    strategy = mode if enabled else "recursive"
-    ordered = str(scene["ordered_events"]).lower()
-    settings = (f"includes = [{json.dumps(str(ROOT / 'configs/plain.toml'))}]\n"
-                "[execution_limits.path_merge]\n"
-                f"enabled = {str(enabled).lower()}\nstrategy = {json.dumps(strategy)}\n"
-                f"ordered_events = {ordered}\n")
-    merge_concrete = scene["merge_concrete_values"]
-    if merge_concrete is not None:
-        settings += f"merge_concrete_values = {str(merge_concrete).lower()}\n"
     expected_failures = scene["assertion_inputs"]
-    if expected_failures is not None:
-        settings += "arm_error_leaf = true\n"
     local_rejection = scene["expect_local_rejection"] if enabled else None
     prefix_rejection = scene["expect_prefix_rejection"] if enabled else None
-    if prefix_rejection is not None:
-        settings += "defer_exit_check = true\npartial_commit_deferred_mode = true\npartial_commit_prefix = true\n"
-    if enabled and scene["require_coi_slice"]:
-        settings += ("incremental_choice_dag = true\ncoi_query_slicing = true\ndefer_exit_check = true\n"
-                     "[execution_limits.path_merge.diagnostics]\nprobe_query_timings = true\n")
-    config.write_text(settings, encoding="utf-8")
+    root_rejection = scene["root_rejection"] if enabled else None
+    observes_exception = any("exception" in row for row in scene["expected_outcomes"])
+    config.write_text(config_text(scene, profile, mode), encoding="utf-8")
     try:
-        command = [str(binary), "-A", str(directory / "model.ir"), "-C", str(config), "-p", "prop", "-T", "2",
+        command = [str(binary), "-A", str(directory.parent / "model.ir"), "-C", str(config), "-p", "prop", "-T", "2",
                    "--expect-paths", str(expected), "--dump-paths", str(target), "--scenario-observations",
+                   "--scenario-stats", str(stats),
                    *(["--sequential-ram"] if scene["sequential_ram"] else []),
-                   *(["--merge-diagnostics", "detail"] if local_rejection or prefix_rejection else []),
+                   *(["--merge-diagnostics", "detail"] if local_rejection or prefix_rejection or root_rejection else []),
                    *(["--observe-assertion-failures"] if scene["assertion_failures"] else []),
+                   *(["--observe-uncaught-exceptions"] if observes_exception else []),
                    *(["--reverse-region-ready"] if reverse else [])]
         if expected_failures is not None:
             assertions = directory / f"{output_name}.assertions.json"
             assertions.unlink(missing_ok=True)
             command.extend(["--dump-assertions", str(assertions)])
-        process = run(command, seconds, cwd=directory)
+        process = run(command, seconds, cwd=directory, env={**os.environ, "ISLA_STATS": "1"})
         log = directory / f"{output_name}.log"
         log.write_text(process.stdout + process.stderr, encoding="utf-8")
+        if stats.is_file():
+            result.diagnostics = json.loads(stats.read_text(encoding="utf-8"))
+            require(all(type(result.diagnostics[key]) is int and result.diagnostics[key] >= 0
+                        for key in ("region_attempts", "native_z3_checks")), f"执行计数无效，见 {stats}")
         require(process.returncode in (0, 2) and "ok" in process.stdout.splitlines(),
                 f"property 执行或性质失败（退出 {process.returncode}），见 {log}")
+        require(result.diagnostics is not None, f"缺少执行计数，见 {log}")
         if enabled and scene["require_coi_slice"]:
             events = (json.loads(line) for line in process.stderr.splitlines()
                       if line.startswith('{"') and '"probe_query_event"' in line)
@@ -357,11 +504,13 @@ def run_mode(scene, shape, mode, binary, directory, seconds, *, reverse=False):
         paths = json.loads(target.read_text(encoding="utf-8"))
         result.count = sum(path.get("terminal") is None for path in paths)
         failures = [path for path in paths if path.get("terminal") is not None]
-        require(all(path["terminal"] == "assertion_failure" for path in failures), "未知场景错误终态")
+        known = {"assertion_failure", "uncaught_exception"} if observes_exception else {"assertion_failure"}
+        require(all(path["terminal"] in known for path in failures), "未知场景错误终态")
         if result.count != expected:
             result.assertions.append(f"期望 {expected} 条完成路径，实际 {result.count} 条")
         require(process.returncode == (2 if result.count != expected else 0), "property 退出码与路径计数不符")
         result.observations = summarize_paths(paths, scene, seconds)
+        verify_expected_outcomes(scene, result.observations[0])
         if expected_failures is not None:
             failures = assertion_partition(json.loads(assertions.read_text(encoding="utf-8")), scene, seconds)
             require(failures == set(map(tuple, expected_failures)), f"失败断言输入不符，实际 {sorted(failures)}")
@@ -373,8 +522,21 @@ def run_mode(scene, shape, mode, binary, directory, seconds, *, reverse=False):
             require(checked.returncode in (0, 2), f"形状检查器失败\n{checked.stdout}{checked.stderr}")
             if checked.returncode == 2:
                 result.assertions.append(checked.stderr.strip())
-        if local_rejection or prefix_rejection:
+        if local_rejection or prefix_rejection or root_rejection or scene["tail_function"]:
             diagnostic_rows = [json.loads(line) for line in process.stderr.splitlines() if line.startswith('{"')]
+            if scene["tail_function"]:
+                require(not any(row.get("kind") == "call_census_truncated" for row in diagnostic_rows),
+                        f"调用计数诊断被截断，见 {log}")
+                result.diagnostics["tail_calls"] = sum(row.get("kind") == "call_census_enter"
+                                                       and row.get("function") == scene["tail_function"]
+                                                       for row in diagnostic_rows)
+                require(result.diagnostics["tail_calls"] == expected,
+                        f"尾段 {scene['tail_function']} 期望推演 {expected} 次，实际 "
+                        f"{result.diagnostics['tail_calls']} 次，见 {log}")
+            if root_rejection and (scene["status"] != "xfail" or result.assertions):
+                matches = [row["failure"] for row in diagnostic_rows if matches_root_rejection(row, root_rejection)]
+                require(len(matches) == 1, f"期望恰好一次目标区域拒绝 {root_rejection}，见 {log}")
+                result.diagnostics["root_rejection"] = matches[0]
             if local_rejection:
                 require(any(row.get("kind") == "merge_value_reject" and row.get("stage") == "local_join_rejected"
                             and rejects_as(row, local_rejection) and row.get("parent_attempt") is not None
@@ -395,37 +557,21 @@ def run_mode(scene, shape, mode, binary, directory, seconds, *, reverse=False):
     return result
 
 
-def run_scene(scene, source, binary, plugin, directory, seconds):
-    results = {mode: ModeResult() for mode in MODES}
-    if scene["status"] == "todo":
-        for result in results.values():
-            result.status = "TODO"
-        return results
+def run_profile(scene, shape, profile, binary, directory, seconds):
     directory.mkdir(parents=True, exist_ok=True)
-    try:
-        compile_result = run(["sail", "-plugin", str(plugin), "-isla", str(source),
-                              str(PROPERTY / "include/config.sail"), "-o", "model"], seconds, cwd=directory)
-        log = directory / "sail.log"
-        log.write_text(compile_result.stdout + compile_result.stderr, encoding="utf-8")
-        require(compile_result.returncode == 0, f"Sail 编译失败，见 {log}")
-    except (CheckError, OSError) as error:
-        for result in results.values():
-            result.errors.append(str(error))
-        return results
-
-    shape = source.with_suffix(".shape")
-    results = {mode: run_mode(scene, shape, mode, binary, directory, seconds) for mode in MODES}
+    results = {mode: run_mode(scene, shape, profile, mode, binary, directory, seconds) for mode in MODES}
     off, recursive, flat = (results[mode] for mode in MODES)
     if scene["reverse_region_ready"]:
         for mode in ("recursive", "flat"):
             forward = results[mode]
-            reverse = run_mode(scene, shape, mode, binary, directory, seconds, reverse=True)
+            reverse = run_mode(scene, shape, profile, mode, binary, directory, seconds, reverse=True)
+            forward.reverse_diagnostics = reverse.diagnostics
             forward.errors.extend(reverse.errors)
             forward.assertions.extend(reverse.assertions)
             if forward.observations != reverse.observations:
                 forward.errors.append("同一 IR 的正序和逆序观测或守卫分组不同")
     for merged in (recursive, flat):
-        if merged.observations is not None and off.observations is not None:
+        if merged.observations is not None and off.observations is not None and not off.errors:
             difference = semantic_difference(off.observations[0], merged.observations[0])
             if difference:
                 merged.errors.append(difference)
@@ -446,21 +592,43 @@ def run_scene(scene, source, binary, plugin, directory, seconds):
     return results
 
 
+def run_scene(scene, source, binaries, plugin, directory, seconds):
+    status, errors = "TODO", []
+    if scene["status"] != "todo":
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            compile_result = run(["sail", "-plugin", str(plugin), "-isla", str(source),
+                                  str(PROPERTY / "include/config.sail"), "-o", "model"], seconds, cwd=directory)
+            log = directory / "sail.log"
+            log.write_text(compile_result.stdout + compile_result.stderr, encoding="utf-8")
+            require(compile_result.returncode == 0, f"Sail 编译失败，见 {log}")
+        except (CheckError, OSError) as error:
+            status, errors = "FAIL", [str(error)]
+    shape = source.with_suffix(".shape")
+    for width, binary in binaries.items():
+        for profile in PROFILES:
+            if scene["status"] == "todo" or errors:
+                results = {mode: ModeResult(status=status, errors=errors.copy()) for mode in MODES}
+            else:
+                results = run_profile(scene, shape, profile, binary, directory / f"B{width}-{profile}", seconds)
+            yield scene, f"B{width}", profile, results
+
+
 def summary(records):
-    rows = ["| 场景 | 位向量 | off | recursive | flat |",
-            "| --- | --- | --- | --- | --- |"]
-    for scene, width, results in records:
+    rows = ["| 场景 | 位向量 | 配置 | off | recursive | flat |",
+            "| --- | --- | --- | --- | --- | --- |"]
+    for scene, width, profile, results in records:
         cells = []
         for result in results.values():
             count = "" if result.count is None else f"（{result.count} 条）"
             cells.append(result.status + count)
-        rows.append("| " + " | ".join([scene["id"], width, *cells]) + " |")
+        rows.append("| " + " | ".join([scene["id"], width, profile, *cells]) + " |")
     return "\n".join(rows)
 
 
 def details(records):
     shown_todos = set()
-    for scene, width, results in records:
+    for scene, width, profile, results in records:
         if scene["status"] == "todo" and scene["id"] not in shown_todos:
             shown_todos.add(scene["id"])
             yield f"{scene['id']} / TODO\n{scene['reason']}"
@@ -468,13 +636,25 @@ def details(records):
             if result.errors or result.assertions or result.status == "XPASS":
                 suffix = "\n请移除已通过的 xfail 标记" if result.status == "XPASS" else ""
                 messages = "\n".join([*result.errors, *result.assertions])
-                if result.status == "XFAIL":
+                if scene["reason"] and result.status in ("FAIL", "XFAIL"):
                     messages += f"\n{scene['reason']}"
-                yield f"{scene['id']} / {width} / {mode} / {result.status}\n{messages}{suffix}".rstrip()
+                yield f"{scene['id']} / {width} / {profile} / {mode} / {result.status}\n{messages}{suffix}".rstrip()
+
+
+def write_results(directory, records):
+    rows = []
+    for scene, width, profile, results in records:
+        for mode, result in results.items():
+            rows.append({"scenario": scene["id"], "bitvector": width, "profile": profile, "mode": mode,
+                         "status": result.status, "paths": result.count, "diagnostics": result.diagnostics,
+                         "reverse_diagnostics": result.reverse_diagnostics,
+                         "errors": result.errors, "shape_differences": result.assertions})
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "results.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def write_report(path, scenes, table, diagnostics):
-    sections = ["# Path merge 场景运行", "", table]
+    sections = ["# 路径合并场景运行", "", table]
     if diagnostics:
         sections += ["", "## 运行说明", "", "```text", "\n\n".join(diagnostics), "```"]
     for scene, source in scenes:
@@ -516,16 +696,18 @@ def main():
                     raise CheckError(f"{source.name} 的元数据无效\n{error}") from error
         require(scenes, "没有匹配的场景")
         widths = ("64", "129") if args.bitvector == "both" else (args.bitvector,)
-        records = []
+        binaries = {}
         for width in widths:
             binary = args.property_bin_dir.resolve() / ("isla-property" if width == "64" else "isla-property129")
             if any(scene["status"] != "todo" for scene, _ in scenes):
                 require(binary.is_file(), f"找不到 property 程序 {binary}")
                 require(args.plugin.is_file(), f"找不到 Sail 插件 {args.plugin}")
-            for scene, source in scenes:
-                directory = args.output_dir.resolve() / scene["id"] / f"B{width}"
-                results = run_scene(scene, source, binary, args.plugin.resolve(), directory, args.timeout)
-                records.append((scene, f"B{width}", results))
+            binaries[width] = binary
+        directory = args.output_dir.resolve()
+        plugin = args.plugin.resolve()
+        records = [record for scene, source in scenes
+                   for record in run_scene(scene, source, binaries, plugin, directory / scene["id"], args.timeout)]
+        write_results(directory, records)
         table = summary(records)
         diagnostics = list(details(records))
         print(table)
@@ -533,7 +715,7 @@ def main():
             print("\n" + "\n\n".join(diagnostics))
         if args.markdown:
             write_report(args.markdown, scenes, table, diagnostics)
-        return int(any(result.status in ("FAIL", "XPASS") for _, _, results in records for result in results.values()))
+        return int(any(result.status in ("FAIL", "XPASS") for _, _, _, results in records for result in results.values()))
     except (CheckError, OSError, re.error) as error:
         print(error, file=sys.stderr)
         return 2
