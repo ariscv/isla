@@ -65,6 +65,15 @@ struct MergeStats {
     merge_enumeration: Option<EnumerationCountStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     runtime: Option<RuntimeStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rejected_arm_feasibility: Option<RejectedArmFeasibilityStats>,
+}
+
+#[derive(Default, Serialize)]
+struct RejectedArmFeasibilityStats {
+    checks: usize,
+    reclaimed: usize,
+    seconds: f64,
 }
 
 #[derive(Default, Serialize)]
@@ -350,6 +359,13 @@ impl ExecutionStats {
                 merge.failures += 1;
             }
         }
+    }
+    pub(super) fn record_rejected_arm_check(&self, dead: bool, seconds: f64) {
+        let mut merge = self.merge.lock().unwrap();
+        let stats = merge.rejected_arm_feasibility.get_or_insert_with(Default::default);
+        stats.checks += 1;
+        stats.reclaimed += usize::from(dead);
+        stats.seconds += seconds;
     }
     fn record_fork(&self, function: Name, location: SourceLoc) {
         if self.enabled {

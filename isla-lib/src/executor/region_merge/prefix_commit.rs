@@ -116,6 +116,58 @@ impl<'ir, 'task, B: BV> Instruction<'ir, 'task, B> {
     }
 }
 
+/// 拒绝尚属于入口处的独立重试片段时，可用完整前提证明只有这片继续域不可达。
+pub(in crate::executor) fn reclaim_unreachable_retry<'ir, 'task, B: BV>(
+    error: &ExecError,
+    frame: &mut LocalFrame<'ir, B>,
+    instruction: &mut Option<Box<Instruction<'ir, 'task, B>>>,
+    solver: &mut Solver<B>,
+    timeout: PathTimeout,
+    stats: &stats::ExecutionStats,
+) -> bool {
+    use crate::error::ReasonCategory::{Indeterminate, Limit, ProgramStop};
+    let ExecError::SpeculativeReject { reason, function, pc, location, .. } = error else { return false };
+    if matches!(reason.category(), Indeterminate | Limit | ProgramStop)
+        || (*function, *pc) != (frame.function_name, frame.pc)
+        || !solver.region_queries_deferred()
+        || !solver.validates_candidates()
+        || !frame
+            .region_execution
+            .as_ref()
+            .is_some_and(|execution| execution.mode == crate::config::MergeMode::Adaptive)
+        || super::super::region_engine::prefix_resume::active(frame)
+        || !frame.region_arrivals.is_empty()
+        || !frame.pending_retry_operand.as_ref().is_some_and(|(pc, _)| *pc == frame.pc)
+        || frame.region_arm.is_none()
+        || frame.region_arm != solver.current_logical_arm()
+        || timeout.timed_out_with(|| frame.path_timing.snapshot())
+    {
+        return false;
+    }
+    let guard = frame.local_state.speculative_access.as_ref().unwrap().guard.as_ref().unwrap();
+    if !solver.at_retry_fragment_entry(guard, instruction.as_ref().map(|saved| saved.transaction)) {
+        return false;
+    }
+    let started = stats.enabled().then(Instant::now);
+    let _scope = stats::region_progress::QueryScope::enter("rejected_arm_feasibility");
+    let unreachable = solver.arm_error_guard_is_dead(guard)
+        || matches!(
+            solver.with_region_resume_queries(|solver| solver.check_candidate_sat_with(guard, *location)),
+            Some(SmtResult::Unsat)
+        );
+    // 若各继续片段随后全部关闭，祖先可能回滚。先确认其早先义务没有可达反例。
+    let reclaim = unreachable && matches!(solver.check_deferred_assertions(*location), Some(SmtResult::Unsat));
+    if let Some(started) = started {
+        stats.record_rejected_arm_check(reclaim, started.elapsed().as_secs_f64());
+    }
+    if reclaim {
+        if let Some(saved) = instruction.take() {
+            saved.restore(frame, solver);
+        }
+    }
+    reclaim
+}
+
 pub(in crate::executor) fn is_cut<B>(frame: &LocalFrame<B>) -> bool {
     frame
         .region_execution

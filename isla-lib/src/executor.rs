@@ -2335,6 +2335,16 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
             Err(error) => error,
         };
+        if region_merge::prefix_commit::reclaim_unreachable_retry(
+            &error,
+            frame,
+            &mut instruction,
+            solver,
+            timeout,
+            &shared_state.execution_stats,
+        ) {
+            return Ok(Run::Dead);
+        }
         if let Some(rejection) = instruction
             .as_ref()
             .and_then(|_| region_merge::prefix_commit::Instruction::rejection(&error, frame, timeout))
@@ -2404,6 +2414,18 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 shared_state,
             )
         };
+        if retry.as_ref().is_err_and(|error| {
+            region_merge::prefix_commit::reclaim_unreachable_retry(
+                error,
+                frame,
+                &mut instruction,
+                solver,
+                timeout,
+                &shared_state.execution_stats,
+            )
+        }) {
+            return Ok(Run::Dead);
+        }
         if let Some(saved) = instruction.take() {
             if let Err(error) = &retry {
                 if let Some(rejection) = region_merge::prefix_commit::Instruction::rejection(error, frame, timeout) {

@@ -1,5 +1,317 @@
 use super::*;
 
+const DEFERRED_WRITE_BASE: u64 = 0x1000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeferredWriteWidths {
+    Positive,
+    ZeroExcluded,
+    ZeroReachable,
+}
+
+fn deferred_write_program() -> Vec<Instr<Name, B64>> {
+    let data = test_name(2260);
+    let written = test_name(2261);
+    let read_back = test_name(2262);
+    let address = Exp::Bits(B64::new(DEFERRED_WRITE_BASE, 64));
+    vec![
+        Instr::Jump(input(0), 2, info()),
+        Instr::Goto(3),
+        Instr::PrimopVariadic(
+            Loc::Id(written),
+            primop::variadic_primops()["platform_write_mem"],
+            vec![Exp::Unit, Exp::I128(64), address.clone(), Exp::I128(2), Exp::Id(data)],
+            info(),
+        ),
+        Instr::PrimopVariadic(
+            Loc::Id(read_back),
+            primop::variadic_primops()["platform_read_mem"],
+            vec![Exp::Unit, Exp::I128(64), address, Exp::I128(2)],
+            info(),
+        ),
+        Instr::Copy(
+            Loc::Id(RETURN),
+            Exp::Call(Op::Eq, vec![Exp::Id(read_back), Exp::Bits(B64::new(0x3412, 16))]),
+            info(),
+        ),
+        Instr::End,
+    ]
+}
+
+fn deferred_write_inputs(frame: &mut LocalFrame<B64>, solver: &mut Solver<B64>, widths: DeferredWriteWidths) {
+    use smtlib::{bits64, Exp::*, Ty};
+    let input_symbol = |id| match frame.vars()[&test_name(id)] {
+        UVal::Init(Val::Symbolic(symbol)) => symbol,
+        _ => panic!("夹具输入必须是已声明的符号布尔值"),
+    };
+    let zero_width = input_symbol(901);
+    let wide = input_symbol(902);
+    if widths == DeferredWriteWidths::ZeroExcluded {
+        let array = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(1)), Box::new(Ty::Bool)), info());
+        let select = |index| Select(Box::new(Var(array)), Box::new(index));
+        solver.assert(select(bits64(0, 1)));
+        solver.assert(Not(Box::new(select(Ite(
+            Box::new(Var(zero_width)),
+            Box::new(bits64(0, 1)),
+            Box::new(bits64(1, 1)),
+        )))));
+    }
+    let positive =
+        Ite(Box::new(Var(wide)), Box::new(crate::primop_util::smt_i128(16)), Box::new(crate::primop_util::smt_i128(8)));
+    let len = if widths == DeferredWriteWidths::Positive {
+        positive
+    } else {
+        Ite(Box::new(Var(zero_width)), Box::new(crate::primop_util::smt_i128(0)), Box::new(positive))
+    };
+    let len = solver.define_const(len, info());
+    let data = solver.define_bitvector(bits64(0x3412, 16), info());
+    frame.vars_mut().insert(test_name(2260), UVal::Init(Val::SymBits { data, len, cap: 16 }));
+    frame.vars_mut().insert(test_name(2261), UVal::Init(Val::Bool(false)));
+    frame.vars_mut().insert(test_name(2262), UVal::Init(Val::Bits(B64::zeros(16))));
+    frame.memory_mut().add_zero_region(DEFERRED_WRITE_BASE..DEFERRED_WRITE_BASE + 2);
+    crate::memory::install_seq_memory(frame.memory_mut(), 64, solver, true);
+}
+
+#[test]
+fn deferred_rejected_width_arm_is_reclaimed() {
+    if !run_in_diagnostics_process(concat!(module_path!(), "::deferred_rejected_width_arm_is_reclaimed")) {
+        return;
+    }
+    crate::config::RegionOptions { defer_exit_check: true, lazy_z3_scope: true, ..Default::default() }.configure();
+    run_deep_region_test(|| {
+        let shared = empty_shared_state();
+        for widths in [DeferredWriteWidths::Positive, DeferredWriteWidths::ZeroExcluded] {
+            let run = |merge| {
+                paths_with_solver_state(
+                    deferred_write_program(),
+                    &shared,
+                    3,
+                    ExecutionLimits::default().with_path_merging(merge).with_region_global_state(true),
+                    crate::memory::Memory::new(),
+                    |frame, solver| deferred_write_inputs(frame, solver, widths),
+                    false,
+                )
+            };
+            let (ordinary, _, _) = run(false);
+            let (merged, _, rejections) = run(true);
+            assert_eq!((ordinary.len(), merged.len()), (3, 1));
+            assert!(rejections.get(SpeculativeRejectReason::StateEffect.to_string()).is_none(), "{rejections:?}");
+            let mut writes: Vec<_> = merged[0]
+                .checkpoint
+                .trace()
+                .as_ref()
+                .unwrap()
+                .events_with_guards_rev()
+                .filter_map(|(event, guard)| match event {
+                    Event::WriteMem { bytes, .. } => Some((*bytes, guard.is_some())),
+                    _ => None,
+                })
+                .collect();
+            writes.sort_unstable();
+            assert_eq!(writes, [(1, true), (2, true)]);
+            let context = Context::new(Config::new());
+            for branch in [false, true] {
+                for zero_width in [false, true] {
+                    for wide in [false, true] {
+                        let observe = |paths: &[Path]| {
+                            paths
+                                .iter()
+                                .filter_map(|path| {
+                                    let mut solver = Solver::from_checkpoint(&context, path.checkpoint.clone());
+                                    for (id, value) in [(900, branch), (901, zero_width), (902, wide)] {
+                                        let UVal::Init(Val::Symbolic(symbol)) = path.variables[&test_name(id)] else {
+                                            panic!("夹具必须保留输入")
+                                        };
+                                        solver.assert(Formula::Eq(
+                                            Box::new(Formula::Var(symbol)),
+                                            Box::new(Formula::Bool(value)),
+                                        ));
+                                    }
+                                    if solver.check_sat(info()).is_unsat().unwrap() {
+                                        return None;
+                                    }
+                                    let mut model = crate::smt::Model::new(&mut solver);
+                                    model.set_complete_model(true);
+                                    let write_widths = path
+                                        .checkpoint
+                                        .trace()
+                                        .as_ref()
+                                        .unwrap()
+                                        .events_with_guards_rev()
+                                        .filter_map(|(event, guard)| {
+                                            let Event::WriteMem { bytes, .. } = event else { return None };
+                                            let enabled = guard.is_none_or(|guard| {
+                                                model.get_exp(guard).unwrap().unwrap_exp() == Formula::Bool(true)
+                                            });
+                                            enabled.then_some(*bytes)
+                                        })
+                                        .collect::<Vec<_>>();
+                                    Some((model.get_val(&path.value).unwrap(), write_widths))
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        let expected = if zero_width && widths == DeferredWriteWidths::ZeroExcluded {
+                            Vec::new()
+                        } else {
+                            let writes = if branch { vec![if wide { 2 } else { 1 }] } else { Vec::new() };
+                            vec![(Val::Bool(branch && wide), writes)]
+                        };
+                        assert_eq!(observe(&ordinary), expected);
+                        assert_eq!(observe(&merged), expected);
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn deferred_rejected_width_arm_keeps_the_original_rejection_if_reachable() {
+    if !run_in_diagnostics_process(concat!(
+        module_path!(),
+        "::deferred_rejected_width_arm_keeps_the_original_rejection_if_reachable"
+    )) {
+        return;
+    }
+    crate::config::RegionOptions { defer_exit_check: true, lazy_z3_scope: true, ..Default::default() }.configure();
+    run_deep_region_test(|| {
+        let shared = empty_shared_state();
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut frame = make_frame(deferred_write_program());
+        let [branch, zero_width, _] = [900, 901, 902].map(|id| {
+            let value = solver.declare_const(smtlib::Ty::Bool, info());
+            frame.vars_mut().insert(test_name(id), UVal::Init(Val::Symbolic(value)));
+            value
+        });
+        deferred_write_inputs(&mut frame, &mut solver, DeferredWriteWidths::ZeroReachable);
+        let mut state = TaskState::new()
+            .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_region_global_state(true));
+        state.speculation_stats = speculation::SpeculationStats::new(true);
+        let queue = Worker::new_lifo();
+        let result = region_merge::try_region(
+            branch,
+            2,
+            0,
+            TaskId::fresh(),
+            &mut Fraction::one(),
+            PathTimeout::unlimited(),
+            None,
+            &SingleForkSink { queue: &queue },
+            &mut frame,
+            &state,
+            &shared,
+            &mut solver,
+            info(),
+        )
+        .unwrap();
+        assert!(matches!(result, region_merge::RegionResult::Rejected));
+        let reasons = state.speculation_stats().reject_json();
+        assert_eq!(reasons["reason_counts"][SpeculativeRejectReason::StateEffect.to_string()], 1);
+        assert_eq!(
+            solver.check_sat_with(
+                &Formula::And(Box::new(Formula::Var(branch)), Box::new(Formula::Var(zero_width))),
+                info()
+            ),
+            SmtResult::Sat
+        );
+    });
+}
+
+#[test]
+fn deferred_rejected_retry_fragment_preserves_an_earlier_failure_and_a_completed_sibling() {
+    use crate::config::MergeMode;
+    use crate::ir::regions::{Region, RegionKind, RegionPoint};
+    use smtlib::Exp::{Not, Var};
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let shared = empty_shared_state();
+    let state = TaskState::new()
+        .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_region_global_state(true));
+    let queue = Worker::new_lifo();
+    let sink = SingleForkSink { queue: &queue };
+    let region = Arc::new(Region {
+        branch_pc: 0,
+        join: RegionPoint::Instruction(3),
+        has_back_edge: false,
+        nodes: [0, 1, 2].into_iter().collect(),
+        kind: RegionKind::Reconvergent,
+        local_variables: Default::default(),
+    });
+    for earlier_failure in [false, true] {
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut frame = make_frame(deferred_write_program());
+        let [branch, zero_width, _] = [900, 901, 902].map(|id| {
+            let value = solver.declare_const(smtlib::Ty::Bool, info());
+            frame.vars_mut().insert(test_name(id), UVal::Init(Val::Symbolic(value)));
+            value
+        });
+        deferred_write_inputs(
+            &mut frame,
+            &mut solver,
+            if earlier_failure { DeferredWriteWidths::ZeroReachable } else { DeferredWriteWidths::ZeroExcluded },
+        );
+        let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, &state, info());
+        let root = solver.start_transaction();
+        solver.with_deferred_region_queries(|solver| {
+            let parent = solver.new_logical_arm(None);
+            let base = region_engine::branch_arm(&base, 2, Var(branch), parent);
+            let parent_tx = solver.start_transaction_with_guard(Some(Var(branch)));
+            solver.with_logical_arm(parent, |solver| {
+                if earlier_failure {
+                    solver.defer_assertion(Not(Box::new(Var(zero_width))), info());
+                }
+                let sibling = solver.new_logical_arm(Some(parent));
+                let mut completed = region_engine::branch_arm(&base, 2, Not(Box::new(Var(zero_width))), sibling);
+                let guard = completed.local_state.speculative_access.as_ref().unwrap().guard.clone();
+                solver.start_transaction_with_guard(guard);
+                solver.with_logical_arm(sibling, |solver| {
+                    completed
+                        .write_ram(
+                            Val::Unit,
+                            Val::Bits(B64::new(DEFERRED_WRITE_BASE, 64)),
+                            Val::Bits(B64::new(0x12, 8)),
+                            solver,
+                        )
+                        .unwrap();
+                    solver.commit_transaction();
+                });
+                let candidate = solver.new_logical_arm(Some(parent));
+                let mut rejected = region_engine::branch_arm(&base, 2, Var(zero_width), candidate);
+                rejected.pending_retry_operand = Some((2, Val::Unit));
+                let guard = rejected.local_state.speculative_access.as_ref().unwrap().guard.clone();
+                let candidate_tx = solver.start_transaction_with_guard(guard);
+                let result = solver.with_logical_arm(candidate, |solver| {
+                    region_engine::advance_arm(
+                        0,
+                        TaskId::fresh(),
+                        &mut Fraction::one(),
+                        PathTimeout::unlimited(),
+                        None,
+                        &sink,
+                        &mut rejected,
+                        &state,
+                        &shared,
+                        solver,
+                        false,
+                        candidate_tx,
+                        info(),
+                    )
+                });
+                if earlier_failure {
+                    assert_eq!(result.unwrap_err().rejection_reason(), Some(SpeculativeRejectReason::StateEffect));
+                    assert_eq!(solver.check_deferred_assertions(info()), Some(SmtResult::Sat));
+                } else {
+                    assert_eq!(result.unwrap(), Some(false));
+                }
+                assert!(solver.transaction_has_memory_writes(), "已完成兄弟的 RAM 写必须保留");
+                solver.rollback_transaction(parent_tx);
+            });
+        });
+        solver.rollback_transaction(root);
+    }
+}
+
 fn admit_structure(max_merge_depth: Option<i64>) {
     crate::config::RegionOptions {
         partial_commit_prefix: true,

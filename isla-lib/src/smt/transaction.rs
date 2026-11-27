@@ -358,6 +358,24 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.savepoints.iter().any(|savepoint| savepoint.invalid)
     }
 
+    /// 继续片段仍位于入口时，当前求解器与失败指令前的前提等价。
+    pub(crate) fn at_retry_fragment_entry(&self, guard: &Exp<Sym>, instruction: Option<SolverTransaction>) -> bool {
+        let frames = match (instruction, self.savepoints.split_last()) {
+            (None, Some(_)) => self.savepoints.as_slice(),
+            (Some(token), Some((saved, parents))) if saved.token == token && saved.guard.is_none() => parents,
+            _ => return false,
+        };
+        frames.last().is_some_and(|fragment| {
+            fragment.guard.as_ref() == Some(guard)
+                && self.transaction_conditions.len() == fragment.condition_depth + 1
+                && !self.transaction_invalid()
+                // 具体化数据可新增纯定义。新断言或事件意味着不能使用当前求解器代替指令前状态。
+                && self.transaction_events[fragment.events_len..]
+                    .iter()
+                    .all(|event| matches!(event, Event::Smt(Def::DeclareConst(..) | Def::DefineConst(..), ..)))
+        })
+    }
+
     /// 臂条件只在推演期间生效；正常返回、Err 返回及 panic 展开均配对 pop。
     pub(crate) fn with_transaction_condition<T>(&mut self, condition: &Exp<Sym>, f: impl FnOnce(&mut Self) -> T) -> T {
         let cost_scope =
