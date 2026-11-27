@@ -69,6 +69,42 @@ fn resolve<'a, 'prefix: 'a, B: BV>(mut exp: &'a Exp<Sym>, prefix: &PathCondition
     exp
 }
 
+/// 赋值的符号在表中预置为真。只在原始定义上查找指向这些符号的依赖。
+fn definition_uses_input<B: BV>(sym: Sym, prefix: &PathConditions<'_, B>, memo: &mut HashMap<Sym, bool>) -> bool {
+    if let Some(&depends) = memo.get(&sym) {
+        return depends;
+    }
+    enum Step {
+        Visit(Sym),
+        Resolve(Sym, HashSet<Sym, ahash::RandomState>),
+    }
+    let mut pending = vec![Step::Visit(sym)];
+    let mut visiting = HashSet::new();
+    while let Some(step) = pending.pop() {
+        match step {
+            Step::Visit(current) => {
+                if memo.contains_key(&current) {
+                    continue;
+                }
+                let Some(definition) = prefix.definition(current) else {
+                    memo.insert(current, false);
+                    continue;
+                };
+                assert!(visiting.insert(current), "有限域投影的定义链含环：{current:?}");
+                let inputs = definition.variables();
+                let resolve = pending.len();
+                pending.extend(inputs.iter().filter(|input| !memo.contains_key(*input)).copied().map(Step::Visit));
+                pending.insert(resolve, Step::Resolve(current, inputs));
+            }
+            Step::Resolve(current, inputs) => {
+                memo.insert(current, inputs.iter().any(|input| memo[input]));
+                visiting.remove(&current);
+            }
+        }
+    }
+    memo[&sym]
+}
+
 fn implies_equality<B: BV>(
     guard: &Exp<Sym>,
     lhs: &Exp<Sym>,
@@ -651,11 +687,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 原生化简可能把锚点改写到不再是目标的子表达式。沿原定义逐层代入已知值。
-    fn project_finite_definition(
+    fn project_finite_definition_with_dependencies(
         &self,
         sym: Sym,
         prefix: &PathConditions<'_, B>,
         projected: &mut HashMap<Sym, Option<Exp<Sym>>>,
+        mut dependencies: Option<&mut HashMap<Sym, bool>>,
     ) -> Option<Exp<Sym>> {
         if let Some(value) = projected.get(&sym) {
             return value.clone();
@@ -672,10 +709,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     if projected.contains_key(&current) {
                         continue;
                     }
+                    if dependencies.as_deref_mut().is_some_and(|memo| !definition_uses_input(current, prefix, memo)) {
+                        projected.insert(current, None);
+                        continue;
+                    }
                     let Some(definition) = prefix.definition(current) else {
                         projected.insert(current, None);
                         continue;
                     };
+                    #[cfg(test)]
+                    PROJECT_DEFINITION_VISITS.set(PROJECT_DEFINITION_VISITS.get() + 1);
                     assert!(visiting.insert(current), "有限域投影的定义链含环：{current:?}");
                     pending.push(Step::Project(current, definition));
                     let first_input = pending.len();
@@ -764,12 +807,22 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         projected[&sym].clone()
     }
 
+    fn project_finite_definition(
+        &self,
+        sym: Sym,
+        prefix: &PathConditions<'_, B>,
+        projected: &mut HashMap<Sym, Option<Exp<Sym>>>,
+    ) -> Option<Exp<Sym>> {
+        self.project_finite_definition_with_dependencies(sym, prefix, projected, None)
+    }
+
     /// 只把本候选已求出的值代回活动比较。两个操作数可能经过单独的位宽转换。
     fn project_order_guard(
         &self,
         guard: &Exp<Sym>,
         prefix: &PathConditions<'_, B>,
         projected: &mut HashMap<Sym, Option<Exp<Sym>>>,
+        mut dependencies: Option<&mut HashMap<Sym, bool>>,
     ) -> Option<bool> {
         use Exp::*;
         let mut atom = resolve(guard, prefix);
@@ -798,7 +851,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     operand = *sym;
                 }
                 let value = if matches!(projected.get(&operand), Some(Some(_))) {
-                    self.project_finite_definition(*v, prefix, projected)
+                    self.project_finite_definition_with_dependencies(*v, prefix, projected, dependencies.as_deref_mut())
                 } else {
                     None
                 };
@@ -883,6 +936,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut pruned_by_guard = false;
         let mut admissible = Vec::new();
         let mut exact = true;
+        let mut definition_dependencies = None;
+        let mut related_assertions = None;
         'candidate: for candidate in candidates {
             if stopping() {
                 return FiniteDomain::Unknown;
@@ -923,21 +978,40 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 Some(value) => value,
                 None if !free => {
                     let mut projected = HashMap::from([(source, Some(candidate))]);
-                    let Some(value) = self.project_finite_definition(target, prefix, &mut projected) else {
+                    let definition_dependencies =
+                        definition_dependencies.get_or_insert_with(|| HashMap::from([(source, true)]));
+                    let Some(value) = self.project_finite_definition_with_dependencies(
+                        target,
+                        prefix,
+                        &mut projected,
+                        Some(definition_dependencies),
+                    ) else {
                         return FiniteDomain::Unknown;
                     };
                     if self.region_queries_deferred()
-                        && self
-                            .transaction_conditions
-                            .iter()
-                            .rev()
-                            .any(|guard| self.project_order_guard(guard, prefix, &mut projected) == Some(false))
+                        && self.transaction_conditions.iter().rev().any(|guard| {
+                            self.project_order_guard(guard, prefix, &mut projected, Some(definition_dependencies))
+                                == Some(false)
+                        })
                     {
                         pruned_by_guard = true;
                         continue 'candidate;
                     }
                     // 重试的排除式可能引用遭化简的目标。先在原表达式中代入，再判是否必假。
-                    for assertion in prefix.assertions() {
+                    let related_assertions = related_assertions.get_or_insert_with(|| {
+                        prefix
+                            .assertions()
+                            .filter(|assertion| {
+                                assertion
+                                    .variables()
+                                    .into_iter()
+                                    .any(|sym| definition_uses_input(sym, prefix, definition_dependencies))
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    for &assertion in related_assertions.iter() {
+                        #[cfg(test)]
+                        PROJECT_ASSERTION_VISITS.set(PROJECT_ASSERTION_VISITS.get() + 1);
                         let mut changed = false;
                         let substituted = assertion
                             .map_var(&mut |sym| {
@@ -993,6 +1067,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 thread_local! {
     static PREFIX_EVENT_VISITS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
+    static PROJECT_DEFINITION_VISITS: Cell<usize> = const { Cell::new(0) };
+    static PROJECT_ASSERTION_VISITS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_SUBSTITUTIONS: Cell<usize> = const { Cell::new(0) };
     pub(super) static STRUCTURAL_BOOLS: Cell<usize> = const { Cell::new(0) };
     static BOUND_NODE_VISITS: Cell<usize> = const { Cell::new(0) };

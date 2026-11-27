@@ -528,28 +528,6 @@ pub(super) fn input_bit(index: usize) -> u128 {
     1 << (index % u128::BITS as usize)
 }
 
-fn source_uses_input<B: BV>(exp: &Formula, prefix: &PathConditions<'_, B>, memo: &mut HashMap<Sym, bool>) -> bool {
-    let roots = exp.variables();
-    let mut pending: Vec<_> = roots.iter().copied().map(|sym| (sym, false)).collect();
-    while let Some((sym, expanded)) = pending.pop() {
-        if memo.contains_key(&sym) {
-            continue;
-        }
-        let Some(def) = prefix.definition(sym) else {
-            memo.insert(sym, false);
-            continue;
-        };
-        let children = def.variables();
-        if expanded {
-            memo.insert(sym, children.iter().any(|c| memo[c]));
-        } else {
-            pending.push((sym, true));
-            pending.extend(children.into_iter().filter(|c| !memo.contains_key(c)).map(|c| (c, false)));
-        }
-    }
-    roots.iter().any(|sym| memo[sym])
-}
-
 impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(crate) fn arrival_fact_summary(
         &self,
@@ -810,7 +788,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             for (index, (exp, ast)) in facts.iter().enumerate() {
                 let mask = dependencies.mask(ast.z3_ast, ast.ctx.z3_ctx)?;
                 let is_guard = index >= prefix.ordinary_assertion_count();
-                let depends = !stage1 || mask != 0 || source_uses_input(exp, prefix, &mut source_dependencies);
+                let depends = !stage1
+                    || mask != 0
+                    || exp
+                        .variables()
+                        .into_iter()
+                        .any(|sym| definition_uses_input(sym, prefix, &mut source_dependencies));
                 if !depends {
                     match prefix.index.rewrites.for_assertion(is_guard).simplified(ast.clone()).0 {
                         Some(true) => continue,

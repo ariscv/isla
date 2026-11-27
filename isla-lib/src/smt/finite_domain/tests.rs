@@ -218,6 +218,69 @@ impl<B: BV> Solver<'_, B> {
 }
 
 #[test]
+fn projection_slices_definitions_and_assertions_by_anchor() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let source = solver.define_bitvector(Exp::Bvand(Box::new(Exp::Var(x)), Box::new(bits64(254, 8))), info);
+    let width = solver.define_bitvector(Exp::Extract(7, 1, Box::new(Exp::Var(source))), info);
+    let mut condition = solver.declare_const(Ty::Bool, info);
+    for n in 0..128 {
+        let flag = solver.declare_const(Ty::Bool, info);
+        condition = solver.define_const(Exp::And(Box::new(Exp::Var(condition)), Box::new(Exp::Var(flag))), info);
+        solver.assert(Exp::Or(Box::new(Exp::Var(flag)), Box::new(equal(x, n))));
+    }
+    let target = solver.define_bitvector(
+        Exp::Ite(Box::new(Exp::Var(condition)), Box::new(Exp::Var(width)), Box::new(Exp::Var(width))),
+        info,
+    );
+    let widened = solver.define_bitvector(Exp::ZeroExtend(1, Box::new(Exp::Var(width))), info);
+    let guard = not(Exp::Bvugt(Box::new(Exp::Var(widened)), Box::new(bits64(3, 8))));
+    solver.assert(not(Exp::Eq(Box::new(Exp::Var(width)), Box::new(bits64(3, 7)))));
+    let prefix = PathConditions::new(&solver).unwrap();
+    let anchor = solver.translate_exp(&Exp::Var(source));
+    let target_ast = solver.translate_exp(&Exp::Var(target));
+    let mut visits = (0, 0);
+    let assignments = [10, 2, 6, 0, 12, 8, 4, 14];
+    for n in assignments {
+        let candidate = bits64(n, 8);
+        assert!(target_ast.substitute(&anchor, &solver.translate_exp(&candidate)).unwrap().finite_bits().is_none());
+        let expected = solver.reference_projection(&prefix, target, source, vec![candidate.clone()]);
+        let expected_domain =
+            if n == 6 { FiniteDomain::Known(vec![]) } else { FiniteDomain::Bounded(vec![bits64(n / 2, 7)]) };
+        assert_eq!(expected, expected_domain);
+        let mut projected = HashMap::from([(source, Some(candidate.clone()))]);
+        assert_eq!(solver.project_finite_definition(target, &prefix, &mut projected), Some(bits64(n / 2, 7)));
+        assert_eq!(solver.project_order_guard(&guard, &prefix, &mut projected, None), Some(n <= 6));
+        assert_eq!(projected[&widened], Some(bits64(n / 2, 8)));
+        let mut sliced = HashMap::from([(source, Some(candidate.clone()))]);
+        let mut dependencies = HashMap::from([(source, true)]);
+        PROJECT_DEFINITION_VISITS.set(0);
+        assert_eq!(
+            solver.project_finite_definition_with_dependencies(target, &prefix, &mut sliced, Some(&mut dependencies)),
+            projected[&target],
+        );
+        assert_eq!(solver.project_order_guard(&guard, &prefix, &mut sliced, Some(&mut dependencies)), Some(n <= 6));
+        assert_eq!(sliced[&widened], projected[&widened]);
+        assert_eq!(PROJECT_DEFINITION_VISITS.get(), 3, "活动比较只额外展开位宽转换");
+        PROJECT_DEFINITION_VISITS.set(0);
+        PROJECT_ASSERTION_VISITS.set(0);
+        assert_eq!(solver.project_finite_values(&prefix, target, source, vec![candidate]), expected);
+        visits.0 += PROJECT_DEFINITION_VISITS.get();
+        visits.1 += PROJECT_ASSERTION_VISITS.get();
+    }
+    assert_eq!(visits, (16, 8), "每个候选只展开写宽与目标定义，只代入引用写宽的断言");
+    let candidates = assignments.map(|n| bits64(n, 8)).to_vec();
+    let expected = solver.reference_projection(&prefix, target, source, candidates.clone());
+    PROJECT_DEFINITION_VISITS.set(0);
+    PROJECT_ASSERTION_VISITS.set(0);
+    assert_eq!(solver.project_finite_values(&prefix, target, source, candidates), expected);
+    assert_eq!((PROJECT_DEFINITION_VISITS.get(), PROJECT_ASSERTION_VISITS.get()), visits);
+}
+
+#[test]
 fn projection_handles_5000_definitions_on_a_small_stack() {
     std::thread::Builder::new()
         .stack_size(256 * 1024)
@@ -236,6 +299,18 @@ fn projection_handles_5000_definitions_on_a_small_stack() {
 
             assert_eq!(solver.project_finite_definition(tail, &prefix, &mut projected), Some(bits64(5042, 16)));
             assert_eq!(projected.len(), 5001);
+            projected.retain(|sym, _| *sym == anchor);
+            let mut dependencies = HashMap::from([(anchor, true)]);
+            assert_eq!(
+                solver.project_finite_definition_with_dependencies(
+                    tail,
+                    &prefix,
+                    &mut projected,
+                    Some(&mut dependencies)
+                ),
+                Some(bits64(5042, 16)),
+            );
+            assert_eq!(dependencies.len(), 5001);
         })
         .unwrap()
         .join()
