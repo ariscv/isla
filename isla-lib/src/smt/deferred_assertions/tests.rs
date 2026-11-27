@@ -81,8 +81,10 @@ fn deferred_prefix_large_transaction_on_small_stack() {
 #[test]
 fn deferred_prefix_long_guard_on_small_stack() {
     configure_tastic(Tactic::Qfaufbv);
+    // 带调试信息的 dev 构建里，求解器复制 128 层守卫时派生的递归 clone 就会用尽 256 KiB，
+    // 先于被测的翻译递归溢出；栈取 512 KiB，让缺省 dev 构建能跑通。
     std::thread::Builder::new()
-        .stack_size(256 * 1024)
+        .stack_size(512 * 1024)
         .spawn(|| {
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
