@@ -688,6 +688,7 @@ fn partial_commit_nested_retry_operand_keeps_root() {
                     )))
                 }),
                 primop::Effect::Pure,
+                None,
                 info(),
             ),
             Instr::PrimopBinary(

@@ -120,7 +120,6 @@ pub(crate) enum StateEffectReason {
     LoopExitShape,
     LoopRegisterOrder,
     LoopExitPrefix,
-    StaticReset,
     IndirectWriteDepth,
 }
 
@@ -143,6 +142,7 @@ pub(crate) enum RejectionDetail {
     General,
     StateEffect(StateEffectReason),
     StaticPrimitive(Arc<str>),
+    StaticReset(Option<Arc<str>>),
     RetryOperand(RetryOperandKind),
 }
 

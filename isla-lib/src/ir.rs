@@ -897,7 +897,8 @@ pub enum Instr<A, B> {
     PrimopUnary(Loc<A>, Unary<B>, Exp<A>, SourceLoc),
     PrimopBinary(Loc<A>, Binary<B>, Exp<A>, Exp<A>, SourceLoc),
     PrimopVariadic(Loc<A>, Variadic<B>, Vec<Exp<A>>, SourceLoc),
-    PrimopReset(Loc<A>, Reset<B>, primop::Effect, SourceLoc),
+    /// 第四项保存配置原语改写前的 extern 标识，供静态拒绝诊断使用。
+    PrimopReset(Loc<A>, Reset<B>, primop::Effect, Option<A>, SourceLoc),
     Exit(ExitCause, SourceLoc),
     Arbitrary,
     End,
@@ -921,7 +922,7 @@ impl<A: fmt::Debug, B: fmt::Debug> fmt::Debug for Instr<A, B> {
             PrimopBinary(loc, fptr, lhs, rhs, info) => {
                 write!(f, "{:?} = {:p}({:?}, {:?}) ` {:?}", loc, fptr, lhs, rhs, info)
             }
-            PrimopReset(loc, reset, effect, info) => {
+            PrimopReset(loc, reset, effect, _, info) => {
                 write!(f, "{:?} = {:p} {:?} ` {:?}", loc, reset, effect, info)
             }
             PrimopVariadic(loc, fptr, args, info) => write!(f, "{:?} = {:p}({:?}) ` {:?}", loc, fptr, args, info),
@@ -1537,7 +1538,7 @@ fn insert_instr_primops<B: BV>(
                 } else if let Some(varop) = primops.variadic.get(name) {
                     Instr::PrimopVariadic(loc.clone(), *varop, args.clone(), *info)
                 } else if let Some((reset, effect)) = primops.consts.get(name) {
-                    Instr::PrimopReset(loc.clone(), reset.clone(), *effect, *info)
+                    Instr::PrimopReset(loc.clone(), reset.clone(), *effect, Some(*f), *info)
                 } else if name == "reg_deref" {
                     Instr::Call(loc.clone(), false, REG_DEREF, args.clone(), *info)
                 } else if name == "reset_registers" {

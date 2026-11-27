@@ -179,7 +179,7 @@ impl RegionCfg {
                 {
                     Instr::Exit(super::ExitCause::AssertionFailure, *info)
                 }
-                Instr::PrimopReset(loc, _, _, info) => Instr::Copy(loc.clone(), Exp::Unit, *info),
+                Instr::PrimopReset(loc, .., info) => Instr::Copy(loc.clone(), Exp::Unit, *info),
                 _ => instr.clone(),
             };
             if matches!(normalized_instr, Instr::Exit(super::ExitCause::AssertionFailure, _)) {
@@ -523,7 +523,7 @@ pub fn instruction_operands<B>(instr: &Instr<Name, B>) -> (Vec<&Exp<Name>>, Opti
             destination = Some(loc);
             expressions.extend([lhs, rhs]);
         }
-        Instr::PrimopReset(loc, _, _, _) => destination = Some(loc),
+        Instr::PrimopReset(loc, ..) => destination = Some(loc),
         Instr::Monomorphize(name, _, _) => {
             implicit_read = Some(*name);
         }
@@ -1392,7 +1392,13 @@ mod tests {
             decl(local),
             Instr::Goto(4),
             decl(name(2)),
-            Instr::PrimopReset(Loc::Addr(Box::new(Loc::Id(local))), reset.clone(), primop::reset_effect(&reset), info),
+            Instr::PrimopReset(
+                Loc::Addr(Box::new(Loc::Id(local))),
+                reset.clone(),
+                primop::reset_effect(&reset),
+                None,
+                info,
+            ),
             Instr::End,
         ];
         let mut regions = FunctionRegions::with_options(&body, options());

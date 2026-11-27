@@ -190,6 +190,7 @@ fn region_loop_exit_nested_budget_returns_both_frontiers_to_parent() {
                             }
                         }),
                         primop::Effect::Pure,
+                        None,
                         info(),
                     ),
                 ]);

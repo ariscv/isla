@@ -178,6 +178,48 @@ fn assert_rejection_origin(
     record
 }
 
+#[test]
+fn diagnostics_configured_primitive_keeps_its_extern_name() {
+    if !run_in_diagnostics_process(concat!(module_path!(), "::diagnostics_configured_primitive_keeps_its_extern_name"))
+    {
+        return;
+    }
+    diagnostics::configure("summary").unwrap();
+    let (symtab, mut definitions) = parse_ir_string(
+        r#"
+val zreset_alias = "test_config_primop" : (%unit) -> %bool
+val zreset_caller : (%unit) -> %bool
+fn zreset_caller(zu) {
+    return = zreset_alias(zu);
+    end;
+}
+"#,
+    );
+    let mut config = empty_isa_config();
+    config
+        .const_primops
+        .insert("test_config_primop".into(), (Arc::new(|_, _, _| Ok(Val::Bool(false))), primop::Effect::WritesState));
+    crate::ir::insert_primops(&mut definitions, &symtab, crate::ir::AssertionMode::Optimistic, &config);
+    let function = symtab.lookup("zreset_caller");
+    let definitions = Box::leak(definitions.into_boxed_slice());
+    let shared = SharedState::new(
+        symtab,
+        definitions,
+        crate::ir::IRTypeInfo::new(definitions),
+        HashSet::new(),
+        HashSet::new(),
+        HashSet::new(),
+        vec![],
+        vec![],
+        vec![],
+    );
+    let frame = make_frame(vec![Instr::End]);
+    let summaries = region_summary::function_effect_summaries(&shared, true);
+    let error = summaries[&function].rejection.clone().unwrap().error(&frame);
+    let record = assert_rejection_origin(&error, &shared, "static_reset", "reset_caller", 0, "static_admission");
+    assert_eq!(record["primitive"], "test_config_primop");
+}
+
 #[derive(Clone)]
 struct PureDevice;
 
@@ -339,7 +381,13 @@ fn diagnostics_state_effect_rejections_name_the_instruction() {
         ),
         (
             7,
-            Instr::PrimopReset(Loc::Id(RETURN), Arc::new(|_, _, _| Ok(Val::Unit)), primop::Effect::WritesState, info()),
+            Instr::PrimopReset(
+                Loc::Id(RETURN),
+                Arc::new(|_, _, _| Ok(Val::Unit)),
+                primop::Effect::WritesState,
+                None,
+                info(),
+            ),
             "static_reset",
             None,
         ),
@@ -811,6 +859,7 @@ fn nesting_limit_splits_the_inner_branch_before_a_child_savepoint() {
                     Ok(Val::Unit)
                 }),
                 primop::Effect::Pure,
+                None,
                 info(),
             ),
             Instr::Jump(input(1), 7, info()),
@@ -964,6 +1013,7 @@ fn dynamic_state_effect_runs_outside_ancestor_transactions_without_replaying_pre
                     Ok(Val::Unit)
                 }),
                 primop::Effect::Pure,
+                None,
                 info(),
             ),
             Instr::PrimopVariadic(
@@ -1061,6 +1111,7 @@ fn explicit_exit_and_unfiltered_nonreturning_call_keep_their_terminal_frontier()
                         Ok(Val::Unit)
                     }),
                     primop::Effect::Pure,
+                    None,
                     info(),
                 ),
                 if call_terminal { Instr::Call(Loc::Id(RETURN), false, callee, vec![], info()) } else { exit },

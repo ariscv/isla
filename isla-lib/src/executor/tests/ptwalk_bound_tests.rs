@@ -49,6 +49,7 @@ fn check_walk(defer: bool) {
             panic!("发生第六次读取，defer={defer}，延后作用域={}", solver.region_queries_deferred())
         }),
         primop::Effect::Pure,
+        None,
         info(),
     );
     shared.functions.insert(overrun, (params, ty, Box::leak(vec![poison, Instr::End].into_boxed_slice())));

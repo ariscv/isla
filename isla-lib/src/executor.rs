@@ -3260,7 +3260,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 frame.pc += 1;
             }
 
-            Instr::PrimopReset(loc, reset, effect, info) => {
+            Instr::PrimopReset(loc, reset, effect, _, info) => {
                 let value = merge_record::evaluate_primop(frame, solver, Some(*effect), |solver, frame| {
                     reset(&frame.memory, shared_state.typedefs(), solver)
                 })?;

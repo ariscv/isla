@@ -720,7 +720,7 @@ fn region_sym_bits_concretizes_at_boundaries() {
     });
     let paths = run(
         vec![
-            Instr::PrimopReset(Loc::Id(reg), reset, primop::Effect::Pure, info()),
+            Instr::PrimopReset(Loc::Id(reg), reset, primop::Effect::Pure, None, info()),
             Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), info()),
             Instr::End,
         ],

@@ -189,7 +189,7 @@ mod tests {
             Instr::Call(Loc::Id(name(2)), false, name(9), vec![Exp::Ref(name(1))], source),
             Instr::Copy(Loc::Addr(Box::new(Loc::Id(name(2)))), Exp::Bool(true), source),
             Instr::Copy(Loc::Field(Box::new(Loc::Addr(Box::new(Loc::Id(name(2))))), name(3)), Exp::Bool(true), source),
-            Instr::PrimopReset(Loc::Id(name(2)), reset, primop::Effect::Pure, source),
+            Instr::PrimopReset(Loc::Id(name(2)), reset, primop::Effect::Pure, None, source),
         ] {
             let body = vec![
                 Instr::Init(name(1), Ty::Bool, Exp::Bool(false), source),

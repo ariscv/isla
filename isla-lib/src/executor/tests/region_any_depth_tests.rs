@@ -216,6 +216,7 @@ fn middle_cut(depth: usize, cut: usize, visits: Arc<CutVisits>) -> Program {
                     Ok(Val::Unit)
                 }),
                 primop::Effect::Pure,
+                None,
                 info(),
             ),
             Instr::Decl(result_slot, Ty::Unit, info()),
@@ -233,6 +234,7 @@ fn middle_cut(depth: usize, cut: usize, visits: Arc<CutVisits>) -> Program {
                     result => panic!("恢复查询必须引用完整的臂守卫：{result:?}"),
                 }),
                 primop::Effect::Pure,
+                None,
                 source,
             ),
             Instr::PrimopReset(
@@ -251,6 +253,7 @@ fn middle_cut(depth: usize, cut: usize, visits: Arc<CutVisits>) -> Program {
                     Ok(Val::Unit)
                 }),
                 primop::Effect::Pure,
+                None,
                 info(),
             ),
         ]

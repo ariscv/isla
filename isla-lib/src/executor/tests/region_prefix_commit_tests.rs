@@ -77,6 +77,7 @@ fn verified_prefix_rolls_back_only_the_rejected_instruction() {
                     Ok(Val::Unit)
                 }),
                 primop::Effect::Pure,
+                None,
                 info(),
             ),
             Instr::Copy(Loc::Id(register), Exp::Id(chosen), info()),
@@ -97,6 +98,7 @@ fn verified_prefix_rolls_back_only_the_rejected_instruction() {
                     Ok(Val::Unit)
                 }),
                 primop::Effect::Pure,
+                None,
                 info(),
             ),
             Instr::PrimopVariadic(
@@ -213,6 +215,7 @@ fn check_direct_cut(case: CutCase) {
                 }
             }),
             primop::Effect::Pure,
+            None,
             info(),
         ),
         Instr::Goto(9),
@@ -236,6 +239,7 @@ fn check_direct_cut(case: CutCase) {
                 Ok(Val::Bool(true))
             }),
             primop::Effect::Pure,
+            None,
             info(),
         ),
         Instr::PrimopReset(
@@ -255,6 +259,7 @@ fn check_direct_cut(case: CutCase) {
                 Ok(Val::Bool(true))
             }),
             primop::Effect::Pure,
+            None,
             info(),
         ),
         Instr::End,

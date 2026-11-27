@@ -772,6 +772,10 @@ pub(crate) fn attach_rejection(record: &mut Value, error: &ExecError, symtab: &S
             record["primitive"] = json!(primitive.as_ref());
             json!("static_primitive")
         }
+        RejectionDetail::StaticReset(primitive) => {
+            record["primitive"] = json!(primitive.as_deref());
+            json!("static_reset")
+        }
     };
     record["at"] = json!({"function":name_string(*function,symtab),"pc":pc,"location":location});
     record["origin_stage"] = json!(provenance.stage);

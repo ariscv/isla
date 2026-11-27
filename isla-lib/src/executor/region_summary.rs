@@ -41,7 +41,7 @@ fn direct_effect<B: BV>(instr: &Instr<Name, B>, shared: &SharedState<B>) -> Effe
         Instr::PrimopUnary(_, f, _, _) => effects::unary_effect(*f).expect("一元原语必须分类"),
         Instr::PrimopBinary(_, f, _, _, _) => effects::binary_effect(*f).expect("二元原语必须分类"),
         Instr::PrimopVariadic(_, f, _, _) => effects::variadic_effect(*f).expect("多元原语必须分类"),
-        Instr::PrimopReset(_, _, effect, _) => *effect,
+        Instr::PrimopReset(_, _, effect, ..) => *effect,
         Instr::Call(_, _, function, _, _) if !shared.functions.contains_key(function) => match *function {
             REG_DEREF | READ_REGISTER_FROM_VECTOR => Effect::ReadsState,
             WRITE_REGISTER_FROM_VECTOR
@@ -326,7 +326,10 @@ pub(super) fn instruction_effect<B: BV>(
             Instr::PrimopVariadic(_, f, ..) => RejectionDetail::StaticPrimitive(
                 effects::variadic_effect_name(*f).expect("多元原语必须有注册名").into(),
             ),
-            Instr::PrimopReset(..) => RejectionDetail::StateEffect(StateEffectReason::StaticReset),
+            Instr::PrimopReset(_, _, _, extern_name, _) => RejectionDetail::StaticReset(extern_name.map(|name| {
+                let (_, _, primitive) = shared.externs.get(&name).expect("配置原语必须保留 extern 声明");
+                Arc::from(*primitive)
+            })),
             Instr::Call(_, _, name, ..) => RejectionDetail::StaticPrimitive(
                 shared
                     .externs

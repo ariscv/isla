@@ -217,6 +217,7 @@ fn incompatible_root_two_arrivals_keep_the_completed_child() {
                     Ok(Val::Unit)
                 }),
                 primop::Effect::Pure,
+                None,
                 info(),
             ),
             copy(text, Exp::String("进入".into())),

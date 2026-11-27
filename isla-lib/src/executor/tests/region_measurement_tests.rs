@@ -146,7 +146,7 @@ fn regions_loop_merge_real_ir_measurement() {
                                 .0
                                 .to_owned(),
                             Instr::Call(_, _, callee, ..) => crate::zencode::decode(shared.symtab.to_str(*callee)),
-                            Instr::PrimopReset(_, _, effect, _) => format!("配置原语：{effect:?}"),
+                            Instr::PrimopReset(_, _, effect, ..) => format!("配置原语：{effect:?}"),
                             _ => "赋值".to_owned(),
                         };
                         evidence["operation"] = json!(operation);

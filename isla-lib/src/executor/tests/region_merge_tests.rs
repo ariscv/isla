@@ -2982,6 +2982,7 @@ fn region_merge_f2_force_and_adaptive_errors() {
                     }
                 }),
                 primop::Effect::Pure,
+                None,
                 info(),
             ),
             Instr::End,
@@ -3112,6 +3113,7 @@ fn region_merge_f2_invalid_savepoint_panics_before_arm_commit() {
                 Ok(Val::Bool(true))
             }),
             primop::Effect::Pure,
+            None,
             info(),
         ),
         Instr::End,
@@ -5516,6 +5518,7 @@ fn dedup_executor_guard_change_prunes_poison_before_execution() {
         Loc::Id(RETURN),
         Arc::new(|_, _, _| panic!("死臂触发了原语不变量")),
         primop::Effect::Pure,
+        None,
         info(),
     );
     let program = vec![
