@@ -26,6 +26,77 @@ fn differential(
     equivalent_paths(&forked, &merged, inputs, complete)
 }
 
+#[test]
+fn bounded_loop_backjump_budget_truncates_only_the_third_iteration_input() {
+    run_deep_region_test(|| {
+        use smtlib::Exp::{And, Eq, Var};
+
+        let shared = empty_shared_state();
+        let count = test_name(1100);
+        let bound = test_name(1101);
+        let bits = |value| Exp::Bits(B64::new(value, 2));
+        let unsigned = |name| Exp::Call(Op::Unsigned(64), vec![Exp::Id(name)]);
+        let program = vec![
+            Instr::Init(count, Ty::Bits(2), bits(0), info()),
+            Instr::Jump(Exp::Call(Op::Lt, vec![unsigned(count), unsigned(bound)]), 4, info()),
+            Instr::Copy(Loc::Id(RETURN), Exp::Id(count), info()),
+            Instr::End,
+            Instr::Copy(Loc::Id(count), Exp::Call(Op::Bvadd, vec![Exp::Id(count), bits(1)]), info()),
+            Instr::Goto(1),
+        ];
+        for strategy in [None, Some(crate::config::MergeStrategy::Recursive), Some(crate::config::MergeStrategy::Flat)]
+        {
+            crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+            let context = Context::new(Config::new());
+            let mut solver = Solver::new(&context);
+            let input = solver.declare_const(smtlib::Ty::BitVec(2), info());
+            let mut frame = make_frame(program.clone());
+            frame.vars_mut().insert(bound, UVal::Init(Val::Symbolic(input)));
+            let mut limits = ExecutionLimits::default()
+                .with_path_merging(strategy.is_some())
+                .with_region_loop_analysis(strategy.is_some())
+                .with_max_backjumps_per_loop(2);
+            if let Some(strategy) = strategy {
+                limits.merge_strategy = strategy;
+            }
+            let state = TaskState::new().with_execution_limits(limits);
+            let terminals = Mutex::new(Vec::new());
+            start_single(
+                frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
+                &shared,
+                &terminals,
+                &|_, _, result, _, mut solver, terminals| {
+                    for value in 0..4 {
+                        let selected = Eq(Box::new(Var(input)), Box::new(smtlib::bits64(value, 2)));
+                        if !solver.check_sat_with(&selected, info()).is_sat().unwrap() {
+                            continue;
+                        }
+                        match &result {
+                            Ok((Run::Finished(result), _)) => {
+                                let different = smtlib::Exp::Neq(
+                                    Box::new(smt_value(result, info()).unwrap()),
+                                    Box::new(smtlib::bits64(value, 2)),
+                                );
+                                let mismatch = And(Box::new(selected), Box::new(different));
+                                assert!(!solver.check_sat_with(&mismatch, info()).is_sat().unwrap());
+                                terminals.lock().unwrap().push((value, false));
+                            }
+                            Err((ExecError::LoopLimitReached(_, 1), _)) => {
+                                terminals.lock().unwrap().push((value, true));
+                            }
+                            Err((error, _)) => panic!("循环对照遇到意外错误：{error}"),
+                            Ok(_) => panic!("循环对照遇到意外终态"),
+                        }
+                    }
+                },
+            );
+            let mut terminals = terminals.into_inner().unwrap();
+            terminals.sort_unstable();
+            assert_eq!(terminals, [(0, false), (1, false), (2, false), (3, true)]);
+        }
+    });
+}
+
 fn loop_program(assertion: Exp<Name>, other: Exp<Name>, jumps: bool, pessimistic: bool) -> Vec<Instr<Name, B64>> {
     let counter = test_name(1100);
     let temporary = test_name(1101);

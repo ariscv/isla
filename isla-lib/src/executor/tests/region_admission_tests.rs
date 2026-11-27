@@ -1163,3 +1163,142 @@ fn explicit_exit_and_unfiltered_nonreturning_call_keep_their_terminal_frontier()
         }
     });
 }
+
+#[test]
+fn phase0_admission_rejects_reachable_nonrollback_callback() {
+    run_deep_region_test(|| {
+        for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
+            let mut shared = empty_shared_state();
+            shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = calls.clone();
+            let program = vec![
+                Instr::Jump(input(0), 3, info()),
+                Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+                Instr::Goto(4),
+                Instr::PrimopReset(
+                    Loc::Id(RETURN),
+                    Arc::new(move |_, _, solver| {
+                        assert_eq!(solver.transaction_depth(), 0, "不可回滚的回调只能由普通入口执行");
+                        observed.fetch_add(1, Ordering::Relaxed);
+                        Ok(Val::Bool(true))
+                    }),
+                    primop::Effect::WritesState,
+                    info(),
+                ),
+                Instr::End,
+            ];
+            let off = paths(program.clone(), &shared, 1, false);
+            assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+            let mut limits = ExecutionLimits::default().with_path_merging(true);
+            limits.merge_strategy = strategy;
+            let merged = paths_with_state(program, &shared, 1, limits, crate::memory::Memory::new(), |_| ());
+            assert_eq!(equivalent_paths(&off, &merged, 1, true), (2, 2));
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert!(merged.iter().all(|path| path.records.is_empty()));
+            let rejected = shared.execution_stats.arm_unsupported_json(&shared.symtab);
+            assert_eq!(rejected["top"][0]["branch_pc"], 0);
+            assert_eq!(rejected["top"][0]["target_pc"], 3);
+            assert_eq!(rejected["top"][0]["reason"], serde_json::json!(SpeculativeRejectReason::StateEffect));
+        }
+    });
+}
+
+// helper 的返回值完全来自 IR 中的字面常量。独立构造每次缓存实验的共享架构。
+fn phase0_force_model(constant: bool) -> (SharedState<'static, B64>, Name) {
+    let mut shared = empty_shared_state();
+    let helper = shared.symtab.intern("zphase0_constant");
+    let candidate = shared.symtab.intern("zphase0_candidate");
+    let flag = test_name(2300);
+    let helper_body = vec![Instr::Copy(Loc::Id(RETURN), Exp::Bool(constant), info()), Instr::End];
+    shared.functions.insert(helper, (Vec::new(), &Ty::Bool, Box::leak(helper_body.into_boxed_slice())));
+    let candidate_body = vec![
+        Instr::Decl(flag, Ty::Bool, info()),
+        Instr::Call(Loc::Id(flag), false, helper, Vec::new(), info()),
+        Instr::Jump(input(0), 5, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(9),
+        Instr::Jump(Exp::Id(flag), 8, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::Goto(9),
+        Instr::Goto(8),
+        Instr::End,
+    ];
+    shared.functions.insert(
+        candidate,
+        (vec![(test_name(900), &Ty::Bool)], &Ty::Bool, Box::leak(candidate_body.into_boxed_slice())),
+    );
+    (shared, candidate)
+}
+
+fn phase0_admit(
+    shared: &SharedState<'static, B64>,
+    candidate: Name,
+) -> Result<(Arc<crate::ir::regions::Region>, Vec<crate::ir::regions::RegionPoint>), ExecError> {
+    let (args, result, body) = &shared.functions[&candidate];
+    let mut frame = LocalFrame::new(candidate, args, result, None, body);
+    frame.pc = 2;
+    let summaries = region_summary::function_effect_summaries(shared, false);
+    let region = region_merge::region(&frame, shared, &summaries, false)?;
+    let cache = shared.function_regions.lock().unwrap();
+    let successors = cache[&(candidate, false)].cfg().successors(5).map(|(target, _)| target).collect();
+    Ok((region, successors))
+}
+
+#[test]
+#[ignore = "阶段 1.3 红测：Force 预检先填时缺少恒定返回摘要"]
+fn phase0_admission_force_and_adaptive_share_constant_information() {
+    use crate::config::MergeMode;
+    use crate::ir::regions::RegionPoint::Instruction;
+
+    run_deep_region_test(|| {
+        let run = |shared: &SharedState<'static, B64>, candidate| {
+            paths(
+                vec![Instr::Call(Loc::Id(RETURN), false, candidate, vec![input(0)], info()), Instr::End],
+                shared,
+                1,
+                true,
+            )
+        };
+        let preflight = |shared, candidate| {
+            validate_force_regions(shared, &policy_limits(shared, vec![(candidate, MergeMode::Force)]))
+        };
+        let (cold, candidate) = phase0_force_model(false);
+        let expected = phase0_admit(&cold, candidate).unwrap();
+        assert_eq!(expected.0.nodes.iter().copied().collect::<Vec<_>>(), [3, 4, 5, 6, 7]);
+        assert_eq!(expected.0.join, Instruction(9));
+        assert_eq!(expected.1, [Instruction(6)]);
+        let cold_leaf_count = run(&cold, candidate).len();
+
+        let (force_first, candidate) = phase0_force_model(false);
+        let force_preflight = preflight(&force_first, candidate);
+        let force_shape = phase0_admit(&force_first, candidate);
+        let force_leaf_count = run(&force_first, candidate).len();
+
+        let (adaptive_first, candidate) = phase0_force_model(false);
+        let adaptive_leaf_count = run(&adaptive_first, candidate).len();
+        let adaptive_preflight = preflight(&adaptive_first, candidate);
+        let adaptive_shape = phase0_admit(&adaptive_first, candidate).unwrap();
+
+        assert_eq!(cold_leaf_count, 1);
+        assert_eq!(adaptive_leaf_count, 1);
+        assert_eq!(adaptive_shape, expected);
+        assert!(adaptive_preflight.is_ok(), "{adaptive_preflight:?}");
+        assert!(
+            force_preflight.is_ok() && force_shape.as_ref().is_ok_and(|shape| shape == &expected) && force_leaf_count == 1,
+            "Force 预检先填后的裁边、节点、汇合点和叶数须与普通入口一致。预检 {force_preflight:?}，结构 {force_shape:?}，叶数 {force_leaf_count}"
+        );
+    });
+}
+
+#[test]
+fn phase0_admission_force_rejects_reachable_back_edge() {
+    use crate::config::MergeMode;
+    let (shared, candidate) = phase0_force_model(true);
+    let limits = policy_limits(&shared, vec![(candidate, MergeMode::Force)]);
+    let error = validate_force_regions(&shared, &limits).unwrap_err();
+    let diagnostic: serde_json::Value = serde_json::from_str(&error).unwrap();
+    assert_eq!(diagnostic["function"], "phase0_candidate");
+    assert_eq!(diagnostic["branch_pc"], 2);
+    assert_eq!(diagnostic["reason"], "SpeculativeRejectReason::NoJoin");
+}
