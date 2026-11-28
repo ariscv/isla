@@ -32,11 +32,11 @@
 //
 // [[capability_xfails]]
 // mode = "recursive"
-// checks = { decided_read_ite_refs = "R6：跨轮读表仍引用已经确定的选择", max_round_guard_ratio = "R7：四轮入口断言 DAG 节点数的最大比值超过 1.5" }
+// checks = { max_round_guard_ratio = "R7：四轮入口断言 DAG 节点数的最大比值超过 1.5" }
 //
 // [[capability_xfails]]
 // mode = "flat"
-// checks = { decided_read_ite_refs = "R6：跨轮读表仍引用已经确定的选择", max_round_guard_ratio = "R7：四轮入口断言 DAG 节点数的最大比值超过 1.5" }
+// checks = { max_round_guard_ratio = "R7：四轮入口断言 DAG 节点数的最大比值超过 1.5" }
 // ---
 default Order dec
 $include <prelude.sail>
