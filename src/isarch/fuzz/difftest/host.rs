@@ -134,8 +134,14 @@ pub(super) fn run(
             {
                 return Err(format!("scheduler 执行证据未确认：{result}"));
             }
-            if !result["problem"].is_null() || result["error_count"].as_u64().expect("scheduler 缺少日志错误计数") > 0
-            {
+            let cancelled = result["cancelled"] == true;
+            let error_count = match result["error_count"].as_u64() {
+                Some(count) => count,
+                // 进程尚未启动就已确认取消，scheduler 不记录日志计数。
+                None if cancelled && result["elapsed_seconds"].is_null() && result["return_code"] == 130 => 0,
+                None => panic!("scheduler 缺少日志错误计数"),
+            };
+            if !result["problem"].is_null() || error_count > 0 {
                 return Err(format!("scheduler 报告执行或资源错误：{result}"));
             }
             let summary: Value =
@@ -148,7 +154,7 @@ pub(super) fn run(
             {
                 return Err("scheduler 仍有未确认的旧 attempt，不能把最终结果当成整体已清理".into());
             }
-            if result["cancelled"] == true {
+            if cancelled {
                 if deadline_reached.load(Ordering::SeqCst) {
                     return Err("scheduler 到达调度外限后已取消，见 scheduler.log".into());
                 }
@@ -158,6 +164,7 @@ pub(super) fn run(
                     elapsed: started.elapsed().as_secs_f64(),
                 });
             }
+            assert_eq!(result["node"].as_str(), Some(node.as_str()), "scheduler 派发到非指定节点");
             let code = result["return_code"].as_i64().expect("scheduler 缺少退出码");
             let timed_out = result["timed_out"] == true;
             assert!(!timed_out || code == 124, "scheduler 超时证据与退出码不一致");

@@ -314,6 +314,9 @@ assert task['links']['riscv64-nemu-interpreter-so']=='~/emu-bundle/riscv64-nemu-
 assert get('--node')=='public-4090server'
 d=pathlib.Path(get('--run-dir'));d.mkdir()
 r=dict(job_id='a'*32,attempt_id='b'*32,node='public-4090server',return_code=0,execution_confirmed=True,elapsed_seconds=1.2,cancelled=False,error_count=0,problem=None)
+if d.parent.name.startswith('case-cancel'):
+ r=dict(job_id='a'*32,node='public-4090server' if d.parent.name.endswith('assigned') else None,
+        return_code=130,execution_confirmed=True,cancelled=True)
 (d/'results.jsonl').write_text(json.dumps(r)+'\n');(d/'ended.json').write_text('{"return_code":0}');(d/'summary.json').write_text('{"infrastructure":{"unresolved_attempts":[]}}')
 "#).unwrap();
     std::fs::write(scripts.join("manage_data.py"),r#"import io,pathlib,sys,tarfile
@@ -365,6 +368,13 @@ with tarfile.open(p,'w:gz') as a:
     assert!(directory.join("native-nemu-trace.jsonl").exists());
     assert!(directory.join("scheduler-run/ended.json").exists());
     assert!(directory.join("scheduler-artifacts.tar.gz").exists());
+    for name in ["case-cancel", "case-cancel-assigned"] {
+        let cancelled = root.join(name);
+        std::fs::create_dir(&cancelled).unwrap();
+        let probe = super::host::run(&host, &config, &built, &json!({}), &cancelled, &AtomicBool::new(false)).unwrap();
+        assert!(probe.outcome.cancelled);
+        assert!(!cancelled.join("scheduler-artifacts.tar.gz").exists());
+    }
 }
 
 /// 通过同一个 scheduler 入口在本机和 4090 重放原实机验证的前五份输入。

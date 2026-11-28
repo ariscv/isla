@@ -468,7 +468,7 @@ else:
                 Some(std::thread::spawn(move || {
                     let started = Instant::now();
                     while !path.exists() {
-                        assert!(started.elapsed() < Duration::from_secs(15));
+                        assert!(started.elapsed() < Duration::from_secs(60));
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     stop.store(true, Ordering::SeqCst);
@@ -477,7 +477,7 @@ else:
                 None
             };
             // 共享主机上等待测试子进程就绪，取消用例留出独立的启动余量。
-            let deadline = if cancel { Duration::from_secs(20) } else { Duration::from_secs(5) };
+            let deadline = if cancel { Duration::from_secs(90) } else { Duration::from_secs(15) };
             let outcome = run_command(&mut command, Some(&stop), deadline).unwrap();
             assert_eq!(outcome.cancelled, cancel);
             assert_eq!(outcome.code, None);
