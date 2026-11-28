@@ -268,6 +268,23 @@ class LoopObservations(unittest.TestCase):
         with self.assertRaisesRegex(CheckError, "完整"):
             verify_loop_observations(scene, result)
 
+    def test_guarded_args_fail_concrete_control_check_and_satisfy_symbolic_data_check(self):
+        scene = parse_scene('loop_entries = [{ function = "control", arg = 0, values = [1, 2] }, '
+                            '{ function = "data", arg = 0, values = ["symbolic"] }]', "L2-loop.sail")
+        guarded = {"kind": "guarded", "selector": 7, "choices": 2}
+        calls = [{"function": name, "args": [guarded.copy()]} for name in ("control", "data")]
+        observations = {"calls": calls, "calls_truncated": False}
+        result = ModeResult(diagnostics={"loop_observations": observations})
+        verify_loop_observations(scene, result)
+        self.assertEqual(result.capability_failures, {
+            "loop_entries": "control 的参数 0 期望 [1, 2]，实际 ['guarded']",
+        })
+        for arg in ({"kind": "other"}, {"kind": "guarded", "choices": 2},
+                    {**guarded, "selector": 1 << 32}, {**guarded, "choices": 2.0}):
+            calls[0]["args"] = [arg]
+            with self.subTest(arg=arg), self.assertRaises(CheckError):
+                verify_loop_observations(scene, result)
+
     def test_round_ratios_require_complete_groups_with_their_own_baseline(self):
         scene = parse_scene('max_round_guard_ratio = 1.5\n'
                             'round_guard = { function = "step", arg = 0, rounds = [0, 1, 2] }', "L7-loop.sail")

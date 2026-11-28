@@ -33,6 +33,15 @@ fn call_arguments_keep_concreteness_and_bit_width() {
 }
 
 #[test]
+fn call_arguments_distinguish_guarded_choices_from_symbols_and_containers() {
+    let nested = Val::Guarded(Sym::from_u32(41), Box::new((Val::I64(1), Val::I64(2))));
+    let value = Val::<B64>::Guarded(Sym::from_u32(42), Box::new((nested, Val::I64(3))));
+    assert_eq!(argument(&value), json!({"kind":"guarded","selector":42,"choices":2}));
+    assert_eq!(argument::<B64>(&Val::Symbolic(Sym::from_u32(42))), json!({"kind":"symbolic","symbol":42}));
+    assert_eq!(argument(&Val::Vector(vec![value])), json!({"kind":"other"}));
+}
+
+#[test]
 fn read_observation_requires_a_sample_and_preserves_coverage() {
     let mut observations = LoopObservations::default();
     assert!(observations.json()["decided_read_ite_refs"].is_null());

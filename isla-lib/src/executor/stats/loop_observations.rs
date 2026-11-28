@@ -185,6 +185,8 @@ fn argument<B: BV>(value: &Val<B>) -> Value {
             json!({"kind":"bits","value":format!("0b{digits}"),"width":value.len()})
         }
         Val::Symbolic(value) => symbol_argument(*value),
+        // 只记录当前二元选择。嵌套选择与可行值域保留原含义。
+        Val::Guarded(selector, _) => json!({"kind":"guarded","selector":selector.as_u32(),"choices":2}),
         _ => json!({"kind":"other"}),
     }
 }

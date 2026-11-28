@@ -79,7 +79,7 @@ python3 -m unittest discover -s test/path-merge
 | 字段 | 断言 |
 | --- | --- |
 | `symbolic_loop_decisions` | 已访问的循环判定位置上，仍以符号值判断的次数。期望零时也须有实际访问记录。 |
-| `loop_entries` | 逐项登记 `function`、从零开始的 `arg` 和该参数的 `values`。核对实参的多重集合，可以用整数检查具体值，用 `"symbolic"` 检查仍由符号表示的值。 |
+| `loop_entries` | 逐项登记 `function`、从零开始的 `arg` 和该参数的 `values`。核对实参的多重集合。整数要求具体值，`"symbolic"` 接受符号值或带守卫的备选值。诊断保留带守卫实参的选择器编号。 |
 | `decided_read_ite_refs` | 读地址和读回值中，以当前显式活动条件可判定的 ITE 数。须有实际读样本和完整遍历。具体读值也可得到零，因此需要结合样本和条件计数解释结果。 |
 | `round_guard`、`max_round_guard_ratio` | 指定 `function`、从零开始的轮次参数 `arg` 和按顺序排列的 `rounds`，并给出比值上限。同一父调用内按轮记录观测次数，取路径断言 DAG 节点数的最大值，再除以该调用的首轮最大值。要求至少一组完整的轮次，不完整的组也保存在结果中。 |
 | `tail_function_calls` | 覆盖 `tail_function` 缺省使用完成路径数的期望，分别登记 `off` 和 `merged` 两个调用次数。 |

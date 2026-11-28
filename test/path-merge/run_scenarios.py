@@ -569,6 +569,11 @@ def call_arguments(observations, function, index):
         if kind == "symbolic":
             require(is_count(arg.get("symbol")), f"{function} 的符号参数缺少编号")
             value = "symbolic"
+        elif kind == "guarded":
+            selector, choices = arg.get("selector"), arg.get("choices")
+            require(is_count(selector) and selector < 1 << 32 and is_count(choices) and choices == 2,
+                    f"{function} 的带守卫参数观测无效")
+            value = "guarded"
         elif kind == "integer":
             require(isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value), f"{function} 的整数参数观测无效")
             value = int(value)
@@ -578,7 +583,7 @@ def call_arguments(observations, function, index):
                     f"{function} 的位向量参数观测无效")
             value = int(value, 2)
         else:
-            raise CheckError(f"{function} 的第 {index} 个参数缺少整数、位向量或符号观测")
+            raise CheckError(f"{function} 的第 {index} 个参数缺少可识别的整数、位向量或符号观测")
         samples.append((call, value))
     require(samples, f"没有观测到调用 {function}")
     return samples
@@ -615,7 +620,8 @@ def verify_loop_observations(scene, result):
     entry_errors = []
     for entry in scene["loop_entries"] or ():
         values = [value for _, value in call_arguments(observations, entry["function"], entry["arg"])]
-        if Counter(values) != Counter(entry["values"]):
+        symbolic_values = ["symbolic" if value == "guarded" else value for value in values]
+        if Counter(symbolic_values) != Counter(entry["values"]):
             entry_errors.append(f"{entry['function']} 的参数 {entry['arg']} 期望 {entry['values']}，实际 {values}")
     if entry_errors:
         result.capability_failures["loop_entries"] = "\n".join(entry_errors)
