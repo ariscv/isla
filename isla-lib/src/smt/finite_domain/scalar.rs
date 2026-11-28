@@ -1,5 +1,6 @@
 //! 具体整数消费者共用的结构证明和随臂事实。所有域都是当前前缀下的结论。
 use super::*;
+use std::borrow::Cow;
 use std::ops::RangeInclusive;
 
 pub(super) fn enabled() -> bool {
@@ -175,15 +176,79 @@ impl ArmFacts {
         }
     }
 
+    pub(super) fn update_guards<B: BV>(&mut self, solver: &Solver<'_, B>, prefix: &PathConditions<'_, B>) {
+        for guard in &solver.transaction_conditions[self.guards.marks.len()..] {
+            self.guards.record(guard, prefix);
+            self.derived.clear();
+        }
+    }
+
+    /// 只有仍在作用域内的布尔前提可以化简普通断言的守卫。
+    /// 前提本身仍参加枚举和认证，产生的条件残余不写回原路径。
+    pub(super) fn guarded_assertion<'a>(&self, assertion: &'a Exp<Sym>) -> Cow<'a, Exp<Sym>> {
+        use Exp::*;
+        let mut tail = assertion;
+        let mut antecedents = Vec::new();
+        let mut changed = false;
+        while let Or(left, next) = tail {
+            let Not(guard) = left.as_ref() else { break };
+            let remainder = self.guard_remainder(guard);
+            match remainder.as_ref() {
+                Bool(false) => return Cow::Owned(Bool(true)),
+                Bool(true) => changed = true,
+                _ => {
+                    changed |= matches!(remainder, Cow::Owned(_));
+                    antecedents.push(remainder);
+                }
+            }
+            tail = next;
+        }
+        if !changed {
+            return Cow::Borrowed(assertion);
+        }
+        antecedents.into_iter().rev().fold(Cow::Borrowed(tail), |body, guard| {
+            Cow::Owned(Or(Box::new(Not(Box::new(guard.into_owned()))), Box::new(body.into_owned())))
+        })
+    }
+
+    fn guard_remainder<'a>(&self, guard: &'a Exp<Sym>) -> Cow<'a, Exp<Sym>> {
+        use Exp::*;
+        match guard {
+            Var(sym) => match self.guards.constants.get(sym) {
+                Some(Bool(truth)) => Cow::Owned(Bool(*truth)),
+                _ => Cow::Borrowed(guard),
+            },
+            Not(inner) => match self.guard_remainder(inner) {
+                Cow::Owned(Bool(truth)) => Cow::Owned(Bool(!truth)),
+                Cow::Owned(inner) => Cow::Owned(Not(Box::new(inner))),
+                Cow::Borrowed(_) => Cow::Borrowed(guard),
+            },
+            And(left, right) => {
+                let left = self.guard_remainder(left);
+                if matches!(left.as_ref(), Bool(false)) {
+                    return Cow::Owned(Bool(false));
+                }
+                let right = self.guard_remainder(right);
+                match (left.as_ref(), right.as_ref()) {
+                    (_, Bool(false)) => Cow::Owned(Bool(false)),
+                    (Bool(true), _) => Cow::Owned(right.into_owned()),
+                    (_, Bool(true)) => Cow::Owned(left.into_owned()),
+                    _ if matches!(left, Cow::Owned(_)) || matches!(right, Cow::Owned(_)) => {
+                        Cow::Owned(And(Box::new(left.into_owned()), Box::new(right.into_owned())))
+                    }
+                    _ => Cow::Borrowed(guard),
+                }
+            }
+            _ => Cow::Borrowed(guard),
+        }
+    }
+
     fn update<B: BV>(&mut self, solver: &Solver<B>, prefix: &PathConditions<'_, B>) {
         for assertion in prefix.ordinary_suffix(self.ordinary.marks.len()) {
             self.ordinary.record(assertion, prefix);
             self.derived.clear();
         }
-        for guard in &solver.transaction_conditions[self.guards.marks.len()..] {
-            self.guards.record(guard, prefix);
-            self.derived.clear();
-        }
+        self.update_guards(solver, prefix);
     }
 
     // 左值尚待计算时把它放到显式栈顶。未知值也记忆，避免同一输入经共享定义反复展开。

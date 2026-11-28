@@ -790,6 +790,34 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             } else {
                 prefix.assertions().map(|exp| (exp, self.translate_exp(exp))).collect()
             };
+            // 条件残余只用于当前查询。保存点回退后原断言及其守卫仍在原处。
+            let ordinary = prefix.ordinary_assertion_count();
+            let facts: Vec<_> = {
+                let mut active = (self.region_queries_deferred() && !self.transaction_conditions.is_empty())
+                    .then(|| prefix.index.arm_facts.borrow_mut());
+                if let Some(active) = &mut active {
+                    active.update_guards(self, prefix);
+                }
+                facts
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(index, (exp, ast))| {
+                        let is_guard = index >= ordinary;
+                        let mut reduced = std::borrow::Cow::Borrowed(exp);
+                        let mut ast = ast;
+                        if let Some(active) = active.as_ref().filter(|_| !is_guard) {
+                            reduced = active.guarded_assertion(exp);
+                            if matches!(reduced.as_ref(), Exp::Bool(true)) {
+                                return None;
+                            }
+                            if !std::ptr::eq(exp, reduced.as_ref()) {
+                                ast = self.translate_exp(reduced.as_ref());
+                            }
+                        }
+                        Some((reduced, ast, is_guard))
+                    })
+                    .collect()
+            };
             // 固定守卫同样要进入断言的依赖掩码，但在枚举栈中没有候选位置。
             let fixed_base = graph.state.inputs.len();
             let fixed_indices: HashMap<_, _> =
@@ -808,9 +836,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
             }
             let mut relevant_facts = Vec::new();
-            for (index, (exp, ast)) in facts.iter().enumerate() {
+            for (exp, ast, is_guard) in &facts {
+                let exp = exp.as_ref();
+                let is_guard = *is_guard;
                 let mask = dependencies.mask(ast.z3_ast, ast.ctx.z3_ctx)?;
-                let is_guard = index >= prefix.ordinary_assertion_count();
                 let depends = !stage1
                     || mask != 0
                     || exp
@@ -824,7 +853,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         None => (),
                     }
                 }
-                relevant_facts.push((*exp, ast, mask, depends, is_guard));
+                relevant_facts.push((exp, ast, mask, depends, is_guard));
             }
             let mut negative_atoms = Vec::new();
             let mut literals = HashMap::new();

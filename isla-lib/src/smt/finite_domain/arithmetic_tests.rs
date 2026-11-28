@@ -122,6 +122,52 @@ fn deferred_boolean_proof_skips_narrowing_false_combinations() {
 }
 
 #[test]
+fn numeric_projection_uses_active_guards_for_carried_read_equalities() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    config.solver_options.incremental_choice_dag = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let level = solver.declare_bitvector(128, info);
+    solver.assert((1..=3).map(|n| eq(level, n)).reduce(|a, b| Or(Box::new(a), Box::new(b))).unwrap());
+    let projected = Bvmul(Box::new(Var(level)), Box::new(integer(9)));
+    let reached = Var(solver.declare_const(Ty::Bool, info));
+    let stopped = Not(Box::new(reached.clone()));
+    let ram = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(64)), Box::new(Ty::BitVec(8))), info);
+    let read = solver.declare_bitvector(8, info);
+    let loaded = Select(Box::new(Var(ram)), Box::new(bits64(0x8000, 64)));
+    let equality = Eq(Box::new(Var(read)), Box::new(loaded));
+
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        solver.start_transaction_with_guard(Some(stopped.clone()));
+        solver.assert(equality.clone());
+        solver.commit_transaction();
+        let certify = |solver: &Solver<B64>| {
+            let prefix = PathConditions::new(solver).unwrap();
+            let mut outcomes = Vec::new();
+            solver
+                .combined_values(&prefix, &projected, |_, exact| {
+                    outcomes.push(exact);
+                    true
+                })
+                .unwrap();
+            outcomes
+        };
+        let continued = solver.start_transaction_with_guard(Some(reached));
+        assert_eq!(certify(solver), [true; 3]);
+        solver.rollback_transaction(continued);
+        let failed = solver.start_transaction_with_guard(Some(stopped));
+        assert_eq!(certify(solver), [false; 3]);
+        solver.rollback_transaction(failed);
+        assert_eq!(certify(solver), [false; 3]);
+        solver.rollback_transaction(root);
+    });
+}
+
+#[test]
 fn finite_domain_arithmetic_keeps_all_combinations_and_folds_comparisons() {
     configure_tastic(Tactic::Qfaufbv);
     let mut config = Config::new();
