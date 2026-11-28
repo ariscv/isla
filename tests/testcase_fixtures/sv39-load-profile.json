@@ -1,0 +1,165 @@
+{
+  "schema_version": 2,
+  "regions": [
+    {
+      "name": "low_rw",
+      "base": 0,
+      "size": 268435456,
+      "kind": "device",
+      "pma": {
+        "attr": "mmio",
+        "executable": false
+      },
+      "source": "XiangShan SoC.scala:57 PMAConfigs"
+    },
+    {
+      "name": "flash",
+      "base": 268435456,
+      "size": 268435456,
+      "kind": "device",
+      "pma": {
+        "attr": "mmio",
+        "executable": true
+      },
+      "source": "XiangShan SoC.scala:57 PMAConfigs"
+    },
+    {
+      "name": "mid_rw",
+      "base": 536870912,
+      "size": 402784256,
+      "kind": "device",
+      "pma": {
+        "attr": "mmio",
+        "executable": false
+      },
+      "source": "XiangShan SoC.scala:57 PMAConfigs"
+    },
+    {
+      "name": "debug",
+      "base": 939655168,
+      "size": 4096,
+      "kind": "device",
+      "pma": {
+        "attr": "mmio",
+        "executable": true
+      },
+      "source": "XiangShan SoC.scala:57 PMAConfigs"
+    },
+    {
+      "name": "upper_rw",
+      "base": 939659264,
+      "size": 16650240,
+      "kind": "device",
+      "pma": {
+        "attr": "mmio",
+        "executable": false
+      },
+      "source": "XiangShan SoC.scala:57 PMAConfigs"
+    },
+    {
+      "name": "high_rw",
+      "base": 973078528,
+      "size": 1174405120,
+      "kind": "device",
+      "pma": {
+        "attr": "mmio",
+        "executable": false
+      },
+      "source": "XiangShan SoC.scala:57 PMAConfigs"
+    },
+    {
+      "name": "low_hole",
+      "base": 956309504,
+      "size": 16769024,
+      "kind": "hole",
+      "pma": null
+    },
+    {
+      "name": "dram",
+      "base": 2147483648,
+      "size": 8793945538560,
+      "kind": "ram",
+      "pma": {
+        "attr": "ram"
+      }
+    },
+    {
+      "name": "high_hole",
+      "base": 8796093022208,
+      "size": 18446735277616529408,
+      "kind": "hole",
+      "pma": null
+    }
+  ],
+  "harness": {
+    "reserved": [
+      2147483648,
+      2148532224
+    ],
+    "root_tables": [
+      2149580800,
+      2149593088
+    ]
+  },
+  "isa": {
+    "svrsw60t59b": false,
+    "svade": true,
+    "svadu": false,
+    "svnapot": {
+      "platform": true,
+      "model": true
+    },
+    "svpbmt": {
+      "platform": true,
+      "model": true,
+      "pbmte": 0
+    },
+    "misaligned_access": true,
+    "pmp_note": "\u6cbf design v2 \u63a8\u8fdf\u53c2\u6570\u91cd\u751f\u6210\uff1bharness \u5168\u5f00",
+    "standard_paging": true,
+    "nonleaf_reserved": true
+  },
+  "csr_init": {
+    "menvcfg": 0,
+    "medeleg": 0,
+    "mideleg": 0,
+    "mstatus_mask": "0xfffffffffff3ffff",
+    "mstatus_value": "0x0000000a00000000",
+    "entry_mode": "mprv"
+  },
+  "ir": {
+    "ir_sha256": "97199a835168371fec2e4d0cae4145e186c4b1f74232e3d5d3dc4017c4b41b91",
+    "provenance_sha256": "8c61f6066247088b9c387cbd8ebe415501d0d2137ed3915fc560aca82ff906a4",
+    "input_constraint": "cur_privilege in {User,Supervisor}; SUM/MXR symbolic in E2.toml"
+  },
+  "isla": {
+    "config_toml_sha256": "af3604f355a713675098e718d34719e3a7eb1055a74c1a572b42a627aa303f74",
+    "enumeration_sha256": "13470943e934b43664c95c9294ac62573790d1b691695843825f2507742d53db",
+    "scenario": {
+      "privilege_domain": [
+        "User",
+        "Supervisor"
+      ],
+      "mstatus_mask": "0xfffffffffff3ffff",
+      "mstatus_value": "0x0000000a00000000",
+      "va": 536870912,
+      "satp_modes": [
+        8
+      ],
+      "instructions": [
+        45315
+      ]
+    }
+  },
+  "env": {
+    "emu_sha256": "871416926352103051fce0efac7bf219602547c0852d5aa24af0c01a35ea85ee",
+    "nemu_sha256": "9188e7dda30709962f0bfbc1dd87cea73d88a18c92c30892f93ed529c22def43",
+    "xiangshan_commit": "a13efc8775abb093e23727772a562f0605380685",
+    "debug_l2tlb": false,
+    "debug_l2tlb_evidence": "E0 \u540c emu \u54c8\u5e0c\u5df2\u6838\u5b9e\u672a\u5b89\u88c5 L2TLB \u68c0\u67e5\u5668",
+    "observer_sha256": "7e04f36c373e1806784d745dddbf1d9c631486e6c4890921b8f86970f0bad95e",
+    "pt_decode_sha256": "2ddc69915d0cde369759160182dd34d2ea7191fffc258ed93ab167645a4d7e47",
+    "gcc_version": "14.2.0",
+    "paging_replay_sha256": "5938a6b91cc3d2ebb78a6c392e3bee690438468d58ad5e6240fe81d65969a507"
+  }
+}

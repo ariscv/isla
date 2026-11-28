@@ -1,0 +1,18 @@
+{
+  "total": 6056,
+  "buckets": {
+    "agree": 4569,
+    "xs!=nemu": 1476,
+    "timeout": 3,
+    "cancelled": 8
+  },
+  "frozen": 256,
+  "selected_buckets": {
+    "agree": 198,
+    "xs!=nemu": 55,
+    "timeout": 3
+  },
+  "rules": {
+    "xs_leaf_ppn_af_over_permission_pf": 55
+  }
+}

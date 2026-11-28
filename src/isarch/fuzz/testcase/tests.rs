@@ -1,0 +1,278 @@
+//! 金标准来自真实 certified.jsonl 与旧 platform_case/paging_assembly。
+//! 比较寄存器初值、指令编码、cause/tval/rd、完整内存检查集合和出口布局。
+use super::*;
+use crate::isarch::fuzz::TestcaseOptions;
+use serde_json::{json, Value};
+
+fn fixtures() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/testcase_fixtures")
+}
+
+fn load(name: &str) -> (Sample, Platform, Value) {
+    let root = fixtures();
+    let sample = serde_json::from_slice(&std::fs::read(root.join(name).join("sample.json")).unwrap()).unwrap();
+    let fields: Vec<_> = name.split('-').collect();
+    let platform =
+        serde_json::from_slice(&std::fs::read(root.join(format!("{}-{}-profile.json", fields[0], fields[1]))).unwrap())
+            .unwrap();
+    let golden = serde_json::from_slice(&std::fs::read(root.join(name).join("golden.json")).unwrap()).unwrap();
+    (sample, platform, golden)
+}
+
+fn names() -> Vec<String> {
+    let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(fixtures().join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(rows.len(), 20);
+    rows.iter().map(|row| row["name"].as_str().unwrap().to_owned()).collect()
+}
+
+#[test]
+fn golden_semantics_for_twenty_real_samples() {
+    let mut counts = BTreeMap::new();
+    for name in names() {
+        let (sample, platform, golden) = load(&name);
+        let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+        let old = std::fs::read_to_string(fixtures().join(&name).join("old.S")).unwrap();
+        assert_eq!(serde_json::to_value(&generated.registers).unwrap(), golden["registers"], "{name}");
+        assert_eq!(generated.satp, golden["satp"].as_u64().unwrap(), "{name}");
+        assert_eq!(serde_json::to_value(&generated.instruction).unwrap(), golden["instruction"], "{name}");
+        assert_eq!(serde_json::to_value(&generated.expected).unwrap(), golden["expected"], "{name}");
+        assert_eq!(serde_json::to_value(&generated.pte_addresses).unwrap(), golden["pte_addresses"], "{name}");
+        let expected_words: Vec<Word> = serde_json::from_value(golden["writes"].clone()).unwrap();
+        assert_eq!(generated.writes, expected_words, "{name}");
+        // 逐项核对冻结旧汇编的真实操作数，而不是只比较两份元数据。
+        for (register, value) in &generated.registers {
+            assert!(old.contains(&format!("    li {register}, {value:#x}\n")));
+        }
+        let table =
+            generated.assembly.split("initial_registers:\n").nth(1).unwrap().split("initial_memory:\n").next().unwrap();
+        let table: Vec<u64> = table
+            .lines()
+            .map(|line| u64::from_str_radix(line.trim().strip_prefix(".dword 0x").unwrap(), 16).unwrap())
+            .collect();
+        let prologue = generated
+            .assembly
+            .split("    la t0, initial_registers\n")
+            .nth(1)
+            .unwrap()
+            .split("payload_ins:\n")
+            .next()
+            .unwrap();
+        for line in prologue.lines().filter(|line| line.trim_start().starts_with("ld ")) {
+            let (register, offset) = line.trim().strip_prefix("ld ").unwrap().split_once(", ").unwrap();
+            let index: usize = offset.strip_suffix("(t0)").unwrap().parse().unwrap();
+            assert_eq!(index % 8, 0);
+            let register = if register == "t0" { "x5" } else { register };
+            assert_eq!(table[index / 8], generated.registers[register], "{name}: {register}");
+        }
+        assert_eq!(
+            prologue.lines().filter(|line| line.trim_start().starts_with("ld ")).count(),
+            generated.registers.len()
+        );
+        let set_status = prologue.find("    csrw mstatus, t0").unwrap();
+        assert!(!prologue[set_status..].contains("    ld "), "MPRV 启用后不读取寄存器表");
+        assert!(old.contains(&format!("payload_ins:\n    {}\n", generated.instruction.assembly)));
+        assert!(generated.assembly.contains(&format!("    .4byte {:#010x}\n", generated.instruction.word)));
+        for word in &generated.writes {
+            assert!(old.contains(&format!(
+                "    li t0, {:#x}\n    ld t2, 0(t0)\n    li t1, {:#x}\n    bne t2, t1, fail_memory",
+                word.address, word.expected_value
+            )));
+            assert!(generated.assembly.contains(&format!("    .dword {:#x}\n", word.value)));
+            assert!(generated
+                .assembly
+                .contains(&format!("    .dword {:#x}\n    .dword {:#x}\n", word.address, word.value)));
+        }
+        // 除内存初始化、寄存器表装载和原始编码外，检查及出口骨架须与旧版逐行相同。
+        let old_tail = old.split("check_result:\n").nth(1).unwrap();
+        let new_tail =
+            generated.assembly.split("check_result:\n").nth(1).unwrap().split(".section .rodata").next().unwrap();
+        assert_eq!(new_tail, old_tail, "{name}");
+        *counts
+            .entry((generated.instruction.access, generated.satp >> 60, generated.expected.cause == 0))
+            .or_insert(0) += 1;
+    }
+    assert_eq!(counts.len(), 8, "LOAD/STORE、Sv39/Sv48、正常/页异常均须覆盖");
+}
+
+#[test]
+fn memory_initialization_uses_one_table_loop_for_high_and_low_addresses() {
+    let (sample, platform, _) = load("sv39-load-0");
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert!(generated.writes.iter().any(|word| word.address == 0x501e4000000));
+    assert!(!generated.linker.contains(".sample"));
+    assert!(generated.assembly.contains("initial_memory_loop:\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\n"));
+    let table =
+        generated.assembly.split("initial_memory:\n").nth(1).unwrap().split("initial_memory_end:").next().unwrap();
+    let table: Vec<u64> = table
+        .lines()
+        .map(|line| u64::from_str_radix(line.trim().strip_prefix(".dword 0x").unwrap(), 16).unwrap())
+        .collect();
+    assert_eq!(table.len(), generated.writes.len() * 2);
+    for (pair, word) in table.chunks_exact(2).zip(&generated.writes) {
+        assert_eq!(pair, [word.address, word.value]);
+    }
+}
+
+#[test]
+fn builds_twenty_elfs_and_checks_exit_layout() {
+    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/testcase-l1");
+    for name in names() {
+        let (sample, platform, _) = load(&name);
+        let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+        let built = build(&generated, &TestcaseOptions::default(), &output.join(&name)).unwrap();
+        assert!(built.elf.is_file());
+        assert_eq!(built.symbols["trap_handler"] % 4, 0);
+    }
+}
+
+#[test]
+fn rejects_jump_that_bypasses_memory_checks() {
+    let (sample, platform, _) = load("sv39-load-0");
+    let mut generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    generated.assembly = generated.assembly.replace("    j check_result", "    j good_trap");
+    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/testcase-l1/bad-jump");
+    assert!(build(&generated, &TestcaseOptions::default(), &output).unwrap_err().contains("绕过内存检查"));
+}
+
+#[test]
+fn rejects_failure_stub_with_good_status() {
+    let (sample, platform, _) = load("sv39-store-0");
+    let mut generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    generated.assembly = generated.assembly.replace("fail_memory:\n    li a0, 1", "fail_memory:\n    li a0, 0");
+    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/testcase-l1/bad-stub");
+    assert!(build(&generated, &TestcaseOptions::default(), &output).unwrap_err().contains("失败桩编码"));
+}
+
+#[test]
+fn s_entry_maps_fetch_without_overwriting_sample() {
+    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/testcase-l1/s-entry");
+    for name in names() {
+        let (sample, platform, _) = load(&name);
+        if sample.pre_registers["cur_privilege"]["enum"] != "Supervisor" {
+            continue;
+        }
+        let generated = generate(&sample, &platform, EntryMode::S).unwrap();
+        assert_eq!(generated.status & (1 << 17), 0);
+        assert!(generated.assembly.contains("    mret\ns_entry:"));
+        assert!(generated.assembly.contains("s_return:\n    ecall"));
+        let root = (generated.satp & ((1 << 44) - 1)) << 12;
+        let fetch_table = if generated.satp >> 60 == 8 {
+            root
+        } else {
+            let root_word = generated.writes.iter().find(|word| word.address == root).unwrap();
+            ((root_word.value >> 10) & ((1 << 44) - 1)) << 12
+        };
+        assert!(generated.writes.iter().any(|word| word.address == fetch_table + 16));
+        build(&generated, &TestcaseOptions::default(), &output.join(name)).unwrap();
+    }
+    let (mut sample, platform, _) = load("sv39-load-0");
+    sample.pre_registers.insert("cur_privilege".into(), json!({"enum":"User"}));
+    assert!(generate(&sample, &platform, EntryMode::S).unwrap_err().contains("S 态入口"));
+}
+
+#[test]
+fn rejects_corrupt_constructor_instead_of_using_display_text() {
+    let (mut sample, platform, _) = load("sv39-load-0");
+    sample.pre_registers.get_mut("$instruction").unwrap()["ctor"] = json!("STORE_BROKEN");
+    assert!(generate(&sample, &platform, EntryMode::Mprv).is_err());
+}
+
+#[test]
+fn binds_historical_assembly_with_or_without_space_after_comma() {
+    for (name, mnemonic) in [("sv39-load-1", "ld"), ("sv39-store-1", "sd")] {
+        for separator in [",", ", ", ",\t"] {
+            let (mut sample, platform, golden) = load(name);
+            sample.pre_registers.remove("$instruction");
+            sample.isa_state.insert("$instruction".into(), format!("{mnemonic} x2{separator}0(x1)"));
+            let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+            assert_eq!(serde_json::to_value(&generated.instruction).unwrap(), golden["instruction"]);
+        }
+    }
+}
+
+#[test]
+fn unknown_store_bytes_are_complements_of_expected_bytes() {
+    let (mut sample, platform, golden) = load("sv48-store-0");
+    // 这批认证输出已补全初值；把真正的数据字节改成协议允许的 null，单独检验填充。
+    let ptes: Vec<u64> = serde_json::from_value(golden["pte_addresses"].clone()).unwrap();
+    for cell in &mut sample.pre_memory {
+        if !ptes.contains(&(cell.address & !7)) {
+            cell.value = None;
+        }
+    }
+    assert!(sample.pre_memory.iter().any(|cell| cell.value.is_none()));
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    for cell in sample.pre_memory.iter().filter(|cell| cell.value.is_none()) {
+        let word = generated.writes.iter().find(|word| word.address == cell.address & !7).unwrap();
+        let shift = 8 * (cell.address & 7);
+        assert_eq!(((word.value >> shift) as u8) ^ 255, (word.expected_value >> shift) as u8);
+    }
+}
+
+#[test]
+fn encodes_signed_immediates_and_preserves_scratch_destination_registers() {
+    for name in ["sv39-load-1", "sv39-store-1"] {
+        for offset in [-2048i16, -1, 0, 2047] {
+            for register in [0u8, 5, 8, 9, 18, 30, 31] {
+                let (mut sample, mut platform, _) = load(name);
+                let load = name.contains("load");
+                let prefix = if load { "tuple#%bv12_%bv5_%bv5_%bool_%i64" } else { "tuple#%bv12_%bv5_%bv5_%i64" };
+                let fields = &mut sample.pre_registers.get_mut("$instruction").unwrap()["value"]["struct"];
+                fields[format!("{prefix}0")] = json!({"bits":format!("{:012b}", offset as u16 & 4095)});
+                fields[format!("{prefix}1")] = json!({"bits":format!("{:05b}", if load { 1 } else { register })});
+                fields[format!("{prefix}2")] = json!({"bits":format!("{:05b}", if load { register } else { 1 })});
+                sample
+                    .pre_registers
+                    .insert("x1".into(), json!({"bits":format!("{:064b}", 0x20000000u64.wrapping_sub(offset as u64))}));
+                let immediate = u32::from(offset as u16) & 4095;
+                let word = if load {
+                    (immediate << 20) | 0xb003 | (u32::from(register) << 7)
+                } else {
+                    ((immediate >> 5) << 25) | (u32::from(register) << 20) | ((immediate & 31) << 7) | 0xb023
+                };
+                platform.isla["scenario"]["instructions"] = json!([word]);
+                let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+                assert_eq!(generated.instruction.word, word);
+                assert_eq!(generated.instruction.offset, offset);
+                if load {
+                    let saved = if register == 31 { "x30" } else { "x31" };
+                    assert!(generated.assembly.contains(&format!("    mv {saved}, x{register}\n")));
+                    if register == 0 {
+                        assert_eq!(generated.expected.rd, Some(0));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn compiler_and_entry_mode_options_can_be_overridden() {
+    let mut options = getopts::Options::new();
+    options.optopt("", "testcase-compiler", "编译器", "路径");
+    options.optopt("", "testcase-entry-mode", "入口模式", "模式");
+    let matches = options
+        .parse(["--testcase-compiler", "/usr/bin/riscv64-unknown-elf-gcc", "--testcase-entry-mode", "s"])
+        .unwrap();
+    let parsed = TestcaseOptions::parse(&matches).unwrap();
+    assert_eq!(parsed.entry_mode, EntryMode::S);
+    let (sample, platform, _) = load("sv39-load-1");
+    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/testcase-l1/option-override");
+    let built = build_case(&sample, &platform, &parsed, &output).unwrap();
+    assert_eq!(built.build_command[0], "/usr/bin/riscv64-unknown-elf-gcc");
+    assert!(built.symbols.contains_key("s_entry"));
+    assert!(TestcaseOptions::parse(&options.parse(["--testcase-entry-mode", "bad"]).unwrap()).is_err());
+}
+
+#[test]
+fn rejects_s_fetch_mapping_that_overwrites_sample_memory() {
+    let (mut sample, platform, _) = load("sv39-load-1");
+    let satp = sample::bits(&sample.pre_registers["satp"], 64).unwrap();
+    let address = ((satp & ((1 << 44) - 1)) << 12) + 16;
+    for offset in 0..8 {
+        let cell = isla_lib::executor::samples::MemoryCell { address: address + offset, value: Some(0), bytes: 1 };
+        sample.pre_memory.push(cell.clone());
+        sample.post_memory.push(cell);
+    }
+    assert!(generate(&sample, &platform, EntryMode::S).unwrap_err().contains("取指映射与样本或诱饵重叠"));
+}

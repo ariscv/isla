@@ -1,0 +1,112 @@
+{
+  "instruction": {
+    "access": "load",
+    "offset": 0,
+    "base": 1,
+    "register": 2,
+    "word": 45315,
+    "assembly": "ld x2, 0(x1)"
+  },
+  "expected": {
+    "cause": 0,
+    "tval": 0,
+    "rd": 537133057
+  },
+  "writes": [
+    {
+      "address": 2148532224,
+      "value": 537133057,
+      "expected_value": 537133057,
+      "role": "sample_or_decoy"
+    },
+    {
+      "address": 2148534272,
+      "value": 537134113,
+      "expected_value": 537134113,
+      "role": "sample_or_decoy"
+    },
+    {
+      "address": 2148534280,
+      "value": 11915017572901889370,
+      "expected_value": 11915017572901889370,
+      "role": "sample_or_decoy"
+    },
+    {
+      "address": 2148536320,
+      "value": 9223372037391917257,
+      "expected_value": 9223372037391917257,
+      "role": "sample_or_decoy"
+    },
+    {
+      "address": 2148536328,
+      "value": 11915017572901889370,
+      "expected_value": 11915017572901889370,
+      "role": "sample_or_decoy"
+    },
+    {
+      "address": 2149580800,
+      "value": 541100033,
+      "expected_value": 541100033,
+      "role": "sample_or_decoy"
+    },
+    {
+      "address": 2149580808,
+      "value": 11915017572901889370,
+      "expected_value": 11915017572901889370,
+      "role": "sample_or_decoy"
+    },
+    {
+      "address": 2164400128,
+      "value": 537133057,
+      "expected_value": 537133057,
+      "role": "sample_or_decoy"
+    },
+    {
+      "address": 2164400136,
+      "value": 11915017572901889370,
+      "expected_value": 11915017572901889370,
+      "role": "sample_or_decoy"
+    }
+  ],
+  "pte_addresses": [
+    2149580800,
+    2164400128,
+    2148534272,
+    2148536320
+  ],
+  "registers": {
+    "x1": 536870912,
+    "x2": 0,
+    "x3": 0,
+    "x4": 0,
+    "x5": 0,
+    "x6": 0,
+    "x7": 0,
+    "x8": 0,
+    "x9": 0,
+    "x10": 0,
+    "x11": 0,
+    "x12": 0,
+    "x13": 0,
+    "x14": 0,
+    "x15": 0,
+    "x16": 0,
+    "x17": 0,
+    "x18": 0,
+    "x19": 0,
+    "x20": 0,
+    "x21": 0,
+    "x22": 0,
+    "x23": 0,
+    "x24": 0,
+    "x25": 0,
+    "x26": 0,
+    "x27": 0,
+    "x28": 0,
+    "x29": 0,
+    "x30": 0,
+    "x31": 0
+  },
+  "satp": 10376293541462147584,
+  "source": "output/fuzz-step8/evaluation/off/sv48-load-42-difftest/fuzz/difftest/input-000492/certified.jsonl"
+}
