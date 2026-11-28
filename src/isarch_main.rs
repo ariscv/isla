@@ -464,7 +464,17 @@ fn isla_main() -> i32 {
         "<number>",
     );
     opts.optopt("", "executor", "campaign 执行器：model 或 difftest，默认 model", "<executor>");
-    opts.optopt("", "difftest-workers", "emu 并发数，默认 8，上限 12", "<number>");
+    opts.optopt("", "difftest-workers", "执行池并发数，默认 4；本机上限 4，远端由 scheduler QoS 预约", "<number>");
+    opts.optopt("", "difftest-backend", "差分后端：rust（默认）或 python（显式备份）", "<backend>");
+    opts.optopt("", "difftest-host", "emu 执行位置：local（默认）或 scheduler", "<host>");
+    opts.optopt("", "difftest-scheduler", "已有 scheduler/scripts/run_remote.py 入口", "<path>");
+    opts.optopt("", "difftest-scheduler-config", "已有 scheduler/nodes.conf 节点配置", "<path>");
+    opts.optopt("", "difftest-node", "scheduler 节点名，默认 public-4090server", "<name>");
+    opts.optopt("", "difftest-remote-bundle", "节点已有 emu 运行包目录", "<path>");
+    opts.optopt("", "difftest-scheduler-cores", "每次 emu 声明的资源核数，默认 4", "<number>");
+    opts.optopt("", "difftest-max-cycles", "原生 emu 周期上限，默认 100000", "<number>");
+    opts.optopt("", "testcase-compiler", "本机 RISC-V GCC，默认 riscv64-unknown-elf-gcc", "<path>");
+    opts.optopt("", "testcase-entry-mode", "测试程序入口：mprv（默认）或 s", "<mode>");
     opts.optopt("", "difftest-timeout", "单例 emu 超时秒数，默认 120，上限 600", "<seconds>");
     for (name, help) in [
         ("worker", "Python 薄入口"),

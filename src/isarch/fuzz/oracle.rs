@@ -1,4 +1,4 @@
-//! 规则判定由 Python 原实现完成；这里保留三方结果、规则编号和去重维度。
+//! 执行后端提供三方判定；这里保留规则编号、基础设施分类与去重维度。
 use super::Oracle;
 use serde_json::{json, Value};
 

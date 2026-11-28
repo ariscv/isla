@@ -1,4 +1,9 @@
-//! 有界批次队列与 Python worker 池；按输入编号收齐，取消时清理进程树。
+//! 有界差分执行池；默认直接执行 Rust 构建与判定，取消时清理进程树。
+mod classify;
+mod host;
+mod native;
+mod observe;
+
 use super::{io, Executor};
 use isla_lib::executor::samples::Sample;
 use serde_json::{json, Value};
@@ -23,6 +28,10 @@ extern "C" fn cancelled(signal: libc::c_int) {
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub backend: super::options::DifftestBackend,
+    pub host: super::options::EmuHost,
+    pub testcase: super::TestcaseOptions,
+    pub max_cycles: u64,
     pub worker: PathBuf,
     pub profile: PathBuf,
     pub lock: PathBuf,
@@ -84,7 +93,7 @@ fn stop_process(child: &mut std::process::Child) {
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
-    child.wait().expect("回收 Python worker 失败");
+    child.wait().expect("回收差分子进程失败");
     let started = Instant::now();
     for pid in owned {
         loop {
@@ -98,7 +107,7 @@ fn stop_process(child: &mut std::process::Child) {
     }
 }
 
-fn run(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool) -> Value {
+fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool) -> Value {
     let directory = config.output.join(format!("input-{index:06}"));
     std::fs::create_dir_all(&directory).unwrap();
     let input = directory.join("certified.jsonl");
@@ -121,12 +130,14 @@ fn run(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool) -> Val
         .arg(&directory)
         .arg("--timeout")
         .arg(config.timeout.to_string())
+        .arg("--compiler")
+        .arg(&config.testcase.compiler)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("TMPDIR", &directory)
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .process_group(0);
-    let failure = |bucket: &str, reason: String| json!({"sample_id":sample.sample_id,"bucket":bucket,"reason":reason,"agree":false,"isla_cause":Value::Null,"xs_cause":Value::Null,"nemu_cause":Value::Null,"isla_consistent_side":"unobserved","phase":"worker","mismatch":{"filtered":false,"known_rule":Value::Null,"group_key":Value::Null},"elf_sha256":Value::Null});
+    let failure = |bucket: &str, reason: String| failure_result(sample.sample_id, bucket, reason);
     if stop.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst) {
         return failure("cancelled", "批次已取消".into());
     }
@@ -172,9 +183,71 @@ fn run(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool) -> Val
     result
 }
 
+pub(super) fn failure_result(sample_id: u64, bucket: &str, reason: String) -> Value {
+    json!({"sample_id":sample_id,"bucket":bucket,"reason":reason,"agree":false,"isla_cause":Value::Null,"xs_cause":Value::Null,"nemu_cause":Value::Null,"isla_consistent_side":"unobserved","phase":"worker","mismatch":{"filtered":false,"known_rule":Value::Null,"group_key":Value::Null},"elf_sha256":Value::Null})
+}
+
+pub(super) struct ProcessOutcome {
+    pub code: Option<i64>,
+    pub cancelled: bool,
+}
+
+/// 本机子进程共用父进程死亡信号、进程组与取消回收；远端生命周期由 scheduler 监督。
+pub(super) fn run_command(
+    command: &mut Command,
+    stop: Option<&AtomicBool>,
+    timeout: Duration,
+) -> Result<ProcessOutcome, String> {
+    command.process_group(0);
+    let parent_pid = std::process::id() as libc::pid_t;
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+    if stop.map_or(false, |stop| stop.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst)) {
+        return Ok(ProcessOutcome { code: None, cancelled: true });
+    }
+    let mut child = command.spawn().map_err(|e| format!("启动外部进程失败：{e}"))?;
+    let started = Instant::now();
+    loop {
+        if stop.map_or(false, |stop| stop.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst)) {
+            stop_process(&mut child);
+            return Ok(ProcessOutcome { code: None, cancelled: true });
+        }
+        if started.elapsed() > timeout {
+            stop_process(&mut child);
+            return Ok(ProcessOutcome { code: None, cancelled: false });
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            use std::os::unix::process::ExitStatusExt;
+            return Ok(ProcessOutcome {
+                code: Some(status.code().map(i64::from).unwrap_or_else(|| -i64::from(status.signal().unwrap()))),
+                cancelled: false,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 impl DifftestExecutor {
     pub fn new(config: Config) -> Self {
-        assert!((1..=12).contains(&config.workers), "emu 并发数必须在 1 到 12 之间");
+        assert!((1..=64).contains(&config.workers), "emu 总并发数必须在 1 到 64 之间");
+        assert!(config.max_cycles > 0);
+        config.host.validate().expect("宿主配置无效");
+        if matches!(config.host, super::options::EmuHost::Local) {
+            assert!(config.workers <= 4);
+        }
+        if config.backend == super::options::DifftestBackend::Python {
+            assert!(matches!(config.host, super::options::EmuHost::Local));
+            assert_eq!(config.testcase.entry_mode, super::testcase::EntryMode::Mprv);
+        }
         assert!((1..=600).contains(&config.timeout));
         assert!(!ACTIVE.swap(true, Ordering::SeqCst), "一个进程只能持有一个硬件执行池");
         CANCELLED.store(false, Ordering::SeqCst);
@@ -197,14 +270,16 @@ impl DifftestExecutor {
         let stop = Arc::new(AtomicBool::new(false));
         let workers = (0..config.workers)
             .map(|_| {
+                let host = config.host.clone();
                 let input_rx = input_rx.clone();
                 let output_tx = output_tx.clone();
                 let stop = stop.clone();
                 let config = config.clone();
                 std::thread::spawn(move || {
                     for (index, sample) in input_rx {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            run(&config, index, &sample, &stop)
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match config.backend {
+                            super::options::DifftestBackend::Rust => native::run(&config, &host, index, &sample, &stop),
+                            super::options::DifftestBackend::Python => run_python(&config, index, &sample, &stop),
                         }));
                         match result {
                             Ok(result) => {
@@ -261,6 +336,10 @@ impl Drop for DifftestExecutor {
 }
 
 #[cfg(test)]
+#[path = "difftest/tests.rs"]
+mod native_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -274,7 +353,7 @@ mod tests {
             &worker,
             r#"import argparse,json,pathlib,subprocess,sys,time,os,signal
 p=argparse.ArgumentParser()
-for key in ['input','profile','lock','files','observer','output','timeout']:p.add_argument('--'+key)
+for key in ['input','profile','lock','files','observer','output','timeout','compiler']:p.add_argument('--'+key)
 a=p.parse_args();d=pathlib.Path(a.output);s=json.loads(pathlib.Path(a.input).read_text());i=s['sample_id']
 if i==99:
  signal.signal(signal.SIGTERM,signal.SIG_IGN)
@@ -287,6 +366,10 @@ else:
         )
         .unwrap();
         let config = Config {
+            backend: super::super::options::DifftestBackend::Python,
+            host: super::super::options::EmuHost::Local,
+            testcase: super::super::TestcaseOptions::default(),
+            max_cycles: 100000,
             worker,
             profile: root.join("profile"),
             lock: root.join("lock"),
@@ -341,5 +424,42 @@ else:
         let pid = child.id() as i32;
         stop_process(&mut child);
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        // 原生本机执行共用的监督器也必须清理另建会话的后代。
+        let mut previous = 0;
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut previous), 0);
+            assert_eq!(libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1), 0);
+        }
+        for cancel in [false, true] {
+            let path = root.join(format!("managed-{cancel}.pid"));
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut command = Command::new("python3");
+            command.arg("-c").arg("import subprocess,sys,time,signal,pathlib;signal.signal(signal.SIGTERM,signal.SIG_IGN);c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(300)'],start_new_session=True);pathlib.Path(sys.argv[1]).write_text(str(c.pid));time.sleep(300)").arg(&path);
+            let cancelling = if cancel {
+                let stop = stop.clone();
+                let path = path.clone();
+                Some(std::thread::spawn(move || {
+                    let started = Instant::now();
+                    while !path.exists() {
+                        assert!(started.elapsed() < Duration::from_secs(5));
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    stop.store(true, Ordering::SeqCst);
+                }))
+            } else {
+                None
+            };
+            let outcome = run_command(&mut command, Some(&stop), Duration::from_secs(1)).unwrap();
+            assert_eq!(outcome.cancelled, cancel);
+            assert_eq!(outcome.code, None);
+            if let Some(thread) = cancelling {
+                thread.join().unwrap();
+            }
+            let pid = std::fs::read_to_string(path).unwrap().parse::<i32>().unwrap();
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "原生监督器不能遗留独立进程组或僵尸");
+        }
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_CHILD_SUBREAPER, previous), 0);
+        }
     }
 }
