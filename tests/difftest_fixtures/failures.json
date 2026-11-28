@@ -1,0 +1,162 @@
+[
+  {
+    "source": "output/fuzz-step7/initial-1/sv48-store-1-difftest/fuzz/difftest/input-000046",
+    "result": {
+      "sample_id": 46,
+      "bucket": "cancelled",
+      "reason": "批次已取消，已清理进程树",
+      "agree": false,
+      "isla_cause": null,
+      "xs_cause": null,
+      "nemu_cause": null,
+      "isla_consistent_side": "unobserved",
+      "phase": "worker",
+      "mismatch": {
+        "filtered": false,
+        "known_rule": null,
+        "group_key": null
+      },
+      "elf_sha256": null
+    }
+  },
+  {
+    "source": "output/fuzz-step7/initial-1/sv48-store-1-difftest/fuzz/difftest/input-000047",
+    "result": {
+      "sample_id": 47,
+      "bucket": "cancelled",
+      "reason": "批次已取消，已清理进程树",
+      "agree": false,
+      "isla_cause": null,
+      "xs_cause": null,
+      "nemu_cause": null,
+      "isla_consistent_side": "unobserved",
+      "phase": "worker",
+      "mismatch": {
+        "filtered": false,
+        "known_rule": null,
+        "group_key": null
+      },
+      "elf_sha256": null
+    }
+  },
+  {
+    "source": "output/fuzz-step7/initial-1/sv48-store-1-difftest/fuzz/difftest/input-000050",
+    "result": {
+      "sample_id": 50,
+      "bucket": "cancelled",
+      "reason": "批次已取消，已清理进程树",
+      "agree": false,
+      "isla_cause": null,
+      "xs_cause": null,
+      "nemu_cause": null,
+      "isla_consistent_side": "unobserved",
+      "phase": "worker",
+      "mismatch": {
+        "filtered": false,
+        "known_rule": null,
+        "group_key": null
+      },
+      "elf_sha256": null
+    }
+  },
+  {
+    "source": "output/fuzz-step7/initial-1/sv48-store-1-difftest/fuzz/difftest/input-000051",
+    "result": {
+      "sample_id": 51,
+      "bucket": "cancelled",
+      "reason": "批次已取消，已清理进程树",
+      "agree": false,
+      "isla_cause": null,
+      "xs_cause": null,
+      "nemu_cause": null,
+      "isla_consistent_side": "unobserved",
+      "phase": "worker",
+      "mismatch": {
+        "filtered": false,
+        "known_rule": null,
+        "group_key": null
+      },
+      "elf_sha256": null
+    }
+  },
+  {
+    "source": "output/fuzz-step7/initial-1/sv48-store-1-difftest/fuzz/difftest/input-000052",
+    "result": {
+      "sample_id": 52,
+      "bucket": "cancelled",
+      "reason": "批次已取消，已清理进程树",
+      "agree": false,
+      "isla_cause": null,
+      "xs_cause": null,
+      "nemu_cause": null,
+      "isla_consistent_side": "unobserved",
+      "phase": "worker",
+      "mismatch": {
+        "filtered": false,
+        "known_rule": null,
+        "group_key": null
+      },
+      "elf_sha256": null
+    }
+  },
+  {
+    "source": "output/fuzz-step7/initial-1/sv48-store-1-difftest/fuzz/difftest/input-000053",
+    "result": {
+      "sample_id": 53,
+      "bucket": "cancelled",
+      "reason": "批次已取消，已清理进程树",
+      "agree": false,
+      "isla_cause": null,
+      "xs_cause": null,
+      "nemu_cause": null,
+      "isla_consistent_side": "unobserved",
+      "phase": "worker",
+      "mismatch": {
+        "filtered": false,
+        "known_rule": null,
+        "group_key": null
+      },
+      "elf_sha256": null
+    }
+  },
+  {
+    "source": "output/fuzz-step7/initial-1/sv48-store-1-difftest/fuzz/difftest/input-000054",
+    "result": {
+      "sample_id": 54,
+      "bucket": "cancelled",
+      "reason": "批次已取消，已清理进程树",
+      "agree": false,
+      "isla_cause": null,
+      "xs_cause": null,
+      "nemu_cause": null,
+      "isla_consistent_side": "unobserved",
+      "phase": "worker",
+      "mismatch": {
+        "filtered": false,
+        "known_rule": null,
+        "group_key": null
+      },
+      "elf_sha256": null
+    }
+  },
+  {
+    "source": "output/fuzz-step7/initial-1/sv48-store-1-difftest/fuzz/difftest/input-000055",
+    "result": {
+      "sample_id": 55,
+      "bucket": "cancelled",
+      "reason": "批次已取消，已清理进程树",
+      "agree": false,
+      "isla_cause": null,
+      "xs_cause": null,
+      "nemu_cause": null,
+      "isla_consistent_side": "unobserved",
+      "phase": "worker",
+      "mismatch": {
+        "filtered": false,
+        "known_rule": null,
+        "group_key": null
+      },
+      "elf_sha256": null
+    }
+  }
+]

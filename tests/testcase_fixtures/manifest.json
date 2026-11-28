@@ -1,0 +1,142 @@
+[
+  {
+    "name": "sv39-load-0",
+    "profile": "sv39-load-profile.json",
+    "success": true,
+    "privilege": "User",
+    "reason": null
+  },
+  {
+    "name": "sv39-load-1",
+    "profile": "sv39-load-profile.json",
+    "success": true,
+    "privilege": "Supervisor",
+    "reason": null
+  },
+  {
+    "name": "sv39-load-2",
+    "profile": "sv39-load-profile.json",
+    "success": false,
+    "privilege": "User",
+    "reason": "v_zero"
+  },
+  {
+    "name": "sv39-load-3",
+    "profile": "sv39-load-profile.json",
+    "success": false,
+    "privilege": "User",
+    "reason": "nonleaf_reserved"
+  },
+  {
+    "name": "sv39-load-4",
+    "profile": "sv39-load-profile.json",
+    "success": false,
+    "privilege": "User",
+    "reason": "reserved_nonzero"
+  },
+  {
+    "name": "sv39-store-0",
+    "profile": "sv39-store-profile.json",
+    "success": true,
+    "privilege": "User",
+    "reason": null
+  },
+  {
+    "name": "sv39-store-1",
+    "profile": "sv39-store-profile.json",
+    "success": true,
+    "privilege": "Supervisor",
+    "reason": null
+  },
+  {
+    "name": "sv39-store-2",
+    "profile": "sv39-store-profile.json",
+    "success": false,
+    "privilege": "User",
+    "reason": "v_zero"
+  },
+  {
+    "name": "sv39-store-3",
+    "profile": "sv39-store-profile.json",
+    "success": false,
+    "privilege": "User",
+    "reason": "nonleaf_reserved"
+  },
+  {
+    "name": "sv39-store-4",
+    "profile": "sv39-store-profile.json",
+    "success": false,
+    "privilege": "User",
+    "reason": "reserved_nonzero"
+  },
+  {
+    "name": "sv48-load-0",
+    "profile": "sv48-load-profile.json",
+    "success": true,
+    "privilege": "Supervisor",
+    "reason": null
+  },
+  {
+    "name": "sv48-load-1",
+    "profile": "sv48-load-profile.json",
+    "success": true,
+    "privilege": "Supervisor",
+    "reason": null
+  },
+  {
+    "name": "sv48-load-2",
+    "profile": "sv48-load-profile.json",
+    "success": false,
+    "privilege": "User",
+    "reason": "accessed_update_disabled"
+  },
+  {
+    "name": "sv48-load-3",
+    "profile": "sv48-load-profile.json",
+    "success": false,
+    "privilege": "Supervisor",
+    "reason": "accessed_update_disabled"
+  },
+  {
+    "name": "sv48-load-4",
+    "profile": "sv48-load-profile.json",
+    "success": false,
+    "privilege": "User",
+    "reason": "accessed_update_disabled"
+  },
+  {
+    "name": "sv48-store-0",
+    "profile": "sv48-store-profile.json",
+    "success": true,
+    "privilege": "User",
+    "reason": null
+  },
+  {
+    "name": "sv48-store-1",
+    "profile": "sv48-store-profile.json",
+    "success": true,
+    "privilege": "Supervisor",
+    "reason": null
+  },
+  {
+    "name": "sv48-store-2",
+    "profile": "sv48-store-profile.json",
+    "success": false,
+    "privilege": "User",
+    "reason": "accessed_update_disabled"
+  },
+  {
+    "name": "sv48-store-3",
+    "profile": "sv48-store-profile.json",
+    "success": false,
+    "privilege": "User",
+    "reason": "dirty_update_disabled"
+  },
+  {
+    "name": "sv48-store-4",
+    "profile": "sv48-store-profile.json",
+    "success": false,
+    "privilege": "Supervisor",
+    "reason": "accessed_update_disabled"
+  }
+]
