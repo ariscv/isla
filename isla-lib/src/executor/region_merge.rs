@@ -2599,27 +2599,80 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
     let can_split_locally = nested
         && crate::config::RegionOptions::current().partial_commit_retry_operand
         && !matches!(&retry, ConsumerRetry::Operand { split: Some(_), .. });
-    let mut result = match execute_region(
-        condition,
-        pc,
-        pc,
-        None,
-        Some(retry),
-        region,
-        depth,
-        mode,
-        tid,
-        task_id,
-        fraction,
-        timeout,
-        stop,
-        &pending_errors,
-        &mut candidate,
-        state,
-        shared,
-        solver,
-        info,
-    ) {
+    let deferred = control && solver.defer_region_checks() && !solver.region_queries_deferred();
+    let execute = |solver: &mut Solver<B>| {
+        let output = execute_region(
+            condition,
+            pc,
+            pc,
+            None,
+            Some(retry),
+            region,
+            depth,
+            mode,
+            tid,
+            task_id,
+            fraction,
+            timeout,
+            stop,
+            &pending_errors,
+            &mut candidate,
+            state,
+            shared,
+            solver,
+            info,
+        )?;
+        if !control {
+            return Ok(output);
+        }
+        if state.stopping() {
+            return Err(ExecError::ProgramStopped);
+        }
+        if let RegionResult::VerifiedPrefix(_) = &output {
+            prefix_commit::certify_groups(&mut candidate, solver, info, timeout)?;
+        } else if deferred {
+            match solver.check_deferred_assertions(info) {
+                None | Some(SmtResult::Unsat) => (),
+                Some(SmtResult::Sat) => return Err(reject(frame, SpeculativeRejectReason::SymbolicAssertion)),
+                Some(SmtResult::Unproven(cause)) => return Err(reject_query(frame, cause)),
+                Some(SmtResult::Error(cause))
+                    if cause.z3_query_failure().is_some() && solver.exploration_on_unknown().is_some() =>
+                {
+                    return Err(reject_query(frame, cause))
+                }
+                Some(SmtResult::Error(error)) => return Err(ExecError::Smt(error)),
+            }
+        }
+        Ok(output)
+    };
+    let execution = if deferred { solver.with_deferred_region_queries(execute) } else { execute(solver) };
+    let execution = match execution {
+        Ok(output) if deferred && !matches!(output, RegionResult::Dead | RegionResult::VerifiedPrefix(_)) => {
+            let checked = if solver.validates_candidates() && solver.coi_query_slicing_enabled() {
+                let mut symbols = Default::default();
+                candidate.collect_symbolic_variables(&mut symbols);
+                for arrival in &candidate.region_arrivals {
+                    arrival.collect_symbolic_variables(&mut symbols);
+                }
+                Some(solver.check_exit_feasibility(symbols, info))
+            } else {
+                solver.check_candidate_sat(info)
+            };
+            match checked {
+                None | Some(SmtResult::Sat) => Ok(output),
+                Some(SmtResult::Unsat) => Err(reject(frame, SpeculativeRejectReason::ExitUnsat)),
+                Some(SmtResult::Unproven(cause)) => Err(reject_query(frame, cause)),
+                Some(SmtResult::Error(cause))
+                    if cause.z3_query_failure().is_some() && solver.exploration_on_unknown().is_some() =>
+                {
+                    Err(reject_query(frame, cause))
+                }
+                Some(SmtResult::Error(error)) => Err(ExecError::Smt(error)),
+            }
+        }
+        other => other,
+    };
+    let mut result = match execution {
         Ok(output) => output,
         Err(error) => {
             solver.rollback_transaction(tx);
@@ -2667,12 +2720,14 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
     }
     if let RegionResult::VerifiedPrefix(error) = &result {
         record_local_rejection(frame, state, shared, error);
-        if let Err(error) = prefix_commit::certify_groups(&mut candidate, solver, info, timeout) {
-            solver.rollback_transaction(tx);
-            if !nested && matches!(error, ExecError::SpeculativeReject { .. }) {
-                return Ok(None);
+        if !control {
+            if let Err(error) = prefix_commit::certify_groups(&mut candidate, solver, info, timeout) {
+                solver.rollback_transaction(tx);
+                if !nested && matches!(error, ExecError::SpeculativeReject { .. }) {
+                    return Ok(None);
+                }
+                return Err(error);
             }
-            return Err(error);
         }
     }
     let dead_prefix = matches!(result, RegionResult::VerifiedPrefix(_)) && candidate.region_arrivals.is_empty();

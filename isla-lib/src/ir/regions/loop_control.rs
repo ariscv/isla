@@ -1,5 +1,4 @@
 use super::*;
-#[cfg(test)]
 use crate::ir::Ty;
 use crate::source_loc::SourceLoc;
 
@@ -7,10 +6,10 @@ use crate::source_loc::SourceLoc;
 pub(crate) enum Source {
     Parameter(Name),
     Local { pc: usize, slot: Name },
-    Order { pc: usize, function: Name },
+    Order { pc: usize, function: Name, slot: Name },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Site {
     pub head: usize,
     pub comparison: usize,
@@ -19,6 +18,11 @@ pub(crate) struct Site {
     pub info: SourceLoc,
     pub join: RegionPoint,
     pub entry_pure: bool,
+    pub order_fields: Option<[Name; 3]>,
+    pub region: Option<Arc<Region>>,
+    pub ty: Option<Ty<Name>>,
+    pub reported: std::sync::Mutex<HashSet<Option<u32>>>,
+    pub order_supported: OnceLock<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -92,7 +96,8 @@ fn projection(loc: &Loc<Name>) -> Option<(Name, Vec<Name>)> {
             fields.push(*field);
             Some((name, fields))
         }
-        Loc::Addr(_) | Loc::Index(_, _) => None,
+        Loc::Index(..) => Some((loc.id(), Vec::new())),
+        Loc::Addr(_) => None,
     }
 }
 
@@ -200,13 +205,16 @@ impl<B: BV> Slice<'_, B> {
         let (_, path) = destination(instr)?;
         let fields = fields.strip_prefix(path.as_slice())?;
         match instr {
-            Instr::Init(_, _, val, _) | Instr::Copy(_, val, _) => self.exp(pc, val, fields),
+            Instr::Init(_, _, val, _) => self.exp(pc, val, fields),
+            Instr::Copy(loc, val, _) if !matches!(loc, Loc::Index(..)) => self.exp(pc, val, fields),
             Instr::PrimopUnary(_, f, arg, _) if fields.is_empty() => {
                 let identity = ["%i64->%i", "%i->%i64", "sail_unsigned"]
                     .iter()
                     .any(|id| self.primitives.unary.get(*id).is_some_and(|p| std::ptr::fn_addr_eq(*p, *f)));
                 if identity {
                     self.exp(pc, arg, &[])
+                } else if std::ptr::fn_addr_eq(self.primitives.unary["neg_int"], *f) {
+                    Term::add(Term::Int(0), self.exp(pc, arg, &[])?, true)
                 } else if std::ptr::fn_addr_eq(self.primitives.unary["not"], *f) {
                     Some(Term::Not(Box::new(self.exp(pc, arg, &[])?)))
                 } else {
@@ -315,6 +323,30 @@ fn reaches_latch<B: BV>(
     latches: &[usize],
     blocked: &BTreeSet<usize>,
 ) -> bool {
+    let mut relevant = HashSet::new();
+    for &latch in latches {
+        for pc in std::iter::once(latch).chain(slice.cfg.predecessors(latch)) {
+            if let Instr::Jump(exp, ..) = &slice.ir[pc] {
+                exp.collect_ids(&mut relevant);
+            }
+        }
+    }
+    loop {
+        let before = relevant.len();
+        for &pc in slice.members {
+            match &slice.ir[pc] {
+                Instr::Copy(Loc::Id(dest), Exp::Id(source), _) | Instr::Init(dest, _, Exp::Id(source), _)
+                    if relevant.contains(dest) =>
+                {
+                    relevant.insert(*source);
+                }
+                _ => (),
+            }
+        }
+        if relevant.len() == before {
+            break;
+        }
+    }
     let mut visited = HashSet::new();
     let mut pending = vec![(start, BTreeMap::<Name, bool>::new())];
     while let Some((RegionPoint::Instruction(pc), mut flags)) = pending.pop() {
@@ -338,14 +370,16 @@ fn reaches_latch<B: BV>(
             _ => None,
         };
         if let Some((name, fields)) = destination(&slice.ir[pc]) {
-            let value = match &slice.ir[pc] {
-                Instr::Init(_, _, exp, _) | Instr::Copy(_, exp, _) if fields.is_empty() => read(exp),
-                _ => None,
-            };
-            if let Some(value) = value {
-                flags.insert(name, value);
-            } else {
-                flags.remove(&name);
+            if relevant.contains(&name) && !slice.address_taken.contains(&name) {
+                let value = match &slice.ir[pc] {
+                    Instr::Init(_, _, exp, _) | Instr::Copy(_, exp, _) if fields.is_empty() => read(exp),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    flags.insert(name, value);
+                } else {
+                    flags.remove(&name);
+                }
             }
         }
         pending.extend(slice.cfg.successors(pc).filter_map(|(point, edge)| match edge {
@@ -361,11 +395,10 @@ fn source_for<B: BV>(
     counter: &Term,
     bound: &Term,
     latches: &[usize],
-    continuing: RegionPoint,
-) -> Option<Source> {
+) -> Option<(Source, Option<[Name; 3]>)> {
     let name = counter.counter()?;
     let (steps, updates) = slice.progress(name, latches)?;
-    if reaches_latch(slice, continuing, latches, &updates) {
+    if reaches_latch(slice, RegionPoint::Instruction(slice.head), latches, &updates) {
         return None;
     }
     let initial = slice.initial(name)?;
@@ -373,23 +406,37 @@ fn source_for<B: BV>(
         (Term::Int(_), Term::Int(0), _)
             if *counter == Term::Current(name) && steps.iter().all(|step| matches!(step, Term::Int(n) if *n < 0)) =>
         {
-            Some(Source::Local { pc: slice.head, slot: name })
+            Some((Source::Local { pc: slice.head, slot: name }, None))
         }
-        (Term::Int(_), _, Term::Int(1 | -1)) if steps.len() == 1 => bound.source(),
+        (Term::Int(_), _, Term::Int(1 | -1)) if steps.len() == 1 => bound.source().map(|source| (source, None)),
         (Term::Call(first, a), Term::Call(last, b), Term::Call(step, c))
             if steps.len() == 1
                 && first == last
                 && last == step
-                && !a.is_empty()
-                && !b.is_empty()
-                && !c.is_empty()
+                && a.len() == 1
+                && b.len() == 1
+                && c.len() == 1
                 && a != b
                 && a != c
                 && b != c =>
         {
             let Instr::Call(_, _, function, args, _) = &slice.ir[*first] else { unreachable!() };
-            (args.len() == 1 && matches!(&args[0], Exp::Id(_)))
-                .then_some(Source::Order { pc: *first, function: *function })
+            let [Exp::Id(argument)] = args.as_slice() else { return None };
+            let mut source = Source::Order { pc: *first, function: *function, slot: *argument };
+            let defs = slice.definitions(*first, *argument, &[]);
+            if let Some(Def::Write(conversion)) = defs.first().copied() {
+                if defs.len() == 1 && conversion < *first && !slice.members.contains(&conversion) {
+                    if let Instr::PrimopUnary(Loc::Id(dest), f, Exp::Id(slot), _) = &slice.ir[conversion] {
+                        if dest == argument
+                            && std::ptr::fn_addr_eq(slice.primitives.unary["%i64->%i"], *f)
+                            && slice.ir[conversion + 1..*first].iter().all(|instr| matches!(instr, Instr::Decl(..)))
+                        {
+                            source = Source::Order { pc: conversion, function: *function, slot: *slot };
+                        }
+                    }
+                }
+            }
+            Some((source, Some([a[0], b[0], c[0]])))
         }
         _ => None,
     }
@@ -399,6 +446,32 @@ impl<B: BV> FunctionRegions<B> {
     pub(crate) fn loop_controls(&self) -> Arc<[Site]> {
         let analysis = self.analysis();
         analysis.loop_controls.get_or_init(|| self.find_loop_controls(analysis)).clone()
+    }
+
+    fn control_region(&self, start: usize, join: RegionPoint) -> Option<Arc<Region>> {
+        let cfg = &self.analysis().cfg;
+        let mut nodes = BTreeSet::new();
+        let mut pending = vec![RegionPoint::Instruction(start)];
+        while let Some(point) = pending.pop() {
+            if point == join {
+                continue;
+            }
+            let RegionPoint::Instruction(pc) = point else { return None };
+            if matches!(self.instrs[pc], Instr::End) && join == RegionPoint::FunctionExit {
+                continue;
+            }
+            if nodes.insert(pc) {
+                pending.extend(cfg.successors(pc).map(|(point, _)| point));
+            }
+        }
+        Some(Arc::new(self.build_region(start, join, nodes, true)))
+    }
+
+    fn slot_type(&self, slot: Name) -> Option<Ty<Name>> {
+        self.instrs.iter().find_map(|instr| match instr {
+            Instr::Decl(name, ty, _) | Instr::Init(name, ty, _, _) if *name == slot => Some(ty.clone()),
+            _ => None,
+        })
     }
 
     fn find_loop_controls(&self, analysis: &FunctionAnalysis) -> Arc<[Site]> {
@@ -459,13 +532,31 @@ impl<B: BV> FunctionRegions<B> {
                 let mut continuing = cfg
                     .successors(comparison)
                     .filter(|(point, _)| reaches_latch(&slice, *point, &latches, &BTreeSet::new()));
-                let Some((continuing_point, _)) = continuing.next() else { continue };
+                let Some(_) = continuing.next() else { continue };
                 if continuing.next().is_some() {
                     continue;
                 }
-                if let Some(source) = source_for(&mut slice, &a, &b, &latches, continuing_point)
-                    .or_else(|| source_for(&mut slice, &b, &a, &latches, continuing_point))
+                if let Some((source, order_fields)) =
+                    source_for(&mut slice, &a, &b, &latches).or_else(|| source_for(&mut slice, &b, &a, &latches))
                 {
+                    let (region, ty) = match source {
+                        Source::Parameter(_) => (None, None),
+                        Source::Order { pc, slot, .. } => {
+                            // 控制派生前进入区域，原指令生成完整的 first/last/step。
+                            if members.contains(&pc)
+                                || !forward
+                                    .dominators(cfg.pcs[head])
+                                    .is_some_and(|mut chain| chain.any(|n| n == cfg.pcs[pc]))
+                            {
+                                continue;
+                            }
+                            if analysis.address_taken.contains(&slot) {
+                                continue;
+                            }
+                            (self.control_region(pc, join), self.slot_type(slot))
+                        }
+                        Source::Local { pc, slot } => (self.control_region(pc, join), self.slot_type(slot)),
+                    };
                     sites.push(Site {
                         head,
                         comparison,
@@ -474,12 +565,98 @@ impl<B: BV> FunctionRegions<B> {
                         info: *info,
                         join,
                         entry_pure,
+                        order_fields,
+                        region,
+                        ty,
+                        reported: Default::default(),
+                        order_supported: OnceLock::new(),
                     });
                     break;
                 }
             }
         }
         sites.into()
+    }
+}
+
+/// 纯辅助函数在一个固定或二选一的顺序下，返回同一实参的首项、末项和单位步长。
+pub(crate) fn proves_order<B: BV>(
+    body: &[Instr<Name, B>],
+    parameter: Name,
+    fields: [Name; 3],
+    registers: &HashMap<Name, Ty<Name>>,
+) -> bool {
+    let locals: HashSet<_> = body
+        .iter()
+        .filter_map(|instr| match instr {
+            Instr::Decl(name, ..) | Instr::Init(name, ..) => Some(*name),
+            _ => None,
+        })
+        .chain([parameter, RETURN])
+        .collect();
+    let mut choice = None;
+    for (pc, instr) in body.iter().enumerate() {
+        let (args, loc, _) = instruction_operands(instr);
+        if loc.is_some_and(|loc| projection(loc).is_none_or(|(name, _)| !locals.contains(&name))) {
+            return false;
+        }
+        let mut reads = HashSet::new();
+        for arg in args {
+            arg.collect_ids(&mut reads);
+        }
+        if reads.iter().any(|name| registers.contains_key(name)) {
+            return false;
+        }
+        match instr {
+            Instr::Decl(..) | Instr::Init(..) | Instr::Copy(..) | Instr::End => (),
+            Instr::Goto(target) if *target > pc => (),
+            Instr::Jump(Exp::Id(_), target, _) if *target > pc && choice.is_none() => choice = Some((pc, *target)),
+            Instr::PrimopUnary(_, f, ..) if primop::unary_effect(*f) == Some(primop::Effect::Pure) => (),
+            Instr::PrimopBinary(_, f, ..) if primop::binary_effect(*f) == Some(primop::Effect::Pure) => (),
+            _ => return false,
+        }
+    }
+    let primitives = Primitives::new();
+    let endpoint = Term::Sub(Box::new(Term::Input(parameter)), Box::new(Term::Int(1)));
+    let prove = |ir: &[Instr<Name, B>]| {
+        let mut cfg = RegionCfg::new(ir, RegionOptions::default());
+        let reachable = cfg.reachable_instructions();
+        cfg.graph.retain_edges(|graph, edge| {
+            let (source, _) = graph.edge_endpoints(edge).unwrap();
+            matches!(graph[source], RegionPoint::Instruction(pc) if reachable.contains(&pc))
+        });
+        let mut ends = reachable.into_iter().filter(|pc| matches!(ir[*pc], Instr::End)).peekable();
+        if ends.peek().is_none() {
+            return false;
+        }
+        // 保持每条返回边的三项关联，避免把两个方向的字段分别取并。
+        let mut slice = Slice {
+            ir,
+            cfg: &cfg,
+            primitives: &primitives,
+            head: 0,
+            members: &BTreeSet::new(),
+            writes: HashSet::new(),
+            address_taken: &HashSet::new(),
+            values: HashMap::new(),
+            visiting: HashSet::new(),
+        };
+        ends.all(|end| match fields.map(|field| slice.variable(end, RETURN, &[field])) {
+            [Some(Term::Int(0)), Some(last), Some(Term::Int(1))] => last == endpoint,
+            [Some(first), Some(Term::Int(0)), Some(Term::Int(-1))] => first == endpoint,
+            _ => false,
+        })
+    };
+    if let Some((pc, target)) = choice {
+        let mut branch = body.to_vec();
+        branch[pc] = Instr::Goto(target);
+        if !prove(&branch) {
+            return false;
+        }
+        branch[pc] = Instr::Goto(pc + 1);
+        prove(&branch)
+    } else {
+        prove(body)
     }
 }
 

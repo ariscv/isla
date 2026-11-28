@@ -773,6 +773,11 @@ impl<B: BV> FunctionRegions<B> {
             Err(RegionRejection::HasBackEdge) if self.bounded_loops => true,
             Err(reason) => return Err(reason),
         };
+        Ok(self.build_region(branch_pc, join, nodes, has_back_edge))
+    }
+
+    fn build_region(&self, branch_pc: usize, join: RegionPoint, nodes: BTreeSet<usize>, has_back_edge: bool) -> Region {
+        let analysis = self.analysis();
         let mut live_after = HashSet::new();
         let mut boundary = vec![match join {
             RegionPoint::Instruction(pc) => analysis.full_cfg.pcs[pc],
@@ -805,14 +810,14 @@ impl<B: BV> FunctionRegions<B> {
                 .then_some(*name)
             })
             .collect();
-        Ok(Region {
+        Region {
             branch_pc,
             has_back_edge,
             join,
             nodes,
             kind: if join == RegionPoint::FunctionExit { RegionKind::FunctionReturn } else { RegionKind::Reconvergent },
             local_variables,
-        })
+        }
     }
 }
 

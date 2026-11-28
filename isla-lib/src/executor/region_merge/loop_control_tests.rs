@@ -65,3 +65,34 @@ fn loop_control_domains_keep_signed_integer_and_bitvector_types() {
     }
 }
 
+#[test]
+fn loop_control_retry_keeps_the_last_value_after_symbol_rename() {
+    let a = Sym::from_u32(9);
+    let b = Sym::from_u32(10);
+    let candidates = vec![
+        Candidate { value: Val::<B64>::I64(1), guard: Var(a), choices: HashMap::new() },
+        Candidate { value: Val::I64(2), guard: Var(b), choices: HashMap::from([(b, true)]) },
+        Candidate { value: Val::I64(4), guard: Not(Box::new(Var(b))), choices: HashMap::from([(b, false)]) },
+    ];
+    let mut retry = Retry {
+        function: Name::from_u32(100),
+        pc: 4,
+        depth: 2,
+        target: Target::Local(Name::from_u32(101)),
+        info: SourceLoc::unknown(),
+        first: 0,
+        end: candidates.len(),
+        candidates: candidates.into(),
+    };
+    retry.restrict(false);
+    assert_eq!(retry.guard(), Var(b));
+    let renamed = Sym::from_u32(30);
+    retry.remap(&crate::smt::SymRemap::from_pairs([(b, renamed)]));
+    assert_eq!(retry.guard(), Var(renamed));
+    let mut selected = retry.clone();
+    selected.restrict(true);
+    retry.restrict(false);
+    assert_eq!(retry.end - retry.first, 1);
+    assert_eq!(retry.candidates[retry.first].value, Val::I64(4));
+    assert_eq!(selected.candidates[selected.first].value, Val::I64(2));
+}

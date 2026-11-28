@@ -2608,8 +2608,28 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             &shared_state.trace,
         );
 
-        if region_merge::loop_control::resume(frame, solver, shared_state)? {
+        let control_retry = region_merge::loop_control::resume(frame, solver, shared_state)?;
+        if control_retry == Some(true) {
             return Ok(Run::Suspended);
+        }
+        if control_retry.is_none() {
+            if let Some(alive) = region_merge::loop_control::local(
+                tid,
+                task_id,
+                task_fraction,
+                timeout,
+                stop_conditions,
+                fork_sink,
+                frame,
+                task_state,
+                shared_state,
+                solver,
+            )? {
+                if alive {
+                    continue 'main_loop;
+                }
+                return Ok(Run::Dead);
+            }
         }
         match &frame.instrs[frame.pc] {
             Instr::Decl(v, ty, _) => {
@@ -3664,6 +3684,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         let caller_pc = frame.pc;
                         let caller_instrs = frame.instrs;
                         let caller_stack_call = frame.stack_call.clone();
+                        let caller_control_sites = frame.loop_control_sites.take();
                         push_call_stack(frame);
                         cost::make_mut(&mut frame.backtrace).push((frame.function_name, caller_pc));
                         frame.function_name = *f;
@@ -3694,6 +3715,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                             frame.pc = caller_pc + 1;
                             frame.instrs = caller_instrs;
                             frame.stack_call = caller_stack_call.clone();
+                            frame.loop_control_sites = caller_control_sites.clone();
                             if let Some(execution) = &frame.region_execution {
                                 let access =
                                     cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap();
