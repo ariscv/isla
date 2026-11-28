@@ -102,6 +102,7 @@ pub(super) struct RegionExecution {
     pub additional_fragments: Option<Arc<AtomicUsize>>,
     pub mode: MergeMode,
     pub origin: (Name, usize, SourceLoc),
+    pub(super) handles_loop_branches: bool,
     pub pending_branch: Option<(Sym, usize, Arc<Region>, SourceLoc)>,
     pub verified_prefix: Option<prefix_commit::Cut>,
 }
@@ -783,10 +784,9 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
         state.execution_limits.as_ref().is_some_and(|limits| limits.defer_call_effect_checks);
     assert_ne!(mode, MergeMode::Off, "Off 不能进入区域合并");
     let nested = frame.region_execution.is_some();
-    // 同一调用层、同一出口的有环分叉属于当前展开，不另开递归事务。
-    // 不同出口的内层循环仍走正常嵌套；其后续轮次由内层自己的工作栈接续。
+    // 有环组织者接收同一调用层、同一出口的分叉。其他组织者直接运行嵌套区域。
     if frame.region_execution.as_ref().is_some_and(|execution| {
-        execution.region.has_back_edge && execution.entry_depth == frame.backtrace.len() && execution.mode == mode
+        execution.handles_loop_branches && execution.entry_depth == frame.backtrace.len() && execution.mode == mode
     }) {
         let summaries = state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global_state));
         if let Ok(candidate) = region(frame, shared, summaries, true) {
@@ -1326,6 +1326,7 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
     let execution = RegionExecution {
         remote_cancel: parent.as_ref().and_then(|execution| execution.remote_cancel.clone()),
         region: region.clone(),
+        handles_loop_branches: false,
         pending_branch: None,
         verified_prefix: None,
         entry_depth: frame.backtrace.len(),
@@ -2044,7 +2045,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     condition: Sym,
     target: usize,
     region: Arc<Region>,
-    base: LocalFrame<'ir, B>,
+    mut base: LocalFrame<'ir, B>,
     tid: usize,
     task_id: TaskId,
     fraction: &mut Fraction,
@@ -2058,6 +2059,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     info: SourceLoc,
 ) -> Result<RegionResult, ExecError> {
     use smtlib::Exp::{And, Not, Var};
+    base.region_execution.as_mut().unwrap().handles_loop_branches = true;
     let iterative = can_fold_iterations(state, base.region_execution.as_ref().unwrap().mode)
         && match region.join {
             RegionPoint::FunctionExit => true,

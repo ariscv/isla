@@ -388,6 +388,12 @@ pub(super) fn finish_arrivals<'ir, B: BV>(
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<RegionResult, ExecError> {
+    assert!(
+        arms.iter()
+            .flatten()
+            .all(|arm| arm.region_execution.as_ref().is_none_or(|execution| execution.pending_branch.is_none())),
+        "挂起分叉必须由有环组织者消费后再规划汇合"
+    );
     let count = arms.iter().map(Vec::len).sum::<usize>();
     if crate::config::RegionOptions::current().progress && diagnostics::enabled() {
         super::stats::merge_timing::live_sample(
@@ -792,12 +798,19 @@ fn prepare_state<'ir, B: BV>(
     use super::stats::merge_scan::Kind;
     shared.execution_stats.record_merge_scan(Kind::JoinStateTrials, 0);
     let incompatible = || reject(base, SpeculativeRejectReason::IncompatibleState);
-    let both_at_end =
-        matches!(left.instrs.get(left.pc), Some(Instr::End)) && matches!(right.instrs.get(right.pc), Some(Instr::End));
-    let same_virtual_return = region.join == RegionPoint::FunctionExit && both_at_end;
-    if (left.pc != right.pc && !same_virtual_return)
-        || left.function_name != right.function_name
-        || !std::ptr::eq(left.instrs, right.instrs)
+    let entry_depth = base.region_execution.as_ref().unwrap().entry_depth;
+    let at_end = |frame: &LocalFrame<B>| matches!(frame.instrs.get(frame.pc), Some(Instr::End));
+    let at_join = |frame: &LocalFrame<B>| {
+        frame.function_name == base.function_name
+            && std::ptr::eq(frame.instrs, base.instrs)
+            && frame.backtrace.len() == entry_depth
+            && match region.join {
+                RegionPoint::Instruction(pc) => frame.pc == pc,
+                RegionPoint::FunctionExit => at_end(frame),
+            }
+    };
+    if !at_join(left)
+        || !at_join(right)
         || !match (&left.stack_call, &right.stack_call) {
             (None, None) => true,
             (Some(left), Some(right)) => Arc::ptr_eq(left, right),
@@ -862,6 +875,7 @@ fn prepare_state<'ir, B: BV>(
     };
     // 被调函数的 End 只读取返回槽，返回时从调用栈恢复调用者的绑定。
     // 顶层 End 会把完整帧交给收集器，仍保留收集器可读的槽位。
+    let both_at_end = at_end(left) && at_end(right);
     let drop_callee_locals = both_at_end && left.stack_call.is_some();
     if drop_callee_locals {
         merged.vars_mut().retain(|name, _| *name == RETURN);
