@@ -804,6 +804,12 @@ fn prepare_state<'ir, B: BV>(
     {
         return Err(incompatible());
     }
+    // 捕获延续可以交付仍在传播的异常。它的构造子、载荷和来源保持在独立状态里。
+    if base.region_execution.as_ref().is_some_and(|execution| execution.catch_return.is_some())
+        && (left.get_exception().is_some() || right.get_exception().is_some())
+    {
+        return Err(incompatible());
+    }
     let mut merged = base.clone();
     let (left_ram, right_ram) = (left.memory.ram_version(), right.memory.ram_version());
     match (left_ram, right_ram) {

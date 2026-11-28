@@ -237,6 +237,7 @@ A3 在旧缺省下有两条完成路径，标为 XFAIL。缺省开启且字符�
 - [H3 符号写宽 RAM 写与设备寄存器写](scenarios/H3-symbolic-store-or-device.sail)
 - [H4 译址提前返回与带守卫写入](scenarios/H4-translate-store-exit.sail)
 - [H5 非对齐拆分循环及长跑配置栈溢出](scenarios/H5-split-store-loop.sail)
+- [H6 按正字节宽度读取并重新汇合到公共尾段](scenarios/H6-positive-width-common-tail.sail)
 
 ## I 组 内层拒绝与已完成前缀
 
