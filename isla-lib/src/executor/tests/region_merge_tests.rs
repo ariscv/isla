@@ -5875,6 +5875,7 @@ fn deferred_dead_arm_write_after_assertion_still_rejected() {
         let guard = solver.declare_const(smtlib::Ty::Bool, info());
         let asserted = solver.declare_const(smtlib::Ty::Bool, info());
         frame.vars_mut().insert(test_name(901), UVal::Init(Val::Symbolic(asserted)));
+        frame.vars_mut().insert(unit, UVal::Init(Val::Unit));
         let before = solver.trace().to_vec().len();
         let state = TaskState::new()
             .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(true));
