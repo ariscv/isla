@@ -492,6 +492,29 @@ impl<'a> AstEvaluator<'a> {
 }
 
 impl AstEvaluator<'_> {
+    /// 守卫只负责选择，每个取值臂及其运算输入都必须能由字面量确定。
+    /// 只读定义，不使用路径断言或自由位向量的位宽推断取值。
+    fn has_concrete_value_arms(&self, root: Z3_ast) -> bool {
+        let mut seen = ahash::AHashSet::new();
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if stopping() {
+                return false;
+            }
+            if !seen.insert(node) {
+                continue;
+            }
+            match unsafe { self.term(node) } {
+                Some(Term::Constant(_)) => (),
+                Some(Term::Alias(value) | Term::Unary(_, value)) => pending.push(value),
+                Some(Term::Binary(_, a, b) | Term::Ternary(Op::Ite, _, a, b)) => pending.extend([a, b]),
+                Some(Term::Many(_, values)) => pending.extend(values),
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// 只把由字面量、已选条件臂和吸收元直接算出的值当作稳定的投影。
     pub(super) fn projected_literal(&self, root: Z3_ast) -> Option<Exp<Sym>> {
         let value = self.project_value(root, None, &mut 64)?;
@@ -572,5 +595,12 @@ impl AstEvaluator<'_> {
             }
             Term::Ternary(..) => None,
         }
+    }
+}
+
+impl<B: BV> Solver<'_, B> {
+    pub(crate) fn has_concrete_value_arms(&self, sym: Sym) -> bool {
+        let ast = self.decls[&sym].current_ast();
+        AstEvaluator::new(self.ctx).has_concrete_value_arms(ast.z3_ast)
     }
 }

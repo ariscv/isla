@@ -77,7 +77,7 @@ pub(super) struct Path {
     variables: Bindings<'static, B64>,
     registers: RegisterBindings<'static, B64>,
     lets: Bindings<'static, B64>,
-    checkpoint: Checkpoint<B64>,
+    pub(super) checkpoint: Checkpoint<B64>,
 }
 
 fn paths(instrs: Vec<Instr<Name, B64>>, shared: &SharedState<'static, B64>, inputs: usize, merge: bool) -> Vec<Path> {

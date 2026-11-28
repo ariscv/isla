@@ -46,6 +46,9 @@ fn loop_control_domains_keep_signed_integer_and_bitvector_types() {
     let free = solver.declare_const(smtlib::Ty::BitVec(64), info);
     assert!(domain(&Val::Symbolic(free), &Ty::I64, &mut solver, info, false).unwrap().is_none());
     let both = Val::Guarded(flag, Box::new((Val::I128(-1), Val::I128(1))));
+    assert!(concrete_recursive_control(&both, &solver));
+    let mixed = Val::Guarded(flag, Box::new((Val::I64(1), Val::Symbolic(free))));
+    assert!(!concrete_recursive_control(&mixed, &solver));
     let found = domain(&both, &Ty::I128, &mut solver, info, false).unwrap().unwrap();
     assert!(found.iter().any(|part| part.value == Val::I128(-1)));
     for width in [2, 32, 64] {
