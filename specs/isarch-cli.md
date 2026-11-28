@@ -444,9 +444,37 @@ isarch [原 J1 探索参数] \
 
 `--fuzz-avoid-known-ppn-overflow` 默认关闭。开启后，分页 A/B 优先令活动叶 PTE[53:46]=0；若目标类要求超宽，则撤下本次偏好，保留取值并在 `ppn-preference-summary.json` 计数。它不约束编码空间对照，不改变模型和窄规则；详见 [第 8 步](../agents/path_merge_call_support/fuzz-step8.md)。
 
-生成遵循 `-T`，每个目标类的排重历史按编号处理；批内先预约目标，输出与线程完成顺序无关。普通 `--executor model` 不连接硬件。`--executor difftest` 对要送硬件的输入先做完整认证，再提交有界 worker 池；默认 `--difftest-workers 8`，允许 1 到 12，单例 `--difftest-timeout 120` 秒，允许 1 到 600。Python worker 外层额外保留 30 秒用于构建与清理。支持 SIGINT/SIGTERM 取消、整进程组及独立子会话清理。
+生成遵循 `-T`，每个目标类的排重历史按编号处理；批内先预约目标，输出与线程完成顺序无关。普通 `--executor model` 不连接硬件。`--executor difftest` 对要送硬件的输入先做完整认证，再提交有界执行池。默认 `--difftest-backend rust`：Rust 直接生成并编译 ELF、启动 emu、分类完整日志、观察独立 NEMU 和判定三方结果。原生链路不启动 Python，也不写读 `certified.jsonl`。
 
-`--difftest-worker/profile/lock/files/observer` 分别指定 Python 入口、平台描述、平台锁、工具路径 JSON 和独立 NEMU 观察器。默认入口是当前仓库的 `tools/fuzz/paging_worker.py`；外部只读目录由 `DIFFTEST_XIANGSHAN_DIR` 选择，默认来源与 [第 4 步记录](../agents/path_merge_call_support/fuzz-step4.md) 一致。`PT_DECODE_DIR` 选择既有解码器。平台锁只记录 isarch 身份，样本有效性由当前模型认证决定。
+默认 `--difftest-workers 4`；本机最多 4 个 emu。`--difftest-host local` 为默认本机执行；远端使用 `--difftest-host scheduler`，由仓库已有 scheduler 处理 SSH、节点 owner、核数预约、external_cores、资源保护、取消和产物保留，Rust 不维护远端槽位或 SSH 脚本。原 `--difftest-hosts` 列表配置已删除。
+
+远端参数：
+
+| 参数 | 含义 |
+| --- | --- |
+| `--difftest-scheduler` | 已有 scheduler/scripts/run_remote.py；默认从仓库祖先目录定位 |
+| `--difftest-scheduler-config` | 已有 nodes.conf；默认入口同级仓库的节点配置 |
+| `--difftest-node` | scheduler 节点名，默认 public-4090server，也可选 preston |
+| `--difftest-remote-bundle` | 节点已部署的 emu 运行包，默认 ~/isla-runner/emu-bundle-3f20ac89e |
+| `--difftest-scheduler-cores` | 每次 emu 声明的资源核数，默认 4；QoS 按配置扣除外部负载 |
+
+建议独立单例调度调用使用 `--difftest-workers 1`；每次调用建立独立 scheduler run，节点独占由 scheduler 管理，不能绕过其他 controller 的 owner 锁。要由同一个主控并发派发多条通用任务，可用 scheduler 的 `--batch` 与 queue-depth；不把 Rust 工作线程数当成远端可用核数。节点资源策略以 scheduler 当前 nodes.conf、QoS 和动态负载统计为准，Rust 不解释或覆盖这些字段。本轮实机运行时 4090 使用 48 核与 external_cores=12；并行会话随后迁为 reserved_cores 加动态负载统计，本任务未改写或回滚 T1 的配置。
+
+ELF 始终在本机构建；Rust 向 scheduler 的显式 command-task 提交 ELF、观察器、命令、核数和环境，节点调用已有 run-emu.sh，不需要交叉编译器。执行后使用既有 manage_data fetch 取回完整日志和 native-nemu-trace.jsonl；保留 scheduler run、退出证据、归档及节点任务，不自动 delete/prune。默认单例 `--difftest-timeout 120` 秒，允许 1..600，由 scheduler 原监督器施加；`--difftest-max-cycles 100000` 设置 emu 周期上限。取消使用 scheduler 的 stop 文件协议，并等待入口结束，不使用自写 remote.sh。
+
+`--testcase-compiler` 指定本机 RISC-V GCC，默认 riscv64-unknown-elf-gcc；`--testcase-entry-mode mprv|s` 选择入口，默认 mprv，s 要求 Supervisor 样本。
+
+显式提供 `--difftest-profile/lock/files/observer`，分别指定平台描述、平台锁、工具路径 JSON 和独立 NEMU 观察器。本机工具路径 JSON 需要字符串字段 `emu`、`nemu`；scheduler 以节点运行包中的工具为准。平台锁只核对平台描述的关联，不以 isarch 或 emu 实物身份代替当前模型认证。观察器负责在被测指令前 fork 独立 NEMU；Rust 为每次运行单独设置 `XIANGSHAN_DIFF_SO`、`PAYLOAD_PC`、`EXIT_LOW`、`EXIT_HIGH`，并保留 `native-nemu-trace.jsonl`。
+
+scheduler 远端运行需要可搬移的观察器，其 NEMU 依赖应使用 basename `riscv64-nemu-interpreter-so` 和 `$ORIGIN` 搜索路径。scheduler 的显式 links 在 attempt 内提供指向节点 NEMU 的链接。观察器源码在 `src/isarch/fuzz/difftest/nemu_observer.c`，复用原有观察器并补上 NEMU 批量执行内部的起点检查，避免同步跨过被测指令而漏采样；构建示例：
+
+```sh
+gcc -shared -fPIC -O2 -o observer.so src/isarch/fuzz/difftest/nemu_observer.c \
+  -Wl,--no-as-needed -L <NEMU所在目录> -l:riscv64-nemu-interpreter-so \
+  '-Wl,-rpath,$ORIGIN' -ldl
+```
+
+`--difftest-backend python` 显式选择保留的备份链路，只支持本机、mprv 入口和最多 4 个并发。`--difftest-worker` 默认指向当前仓库的 `tools/fuzz/paging_worker.py`；仅该后端使用 `DIFFTEST_XIANGSHAN_DIR` 和 `PT_DECODE_DIR` 查找旧模块与解码器，外层保留原有的 30 秒构建和清理余量。Rust 后端不会因执行失败自动切换到 Python。
 
 闭环额外输出 `difftest-results.jsonl`、`findings.jsonl`、`findings-summary.json`，每个输入的 ELF、原始日志和结构化 `result.json` 位于 `difftest/input-编号/`。保留原始不一致数量，再统计窄规则 `R-XS-001` 命中数；未过滤分歧只记录，不自动认定为缺陷。分组依据为目标类、不同字段和阶段。`feedback-observations.jsonl`、`feedback-summary.json`、`schedule-scores.jsonl` 记录反馈和批次评分，`corpus-added.jsonl` 保存完整类身份、输入标识、血缘和认证样本。`hardware-timing.jsonl` 单列每例 emu 耗时；根目录硬件结果保留确定性的语义字段，完整原始结果仍在逐例目录。
 

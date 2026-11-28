@@ -4,6 +4,8 @@
 
 `--path-cache-read` 跳过探索。省略 `--fuzz-corpus` 时，从缓存按 `class_cap=1` 为每个成功遍历的守卫类生成一份初始 corpus entry，并完整认证后进入 fuzz loop；提供它时直接复用并认证已有 corpus。用法与缓存版本见 [命令说明](specs/isarch-cli.md#fuzz)。
 
+差分执行默认使用 Rust 原生后端：本机构建 ELF，emu 可在本机或由已有 scheduler 运行于远端节点，日志分类、独立 NEMU 三方判定及 R-XS-001 均在 Rust 内完成；`--difftest-backend python` 显式选择保留的备份。scheduler QoS、可搬移观察器和参数见 [差分命令说明](specs/isarch-cli.md#fuzz)。
+
 历史版本的可选 `--fuzz-avoid-known-ppn-overflow`（默认关闭）使分页 A/B 优先清零活动叶 PTE[53:46]；目标类要求超宽时保留并计数，编码空间对照不受影响。该选项现已废弃，当前 CLI 明确拒绝使用。旧版本的设计和对比保留在 [第 8 步](agents/path_merge_call_support/fuzz-step8.md)。
 
 历史 E2 符号前态闭环使用 `tools/fuzz/run_campaign.py --e2-experiment <第6a步导出根目录>`：按场景选择完整 corpus、同组配置和 U/S、SUM、MXR profile，使用 `sv39-load-e2` 等新场景配置 id 重新认证；编码空间对照也从 E2 corpus 重新生成。该 Python 入口仅作历史备份，当前 fuzz 全流程使用 Rust `isarch`。旧四场景执行、指标和复现见 [第 7 步](agents/path_merge_call_support/fuzz-step7.md)。

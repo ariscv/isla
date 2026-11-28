@@ -57,3 +57,9 @@ edee95d + 只读环境变量诊断，count/-T 64：Sv39 LOAD 16592 类（49s）�
 ## 分段去重线开关迁移（2026-11-18）
 
 16项TOML／CLI迁移及默认对照、有限回归完成；PMP=2本机310秒仍在探索，语义复验未完成；Git操作按简报交Claude，无在途。见[状态](../agents/segdedup_flags_20261117/status.md)。
+
+- 2026-11-12 [Rust testcase 步骤 0 与 L1](../agents/rust_testcase_20261112/status.md)：限定验收完成。内存采用固定数据表循环；真实金标准和 ELF 20/20、新增单元 12/12、fuzz 回归 34/34、实机新旧对照 8/8 组分类一致。MRET 构建成功，但缺少 `rv64d.ir` 未进入求解；全量 make solve 未测。L2/L3、主命令行及现有执行器接入未做。没有 Git 写操作。
+
+- 2026-11-12 [Rust testcase L2/L3](../agents/rust_testcase_20261112/report-codex-l2l3.md)：Rust 默认执行、可配置本机/SSH 宿主、三方判定与 R-XS-001 已接入。历史 264/264 一致，指定实机 30/30、SSH 10/10 一致，另四场景补充 8/8；完整库 257 通过、0 失败，两个显式实机测试另行通过。补齐测试 IR 后 MRET 因译码 Poison 失败，完整 make solve 未测；没有 Git 写操作，保留 L1。
+
+- 2026-11-12 [L2/L3 远端改接 scheduler](../agents/rust_testcase_20261112/report-codex-l2l3.md)：现行实现已删除自写 SSH/remote.sh/远端槽位及旧配置和测试，复用 scheduler 显式通用任务、节点配置、QoS、取消和产物保留。Rust 库256项、历史264份、本机/4090各10份通过；scheduler扩展后153项、并行共享变更后185项通过。未改T1配置/运行目录，未再验证preston，未执行Git写操作；此前直接SSH结论仅作历史记录。
