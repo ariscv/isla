@@ -5370,14 +5370,20 @@ fn merge_diagnostics_execution_is_observational() {
     let query_start = crate::smt::test_query_count();
     let off = run();
     let off_queries = crate::smt::test_query_count() - query_start;
-    let before_stats = shared.execution_stats.merge_json();
+    let mut before_stats = shared.execution_stats.merge_json();
+    let before_scans = before_stats.as_object_mut().unwrap().remove("full_scans").unwrap();
     shared.execution_stats.reset();
     diag::configure("detail").unwrap();
     let query_start = crate::smt::test_query_count();
     let on = run();
     let on_queries = crate::smt::test_query_count() - query_start;
     assert_eq!(off_queries, on_queries, "诊断不得额外调用求解器");
-    let on_stats = shared.execution_stats.merge_json();
+    let mut on_stats = shared.execution_stats.merge_json();
+    let on_scans = on_stats.as_object_mut().unwrap().remove("full_scans").unwrap();
+    // 第二次执行命中同一静态区域缓存。只比较节点实际访问数。
+    assert_eq!(before_scans["cold_candidate_nodes"]["calls"], 1);
+    assert_eq!(on_scans["warm_candidate_nodes"]["calls"], 1);
+    assert_eq!(before_scans["cold_candidate_nodes"]["items"], on_scans["warm_candidate_nodes"]["items"]);
     let measured = diag::summary_for_test();
     let timing = stats::merge_timing::summary_for_test();
     assert_eq!(timing["started"], timing["finished"]);
