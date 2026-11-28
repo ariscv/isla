@@ -317,15 +317,19 @@ pub(super) fn instruction_effect<B: BV>(
     // Unknown 没有可执行实现；保留摘要等级，只有实际到达时才拒绝推演。
     (!matches!(direct_effect(instr, shared), Effect::Pure | Effect::Unknown | Effect::ReadsMemory)).then(|| {
         let detail = match instr {
-            Instr::PrimopUnary(_, f, ..) => {
-                RejectionDetail::StaticPrimitive(effects::unary_effect_name(*f).expect("一元原语必须有注册名").into())
+            Instr::PrimopUnary(..) | Instr::PrimopBinary(..) | Instr::PrimopVariadic(..) => {
+                let name = shared.primop_names.get(&std::ptr::from_ref(instr).addr()).cloned().unwrap_or_else(|| {
+                    // 直接构造的原语指令只有实现指针，仍按现有保守规则选注册名。
+                    let name = match instr {
+                        Instr::PrimopUnary(_, f, ..) => effects::unary_effect_name(*f),
+                        Instr::PrimopBinary(_, f, ..) => effects::binary_effect_name(*f),
+                        Instr::PrimopVariadic(_, f, ..) => effects::variadic_effect_name(*f),
+                        _ => unreachable!(),
+                    };
+                    Arc::from(name.expect("原语必须有注册名"))
+                });
+                RejectionDetail::StaticPrimitive(name)
             }
-            Instr::PrimopBinary(_, f, ..) => {
-                RejectionDetail::StaticPrimitive(effects::binary_effect_name(*f).expect("二元原语必须有注册名").into())
-            }
-            Instr::PrimopVariadic(_, f, ..) => RejectionDetail::StaticPrimitive(
-                effects::variadic_effect_name(*f).expect("多元原语必须有注册名").into(),
-            ),
             Instr::PrimopReset(_, _, _, extern_name, _) => RejectionDetail::StaticReset(extern_name.map(|name| {
                 let (_, _, primitive) = shared.externs.get(&name).expect("配置原语必须保留 extern 声明");
                 Arc::from(*primitive)

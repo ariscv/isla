@@ -238,7 +238,7 @@ pub fn initialize_architecture<'ir, B: BV>(
         }
     }
     insert_monomorphize(arch);
-    insert_primops(arch, &symtab, mode, isa_config);
+    let primop_names = insert_primops(arch, &symtab, mode, isa_config);
 
     let mut shared_state = SharedState::new(
         symtab,
@@ -252,6 +252,7 @@ pub fn initialize_architecture<'ir, B: BV>(
         isa_config.function_assumptions.clone(),
     );
 
+    shared_state.primop_names = primop_names;
     shared_state.initial_constraints = isa_config.initial_constraints.clone();
     shared_state.untraced_registers = isa_config.untraced_registers.clone();
 

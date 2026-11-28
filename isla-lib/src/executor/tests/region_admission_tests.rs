@@ -265,8 +265,29 @@ fn diagnostics_state_effect_rejections_name_the_instruction() {
         return;
     }
     diagnostics::configure("summary").unwrap();
-    let mut shared = empty_shared_state();
-    let function = shared.symtab.intern("zstate_effect_fixture");
+    let (symtab, mut definitions) = parse_ir_string(
+        r#"
+val zprint_alias = "print" : (%string) -> %unit
+val zprerr_alias = "prerr_endline" : (%string) -> %unit
+val zstate_effect_fixture : (%unit) -> %unit
+fn zstate_effect_fixture(zu) {
+    return = zprint_alias("diag");
+    return = zprerr_alias("diag");
+    end;
+}
+"#,
+    );
+    let function = symtab.lookup("zstate_effect_fixture");
+    let type_info = crate::ir::IRTypeInfo::new(&definitions);
+    let shared = crate::init::initialize_architecture(
+        &mut definitions,
+        symtab,
+        type_info,
+        &empty_isa_config(),
+        crate::ir::AssertionMode::Optimistic,
+        false,
+    )
+    .shared_state;
     let mut limits = ExecutionLimits::default().with_path_merging(true);
     limits.ordered_events = true;
     let state = TaskState::new().with_execution_limits(limits);
@@ -372,27 +393,20 @@ fn diagnostics_state_effect_rejections_name_the_instruction() {
     }
     solver.rollback_transaction(tx);
 
+    let body = shared.functions[&function].2;
+    let reset = Instr::PrimopReset(
+        Loc::Id(RETURN),
+        Arc::new(|_, _, _| Ok(Val::Unit)),
+        primop::Effect::WritesState,
+        None,
+        info(),
+    );
     for (pc, instruction, subreason, primitive) in [
-        (
-            6,
-            Instr::PrimopUnary(Loc::Id(RETURN), primop::unary_primops()["print"], Exp::String("诊断".into()), info()),
-            "static_primitive",
-            Some("print"),
-        ),
-        (
-            7,
-            Instr::PrimopReset(
-                Loc::Id(RETURN),
-                Arc::new(|_, _, _| Ok(Val::Unit)),
-                primop::Effect::WritesState,
-                None,
-                info(),
-            ),
-            "static_reset",
-            None,
-        ),
+        (0, &body[0], "static_primitive", Some("print")),
+        (1, &body[1], "static_primitive", Some("prerr_endline")),
+        (7, &reset, "static_reset", None),
     ] {
-        let rejection = region_summary::instruction_effect(function, pc, &instruction, &shared, &HashMap::new(), false)
+        let rejection = region_summary::instruction_effect(function, pc, instruction, &shared, &HashMap::new(), false)
             .expect("直接效应必须在区域准入时拒绝")
             .error(&base, RejectionStage::StaticAdmission);
         let record =

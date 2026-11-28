@@ -1305,6 +1305,8 @@ pub struct SharedState<'ir, B> {
     pub functions: HashMap<Name, FnDecl<'ir, B>>,
     /// A map of external definitions
     pub externs: HashMap<Name, ExternDecl<'ir>>,
+    /// 原语改写前的注册名，按冻结 IR 中的指令位置保存。
+    pub(crate) primop_names: HashMap<usize, Arc<str>>,
     /// The symbol table for the IR
     pub symtab: Symtab<'ir>,
     /// A struct containing all the type information for user-defined types in the IR
@@ -1411,6 +1413,7 @@ impl<'ir, B: BV> SharedState<'ir, B> {
             execution_stats: std::sync::Arc::new(crate::executor::stats::ExecutionStats::default()),
             functions: HashMap::default(),
             externs: HashMap::default(),
+            primop_names: HashMap::new(),
             symtab,
             type_info: IRTypeInfo {
                 structs: HashMap::default(),
@@ -1481,6 +1484,7 @@ impl<'ir, B: BV> SharedState<'ir, B> {
             execution_stats: std::sync::Arc::new(crate::executor::stats::ExecutionStats::default()),
             functions,
             externs,
+            primop_names: HashMap::new(),
             symtab,
             type_info,
             registers,
@@ -1518,13 +1522,14 @@ impl<'ir, B: BV> SharedState<'ir, B> {
 
 fn insert_instr_primops<B: BV>(
     instr: Instr<Name, B>,
-    externs: &HashMap<Name, (String, bool)>,
+    externs: &HashMap<Name, (Arc<str>, bool)>,
     primops: &Primops<B>,
     comparison_fns: &HashMap<Name, Binary<B>>,
 ) -> Instr<Name, B> {
     match &instr {
         Instr::Call(loc, _, f, args, info) => match externs.get(f) {
             Some((name, is_abstract)) => {
+                let name = name.as_ref();
                 if *is_abstract {
                     let mut args = args.clone();
                     args.push(Exp::Ref(*f));
@@ -1605,25 +1610,25 @@ pub(crate) fn insert_primops<B: BV>(
     symtab: &Symtab,
     mode: AssertionMode,
     isa_config: &ISAConfig<B>,
-) {
+) -> HashMap<usize, Arc<str>> {
     let mut primops = Primops::default();
-    let mut externs: HashMap<Name, (String, bool)> = HashMap::new();
+    let mut externs: HashMap<Name, (Arc<str>, bool)> = HashMap::new();
     for def in defs.iter() {
         if let Def::Extern(f, is_abstract, ext, _, _) = def {
-            externs.insert(*f, (ext.to_string(), *is_abstract));
+            externs.insert(*f, (Arc::from(ext.as_str()), *is_abstract));
         }
     }
 
     match mode {
         AssertionMode::Optimistic => {
-            externs.insert(SAIL_ASSERT, ("optimistic_assert".to_string(), false));
+            externs.insert(SAIL_ASSERT, ("optimistic_assert".into(), false));
         }
         AssertionMode::Pessimistic => {
-            externs.insert(SAIL_ASSERT, ("pessimistic_assert".to_string(), false));
+            externs.insert(SAIL_ASSERT, ("pessimistic_assert".into(), false));
         }
     };
-    externs.insert(SAIL_ASSUME, ("assume".to_string(), false));
-    externs.insert(BITVECTOR_UPDATE, ("bitvector_update".to_string(), false));
+    externs.insert(SAIL_ASSUME, ("assume".into(), false));
+    externs.insert(BITVECTOR_UPDATE, ("bitvector_update".into(), false));
 
     // Sail 把 `<_u` 等算子编译为带函数体的 IR 函数（如 `(operator <_u)` 即
     // `zz8operatorz0zI_uz9`），函数体经 sail_unsigned/sail_signed 转 %i 再做整数
@@ -1641,42 +1646,27 @@ pub(crate) fn insert_primops<B: BV>(
         primops.consts.insert(primop.to_string(), reset.clone());
     }
 
-    for def in defs.iter_mut() {
-        match def {
-            Def::Fn(f, args, body) => {
-                *def = Def::Fn(
-                    *f,
-                    args.to_vec(),
-                    body.iter()
-                        .cloned()
-                        .map(|instr| insert_instr_primops(instr, &externs, &primops, &comparison_fns))
-                        .collect(),
-                )
+    let mut primop_names = HashMap::new();
+    for def in defs {
+        let body = match def {
+            Def::Fn(_, _, body) | Def::Let(_, body) | Def::Register(_, _, body) => body,
+            _ => continue,
+        };
+        for instr in body {
+            let extern_name = match instr {
+                Instr::Call(_, _, function, ..) => externs.get(function),
+                _ => None,
+            };
+            *instr = insert_instr_primops(instr.clone(), &externs, &primops, &comparison_fns);
+            if let (Some((name, _)), Instr::PrimopUnary(..) | Instr::PrimopBinary(..) | Instr::PrimopVariadic(..)) =
+                (extern_name, &*instr)
+            {
+                // SharedState 借用改写后的 IR，指令在该借用期间保持原位。
+                primop_names.insert(std::ptr::from_ref(&*instr).addr(), Arc::clone(name));
             }
-            Def::Let(bindings, setup) => {
-                *def = Def::Let(
-                    bindings.clone(),
-                    setup
-                        .iter()
-                        .cloned()
-                        .map(|instr| insert_instr_primops(instr, &externs, &primops, &comparison_fns))
-                        .collect(),
-                )
-            }
-            Def::Register(name, ty, setup) => {
-                *def = Def::Register(
-                    *name,
-                    ty.clone(),
-                    setup
-                        .iter()
-                        .cloned()
-                        .map(|instr| insert_instr_primops(instr, &externs, &primops, &comparison_fns))
-                        .collect(),
-                )
-            }
-            _ => (),
         }
     }
+    primop_names
 }
 
 pub fn assertions_to_jumps<B: BV>(defs: &mut [Def<Name, B>]) {
