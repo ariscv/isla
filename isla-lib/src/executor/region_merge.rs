@@ -201,7 +201,11 @@ impl<B: BV> AccessLog<B> {
         let mut observed = value.clone();
         if traced {
             crate::primop_util::materialize_overlays(&mut observed, solver, self.location)?;
-            solver.add_region_register_read(Event::ReadReg(reg, accessor.clone(), observed.clone()), occurrence);
+            solver.add_region_register_read(
+                Event::ReadReg(reg, accessor.clone(), observed.clone()),
+                occurrence,
+                self.ordered_events,
+            );
         }
         self.reads.push((reg, accessor, observed));
         Ok(())
@@ -588,20 +592,30 @@ pub(super) fn region<'ir, B: BV>(
     summaries: &HashMap<Name, FunctionEffect>,
     loop_analysis: bool,
 ) -> Result<Arc<Region>, ExecError> {
-    with_function_regions(frame, shared, summaries, loop_analysis, |analysis| analysis.region(frame.pc)).map_err(
-        |reason| {
-            reject(
-                frame,
-                match reason {
-                    RegionRejection::NoJoin => SpeculativeRejectReason::NoJoin,
-                    RegionRejection::HasBackEdge => SpeculativeRejectReason::HasBackEdge,
-                    RegionRejection::ExceptionCheck => SpeculativeRejectReason::ExceptionCheck,
-                    RegionRejection::ExitsRegion { .. } => SpeculativeRejectReason::RegionEscaped,
-                    RegionRejection::NotJump => panic!("区域入口必须是 Jump"),
-                },
-            )
-        },
-    )
+    region_candidate(frame, shared, summaries, loop_analysis).map(|(region, _)| region)
+}
+
+fn region_candidate<'ir, B: BV>(
+    frame: &LocalFrame<'ir, B>,
+    shared: &SharedState<'ir, B>,
+    summaries: &HashMap<Name, FunctionEffect>,
+    loop_analysis: bool,
+) -> Result<(Arc<Region>, bool), ExecError> {
+    let (region, cache_hit) = with_function_regions(frame, shared, summaries, loop_analysis, |analysis| {
+        analysis.region_with_cache_hit(frame.pc)
+    });
+    region.map(|region| (region, cache_hit)).map_err(|reason| {
+        reject(
+            frame,
+            match reason {
+                RegionRejection::NoJoin => SpeculativeRejectReason::NoJoin,
+                RegionRejection::HasBackEdge => SpeculativeRejectReason::HasBackEdge,
+                RegionRejection::ExceptionCheck => SpeculativeRejectReason::ExceptionCheck,
+                RegionRejection::ExitsRegion { .. } => SpeculativeRejectReason::RegionEscaped,
+                RegionRejection::NotJump => panic!("区域入口必须是 Jump"),
+            },
+        )
+    })
 }
 
 /// 折叠和分段交付同一有界展开。显式采样和控制流限制仍按原执行入口生效。
@@ -836,14 +850,18 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
             None => {
                 let summaries =
                     state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global_state));
-                region(
+                region_candidate(
                     frame,
                     shared,
                     summaries,
                     state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis),
                 )
-                .and_then(|region| {
+                .and_then(|(region, cache_hit)| {
+                    use super::stats::merge_scan::Kind;
+                    let kind = if cache_hit { Kind::WarmCandidateNodes } else { Kind::ColdCandidateNodes };
+                    let mut scan = shared.execution_stats.measure_merge_scan(kind);
                     for pc in &region.nodes {
+                        scan.items += 1;
                         let instr = &frame.instrs[*pc];
                         // 入口只检查普通调用的传递摘要。直接原语在指令可达时由 preflight 拦截。
                         if !matches!(instr, Instr::Call(_, _, callee, _, _) if shared.functions.contains_key(callee)) {

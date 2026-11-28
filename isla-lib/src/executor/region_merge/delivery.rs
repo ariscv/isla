@@ -68,7 +68,7 @@ fn publish_join_groups<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     assert!(count > 0);
     let owners: Vec<_> = groups.iter().map(|group| group.region_arm.expect("每个汇合组必须拥有逻辑臂")).collect();
     if frame.region_execution.is_some() {
-        assert!(solver.commit_region_groups(&owners).is_none(), "父区域必须持有事务");
+        assert!(solver.commit_region_groups(&owners, &shared.execution_stats).is_none(), "父区域必须持有事务");
         return;
     }
     let groups = std::mem::take(&mut frame.region_arrivals);
@@ -82,7 +82,8 @@ fn publish_join_groups<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
         })
         .collect();
-    let effects = solver.commit_region_groups(&owners).expect("普通任务的检查点需要已发布的组");
+    let effects =
+        solver.commit_region_groups(&owners, &shared.execution_stats).expect("普通任务的检查点需要已发布的组");
     let fork_bits = usize::BITS - (count - 1).leading_zeros();
     for (index, ((mut group, effects), selector)) in groups.into_iter().zip(effects).zip(selectors).enumerate() {
         let guard = Var(selector);

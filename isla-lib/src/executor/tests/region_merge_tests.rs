@@ -629,6 +629,104 @@ fn check_group_register_reads(repeated: bool, omit_one: bool) {
 }
 
 #[test]
+fn ordered_register_reads_keep_their_positions_relative_to_ram() {
+    use smtlib::Exp::{Bool, Eq, Var};
+
+    let mut shared = empty_shared_state();
+    let register = shared.symtab.intern("zordered_ram_reg");
+    shared.registers.insert(register, Ty::Bool);
+    let byte = test_name(950);
+    let read_reg = || Instr::Copy(Loc::Id(RETURN), Exp::Id(register), info());
+    let read_ram = || {
+        Instr::PrimopVariadic(
+            Loc::Id(byte),
+            primop::variadic_primops()["platform_read_mem"],
+            vec![Exp::Unit, Exp::I128(64), Exp::Bits(B64::new(0x1000, 64)), Exp::I128(1)],
+            info(),
+        )
+    };
+    for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
+        for same_position in [true, false] {
+            let mut limits = ExecutionLimits::default().with_path_merging(true).with_region_global_state(true);
+            limits.merge_strategy = strategy;
+            limits.ordered_events = true;
+            let right = if same_position { [read_reg(), read_ram()] } else { [read_ram(), read_reg()] };
+            let mut program = vec![
+                Instr::Decl(byte, Ty::Bits(8), info()),
+                Instr::Jump(input(0), 5, info()),
+                read_reg(),
+                read_ram(),
+                Instr::Goto(7),
+            ];
+            program.extend(right);
+            program.push(Instr::End);
+            let (paths, _, _) = paths_with_solver_state(
+                program,
+                &shared,
+                1,
+                limits,
+                crate::memory::Memory::new(),
+                |frame, solver| {
+                    frame.regs_mut().assign(register, Val::Bool(true), &shared);
+                    frame.memory_mut().add_concrete_region(0x1000..0x1001, HashMap::new());
+                    crate::memory::install_seq_memory(frame.memory_mut(), 64, solver, false);
+                },
+                false,
+            );
+            assert!(paths.iter().any(|path| !path.records.is_empty()), "{strategy:?}");
+            let mut register_events = 0;
+            let mut covered_inputs = HashSet::new();
+            for path in &paths {
+                let trace = path.checkpoint.trace().as_ref().unwrap();
+                let accesses: Vec<_> = trace
+                    .events_with_guards_rev()
+                    .filter_map(|(event, guard)| match event {
+                        Event::ReadReg(name, ..) if *name == register => Some((true, guard)),
+                        Event::ReadMem { .. } => Some((false, guard)),
+                        _ => None,
+                    })
+                    .collect();
+                register_events += accesses.iter().filter(|(register, _)| *register).count();
+                let context = Context::new(Config::new());
+                let UVal::Init(Val::Symbolic(branch)) = path.variables[&test_name(900)] else {
+                    panic!("预期符号分叉条件");
+                };
+                for input in [false, true] {
+                    let mut solver = Solver::from_checkpoint(&context, path.checkpoint.clone());
+                    solver.assert(Eq(Box::new(Var(branch)), Box::new(Bool(input))));
+                    if solver.check_sat(info()).is_unsat().unwrap() {
+                        continue;
+                    }
+                    covered_inputs.insert(input);
+                    let active: Vec<_> = accesses
+                        .iter()
+                        .rev()
+                        .filter(|(_, guard)| {
+                            guard.is_none_or(|guard| {
+                                let negated = smtlib::Exp::Not(Box::new(guard.clone()));
+                                if solver.check_sat_with(&negated, info()).is_unsat().unwrap() {
+                                    true
+                                } else {
+                                    assert!(solver.check_sat_with(guard, info()).is_unsat().unwrap());
+                                    false
+                                }
+                            })
+                        })
+                        .map(|(register, _)| *register)
+                        .collect();
+                    let expected = if same_position || !input { [true, false] } else { [false, true] };
+                    assert_eq!(active, expected, "{strategy:?}, {input}");
+                }
+            }
+            assert_eq!(covered_inputs, HashSet::from([false, true]), "{strategy:?}");
+            if same_position {
+                assert_eq!(register_events, 1, "{strategy:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn incompatible_register_orders_keep_each_paths_original_events() {
     for write in [false, true] {
         let mut shared = empty_shared_state();
@@ -5373,14 +5471,20 @@ fn merge_diagnostics_execution_is_observational() {
     let query_start = crate::smt::test_query_count();
     let off = run();
     let off_queries = crate::smt::test_query_count() - query_start;
-    let before_stats = shared.execution_stats.merge_json();
+    let mut before_stats = shared.execution_stats.merge_json();
+    let before_scans = before_stats.as_object_mut().unwrap().remove("full_scans").unwrap();
     shared.execution_stats.reset();
     diag::configure("detail").unwrap();
     let query_start = crate::smt::test_query_count();
     let on = run();
     let on_queries = crate::smt::test_query_count() - query_start;
     assert_eq!(off_queries, on_queries, "诊断不得额外调用求解器");
-    let on_stats = shared.execution_stats.merge_json();
+    let mut on_stats = shared.execution_stats.merge_json();
+    let on_scans = on_stats.as_object_mut().unwrap().remove("full_scans").unwrap();
+    // 第二次执行命中同一静态区域缓存。只比较节点实际访问数。
+    assert_eq!(before_scans["cold_candidate_nodes"]["calls"], 1);
+    assert_eq!(on_scans["warm_candidate_nodes"]["calls"], 1);
+    assert_eq!(before_scans["cold_candidate_nodes"]["items"], on_scans["warm_candidate_nodes"]["items"]);
     let measured = diag::summary_for_test();
     let timing = stats::merge_timing::summary_for_test();
     assert_eq!(timing["started"], timing["finished"]);

@@ -8,6 +8,7 @@ thread_local! {
     pub(in crate::executor) static FOLD_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 use crate::executor::region_merge::fold_prepared_exit_frontiers;
+use crate::executor::stats::merge_scan::{Kind, Measurement};
 
 pub(in crate::executor) struct Arrival<'ir, B> {
     pub(in crate::executor) source: (usize, usize),
@@ -287,6 +288,7 @@ impl<'ir, B: BV> Planner<'_, '_, 'ir, B> {
         order: &mut Vec<usize>,
         remaining: &mut [usize],
         blocks: &mut BTreeMap<Vec<usize>, Vec<usize>>,
+        search: &mut Measurement<'_>,
     ) -> Result<bool, ExecError> {
         let mut members = order.clone();
         members.sort_unstable();
@@ -298,11 +300,12 @@ impl<'ir, B: BV> Planner<'_, '_, 'ir, B> {
         let folds = self.folds.len();
         for i in 0..remaining.len() {
             let member = remaining[i];
+            search.items += 1;
             match self.fold(node, member) {
                 Ok(next) => {
                     remaining.swap(0, i);
                     order.push(member);
-                    let complete = self.feasible_blocks(next, order, &mut remaining[1..], blocks)?;
+                    let complete = self.feasible_blocks(next, order, &mut remaining[1..], blocks, search)?;
                     order.pop();
                     remaining.swap(0, i);
                     self.folds.truncate(folds);
@@ -359,11 +362,13 @@ impl<'ir, B: BV> Planner<'_, '_, 'ir, B> {
         members: &mut [usize],
         upper_bound: usize,
     ) -> Result<Option<Vec<Vec<usize>>>, ExecError> {
+        let mut search = self.shared.execution_stats.measure_merge_scan(Kind::PartitionSearch);
         let mut blocks = BTreeMap::new();
         for i in 0..members.len() {
             members.swap(0, i);
             let first = members[0];
-            let complete = self.feasible_blocks(first, &mut vec![first], &mut members[1..], &mut blocks)?;
+            let complete =
+                self.feasible_blocks(first, &mut vec![first], &mut members[1..], &mut blocks, &mut search)?;
             members.swap(0, i);
             if complete {
                 let all = (0..members.len()).collect::<Vec<_>>();
@@ -404,9 +409,11 @@ impl<'ir, B: BV> Planner<'_, '_, 'ir, B> {
         }
         let mut groups = Vec::new();
         let mut first_rejection = None;
+        let mut greedy = self.shared.execution_stats.measure_merge_scan(Kind::GreedyFolds);
         for &member in &members {
             let mut selected = None;
             for group in &mut groups {
+                greedy.items += 1;
                 match self.fold(*group, member) {
                     Ok(node) => {
                         *group = node;
@@ -423,7 +430,14 @@ impl<'ir, B: BV> Planner<'_, '_, 'ir, B> {
                 groups.push(member);
             }
         }
-        if groups.len() > 1 && !(strict && groups.len() == self.strict_lower_bound()) {
+        drop(greedy);
+        let pruned = groups.len() > 1 && strict && {
+            let mut lower_bound = self.shared.execution_stats.measure_merge_scan(Kind::StrictLowerBound);
+            let pruned = groups.len() == self.strict_lower_bound();
+            lower_bound.items = usize::from(pruned);
+            pruned
+        };
+        if groups.len() > 1 && !pruned {
             if let Some(orders) = self.better_partition(&mut members, groups.len())? {
                 self.folds.clear();
                 self.terms.discard(start);
@@ -490,6 +504,11 @@ impl<'ir, B: BV> JoinPlan<'ir, B> {
                 Output::Groups { nodes, reason }
             }
         };
+        let groups = match &output {
+            Output::Complete { .. } => 1,
+            Output::Groups { nodes, .. } => nodes.len(),
+        };
+        shared.execution_stats.record_merge_scan(Kind::FinalGroups, groups);
         let symbols = planner.terms.symbol_range();
         let folds = planner.folds;
         Ok(Self { arrivals, folds, output, symbols })

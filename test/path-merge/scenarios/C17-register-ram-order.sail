@@ -1,0 +1,40 @@
+// --- TOML
+// sequential_ram = true
+// ordered_events = true
+// title = "寄存器读与 RAM 读写交错"
+// intent = "先初始化 RAM，再将同一寄存器的读取分别放在 RAM 读写之前和之后。"
+// inputs = { path_x = 1 }
+// register_reads = { R = 1 }
+// must_merge = "保留每个输入的跨种类事件顺序、访存地址、字节数和数据。"
+// expected_outcomes = [
+//   { input = [0], values = { out_value = "#xa735" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0x35" }, { register = "R", data = "#xa7" }, { operation = "read", address = "0x1000", bytes = 1, data = "0x35" }, { operation = "write", address = "0x1001", bytes = 1, data = "0x35" }] },
+//   { input = [1], values = { out_value = "#xa735" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0x35" }, { operation = "read", address = "0x1000", bytes = 1, data = "0x35" }, { operation = "write", address = "0x1002", bytes = 1, data = "0x35" }, { register = "R", data = "#xa7" }] },
+// ]
+// ---
+default Order dec
+$include <prelude.sail>
+
+val load = {c: "platform_read_mem"} : (unit, int, bits(64), int) -> bits(8)
+val store = {c: "platform_write_mem"} : (unit, int, bits(64), int, bits(8)) -> bool
+
+register R : bits(8)
+register path_x : bits(1)
+register out_value : bits(16)
+
+function prop(x : bits(1)) -> bool = {
+  path_x = x;
+  R = 0xA7;
+  let _ = store((), 64, 0x0000000000001000, 1, 0x35);
+  out_value = if x == 0b0 then {
+    let r = R;
+    let b = load((), 64, 0x0000000000001000, 1);
+    let _ = store((), 64, 0x0000000000001001, 1, b);
+    r @ b
+  } else {
+    let b = load((), 64, 0x0000000000001000, 1);
+    let _ = store((), 64, 0x0000000000001002, 1, b);
+    let r = R;
+    r @ b
+  };
+  out_value == 0xA735
+}

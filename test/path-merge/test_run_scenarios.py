@@ -71,6 +71,23 @@ class ProjectEvents(unittest.TestCase):
         self.assertIsNone(semantic_difference(self.summarize(left, ordered_memory_events=False),
                                               self.summarize(right, ordered_memory_events=False)))
 
+    def test_interleaving_differs_even_when_each_event_kind_has_same_sequence(self):
+        guard, event = memory_read("#x2a", "true")
+        memory = (guard, {**event, "trace_index": 1})
+        read = {"register": "R", "accessors": [], "data": "#b1", "guard_smtlib": "true", "trace_index": 0}
+        scene = {"register_reads": {"R": 1}, "expected_outcomes": [
+            {"input": [x], "values": {"out_value": f"#b{x}"}, "accesses": [
+                {"register": "R", "data": "#b1"},
+                {"operation": "read", "address": "0x10", "bytes": 1, "data": "0x2a"},
+            ]} for x in (0, 1)
+        ]}
+        correct = self.summarize([path(memory=[memory], registers=[read])], **scene)
+        swapped = self.summarize([path(memory=[memory], registers=[{**read, "trace_index": 2}])], **scene)
+        verify_expected_outcomes(scene, correct)
+        self.assertIsNotNone(semantic_difference(correct, swapped))
+        with self.assertRaisesRegex(CheckError, "访问顺序"):
+            verify_expected_outcomes(scene, swapped)
+
     def test_register_read_count_is_checked_for_each_input_in_each_group(self):
         read = {"register": "R", "accessors": [], "data": "x", "guard_smtlib": "true"}
         groups = [path(f"(assert (= x #b{i}))", registers=[read]) for i in (0, 1)]

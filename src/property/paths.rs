@@ -260,6 +260,7 @@ struct ExceptionSummary {
 
 #[derive(Serialize)]
 struct MemoryEvent {
+    trace_index: usize,
     operation: &'static str,
     kind: Option<String>,
     address: String,
@@ -273,6 +274,7 @@ struct MemoryEvent {
 
 #[derive(Serialize)]
 struct RegisterRead {
+    trace_index: usize,
     register: String,
     accessors: Vec<String>,
     data: String,
@@ -359,7 +361,7 @@ fn path_summary<B: BV>(
             .filter(|(event, _)| event.is_memory_read_or_write() || matches!(event, Event::ReadReg(..)))
             .map(|(event, guard)| (event.clone(), guard.cloned()))
             .collect();
-        for (event, guard) in event_trace.iter().rev() {
+        for (trace_index, (event, guard)) in event_trace.iter().rev().enumerate() {
             let guard_smtlib = if let Some(guard) = guard {
                 // 别名的等式让 Z3 在守卫文本中保留事件条件所需的全部符号。
                 let alias = solver.declare_const(Ty::Bool, SourceLoc::unknown());
@@ -370,13 +372,20 @@ fn path_summary<B: BV>(
             };
             match event {
                 Event::ReadReg(reg, accessors, value) => register_reads.as_mut().unwrap().push(RegisterRead {
+                    trace_index,
                     register: zencode::decode(shared.symtab.to_str(*reg)),
                     accessors: accessors.iter().map(|accessor| accessor.to_string(&shared.symtab)).collect(),
                     data: value_expression(value, solver, shared, &mut observed),
                     guard_smtlib,
                 }),
                 _ => {
-                    memory_events.as_mut().unwrap().push(memory_event(event, solver, shared, &mut observed));
+                    memory_events.as_mut().unwrap().push(memory_event(
+                        trace_index,
+                        event,
+                        solver,
+                        shared,
+                        &mut observed,
+                    ));
                     memory_event_guards.as_mut().unwrap().push(guard_smtlib);
                 }
             }
@@ -439,6 +448,7 @@ fn path_summary<B: BV>(
 }
 
 fn memory_event<B: BV>(
+    trace_index: usize,
     event: &Event<B>,
     solver: &mut Solver<B>,
     shared: &SharedState<B>,
@@ -454,6 +464,7 @@ fn memory_event<B: BV>(
         _ => unreachable!("观测事件必须为访存读写"),
     };
     MemoryEvent {
+        trace_index,
         operation,
         kind: kind.symbolic_variables().is_empty().then(|| kind.to_string(shared)),
         address: value_expression(address, solver, shared, observed),

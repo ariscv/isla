@@ -789,6 +789,8 @@ fn prepare_state<'ir, B: BV>(
 ) -> Result<PreparedState<'ir, B>, ExecError> {
     let cost_scope = cost::Scope::enter(cost::Category::StateMerge);
     let _ = &cost_scope;
+    use super::stats::merge_scan::Kind;
+    shared.execution_stats.record_merge_scan(Kind::JoinStateTrials, 0);
     let incompatible = || reject(base, SpeculativeRejectReason::IncompatibleState);
     let both_at_end =
         matches!(left.instrs.get(left.pc), Some(Instr::End)) && matches!(right.instrs.get(right.pc), Some(Instr::End));
@@ -870,10 +872,15 @@ fn prepare_state<'ir, B: BV>(
         let a = if lets { left.lets() } else { left.vars() };
         let b = if lets { right.lets() } else { right.vars() };
         let original = if lets { base.lets() } else { base.vars() };
-        let names: std::collections::BTreeSet<_> = if !lets && drop_callee_locals {
-            [RETURN].into_iter().filter(|name| a.contains_key(name) || b.contains_key(name)).collect()
-        } else {
-            a.keys().chain(b.keys()).copied().collect()
+        let names: std::collections::BTreeSet<_> = {
+            let mut scan = shared.execution_stats.measure_merge_scan(Kind::JoinLocalNames);
+            if !lets && drop_callee_locals {
+                scan.items = 1;
+                [RETURN].into_iter().filter(|name| a.contains_key(name) || b.contains_key(name)).collect()
+            } else {
+                scan.items = a.len() + b.len();
+                a.keys().chain(b.keys()).copied().collect()
+            }
         };
         for name in names {
             let (left_slot, right_slot, base_slot) = (a.get(&name), b.get(&name), original.get(&name));

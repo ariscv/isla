@@ -30,6 +30,7 @@ pub(super) struct LogicalArms {
     arms: Vec<Arm>,
     active: Option<LogicalArm>,
     owners: Vec<EffectOwner>,
+    pub(super) ordered_register_reads: bool,
 }
 
 impl LogicalArms {
@@ -49,8 +50,9 @@ impl LogicalArms {
         }
     }
 
-    pub(super) fn mark_register_read(&mut self, occurrence: usize) {
+    pub(super) fn mark_register_read(&mut self, occurrence: usize, ordered: bool) {
         assert!(self.active.is_some(), "区域读取必须属于活动逻辑臂");
+        self.ordered_register_reads |= ordered;
         self.owners.last_mut().expect("区域读取必须有缓冲事件").register_read =
             Some(NonZeroUsize::new(occurrence.checked_add(1).expect("读取序号溢出")).unwrap());
     }
@@ -73,6 +75,7 @@ impl LogicalArms {
         assert!(self.active.is_none(), "根事务必须在全部逻辑臂停止后关闭");
         self.arms.clear();
         self.owners.clear();
+        self.ordered_register_reads = false;
     }
 
     pub(super) fn heap_bytes(&self) -> usize {

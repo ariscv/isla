@@ -678,6 +678,7 @@ pub(crate) struct ArmSuffixEvent<B> {
     pub(crate) guard: Option<Exp<Sym>>,
     pub(crate) event: Event<B>,
     pub(crate) register_read_occurrence: Option<usize>,
+    pub(crate) ordered_register_read: bool,
     pub(crate) cycle: bool,
 }
 
@@ -935,8 +936,13 @@ impl<B: BV> Trace<B> {
             .flat_map(|trace| trace.head_events().rev())
     }
 
-    fn record_event_guards(&mut self, offset: usize, events: &[(Option<Exp<Sym>>, Event<B>)]) {
-        let register_reads = TRACE_EVENT_GUARDS.get().is_some();
+    fn record_event_guards(
+        &mut self,
+        offset: usize,
+        events: &[(Option<Exp<Sym>>, Event<B>)],
+        ordered_register_reads: bool,
+    ) {
+        let register_reads = ordered_register_reads || TRACE_EVENT_GUARDS.get().is_some();
         self.event_guards.extend(events.iter().enumerate().filter_map(|(index, (guard, event))| {
             if event.is_memory_read_or_write() || (register_reads && matches!(event, Event::ReadReg(..))) {
                 guard.as_ref().map(|guard| (offset + index, guard.clone()))
