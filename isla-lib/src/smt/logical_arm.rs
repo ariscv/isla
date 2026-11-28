@@ -143,16 +143,27 @@ impl<B: BV> Solver<'_, B> {
     /// 调用方已确定整条逻辑臂的正常出口不可达。只撤去该臂及后代的事件。
     /// 已提交断言受完整守卫保护；保留它们及定义，以供冻结的义务和其它存活记录使用。
     pub(crate) fn discard_logical_arm_effects(&mut self, arm: LogicalArm) {
-        assert!(!self.savepoints.is_empty(), "死臂必须在根提交前撤销");
-        let journal = &mut self.logical_arms;
-        assert_eq!(journal.owners.len(), self.transaction_events.len(), "事件归属必须对齐");
-        assert_eq!(self.transaction_event_guards.len(), self.transaction_events.len(), "事件条件必须对齐");
+        let journal = &self.logical_arms;
         let children = journal.children();
         // 撤销时沿下游作用域和本组成员走，不越过各组共用的前缀。
         let seen = journal.reachable(arm, |id, _, pending| pending.extend(&children[id.0.get() - 1]));
         let owned_by_arm = |owner: Option<LogicalArm>| owner.is_some_and(|id| seen[id.0.get() - 1]);
         assert!(!owned_by_arm(journal.active), "先退出当前原生作用域再丢弃逻辑臂");
-        let savepoint = self.savepoints.last().unwrap().events_len;
+        self.discard_effects(|_, owner| owned_by_arm(owner.arm));
+    }
+
+    pub(super) fn discard_dead_transaction_effects(&mut self, start: usize) {
+        if self.logical_arms.owners.is_empty() {
+            self.logical_arms.owners.resize(self.transaction_events.len(), EffectOwner::default());
+        }
+        self.discard_effects(|index, _| index >= start);
+    }
+
+    fn discard_effects(&mut self, discard: impl Fn(usize, &EffectOwner) -> bool) {
+        let journal = &mut self.logical_arms;
+        assert_eq!(journal.owners.len(), self.transaction_events.len(), "事件归属必须对齐");
+        assert_eq!(self.transaction_event_guards.len(), self.transaction_events.len(), "事件条件必须对齐");
+        let savepoint = self.savepoints.last().expect("死臂必须在根提交前撤销").events_len;
         let mut removed_cycles = 0;
         let remove: Vec<_> = self
             .transaction_events
@@ -160,7 +171,7 @@ impl<B: BV> Solver<'_, B> {
             .zip(&mut journal.owners)
             .enumerate()
             .map(|(index, (event, owner))| {
-                if !matches!(event, Event::Smt(..)) && owned_by_arm(owner.arm) {
+                if !matches!(event, Event::Smt(..)) && discard(index, owner) {
                     assert!(index >= savepoint, "逻辑臂事件不能越过活动保存点");
                     if owner.register_read.is_some() {
                         // 保留原始位置供仍实际读取的臂使用，撤去死臂的读取条件。

@@ -4,7 +4,6 @@
 // inputs = { path_mode = 3 }
 // expect_paths_unmerged = 5
 // expect_paths_merged = 1
-// path_merge = { defer_exit_check = false }
 // reason = "本例覆盖即时认证下的位宽断言和译址出口。长跑配置使用延后认证时，translate@17 在断言 @56 报 SymbolicAssertion，交付 5 条正常路径。"
 // must_merge = "断言在所有合法位宽上成立，Bare 与三个翻译出口最终均返回带标签和负载的正常结果。"
 // status = "ready"

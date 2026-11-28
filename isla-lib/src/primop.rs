@@ -159,6 +159,7 @@ fn try_concretize_bool_exp<B: BV>(exp: Exp<Sym>, solver: &mut Solver<B>, info: S
         match solver.check_sat_with_for_bool(&Exp::Not(Box::new(exp.clone())), info) {
             SmtResult::Unsat => return Ok(Val::Bool(true)),
             SmtResult::Sat => (),
+            SmtResult::Unproven(crate::error::SmtError::DeferredQuery { .. }) if solver.region_queries_deferred() => (),
             SmtResult::Unproven(_) => {
                 let sym = solver.define_const(exp, info);
                 solver.note_bool_proof(sym, false);
@@ -6035,6 +6036,36 @@ mod tests {
     use crate::smt::Model;
     use crate::smt::{Config, Context, SmtResult, Solver};
     use crate::source_loc::SourceLoc;
+
+    #[test]
+    fn deferred_boolean_proof_uses_finite_widths_without_a_solver_query() {
+        configure_tastic(Tactic::Qfaufbv);
+        let mut config = Config::new();
+        config.solver_options.finite_domain_enumeration = true;
+        let context = Context::new(config);
+        let mut solver = Solver::<B64>::new(&context);
+        let info = SourceLoc::unknown();
+        let mode = solver.declare_bitvector(2, info);
+        let width = [32, 39, 48].into_iter().enumerate().rev().fold(smtlib::bits64(57, 64), |rest, (index, width)| {
+            let matches_mode = Exp::Eq(Box::new(Exp::Var(mode)), Box::new(smtlib::bits64(index as u64, 2)));
+            Exp::Ite(Box::new(matches_mode), Box::new(smtlib::bits64(width, 64)), Box::new(rest))
+        });
+        let width = solver.define_bitvector(width, info);
+        let width = solver.define_bitvector(Exp::SignExtend(64, Box::new(Exp::Var(width))), info);
+        let limit = smtlib::bits64(64, 128);
+        let comparison = Exp::Bvsle(Box::new(Exp::Var(width)), Box::new(limit));
+        let split = Exp::Bvsle(Box::new(Exp::Var(width)), Box::new(smtlib::bits64(39, 128)));
+        crate::smt::reset_path_smt_stats();
+        solver.with_deferred_region_queries(|solver| {
+            assert_eq!(try_concretize_bool_exp(comparison.clone(), solver, info).unwrap(), Val::Bool(true));
+            assert_eq!(
+                try_concretize_bool_exp(Exp::Not(Box::new(comparison)), solver, info).unwrap(),
+                Val::Bool(false)
+            );
+            assert!(matches!(try_concretize_bool_exp(split, solver, info).unwrap(), Val::Symbolic(_)));
+        });
+        assert_eq!(crate::smt::path_smt_stats().calls, 0);
+    }
 
     #[test]
     fn boolean_proof_reuses_existing_witness_for_one_side() {

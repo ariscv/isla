@@ -144,9 +144,10 @@ fn flat_symbolic_assert_before_later_assume() {
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let tmp = test_name(1801);
     let program = vec![
-        Instr::Jump(input(0), 3, info()),
+        Instr::Decl(tmp, Ty::Unit, info()),
+        Instr::Jump(input(0), 4, info()),
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
-        Instr::Goto(7),
+        Instr::Goto(8),
         Instr::PrimopBinary(
             Loc::Id(tmp),
             primop::pessimistic_assert::<B64>,
@@ -156,7 +157,7 @@ fn flat_symbolic_assert_before_later_assume() {
         ),
         Instr::PrimopUnary(Loc::Id(tmp), primop::unary_primops()["assume"], input(1), info()),
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
-        Instr::Goto(7),
+        Instr::Goto(8),
         Instr::End,
     ];
     let forked = paths(program.clone(), &shared, 2, false);
