@@ -74,8 +74,8 @@ pub(super) struct SolverSavepoint<'ctx, B> {
     condition_depth: usize,
     guard: Option<Exp<Sym>>,
     order_register_reads: bool,
-    pub(super) deferred_obligations_len: usize,
-    deferred_input_facts_len: usize,
+    pub(super) logical_arms: logical_arm::LogicalArmSavepoint,
+    pub(super) deferred: deferred_assertions::DeferredSavepoint,
 }
 
 fn restore_binding<T>(bindings: &mut HashMap<Sym, T>, sym: Sym, previous: Option<T>) {
@@ -223,14 +223,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 condition_depth: self.transaction_conditions.len(),
                 guard,
                 order_register_reads: false,
-                deferred_input_facts_len: self
-                    .deferred_assertions
-                    .as_ref()
-                    .map_or(0, |state| state.arm.input_facts.len()),
-                deferred_obligations_len: self
-                    .deferred_assertions
-                    .as_ref()
-                    .map_or(0, |state| state.arm.obligations.len()),
+                logical_arms: self.logical_arms.savepoint(),
+                deferred: self.deferred_assertions.as_ref().map(|state| state.savepoint()).unwrap_or_default(),
             });
         }
         if let Some(condition) = condition {
@@ -323,8 +317,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.stashed_model = savepoint.model.model.take();
         self.performance_info = savepoint.performance_info;
         if let Some(state) = &mut self.deferred_assertions {
-            state.arm.obligations.truncate(savepoint.deferred_obligations_len);
-            state.arm.input_facts.truncate(savepoint.deferred_input_facts_len);
+            state.rewind(savepoint.deferred);
         }
         self.rewind_deferred_prefix(savepoint.events_len, true);
         if let Some(saved) = savepoint.path_account {
@@ -343,7 +336,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .zip(self.transaction_event_guards.drain(savepoint.events_len..))
             .filter(|(event, _)| matches!(event, Event::Smt(Def::DefineEnum(..), ..)))
             .collect();
-        self.logical_arms.truncate(savepoint.events_len);
+        self.logical_arms.rewind(savepoint.logical_arms, savepoint.events_len);
         for (event, _) in enums {
             self.transaction_events.push(event);
             // 枚举 sort 是 Context 全局状态，不属于已回滚的分支臂。
@@ -897,7 +890,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             && self
                 .deferred_assertions
                 .as_ref()
-                .is_some_and(|deferred| deferred.arm.obligations.len() > savepoint.deferred_obligations_len)
+                .is_some_and(|deferred| deferred.arm.obligations.len() > savepoint.deferred.obligations_len)
         {
             // 正常出口死亡不排除先前断言的反例。保留受守卫的 SMT 定义和义务，撤去死臂效果。
             let start = savepoint.events_len;

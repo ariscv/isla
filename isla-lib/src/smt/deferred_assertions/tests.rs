@@ -407,3 +407,78 @@ fn deferred_assertion_is_certified_after_its_arm_has_no_normal_exit() {
     });
     solver.rollback_transaction(root);
 }
+
+#[test]
+fn savepoint_rollback_restores_imported_deferred_metadata() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let remote_ctx = Context::new(Config::new());
+    let parent_loc = SourceLoc::new(0, 1, 0, 1, 1);
+    let remote_loc = SourceLoc::new(0, 2, 0, 2, 1);
+    let mut solver = Solver::<B64>::new(&ctx);
+    let input = solver.declare_const(Ty::Bool, parent_loc);
+    let mut worker = Solver::from_checkpoint(&remote_ctx, solver.arm_entry_checkpoint());
+    let remote_start = worker.next_join_symbol();
+    let remote_root = worker.start_transaction();
+    let (mut suffix, delivery) = worker.with_deferred_region_queries(|worker| {
+        let owner = worker.new_logical_arm(None);
+        worker.with_logical_arm(owner, |worker| {
+            worker.assert_region_exit(Exp::Bool(true));
+            worker.note_deferred_mandatory_query("shared", remote_loc, false);
+            worker.note_deferred_mandatory_query("remote", remote_loc, false);
+        });
+        (worker.export_arm_suffix(owner).unwrap(), worker.take_arm_assertions())
+    });
+    worker.rollback_transaction(remote_root);
+
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        solver.assert(Exp::Var(input));
+        solver.assert_region_exit(Exp::Bool(true));
+        solver.note_deferred_mandatory_query("shared", parent_loc, false);
+        solver.defer_assertion(Exp::Var(input), parent_loc);
+        let before = solver.deferred_assertions.as_ref().unwrap();
+        let prior_markers = before.arm.exit_constraints.clone();
+        let prior_blocked = before.arm.blocked.clone();
+
+        let ancestor = solver.start_transaction();
+        solver.start_transaction();
+        let local_start = solver.next_join_symbol();
+        let local = Sym::from_u32(local_start);
+        solver.reserve_join_symbols(local_start, local_start + (worker.next_join_symbol() - remote_start));
+        let remap = SymRemap::from_pairs([(Sym::from_u32(remote_start), local)]);
+        let mut delivery = delivery.unwrap();
+        delivery.remap_symbols(&remap);
+        for item in &mut suffix {
+            item.event = remap.event(&item.event);
+        }
+        let owner = solver.new_logical_arm(None);
+        solver.import_arm_assertions(Some(delivery), &mut suffix);
+        solver.import_arm_suffix(owner, suffix);
+        solver.defer_assertion(Exp::Var(input), remote_loc);
+        solver.commit_transaction();
+
+        assert!(solver.decls.contains_key(&local));
+        let imported = &solver.deferred_assertions.as_ref().unwrap().arm;
+        assert!(imported.exit_constraints.contains(&local));
+        assert_eq!(imported.blocked["shared"], 2);
+        assert_eq!(imported.blocked["remote"], 1);
+        let next = solver.next_join_symbol();
+        solver.rollback_transaction(ancestor);
+
+        assert!(!solver.decls.contains_key(&local));
+        assert_eq!(solver.next_join_symbol(), next);
+        let after = &solver.deferred_assertions.as_ref().unwrap().arm;
+        assert_eq!(after.exit_constraints, prior_markers);
+        assert_eq!(after.blocked, prior_blocked);
+        assert_eq!(after.first_blocked, Some(parent_loc));
+        solver.assert_region_exit(Exp::Bool(true));
+        solver.defer_assertion(Exp::Var(input), parent_loc);
+        verify_prefix(solver);
+
+        solver.rollback_transaction(root);
+        let after = &solver.deferred_assertions.as_ref().unwrap().arm;
+        assert!(after.exit_constraints.is_empty() && after.blocked.is_empty());
+        assert_eq!(after.first_blocked, None);
+    });
+}

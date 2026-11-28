@@ -131,6 +131,8 @@ impl LogicalArms {
 
 impl<B: BV> Solver<'_, B> {
     pub(crate) fn compact_loop_arms(&mut self, start: usize, live: &mut [LogicalArm]) {
+        let saved = &self.savepoints.last().expect("压缩逻辑臂必须处于区域事务中").logical_arms;
+        assert!(start >= saved.arms_len, "不能改写活动保存点已有的逻辑臂编号");
         self.logical_arms.compact_loop(start, live);
     }
 }

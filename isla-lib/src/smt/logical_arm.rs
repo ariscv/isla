@@ -25,9 +25,16 @@ struct Arm {
     sources: Vec<LogicalArm>,
 }
 
+pub(super) struct LogicalArmSavepoint {
+    pub(super) arms_len: usize,
+    sources_undo_len: usize,
+    ordered_register_reads: bool,
+}
+
 #[derive(Default)]
 pub(super) struct LogicalArms {
     arms: Vec<Arm>,
+    sources_undo: Vec<(LogicalArm, usize)>,
     active: Option<LogicalArm>,
     owners: Vec<EffectOwner>,
     pub(super) ordered_register_reads: bool,
@@ -61,8 +68,25 @@ impl LogicalArms {
         self.owners.iter().any(|owner| owner.register_read.is_some())
     }
 
-    pub(super) fn truncate(&mut self, len: usize) {
-        self.owners.truncate(len);
+    pub(super) fn savepoint(&self) -> LogicalArmSavepoint {
+        LogicalArmSavepoint {
+            arms_len: self.arms.len(),
+            sources_undo_len: self.sources_undo.len(),
+            ordered_register_reads: self.ordered_register_reads,
+        }
+    }
+
+    pub(super) fn rewind(&mut self, saved: LogicalArmSavepoint, events_len: usize) {
+        while self.sources_undo.len() > saved.sources_undo_len {
+            let (owner, len) = self.sources_undo.pop().unwrap();
+            // 本层分配的臂会整批丢弃，循环压缩也可能已改写其编号。
+            if owner.id() <= saved.arms_len {
+                self.arms[owner.id() - 1].sources.truncate(len);
+            }
+        }
+        self.arms.truncate(saved.arms_len);
+        self.owners.truncate(events_len);
+        self.ordered_register_reads = saved.ordered_register_reads;
     }
 
     pub(super) fn record_global_event(&mut self) {
@@ -74,6 +98,7 @@ impl LogicalArms {
     pub(super) fn clear(&mut self) {
         assert!(self.active.is_none(), "根事务必须在全部逻辑臂停止后关闭");
         self.arms.clear();
+        self.sources_undo.clear();
         self.owners.clear();
         self.ordered_register_reads = false;
     }
@@ -81,6 +106,7 @@ impl LogicalArms {
     pub(super) fn heap_bytes(&self) -> usize {
         self.arms.capacity() * std::mem::size_of::<Arm>()
             + self.arms.iter().map(|arm| arm.sources.capacity() * std::mem::size_of::<LogicalArm>()).sum::<usize>()
+            + self.sources_undo.capacity() * std::mem::size_of::<(LogicalArm, usize)>()
             + self.owners.capacity() * std::mem::size_of::<EffectOwner>()
     }
 
@@ -139,8 +165,13 @@ impl<B: BV> Solver<'_, B> {
     }
 
     pub(crate) fn join_logical_arm(&mut self, owner: LogicalArm, sources: impl IntoIterator<Item = LogicalArm>) {
-        let inputs = &mut self.logical_arms.arms[owner.0.get() - 1].sources;
+        let saved = &self.savepoints.last().expect("汇合逻辑臂必须处于区域事务中").logical_arms;
+        let inputs = &mut self.logical_arms.arms[owner.id() - 1].sources;
+        let previous_len = inputs.len();
         inputs.extend(sources.into_iter().filter(|source| *source != owner));
+        if owner.id() <= saved.arms_len && inputs.len() != previous_len {
+            self.logical_arms.sources_undo.push((owner, previous_len));
+        }
     }
 
     /// 调用方已确定整条逻辑臂的正常出口不可达。只撤去该臂及后代的事件。

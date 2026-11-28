@@ -1407,3 +1407,45 @@ fn region_arm_deferred_input_fact_and_exit_marker() {
     assert_eq!(baseline.obligations.len(), imported.obligations.len());
     assert_eq!(baseline.input_facts.len(), imported.input_facts.len());
 }
+
+#[test]
+fn savepoint_rollback_restores_logical_arm_projection() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let root = solver.start_transaction();
+    let owner = solver.new_logical_arm(None);
+    let sibling = solver.new_logical_arm(None);
+    solver.with_logical_arm(sibling, |solver| solver.cycle_count());
+
+    for commit_child in [false, true] {
+        let rejected = solver.start_transaction();
+        if commit_child {
+            solver.start_transaction();
+        }
+        let joined = solver.new_logical_arm(None);
+        solver.join_logical_arm(joined, [sibling]);
+        solver.join_logical_arm(owner, [joined]);
+        solver.with_logical_arm(joined, |solver| {
+            solver.add_region_register_read(Event::ReadReg(Name::from_u32(40), vec![], Val::I64(0)), 0, true);
+        });
+        if commit_child {
+            solver.commit_transaction();
+        }
+
+        assert_eq!(solver.with_logical_arm(owner, |solver| solver.arm_error_snapshot(owner).0.cycles), 1);
+        assert!(solver.logical_arms.ordered_register_reads);
+        solver.rollback_transaction(rejected);
+
+        assert_eq!(
+            solver.with_logical_arm(owner, |solver| solver.arm_error_snapshot(owner).0.cycles),
+            0,
+            "撤销的汇合不能把兄弟臂的周期留在错误快照中"
+        );
+        assert!(!solver.logical_arms.ordered_register_reads);
+        let check_allocation = solver.start_transaction();
+        assert_eq!(solver.new_logical_arm(None).id(), joined.id());
+        solver.rollback_transaction(check_allocation);
+    }
+    solver.rollback_transaction(root);
+}

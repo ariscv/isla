@@ -1,5 +1,6 @@
 //! 区域断言按执行顺序先验证后假设；不使用自身、后续断言或正常退出域。
 use super::*;
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 
 #[cfg(test)]
@@ -22,8 +23,83 @@ pub(super) struct DeferredAssertions<B> {
     event_start: usize,
     prefix: DeferredPrefix,
     pub(super) arm: DeferredArmAssertions,
+    undo: Vec<DeferredUndo>,
     verification_seconds: f64,
     verification_result: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct DeferredSavepoint {
+    pub(super) obligations_len: usize,
+    input_facts_len: usize,
+    undo_len: usize,
+    first_blocked: Option<SourceLoc>,
+}
+
+enum DeferredUndo {
+    ExitConstraint(Sym),
+    Blocked(&'static str, Option<usize>),
+}
+
+impl<B> DeferredAssertions<B> {
+    pub(super) fn savepoint(&self) -> DeferredSavepoint {
+        DeferredSavepoint {
+            obligations_len: self.arm.obligations.len(),
+            input_facts_len: self.arm.input_facts.len(),
+            undo_len: self.undo.len(),
+            first_blocked: self.arm.first_blocked,
+        }
+    }
+
+    pub(super) fn rewind(&mut self, saved: DeferredSavepoint) {
+        self.arm.obligations.truncate(saved.obligations_len);
+        self.arm.input_facts.truncate(saved.input_facts_len);
+        self.arm.first_blocked = saved.first_blocked;
+        let marker_count = self.arm.exit_constraints.len();
+        while self.undo.len() > saved.undo_len {
+            match self.undo.pop().unwrap() {
+                DeferredUndo::ExitConstraint(marker) => {
+                    assert!(self.arm.exit_constraints.remove(&marker), "只撤销首次插入的出口标记");
+                }
+                DeferredUndo::Blocked(purpose, Some(previous)) => {
+                    self.arm.blocked.insert(purpose, previous);
+                }
+                DeferredUndo::Blocked(purpose, None) => {
+                    self.arm.blocked.remove(purpose);
+                }
+            }
+        }
+        if self.arm.exit_constraints.len() != marker_count {
+            self.rescan_prefix();
+        }
+    }
+
+    fn mark_exit(&mut self, marker: Sym) {
+        if self.arm.exit_constraints.insert(marker) {
+            self.undo.push(DeferredUndo::ExitConstraint(marker));
+        }
+    }
+
+    fn add_blocked(&mut self, purpose: &'static str, count: usize) {
+        let previous = match self.arm.blocked.entry(purpose) {
+            Entry::Occupied(mut entry) => {
+                let old = *entry.get();
+                *entry.get_mut() += count;
+                Some(old)
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(count);
+                None
+            }
+        };
+        self.undo.push(DeferredUndo::Blocked(purpose, previous));
+    }
+
+    fn rescan_prefix(&mut self) {
+        self.prefix.steps.clear();
+        self.prefix.scanned = self.event_start;
+        self.prefix.exit_constraints_len = self.arm.exit_constraints.len();
+    }
 }
 
 struct DeferredPrefix {
@@ -92,6 +168,7 @@ impl<B: BV> Solver<'_, B> {
     pub(crate) fn take_arm_assertions(&mut self) -> Option<DeferredArmAssertions> {
         self.deferred_assertions.as_mut().map(|state| {
             state.prefix = DeferredPrefix::new(state.event_start);
+            state.undo.clear();
             std::mem::take(&mut state.arm)
         })
     }
@@ -137,13 +214,15 @@ impl<B: BV> Solver<'_, B> {
                 prepend_conjunction(guard, ancestors);
             }
         }
-        let local = &mut self.deferred_assertions.as_mut().unwrap().arm;
-        local.obligations.extend(remote.obligations);
-        local.input_facts.extend(remote.input_facts);
-        local.exit_constraints.extend(remote.exit_constraints);
-        local.first_blocked = local.first_blocked.or(remote.first_blocked);
+        let local = self.deferred_assertions.as_mut().unwrap();
+        local.arm.obligations.extend(remote.obligations);
+        local.arm.input_facts.extend(remote.input_facts);
+        for marker in remote.exit_constraints {
+            local.mark_exit(marker);
+        }
+        local.arm.first_blocked = local.arm.first_blocked.or(remote.first_blocked);
         for (purpose, count) in remote.blocked {
-            *local.blocked.entry(purpose).or_default() += count;
+            local.add_blocked(purpose, count);
         }
     }
 
@@ -167,8 +246,7 @@ impl<B: BV> Solver<'_, B> {
 
     pub(super) fn invalidate_deferred_prefix(&mut self) {
         if let Some(state) = &mut self.deferred_assertions {
-            state.prefix.steps.clear();
-            state.prefix.scanned = state.event_start;
+            state.rescan_prefix();
         }
     }
 
@@ -202,6 +280,7 @@ impl<B: BV> Solver<'_, B> {
         state.arm.input_facts.clear();
         state.arm.exit_constraints.clear();
         state.arm.prefix_anchor = None;
+        state.undo.clear();
     }
 
     /// 嵌套区域复用同一义务集合；作用域退出或panic时清理，不能泄漏到普通执行。
@@ -214,6 +293,7 @@ impl<B: BV> Solver<'_, B> {
                 event_start: self.transaction_events.len(),
                 prefix: DeferredPrefix::new(self.transaction_events.len()),
                 arm: DeferredArmAssertions::default(),
+                undo: Vec::new(),
                 verification_seconds: 0.0,
                 verification_result: None,
             });
@@ -269,7 +349,7 @@ impl<B: BV> Solver<'_, B> {
         TEST_MANDATORY_QUERY_COUNT.with(|count| count.set(count.get() + u64::from(returns_unknown)));
         crate::executor::stats::merge_diagnostics::record_deferred_query(purpose, info, returns_unknown);
         let state = self.deferred_assertions.as_mut().expect("延迟查询必须属于活动区域");
-        *state.arm.blocked.entry(purpose).or_default() += 1;
+        state.add_blocked(purpose, 1);
         state.arm.first_blocked.get_or_insert(info);
     }
 
@@ -327,13 +407,10 @@ impl<B: BV> Solver<'_, B> {
             state.prefix.anchor_event = Some(end);
         }
         let state = self.deferred_assertions.as_mut().unwrap();
-        let prefix = &mut state.prefix;
-        // 活动臂的出口集合只增长。交付和重建入口时同时清空集合及缓存。
-        if prefix.exit_constraints_len != state.arm.exit_constraints.len() {
-            prefix.steps.clear();
-            prefix.scanned = state.event_start;
-            prefix.exit_constraints_len = state.arm.exit_constraints.len();
+        if state.prefix.exit_constraints_len != state.arm.exit_constraints.len() {
+            state.rescan_prefix();
         }
+        let prefix = &state.prefix;
         let mut sym = prefix.steps.last().map_or_else(|| state.arm.prefix_anchor.unwrap(), |step| step.sym);
         for index in prefix.scanned..end {
             let Event::Smt(Def::Assert(exp), ..) = &self.transaction_events[index] else { continue };
@@ -379,7 +456,7 @@ impl<B: BV> Solver<'_, B> {
     pub(crate) fn assert_region_exit(&mut self, exp: Exp<Sym>) {
         if self.deferred_region_queries {
             let marker = self.define_const(exp, SourceLoc::unknown());
-            self.deferred_assertions.as_mut().unwrap().arm.exit_constraints.insert(marker);
+            self.deferred_assertions.as_mut().unwrap().mark_exit(marker);
             self.assert(Exp::Var(marker));
         } else {
             self.assert(exp);
@@ -428,7 +505,7 @@ impl<B: BV> Solver<'_, B> {
     }
 
     pub(crate) fn check_deferred_assertions_since_savepoint(&mut self, info: SourceLoc) -> Option<SmtResult> {
-        let start = self.savepoints.last().expect("前缀认证必须在活动保存点内").deferred_obligations_len;
+        let start = self.savepoints.last().expect("前缀认证必须在活动保存点内").deferred.obligations_len;
         self.check_deferred_assertions_from(start, info)
     }
 
