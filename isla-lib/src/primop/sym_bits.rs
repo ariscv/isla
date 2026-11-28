@@ -4,12 +4,19 @@ use crate::primop_util::merge_terms::MergeTerms;
 
 pub(crate) const LENGTH_BOUNDARY: &str = "sym_bits_length";
 
+#[cfg(test)]
+thread_local! {
+    static CONCRETE_LENGTH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn concrete_length<B: BV>(
     len: Sym,
     cap: u32,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<u32, ExecError> {
+    #[cfg(test)]
+    CONCRETE_LENGTH_CALLS.with(|count| count.set(count.get() + 1));
     match concretize_proven_i128(Val::Symbolic(len), solver, info)? {
         Val::I128(len) => {
             let len = u32::try_from(len).expect("符号长度必须能表示为非负 u32");
@@ -441,6 +448,52 @@ pub(super) fn subrange<B: BV>(
     Ok(Some(extract(word, low, len, cap, solver, info)?))
 }
 
+pub(super) fn supports_update_subrange<B: BV>(args: &[Val<B>], solver: &Solver<B>) -> bool {
+    let [target, Val::I64(_) | Val::I128(_) | Val::Symbolic(_), Val::Symbolic(index), Val::SymBits { .. }] = args
+    else {
+        return false;
+    };
+    matches!(solver.length(*index), Some(64 | 128))
+        && !solver.is_sail_bitvector(*index)
+        && match target {
+            Val::Bits(_) => true,
+            Val::Symbolic(target) => solver.length(*target).is_some(),
+            _ => false,
+        }
+}
+
+pub(super) fn update_subrange<B: BV>(
+    target: &Val<B>,
+    index: &Val<B>,
+    update: &Val<B>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
+    let target = Word::from_value(target, solver, info)?;
+    let update = Word::from_value(update, solver, info)?;
+    let length = u32::try_from(constant_length(&target.len).expect("更新目标必须具有固定长度")).unwrap();
+    let Val::Symbolic(index) = *index else { unreachable!("更新索引必须是符号整数") };
+    let index_width = solver.length(index).expect("更新索引必须是位向量");
+    let index = Exp::Var(index);
+    let max_index = binary(Exp::Bvsub, target.len.clone(), update.len.clone());
+    // 先以原始索引位宽判定范围，再把位置调整到目标容量。无符号比较同时排除负索引。
+    let in_bounds = binary(Exp::Bvule, index.clone(), resize(max_index, 128, index_width));
+    let in_bounds = if update.cap <= length {
+        in_bounds
+    } else {
+        let fits = binary(Exp::Bvule, update.len.clone(), target.len.clone());
+        // 长度可能超过目标时，单独约束长度，防止差值下溢放行错误的位置。
+        binary(Exp::And, fits, in_bounds)
+    };
+    check_slice_update_range(in_bounds, solver, info)?;
+
+    let shift = |data| smt_shift(data, target.cap, index.clone(), index_width, Exp::Bvshl, zero(target.cap));
+    let mask = shift(low_mask(target.cap, update.len.clone()));
+    let kept = binary(Exp::Bvand, target.data, Exp::Bvnot(Box::new(mask.clone())));
+    let written = binary(Exp::Bvand, shift(update.low(target.cap)), mask);
+    finish(binary(Exp::Bvor, kept, written), target.len, target.cap, solver, info)
+}
+
 pub(super) fn concat<B: BV>(
     left: &Val<B>,
     right: &Val<B>,
@@ -640,6 +693,8 @@ pub(crate) fn supports_binary<B: BV>(f: Binary<B>) -> bool {
     .any(|&candidate| std::ptr::fn_addr_eq(f, candidate))
 }
 
-pub(crate) fn supports_variadic<B: BV>(f: Variadic<B>) -> bool {
+pub(crate) fn supports_variadic<B: BV>(f: Variadic<B>, args: &[Val<B>], solver: &Solver<B>) -> bool {
     [super::slice::<B> as Variadic<B>, super::subrange].iter().any(|&candidate| std::ptr::fn_addr_eq(f, candidate))
+        || (std::ptr::fn_addr_eq(f, vector_update_subrange::<B> as Variadic<B>)
+            && supports_update_subrange(args, solver))
 }

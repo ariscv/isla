@@ -986,38 +986,7 @@ pub fn enable_trace_event_guards() {
     TRACE_EVENT_GUARDS.get_or_init(|| ());
 }
 
-/// 求解选项；有限域识别和枚举沿用路径合并配置的缺省值。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SolverOptions {
-    pub on_unknown: crate::config::PathFailureAction,
-    pub skip_branch_checks: bool,
-    pub skip_bool_proofs: bool,
-    pub no_smt: bool,
-    pub keep_bool_proofs: bool,
-    pub finite_domain_enumeration: bool,
-    pub incremental_choice_dag: bool,
-    pub coi_query_slicing: bool,
-    pub finite_domain_ground_eval: bool,
-    pub bv_rewrite: rewrite::BvRewrite,
-}
-
-impl Default for SolverOptions {
-    fn default() -> Self {
-        let defaults = crate::config::PathMergeConfig::default();
-        Self {
-            on_unknown: Default::default(),
-            skip_branch_checks: false,
-            skip_bool_proofs: false,
-            no_smt: false,
-            keep_bool_proofs: false,
-            finite_domain_enumeration: defaults.finite_domain_enumeration,
-            incremental_choice_dag: false,
-            coi_query_slicing: false,
-            finite_domain_ground_eval: defaults.finite_domain_ground_eval,
-            bv_rewrite: Default::default(),
-        }
-    }
-}
+pub use crate::config::path_merge::SolverOptions;
 
 static SOLVER_OPTIONS: OnceLock<SolverOptions> = OnceLock::new();
 
@@ -4086,7 +4055,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if self.deferred_region_queries
             && (!self.ordinary_region_resume_queries || matches!(purpose, query::QueryPurpose::BooleanProof))
         {
-            if !matches!(purpose, query::QueryPurpose::BooleanProof) {
+            if matches!(purpose, query::QueryPurpose::BooleanProof) {
+                // 有限域只能证明目标不可满足，目标恒真仍不能证明路径可满足。
+                if self.finite_domain_bool(exp).or_else(|| self.finite_domain_predicate(exp)) == Some(false) {
+                    return Unsat;
+                }
+            } else {
                 self.note_deferred_mandatory_query(label, info, true);
             }
             return Unproven(SmtError::DeferredQuery { source_loc: info, purpose: label });

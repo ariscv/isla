@@ -5579,6 +5579,60 @@ fn deferred_exit_merge_preserves_relation_and_dead_guard() {
 }
 
 #[test]
+fn deferred_pessimistic_assertion_certifies_symbolic_condition_at_exit() {
+    if !run_in_diagnostics_process(concat!(
+        module_path!(),
+        "::deferred_pessimistic_assertion_certifies_symbolic_condition_at_exit"
+    )) {
+        return;
+    }
+    crate::config::RegionOptions { defer_exit_check: true, lazy_z3_scope: true, ..Default::default() }.configure();
+    let shared = empty_shared_state();
+    let required = test_name(1900);
+    let dst = test_name(1901);
+    let program = vec![
+        Instr::Decl(dst, Ty::Unit, info()),
+        Instr::Jump(input(0), 4, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(6),
+        Instr::PrimopBinary(
+            Loc::Id(dst),
+            primop::pessimistic_assert::<B64>,
+            Exp::Id(required),
+            Exp::String("验证符号条件".into()),
+            info(),
+        ),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::End,
+    ];
+    for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
+        let mut limits = ExecutionLimits::default().with_path_merging(true);
+        limits.merge_strategy = strategy;
+        let (paths, _, rejects) = paths_with_solver_state(
+            program.clone(),
+            &shared,
+            1,
+            limits,
+            crate::memory::Memory::new(),
+            |frame, solver| {
+                let UVal::Init(Val::Symbolic(guard)) = &frame.vars()[&test_name(900)] else {
+                    panic!("分支输入必须是符号布尔值");
+                };
+                let assertion = solver.declare_const(smtlib::Ty::Bool, info());
+                solver.assert(Formula::Or(
+                    Box::new(Formula::Not(Box::new(Formula::Var(*guard)))),
+                    Box::new(Formula::Var(assertion)),
+                ));
+                frame.vars_mut().insert(required, UVal::Init(Val::Symbolic(assertion)));
+            },
+            false,
+        );
+        assert_eq!(paths.len(), 1, "{strategy:?} 拒绝记录：{rejects}");
+        assert!(!paths[0].records.is_empty());
+    }
+}
+
+#[test]
 fn deferred_assert_obligation_keeps_safe_and_rejects_failing_arms() {
     const CHILD: &str = "ISLA_ASSERT_OBLIGATION_CHILD";
     if std::env::var_os(CHILD).is_none() {

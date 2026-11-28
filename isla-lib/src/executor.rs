@@ -3155,8 +3155,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 assert_eq!(args.len(), 2, "二元算子必须有两个操作数");
                 let arg2 = args.pop().unwrap();
                 let arg1 = args.pop().unwrap();
-                // 悲观断言的错误只表示存在失败输入，不能据此删除整个推演臂。
+                // 延后区域由断言原语登记义务。即时区域仍不能把悲观断言的反例当成整臂不可达。
                 if frame.region_execution.is_some()
+                    && !solver.region_queries_deferred()
                     && std::ptr::fn_addr_eq(*f, primop::pessimistic_assert::<B> as primop::Binary<B>)
                     && matches!(arg1, Val::Symbolic(_))
                 {
@@ -3229,7 +3230,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         crate::primop_util::materialize_overlays(value, solver, *info)?;
                     }
                 }
-                if !primop::sym_bits::supports_variadic(*f) {
+                if !primop::sym_bits::supports_variadic(*f, &args, solver) {
                     for value in &mut args {
                         primop::sym_bits::concretize(value, solver, *info)?;
                     }
