@@ -15,18 +15,13 @@ pub(super) fn known_mismatch_rules() -> Vec<Value> {
 }
 
 fn mismatch_key(generated: &Generated, observation: &Value) -> Value {
-    let levels = match generated.satp >> 60 {
-        8 => 3,
-        9 => 4,
-        _ => panic!("不支持的分页模式"),
-    };
     let ptes: Vec<_> = generated
         .pte_addresses
         .iter()
         .enumerate()
         .map(|(index, address)| {
             let word = generated.writes.iter().find(|word| word.address == *address).expect("实际 PTE 不在初始化表");
-            json!({"level":levels - 1 - index,"address":address,"value":format!("0x{:016x}",word.value)})
+            json!({"level":generated.levels - 1 - index,"address":address,"value":format!("0x{:016x}",word.value)})
         })
         .collect();
     json!({"ptes":ptes,"xs_cause":observation["xs_cause"],"nemu_cause":observation["nemu_cause"],"isla_consistent_side":observation["isla_consistent_side"]})
@@ -44,28 +39,13 @@ fn reported_xs_ppn_fault(sample: &Sample, generated: &Generated, platform: &Plat
     {
         return false;
     }
-    let levels = match generated.satp >> 60 {
-        8 => 3,
-        9 => 4,
-        _ => panic!("不支持的分页模式"),
-    };
     let status = &sample.pre_registers["mstatus"]["struct"]["bits"]["bits"];
     let status = u64::from_str_radix(status.as_str().expect("mstatus 位串缺失"), 2).unwrap();
     let privilege = sample.pre_registers["cur_privilege"]["enum"].as_str().unwrap();
     for (index, address) in generated.pte_addresses.iter().enumerate() {
-        let level = levels - 1 - index;
+        let level = generated.levels - 1 - index;
         let pte = RiscvPte { bits: generated.writes.iter().find(|word| word.address == *address).unwrap().value };
-        let nonleaf = !(pte.has_read() || pte.has_write() || pte.has_execute());
-        let n = pte.bits >> 63 != 0;
-        let invalid = !pte.is_valid()
-            || (pte.has_write() && !pte.has_read())
-            || pte.bits & (0x1f << 54 | 3 << 61) != 0
-            || (!platform.isa.svrsw60t59b && pte.bits & (3 << 59) != 0)
-            || if platform.isa.standard_paging {
-                (nonleaf && pte.bits & (0xd0 | 1 << 63) != 0) || (n && (level != 0 || pte.ppn() & 15 != 8))
-            } else {
-                n
-            };
+        let (invalid, nonleaf) = platform.isa.pte_kind(&pte, level, generated.menvcfg);
         if invalid || (nonleaf && level == 0) {
             return false;
         }
@@ -82,12 +62,13 @@ fn reported_xs_ppn_fault(sample: &Sample, generated: &Generated, platform: &Plat
             Access::Load => pte.has_read() || (pte.has_execute() && status & (1 << 19) != 0),
             Access::Store => pte.has_write(),
         };
-        // 当前平台固定禁用硬件 A/D 更新；按规范顺序只接受第 6–9 步的 PF。
-        let permission_failure = privilege_failure
-            || !permission
-            || pte.bits & (1 << 6) == 0
-            || (generated.instruction.access == Access::Store && pte.bits & (1 << 7) == 0);
-        return permission_failure && pte.bits & (0xff << 46) != 0;
+        // 只接受访问权限或软件 A/D 引起的 PF。
+        let hardware_ad = platform.isa.svadu && generated.menvcfg & (1 << 61) != 0;
+        let ad_failure = !hardware_ad
+            && (pte.bits & (1 << 6) == 0
+                || (generated.instruction.access == Access::Store && pte.bits & (1 << 7) == 0));
+        return (privilege_failure || !permission || ad_failure)
+            && pte.ppn() >= 1 << platform.harness.xs_leaf_ppn_bits();
     }
     false
 }
@@ -207,7 +188,17 @@ pub(super) fn observe_run(
             || super::super::testcase::FAILURE_REASONS.iter().any(|reason| symbol == format!("fail_{reason}_trap")),
         "NEMU 未到登记出口"
     );
-    let nemu_agrees = symbol == "good_trap_ins";
+    let s_return = symbols.get("s_return").copied();
+    let payload_cause = |cause, mepc| {
+        // 真 S 态正常指令通过固定的 ecall 回到 M 态检查程序。
+        if expected_cause == 0 && cause == 9 && s_return.is_some() && s_return == mepc {
+            0
+        } else {
+            cause
+        }
+    };
+    let nemu_cause = payload_cause(last["mcause"].as_u64().expect("独立 NEMU 缺少 cause"), last["mepc"].as_u64());
+    let nemu_agrees = symbol == "good_trap_ins" && nemu_cause == expected_cause;
     let mut xs_agrees = if result["agree"] == true {
         Some(true)
     } else if result["bucket"] == "xs!=expected" {
@@ -221,13 +212,19 @@ pub(super) fn observe_run(
             .captures(log)
             .map(|c| u64::from_str_radix(&c[1], 16).unwrap())
     } else {
-        let refs = Regex::new(r"ECFG3_REF pc=0x[0-9a-f]+ mcause=(\d+)").unwrap();
+        let refs =
+            Regex::new(r"ECFG3_REF pc=0x[0-9a-f]+ mcause=(\d+)(?: mtval=0x[0-9a-f]+ mepc=0x([0-9a-f]+))?").unwrap();
         let last_ref = refs.captures_iter(log).last().expect("缺少参考寄存器观测");
-        Some(last_ref[1].parse::<u64>().unwrap())
+        let mepc = last_ref.get(2).map(|pc| u64::from_str_radix(pc.as_str(), 16).unwrap());
+        Some(payload_cause(last_ref[1].parse::<u64>().unwrap(), mepc))
     };
     let guides = Regex::new(r"ECFG3_GUIDE force=1 cause=(\d+)").unwrap();
     if let Some(guide) = guides.captures_iter(log).last() {
-        xs_cause = Some(guide[1].parse().unwrap());
+        let guide_cause = guide[1].parse().unwrap();
+        // 成功出口已验证固定返回点；该 ecall 也可能在 guided 记录中出现。
+        if !(expected_cause == 0 && s_return.is_some() && guide_cause == 9 && xs_cause == Some(0)) {
+            xs_cause = Some(guide_cause);
+        }
     }
     if xs_cause.is_some() && xs_cause != Some(expected_cause) {
         xs_agrees = Some(false);
@@ -239,7 +236,7 @@ pub(super) fn observe_run(
         (Some(false), true) => "nemu",
         (Some(false), false) => "neither",
     };
-    json!({"xs_cause":xs_cause,"nemu_cause":last["mcause"],"isla_consistent_side":side,
+    json!({"xs_cause":xs_cause,"nemu_cause":nemu_cause,"isla_consistent_side":side,
         "native_exit_symbol":symbol,"native_guided_exec":false,"native_result":last,
         "xs_result_observed":matches!(result["bucket"].as_str().unwrap(),"agree"|"xs!=expected")})
 }
@@ -261,13 +258,16 @@ pub(super) fn finish_result(
         "isla_consistent_side":"unobserved","mismatch":{"filtered":false,"known_rule":null,"group_key":null},
         "prestate_context":{"privilege":privilege,"effective_privilege":privilege,"sum":status&(1<<18)!=0,"mxr":status&(1<<19)!=0,"mprv":false,"mpp":(status>>11)&3}});
     result.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
-    if matches!(result["bucket"].as_str().unwrap(), "timeout" | "limit" | "framework-abort" | "other-failure") {
+    if !super::classify::requires_observation(&result) {
         return result;
     }
     let observation = observe_run(symbols, generated.expected.cause, &result, trace, log);
     result.as_object_mut().unwrap().extend(observation.as_object().unwrap().clone());
     result["agree"] = json!(result["agree"] == true && observation["isla_consistent_side"] == "both");
     if result["agree"] != true {
+        if result["bucket"] == "agree" {
+            result["bucket"] = json!("three-way-mismatch");
+        }
         let mut table = MismatchTable::new(&known_mismatch_rules());
         result["mismatch"] = table.record(sample, generated, platform, &observation, id);
         result["mismatch_summary"] = table.summary();

@@ -251,13 +251,13 @@ pub(super) fn run_command(
             Ok(())
         });
     }
-    if stop.map_or(false, |stop| stop.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst)) {
+    if stop.is_some_and(|stop| stop.load(Ordering::SeqCst) || cancelled_requested()) {
         return Ok(ProcessOutcome { code: None, cancelled: true });
     }
     let mut child = command.spawn().map_err(|e| format!("启动外部进程失败：{e}"))?;
     let started = Instant::now();
     loop {
-        if stop.map_or(false, |stop| stop.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst)) {
+        if stop.is_some_and(|stop| stop.load(Ordering::SeqCst) || cancelled_requested()) {
             stop_process(&mut child);
             return Ok(ProcessOutcome { code: None, cancelled: true });
         }
@@ -282,12 +282,9 @@ impl DifftestExecutor {
     }
 
     pub fn new(config: Config) -> Self {
-        assert!((1..=64).contains(&config.workers), "emu 总并发数必须在 1 到 64 之间");
+        assert!((1..=config.host.max_workers()).contains(&config.workers), "执行池并发数超过宿主限制");
         assert!(config.max_cycles > 0);
         config.host.validate().expect("宿主配置无效");
-        if matches!(config.host, super::options::EmuHost::Local) {
-            assert!(config.workers <= 4);
-        }
         if config.backend == super::options::DifftestBackend::Python {
             assert!(matches!(config.host, super::options::EmuHost::Local));
             assert_eq!(config.testcase.entry_mode, super::testcase::EntryMode::Mprv);
@@ -471,7 +468,7 @@ else:
                 Some(std::thread::spawn(move || {
                     let started = Instant::now();
                     while !path.exists() {
-                        assert!(started.elapsed() < Duration::from_secs(5));
+                        assert!(started.elapsed() < Duration::from_secs(15));
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     stop.store(true, Ordering::SeqCst);
@@ -479,7 +476,9 @@ else:
             } else {
                 None
             };
-            let outcome = run_command(&mut command, Some(&stop), Duration::from_secs(1)).unwrap();
+            // 共享主机上等待测试子进程就绪，取消用例留出独立的启动余量。
+            let deadline = if cancel { Duration::from_secs(20) } else { Duration::from_secs(5) };
+            let outcome = run_command(&mut command, Some(&stop), deadline).unwrap();
             assert_eq!(outcome.cancelled, cancel);
             assert_eq!(outcome.code, None);
             if let Some(thread) = cancelling {

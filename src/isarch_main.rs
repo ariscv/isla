@@ -511,7 +511,7 @@ fn isla_main() -> i32 {
         "<number>",
     );
     opts.optopt("", "executor", "campaign 执行器：model 或 difftest，默认 model", "<executor>");
-    opts.optopt("", "difftest-workers", "执行池并发数，默认 4；本机上限 4，远端由 scheduler QoS 预约", "<number>");
+    opts.optopt("", "difftest-workers", "执行池并发数，本机默认且最多 4，scheduler 固定 1", "<number>");
     opts.optopt("", "difftest-backend", "差分后端：rust（默认）或 python（显式备份）", "<backend>");
     opts.optopt("", "difftest-host", "emu 执行位置：local（默认）或 scheduler", "<host>");
     opts.optopt("", "difftest-scheduler", "已有 scheduler/scripts/run_remote.py 入口", "<path>");

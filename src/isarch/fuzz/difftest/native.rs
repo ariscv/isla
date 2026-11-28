@@ -1,6 +1,6 @@
 //! Rust 原生差分链：L1 构建、宿主执行、日志分类和三方判定，不经过 Python 或样本 JSON 往返。
 use super::super::{io, options::EmuHost, testcase};
-use super::{classify::classify_log, failure_result, host, observe::finish_result, Config, CANCELLED};
+use super::{cancelled_requested, classify::classify_log, failure_result, host, observe::finish_result, Config};
 use isla_lib::executor::samples::Sample;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -45,12 +45,12 @@ pub(super) fn run(config: &Config, host: &EmuHost, index: usize, sample: &Sample
     std::fs::create_dir(&directory).expect("差分输入目录必须全新，禁止覆盖既有证据");
     let directory = std::fs::canonicalize(directory).unwrap();
     let execute = || -> Result<Value, String> {
-        if stop.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst) {
+        if stop.load(Ordering::SeqCst) || cancelled_requested() {
             return Ok(failure_result(sample.sample_id, "cancelled", "批次已取消".into()));
         }
         let profile = read_json(&config.profile);
         let lock = read_json(&config.lock);
-        let files = read_json(&config.files);
+        let files = if matches!(host, EmuHost::Local) { read_json(&config.files) } else { Value::Null };
         verify_profile(&profile, &lock);
         let platform: testcase::Platform = serde_json::from_value(profile.clone()).expect("平台描述协议错误");
         let generated = testcase::generate(sample, &platform, config.testcase.entry_mode)?;
@@ -73,9 +73,9 @@ pub(super) fn run(config: &Config, host: &EmuHost, index: usize, sample: &Sample
         let classified =
             classify_log(&log, probe.outcome.code, &built.symbols, Some(&actual_hash), Some(&expected_hash));
         let trace_path = directory.join("native-nemu-trace.jsonl");
-        let trace = if trace_path.exists() {
+        let trace = if super::classify::requires_observation(&classified) {
             std::fs::read_to_string(&trace_path)
-                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("读取独立 NEMU 追踪失败：{e}"))?
                 .lines()
                 .map(|line| serde_json::from_str(line).expect("独立 NEMU 追踪 JSON 损坏"))
                 .collect::<Vec<Value>>()
@@ -92,10 +92,7 @@ pub(super) fn run(config: &Config, host: &EmuHost, index: usize, sample: &Sample
     };
     let result = match execute() {
         Ok(result) => result,
-        Err(reason) => {
-            let cancelled = stop.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst);
-            failure_result(sample.sample_id, if cancelled { "cancelled" } else { "worker-error" }, reason)
-        }
+        Err(reason) => failure_result(sample.sample_id, "worker-error", reason),
     };
     io::write_json(&directory.join("result.json"), &result);
     result

@@ -1,6 +1,7 @@
 /* 原 SO 只读转发；在真实 emu 初始化后的 payload 前 fork，子进程独立执行 NEMU。 */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,6 +25,7 @@ static void native(uint64_t *before) {
   void (*copy)(void *,bool,bool)=dlsym(original(),"difftest_regcpy");
   void (*mem)(uint64_t,void *,size_t,bool)=dlsym(original(),"difftest_memcpy");
   void (*exec)(uint64_t)=dlsym(original(),"difftest_exec");
+  if (!copy || !mem || !exec) _exit(5);
   uint64_t state[175];copy(state,false,false);
   FILE *f=fopen("native-nemu-trace.jsonl","wx");if(!f)_exit(5);
   uint64_t *csr=dlsym(original(),"csr_array");if(csr)fprintf(f,"{\"event\":\"csr\",\"mnstatus\":%lu}\n",csr[0x744]);
@@ -37,7 +39,13 @@ static void native(uint64_t *before) {
   }
   fclose(f);_exit(6);
  }
- int status;waitpid(child,&status,0);fprintf(stderr,"ECFG3_NATIVE child_status=%d\n",status);
+ int status;
+ pid_t waited;
+ do {
+  waited=waitpid(child,&status,0);
+ } while(waited<0 && errno==EINTR);
+ if(waited!=child)abort();
+ fprintf(stderr,"ECFG3_NATIVE child_status=%d\n",status);
 }
 void difftest_regcpy(void *r,bool direction,bool restore){
  void (*call)(void *,bool,bool)=dlsym(original(),"difftest_regcpy");if(!call)abort();
@@ -46,7 +54,8 @@ void difftest_regcpy(void *r,bool direction,bool restore){
 }
 void difftest_guided_exec(void *g){
  uint64_t *s=g;fprintf(stderr,"ECFG3_GUIDE force=%u cause=%lu mtval=0x%lx\n",*(unsigned char*)g,s[1],s[2]);
- uint64_t state[175];void (*copy)(void *,bool,bool)=dlsym(original(),"difftest_regcpy");copy(state,false,false);native(state);
+ void (*copy)(void *,bool,bool)=dlsym(original(),"difftest_regcpy");if(!copy)abort();
+ uint64_t state[175];copy(state,false,false);native(state);
  void (*call)(void *)=dlsym(original(),"difftest_guided_exec");if(!call)abort();call(g);
 }
 

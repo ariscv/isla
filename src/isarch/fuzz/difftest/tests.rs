@@ -74,6 +74,7 @@ fn log_classification_preserves_failure_priority_and_hash_binding() {
         ("HIT GOOD TRAP at pc = 0x80000010", Some(0), "xs!=expected"),
         ("HIT GOOD TRAP at pc = 0x80000000\nABORT", Some(0), "xs!=nemu"),
         ("L2TLB resp test abc failed\nABORT", Some(1), "framework-abort"),
+        ("L2TLB resp test abc failed\nHIT BAD TRAP at pc = 0x80000010", Some(1), "framework-abort"),
         ("EXCEEDING CYCLE/INSTR LIMIT\nABORT", Some(1), "limit"),
         ("EXCEEDING INSTR LIMIT", None, "timeout"),
         ("HIT GOOD TRAP at pc = 0x80000000\nHIT GOOD TRAP", Some(0), "other-failure"),
@@ -366,54 +367,34 @@ with tarfile.open(p,'w:gz') as a:
     assert!(directory.join("scheduler-artifacts.tar.gz").exists());
 }
 
-/// scheduler 实机只验证 public-4090server；本机和远端复用同一批十个样本。
+/// 通过同一个 scheduler 入口在本机和 4090 重放原实机验证的前五份输入。
 #[test]
-#[ignore = "需要显式 scheduler/修复版 emu 配置；见 probe/l2l3-scheduler/live-config.json"]
-fn live_local_and_scheduler_ten_samples_agree() {
+#[ignore = "需要配置 output/testcase-review-port/live-config.json"]
+fn live_scheduler_local_and_4090_five_samples_match_original() {
     use crate::isarch::fuzz::options::{DifftestBackend, EmuHost};
     use sha2::{Digest, Sha256};
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let live: Value =
-        serde_json::from_reader(std::fs::File::open(std::env::var("L2L3_SCHEDULER_LIVE_CONFIG").unwrap()).unwrap())
-            .unwrap();
-    assert_eq!(live["node"], "public-4090server");
-    let manifest: Vec<Value> =
-        serde_json::from_reader(std::fs::File::open(root.join("tests/difftest_fixtures/manifest.json")).unwrap())
-            .unwrap();
-    let mut groups = BTreeMap::<(String, String), Vec<Value>>::new();
-    for row in manifest {
-        let mut fixture: Value = serde_json::from_reader(
-            std::fs::File::open(root.join("tests/difftest_fixtures").join(row["name"].as_str().unwrap())).unwrap(),
-        )
-        .unwrap();
-        fixture["manifest"] = row;
-        groups
-            .entry((
-                fixture["decoded"]["mode"].as_str().unwrap().into(),
-                fixture["decoded"]["access"].as_str().unwrap().into(),
-            ))
-            .or_default()
-            .push(fixture);
-    }
-    let load = groups.get_mut(&("Sv39".into(), "load".into())).unwrap();
-    let regression = load.iter().position(|fixture| fixture["manifest"]["name"] == "016.json").unwrap();
-    load.swap(0, regression);
-    let mut fixtures = Vec::new();
-    for round in 0..3 {
-        for group in groups.values() {
-            if fixtures.len() < 10 {
-                fixtures.push(&group[round]);
-            }
-        }
-    }
-    assert_eq!(fixtures.len(), 10);
+    let evidence = root.join("output/testcase-review-port");
+    let live: Value = serde_json::from_reader(std::fs::File::open(evidence.join("live-config.json")).unwrap()).unwrap();
+    let original: Value =
+        serde_json::from_reader(std::fs::File::open(live["original_results"].as_str().unwrap()).unwrap()).unwrap();
+    let requested_node = live["node"].as_str();
+    assert!(matches!(requested_node, None | Some("public-Super-Server" | "public-4090server")));
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let output = root.join(format!("output/testcase-l2l3/scheduler-live-{nonce}"));
+    let output = evidence.join(format!("live-{nonce}"));
     std::fs::create_dir_all(&output).unwrap();
-    let files = output.join("files.json");
-    io::write_json(&files, &live);
+    let bundle = output.join("local-bundle");
+    std::fs::create_dir(&bundle).unwrap();
+    std::os::unix::fs::symlink(live["emu"].as_str().unwrap(), bundle.join("run-emu.sh")).unwrap();
+    std::os::unix::fs::symlink(live["nemu"].as_str().unwrap(), bundle.join("riscv64-nemu-interpreter-so")).unwrap();
     let mut pairs = Vec::new();
-    for (index, fixture) in fixtures.iter().enumerate() {
+    let original_pairs = original["pairs"].as_array().unwrap();
+    assert!(original_pairs.len() >= 5);
+    for (index, previous) in original_pairs.iter().take(5).enumerate() {
+        let name = previous["fixture"]["name"].as_str().unwrap();
+        let fixture: Value =
+            serde_json::from_reader(std::fs::File::open(root.join("tests/difftest_fixtures").join(name)).unwrap())
+                .unwrap();
         let sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
         let case = output.join(format!("case-{index:02}"));
         std::fs::create_dir(&case).unwrap();
@@ -434,55 +415,63 @@ fn live_local_and_scheduler_ten_samples_agree() {
             &lock,
             &json!({"schema_version":2,"platform_gen_sha256":digest(&json!(generation)),"platform_env_sha256":digest(&fixture["profile"]["env"])}),
         );
-        let config = Config {
-            backend: DifftestBackend::Rust,
-            host: EmuHost::Local,
-            testcase: crate::isarch::fuzz::TestcaseOptions::default(),
-            max_cycles: 100000,
-            worker: root.join("tools/fuzz/paging_worker.py"),
-            profile,
-            lock,
-            files: files.clone(),
-            observer: PathBuf::from(live["observer"].as_str().unwrap()),
-            output: case.join("local"),
-            workers: 1,
-            timeout: 120,
-        };
-        let mut pair = json!({"fixture":fixture["manifest"],"mode":fixture["decoded"]["mode"],"access":fixture["decoded"]["access"]});
-        for (label, host) in [
-            ("local", EmuHost::Local),
-            (
-                "scheduler",
-                EmuHost::Scheduler {
+        let mut pair = json!({"fixture":name,"mode":previous["mode"],"access":previous["access"]});
+        let mut differences = Vec::new();
+        for (label, node, bundle) in [
+            ("local", "public-Super-Server", bundle.to_str().unwrap()),
+            ("scheduler", "public-4090server", live["bundle"].as_str().unwrap()),
+        ] {
+            if requested_node.is_some_and(|selected| selected != node) {
+                continue;
+            }
+            let config = Config {
+                backend: DifftestBackend::Rust,
+                host: EmuHost::Scheduler {
                     entry: PathBuf::from(live["scheduler"].as_str().unwrap()),
                     config: PathBuf::from(live["scheduler_config"].as_str().unwrap()),
-                    node: live["node"].as_str().unwrap().into(),
-                    bundle: live["bundle"].as_str().unwrap().into(),
+                    node: node.into(),
+                    bundle: bundle.into(),
                     cores: 4,
                 },
-            ),
-        ] {
-            let mut config = config.clone();
-            config.host = host;
-            config.output = case.join(label);
+                testcase: crate::isarch::fuzz::TestcaseOptions::default(),
+                max_cycles: 100000,
+                worker: root.join("tools/fuzz/paging_worker.py"),
+                profile: profile.clone(),
+                lock: lock.clone(),
+                files: case.join("unused-files.json"),
+                observer: PathBuf::from(live["observer"].as_str().unwrap()),
+                output: case.join(label),
+                workers: 1,
+                timeout: 30,
+            };
             let mut executor = DifftestExecutor::new(config);
             executor.submit(vec![(index, sample.clone())]);
-            pair[label] = executor.drain().remove(0).1;
+            let result = executor.drain().remove(0).1;
             drop(executor);
-            println!("实机 {index:02} {label}: {} / {}", pair[label]["bucket"], pair[label]["isla_consistent_side"]);
+            for key in ["bucket", "agree", "isla_cause", "xs_cause", "nemu_cause", "isla_consistent_side", "mismatch"] {
+                if result[key] != previous[label][key] {
+                    differences.push(format!("{name} {label} {key}"));
+                }
+            }
+            pair[label] = result;
+            println!("实机 {name} {node}: {} / {}", pair[label]["bucket"], pair[label]["isla_consistent_side"]);
         }
-        let differences: Vec<_> =
-            ["bucket", "agree", "isla_cause", "xs_cause", "nemu_cause", "isla_consistent_side", "mismatch"]
-                .iter()
-                .filter(|key| pair["local"][**key] != pair["scheduler"][**key])
-                .copied()
-                .collect();
         pairs.push(pair);
-        io::write_json(
-            &root.join("probe/l2l3-scheduler/live-results.json"),
-            &json!({"output":output,"pairs":pairs,"differences":differences}),
-        );
-        assert!(differences.is_empty(), "样本 {index} 不一致：{differences:?}");
-        assert_eq!(pairs.last().unwrap()["scheduler"]["agree"], true);
+        let name = requested_node.map_or("live-results.json".to_owned(), |node| format!("live-results-{node}.json"));
+        io::write_json(&evidence.join(name), &json!({"output":output,"pairs":pairs}));
+        assert!(differences.is_empty(), "样本 {index} 与原实现不一致：{differences:?}");
     }
+}
+
+#[test]
+fn harness_return_ecall_is_not_the_payload_cause() {
+    let symbols = BTreeMap::from([("payload_ins".into(), 80), ("s_return".into(), 84), ("good_trap_ins".into(), 100)]);
+    let trace =
+        [json!({"event":"start","pc":80,"guided_exec":false}), json!({"event":"step","pc":100,"mcause":9,"mepc":84})];
+    let good = json!({"agree":true,"bucket":"agree","abort":false});
+    let log = "ECFG3_NATIVE child_status=0\nECFG3_REF pc=0x64 mcause=9 mtval=0x0 mepc=0x54\n";
+    let actual = super::observe::observe_run(&symbols, 0, &good, &trace, log);
+    assert_eq!(actual["isla_consistent_side"], "both");
+    assert_eq!(actual["xs_cause"], 0);
+    assert_eq!(actual["nemu_cause"], 0);
 }

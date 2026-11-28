@@ -1,6 +1,6 @@
 //! 本机直接运行；远端仅通过已有 scheduler 入口、节点配置与取数接口运行。
 use super::super::{io, options::EmuHost, testcase::Built};
-use super::{run_command, Config, ProcessOutcome, CANCELLED};
+use super::{cancelled_requested, run_command, Config, ProcessOutcome};
 use serde_json::{json, Value};
 use std::{
     path::Path,
@@ -99,16 +99,21 @@ pub(super) fn run(
             command.stdout(log.try_clone().unwrap()).stderr(log).stdin(Stdio::null());
             // 使用 scheduler 公布的 stop 文件协议，允许入口完成清理及写出 ended.json。
             let done = AtomicBool::new(false);
+            let deadline_reached = AtomicBool::new(false);
             let transport = std::thread::scope(|scope| {
                 scope.spawn(|| {
                     while !done.load(Ordering::SeqCst) {
-                        if (stop.load(Ordering::SeqCst) || CANCELLED.load(Ordering::SeqCst)) && run.is_dir() {
+                        let cancelled = stop.load(Ordering::SeqCst) || cancelled_requested();
+                        let timed_out = started.elapsed() > Duration::from_secs(config.timeout + 60);
+                        if (cancelled || timed_out) && run.is_dir() {
+                            deadline_reached.store(timed_out && !cancelled, Ordering::SeqCst);
                             std::fs::File::create(run.join("stop")).expect("写 scheduler 停止请求失败");
+                            break;
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
                 });
-                let result = run_command(&mut command, None, Duration::from_secs(config.timeout + 600));
+                let result = run_command(&mut command, None, Duration::from_secs(config.timeout + 120));
                 done.store(true, Ordering::SeqCst);
                 result
             })?;
@@ -122,15 +127,12 @@ pub(super) fn run(
             assert_eq!(rows.len(), 1, "单次 emu 必须对应唯一 scheduler 结果");
             let result = &rows[0];
             io::write_json(&directory.join("scheduler-result.json"), result);
-            if result["execution_confirmed"] != true || result.get("infrastructure_error").is_some() {
+            if result["execution_confirmed"] != true
+                || !result["infrastructure_error"].is_null()
+                || !result["config_error"].is_null()
+                || !result["state_db_error"].is_null()
+            {
                 return Err(format!("scheduler 执行证据未确认：{result}"));
-            }
-            if result["cancelled"] == true {
-                return Ok(Probe {
-                    outcome: ProcessOutcome { code: None, cancelled: true },
-                    command: json!(arguments),
-                    elapsed: started.elapsed().as_secs_f64(),
-                });
             }
             if !result["problem"].is_null() || result["error_count"].as_u64().expect("scheduler 缺少日志错误计数") > 0
             {
@@ -145,6 +147,31 @@ pub(super) fn run(
                 .is_empty()
             {
                 return Err("scheduler 仍有未确认的旧 attempt，不能把最终结果当成整体已清理".into());
+            }
+            if result["cancelled"] == true {
+                if deadline_reached.load(Ordering::SeqCst) {
+                    return Err("scheduler 到达调度外限后已取消，见 scheduler.log".into());
+                }
+                return Ok(Probe {
+                    outcome: ProcessOutcome { code: None, cancelled: true },
+                    command: json!(arguments),
+                    elapsed: started.elapsed().as_secs_f64(),
+                });
+            }
+            let code = result["return_code"].as_i64().expect("scheduler 缺少退出码");
+            let timed_out = result["timed_out"] == true;
+            assert!(!timed_out || code == 124, "scheduler 超时证据与退出码不一致");
+            let probe = Probe {
+                outcome: ProcessOutcome { code: (!timed_out).then_some(code), cancelled: false },
+                command: json!(arguments),
+                elapsed: result["elapsed_seconds"].as_f64().expect("scheduler 缺少执行耗时"),
+            };
+            if result["local"] == true {
+                let console = Path::new(result["client_log"].as_str().expect("scheduler 缺少本机日志路径"));
+                assert!(console.starts_with(run.join("clients")), "scheduler 本机日志不在本次运行目录");
+                std::fs::copy(console, directory.join("difftest.log"))
+                    .map_err(|e| format!("读取 scheduler 本机完整日志失败：{e}"))?;
+                return Ok(probe);
             }
             let job = result["job_id"].as_str().expect("scheduler 缺少 job_id");
             let attempt = result["attempt_id"].as_str().expect("scheduler 缺少 attempt_id");
@@ -189,12 +216,7 @@ pub(super) fn run(
                     return Err("scheduler 归档取数失败".into());
                 }
             }
-            let code = result["return_code"].as_i64().expect("scheduler 缺少退出码");
-            Ok(Probe {
-                outcome: ProcessOutcome { code: if code == 124 { None } else { Some(code) }, cancelled: false },
-                command: json!(arguments),
-                elapsed: result["elapsed_seconds"].as_f64().expect("scheduler 缺少执行耗时"),
-            })
+            Ok(probe)
         }
     }
 }

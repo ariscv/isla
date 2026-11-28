@@ -3,6 +3,10 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+pub(super) fn requires_observation(result: &Value) -> bool {
+    matches!(result["bucket"].as_str().unwrap(), "agree" | "xs!=expected" | "xs!=nemu")
+}
+
 pub(super) fn classify_log(
     log: &str,
     returncode: Option<i64>,
@@ -47,10 +51,10 @@ pub(super) fn classify_log(
         "limit"
     } else if !hash_matches {
         "other-failure"
-    } else if hit_count == 1 && reason.is_some() {
-        "xs!=expected"
     } else if l2 {
         "framework-abort"
+    } else if hit_count == 1 && reason.is_some() {
+        "xs!=expected"
     } else if abort {
         "xs!=nemu"
     } else if agree {

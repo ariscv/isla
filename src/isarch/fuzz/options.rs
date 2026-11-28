@@ -45,6 +45,14 @@ pub enum EmuHost {
     Scheduler { entry: PathBuf, config: PathBuf, node: String, bundle: String, cores: usize },
 }
 impl EmuHost {
+    pub(super) fn max_workers(&self) -> usize {
+        match self {
+            Self::Local => 4,
+            // 每个调用拥有一个独立 controller；同一节点只能有一个 owner。
+            Self::Scheduler { .. } => 1,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if let Self::Scheduler { entry, config, node, bundle, cores } = self {
             if !entry.is_file() || !config.is_file() || node.is_empty() || *cores == 0 {
@@ -145,11 +153,6 @@ impl Options {
                         let path = matches.opt_str(name).map(PathBuf::from).unwrap_or(default);
                         std::fs::canonicalize(&path).map_err(|error| format!("--{name}: {error}（{}）", path.display()))
                     };
-                    let workers = matches
-                        .opt_str("difftest-workers")
-                        .unwrap_or_else(|| "4".into())
-                        .parse::<usize>()
-                        .map_err(|e| e.to_string())?;
                     let timeout = matches
                         .opt_str("difftest-timeout")
                         .unwrap_or_else(|| "120".into())
@@ -196,14 +199,15 @@ impl Options {
                         Some(_) => return Err("--difftest-host 必须为 local 或 scheduler".into()),
                     };
                     host.validate()?;
-                    if !(1..=64).contains(&workers)
-                        || !(1..=600).contains(&timeout)
-                        || matches!(host, EmuHost::Local) && workers > 4
-                    {
-                        return Err(
-                            "执行池并发为 1..64，本机 emu 不超过 4，单例超时为 1..600 秒；远端由 scheduler QoS 预约"
-                                .into(),
-                        );
+                    let max_workers = host.max_workers();
+                    let workers = matches
+                        .opt_str("difftest-workers")
+                        .map(|value| value.parse::<usize>())
+                        .transpose()
+                        .map_err(|e| e.to_string())?
+                        .unwrap_or(max_workers);
+                    if !(1..=max_workers).contains(&workers) || !(1..=600).contains(&timeout) {
+                        return Err(format!("当前宿主并发为 1..{max_workers}，单例超时为 1..600 秒"));
                     }
                     if backend == DifftestBackend::Python && !matches!(host, EmuHost::Local) {
                         return Err("Python 备份后端只支持本机".into());
@@ -220,18 +224,27 @@ impl Options {
                     if backend == DifftestBackend::Python && testcase.entry_mode != super::testcase::EntryMode::Mprv {
                         return Err("Python 备份后端只支持 mprv 入口".into());
                     }
+                    let worker_default = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/fuzz/paging_worker.py");
+                    let worker = if backend == DifftestBackend::Python {
+                        path("difftest-worker", worker_default)?
+                    } else {
+                        worker_default
+                    };
+                    let files_default = base.join("files.json");
+                    let files = if matches!(host, EmuHost::Local) {
+                        path("difftest-files", files_default)?
+                    } else {
+                        files_default
+                    };
                     Some(super::difftest::Config {
                         backend,
                         host,
                         testcase,
                         max_cycles,
-                        worker: path(
-                            "difftest-worker",
-                            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/fuzz/paging_worker.py"),
-                        )?,
+                        worker,
                         profile: path("difftest-profile", base.join("profile.json"))?,
                         lock: path("difftest-lock", base.join("profile.lock.json"))?,
-                        files: path("difftest-files", base.join("files.json"))?,
+                        files,
                         observer: path("difftest-observer", base.join("nemu_native_observer.so"))?,
                         output: PathBuf::from(required("fuzz-output")?).join("difftest"),
                         workers,
