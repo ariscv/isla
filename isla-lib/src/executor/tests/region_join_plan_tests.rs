@@ -594,3 +594,87 @@ fn region_exit_fold_keeps_missing_guarded_check_before_end() {
     assert_eq!(error.rejection_reason(), Some(SpeculativeRejectReason::IncompatibleState));
     solver.rollback_transaction(transaction);
 }
+
+#[test]
+fn fold_guard_factor_bounds_value_and_keeps_full_reachability() {
+    use smtlib::Exp::{And, Eq, Neq, Not, Var};
+    let mut shared = empty_shared_state();
+    let saved = shared.symtab.intern("zfold_value");
+    let mut frame = make_frame(vec![Instr::Goto(1), Instr::Copy(Loc::Id(RETURN), Exp::Id(saved), info()), Instr::End]);
+    frame.vars_mut().insert(saved, UVal::Init(Val::Bits(B64::new(0, 8))));
+    let region = Arc::new(Region {
+        branch_pc: 0,
+        has_back_edge: false,
+        join: RegionPoint::Instruction(1),
+        nodes: Default::default(),
+        kind: RegionKind::Reconvergent,
+        local_variables: Default::default(),
+    });
+    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let mut base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, &state, info());
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let p = solver.declare_const(smtlib::Ty::Bool, info());
+    let q = solver.declare_const(smtlib::Ty::Bool, info());
+    let r = solver.declare_const(smtlib::Ty::Bool, info());
+    let and = |a, b| And(Box::new(a), Box::new(b));
+    let not = |a| Not(Box::new(a));
+    let bit = |x| smtlib::bits64(x, 8);
+    cost::make_mut(&mut base.local_state).speculative_access.as_mut().unwrap().guard = Some(and(Var(p), Var(p)));
+
+    for complementary in [true, false] {
+        let tx = solver.start_transaction();
+        let left_branch = solver.new_logical_arm(None);
+        let right_branch = solver.new_logical_arm(None);
+        let mut left = branch_arm(&base, 1, Var(q), left_branch);
+        let other = if complementary { not(Var(q)) } else { and(not(Var(q)), Var(r)) };
+        let mut right = branch_arm(&base, 1, other, right_branch);
+        left.vars_mut().insert(saved, UVal::Init(Val::Bits(B64::new(1, 8))));
+        right.vars_mut().insert(saved, UVal::Init(Val::Bits(B64::new(2, 8))));
+        let merged = region_merge::fold_exit_frontiers(
+            left,
+            right,
+            &mut None,
+            &base,
+            &region,
+            &state,
+            &shared,
+            &mut solver,
+            info(),
+        )
+        .unwrap();
+        let UVal::Init(Val::Symbolic(value)) = merged.vars()[&saved] else {
+            panic!("必须生成带守卫的位向量")
+        };
+        let reach = merged.local_state.speculative_access.as_ref().unwrap().guard.as_ref().unwrap();
+        for parent in [false, true] {
+            for branch in [false, true] {
+                for extra in [false, true] {
+                    let literal = |s, positive| if positive { Var(s) } else { not(Var(s)) };
+                    let input = and(and(literal(p, parent), literal(q, branch)), literal(r, extra));
+                    let live = parent && (branch || complementary || extra);
+                    let invalid_reach = if live { not(reach.clone()) } else { reach.clone() };
+                    assert!(solver.check_sat_with(&and(input.clone(), invalid_reach), info()).is_unsat().unwrap());
+                    if live {
+                        let absolute = and(Var(p), Var(q));
+                        let old = smtlib::Exp::Ite(Box::new(absolute), Box::new(bit(1)), Box::new(bit(2)));
+                        assert!(solver
+                            .check_sat_with(&and(input.clone(), Neq(Box::new(Var(value)), Box::new(old))), info())
+                            .is_unsat()
+                            .unwrap());
+                    }
+                    if !parent && branch {
+                        // 在 P 外观察定义本身，以确认是否真正移除了值选择的公共前提。
+                        let expected = if complementary { 1 } else { 2 };
+                        assert!(solver
+                            .check_sat_with(&and(input, Eq(Box::new(Var(value)), Box::new(bit(expected)))), info())
+                            .is_sat()
+                            .unwrap());
+                    }
+                }
+            }
+        }
+        solver.rollback_transaction(tx);
+    }
+}

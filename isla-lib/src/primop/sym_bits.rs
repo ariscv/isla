@@ -650,11 +650,11 @@ pub(crate) fn merge<B: BV>(
         if len == 0 {
             return Ok(Val::Bits(B::zeros(0)));
         }
-        return Ok(Val::Symbolic(solver.define_bitvector(word.low(len), info)));
+        return Ok(Val::Symbolic(solver.define_join(word.low(len), true, info)));
     }
     let cap = word.cap;
-    let len = solver.define_const(word.len, info);
-    let data = solver.define_bitvector(word.data, info);
+    let len = solver.define_join(word.len, false, info);
+    let data = solver.define_join(word.data, true, info);
     Ok(Val::SymBits { data, len, cap })
 }
 

@@ -1,13 +1,17 @@
 //! 常量绑定保存定义时的表达式，首次取值时化简并保留结果。
 use super::{finite_domain::ground, Ast, Context, Z3_ast, Z3_dec_ref, Z3_get_sort, Z3_inc_ref, Z3_sort};
 use crate::executor::program_control::stopping;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
+use std::rc::Rc;
 
 pub(super) struct ConstBinding<'ctx> {
     ctx: &'ctx Context,
     value: Cell<Z3_ast>,
     pending: Cell<bool>,
     replay_ast: Option<Ast<'ctx>>,
+    identity: OnceCell<Rc<()>>,
+    pub(super) choice_relation: Option<Ast<'ctx>>,
+    pub(super) join_guard: Option<super::join_selection::JoinSelector<'ctx>>,
     pub(super) join_choice: Option<super::join_selection::JoinChoice<'ctx>>,
 }
 
@@ -23,11 +27,22 @@ impl<'ctx> ConstBinding<'ctx> {
             value: Cell::new(value.z3_ast),
             pending: Cell::new(pending),
             replay_ast,
+            identity: OnceCell::new(),
+            choice_relation: None,
+            join_guard: None,
             join_choice: None,
         };
         // 将 AST 引用移交给绑定，保存点移动绑定时也一并移交。
         std::mem::forget(value);
         binding
+    }
+
+    pub(super) fn identity(&self) -> Rc<()> {
+        Rc::clone(self.identity.get_or_init(|| Rc::new(())))
+    }
+
+    pub(super) fn has_identity(&self, identity: &Rc<()>) -> bool {
+        self.identity.get().is_some_and(|current| Rc::ptr_eq(current, identity))
     }
 
     pub(super) fn raw_ast(&self) -> Ast<'ctx> {

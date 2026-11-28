@@ -407,7 +407,14 @@ pub(super) fn merge<B: BV>(
                 v => Ok(v.clone()),
             }
         };
-        return build_ite_with(b, &dense(left, solver)?, &dense(right, solver)?, solver, info, merge_payload);
+        return build_ite_with::<B, false>(
+            b,
+            &dense(left, solver)?,
+            &dense(right, solver)?,
+            solver,
+            info,
+            merge_payload,
+        );
     }
     let common = lw.iter().zip(rw).take_while(|(l, r)| l == r).count();
     let mut writes = lw[..common].to_vec();

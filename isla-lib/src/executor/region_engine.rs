@@ -4,7 +4,7 @@ use super::stats::merge_diagnostics as diagnostics;
 use super::*;
 use crate::executor::stats::region_cost as cost;
 use crate::ir::regions::{Region, RegionPoint};
-use crate::primop_util::{build_ite_terms, merge_terms::MergeTerms, merge_val_mode, symbolic_terms};
+use crate::primop_util::{build_join_ite, merge_terms::MergeTerms, merge_val_mode, symbolic_terms};
 use std::borrow::Cow;
 
 mod dependencies;
@@ -805,34 +805,21 @@ fn prepare_state<'ir, B: BV>(
         return Err(incompatible());
     }
     let mut merged = base.clone();
-    if !Arc::ptr_eq(&left.memory, &right.memory) {
-        match (left.memory.ram_version(), right.memory.ram_version()) {
-            (None, None) => (),
-            (Some(a), Some(b)) => {
-                let version = if a == b {
-                    a
-                } else {
-                    use smtlib::Exp::{Ite, Var};
-                    let version =
-                        solver.define_const(Ite(Box::new(Var(condition)), Box::new(Var(a)), Box::new(Var(b))), info);
-                    cost::make_mut(&mut merged.local_state).ram_join =
-                        Some(Arc::new(super::region_merge::specialize::RamJoin { condition, version, a, b }));
-                    version
-                };
-                if merged.memory.ram_version() != Some(version) {
-                    merged.memory_mut().set_ram_version(version);
-                }
-            }
-            _ => panic!("同一分支区域的内存回调必须具有相同的版本契约"),
+    let (left_ram, right_ram) = (left.memory.ram_version(), right.memory.ram_version());
+    match (left_ram, right_ram) {
+        (Some(a), Some(b)) if a == b => {
+            // 两臂已选到同一个当前版本时，直接继承其内存快照。
+            merged.memory = left.memory.clone();
         }
-    } else {
-        merged.memory = left.memory.clone();
-    }
-    if left.memory.ram_version() == right.memory.ram_version() {
-        let join = left.local_state.ram_join.as_ref().or(right.local_state.ram_join.as_ref());
-        if join.is_some() {
-            cost::make_mut(&mut merged.local_state).ram_join = join.cloned();
+        (Some(a), Some(b)) => {
+            use smtlib::Exp::{Ite, Var};
+            let version =
+                solver.define_join(Ite(Box::new(Var(condition)), Box::new(Var(a)), Box::new(Var(b))), false, info);
+            merged.memory_mut().set_ram_version(version);
         }
+        (None, None) if Arc::ptr_eq(&left.memory, &right.memory) => merged.memory = left.memory.clone(),
+        (None, None) => (),
+        _ => panic!("同一分支区域的内存回调必须具有相同的版本契约"),
     }
     let lhs = left.local_state.speculative_access.as_ref().unwrap();
     let rhs = right.local_state.speculative_access.as_ref().unwrap();
@@ -884,10 +871,11 @@ fn prepare_state<'ir, B: BV>(
         };
         for name in names {
             let (left_slot, right_slot, base_slot) = (a.get(&name), b.get(&name), original.get(&name));
-            // 顶层出口保留已有的具体机器整数删除规则。
+            // 路径选边使已有候选槽具体化时，仍保留顶层出口可见的同一槽。
             if !lets
                 && name != RETURN
                 && both_at_end
+                && !matches!(base_slot, Some(UVal::Init(Val::Guarded(..))))
                 && matches!(
                     (left_slot, right_slot),
                     (Some(UVal::Init(Val::I64(_))), _) | (_, Some(UVal::Init(Val::I64(_))))
@@ -986,9 +974,10 @@ fn prepare_state<'ir, B: BV>(
                     && base.region_execution.as_ref().is_some_and(|execution| execution.catch_return.is_some()) =>
                 {
                     // 捕获后位置不活跃，但仍保留普通臂尚未初始化的位置。
-                    Ok(Val::Guarded(condition, Box::new((a.clone(), b.clone()))))
+                    let guard = solver.define_join(smtlib::Exp::Var(condition), false, info);
+                    Ok(Val::Guarded(guard, Box::new((a.clone(), b.clone()))))
                 }
-                (Val::I128(_), Val::I128(_)) => build_ite_terms(condition, a, b, solver, info),
+                (Val::I128(_), Val::I128(_)) => build_join_ite(condition, a, b, solver, info),
                 _ if state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values) => {
                     merge_val_mode::<B, true>(condition, a, b, solver, info)
                 }
@@ -1073,7 +1062,7 @@ fn prepare_state<'ir, B: BV>(
             register_value_enums(b, &shared.type_info, solver);
             let mut value_trace = diagnostics::enabled().then(diagnostics::ValueTrace::start);
             let merge = if region.has_back_edge && matches!((a, b), (Val::I128(_), Val::I128(_))) && a != b {
-                build_ite_terms
+                build_join_ite
             } else if state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values)
                 && (matches!(a, Val::MixedBits(_)) || matches!(b, Val::MixedBits(_)))
             {

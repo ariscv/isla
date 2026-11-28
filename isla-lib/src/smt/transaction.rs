@@ -169,6 +169,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let _ = &cost_scope;
 
         // 先翻译，非法符号不能留下半初始化的保存点或 Z3 scope。
+        let choice_guard = guard.as_ref().and_then(|exp| self.choice_guard(exp));
         let condition = guard.as_ref().map(|exp| self.translate_exp(exp));
         let lazy = self.lazy_condition_scopes();
         let token = SolverTransaction {
@@ -251,6 +252,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     Z3_solver_assert(self.ctx.z3_ctx, self.z3_solver, condition.z3_ast);
                 }
             }
+            self.transaction_choice_guards.push(choice_guard);
             self.transaction_condition_scopes.push(if lazy { Some(condition) } else { None });
             self.transaction_conditions.push(self.savepoints.last().unwrap().guard.clone().unwrap());
             if let Some(prefix) = &mut self.finite_prefix {
@@ -305,6 +307,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
             }
             self.transaction_conditions.pop().unwrap();
+            self.transaction_choice_guards.pop().unwrap();
         }
         self.clear_stashed_model();
         self.rewind_declarations(savepoint.declaration_undo_len);
@@ -403,6 +406,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 Z3_solver_push(self.ctx.z3_ctx, self.z3_solver)
             }
         }
+        self.transaction_choice_guards.push(self.choice_guard(condition));
         self.transaction_condition_scopes.push(deferred_ast);
         self.transaction_conditions.push(condition.clone());
         if let Some(prefix) = &mut self.finite_prefix {
@@ -442,6 +446,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         self.transaction_conditions.pop().unwrap();
+        self.transaction_choice_guards.pop().unwrap();
         self.guard_transaction_events(events_len, condition);
         self.clear_stashed_model();
         self.last_check_sat = false;
@@ -486,6 +491,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
             }
             self.transaction_conditions.pop().unwrap();
+            self.transaction_choice_guards.pop().unwrap();
             self.guard_transaction_events(savepoint.events_len, guard);
             // 已缓存的模型满足全部前提、活动臂条件与缓冲断言。
             // 撤去 g 并把 c 改为 g→c 只会弱化约束，同一见证仍然有效。
@@ -1051,6 +1057,7 @@ impl<B: BV> Solver<'_, B> {
                 .map(|(g, e)| g.as_ref().map_or(0, exp_heap_bytes) + event_heap_bytes(e))
                 .sum::<usize>()
             + self.transaction_condition_scopes.capacity() * size_of::<Option<Ast>>()
+            + self.transaction_choice_guards.capacity() * size_of::<Option<Ast>>()
             + self.transaction_conditions.capacity() * size_of::<Exp<Sym>>()
             + self.transaction_conditions.iter().map(exp_heap_bytes).sum::<usize>();
         SolverMemory { bytes, layers, model_caches: models, buffered_events_bytes, event_guard_bytes }

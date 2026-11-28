@@ -236,10 +236,9 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         }
 
         // 读值逐字节等于数组内容（小端拼接）
-        let read_prop = Exp::Eq(
-            Box::new(read_exp),
-            Box::new(smt_read_exp(self.memory_var, &array_addr, self.addr_size, u64::from(bytes))),
-        );
+        let version = solver.select_ram_for_read(self.memory_var);
+        let read_prop =
+            Exp::Eq(Box::new(read_exp), Box::new(smt_read_exp(version, &array_addr, self.addr_size, u64::from(bytes))));
 
         // 判死区域（W9）：追加以读地址为自由变量的 NOT(与判死区域并集重叠)
         // 约束；零判死区域返回 None，不加任何约束（默认全符号化语义不变）。

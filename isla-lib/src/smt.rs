@@ -2228,6 +2228,7 @@ pub struct Solver<'ctx, B> {
     transaction_conditions: Vec<Exp<Sym>>,
     // 与条件栈对齐：None 已创建 native scope；Some 持有创建时绑定的延迟 guard。
     transaction_condition_scopes: Vec<Option<Ast<'ctx>>>,
+    transaction_choice_guards: Vec<Option<Ast<'ctx>>>,
 }
 
 impl<B> Drop for Solver<'_, B> {
@@ -3102,6 +3103,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 last_committed_transaction: None,
                 transaction_conditions: Vec::new(),
                 transaction_condition_scopes: Vec::new(),
+                transaction_choice_guards: Vec::new(),
             }
         }
     }
@@ -3137,9 +3139,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.next_var = end;
     }
 
+    pub(crate) fn add_planned_definition(&mut self, def: Def, bits: bool, info: SourceLoc) {
+        let attrs = if bits { self.def_attrs.sail_bitvector() } else { self.def_attrs };
+        self.with_def_attrs(attrs, |solver| solver.add_with_location(def, info));
+    }
+
     pub(crate) fn add_join_definition(&mut self, def: Def, bits: bool, info: SourceLoc) {
         let attrs = if bits { self.def_attrs.sail_bitvector() } else { self.def_attrs };
-        let attrs = if matches!(&def, Def::DefineConst(_, Exp::Ite(..))) { attrs.join_choice() } else { attrs };
+        let attrs =
+            if matches!(&def, Def::DefineConst(_, Exp::Ite(..) | Exp::Var(_))) { attrs.join_choice() } else { attrs };
         self.with_def_attrs(attrs, |solver| solver.add_with_location(def, info));
     }
 
@@ -3545,11 +3553,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     }
                 }
                 // 翻译时冻结操作数的绑定，重放保留未折叠的原始表达式。
+                let join = self.def_attrs.attrs & 8 != 0;
+                let relation = self.choice_relation(exp, join);
                 let ast = self.definition_ast(exp);
                 let keep_replay = self.replaying_arm_entry && self.replay_assertions.is_some();
-                let choice = (self.def_attrs.attrs & 8 != 0).then(|| join_selection::JoinChoice::new(exp, &ast));
+                let choice =
+                    (join && matches!(exp, Exp::Ite(..))).then(|| join_selection::JoinChoice::new(self, exp, &ast));
+                let guard = (join && matches!(exp, Exp::Var(_))).then(|| self.register_join_guard(exp, &ast));
                 let mut binding = ConstBinding::new(ast, true, keep_replay);
+                binding.choice_relation = relation;
                 binding.join_choice = choice;
+                binding.join_guard = guard;
                 self.bind_constant(*v, binding);
                 if self.def_attrs.attrs & 2 != 0 {
                     self.tag_bitvector(*v);
