@@ -33,3 +33,30 @@ fn witness_randomization_is_reproducible_and_respects_path() {
     assert!(witnesses.iter().any(|(_, record)| record.injected == 0 && record.attempted == 2));
     assert!(witnesses.iter().any(|(value, _)| *value != witnesses[0].0));
 }
+
+#[test]
+fn randomized_sample_preserves_constraints_and_fills_wide_inputs() {
+    configure_tastic(Tactic::Qfaufbv);
+    let run = |seed| {
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new_for_randomized_witness(&context, seed);
+        let info = SourceLoc::unknown();
+        let fixed = solver.declare_bitvector(8, info);
+        let wide = solver.declare_bitvector(129, info);
+        let alias = solver.define_const(Exp::Extract(71, 64, Box::new(Exp::Var(wide))), info);
+        solver.assert(Exp::Eq(Box::new(Exp::Var(fixed)), Box::new(smtlib::bits64(0xa5, 8))));
+        assert_eq!(solver.check_sat(info), SmtResult::Sat);
+        solver.fill_unassigned_witness(seed).unwrap();
+        let mut model = Model::new(&solver);
+        assert_eq!(model.get_var(fixed).unwrap().unwrap_exp(), smtlib::bits64(0xa5, 8));
+        let Exp::Bits(bits) = model.get_var(wide).unwrap().unwrap_exp() else {
+            panic!("129 位输入必须具体化为完整的位向量");
+        };
+        let byte = bits[64..72].iter().enumerate().fold(0, |value, (index, bit)| value | (u64::from(*bit) << index));
+        assert_eq!(model.get_var(alias).unwrap().unwrap_exp(), smtlib::bits64(byte, 8));
+        assert!(bits[64..].iter().any(|bit| *bit));
+        bits
+    };
+    assert_eq!(run(42), run(42));
+    assert_ne!(run(42), run(43));
+}

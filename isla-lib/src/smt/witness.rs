@@ -1,4 +1,4 @@
-//! 为已知可满足的路径选择代表。随机偏好只作为单次求解的假设。
+//! 在已知可满足的路径或守卫类中随机选择代表。
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -16,6 +16,28 @@ fn draw(state: &mut u64) -> u64 {
     value ^ (value >> 31)
 }
 
+/// 随机流取决于代表的身份，与输出线程的完成顺序无关。
+pub fn sample_witness_seed(seed: u64, path: u64, class: usize, solution: usize) -> u64 {
+    let mut state = seed;
+    for part in [path, class as u64, solution as u64] {
+        state ^= part;
+        state = draw(&mut state);
+    }
+    state
+}
+
+fn random_bits(state: &mut u64, width: u32) -> Exp<Sym> {
+    if width <= 64 {
+        return smtlib::bits64(draw(state) & (u64::MAX >> (64 - width)), width);
+    }
+    let mut bits = Vec::with_capacity(width as usize);
+    for low in (0..width).step_by(64) {
+        let word = draw(state);
+        bits.extend((0..(width - low).min(64)).map(|bit| word >> bit & 1 != 0));
+    }
+    Exp::Bits(bits)
+}
+
 fn candidate(state: &mut u64, width: u32) -> Exp<Sym> {
     assert!(width > 0);
     if width <= 64 {
@@ -28,12 +50,122 @@ fn candidate(state: &mut u64, width: u32) -> Exp<Sym> {
         };
         return smtlib::bits64(value & (u64::MAX >> (64 - width)), width);
     }
-    let mut bits = Vec::with_capacity(width as usize);
-    for low in (0..width).step_by(64) {
-        let word = draw(state);
-        bits.extend((0..(width - low).min(64)).map(|bit| word >> bit & 1 != 0));
+    random_bits(state, width)
+}
+
+/// 固定子策略顺序，避免 qfaufbv 的进程内存分支影响同随机种子的代表。
+unsafe fn tactic_sequence(ctx: Z3_context, names: &[&CStr]) -> Z3_tactic {
+    let make = |name: &CStr| {
+        let tactic = Z3_mk_tactic(ctx, name.as_ptr());
+        Z3_tactic_inc_ref(ctx, tactic);
+        tactic
+    };
+    let mut sequence = make(names[0]);
+    for name in &names[1..] {
+        let next = make(name);
+        let joined = Z3_tactic_and_then(ctx, sequence, next);
+        Z3_tactic_inc_ref(ctx, joined);
+        Z3_tactic_dec_ref(ctx, sequence);
+        Z3_tactic_dec_ref(ctx, next);
+        sequence = joined;
     }
-    Exp::Bits(bits)
+    sequence
+}
+
+pub(super) unsafe fn random_phase_solver(context: &Context, seed: u32) -> Z3_solver {
+    let ctx = context.z3_ctx;
+    let simplify = tactic_sequence(
+        ctx,
+        &[
+            c"simplify",
+            c"fpa2bv",
+            c"propagate-values",
+            c"solve-eqs",
+            c"elim-uncnstr",
+            c"reduce-bv-size",
+            c"max-bv-sharing",
+            c"ackermannize_bv",
+        ],
+    );
+    let bv = tactic_sequence(ctx, &[c"bit-blast", c"simplify", c"solve-eqs", c"aig", c"sat"]);
+    let smt = tactic_sequence(ctx, &[c"smt"]);
+    let probe = Z3_mk_probe(ctx, c"is-qfbv".as_ptr());
+    Z3_probe_inc_ref(ctx, probe);
+    let dispatch = Z3_tactic_cond(ctx, probe, bv, smt);
+    Z3_tactic_inc_ref(ctx, dispatch);
+    let tactic = Z3_tactic_and_then(ctx, simplify, dispatch);
+    Z3_tactic_inc_ref(ctx, tactic);
+    let solver = Z3_mk_solver_from_tactic(ctx, tactic);
+    Z3_solver_inc_ref(ctx, solver);
+    for owned in [tactic, dispatch, bv, smt, simplify] {
+        Z3_tactic_dec_ref(ctx, owned);
+    }
+    Z3_probe_dec_ref(ctx, probe);
+
+    let phase = Z3_mk_string_symbol(ctx, c"phase".as_ptr());
+    let random_seed = Z3_mk_string_symbol(ctx, c"random_seed".as_ptr());
+    static PARAMS_CHECKED: OnceLock<()> = OnceLock::new();
+    PARAMS_CHECKED.get_or_init(|| {
+        let descrs = Z3_solver_get_param_descrs(ctx, solver);
+        Z3_param_descrs_inc_ref(ctx, descrs);
+        assert_eq!(Z3_param_descrs_get_kind(ctx, descrs, phase), ParamKind::Symbol);
+        assert_eq!(Z3_param_descrs_get_kind(ctx, descrs, random_seed), ParamKind::UInt);
+        Z3_param_descrs_dec_ref(ctx, descrs);
+    });
+    let params = Z3_mk_params(ctx);
+    Z3_params_inc_ref(ctx, params);
+    Z3_params_set_symbol(ctx, params, phase, Z3_mk_string_symbol(ctx, c"random".as_ptr()));
+    Z3_params_set_uint(ctx, params, random_seed, seed);
+    Z3_solver_set_params(ctx, solver, params);
+    Z3_params_dec_ref(ctx, params);
+    solver
+}
+
+impl<'ctx, B: BV> Solver<'ctx, B> {
+    /// 样本导出独立重放路径，随机相位只作用于本求解器。
+    pub fn new_for_randomized_witness(ctx: &'ctx Context, seed: u64) -> Self {
+        Self::new_with_symbol_namer(ctx, Z3SymbolNamer::Integer, Some(seed as u32), true)
+    }
+
+    /// 初次模型须满足所有断言。补全未赋值的底层声明，固定已取值的标量，
+    /// 让别名、访存和后态从补全后的同一个模型重新计算。
+    pub fn fill_unassigned_witness(&mut self, seed: u64) -> Result<(), ExecError> {
+        let mut state = seed;
+        let mut model = Model::new(self);
+        let mut equalities = Vec::new();
+        let mut filled = false;
+        for event in self.trace.to_vec().into_iter().rev() {
+            let (symbol, declared) = match event {
+                Event::Smt(smtlib::Def::DeclareConst(symbol, _), ..) => (*symbol, true),
+                Event::Smt(smtlib::Def::DefineConst(symbol, _), ..) => (*symbol, false),
+                _ => continue,
+            };
+            if !matches!(self.scalar_sort(symbol), Some(Ty::Bool | Ty::BitVec(_))) {
+                continue;
+            }
+            let value = match model.get_var(symbol)? {
+                ModelVal::Exp(value) => value,
+                ModelVal::Arbitrary(_) if !declared => continue,
+                ModelVal::Arbitrary(ty) => {
+                    filled = true;
+                    match ty {
+                        Ty::Bool => Exp::Bool(draw(&mut state) & 1 != 0),
+                        Ty::BitVec(width) => random_bits(&mut state, width),
+                        _ => unreachable!("模型未赋值的标量类型 {ty:?}"),
+                    }
+                }
+            };
+            equalities.push(Exp::Eq(Box::new(Exp::Var(symbol)), Box::new(value)));
+        }
+        drop(model);
+        if filled {
+            for equality in equalities {
+                self.assert(equality);
+            }
+            assert!(self.check_sat(SourceLoc::unknown()).is_sat()?, "无约束变量填值必须保留可满足性");
+        }
+        Ok(())
+    }
 }
 
 impl<B: BV> Solver<'_, B> {
