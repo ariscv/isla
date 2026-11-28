@@ -308,11 +308,7 @@ pub(super) fn feasible<B: BV>(
     shared: &SharedState<B>,
 ) -> Result<bool, ExecError> {
     let speculative = frame.region_execution.is_some() && !super::region_engine::prefix_resume::active(frame);
-    // 延后区域通常可跳过两侧可行性查询，但递归重入若也跳过，有限域的递减参数会一直保持
-    // 符号值，永远无法到达基例。此时只恢复该分支的必要查询，保持外层义务仍由出口认证。
-    let recursive_deferred = speculative
-        && solver.region_queries_deferred()
-        && frame.backtrace.iter().any(|(function, _)| *function == frame.function_name);
+    let recursive_deferred = speculative && loop_control::recursive_queries(frame, solver, shared);
     let checked = |solver: &mut Solver<B>| solver.check_sat_with_for_branch(exp, info, speculative);
     let result = if recursive_deferred { solver.with_region_resume_queries(checked) } else { checked(solver) };
     match result {
@@ -766,10 +762,8 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
         return Ok(RegionResult::Suspended);
     }
     let mode = policy(frame, state, info);
-    // 递归重入的分支不能继续延后并合并：即便实参来自有限域，合并后的递减值仍是符号值，
-    // 会无限展开调用栈。feasible 已恢复必要查询；这里交回普通分叉以逐层收敛。
-    if solver.region_queries_deferred() && frame.backtrace.iter().any(|(function, _)| *function == frame.function_name)
-    {
+    if loop_control::recursive_queries(frame, solver, shared) {
+        loop_control::report_recursive_unproven(frame, info, shared);
         if can_split_nested_branch(frame, state) {
             separate_nested_branch(condition, target, frame, solver)?;
             return Ok(RegionResult::Separate {

@@ -36,6 +36,11 @@ enum Term {
     Sub(Box<Term>, Box<Term>),
     Comparison(Box<Term>, Box<Term>),
     Not(Box<Term>),
+    Empty(Box<Term>),
+    Tail(Box<Term>),
+    Positive(Box<Term>),
+    Widen(Box<Term>),
+    Narrow(Box<Term>),
 }
 
 impl Term {
@@ -125,6 +130,7 @@ struct Slice<'a, B> {
     ir: &'a [Instr<Name, B>],
     cfg: &'a RegionCfg,
     primitives: &'a Primitives<B>,
+    recursion: bool,
     head: usize,
     members: &'a BTreeSet<usize>,
     writes: HashSet<Name>,
@@ -211,9 +217,18 @@ impl<B: BV> Slice<'_, B> {
                 let identity = ["%i64->%i", "%i->%i64", "sail_unsigned"]
                     .iter()
                     .any(|id| self.primitives.unary.get(*id).is_some_and(|p| std::ptr::fn_addr_eq(*p, *f)));
-                if identity {
+                if self.recursion && std::ptr::fn_addr_eq(self.primitives.unary["%i64->%i"], *f) {
+                    let value = self.exp(pc, arg, &[])?;
+                    if matches!(value, Term::Int(_)) {
+                        Some(value)
+                    } else {
+                        Some(Term::Widen(Box::new(value)))
+                    }
+                } else if self.recursion && std::ptr::fn_addr_eq(self.primitives.unary["%i->%i64"], *f) {
+                    Some(Term::Narrow(Box::new(self.exp(pc, arg, &[])?)))
+                } else if identity && !self.recursion {
                     self.exp(pc, arg, &[])
-                } else if std::ptr::fn_addr_eq(self.primitives.unary["neg_int"], *f) {
+                } else if !self.recursion && std::ptr::fn_addr_eq(self.primitives.unary["neg_int"], *f) {
                     Term::add(Term::Int(0), self.exp(pc, arg, &[])?, true)
                 } else if std::ptr::fn_addr_eq(self.primitives.unary["not"], *f) {
                     Some(Term::Not(Box::new(self.exp(pc, arg, &[])?)))
@@ -223,7 +238,27 @@ impl<B: BV> Slice<'_, B> {
             }
             Instr::PrimopBinary(_, f, a, b, _) if fields.is_empty() => {
                 let has = |id| self.primitives.binary.get(id).is_some_and(|p| std::ptr::fn_addr_eq(*p, *f));
-                let op = if has("add_int") || has("add_bits") {
+                let op = if self.recursion {
+                    if has("sub_bits") {
+                        Op::Bvsub
+                    } else if has("eq_bits") {
+                        Op::Eq
+                    } else if has("neq_bits") {
+                        Op::Neq
+                    } else if has("sub_int") {
+                        Op::Sub
+                    } else if has("gt") {
+                        Op::Gt
+                    } else if has("lteq") {
+                        Op::Lteq
+                    } else if has("lt") {
+                        Op::Lt
+                    } else if has("gteq") {
+                        Op::Gteq
+                    } else {
+                        return None;
+                    }
+                } else if has("add_int") || has("add_bits") {
                     Op::Add
                 } else if has("sub_int") || has("sub_bits") {
                     Op::Sub
@@ -242,6 +277,18 @@ impl<B: BV> Slice<'_, B> {
     fn binary(&mut self, pc: usize, op: Op, a: &Exp<Name>, b: &Exp<Name>) -> Option<Term> {
         let a = self.exp(pc, a, &[])?;
         let b = self.exp(pc, b, &[])?;
+        if self.recursion {
+            return match (op, a, b) {
+                (Op::Sub | Op::Bvsub, a, b) => Term::add(a, b, true),
+                (Op::Eq, a, b) => Some(Term::Comparison(Box::new(a), Box::new(b))),
+                (Op::Neq, a, b) => Some(Term::Not(Box::new(Term::Comparison(Box::new(a), Box::new(b))))),
+                (Op::Gt, value, Term::Int(0)) | (Op::Lt, Term::Int(0), value) => Some(Term::Positive(Box::new(value))),
+                (Op::Lteq, value, Term::Int(0)) | (Op::Gteq, Term::Int(0), value) => {
+                    Some(Term::Not(Box::new(Term::Positive(Box::new(value)))))
+                }
+                _ => None,
+            };
+        }
         match op {
             Op::Add | Op::Bvadd => Term::add(a, b, false),
             Op::Sub | Op::Bvsub => Term::add(a, b, true),
@@ -272,7 +319,9 @@ impl<B: BV> Slice<'_, B> {
             Exp::Call(op, args) => match args.as_slice() {
                 [a, b] => self.binary(pc, *op, a, b),
                 [a] if matches!(op, Op::Not) => Some(Term::Not(Box::new(self.exp(pc, a, &[])?))),
-                [a] if matches!(op, Op::Unsigned(_) | Op::Signed(_)) => self.exp(pc, a, &[]),
+                [a] if matches!(op, Op::IsEmpty) => Some(Term::Empty(Box::new(self.exp(pc, a, &[])?))),
+                [a] if matches!(op, Op::Tail) => Some(Term::Tail(Box::new(self.exp(pc, a, &[])?))),
+                [a] if !self.recursion && matches!(op, Op::Unsigned(_) | Op::Signed(_)) => self.exp(pc, a, &[]),
                 _ => None,
             },
             _ => None,
@@ -442,6 +491,180 @@ fn source_for<B: BV>(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RecursiveControl {
+    Decreasing(usize),
+    EnumDispatch(usize),
+}
+
+impl RecursiveControl {
+    pub(crate) fn parameter(self) -> usize {
+        match self {
+            Self::Decreasing(index) | Self::EnumDispatch(index) => index,
+        }
+    }
+}
+
+/// 递减参数的基例必须挡住所有直接自调用。枚举分派由执行器检查当前栈中的取值。
+pub(crate) fn recursive_control<B: BV>(
+    function: Name,
+    params: &[(Name, &Ty<Name>)],
+    body: &[Instr<Name, B>],
+    enum_members: &HashMap<Name, (usize, usize, Name)>,
+) -> Option<RecursiveControl> {
+    let calls: Vec<_> = body
+        .iter()
+        .enumerate()
+        .filter_map(|(pc, instr)| match instr {
+            Instr::Call(_, _, callee, args, _) if *callee == function => Some((pc, args)),
+            _ => None,
+        })
+        .collect();
+    let address_taken =
+        body.iter().flat_map(|instr| instruction_operands(instr).0).fold(HashSet::new(), |mut result, exp| {
+            let mut pending = vec![exp];
+            while let Some(exp) = pending.pop() {
+                match exp {
+                    Exp::Ref(name) => {
+                        result.insert(*name);
+                    }
+                    Exp::Kind(_, exp) | Exp::Unwrap(_, exp) | Exp::Field(exp, _) => pending.push(exp),
+                    Exp::Call(_, args) => pending.extend(args),
+                    Exp::Struct(_, fields) => pending.extend(fields.iter().map(|(_, exp)| exp)),
+                    _ => (),
+                }
+            }
+            result
+        });
+    let immutable = |name| {
+        !address_taken.contains(&name)
+            && !body.iter().any(|instr| destination(instr).is_some_and(|(dest, _)| dest == name))
+    };
+    let enum_dispatch = || {
+        params
+            .iter()
+            .position(|(name, ty)| {
+                let Ty::Enum(enum_name) = ty else { return false };
+                immutable(*name)
+                    && body.iter().any(|instr| {
+                        let Instr::Jump(Exp::Call(Op::Eq | Op::Neq, args), ..) = instr else { return false };
+                        let [Exp::Id(a), Exp::Id(b)] = args.as_slice() else { return false };
+                        [(*a, *b), (*b, *a)].into_iter().any(|(param, member)| {
+                            param == *name && enum_members.get(&member).is_some_and(|(_, _, owner)| owner == enum_name)
+                        })
+                    })
+            })
+            .map(RecursiveControl::EnumDispatch)
+    };
+    if calls.is_empty() || !params.iter().any(|(_, ty)| matches!(ty, Ty::Bits(_) | Ty::List(_) | Ty::I64 | Ty::I128)) {
+        return enum_dispatch();
+    }
+    let cfg = RegionCfg::new(body, RegionOptions::default());
+    let forward = simple_fast(&cfg.graph, cfg.pcs[0]);
+    let primitives = Primitives::new();
+    let mut slice = Slice {
+        ir: body,
+        cfg: &cfg,
+        primitives: &primitives,
+        recursion: true,
+        head: 0,
+        members: &BTreeSet::new(),
+        writes: HashSet::new(),
+        address_taken: &address_taken,
+        values: HashMap::new(),
+        visiting: HashSet::new(),
+    };
+    for (pc, instr) in body.iter().enumerate() {
+        let Instr::Jump(condition, ..) = instr else { continue };
+        let Some(mut term) = slice.exp(pc, condition, &[]) else { continue };
+        let mut base_when = true;
+        while let Term::Not(inner) = term {
+            term = *inner;
+            base_when = !base_when;
+        }
+        enum Rank {
+            List,
+            Bits,
+            Int,
+            WidenedInt,
+        }
+        let (name, rank) = match term {
+            Term::Empty(input) => match *input {
+                Term::Input(name) => (name, Rank::List),
+                _ => continue,
+            },
+            Term::Comparison(a, b) => match (*a, *b) {
+                (Term::Input(name), Term::Int(0)) | (Term::Int(0), Term::Input(name)) => (name, Rank::Bits),
+                _ => continue,
+            },
+            Term::Positive(input) => {
+                base_when = !base_when;
+                match *input {
+                    Term::Input(name) => (name, Rank::Int),
+                    Term::Widen(input) => match *input {
+                        Term::Input(name) => (name, Rank::WidenedInt),
+                        _ => continue,
+                    },
+                    _ => continue,
+                }
+            }
+            _ => continue,
+        };
+        let Some(index) = params.iter().position(|(param, ty)| {
+            *param == name
+                && match rank {
+                    Rank::List => matches!(ty, Ty::List(_)),
+                    Rank::Bits => matches!(ty, Ty::Bits(width) if *width > 0),
+                    Rank::Int => matches!(ty, Ty::I64 | Ty::I128),
+                    Rank::WidenedInt => matches!(ty, Ty::I64),
+                }
+        }) else {
+            continue;
+        };
+        // 查询开关读取当前帧与祖先帧的形参，要求它在整个函数中保持不变。
+        if !immutable(name) {
+            continue;
+        }
+        let input = || Box::new(Term::Input(name));
+        let decrement = |input| Term::Sub(input, Box::new(Term::Int(1)));
+        let progress = match rank {
+            Rank::List => Term::Tail(input()),
+            _ => decrement(input()),
+        };
+        let narrowed = matches!(params[index].1, Ty::I64)
+            .then(|| Term::Narrow(Box::new(decrement(Box::new(Term::Widen(input()))))));
+        if !calls.iter().all(|(call, args)| {
+            forward.dominators(cfg.pcs[*call]).is_some_and(|mut chain| chain.any(|node| node == cfg.pcs[pc]))
+                && args
+                    .get(index)
+                    .and_then(|arg| slice.exp(*call, arg, &[]))
+                    .is_some_and(|arg| arg == progress || narrowed.as_ref() == Some(&arg))
+        }) {
+            continue;
+        }
+        let mut pending: Vec<_> = cfg
+            .successors(pc)
+            .filter_map(|(point, edge)| (edge == EdgeKind::Jump(base_when)).then_some(point))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut reaches_call = false;
+        while let Some(point) = pending.pop() {
+            let RegionPoint::Instruction(next) = point else { continue };
+            if calls.iter().any(|(call, _)| *call == next) {
+                reaches_call = true;
+                break;
+            }
+            if seen.insert(next) {
+                pending.extend(cfg.successors(next).map(|(point, _)| point));
+            }
+        }
+        if !reaches_call {
+            return Some(RecursiveControl::Decreasing(index));
+        }
+    }
+    enum_dispatch()
+}
+
 impl<B: BV> FunctionRegions<B> {
     pub(crate) fn loop_controls(&self) -> Arc<[Site]> {
         let analysis = self.analysis();
@@ -492,6 +715,7 @@ impl<B: BV> FunctionRegions<B> {
                 ir: &self.instrs,
                 cfg,
                 primitives: &primitives,
+                recursion: false,
                 head,
                 members: &members,
                 writes,
@@ -634,6 +858,7 @@ pub(crate) fn proves_order<B: BV>(
             ir,
             cfg: &cfg,
             primitives: &primitives,
+            recursion: false,
             head: 0,
             members: &BTreeSet::new(),
             writes: HashSet::new(),

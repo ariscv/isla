@@ -1,11 +1,12 @@
 //! 按已认证的循环控制值推演，将片段交回原区域的汇合与交付逻辑。
 use super::*;
-use crate::ir::regions::loop_control::{Site as ControlSite, Source};
+use crate::ir::regions::loop_control::{recursive_control, RecursiveControl, Site as ControlSite, Source};
 use crate::ir::regions::{instruction_operands, RegionKind};
 use crate::primop_util::smt_value;
 use crate::smt::FiniteDomain;
-use smtlib::Exp::{And, Bits, Bits64, Bool, Eq, Not, Or, Var};
+use smtlib::Exp::{And, Bits, Bits64, Bool, Eq, Extract, Not, Or, Var};
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 #[derive(Clone, Debug)]
 struct Candidate<B> {
@@ -90,6 +91,7 @@ fn domain<B: BV>(
     ty: &Ty<Name>,
     solver: &mut Solver<B>,
     info: SourceLoc,
+    recursive: bool,
 ) -> Result<Option<Vec<Candidate<B>>>, ExecError> {
     let (known, candidates): (_, BTreeMap<_, _>) = match value {
         Val::Guarded(..) => {
@@ -130,8 +132,10 @@ fn domain<B: BV>(
             SmtResult::Sat
         } else if solver.structural_bool(&candidate.guard) == Some(false) {
             SmtResult::Unsat
-        } else if solver.region_queries_deferred() && solver.structural_bool(&candidate.guard) == Some(true) {
-            // 唯一或结构已定的方向直接继承当前臂的可达性。
+        } else if solver.region_queries_deferred()
+            && (recursive || solver.structural_bool(&candidate.guard) == Some(true))
+        {
+            // 递归拆片穷尽实参的有限上界，各片的到达性由延后区域出口认证。
             SmtResult::Sat
         } else if solver.region_queries_deferred() {
             return Ok(None);
@@ -155,15 +159,75 @@ enum Target {
 }
 
 #[derive(Clone)]
+enum Candidates<B> {
+    Finite { values: Arc<[Candidate<B>]>, range: Range<usize> },
+    // 位宽证明了倒数参数的完整域。逐位拆片把余集留给组织者，避免预先生成 2^width 个值。
+    Bits { symbol: Sym, value: B, remaining: u32 },
+}
+
+impl<B: BV> From<Vec<Candidate<B>>> for Candidates<B> {
+    fn from(values: Vec<Candidate<B>>) -> Self {
+        let range = 0..values.len();
+        Self::Finite { values: values.into(), range }
+    }
+}
+
+impl<B: BV> Candidates<B> {
+    fn guard(&self) -> smtlib::Exp<Sym> {
+        match self {
+            Self::Finite { values, range } => values[range.start].guard.clone(),
+            Self::Bits { symbol, remaining, .. } => {
+                let bit = remaining.checked_sub(1).expect("选定的控制量没有拆片守卫");
+                Eq(Box::new(Extract(bit, bit, Box::new(Var(*symbol)))), Box::new(Bits64(B64::new(0, 1))))
+            }
+        }
+    }
+
+    fn restrict(&mut self, selected: bool) {
+        match self {
+            Self::Finite { range, .. } => {
+                if selected {
+                    range.end = range.start + 1;
+                } else {
+                    range.start += 1;
+                }
+                assert!(range.start < range.end);
+            }
+            Self::Bits { value, remaining, .. } => {
+                *remaining -= 1;
+                if !selected {
+                    *value = *value | (B::new(1, value.len()) << B::new(u64::from(*remaining), value.len()));
+                }
+            }
+        }
+    }
+
+    fn selected(&self) -> Option<Cow<'_, Candidate<B>>> {
+        match self {
+            Self::Finite { values, range } if range.len() == 1 => Some(Cow::Borrowed(&values[range.start])),
+            Self::Bits { value, remaining: 0, .. } => {
+                Some(Cow::Owned(Candidate { value: Val::Bits(*value), guard: Bool(true), choices: HashMap::new() }))
+            }
+            _ => None,
+        }
+    }
+
+    fn trim(&mut self, solver: &Solver<B>) {
+        while matches!(self, Self::Bits { remaining, .. } if *remaining > 0) {
+            let Some(zero) = solver.structural_bool(&self.guard()) else { break };
+            self.restrict(zero);
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(in crate::executor) struct Retry<B> {
     function: Name,
     pc: usize,
     depth: usize,
     target: Target,
     info: SourceLoc,
-    candidates: Arc<[Candidate<B>]>,
-    first: usize,
-    end: usize,
+    candidates: Candidates<B>,
 }
 
 impl<B: BV> Retry<B> {
@@ -171,36 +235,36 @@ impl<B: BV> Retry<B> {
         (self.function, self.pc, self.depth) == (frame.function_name, frame.pc, frame.backtrace.len())
     }
 
-    fn guard(&self) -> smtlib::Exp<Sym> {
-        self.candidates[self.first].guard.clone()
-    }
-
-    fn restrict(&mut self, selected: bool) {
-        if selected {
-            self.end = self.first + 1;
-        } else {
-            self.first += 1;
-        }
-        assert!(self.first < self.end);
-    }
-
     pub(in crate::executor) fn remap(&mut self, remap: &crate::smt::SymRemap) {
-        for candidate in Arc::make_mut(&mut self.candidates) {
-            candidate.guard = remap.exp(&candidate.guard);
-            candidate.choices = candidate.choices.iter().map(|(key, value)| (remap.get(*key), *value)).collect();
+        match &mut self.candidates {
+            Candidates::Finite { values, .. } => {
+                for candidate in Arc::make_mut(values) {
+                    candidate.guard = remap.exp(&candidate.guard);
+                    candidate.choices =
+                        candidate.choices.iter().map(|(key, value)| (remap.get(*key), *value)).collect();
+                }
+            }
+            Candidates::Bits { symbol, .. } => *symbol = remap.get(*symbol),
         }
     }
 
     pub(in crate::executor) fn collect(&self, vars: &mut HashSet<Sym, ahash::RandomState>) {
-        for candidate in &self.candidates[self.first..self.end] {
-            vars.extend(candidate.guard.variables());
-            vars.extend(candidate.choices.keys());
+        match &self.candidates {
+            Candidates::Finite { values, range } => {
+                for candidate in &values[range.clone()] {
+                    vars.extend(candidate.guard.variables());
+                    vars.extend(candidate.choices.keys());
+                }
+            }
+            Candidates::Bits { symbol, .. } => {
+                vars.insert(*symbol);
+            }
         }
     }
 }
 
 pub(super) fn select_arm<B: BV>(arm: &mut LocalFrame<B>, side: usize) {
-    arm.loop_control_retry.as_mut().unwrap().restrict(side == 0);
+    arm.loop_control_retry.as_mut().unwrap().candidates.restrict(side == 0);
 }
 
 fn install<B: BV>(frame: &mut LocalFrame<B>, target: Target, candidate: &Candidate<B>, args: Option<&mut [Val<B>]>) {
@@ -235,9 +299,9 @@ pub(in crate::executor) fn resume<B: BV>(
 ) -> Result<Option<bool>, ExecError> {
     let Some(mut retry) = frame.loop_control_retry.take() else { return Ok(None) };
     assert!(retry.matches(frame), "循环控制量重试必须在原函数及调用帧消费");
-    if retry.end - retry.first == 1 {
-        let selected = &retry.candidates[retry.first];
-        install(frame, retry.target, selected, None);
+    retry.candidates.trim(solver);
+    if let Some(selected) = retry.candidates.selected() {
+        install(frame, retry.target, &selected, None);
         if diagnostics::enabled() {
             eprintln!(
                 "{}",
@@ -253,12 +317,12 @@ pub(in crate::executor) fn resume<B: BV>(
         // 认证切点可把整个余集交回普通执行；此时保留其守卫和已求值实参。
         return Ok(Some(false));
     }
-    let guard = retry.guard();
+    let guard = retry.candidates.guard();
     let pc = frame.pc;
     separate_nested_fragments(frame, solver, [(pc, guard.clone()), (pc, Not(Box::new(guard)))])?;
     let mut first = retry.clone();
-    first.restrict(true);
-    retry.restrict(false);
+    first.candidates.restrict(true);
+    retry.candidates.restrict(false);
     frame.region_arrivals[0].loop_control_retry = Some(first);
     frame.region_arrivals[1].loop_control_retry = Some(retry);
     Ok(Some(true))
@@ -289,6 +353,70 @@ fn controls<B: BV>(
     cache.entry((function, true)).or_insert_with(|| function_regions(body, shared, summaries, true)).loop_controls()
 }
 
+fn recursion<B: BV>(function: Name, shared: &SharedState<B>) -> Option<RecursiveControl> {
+    let (params, _, body) = shared.functions.get(&function)?;
+    let mut controls = shared.recursive_controls.lock().unwrap();
+    controls
+        .entry(function)
+        .or_insert_with(|| (recursive_control(function, params, body, &shared.type_info.enum_members), false))
+        .0
+}
+
+/// 未能拆分的符号递归沿原分叉和查询推进。
+pub(super) fn recursive_queries<B: BV>(frame: &LocalFrame<B>, solver: &Solver<B>, shared: &SharedState<B>) -> bool {
+    if !solver.region_queries_deferred() {
+        return false;
+    }
+    let function = frame.function_name;
+    let mut ancestors = frame.backtrace.iter().enumerate().filter(|(_, (caller, _))| *caller == function).peekable();
+    if ancestors.peek().is_none() {
+        return false;
+    }
+    let Some(control) = recursion(function, shared) else { return true };
+    let name = shared.functions[&function].0[control.parameter()].0;
+    match (control, frame.vars().get(&name)) {
+        (
+            RecursiveControl::Decreasing(_),
+            Some(UVal::Init(Val::Bits(_) | Val::I64(_) | Val::I128(_) | Val::List(_))),
+        ) => !frame.backtrace.last().is_some_and(|(caller, _)| *caller == function),
+        (RecursiveControl::EnumDispatch(_), Some(UVal::Init(Val::Enum(value)))) => {
+            // 枚举分派在当前调用链上尚未重访同一值时，展开次数至多是枚举成员数。
+            // 重访或祖先为符号值时恢复查询，保留可能由外部状态控制的递归。
+            !ancestors.all(|(depth, _)| {
+                matches!(frame.stack_vars.get(depth).and_then(|vars| vars.get(&name)),
+                Some(UVal::Init(Val::Enum(previous))) if previous != value)
+            })
+        }
+        _ => true,
+    }
+}
+
+pub(super) fn report_recursive_unproven<B: BV>(frame: &LocalFrame<B>, info: SourceLoc, shared: &SharedState<B>) {
+    if !diagnostics::enabled() {
+        return;
+    }
+    let function = frame.function_name;
+    let index = recursion(function, shared).map(RecursiveControl::parameter);
+    let mut controls = shared.recursive_controls.lock().unwrap();
+    let reported = &mut controls.entry(function).or_default().1;
+    if !std::mem::replace(reported, true) {
+        let parameter = index.map(|index| shared.functions[&function].0[index].0);
+        let dependency = parameter.and_then(|slot| match frame.vars().get(&slot) {
+            Some(UVal::Init(Val::Symbolic(sym) | Val::Guarded(sym, _))) => Some(sym.as_u32()),
+            _ => None,
+        });
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "kind":"loop_control_unproven",
+                "function":zencode::decode(shared.symtab.to_str(function)), "pc":frame.pc, "location":info,
+                "parameter":parameter.map(|name| zencode::decode(shared.symtab.to_str(name))),
+                "dependency":dependency, "reason":"recursive_control_unproven",
+            })
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::executor) fn call<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     function: Name,
@@ -312,39 +440,63 @@ pub(in crate::executor) fn call<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         return Ok(None);
     }
     let (params, _, body) = &shared.functions[&function];
-    let sites = controls(function, body, state, shared);
-    let Some((site, index, ty)) = sites.iter().find_map(|site| {
-        let Source::Parameter(name) = site.source else { return None };
-        if !site.entry_pure
-            || body[..site.head].iter().any(|instr| {
-                let (args, dest, _) = instruction_operands(instr);
-                let mut reads = HashSet::new();
-                for arg in args {
-                    arg.collect_ids(&mut reads);
+    let sites;
+    let recursive = match (function == frame.function_name).then(|| recursion(function, shared)).flatten() {
+        Some(RecursiveControl::Decreasing(index)) => Some(index),
+        _ => None,
+    };
+    let (site, index, ty) = if let Some(index) = recursive {
+        if !matches!(args[index], Val::Symbolic(_) | Val::Guarded(..)) {
+            return Ok(None);
+        }
+        (None, index, params[index].1)
+    } else {
+        sites = controls(function, body, state, shared);
+        let Some((site, index, ty)) = sites.iter().find_map(|site| {
+            let Source::Parameter(name) = site.source else { return None };
+            if !site.entry_pure
+                || body[..site.head].iter().any(|instr| {
+                    let (args, dest, _) = instruction_operands(instr);
+                    let mut reads = HashSet::new();
+                    for arg in args {
+                        arg.collect_ids(&mut reads);
+                    }
+                    reads.iter().any(|name| shared.registers.contains_key(name))
+                        || dest.is_some_and(|loc| shared.registers.contains_key(&loc.id()))
+                })
+            {
+                return None;
+            }
+            params
+                .iter()
+                .enumerate()
+                .find(|(index, (param, _))| {
+                    *param == name && matches!(args[*index], Val::Symbolic(_) | Val::Guarded(..))
+                })
+                .map(|(index, (_, ty))| (site, index, *ty))
+        }) else {
+            return Ok(None);
+        };
+        (Some(site), index, ty)
+    };
+    let mut candidates = match domain(&args[index], ty, solver, info, recursive.is_some())? {
+        Some(candidates) => candidates.into(),
+        None => match (&args[index], ty) {
+            (Val::Symbolic(symbol), Ty::Bits(width)) if recursive.is_some() && *width <= B::MAX_WIDTH => {
+                Candidates::Bits { symbol: *symbol, value: B::zeros(*width), remaining: *width }
+            }
+            _ => {
+                if let Some(site) = site {
+                    report_unproven(site, function, &args[index], shared);
                 }
-                reads.iter().any(|name| shared.registers.contains_key(name))
-                    || dest.is_some_and(|loc| shared.registers.contains_key(&loc.id()))
-            })
-        {
-            return None;
-        }
-        params
-            .iter()
-            .enumerate()
-            .find(|(index, (param, _))| *param == name && matches!(args[*index], Val::Symbolic(_) | Val::Guarded(..)))
-            .map(|(index, (_, ty))| (site, index, *ty))
-    }) else {
-        return Ok(None);
+                return Ok(None);
+            }
+        },
     };
-    let Some(candidates) = domain(&args[index], ty, solver, info)? else {
-        if matches!(args[index], Val::Symbolic(_) | Val::Guarded(..)) {
-            report_unproven(site, function, &args[index], shared);
-        }
-        return Ok(None);
-    };
+    candidates.trim(solver);
     let target = Target::Argument(index);
-    if let [only] = candidates.as_slice() {
-        install(frame, target, only, Some(args));
+    if let Some(only) = candidates.selected() {
+        install(frame, target, &only, Some(args));
         return Ok(None);
     }
     let pc = frame.pc;
@@ -446,7 +598,7 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
         }
         let Some(UVal::Init(value @ (Val::Symbolic(_) | Val::Guarded(..)))) = frame.vars().get(&slot) else { continue };
         let value = value.clone();
-        let Some(candidates) = domain(&value, ty, solver, info)? else {
+        let Some(candidates) = domain(&value, ty, solver, info, false)? else {
             report_unproven(site, frame.function_name, &value, shared);
             continue;
         };
@@ -457,7 +609,7 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
         }
         if let Some(result) = partition(
             target,
-            candidates,
+            candidates.into(),
             region.clone(),
             None,
             info,
@@ -502,7 +654,7 @@ fn report_unproven<B: BV>(site: &ControlSite, function: Name, value: &Val<B>, sh
 #[allow(clippy::too_many_arguments)]
 fn partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     target: Target,
-    candidates: Vec<Candidate<B>>,
+    candidates: Candidates<B>,
     region: Arc<Region>,
     args: Option<&[Val<B>]>,
     info: SourceLoc,
@@ -517,37 +669,35 @@ fn partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     shared: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
 ) -> Result<Option<bool>, ExecError> {
-    let end = candidates.len();
     let remaining = frame
         .region_execution
         .as_ref()
         .and_then(|parent| parent.additional_fragments.as_ref())
         .map(|remaining| remaining.load(Ordering::Relaxed))
         .or_else(|| state.execution_limits.as_ref().and_then(|limits| limits.max_region_fragments.map(|n| n - 1)));
-    if remaining.is_some_and(|left| left < end - 1) {
+    if remaining.is_some_and(|left| match &candidates {
+        Candidates::Finite { range, .. } => left < range.len() - 1,
+        Candidates::Bits { remaining, .. } => 1usize.checked_shl(*remaining).is_none_or(|size| left < size - 1),
+    }) {
         return Ok(None);
     }
-    let retry = Retry {
-        function: frame.function_name,
-        pc: frame.pc,
-        depth: frame.backtrace.len(),
-        target,
-        info,
-        candidates: candidates.into(),
-        first: 0,
-        end,
-    };
-    let guard = retry.guard();
+    let retry =
+        Retry { function: frame.function_name, pc: frame.pc, depth: frame.backtrace.len(), target, info, candidates };
+    let guard = retry.candidates.guard();
     if diagnostics::enabled() {
-        eprintln!(
-            "{}",
-            serde_json::json!({
-                "kind":"loop_control_partition", "function":zencode::decode(shared.symtab.to_str(frame.function_name)),
-                "pc":frame.pc, "location":info, "join":format!("{:?}", region.join),
-                "values":retry.candidates.iter().map(|candidate| format!("{:?}", candidate.value)).collect::<Vec<_>>(),
-                "guards":retry.candidates.iter().map(|candidate| format!("{:?}", candidate.guard)).collect::<Vec<_>>(),
-            })
-        );
+        let detail = match &retry.candidates {
+            Candidates::Finite { values, range } => serde_json::json!({
+                "values":values[range.clone()].iter().map(|candidate| format!("{:?}", candidate.value)).collect::<Vec<_>>(),
+                "guards":values[range.clone()].iter().map(|candidate| format!("{:?}", candidate.guard)).collect::<Vec<_>>(),
+            }),
+            Candidates::Bits { remaining, .. } => serde_json::json!({"remaining_bits":remaining}),
+        };
+        let mut row = serde_json::json!({
+            "kind":"loop_control_partition", "function":zencode::decode(shared.symtab.to_str(frame.function_name)),
+            "pc":frame.pc, "location":info, "join":format!("{:?}", region.join),
+        });
+        row.as_object_mut().unwrap().extend(detail.as_object().unwrap().clone());
+        eprintln!("{row}");
     }
     let previous = frame.pending_retry_operand.take();
     frame.loop_control_retry = Some(retry);

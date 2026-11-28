@@ -479,3 +479,45 @@ fn outer_join_merges_equivalent_fragments_to_fewest_paths() {
         }
     }
 }
+
+#[test]
+fn concrete_recursion_skips_deferred_branch_feasibility() {
+    let options = RegionOptions { defer_exit_check: true, ..Default::default() };
+    run_in_partial_commit_process(
+        concat!(module_path!(), "::concrete_recursion_skips_deferred_branch_feasibility"),
+        options,
+        || {
+            let mut shared = empty_shared_state();
+            let descend = shared.symtab.intern("zconcrete_descend");
+            let count = shared.symtab.intern("zcount");
+            let guard = shared.symtab.intern("zguard");
+            let branch = location(42);
+            let bits = |n| Exp::Bits(B64::new(n, 2));
+            let body = vec![
+                Instr::Jump(Exp::Call(Op::Eq, vec![Exp::Id(count), bits(0)]), 4, location(41)),
+                Instr::Jump(Exp::Id(guard), 4, branch),
+                call(descend, vec![Exp::Call(Op::Bvsub, vec![Exp::Id(count), bits(1)]), Exp::Id(guard)]),
+                Instr::Goto(5),
+                copy_return(Exp::Id(guard)),
+                Instr::End,
+            ];
+            shared.functions.insert(
+                descend,
+                (vec![(count, &Ty::Bits(2)), (guard, &Ty::Bool)], &Ty::Bool, Box::leak(body.into_boxed_slice())),
+            );
+            let program = vec![
+                Instr::Jump(input(0), 3, info()),
+                copy_return(Exp::Bool(false)),
+                Instr::Goto(4),
+                call(descend, vec![bits(2), input(1)]),
+                Instr::End,
+            ];
+            for strategy in strategies() {
+                let (_, observed) = crate::smt::test_queries::with_observed_branches(None, || {
+                    paths(&program, &shared, 2, strategy.limits())
+                });
+                assert!(!observed.queried.contains(&branch), "{strategy:?}: {:?}", observed.queried);
+            }
+        },
+    );
+}
