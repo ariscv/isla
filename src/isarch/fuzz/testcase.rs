@@ -12,6 +12,7 @@ use std::process::Command;
 mod layout;
 mod sample;
 pub use layout::check_exit_layout;
+pub(super) use sample::pte_ppn;
 pub use sample::{Harness, PagingExtension, PagingIsa, Platform, Region};
 
 pub(super) const FAILURE_REASONS: [&str; 7] =

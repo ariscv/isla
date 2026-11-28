@@ -1,5 +1,5 @@
 //! 独立 NEMU 观察、三方判定和精确输入分组；仅恢复窄规则需要的页表信息。
-use super::super::testcase::{Access, Generated, Platform};
+use super::super::testcase::{pte_ppn, Access, Generated, Platform};
 use crate::isarch::target::RiscvPte;
 use isla_lib::executor::samples::Sample;
 use regex::Regex;
@@ -52,7 +52,8 @@ fn reported_xs_ppn_fault(sample: &Sample, generated: &Generated, platform: &Plat
         if nonleaf {
             continue;
         }
-        if index + 1 != generated.pte_addresses.len() || pte.ppn() & ((1 << (9 * level)) - 1) != 0 {
+        let ppn = pte_ppn(&pte);
+        if index + 1 != generated.pte_addresses.len() || ppn & ((1 << (9 * level)) - 1) != 0 {
             return false;
         }
         let user = pte.bits & (1 << 4) != 0;
@@ -67,8 +68,7 @@ fn reported_xs_ppn_fault(sample: &Sample, generated: &Generated, platform: &Plat
         let ad_failure = !hardware_ad
             && (pte.bits & (1 << 6) == 0
                 || (generated.instruction.access == Access::Store && pte.bits & (1 << 7) == 0));
-        return (privilege_failure || !permission || ad_failure)
-            && pte.ppn() >= 1 << platform.harness.xs_leaf_ppn_bits();
+        return (privilege_failure || !permission || ad_failure) && ppn >= 1 << platform.harness.xs_leaf_ppn_bits();
     }
     false
 }

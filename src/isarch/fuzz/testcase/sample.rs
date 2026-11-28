@@ -50,6 +50,11 @@ pub struct PagingExtension {
     pub model: bool,
 }
 
+pub(in crate::isarch::fuzz) fn pte_ppn(pte: &RiscvPte) -> u64 {
+    // 重放需要保留标准 PTE 的全部 44 个 PPN 位，包括超出 DUT 地址宽度的位。
+    (pte.bits >> 10) & ((1 << 44) - 1)
+}
+
 impl PagingIsa {
     pub(in crate::isarch::fuzz) fn pte_kind(&self, pte: &RiscvPte, level: usize, menvcfg: u64) -> (bool, bool) {
         let nonleaf = !(pte.has_read() || pte.has_write() || pte.has_execute());
@@ -63,7 +68,7 @@ impl PagingIsa {
             || (!self.svrsw60t59b && pte.bits & (3 << 59) != 0)
             || (nonleaf && ((self.nonleaf_reserved.unwrap_or(self.standard_paging) && pte.bits & 0xd0 != 0) || n))
             || (pbmt != 0 && (!pbmte || nonleaf || pbmt == 3))
-            || (n && (!napot || level != 0 || pte.ppn() & 15 != 8));
+            || (n && (!napot || level != 0 || pte_ppn(pte) & 15 != 8));
         (invalid, nonleaf)
     }
 }
@@ -443,7 +448,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
             }
             if !platform.isa.standard_paging
                 && pte.is_valid()
-                && pte.ppn() >= 1 << xs_leaf_ppn_bits
+                && pte_ppn(&pte) >= 1 << xs_leaf_ppn_bits
                 && matches!(cause, 13 | 15)
             {
                 return Err("旧平台高 PPN 与页异常优先级尚未签收".into());
@@ -451,7 +456,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
             if invalid || !nonleaf || level == 0 {
                 break;
             }
-            table = pte.ppn() << 12;
+            table = pte_ppn(&pte) << 12;
         }
     }
     let addresses = filled.keys().map(|address| address & !7).collect::<BTreeSet<_>>();
@@ -489,7 +494,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
                 if invalid || !nonleaf {
                     return Err("S 态取指路径与样本高层 PTE 冲突".into());
                 }
-                table = pte.ppn() << 12;
+                table = pte_ppn(&pte) << 12;
             } else {
                 let page = platform
                     .regions
