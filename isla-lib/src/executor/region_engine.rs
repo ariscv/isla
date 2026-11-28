@@ -802,7 +802,6 @@ fn prepare_state<'ir, B: BV>(
     let at_end = |frame: &LocalFrame<B>| matches!(frame.instrs.get(frame.pc), Some(Instr::End));
     let at_join = |frame: &LocalFrame<B>| {
         frame.function_name == base.function_name
-            && std::ptr::eq(frame.instrs, base.instrs)
             && frame.backtrace.len() == entry_depth
             && match region.join {
                 RegionPoint::Instruction(pc) => frame.pc == pc,
@@ -811,6 +810,7 @@ fn prepare_state<'ir, B: BV>(
     };
     if !at_join(left)
         || !at_join(right)
+        || !std::ptr::eq(left.instrs, right.instrs)
         || !match (&left.stack_call, &right.stack_call) {
             (None, None) => true,
             (Some(left), Some(right)) => Arc::ptr_eq(left, right),
