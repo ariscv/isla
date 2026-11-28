@@ -8,6 +8,7 @@ pub(super) struct ConstBinding<'ctx> {
     value: Cell<Z3_ast>,
     pending: Cell<bool>,
     replay_ast: Option<Ast<'ctx>>,
+    pub(super) join_choice: Option<super::join_selection::JoinChoice<'ctx>>,
 }
 
 impl<'ctx> ConstBinding<'ctx> {
@@ -17,7 +18,13 @@ impl<'ctx> ConstBinding<'ctx> {
         let folded = (pending && value.ctx.has_unbounded_rewriting()).then(|| ground::fold_shallow(&value)).flatten();
         let pending = pending && folded.is_none();
         let value = folded.unwrap_or(value);
-        let binding = Self { ctx: value.ctx, value: Cell::new(value.z3_ast), pending: Cell::new(pending), replay_ast };
+        let binding = Self {
+            ctx: value.ctx,
+            value: Cell::new(value.z3_ast),
+            pending: Cell::new(pending),
+            replay_ast,
+            join_choice: None,
+        };
         // 将 AST 引用移交给绑定，保存点移动绑定时也一并移交。
         std::mem::forget(value);
         binding

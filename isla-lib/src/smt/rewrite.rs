@@ -76,7 +76,7 @@ extern "C" {
 }
 
 impl<'ctx> Ast<'ctx> {
-    fn rewrite_decl_kind(&self) -> Option<u32> {
+    pub(super) fn rewrite_decl_kind(&self) -> Option<u32> {
         unsafe {
             let ctx = self.ctx.z3_ctx;
             // 这些改写只匹配运算符。Z3_is_app 也接纳数值，随后的声明种类检查会排除它们。
@@ -88,7 +88,7 @@ impl<'ctx> Ast<'ctx> {
         self.rewrite_decl_kind() == Some(kind as u32)
     }
 
-    fn rewrite_args(&self) -> Vec<Self> {
+    pub(super) fn rewrite_args(&self) -> Vec<Self> {
         unsafe {
             let app = Z3_to_app(self.ctx.z3_ctx, self.z3_ast);
             (0..Z3_get_app_num_args(self.ctx.z3_ctx, app))

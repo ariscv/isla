@@ -3,9 +3,6 @@
 // intent = "res 恒为 false，& 短路使 reserved() 不执行；两臂除写入值外相同。"
 // inputs = { path_x = 1 }
 // const_primops = { reserved = "undefined : %bool" }
-// status = "xfail"
-// reason = "两种合并模式实际均为 2 叶，do_write@6 准入扫描同函数内的 reserved 重置原语（@15）时报 StateEffect。"
-// root_rejection = { function = "do_write", branch_pc = 6, pc = 15, stage = "admission", reason = "StateEffect" }
 // expect_paths_merged = 1
 // must_merge = "不可达的重置原语不得使同函数的符号分支入口报 StateEffect。"
 // expected_outcomes = [

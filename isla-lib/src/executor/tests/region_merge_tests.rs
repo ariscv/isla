@@ -2,6 +2,9 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[path = "merge_cond_specialize_tests.rs"]
+mod merge_cond_specialize_tests;
+
 #[path = "ptwalk_bound_tests.rs"]
 mod ptwalk_bound_tests;
 
@@ -1117,7 +1120,7 @@ fn region_merge_pow_int_fresh_equations_and_local_variable() {
     assert_eq!(differential(program, &shared, 2, true), (2, 1));
 }
 
-pub(super) fn check_region_effect_rejection_and_negative_cache() {
+pub(super) fn check_direct_memory_effect_rejection() {
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let mut frame = make_frame(vec![
@@ -1127,7 +1130,7 @@ pub(super) fn check_region_effect_rejection_and_negative_cache() {
         Instr::PrimopVariadic(
             Loc::Id(RETURN),
             primop::variadic_primops()["platform_write_mem"],
-            Vec::new(),
+            vec![Exp::Unit, Exp::I128(64), Exp::Bits(B64::zeros(64)), Exp::I128(1), Exp::Bits(B64::zeros(8))],
             SourceLoc::new(0, 17, 1, 17, 8),
         ),
         Instr::End,
@@ -1164,7 +1167,8 @@ pub(super) fn check_region_effect_rejection_and_negative_cache() {
     }
     assert!(queue.is_empty());
     let report = shared.execution_stats.merge_json();
-    assert_eq!(report["negative_cache_hits"], 1);
+    assert_eq!(report["negative_cache_hits"], 0, "直接效应必须在每次执行到该指令时检查");
+    assert!(state.region_negative_cache.lock().unwrap().is_empty());
     let detail = shared.execution_stats.arm_unsupported_json(&shared.symtab);
     assert_eq!(detail["top"][0]["reason"], "SpeculativeRejectReason::StateEffect");
     assert_eq!(detail["top"][0]["target_pc"], 3);
@@ -5913,7 +5917,12 @@ fn deferred_dead_arm_write_after_assertion_still_rejected() {
                 Exp::String("写出前断言".into()),
                 info(),
             ),
-            Instr::PrimopVariadic(Loc::Id(unit), primop::variadic_primops()["platform_write_mem"], Vec::new(), info()),
+            Instr::PrimopVariadic(
+                Loc::Id(unit),
+                primop::variadic_primops()["platform_write_mem"],
+                vec![Exp::Unit, Exp::I128(64), Exp::Bits(B64::zeros(64)), Exp::I128(1), Exp::Bits(B64::zeros(8))],
+                info(),
+            ),
             Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
             Instr::End,
         ]);
@@ -5921,6 +5930,9 @@ fn deferred_dead_arm_write_after_assertion_still_rejected() {
         let ctx = Context::new(Config::new());
         let mut solver = Solver::new(&ctx);
         let guard = solver.declare_const(smtlib::Ty::Bool, info());
+        let asserted = solver.declare_const(smtlib::Ty::Bool, info());
+        frame.vars_mut().insert(test_name(901), UVal::Init(Val::Symbolic(asserted)));
+        frame.vars_mut().insert(unit, UVal::Init(Val::Unit));
         let before = solver.trace().to_vec().len();
         let state = TaskState::new()
             .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(true));
