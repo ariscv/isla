@@ -432,6 +432,131 @@ fn region_arm_worker_claims_a_imports() {
 }
 
 #[test]
+fn region_arm_sequential_groups_preserve_parallel_delivery() {
+    crate::smt::enable_trace_event_guards();
+    fn execute(workers: usize, parallel: bool) -> Vec<Vec<(bool, bool, bool, usize)>> {
+        let mut shared = empty_shared_state();
+        let reg = shared.symtab.intern("zsequential_read");
+        shared.registers.insert(reg, Ty::Bool);
+        let [a, b, first, second, scratch] = [9010, 9011, 9012, 9013, 9014].map(test_name);
+        let copy = |slot, exp| Instr::Copy(Loc::Id(slot), exp, info());
+        let string = |label: &str| Exp::String(label.into());
+        let is_p =
+            |slot| Instr::PrimopBinary(Loc::Id(scratch), primop::eq_string::<B64>, Exp::Id(slot), string("p"), info());
+        let mut frame = make_frame(vec![
+            Instr::Jump(Exp::Id(a), 4, info()),
+            copy(first, string("p")),
+            copy(scratch, Exp::Id(reg)),
+            Instr::Goto(5),
+            copy(first, string("q")),
+            Instr::Jump(Exp::Call(Op::Not, vec![Exp::Id(b)]), 12, info()),
+            is_p(first),
+            Instr::Jump(Exp::Id(scratch), 10, info()),
+            copy(second, string("p")),
+            Instr::Goto(13),
+            copy(second, string("q")),
+            Instr::Goto(13),
+            copy(second, Exp::Id(first)),
+            is_p(second),
+            copy(RETURN, Exp::Call(Op::Or, vec![Exp::Id(scratch), Exp::Id(a)])),
+            Instr::End,
+        ]);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::new(&ctx);
+        let a_sym = solver.declare_const(smtlib::Ty::Bool, info());
+        let b_sym = solver.declare_const(smtlib::Ty::Bool, info());
+        for (slot, val) in [
+            (a, Val::Symbolic(a_sym)),
+            (b, Val::Symbolic(b_sym)),
+            (first, Val::String("init".into())),
+            (second, Val::String("init".into())),
+            (scratch, Val::Bool(false)),
+        ] {
+            frame.vars_mut().insert(slot, UVal::Init(val));
+        }
+        frame.regs_mut().insert(reg, false, UVal::Init(Val::Bool(true)));
+        let mut limits = ExecutionLimits::default().with_path_merging(true);
+        limits.merge_concrete_values = false;
+        limits.arms_as_tasks = parallel;
+        limits.parallel.min_arm_instructions = 0;
+        limits.parallel.arm_cost_ratio_percent = 0;
+        let mut state = TaskState::new().with_execution_limits(limits);
+        let imports = Arc::new(AtomicUsize::new(0));
+        if parallel {
+            let observe_claim = wait_for_arm_claim();
+            let imports = imports.clone();
+            state.arm_test_hook = Some(Arc::new(move |point| {
+                observe_claim(point);
+                if point == "imported" {
+                    imports.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }));
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let task = frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver));
+        start_multi(workers, None, vec![task], &shared, output.clone(), &|_, _, result, _, mut solver, output| {
+            let Ok((Run::Finished(value), _)) = result else { panic!("顺序区域必须正常返回") };
+            let guards: Vec<_> = solver
+                .trace()
+                .events_with_guards_rev()
+                .filter_map(|(event, guard)| {
+                    matches!(event, Event::ReadReg(name, ..) if *name == reg).then(|| guard.cloned())
+                })
+                .collect();
+            let mut inputs = Vec::new();
+            use smtlib::Exp::{And, Bool, Eq, Var};
+            let equals = |exp, val| Eq(Box::new(exp), Box::new(Bool(val)));
+            for a in [false, true] {
+                for b in [false, true] {
+                    let input = And(Box::new(equals(Var(a_sym), a)), Box::new(equals(Var(b_sym), b)));
+                    if !solver.check_sat_with(&input, info()).is_sat().unwrap() {
+                        continue;
+                    }
+                    let ret = a || a == b;
+                    let wrong =
+                        And(Box::new(input.clone()), Box::new(equals(smt_value(&value, info()).unwrap(), !ret)));
+                    assert!(!solver.check_sat_with(&wrong, info()).is_sat().unwrap(), "返回值不符");
+                    let reads = guards
+                        .iter()
+                        .filter(|guard| match guard {
+                            None => true,
+                            Some(guard) => {
+                                let query = And(Box::new(input.clone()), Box::new(guard.clone()));
+                                let active = solver.check_sat_with(&query, info()).is_sat().unwrap();
+                                if active {
+                                    let skipped = And(
+                                        Box::new(input.clone()),
+                                        Box::new(smtlib::Exp::Not(Box::new(guard.clone()))),
+                                    );
+                                    assert!(
+                                        !solver.check_sat_with(&skipped, info()).is_sat().unwrap(),
+                                        "读取守卫须由输入确定"
+                                    );
+                                }
+                                active
+                            }
+                        })
+                        .count();
+                    inputs.push((a, b, ret, reads));
+                }
+            }
+            output.lock().unwrap().push(inputs);
+        });
+        assert!(!parallel || imports.load(Ordering::Relaxed) > 0, "并行对照必须实际导入 B 臂");
+        let mut output = std::mem::take(&mut *output.lock().unwrap());
+        output.sort();
+        output
+    }
+    let expected = vec![
+        vec![(false, false, true, 1), (true, true, true, 0)],
+        vec![(false, true, false, 1), (true, false, true, 0)],
+    ];
+    assert_eq!(execute(1, false), expected);
+    assert_eq!(execute(4, true), expected);
+}
+
+#[test]
 fn region_arm_arrival_orders() {
     let (a, first, _) = ordered(2, "delivered", "a_join", "");
     let (b, second, _) = ordered(2, "waiting", "before_delivery", "");

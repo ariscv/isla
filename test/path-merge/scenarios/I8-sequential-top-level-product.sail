@@ -8,8 +8,6 @@
 // expect_paths_unmerged = 4
 // expect_paths_merged = 2
 // reverse_region_ready = true
-// status = "xfail"
-// reason = "第二个分支汇合后、比较 s2 前的续点，s1 已死而 s2 仍活跃，应按 a=b 与 a≠b 交付两组。当前第一个区域已将 s1 两组发布成普通任务，第二个区域无法跨任务汇合，最终导出 4 叶。形状记录这一发布策略的要求。"
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b00" }, writes = [] },
 //   { input = [0, 1], values = { out_value = "#b01" }, writes = [] },
