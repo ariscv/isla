@@ -6,8 +6,6 @@
 // sequential_ram = true
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
-// status = "xfail"
-// reason = "两种合并模式都交付 3 个正常叶和 1 个未捕获 F 终态；目标为 1 个正常组和 1 个独立 F 终态。"
 // must_merge = "正常返回与捕获 E 的输入汇合，F 独立保留构造子、载荷和已发生的写。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x10", handled = "#xa5" }, writes = [{ address = "0x6000", bytes = 1, data = "0x60" }] },

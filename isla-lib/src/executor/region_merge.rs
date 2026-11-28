@@ -1488,7 +1488,16 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     let catcher = (consumer.is_none() && region.join == RegionPoint::FunctionExit)
         .then(|| exception_continuation::find_catcher(frame, &region, shared))
         .flatten();
-    base.region_execution.as_mut().unwrap().catch_return = catcher.as_ref().map(|_| fresh_call_scope());
+    // 同一调用内的子区域也应把异常出口交还给已找到捕获点的父区域。
+    let catch_return = catcher.as_ref().map(|_| fresh_call_scope()).or_else(|| {
+        let parent = frame.region_execution.as_ref()?;
+        (region.join == RegionPoint::FunctionExit
+            && parent.region.join == RegionPoint::FunctionExit
+            && parent.entry_depth == frame.backtrace.len())
+        .then_some(parent.catch_return)
+        .flatten()
+    });
+    base.region_execution.as_mut().unwrap().catch_return = catch_return;
     if crate::config::RegionOptions::current().partial_commit_prefix
         && (frame.speculation_mode == SpeculationMode::Off || frame.region_execution.is_some())
         && unrestricted_adaptive(state, mode)
