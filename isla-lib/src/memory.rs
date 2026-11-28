@@ -1156,7 +1156,7 @@ impl<B: BV> Memory<B> {
         if constrained && solver.check_sat(SourceLoc::unknown()).is_unsat()? {
             return Err(ExecError::BadRead("symbolic address falls in excluded memory region"));
         }
-        solver.add_event(Event::ReadMem {
+        solver.add_memory_read_event(Event::ReadMem {
             value: Val::Symbolic(value),
             read_kind,
             address,
@@ -1440,7 +1440,7 @@ fn read_constrained<B: BV>(
     let constrained = generator(solver);
     solver.mark_bitvector(constrained);
     if address == range.start && address + bytes as u64 == range.end {
-        solver.add_event(Event::ReadMem {
+        solver.add_memory_read_event(Event::ReadMem {
             value: Val::Symbolic(constrained),
             read_kind,
             address: event_address,
@@ -1481,7 +1481,7 @@ fn read_concrete<B: BV>(
         log!(log::MEMORY, &format!("Read concrete: {:?}", byte_vec));
 
         let value = Val::Bits(B::from_bytes(&byte_vec));
-        solver.add_event(Event::ReadMem {
+        solver.add_memory_read_event(Event::ReadMem {
             value,
             read_kind,
             address: event_address,

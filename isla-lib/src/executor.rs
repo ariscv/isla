@@ -2663,6 +2663,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 if frame.local_state.expression_retry_operands.is_some() {
                     cost::make_mut(&mut frame.local_state).expression_retry_operands = None;
                 }
+                if resumed.is_none() {
+                    stats::loop_observations::record_decision(frame, &shared_state.symtab, *info, &value);
+                }
                 let jump_pc = frame.pc;
                 let decision = if resumed.is_some() {
                     ExecutionLimitDecision::Continue
@@ -3609,7 +3612,10 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                             });
                         let caller_instance = frame.local_state.call_instance;
                         let caller_loop_seen = frame.local_state.loop_attempt_seen;
-                        if stats::region_progress::enabled() || stats::call_census::enabled() {
+                        if stats::region_progress::enabled()
+                            || stats::call_census::enabled()
+                            || stats::loop_observations::enabled()
+                        {
                             cost::make_mut(&mut frame.local_state).call_instance =
                                 stats::region_progress::fresh_invocation();
                             cost::make_mut(&mut frame.local_state).loop_attempt_seen = false;
@@ -3620,6 +3626,14 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                             task_id.as_usize(),
                             *f,
                             &args,
+                            &shared_state.symtab,
+                        );
+                        stats::loop_observations::record_call(
+                            frame,
+                            solver,
+                            *f,
+                            &args,
+                            caller_instance,
                             &shared_state.symtab,
                         );
                         let caller_pc = frame.pc;
@@ -3640,7 +3654,10 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                 solver.trace_return(frame.function_name)
                             }
                             pop_call_stack(frame);
-                            if stats::region_progress::enabled() || stats::call_census::enabled() {
+                            if stats::region_progress::enabled()
+                                || stats::call_census::enabled()
+                                || stats::loop_observations::enabled()
+                            {
                                 cost::make_mut(&mut frame.local_state).call_instance = caller_instance;
                                 cost::make_mut(&mut frame.local_state).loop_attempt_seen = caller_loop_seen;
                             }
