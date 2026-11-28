@@ -543,8 +543,9 @@ fn partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             "{}",
             serde_json::json!({
                 "kind":"loop_control_partition", "function":zencode::decode(shared.symtab.to_str(frame.function_name)),
-                "pc":frame.pc, "location":info,
+                "pc":frame.pc, "location":info, "join":format!("{:?}", region.join),
                 "values":retry.candidates.iter().map(|candidate| format!("{:?}", candidate.value)).collect::<Vec<_>>(),
+                "guards":retry.candidates.iter().map(|candidate| format!("{:?}", candidate.guard)).collect::<Vec<_>>(),
             })
         );
     }

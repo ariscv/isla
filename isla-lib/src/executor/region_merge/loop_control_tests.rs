@@ -96,3 +96,47 @@ fn loop_control_retry_keeps_the_last_value_after_symbol_rename() {
     assert_eq!(retry.candidates[retry.first].value, Val::I64(4));
     assert_eq!(selected.candidates[selected.first].value, Val::I64(2));
 }
+
+#[test]
+fn loop_control_domain_follows_trailing_zero_count_through_signed_division() {
+    use crate::primop::{binary_primops, unary_primops};
+    use crate::primop_util::smt_i128;
+    use smtlib::Exp::{Bvmul, Bvshl, Extract, SignExtend};
+
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let address = solver.declare_const(smtlib::Ty::BitVec(4), info);
+    let Val::Symbolic(trailing) =
+        unary_primops()["count_trailing_zeros"](Val::Symbolic(address), &mut solver, info).unwrap()
+    else {
+        panic!("符号地址必须生成符号尾零数");
+    };
+    let narrowed = solver.define_const(Extract(63, 0, Box::new(Var(trailing))), info);
+    let exponent = solver.define_const(SignExtend(64, Box::new(Var(narrowed))), info);
+    let bytes = solver.define_const(Bvshl(Box::new(smt_i128(1)), Box::new(Var(exponent))), info);
+    let quotient = binary_primops()["tdiv_int"](Val::I128(8), Val::Symbolic(bytes), &mut solver, info).unwrap();
+    let Val::Symbolic(quotient) = quotient else { panic!("商必须从定义推导") };
+    let aligned = Eq(Box::new(Extract(2, 0, Box::new(Var(address)))), Box::new(Bits64(B64::new(0, 3))));
+    let aligned_or_exact = Or(
+        Box::new(aligned.clone()),
+        Box::new(Eq(Box::new(smt_i128(8)), Box::new(Bvmul(Box::new(Var(quotient)), Box::new(Var(bytes)))))),
+    );
+    solver.assert(aligned_or_exact);
+    let merged =
+        solver.define_const(smtlib::Exp::Ite(Box::new(aligned), Box::new(smt_i128(1)), Box::new(Var(quotient))), info);
+    let count = Val::Symbolic(solver.define_const(Extract(63, 0, Box::new(Var(merged))), info));
+
+    let values = |solver: &mut Solver<B64>| {
+        domain(&count, &Ty::I64, solver, info)
+            .unwrap()
+            .expect("尾零数的有限候选通过移位和整除到达段数")
+            .into_iter()
+            .map(|candidate| candidate.value)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(values(&mut solver), [Val::I64(1), Val::I64(2), Val::I64(4), Val::I64(8)]);
+    solver.assert(Eq(Box::new(Extract(0, 0, Box::new(Var(address)))), Box::new(Bits64(B64::new(1, 1)))));
+    assert_eq!(values(&mut solver), [Val::I64(8)]);
+}
