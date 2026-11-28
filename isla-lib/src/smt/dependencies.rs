@@ -5,39 +5,14 @@ impl<B: BV> Checkpoint<B> {
     /// 生成不读取历史事件的辅助SMT上下文。调用者须给出所有可访问初始值的符号。
     /// 所有断言和类型/声明保留，只移除无关定义与非SMT历史事件；保留原符号编号空间。
     pub fn smt_for_inputs(&self, inputs: &HashSet<Sym, ahash::RandomState>) -> Self {
-        let mut needed = inputs.clone();
-        let mut events = Vec::new();
-        if let Some(trace) = self.trace.as_ref().as_ref() {
-            // to_vec按逆时间排序，先标活使用者，再保留其传递依赖。
-            for event in trace.to_vec() {
-                let keep = match event {
-                    Event::Smt(Def::Assert(exp), _, _) => {
-                        exp.collect_variables(&mut needed);
-                        true
-                    }
-                    Event::Smt(Def::DefineConst(sym, exp), _, _) => {
-                        if needed.remove(sym) {
-                            exp.collect_variables(&mut needed);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    Event::Smt(..) => true,
-                    _ => false,
-                };
-                if keep {
-                    events.push(event.clone());
-                }
-            }
-        }
-        events.reverse();
+        let events = self.trace.as_ref().as_ref().into_iter().flat_map(Trace::events_rev);
+        let head = smt_dependencies(events, &mut inputs.clone(), true);
         Checkpoint {
             num: 1,
             next_var: self.next_var,
             trace: Arc::new(Some(Trace {
                 checkpoints: 0,
-                head: events,
+                head,
                 event_guards: Vec::new(),
                 head_prefix: None,
                 projected: None,
@@ -46,6 +21,94 @@ impl<B: BV> Checkpoint<B> {
             cycles: 0,
         }
     }
+
+    /// 保留入口约束和反例所用的定义。额外输入事实位于区域后缀的末尾。
+    pub(super) fn obligation_slice(&self, bad: &Exp<Sym>, fact_count: usize) -> (Self, [usize; 2], usize) {
+        let trace = self.trace.as_ref().as_ref().expect("义务检查点必须有区域后缀");
+        let (body, facts) = trace.head.split_at(trace.head.len() - fact_count);
+        let entry_events = || trace.tail.as_ref().as_ref().into_iter().flat_map(Trace::events_rev);
+        let mut needed = bad.variables();
+        let keep_facts = if facts.is_empty() {
+            Vec::new()
+        } else {
+            let mut roots = needed.clone();
+            let mut definitions = HashMap::<_, Vec<_>>::new();
+            for event in body.iter().chain(entry_events()) {
+                match event {
+                    Event::Smt(Def::Assert(exp), ..) => roots.extend(support(exp)),
+                    Event::Smt(Def::DefineConst(sym, exp), ..) => definitions.entry(*sym).or_default().push(exp),
+                    _ => (),
+                }
+            }
+            let supports: Vec<_> = facts
+                .iter()
+                .map(|event| {
+                    let Event::Smt(Def::Assert(exp), ..) = event else { unreachable!("输入事实必须是断言") };
+                    support(exp).collect::<Vec<_>>()
+                })
+                .collect();
+            // 事实同时引用多个绑定时，把新符号加入同一工作队列，直到无新依赖。
+            coi::connected_partition(&supports, roots, |sym, reached| {
+                for exp in definitions.remove(&sym).into_iter().flatten() {
+                    reached.extend(support(exp));
+                }
+            })
+        };
+        let omitted = keep_facts.iter().filter(|&&keep| !keep).count();
+        let head = smt_dependencies(
+            facts
+                .iter()
+                .zip(keep_facts)
+                .rev()
+                .filter_map(|(event, keep)| keep.then_some(event))
+                .chain(body.iter().rev()),
+            &mut needed,
+            false,
+        );
+        let tail = smt_dependencies(entry_events(), &mut needed, false);
+        let counts = [head.len(), tail.len()];
+        let tail = Arc::new(Some(Trace::from_path_cache_parts(0, tail, None, Arc::new(None))));
+        let trace = Arc::new(Some(Trace::from_path_cache_parts(1, head, None, tail)));
+        (Checkpoint { num: 2, next_var: self.next_var, trace, cycles: 0 }, counts, omitted)
+    }
+}
+
+fn support(exp: &Exp<Sym>) -> impl Iterator<Item = Sym> + '_ {
+    exp.subexpressions().filter_map(|part| match part {
+        Exp::Var(sym) | Exp::App(sym, _) => Some(*sym),
+        _ => None,
+    })
+}
+
+fn smt_dependencies<'a, B: BV>(
+    events_rev: impl Iterator<Item = &'a Event<B>>,
+    needed: &mut HashSet<Sym, ahash::RandomState>,
+    keep_declarations: bool,
+) -> Vec<Event<B>> {
+    // 按逆时间标活，每次引用沿该位置可见的定义向前追溯。
+    let mut events: Vec<_> = events_rev
+        .filter(|event| match event {
+            Event::Smt(Def::Assert(exp), ..) => {
+                exp.collect_variables(needed);
+                true
+            }
+            Event::Smt(Def::DefineConst(sym, exp), ..) => {
+                if needed.remove(sym) {
+                    exp.collect_variables(needed);
+                    true
+                } else {
+                    false
+                }
+            }
+            Event::Smt(Def::DeclareConst(sym, _), ..) => keep_declarations || needed.remove(sym),
+            // 类型和函数没有常量定义边，保留原声明顺序。
+            Event::Smt(Def::DeclareFun(..) | Def::DefineEnum(..), ..) => true,
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    events.reverse();
+    events
 }
 
 #[cfg(test)]

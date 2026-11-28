@@ -508,7 +508,7 @@ gcc -shared -fPIC -O2 -o observer.so src/isarch/fuzz/difftest/nemu_observer.c \
 
 ## 分段合并候选与诊断配置
 
-这些选项放在主配置或 `--execution-limits-config` 文件中：功能字段放 `[execution_limits.path_merge]`，只读诊断放 `[execution_limits.path_merge.diagnostics]`，`bool_proof_rlimit` 放 `[execution_limits.solver]`。CLI 在加载配置后覆盖对应字段；布尔参数必须显式传 `true` 或 `false`，因此可以关闭 TOML 已开启的选项。未指定的 CLI 参数保留 TOML 值。缺省值见表，不再读取先前新增的 `ISLA_REGION_*` 等功能／诊断环境变量；本节表格给出完整范围，其他既有环境变量不受影响。
+这些选项放在主配置或 `--execution-limits-config` 文件中：功能字段放 `[execution_limits.path_merge]`，只读诊断放 `[execution_limits.path_merge.diagnostics]`，`bool_proof_rlimit` 放 `[execution_limits.solver]`。CLI 在加载配置后覆盖对应字段；表中布尔参数接受显式 `true` 或 `false`。`--width-closed-continuation` 省略取值等同于 `true`。未指定的 CLI 参数保留 TOML 值。缺省值见表，不再读取先前新增的 `ISLA_REGION_*` 等功能／诊断环境变量；本节表格给出完整范围，其他既有环境变量不受影响。
 
 | TOML 字段 | CLI 参数 | 默认值 | 用途 |
 | --- | --- | --- | --- |
@@ -523,7 +523,7 @@ gcc -shared -fPIC -O2 -o observer.so src/isarch/fuzz/difftest/nemu_observer.c \
 | `path_merge.diagnostics.witness_shadow` | `--region-witness-shadow=true/false` | `false` | 见证影子诊断 |
 | `path_merge.diagnostics.witness_local_shadow` | `--region-witness-local-shadow=true/false` | `false` | 局部见证补全影子诊断 |
 | `path_merge.loop_fold_shapes` | `--region-loop-fold-shapes=true/false` | `true` | 扩展循环逐轮折叠形状 |
-| `path_merge.width_closed_continuation` | `--width-closed-continuation[=true/false]` | `false` | 穿过纯包装调用，在变长值用完后恢复定长汇合 |
+| `path_merge.width_closed_continuation` | `--width-closed-continuation[=true/false]` | `true` | 穿过纯包装调用，在变长值用完后恢复定长汇合 |
 | `path_merge.prefix_compact` | `--region-prefix-compact=true/false` | `true` | 迭代边界前缀固化与已完成轮次的历史释放 |
 | `path_merge.diagnostics.bool_proof_profile` | `--region-bool-proof-profile=true/false` | `false` | 可选布尔证明资源统计 |
 | `path_merge.diagnostics.progress` | `--region-progress=true/false` | `false` | 区域步数和查询进度诊断 |
@@ -597,7 +597,7 @@ progress = true
 
 区域统计的 `failure_reasons`、运行摘要的 `failure-reasons` 及诊断的 `reason` 使用 `SpeculativeRejectReason::变体名`。详细区域诊断在 `first_indeterminate` 字段和 `region_first_indeterminate_summary` 中报告首次未完成判定的位置及原因。错误详情使用相应的 `SmtError` 变体名，例如 `SmtError::Z3Unknown`，结构化错误详情也在 `cause.reason` 写入这个完整名称，Z3 原始原因仍在 `reason_unknown`。已保存的缓存摘要读回时保留原字符串。
 
-嵌套区域的五个开关各对应一类失败，控制是否保留外层区域，并把内层分叉交回外层继续。以下示例只启用有限域一类，五项缺省均为 false。
+嵌套区域的五个开关各对应一类失败，控制是否保留外层区域，并把内层分叉交回外层继续。五项均缺省开启。以下示例只启用有限域一类。
 
 ```toml
 [execution_limits.path_merge]
@@ -615,7 +615,7 @@ partial_commit_control = false
 
 对应的 CLI 为 `--partial-commit-finite-domain`、`--partial-commit-unknown-z3`、`--partial-commit-z3-timeout`、`--partial-commit-z3-resource-exhausted`、`--partial-commit-deferred-mode` 和 `--partial-commit-retry-operand`，各自接受 `=true|false`。旧字段 `partial_commit_solver` 和 `partial_commit_solver_unknown` 及其 CLI 拼写均报错。路径到限使用独立的 `on_path_timeout` 处置。
 
-要固化当前区域已经完成的子合并，设置 `--partial-commit-prefix=true` 并开启对应的原因类别。结构、状态效应和控制指令分别使用 `--partial-commit-structure`、`--partial-commit-state-effect`、`--partial-commit-control`。这些开关接受 `true|false`，默认关闭。切点须先通过安全义务验证；路径到限仍按原预算处理。
+固化当前区域已经完成的子合并需要 `partial_commit_prefix` 和对应的原因类别均开启。结构、状态效应和控制指令分别使用 `--partial-commit-structure`、`--partial-commit-state-effect`、`--partial-commit-control`。十项部分提交开关均缺省开启，CLI 接受 `=true|false`。切点须先通过安全义务验证。路径到限仍按原预算处理。
 
 使用线程中断功能构建时，`--smt-timeout` 设置单次 Z3 调用的软中断限时，省略时不限。终态查询的专用限时独立生效。直接调用构建没有这两种单次限时。
 

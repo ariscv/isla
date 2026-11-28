@@ -290,7 +290,7 @@ pub(super) fn instruction_effect<B: BV>(
         }
         Instr::Call(_, _, function, _, _) if shared.functions.contains_key(function) => {
             let summary = summaries.get(function).expect("IR 函数必须有收敛的效应摘要");
-            // 只延后普通函数的传递效应。直接原语和特殊调用仍在执行前拦截。
+            // 调用方按现有策略决定是否延后普通函数的传递效应。
             return summary
                 .rejection
                 .as_ref()
@@ -358,11 +358,11 @@ pub(super) struct CachedReject {
     pub location: SourceLoc,
 }
 impl CachedReject {
-    pub(super) fn error<B: BV>(self, frame: &LocalFrame<B>) -> ExecError {
+    pub(super) fn error<B: BV>(self, frame: &LocalFrame<B>, stage: RejectionStage) -> ExecError {
         ExecError::SpeculativeReject {
             cause: None,
             reason: self.reason,
-            provenance: RejectionProvenance::new(self.detail, RejectionStage::StaticAdmission, frame.region_arm),
+            provenance: RejectionProvenance::new(self.detail, stage, frame.region_arm),
             function: self.function,
             pc: self.pc,
             location: self.location,

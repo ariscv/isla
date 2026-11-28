@@ -455,8 +455,6 @@ fn isla_main() -> i32 {
     let mut opts = opts::common_opts();
     isarch::path_cache::Options::add_cli(&mut opts);
     isarch::region_options::add_cli(&mut opts);
-    isarch::path_merge_options::add_cli(&mut opts);
-    opts.optopt("", "region-step-budget", "区域合并步数预算，默认-1关闭，覆盖TOML", "<正整数|-1>");
     opts.optmulti(
         "",
         "filter-model-exception",
@@ -546,7 +544,6 @@ fn isla_main() -> i32 {
     opts.optmulti("", "prestate", "定向固定完整顶层寄存器初态（需单一--clause）", "<reg>=<value>");
     opts.optopt("", "encoding-slices-config", "加载编码分片 TOML（[[encoding_slices]]，叠加到 -C 配置之上）", "<file>");
     opts.optflag("", "all", "执行所有clause");
-    opts::add_path_merge_flags(&mut opts);
     opts.optopt("", "itrace", "把完整逐指令轨迹写入文件，可与 ftrace/btrace 组合", "<path>");
     opts.optflag("", "ftrace", "记录函数调用和返回");
     opts.optflag("", "btrace", "输出静态分支清单和实际条件分支轨迹");
@@ -655,22 +652,6 @@ fn isla_main() -> i32 {
         None
     };
 
-    let region_step_budget = match matches
-        .opt_str("region-step-budget")
-        .map(|text| {
-            let value = text.parse::<i64>().map_err(|_| "--region-step-budget 必须为整数".to_string())?;
-            isla_lib::config::parse_region_step_budget(value)?;
-            Ok::<_, String>(value)
-        })
-        .transpose()
-    {
-        Ok(value) => value,
-        Err(error) => {
-            eprintln!("{error}");
-            return 1;
-        }
-    };
-
     isla_lib::smt::configure_z3_timeout(smt_timeout);
     if let Some(directory) = matches.opt_str("slow-query-dump-dir") {
         let threshold = match parse_duration_arg(
@@ -741,25 +722,9 @@ fn isla_main() -> i32 {
         isa_config.execution_limits = Some(config);
     }
 
-    match opts::path_merge_cli(&matches) {
-        Ok(Some(enabled)) => {
-            isa_config.execution_limits.get_or_insert_with(ExecutionLimitsConfig::default).path_merge.enabled =
-                Some(enabled);
-        }
-        Ok(None) => {}
-        Err(error) => {
-            eprintln!("{error}");
-            return 1;
-        }
-    }
-
     let had_limits = isa_config.execution_limits.is_some();
     let mut limits = isa_config.execution_limits.take().unwrap_or_default();
     limits.filter_match_failures |= matches.opt_present("filter-match-failures");
-    if let Err(error) = isarch::path_merge_options::apply_cli(&matches, &mut limits) {
-        eprintln!("{error}");
-        return 1;
-    }
     if let Err(error) = isarch::region_options::apply_cli(&matches, &mut limits) {
         eprintln!("{error}");
         return 1;
@@ -769,32 +734,12 @@ fn isla_main() -> i32 {
         eprintln!("{error}");
         return 1;
     }
-    isla_lib::smt::configure_solver_options(isla_lib::smt::SolverOptions {
-        on_unknown: limits.solver.on_unknown,
-        skip_branch_checks: solver_region_options.skip_branch_checks,
-        skip_bool_proofs: solver_region_options.skip_bool_proofs,
-        no_smt: solver_region_options.no_smt,
-        keep_bool_proofs: solver_region_options.no_smt_keep_bool_proofs,
-        finite_domain_enumeration: limits.path_merge.finite_domain_enumeration,
-        incremental_choice_dag: limits.path_merge.incremental_choice_dag,
-        coi_query_slicing: limits.path_merge.coi_query_slicing,
-        finite_domain_ground_eval: limits.path_merge.finite_domain_ground_eval,
-        bv_rewrite: solver_region_options.bv_rewrite,
-    });
+    isla_lib::smt::configure_solver_options(isla_lib::smt::SolverOptions::from_config(&limits));
     if solver_region_options.no_smt {
         eprintln!("未认证候选构造：no_smt=true keep_bool_proofs={}", solver_region_options.no_smt_keep_bool_proofs);
     }
     if had_limits || limits != ExecutionLimitsConfig::default() {
         isa_config.execution_limits = Some(limits);
-    }
-
-    if let Some(value) = region_step_budget {
-        let limits = isa_config.execution_limits.get_or_insert_with(Default::default);
-        if limits.enabled == Some(false) {
-            eprintln!("execution_limits.enabled=false 时不能指定 --region-step-budget");
-            return 1;
-        }
-        limits.path_merge.step_budget = Some(value);
     }
 
     let assertion_mode = AssertionMode::Optimistic;
