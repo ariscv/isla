@@ -2712,6 +2712,14 @@ fn check_slice_update_bounds<B: BV>(
     };
     assert!(matches!(width, 64 | 128), "更新索引必须是机器整数或整数");
     let in_bounds = Exp::Bvule(Box::new(index), Box::new(smt_u64_width(u64::from(max_index), width)));
+    check_slice_update_range(in_bounds, solver, info)
+}
+
+fn check_slice_update_range<B: BV>(
+    in_bounds: Exp<Sym>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<(), ExecError> {
     if !solver.range_check_handled(&in_bounds, info)
         && solver.check_sat_with_for_range(&Exp::Not(Box::new(in_bounds.clone())), info).is_sat()?
     {
@@ -3061,6 +3069,9 @@ fn vector_update_subrange<B: BV>(
     _: &mut LocalFrame<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
+    if sym_bits::supports_update_subrange(&args, solver) {
+        return sym_bits::update_subrange(&args[0], &args[2], &args[3], solver, info);
+    }
     set_slice_internal(args[0].clone(), args[2].clone(), args[3].clone(), solver, info)
 }
 

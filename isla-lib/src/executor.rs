@@ -3214,7 +3214,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         crate::primop_util::materialize_overlays(value, solver, *info)?;
                     }
                 }
-                if !primop::sym_bits::supports_variadic(*f) {
+                if !primop::sym_bits::supports_variadic(*f, &args, solver) {
                     for value in &mut args {
                         primop::sym_bits::concretize(value, solver, *info)?;
                     }
