@@ -63,6 +63,7 @@ pub struct LocalState<'ir, B> {
     pub(super) loop_attempt_seen: bool,
     /// 当前路径继承的根区域拒绝次数；仅用于终态来源诊断。
     pub(super) region_fallbacks: usize,
+    pub(super) ram_join: Option<Arc<super::region_merge::specialize::RamJoin>>,
     pub(super) vars: Bindings<'ir, B>,
     pub(super) regs: RegisterBindings<'ir, B>,
     pub(super) lets: Bindings<'ir, B>,
@@ -80,6 +81,9 @@ pub struct LocalState<'ir, B> {
 
 impl<'ir, B: BV> LocalState<'ir, B> {
     fn remap_symbols(&mut self, remap: &crate::smt::SymRemap) {
+        if let Some(join) = &mut self.ram_join {
+            Arc::make_mut(join).remap(remap);
+        }
         for value in self.vars.values_mut().chain(self.lets.values_mut()) {
             if let UVal::Init(value) = value {
                 *value = value.remap_symbols(remap);
@@ -172,6 +176,7 @@ pub struct Frame<'ir, B> {
     pub(super) region_merge_records: super::MergeHistory<B>,
     pub(super) arm_error: Option<(ExecError, bool)>,
     pub(super) arm_error_memory_guards: Arc<[(usize, smtlib::Exp<Sym>)]>,
+    pub(super) pending_join_branch: Option<Arc<smtlib::Exp<Sym>>>,
     pub(super) pending_retry_operand: Option<(usize, Val<B>)>,
     pub(super) execution_limit_state: Arc<ExecutionLimitPathState>,
     pub(super) local_state: Arc<LocalState<'ir, B>>,
@@ -217,6 +222,7 @@ pub fn unfreeze_frame<'ir, B: BV>(frame: &Frame<'ir, B>) -> LocalFrame<'ir, B> {
         region_arm: None,
         arm_error: frame.arm_error.clone(),
         arm_error_memory_guards: frame.arm_error_memory_guards.clone(),
+        pending_join_branch: frame.pending_join_branch.clone(),
         pending_retry_operand: frame.pending_retry_operand.clone(),
         execution_limit_state: Arc::clone(&frame.execution_limit_state),
         local_state: Arc::clone(&frame.local_state),
@@ -254,6 +260,7 @@ pub struct LocalFrame<'ir, B> {
     pub(super) region_merge_records: super::MergeHistory<B>,
     pub(super) arm_error: Option<(ExecError, bool)>,
     pub(super) arm_error_memory_guards: Arc<[(usize, smtlib::Exp<Sym>)]>,
+    pub(super) pending_join_branch: Option<Arc<smtlib::Exp<Sym>>>,
     pub(super) pending_retry_operand: Option<(usize, Val<B>)>,
     pub(super) execution_limit_state: Arc<ExecutionLimitPathState>,
     pub(super) local_state: Arc<LocalState<'ir, B>>,
@@ -312,6 +319,7 @@ impl<'ir, B: Clone> Clone for LocalFrame<'ir, B> {
             region_merge_records: self.region_merge_records.clone(),
             arm_error: self.arm_error.clone(),
             arm_error_memory_guards: self.arm_error_memory_guards.clone(),
+            pending_join_branch: self.pending_join_branch.clone(),
             pending_retry_operand: self.pending_retry_operand.clone(),
             execution_limit_state: self.execution_limit_state.clone(),
             local_state: self.local_state.clone(),
@@ -351,6 +359,7 @@ pub fn freeze_frame<'ir, B: BV>(frame: &LocalFrame<'ir, B>) -> Frame<'ir, B> {
         region_merge_records: frame.region_merge_records.clone(),
         arm_error: frame.arm_error.clone(),
         arm_error_memory_guards: frame.arm_error_memory_guards.clone(),
+        pending_join_branch: frame.pending_join_branch.clone(),
         pending_retry_operand: frame.pending_retry_operand.clone(),
         execution_limit_state: Arc::clone(&frame.execution_limit_state),
         local_state: Arc::clone(&frame.local_state),
@@ -387,6 +396,9 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         self.arm_error_memory_guards = Arc::from(
             self.arm_error_memory_guards.iter().map(|(index, guard)| (*index, remap.exp(guard))).collect::<Vec<_>>(),
         );
+        if let Some(guard) = &mut self.pending_join_branch {
+            *guard = Arc::new(remap.exp(guard));
+        }
         if let Some((_, value)) = &mut self.pending_retry_operand {
             *value = value.remap_symbols(remap);
         }
@@ -707,6 +719,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
             region_merge_records: super::MergeHistory::default(),
             arm_error: None,
             arm_error_memory_guards: Arc::from([]),
+            pending_join_branch: None,
             pending_retry_operand: None,
             execution_limit_state: Arc::new(ExecutionLimitPathState::default()),
             local_state: Arc::new(LocalState {
@@ -717,6 +730,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
                 },
                 loop_attempt_seen: false,
                 region_fallbacks: 0,
+                ram_join: None,
                 vars,
                 regs,
                 lets,

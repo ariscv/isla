@@ -20,6 +20,7 @@ mod loop_fold;
 pub(super) mod parallel_arms;
 mod parallel_errors;
 pub(super) mod prefix_commit;
+pub(super) mod specialize;
 
 /// 任一祖先区域拒绝时，随该次推演撤销失败任务的发布。
 pub(super) struct ArmErrorSink<'ir, 'task, B: BV> {

@@ -32,6 +32,7 @@ pub(super) fn branch_arm<'ir, B: BV>(
     let mut arm = base.clone();
     arm.pc = pc;
     arm.region_arm = Some(owner);
+    arm.pending_join_branch = Some(Arc::new(guard.clone()));
     let access = cost::make_mut(&mut arm.local_state).speculative_access.as_mut().unwrap();
     access.guard = Some(match access.guard.take() {
         Some(parent) => smtlib::Exp::And(Box::new(parent), Box::new(guard)),
@@ -812,7 +813,11 @@ fn prepare_state<'ir, B: BV>(
                     a
                 } else {
                     use smtlib::Exp::{Ite, Var};
-                    solver.define_const(Ite(Box::new(Var(condition)), Box::new(Var(a)), Box::new(Var(b))), info)
+                    let version =
+                        solver.define_const(Ite(Box::new(Var(condition)), Box::new(Var(a)), Box::new(Var(b))), info);
+                    cost::make_mut(&mut merged.local_state).ram_join =
+                        Some(Arc::new(super::region_merge::specialize::RamJoin { condition, version, a, b }));
+                    version
                 };
                 if merged.memory.ram_version() != Some(version) {
                     merged.memory_mut().set_ram_version(version);
@@ -822,6 +827,12 @@ fn prepare_state<'ir, B: BV>(
         }
     } else {
         merged.memory = left.memory.clone();
+    }
+    if left.memory.ram_version() == right.memory.ram_version() {
+        let join = left.local_state.ram_join.as_ref().or(right.local_state.ram_join.as_ref());
+        if join.is_some() {
+            cost::make_mut(&mut merged.local_state).ram_join = join.cloned();
+        }
     }
     let lhs = left.local_state.speculative_access.as_ref().unwrap();
     let rhs = right.local_state.speculative_access.as_ref().unwrap();
@@ -1040,7 +1051,8 @@ fn prepare_state<'ir, B: BV>(
         }
         if !registers.contains(reg) {
             let value = a.or(b).expect("已读取寄存器必须初始化");
-            if base.regs().get_last_if_initialized(*reg) != Some(value) {
+            // 已初始化的入口值在两臂都未被写入；臂内选边只在本臂守卫下有效。
+            if base.regs().get_last_if_initialized(*reg).is_none() {
                 merged.regs_mut().assign(*reg, value.clone(), shared);
             }
             continue;

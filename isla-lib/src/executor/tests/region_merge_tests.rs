@@ -2,6 +2,9 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[path = "merge_cond_specialize_tests.rs"]
+mod merge_cond_specialize_tests;
+
 #[path = "ptwalk_bound_tests.rs"]
 mod ptwalk_bound_tests;
 
