@@ -295,3 +295,92 @@ fn imported_deferred_prefix_includes_local_assertions_in_each_obligation() {
     });
     solver.rollback_transaction(root);
 }
+
+fn full_obligation_replay(solver: &Solver<B64>, info: SourceLoc) -> SmtResult {
+    let state = solver.deferred_assertions.as_ref().unwrap();
+    let bad = Exp::Var(state.arm.obligations.last().unwrap().bad);
+    let mut head: Vec<_> = solver.transaction_events[state.event_start..]
+        .iter()
+        .filter(|event| matches!(event, Event::Smt(def, ..) if !matches!(def, Def::Assert(_))))
+        .cloned()
+        .collect();
+    head.extend(
+        state.arm.input_facts.iter().cloned().map(|fact| Event::Smt(Def::Assert(fact), DefAttrs::default(), info)),
+    );
+    let trace = Arc::new(Some(Trace::from_path_cache_parts(state.entry.num, head, None, state.entry.trace.clone())));
+    let point = Checkpoint { num: state.entry.num + 1, next_var: solver.next_var, trace, cycles: 0 };
+    Solver::<B64>::from_checkpoint(solver.ctx, point).check_sat_with(&bad, info)
+}
+
+#[test]
+fn obligation_replay_keeps_only_the_definition_cone() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    for (condition, expected) in [(false, Sat), (true, Unsat)] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let entry = solver.define_const(Exp::Bool(condition), info);
+        for _ in 0..128 {
+            solver.define_const(Exp::Var(entry), info);
+        }
+        solver.with_deferred_region_queries(|solver| {
+            let root = solver.start_transaction();
+            let relevant = solver.define_const(Exp::Var(entry), info);
+            for _ in 0..256 {
+                solver.define_const(Exp::Var(relevant), info);
+            }
+            solver.defer_assertion(Exp::Var(relevant), info);
+            assert_eq!(full_obligation_replay(solver, info), expected);
+            let before = REPLAY_SMT_EVENTS.get();
+            assert_eq!(solver.check_deferred_assertions(info), Some(expected));
+            // 入口值、区域内别名、义务前缀起点及反例定义。
+            assert_eq!(REPLAY_SMT_EVENTS.get() - before, 4);
+            solver.rollback_transaction(root);
+        });
+    }
+}
+
+#[test]
+fn obligation_replay_follows_input_facts_to_a_fixed_point() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        let x = solver.declare_const(Ty::Bool, info);
+        let y = solver.declare_const(Ty::Bool, info);
+        let z = solver.declare_const(Ty::Bool, info);
+        let unrelated = solver.declare_const(Ty::Bool, info);
+        let alias = solver.define_const(Exp::Var(x), info);
+        solver.defer_assertion(Exp::Var(alias), info);
+        // 按相反的依赖顺序提交事实，且不将它们计入义务的前序断言。
+        solver.assert_region_input_fact(Exp::Var(z));
+        solver.assert_region_input_fact(Exp::Eq(Box::new(Exp::Var(y)), Box::new(Exp::Var(z))));
+        solver.assert_region_input_fact(Exp::Var(unrelated));
+        solver.assert_region_input_fact(Exp::Eq(Box::new(Exp::Var(x)), Box::new(Exp::Var(y))));
+        assert_eq!(full_obligation_replay(solver, info), Unsat);
+        let before = REPLAY_SMT_EVENTS.get();
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+        assert_eq!(REPLAY_SMT_EVENTS.get() - before, 9);
+        solver.rollback_transaction(root);
+    });
+}
+
+#[test]
+fn obligation_replay_preserves_a_disjoint_contradictory_fact() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        let unrelated = solver.declare_const(Ty::Bool, info);
+        solver.defer_assertion(Exp::Bool(false), info);
+        solver.assert_region_input_fact(Exp::Var(unrelated));
+        solver.assert_region_input_fact(Exp::Not(Box::new(Exp::Var(unrelated))));
+        assert_eq!(full_obligation_replay(solver, info), Unsat);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+        solver.rollback_transaction(root);
+    });
+}
