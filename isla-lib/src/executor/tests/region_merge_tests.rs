@@ -5128,6 +5128,7 @@ fn merge_enumeration_budget_边枚举边回调并正常截断回滚() {
             &|_, _, _, _, _| Err(ExecError::SampleOutputStopped("output_budget")),
             None,
             false,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -5194,6 +5195,7 @@ fn merge_enumeration_budget_256组合及多线程守卫规范编号() {
                 },
                 None,
                 false,
+                None,
             )
             .unwrap()
             .unwrap();
@@ -5268,6 +5270,7 @@ fn merge_enumeration_budget_路径上限恰好落在类末仍标记后续类截�
             &|_, _, _, _, _| Ok(()),
             None,
             false,
+            None,
         )
         .unwrap()
         .unwrap();

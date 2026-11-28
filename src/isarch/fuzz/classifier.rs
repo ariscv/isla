@@ -71,6 +71,7 @@ pub fn run<B: BV>(
     exploration_seconds: f64,
     mut cache: crate::isarch::path_cache::Run<B>,
     execution_limits: &isla_lib::executor::ExecutionLimits,
+    witness_seed: Option<u64>,
 ) {
     assert!(!paths.is_empty(), "fuzz 没有完成路径");
     assert!(threads > 0);
@@ -108,6 +109,7 @@ pub fn run<B: BV>(
                 &limits,
                 Some(&writer),
                 None,
+                witness_seed,
             )
             .expect("缓存初始 corpus 枚举失败")
             .expect("初始 corpus 必须开启枚举");

@@ -484,7 +484,9 @@ gcc -shared -fPIC -O2 -o observer.so src/isarch/fuzz/difftest/nemu_observer.c \
 
 ## 见证随机化
 
-`solve-state --witness-randomization 42` 使用固定随机种子具体化 `gen` 中的指令代表。`auto` 随机选取并打印种子，`off` 关闭。也可以在 ISA 配置顶层设置 `witness_randomization = 42` 或布尔值，CLI 优先，缺省关闭。记录的 `witness-randomization` 含种子、尝试的偏好数和实际满足的偏好数。
+`solve-state --witness-randomization 42` 使用固定随机种子具体化 `gen` 中的指令代表。`auto` 随机选取并打印种子，`off` 关闭。也可以在 ISA 配置顶层设置 `witness_randomization = 42` 或布尔值，CLI 优先，缺省关闭。`gen` 中的 `witness-randomization` 记录种子、尝试的偏好数和实际满足的偏好数。
+
+同一设置也适用于现场和缓存的样本导出，以及从缓存生成的初始 corpus。导出先确定守卫类和选定的投影片段，再在独立求解器中使用随机相位，按样本身份的随机流给未赋值的布尔和位向量声明填值。`class_cap=1` 时，开启随机化会跳过规范最小值选择。前态、后态和返回值从同一最终模型具体化。
 
 只有满足完整路径与编码约束的模型才会替换原见证。代表的前态、后态和返回值使用同一个求解模型。路径枚举、样本导出、缓存和 judge 沿用原语义。
 
