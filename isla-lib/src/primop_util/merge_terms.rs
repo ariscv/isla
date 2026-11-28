@@ -6,6 +6,7 @@ pub(crate) trait MergeTerms<B: BV> {
     fn sort(&self, symbol: Sym) -> Option<smtlib::Ty>;
     fn is_sail_bitvector(&self, symbol: Sym) -> bool;
     fn define(&mut self, exp: Exp<Sym>, bits: bool, info: SourceLoc) -> Sym;
+    fn define_join(&mut self, exp: Exp<Sym>, bits: bool, info: SourceLoc) -> Sym;
     fn declare(&mut self, ty: smtlib::Ty, bits: bool, info: SourceLoc) -> Sym;
     fn get_enum(&mut self, name: Name, size: usize) -> EnumId;
     fn assert_region_input_fact(&mut self, exp: Exp<Sym>);
@@ -46,10 +47,6 @@ pub(crate) trait MergeTerms<B: BV> {
         self.define(exp, false, info)
     }
 
-    fn define_bitvector(&mut self, exp: Exp<Sym>, info: SourceLoc) -> Sym {
-        self.define(exp, true, info)
-    }
-
     fn declare_const(&mut self, ty: smtlib::Ty, info: SourceLoc) -> Sym {
         self.declare(ty, false, info)
     }
@@ -74,6 +71,12 @@ impl<B: BV> MergeTerms<B> for Solver<'_, B> {
         } else {
             self.define_const(exp, info)
         }
+    }
+
+    fn define_join(&mut self, exp: Exp<Sym>, bits: bool, info: SourceLoc) -> Sym {
+        let sym = self.fresh();
+        self.add_join_definition(smtlib::Def::DefineConst(sym, exp), bits, info);
+        sym
     }
 
     fn declare(&mut self, ty: smtlib::Ty, bits: bool, info: SourceLoc) -> Sym {

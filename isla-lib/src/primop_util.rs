@@ -281,7 +281,7 @@ pub(crate) fn build_ite_terms<B: BV>(
     solver: &mut dyn MergeTerms<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    build_ite_with(b, lhs, rhs, solver, info, build_ite_terms)
+    build_ite_with::<B, false>(b, lhs, rhs, solver, info, build_ite_terms)
 }
 
 // 只检查结构与已有 sort，不声明符号、不查询模型。先检查整组候选，
@@ -411,10 +411,20 @@ pub(crate) fn build_vector_ite<B: BV>(
         return Err(ExecError::IncompatibleMerge);
     }
     // 标签仍走既有 Kind / Unwrap 检查；不在此处假定任何标签已匹配。
-    build_ite_with(b, lhs, rhs, solver, info, build_ite_terms)
+    build_ite_with::<B, false>(b, lhs, rhs, solver, info, build_ite_terms)
 }
 
-fn build_ite_with<B: BV>(
+pub(crate) fn build_join_ite<B: BV>(
+    b: Sym,
+    lhs: &Val<B>,
+    rhs: &Val<B>,
+    solver: &mut dyn MergeTerms<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
+    build_ite_with::<B, true>(b, lhs, rhs, solver, info, build_join_ite)
+}
+
+fn build_ite_with<B: BV, const JOIN: bool>(
     b: Sym,
     lhs: &Val<B>,
     rhs: &Val<B>,
@@ -422,14 +432,14 @@ fn build_ite_with<B: BV>(
     info: SourceLoc,
     merge_payload: fn(Sym, &Val<B>, &Val<B>, &mut dyn MergeTerms<B>, SourceLoc) -> Result<Val<B>, ExecError>,
 ) -> Result<Val<B>, ExecError> {
-    let result = build_ite_with_inner(b, lhs, rhs, solver, info, merge_payload);
+    let result = build_ite_with_inner::<B, JOIN>(b, lhs, rhs, solver, info, merge_payload);
     if let Err(error) = &result {
         crate::executor::stats::merge_diagnostics::failed(lhs, rhs, solver, error);
     }
     result
 }
 
-fn build_ite_with_inner<B: BV>(
+fn build_ite_with_inner<B: BV, const JOIN: bool>(
     b: Sym,
     lhs: &Val<B>,
     rhs: &Val<B>,
@@ -443,6 +453,13 @@ fn build_ite_with_inner<B: BV>(
     if lhs == rhs {
         return Ok(lhs.clone());
     }
+    let define_choice = |solver: &mut dyn MergeTerms<B>, exp, bits| {
+        if JOIN {
+            solver.define_join(exp, bits, info)
+        } else {
+            solver.define(exp, bits, info)
+        }
+    };
     let is_list = matches!(lhs, Val::List(_));
     match (lhs, rhs) {
         (Val::Unit, Val::Unit) => Ok(Val::Unit),
@@ -495,8 +512,11 @@ fn build_ite_with_inner<B: BV>(
                 ))
             } else {
                 use smtlib::Exp::*;
-                let sym_id =
-                    solver.define_const(Ite(Box::new(Var(b)), Box::new(l_id.to_smt()), Box::new(r_id.to_smt())), info);
+                let sym_id = define_choice(
+                    solver,
+                    Ite(Box::new(Var(b)), Box::new(l_id.to_smt()), Box::new(r_id.to_smt())),
+                    false,
+                );
 
                 let mut possibilities = HashMap::default();
                 possibilities.insert(*l_id, lhs.as_ref().clone());
@@ -508,7 +528,7 @@ fn build_ite_with_inner<B: BV>(
         (Val::Ctor(l_id, lhs), Val::SymbolicCtor(r_id, rhs)) => {
             use smtlib::Exp::*;
             let sym_id =
-                solver.define_const(Ite(Box::new(Var(b)), Box::new(l_id.to_smt()), Box::new(Var(*r_id))), info);
+                define_choice(solver, Ite(Box::new(Var(b)), Box::new(l_id.to_smt()), Box::new(Var(*r_id))), false);
 
             let mut possibilities = rhs.clone();
             match possibilities.entry(*l_id) {
@@ -530,13 +550,14 @@ fn build_ite_with_inner<B: BV>(
             use smtlib::Exp::*;
             let not_b = solver.define_const(Not(Box::new(Var(b))), info);
             crate::executor::stats::merge_diagnostics::with_swapped(|| {
-                build_ite_with(not_b, rhs, lhs, solver, info, merge_payload)
+                build_ite_with::<B, JOIN>(not_b, rhs, lhs, solver, info, merge_payload)
             })
         }
 
         (Val::SymbolicCtor(l_id, lhs), Val::SymbolicCtor(r_id, rhs)) => {
             use smtlib::Exp::*;
-            let sym_id = solver.define_const(Ite(Box::new(Var(b)), Box::new(Var(*l_id)), Box::new(Var(*r_id))), info);
+            let sym_id =
+                define_choice(solver, Ite(Box::new(Var(b)), Box::new(Var(*l_id)), Box::new(Var(*r_id))), false);
 
             let mut possibilities = lhs.clone();
             for (ctor, rhs_val) in rhs.iter().collect::<std::collections::BTreeMap<_, _>>() {
@@ -568,11 +589,8 @@ fn build_ite_with_inner<B: BV>(
                 Val::Symbolic(sym) => solver.is_sail_bitvector(*sym),
                 _ => false,
             };
-            if is_bits(lhs) || is_bits(rhs) {
-                solver.define_bitvector(exp, info).into()
-            } else {
-                solver.define_const(exp, info).into()
-            }
+            let bits = is_bits(lhs) || is_bits(rhs);
+            define_choice(solver, exp, bits).into()
         }
     }
 }
@@ -968,7 +986,7 @@ fn merge_val_inner_mode<B: BV, const CONCRETE: bool>(
         if val_a == val_b {
             return Ok(val_a.clone());
         }
-        let guard = solver.define_const(smtlib::Exp::Var(cond), info);
+        let guard = solver.define_join(smtlib::Exp::Var(cond), false, info);
         solver.record_guarded_value();
         return Ok(Val::Guarded(guard, Box::new((val_a.clone(), val_b.clone()))));
     }
@@ -984,17 +1002,17 @@ fn merge_val_inner_mode<B: BV, const CONCRETE: bool>(
                 Box::new(guarded_integer_expr(val_a, info)?),
                 Box::new(guarded_integer_expr(val_b, info)?),
             );
-            return Ok(Val::Symbolic(solver.define_const(expr, info)));
+            return Ok(Val::Symbolic(solver.define_join(expr, false, info)));
         }
     }
     if CONCRETE && list_choice(val_a) && list_choice(val_b) {
         return match (val_a, val_b) {
             _ if val_a == val_b => Ok(val_a.clone()),
             (Val::List(a), Val::List(b)) if a.len() == b.len() => {
-                build_ite_with(cond, val_a, val_b, solver, info, merge_val_mode::<B, CONCRETE>)
+                build_ite_with::<B, true>(cond, val_a, val_b, solver, info, merge_val_mode::<B, CONCRETE>)
             }
             _ => {
-                let guard = solver.define_const(smtlib::Exp::Var(cond), info);
+                let guard = solver.define_join(smtlib::Exp::Var(cond), false, info);
                 crate::executor::concrete_values::created();
                 Ok(Val::Guarded(guard, Box::new((val_a.clone(), val_b.clone()))))
             }
@@ -1018,12 +1036,12 @@ fn merge_val_inner_mode<B: BV, const CONCRETE: bool>(
             if val_a == val_b {
                 Ok(val_a.clone())
             } else {
-                build_ite_terms(cond, val_a, val_b, solver, info)
+                build_join_ite(cond, val_a, val_b, solver, info)
             }
         }
 
         (Val::MixedBits(_), Val::MixedBits(_) | Val::Bits(_)) | (Val::Bits(_), Val::MixedBits(_)) if CONCRETE => {
-            build_ite_terms(cond, val_a, val_b, solver, info)
+            build_join_ite(cond, val_a, val_b, solver, info)
         }
 
         (Val::Unit, Val::Unit) => Ok(Val::Unit),
@@ -1057,11 +1075,12 @@ fn merge_val_inner_mode<B: BV, const CONCRETE: bool>(
         | (Val::SymbolicCtor(_, _), Val::SymbolicCtor(_, _)) => {
             // 沿用联合值的既有标签 ITE 与 possibilities 编码；重叠标签的载荷仍
             // 递归走严格合并，不把不同类型、机器整数等不可表示的载荷强行合并。
-            build_ite_with(cond, val_a, val_b, solver, info, merge_val_mode::<B, CONCRETE>).map_err(|error| match error
-            {
-                ExecError::Smt(_) | ExecError::Timeout => error,
-                _ => ExecError::IncompatibleUnionPayload,
-            })
+            build_ite_with::<B, true>(cond, val_a, val_b, solver, info, merge_val_mode::<B, CONCRETE>).map_err(
+                |error| match error {
+                    ExecError::Smt(_) | ExecError::Timeout => error,
+                    _ => ExecError::IncompatibleUnionPayload,
+                },
+            )
         }
 
         // 向量长度保持具体，元素递归沿用路径合流的严格类型与整数限制。
@@ -1072,10 +1091,10 @@ fn merge_val_inner_mode<B: BV, const CONCRETE: bool>(
             overlay_vector::merge(cond, val_a, val_b, solver, info, merge_val_mode::<B, CONCRETE>, true)
         }
         (Val::Vector(_), Val::Vector(_)) => {
-            build_ite_with(cond, val_a, val_b, solver, info, merge_val_mode::<B, CONCRETE>)
+            build_ite_with::<B, true>(cond, val_a, val_b, solver, info, merge_val_mode::<B, CONCRETE>)
         }
 
-        (Val::Symbolic(_), _) | (_, Val::Symbolic(_)) => build_ite_terms(cond, val_a, val_b, solver, info),
+        (Val::Symbolic(_), _) | (_, Val::Symbolic(_)) => build_join_ite(cond, val_a, val_b, solver, info),
 
         // I64 和 I128 都可能用于长度、索引和位宽计算；不同整数必须保留具体值。
         (Val::I64(_), Val::I64(_))

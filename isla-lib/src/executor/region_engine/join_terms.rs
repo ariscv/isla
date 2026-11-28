@@ -10,7 +10,7 @@ pub(in crate::executor) struct Terms<'a, 'ctx, B> {
 }
 
 pub(in crate::executor) enum Operation<B> {
-    Define(Sym, Arc<Exp<Sym>>, bool, SourceLoc),
+    Define(Sym, Arc<Exp<Sym>>, bool, bool, SourceLoc),
     Declare(Sym, Ty, bool, SourceLoc),
     Enum(Name, usize),
     Fact(Exp<Sym>),
@@ -21,8 +21,13 @@ pub(in crate::executor) enum Operation<B> {
 pub(in crate::executor) fn emit<B: BV>(operations: Vec<Operation<B>>, solver: &mut Solver<B>) {
     for operation in operations {
         match operation {
-            Operation::Define(sym, exp, bits, loc) => {
-                solver.add_join_definition(Def::DefineConst(sym, Arc::unwrap_or_clone(exp)), bits, loc);
+            Operation::Define(sym, exp, bits, join, loc) => {
+                let def = Def::DefineConst(sym, Arc::unwrap_or_clone(exp));
+                if join {
+                    solver.add_join_definition(def, bits, loc);
+                } else {
+                    solver.add_planned_definition(def, bits, loc);
+                }
             }
             Operation::Declare(sym, ty, bits, loc) => {
                 solver.add_join_definition(Def::DeclareConst(sym, ty), bits, loc);
@@ -40,6 +45,15 @@ pub(in crate::executor) fn emit<B: BV>(operations: Vec<Operation<B>>, solver: &m
 impl<'a, 'ctx, B: BV> Terms<'a, 'ctx, B> {
     pub(super) fn new(solver: &'a Solver<'ctx, B>) -> Self {
         Self { solver, start: solver.next_join_symbol(), symbols: Vec::new(), operations: Vec::new() }
+    }
+
+    fn plan_definition(&mut self, exp: Exp<Sym>, bits: bool, join: bool, info: SourceLoc) -> Sym {
+        let sym = Sym::from_u32(self.next());
+        let ty = self.expression_sort(&exp);
+        let exp = Arc::new(exp);
+        self.symbols.push((ty, bits, Some(exp.clone())));
+        self.operations.push(Operation::Define(sym, exp, bits, join, info));
+        sym
     }
 
     pub(super) fn mark(&self) -> usize {
@@ -85,12 +99,11 @@ impl<B: BV> MergeTerms<B> for Terms<'_, '_, B> {
     }
 
     fn define(&mut self, exp: Exp<Sym>, bits: bool, info: SourceLoc) -> Sym {
-        let sym = Sym::from_u32(self.next());
-        let ty = self.expression_sort(&exp);
-        let exp = Arc::new(exp);
-        self.symbols.push((ty, bits, Some(exp.clone())));
-        self.operations.push(Operation::Define(sym, exp, bits, info));
-        sym
+        self.plan_definition(exp, bits, false, info)
+    }
+
+    fn define_join(&mut self, exp: Exp<Sym>, bits: bool, info: SourceLoc) -> Sym {
+        self.plan_definition(exp, bits, true, info)
     }
 
     fn declare(&mut self, ty: Ty, bits: bool, info: SourceLoc) -> Sym {

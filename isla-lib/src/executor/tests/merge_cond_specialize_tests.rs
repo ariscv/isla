@@ -153,3 +153,23 @@ fn merge_cond_specialize_import_renames_the_live_ram_version() {
     frame.remap_symbols(&crate::smt::SymRemap::from_pairs([(version, imported)]), 0);
     assert_eq!(frame.memory().ram_version(), Some(imported));
 }
+
+#[test]
+fn merge_cond_specialize_direct_merge_marks_constructor_tags_only() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = info();
+    let condition = solver.declare_const(smtlib::Ty::Bool, loc);
+    let left = test_name(2288);
+    let right = test_name(2289);
+    let left = Val::Ctor(left, Box::new(Val::Unit));
+    let right = Val::Ctor(right, Box::new(Val::Unit));
+    let merged = crate::primop_util::merge_val_mode::<B64, false>(condition, &left, &right, &mut solver, loc).unwrap();
+    let Val::SymbolicCtor(tag, _) = merged else { panic!("汇合必须生成符号标签") };
+    let data = crate::primop_util::build_ite(condition, &left, &right, &mut solver, loc).unwrap();
+    let Val::SymbolicCtor(ordinary, _) = data else { panic!("普通 ITE 必须生成符号标签") };
+    let mut selected = solver.join_branch_selection(&Term::Var(condition), true).expect("直接汇合登记选择器");
+    assert_ne!(solver.select_join_symbol(tag, &mut selected), tag);
+    assert_eq!(solver.select_join_symbol(ordinary, &mut selected), ordinary);
+}

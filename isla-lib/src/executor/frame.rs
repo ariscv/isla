@@ -63,7 +63,6 @@ pub struct LocalState<'ir, B> {
     pub(super) loop_attempt_seen: bool,
     /// 当前路径继承的根区域拒绝次数；仅用于终态来源诊断。
     pub(super) region_fallbacks: usize,
-    pub(super) ram_join: Option<Arc<super::region_merge::specialize::RamJoin>>,
     pub(super) vars: Bindings<'ir, B>,
     pub(super) regs: RegisterBindings<'ir, B>,
     pub(super) lets: Bindings<'ir, B>,
@@ -81,9 +80,6 @@ pub struct LocalState<'ir, B> {
 
 impl<'ir, B: BV> LocalState<'ir, B> {
     fn remap_symbols(&mut self, remap: &crate::smt::SymRemap) {
-        if let Some(join) = &mut self.ram_join {
-            Arc::make_mut(join).remap(remap);
-        }
         for value in self.vars.values_mut().chain(self.lets.values_mut()) {
             if let UVal::Init(value) = value {
                 *value = value.remap_symbols(remap);
@@ -737,7 +733,6 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
                 },
                 loop_attempt_seen: false,
                 region_fallbacks: 0,
-                ram_join: None,
                 vars,
                 regs,
                 lets,

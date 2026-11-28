@@ -1,81 +1,179 @@
-//! 沿已选分支的原生布尔结构推导汇合选择，不进行可满足性查询。
+//! 从定义时的守卫和标签关系推导汇合方向，无需原生查询。
 use super::*;
+use std::rc::Rc;
 
-pub(super) struct JoinChoice<'ctx> {
-    selector: Ast<'ctx>,
-    arms: [(Exp<Sym>, Ast<'ctx>); 2],
+pub(super) struct JoinSelector<'ctx> {
+    keys: [(Ast<'ctx>, bool); 2],
 }
 
-impl<'ctx> JoinChoice<'ctx> {
-    pub(super) fn new(exp: &Exp<Sym>, ast: &Ast<'ctx>) -> Self {
-        let Exp::Ite(_, left, right) = exp else { panic!("汇合选择属性必须附在 ITE 定义上") };
-        assert!(ast.rewrite_kind(DeclKind::ITE));
-        let [selector, a, b] = ast.rewrite_args().try_into().ok().unwrap();
-        *ast.ctx.join_selectors.borrow_mut().entry(selector.z3_ast).or_default() += 1;
-        Self { selector, arms: [(left.as_ref().clone(), a), (right.as_ref().clone(), b)] }
+impl<'ctx> JoinSelector<'ctx> {
+    fn new(native: Ast<'ctx>, relation: Ast<'ctx>) -> Self {
+        let keys = [without_not(native, true), without_not(relation, true)];
+        for (key, _) in &keys {
+            *key.ctx.join_selectors.borrow_mut().entry(key.z3_ast).or_default() += 1;
+        }
+        Self { keys }
+    }
+
+    fn direction(&self, selection: &BranchSelection<'ctx>) -> Option<bool> {
+        self.keys
+            .iter()
+            .find_map(|(ast, positive)| selection.known.get(&ast.z3_ast).map(|(_, truth)| truth == positive))
     }
 }
 
-impl Drop for JoinChoice<'_> {
+impl Drop for JoinSelector<'_> {
     fn drop(&mut self) {
-        let mut selectors = self.selector.ctx.join_selectors.borrow_mut();
-        let count = selectors.get_mut(&self.selector.z3_ast).unwrap();
-        *count -= 1;
-        if *count == 0 {
-            selectors.remove(&self.selector.z3_ast);
+        for (key, _) in &self.keys {
+            let mut selectors = key.ctx.join_selectors.borrow_mut();
+            let count = selectors.get_mut(&key.z3_ast).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                selectors.remove(&key.z3_ast);
+            }
         }
     }
 }
 
+type Operands = Vec<(Sym, Rc<()>)>;
+
+pub(super) struct JoinChoice<'ctx> {
+    selector: JoinSelector<'ctx>,
+    arms: [(Exp<Sym>, Operands); 2],
+}
+
+impl<'ctx> JoinChoice<'ctx> {
+    pub(super) fn new<B: BV>(solver: &Solver<'ctx, B>, exp: &Exp<Sym>, ast: &Ast<'ctx>) -> Self {
+        let Exp::Ite(condition, left, right) = exp else { panic!("汇合选择属性必须附在 ITE 定义上") };
+        assert!(ast.rewrite_kind(DeclKind::ITE));
+        let [native, _, _] = ast.rewrite_args().try_into().ok().unwrap();
+        let relation = solver.choice_guard(condition).unwrap_or_else(|| native.clone());
+        let arms = [left, right].map(|arm| {
+            let bindings = match arm.as_ref() {
+                Exp::Var(symbol) => vec![(*symbol, solver.decls[symbol].identity())],
+                term => term.variables().into_iter().map(|sym| (sym, solver.decls[&sym].identity())).collect(),
+            };
+            (arm.as_ref().clone(), bindings)
+        });
+        Self { selector: JoinSelector::new(native, relation), arms }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct BranchSelection<'ctx> {
     known: HashMap<Z3_ast, (Ast<'ctx>, bool)>,
     symbols: HashMap<Sym, Sym>,
 }
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
+    /// 保存定义时的局部关系。其它运算保持为不透明的原生操作数。
+    pub(super) fn choice_relation(&self, exp: &Exp<Sym>, join: bool) -> Option<Ast<'ctx>> {
+        use Exp::*;
+        let term = |exp: &Exp<Sym>| match exp {
+            Var(sym) => {
+                let binding = &self.decls[sym];
+                binding.choice_relation.clone().or_else(|| Some(binding.current_ast()))
+            }
+            Bits64(bits) => Some(Ast::mk_bv_u64(self.ctx, bits.len(), bits.lower_u64())),
+            Bits(bits) => Some(Ast::mk_bv(self.ctx, bits.len().try_into().unwrap(), bits)),
+            Bool(truth) => Some(Ast::mk_bool(self.ctx, *truth)),
+            _ => self.choice_relation(exp, false),
+        };
+        let label = |exp: &Exp<Sym>| match exp {
+            Bits64(_) | Bits(_) => term(exp),
+            Var(sym) => self.decls[sym].choice_relation.clone().filter(|ast| ast.bv_width().is_some()),
+            _ => None,
+        };
+        match exp {
+            Var(sym) => self.decls[sym].choice_relation.clone(),
+            Not(operand) => Some(term(operand)?.mk_not()),
+            And(..) | Or(..) => {
+                let mut root = exp;
+                let mut spine = Vec::new();
+                while let And(left, right) | Or(left, right) = root {
+                    spine.push((matches!(root, And(..)), right));
+                    root = left;
+                }
+                let mut ast = term(root)?;
+                for (and, right) in spine.into_iter().rev() {
+                    let right = term(right)?;
+                    ast = if and { ast.mk_and(&right) } else { ast.mk_or(&right) };
+                }
+                Some(ast)
+            }
+            Eq(left, right) | Neq(left, right) => {
+                let constant = |exp: &Exp<Sym>| matches!(exp, Bits64(_) | Bits(_));
+                let (choice, tag) = if constant(right) {
+                    (label(left)?, term(right)?)
+                } else if constant(left) {
+                    (label(right)?, term(left)?)
+                } else {
+                    return None;
+                };
+                if choice.bv_width()? != tag.bv_width()? {
+                    return None;
+                }
+                let equal = choice.mk_eq(&tag);
+                Some(if matches!(exp, Eq(..)) { equal } else { equal.mk_not() })
+            }
+            Ite(condition, left, right) if join => Some(term(condition)?.ite(&label(left)?, &label(right)?)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn choice_guard(&self, exp: &Exp<Sym>) -> Option<Ast<'ctx>> {
+        match exp {
+            Exp::Var(sym) => {
+                let binding = &self.decls[sym];
+                Some(binding.choice_relation.clone().unwrap_or_else(|| binding.current_ast()))
+            }
+            _ => self.choice_relation(exp, false),
+        }
+    }
+
+    pub(super) fn register_join_guard(&self, exp: &Exp<Sym>, ast: &Ast<'ctx>) -> JoinSelector<'ctx> {
+        JoinSelector::new(ast.clone(), self.choice_guard(exp).unwrap_or_else(|| ast.clone()))
+    }
+
     pub(crate) fn join_branch_selection(&self, guard: &Exp<Sym>, truth: bool) -> Option<BranchSelection<'ctx>> {
-        if self.ctx.join_selectors.borrow().is_empty() {
+        let selectors = self.ctx.join_selectors.borrow();
+        if selectors.is_empty() {
             return None;
         }
-        let mut known = HashMap::new();
-        let mut seen = HashSet::new();
-        let (root, truth) = match dedup::literal(guard) {
+        let (root, native_truth) = match dedup::literal(guard) {
             Some((symbol, positive)) => (self.decls[&symbol].current_ast(), truth == positive),
             None => (self.translate_exp(guard), truth),
         };
-        let mut pending = vec![(root.clone(), truth)];
-        let selectors = self.ctx.join_selectors.borrow();
-        while let Some((test, truth)) = pending.pop() {
-            if !seen.insert((test.z3_ast, truth)) {
-                continue;
-            }
-            if selectors.contains_key(&test.z3_ast) {
-                known.insert(test.z3_ast, (test.clone(), truth));
-            }
-            match test.rewrite_decl_kind() {
-                Some(kind) if kind == DeclKind::NOT as u32 => {
-                    let [operand] = test.rewrite_args().try_into().ok().unwrap();
-                    pending.push((operand, !truth));
-                }
-                Some(kind) if (truth && kind == DeclKind::AND as u32) || (!truth && kind == DeclKind::OR as u32) => {
-                    pending.extend(test.rewrite_args().into_iter().map(|operand| (operand, truth)));
-                }
-                Some(kind) if kind == DeclKind::EQ as u32 => {
-                    let [left, right] = test.rewrite_args().try_into().ok().unwrap();
-                    if right.rewrite_kind(DeclKind::BNUM) {
-                        compare_choice(left, &right, truth, &mut pending);
-                    } else if left.rewrite_kind(DeclKind::BNUM) {
-                        compare_choice(right, &left, truth, &mut pending);
-                    }
-                }
-                _ => {}
+        let mut selection = BranchSelection::default();
+        selection.infer(&selectors, root.clone(), native_truth);
+        if let Some(frozen) = self.choice_guard(guard) {
+            if frozen.z3_ast != root.z3_ast || truth != native_truth {
+                selection.infer(&selectors, frozen, truth);
             }
         }
-        (!known.is_empty()).then(|| BranchSelection { known, symbols: HashMap::new() })
+        (!selection.known.is_empty()).then_some(selection)
     }
 
-    /// 保持已发布定义和断言。只把执行状态里的引用换成原臂的现用符号，
-    /// 或为选中的常量／表达式新建定义。
+    pub(crate) fn selected_join_guard(&self, symbol: Sym, selection: &BranchSelection<'ctx>) -> Option<bool> {
+        self.decls.get(&symbol)?.join_guard.as_ref()?.direction(selection)
+    }
+
+    /// 读等式只引用本次可证明的当前数组。历史等式继续引用当时的版本。
+    pub(crate) fn select_ram_for_read(&mut self, version: Sym) -> Sym {
+        if !self.decls.get(&version).is_some_and(|binding| binding.join_choice.is_some()) {
+            return version;
+        }
+        let mut selection = BranchSelection::default();
+        {
+            let selectors = self.ctx.join_selectors.borrow();
+            for guard in self.transaction_choice_guards.iter().rev().flatten() {
+                selection.infer(&selectors, guard.clone(), true);
+            }
+        }
+        self.select_join_symbol(version, &mut selection)
+    }
+
+    /// 只特化继续帧内的引用。绑定首次化简后仍代表同一个值。
     pub(crate) fn select_join_symbol(&mut self, original: Sym, selection: &mut BranchSelection<'ctx>) -> Sym {
         let mut symbol = original;
         while let Some(choice) = self.decls.get(&symbol).and_then(|binding| binding.join_choice.as_ref()) {
@@ -83,26 +181,21 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 symbol = selected;
                 break;
             }
-            let Some((_, truth)) = selection.known.get(&choice.selector.z3_ast) else { break };
+            let Some(truth) = choice.selector.direction(selection) else { break };
             let (term, frozen) = &choice.arms[usize::from(!truth)];
-            // 重绑定可改变符号编号的含义，却不会改变旧 ITE 捕获的表达式。
-            // 只有当前操作数仍代表定义时捕获的值，才能改变状态引用。
+            if !frozen.iter().all(|(sym, id)| self.decls.get(sym).is_some_and(|binding| binding.has_identity(id))) {
+                break;
+            }
             if let Exp::Var(selected) = term {
-                let binding = &self.decls[selected];
-                if binding.raw_ast().z3_ast != frozen.z3_ast && binding.current_ast().z3_ast != frozen.z3_ast {
-                    break;
-                }
                 assert!(selected.as_u32() < symbol.as_u32(), "汇合臂必须先于汇合定义");
                 if self.is_sail_bitvector(symbol) && !self.is_sail_bitvector(*selected) {
-                    let selected = *selected;
+                    let source = *selected;
+                    let selected = self.select_join_symbol(source, selection);
                     symbol = self.define_bitvector(Exp::Var(selected), SourceLoc::unknown());
                     break;
                 }
                 symbol = *selected;
             } else {
-                if self.translate_exp(term).z3_ast != frozen.z3_ast {
-                    break;
-                }
                 let term = term.clone();
                 let info = SourceLoc::unknown();
                 symbol = if self.is_sail_bitvector(symbol) {
@@ -118,12 +211,75 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 }
 
-/// 常量标签比较只有一个 ITE 臂可能满足所取方向时，才推出选择器。
-fn compare_choice<'ctx>(mut choice: Ast<'ctx>, tag: &Ast<'ctx>, equal: bool, pending: &mut Vec<(Ast<'ctx>, bool)>) {
+impl<'ctx> BranchSelection<'ctx> {
+    fn infer(&mut self, selectors: &HashMap<Z3_ast, usize>, root: Ast<'ctx>, truth: bool) {
+        let mut seen = HashSet::new();
+        let mut comparisons = HashMap::new();
+        let mut pending = vec![(root.clone(), truth)];
+        while let Some((test, truth)) = pending.pop() {
+            let (test, truth) = without_not(test, truth);
+            if !seen.insert((test.z3_ast, truth)) {
+                continue;
+            }
+            if selectors.contains_key(&test.z3_ast) {
+                self.known.insert(test.z3_ast, (test.clone(), truth));
+            }
+            match test.rewrite_decl_kind() {
+                Some(kind) if (truth && kind == DeclKind::AND as u32) || (!truth && kind == DeclKind::OR as u32) => {
+                    pending.extend(test.rewrite_args().into_iter().map(|operand| (operand, truth)));
+                }
+                Some(kind) if kind == DeclKind::EQ as u32 => {
+                    let [left, right] = test.rewrite_args().try_into().ok().unwrap();
+                    if right.rewrite_kind(DeclKind::BNUM) && left.bv_width() == right.bv_width() {
+                        compare_choice(left, &right, truth, &mut pending, &mut comparisons);
+                    } else if left.rewrite_kind(DeclKind::BNUM) && right.bv_width() == left.bv_width() {
+                        compare_choice(right, &left, truth, &mut pending, &mut comparisons);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn without_not(mut ast: Ast<'_>, mut truth: bool) -> (Ast<'_>, bool) {
+    while ast.rewrite_kind(DeclKind::NOT) {
+        ast = ast.rewrite_args().pop().unwrap();
+        truth = !truth;
+    }
+    (ast, truth)
+}
+
+type Comparisons = HashMap<(Z3_ast, Z3_ast, bool), bool>;
+
+/// 只有所有叶子都排除本次标签比较时，才能排除该子项。不穿过其它数据运算。
+fn rejects(node: &Ast<'_>, tag: &Ast<'_>, equal: bool, memo: &mut Comparisons) -> bool {
+    let key = (node.z3_ast, tag.z3_ast, equal);
+    if let Some(&rejects) = memo.get(&key) {
+        return rejects;
+    }
+    let result = if node.rewrite_kind(DeclKind::BNUM) {
+        (node.z3_ast == tag.z3_ast) != equal
+    } else if node.rewrite_kind(DeclKind::ITE) {
+        let [_, left, right] = node.rewrite_args().try_into().ok().unwrap();
+        rejects(&left, tag, equal, memo) && rejects(&right, tag, equal, memo)
+    } else {
+        false
+    };
+    memo.insert(key, result);
+    result
+}
+
+fn compare_choice<'ctx>(
+    mut choice: Ast<'ctx>,
+    tag: &Ast<'ctx>,
+    equal: bool,
+    pending: &mut Vec<(Ast<'ctx>, bool)>,
+    memo: &mut Comparisons,
+) {
     while choice.rewrite_kind(DeclKind::ITE) {
         let [selector, left, right] = choice.rewrite_args().try_into().ok().unwrap();
-        let rejects = |node: &Ast<'ctx>| node.rewrite_kind(DeclKind::BNUM) && (node.z3_ast == tag.z3_ast) != equal;
-        match (rejects(&left), rejects(&right)) {
+        match (rejects(&left, tag, equal, memo), rejects(&right, tag, equal, memo)) {
             (false, true) => {
                 pending.push((selector, true));
                 choice = left;
@@ -173,5 +329,106 @@ mod tests {
         let mut selection = solver.join_branch_selection(&guard, true).expect("成功方向确定了两层选择器");
         assert_eq!(solver.select_join_symbol(outer_ram, &mut selection), b);
         assert!(solver.join_branch_selection(&Exp::Var(success), false).is_none());
+    }
+
+    #[test]
+    fn merge_cond_specialize_tag_relation_survives_first_read_and_checkpoint() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let replay_ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let a = solver.declare_const(Ty::Bool, loc);
+        let b = solver.declare_const(Ty::Bool, loc);
+        let old = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(64)), Box::new(Ty::BitVec(8))), loc);
+        let payload = solver.declare_bitvector(8, loc);
+        let address = smtlib::bits64(0x1000, 64);
+        let write = solver.define_const(
+            Exp::Store(Box::new(Exp::Var(old)), Box::new(address.clone()), Box::new(Exp::Var(payload))),
+            loc,
+        );
+        let ite = |guard, yes, no| Exp::Ite(Box::new(guard), Box::new(yes), Box::new(no));
+        let merge = |solver: &mut Solver<B64>, guard, yes, no| {
+            let result = solver.fresh();
+            solver.add_join_definition(Def::DefineConst(result, ite(Exp::Var(guard), yes, no)), false, loc);
+            result
+        };
+        let inner_ram = merge(&mut solver, b, Exp::Var(old), Exp::Var(write));
+        let ram = merge(&mut solver, a, Exp::Var(inner_ram), Exp::Var(old));
+        let tag = |id| smtlib::bits64(id, 32);
+        let inner_tag = merge(&mut solver, b, tag(2288), tag(2289));
+        let outer_tag = merge(&mut solver, a, Exp::Var(inner_tag), tag(2288));
+        let tag_copy = solver.define_const(Exp::Var(outer_tag), loc);
+        let success = solver.define_const(Exp::Neq(Box::new(Exp::Var(tag_copy)), Box::new(tag(2288))), loc);
+        let point = checkpoint(&mut solver);
+        let mut replay = Solver::<B64>::from_checkpoint(&replay_ctx, point);
+        for solver in [&mut solver, &mut replay] {
+            let guard = Exp::Var(success);
+            let transaction = solver.start_transaction_with_guard(Some(guard.clone()));
+            let before = path_smt_stats().solver_checks;
+            let mut selected = solver.join_branch_selection(&guard, true).expect("成功标签决定两个方向");
+            assert_eq!(solver.select_join_symbol(ram, &mut selected), write);
+            assert_eq!(solver.select_ram_for_read(ram), write);
+            assert_eq!(path_smt_stats().solver_checks - before, 0);
+            let mut memory = crate::memory::Memory::<B64>::new();
+            crate::memory::install_seq_memory(&mut memory, 64, solver, false);
+            memory.set_ram_version(ram);
+            let updated = memory
+                .read(Val::Unit, Val::Bits(B64::new(0x1000, 64)), Val::I128(1), solver, false, ReadOpts::default())
+                .unwrap();
+            let Val::Symbolic(read) = updated else { panic!("顺序 RAM 返回符号字节") };
+            let addr = Exp::Bvadd(Box::new(address.clone()), Box::new(Exp::ZeroExtend(56, Box::new(Exp::Var(read)))));
+            assert!(solver.transaction_events.iter().any(|event| matches!(event,
+                Event::Smt(Def::Assert(Exp::Eq(left, right)), ..) if left.as_ref() == &Exp::Var(read)
+                    && matches!(right.as_ref(), Exp::Select(base, _) if base.as_ref() == &Exp::Var(write))
+            )));
+            let read = Exp::Var(read);
+            assert!(solver
+                .check_sat_with(&Exp::Neq(Box::new(read), Box::new(Exp::Var(payload))), loc)
+                .is_unsat()
+                .unwrap());
+            assert!(solver
+                .check_sat_with(&Exp::Eq(Box::new(Exp::Var(payload)), Box::new(smtlib::bits64(7, 8))), loc)
+                .is_sat()
+                .unwrap());
+            let input = Exp::Eq(Box::new(Exp::Var(payload)), Box::new(smtlib::bits64(7, 8)));
+            let wrong_address = Exp::Neq(Box::new(addr), Box::new(smtlib::bits64(0x1007, 64)));
+            assert!(solver
+                .check_sat_with(&Exp::And(Box::new(input), Box::new(wrong_address)), loc)
+                .is_unsat()
+                .unwrap());
+            // 事务安装条件后重绑守卫，不改变已经进入的作用域。
+            solver.add(Def::DefineConst(success, Exp::Bool(false)));
+            assert_eq!(solver.select_ram_for_read(ram), write);
+            solver.rollback_transaction(transaction);
+            assert_eq!(solver.select_ram_for_read(ram), ram);
+            assert!(solver.join_branch_selection(&guard, false).is_none());
+        }
+    }
+
+    #[test]
+    fn merge_cond_specialize_ignores_rebound_join_arms() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let guard = solver.declare_const(Ty::Bool, loc);
+        let original = solver.declare_const(Ty::BitVec(8), loc);
+        let output = solver.fresh();
+        solver.add_join_definition(
+            Def::DefineConst(
+                output,
+                Exp::Ite(Box::new(Exp::Var(guard)), Box::new(Exp::Var(original)), Box::new(smtlib::bits64(91, 8))),
+            ),
+            false,
+            loc,
+        );
+        let tx = solver.start_transaction();
+        solver.add(Def::DefineConst(original, smtlib::bits64(27, 8)));
+        let mut selected = solver.join_branch_selection(&Exp::Var(guard), true).unwrap();
+        assert_eq!(solver.select_join_symbol(output, &mut selected), output);
+        solver.rollback_transaction(tx);
+        let mut selected = solver.join_branch_selection(&Exp::Var(guard), true).unwrap();
+        assert_eq!(solver.select_join_symbol(output, &mut selected), original);
     }
 }
