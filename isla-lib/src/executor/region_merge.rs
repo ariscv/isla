@@ -199,7 +199,11 @@ impl<B: BV> AccessLog<B> {
         let mut observed = value.clone();
         if traced {
             crate::primop_util::materialize_overlays(&mut observed, solver, self.location)?;
-            solver.add_region_register_read(Event::ReadReg(reg, accessor.clone(), observed.clone()), occurrence);
+            solver.add_region_register_read(
+                Event::ReadReg(reg, accessor.clone(), observed.clone()),
+                occurrence,
+                self.ordered_events,
+            );
         }
         self.reads.push((reg, accessor, observed));
         Ok(())

@@ -86,6 +86,7 @@ fn 根事务可导入重命名后的远端臂后缀() {
             guard: item.guard.as_ref().map(|guard| remap.exp(guard)),
             event: remap.event(&item.event),
             register_read_occurrence: item.register_read_occurrence,
+            ordered_register_read: item.ordered_register_read,
             cycle: item.cycle,
         })
         .collect::<Vec<_>>();
@@ -105,7 +106,11 @@ fn 远端臂导入保留寄存器读取投影序号() {
     remote.start_transaction();
     let remote_arm = remote.new_logical_arm(None);
     remote.with_logical_arm(remote_arm, |solver| {
-        solver.add_region_register_read(Event::ReadReg(Name::from_u32(800), Vec::new(), Val::Bits(B64::zeros(64))), 7);
+        solver.add_region_register_read(
+            Event::ReadReg(Name::from_u32(800), Vec::new(), Val::Bits(B64::zeros(64))),
+            7,
+            true,
+        );
     });
     let suffix = remote.export_arm_suffix(remote_arm).unwrap();
     assert_eq!(suffix[0].register_read_occurrence, Some(7));
@@ -114,7 +119,9 @@ fn 远端臂导入保留寄存器读取投影序号() {
     target.start_transaction();
     let target_arm = target.new_logical_arm(None);
     target.import_arm_suffix(target_arm, suffix);
-    assert_eq!(target.export_arm_suffix(target_arm).unwrap()[0].register_read_occurrence, Some(7));
+    let imported = target.export_arm_suffix(target_arm).unwrap();
+    assert_eq!(imported[0].register_read_occurrence, Some(7));
+    assert!(imported[0].ordered_register_read);
 }
 
 #[test]
@@ -140,7 +147,7 @@ fn nested_remote_suffix_is_relative_to_the_savepoint_and_rolls_back_with_the_par
         let child = remote.new_logical_arm(Some(parent));
         remote.start_transaction_with_guard(Some(Var(child_guard)));
         remote.with_logical_arm(child, |remote| {
-            remote.add_region_register_read(Event::ReadReg(Name::from_u32(40), vec![], Val::I64(4)), 7);
+            remote.add_region_register_read(Event::ReadReg(Name::from_u32(40), vec![], Val::I64(4)), 7, false);
             remote.cycle_count();
             let alias = remote.define_const(Var(value), loc);
             remote.assert(Var(alias));

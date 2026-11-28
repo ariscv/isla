@@ -351,6 +351,7 @@ fn import_error<'ir, 'task, B: BV>(
                 guard: guard.map(|g| remap.exp(g)),
                 event: remap.event(event),
                 register_read_occurrence: matches!(event, Event::ReadReg(..)).then_some(0),
+                ordered_register_read: false,
                 cycle: matches!(event, Event::Cycle),
             }),
         );
