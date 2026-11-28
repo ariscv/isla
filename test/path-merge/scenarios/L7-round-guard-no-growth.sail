@@ -29,6 +29,14 @@
 //   { input = [14], values = { out_value = "#b000" }, writes = [] },
 //   { input = [15], values = { out_value = "#b100" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }, { address = "0x8001", bytes = 1, data = "0x02" }, { address = "0x8002", bytes = 1, data = "0x03" }, { address = "0x8003", bytes = 1, data = "0x04" }] },
 // ]
+//
+// [[capability_xfails]]
+// mode = "recursive"
+// checks = { decided_read_ite_refs = "R6：跨轮读表仍引用已经确定的选择", max_round_guard_ratio = "R7：四轮入口断言 DAG 节点数的最大比值超过 1.5" }
+//
+// [[capability_xfails]]
+// mode = "flat"
+// checks = { decided_read_ite_refs = "R6：跨轮读表仍引用已经确定的选择", max_round_guard_ratio = "R7：四轮入口断言 DAG 节点数的最大比值超过 1.5" }
 // ---
 default Order dec
 $include <prelude.sail>

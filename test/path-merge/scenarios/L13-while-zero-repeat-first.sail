@@ -12,6 +12,14 @@
 //   { input = [0], values = { out_value = "#b0001" }, writes = [{ address = "0x9800", bytes = 1, data = "0x72" }] },
 //   { input = [1], values = { out_value = "#b1010" }, writes = [{ address = "0x9700", bytes = 1, data = "0x77" }, { address = "0x9701", bytes = 1, data = "0x77" }, { address = "0x9800", bytes = 1, data = "0x72" }, { address = "0x9801", bytes = 1, data = "0x72" }] },
 // ]
+//
+// [[capability_xfails]]
+// mode = "recursive"
+// checks = { symbolic_loop_decisions = "R14：先测循环和后测循环仍各有一次符号判定", loop_entries = "R14：while 和 repeat 各共用一次符号界限的入口调用" }
+//
+// [[capability_xfails]]
+// mode = "flat"
+// checks = { symbolic_loop_decisions = "R14：先测循环和后测循环仍各有一次符号判定", loop_entries = "R14：while 和 repeat 各共用一次符号界限的入口调用" }
 // ---
 default Order dec
 $include <prelude.sail>

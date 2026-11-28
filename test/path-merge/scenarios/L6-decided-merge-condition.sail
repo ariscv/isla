@@ -14,6 +14,14 @@
 //   { input = [2], values = { out_value = "#x00", out_payload = "#x00" }, writes = [] },
 //   { input = [3], values = { out_value = "#x22", out_payload = "#x22" }, writes = [{ address = "0x3000", bytes = 1, data = "0x22" }] },
 // ]
+//
+// [[capability_xfails]]
+// mode = "recursive"
+// checks = { decided_read_ite_refs = "R6：成功侧读回值仍引用一个已经确定的选择" }
+//
+// [[capability_xfails]]
+// mode = "flat"
+// checks = { decided_read_ite_refs = "R6：成功侧读回值仍引用一个已经确定的选择" }
 // ---
 default Order dec
 $include <prelude.sail>

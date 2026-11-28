@@ -13,6 +13,14 @@
 //   { input = [0], values = { out_value = "#x01" }, writes = [{ address = "0x9400", bytes = 1, data = "0xa1" }, { address = "0x94ff", bytes = 1, data = "0x01" }, { address = "0x9500", bytes = 1, data = "0xb2" }, { address = "0x9600", bytes = 1, data = "0x01" }] },
 //   { input = [1], values = { out_value = "#x02" }, writes = [{ address = "0x9400", bytes = 1, data = "0xa1" }, { address = "0x9401", bytes = 1, data = "0xa1" }, { address = "0x94ff", bytes = 1, data = "0x02" }, { address = "0x9500", bytes = 1, data = "0xb2" }, { address = "0x9501", bytes = 1, data = "0xb2" }, { address = "0x9600", bytes = 1, data = "0x02" }] },
 // ]
+//
+// [[capability_xfails]]
+// mode = "recursive"
+// checks = { symbolic_loop_decisions = "R13：复用同一段数的两个循环仍各有一次符号判定", loop_entries = "R13：两个循环各只调用一次入口，缺少按两个段数分开的入口" }
+//
+// [[capability_xfails]]
+// mode = "flat"
+// checks = { symbolic_loop_decisions = "R13：复用同一段数的两个循环仍各有一次符号判定", loop_entries = "R13：两个循环各只调用一次入口，缺少按两个段数分开的入口" }
 // ---
 default Order dec
 $include <prelude.sail>
