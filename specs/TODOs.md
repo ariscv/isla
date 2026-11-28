@@ -46,3 +46,9 @@
 edee95d + 只读环境变量诊断，count/-T 64：Sv39 LOAD 16592 类（49s）、Sv48 LOAD 122654 类（454s）、Sv48 STORE 51638 类（97s），全部完整结束。原约束图每路径 1 分量；候选分组 Sv39 20/20 路径守卫域可乘，两个 Sv48 场景各 6 条路径不可乘，均有原求解器确认的缺失组合 UNSAT。未实现生产分解或紧凑输出；片段域与完整状态组合仍待验证。isla-lib 709 通过／既有 12 失败／6 忽略，格式检查与指定 target_f7 构建通过。[结果与设计](../agents/path_merge_call_support/enumeration.md)、[机器记录](../agents/path_merge_call_support/component-results.json)、[状态和下一步](../agents/path_merge_call_support/status.md)。
 
 - 2026-11-09 [执行帧 CoW 与回调隔离](../agents/cow-local-frame/status.md)：候选实现与限定验证完成，原仓库主线引用待可写环境快进。
+
+- 2026-11-12 [Rust testcase 步骤 0 与 L1](../agents/rust_testcase_20261112/status.md)：限定验收完成。内存采用固定数据表循环；真实金标准和 ELF 20/20、新增单元 12/12、fuzz 回归 34/34、实机新旧对照 8/8 组分类一致。MRET 构建成功，但缺少 `rv64d.ir` 未进入求解；全量 make solve 未测。L2/L3、主命令行及现有执行器接入未做。没有 Git 写操作。
+
+- 2026-11-12 [Rust testcase L2/L3](../agents/rust_testcase_20261112/report-codex-l2l3.md)：Rust 默认执行、可配置本机/SSH 宿主、三方判定与 R-XS-001 已接入。历史 264/264 一致，指定实机 30/30、SSH 10/10 一致，另四场景补充 8/8；完整库 257 通过、0 失败，两个显式实机测试另行通过。补齐测试 IR 后 MRET 因译码 Poison 失败，完整 make solve 未测；没有 Git 写操作，保留 L1。
+
+- 2026-11-12 [L2/L3 远端改接 scheduler](../agents/rust_testcase_20261112/report-codex-l2l3.md)：现行实现已删除自写 SSH/remote.sh/远端槽位及旧配置和测试，复用 scheduler 显式通用任务、节点配置、QoS、取消和产物保留。Rust 库256项、历史264份、本机/4090各10份通过；scheduler扩展后153项、并行共享变更后185项通过。未改T1配置/运行目录，未再验证preston，未执行Git写操作；此前直接SSH结论仅作历史记录。

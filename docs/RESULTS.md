@@ -277,3 +277,21 @@ Sv39 STORE 同一新 IR／config-xs、380 个 corpus entry＋1000 个 mutant＋�
 预算缩至每设置 500 例，真实 6000 例加历史抽样 2000 例；每组命令和统计在本树 output/fuzz-step8/。只记录新分歧，不新增或放宽规则。
 
 - 2026-11-09 执行帧 CoW 候选（基线849900a6）：默认frame6通过，tracetool执行器498通过/5忽略，数组内存34通过，axiomatic检查通过；无新增性能或make验收。[范围与命令](../agents/cow-local-frame/status.md)。
+
+## 2026-11-12 Rust testcase 步骤 0 与 L1
+
+当前独立工作树基线 a38c5e02 加本轮未提交修改，XiangShan a13efc87、GCC 14.2.0、配套 NEMU，emu 并发 1。低地址 ELF 数据段探针与逐字写入各 3/3 GOOD，退休指令 36/63，墙钟中位 2.470/2.270 秒；高地址独立数据段探针超时，逐字写入 2.486 秒 GOOD。最终选择任务书预留的数据表循环，不保留动态切换路径。
+
+真实样本金标准及 ELF 出口检查 20/20，LOAD/STORE 与 Sv39/Sv48 各半；新增测试 12/12、fuzz 相关回归 34/34。最终 8 组新旧 ELF 共 16 次运行均 agree，含此前数据段超时的高地址和两种分页模式的真 S 态。格式检查和差异空白检查通过。MRET release 构建成功，随后因 `./rv64d.ir` 不存在退出 1，不能记为求解通过；完整 make solve 未测。实施范围、命令、失败候选和原始日志入口见 [实施报告](../agents/rust_testcase_20261112/report-codex-1.md)。
+
+## 2026-11-12 Rust testcase L2、L3
+
+Rust 原生差分后端默认接入，Python 作为显式备份。历史日志分类、三方 cause/一致方向与完整规则键 264/264 一致（198 agree、55 R-XS-001、3 timeout、8 cancelled）。修复版 emu aef1fbaf…、NEMU 9188e7dd…，本机与 public-4090server 同一工具：30/30 份双后端、10/10 份强制 SSH 一致；另四场景补充 8/8 双后端及 SSH 一致。修订观察器解决一次 NEMU 批量执行跨过 payload 的漏采样，原失败样本没有排除。
+
+完整 `cargo test --lib -j 16` 为 257 通过、0 失败、2 项需要实机配置而默认忽略；两项均单独显式通过，远端超时/取消无进程组残留。格式、差异空白检查与 release 构建通过。补齐只读测试 IR 后 MRET 进入求解，但因 `zext_decode` 返回 Poison 退出 1，不能算通过；完整 make solve 未测。命令、逐例结果、失败分析及限制见 [L2/L3 报告](../agents/rust_testcase_20261112/report-codex-l2l3.md)。
+
+## 2026-11-12 L2/L3 改接已有 scheduler
+
+现行远端通过 scheduler 的显式 command-task 运行，已删除自写 SSH、remote.sh 和远端槽位配置。Rust 库最终256通过、0失败、1项实机测试单独显式通过；历史264份全部一致。本机/4090各10个不同输入，Sv39 LOAD/STORE为3/3、Sv48 LOAD/STORE为2/2，全部agree/both，包含fixture016；十个scheduler job均确认退出、预约归零、完整产物已取回并保留，未到preston重复验证。
+
+scheduler新增5项通用任务测试，扩展后153项通过；共享仓库并行加入热重载/动态CPU后追加兼容回归185项通过。基线两项网络恢复时限失败及一次新增测试时限波动保留原件，没有放宽时限。本任务未写nodes.conf；并行会话将external_cores迁为reserved_cores，实机当时配置和当前配置分别记录，不把其动态满载当作本轮验证。命令、原始结果和范围见 [现行报告](../agents/rust_testcase_20261112/report-codex-l2l3.md) 与 `probe/l2l3-scheduler/`。旧MRET译码Poison限制不变，完整make solve未测。

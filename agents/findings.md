@@ -543,3 +543,19 @@ timeout --signal=TERM --kill-after=5s 590s \
 ## 2026-11-09 执行帧 CoW 的回调隔离
 
 冻结／恢复以外，LocalFrame::clone 与 new_call 也会复制内存；有状态 &self 回调必须在这四个入口隔离。默认关闭未知回调的共享，SeqMemory／ImmutablePageTables 显式确认纯读取。Clone 必须独立复制路径私有状态。详见 [实现与测试](cow-local-frame/status.md)。
+
+## 2026-11-12 Rust testcase 的内存初始化与 PTE 地址
+
+`Sample` 不携带 PTE 地址或访问角色；只有带类型的寄存器和逐字节前后内存。L1 复用 `target::RiscvPte`，从 SATP、有效地址和实际内存足迹做最小遍历恢复 PTE 地址，期望结果直接取样本。20 份真实 LOAD/STORE、Sv39/Sv48 金标准与旧实现一致。
+
+XiangShan a13efc87 能从 ELF 装入低地址数据段（两地址探针 3/3 GOOD），但高地址 `0x501e4000000` 会把初始映像长度扩展到约 5 TiB，带 diff 的独立探针在 30 秒内未进入执行，旧逐字写入约 2.49 秒 GOOD。源码的 `init_goldenmem` 经 `MmapMemory::clone` 调用 `nonzero_large_memcpy` 扫描映像区间，可解释初始化开销；准确停点未剖析。L1 因此固定采用代码窗口内的数据表和单个循环写内存；最终高地址对照恢复 agree。证据及边界见 [实施报告](rust_testcase_20261112/report-codex-1.md) 和 [探针](../probe/result.md)。
+
+## 2026-11-12 Rust 差分执行与 NEMU 观察起点
+
+差分执行默认已迁到 Rust，Python worker 保留为显式备份。L1 的 PTE 地址与 RiscvPte 足够表达三方规则所需证据，不必移植完整 pt_decode；264 份历史结果逐字段一致。serde_json 的 preserve_order 可能由依赖启用，平台关联及精确键必须用递归排序的 canonical_json，不能假定 Map 默认排序。
+
+NEMU 观察器仅在 regcpy/guided_exec 检查 payload PC 会漏掉批内起点：真实旧 ELF 的同步 PC 从 0x80000130 跨过 payload 0x80000148 到 trap_handler 0x80000168，XS 到 GOOD 却无独立 trace。修订适配器在 difftest_exec 批内逐条检查，保持同样的指令执行；反例、原失败样本和最终 30 份对照均通过。远端观察器还必须避免本机绝对 DT_NEEDED，使用 basename NEMU 依赖及 $ORIGIN。范围、版本和证据见 [L2/L3 报告](rust_testcase_20261112/report-codex-l2l3.md)。
+
+## 2026-11-12 Rust 远端差分统一使用 scheduler
+
+现行远端已取消自写 SSH、remote.sh 和宿主槽位。Rust 通过 scheduler 显式 command-task 声明命令、核数、输入与环境；连接、QoS、外部负载/预留、监督、取消和产物生命周期由已有设施负责。完整日志和 NEMU 追踪必须用 manage_data fetch 取得，实时尾部不能用于完整分类，取数后节点产物保留。通用任务扩展显式分支保持原 isarch/Make 路径；快速退出也须补最后一次日志读取。新实现本机/4090 各10份全一致，历史264份一致；细节和共享仓库边界见 [现行报告](rust_testcase_20261112/report-codex-l2l3.md)。
