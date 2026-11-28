@@ -21,6 +21,44 @@ pub(in crate::executor) struct PreparedFold<'ir, B> {
     pair: PreparedPair<'ir, B>,
 }
 
+/// 两臂携带同一个完整前提时，互补的最后一项才足以在该域内选值。
+fn factor_guards<'a>(
+    left: &'a smtlib::Exp<Sym>,
+    right: &'a smtlib::Exp<Sym>,
+) -> Option<(&'a smtlib::Exp<Sym>, &'a smtlib::Exp<Sym>)> {
+    use smtlib::Exp::{And, Not};
+    let (And(p, q), And(other_parent, other)) = (left, right) else { return None };
+    if p != other_parent {
+        return None;
+    }
+    let complementary = matches!(other.as_ref(), Not(negated) if negated == q)
+        || matches!(q.as_ref(), Not(negated) if negated == other);
+    complementary.then_some((p.as_ref(), q.as_ref()))
+}
+
+/// 保留分支条件的结合顺序，去掉同一前提中重复出现的布尔字面量。
+fn dedup_conjunction(guard: &smtlib::Exp<Sym>) -> smtlib::Exp<Sym> {
+    use smtlib::Exp::{And, Bool, Not, Var};
+    let mut pending = vec![guard];
+    let mut seen = HashSet::new();
+    let mut factors = Vec::new();
+    while let Some(term) = pending.pop() {
+        match term {
+            And(left, right) => {
+                pending.push(right);
+                pending.push(left);
+                continue;
+            }
+            Var(sym) if !seen.insert((*sym, true)) => continue,
+            Not(inner) if matches!(inner.as_ref(), Var(sym) if !seen.insert((*sym, false))) => continue,
+            Bool(true) => continue,
+            _ => {}
+        }
+        factors.push(term.clone());
+    }
+    factors.into_iter().reduce(|left, right| And(Box::new(left), Box::new(right))).unwrap_or(Bool(true))
+}
+
 impl<'ir, B: BV> PreparedFold<'ir, B> {
     #[allow(clippy::too_many_arguments)]
     fn prepare(
@@ -38,10 +76,23 @@ impl<'ir, B: BV> PreparedFold<'ir, B> {
             |frame: &LocalFrame<'ir, B>| frame.local_state.speculative_access.as_ref().unwrap().guard.clone().unwrap();
         let (a, b) = (guard(left), guard(right));
         let mark = terms.mark();
-        let condition = terms.define_const(a.clone(), info);
-        let union = terms.define_const(Or(Box::new(a), Box::new(b)), info);
+        let (condition, value_condition, reach) = match factor_guards(&a, &b) {
+            Some((parent, local)) => {
+                let condition = terms.define_const(dedup_conjunction(&a), info);
+                let value_condition = match local {
+                    Var(sym) => *sym,
+                    _ => terms.define_const(local.clone(), info),
+                };
+                (condition, value_condition, dedup_conjunction(parent))
+            }
+            None => {
+                let condition = terms.define_const(a.clone(), info);
+                (condition, condition, Or(Box::new(a), Box::new(b)))
+            }
+        };
+        let union = terms.define_const(reach, info);
         let guards = terms.take_operations();
-        let mut frame = match prepare_state(condition, base, left, right, region, state, shared, terms, info) {
+        let mut frame = match prepare_state(value_condition, base, left, right, region, state, shared, terms, info) {
             Ok(state) => state,
             Err(error) => {
                 terms.discard(mark);
