@@ -93,6 +93,10 @@ fn isla_main() -> i32 {
 
     let function_id = shared_state.symtab.lookup(&property);
     let (args, ret_ty, instrs) = shared_state.functions.get(&function_id).unwrap();
+    if path_options.loop_report_only {
+        paths::loop_report::report(function_id, args, instrs, &shared_state.symtab);
+        return 0;
+    }
     let task_state = TaskState::new();
     let task_state = match &isa_config.execution_limits {
         Some(config) => {

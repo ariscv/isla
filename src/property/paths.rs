@@ -19,6 +19,9 @@ use isla_lib::source_loc::SourceLoc;
 use isla_lib::zencode;
 use serde::Serialize;
 
+#[path = "loop_report.rs"]
+pub(super) mod loop_report;
+
 pub fn add_options(opts: &mut getopts::Options) {
     opts.optflag("", "path-merging", "启用区域路径合并，策略从 -C 读取");
     opts.optopt("", "expect-paths", "要求可满足的完成路径数恰好为指定值", "<N>");
@@ -31,10 +34,11 @@ pub fn add_options(opts: &mut getopts::Options) {
     opts.optflag("", "sequential-ram", "用顺序字节数组建模 RAM 读写");
     opts.optflag("", "scenario-observations", "在路径 JSON 中保留场景观测、访存和寄存器读事件");
     opts.optopt("", "scenario-stats", "输出被测执行的区域尝试数和原生 Z3 检查数", "<文件>");
-    opts.optopt("", "merge-diagnostics", "输出区域合并诊断，默认 off", "off|summary|detail");
+    opts.optopt("", "merge-diagnostics", "输出区域合并诊断，默认 off", "off|summary|detail|loop-report");
 }
 
 pub struct PathOptions {
+    pub loop_report_only: bool,
     expected: Option<usize>,
     print: bool,
     dump: Option<PathBuf>,
@@ -49,7 +53,9 @@ pub struct PathOptions {
 
 impl PathOptions {
     pub fn parse(matches: &getopts::Matches) -> Result<Self, String> {
-        if let Some(mode) = matches.opt_str("merge-diagnostics") {
+        let diagnostics = matches.opt_str("merge-diagnostics");
+        let loop_report_only = diagnostics.as_deref() == Some("loop-report");
+        if let Some(mode) = diagnostics.filter(|_| !loop_report_only) {
             executor::stats::merge_diagnostics::configure(&mode)?;
         }
         let dump = matches.opt_str("dump-paths").map(PathBuf::from);
@@ -69,7 +75,17 @@ impl PathOptions {
         if dump_assertions.is_some() && !scenario_observations {
             return Err("--dump-assertions 需要 --scenario-observations".to_string());
         }
+        if loop_report_only
+            && (matches.opt_present("expect-paths")
+                || matches.opt_present("print-paths")
+                || dump.is_some()
+                || dump_assertions.is_some()
+                || matches.opt_present("scenario-stats"))
+        {
+            return Err("loop-report 只读取函数 IR，不能与执行结果观测同用".into());
+        }
         Ok(Self {
+            loop_report_only,
             expected: matches
                 .opt_str("expect-paths")
                 .map(|value| value.parse())
