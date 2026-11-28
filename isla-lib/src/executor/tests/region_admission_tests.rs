@@ -1247,7 +1247,6 @@ fn phase0_admit(
 }
 
 #[test]
-#[ignore = "阶段 1.3 红测：Force 预检先填时缺少恒定返回摘要"]
 fn phase0_admission_force_and_adaptive_share_constant_information() {
     use crate::config::MergeMode;
     use crate::ir::regions::RegionPoint::Instruction;
