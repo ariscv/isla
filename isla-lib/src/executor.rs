@@ -17884,8 +17884,8 @@ fn zmemreadfork(zu) {
 
     #[test]
     fn diamond_unsupported_stats_preserve_call_and_instruction_locations() {
-        // 迁移：纯调用允许；副作用调用的静态拒绝仍须报告真实指令位置。
-        region_merge_tests::check_region_effect_rejection_and_negative_cache();
+        // 纯调用允许；直接副作用的拒绝须报告实际执行到的指令位置。
+        region_merge_tests::check_direct_memory_effect_rejection();
     }
 
     #[test]
@@ -17898,7 +17898,7 @@ fn zmemreadfork(zu) {
     fn diamond_simulation_rejects_memory_and_assertion_primops_before_execution() {
         // 迁移：内存继续预拒绝；assume/乐观断言按条件提交。
         // 具体悲观断言与嵌套符号悲观断言的成功域见 region_merge_f2_* 对照测试。
-        region_merge_tests::check_region_effect_rejection_and_negative_cache();
+        region_merge_tests::check_direct_memory_effect_rejection();
         region_merge_tests::region_merge_dead_arm_and_guarded_assume();
     }
 

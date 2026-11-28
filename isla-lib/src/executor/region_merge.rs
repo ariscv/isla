@@ -529,7 +529,7 @@ pub(super) fn preflight<B: BV>(
         summaries,
         defer_call_effect_checks,
     ) {
-        return Err(rejection.error(frame));
+        return Err(rejection.error(frame, RejectionStage::ArmExecution));
     }
     Ok(())
 }
@@ -808,29 +808,38 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
         match cached {
             Some(cached) => {
                 shared.execution_stats.merge_cache_hit();
-                Err(cached.error(frame))
+                Err(cached.error(frame, RejectionStage::StaticAdmission))
             }
-            None => region(
-                frame,
-                shared,
-                state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global_state)),
-                state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis),
-            )
-            .and_then(|region| {
-                for pc in &region.nodes {
-                    if let Some(rejection) = instruction_effect(
-                        frame.function_name,
-                        *pc,
-                        &frame.instrs[*pc],
-                        shared,
-                        state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global_state)),
-                        defer_call_effect_checks,
-                    ) {
-                        return Err(rejection.error(frame));
+            None => {
+                let summaries =
+                    state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global_state));
+                region(
+                    frame,
+                    shared,
+                    summaries,
+                    state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis),
+                )
+                .and_then(|region| {
+                    for pc in &region.nodes {
+                        let instr = &frame.instrs[*pc];
+                        // 入口只检查普通调用的传递摘要。直接原语在指令可达时由 preflight 拦截。
+                        if !matches!(instr, Instr::Call(_, _, callee, _, _) if shared.functions.contains_key(callee)) {
+                            continue;
+                        }
+                        if let Some(rejection) = instruction_effect(
+                            frame.function_name,
+                            *pc,
+                            instr,
+                            shared,
+                            summaries,
+                            defer_call_effect_checks,
+                        ) {
+                            return Err(rejection.error(frame, RejectionStage::StaticAdmission));
+                        }
                     }
-                }
-                Ok(region)
-            }),
+                    Ok(region)
+                })
+            }
         }
     };
     let replay_join = candidate.as_ref().ok().map(|region| region.join);
