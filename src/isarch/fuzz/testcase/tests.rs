@@ -276,3 +276,17 @@ fn rejects_s_fetch_mapping_that_overwrites_sample_memory() {
     }
     assert!(generate(&sample, &platform, EntryMode::S).unwrap_err().contains("取指映射与样本或诱饵重叠"));
 }
+
+#[test]
+fn rejects_store_without_concrete_source_and_honors_platform_window() {
+    let (mut sample, mut platform, _) = load("sv39-store-1");
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    let source = format!("x{}", generated.instruction.register);
+    assert_ne!(source, "x0");
+    let value = sample.pre_registers.remove(&source).unwrap();
+    assert!(generate(&sample, &platform, EntryMode::Mprv).is_err());
+    sample.pre_registers.insert(source, value);
+    platform.harness.reserved[1] = 0x8008_0000;
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert!(generated.linker.contains("0x80080000"));
+}

@@ -12,7 +12,7 @@ use std::process::Command;
 mod layout;
 mod sample;
 pub use layout::check_exit_layout;
-pub use sample::{Harness, PagingIsa, Platform, Region};
+pub use sample::{Harness, PagingExtension, PagingIsa, Platform, Region};
 
 pub(super) const FAILURE_REASONS: [&str; 7] =
     ["unexpected_trap", "missing_trap", "rd", "mepc", "cause", "tval", "memory"];
@@ -58,6 +58,8 @@ pub struct Word {
 pub struct Generated {
     pub registers: BTreeMap<String, u64>,
     pub satp: u64,
+    pub(super) levels: usize,
+    pub(super) menvcfg: u64,
     pub status: u64,
     pub instruction: Instruction,
     pub expected: Expected,
@@ -77,8 +79,8 @@ pub struct Built {
 pub fn generate(sample: &Sample, platform: &Platform, mode: EntryMode) -> Result<Generated, String> {
     let mut generated = sample::prepare(sample, platform, mode)?;
     let mut entry = format!(
-        "    li t0, {:#x}\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, {:#x}\n    csrw mscratch, t0\n",
-        generated.satp, generated.status
+        "    li t0, {:#x}\n    csrw 0x30a, t0\n    li t0, {:#x}\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, {:#x}\n    csrw mscratch, t0\n",
+        generated.menvcfg, generated.satp, generated.status
     );
     if mode == EntryMode::S {
         entry.push_str("    la t0, s_entry\n    csrw mepc, t0\n");
@@ -130,7 +132,8 @@ pub fn generate(sample: &Sample, platform: &Platform, mode: EntryMode) -> Result
         None => String::new(),
     };
     let mut memory_check = String::new();
-    let linker = String::from("OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {\n  .text.init 0x80000000 : { KEEP(*(.text.init)) }\n  . = ALIGN(8);\n  .rodata : { *(.rodata) }\n  ASSERT(. <= 0x80100000, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : { *(.comment) *(.note*) *(.riscv.attributes) }\n}\n");
+    let [code_start, code_end] = platform.harness.reserved;
+    let linker = format!("OUTPUT_ARCH(\"riscv\")\nENTRY(_start)\nSECTIONS {{\n  .text.init {code_start:#x} : {{ KEEP(*(.text.init)) }}\n  . = ALIGN(8);\n  .rodata : {{ *(.rodata) }}\n  ASSERT(. <= {code_end:#x}, \"代码与初始化表超出代码窗口\")\n  /DISCARD/ : {{ *(.comment) *(.note*) *(.riscv.attributes) }}\n}}\n");
     // 高地址 ELF 段会扩大 emu 的初始映像，实测无法在预算内完成初始化。
     // 统一使用代码窗口内的地址/值表，通过骨架里的同一个循环写入所有样本内存。
     data.push_str("initial_memory:\n");
@@ -165,7 +168,7 @@ pub fn generate(sample: &Sample, platform: &Platform, mode: EntryMode) -> Result
     Ok(generated)
 }
 
-/// 只负责 L1；这里不启动 emu，也不替换现有差分执行器。
+/// 生成并编译 testcase，返回 ELF 和出口符号。
 pub fn build_case(
     sample: &Sample,
     platform: &Platform,

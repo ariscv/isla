@@ -1,13 +1,14 @@
 //! 只恢复实际访存路径上的 PTE 地址；期望结果直接取样本，不重做模型裁决。
 use super::*;
 use crate::isarch::target::RiscvPte;
-use isla_lib::executor::samples::MemoryCell;
+use isla_lib::executor::samples::{MemoryCell, Terminal};
 
 #[derive(Debug, Deserialize)]
 pub struct Platform {
     pub regions: Vec<Region>,
     pub harness: Harness,
     pub isa: PagingIsa,
+    pub csr_init: Value,
     pub isla: Value,
 }
 
@@ -21,12 +22,50 @@ pub struct Region {
 #[derive(Debug, Deserialize)]
 pub struct Harness {
     pub reserved: [u64; 2],
+    pub xs_leaf_ppn_bits: Option<u32>,
+}
+
+impl Harness {
+    pub(in crate::isarch::fuzz) fn xs_leaf_ppn_bits(&self) -> u32 {
+        let width = self.xs_leaf_ppn_bits.unwrap_or(36);
+        assert!((1..=44).contains(&width), "XiangShan 叶 PPN 位宽必须在 1..=44");
+        width
+    }
 }
 
 #[derive(Debug, Deserialize)]
 pub struct PagingIsa {
     pub svrsw60t59b: bool,
     pub standard_paging: bool,
+    pub nonleaf_reserved: Option<bool>,
+    pub svnapot: Option<PagingExtension>,
+    pub svpbmt: Option<PagingExtension>,
+    #[serde(default)]
+    pub svadu: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PagingExtension {
+    pub platform: bool,
+    pub model: bool,
+}
+
+impl PagingIsa {
+    pub(in crate::isarch::fuzz) fn pte_kind(&self, pte: &RiscvPte, level: usize, menvcfg: u64) -> (bool, bool) {
+        let nonleaf = !(pte.has_read() || pte.has_write() || pte.has_execute());
+        let n = pte.bits >> 63 != 0;
+        let pbmt = (pte.bits >> 61) & 3;
+        let napot = self.standard_paging && self.svnapot.as_ref().map_or(true, |ext| ext.model && ext.platform);
+        let pbmte = self.svpbmt.as_ref().is_some_and(|ext| ext.model && ext.platform) && menvcfg & (1 << 62) != 0;
+        let invalid = !pte.is_valid()
+            || (pte.has_write() && !pte.has_read())
+            || pte.bits & (0x1f << 54) != 0
+            || (!self.svrsw60t59b && pte.bits & (3 << 59) != 0)
+            || (nonleaf && ((self.nonleaf_reserved.unwrap_or(self.standard_paging) && pte.bits & 0xd0 != 0) || n))
+            || (pbmt != 0 && (!pbmte || nonleaf || pbmt == 3))
+            || (n && (!napot || level != 0 || pte.ppn() & 15 != 8));
+        (invalid, nonleaf)
+    }
 }
 
 impl Platform {
@@ -39,7 +78,8 @@ impl Platform {
     }
 
     pub(super) fn ram(&self, address: u64) -> bool {
-        address >= 0x80100000 && address < 1 << 43 && self.contains("ram", address)
+        (address.saturating_add(8) <= self.harness.reserved[0] || address >= self.harness.reserved[1])
+            && self.contains("ram", address)
     }
 }
 
@@ -164,12 +204,19 @@ fn instruction(sample: &Sample) -> Result<Instruction, String> {
 }
 
 pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> Result<Generated, String> {
-    if sample.schema_version != 1 || sample.truncated {
-        return Err("要求完整的 samples v1 样本".into());
+    if sample.schema_version != 1 || sample.truncated || sample.terminal != Terminal::Normal {
+        return Err("要求返回完整执行结果的 samples v1 样本".into());
     }
-    if platform.harness.reserved != [0x80000000, 0x80100000] {
-        return Err("平台代码窗口必须为 [0x80000000, 0x80100000)".into());
+    let [code_start, code_end] = platform.harness.reserved;
+    if code_end.saturating_sub(code_start) < 8
+        || code_start % 4 != 0
+        || code_end % 4 != 0
+        || !platform.contains("ram", code_start)
+        || !platform.contains("ram", code_end - 8)
+    {
+        return Err("平台代码窗口必须按 4 字节对齐且位于 DRAM".into());
     }
+    let xs_leaf_ppn_bits = platform.harness.xs_leaf_ppn_bits();
     let instruction = instruction(sample)?;
     let pre = &sample.pre_registers;
     let mut registers = BTreeMap::new();
@@ -187,6 +234,9 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         }
     };
     let va = register_value(pre, instruction.base)?.wrapping_add(instruction.offset as u64);
+    if instruction.access == Access::Store {
+        register_value(pre, instruction.register)?;
+    }
     let satp = bits(pre.get("satp").ok_or("缺少 satp")?, 64)?;
     let levels = match satp >> 60 {
         8 => 3,
@@ -203,8 +253,26 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     if mode == EntryMode::S && privilege != "Supervisor" {
         return Err("真 S 态入口要求 Supervisor 前态".into());
     }
-    if status & (1 << 17) != 0 || bits(&pre.get("menvcfg").ok_or("缺少 menvcfg")?["struct"]["bits"], 64)? != 0 {
-        return Err("入口要求 MPRV=0、menvcfg=0".into());
+    let menvcfg = bits(&pre.get("menvcfg").ok_or("缺少 menvcfg")?["struct"]["bits"], 64)?;
+    if status & (1 << 17) != 0 || menvcfg != integer(&platform.csr_init["menvcfg"])? {
+        return Err("入口要求 MPRV=0 且 menvcfg 与平台配置一致".into());
+    }
+    for csr in ["medeleg", "mideleg"] {
+        if integer(&platform.csr_init[csr])? != 0 {
+            return Err(format!("机器态出口要求平台 {csr}=0"));
+        }
+        if let Some(actual) = pre.get(csr) {
+            if bits(actual, 64)? != 0 {
+                return Err(format!("样本 {csr} 与机器态出口冲突"));
+            }
+        }
+    }
+    if pre.contains_key("pmpcfg_n") || pre.contains_key("pmpaddr_n") {
+        let first = pre.get("pmpcfg_n").and_then(|value| value["vector"].get(0)).ok_or("样本 PMP 配置缺少第一项")?;
+        let address = pre.get("pmpaddr_n").and_then(|value| value["vector"].get(0)).ok_or("样本缺少首项 PMP 地址")?;
+        if bits(&first["struct"]["bits"], 8)? != 0x1f || bits(address, 64)? != u64::MAX {
+            return Err("测试程序只支持首项覆盖全部地址且允许读写执行的 PMP 前态".into());
+        }
     }
     let tlb = pre.get("tlb").ok_or("缺少 TLB")?["vector"].as_array().ok_or("TLB 必须为向量")?;
     if tlb.iter().any(|entry| *entry != serde_json::json!({"ctor":"None<RTLB_Entry>","value":{"unit":true}})) {
@@ -220,13 +288,15 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     {
         return Err("特权级不满足场景约束".into());
     }
-    if let Some(mask) = scenario.get("mstatus_mask") {
-        if status & integer(mask)? != integer(&scenario["mstatus_value"])? {
-            return Err("mstatus 不满足场景约束".into());
-        }
-    } else if let Some(value) = scenario.get("mstatus") {
-        if status != integer(value)? {
-            return Err("mstatus 不满足场景约束".into());
+    for constraints in [&platform.csr_init, scenario] {
+        if let Some(mask) = constraints.get("mstatus_mask") {
+            if status & integer(mask)? != integer(&constraints["mstatus_value"])? {
+                return Err("mstatus 不满足配置约束".into());
+            }
+        } else if let Some(value) = constraints.get("mstatus") {
+            if status != integer(value)? {
+                return Err("mstatus 不满足配置约束".into());
+            }
         }
     }
     for key in ["va", "va_values"] {
@@ -305,6 +375,12 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         }
         _ => return Err("不支持此样本结果".into()),
     };
+    if va & 7 != 0 && !matches!(cause, 4 | 6) {
+        return Err("测试程序暂不支持拆分未对齐访存".into());
+    }
+    if instruction.access == Access::Load && cause != 0 {
+        register_value(pre, instruction.register)?;
+    }
     let expected = Expected {
         cause,
         tval: if cause == 0 { 0 } else { va },
@@ -321,6 +397,9 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         || memory.keys().any(|address| !platform.ram(address & !7))
     {
         return Err("前后内存地址集合必须一致且全部位于可重放 DRAM，后态必须已知".into());
+    }
+    if (instruction.access != Access::Store || cause != 0) && memory.values().any(Option::is_none) {
+        return Err("只有成功 STORE 的写后字节可以省略前态值".into());
     }
     let mut filled = memory
         .iter()
@@ -358,22 +437,15 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
                     expected_memory.insert(decoy + i as u64, Some(*byte));
                 }
             }
-            let nonleaf = !(pte.has_read() || pte.has_write() || pte.has_execute());
-            let extension_invalid =
-                pte.bits & (0x1f << 54 | 3 << 61) != 0 || (!platform.isa.svrsw60t59b && pte.bits & (3 << 59) != 0);
-            let n = pte.bits >> 63 != 0;
-            let invalid = !pte.is_valid()
-                || (pte.has_write() && !pte.has_read())
-                || extension_invalid
-                || if platform.isa.standard_paging {
-                    (nonleaf && pte.bits & (0xd0 | 1 << 63) != 0) || (n && (level != 0 || pte.ppn() & 15 != 8))
-                } else {
-                    n
-                };
+            let (invalid, nonleaf) = platform.isa.pte_kind(&pte, level, menvcfg);
             if !platform.isa.standard_paging && nonleaf && pte.bits & 0xd0 != 0 {
                 return Err("旧平台不接受指针 U/A/D 非零".into());
             }
-            if !platform.isa.standard_paging && pte.is_valid() && pte.ppn() >= 1 << 36 && matches!(cause, 13 | 15) {
+            if !platform.isa.standard_paging
+                && pte.is_valid()
+                && pte.ppn() >= 1 << xs_leaf_ppn_bits
+                && matches!(cause, 13 | 15)
+            {
                 return Err("旧平台高 PPN 与页异常优先级尚未签收".into());
             }
             if invalid || !nonleaf || level == 0 {
@@ -394,29 +466,45 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         })
         .collect::<Result<Vec<_>, String>>()?;
     if mode == EntryMode::S {
-        // 取指 VA=0x80000000。Sv48 复用样本的高层指针；绝不覆盖样本或诱饵。
+        // 对代码窗口建立恒等取指映射。Sv48 可以复用样本的高层指针。
+        let code_page = code_start & !((1 << 30) - 1);
+        if code_end - 1 - code_page >= 1 << 30 || code_end > 1 << (va_bits - 1) {
+            return Err("S 态取指代码窗口必须位于同一个低地址 1 GiB 页内".into());
+        }
         let mut table = root;
         for level in (2..levels).rev() {
-            let address = table + ((0x80000000u64 >> (12 + 9 * level)) & 511) * 8;
+            let address = table + ((code_start >> (12 + 9 * level)) & 511) * 8;
             if level == 2 {
                 if writes.iter().any(|word| word.address == address) {
                     return Err("S 态取指映射与样本或诱饵重叠".into());
                 }
-                let value = RiscvPte::new(0x80000000 >> 12, 0xcb).bits;
+                let value = RiscvPte::new(code_page >> 12, 0xcb).bits;
                 if !platform.ram(address) {
                     return Err("S 态取指页表不在 DRAM".into());
                 }
                 writes.push(Word { address, value, expected_value: value });
             } else if let Some(word) = writes.iter().find(|word| word.address == address) {
                 let pte = RiscvPte { bits: word.value };
-                if !pte.is_valid() || pte.bits & (0xde | (0x3ff << 54)) != 0 {
+                let (invalid, nonleaf) = platform.isa.pte_kind(&pte, level, menvcfg);
+                if invalid || !nonleaf {
                     return Err("S 态取指路径与样本高层 PTE 冲突".into());
                 }
                 table = pte.ppn() << 12;
             } else {
-                let page = (0x80100000..1 << 43)
-                    .step_by(4096)
-                    .find(|page| platform.ram(*page) && !writes.iter().any(|word| word.address & !0xfff == *page))
+                let page = platform
+                    .regions
+                    .iter()
+                    .filter(|region| region.kind == "ram")
+                    .flat_map(|region| {
+                        let start = region.base.max(code_end).saturating_add(4095) & !0xfff;
+                        (start..region.base.saturating_add(region.size)).step_by(4096)
+                    })
+                    .find(|page| {
+                        *page != table
+                            && platform.ram(*page)
+                            && platform.ram(*page + 4088)
+                            && !writes.iter().any(|word| word.address & !0xfff == *page)
+                    })
                     .ok_or("没有空闲的取指页表页")?;
                 let value = RiscvPte::new(page >> 12, 1).bits;
                 if !platform.ram(address) {
@@ -437,7 +525,9 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     Ok(Generated {
         registers,
         satp,
+        levels,
         status,
+        menvcfg,
         instruction,
         expected,
         writes,

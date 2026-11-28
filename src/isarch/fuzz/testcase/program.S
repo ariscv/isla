@@ -12,7 +12,6 @@ _start:
     csrw mcause, zero
     csrw mtval, zero
     csrw mepc, zero
-    csrw 0x30a, zero
     la t0, trap_handler
     csrw mtvec, t0
     li t0, -1
