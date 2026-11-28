@@ -269,14 +269,19 @@ impl<'ir, B: BV> Planner<'_, '_, 'ir, B> {
     }
 
     // 同一活跃变量在所有成员中都只有严格具体值时，组内必须相等。
-    // End 可以丢弃局部 I64；区域私有槽也可能被删除。这些槽不能证明下界。
+    // 被调函数的 End 只读取返回槽。顶层 End 也可能删除局部 I64。
     fn strict_lower_bound(&self) -> usize {
         let at_end = self.arrivals.iter().any(|a| matches!(a.frame.instrs.get(a.frame.pc), Some(Instr::End)));
+        let callee_end = self.arrivals.iter().any(|arrival| {
+            arrival.frame.stack_call.is_some() && matches!(arrival.frame.instrs.get(arrival.frame.pc), Some(Instr::End))
+        });
         self.frame(0)
             .vars()
             .keys()
             .filter_map(|name| {
-                if self.region.local_variables.contains(name) && !self.base.vars().contains_key(name) {
+                if (callee_end && *name != RETURN)
+                    || (self.region.local_variables.contains(name) && !self.base.vars().contains_key(name))
+                {
                     return None;
                 }
                 let mut distinct = Vec::new();

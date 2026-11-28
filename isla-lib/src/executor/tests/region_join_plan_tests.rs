@@ -488,3 +488,109 @@ fn region_join_plan_struct_bridge_preserves_path_results() {
         }
     }
 }
+
+#[test]
+fn region_exit_fold_drops_locals_across_successive_folds() {
+    let mut shared = empty_shared_state();
+    let index = shared.symtab.intern("zexit_fold_index");
+    let text = shared.symtab.intern("zexit_fold_text");
+    let base_only = shared.symtab.intern("zexit_fold_base_only");
+    let mut frame = make_frame(vec![Instr::Goto(1), Instr::End]);
+    frame.stack_call = Some(Arc::new(|_, _, _, _| panic!("折叠不执行返回回调")));
+    frame.vars_mut().insert(index, UVal::Init(Val::I64(0)));
+    frame.vars_mut().insert(text, UVal::Init(Val::String("基态".into())));
+    frame.vars_mut().insert(base_only, UVal::Init(Val::Bool(true)));
+    frame.vars_mut().insert(RETURN, UVal::Init(Val::I128(17)));
+    let region = Arc::new(Region {
+        branch_pc: 0,
+        has_back_edge: true,
+        join: RegionPoint::FunctionExit,
+        nodes: Default::default(),
+        kind: RegionKind::Reconvergent,
+        local_variables: Default::default(),
+    });
+    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, &state, info());
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let select = solver.declare_const(smtlib::Ty::BitVec(64), info());
+    let choice = solver.declare_const(smtlib::Ty::Bool, info());
+    let transaction = solver.start_transaction();
+    let mut exits = Vec::new();
+    let mut history = None;
+    for (i, value) in
+        [Val::I64(0), Val::I64(0), Val::Guarded(choice, Box::new((Val::I64(0), Val::I64(1))))].into_iter().enumerate()
+    {
+        let owner = solver.new_logical_arm(None);
+        let guard =
+            smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(select)), Box::new(crate::primop_util::smt_i64(i as i64)));
+        let mut exit = branch_arm(&base, 1, guard, owner);
+        exit.vars_mut().insert(index, UVal::Init(value));
+        exit.vars_mut().remove(&base_only);
+        region_engine::append_loop_exit(
+            &mut exits,
+            &mut history,
+            exit,
+            &shared.symtab,
+            &mut solver,
+            |previous, next, ids, solver| {
+                region_merge::fold_loop_exit(
+                    previous,
+                    next,
+                    ids,
+                    &base,
+                    &region,
+                    false,
+                    &state,
+                    &shared,
+                    solver,
+                    info(),
+                )
+            },
+        )
+        .unwrap();
+        if i == 1 {
+            assert!(!exits[0].vars().contains_key(&index), "第一次折叠必须删除具体索引");
+        }
+    }
+    assert_eq!(exits.len(), 1, "后续折叠必须把缺槽与带守卫索引的两个退出前沿合成一组");
+    let exit = exits.pop().unwrap();
+    assert_eq!(exit.vars().len(), 1, "End 只保留返回槽");
+    assert!(matches!(exit.vars().get(&RETURN), Some(UVal::Init(Val::I128(17)))));
+    solver.rollback_transaction(transaction);
+}
+
+#[test]
+fn region_exit_fold_keeps_missing_guarded_check_before_end() {
+    let mut shared = empty_shared_state();
+    let index = shared.symtab.intern("zlive_fold_index");
+    let mut frame = make_frame(vec![Instr::Goto(1), Instr::Copy(Loc::Id(RETURN), Exp::Id(index), info()), Instr::End]);
+    frame.stack_call = Some(Arc::new(|_, _, _, _| panic!("折叠不执行返回回调")));
+    frame.vars_mut().insert(index, UVal::Init(Val::I64(0)));
+    let region = Arc::new(Region {
+        branch_pc: 0,
+        has_back_edge: false,
+        join: RegionPoint::Instruction(1),
+        nodes: Default::default(),
+        kind: RegionKind::Reconvergent,
+        local_variables: Default::default(),
+    });
+    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, &state, info());
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let choice = solver.declare_const(smtlib::Ty::Bool, info());
+    let transaction = solver.start_transaction();
+    let left_id = solver.new_logical_arm(None);
+    let right_id = solver.new_logical_arm(None);
+    let mut left = branch_arm(&base, 1, smtlib::Exp::Var(choice), left_id);
+    left.vars_mut().remove(&index);
+    let mut right = branch_arm(&base, 1, smtlib::Exp::Not(Box::new(smtlib::Exp::Var(choice))), right_id);
+    right.vars_mut().insert(index, UVal::Init(Val::Guarded(choice, Box::new((Val::I64(0), Val::I64(1))))));
+    let error =
+        region_merge::fold_exit_frontiers(left, right, &mut None, &base, &region, &state, &shared, &mut solver, info())
+            .err()
+            .expect("下一条指令仍读取索引，必须拒绝缺槽");
+    assert_eq!(error.rejection_reason(), Some(SpeculativeRejectReason::IncompatibleState));
+    solver.rollback_transaction(transaction);
+}

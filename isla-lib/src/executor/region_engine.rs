@@ -789,9 +789,9 @@ fn prepare_state<'ir, B: BV>(
     let cost_scope = cost::Scope::enter(cost::Category::StateMerge);
     let _ = &cost_scope;
     let incompatible = || reject(base, SpeculativeRejectReason::IncompatibleState);
-    let same_virtual_return = region.join == RegionPoint::FunctionExit
-        && matches!(left.instrs.get(left.pc), Some(Instr::End))
-        && matches!(right.instrs.get(right.pc), Some(Instr::End));
+    let both_at_end =
+        matches!(left.instrs.get(left.pc), Some(Instr::End)) && matches!(right.instrs.get(right.pc), Some(Instr::End));
+    let same_virtual_return = region.join == RegionPoint::FunctionExit && both_at_end;
     if (left.pc != right.pc && !same_virtual_return)
         || left.function_name != right.function_name
         || !std::ptr::eq(left.instrs, right.instrs)
@@ -854,25 +854,33 @@ fn prepare_state<'ir, B: BV>(
         (Some(UVal::Uninit(a)), Some(UVal::Uninit(b))) => std::ptr::eq(*a, *b),
         _ => false,
     };
-    let at_end = matches!(left.instrs.get(left.pc), Some(Instr::End));
-    // 活跃的区域局部槽位必须两臂存在；静态证明离开区域不再读取的槽位直接删除。
+    // 被调函数的 End 只读取返回槽，返回时从调用栈恢复调用者的绑定。
+    // 顶层 End 会把完整帧交给收集器，仍保留收集器可读的槽位。
+    let drop_callee_locals = both_at_end && left.stack_call.is_some();
+    if drop_callee_locals {
+        merged.vars_mut().retain(|name, _| *name == RETURN);
+    }
+    // 活跃的区域局部槽位必须两臂存在。出口只比较仍可读取的槽位。
     for lets in [false, true] {
         let poison_limits = poison_limits.filter(|_| !lets);
         let a = if lets { left.lets() } else { left.vars() };
         let b = if lets { right.lets() } else { right.vars() };
         let original = if lets { base.lets() } else { base.vars() };
-        let names: std::collections::BTreeSet<_> = a.keys().chain(b.keys()).copied().collect();
+        let names: std::collections::BTreeSet<_> = if !lets && drop_callee_locals {
+            [RETURN].into_iter().filter(|name| a.contains_key(name) || b.contains_key(name)).collect()
+        } else {
+            a.keys().chain(b.keys()).copied().collect()
+        };
         for name in names {
             let (left_slot, right_slot, base_slot) = (a.get(&name), b.get(&name), original.get(&name));
-            // End之后不再读取局部机器整数；不同具体值不能合成符号长度。
-            // 可合并的基态槽位和输入仍供导出使用，不能一并删除。
+            // 顶层出口保留已有的具体机器整数删除规则。
             if !lets
                 && name != RETURN
+                && both_at_end
                 && matches!(
                     (left_slot, right_slot),
                     (Some(UVal::Init(Val::I64(_))), _) | (_, Some(UVal::Init(Val::I64(_))))
                 )
-                && at_end
             {
                 if base_slot.is_some() {
                     merged.vars_mut().remove(&name);
