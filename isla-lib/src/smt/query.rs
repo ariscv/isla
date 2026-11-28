@@ -411,7 +411,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         drop(timer);
     }
 
-    unsafe fn profile_ast_nodes(&self, mut pending: Vec<Z3_ast>) -> (usize, bool) {
+    pub(super) unsafe fn profile_ast_nodes(&self, mut pending: Vec<Z3_ast>) -> (usize, bool) {
         let mut seen = HashSet::new();
         while let Some(node) = pending.pop() {
             if !seen.insert(node as usize) {

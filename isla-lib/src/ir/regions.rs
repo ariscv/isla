@@ -7,7 +7,7 @@
 //!
 //! 区域只说明控制流结构；它不证明调用纯度、没有递归或没有内存副作用。
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 use petgraph::algo::dominators::{simple_fast, Dominators};
@@ -283,6 +283,45 @@ impl RegionCfg {
     /// 返回的边保留极性，即使真边与落空边指向同一节点也不合并。
     pub fn successors(&self, pc: usize) -> impl Iterator<Item = (RegionPoint, EdgeKind)> + '_ {
         self.graph.edges(self.pcs[pc]).map(|edge| (self.graph[edge.target()], *edge.weight()))
+    }
+
+    pub(crate) fn predecessors(&self, pc: usize) -> impl Iterator<Item = usize> + '_ {
+        self.graph.neighbors_directed(self.pcs[pc], Direction::Incoming).map(|node| {
+            let RegionPoint::Instruction(pc) = self.graph[node] else { unreachable!() };
+            pc
+        })
+    }
+
+    /// 每个支配回边源的循环头及其自然循环；不可约环没有唯一的支配入口。
+    pub(crate) fn natural_loops(&self) -> impl Iterator<Item = (usize, BTreeSet<usize>, Vec<usize>)> + '_ {
+        let mut loops = BTreeMap::<usize, (BTreeSet<usize>, Vec<usize>)>::new();
+        if let Some(entry) = self.pcs.first() {
+            let forward = simple_fast(&self.graph, *entry);
+            for edge in self.graph.edge_references() {
+                let (source, header) = (edge.source(), edge.target());
+                let (RegionPoint::Instruction(latch_pc), RegionPoint::Instruction(header_pc)) =
+                    (self.graph[source], self.graph[header])
+                else {
+                    continue;
+                };
+                if !forward.dominators(source).is_some_and(|mut nodes| nodes.any(|n| n == header)) {
+                    continue;
+                }
+                let (body, latches) = loops.entry(header_pc).or_default();
+                latches.push(latch_pc);
+                body.insert(header_pc);
+                let mut pending = vec![source];
+                while let Some(node) = pending.pop() {
+                    let RegionPoint::Instruction(pc) = self.graph[node] else { unreachable!() };
+                    if body.insert(pc) {
+                        pending.extend(self.graph.neighbors_directed(node, Direction::Incoming).filter(|pred| {
+                            forward.dominators(*pred).is_some_and(|mut nodes| nodes.any(|n| n == header))
+                        }));
+                    }
+                }
+            }
+        }
+        loops.into_iter().map(|(header, (body, latches))| (header, body, latches))
     }
 
     /// 在完整 CFG 上证明每条路径有限终止；normal_return 决定是否允许正常返回。
