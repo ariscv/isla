@@ -738,8 +738,23 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         &self,
         prefix: &PathConditions<'_, B>,
         exp: &Formula,
-        mut accept: impl FnMut(Ast<'ctx>, bool) -> bool,
+        accept: impl FnMut(Ast<'ctx>, bool) -> bool,
     ) -> Option<()> {
+        self.visit_combined_values(prefix, exp, false, accept).map(|_| ())
+    }
+
+    pub(in crate::smt) fn finite_domain_predicate_impossible(&self, exp: &Formula) -> bool {
+        let Some(prefix) = PathConditions::new(self) else { return false };
+        self.visit_combined_values(&prefix, exp, true, |_, _| false) == Some(true)
+    }
+
+    fn visit_combined_values(
+        &self,
+        prefix: &PathConditions<'_, B>,
+        exp: &Formula,
+        skip_false: bool,
+        mut accept: impl FnMut(Ast<'ctx>, bool) -> bool,
+    ) -> Option<bool> {
         #[cfg(test)]
         COMBINED_VALUES_CALLS.set(COMBINED_VALUES_CALLS.get() + 1);
         self.with_choice_graph(prefix, |graph| {
@@ -748,8 +763,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 if let Some((_, _, values)) =
                     graph.state.outputs.iter().find(|(key, certified, _)| key == exp && *certified == witness)
                 {
-                    values.iter().all(|(value, exact)| accept(value.get(self.ctx), *exact));
-                    return Some(());
+                    let completed = values.iter().all(|(value, exact)| {
+                        let value = value.get(self.ctx);
+                        (skip_false && value.clone().structural_bool() == Some(false)) || accept(value, *exact)
+                    });
+                    return (!stopping()).then_some(completed);
                 }
             }
             let root = graph.build(exp)?;
@@ -757,6 +775,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if reachable.is_empty() && fixed.is_empty() && (graph.incremental || graph.state.inputs.is_empty()) {
                 return None;
             }
+            let collect_outputs = graph.incremental && !skip_false;
+            let batch_refutation = skip_false && self.ctx.has_unbounded_rewriting();
             let mut outputs = Vec::new();
             let stage1 = super::scalar::enabled() || graph.incremental;
             let facts: Vec<_> = if stage1 {
@@ -797,10 +817,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         .variables()
                         .into_iter()
                         .any(|sym| definition_uses_input(sym, prefix, &mut source_dependencies));
-                if !depends {
+                if !depends && !batch_refutation {
                     match prefix.index.rewrites.for_assertion(is_guard).simplified(ast.clone()).0 {
                         Some(true) => continue,
-                        Some(false) => return Some(()),
+                        Some(false) => return Some(true),
                         None => (),
                     }
                 }
@@ -808,7 +828,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             let mut negative_atoms = Vec::new();
             let mut literals = HashMap::new();
-            for sym in prefix.bool_symbols() {
+            for sym in prefix.bool_symbols().filter(|_| !batch_refutation) {
                 let atom = self.decls[&sym].ast();
                 let negative = atom.mk_not();
                 literals.insert(atom.z3_ast, (sym, true));
@@ -816,6 +836,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 negative_atoms.push(negative);
             }
             let completed = graph.visit(&root, None, |value, stack, assignments, evaluated| {
+                // 此组合已无法满足目标，路径约束只会继续缩小可行域。
+                if skip_false && value.clone().structural_bool() == Some(false) {
+                    return true;
+                }
                 let mut projected = HashMap::new();
                 let mut anchors = Vec::new();
                 let mut values = Vec::new();
@@ -903,9 +927,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         &free_replacements
                     };
                     let inputs = if source.is_some() { &mut dependencies } else { &mut binding_dependencies };
-                    let Some((unchanged, mut truth, mut fact)) = rewrites.narrow(relevant, original, inputs) else {
-                        return false;
+                    let narrowed = if batch_refutation {
+                        let substituted = if relevant.is_empty() {
+                            Some((original.clone(), None))
+                        } else {
+                            rewrites.substitute_subgraphs(original, relevant, inputs, true)
+                        };
+                        substituted.map(|(fact, folded)| {
+                            (fact.z3_ast == original.z3_ast, folded.or_else(|| fact.get_bool_value()), fact)
+                        })
+                    } else {
+                        rewrites.narrow(relevant, original, inputs)
                     };
+                    let Some((unchanged, mut truth, mut fact)) = narrowed else { return false };
                     reuse_witness &= unchanged;
                     if truth.is_none() {
                         if let Some((source, _, _)) = source.filter(|(_, _, depends)| *depends && !projected.is_empty())
@@ -926,7 +960,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                 else {
                                     return false;
                                 };
-                                if let Some(current) = other.structural_bool() {
+                                if batch_refutation {
+                                    // 原始定义上的代入与原生 AST 上的代入都是当前候选的前提。
+                                    residual = residual.mk_and(&other);
+                                } else if let Some(current) = other.structural_bool() {
                                     truth = Some(current);
                                     fact = other;
                                     reuse_witness = false;
@@ -934,7 +971,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             }
                         }
                     }
-                    let (truth, fact) = rewrites.after_narrow(truth, fact);
+                    let (truth, fact) =
+                        if batch_refutation { (truth, fact) } else { rewrites.after_narrow(truth, fact) };
                     match truth {
                         Some(true) => (),
                         Some(false) => {
@@ -954,9 +992,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         }
                     }
                 }
+                // 反证只需判断整体能否为假。合取共享守卫后再化简，每个共享子图只处理一次。
                 if possible && residual.structural_bool() != Some(false) {
                     let exact = exact || reuse_witness;
-                    if graph.incremental
+                    if collect_outputs
                         && !outputs
                             .iter()
                             .any(|(ast, cached): &(ChoiceAst, bool)| ast.z3_ast == value.z3_ast && *cached == exact)
@@ -970,14 +1009,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if stopping() {
                 return None;
             }
-            if graph.incremental && completed {
+            if collect_outputs && completed {
                 // 缓存容量只影响复用；全部可行候选仍交给调用方。
                 if graph.state.outputs.len() == 64 {
                     graph.state.outputs.remove(0);
                 }
                 graph.state.outputs.push((exp.clone(), witness, outputs));
             }
-            Some(())
+            Some(completed)
         })
     }
 }

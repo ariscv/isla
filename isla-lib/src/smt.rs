@@ -4086,7 +4086,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         {
             if matches!(purpose, query::QueryPurpose::BooleanProof) {
                 // 有限域只能证明目标不可满足，目标恒真仍不能证明路径可满足。
-                if self.finite_domain_bool(exp).or_else(|| self.finite_domain_predicate(exp)) == Some(false) {
+                if self
+                    .finite_domain_bool(exp)
+                    .map_or_else(|| self.finite_domain_predicate_impossible(exp), |truth| !truth)
+                {
                     return Unsat;
                 }
             } else {

@@ -175,6 +175,8 @@ impl<'ctx> Rewrites<'ctx> {
         original: &Ast<'ctx>,
         dependencies: &mut InputDependencies,
     ) -> Option<(bool, Option<bool>, Ast<'ctx>)> {
+        #[cfg(test)]
+        NARROW_CALLS.set(NARROW_CALLS.get() + 1);
         if stopping() {
             return None;
         }

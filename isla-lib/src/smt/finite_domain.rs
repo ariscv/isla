@@ -1078,6 +1078,7 @@ thread_local! {
     pub(super) static STRUCTURAL_BOOLS: Cell<usize> = const { Cell::new(0) };
     static BOUND_NODE_VISITS: Cell<usize> = const { Cell::new(0) };
     static SPLIT_RECOMPUTATIONS: Cell<usize> = const { Cell::new(0) };
+    static NARROW_CALLS: Cell<usize> = const { Cell::new(0) };
     static AFTER_NARROW: Cell<usize> = const { Cell::new(0) };
     static BOUND_SEARCHES: Cell<usize> = const { Cell::new(0) };
 }

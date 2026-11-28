@@ -78,6 +78,50 @@ fn finite_domain_arithmetic_correlates_slice_endpoints() {
 }
 
 #[test]
+fn deferred_boolean_proof_skips_narrowing_false_combinations() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    config.solver_options.incremental_choice_dag = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let level = solver.declare_bitvector(128, info);
+    solver.assert((1..=4).map(|n| eq(level, n)).reduce(|a, b| Or(Box::new(a), Box::new(b))).unwrap());
+    let extra = solver.declare_bitvector(128, info);
+    solver.assert(Bvuge(Box::new(Var(extra)), Box::new(integer(3))));
+    let lo = solver.define_const(Bvmul(Box::new(Var(level)), Box::new(integer(9))), info);
+    let hi = solver.define_const(Bvadd(Box::new(Var(lo)), Box::new(integer(8))), info);
+    let impossible = Or(
+        Box::new(Bvslt(Box::new(Var(lo)), Box::new(integer(0)))),
+        Box::new(Bvsgt(Box::new(Var(lo)), Box::new(Var(hi)))),
+    );
+    let start = test_query_count();
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        NARROW_CALLS.set(0);
+        assert_eq!(solver.check_sat_with_for_bool(&impossible, info), SmtResult::Unsat);
+        assert_eq!(NARROW_CALLS.get(), 0, "目标为假的组合无需投影路径断言");
+        let mixed = Or(
+            Box::new(Bvsge(Box::new(Var(lo)), Box::new(integer(18)))),
+            Box::new(Bvslt(Box::new(Var(hi)), Box::new(integer(0)))),
+        );
+        NARROW_CALLS.set(0);
+        assert!(matches!(solver.check_sat_with_for_bool(&mixed, info), SmtResult::Unproven(_)));
+        assert_eq!(NARROW_CALLS.get(), 0, "可能取真的组合只化简整份残余合取");
+        let possible = eq(lo, 18);
+        assert!(matches!(solver.check_sat_with_for_bool(&possible, info), SmtResult::Unproven(_)));
+        assert_eq!(solver.finite_domain_predicate(&possible), None);
+        let guard = solver.start_transaction_with_guard(Some(Not(Box::new(eq(level, 2)))));
+        assert_eq!(solver.check_sat_with_for_bool(&possible, info), SmtResult::Unsat);
+        solver.rollback_transaction(guard);
+        assert!(matches!(solver.check_sat_with_for_bool(&possible, info), SmtResult::Unproven(_)));
+        solver.rollback_transaction(root);
+    });
+    assert_eq!(test_query_count(), start);
+}
+
+#[test]
 fn finite_domain_arithmetic_keeps_all_combinations_and_folds_comparisons() {
     configure_tastic(Tactic::Qfaufbv);
     let mut config = Config::new();
