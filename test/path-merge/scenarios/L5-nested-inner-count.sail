@@ -16,13 +16,6 @@
 //   { input = [3], values = { out_value = "#b100" }, writes = [{ address = "0x7000", bytes = 1, data = "0x5a" }, { address = "0x7001", bytes = 1, data = "0x5a" }, { address = "0x7002", bytes = 1, data = "0x5a" }, { address = "0x7003", bytes = 1, data = "0x5a" }] },
 // ]
 //
-// [[capability_xfails]]
-// mode = "recursive"
-// checks = { symbolic_loop_decisions = "R3：两个外层轮次中的内层判定仍各带一个符号条件", loop_entries = "R3：每个外层轮次的内层入口只调用一次，缺少按段数 1 和 2 分开的入口" }
-//
-// [[capability_xfails]]
-// mode = "flat"
-// checks = { symbolic_loop_decisions = "R3：两个外层轮次中的内层判定仍各带一个符号条件", loop_entries = "R3：每个外层轮次的内层入口只调用一次，缺少按段数 1 和 2 分开的入口" }
 // ---
 default Order dec
 $include <prelude.sail>

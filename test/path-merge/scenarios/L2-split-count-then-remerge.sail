@@ -16,13 +16,6 @@
 //   { input = [3], values = { out_value = "#b100" }, writes = [{ address = "0x2000", bytes = 1, data = "0xef" }, { address = "0x2001", bytes = 1, data = "0xbe" }, { address = "0x2002", bytes = 1, data = "0xad" }, { address = "0x2003", bytes = 1, data = "0xde" }] },
 // ]
 //
-// [[capability_xfails]]
-// mode = "recursive"
-// checks = { symbolic_loop_decisions = "R3：子写循环仍按符号段数判定是否继续", loop_entries = "R3：三个段数共用一次入口调用" }
-//
-// [[capability_xfails]]
-// mode = "flat"
-// checks = { symbolic_loop_decisions = "R3：子写循环仍按符号段数判定是否继续", loop_entries = "R3：三个段数共用一次入口调用" }
 // ---
 default Order dec
 $include <prelude.sail>
