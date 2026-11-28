@@ -805,7 +805,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let savepoint = self.savepoints.last().expect("没有可提交的保存点");
         let token = savepoint.token;
         let guard = savepoint.guard.clone();
-        self.rollback_transaction(token);
+        if token.has_parent
+            && self
+                .deferred_assertions
+                .as_ref()
+                .is_some_and(|deferred| deferred.arm.obligations.len() > savepoint.deferred_obligations_len)
+        {
+            // 正常出口死亡不排除先前断言的反例。保留受守卫的 SMT 定义和义务，撤去死臂效果。
+            let start = savepoint.events_len;
+            self.commit_transaction();
+            self.discard_dead_transaction_effects(start);
+        } else {
+            self.rollback_transaction(token);
+        }
         let constraint = match &guard {
             Some(g) => Exp::Not(Box::new(g.clone())),
             None => Exp::Bool(false),

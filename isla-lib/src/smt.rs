@@ -4086,7 +4086,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if self.deferred_region_queries
             && (!self.ordinary_region_resume_queries || matches!(purpose, query::QueryPurpose::BooleanProof))
         {
-            if !matches!(purpose, query::QueryPurpose::BooleanProof) {
+            if matches!(purpose, query::QueryPurpose::BooleanProof) {
+                // 有限域只能证明目标不可满足，目标恒真仍不能证明路径可满足。
+                if self.finite_domain_bool(exp).or_else(|| self.finite_domain_predicate(exp)) == Some(false) {
+                    return Unsat;
+                }
+            } else {
                 self.note_deferred_mandatory_query(label, info, true);
             }
             return Unproven(SmtError::DeferredQuery { source_loc: info, purpose: label });

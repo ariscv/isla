@@ -1,7 +1,163 @@
 use super::*;
 use crate::bitvector::b129::B129;
 use crate::bitvector::b64::B64;
+use crate::ir::RETURN;
 use crate::smt::{checkpoint, Config, Context};
+
+fn write_subrange<B: BV>(args: &[Val<B>], solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+    let mut frame = LocalFrame::new(RETURN, &[], &crate::ir::Ty::Unit, None, &[]);
+    vector_update_subrange(args.to_vec(), solver, &mut frame, info)
+}
+
+fn assert_symbolic_update_equivalent<B: BV>(length: u32, index_width: u32) -> Result<(), ExecError> {
+    let info = SourceLoc::unknown();
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let oracle_context = Context::new(Config::new());
+    let mut solver = Solver::<B>::new(&context);
+    let lengths = [0, 8, 16, 32, 64, length];
+    let cap = length + 8;
+    let choice = solver.declare_const(Ty::BitVec(3), info);
+    solver.assert(binary(Exp::Bvult, Exp::Var(choice), bits64(lengths.len() as u64, 3)));
+    let raw = solver.declare_bitvector(cap, info);
+    let mut len = int(0);
+    let mut data = zero(cap);
+    for (tag, width) in lengths.into_iter().enumerate().skip(1) {
+        let selected = binary(Exp::Eq, Exp::Var(choice), bits64(tag as u64, 3));
+        len = choose(selected.clone(), int(width), len);
+        data = choose(
+            selected,
+            Exp::ZeroExtend(cap - width, Box::new(Exp::Extract(width - 1, 0, Box::new(Exp::Var(raw))))),
+            data,
+        );
+    }
+    let len = solver.define_const(len, info);
+    let data = solver.define_bitvector(data, info);
+    let offset = solver.declare_const(Ty::BitVec(3), info);
+    let index = solver.define_const(
+        choose(
+            binary(Exp::Eq, Exp::Var(len), int(length)),
+            smt_u64_width(0, index_width),
+            Exp::ZeroExtend(index_width - 3, Box::new(Exp::Var(offset))),
+        ),
+        info,
+    );
+    let concrete_target = Val::Bits(B::ones(length));
+    let symbolic_target = Val::Symbolic(solver.declare_bitvector(length, info));
+    for target in [concrete_target, symbolic_target] {
+        // 原语从写入值取位宽，此处特意给出与写入范围无关的高端点。
+        let args = [target, Val::I128(-99), Val::Symbolic(index), Val::SymBits { data, len, cap }];
+        assert!(supports_variadic(vector_update_subrange, &args, &solver));
+        for (slot, value) in [
+            (0, Val::MixedBits(vec![BitsSegment::Concrete(B::ones(length)), BitsSegment::Symbolic(data)])),
+            (1, args[3].clone()),
+            (2, Val::I128(0)),
+            (3, Val::Bits(B::ones(length))),
+            (
+                3,
+                Val::Guarded(
+                    solver.declare_const(Ty::Bool, info),
+                    Box::new((args[3].clone(), Val::Bits(B::ones(length)))),
+                ),
+            ),
+        ] {
+            let mut unsupported = args.clone();
+            unsupported[slot] = value;
+            assert!(!supports_variadic(vector_update_subrange, &unsupported, &solver), "操作数 {slot}");
+        }
+        let before = CONCRETE_LENGTH_CALLS.with(std::cell::Cell::get);
+        let actual = write_subrange(&args, &mut solver, info);
+        assert_eq!(CONCRETE_LENGTH_CALLS.with(std::cell::Cell::get), before, "符号写入不得具体化位宽");
+        let actual = actual?;
+        assert_eq!(length_bits(&actual, &mut solver, info)?, length);
+        let point = checkpoint(&mut solver);
+        for (tag, width) in lengths.into_iter().enumerate() {
+            for low in 0..=if width == length { 0 } else { 7 } {
+                let mut oracle = Solver::from_checkpoint(&oracle_context, point.clone());
+                oracle.assert(binary(Exp::Eq, Exp::Var(choice), bits64(tag as u64, 3)));
+                oracle.assert(binary(Exp::Eq, Exp::Var(index), smt_u64_width(low, index_width)));
+                assert_eq!(oracle.check_sat(info), SmtResult::Sat);
+                let mut fixed = args.clone();
+                concretize(&mut fixed[3], &mut oracle, info)?;
+                let expected = write_subrange(&fixed, &mut oracle, info)?;
+                let different = binary(Exp::Neq, smt_value(&actual, info)?, smt_value(&expected, info)?);
+                assert_eq!(oracle.check_sat_with(&different, info), SmtResult::Unsat, "位宽 {width}，低端点 {low}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn assert_symbolic_update_bounds<B: BV>(length: u32, index_width: u32) -> Result<(), ExecError> {
+    let info = SourceLoc::unknown();
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let oracle_context = Context::new(Config::new());
+    // 过宽索引的低位全零，先截断会把非法索引当作合法位置。
+    let overwide_index = if index_width == 64 { smt_i64(1 << 32) } else { smt_i128(1 << 64) };
+    let negative_index = if index_width == 64 { smt_i64(-1) } else { smt_i128(-1) };
+    for (width, bad_width, bad_index) in [
+        (0, 0, overwide_index.clone()),
+        (8, 8, negative_index),
+        (0, 0, smt_u64_width(u64::from(length) + 1, index_width)),
+        (length, length + 1, smt_u64_width(0, index_width)),
+    ] {
+        let mut solver = Solver::<B>::new(&context);
+        let guard = solver.declare_const(Ty::Bool, info);
+        let len = solver.define_const(choose(Exp::Var(guard), int(width), int(bad_width)), info);
+        let cap = length + 1;
+        let data = solver.define_bitvector(zero(cap), info);
+        let low = if width == 0 { length } else { length - width };
+        let index =
+            solver.define_const(choose(Exp::Var(guard), smt_u64_width(u64::from(low), index_width), bad_index), info);
+        let args = [Val::Bits(B::ones(length)), Val::I128(-99), Val::Symbolic(index), Val::SymBits { len, data, cap }];
+        let before = CONCRETE_LENGTH_CALLS.with(std::cell::Cell::get);
+        let actual = write_subrange(&args, &mut solver, info);
+        assert_eq!(CONCRETE_LENGTH_CALLS.with(std::cell::Cell::get), before, "检查边界不得具体化位宽");
+        let Err(ExecError::RetryCondition(valid, _)) = actual else {
+            panic!("混合合法和非法输入必须按范围条件重试，实际为 {actual:?}");
+        };
+        assert_eq!(solver.check_sat_with(&binary(Exp::Neq, valid, Exp::Var(guard)), info), SmtResult::Unsat);
+        let point = checkpoint(&mut solver);
+        for legal in [true, false] {
+            let mut oracle = Solver::from_checkpoint(&oracle_context, point.clone());
+            oracle.assert(binary(Exp::Eq, Exp::Var(guard), Exp::Bool(legal)));
+            let actual = write_subrange(&args, &mut oracle, info);
+            let mut fixed = args.clone();
+            concretize(&mut fixed[3], &mut oracle, info)?;
+            let expected = write_subrange(&fixed, &mut oracle, info);
+            if legal {
+                let different = binary(Exp::Neq, smt_value(&actual?, info)?, smt_value(&expected?, info)?);
+                assert_eq!(oracle.check_sat_with(&different, info), SmtResult::Unsat);
+            } else {
+                for result in [actual, expected] {
+                    assert!(matches!(result, Err(ExecError::OutOfBounds("vector_update"))), "{result:?}");
+                }
+            }
+        }
+        let tx = solver.start_transaction();
+        solver.with_deferred_region_queries(|solver| {
+            crate::smt::reset_path_smt_stats();
+            assert!(write_subrange(&args, solver, info).is_ok());
+            assert_eq!(crate::smt::path_smt_stats().calls, 0, "延后模式在退出前不查询 SMT");
+            assert_eq!(solver.check_deferred_assertions(info), Some(SmtResult::Sat), "出口义务保留越界反例");
+        });
+        solver.rollback_transaction(tx);
+    }
+    Ok(())
+}
+
+#[test]
+fn symbolic_update_subrange_b64() -> Result<(), ExecError> {
+    assert_symbolic_update_equivalent::<B64>(64, 64)?;
+    assert_symbolic_update_bounds::<B64>(64, 64)
+}
+
+#[test]
+fn symbolic_update_subrange_b129() -> Result<(), ExecError> {
+    assert_symbolic_update_equivalent::<B129>(129, 128)?;
+    assert_symbolic_update_bounds::<B129>(129, 128)
+}
 
 #[test]
 fn same_width_operations_reject_unequal_operands() {

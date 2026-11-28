@@ -316,6 +316,11 @@ impl<B: BV> PathConditions<'_, B> {
                     pending.push(rhs);
                     pending.push(lhs);
                 }
+                Ite(condition, yes, no) => {
+                    pending.push(no);
+                    pending.push(yes);
+                    pending.push(condition);
+                }
                 _ => (),
             }
         }

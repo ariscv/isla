@@ -295,3 +295,25 @@ fn imported_deferred_prefix_includes_local_assertions_in_each_obligation() {
     });
     solver.rollback_transaction(root);
 }
+#[test]
+fn deferred_assertion_is_certified_after_its_arm_has_no_normal_exit() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let guard = solver.declare_const(Ty::Bool, info);
+    let required = solver.declare_const(Ty::Bool, info);
+    let root = solver.start_transaction();
+    solver.with_deferred_region_queries(|solver| {
+        let arm = solver.new_logical_arm(None);
+        solver.with_logical_arm(arm, |solver| {
+            solver.start_transaction_with_guard(Some(Exp::Var(guard)));
+            solver.cycle_count();
+            solver.defer_assertion(Exp::Var(required), info);
+            solver.commit_dead_transaction();
+        });
+        assert_eq!(solver.get_cycle_count(), 0);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Sat), "后序死臂无法排除更早的断言反例");
+    });
+    solver.rollback_transaction(root);
+}
