@@ -877,6 +877,7 @@ fn smt_guarded_legacy_condition_scopes_replay_assertions_under_each_arm() {
 
 #[test]
 fn smt_guarded_read_order_is_deferred_until_outer_publication() {
+    configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
     let g = solver.declare_const(Ty::Bool, SourceLoc::unknown());
