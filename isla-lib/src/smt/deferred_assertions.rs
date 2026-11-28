@@ -487,12 +487,28 @@ impl<B: BV> Solver<'_, B> {
                 || serde_json::json!({"kind":"region_assert_obligation_start", "obligations":obligation_count, "definition_events":count, "definition_expression_nodes":definition_nodes, "obligation_expression_nodes":crate::executor::stats::memory_stats::exp_stats(&bad).0}),
             );
         }
+        let slice_started = Instant::now();
+        let (slice, [head_events, tail_events], omitted_facts) =
+            point.obligation_slice(&bad, state.arm.input_facts.len());
+        let slice_seconds = slice_started.elapsed().as_secs_f64();
         let replay_started = Instant::now();
-        let mut verifier = Solver::<B>::from_checkpoint(self.ctx, point.clone());
-        let replay_seconds = replay_started.elapsed().as_secs_f64();
+        // 臂入口重放延后化简定义，按需翻译的同时保持入口约束与定义的语义。
+        let mut verifier = Solver::<B>::from_arm_checkpoint(self.ctx, slice);
+        let mut replay_seconds = replay_started.elapsed().as_secs_f64();
         let check_started = Instant::now();
-        let result = verifier.check_sat_with(&bad, info);
-        let check_seconds = check_started.elapsed().as_secs_f64();
+        let mut result = verifier.check_sat_with(&bad, info);
+        let mut check_seconds = check_started.elapsed().as_secs_f64();
+        // 弱化后的公式不可满足已足以证伪。若可满足，还需确认被略去的类型域
+        // 事实，避免独立事实本身矛盾时返回伪反例。
+        let replayed_full = matches!(result, Sat) && omitted_facts > 0;
+        if replayed_full {
+            let replay_started = Instant::now();
+            let mut full = Solver::<B>::from_arm_checkpoint(self.ctx, point.clone());
+            replay_seconds += replay_started.elapsed().as_secs_f64();
+            let check_started = Instant::now();
+            result = full.check_sat_with(&bad, info);
+            check_seconds += check_started.elapsed().as_secs_f64();
+        }
         // 仅显式诊断开关导出少量小检查；旧日志没有这些dump，不能冒充旧查询重放。
         if matches!(result, Sat) && obligation_count <= 8 {
             if let Some(directory) = &crate::config::RegionOptions::current().obligation_dump_dir {
@@ -510,7 +526,7 @@ impl<B: BV> Solver<'_, B> {
                         .iter()
                         .filter_map(|event| match event {
                             Event::Smt(Def::DefineConst(sym, _) | Def::DeclareConst(sym, _), _, loc)
-                                if verifier.length(*sym) == Some(2) =>
+                                if self.length(*sym) == Some(2) =>
                             {
                                 Some((*sym, *loc))
                             }
@@ -535,10 +551,11 @@ impl<B: BV> Solver<'_, B> {
         state.verification_seconds += seconds;
         state.verification_result = Some(format!("{result:?}"));
         if diagnostic {
-            crate::log::json_detail(
-                "",
-                || serde_json::json!({"kind":"region_assert_obligation_check","obligations":obligation_count,"definition_events":count,"definition_expression_nodes":definition_nodes,"obligation_expression_nodes":crate::executor::stats::memory_stats::exp_stats(&bad).0,"seconds":seconds,"replay_seconds":replay_seconds,"check_seconds":check_seconds,"result":format!("{result:?}")}),
-            );
+            crate::log::json_detail("", || {
+                serde_json::json!({"kind":"region_assert_obligation_check","obligations":obligation_count,"definition_events":count,"definition_expression_nodes":definition_nodes,"obligation_expression_nodes":crate::executor::stats::memory_stats::exp_stats(&bad).0,"seconds":seconds, "slice_seconds":slice_seconds,"replay_seconds":replay_seconds,
+                "replay_head_events":head_events,"replay_tail_events":tail_events,"omitted_input_facts":omitted_facts,
+                "replayed_full":replayed_full,"check_seconds":check_seconds,"result":format!("{result:?}")})
+            });
         }
         Some(result)
     }

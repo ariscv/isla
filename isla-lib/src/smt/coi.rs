@@ -70,28 +70,40 @@ impl<'ctx> Coi<'ctx> {
         for seed in seeds {
             symbols.extend(self.support(seed)?);
         }
-        let mut users = HashMap::<_, Vec<_>>::new();
-        let mut keep = vec![false; self.premises.len()];
-        for (index, (_, support)) in self.premises.iter().enumerate() {
-            let support = support.as_ref()?;
-            // 无自由符号的断言可能恒假。直接保留在目标查询内。
-            keep[index] = support.is_empty();
-            for &symbol in support {
-                users.entry(symbol).or_default().push(index);
-            }
-        }
-        let mut pending: Vec<_> = symbols.iter().copied().collect();
-        while let Some(symbol) = pending.pop() {
-            for &index in users.remove(&symbol).as_deref().unwrap_or_default() {
-                if !std::mem::replace(&mut keep[index], true) {
-                    pending.extend(
-                        self.premises[index].1.as_ref().unwrap().iter().copied().filter(|s| symbols.insert(*s)),
-                    );
-                }
-            }
-        }
+        let supports: Option<Vec<_>> = self.premises.iter().map(|(_, support)| support.as_deref()).collect();
+        let keep = connected_partition(&supports?, symbols, |_, _| ());
         (keep.contains(&true) && keep.contains(&false)).then_some(keep)
     }
+}
+
+/// 从目标出发同时沿定义和共享符号的前提取闭包。
+pub(super) fn connected_partition<S: Copy + Eq + std::hash::Hash>(
+    supports: &[impl AsRef<[S]>],
+    mut symbols: HashSet<S, impl std::hash::BuildHasher>,
+    mut expand_definition: impl FnMut(S, &mut Vec<S>),
+) -> Vec<bool> {
+    let mut users = HashMap::<_, Vec<_>>::new();
+    let mut keep = vec![false; supports.len()];
+    for (index, support) in supports.iter().enumerate() {
+        let support = support.as_ref();
+        // 无自由符号的断言可能恒假，直接保留。
+        keep[index] = support.is_empty();
+        for &symbol in support {
+            users.entry(symbol).or_default().push(index);
+        }
+    }
+    let mut pending: Vec<_> = symbols.iter().copied().collect();
+    let mut reached = Vec::new();
+    while let Some(symbol) = pending.pop() {
+        expand_definition(symbol, &mut reached);
+        for index in users.remove(&symbol).into_iter().flatten() {
+            if !std::mem::replace(&mut keep[index], true) {
+                reached.extend_from_slice(supports[index].as_ref());
+            }
+        }
+        pending.extend(reached.drain(..).filter(|symbol| symbols.insert(*symbol)));
+    }
+    keep
 }
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
