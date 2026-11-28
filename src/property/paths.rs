@@ -130,6 +130,7 @@ impl PathOptions {
         if self.scenario_stats.is_some() {
             assert!(shared.execution_stats.enabled(), "--scenario-stats 需要 ISLA_STATS=1");
             isla_lib::smt::enable_native_check_count();
+            executor::stats::merge_diagnostics::begin_loop_observations();
         }
         let (passed, path_status) = if self.expected.is_none() && !self.print && self.dump.is_none() {
             let result = Arc::new(AtomicBool::new(true));
@@ -152,10 +153,13 @@ impl PathOptions {
             (collected.passed.load(Ordering::Acquire), self.report(&collected))
         };
         if let Some(file) = &self.scenario_stats {
-            let data = serde_json::json!({
+            let mut data = serde_json::json!({
                 "region_attempts": shared.execution_stats.merge_json()["attempts"],
                 "native_z3_checks": isla_lib::smt::native_check_count(),
             });
+            if let Some(observations) = executor::stats::merge_diagnostics::loop_observations() {
+                data["loop_observations"] = observations;
+            }
             let result = File::create(file)
                 .map_err(serde_json::Error::io)
                 .and_then(|file| serde_json::to_writer_pretty(file, &data));

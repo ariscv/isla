@@ -50,6 +50,16 @@ pub fn enabled() -> bool {
     MODE.load(Ordering::Relaxed) != 0
 }
 
+pub fn begin_loop_observations() {
+    if enabled() {
+        super::loop_observations::begin();
+    }
+}
+
+pub fn loop_observations() -> Option<Value> {
+    super::loop_observations::enabled().then(super::loop_observations::report)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum PathPart {
     Field(Name),

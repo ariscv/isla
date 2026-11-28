@@ -1,5 +1,6 @@
 //! 可选执行统计；所有线程共享，拒绝统一使用推演原因标签。
 pub(crate) mod call_census;
+pub(crate) mod loop_observations;
 pub mod memory_stats;
 pub mod merge_diagnostics;
 pub(crate) mod merge_timing;

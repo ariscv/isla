@@ -328,6 +328,7 @@ mod finite_domain;
 pub(crate) use finite_domain::ArrivalFactSummary;
 pub(crate) use finite_domain::{FiniteDomain, OperandBounds, ScalarChoice, ScalarLayout};
 mod arm_error_replay;
+mod loop_observations;
 pub mod no_smt;
 mod query;
 pub(crate) use query::ArmErrorQueries;
