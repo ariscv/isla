@@ -4,10 +4,12 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from run_scenarios import (CheckError, DEFAULTS, ModeResult, config_text, read_scene,
-                           run_profile, semantic_difference, summarize_paths, verify_expected_outcomes)
+                           run_mode, run_profile, semantic_difference, summarize_paths, verify_expected_outcomes,
+                           verify_loop_observations)
 
 
 def memory_read(data, guard, address="#x10"):
@@ -106,17 +108,18 @@ class ProjectEvents(unittest.TestCase):
                 ]}, outcomes)
 
 
-class SceneConfiguration(unittest.TestCase):
-    def parse(self, header):
-        with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory) / "C15-reset.sail"
-            source.write_text("// --- TOML\n" + "".join(f"// {line}\n" for line in header.splitlines()) +
-                              "// ---\n", encoding="utf-8")
-            return read_scene(source)
+def parse_scene(header, name="C15-reset.sail"):
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / name
+        source.write_text("// --- TOML\n" + "".join(f"// {line}\n" for line in header.splitlines()) +
+                          "// ---\n", encoding="utf-8")
+        return read_scene(source)
 
+
+class SceneConfiguration(unittest.TestCase):
     def test_long_profile_and_per_option_override(self):
-        scene = self.parse('path_merge = { defer_exit_check = false, max_merge_depth = 2 }\n'
-                           'const_primops = { "external.name" = "undefined : %bool" }')
+        scene = parse_scene('path_merge = { defer_exit_check = false, max_merge_depth = 2 }\n'
+                            'const_primops = { "external.name" = "undefined : %bool" }')
         config = tomllib.loads(config_text(scene, "long", "flat"))
         self.assertEqual(Path(config["includes"][-1]).name, "long.toml")
         self.assertEqual(config["execution_limits"]["path_merge"], {
@@ -129,7 +132,27 @@ class SceneConfiguration(unittest.TestCase):
     def test_invalid_primitive_and_mode_override_are_rejected(self):
         for header in ('const_primops = { p = false }', 'path_merge = { strategy = "flat" }'):
             with self.subTest(header=header), self.assertRaises(CheckError):
-                self.parse(header)
+                parse_scene(header)
+
+    def test_loop_metadata_checks_exact_value_types(self):
+        self.assertEqual(parse_scene("symbolic_loop_decisions = 0", "L1-loop.sail")["symbolic_loop_decisions"], 0)
+        for header in ("symbolic_loop_decisions = true", "decided_read_ite_refs = -1",
+                       "max_round_guard_ratio = nan", "max_round_guard_ratio = 0.9",
+                       'loop_entries = [{ function = "step", arg = 0, values = [true] }]',
+                       'max_round_guard_ratio = 1.5\nround_guard = { function = "step", arg = 0, rounds = [1, 1] }',
+                       'symbolic_loop_report = { function = "spin", line = false, symbol = "repeat" }',
+                       'tail_function = "step"\ntail_function_calls = { off = 4, recursive = 2 }'):
+            with self.subTest(header=header), self.assertRaises(CheckError):
+                parse_scene(header, "L1-loop.sail")
+
+    def test_xfail_selectors_are_validated_per_check(self):
+        marker = ('[[capability_xfails]]\nmode = "recursive"\n'
+                  'checks = { symbolic_loop_decisions = "R3：仍用符号回边" }\n')
+        for header in (marker, "symbolic_loop_decisions = 0\n" + marker + marker,
+                       "symbolic_loop_decisions = 0\n" + marker.replace('"recursive"', '"off"'),
+                       "symbolic_loop_decisions = 0\n" + marker.replace('"R3：仍用符号回边"', '"缺口未知"')):
+            with self.subTest(header=header), self.assertRaises(CheckError):
+                parse_scene(header, "L1-loop.sail")
 
 
 class ExpectedShapeFailure(unittest.TestCase):
@@ -147,6 +170,161 @@ class ExpectedShapeFailure(unittest.TestCase):
         self.assertEqual([result.status for result in self.results().values()], ["PASS", "XFAIL", "XFAIL"])
         self.assertEqual(self.results(errors=["执行异常"])["recursive"].status, "FAIL")
         self.assertEqual(self.results(changed=True)["recursive"].status, "FAIL")
+
+
+class CapabilityFailure(unittest.TestCase):
+    def results(self, *, profile="default", bitvector="64", failures=None, errors=(), semantic=False,
+                split=False, expect_paths=False):
+        observed = ({(0,): "ok", (1,): "ok"}, [((0,), (1,))])
+        alternative = ({(0,): "bad", (1,): "ok"} if semantic else observed[0],
+                       [((0,),), ((1,),)] if split else observed[1])
+        header = ('symbolic_loop_decisions = 0\n[[capability_xfails]]\nmode = "recursive"\n'
+                  'profile = "default"\nbitvector = 64\n'
+                  'checks = { symbolic_loop_decisions = "R3：回边条件保持符号"'
+                  + (', expect_paths = "R5：出口尚未合并"' if expect_paths else '') + ' }')
+        scene = parse_scene(header, "L1-loop.sail")
+        if failures is None:
+            failures = {"symbolic_loop_decisions": "仍有符号回边"}
+        with tempfile.TemporaryDirectory() as directory, patch("run_scenarios.run_mode", side_effect=[
+            ModeResult(count=2, observations=observed),
+            ModeResult(count=2 if split else 1, observations=alternative, capability_failures=failures,
+                       errors=list(errors)),
+            ModeResult(count=1, observations=observed),
+        ]):
+            return run_profile(scene, None, profile, None, Path(directory), 30, bitvector=bitvector)
+
+    def test_only_the_declared_matrix_cell_is_expected(self):
+        self.assertEqual([r.status for r in self.results().values()], ["PASS", "XFAIL", "PASS"])
+        self.assertEqual(self.results(profile="long")["recursive"].status, "FAIL")
+        self.assertEqual(self.results(bitvector="129")["recursive"].status, "FAIL")
+
+    def test_unexpected_failure_overrides_xfail_and_partial_pass_is_xpass(self):
+        self.assertEqual(self.results(errors=["执行失败"])["recursive"].status, "FAIL")
+        self.assertEqual(self.results(semantic=True)["recursive"].status, "FAIL")
+        self.assertEqual(self.results(failures={"loop_entry_splits": "出错"})["recursive"].status, "FAIL")
+        self.assertEqual(self.results(expect_paths=True)["recursive"].status, "XPASS")
+
+    def test_only_declared_leaf_count_mismatch_allows_different_partition(self):
+        self.assertEqual([r.status for r in self.results(split=True).values()], ["PASS", "FAIL", "FAIL"])
+        failures = {"symbolic_loop_decisions": "仍符号", "expect_paths": "两条叶"}
+        results = self.results(split=True, expect_paths=True, failures=failures)
+        self.assertEqual([r.status for r in results.values()], ["PASS", "XFAIL", "PASS"])
+
+    def diagnostic(self, stderr, returncode=0):
+        scene = parse_scene('symbolic_loop_report = { function = "spin", line = 14, symbol = "keep_going" }',
+                            "L9-spin.sail")
+        with tempfile.TemporaryDirectory() as directory, patch("run_scenarios.run", return_value=SimpleNamespace(
+                returncode=returncode, stdout="", stderr=stderr)) as process:
+            result = run_mode(scene, None, "default", "off", Path("property"), Path(directory), 1)
+            args = process.call_args.args[0]
+            self.assertEqual(args[args.index("--merge-diagnostics") + 1], "loop-report")
+            self.assertEqual(args[args.index("-p") + 1], "spin")
+            self.assertNotIn("--expect-paths", args)
+            self.assertNotIn("--dump-paths", args)
+            return result
+
+    def test_symbolic_report_requires_matching_location_symbol_and_completion(self):
+        done = '{"kind":"loop_report_complete","function":"spin"}\n'
+        found = ('{"kind":"symbolic_loop_report","function":"spin","classification":"invariant_symbolic_guard",'
+                 '"source":"../L9-spin.sail:14","symbol":"keep_going"}\n')
+        result = self.diagnostic(found + done)
+        self.assertFalse(result.errors or result.capability_failures)
+        self.assertIsNone(result.count)
+        self.assertIn("symbolic_loop_report", self.diagnostic(done).capability_failures)
+        for output in (found, found.replace(":14", ":15") + done, found.replace("keep_going", "other") + done,
+                       done + found, found + found + done):
+            with self.subTest(output=output):
+                self.assertTrue(self.diagnostic(output).errors)
+        self.assertTrue(self.diagnostic(found + done, returncode=1).errors)
+
+
+class LoopObservations(unittest.TestCase):
+    def test_zero_symbolic_decisions_requires_verified_loop_site_visits(self):
+        scene = parse_scene("symbolic_loop_decisions = 0", "L1-loop.sail")
+        site = {"function": "prop", "pc": 2, "in_region": True, "visits": 4, "symbolic": 0}
+        observations = {"symbolic_loop_decisions": 0, "loop_decision_sites": [site]}
+        result = ModeResult(diagnostics={"loop_observations": observations})
+        verify_loop_observations(scene, result)
+        self.assertEqual(result.capability_failures, {})
+        for sites in ([], [{**site, "visits": 0}], [{**site, "symbolic": 1}]):
+            observations["loop_decision_sites"] = sites
+            with self.subTest(sites=sites), self.assertRaises(CheckError):
+                verify_loop_observations(scene, result)
+
+    def test_loop_entries_preserve_multiplicity_and_symbolic_data(self):
+        scene = parse_scene('loop_entries = [{ function = "step", arg = 0, values = [1, 1, "symbolic"] }]',
+                            "L1-loop.sail")
+        calls = [{"function": "step", "args": [arg]} for arg in (
+            {"kind": "integer", "value": "1"}, {"kind": "symbolic", "symbol": 7},
+            {"kind": "bits", "value": "0b01", "width": 2})]
+        observations = {"calls": calls, "calls_truncated": False}
+        result = ModeResult(diagnostics={"loop_observations": observations})
+        verify_loop_observations(scene, result)
+        self.assertEqual(result.capability_failures, {})
+        calls.pop()
+        verify_loop_observations(scene, result)
+        self.assertIn("loop_entries", result.capability_failures)
+        observations["calls_truncated"] = True
+        with self.assertRaisesRegex(CheckError, "完整"):
+            verify_loop_observations(scene, result)
+
+    def test_guarded_args_fail_concrete_control_check_and_satisfy_symbolic_data_check(self):
+        scene = parse_scene('loop_entries = [{ function = "control", arg = 0, values = [1, 2] }, '
+                            '{ function = "data", arg = 0, values = ["symbolic"] }]', "L2-loop.sail")
+        guarded = {"kind": "guarded", "selector": 7, "choices": 2}
+        calls = [{"function": name, "args": [guarded.copy()]} for name in ("control", "data")]
+        observations = {"calls": calls, "calls_truncated": False}
+        result = ModeResult(diagnostics={"loop_observations": observations})
+        verify_loop_observations(scene, result)
+        self.assertEqual(result.capability_failures, {
+            "loop_entries": "control 的参数 0 期望 [1, 2]，实际 ['guarded']",
+        })
+        for arg in ({"kind": "other"}, {"kind": "guarded", "choices": 2},
+                    {**guarded, "selector": 1 << 32}, {**guarded, "choices": 2.0}):
+            calls[0]["args"] = [arg]
+            with self.subTest(arg=arg), self.assertRaises(CheckError):
+                verify_loop_observations(scene, result)
+
+    def test_round_ratios_require_complete_groups_with_their_own_baseline(self):
+        scene = parse_scene('max_round_guard_ratio = 1.5\n'
+                            'round_guard = { function = "step", arg = 0, rounds = [0, 1, 2] }', "L7-loop.sail")
+        calls = [
+            {"function": "step", "args": [{"kind": "integer", "value": str(round_id)}],
+             "parent_instance": parent, "path_assertion_dag_nodes": count}
+            for parent, nodes in enumerate(((2, 3, 2), (6, 9, 6))) for round_id, count in enumerate(nodes)
+        ]
+        result = ModeResult(diagnostics={"loop_observations": {"calls": calls, "calls_truncated": False}})
+        verify_loop_observations(scene, result)
+        self.assertEqual(result.diagnostics["max_round_guard_ratio"], 1.5)
+        self.assertEqual(result.capability_failures, {})
+        calls.append({**calls[-1], "path_assertion_dag_nodes": 12})
+        verify_loop_observations(scene, result)
+        self.assertIn("max_round_guard_ratio", result.capability_failures)
+        self.assertEqual(result.diagnostics["round_guard_series"][1][2], {"max_nodes": 12, "calls": 2})
+        calls.pop()
+        calls.pop()
+        verify_loop_observations(scene, result)
+        self.assertEqual(result.diagnostics["incomplete_round_guard_series"], [1])
+        del calls[2]
+        with self.assertRaisesRegex(CheckError, "可比较"):
+            verify_loop_observations(scene, result)
+
+    def test_read_ref_zero_requires_complete_read_observations(self):
+        scene = parse_scene("decided_read_ite_refs = 0", "L6-loop.sail")
+        observations = {"decided_read_ite_refs": 0, "read_ite_samples": 2, "read_ite_symbolic_samples": 2,
+                        "read_ite_explicit_conditions": 1, "read_ite_observed": 0, "read_ite_incomplete_samples": 0}
+        result = ModeResult(diagnostics={"loop_observations": observations})
+        verify_loop_observations(scene, result)
+        self.assertEqual(result.capability_failures, {})
+        verify_loop_observations(scene, ModeResult(diagnostics={"loop_observations": {
+            **observations, "read_ite_symbolic_samples": 0, "read_ite_explicit_conditions": 0,
+        }}))
+        for changes in ({"read_ite_samples": 0}, {"read_ite_explicit_conditions": 3},
+                        {"read_ite_incomplete_samples": 1}, {"decided_read_ite_refs": None}):
+            with self.subTest(changes=changes), self.assertRaises(CheckError):
+                verify_loop_observations(scene, ModeResult(diagnostics={"loop_observations": {
+                    **observations, **changes,
+                }}))
 
 
 if __name__ == "__main__":

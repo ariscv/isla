@@ -4,11 +4,13 @@
 import argparse
 import itertools
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import tomllib
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -17,6 +19,11 @@ ROOT = HERE.parent.parent
 PROPERTY = HERE.parent / "property"
 MODES = ("off", "recursive", "flat")
 PROFILES = ("default", "long")
+BITVECTORS = ("64", "129")
+LOOP_COUNTERS = ("symbolic_loop_decisions", "decided_read_ite_refs")
+LOOP_CHECKS = (*LOOP_COUNTERS, "loop_entries", "max_round_guard_ratio")
+LOOP_METADATA = (*LOOP_CHECKS, "round_guard", "symbolic_loop_report", "tail_function_calls",
+                 "capability_xfails")
 NAME = re.compile(r"[A-Za-z_]\w*\Z", re.ASCII)
 SCALAR = r"(?:true|false|#[bx][0-9a-fA-F]+)"
 TERM = re.compile(rf"{SCALAR}|[A-Za-z_][\w!]*", re.ASCII)
@@ -50,6 +57,7 @@ DEFAULTS = {
     "expected_outcomes": [],
     "root_rejection": None,
     "tail_function": None,
+    **dict.fromkeys(LOOP_METADATA),
 }
 
 
@@ -74,6 +82,90 @@ def valid_hex(value):
     return isinstance(value, str) and re.fullmatch(r"0x[0-9a-fA-F]+", value)
 
 
+def is_count(value):
+    return type(value) is int and value >= 0
+
+
+def is_name(value):
+    return isinstance(value, str) and NAME.fullmatch(value) is not None
+
+
+def validate_loop_metadata(scene, path, metadata):
+    if scene["group"] != "L":
+        require(not metadata.keys() & set(LOOP_METADATA), "循环能力元数据只用于 L 组")
+        return
+    require(scene["status"] == "ready", "L 组须运行全部模式，使用 capability_xfails 登记逐格缺口")
+    for key in LOOP_COUNTERS:
+        require(scene[key] is None or is_count(scene[key]), f"{key} 须为非负整数")
+    ratio = scene["max_round_guard_ratio"]
+    require(ratio is None or (type(ratio) in (int, float) and ratio >= 1
+                              and (type(ratio) is int or math.isfinite(ratio))),
+            "max_round_guard_ratio 须为不小于 1 的有限数")
+    round_guard = scene["round_guard"]
+    require((ratio is None) == (round_guard is None), "round_guard 和 max_round_guard_ratio 须同时填写")
+    if round_guard is not None:
+        require(isinstance(round_guard, dict) and round_guard.keys() == {"function", "arg", "rounds"}
+                and is_name(round_guard["function"]) and is_count(round_guard["arg"])
+                and isinstance(round_guard["rounds"], list) and len(round_guard["rounds"]) >= 2
+                and all(type(round_id) is int for round_id in round_guard["rounds"])
+                and len(round_guard["rounds"]) == len(set(round_guard["rounds"])),
+                "round_guard 须指定函数名、参数下标和依次排列的互异轮次值")
+    entries = scene["loop_entries"]
+    if entries is not None:
+        require(isinstance(entries, list) and entries and all(
+            isinstance(entry, dict) and entry.keys() == {"function", "arg", "values"}
+            and is_name(entry["function"]) and is_count(entry["arg"])
+            and isinstance(entry["values"], list) and entry["values"]
+            and all(type(value) is int or value == "symbolic" for value in entry["values"])
+            for entry in entries), "loop_entries 须分别登记函数名、参数下标和整数或 symbolic 取值")
+        require(len({(entry["function"], entry["arg"]) for entry in entries}) == len(entries),
+                "loop_entries 不得重复登记同一函数的同一参数")
+    calls = scene["tail_function_calls"]
+    require(calls is None or (scene["tail_function"] and isinstance(calls, dict)
+                              and calls.keys() == {"off", "merged"} and all(map(is_count, calls.values()))),
+            "tail_function_calls 须配合 tail_function，登记 off 与 merged 的非负调用次数")
+    report = scene["symbolic_loop_report"]
+    if report is not None:
+        require(isinstance(report, dict) and report.keys() == {"function", "line", "symbol"}
+                and is_name(report["function"]) and is_name(report["symbol"])
+                and type(report["line"]) is int and report["line"] > 0,
+                "symbolic_loop_report 须登记函数名、正源码行号和依赖符号")
+        require(not any(scene[key] is not None for key in LOOP_CHECKS)
+                and not (scene["inputs"] or scene["expected_outcomes"] or scene["tail_function"]
+                         or path.with_suffix(".shape").is_file()),
+                "只诊断场景不能同时登记有限输入执行断言")
+
+    markers = scene["capability_xfails"]
+    require(markers is None or (isinstance(markers, list) and markers),
+            "capability_xfails 须为非空场景格列表")
+    by_cell = {}
+    available = {"symbolic_loop_report"} if report is not None else {
+        "expect_paths", *(key for key in LOOP_CHECKS if scene[key] is not None),
+        *(["shape"] if path.with_suffix(".shape").is_file() else []),
+        *(["tail_function"] if scene["tail_function"] else []),
+    }
+    for marker in markers or ():
+        require(isinstance(marker, dict) and {"mode", "checks"} <= marker.keys()
+                and marker.keys() <= {"mode", "checks", "profile", "bitvector"},
+                "capability_xfails 每项须登记 mode 和 checks，可指定 profile 与 bitvector")
+        mode, checks = marker["mode"], marker["checks"]
+        require(mode in (MODES if report is not None else MODES[1:]), "无效的 capability_xfails 模式")
+        require("profile" not in marker or marker["profile"] in PROFILES, "无效的 capability_xfails 配置")
+        width = marker.get("bitvector")
+        require(width is None or (type(width) is int and str(width) in BITVECTORS),
+                "capability_xfails 的 bitvector 须为 64 或 129")
+        require(isinstance(checks, dict) and checks and checks.keys() <= available
+                and all(isinstance(reason, str) and re.fullmatch(r"R[1-9]\d*[:：]\s*\S.*", reason)
+                        for reason in checks.values()),
+                "capability_xfails.checks 须选择实际执行的断言，并以 R 编号说明明确的能力缺口")
+        for bitvector, profile in itertools.product((str(width),) if width is not None else BITVECTORS,
+                                                     (marker["profile"],) if "profile" in marker else PROFILES):
+            cell = by_cell.setdefault((bitvector, profile, mode), {})
+            require(not cell.keys() & checks.keys(), "同一场景格的能力断言不得重复 xfail")
+            cell.update(checks)
+    scene["capability_xfails"] = by_cell
+
+
 def read_scene(path):
     source = path.read_text(encoding="utf-8")
     header = re.match(r"\A// --- TOML\n((?://[^\n]*\n)*)// ---\n", source)
@@ -81,7 +173,7 @@ def read_scene(path):
     metadata = tomllib.loads("\n".join(line[2:].removeprefix(" ") for line in header[1].splitlines()))
     require(not (metadata.keys() - DEFAULTS.keys() - {"id", "group"}), "存在未知元数据字段")
     scene = {**DEFAULTS, "id": path.stem, "group": path.stem[0], **metadata}
-    require(re.fullmatch(r"[A-I][1-9]\d*-[a-z0-9]+(?:-[a-z0-9]+)*", path.stem), "场景文件名无效")
+    require(re.fullmatch(r"[A-IL][1-9]\d*-[a-z0-9]+(?:-[a-z0-9]+)*", path.stem), "场景文件名无效")
     require(scene["id"] == path.stem and scene["group"] == path.stem[0], "id、group 须与文件名一致")
     for key in ("title", "intent", "reason", "must_merge", "must_not_merge"):
         require(isinstance(scene[key], str), f"{key} 须是字符串")
@@ -175,6 +267,7 @@ def read_scene(path):
                         and isinstance(exception["constructor"], str) and NAME.fullmatch(exception["constructor"])
                         and valid_scalar(exception["payload"]), f"规格输入 {key} 须登记异常构造子和标量载荷")
         require(seen == domain, f"逐输入规格未覆盖全域，缺少 {sorted(domain - seen)}")
+    validate_loop_metadata(scene, path, metadata)
     scene["source"] = source[header.end():]
     return scene
 
@@ -409,6 +502,8 @@ class ModeResult:
     assertions: list = field(default_factory=list)
     diagnostics: dict | None = None
     reverse_diagnostics: dict | None = None
+    capability_failures: dict = field(default_factory=dict)
+    expected_failures: dict = field(default_factory=dict)
 
 
 def rejects_as(row, reason):
@@ -457,13 +552,129 @@ def matches_root_rejection(row, expected):
             and failure["stage"] == expected["stage"] and rejects_as(failure, expected["reason"]))
 
 
+def call_arguments(observations, function, index):
+    calls = observations.get("calls")
+    require(observations.get("calls_truncated") is False and isinstance(calls, list),
+            "缺少完整的循环调用观测")
+    samples = []
+    for call in calls:
+        require(isinstance(call, dict) and isinstance(call.get("function"), str), "循环调用记录缺少函数名")
+        if call["function"] != function:
+            continue
+        args = call.get("args")
+        require(isinstance(args, list) and index < len(args) and isinstance(args[index], dict),
+                f"{function} 缺少第 {index} 个调用参数的观测")
+        arg = args[index]
+        kind, value = arg.get("kind"), arg.get("value")
+        if kind == "symbolic":
+            require(is_count(arg.get("symbol")), f"{function} 的符号参数缺少编号")
+            value = "symbolic"
+        elif kind == "guarded":
+            selector, choices = arg.get("selector"), arg.get("choices")
+            require(is_count(selector) and selector < 1 << 32 and is_count(choices) and choices == 2,
+                    f"{function} 的带守卫参数观测无效")
+            value = "guarded"
+        elif kind == "integer":
+            require(isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value), f"{function} 的整数参数观测无效")
+            value = int(value)
+        elif kind == "bits":
+            require(isinstance(value, str) and re.fullmatch(r"0b[01]+", value)
+                    and is_count(arg.get("width")) and arg["width"] == len(value) - 2,
+                    f"{function} 的位向量参数观测无效")
+            value = int(value, 2)
+        else:
+            raise CheckError(f"{function} 的第 {index} 个参数缺少可识别的整数、位向量或符号观测")
+        samples.append((call, value))
+    require(samples, f"没有观测到调用 {function}")
+    return samples
+
+
+def verify_loop_observations(scene, result):
+    observations = result.diagnostics.get("loop_observations")
+    require(isinstance(observations, dict), "缺少循环执行观测")
+    for key in LOOP_COUNTERS:
+        expected = scene[key]
+        if expected is None:
+            continue
+        actual = observations.get(key)
+        require(is_count(actual), f"{key} 观测须为非负整数")
+        if key == "symbolic_loop_decisions":
+            sites = observations.get("loop_decision_sites")
+            require(isinstance(sites, list) and sites and all(
+                isinstance(site, dict) and isinstance(site.get("function"), str) and is_count(site.get("pc"))
+                and type(site.get("in_region")) is bool and is_count(site.get("visits"))
+                and is_count(site.get("symbolic")) and site["visits"] > 0 and site["symbolic"] <= site["visits"]
+                for site in sites), "缺少实际访问的循环判定位置或次数")
+            require(actual == sum(site["symbolic"] for site in sites), "符号循环判定总数与逐位置记录不符")
+        elif key == "decided_read_ite_refs":
+            counts = ("read_ite_samples", "read_ite_symbolic_samples", "read_ite_observed",
+                      "read_ite_explicit_conditions", "read_ite_incomplete_samples")
+            require(all(is_count(observations.get(name)) for name in counts), "访问 ITE 观测计数缺失或无效")
+            require(observations["read_ite_samples"] > 0
+                    and observations["read_ite_symbolic_samples"] <= observations["read_ite_samples"]
+                    and observations["read_ite_explicit_conditions"] <= observations["read_ite_samples"]
+                    and observations["read_ite_incomplete_samples"] == 0 and actual <= observations["read_ite_observed"],
+                    "缺少完整的读及 ITE 遍历观测，或计数不一致")
+        if actual != expected:
+            result.capability_failures[key] = f"{key} 期望 {expected}，实际 {actual}"
+    entry_errors = []
+    for entry in scene["loop_entries"] or ():
+        values = [value for _, value in call_arguments(observations, entry["function"], entry["arg"])]
+        symbolic_values = ["symbolic" if value == "guarded" else value for value in values]
+        if Counter(symbolic_values) != Counter(entry["values"]):
+            entry_errors.append(f"{entry['function']} 的参数 {entry['arg']} 期望 {entry['values']}，实际 {values}")
+    if entry_errors:
+        result.capability_failures["loop_entries"] = "\n".join(entry_errors)
+    round_guard = scene["round_guard"]
+    if round_guard is not None:
+        series = {}
+        expected_rounds = round_guard["rounds"]
+        for call, round_id in call_arguments(observations, round_guard["function"], round_guard["arg"]):
+            parent, nodes = call.get("parent_instance"), call.get("path_assertion_dag_nodes")
+            require(type(round_id) is int and round_id in expected_rounds and is_count(parent)
+                    and is_count(nodes) and nodes > 0,
+                    f"{round_guard['function']} 的轮次、调用方或路径断言 DAG 规模无效")
+            sample = series.setdefault(parent, {}).setdefault(round_id, {"max_nodes": 0, "calls": 0})
+            sample["calls"] += 1
+            sample["max_nodes"] = max(sample["max_nodes"], nodes)
+        incomplete = sorted(parent for parent, rounds in series.items() if rounds.keys() != set(expected_rounds))
+        result.diagnostics["round_guard_series"] = series
+        result.diagnostics["incomplete_round_guard_series"] = incomplete
+        require(len(incomplete) < len(series),
+                f"{round_guard['function']} 缺少同一次调用下可比较的完整轮次数据 {series}")
+        first_round = expected_rounds[0]
+        ratio = max(max(sample["max_nodes"] for sample in rounds.values()) / rounds[first_round]["max_nodes"]
+                    for rounds in series.values() if first_round in rounds)
+        result.diagnostics["max_round_guard_ratio"] = ratio
+        if ratio > scene["max_round_guard_ratio"]:
+            result.capability_failures["max_round_guard_ratio"] = (
+                f"各轮路径断言 DAG 规模 {series}，最大比值 {ratio:.3g} 超过 {scene['max_round_guard_ratio']}")
+
+
+def verify_symbolic_loop_report(scene, result, stderr):
+    expected = scene["symbolic_loop_report"]
+    rows = [json.loads(line) for line in stderr.splitlines() if line.lstrip().startswith("{")]
+    complete = {"kind": "loop_report_complete", "function": expected["function"]}
+    require(rows and len(rows) <= 2 and rows[-1] == complete, "静态循环诊断缺少唯一的完成记录或报告重复")
+    result.diagnostics = {"symbolic_loop_reports": rows[:-1]}
+    if len(rows) == 1:
+        result.capability_failures["symbolic_loop_report"] = f"静态诊断完成，但未报告循环 {expected['function']}"
+        return
+    row = rows[0]
+    require(isinstance(row, dict) and row.keys() == {"kind", "function", "classification", "source", "symbol"}
+            and isinstance(row["source"], str), "静态循环报告字段不符")
+    source, colon, line = row["source"].rpartition(":")
+    require(row["kind"] == "symbolic_loop_report" and row["function"] == expected["function"]
+            and row["classification"] == "invariant_symbolic_guard" and row["symbol"] == expected["symbol"]
+            and colon and Path(source).name == f"{scene['id']}.sail" and line == str(expected["line"]),
+            f"静态循环报告的分类、函数、源码位置或依赖符号不符 {row}")
+
+
 def run_mode(scene, shape, profile, mode, binary, directory, seconds, *, reverse=False):
     result = ModeResult()
     output_name = f"{mode}-reverse" if reverse else mode
     target = directory / f"{output_name}.paths.json"
-    target.unlink(missing_ok=True)
     stats = directory / f"{output_name}.stats.json"
-    stats.unlink(missing_ok=True)
     config = directory / f"{mode}.toml"
     enabled = mode != "off"
     expected = scene["expect_paths_merged" if enabled else "expect_paths_unmerged"]
@@ -472,22 +683,35 @@ def run_mode(scene, shape, profile, mode, binary, directory, seconds, *, reverse
     prefix_rejection = scene["expect_prefix_rejection"] if enabled else None
     root_rejection = scene["root_rejection"] if enabled else None
     observes_exception = any("exception" in row for row in scene["expected_outcomes"])
-    config.write_text(config_text(scene, profile, mode), encoding="utf-8")
+    loop_observations = enabled and any(scene[key] is not None for key in LOOP_CHECKS)
+    log = directory / f"{output_name}.log"
     try:
-        command = [str(binary), "-A", str(directory.parent / "model.ir"), "-C", str(config), "-p", "prop", "-T", "2",
+        target.unlink(missing_ok=True)
+        stats.unlink(missing_ok=True)
+        config.write_text(config_text(scene, profile, mode), encoding="utf-8")
+        command = [str(binary), "-A", str(directory.parent / "model.ir"), "-C", str(config)]
+        if scene["symbolic_loop_report"] is not None:
+            command.extend(["-p", scene["symbolic_loop_report"]["function"], "--merge-diagnostics", "loop-report"])
+            process = run(command, seconds, cwd=directory)
+            log.write_text(process.stdout + process.stderr, encoding="utf-8")
+            require(process.returncode == 0, f"property 静态循环诊断执行失败（退出 {process.returncode}），见 {log}")
+            verify_symbolic_loop_report(scene, result, process.stderr)
+            return result
+        diagnostic_level = "detail" if local_rejection or prefix_rejection or root_rejection else (
+            "summary" if loop_observations else None)
+        command.extend(["-p", "prop", "-T", "2",
                    "--expect-paths", str(expected), "--dump-paths", str(target), "--scenario-observations",
                    "--scenario-stats", str(stats),
                    *(["--sequential-ram"] if scene["sequential_ram"] else []),
-                   *(["--merge-diagnostics", "detail"] if local_rejection or prefix_rejection or root_rejection else []),
+                   *(["--merge-diagnostics", diagnostic_level] if diagnostic_level else []),
                    *(["--observe-assertion-failures"] if scene["assertion_failures"] else []),
                    *(["--observe-uncaught-exceptions"] if observes_exception else []),
-                   *(["--reverse-region-ready"] if reverse else [])]
+                   *(["--reverse-region-ready"] if reverse else [])])
         if expected_failures is not None:
             assertions = directory / f"{output_name}.assertions.json"
             assertions.unlink(missing_ok=True)
             command.extend(["--dump-assertions", str(assertions)])
         process = run(command, seconds, cwd=directory, env={**os.environ, "ISLA_STATS": "1"})
-        log = directory / f"{output_name}.log"
         log.write_text(process.stdout + process.stderr, encoding="utf-8")
         if stats.is_file():
             result.diagnostics = json.loads(stats.read_text(encoding="utf-8"))
@@ -507,7 +731,11 @@ def run_mode(scene, shape, profile, mode, binary, directory, seconds, *, reverse
         known = {"assertion_failure", "uncaught_exception"} if observes_exception else {"assertion_failure"}
         require(all(path["terminal"] in known for path in failures), "未知场景错误终态")
         if result.count != expected:
-            result.assertions.append(f"期望 {expected} 条完成路径，实际 {result.count} 条")
+            difference = f"期望 {expected} 条完成路径，实际 {result.count} 条"
+            if enabled and scene["group"] == "L":
+                result.capability_failures["expect_paths"] = difference
+            else:
+                result.assertions.append(difference)
         require(process.returncode == (2 if result.count != expected else 0), "property 退出码与路径计数不符")
         result.observations = summarize_paths(paths, scene, seconds)
         verify_expected_outcomes(scene, result.observations[0])
@@ -521,7 +749,13 @@ def run_mode(scene, shape, profile, mode, binary, directory, seconds, *, reverse
             (directory / f"{output_name}.shape.log").write_text(checked.stdout + checked.stderr, encoding="utf-8")
             require(checked.returncode in (0, 2), f"形状检查器失败\n{checked.stdout}{checked.stderr}")
             if checked.returncode == 2:
-                result.assertions.append(checked.stderr.strip())
+                require(checked.stderr.startswith("形状不符"), f"形状检查器失败\n{checked.stdout}{checked.stderr}")
+                if scene["group"] == "L":
+                    result.capability_failures["shape"] = checked.stderr.strip()
+                else:
+                    result.assertions.append(checked.stderr.strip())
+        if loop_observations:
+            verify_loop_observations(scene, result)
         if local_rejection or prefix_rejection or root_rejection or scene["tail_function"]:
             diagnostic_rows = [json.loads(line) for line in process.stderr.splitlines() if line.startswith('{"')]
             if scene["tail_function"]:
@@ -530,9 +764,17 @@ def run_mode(scene, shape, profile, mode, binary, directory, seconds, *, reverse
                 result.diagnostics["tail_calls"] = sum(row.get("kind") == "call_census_enter"
                                                        and row.get("function") == scene["tail_function"]
                                                        for row in diagnostic_rows)
-                require(result.diagnostics["tail_calls"] == expected,
-                        f"尾段 {scene['tail_function']} 期望推演 {expected} 次，实际 "
-                        f"{result.diagnostics['tail_calls']} 次，见 {log}")
+                expected_calls = (scene["tail_function_calls"] or {}).get("merged" if enabled else "off", expected)
+                actual_calls = result.diagnostics["tail_calls"]
+                if scene["group"] == "L" and expected_calls:
+                    require(actual_calls > 0, f"没有观测到调用 {scene['tail_function']}，见 {log}")
+                if actual_calls != expected_calls:
+                    difference = (f"尾段 {scene['tail_function']} 期望推演 {expected_calls} 次，"
+                                  f"实际 {actual_calls} 次，见 {log}")
+                    if enabled and scene["group"] == "L":
+                        result.capability_failures["tail_function"] = difference
+                    else:
+                        raise CheckError(difference)
             if root_rejection and (scene["status"] != "xfail" or result.assertions):
                 matches = [row["failure"] for row in diagnostic_rows if matches_root_rejection(row, root_rejection)]
                 require(len(matches) == 1, f"期望恰好一次目标区域拒绝 {root_rejection}，见 {log}")
@@ -557,9 +799,16 @@ def run_mode(scene, shape, profile, mode, binary, directory, seconds, *, reverse
     return result
 
 
-def run_profile(scene, shape, profile, binary, directory, seconds):
+def run_profile(scene, shape, profile, binary, directory, seconds, *, bitvector="64"):
     directory.mkdir(parents=True, exist_ok=True)
     results = {mode: run_mode(scene, shape, profile, mode, binary, directory, seconds) for mode in MODES}
+    markers = scene["capability_xfails"] or {}
+    for mode, result in results.items():
+        result.expected_failures = markers.get((bitvector, profile, mode), {})
+    if scene["symbolic_loop_report"] is not None:
+        for result in results.values():
+            result.status = capability_status(result)
+        return results
     off, recursive, flat = (results[mode] for mode in MODES)
     if scene["reverse_region_ready"]:
         for mode in ("recursive", "flat"):
@@ -568,6 +817,7 @@ def run_profile(scene, shape, profile, binary, directory, seconds):
             forward.reverse_diagnostics = reverse.diagnostics
             forward.errors.extend(reverse.errors)
             forward.assertions.extend(reverse.assertions)
+            forward.capability_failures.update(reverse.capability_failures)
             if forward.observations != reverse.observations:
                 forward.errors.append("同一 IR 的正序和逆序观测或守卫分组不同")
     for merged in (recursive, flat):
@@ -578,18 +828,35 @@ def run_profile(scene, shape, profile, binary, directory, seconds):
         elif not merged.errors:
             merged.errors.append("无法与关闭合并的基线比较")
     if recursive.observations is not None and flat.observations is not None:
-        if recursive.observations != flat.observations:
+        expected_count_difference = (recursive.count != flat.count and any(
+            "expect_paths" in result.expected_failures and "expect_paths" in result.capability_failures
+            for result in (recursive, flat)))
+        different_values = recursive.observations[0] != flat.observations[0]
+        different_partition = recursive.observations[1] != flat.observations[1]
+        if different_values or (different_partition and not expected_count_difference):
             for merged in (recursive, flat):
                 merged.errors.append("平铺与递归的观测结果或守卫分组不一致")
 
     for mode, result in results.items():
         if result.errors:
             result.status = "FAIL"
+        elif scene.get("group") == "L":
+            result.status = capability_status(result)
         elif mode != "off" and scene["status"] == "xfail":
             result.status = "XFAIL" if result.assertions else "XPASS"
         else:
             result.status = "FAIL" if result.assertions else "PASS"
     return results
+
+
+def capability_status(result):
+    failures = result.capability_failures.keys()
+    expected = result.expected_failures.keys()
+    if result.errors or result.assertions or failures - expected:
+        return "FAIL"
+    if expected - failures:
+        return "XPASS"
+    return "XFAIL" if failures else "PASS"
 
 
 def run_scene(scene, source, binaries, plugin, directory, seconds):
@@ -610,7 +877,8 @@ def run_scene(scene, source, binaries, plugin, directory, seconds):
             if scene["status"] == "todo" or errors:
                 results = {mode: ModeResult(status=status, errors=errors.copy()) for mode in MODES}
             else:
-                results = run_profile(scene, shape, profile, binary, directory / f"B{width}-{profile}", seconds)
+                results = run_profile(scene, shape, profile, binary, directory / f"B{width}-{profile}", seconds,
+                                      bitvector=width)
             yield scene, f"B{width}", profile, results
 
 
@@ -633,9 +901,15 @@ def details(records):
             shown_todos.add(scene["id"])
             yield f"{scene['id']} / TODO\n{scene['reason']}"
         for mode, result in results.items():
-            if result.errors or result.assertions or result.status == "XPASS":
-                suffix = "\n请移除已通过的 xfail 标记" if result.status == "XPASS" else ""
-                messages = "\n".join([*result.errors, *result.assertions])
+            if result.errors or result.assertions or result.capability_failures or result.status == "XPASS":
+                checks = list(result.capability_failures.values())
+                for check, reason in sorted(result.expected_failures.items()):
+                    if check in result.capability_failures:
+                        checks.append(f"{check} 的预期缺口为 {reason}")
+                    elif not result.errors:
+                        checks.append(f"{check} 已通过，移除对应 xfail（{reason}）")
+                suffix = "\n请移除已通过的 xfail 标记" if result.status == "XPASS" and not checks else ""
+                messages = "\n".join([*result.errors, *result.assertions, *checks])
                 if scene["reason"] and result.status in ("FAIL", "XFAIL"):
                     messages += f"\n{scene['reason']}"
                 yield f"{scene['id']} / {width} / {profile} / {mode} / {result.status}\n{messages}{suffix}".rstrip()
@@ -645,10 +919,14 @@ def write_results(directory, records):
     rows = []
     for scene, width, profile, results in records:
         for mode, result in results.items():
-            rows.append({"scenario": scene["id"], "bitvector": width, "profile": profile, "mode": mode,
-                         "status": result.status, "paths": result.count, "diagnostics": result.diagnostics,
-                         "reverse_diagnostics": result.reverse_diagnostics,
-                         "errors": result.errors, "shape_differences": result.assertions})
+            row = {"scenario": scene["id"], "bitvector": width, "profile": profile, "mode": mode,
+                   "status": result.status, "paths": result.count, "diagnostics": result.diagnostics,
+                   "reverse_diagnostics": result.reverse_diagnostics,
+                   "errors": result.errors, "shape_differences": result.assertions}
+            if scene["group"] == "L":
+                row["capability_failures"] = result.capability_failures
+                row["expected_capability_failures"] = result.expected_failures
+            rows.append(row)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "results.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -659,7 +937,9 @@ def write_report(path, scenes, table, diagnostics):
         sections += ["", "## 运行说明", "", "```text", "\n\n".join(diagnostics), "```"]
     for scene, source in scenes:
         sections += ["", f"## {scene['id']} · {scene['title']}", "", scene["intent"]]
-        if scene["status"] != "todo":
+        if scene["symbolic_loop_report"] is not None:
+            sections += ["", "静态诊断规格为 " + json.dumps(scene["symbolic_loop_report"], ensure_ascii=False) + "。"]
+        elif scene["status"] != "todo":
             sections += ["", f"期望完成路径数为 off {scene['expect_paths_unmerged']}，"
                          f"recursive 和 flat 各 {scene['expect_paths_merged']}。"]
         for key, label in [("must_merge", "必须合并"), ("must_not_merge", "须保留独立路径"), ("reason", "原因")]:
@@ -681,7 +961,7 @@ def main():
     parser.add_argument("--scenarios-dir", type=Path, default=HERE / "scenarios")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "output/path-merge-scenarios")
     parser.add_argument("--markdown", type=Path, help="写出含 Sail 源码的 Markdown")
-    parser.add_argument("--bitvector", choices=("64", "129", "both"), default="64")
+    parser.add_argument("--bitvector", choices=(*BITVECTORS, "both"), default="64")
     parser.add_argument("--timeout", type=int, default=30, help="每条外部命令的墙钟外限，单位秒")
     args = parser.parse_args()
     try:
@@ -695,7 +975,7 @@ def main():
                 except (CheckError, ValueError, OSError) as error:
                     raise CheckError(f"{source.name} 的元数据无效\n{error}") from error
         require(scenes, "没有匹配的场景")
-        widths = ("64", "129") if args.bitvector == "both" else (args.bitvector,)
+        widths = BITVECTORS if args.bitvector == "both" else (args.bitvector,)
         binaries = {}
         for width in widths:
             binary = args.property_bin_dir.resolve() / ("isla-property" if width == "64" else "isla-property129")
