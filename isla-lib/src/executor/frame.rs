@@ -384,6 +384,13 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         assert!(self.region_arrivals.is_empty(), "远端到达帧不得携带内层片段");
         assert!(self.arm_error.is_none(), "远端到达帧不得携带错误叶");
         cost::make_mut(&mut self.local_state).remap_symbols(remap);
+        // 只读远端臂也可能因选边或再次汇合得到新的数组版本。
+        if let Some(version) = self.memory.ram_version() {
+            let imported = remap.get(version);
+            if imported != version {
+                self.memory_mut().set_ram_version(imported);
+            }
+        }
         if let Some(execution) = &mut self.region_execution {
             execution.remap_symbols(remap);
         }

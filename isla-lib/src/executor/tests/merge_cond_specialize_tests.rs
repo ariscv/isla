@@ -140,3 +140,16 @@ fn merge_cond_specialize_selects_ram_and_register_in_both_directions() {
 fn merge_cond_specialize_unrelated_branch_keeps_merged_values() {
     run_after_ram_and_register_join(false);
 }
+
+#[test]
+fn merge_cond_specialize_import_renames_the_live_ram_version() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::new(&ctx);
+    let mut frame = make_frame(vec![Instr::End]);
+    install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
+    let version = frame.memory().ram_version().unwrap();
+    let imported = Sym::from_u32(version.as_u32() + 1);
+    frame.remap_symbols(&crate::smt::SymRemap::from_pairs([(version, imported)]), 0);
+    assert_eq!(frame.memory().ram_version(), Some(imported));
+}
