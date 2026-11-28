@@ -17,6 +17,55 @@ fn values(solver: &Solver<'_, B64>, symbol: Sym, expected: &[u64]) {
 }
 
 #[test]
+fn finite_domain_bool_rejects_the_fourth_loop_reentry_through_ite() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let limit = solver.declare_bitvector(8, SourceLoc::unknown());
+    solver.assert(Exp::Or(
+        Box::new(equal(limit, 0)),
+        Box::new(Exp::Or(Box::new(equal(limit, 1)), Box::new(equal(limit, 3)))),
+    ));
+    let mut index = bits64(0, 8);
+    let mut finished = Exp::Bool(false);
+    for iteration in 1..=4 {
+        let last =
+            solver.define_const(Exp::Eq(Box::new(index.clone()), Box::new(Exp::Var(limit))), SourceLoc::unknown());
+        finished = Exp::Var(solver.define_const(
+            Exp::Ite(Box::new(Exp::Var(last)), Box::new(Exp::Bool(true)), Box::new(finished)),
+            SourceLoc::unknown(),
+        ));
+        let reenter = not(finished.clone());
+        assert_eq!(solver.finite_domain_bool(&reenter) == Some(false), iteration == 4, "第 {iteration} 次候选回边");
+        solver.assert(reenter);
+        let next = Exp::Bvadd(Box::new(index.clone()), Box::new(bits64(1, 8)));
+        index = Exp::Var(solver.define_bitvector(
+            Exp::Ite(Box::new(Exp::Var(last)), Box::new(index), Box::new(next)),
+            SourceLoc::unknown(),
+        ));
+    }
+}
+
+#[test]
+fn finite_domain_bool_does_not_assume_an_ite_arm_comparison() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let x = solver.declare_bitvector(8, SourceLoc::unknown());
+    let guard = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+    solver.assert(equal(x, 1));
+    // 真臂的比较恒假，假臂仍可成立。
+    let predicate = Exp::Ite(Box::new(Exp::Var(guard)), Box::new(equal(x, 2)), Box::new(Exp::Bool(true)));
+    assert_eq!(solver.finite_domain_bool(&predicate), None);
+    assert_eq!(solver.finite_domain_bool(&not(predicate.clone())), None);
+    assert_eq!(solver.finite_domain_bool(&Exp::Or(Box::new(predicate), Box::new(Exp::Var(guard)))), Some(true));
+}
+
+#[test]
 fn finite_domain_prefix_shares_fork_candidates_and_does_not_revisit_events() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());
