@@ -362,6 +362,19 @@ fn recursion<B: BV>(function: Name, shared: &SharedState<B>) -> Option<Recursive
         .0
 }
 
+fn concrete_recursive_control<B: BV>(value: &Val<B>, solver: &Solver<B>) -> bool {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Val::Bits(_) | Val::I64(_) | Val::I128(_) | Val::List(_) => (),
+            Val::Guarded(_, values) => pending.extend([&values.0, &values.1]),
+            Val::Symbolic(sym) if solver.has_concrete_value_arms(*sym) => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// 未能拆分的符号递归沿原分叉和查询推进。
 pub(super) fn recursive_queries<B: BV>(frame: &LocalFrame<B>, solver: &Solver<B>, shared: &SharedState<B>) -> bool {
     if !solver.region_queries_deferred() {
@@ -375,10 +388,10 @@ pub(super) fn recursive_queries<B: BV>(frame: &LocalFrame<B>, solver: &Solver<B>
     let Some(control) = recursion(function, shared) else { return true };
     let name = shared.functions[&function].0[control.parameter()].0;
     match (control, frame.vars().get(&name)) {
-        (
-            RecursiveControl::Decreasing(_),
-            Some(UVal::Init(Val::Bits(_) | Val::I64(_) | Val::I128(_) | Val::List(_))),
-        ) => !frame.backtrace.last().is_some_and(|(caller, _)| *caller == function),
+        (RecursiveControl::Decreasing(_), Some(UVal::Init(value))) => {
+            !frame.backtrace.last().is_some_and(|(caller, _)| *caller == function)
+                || !concrete_recursive_control(value, solver)
+        }
         (RecursiveControl::EnumDispatch(_), Some(UVal::Init(Val::Enum(value)))) => {
             // 枚举分派在当前调用链上尚未重访同一值时，展开次数至多是枚举成员数。
             // 重访或祖先为符号值时恢复查询，保留可能由外部状态控制的递归。
@@ -446,7 +459,10 @@ pub(in crate::executor) fn call<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         _ => None,
     };
     let (site, index, ty) = if let Some(index) = recursive {
-        if !matches!(args[index], Val::Symbolic(_) | Val::Guarded(..)) {
+        let value = &args[index];
+        if !matches!(value, Val::Symbolic(_) | Val::Guarded(..))
+            || (solver.region_queries_deferred() && concrete_recursive_control(value, solver))
+        {
             return Ok(None);
         }
         (None, index, params[index].1)

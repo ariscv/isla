@@ -521,3 +521,113 @@ fn concrete_recursion_skips_deferred_branch_feasibility() {
         },
     );
 }
+
+#[test]
+fn guarded_recursion_shares_table_reads() {
+    use smtlib::Exp::{Bool, Ite, Not, Var};
+
+    let options = RegionOptions { defer_exit_check: true, ..Default::default() };
+    run_in_partial_commit_process(concat!(module_path!(), "::guarded_recursion_shares_table_reads"), options, || {
+        crate::smt::enable_trace_event_guards();
+        let mut shared = empty_shared_state();
+        let [walk, level, address, read, count] =
+            ["zwalk", "zlevel", "zaddress", "zread", "zcount"].map(|name| shared.symtab.intern(name));
+        let branch = location(51);
+        let addr = |n| Exp::Bits(B64::new(n, 64));
+        let body = vec![
+            Instr::Decl(read, Ty::Bits(8), info()),
+            Instr::PrimopVariadic(
+                Loc::Id(read),
+                primop::variadic_primops()["platform_read_mem"],
+                vec![Exp::Unit, Exp::I128(64), Exp::Id(address), Exp::I128(1)],
+                info(),
+            ),
+            Instr::Jump(Exp::Call(Op::Gt, vec![Exp::Id(level), Exp::I64(0)]), 5, branch),
+            copy_return(Exp::Bool(true)),
+            Instr::Goto(6),
+            call(
+                walk,
+                vec![
+                    Exp::Call(Op::Sub, vec![Exp::Id(level), Exp::I64(1)]),
+                    Exp::Call(Op::Bvadd, vec![Exp::Id(address), addr(8)]),
+                ],
+            ),
+            Instr::End,
+        ];
+        shared.functions.insert(
+            walk,
+            (vec![(level, &Ty::I64), (address, &Ty::Bits(64))], &Ty::Bool, Box::leak(body.into_boxed_slice())),
+        );
+        let program = vec![
+            Instr::Jump(input(0), 3, info()),
+            copy_return(Exp::Bool(false)),
+            Instr::Goto(6),
+            Instr::Decl(count, Ty::I64, info()),
+            Instr::PrimopReset(
+                Loc::Id(count),
+                Arc::new(|_, _, solver| {
+                    // 先构造守卫整数的 SMT 表示，直接覆盖递归调用入口和基例。
+                    let value = |n| Box::new(crate::primop_util::smt_i64(n));
+                    let choose = |index, yes, no| Ite(Box::new(Var(Sym::from_u32(index))), yes, no);
+                    let levels = choose(1, value(2), Box::new(choose(2, value(3), value(4))));
+                    Ok(Val::Symbolic(solver.define_const(levels, info())))
+                }),
+                primop::Effect::Pure,
+                None,
+                info(),
+            ),
+            call(walk, vec![Exp::Id(count), addr(0x1000)]),
+            Instr::End,
+        ];
+        let mut memory = crate::memory::Memory::new();
+        memory.add_symbolic_region(0x1000..0x1028);
+        for strategy in strategies() {
+            let limits = strategy.limits().with_region_loop_analysis(true);
+            let (merged, observed) = crate::smt::test_queries::with_observed_branches(None, || {
+                paths_with_state(program.clone(), &shared, 3, limits, memory.clone(), |_| ())
+            });
+            let reads = merged.iter().flat_map(|path| &path.events).filter(|event| event.is_memory_read()).count();
+            assert_eq!(reads, 5, "{strategy:?}：整组每层只读一次");
+            assert!(!observed.queried.contains(&branch), "{strategy:?}: {:?}", observed.queried);
+            let context = Context::new(Config::new());
+            for mask in 0..8 {
+                let depth = if mask & 1 == 0 {
+                    0
+                } else if mask & 2 != 0 {
+                    3
+                } else if mask & 4 != 0 {
+                    4
+                } else {
+                    5
+                };
+                let expected: Vec<_> = (0..depth).map(|index| 0x1000 + 8 * index).collect();
+                let mut covered = false;
+                for path in &merged {
+                    let mut solver = Solver::from_checkpoint(&context, path.checkpoint.clone());
+                    for index in 0..3 {
+                        solver.assert_eq(Var(Sym::from_u32(index)), Bool(mask & (1 << index) != 0));
+                    }
+                    if solver.check_sat(info()).is_unsat().unwrap() {
+                        continue;
+                    }
+                    covered = true;
+                    let mut addresses = Vec::new();
+                    for (event, guard) in path.checkpoint.trace().as_ref().unwrap().events_with_guards_rev() {
+                        let Event::ReadMem { address, bytes, .. } = event else { continue };
+                        if let Some(guard) = guard {
+                            if solver.check_sat_with(guard, info()).is_unsat().unwrap() {
+                                continue;
+                            }
+                            assert!(solver.check_sat_with(&Not(Box::new(guard.clone())), info()).is_unsat().unwrap());
+                        }
+                        assert_eq!(*bytes, 1);
+                        addresses.push(address.as_bits().unwrap().lower_u64());
+                    }
+                    addresses.reverse();
+                    assert_eq!(addresses, expected, "{strategy:?}，输入 {mask:03b} 的读事件");
+                }
+                assert!(covered, "{strategy:?}，输入 {mask:03b} 必须可达");
+            }
+        }
+    });
+}
