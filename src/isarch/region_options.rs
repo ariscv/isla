@@ -1,192 +1,51 @@
 //! 区域合并候选及诊断的 CLI 配置。
-use isla_lib::config::ExecutionLimitsConfig;
-
-const BOOL_OPTIONS: &[(&str, &str, &str)] = &[
-    ("partial_commit_unknown_z3", "partial-commit-unknown-z3", "嵌套区域遇到 Z3 未判定时在外层保留两个片段；默认开启"),
-    ("partial_commit_z3_timeout", "partial-commit-z3-timeout", "嵌套区域遇到 Z3 超时时在外层保留两个片段；默认开启"),
-    (
-        "partial_commit_z3_resource_exhausted",
-        "partial-commit-z3-resource-exhausted",
-        "嵌套区域遇到 Z3 资源耗尽时在外层保留两个片段；默认开启",
-    ),
-    (
-        "partial_commit_finite_domain",
-        "partial-commit-finite-domain",
-        "嵌套区域遇到有限域推导不足时在外层保留两个片段；默认开启",
-    ),
-    (
-        "partial_commit_deferred_mode",
-        "partial-commit-deferred-mode",
-        "嵌套区域遇到延后模式限制时在外层保留两个片段；默认开启",
-    ),
-    ("partial_commit_retry_operand", "partial-commit-retry-operand", "操作数重试有互补守卫时在区域臂内分片，默认开启"),
-    ("partial_commit_prefix", "partial-commit-prefix", "在当前区域保留已经验证的执行前缀，默认开启"),
-    ("partial_commit_structure", "partial-commit-structure", "在区域结构屏障处保存前缀，默认开启"),
-    ("partial_commit_state_effect", "partial-commit-state-effect", "在状态效应执行前保存前缀，默认开启"),
-    ("partial_commit_control", "partial-commit-control", "在可恢复的控制指令前保存前缀，默认开启"),
-    ("symbolic_scalar_resolver", "symbolic-scalar-resolver", "使用随臂符号标量具体化，默认开启"),
-    ("incremental_choice_dag", "region-incremental-choice-dag", "在当前臂复用增量选择图，默认关闭"),
-    ("coi_query_slicing", "region-coi-query-slicing", "切片检查分支和出口可行性，默认关闭"),
-    ("finite_domain_enumeration", "finite-domain-enumeration", "先按可确认的有限域枚举具体值；默认开启"),
-    ("merge_poison_slots", "merge-poison-slots", "只消除已证明不可观察的局部未初始化槽位或载荷；默认开启"),
-    ("defer_ctor_checks", "region-defer-ctor-checks", "延后推演时，构造子解包标签转为出口待证义务；默认开启"),
-    ("defer_range_proofs", "region-defer-range-proofs", "延后推演时，范围证明转为出口待证义务；默认开启"),
-    ("prune_constant_branches", "prune-constant-branches", "分支入口识别布尔恒值；默认开启"),
-    ("arm_error_leaf", "arm-error-leaf", "保留带到达条件的臂内执行错误；默认关闭"),
-    ("merge_concrete_values", "merge-concrete-values", "延后拆分区域具体字符串和机器整数；默认开启"),
-    ("defer_call_effect_checks", "defer-call-effect-checks", "延后普通被调函数的传递状态效应检查；默认开启"),
-    ("defer_exit_check", "region-defer-exit-check", "延迟区域出口检查；默认关闭"),
-    ("lazy_z3_scope", "region-lazy-z3-scope", "延迟 Z3 条件作用域；默认关闭，仅在 defer 内生效，可能增加内存占用"),
-    ("witness_eval", "region-witness-eval", "完整前提见证求值；默认关闭"),
-    ("witness_shadow", "region-witness-shadow", "见证影子诊断；默认关闭"),
-    ("witness_local_shadow", "region-witness-local-shadow", "局部见证补全影子诊断；默认关闭"),
-    ("loop_fold_shapes", "region-loop-fold-shapes", "扩展循环逐轮折叠形状，默认开启"),
-    ("prefix_compact", "region-prefix-compact", "迭代边界前缀固化，默认开启"),
-    ("bool_proof_profile", "region-bool-proof-profile", "可选布尔证明资源统计；默认关闭"),
-    ("progress", "region-progress", "区域步数和查询进度诊断；默认关闭"),
-    ("native_snapshot", "region-native-snapshot", "原生查询快照；默认关闭"),
-    ("call_census", "call-census", "有界函数调用统计；默认关闭"),
-    ("probe_round_cost", "probe-round-cost", "逐轮成本分账；默认关闭"),
-    ("probe_query_timings", "probe-query-timings", "有界逐查询计时；默认关闭"),
-];
-
-const NO_SMT_OPTIONS: &[(&str, &str)] = &[
-    ("skip_branch_checks", "skip-branch-checks"),
-    ("skip_bool_proofs", "skip-bool-proofs"),
-    ("no_smt", "no-smt"),
-    ("no_smt_keep_bool_proofs", "no-smt-keep-bool-proofs"),
-];
+use isla_lib::config::path_merge::{PathMergeCli, PATH_MERGE_CLI};
+use isla_lib::config::{ExecutionLimitsConfig, RegionOptions};
 
 pub fn add_cli(opts: &mut getopts::Options) {
-    opts.optflagopt("", "bv-rewrite", "通用等价改写，缺省启用三条规则，false 关闭", "true|false|规则名列表");
-    opts.optflagopt("", "width-closed-continuation", "跨纯包装调用后恢复定长汇合；默认开启", "true|false");
-    for (_, flag) in NO_SMT_OPTIONS {
-        opts.optflagopt("", flag, "无 SMT 实验选项；裸 flag 等于 true，覆盖 TOML，默认 false", "true|false");
+    crate::opts::add_path_merge_flags(opts);
+    for option in PATH_MERGE_CLI {
+        if let PathMergeCli::Value { flag, help, hint, implicit_value, .. } = option {
+            if implicit_value.is_some() {
+                opts.optflagopt("", flag, help, hint);
+            } else {
+                opts.optopt("", flag, help, hint);
+            }
+        }
     }
-    for (_, flag, help) in BOOL_OPTIONS {
-        opts.optopt("", flag, help, "true|false");
-    }
-    opts.optopt("", "solver-on-unknown", "路径的 Z3 未判定、超时或资源耗尽的处置，缺省 panic", "panic|dead");
     opts.optopt("", "on-path-timeout", "逐路径 --timeout 到限的处置，缺省 panic", "panic|dead");
-    opts.optopt("", "region-max-merge-depth", "区域嵌套上限，默认不限；-1不限", "正整数|-1");
-    opts.optopt("", "region-bool-proof-rlimit", "可选布尔证明资源上限，0 不限；默认 0", "u32");
-    opts.optopt("", "query-dump-sites", "查询导出位置；逗号分隔，空串清空", "sites");
-    opts.optopt("", "same-context-sites", "同 Context 配对位置，最多两个；空串清空", "sites");
-    opts.optopt("", "query-dump-dir", "查询 SMT2 导出目录", "path");
-    opts.optopt("", "obligation-dump-dir", "断言义务诊断导出目录", "path");
 }
 
 pub fn apply_cli(matches: &getopts::Matches, limits: &mut ExecutionLimitsConfig) -> Result<(), String> {
     let mut updated = limits.clone();
-    if let Some(value) = matches.opt_str("solver-on-unknown") {
-        updated.solver.on_unknown = value.parse().map_err(|error| format!("--solver-on-unknown {error}"))?;
-    }
     if let Some(value) = matches.opt_str("on-path-timeout") {
         updated.on_path_timeout = value.parse().map_err(|error| format!("--on-path-timeout {error}"))?;
     }
-    if matches.opt_present("bv-rewrite") {
-        updated.solver.bv_rewrite =
-            isla_lib::smt::rewrite::BvRewrite::parse(&matches.opt_str("bv-rewrite").unwrap_or_else(|| "true".into()))?;
-    }
-    if matches.opt_present("width-closed-continuation") {
-        updated.path_merge.width_closed_continuation = matches
-            .opt_str("width-closed-continuation")
-            .map_or(Ok(true), |value| value.parse::<bool>())
-            .map_err(|_| "--width-closed-continuation 必须是 true 或 false".to_string())?;
-    }
-    for (field, flag, _) in BOOL_OPTIONS {
-        if let Some(value) = matches.opt_str(flag) {
-            let value: bool = value.parse().map_err(|_| format!("--{flag} 必须是 true 或 false"))?;
-            match *field {
-                "symbolic_scalar_resolver" => updated.path_merge.symbolic_scalar_resolver = value,
-                "incremental_choice_dag" => updated.path_merge.incremental_choice_dag = value,
-                "coi_query_slicing" => updated.path_merge.coi_query_slicing = value,
-                "merge_poison_slots" => updated.path_merge.merge_poison_slots = value,
-                "defer_ctor_checks" => updated.path_merge.defer_ctor_checks = value,
-                "defer_range_proofs" => updated.path_merge.defer_range_proofs = value,
-                "prune_constant_branches" => updated.path_merge.prune_constant_branches = value,
-                "arm_error_leaf" => updated.path_merge.arm_error_leaf = value,
-                "merge_concrete_values" => updated.path_merge.merge_concrete_values = value,
-                "defer_call_effect_checks" => updated.path_merge.defer_call_effect_checks = value,
-                "defer_exit_check" => updated.path_merge.defer_exit_check = value,
-                "partial_commit_unknown_z3" => updated.path_merge.partial_commit_unknown_z3 = value,
-                "partial_commit_z3_timeout" => updated.path_merge.partial_commit_z3_timeout = value,
-                "partial_commit_z3_resource_exhausted" => {
-                    updated.path_merge.partial_commit_z3_resource_exhausted = value
+    for option in PATH_MERGE_CLI {
+        match option {
+            PathMergeCli::Value { flag, implicit_value, apply, .. } => {
+                if matches.opt_present(flag) {
+                    let value = matches.opt_str(flag);
+                    apply(&mut updated, value.as_deref().or(*implicit_value).expect("CLI 已校验参数值"))?;
                 }
-                "partial_commit_finite_domain" => updated.path_merge.partial_commit_finite_domain = value,
-                "partial_commit_deferred_mode" => updated.path_merge.partial_commit_deferred_mode = value,
-                "partial_commit_retry_operand" => updated.path_merge.partial_commit_retry_operand = value,
-                "partial_commit_prefix" => updated.path_merge.partial_commit_prefix = value,
-                "partial_commit_structure" => updated.path_merge.partial_commit_structure = value,
-                "partial_commit_state_effect" => updated.path_merge.partial_commit_state_effect = value,
-                "partial_commit_control" => updated.path_merge.partial_commit_control = value,
-                "finite_domain_enumeration" => updated.path_merge.finite_domain_enumeration = value,
-                "lazy_z3_scope" => updated.path_merge.lazy_z3_scope = value,
-                "witness_eval" => updated.path_merge.witness_eval = value,
-                "witness_shadow" => updated.path_merge.diagnostics.witness_shadow = value,
-                "witness_local_shadow" => updated.path_merge.diagnostics.witness_local_shadow = value,
-                "loop_fold_shapes" => updated.path_merge.loop_fold_shapes = value,
-                "prefix_compact" => updated.path_merge.prefix_compact = value,
-                "bool_proof_profile" => updated.path_merge.diagnostics.bool_proof_profile = value,
-                "progress" => updated.path_merge.diagnostics.progress = value,
-                "native_snapshot" => updated.path_merge.diagnostics.native_snapshot = value,
-                "call_census" => updated.path_merge.diagnostics.call_census = value,
-                "probe_round_cost" => updated.path_merge.diagnostics.probe_round_cost = value,
-                "probe_query_timings" => updated.path_merge.diagnostics.probe_query_timings = value,
-                _ => unreachable!("区域 CLI 字段必须登记"),
+            }
+            PathMergeCli::Toggle { set, .. } => {
+                if let Some(enabled) = crate::opts::path_merge_cli(matches)? {
+                    set(&mut updated, enabled);
+                }
             }
         }
     }
-    if let Some(value) = matches.opt_str("region-max-merge-depth") {
-        updated.path_merge.max_merge_depth = Some(value.parse().map_err(|_| "--region-max-merge-depth 必须为整数")?);
+    if updated.enabled == Some(false) && updated.path_merge.step_budget.is_some() {
+        return Err("execution_limits.enabled=false 时不能指定 --region-step-budget".into());
     }
-    if let Some(value) = matches.opt_str("region-bool-proof-rlimit") {
-        updated.solver.bool_proof_rlimit =
-            value.parse().map_err(|_| "--region-bool-proof-rlimit 必须是非负32位整数")?;
-    }
-    for flag in ["query-dump-sites", "same-context-sites"] {
-        if let Some(value) = matches.opt_str(flag) {
-            let sites = if value.is_empty() { Vec::new() } else { value.split(',').map(str::to_owned).collect() };
-            match flag {
-                "query-dump-sites" => updated.path_merge.diagnostics.query_dump_sites = sites,
-                "same-context-sites" => updated.path_merge.diagnostics.same_context_sites = sites,
-                _ => unreachable!(),
-            }
-        }
-    }
-    for flag in ["query-dump-dir", "obligation-dump-dir"] {
-        if let Some(value) = matches.opt_str(flag) {
-            match flag {
-                "query-dump-dir" => updated.path_merge.diagnostics.query_dump_dir = Some(value.into()),
-                "obligation-dump-dir" => updated.path_merge.diagnostics.obligation_dump_dir = Some(value.into()),
-                _ => unreachable!(),
-            }
-        }
-    }
-    for (field, flag) in NO_SMT_OPTIONS {
-        if matches.opt_present(flag) {
-            let value = matches.opt_str(flag).unwrap_or_else(|| "true".into());
-            let value: bool = value.parse().map_err(|_| format!("--{flag} 必须是 true 或 false"))?;
-            match *field {
-                "skip_branch_checks" => updated.solver.skip_branch_checks = value,
-                "skip_bool_proofs" => updated.solver.skip_bool_proofs = value,
-                "no_smt" => updated.solver.no_smt = value,
-                "no_smt_keep_bool_proofs" => updated.solver.no_smt_keep_bool_proofs = value,
-                _ => unreachable!("无 SMT CLI 字段必须登记"),
-            }
-        }
-    }
-    isla_lib::config::RegionOptions::from_config(&updated).validate()?;
+    RegionOptions::from_config(&updated).validate()?;
     *limits = updated;
     Ok(())
 }
 
 /// 全局无 SMT 只允许导出未认证候选，禁止生成样例、认证或普通缓存读回。
-pub fn validate_no_smt_mode(
-    matches: &getopts::Matches,
-    options: &isla_lib::config::RegionOptions,
-) -> Result<(), String> {
+pub fn validate_no_smt_mode(matches: &getopts::Matches, options: &RegionOptions) -> Result<(), String> {
     if options.no_smt
         && (!matches.opt_present("path-cache-only")
             || !matches.opt_present("path-cache-write")
@@ -202,12 +61,100 @@ pub fn validate_no_smt_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use isla_lib::config::RegionOptions;
+    use isla_lib::config::MergeStrategy;
 
     fn cli(config: &mut ExecutionLimitsConfig, args: &[&str]) -> Result<(), String> {
         let mut opts = getopts::Options::new();
         add_cli(&mut opts);
         apply_cli(&opts.parse(args).map_err(|e| e.to_string())?, config)
+    }
+
+    #[test]
+    fn path_merge_cli_defaults_preserve_toml_and_override() {
+        let mut limits = ExecutionLimitsConfig::default();
+        cli(&mut limits, &[]).unwrap();
+        assert!(limits.path_merge.strategy.is_none() && limits.path_merge.ordered_events.is_none());
+        cli(&mut limits, &["--merge-strategy=flat", "--ordered-events=true"]).unwrap();
+        assert_eq!(limits.path_merge.strategy, Some(MergeStrategy::Flat));
+        assert_eq!(limits.path_merge.ordered_events, Some(true));
+        cli(&mut limits, &[]).unwrap();
+        assert_eq!(limits.path_merge.ordered_events, Some(true));
+        cli(&mut limits, &["--merge-strategy=recursive", "--ordered-events=false"]).unwrap();
+        assert_eq!(limits.path_merge.strategy, Some(MergeStrategy::Recursive));
+        assert_eq!(limits.path_merge.ordered_events, Some(false));
+        assert!(limits.path_merge.regions.is_none());
+        for args in [["--merge-strategy=bad"], ["--ordered-events=1"]] {
+            assert!(cli(&mut limits, &args).is_err());
+        }
+    }
+    #[test]
+    fn path_merge_toml_and_cli_produce_the_same_execution_options() {
+        let expected: ExecutionLimitsConfig = toml::from_str(
+            r#"
+[solver]
+on_unknown = "dead"
+no_smt = true
+no_smt_keep_bool_proofs = true
+bool_proof_rlimit = 11
+bv_rewrite = false
+
+[path_merge]
+strategy = "flat"
+ordered_events = true
+max_merge_depth = 7
+merge_concrete_values = false
+finite_domain_enumeration = false
+incremental_choice_dag = true
+coi_query_slicing = true
+
+[path_merge.diagnostics]
+query_dump_sites = ["f@1", "g@2"]
+query_dump_dir = "queries"
+"#,
+        )
+        .unwrap();
+        let mut actual = ExecutionLimitsConfig::default();
+        let args = [
+            "--solver-on-unknown=dead",
+            "--no-smt",
+            "--no-smt-keep-bool-proofs",
+            "--region-bool-proof-rlimit=11",
+            "--bv-rewrite=false",
+            "--merge-strategy=flat",
+            "--ordered-events=true",
+            "--region-max-merge-depth=7",
+            "--merge-concrete-values=false",
+            "--finite-domain-enumeration=false",
+            "--region-incremental-choice-dag=true",
+            "--region-coi-query-slicing=true",
+            "--query-dump-sites=f@1,g@2",
+            "--query-dump-dir=queries",
+        ];
+        cli(&mut actual, &args).unwrap();
+
+        assert_eq!(actual, expected);
+        assert_eq!(RegionOptions::from_config(&actual), RegionOptions::from_config(&expected));
+        let solver = isla_lib::smt::SolverOptions::from_config(&actual);
+        assert_eq!(solver, isla_lib::smt::SolverOptions::from_config(&expected));
+        assert_eq!(solver.on_unknown, isla_lib::config::PathFailureAction::Dead);
+        assert!(solver.no_smt && solver.keep_bool_proofs && solver.incremental_choice_dag && solver.coi_query_slicing);
+        assert!(!solver.bv_rewrite.enabled() && !solver.finite_domain_enumeration && solver.finite_domain_ground_eval);
+    }
+
+    #[test]
+    fn region_step_budget_cli_overrides_toml_and_respects_execution_limit_disable() {
+        let mut limits: ExecutionLimitsConfig = toml::from_str("[path_merge]\nstep_budget = 7").unwrap();
+        cli(&mut limits, &[]).unwrap();
+        assert_eq!(limits.path_merge.step_budget, Some(7));
+        cli(&mut limits, &["--region-step-budget=-1"]).unwrap();
+        assert_eq!(limits.path_merge.step_budget, Some(-1));
+        for value in ["0", "-2", "true"] {
+            assert!(cli(&mut limits, &[&format!("--region-step-budget={value}")]).is_err());
+            assert_eq!(limits.path_merge.step_budget, Some(-1));
+        }
+        let mut disabled = ExecutionLimitsConfig { enabled: Some(false), ..Default::default() };
+        assert!(cli(&mut disabled, &["--region-step-budget=-1"]).is_err());
+        assert!(disabled.path_merge.step_budget.is_none());
     }
 
     #[test]
@@ -282,46 +229,13 @@ mod tests {
         assert!(limits.path_merge.merge_concrete_values);
         assert!(limits.path_merge.defer_call_effect_checks);
         assert!(limits.path_merge.defer_range_proofs && limits.path_merge.defer_ctor_checks);
-        for (field, flag, _) in BOOL_OPTIONS {
-            let section = if [
-                "symbolic_scalar_resolver",
-                "incremental_choice_dag",
-                "coi_query_slicing",
-                "partial_commit_finite_domain",
-                "partial_commit_unknown_z3",
-                "partial_commit_z3_timeout",
-                "partial_commit_z3_resource_exhausted",
-                "partial_commit_deferred_mode",
-                "partial_commit_retry_operand",
-                "partial_commit_prefix",
-                "partial_commit_structure",
-                "partial_commit_state_effect",
-                "partial_commit_control",
-                "prune_constant_branches",
-                "arm_error_leaf",
-                "merge_concrete_values",
-                "merge_poison_slots",
-                "defer_ctor_checks",
-                "defer_range_proofs",
-                "defer_call_effect_checks",
-                "defer_exit_check",
-                "lazy_z3_scope",
-                "finite_domain_enumeration",
-                "witness_eval",
-                "prefix_compact",
-                "loop_fold_shapes",
-            ]
-            .contains(field)
-            {
-                "execution_limits.path_merge"
-            } else {
-                "execution_limits.path_merge.diagnostics"
+        for option in PATH_MERGE_CLI {
+            let PathMergeCli::Value { flag, hint: "true|false", implicit_value: None, toml_key, .. } = option else {
+                continue;
             };
-            let config = |value| -> ExecutionLimitsConfig {
-                let text = format!("[{section}]\n{field}={value}");
-                let table: toml::Value = text.parse().unwrap();
-                table["execution_limits"].clone().try_into().unwrap()
-            };
+            let (section, key) = toml_key.rsplit_once('.').unwrap();
+            let config =
+                |value| -> ExecutionLimitsConfig { toml::from_str(&format!("[{section}]\n{key}={value}")).unwrap() };
             let mut limits = config(false);
             cli(&mut limits, &[&format!("--{flag}=true")]).unwrap();
             assert_eq!(limits, config(true), "{flag}");
@@ -430,7 +344,6 @@ mod region_depth_tests {
 #[cfg(test)]
 mod no_smt_port_tests {
     use super::*;
-    use isla_lib::config::RegionOptions;
 
     fn parse(args: &[&str]) -> getopts::Matches {
         let mut opts = getopts::Options::new();
@@ -470,8 +383,13 @@ mod no_smt_port_tests {
 
     #[test]
     fn no_smt_cli_preserves_toml_and_supports_bare_and_false() {
-        for (field, flag) in NO_SMT_OPTIONS {
-            let text = if *field == "no_smt_keep_bool_proofs" {
+        for (field, flag) in [
+            ("skip_branch_checks", "skip-branch-checks"),
+            ("skip_bool_proofs", "skip-bool-proofs"),
+            ("no_smt", "no-smt"),
+            ("no_smt_keep_bool_proofs", "no-smt-keep-bool-proofs"),
+        ] {
+            let text = if field == "no_smt_keep_bool_proofs" {
                 format!("no_smt=true\n{field}=true")
             } else {
                 format!("{field}=true")
@@ -482,16 +400,16 @@ mod no_smt_port_tests {
             apply_cli(&parse(&[]), &mut limits).unwrap();
             assert_eq!(limits, toml);
             apply_cli(&parse(&[&format!("--{flag}=false")]), &mut limits).unwrap();
-            let expected = if *field == "no_smt_keep_bool_proofs" {
+            let expected = if field == "no_smt_keep_bool_proofs" {
                 RegionOptions { no_smt: true, ..Default::default() }
             } else {
                 RegionOptions::default()
             };
             assert_eq!(RegionOptions::from_config(&limits), expected);
-            let args = if *field == "no_smt_keep_bool_proofs" {
+            let args = if field == "no_smt_keep_bool_proofs" {
                 vec!["--no-smt", "--no-smt-keep-bool-proofs"]
             } else {
-                vec![*flag]
+                vec![flag]
             };
             let args: Vec<String> = args
                 .into_iter()

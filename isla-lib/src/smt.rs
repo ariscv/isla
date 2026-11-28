@@ -129,6 +129,11 @@ impl SymRemap {
         Self::from_pairs(pairs)
     }
 
+    /// 仅供同一路径的值替换使用，允许多个合并值选择同一个原值。
+    pub(crate) fn for_value_substitution(symbols: HashMap<Sym, Sym>) -> Self {
+        Self { symbols }
+    }
+
     pub fn get(&self, symbol: Sym) -> Sym {
         self.symbols.get(&symbol).copied().unwrap_or(symbol)
     }
@@ -551,9 +556,16 @@ impl WriteOpts {
     }
 }
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Default)]
 pub struct DefAttrs {
     attrs: u8,
+}
+
+impl fmt::Debug for DefAttrs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // DAG 导出沿用路径缓存可持久化的属性，不包括执行器内部的汇合来源。
+        f.debug_struct("DefAttrs").field("attrs", &(self.attrs & !8)).finish()
+    }
 }
 
 impl DefAttrs {
@@ -571,6 +583,10 @@ impl DefAttrs {
     /// 标记 Sail 位向量，区分同样编码为 BV128 的有符号整数。
     fn sail_bitvector(self) -> Self {
         DefAttrs { attrs: self.attrs | 2 }
+    }
+
+    fn join_choice(self) -> Self {
+        Self { attrs: self.attrs | 8 }
     }
 
     /// 只供延后义务认证使用的定义。
@@ -971,38 +987,7 @@ pub fn enable_trace_event_guards() {
     TRACE_EVENT_GUARDS.get_or_init(|| ());
 }
 
-/// 求解选项；有限域识别和枚举沿用路径合并配置的缺省值。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SolverOptions {
-    pub on_unknown: crate::config::PathFailureAction,
-    pub skip_branch_checks: bool,
-    pub skip_bool_proofs: bool,
-    pub no_smt: bool,
-    pub keep_bool_proofs: bool,
-    pub finite_domain_enumeration: bool,
-    pub incremental_choice_dag: bool,
-    pub coi_query_slicing: bool,
-    pub finite_domain_ground_eval: bool,
-    pub bv_rewrite: rewrite::BvRewrite,
-}
-
-impl Default for SolverOptions {
-    fn default() -> Self {
-        let defaults = crate::config::PathMergeConfig::default();
-        Self {
-            on_unknown: Default::default(),
-            skip_branch_checks: false,
-            skip_bool_proofs: false,
-            no_smt: false,
-            keep_bool_proofs: false,
-            finite_domain_enumeration: defaults.finite_domain_enumeration,
-            incremental_choice_dag: false,
-            coi_query_slicing: false,
-            finite_domain_ground_eval: defaults.finite_domain_ground_eval,
-            bv_rewrite: Default::default(),
-        }
-    }
-}
+pub use crate::config::path_merge::SolverOptions;
 
 static SOLVER_OPTIONS: OnceLock<SolverOptions> = OnceLock::new();
 
@@ -1087,6 +1072,7 @@ pub struct Context {
     rlimit: Option<u32>,
     native_timeout: Option<Duration>,
     enum_cache: RefCell<HashMap<EnumSortKey, Enum>>,
+    join_selectors: RefCell<HashMap<Z3_ast, usize>>,
     structural_bools: RefCell<no_smt::StructuralBoolCache>,
     small_simplifications: RefCell<rewrite::SmallSimplifications>,
 }
@@ -1126,6 +1112,7 @@ impl Context {
                 rlimit: cfg.rlimit,
                 native_timeout: cfg.native_timeout,
                 enum_cache: RefCell::new(HashMap::new()),
+                join_selectors: RefCell::default(),
                 structural_bools: RefCell::default(),
                 small_simplifications: RefCell::default(),
             }
@@ -1430,8 +1417,10 @@ mod arithmetic;
 mod arm_replay;
 mod coi;
 mod const_binding;
+mod join_selection;
 pub(crate) use arm_replay::ArmReplay;
 use const_binding::ConstBinding;
+pub(crate) use join_selection::BranchSelection;
 pub mod rewrite;
 #[cfg(test)]
 mod rewrite_tests;
@@ -3149,11 +3138,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub(crate) fn add_join_definition(&mut self, def: Def, bits: bool, info: SourceLoc) {
-        if bits {
-            self.with_def_attrs(self.def_attrs.sail_bitvector(), |solver| solver.add_with_location(def, info));
-        } else {
-            self.add_with_location(def, info);
-        }
+        let attrs = if bits { self.def_attrs.sail_bitvector() } else { self.def_attrs };
+        let attrs = if matches!(&def, Def::DefineConst(_, Exp::Ite(..))) { attrs.join_choice() } else { attrs };
+        self.with_def_attrs(attrs, |solver| solver.add_with_location(def, info));
     }
 
     /// 翻译两个位向量操作数，位宽不同则在交给 Z3 之前 panic，并报出算子名、
@@ -3560,7 +3547,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 // 翻译时冻结操作数的绑定，重放保留未折叠的原始表达式。
                 let ast = self.definition_ast(exp);
                 let keep_replay = self.replaying_arm_entry && self.replay_assertions.is_some();
-                let binding = ConstBinding::new(ast, true, keep_replay);
+                let choice = (self.def_attrs.attrs & 8 != 0).then(|| join_selection::JoinChoice::new(exp, &ast));
+                let mut binding = ConstBinding::new(ast, true, keep_replay);
+                binding.join_choice = choice;
                 self.bind_constant(*v, binding);
                 if self.def_attrs.attrs & 2 != 0 {
                     self.tag_bitvector(*v);
@@ -5948,9 +5937,8 @@ mod transaction_tests;
 // 私有属性只通过缓存镜像受控进出，不向调用方暴露核心字段。
 impl From<DefAttrs> for crate::executor::path_cache::event::DefAttrs {
     fn from(value: DefAttrs) -> Self {
-        #[cfg(test)]
-        let value = DefAttrs { attrs: value.attrs & !4 };
-        Self { bits: value.attrs }
+        // 汇合选择只随可执行检查点传递，路径缓存的事件格式维持原样。
+        Self { bits: value.attrs & 3 }
     }
 }
 impl From<crate::executor::path_cache::event::DefAttrs> for DefAttrs {

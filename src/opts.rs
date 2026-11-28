@@ -82,14 +82,31 @@ pub fn print_version() -> ! {
     exit(0)
 }
 
+fn path_merge_toggle() -> &'static isla_lib::config::path_merge::PathMergeCli {
+    use isla_lib::config::path_merge::{PathMergeCli, PATH_MERGE_CLI};
+    PATH_MERGE_CLI
+        .iter()
+        .find(|option| matches!(option, PathMergeCli::Toggle { .. }))
+        .expect("路径合并启用参数必须已定义")
+}
+
 pub fn add_path_merge_flags(opts: &mut Options) {
-    opts.optflag("", "path-merging", "启用自适应区域路径合并");
-    opts.optflag("", "no-path-merging", "关闭区域路径合并");
+    let isla_lib::config::path_merge::PathMergeCli::Toggle { enable, disable, help, disable_help, .. } =
+        path_merge_toggle()
+    else {
+        unreachable!("路径合并启用参数必须是一对开关")
+    };
+    opts.optflag("", enable, help);
+    opts.optflag("", disable, disable_help);
 }
 
 pub fn path_merge_cli(matches: &getopts::Matches) -> Result<Option<bool>, &'static str> {
-    match (matches.opt_present("path-merging"), matches.opt_present("no-path-merging")) {
-        (true, true) => Err("--path-merging 与 --no-path-merging 不能同时使用"),
+    let isla_lib::config::path_merge::PathMergeCli::Toggle { enable, disable, conflict, .. } = path_merge_toggle()
+    else {
+        unreachable!("路径合并启用参数必须是一对开关")
+    };
+    match (matches.opt_present(enable), matches.opt_present(disable)) {
+        (true, true) => Err(conflict),
         (true, false) => Ok(Some(true)),
         (false, true) => Ok(Some(false)),
         (false, false) => Ok(None),

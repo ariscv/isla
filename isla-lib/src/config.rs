@@ -2527,6 +2527,52 @@ r0 = "0x0000000000000000"
     }
 
     #[test]
+    fn path_merge_keeps_defaults_for_execution_and_solver_options() {
+        let limits = merge_config("[execution_limits.path_merge]").unwrap();
+        let path_merge = &limits.path_merge;
+        let region = RegionOptions::from_config(&limits);
+        assert_eq!(region, RegionOptions::default());
+        assert!(region.symbolic_scalar_resolver && region.defer_range_proofs && region.defer_ctor_checks);
+        assert!(region.prune_constant_branches && region.prefix_compact && region.loop_fold_shapes);
+        assert!(region.width_closed_continuation);
+        assert!(region.partial_commit_prefix && region.partial_commit_retry_operand && region.partial_commit_control);
+        assert!(region.partial_commit_structure && region.partial_commit_state_effect);
+        assert!(region.partial_commit_finite_domain && region.partial_commit_deferred_mode);
+        assert!(region.partial_commit_unknown_z3 && region.partial_commit_z3_timeout);
+        assert!(region.partial_commit_z3_resource_exhausted);
+        assert!(
+            path_merge.merge_poison_slots && path_merge.merge_concrete_values && path_merge.defer_call_effect_checks
+        );
+        assert!(!region.arm_error_leaf && !region.defer_exit_check && !region.lazy_z3_scope && !region.witness_eval);
+        assert!(!path_merge.arms_as_tasks);
+        assert_eq!(region.arm_error_batch_size.get(), 64);
+        assert!(
+            region.max_merge_depth.is_none() && path_merge.max_fragments.is_none() && path_merge.step_budget.is_none()
+        );
+        let solver = crate::smt::SolverOptions::default();
+        assert!(!solver.incremental_choice_dag && !solver.coi_query_slicing);
+        assert!(solver.finite_domain_enumeration && solver.finite_domain_ground_eval);
+    }
+
+    #[test]
+    fn path_merge_legacy_options_are_rejected_without_reading_their_values() {
+        for (section, key, diagnostic) in [
+            ("execution_limits", "region_options", "execution_limits.region_options 已删除"),
+            ("execution_limits.path_merge", "scalar_domain_persist", "unknown field `scalar_domain_persist`"),
+            (
+                "execution_limits.path_merge",
+                "partial_commit_solver_unknown",
+                "unknown field `partial_commit_solver_unknown`",
+            ),
+        ] {
+            for value in ["true", "false"] {
+                let error = merge_config(&format!("[{section}]\n{key} = {value}")).unwrap_err();
+                assert!(error.contains(diagnostic), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn path_merge_rejects_removed_sym_bits_option() {
         for value in ["true", "false"] {
             let error = merge_config(&format!("[execution_limits.path_merge]\nsym_bits = {value}")).unwrap_err();

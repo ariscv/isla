@@ -2286,6 +2286,9 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     if let Some(error) = frame.arm_error() {
         return Err(error.clone());
     }
+    if let Some(guard) = frame.pending_join_branch.take() {
+        region_merge::specialize::branch(frame, solver, &guard, true);
+    }
     if frame.local_state.concrete_choices.is_none()
         && task_state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values)
     {
@@ -2637,6 +2640,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         eval_exp(exp, cost::make_mut(&mut frame.local_state), shared_state, solver, *info)?.into_owned()
                     }
                 };
+                let symbolic_condition = if let Val::Symbolic(symbol) = &value { Some(*symbol) } else { None };
                 // 只对本次条件做结构判定，可读取有限域前缀。不查询 SMT，也不重复求值 IR。
                 let value = if crate::config::RegionOptions::current().prune_constant_branches {
                     match value {
@@ -2708,6 +2712,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                 concretize_branch_with_sampling(v, solver, *info, &sample)?
                             };
 
+                            region_merge::specialize::branch(frame, solver, &Var(v), concrete_bool);
                             if concrete_bool {
                                 btrace_push_branch_condition!(frame, Var(v));
                                 frame.pc = *target;
@@ -2719,6 +2724,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                             continue 'main_loop;
                         }
                         Val::Bool(jump) => {
+                            if let Some(symbol) = symbolic_condition {
+                                region_merge::specialize::branch(frame, solver, &smtlib::Exp::Var(symbol), jump);
+                            }
                             if loop_limit_target(reason).is_some() && jump {
                                 branch_decision(frame, task_state, SpeculativeRejectReason::LimitTruncation)?;
                                 record_execution_limit(frame, reason, "truncate_concrete_backjump");
@@ -2864,6 +2872,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                     handler.commit_sample(cost::make_mut(&mut frame.execution_limit_state), &sample);
                                     record_execution_limit(frame, reason, "sample_branch_condition");
                                     let concrete_bool = concretize_branch_with_sampling(v, solver, *info, &sample)?;
+                                    region_merge::specialize::branch(frame, solver, &test_true, concrete_bool);
                                     if concrete_bool {
                                         btrace_push_branch_condition!(frame, test_true);
                                         frame.pc = *target;
@@ -2907,6 +2916,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                     &frame.instrs[jump_pc],
                                 );
                             }
+                            frozen.pending_join_branch = Some(Arc::new(test_false.clone()));
                             // 父子路径的采样签名从这次 fork 起分叉，受限分支的具体化抽样
                             // 才会在不同路径上抽到不同方向。
                             cost::make_mut(&mut frozen.execution_limit_state).advance_path_signature(false);
@@ -2926,15 +2936,18 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                             // can turn a set of traces into a tree later
                             solver.add_event(Event::Fork(fork_id, v, 0, *info));
                             solver.add(Assert(test_true.clone()));
+                            region_merge::specialize::branch(frame, solver, &test_true, true);
                             btrace_push_branch_condition!(frame, test_true);
                             frame.pc = *target;
                             btrace_record_jump!(frame, jump_pc, true, shared_state);
                         } else if can_be_true {
-                            solver.add(Assert(test_true));
+                            solver.add(Assert(test_true.clone()));
+                            region_merge::specialize::branch(frame, solver, &test_true, true);
                             frame.pc = *target;
                             btrace_record_jump!(frame, jump_pc, true, shared_state);
                         } else if can_be_false {
                             solver.add(Assert(test_false));
+                            region_merge::specialize::branch(frame, solver, &test_true, false);
                             frame.pc += 1;
                             btrace_record_jump!(frame, jump_pc, false, shared_state);
                         } else {
@@ -2942,6 +2955,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         }
                     }
                     Val::Bool(jump) => {
+                        if let Some(symbol) = symbolic_condition {
+                            region_merge::specialize::branch(frame, solver, &smtlib::Exp::Var(symbol), jump);
+                        }
                         if jump {
                             frame.pc = *target;
                         } else {
@@ -17902,8 +17918,8 @@ fn zmemreadfork(zu) {
 
     #[test]
     fn diamond_unsupported_stats_preserve_call_and_instruction_locations() {
-        // 迁移：纯调用允许；副作用调用的静态拒绝仍须报告真实指令位置。
-        region_merge_tests::check_region_effect_rejection_and_negative_cache();
+        // 纯调用允许；直接副作用的拒绝须报告实际执行到的指令位置。
+        region_merge_tests::check_direct_memory_effect_rejection();
     }
 
     #[test]
@@ -17916,7 +17932,7 @@ fn zmemreadfork(zu) {
     fn diamond_simulation_rejects_memory_and_assertion_primops_before_execution() {
         // 迁移：内存继续预拒绝；assume/乐观断言按条件提交。
         // 具体悲观断言与嵌套符号悲观断言的成功域见 region_merge_f2_* 对照测试。
-        region_merge_tests::check_region_effect_rejection_and_negative_cache();
+        region_merge_tests::check_direct_memory_effect_rejection();
         region_merge_tests::region_merge_dead_arm_and_guarded_assume();
     }
 

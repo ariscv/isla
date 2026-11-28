@@ -215,7 +215,7 @@ fn zreset_caller(zu) {
     );
     let frame = make_frame(vec![Instr::End]);
     let summaries = region_summary::function_effect_summaries(&shared, true);
-    let error = summaries[&function].rejection.clone().unwrap().error(&frame);
+    let error = summaries[&function].rejection.clone().unwrap().error(&frame, RejectionStage::StaticAdmission);
     let record = assert_rejection_origin(&error, &shared, "static_reset", "reset_caller", 0, "static_admission");
     assert_eq!(record["primitive"], "test_config_primop");
 }
@@ -394,7 +394,7 @@ fn diagnostics_state_effect_rejections_name_the_instruction() {
     ] {
         let rejection = region_summary::instruction_effect(function, pc, &instruction, &shared, &HashMap::new(), false)
             .expect("直接效应必须在区域准入时拒绝")
-            .error(&base);
+            .error(&base, RejectionStage::StaticAdmission);
         let record =
             assert_rejection_origin(&rejection, &shared, subreason, "state_effect_fixture", pc, "static_admission");
         assert_eq!(record["primitive"].as_str(), primitive);
@@ -966,6 +966,75 @@ fn explicit_off_splits_without_attempting_to_merge_the_child() {
         assert_eq!(rejected["top"][0]["function"], "admission_explicit_off");
         assert_eq!(rejected["top"][0]["reason"], serde_json::json!(SpeculativeRejectReason::PolicyOff));
     });
+}
+
+#[test]
+fn direct_reset_preflight_rechecks_shared_branch_on_each_path() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let mut shared = empty_shared_state();
+    shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
+    let function = shared.symtab.intern("zdirect_reset_preflight");
+    let enabled = test_name(2300);
+    let program = vec![
+        Instr::Jump(input(0), 3, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(7),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::Jump(Exp::Id(enabled), 6, info()),
+        Instr::Goto(7),
+        Instr::PrimopReset(
+            Loc::Id(RETURN),
+            Arc::new(|_, _, _| panic!("不可回滚的原语在推演中不得执行")),
+            primop::Effect::WritesState,
+            None,
+            info(),
+        ),
+        Instr::End,
+    ];
+    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let queue = Worker::new_lifo();
+    let sink = SingleForkSink { queue: &queue };
+    // 同一缓存键按两种顺序访问，覆盖死臂通过和活臂拒绝之间的相互影响。
+    for reachable in [true, false, true, false] {
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let condition = solver.declare_const(smtlib::Ty::Bool, info());
+        let mut frame = make_frame(program.clone());
+        frame.function_name = function;
+        frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
+        frame.vars_mut().insert(enabled, UVal::Init(Val::Bool(reachable)));
+        let result = region_merge::try_region(
+            condition,
+            3,
+            0,
+            TaskId::fresh(),
+            &mut Fraction::one(),
+            PathTimeout::unlimited(),
+            None,
+            &sink,
+            &mut frame,
+            &state,
+            &shared,
+            &mut solver,
+            info(),
+        )
+        .unwrap();
+        if reachable {
+            assert!(matches!(result, region_merge::RegionResult::Rejected));
+            assert_eq!(frame.pc, 0);
+        } else {
+            assert!(matches!(result, region_merge::RegionResult::Merged));
+            assert_eq!(frame.pc, 7);
+            assert_eq!(frame.region_merge_records().len(), 1);
+        }
+    }
+    assert!(state.region_negative_cache.lock().unwrap().is_empty(), "动态拒绝不能进入静态负缓存");
+    assert!(queue.is_empty());
+    let rejected = shared.execution_stats.arm_unsupported_json(&shared.symtab);
+    assert_eq!(rejected["total"], 2);
+    assert_eq!(rejected["top"][0]["rejected_function"], "direct_reset_preflight");
+    assert_eq!(rejected["top"][0]["target_pc"], 6);
+    assert_eq!(rejected["top"][0]["reason"], serde_json::json!(SpeculativeRejectReason::StateEffect));
 }
 
 #[test]
