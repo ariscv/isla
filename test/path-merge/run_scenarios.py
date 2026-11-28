@@ -91,8 +91,14 @@ def read_scene(path):
     require(scene["status"] == "ready" or scene["reason"].strip(), "xfail 和 todo 须说明 reason")
     require(isinstance(scene["modes"], list) and len(scene["modes"]) == len(MODES)
             and all(mode in scene["modes"] for mode in MODES), "modes 必须包含 off、recursive、flat 各一次")
+    expected = scene["expected_outcomes"]
+    require(isinstance(expected, list), "expected_outcomes 须逐项列出输入、值和事件")
+    access_spec = any(isinstance(row, dict) and "accesses" in row for row in expected)
     for key in ("expect_paths_unmerged", "expect_paths_merged"):
-        require(type(scene[key]) is int and scene[key] >= 0, f"{key} 须是非负整数")
+        if access_spec and key not in metadata:
+            scene[key] = None
+        else:
+            require(type(scene[key]) is int and scene[key] >= 0, f"{key} 须是非负整数")
     for key in ("ordered_events", "ordered_memory_events", "sequential_ram", "reverse_region_ready", "require_coi_slice"):
         require(type(scene[key]) is bool, f"{key} 须是布尔值")
     reads = scene["register_reads"]
@@ -146,15 +152,15 @@ def read_scene(path):
             "root_rejection 须登记根入口、拒绝指令、阶段和原因")
     tail = scene["tail_function"]
     require(tail is None or (isinstance(tail, str) and NAME.fullmatch(tail)), "tail_function 须为函数名")
-    expected = scene["expected_outcomes"]
-    require(isinstance(expected, list), "expected_outcomes 须逐项列出输入、值和写入序列")
     if expected:
         domain = set(input_domain(scene))
         seen = set()
         for row in expected:
-            require(isinstance(row, dict) and row.keys() - {"input", "values", "writes", "exception"} == set()
-                    and {"input", "values", "writes"} <= row.keys(), "逐输入规格须包含 input、values 和 writes")
-            values, writes = row["values"], row["writes"]
+            event_key = "accesses" if access_spec else "writes"
+            keys = {"input", "values", event_key}
+            require(isinstance(row, dict) and keys <= row.keys() <= keys | {"exception"},
+                    f"逐输入规格须包含 input、values 和 {event_key}")
+            values, events = row["values"], row[event_key]
             require(isinstance(row["input"], list) and all(type(value) is int for value in row["input"]),
                     "规格输入须为整数列表")
             key = tuple(row["input"])
@@ -163,12 +169,22 @@ def read_scene(path):
             require(isinstance(values, dict) and values.keys() == {observe, *registers}
                     and all(valid_scalar(value) for value in values.values()),
                     f"规格输入 {key} 须列出全部观测寄存器的布尔值或位向量")
-            require(isinstance(writes, list) and all(isinstance(write, dict)
-                    and write.keys() == {"address", "bytes", "data"}
-                    and valid_hex(write["address"]) and valid_hex(write["data"])
-                    and type(write["bytes"]) is int and write["bytes"] > 0
-                    and int(write["data"], 16) < 1 << (8 * write["bytes"]) for write in writes),
-                    f"规格输入 {key} 须按顺序列出各笔写入的地址、字节数和数据")
+            require(isinstance(events, list), f"规格输入 {key} 的 {event_key} 须为列表")
+            for event in events:
+                require(isinstance(event, dict), f"规格输入 {key} 的事件须为表")
+                if access_spec and "register" in event:
+                    require(event.keys() == {"register", "data"} and isinstance(event["register"], str)
+                            and event["register"] in reads and valid_scalar(event["data"]),
+                            f"规格输入 {key} 须列出已登记的寄存器读取及数据")
+                    continue
+                fields = {"address", "bytes", "data"}
+                if access_spec:
+                    fields.add("operation")
+                require(event.keys() == fields and (not access_spec or event["operation"] in ("read", "write"))
+                        and valid_hex(event["address"]) and valid_hex(event["data"])
+                        and type(event["bytes"]) is int and event["bytes"] > 0
+                        and int(event["data"], 16) < 1 << (8 * event["bytes"]),
+                        f"规格输入 {key} 须列出访存的地址、字节数和数据")
             if "exception" in row:
                 exception = row["exception"]
                 require(isinstance(exception, dict) and exception.keys() == {"constructor", "payload"}
@@ -248,6 +264,7 @@ def path_outcomes(path, scene, domain, seconds):
     reachable = [(values, cond) for values, cond, reply in zip(domain, conditions, replies) if reply == "sat"]
     require(reachable, "导出的可满足路径在观测输入域中没有对应取值")
 
+    access_spec = any("accesses" in row for row in scene.get("expected_outcomes", ()))
     memory = path["memory_events"]
     reads = [event for event in path["register_reads"] if event["register"] in scene["register_reads"]]
     events = memory + reads
@@ -268,11 +285,13 @@ def path_outcomes(path, scene, domain, seconds):
     requests = []
     for (_, cond), evaluated in zip(reachable, enabled):
         require(set(evaluated) <= {"true", "false"}, "事件条件须为布尔值")
-        active_memory, active_reads = [], []
+        active_memory, active_reads, active_accesses = [], [], []
         terms = state_terms.copy()
         for index, (event, active) in enumerate(zip(events, evaluated)):
             if active == "true":
-                fields = {key: value for key, value in event.items() if key != "guard_smtlib"}
+                fields = {key: value for key, value in event.items() if key not in ("guard_smtlib", "trace_index")}
+                if access_spec:
+                    active_accesses.append((event["trace_index"], fields))
                 if index < len(memory):
                     require(fields["kind"] is not None, "场景的访存 kind 须为具体值")
                     active_memory.append(fields)
@@ -284,13 +303,13 @@ def path_outcomes(path, scene, domain, seconds):
         require(all(TERM.fullmatch(term) for term in terms),
                 "生效事件的观测值须为可重放的布尔值或位向量")
         guard_equalities = [f"(= {term} {value})" for term, value in zip(guard_terms, evaluated)]
-        projections.append((active_memory, active_reads, guard_equalities))
+        projections.append((active_memory, active_reads, active_accesses, guard_equalities))
         requests.append((smt_and([cond, *guard_equalities]), terms))
 
     # 只取生效事件的值，再证明事件是否生效及其观测值都由输入唯一决定。
     mismatches = []
     outcomes = {}
-    for ((values, cond), (_, terms), (active_memory, active_reads, equalities), observed) in zip(
+    for ((values, cond), (_, terms), (active_memory, active_reads, active_accesses, equalities), observed) in zip(
             reachable, requests, projections, model_values(guard, requests, seconds)):
         equalities.extend(f"(= {term} {value})" for term, value in zip(terms, observed))
         mismatches.append(f"(and {cond} (not {smt_and(equalities)}))")
@@ -307,6 +326,8 @@ def path_outcomes(path, scene, domain, seconds):
         if not scene["ordered_events"]:
             active_reads.sort(key=lambda event: (event["register"], event["accessors"], event["data"]))
         outcomes[values] = {"值": dict(zip(names, observed)), "访存": active_memory, "ReadReg": active_reads}
+        if access_spec:
+            outcomes[values]["访问顺序"] = [event for _, event in sorted(active_accesses, key=lambda entry: entry[0])]
         if terminal is not None:
             outcomes[values]["终态"] = terminal
         if terminal == "uncaught_exception":
@@ -386,6 +407,20 @@ def verify_expected_outcomes(scene, outcomes):
         for name, value in row["values"].items():
             actual = outcome["值"][name]
             require(scalar(actual) == scalar(value), f"输入 {inputs} 的 {name} 期望 {value}，实际 {actual}")
+        if "accesses" in row:
+            actual = [
+                ("ReadReg", event["register"], scalar(event["data"])) if "register" in event
+                else (event["operation"], hex(bits(event["address"])), event["bytes"], hex(bits(event["data"])))
+                for event in outcome["访问顺序"]
+            ]
+            expected_accesses = [
+                ("ReadReg", event["register"], scalar(event["data"])) if "register" in event
+                else (event["operation"], hex(int(event["address"], 16)), event["bytes"], hex(int(event["data"], 16)))
+                for event in row["accesses"]
+            ]
+            require(actual == expected_accesses,
+                    f"输入 {inputs} 的访问顺序期望 {expected_accesses}，实际 {actual}")
+            continue
         writes = [(bits(event["address"]), event["bytes"], bits(event["data"])) for event in outcome["访存"]
                   if event["operation"] == "write"]
         expected_writes = [(int(write["address"], 16), write["bytes"], int(write["data"], 16))
@@ -475,7 +510,8 @@ def run_mode(scene, shape, profile, mode, binary, directory, seconds, *, reverse
     config.write_text(config_text(scene, profile, mode), encoding="utf-8")
     try:
         command = [str(binary), "-A", str(directory.parent / "model.ir"), "-C", str(config), "-p", "prop", "-T", "2",
-                   "--expect-paths", str(expected), "--dump-paths", str(target), "--scenario-observations",
+                   "--dump-paths", str(target), "--scenario-observations",
+                   *(["--expect-paths", str(expected)] if expected is not None else []),
                    "--scenario-stats", str(stats),
                    *(["--sequential-ram"] if scene["sequential_ram"] else []),
                    *(["--merge-diagnostics", "detail"] if local_rejection or prefix_rejection or root_rejection else []),
@@ -506,11 +542,14 @@ def run_mode(scene, shape, profile, mode, binary, directory, seconds, *, reverse
         failures = [path for path in paths if path.get("terminal") is not None]
         known = {"assertion_failure", "uncaught_exception"} if observes_exception else {"assertion_failure"}
         require(all(path["terminal"] in known for path in failures), "未知场景错误终态")
-        if result.count != expected:
+        wrong_count = expected is not None and result.count != expected
+        if wrong_count:
             result.assertions.append(f"期望 {expected} 条完成路径，实际 {result.count} 条")
-        require(process.returncode == (2 if result.count != expected else 0), "property 退出码与路径计数不符")
+        require(process.returncode == (2 if wrong_count else 0), "property 退出码与路径计数不符")
         result.observations = summarize_paths(paths, scene, seconds)
         verify_expected_outcomes(scene, result.observations[0])
+        if enabled and expected is None and not any(path["merge_records"] for path in paths):
+            result.assertions.append("合并模式未留下实际汇合记录")
         if expected_failures is not None:
             failures = assertion_partition(json.loads(assertions.read_text(encoding="utf-8")), scene, seconds)
             require(failures == set(map(tuple, expected_failures)), f"失败断言输入不符，实际 {sorted(failures)}")
@@ -578,7 +617,8 @@ def run_profile(scene, shape, profile, binary, directory, seconds):
         elif not merged.errors:
             merged.errors.append("无法与关闭合并的基线比较")
     if recursive.observations is not None and flat.observations is not None:
-        if recursive.observations != flat.observations:
+        observations = slice(None) if scene["expect_paths_merged"] is not None else slice(1)
+        if recursive.observations[observations] != flat.observations[observations]:
             for merged in (recursive, flat):
                 merged.errors.append("平铺与递归的观测结果或守卫分组不一致")
 
@@ -659,7 +699,7 @@ def write_report(path, scenes, table, diagnostics):
         sections += ["", "## 运行说明", "", "```text", "\n\n".join(diagnostics), "```"]
     for scene, source in scenes:
         sections += ["", f"## {scene['id']} · {scene['title']}", "", scene["intent"]]
-        if scene["status"] != "todo":
+        if scene["status"] != "todo" and scene["expect_paths_merged"] is not None:
             sections += ["", f"期望完成路径数为 off {scene['expect_paths_unmerged']}，"
                          f"recursive 和 flat 各 {scene['expect_paths_merged']}。"]
         for key, label in [("must_merge", "必须合并"), ("must_not_merge", "须保留独立路径"), ("reason", "原因")]:
