@@ -105,6 +105,7 @@ impl<B: BV> Solver<'_, B> {
                 if Z3_get_bool_value(ctx, node) != Z3_L_UNDEF {
                     continue;
                 }
+                facts.insert(unsigned_condition(ctx, node));
                 if let Some((app, kind)) = application(ctx, node) {
                     if kind == DeclKind::AND as u32 {
                         push_children(ctx, app, &mut pending);
@@ -114,7 +115,6 @@ impl<B: BV> Solver<'_, B> {
                         equations.push((Z3_get_app_arg(ctx, app, 0), Z3_get_app_arg(ctx, app, 1)));
                     }
                 }
-                facts.insert(unsigned_condition(ctx, node));
             }
         }
 
