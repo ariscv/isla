@@ -99,6 +99,10 @@ fn resolve_value<B: BV>(
 
 pub(super) enum ConsumerRetry {
     Choice(Sym),
+    LoopControl {
+        guard: smtlib::Exp<Sym>,
+        region: Arc<crate::ir::regions::Region>,
+    },
     Operand {
         guards: [smtlib::Exp<Sym>; 2],
         // 等值臂只取首项，互补臂保留其余值。其他类型的谓词拆分没有这个上界。

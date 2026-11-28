@@ -16,6 +16,7 @@ use crate::ir::regions::{FunctionRegions, Region, RegionOptions, RegionPoint, Re
 mod consumer_continuation;
 mod delivery;
 mod exception_continuation;
+pub(super) mod loop_control;
 mod loop_fold;
 pub(super) mod parallel_arms;
 mod parallel_errors;
@@ -1499,11 +1500,27 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     use smtlib::Exp::{Not, Var};
     let record_id = next_region_record();
     let mut base = prepare_region_base(frame, &region, depth, mode, state, info);
-    if region.has_back_edge {
+    let control_retry = if matches!(consumer, Some(ConsumerRetry::LoopControl { .. })) {
+        // 入口重试只属于尚未消费的片，不随汇合后的基帧继续。
+        frame.loop_control_retry = None;
+        base.loop_control_retry.take()
+    } else {
+        None
+    };
+    if region.has_back_edge && control_retry.is_none() {
         return execute_loop_region(
             record_id, condition, target, region, base, tid, task_id, fraction, timeout, stop, sink, frame, state,
             shared, solver, info,
         );
+    }
+    if control_retry.is_some() {
+        charge_fragment_growth(&base, 1)?;
+        // 没有真实入口 Jump，循环的真实回边继续使用共享预算。
+        let execution = base.region_execution.as_mut().unwrap();
+        execution.iteration_budget = None;
+        if let Some(parent) = &frame.region_execution {
+            execution.remaining = parent.remaining.clone();
+        }
     }
     let catcher = (consumer.is_none() && region.join == RegionPoint::FunctionExit)
         .then(|| exception_continuation::find_catcher(frame, &region, shared))
@@ -1586,12 +1603,17 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     }
                 }
             }
-            if !cut && consumer.is_some() && !feasible(frame, solver, &guard, info, shared)? {
+            if !cut && consumer.is_some() && control_retry.is_none() && !feasible(frame, solver, &guard, info, shared)?
+            {
                 solver.assert(Not(Box::new(guard)));
                 continue;
             }
             let owner = solver.new_logical_arm(solver.current_logical_arm());
             let mut arm = branch_arm(&base, pc, guard.clone(), owner);
+            if let Some(retry) = &control_retry {
+                arm.loop_control_retry = Some(retry.clone());
+                loop_control::select_arm(&mut arm, side);
+            }
             if let Some(ConsumerRetry::Choice(guard)) = consumer {
                 cost::make_mut(&mut arm.local_state)
                     .concrete_choices
@@ -1673,7 +1695,10 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             );
         }
     }
-    if consumer.is_some() && crate::config::RegionOptions::current().width_closed_continuation {
+    if consumer.is_some()
+        && control_retry.is_none()
+        && crate::config::RegionOptions::current().width_closed_continuation
+    {
         if let Some(result) = consumer_continuation::try_width_closed_join(
             record_id, condition, &base, &arms, tid, task_id, fraction, timeout, stop, sink, frame, state, shared,
             solver, info,
@@ -2542,71 +2567,132 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         return Ok(None);
     }
     let pc = frame.pc;
+    let control = matches!(&retry, ConsumerRetry::LoopControl { .. });
     let nested = frame.region_execution.is_some();
     let depth = frame.region_execution.as_ref().map_or(1, |parent| parent.depth + 1);
     if crate::config::RegionOptions::current().merge_depth_limit().is_some_and(|limit| depth > limit) {
-        if nested {
+        if nested && !control {
             return Err(reject(frame, SpeculativeRejectReason::NestingLimit));
         }
         return Ok(None);
     }
-    let region = match &frame.instrs[pc] {
-        Instr::End => return Ok(None),
-        Instr::Jump(..) => {
-            let global = state.execution_limits.as_ref().is_some_and(|limits| limits.region_global_state);
-            let summaries = state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global));
-            let candidate = match region(frame, shared, summaries, false) {
-                Ok(candidate) if !candidate.has_back_edge => candidate,
-                Ok(_) if nested => return Err(reject(frame, SpeculativeRejectReason::HasBackEdge)),
-                Err(error) if nested => return Err(error),
-                _ => return Ok(None),
-            };
-            let mut candidate = (*candidate).clone();
-            candidate.nodes.insert(pc);
-            Arc::new(candidate)
+    let region = if let ConsumerRetry::LoopControl { region, .. } = &retry {
+        region.clone()
+    } else {
+        match &frame.instrs[pc] {
+            Instr::End => return Ok(None),
+            Instr::Jump(..) => {
+                let global = state.execution_limits.as_ref().is_some_and(|limits| limits.region_global_state);
+                let summaries = state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global));
+                let candidate = match region(frame, shared, summaries, false) {
+                    Ok(candidate) if !candidate.has_back_edge => candidate,
+                    Ok(_) if nested => return Err(reject(frame, SpeculativeRejectReason::HasBackEdge)),
+                    Err(error) if nested => return Err(error),
+                    _ => return Ok(None),
+                };
+                let mut candidate = (*candidate).clone();
+                candidate.nodes.insert(pc);
+                Arc::new(candidate)
+            }
+            _ => Arc::new(Region {
+                branch_pc: pc,
+                has_back_edge: false,
+                join: RegionPoint::Instruction(pc + 1),
+                nodes: [pc].into_iter().collect(),
+                kind: crate::ir::regions::RegionKind::Reconvergent,
+                local_variables: Default::default(),
+            }),
         }
-        _ => Arc::new(Region {
-            branch_pc: pc,
-            has_back_edge: false,
-            join: RegionPoint::Instruction(pc + 1),
-            nodes: [pc].into_iter().collect(),
-            kind: crate::ir::regions::RegionKind::Reconvergent,
-            local_variables: Default::default(),
-        }),
     };
     let record_start = frame.region_merge_records.len();
     let mut pending_errors = ArmErrorSink::new();
     let tx = solver.start_transaction();
     let mut candidate = frame.clone();
-    candidate.pending_retry_operand.get_or_insert((pc, Val::Unit));
+    if !control {
+        candidate.pending_retry_operand.get_or_insert((pc, Val::Unit));
+    }
     let condition = match &retry {
         ConsumerRetry::Choice(guard) => *guard,
         ConsumerRetry::Operand { guards: [selected, _], .. } => solver.define_const(selected.clone(), info),
+        ConsumerRetry::LoopControl { guard, .. } => solver.define_const(guard.clone(), info),
     };
     let can_split_locally = nested
         && crate::config::RegionOptions::current().partial_commit_retry_operand
         && !matches!(&retry, ConsumerRetry::Operand { split: Some(_), .. });
-    let mut result = match execute_region(
-        condition,
-        pc,
-        pc,
-        None,
-        Some(retry),
-        region,
-        depth,
-        mode,
-        tid,
-        task_id,
-        fraction,
-        timeout,
-        stop,
-        &pending_errors,
-        &mut candidate,
-        state,
-        shared,
-        solver,
-        info,
-    ) {
+    let deferred = control && solver.defer_region_checks() && !solver.region_queries_deferred();
+    let execute = |solver: &mut Solver<B>| {
+        let output = execute_region(
+            condition,
+            pc,
+            pc,
+            None,
+            Some(retry),
+            region,
+            depth,
+            mode,
+            tid,
+            task_id,
+            fraction,
+            timeout,
+            stop,
+            &pending_errors,
+            &mut candidate,
+            state,
+            shared,
+            solver,
+            info,
+        )?;
+        if !control {
+            return Ok(output);
+        }
+        if state.stopping() {
+            return Err(ExecError::ProgramStopped);
+        }
+        if let RegionResult::VerifiedPrefix(_) = &output {
+            prefix_commit::certify_groups(&mut candidate, solver, info, timeout)?;
+        } else if deferred {
+            match solver.check_deferred_assertions(info) {
+                None | Some(SmtResult::Unsat) => (),
+                Some(SmtResult::Sat) => return Err(reject(frame, SpeculativeRejectReason::SymbolicAssertion)),
+                Some(SmtResult::Unproven(cause)) => return Err(reject_query(frame, cause)),
+                Some(SmtResult::Error(cause))
+                    if cause.z3_query_failure().is_some() && solver.exploration_on_unknown().is_some() =>
+                {
+                    return Err(reject_query(frame, cause))
+                }
+                Some(SmtResult::Error(error)) => return Err(ExecError::Smt(error)),
+            }
+        }
+        Ok(output)
+    };
+    let execution = if deferred { solver.with_deferred_region_queries(execute) } else { execute(solver) };
+    let execution = match execution {
+        Ok(output) if deferred && !matches!(output, RegionResult::Dead | RegionResult::VerifiedPrefix(_)) => {
+            let checked = if solver.validates_candidates() && solver.coi_query_slicing_enabled() {
+                let mut symbols = Default::default();
+                candidate.collect_symbolic_variables(&mut symbols);
+                for arrival in &candidate.region_arrivals {
+                    arrival.collect_symbolic_variables(&mut symbols);
+                }
+                Some(solver.check_exit_feasibility(symbols, info))
+            } else {
+                solver.check_candidate_sat(info)
+            };
+            match checked {
+                None | Some(SmtResult::Sat) => Ok(output),
+                Some(SmtResult::Unsat) => Err(reject(frame, SpeculativeRejectReason::ExitUnsat)),
+                Some(SmtResult::Unproven(cause)) => Err(reject_query(frame, cause)),
+                Some(SmtResult::Error(cause))
+                    if cause.z3_query_failure().is_some() && solver.exploration_on_unknown().is_some() =>
+                {
+                    Err(reject_query(frame, cause))
+                }
+                Some(SmtResult::Error(error)) => Err(ExecError::Smt(error)),
+            }
+        }
+        other => other,
+    };
+    let mut result = match execution {
         Ok(output) => output,
         Err(error) => {
             solver.rollback_transaction(tx);
@@ -2622,14 +2708,14 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
                 // 原来的具体化入口仍持有完整的互补守卫和操作数。
                 return Ok(None);
             }
-            if nested || !matches!(error, ExecError::SpeculativeReject { .. }) {
+            if (!control && nested) || !matches!(error, ExecError::SpeculativeReject { .. }) {
                 return Err(error);
             }
             // 不可推演效应和控制流屏障沿用原来的执行入口。
             return Ok(None);
         }
     };
-    if matches!(result, RegionResult::Separate { reason: SpeculativeRejectReason::IncompatibleState, .. }) {
+    if !control && matches!(result, RegionResult::Separate { reason: SpeculativeRejectReason::IncompatibleState, .. }) {
         match consumer_continuation::try_join_after_last_use(
             condition,
             info,
@@ -2654,12 +2740,14 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
     }
     if let RegionResult::VerifiedPrefix(error) = &result {
         record_local_rejection(frame, state, shared, error);
-        if let Err(error) = prefix_commit::certify_groups(&mut candidate, solver, info, timeout) {
-            solver.rollback_transaction(tx);
-            if !nested && matches!(error, ExecError::SpeculativeReject { .. }) {
-                return Ok(None);
+        if !control {
+            if let Err(error) = prefix_commit::certify_groups(&mut candidate, solver, info, timeout) {
+                solver.rollback_transaction(tx);
+                if !nested && matches!(error, ExecError::SpeculativeReject { .. }) {
+                    return Ok(None);
+                }
+                return Err(error);
             }
-            return Err(error);
         }
     }
     let dead_prefix = matches!(result, RegionResult::VerifiedPrefix(_)) && candidate.region_arrivals.is_empty();

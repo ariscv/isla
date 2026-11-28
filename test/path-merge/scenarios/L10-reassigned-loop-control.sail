@@ -14,13 +14,6 @@
 //   { input = [1], values = { out_value = "#b10" }, writes = [{ address = "0x9000", bytes = 1, data = "0x51" }, { address = "0x9001", bytes = 1, data = "0x51" }] },
 // ]
 //
-// [[capability_xfails]]
-// mode = "recursive"
-// checks = { symbolic_loop_decisions = "R11：首轮改写剩余次数后仍有一次符号继续或退出判定" }
-//
-// [[capability_xfails]]
-// mode = "flat"
-// checks = { symbolic_loop_decisions = "R11：首轮改写剩余次数后仍有一次符号继续或退出判定" }
 // ---
 default Order dec
 $include <prelude.sail>
