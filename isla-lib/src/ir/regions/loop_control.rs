@@ -1,0 +1,488 @@
+use super::*;
+#[cfg(test)]
+use crate::ir::Ty;
+use crate::source_loc::SourceLoc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    Parameter(Name),
+    Local { pc: usize, slot: Name },
+    Order { pc: usize, function: Name },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Site {
+    pub head: usize,
+    pub comparison: usize,
+    pub latches: Vec<usize>,
+    pub source: Source,
+    pub info: SourceLoc,
+    pub join: RegionPoint,
+    pub entry_pure: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Term {
+    Int(i128),
+    Bool(bool),
+    Input(Name),
+    Current(Name),
+    Call(usize, Vec<Name>),
+    Add(Box<Term>, Box<Term>),
+    Sub(Box<Term>, Box<Term>),
+    Comparison(Box<Term>, Box<Term>),
+    Not(Box<Term>),
+}
+
+impl Term {
+    fn add(a: Term, b: Term, subtract: bool) -> Option<Self> {
+        match (&a, &b) {
+            (Self::Int(a), Self::Int(b)) if subtract => a.checked_sub(*b).map(Self::Int),
+            (Self::Int(a), Self::Int(b)) => a.checked_add(*b).map(Self::Int),
+            _ if subtract => Some(Self::Sub(Box::new(a), Box::new(b))),
+            _ => Some(Self::Add(Box::new(a), Box::new(b))),
+        }
+    }
+
+    fn source(&self) -> Option<Source> {
+        match self {
+            Self::Input(name) => Some(Source::Parameter(*name)),
+            Self::Add(a, b) | Self::Sub(a, b) if matches!(**b, Self::Int(_)) => a.source(),
+            Self::Add(a, b) if matches!(**a, Self::Int(_)) => b.source(),
+            _ => None,
+        }
+    }
+
+    fn counter(&self) -> Option<Name> {
+        match self {
+            Self::Current(name) => Some(*name),
+            Self::Add(a, b) | Self::Sub(a, b) if matches!(**b, Self::Int(_)) => a.counter(),
+            _ => None,
+        }
+    }
+
+    fn step(&self, slot: Name) -> Option<Term> {
+        match self {
+            Self::Add(a, b) if **a == Self::Current(slot) => Some((**b).clone()),
+            Self::Add(a, b) if **b == Self::Current(slot) => Some((**a).clone()),
+            Self::Sub(a, b) if **a == Self::Current(slot) => {
+                if let Self::Int(n) = **b {
+                    n.checked_neg().map(Self::Int)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Def {
+    Entry,
+    Header,
+    Write(usize),
+}
+
+fn projection(loc: &Loc<Name>) -> Option<(Name, Vec<Name>)> {
+    match loc {
+        Loc::Id(name) => Some((*name, Vec::new())),
+        Loc::Field(loc, field) => {
+            let (name, mut fields) = projection(loc)?;
+            fields.push(*field);
+            Some((name, fields))
+        }
+        Loc::Addr(_) | Loc::Index(_, _) => None,
+    }
+}
+
+fn destination<B>(instr: &Instr<Name, B>) -> Option<(Name, Vec<Name>)> {
+    match instr {
+        Instr::Init(name, ..) | Instr::Decl(name, ..) => Some((*name, Vec::new())),
+        _ => instruction_operands(instr).1.and_then(projection),
+    }
+}
+
+struct Primitives<B> {
+    unary: HashMap<String, primop::Unary<B>>,
+    binary: HashMap<String, primop::Binary<B>>,
+}
+
+impl<B: BV> Primitives<B> {
+    fn new() -> Self {
+        Self { unary: primop::unary_primops(), binary: primop::binary_primops() }
+    }
+}
+
+type Key = (usize, Name, Vec<Name>);
+
+struct Slice<'a, B> {
+    ir: &'a [Instr<Name, B>],
+    cfg: &'a RegionCfg,
+    primitives: &'a Primitives<B>,
+    head: usize,
+    members: &'a BTreeSet<usize>,
+    writes: HashSet<Name>,
+    address_taken: &'a HashSet<Name>,
+    values: HashMap<Key, Option<Term>>,
+    visiting: HashSet<Key>,
+}
+
+impl<B: BV> Slice<'_, B> {
+    fn definitions(&self, pc: usize, name: Name, fields: &[Name]) -> BTreeSet<Def> {
+        let cut = self.writes.contains(&name);
+        if cut && pc == self.head {
+            return BTreeSet::from([Def::Header]);
+        }
+        let mut defs = BTreeSet::new();
+        let mut seen = HashSet::new();
+        let mut pending = vec![pc];
+        while let Some(read) = pending.pop() {
+            if !seen.insert(read) {
+                continue;
+            }
+            if read == 0 {
+                defs.insert(Def::Entry);
+            }
+            for pred in self.cfg.predecessors(read) {
+                if let Some((dest, path)) = destination(&self.ir[pred]) {
+                    if dest == name && (fields.starts_with(&path) || path.starts_with(fields)) {
+                        defs.insert(Def::Write(pred));
+                        continue;
+                    }
+                }
+                if cut && pred == self.head {
+                    defs.insert(Def::Header);
+                } else {
+                    pending.push(pred);
+                }
+            }
+        }
+        defs
+    }
+
+    fn variable(&mut self, pc: usize, name: Name, fields: &[Name]) -> Option<Term> {
+        if self.address_taken.contains(&name) {
+            return None;
+        }
+        let key = (pc, name, fields.to_vec());
+        if let Some(value) = self.values.get(&key) {
+            return value.clone();
+        }
+        if !self.visiting.insert(key.clone()) {
+            return None;
+        }
+        let value = self.variable_uncached(pc, name, fields);
+        self.visiting.remove(&key);
+        self.values.insert(key, value.clone());
+        value
+    }
+
+    fn variable_uncached(&mut self, pc: usize, name: Name, fields: &[Name]) -> Option<Term> {
+        let mut defs = self.definitions(pc, name, fields).into_iter();
+        let first = self.value(defs.next()?, name, fields)?;
+        for def in defs {
+            if self.value(def, name, fields)? != first {
+                return None;
+            }
+        }
+        Some(first)
+    }
+
+    fn value(&mut self, def: Def, name: Name, fields: &[Name]) -> Option<Term> {
+        let pc = match def {
+            Def::Entry if fields.is_empty() => return Some(Term::Input(name)),
+            Def::Header if fields.is_empty() => return Some(Term::Current(name)),
+            Def::Write(pc) => pc,
+            _ => return None,
+        };
+        let instr = &self.ir[pc];
+        let (_, path) = destination(instr)?;
+        let fields = fields.strip_prefix(path.as_slice())?;
+        match instr {
+            Instr::Init(_, _, val, _) | Instr::Copy(_, val, _) => self.exp(pc, val, fields),
+            Instr::PrimopUnary(_, f, arg, _) if fields.is_empty() => {
+                let identity = ["%i64->%i", "%i->%i64", "sail_unsigned"]
+                    .iter()
+                    .any(|id| self.primitives.unary.get(*id).is_some_and(|p| std::ptr::fn_addr_eq(*p, *f)));
+                if identity {
+                    self.exp(pc, arg, &[])
+                } else if std::ptr::fn_addr_eq(self.primitives.unary["not"], *f) {
+                    Some(Term::Not(Box::new(self.exp(pc, arg, &[])?)))
+                } else {
+                    None
+                }
+            }
+            Instr::PrimopBinary(_, f, a, b, _) if fields.is_empty() => {
+                let has = |id| self.primitives.binary.get(id).is_some_and(|p| std::ptr::fn_addr_eq(*p, *f));
+                let op = if has("add_int") || has("add_bits") {
+                    Op::Add
+                } else if has("sub_int") || has("sub_bits") {
+                    Op::Sub
+                } else if ["eq_int", "neq", "eq_bits", "neq_bits", "lt", "lteq", "gt", "gteq"].into_iter().any(has) {
+                    Op::Eq
+                } else {
+                    return None;
+                };
+                self.binary(pc, op, a, b)
+            }
+            Instr::Call(..) if !self.members.contains(&pc) => Some(Term::Call(pc, fields.to_vec())),
+            _ => None,
+        }
+    }
+
+    fn binary(&mut self, pc: usize, op: Op, a: &Exp<Name>, b: &Exp<Name>) -> Option<Term> {
+        let a = self.exp(pc, a, &[])?;
+        let b = self.exp(pc, b, &[])?;
+        match op {
+            Op::Add | Op::Bvadd => Term::add(a, b, false),
+            Op::Sub | Op::Bvsub => Term::add(a, b, true),
+            Op::Eq | Op::Neq | Op::Lt | Op::Lteq | Op::Gt | Op::Gteq => {
+                Some(Term::Comparison(Box::new(a), Box::new(b)))
+            }
+            _ => None,
+        }
+    }
+
+    fn exp(&mut self, pc: usize, exp: &Exp<Name>, fields: &[Name]) -> Option<Term> {
+        match exp {
+            Exp::Id(name) => self.variable(pc, *name, fields),
+            Exp::Field(exp, field) => {
+                let mut path = vec![*field];
+                path.extend_from_slice(fields);
+                self.exp(pc, exp, &path)
+            }
+            Exp::Struct(_, values) if !fields.is_empty() => {
+                let value = values.iter().find(|(name, _)| *name == fields[0])?;
+                self.exp(pc, &value.1, &fields[1..])
+            }
+            _ if !fields.is_empty() => None,
+            Exp::I64(i) => Some(Term::Int((*i).into())),
+            Exp::I128(i) => Some(Term::Int(*i)),
+            Exp::Bits(bits) if bits.len() <= 64 => Some(Term::Int(bits.lower_u64().into())),
+            Exp::Bool(b) => Some(Term::Bool(*b)),
+            Exp::Call(op, args) => match args.as_slice() {
+                [a, b] => self.binary(pc, *op, a, b),
+                [a] if matches!(op, Op::Not) => Some(Term::Not(Box::new(self.exp(pc, a, &[])?))),
+                [a] if matches!(op, Op::Unsigned(_) | Op::Signed(_)) => self.exp(pc, a, &[]),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn initial(&mut self, name: Name) -> Option<Term> {
+        // 去掉这一轮的回边，只追查第一次进入循环前的定义。
+        let mut entries = self.cfg.predecessors(self.head).filter(|pc| !self.members.contains(pc));
+        let entry = entries.next()?;
+        if entries.next().is_some() {
+            return None;
+        }
+        if destination(&self.ir[entry]).is_some_and(|(dest, _)| dest == name) {
+            return self.value(Def::Write(entry), name, &[]);
+        }
+        self.variable(entry, name, &[])
+    }
+
+    fn progress(&mut self, name: Name, latches: &[usize]) -> Option<(BTreeSet<Term>, BTreeSet<usize>)> {
+        let mut steps = BTreeSet::new();
+        let mut updates = BTreeSet::new();
+        for &latch in latches {
+            for def in self.definitions(latch, name, &[]) {
+                match def {
+                    Def::Header => continue,
+                    Def::Write(pc) if self.members.contains(&pc) => {
+                        let step = self.value(def, name, &[])?.step(name)?;
+                        if step == Term::Int(0) {
+                            return None;
+                        }
+                        steps.insert(step);
+                        updates.insert(pc);
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        (!updates.is_empty()).then_some((steps, updates))
+    }
+}
+
+/// 沿一个比较分支核对能否到达回边。只传播本轮实际写入的布尔常量。
+/// 对 finished 菱形，取退出侧后可一直跟到消费该布尔槽的最后一个 Jump。
+fn reaches_latch<B: BV>(
+    slice: &Slice<'_, B>,
+    start: RegionPoint,
+    latches: &[usize],
+    blocked: &BTreeSet<usize>,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut pending = vec![(start, BTreeMap::<Name, bool>::new())];
+    while let Some((RegionPoint::Instruction(pc), mut flags)) = pending.pop() {
+        if !slice.members.contains(&pc) || blocked.contains(&pc) || !visited.insert((pc, flags.clone())) {
+            continue;
+        }
+        if latches.contains(&pc) {
+            return true;
+        }
+        let read = |exp: &Exp<Name>| match exp {
+            Exp::Bool(value) => Some(*value),
+            Exp::Id(name) => flags.get(name).copied(),
+            Exp::Call(Op::Not, args) if matches!(args.as_slice(), [Exp::Id(_)]) => {
+                let Exp::Id(name) = args[0] else { unreachable!() };
+                flags.get(&name).map(|value| !value)
+            }
+            _ => None,
+        };
+        let condition = match &slice.ir[pc] {
+            Instr::Jump(exp, ..) => read(exp),
+            _ => None,
+        };
+        if let Some((name, fields)) = destination(&slice.ir[pc]) {
+            let value = match &slice.ir[pc] {
+                Instr::Init(_, _, exp, _) | Instr::Copy(_, exp, _) if fields.is_empty() => read(exp),
+                _ => None,
+            };
+            if let Some(value) = value {
+                flags.insert(name, value);
+            } else {
+                flags.remove(&name);
+            }
+        }
+        pending.extend(slice.cfg.successors(pc).filter_map(|(point, edge)| match edge {
+            EdgeKind::Jump(polarity) if condition.is_some_and(|value| value != polarity) => None,
+            _ => Some((point, flags.clone())),
+        }));
+    }
+    false
+}
+
+fn source_for<B: BV>(
+    slice: &mut Slice<'_, B>,
+    counter: &Term,
+    bound: &Term,
+    latches: &[usize],
+    continuing: RegionPoint,
+) -> Option<Source> {
+    let name = counter.counter()?;
+    let (steps, updates) = slice.progress(name, latches)?;
+    if reaches_latch(slice, continuing, latches, &updates) {
+        return None;
+    }
+    let initial = slice.initial(name)?;
+    match (&initial, bound, steps.first()?) {
+        (Term::Int(_), Term::Int(0), _)
+            if *counter == Term::Current(name) && steps.iter().all(|step| matches!(step, Term::Int(n) if *n < 0)) =>
+        {
+            Some(Source::Local { pc: slice.head, slot: name })
+        }
+        (Term::Int(_), _, Term::Int(1 | -1)) if steps.len() == 1 => bound.source(),
+        (Term::Call(first, a), Term::Call(last, b), Term::Call(step, c))
+            if steps.len() == 1
+                && first == last
+                && last == step
+                && !a.is_empty()
+                && !b.is_empty()
+                && !c.is_empty()
+                && a != b
+                && a != c
+                && b != c =>
+        {
+            let Instr::Call(_, _, function, args, _) = &slice.ir[*first] else { unreachable!() };
+            (args.len() == 1 && matches!(&args[0], Exp::Id(_)))
+                .then_some(Source::Order { pc: *first, function: *function })
+        }
+        _ => None,
+    }
+}
+
+impl<B: BV> FunctionRegions<B> {
+    pub(crate) fn loop_controls(&self) -> Arc<[Site]> {
+        let analysis = self.analysis();
+        analysis.loop_controls.get_or_init(|| self.find_loop_controls(analysis)).clone()
+    }
+
+    fn find_loop_controls(&self, analysis: &FunctionAnalysis) -> Arc<[Site]> {
+        let cfg = &analysis.full_cfg;
+        let mut loops: Vec<_> = cfg.natural_loops().collect();
+        if loops.is_empty() {
+            return Arc::from([]);
+        }
+        loops.sort_by_key(|(head, members, _)| (members.len(), *head));
+        let forward = simple_fast(&cfg.graph, cfg.pcs[0]);
+        let primitives = Primitives::new();
+        let mut sites = Vec::new();
+        for (head, members, mut latches) in loops {
+            latches.sort_unstable();
+            latches.dedup();
+            let writes = members.iter().filter_map(|pc| destination(&self.instrs[*pc]).map(|(name, _)| name)).collect();
+            let mut slice = Slice {
+                ir: &self.instrs,
+                cfg,
+                primitives: &primitives,
+                head,
+                members: &members,
+                writes,
+                address_taken: &analysis.address_taken,
+                values: HashMap::new(),
+                visiting: HashSet::new(),
+            };
+            let join = {
+                let mut next = analysis.cfg.immediate_postdominator(head);
+                while let Ok(RegionPoint::Instruction(pc)) = next {
+                    if !members.contains(&pc) {
+                        break;
+                    }
+                    next = analysis.cfg.immediate_postdominator(pc);
+                }
+                next
+            };
+            let Ok(join) = join else { continue };
+            let entry_pure = (0..head).all(|pc| match &self.instrs[pc] {
+                Instr::Decl(..) | Instr::Init(..) | Instr::Copy(Loc::Id(_), ..) => true,
+                Instr::PrimopUnary(Loc::Id(_), f, ..) => primop::unary_effect(*f) == Some(primop::Effect::Pure),
+                Instr::PrimopBinary(Loc::Id(_), f, ..) => primop::binary_effect(*f) == Some(primop::Effect::Pure),
+                _ => false,
+            });
+            for &comparison in &members {
+                let Instr::Jump(cond, _, info) = &self.instrs[comparison] else { continue };
+                if !latches.iter().all(|latch| {
+                    forward.dominators(cfg.pcs[*latch]).is_some_and(|mut chain| chain.any(|n| n == cfg.pcs[comparison]))
+                }) {
+                    continue;
+                }
+                let Some(term) = slice.exp(comparison, cond, &[]) else { continue };
+                let term = match term {
+                    Term::Not(inner) => *inner,
+                    term => term,
+                };
+                let Term::Comparison(a, b) = term else { continue };
+                let mut continuing = cfg
+                    .successors(comparison)
+                    .filter(|(point, _)| reaches_latch(&slice, *point, &latches, &BTreeSet::new()));
+                let Some((continuing_point, _)) = continuing.next() else { continue };
+                if continuing.next().is_some() {
+                    continue;
+                }
+                if let Some(source) = source_for(&mut slice, &a, &b, &latches, continuing_point)
+                    .or_else(|| source_for(&mut slice, &b, &a, &latches, continuing_point))
+                {
+                    sites.push(Site {
+                        head,
+                        comparison,
+                        latches: latches.clone(),
+                        source,
+                        info: *info,
+                        join,
+                        entry_pure,
+                    });
+                    break;
+                }
+            }
+        }
+        sites.into()
+    }
+}
+
+#[cfg(test)]
+#[path = "loop_control_tests.rs"]
+mod tests;

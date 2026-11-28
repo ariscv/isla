@@ -21,6 +21,7 @@ use crate::bitvector::BV;
 use crate::primop;
 
 mod constants;
+pub(crate) mod loop_control;
 mod poison_slots;
 pub(crate) use poison_slots::SlotProjection;
 
@@ -524,6 +525,7 @@ struct FunctionAnalysis {
     full_cfg: RegionCfg,
     future_reads: Vec<HashSet<Name>>,
     address_taken: HashSet<Name>,
+    loop_controls: OnceLock<Arc<[loop_control::Site]>>,
 }
 
 /// 调用者持有的函数缓存。借用不可变指令序列，避免函数改写后复用陈旧结果。
@@ -721,7 +723,7 @@ impl<B: BV> FunctionRegions<B> {
                     }
                 }
             }
-            FunctionAnalysis { cfg, full_cfg, future_reads: reads, address_taken }
+            FunctionAnalysis { cfg, full_cfg, future_reads: reads, address_taken, loop_controls: OnceLock::new() }
         })
     }
 
@@ -821,13 +823,13 @@ mod tests {
     use crate::ir::{Def, ExitCause, Symtab, Ty, HAVE_EXCEPTION, RETURN, SAIL_ASSERT};
     use crate::source_loc::SourceLoc;
 
-    fn name(id: u32) -> Name {
+    pub(super) fn name(id: u32) -> Name {
         Name::from_u32(id + 100)
     }
     fn jump(pc: usize) -> Instr<Name, B64> {
         Instr::Jump(Exp::Id(name(0)), pc, SourceLoc::unknown())
     }
-    fn copy(id: Name, exp: Exp<Name>) -> Instr<Name, B64> {
+    pub(super) fn copy(id: Name, exp: Exp<Name>) -> Instr<Name, B64> {
         Instr::Copy(Loc::Id(id), exp, SourceLoc::unknown())
     }
     fn decl(id: Name) -> Instr<Name, B64> {
