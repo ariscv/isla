@@ -30,6 +30,34 @@ impl TestcaseOptions {
     }
 }
 
+/// 原生执行为默认；Python 仅在显式指定时启用，不自动切换。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DifftestBackend {
+    Rust,
+    Python,
+}
+
+/// 远端资源、节点连接与产物生命周期统一交给 scheduler。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum EmuHost {
+    Local,
+    Scheduler { entry: PathBuf, config: PathBuf, node: String, bundle: String, cores: usize },
+}
+impl EmuHost {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Self::Scheduler { entry, config, node, bundle, cores } = self {
+            if !entry.is_file() || !config.is_file() || node.is_empty() || *cores == 0 {
+                return Err("scheduler 入口、节点配置、节点名和核数必须有效".into());
+            }
+            if !(bundle.starts_with('/') || bundle.starts_with("~/")) {
+                return Err("远端运行包必须为绝对路径或 ~/ 路径".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Mode {
     JudgeOnly,
@@ -119,7 +147,7 @@ impl Options {
                     };
                     let workers = matches
                         .opt_str("difftest-workers")
-                        .unwrap_or_else(|| "8".into())
+                        .unwrap_or_else(|| "4".into())
                         .parse::<usize>()
                         .map_err(|e| e.to_string())?;
                     let timeout = matches
@@ -127,10 +155,76 @@ impl Options {
                         .unwrap_or_else(|| "120".into())
                         .parse::<u64>()
                         .map_err(|e| e.to_string())?;
-                    if !(1..=12).contains(&workers) || !(1..=600).contains(&timeout) {
-                        return Err("emu 并发数必须为 1..12，单例超时为 1..600 秒".into());
+                    let backend = match matches.opt_str("difftest-backend").as_deref() {
+                        None | Some("rust") => DifftestBackend::Rust,
+                        Some("python") => DifftestBackend::Python,
+                        Some(_) => return Err("--difftest-backend 必须为 rust 或 python".into()),
+                    };
+                    let host = match matches.opt_str("difftest-host").as_deref() {
+                        None | Some("local") => EmuHost::Local,
+                        Some("scheduler") => {
+                            let entry = matches
+                                .opt_str("difftest-scheduler")
+                                .map(PathBuf::from)
+                                .or_else(|| {
+                                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                                        .ancestors()
+                                        .map(|root| root.join("scheduler/scripts/run_remote.py"))
+                                        .find(|path| path.is_file())
+                                })
+                                .ok_or("需要 --difftest-scheduler 指定已有 scheduler 入口")?;
+                            let entry = std::fs::canonicalize(entry).map_err(|e| e.to_string())?;
+                            let config = path(
+                                "difftest-scheduler-config",
+                                entry.parent().unwrap().parent().unwrap().join("nodes.conf"),
+                            )?;
+                            let cores = matches
+                                .opt_str("difftest-scheduler-cores")
+                                .unwrap_or_else(|| "4".into())
+                                .parse::<usize>()
+                                .map_err(|e| e.to_string())?;
+                            EmuHost::Scheduler {
+                                entry,
+                                config,
+                                node: matches.opt_str("difftest-node").unwrap_or_else(|| "public-4090server".into()),
+                                bundle: matches
+                                    .opt_str("difftest-remote-bundle")
+                                    .unwrap_or_else(|| "~/isla-runner/emu-bundle-3f20ac89e".into()),
+                                cores,
+                            }
+                        }
+                        Some(_) => return Err("--difftest-host 必须为 local 或 scheduler".into()),
+                    };
+                    host.validate()?;
+                    if !(1..=64).contains(&workers)
+                        || !(1..=600).contains(&timeout)
+                        || matches!(host, EmuHost::Local) && workers > 4
+                    {
+                        return Err(
+                            "执行池并发为 1..64，本机 emu 不超过 4，单例超时为 1..600 秒；远端由 scheduler QoS 预约"
+                                .into(),
+                        );
+                    }
+                    if backend == DifftestBackend::Python && !matches!(host, EmuHost::Local) {
+                        return Err("Python 备份后端只支持本机".into());
+                    }
+                    let max_cycles = matches
+                        .opt_str("difftest-max-cycles")
+                        .unwrap_or_else(|| "100000".into())
+                        .parse::<u64>()
+                        .map_err(|e| e.to_string())?;
+                    if max_cycles == 0 {
+                        return Err("emu 周期上限必须大于零".into());
+                    }
+                    let testcase = TestcaseOptions::parse(matches)?;
+                    if backend == DifftestBackend::Python && testcase.entry_mode != super::testcase::EntryMode::Mprv {
+                        return Err("Python 备份后端只支持 mprv 入口".into());
                     }
                     Some(super::difftest::Config {
+                        backend,
+                        host,
+                        testcase,
+                        max_cycles,
                         worker: path(
                             "difftest-worker",
                             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/fuzz/paging_worker.py"),

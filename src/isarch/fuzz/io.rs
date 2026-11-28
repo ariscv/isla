@@ -32,3 +32,10 @@ pub fn canonical_coordinates(row: &mut Value) {
             .collect(),
     );
 }
+
+/// 与历史 Python sort_keys=True 的规范 JSON 一致，不受依赖启用 preserve_order 影响。
+pub fn canonical_json(value: &Value) -> String {
+    let mut value = value.clone();
+    value.sort_all_objects();
+    serde_json::to_string(&value).expect("规范 JSON 序列化失败")
+}
