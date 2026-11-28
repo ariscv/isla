@@ -2608,6 +2608,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             &shared_state.trace,
         );
 
+        if region_merge::loop_control::resume(frame, solver, shared_state)? {
+            return Ok(Run::Suspended);
+        }
         match &frame.instrs[frame.pc] {
             Instr::Decl(v, ty, _) => {
                 if let Some(access) = &mut cost::make_mut(&mut frame.local_state).speculative_access {
@@ -3511,16 +3514,38 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     Some((params, ret_ty, instrs)) => {
                         frame.set_probes(shared_state);
 
-                        let mut args = args
-                            .iter()
-                            .map(|arg| {
-                                eval_exp(arg, cost::make_mut(&mut frame.local_state), shared_state, solver, *info)
-                                    .map(Cow::into_owned)
-                            })
-                            .collect::<Result<Vec<Val<B>>, _>>()?;
-
+                        let mut args = symbolic_length::eval_operands_before_concrete_choice(
+                            args.iter(),
+                            frame,
+                            shared_state,
+                            solver,
+                            *info,
+                        )?;
                         let stop_action = stop_conditions
                             .and_then(|conditions| conditions.should_stop(*f, frame.function_name, &frame.backtrace));
+                        if stop_action.is_none() && !frame.function_assumptions.contains_key(f) {
+                            if let Some(alive) = region_merge::loop_control::call(
+                                *f,
+                                &mut args,
+                                *info,
+                                tid,
+                                task_id,
+                                task_fraction,
+                                timeout,
+                                stop_conditions,
+                                fork_sink,
+                                frame,
+                                task_state,
+                                shared_state,
+                                solver,
+                            )? {
+                                if alive {
+                                    continue 'main_loop;
+                                }
+                                return Ok(Run::Dead);
+                            }
+                        }
+                        frame.pending_retry_operand = None;
                         if matches!(stop_action, Some(StopAction::Abstract))
                             || frame.function_assumptions.contains_key(f)
                         {

@@ -178,6 +178,7 @@ pub struct Frame<'ir, B> {
     pub(super) arm_error_memory_guards: Arc<[(usize, smtlib::Exp<Sym>)]>,
     pub(super) pending_join_branch: Option<Arc<smtlib::Exp<Sym>>>,
     pub(super) pending_retry_operand: Option<(usize, Val<B>)>,
+    pub(super) loop_control_retry: Option<super::region_merge::loop_control::Retry<B>>,
     pub(super) execution_limit_state: Arc<ExecutionLimitPathState>,
     pub(super) local_state: Arc<LocalState<'ir, B>>,
     pub(super) memory: Arc<Memory<B>>,
@@ -224,6 +225,7 @@ pub fn unfreeze_frame<'ir, B: BV>(frame: &Frame<'ir, B>) -> LocalFrame<'ir, B> {
         arm_error_memory_guards: frame.arm_error_memory_guards.clone(),
         pending_join_branch: frame.pending_join_branch.clone(),
         pending_retry_operand: frame.pending_retry_operand.clone(),
+        loop_control_retry: frame.loop_control_retry.clone(),
         execution_limit_state: Arc::clone(&frame.execution_limit_state),
         local_state: Arc::clone(&frame.local_state),
         memory: Memory::fork_for_frame(&frame.memory),
@@ -262,6 +264,7 @@ pub struct LocalFrame<'ir, B> {
     pub(super) arm_error_memory_guards: Arc<[(usize, smtlib::Exp<Sym>)]>,
     pub(super) pending_join_branch: Option<Arc<smtlib::Exp<Sym>>>,
     pub(super) pending_retry_operand: Option<(usize, Val<B>)>,
+    pub(super) loop_control_retry: Option<super::region_merge::loop_control::Retry<B>>,
     pub(super) execution_limit_state: Arc<ExecutionLimitPathState>,
     pub(super) local_state: Arc<LocalState<'ir, B>>,
     pub(super) memory: Arc<Memory<B>>,
@@ -321,6 +324,7 @@ impl<'ir, B: Clone> Clone for LocalFrame<'ir, B> {
             arm_error_memory_guards: self.arm_error_memory_guards.clone(),
             pending_join_branch: self.pending_join_branch.clone(),
             pending_retry_operand: self.pending_retry_operand.clone(),
+            loop_control_retry: self.loop_control_retry.clone(),
             execution_limit_state: self.execution_limit_state.clone(),
             local_state: self.local_state.clone(),
             memory: Memory::fork_for_frame(&self.memory),
@@ -361,6 +365,7 @@ pub fn freeze_frame<'ir, B: BV>(frame: &LocalFrame<'ir, B>) -> Frame<'ir, B> {
         arm_error_memory_guards: frame.arm_error_memory_guards.clone(),
         pending_join_branch: frame.pending_join_branch.clone(),
         pending_retry_operand: frame.pending_retry_operand.clone(),
+        loop_control_retry: frame.loop_control_retry.clone(),
         execution_limit_state: Arc::clone(&frame.execution_limit_state),
         local_state: Arc::clone(&frame.local_state),
         memory: Memory::fork_for_frame(&frame.memory),
@@ -408,6 +413,9 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         }
         if let Some((_, value)) = &mut self.pending_retry_operand {
             *value = value.remap_symbols(remap);
+        }
+        if let Some(retry) = &mut self.loop_control_retry {
+            retry.remap(remap);
         }
         for bindings in Arc::make_mut(&mut self.stack_vars) {
             for value in bindings.values_mut() {
@@ -466,6 +474,9 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
             operand.collect_symbolic_variables(vars);
         }
 
+        if let Some(retry) = &self.loop_control_retry {
+            retry.collect(vars);
+        }
         for (_, var) in self.stack_vars.iter().flat_map(|frame| frame.iter()) {
             if let UVal::Init(value) = var {
                 value.collect_symbolic_variables(vars)
@@ -728,6 +739,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
             arm_error_memory_guards: Arc::from([]),
             pending_join_branch: None,
             pending_retry_operand: None,
+            loop_control_retry: None,
             execution_limit_state: Arc::new(ExecutionLimitPathState::default()),
             local_state: Arc::new(LocalState {
                 call_instance: if super::stats::region_progress::enabled() {
