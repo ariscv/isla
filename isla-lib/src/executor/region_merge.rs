@@ -20,6 +20,7 @@ mod loop_fold;
 pub(super) mod parallel_arms;
 mod parallel_errors;
 pub(super) mod prefix_commit;
+mod sequential_continuation;
 pub(super) mod specialize;
 
 /// 任一祖先区域拒绝时，随该次推演撤销失败任务的发布。
@@ -1661,7 +1662,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             return Ok(result);
         }
     }
-    finish_arrivals(
+    let result = finish_arrivals(
         record_id,
         condition,
         &region,
@@ -1674,7 +1675,17 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         shared,
         solver,
         info,
-    )
+    )?;
+    if consumer.is_none()
+        && matches!(result, RegionResult::Separate { reason: SpeculativeRejectReason::IncompatibleState, .. })
+    {
+        if let Some(continued) = sequential_continuation::try_join(
+            condition, &base, tid, task_id, fraction, timeout, stop, sink, frame, state, shared, solver, info,
+        )? {
+            return Ok(continued);
+        }
+    }
+    Ok(result)
 }
 
 /// 执行前只校验显式 Force 命中的结构；调用方负责配置名称、源码范围和哈希校验。
