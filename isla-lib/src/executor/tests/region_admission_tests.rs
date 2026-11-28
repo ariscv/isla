@@ -1184,6 +1184,7 @@ fn phase0_admission_rejects_reachable_nonrollback_callback() {
                         Ok(Val::Bool(true))
                     }),
                     primop::Effect::WritesState,
+                    None,
                     info(),
                 ),
                 Instr::End,
