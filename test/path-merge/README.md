@@ -37,7 +37,7 @@ python3 -m unittest discover -s test/path-merge
 
 ## 新增场景
 
-用 `A1-concrete-diff-bits.sail` 的 [完整样例](scenarios/A1-concrete-diff-bits.sail) 起步。编号由 A–I 组字母、组内正整数编号和短英文名组成。源码通常 5–20 行，使用 Sail 标准库和 property 的共用配置。
+用 `A1-concrete-diff-bits.sail` 的 [完整样例](scenarios/A1-concrete-diff-bits.sail) 起步。编号由 A–I 或 L 组字母、组内正整数编号和短英文名组成。源码通常 5–20 行，使用 Sail 标准库和 property 的共用配置。
 
 1. 把输入位写到专用寄存器。在 TOML 的 `inputs` 中按位宽登记这些寄存器。符号条件和影响观测的自由选择都应有对应输入。场景会穷举登记的有限输入域，通常只需几位。
 2. 在 `prop` 中执行候选代码，把它的返回值写入 `out_value`，再返回布尔性质。可以用无分叉的独立规格校验候选返回值。复合值在 Sail 里投影成可区别各结果的整数、布尔值或位向量。把要比较的后态寄存器写入 `registers`。这些寄存器在每条完成路径上都应已初始化。
@@ -72,6 +72,31 @@ python3 -m unittest discover -s test/path-merge
 
 访存事件比较地址、宽度、读写数据、标签及访问类型。遇到抽象内存的读值时，把能决定该字节的自由量登记为输入。C3 把高七位限制为零，将最低位作为输入。C10 检查 `x=1` 恰好有一笔读，`x=0` 的访存序列为空。D6 检查四个路径组的每个可达输入都恰好读一次 `R`。[C3](scenarios/C3-symbolic-memory-read.sail) · [C10](scenarios/C10-load-conditional.sail) · [D6](scenarios/D6-four-register-reads.sail)
 
+### L 组循环观测
+
+在 `recursive` 和 `flat` 模式下，运行器通过 `--merge-diagnostics summary` 和 `--scenario-stats` 核对循环观测。`off` 仍作为逐输入语义和事件序列的对照。调用观测包括区域试探期间实际执行的传参。
+
+| 字段 | 断言 |
+| --- | --- |
+| `symbolic_loop_decisions` | 已访问的循环判定位置上，仍以符号值判断的次数。期望零时也须有实际访问记录。 |
+| `loop_entries` | 逐项登记 `function`、从零开始的 `arg` 和该参数的 `values`。核对实参的多重集合，可以用整数检查具体值，用 `"symbolic"` 检查仍由符号表示的值。 |
+| `decided_read_ite_refs` | 读地址和读回值中，以当前显式活动条件可判定的 ITE 数。须有实际读样本和完整遍历。具体读值也可得到零，因此需要结合样本和条件计数解释结果。 |
+| `round_guard`、`max_round_guard_ratio` | 指定 `function`、从零开始的轮次参数 `arg` 和按顺序排列的 `rounds`，并给出比值上限。同一父调用内按轮记录观测次数，取路径断言 DAG 节点数的最大值，再除以该调用的首轮最大值。要求至少一组完整的轮次，不完整的组也保存在结果中。 |
+| `tail_function_calls` | 覆盖 `tail_function` 缺省使用完成路径数的期望，分别登记 `off` 和 `merged` 两个调用次数。 |
+| `symbolic_loop_report` | 只读 IR 的静态报告，登记 `function`、`line`、`symbol`。两种位宽、两种配置和三种模式都运行 `--merge-diagnostics loop-report`，校验诊断和完成记录。此类场景没有执行路径数。 |
+
+将已知能力缺口登记到具体模式和检查项。可以省略 `profile` 或 `bitvector`，覆盖该维度的所有取值。同一格的同一个检查项只登记一次。
+
+```toml
+[[capability_xfails]]
+mode = "recursive"
+profile = "long"
+bitvector = 64
+checks = { loop_entries = "R3：循环次数实参仍为符号值" }
+```
+
+其他可登记的检查项包括 `expect_paths`、已有守卫规格的 `shape`、`tail_function` 和表中的直接观测字段。有限执行场景的 `off` 必须通过。任一未登记的断言失败、语义差异、观测缺失或工具故障使该格 FAIL。已登记的检查转为通过时，该格为 XPASS，即便另一项已登记的检查仍有缺口。若两种合并策略仅因已登记且实测命中的叶数差距得到不同分组，各自按所在格的断言判断。
+
 ## 路径 JSON
 
 运行器使用 `--dump-paths <文件> --scenario-observations` 导出观测。同一条路径中的新增字段与外层 `guard_smtlib` 共用 SMT-LIB 符号。
@@ -93,13 +118,13 @@ python3 -m unittest discover -s test/path-merge
 | --- | --- |
 | PASS | 性质、观测、路径数和适用的守卫断言均通过。 |
 | FAIL | 编译、执行、求解、语义、两策略分组一致性或普通场景断言失败。 |
-| XFAIL | 已标记的合并模式只在路径数或形状上失败。其语义和两策略一致性已核对。 |
-| XPASS | 已标记的合并模式全部通过。更新标记后再运行。 |
+| XFAIL | 场景格只在标记的能力检查上失败。既有场景的标记适用于合并模式的路径数或形状。 |
+| XPASS | 标记的能力检查已通过。L 组按检查项检测，其余场景核对整个合并模式。 |
 | TODO | 仅显示原因，跳过编译和执行。 |
 
 整次运行存在 FAIL 或 XPASS 时退出 1。入口参数或必需工具文件有误时退出 2。Markdown 可用于逐场景审阅，其中包含源码、预期、实测和诊断。
 
-输出目录按场景保留 Sail 日志和 IR，按位宽、配置、模式保留配置、日志、路径和计数 JSON。`results.json` 汇总每次被测执行的区域尝试数和原生 Z3 检查数。计数覆盖执行器及完成路径的可行性检查，Python 和 Ruby 重放的 Z3 调用在独立进程中。计数仅供诊断。
+输出目录按场景保留 Sail 日志和 IR，按位宽、配置、模式保留配置、日志、路径和计数 JSON。`results.json` 汇总每次被测执行的区域尝试数和原生 Z3 检查数。L 组还保存已登记的能力缺口、实测断言差异及循环观测。计数覆盖执行器及完成路径的可行性检查，Python 和 Ruby 重放的 Z3 调用在独立进程中。执行计数仅供诊断。
 
 ## 场景索引
 

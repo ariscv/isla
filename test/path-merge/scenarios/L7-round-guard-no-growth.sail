@@ -1,0 +1,68 @@
+// --- TOML
+// sequential_ram = true
+// title = "四轮“检查→写→读表”，任一轮检查失败即退出：后轮守卫不随轮数增长"
+// intent = "R6＋R7：模仿 STORE 写根的逐段 PMP 检查、写入与后段页表读。每轮先在 step 中用四项符号配置检查地址，成功写一个字节，失败不写。调用方失败即返回，成功才读表，并用读值计算下一轮地址。后轮的守卫和表达式规模应与首轮同量级。"
+// inputs = { path_cfg = 4 }
+// expect_paths_unmerged = 5
+// expect_paths_merged = 1
+// symbolic_loop_decisions = 0
+// decided_read_ite_refs = 0
+// round_guard = { function = "step", arg = 0, rounds = [0, 1, 2, 3] }
+// max_round_guard_ratio = 1.5
+// must_merge = "step 的成功和失败汇合。rounds 的四个失败出口与成功出口也汇合，写事件带守卫。"
+// must_not_merge = "成功继续的一侧不携带“前轮失败”一侧的合并选择。"
+// expected_outcomes = [
+//   { input = [0], values = { out_value = "#b000" }, writes = [] },
+//   { input = [1], values = { out_value = "#b001" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }] },
+//   { input = [2], values = { out_value = "#b000" }, writes = [] },
+//   { input = [3], values = { out_value = "#b010" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }, { address = "0x8001", bytes = 1, data = "0x02" }] },
+//   { input = [4], values = { out_value = "#b000" }, writes = [] },
+//   { input = [5], values = { out_value = "#b001" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }] },
+//   { input = [6], values = { out_value = "#b000" }, writes = [] },
+//   { input = [7], values = { out_value = "#b011" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }, { address = "0x8001", bytes = 1, data = "0x02" }, { address = "0x8002", bytes = 1, data = "0x03" }] },
+//   { input = [8], values = { out_value = "#b000" }, writes = [] },
+//   { input = [9], values = { out_value = "#b001" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }] },
+//   { input = [10], values = { out_value = "#b000" }, writes = [] },
+//   { input = [11], values = { out_value = "#b010" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }, { address = "0x8001", bytes = 1, data = "0x02" }] },
+//   { input = [12], values = { out_value = "#b000" }, writes = [] },
+//   { input = [13], values = { out_value = "#b001" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }] },
+//   { input = [14], values = { out_value = "#b000" }, writes = [] },
+//   { input = [15], values = { out_value = "#b100" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }, { address = "0x8001", bytes = 1, data = "0x02" }, { address = "0x8002", bytes = 1, data = "0x03" }, { address = "0x8003", bytes = 1, data = "0x04" }] },
+// ]
+// ---
+default Order dec
+$include <prelude.sail>
+
+val store = {c: "platform_write_mem"} : (unit, int, bits(64), int(1), bits(8)) -> bool
+val load = {c: "platform_read_mem"} : (unit, int, bits(64), int(1)) -> bits(8)
+register path_cfg : bits(4)
+register out_value : bits(3)
+
+function check(addr : bits(64)) -> bool = {
+  foreach (j from 0 to 3) {
+    if addr[1 .. 0] == get_slice_int(2, j, 0) & path_cfg[j] == bitone then return true
+  };
+  false
+}
+
+function step(i : range(0, 3), addr : bits(64)) -> bool =
+  if check(addr) then {
+    let _ = store((), 64, addr, 1, get_slice_int(8, i + 1, 0));
+    true
+  } else false
+
+function rounds() -> bits(3) = {
+  var addr : bits(64) = 0x0000000000008000;
+  foreach (i from 0 to 3) {
+    if not_bool(step(i, addr)) then return get_slice_int(3, i, 0);
+    let entry = load((), 64, 0x0000000000008000, 1);
+    addr = addr + sail_zero_extend(entry, 64)
+  };
+  0b100
+}
+
+function prop(cfg : bits(4)) -> bool = {
+  path_cfg = cfg;
+  out_value = rounds();
+  true
+}

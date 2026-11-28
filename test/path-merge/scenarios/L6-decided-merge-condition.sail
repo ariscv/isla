@@ -1,0 +1,46 @@
+// --- TOML
+// sequential_ram = true
+// title = "按结果标签分支后，已定的成功／失败合并条件不再留在 RAM 里"
+// intent = "R6：输入低位独立选择成功或失败，高位选择成功时的写入数据。调用方按 Ok 标签进入成功臂后，读回同一地址并记录返回负载。读回值定义应收回已经确定的成功选择；高位仍能选择两种数据。"
+// inputs = { path_x = 2 }
+// registers = ["out_payload"]
+// expect_paths_unmerged = 3
+// expect_paths_merged = 1
+// decided_read_ite_refs = 0
+// must_merge = "step 的三种出口在函数出口合并；调用方两臂再合并。"
+// expected_outcomes = [
+//   { input = [0], values = { out_value = "#x00", out_payload = "#x00" }, writes = [] },
+//   { input = [1], values = { out_value = "#x11", out_payload = "#x11" }, writes = [{ address = "0x3000", bytes = 1, data = "0x11" }] },
+//   { input = [2], values = { out_value = "#x00", out_payload = "#x00" }, writes = [] },
+//   { input = [3], values = { out_value = "#x22", out_payload = "#x22" }, writes = [{ address = "0x3000", bytes = 1, data = "0x22" }] },
+// ]
+// ---
+default Order dec
+$include <prelude.sail>
+
+val store = {c: "platform_write_mem"} : (unit, int, bits(64), int(1), bits(8)) -> bool
+val load = {c: "platform_read_mem"} : (unit, int, bits(64), int(1)) -> bits(8)
+register path_x : bits(2)
+register out_value : bits(8)
+register out_payload : bits(8)
+
+union step_result = { StepOk : bits(8), StepErr : unit }
+
+function step(x : bits(2)) -> step_result = {
+  if x[0] == bitone then {
+    let data : bits(8) = if x[1] == bitone then 0x22 else 0x11;
+    let _ = store((), 64, 0x0000000000003000, 1, data);
+    StepOk(data)
+  } else StepErr()
+}
+
+function prop(x : bits(2)) -> bool = {
+  path_x = x;
+  let (value, payload) : (bits(8), bits(8)) = match step(x) {
+    StepOk(data) => (load((), 64, 0x0000000000003000, 1), data),
+    StepErr() => (0x00, 0x00)
+  };
+  out_value = value;
+  out_payload = payload;
+  value == payload
+}
