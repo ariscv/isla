@@ -2,6 +2,7 @@
 pub(crate) mod call_census;
 pub mod memory_stats;
 pub mod merge_diagnostics;
+pub(crate) mod merge_scan;
 pub(crate) mod merge_timing;
 #[cfg(test)]
 mod merge_timing_tests;
@@ -138,6 +139,7 @@ pub struct ExecutionStats {
     filtered_match_failures: FilterCounts,
     snapshot_symbols: Mutex<Option<(Vec<String>, Vec<String>)>>,
     merge: Mutex<MergeStats>,
+    merge_scans: merge_scan::Scans,
     forks: Mutex<HashMap<(Name, SourceLoc), usize>>,
     rejections: Mutex<HashMap<RejectSite, usize>>,
 }
@@ -155,6 +157,7 @@ impl ExecutionStats {
             filtered_match_failures: FilterCounts::default(),
             snapshot_symbols: Mutex::new(None),
             merge: Mutex::new(MergeStats::default()),
+            merge_scans: merge_scan::Scans::default(),
             forks: Mutex::new(HashMap::new()),
             rejections: Mutex::new(HashMap::new()),
         }
@@ -284,6 +287,7 @@ impl ExecutionStats {
         let mut merge = self.merge.lock().unwrap();
         let rules = merge.rules.keys().map(|index| (*index, RuleStats::default())).collect();
         *merge = MergeStats { rules, ..MergeStats::default() };
+        self.merge_scans.reset();
         self.forks.lock().unwrap().clear();
         self.rejections.lock().unwrap().clear();
     }
@@ -322,6 +326,14 @@ impl ExecutionStats {
     pub(super) fn merge_cache_hit(&self) {
         if self.enabled {
             self.merge.lock().unwrap().negative_cache_hits += 1;
+        }
+    }
+    pub(crate) fn measure_merge_scan(&self, kind: merge_scan::Kind) -> merge_scan::Measurement<'_> {
+        self.merge_scans.measure(self.enabled, kind)
+    }
+    pub(super) fn record_merge_scan(&self, kind: merge_scan::Kind, items: usize) {
+        if self.enabled {
+            self.merge_scans.record(kind, items);
         }
     }
     pub(super) fn merge_rejected(&self, function: Name, branch_pc: usize, error: &crate::error::ExecError) {
@@ -396,6 +408,9 @@ impl ExecutionStats {
             if let Some(Value::Object(counts)) = counts {
                 stats.as_object_mut().unwrap().extend(counts);
             }
+        }
+        if self.enabled {
+            stats["full_scans"] = self.merge_scans.json();
         }
         stats["concrete_values"] = super::concrete_values::snapshot();
         stats

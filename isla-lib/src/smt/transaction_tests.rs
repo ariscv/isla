@@ -281,7 +281,7 @@ fn nested_region_groups_remain_owned_by_the_parent_until_publication() {
         let b = solver.new_logical_arm(Some(parent));
         solver.with_logical_arm(a, |s| s.cycle_count());
         solver.with_logical_arm(b, |s| s.add_event(Event::Instr(Val::I64(2))));
-        assert!(solver.commit_region_groups(&[a, b]).is_none());
+        assert!(solver.commit_region_groups(&[a, b], &crate::executor::stats::ExecutionStats::new(false)).is_none());
         assert_eq!(solver.transaction_depth(), 1);
         assert!(solver.trace.head.is_empty());
         assert_eq!(solver.with_logical_arm(a, |s| s.arm_error_snapshot(a).0).cycles, 2);

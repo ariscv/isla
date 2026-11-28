@@ -549,7 +549,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 内层各组保留逻辑臂身份，供父层继续执行和回滚。发布独立迹需要关闭全部保存点。
-    pub(crate) fn commit_region_groups(&mut self, arms: &[LogicalArm]) -> Option<Vec<RegionGroupEffects<B>>> {
+    pub(crate) fn commit_region_groups(
+        &mut self,
+        arms: &[LogicalArm],
+        stats: &crate::executor::stats::ExecutionStats,
+    ) -> Option<Vec<RegionGroupEffects<B>>> {
         let savepoint = self.savepoints.last().expect("交付汇合组必须位于保存点内");
         if savepoint.token.has_parent {
             self.commit_transaction();
@@ -557,7 +561,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         assert!(!savepoint.order_register_reads && savepoint.guard.is_none(), "组迹从无条件区域入口分离");
         let prefix = savepoint.token.head_len;
-        let groups = arms.iter().map(|arm| self.project_logical_arm(*arm)).collect();
+        let groups = arms.iter().map(|arm| self.project_logical_arm(*arm, stats)).collect();
         self.commit_transaction();
         self.remove_published_suffix(prefix);
         self.trace.head.truncate(prefix);
@@ -568,17 +572,30 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         Some(groups)
     }
 
-    fn project_logical_arm(&self, arm: LogicalArm) -> RegionGroupEffects<B> {
+    fn project_logical_arm(
+        &self,
+        arm: LogicalArm,
+        stats: &crate::executor::stats::ExecutionStats,
+    ) -> RegionGroupEffects<B> {
+        let mut scan = stats.measure_merge_scan(crate::executor::stats::merge_scan::Kind::GroupTrace);
         let mut events = Vec::new();
-        let cycles = self.visit_logical_arm(arm, |_, event, guard| events.push((guard.cloned(), event.clone())));
+        let (cycles, inspected) =
+            self.visit_logical_arm(arm, |_, event, guard| events.push((guard.cloned(), event.clone())));
+        scan.items = inspected;
         RegionGroupEffects { events, cycles }
     }
 
     /// 冻结或发布的迹包含逻辑臂的共同前缀，周期也从已发布迹的末尾起算。
-    fn visit_logical_arm(&self, arm: LogicalArm, mut visit: impl FnMut(usize, &Event<B>, Option<&Exp<Sym>>)) -> i128 {
+    fn visit_logical_arm(
+        &self,
+        arm: LogicalArm,
+        mut visit: impl FnMut(usize, &Event<B>, Option<&Exp<Sym>>),
+    ) -> (i128, usize) {
         assert_eq!(self.transaction_events.len(), self.transaction_event_guards.len());
         let mut cycles = self.savepoints.first().expect("投影必须处于区域事务中").cycles;
         let mut reads = self.project_register_reads(Some(arm));
+        // 投影读取先扫描一次，找到读取后再扫描一次定位。随后发布遍历一次。
+        let inspected = self.transaction_events.len() * (2 + usize::from(!reads.is_empty()));
         for (index, ((event, guard), (selected, cycle, read))) in self
             .transaction_events
             .iter()
@@ -595,7 +612,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 visit(index, event, guard.as_ref());
             }
         }
-        cycles
+        (cycles, inspected)
     }
 
     pub(crate) fn add_region_register_read(&mut self, event: Event<B>, occurrence: usize) {
@@ -745,7 +762,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut guards = Vec::new();
         let mut offset = 0;
         let mut memory_index = prefix.memory_events_before_arm;
-        let cycles = self.visit_logical_arm(arm, |index, event, guard| {
+        let (cycles, _) = self.visit_logical_arm(arm, |index, event, guard| {
             selected[index] = true;
             let memory = event.is_memory_read_or_write();
             if let Some(guard) = guard {

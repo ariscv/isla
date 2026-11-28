@@ -690,12 +690,17 @@ impl<B: BV> FunctionRegions<B> {
     /// 用结构化错误返回。只识别结构，不判断该 Jump 在运行时是否为符号值。
     /// 返回共享句柄，持有外层区域时仍可查询内层；不复制节点集和活跃性集合。
     pub fn region(&mut self, branch_pc: usize) -> Result<Arc<Region>, RegionRejection> {
+        self.region_with_cache_hit(branch_pc).0
+    }
+
+    pub(crate) fn region_with_cache_hit(&mut self, branch_pc: usize) -> (Result<Arc<Region>, RegionRejection>, bool) {
         assert!(branch_pc < self.instrs.len(), "区域入口 pc 越界");
-        if !self.regions.contains_key(&branch_pc) {
+        let cache_hit = self.regions.contains_key(&branch_pc);
+        if !cache_hit {
             let result = self.compute_region(branch_pc).map(Arc::new);
             self.regions.insert(branch_pc, result);
         }
-        self.regions[&branch_pc].clone()
+        (self.regions[&branch_pc].clone(), cache_hit)
     }
 
     fn compute_region(&self, branch_pc: usize) -> Result<Region, RegionRejection> {
