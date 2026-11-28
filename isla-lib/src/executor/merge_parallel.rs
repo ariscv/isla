@@ -50,6 +50,7 @@ pub(super) fn enumerate<B: BV>(
     consume: &SampleConsumer<'_, B>,
     complete: Option<&ClassConsumer<'_>>,
     retain_solutions: bool,
+    witness_seed: Option<u64>,
     guard_catalog: bool,
 ) -> Result<Value, ExecError> {
     use Formula::*;
@@ -203,6 +204,7 @@ pub(super) fn enumerate<B: BV>(
                         &|_, _, _, _, _| unreachable!(),
                         None,
                         true,
+                        None,
                         Some(&partitions[index]),
                         None,
                         streaming || guard_catalog,
@@ -243,6 +245,7 @@ pub(super) fn enumerate<B: BV>(
                             if streaming { stream_consume } else { consume },
                             complete,
                             retain_solutions,
+                            witness_seed,
                             Some(&partitions[index]),
                             Some(&selected),
                             false,

@@ -550,7 +550,7 @@ fn isla_main() -> i32 {
     opts.optopt(
         "",
         "witness-randomization",
-        "solve-state 的 gen 代表值随机化，接受 off、auto 或固定随机种子",
+        "solve-state 的 gen 代表值及样本导出随机化，接受 off、auto 或固定随机种子",
         "<mode>",
     );
     opts.optopt("", "trace-output", "ftrace/btrace 的输出文件；与 --itrace 共用时路径须一致", "<path>");

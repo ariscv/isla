@@ -319,7 +319,7 @@ mod witness_shadow;
 pub(crate) use logical_arm::LogicalArm;
 pub use transaction::SolverTransaction;
 use transaction::{DeclarationUndo, SolverSavepoint};
-pub use witness::WitnessRandomization;
+pub use witness::{sample_witness_seed, WitnessRandomization};
 mod dependencies;
 pub mod smtlib;
 mod tactic;
@@ -3037,23 +3037,31 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub fn new(ctx: &'ctx Context) -> Self {
-        Self::new_with_symbol_namer(ctx, Z3SymbolNamer::Integer, None)
+        Self::new_with_symbol_namer(ctx, Z3SymbolNamer::Integer, None, false)
     }
 
     /// 为可复现的投影枚举显式设置种子；普通 Default 执行保留 Z3 默认参数。
     pub(crate) fn new_seeded(ctx: &'ctx Context, seed: u32) -> Self {
-        Self::new_with_symbol_namer(ctx, Z3SymbolNamer::Integer, Some(seed))
+        Self::new_with_symbol_namer(ctx, Z3SymbolNamer::Integer, Some(seed), false)
     }
 
-    fn new_with_symbol_namer(ctx: &'ctx Context, symbol_namer: Z3SymbolNamer, seed: Option<u32>) -> Self {
+    fn new_with_symbol_namer(
+        ctx: &'ctx Context,
+        symbol_namer: Z3SymbolNamer,
+        seed: Option<u32>,
+        random_phase: bool,
+    ) -> Self {
         #[cfg(test)]
         REPLAY_SOLVERS.set(REPLAY_SOLVERS.get() + 1);
         let config = SMT_CONFIG.get().expect("SMT 尚未初始化，请在程序启动时调用 smt::configure_tastic");
         unsafe {
             // Default 使用原生 solver，其余策略仍显式指定 tactic；均不按 logic 限制枚举支持。
             let seed = seed.or_else(|| (config.tactic != Tactic::Default).then(fresh_random_seed));
-            let z3_solver =
-                new_z3_solver(ctx.z3_ctx, config.tactic.as_c_str(), seed.map(|value| (config.seed_param, value)));
+            let z3_solver = if random_phase {
+                witness::random_phase_solver(ctx, seed.unwrap())
+            } else {
+                new_z3_solver(ctx.z3_ctx, config.tactic.as_c_str(), seed.map(|value| (config.seed_param, value)))
+            };
 
             Solver {
                 ctx,

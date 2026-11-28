@@ -1798,7 +1798,17 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         cache.loaded = Some(loaded);
         let proceed = isla_lib::executor::program_control::reason().is_none();
         if let Some(session) = samples.fuzz.as_ref().filter(|_| proceed) {
-            super::fuzz::run(session, paths, shared_state, target, num_threads, 0.0, cache, execution_limits);
+            super::fuzz::run(
+                session,
+                paths,
+                shared_state,
+                target,
+                num_threads,
+                0.0,
+                cache,
+                execution_limits,
+                samples.witness_randomization_seed,
+            );
         } else if let Some(checker) = samples.resident.as_ref().filter(|_| proceed) {
             super::resident::run(
                 paths,
@@ -1829,6 +1839,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                     execution_limits,
                     samples.writer.as_ref(),
                     samples.checker.as_ref(),
+                    samples.witness_randomization_seed,
                 )?;
             }
         }
@@ -2365,22 +2376,22 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                                     },
                                     if grouped { Some(&complete_class) } else { None },
                                     samples.retain_solutions,
+                                    samples.writer.as_ref().and(samples.witness_randomization_seed),
                                 )
                                 .expect("完成路径的合并枚举失败");
                             if let Some(writer) = &samples.writer {
                                 // 未启动投影枚举时，每条终态路径输出一份原路径模型作为代表。
                                 if merge_enumeration.is_none() && writer.stop_reason().is_none() {
-                                    match solver.check_sat(SourceLoc::unknown()) {
-                                        isla_lib::smt::SmtResult::Sat => (),
-                                        result => panic!("样本导出必须有完整模型：{result:?}"),
-                                    }
-                                    let mut model = Model::new(&mut solver);
-                                    let mut sample = sample_path
-                                        .materialize(&mut model, shared_state, mode, frame.path_signature(), None)
-                                        .expect("样本物化失败");
-                                    sample.isa_state =
-                                        super::samples::isa_state(target, &sample, &mut model, shared_state)
-                                            .expect("样本前置状态物化失败");
+                                    let sample = super::samples::concretize_path_sample(
+                                        &sample_path,
+                                        &mut solver,
+                                        shared_state,
+                                        target,
+                                        mode,
+                                        frame.path_signature(),
+                                        samples.witness_randomization_seed,
+                                    )
+                                    .expect("样本具体化失败");
                                     let accepted = writer.append(output_path.unwrap(), 0, &[], sample);
                                     if grouped && accepted {
                                         writer.finish_class(
@@ -3242,6 +3253,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
             exploration_seconds,
             cache,
             execution_limits,
+            samples.witness_randomization_seed,
         );
     } else if samples.path_cache.write.is_some() {
         let mut paths = resident_paths.into_inner().unwrap();
@@ -3452,6 +3464,7 @@ mod tests {
                 },
                 None,
                 false,
+                None,
             )
             .unwrap()
             .unwrap();

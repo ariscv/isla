@@ -2,11 +2,14 @@
 use super::target::Target;
 use isla_lib::bitvector::BV;
 use isla_lib::config::{MergeEnumerationConfig, MergeEnumerationMode, SampleOutputConfig, SampleOutputFormat};
+use isla_lib::error::ExecError;
 use isla_lib::executor::samples::outputs::SampleOutputs;
-use isla_lib::executor::samples::{SampleChecker, SamplePath};
+use isla_lib::executor::samples::{Sample, SampleChecker, SamplePath};
 use isla_lib::executor::LocalFrame;
 use isla_lib::ir::{SharedState, Val};
 use isla_lib::register::RegisterBindings;
+use isla_lib::smt::{sample_witness_seed, Config, Context, Model, Solver};
+use isla_lib::source_loc::SourceLoc;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -196,14 +199,14 @@ impl SampleSession {
 /// 从真实完成检查点导出，现场帧和缓存使用同一守卫枚举器。
 pub fn export_cached_path<B: BV>(
     path: &super::resident::ResidentPath<B>,
-    solver: &mut isla_lib::smt::Solver<B>,
+    solver: &mut Solver<B>,
     shared: &SharedState<B>,
     target: &dyn Target<B>,
     limits: &isla_lib::executor::ExecutionLimits,
     writer: Option<&SampleOutputs>,
     checker: Option<&SampleChecker>,
-) -> Result<Option<serde_json::Value>, isla_lib::error::ExecError> {
-    use isla_lib::error::ExecError;
+    witness_seed: Option<u64>,
+) -> Result<Option<serde_json::Value>, ExecError> {
     use isla_lib::executor::{MergeEnumeration, TaskState};
     if let Some(checker) = checker {
         checker.check_path_with_judge(&path.path, solver, shared, path.signature, &path.records, |sample, model| {
@@ -242,18 +245,11 @@ pub fn export_cached_path<B: BV>(
         },
         if writer.grouped() { Some(&complete) } else { None },
         false,
+        witness_seed,
     )?;
     // 关闭枚举时只输出每条缓存路径的一个模型。judge 已使用上方的原路径约束。
     if enumeration.is_none() && writer.stop_reason().is_none() {
-        assert_eq!(
-            solver.check_sat(isla_lib::source_loc::SourceLoc::unknown()),
-            isla_lib::smt::SmtResult::Sat,
-            "缓存完成路径必须可满足"
-        );
-        let mut model = isla_lib::smt::Model::new(solver);
-        model.set_complete_model(true);
-        let mut sample = path.path.materialize(&mut model, shared, "merge", path.signature, None)?;
-        sample.isa_state = isa_state(target, &sample, &mut model, shared)?;
+        let sample = concretize_path_sample(&path.path, solver, shared, target, "merge", path.signature, witness_seed)?;
         let accepted = writer.append(output_path, 0, &[], sample);
         if writer.grouped() && accepted {
             writer.finish_class(
@@ -266,6 +262,40 @@ pub fn export_cached_path<B: BV>(
     writer
         .finish_path(output_path, enumeration.as_ref().is_some_and(|value| value["path_truncated"].as_bool().unwrap()));
     Ok(enumeration)
+}
+
+/// 未枚举时，现场终态和缓存路径都只具体化一个代表。
+pub(super) fn concretize_path_sample<B: BV>(
+    path: &SamplePath<B>,
+    solver: &mut Solver<B>,
+    shared: &SharedState<B>,
+    target: &dyn Target<B>,
+    mode: &str,
+    signature: u64,
+    witness_seed: Option<u64>,
+) -> Result<Sample, ExecError> {
+    let concretize = |solver: &mut Solver<B>, seed| {
+        assert!(solver.check_sat(SourceLoc::unknown()).is_sat()?, "完成路径必须可满足");
+        if let Some(seed) = seed {
+            solver.fill_unassigned_witness(seed)?;
+        }
+        let mut model = Model::new(solver);
+        let mut sample = path.materialize(&mut model, shared, mode, signature, None)?;
+        sample.isa_state = isa_state(target, &sample, &mut model, shared)?;
+        Ok(sample)
+    };
+    if let Some(seed) = witness_seed {
+        let seed = sample_witness_seed(seed, signature, 0, 0);
+        let mut config = Config::new();
+        config.solver_options = Default::default();
+        let context = Context::new(config);
+        let mut representative_solver = Solver::new_for_randomized_witness(&context, seed);
+        for event in solver.trace().to_vec().into_iter().rev() {
+            representative_solver.add_event(event.clone());
+        }
+        return concretize(&mut representative_solver, Some(seed));
+    }
+    concretize(solver, None)
 }
 
 pub fn path<B: BV>(
