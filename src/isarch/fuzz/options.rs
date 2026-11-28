@@ -1,6 +1,35 @@
 //! 公共命令选项与模式约束。
 use std::path::PathBuf;
 
+/// 测试程序的本机构建选项；由差分执行器传入 L1。
+#[derive(Clone, Debug)]
+pub struct TestcaseOptions {
+    pub compiler: PathBuf,
+    pub entry_mode: super::testcase::EntryMode,
+}
+
+impl Default for TestcaseOptions {
+    fn default() -> Self {
+        Self { compiler: "riscv64-unknown-elf-gcc".into(), entry_mode: super::testcase::EntryMode::Mprv }
+    }
+}
+
+impl TestcaseOptions {
+    pub fn parse(matches: &getopts::Matches) -> Result<Self, String> {
+        Ok(Self {
+            compiler: matches
+                .opt_str("testcase-compiler")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| Self::default().compiler),
+            entry_mode: match matches.opt_str("testcase-entry-mode").as_deref() {
+                None | Some("mprv") => super::testcase::EntryMode::Mprv,
+                Some("s") => super::testcase::EntryMode::S,
+                Some(_) => return Err("testcase-entry-mode 必须为 mprv 或 s".into()),
+            },
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Mode {
     JudgeOnly,
