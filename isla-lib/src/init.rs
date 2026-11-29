@@ -432,6 +432,41 @@ fn zmultiply(zlow, za, zb) {
         );
     }
 
+    #[test]
+    fn configured_function_replacement_builds_source_mask() {
+        let model = r#"
+            register zPC : %i64
+            val zmask = "isla_init_mask" : (%i, %i, %i, %i, %bv) -> %bv
+            val zsource : (%i, %i, %i, %i, %bv) -> %bv
+            fn zsource(zn, zstart, zend, zreal, zvm) {
+                return = 0x00;
+                end;
+            }
+        "#;
+        let replacement = r#"
+[function_replacements]
+source = """
+fn zsource(zn, zstart, zend, zreal, zvm) {
+    return = zmask(zn, zstart, zend, zreal, zvm);
+    end;
+}
+"""
+"#;
+        for (start, end, real, mask, expected) in
+            [(1, 4, 4, 0xff, 0x0e), (0, 3, 8, 0x55, 0x05), (3, 7, 8, 0x55, 0x50), (0, -1, 8, 0xff, 0x00)]
+        {
+            assert_eq!(
+                run_configured_bits(
+                    model,
+                    replacement,
+                    "zsource",
+                    &[Val::I128(8), Val::I128(start), Val::I128(end), Val::I128(real), bits(mask)],
+                ),
+                bits(expected)
+            );
+        }
+    }
+
     fn bits(value: u64) -> Val<B64> {
         Val::Bits(B64::new(value, 8))
     }

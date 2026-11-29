@@ -104,6 +104,39 @@ fn zmult_to_bits_half(zl, zsign1, zsign2, zrs1_bits, zrs2_bits, zresult_part) {
 }
 """
 
+# 沿用 Sail 的参数检查和元素区间计算，复用已有整掩码原语。
+init_masked_source = """
+fn zinit_masked_source(znum_elem, zLMUL_pow, zvm_val) {
+    zz40 : %unit;
+    zz40 = zassert_vector_num_elem(znum_elem);
+    zz41 : %unit;
+    zz41 = zassert_lmul_pow(zLMUL_pow);
+    zz42 : %i;
+    zz42 = zget_start_element(());
+    zz43 : %i;
+    zz43 = zget_end_element(());
+    zz46 : %i;
+    zz47 : %bool;
+    zz47 = zgteq_int(zLMUL_pow, 0 : %i128);
+    jump zz47 goto 18;
+    zz410 : %i;
+    zz410 = zsub_atom(0 : %i128, zLMUL_pow);
+    zz49 : %i;
+    zz49 = zpow2(zz410);
+    zz46 = zquot_positive_round_zzero(znum_elem, zz49);
+    goto 19;
+    zz46 = znum_elem;
+    zz412 : %bool;
+    zz412 = zgteq_int(znum_elem, zz46);
+    zz413 : %unit;
+    zz413 = $zsail_assert(zz412, "init_masked_source: num_elem >= real_num_elem");
+    zz44 : %bv;
+    zz44 = zisla_init_mask(znum_elem, zz42, zz43, zz46, zvm_val);
+    return = zOkzIbzCuzK(zz44);
+    end;
+}
+"""
+
 # PMP 数组无模型初始化、无默认值，读取时自然创建符号值。
 # 不依赖当前被注释的 apply_symbolic_pmp_to_registers 钩子。
 [symbolic_registers]
