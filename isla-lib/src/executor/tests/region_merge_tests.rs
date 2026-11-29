@@ -7231,3 +7231,37 @@ fn early_return_does_not_duplicate_shared_continuation() {
         assert!(merged[0].records.iter().any(|record| record.join == crate::ir::regions::RegionPoint::Instruction(4)));
     });
 }
+
+#[test]
+fn pessimistic_assertion_after_standard_root_join_uses_original_paths() {
+    if !run_in_diagnostics_process(concat!(
+        module_path!(),
+        "::pessimistic_assertion_after_standard_root_join_uses_original_paths"
+    )) {
+        return;
+    }
+    crate::config::RegionOptions { defer_exit_check: true, ..Default::default() }.configure();
+    let shared = empty_shared_state();
+    let selected = test_name(2721);
+    let checked = test_name(2722);
+    let program = vec![
+        Instr::Decl(selected, Ty::Bool, info()),
+        Instr::Decl(checked, Ty::Unit, info()),
+        Instr::Jump(input(0), 5, info()),
+        Instr::Copy(Loc::Id(selected), Exp::Bool(false), info()),
+        Instr::Goto(6),
+        Instr::Copy(Loc::Id(selected), Exp::Bool(true), info()),
+        Instr::PrimopBinary(
+            Loc::Id(checked),
+            primop::pessimistic_assert::<B64>,
+            Exp::Id(selected),
+            Exp::String("必须保留原路径的成功结果".into()),
+            info(),
+        ),
+        Instr::Copy(Loc::Id(RETURN), Exp::Id(selected), info()),
+        Instr::End,
+    ];
+    let ordinary = paths(program.clone(), &shared, 1, false);
+    let merged = paths(program, &shared, 1, true);
+    assert_eq!(equivalent_paths(&ordinary, &merged, 1, false), (1, 1));
+}

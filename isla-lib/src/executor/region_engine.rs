@@ -875,6 +875,28 @@ fn prepare_state<'ir, B: BV>(
     {
         return Err(incompatible());
     }
+    if base.region_execution.as_ref().unwrap().depth == 1 {
+        // 普通悲观断言按整条路径判定。汇合不得把一条成功成员扩大到失败域。
+        for instruction in &left.instrs[left.pc..] {
+            match instruction {
+                Instr::PrimopBinary(_, f, condition, _, _)
+                    if std::ptr::fn_addr_eq(*f, primop::pessimistic_assert::<B> as primop::Binary<B>)
+                        && !matches!(condition, Exp::Bool(true)) =>
+                {
+                    return Err(incompatible());
+                }
+                Instr::Jump(..)
+                | Instr::Goto(..)
+                | Instr::Call(..)
+                | Instr::End
+                | Instr::Arbitrary
+                | Instr::Exit(..) => {
+                    break;
+                }
+                _ => (),
+            }
+        }
+    }
     let mut merged = base.clone();
     let (left_ram, right_ram) = (left.memory.ram_version(), right.memory.ram_version());
     match (left_ram, right_ram) {
