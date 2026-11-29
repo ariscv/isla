@@ -10,7 +10,7 @@ fn transaction_definition_footprint_matches_events_without_rescanning() {
 
     let check = |solver: &Solver<B64>| {
         let (mut definitions, mut definition_nodes, mut assertion_nodes) = (0, 0, 0);
-        for event in &solver.transaction_events {
+        for event in solver.transaction_events.iter().map(Arc::as_ref) {
             match event {
                 Event::Smt(DefineConst(_, exp), ..) => {
                     definitions += 1;
@@ -970,11 +970,11 @@ fn smt_guarded_read_order_is_deferred_until_outer_publication() {
     solver.define_const(Not(Box::new(Var(sym))), SourceLoc::unknown());
     solver.add_event(Event::ReadReg(Name::from_u32(0), vec![], Val::Symbolic(sym)));
     solver.order_transaction_register_reads(inner);
-    assert!(matches!(solver.transaction_events[1], Event::Smt(DefineConst(..), ..)));
+    assert!(matches!(solver.transaction_events[1].as_ref(), Event::Smt(DefineConst(..), ..)));
     solver.commit_transaction();
     solver.order_transaction_register_reads(inner);
     solver.order_transaction_register_reads(outer);
-    assert!(matches!(solver.transaction_events[1], Event::Smt(DefineConst(..), ..)));
+    assert!(matches!(solver.transaction_events[1].as_ref(), Event::Smt(DefineConst(..), ..)));
     solver.commit_transaction();
     assert!(matches!(solver.trace.head[2], Event::ReadReg(..)));
     let events = solver.committed_transaction_events();
@@ -1299,6 +1299,57 @@ fn arm_error_snapshots_share_growing_transaction_prefix() {
         counts.push(unique.len());
     }
     assert_eq!(counts, [M + 4, M + 16, M + 64], "每个逻辑位置的事件在所有存活叶里只冻结一次");
+}
+
+#[test]
+fn nested_transactions_share_frozen_event_payloads_and_rewind() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let flag = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+    let root = solver.start_transaction();
+    let arm = solver.new_logical_arm(None);
+    solver.with_logical_arm(arm, |solver| {
+        let event = |label| Event::Instr(Val::I64(label));
+        for i in 0..65 {
+            solver.add_event(event(i));
+        }
+        let prefix = solver.arm_error_snapshot(arm).0;
+        let savepoint = solver.start_transaction();
+        let mut snapshots = vec![prefix];
+        for i in 65..68 {
+            solver.start_transaction_with_guard(Some(Var(flag)));
+            solver.add_event(event(i));
+            solver.commit_transaction();
+            assert_eq!(solver.transaction_event_guards[i as usize].as_deref(), Some(&Var(flag)));
+            snapshots.push(solver.arm_error_snapshot(arm).0);
+        }
+
+        let mut unique = HashSet::new();
+        for (i, point) in snapshots.iter().enumerate() {
+            let events = point.trace().as_ref().unwrap().local_events().collect::<Vec<_>>();
+            assert_eq!(events.len(), 65 + i);
+            for (j, event) in events.into_iter().enumerate() {
+                assert!(matches!(event, Event::Instr(Val::I64(label)) if *label == j as i64));
+                unique.insert(event as *const Event<B64>);
+            }
+        }
+        for i in 0..68 {
+            unique.insert(Arc::as_ptr(&solver.transaction_events[i]));
+        }
+        assert_eq!(unique.len(), 68, "父事务和各次交付只存一份共同事件载荷");
+
+        solver.rollback_transaction(savepoint);
+        assert_eq!(solver.transaction_events.len(), 65);
+        assert_eq!(solver.transaction_event_guards.len(), 65);
+        solver.add_event(event(99));
+        let old = snapshots.last().unwrap().trace().as_ref().unwrap();
+        assert!(matches!(old.local_events().nth(65), Some(Event::Instr(Val::I64(65)))));
+        assert!(matches!(solver.transaction_events[65].as_ref(), Event::Instr(Val::I64(99))));
+        assert!(solver.transaction_event_guards[65].is_none());
+    });
+    solver.rollback_transaction(root);
+    assert!(solver.transaction_events.is_empty());
 }
 
 #[test]

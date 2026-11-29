@@ -862,7 +862,7 @@ fn deferred_tag_obligation_uses_frozen_guard_and_keeps_assertion() {
             assert!(solver
                 .transaction_events
                 .iter()
-                .any(|e| matches!(e,Event::Smt(Def::Assert(exp),..) if exp == &test)));
+                .any(|e| matches!(e.as_ref(),Event::Smt(Def::Assert(exp),..) if exp == &test)));
             solver.add(Def::DefineConst(tag, choice(other)));
             solver.defer_assertion(test, info);
             assert_eq!(solver.deferred_assertions.as_ref().unwrap().arm.obligations.len(), 1);

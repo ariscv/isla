@@ -1,6 +1,7 @@
 //! 求解器保存点及事务交付。日志共用一个缓冲，各层保存自己的起始偏移。
 use super::*;
 use finite_domain::BUFFERED;
+use std::borrow::Borrow;
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::ops::Bound::{Excluded, Unbounded};
@@ -165,7 +166,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(crate) fn probe_transaction_snapshot(&self) -> serde_json::Value {
         let mut count = 0;
         let mut prefix = Vec::new();
-        for (index, event) in self.transaction_events.iter().enumerate() {
+        for (index, event) in self.transaction_events.iter().map(Arc::as_ref).enumerate() {
             if let Event::Smt(Def::Assert(exp), _, location) = event {
                 count += 1;
                 if prefix.len() < 4096 {
@@ -416,7 +417,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .transaction_events
             .drain(savepoint.events_len..)
             .zip(self.transaction_event_guards.drain(savepoint.events_len..))
-            .filter(|(event, _)| matches!(event, Event::Smt(Def::DefineEnum(..), ..)))
+            .filter(|(event, _)| matches!(event.as_ref(), Event::Smt(Def::DefineEnum(..), ..)))
             .collect();
         self.logical_arms.rewind(savepoint.logical_arms, savepoint.events_len);
         for (event, _) in enums {
@@ -431,7 +432,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if self.savepoints.is_empty() {
             // 查询前缀只供活动区域复用；回滚后不能让辅助solver继续持有废弃AST。
             self.region_query = None;
-            self.trace.head.append(&mut self.transaction_events);
+            self.trace.head.extend(self.transaction_events.drain(..).map(Arc::unwrap_or_clone));
             if let Some(footprint) = &mut self.transaction_footprint {
                 footprint.clear();
             }
@@ -459,7 +460,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 // 具体化数据可新增纯定义。新断言或事件意味着不能使用当前求解器代替指令前状态。
                 && self.transaction_events[fragment.events_len..]
                     .iter()
-                    .all(|event| matches!(event, Event::Smt(Def::DeclareConst(..) | Def::DefineConst(..), ..)))
+                    .all(|event| matches!(event.as_ref(), Event::Smt(Def::DeclareConst(..) | Def::DefineConst(..), ..)))
         })
     }
 
@@ -615,7 +616,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let assertions: Vec<_> = self
                 .transaction_events
                 .iter()
-                .filter_map(|event| match event {
+                .filter_map(|event| match event.as_ref() {
                     Event::Smt(Def::Assert(exp), ..) => Some(exp.clone()),
                     _ => None,
                 })
@@ -629,7 +630,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 .transaction_event_guards
                 .drain(..)
                 .map(|guard| guard.map(Arc::unwrap_or_clone))
-                .zip(self.transaction_events.iter().cloned())
+                .zip(self.transaction_events.iter().map(|event| event.as_ref().clone()))
                 .collect();
             let start = self.trace.head.len();
             self.trace.record_event_guards(
@@ -637,7 +638,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 &self.committed_transaction_events,
                 self.logical_arms.ordered_register_reads,
             );
-            self.trace.head.append(&mut self.transaction_events);
+            self.trace.head.extend(self.transaction_events.drain(..).map(Arc::unwrap_or_clone));
             if let Some(footprint) = &mut self.transaction_footprint {
                 footprint.clear();
             }
@@ -699,6 +700,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         for (index, ((event, guard), (selected, cycle, read))) in self
             .transaction_events
             .iter()
+            .map(Arc::as_ref)
             .zip(&self.transaction_event_guards)
             .zip(self.logical_arms.group_events(Some(arm)))
             .enumerate()
@@ -765,9 +767,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .zip(self.logical_arms.group_events(Some(arm)).skip(start))
             .map(|((event, guard), (selected, cycle, read))| {
                 // 死臂也可能定义存活义务引用的符号。未选中的非 SMT 事件需要原来的投影位置。
-                (selected || matches!(event, Event::Smt(..))).then(|| ArmSuffixEvent {
+                (selected || matches!(event.as_ref(), Event::Smt(..))).then(|| ArmSuffixEvent {
                     guard: guard.as_deref().cloned(),
-                    event: event.clone(),
+                    event: event.as_ref().clone(),
                     register_read_occurrence: read.map(|value| value.get() - 1),
                     ordered_register_read: read.is_some() && self.logical_arms.ordered_register_reads,
                     cycle,
@@ -787,6 +789,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         for (index, ((event, guard), (selected, _, occurrence))) in self
             .transaction_events
             .iter()
+            .map(Arc::as_ref)
             .zip(&self.transaction_event_guards)
             .zip(self.logical_arms.group_events(arm))
             .enumerate()
@@ -822,7 +825,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut projected = HashMap::with_capacity(selected.len());
         let mut next = 0;
         for (index, (event, (visible, _, read))) in
-            self.transaction_events.iter().zip(self.logical_arms.group_events(arm)).enumerate()
+            self.transaction_events.iter().map(Arc::as_ref).zip(self.logical_arms.group_events(arm)).enumerate()
         {
             if let Some((first, guard)) = selected.remove(&index) {
                 let position = if first >= next { first } else { index };
@@ -844,6 +847,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         for (index, ((event, guard), (visible, _, occurrence))) in self
             .transaction_events
             .iter()
+            .map(Arc::as_ref)
             .zip(&self.transaction_event_guards)
             .zip(self.logical_arms.group_events(arm))
             .enumerate()
@@ -1017,7 +1021,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 读取当前层可能随事务交付的内存写入。
     pub(crate) fn transaction_has_memory_writes(&self) -> bool {
         let start = self.savepoints.last().expect("检查事务效果需要活动保存点").events_len;
-        self.transaction_events[start..].iter().any(Event::is_memory_write)
+        self.transaction_events[start..].iter().map(Arc::as_ref).any(Event::is_memory_write)
     }
 
     /// 最近一次最外层提交的带条件事件，用于收集合并记录。新根事务或普通检查点发布后清空。
@@ -1041,7 +1045,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let g = crate::executor::stats::memory_stats::exp_stats(guard).0;
             let mut nodes = g * (self.transaction_events.len() - start);
             for event in &self.transaction_events[start..] {
-                if let Event::Smt(Def::Assert(exp), ..) = event {
+                if let Event::Smt(Def::Assert(exp), ..) = event.as_ref() {
                     nodes += g + crate::executor::stats::memory_stats::exp_stats(exp).0;
                 }
             }
@@ -1061,14 +1065,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         for (offset, (event, condition)) in
             self.transaction_events[start..].iter_mut().zip(&mut self.transaction_event_guards[start..]).enumerate()
         {
-            if let Event::Smt(Def::Assert(exp), attrs, _) = event {
-                // 新符号的定义可跨臂共享，且它的输入已先发布为声明或定义。
-                if !attrs.is_abbreviation() {
-                    let inner = std::mem::replace(exp, Exp::Bool(false));
-                    *exp = Exp::Or(Box::new(Exp::Not(Box::new(guard.clone()))), Box::new(inner));
-                    if let Some(footprint) = &mut self.transaction_footprint {
-                        footprint.wrap_assertion(start + offset, wrapper_nodes);
-                    }
+            // 新符号的定义可跨臂共享，且它的输入已先发布为声明或定义。
+            if matches!(event.as_ref(), Event::Smt(Def::Assert(_), attrs, _) if !attrs.is_abbreviation()) {
+                let Event::Smt(Def::Assert(exp), ..) = Arc::make_mut(event) else { unreachable!() };
+                let inner = std::mem::replace(exp, Exp::Bool(false));
+                *exp = Exp::Or(Box::new(Exp::Not(Box::new(guard.clone()))), Box::new(inner));
+                if let Some(footprint) = &mut self.transaction_footprint {
+                    footprint.wrap_assertion(start + offset, wrapper_nodes);
                 }
             }
             if let Some((last, combined)) = &previous {
@@ -1098,7 +1101,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let _ = &cost_scope;
         let timer = WorkTimer::start(WorkKind::BufferTranslate);
         assert_eq!(self.transaction_conditions.len(), self.transaction_condition_scopes.len(), "条件作用域必须对齐");
-        let buffered = self.transaction_events.iter().filter_map(|event| match event {
+        let buffered = self.transaction_events.iter().map(Arc::as_ref).filter_map(|event| match event {
             Event::Smt(Def::Assert(exp), ..) => Some(self.translate_exp(exp)),
             _ => None,
         });
@@ -1212,11 +1215,15 @@ fn disjoint_event_guards(left: Option<&Exp<Sym>>, right: Option<&Exp<Sym>>) -> b
 }
 
 // 既有读取整理算法；事件条件随事件一起移动，不能只重排主缓冲。
-fn order_register_reads<B: BV>(events: &mut Vec<Event<B>>, guards: &mut Vec<Option<Arc<Exp<Sym>>>>, start: usize) {
+fn order_register_reads<B: BV>(
+    events: &mut Vec<impl Borrow<Event<B>>>,
+    guards: &mut Vec<Option<Arc<Exp<Sym>>>>,
+    start: usize,
+) {
     // 非 SMT 事件是顺序屏障。读取只能越过 SMT 定义，并且必须位于所用符号定义之后。
     let mut position = start;
     for index in start..events.len() {
-        if let Event::ReadReg(_, _, value) = &events[index] {
+        if let Event::ReadReg(_, _, value) = events[index].borrow() {
             let mut symbols = value.symbolic_variables();
             if let Some(guard) = &guards[index] {
                 // 带条件读取也使用 guard 的符号，不能越过其声明或定义。
@@ -1224,7 +1231,7 @@ fn order_register_reads<B: BV>(events: &mut Vec<Event<B>>, guards: &mut Vec<Opti
             }
             let base = position;
             for (offset, definition) in events[base..index].iter().enumerate() {
-                if let Event::Smt(Def::DeclareConst(sym, _) | Def::DefineConst(sym, _), _, _) = definition {
+                if let Event::Smt(Def::DeclareConst(sym, _) | Def::DefineConst(sym, _), _, _) = definition.borrow() {
                     if symbols.contains(sym) {
                         position = base + offset + 1;
                     }
@@ -1235,7 +1242,7 @@ fn order_register_reads<B: BV>(events: &mut Vec<Event<B>>, guards: &mut Vec<Opti
             events.insert(position, event);
             guards.insert(position, guard);
             position += 1;
-        } else if !matches!(&events[index], Event::Smt(..)) {
+        } else if !matches!(events[index].borrow(), Event::Smt(..)) {
             position = index + 1;
         }
     }
@@ -1263,8 +1270,8 @@ impl<B: BV> Solver<'_, B> {
             bytes += point.guard.as_ref().map_or(0, exp_heap_bytes);
             models += usize::from(point.model.model.is_some());
         }
-        let buffered_events_bytes = self.transaction_events.capacity() * size_of::<Event<B>>()
-            + self.transaction_events.iter().map(event_heap_bytes).sum::<usize>();
+        let buffered_events_bytes = self.transaction_events.capacity() * size_of::<Arc<Event<B>>>()
+            + self.transaction_events.iter().map(|event| error_snapshot::event_allocation_bytes(event)).sum::<usize>();
         let mut seen_guards = HashSet::new();
         let event_guard_bytes = self.transaction_event_guards.capacity() * size_of::<Option<Arc<Exp<Sym>>>>()
             + self
@@ -1288,7 +1295,14 @@ impl<B: BV> Solver<'_, B> {
             + self.transaction_choice_guards.capacity() * size_of::<Option<Ast>>()
             + self.transaction_conditions.capacity() * size_of::<Exp<Sym>>()
             + self.transaction_conditions.iter().map(exp_heap_bytes).sum::<usize>();
-        SolverMemory { bytes, layers, model_caches: models, buffered_events_bytes, event_guard_bytes }
+        SolverMemory {
+            bytes,
+            layers,
+            model_caches: models,
+            buffered_events_bytes,
+            event_guard_bytes,
+            buffered_event_count: self.transaction_events.len(),
+        }
     }
 }
 

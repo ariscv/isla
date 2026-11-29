@@ -7,7 +7,7 @@ const BLOCK: usize = u64::BITS as usize;
 #[derive(Debug)]
 pub(super) struct Segment<B> {
     previous: Option<Arc<Self>>,
-    events: Arc<Vec<Event<B>>>,
+    events: Arc<Vec<Arc<Event<B>>>>,
     selected: u64,
     pub(super) len: usize,
 }
@@ -29,7 +29,7 @@ impl<B> Segment<B> {
 
     pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &Event<B>> {
         let chunks: Vec<_> = std::iter::successors(Some(self), |s| s.previous.as_deref()).collect();
-        chunks.into_iter().rev().flat_map(|s| s.indices().map(|i| &s.events[i]))
+        chunks.into_iter().rev().flat_map(|s| s.indices().map(|i| s.events[i].as_ref()))
     }
 
     pub(super) fn event(&self, index: usize) -> &Event<B> {
@@ -41,7 +41,7 @@ impl<B> Segment<B> {
             s = prev;
         }
         let offset = index - s.previous.as_ref().map_or(0, |p| p.len);
-        &s.events[s.indices().nth(offset).expect("事件偏移必须在投影段内")]
+        s.events[s.indices().nth(offset).expect("事件偏移必须在投影段内")].as_ref()
     }
 }
 
@@ -54,18 +54,30 @@ impl<B: BV> Segment<B> {
             }
             bytes += std::mem::size_of::<Self>();
             if seen.insert(Arc::as_ptr(&node.events) as usize) {
-                bytes += std::mem::size_of::<Vec<Event<B>>>()
-                    + node.events.capacity() * std::mem::size_of::<Event<B>>()
-                    + node.events.iter().map(crate::executor::stats::memory_stats::event_heap_bytes).sum::<usize>();
+                bytes += std::mem::size_of::<Vec<Arc<Event<B>>>>()
+                    + node.events.capacity() * std::mem::size_of::<Arc<Event<B>>>();
+                bytes += node
+                    .events
+                    .iter()
+                    .filter(|event| seen.insert(Arc::as_ptr(event) as usize))
+                    .map(|event| event_allocation_bytes(event))
+                    .sum::<usize>();
             }
         }
         bytes
     }
 }
 
+/// 不含持有该引用的槽位。活动日志与冻结段共用同一份事件和堆载荷。
+pub(super) fn event_allocation_bytes<B: BV>(event: &Event<B>) -> usize {
+    2 * std::mem::size_of::<usize>()
+        + std::mem::size_of::<Event<B>>()
+        + crate::executor::stats::memory_stats::event_heap_bytes(event)
+}
+
 struct Block<B> {
     end: usize,
-    events: Weak<Vec<Event<B>>>,
+    events: Weak<Vec<Arc<Event<B>>>>,
     projection: Weak<Segment<B>>,
 }
 
@@ -91,7 +103,7 @@ impl<B: BV> SnapshotBlocks<B> {
         }
     }
 
-    pub(super) fn project(&mut self, events: &[Event<B>], selected: &[bool]) -> Option<Arc<Segment<B>>> {
+    pub(super) fn project(&mut self, events: &[Arc<Event<B>>], selected: &[bool]) -> Option<Arc<Segment<B>>> {
         assert_eq!(events.len(), selected.len());
         let mut end = self.0.last().map_or(0, |block| block.end);
         while end < events.len() {

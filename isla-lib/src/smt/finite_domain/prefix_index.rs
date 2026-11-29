@@ -309,7 +309,7 @@ impl<'ctx> PrefixIndex<'ctx> {
         offset: usize,
         event: &Event<B>,
         trace: &Trace<B>,
-        buffered: &[Event<B>],
+        buffered: &[Arc<Event<B>>],
     ) {
         #[cfg(test)]
         PREFIX_EVENT_VISITS.set(PREFIX_EVENT_VISITS.get() + 1);
@@ -396,7 +396,7 @@ impl<'ctx> PrefixIndex<'ctx> {
     pub(in crate::smt) fn remove_suffix<B>(
         &mut self,
         segment: usize,
-        events: &[Event<B>],
+        events: &[impl std::borrow::Borrow<Event<B>>],
         start: usize,
         publishing: bool,
     ) {
@@ -404,7 +404,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             segment,
             start,
             publishing,
-            events.iter().enumerate().skip(start).rev().map(|(offset, event)| (segment, offset, event)),
+            events.iter().enumerate().skip(start).rev().map(|(offset, event)| (segment, offset, event.borrow())),
         );
     }
 
@@ -523,7 +523,7 @@ impl<'ctx> PrefixIndex<'ctx> {
         &mut self,
         offset: usize,
         trace: &Trace<B>,
-        buffered: &[Event<B>],
+        buffered: &[Arc<Event<B>>],
     ) {
         let retained = self.assertions.partition_point(|p| *p < Position(BUFFERED, offset));
         self.bound_index.truncate(retained);
@@ -720,7 +720,7 @@ impl<'ctx> PrefixIndex<'ctx> {
 pub(super) struct PathConditions<'a, B> {
     pub(super) index: &'a PrefixIndex<'a>,
     trace: &'a Trace<B>,
-    buffered: &'a [Event<B>],
+    buffered: &'a [Arc<Event<B>>],
     guards: &'a [Exp<Sym>],
     published: OnceCell<Vec<&'a Trace<B>>>,
 }
