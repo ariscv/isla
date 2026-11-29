@@ -3,6 +3,8 @@
 // intent = "在汇合后继续使用实际访存产生的符号字节，并保留读事件。"
 // inputs = { path_x = 1, path_mem = 1 }
 // must_merge = "两臂读取同一个已取得的字节，后续只选择返回位。"
+// expect_paths_unmerged = 2
+// expect_paths_merged = 1
 // ---
 default Order dec
 $include <prelude.sail>

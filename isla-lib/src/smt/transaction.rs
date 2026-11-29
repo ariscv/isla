@@ -925,12 +925,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut guards = Vec::new();
         let mut offset = 0;
         let mut memory_index = prefix.memory_events_before_arm;
-        let register_reads = self.logical_arms.ordered_register_reads || TRACE_EVENT_GUARDS.get().is_some();
+        let ordered_reads = self.logical_arms.ordered_register_reads;
         let (cycles, _) = self.visit_logical_arm(arm, |index, event, guard| {
             selected[index] = true;
             let memory = event.is_memory_read_or_write();
             if let Some(guard) = guard {
-                if memory || (register_reads && matches!(event, Event::ReadReg(..))) {
+                if event.has_trace_guard(ordered_reads) {
                     event_guards.push((offset, guard.clone()));
                 }
                 if memory {

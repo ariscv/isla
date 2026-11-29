@@ -174,6 +174,11 @@ impl SymRemap {
             },
             ReadReg(name, accessors, value) => ReadReg(*name, accessors.clone(), value.remap_symbols(self)),
             WriteReg(name, accessors, value) => WriteReg(*name, accessors.clone(), value.remap_symbols(self)),
+            ScenarioWriteReg { register, data, selected } => ScenarioWriteReg {
+                register: *register,
+                data: data.remap_symbols(self),
+                selected: selected.map(|sym| self.get(sym)),
+            },
             AssumeReg(name, accessors, value) => AssumeReg(*name, accessors.clone(), value.remap_symbols(self)),
             ReadMem { value, read_kind, address, bytes, tag_value, opts, region } => ReadMem {
                 value: value.remap_symbols(self),
@@ -657,6 +662,12 @@ pub enum Event<B> {
     },
     ReadReg(Name, Vec<Accessor>, Val<B>),
     WriteReg(Name, Vec<Accessor>, Val<B>),
+    /// 场景观测的实际赋值。根区域补发的寄存器写入摘要不在此列。
+    ScenarioWriteReg {
+        register: Name,
+        data: Val<B>,
+        selected: Option<Sym>,
+    },
     AssumeReg(Name, Vec<Accessor>, Val<B>),
     ReadMem {
         value: Val<B>,
@@ -825,6 +836,13 @@ impl<B: BV> Event<B> {
         matches!(self, Event::WriteMem { .. })
     }
 
+    fn has_trace_guard(&self, ordered_reads: bool) -> bool {
+        self.is_memory_read_or_write()
+            || ((ordered_reads || TRACE_EVENT_GUARDS.get().is_some()) && matches!(self, Event::ReadReg(..)))
+            || (scenario_access_events_enabled()
+                && matches!(self, Event::ScenarioWriteReg { .. } | Event::Abstract { primitive: true, .. }))
+    }
+
     pub fn is_exclusive(&self) -> bool {
         match self {
             Event::ReadMem { opts, .. } => opts.is_exclusive,
@@ -973,9 +991,8 @@ impl<B: BV> Trace<B> {
         events: &[(Option<Exp<Sym>>, Event<B>)],
         ordered_register_reads: bool,
     ) {
-        let register_reads = ordered_register_reads || TRACE_EVENT_GUARDS.get().is_some();
         self.event_guards.extend(events.iter().enumerate().filter_map(|(index, (guard, event))| {
-            if event.is_memory_read_or_write() || (register_reads && matches!(event, Event::ReadReg(..))) {
+            if event.has_trace_guard(ordered_register_reads) {
                 guard.as_ref().map(|guard| (offset + index, guard.clone()))
             } else {
                 None
@@ -1022,6 +1039,17 @@ static TRACE_EVENT_GUARDS: OnceLock<()> = OnceLock::new();
 /// 在启动 worker 前开启寄存器读取条件的诊断记录。访存条件始终保存。
 pub fn enable_trace_event_guards() {
     TRACE_EVENT_GUARDS.get_or_init(|| ());
+}
+
+static SCENARIO_ACCESS_EVENTS: OnceLock<()> = OnceLock::new();
+
+/// property 在启动场景执行前启用实际寄存器写入及抽象原语的事件观测。
+pub fn enable_scenario_access_events() {
+    SCENARIO_ACCESS_EVENTS.get_or_init(|| ());
+}
+
+pub(crate) fn scenario_access_events_enabled() -> bool {
+    SCENARIO_ACCESS_EVENTS.get().is_some()
 }
 
 pub use crate::config::path_merge::SolverOptions;
@@ -3898,6 +3926,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
         match &mut event {
             Event::ReadReg(_, _, value)
+            | Event::ScenarioWriteReg { data: value, .. }
             | Event::WriteReg(_, _, value)
             | Event::AssumeReg(_, _, value)
             | Event::Instr(value)

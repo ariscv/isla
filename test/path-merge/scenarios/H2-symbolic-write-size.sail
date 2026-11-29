@@ -4,6 +4,8 @@
 // intent = "同一条写操作通过符号长度选取待写数据，事件保留相应字节。"
 // inputs = { path_mode = 1 }
 // must_merge = "两种输入各写一次，同一地址的不同长度和数据由守卫区分。"
+// expect_paths_unmerged = 2
+// expect_paths_merged = 1
 // ---
 default Order dec
 $include <prelude.sail>

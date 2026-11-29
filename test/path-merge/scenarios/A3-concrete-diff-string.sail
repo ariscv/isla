@@ -3,6 +3,8 @@
 // intent = "同一汇合点应保留两种字符串，并在后续比较时选中对应值。"
 // inputs = { path_x = 1 }
 // must_merge = "字符串的选择由输入决定，并能在后续比较时恢复。"
+// expect_paths_unmerged = 2
+// expect_paths_merged = 1
 // ---
 default Order dec
 $include <prelude.sail>

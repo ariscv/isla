@@ -3,6 +3,8 @@
 // intent = "让一次汇合保留两个具体位向量各自对应的输入。"
 // inputs = { path_x = 1 }
 // must_merge = "两个值的位宽相同，一条路径可按守卫选择值。"
+// expect_paths_unmerged = 2
+// expect_paths_merged = 1
 // ---
 default Order dec
 $include <prelude.sail>

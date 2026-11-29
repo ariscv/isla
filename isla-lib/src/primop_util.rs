@@ -941,8 +941,8 @@ fn concrete_kind<B>(value: &Val<B>) -> Option<bool> {
     }
 }
 
-/// 当同一机器整数的一侧已为 SMT BV64 时，把带守卫的一侧也编码为 BV64。
-fn guarded_integer_expr<B: BV>(value: &Val<B>, info: SourceLoc) -> Result<Exp<Sym>, ExecError> {
+/// 将带守卫的整数备选编码为同宽的 SMT 条件表达式。
+pub fn guarded_integer_expr<B: BV>(value: &Val<B>, info: SourceLoc) -> Result<Exp<Sym>, ExecError> {
     match value {
         Val::Guarded(guard, values) => Ok(Exp::Ite(
             Box::new(Exp::Var(*guard)),
