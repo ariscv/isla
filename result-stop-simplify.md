@@ -32,7 +32,7 @@
 
 `2fc1f112` 把延迟查询、已验证前缀以及周期内存与执行统计也接入逐行输出。新增测试在旧版复现，修复后三项一起通过。复验在工作线程已处于内核不可中断等待时读取系统调用与文件去向，避免全停式 GDB 附加进一步拉长等待。[新红测](artifacts/stop2/red2.log) · [三项绿测](artifacts/stop2/green2.log) · [最终观测方法](artifacts/stop2/observe3.py)
 
-全库未过滤已知项，结果为 1445 通过、1 失败、27 忽略。唯一失败项为 `i128_to_i64_uses_known_arithmetic_domain_without_a_solver_check`，基线单独运行也在同一有限域断言失败。Sail I1–I6 三种模式共 18 项通过，MRET 冒烟通过。已运行 `cargo fmt --all`、格式检查和差异空白检查。[全库结果](artifacts/stop2/verify2/lib.log) · [基线失败](artifacts/stop2/base-known-test.log) · [Sail](artifacts/stop2/verify2/sail.log) · [MRET](artifacts/stop2/verify2/mret.log) · [命令](artifacts/stop2/verify2/verify.sh)
+全库未过滤已知项，结果为 1445 通过、1 失败、27 忽略。唯一失败项为 `i128_to_i64_uses_known_arithmetic_domain_without_a_solver_check`，基线单独运行也在同一有限域断言失败。当时的六个不兼容场景 三种模式共 18 项通过，MRET 冒烟通过。已运行 `cargo fmt --all`、格式检查和差异空白检查。[全库结果](artifacts/stop2/verify2/lib.log) · [基线失败](artifacts/stop2/base-known-test.log) · [Sail](artifacts/stop2/verify2/sail.log) · [MRET](artifacts/stop2/verify2/mret.log) · [命令](artifacts/stop2/verify2/verify.sh)
 
 60 秒按 900 秒限时到正式文件名首次可见的墙钟差计算。程序退出和调度器回收分别记时。已经进入内核的写入或同步调用只能等文件系统返回，磁盘挂起时仍无法承诺固定发布上界。缓存保留原有持久化顺序。第一轮记录和其他尚未证明毫秒级可中断的原生调用见下文。
 
@@ -78,7 +78,7 @@
 - 基线 `4a98d3ce` 在 5 毫秒到限后仍用约 35 毫秒完成化简并替换输入。最终版原生默认化简、带参数化简和 Rust 子图代入分别于 5.256467ms、5.226586ms、5.102674ms 返回未完成。对应测试还核对了同时代入、共享子图和量词的结果。[基线红测](artifacts/red.log) · [最终测试](artifacts/validation-rollback/native.log)
 - 端到端夹具只在指定比较的化简调用中等待中断。基线进入该调用后耗尽夹具的 100 秒等待窗，未生成 manifest。最终版在同一夹具中观测到中断，程序计时 94.173 秒，退出 124，manifest 记录 0 条正常终态、1 条未完成。开发期间的 18 秒短窗曾截断候选版的落盘，最终按仓库夹具的 100 秒收尾窗复验。一轮中间验证在等待 Cargo 构建锁时耗尽 180 秒外限，下列回归结果来自修复后完整的独立运行。[基线入口日志](artifacts/fixture-red-final/fixture/partial.log) · [基线退出](artifacts/fixture-red-final/scheduler-result.json) · [最终日志](artifacts/validation-rollback/fixture/partial.log) · [最终 manifest](artifacts/validation-rollback/fixture/partial/manifest.json)
 - 全库 `cargo test --release -p isla-lib --lib` 通过 1 项，0 项为仓库标记的忽略项，过滤 1 项已知 `i128_to_i64_uses_known_arithmetic_domain_without_a_solver_check`。补测确认到限前已交付的错误叶仍保留原结果。`cargo fmt --all -- --check`、`git diff --check` 和 `smt-thread-interrupt` feature 编译检查通过。[库测试](artifacts/validation-rollback/lib.log) · [错误叶红测](artifacts/red-leaf.log) · [feature 检查](artifacts/check-thread-interrupt-final.log)
-- Sail I1–I6 的 B64 关闭合并、递归合并、平铺合并共 18 项全部通过，路径数与参照一致。`make solve-MRET` 冒烟通过。[逐场景结果](artifacts/validation-rollback/sail.log) · [MRET](artifacts/validation-rollback/mret.log) · [验证命令](artifacts/validation-rollback/verify.sh)
+- 当时的六个不兼容场景 的 B64 关闭合并、递归合并、平铺合并共 18 项全部通过，路径数与参照一致。`make solve-MRET` 冒烟通过。[逐场景结果](artifacts/validation-rollback/sail.log) · [MRET](artifacts/validation-rollback/mret.log) · [验证命令](artifacts/validation-rollback/verify.sh)
 
 ## 剩余停止边界
 
@@ -102,7 +102,7 @@
 | `cargo fmt --all`、格式检查、Git 差异检查 | 通过 |
 | `cargo test --locked --offline --release -j16 -p isla-lib --lib`，8 个测试线程 | 1468 通过，27 忽略，按简报过滤已知的 `i128_to_i64_uses_known_arithmetic_domain_without_a_solver_check`。 [日志](artifacts/stop-rebase/verify/lib.log) |
 | FD、FR、SS 的原有回归与本次合并补测 | FD 74 通过、1 忽略，FR 18 通过、1 忽略，SS 5 通过。停止夹具观测到原生化简中断后发布 partial。 [FD](artifacts/stop-rebase/verify/fd.log) · [FR](artifacts/stop-rebase/verify/fr.log) · [SS](artifacts/stop-rebase/verify/ss.log) · [停止夹具](artifacts/stop-rebase/verify/fixture.log) |
-| Sail I1–I6、MRET | B64 下关闭合并、递归合并和平铺合并共 18 项通过。T64 的 `make solve-MRET` 冒烟退出 0。 [Sail](artifacts/stop-rebase/verify/sail.log) · [MRET](artifacts/stop-rebase/verify/mret.log) |
+| 当时的六个不兼容场景、MRET | B64 下关闭合并、递归合并和平铺合并共 18 项通过。T64 的 `make solve-MRET` 冒烟退出 0。 [Sail](artifacts/stop-rebase/verify/sail.log) · [MRET](artifacts/stop-rebase/verify/mret.log) |
 
 合并父提交为 `1281e552` 和 `8a78be14`，受测源码树为 `5cdfa126ebd464e999aec7ec1de48bdc3e9c9194`。用 rustc 1.93.1、Z3 5.4.0（`d6c9b4fbb`）和缺省 Cargo features 构建 release 二进制。 [版本记录](artifacts/stop-rebase/verify/provenance.txt) · [构建](artifacts/stop-rebase/verify/build.log) · [定向命令](artifacts/stop-rebase/verify/verify-targeted.sh) · [运行命令](artifacts/stop-rebase/verify/verify-runtime.sh)
 

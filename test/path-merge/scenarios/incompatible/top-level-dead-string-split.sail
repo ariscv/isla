@@ -1,6 +1,6 @@
 // --- TOML
-// id = "I7-top-level-dead-string-split"
-// group = "I"
+// id = "top-level-dead-string-split"
+// group = "incompatible"
 // title = "顶层区域汇合后立即覆盖字符串"
 // intent = "核对两个输入的 out_value。严格模式下 label 的旧值仍受守卫保护，汇合后的第一条常量赋值覆盖该槽。"
 // inputs = { path_a = 1 }

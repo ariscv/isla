@@ -24,7 +24,7 @@ LOAD 的第二次 `ztranslate@5` 附加原生查询由 **8.246 秒增至 9.736 �
 - 普通向量遇到可兼容的符号写时，保存基值并追加下标、守卫和元素。读从最近一次写开始检查，命中覆盖旧值。均匀基值只查一个槽，任意非均匀基值仍按槽选择。两臂共用基值时保留日志公共前缀，把分支守卫加到差异项。第 33 项触发等价的逐槽展开。标量、结构体和带标签联合沿用已有表示，这样一条实现即可覆盖混合载荷。本轮没有引入 SMT 数组、模型专用逻辑或探索开关。[向量实现][core]
 - 第一个候选把 LOAD 的向量定义降到 3,238 个，其中 3,200 个消耗在出口。一次正常区域发布用了 128 个定义，四个未认证错误叶各用了 704 个，另有两次读取足迹各用 128 个。错误叶的写日志两两相等，但对应不同逻辑臂，前一叶的临时定义已经回滚。最终实现等到需要交付该叶时，在该叶的符号作用域中按原顺序发布寄存器写入，保留活动断言和周期计数。正常写事件和后续读取共用同一个已展开值。[作用域探针][identity] · [错误叶红测][ered] · [错误叶绿测][egreen]
 - 在 64 槽严格合并夹具中，均匀读、连续写、两臂汇合、汇合后读取四阶段的定义数由 `[63, 256, 64, 126]` 降为 `[0, 0, 1, 5]`，合计 **509 → 6**。独立 Z3 进程对真实 SMT 事件检查，输入范围可满足，候选与逐输入预期不相等的反例不可满足。另测了非均匀基值的 40 次写入、不同下标位宽、嵌套向量、错误下标、事务回滚以及迹、抽象事件、寄存器、缓存和样本出口。[严格基线][red] · [候选计数][cost] · [向量测试][union] · [边界测试][boundary]
-- release 测试中 `isla-lib` 通过 1,445 项，忽略 26 项，按简报过滤已知 `i128_to_i64` 一项。`isla` 通过 303 项，`isarch` 通过 26 项。区域臂专组 29 项通过、1 项忽略。Sail I1–I7 的关闭合并、递归合并、平铺合并共 21 项通过。新增 I7 分别产生 2、1、1 条路径。MRET T64 生成 2 条用例。`cargo fmt --all -- --check` 和 `git diff --check` 均通过。[回归日志][validation] · [Sail 夹具][sail] · [复验命令][verify]
+- release 测试中 `isla-lib` 通过 1,445 项，忽略 26 项，按简报过滤已知 `i128_to_i64` 一项。`isla` 通过 303 项，`isarch` 通过 26 项。区域臂专组 29 项通过、1 项忽略。当时的七个不兼容场景 的关闭合并、递归合并、平铺合并共 21 项通过。新增向量覆盖场景 分别产生 2、1、1 条路径。MRET T64 生成 2 条用例。`cargo fmt --all -- --check` 和 `git diff --check` 均通过。[回归日志][validation] · [Sail 夹具][sail] · [复验命令][verify]
 
 ## 完整配置 600 秒
 
@@ -56,7 +56,7 @@ LOAD 已记录的认证正常终态均为 6 个，已记录的错误终态均为
 [union]: ../isla-lib/src/executor/tests/union_vector_tests.rs
 [boundary]: ../isla-lib/src/executor/tests/region_consumer_tests.rs
 [validation]: ../artifacts/validation/final
-[sail]: ../test/path-merge/scenarios/I7-overlay-vector.sail
+[sail]: ../test/path-merge/scenarios/incompatible/overlay-vector.sail
 [verify]: ../artifacts/validation/verify-snapshot.sh
 [summary]: ../artifacts/probe/summary.json
 [bll]: ../artifacts/probe/baseline-final-long-LOAD/meta.json

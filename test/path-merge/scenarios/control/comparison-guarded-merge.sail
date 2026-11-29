@@ -1,5 +1,5 @@
 // --- TOML
-// group = "B"
+// group = "control"
 // title = "位向量比较作为区域入口守卫"
 // intent = "比较的布尔结果只由一处分支读取。两臂都可达，分别写入预期值并汇合。"
 // inputs = { path_x = 1, path_flags = 1 }

@@ -25,6 +25,7 @@ SHAPE_SUFFIXES = {"off": ".off.shape", "merged": ".shape"}
 LOOP_COUNTERS = ("symbolic_loop_decisions", "decided_read_ite_refs")
 LOOP_CHECKS = (*LOOP_COUNTERS, "round_guard", "read_data_ite")
 LOOP_METADATA = (*LOOP_CHECKS, "symbolic_loop_report", "capability_xfails")
+KEBAB_NAME = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 NAME = re.compile(r"[A-Za-z_]\w*\Z", re.ASCII)
 SCALAR = r"(?:true|false|#[bx][0-9a-fA-F]+)"
 TERM = re.compile(rf"{SCALAR}|[A-Za-z_][\w!]*", re.ASCII)
@@ -158,10 +159,10 @@ def validate_call_expectations(scene):
 
 
 def validate_loop_metadata(scene, path, metadata):
-    if scene["group"] != "L":
-        require(not metadata.keys() & set(LOOP_METADATA), "循环能力元数据只用于 L 组")
+    if scene["group"] != "loops":
+        require(not metadata.keys() & set(LOOP_METADATA), "循环能力元数据只用于循环场景")
         return
-    require(scene["status"] == "ready", "L 组须运行全部模式，使用 capability_xfails 登记逐格缺口")
+    require(scene["status"] == "ready", "循环场景须运行全部模式，使用 capability_xfails 登记逐格缺口")
     for key in LOOP_COUNTERS:
         require(scene[key] is None or is_count(scene[key]), f"{key} 须为非负整数")
     read_ite = scene["read_data_ite"]
@@ -238,12 +239,11 @@ def read_scene(path):
     require(header, "需要 // --- TOML 元数据块")
     metadata = tomllib.loads("\n".join(line[2:].removeprefix(" ") for line in header[1].splitlines()))
     require(not (metadata.keys() - DEFAULTS.keys() - {*PATH_COUNTS.values(), "id", "group"}), "存在未知元数据字段")
-    scene = {**DEFAULTS, "id": path.stem, "group": path.stem[0], **metadata}
-    numbered = re.fullmatch(r"[A-IL][1-9]\d*-[a-z0-9]+(?:-[a-z0-9]+)*", path.stem)
-    require(numbered or re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", path.stem), "场景文件名无效")
-    require(scene["id"] == path.stem and (
-        scene["group"] == path.stem[0] if numbered else scene["group"] in tuple("ABCDEFGHIL")
-    ), "id 须与文件名一致，无编号场景须指定有效分组")
+    group = path.parent.name
+    require(KEBAB_NAME.fullmatch(path.stem), "场景文件名无效")
+    require(KEBAB_NAME.fullmatch(group), "场景分组目录名无效")
+    scene = {**DEFAULTS, "id": path.stem, "group": group, **metadata}
+    require(scene["id"] == path.stem and scene["group"] == group, "id、group 须与文件名及分组目录一致")
     native_checks = scene["expect_native_checks"]
     require(native_checks is None or (isinstance(native_checks, dict) and native_checks.keys() == {"line", "count"}
             and is_count(native_checks["line"]) and 0 < native_checks["line"] <= len(source.splitlines())
@@ -898,7 +898,7 @@ def verify_loop_observations(scene, result, seconds=30):
         if Counter(nonconcrete) != Counter(entry["values"]):
             entry_errors.append(f"{entry['function']} 的参数 {entry['arg']} 期望 {entry['values']}，实际 {values}")
     if entry_errors:
-        if scene["group"] == "L":
+        if scene["group"] == "loops":
             result.capability_failures["loop_entries"] = "\n".join(entry_errors)
         else:
             result.errors.extend(entry_errors)
@@ -1030,7 +1030,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
         wrong_count = result.count != expected
         if wrong_count:
             difference = f"期望 {expected} 条完成路径，实际 {result.count} 条"
-            if enabled and scene["group"] == "L":
+            if enabled and scene["group"] == "loops":
                 result.capability_failures["expect_paths"] = difference
             else:
                 result.assertions.append(difference)
@@ -1061,7 +1061,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             require(checked.returncode in (0, 2), f"形状检查器失败\n{checked.stdout}{checked.stderr}")
             if checked.returncode == 2:
                 require(checked.stderr.startswith("形状不符"), f"形状检查器失败\n{checked.stdout}{checked.stderr}")
-                if scene["group"] == "L":
+                if scene["group"] == "loops":
                     result.capability_failures["shape"] = checked.stderr.strip()
                 else:
                     result.assertions.append(checked.stderr.strip())
@@ -1091,12 +1091,12 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
                                                        for row in diagnostic_rows)
                 expected_calls = (scene["tail_function_calls"] or {}).get("merged" if enabled else "off", expected)
                 actual_calls = result.diagnostics["tail_calls"]
-                if scene["group"] == "L" and expected_calls:
+                if scene["group"] == "loops" and expected_calls:
                     require(actual_calls > 0, f"没有观测到调用 {scene['tail_function']}，见 {log}")
                 if actual_calls != expected_calls:
                     difference = (f"尾段 {scene['tail_function']} 期望推演 {expected_calls} 次，"
                                   f"实际 {actual_calls} 次，见 {log}")
-                    if enabled and scene["group"] == "L":
+                    if enabled and scene["group"] == "loops":
                         result.capability_failures["tail_function"] = difference
                     else:
                         raise CheckError(difference)
@@ -1154,7 +1154,7 @@ def run_profile(scene, source, profile, binary, directory, seconds, *, bitvector
     for mode, result in results.items():
         if result.errors:
             result.status = "FAIL"
-        elif scene.get("group") == "L":
+        elif scene.get("group") == "loops":
             result.status = capability_status(result)
         elif mode != "off" and scene["status"] == "xfail":
             result.status = "XFAIL" if result.assertions else "XPASS"
@@ -1236,7 +1236,7 @@ def write_results(directory, records):
                    "status": result.status, "paths": result.count, "diagnostics": result.diagnostics,
                    "reverse_diagnostics": result.reverse_diagnostics,
                    "errors": result.errors, "shape_differences": result.assertions}
-            if scene["group"] == "L":
+            if scene["group"] == "loops":
                 row["capability_failures"] = result.capability_failures
                 row["expected_capability_failures"] = result.expected_failures
             rows.append(row)
@@ -1271,7 +1271,7 @@ def write_report(path, scenes, table, diagnostics):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--path-merge-filter", default=".", help="场景编号正则")
+    parser.add_argument("--path-merge-filter", default=".", help="场景名称正则")
     parser.add_argument("--property-bin-dir", type=Path, default=ROOT / "target/debug")
     parser.add_argument("--plugin", type=Path, default=ROOT / "isla-sail/plugin.cmxs")
     parser.add_argument("--scenarios-dir", type=Path, default=HERE / "scenarios")
@@ -1284,8 +1284,11 @@ def main():
         selector = re.compile(args.path_merge_filter)
         require(args.timeout > 0, "--timeout 必须为正数")
         scenes = []
-        for source in sorted(args.scenarios_dir.resolve().glob("*.sail")):
+        names = set()
+        for source in sorted(args.scenarios_dir.resolve().glob("*/*.sail")):
             if selector.search(source.stem):
+                require(source.stem not in names, f"场景名重复：{source.stem}")
+                names.add(source.stem)
                 try:
                     scenes.append((read_scene(source), source))
                 except (CheckError, ValueError, OSError) as error:

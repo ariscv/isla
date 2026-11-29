@@ -1,15 +1,17 @@
 """用最小路径 JSON 检查逐输入的事件投影。"""
 
+import io
 import json
 import re
 import tempfile
 import tomllib
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from run_scenarios import (CheckError, DEFAULTS, ModeResult, config_text, read_scene,
+from run_scenarios import (CheckError, DEFAULTS, ModeResult, config_text, main, read_scene,
                            run, run_mode, run_profile, semantic_difference, summarize_paths, verify_expected_outcomes,
                            verify_loop_observations)
 
@@ -235,17 +237,12 @@ class ProjectEvents(unittest.TestCase):
                                                           **unordered))
 
 
-def scenario_filename(scenario):
-    directory = Path(__file__).with_name("scenarios")
-    source, = directory.glob(f"*{scenario}.sail")
-    return source.name
-
-
-def parse_scene(header, scenario="unreachable-reset", *, add_counts=True, shapes=()):
+def parse_scene(header, scenario="state-events/unreachable-reset", *, add_counts=True, shapes=()):
     if add_counts and "symbolic_loop_report" not in header:
         header = "expect_paths_unmerged = 2\nexpect_paths_merged = 1\n" + header
     with tempfile.TemporaryDirectory() as directory:
-        source = Path(directory) / scenario_filename(scenario)
+        source = (Path(directory) / scenario).with_suffix(".sail")
+        source.parent.mkdir()
         source.write_text("// --- TOML\n" + "".join(f"// {line}\n" for line in header.splitlines()) +
                           "// ---\n", encoding="utf-8")
         for suffix in shapes:
@@ -254,6 +251,37 @@ def parse_scene(header, scenario="unreachable-reset", *, add_counts=True, shapes
 
 
 class SceneConfiguration(unittest.TestCase):
+    def test_group_and_id_come_from_the_scenario_path(self):
+        scene = parse_scene('id = "unreachable-reset"\ngroup = "state-events"')
+        self.assertEqual((scene["id"], scene["group"]), ("unreachable-reset", "state-events"))
+        for header in ('id = "other"', 'group = "loops"'):
+            with self.subTest(header=header), self.assertRaisesRegex(CheckError, "id、group"):
+                parse_scene(header)
+        with self.assertRaisesRegex(CheckError, "循环.*场景"):
+            parse_scene("symbolic_loop_decisions = 0", "control/call")
+
+    def test_discovers_grouped_scenarios_and_filters_by_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("control/early-return.sail", "loops/fixed-count.sail"):
+                source = root / "scenarios" / name
+                source.parent.mkdir(parents=True)
+                source.write_text('// --- TOML\n// status = "todo"\n// reason = "仅测试场景发现"\n'
+                                  '// expect_paths_unmerged = 1\n// expect_paths_merged = 1\n// ---\n',
+                                  encoding="utf-8")
+            args = ["run_scenarios.py", "--scenarios-dir", str(root / "scenarios"),
+                    "--output-dir", str(root / "output"), "--path-merge-filter", "^early-return$"]
+            with patch("sys.argv", args), redirect_stdout(io.StringIO()):
+                self.assertEqual(main(), 0)
+            results = json.loads((root / "output/results.json").read_text(encoding="utf-8"))
+            self.assertEqual({row["scenario"] for row in results}, {"early-return"})
+
+            (root / "scenarios/loops/early-return.sail").write_text(
+                (root / "scenarios/control/early-return.sail").read_text(encoding="utf-8"), encoding="utf-8")
+            with patch("sys.argv", args), redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(main(), 2)
+            self.assertIn("场景名重复", errors.getvalue())
+
     def test_completed_path_counts_are_required(self):
         for header, missing in (("expect_paths_unmerged = 2", "expect_paths_merged"),
                                 ("expect_paths_merged = 1", "expect_paths_unmerged"),
@@ -361,7 +389,7 @@ class SceneConfiguration(unittest.TestCase):
                 parse_scene(header)
 
     def test_loop_metadata_checks_exact_value_types(self):
-        self.assertEqual(parse_scene("symbolic_loop_decisions = 0", "fixed-loop-body-merge")["symbolic_loop_decisions"], 0)
+        self.assertEqual(parse_scene("symbolic_loop_decisions = 0", "loops/fixed-loop-body-merge")["symbolic_loop_decisions"], 0)
         for header in ("symbolic_loop_decisions = true", "decided_read_ite_refs = -1",
                        'loop_entries = [{ function = "step", arg = 0, values = [true] }]',
                        'inputs = { path_cfg = 2 }\nround_guard = { function = "step", arg = 0, '
@@ -369,7 +397,7 @@ class SceneConfiguration(unittest.TestCase):
                        'symbolic_loop_report = { function = "spin", line = false, symbol = "repeat" }',
                        'tail_function = "step"\ntail_function_calls = { off = 4, recursive = 2 }'):
             with self.subTest(header=header), self.assertRaises(CheckError):
-                parse_scene(header, "fixed-loop-body-merge")
+                parse_scene(header, "loops/fixed-loop-body-merge")
 
     def test_xfail_selectors_are_validated_per_check(self):
         marker = ('[[capability_xfails]]\nmode = "recursive"\n'
@@ -378,7 +406,7 @@ class SceneConfiguration(unittest.TestCase):
                        "symbolic_loop_decisions = 0\n" + marker.replace('"recursive"', '"off"'),
                        "symbolic_loop_decisions = 0\n" + marker.replace('"仍用符号回边"', '" "')):
             with self.subTest(header=header), self.assertRaises(CheckError):
-                parse_scene(header, "fixed-loop-body-merge")
+                parse_scene(header, "loops/fixed-loop-body-merge")
 
 
 class ExpectedShapeFailure(unittest.TestCase):
@@ -408,7 +436,7 @@ class CapabilityFailure(unittest.TestCase):
                   'profile = "default"\nbitvector = 64\n'
                   'checks = { symbolic_loop_decisions = "回边条件保持符号"'
                   + (', expect_paths = "出口尚未合并"' if expect_paths else '') + ' }')
-        scene = parse_scene(header, "fixed-loop-body-merge")
+        scene = parse_scene(header, "loops/fixed-loop-body-merge")
         if failures is None:
             failures = {"symbolic_loop_decisions": "仍有符号回边"}
         with tempfile.TemporaryDirectory() as directory, patch("run_scenarios.run_mode", side_effect=[
@@ -438,7 +466,7 @@ class CapabilityFailure(unittest.TestCase):
 
     def diagnostic(self, stderr, returncode=0):
         scene = parse_scene('symbolic_loop_report = { function = "spin", line = 14, symbol = "keep_going" }',
-                            "unbounded-symbolic-count")
+                            "loops/unbounded-symbolic-count")
         with tempfile.TemporaryDirectory() as directory, patch("run_scenarios.run", return_value=SimpleNamespace(
                 returncode=returncode, stdout="", stderr=stderr)) as process:
             result = run_mode(scene, None, "default", "off", Path("property"), Path(directory), 1)
@@ -451,7 +479,7 @@ class CapabilityFailure(unittest.TestCase):
 
     def test_symbolic_report_requires_matching_location_symbol_and_completion(self):
         done = '{"kind":"loop_report_complete","function":"spin"}\n'
-        filename = scenario_filename("unbounded-symbolic-count")
+        filename = "unbounded-symbolic-count.sail"
         found = ('{"kind":"symbolic_loop_report","function":"spin","classification":"invariant_symbolic_guard",'
                  f'"source":"../{filename}:14","symbol":"keep_going"}}\n')
         result = self.diagnostic(found + done)
@@ -467,7 +495,7 @@ class CapabilityFailure(unittest.TestCase):
 
 class LoopObservations(unittest.TestCase):
     def test_zero_symbolic_decisions_requires_verified_loop_site_visits(self):
-        scene = parse_scene("symbolic_loop_decisions = 0", "fixed-loop-body-merge")
+        scene = parse_scene("symbolic_loop_decisions = 0", "loops/fixed-loop-body-merge")
         site = {"function": "prop", "pc": 2, "in_region": True, "visits": 4, "symbolic": 0}
         observations = {"symbolic_loop_decisions": 0, "loop_decision_sites": [site]}
         result = ModeResult(diagnostics={"loop_observations": observations})
@@ -480,7 +508,7 @@ class LoopObservations(unittest.TestCase):
 
     def test_loop_entries_preserve_multiplicity_and_symbolic_data(self):
         scene = parse_scene('loop_entries = [{ function = "step", arg = 0, values = [1, 1, "symbolic"] }]',
-                            "fixed-loop-body-merge")
+                            "loops/fixed-loop-body-merge")
         calls = [{"function": "step", "args": [arg]} for arg in (
             {"kind": "integer", "value": "1"}, {"kind": "symbolic", "symbol": 7},
             {"kind": "bits", "value": "0b01", "width": 2})]
@@ -497,7 +525,7 @@ class LoopObservations(unittest.TestCase):
 
     def test_general_call_observations_check_counts_and_concrete_values(self):
         scene = parse_scene('loop_entries = [{ function = "step", arg = 0, values = [32, "symbolic"] }]',
-                            "vpn-index")
+                            "width/vpn-index")
         concrete = {"kind": "integer", "value": "32"}
         guarded = {"kind": "guarded", "selector": 7, "choices": 2}
         symbolic = {"kind": "symbolic", "symbol": 8}
@@ -514,7 +542,7 @@ class LoopObservations(unittest.TestCase):
     def test_round_guards_require_exact_atoms_and_complete_ordered_rounds(self):
         scene = parse_scene('inputs = { path_cfg = 2 }\nround_guard = { function = "step", arg = 0, '
                             'input = "path_cfg", rounds = [{ value = 0, bits = [] }, '
-                            '{ value = 1, bits = [0] }] }', "round-guard-no-growth", shapes=(".off.shape",))
+                            '{ value = 1, bits = [0] }] }', "loops/round-guard-no-growth", shapes=(".off.shape",))
         predicate = "(= ((_ extract 0 0) k!1) #b1)"
         calls = [
             {"function": "step", "args": [{"kind": "integer", "value": str(round_id)}], "parent_instance": 1,
@@ -540,7 +568,7 @@ class LoopObservations(unittest.TestCase):
         self.assertIn("轮次期望", result.assertions[0])
 
     def test_read_ref_zero_requires_complete_read_observations(self):
-        scene = parse_scene("decided_read_ite_refs = 0", "decided-merge-condition")
+        scene = parse_scene("decided_read_ite_refs = 0", "loops/decided-merge-condition")
         observations = {"decided_read_ite_refs": 0, "read_ite_samples": 2, "read_ite_symbolic_samples": 2,
                         "read_ite_explicit_conditions": 1, "read_ite_observed": 0, "read_ite_incomplete_samples": 0}
         result = ModeResult(diagnostics={"loop_observations": observations})
