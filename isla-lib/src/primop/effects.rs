@@ -306,30 +306,49 @@ pub fn effect(name: &str) -> Option<Effect> {
 // 三种函数指针接口复用同一分类表。优化器可能合并契约不同的相同函数体，
 // 故同地址取 Pure < Unknown < ReadsState < ReadsMemory < WritesMemory < WritesState < MayFork 的最大值，与遍历顺序无关。
 macro_rules! pointer_effect {
-    ($query:ident, $name:ident, $kind:ident, $registry:ident) => {
+    ($query:ident, $name:ident, $lookup:ident, $kind:ident, $registry:ident) => {
+        fn $lookup<B: BV, R>(f: $kind<B>, read: impl FnOnce(Option<&(Effect, String)>) -> R) -> R {
+            use std::{any::TypeId, cell::RefCell, collections::HashMap};
+            // 每种位向量类型及原语元数各有一张只读的地址反查表。
+            thread_local! {
+                static TABLES: RefCell<HashMap<TypeId, HashMap<usize, (Effect, String)>>> = RefCell::default();
+            }
+            TABLES.with_borrow_mut(|tables| {
+                let entries = tables.entry(TypeId::of::<B>()).or_insert_with(|| {
+                    let mut entries = HashMap::<usize, (Effect, String)>::new();
+                    for (name, implementation) in $registry::<B>() {
+                        let candidate = (effect(&name).expect("已注册的原语必须有副作用分类"), name);
+                        let entry = entries.entry(implementation as usize);
+                        use std::collections::hash_map::Entry;
+                        match entry {
+                            Entry::Vacant(entry) => {
+                                entry.insert(candidate);
+                            }
+                            Entry::Occupied(mut entry) if &candidate > entry.get() => {
+                                entry.insert(candidate);
+                            }
+                            Entry::Occupied(_) => (),
+                        }
+                    }
+                    entries
+                });
+                read(entries.get(&(f as usize)))
+            })
+        }
+
         /// 按实现指针查询副作用；未注册的指针返回 `None`。
         pub fn $query<B: BV>(f: $kind<B>) -> Option<Effect> {
-            $registry::<B>()
-                .into_iter()
-                .filter_map(|(name, implementation)| {
-                    std::ptr::fn_addr_eq(implementation, f)
-                        .then(|| effect(&name).expect("已注册的原语必须有副作用分类"))
-                })
-                .max()
+            $lookup::<B, _>(f, |entry| entry.map(|(effect, _)| *effect))
         }
 
         /// 实现地址共享时选取同一最保守分类，再按注册名稳定排序。
         pub(crate) fn $name<B: BV>(f: $kind<B>) -> Option<String> {
-            $registry::<B>()
-                .into_iter()
-                .filter(|(_, implementation)| std::ptr::fn_addr_eq(*implementation, f))
-                .max_by(|(left, _), (right, _)| (effect(left), left).cmp(&(effect(right), right)))
-                .map(|(name, _)| name)
+            $lookup::<B, _>(f, |entry| entry.map(|(_, name)| name.clone()))
         }
     };
 }
 
-pointer_effect!(unary_effect, unary_effect_name, Unary, unary_primops);
+pointer_effect!(unary_effect, unary_effect_name, unary_effect_entry, Unary, unary_primops);
 fn binary_effect_registry<B: BV>() -> impl Iterator<Item = (String, Binary<B>)> {
     binary_primops::<B>().into_iter().chain(crate::ir::load_time_binary_primops::<B>().into_iter().map(
         |(_, name, implementation)| {
@@ -339,8 +358,8 @@ fn binary_effect_registry<B: BV>() -> impl Iterator<Item = (String, Binary<B>)> 
     ))
 }
 
-pointer_effect!(binary_effect, binary_effect_name, Binary, binary_effect_registry);
-pointer_effect!(variadic_effect, variadic_effect_name, Variadic, variadic_primops);
+pointer_effect!(binary_effect, binary_effect_name, binary_effect_entry, Binary, binary_effect_registry);
+pointer_effect!(variadic_effect, variadic_effect_name, variadic_effect_entry, Variadic, variadic_primops);
 
 /// 配置值已经初始化时，调用只复制固定值；Uninit 每次生成独立符号，必须保守拒绝。
 pub fn const_primop_effect<B>(value: &crate::ir::URVal<B>) -> Effect {
@@ -363,19 +382,26 @@ mod collision_tests {
     use super::*;
     use crate::bitvector::b64::B64;
 
+    thread_local! {
+        static REGISTRY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     fn collision_registry<B: BV>() -> std::collections::HashMap<String, Unary<B>> {
+        REGISTRY_BUILDS.set(REGISTRY_BUILDS.get() + 1);
         let implementation = unary_primops::<B>()["undefined_unit"];
         ["undefined_unit", "get_cycle_count", "print"].into_iter().map(|name| (name.into(), implementation)).collect()
     }
-    pointer_effect!(collision_effect, collision_effect_name, Unary, collision_registry);
+    pointer_effect!(collision_effect, collision_effect_name, collision_effect_entry, Unary, collision_registry);
 
     #[test]
     fn primop_effect_address_collision_is_conservative() {
         let implementation = unary_primops::<B64>()["undefined_unit"];
-        // 每次重建 HashMap 的随机遍历顺序不得影响同地址冲突的结果。
+        // 重复查询复用注册表，并保留同地址冲突的保守分类和稳定名称。
         for iteration in 0..64 {
             assert_eq!(collision_effect(implementation), Some(Effect::WritesState), "第 {iteration} 次地址冲突分类");
             assert_eq!(collision_effect_name(implementation).as_deref(), Some("print"));
+            assert_eq!(collision_effect(unary_primops::<B64>()["not"]), None);
+            assert_eq!(REGISTRY_BUILDS.get(), 1);
         }
     }
 }
