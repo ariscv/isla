@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 #[path = "region_execution_limit_tests.rs"]
 mod execution_limit_tests;
 
+#[path = "region_interrupt_tests.rs"]
+mod interrupt_tests;
+
 #[path = "merge_cond_specialize_tests.rs"]
 mod merge_cond_specialize_tests;
 
@@ -2007,6 +2010,8 @@ fn region_merge_unique_retry_gate_preserves_guard_checkpoint_and_fraction() {
         verified_prefix: None,
         wave_stop: None,
         continuation_pc: None,
+        ordinary_effect_exits: false,
+        ordinary_effect: None,
     });
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
@@ -4525,7 +4530,15 @@ fn stateful_memory_callback_preserves_read_count_after_diamond() {
             paths_with_solver_state(program.clone(), &shared, 1, limits, memory.clone(), |_, _| (), false);
         check(&paths);
         assert_eq!(rejects[SpeculativeRejectReason::ImpureMemoryRead.reason_name()], 1);
-        assert!(paths.iter().all(|path| path.records.is_empty()));
+        assert_eq!(paths.len(), 2);
+        for path in &paths {
+            let reads = path.events.iter().filter(|event| event.is_memory_read_or_write()).count();
+            assert_eq!(
+                path.records.iter().any(|record| record.branch_pc == 1),
+                reads == 1,
+                "未在臂内访问内存的成员可正常提交区域出口",
+            );
+        }
     }
 
     let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));

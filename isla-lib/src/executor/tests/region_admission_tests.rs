@@ -1188,12 +1188,14 @@ fn dynamic_state_effect_runs_outside_ancestor_transactions_without_replaying_pre
         assert_eq!(read_calls.swap(0, Ordering::Relaxed), 2);
         let resumed = run(true);
         assert_eq!(equivalent_paths(&ordinary, &resumed, 3, true), (4, 3));
-        assert_eq!(prefix_calls.load(Ordering::Relaxed), 1, "失败分支的已认证前缀不能重跑");
-        assert_eq!(read_calls.load(Ordering::Relaxed), 1, "读取回调只能执行一次");
-        let done = resumed.iter().find(|path| path.events.iter().any(Event::is_memory_read)).unwrap();
-        assert_eq!(done.events.iter().filter(|event| event.is_cycle()).count(), 1);
-        assert_eq!(done.events.iter().filter(|event| event.is_memory_read()).count(), 1);
-        assert!(done.records.iter().any(|record| record.branch_pc == 6));
+        assert_eq!(prefix_calls.load(Ordering::Relaxed), 2, "每个原成员只执行一次已认证前缀");
+        assert_eq!(read_calls.load(Ordering::Relaxed), 2, "每个原成员各调用一次读取");
+        let read_paths: Vec<_> = resumed.iter().filter(|path| path.events.iter().any(Event::is_memory_read)).collect();
+        assert_eq!(read_paths.len(), 2);
+        for path in read_paths {
+            assert_eq!(path.events.iter().filter(|event| event.is_cycle()).count(), 1);
+            assert_eq!(path.events.iter().filter(|event| event.is_memory_read()).count(), 1);
+        }
         let rejected = shared.execution_stats.arm_unsupported_json(&shared.symtab);
         assert!(rejected["top"].as_array().unwrap().iter().any(|row| {
             row["reason"] == serde_json::json!(SpeculativeRejectReason::ImpureMemoryRead) && row["target_pc"] == 11
