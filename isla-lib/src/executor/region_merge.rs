@@ -794,7 +794,7 @@ fn static_call_rejection<B: BV>(
     shared: &SharedState<B>,
     summaries: &HashMap<Name, FunctionEffect>,
     defer_call_effect_checks: bool,
-) -> Option<CachedReject> {
+) -> Option<(usize, CachedReject)> {
     nodes.find_map(|pc| {
         let instr = &frame.instrs[pc];
         // 直接原语在指令可达时由 preflight 拦截。
@@ -802,6 +802,7 @@ fn static_call_rejection<B: BV>(
             return None;
         }
         instruction_effect(frame.function_name, pc, instr, shared, summaries, defer_call_effect_checks)
+            .map(|rejection| (pc, rejection))
     })
 }
 
@@ -1040,7 +1041,19 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
         .map(|(rule, _)| rule);
     shared.execution_stats.rule_attempt(rule);
     let key = (frame.function_name, frame.pc);
-    let cached = state.region_negative_cache.lock().unwrap().get(&key).cloned();
+    let arguments = || {
+        shared.functions.get(&frame.function_name).into_iter().flat_map(|(params, _, _)| params).filter_map(
+            |(name, ty)| match (ty, frame.vars().get(name)) {
+                (Ty::Bool, Some(UVal::Init(Val::Bool(value)))) if mode == MergeMode::Adaptive => Some((*name, *value)),
+                _ => None,
+            },
+        )
+    };
+    let mut cacheable = true;
+    let cached = state.region_negative_cache.lock().unwrap().get(&key).cloned().filter(|cached| {
+        !matches!(cached.reason, SpeculativeRejectReason::StateEffect | SpeculativeRejectReason::CalleeStateWrite)
+            || arguments().next().is_none()
+    });
     let candidate = if frame.region_replay.is_some() {
         Err(reject(frame, SpeculativeRejectReason::SymbolicAssertion))
     } else if frame.execution_limit_state.has_sampled_branch() {
@@ -1064,12 +1077,26 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                     use super::stats::merge_scan::Kind;
                     let kind = if cache_hit { Kind::WarmCandidateNodes } else { Kind::ColdCandidateNodes };
                     let mut scan = shared.execution_stats.measure_merge_scan(kind);
-                    let mut nodes = region.nodes.iter().copied().inspect(|_| {
-                        scan.items += 1;
-                    });
-                    if let Some(rejection) =
+                    let mut nodes = region.nodes.iter().copied().inspect(|_| scan.items += 1);
+                    let mut specialized = None;
+                    while let Some((pc, rejection)) =
                         static_call_rejection(&mut nodes, frame, shared, summaries, defer_call_effect_checks)
                     {
+                        let reachable = specialized.get_or_insert_with(|| {
+                            let facts: HashMap<_, _> = arguments().collect();
+                            if facts.is_empty() {
+                                return None;
+                            }
+                            cacheable = false;
+                            let loops =
+                                state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis);
+                            with_function_regions(frame, shared, summaries, loops, |analysis| {
+                                analysis.reachable_with_arguments(&region, facts)
+                            })
+                        });
+                        if reachable.as_ref().is_some_and(|nodes| !nodes.contains(&pc)) {
+                            continue;
+                        }
                         return Err(rejection.error(frame, RejectionStage::StaticAdmission));
                     }
                     Ok(region)
@@ -1087,10 +1114,12 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
         Err(mut error) => {
             if let ExecError::SpeculativeReject { reason, function, pc, location, provenance, .. } = &mut error {
                 provenance.stage = RejectionStage::StaticAdmission;
-                if !matches!(
-                    reason,
-                    SpeculativeRejectReason::SamplingState | SpeculativeRejectReason::SymbolicAssertion
-                ) {
+                if cacheable
+                    && !matches!(
+                        reason,
+                        SpeculativeRejectReason::SamplingState | SpeculativeRejectReason::SymbolicAssertion
+                    )
+                {
                     state.region_negative_cache.lock().unwrap().insert(
                         key,
                         CachedReject {
