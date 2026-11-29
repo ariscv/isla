@@ -678,3 +678,31 @@ fn fold_guard_factor_bounds_value_and_keeps_full_reachability() {
         solver.rollback_transaction(tx);
     }
 }
+
+#[test]
+fn sibling_frontier_union_recovers_the_original_parent_symbol() {
+    use smtlib::Exp::{And, Not, Var};
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut case = PlanCase::new(&ctx, |_, _, _| vec![Val::Bool(false); 2]);
+    let parent = Var(case.condition);
+    let selector = Var(case.solver.declare_const(smtlib::Ty::Bool, info()));
+    for (frame, direction) in case.leaves.iter_mut().zip([selector.clone(), Not(Box::new(selector))]) {
+        let access = Arc::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap();
+        access.guard = Some(And(Box::new(parent.clone()), Box::new(direction)));
+    }
+    let (plan, (start, end)) = join_groups::PreparedFold::prepare_loop(
+        &case.leaves[0],
+        &case.leaves[1],
+        &case.base,
+        &case.region,
+        &case.state,
+        &case.shared,
+        &case.solver,
+        info(),
+    )
+    .unwrap();
+    case.solver.reserve_join_symbols(start, end);
+    let (_, union, _) = plan.publish_guards(&mut case.solver);
+    assert_eq!(union, parent);
+}

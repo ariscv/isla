@@ -23,7 +23,7 @@ pub(in crate::executor) struct PreparedFold<'ir, B> {
 }
 
 /// 两臂携带同一个完整前提时，互补的最后一项才足以在该域内选值。
-fn factor_guards<'a>(
+pub(in crate::executor) fn factor_guards<'a>(
     left: &'a smtlib::Exp<Sym>,
     right: &'a smtlib::Exp<Sym>,
 ) -> Option<(&'a smtlib::Exp<Sym>, &'a smtlib::Exp<Sym>)> {
@@ -91,7 +91,10 @@ impl<'ir, B: BV> PreparedFold<'ir, B> {
                 (condition, condition, Or(Box::new(a), Box::new(b)))
             }
         };
-        let union = terms.define_const(reach, info);
+        let union = match reach {
+            Var(parent) => parent,
+            reach => terms.define_const(reach, info),
+        };
         let guards = terms.take_operations();
         let mut frame = match prepare_state(value_condition, base, left, right, region, state, shared, terms, info) {
             Ok(state) => state,

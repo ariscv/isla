@@ -1,5 +1,5 @@
 //! 区域引擎的执行、状态合并与记录边界，不决定待办的调度顺序。
-use super::region_merge::{reject, AccessLog, RegionResult};
+use super::region_merge::{reject, union_read_guard, AccessLog, RegionResult};
 use super::stats::merge_diagnostics as diagnostics;
 use super::*;
 use crate::executor::stats::region_cost as cost;
@@ -1242,13 +1242,7 @@ fn prepare_state<'ir, B: BV>(
                     .entry(key)
                     .and_modify(|(_, old_guard, sides): &mut (Val<B>, smtlib::Exp<Sym>, u8)| {
                         *sides |= side;
-                        // 两臂继承同一个读取条件时，直接保留它。新的条件才需要共享定义。
-                        if old_guard != guard {
-                            *old_guard = smtlib::Exp::Var(solver.define_const(
-                                smtlib::Exp::Or(Box::new(old_guard.clone()), Box::new(guard.clone())),
-                                info,
-                            ));
-                        }
+                        union_read_guard(old_guard, guard, |expr| smtlib::Exp::Var(solver.define_const(expr, info)));
                     })
                     .or_insert_with(|| (value.clone(), guard.clone(), side));
             }
@@ -1305,13 +1299,7 @@ fn prepare_state<'ir, B: BV>(
         for ((reg, _, _), guard) in access.reads.iter().zip(&mut access.read_guards) {
             if shared_regs.contains(reg) {
                 let (_, right_guard) = right_common.next().expect("共同读取序列必须对齐");
-                if guard != right_guard {
-                    *guard =
-                        smtlib::Exp::Var(solver.define_const(
-                            smtlib::Exp::Or(Box::new(guard.clone()), Box::new(right_guard.clone())),
-                            info,
-                        ));
-                }
+                union_read_guard(guard, right_guard, |expr| smtlib::Exp::Var(solver.define_const(expr, info)));
             }
         }
         for (read, guard) in rhs.reads.iter().zip(&rhs.read_guards) {

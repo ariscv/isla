@@ -135,6 +135,41 @@ pub(super) struct AccessLog<B> {
     pub ordered_events: bool,
 }
 
+/// 保留同一读取足迹的完整到达域，只在确实增加析取时登记新定义。
+pub(super) fn union_read_guard(
+    previous: &mut smtlib::Exp<Sym>,
+    incoming: &smtlib::Exp<Sym>,
+    name_union: impl FnOnce(smtlib::Exp<Sym>) -> smtlib::Exp<Sym>,
+) {
+    use smtlib::Exp::{And, Bool, Not, Or};
+    let covers = |outer: &smtlib::Exp<Sym>, inner: &smtlib::Exp<Sym>| {
+        outer == inner
+            || matches!(outer, Bool(true))
+            || matches!(inner, Bool(false))
+            || matches!(outer, Or(_, last) if last.as_ref() == inner)
+            || matches!(inner, And(parent, _) if parent.as_ref() == outer)
+    };
+    if covers(previous, incoming) {
+        return;
+    }
+    if covers(incoming, previous) {
+        previous.clone_from(incoming);
+        return;
+    }
+    if let Some((parent, _)) = super::region_engine::join_groups::factor_guards(previous, incoming) {
+        *previous = parent.clone();
+        return;
+    }
+    if matches!(previous, Not(inner) if inner.as_ref() == incoming)
+        || matches!(incoming, Not(inner) if inner.as_ref() == previous)
+    {
+        *previous = Bool(true);
+        return;
+    }
+    let outer = std::mem::replace(previous, Bool(false));
+    *previous = name_union(Or(Box::new(outer), Box::new(incoming.clone())));
+}
+
 impl<B: BV> AccessLog<B> {
     pub(crate) fn remap_symbols(&self, remap: &crate::smt::SymRemap) -> Self {
         Self {
@@ -204,10 +239,7 @@ impl<B: BV> AccessLog<B> {
             if let Some(index) = self.reads.iter().position(|(name, path, _)| *name == reg && *path == accessor) {
                 // 内层仅一臂读取后，汇合点之后的读取可以扩大原足迹的条件。
                 let guard = self.guard.as_ref().expect("区域读取必须有臂条件");
-                if &self.read_guards[index] != guard {
-                    self.read_guards[index] =
-                        smtlib::Exp::Or(Box::new(self.read_guards[index].clone()), Box::new(guard.clone()));
-                }
+                union_read_guard(&mut self.read_guards[index], guard, |expr| expr);
                 return Ok(());
             }
         } else if !self.writes.register_write_order.is_empty() {
