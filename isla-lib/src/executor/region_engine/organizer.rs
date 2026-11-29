@@ -2,11 +2,41 @@
 
 use super::super::TaskState;
 use crate::config::MergeStrategy;
-use std::collections::VecDeque;
+use crate::ir::regions::{Region, RegionCfg, RegionPoint};
+use std::collections::{BTreeMap, VecDeque};
+
+/// 无环区域的逆后序。只有同一调用帧的区域内指令有顺序编号。
+pub(in crate::executor) struct WaveOrder {
+    ranks: BTreeMap<usize, usize>,
+}
+
+impl WaveOrder {
+    pub(in crate::executor) fn new(region: &Region, cfg: &RegionCfg) -> Option<Self> {
+        let mut graph = petgraph::graph::DiGraph::new();
+        let nodes: BTreeMap<_, _> = region.nodes.iter().map(|&pc| (pc, graph.add_node(pc))).collect();
+        for (&pc, &node) in &nodes {
+            for (point, _) in cfg.successors(pc) {
+                if let RegionPoint::Instruction(target) = point {
+                    if let Some(&successor) = nodes.get(&target) {
+                        graph.add_edge(node, successor, ());
+                    }
+                }
+            }
+        }
+        let order = petgraph::algo::toposort(&graph, None).ok()?;
+        let ranks = order.into_iter().enumerate().map(|(index, node)| (graph[node], index + 1)).collect();
+        Some(Self { ranks })
+    }
+
+    pub(in crate::executor) fn rank(&self, pc: usize) -> Option<usize> {
+        self.ranks.get(&pc).copied()
+    }
+}
 
 pub(in crate::executor) enum ReadyFragments<T> {
     Stack(Vec<T>, bool),
     Queue(VecDeque<T>, bool),
+    Wave(BTreeMap<usize, Vec<T>>),
 }
 
 impl<T> ReadyFragments<T> {
@@ -24,6 +54,31 @@ impl<T> ReadyFragments<T> {
             Self::Stack(stack, true) => stack.extend(fragments),
             Self::Queue(queue, false) => queue.extend(fragments),
             Self::Queue(queue, true) => queue.extend(fragments.rev()),
+            Self::Wave(_) => panic!("波前片段必须按逆后序入队"),
+        }
+    }
+
+    pub(in crate::executor) fn extend_ranked(
+        &mut self,
+        fragments: impl DoubleEndedIterator<Item = T>,
+        rank: impl Fn(&T) -> usize,
+    ) {
+        if let Self::Wave(waves) = self {
+            for fragment in fragments {
+                waves.entry(rank(&fragment)).or_default().push(fragment);
+            }
+        } else {
+            self.extend(fragments);
+        }
+    }
+
+    pub(in crate::executor) fn next_wave(&mut self) -> (Vec<T>, Option<(usize, Option<usize>)>) {
+        match self {
+            Self::Wave(waves) => waves.pop_first().map_or_else(
+                || (Vec::new(), None),
+                |(rank, fragments)| (fragments, Some((rank, waves.first_key_value().map(|(&key, _)| key)))),
+            ),
+            _ => (self.pop().into_iter().collect(), None),
         }
     }
 
@@ -31,6 +86,7 @@ impl<T> ReadyFragments<T> {
         match self {
             Self::Stack(stack, _) => stack.len(),
             Self::Queue(queue, _) => queue.len(),
+            Self::Wave(waves) => waves.values().map(Vec::len).sum(),
         }
     }
 
@@ -38,6 +94,14 @@ impl<T> ReadyFragments<T> {
         match self {
             Self::Stack(stack, _) => stack.pop(),
             Self::Queue(queue, _) => queue.pop_front(),
+            Self::Wave(waves) => {
+                let mut wave = waves.first_entry()?;
+                let fragment = wave.get_mut().pop().unwrap();
+                if wave.get().is_empty() {
+                    wave.remove();
+                }
+                Some(fragment)
+            }
         }
     }
 }

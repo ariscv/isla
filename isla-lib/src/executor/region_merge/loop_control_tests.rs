@@ -227,6 +227,7 @@ pub(super) fn segment_boundary_frame(flag: Sym) -> LocalFrame<'static, B64> {
         local_control_slice: Some(ControlSlice { function, depth: 0, head: 0, info, index: None }),
         pending_branch: None,
         verified_prefix: None,
+        wave_stop: None,
     });
     cost::make_mut(&mut frame.local_state).speculative_access = Some(AccessLog {
         writes: WriteSet::default(),

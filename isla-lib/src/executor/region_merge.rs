@@ -3,7 +3,7 @@ use super::concrete_values::ConsumerRetry;
 use super::region_engine::{
     advance_arm, append_loop_exit, branch_arm, charge_fragment_growth, finish_arrivals, finish_prepared_region,
     finish_region, loop_exit_guard, publish_committed_records, publish_region_records, publish_register_writes,
-    record_projected_arrival, LoopDependencies, ReadyFragments,
+    record_projected_arrival, LoopDependencies, ReadyFragments, WaveOrder,
 };
 use super::region_summary::{function_effect_summaries, instruction_effect, CachedReject, FunctionEffect};
 use super::stats::merge_diagnostics as diagnostics;
@@ -107,6 +107,14 @@ pub(super) struct RegionExecution {
     pub(super) local_control_slice: Option<loop_control::ControlSlice>,
     pub pending_branch: Option<(Sym, usize, Arc<Region>, SourceLoc)>,
     pub verified_prefix: Option<prefix_commit::Cut>,
+    pub(super) wave_stop: Option<WaveStop>,
+}
+
+#[derive(Clone)]
+pub(super) struct WaveStop {
+    order: Arc<WaveOrder>,
+    minimum: usize,
+    reached: bool,
 }
 
 impl RegionExecution {
@@ -539,7 +547,7 @@ pub(super) fn step<B: BV>(frame: &mut LocalFrame<B>) -> Result<bool, ExecError> 
             frame.region_replay = None;
         }
     }
-    let Some(execution) = &frame.region_execution else { return Ok(false) };
+    let Some(execution) = &mut frame.region_execution else { return Ok(false) };
     if execution.remote_cancel.as_ref().is_some_and(|cancel| cancel.is_cancelled()) {
         return Err(reject(frame, SpeculativeRejectReason::IncompatibleState));
     }
@@ -563,6 +571,12 @@ pub(super) fn step<B: BV>(frame: &mut LocalFrame<B>) -> Result<bool, ExecError> 
             && !(execution.region.has_back_edge && frame.pc == execution.region.branch_pc)
         {
             return Err(reject(frame, SpeculativeRejectReason::RegionEscaped));
+        }
+        if let Some(stop) = &mut execution.wave_stop {
+            if stop.order.rank(frame.pc).is_some_and(|rank| rank >= stop.minimum) {
+                stop.reached = true;
+                return Ok(true);
+            }
         }
     }
     if let Some(remaining) = &execution.remaining {
@@ -1592,6 +1606,7 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
         pending_branch: None,
         local_control_slice: parent.as_ref().and_then(|outer| outer.local_control_slice),
         verified_prefix: None,
+        wave_stop: None,
         entry_depth: frame.backtrace.len(),
         catch_return: None,
         write_depth: parent.as_ref().map_or(frame.backtrace.len(), |execution| execution.write_depth),
@@ -1658,6 +1673,96 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn merge_same_pc<'ir, B: BV>(
+    arrivals: Vec<LocalFrame<'ir, B>>,
+    base: &LocalFrame<'ir, B>,
+    state: &TaskState<B>,
+    shared: &SharedState<'ir, B>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Vec<LocalFrame<'ir, B>>, ExecError> {
+    use super::region_engine::join_groups::{Arrival, JoinPlan, Joined};
+    let Some(first) = arrivals.first() else { return Ok(arrivals) };
+    let call_scope = base.local_state.speculative_access.as_ref().unwrap().call_scope;
+    if arrivals.len() == 1
+        || arrivals.iter().any(|arm| {
+            arm.pc != first.pc
+                || arm.function_name != base.function_name
+                || !std::ptr::eq(arm.instrs, base.instrs)
+                || arm.local_state.speculative_access.as_ref().unwrap().call_scope != call_scope
+                || arm.backtrace != base.backtrace
+                || !matches!((&arm.stack_call, &base.stack_call), (None, None))
+                    && !matches!((&arm.stack_call, &base.stack_call), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+                || !Arc::ptr_eq(&arm.function_assumptions, &base.function_assumptions)
+                || !Arc::ptr_eq(&arm.pc_counts, &base.pc_counts)
+                || !Arc::ptr_eq(&arm.taken_interrupts, &base.taken_interrupts)
+                || arm.region_replay != base.region_replay
+                || arm.prefix_resume.is_some()
+                || arm.pending_retry_operand.is_some()
+                || arm.local_state.concrete_choices != base.local_state.concrete_choices
+                || !arm.local_state.expression_values.is_empty()
+                || arm.local_state.expression_retry_operands.is_some()
+        })
+    {
+        return Ok(arrivals);
+    }
+    let join = RegionPoint::Instruction(first.pc);
+    let limits = state.execution_limits.as_ref().unwrap();
+    let local_variables = if limits.region_loop_analysis {
+        let unknown_slots: std::collections::BTreeSet<_> = arrivals
+            .iter()
+            .flat_map(|arm| arm.vars().keys().copied())
+            .filter(|slot| !base.vars().contains_key(slot))
+            .collect();
+        if unknown_slots.is_empty() {
+            unknown_slots
+        } else {
+            let summaries = state
+                .region_effect_summaries
+                .get_or_init(|| function_effect_summaries(shared, limits.region_global_state));
+            with_function_regions(base, shared, summaries, true, |analysis| {
+                unknown_slots.into_iter().filter(|slot| analysis.slot_unused_at(first.pc, *slot)).collect()
+            })
+        }
+    } else {
+        Default::default()
+    };
+    let region = Region {
+        branch_pc: base.region_execution.as_ref().unwrap().region.branch_pc,
+        has_back_edge: false,
+        join,
+        nodes: Default::default(),
+        kind: crate::ir::regions::RegionKind::Reconvergent,
+        local_variables,
+    };
+    let mut base = base.clone();
+    base.prefix_resume = None;
+    base.pending_retry_operand = None;
+    let local = cost::make_mut(&mut base.local_state);
+    local.expression_values.clear();
+    local.expression_retry_operands = None;
+    // 历史和纯定义已在共同前缀发生，只需在合并时追加各成员的独立后缀。
+    base.region_merge_records = arrivals[1..]
+        .iter()
+        .fold(first.region_merge_records.clone(), |prefix, arm| prefix.common_prefix(&arm.region_merge_records));
+    let defs = &first.local_state.pure_definitions;
+    let common = arrivals[1..].iter().fold(defs.len(), |count, arm| {
+        defs[..count].iter().zip(&arm.local_state.pure_definitions).take_while(|(left, right)| left == right).count()
+    });
+    cost::make_mut(&mut base.local_state).pure_definitions = defs[..common].to_vec();
+    let arrivals: Vec<_> =
+        arrivals.into_iter().enumerate().map(|(index, frame)| Arrival { source: (0, index), frame }).collect();
+    let plan = JoinPlan::prepare(arrivals, None, true, &base, &region, state, shared, solver, info)?;
+    Ok(match plan.construct(&base, &region, state, shared, solver, info)? {
+        Joined::Complete { arms, pair } => {
+            assert!(pair.is_none(), "波前成员都属于同一规划侧");
+            arms.into_iter().flatten().collect()
+        }
+        Joined::Groups { frames, .. } => frames.into_iter().map(|(frame, _)| frame).collect(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn advance_region_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     tid: usize,
     task_id: TaskId,
@@ -1684,68 +1789,137 @@ fn advance_region_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         return Ok(true);
     }
     // 本臂已经分成互斥片段；分别关闭，不把任何一个临时条件留在主求解器上。
-    let mut pending = ReadyFragments::new(state);
-    pending.extend(
-        std::mem::take(&mut arm.region_arrivals).into_iter().enumerate().map(|(index, frame)| (vec![index], frame)),
+    let execution = arm.region_execution.as_ref().unwrap();
+    let order = (!consumer
+        && !execution.region.has_back_edge
+        && arm.backtrace.len() == execution.entry_depth
+        && execution.remote_cancel.is_none()
+        && state.pc_limit.is_none()
+        && execution.mode == MergeMode::Adaptive)
+        .then(|| {
+            let limits = state.execution_limits.as_ref().unwrap();
+            let summaries = state
+                .region_effect_summaries
+                .get_or_init(|| function_effect_summaries(shared, limits.region_global_state));
+            with_function_regions(arm, shared, summaries, limits.region_loop_analysis, |analysis| {
+                WaveOrder::new(&execution.region, analysis.cfg())
+            })
+        })
+        .flatten()
+        .map(Arc::new);
+    type Work<'ir, B> = (Vec<usize>, LocalFrame<'ir, B>, bool);
+    let depth = execution.entry_depth;
+    let location = |frame: &LocalFrame<'ir, B>| (frame.function_name, frame.backtrace.len(), frame.pc);
+    let rank = |(_, frame, _): &Work<'ir, B>| {
+        order
+            .as_ref()
+            .and_then(|order| (frame.backtrace.len() == depth).then(|| order.rank(frame.pc)).flatten())
+            .unwrap_or(0)
+    };
+    let mut pending =
+        if order.is_some() { ReadyFragments::Wave(Default::default()) } else { ReadyFragments::new(state) };
+    let first_site = location(arm);
+    pending.extend_ranked(
+        std::mem::take(&mut arm.region_arrivals).into_iter().enumerate().map(|(index, frame)| {
+            let forward = location(&frame) != first_site;
+            (vec![index], frame, forward)
+        }),
+        rank,
     );
     let mut reached = Vec::new();
     let live_forks = stats::merge_timing::LiveForks::start();
-    while let Some((branch, mut fragment)) = pending.pop() {
-        live_forks.set(pending.len() + reached.len());
-        let owner = fragment.region_arm.expect("独立片段必须拥有逻辑臂");
-        let guard = fragment.local_state.speculative_access.as_ref().unwrap().guard.clone().unwrap();
-        let part_tx = solver.start_transaction_with_guard(Some(guard));
-        let outcome = solver.with_logical_arm(owner, |solver| {
-            let step = advance_arm(
-                tid,
-                task_id,
-                fraction,
-                timeout,
-                stop,
-                sink,
-                &mut fragment,
-                state,
-                shared,
-                solver,
-                consumer,
-                part_tx,
-                info,
-            )?;
-            if step.is_none() {
-                solver.commit_transaction();
-            }
-            Ok(step)
+    'waves: loop {
+        let (mut wave, position) = pending.next_wave();
+        if wave.is_empty() {
+            break;
+        }
+        if position.is_some_and(|(rank, _)| rank != 0) && wave.len() > 1 && wave.iter().all(|part| part.2) {
+            wave.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let (branches, frames): (Vec<_>, Vec<_>) =
+                wave.into_iter().map(|(branch, frame, _)| (branch, frame)).unzip();
+            let result = merge_same_pc(frames, arm, state, shared, solver, info);
+            wave = match result {
+                Ok(frames) => branches.into_iter().zip(frames).map(|(branch, frame)| (branch, frame, true)).collect(),
+                Err(error) => {
+                    solver.rollback_transaction(tx);
+                    return Err(error);
+                }
+            };
+        }
+        // 不可合的同 PC 成员各走至少一条指令。单成员只赶到下一个仍有人等待的拓扑位置。
+        let minimum = position.and_then(|(rank, next)| match (rank, wave.len()) {
+            (0, 2..) => Some(1),
+            (_, 2..) => Some(rank + 1),
+            _ => next,
         });
-        let mut cut = false;
-        match outcome {
-            Ok(Some(true)) => {
-                cut = prefix_commit::is_cut(&fragment);
-                reached.push((branch, fragment));
-            }
-            Ok(Some(false)) => solver.discard_logical_arm_effects(owner),
-            Ok(None) => {
-                cut = fragment.region_arrivals.iter().any(prefix_commit::is_cut);
-                let children = fragment.region_arrivals.into_iter().enumerate().map(|(index, frame)| {
-                    let mut path = branch.clone();
-                    path.push(index);
-                    (path, frame)
-                });
-                if cut {
-                    reached.extend(children);
-                } else {
-                    pending.extend(children);
+        let mut wave = wave.into_iter();
+        while let Some((branch, mut fragment, _)) = wave.next() {
+            live_forks.set(wave.len() + pending.len() + reached.len());
+            fragment.region_execution.as_mut().unwrap().wave_stop =
+                minimum.map(|minimum| WaveStop { order: order.as_ref().unwrap().clone(), minimum, reached: false });
+            let owner = fragment.region_arm.expect("独立片段必须拥有逻辑臂");
+            let guard = fragment.local_state.speculative_access.as_ref().unwrap().guard.clone().unwrap();
+            let part_tx = solver.start_transaction_with_guard(Some(guard));
+            let outcome = solver.with_logical_arm(owner, |solver| {
+                let step = advance_arm(
+                    tid,
+                    task_id,
+                    fraction,
+                    timeout,
+                    stop,
+                    sink,
+                    &mut fragment,
+                    state,
+                    shared,
+                    solver,
+                    consumer,
+                    part_tx,
+                    info,
+                )?;
+                if step.is_none() {
+                    solver.commit_transaction();
+                }
+                Ok(step)
+            });
+            let mut cut = false;
+            match outcome {
+                Ok(Some(true)) => {
+                    cut = prefix_commit::is_cut(&fragment);
+                    if fragment.region_execution.as_mut().unwrap().wave_stop.take().is_some_and(|stop| stop.reached) {
+                        pending.extend_ranked(std::iter::once((branch, fragment, true)), rank);
+                    } else {
+                        reached.push((branch, fragment));
+                    }
+                }
+                Ok(Some(false)) => solver.discard_logical_arm_effects(owner),
+                Ok(None) => {
+                    cut = fragment.region_arrivals.iter().any(prefix_commit::is_cut);
+                    let split_site = location(&fragment);
+                    let children = fragment.region_arrivals.into_iter().enumerate().map(|(index, mut frame)| {
+                        let mut path = branch.clone();
+                        path.push(index);
+                        frame.region_execution.as_mut().unwrap().wave_stop = None;
+                        let forward = location(&frame) != split_site;
+                        (path, frame, forward)
+                    });
+                    if cut {
+                        reached.extend(children.map(|(branch, frame, _)| (branch, frame)));
+                    } else {
+                        pending.extend_ranked(children, rank);
+                    }
+                }
+                Err(error) => {
+                    solver.rollback_transaction(tx);
+                    return Err(error);
                 }
             }
-            Err(error) => {
-                solver.rollback_transaction(tx);
-                return Err(error);
+            if cut {
+                reached.extend(wave.map(|(branch, frame, _)| (branch, frame)));
+                while let Some((branch, frame, _)) = pending.pop() {
+                    reached.push((branch, frame));
+                }
+                break 'waves;
             }
-        }
-        if cut {
-            while let Some(part) = pending.pop() {
-                reached.push(part);
-            }
-            break;
         }
     }
     if reached.is_empty() {

@@ -230,6 +230,15 @@ impl<B> MergeHistory<B> {
     }
 }
 impl<B: crate::bitvector::BV> MergeHistory<B> {
+    /// 波前的多条路径可能继承同一次执行的记录。只共享发生位置和载荷完全相同的前缀。
+    pub(super) fn common_prefix(&self, other: &Self) -> Self {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return self.clone();
+        }
+        let len = self.iter().zip(other.iter()).take_while(|(left, right)| left.same_occurrence(right)).count();
+        self.range(0, len)
+    }
+
     /// 入口段常作为最左子树共享。被拆段时逐条核对载荷和父臂元数据。
     fn has_prefix(&self, prefix: &Self) -> bool {
         if self.len() < prefix.len() {
