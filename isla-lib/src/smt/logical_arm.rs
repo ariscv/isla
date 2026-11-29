@@ -224,6 +224,9 @@ impl<B: BV> Solver<'_, B> {
         if let Some(start) = first_removed {
             self.invalidate_error_snapshot(start);
             self.compact_deferred_prefix(&remove, start);
+            if let Some(footprint) = &mut self.transaction_footprint {
+                footprint.discard_effects(&remove);
+            }
         }
         if let (Some(prefix), Some(start)) = (&mut self.finite_prefix, first_removed) {
             prefix.remove_suffix(finite_domain::BUFFERED, &self.transaction_events, start, false);

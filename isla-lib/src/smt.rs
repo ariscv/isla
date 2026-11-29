@@ -2254,6 +2254,7 @@ pub struct Solver<'ctx, B> {
     replaying_arm_entry: bool,
     arm_body_enums: Option<Vec<Name>>,
     transaction_events: Vec<Event<B>>,
+    transaction_footprint: Option<transaction::TransactionFootprint>,
     finite_prefix: Option<finite_domain::PrefixIndex<'ctx>>,
     coi: Option<coi::Coi<'ctx>>,
     choice_dag: Option<finite_domain::IncrementalChoiceDag<'ctx>>,
@@ -3133,6 +3134,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 replaying_arm_entry: false,
                 arm_body_enums: None,
                 transaction_events: Vec::new(),
+                transaction_footprint: crate::executor::stats::region_progress::enabled()
+                    .then(transaction::TransactionFootprint::default),
                 finite_prefix: ctx
                     .solver_options
                     .finite_domain_enumeration
@@ -3938,6 +3941,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         {
             if let Some(prefix) = &mut self.finite_prefix {
                 prefix.push(finite_domain::BUFFERED, self.transaction_events.len(), &event);
+            }
+            if let Some(footprint) = &mut self.transaction_footprint {
+                footprint.push(&event);
             }
             self.transaction_events.push(event);
             self.transaction_event_guards.push(None);

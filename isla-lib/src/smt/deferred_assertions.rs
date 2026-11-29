@@ -471,22 +471,13 @@ impl<B: BV> Solver<'_, B> {
     }
 
     pub(crate) fn region_definition_footprint(&self) -> serde_json::Value {
-        let mut definitions = 0;
-        let mut nodes = 0;
-        let mut assertions = 0;
-        for event in &self.transaction_events {
-            match event {
-                Event::Smt(Def::DefineConst(_, exp), ..) => {
-                    definitions += 1;
-                    nodes += crate::executor::stats::memory_stats::exp_stats(exp).0;
-                }
-                Event::Smt(Def::Assert(exp), ..) => {
-                    assertions += crate::executor::stats::memory_stats::exp_stats(exp).0;
-                }
-                _ => (),
-            }
-        }
-        serde_json::json!({"definition_events":definitions,"definition_expression_nodes":nodes,"assertion_expression_nodes":assertions,"obligations":self.deferred_assertions.as_ref().map_or(0,|s|s.arm.obligations.len())})
+        let footprint = self.transaction_footprint.as_ref().expect("进度快照需要启用事务诊断");
+        serde_json::json!({
+            "definition_events": footprint.definitions,
+            "definition_expression_nodes": footprint.definition_nodes,
+            "assertion_expression_nodes": footprint.assertion_nodes,
+            "obligations": self.deferred_assertions.as_ref().map_or(0, |s| s.arm.obligations.len()),
+        })
     }
 
     /// 使用失败点的前缀认证错误，后续正常域的约束不参与检查。

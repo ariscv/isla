@@ -215,8 +215,15 @@ pub fn exp_heap_bytes<V>(exp: &Exp<V>) -> usize {
     exp_stats(exp).1
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXP_STATS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// 只读统计原始表达式树节点数与堆载荷；不克隆表达式、不翻译SMT。
 pub fn exp_stats<V>(exp: &Exp<V>) -> (usize, usize) {
+    #[cfg(test)]
+    EXP_STATS_CALLS.set(EXP_STATS_CALLS.get() + 1);
     use Exp::*;
     let mut bytes = 0;
     let mut nodes = 0;

@@ -8,6 +8,79 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TRANSACTION_ID: AtomicU64 = AtomicU64::new(0);
 
+enum EventFootprint {
+    Definition(usize),
+    Assertion(usize),
+    Ignored,
+}
+
+/// 详细进度启用时，每个缓冲事件保留一个计数。快照直接复制当前合计。
+#[derive(Default)]
+pub(super) struct TransactionFootprint {
+    events: Vec<EventFootprint>,
+    pub(super) definitions: usize,
+    pub(super) definition_nodes: usize,
+    pub(super) assertion_nodes: usize,
+}
+
+impl TransactionFootprint {
+    pub(super) fn push<B>(&mut self, event: &Event<B>) {
+        use crate::executor::stats::memory_stats::exp_stats;
+        self.events.push(match event {
+            Event::Smt(Def::DefineConst(_, exp), ..) => {
+                let nodes = exp_stats(exp).0;
+                self.definitions += 1;
+                self.definition_nodes += nodes;
+                EventFootprint::Definition(nodes)
+            }
+            Event::Smt(Def::Assert(exp), ..) => {
+                let nodes = exp_stats(exp).0;
+                self.assertion_nodes += nodes;
+                EventFootprint::Assertion(nodes)
+            }
+            _ => EventFootprint::Ignored,
+        });
+    }
+
+    fn truncate(&mut self, start: usize) {
+        for event in self.events.drain(start..) {
+            match event {
+                EventFootprint::Definition(nodes) => {
+                    self.definitions -= 1;
+                    self.definition_nodes -= nodes;
+                }
+                EventFootprint::Assertion(nodes) => self.assertion_nodes -= nodes,
+                EventFootprint::Ignored => (),
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.events.clear();
+        self.definitions = 0;
+        self.definition_nodes = 0;
+        self.assertion_nodes = 0;
+    }
+
+    pub(super) fn discard_effects(&mut self, removed: &[bool]) {
+        assert_eq!(self.events.len(), removed.len(), "事务诊断计数必须与事件对齐");
+        let mut removed = removed.iter();
+        self.events.retain(|event| {
+            let drop = *removed.next().unwrap();
+            assert!(!drop || matches!(event, EventFootprint::Ignored), "死臂撤销必须保留 SMT 事件");
+            !drop
+        });
+    }
+
+    fn wrap_assertion(&mut self, index: usize, nodes: usize) {
+        let EventFootprint::Assertion(previous) = &mut self.events[index] else {
+            unreachable!("守卫包装必须更新对应的断言计数");
+        };
+        *previous += nodes;
+        self.assertion_nodes += nodes;
+    }
+}
+
 /// 事务句柄只用于定位保存点，必须按后进先出顺序回滚。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SolverTransaction {
@@ -335,6 +408,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             prefix.remove_suffix(BUFFERED, &self.transaction_events, savepoint.events_len, false);
         }
         self.invalidate_error_snapshot(savepoint.events_len);
+        if let Some(footprint) = &mut self.transaction_footprint {
+            footprint.truncate(savepoint.events_len);
+        }
         // 只保留本层的全局枚举定义；内层回滚也不能提前发布到迹。
         let enums: Vec<_> = self
             .transaction_events
@@ -344,6 +420,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .collect();
         self.logical_arms.rewind(savepoint.logical_arms, savepoint.events_len);
         for (event, _) in enums {
+            if let Some(footprint) = &mut self.transaction_footprint {
+                footprint.push(&event);
+            }
             self.transaction_events.push(event);
             // 枚举 sort 是 Context 全局状态，不属于已回滚的分支臂。
             self.transaction_event_guards.push(None);
@@ -353,6 +432,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             // 查询前缀只供活动区域复用；回滚后不能让辅助solver继续持有废弃AST。
             self.region_query = None;
             self.trace.head.append(&mut self.transaction_events);
+            if let Some(footprint) = &mut self.transaction_footprint {
+                footprint.clear();
+            }
             self.transaction_event_guards.clear();
             self.logical_arms.clear();
         }
@@ -552,6 +634,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 self.logical_arms.ordered_register_reads,
             );
             self.trace.head.append(&mut self.transaction_events);
+            if let Some(footprint) = &mut self.transaction_footprint {
+                footprint.clear();
+            }
             self.index_published_suffix(start);
             self.last_committed_transaction = Some((savepoint.token, self.trace.head.len()));
             self.logical_arms.clear();
@@ -960,13 +1045,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
 
         assert_eq!(self.transaction_events.len(), self.transaction_event_guards.len(), "事件条件必须对齐");
-        for (event, condition) in
-            self.transaction_events[start..].iter_mut().zip(&mut self.transaction_event_guards[start..])
+        // Or 和 Not 各增加一个节点，旧断言的节点数已记录。
+        let wrapper_nodes = self.transaction_footprint.as_ref().map_or(0, |_| guard.subexpressions().count() + 2);
+        for (offset, (event, condition)) in
+            self.transaction_events[start..].iter_mut().zip(&mut self.transaction_event_guards[start..]).enumerate()
         {
             if let Event::Smt(Def::Assert(exp), attrs, _) = event {
                 // 新符号的定义可跨臂共享，且它的输入已先发布为声明或定义。
                 if !attrs.is_abbreviation() {
                     *exp = Exp::Or(Box::new(Exp::Not(Box::new(guard.clone()))), Box::new(exp.clone()));
+                    if let Some(footprint) = &mut self.transaction_footprint {
+                        footprint.wrap_assertion(start + offset, wrapper_nodes);
+                    }
                 }
             }
             *condition = Some(match condition.take() {

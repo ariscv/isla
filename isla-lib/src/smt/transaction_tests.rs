@@ -5,6 +5,82 @@ use smtlib::Def::*;
 use smtlib::Exp::*;
 
 #[test]
+fn transaction_definition_footprint_matches_events_without_rescanning() {
+    use crate::executor::stats::memory_stats::EXP_STATS_CALLS;
+
+    let check = |solver: &Solver<B64>| {
+        let (mut definitions, mut definition_nodes, mut assertion_nodes) = (0, 0, 0);
+        for event in &solver.transaction_events {
+            match event {
+                Event::Smt(DefineConst(_, exp), ..) => {
+                    definitions += 1;
+                    definition_nodes += exp.subexpressions().count();
+                }
+                Event::Smt(Assert(exp), ..) => assertion_nodes += exp.subexpressions().count(),
+                _ => (),
+            }
+        }
+        let before = EXP_STATS_CALLS.get();
+        let footprint = solver.region_definition_footprint();
+        assert_eq!(footprint["definition_events"], definitions);
+        assert_eq!(footprint["definition_expression_nodes"], definition_nodes);
+        assert_eq!(footprint["assertion_expression_nodes"], assertion_nodes);
+        assert_eq!(EXP_STATS_CALLS.get(), before, "进度快照不得重新遍历表达式");
+    };
+
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let input = solver.declare_const(Ty::Bool, info);
+    let root = solver.start_transaction();
+    let obsolete = solver.new_logical_arm(None);
+    solver.with_logical_arm(obsolete, |solver| solver.cycle_count());
+    let base = solver.define_const(Var(input), info);
+    solver.assert(Var(base));
+    check(&solver);
+
+    let guard = Not(Box::new(Var(input)));
+    let child = solver.start_transaction();
+    solver.start_transaction_with_guard(Some(guard));
+    let arm = solver.new_logical_arm(None);
+    let imported = Sym::from_u32(20);
+    let suffix = [
+        Event::Smt(DefineConst(imported, Or(Box::new(Var(base)), Box::new(Bool(false)))), DefAttrs::default(), info),
+        Event::Smt(Assert(Var(imported)), DefAttrs::default(), info),
+    ]
+    .map(|event| ArmSuffixEvent {
+        event,
+        guard: Some(Var(base)),
+        register_read_occurrence: None,
+        ordered_register_read: false,
+        cycle: false,
+    });
+    solver.import_arm_suffix(arm, suffix);
+    solver.abbreviate_guard(Var(input), info);
+    solver.get_enum(Name::from_u32(100), 2);
+    check(&solver);
+    solver.commit_transaction();
+    check(&solver);
+    solver.rollback_transaction(child);
+    check(&solver);
+
+    solver.discard_logical_arm_effects(obsolete);
+    solver.start_transaction_with_guard(Some(Var(input)));
+    solver.assert(Not(Box::new(Var(base))));
+    solver.commit_transaction();
+    check(&solver);
+    solver.rollback_transaction(root);
+    check(&solver);
+
+    solver.start_transaction();
+    solver.define_const(Var(input), info);
+    check(&solver);
+    solver.commit_transaction();
+    check(&solver);
+}
+
+#[test]
 fn smt_savepoint_commit_rollback_combinations() {
     let ctx = Context::new(Config::new());
     for outer_commit in [false, true] {
