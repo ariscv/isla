@@ -6,6 +6,7 @@ pub(crate) struct RecoverySlot {
     pub name: Name,
     pub fields: Vec<Name>,
     pub ty: Ty<Name>,
+    pub segment_width: Option<Name>,
 }
 
 #[derive(Debug)]
@@ -20,13 +21,14 @@ enum Value {
     Common,
     Integer(i128),
     Varying,
+    SegmentWidth(Name),
     Fields(BTreeMap<Name, Value>),
 }
 
 impl Value {
     fn common(&self) -> bool {
         match self {
-            Self::Varying => false,
+            Self::Varying | Self::SegmentWidth(_) => false,
             Self::Fields(fields) => fields.values().all(Self::common),
             _ => true,
         }
@@ -83,10 +85,11 @@ impl Value {
         slots: &mut Vec<RecoverySlot>,
     ) -> Option<()> {
         match (self, ty) {
-            (Self::Varying, Ty::I64 | Ty::I128) => {
-                slots.push(RecoverySlot { name, fields: path.clone(), ty: ty.clone() })
+            (Self::Varying | Self::SegmentWidth(_), Ty::I64 | Ty::I128) => {
+                let segment_width = if let Self::SegmentWidth(slot) = self { Some(*slot) } else { None };
+                slots.push(RecoverySlot { name, fields: path.clone(), ty: ty.clone(), segment_width });
             }
-            (Self::Varying, _) => return None,
+            (Self::Varying | Self::SegmentWidth(_), _) => return None,
             (Self::Fields(fields), Ty::Struct(id)) => {
                 for (&field, value) in fields {
                     path.push(field);
@@ -126,6 +129,7 @@ impl<B: BV> FunctionRegions<B> {
             cfg,
             primitives: &primitives,
             recursion: false,
+            segment_arithmetic: None,
             head: entry,
             members: &BTreeSet::new(),
             writes: HashSet::new(),
@@ -159,6 +163,11 @@ impl<B: BV> FunctionRegions<B> {
                         values.insert(name, Value::Varying);
                     }
                 }
+            }
+        }
+        if let Some(widths) = site.segment_widths.get() {
+            for width in widths {
+                values.insert(width.slot, Value::SegmentWidth(width.slot));
             }
         }
         let mut nodes = BTreeSet::new();

@@ -1,6 +1,6 @@
 //! 按已认证的循环控制值推演，将片段交回原区域的汇合与交付逻辑。
 use super::*;
-use crate::ir::regions::loop_control::{recursive_control, RecursiveControl, Site as ControlSite, Source};
+use crate::ir::regions::loop_control::{recursive_control, RecursiveControl, Site as ControlSite, Source, WidthInput};
 
 mod shared_prefix;
 use crate::ir::regions::{instruction_operands, RegionKind};
@@ -242,6 +242,7 @@ pub(in crate::executor) struct Retry<B> {
     info: SourceLoc,
     candidates: Candidates<B>,
     shared: Option<Arc<shared_prefix::Recovery<B>>>,
+    segment_widths: Arc<[SegmentWidth]>,
 }
 
 impl<B: BV> Retry<B> {
@@ -297,7 +298,69 @@ fn install_choices<B: BV>(frame: &mut LocalFrame<B>, candidate: &Candidate<B>) {
     }
 }
 
-fn install<B: BV>(frame: &mut LocalFrame<B>, target: Target, candidate: &Candidate<B>, args: Option<&mut [Val<B>]>) {
+#[derive(Clone, Debug)]
+struct SegmentWidth {
+    slot: Name,
+    ty: Ty<Name>,
+    originals: BTreeMap<i128, i128>,
+}
+
+impl SegmentWidth {
+    fn width<B: BV>(&self, count: &Val<B>, ty: &Ty<Name>) -> Option<Val<B>> {
+        let count = integer_value(count)?;
+        let original = *self.originals.get(&count)?;
+        if original <= 0 || count <= 0 || original % count != 0 {
+            return None;
+        }
+        let width = original / count;
+        match ty {
+            Ty::I64 => i64::try_from(width).ok().map(Val::I64),
+            Ty::I128 => Some(Val::I128(width)),
+            _ => unreachable!("段宽槽必须是整数"),
+        }
+    }
+}
+
+fn integer_value<B>(value: &Val<B>) -> Option<i128> {
+    match value {
+        Val::I64(n) => Some(i128::from(*n)),
+        Val::I128(n) => Some(*n),
+        _ => None,
+    }
+}
+
+fn original_width<B: BV>(value: &Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Option<i128> {
+    match value {
+        Val::Symbolic(sym) => {
+            if let Some(width) = solver.structural_i128(*sym) {
+                return Some(width);
+            }
+            let ty = match solver.length(*sym) {
+                Some(64) => Ty::I64,
+                Some(128) => Ty::I128,
+                _ => unreachable!("原宽度绑定必须是整数"),
+            };
+            integer_value(&shared_prefix::concrete_value(value, &ty, solver, info)?)
+        }
+        Val::Guarded(guard, arms) => match solver.structural_bool(&Var(*guard)) {
+            Some(true) => original_width(&arms.0, solver, info),
+            Some(false) => original_width(&arms.1, solver, info),
+            None => {
+                let left = original_width(&arms.0, solver, info)?;
+                (original_width(&arms.1, solver, info) == Some(left)).then_some(left)
+            }
+        },
+        _ => integer_value(value),
+    }
+}
+
+fn install<B: BV>(
+    frame: &mut LocalFrame<B>,
+    target: Target,
+    candidate: &Candidate<B>,
+    args: Option<&mut [Val<B>]>,
+    widths: &[SegmentWidth],
+) {
     install_choices(frame, candidate);
     match target {
         Target::Argument(index) => {
@@ -313,6 +376,12 @@ fn install<B: BV>(frame: &mut LocalFrame<B>, target: Target, candidate: &Candida
         Target::Local(name) => {
             let previous = frame.vars_mut().insert(name, UVal::Init(candidate.value.clone()));
             assert!(matches!(previous, Some(UVal::Init(_))), "控制量必须已初始化");
+            for width in widths {
+                if let Some(value) = width.width(&candidate.value, &width.ty) {
+                    let previous = frame.vars_mut().insert(width.slot, UVal::Init(value));
+                    assert!(matches!(previous, Some(UVal::Init(_))), "段宽槽必须已初始化");
+                }
+            }
         }
     }
 }
@@ -335,7 +404,7 @@ pub(in crate::executor) fn resume<B: BV>(
             shared.install(frame, range.start);
             install_choices(frame, &selected);
         } else {
-            install(frame, retry.target, &selected, None);
+            install(frame, retry.target, &selected, None, &retry.segment_widths);
         }
         if diagnostics::enabled() {
             eprintln!(
@@ -592,7 +661,7 @@ pub(in crate::executor) fn call<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
     candidates.trim(solver);
     let target = Target::Argument(index);
     if let Some(only) = candidates.selected() {
-        install(frame, target, &only, Some(args));
+        install(frame, target, &only, Some(args), &[]);
         return Ok(None);
     }
     let pc = frame.pc;
@@ -609,6 +678,7 @@ pub(in crate::executor) fn call<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         candidates,
         region,
         Some(args),
+        Arc::from([]),
         info,
         tid,
         task_id,
@@ -701,9 +771,50 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
             report_unproven(site, frame.function_name, &value, shared);
             continue;
         };
+        let widths = site.segment_widths.get_or_init(|| {
+            shared.function_regions.lock().unwrap()[&(frame.function_name, true)].find_segment_widths(site, shared)
+        });
+        let widths: Arc<[_]> = widths
+            .iter()
+            .filter_map(|width| {
+                if width.producer.is_some_and(|function| {
+                    frame.function_assumptions.contains_key(&function)
+                        || stop
+                            .and_then(|stops| stops.should_stop(function, frame.function_name, &frame.backtrace))
+                            .is_some()
+                }) || !matches!(frame.vars().get(&width.slot), Some(UVal::Init(_)))
+                {
+                    return None;
+                }
+                let originals = match width.input {
+                    WidthInput::Constant(width) => candidates
+                        .iter()
+                        .filter_map(|candidate| Some((integer_value(&candidate.value)?, width)))
+                        .collect(),
+                    WidthInput::Local(name) => {
+                        let UVal::Init(value) = frame.vars().get(&name)? else { return None };
+                        let common = original_width(value, solver, info);
+                        candidates
+                            .iter()
+                            .filter_map(|candidate| {
+                                let count = integer_value(&candidate.value)?;
+                                if let Some(width) = common {
+                                    return Some((count, width));
+                                }
+                                let tx = solver.start_transaction_with_guard(Some(candidate.guard.clone()));
+                                let width = original_width(value, solver, info);
+                                solver.rollback_transaction(tx);
+                                Some((count, width?))
+                            })
+                            .collect()
+                    }
+                };
+                Some(SegmentWidth { slot: width.slot, ty: width.ty.clone(), originals })
+            })
+            .collect();
         let target = Target::Local(slot);
         if let [only] = candidates.as_slice() {
-            install(frame, target, only, None);
+            install(frame, target, only, None, &widths);
             continue;
         }
         if let Some(result) = partition(
@@ -711,6 +822,7 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
             candidates.into(),
             region.clone(),
             None,
+            widths,
             info,
             tid,
             task_id,
@@ -756,6 +868,7 @@ fn partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     candidates: Candidates<B>,
     region: Arc<Region>,
     args: Option<&[Val<B>]>,
+    segment_widths: Arc<[SegmentWidth]>,
     info: SourceLoc,
     tid: usize,
     task_id: TaskId,
@@ -788,6 +901,7 @@ fn partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         info,
         candidates,
         shared: None,
+        segment_widths,
     };
     let guard = retry.candidates.guard();
     if diagnostics::enabled() {

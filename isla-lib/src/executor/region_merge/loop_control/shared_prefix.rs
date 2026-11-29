@@ -83,7 +83,12 @@ fn slot_value<'a, B: BV>(frame: &'a LocalFrame<B>, slot: &RecoverySlot) -> Optio
     field(value, &slot.fields)
 }
 
-fn concrete_value<B: BV>(value: &Val<B>, ty: &Ty<Name>, solver: &mut Solver<B>, info: SourceLoc) -> Option<Val<B>> {
+pub(super) fn concrete_value<B: BV>(
+    value: &Val<B>,
+    ty: &Ty<Name>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Option<Val<B>> {
     match value {
         Val::I64(_) | Val::I128(_) => Some(value.clone()),
         Val::Symbolic(sym) => {
@@ -131,7 +136,7 @@ pub(in crate::executor) fn check_shared_prefix<B: BV>(
         .plan
         .recovery
         .iter()
-        .map(|slot| Some((slot_value(frame, slot)?, &slot.ty)))
+        .map(|slot| Some((slot_value(frame, slot)?, slot)))
         .collect::<Option<Vec<_>>>()
         .ok_or_else(rejected)?;
     let mut recovered = Vec::new();
@@ -139,7 +144,12 @@ pub(in crate::executor) fn check_shared_prefix<B: BV>(
         let tx = solver.start_transaction_with_guard(Some(candidate.guard.clone()));
         let concrete = bindings
             .iter()
-            .map(|(value, ty)| concrete_value(value, ty, solver, pending.entry.info))
+            .map(|(value, slot)| {
+                slot.segment_width
+                    .and_then(|name| pending.entry.segment_widths.iter().find(|width| width.slot == name))
+                    .and_then(|width| width.width(&candidate.value, &slot.ty))
+                    .or_else(|| concrete_value(value, &slot.ty, solver, pending.entry.info))
+            })
             .collect::<Option<Vec<_>>>();
         solver.rollback_transaction(tx);
         recovered.push(concrete.ok_or_else(rejected)?);
@@ -272,4 +282,129 @@ pub(in crate::executor::region_merge) fn try_shared_prefix<'ir, 'task, B: BV>(
         );
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::smt::{Config, Context};
+
+    #[test]
+    fn recovers_width_from_each_exact_segment_count() -> Result<(), ExecError> {
+        use crate::bitvector::b64::B64;
+        use crate::ir::{Ty, RETURN};
+        use crate::primop::{binary_primops, variadic_primops};
+        use crate::primop_util::{length_bits, smt_i128, smt_value};
+        use smtlib::Exp::{Bvsdiv, Ite, Neq, ZeroExtend};
+
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let width_slot = Name::from_u32(101);
+        let unknown_slot = Name::from_u32(102);
+        let width = smt_i128(8);
+        let aligned = solver.declare_const(smtlib::Ty::Bool, info);
+        let exponent = solver.declare_const(smtlib::Ty::BitVec(2), info);
+        let raw = solver.declare_bitvector(64, info);
+        let unknown = solver.declare_const(smtlib::Ty::BitVec(64), info);
+        let bytes = solver.define_const(
+            smtlib::Exp::Bvshl(Box::new(smt_i128(1)), Box::new(ZeroExtend(126, Box::new(Var(exponent))))),
+            info,
+        );
+        let count = solver.define_const(Bvsdiv(Box::new(width.clone()), Box::new(Var(bytes))), info);
+        let bytes_merged =
+            solver.define_const(Ite(Box::new(Var(aligned)), Box::new(width.clone()), Box::new(Var(bytes))), info);
+        let count_merged =
+            solver.define_const(Ite(Box::new(Var(aligned)), Box::new(smt_i128(1)), Box::new(Var(count))), info);
+        let bytes = solver.define_const(Extract(63, 0, Box::new(Var(bytes_merged))), info);
+        let count = solver.define_const(Extract(63, 0, Box::new(Var(count_merged))), info);
+        let mut original = super::super::tests::segment_boundary_frame(aligned);
+        original.vars_mut().insert(RETURN, UVal::Init(Val::Symbolic(count)));
+        original.vars_mut().insert(width_slot, UVal::Init(Val::Symbolic(bytes)));
+        original.vars_mut().insert(unknown_slot, UVal::Init(Val::Symbolic(unknown)));
+        let candidates: Vec<_> = [1, 2, 4, 8]
+            .into_iter()
+            .map(|n| Candidate {
+                value: Val::I64(n),
+                guard: Eq(Box::new(Var(count)), Box::new(Bits64(B64::new(n as u64, 64)))),
+                choices: HashMap::new(),
+            })
+            .collect();
+        let widths = Arc::from([
+            SegmentWidth {
+                slot: width_slot,
+                ty: Ty::I64,
+                originals: [1, 2, 4, 8].into_iter().map(|count| (count, 8)).collect(),
+            },
+            SegmentWidth { slot: unknown_slot, ty: Ty::I64, originals: BTreeMap::new() },
+        ]);
+        let mut region = original.region_execution.as_ref().unwrap().region.as_ref().clone();
+        region.join = RegionPoint::Instruction(original.pc + 1);
+        let plan = Arc::new(SharedPrefix {
+            region: Arc::new(region),
+            order: (usize::MAX, RETURN, [RETURN; 3]),
+            recovery: vec![RecoverySlot {
+                name: width_slot,
+                fields: vec![],
+                ty: Ty::I64,
+                segment_width: Some(width_slot),
+            }],
+        });
+        let entry = Retry {
+            function: original.function_name,
+            pc: original.pc,
+            depth: original.backtrace.len(),
+            info,
+            target: Target::Local(RETURN),
+            candidates: candidates.clone().into(),
+            shared: None,
+            segment_widths: widths,
+        };
+        let mut prefix = original.clone();
+        prefix.pending_loop_split = Some(PendingLoopSplit {
+            scope: 0,
+            plan,
+            entry: entry.clone(),
+            binding: Val::Symbolic(count),
+            recovered: None,
+        });
+        solver.with_deferred_region_queries(|solver| check_shared_prefix(&mut prefix, solver))?;
+        let recovered = prefix.pending_loop_split.unwrap().recovered.unwrap();
+        for (index, candidate) in candidates.iter().enumerate() {
+            let arm = solver.start_transaction_with_guard(Some(candidate.guard.clone()));
+            let expected = 8 >> index;
+            let mut ordinary = original.clone();
+            install(&mut ordinary, entry.target, candidate, None, &entry.segment_widths);
+            let mut shared = original.clone();
+            recovered.install(&mut shared, index);
+            for mut frame in [ordinary, shared] {
+                assert!(
+                    matches!(frame.vars().get(&unknown_slot), Some(UVal::Init(Val::Symbolic(id))) if *id == unknown)
+                );
+                let Some(UVal::Init(Val::I64(width))) = frame.vars().get(&width_slot) else {
+                    panic!("拆片应安装具体段宽");
+                };
+                assert_eq!(*width, expected);
+                let different = Neq(Box::new(Var(bytes)), Box::new(Bits64(B64::new(expected as u64, 64))));
+                assert_eq!(solver.check_sat_with(&different, info), SmtResult::Unsat);
+                let bits = Val::Symbolic(raw);
+                let high = Val::I128(i128::from(8 * width - 1));
+                let sliced = variadic_primops()["vector_subrange"](
+                    vec![bits, high, Val::I128(0)],
+                    &mut solver,
+                    &mut frame,
+                    info,
+                )?;
+                assert!(!sliced.contains_sym_bits());
+                assert_eq!(length_bits(&sliced, &mut solver, info)?, 8 * expected as u32);
+                let bit = binary_primops()["vector_access"](sliced, Val::I128(0), &mut solver, info)?;
+                assert_eq!(length_bits(&bit, &mut solver, info)?, 1);
+                let different = Neq(Box::new(smt_value(&bit, info)?), Box::new(Extract(0, 0, Box::new(Var(raw)))));
+                assert_eq!(solver.check_sat_with(&different, info), SmtResult::Unsat);
+            }
+            solver.rollback_transaction(arm);
+        }
+        Ok(())
+    }
 }

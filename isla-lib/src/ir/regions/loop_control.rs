@@ -2,7 +2,9 @@ use super::*;
 use crate::ir::Ty;
 use crate::source_loc::SourceLoc;
 
+mod segment_width;
 mod shared_prefix;
+pub(crate) use segment_width::{SegmentWidth, WidthInput};
 pub(crate) use shared_prefix::{RecoverySlot, SharedPrefix};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +29,7 @@ pub(crate) struct Site {
     pub reported: std::sync::Mutex<HashSet<Option<u32>>>,
     pub order_supported: OnceLock<bool>,
     pub shared_prefix: OnceLock<Option<Arc<SharedPrefix>>>,
+    pub segment_widths: OnceLock<Vec<SegmentWidth>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,9 +39,13 @@ enum Term {
     Input(Name),
     Current(Name),
     Call(usize, Vec<Name>),
+    Reaching(Name, Vec<Name>, BTreeSet<Def>),
     Add(Box<Term>, Box<Term>),
     Sub(Box<Term>, Box<Term>),
     Comparison(Box<Term>, Box<Term>),
+    Equal(Box<Term>, Box<Term>),
+    Multiply(Box<Term>, Box<Term>),
+    Divide(Box<Term>, Box<Term>),
     Not(Box<Term>),
     Empty(Box<Term>),
     Tail(Box<Term>),
@@ -92,6 +99,7 @@ impl Term {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Def {
+    Unknown,
     Entry,
     Header,
     Write(usize),
@@ -130,11 +138,18 @@ impl<B: BV> Primitives<B> {
 
 type Key = (usize, Name, Vec<Name>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegmentArithmetic {
+    Caller,
+    Producer,
+}
+
 struct Slice<'a, B> {
     ir: &'a [Instr<Name, B>],
     cfg: &'a RegionCfg,
     primitives: &'a Primitives<B>,
     recursion: bool,
+    segment_arithmetic: Option<SegmentArithmetic>,
     head: usize,
     members: &'a BTreeSet<usize>,
     writes: HashSet<Name>,
@@ -160,6 +175,10 @@ impl<B: BV> Slice<'_, B> {
                 defs.insert(Def::Entry);
             }
             for pred in self.cfg.predecessors(read) {
+                if self.segment_arithmetic == Some(SegmentArithmetic::Caller) && pred >= read {
+                    defs.insert(Def::Unknown);
+                    continue;
+                }
                 if let Some((dest, path)) = destination(&self.ir[pred]) {
                     if dest == name && (fields.starts_with(&path) || path.starts_with(fields)) {
                         defs.insert(Def::Write(pred));
@@ -194,14 +213,19 @@ impl<B: BV> Slice<'_, B> {
     }
 
     fn variable_uncached(&mut self, pc: usize, name: Name, fields: &[Name]) -> Option<Term> {
-        let mut defs = self.definitions(pc, name, fields).into_iter();
-        let first = self.value(defs.next()?, name, fields)?;
-        for def in defs {
-            if self.value(def, name, fields)? != first {
-                return None;
-            }
+        let definitions = self.definitions(pc, name, fields);
+        let mut defs = definitions.iter().copied();
+        let first = self.value(defs.next()?, name, fields);
+        if first.is_some() && defs.all(|def| self.value(def, name, fields) == first) {
+            return first;
         }
-        Some(first)
+        // 同一个合流产生的绑定仍可作除数，即使各来边的值不同。
+        if self.segment_arithmetic == Some(SegmentArithmetic::Caller)
+            && definitions.iter().all(|def| matches!(def, Def::Write(_)))
+        {
+            return Some(Term::Reaching(name, fields.to_vec(), definitions));
+        }
+        None
     }
 
     fn value(&mut self, def: Def, name: Name, fields: &[Name]) -> Option<Term> {
@@ -220,6 +244,7 @@ impl<B: BV> Slice<'_, B> {
             Instr::PrimopUnary(_, f, arg, _) if fields.is_empty() => {
                 let identity = ["%i64->%i", "%i->%i64", "sail_unsigned"]
                     .iter()
+                    .filter(|id| self.segment_arithmetic.is_none() || **id != "sail_unsigned")
                     .any(|id| self.primitives.unary.get(*id).is_some_and(|p| std::ptr::fn_addr_eq(*p, *f)));
                 if self.recursion && std::ptr::fn_addr_eq(self.primitives.unary["%i64->%i"], *f) {
                     let value = self.exp(pc, arg, &[])?;
@@ -236,12 +261,26 @@ impl<B: BV> Slice<'_, B> {
                     Term::add(Term::Int(0), self.exp(pc, arg, &[])?, true)
                 } else if std::ptr::fn_addr_eq(self.primitives.unary["not"], *f) {
                     Some(Term::Not(Box::new(self.exp(pc, arg, &[])?)))
+                } else if self.segment_arithmetic.is_some() {
+                    Some(Term::Call(pc, Vec::new()))
                 } else {
                     None
                 }
             }
             Instr::PrimopBinary(_, f, a, b, _) if fields.is_empty() => {
                 let has = |id| self.primitives.binary.get(id).is_some_and(|p| std::ptr::fn_addr_eq(*p, *f));
+                if self.segment_arithmetic.is_some() {
+                    let arithmetic = if has("eq_int") {
+                        Term::Equal
+                    } else if has("mult_int") {
+                        Term::Multiply
+                    } else if has("tdiv_int") {
+                        Term::Divide
+                    } else {
+                        return Some(Term::Call(pc, Vec::new()));
+                    };
+                    return Some(arithmetic(Box::new(self.exp(pc, a, &[])?), Box::new(self.exp(pc, b, &[])?)));
+                }
                 let op = if self.recursion {
                     if has("sub_bits") {
                         Op::Bvsub
@@ -294,6 +333,7 @@ impl<B: BV> Slice<'_, B> {
             };
         }
         match op {
+            Op::Eq if self.segment_arithmetic.is_some() => Some(Term::Equal(Box::new(a), Box::new(b))),
             Op::Add | Op::Bvadd => Term::add(a, b, false),
             Op::Sub | Op::Bvsub => Term::add(a, b, true),
             Op::Eq | Op::Neq | Op::Lt | Op::Lteq | Op::Gt | Op::Gteq => {
@@ -325,7 +365,12 @@ impl<B: BV> Slice<'_, B> {
                 [a] if matches!(op, Op::Not) => Some(Term::Not(Box::new(self.exp(pc, a, &[])?))),
                 [a] if matches!(op, Op::IsEmpty) => Some(Term::Empty(Box::new(self.exp(pc, a, &[])?))),
                 [a] if matches!(op, Op::Tail) => Some(Term::Tail(Box::new(self.exp(pc, a, &[])?))),
-                [a] if !self.recursion && matches!(op, Op::Unsigned(_) | Op::Signed(_)) => self.exp(pc, a, &[]),
+                [a] if !self.recursion
+                    && self.segment_arithmetic.is_none()
+                    && matches!(op, Op::Unsigned(_) | Op::Signed(_)) =>
+                {
+                    self.exp(pc, a, &[])
+                }
                 _ => None,
             },
             _ => None,
@@ -571,6 +616,7 @@ pub(crate) fn recursive_control<B: BV>(
         cfg: &cfg,
         primitives: &primitives,
         recursion: true,
+        segment_arithmetic: None,
         head: 0,
         members: &BTreeSet::new(),
         writes: HashSet::new(),
@@ -720,6 +766,7 @@ impl<B: BV> FunctionRegions<B> {
                 cfg,
                 primitives: &primitives,
                 recursion: false,
+                segment_arithmetic: None,
                 head,
                 members: &members,
                 writes,
@@ -799,6 +846,7 @@ impl<B: BV> FunctionRegions<B> {
                         reported: Default::default(),
                         order_supported: OnceLock::new(),
                         shared_prefix: OnceLock::new(),
+                        segment_widths: OnceLock::new(),
                     });
                     break;
                 }
@@ -864,6 +912,7 @@ pub(crate) fn proves_order<B: BV>(
             cfg: &cfg,
             primitives: &primitives,
             recursion: false,
+            segment_arithmetic: None,
             head: 0,
             members: &BTreeSet::new(),
             writes: HashSet::new(),

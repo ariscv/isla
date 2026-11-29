@@ -85,6 +85,7 @@ fn loop_control_retry_keeps_the_last_value_after_symbol_rename() {
         info: SourceLoc::unknown(),
         candidates: candidates.into(),
         shared: None,
+        segment_widths: Arc::from([]),
     };
     retry.candidates.restrict(false);
     assert_eq!(retry.candidates.guard(), Var(b));
@@ -197,7 +198,7 @@ fn loop_back_edge_abbreviates_historical_register_read_guards() {
     }
 }
 
-fn segment_boundary_frame(flag: Sym) -> LocalFrame<'static, B64> {
+pub(super) fn segment_boundary_frame(flag: Sym) -> LocalFrame<'static, B64> {
     use crate::ir::regions::RegionPoint;
 
     let function = Name::from_u32(100);
