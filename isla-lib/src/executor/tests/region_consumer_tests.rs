@@ -934,3 +934,42 @@ fn overlay_vector_materializes_in_events_cache_and_return() {
     }
     assert_eq!(exits, [true; 3]);
 }
+
+#[test]
+fn region_consumer_loop_jump_retries_under_parent_guard() {
+    run_deep_region_test(|| {
+        let mut shared = empty_shared_state();
+        let callee = shared.symtab.intern("zconsumer_loop");
+        let selector_slot = test_name(1891);
+        let body = vec![
+            Instr::Decl(selector_slot, Ty::Bool, info()),
+            Instr::PrimopReset(
+                Loc::Id(selector_slot),
+                Arc::new(|_, _, _| Ok(Val::Guarded(Sym::from_u32(1), Box::new((Val::Bool(true), Val::Bool(false)))))),
+                primop::Effect::Pure,
+                None,
+                info(),
+            ),
+            Instr::Jump(Exp::Call(Op::Not, vec![Exp::Id(selector_slot)]), 5, info()),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+            Instr::End,
+            Instr::Copy(Loc::Id(selector_slot), Exp::Bool(true), info()),
+            Instr::Goto(2),
+        ];
+        shared.functions.insert(callee, (Vec::new(), &Ty::Bool, Box::leak(body.into_boxed_slice())));
+        let code = vec![
+            Instr::Jump(input(0), 3, info()),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+            Instr::Goto(4),
+            Instr::Call(Loc::Id(RETURN), false, callee, Vec::new(), info()),
+            Instr::End,
+        ];
+        let expected = paths(vec![Instr::Copy(Loc::Id(RETURN), input(0), info()), Instr::End], &shared, 2, false);
+        for strategy in strategies() {
+            let result =
+                paths_with_state(code.clone(), &shared, 2, limits(strategy), crate::memory::Memory::new(), |_| ());
+            assert_eq!(equivalent_paths(&expected, &result, 2, true), (1, 1), "{strategy:?}");
+            assert!(result[0].records.iter().any(|record| record.branch_pc == 0 && record.function == TOP_LEVEL_LET));
+        }
+    });
+}
