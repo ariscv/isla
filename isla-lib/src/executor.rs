@@ -629,9 +629,13 @@ fn write_register_from_vector<'ir, B: BV>(
         ConcreteIndex(i) => {
             // This unwrap should be same as all register references must point to value registers
             region_merge::record_write(local_state, regs[i], true)?;
-            if local_state.speculative_access.is_none() {
+            if local_state.speculative_access.as_ref().is_none_or(|access| access.ordered_events) {
                 crate::primop_util::prepare_register_event(&mut value, solver, info)?;
-                solver.add_event(Event::WriteReg(regs[i], Vec::new(), value.clone()));
+                region_merge::record_register_write_event(
+                    local_state,
+                    Event::WriteReg(regs[i], Vec::new(), value.clone()),
+                    solver,
+                );
             }
             if crate::smt::scenario_access_events_enabled() && !shared_state.untraced_registers.contains(&regs[i]) {
                 solver.add_event(Event::ScenarioWriteReg { register: regs[i], data: value.clone(), selected: None });
@@ -713,15 +717,18 @@ fn write_register_from_vector<'ir, B: BV>(
             for (register, selected) in observed {
                 solver.add_event(Event::ScenarioWriteReg { register, data: value.clone(), selected: Some(selected) });
             }
-            if local_state.speculative_access.is_some() {
-                return Ok(());
+            if local_state.speculative_access.as_ref().is_none_or(|access| access.ordered_events) {
+                region_merge::record_register_write_event(
+                    local_state,
+                    Event::Abstract {
+                        name: WRITE_REGISTER_FROM_VECTOR,
+                        primitive: true,
+                        args: vec![n, value, regs_vector, Val::Vector(reg_values)],
+                        return_value: Val::Unit,
+                    },
+                    solver,
+                );
             }
-            solver.add_event(Event::Abstract {
-                name: WRITE_REGISTER_FROM_VECTOR,
-                primitive: true,
-                args: vec![n, value, regs_vector, Val::Vector(reg_values)],
-                return_value: Val::Unit,
-            })
         }
     }
 
@@ -1005,9 +1012,13 @@ fn assign_with_accessor<'ir, B: BV>(
                 cost::make_mut(&mut local_state.lets).insert(*id, UVal::Init(v));
             } else {
                 if !shared_state.untraced_registers.contains(id) {
-                    if local_state.speculative_access.is_none() {
+                    if local_state.speculative_access.as_ref().is_none_or(|access| access.ordered_events) {
                         crate::primop_util::prepare_register_event(&mut v, solver, info)?;
-                        solver.add_event(Event::WriteReg(*id, accessor.to_vec(), v.clone()));
+                        region_merge::record_register_write_event(
+                            local_state,
+                            Event::WriteReg(*id, accessor.to_vec(), v.clone()),
+                            solver,
+                        );
                     }
                     if crate::smt::scenario_access_events_enabled() {
                         solver.add_event(Event::ScenarioWriteReg { register: *id, data: v.clone(), selected: None });

@@ -722,6 +722,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.logical_arms.mark_register_read(occurrence, ordered);
     }
 
+    pub(crate) fn add_ordered_region_register_write(&mut self, event: Event<B>) {
+        assert!(event.is_register_write(), "有序写标记必须对应寄存器写");
+        if !self.savepoints.is_empty() {
+            self.logical_arms.ordered_register_reads = true;
+        }
+        self.add_event(event);
+    }
+
     /// 将已 alpha 重命名的远端臂事件加入当前保存点。
     ///
     /// 后缀携带纯 SMTLIB 和执行迹数据，断言已应用远端臂的守卫。当前保存点提交时
@@ -749,6 +757,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     item.guard.map(Arc::new);
                 if let Some(occurrence) = item.register_read_occurrence {
                     solver.logical_arms.mark_register_read(occurrence, item.ordered_register_read);
+                } else if item.ordered_register_read {
+                    assert!(solver.transaction_events.last().unwrap().is_register_write());
+                    solver.logical_arms.ordered_register_reads = true;
                 }
                 if item.cycle {
                     solver.logical_arms.mark_cycle(solver.transaction_events.len());
@@ -771,7 +782,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     guard: guard.as_deref().cloned(),
                     event: event.as_ref().clone(),
                     register_read_occurrence: read.map(|value| value.get() - 1),
-                    ordered_register_read: read.is_some() && self.logical_arms.ordered_register_reads,
+                    ordered_register_read: (read.is_some() || event.is_register_write())
+                        && self.logical_arms.ordered_register_reads,
                     cycle,
                 })
             })

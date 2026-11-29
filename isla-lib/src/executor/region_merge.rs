@@ -117,6 +117,13 @@ impl RegionExecution {
     }
 }
 
+/// 有序写在实际位置缓冲。只含纯局部计算及直接写入的区域可在出口合并整个写序列。
+#[derive(Clone, Debug)]
+pub(super) enum OrderedWrites<B> {
+    Emitted,
+    AtExit(Vec<(Name, Vec<Accessor>, Val<B>)>),
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct AccessLog<B> {
     pub writes: WriteSet,
@@ -134,6 +141,7 @@ pub(super) struct AccessLog<B> {
     pub writes_allowed: bool,
     pub global_state: bool,
     pub ordered_events: bool,
+    pub ordered_writes: Option<OrderedWrites<B>>,
 }
 
 /// 保留同一读取足迹的完整到达域，只在确实增加析取时登记新定义。
@@ -201,6 +209,15 @@ impl<B: BV> AccessLog<B> {
             writes_allowed: self.writes_allowed,
             global_state: self.global_state,
             ordered_events: self.ordered_events,
+            ordered_writes: self.ordered_writes.as_ref().map(|writes| match writes {
+                OrderedWrites::Emitted => OrderedWrites::Emitted,
+                OrderedWrites::AtExit(writes) => OrderedWrites::AtExit(
+                    writes
+                        .iter()
+                        .map(|(name, path, value)| (*name, path.clone(), value.remap_symbols(remap)))
+                        .collect(),
+                ),
+            }),
         }
     }
 
@@ -461,7 +478,11 @@ pub(super) fn record_write<B: BV>(state: &mut LocalState<B>, id: Name, register:
         }
         if register {
             let first = log.writes.modified_regs.insert(id);
-            if log.ordered_events && !log.global_state && !first {
+            if log.ordered_events
+                && !log.global_state
+                && !first
+                && (state.regs.is_relaxed(id) || state.regs.has_old_writes(id))
+            {
                 return Err(log.reject(SpeculativeRejectReason::RepeatedRegisterWrite));
             }
             if log.ordered_events && !log.global_state && log.writes.read_regs.contains(&id) {
@@ -475,6 +496,23 @@ pub(super) fn record_write<B: BV>(state: &mut LocalState<B>, id: Name, register:
         }
     }
     Ok(())
+}
+
+/// 按实际位置缓冲写事件，或按已对齐的原始写序在出口发布。
+pub(super) fn record_register_write_event<B: BV>(state: &mut LocalState<B>, event: Event<B>, solver: &mut Solver<B>) {
+    let Some(access) = &mut state.speculative_access else {
+        solver.add_event(event);
+        return;
+    };
+    match access.ordered_writes.as_mut().expect("有序写入必须保存写序列") {
+        OrderedWrites::Emitted => solver.add_ordered_region_register_write(event),
+        OrderedWrites::AtExit(writes) => {
+            let Event::WriteReg(name, accessor, value) = event else {
+                unreachable!("只延迟直接寄存器写入");
+            };
+            writes.push((name, accessor, value));
+        }
+    }
 }
 
 pub(super) fn policy<B: BV>(frame: &LocalFrame<B>, state: &TaskState<B>, info: SourceLoc) -> MergeMode {
@@ -1609,6 +1647,11 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
             writes_allowed: true,
             global_state: state.execution_limits.as_ref().is_some_and(|limits| limits.region_global_state),
             ordered_events: state.execution_limits.as_ref().is_some_and(|limits| limits.ordered_events),
+            ordered_writes: state
+                .execution_limits
+                .as_ref()
+                .filter(|limits| limits.ordered_events)
+                .map(|_| OrderedWrites::Emitted),
         });
     }
     base
@@ -1746,6 +1789,48 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     use smtlib::Exp::{Not, Var};
     let record_id = next_region_record();
     let mut base = prepare_region_base(frame, &region, depth, mode, state, info);
+    if frame.region_execution.is_none()
+        && state.execution_limits.as_ref().is_some_and(|limits| limits.ordered_events)
+        && !region.has_back_edge
+    {
+        // 只有两条直线臂的写序列逐项对齐，才能在出口发布合并值。
+        let is_register = |name| frame.regs().contains_key(name) || shared.registers.contains_key(&name);
+        let writes = |mut pc| -> Option<Vec<Name>> {
+            let mut writes = Vec::new();
+            while region.nodes.contains(&pc) {
+                let exp = match &frame.instrs[pc] {
+                    Instr::Goto(next) => {
+                        pc = *next;
+                        continue;
+                    }
+                    Instr::Decl(..) => {
+                        pc += 1;
+                        continue;
+                    }
+                    Instr::Init(_, _, exp, _) => exp,
+                    Instr::Copy(Loc::Id(name), exp, _) => {
+                        if is_register(*name) {
+                            writes.push(*name);
+                        }
+                        exp
+                    }
+                    _ => return None,
+                };
+                let mut names = HashSet::new();
+                exp.collect_ids(&mut names);
+                if names.into_iter().any(is_register) {
+                    return None;
+                }
+                pc += 1;
+            }
+            (region.join == RegionPoint::Instruction(pc)).then_some(writes)
+        };
+        if writes(target).is_some_and(|target_writes| writes(fallthrough) == Some(target_writes)) {
+            let access = cost::make_mut(&mut base.local_state).speculative_access.as_mut().unwrap();
+            access.ordered_writes = Some(OrderedWrites::AtExit(Vec::new()));
+        }
+    }
+
     let mut control_retry = if matches!(consumer, Some(ConsumerRetry::LoopControl { .. })) {
         // 入口重试只属于尚未消费的片，不随汇合后的基帧继续。
         frame.loop_control_retry = None;
