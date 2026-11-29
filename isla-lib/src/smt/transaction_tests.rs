@@ -1525,3 +1525,28 @@ fn savepoint_rollback_restores_logical_arm_projection() {
     }
     solver.rollback_transaction(root);
 }
+
+#[test]
+fn nested_event_guards_share_storage_and_publish_the_original_condition() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let guards: Vec<_> = (0..16).map(|_| Var(solver.declare_const(Ty::Bool, SourceLoc::unknown()))).collect();
+    solver.start_transaction();
+    for guard in &guards {
+        solver.start_transaction_with_guard(Some(guard.clone()));
+    }
+    for _ in 0..512 {
+        solver.add_event(Event::Cycle);
+    }
+    for _ in &guards {
+        solver.commit_transaction();
+    }
+    let bytes = solver.memory_stats().event_guard_bytes;
+    assert!(bytes < 32 * 1024, "512 个相同的 16 层守卫占用了 {bytes} 字节");
+    solver.commit_transaction();
+    let expected = guards.into_iter().rev().reduce(|inner, outer| And(Box::new(outer), Box::new(inner))).unwrap();
+    let events = solver.committed_transaction_events();
+    assert_eq!(events.len(), 512);
+    assert!(events.iter().all(|(guard, event)| guard.as_ref() == Some(&expected) && matches!(event, Event::Cycle)));
+}

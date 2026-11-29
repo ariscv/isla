@@ -2263,7 +2263,7 @@ pub struct Solver<'ctx, B> {
     choice_dag: Option<finite_domain::IncrementalChoiceDag<'ctx>>,
     logical_arms: logical_arm::LogicalArms,
     // 与缓冲事件一一对应；不改变 Event，避免波及全部迹消费方。
-    transaction_event_guards: Vec<Option<Exp<Sym>>>,
+    transaction_event_guards: Vec<Option<Arc<Exp<Sym>>>>,
     committed_transaction_events: Vec<(Option<Exp<Sym>>, Event<B>)>,
     last_committed_transaction: Option<(SolverTransaction, usize)>,
     transaction_conditions: Vec<Exp<Sym>>,

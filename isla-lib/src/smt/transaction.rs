@@ -599,7 +599,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 self.transaction_event_guards.retain_mut(|guard| {
                     let (index, (_, _, read)) = owners.next().unwrap();
                     if let Some(condition) = reads.remove(&index) {
-                        *guard = condition;
+                        *guard = condition.map(Arc::new);
                         true
                     } else {
                         read.is_none()
@@ -625,8 +625,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             for exp in assertions {
                 self.z3_assert(&exp);
             }
-            self.committed_transaction_events =
-                self.transaction_event_guards.drain(..).zip(self.transaction_events.iter().cloned()).collect();
+            self.committed_transaction_events = self
+                .transaction_event_guards
+                .drain(..)
+                .map(|guard| guard.map(Arc::unwrap_or_clone))
+                .zip(self.transaction_events.iter().cloned())
+                .collect();
             let start = self.trace.head.len();
             self.trace.record_event_guards(
                 start,
@@ -705,7 +709,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     visit(index, event, condition.as_ref());
                 }
             } else if selected || matches!(event, Event::Smt(..)) {
-                visit(index, event, guard.as_ref());
+                visit(index, event, guard.as_deref());
             }
         }
         (cycles, inspected)
@@ -739,7 +743,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     next_var = next_var.max(symbol.id.checked_add(1).expect("远端符号编号溢出"));
                 }
                 solver.add_event(item.event);
-                *solver.transaction_event_guards.last_mut().expect("导入事件必须进入事务缓冲") = item.guard;
+                *solver.transaction_event_guards.last_mut().expect("导入事件必须进入事务缓冲") =
+                    item.guard.map(Arc::new);
                 if let Some(occurrence) = item.register_read_occurrence {
                     solver.logical_arms.mark_register_read(occurrence, item.ordered_register_read);
                 }
@@ -761,7 +766,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .map(|((event, guard), (selected, cycle, read))| {
                 // 死臂也可能定义存活义务引用的符号。未选中的非 SMT 事件需要原来的投影位置。
                 (selected || matches!(event, Event::Smt(..))).then(|| ArmSuffixEvent {
-                    guard: guard.clone(),
+                    guard: guard.as_deref().cloned(),
                     event: event.clone(),
                     register_read_occurrence: read.map(|value| value.get() - 1),
                     ordered_register_read: read.is_some() && self.logical_arms.ordered_register_reads,
@@ -799,8 +804,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             };
             if selected {
                 match &mut entry.selected {
-                    None => entry.selected = Some((index, guard.clone())),
-                    Some((_, condition)) => union_event_guard(condition, guard),
+                    None => entry.selected = Some((index, guard.as_deref().cloned())),
+                    Some((_, condition)) => union_event_guard(condition, guard.as_deref()),
                 }
             }
         }
@@ -864,14 +869,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 if *prior != value {
                     return false;
                 }
-                if projected.get(position).is_some_and(|prior| !disjoint_event_guards(prior.as_ref(), guard.as_ref())) {
+                if projected.get(position).is_some_and(|prior| !disjoint_event_guards(prior.as_ref(), guard.as_deref()))
+                {
                     return false;
                 }
                 // 已复用的读取只在其发布位置挡住同一输入的后续读取。
                 positions.range((Excluded(*position), Unbounded)).rev().all(|between| {
                     inspected += 1;
-                    let prior = projected.get(between).unwrap_or(&self.transaction_event_guards[*between]);
-                    disjoint_event_guards(prior.as_ref(), guard.as_ref())
+                    let prior = match projected.get(between) {
+                        Some(prior) => prior.as_ref(),
+                        None => self.transaction_event_guards[*between].as_deref(),
+                    };
+                    disjoint_event_guards(prior, guard.as_deref())
                 })
             });
             let position = match earlier {
@@ -884,8 +893,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             positions.insert(position);
             projected
                 .entry(position)
-                .and_modify(|prior| union_event_guard(prior, guard))
-                .or_insert_with(|| guard.clone());
+                .and_modify(|prior| union_event_guard(prior, guard.as_deref()))
+                .or_insert_with(|| guard.as_deref().cloned());
         }
         (projected, inspected)
     }
@@ -1001,7 +1010,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.committed_transaction_events.last_mut().unwrap().0 = guard;
             self.last_committed_transaction = Some((token, self.trace.head.len()));
         } else {
-            *self.transaction_event_guards.last_mut().unwrap() = guard;
+            *self.transaction_event_guards.last_mut().unwrap() = guard.map(Arc::new);
         }
     }
 
@@ -1047,22 +1056,34 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assert_eq!(self.transaction_events.len(), self.transaction_event_guards.len(), "事件条件必须对齐");
         // Or 和 Not 各增加一个节点，旧断言的节点数已记录。
         let wrapper_nodes = self.transaction_footprint.as_ref().map_or(0, |_| guard.subexpressions().count() + 2);
+        // 相邻事件若原来共享守卫，新的一层合取也只构造一次。
+        let mut previous: Option<(Option<Arc<Exp<Sym>>>, Arc<Exp<Sym>>)> = None;
         for (offset, (event, condition)) in
             self.transaction_events[start..].iter_mut().zip(&mut self.transaction_event_guards[start..]).enumerate()
         {
             if let Event::Smt(Def::Assert(exp), attrs, _) = event {
                 // 新符号的定义可跨臂共享，且它的输入已先发布为声明或定义。
                 if !attrs.is_abbreviation() {
-                    *exp = Exp::Or(Box::new(Exp::Not(Box::new(guard.clone()))), Box::new(exp.clone()));
+                    let inner = std::mem::replace(exp, Exp::Bool(false));
+                    *exp = Exp::Or(Box::new(Exp::Not(Box::new(guard.clone()))), Box::new(inner));
                     if let Some(footprint) = &mut self.transaction_footprint {
                         footprint.wrap_assertion(start + offset, wrapper_nodes);
                     }
                 }
             }
-            *condition = Some(match condition.take() {
-                Some(inner) => Exp::And(Box::new(guard.clone()), Box::new(inner)),
+            if let Some((last, combined)) = &previous {
+                if last.as_ref().map(Arc::as_ptr) == condition.as_ref().map(Arc::as_ptr) {
+                    *condition = Some(Arc::clone(combined));
+                    continue;
+                }
+            }
+            let inner = condition.take();
+            let combined = Arc::new(match inner.as_deref() {
+                Some(exp) => Exp::And(Box::new(guard.clone()), Box::new(exp.clone())),
                 None => guard.clone(),
             });
+            *condition = Some(Arc::clone(&combined));
+            previous = Some((inner, combined));
         }
     }
 
@@ -1163,7 +1184,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 }
 
-fn union_event_guard(condition: &mut Option<Exp<Sym>>, guard: &Option<Exp<Sym>>) {
+fn union_event_guard(condition: &mut Option<Exp<Sym>>, guard: Option<&Exp<Sym>>) {
     *condition = match (condition.take(), guard) {
         (Some(left), Some(right)) if &left != right => Some(Exp::Or(Box::new(left), Box::new(right.clone()))),
         (Some(left), Some(_)) => Some(left),
@@ -1188,7 +1209,7 @@ fn disjoint_event_guards(left: Option<&Exp<Sym>>, right: Option<&Exp<Sym>>) -> b
 }
 
 // 既有读取整理算法；事件条件随事件一起移动，不能只重排主缓冲。
-fn order_register_reads<B: BV>(events: &mut Vec<Event<B>>, guards: &mut Vec<Option<Exp<Sym>>>, start: usize) {
+fn order_register_reads<B: BV>(events: &mut Vec<Event<B>>, guards: &mut Vec<Option<Arc<Exp<Sym>>>>, start: usize) {
     // 非 SMT 事件是顺序屏障。读取只能越过 SMT 定义，并且必须位于所用符号定义之后。
     let mut position = start;
     for index in start..events.len() {
@@ -1241,8 +1262,15 @@ impl<B: BV> Solver<'_, B> {
         }
         let buffered_events_bytes = self.transaction_events.capacity() * size_of::<Event<B>>()
             + self.transaction_events.iter().map(event_heap_bytes).sum::<usize>();
-        let event_guard_bytes = self.transaction_event_guards.capacity() * size_of::<Option<Exp<Sym>>>()
-            + self.transaction_event_guards.iter().flatten().map(exp_heap_bytes).sum::<usize>();
+        let mut seen_guards = HashSet::new();
+        let event_guard_bytes = self.transaction_event_guards.capacity() * size_of::<Option<Arc<Exp<Sym>>>>()
+            + self
+                .transaction_event_guards
+                .iter()
+                .flatten()
+                .filter(|guard| seen_guards.insert(Arc::as_ptr(guard)))
+                .map(|guard| 2 * size_of::<usize>() + size_of::<Exp<Sym>>() + exp_heap_bytes(guard))
+                .sum::<usize>();
         bytes += buffered_events_bytes
             + event_guard_bytes
             + self.logical_arms.heap_bytes()
