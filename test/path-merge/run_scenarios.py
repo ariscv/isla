@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -51,6 +52,7 @@ DEFAULTS = {
     "expect_prefix_rejection": None,
     "expect_merge_records": None,
     "expect_exit_slices": None,
+    "expect_native_checks": None,
     "path_merge": {},
     "const_primops": {},
     "expected_outcomes": [],
@@ -237,8 +239,15 @@ def read_scene(path):
     metadata = tomllib.loads("\n".join(line[2:].removeprefix(" ") for line in header[1].splitlines()))
     require(not (metadata.keys() - DEFAULTS.keys() - {*PATH_COUNTS.values(), "id", "group"}), "存在未知元数据字段")
     scene = {**DEFAULTS, "id": path.stem, "group": path.stem[0], **metadata}
-    require(re.fullmatch(r"[A-IL][1-9]\d*-[a-z0-9]+(?:-[a-z0-9]+)*", path.stem), "场景文件名无效")
-    require(scene["id"] == path.stem and scene["group"] == path.stem[0], "id、group 须与文件名一致")
+    numbered = re.fullmatch(r"[A-IL][1-9]\d*-[a-z0-9]+(?:-[a-z0-9]+)*", path.stem)
+    require(numbered or re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", path.stem), "场景文件名无效")
+    require(scene["id"] == path.stem and (
+        scene["group"] == path.stem[0] if numbered else scene["group"] in tuple("ABCDEFGHIL")
+    ), "id 须与文件名一致，无编号场景须指定有效分组")
+    native_checks = scene["expect_native_checks"]
+    require(native_checks is None or (isinstance(native_checks, dict) and native_checks.keys() == {"line", "count"}
+            and is_count(native_checks["line"]) and 0 < native_checks["line"] <= len(source.splitlines())
+            and is_count(native_checks["count"])), "原生查询判据须指定场景源码行号和非负次数")
     for key in ("title", "intent", "reason", "must_merge", "must_not_merge"):
         require(isinstance(scene[key], str), f"{key} 须是字符串")
     scene["title"] = scene["title"].strip() or path.stem
@@ -706,6 +715,8 @@ def config_text(scene, profile, mode):
     if enabled and scene["expect_exit_slices"] is not None:
         options.update(incremental_choice_dag=True, coi_query_slicing=True, defer_exit_check=True)
         diagnostics["probe_query_timings"] = True
+    if enabled and scene["expect_native_checks"] is not None:
+        diagnostics["probe_query_timings"] = True
     if scene["tail_function"]:
         diagnostics["call_census"] = True
     options.update(scene["path_merge"])
@@ -1026,6 +1037,18 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
         require(process.returncode == (2 if wrong_count else 0), "property 退出码与路径计数不符")
         result.observations = summarize_paths(paths, scene, seconds, expected_records=expected_records)
         verify_expected_outcomes(scene, result.observations[0])
+        native_checks = scene["expect_native_checks"] if enabled else None
+        if native_checks is not None:
+            ir_files, = (shlex.split(line)[1:] for line in (directory.parent / "model.ir").read_text().splitlines()
+                         if line.startswith("files "))
+            file_id, = (i for i, path in enumerate(ir_files) if Path(path).name == f"{scene['id']}.sail")
+            events = [json.loads(line)["event"] for line in process.stderr.splitlines()
+                      if line.startswith('{"kind":"probe_query_event",')]
+            require(events and not any(event["type"] == "truncated" for event in events), "原生查询诊断缺失或被截断")
+            count = sum(event["source"]["file"] == file_id and event["source"]["line1"] == native_checks["line"]
+                        for event in events if event["type"] == "check")
+            require(count == native_checks["count"], f"源码第 {native_checks['line']} 行原生查询"
+                    f"期望 {native_checks['count']} 次，实际 {count} 次")
         if expected_failures is not None:
             failures = assertion_partition(json.loads(assertions.read_text(encoding="utf-8")), scene, seconds)
             require(failures == set(map(tuple, expected_failures)), f"失败断言输入不符，实际 {sorted(failures)}")

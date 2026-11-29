@@ -2504,6 +2504,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
 ) -> Result<Run<B>, ExecError> {
     let mut last_z3_reset = Instant::now();
     let limit_handler = task_state.execution_limits.as_ref().map(ExecutionLimitHandler::new);
+    let mut comparison_jump = None;
 
     'main_loop: loop {
         region_engine::prefix_resume::next_instruction(frame, solver);
@@ -2713,6 +2714,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     stats::loop_observations::record_decision(frame, &shared_state.symtab, *info, &value);
                 }
                 let jump_pc = frame.pc;
+                let deferred_comparison = comparison_jump.take() == Some(jump_pc);
                 let decision = if resumed.is_some() {
                     ExecutionLimitDecision::Continue
                 } else {
@@ -2805,93 +2807,85 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         let test_true = Var(v);
                         let test_false = Not(Box::new(Var(v)));
 
-                        let branch_queries = stats::region_progress::QueryScope::enter("branch_feasibility");
-                        let can_be_true = match region_merge::feasible(frame, solver, &test_true, *info, shared_state) {
-                            Ok(feasible) => feasible,
-                            Err(error @ ExecError::SpeculativeReject { reason, .. })
-                                if frame.region_execution.is_some()
-                                    && reason.partial_commit(crate::config::RegionOptions::current())
-                                    && !region_merge::prefix_commit::can_capture(frame, reason) =>
-                            {
-                                // 内层区域尚未创建自己的事务；当前臂事务保留此前的推演，
-                                // 两个片段从这个分叉继续，仍由外层区域的工作栈持有。
-                                shared_state.execution_stats.merge_rejected(frame.function_name, frame.pc, &error);
-                                task_state.speculation_stats.record_reject(reason);
-                                region_merge::separate_nested_branch(v, *target, frame, solver)?;
-                                return Ok(Run::Suspended);
-                            }
-                            Err(error) => return Err(error),
-                        };
-                        let can_be_false = match region_merge::feasible(frame, solver, &test_false, *info, shared_state)
-                        {
-                            Ok(feasible) => feasible,
-                            Err(error @ ExecError::SpeculativeReject { reason, .. })
-                                if frame.region_execution.is_some()
-                                    && reason.partial_commit(crate::config::RegionOptions::current())
-                                    && !region_merge::prefix_commit::can_capture(frame, reason) =>
-                            {
-                                // 同上：不可行性查询尚未进入内层区域事务，不能回滚外层臂。
-                                shared_state.execution_stats.merge_rejected(frame.function_name, frame.pc, &error);
-                                task_state.speculation_stats.record_reject(reason);
-                                region_merge::separate_nested_branch(v, *target, frame, solver)?;
-                                return Ok(Run::Suspended);
-                            }
-                            Err(error) => return Err(error),
-                        };
-
-                        stats::region_progress::branch_result(can_be_true, can_be_false);
-                        drop(branch_queries);
-                        solver.note_jump_results(v, can_be_true, can_be_false);
-                        if can_be_true && can_be_false {
-                            let prefix_resume = region_engine::prefix_resume::active(frame);
-                            let mode = region_merge::policy(frame, task_state, *info);
-                            if !prefix_resume
-                                && mode == crate::config::MergeMode::Off
-                                && frame.region_execution.is_some()
-                            {
-                                let reason = SpeculativeRejectReason::PolicyOff;
-                                let error = region_merge::reject(frame, reason);
-                                if frame.region_execution.as_ref().unwrap().mode == crate::config::MergeMode::Force {
-                                    speculation::force_failure(frame, task_state, shared_state, *info, &error);
-                                }
-                                if reason.verified_prefix(crate::config::RegionOptions::current())
-                                    && region_merge::can_split_nested_branch(frame, task_state)
-                                    && !region_merge::prefix_commit::can_capture(frame, reason)
-                                {
-                                    region_merge::separate_nested_branch(v, *target, frame, solver)?;
-                                    region_merge::record_local_rejection(frame, task_state, shared_state, &error);
-                                    return Ok(Run::Suspended);
-                                }
-                                return Err(error);
-                            }
-                            if !prefix_resume && mode != crate::config::MergeMode::Off {
-                                match region_merge::try_region(
+                        let mut attempted = false;
+                        let mut prefix_resume;
+                        let (can_be_true, can_be_false) = loop {
+                            let (can_be_true, can_be_false) = if deferred_comparison && !attempted {
+                                // 区域事务用互补守卫构造两臂，并由出口认证。
+                                (true, true)
+                            } else {
+                                let Some(sides) = region_merge::branch_feasibility(
                                     v,
                                     *target,
-                                    tid,
-                                    task_id,
-                                    task_fraction,
-                                    timeout,
-                                    stop_conditions,
-                                    fork_sink,
                                     frame,
                                     task_state,
                                     shared_state,
                                     solver,
                                     *info,
-                                )? {
-                                    region_merge::RegionResult::Merged => continue 'main_loop,
-                                    region_merge::RegionResult::Dead => return Ok(Run::Dead),
-                                    region_merge::RegionResult::Suspended
-                                    | region_merge::RegionResult::Separate { .. } => return Ok(Run::Suspended),
-                                    region_merge::RegionResult::Rejected => (),
-                                    region_merge::RegionResult::GuardedExits
-                                    | region_merge::RegionResult::VerifiedPrefix(_) => {
-                                        unreachable!("区域必须发布分组出口")
+                                )?
+                                else {
+                                    return Ok(Run::Suspended);
+                                };
+                                sides
+                            };
+                            prefix_resume = region_engine::prefix_resume::active(frame);
+                            if can_be_true && can_be_false {
+                                let mode = region_merge::policy(frame, task_state, *info);
+                                if !prefix_resume
+                                    && mode == crate::config::MergeMode::Off
+                                    && frame.region_execution.is_some()
+                                {
+                                    let reason = SpeculativeRejectReason::PolicyOff;
+                                    let error = region_merge::reject(frame, reason);
+                                    if frame.region_execution.as_ref().unwrap().mode == crate::config::MergeMode::Force
+                                    {
+                                        speculation::force_failure(frame, task_state, shared_state, *info, &error);
+                                    }
+                                    if reason.verified_prefix(crate::config::RegionOptions::current())
+                                        && region_merge::can_split_nested_branch(frame, task_state)
+                                        && !region_merge::prefix_commit::can_capture(frame, reason)
+                                    {
+                                        region_merge::separate_nested_branch(v, *target, frame, solver)?;
+                                        region_merge::record_local_rejection(frame, task_state, shared_state, &error);
+                                        return Ok(Run::Suspended);
+                                    }
+                                    return Err(error);
+                                }
+                                if !attempted && !prefix_resume && mode != crate::config::MergeMode::Off {
+                                    match region_merge::try_region(
+                                        v,
+                                        *target,
+                                        tid,
+                                        task_id,
+                                        task_fraction,
+                                        timeout,
+                                        stop_conditions,
+                                        fork_sink,
+                                        frame,
+                                        task_state,
+                                        shared_state,
+                                        solver,
+                                        *info,
+                                    )? {
+                                        region_merge::RegionResult::Merged => continue 'main_loop,
+                                        region_merge::RegionResult::Dead => return Ok(Run::Dead),
+                                        region_merge::RegionResult::Suspended
+                                        | region_merge::RegionResult::Separate { .. } => return Ok(Run::Suspended),
+                                        region_merge::RegionResult::Rejected if deferred_comparison => {
+                                            attempted = true;
+                                            continue;
+                                        }
+                                        region_merge::RegionResult::Rejected => (),
+                                        region_merge::RegionResult::GuardedExits
+                                        | region_merge::RegionResult::VerifiedPrefix(_) => {
+                                            unreachable!("区域必须发布分组出口")
+                                        }
                                     }
                                 }
                             }
-
+                            break (can_be_true, can_be_false);
+                        };
+                        if can_be_true && can_be_false {
                             let decision = match limit_handler.as_ref() {
                                 Some(handler) => handler.on_branch_fork(
                                     cost::make_mut(&mut frame.execution_limit_state),
@@ -3168,14 +3162,13 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 {
                     branch_decision(frame, task_state, SpeculativeRejectReason::Assert)?;
                 }
-                let compares_bits = [
-                    primop::eq_anything::<B> as primop::Binary<B>,
-                    primop::neq_anything::<B>,
-                    primop::eq_bits::<B>,
-                    primop::neq_bits::<B>,
-                ]
-                .into_iter()
-                .any(|comparison| std::ptr::fn_addr_eq(*f, comparison));
+                let bits_equal = std::ptr::fn_addr_eq(*f, primop::eq_bits::<B> as primop::Binary<B>);
+                let bits_unequal = std::ptr::fn_addr_eq(*f, primop::neq_bits::<B> as primop::Binary<B>);
+                let compares_bits = bits_equal
+                    || bits_unequal
+                    || [primop::eq_anything::<B> as primop::Binary<B>, primop::neq_anything::<B>]
+                        .into_iter()
+                        .any(|comparison| std::ptr::fn_addr_eq(*f, comparison));
                 let compares_strings = std::ptr::fn_addr_eq(*f, primop::eq_string::<B> as primop::Binary<B>);
                 let mut args = if compares_bits || compares_strings {
                     symbolic_length::eval_operands_before_concrete_choice(
@@ -3219,13 +3212,25 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 {
                     return Err(region_merge::reject(frame, SpeculativeRejectReason::SymbolicAssertion));
                 }
+                let deferred_jump = if (bits_equal || bits_unequal)
+                    && matches!(arg1, Val::Symbolic(_))
+                    && matches!(arg2, Val::Symbolic(_))
+                {
+                    region_merge::comparison_jump(loc, frame, task_state, shared_state, solver)
+                } else {
+                    None
+                };
                 let value = match merge_record::evaluate_primop(
                     frame,
                     solver,
                     if merge_record::enabled() { primop::binary_effect(*f) } else { None },
                     |solver, frame| {
                         let _ = frame;
-                        f(arg1.clone(), arg2.clone(), solver, *info)
+                        if deferred_jump.is_some() {
+                            primop::bits_comparison_guard(arg1.clone(), arg2.clone(), bits_unequal, solver, *info)
+                        } else {
+                            f(arg1.clone(), arg2.clone(), solver, *info)
+                        }
                     },
                 ) {
                     Ok(value) => value,
@@ -3274,6 +3279,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         return Ok(Run::Dead);
                     }
                 };
+                comparison_jump = deferred_jump.filter(|_| matches!(&value, Val::Symbolic(_)));
                 frame.pending_retry_operand = None;
                 assign(tid, loc, value, cost::make_mut(&mut frame.local_state), shared_state, solver, *info)?;
                 frame.pc += 1;
