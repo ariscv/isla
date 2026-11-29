@@ -1,7 +1,8 @@
 // --- TOML
 // sequential_ram = true
 // title = "有限深度的递归展开与出口汇合"
-// intent = "R15：二位参数每层减 1，遇零停止。每层先写入再调用下一层，回程累计层数。"
+// intent = "R15：二位参数每层减 1，遇零停止。每层先写入再调用下一层，回程累计层数。深度 0 至 3 的递归全部返回 prop 后共用写回。"
+// tail_function = "finish_value"
 // inputs = { path_n = 2 }
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
@@ -27,8 +28,10 @@ function descend(n) =
     0b01 + descend(sub_bits(n, 0b01))
   }
 
+function finish_value(value : bits(2)) -> bits(2) = value
+
 function prop(n : bits(2)) -> bool = {
   path_n = n;
-  out_value = descend(n);
+  out_value = finish_value(descend(n));
   true
 }

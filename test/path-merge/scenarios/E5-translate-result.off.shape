@@ -1,0 +1,6 @@
+(declare-const path_mode (_ BitVec 3))
+(bvuge path_mode #b100)
+(= path_mode #b000)
+(= path_mode #b001)
+(= path_mode #b010)
+(= path_mode #b011)

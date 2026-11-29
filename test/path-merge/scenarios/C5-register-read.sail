@@ -1,11 +1,17 @@
 // --- TOML
 // title = "从两臂读取不同寄存器"
-// intent = "检查两份入口寄存器值都能在对应守卫下读回。"
+// intent = "R 存 y，S 存 1−y。x=0 只读一次 R，x=1 只读一次 S。按寄存器选择得到 x xor y。"
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
 // must_merge = "读操作不改变后态，输出位宽相同。"
 // status = "ready"
+// expected_outcomes = [
+//   { input = [0, 0], values = { out_value = "#b0" }, accesses = [{ register = "R", data = "#b0" }] },
+//   { input = [0, 1], values = { out_value = "#b1" }, accesses = [{ register = "R", data = "#b1" }] },
+//   { input = [1, 0], values = { out_value = "#b1" }, accesses = [{ register = "S", data = "#b1" }] },
+//   { input = [1, 1], values = { out_value = "#b0" }, accesses = [{ register = "S", data = "#b0" }] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>

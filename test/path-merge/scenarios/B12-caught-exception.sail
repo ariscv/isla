@@ -1,10 +1,16 @@
 // --- TOML
 // title = "调用方捕获臂内异常"
-// intent = "把被捕获的异常与普通返回投影为不同的一位。"
+// intent = "x=1 的 Stop 被捕获并给出 1，x=0 正常给出 0。try/catch 的两个出口在写回前汇合。"
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
 // must_merge = "异常被捕获后有共同的正常后继。"
+// tail_function = "write_result_value"
+// tail_function_calls = { off = 2, merged = 1 }
+// expected_outcomes = [
+//   { input = [0], values = { out_value = "#b0" }, accesses = [] },
+//   { input = [1], values = { out_value = "#b1" }, accesses = [] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -15,8 +21,11 @@ function maybe(x : bits(1)) -> bits(1) = if x == 0b1 then throw(Stop()) else 0b0
 register path_x : bits(1)
 register out_value : bits(1)
 
+function write_result_value(value : bits(1)) -> unit = { out_value = value }
+
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  out_value = try { maybe(x) } catch { Stop() => 0b1 };
+  let result_value : bits(1) = try { maybe(x) } catch { Stop() => 0b1 };
+  write_result_value(result_value);
   out_value == x
 }

@@ -1,11 +1,23 @@
 // --- TOML
 // title = "四个结果组各自读取 R"
-// intent = "每个叶子先读同一 R，再写互异字符串；每组都应保留自己的读事件。"
+// intent = "x、y 选出 a 至 d 的四个叶子，各读 R 一次。同一读值写入 path_z 和 out_value，四个标签共用一次投影。"
 // inputs = { path_x = 1, path_y = 1, path_z = 1 }
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
 // register_reads = { R = 1 }
 // must_merge = "四个字符串按 x、y 选择，每个输入仍恰好产生原分支的一笔 ReadReg(R)，读值与 path_z 相同。"
+// tail_function = "project_label"
+// tail_function_calls = { off = 4, merged = 1 }
+// expected_outcomes = [
+//   { input = [0, 0, 0], values = { out_value = "#b0" }, accesses = [{ register = "R", data = "#b0" }] },
+//   { input = [0, 0, 1], values = { out_value = "#b1" }, accesses = [{ register = "R", data = "#b1" }] },
+//   { input = [0, 1, 0], values = { out_value = "#b0" }, accesses = [{ register = "R", data = "#b0" }] },
+//   { input = [0, 1, 1], values = { out_value = "#b1" }, accesses = [{ register = "R", data = "#b1" }] },
+//   { input = [1, 0, 0], values = { out_value = "#b0" }, accesses = [{ register = "R", data = "#b0" }] },
+//   { input = [1, 0, 1], values = { out_value = "#b1" }, accesses = [{ register = "R", data = "#b1" }] },
+//   { input = [1, 1, 0], values = { out_value = "#b0" }, accesses = [{ register = "R", data = "#b0" }] },
+//   { input = [1, 1, 1], values = { out_value = "#b1" }, accesses = [{ register = "R", data = "#b1" }] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -16,6 +28,9 @@ register path_x : bits(1)
 register path_y : bits(1)
 register path_z : bits(1)
 register out_value : bits(1)
+
+function project_label(label : string) -> bits(2) =
+  if label == "a" then 0b00 else if label == "b" then 0b01 else if label == "c" then 0b10 else 0b11
 
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
@@ -28,6 +43,6 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   };
   path_z = data;
   out_value = data;
-  let tag = if label == "a" then 0b00 else if label == "b" then 0b01 else if label == "c" then 0b10 else 0b11;
+  let tag = project_label(label);
   tag == (x @ y)
 }

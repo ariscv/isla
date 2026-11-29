@@ -1,10 +1,17 @@
 // --- TOML
 // title = "两臂执行不同次数的有界循环"
-// intent = "左臂翻转一次，右臂翻转两次，在循环结束后读回局部值。"
+// intent = "从 0 开始，左臂用 0 翻转一次，右臂依次用 0、1 翻转两次。两臂结果为 1、0，退出循环后共用一次写回。"
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
 // must_merge = "循环结束后只保留最终一位，且没有外部效应。"
+// tail_function = "write_result_value"
+// tail_function_calls = { off = 2, merged = 1 }
+// loop_entries = [{ function = "left_step", arg = 0, values = [0] }, { function = "right_step", arg = 0, values = [0, 1] }]
+// expected_outcomes = [
+//   { input = [0], values = { out_value = "#b1" }, accesses = [] },
+//   { input = [1], values = { out_value = "#b0" }, accesses = [] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -12,14 +19,20 @@ $include <prelude.sail>
 register path_x : bits(1)
 register out_value : bits(1)
 
+function write_result_value(value : bits(1)) -> unit = { out_value = value }
+
+function left_step(b : bits(1)) -> bits(1) = not_vec(b)
+
+function right_step(b : bits(1)) -> bits(1) = not_vec(b)
+
 function prop(x : bits(1)) -> bool = {
   path_x = x;
   var b = 0b0;
   if x == 0b0 then {
-    foreach (i from 0 to 0) { b = not_vec(b) }
+    foreach (i from 0 to 0) { b = left_step(b) }
   } else {
-    foreach (i from 0 to 1) { b = not_vec(b) }
+    foreach (i from 0 to 1) { b = right_step(b) }
   };
-  out_value = b;
+  write_result_value(b);
   out_value == not_vec(x)
 }

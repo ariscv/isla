@@ -1,10 +1,19 @@
 // --- TOML
 // title = "按模式选择 VPN 每级位数后切片"
-// intent = "取第 1 级 VPN 下标，检查 Sv32 的 10 位和其它模式的 9 位。"
+// intent = "模式 0 取 VPN 的 [19..10]，其余取 [17..9]。按 10、9 两个宽度取值，扩至十位后共用一次结果核对。"
 // inputs = { path_mode = 2 }
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
-// must_merge = "即使选择每级位数时需要分为两组，取出下标并扩展到 10 位后也能再次汇合。"
+// must_merge = "每级位数是带守卫的 9／10，取下标的切片只执行一次（不必按位数拆两组），扩展到 10 位后共用一条路径。"
+// tail_function = "check_result"
+// tail_function_calls = { off = 4, merged = 1 }
+// loop_entries = [{ function = "slice_vpn", arg = 0, values = ["symbolic"] }]
+// expected_outcomes = [
+//   { input = [0], values = { out_value = "#b1010101111" }, accesses = [] },
+//   { input = [1], values = { out_value = "#b0101011110" }, accesses = [] },
+//   { input = [2], values = { out_value = "#b0101011110" }, accesses = [] },
+//   { input = [3], values = { out_value = "#b0101011110" }, accesses = [] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -13,12 +22,19 @@ mapping mode_width : bits(2) <-> {32, 39, 48, 57} = {
 }
 register path_mode : bits(2)
 register out_value : bits(10)
+val slice_vpn : forall 'n, 'n in {9, 10}. (int('n), bits(32)) -> bits('n)
+function slice_vpn(n, vpn) = vpn[2 * n - 1 .. n]
+
+function check_result(m : bits(2)) -> bool = {
+  let table = sail_shiftright(0x015e015e015e02af, 16 * unsigned(m));
+  out_value == table[9 .. 0]
+}
+
 function prop(m : bits(2)) -> bool = {
   path_mode = m;
   let w = mode_width(m);
   let 'n = if w == 32 then 10 else 9;
   let vpn = 0x000abc00;
-  out_value = sail_zero_extend(vpn[2 * n - 1 .. n], 10);
-  let table = sail_shiftright(0x015e015e015e02af, 16 * unsigned(m));
-  out_value == table[9 .. 0]
+  out_value = sail_zero_extend(slice_vpn(n, vpn), 10);
+  check_result(m)
 }

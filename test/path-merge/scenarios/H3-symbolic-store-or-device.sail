@@ -1,21 +1,22 @@
 // --- TOML
 // sequential_ram = true
 // title = "区域内按符号写宽写 RAM，另一臂写寄存器"
-// intent = "写宽取自有限域 {1,2,4}；RAM 臂发带守卫的写事件，设备臂只写寄存器，两臂之后的继续相同。"
+// intent = "写宽取自有限域 {1,2,4}；RAM 臂发带守卫的写事件，设备臂只写寄存器，两臂之后的继续相同。三种写宽各遇到 RAM 或设备臂，六个出口在核对结果前汇合。"
+// tail_function = "check_result"
 // inputs = { path_mode = 2, path_dev = 1 }
 // registers = ["dev_reg"]
 // expect_paths_unmerged = 6
 // expect_paths_merged = 1
 // must_merge = "写宽是有限域符号值，不得因 RetryOperand 或 StateEffect 拆开区域；写事件由守卫区分宽度和是否发生。"
 // expected_outcomes = [
-//   { input = [0, 0], values = { out_value = "#b0", dev_reg = "#xa5" }, writes = [{ address = "0x1000", bytes = 1, data = "0x78" }] },
-//   { input = [0, 1], values = { out_value = "#b1", dev_reg = "#x78" }, writes = [] },
-//   { input = [1, 0], values = { out_value = "#b0", dev_reg = "#xa5" }, writes = [{ address = "0x1000", bytes = 2, data = "0x5678" }] },
-//   { input = [1, 1], values = { out_value = "#b1", dev_reg = "#x78" }, writes = [] },
-//   { input = [2, 0], values = { out_value = "#b0", dev_reg = "#xa5" }, writes = [{ address = "0x1000", bytes = 4, data = "0x12345678" }] },
-//   { input = [2, 1], values = { out_value = "#b1", dev_reg = "#x78" }, writes = [] },
-//   { input = [3, 0], values = { out_value = "#b0", dev_reg = "#xa5" }, writes = [{ address = "0x1000", bytes = 4, data = "0x12345678" }] },
-//   { input = [3, 1], values = { out_value = "#b1", dev_reg = "#x78" }, writes = [] },
+//   { input = [0, 0], values = { out_value = "#b0", dev_reg = "#xa5" }, accesses = [{ register = "dev_reg", operation = "write", data = "#xa5" }, { operation = "write", address = "0x1000", bytes = 1, data = "0x78" }, { register = "out_value", operation = "write", data = "#b0" }] },
+//   { input = [0, 1], values = { out_value = "#b1", dev_reg = "#x78" }, accesses = [{ register = "dev_reg", operation = "write", data = "#xa5" }, { register = "dev_reg", operation = "write", data = "#x78" }, { register = "out_value", operation = "write", data = "#b1" }] },
+//   { input = [1, 0], values = { out_value = "#b0", dev_reg = "#xa5" }, accesses = [{ register = "dev_reg", operation = "write", data = "#xa5" }, { operation = "write", address = "0x1000", bytes = 2, data = "0x5678" }, { register = "out_value", operation = "write", data = "#b0" }] },
+//   { input = [1, 1], values = { out_value = "#b1", dev_reg = "#x78" }, accesses = [{ register = "dev_reg", operation = "write", data = "#xa5" }, { register = "dev_reg", operation = "write", data = "#x78" }, { register = "out_value", operation = "write", data = "#b1" }] },
+//   { input = [2, 0], values = { out_value = "#b0", dev_reg = "#xa5" }, accesses = [{ register = "dev_reg", operation = "write", data = "#xa5" }, { operation = "write", address = "0x1000", bytes = 4, data = "0x12345678" }, { register = "out_value", operation = "write", data = "#b0" }] },
+//   { input = [2, 1], values = { out_value = "#b1", dev_reg = "#x78" }, accesses = [{ register = "dev_reg", operation = "write", data = "#xa5" }, { register = "dev_reg", operation = "write", data = "#x78" }, { register = "out_value", operation = "write", data = "#b1" }] },
+//   { input = [3, 0], values = { out_value = "#b0", dev_reg = "#xa5" }, accesses = [{ register = "dev_reg", operation = "write", data = "#xa5" }, { operation = "write", address = "0x1000", bytes = 4, data = "0x12345678" }, { register = "out_value", operation = "write", data = "#b0" }] },
+//   { input = [3, 1], values = { out_value = "#b1", dev_reg = "#x78" }, accesses = [{ register = "dev_reg", operation = "write", data = "#xa5" }, { register = "dev_reg", operation = "write", data = "#x78" }, { register = "out_value", operation = "write", data = "#b1" }] },
 // ]
 // ---
 default Order dec
@@ -30,6 +31,9 @@ register out_value : bits(1)
 function width_of(m : bits(2)) -> {1, 2, 4} =
   if m == 0b00 then 1 else if m == 0b01 then 2 else 4
 
+function check_result(d : bits(1)) -> bool =
+  out_value == d & (dev_reg == (if d == 0b1 then 0x78 else 0xA5))
+
 function prop(m : bits(2), d : bits(1)) -> bool = {
   path_mode = m;
   path_dev = d;
@@ -43,5 +47,5 @@ function prop(m : bits(2), d : bits(1)) -> bool = {
     let _ = store((), 64, 0x0000000000001000, w, data);
     out_value = 0b0
   };
-  out_value == d & (dev_reg == (if d == 0b1 then 0x78 else 0xA5))
+  check_result(d)
 }

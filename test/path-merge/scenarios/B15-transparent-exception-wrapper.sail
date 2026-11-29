@@ -1,6 +1,6 @@
 // --- TOML
 // title = "透明包装转发异常，祖先只捕获 E"
-// intent = "选择普通返回、提前返回、抛 E 或抛 F。只在 E 的处理器写寄存器和 RAM，保留 F 的异常终态。"
+// intent = "x=0 正常返回、1 提前返回、2 由 E 处理器写回，三者都执行 catch_e 后的检查。x=3 抛 F(0xf3)，跳过检查，正常尾段从三次合为一次。"
 // inputs = { path_x = 2 }
 // registers = ["handled"]
 // sequential_ram = true
@@ -13,6 +13,8 @@
 //   { input = [2], values = { out_value = "#xe2", handled = "#xe2" }, writes = [{ address = "0x6000", bytes = 1, data = "0x60" }, { address = "0x6001", bytes = 1, data = "0xe2" }] },
 //   { input = [3], values = { out_value = "#xb6", handled = "#xa5" }, writes = [{ address = "0x6000", bytes = 1, data = "0x60" }], exception = { constructor = "F", payload = "#xf3" } },
 // ]
+// tail_function = "check_result"
+// tail_function_calls = { off = 3, merged = 1 }
 // ---
 default Order dec
 $include <prelude.sail>
@@ -45,10 +47,13 @@ function catch_e(x : bits(2)) -> unit =
     }
   }
 
+function check_result(x : bits(2), value : bits(8)) -> bool =
+  value == (if x == 0b00 then 0x10 else if x == 0b01 then 0x11 else 0xE2)
+
 function prop(x : bits(2)) -> bool = {
   path_x = x;
   handled = 0xA5;
   out_value = 0xB6;
   catch_e(x);
-  out_value == (if x == 0b00 then 0x10 else if x == 0b01 then 0x11 else 0xE2)
+  check_result(x, out_value)
 }

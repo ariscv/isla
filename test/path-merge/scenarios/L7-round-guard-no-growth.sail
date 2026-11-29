@@ -1,7 +1,8 @@
 // --- TOML
 // sequential_ram = true
 // title = "四轮“检查→写→读表”，任一轮检查失败即退出：每轮守卫精确包含前轮检查"
-// intent = "R6＋R7：模仿 STORE 写根的逐段 PMP 检查、写入与后段页表读。每轮先在 step 中用四项符号配置检查地址，成功写一个字节，失败不写。调用方失败即返回，成功才读表，并用读值计算下一轮地址。每轮入口守卫只合取已经通过的 path_cfg 位检查。"
+// intent = "R6＋R7：模仿 STORE 写根的逐段 PMP 检查、写入与后段页表读。每轮先在 step 中用四项符号配置检查地址，成功写一个字节，失败不写。调用方失败即返回，成功才读表，并用读值计算下一轮地址。每轮入口守卫只合取已经通过的 path_cfg 位检查。四次可能的失败和走满四轮的出口共用写回。"
+// tail_function = "finish_value"
 // inputs = { path_cfg = 4 }
 // expect_paths_unmerged = 5
 // expect_paths_merged = 1
@@ -10,22 +11,22 @@
 // must_merge = "step 的成功和失败汇合。rounds 的四个失败出口与成功出口也汇合，写事件带守卫。"
 // must_not_merge = "成功继续的一侧不携带“前轮失败”一侧的合并选择。"
 // expected_outcomes = [
-//   { input = [0], values = { out_value = "#b000" }, writes = [] },
-//   { input = [1], values = { out_value = "#b001" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }] },
-//   { input = [2], values = { out_value = "#b000" }, writes = [] },
-//   { input = [3], values = { out_value = "#b010" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }, { address = "0x8001", bytes = 1, data = "0x02" }] },
-//   { input = [4], values = { out_value = "#b000" }, writes = [] },
-//   { input = [5], values = { out_value = "#b001" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }] },
-//   { input = [6], values = { out_value = "#b000" }, writes = [] },
-//   { input = [7], values = { out_value = "#b011" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }, { address = "0x8001", bytes = 1, data = "0x02" }, { address = "0x8002", bytes = 1, data = "0x03" }] },
-//   { input = [8], values = { out_value = "#b000" }, writes = [] },
-//   { input = [9], values = { out_value = "#b001" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }] },
-//   { input = [10], values = { out_value = "#b000" }, writes = [] },
-//   { input = [11], values = { out_value = "#b010" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }, { address = "0x8001", bytes = 1, data = "0x02" }] },
-//   { input = [12], values = { out_value = "#b000" }, writes = [] },
-//   { input = [13], values = { out_value = "#b001" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }] },
-//   { input = [14], values = { out_value = "#b000" }, writes = [] },
-//   { input = [15], values = { out_value = "#b100" }, writes = [{ address = "0x8000", bytes = 1, data = "0x01" }, { address = "0x8001", bytes = 1, data = "0x02" }, { address = "0x8002", bytes = 1, data = "0x03" }, { address = "0x8003", bytes = 1, data = "0x04" }] },
+//   { input = [0], values = { out_value = "#b000" }, accesses = [] },
+//   { input = [1], values = { out_value = "#b001" }, accesses = [{ operation = "write", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }] },
+//   { input = [2], values = { out_value = "#b000" }, accesses = [] },
+//   { input = [3], values = { out_value = "#b010" }, accesses = [{ operation = "write", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "write", address = "0x8001", bytes = 1, data = "0x02" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }] },
+//   { input = [4], values = { out_value = "#b000" }, accesses = [] },
+//   { input = [5], values = { out_value = "#b001" }, accesses = [{ operation = "write", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }] },
+//   { input = [6], values = { out_value = "#b000" }, accesses = [] },
+//   { input = [7], values = { out_value = "#b011" }, accesses = [{ operation = "write", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "write", address = "0x8001", bytes = 1, data = "0x02" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "write", address = "0x8002", bytes = 1, data = "0x03" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }] },
+//   { input = [8], values = { out_value = "#b000" }, accesses = [] },
+//   { input = [9], values = { out_value = "#b001" }, accesses = [{ operation = "write", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }] },
+//   { input = [10], values = { out_value = "#b000" }, accesses = [] },
+//   { input = [11], values = { out_value = "#b010" }, accesses = [{ operation = "write", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "write", address = "0x8001", bytes = 1, data = "0x02" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }] },
+//   { input = [12], values = { out_value = "#b000" }, accesses = [] },
+//   { input = [13], values = { out_value = "#b001" }, accesses = [{ operation = "write", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }] },
+//   { input = [14], values = { out_value = "#b000" }, accesses = [] },
+//   { input = [15], values = { out_value = "#b100" }, accesses = [{ operation = "write", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "write", address = "0x8001", bytes = 1, data = "0x02" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "write", address = "0x8002", bytes = 1, data = "0x03" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "write", address = "0x8003", bytes = 1, data = "0x04" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }] },
 // ]
 //
 // [round_guard]
@@ -66,8 +67,10 @@ function rounds() -> bits(3) = {
   0b100
 }
 
+function finish_value(value : bits(3)) -> bits(3) = value
+
 function prop(cfg : bits(4)) -> bool = {
   path_cfg = cfg;
-  out_value = rounds();
+  out_value = finish_value(rounds());
   true
 }

@@ -1,7 +1,8 @@
 // --- TOML
 // sequential_ram = true
 // title = "外层常量两轮，内层次数由每轮一个输入位决定"
-// intent = "R3＋R5（嵌套）：外层循环变量始终具体；内层次数 1 或 2 由 path_x[j] 决定，是内层的控制变量，在内层入口按值拆开，内层结束后再合并，外层每轮都回到一条路径。"
+// intent = "R3＋R5（嵌套）：外层循环变量始终具体；内层次数 1 或 2 由 path_x[j] 决定，是内层的控制变量，在内层入口按值拆开，内层结束后再合并，外层每轮都回到一条路径。两轮各有两种内层轮数，四种组合共用最终写回。"
+// tail_function = "finish_value"
 // inputs = { path_x = 2 }
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
@@ -38,6 +39,8 @@ function write_inner(m, j, prior_count) = {
   count
 }
 
+function finish_value(value : bits(3)) -> bits(3) = value
+
 function prop(x : bits(2)) -> bool = {
   path_x = x;
   var count : bits(3) = 0b000;
@@ -45,6 +48,6 @@ function prop(x : bits(2)) -> bool = {
     let 'm : range(1, 2) = if x[j] == bitone then 2 else 1;
     count = write_inner(m, j, count)
   };
-  out_value = count;
+  out_value = finish_value(count);
   count == 0b010 + sail_zero_extend(x[0 .. 0], 3) + sail_zero_extend(x[1 .. 1], 3)
 }

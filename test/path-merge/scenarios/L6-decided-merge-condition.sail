@@ -1,7 +1,8 @@
 // --- TOML
 // sequential_ram = true
 // title = "按结果标签分支后，已定的成功／失败合并条件不再留在 RAM 里"
-// intent = "R6：输入低位独立选择成功或失败，高位选择成功时的写入数据。调用方按 Ok 标签进入成功臂后，读回同一地址并记录返回负载。读回值定义应收回已经确定的成功选择；高位仍能选择两种数据。"
+// intent = "R6：输入低位独立选择成功或失败，高位选择成功时的写入数据。调用方按 Ok 标签进入成功臂后，读回同一地址并记录返回负载。读回值定义应收回已经确定的成功选择；高位仍能选择两种数据。两个成功出口与失败出口共用后态写回。"
+// tail_function = "finish_value"
 // inputs = { path_x = 2 }
 // registers = ["out_payload"]
 // expect_paths_unmerged = 3
@@ -35,13 +36,15 @@ function step(x : bits(2)) -> step_result = {
   } else StepErr()
 }
 
+function finish_value(value : bits(8)) -> bits(8) = value
+
 function prop(x : bits(2)) -> bool = {
   path_x = x;
   let (value, payload) : (bits(8), bits(8)) = match step(x) {
     StepOk(data) => (load((), 64, 0x0000000000003000, 1), data),
     StepErr() => (0x00, 0x00)
   };
-  out_value = value;
+  out_value = finish_value(value);
   out_payload = payload;
   value == payload
 }

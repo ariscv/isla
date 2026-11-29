@@ -1,7 +1,8 @@
 // --- TOML
 // sequential_ram = true
 // title = "段数与写入数据同时不同：只按段数拆，数据仍合并"
-// intent = "R3＋R4：path_low 决定段数（控制变量），path_v 决定写入数据（数据）。八个输入共享三种段数，循环入口应有 3 支，关闭合并时有 6 条完成路径。每支内写入数据是带守卫的值。"
+// intent = "R3＋R4：path_low 决定段数（控制变量），path_v 决定写入数据（数据）。八个输入共享三种段数，循环入口应有 3 支，关闭合并时有 6 条完成路径。每支内写入数据是带守卫的值。三种段数各含两种数据，循环出口共用一次计数写回。"
+// tail_function = "finish_value"
 // inputs = { path_low = 2, path_v = 1 }
 // expect_paths_unmerged = 6
 // expect_paths_merged = 1
@@ -47,12 +48,14 @@ function write_segments(n, bytes, data) = {
   count
 }
 
+function finish_value(value : bits(3)) -> bits(3) = value
+
 function prop(low : bits(2), v : bits(1)) -> bool = {
   path_low = low;
   path_v = v;
   let data : bits(32) = if v == 0b1 then 0xDEADBEEF else 0x01234567;
   let ('n, 'bytes) = split(low);
   let count = write_segments(n, bytes, data);
-  out_value = count;
+  out_value = finish_value(count);
   count == (if low == 0b00 then 0b001 else if low == 0b10 then 0b010 else 0b100)
 }

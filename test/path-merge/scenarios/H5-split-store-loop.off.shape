@@ -1,0 +1,4 @@
+(declare-const path_low (_ BitVec 2))
+(= path_low #b00)
+(= path_low #b10)
+(= ((_ extract 0 0) path_low) #b1)

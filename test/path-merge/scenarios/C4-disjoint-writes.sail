@@ -1,12 +1,16 @@
 // --- TOML
 // title = "两臂写不同寄存器"
-// intent = "比较执行结束时两个寄存器的完整后态。"
+// intent = "先写 R←0、S←0，再依 x 选择 R←1 或 S←1，所以输出 R @ S 分别是 10、01。"
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
 // must_merge = "两笔共同初始化后，每个输入恰好执行原分支的一笔写。x=0 写 R，x=1 写 S，另一寄存器保持入口值。"
 // status = "ready"
 // registers = ["R", "S"]
+// expected_outcomes = [
+//   { input = [0], values = { out_value = "#b10", R = "#b1", S = "#b0" }, initialized = { R = true, S = true }, accesses = [{ register = "R", operation = "write", data = "#b0" }, { register = "S", operation = "write", data = "#b0" }, { register = "R", operation = "write", data = "#b1" }] },
+//   { input = [1], values = { out_value = "#b01", R = "#b0", S = "#b1" }, initialized = { R = true, S = true }, accesses = [{ register = "R", operation = "write", data = "#b0" }, { register = "S", operation = "write", data = "#b0" }, { register = "S", operation = "write", data = "#b1" }] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>

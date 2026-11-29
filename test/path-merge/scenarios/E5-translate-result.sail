@@ -1,12 +1,24 @@
 // --- TOML
 // title = "从 Bare 提前返回到翻译结果"
-// intent = "同时覆盖 Bare、地址非规范、辅助函数成功和辅助函数报错四种结果。"
+// intent = "最高位为 1 时 Bare 返回 Ok(0)。其余四个模式中，前两项非规范，后两项由 walk 的负载异或得到 Err(3)、Ok(1)。五个出口共用一次标签投影。"
 // inputs = { path_mode = 3 }
 // expect_paths_unmerged = 5
 // expect_paths_merged = 1
-// reason = "本例覆盖即时认证下的位宽断言和译址出口。长跑配置使用延后认证时，translate@17 在断言 @56 报 SymbolicAssertion，交付 5 条正常路径。"
+// reason = "早期长跑配置在 translate 的位宽断言处返回 SymbolicAssertion，曾交付五条正常路径。当前场景继承两套配置，均要求译址出口合并。"
 // must_merge = "断言在所有合法位宽上成立，Bare 与三个翻译出口最终均返回带标签和负载的正常结果。"
 // status = "ready"
+// tail_function = "project_walk"
+// tail_function_calls = { off = 5, merged = 1 }
+// expected_outcomes = [
+//   { input = [0], values = { out_value = "#b101" }, accesses = [] },
+//   { input = [1], values = { out_value = "#b101" }, accesses = [] },
+//   { input = [2], values = { out_value = "#b111" }, accesses = [] },
+//   { input = [3], values = { out_value = "#b001" }, accesses = [] },
+//   { input = [4], values = { out_value = "#b000" }, accesses = [] },
+//   { input = [5], values = { out_value = "#b000" }, accesses = [] },
+//   { input = [6], values = { out_value = "#b000" }, accesses = [] },
+//   { input = [7], values = { out_value = "#b000" }, accesses = [] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -26,9 +38,12 @@ function translate(m : bits(3)) -> Walk = {
 }
 register path_mode : bits(3)
 register out_value : bits(3)
+function project_walk(result : Walk) -> bits(3) =
+  match result { Ok(p) => 0b0 @ p, Err(e) => 0b1 @ e }
+
 function prop(m : bits(3)) -> bool = {
   path_mode = m;
-  out_value = match translate(m) { Ok(p) => 0b0 @ p, Err(e) => 0b1 @ e };
+  out_value = project_walk(translate(m));
   let table = sail_shiftright(0x0000000001070505, 8 * unsigned(m));
   out_value == table[2 .. 0]
 }
