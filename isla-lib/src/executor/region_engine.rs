@@ -14,7 +14,7 @@ mod organizer;
 mod poison_slots;
 pub(super) mod prefix_resume;
 pub(super) use dependencies::LoopDependencies;
-pub(super) use organizer::ReadyFragments;
+pub(super) use organizer::{ReadyFragments, WaveOrder};
 
 #[cfg(test)]
 thread_local! {
