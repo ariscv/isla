@@ -4,7 +4,7 @@
 // inputs = { path_x = 8 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// require_coi_slice = true
+// expect_exit_slices = { count = 3, input = "path_x", kept_not = "#xff", removed_not = "#x00" }
 // must_merge = "两个出口的宽度与布局相同，可用 ITE 合并。"
 // must_not_merge = "无。"
 // ---

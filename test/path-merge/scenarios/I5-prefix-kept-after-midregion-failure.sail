@@ -5,7 +5,8 @@
 // registers = ["prefix_value"]
 // expect_paths_unmerged = 3
 // expect_paths_merged = 2
-// expect_prefix_rejection = "UnknownDeferredMode"
+// expect_prefix_rejection = { function = "prop", root_pc = 15, pc = 41, reason = "UnknownDeferredMode", fixed_records = 1 }
+// expect_merge_records = { off = [{ inputs = [[0, 0]], count = 0 }, { inputs = [[0, 1]], count = 0 }, { inputs = [[1, 0], [1, 1]], count = 0 }], merged = [{ inputs = [[0, 0], [0, 1]], count = 1 }, { inputs = [[1, 0], [1, 1]], count = 0 }] }
 // must_merge = "a=0 时 b=0 和 b=1 共用一条完成路径，并保留已固化的内层合并记录与 prefix_value。"
 // ---
 default Order dec

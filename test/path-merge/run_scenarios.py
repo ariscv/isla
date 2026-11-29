@@ -20,7 +20,7 @@ MODES = ("off", "recursive", "flat")
 PROFILES = ("default", "long")
 BITVECTORS = ("64", "129")
 LOOP_COUNTERS = ("symbolic_loop_decisions", "decided_read_ite_refs")
-LOOP_CHECKS = (*LOOP_COUNTERS, "loop_entries", "round_guard")
+LOOP_CHECKS = (*LOOP_COUNTERS, "loop_entries", "round_guard", "read_data_ite")
 LOOP_METADATA = (*LOOP_CHECKS, "symbolic_loop_report", "tail_function_calls",
                  "capability_xfails")
 NAME = re.compile(r"[A-Za-z_]\w*\Z", re.ASCII)
@@ -48,9 +48,10 @@ DEFAULTS = {
     "assertion_failures": [],
     "initialized_registers": [],
     "merge_concrete_values": None,
-    "expect_local_rejection": None,
+    "expect_local_rejections": None,
     "expect_prefix_rejection": None,
-    "require_coi_slice": False,
+    "expect_merge_records": None,
+    "expect_exit_slices": None,
     "path_merge": {},
     "const_primops": {},
     "expected_outcomes": [],
@@ -89,6 +90,41 @@ def is_name(value):
     return isinstance(value, str) and NAME.fullmatch(value) is not None
 
 
+def validate_exact_expectations(scene):
+    inputs = scene["inputs"]
+    local = scene["expect_local_rejections"]
+    require(local is None or (isinstance(local, list) and all(
+        isinstance(row, dict) and row.keys() == {"function", "pc", "reason"}
+        and is_name(row["function"]) and is_count(row["pc"]) and is_name(row["reason"]) for row in local)),
+        "expect_local_rejections 须逐条登记内层拒绝的函数、PC 和原因")
+    prefix = scene["expect_prefix_rejection"]
+    require(prefix is None or (
+        isinstance(prefix, dict) and prefix.keys() == {"function", "root_pc", "pc", "reason", "fixed_records"}
+        and is_name(prefix["function"]) and is_count(prefix["root_pc"]) and is_count(prefix["pc"])
+        and prefix["root_pc"] < prefix["pc"] and prefix["reason"] == "UnknownDeferredMode"
+        and is_count(prefix["fixed_records"]) and scene["expect_merge_records"] is not None),
+        "expect_prefix_rejection 须指定区域起点、UnknownDeferredMode 站点、固化数及完成路径记录规格")
+    records = scene["expect_merge_records"]
+    if records is not None:
+        require(isinstance(records, dict) and records.keys() == {"off", "merged"},
+                "expect_merge_records 须分别登记 off 与 merged")
+        for rows in records.values():
+            require(isinstance(rows, list) and all(
+                isinstance(row, dict) and row.keys() == {"inputs", "count"} and is_count(row["count"])
+                and isinstance(row["inputs"], list) and row["inputs"] and all(
+                    isinstance(values, list) and len(values) == len(inputs)
+                    and all(is_count(value) and value < 1 << width for value, width in zip(values, inputs.values()))
+                    for values in row["inputs"]) for row in rows),
+                "每条完成路径须登记覆盖的输入元组和合并记录数")
+    slices = scene["expect_exit_slices"]
+    if slices is not None:
+        require(isinstance(slices, dict) and slices.keys() == {"count", "input", "kept_not", "removed_not"}
+                and is_count(slices["count"]) and is_name(slices["input"]) and slices["input"] in inputs
+                and all(valid_scalar(slices[key]) and slices[key].startswith("#")
+                        and scalar(slices[key])[0] == inputs[slices["input"]] for key in ("kept_not", "removed_not")),
+                "expect_exit_slices 须指定次数、输入寄存器和删留等式的位向量常量")
+
+
 def validate_loop_metadata(scene, path, metadata):
     if scene["group"] != "L":
         require(not metadata.keys() & set(LOOP_METADATA), "循环能力元数据只用于 L 组")
@@ -96,6 +132,17 @@ def validate_loop_metadata(scene, path, metadata):
     require(scene["status"] == "ready", "L 组须运行全部模式，使用 capability_xfails 登记逐格缺口")
     for key in LOOP_COUNTERS:
         require(scene[key] is None or is_count(scene[key]), f"{key} 须为非负整数")
+    read_ite = scene["read_data_ite"]
+    if read_ite is not None:
+        inputs = scene["inputs"]
+        require(isinstance(read_ite, dict) and read_ite.keys() == {"input", "bit", "address", "bytes", "zero", "one"}
+                and is_name(read_ite["input"]) and read_ite["input"] in inputs and is_count(read_ite["bit"])
+                and read_ite["bit"] < inputs[read_ite["input"]] and valid_hex(read_ite["address"])
+                and is_count(read_ite["bytes"]) and read_ite["bytes"] > 0 and scene["decided_read_ite_refs"] == 0
+                and all(valid_scalar(read_ite[key]) and read_ite[key].startswith("#")
+                        and scalar(read_ite[key])[0] == read_ite["bytes"] * 8 for key in ("zero", "one"))
+                and scalar(read_ite["zero"]) != scalar(read_ite["one"]),
+                "read_data_ite 须指定读取的地址、字节数、输入位及该位两侧的数据")
     round_guard = scene["round_guard"]
     if round_guard is not None:
         inputs = scene["inputs"]
@@ -142,7 +189,8 @@ def validate_loop_metadata(scene, path, metadata):
             "capability_xfails 须为非空场景格列表")
     by_cell = {}
     available = {"symbolic_loop_report"} if report is not None else {
-        "expect_paths", *(key for key in LOOP_CHECKS if key != "round_guard" and scene[key] is not None),
+        "expect_paths", *(key for key in LOOP_CHECKS if key not in ("round_guard", "read_data_ite")
+                          and scene[key] is not None),
         *(["shape"] if path.with_suffix(".shape").is_file() else []),
         *(["tail_function"] if scene["tail_function"] else []),
     }
@@ -193,7 +241,7 @@ def read_scene(path):
             scene[key] = None
         else:
             require(type(scene[key]) is int and scene[key] >= 0, f"{key} 须是非负整数")
-    for key in ("ordered_events", "ordered_memory_events", "sequential_ram", "reverse_region_ready", "require_coi_slice"):
+    for key in ("ordered_events", "ordered_memory_events", "sequential_ram", "reverse_region_ready"):
         require(type(scene[key]) is bool, f"{key} 须是布尔值")
     reads = scene["register_reads"]
     require(isinstance(reads, dict) and all(NAME.fullmatch(name) and type(count) is int and count >= 0
@@ -201,11 +249,6 @@ def read_scene(path):
             "register_reads 须是寄存器名到非负读取次数的表")
     merge_concrete = scene["merge_concrete_values"]
     require(merge_concrete is None or type(merge_concrete) is bool, "merge_concrete_values 须是布尔值")
-    local_rejection = scene["expect_local_rejection"]
-    require(local_rejection is None or (isinstance(local_rejection, str) and NAME.fullmatch(local_rejection)),
-            "expect_local_rejection 须为区域拒绝枚举名")
-    require(scene["expect_prefix_rejection"] in (None, "UnknownDeferredMode"),
-            "expect_prefix_rejection 当前支持 UnknownDeferredMode")
     inputs = scene["inputs"]
     require(isinstance(inputs, dict) and all(NAME.fullmatch(name) and type(width) is int and width > 0
                                              for name, width in inputs.items()), "inputs 须是寄存器名到正位宽的表")
@@ -285,6 +328,7 @@ def read_scene(path):
                         and isinstance(exception["constructor"], str) and NAME.fullmatch(exception["constructor"])
                         and valid_scalar(exception["payload"]), f"规格输入 {key} 须登记异常构造子和标量载荷")
         require(seen == domain, f"逐输入规格未覆盖全域，缺少 {sorted(domain - seen)}")
+    validate_exact_expectations(scene)
     validate_loop_metadata(scene, path, metadata)
     scene["source"] = source[header.end():]
     return scene
@@ -307,6 +351,10 @@ def replay(guard, commands, seconds):
 
 def smt_and(terms):
     return f"(and {' '.join(terms)})" if terms else "true"
+
+
+def equivalence(guard, actual, expected, seconds):
+    return replay(guard, f"(assert (xor {actual} {expected}))\n(check-sat)", seconds)
 
 
 def query(condition, after=""):
@@ -455,19 +503,28 @@ def assertion_partition(assertions, scene, seconds):
     return reached
 
 
-def summarize_paths(paths, scene, seconds):
+def summarize_paths(paths, scene, seconds, *, expected_records=None):
     domain = input_domain(scene)
     outcomes, partition = {}, []
+    merge_records = []
     for path in paths:
         values = path_outcomes(path, scene, domain, seconds)
         if path.get("terminal") is None:
-            partition.append(tuple(sorted(values)))
+            group = tuple(sorted(values))
+            partition.append(group)
+            if expected_records is not None:
+                require(is_count(path.get("merge_records")), "完成路径缺少有效的合并记录数")
+                merge_records.append((group, path["merge_records"]))
         for key, value in values.items():
             require(key not in outcomes or (not path.get("terminal") and outcomes[key] == value),
                     f"同一输入 {key} 有不同结果或重复错误终态")
             outcomes[key] = value
     failures = [key for key, value in outcomes.items() if value.get("终态") == "assertion_failure"]
     require(sorted(failures) == sorted(map(tuple, scene["assertion_failures"])), f"断言错误输入与预期不一致 {failures}")
+    if expected_records is not None:
+        expected = [(tuple(sorted(map(tuple, row["inputs"]))), row["count"]) for row in expected_records]
+        require(Counter(merge_records) == Counter(expected),
+                f"完成路径的输入分组与合并记录数期望 {expected}，实际 {merge_records}")
     return outcomes, sorted(partition)
 
 
@@ -543,10 +600,13 @@ class ModeResult:
     expected_failures: dict = field(default_factory=dict)
 
 
-def rejects_as(row, reason):
+def reason_key(reason):
     # 旧日志用下划线分词，固化诊断也可携带枚举限定名。
-    observed = (row.get("reason") or "").rsplit("::", 1)[-1]
-    return observed.replace("_", "").casefold() == reason.casefold()
+    return (reason or "").rsplit("::", 1)[-1].replace("_", "").casefold()
+
+
+def rejects_as(row, reason):
+    return reason_key(row.get("reason")) == reason_key(reason)
 
 
 def config_text(scene, profile, mode):
@@ -563,7 +623,7 @@ def config_text(scene, profile, mode):
     if enabled and scene["expect_prefix_rejection"] is not None:
         options.update(defer_exit_check=True, partial_commit_deferred_mode=True, partial_commit_prefix=True)
     diagnostics = {}
-    if enabled and scene["require_coi_slice"]:
+    if enabled and scene["expect_exit_slices"] is not None:
         options.update(incremental_choice_dag=True, coi_query_slicing=True, defer_exit_check=True)
         diagnostics["probe_query_timings"] = True
     if scene["tail_function"]:
@@ -587,6 +647,92 @@ def matches_root_rejection(row, expected):
     return (origin["function"] == expected["function"] and origin["pc"] == expected["branch_pc"]
             and failure["at"]["function"] == expected["function"] and failure["at"]["pc"] == expected["pc"]
             and failure["stage"] == expected["stage"] and rejects_as(failure, expected["reason"]))
+
+
+def verify_local_rejections(rows, expected):
+    actual = [(row["at"]["function"], row["at"]["pc"], row["reason"]) for row in rows
+              if row.get("kind") == "merge_value_reject" and row.get("stage") == "local_join_rejected"
+              and row["parent_attempt"] is not None]
+    require(Counter((fn, pc, reason_key(reason)) for fn, pc, reason in actual) == Counter(
+        (row["function"], row["pc"], reason_key(row["reason"])) for row in expected),
+        f"内层区域拒绝期望 {expected}，实际 {actual}")
+
+
+def verify_prefix_rejection(rows, expected):
+    prefixes = [row for row in rows if row.get("kind") == "partial_commit_prefix"]
+    require(len(prefixes) == 1, f"期望恰一次前缀固化，实际 {prefixes}")
+    prefix = prefixes[0]
+    function, root_pc, pc = (expected[key] for key in ("function", "root_pc", "pc"))
+    require((prefix["function"], prefix["pc"], prefix["fixed_records"]) == (
+        function, pc, expected["fixed_records"]) and rejects_as(prefix, expected["reason"]),
+        f"前缀固化期望 {expected}，实际 {prefix}")
+    started = [(row["origin"]["pc"], row["attempt"]) for row in rows
+               if row.get("kind") == "merge_root_start" and row["origin"]["function"] == function
+               and row["origin"]["pc"] < pc]
+    require(started == [(root_pc, prefix["attempt"])],
+            f"固化之前的根区域应在 {function}@{root_pc} 启动一次并交付固化，实际 {started}")
+
+
+def verify_exit_slices(rows, paths, spec, seconds):
+    events = [row["event"] for row in rows if row.get("kind") == "probe_query_event"]
+    require(not any(event["type"] == "truncated" for event in events), "出口切片诊断被截断")
+    slices = [event for event in events if event["type"] == "coi_slice" and event["purpose"] == "exit_feasibility"]
+    require(len(slices) == spec["count"], f"出口切片期望 {spec['count']} 次，实际 {len(slices)} 次")
+    require(len(paths) == 1, "出口切片的断言须与唯一完成路径的输入对应")
+    path = paths[0]
+    guard = path["guard_smtlib"]
+    declarations = guard.split("(assert ", 1)[0]
+    path_input = register_term(path["register_values"], spec["input"])
+    # 完成路径为导出的寄存器值建立等式别名，切片仍使用原输入。
+    aliases = re.findall(rf"\(assert \(= {re.escape(path_input)} (k!\d+)\)\)", guard)
+    require(len(aliases) <= 1 and re.fullmatch(r"k!\d+", path_input), "无法定位出口切片的原输入")
+    x = aliases[0] if aliases else path_input
+    constant = re.escape(spec["removed_not"])
+    independent = re.findall(rf"\(assert \(not \(= (?:(k!\d+) {constant}|{constant} (k!\d+))\)\)\)",
+                             " ".join(guard.split()))
+    require(len(independent) == 1, "完成路径须保留唯一的独立前提")
+    scratch = "".join(independent[0])
+    require(scratch != x, f"省略的前提须独立于 {spec['input']}")
+    for event in slices:
+        kept, removed = event.get("kept_assertions"), event.get("removed_assertions")
+        require(event["kept"] == event["removed"] == 1 and isinstance(kept, list) and len(kept) == 1
+                and isinstance(removed, list) and len(removed) == 1,
+                f"出口切片须恰留一条、删一条断言，实际 {event}")
+        require(set(re.findall(r"\bk!\d+\b", removed[0])) == {scratch},
+                f"省略的断言须只引用独立输入 {scratch}，实际 {removed}")
+        for actual, expected in (
+            (kept[0], f"(not (= {x} {spec['kept_not']}))"),
+            (removed[0], f"(not (= {scratch} {spec['removed_not']}))"),
+        ):
+            require(equivalence(declarations, actual, expected, seconds) == "unsat",
+                    f"出口切片断言期望 {expected}，实际 {actual}")
+
+
+def verify_read_data_ite(rows, paths, spec, observations, seconds):
+    counts = {key: observations.get(key) for key in
+              ("read_ite_samples", "read_ite_symbolic_samples", "read_ite_observed", "read_ite_incomplete_samples")}
+    require(list(counts.values()) == [1, 1, 1, 0], f"期望一次完整符号读且恰有一个 ITE，实际 {counts}")
+    reads = [(path, event) for path in paths for event in path["memory_events"] if event["operation"] == "read"]
+    require(len(reads) == 1, f"期望恰一次读取，实际 {len(reads)} 次")
+    path, read = reads[0]
+    require(valid_scalar(read["address"]) and read["address"].startswith("#")
+            and bits(read["address"]) == int(spec["address"], 16) and read["bytes"] == spec["bytes"]
+            and re.fullmatch(r"k!\d+", read["data"]),
+            f"期望在 {spec['address']} 符号读取 {spec['bytes']} 字节，实际 {read}")
+    choices = [row for row in rows if row.get("kind") == "read_ite"]
+    require(len(choices) == 1, f"期望读取依赖恰一个 ITE，实际 {choices}")
+    choice = choices[0]
+    arms = (choice["then"], choice["else"])
+    require(all(valid_scalar(arm) and arm.startswith("#") for arm in arms)
+            and Counter(map(scalar, arms)) == Counter(map(scalar, (spec["zero"], spec["one"]))),
+            f"读数据 ITE 的两臂期望 {spec['zero']} 与 {spec['one']}，实际 {arms}")
+    x = register_term(path["register_values"], spec["input"])
+    bit = spec["bit"]
+    selector = f"(= ((_ extract {bit} {bit}) {x}) #b1)"
+    if scalar(arms[0]) == scalar(spec["zero"]):
+        selector = f"(not {selector})"
+    require(equivalence(path["guard_smtlib"], choice["condition"], selector, seconds) == "unsat",
+            f"读数据 ITE 条件期望 {selector}，实际 {choice['condition']}")
 
 
 def call_arguments(observations, function, index):
@@ -692,8 +838,7 @@ def verify_round_guards(scene, result, observations, seconds):
         expected = [f"(= {extract} #b1)" for extract in extracts]
         if not re.search(rf"\(declare-fun\s+{re.escape(term)}\s", declarations):
             declarations += f"\n(declare-const {term} (_ BitVec {expected_width}))"
-        equivalent = replay(declarations, f"(assert (xor {smt_and(actual)} {smt_and(expected)}))\n(check-sat)",
-                            seconds)
+        equivalent = equivalence(declarations, smt_and(actual), smt_and(expected), seconds)
         require(equivalent in ("sat", "unsat"), f"{function} 第 {round_id} 轮守卫等价检查结果为 {equivalent}")
         # 保留重复项供计数，只忽略合取顺序、排版与等号两边的位置。
         reversed_atoms = {f"(= #b1 {extract})": atom for extract, atom in zip(extracts, expected)}
@@ -735,9 +880,13 @@ def run_mode(scene, shape, profile, mode, binary, directory, seconds, *, reverse
     enabled = mode != "off"
     expected = scene["expect_paths_merged" if enabled else "expect_paths_unmerged"]
     expected_failures = scene["assertion_inputs"]
-    local_rejection = scene["expect_local_rejection"] if enabled else None
+    local_rejections = scene["expect_local_rejections"] if enabled else None
     prefix_rejection = scene["expect_prefix_rejection"] if enabled else None
     root_rejection = scene["root_rejection"] if enabled else None
+    exit_slices = scene["expect_exit_slices"] if enabled else None
+    read_data_ite = scene["read_data_ite"] if enabled else None
+    record_specs = scene["expect_merge_records"]
+    expected_records = None if record_specs is None else record_specs["merged" if enabled else "off"]
     observes_exception = any("exception" in row for row in scene["expected_outcomes"])
     loop_observations = enabled and any(scene[key] is not None for key in LOOP_CHECKS)
     log = directory / f"{output_name}.log"
@@ -753,7 +902,8 @@ def run_mode(scene, shape, profile, mode, binary, directory, seconds, *, reverse
             require(process.returncode == 0, f"property 静态循环诊断执行失败（退出 {process.returncode}），见 {log}")
             verify_symbolic_loop_report(scene, result, process.stderr)
             return result
-        diagnostic_level = "detail" if local_rejection or prefix_rejection or root_rejection else (
+        detailed = (local_rejections is not None or prefix_rejection or root_rejection or exit_slices or read_data_ite)
+        diagnostic_level = "detail" if detailed else (
             "summary" if loop_observations else None)
         command.extend(["-p", "prop", "-T", "2",
                    "--dump-paths", str(target), "--scenario-observations",
@@ -777,11 +927,6 @@ def run_mode(scene, shape, profile, mode, binary, directory, seconds, *, reverse
         require(process.returncode in (0, 2) and "ok" in process.stdout.splitlines(),
                 f"property 执行或性质失败（退出 {process.returncode}），见 {log}")
         require(result.diagnostics is not None, f"缺少执行计数，见 {log}")
-        if enabled and scene["require_coi_slice"]:
-            events = (json.loads(line) for line in process.stderr.splitlines()
-                      if line.startswith('{"') and '"probe_query_event"' in line)
-            require(any(row["event"]["type"] == "coi_slice" and row["event"]["removed"] > 0 for row in events),
-                    f"没有实际省略断言的切片，见 {log}")
         paths = json.loads(target.read_text(encoding="utf-8"))
         result.count = sum(path.get("terminal") is None for path in paths)
         failures = [path for path in paths if path.get("terminal") is not None]
@@ -795,7 +940,7 @@ def run_mode(scene, shape, profile, mode, binary, directory, seconds, *, reverse
             else:
                 result.assertions.append(difference)
         require(process.returncode == (2 if wrong_count else 0), "property 退出码与路径计数不符")
-        result.observations = summarize_paths(paths, scene, seconds)
+        result.observations = summarize_paths(paths, scene, seconds, expected_records=expected_records)
         verify_expected_outcomes(scene, result.observations[0])
         if enabled and expected is None and not any(path["merge_records"] for path in paths):
             result.assertions.append("合并模式未留下实际汇合记录")
@@ -816,8 +961,13 @@ def run_mode(scene, shape, profile, mode, binary, directory, seconds, *, reverse
                     result.assertions.append(checked.stderr.strip())
         if loop_observations:
             verify_loop_observations(scene, result, seconds)
-        if local_rejection or prefix_rejection or root_rejection or scene["tail_function"]:
+        if detailed or scene["tail_function"]:
             diagnostic_rows = [json.loads(line) for line in process.stderr.splitlines() if line.startswith('{"')]
+            if exit_slices:
+                verify_exit_slices(diagnostic_rows, paths, exit_slices, seconds)
+            if read_data_ite:
+                verify_read_data_ite(diagnostic_rows, paths, read_data_ite, result.diagnostics["loop_observations"],
+                                     seconds)
             if scene["tail_function"]:
                 require(not any(row.get("kind") == "call_census_truncated" for row in diagnostic_rows),
                         f"调用计数诊断被截断，见 {log}")
@@ -839,21 +989,10 @@ def run_mode(scene, shape, profile, mode, binary, directory, seconds, *, reverse
                 matches = [row["failure"] for row in diagnostic_rows if matches_root_rejection(row, root_rejection)]
                 require(len(matches) == 1, f"期望恰好一次目标区域拒绝 {root_rejection}，见 {log}")
                 result.diagnostics["root_rejection"] = matches[0]
-            if local_rejection:
-                require(any(row.get("kind") == "merge_value_reject" and row.get("stage") == "local_join_rejected"
-                            and rejects_as(row, local_rejection) and row.get("parent_attempt") is not None
-                            for row in diagnostic_rows),
-                        f"未观察到内层区域拒绝 {local_rejection}，见 {log}")
+            if local_rejections is not None:
+                verify_local_rejections(diagnostic_rows, local_rejections)
             if prefix_rejection:
-                prefixes = [row for row in diagnostic_rows if row.get("kind") == "partial_commit_prefix"
-                            and rejects_as(row, prefix_rejection) and row.get("fixed_records", 0) > 0]
-                require(len(prefixes) == 1, f"期望 {prefix_rejection} 后固化一次合并记录，见 {log}")
-                prefix = prefixes[0]
-                started = [row for row in diagnostic_rows if row.get("kind") == "merge_root_start"
-                           and row["origin"]["function"] == prefix["function"] and row["origin"]["pc"] < prefix["pc"]]
-                require(len(started) == 1, f"失败点之前的区域被重新执行或未运行，见 {log}")
-                require(any(path.get("merge_records", 0) >= prefix["fixed_records"] for path in paths),
-                        f"固化的合并记录未到达完成路径，见 {target}")
+                verify_prefix_rejection(diagnostic_rows, prefix_rejection)
     except (CheckError, OSError, ValueError, KeyError, TypeError) as error:
         result.errors.append(str(error))
     return result

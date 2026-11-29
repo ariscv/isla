@@ -7,12 +7,13 @@
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
 // decided_read_ite_refs = 0
+// read_data_ite = { input = "path_x", bit = 1, address = "0x3000", bytes = 1, zero = "#x11", one = "#x22" }
 // must_merge = "step 的三种出口在函数出口合并；调用方两臂再合并。"
 // expected_outcomes = [
-//   { input = [0], values = { out_value = "#x00", out_payload = "#x00" }, writes = [] },
-//   { input = [1], values = { out_value = "#x11", out_payload = "#x11" }, writes = [{ address = "0x3000", bytes = 1, data = "0x11" }] },
-//   { input = [2], values = { out_value = "#x00", out_payload = "#x00" }, writes = [] },
-//   { input = [3], values = { out_value = "#x22", out_payload = "#x22" }, writes = [{ address = "0x3000", bytes = 1, data = "0x22" }] },
+//   { input = [0], values = { out_value = "#x00", out_payload = "#x00" }, accesses = [] },
+//   { input = [1], values = { out_value = "#x11", out_payload = "#x11" }, accesses = [{ operation = "write", address = "0x3000", bytes = 1, data = "0x11" }, { operation = "read", address = "0x3000", bytes = 1, data = "0x11" }] },
+//   { input = [2], values = { out_value = "#x00", out_payload = "#x00" }, accesses = [] },
+//   { input = [3], values = { out_value = "#x22", out_payload = "#x22" }, accesses = [{ operation = "write", address = "0x3000", bytes = 1, data = "0x22" }, { operation = "read", address = "0x3000", bytes = 1, data = "0x22" }] },
 // ]
 // ---
 default Order dec

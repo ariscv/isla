@@ -3,7 +3,7 @@
 // intent = "内层区域的两臂字符串不同且不合并（merge_concrete_values=false），内层岔成两个普通片段；外层 a 的两臂仍在自己的汇合点合并，并把标签相同的到达项并成一组。"
 // inputs = { path_a = 1, path_z = 1 }
 // merge_concrete_values = false
-// expect_local_rejection = "IncompatibleState"
+// expect_local_rejections = [{ function = "prop", pc = 30, reason = "IncompatibleState" }]
 // expect_paths_unmerged = 3
 // expect_paths_merged = 2
 // must_merge = "a=0,z=0 与 a=1 的标签同为 p，状态等价，必须在外层汇合点并成一条路径。"

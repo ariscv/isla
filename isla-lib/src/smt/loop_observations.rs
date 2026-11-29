@@ -186,6 +186,7 @@ impl<B: BV> Solver<'_, B> {
             incomplete: !complete,
             ..Default::default()
         };
+        let detail = crate::executor::stats::merge_diagnostics::detail_enabled();
         while let Some(node) = pending.pop() {
             if !seen.insert(node) {
                 continue;
@@ -199,6 +200,16 @@ impl<B: BV> Solver<'_, B> {
                     if kind == DeclKind::ITE as u32 {
                         let selector = Z3_get_app_arg(ctx, app, 0);
                         counts.ites += 1;
+                        if detail {
+                            crate::log::json_detail("", || {
+                                let text = |arg| {
+                                    CStr::from_ptr(Z3_ast_to_string(ctx, Z3_get_app_arg(ctx, app, arg)))
+                                        .to_string_lossy()
+                                        .into_owned()
+                                };
+                                serde_json::json!({"kind":"read_ite", "condition":text(0), "then":text(1), "else":text(2)})
+                            });
+                        }
                         if Z3_get_bool_value(ctx, selector) != Z3_L_UNDEF
                             || facts.contains(&unsigned_condition(ctx, selector))
                         {

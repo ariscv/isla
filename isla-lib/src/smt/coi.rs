@@ -151,10 +151,21 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.coi.as_mut().unwrap().removed += omitted.len();
         }
         probe_query_event(|| {
-            serde_json::json!({
-                "type":"coi_slice", "purpose":purpose, "kept":relevant.len() - usize::from(target.is_some()),
+            let kept = relevant.len() - usize::from(target.is_some());
+            let mut event = serde_json::json!({
+                "type":"coi_slice", "purpose":purpose, "kept":kept,
                 "removed":omitted.len(), "removed_already_sat":omitted_proven,
-            })
+            });
+            if crate::executor::stats::merge_diagnostics::detail_enabled() {
+                let text = |ast| unsafe {
+                    CStr::from_ptr(Z3_ast_to_string(self.ctx.z3_ctx, ast)).to_string_lossy().into_owned()
+                };
+                event["kept_assertions"] =
+                    serde_json::json!(relevant[..kept].iter().copied().map(text).collect::<Vec<_>>());
+                event["removed_assertions"] =
+                    serde_json::json!(omitted.iter().map(|ast| text(ast.z3_ast)).collect::<Vec<_>>());
+            }
+            event
         });
         let _scope = crate::executor::stats::region_progress::QueryScope::fallback(purpose);
         let result = self.coi_check(&relevant, condition, info);

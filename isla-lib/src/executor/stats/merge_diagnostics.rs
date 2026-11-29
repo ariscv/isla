@@ -50,6 +50,11 @@ pub fn enabled() -> bool {
     MODE.load(Ordering::Relaxed) != 0
 }
 
+#[inline]
+pub(crate) fn detail_enabled() -> bool {
+    MODE.load(Ordering::Relaxed) == 2
+}
+
 pub fn begin_loop_observations() {
     if enabled() {
         super::loop_observations::begin();

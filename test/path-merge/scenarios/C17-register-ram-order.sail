@@ -4,6 +4,9 @@
 // title = "寄存器读与 RAM 读写交错"
 // intent = "先初始化 RAM，再将同一寄存器的读取分别放在 RAM 读写之前和之后。"
 // inputs = { path_x = 1 }
+// expect_paths_unmerged = 2
+// expect_paths_merged = 1
+// expect_merge_records = { off = [{ inputs = [[0]], count = 0 }, { inputs = [[1]], count = 0 }], merged = [{ inputs = [[0], [1]], count = 1 }] }
 // register_reads = { R = 1 }
 // must_merge = "保留每个输入的跨种类事件顺序、访存地址、字节数和数据。"
 // expected_outcomes = [
