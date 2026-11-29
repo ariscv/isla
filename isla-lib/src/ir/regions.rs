@@ -453,6 +453,62 @@ impl RegionCfg {
         self.postdominators.immediate_dominator(self.pcs[pc]).map(|ix| self.graph[ix]).ok_or(RegionRejection::NoJoin)
     }
 
+    /// 两臂都可到达的第一个内部延续。绕过此处的路径仍须完成原区域。
+    fn common_continuation(&self, region: &Region) -> Option<usize> {
+        let mut successors = self.successors(region.branch_pc).map(|(target, _)| target);
+        let (left, right) = (successors.next()?, successors.next()?);
+        assert!(successors.next().is_none(), "Jump 只有两个后继");
+        let mut reach = HashMap::new();
+        for (entry, side) in [(left, 1), (right, 2)] {
+            let mut pending = vec![entry];
+            while let Some(point) = pending.pop() {
+                let RegionPoint::Instruction(pc) = point else { continue };
+                if !region.nodes.contains(&pc) {
+                    continue;
+                }
+                let mask = reach.entry(pc).or_insert(0);
+                if *mask & side == 0 {
+                    *mask |= side;
+                    pending.extend(self.successors(pc).map(|(target, _)| target));
+                }
+            }
+        }
+        // 区域已验证无环。共同前驱存在时，该 PC 属于已经可以共享的尾块。
+        region.nodes.iter().copied().find(|pc| {
+            reach.get(pc) == Some(&3)
+                && !self.graph.neighbors_directed(self.pcs[*pc], Direction::Incoming).any(|pred| {
+                    matches!(self.graph[pred], RegionPoint::Instruction(previous) if reach.get(&previous) == Some(&3))
+                })
+        })
+    }
+
+    /// 绕过内部会合点的出口必须是普通 End。异常和断言终止沿原有组织者认证。
+    fn ordinary_return_bypass<B: BV>(&self, region: &Region, continuation: usize, instrs: &[Instr<Name, B>]) -> bool {
+        let mut pending = vec![region.branch_pc];
+        let mut visited = HashSet::new();
+        let mut early_return = false;
+        while let Some(pc) = pending.pop() {
+            if pc == continuation || !visited.insert(pc) {
+                continue;
+            }
+            if matches!(instrs[pc], Instr::End) {
+                early_return = true;
+                continue;
+            }
+            let mut successors = self.successors(pc).peekable();
+            if successors.peek().is_none() {
+                return false;
+            }
+            for (target, _) in successors {
+                match target {
+                    RegionPoint::Instruction(next) => pending.push(next),
+                    RegionPoint::FunctionExit => return false,
+                }
+            }
+        }
+        early_return
+    }
+
     /// 校验候选节点集的所有出边与无环性，可用于审计外部提供的区域边界。
     /// 自动求得的可达闭包天然对后继闭合；手工边界则可能返回 ExitsRegion。
     /// pc 越界或把入口/join 放入节点集属于调用者违反不变量，直接 panic。
@@ -542,6 +598,7 @@ pub struct FunctionRegions<B> {
     constant_returns: Option<HashMap<Name, bool>>,
     analysis: OnceLock<FunctionAnalysis>,
     regions: HashMap<usize, Result<Arc<Region>, RegionRejection>>,
+    normal_continuations: HashMap<usize, Option<usize>>,
 }
 
 /// 显式表达式、目的槽和隐式读取，供槽位与当前内容的分析共用。
@@ -602,6 +659,7 @@ impl<B: BV> FunctionRegions<B> {
             constant_returns: None,
             analysis: OnceLock::new(),
             regions: HashMap::new(),
+            normal_continuations: HashMap::new(),
         }
     }
 
@@ -782,6 +840,28 @@ impl<B: BV> FunctionRegions<B> {
             self.regions.insert(branch_pc, result);
         }
         (self.regions[&branch_pc].clone(), cache_hit)
+    }
+
+    /// 保留真实的函数返回边界。提前返回与共享延续分开推进，再一起尝试出口汇合。
+    pub(crate) fn normal_continuation(&mut self, branch_pc: usize) -> Option<usize> {
+        if let Some(pc) = self.normal_continuations.get(&branch_pc) {
+            return *pc;
+        }
+        let region = self.region(branch_pc).ok()?;
+        let returns = match region.join {
+            RegionPoint::Instruction(pc) => matches!(self.instrs[pc], Instr::End),
+            RegionPoint::FunctionExit => true,
+        };
+        let continuation = if returns && !region.has_back_edge {
+            self.cfg().common_continuation(&region).filter(|pc| {
+                !matches!(self.instrs[*pc], Instr::End | Instr::Exit(..) | Instr::Arbitrary)
+                    && self.cfg().ordinary_return_bypass(&region, *pc, &self.instrs)
+            })
+        } else {
+            None
+        };
+        self.normal_continuations.insert(branch_pc, continuation);
+        continuation
     }
 
     fn compute_region(&self, branch_pc: usize) -> Result<Region, RegionRejection> {
