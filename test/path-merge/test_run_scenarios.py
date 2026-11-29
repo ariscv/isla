@@ -1,5 +1,7 @@
 """用最小路径 JSON 检查逐输入的事件投影。"""
 
+import json
+import re
 import tempfile
 import tomllib
 import unittest
@@ -96,6 +98,39 @@ class ProjectEvents(unittest.TestCase):
         with self.assertRaisesRegex(CheckError, r"输入 \(1,\).*R.*实际 0"):
             self.summarize(groups, register_reads={"R": 1})
 
+    def test_accesses_check_selected_writes_calls_and_reads_in_trace_order(self):
+        spec = [{"register": "R", "operation": "write", "data": "#b1"},
+                {"primitive": "audit", "args": ["#b", "#b000000001"]},
+                {"operation": "read", "address": "0x10", "bytes": 1, "data": "0x2a"}]
+        scene = {**self.scene, "expected_outcomes": [
+            {"input": [x], "values": {"out_value": f"#b{x}"}, "accesses": spec if x else spec[1:]}
+            for x in (0, 1)]}
+        read = {**memory_read("#x2a", "true")[1], "trace_index": 3}
+        other = {**read, "operation": "write", "trace_index": 2, "data": "unobserved_data"}
+        observed = {**path(memory=[("true", read), ("true", other)]),
+                    "register_write_events": [
+                        {"register": "R", "data": "#b1", "trace_index": 0, "guard_smtlib": self.selected},
+                        {"register": "S", "data": "#b0", "trace_index": 1, "guard_smtlib": "true"}],
+                    "abstract_calls": [
+                        {"primitive": "audit", "args": ["#b", "#b000000001"],
+                         "trace_index": 2, "guard_smtlib": "true"}]}
+        verify_expected_outcomes(scene, self.summarize([observed], **scene))
+        abstract = observed["abstract_calls"][0]
+        for change in ({"args": ["#b", "#x01"]}, {"trace_index": 4}, {"guard_smtlib": "false"}):
+            with self.subTest(change=change), self.assertRaisesRegex(CheckError, "访问顺序"):
+                observed["abstract_calls"] = [{**abstract, **change}]
+                verify_expected_outcomes(scene, self.summarize([observed], **scene))
+
+    def test_per_input_register_initialization(self):
+        scene = {**self.scene, "initialized_registers": ["R"], "expected_outcomes": [
+            {"input": [x], "values": {"out_value": f"#b{x}"}, "accesses": [], "initialized": {"R": x == 0}}
+            for x in (0, 1)]}
+        observed = {**path("(define-fun init_R () Bool (= x #b0))"), "register_initialized": {"R": "init_R"}}
+        verify_expected_outcomes(scene, self.summarize([observed], **scene))
+        with self.assertRaisesRegex(CheckError, "R 的初始化状态"):
+            verify_expected_outcomes(scene, self.summarize([{**observed, "register_initialized": {"R": "true"}}],
+                                                           **scene))
+
     def test_independent_spec_rejects_shared_missing_input(self):
         scene = {**DEFAULTS, **self.scene, "expected_outcomes": [
             {"input": [0], "values": {"out_value": "#b0"}, "writes": []},
@@ -125,15 +160,60 @@ class ProjectEvents(unittest.TestCase):
                 ]}, outcomes)
 
 
-def parse_scene(header, name="C15-reset.sail"):
+def parse_scene(header, name="C15-reset.sail", *, add_counts=True, shapes=()):
+    if add_counts and "symbolic_loop_report" not in header:
+        header = "expect_paths_unmerged = 2\nexpect_paths_merged = 1\n" + header
     with tempfile.TemporaryDirectory() as directory:
         source = Path(directory) / name
         source.write_text("// --- TOML\n" + "".join(f"// {line}\n" for line in header.splitlines()) +
                           "// ---\n", encoding="utf-8")
+        for suffix in shapes:
+            source.with_suffix(suffix).write_text("(declare-const x (_ BitVec 2))\ntrue\n", encoding="utf-8")
         return read_scene(source)
 
 
 class SceneConfiguration(unittest.TestCase):
+    def test_completed_path_counts_are_required(self):
+        for header, missing in (("expect_paths_unmerged = 2", "expect_paths_merged"),
+                                ("expect_paths_merged = 1", "expect_paths_unmerged"),
+                                ('expected_outcomes = [{ input = [], values = { out_value = "true" }, accesses = [] }]',
+                                 "expect_paths_unmerged")):
+            with self.subTest(header=header), self.assertRaisesRegex(CheckError, missing):
+                parse_scene(header, add_counts=False)
+
+    def test_intermediate_partitions_require_their_own_shape(self):
+        header = "inputs = { x = 2 }\nexpect_paths_unmerged = 2\nexpect_paths_merged = 3"
+        for present, missing in ((".shape", ".off.shape"), (".off.shape", ".shape")):
+            with self.subTest(present=present), self.assertRaisesRegex(CheckError, re.escape(missing)):
+                parse_scene(header, add_counts=False, shapes=(present,))
+        scene = parse_scene(header, add_counts=False, shapes=(".off.shape", ".shape"))
+        self.assertEqual(scene["expect_paths_unmerged"], 2)
+        self.assertEqual(scene["expect_paths_merged"], 3)
+
+    def test_tail_call_counts_are_checked_outside_the_loop_group(self):
+        scene = parse_scene('tail_function = "after_join"\ntail_function_calls = { off = 2, merged = 1 }')
+        self.assertEqual(scene["tail_function_calls"], {"off": 2, "merged": 1})
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+
+            def property_run(command, *args, **kwargs):
+                (directory / "recursive.paths.json").write_text("[{}]")
+                (directory / "recursive.stats.json").write_text(json.dumps(dict(region_attempts=0,
+                                                                                native_z3_checks=0)))
+                return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+
+            with patch("run_scenarios.run", side_effect=property_run), patch("run_scenarios.summarize_paths"):
+                result = run_mode(scene, directory / "C15-reset.sail", "default", "recursive",
+                                  Path("property"), directory, 1)
+        self.assertTrue(any("after_join 期望推演 1 次" in error for error in result.errors), result.errors)
+
+    def test_initialization_spec_registers_are_collected_from_rows(self):
+        header = ('expected_outcomes = [{ input = [], values = { out_value = "true" }, '
+                  'accesses = [], initialized = { R = false } }]')
+        self.assertEqual(parse_scene(header)["initialized_registers"], ["R"])
+        with self.assertRaisesRegex(CheckError, "initialized"):
+            parse_scene(header.replace("R = false", "R = 0"))
+
     def test_long_profile_and_per_option_override(self):
         scene = parse_scene('path_merge = { defer_exit_check = false, max_merge_depth = 2 }\n'
                             'const_primops = { "external.name" = "undefined : %bool" }')
@@ -285,27 +365,26 @@ class LoopObservations(unittest.TestCase):
         with self.assertRaisesRegex(CheckError, "完整"):
             verify_loop_observations(scene, result)
 
-    def test_guarded_args_fail_concrete_control_check_and_satisfy_symbolic_data_check(self):
-        scene = parse_scene('loop_entries = [{ function = "control", arg = 0, values = [1, 2] }, '
-                            '{ function = "data", arg = 0, values = ["symbolic"] }]', "L2-loop.sail")
+    def test_general_call_observations_check_counts_and_concrete_values(self):
+        scene = parse_scene('loop_entries = [{ function = "step", arg = 0, values = [32, "symbolic"] }]',
+                            "E4-width.sail")
+        concrete = {"kind": "integer", "value": "32"}
         guarded = {"kind": "guarded", "selector": 7, "choices": 2}
-        calls = [{"function": name, "args": [guarded.copy()]} for name in ("control", "data")]
-        observations = {"calls": calls, "calls_truncated": False}
-        result = ModeResult(diagnostics={"loop_observations": observations})
-        verify_loop_observations(scene, result)
-        self.assertEqual(result.capability_failures, {
-            "loop_entries": "control 的参数 0 期望 [1, 2]，实际 ['guarded']",
-        })
-        for arg in ({"kind": "other"}, {"kind": "guarded", "choices": 2},
-                    {**guarded, "selector": 1 << 32}, {**guarded, "choices": 2.0}):
-            calls[0]["args"] = [arg]
-            with self.subTest(arg=arg), self.assertRaises(CheckError):
+        symbolic = {"kind": "symbolic", "symbol": 8}
+        for arg in (guarded, symbolic):
+            with self.subTest(arg=arg):
+                calls = [{"function": "step", "args": [arg]}, {"function": "step", "args": [concrete]}]
+                result = ModeResult(diagnostics={"loop_observations": {"calls": calls, "calls_truncated": False}})
                 verify_loop_observations(scene, result)
+                self.assertFalse(result.errors or result.capability_failures)
+                calls.append(calls[0])
+                verify_loop_observations(scene, result)
+                self.assertIn("期望 [32, 'symbolic']", result.errors[0])
 
     def test_round_guards_require_exact_atoms_and_complete_ordered_rounds(self):
         scene = parse_scene('inputs = { path_cfg = 2 }\nround_guard = { function = "step", arg = 0, '
                             'input = "path_cfg", rounds = [{ value = 0, bits = [] }, '
-                            '{ value = 1, bits = [0] }] }', "L7-loop.sail")
+                            '{ value = 1, bits = [0] }] }', "L7-loop.sail", shapes=(".off.shape",))
         predicate = "(= ((_ extract 0 0) k!1) #b1)"
         calls = [
             {"function": "step", "args": [{"kind": "integer", "value": str(round_id)}], "parent_instance": 1,

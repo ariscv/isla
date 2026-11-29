@@ -4,6 +4,7 @@
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 4
 // must_merge = "四种结果都是两位位向量，且状态写入相同。"
+// expect_paths_merged = 1
 // ---
 default Order dec
 $include <prelude.sail>

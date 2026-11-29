@@ -5,6 +5,7 @@
 // inputs = { path_x = 1 }
 // expect_paths_merged = 1
 // must_merge = "一条路径保留各臂的一笔或两笔写，以及原有次序。"
+// expect_paths_unmerged = 2
 // ---
 default Order dec
 $include <prelude.sail>

@@ -79,6 +79,7 @@ impl<B> From<crate::smt::Event<B>> for Event<B> {
                 args: args.into_iter().map(|item| (item).into()).collect(),
                 return_value: (return_value).into(),
             },
+            crate::smt::Event::ScenarioWriteReg { .. } => unreachable!("场景观测事件不进入执行路径缓存"),
             crate::smt::Event::ReadReg(field0, field1, field2) => {
                 Event::ReadReg(field0, field1.into_iter().map(|item| item).collect(), (field2).into())
             }

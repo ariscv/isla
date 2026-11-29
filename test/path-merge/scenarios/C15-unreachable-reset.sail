@@ -9,6 +9,7 @@
 //   { input = [0], values = { out_value = "#b1" }, writes = [] },
 //   { input = [1], values = { out_value = "#b0" }, writes = [] },
 // ]
+// expect_paths_unmerged = 2
 // ---
 default Order dec
 $include <prelude.sail>
