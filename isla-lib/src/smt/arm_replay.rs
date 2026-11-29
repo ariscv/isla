@@ -160,7 +160,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
             for (i, event) in trace.head_events().enumerate().skip(start) {
                 solver.add_event_internal(event);
                 if let Some(prefix) = &mut solver.finite_prefix {
-                    prefix.push(index, i, event);
+                    prefix.push(index, i, event, trace, &[]);
                 }
                 self.marks.push(Mark {
                     declarations: solver.declaration_undo.len(),

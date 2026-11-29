@@ -4,6 +4,7 @@ use crate::executor::program_control::{checks_enabled, stopping};
 
 mod arithmetic;
 mod batch;
+mod bound_index;
 pub(super) mod ground;
 mod guard_conflict;
 mod prefix_index;
@@ -221,6 +222,14 @@ fn bound<B: BV>(
                 if let Var(sym) = exp {
                     if let Some(cached) = memo.get(&(*sym, negated)) {
                         result = cached.clone();
+                        continue;
+                    }
+                    if let Some(answer) = prefix
+                        .index
+                        .abbreviation_shape(*sym, negated)
+                        .and_then(|shape| shape.default_bound(target, prefix))
+                    {
+                        result = answer;
                         continue;
                     }
                     steps.push(Cache(*sym, negated));
@@ -527,11 +536,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut index = PrefixIndex::new(self.ctx);
         for trace in segments.drain(..).rev() {
             for (offset, event) in trace.head_events().enumerate() {
-                index.push(trace.checkpoints, offset, event);
+                index.push(trace.checkpoints, offset, event, trace, &[]);
             }
         }
         for (offset, event) in self.transaction_events.iter().enumerate() {
-            index.push(BUFFERED, offset, event);
+            index.push(BUFFERED, offset, event, &self.trace, &self.transaction_events);
         }
         self.finite_prefix = Some(index);
         let result = use_domain(self);

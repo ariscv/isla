@@ -846,7 +846,7 @@ fn slice_queries_bound_retains_only_stable_assertions_across_guards() {
 fn reference_bound<B: BV>(exp: &Exp<Sym>, target: &Exp<Sym>, prefix: &PathConditions<'_, B>, negated: bool) -> Bound {
     use Exp::*;
     let visit = |child, negated| reference_bound(child, target, prefix, negated);
-    let exp = resolve(exp, prefix);
+    let exp = resolve_guard(exp, prefix);
     match exp {
         Eq(lhs, rhs) | Neq(lhs, rhs) if matches!(exp, Eq(..)) != negated => {
             let (lhs, rhs) = (resolve(lhs, prefix), resolve(rhs, prefix));
@@ -1970,4 +1970,108 @@ fn independent_finite_choices_require_a_shared_witness_for_each_other_input() {
     assert_eq!(solver.finite_domain(x), FiniteDomain::Known(vec![bits64(0, 8), bits64(1, 8)]));
     solver.assert(equal(y, 4));
     assert_eq!(solver.finite_domain(x), FiniteDomain::Known(vec![]));
+}
+
+#[test]
+fn assertion_bound_only_visits_matching_positions_and_forgets_the_rolled_back_suffix() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let site = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, site);
+    let y = solver.declare_bitvector(8, site);
+    let flag = solver.declare_const(Ty::Bool, site);
+    let subject = Var(x);
+    let choices = |first, second| Or(Box::new(equal(x, first)), Box::new(equal(x, second)));
+
+    for n in 0..96 {
+        solver.assert(Or(Box::new(And(Box::new(Bool(false)), Box::new(Var(flag)))), Box::new(equal(y, n))));
+    }
+    solver.assert(choices(4, 2));
+    let check = |solver: &Solver<'_, B64>, expected: &[Exp<Sym>], max_visits| {
+        let prefix = PathConditions::new(solver).unwrap();
+        let mut memo = HashMap::new();
+        let reference = prefix
+            .assertions()
+            .fold(None, |total, assertion| intersect(total, bound(assertion, &subject, &prefix, false, &mut memo)));
+        assert_eq!(reference.as_deref(), Some(expected));
+        BOUND_NODE_VISITS.set(0);
+        assert_eq!(prefix.assertion_bound(&subject, &subject), reference);
+        assert!(BOUND_NODE_VISITS.get() <= max_visits, "访问了 {} 个断言节点", BOUND_NODE_VISITS.get());
+    };
+    let original = [bits64(4, 8), bits64(2, 8)];
+    check(&solver, &original, 3);
+
+    let arm = solver.start_transaction();
+    solver.assert(choices(2, 4));
+    check(&solver, &[bits64(2, 8), bits64(4, 8)], 3);
+    solver.rollback_transaction(arm);
+    let arm = solver.start_transaction();
+    solver.assert(equal(y, 8));
+    check(&solver, &original, 3);
+    solver.assert(Bool(false));
+    check(&solver, &[], 1);
+    solver.rollback_transaction(arm);
+    check(&solver, &original, 3);
+}
+
+#[test]
+fn indexed_bounds_match_ordered_full_scan_after_wrapping_and_late_abbreviations() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let site = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, site);
+    let y = solver.declare_bitvector(8, site);
+    let g = solver.declare_const(Ty::Bool, site);
+    let test_slice = Extract(3, 2, Box::new(Var(x)));
+    let check = |solver: &Solver<B64>| {
+        let prefix = PathConditions::new(solver).unwrap();
+        for input in [Var(x), Var(y), test_slice.clone(), Extract(5, 2, Box::new(Var(x))), bits64(2, 8)] {
+            let subject = resolve(&input, &prefix);
+            let expected = prefix
+                .assertions()
+                .fold(None, |total, exp| intersect(total, reference_bound(exp, subject, &prefix, false)));
+            assert_eq!(prefix.assertion_bound(&input, subject), expected, "{input:?}");
+        }
+    };
+    let mask = Bvand(Box::new(Var(x)), Box::new(bits64(12, 8)));
+    let either = Or(
+        Box::new(Eq(Box::new(bits64(8, 8)), Box::new(mask))),
+        Box::new(Eq(Box::new(test_slice.clone()), Box::new(bits64(1, 2)))),
+    );
+    solver.assert(either);
+    check(&solver);
+    solver.assert(Var(g));
+    solver.assert(equal(y, 5));
+    check(&solver);
+    let parent = solver.start_transaction();
+    let guard_value = Not(Box::new(Neq(Box::new(bits64(2, 8)), Box::new(Var(x)))));
+    solver.add_event(Event::Smt(
+        Def::Assert(Eq(Box::new(Var(g)), Box::new(guard_value))),
+        DefAttrs { attrs: 16 },
+        site,
+    ));
+    solver.add_event(Event::Smt(Def::Assert(Eq(Box::new(Var(y)), Box::new(Var(x)))), DefAttrs { attrs: 32 }, site));
+    check(&solver);
+    solver.start_transaction_with_guard(Some(Var(g)));
+    let mut deep = Ite(Box::new(Var(g)), Box::new(equal(x, 2)), Box::new(Bool(false)));
+    for _ in 0..100 {
+        deep = Not(Box::new(deep));
+    }
+    solver.assert(deep);
+    check(&solver);
+    solver.commit_transaction();
+    check(&solver);
+    solver.rollback_transaction(parent);
+    check(&solver);
+    solver.start_transaction();
+    solver.assert(Bool(false));
+    check(&solver);
+    solver.commit_transaction();
+    check(&solver);
+    let replay = Solver::from_checkpoint(&ctx, checkpoint(&mut solver));
+    check(&replay);
 }

@@ -1085,6 +1085,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             *condition = Some(Arc::clone(&combined));
             previous = Some((inner, combined));
         }
+        if let Some(prefix) = &mut self.finite_prefix {
+            prefix.index_wrapped_bounds(start, &self.trace, &self.transaction_events);
+        }
     }
 
     /// 查询入口后缀、正文缓冲和活动臂条件。AST 必须存活到 Z3 check 返回，不能只收集裸指针。
@@ -1178,7 +1181,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     fn index_published_suffix(&mut self, start: usize) {
         if let Some(prefix) = &mut self.finite_prefix {
             for (offset, event) in self.trace.head.iter().enumerate().skip(start) {
-                prefix.push(self.trace.checkpoints, offset, event);
+                prefix.push(self.trace.checkpoints, offset, event, &self.trace, &[]);
             }
         }
     }

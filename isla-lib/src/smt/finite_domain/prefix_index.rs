@@ -112,6 +112,8 @@ pub(in crate::smt) struct PrefixIndex<'ctx> {
     bounds: RefCell<HashMap<Sym, (usize, Bound)>>,
     guard_bounds: RefCell<Vec<GuardBounds>>,
     assertions: Vec<Position>,
+    bound_index: bound_index::BoundIndex,
+    guard_shapes: ahash::AHashMap<Sym, [bound_index::Shape; 2]>,
     slice_exclusions: HashMap<Slice, Vec<(Position, B64)>>,
     bool_symbols: Vec<(Position, Sym)>,
     pub(super) projection: RefCell<ProjectionCache>,
@@ -251,6 +253,10 @@ fn binding<B>(event: &Event<B>) -> Option<(Sym, bool)> {
 }
 
 impl<'ctx> PrefixIndex<'ctx> {
+    pub(super) fn abbreviation_shape(&self, sym: Sym, negated: bool) -> Option<&bound_index::Shape> {
+        self.guard_shapes.get(&sym).map(|pair| &pair[usize::from(negated)])
+    }
+
     pub(super) fn has_binding(&self, sym: Sym) -> bool {
         self.symbols.contains_key(&sym)
     }
@@ -274,6 +280,8 @@ impl<'ctx> PrefixIndex<'ctx> {
             bounds: Default::default(),
             guard_bounds: RefCell::default(),
             assertions: Vec::new(),
+            bound_index: Default::default(),
+            guard_shapes: Default::default(),
             slice_exclusions: Default::default(),
             bool_symbols: Vec::new(),
             projection: RefCell::default(),
@@ -295,7 +303,14 @@ impl<'ctx> PrefixIndex<'ctx> {
         (&self.choice_guards, (assertions, self.choice_binding_revision))
     }
 
-    pub(in crate::smt) fn push<B>(&mut self, segment: usize, offset: usize, event: &Event<B>) {
+    pub(in crate::smt) fn push<B: BV>(
+        &mut self,
+        segment: usize,
+        offset: usize,
+        event: &Event<B>,
+        trace: &Trace<B>,
+        buffered: &[Event<B>],
+    ) {
         #[cfg(test)]
         PREFIX_EVENT_VISITS.set(PREFIX_EVENT_VISITS.get() + 1);
         let position = Position(segment, offset);
@@ -324,8 +339,36 @@ impl<'ctx> PrefixIndex<'ctx> {
                 self.bool_symbols.push((position, sym));
             }
         } else if let Event::Smt(Def::Assert(exp), attrs, _) = event {
+            let view = PathConditions { index: self, trace, buffered, guards: &[], published: OnceCell::new() };
+            let shape = if attrs.is_value_abbreviation() {
+                // 两侧值解析到相同的右式。只有常量右式可能限制被比项。
+                let rhs = resolve(abbreviation_parts(exp).1, &view);
+                if matches!(rhs, Exp::Bits(_) | Exp::Bits64(_)) {
+                    bound_index::Shape::Check
+                } else {
+                    bound_index::Shape::Keys(Vec::new())
+                }
+            } else {
+                bound_index::classify(exp, &view, false)
+            };
+            let guard_shapes = if attrs.is_guard_abbreviation() {
+                let (symbol, guard) = abbreviation_parts(exp);
+                Some((symbol, [false, true].map(|negated| bound_index::classify(guard, &view, negated))))
+            } else {
+                None
+            };
             if attrs.is_abbreviation() {
                 let (symbol, value) = abbreviation_parts(exp);
+                if self.assertions.last().is_some_and(|last| self.symbols.get(&symbol).is_some_and(|decl| decl < last))
+                {
+                    self.bound_index.changed_binding();
+                    self.guard_shapes.clear();
+                    self.bounds.get_mut().clear();
+                    self.guard_bounds.get_mut().clear();
+                }
+                if let Some((sym, shapes)) = guard_shapes {
+                    self.guard_shapes.insert(sym, shapes);
+                }
                 assert!(self.abbreviations.insert(symbol, position).is_none());
                 if attrs.is_value_abbreviation() {
                     assert!(self.definition_inputs.insert(symbol, direct_inputs(value)).is_none());
@@ -338,6 +381,7 @@ impl<'ctx> PrefixIndex<'ctx> {
                 }
             }
             self.domains.get_mut().clear();
+            self.bound_index.push(shape);
             self.assertions.push(position);
             if self.incremental_choices {
                 let epoch = self.next_choice_epoch();
@@ -373,6 +417,7 @@ impl<'ctx> PrefixIndex<'ctx> {
     ) {
         let first = Position(segment, start);
         self.assertions.truncate(self.assertions.partition_point(|position| *position < first));
+        self.bound_index.truncate(self.assertions.len());
         if segment != BUFFERED {
             self.slice_exclusions.retain(|_, facts| {
                 facts.truncate(facts.partition_point(|(position, _)| *position < first));
@@ -390,7 +435,17 @@ impl<'ctx> PrefixIndex<'ctx> {
             if let Event::Smt(Def::Assert(exp), attrs, _) = event {
                 if attrs.is_abbreviation() {
                     let (symbol, _) = abbreviation_parts(exp);
+                    if self
+                        .assertions
+                        .last()
+                        .is_some_and(|last| self.symbols.get(&symbol).is_some_and(|decl| decl < last))
+                    {
+                        self.bound_index.changed_binding();
+                        self.guard_shapes.clear();
+                        self.guard_bounds.get_mut().clear();
+                    }
                     self.abbreviations.remove(&symbol);
+                    self.guard_shapes.remove(&symbol);
                     if attrs.is_value_abbreviation() {
                         self.definition_inputs.remove(&symbol).expect("值缩写必须已登记直接输入");
                         removed_binding = true;
@@ -462,6 +517,21 @@ impl<'ctx> PrefixIndex<'ctx> {
         self.arm_facts.get_mut().truncate_assertions(retained);
         self.truncate_guards(guard_depth);
         self.clear_candidate_caches(retained);
+    }
+
+    pub(in crate::smt) fn index_wrapped_bounds<B: BV>(
+        &mut self,
+        offset: usize,
+        trace: &Trace<B>,
+        buffered: &[Event<B>],
+    ) {
+        let retained = self.assertions.partition_point(|p| *p < Position(BUFFERED, offset));
+        self.bound_index.truncate(retained);
+        for i in retained..self.assertions.len() {
+            let view = PathConditions { index: self, trace, buffered, guards: &[], published: OnceCell::new() };
+            let shape = bound_index::classify(view.ordinary_assertion(i), &view, false);
+            self.bound_index.push(shape);
+        }
     }
 
     fn clear_candidate_caches(&mut self, preserve: usize) {
@@ -628,6 +698,7 @@ impl<'ctx> PrefixIndex<'ctx> {
                 .sum::<usize>()
             + map_bytes::<Slice, Vec<(Position, B64)>>(self.slice_exclusions.capacity())
             + self.slice_exclusions.values().map(|facts| facts.capacity() * size_of::<(Position, B64)>()).sum::<usize>()
+            + self.bound_index.heap_bytes()
             + self.assertions.capacity() * size_of::<Position>()
             + self.bool_symbols.capacity() * size_of::<(Position, Sym)>()
             + self.branch.borrow().as_ref().map_or(0, |branch| {
@@ -736,10 +807,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
         let mut memo = HashMap::new();
         let mut total = previous;
         if start < count {
-            let mut suffix = None;
-            for &position in self.index.assertions[start..].iter().rev() {
-                suffix = intersect(suffix, bound(self.assertion(position), subject, self, false, &mut memo));
-            }
+            let suffix = self.index.bound_index.fold(self, subject, start, &mut memo);
             total = intersect(suffix, total);
             if let Some(s) = symbol {
                 self.index.bounds.borrow_mut().insert(s, (count, total.clone()));
@@ -763,6 +831,10 @@ impl<'a, B: BV> PathConditions<'a, B> {
             total = intersect(total, bound(guard, subject, self, false, &mut memo));
         }
         total
+    }
+
+    pub(super) fn ordinary_assertion(&self, index: usize) -> &'a Exp<Sym> {
+        self.assertion(self.index.assertions[index])
     }
 
     pub(super) fn ordinary_assertion_count(&self) -> usize {

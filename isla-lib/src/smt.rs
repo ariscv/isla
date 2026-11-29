@@ -3935,7 +3935,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.add_event_internal(&event);
         if self.savepoints.is_empty() {
             if let Some(prefix) = &mut self.finite_prefix {
-                prefix.push(self.trace.checkpoints, self.trace.head.len(), &event);
+                prefix.push(self.trace.checkpoints, self.trace.head.len(), &event, &self.trace, &[]);
             }
             self.trace.head.push(event);
         } else if !matches!(&event, Event::Smt(..))
@@ -3943,7 +3943,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             || matches!(&event, Event::Smt(Def::DefineEnum(..), ..))
         {
             if let Some(prefix) = &mut self.finite_prefix {
-                prefix.push(finite_domain::BUFFERED, self.transaction_events.len(), &event);
+                prefix.push(
+                    finite_domain::BUFFERED,
+                    self.transaction_events.len(),
+                    &event,
+                    &self.trace,
+                    &self.transaction_events,
+                );
             }
             if let Some(footprint) = &mut self.transaction_footprint {
                 footprint.push(&event);
@@ -4054,7 +4060,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             for (offset, event) in trace.head_events().enumerate() {
                 self.add_event_internal(event);
                 if let Some(prefix) = &mut self.finite_prefix {
-                    prefix.push(segment, offset, event);
+                    prefix.push(segment, offset, event, trace, &[]);
                 }
             }
         }
