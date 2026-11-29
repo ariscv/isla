@@ -1,7 +1,8 @@
 default Order dec
 $include <prelude.sail>
 
-type segment_fields = { 'n, 'n > 0 & 'n <= 8. int('n) }
+type segment_range('n) = 'n > 0 & 'n <= 8
+type segment_fields = { 'n, segment_range('n). int('n) }
 
 mapping segment_encoding : bits(3) <-> segment_fields = {
   0b000 <-> 1, 0b001 <-> 2, 0b010 <-> 3, 0b011 <-> 4,
