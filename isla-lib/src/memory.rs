@@ -229,7 +229,7 @@ pub trait MemoryCallbacks<B>: fmt::Debug + MemoryCallbacksClone<B> + Send + Sync
         false
     }
 
-    /// 符号读回调。返回值表示本次调用是否向 solver 追加了**读地址约束**
+    /// 读回调返回已知数据或为本次读取分配的符号。布尔值表示是否向 solver 追加了**读地址约束**
     /// （W9 起如数组内存模型的判死区域 NOT 链）：为真时 `read_symbolic` 会在
     /// 回调返回后立即检查可满足性，约束与路径上更早的断言矛盾（例如模型侧
     /// PMA/PMP 分支已把地址钉进判死区域）时直接以 BadRead 判死路径，而不是
@@ -239,13 +239,12 @@ pub trait MemoryCallbacks<B>: fmt::Debug + MemoryCallbacksClone<B> + Send + Sync
         &self,
         regions: &[Region<B>],
         solver: &mut Solver<B>,
-        value: &Val<B>,
         read_kind: &Val<B>,
         address: &Val<B>,
         bytes: u32,
         tag: &Option<Val<B>>,
         opts: &ReadOpts,
-    ) -> bool;
+    ) -> (Val<B>, bool);
     /// 符号写回调。返回值语义与 `symbolic_read` 对称：为真表示追加了写地址
     /// 约束，`write_symbolic` 随后立即做可满足性检查，矛盾时以 BadWrite 判死。
     #[allow(clippy::too_many_arguments)]
@@ -1125,28 +1124,20 @@ impl<B: BV> Memory<B> {
         opts: ReadOpts,
         region: &'static str,
     ) -> Result<Val<B>, ExecError> {
-        let value = solver.declare_bitvector(8 * bytes, SourceLoc::unknown());
         let tag_value = if tag { Some(solver.declare_bitvector(1, SourceLoc::unknown())) } else { None };
         let tag_ir_value = tag_value.map(Val::Symbolic);
-        let constrained = if let Some(c) = &self.client_info {
-            c.symbolic_read(
-                &self.regions,
-                solver,
-                &Val::Symbolic(value),
-                &read_kind,
-                &address,
-                bytes,
-                &tag_ir_value,
-                &opts,
-            )
-        } else if self.regions.iter().any(|region| matches!(region, Region::Excluded(_))) {
-            let addr_exp = crate::primop_util::smt_value(&address, SourceLoc::unknown())?;
-            let not_overlap = smt_excluded_constraint(&self.regions, &addr_exp, bytes, solver)
-                .expect("存在排除区域时必须生成排除约束");
-            solver.add(Def::Assert(not_overlap));
-            true
+        let (value, constrained) = if let Some(c) = &self.client_info {
+            c.symbolic_read(&self.regions, solver, &read_kind, &address, bytes, &tag_ir_value, &opts)
         } else {
-            false
+            let value = Val::Symbolic(solver.declare_bitvector(8 * bytes, SourceLoc::unknown()));
+            let constrained = self.regions.iter().any(|region| matches!(region, Region::Excluded(_)));
+            if constrained {
+                let addr_exp = crate::primop_util::smt_value(&address, SourceLoc::unknown())?;
+                let not_overlap = smt_excluded_constraint(&self.regions, &addr_exp, bytes, solver)
+                    .expect("存在排除区域时必须生成排除约束");
+                solver.add(Def::Assert(not_overlap));
+            }
+            (value, constrained)
         };
         // W7：回调追加了读地址约束（W9 起即判死区域的 NOT 链）时立即检查可
         // 满足性。真实访存路径在读之前已先经模型侧 PMA/PMP 检查，其
@@ -1157,7 +1148,7 @@ impl<B: BV> Memory<B> {
             return Err(ExecError::BadRead("symbolic address falls in excluded memory region"));
         }
         solver.add_memory_read_event(Event::ReadMem {
-            value: Val::Symbolic(value),
+            value: value.clone(),
             read_kind,
             address,
             bytes,
@@ -1166,11 +1157,11 @@ impl<B: BV> Memory<B> {
             region,
         });
 
-        log!(log::MEMORY, &format!("Read symbolic: {} {:?}", value, tag_value));
+        log!(log::MEMORY, &format!("Read: {:?} {:?}", value, tag_value));
 
         let return_value = match tag_ir_value {
-            Some(v) => make_bv_bit_pair(Val::Symbolic(value), v),
-            None => Val::Symbolic(value),
+            Some(v) => make_bv_bit_pair(value, v),
+            None => value,
         };
         Ok(return_value)
     }
@@ -1537,6 +1528,49 @@ mod tests {
         assert!(!Arc::ptr_eq(parent_bytes, child_bytes));
     }
 
+    #[test]
+    fn sequential_ram_returns_concrete_bytes_until_a_write_may_overlap() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut memory = Memory::new();
+        install_seq_memory(&mut memory, 64, &mut solver, false);
+        let address = Val::Bits(B64::new(0x8000, 64));
+        let read = |memory: &Memory<B64>, solver: &mut Solver<B64>| {
+            memory.read(Val::Unit, address.clone(), Val::I128(2), solver, false, ReadOpts::default()).unwrap()
+        };
+        memory
+            .write(Val::Unit, address.clone(), Val::Bits(B64::new(0x1234, 16)), &mut solver, None, WriteOpts::default())
+            .unwrap();
+        memory
+            .write(
+                Val::Unit,
+                Val::Bits(B64::new(0x8001, 64)),
+                Val::Bits(B64::new(0x56, 8)),
+                &mut solver,
+                None,
+                WriteOpts::default(),
+            )
+            .unwrap();
+        assert_eq!(read(&memory, &mut solver), Val::Bits(B64::new(0x5634, 16)));
+
+        let unknown = solver.declare_bitvector(64, SourceLoc::unknown());
+        memory
+            .write(
+                Val::Unit,
+                Val::Symbolic(unknown),
+                Val::Bits(B64::new(0x78, 8)),
+                &mut solver,
+                None,
+                WriteOpts::default(),
+            )
+            .unwrap();
+        let Val::Symbolic(value) = read(&memory, &mut solver) else { panic!("未定地址可能覆盖已写字节") };
+        solver.assert_eq(Exp::Var(unknown), bits64(0x8000, 64));
+        solver.assert_eq(Exp::Var(value), bits64(0x5678, 16));
+        assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
+    }
+
     #[derive(Clone, Debug)]
     struct ConstrainingReads;
 
@@ -1548,15 +1582,14 @@ mod tests {
         fn symbolic_read(
             &self,
             _: &[Region<B64>],
-            _: &mut Solver<B64>,
+            solver: &mut Solver<B64>,
             _: &Val<B64>,
             _: &Val<B64>,
-            _: &Val<B64>,
-            _: u32,
+            bytes: u32,
             _: &Option<Val<B64>>,
             _: &ReadOpts,
-        ) -> bool {
-            false
+        ) -> (Val<B64>, bool) {
+            (Val::Symbolic(solver.declare_bitvector(8 * bytes, SourceLoc::unknown())), false)
         }
 
         fn symbolic_write(

@@ -66,7 +66,7 @@ fn run_after_ram_and_register_join(reuse_condition: bool) {
             .iter()
             .rev()
             .find_map(|event| match event {
-                Event::ReadMem { value: Val::Symbolic(value), .. } => Some(*value),
+                Event::ReadMem { value, .. } => Some(value),
                 _ => None,
             })
             .expect("每条完成路径必须读取 RAM");
@@ -78,15 +78,6 @@ fn run_after_ram_and_register_join(reuse_condition: bool) {
                 _ => None,
             }
         }
-        let ram_rhs = path
-            .events
-            .iter()
-            .rev()
-            .find_map(|event| match event {
-                Event::Smt(smtlib::Def::Assert(term), ..) => read_equality(term, read),
-                _ => None,
-            })
-            .expect("RAM 读取必须有数组等式");
         let defs: HashMap<_, _> = path
             .events
             .iter()
@@ -112,7 +103,21 @@ fn run_after_ram_and_register_join(reuse_condition: bool) {
         };
         let register = path.registers.get_last_if_initialized(register).unwrap();
         let register_term = smt_value(register, info()).unwrap();
-        assert_eq!(mentions_condition(ram_rhs), !reuse_condition, "RAM 读取定义是否还带合并条件");
+        if reuse_condition {
+            assert!(matches!(read, Val::Bits(_)), "已定守卫应读回对应写入的具体字节");
+        } else {
+            let Val::Symbolic(read) = read else { panic!("未定守卫的 RAM 数据须保持符号值") };
+            let ram_rhs = path
+                .events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    Event::Smt(smtlib::Def::Assert(term), ..) => read_equality(term, *read),
+                    _ => None,
+                })
+                .expect("符号 RAM 读取必须有数组等式");
+            assert!(mentions_condition(ram_rhs), "未定守卫须保留在 RAM 读取定义中");
+        }
         assert_eq!(
             mentions_condition(&register_term),
             !reuse_condition,
@@ -123,7 +128,7 @@ fn run_after_ram_and_register_join(reuse_condition: bool) {
             let Val::I64(side) = path.value else { panic!("返回值必须确定分支方向") };
             let ctx = Context::new(Config::new());
             let mut solver = Solver::from_checkpoint(&ctx, path.checkpoint.clone());
-            for (value, expected) in [(Term::Var(read), 0x11 + side), (register_term, 0x21 + side)] {
+            for (value, expected) in [(smt_value(read, info()).unwrap(), 0x11 + side), (register_term, 0x21 + side)] {
                 let mismatch = Term::Neq(Box::new(value), Box::new(smtlib::bits64(expected as u64, 8)));
                 assert!(solver.check_sat_with(&mismatch, info()).is_unsat().unwrap());
             }

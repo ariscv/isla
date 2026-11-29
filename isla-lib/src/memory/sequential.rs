@@ -124,20 +124,17 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         &self,
         regions: &[Region<B>],
         solver: &mut Solver<B>,
-        value: &Val<B>,
         _read_kind: &Val<B>,
         address: &Val<B>,
         bytes: u32,
         tag: &Option<Val<B>>,
         _opts: &ReadOpts,
-    ) -> bool {
+    ) -> (Val<B>, bool) {
         // 此顺序内存只存放数据字节，不存放 capability tag
         if let Some(tag_value) = tag {
             panic!("顺序数组内存不支持带 capability tag 的符号读: {:?}", tag_value);
         }
 
-        let read_exp = smt_value(value, SourceLoc::unknown())
-            .unwrap_or_else(|err| panic!("符号读值不是位向量 {:?}: {}", value, err));
         let array_addr = self.array_address(address, solver);
 
         // 只约束本次查询涉及的初始字节；Store 链仍可覆盖初值，不能钉死当前数组。
@@ -235,20 +232,29 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
             }
         }
 
-        // 读值逐字节等于数组内容（小端拼接）
         let version = solver.select_ram_for_read(self.memory_var);
-        let read_prop =
-            Exp::Eq(Box::new(read_exp), Box::new(smt_read_exp(version, &array_addr, self.addr_size, u64::from(bytes))));
+        let not_overlap = smt_excluded_constraint(regions, &array_addr, bytes, solver);
+        let constrained = not_overlap.is_some();
+        if matches!(address, Val::Bits(_)) {
+            if let Some(data) = solver.concrete_ram_read(version, &array_addr, self.addr_size, bytes) {
+                if let Some(not_overlap) = not_overlap {
+                    solver.assert(not_overlap);
+                }
+                return (Val::Bits(data), constrained);
+            }
+        }
 
-        // 判死区域（W9）：追加以读地址为自由变量的 NOT(与判死区域并集重叠)
-        // 约束；零判死区域返回 None，不加任何约束（默认全符号化语义不变）。
-        // 返回 true 触发 read_symbolic 的 W7 立即判死检查。
-        let (full_constraint, constrained) = match smt_excluded_constraint(regions, &array_addr, bytes, solver) {
-            Some(not_overlap) => (Exp::And(Box::new(not_overlap), Box::new(read_prop)), true),
-            None => (read_prop, false),
-        };
-        solver.add(Def::Assert(full_constraint));
-        constrained
+        let value = solver.declare_bitvector(8 * bytes, SourceLoc::unknown());
+        let read_prop = Exp::Eq(
+            Box::new(Exp::Var(value)),
+            Box::new(smt_read_exp(version, &array_addr, self.addr_size, u64::from(bytes))),
+        );
+        // 保留读地址约束与读等式的断言顺序。Memory 在存在排除区域时仍立即判死。
+        solver.assert(match not_overlap {
+            Some(not_overlap) => Exp::And(Box::new(not_overlap), Box::new(read_prop)),
+            None => read_prop,
+        });
+        (Val::Symbolic(value), constrained)
     }
 
     fn symbolic_write(

@@ -4637,24 +4637,24 @@ impl crate::memory::MemoryCallbacks<B64> for F4ReadConstraint {
         &self,
         regions: &[crate::memory::Region<B64>],
         solver: &mut Solver<B64>,
-        value: &Val<B64>,
         kind: &Val<B64>,
         address: &Val<B64>,
         bytes: u32,
         tag: &Option<Val<B64>>,
         opts: &crate::smt::ReadOpts,
-    ) -> bool {
+    ) -> (Val<B64>, bool) {
         let _ = (regions, kind, address, tag, opts);
         assert_eq!(bytes, 1);
+        let value = solver.declare_bitvector(8 * bytes, info());
         solver.assert(smtlib::Exp::Eq(
-            Box::new(smt_value(value, info()).unwrap()),
+            Box::new(smtlib::Exp::Var(value)),
             Box::new(smtlib::Exp::Ite(
                 Box::new(smtlib::Exp::Var(self.input)),
                 Box::new(smtlib::bits64(7, 8)),
                 Box::new(smtlib::bits64(9, 8)),
             )),
         ));
-        false
+        (Val::Symbolic(value), false)
     }
     fn symbolic_write(
         &mut self,

@@ -1069,17 +1069,16 @@ pub(super) mod tests {
             &self,
             _: &[crate::memory::Region<B64>],
             solver: &mut Solver<B64>,
-            value: &Val<B64>,
             _: &Val<B64>,
             _: &Val<B64>,
-            _: u32,
+            bytes: u32,
             _: &Option<Val<B64>>,
             _: &crate::smt::ReadOpts,
-        ) -> bool {
-            let Val::Symbolic(value) = value else { panic!("回调必须收到符号读值") };
+        ) -> (Val<B64>, bool) {
+            let value = solver.declare_bitvector(8 * bytes, SourceLoc::unknown());
             let count = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            solver.assert_eq(crate::smt::smtlib::Exp::Var(*value), crate::smt::smtlib::bits64(count, 64));
-            false
+            solver.assert_eq(crate::smt::smtlib::Exp::Var(value), crate::smt::smtlib::bits64(count, 64));
+            (Val::Symbolic(value), false)
         }
         fn symbolic_write(
             &mut self,

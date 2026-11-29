@@ -1627,6 +1627,9 @@ impl<'ctx> Ast<'ctx> {
     }
 
     fn mk_not(&self) -> Self {
+        if self.rewrite_kind(DeclKind::NOT) {
+            return self.rewrite_args().pop().unwrap();
+        }
         z3_unary_op!(Z3_mk_not, self)
     }
 

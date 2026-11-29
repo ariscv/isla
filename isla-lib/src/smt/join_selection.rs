@@ -262,6 +262,44 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.select_join_symbol(version, &mut selection)
     }
 
+    /// 已选定的数组中，按小端读取能从确定地址的 Store 链直接证明的字节。
+    pub(crate) fn concrete_ram_read(&mut self, version: Sym, address: &Exp<Sym>, width: u32, bytes: u32) -> Option<B> {
+        use super::finite_domain::ground::fold_shallow;
+
+        if bytes == 0 || bytes > B::MAX_WIDTH / 8 {
+            return None;
+        }
+        let array = self.decls[&version].current_ast();
+        if !array.rewrite_kind(DeclKind::STORE) {
+            return None;
+        }
+        let address = fold_shallow(&self.translate_exp(address))?;
+        let mut value = B::zeros(8 * bytes);
+        for offset in 0..bytes {
+            let index = if offset == 0 {
+                address.clone()
+            } else {
+                fold_shallow(&address.mk_bvadd(&Ast::mk_bv_u64(self.ctx, width, u64::from(offset))))?
+            };
+            let mut array = array.clone();
+            loop {
+                if !array.rewrite_kind(DeclKind::STORE) {
+                    return None;
+                }
+                let [previous, written_index, data] = array.rewrite_args().try_into().ok().unwrap();
+                // 地址未定时可能覆盖本次读取，不可越过该写入。
+                let written_index = fold_shallow(&written_index)?;
+                if index.z3_ast == written_index.z3_ast {
+                    let byte = fold_shallow(&data)?.get_numeral_u64().ok()?;
+                    value = value.set_slice(8 * offset, B::from_u8(u8::try_from(byte).unwrap()));
+                    break;
+                }
+                array = previous;
+            }
+        }
+        Some(value)
+    }
+
     /// 只特化继续帧内的引用。绑定首次化简后仍代表同一个值。
     pub(crate) fn select_join_symbol(&mut self, original: Sym, selection: &mut BranchSelection<'ctx>) -> Sym {
         let mut symbol = original;
