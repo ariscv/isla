@@ -1,6 +1,6 @@
 // --- TOML
 // title = "常量四轮循环，每轮内的分支照常汇合"
-// intent = "R2：次数写死的循环等价于展开，每轮按输入位决定是否加一，轮内菱形逐轮汇合。"
+// intent = "次数写死的循环等价于展开，每轮按输入位决定是否加一，轮内菱形逐轮汇合。"
 // inputs = { path_x = 4 }
 // expect_paths_unmerged = 16
 // expect_paths_merged = 1

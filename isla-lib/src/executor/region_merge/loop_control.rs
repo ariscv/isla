@@ -96,6 +96,7 @@ fn domain<B: BV>(
     solver: &mut Solver<B>,
     info: SourceLoc,
     recursive: bool,
+    project_range: bool,
 ) -> Result<Option<Vec<Candidate<B>>>, ExecError> {
     let (known, candidates): (_, BTreeMap<_, _>) = match value {
         Val::Guarded(..) => {
@@ -107,6 +108,11 @@ fn domain<B: BV>(
                 solver.resolve_scalar(*sym, info)
             } else {
                 solver.with_finite_domain(|solver| solver.resolve_scalar(*sym, info))
+            };
+            let resolved = if project_range && matches!(resolved, FiniteDomain::Unknown) {
+                solver.project_unsigned_loop_domain(*sym)
+            } else {
+                resolved
             };
             let (known, values) = match resolved {
                 FiniteDomain::Known(values) => (true, values),
@@ -156,10 +162,12 @@ fn domain<B: BV>(
     Ok((!feasible.is_empty()).then_some(feasible))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
     Argument(usize),
     Local(Name),
+    Field(Name, Arc<[Name]>),
+    Locals(Arc<[Name]>),
 }
 
 #[derive(Clone)]
@@ -251,7 +259,7 @@ impl<B: BV> Retry<B> {
     }
 
     pub(super) fn is_local(&self) -> bool {
-        matches!(self.target, Target::Local(_))
+        !matches!(self.target, Target::Argument(_))
     }
 
     fn matches(&self, frame: &LocalFrame<B>) -> bool {
@@ -356,7 +364,7 @@ fn original_width<B: BV>(value: &Val<B>, solver: &mut Solver<B>, info: SourceLoc
 
 fn install<B: BV>(
     frame: &mut LocalFrame<B>,
-    target: Target,
+    target: &Target,
     candidate: &Candidate<B>,
     args: Option<&mut [Val<B>]>,
     widths: &[SegmentWidth],
@@ -365,22 +373,36 @@ fn install<B: BV>(
     match target {
         Target::Argument(index) => {
             if let Some(operands) = args {
-                operands[index] = candidate.value.clone();
+                operands[*index] = candidate.value.clone();
             } else {
                 let Some((_, Val::Vector(operands))) = &mut frame.pending_retry_operand else {
                     panic!("调用控制量重试缺少已求值实参");
                 };
-                operands[index] = candidate.value.clone();
+                operands[*index] = candidate.value.clone();
             }
         }
         Target::Local(name) => {
-            let previous = frame.vars_mut().insert(name, UVal::Init(candidate.value.clone()));
+            let previous = frame.vars_mut().insert(*name, UVal::Init(candidate.value.clone()));
             assert!(matches!(previous, Some(UVal::Init(_))), "控制量必须已初始化");
             for width in widths {
                 if let Some(value) = width.width(&candidate.value, &width.ty) {
                     let previous = frame.vars_mut().insert(width.slot, UVal::Init(value));
                     assert!(matches!(previous, Some(UVal::Init(_))), "段宽槽必须已初始化");
                 }
+            }
+        }
+        Target::Field(name, fields) => {
+            let Some(UVal::Init(binding)) = frame.vars_mut().get_mut(name) else {
+                panic!("循环控制量的结构槽必须已初始化");
+            };
+            shared_prefix::set_field(binding, fields, candidate.value.clone());
+        }
+        Target::Locals(names) => {
+            let Val::Vector(values) = &candidate.value else { unreachable!() };
+            assert_eq!(names.len(), values.len());
+            for (&name, value) in names.iter().zip(values) {
+                let previous = frame.vars_mut().insert(name, UVal::Init(value.clone()));
+                assert!(matches!(previous, Some(UVal::Init(_))), "控制量必须已初始化");
             }
         }
     }
@@ -404,7 +426,7 @@ pub(in crate::executor) fn resume<B: BV>(
             shared.install(frame, range.start);
             install_choices(frame, &selected);
         } else {
-            install(frame, retry.target, &selected, None, &retry.segment_widths);
+            install(frame, &retry.target, &selected, None, &retry.segment_widths);
         }
         if diagnostics::enabled() {
             eprintln!(
@@ -499,7 +521,10 @@ fn controls<B: BV>(
     let global = state.execution_limits.as_ref().is_some_and(|limits| limits.region_global_state);
     let summaries = state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global));
     let mut cache = shared.function_regions.lock().unwrap();
-    cache.entry((function, true)).or_insert_with(|| function_regions(body, shared, summaries, true)).loop_controls()
+    cache
+        .entry((function, true))
+        .or_insert_with(|| function_regions(body, shared, summaries, true))
+        .loop_controls(Some((function, shared)))
 }
 
 fn recursion<B: BV>(function: Name, shared: &SharedState<B>) -> Option<RecursiveControl> {
@@ -579,6 +604,76 @@ pub(super) fn report_recursive_unproven<B: BV>(frame: &LocalFrame<B>, info: Sour
     }
 }
 
+fn entry_domain<B: BV>(
+    frame: &LocalFrame<B>,
+    slots: &[(Name, Ty<Name>)],
+    site: &ControlSite,
+    shared: &SharedState<B>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Option<(Target, Vec<Candidate<B>>)>, ExecError> {
+    let mut domains = Vec::new();
+    for (name, ty) in slots {
+        let Some(UVal::Init(value)) = frame.vars().get(name) else { return Ok(None) };
+        match value {
+            Val::Symbolic(_) | Val::Guarded(..) => {
+                let Some(values) = domain(value, ty, solver, info, false, true)? else {
+                    report_unproven(site, frame.function_name, value, shared);
+                    return Ok(None);
+                };
+                domains.push((*name, values));
+            }
+            Val::I64(_) | Val::I128(_) | Val::Bits(_) => (),
+            _ => return Ok(None),
+        }
+    }
+    if domains.is_empty() {
+        return Ok(None);
+    }
+    if domains.len() == 1 {
+        let (name, values) = domains.pop().unwrap();
+        return Ok(Some((Target::Local(name), values)));
+    }
+
+    // 每个分量已有穷尽值域。合取守卫只保留在同一前态可取得的值。
+    let target = Target::Locals(domains.iter().map(|(name, _)| *name).collect());
+    let mut combinations =
+        vec![Candidate { value: Val::Vector(Vec::new()), guard: Bool(true), choices: HashMap::new() }];
+    for (_, domain) in domains {
+        let mut next = Vec::new();
+        for prefix in combinations {
+            let Val::Vector(values) = prefix.value else { unreachable!() };
+            for candidate in &domain {
+                if candidate.choices.iter().any(|(sym, side)| prefix.choices.get(sym).is_some_and(|old| old != side)) {
+                    continue;
+                }
+                let guard = and(prefix.guard.clone(), candidate.guard.clone());
+                if !values.is_empty() {
+                    let status = match solver.structural_bool(&guard) {
+                        Some(true) => SmtResult::Sat,
+                        Some(false) => SmtResult::Unsat,
+                        None if solver.region_queries_deferred() => SmtResult::Sat,
+                        None => solver.check_sat_with(&guard, info),
+                    };
+                    match status {
+                        SmtResult::Sat => (),
+                        SmtResult::Unsat => continue,
+                        SmtResult::Error(SmtError::ProgramStopped) => return Err(ExecError::ProgramStopped),
+                        _ => return Ok(None),
+                    }
+                }
+                let mut selected = values.clone();
+                selected.push(candidate.value.clone());
+                let mut choices = prefix.choices.clone();
+                choices.extend(candidate.choices.iter().map(|(sym, side)| (*sym, *side)));
+                next.push(Candidate { value: Val::Vector(selected), guard, choices });
+            }
+        }
+        combinations = next;
+    }
+    Ok((!combinations.is_empty()).then_some((target, combinations)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::executor) fn call<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     function: Name,
@@ -644,7 +739,7 @@ pub(in crate::executor) fn call<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         };
         (Some(site), index, ty)
     };
-    let mut candidates = match domain(&args[index], ty, solver, info, recursive.is_some())? {
+    let mut candidates = match domain(&args[index], ty, solver, info, recursive.is_some(), false)? {
         Some(candidates) => candidates.into(),
         None => match (&args[index], ty) {
             (Val::Symbolic(symbol), Ty::Bits(width)) if recursive.is_some() && *width <= B::MAX_WIDTH => {
@@ -661,7 +756,7 @@ pub(in crate::executor) fn call<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
     candidates.trim(solver);
     let target = Target::Argument(index);
     if let Some(only) = candidates.selected() {
-        install(frame, target, &only, Some(args), &[]);
+        install(frame, &target, &only, Some(args), &[]);
         return Ok(None);
     }
     let pc = frame.pc;
@@ -727,25 +822,72 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
         .get_or_insert_with(|| controls(frame.function_name, frame.instrs, state, shared))
         .clone();
     for site in sites.iter() {
-        let slot = match site.source {
-            Source::Local { pc, slot } if pc == frame.pc => slot,
-            Source::Order { pc, function, slot } if pc == frame.pc => {
+        if let Source::Entry { pc, slots } = &site.source {
+            if *pc != frame.pc {
+                continue;
+            }
+            let info = stats::instr_source_loc(&frame.instrs[frame.pc]).unwrap_or(site.info);
+            let Some(region) = site.region.as_ref().filter(|region| fits_parent(frame, region)) else { continue };
+            if !enabled(frame, state, info) {
+                continue;
+            }
+            let Some((target, candidates)) = entry_domain(frame, slots, site, shared, solver, info)? else { continue };
+            if let [only] = candidates.as_slice() {
+                install(frame, &target, only, None, &[]);
+                continue;
+            }
+            if let Some(result) = partition(
+                target,
+                candidates.into(),
+                region.clone(),
+                None,
+                Arc::from([]),
+                info,
+                tid,
+                task_id,
+                fraction,
+                timeout,
+                stop,
+                sink,
+                frame,
+                state,
+                shared,
+                solver,
+            )? {
+                return Ok(Some(result));
+            }
+            continue;
+        }
+        let (slot, fields) = match &site.source {
+            Source::Local { pc, slot } if *pc == frame.pc => (*slot, None),
+            Source::CallResult { pc, slot, fields, forwarded_by } if *pc == frame.pc => {
+                if forwarded_by.iter().any(|function| {
+                    frame.function_assumptions.contains_key(function)
+                        || stop
+                            .and_then(|stops| stops.should_stop(*function, frame.function_name, &frame.backtrace))
+                            .is_some()
+                }) {
+                    continue;
+                }
+                (*slot, (!fields.is_empty()).then_some(fields))
+            }
+            Source::Order { pc, function, slot } if *pc == frame.pc => {
                 let Some(fields) = site.order_fields else { unreachable!() };
-                if stop.and_then(|stops| stops.should_stop(function, frame.function_name, &frame.backtrace)).is_some()
-                    || frame.function_assumptions.contains_key(&function)
+                if stop.and_then(|stops| stops.should_stop(*function, frame.function_name, &frame.backtrace)).is_some()
+                    || frame.function_assumptions.contains_key(function)
                 {
                     continue;
                 }
                 if !*site.order_supported.get_or_init(|| {
-                    let Some((params, _, body)) = shared.functions.get(&function) else { return false };
+                    let Some((params, _, body)) = shared.functions.get(function) else { return false };
                     let summaries = state.region_effect_summaries.get().expect("站点分析前已加载效应摘要");
-                    summaries.get(&function).is_some_and(|effect| effect.effect <= primop::Effect::ReadsState)
+                    summaries.get(function).is_some_and(|effect| effect.effect <= primop::Effect::ReadsState)
                         && matches!(params.as_slice(), [(parameter, _)]
                             if crate::ir::regions::loop_control::proves_order(body, *parameter, fields, &shared.registers))
                 }) {
                     continue;
                 }
-                slot
+                (*slot, None)
             }
             _ => continue,
         };
@@ -754,20 +896,27 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
             continue;
         }
         let (Some(ty), Some(region)) = (&site.ty, &site.region) else { continue };
-        if frame.region_execution.as_ref().is_some_and(|parent| {
-            parent.entry_depth == frame.backtrace.len()
-                && (region.join != parent.region.join
-                    && !matches!(region.join, RegionPoint::Instruction(pc) if parent.region.nodes.contains(&pc))
-                    || !region
-                        .nodes
-                        .iter()
-                        .all(|pc| *pc == parent.region.branch_pc || parent.region.nodes.contains(pc)))
-        }) {
+        if !fits_parent(frame, region) {
             continue;
         }
-        let Some(UVal::Init(value @ (Val::Symbolic(_) | Val::Guarded(..)))) = frame.vars().get(&slot) else { continue };
+        let Some(UVal::Init(binding)) = frame.vars().get(&slot) else { continue };
+        let (value, ty, target) = if let Some(fields) = fields {
+            let Some(ty) = fields.iter().try_fold(ty, |ty, field| match ty {
+                Ty::Struct(name) => shared.type_info.structs.get(name)?.get(field),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let Some(value) = shared_prefix::field(binding, fields) else { continue };
+            (value, ty, Target::Field(slot, fields.clone()))
+        } else {
+            (binding, ty, Target::Local(slot))
+        };
+        if !matches!(value, Val::Symbolic(_) | Val::Guarded(..)) {
+            continue;
+        }
         let value = value.clone();
-        let Some(candidates) = domain(&value, ty, solver, info, false)? else {
+        let Some(candidates) = domain(&value, ty, solver, info, false, false)? else {
             report_unproven(site, frame.function_name, &value, shared);
             continue;
         };
@@ -812,9 +961,8 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
                 Some(SegmentWidth { slot: width.slot, ty: width.ty.clone(), originals })
             })
             .collect();
-        let target = Target::Local(slot);
         if let [only] = candidates.as_slice() {
-            install(frame, target, only, None, &widths);
+            install(frame, &target, only, None, &widths);
             continue;
         }
         if let Some(result) = partition(
@@ -839,6 +987,15 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
         }
     }
     Ok(None)
+}
+
+fn fits_parent<B>(frame: &LocalFrame<B>, region: &Region) -> bool {
+    !frame.region_execution.as_ref().is_some_and(|parent| {
+        parent.entry_depth == frame.backtrace.len()
+            && (region.join != parent.region.join
+                && !matches!(region.join, RegionPoint::Instruction(pc) if parent.region.nodes.contains(&pc))
+                || !region.nodes.iter().all(|pc| *pc == parent.region.branch_pc || parent.region.nodes.contains(pc)))
+    })
 }
 
 fn report_unproven<B: BV>(site: &ControlSite, function: Name, value: &Val<B>, shared: &SharedState<B>) {

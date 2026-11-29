@@ -1,6 +1,7 @@
 // --- TOML
 // title = "三级上界、按数据提前退出（pt_walk 形状）：不拆、出口合并"
-// intent = "R8：次数上界写死为 3，第 level 级按输入位决定是否为叶子提前返回；这是有限次循环，不做入口拆分，也不报告为第二类循环。"
+// intent = "次数上界写死为 3，第 level 级按输入位决定是否为叶子提前返回；这是有限次循环，不做入口拆分，也不报告为第二类循环。三个提前返回和走满三级之后共用写回。"
+// tail_function = "finish_value"
 // inputs = { path_x = 3 }
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
@@ -30,8 +31,10 @@ function walk(x : bits(3)) -> bits(2) = {
   0b11
 }
 
+function finish_value(value : bits(2)) -> bits(2) = value
+
 function prop(x : bits(3)) -> bool = {
   path_x = x;
-  out_value = walk(x);
+  out_value = finish_value(walk(x));
   true
 }

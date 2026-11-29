@@ -1,0 +1,5 @@
+(declare-const path_sel (_ BitVec 2))
+(= path_sel #b00)
+(= path_sel #b01)
+(= path_sel #b10)
+(= path_sel #b11)

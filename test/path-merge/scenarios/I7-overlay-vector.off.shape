@@ -1,0 +1,4 @@
+(declare-const path_index (_ BitVec 2))
+(declare-const path_arm (_ BitVec 1))
+(= path_arm #b0)
+(= path_arm #b1)

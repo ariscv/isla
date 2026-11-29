@@ -1,9 +1,17 @@
 // --- TOML
 // title = "超级页层级决定掩码位宽"
-// intent = "按 add_to_TLB 的写法构造变长 levelMask，再将掩码和页号收束为定长。"
+// intent = "层级 l 给出 9l 位全 1，取反并与 45 位页号相与后，恰好清除最低 9l 位。四个层级共用一次变长掩码构造。"
 // inputs = { path_level = 2 }
 // expect_paths_unmerged = 1
 // expect_paths_merged = 1
+// tail_function = "variable_ones"
+// tail_function_calls = { off = 1, merged = 1 }
+// expected_outcomes = [
+//   { input = [0], values = { out_value = "#b111111111111111111111111111111111111111111111" }, accesses = [] },
+//   { input = [1], values = { out_value = "#b111111111111111111111111111111111111000000000" }, accesses = [] },
+//   { input = [2], values = { out_value = "#b111111111111111111111111111000000000000000000" }, accesses = [] },
+//   { input = [3], values = { out_value = "#b111111111111111111000000000000000000000000000" }, accesses = [] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -11,9 +19,12 @@ $include <prelude.sail>
 register path_level : bits(2)
 register out_value : bits(45)
 
+val variable_ones : forall 'n, 'n >= 0. int('n) -> bits('n)
+function variable_ones(n) = sail_ones(n)
+
 function level_mask_vpn(level : bits(2)) -> bits(45) = {
   let shift = unsigned(level) * 9;
-  let levelMask = sail_ones(shift);
+  let levelMask = variable_ones(shift);
   let vpn : bits(45) = sail_ones(45);
   vpn & not_vec(sail_zero_extend(levelMask, 45))
 }

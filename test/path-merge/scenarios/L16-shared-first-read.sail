@@ -4,12 +4,13 @@
 // intent = "段数与宽度来自同一返回元组，首段偏移为零。共享表读取后按各片宽度写入。"
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
-// expect_paths_merged = 2
+// expect_paths_merged = 1
 // loop_entries = [{ function = "read_table", arg = 0, values = [0, 1] }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x11" }, accesses = [{ operation = "write", address = "0x9000", bytes = 1, data = "0x11" }, { operation = "write", address = "0x9001", bytes = 1, data = "0x22" }, { operation = "read", address = "0x9000", bytes = 1, data = "0x11" }, { operation = "write", address = "0x9008", bytes = 2, data = "0x1111" }] },
 //   { input = [1], values = { out_value = "#x22" }, accesses = [{ operation = "write", address = "0x9000", bytes = 1, data = "0x11" }, { operation = "write", address = "0x9001", bytes = 1, data = "0x22" }, { operation = "read", address = "0x9000", bytes = 1, data = "0x11" }, { operation = "write", address = "0x9008", bytes = 1, data = "0x11" }, { operation = "read", address = "0x9001", bytes = 1, data = "0x22" }, { operation = "write", address = "0x9009", bytes = 1, data = "0x22" }] },
 // ]
+// must_merge = "两个段数各自执行后，带守卫保留逐输入的返回字节与有序访存，并在同一续点合成一条完成路径。"
 // ---
 default Order dec
 $include <prelude.sail>

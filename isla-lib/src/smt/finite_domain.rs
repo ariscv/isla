@@ -161,6 +161,33 @@ fn constant(exp: &Exp<Sym>) -> Option<Exp<Sym>> {
     }
 }
 
+// 小的无符号闭区间可作为现有有限域投影的锚点。合取取交，析取须两侧都覆盖。
+fn unsigned_anchor_upper<B: BV>(exp: &Exp<Sym>, target: &Exp<Sym>, prefix: &PathConditions<'_, B>) -> Option<u8> {
+    use Exp::*;
+    stacker::maybe_grow(32 * 1024, 1024 * 1024, || {
+        let literal = |value| match resolve(value, prefix) {
+            Bits64(bits) => u8::try_from(bits.lower_u64()).ok(),
+            Bits(bits) if bits.iter().skip(8).all(|bit| !bit) => {
+                Some(bits.iter().take(8).rev().fold(0, |value, bit| (value << 1) | u8::from(*bit)))
+            }
+            _ => None,
+        };
+        let upper = |operand| unsigned_anchor_upper(operand, target, prefix);
+        match resolve_guard(exp, prefix) {
+            And(a, b) => match (upper(a), upper(b)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+            Or(a, b) => Some(upper(a)?.max(upper(b)?)),
+            Bvule(a, b) | Eq(a, b) if resolve(a, prefix) == target => literal(b),
+            Bvuge(a, b) | Eq(a, b) if resolve(b, prefix) == target => literal(a),
+            Bvult(a, b) if resolve(a, prefix) == target => literal(b)?.checked_sub(1),
+            Bvugt(a, b) if resolve(b, prefix) == target => literal(a)?.checked_sub(1),
+            _ => None,
+        }
+    })
+}
+
 // 掩码覆盖目标切片的每一位时，等式给出切片的唯一候选。
 fn masked_slice<B: BV>(
     target: &Exp<Sym>,
@@ -692,6 +719,38 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             prefix.index.domains.borrow_mut().insert(key, answer.clone());
         }
         answer
+    }
+
+    /// 循环控制量可由未离散化的外部输入计算。先取该输入已证明的小区间，再投影实际控制量。
+    pub(crate) fn project_unsigned_loop_domain(&self, target: Sym) -> FiniteDomain {
+        let Some(prefix) = PathConditions::new(self) else { return FiniteDomain::Unknown };
+        let mut pending = vec![target];
+        let mut seen = HashSet::new();
+        while let Some(source) = pending.pop() {
+            if stopping() {
+                break;
+            }
+            if !seen.insert(source) {
+                continue;
+            }
+            if let Some(definition) = prefix.definition(source) {
+                let mut dependencies: Vec<_> = definition.variables().into_iter().collect();
+                dependencies.sort_by_key(|sym| sym.as_u32());
+                pending.extend(dependencies);
+                continue;
+            }
+            let Some(width) = self.length(source) else { continue };
+            let upper =
+                prefix.assertions().filter_map(|exp| unsigned_anchor_upper(exp, &Exp::Var(source), &prefix)).min();
+            if let Some(upper) = upper {
+                let values = (0..=upper).map(|value| bits64(u64::from(value), width)).collect();
+                let domain = self.project_finite_values(&prefix, target, source, values);
+                if !matches!(domain, FiniteDomain::Unknown) {
+                    return domain;
+                }
+            }
+        }
+        FiniteDomain::Unknown
     }
 
     #[cfg(test)]

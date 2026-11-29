@@ -633,6 +633,9 @@ fn write_register_from_vector<'ir, B: BV>(
                 crate::primop_util::prepare_register_event(&mut value, solver, info)?;
                 solver.add_event(Event::WriteReg(regs[i], Vec::new(), value.clone()));
             }
+            if crate::smt::scenario_access_events_enabled() && !shared_state.untraced_registers.contains(&regs[i]) {
+                solver.add_event(Event::ScenarioWriteReg { register: regs[i], data: value.clone(), selected: None });
+            }
             local_state.regs.assign(regs[i], value, shared_state);
         }
         SymbolicIndex(i) => {
@@ -654,6 +657,7 @@ fn write_register_from_vector<'ir, B: BV>(
             }
             let mut reg_values = Vec::new();
             let mut updates: HashMap<Name, Val<B>> = HashMap::new();
+            let mut observed = Vec::new();
             for (j, reg) in regs.iter().enumerate() {
                 let choice = solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
                     solver.define_const(Eq(Box::new(Var(i)), Box::new(Bits64(B64::new(j as u64, rib)))), info)
@@ -696,12 +700,18 @@ fn write_register_from_vector<'ir, B: BV>(
                     }
                     Err(error) => return Err(error),
                 };
+                if crate::smt::scenario_access_events_enabled() && !shared_state.untraced_registers.contains(reg) {
+                    observed.push((*reg, choice));
+                }
                 updates.insert(*reg, updated);
                 reg_values.push(current_value);
             }
             for (reg, updated) in updates {
                 region_merge::record_write(local_state, reg, true)?;
                 local_state.regs.assign(reg, updated, shared_state);
+            }
+            for (register, selected) in observed {
+                solver.add_event(Event::ScenarioWriteReg { register, data: value.clone(), selected: Some(selected) });
             }
             if local_state.speculative_access.is_some() {
                 return Ok(());
@@ -994,9 +1004,14 @@ fn assign_with_accessor<'ir, B: BV>(
             } else if local_state.lets.contains_key(id) {
                 cost::make_mut(&mut local_state.lets).insert(*id, UVal::Init(v));
             } else {
-                if !shared_state.untraced_registers.contains(id) && local_state.speculative_access.is_none() {
-                    crate::primop_util::prepare_register_event(&mut v, solver, info)?;
-                    solver.add_event(Event::WriteReg(*id, accessor.to_vec(), v.clone()))
+                if !shared_state.untraced_registers.contains(id) {
+                    if local_state.speculative_access.is_none() {
+                        crate::primop_util::prepare_register_event(&mut v, solver, info)?;
+                        solver.add_event(Event::WriteReg(*id, accessor.to_vec(), v.clone()));
+                    }
+                    if crate::smt::scenario_access_events_enabled() {
+                        solver.add_event(Event::ScenarioWriteReg { register: *id, data: v.clone(), selected: None });
+                    }
                 }
                 local_state.regs.assign(*id, v, shared_state);
             }

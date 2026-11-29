@@ -2,7 +2,7 @@
 // sequential_ram = true
 // ordered_events = true
 // title = "寄存器读与 RAM 读写交错"
-// intent = "先初始化 RAM，再将同一寄存器的读取分别放在 RAM 读写之前和之后。"
+// intent = "先写 RAM 初值 35。x=0 读 R 后读 RAM 并写 0x1001，x=1 先读 RAM 并写 0x1002 才读 R，均返回 a735。"
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1

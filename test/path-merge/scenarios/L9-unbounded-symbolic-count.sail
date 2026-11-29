@@ -1,6 +1,6 @@
 // --- TOML
 // title = "自由布尔形参可使循环一直继续"
-// intent = "R9：静态诊断指出保持不变的守卫及其来源。形参为假时零轮，为真时没有有限上界。"
+// intent = "静态诊断指出保持不变的守卫及其来源。形参为假时零轮，为真时没有有限上界。"
 // symbolic_loop_report = { function = "spin", line = 11, symbol = "keep_going" }
 // ---
 default Order dec

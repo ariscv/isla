@@ -1,9 +1,16 @@
 // --- TOML
 // title = "抽象事件的变长实参按可行位宽拆分"
-// intent = "在 A23 的掩码计算中调用抽象原语，检查四个可行位宽对应的路径及掩码结果。"
+// intent = "层级 l 使 audit_observe 恰好收到一次 9l 位全 1，层级 0 的实参为空位向量。45 位结果恰好清除最低 9l 位。"
 // inputs = { path_level = 2 }
 // expect_paths_unmerged = 4
 // expect_paths_merged = 4
+// must_not_merge = "抽象调用事件的实参已收束为定宽值。普通执行迹的该事件没有可供消费端解码的逐臂守卫，四种位宽分别保留。"
+// expected_outcomes = [
+//   { input = [0], values = { out_value = "#b111111111111111111111111111111111111111111111" }, accesses = [{ primitive = "audit_observe", args = ["#b"] }] },
+//   { input = [1], values = { out_value = "#b111111111111111111111111111111111111000000000" }, accesses = [{ primitive = "audit_observe", args = ["#b111111111"] }] },
+//   { input = [2], values = { out_value = "#b111111111111111111111111111000000000000000000" }, accesses = [{ primitive = "audit_observe", args = ["#b111111111111111111"] }] },
+//   { input = [3], values = { out_value = "#b111111111111111111000000000000000000000000000" }, accesses = [{ primitive = "audit_observe", args = ["#b111111111111111111111111111"] }] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>

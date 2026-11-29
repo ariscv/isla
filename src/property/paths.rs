@@ -9,9 +9,9 @@ use isla_lib::bitvector::BV;
 use isla_lib::error::ExecError;
 use isla_lib::executor::{self, LocalFrame, Run, Task, TaskId, TaskState};
 use isla_lib::ir::{SharedState, Val};
-use isla_lib::primop_util::{replace_mixed_bits, smt_value};
+use isla_lib::primop_util::{guarded_integer_expr, replace_mixed_bits, smt_value};
 use isla_lib::smt::{
-    checkpoint, enable_trace_event_guards,
+    checkpoint, enable_scenario_access_events, enable_trace_event_guards,
     smtlib::{Def, Exp, Ty},
     Config, Context, Event, SmtResult, Solver, Sym,
 };
@@ -32,7 +32,7 @@ pub fn add_options(opts: &mut getopts::Options) {
     opts.optflag("", "observe-assertion-failures", "将可达断言失败导出为独立场景终态");
     opts.optflag("", "observe-uncaught-exceptions", "将未捕获的 Sail 异常导出为独立场景终态");
     opts.optflag("", "sequential-ram", "用顺序字节数组建模 RAM 读写");
-    opts.optflag("", "scenario-observations", "在路径 JSON 中保留场景观测、访存和寄存器读事件");
+    opts.optflag("", "scenario-observations", "在路径 JSON 中保留场景观测及有序读写和抽象原语事件");
     opts.optopt("", "scenario-stats", "输出被测执行的区域尝试数和原生 Z3 检查数", "<文件>");
     opts.optopt("", "merge-diagnostics", "输出区域合并诊断，默认 off", "off|summary|detail|loop-report");
 }
@@ -139,6 +139,7 @@ impl PathOptions {
         } else {
             if self.scenario_observations {
                 enable_trace_event_guards();
+                enable_scenario_access_events();
             }
             let collected = Arc::new(PathResults {
                 passed: AtomicBool::new(true),
@@ -250,6 +251,10 @@ struct PathSummary {
     memory_event_guards: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     register_reads: Option<Vec<RegisterRead>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    register_write_events: Option<Vec<RegisterWrite>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    abstract_calls: Option<Vec<AbstractCall>>,
 }
 
 #[derive(Serialize)]
@@ -281,6 +286,22 @@ struct RegisterRead {
     guard_smtlib: String,
 }
 
+#[derive(Serialize)]
+struct RegisterWrite {
+    trace_index: usize,
+    register: String,
+    data: String,
+    guard_smtlib: String,
+}
+
+#[derive(Serialize)]
+struct AbstractCall {
+    trace_index: usize,
+    primitive: String,
+    args: Vec<String>,
+    guard_smtlib: String,
+}
+
 struct PathResults {
     passed: AtomicBool,
     incomplete: AtomicBool,
@@ -306,6 +327,12 @@ fn value_expression<B: BV>(
             }
             Val::I64(_) | Val::I128(_) => {
                 return solver.exp_to_str(&smt_value(value, SourceLoc::unknown()).unwrap());
+            }
+            Val::Guarded(..) => {
+                if let Ok(expression) = guarded_integer_expr(value, SourceLoc::unknown()) {
+                    let symbol = solver.define_const(expression, SourceLoc::unknown());
+                    return value_expression(&Val::Symbolic(symbol), solver, shared, observed);
+                }
             }
             _ => (),
         }
@@ -354,18 +381,35 @@ fn path_summary<B: BV>(
     let mut memory_events = scenario_observations.then(Vec::new);
     let mut memory_event_guards = scenario_observations.then(Vec::new);
     let mut register_reads = scenario_observations.then(Vec::new);
+    let mut register_write_events = scenario_observations.then(Vec::new);
+    let mut abstract_calls = scenario_observations.then(Vec::new);
     if scenario_observations {
         let event_trace: Vec<_> = solver
             .trace()
             .events_with_guards_rev()
-            .filter(|(event, _)| event.is_memory_read_or_write() || matches!(event, Event::ReadReg(..)))
+            .filter(|(event, _)| {
+                event.is_memory_read_or_write()
+                    || matches!(
+                        event,
+                        Event::ReadReg(..) | Event::ScenarioWriteReg { .. } | Event::Abstract { primitive: true, .. }
+                    )
+            })
             .map(|(event, guard)| (event.clone(), guard.cloned()))
             .collect();
         for (trace_index, (event, guard)) in event_trace.iter().rev().enumerate() {
+            let selected = match event {
+                Event::ScenarioWriteReg { selected, .. } => selected.map(Exp::Var),
+                _ => None,
+            };
+            let guard = match (guard, selected) {
+                (Some(guard), Some(selected)) => Some(Exp::And(Box::new(guard.clone()), Box::new(selected))),
+                (Some(guard), None) => Some(guard.clone()),
+                (None, selected) => selected,
+            };
             let guard_smtlib = if let Some(guard) = guard {
                 // 别名的等式让 Z3 在守卫文本中保留事件条件所需的全部符号。
                 let alias = solver.declare_const(Ty::Bool, SourceLoc::unknown());
-                solver.add(Def::Assert(Exp::Eq(Box::new(Exp::Var(alias)), Box::new(guard.clone()))));
+                solver.add(Def::Assert(Exp::Eq(Box::new(Exp::Var(alias)), Box::new(guard))));
                 solver.exp_to_str(&Exp::Var(alias))
             } else {
                 "true".to_string()
@@ -378,6 +422,28 @@ fn path_summary<B: BV>(
                     data: value_expression(value, solver, shared, &mut observed),
                     guard_smtlib,
                 }),
+                Event::ScenarioWriteReg { register, data, .. } => {
+                    register_write_events.as_mut().unwrap().push(RegisterWrite {
+                        trace_index,
+                        register: zencode::decode(shared.symtab.to_str(*register)),
+                        data: value_expression(data, solver, shared, &mut observed),
+                        guard_smtlib,
+                    })
+                }
+                Event::Abstract { name, primitive: true, args, .. } => {
+                    abstract_calls.as_mut().unwrap().push(AbstractCall {
+                        trace_index,
+                        primitive: zencode::decode(shared.symtab.to_str(*name)),
+                        args: args
+                            .iter()
+                            .map(|arg| match arg {
+                                Val::Bits(bits) if bits.len() == 0 => "#b".to_string(),
+                                _ => value_expression(arg, solver, shared, &mut observed),
+                            })
+                            .collect(),
+                        guard_smtlib,
+                    })
+                }
                 _ => {
                     memory_events.as_mut().unwrap().push(memory_event(
                         trace_index,
@@ -444,6 +510,8 @@ fn path_summary<B: BV>(
         memory_events,
         memory_event_guards,
         register_reads,
+        register_write_events,
+        abstract_calls,
     }
 }
 

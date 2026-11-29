@@ -1,7 +1,8 @@
 // --- TOML
 // sequential_ram = true
 // title = "循环拆片后的提前退出与跨段 RAM 读写"
-// intent = "段数由输入低位决定，译址成败由另一位决定。失败提前返回，成功依次读取上段写入并写回。"
+// intent = "段数由输入低位决定，译址成败由另一位决定。失败提前返回，成功依次读取上段写入并写回。两种段数各有成功与提前失败出口，四个结果共用写回。"
+// tail_function = "finish_value"
 // inputs = { path_x = 2 }
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
@@ -46,8 +47,10 @@ function walk(x : bits(2)) -> bits(8) = {
   data
 }
 
+function finish_value(value : bits(8)) -> bits(8) = value
+
 function prop(x : bits(2)) -> bool = {
   path_x = x;
-  out_value = walk(x);
+  out_value = finish_value(walk(x));
   true
 }
