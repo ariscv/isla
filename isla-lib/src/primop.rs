@@ -1135,13 +1135,14 @@ pub(crate) fn eq_bits<B: BV>(
     if matches!(x, Val::Guarded(..)) || matches!(y, Val::Guarded(..)) {
         return compare_guarded(x, y, solver, info, eq_bits);
     }
-    equal_bits(x, y, "eq_bits", solver, info)
+    equal_bits(x, y, "eq_bits", true, solver, info)
 }
 
 fn equal_bits<B: BV>(
     x: Val<B>,
     y: Val<B>,
     operation: &str,
+    prove: bool,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
@@ -1154,7 +1155,14 @@ fn equal_bits<B: BV>(
     if let (Val::Bits(x), Val::Bits(y)) = (&x, &y) {
         return Ok(Val::Bool(x == y));
     }
-    try_concretize_bool_exp(Exp::Eq(Box::new(smt_value(&x, info)?), Box::new(smt_value(&y, info)?)), solver, info)
+    let exp = Exp::Eq(Box::new(smt_value(&x, info)?), Box::new(smt_value(&y, info)?));
+    if prove {
+        try_concretize_bool_exp(exp, solver, info)
+    } else if let Some(value) = solver.structural_bool(&exp) {
+        Ok(Val::Bool(value))
+    } else {
+        Ok(Val::Symbolic(solver.define_const(exp, info)))
+    }
 }
 
 pub(crate) fn neq_bits<B: BV>(
@@ -1166,7 +1174,22 @@ pub(crate) fn neq_bits<B: BV>(
     if matches!(x, Val::Guarded(..)) || matches!(y, Val::Guarded(..)) {
         return compare_guarded(x, y, solver, info, neq_bits);
     }
-    not_bool(equal_bits(x, y, "neq_bits", solver, info)?, solver, info)
+    not_bool(equal_bits(x, y, "neq_bits", true, solver, info)?, solver, info)
+}
+
+pub(crate) fn bits_comparison_guard<B: BV>(
+    x: Val<B>,
+    y: Val<B>,
+    unequal: bool,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
+    let value = equal_bits(x, y, if unequal { "neq_bits" } else { "eq_bits" }, false, solver, info)?;
+    if unequal {
+        not_bool(value, solver, info)
+    } else {
+        Ok(value)
+    }
 }
 unary_primop_copy!(not_fixed_bits, "not_bits".to_string(), Val::Bits, Val::Bits, B::not, Exp::Bvnot, define_bitvector);
 pub fn not_bits<B: BV>(value: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {

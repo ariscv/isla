@@ -5,6 +5,56 @@ use stats::merge_diagnostics::{self as diagnostics, AttemptGuard, FailurePhase};
 
 const DEFERRED_WRITE_BASE: u64 = 0x1000;
 
+#[test]
+fn branch_only_bits_comparison_defers_through_the_region_entry() {
+    if rejection_diagnostic_process().is_some() {
+        return;
+    }
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    crate::config::RegionOptions { defer_exit_check: true, ..Default::default() }.configure();
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let input = test_name(740);
+    let condition = test_name(741);
+    let temp = test_name(742);
+    let other = test_name(743);
+    let program = vec![
+        Instr::Decl(condition, Ty::Bool, info()),
+        Instr::PrimopBinary(Loc::Id(condition), primop::neq_bits, Exp::Id(input), Exp::Id(other), info()),
+        Instr::Decl(temp, Ty::Unit, info()),
+        Instr::Jump(Exp::Id(condition), 6, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bits(B64::new(0, 1)), info()),
+        Instr::Goto(7),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bits(B64::new(1, 1)), info()),
+        Instr::End,
+    ];
+    let mut frame = make_frame(program);
+    let sym = solver.declare_const(smtlib::Ty::BitVec(1), info());
+    let other_sym = solver.declare_const(smtlib::Ty::BitVec(1), info());
+    frame.vars_mut().insert(input, UVal::Init(Val::Symbolic(sym)));
+    frame.vars_mut().insert(other, UVal::Init(Val::Symbolic(other_sym)));
+    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let shared = empty_shared_state();
+    let queue = Worker::new_lifo();
+    let before = crate::smt::test_query_count();
+    let result = run_loop(
+        0,
+        TaskId::fresh(),
+        &mut Fraction::one(),
+        PathTimeout::unlimited(),
+        None,
+        &SingleForkSink { queue: &queue },
+        &mut frame,
+        &state,
+        &shared,
+        &mut solver,
+    );
+    assert!(matches!(result, Ok(Run::Finished(Val::Symbolic(_)))));
+    assert!(queue.is_empty());
+    assert_eq!(frame.region_merge_records().len(), 1);
+    assert_eq!(crate::smt::test_query_count() - before, 1, "只有区域出口认证应查询求解器");
+}
+
 fn rejection_diagnostic_process() -> Option<Vec<serde_json::Value>> {
     let test_name = std::thread::current().name().unwrap().to_owned();
     let args = ["--exact", &test_name, "--nocapture", "--test-threads=1"];

@@ -11,7 +11,7 @@ use super::*;
 use crate::config::MergeMode;
 use crate::error::{SmtError, Z3Timeout};
 use crate::executor::stats::region_cost as cost;
-use crate::ir::regions::{FunctionRegions, Region, RegionOptions, RegionPoint, RegionRejection};
+use crate::ir::regions::{FunctionRegions, Region, RegionKind, RegionOptions, RegionPoint, RegionRejection};
 
 mod consumer_continuation;
 mod delivery;
@@ -375,6 +375,43 @@ pub(super) fn feasible<B: BV>(
     }
 }
 
+/// 两侧查询共用同一内层拒绝处理。None 表示已把两个片段交回父组织者。
+pub(super) fn branch_feasibility<B: BV>(
+    condition: Sym,
+    target: usize,
+    frame: &mut LocalFrame<B>,
+    state: &TaskState<B>,
+    shared: &SharedState<B>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Option<(bool, bool)>, ExecError> {
+    let _scope = stats::region_progress::QueryScope::enter("branch_feasibility");
+    let yes = smtlib::Exp::Var(condition);
+    let no = smtlib::Exp::Not(Box::new(yes.clone()));
+    let mut sides = [false; 2];
+    for (side, guard) in sides.iter_mut().zip([&yes, &no]) {
+        match feasible(frame, solver, guard, info, shared) {
+            Ok(feasible) => *side = feasible,
+            Err(error @ ExecError::SpeculativeReject { reason, .. })
+                if frame.region_execution.is_some()
+                    && reason.partial_commit(crate::config::RegionOptions::current())
+                    && !prefix_commit::can_capture(frame, reason) =>
+            {
+                // 子事务尚未创建，父臂保留此前的推演和两个续接片段。
+                shared.execution_stats.merge_rejected(frame.function_name, frame.pc, &error);
+                state.speculation_stats.record_reject(reason);
+                separate_nested_branch(condition, target, frame, solver)?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let [yes, no] = sides;
+    stats::region_progress::branch_result(yes, no);
+    solver.note_jump_results(condition, yes, no);
+    Ok(Some((yes, no)))
+}
+
 pub(super) fn path_is_feasible<B: BV>(
     result: SmtResult,
     frame: &LocalFrame<B>,
@@ -690,6 +727,83 @@ pub(super) fn can_split_nested_branch<B: BV>(frame: &LocalFrame<B>, state: &Task
     frame.region_execution.as_ref().is_some_and(|execution| can_fold_iterations(state, execution.mode))
 }
 
+/// 只有负责出口认证的普通根区域可以接收尚未求解的比较守卫。
+pub(super) fn comparison_jump<'ir, B: BV>(
+    loc: &Loc<Name>,
+    frame: &LocalFrame<'ir, B>,
+    state: &TaskState<B>,
+    shared: &SharedState<'ir, B>,
+    solver: &Solver<B>,
+) -> Option<usize> {
+    let Loc::Id(name) = loc else { return None };
+    if frame.region_execution.is_some()
+        || frame.region_replay.is_some()
+        || frame.speculation_mode != SpeculationMode::Off
+        || frame.execution_limit_state.has_sampled_branch()
+        || !solver.defer_region_checks()
+        || !frame.vars().contains_key(name)
+    {
+        return None;
+    }
+    // 前瞻只跨过声明。普通表达式和调用可能读写状态或改变约束。
+    let (jump, taken, info) = frame
+        .instrs
+        .iter()
+        .enumerate()
+        .skip(frame.pc + 1)
+        .find(|(_, instr)| !matches!(instr, Instr::Decl(..)))
+        .and_then(|(jump, instr)| match instr {
+            Instr::Jump(Exp::Id(input), taken, info) if input == name => Some((jump, *taken, *info)),
+            _ => None,
+        })?;
+    if !can_fold_iterations(state, policy(frame, state, info))
+        || state.region_negative_cache.lock().unwrap().contains_key(&(frame.function_name, jump))
+        || (state.zero_announce_exit && can_reach_instruction_announcement(frame, shared))
+    {
+        return None;
+    }
+    let limits = state.execution_limits.as_ref().expect("区域准入须有执行配置");
+    let summaries =
+        state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, limits.region_global_state));
+    let region = with_function_regions(frame, shared, summaries, limits.region_loop_analysis, |analysis| {
+        (analysis.comparison_jump(frame.pc, *name) == Some(jump)).then(|| analysis.region(jump).ok()).flatten()
+    })?;
+    if region.has_back_edge || region.kind != RegionKind::Reconvergent {
+        return None;
+    }
+    // 布尔短路的左项常可直接证真，使右项按原求值边界执行。
+    // 对直接写布尔常量并汇合的臂，保留这次证明及右项的查询时机。
+    let boolean_shortcut = |pc| {
+        matches!(frame.instrs.get(pc), Some(Instr::Copy(Loc::Id(_), Exp::Bool(_), _)))
+            && (region.join == RegionPoint::Instruction(pc + 1)
+                || matches!(frame.instrs.get(pc + 1), Some(Instr::Goto(join)) if region.join == RegionPoint::Instruction(*join)))
+    };
+    if [jump + 1, taken].into_iter().any(boolean_shortcut) {
+        return None;
+    }
+    let mut nodes = region.nodes.iter().copied();
+    static_call_rejection(&mut nodes, frame, shared, summaries, limits.defer_call_effect_checks)
+        .is_none()
+        .then_some(jump)
+}
+
+fn static_call_rejection<B: BV>(
+    nodes: &mut impl Iterator<Item = usize>,
+    frame: &LocalFrame<B>,
+    shared: &SharedState<B>,
+    summaries: &HashMap<Name, FunctionEffect>,
+    defer_call_effect_checks: bool,
+) -> Option<CachedReject> {
+    nodes.find_map(|pc| {
+        let instr = &frame.instrs[pc];
+        // 直接原语在指令可达时由 preflight 拦截。
+        if !matches!(instr, Instr::Call(_, _, callee, _, _) if shared.functions.contains_key(callee)) {
+            return None;
+        }
+        instruction_effect(frame.function_name, pc, instr, shared, summaries, defer_call_effect_checks)
+    })
+}
+
 pub(super) enum RegionResult {
     GuardedExits,
     Merged,
@@ -949,23 +1063,13 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                     use super::stats::merge_scan::Kind;
                     let kind = if cache_hit { Kind::WarmCandidateNodes } else { Kind::ColdCandidateNodes };
                     let mut scan = shared.execution_stats.measure_merge_scan(kind);
-                    for pc in &region.nodes {
+                    let mut nodes = region.nodes.iter().copied().inspect(|_| {
                         scan.items += 1;
-                        let instr = &frame.instrs[*pc];
-                        // 入口只检查普通调用的传递摘要。直接原语在指令可达时由 preflight 拦截。
-                        if !matches!(instr, Instr::Call(_, _, callee, _, _) if shared.functions.contains_key(callee)) {
-                            continue;
-                        }
-                        if let Some(rejection) = instruction_effect(
-                            frame.function_name,
-                            *pc,
-                            instr,
-                            shared,
-                            summaries,
-                            defer_call_effect_checks,
-                        ) {
-                            return Err(rejection.error(frame, RejectionStage::StaticAdmission));
-                        }
+                    });
+                    if let Some(rejection) =
+                        static_call_rejection(&mut nodes, frame, shared, summaries, defer_call_effect_checks)
+                    {
+                        return Err(rejection.error(frame, RejectionStage::StaticAdmission));
                     }
                     Ok(region)
                 })

@@ -523,6 +523,7 @@ impl RegionCfg {
 struct FunctionAnalysis {
     cfg: RegionCfg,
     full_cfg: RegionCfg,
+    single_jump_reads: HashMap<Name, usize>,
     future_reads: Vec<HashSet<Name>>,
     address_taken: HashSet<Name>,
     loop_controls: OnceLock<Arc<[loop_control::Site]>>,
@@ -628,6 +629,21 @@ impl<B: BV> FunctionRegions<B> {
         !analysis.address_taken.contains(&name) && !analysis.future_reads[pc].contains(&name)
     }
 
+    /// 仅接受比较赋值后沿直线运行到唯一读者的本地布尔槽。
+    pub(crate) fn comparison_jump(&self, pc: usize, name: Name) -> Option<usize> {
+        let analysis = self.analysis();
+        let jump = *analysis.single_jump_reads.get(&name)?;
+        let declarations = analysis.full_cfg.declarations.get(&name)?;
+        if jump <= pc || declarations.len() != 1 || declarations.first()? >= &pc {
+            return None;
+        }
+        let straight_line = (pc + 1..=jump).all(|next| {
+            (next == jump || matches!(&self.instrs[next], Instr::Decl(other, ..) if *other != name))
+                && analysis.full_cfg.predecessors(next).eq(std::iter::once(next - 1))
+        });
+        straight_line.then_some(jump)
+    }
+
     fn analysis(&self) -> &FunctionAnalysis {
         self.analysis.get_or_init(|| {
             let mut cfg = RegionCfg::new(
@@ -658,12 +674,20 @@ impl<B: BV> FunctionRegions<B> {
             }
             let mut reads = vec![HashSet::new(); self.instrs.len() + 1];
             let mut address_taken = HashSet::new();
+            let mut single_jump_reads: HashMap<_, _> = self
+                .instrs
+                .iter()
+                .enumerate()
+                .filter_map(|(pc, instr)| match instr {
+                    Instr::Jump(Exp::Id(name), ..) => Some((*name, pc)),
+                    _ => None,
+                })
+                .collect();
             for (pc, instr) in self.instrs.iter().enumerate() {
                 let (expressions, destination, implicit_read) = instruction_operands(instr);
                 reads[pc].extend(implicit_read);
                 if let Some(loc) = destination {
-                    // 普通赋值、字段及间接写入都要求已有槽位，否则可能被解释为寄存器写。
-                    if self.recreated_slot_liveness || matches!(loc, Loc::Field(..) | Loc::Addr(_)) {
+                    if matches!(loc, Loc::Field(..) | Loc::Addr(_)) {
                         reads[pc].insert(loc.id());
                     }
                 }
@@ -691,6 +715,15 @@ impl<B: BV> FunctionRegions<B> {
                             | Exp::Undefined(_) => (),
                         }
                     }
+                }
+                for name in &reads[pc] {
+                    if single_jump_reads.get(name).is_some_and(|jump| *jump != pc) {
+                        single_jump_reads.remove(name);
+                    }
+                }
+                // 普通赋值要求已有槽位，但直接覆盖不会读取原值。
+                if self.recreated_slot_liveness {
+                    reads[pc].extend(destination.map(Loc::id));
                 }
             }
             // 槽位活跃性：live_in = 用到 ∪ (⋃ live_in(successor) − 重新建槽)。
@@ -723,7 +756,14 @@ impl<B: BV> FunctionRegions<B> {
                     }
                 }
             }
-            FunctionAnalysis { cfg, full_cfg, future_reads: reads, address_taken, loop_controls: OnceLock::new() }
+            FunctionAnalysis {
+                cfg,
+                full_cfg,
+                single_jump_reads,
+                future_reads: reads,
+                address_taken,
+                loop_controls: OnceLock::new(),
+            }
         })
     }
 
