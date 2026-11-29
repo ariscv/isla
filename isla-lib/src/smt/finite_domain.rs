@@ -428,8 +428,8 @@ impl<'ctx> Ast<'ctx> {
                 // Z3 5.4 的 expr_safe_replace 不检查取消。复用逐节点代入，量词仍交给 Z3 处理绑定。
                 let replacements: Vec<_> = old.iter().copied().zip(new.iter().copied()).collect();
                 let mut dependencies = rewrites::InputDependencies::new(old.iter().copied().enumerate());
-                return rewrites::Rewrites::new(self.ctx)
-                    .substitute_subgraphs(self, &replacements, &mut dependencies, false)
+                return rewrites::SubgraphRewrites::new(self.ctx)
+                    .substitute(self, &replacements, &mut dependencies, false)
                     .map(|(ast, _)| ast);
             }
             let z3_ast = z3_timeout::program_call(z3, || {
@@ -1163,6 +1163,7 @@ thread_local! {
     static BOUND_NODE_VISITS: Cell<usize> = const { Cell::new(0) };
     static SPLIT_RECOMPUTATIONS: Cell<usize> = const { Cell::new(0) };
     static NARROW_CALLS: Cell<usize> = const { Cell::new(0) };
+    static SUBGRAPH_REBUILDS: Cell<usize> = const { Cell::new(0) };
     static AFTER_NARROW: Cell<usize> = const { Cell::new(0) };
     static BOUND_SEARCHES: Cell<usize> = const { Cell::new(0) };
 }

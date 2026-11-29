@@ -11,7 +11,7 @@ struct Rebuilt {
     truth: Option<bool>,
 }
 
-type ByNode = HashMap<Z3_ast, Rebuilt>;
+type ByNode = ahash::AHashMap<Z3_ast, Rebuilt>;
 type ByAssertion = HashMap<Z3_ast, Narrowed>;
 
 #[derive(Clone, Copy)]
@@ -94,20 +94,12 @@ impl<'ctx> ScopedRewriteCache<'ctx> {
 pub(super) struct Rewrites<'ctx> {
     single: Recent<'ctx, (Z3_ast, Z3_ast, Z3_ast), ProjectedFact>,
     joint: Recent<'ctx, Vec<Replacement>, ByAssertion>,
-    subgraphs: Generation<'ctx, Vec<Replacement>, ByNode>,
-    subgraph_count: Cell<usize>,
     simplified: Recent<'ctx, Z3_ast, (Option<bool>, Z3_ast)>,
 }
 
 impl<'ctx> Rewrites<'ctx> {
     pub(super) fn new(ctx: &'ctx Context) -> Self {
-        Self {
-            single: Recent::new(ctx),
-            joint: Recent::new(ctx),
-            subgraphs: Generation::new(ctx),
-            subgraph_count: Cell::new(0),
-            simplified: Recent::new(ctx),
-        }
+        Self { single: Recent::new(ctx), joint: Recent::new(ctx), simplified: Recent::new(ctx) }
     }
 
     pub(super) fn advance(&mut self) {
@@ -126,16 +118,6 @@ impl<'ctx> Rewrites<'ctx> {
         self.single.heap_bytes()
             + self.joint.heap_bytes()
             + self.simplified.heap_bytes()
-            + self.subgraphs.heap_bytes()
-            + self
-                .subgraphs
-                .entries
-                .borrow()
-                .iter()
-                .map(|(key, values)| {
-                    key.capacity() * size_of::<Replacement>() + map_bytes::<Z3_ast, Rebuilt>(values.capacity())
-                })
-                .sum::<usize>()
             + [&self.joint.current, &self.joint.previous]
                 .into_iter()
                 .map(|g| {
@@ -174,6 +156,7 @@ impl<'ctx> Rewrites<'ctx> {
         replacements: &[Replacement],
         original: &Ast<'ctx>,
         dependencies: &mut InputDependencies,
+        subgraphs: &mut SubgraphRewrites<'ctx>,
     ) -> Option<(bool, Option<bool>, Ast<'ctx>)> {
         #[cfg(test)]
         NARROW_CALLS.set(NARROW_CALLS.get() + 1);
@@ -198,7 +181,7 @@ impl<'ctx> Rewrites<'ctx> {
                     residual: self.joint.current.asts.keep(Ast::mk_bool(original.ctx, truth)),
                 });
             }
-            let (mut residual, folded) = self.substitute_subgraphs(original, replacements, dependencies, true)?;
+            let (mut residual, folded) = subgraphs.substitute(original, replacements, dependencies, true)?;
             let unchanged = residual.z3_ast == original.z3_ast;
             let truth = if let Some(truth) = folded.filter(|_| residual.rewrite_kind(DeclKind::OR)) {
                 residual = Ast::mk_bool(original.ctx, truth);
@@ -311,17 +294,27 @@ impl InputDependencies {
     }
 }
 
-impl<'ctx> Rewrites<'ctx> {
-    pub(super) fn substitute_subgraphs(
-        &self,
+/// 同一证明内共享原生改写。预算花完后，当前根仍用原有的逐根工作表。
+pub(super) struct SubgraphRewrites<'ctx> {
+    asts: ProjectionAsts<'ctx>,
+    by_fold: [ahash::AHashMap<Vec<Replacement>, ByNode>; 2],
+    remaining: usize,
+}
+
+impl<'ctx> SubgraphRewrites<'ctx> {
+    pub(super) fn new(ctx: &'ctx Context) -> Self {
+        // 每个节点记录和首次登记的替换对各占一个额度。
+        const SUBGRAPH_BUDGET: usize = 262_144;
+        Self { asts: ProjectionAsts::new(ctx), by_fold: Default::default(), remaining: SUBGRAPH_BUDGET }
+    }
+
+    pub(super) fn substitute(
+        &mut self,
         original: &Ast<'ctx>,
         replacements: &[Replacement],
         dependencies: &mut InputDependencies,
         fold_booleans: bool,
     ) -> Option<(Ast<'ctx>, Option<bool>)> {
-        // 一个长式约有 18,000 个节点。保留约三个长式的改写条目，
-        // 在整次重建完成后统一释放，工作表仍可覆盖单个更大的输入。
-        const SUBGRAPH_LIMIT: usize = 65_536;
         let z3 = original.ctx.z3_ctx;
         let root = original.z3_ast;
         let active = replacements.iter().fold(0, |mask, (from, _)| mask | dependencies.anchors[from]);
@@ -329,8 +322,8 @@ impl<'ctx> Rewrites<'ctx> {
             return (!stopping()).then(|| (original.clone(), None));
         }
         let fold = fold_booleans && original.ctx.has_unbounded_rewriting();
-        let mut tables = self.subgraphs.entries.borrow_mut();
-        let asts = &self.subgraphs.asts;
+        let tables = &mut self.by_fold[usize::from(fold)];
+        let scratch = ProjectionAsts::new(original.ctx);
         let mut vectors = ahash::AHashMap::new();
         let mut done = ahash::AHashMap::new();
         let mut pending = vec![(root, false)];
@@ -357,7 +350,8 @@ impl<'ctx> Rewrites<'ctx> {
                     .filter(|(from, _)| dependencies.anchors[from] & mask != 0)
                     .collect::<Vec<_>>()
             });
-            if let Some(&cached) = tables.get(local.as_slice()).and_then(|table| table.get(&node)) {
+            let table = tables.get_mut(local.as_slice());
+            if let Some(&cached) = table.as_deref().and_then(|table| table.get(&node)) {
                 done.insert(node, cached);
                 continue;
             }
@@ -402,33 +396,39 @@ impl<'ctx> Rewrites<'ctx> {
                     Rebuilt { raw, truth }
                 } else if Z3_get_ast_kind(z3, node) == AstKind::Quantifier {
                     let (from, to): (Vec<_>, Vec<_>) = replacements.iter().copied().unzip();
-                    asts.retain(node);
-                    Rebuilt { raw: asts.keep(asts.get(node).substitute_many(&from, &to)?), truth: None }
+                    scratch.retain(node);
+                    Rebuilt { raw: scratch.keep(scratch.get(node).substitute_many(&from, &to)?), truth: None }
                 } else {
                     Rebuilt { raw: node, truth: None }
                 }
             };
-            if !tables.contains_key(local.as_slice()) {
-                for &(from, to) in local.iter() {
-                    asts.retain(from);
-                    asts.retain(to);
+            let table = match table {
+                Some(table) if self.remaining != 0 => Some(table),
+                None if self.remaining > local.len() => {
+                    for &(from, to) in local.iter() {
+                        self.asts.retain(from);
+                        self.asts.retain(to);
+                    }
+                    self.remaining -= local.len();
+                    Some(tables.entry(local.clone()).or_default())
                 }
-                tables.insert(local.clone(), HashMap::new());
+                _ => None,
+            };
+            if let Some(table) = table {
+                self.asts.retain(node);
+                self.asts.retain(result.raw);
+                self.remaining -= 1;
+                table.insert(node, result);
+            } else {
+                scratch.retain(result.raw);
             }
-            asts.retain(node);
-            asts.retain(result.raw);
-            self.subgraph_count.set(self.subgraph_count.get() + 1);
-            tables.get_mut(local.as_slice()).unwrap().insert(node, result);
+            #[cfg(test)]
+            SUBGRAPH_REBUILDS.set(SUBGRAPH_REBUILDS.get() + 1);
             done.insert(node, result);
         }
         let result = done[&root];
-        asts.retain(result.raw);
-        let result = (asts.get(result.raw), result.truth);
-        if self.subgraph_count.get() >= SUBGRAPH_LIMIT {
-            tables.clear();
-            asts.release_all();
-            self.subgraph_count.set(0);
-        }
+        scratch.retain(result.raw);
+        let result = (scratch.get(result.raw), result.truth);
         (!stopping()).then_some(result)
     }
 }
