@@ -823,11 +823,7 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
             let v = eval_exp(exp, local_state, shared_state, solver, info)?;
             Owned(match v.as_ref() {
                 Val::Ctor(ctor_b, _) => Val::Bool(*ctor_a != *ctor_b),
-                Val::SymbolicCtor(ctor_sym, _) => {
-                    use smtlib::Exp::*;
-                    let b = solver.define_const(Neq(Box::new(Var(*ctor_sym)), Box::new(ctor_a.to_smt())), info);
-                    Val::Symbolic(b)
-                }
+                Val::SymbolicCtor(ctor_sym, _) => Val::Symbolic(solver.define_ctor_mismatch(*ctor_sym, *ctor_a, info)),
                 _ => return Err(ExecError::Type(format!("Kind check on non-constructor {:?}", &v), info)),
             })
         }

@@ -173,3 +173,57 @@ fn merge_cond_specialize_direct_merge_marks_constructor_tags_only() {
     assert_ne!(solver.select_join_symbol(tag, &mut selected), tag);
     assert_eq!(solver.select_join_symbol(ordinary, &mut selected), ordinary);
 }
+
+#[test]
+fn merged_result_match_reuses_witnesses_for_both_sides() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = false;
+    let ctx = Context::new(config);
+    let mut solver = Solver::<B64>::new(&ctx);
+    let (ok, err, result) = (test_name(2290), test_name(2291), test_name(2292));
+    let x = solver.declare_const(smtlib::Ty::BitVec(8), info());
+    let equals = |byte| Term::Eq(Box::new(Term::Var(x)), Box::new(smtlib::bits64(byte, 8)));
+    solver.assert(Term::Bvule(Box::new(Term::Var(x)), Box::new(smtlib::bits64(10, 8))));
+    assert_eq!(solver.check_sat_with(&equals(0), info()), SmtResult::Sat);
+
+    let first = solver.define_const(equals(3), info());
+    let second = solver.define_const(equals(5), info());
+    let ok3 = Val::Ctor(ok, Box::new(Val::Bits(B64::new(0x33, 8))));
+    let ok5 = Val::Ctor(ok, Box::new(Val::Bits(B64::new(0x55, 8))));
+    let error = Val::Ctor(err, Box::new(Val::Unit));
+    let tail = crate::primop_util::merge_val_mode::<B64, false>(second, &ok5, &error, &mut solver, info()).unwrap();
+    let value = crate::primop_util::merge_val_mode::<B64, false>(first, &ok3, &tail, &mut solver, info()).unwrap();
+
+    let shared = empty_shared_state();
+    let mut frame = make_frame(vec![Instr::End]);
+    frame.vars_mut().insert(result, UVal::Init(value));
+    let condition = Exp::Kind(ok, Box::new(Exp::Id(result)));
+    let Val::Symbolic(condition) =
+        eval_exp(&condition, Arc::make_mut(&mut frame.local_state), &shared, &mut solver, info()).unwrap().into_owned()
+    else {
+        panic!("调用方的 match 应保留两个结果");
+    };
+
+    let mismatch = Term::Var(condition);
+    let matches = Term::Not(Box::new(mismatch.clone()));
+    assert_eq!(solver.transaction_depth(), 0);
+    let before = crate::smt::test_query_count();
+    let started = std::time::Instant::now();
+    assert!(region_merge::feasible(&frame, &mut solver, &mismatch, info(), &shared).unwrap());
+    assert!(region_merge::feasible(&frame, &mut solver, &matches, info(), &shared).unwrap());
+    let native_checks = crate::smt::test_query_count() - before;
+    eprintln!("合并后 match：原生检查 {native_checks} 次，耗时 {:?}", started.elapsed());
+    for byte in 0..=10 {
+        let expected = byte == 3 || byte == 5;
+        let disagreement = if expected { mismatch.clone() } else { matches.clone() };
+        let bad = Term::And(Box::new(equals(byte)), Box::new(disagreement));
+        assert_eq!(solver.check_sat_with(&bad, info()), SmtResult::Unsat, "输入 {byte}");
+    }
+    assert_eq!(native_checks, 0, "两侧均可用完整见证判定");
+
+    solver.assert(equals(0));
+    let before = crate::smt::test_query_count();
+    assert!(!region_merge::feasible(&frame, &mut solver, &matches, info(), &shared).unwrap());
+    assert_eq!(crate::smt::test_query_count() - before, 1, "旧 Ok 见证违反新断言，必须实际检查");
+}

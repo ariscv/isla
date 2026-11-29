@@ -49,7 +49,13 @@ impl<B: BV> Solver<'_, B> {
         if skip_query && self.branch_structural_bool(exp) == Some(false) {
             return Some(Unsat);
         }
-        if self.finite_domain_enabled() && self.finite_domain_bool(exp) == Some(false) {
+        let projected = if !skip_query && !speculative && self.transaction_depth() == 0 {
+            self.project_ctor_branch(exp, info)
+        } else {
+            None
+        };
+        let predicate = projected.as_ref().unwrap_or(exp);
+        if self.finite_domain_enabled() && self.finite_domain_bool(predicate) == Some(false) {
             self.note_finite_domain_use("finite_domain_dead_condition", info);
             return Some(Unsat);
         }
@@ -77,7 +83,11 @@ impl<B: BV> Solver<'_, B> {
             // 分支可行性必须完整判定；仅复用复杂查询策略，不复用可选常量证明预算。
             self.check_sat_with_strategy(exp, info, query::QueryPurpose::BranchFeasibility)
         } else if self.transaction_depth() == 0 {
-            self.check_sat_with_strategy(exp, info, query::QueryPurpose::EntryBranchFeasibility)
+            let result = self.check_sat_with_strategy(predicate, info, query::QueryPurpose::EntryBranchFeasibility);
+            if projected.is_some() && result == Sat {
+                self.knowledge.literal = literal(exp);
+            }
+            result
         } else {
             self.check_sat_with(exp, info)
         })

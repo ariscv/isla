@@ -1,5 +1,5 @@
 //! 常量绑定保存定义时的表达式，首次取值时化简并保留结果。
-use super::{finite_domain::ground, Ast, Context, Z3_ast, Z3_dec_ref, Z3_get_sort, Z3_inc_ref, Z3_sort};
+use super::{finite_domain::ground, Ast, Context, Name, Sym, Z3_ast, Z3_dec_ref, Z3_get_sort, Z3_inc_ref, Z3_sort};
 use crate::executor::program_control::stopping;
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
@@ -13,6 +13,7 @@ pub(super) struct ConstBinding<'ctx> {
     pub(super) choice_relation: Option<Ast<'ctx>>,
     pub(super) join_guard: Option<Rc<super::join_selection::JoinSelector<'ctx>>>,
     pub(super) join_choice: Option<Rc<super::join_selection::JoinChoice<'ctx>>>,
+    pub(super) ctor_test: Option<Box<(Sym, Name, Rc<()>)>>,
 }
 
 impl<'ctx> ConstBinding<'ctx> {
@@ -31,6 +32,7 @@ impl<'ctx> ConstBinding<'ctx> {
             choice_relation: None,
             join_guard: None,
             join_choice: None,
+            ctor_test: None,
         };
         // 将 AST 引用移交给绑定，保存点移动绑定时也一并移交。
         std::mem::forget(value);

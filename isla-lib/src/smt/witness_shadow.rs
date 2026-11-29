@@ -117,14 +117,15 @@ impl<'ctx> Bank<'ctx> {
         }
     }
     pub fn evaluate(&self, terms: &[Z3_ast]) -> serde_json::Value {
-        self.prove(terms).0
+        self.prove(terms, false).0
     }
-    fn prove(&self, terms: &[Z3_ast]) -> (serde_json::Value, Option<ModelCopy<'ctx>>) {
+    fn prove(&self, terms: &[Z3_ast], try_disjuncts: bool) -> (serde_json::Value, Option<ModelCopy<'ctx>>) {
         let started = Instant::now();
         let mut attempts = 0;
         let mut partial_false = 0;
         let mut unsupported_functions = 0;
         let mut missing = 0;
+        let repairs = std::cell::OnceCell::new();
         unsafe {
             let root = Z3_mk_and(self.ctx.z3_ctx, terms.len().try_into().expect("见证前提过多"), terms.as_ptr());
             Z3_inc_ref(self.ctx.z3_ctx, root);
@@ -188,14 +189,19 @@ impl<'ctx> Bank<'ctx> {
                         }
                     }
                 }
-                if let Some(target) = terms.last() {
-                    if let Some(model) = repair_equality(self.ctx, *source, *target) {
-                        attempts += 1;
-                        if evaluate_bool(self.ctx, model.model, root.z3_ast, true) == Some(true) {
-                            return (
-                                serde_json::json!({"sat_claim":true,"method":"repair_eq_field","attempts":attempts,"pool_size":self.models.len(),"eval_milliseconds":started.elapsed().as_secs_f64()*1000.0}),
-                                Some(model),
-                            );
+                if let Some(&target) = terms.last() {
+                    let targets = repairs.get_or_init(|| repair_targets(self.ctx, target, try_disjuncts));
+                    for target in targets {
+                        if let Some(model) = repair_equality(self.ctx, *source, target.z3_ast) {
+                            attempts += 1;
+                            // 单个析取项只提供试值，全体断言和原始分支条件仍须为真。
+                            if evaluate_bool(self.ctx, model.model, root.z3_ast, true) == Some(true) {
+                                let method = if targets.len() == 1 { "repair_eq_field" } else { "repair_eq_disjunct" };
+                                return (
+                                    serde_json::json!({"sat_claim":true,"method":method,"attempts":attempts,"pool_size":self.models.len(),"eval_milliseconds":started.elapsed().as_secs_f64()*1000.0}),
+                                    Some(model),
+                                );
+                            }
                         }
                     }
                 }
@@ -608,8 +614,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return false;
         }
         let metadata = crate::executor::stats::region_progress::query_metadata();
-        let (evaluation, model) =
-            self.with_witness_terms(self.z3_solver, assumptions, |terms| self.shadow_witnesses.prove(terms));
+        let (evaluation, model) = self.with_witness_terms(self.z3_solver, assumptions, |terms| {
+            self.shadow_witnesses.prove(terms, depth0 && entry_branch)
+        });
         let Some(mut model) = model else {
             return false;
         };
@@ -654,6 +661,29 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 unsafe fn owned_ast(ctx: &Context, ast: Z3_ast) -> Ast<'_> {
     Z3_inc_ref(ctx.z3_ctx, ast);
     Ast { ctx, z3_ast: ast }
+}
+
+fn repair_targets(ctx: &Context, target: Z3_ast, try_disjuncts: bool) -> Vec<Ast<'_>> {
+    let target = unsafe { owned_ast(ctx, target) };
+    if !try_disjuncts {
+        return vec![target];
+    }
+    let mut targets = Vec::new();
+    let mut pending = vec![(target, true)];
+    let mut seen = HashSet::new();
+    while let Some((term, positive)) = pending.pop() {
+        if !seen.insert((term.z3_ast, positive)) {
+            continue;
+        }
+        if term.rewrite_kind(DeclKind::NOT) {
+            pending.push((term.rewrite_args().pop().unwrap(), !positive));
+        } else if term.rewrite_kind(if positive { DeclKind::OR } else { DeclKind::AND }) {
+            pending.extend(term.rewrite_args().into_iter().rev().map(|operand| (operand, positive)));
+        } else {
+            targets.push(if positive { term } else { term.mk_not() });
+        }
+    }
+    targets
 }
 
 /// 只识别简单BV等式/不等式，不做搜索；试值后仍必须验证完整前提。

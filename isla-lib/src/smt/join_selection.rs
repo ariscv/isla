@@ -39,6 +39,7 @@ type Operands = Vec<(Sym, Rc<()>)>;
 
 pub(super) struct JoinChoice<'ctx> {
     selector: JoinSelector<'ctx>,
+    guard: Option<(Sym, Rc<()>)>,
     arms: [(Exp<Sym>, Operands); 2],
 }
 
@@ -55,7 +56,11 @@ impl<'ctx> JoinChoice<'ctx> {
             };
             (arm.as_ref().clone(), bindings)
         });
-        Self { selector: JoinSelector::new(native, relation), arms }
+        let guard = match condition.as_ref() {
+            Exp::Var(symbol) => Some((*symbol, solver.decls[symbol].identity())),
+            _ => None,
+        };
+        Self { selector: JoinSelector::new(native, relation), guard, arms }
     }
 }
 
@@ -133,6 +138,90 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     pub(super) fn register_join_guard(&self, exp: &Exp<Sym>, ast: &Ast<'ctx>) -> JoinSelector<'ctx> {
         JoinSelector::new(ast.clone(), self.choice_guard(exp).unwrap_or_else(|| ast.clone()))
+    }
+
+    pub(crate) fn define_ctor_mismatch(&mut self, tag: Sym, constructor: Name, info: SourceLoc) -> Sym {
+        let predicate = Exp::Neq(Box::new(Exp::Var(tag)), Box::new(constructor.to_smt()));
+        let result = self.define_const(predicate, info);
+        let binding = &self.decls[&tag];
+        if self.transaction_depth() == 0 && binding.join_choice.is_some() {
+            let origin = (tag, constructor, binding.identity());
+            self.decls.get_mut(&result).unwrap().ctor_test = Some(Box::new(origin));
+        }
+        result
+    }
+
+    /// 仅改写查询输入。执行迹保留标签比较，供解包检查复用路径守卫。
+    pub(super) fn project_ctor_branch(&mut self, exp: &Exp<Sym>, info: SourceLoc) -> Option<Exp<Sym>> {
+        let (guard, mismatch) = dedup::literal(exp)?;
+        let (tag, constructor, identity) = self.decls[&guard].ctor_test.as_deref()?;
+        if !self.decls.get(tag).is_some_and(|binding| binding.has_identity(identity)) {
+            return None;
+        }
+        let matches = self.project_ctor_match(*tag, *constructor, info)?;
+        Some(if mismatch { Exp::Not(Box::new(matches)) } else { matches })
+    }
+
+    fn project_ctor_match(&mut self, tag: Sym, constructor: Name, info: SourceLoc) -> Option<Exp<Sym>> {
+        fn project<B: BV>(
+            solver: &mut Solver<B>,
+            tag: Sym,
+            constructor: Name,
+            info: SourceLoc,
+            memo: &mut HashMap<Sym, Exp<Sym>>,
+            root: bool,
+        ) -> Option<Exp<Sym>> {
+            use Exp::*;
+            if let Some(value) = memo.get(&tag) {
+                return Some(value.clone());
+            }
+            let choice = solver.decls[&tag].join_choice.as_ref()?;
+            let (guard, identity) = choice.guard.as_ref()?;
+            if !solver.decls.get(guard).is_some_and(|binding| binding.has_identity(identity))
+                || choice.arms.iter().any(|(_, bindings)| {
+                    bindings
+                        .iter()
+                        .any(|(sym, id)| !solver.decls.get(sym).is_some_and(|binding| binding.has_identity(id)))
+                })
+            {
+                return None;
+            }
+            let guard = Var(*guard);
+            let arms = choice.arms.each_ref().map(|(value, _)| value.clone());
+            let [left, right] = arms.map(|value| match value {
+                Bits64(bits) => Bool(Bits64(bits) == constructor.to_smt::<Sym>()),
+                Var(child) => project(solver, child, constructor, info, memo, false)
+                    .unwrap_or_else(|| Eq(Box::new(Var(child)), Box::new(constructor.to_smt()))),
+                other => Eq(Box::new(other), Box::new(constructor.to_smt())),
+            });
+            // 只在两个标签集合都非空时保留两条带守卫的项。
+            let not_guard = || Box::new(Not(Box::new(guard.clone())));
+            let value = match (left, right) {
+                (left, right) if left == right => left,
+                (Bool(true), Bool(false)) => guard,
+                (Bool(false), Bool(true)) => *not_guard(),
+                (Bool(true), right) => Or(Box::new(guard), Box::new(right)),
+                (left, Bool(true)) => Or(not_guard(), Box::new(left)),
+                (Bool(false), right) => And(not_guard(), Box::new(right)),
+                (left, Bool(false)) => And(Box::new(guard), Box::new(left)),
+                (left, right) => {
+                    let inactive = And(not_guard(), Box::new(right));
+                    Or(Box::new(And(Box::new(guard), Box::new(left))), Box::new(inactive))
+                }
+            };
+            if root {
+                return Some(value);
+            }
+            // 子标签可能被多个合并节点引用，保留共享布尔定义。
+            let value = match value {
+                Bool(_) | Var(_) | Not(_) => value,
+                value => Var(solver.define_const(value, info)),
+            };
+            memo.insert(tag, value.clone());
+            Some(value)
+        }
+
+        project(self, tag, constructor, info, &mut HashMap::new(), true)
     }
 
     pub(crate) fn join_branch_selection(&self, guard: &Exp<Sym>, truth: bool) -> Option<BranchSelection<'ctx>> {
