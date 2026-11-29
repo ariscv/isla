@@ -259,6 +259,7 @@ pub enum Op {
     Head,
     Tail,
     IsEmpty,
+    Bvmul,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1103,6 +1104,10 @@ impl<'ir> Symtab<'ir> {
             set.insert(Name::from_u32(i));
         }
         set
+    }
+
+    pub(crate) fn symbol_count(&self) -> usize {
+        self.symbols.len()
     }
 
     pub fn to_raw_table(&self) -> (Vec<String>, Vec<String>) {

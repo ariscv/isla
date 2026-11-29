@@ -74,6 +74,36 @@ csr_id_read_callback = "()"
 # Sail model/core/callbacks.sail:80-84，只拆分位宽并调用上述写回调。
 long_csr_write_callback = "()"
 
+[function_replacements]
+# Low 保留同宽乘积。High 仍先按两个 Signedness 转整数，再取宽乘积的高半。
+mult_to_bits_half = """
+fn zmult_to_bits_half(zl, zsign1, zsign2, zrs1_bits, zrs2_bits, zresult_part) {
+    jump @neq(zHigh, zresult_part) goto 21;
+    zz40 : %i;
+    jump @neq(zSigned, zsign1) goto 5;
+    zz40 = zsigned(zrs1_bits);
+    goto 6;
+    zz40 = zunsigned(zrs1_bits);
+    zz42 : %i;
+    jump @neq(zSigned, zsign2) goto 10;
+    zz42 = zsigned(zrs2_bits);
+    goto 11;
+    zz42 = zunsigned(zrs2_bits);
+    zz44 : %bv;
+    zz45 : %i;
+    zz45 = zmult_atom(2 : %i128, zl);
+    zz47 : %i;
+    zz47 = zmult_atom(zz40, zz42);
+    zz44 = zto_bits_truncate(zz45, zz47);
+    zz49 : %i;
+    zz49 = zsub_atom(zz45, 1 : %i128);
+    return = zsubrange_bits(zz44, zz49, zl);
+    end;
+    return = @bvmul(zrs1_bits, zrs2_bits);
+    end;
+}
+"""
+
 # PMP 数组无模型初始化、无默认值，读取时自然创建符号值。
 # 不依赖当前被注释的 apply_symbolic_pmp_to_registers 钩子。
 [symbolic_registers]

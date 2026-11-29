@@ -769,6 +769,7 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                         | Op::Bvand
                         | Op::Bvadd
                         | Op::Bvsub
+                        | Op::Bvmul
                         | Op::Concat
                         | Op::Slice(_)
                         | Op::ZeroExtend(_)
@@ -791,6 +792,7 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                 Op::Bvand => primop::and_bits(args[0].clone(), args[1].clone(), solver, info),
                 Op::Bvadd => primop::add_bits(args[0].clone(), args[1].clone(), solver, info),
                 Op::Bvsub => primop::sub_bits(args[0].clone(), args[1].clone(), solver, info),
+                Op::Bvmul => primop::mul_bits(args[0].clone(), args[1].clone(), solver, info),
                 Op::Bvaccess => primop::vector_access(args[0].clone(), args[1].clone(), solver, info),
                 Op::Concat => primop::append(args[0].clone(), args[1].clone(), solver, info),
                 Op::Not => primop::not_bool(args[0].clone(), solver, info),
@@ -13374,6 +13376,7 @@ fn zcaller(za, zb) {
             reset_constraints: Vec::new(),
             initial_constraints: Vec::new(),
             const_primops: HashMap::new(),
+            function_replacements: Default::default(),
             function_assumptions: Vec::new(),
             register_renames: HashMap::new(),
             ignored_registers: HashSet::new(),

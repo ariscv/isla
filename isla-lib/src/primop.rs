@@ -1213,6 +1213,36 @@ sym_bit_binop!(or_bits, or_fixed_bits, Bvor, false);
 sym_bit_binop!(and_bits, and_fixed_bits, Bvand, false);
 sym_bit_binop!(add_bits, add_fixed_bits, Bvadd, true);
 sym_bit_binop!(sub_bits, sub_fixed_bits, Bvsub, true);
+sym_bit_binop!(mul_bits, mul_fixed_bits, Bvmul, true);
+
+fn concrete_mul_bits<B: BV>(x: B, y: B) -> B {
+    // 乘积按位宽截断。符号位的解释不影响低位乘积。
+    let width = x.len();
+    if width <= 128 {
+        return B::zeros(width).add_i128(x.signed().wrapping_mul(y.signed()));
+    }
+    let to_unsigned = |bv: B| {
+        let mut bytes = vec![0_u8; (width as usize).div_ceil(8)];
+        for (index, bit) in bv.to_vec().into_iter().enumerate() {
+            bytes[index / 8] |= u8::from(bit) << (index % 8);
+        }
+        num_bigint::BigUint::from_bytes_le(&bytes)
+    };
+    let product = to_unsigned(x) * to_unsigned(y);
+    let bits: Vec<_> = (0..width).map(|index| product.bit(u64::from(index))).collect();
+    model_bits_to_bv(&bits).expect("乘积截断位宽必须能用操作数的位向量类型表示")
+}
+
+binary_primop_copy!(
+    mul_fixed_bits,
+    "mul_bits".to_string(),
+    Val::Bits,
+    Val::Bits,
+    concrete_mul_bits,
+    Exp::Bvmul,
+    smt_sbits,
+    define_bitvector
+);
 
 binary_primop_copy!(
     xor_fixed_bits,

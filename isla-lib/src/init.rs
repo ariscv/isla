@@ -237,6 +237,17 @@ pub fn initialize_architecture<'ir, B: BV>(
             options.configure();
         }
     }
+    let mut replaced = 0;
+    for def in arch.iter_mut() {
+        if let Def::Fn(name, args, body) = def {
+            if let Some(replacement) = isa_config.function_replacements.get(name) {
+                assert_eq!(*args, replacement.args, "替换体形参必须与原函数一致：{}", symtab.to_str(*name));
+                body.clone_from(&replacement.body);
+                replaced += 1;
+            }
+        }
+    }
+    assert_eq!(replaced, isa_config.function_replacements.len(), "配置引用的替换函数必须有原始函数体");
     insert_monomorphize(arch);
     let primop_names = insert_primops(arch, &symtab, mode, isa_config);
 
@@ -384,6 +395,93 @@ PC = "0 : %i64"
             });
             assert_eq!(result.into_inner().unwrap(), Some((expected_return, expected_pc)));
         }
+    }
+
+    #[test]
+    fn configured_function_replacement_uses_fixed_width_product() {
+        let model = r#"
+            register zPC : %i64
+            val zmultiply : (%bool, %bv, %bv) -> %bv
+            fn zmultiply(zlow, za, zb) {
+                jump zlow goto 3;
+                return = 0x0f;
+                end;
+                return = 0x02;
+                end;
+            }
+        "#;
+        let replacement = r#"
+[function_replacements]
+multiply = """
+fn zmultiply(zlow, za, zb) {
+    jump zlow goto 3;
+    return = 0x0f;
+    end;
+    return = @bvmul(za, zb);
+    end;
+}
+"""
+"#;
+        assert_eq!(
+            run_configured_bits(model, replacement, "zmultiply", &[Val::Bool(true), bits(255), bits(2)]),
+            bits(254)
+        );
+        assert_eq!(
+            run_configured_bits(model, replacement, "zmultiply", &[Val::Bool(false), bits(255), bits(2)]),
+            bits(15)
+        );
+    }
+
+    fn bits(value: u64) -> Val<B64> {
+        Val::Bits(B64::new(value, 8))
+    }
+
+    fn run_configured_bits(model: &str, replacement: &str, function: &str, args: &[Val<B64>]) -> Val<B64> {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let mut symtab = Symtab::new();
+        let mut defs =
+            crate::ir_parser::IrParser::new().parse(&mut symtab, crate::ir_lexer::new_ir_lexer(model)).unwrap();
+        let function = symtab.lookup(function);
+        let type_info = IRTypeInfo::new(&defs);
+        let config = ISAConfig::<B64>::parse(
+            &format!(
+                r#"pc = "PC"
+assembler = "as"
+objdump = "objdump"
+nm = "nm"
+linker = "ld"
+[mmu]
+page_table_base = "0"
+page_size = "4096"
+s2_page_table_base = "0"
+s2_page_size = "4096"
+[threads]
+base = "0"
+top = "4096"
+stride = "4096"
+[symbolic_addrs]
+base = "4096"
+top = "8192"
+stride = "16"
+{replacement}
+"#
+            ),
+            None,
+            &symtab,
+            &type_info,
+        )
+        .unwrap();
+        let Initialized { shared_state, .. } =
+            initialize_architecture(&mut defs, symtab, type_info, &config, AssertionMode::Pessimistic, false);
+        let (params, ty, body) = &shared_state.functions[&function];
+        let state = TaskState::new();
+        let task = LocalFrame::new(function, params, ty, Some(args), body).task(TaskId::fresh(), &state);
+        let result = Mutex::new(None);
+        start_single(task, &shared_state, &result, &|_, _, execution, _, _, result| {
+            let Ok((Run::Finished(value), _)) = execution else { panic!("替换函数应正常返回位向量") };
+            *result.lock().unwrap() = Some(value);
+        });
+        result.into_inner().unwrap().unwrap()
     }
 
     #[test]

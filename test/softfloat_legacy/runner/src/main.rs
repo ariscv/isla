@@ -43,6 +43,7 @@ fn empty_config() -> ISAConfig<B64> {
         reset_constraints: Vec::new(),
         initial_constraints: Vec::new(),
         const_primops: HashMap::new(),
+        function_replacements: Default::default(),
         function_assumptions: Vec::new(),
         register_renames: HashMap::new(),
         ignored_registers: HashSet::new(),

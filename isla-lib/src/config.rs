@@ -43,8 +43,9 @@ use std::sync::Arc;
 use toml::Value;
 
 use crate::bitvector::BV;
-use crate::ir::{IRTypeInfo, Loc, Name, Reset, Symtab, URVal, Val};
+use crate::ir::{Def, IRTypeInfo, Instr, Loc, Name, Reset, Symtab, URVal, Val};
 use crate::ir_lexer::new_ir_lexer;
+use crate::ir_parser::DefParser;
 use crate::primop_util::symbolic_from_typedefs;
 use crate::smt::smtlib::Exp;
 use crate::smt_parser;
@@ -1352,6 +1353,49 @@ fn get_const_primops<B: BV>(
     }
 }
 
+/// 用配置中的 Jib 函数体替换同名模型函数，沿用原有函数签名。
+#[derive(Clone)]
+pub struct FunctionReplacement<B> {
+    pub(crate) args: Vec<Name>,
+    pub(crate) body: Vec<Instr<Name, B>>,
+}
+
+fn get_function_replacements<B: BV>(
+    config: &Value,
+    symtab: &Symtab,
+) -> Result<HashMap<Name, FunctionReplacement<B>>, String> {
+    let Some(replacements) = config.get("function_replacements") else {
+        return Ok(HashMap::new());
+    };
+    let replacements = replacements.as_table().ok_or("function_replacements 必须是 TOML 表")?;
+    let mut parsed = HashMap::new();
+    // 临时表沿用原有 ID。拒绝新符号，避免替换体的 ID 与模型符号表不一致。
+    let mut symbols = symtab.clone();
+    for (function, entry) in replacements {
+        let text = entry.as_str().ok_or_else(|| format!("{function} 的替换体必须是 Jib 函数"))?;
+        let Some(name) = symtab.get(&zencode::encode(function)) else {
+            continue;
+        };
+        let def = DefParser::new()
+            .parse(&mut symbols, new_ir_lexer(text))
+            .map_err(|error| format!("{function} 的替换体解析失败：{error}"))?;
+        let Def::Fn(target, args, body) = def else {
+            return Err(format!("{function} 的替换体必须是 Jib 函数"));
+        };
+        if target != name || symbols.symbol_count() != symtab.symbol_count() {
+            return Err(format!("{function} 的替换体函数名不符或引用了未知 IR 符号"));
+        }
+        if body.iter().any(|instr| match instr {
+            Instr::Jump(_, target, _) | Instr::Goto(target) => *target >= body.len(),
+            _ => false,
+        }) {
+            return Err(format!("{function} 的替换体含越界跳转"));
+        }
+        parsed.insert(name, FunctionReplacement { args, body });
+    }
+    Ok(parsed)
+}
+
 pub fn reset_to_toml_value<B: BV>(
     value: &Value,
     symtab: &Symtab<'_>,
@@ -2169,6 +2213,7 @@ pub struct ISAConfig<B> {
     pub initial_constraints: Vec<Exp<Loc<String>>>,
     /// 配置原语：分类随闭包保存，避免丢失配置值是否为 Uninit 的来源信息。
     pub const_primops: HashMap<String, (Reset<B>, crate::primop::Effect)>,
+    pub function_replacements: HashMap<Name, FunctionReplacement<B>>,
     /// Assumptions to use about function behaviour
     pub function_assumptions: Vec<(String, Vec<Option<Exp<Loc<String>>>>, Exp<Loc<String>>)>,
     /// Register synonyms to rename
@@ -2273,6 +2318,7 @@ impl<B: BV> ISAConfig<B> {
             reset_constraints: get_constraints(&config, "reset")?,
             initial_constraints: get_constraints(&config, "initial")?,
             const_primops: get_const_primops(&config, symtab, type_info)?,
+            function_replacements: get_function_replacements(&config, symtab)?,
             function_assumptions: Vec::new(),
             register_renames: get_register_renames(&config, symtab)?,
             ignored_registers: get_registers_set(&config, "ignore", symtab)?,
