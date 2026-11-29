@@ -23,6 +23,7 @@ mod parallel_errors;
 pub(super) mod prefix_commit;
 mod sequential_continuation;
 pub(super) mod specialize;
+mod top_level_continuation;
 
 /// 任一祖先区域拒绝时，随该次推演撤销失败任务的发布。
 pub(super) struct ArmErrorSink<'ir, 'task, B: BV> {
@@ -1987,6 +1988,11 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     {
         if let Some(continued) = sequential_continuation::try_join(
             condition, &base, tid, task_id, fraction, timeout, stop, sink, frame, state, shared, solver, info,
+        )? {
+            return Ok(continued);
+        }
+        if let Some(continued) = top_level_continuation::try_join(
+            &region, condition, tid, task_id, fraction, timeout, stop, sink, frame, state, shared, solver, info,
         )? {
             return Ok(continued);
         }

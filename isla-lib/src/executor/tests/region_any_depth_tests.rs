@@ -462,7 +462,7 @@ fn outer_join_merges_equivalent_fragments_to_fewest_paths() {
                 let mut limits = strategy.limits();
                 limits.merge_concrete_values = false;
                 let merged = run(limits, reverse);
-                let expect = if different { 4 } else { 2 };
+                let expect = 1;
                 assert_eq!(equivalent_paths(&plain, &merged, 2, true), (4, expect), "{strategy:?}，逆序 {reverse}");
                 equivalent_register_paths(&plain, &merged, 2);
                 for path in &merged {
