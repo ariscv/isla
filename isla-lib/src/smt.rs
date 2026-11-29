@@ -4175,6 +4175,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn check_sat_with_strategy(&mut self, exp: &Exp<Sym>, info: SourceLoc, purpose: query::QueryPurpose) -> SmtResult {
+        self.check_sat_with_target(exp, info, purpose, None)
+    }
+
+    fn check_sat_with_target(
+        &mut self,
+        exp: &Exp<Sym>,
+        info: SourceLoc,
+        purpose: query::QueryPurpose,
+        target: Option<Ast<'ctx>>,
+    ) -> SmtResult {
         let label = match purpose {
             query::QueryPurpose::General | query::QueryPurpose::EntryBranchFeasibility => "general",
             query::QueryPurpose::RangeProof => "range_proof",
@@ -4217,7 +4227,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 先做无上下文的等价化简，恒假目标不必反复求解整个路径。
         // 恒真目标仍检查当前断言集，不能把不可满足的路径当作 Sat。
         let translation = WorkTimer::start(WorkKind::TargetTranslate);
-        let mut ast = self.translate_exp(exp);
+        let mut ast = target.unwrap_or_else(|| self.translate_exp(exp));
         if !ast.simplify() {
             return SmtResult::Error(SmtError::ProgramStopped);
         }
