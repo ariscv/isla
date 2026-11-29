@@ -441,7 +441,7 @@ impl<'ctx> Ast<'ctx> {
         self.substitute_many(&[old.z3_ast], &[new.z3_ast])
     }
 
-    fn substitute_many(&self, old: &[Z3_ast], new: &[Z3_ast]) -> Option<Self> {
+    pub(super) fn substitute_many(&self, old: &[Z3_ast], new: &[Z3_ast]) -> Option<Self> {
         if old.is_empty() {
             return Some(self.clone());
         }

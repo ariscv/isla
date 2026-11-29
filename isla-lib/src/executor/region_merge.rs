@@ -1155,6 +1155,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                         frame.pc + 1,
                         arm_task_entry,
                         None,
+                        &mut [],
                         region,
                         depth,
                         mode,
@@ -1696,6 +1697,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     fallthrough: usize,
     arm_task_entry: Option<parallel_arms::Entry<'_, B>>,
     consumer: Option<ConsumerRetry>,
+    exit_slices: &mut [LoopExitSlice],
     region: Arc<Region>,
     depth: usize,
     mode: MergeMode,
@@ -1952,6 +1954,18 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             solver, info,
         )? {
             return Ok(result);
+        }
+    }
+    if !exit_slices.is_empty() {
+        for arrival in arms.iter().flatten() {
+            loop_control::record_exit_arrival(exit_slices, arrival);
+        }
+        if diagnostics::detail_enabled() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"kind":"loop_exit_arrivals","function":shared.symtab.to_str(base.function_name),
+                "entry":region.branch_pc,"exit":format!("{:?}",region.join),"slices":exit_slices.iter().filter(|s| s.reach.is_some()).count()})
+            );
         }
     }
     let result = finish_arrivals(
@@ -2903,6 +2917,11 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         && crate::config::RegionOptions::current().partial_commit_retry_operand
         && !matches!(&retry, ConsumerRetry::Operand { split: Some(_), .. });
     let deferred = control && solver.defer_region_checks() && !solver.region_queries_deferred();
+    let mut slices = candidate
+        .loop_control_retry
+        .as_ref()
+        .filter(|_| deferred && solver.validates_candidates())
+        .map_or_else(Vec::new, |retry| retry.exit_slices(solver));
     let execute = |solver: &mut Solver<B>| {
         let output = execute_region(
             condition,
@@ -2910,6 +2929,7 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
             pc,
             None,
             Some(retry),
+            &mut slices,
             region,
             depth,
             mode,
@@ -2949,9 +2969,12 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         Ok(output)
     };
     let execution = if deferred { solver.with_deferred_region_queries(execute) } else { execute(solver) };
+    let multi_slice = slices.iter().filter(|slice| slice.reach.is_some()).count() > 1;
     let execution = match execution {
         Ok(output) if deferred && !matches!(output, RegionResult::Dead | RegionResult::VerifiedPrefix(_)) => {
-            let checked = if solver.validates_candidates() && solver.coi_query_slicing_enabled() {
+            let checked = if multi_slice {
+                Some(solver.check_loop_slice_exit(&slices, info))
+            } else if solver.validates_candidates() && solver.coi_query_slicing_enabled() {
                 let mut symbols = Default::default();
                 candidate.collect_symbolic_variables(&mut symbols);
                 for arrival in &candidate.region_arrivals {
@@ -3049,6 +3072,13 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         solver,
         info,
     );
+    if multi_slice && diagnostics::detail_enabled() {
+        eprintln!(
+            "{}",
+            serde_json::json!({"type":"ls_region_delivery","entry":pc,"pc":frame.pc,
+            "function":shared.symtab.to_str(frame.function_name)})
+        );
+    }
     match result {
         RegionResult::Merged => {
             frame.pending_retry_operand = None;

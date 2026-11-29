@@ -224,7 +224,7 @@ pub(super) fn segment_boundary_frame(flag: Sym) -> LocalFrame<'static, B64> {
         mode: crate::config::MergeMode::Adaptive,
         origin: (function, 0, info),
         handles_loop_branches: false,
-        local_control_slice: Some(ControlSlice { function, depth: 0, head: 0, info }),
+        local_control_slice: Some(ControlSlice { function, depth: 0, head: 0, info, index: None }),
         pending_branch: None,
         verified_prefix: None,
     });
@@ -316,4 +316,31 @@ fn loop_back_edge_abbreviates_written_register_values() {
             assert_eq!(values, [bits(7)]);
         }
     }
+}
+
+#[test]
+fn loop_slice_reunites_arrivals_by_original_index() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let select = solver.declare_const(smtlib::Ty::Bool, info);
+    let path = solver.declare_const(smtlib::Ty::Bool, info);
+    let first = Var(select);
+    let second = Not(Box::new(first.clone()));
+    let left = and(first.clone(), Var(path));
+    let right = and(first.clone(), Not(Box::new(Var(path))));
+    let mut slices = [&first, &second].map(|g| solver.loop_exit_slice(g, &HashMap::new()));
+    let arrival = |index, guard| {
+        let mut frame = segment_boundary_frame(select);
+        frame.region_execution.as_mut().unwrap().local_control_slice.as_mut().unwrap().index = Some(index);
+        cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap().guard = Some(guard);
+        frame
+    };
+    record_exit_arrival(&mut slices, &arrival(0, left.clone()));
+    record_exit_arrival(&mut slices, &arrival(0, right.clone()));
+    assert_eq!(slices[0].reach, Some(Or(Box::new(left), Box::new(right))));
+    assert!(slices[1].reach.is_none(), "两个到达帧仍属于同一片");
+    record_exit_arrival(&mut slices, &arrival(1, second.clone()));
+    assert_eq!(slices[1].reach, Some(second));
 }

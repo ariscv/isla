@@ -870,3 +870,48 @@ fn deferred_tag_obligation_uses_frozen_guard_and_keeps_assertion() {
         });
     });
 }
+
+#[test]
+fn loop_slice_exit_matches_complete_query_and_model() {
+    in_default_process("loop_slice_exit_matches_complete_query_and_model", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for all_dead in [false, true] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let selector = solver.declare_const(smtlib::Ty::Bool, info);
+            let common = solver.declare_const(smtlib::Ty::Bool, info);
+            let normal = solver.declare_const(smtlib::Ty::Bool, info);
+            solver.assert(Var(common));
+            solver.start_transaction();
+            let guard = Var(selector);
+            let other = Not(Box::new(guard.clone()));
+            let slices = [&guard, &other].map(|g| {
+                let mut slice = solver.loop_exit_slice(g, &HashMap::new());
+                slice.reach = Some(And(Box::new(g.clone()), Box::new(Var(normal))));
+                slice
+            });
+            solver.start_transaction_with_guard(Some(guard));
+            solver.assert(Not(Box::new(Var(common))));
+            solver.commit_transaction();
+            solver.start_transaction_with_guard(Some(other));
+            solver.assert_region_exit(Var(normal));
+            if all_dead {
+                solver.assert(Not(Box::new(Var(normal))));
+            }
+            solver.commit_transaction();
+            let tx = solver.start_transaction();
+            let original = solver.check_sat(info);
+            solver.rollback_transaction(tx);
+            assert_eq!(original, if all_dead { Unsat } else { Sat });
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_loop_slice_exit(&slices, info), original);
+            assert_eq!(z3_timeout::test_query_count() - before, 2);
+            if !all_dead {
+                let mut model = solver.take_stashed_model().expect("整组可行必须交出已核验的模型");
+                for (sym, expected) in [(selector, false), (common, true), (normal, true)] {
+                    assert_eq!(model.get_var(sym).unwrap().unwrap_exp(), Bool(expected));
+                }
+            }
+        }
+    });
+}

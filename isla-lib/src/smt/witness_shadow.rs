@@ -585,6 +585,32 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
+    fn install_witness(&mut self, mut model: ModelCopy<'ctx>) {
+        self.clear_stashed_model();
+        self.stashed_model = Some(model.model);
+        self.shadow_witnesses.remember(model.model);
+        model.model = std::ptr::null_mut();
+        self.knowledge.sat = true;
+        self.last_check_sat = true;
+        self.asserts_since_check = 0;
+    }
+
+    pub(super) fn accept_loop_exit_model(&mut self, query: Z3_solver, premises: &Ast<'ctx>) -> SmtResult {
+        unsafe {
+            let raw = Z3_solver_get_model(self.ctx.z3_ctx, query);
+            assert!(!raw.is_null(), "可满足的出口片必须提供求解模型");
+            Z3_model_inc_ref(self.ctx.z3_ctx, raw);
+            let model = ModelCopy { ctx: self.ctx, model: raw };
+            let verified = evaluate_bool(self.ctx, model.model, premises.z3_ast, true);
+            if crate::executor::program_control::stopping() {
+                return Error(SmtError::ProgramStopped);
+            }
+            assert_eq!(verified, Some(true), "出口片模型必须满足原整组前提和到达守卫");
+            self.install_witness(model);
+            Sat
+        }
+    }
+
     pub(super) fn depth0_probe(
         &self,
         assumptions: &[Z3_ast],
@@ -617,16 +643,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let (evaluation, model) = self.with_witness_terms(self.z3_solver, assumptions, |terms| {
             self.shadow_witnesses.prove(terms, depth0 && entry_branch)
         });
-        let Some(mut model) = model else {
+        let Some(model) = model else {
             return false;
         };
-        self.clear_stashed_model();
-        self.stashed_model = Some(model.model);
-        self.shadow_witnesses.remember(model.model);
-        model.model = std::ptr::null_mut();
-        self.knowledge.sat = true;
-        self.last_check_sat = true;
-        self.asserts_since_check = 0;
+        self.install_witness(model);
         if let Some(metadata) = metadata {
             eprintln!("{}", serde_json::json!({"kind":"region_witness_fast","query":metadata,"evaluation":evaluation}));
         }
@@ -658,7 +678,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 }
 
-unsafe fn owned_ast(ctx: &Context, ast: Z3_ast) -> Ast<'_> {
+pub(super) unsafe fn owned_ast(ctx: &Context, ast: Z3_ast) -> Ast<'_> {
     Z3_inc_ref(ctx.z3_ctx, ast);
     Ast { ctx, z3_ast: ast }
 }
