@@ -288,6 +288,7 @@ fn ground_call_site_timings() {
         let joint = timed(
             "narrow",
             Box::new(|| {
+                let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
                 values
                     .iter()
                     .map(|v| {
@@ -305,6 +306,7 @@ fn ground_call_site_timings() {
                                         &mut rewrites::InputDependencies::new(
                                             replacements.iter().map(|&(from, _)| from).enumerate(),
                                         ),
+                                        &mut subgraphs,
                                     )
                                     .unwrap()
                                     .1

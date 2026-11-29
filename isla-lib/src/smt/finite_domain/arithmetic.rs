@@ -894,6 +894,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             // 复用最近一组符号的判定，定义版本或活动前缀变化后会重新初始化。
             let mut last_inputs = Vec::new();
             let mut candidate_dependencies = HashMap::new();
+            let mut subgraphs = rewrites::SubgraphRewrites::new(self.ctx);
             let completed = graph.visit(&root, None, |value, stack, assignments, evaluated| {
                 // 此组合已无法满足目标，路径约束只会继续缩小可行域。
                 if skip_false && value.clone().structural_bool() == Some(false) {
@@ -951,7 +952,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 if !free_replacements.is_empty()
                     && bindings.iter().any(|binding| {
                         let Some((_, truth, fact)) =
-                            rewrites.narrow(&free_replacements, binding, &mut binding_dependencies)
+                            rewrites.narrow(&free_replacements, binding, &mut binding_dependencies, &mut subgraphs)
                         else {
                             return false;
                         };
@@ -997,13 +998,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         let substituted = if relevant.is_empty() {
                             Some((original.clone(), None))
                         } else {
-                            rewrites.substitute_subgraphs(original, relevant, inputs, true)
+                            subgraphs.substitute(original, relevant, inputs, true)
                         };
                         substituted.map(|(fact, folded)| {
                             (fact.z3_ast == original.z3_ast, folded.or_else(|| fact.get_bool_value()), fact)
                         })
                     } else {
-                        rewrites.narrow(relevant, original, inputs)
+                        rewrites.narrow(relevant, original, inputs, &mut subgraphs)
                     };
                     let Some((unchanged, mut truth, mut fact)) = narrowed else { return false };
                     reuse_witness &= unchanged;

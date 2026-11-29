@@ -86,7 +86,9 @@ fn joint_sparse_rebuild_preserves_simultaneous_pairs_and_binders() {
     let rewrites = rewrites::Rewrites::new(&ctx);
     PROJECT_SUBSTITUTIONS.set(0);
     let mut deps = rewrites::InputDependencies::new(pairs.iter().map(|&(from, _)| from).enumerate());
-    let actual: Vec<_> = roots.iter().map(|root| rewrites.narrow(&pairs, root, &mut deps).unwrap()).collect();
+    let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
+    let actual: Vec<_> =
+        roots.iter().map(|root| rewrites.narrow(&pairs, root, &mut deps, &mut subgraphs).unwrap()).collect();
     let calls = PROJECT_SUBSTITUTIONS.get();
     PROJECT_SUBSTITUTIONS.set(0);
     for (root, (unchanged, truth, actual)) in roots.iter().zip(actual) {
@@ -284,7 +286,7 @@ fn compare_joint<'ctx>(
     let pairs: Vec<_> = replacements.iter().map(|(a, b)| (a.z3_ast, b.z3_ast)).collect();
     if let Some(rewrites) = rewrites {
         let mut deps = rewrites::InputDependencies::new(pairs.iter().map(|&(source, _)| source).enumerate());
-        rewrites.narrow(&pairs, &original, &mut deps).unwrap()
+        rewrites.narrow(&pairs, &original, &mut deps, &mut rewrites::SubgraphRewrites::new(solver.ctx)).unwrap()
     } else {
         reference_narrow(&original, &pairs)
     }
@@ -443,7 +445,8 @@ fn narrow_folds_decided_disjunct_among_symbolic_operands() {
         let mut deps = rewrites::InputDependencies::new([(0, anchor.z3_ast)].into_iter());
         let (unchanged, truth, residual) = reference_narrow(&original, &pairs);
         AST_SIMPLIFY_CALLS.set(0);
-        let (new_unchanged, new_truth, new_residual) = rewrites.narrow(&pairs, &original, &mut deps).unwrap();
+        let (new_unchanged, new_truth, new_residual) =
+            rewrites.narrow(&pairs, &original, &mut deps, &mut rewrites::SubgraphRewrites::new(&ctx)).unwrap();
         assert_eq!((new_unchanged, new_truth, new_residual.z3_ast), (unchanged, truth, residual.z3_ast));
         if n == 1 {
             assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "代入后已成立的析取应直接得到真");
@@ -468,7 +471,8 @@ fn narrow_reuses_decided_boolean_subgraphs_below_nested_guards() {
         let guard = shared.mk_or(&free.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 32 + i)));
         let (unchanged, truth, expected) = reference_narrow(&guard, &pairs);
         AST_SIMPLIFY_CALLS.set(0);
-        let (same, actual, residual) = rewrites.narrow(&pairs, &guard, &mut deps).unwrap();
+        let (same, actual, residual) =
+            rewrites.narrow(&pairs, &guard, &mut deps, &mut rewrites::SubgraphRewrites::new(&ctx)).unwrap();
         assert_eq!((same, actual, residual.z3_ast), (unchanged, truth, expected.z3_ast));
         assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "同组断言应共享子式的真值");
     }
@@ -578,4 +582,44 @@ fn loop_slice_branch_projection_skips_incompatible_assertion_and_restores_it() {
     });
     assert_eq!(solver.check_sat_with(&And(Box::new(eq(n, 2)), Box::new(eq(x, 2))), info), Sat);
     assert_eq!(solver.check_sat_with(&And(Box::new(eq(n, 1)), Box::new(eq(x, 2))), info), Unsat);
+}
+
+#[test]
+fn joint_rewrites_keep_shared_descendants_across_the_old_cache_limit() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let symbol = solver.declare_bitvector(32, SourceLoc::unknown());
+    let input = solver.translate_exp(&Var(symbol));
+    let value = Ast::mk_bv_u64(&ctx, 32, 7);
+    let leaf_count = 32_769;
+    let mut level: Vec<_> = (0..leaf_count).map(|i| input.mk_bvadd(&Ast::mk_bv_u64(&ctx, 32, i))).collect();
+    while level.len() > 1 {
+        level = level
+            .chunks(2)
+            .map(|pair| match pair {
+                [a, b] => a.mk_bvadd(b),
+                [a] => a.clone(),
+                _ => unreachable!(),
+            })
+            .collect();
+    }
+    let shared = &level[0];
+    let roots: Vec<_> = (1..=3).map(|i| shared.mk_eq(&Ast::mk_bv_u64(&ctx, 32, i))).collect();
+    let replacements = [(input.z3_ast, value.z3_ast)];
+    let mut dependencies = rewrites::InputDependencies::new([(0, input.z3_ast)].into_iter());
+    let mut rewrites = rewrites::SubgraphRewrites::new(&ctx);
+    let mut expected_residual = Ast::mk_bool(&ctx, true);
+    let mut actual_residual = expected_residual.clone();
+    SUBGRAPH_REBUILDS.set(0);
+    for root in &roots {
+        let expected = root.substitute_many(&[input.z3_ast], &[value.z3_ast]).unwrap();
+        let (actual, truth) = rewrites.substitute(root, &replacements, &mut dependencies, false).unwrap();
+        assert_eq!(actual.z3_ast, expected.z3_ast);
+        assert_eq!(truth, None);
+        expected_residual = expected_residual.mk_and(&expected);
+        actual_residual = actual_residual.mk_and(&actual);
+    }
+    assert_eq!(actual_residual.z3_ast, expected_residual.z3_ast);
+    let unique = 2 * leaf_count as usize - 1 + roots.len();
+    assert_eq!(SUBGRAPH_REBUILDS.get(), unique, "同一证明内每个唯一键只重算一次");
 }
