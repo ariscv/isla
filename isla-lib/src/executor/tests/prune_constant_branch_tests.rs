@@ -136,3 +136,76 @@ fn prune_constant_skip_checks() {
 fn prune_constant_disabled() {
     run_case(false, true, false, false);
 }
+
+#[test]
+fn store_admission_uses_current_readonly_boolean_argument() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let mut shared = empty_shared_state();
+    let function = shared.symtab.intern("zguarded_effect_store");
+    let effect = shared.symtab.intern("zopaque_effect_in_reserved_store");
+    let effect_body = Box::leak(
+        vec![
+            Instr::PrimopReset(
+                Loc::Id(RETURN),
+                Arc::new(|_, _, _| Ok(Val::Bool(false))),
+                primop::Effect::WritesState,
+                None,
+                info(),
+            ),
+            Instr::End,
+        ]
+        .into_boxed_slice(),
+    );
+    shared.functions.insert(effect, (Vec::new(), &Ty::Bool, effect_body));
+    let reservation = test_name(2999);
+    let gate = test_name(900);
+    let body = vec![
+        Instr::Jump(Exp::Id(gate), 3, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(8),
+        Instr::Jump(Exp::Id(reservation), 6, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::Goto(8),
+        Instr::Call(Loc::Id(RETURN), false, effect, Vec::new(), info()),
+        Instr::Goto(8),
+        Instr::End,
+    ];
+    let template = make_frame(body);
+    shared.functions.insert(function, (vec![(reservation, &Ty::Bool), (gate, &Ty::Bool)], &Ty::Bool, template.instrs));
+    let mut limits = ExecutionLimits::default().with_path_merging(true);
+    limits.defer_call_effect_checks = false;
+    let state = TaskState::new().with_execution_limits(limits);
+    let queue = Worker::new_lifo();
+    let sink = SingleForkSink { queue: &queue };
+    let context = Context::new(Config::new());
+    for value in [Some(true), None, Some(false), Some(true), Some(false)] {
+        let mut solver = Solver::new(&context);
+        let condition = solver.declare_const(smtlib::Ty::Bool, info());
+        let res = value.map(Val::Bool).unwrap_or_else(|| Val::Symbolic(solver.declare_const(smtlib::Ty::Bool, info())));
+        let mut frame = template.clone();
+        frame.function_name = function;
+        frame.vars_mut().insert(reservation, UVal::Init(res));
+        frame.vars_mut().insert(gate, UVal::Init(Val::Symbolic(condition)));
+        let result = region_merge::try_region(
+            condition,
+            3,
+            0,
+            TaskId::fresh(),
+            &mut Fraction::one(),
+            PathTimeout::unlimited(),
+            None,
+            &sink,
+            &mut frame,
+            &state,
+            &shared,
+            &mut solver,
+            info(),
+        )
+        .unwrap();
+        assert_eq!(
+            matches!(result, region_merge::RegionResult::Merged),
+            value == Some(false),
+            "准入必须使用本次调用的只读布尔形参 {value:?}"
+        );
+    }
+}
