@@ -4198,6 +4198,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             && (!self.ordinary_region_resume_queries || matches!(purpose, query::QueryPurpose::BooleanProof))
         {
             if matches!(purpose, query::QueryPurpose::BooleanProof) {
+                // 重算同一条件可以产生新符号。惰性作用域保存进入臂时的原生表达式，
+                // 两者互为否定时可直接判死，出口仍负责认证当前路径。
+                let mut guards = self.transaction_condition_scopes.iter().rev().flatten().peekable();
+                if guards.peek().is_some() {
+                    let opposite = self.translate_exp(exp).mk_not();
+                    if guards.any(|guard| unsafe { Z3_is_eq_ast(self.ctx.z3_ctx, guard.z3_ast, opposite.z3_ast) }) {
+                        return Unsat;
+                    }
+                }
                 // 有限域只能证明目标不可满足，目标恒真仍不能证明路径可满足。
                 if self
                     .finite_domain_bool(exp)
