@@ -108,6 +108,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             }
                         }
                     }
+                    record_joint_residual(&residual);
                     if possible && residual.structural_bool() != Some(false) && !accept(value, exact || reuse_witness) {
                         return Some(());
                     }

@@ -79,14 +79,23 @@ fn resolve_guard<'a, 'prefix: 'a, B: BV>(mut exp: &'a Exp<Sym>, prefix: &PathCon
     }
 }
 
+fn direct_inputs(exp: &Exp<Sym>) -> Box<[Sym]> {
+    exp.subexpressions()
+        .filter_map(|exp| match exp {
+            Exp::Var(sym) => Some(*sym),
+            _ => None,
+        })
+        .collect()
+}
+
 /// 赋值的符号在表中预置为真。只在原始定义上查找指向这些符号的依赖。
 fn definition_uses_input<B: BV>(sym: Sym, prefix: &PathConditions<'_, B>, memo: &mut HashMap<Sym, bool>) -> bool {
     if let Some(&depends) = memo.get(&sym) {
         return depends;
     }
-    enum Step {
+    enum Step<'a> {
         Visit(Sym),
-        Resolve(Sym, HashSet<Sym, ahash::RandomState>),
+        Resolve(Sym, &'a [Sym]),
     }
     let mut pending = vec![Step::Visit(sym)];
     let mut visiting = HashSet::new();
@@ -96,12 +105,11 @@ fn definition_uses_input<B: BV>(sym: Sym, prefix: &PathConditions<'_, B>, memo: 
                 if memo.contains_key(&current) {
                     continue;
                 }
-                let Some(definition) = prefix.definition(current) else {
+                let Some(inputs) = prefix.definition_inputs(current) else {
                     memo.insert(current, false);
                     continue;
                 };
                 assert!(visiting.insert(current), "有限域投影的定义链含环：{current:?}");
-                let inputs = definition.variables();
                 let resolve = pending.len();
                 pending.extend(inputs.iter().filter(|input| !memo.contains_key(*input)).copied().map(Step::Visit));
                 pending.insert(resolve, Step::Resolve(current, inputs));

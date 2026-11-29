@@ -1043,6 +1043,89 @@ fn joint_rejects_inconsistent_derived_guards_before_rewriting_path() {
 }
 
 #[test]
+fn joint_prunes_definitions_and_assertions_for_each_assignment() {
+    use super::arithmetic::{JOINT_RESIDUALS, JOINT_SOURCE_VISITS};
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, loc);
+    let branch = solver.declare_const(Ty::Bool, loc);
+    let other = solver.declare_bitvector(8, loc);
+    let unknown = solver.declare_bitvector(8, loc);
+    solver.assert(Or(Box::new(equal(x, 1)), Box::new(equal(x, 2))));
+    solver.assert(Or(Box::new(equal(other, 9)), Box::new(equal(other, 10))));
+    let offset = |sym| Bvadd(Box::new(Var(sym)), Box::new(bits64(1, 8)));
+    let mut tail = unknown;
+    for n in 1..=48 {
+        tail = solver.define_bitvector(offset(tail), loc);
+        solver.assert(Or(Box::new(equal(x, 0)), Box::new(not(equal(tail, n)))));
+        solver.assert(not(equal(tail, n + 64)));
+    }
+    let related = solver.define_bitvector(offset(x), loc);
+    let abbreviated = solver.abbreviate_value(related, loc).unwrap();
+    solver.assert(not(equal(abbreviated, 3)));
+    let expr = Ite(Box::new(Var(branch)), Box::new(Var(x)), Box::new(Var(other)));
+    let outcomes = |reference| {
+        let prefix = PathConditions::new(&solver).unwrap();
+        JOINT_RESIDUALS.set(Some(Vec::new()));
+        let mut result = Vec::new();
+        let collect = |mut value: Ast, certified| {
+            result.push((value.finite_bits().unwrap(), certified));
+            true
+        };
+        if reference {
+            solver.reference_combined_values(&prefix, &expr, collect).unwrap();
+        } else {
+            solver.combined_values(&prefix, &expr, collect).unwrap();
+        }
+        (result, JOINT_RESIDUALS.take().unwrap())
+    };
+    let expected = outcomes(true);
+    assert!(expected.0.contains(&(bits64(9, 8), false)), "未赋值的一臂仍有普通断言残余");
+    assert!(!expected.0.iter().any(|(value, _)| *value == bits64(2, 8)), "相关缩写必须排除候选");
+    PROJECT_DEFINITION_VISITS.set(0);
+    JOINT_SOURCE_VISITS.set(0);
+    assert_eq!(outcomes(false), expected);
+    let counts = (PROJECT_DEFINITION_VISITS.get(), JOINT_SOURCE_VISITS.get());
+    eprintln!("联合投影访问定义及代入普通断言 {counts:?}");
+    assert!(solver.finite_domain_predicate_impossible(&Eq(Box::new(expr), Box::new(bits64(2, 8)))));
+    assert!(counts.0 <= 4 && counts.1 <= 51, "只展开相关定义，未赋值的一臂跳过普通断言代入");
+}
+
+#[test]
+fn joint_definition_dependencies_follow_rollback() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, loc);
+    let y = solver.declare_bitvector(8, loc);
+    solver.assert(Or(Box::new(equal(x, 1)), Box::new(equal(x, 2))));
+    let reused = solver.fresh();
+    for (input, rejected) in [(y, false), (x, true), (y, false)] {
+        let tx = solver.start_transaction();
+        solver.add(Def::DefineConst(reused, Bvadd(Box::new(Var(input)), Box::new(bits64(1, 8)))));
+        let abbreviation = solver.abbreviate_value(reused, loc).unwrap();
+        solver.assert(not(equal(abbreviation, 3)));
+        let prefix = PathConditions::new(&solver).unwrap();
+        let mut dependencies = HashMap::from([(x, true)]);
+        assert_eq!(definition_uses_input(abbreviation, &prefix, &mut dependencies), rejected);
+        let mut values = Vec::new();
+        solver
+            .combined_values(&prefix, &Var(x), |mut value, _| {
+                values.push(value.finite_bits().unwrap());
+                true
+            })
+            .unwrap();
+        assert_eq!(values.contains(&bits64(2, 8)), !rejected);
+        solver.rollback_transaction(tx);
+    }
+}
+
+#[test]
 fn joint_nested_anchors_match_reference_across_partial_assignments() {
     use Exp::*;
     configure_tastic(Tactic::Qfaufbv);

@@ -103,6 +103,7 @@ pub(in crate::smt) struct PrefixIndex<'ctx> {
     pub(super) arm_facts: RefCell<ArmFacts>,
     pub(super) layouts: HashMap<Sym, ScalarLayout>,
     symbols: ahash::AHashMap<Sym, Position>,
+    definition_inputs: ahash::AHashMap<Sym, Box<[Sym]>>,
     abbreviations: HashMap<Sym, Position>,
     symbol_upper_bounds: RefCell<HashMap<Sym, ScalarUpperBound>>,
     rebindings: usize,
@@ -265,6 +266,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             arm_facts: Default::default(),
             layouts: Default::default(),
             symbols: Default::default(),
+            definition_inputs: Default::default(),
             abbreviations: Default::default(),
             symbol_upper_bounds: Default::default(),
             rebindings: 0,
@@ -300,6 +302,9 @@ impl<'ctx> PrefixIndex<'ctx> {
         if let Some((sym, boolean)) = binding(event) {
             if let std::collections::hash_map::Entry::Vacant(entry) = self.symbols.entry(sym) {
                 entry.insert(position);
+                if let Event::Smt(Def::DefineConst(_, exp), ..) = event {
+                    assert!(self.definition_inputs.insert(sym, direct_inputs(exp)).is_none());
+                }
                 if super::scalar::enabled() {
                     let layout = match event {
                         Event::Smt(Def::DeclareConst(_, Ty::BitVec(width)), ..) => Some(ScalarLayout::full(*width)),
@@ -320,8 +325,11 @@ impl<'ctx> PrefixIndex<'ctx> {
             }
         } else if let Event::Smt(Def::Assert(exp), attrs, _) = event {
             if attrs.is_abbreviation() {
-                let (symbol, _) = abbreviation_parts(exp);
+                let (symbol, value) = abbreviation_parts(exp);
                 assert!(self.abbreviations.insert(symbol, position).is_none());
+                if attrs.is_value_abbreviation() {
+                    assert!(self.definition_inputs.insert(symbol, direct_inputs(value)).is_none());
+                }
             }
             // 缓冲断言可能在提交时套上臂守卫。只登记已发布的公式。
             if segment != BUFFERED {
@@ -383,6 +391,10 @@ impl<'ctx> PrefixIndex<'ctx> {
                 if attrs.is_abbreviation() {
                     let (symbol, _) = abbreviation_parts(exp);
                     self.abbreviations.remove(&symbol);
+                    if attrs.is_value_abbreviation() {
+                        self.definition_inputs.remove(&symbol).expect("值缩写必须已登记直接输入");
+                        removed_binding = true;
+                    }
                 }
             }
             if let Some((sym, _)) = binding(event) {
@@ -393,6 +405,9 @@ impl<'ctx> PrefixIndex<'ctx> {
                 let first = self.symbols[&sym];
                 if first == Position(segment, index) {
                     self.symbols.remove(&sym);
+                    if matches!(event, Event::Smt(Def::DefineConst(..), ..)) {
+                        self.definition_inputs.remove(&sym).expect("定义必须已登记直接输入");
+                    }
                     if !publishing {
                         self.joined_choices.remove(&sym);
                     }
@@ -599,6 +614,8 @@ impl<'ctx> PrefixIndex<'ctx> {
                 })
                 .sum::<usize>()
             + map_bytes::<Sym, Position>(self.symbols.capacity())
+            + map_bytes::<Sym, Box<[Sym]>>(self.definition_inputs.capacity())
+            + self.definition_inputs.values().map(|inputs| std::mem::size_of_val(&**inputs)).sum::<usize>()
             + map_bytes::<Sym, ScalarUpperBound>(self.symbol_upper_bounds.borrow().capacity())
             + self
                 .symbol_upper_bounds
@@ -671,6 +688,10 @@ impl<'a, B: BV> PathConditions<'a, B> {
     pub(super) fn known_choice(&self, solver: &Solver<'_, B>, guard: &Exp<Sym>) -> Option<bool> {
         let mut facts = self.index.arm_facts.borrow_mut();
         facts.choice(guard, solver, self)
+    }
+
+    pub(super) fn definition_inputs(&self, sym: Sym) -> Option<&'a [Sym]> {
+        self.index.definition_inputs.get(&sym).map(Box::as_ref)
     }
 
     pub(super) fn definition(&self, sym: Sym) -> Option<&'a Exp<Sym>> {

@@ -11,8 +11,21 @@ const SCALAR_PROOF_DEPTH: usize = 128;
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static JOINT_RESIDUALS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    pub(super) static JOINT_SOURCE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static COMBINED_VALUES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+#[cfg(test)]
+fn record_joint_residual(residual: &Ast<'_>) {
+    JOINT_RESIDUALS.with_borrow_mut(|rows| {
+        if let Some(rows) = rows {
+            rows.push(unsafe {
+                CStr::from_ptr(Z3_ast_to_string(residual.ctx.z3_ctx, residual.z3_ast)).to_string_lossy().into_owned()
+            });
+        }
+    });
+}
+
 #[derive(Default)]
 struct Evaluated<'ctx> {
     values: HashMap<*const Expression, Ast<'ctx>>,
@@ -854,12 +867,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let exp = exp.as_ref();
                 let is_guard = *is_guard;
                 let mask = dependencies.mask(ast.z3_ast, ast.ctx.z3_ctx)?;
+                let inputs = direct_inputs(exp);
                 let depends = !stage1
                     || mask != 0
-                    || exp
-                        .variables()
-                        .into_iter()
-                        .any(|sym| definition_uses_input(sym, prefix, &mut source_dependencies));
+                    || inputs.iter().any(|&sym| definition_uses_input(sym, prefix, &mut source_dependencies));
                 if !depends && !batch_refutation {
                     match prefix.index.rewrites.for_assertion(is_guard).simplified(ast.clone()).0 {
                         Some(true) => continue,
@@ -867,7 +878,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         None => (),
                     }
                 }
-                relevant_facts.push((exp, ast, mask, depends, is_guard));
+                relevant_facts.push((exp, inputs, ast, mask, depends, is_guard));
             }
             let mut negative_atoms = Vec::new();
             let mut literals = HashMap::new();
@@ -878,6 +889,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 literals.insert(negative.z3_ast, (sym, false));
                 negative_atoms.push(negative);
             }
+            // 同一组已赋值符号的依赖只取决于原定义，与具体值无关。只在当前证明内
+            // 复用最近一组符号的判定，定义版本或活动前缀变化后会重新初始化。
+            let mut last_inputs = Vec::new();
+            let mut candidate_dependencies = HashMap::new();
             let completed = graph.visit(&root, None, |value, stack, assignments, evaluated| {
                 // 此组合已无法满足目标，路径约束只会继续缩小可行域。
                 if skip_false && value.clone().structural_bool() == Some(false) {
@@ -944,17 +959,24 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 {
                     return true;
                 }
+                let mut assigned_inputs: Vec<_> = projected.keys().copied().collect();
+                assigned_inputs.sort_unstable_by_key(|sym| sym.as_u32());
+                if assigned_inputs != last_inputs {
+                    candidate_dependencies.clear();
+                    candidate_dependencies.extend(assigned_inputs.iter().map(|&sym| (sym, true)));
+                    last_inputs = assigned_inputs;
+                }
                 let mut residual = Ast::mk_bool(self.ctx, true);
                 let mut assignments_by_literal = HashMap::new();
                 let mut exact = true;
                 let mut reuse_witness = self.has_stashed_model() && bindings.is_empty();
                 let mut possible = true;
-                let assertions = relevant_facts
-                    .iter()
-                    .map(|(exp, ast, mask, depends, is_guard)| (Some((*exp, *mask, *depends)), *ast, *is_guard));
+                let assertions = relevant_facts.iter().map(|(exp, inputs, ast, mask, depends, is_guard)| {
+                    (Some((*exp, inputs.as_ref(), *mask, *depends)), *ast, *is_guard)
+                });
                 for (source, original, is_guard) in assertions.chain(bindings.iter().map(|ast| (None, ast, true))) {
                     let rewrites = prefix.index.rewrites.for_assertion(is_guard);
-                    let relevant = if let Some((_, mask, _)) = source {
+                    let relevant = if let Some((_, _, mask, _)) = source {
                         local_replacements
                             .entry(mask)
                             .or_insert_with(|| {
@@ -985,15 +1007,28 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let Some((unchanged, mut truth, mut fact)) = narrowed else { return false };
                     reuse_witness &= unchanged;
                     if truth.is_none() {
-                        if let Some((source, _, _)) = source.filter(|(_, _, depends)| *depends && !projected.is_empty())
-                        {
+                        if let Some((source, _, _, _)) = source.filter(|(_, inputs, _, depends)| {
+                            *depends
+                                && !last_inputs.is_empty()
+                                && (is_guard
+                                    || inputs
+                                        .iter()
+                                        .any(|&sym| definition_uses_input(sym, prefix, &mut candidate_dependencies)))
+                        }) {
+                            #[cfg(test)]
+                            JOINT_SOURCE_VISITS.set(JOINT_SOURCE_VISITS.get() + usize::from(!is_guard));
                             let mut changed = false;
                             let substituted = source
                                 .map_var(&mut |sym| {
                                     Ok::<_, std::convert::Infallible>(
-                                        self.project_finite_definition(*sym, prefix, &mut projected)
-                                            .inspect(|_| changed = true)
-                                            .unwrap_or(Exp::Var(*sym)),
+                                        self.project_finite_definition_with_dependencies(
+                                            *sym,
+                                            prefix,
+                                            &mut projected,
+                                            Some(&mut candidate_dependencies),
+                                        )
+                                        .inspect(|_| changed = true)
+                                        .unwrap_or(Exp::Var(*sym)),
                                     )
                                 })
                                 .unwrap();
@@ -1035,6 +1070,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         }
                     }
                 }
+                #[cfg(test)]
+                record_joint_residual(&residual);
                 // 反证只需判断整体能否为假。合取共享守卫后再化简，每个共享子图只处理一次。
                 if possible && residual.structural_bool() != Some(false) {
                     let exact = exact || reuse_witness;
