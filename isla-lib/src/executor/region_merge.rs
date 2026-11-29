@@ -959,11 +959,20 @@ pub(super) fn separate_nested_retry<B: BV>(
 
 /// 零编码退出按原始路径交付回调。仍可执行公告的续行需要保留成员。
 fn can_reach_instruction_announcement<'ir, B: BV>(frame: &LocalFrame<'ir, B>, shared: &SharedState<'ir, B>) -> bool {
-    use crate::ir::regions::RegionCfg;
+    !shared.functions.contains_key(&INSTR_ANNOUNCE)
+        && continuation_contains(
+            frame,
+            shared,
+            |instruction| matches!(instruction, Instr::Call(_, _, callee, _, _) if *callee == INSTR_ANNOUNCE),
+        )
+}
 
-    if shared.functions.contains_key(&INSTR_ANNOUNCE) {
-        return false;
-    }
+pub(super) fn continuation_contains<'ir, B: BV>(
+    frame: &LocalFrame<'ir, B>,
+    shared: &SharedState<'ir, B>,
+    matches_instruction: impl Fn(&Instr<Name, B>) -> bool,
+) -> bool {
+    use crate::ir::regions::RegionCfg;
     let mut pending = vec![(frame.instrs, frame.pc)];
     for (caller, pc) in frame.backtrace.iter() {
         let Some((_, _, body)) = shared.functions.get(caller) else { return true };
@@ -977,10 +986,10 @@ fn can_reach_instruction_announcement<'ir, B: BV>(frame: &LocalFrame<'ir, B>, sh
         if !reached.insert((body.as_ptr(), body.len(), pc)) {
             continue;
         }
+        if matches_instruction(instr) {
+            return true;
+        }
         if let Instr::Call(_, _, callee, _, _) = instr {
-            if *callee == INSTR_ANNOUNCE {
-                return true;
-            }
             if let Some((_, _, callee_body)) = shared.functions.get(callee) {
                 pending.push((*callee_body, 0));
             }
