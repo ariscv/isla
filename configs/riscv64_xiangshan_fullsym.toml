@@ -63,6 +63,16 @@ plat_clint_size = "0x0000000000010000"
 match_reservation = "undefined : %bool"
 cancel_reservation = "()"
 load_reservation = "()"
+# Sail model/core/callbacks.sail:60-63，已知 CSR 名称反查后只进入空写回调。
+csr_name_write_callback = "()"
+# Sail model/core/callbacks.sail:64-67，CSR 号转名称后只进入空写回调。
+csr_id_write_callback = "()"
+# Sail model/core/callbacks.sail:68-71，CSR 名称反查后只进入空读回调。
+csr_name_read_callback = "()"
+# Sail model/core/callbacks.sail:72-75，CSR 号转名称后只进入空读回调。
+csr_id_read_callback = "()"
+# Sail model/core/callbacks.sail:80-84，只拆分位宽并调用上述写回调。
+long_csr_write_callback = "()"
 
 # PMP 数组无模型初始化、无默认值，读取时自然创建符号值。
 # 不依赖当前被注释的 apply_symbolic_pmp_to_registers 钩子。

@@ -306,8 +306,85 @@ where
 mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
+    use crate::executor::Run;
     use crate::source_loc::SourceLoc;
     use std::sync::Arc;
+
+    #[test]
+    fn const_primop_can_override_sail_function_calls() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        for (override_config, expected_return, expected_pc) in
+            [("", 7, 1), ("[const_primops]\nwrite_pc = \"42 : %i64\"", 42, 0)]
+        {
+            let mut symtab = Symtab::new();
+            let pc = symtab.intern("zPC");
+            let callee = symtab.intern("zwrite_pc");
+            let caller = symtab.intern("zcaller");
+            let info = SourceLoc::unknown();
+            let mut defs = [
+                Def::Register(pc, Ty::I64, vec![]),
+                Def::Val(callee, vec![], Ty::I64),
+                Def::Fn(
+                    callee,
+                    vec![],
+                    vec![
+                        Instr::Copy(Loc::Id(pc), Exp::I64(1), info),
+                        Instr::Copy(Loc::Id(RETURN), Exp::I64(7), info),
+                        Instr::End,
+                    ],
+                ),
+                Def::Val(caller, vec![], Ty::I64),
+                Def::Fn(caller, vec![], vec![Instr::Call(Loc::Id(RETURN), false, callee, vec![], info), Instr::End]),
+            ];
+            let type_info = IRTypeInfo::new(&defs);
+            let config = ISAConfig::<B64>::parse(
+                &format!(
+                    r#"pc = "PC"
+assembler = "as"
+objdump = "objdump"
+nm = "nm"
+linker = "ld"
+[mmu]
+page_table_base = "0"
+page_size = "4096"
+s2_page_table_base = "0"
+s2_page_size = "4096"
+[threads]
+base = "0"
+top = "4096"
+stride = "4096"
+[symbolic_addrs]
+base = "4096"
+top = "8192"
+stride = "16"
+[registers.defaults]
+PC = "0 : %i64"
+{override_config}
+"#
+                ),
+                None,
+                &symtab,
+                &type_info,
+            )
+            .unwrap();
+            let Initialized { regs, shared_state, .. } =
+                initialize_architecture(&mut defs, symtab, type_info, &config, AssertionMode::Pessimistic, false);
+            let (args, ty, body) = &shared_state.functions[&caller];
+            let state = TaskState::new();
+            let task = LocalFrame::new(caller, args, ty, None, body).add_regs(&regs).task(TaskId::fresh(), &state);
+            let result = Mutex::new(None);
+            start_single(task, &shared_state, &result, &|_, _, execution, _, _, result| {
+                let Ok((Run::Finished(Val::I64(value)), frame)) = execution else {
+                    panic!("调用应正常返回具体的 i64")
+                };
+                let Some(Val::I64(pc)) = frame.regs().get_last_if_initialized(pc) else {
+                    panic!("调用后 PC 必须是具体的 i64")
+                };
+                *result.lock().unwrap() = Some((value, *pc));
+            });
+            assert_eq!(result.into_inner().unwrap(), Some((expected_return, expected_pc)));
+        }
+    }
 
     #[test]
     fn const_primop_can_override_same_named_top_level_let() {

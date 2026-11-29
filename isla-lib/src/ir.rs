@@ -1529,6 +1529,7 @@ fn insert_instr_primops<B: BV>(
     instr: Instr<Name, B>,
     externs: &HashMap<Name, (Arc<str>, bool)>,
     primops: &Primops<B>,
+    sail_consts: &HashMap<Name, &str>,
     comparison_fns: &HashMap<Name, Binary<B>>,
 ) -> Instr<Name, B> {
     match &instr {
@@ -1571,13 +1572,17 @@ fn insert_instr_primops<B: BV>(
                     Instr::Call(loc.clone(), false, *f, args.clone(), *info)
                 }
             }
-            None => match comparison_fns.get(f) {
-                Some(comparison) => {
+            None => {
+                if let Some(name) = sail_consts.get(f) {
+                    let (reset, effect) = &primops.consts[*name];
+                    Instr::PrimopReset(loc.clone(), reset.clone(), *effect, Some(*f), *info)
+                } else if let Some(comparison) = comparison_fns.get(f) {
                     assert!(args.len() == 2);
                     Instr::PrimopBinary(loc.clone(), *comparison, args[0].clone(), args[1].clone(), *info)
+                } else {
+                    instr
                 }
-                None => instr,
-            },
+            }
         },
         _ => instr,
     }
@@ -1609,7 +1614,7 @@ pub(crate) fn load_time_binary_primops<B: BV>() -> [(&'static str, &'static str,
     ]
 }
 
-/// Change Calls without implementations into Primops
+/// 将 extern 调用及配置覆盖的 Sail 函数调用改写为原语。
 pub(crate) fn insert_primops<B: BV>(
     defs: &mut [Def<Name, B>],
     symtab: &Symtab,
@@ -1618,9 +1623,16 @@ pub(crate) fn insert_primops<B: BV>(
 ) -> HashMap<usize, Arc<str>> {
     let mut primops = Primops::default();
     let mut externs: HashMap<Name, (Arc<str>, bool)> = HashMap::new();
+    let mut sail_functions = HashSet::new();
     for def in defs.iter() {
-        if let Def::Extern(f, is_abstract, ext, _, _) = def {
-            externs.insert(*f, (Arc::from(ext.as_str()), *is_abstract));
+        match def {
+            Def::Extern(f, is_abstract, ext, _, _) => {
+                externs.insert(*f, (Arc::from(ext.as_str()), *is_abstract));
+            }
+            Def::Fn(f, ..) => {
+                sail_functions.insert(*f);
+            }
+            _ => (),
         }
     }
 
@@ -1647,8 +1659,12 @@ pub(crate) fn insert_primops<B: BV>(
         }
     }
 
-    for (primop, reset) in isa_config.const_primops.iter() {
+    let mut sail_consts = HashMap::new();
+    for (primop, reset) in &isa_config.const_primops {
         primops.consts.insert(primop.to_string(), reset.clone());
+        if let Some(f) = symtab.get(&zencode::encode(primop)).filter(|f| sail_functions.contains(f)) {
+            sail_consts.insert(f, primop.as_str());
+        }
     }
 
     let mut primop_names = HashMap::new();
@@ -1662,7 +1678,7 @@ pub(crate) fn insert_primops<B: BV>(
                 Instr::Call(_, _, function, ..) => externs.get(function),
                 _ => None,
             };
-            *instr = insert_instr_primops(instr.clone(), &externs, &primops, &comparison_fns);
+            *instr = insert_instr_primops(instr.clone(), &externs, &primops, &sail_consts, &comparison_fns);
             if let (Some((name, _)), Instr::PrimopUnary(..) | Instr::PrimopBinary(..) | Instr::PrimopVariadic(..)) =
                 (extern_name, &*instr)
             {
