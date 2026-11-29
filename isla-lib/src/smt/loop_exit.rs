@@ -8,6 +8,13 @@ pub(crate) struct LoopExitSlice<'ctx> {
     equalities: Vec<(Ast<'ctx>, Ast<'ctx>)>,
 }
 
+/// 已验真出口片的查询前提和取值代换，供续接分支构造另一份候选见证。
+pub(super) struct LoopExitWitness<'ctx> {
+    guard: Ast<'ctx>,
+    reduced: Ast<'ctx>,
+    bindings: Vec<(Ast<'ctx>, Ast<'ctx>)>,
+}
+
 impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 拆片时冻结绑定。稍后检查出口时仍使用入口的选择表达式。
     pub(crate) fn loop_exit_slice(&self, guard: &Exp<Sym>, choices: &HashMap<Sym, bool>) -> LoopExitSlice<'ctx> {
@@ -83,7 +90,23 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             match checked {
                 Unsat => continue,
                 Sat => {
-                    return self.accept_loop_exit_model(query.z3_solver, &reached);
+                    match self.install_verified_query_model(query.z3_solver, &reached) {
+                        Ok(true) => (),
+                        Ok(false) => panic!("出口片模型必须满足原整组前提和到达守卫"),
+                        Err(error) => return Error(error),
+                    }
+                    if self.transaction_depth() == 1 {
+                        let bindings = from
+                            .into_iter()
+                            .zip(to)
+                            .map(|(term, value)| unsafe {
+                                (witness_shadow::owned_ast(self.ctx, term), witness_shadow::owned_ast(self.ctx, value))
+                            })
+                            .collect();
+                        self.loop_exit_witness =
+                            Some(LoopExitWitness { guard: slice.guard.clone(), reduced, bindings });
+                    }
+                    return Sat;
                 }
                 other => {
                     self.record_check_result(&other, query.z3_solver);
@@ -94,5 +117,87 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.last_check_sat = false;
         self.asserts_since_check = 0;
         Unsat
+    }
+
+    /// 已有模型覆盖另一侧时，先在同一片内找见证。只接受使当前原式为真的模型。
+    pub(super) fn check_delivered_branch(
+        &mut self,
+        target: &Ast<'ctx>,
+        assumptions: &[Z3_ast],
+        condition: &Exp<Sym>,
+        info: SourceLoc,
+    ) -> Option<SmtResult> {
+        let slice = self.loop_exit_witness.take()?;
+        let Some(goal) = target.substitute_and_simplify(&slice.bindings) else {
+            return Some(Error(SmtError::ProgramStopped));
+        };
+        if goal.get_bool_value() == Some(false) {
+            return None;
+        }
+
+        // 片内目标可露出直接试值的等式；原始分支仍留在 assumptions 中。
+        if goal.z3_ast != target.z3_ast {
+            let mut trial = assumptions.to_vec();
+            trial.push(goal.z3_ast);
+            if self.witness_fast_sat(&trial, true, info, SmtOperation::CheckSatAssuming) {
+                return Some(Sat);
+            }
+        }
+        let selected = slice.guard.mk_and(&goal);
+        let Some((focus, inputs)) = self.shadow_witnesses.compatible_inputs(&selected) else {
+            return Some(Error(SmtError::ProgramStopped));
+        };
+        if !inputs.is_empty() && focus.z3_ast != selected.z3_ast {
+            let mut trial = assumptions.to_vec();
+            trial.push(focus.z3_ast);
+            if self.witness_fast_sat(&trial, true, info, SmtOperation::CheckSatAssuming) {
+                return Some(Sat);
+            }
+        }
+        let Some(prefix) = slice.reduced.substitute_and_simplify(&inputs) else {
+            return Some(Error(SmtError::ProgramStopped));
+        };
+        if prefix.get_bool_value() == Some(false) {
+            return None;
+        }
+        // 原生查询中保留试用的等式，使返回的模型可直接在原始断言上验真。
+        let fixed: Vec<_> = inputs.iter().map(|(x, v)| x.mk_eq(v)).collect();
+        let mut roots: Vec<_> = fixed.iter().map(|ast| ast.z3_ast).collect();
+        roots.extend([prefix.z3_ast, focus.z3_ast]);
+        let query = self.query_from_assertions(&roots);
+        let detail = crate::executor::stats::merge_diagnostics::detail_enabled();
+        if detail {
+            let (nodes, truncated) = unsafe { self.profile_ast_nodes(roots) };
+            eprintln!(
+                "{}",
+                serde_json::json!({"kind":"loop_exit_branch_begin","source":info,"nodes":nodes,"truncated":truncated,"fixed_inputs":fixed.len()})
+            );
+        }
+        let result = self.check_feasibility_query(&query, Some(condition), info);
+        let verified = if result == Sat {
+            let (current, _) = self.region_query_complete(assumptions, false);
+            let root = unsafe {
+                witness_shadow::owned_ast(
+                    self.ctx,
+                    Z3_mk_and(self.ctx.z3_ctx, current.len().try_into().unwrap(), current.as_ptr()),
+                )
+            };
+            match self.install_verified_query_model(query.z3_solver, &root) {
+                Ok(accepted) => accepted,
+                Err(error) => return Some(Error(error)),
+            }
+        } else {
+            false
+        };
+        if detail {
+            eprintln!(
+                "{}",
+                serde_json::json!({"kind":"loop_exit_branch_end","source":info,"result":format!("{result:?}"),"verified":verified})
+            );
+        }
+        if crate::executor::program_control::stopping() {
+            return Some(Error(SmtError::ProgramStopped));
+        }
+        verified.then_some(Sat)
     }
 }

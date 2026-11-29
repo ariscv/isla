@@ -441,6 +441,12 @@ impl<'ctx> Ast<'ctx> {
         self.substitute_many(&[old.z3_ast], &[new.z3_ast])
     }
 
+    pub(super) fn substitute_and_simplify(&self, bindings: &[(Self, Self)]) -> Option<Self> {
+        let (from, to): (Vec<_>, Vec<_>) = bindings.iter().map(|(term, value)| (term.z3_ast, value.z3_ast)).unzip();
+        let mut result = self.substitute_many(&from, &to)?;
+        result.simplify().then_some(result)
+    }
+
     pub(super) fn substitute_many(&self, old: &[Z3_ast], new: &[Z3_ast]) -> Option<Self> {
         if old.is_empty() {
             return Some(self.clone());

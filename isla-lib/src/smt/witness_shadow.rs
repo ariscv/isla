@@ -24,6 +24,47 @@ impl<'ctx> Bank<'ctx> {
             }
         }
     }
+    /// 优先使用解释项少的模型，避免固定区域执行期间引入的大量临时量。
+    /// 批量代入会令目标恒假时拆开该批，留下仍可改变目标的输入。
+    pub(super) fn compatible_inputs(&self, target: &Ast<'ctx>) -> Option<(Ast<'ctx>, Vec<(Ast<'ctx>, Ast<'ctx>)>)> {
+        let z3 = self.ctx.z3_ctx;
+        let mut inputs = unsafe {
+            let Some(&model) = self.models.iter().min_by_key(|&&model| Z3_model_get_num_consts(z3, model)) else {
+                return Some((target.clone(), Vec::new()));
+            };
+            (0..Z3_model_get_num_consts(z3, model))
+                .map(|i| {
+                    let decl = Z3_model_get_const_decl(z3, model, i);
+                    let input = owned_ast(self.ctx, Z3_mk_app(z3, decl, 0, std::ptr::null()));
+                    let interpretation = Z3_model_get_const_interp(z3, model, decl);
+                    assert!(!interpretation.is_null(), "已枚举的模型常量必须有解释");
+                    let value = owned_ast(self.ctx, interpretation);
+                    (input, value)
+                })
+                .collect::<Vec<_>>()
+        };
+        inputs.sort_by_key(|(input, _)| unsafe { Z3_get_ast_id(z3, input.z3_ast) });
+        let mut residual = target.clone();
+        let mut kept = Vec::new();
+        let mut batches = vec![inputs.as_slice()];
+        while let Some(batch) = batches.pop() {
+            if batch.is_empty() {
+                continue;
+            }
+            let candidate = residual.substitute_and_simplify(batch)?;
+            if candidate.get_bool_value() == Some(false) {
+                if batch.len() > 1 {
+                    let (first, second) = batch.split_at(batch.len() / 2);
+                    batches.extend([second, first]);
+                }
+            } else {
+                kept.extend_from_slice(batch);
+                residual = candidate;
+            }
+        }
+        Some((residual, kept))
+    }
+
     /// 固定见证已有的全部常量解释，只有未解释的变量可由独立solver补全。
     /// 局部UNSAT仅表示旧赋值冲突，绝不作为执行查询的UNSAT答案。
     fn local_completion(
@@ -595,19 +636,26 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.asserts_since_check = 0;
     }
 
-    pub(super) fn accept_loop_exit_model(&mut self, query: Z3_solver, premises: &Ast<'ctx>) -> SmtResult {
+    pub(super) fn install_verified_query_model(
+        &mut self,
+        query: Z3_solver,
+        premises: &Ast<'ctx>,
+    ) -> Result<bool, SmtError> {
         unsafe {
             let raw = Z3_solver_get_model(self.ctx.z3_ctx, query);
-            assert!(!raw.is_null(), "可满足的出口片必须提供求解模型");
+            assert!(!raw.is_null(), "可满足的查询必须提供求解模型");
             Z3_model_inc_ref(self.ctx.z3_ctx, raw);
             let model = ModelCopy { ctx: self.ctx, model: raw };
             let verified = evaluate_bool(self.ctx, model.model, premises.z3_ast, true);
             if crate::executor::program_control::stopping() {
-                return Error(SmtError::ProgramStopped);
+                return Err(SmtError::ProgramStopped);
             }
-            assert_eq!(verified, Some(true), "出口片模型必须满足原整组前提和到达守卫");
-            self.install_witness(model);
-            Sat
+            if verified == Some(true) {
+                self.install_witness(model);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
     }
 
