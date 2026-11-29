@@ -658,6 +658,18 @@ pub(crate) fn merge<B: BV>(
     Ok(Val::SymBits { data, len, cap })
 }
 
+pub(super) fn proven_bit_index<B: BV>(bits: &Val<B>, index: &Val<B>, solver: &Solver<B>) -> Option<(Sym, u32)> {
+    let (Val::SymBits { data, len, cap }, Val::I128(index)) = (bits, index) else { return None };
+    let index = u32::try_from(*index).ok()?;
+    if index >= *cap {
+        return None;
+    }
+    let in_bounds = |min| i128::from(index) < min;
+    (solver.known_signed_lower_bound(*len).is_some_and(in_bounds)
+        || solver.structural_int_bounds(&Exp::Var(*len)).is_some_and(|(min, _)| in_bounds(min)))
+    .then_some((*data, index))
+}
+
 /// 其余原语在执行前走同一个位宽具体化入口，包括字符串、RAM 和宿主向量。
 pub(crate) fn supports_unary<B: BV>(f: Unary<B>) -> bool {
     [length::<B> as Unary<B>, not_bits, sail_unsigned, sail_signed]
@@ -665,7 +677,11 @@ pub(crate) fn supports_unary<B: BV>(f: Unary<B>) -> bool {
         .any(|&candidate| std::ptr::fn_addr_eq(f, candidate))
 }
 
-pub(crate) fn supports_binary<B: BV>(f: Binary<B>) -> bool {
+pub(crate) fn supports_binary<B: BV>(f: Binary<B>, args: &[Val<B>], solver: &Solver<B>) -> bool {
+    if std::ptr::fn_addr_eq(f, vector_access::<B> as Binary<B>) {
+        let [bits, index] = args else { unreachable!("二元原语须有两个操作数") };
+        return proven_bit_index(bits, index, solver).is_some();
+    }
     [
         eq_bits::<B> as Binary<B>,
         neq_bits,

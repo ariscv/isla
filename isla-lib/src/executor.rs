@@ -3177,7 +3177,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         )?;
                     }
                 }
-                if !primop::sym_bits::supports_binary(*f) {
+                if !primop::sym_bits::supports_binary(*f, &args, solver) {
                     for value in &mut args {
                         primop::sym_bits::concretize(value, solver, *info)?;
                     }

@@ -441,3 +441,36 @@ fn sym_bits_merge_and_constant_collapse() -> Result<(), ExecError> {
     assert!(matches!(joined, Val::Symbolic(sym) if solver.length(sym) == Some(3)), "{joined:?}");
     Ok(())
 }
+
+#[test]
+fn vector_access_uses_known_lower_bound_without_resolving_length() -> Result<(), ExecError> {
+    configure_tastic(Tactic::Qfaufbv);
+    let info = SourceLoc::unknown();
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let solver = &mut solver;
+    let data = solver.declare_bitvector(16, info);
+    let len = solver.declare_const(Ty::BitVec(128), info);
+    let bits = Val::SymBits { data, len, cap: 16 };
+    let index = Val::I128(0);
+    let args = [bits.clone(), index.clone()];
+    let before = CONCRETE_LENGTH_CALLS.with(std::cell::Cell::get);
+    let lower_bound = binary(Exp::Bvsle, int(8), Exp::Var(len));
+    let arm = solver.start_transaction_with_guard(Some(lower_bound));
+    assert!(supports_binary(vector_access::<B64>, &args, solver));
+    let actual = vector_access(bits.clone(), index.clone(), solver, info)?;
+    assert_eq!(length_bits(&actual, solver, info)?, 1);
+    assert_eq!(CONCRETE_LENGTH_CALLS.with(std::cell::Cell::get), before);
+    let expected = Exp::Extract(0, 0, Box::new(Exp::Var(data)));
+    let different = binary(Exp::Neq, expected, smt_value(&actual, info)?);
+    assert_eq!(solver.check_sat_with(&different, info), SmtResult::Unsat);
+    assert!(!supports_binary(vector_access, &[bits.clone(), Val::I128(-1)], solver));
+    assert!(!supports_binary(vector_access, &[bits.clone(), Val::I128(8)], solver));
+    solver.rollback_transaction(arm);
+    assert!(!supports_binary(vector_access, &args, solver));
+    assert!(matches!(
+        concretize(&mut bits.clone(), solver, info),
+        Err(ExecError::SymbolicNatural { operation: LENGTH_BOUNDARY, .. }),
+    ));
+    Ok(())
+}

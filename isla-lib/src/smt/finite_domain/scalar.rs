@@ -152,6 +152,16 @@ impl ArmFacts {
             + self.derived.values().flatten().map(exp_heap_bytes).sum::<usize>()
     }
 
+    fn signed_range(&self, sym: Sym) -> RangeInclusive<i128> {
+        let mut min = i128::MIN;
+        let mut max = i128::MAX;
+        for range in [self.ordinary.ranges.get(&sym), self.guards.ranges.get(&sym)].into_iter().flatten() {
+            min = min.max(*range.start());
+            max = max.min(*range.end());
+        }
+        min..=max
+    }
+
     pub(super) fn truncate_guards(&mut self, depth: usize) {
         self.guards.truncate(depth);
         self.derived.clear();
@@ -682,6 +692,14 @@ impl<B: BV> Solver<'_, B> {
         }
     }
 
+    /// 当前作用域已登记的范围，无候选投影或 SMT 查询。
+    pub(crate) fn known_signed_lower_bound(&self, sym: Sym) -> Option<i128> {
+        let prefix = PathConditions::new(self)?;
+        let mut facts = prefix.index.arm_facts.borrow_mut();
+        facts.update(self, &prefix);
+        Some(*facts.signed_range(sym).start())
+    }
+
     pub(crate) fn resolve_scalar(&self, sym: Sym, site: SourceLoc) -> FiniteDomain {
         self.resolve_scalar_in_scope(sym, site, false)
     }
@@ -698,15 +716,7 @@ impl<B: BV> Solver<'_, B> {
             // 结构常量只证明取值，前缀可行性仍由调用方按执行模式认证。
             return FiniteDomain::Bounded(vec![v]);
         }
-        let range = {
-            let mut min = i128::MIN;
-            let mut max = i128::MAX;
-            for range in [facts.ordinary.ranges.get(&sym), facts.guards.ranges.get(&sym)].into_iter().flatten() {
-                min = min.max(*range.start());
-                max = max.min(*range.end());
-            }
-            min..=max
-        };
+        let range = facts.signed_range(sym);
         drop(facts);
         let inherited = self.operand_bound(sym, site);
         // 同条重试的子域由互补守卫保证穷尽；其它位置还需与当前前缀取交。

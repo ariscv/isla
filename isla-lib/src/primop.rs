@@ -2597,6 +2597,9 @@ pub(crate) fn vector_access<B: BV>(
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
+    if let Some((data, index)) = sym_bits::proven_bit_index(&vec, &n, solver) {
+        return solver.define_bitvector(Exp::Extract(index, index, Box::new(Exp::Var(data))), info).into();
+    }
     if matches!(&vec, Val::Bits(_) | Val::MixedBits(_) | Val::Symbolic(_)) {
         let length = length_bits(&vec, solver, info)?;
         if length == 0 {
