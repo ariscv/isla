@@ -67,7 +67,7 @@ pub(super) fn resume<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     for mut frame in arms.iter_mut().flat_map(|arm| arm.drain(..)) {
         let execution = frame.region_execution.as_mut().unwrap();
         execution.continuation_pc = None;
-        if frame.backtrace.len() == execution.entry_depth && frame.pc == pc {
+        if execution.ordinary_effect.is_none() && frame.backtrace.len() == execution.entry_depth && frame.pc == pc {
             arrivals.push(frame);
         } else {
             finished.push(frame);

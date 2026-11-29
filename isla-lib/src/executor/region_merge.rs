@@ -19,6 +19,7 @@ mod exception_continuation;
 pub(super) mod loop_control;
 mod loop_fold;
 mod normal_continuation;
+pub(super) mod ordinary_effect;
 pub(super) mod parallel_arms;
 mod parallel_errors;
 pub(super) mod prefix_commit;
@@ -111,6 +112,8 @@ pub(super) struct RegionExecution {
     pub verified_prefix: Option<prefix_commit::Cut>,
     pub(super) wave_stop: Option<WaveStop>,
     pub(super) continuation_pc: Option<usize>,
+    pub(super) ordinary_effect_exits: bool,
+    pub(super) ordinary_effect: Option<ExecError>,
 }
 
 #[derive(Clone)]
@@ -620,6 +623,12 @@ pub(super) fn preflight<B: BV>(
     shared: &SharedState<B>,
 ) -> Result<(), ExecError> {
     if frame.region_execution.is_none() {
+        return Ok(());
+    }
+    if frame.region_execution.as_ref().unwrap().ordinary_effect_exits
+        && ordinary_effect::is_interrupt(&frame.instrs[frame.pc], state, shared)
+    {
+        // 触发的复位已从区域交回普通执行，留在本臂的调用只返回 false。
         return Ok(());
     }
     let variadic_effect = match &frame.instrs[frame.pc] {
@@ -1644,6 +1653,8 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
         verified_prefix: None,
         wave_stop: None,
         continuation_pc: None,
+        ordinary_effect_exits: false,
+        ordinary_effect: None,
         entry_depth: frame.backtrace.len(),
         catch_return: None,
         write_depth: parent.as_ref().map_or(frame.backtrace.len(), |execution| execution.write_depth),
@@ -2091,6 +2102,17 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         None
     };
     base.region_execution.as_mut().unwrap().continuation_pc = continuation;
+    let ordinary_effect_exits = consumer.is_none()
+        && control_retry.is_none()
+        && catch_return.is_none()
+        && !region.has_back_edge
+        && mode == MergeMode::Adaptive
+        && solver.validates_candidates()
+        && state.pc_limit.is_none()
+        && state.execution_limits.as_ref().is_some_and(|limits| !limits.ordered_events)
+        && (!state.interrupts.is_empty() || frame.memory().has_opaque_read_callback())
+        && frame.region_execution.as_ref().is_none_or(|parent| parent.ordinary_effect_exits);
+    base.region_execution.as_mut().unwrap().ordinary_effect_exits = ordinary_effect_exits;
     if crate::config::RegionOptions::current().partial_commit_prefix
         && (frame.speculation_mode == SpeculationMode::Off || frame.region_execution.is_some())
         && unrestricted_adaptive(state, mode)
@@ -2129,7 +2151,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     ready.extend([split_pc.unwrap_or(target), split_pc.unwrap_or(fallthrough)].into_iter().zip(guards).enumerate());
     let live_forks = stats::merge_timing::LiveForks::start();
     let (cost, remote) = arm_task_entry
-        .filter(|_| catcher.is_none() && continuation.is_none())
+        .filter(|_| catcher.is_none() && continuation.is_none() && !ordinary_effect_exits)
         .map_or((None, None), |entry| (entry.cost, entry.remote));
     let initial_state = remote.as_ref().map(|_| base.local_state.clone());
     let scheduler = sink.arm_scheduler();
@@ -2277,6 +2299,9 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     live_forks.set(arms.iter().map(Vec::len).sum::<usize>().saturating_sub(1));
     if cut {
         return Ok(prefix_commit::prepare_frontiers(frame, arms));
+    }
+    if arms.iter().flatten().any(|arm| arm.region_execution.as_ref().unwrap().ordinary_effect.is_some()) {
+        return ordinary_effect::finish(record_id, &region, &base, arms, frame, state, shared, solver, info);
     }
     if let Some(catcher) = catcher {
         if arms.iter().flatten().any(|arm| matches!(arm.instrs[arm.pc], Instr::Arbitrary)) {
