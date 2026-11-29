@@ -59,6 +59,10 @@ pub(super) fn advance_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized
     tx: crate::smt::SolverTransaction,
     info: SourceLoc,
 ) -> Result<Option<bool>, ExecError> {
+    if arm.region_execution.as_ref().is_some_and(|execution| execution.ordinary_effect.is_some()) {
+        solver.commit_transaction();
+        return Ok(Some(true));
+    }
     let resuming = prefix_resume::active(arm);
     let mut advance = |solver: &mut Solver<B>| {
         let mut run = || run_loop(tid, task_id, fraction, timeout, stop, sink, arm, state, shared, solver);
@@ -860,6 +864,13 @@ fn prepare_state<'ir, B: BV>(
         && region_merge::continuation_contains(left, shared, |instruction| {
             matches!(instruction, Instr::PrimopVariadic(_, f, _, _)
                 if primop::variadic_effect(*f) == Some(primop::Effect::ReadsMemory))
+        })
+    {
+        return Err(incompatible());
+    }
+    if !state.interrupts.is_empty()
+        && region_merge::continuation_contains(left, shared, |instruction| {
+            region_merge::ordinary_effect::is_interrupt(instruction, state, shared)
         })
     {
         return Err(incompatible());
