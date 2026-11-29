@@ -1125,7 +1125,7 @@ mod tests {
 
     #[test]
     fn samples_流式写出后原位补齐截断且不改变编号和文件长度() {
-        let file = std::env::temp_dir().join(format!("e2-patch-{}.jsonl", std::process::id()));
+        let file = std::env::temp_dir().join(format!("sample-patch-{}.jsonl", std::process::id()));
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);
@@ -1467,7 +1467,7 @@ mod tests {
         let mut absent = sample.clone();
         absent.pre_memory.clear();
         assert_eq!(path.check(&mut solver, &shared, &absent).unwrap(), None);
-        let file = std::env::temp_dir().join(format!("e2-lines-{}.jsonl", std::process::id()));
+        let file = std::env::temp_dir().join(format!("sample-lines-{}.jsonl", std::process::id()));
         if file.exists() {
             std::fs::remove_file(&file).unwrap();
         }
@@ -1539,7 +1539,7 @@ mod tests {
     }
 
     #[test]
-    fn samples_f5_整段内存与逐字节导出完全一致() {
+    fn samples_整段内存与逐字节导出完全一致() {
         use crate::bitvector::b129::B129;
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());

@@ -1,4 +1,4 @@
-//! Rust 原生差分链：L1 构建、宿主执行、日志分类和三方判定，不经过 Python 或样本 JSON 往返。
+//! Rust 原生差分链：测试程序构建、宿主执行、日志分类和三方判定，不经过 Python 或样本 JSON 往返。
 use super::super::{io, options::EmuHost, testcase};
 use super::{cancelled_requested, classify::classify_log, failure_result, host, observe::finish_result, Config};
 use isla_lib::executor::samples::Sample;

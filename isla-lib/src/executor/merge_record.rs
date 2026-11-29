@@ -166,8 +166,7 @@ fn definition_events<B: BV>(solver: &Solver<B>, pure_definitions: &[(u32, u32)])
             _ => None,
         })
         .collect();
-    // pow_int 等纯计算用 DeclareConst + 等式共享中间结果；按 I1 协议
-    // 解开 guard 后把定义依赖交给已有 EventReferences 展开。
+    // pow_int 等纯计算用 DeclareConst + 等式共享中间结果。解开守卫后把定义依赖交给已有 EventReferences 展开。
     let pure_ranges = pure_definitions;
     let mut equations = Vec::new();
     let mut derived = HashSet::new();

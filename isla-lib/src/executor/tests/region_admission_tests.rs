@@ -1298,7 +1298,7 @@ fn explicit_exit_and_unfiltered_nonreturning_call_keep_their_terminal_frontier()
 }
 
 #[test]
-fn phase0_admission_rejects_reachable_nonrollback_callback() {
+fn region_admission_rejects_reachable_nonrollback_callback() {
     run_deep_region_test(|| {
         for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
             let mut shared = empty_shared_state();
@@ -1339,10 +1339,10 @@ fn phase0_admission_rejects_reachable_nonrollback_callback() {
 }
 
 // helper 的返回值完全来自 IR 中的字面常量。独立构造每次缓存实验的共享架构。
-fn phase0_force_model(constant: bool) -> (SharedState<'static, B64>, Name) {
+fn force_admission_model(constant: bool) -> (SharedState<'static, B64>, Name) {
     let mut shared = empty_shared_state();
-    let helper = shared.symtab.intern("zphase0_constant");
-    let candidate = shared.symtab.intern("zphase0_candidate");
+    let helper = shared.symtab.intern("zforce_admission_constant");
+    let candidate = shared.symtab.intern("zforce_admission_candidate");
     let flag = test_name(2300);
     let helper_body = vec![Instr::Copy(Loc::Id(RETURN), Exp::Bool(constant), info()), Instr::End];
     shared.functions.insert(helper, (Vec::new(), &Ty::Bool, Box::leak(helper_body.into_boxed_slice())));
@@ -1365,7 +1365,7 @@ fn phase0_force_model(constant: bool) -> (SharedState<'static, B64>, Name) {
     (shared, candidate)
 }
 
-fn phase0_admit(
+fn admit_forced_region(
     shared: &SharedState<'static, B64>,
     candidate: Name,
 ) -> Result<(Arc<crate::ir::regions::Region>, Vec<crate::ir::regions::RegionPoint>), ExecError> {
@@ -1380,7 +1380,7 @@ fn phase0_admit(
 }
 
 #[test]
-fn phase0_admission_force_and_adaptive_share_constant_information() {
+fn region_admission_force_and_adaptive_share_constant_information() {
     use crate::config::MergeMode;
     use crate::ir::regions::RegionPoint::Instruction;
 
@@ -1396,22 +1396,22 @@ fn phase0_admission_force_and_adaptive_share_constant_information() {
         let preflight = |shared, candidate| {
             validate_force_regions(shared, &policy_limits(shared, vec![(candidate, MergeMode::Force)]))
         };
-        let (cold, candidate) = phase0_force_model(false);
-        let expected = phase0_admit(&cold, candidate).unwrap();
+        let (cold, candidate) = force_admission_model(false);
+        let expected = admit_forced_region(&cold, candidate).unwrap();
         assert_eq!(expected.0.nodes.iter().copied().collect::<Vec<_>>(), [3, 4, 5, 6, 7]);
         assert_eq!(expected.0.join, Instruction(9));
         assert_eq!(expected.1, [Instruction(6)]);
         let cold_leaf_count = run(&cold, candidate).len();
 
-        let (force_first, candidate) = phase0_force_model(false);
+        let (force_first, candidate) = force_admission_model(false);
         let force_preflight = preflight(&force_first, candidate);
-        let force_shape = phase0_admit(&force_first, candidate);
+        let force_shape = admit_forced_region(&force_first, candidate);
         let force_leaf_count = run(&force_first, candidate).len();
 
-        let (adaptive_first, candidate) = phase0_force_model(false);
+        let (adaptive_first, candidate) = force_admission_model(false);
         let adaptive_leaf_count = run(&adaptive_first, candidate).len();
         let adaptive_preflight = preflight(&adaptive_first, candidate);
-        let adaptive_shape = phase0_admit(&adaptive_first, candidate).unwrap();
+        let adaptive_shape = admit_forced_region(&adaptive_first, candidate).unwrap();
 
         assert_eq!(cold_leaf_count, 1);
         assert_eq!(adaptive_leaf_count, 1);
@@ -1425,13 +1425,13 @@ fn phase0_admission_force_and_adaptive_share_constant_information() {
 }
 
 #[test]
-fn phase0_admission_force_rejects_reachable_back_edge() {
+fn region_admission_force_rejects_reachable_back_edge() {
     use crate::config::MergeMode;
-    let (shared, candidate) = phase0_force_model(true);
+    let (shared, candidate) = force_admission_model(true);
     let limits = policy_limits(&shared, vec![(candidate, MergeMode::Force)]);
     let error = validate_force_regions(&shared, &limits).unwrap_err();
     let diagnostic: serde_json::Value = serde_json::from_str(&error).unwrap();
-    assert_eq!(diagnostic["function"], "phase0_candidate");
+    assert_eq!(diagnostic["function"], "force_admission_candidate");
     assert_eq!(diagnostic["branch_pc"], 2);
     assert_eq!(diagnostic["reason"], "SpeculativeRejectReason::NoJoin");
 }

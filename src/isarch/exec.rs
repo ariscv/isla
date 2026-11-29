@@ -243,11 +243,11 @@ fn decode_fixed_instruction<'ir, B: BV + Send + Sync>(
     Ok(decoded)
 }
 
-/// P3（plan-bughunt）encdec 守卫过滤：`zencdec_forwards` 产出的编码用
+/// encdec 守卫过滤：`zencdec_forwards` 产出的编码用
 /// `zext_decode`（encdec 映射的 backwards 方向——`when` 守卫在译码侧
 /// 生效）译回，构造子与原指令一致才放行。
 ///
-/// 根因（B2 的 ldu 变体）：solve-state 对 union 载荷的自由求解选中了
+/// 以未定义的 ldu 编码为例，solve-state 对 union 载荷的自由求解选中了
 /// execute 域内合法但 encdec 域外的参数组合（`LOAD(is_unsigned=true,
 /// width=8)`，RV64 无 ldu，`valid_load_encdec` 对其返回 false）。物化门
 /// 信任的 `zencdec_forwards` 在真实物化环境（载荷的 %i64 字段以 64 位
@@ -452,7 +452,7 @@ struct ReplayMemory {
 /// 按真实执行顺序重放访存事件，维护"字节 → 当前内容"映射。
 ///
 /// 读事件把读值按小端拆到 `addr..addr+bytes`，写事件把写数据拆进去（覆盖），
-/// 小端字节序与 W2 数组内存模型（`memory_model.rs` 的 Select/Store 链）一致。
+/// 小端字节序与数组内存模型（`memory_model.rs` 的 Select/Store 链）一致。
 /// 地址未知的事件整体跳过并计数。
 fn replay_memory(accesses: &[ReplayAccess]) -> ReplayMemory {
     let mut replay = ReplayMemory { pre: BTreeMap::new(), post: BTreeMap::new(), unknown_components: 0 };
@@ -1485,7 +1485,7 @@ pub fn solve_state_main<'ir, B: BV>(
             }
         };
         if slice_batches.is_some() {
-            // W21 同名冲突在计划期拦下（分片 prestate 与 [symbolic_registers] 的
+            // 同名 CSR 的冲突在计划期拦下（分片 prestate 与 [symbolic_registers] 的
             // 矛盾不该等到执行期防御 panic）
             let csr_conflict = target.symbolic_csrs().iter().find_map(|csr| {
                 let conflict = encoding_slices
@@ -1859,16 +1859,16 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
     let mut solver = Solver::new(&ctx);
     let mut symbolic_regs = regs.clone();
 
-    // W2 数组内存模型装配：同址读写一致。数组常量必须在下方生成 checkpoint
+    // 数组内存模型装配：同址读写一致。数组常量必须在下方生成 checkpoint
     // 之前声明，使所有执行路径共享初始数组定义；每个 clause 的内存克隆通过
     // Clone 快照保留回调，各路径独立持有数组状态。
     // ISLA_RISCV_MEMORY_MODEL=array（默认）启用，fresh 退回旧的独立变量行为。
-    // W9 语义：默认全符号化——符号读写地址全域自由、内容来自字节数组，
+    // 默认全符号化——符号读写地址全域自由、内容来自字节数组，
     // 可访问性/trap 交给模型自身 PMA/PMP，成功与 fault 路径并存；
     // [[memory_regions]] 的 excluded（判死）区域把"落到这段就 Unsat"的语义
-    // 下推到内存层（符号地址 NOT 链 + W7 立即判死，具体地址直接 Err）。
+    // 下推到内存层（符号地址 NOT 链 + 立即判死，具体地址直接 Err）。
     // 零配置（未声明 [[memory_regions]]）语义：地址与数组内容全部符号化，
-    // 不再依赖默认区域救活（W6 修复了写侧空 OR 链折叠成 false 的 bug）；
+    // 不再依赖默认区域救活；
     // ISLA_RISCV_DEFAULT_SYM_RAM=1 可显式要求补默认符号 RAM（对齐
     // riscv64_difftest_mem.toml 的 sym_ram，供 difftest 重放兜底）。
     let initial_memory = if memory_model::array_model_enabled() {
@@ -1886,7 +1886,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
     // pre-state 主动符号化：遍历 target 提供的寄存器、按类型符号化并覆盖，返回 PreStateCtx 供求解后取 pre-state。
     target.setup_pre_state(&mut symbolic_regs, lets, shared_state, &mut solver, &fixed_inputs.prestate)?;
 
-    // W21：[symbolic_registers] 声明的 CSR 在这里注入——必须在 setup_pre_state
+    // [symbolic_registers] 声明的 CSR 在这里注入——必须在 setup_pre_state
     // 之后（覆盖 reg_list 全量符号化产生的"整寄存器一个符号"，换成带位约束的
     // 声明并同步 pre_state 记录）、checkpoint 之前（所有路径共享同一组符号
     // 声明与位约束断言）。CLI --prestate 与符号化声明同名是配置矛盾
@@ -5469,7 +5469,7 @@ mod tests {
         assert!(should_collect_unfinished_path::<B64>(&Run::Suspended));
     }
 
-    // ===== W3：memory-events 执行顺序、pre/post 内存物化、ExecuteAs 识别 =====
+    // ===== memory-events 执行顺序、pre/post 内存物化、ExecuteAs 识别 =====
 
     fn read_mem_event(address: u64, bytes: u32, value: u64) -> Event<B64> {
         Event::ReadMem {
@@ -5980,7 +5980,7 @@ mod tests {
     }
 
     #[test]
-    fn encdec_guard_f5_继承策略与固定前置权限() {
+    fn encdec_guard_继承策略与固定前置权限() {
         let (mut shared, regs, lets) = real_ir_env();
         let fixed = parse_fixed_prestate(
             &[

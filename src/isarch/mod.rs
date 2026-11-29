@@ -726,7 +726,7 @@ pub fn get_assembly_names_all<B: BV>(
 }
 
 #[allow(non_snake_case)]
-pub fn ir_assembly_names_to_InstructionMap_step1_symbolic_exec<'ir, B: BV>(
+pub fn symbolic_execute_assembly_names<'ir, B: BV>(
     instruction_name: &str,
     shared_state: &'ir SharedState<'ir, B>,
     regs: &RegisterBindings<B>,
@@ -854,7 +854,7 @@ pub fn ir_assembly_names_to_InstructionMap_step1_symbolic_exec<'ir, B: BV>(
     arg_structs
 }
 #[allow(non_snake_case)]
-pub fn ir_assembly_names_to_InstructionMap_step2_merge<'ir, B: BV>(
+pub fn merge_assembly_name_results<'ir, B: BV>(
     _: &str,
     shared_state: &'ir SharedState<'ir, B>,
     _: &RegisterBindings<B>,
@@ -901,10 +901,8 @@ pub fn ir_assembly_names_to_InstructionMap<'ir, B: BV>(
     regs: &RegisterBindings<B>,
     lets: &Bindings<B>,
 ) -> InstructionMap<'ir, B> {
-    let step1_ret = ir_assembly_names_to_InstructionMap_step1_symbolic_exec(instruction_name, shared_state, regs, lets);
-    let step2_ret =
-        ir_assembly_names_to_InstructionMap_step2_merge(instruction_name, shared_state, regs, lets, step1_ret);
-    step2_ret
+    let execution_results = symbolic_execute_assembly_names(instruction_name, shared_state, regs, lets);
+    merge_assembly_name_results(instruction_name, shared_state, regs, lets, execution_results)
 }
 /// 提取类型的参数信息，返回 (参数名列表, 约束列表)
 /* fn extract_type_params<B: BV>(

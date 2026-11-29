@@ -1,11 +1,11 @@
-//! 真实 IR 的 M0 测量入口；与执行器预检同层，直接复用静态效应摘要，不初始化架构。
+//! 真实 IR 的静态区域测量入口；与执行器预检同层，直接复用静态效应摘要，不初始化架构。
 use super::*;
 use crate::ir::regions::{FunctionRegions, RegionOptions};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 #[test]
-#[ignore = "需要 ISLA_REGIONS_IR、ISLA_M0_INPUT、ISLA_M0_OUTPUT 指定只读输入及输出"]
+#[ignore = "需要 ISLA_REGIONS_IR、ISLA_REGION_MEASUREMENT_INPUT、ISLA_REGION_MEASUREMENT_OUTPUT 指定只读输入及输出"]
 fn regions_loop_merge_real_ir_measurement() {
     let text = std::fs::read_to_string(std::env::var("ISLA_REGIONS_IR").unwrap()).unwrap();
     let mut symtab = Symtab::new();
@@ -14,8 +14,10 @@ fn regions_loop_merge_real_ir_measurement() {
     crate::ir::assertions_to_jumps(&mut definitions);
     crate::ir::insert_monomorphize(&mut definitions);
     let types = IRTypeInfo::new(&definitions);
-    let mut clauses: Vec<Value> =
-        serde_json::from_str(&std::fs::read_to_string(std::env::var("ISLA_M0_INPUT").unwrap()).unwrap()).unwrap();
+    let mut clauses: Vec<Value> = serde_json::from_str(
+        &std::fs::read_to_string(std::env::var("ISLA_REGION_MEASUREMENT_INPUT").unwrap()).unwrap(),
+    )
+    .unwrap();
     let config_text = std::fs::read_to_string(clauses[0]["config"].as_str().unwrap()).unwrap();
     let config = ISAConfig::<B64>::parse(&config_text, None, &symtab, &types).unwrap();
     crate::ir::insert_primops(&mut definitions, &symtab, AssertionMode::Optimistic, &config);
@@ -40,13 +42,13 @@ fn regions_loop_merge_real_ir_measurement() {
             if pc == 28821 { 983 } else { 1002 }
         );
     }
-    eprintln!("M0：已核对 FVFTYPE 的 pc28821、pc29115；开始静态效应摘要");
-    let global_state = std::env::var_os("ISLA_M0_GLOBAL_STATE").is_some();
+    eprintln!("已核对 FVFTYPE 的 pc28821、pc29115；开始静态效应摘要");
+    let global_state = std::env::var_os("ISLA_REGION_MEASUREMENT_GLOBAL_STATE").is_some();
     let summaries = region_summary::function_effect_summaries(&shared, global_state);
     let terminals: Vec<_> =
         summaries.iter().filter_map(|(name, effect)| effect.non_returning.then_some(*name)).collect();
-    eprintln!("M0：静态效应摘要已完成");
-    let baseline_only = std::env::var_os("ISLA_M0_BASELINE_ONLY").is_some();
+    eprintln!("静态效应摘要已完成");
+    let baseline_only = std::env::var_os("ISLA_REGION_MEASUREMENT_BASELINE_ONLY").is_some();
     let mut queries = HashMap::new();
     for clause in &mut clauses {
         assert_eq!(
@@ -82,11 +84,11 @@ fn regions_loop_merge_real_ir_measurement() {
                 let result = regions.region(pc);
                 let category = match &result {
                     Ok(region) => {
-                        let prefix = if filtered { "m1" } else { "baseline" };
+                        let prefix = if filtered { "filtered" } else { "baseline" };
                         branch[format!("{prefix}_join")] = json!(format!("{:?}", region.join));
                         branch[format!("{prefix}_nodes")] = json!(region.nodes.len());
                         if filtered && !baseline_acyclic {
-                            "M1 后无环".to_owned()
+                            "过滤失败叶后无环".to_owned()
                         } else {
                             "现状已无环".to_owned()
                         }
@@ -96,7 +98,7 @@ fn regions_loop_merge_real_ir_measurement() {
                 if !filtered {
                     baseline_acyclic = result.is_ok();
                     if let Some(previous) = branch.get("baseline") {
-                        assert_eq!(previous.as_str().unwrap(), category, "与 M1 实现前的静态区域结果必须一致");
+                        assert_eq!(previous.as_str().unwrap(), category, "未过滤时须与基线的静态区域结果一致");
                     }
                     branch["baseline"] = json!(category);
                     if baseline_only {
@@ -189,12 +191,15 @@ fn regions_loop_merge_real_ir_measurement() {
             clause["new_preflight_weights"] = json!(new_preflight_weights);
         }
         eprintln!(
-            "M0：{} 分类={} 预检={}",
+            "静态区域 {} 分类={} 预检={}",
             clause["clause"],
             clause[if baseline_only { "baseline_weights" } else { "weights" }],
             clause["preflight_weights"]
         );
     }
-    std::fs::write(std::env::var("ISLA_M0_OUTPUT").unwrap(), serde_json::to_string_pretty(&clauses).unwrap() + "\n")
-        .unwrap();
+    std::fs::write(
+        std::env::var("ISLA_REGION_MEASUREMENT_OUTPUT").unwrap(),
+        serde_json::to_string_pretty(&clauses).unwrap() + "\n",
+    )
+    .unwrap();
 }

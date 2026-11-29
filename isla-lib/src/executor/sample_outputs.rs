@@ -418,7 +418,7 @@ mod tests {
     fn outputs_同一完整样本写三后端且类内增量不丢字段() {
         let root = std::env::var_os("ISLA_SAMPLE_OUTPUT_FIXTURE")
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("f9-outputs-{}", std::process::id())));
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("sample-output-aliases-{}", std::process::id())));
         std::fs::create_dir_all(&root).unwrap();
         let configs = [
             (SampleOutputFormat::V1Jsonl, "v1.jsonl"),

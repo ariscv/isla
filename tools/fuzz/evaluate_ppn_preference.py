@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PPN 软偏好的 E2 对比；复用真实 worker、覆盖定义与第 7 步认证审计。"""
+"""比较 PPN 软偏好，复用符号前态评估的 worker、覆盖定义与认证审计。"""
 import argparse
 from collections import Counter, defaultdict
 import json
@@ -7,8 +7,8 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
-from step5_validate import canonical, lines, validate
-from step7_evaluate import SCENARIOS, read, run_one, write
+from validate_corpus_feedback import canonical, lines, validate
+from evaluate_symbolic_prestate import SCENARIOS, read, run_one, write
 
 
 def selected_indices(total, budget):

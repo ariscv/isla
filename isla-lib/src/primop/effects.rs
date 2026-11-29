@@ -11,7 +11,7 @@ use crate::bitvector::BV;
 /// 对既有输入追加限制、生成独立的不确定选择、写事件和 IO 则不能归纯。
 ///
 /// `zeros`、`ones`、`vector_subrange` 归 `Pure`：符号长度返回 `SymbolicLength`，
-/// 由执行器重试路径分叉，C1 推演模式的统一“分支决策口”负责拦截。
+/// 由执行器重试路径分叉，区域推演统一在分支决策处拦截。
 /// 同样的操作数重试（含 `RetryCondition`、`IntegerConversion`）不另归 `MayFork`。
 /// 当前原语没有内部直接分叉或建检查点的实现，`MayFork` 的条目数为 0。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

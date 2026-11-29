@@ -171,7 +171,7 @@ impl PredictionGraph {
                 .map(|(g, v)| if *v { g.clone() } else { Not(Box::new(g.clone())) })
                 .collect::<Vec<_>>()
         };
-        // 复现 F5/c57 的守卫候选图：守卫加完整 Extract 切片，不含路径断言。
+        // 用守卫和完整 Extract 切片构造候选图，随后再纳入路径断言。
         let mut guard_nodes = guards.to_vec();
         let mut unique_slices = slices.to_vec();
         unique_slices.sort();

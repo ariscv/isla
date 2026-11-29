@@ -9,7 +9,7 @@
 // symbolic_loop_decisions = 0
 // loop_entries = [{ function = "write_segments", arg = 0, values = [1, 2, 4] }]
 // must_merge = "三种段数的循环出口汇合为一条路径；各次子写为带守卫的写事件。"
-// must_not_merge = "段数 n 在进入 repeat 前不合成 ite：合并后循环次数变成符号，每轮都要判定继续或退出（H5 回边问题、STORE 写根逐段变慢的来源）。"
+// must_not_merge = "段数 n 在进入 repeat 前不合成 ite：合并后循环次数变成符号，每轮都要判定继续或退出（非对齐拆分的符号回边问题、STORE 写根逐段变慢的来源）。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b001" }, writes = [{ address = "0x2000", bytes = 4, data = "0xdeadbeef" }] },
 //   { input = [1], values = { out_value = "#b100" }, writes = [{ address = "0x2000", bytes = 1, data = "0xef" }, { address = "0x2001", bytes = 1, data = "0xbe" }, { address = "0x2002", bytes = 1, data = "0xad" }, { address = "0x2003", bytes = 1, data = "0xde" }] },

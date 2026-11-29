@@ -1,7 +1,7 @@
 //! 公共命令选项与模式约束。
 use std::path::PathBuf;
 
-/// 测试程序的本机构建选项；由差分执行器传入 L1。
+/// 差分执行器构建本机测试程序时使用的选项。
 #[derive(Clone, Debug)]
 pub struct TestcaseOptions {
     pub compiler: PathBuf,

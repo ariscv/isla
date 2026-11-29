@@ -43,7 +43,7 @@ pub(super) struct ArmCost {
 
 impl Default for ArmCost {
     fn default() -> Self {
-        // 步骤 2 的 LOAD 入口中位数为 13.78 ms。先采用 14 ms 及 1 ms 导入先验，
+        // 实测 LOAD 入口中位数为 13.78 ms。先采用 14 ms 及 1 ms 导入先验，
         // 派发后的实测更新同一站点。零正文表示尚未完成串行采样。
         Self { body: 0.into(), dispatch: 0.into(), restore: 14_000_000.into(), import: 1_000_000.into() }
     }

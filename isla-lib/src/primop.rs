@@ -6163,7 +6163,7 @@ mod tests {
     }
 
     #[test]
-    fn review15_decimal_preserves_full_signed_width() -> Result<(), ExecError> {
+    fn decimal_preserves_full_signed_width() -> Result<(), ExecError> {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B129>::new(&ctx);
@@ -6188,7 +6188,7 @@ mod tests {
     }
 
     #[test]
-    fn review15_wide_out_of_bounds_slices_are_zero() -> Result<(), ExecError> {
+    fn wide_out_of_bounds_slices_are_zero() -> Result<(), ExecError> {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
@@ -6203,7 +6203,7 @@ mod tests {
     }
 
     #[test]
-    fn review13_integer_slices_sign_extend_beyond_integer_width() -> Result<(), ExecError> {
+    fn integer_slices_sign_extend_beyond_integer_width() -> Result<(), ExecError> {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
@@ -6233,7 +6233,7 @@ mod tests {
     }
 
     #[test]
-    fn review13_unique_symbolic_strings_preserve_format_and_width() -> Result<(), ExecError> {
+    fn unique_symbolic_strings_preserve_format_and_width() -> Result<(), ExecError> {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
@@ -6327,7 +6327,7 @@ mod tests {
         Ok(())
     }
 
-    /// G3 根因回归：符号化 128 位操作数（AMOCAS.Q 的 X_pair 读出值/内存值）
+    /// 符号化 128 位操作数（AMOCAS.Q 的 X_pair 读出值/内存值）
     /// 走 `<_u`/`<_s` 不得再 panic；路径约束钉死后应能具体化。
     #[test]
     fn bits_compare_symbolic_128_no_panic_and_concretizes() -> Result<(), ExecError> {

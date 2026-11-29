@@ -163,7 +163,7 @@ pub struct PmaRegionConfig {
     pub backing: Option<PmaBacking>,
 }
 
-/// S2（W17）：[[pma_regions]] 的 size 字段。`Concrete` 为固定值（W10 行为）；
+/// [[pma_regions]] 的 size 字段。`Concrete` 为固定值；
 /// `Symbolic` 把 IR 字段 zsizze 声明为 64 位符号常量，并在注入时附加闭区间
 /// 取值域约束 [min, max]（bvule）——默认域防全 64 位空间稀释求解。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,7 +184,7 @@ impl PmaSize {
 }
 
 /// 符号 size 未声明 size_bounds 时的默认取值域：[4KiB, 2^43]（闭区间）。
-/// 上界 2^43 锚定 W13 实测的 emu RAM 顶界（SimMemSize 8190GiB），下界 4KiB
+/// 上界 2^43 锚定实测的 emu RAM 顶界（SimMemSize 8190GiB），下界 4KiB
 /// 是最小页粒度（size=0 的 region 无意义，与具体路径的 size>0 校验一致）。
 const SYMBOLIC_SIZE_DEFAULT_MIN: u64 = 0x1000;
 const SYMBOLIC_SIZE_DEFAULT_MAX: u64 = 0x80000000000;
@@ -197,7 +197,7 @@ pub enum PmaBacking {
     Denied,
 }
 
-/// 解析 `[[pma_regions]]`（W10/S1 配置化 PMA 地图）。返回的列表按 base 降序
+/// 解析 `[[pma_regions]]`。返回的列表按 base 降序
 /// （与 IR 固化 zpma_regions 列表次序一致），并完成 size/溢出/重叠自校验——
 /// isarch 不经过模型的 zcheck_mem_layout，排序与重叠检查必须在配置解析做。
 pub fn get_pma_regions(config: &Value) -> Result<Option<Vec<PmaRegionConfig>>, String> {
@@ -244,8 +244,8 @@ pub fn get_pma_regions(config: &Value) -> Result<Option<Vec<PmaRegionConfig>>, S
             .get("base")
             .ok_or_else(|| format!("No {}.base found", context))
             .and_then(|value| parse_u64_value(value, &format!("{}.base", context)))?;
-        // S2（W17）：size = "symbolic" 声明符号边界（可选 size_bounds = [下界, 上界]
-        // 闭区间），其余写法仍是 W10 的具体十六进制。
+        // size = "symbolic" 声明符号边界（可选 size_bounds = [下界, 上界]
+        // 闭区间），其余写法仍使用具体十六进制。
         let size = match region.get("size") {
             Some(Value::String(text)) if text == "symbolic" => {
                 let (min, max) = match region.get("size_bounds") {
@@ -509,7 +509,7 @@ fn pma_regions_list_value<B: BV>(
     Ok(Val::List(items))
 }
 
-/// W10（S1）：[[pma_regions]] 配置注入。把配置地图构造成 list-of-records 值写入
+/// [[pma_regions]] 配置注入。把配置地图构造成 list-of-records 值写入
 /// default_registers 的 zpma_regions 键——solve-state 启动时
 /// initialize_architecture/initialize_register 用它替代 IR 固化默认地图，模型
 /// 的 zpmaCheck/zmatching_pma 逻辑零改动。未配置时调用方不调本函数，沿用 IR
@@ -539,7 +539,7 @@ pub fn apply_pma_regions_to_config<B: BV>(
     Ok(())
 }
 
-/// S2（W17）：含符号边界的 [[pma_regions]] 执行期注入。符号 zsizze 必须活在
+/// 含符号边界的 [[pma_regions]] 执行期注入。符号 zsizze 必须活在
 /// 本次求解的 solver 里（config 期没有 solver 上下文），因此不走
 /// default_registers，而是在 solve-state 启动、checkpoint 之前把整张地图
 /// （具体/符号字段混合）直接赋给执行帧的 zpma_regions 寄存器（镜像符号 PMP

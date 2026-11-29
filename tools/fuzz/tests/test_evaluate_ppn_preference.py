@@ -6,9 +6,9 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
-class Step8Tests(unittest.TestCase):
+class PpnPreferenceTests(unittest.TestCase):
     def test_baseline_selection_keeps_control_fraction(self):
-        from step8_evaluate import selected_indices
+        from evaluate_ppn_preference import selected_indices
         self.assertEqual(selected_indices(1000, 500), list(range(475)) + list(range(950, 975)))
         self.assertEqual(selected_indices(500, 500), list(range(500)))
         with self.assertRaises(AssertionError):
@@ -18,7 +18,7 @@ class Step8Tests(unittest.TestCase):
         import copy
         from types import SimpleNamespace
         from unittest.mock import patch
-        import step8_evaluate as evaluation
+        import evaluate_ppn_preference as evaluation
         original = dict(sample_id=0, pre_registers={}, isa_state={},
                         pre_memory=[dict(address=4096, bytes=1, value=255)])
         for canonical_value, accepted in [(None, True), (255, True), (7, False)]:

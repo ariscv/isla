@@ -11,14 +11,14 @@ use isla_lib::smt::{checkpoint, smtlib, Config, Context, Event, Solver};
 use isla_lib::source_loc::SourceLoc;
 
 #[test]
-fn review34_自约束内存的具体区域读不能因菱形合流变为任意值() {
+fn 自约束内存的具体区域读不能因菱形合流变为任意值() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let info = SourceLoc::unknown();
     let defs = &[];
     let mut symtab = Symtab::new();
-    let condition = symtab.intern("zreview34_condition");
-    let address = symtab.intern("zreview34_address");
-    let function = symtab.intern("zreview34_function");
+    let condition = symtab.intern("zregion_condition");
+    let address = symtab.intern("zregion_address");
+    let function = symtab.intern("zregion_read");
     let shared = SharedState::<B64>::new(
         symtab,
         defs,

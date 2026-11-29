@@ -302,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn budget_a1_反复空轮询继续输出且显式停止保存已写样本() {
+    fn budget_反复空轮询继续输出且显式停止保存已写样本() {
         let root = std::env::temp_dir().join(format!("f11-stall-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("samples.bin");

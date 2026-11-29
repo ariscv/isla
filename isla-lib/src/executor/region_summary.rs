@@ -16,7 +16,7 @@ pub(super) fn constraint_binary<B: BV>(f: primop::Binary<B>) -> bool {
 }
 
 /// 效应等级与静态拒绝证据分别保存：寄存器读可以推演，带条件约束也可重放。
-/// 因此 C4 的 WritesState（例如 assume）不必然带有静态拒绝证据。
+/// 因此 标为 WritesState 的原语（例如 assume）也可能缺少静态拒绝证据。
 #[derive(Clone, Debug)]
 pub(super) struct FunctionEffect {
     pub effect: Effect,

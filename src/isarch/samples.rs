@@ -542,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn samples_f5_复用前态格式化字节与模型查询一致() {
+    fn samples_复用前态格式化字节与模型查询一致() {
         use isla_lib::bitvector::b129::B129;
         use isla_lib::ir::Symtab;
         use isla_lib::smt::{smtlib, Config, Context, Model, Solver};
@@ -576,8 +576,8 @@ mod tests {
             Box::new(smtlib::Exp::Var(*wide_symbol)),
             Box::new(smtlib::Exp::Bits((0..256).map(|bit| bit % 7 == 0).collect())),
         ));
-        let enum_name = symtab.intern("zF5Enum");
-        let enum_member = symtab.intern("zF5Member");
+        let enum_name = symtab.intern("zPrestateEnum");
+        let enum_member = symtab.intern("zPrestateMember");
         let enum_register = symtab.intern("zenum_reg");
         let mut shared = SharedState::empty(symtab);
         shared.type_info.enum_members.insert(enum_member, (0, 1, enum_name));
@@ -630,8 +630,8 @@ mod tests {
     }
 
     #[test]
-    fn samples_a1_单二进制无预算时仍使用流式文件() {
-        let root = std::env::temp_dir().join(format!("samples-a1-stream-{}", std::process::id()));
+    fn samples_单二进制无预算时仍使用流式文件() {
+        let root = std::env::temp_dir().join(format!("samples-unlimited-stream-{}", std::process::id()));
         let path = root.join("samples.bin");
         let config = MergeEnumerationConfig {
             enabled: true,
@@ -652,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn samples_f9_报告不得覆盖后端文件() {
+    fn samples_报告不得覆盖后端文件() {
         let outputs = MergeEnumerationConfig {
             outputs: vec![SampleOutputConfig { format: SampleOutputFormat::Binary, path: "same.bin".into() }],
             ..Default::default()
@@ -733,7 +733,7 @@ mod tests {
         .is_ok());
     }
     #[test]
-    fn samples_f4_array_reads_keep_constraints_under_arm_guard() {
+    fn samples_array_reads_keep_constraints_under_arm_guard() {
         use isla_lib::bitvector::b64::B64;
         use isla_lib::memory::Memory;
         use isla_lib::primop_util::smt_value;

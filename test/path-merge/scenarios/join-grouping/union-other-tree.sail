@@ -4,7 +4,7 @@
 // inputs = { path_x = 2 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
-// must_merge = "标签按输入选择；P 域内按守卫取 a 或 c，Q 取单位负载。与 D4 的路径数和输入划分完全相同，唯一守卫覆盖 x=0…3。"
+// must_merge = "标签按输入选择；P 域内按守卫取 a 或 c，Q 取单位负载。与原嵌套次序的路径数和输入划分完全相同，唯一守卫覆盖 x=0…3。"
 // tail_function = "project_union"
 // tail_function_calls = { off = 3, merged = 1 }
 // expected_outcomes = [

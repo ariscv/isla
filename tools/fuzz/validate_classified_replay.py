@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""第 4 步验收驱动：准备输入、当前模型认证、限八路真实重放。"""
+"""准备归类后的重放输入，用当前模型认证后以最多八路执行。"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -142,7 +142,7 @@ def main():
     parser.add_argument('--isarch-processes',type=int,default=2)
     args=parser.parse_args()
     root=Path.cwd(); source=args.source.resolve(); output=args.output.resolve()
-    os.environ.update(PYTHONDONTWRITEBYTECODE='1', TMPDIR=str(root / 'output/fuzz-step4'))
+    os.environ.update(PYTHONDONTWRITEBYTECODE='1', TMPDIR=str(root / 'output/classified-replay'))
     if args.action=='prepare': prepare(root,source,output)
     elif args.action=='certify': certify(root,output,args.isarch_processes)
     else: replay(root,source,output)

@@ -109,16 +109,16 @@ where
         }
     }
 
-    /// W21：`[symbolic_registers]` 声明的 CSR 符号化条目。配置期无 solver，
+    /// `[symbolic_registers]` 声明的 CSR 符号化条目。配置期无 solver，
     /// 注入推迟到 solve-state 启动（apply_symbolic_csrs_to_registers）。
     fn symbolic_csrs(&self) -> &[SymbolicRegisterConfig] {
         &[]
     }
 
-    /// W21：CSR 符号化注入（setup_pre_state 之后、checkpoint 之前）。对每个
+    /// CSR 符号化注入（setup_pre_state 之后、checkpoint 之前）。对每个
     /// 声明的 CSR 按其 IR 类型声明 solver 符号常量、附加位级钉死断言
     /// `(sym & pin_mask) == pin_value`、位组非零域断言（组内按位或 != 0）与
-    /// 派生位等价断言（W22：target 位 ⇔ OR(每组组内全 1)，双向），
+    /// 派生位等价断言（target 位 ⇔ OR(每组组内全 1)，双向），
     /// 然后覆盖执行帧寄存器并同步 pre_state 记录（沿用 setup_pre_state 的
     /// "执行与输出同一变量"约定）。只支持底层 64 位以内位向量的
     /// 平铺形状：`Ty::Bits(w)` 或单 `bits(w)` 字段的 struct（mstatus
@@ -263,7 +263,7 @@ where
                     Box::new(smtlib::bits64(0, 1)),
                 ))));
             }
-            // W22：派生位等价约束（双向，非单向蕴含）：
+            // 派生位等价约束（双向，非单向蕴含）：
             //   target 位 == OR(每组组内 AND 全 1)
             // 任一组全 1 则 target 必 1，target 为 1 则必有某组全 1。用于只读
             // 镜像位（mstatus.SD ⇔ FS=11 ∨ VS=11 ∨ XS=11）：钉 0 与位组自由
@@ -309,7 +309,7 @@ where
         Ok(())
     }
 
-    /// W21：物化阶段的 encdec/assembly 门按具体 CSR 值评估（try_get_assembly_*
+    /// 物化阶段的 encdec/assembly 门按具体 CSR 值评估（try_get_assembly_*
     /// 用独立 solver 执行 zencdec/zassembly，符号 CSR 必须先按当前路径模型
     /// 具体化，否则门会一直读到 defaults 的旧具体值或让守卫在门外 fork）。
     /// 克隆寄存器表并把每个符号 CSR 替换为其模型值。
@@ -339,8 +339,7 @@ where
     /// complete model 补齐具体值写入 isa-state 的寄存器。默认无必输出寄存器。
     ///
     /// 原 `vector_context_registers`（RV64 覆写 vl/vstart/vtype/vcsr）的扩展
-    /// （F4，campaign24 30 例 ok 路径 post-mismatch）：f0-f31/vr0-vr31 与 V 上
-    /// 下文同因——访存路径只把寄存器值织进 DefineConst 链、不产生断言，最终
+    /// f0-f31/vr0-vr31 与 V 上下文同因——访存路径只把寄存器值织进 DefineConst 链、不产生断言，最终
     /// 模型不解释即被 arbitrary 过滤丢弃；而 JSON 的 post-memory 写数据又经
     /// complete model 补全输出具体值，重放侧没有 isa-state 初值可编程
     /// FPR/VPR，只能用 emu 自身复位值，post 期望不可比。寄存器值必须与 post
@@ -539,7 +538,7 @@ where
                     //（complete_model=false 下，z3 对从未出现在断言中的声明常量返回 Arbitrary）。
                     // 这类寄存器对当前指令路径没有实际约束，跳过不输出，避免 isa-state 被全 0
                     // 的 arbitrary 值淹没，只保留真正被符号执行约束过的 pre-state。
-                    // 例外（must_output_register）：V 上下文与 f/v 寄存器堆（F4）即使
+                    // 例外（must_output_register）：V 上下文与 f/v 寄存器堆即使
                     // 未约束也必须输出——重放侧需要用与 post-memory 同源的模型值编程
                     // FPR/VPR 初值，缺失会让 emu 退回自身复位值、post 期望不可比。
                     if fmt_val.is_arbitrary() {
@@ -1023,7 +1022,7 @@ mod tests {
         for register_name in ["vl", "vstart", "vtype", "vcsr"] {
             assert!(target.must_output_register(register_name));
         }
-        // F4：f/v 寄存器堆同样必输出
+        // f/v 寄存器堆同样必输出
         for index in [0, 9, 31] {
             assert!(target.must_output_register(&format!("f{index}")));
             assert!(target.must_output_register(&format!("vr{index}")));
@@ -1446,7 +1445,7 @@ mod tests {
     #[test]
     fn solve_pre_state_serializes_arbitrary_fpr_and_vpr_registers() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-        // F4（campaign24，30 例 ok 路径 post-mismatch）：f/v 寄存器在 pre_state
+        // f/v 寄存器在 pre_state
         // 有符号，但访存路径只把它们的值织进 DefineConst 链、不产生断言，最终
         // 模型不解释 → arbitrary 过滤把它们从 isa-state 丢弃 → 重放无法编程
         // FPR/VPR，emu 用自身复位值与 JSON post（经 complete model 补全的值）
@@ -1500,7 +1499,7 @@ mod tests {
         assert_eq!(r.pte_x(), 8);
     }
 
-    /// W21：mstatus 形状（struct zMstatus { zbits: bits(64) }）的最小夹具——
+    /// mstatus 形状（struct zMstatus { zbits: bits(64) }）的最小夹具——
     /// symtab/type_info/registers 建出与 rv64d.ir 同形的平铺 CSR。
     struct SymbolicCsrFixture {
         shared_state: SharedState<'static, B64>,
@@ -1615,7 +1614,7 @@ mod tests {
         }
     }
 
-    /// mstatus.SD 派生形状（W22）：SD(63) ⇔ FS[14:13]=11 ∨ VS[10:9]=11 ∨ XS[16:15]=11。
+    /// mstatus.SD 派生形状：SD(63) ⇔ FS[14:13]=11 ∨ VS[10:9]=11 ∨ XS[16:15]=11。
     fn sd_derive() -> isla_lib::config::DerivedBitConfig {
         isla_lib::config::DerivedBitConfig { bit: 63, groups: vec![vec![14, 13], vec![10, 9], vec![16, 15]] }
     }
@@ -1704,7 +1703,7 @@ mod tests {
         assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
     }
 
-    /// W22：SD 派生等价（双向）。构造与 csr_sym 配置同形的注入（pin 掉
+    /// SD 派生等价（双向）。构造与 csr_sym 配置同形的注入（pin 掉
     /// MBE/SBE/UXL/SXL、FS≠0 域、SD 派生），验证四个方向：
     /// ① FS=11 且组外位非 11 → SD 必须 1（等值 Sat + 模型位核对）；
     /// ② FS=11 ∧ SD=0 → Unsat（正向蕴含）；
@@ -1788,7 +1787,7 @@ mod tests {
         });
     }
 
-    /// W22：派生位/组位超出实际寄存器位宽是配置与 IR 的矛盾，注入期硬 panic。
+    /// 派生位/组位超出实际寄存器位宽是配置与 IR 的矛盾，注入期硬 panic。
     #[test]
     fn symbolic_csrs_derive_bit_rejects_out_of_width_bits() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
@@ -1955,7 +1954,7 @@ mod tests {
     }
 
     /// 端到端输出：注入后 pre_state 的符号 CSR 在模型下求解，solve_pre_state
-    /// 输出含具体模型值（FS≠0 可见），与 W17 符号 PMA size 的侧通道输出互补
+    /// 输出含具体模型值（FS≠0 可见），与符号 PMA size 的侧通道输出互补
     /// （CSR 走 pre_state 主通道，无需额外记录）。
     #[test]
     fn solve_pre_state_outputs_symbolic_csr_model_value() {

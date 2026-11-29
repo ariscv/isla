@@ -1,4 +1,4 @@
-"""只读复用 E2 场景接口，准备 campaign 配置及编码空间对照。"""
+"""只读复用符号前态场景接口，准备 campaign 配置及编码空间对照。"""
 import json
 import os
 from pathlib import Path
@@ -39,7 +39,7 @@ def prepare(root, experiment, source, scenario, output, random_seed, control_cou
     rng = random.Random(random_seed)
     rng.shuffle(parents)
     controls, records, rejected = [], [], []
-    # 对照重新从 E2 corpus 生成；E0 的类号和固定前态不能移植。
+    # 从符号前态 corpus 重新生成编码对照，按本场景重新取得类号与前态。
     for attempt in range(control_count * 20):
         if len(controls) == control_count:
             break
@@ -53,7 +53,7 @@ def prepare(root, experiment, source, scenario, output, random_seed, control_cou
         change['sample_id'] = sample['sample_id']
         controls.append(sample)
         records.append(change)
-    assert len(controls) == control_count, 'E2 编码空间对照生成预算耗尽'
+    assert len(controls) == control_count, '符号前态编码空间对照生成预算耗尽'
     (output / 'control-inputs.jsonl').write_text(''.join(
         json.dumps(row, ensure_ascii=False, separators=(',', ':'))+'\n' for row in controls))
     fuzz.write_json(output / 'controls.json', records)

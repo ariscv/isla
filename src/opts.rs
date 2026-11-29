@@ -68,7 +68,7 @@ pub fn print_usage(opts: &Options, free: &str, code: i32) -> ! {
         None => "[tool]".to_string(),
     };
     let brief = format!("Usage: {} [options]{}{}", tool, if free.is_empty() { "" } else { " " }, free);
-    // isarch 的 M0 原型参数不进入共享解析器输出的公共帮助。
+    // 共享解析器只在公共帮助中展示常规选项。
     for line in opts.usage(&brief).lines().filter(|line| !line.contains("--judge-resident")) {
         eprintln!("{line}");
     }

@@ -686,7 +686,7 @@ mod build_ite_tests {
             }
         }
 
-        // F4：同一标签必须保持载荷类型与位宽，不能借标签 ITE 隐藏不兼容值。
+        // 同一标签必须保持载荷类型与位宽，不能借标签 ITE 隐藏不兼容值。
         for (left, right) in [(Val::Unit, Val::Bool(true)), (Val::Bits(B64::new(1, 8)), Val::Bits(B64::new(1, 16)))] {
             assert!(matches!(
                 merge_val(

@@ -33,27 +33,27 @@ fn read_with_width(width: u32) {
         .any(|e| matches!(e, Event::ReadMem {address: Val::Symbolic(a), ..} if *a == address)));
 }
 #[test]
-fn review35_seq_width_64() {
+fn seq_width_64() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     read_with_width(64);
 }
 #[test]
-fn review35_seq_width_65() {
+fn seq_width_65() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     read_with_width(65);
 }
 #[test]
-fn review35_seq_width_129() {
+fn seq_width_129() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     read_with_width(129);
 }
 #[test]
-fn review35_seq_width_1024() {
+fn seq_width_1024() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     read_with_width(1024);
 }
 #[test]
-fn review35_seq_concrete_wide_read() {
+fn seq_concrete_wide_read() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B129>::new(&ctx);
@@ -65,7 +65,7 @@ fn review35_seq_concrete_wide_read() {
     assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
 }
 #[test]
-fn review35_seq_initial_and_write_read_matrix() {
+fn seq_initial_and_write_read_matrix() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let info = SourceLoc::unknown();
     for sw in [false, true] {
@@ -105,7 +105,7 @@ fn review35_seq_initial_and_write_read_matrix() {
 }
 
 #[test]
-fn review35_named_tlb_dependency_baseline_comparison() {
+fn named_tlb_dependency_baseline_comparison() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     use isla_lib::executor::{start_single, LocalFrame, Run, TaskId, TaskState};
     use isla_lib::ir::{Exp as IrExp, IRTypeInfo, Instr, Loc, SharedState, Symtab, Ty as IrTy, UVal, RETURN};
@@ -114,7 +114,7 @@ fn review35_named_tlb_dependency_baseline_comparison() {
     let defs = &[];
     let mut symtab = Symtab::new();
     let reg = symtab.intern("zcore_TLB");
-    let function = symtab.intern("zreview35");
+    let function = symtab.intern("ztlb_dependency");
     let shared = SharedState::<B64>::new(
         symtab,
         defs,
@@ -162,22 +162,22 @@ fn write_with_width(width: u32) {
         .unwrap());
 }
 #[test]
-fn review35_seq_write_width_64() {
+fn seq_write_width_64() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     write_with_width(64);
 }
 #[test]
-fn review35_seq_write_width_65() {
+fn seq_write_width_65() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     write_with_width(65);
 }
 #[test]
-fn review35_seq_write_width_129() {
+fn seq_write_width_129() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     write_with_width(129);
 }
 #[test]
-fn review35_seq_write_width_1024() {
+fn seq_write_width_1024() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     write_with_width(1024);
 }
