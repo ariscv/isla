@@ -2706,6 +2706,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         super::stats::region_progress::enabled() && shared.symtab.to_str(frame.function_name) == "zpmpCheck";
     let mut exit_prefix = Vec::new();
     let mut exit_ids = None;
+    let mut compact_exits = None;
     let arm_start = solver.loop_arm_count();
     let root_branch = region.branch_pc;
     let root_region = region.clone();
@@ -2747,6 +2748,28 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             let (mut work, parent) = pending.complete(frontier);
             if back_edges.contains(&work.target) && !back_edges.contains(&(work.original.pc + 1)) {
                 work.arms.swap(0, 1);
+            }
+            if parent.is_none() && compact_exits == Some(false) && !exit_prefix.is_empty() {
+                // 保留最后一轮的原始成员，和早期轮次一起做精确分组。
+                assert!(continuation.is_none(), "闭合重分组只接收已到真实出口的成员");
+                exit_prefix.extend(work.arms.into_iter().flatten());
+                let guard = loop_exit_guard(&exit_prefix);
+                let condition = solver.define_const(guard.clone(), info);
+                solver.assert_region_exit(guard);
+                return finish_arrivals(
+                    record_id,
+                    condition,
+                    &root_region,
+                    false,
+                    original_frame.region_execution.is_none(),
+                    &original_base,
+                    [exit_prefix, Vec::new()],
+                    frame,
+                    state,
+                    shared,
+                    solver,
+                    info,
+                );
             }
             let finishing_segment = parent.is_none() && continuation.is_some();
             let mut guard = work.base.local_state.speculative_access.as_ref().unwrap().guard.clone();
@@ -2860,6 +2883,9 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         part.region_execution = original_frame.region_execution.clone();
                         part.speculation_mode = original_frame.speculation_mode;
                     }
+                    work.original.region_execution = original_frame.region_execution.clone();
+                    work.original.region_arm = original_frame.region_arm;
+                    work.original.speculation_mode = original_frame.speculation_mode;
                     *frame = work.original;
                     return Ok(result);
                 }
@@ -2999,28 +3025,42 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     let exits = std::iter::once(work.arms[0].pop().expect("根退出前沿必须存活")).chain(
                         children.into_iter().map(|mut child| child.arms[0].pop().expect("退出脊柱必须已有存活前沿")),
                     );
-                    for exit in exits {
-                        append_loop_exit(
-                            &mut exit_prefix,
-                            &mut exit_ids,
-                            exit,
-                            &shared.symtab,
+                    let compact = *compact_exits.get_or_insert_with(|| {
+                        loop_fold::exits_always_compatible(
+                            &original_base,
+                            &root_region,
                             solver,
-                            |previous, next, ids, solver| {
-                                fold_loop_exit(
-                                    previous,
-                                    next,
-                                    ids,
-                                    &original_base,
-                                    &root_region,
-                                    loop_writes_memory,
-                                    state,
-                                    shared,
-                                    solver,
-                                    info,
-                                )
-                            },
-                        )?;
+                            state.execution_limits.as_ref().unwrap().merge_concrete_values,
+                        )
+                    });
+                    let before = exit_prefix.len();
+                    if compact {
+                        for exit in exits {
+                            append_loop_exit(
+                                &mut exit_prefix,
+                                &mut exit_ids,
+                                exit,
+                                &shared.symtab,
+                                solver,
+                                |previous, next, ids, solver| {
+                                    fold_loop_exit(
+                                        previous,
+                                        next,
+                                        ids,
+                                        &original_base,
+                                        &root_region,
+                                        loop_writes_memory,
+                                        state,
+                                        shared,
+                                        solver,
+                                        info,
+                                    )
+                                },
+                            )?;
+                        }
+                    } else {
+                        // 配对可能受未见到的出口影响，先保留各轮的到达状态。
+                        exit_prefix.extend(exits);
                     }
                     let guard = arm
                         .local_state
@@ -3063,15 +3103,25 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     })?;
                     assert!(matches!(result, RegionResult::Merged));
                     if crate::config::RegionOptions::current().prefix_compact {
-                        loop_fold::compact_frontiers(
-                            &mut exit_prefix,
-                            &mut next,
-                            &mut exit_ids,
-                            &original_base,
-                            arm_start,
-                            solver,
-                            info,
-                        );
+                        if compact {
+                            loop_fold::compact_frontiers(
+                                &mut exit_prefix,
+                                &mut next,
+                                &mut exit_ids,
+                                &original_base,
+                                arm_start,
+                                solver,
+                                info,
+                            );
+                        } else {
+                            loop_fold::compact_history(
+                                &mut exit_prefix[before..],
+                                &mut next,
+                                &original_base,
+                                solver,
+                                info,
+                            );
+                        }
                     }
                     #[cfg(test)]
                     loop_fold::sample_frontiers(&exit_prefix, &next, &exit_ids, solver);
