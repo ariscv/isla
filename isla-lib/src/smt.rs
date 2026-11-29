@@ -1483,9 +1483,11 @@ mod arm_replay;
 mod coi;
 mod const_binding;
 mod join_selection;
+mod loop_exit;
 pub(crate) use arm_replay::ArmReplay;
 use const_binding::ConstBinding;
 pub(crate) use join_selection::BranchSelection;
+pub(crate) use loop_exit::LoopExitSlice;
 pub mod rewrite;
 #[cfg(test)]
 mod rewrite_tests;

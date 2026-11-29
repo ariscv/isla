@@ -254,6 +254,15 @@ pub(in crate::executor) struct Retry<B> {
 }
 
 impl<B: BV> Retry<B> {
+    pub(super) fn exit_slices<'ctx>(&self, solver: &Solver<'ctx, B>) -> Vec<LoopExitSlice<'ctx>> {
+        match &self.candidates {
+            Candidates::Finite { values, range } if self.is_local() && range.len() > 1 => {
+                values[range.clone()].iter().map(|c| solver.loop_exit_slice(&c.guard, &c.choices)).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     pub(super) fn remainder_guard(&self) -> Option<smtlib::Exp<Sym>> {
         self.shared.as_ref().map(|_| self.candidates.union(1))
     }
@@ -420,6 +429,11 @@ pub(in crate::executor) fn resume<B: BV>(
     if let Some(selected) = retry.candidates.selected() {
         if retry.is_local() && frame.region_execution.is_some() {
             solver.mark_loop_slice();
+            if let (Some(slice), Candidates::Finite { range, .. }) =
+                (&mut frame.region_execution.as_mut().unwrap().local_control_slice, &retry.candidates)
+            {
+                slice.index = Some(range.start);
+            }
         }
         if let Some(shared) = &retry.shared {
             let Candidates::Finite { range, .. } = &retry.candidates else { unreachable!() };
@@ -462,6 +476,23 @@ pub(in crate::executor) struct ControlSlice {
     depth: usize,
     head: usize,
     info: SourceLoc,
+    pub(super) index: Option<usize>,
+}
+
+/// 同一控制量可从多条正常路径退出。按入口序号保留每一条到达守卫。
+pub(super) fn record_exit_arrival<B: BV>(exit_slices: &mut [LoopExitSlice], arrival: &LocalFrame<B>) {
+    let index = arrival
+        .region_execution
+        .as_ref()
+        .and_then(|execution| execution.local_control_slice)
+        .and_then(|slice| slice.index)
+        .expect("完整循环到达帧必须保留控制量片序号");
+    let guard = arrival.local_state.speculative_access.as_ref().unwrap().guard.clone().expect("退出帧必须有到达守卫");
+    let reach = &mut exit_slices[index].reach;
+    *reach = Some(match reach.take() {
+        None => guard,
+        Some(previous) => smtlib::Exp::Or(Box::new(previous), Box::new(guard)),
+    });
 }
 
 impl ControlSlice {
@@ -471,7 +502,7 @@ impl ControlSlice {
                 sites.iter().find(|site| site.region.as_ref().is_some_and(|control| Arc::ptr_eq(control, region)))
             })
             .expect("控制量拆片必须来自当前调用的循环分析");
-        Self { function, depth, head: site.head, info: site.info }
+        Self { function, depth, head: site.head, info: site.info, index: None }
     }
 }
 

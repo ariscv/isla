@@ -205,6 +205,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     fn coi_check(&self, assertions: &[Z3_ast], condition: Option<&Exp<Sym>>, info: SourceLoc) -> SmtResult {
         let query = self.query_from_assertions(assertions);
+        self.check_feasibility_query(&query, condition, info)
+    }
+
+    pub(super) fn check_feasibility_query(
+        &self,
+        query: &query::QuerySolver<'_>,
+        condition: Option<&Exp<Sym>>,
+        info: SourceLoc,
+    ) -> SmtResult {
         let budget = query.resource_budget(None);
         let slow = self.slow_query_begin(query.z3_solver);
         let start = Instant::now();
