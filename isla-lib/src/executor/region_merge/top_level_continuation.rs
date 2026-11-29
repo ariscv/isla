@@ -3,6 +3,7 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod suffix;
+pub(in crate::executor) use suffix::limits_unreachable;
 
 struct Continuation {
     region: Arc<Region>,
@@ -206,7 +207,8 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     info: SourceLoc,
 ) -> Result<Option<RegionResult>, ExecError> {
     let limits = state.execution_limits.as_ref().expect("区域续行需要执行配置");
-    if !unrestricted_adaptive(state, policy(frame, state, info))
+    let mode = policy(frame, state, info);
+    if mode != MergeMode::Adaptive
         || state.pc_limit.is_some()
         || state.region_step_budget().is_some()
         || crate::config::RegionOptions::current().merge_depth_limit().is_some()
@@ -222,6 +224,11 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     else {
         return Ok(None);
     };
+    if !unrestricted_adaptive(state, mode)
+        && frame.region_arrivals.iter().any(|part| !limits_unreachable(part, solver, shared, limits))
+    {
+        return Ok(None);
+    }
     let original = std::mem::take(&mut frame.region_arrivals);
     let mut candidate = frame.clone();
     let mut arms = original.clone();
@@ -350,6 +357,12 @@ mod tests {
 
     #[test]
     fn collector_reads_original_strings_after_last_use_join() {
+        for max_forks in [None, Some(8)] {
+            check_collector_after_last_use_join(max_forks);
+        }
+    }
+
+    fn check_collector_after_last_use_join(max_forks: Option<u32>) {
         use smtlib::Exp::{Bool, Eq, Var};
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let info = SourceLoc::unknown();
@@ -379,6 +392,7 @@ mod tests {
         let frame =
             LocalFrame::new(function, &[(input, &Ty::Bool)], &Ty::Bool, Some(&[Val::Symbolic(selector)]), &body);
         let mut limits = ExecutionLimits::default().with_path_merging(true);
+        limits.max_forks_per_path = max_forks;
         limits.merge_concrete_values = false;
         let state = TaskState::new().with_execution_limits(limits);
         let observed = Mutex::new(Vec::new());
