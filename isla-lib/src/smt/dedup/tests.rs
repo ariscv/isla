@@ -62,6 +62,90 @@ fn dedup_deferred_branch_discards_structurally_false_condition() {
 }
 
 #[test]
+fn deferred_boolean_proof_reuses_recomputed_alignment_guard() {
+    use crate::primop::eq_int;
+    use crate::primop_util::smt_i128;
+
+    const CHILD: &str = "DEFERRED_ALIGNMENT_GUARD_TEST_CHILD";
+    let Ok(mode) = std::env::var(CHILD) else {
+        for mode in ["lazy", "native"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "smt::dedup::tests::deferred_boolean_proof_reuses_recomputed_alignment_guard",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+    let lazy_z3_scope = match mode.as_str() {
+        "lazy" => true,
+        "native" => false,
+        _ => panic!("未知测试模式：{mode}"),
+    };
+    configure_tastic(Tactic::Qfaufbv);
+    crate::config::RegionOptions { lazy_z3_scope, ..Default::default() }.configure();
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = false;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let address = solver.declare_const(Ty::BitVec(64), info);
+    let remainder = |solver: &mut Solver<B64>| {
+        let value = Bvsrem(Box::new(ZeroExtend(64, Box::new(Var(address)))), Box::new(smt_i128(8)));
+        solver.define_const(value, info)
+    };
+    let initial = remainder(&mut solver);
+    let Val::Symbolic(aligned) = eq_int(Val::Symbolic(initial), Val::I128(0), &mut solver, info).unwrap() else {
+        panic!("无前提时，对齐条件须保留为符号值");
+    };
+    let unrelated = solver.declare_const(Ty::Bool, info);
+    let check_alignment = |solver: &mut Solver<B64>, expected: Option<bool>| {
+        reset_path_smt_stats();
+        let repeated = remainder(solver);
+        assert_ne!(initial, repeated);
+        let result = eq_int(Val::Symbolic(repeated), Val::I128(0), solver, info).unwrap();
+        match expected {
+            Some(value) => assert_eq!(result, Val::Bool(value)),
+            None => assert!(matches!(result, Val::Symbolic(_)), "对齐条件须保留为符号值，实际为 {result:?}"),
+        }
+        assert_eq!(path_smt_stats().solver_checks, 0);
+    };
+    solver.with_deferred_region_queries(|solver| {
+        for is_aligned in [true, false] {
+            let guard = if is_aligned { Var(aligned) } else { Not(Box::new(Var(aligned))) };
+            let arm = solver.start_transaction_with_guard(Some(guard));
+            check_alignment(solver, lazy_z3_scope.then_some(is_aligned));
+            solver.rollback_transaction(arm);
+            check_alignment(solver, None);
+        }
+
+        solver.start_transaction_with_guard(Some(Var(aligned)));
+        let inner = solver.start_transaction_with_guard(Some(Var(unrelated)));
+        check_alignment(solver, lazy_z3_scope.then_some(true));
+        solver.rollback_transaction(inner);
+        solver.commit_transaction();
+        check_alignment(solver, None);
+
+        let tx = solver.start_transaction();
+        solver.with_transaction_condition(&Not(Box::new(Var(aligned))), |solver| {
+            check_alignment(solver, lazy_z3_scope.then_some(false));
+        });
+        check_alignment(solver, None);
+        solver.rollback_transaction(tx);
+    });
+}
+
+#[test]
 fn dedup_definition_arm_close_does_not_require_model() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
