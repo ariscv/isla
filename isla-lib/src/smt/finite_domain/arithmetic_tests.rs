@@ -1,3 +1,4 @@
+use super::arithmetic::JOINT_ORDINARY_VISITS;
 use super::*;
 use crate::bitvector::b64::B64;
 use Exp::*;
@@ -434,4 +435,82 @@ fn segment_carry_alias_ancestor_rollback_restores_scope() {
         assert_eq!(PathConditions::new(solver).unwrap().known_choice(solver, &valid), None);
         let _ = boundary;
     });
+}
+
+#[test]
+fn boolean_refutation_checks_active_guard_before_old_assertions() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    config.solver_options.incremental_choice_dag = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let input = solver.declare_bitvector(128, info);
+    let parity = solver.define_const(Bvand(Box::new(Var(input)), Box::new(integer(1))), info);
+    let start = test_query_count();
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        solver.assert(Or(Box::new(eq(input, 1)), Box::new(eq(input, 2))));
+        for n in 0..128 {
+            let prior = solver.declare_bitvector(128, info);
+            solver.assert(eq(prior, n));
+        }
+        let target = eq(input, 2);
+        let arm = solver.start_transaction_with_guard(Some(Not(Box::new(eq(parity, 0)))));
+        JOINT_ORDINARY_VISITS.set(0);
+        assert!(solver.finite_domain_predicate_impossible(&target));
+        assert_eq!(JOINT_ORDINARY_VISITS.get(), 0, "被活动守卫排除的候选无需投影旧断言");
+        solver.rollback_transaction(arm);
+        assert!(!solver.finite_domain_predicate_impossible(&target));
+        solver.rollback_transaction(root);
+    });
+    assert_eq!(test_query_count(), start);
+}
+
+#[test]
+fn boolean_refutation_keeps_joint_residual_check() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    config.solver_options.incremental_choice_dag = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let input = solver.declare_bitvector(128, info);
+    let flag = Var(solver.declare_const(Ty::Bool, info));
+    solver.assert(Or(Box::new(eq(input, 1)), Box::new(eq(input, 2))));
+    let target = eq(input, 2);
+    let arm = solver.start_transaction_with_guard(Some(Or(Box::new(flag.clone()), Box::new(eq(input, 1)))));
+    assert!(!solver.finite_domain_predicate_impossible(&target));
+    let nested = solver.start_transaction_with_guard(Some(Or(Box::new(Not(Box::new(flag))), Box::new(eq(input, 1)))));
+    JOINT_ORDINARY_VISITS.set(0);
+    assert!(solver.finite_domain_predicate_impossible(&target));
+    assert!(JOINT_ORDINARY_VISITS.get() > 0, "两条守卫需合取才能排除候选");
+    solver.rollback_transaction(nested);
+    assert!(!solver.finite_domain_predicate_impossible(&target));
+    solver.rollback_transaction(arm);
+}
+
+#[test]
+fn boolean_refutation_keeps_candidates_when_only_the_guard_range_decides() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.incremental_choice_dag = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let input = solver.declare_bitvector(128, info);
+    let byte = solver.declare_bitvector(8, info);
+    let flag = solver.declare_const(Ty::Bool, info);
+    solver.assert(Or(Box::new(eq(input, 1)), Box::new(eq(input, 2))));
+    solver.assert(Var(flag));
+    let extended = ZeroExtend(120, Box::new(Var(byte)));
+    let signed_sum = |rhs| Bvslt(Box::new(Bvadd(Box::new(extended.clone()), Box::new(rhs))), Box::new(integer(0)));
+    let mut guard = solver.translate_exp(&signed_sum(integer(2)));
+    assert_eq!(guard.structural_bool(), Some(false));
+    assert_eq!(guard.get_bool_value(), None);
+    let arm = solver.start_transaction_with_guard(Some(signed_sum(Var(input))));
+    assert!(!solver.finite_domain_predicate_impossible(&eq(input, 2)));
+    solver.rollback_transaction(arm);
 }

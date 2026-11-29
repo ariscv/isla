@@ -13,6 +13,7 @@ const SCALAR_PROOF_DEPTH: usize = 128;
 thread_local! {
     pub(super) static JOINT_RESIDUALS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     pub(super) static JOINT_SOURCE_REBUILDS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static JOINT_ORDINARY_VISITS: Cell<usize> = const { Cell::new(0) };
     pub(super) static JOINT_SOURCE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static COMBINED_VALUES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -881,6 +882,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 relevant_facts.push((exp, inputs, ast, mask, depends, is_guard));
             }
+            // 普通断言原本按从新到旧排列。只在批量布尔反证中提前访问活动守卫。
+            let guard_start = if batch_refutation {
+                relevant_facts.partition_point(|(_, _, _, _, _, is_guard)| !is_guard)
+            } else {
+                relevant_facts.len()
+            };
+            let (ordinary_facts, active_guards) = relevant_facts.split_at(guard_start);
             let mut negative_atoms = Vec::new();
             let mut literals = HashMap::new();
             for sym in prefix.bool_symbols().filter(|_| !batch_refutation) {
@@ -973,10 +981,30 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let mut exact = true;
                 let mut reuse_witness = self.has_stashed_model() && bindings.is_empty();
                 let mut possible = true;
-                let assertions = relevant_facts.iter().map(|(exp, inputs, ast, mask, depends, is_guard)| {
-                    (Some((*exp, inputs.as_ref(), *mask, *depends)), *ast, *is_guard)
-                });
+                let mut guard_and_binding_residuals = Vec::new();
+                let assertions =
+                    active_guards.iter().chain(ordinary_facts).map(|(exp, inputs, ast, mask, depends, is_guard)| {
+                        (Some((*exp, inputs.as_ref(), *mask, *depends)), *ast, *is_guard)
+                    });
                 for (source, original, is_guard) in assertions.chain(bindings.iter().map(|ast| (None, ast, true))) {
+                    #[cfg(test)]
+                    JOINT_ORDINARY_VISITS.set(JOINT_ORDINARY_VISITS.get() + usize::from(!is_guard));
+                    let early_guard = batch_refutation && is_guard && source.is_some();
+                    let mut add_residual = |fact| {
+                        if early_guard {
+                            let mut guard = Ast::clone(&fact);
+                            // 单项区间判定也可能返回假，但原合取不逐项使用区间判定。
+                            if guard.structural_bool() == Some(false) && guard.get_bool_value() == Some(false) {
+                                return false;
+                            }
+                        }
+                        if batch_refutation && is_guard {
+                            guard_and_binding_residuals.push(fact);
+                        } else {
+                            residual = residual.mk_and(&fact);
+                        }
+                        true
+                    };
                     let rewrites = prefix.index.rewrites.for_assertion(is_guard);
                     let relevant = if let Some((_, _, mask, _)) = source {
                         local_replacements
@@ -1051,7 +1079,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                 };
                                 if batch_refutation {
                                     // 原始定义上的代入与原生 AST 上的代入都是当前候选的前提。
-                                    residual = residual.mk_and(&other);
+                                    if !add_residual(other) {
+                                        return true;
+                                    }
                                 } else if let Some(current) = other.structural_bool() {
                                     truth = Some(current);
                                     fact = other;
@@ -1077,8 +1107,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             } else {
                                 exact = false;
                             }
-                            residual = residual.mk_and(&fact);
+                            if !add_residual(fact) {
+                                return true;
+                            }
                         }
+                    }
+                }
+                if possible {
+                    // 幸存候选仍按普通断言、活动守卫、绑定的原顺序合取原始投影项。
+                    for fact in guard_and_binding_residuals {
+                        residual = residual.mk_and(&fact);
                     }
                 }
                 #[cfg(test)]
