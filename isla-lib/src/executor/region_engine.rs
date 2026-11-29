@@ -883,16 +883,20 @@ fn prepare_state<'ir, B: BV>(
     }
     let lhs = left.local_state.speculative_access.as_ref().unwrap();
     let rhs = right.local_state.speculative_access.as_ref().unwrap();
-    if let Some(limits) = &state.execution_limits {
-        if limits.max_path_depth.is_some()
+    let limits = state.execution_limits.as_ref();
+    let mut policy_mismatch = None;
+    if let Some(limits) = limits {
+        // 即使计数相同，合并值仍可能在消费者处引入额外分叉。
+        if limits.tracks_policy_forks() && !Arc::ptr_eq(&left.execution_limit_state, &right.execution_limit_state) {
+            policy_mismatch = Some(SpeculativeRejectReason::SamplingState);
+        } else if limits.max_path_depth.is_some()
             && left.execution_limit_state.control_flow_steps() != right.execution_limit_state.control_flow_steps()
         {
-            return Err(reject(base, SpeculativeRejectReason::DepthMismatch));
-        }
-        if limits.max_backjumps_per_loop.is_some()
+            policy_mismatch = Some(SpeculativeRejectReason::DepthMismatch);
+        } else if limits.max_backjumps_per_loop.is_some()
             && left.execution_limit_state.loop_counts != right.execution_limit_state.loop_counts
         {
-            return Err(reject(base, SpeculativeRejectReason::LoopHistoryMismatch));
+            policy_mismatch = Some(SpeculativeRejectReason::LoopHistoryMismatch);
         }
     }
     if let Some((reg, _)) = state.pc_limit {
@@ -1402,6 +1406,15 @@ fn prepare_state<'ir, B: BV>(
     access.writes.register_write_order = write_order;
     local.speculative_access = Some(access);
     merged.pc = left.pc;
+    if let Some(reason) = policy_mismatch {
+        let limits = limits.unwrap();
+        if ![left, right, &merged]
+            .into_iter()
+            .all(|frame| region_merge::limits_unreachable(frame, solver, shared, limits))
+        {
+            return Err(reject(base, reason));
+        }
+    }
     Ok(PreparedState { frame: merged, single_arm_reads })
 }
 

@@ -155,6 +155,9 @@ fn run_b<'ir, B: BV>(
         let owner = solver.new_logical_arm(None);
         let tx = solver.start_transaction_with_guard(Some(guard.clone()));
         let mut frame = branch_arm(&base, pc, guard.clone(), owner);
+        if frame.execution_limit_state.has_staged_jump_fork() {
+            cost::make_mut(&mut frame.execution_limit_state).consume_jump_fork(false);
+        }
         let result = solver.with_logical_arm(owner, |solver| {
             advance_region_arm(
                 tid,

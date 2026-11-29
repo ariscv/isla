@@ -2516,6 +2516,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
     let mut last_z3_reset = Instant::now();
     let limit_handler = task_state.execution_limits.as_ref().map(ExecutionLimitHandler::new);
     let mut comparison_jump = None;
+    let tracks_policy_forks = task_state.execution_limits.as_ref().is_some_and(ExecutionLimits::tracks_policy_forks);
 
     'main_loop: loop {
         region_engine::prefix_resume::next_instruction(frame, solver);
@@ -2818,6 +2819,21 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         let test_true = Var(v);
                         let test_false = Not(Box::new(Var(v)));
 
+                        // 有限额时先核对两侧确实可行，随后只登记一次普通分叉。
+                        let deferred_comparison = deferred_comparison && !tracks_policy_forks;
+                        let ordinary_fork = |frame: &mut LocalFrame<'ir, B>| match limit_handler.as_ref() {
+                            Some(handler) => handler.on_branch_fork(
+                                cost::make_mut(&mut frame.execution_limit_state),
+                                frame.function_name,
+                                frame.pc,
+                                &frame.backtrace,
+                                *info,
+                            ),
+                            None => ExecutionLimitDecision::Fork {
+                                fork_id: cost::make_mut(&mut frame.execution_limit_state).record_fork(),
+                            },
+                        };
+                        let mut policy_decision = None;
                         let mut attempted = false;
                         let mut prefix_resume;
                         let (can_be_true, can_be_false) = loop {
@@ -2842,7 +2858,15 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                             prefix_resume = region_engine::prefix_resume::active(frame);
                             if can_be_true && can_be_false {
                                 let mode = region_merge::policy(frame, task_state, *info);
-                                if !prefix_resume
+                                policy_decision = tracks_policy_forks.then(|| ordinary_fork(frame));
+                                let can_fork = policy_decision
+                                    .as_ref()
+                                    .is_none_or(|decision| matches!(decision, ExecutionLimitDecision::Fork { .. }));
+                                if can_fork && policy_decision.is_some() && frame.region_execution.is_some() {
+                                    cost::make_mut(&mut frame.execution_limit_state).stage_jump_fork();
+                                }
+                                if can_fork
+                                    && !prefix_resume
                                     && mode == crate::config::MergeMode::Off
                                     && frame.region_execution.is_some()
                                 {
@@ -2852,9 +2876,10 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                     {
                                         speculation::force_failure(frame, task_state, shared_state, *info, &error);
                                     }
-                                    if reason.verified_prefix(crate::config::RegionOptions::current())
-                                        && region_merge::can_split_nested_branch(frame, task_state)
-                                        && !region_merge::prefix_commit::can_capture(frame, reason)
+                                    if region_merge::can_split_nested_branch(frame, task_state)
+                                        && (policy_decision.is_some()
+                                            || (reason.verified_prefix(crate::config::RegionOptions::current())
+                                                && !region_merge::prefix_commit::can_capture(frame, reason)))
                                     {
                                         region_merge::separate_nested_branch(v, *target, frame, solver)?;
                                         region_merge::record_local_rejection(frame, task_state, shared_state, &error);
@@ -2862,7 +2887,10 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                     }
                                     return Err(error);
                                 }
-                                if !attempted && !prefix_resume && mode != crate::config::MergeMode::Off {
+                                if can_fork && !attempted && !prefix_resume && mode != crate::config::MergeMode::Off {
+                                    if policy_decision.is_some() && frame.region_execution.is_none() {
+                                        cost::make_mut(&mut frame.execution_limit_state).stage_jump_fork();
+                                    }
                                     match region_merge::try_region(
                                         v,
                                         *target,
@@ -2897,18 +2925,10 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                             break (can_be_true, can_be_false);
                         };
                         if can_be_true && can_be_false {
-                            let decision = match limit_handler.as_ref() {
-                                Some(handler) => handler.on_branch_fork(
-                                    cost::make_mut(&mut frame.execution_limit_state),
-                                    frame.function_name,
-                                    frame.pc,
-                                    &frame.backtrace,
-                                    *info,
-                                ),
-                                None => ExecutionLimitDecision::Fork {
-                                    fork_id: cost::make_mut(&mut frame.execution_limit_state).record_fork(),
-                                },
-                            };
+                            if frame.region_execution.is_none() && frame.execution_limit_state.has_staged_jump_fork() {
+                                cost::make_mut(&mut frame.execution_limit_state).clear_staged_jump_fork();
+                            }
+                            let decision = policy_decision.unwrap_or_else(|| ordinary_fork(frame));
                             let fork_id = match decision {
                                 ExecutionLimitDecision::Fork { fork_id } => fork_id,
                                 ExecutionLimitDecision::Truncate(reason) => {
@@ -2944,10 +2964,13 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                 probe::taint_info(log::FORK, v, Some(shared_state), solver)
                             });
 
-                            if prefix_resume && frame.region_execution.is_some() {
+                            if frame.region_execution.is_some() && (prefix_resume || tracks_policy_forks) {
                                 region_merge::separate_nested_branch(v, *target, frame, solver)?;
-                                for (side, part) in frame.region_arrivals.iter_mut().enumerate() {
-                                    cost::make_mut(&mut part.execution_limit_state).advance_path_signature(side == 0);
+                                if !tracks_policy_forks {
+                                    for (side, part) in frame.region_arrivals.iter_mut().enumerate() {
+                                        cost::make_mut(&mut part.execution_limit_state)
+                                            .advance_path_signature(side == 0);
+                                    }
                                 }
                                 return Ok(Run::Suspended);
                             }
@@ -6309,6 +6332,7 @@ mod tests {
 
         #[test]
         fn 寄存器索引必须按边界拆分而不是枚举非法值() {
+            crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             use crate::bitvector::b129::B129;
             let mut failures = Vec::new();
             for count in [1, 2] {
@@ -7102,6 +7126,7 @@ mod tests {
 
         #[test]
         fn 宽位转换在合并前后保留数值() {
+            crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             for width in [64, 65, 128, 129] {
                 for signed in [false, true] {
                     for merge in [false, true] {
@@ -9586,35 +9611,40 @@ mod tests {
             let vector = test_name(343);
             let mut lets = HashMap::default();
             lets.insert(vector, UVal::Init(Val::Vector(vec![Val::List(vec![]), Val::List(vec![Val::Unit])])));
-            let results = run_all_with_bindings(
-                vec![
-                    Instr::Decl(branch, Ty::Bool, info()),
-                    Instr::Decl(data, Ty::Bits(8), info()),
-                    Instr::Decl(index, Ty::I128, info()),
-                    Instr::Jump(Exp::Id(branch), 6, info()),
-                    Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(0, 8)), info()),
-                    Instr::Goto(8),
-                    Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(1, 8)), info()),
-                    Instr::Goto(8),
-                    Instr::PrimopUnary(Loc::Id(index), primop::unary_primops()["sail_unsigned"], Exp::Id(data), info()),
-                    Instr::Jump(
-                        Exp::Call(Op::IsEmpty, vec![Exp::Call(Op::Bvaccess, vec![Exp::Id(vector), Exp::Id(index)])]),
-                        12,
-                        info(),
-                    ),
-                    Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
-                    Instr::Goto(13),
-                    Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
-                    Instr::End,
-                ],
-                ExecutionLimits::default().with_path_merging(true).with_max_path_depth(4),
-                empty_shared_state(),
-                RegisterBindings::new(),
-                lets,
-            );
-            assert_eq!(results.len(), 2);
-            assert!(results.iter().any(|r| matches!(r, Ok(Run::Finished(Val::Bool(true))))));
-            assert!(results.iter().any(|r| matches!(r, Ok(Run::Finished(Val::Bool(false))))));
+            let program = vec![
+                Instr::Init(branch, Ty::Bool, region_merge_tests::input(0), info()),
+                Instr::Decl(data, Ty::Bits(8), info()),
+                Instr::Decl(index, Ty::I128, info()),
+                Instr::Jump(Exp::Id(branch), 6, info()),
+                Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(0, 8)), info()),
+                Instr::Goto(8),
+                Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(1, 8)), info()),
+                Instr::Goto(8),
+                Instr::PrimopUnary(Loc::Id(index), primop::unary_primops()["sail_unsigned"], Exp::Id(data), info()),
+                Instr::Jump(
+                    Exp::Call(Op::IsEmpty, vec![Exp::Call(Op::Bvaccess, vec![Exp::Id(vector), Exp::Id(index)])]),
+                    12,
+                    info(),
+                ),
+                Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+                Instr::Goto(13),
+                Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+                Instr::End,
+            ];
+            let shared = empty_shared_state();
+            let run = |merge| {
+                region_merge_tests::paths_with_state(
+                    program.clone(),
+                    &shared,
+                    1,
+                    ExecutionLimits::default().with_path_merging(merge).with_max_path_depth(4),
+                    crate::memory::Memory::new(),
+                    |frame| {
+                        frame.add_lets(&lets);
+                    },
+                )
+            };
+            region_merge_tests::equivalent_paths(&run(false), &run(true), 1, true);
         }
 
         #[test]

@@ -2,6 +2,9 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[path = "region_execution_limit_tests.rs"]
+mod execution_limit_tests;
+
 #[path = "merge_cond_specialize_tests.rs"]
 mod merge_cond_specialize_tests;
 
