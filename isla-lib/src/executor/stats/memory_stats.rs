@@ -321,7 +321,11 @@ fn bindings_bytes<B: BV>(bindings: &crate::ir::Bindings<B>) -> usize {
 fn state_bytes<B: BV>(state: &LocalState<B>, seen: &mut HashSet<usize>) -> usize {
     size_of_val(state)
         + bindings_bytes(&state.vars)
-        + bindings_bytes(&state.lets)
+        + if seen.insert(std::sync::Arc::as_ptr(&state.lets) as usize) {
+            size_of_val(state.lets.as_ref()) + bindings_bytes(&state.lets)
+        } else {
+            0
+        }
         + state.regs.estimated_bytes(seen)
         + state.pure_definitions.capacity() * size_of::<(u32, u32)>()
         + map_bytes::<usize, Val<B>>(state.expression_values.capacity())

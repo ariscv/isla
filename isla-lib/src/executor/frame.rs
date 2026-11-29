@@ -65,7 +65,7 @@ pub struct LocalState<'ir, B> {
     pub(super) region_fallbacks: usize,
     pub(super) vars: Bindings<'ir, B>,
     pub(super) regs: RegisterBindings<'ir, B>,
-    pub(super) lets: Bindings<'ir, B>,
+    pub(super) lets: Arc<Bindings<'ir, B>>,
     pub(super) probes: LocalDebugProbes,
     // 记录输出或枚举开启时保存路径上纯计算的符号区间，随分叉、调用和保存点一起复制。
     pub(super) pure_definitions: Vec<(u32, u32)>,
@@ -80,7 +80,7 @@ pub struct LocalState<'ir, B> {
 
 impl<'ir, B: BV> LocalState<'ir, B> {
     fn remap_symbols(&mut self, remap: &crate::smt::SymRemap) {
-        for value in self.vars.values_mut().chain(self.lets.values_mut()) {
+        for value in self.vars.values_mut().chain(cost::make_mut(&mut self.lets).values_mut()) {
             if let UVal::Init(value) = value {
                 *value = value.remap_symbols(remap);
             }
@@ -637,7 +637,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
     }
 
     pub fn lets_mut(&mut self) -> &mut Bindings<'ir, B> {
-        &mut cost::make_mut(&mut self.local_state).lets
+        cost::make_mut(&mut cost::make_mut(&mut self.local_state).lets)
     }
 
     pub fn lets(&self) -> &Bindings<'ir, B> {
@@ -645,9 +645,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
     }
 
     pub fn add_lets(&mut self, lets: &Bindings<'ir, B>) -> &mut Self {
-        for (k, v) in lets {
-            cost::make_mut(&mut self.local_state).lets.insert(*k, v.clone());
-        }
+        self.lets_mut().extend(lets.iter().map(|(name, value)| (*name, value.clone())));
         self
     }
 
@@ -765,7 +763,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
                 region_fallbacks: 0,
                 vars,
                 regs,
-                lets,
+                lets: Arc::new(lets),
                 probes,
                 speculative_access: None,
                 pure_definitions: Vec::new(),

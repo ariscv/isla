@@ -213,15 +213,22 @@ fn get_id_and_initialize<'state, 'ir, B: BV>(
                     }
                     Borrowed(value)
                 }
-                None => match get_and_initialize(
-                    id,
-                    &mut local_state.lets,
-                    local_state.speculative_access.as_mut(),
-                    true,
-                    shared_state,
-                    solver,
-                    info,
-                )? {
+                None => match if matches!(local_state.lets.get(&id), Some(UVal::Uninit(_))) {
+                    get_and_initialize(
+                        id,
+                        cost::make_mut(&mut local_state.lets),
+                        local_state.speculative_access.as_mut(),
+                        true,
+                        shared_state,
+                        solver,
+                        info,
+                    )?
+                } else {
+                    local_state.lets.get(&id).map(|slot| match slot {
+                        UVal::Init(value) => value,
+                        UVal::Uninit(_) => unreachable!("已初始化的 let 槽必须有值"),
+                    })
+                } {
                     Some(value) => Borrowed(value),
                     None => match shared_state.type_info.enum_members.get(&id) {
                         Some((member, enum_size, enum_id)) => {
@@ -981,7 +988,7 @@ fn assign_with_accessor<'ir, B: BV>(
             if local_state.vars.contains_key(id) {
                 local_state.vars.insert(*id, UVal::Init(v));
             } else if local_state.lets.contains_key(id) {
-                local_state.lets.insert(*id, UVal::Init(v));
+                cost::make_mut(&mut local_state.lets).insert(*id, UVal::Init(v));
             } else {
                 if !shared_state.untraced_registers.contains(id) && local_state.speculative_access.is_none() {
                     crate::primop_util::prepare_register_event(&mut v, solver, info)?;

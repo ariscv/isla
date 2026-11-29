@@ -20,6 +20,7 @@ pub(super) use organizer::ReadyFragments;
 thread_local! {
     pub(super) static READ_FOOTPRINT_INPUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static READ_FOOTPRINT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static MERGE_SLOT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// 构造具体臂帧并保存完整守卫；片段由调用栈或队列持有。
@@ -612,12 +613,12 @@ pub(super) fn finish_prepared_region<'ir, B: BV>(
             merged
         }
     };
-    let record = merged.region_merge_records.last_mut().expect("成功合并必须有记录");
     let mut symbols = HashSet::with_hasher(ahash::RandomState::new());
     symbols.insert(condition);
-    for (bindings, original) in
-        [(&merged.local_state.vars, &frame.local_state.vars), (&merged.local_state.lets, &frame.local_state.lets)]
-    {
+    for (bindings, original) in [(merged.vars(), frame.vars()), (merged.lets(), frame.lets())] {
+        if std::ptr::eq(bindings, original) {
+            continue;
+        }
         for (name, value) in bindings {
             if let UVal::Init(value) = value {
                 if !matches!(original.get(name), Some(UVal::Init(old)) if value == old) {
@@ -632,6 +633,7 @@ pub(super) fn finish_prepared_region<'ir, B: BV>(
             value.collect_symbolic_variables(&mut symbols);
         }
     }
+    let record = merged.region_merge_records.last_mut().expect("成功合并必须有记录");
     Arc::make_mut(&mut record.value_symbols).extend(symbols);
     cost::make_mut(&mut merged.local_state).speculative_access.as_mut().unwrap().guard =
         frame.local_state.speculative_access.as_ref().and_then(|access| access.guard.clone());
@@ -893,6 +895,10 @@ fn prepare_state<'ir, B: BV>(
         let a = if lets { left.lets() } else { left.vars() };
         let b = if lets { right.lets() } else { right.vars() };
         let original = if lets { base.lets() } else { base.vars() };
+        // 复制后的 let 表只有在发生写入时才分离。
+        if lets && std::ptr::eq(a, original) && std::ptr::eq(b, original) {
+            continue;
+        }
         let names: std::collections::BTreeSet<_> = {
             let mut scan = shared.execution_stats.measure_merge_scan(Kind::JoinLocalNames);
             if !lets && drop_callee_locals {
@@ -903,6 +909,8 @@ fn prepare_state<'ir, B: BV>(
                 a.keys().chain(b.keys()).copied().collect()
             }
         };
+        #[cfg(test)]
+        MERGE_SLOT_VISITS.set(MERGE_SLOT_VISITS.get() + names.len());
         for name in names {
             let (left_slot, right_slot, base_slot) = (a.get(&name), b.get(&name), original.get(&name));
             // 路径选边使已有候选槽具体化时，仍保留顶层出口可见的同一槽。

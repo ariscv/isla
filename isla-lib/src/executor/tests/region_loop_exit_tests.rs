@@ -330,3 +330,45 @@ fn guarded_memory_accesses(paths: &[Path], inputs: usize, mask: u32) -> [usize; 
     assert_eq!(reached.len(), 1, "同一输入只能落入一个完成路径");
     reached[0]
 }
+
+#[test]
+fn region_loop_exit_skips_shared_binding_tables() {
+    use super::loop_segment_tests::{scan_program, segment_paths};
+
+    run_deep_region_test(|| {
+        let shared = empty_shared_state();
+        let [round, choices, hit] = [1900, 1901, 1902].map(test_name);
+        let run = |merge| {
+            segment_paths(
+                scan_program(round, choices, hit, 16, None),
+                &shared,
+                16,
+                ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
+                10_000,
+                crate::memory::Memory::new(),
+                |frame| {
+                    let values = (0..16)
+                        .map(|i| match &frame.vars()[&test_name(900 + i)] {
+                            UVal::Init(value) => value.clone(),
+                            _ => panic!("输入必须初始化"),
+                        })
+                        .collect();
+                    frame.vars_mut().insert(choices, UVal::Init(Val::Vector(values)));
+                    frame.vars_mut().insert(hit, UVal::Uninit(&Ty::Bool));
+                    for index in 0..512 {
+                        frame.lets_mut().insert(test_name(2000 + index), UVal::Init(Val::I128(i128::from(index))));
+                    }
+                },
+            )
+        };
+        let ordinary = run(false);
+        region_engine::MERGE_SLOT_VISITS.set(0);
+        let merged = run(true);
+        let visits = region_engine::MERGE_SLOT_VISITS.get();
+        eprintln!("循环汇合访问槽位 {visits} 次");
+        assert_eq!(merged.len(), 1);
+        equivalent_scalar_paths(&ordinary, &merged, 16);
+        assert!(matches!(merged[0].lets[&test_name(2511)], UVal::Init(Val::I128(511))));
+        assert!(visits < 512, "共有入口 let 槽不应参与逐槽扫描");
+    });
+}

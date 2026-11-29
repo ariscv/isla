@@ -19,10 +19,26 @@ pub(in crate::executor) fn branch<'ctx, B: BV>(
         }
     }
     let local = cost::make_mut(&mut frame.local_state);
-    for slot in local.vars.values_mut().chain(local.lets.values_mut()) {
+    for slot in local.vars.values_mut() {
         if let UVal::Init(value) = slot {
             select_value(value, solver, &mut selection);
         }
+    }
+    let selected_lets: Vec<_> = local
+        .lets
+        .iter()
+        .filter_map(|(&name, slot)| {
+            let UVal::Init(value) = slot else { return None };
+            if !value.is_symbolic() {
+                return None;
+            }
+            let mut selected = value.clone();
+            select_value(&mut selected, solver, &mut selection);
+            (&selected != value).then_some((name, UVal::Init(selected)))
+        })
+        .collect();
+    if !selected_lets.is_empty() {
+        cost::make_mut(&mut local.lets).extend(selected_lets);
     }
     local.regs.update_values(|_, value| select_value(value, solver, &mut selection));
     for value in local.expression_values.values_mut().chain(local.expression_retry_operands.iter_mut().flatten()) {
