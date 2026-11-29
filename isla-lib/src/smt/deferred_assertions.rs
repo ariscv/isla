@@ -384,17 +384,18 @@ impl<B: BV> Solver<'_, B> {
                 Box::new(Exp::And(Box::new(guard), Box::new(Exp::Not(Box::new(condition.clone()))))),
             ),
             info,
+            false,
         );
         self.deferred_assertions.as_mut().unwrap().arm.obligations.push(DeferredObligation { prefix, bad });
         // 只供正常结果和后续义务使用；当前义务已在此之前冻结。
         self.assert(condition);
     }
 
-    fn define_deferred_const(&mut self, exp: Exp<Sym>, info: SourceLoc) -> Sym {
+    fn define_deferred_const(&mut self, exp: Exp<Sym>, info: SourceLoc, prefix: bool) -> Sym {
+        let attrs = if prefix { self.def_attrs.deferred_prefix() } else { self.def_attrs };
         #[cfg(test)]
-        return self.with_def_attrs(self.def_attrs.deferred_obligation(), |solver| solver.define_const(exp, info));
-        #[cfg(not(test))]
-        self.define_const(exp, info)
+        let attrs = attrs.deferred_obligation();
+        self.with_def_attrs(attrs, |solver| solver.define_const(exp, info))
     }
 
     fn preceding_prefix(&mut self, info: SourceLoc, local_slice: bool) -> Sym {
@@ -403,7 +404,7 @@ impl<B: BV> Solver<'_, B> {
         let slice = self.current_loop_slice().filter(|_| local_slice).map(|(token, _)| token);
         let end = self.transaction_events.len();
         if self.deferred_assertions.as_ref().unwrap().arm.prefix_anchor.is_none() {
-            let sym = self.define_deferred_const(Exp::Bool(true), info);
+            let sym = self.define_deferred_const(Exp::Bool(true), info, true);
             let state = self.deferred_assertions.as_mut().unwrap();
             state.arm.prefix_anchor = Some(sym);
             state.prefix.anchor_event = Some(end);
@@ -428,7 +429,7 @@ impl<B: BV> Solver<'_, B> {
             }
             let conjunction = Exp::And(Box::new(Exp::Var(sym)), Box::new(exp.clone()));
             let definition_event = self.transaction_events.len();
-            sym = self.define_deferred_const(conjunction, info);
+            sym = self.define_deferred_const(conjunction, info, true);
             self.deferred_assertions.as_mut().unwrap().prefix.steps.push(PrefixStep {
                 assertion_event: index,
                 definition_event,

@@ -564,11 +564,13 @@ pub struct DefAttrs {
 impl fmt::Debug for DefAttrs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // DAG 导出沿用路径缓存可持久化的属性，不包括执行器内部的汇合来源。
-        f.debug_struct("DefAttrs").field("attrs", &(self.attrs & !24)).finish()
+        f.debug_struct("DefAttrs").field("attrs", &(self.attrs & !(24 | Self::DEFERRED_PREFIX))).finish()
     }
 }
 
 impl DefAttrs {
+    const DEFERRED_PREFIX: u8 = 64;
+
     /// An 'uninteresting' definition in the trace is one that is
     /// entirely determined by some other construct. For example, the
     /// `read_register_from_vector` construct constructs SMT to pick
@@ -610,6 +612,14 @@ impl DefAttrs {
     #[cfg(test)]
     pub(crate) fn is_deferred_obligation(self) -> bool {
         self.attrs & 4 != 0
+    }
+
+    fn deferred_prefix(self) -> Self {
+        Self { attrs: self.attrs | Self::DEFERRED_PREFIX }
+    }
+
+    fn is_deferred_prefix(self) -> bool {
+        self.attrs & Self::DEFERRED_PREFIX != 0
     }
 
     pub fn is_uninteresting(self) -> bool {
@@ -3612,7 +3622,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     .then(|| std::rc::Rc::new(join_selection::JoinChoice::new(self, exp, &ast)));
                 let guard =
                     (join && matches!(exp, Exp::Var(_))).then(|| std::rc::Rc::new(self.register_join_guard(exp, &ast)));
-                let mut binding = ConstBinding::new(ast, true, keep_replay);
+                // 活动事务的义务前缀共享上一锚点的原生合取。重放沿用普通定义绑定。
+                let raw_prefix = !self.savepoints.is_empty() && self.def_attrs.is_deferred_prefix();
+                let mut binding = ConstBinding::new(ast, !raw_prefix, keep_replay);
                 binding.choice_relation = relation;
                 binding.join_choice = choice;
                 binding.join_guard = guard;

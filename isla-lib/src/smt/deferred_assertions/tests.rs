@@ -125,6 +125,44 @@ fn deferred_prefix_equivalent_at_every_obligation() {
 }
 
 #[test]
+fn deferred_prefix_shares_raw_conjunctions_across_obligations() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let inputs: Vec<_> = (0..5).map(|_| solver.declare_const(Ty::Bool, info)).collect();
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        let before = AST_SIMPLIFY_CALLS.get();
+        let mut previous = None;
+        for input in inputs {
+            let condition = Exp::Var(input);
+            solver.assert(condition.clone());
+            solver.defer_assertion(condition, info);
+            let state = solver.deferred_assertions.as_ref().unwrap();
+            let prefix = state.arm.obligations.last().unwrap().prefix;
+            let ast = solver.translate_exp(&Exp::Var(prefix));
+            assert_eq!(AST_SIMPLIFY_CALLS.get(), before, "读取后续义务不得逐步化简历史前缀");
+            if let Some(previous) = previous {
+                let prior = solver.decls[&previous].current_ast();
+                assert_eq!(ast.rewrite_args()[0].rewrite_args()[0].z3_ast, prior.z3_ast);
+            }
+            previous = Some(prefix);
+        }
+        verify_prefix(solver);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+        let child = solver.start_transaction();
+        solver.defer_assertion(Exp::Bool(false), info);
+        solver.assert_region_exit(Exp::Bool(false));
+        verify_prefix(solver);
+        assert_eq!(solver.check_deferred_assertions_since_savepoint(info), Some(Sat));
+        solver.rollback_transaction(child);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+        solver.rollback_transaction(root);
+    });
+}
+
+#[test]
 fn deferred_prefix_after_exit_constraints_change() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
