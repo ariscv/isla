@@ -573,3 +573,37 @@ fn loop_slice_prefix_omits_incompatible_history_and_preserves_certification() {
     });
     assert_eq!(solver.check_sat_with(&eq(2), info), Sat);
 }
+
+#[test]
+fn exit_obligations_simplify_one_shared_disjunction() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    for counterexample in [false, true] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let inputs: Vec<_> = (0..160).map(|_| solver.declare_const(Ty::Bool, info)).collect();
+        let common = inputs.iter().map(|sym| Exp::Var(*sym)).reduce(|a, b| Exp::And(Box::new(a), Box::new(b))).unwrap();
+        solver.with_deferred_region_queries(|solver| {
+            let tx = solver.start_transaction();
+            solver.assert(common);
+            let mut expected = Unsat;
+            for condition in
+                inputs[..16].iter().copied().map(Exp::Var).chain(counterexample.then_some(Exp::Bool(false)))
+            {
+                let _point = solver.start_transaction();
+                solver.defer_assertion(condition, info);
+                match solver.check_deferred_assertions_since_savepoint(info) {
+                    Some(Sat) => expected = Sat,
+                    Some(Unsat) => (),
+                    other => panic!("单项认证未完成 {other:?}"),
+                }
+                solver.commit_transaction();
+            }
+            assert_eq!(expected, if counterexample { Sat } else { Unsat });
+            let before = AST_SIMPLIFY_CALLS.get();
+            assert_eq!(solver.check_deferred_assertions(info), Some(expected));
+            assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 1);
+            solver.rollback_transaction(tx);
+        });
+    }
+}

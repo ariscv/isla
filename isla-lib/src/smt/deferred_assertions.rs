@@ -498,6 +498,24 @@ impl<B: BV> Solver<'_, B> {
         }
     }
 
+    // 各根由同一 verifier 的绑定保活。读取当前 AST 保留共享子图，
+    // 只在公共查询入口化简整个析取；原表达式仍用于切片与诊断。
+    fn check_obligation_disjunction(
+        &mut self,
+        obligations: &[DeferredObligation],
+        bad: &Exp<Sym>,
+        info: SourceLoc,
+    ) -> SmtResult {
+        let roots: Vec<_> = obligations.iter().map(|item| self.decls[&item.bad].current_ast()).collect();
+        let args: Vec<_> = roots.iter().map(|root| root.z3_ast).collect();
+        let target = unsafe {
+            let ast = Z3_mk_or(self.ctx.z3_ctx, args.len().try_into().expect("出口义务过多"), args.as_ptr());
+            Z3_inc_ref(self.ctx.z3_ctx, ast);
+            Ast { ctx: self.ctx, z3_ast: ast }
+        };
+        self.check_sat_with_target(bad, info, query::QueryPurpose::General, Some(target))
+    }
+
     pub(crate) fn check_deferred_assertions(&mut self, info: SourceLoc) -> Option<SmtResult> {
         self.check_deferred_assertions_from(0, info)
     }
@@ -571,7 +589,7 @@ impl<B: BV> Solver<'_, B> {
         let mut verifier = Solver::<B>::from_arm_checkpoint(self.ctx, slice);
         let mut replay_seconds = replay_started.elapsed().as_secs_f64();
         let check_started = Instant::now();
-        let mut result = verifier.check_sat_with(&bad, info);
+        let mut result = verifier.check_obligation_disjunction(obligations, &bad, info);
         let mut check_seconds = check_started.elapsed().as_secs_f64();
         // 弱化后的公式不可满足已足以证伪。若可满足，还需确认被略去的类型域
         // 事实，避免独立事实本身矛盾时返回伪反例。
@@ -581,7 +599,7 @@ impl<B: BV> Solver<'_, B> {
             let mut full = Solver::<B>::from_arm_checkpoint(self.ctx, point.clone());
             replay_seconds += replay_started.elapsed().as_secs_f64();
             let check_started = Instant::now();
-            result = full.check_sat_with(&bad, info);
+            result = full.check_obligation_disjunction(obligations, &bad, info);
             check_seconds += check_started.elapsed().as_secs_f64();
         }
         // 仅显式诊断开关导出少量小检查；旧日志没有这些dump，不能冒充旧查询重放。
