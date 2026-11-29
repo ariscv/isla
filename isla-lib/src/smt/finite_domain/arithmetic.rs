@@ -352,17 +352,17 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
         values: &mut Vec<Formula>,
     ) {
         let mut possible = vec![false; values.len()];
-        // 选择条件可以先由枚举值或算术表达式算出。保留本组合已求值的布尔符号，
-        // 返回标签使用同一条件时可直接复用，无需从枚举构造子再次推导。
-        let predicates: Vec<_> = self
+        // 守卫和目标可以共享中间定义。例如段数和宽度分别转换位宽前共用同一个移位结果。
+        // 将本组合已求出的值一起代回守卫，无需为同一定义另建一组枚举。
+        let (predicates, scalars): (Vec<_>, Vec<_>) = self
             .state
             .symbols
             .iter()
             .filter_map(|(&sym, node)| {
                 let node = node.as_ref()?;
-                self.solver.is_bool(sym).then_some((sym, Rc::as_ptr(node)))
+                Some((sym, Rc::as_ptr(node)))
             })
-            .collect();
+            .partition(|(sym, _)| self.solver.is_bool(*sym));
         self.visit(root, compared.map(|(_, expr)| expr), |mut ast, stack, _, evaluated| {
             let Some(value) = required_constant(ast.finite_bits(), "长度候选必须为位向量常量") else {
                 return false;
@@ -400,6 +400,18 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             };
             for (sym, truth) in symbols.into_iter().zip(truths) {
                 projected.insert(sym, Some(Exp::Bool(truth)));
+            }
+            for (sym, node) in &scalars {
+                if let std::collections::hash_map::Entry::Vacant(entry) = projected.entry(*sym) {
+                    let literal = evaluated
+                        .values
+                        .get(node)
+                        .filter(|value| value.bv_width().is_some())
+                        .and_then(|value| value.clone().finite_bits());
+                    if let Some(literal) = literal {
+                        entry.insert(Some(literal));
+                    }
+                }
             }
             let contradicted = self.solver.transaction_conditions.iter().rev().any(|guard| {
                 if stopping() {

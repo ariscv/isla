@@ -1752,3 +1752,57 @@ fn uncertain_narrowing_checks_the_original_domain_at_region_exit() {
         s.rollback_transaction(tx);
     }
 }
+
+#[test]
+fn scalar_resolver_correlates_read_width_with_loop_count() {
+    if !resolver_test("scalar_resolver_correlates_read_width_with_loop_count") {
+        return;
+    }
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    config.solver_options.incremental_choice_dag = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let site = SourceLoc::unknown();
+    let define = |solver: &mut Solver<B64>, exp| solver.define_const(exp, site);
+    let eq64 = |symbol, value| Eq(Box::new(Var(symbol)), Box::new(bits64(value, 64)));
+    let address = solver.declare_bitvector(64, site);
+    let ctz = crate::primop::unary_primops()["count_trailing_zeros"];
+    let Val::Symbolic(exponent) = ctz(Val::Symbolic(address), &mut solver, site).unwrap() else {
+        panic!("符号地址的尾零数必须是符号值");
+    };
+    let bytes = define(&mut solver, Bvshl(Box::new(bits64(1, 128)), Box::new(Var(exponent))));
+    let quotient = define(&mut solver, Bvsdiv(Box::new(bits64(8, 128)), Box::new(Var(bytes))));
+    let passthrough = solver.declare_const(Ty::Bool, site);
+    let count = define(&mut solver, Ite(Box::new(Var(passthrough)), Box::new(bits64(1, 128)), Box::new(Var(quotient))));
+    let size = define(&mut solver, Ite(Box::new(Var(passthrough)), Box::new(bits64(8, 128)), Box::new(Var(bytes))));
+    let count = define(&mut solver, Extract(63, 0, Box::new(Var(count))));
+    let size = define(&mut solver, Extract(63, 0, Box::new(Var(size))));
+    let size = define(&mut solver, SignExtend(64, Box::new(Var(size))));
+    let start = test_query_count();
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        for (n, expected) in [(1, 8), (2, 4), (4, 2), (8, 1)] {
+            let slice = solver.start_transaction_with_guard(Some(eq64(count, n)));
+            let ram_guard = solver.declare_const(Ty::Bool, site);
+            let ram = solver.start_transaction_with_guard(Some(Var(ram_guard)));
+            let result = solver
+                .resolve_scalar_choice(
+                    size,
+                    Some(OperandBounds::RequireWithin(1..=i128::from(u32::MAX / 8))),
+                    true,
+                    site,
+                )
+                .unwrap();
+            assert_eq!(result.values.len(), 1, "片段 {n} 的读取宽度未定");
+            assert_eq!(result.values[0], bits64(expected, 128));
+            assert!(!result.requires_checked_replay);
+            solver.rollback_transaction(ram);
+            solver.rollback_transaction(slice);
+        }
+        solver.rollback_transaction(root);
+    });
+    assert_eq!(test_query_count(), start);
+}
