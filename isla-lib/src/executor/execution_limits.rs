@@ -482,6 +482,38 @@ impl ExecutionLimits {
             .or_else(|| self.applies_to(scope).then_some(self.max_forks_per_branch).flatten())
     }
 
+    /// 普通 fork 的计数或签名会影响后续限额时，区域分叉也必须走同一个处理器。
+    pub(super) fn tracks_policy_forks(&self) -> bool {
+        self.max_forks_per_path.is_some()
+            || self.tracks_branch_forks()
+            || !self.region_fork_limits.is_empty()
+            || (matches!(self.on_limit_reached, Some(LimitBehavior::Concretize))
+                && (self.max_path_depth.is_some() || self.max_backjumps_per_loop.is_some()))
+    }
+
+    /// 前向、无调用的续行只会访问这个 Jump 一次。作用域的旧计数可直接复用；
+    /// 比例检查启用后，分母至少是 delay + 1，此后只会增大。
+    pub(super) fn permits_forward_jump(
+        &self,
+        path: &ExecutionLimitPathState,
+        function: Name,
+        pc: usize,
+        location: SourceLoc,
+    ) -> bool {
+        let handler = ExecutionLimitHandler::new(self);
+        let scope = handler.branch_scope(function, pc, &[], location);
+        let prior = path.branch_forks(&scope);
+        self.max_forks_per_branch_for_scope(&scope).is_none_or(|max| prior < u64::from(max))
+            && self
+                .region_fork_budgets(location)
+                .into_iter()
+                .all(|(region, max)| path.region_forks(region, &scope) < u64::from(max))
+            && self.max_fork_pct_per_branch.filter(|_| self.applies_to(&scope)).is_none_or(|pct| {
+                let denominator = path.total_forks.max(u64::from(self.max_fork_pct_check_delay.unwrap_or(0)) + 1);
+                prior as f64 <= denominator as f64 * pct
+            })
+    }
+
     fn tracks_branch_forks(&self) -> bool {
         self.max_forks_per_branch.is_some()
             || !self.branch_region_limits.is_empty()
@@ -574,6 +606,8 @@ pub(super) struct SharedEntry {
 pub(super) struct ExecutionLimitPathState {
     control_flow_steps: u64,
     total_forks: u64,
+    next_trace_fork: u64,
+    staged_jump_fork: bool,
     pub(super) loop_counts: HashMap<ControlFlowScope, u64>,
     branch_forks: HashMap<ControlFlowScope, u64>,
     region_forks: HashMap<(usize, ControlFlowScope), u64>,
@@ -625,9 +659,35 @@ impl ExecutionLimitPathState {
     }
 
     pub(super) fn record_fork(&mut self) -> u64 {
-        let fork_id = self.total_forks;
+        let fork_id = self.record_trace_fork();
         self.total_forks = self.total_forks.checked_add(1).expect("path fork count overflow");
         fork_id
+    }
+
+    /// 区域交付只分配迹编号。真实分叉已在 Jump 处记账。
+    pub(super) fn record_trace_fork(&mut self) -> u64 {
+        let fork_id = self.next_trace_fork.max(self.total_forks);
+        self.next_trace_fork = fork_id.checked_add(1).expect("trace fork id overflow");
+        fork_id
+    }
+
+    pub(super) fn stage_jump_fork(&mut self) {
+        assert!(!self.staged_jump_fork, "普通分叉已登记");
+        self.staged_jump_fork = true;
+    }
+
+    pub(super) fn consume_jump_fork(&mut self, direction: bool) {
+        if std::mem::take(&mut self.staged_jump_fork) {
+            self.advance_path_signature(direction);
+        }
+    }
+
+    pub(super) fn clear_staged_jump_fork(&mut self) {
+        self.staged_jump_fork = false;
+    }
+
+    pub(super) fn has_staged_jump_fork(&self) -> bool {
+        self.staged_jump_fork
     }
 
     fn branch_forks(&self, scope: &ControlFlowScope) -> u64 {
