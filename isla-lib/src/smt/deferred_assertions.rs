@@ -449,7 +449,7 @@ impl<B: BV> Solver<'_, B> {
         let prefix = &state.prefix;
         let mut sym = prefix.steps.last().map_or_else(|| state.arm.prefix_anchor.unwrap(), |step| step.sym);
         for index in prefix.scanned..end {
-            let Event::Smt(Def::Assert(exp), ..) = &self.transaction_events[index] else { continue };
+            let Event::Smt(Def::Assert(exp), ..) = self.transaction_events[index].as_ref() else { continue };
             if slice.is_some() && self.assertion_excluded_by_loop_slice(exp) {
                 continue;
             }
@@ -576,6 +576,7 @@ impl<B: BV> Solver<'_, B> {
         // 不再无条件加入所有正常结果断言，避免后续约束掩盖前面的错误。
         let mut definitions: Vec<_> = self.transaction_events[state.event_start..]
             .iter()
+            .map(Arc::as_ref)
             .filter(|event| matches!(event,Event::Smt(def,..) if !matches!(def,Def::Assert(_))))
             .cloned()
             .collect();
@@ -642,6 +643,7 @@ impl<B: BV> Solver<'_, B> {
                 if ordinal < 4 {
                     let extra: Vec<_> = self.transaction_events[state.event_start..]
                         .iter()
+                        .map(Arc::as_ref)
                         .filter_map(|event| match event {
                             Event::Smt(Def::Assert(exp), _, loc) => Some((exp.clone(), *loc)),
                             _ => None,
@@ -649,6 +651,7 @@ impl<B: BV> Solver<'_, B> {
                         .collect();
                     let values: Vec<_> = self.transaction_events[state.event_start..]
                         .iter()
+                        .map(Arc::as_ref)
                         .filter_map(|event| match event {
                             Event::Smt(Def::DefineConst(sym, _) | Def::DeclareConst(sym, _), _, loc)
                                 if self.length(*sym) == Some(2) =>

@@ -2284,7 +2284,7 @@ pub struct Solver<'ctx, B> {
     arm_entry_assumptions: Vec<Ast<'ctx>>,
     replaying_arm_entry: bool,
     arm_body_enums: Option<Vec<Name>>,
-    transaction_events: Vec<Event<B>>,
+    transaction_events: Vec<Arc<Event<B>>>,
     transaction_footprint: Option<transaction::TransactionFootprint>,
     finite_prefix: Option<finite_domain::PrefixIndex<'ctx>>,
     coi: Option<coi::Coi<'ctx>>,
@@ -3839,10 +3839,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let defines_sym = |event: &Event<B>| matches!(event, Event::Smt(Def::DefineConst(v, _) | Def::DeclareConst(v, _), _, _) if *v == sym);
         if let Some(savepoint) = self.savepoints.last_mut() {
-            if let Some(offset) = self.transaction_events[savepoint.events_len..].iter().rposition(defines_sym) {
+            if let Some(offset) =
+                self.transaction_events[savepoint.events_len..].iter().map(Arc::as_ref).rposition(defines_sym)
+            {
                 let index = savepoint.events_len + offset;
                 self.invalidate_error_snapshot(index);
-                let Event::Smt(_, attrs, _) = &mut self.transaction_events[index] else { unreachable!() };
+                let Event::Smt(_, attrs, _) = Arc::make_mut(&mut self.transaction_events[index]) else {
+                    unreachable!()
+                };
                 *attrs = attrs.sail_bitvector();
                 self.tag_bitvector(sym);
             } else {
@@ -3983,7 +3987,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if let Some(footprint) = &mut self.transaction_footprint {
                 footprint.push(&event);
             }
-            self.transaction_events.push(event);
+            self.transaction_events.push(Arc::new(event));
             self.transaction_event_guards.push(None);
             self.logical_arms.record_event();
         } else if let Some(prefix) = &mut self.finite_prefix {

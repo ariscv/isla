@@ -202,6 +202,7 @@ impl<B: BV> Solver<'_, B> {
         let remove: Vec<_> = self
             .transaction_events
             .iter()
+            .map(Arc::as_ref)
             .zip(&mut journal.owners)
             .enumerate()
             .map(|(index, (event, owner))| {

@@ -382,7 +382,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut buffered = 0;
         let mut expression_nodes = 0;
         let mut expression_bytes = 0;
-        for event in &self.transaction_events {
+        for event in self.transaction_events.iter().map(Arc::as_ref) {
             if let Event::Smt(Def::Assert(exp), ..) = event {
                 let (nodes, heap) = crate::executor::stats::memory_stats::exp_stats(exp);
                 buffered += 1;
@@ -918,6 +918,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     + self
                         .transaction_events
                         .iter()
+                        .map(Arc::as_ref)
                         .filter(|event| matches!(event, Event::Smt(Def::Assert(_), ..)))
                         .count();
                 assert!(assumptions.len() >= buffered, "区域查询不能缺缓冲断言");

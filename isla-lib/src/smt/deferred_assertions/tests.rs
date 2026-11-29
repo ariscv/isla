@@ -6,7 +6,7 @@ fn verify_prefix(solver: &Solver<B64>) {
     let obligation = state.arm.obligations.last().unwrap();
     let mut reference = Exp::Bool(true);
     let mut definitions = Vec::new();
-    for event in &solver.transaction_events[state.event_start..] {
+    for event in solver.transaction_events[state.event_start..].iter().map(Arc::as_ref) {
         match event {
             Event::Smt(Def::DefineConst(sym, _), ..) if *sym == obligation.bad => break,
             Event::Smt(Def::Assert(exp), ..) => {
@@ -62,6 +62,7 @@ fn deferred_prefix_large_transaction_on_small_stack() {
                 let nodes: usize = solver
                     .transaction_events
                     .iter()
+                    .map(Arc::as_ref)
                     .filter_map(|event| match event {
                         Event::Smt(Def::DefineConst(_, exp), ..) => {
                             Some(crate::executor::stats::memory_stats::exp_stats(exp).0)
@@ -339,6 +340,7 @@ fn full_obligation_replay(solver: &Solver<B64>, info: SourceLoc) -> SmtResult {
     let bad = Exp::Var(state.arm.obligations.last().unwrap().bad);
     let mut head: Vec<_> = solver.transaction_events[state.event_start..]
         .iter()
+        .map(Arc::as_ref)
         .filter(|event| matches!(event, Event::Smt(def, ..) if !matches!(def, Def::Assert(_))))
         .cloned()
         .collect();
@@ -556,7 +558,7 @@ fn loop_slice_prefix_omits_incompatible_history_and_preserves_certification() {
         solver.assert(Exp::Var(current));
         solver.defer_assertion(Exp::Var(current), info);
         let state = solver.deferred_assertions.as_ref().unwrap();
-        assert!(state.prefix.steps.iter().all(|step| match &solver.transaction_events[step.assertion_event] {
+        assert!(state.prefix.steps.iter().all(|step| match solver.transaction_events[step.assertion_event].as_ref() {
             Event::Smt(Def::Assert(exp), ..) => !exp.variables().contains(&previous),
             _ => unreachable!(),
         }));

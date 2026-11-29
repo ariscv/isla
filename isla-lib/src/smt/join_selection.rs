@@ -505,7 +505,7 @@ mod tests {
                 .unwrap();
             let Val::Symbolic(read) = updated else { panic!("顺序 RAM 返回符号字节") };
             let addr = Exp::Bvadd(Box::new(address.clone()), Box::new(Exp::ZeroExtend(56, Box::new(Exp::Var(read)))));
-            assert!(solver.transaction_events.iter().any(|event| matches!(event,
+            assert!(solver.transaction_events.iter().any(|event| matches!(event.as_ref(),
                 Event::Smt(Def::Assert(Exp::Eq(left, right)), ..) if left.as_ref() == &Exp::Var(read)
                     && matches!(right.as_ref(), Exp::Select(base, _) if base.as_ref() == &Exp::Var(write))
             )));

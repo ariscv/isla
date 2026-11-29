@@ -44,6 +44,7 @@ pub struct SolverMemory {
     pub layers: Vec<Value>,
     pub model_caches: usize,
     pub buffered_events_bytes: usize,
+    pub buffered_event_count: usize,
     pub event_guard_bytes: usize,
 }
 pub fn configure(enabled: bool) {
@@ -155,7 +156,7 @@ pub fn snapshot() -> Value {
             models += solver.model_caches;
             samples.push(json!({"execution":execution,"task":id,"attempt":attempt,"age_seconds":now.duration_since(*at).as_secs_f64(),
                 "frame_bytes":frames,"checkpoint_bytes":checkpoints,"solver_container_bytes":solver.bytes,
-                "buffered_events_bytes":solver.buffered_events_bytes,"event_guard_bytes":solver.event_guard_bytes,
+                "buffered_events_bytes":solver.buffered_events_bytes,"buffered_event_count":solver.buffered_event_count,"event_guard_bytes":solver.event_guard_bytes,
                 "savepoint_depth":solver.layers.len()-1,"layers":solver.layers}));
         }
     }

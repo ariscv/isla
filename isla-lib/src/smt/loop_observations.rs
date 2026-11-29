@@ -50,7 +50,7 @@ impl<B: BV> Solver<'_, B> {
         roots.extend(self.arm_entry_assumptions.iter().cloned());
         roots.extend(self.transaction_condition_scopes.iter().flatten().cloned());
         let mut complete = true;
-        for event in &self.transaction_events {
+        for event in self.transaction_events.iter().map(Arc::as_ref) {
             if let Event::Smt(Def::Assert(exp), ..) = event {
                 match self.observation_term(exp, 64) {
                     Some(ast) => roots.push(ast),
