@@ -856,6 +856,14 @@ fn prepare_state<'ir, B: BV>(
     {
         return Err(incompatible());
     }
+    if left.memory().has_opaque_read_callback()
+        && region_merge::continuation_contains(left, shared, |instruction| {
+            matches!(instruction, Instr::PrimopVariadic(_, f, _, _)
+                if primop::variadic_effect(*f) == Some(primop::Effect::ReadsMemory))
+        })
+    {
+        return Err(incompatible());
+    }
     let mut merged = base.clone();
     let (left_ram, right_ram) = (left.memory.ram_version(), right.memory.ram_version());
     match (left_ram, right_ram) {
