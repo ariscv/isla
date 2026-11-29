@@ -25,6 +25,7 @@ pub(super) mod prefix_commit;
 mod sequential_continuation;
 pub(super) mod specialize;
 mod top_level_continuation;
+pub(super) use top_level_continuation::limits_unreachable;
 
 /// 任一祖先区域拒绝时，随该次推演撤销失败任务的发布。
 pub(super) struct ArmErrorSink<'ir, 'task, B: BV> {
@@ -416,12 +417,19 @@ pub(super) fn branch_feasibility<B: BV>(
     let _scope = stats::region_progress::QueryScope::enter("branch_feasibility");
     let yes = smtlib::Exp::Var(condition);
     let no = smtlib::Exp::Not(Box::new(yes.clone()));
+    let tracks_policy_forks = state.execution_limits.as_ref().is_some_and(ExecutionLimits::tracks_policy_forks);
     let mut sides = [false; 2];
     for (side, guard) in sides.iter_mut().zip([&yes, &no]) {
-        match feasible(frame, solver, guard, info, shared) {
+        let feasible = if tracks_policy_forks && frame.region_execution.is_some() {
+            solver.with_region_resume_queries(|solver| feasible(frame, solver, guard, info, shared))
+        } else {
+            feasible(frame, solver, guard, info, shared)
+        };
+        match feasible {
             Ok(feasible) => *side = feasible,
             Err(error @ ExecError::SpeculativeReject { reason, .. })
-                if frame.region_execution.is_some()
+                if !tracks_policy_forks
+                    && frame.region_execution.is_some()
                     && reason.partial_commit(crate::config::RegionOptions::current())
                     && !prefix_commit::can_capture(frame, reason) =>
             {
@@ -779,7 +787,10 @@ fn unrestricted_adaptive<B: BV>(state: &TaskState<B>, mode: MergeMode) -> bool {
 
 /// 用父组织者运行普通分支时，不能绕过使用普通 fork 计数的配置。
 pub(super) fn can_split_nested_branch<B: BV>(frame: &LocalFrame<B>, state: &TaskState<B>) -> bool {
-    frame.region_execution.as_ref().is_some_and(|execution| can_fold_iterations(state, execution.mode))
+    frame.region_execution.as_ref().is_some_and(|execution| {
+        can_fold_iterations(state, execution.mode)
+            || (execution.mode == MergeMode::Adaptive && frame.execution_limit_state.has_staged_jump_fork())
+    })
 }
 
 /// 只有负责出口认证的普通根区域可以接收尚未求解的比较守卫。
@@ -900,7 +911,17 @@ pub(super) fn separate_nested_branch<'ir, B: BV>(
     solver: &mut Solver<B>,
 ) -> Result<(), ExecError> {
     use smtlib::Exp::{Not, Var};
-    separate_nested_fragments(frame, solver, [(target, Var(condition)), (frame.pc + 1, Not(Box::new(Var(condition))))])
+    separate_nested_fragments(
+        frame,
+        solver,
+        [(target, Var(condition)), (frame.pc + 1, Not(Box::new(Var(condition))))],
+    )?;
+    for (side, part) in frame.region_arrivals.iter_mut().enumerate() {
+        if part.execution_limit_state.has_staged_jump_fork() {
+            cost::make_mut(&mut part.execution_limit_state).consume_jump_fork(side == 0);
+        }
+    }
+    Ok(())
 }
 
 /// 局部拆分后保留原拒绝原因及其出错位置。
@@ -2167,6 +2188,9 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             let parent = if split_pc.is_some() { base.region_arm } else { solver.current_logical_arm() };
             let owner = solver.new_logical_arm(parent);
             let mut arm = branch_arm(&base, pc, guard.clone(), owner);
+            if arm.execution_limit_state.has_staged_jump_fork() {
+                cost::make_mut(&mut arm.execution_limit_state).consume_jump_fork(side == 0);
+            }
             if let Some(retry) = &control_retry {
                 arm.loop_control_retry = Some(retry.clone());
                 loop_control::select_arm(&mut arm, side);
@@ -2893,6 +2917,9 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         let first = (work.completed == 0) != reversed;
         let guard = if first { Var(work.condition) } else { Not(Box::new(Var(work.condition))) };
         let mut arm = branch_arm(&work.base, if first { work.target } else { work.original.pc + 1 }, guard, owner);
+        if arm.execution_limit_state.has_staged_jump_fork() {
+            cost::make_mut(&mut arm.execution_limit_state).consume_jump_fork(first);
+        }
         let guard = arm.local_state.speculative_access.as_ref().unwrap().guard.clone().unwrap();
         let tx = solver.start_transaction_with_guard(Some(guard));
         if solver.with_logical_arm(owner, |solver| {

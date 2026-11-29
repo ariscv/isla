@@ -90,10 +90,15 @@ fn publish_join_groups<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         group.region_arm = None;
         let fork = (count > 1).then(|| {
             let limits = cost::make_mut(&mut group.execution_limit_state);
-            let id = limits.record_fork();
-            for bit in (0..fork_bits).rev() {
-                limits.advance_path_signature(index & (1 << bit) != 0);
-            }
+            let id = if state.execution_limits.as_ref().is_some_and(ExecutionLimits::tracks_policy_forks) {
+                limits.record_trace_fork()
+            } else {
+                let id = limits.record_fork();
+                for bit in (0..fork_bits).rev() {
+                    limits.advance_path_signature(index & (1 << bit) != 0);
+                }
+                id
+            };
             Event::Fork(id, selector, u32::try_from(index).expect("汇合组编号溢出"), info)
         });
         solver.select_region_group(effects);
