@@ -1,6 +1,7 @@
 //! 只读度量当前执行点的选择与活动前提。观测不向求解器加入断言。
 use super::*;
 use crate::executor::stats::loop_observations::ReadChoices;
+use std::collections::BTreeMap;
 
 impl<B: BV> Solver<'_, B> {
     /// 仅读取已有绑定，避免普通表达式翻译触发首次化简或修改求解器的查询状态。
@@ -60,15 +61,59 @@ impl<B: BV> Solver<'_, B> {
         (roots, complete)
     }
 
-    pub(crate) fn path_assertion_dag_nodes(&self) -> Option<usize> {
+    pub(crate) fn observe_path_assertions(
+        &self,
+        registers: impl Iterator<Item = (String, Sym)>,
+    ) -> Option<serde_json::Value> {
         let (roots, complete) = self.observation_assertions();
         if !complete {
             return None;
         }
-        // true 是合取单位元，空合集及纯 true 前提计为一个节点。
-        let pending = roots.iter().filter(|ast| ast.get_bool_value() != Some(true)).map(|ast| ast.z3_ast).collect();
-        let (nodes, truncated) = unsafe { self.profile_ast_nodes(pending) };
-        (!truncated).then_some(nodes.max(1))
+        let mut pending: Vec<_> =
+            roots.iter().filter(|ast| ast.get_bool_value() != Some(true)).map(|ast| ast.z3_ast).collect();
+        let (nodes, truncated) = unsafe { self.profile_ast_nodes(pending.iter().copied().collect()) };
+        if truncated {
+            return None;
+        }
+        let ctx = self.ctx.z3_ctx;
+        let mut atoms = Vec::new();
+        pending.reverse();
+        while let Some(node) = pending.pop() {
+            unsafe {
+                if Z3_get_bool_value(ctx, node) == Z3_L_TRUE {
+                    continue;
+                }
+                if let Some((app, kind)) = application(ctx, node) {
+                    if kind == DeclKind::AND as u32 {
+                        pending.extend((0..Z3_get_app_num_args(ctx, app)).rev().map(|i| Z3_get_app_arg(ctx, app, i)));
+                        continue;
+                    }
+                }
+                atoms.push(CStr::from_ptr(Z3_ast_to_string(ctx, node)).to_string_lossy().into_owned());
+            }
+        }
+        let inputs: BTreeMap<_, _> = registers
+            .filter_map(|(name, sym)| {
+                let ast = self.decls.get(&sym)?.current_ast();
+                let width = ast.bv_width()?;
+                // 输入须是自由位向量。不能把读值、常量或计算式当作预期守卫的输入。
+                unsafe {
+                    let (app, _) = application(ctx, ast.z3_ast)?;
+                    let decl = Z3_get_app_decl(ctx, app);
+                    let symbol = Z3_get_decl_name(ctx, decl);
+                    if Z3_get_app_num_args(ctx, app) != 0 || Z3_get_symbol_kind(ctx, symbol) != SymbolKind::Int {
+                        return None;
+                    }
+                    let term = CStr::from_ptr(Z3_ast_to_string(ctx, ast.z3_ast)).to_string_lossy().into_owned();
+                    Some((name, serde_json::json!({"term":term,"width":width})))
+                }
+            })
+            .collect();
+        let roots: Vec<_> = roots.iter().map(|ast| ast.z3_ast).collect();
+        let query = self.query_from_assertions(&roots);
+        let text = unsafe { CStr::from_ptr(Z3_solver_to_string(ctx, query.z3_solver)).to_string_lossy() };
+        let declarations = text.split_once("(assert ").map_or(text.as_ref(), |(decls, _)| decls);
+        Some(serde_json::json!({"atoms":atoms,"declarations":declarations,"inputs":inputs,"dag_nodes":nodes.max(1)}))
     }
 
     /// 只统计真实的访存执行，回放、事务导入和事件重排仍走通用事件入口。

@@ -81,7 +81,7 @@ python3 -m unittest discover -s test/path-merge
 | `symbolic_loop_decisions` | 已访问的循环判定位置上，仍以符号值判断的次数。期望零时也须有实际访问记录。 |
 | `loop_entries` | 逐项登记 `function`、从零开始的 `arg` 和该参数的 `values`。核对实参的多重集合。整数要求具体值，`"symbolic"` 接受符号值或带守卫的备选值。诊断保留带守卫实参的选择器编号。 |
 | `decided_read_ite_refs` | 读地址和读回值中，以当前显式活动条件可判定的 ITE 数。须有实际读样本和完整遍历。具体读值也可得到零，因此需要结合样本和条件计数解释结果。 |
-| `round_guard`、`max_round_guard_ratio` | 指定 `function`、从零开始的轮次参数 `arg` 和按顺序排列的 `rounds`，并给出比值上限。同一父调用内按轮记录观测次数，取路径断言 DAG 节点数的最大值，再除以该调用的首轮最大值。要求至少一组完整的轮次，不完整的组也保存在结果中。 |
+| `round_guard` | 指定 `function`、从零开始的轮次参数 `arg`、输入寄存器 `input` 和逐轮 `rounds`。每轮填写轮次值 `value` 和必须为 1 的位下标 `bits`，空数组表示 `true`。合并模式下，每个父调用必须按顺序观察到所列各轮。Z3 对入口守卫与期望的异或证不可满足，同时入口断言展开顶层合取后必须恰好是所列位等式。 |
 | `tail_function_calls` | 覆盖 `tail_function` 缺省使用完成路径数的期望，分别登记 `off` 和 `merged` 两个调用次数。 |
 | `symbolic_loop_report` | 只读 IR 的静态报告，登记 `function`、`line`、`symbol`。两种位宽、两种配置和三种模式都运行 `--merge-diagnostics loop-report`，校验诊断和完成记录。此类场景没有执行路径数。 |
 

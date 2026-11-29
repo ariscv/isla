@@ -7,14 +7,23 @@ fn round_footprint_includes_buffered_and_native_path_conditions() {
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
     let location = SourceLoc::unknown();
-    assert_eq!(solver.path_assertion_dag_nodes(), Some(1));
+    assert_eq!(
+        solver.observe_path_assertions(std::iter::empty()).map(|row| row["dag_nodes"].as_u64().unwrap()),
+        Some(1)
+    );
     let c = Exp::Var(solver.declare_const(Ty::Bool, location));
     let tx = solver.start_transaction_with_guard(Some(c.clone()));
     let d = Exp::Var(solver.declare_const(Ty::Bool, location));
     solver.assert(Exp::Or(Box::new(c), Box::new(d)));
-    assert_eq!(solver.path_assertion_dag_nodes(), Some(3));
+    assert_eq!(
+        solver.observe_path_assertions(std::iter::empty()).map(|row| row["dag_nodes"].as_u64().unwrap()),
+        Some(3)
+    );
     solver.rollback_transaction(tx);
-    assert_eq!(solver.path_assertion_dag_nodes(), Some(1));
+    assert_eq!(
+        solver.observe_path_assertions(std::iter::empty()).map(|row| row["dag_nodes"].as_u64().unwrap()),
+        Some(1)
+    );
 }
 
 #[test]

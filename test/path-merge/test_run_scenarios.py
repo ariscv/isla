@@ -154,9 +154,9 @@ class SceneConfiguration(unittest.TestCase):
     def test_loop_metadata_checks_exact_value_types(self):
         self.assertEqual(parse_scene("symbolic_loop_decisions = 0", "L1-loop.sail")["symbolic_loop_decisions"], 0)
         for header in ("symbolic_loop_decisions = true", "decided_read_ite_refs = -1",
-                       "max_round_guard_ratio = nan", "max_round_guard_ratio = 0.9",
                        'loop_entries = [{ function = "step", arg = 0, values = [true] }]',
-                       'max_round_guard_ratio = 1.5\nround_guard = { function = "step", arg = 0, rounds = [1, 1] }',
+                       'inputs = { path_cfg = 2 }\nround_guard = { function = "step", arg = 0, '
+                       'input = "path_cfg", rounds = [{ value = 0, bits = [2] }] }',
                        'symbolic_loop_report = { function = "spin", line = false, symbol = "repeat" }',
                        'tail_function = "step"\ntail_function_calls = { off = 4, recursive = 2 }'):
             with self.subTest(header=header), self.assertRaises(CheckError):
@@ -302,29 +302,33 @@ class LoopObservations(unittest.TestCase):
             with self.subTest(arg=arg), self.assertRaises(CheckError):
                 verify_loop_observations(scene, result)
 
-    def test_round_ratios_require_complete_groups_with_their_own_baseline(self):
-        scene = parse_scene('max_round_guard_ratio = 1.5\n'
-                            'round_guard = { function = "step", arg = 0, rounds = [0, 1, 2] }', "L7-loop.sail")
+    def test_round_guards_require_exact_atoms_and_complete_ordered_rounds(self):
+        scene = parse_scene('inputs = { path_cfg = 2 }\nround_guard = { function = "step", arg = 0, '
+                            'input = "path_cfg", rounds = [{ value = 0, bits = [] }, '
+                            '{ value = 1, bits = [0] }] }', "L7-loop.sail")
+        predicate = "(= ((_ extract 0 0) k!1) #b1)"
         calls = [
-            {"function": "step", "args": [{"kind": "integer", "value": str(round_id)}],
-             "parent_instance": parent, "path_assertion_dag_nodes": count}
-            for parent, nodes in enumerate(((2, 3, 2), (6, 9, 6))) for round_id, count in enumerate(nodes)
+            {"function": "step", "args": [{"kind": "integer", "value": str(round_id)}], "parent_instance": 1,
+             "path_assertions": {"atoms": atoms, "inputs": {"path_cfg": {"width": 2, "term": "k!1"}},
+                                 "declarations": "(declare-fun k!1 () (_ BitVec 2))\n"}}
+            for round_id, atoms in enumerate(([], [predicate]))
         ]
-        result = ModeResult(diagnostics={"loop_observations": {"calls": calls, "calls_truncated": False}})
+        observations = {"calls": calls, "calls_truncated": False}
+        result = ModeResult(diagnostics={"loop_observations": observations})
         verify_loop_observations(scene, result)
-        self.assertEqual(result.diagnostics["max_round_guard_ratio"], 1.5)
-        self.assertEqual(result.capability_failures, {})
-        calls.append({**calls[-1], "path_assertion_dag_nodes": 12})
-        verify_loop_observations(scene, result)
-        self.assertIn("max_round_guard_ratio", result.capability_failures)
-        self.assertEqual(result.diagnostics["round_guard_series"][1][2], {"max_nodes": 12, "calls": 2})
+        self.assertEqual(result.assertions, [])
+        for atoms, check in (([predicate, predicate], "unsat"), ([f"(ite {predicate} true false)"], "unsat"),
+                             (["(= ((_ extract 1 1) k!1) #b1)"], "sat")):
+            with self.subTest(atoms=atoms):
+                calls[1]["path_assertions"]["atoms"] = atoms
+                result.assertions.clear()
+                verify_loop_observations(scene, result)
+                self.assertEqual(len(result.assertions), 1)
+                self.assertTrue(result.assertions[0].endswith(f"等价反例检查 {check}"))
         calls.pop()
-        calls.pop()
+        result.assertions.clear()
         verify_loop_observations(scene, result)
-        self.assertEqual(result.diagnostics["incomplete_round_guard_series"], [1])
-        del calls[2]
-        with self.assertRaisesRegex(CheckError, "可比较"):
-            verify_loop_observations(scene, result)
+        self.assertIn("轮次期望", result.assertions[0])
 
     def test_read_ref_zero_requires_complete_read_observations(self):
         scene = parse_scene("decided_read_ite_refs = 0", "L6-loop.sail")

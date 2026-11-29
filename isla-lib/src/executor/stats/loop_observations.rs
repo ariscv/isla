@@ -212,8 +212,15 @@ pub(crate) fn record_call<B: BV>(
         observations.calls_truncated = true;
         return;
     }
-    let guard_nodes =
-        if observations.layout(frame).body.contains(&frame.pc) { solver.path_assertion_dag_nodes() } else { None };
+    let path_assertions = if observations.layout(frame).body.contains(&frame.pc) {
+        let registers = frame.regs().into_iter().filter_map(|(name, register)| {
+            let Val::Symbolic(sym) = register.read_last_if_initialized()? else { return None };
+            Some((zencode::decode(symtab.to_str(*name)), *sym))
+        });
+        solver.observe_path_assertions(registers)
+    } else {
+        None
+    };
     observations.calls.push(json!({
         "function":zencode::decode(symtab.to_str(function)),
         "caller_function":zencode::decode(symtab.to_str(frame.function_name)),
@@ -221,7 +228,7 @@ pub(crate) fn record_call<B: BV>(
         "parent_instance":caller_instance,
         "in_region":frame.speculation_mode == SpeculationMode::On,
         "args":args.iter().map(argument).collect::<Vec<_>>(),
-        "path_assertion_dag_nodes":guard_nodes,
+        "path_assertions":path_assertions,
     }));
 }
 

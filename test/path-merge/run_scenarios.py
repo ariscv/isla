@@ -4,7 +4,6 @@
 import argparse
 import itertools
 import json
-import math
 import os
 import re
 import subprocess
@@ -21,8 +20,8 @@ MODES = ("off", "recursive", "flat")
 PROFILES = ("default", "long")
 BITVECTORS = ("64", "129")
 LOOP_COUNTERS = ("symbolic_loop_decisions", "decided_read_ite_refs")
-LOOP_CHECKS = (*LOOP_COUNTERS, "loop_entries", "max_round_guard_ratio")
-LOOP_METADATA = (*LOOP_CHECKS, "round_guard", "symbolic_loop_report", "tail_function_calls",
+LOOP_CHECKS = (*LOOP_COUNTERS, "loop_entries", "round_guard")
+LOOP_METADATA = (*LOOP_CHECKS, "symbolic_loop_report", "tail_function_calls",
                  "capability_xfails")
 NAME = re.compile(r"[A-Za-z_]\w*\Z", re.ASCII)
 SCALAR = r"(?:true|false|#[bx][0-9a-fA-F]+)"
@@ -97,19 +96,22 @@ def validate_loop_metadata(scene, path, metadata):
     require(scene["status"] == "ready", "L 组须运行全部模式，使用 capability_xfails 登记逐格缺口")
     for key in LOOP_COUNTERS:
         require(scene[key] is None or is_count(scene[key]), f"{key} 须为非负整数")
-    ratio = scene["max_round_guard_ratio"]
-    require(ratio is None or (type(ratio) in (int, float) and ratio >= 1
-                              and (type(ratio) is int or math.isfinite(ratio))),
-            "max_round_guard_ratio 须为不小于 1 的有限数")
     round_guard = scene["round_guard"]
-    require((ratio is None) == (round_guard is None), "round_guard 和 max_round_guard_ratio 须同时填写")
     if round_guard is not None:
-        require(isinstance(round_guard, dict) and round_guard.keys() == {"function", "arg", "rounds"}
+        inputs = scene["inputs"]
+        require(isinstance(round_guard, dict) and round_guard.keys() == {"function", "arg", "input", "rounds"}
                 and is_name(round_guard["function"]) and is_count(round_guard["arg"])
-                and isinstance(round_guard["rounds"], list) and len(round_guard["rounds"]) >= 2
-                and all(type(round_id) is int for round_id in round_guard["rounds"])
-                and len(round_guard["rounds"]) == len(set(round_guard["rounds"])),
-                "round_guard 须指定函数名、参数下标和依次排列的互异轮次值")
+                and is_name(round_guard["input"]) and round_guard["input"] in inputs
+                and isinstance(round_guard["rounds"], list) and round_guard["rounds"],
+                "round_guard 须指定函数名、轮次参数下标、输入寄存器和逐轮守卫")
+        width = inputs[round_guard["input"]]
+        rounds = round_guard["rounds"]
+        require(all(isinstance(sample, dict) and sample.keys() == {"value", "bits"}
+                    and type(sample["value"]) is int and isinstance(sample["bits"], list)
+                    and all(is_count(bit) and bit < width for bit in sample["bits"])
+                    and len(set(sample["bits"])) == len(sample["bits"]) for sample in rounds)
+                and len({sample["value"] for sample in rounds}) == len(rounds),
+                "round_guard 的轮次值须互异，每轮的 bits 须为有效且互异的输入位下标")
     entries = scene["loop_entries"]
     if entries is not None:
         require(isinstance(entries, list) and entries and all(
@@ -140,7 +142,7 @@ def validate_loop_metadata(scene, path, metadata):
             "capability_xfails 须为非空场景格列表")
     by_cell = {}
     available = {"symbolic_loop_report"} if report is not None else {
-        "expect_paths", *(key for key in LOOP_CHECKS if scene[key] is not None),
+        "expect_paths", *(key for key in LOOP_CHECKS if key != "round_guard" and scene[key] is not None),
         *(["shape"] if path.with_suffix(".shape").is_file() else []),
         *(["tail_function"] if scene["tail_function"] else []),
     }
@@ -624,7 +626,7 @@ def call_arguments(observations, function, index):
     return samples
 
 
-def verify_loop_observations(scene, result):
+def verify_loop_observations(scene, result, seconds=30):
     observations = result.diagnostics.get("loop_observations")
     require(isinstance(observations, dict), "缺少循环执行观测")
     for key in LOOP_COUNTERS:
@@ -660,30 +662,49 @@ def verify_loop_observations(scene, result):
             entry_errors.append(f"{entry['function']} 的参数 {entry['arg']} 期望 {entry['values']}，实际 {values}")
     if entry_errors:
         result.capability_failures["loop_entries"] = "\n".join(entry_errors)
-    round_guard = scene["round_guard"]
-    if round_guard is not None:
-        series = {}
-        expected_rounds = round_guard["rounds"]
-        for call, round_id in call_arguments(observations, round_guard["function"], round_guard["arg"]):
-            parent, nodes = call.get("parent_instance"), call.get("path_assertion_dag_nodes")
-            require(type(round_id) is int and round_id in expected_rounds and is_count(parent)
-                    and is_count(nodes) and nodes > 0,
-                    f"{round_guard['function']} 的轮次、调用方或路径断言 DAG 规模无效")
-            sample = series.setdefault(parent, {}).setdefault(round_id, {"max_nodes": 0, "calls": 0})
-            sample["calls"] += 1
-            sample["max_nodes"] = max(sample["max_nodes"], nodes)
-        incomplete = sorted(parent for parent, rounds in series.items() if rounds.keys() != set(expected_rounds))
-        result.diagnostics["round_guard_series"] = series
-        result.diagnostics["incomplete_round_guard_series"] = incomplete
-        require(len(incomplete) < len(series),
-                f"{round_guard['function']} 缺少同一次调用下可比较的完整轮次数据 {series}")
-        first_round = expected_rounds[0]
-        ratio = max(max(sample["max_nodes"] for sample in rounds.values()) / rounds[first_round]["max_nodes"]
-                    for rounds in series.values() if first_round in rounds)
-        result.diagnostics["max_round_guard_ratio"] = ratio
-        if ratio > scene["max_round_guard_ratio"]:
-            result.capability_failures["max_round_guard_ratio"] = (
-                f"各轮路径断言 DAG 规模 {series}，最大比值 {ratio:.3g} 超过 {scene['max_round_guard_ratio']}")
+    if scene["round_guard"] is not None:
+        verify_round_guards(scene, result, observations, seconds)
+
+
+def verify_round_guards(scene, result, observations, seconds):
+    spec = scene["round_guard"]
+    function, input_name = spec["function"], spec["input"]
+    expected_rounds = {row["value"]: row["bits"] for row in spec["rounds"]}
+    series = {}
+    for call, round_id in call_arguments(observations, function, spec["arg"]):
+        parent = call.get("parent_instance")
+        snapshot = call.get("path_assertions")
+        require(type(round_id) is int and round_id in expected_rounds and is_count(parent)
+                and isinstance(snapshot, dict), f"{function} 缺少有效的轮次、父调用或入口断言")
+        series.setdefault(parent, []).append(round_id)
+        actual, declarations, inputs = (snapshot.get(key) for key in ("atoms", "declarations", "inputs"))
+        require(isinstance(actual, list) and all(isinstance(item, str) for item in actual)
+                and isinstance(declarations, str) and isinstance(inputs, dict),
+                f"{function} 第 {round_id} 轮入口断言格式无效")
+        expected_width = scene["inputs"][input_name]
+        observed_input = inputs.get(input_name)
+        require(isinstance(observed_input, dict) and observed_input.get("width") == expected_width
+                and isinstance(observed_input.get("term"), str) and re.fullmatch(r"k!\d+", observed_input["term"]),
+                f"{function} 第 {round_id} 轮缺少自由输入 {input_name}")
+        term = observed_input["term"]
+        bits = expected_rounds[round_id]
+        extracts = [f"((_ extract {bit} {bit}) {term})" for bit in bits]
+        expected = [f"(= {extract} #b1)" for extract in extracts]
+        if not re.search(rf"\(declare-fun\s+{re.escape(term)}\s", declarations):
+            declarations += f"\n(declare-const {term} (_ BitVec {expected_width}))"
+        equivalent = replay(declarations, f"(assert (xor {smt_and(actual)} {smt_and(expected)}))\n(check-sat)",
+                            seconds)
+        require(equivalent in ("sat", "unsat"), f"{function} 第 {round_id} 轮守卫等价检查结果为 {equivalent}")
+        # 保留重复项供计数，只忽略合取顺序、排版与等号两边的位置。
+        reversed_atoms = {f"(= #b1 {extract})": atom for extract, atom in zip(extracts, expected)}
+        normalized = [" ".join(item.split()) for item in actual]
+        if equivalent != "unsat" or Counter(reversed_atoms.get(item, item) for item in normalized) != Counter(expected):
+            result.assertions.append(
+                f"{function} 第 {round_id} 轮守卫期望 {expected or ['true']}，实得 {actual or ['true']}，"
+                f"等价反例检查 {equivalent}")
+    for parent, rounds in series.items():
+        if rounds != list(expected_rounds):
+            result.assertions.append(f"{function} 父调用 {parent} 的轮次期望 {list(expected_rounds)}，实得 {rounds}")
 
 
 def verify_symbolic_loop_report(scene, result, stderr):
@@ -794,7 +815,7 @@ def run_mode(scene, shape, profile, mode, binary, directory, seconds, *, reverse
                 else:
                     result.assertions.append(checked.stderr.strip())
         if loop_observations:
-            verify_loop_observations(scene, result)
+            verify_loop_observations(scene, result, seconds)
         if local_rejection or prefix_rejection or root_rejection or scene["tail_function"]:
             diagnostic_rows = [json.loads(line) for line in process.stderr.splitlines() if line.startswith('{"')]
             if scene["tail_function"]:
