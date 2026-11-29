@@ -1758,6 +1758,18 @@ fn scalar_resolver_correlates_read_width_with_loop_count() {
     if !resolver_test("scalar_resolver_correlates_read_width_with_loop_count") {
         return;
     }
+    assert_read_width_for_loop_count(false);
+}
+
+#[test]
+fn scalar_resolver_correlates_read_width_after_guard_abbreviation() {
+    if !resolver_test("scalar_resolver_correlates_read_width_after_guard_abbreviation") {
+        return;
+    }
+    assert_read_width_for_loop_count(true);
+}
+
+fn assert_read_width_for_loop_count(abbreviate: bool) {
     use Exp::*;
     configure_tastic(Tactic::Qfaufbv);
     let mut config = Config::new();
@@ -1785,7 +1797,13 @@ fn scalar_resolver_correlates_read_width_with_loop_count() {
     solver.with_deferred_region_queries(|solver| {
         let root = solver.start_transaction();
         for (n, expected) in [(1, 8), (2, 4), (4, 2), (8, 1)] {
-            let slice = solver.start_transaction_with_guard(Some(eq64(count, n)));
+            let mut guard = eq64(count, n);
+            if abbreviate {
+                let success = solver.declare_const(Ty::Bool, site);
+                let reach = And(Box::new(guard), Box::new(Var(success)));
+                guard = Var(solver.abbreviate_guard(reach, site));
+            }
+            let slice = solver.start_transaction_with_guard(Some(guard));
             let ram_guard = solver.declare_const(Ty::Bool, site);
             let ram = solver.start_transaction_with_guard(Some(Var(ram_guard)));
             let result = solver

@@ -418,6 +418,11 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                 if stopping() {
                     return true;
                 }
+                // 只在候选投影中读取缩写的来源，原生翻译仍使用独立常量。
+                let guard = match guard {
+                    Exp::Var(sym) => self.prefix.guard_abbreviation(*sym).unwrap_or(guard),
+                    _ => guard,
+                };
                 let reduced = guard
                     .map_var(&mut |sym| {
                         Ok::<_, std::convert::Infallible>(
