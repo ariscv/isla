@@ -306,6 +306,38 @@ impl<B: BV> PathConditions<'_, B> {
         })
     }
 
+    /// 每条断言都是一个自由位向量的显式取值集合时，各变量可独立选取见证。
+    /// 同一变量的多条断言须取交集。派生变量和跨变量约束仍交给原投影。
+    fn independent_choices(&self) -> Option<HashMap<Sym, Vec<Exp<Sym>>>> {
+        let mut domains = HashMap::<Sym, Vec<Exp<Sym>>>::new();
+        for assertion in self.assertions() {
+            let mut symbol = None;
+            let mut values = Vec::new();
+            let mut pending = vec![assertion];
+            while let Some(term) = pending.pop() {
+                if stopping() {
+                    return None;
+                }
+                match term {
+                    Exp::Or(left, right) => pending.extend([left.as_ref(), right.as_ref()]),
+                    Exp::Eq(left, right) => {
+                        let (sym, literal) = match (left.as_ref(), right.as_ref()) {
+                            (Exp::Var(sym), literal) | (literal, Exp::Var(sym)) => (*sym, constant(literal)?),
+                            _ => return None,
+                        };
+                        if self.definition(sym).is_some() || symbol.replace(sym).is_some_and(|old| old != sym) {
+                            return None;
+                        }
+                        values.push(literal);
+                    }
+                    _ => return None,
+                }
+            }
+            domains.entry(symbol?).and_modify(|domain| domain.retain(|v| values.contains(v))).or_insert(values);
+        }
+        Some(domains)
+    }
+
     fn comparison_subjects<'a>(&'a self, exp: &'a Exp<Sym>, subjects: &mut Vec<&'a Exp<Sym>>) {
         use Exp::*;
         // 分支两侧检查同一完整谓词。一个定义通过多个布尔臂到达时，
@@ -969,6 +1001,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
 
+        let independent_choices = if !common.only_literals && prefix.definition(source).is_none() {
+            prefix.independent_choices()
+        } else {
+            None
+        };
+        if independent_choices.as_ref().is_some_and(|domains| domains.values().any(Vec::is_empty)) {
+            return FiniteDomain::Known(Vec::new());
+        }
         let mut pruned_by_guard = false;
         let mut admissible = Vec::new();
         let mut exact = true;
@@ -978,6 +1018,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if stopping() {
                 return FiniteDomain::Unknown;
             }
+            let independent_witness = independent_choices
+                .as_ref()
+                .is_some_and(|domains| domains.get(&source).is_none_or(|choices| choices.contains(&candidate)));
             let value = self.translate_exp(&candidate);
             let binding = (!free).then(|| Ast::mk_eq(&anchor, &value));
             let mut rebuilt = HashMap::new();
@@ -1068,7 +1111,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 None => return FiniteDomain::Unknown,
             };
-            exact &= (common.only_literals && literals.only_literals) || can_reuse_witness;
+            exact &= (common.only_literals && literals.only_literals) || can_reuse_witness || independent_witness;
             if !admissible.contains(&value) {
                 admissible.push(value);
             }

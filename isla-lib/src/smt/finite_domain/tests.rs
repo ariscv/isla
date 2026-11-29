@@ -1954,3 +1954,20 @@ fn assert_read_width_for_loop_count(abbreviate: bool) {
     });
     assert_eq!(test_query_count(), start);
 }
+
+#[test]
+fn independent_finite_choices_require_a_shared_witness_for_each_other_input() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    let choices = |v, a, b| Exp::Or(Box::new(equal(v, a)), Box::new(equal(v, b)));
+    solver.assert(choices(x, 0, 1));
+    solver.assert(choices(y, 2, 3));
+    solver.assert(choices(y, 3, 4));
+    assert_eq!(solver.finite_domain(x), FiniteDomain::Known(vec![bits64(0, 8), bits64(1, 8)]));
+    solver.assert(equal(y, 4));
+    assert_eq!(solver.finite_domain(x), FiniteDomain::Known(vec![]));
+}
