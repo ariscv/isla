@@ -884,6 +884,19 @@ fn prepare_state<'ir, B: BV>(
     // 顶层 End 会把完整帧交给收集器，仍保留收集器可读的槽位。
     let both_at_end = at_end(left) && at_end(right);
     let drop_callee_locals = both_at_end && left.stack_call.is_some();
+    let split_loop_exit = match region.join {
+        RegionPoint::Instruction(pc)
+            if region.has_back_edge
+                && left.stack_call.is_some()
+                && base.region_execution.as_ref().unwrap().local_control_slice.is_some()
+                && base.loop_control_sites.as_ref().is_some_and(|sites| {
+                    sites.iter().any(|site| site.region.as_deref().is_some_and(|owner| std::ptr::eq(owner, region)))
+                }) =>
+        {
+            Some(pc)
+        }
+        _ => None,
+    };
     if drop_callee_locals {
         merged.vars_mut().retain(|name, _| *name == RETURN);
     }
@@ -928,6 +941,16 @@ fn prepare_state<'ir, B: BV>(
                     let bindings = if lets { merged.lets_mut() } else { merged.vars_mut() };
                     bindings.insert(name, left_slot.unwrap().clone());
                 }
+                continue;
+            }
+            // 拆片恢复的循环控制槽可能在入口已存在。退出后，只有续点仍会使用的槽须合并。
+            if !lets
+                && name != RETURN
+                && split_loop_exit.is_some_and(|pc| {
+                    shared.function_regions.lock().unwrap()[&(base.function_name, true)].slot_unused_at(pc, name)
+                })
+            {
+                merged.vars_mut().remove(&name);
                 continue;
             }
             let reads_guarded = |payload: Option<(&[crate::ir::regions::SlotProjection], Name)>| {
