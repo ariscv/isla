@@ -2003,6 +2003,7 @@ fn region_merge_unique_retry_gate_preserves_guard_checkpoint_and_fraction() {
         pending_branch: None,
         verified_prefix: None,
         wave_stop: None,
+        continuation_pc: None,
     });
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
@@ -7178,5 +7179,39 @@ fn zero_announcement_after_join_preserves_members() {
                 );
             }
         }
+    });
+}
+
+#[test]
+fn early_return_does_not_duplicate_shared_continuation() {
+    run_deep_region_test(|| {
+        let shared = empty_shared_state();
+        let visits = Arc::new(AtomicUsize::new(0));
+        let count = visits.clone();
+        let program = vec![
+            Instr::Jump(input(0), 2, info()),
+            Instr::Goto(4),
+            Instr::Jump(input(1), 6, info()),
+            Instr::Goto(4),
+            Instr::PrimopReset(
+                Loc::Id(RETURN),
+                Arc::new(move |_, _, _| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Ok(Val::Bool(true))
+                }),
+                primop::Effect::Pure,
+                None,
+                info(),
+            ),
+            Instr::Goto(7),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+            Instr::End,
+        ];
+        let ordinary = paths(program.clone(), &shared, 2, false);
+        assert_eq!(visits.swap(0, Ordering::Relaxed), 2);
+        let merged = paths(program, &shared, 2, true);
+        assert_eq!(equivalent_paths(&ordinary, &merged, 2, true), (3, 1));
+        assert_eq!(visits.load(Ordering::Relaxed), 1, "普通延续只需要执行一次");
+        assert!(merged[0].records.iter().any(|record| record.join == crate::ir::regions::RegionPoint::Instruction(4)));
     });
 }
