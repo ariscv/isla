@@ -18,6 +18,7 @@ mod delivery;
 mod exception_continuation;
 pub(super) mod loop_control;
 mod loop_fold;
+mod normal_continuation;
 pub(super) mod parallel_arms;
 mod parallel_errors;
 pub(super) mod prefix_commit;
@@ -108,6 +109,7 @@ pub(super) struct RegionExecution {
     pub pending_branch: Option<(Sym, usize, Arc<Region>, SourceLoc)>,
     pub verified_prefix: Option<prefix_commit::Cut>,
     pub(super) wave_stop: Option<WaveStop>,
+    pub(super) continuation_pc: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -556,7 +558,7 @@ pub(super) fn step<B: BV>(frame: &mut LocalFrame<B>) -> Result<bool, ExecError> 
         return Err(reject(frame, SpeculativeRejectReason::StackEscaped));
     }
     if depth == execution.entry_depth {
-        if execution.region.join == RegionPoint::Instruction(frame.pc) {
+        if execution.region.join == RegionPoint::Instruction(frame.pc) || execution.continuation_pc == Some(frame.pc) {
             return Ok(true);
         }
         if execution.region.join == RegionPoint::FunctionExit
@@ -1041,6 +1043,10 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
         state.execution_limits.as_ref().is_some_and(|limits| limits.defer_call_effect_checks);
     assert_ne!(mode, MergeMode::Off, "Off 不能进入区域合并");
     let nested = frame.region_execution.is_some();
+    if normal_continuation::crosses_pause(frame, state, shared, global_state, mode) {
+        separate_nested_branch(condition, target, frame, solver)?;
+        return Ok(RegionResult::Suspended);
+    }
     // 有环组织者接收同一调用层、同一出口的分叉。其他组织者直接运行嵌套区域。
     if frame.region_execution.as_ref().is_some_and(|execution| {
         execution.handles_loop_branches && execution.entry_depth == frame.backtrace.len() && execution.mode == mode
@@ -1607,6 +1613,7 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
         local_control_slice: parent.as_ref().and_then(|outer| outer.local_control_slice),
         verified_prefix: None,
         wave_stop: None,
+        continuation_pc: None,
         entry_depth: frame.backtrace.len(),
         catch_return: None,
         write_depth: parent.as_ref().map_or(frame.backtrace.len(), |execution| execution.write_depth),
@@ -2048,6 +2055,12 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         .flatten()
     });
     base.region_execution.as_mut().unwrap().catch_return = catch_return;
+    let continuation = if consumer.is_none() && catch_return.is_none() {
+        normal_continuation::pause_pc(frame, state, shared, &region, mode)
+    } else {
+        None
+    };
+    base.region_execution.as_mut().unwrap().continuation_pc = continuation;
     if crate::config::RegionOptions::current().partial_commit_prefix
         && (frame.speculation_mode == SpeculationMode::Off || frame.region_execution.is_some())
         && unrestricted_adaptive(state, mode)
@@ -2085,8 +2098,9 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     };
     ready.extend([split_pc.unwrap_or(target), split_pc.unwrap_or(fallthrough)].into_iter().zip(guards).enumerate());
     let live_forks = stats::merge_timing::LiveForks::start();
-    let (cost, remote) =
-        arm_task_entry.filter(|_| catcher.is_none()).map_or((None, None), |entry| (entry.cost, entry.remote));
+    let (cost, remote) = arm_task_entry
+        .filter(|_| catcher.is_none() && continuation.is_none())
+        .map_or((None, None), |entry| (entry.cost, entry.remote));
     let initial_state = remote.as_ref().map(|_| base.local_state.clone());
     let scheduler = sink.arm_scheduler();
     let job = remote.map(|(slot, checkpoint)| {
@@ -2221,6 +2235,11 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         parallel_arms::with_worker(slot, scheduler, state, stop, shared, failure, work, local)?;
     } else {
         local(None)?;
+    }
+    if let Some(pc) = continuation.filter(|_| !cut) {
+        cut = normal_continuation::resume(
+            pc, &mut base, &mut arms, tid, task_id, fraction, timeout, stop, sink, state, shared, solver, info,
+        )?;
     }
     live_forks.set(arms.iter().map(Vec::len).sum::<usize>().saturating_sub(1));
     if cut {
