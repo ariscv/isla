@@ -2549,6 +2549,15 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 stats::merge_diagnostics::record_current_site(frame.function_name, frame.pc, &shared_state.symtab);
             }
             stats::region_progress::step(frame, &shared_state.symtab, solver);
+            if frame.region_execution.as_ref().is_some_and(|execution| execution.ordinary_effect_exits)
+                && !timeout.timed_out_with(|| frame.path_timing.snapshot())
+            {
+                if let Some(result) =
+                    region_merge::ordinary_effect::pause(frame, task_state, shared_state, solver, timeout)?
+                {
+                    return Ok(result);
+                }
+            }
             region_merge::preflight(frame, task_state, shared_state)?;
         }
         if matches!(&frame.pending_retry_operand, Some((pc, Val::Unit)) if *pc != frame.pc) {
@@ -3407,6 +3416,23 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     | ExecutionLimitDecision::KeepCurrentModel { .. } => {
                         panic!("call returned an invalid execution-limit decision")
                     }
+                }
+
+                if frame.region_execution.as_ref().is_some_and(|execution| execution.ordinary_effect_exits)
+                    && region_merge::ordinary_effect::is_interrupt(&frame.instrs[frame.pc], task_state, shared_state)
+                {
+                    // 当前守卫已排除所有触发条件，无需调用中断处理器。
+                    assign(
+                        tid,
+                        loc,
+                        Val::Bool(false),
+                        cost::make_mut(&mut frame.local_state),
+                        shared_state,
+                        solver,
+                        *info,
+                    )?;
+                    frame.pc += 1;
+                    continue 'main_loop;
                 }
 
                 match shared_state.functions.get(f) {
