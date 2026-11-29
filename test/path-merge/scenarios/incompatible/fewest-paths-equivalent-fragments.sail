@@ -1,13 +1,14 @@
 // --- TOML
-// title = "外层汇合点把状态等价的片段并成最少的组"
-// intent = "外层 a 的两臂各有一个内层区域（z、w），内层都因标签不同退化成两个片段，共 4 个片段。外层汇合点上标签相同的片段状态等价，必须并成 2 组，而不是 4 条路径。四个内层出口按 p、q 分两组计算尾段。"
+// title = "字符串最后一次使用后合并结果"
+// intent = "同标签的片段共用一次 encode_label 调用。字符串在调用后失活，四个原始片段可以在函数出口交付一组。"
 // tail_function = "encode_label"
+// tail_function_calls = { off = 4, merged = 2 }
 // inputs = { path_a = 1, path_z = 1, path_w = 1 }
 // merge_concrete_values = false
 // expect_local_rejections = [{ function = "prop", pc = 46, reason = "IncompatibleState" }, { function = "prop", pc = 27, reason = "IncompatibleState" }]
 // expect_paths_unmerged = 4
-// expect_paths_merged = 2
-// must_merge = "(a=0,z=0) 与 (a=1,w=0) 标签同为 p；(a=0,z=1) 与 (a=1,w=1) 标签同为 q。"
+// expect_paths_merged = 1
+// must_merge = "四条普通路径合成一个完整输入域，保留逐输入的两位输出。"
 // expected_outcomes = [
 //   { input = [0, 0, 0], values = { out_value = "#b00" }, writes = [] },
 //   { input = [0, 0, 1], values = { out_value = "#b00" }, writes = [] },
