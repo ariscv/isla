@@ -47,6 +47,8 @@ pc_reset_address = "0x0000000010000000"
 [const_primops]
 sys_enable_writable_misa = false
 sys_enable_writable_fiom = false
+# 香山不实现实验扩展（如 Zibi）；hartSupports 在 core/extensions.sail 读取此项。
+sys_enable_experimental_extensions = false
 # config.json 的 memory.pmp.{count,usable_count,grain} 在当前 IR 中是这些 let。
 sys_pmp_count = "64 : %i64"
 sys_pmp_usable_count = "32 : %i64"
@@ -108,6 +110,8 @@ initial = [
     "= (bvand misa.bits #x0000000003cbeed0) #x0000000000000000",
     # RV64I 的基础 I 位；其余受支持的扩展位允许启用或禁用。
     "= ((_ extract 8 8) misa.bits) #b1",
+    # IALIGN≥16：PC 最低位恒为 0。Sail jump_to（extensions/I/base_insts.sail:59）把它当断言。
+    "= ((_ extract 0 0) PC) #b0",
     # Sail：model/core/sys_regs.sail:159-166,237,259-266；MPP 为 U/S/M，保留 reset 的 0。
     "or (= ((_ extract 12 11) mstatus.bits) #b00) (= ((_ extract 12 11) mstatus.bits) #b01) (= ((_ extract 12 11) mstatus.bits) #b11)",
     # Sail：model/extensions/V/vext_regs.sail:317-334；vext_vset_insts.sail:95-133。
