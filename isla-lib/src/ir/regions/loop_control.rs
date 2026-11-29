@@ -7,11 +7,13 @@ mod shared_prefix;
 pub(crate) use segment_width::{SegmentWidth, WidthInput};
 pub(crate) use shared_prefix::{RecoverySlot, SharedPrefix};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
     Parameter(Name),
     Local { pc: usize, slot: Name },
     Order { pc: usize, function: Name, slot: Name },
+    CallResult { pc: usize, slot: Name, fields: Arc<[Name]>, forwarded_by: Vec<Name> },
+    Entry { pc: usize, slots: Arc<[(Name, Ty<Name>)]> },
 }
 
 #[derive(Debug)]
@@ -39,6 +41,8 @@ enum Term {
     Input(Name),
     Current(Name),
     Call(usize, Vec<Name>),
+    Forwarded(Box<Term>, Name),
+    EntryLocal(Name),
     Reaching(Name, Vec<Name>, BTreeSet<Def>),
     Add(Box<Term>, Box<Term>),
     Sub(Box<Term>, Box<Term>),
@@ -73,6 +77,19 @@ impl Term {
         }
     }
 
+    fn call_result(&self, forwarded_by: &mut Vec<Name>) -> Option<(usize, &[Name])> {
+        match self {
+            Self::Call(pc, fields) => Some((*pc, fields)),
+            Self::Forwarded(term, function) => {
+                forwarded_by.push(*function);
+                term.call_result(forwarded_by)
+            }
+            Self::Add(a, b) | Self::Sub(a, b) if matches!(**b, Self::Int(_)) => a.call_result(forwarded_by),
+            Self::Add(a, b) | Self::Sub(a, b) if matches!(**a, Self::Int(_)) => b.call_result(forwarded_by),
+            _ => None,
+        }
+    }
+
     fn counter(&self) -> Option<Name> {
         match self {
             Self::Current(name) => Some(*name),
@@ -81,16 +98,27 @@ impl Term {
         }
     }
 
-    fn step(&self, slot: Name) -> Option<Term> {
+    fn entry_slots(&self, slots: &mut BTreeSet<Name>) -> Option<()> {
+        match self {
+            Self::Int(_) => (),
+            Self::EntryLocal(name) => {
+                slots.insert(*name);
+            }
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Multiply(a, b) | Self::Divide(a, b) => {
+                a.entry_slots(slots)?;
+                b.entry_slots(slots)?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn step(&self, slot: Name, capture_entry: bool) -> Option<Term> {
         match self {
             Self::Add(a, b) if **a == Self::Current(slot) => Some((**b).clone()),
             Self::Add(a, b) if **b == Self::Current(slot) => Some((**a).clone()),
-            Self::Sub(a, b) if **a == Self::Current(slot) => {
-                if let Self::Int(n) = **b {
-                    n.checked_neg().map(Self::Int)
-                } else {
-                    None
-                }
+            Self::Sub(a, b) if **a == Self::Current(slot) && (capture_entry || matches!(**b, Self::Int(_))) => {
+                Self::add(Self::Int(0), (**b).clone(), true)
             }
             _ => None,
         }
@@ -150,6 +178,8 @@ struct Slice<'a, B> {
     primitives: &'a Primitives<B>,
     recursion: bool,
     segment_arithmetic: Option<SegmentArithmetic>,
+    identities: &'a HashSet<Name>,
+    capture_entry: bool,
     head: usize,
     members: &'a BTreeSet<usize>,
     writes: HashSet<Name>,
@@ -214,6 +244,18 @@ impl<B: BV> Slice<'_, B> {
 
     fn variable_uncached(&mut self, pc: usize, name: Name, fields: &[Name]) -> Option<Term> {
         let definitions = self.definitions(pc, name, fields);
+        if self.capture_entry
+            && fields.is_empty()
+            && !self.writes.contains(&name)
+            && !definitions.is_empty()
+            && definitions.iter().all(|def| match def {
+                Def::Entry => true,
+                Def::Write(pc) => !self.members.contains(pc),
+                _ => false,
+            })
+        {
+            return Some(Term::EntryLocal(name));
+        }
         let mut defs = definitions.iter().copied();
         let first = self.value(defs.next()?, name, fields);
         if first.is_some() && defs.all(|def| self.value(def, name, fields) == first) {
@@ -269,6 +311,15 @@ impl<B: BV> Slice<'_, B> {
             }
             Instr::PrimopBinary(_, f, a, b, _) if fields.is_empty() => {
                 let has = |id| self.primitives.binary.get(id).is_some_and(|p| std::ptr::fn_addr_eq(*p, *f));
+                if self.capture_entry && (has("mult_int") || has("tdiv_int")) {
+                    let entry_a = Box::new(self.exp(pc, a, &[])?);
+                    let entry_b = Box::new(self.exp(pc, b, &[])?);
+                    return Some(if has("mult_int") {
+                        Term::Multiply(entry_a, entry_b)
+                    } else {
+                        Term::Divide(entry_a, entry_b)
+                    });
+                }
                 if self.segment_arithmetic.is_some() {
                     let arithmetic = if has("eq_int") {
                         Term::Equal
@@ -313,6 +364,15 @@ impl<B: BV> Slice<'_, B> {
                 self.binary(pc, op, a, b)
             }
             Instr::Call(..) if !self.members.contains(&pc) => Some(Term::Call(pc, fields.to_vec())),
+            Instr::Call(_, false, function, args, _) if self.identities.contains(function) => {
+                let [arg] = args.as_slice() else { unreachable!() };
+                if self.capture_entry {
+                    // 调用假设和停止点可能改变此处的返回行为；由原调用来源路径处理。
+                    None
+                } else {
+                    Some(Term::Forwarded(Box::new(self.exp(pc, arg, fields)?), *function))
+                }
+            }
             _ => None,
         }
     }
@@ -398,7 +458,7 @@ impl<B: BV> Slice<'_, B> {
                 match def {
                     Def::Header => continue,
                     Def::Write(pc) if self.members.contains(&pc) => {
-                        let step = self.value(def, name, &[])?.step(name)?;
+                        let step = self.value(def, name, &[])?.step(name, self.capture_entry)?;
                         if step == Term::Int(0) {
                             return None;
                         }
@@ -506,7 +566,6 @@ fn source_for<B: BV>(
         {
             Some((Source::Local { pc: slice.head, slot: name }, None))
         }
-        (Term::Int(_), _, Term::Int(1 | -1)) if steps.len() == 1 => bound.source().map(|source| (source, None)),
         (Term::Call(first, a), Term::Call(last, b), Term::Call(step, c))
             if steps.len() == 1
                 && first == last
@@ -536,8 +595,44 @@ fn source_for<B: BV>(
             }
             Some((source, Some([a[0], b[0], c[0]])))
         }
+        (Term::Int(_), _, Term::Int(1 | -1)) if steps.len() == 1 => {
+            bound.source().or_else(|| call_result_source(slice, bound)).map(|source| (source, None))
+        }
+        (_, Term::Int(_), Term::Int(1 | -1)) if steps.len() == 1 => {
+            call_result_source(slice, &initial).map(|source| (source, None))
+        }
         _ => None,
     }
+}
+
+fn call_result_source<B: BV>(slice: &Slice<'_, B>, term: &Term) -> Option<Source> {
+    let mut forwarded_by = Vec::new();
+    let (producer, fields) = term.call_result(&mut forwarded_by)?;
+    let Instr::Call(Loc::Id(slot), ..) = &slice.ir[producer] else { return None };
+    // 先具体化原字段，后续解构、复制与常量加减都在同一片内执行。
+    // 仅当前缀直通循环时在此切分。含其他控制流的前缀只执行一次，在循环头用已求值的槽。
+    let pc = producer + 1;
+    if pc > slice.head
+        || (pc..slice.head).any(|at| {
+            slice.members.contains(&at)
+                || slice.cfg.successors(at).map(|(point, _)| point).ne([RegionPoint::Instruction(at + 1)])
+        })
+    {
+        return None;
+    }
+    Some(Source::CallResult { pc, slot: *slot, fields: Arc::from(fields), forwarded_by })
+}
+
+fn entry_sources<B: BV>(slice: &mut Slice<'_, B>, a: &Term, b: &Term, latches: &[usize]) -> Option<BTreeSet<Name>> {
+    let (counter, bound) = if let Some(counter) = a.counter() { (counter, b) } else { (b.counter()?, a) };
+    let (steps, updates) = slice.progress(counter, latches)?;
+    if steps.len() != 1 || reaches_latch(slice, RegionPoint::Instruction(slice.head), latches, &updates) {
+        return None;
+    }
+    let mut slots = BTreeSet::from([counter]);
+    bound.entry_slots(&mut slots)?;
+    steps.first()?.entry_slots(&mut slots)?;
+    Some(slots)
 }
 
 #[derive(Clone, Copy)]
@@ -617,6 +712,8 @@ pub(crate) fn recursive_control<B: BV>(
         primitives: &primitives,
         recursion: true,
         segment_arithmetic: None,
+        identities: &HashSet::new(),
+        capture_entry: false,
         head: 0,
         members: &BTreeSet::new(),
         writes: HashSet::new(),
@@ -716,9 +813,9 @@ pub(crate) fn recursive_control<B: BV>(
 }
 
 impl<B: BV> FunctionRegions<B> {
-    pub(crate) fn loop_controls(&self) -> Arc<[Site]> {
+    pub(crate) fn loop_controls(&self, context: Option<(Name, &crate::ir::SharedState<B>)>) -> Arc<[Site]> {
         let analysis = self.analysis();
-        analysis.loop_controls.get_or_init(|| self.find_loop_controls(analysis)).clone()
+        analysis.loop_controls.get_or_init(|| self.find_loop_controls(analysis, context)).clone()
     }
 
     fn control_region(&self, start: usize, join: RegionPoint) -> Option<Arc<Region>> {
@@ -747,7 +844,11 @@ impl<B: BV> FunctionRegions<B> {
         })
     }
 
-    fn find_loop_controls(&self, analysis: &FunctionAnalysis) -> Arc<[Site]> {
+    fn find_loop_controls(
+        &self,
+        analysis: &FunctionAnalysis,
+        context: Option<(Name, &crate::ir::SharedState<B>)>,
+    ) -> Arc<[Site]> {
         let cfg = &analysis.full_cfg;
         let mut loops: Vec<_> = cfg.natural_loops().collect();
         if loops.is_empty() {
@@ -756,6 +857,23 @@ impl<B: BV> FunctionRegions<B> {
         loops.sort_by_key(|(head, members, _)| (members.len(), *head));
         let forward = simple_fast(&cfg.graph, cfg.pcs[0]);
         let primitives = Primitives::new();
+        // Sail 的解构和依值类型检查可在循环内留下原样返回实参的函数。
+        let identities = self
+            .instrs
+            .iter()
+            .filter_map(|instr| {
+                let Instr::Call(_, false, function, args, _) = instr else { return None };
+                let (params, _, body) = context?.1.functions.get(function)?;
+                match (params.as_slice(), *body, args.as_slice()) {
+                    ([(parameter, _)], [Instr::Copy(Loc::Id(RETURN), Exp::Id(result), _), Instr::End], [_])
+                        if parameter == result =>
+                    {
+                        Some(*function)
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
         let mut sites = Vec::new();
         for (head, members, mut latches) in loops {
             latches.sort_unstable();
@@ -767,6 +885,8 @@ impl<B: BV> FunctionRegions<B> {
                 primitives: &primitives,
                 recursion: false,
                 segment_arithmetic: None,
+                identities: &identities,
+                capture_entry: false,
                 head,
                 members: &members,
                 writes,
@@ -798,12 +918,6 @@ impl<B: BV> FunctionRegions<B> {
                 }) {
                     continue;
                 }
-                let Some(term) = slice.exp(comparison, cond, &[]) else { continue };
-                let term = match term {
-                    Term::Not(inner) => *inner,
-                    term => term,
-                };
-                let Term::Comparison(a, b) = term else { continue };
                 let mut continuing = cfg
                     .successors(comparison)
                     .filter(|(point, _)| reaches_latch(&slice, *point, &latches, &BTreeSet::new()));
@@ -811,26 +925,77 @@ impl<B: BV> FunctionRegions<B> {
                 if continuing.next().is_some() {
                     continue;
                 }
-                if let Some((source, order_fields)) =
+                let comparison_terms = |slice: &mut Slice<'_, B>| match slice.exp(comparison, cond, &[])? {
+                    Term::Comparison(a, b) => Some((a, b)),
+                    Term::Not(inner) => match *inner {
+                        Term::Comparison(a, b) => Some((a, b)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let legacy = comparison_terms(&mut slice).and_then(|(a, b)| {
                     source_for(&mut slice, &a, &b, &latches).or_else(|| source_for(&mut slice, &b, &a, &latches))
+                });
+                let source = if legacy
+                    .as_ref()
+                    .is_none_or(|(source, _)| matches!(source, Source::Parameter(_)) && !entry_pure)
                 {
-                    let (region, ty) = match source {
+                    let mut entry = Slice {
+                        capture_entry: true,
+                        values: HashMap::new(),
+                        visiting: HashSet::new(),
+                        writes: slice.writes.clone(),
+                        ..slice
+                    };
+                    comparison_terms(&mut entry)
+                        .and_then(|(a, b)| entry_sources(&mut entry, &a, &b, &latches))
+                        .and_then(|names| {
+                            let slots = names
+                                .into_iter()
+                                .map(|name| {
+                                    let ty = self.slot_type(name).or_else(|| {
+                                        let (function, shared) = context?;
+                                        let (parameters, _, _) = shared.functions.get(&function)?;
+                                        parameters.iter().find(|(p, _)| *p == name).map(|(_, ty)| (*ty).clone())
+                                    })?;
+                                    Some((name, ty))
+                                })
+                                .collect::<Option<Vec<_>>>()?;
+                            Some((Source::Entry { pc: head, slots: slots.into() }, None))
+                        })
+                        .or(legacy)
+                } else {
+                    legacy
+                };
+                if let Some((source, order_fields)) = source {
+                    let (region, ty) = match &source {
                         Source::Parameter(_) => (None, None),
-                        Source::Order { pc, slot, .. } => {
-                            // 控制派生前进入区域，原指令生成完整的 first/last/step。
-                            if members.contains(&pc)
+                        Source::Order { pc, slot, .. } | Source::CallResult { pc, slot, .. } => {
+                            if (members.contains(pc) && (*pc != head || matches!(source, Source::Order { .. })))
                                 || !forward
                                     .dominators(cfg.pcs[head])
-                                    .is_some_and(|mut chain| chain.any(|n| n == cfg.pcs[pc]))
+                                    .is_some_and(|mut chain| chain.any(|n| n == cfg.pcs[*pc]))
                             {
                                 continue;
                             }
-                            if analysis.address_taken.contains(&slot) {
+                            if analysis.address_taken.contains(slot) {
                                 continue;
                             }
-                            (self.control_region(pc, join), self.slot_type(slot))
+                            if matches!(source, Source::CallResult { .. })
+                                && !forward
+                                    .dominators(cfg.pcs[*pc])
+                                    .is_some_and(|mut chain| chain.any(|n| n == cfg.pcs[*pc - 1]))
+                            {
+                                // 若入口就是循环头，回边由拆片覆盖，首个来边仍必须来自生产者。
+                                if *pc != head || cfg.predecessors(head).filter(|p| !members.contains(p)).ne([*pc - 1])
+                                {
+                                    continue;
+                                }
+                            }
+                            (self.control_region(*pc, join), self.slot_type(*slot))
                         }
-                        Source::Local { pc, slot } => (self.control_region(pc, join), self.slot_type(slot)),
+                        Source::Local { pc, slot } => (self.control_region(*pc, join), self.slot_type(*slot)),
+                        Source::Entry { pc, .. } => (self.control_region(*pc, join), None),
                     };
                     sites.push(Site {
                         head,
@@ -913,6 +1078,8 @@ pub(crate) fn proves_order<B: BV>(
             primitives: &primitives,
             recursion: false,
             segment_arithmetic: None,
+            identities: &HashSet::new(),
+            capture_entry: false,
             head: 0,
             members: &BTreeSet::new(),
             writes: HashSet::new(),

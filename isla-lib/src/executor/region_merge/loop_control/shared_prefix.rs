@@ -16,7 +16,7 @@ pub(super) struct Recovery<B> {
     values: Vec<Vec<Val<B>>>,
 }
 
-fn field<'a, B>(value: &'a Val<B>, path: &[Name]) -> Option<&'a Val<B>> {
+pub(super) fn field<'a, B>(value: &'a Val<B>, path: &[Name]) -> Option<&'a Val<B>> {
     if let Some((name, path)) = path.split_first() {
         let Val::Struct(members) = value else { return None };
         field(members.get(name)?, path)
@@ -25,7 +25,7 @@ fn field<'a, B>(value: &'a Val<B>, path: &[Name]) -> Option<&'a Val<B>> {
     }
 }
 
-fn set_field<B>(value: &mut Val<B>, path: &[Name], selected: Val<B>) {
+pub(super) fn set_field<B>(value: &mut Val<B>, path: &[Name], selected: Val<B>) {
     if let Some((name, path)) = path.split_first() {
         let Val::Struct(members) = value else { panic!("恢复槽的结构已验证") };
         set_field(members.get_mut(name).expect("恢复字段已验证"), path, selected);
@@ -173,7 +173,7 @@ pub(in crate::executor::region_merge) fn try_shared_prefix<'ir, 'task, B: BV>(
     solver: &mut Solver<B>,
 ) -> Result<Option<usize>, ExecError> {
     let Candidates::Finite { values, range } = &retry.candidates else { return Ok(None) };
-    let Target::Local(slot) = retry.target else { return Ok(None) };
+    let Target::Local(slot) = &retry.target else { return Ok(None) };
     let execution = base.region_execution.as_ref().unwrap();
     if base.pending_loop_split.is_some()
         || execution.remote_cancel.is_some()
@@ -202,7 +202,7 @@ pub(in crate::executor::region_merge) fn try_shared_prefix<'ir, 'task, B: BV>(
         )
     });
     let Some(plan) = plan.clone() else { return Ok(None) };
-    let Some(UVal::Init(binding)) = base.vars().get(&slot) else { unreachable!() };
+    let Some(UVal::Init(binding)) = base.vars().get(slot) else { unreachable!() };
     let RegionPoint::Instruction(boundary) = plan.region.join else { unreachable!() };
     let parent = base.region_arm.or_else(|| solver.current_logical_arm());
     let guard = retry.candidates.union(0);
@@ -375,7 +375,7 @@ mod tests {
             let arm = solver.start_transaction_with_guard(Some(candidate.guard.clone()));
             let expected = 8 >> index;
             let mut ordinary = original.clone();
-            install(&mut ordinary, entry.target, candidate, None, &entry.segment_widths);
+            install(&mut ordinary, &entry.target, candidate, None, &entry.segment_widths);
             let mut shared = original.clone();
             recovered.install(&mut shared, index);
             for mut frame in [ordinary, shared] {

@@ -27,9 +27,9 @@ fn loop_control_finished_and_foreach_use_only_the_bound() {
         Instr::Goto(2),
         Instr::End,
     ];
-    let found = FunctionRegions::new(&repeat, HAVE_EXCEPTION).loop_controls();
+    let found = FunctionRegions::new(&repeat, HAVE_EXCEPTION).loop_controls(None);
     assert_eq!(found.len(), 1);
-    assert_eq!((found[0].head, found[0].comparison, found[0].source), (2, 2, Source::Parameter(n)));
+    assert_eq!((found[0].head, found[0].comparison, &found[0].source), (2, 2, &Source::Parameter(n)));
 
     for step in [1, -1] {
         let mut body = vec![
@@ -41,12 +41,76 @@ fn loop_control_finished_and_foreach_use_only_the_bound() {
             Instr::Goto(1),
             Instr::End,
         ];
-        let found = FunctionRegions::new(&body, HAVE_EXCEPTION).loop_controls();
+        let found = FunctionRegions::new(&body, HAVE_EXCEPTION).loop_controls(None);
         assert_eq!(found.len(), 1);
-        assert_eq!((found[0].head, found[0].comparison, found[0].source), (1, 1, Source::Parameter(n)));
+        assert_eq!((found[0].head, found[0].comparison, &found[0].source), (1, 1, &Source::Parameter(n)));
         body[2] = Instr::Call(Loc::Id(read), false, name(9), vec![Exp::Ref(i)], loc);
-        assert!(FunctionRegions::new(&body, HAVE_EXCEPTION).loop_controls().is_empty());
+        assert!(FunctionRegions::new(&body, HAVE_EXCEPTION).loop_controls(None).is_empty());
     }
+}
+
+#[test]
+fn loop_control_uses_call_result_tuple_bound() {
+    let tuple = name(1);
+    let count = name(2);
+    let field = name(3);
+    let index = name(4);
+    let loc = SourceLoc::unknown();
+    let mut body: Vec<Instr<Name, B64>> = vec![
+        Instr::Decl(tuple, Ty::Struct(name(5)), loc),
+        Instr::Call(Loc::Id(tuple), false, name(6), vec![], loc),
+        Instr::Init(count, Ty::I64, Exp::Field(Box::new(Exp::Id(tuple)), field), loc),
+        Instr::Init(index, Ty::I64, Exp::I64(0), loc),
+        Instr::Jump(op(Op::Eq, vec![Exp::Id(index), op(Op::Sub, vec![Exp::Id(count), Exp::I64(1)])]), 7, loc),
+        copy(index, op(Op::Add, vec![Exp::Id(index), Exp::I64(1)])),
+        Instr::Goto(4),
+        Instr::End,
+    ];
+    let check = |body: &[Instr<Name, B64>]| {
+        let sites = FunctionRegions::new(body, HAVE_EXCEPTION).loop_controls(None);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(
+            sites[0].source,
+            Source::CallResult { pc: 2, slot: tuple, fields: Arc::from([field]), forwarded_by: vec![] }
+        );
+        assert_eq!(sites[0].head, 4);
+    };
+    check(&body);
+
+    // 同一个投影也可作为计数初值，循环内与常量比较。
+    body[3] = Instr::Init(index, Ty::I64, op(Op::Add, vec![Exp::Id(count), Exp::I64(2)]), loc);
+    body[4] = Instr::Jump(op(Op::Eq, vec![Exp::Id(index), Exp::I64(10)]), 7, loc);
+    check(&body);
+
+    // 直接比较结构字段时也在生产者之后切分。
+    body[2] = Instr::Decl(count, Ty::I64, loc);
+    body[3] = Instr::Init(index, Ty::I64, Exp::I64(0), loc);
+    body[4] = Instr::Jump(op(Op::Eq, vec![Exp::Id(index), Exp::Field(Box::new(Exp::Id(tuple)), field)]), 7, loc);
+    check(&body);
+}
+
+#[test]
+fn loop_control_uses_live_entry_values_for_start_end_and_step() {
+    let index = name(1);
+    let end = name(2);
+    let step = name(3);
+    let register = name(4);
+    let loc = SourceLoc::unknown();
+    let body: Vec<Instr<Name, B64>> = vec![
+        Instr::Init(index, Ty::I64, Exp::Id(register), loc),
+        Instr::Init(end, Ty::I64, op(Op::Sub, vec![Exp::Id(register), Exp::I64(1)]), loc),
+        Instr::Init(step, Ty::I64, Exp::Id(name(5)), loc),
+        Instr::Jump(op(Op::Gt, vec![Exp::Id(index), Exp::Id(end)]), 6, loc),
+        copy(index, op(Op::Add, vec![Exp::Id(index), Exp::Id(step)])),
+        Instr::Goto(3),
+        Instr::End,
+    ];
+    let sites = FunctionRegions::new(&body, HAVE_EXCEPTION).loop_controls(None);
+    assert_eq!(sites.len(), 1);
+    assert_eq!(
+        sites[0].source,
+        Source::Entry { pc: 3, slots: Arc::from([(index, Ty::I64), (end, Ty::I64), (step, Ty::I64)]) }
+    );
 }
 
 #[test]
@@ -65,11 +129,11 @@ fn loop_control_uses_current_countdown_after_both_updates() {
         Instr::Goto(1),
         Instr::End,
     ];
-    let found = FunctionRegions::new(&body, HAVE_EXCEPTION).loop_controls();
+    let found = FunctionRegions::new(&body, HAVE_EXCEPTION).loop_controls(None);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].source, Source::Local { pc: 1, slot: remaining });
     body[6] = Instr::Goto(7);
-    assert!(FunctionRegions::new(&body, HAVE_EXCEPTION).loop_controls().is_empty());
+    assert!(FunctionRegions::new(&body, HAVE_EXCEPTION).loop_controls(None).is_empty());
 }
 
 #[test]

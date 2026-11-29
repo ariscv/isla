@@ -130,6 +130,8 @@ impl<B: BV> FunctionRegions<B> {
             primitives: &primitives,
             recursion: false,
             segment_arithmetic: None,
+            identities: &HashSet::new(),
+            capture_entry: false,
             head: entry,
             members: &BTreeSet::new(),
             writes: HashSet::new(),
