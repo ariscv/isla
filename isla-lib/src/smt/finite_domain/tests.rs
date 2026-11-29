@@ -1095,6 +1095,53 @@ fn joint_prunes_definitions_and_assertions_for_each_assignment() {
 }
 
 #[test]
+fn joint_rebuilds_only_expressions_with_replacements() {
+    use super::arithmetic::{JOINT_RESIDUALS, JOINT_SOURCE_REBUILDS, JOINT_SOURCE_VISITS};
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, loc);
+    let y = solver.declare_bitvector(8, loc);
+    solver.assert(Or(Box::new(equal(x, 1)), Box::new(equal(x, 2))));
+    let sum = solver.define_bitvector(Bvadd(Box::new(Var(x)), Box::new(Var(y))), loc);
+    let mut tail = sum;
+    for _ in 0..32 {
+        tail = solver.define_bitvector(Bvadd(Box::new(Var(tail)), Box::new(bits64(1, 8))), loc);
+    }
+    // 原表达式含候选 x，但 y 未赋值，所以尾部及断言没有可替换的直接输入。
+    let abbreviation = solver.abbreviate_value(tail, loc).unwrap();
+    solver.assert(not(equal(abbreviation, 7)));
+
+    let prefix = PathConditions::new(&solver).unwrap();
+    JOINT_RESIDUALS.set(Some(Vec::new()));
+    let mut reference = Vec::new();
+    solver
+        .reference_combined_values(&prefix, &Var(x), |mut value, exact| {
+            reference.push((value.finite_bits().unwrap(), exact));
+            true
+        })
+        .unwrap();
+    let residuals = JOINT_RESIDUALS.replace(Some(Vec::new())).unwrap();
+    PROJECT_DEFINITION_REBUILDS.set(0);
+    JOINT_SOURCE_REBUILDS.set(0);
+    JOINT_SOURCE_VISITS.set(0);
+    let mut actual = Vec::new();
+    solver
+        .combined_values(&prefix, &Var(x), |mut value, exact| {
+            actual.push((value.finite_bits().unwrap(), exact));
+            true
+        })
+        .unwrap();
+    assert_eq!(actual, reference);
+    assert_eq!(JOINT_RESIDUALS.take().unwrap(), residuals);
+    let counts = (PROJECT_DEFINITION_REBUILDS.get(), JOINT_SOURCE_REBUILDS.get(), JOINT_SOURCE_VISITS.get());
+    eprintln!("联合投影重建定义、重建及尝试代入普通断言 {counts:?}");
+    assert_eq!(counts, (2, 0, 4));
+}
+
+#[test]
 fn joint_definition_dependencies_follow_rollback() {
     use Exp::*;
     configure_tastic(Tactic::Qfaufbv);

@@ -741,7 +741,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         enum Step<'a> {
             Visit(Sym),
-            Project(Sym, &'a Exp<Sym>),
+            Project(Sym, &'a Exp<Sym>, &'a [Sym]),
         }
         let mut pending = vec![Step::Visit(sym)];
         let mut visiting = HashSet::new();
@@ -762,33 +762,22 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     #[cfg(test)]
                     PROJECT_DEFINITION_VISITS.set(PROJECT_DEFINITION_VISITS.get() + 1);
                     assert!(visiting.insert(current), "有限域投影的定义链含环：{current:?}");
-                    pending.push(Step::Project(current, definition));
-                    let first_input = pending.len();
-                    definition
-                        .map_var(&mut |input| {
-                            if !projected.contains_key(input) {
-                                pending.push(Step::Visit(*input));
-                            }
-                            Ok::<_, std::convert::Infallible>(Exp::Var(*input))
-                        })
-                        .unwrap();
-                    // 栈后入先出，倒转本次压入的输入以保留原遍历顺序。
-                    pending[first_input..].reverse();
+                    let inputs = prefix.definition_inputs(current).expect("定义必须已登记直接输入");
+                    pending.push(Step::Project(current, definition, inputs));
+                    // 栈后入先出。倒序压入使定义仍按表达式原顺序求值。
+                    pending.extend(
+                        inputs.iter().rev().filter(|input| !projected.contains_key(input)).copied().map(Step::Visit),
+                    );
                 }
-                Step::Project(current, definition) => {
-                    let mut changed = false;
-                    let expression = definition
-                        .map_var(&mut |input| {
-                            Ok::<_, std::convert::Infallible>(match &projected[input] {
-                                Some(value) => {
-                                    changed = true;
-                                    value.clone()
-                                }
-                                None => Exp::Var(*input),
+                Step::Project(current, definition, inputs) => {
+                    let value = if inputs.iter().any(|input| projected[input].is_some()) {
+                        #[cfg(test)]
+                        PROJECT_DEFINITION_REBUILDS.set(PROJECT_DEFINITION_REBUILDS.get() + 1);
+                        let expression = definition
+                            .map_var(&mut |input| {
+                                Ok::<_, std::convert::Infallible>(projected[input].clone().unwrap_or(Exp::Var(*input)))
                             })
-                        })
-                        .unwrap();
-                    let value = if changed {
+                            .unwrap();
                         let direct = self
                             .ctx
                             .solver_options
@@ -1114,6 +1103,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 thread_local! {
     static PREFIX_EVENT_VISITS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
+    static PROJECT_DEFINITION_REBUILDS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_DEFINITION_VISITS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_ASSERTION_VISITS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_SUBSTITUTIONS: Cell<usize> = const { Cell::new(0) };

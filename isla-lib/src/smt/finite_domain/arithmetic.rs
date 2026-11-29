@@ -12,6 +12,7 @@ const SCALAR_PROOF_DEPTH: usize = 128;
 #[cfg(test)]
 thread_local! {
     pub(super) static JOINT_RESIDUALS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    pub(super) static JOINT_SOURCE_REBUILDS: Cell<usize> = const { Cell::new(0) };
     pub(super) static JOINT_SOURCE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static COMBINED_VALUES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1007,7 +1008,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let Some((unchanged, mut truth, mut fact)) = narrowed else { return false };
                     reuse_witness &= unchanged;
                     if truth.is_none() {
-                        if let Some((source, _, _, _)) = source.filter(|(_, inputs, _, depends)| {
+                        if let Some((source, inputs, _, _)) = source.filter(|(_, inputs, _, depends)| {
                             *depends
                                 && !last_inputs.is_empty()
                                 && (is_guard
@@ -1018,21 +1019,30 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             #[cfg(test)]
                             JOINT_SOURCE_VISITS.set(JOINT_SOURCE_VISITS.get() + usize::from(!is_guard));
                             let mut changed = false;
-                            let substituted = source
-                                .map_var(&mut |sym| {
-                                    Ok::<_, std::convert::Infallible>(
-                                        self.project_finite_definition_with_dependencies(
-                                            *sym,
+                            // 按原式顺序求值。前一条断言已算出的定义直接从本组取。
+                            for &sym in inputs {
+                                changed |= match projected.get(&sym) {
+                                    Some(value) => value.is_some(),
+                                    None => self
+                                        .project_finite_definition_with_dependencies(
+                                            sym,
                                             prefix,
                                             &mut projected,
                                             Some(&mut candidate_dependencies),
                                         )
-                                        .inspect(|_| changed = true)
-                                        .unwrap_or(Exp::Var(*sym)),
-                                    )
-                                })
-                                .unwrap();
+                                        .is_some(),
+                                };
+                            }
                             if changed {
+                                #[cfg(test)]
+                                JOINT_SOURCE_REBUILDS.set(JOINT_SOURCE_REBUILDS.get() + 1);
+                                let substituted = source
+                                    .map_var(&mut |sym| {
+                                        Ok::<_, std::convert::Infallible>(
+                                            projected[sym].clone().unwrap_or(Exp::Var(*sym)),
+                                        )
+                                    })
+                                    .unwrap();
                                 let Some(mut other) =
                                     self.translate_exp(&substituted).substitute_many(&anchors, &values)
                                 else {
