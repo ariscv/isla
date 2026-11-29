@@ -2,6 +2,9 @@ use super::*;
 use crate::ir::Ty;
 use crate::source_loc::SourceLoc;
 
+mod shared_prefix;
+pub(crate) use shared_prefix::{RecoverySlot, SharedPrefix};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
     Parameter(Name),
@@ -23,6 +26,7 @@ pub(crate) struct Site {
     pub ty: Option<Ty<Name>>,
     pub reported: std::sync::Mutex<HashSet<Option<u32>>>,
     pub order_supported: OnceLock<bool>,
+    pub shared_prefix: OnceLock<Option<Arc<SharedPrefix>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -794,6 +798,7 @@ impl<B: BV> FunctionRegions<B> {
                         ty,
                         reported: Default::default(),
                         order_supported: OnceLock::new(),
+                        shared_prefix: OnceLock::new(),
                     });
                     break;
                 }

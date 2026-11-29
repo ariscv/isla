@@ -174,6 +174,7 @@ pub struct Frame<'ir, B> {
     pub(super) arm_error_memory_guards: Arc<[(usize, smtlib::Exp<Sym>)]>,
     pub(super) pending_join_branch: Option<Arc<smtlib::Exp<Sym>>>,
     pub(super) pending_retry_operand: Option<(usize, Val<B>)>,
+    pub(super) pending_loop_split: Option<super::region_merge::loop_control::PendingLoopSplit<B>>,
     pub(super) loop_control_retry: Option<super::region_merge::loop_control::Retry<B>>,
     pub(super) loop_control_sites: Option<Arc<[crate::ir::regions::loop_control::Site]>>,
     pub(super) execution_limit_state: Arc<ExecutionLimitPathState>,
@@ -222,6 +223,7 @@ pub fn unfreeze_frame<'ir, B: BV>(frame: &Frame<'ir, B>) -> LocalFrame<'ir, B> {
         arm_error_memory_guards: frame.arm_error_memory_guards.clone(),
         pending_join_branch: frame.pending_join_branch.clone(),
         pending_retry_operand: frame.pending_retry_operand.clone(),
+        pending_loop_split: frame.pending_loop_split.clone(),
         loop_control_retry: frame.loop_control_retry.clone(),
         loop_control_sites: frame.loop_control_sites.clone(),
         execution_limit_state: Arc::clone(&frame.execution_limit_state),
@@ -262,6 +264,7 @@ pub struct LocalFrame<'ir, B> {
     pub(super) arm_error_memory_guards: Arc<[(usize, smtlib::Exp<Sym>)]>,
     pub(super) pending_join_branch: Option<Arc<smtlib::Exp<Sym>>>,
     pub(super) pending_retry_operand: Option<(usize, Val<B>)>,
+    pub(super) pending_loop_split: Option<super::region_merge::loop_control::PendingLoopSplit<B>>,
     pub(super) loop_control_retry: Option<super::region_merge::loop_control::Retry<B>>,
     pub(super) loop_control_sites: Option<Arc<[crate::ir::regions::loop_control::Site]>>,
     pub(super) execution_limit_state: Arc<ExecutionLimitPathState>,
@@ -323,6 +326,7 @@ impl<'ir, B: Clone> Clone for LocalFrame<'ir, B> {
             arm_error_memory_guards: self.arm_error_memory_guards.clone(),
             pending_join_branch: self.pending_join_branch.clone(),
             pending_retry_operand: self.pending_retry_operand.clone(),
+            pending_loop_split: self.pending_loop_split.clone(),
             loop_control_retry: self.loop_control_retry.clone(),
             loop_control_sites: self.loop_control_sites.clone(),
             execution_limit_state: self.execution_limit_state.clone(),
@@ -365,6 +369,7 @@ pub fn freeze_frame<'ir, B: BV>(frame: &LocalFrame<'ir, B>) -> Frame<'ir, B> {
         arm_error_memory_guards: frame.arm_error_memory_guards.clone(),
         pending_join_branch: frame.pending_join_branch.clone(),
         pending_retry_operand: frame.pending_retry_operand.clone(),
+        pending_loop_split: frame.pending_loop_split.clone(),
         loop_control_retry: frame.loop_control_retry.clone(),
         loop_control_sites: frame.loop_control_sites.clone(),
         execution_limit_state: Arc::clone(&frame.execution_limit_state),
@@ -414,6 +419,9 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         }
         if let Some((_, value)) = &mut self.pending_retry_operand {
             *value = value.remap_symbols(remap);
+        }
+        if let Some(split) = &mut self.pending_loop_split {
+            split.remap(remap);
         }
         if let Some(retry) = &mut self.loop_control_retry {
             retry.remap(remap);
@@ -475,6 +483,9 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
             operand.collect_symbolic_variables(vars);
         }
 
+        if let Some(split) = &self.pending_loop_split {
+            split.collect(vars);
+        }
         if let Some(retry) = &self.loop_control_retry {
             retry.collect(vars);
         }
@@ -740,6 +751,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
             arm_error_memory_guards: Arc::from([]),
             pending_join_branch: None,
             pending_retry_operand: None,
+            pending_loop_split: None,
             loop_control_retry: None,
             loop_control_sites: None,
             execution_limit_state: Arc::new(ExecutionLimitPathState::default()),

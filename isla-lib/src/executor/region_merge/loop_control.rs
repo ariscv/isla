@@ -1,9 +1,13 @@
 //! 按已认证的循环控制值推演，将片段交回原区域的汇合与交付逻辑。
 use super::*;
 use crate::ir::regions::loop_control::{recursive_control, RecursiveControl, Site as ControlSite, Source};
+
+mod shared_prefix;
 use crate::ir::regions::{instruction_operands, RegionKind};
 use crate::primop_util::smt_value;
 use crate::smt::FiniteDomain;
+pub(super) use shared_prefix::try_shared_prefix;
+pub(in crate::executor) use shared_prefix::{check_shared_prefix, PendingLoopSplit};
 use smtlib::Exp::{And, Bits, Bits64, Bool, Eq, Extract, Not, Or, Var};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -183,6 +187,15 @@ impl<B: BV> Candidates<B> {
         }
     }
 
+    fn union(&self, skip: usize) -> smtlib::Exp<Sym> {
+        let Self::Finite { values, range } = self else { unreachable!("共享只使用显式有限域") };
+        values[range.start + skip..range.end]
+            .iter()
+            .map(|candidate| candidate.guard.clone())
+            .reduce(|a, b| Or(Box::new(a), Box::new(b)))
+            .expect("拆分两侧都必须有候选")
+    }
+
     fn restrict(&mut self, selected: bool) {
         match self {
             Self::Finite { range, .. } => {
@@ -228,9 +241,14 @@ pub(in crate::executor) struct Retry<B> {
     target: Target,
     info: SourceLoc,
     candidates: Candidates<B>,
+    shared: Option<Arc<shared_prefix::Recovery<B>>>,
 }
 
 impl<B: BV> Retry<B> {
+    pub(super) fn remainder_guard(&self) -> Option<smtlib::Exp<Sym>> {
+        self.shared.as_ref().map(|_| self.candidates.union(1))
+    }
+
     pub(super) fn is_local(&self) -> bool {
         matches!(self.target, Target::Local(_))
     }
@@ -271,12 +289,16 @@ pub(super) fn select_arm<B: BV>(arm: &mut LocalFrame<B>, side: usize) {
     arm.loop_control_retry.as_mut().unwrap().candidates.restrict(side == 0);
 }
 
-fn install<B: BV>(frame: &mut LocalFrame<B>, target: Target, candidate: &Candidate<B>, args: Option<&mut [Val<B>]>) {
+fn install_choices<B: BV>(frame: &mut LocalFrame<B>, candidate: &Candidate<B>) {
     if let Some(choices) = &mut cost::make_mut(&mut frame.local_state).concrete_choices {
         for (&selector, &side) in &candidate.choices {
             assert!(choices.insert(selector, side).is_none_or(|old| old == side));
         }
     }
+}
+
+fn install<B: BV>(frame: &mut LocalFrame<B>, target: Target, candidate: &Candidate<B>, args: Option<&mut [Val<B>]>) {
+    install_choices(frame, candidate);
     match target {
         Target::Argument(index) => {
             if let Some(operands) = args {
@@ -308,7 +330,13 @@ pub(in crate::executor) fn resume<B: BV>(
         if retry.is_local() && frame.region_execution.is_some() {
             solver.mark_loop_slice();
         }
-        install(frame, retry.target, &selected, None);
+        if let Some(shared) = &retry.shared {
+            let Candidates::Finite { range, .. } = &retry.candidates else { unreachable!() };
+            shared.install(frame, range.start);
+            install_choices(frame, &selected);
+        } else {
+            install(frame, retry.target, &selected, None);
+        }
         if diagnostics::enabled() {
             eprintln!(
                 "{}",
@@ -326,7 +354,8 @@ pub(in crate::executor) fn resume<B: BV>(
     }
     let guard = retry.candidates.guard();
     let pc = frame.pc;
-    separate_nested_fragments(frame, solver, [(pc, guard.clone()), (pc, Not(Box::new(guard)))])?;
+    let remainder = retry.remainder_guard().unwrap_or_else(|| Not(Box::new(guard.clone())));
+    separate_nested_fragments(frame, solver, [(pc, guard), (pc, remainder)])?;
     let mut first = retry.clone();
     first.candidates.restrict(true);
     retry.candidates.restrict(false);
@@ -618,6 +647,9 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
     {
         return Ok(None);
     }
+    if frame.pending_loop_split.as_ref().is_some_and(|pending| pending.is_entry(frame)) {
+        return Ok(None);
+    }
     let sites = frame
         .loop_control_sites
         .get_or_insert_with(|| controls(frame.function_name, frame.instrs, state, shared))
@@ -746,8 +778,15 @@ fn partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     }) {
         return Ok(None);
     }
-    let retry =
-        Retry { function: frame.function_name, pc: frame.pc, depth: frame.backtrace.len(), target, info, candidates };
+    let retry = Retry {
+        function: frame.function_name,
+        pc: frame.pc,
+        depth: frame.backtrace.len(),
+        target,
+        info,
+        candidates,
+        shared: None,
+    };
     let guard = retry.candidates.guard();
     if diagnostics::enabled() {
         let detail = match &retry.candidates {

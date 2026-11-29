@@ -1516,7 +1516,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     use smtlib::Exp::{Not, Var};
     let record_id = next_region_record();
     let mut base = prepare_region_base(frame, &region, depth, mode, state, info);
-    let control_retry = if matches!(consumer, Some(ConsumerRetry::LoopControl { .. })) {
+    let mut control_retry = if matches!(consumer, Some(ConsumerRetry::LoopControl { .. })) {
         // 入口重试只属于尚未消费的片，不随汇合后的基帧继续。
         frame.loop_control_retry = None;
         base.loop_control_retry.take()
@@ -1577,13 +1577,24 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             rejection: None,
         });
     }
+    let split_pc = if let Some(retry) = &mut control_retry {
+        loop_control::try_shared_prefix(tid, task_id, fraction, timeout, stop, &mut base, retry, state, shared, solver)?
+    } else {
+        None
+    };
     let mut arms = [Vec::new(), Vec::new()];
     let mut ready = ReadyFragments::new(state);
     let guards = match &consumer {
         Some(ConsumerRetry::Operand { guards, .. }) => guards.clone(),
-        _ => [Var(condition), Not(Box::new(Var(condition)))],
+        _ => [
+            Var(condition),
+            control_retry
+                .as_ref()
+                .and_then(loop_control::Retry::remainder_guard)
+                .unwrap_or_else(|| Not(Box::new(Var(condition)))),
+        ],
     };
-    ready.extend([target, fallthrough].into_iter().zip(guards).enumerate());
+    ready.extend([split_pc.unwrap_or(target), split_pc.unwrap_or(fallthrough)].into_iter().zip(guards).enumerate());
     let live_forks = stats::merge_timing::LiveForks::start();
     let (cost, remote) =
         arm_task_entry.filter(|_| catcher.is_none()).map_or((None, None), |entry| (entry.cost, entry.remote));
@@ -1641,7 +1652,8 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 solver.assert(Not(Box::new(guard)));
                 continue;
             }
-            let owner = solver.new_logical_arm(solver.current_logical_arm());
+            let parent = if split_pc.is_some() { base.region_arm } else { solver.current_logical_arm() };
+            let owner = solver.new_logical_arm(parent);
             let mut arm = branch_arm(&base, pc, guard.clone(), owner);
             if let Some(retry) = &control_retry {
                 arm.loop_control_retry = Some(retry.clone());
@@ -1659,7 +1671,12 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 arms[side].push(arm);
                 continue;
             }
-            let tx = solver.start_transaction_with_guard(Some(guard));
+            let active = if split_pc.is_some() {
+                arm.local_state.speculative_access.as_ref().unwrap().guard.clone().unwrap()
+            } else {
+                guard
+            };
+            let tx = solver.start_transaction_with_guard(Some(active));
             if let Some(ConsumerRetry::Operand { split: Some((sym, values)), .. }) = &consumer {
                 let bound = if side == 0 { &values[..1] } else { &values[1..] };
                 solver.set_operand_bound(*sym, info, bound.to_vec());

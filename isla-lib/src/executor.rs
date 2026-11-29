@@ -2608,6 +2608,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             &shared_state.trace,
         );
 
+        region_merge::loop_control::check_shared_prefix(frame, solver)?;
         let control_retry = region_merge::loop_control::resume(frame, solver, shared_state)?;
         if control_retry == Some(true) {
             return Ok(Run::Suspended);

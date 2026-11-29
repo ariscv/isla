@@ -84,6 +84,7 @@ fn loop_control_retry_keeps_the_last_value_after_symbol_rename() {
         target: Target::Local(Name::from_u32(101)),
         info: SourceLoc::unknown(),
         candidates: candidates.into(),
+        shared: None,
     };
     retry.candidates.restrict(false);
     assert_eq!(retry.candidates.guard(), Var(b));

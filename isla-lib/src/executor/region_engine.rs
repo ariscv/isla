@@ -808,7 +808,14 @@ fn prepare_state<'ir, B: BV>(
                 RegionPoint::FunctionExit => at_end(frame),
             }
     };
-    if !at_join(left)
+    let pending_matches = |other: &LocalFrame<B>| match (&base.pending_loop_split, &other.pending_loop_split) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.compatible(b),
+        _ => false,
+    };
+    if !pending_matches(left)
+        || !pending_matches(right)
+        || !at_join(left)
         || !at_join(right)
         || !std::ptr::eq(left.instrs, right.instrs)
         || !match (&left.stack_call, &right.stack_call) {
