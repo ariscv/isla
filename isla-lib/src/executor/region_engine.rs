@@ -783,6 +783,12 @@ fn merge_states<'ir, B: BV>(
     Ok(assemble_state(prepared, record_id, condition, base, left, right, region, info))
 }
 
+/// 下一条完整赋值直接覆盖局部字符串。保留两个旧值供帧的可见消费者读取。
+fn overwrites_string<B>(region: &Region, frame: &LocalFrame<B>, slot: Name) -> bool {
+    region.join == RegionPoint::Instruction(frame.pc)
+        && matches!(frame.instrs.get(frame.pc), Some(Instr::Copy(Loc::Id(dst), Exp::String(_), _)) if *dst == slot)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_state<'ir, B: BV>(
     condition: Sym,
@@ -1018,6 +1024,9 @@ fn prepare_state<'ir, B: BV>(
                     // 捕获后位置不活跃，但仍保留普通臂尚未初始化的位置。
                     let guard = solver.define_join(smtlib::Exp::Var(condition), false, info);
                     Ok(Val::Guarded(guard, Box::new((a.clone(), b.clone()))))
+                }
+                (Val::String(_), Val::String(_)) if !lets && overwrites_string(region, left, name) => {
+                    merge_val_mode::<B, true>(condition, a, b, solver, info)
                 }
                 (Val::I128(_), Val::I128(_)) => build_join_ite(condition, a, b, solver, info),
                 _ if state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values) => {
