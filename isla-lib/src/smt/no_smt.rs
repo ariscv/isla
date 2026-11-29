@@ -97,6 +97,12 @@ impl<B: BV> Solver<'_, B> {
             .is_some_and(|range| i64::try_from(range.min).is_ok() && i64::try_from(range.max).is_ok())
     }
 
+    /// 沿零扩展及表达式定义计算无符号上界，不发出求解查询。
+    pub(crate) fn structural_unsigned_upper(&self, sym: Sym) -> Option<u128> {
+        let value = self.translate_exp(&Exp::Var(sym));
+        unsafe { bitvector_range(self.ctx, value.z3_ast) }.map(|range| range.unsigned_upper)
+    }
+
     /// 返回 true 仅表示实验模式已经处理；未证明时明确计数并加入安全前提。
     pub(crate) fn no_smt_safety(&mut self, condition: &Exp<Sym>, info: SourceLoc) -> bool {
         if !self.no_smt() {

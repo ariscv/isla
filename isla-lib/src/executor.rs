@@ -587,8 +587,10 @@ fn write_register_from_vector<'ir, B: BV>(
                     }
                     ConcreteIndex(0)
                 } else {
-                    // 必须先按原始位宽检查边界，防止截断高位后访问错误寄存器。
-                    if !(len < 128 && (1u128 << len) <= regs.len() as u128) {
+                    // 必须先按原始值域检查边界，防止截断高位后访问错误寄存器。
+                    let in_range = (len < 128 && (1u128 << len) <= regs.len() as u128)
+                        || solver.structural_unsigned_upper(v).is_some_and(|upper| upper < regs.len() as u128);
+                    if !in_range {
                         let limit = smtlib::bits64(regs.len() as u64, len);
                         let in_bounds = Bvult(Box::new(Var(v)), Box::new(limit.clone()));
                         let out_of_bounds = Bvuge(Box::new(Var(v)), Box::new(limit));

@@ -247,3 +247,49 @@ fn 空切片在末尾更新必须保持原值而超长更新必须拒绝() {
     );
     assert_eq!(result.unwrap(), Val::I128(42));
 }
+
+#[test]
+fn register_vector_write_proves_zero_extended_index_without_query() {
+    use smtlib::Exp::{Eq, SignExtend, Var, ZeroExtend};
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let shared = empty_shared_state();
+    let regs: Vec<_> = (900..932).map(test_name).collect();
+    let mut frame = make_frame(vec![Instr::End]);
+    for &reg in &regs {
+        frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B64::new(42, 8))));
+    }
+    let short = solver.declare_const(smtlib::Ty::BitVec(5), info());
+    let signed = solver.define_const(SignExtend(123, Box::new(Var(short))), info());
+    let index = solver.define_const(ZeroExtend(123, Box::new(Var(short))), info());
+    let write = |index, regs: &[Name], frame: &mut LocalFrame<B64>, solver: &mut Solver<B64>| {
+        write_register_from_vector(
+            Val::Symbolic(index),
+            Val::Bits(B64::new(7, 8)),
+            Val::Vector(regs.iter().copied().map(Val::Ref).collect()),
+            Arc::make_mut(&mut frame.local_state),
+            &shared,
+            solver,
+            info(),
+        )
+    };
+    for (index, regs) in [(signed, &regs[..]), (index, &regs[..31])] {
+        assert!(matches!(write(index, regs, &mut frame, &mut solver), Err(ExecError::SymbolicLength(..))));
+    }
+
+    let before = crate::smt::path_smt_stats().solver_checks;
+    solver
+        .with_deferred_region_queries(|solver| write(index, &regs, &mut frame, solver))
+        .expect("32 项覆盖零扩展前的全部 5 位下标");
+    assert_eq!(crate::smt::path_smt_stats().solver_checks, before);
+    for (index, reg) in regs.into_iter().enumerate() {
+        let value = frame.regs_mut().get(reg, &shared, &mut solver, info()).unwrap().unwrap().clone();
+        let selected = Eq(Box::new(Var(short)), Box::new(smtlib::bits64(index as u64, 5)));
+        let expected =
+            smtlib::Exp::Ite(Box::new(selected), Box::new(smtlib::bits64(7, 8)), Box::new(smtlib::bits64(42, 8)));
+        let different =
+            smtlib::Exp::Neq(Box::new(crate::primop_util::smt_value(&value, info()).unwrap()), Box::new(expected));
+        assert!(solver.check_sat_with(&different, info()).is_unsat().unwrap());
+    }
+}
