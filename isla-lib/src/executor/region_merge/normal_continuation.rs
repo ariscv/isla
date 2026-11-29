@@ -1,0 +1,110 @@
+//! 提前返回前沿留在原区域，先在内部会合点汇合可继续执行的臂。
+use super::*;
+
+pub(super) fn pause_pc<'ir, B: BV>(
+    frame: &LocalFrame<'ir, B>,
+    state: &TaskState<B>,
+    shared: &SharedState<'ir, B>,
+    region: &Region,
+    mode: MergeMode,
+) -> Option<usize> {
+    if !can_fold_iterations(state, mode)
+        || frame.region_execution.as_ref().is_some_and(|execution| execution.continuation_pc.is_some())
+        || matches!(region.join, RegionPoint::Instruction(pc) if !matches!(frame.instrs[pc], Instr::End))
+    {
+        return None;
+    }
+    let limits = state.execution_limits.as_ref().unwrap();
+    // Force 点的出口是其策略的一部分，不在穿越暂停点时把它展开为普通片段。
+    if region.nodes.iter().any(|pc| {
+        matches!(frame.instrs[*pc], Instr::Jump(_, _, info)
+            if limits.merge_mode(frame.function_name, info, Some(mode)) == MergeMode::Force)
+    }) {
+        return None;
+    }
+    let summaries =
+        state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, limits.region_global_state));
+    with_function_regions(frame, shared, summaries, limits.region_loop_analysis, |regions| {
+        regions.normal_continuation(frame.pc)
+    })
+}
+
+pub(super) fn crosses_pause<'ir, B: BV>(
+    frame: &LocalFrame<'ir, B>,
+    state: &TaskState<B>,
+    shared: &SharedState<'ir, B>,
+    global_state: bool,
+    mode: MergeMode,
+) -> bool {
+    let Some(parent) = &frame.region_execution else { return false };
+    let Some(pc) = parent.continuation_pc else { return false };
+    if mode != MergeMode::Adaptive || parent.entry_depth != frame.backtrace.len() {
+        return false;
+    }
+    let summaries = state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global_state));
+    let loops = state.execution_limits.as_ref().unwrap().region_loop_analysis;
+    region(frame, shared, summaries, loops).is_ok_and(|child| child.nodes.contains(&pc))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resume<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
+    pc: usize,
+    base: &mut LocalFrame<'ir, B>,
+    arms: &mut [Vec<LocalFrame<'ir, B>>; 2],
+    tid: usize,
+    task_id: TaskId,
+    fraction: &mut Fraction,
+    timeout: PathTimeout,
+    stop: Option<&'task StopConditions>,
+    sink: &S,
+    state: &'task TaskState<B>,
+    shared: &SharedState<'ir, B>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<bool, ExecError> {
+    let mut arrivals = Vec::new();
+    let mut finished = Vec::new();
+    for mut frame in arms.iter_mut().flat_map(|arm| arm.drain(..)) {
+        let execution = frame.region_execution.as_mut().unwrap();
+        execution.continuation_pc = None;
+        if frame.backtrace.len() == execution.entry_depth && frame.pc == pc {
+            arrivals.push(frame);
+        } else {
+            finished.push(frame);
+        }
+    }
+    base.region_execution.as_mut().unwrap().continuation_pc = None;
+    let mut cut = false;
+    for mut frame in merge_same_pc(arrivals, base, state, shared, solver, info)? {
+        if cut {
+            finished.push(frame);
+            continue;
+        }
+        let owner = frame.region_arm.expect("正常延续必须拥有逻辑臂");
+        let guard = frame.local_state.speculative_access.as_ref().unwrap().guard.clone().unwrap();
+        let tx = solver.start_transaction_with_guard(Some(guard));
+        let live = solver.with_logical_arm(owner, |solver| {
+            advance_region_arm(
+                tid, task_id, fraction, timeout, stop, sink, &mut frame, state, shared, solver, false, tx, info,
+            )
+        })?;
+        if live {
+            if frame.region_arrivals.is_empty() {
+                cut = prefix_commit::is_cut(&frame);
+                promote_initials(base, &frame, solver);
+                finished.push(frame);
+            } else {
+                cut = frame.region_arrivals.iter().any(prefix_commit::is_cut);
+                for reached in frame.region_arrivals {
+                    promote_initials(base, &reached, solver);
+                    finished.push(reached);
+                }
+            }
+        } else if crate::config::RegionOptions::current().arm_error_leaf || state.observe_assertion_failures {
+            solver.discard_logical_arm_effects(owner);
+        }
+    }
+    // 续行组可能涵盖分叉的两边。出口规划必须读取每组完整守卫。
+    arms[0] = finished;
+    Ok(cut)
+}
