@@ -55,6 +55,7 @@ pub(super) enum DeclarationUndo<'ctx> {
 pub(super) struct SolverSavepoint<'ctx, B> {
     token: SolverTransaction,
     pub(super) operand_bound: Option<Box<finite_domain::OperandBound>>,
+    pub(super) loop_slice: Option<Box<finite_domain::LoopSlice>>,
     arm_error_prefix: OnceCell<Arc<TraceHead<B>>>,
     arm_error_blocks: RefCell<error_snapshot::SnapshotBlocks<B>>,
     pub(super) events_len: usize,
@@ -160,6 +161,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
+    pub(super) fn current_loop_slice(&self) -> Option<(SolverTransaction, &finite_domain::LoopSlice)> {
+        self.savepoints.iter().rev().find_map(|saved| saved.loop_slice.as_deref().map(|slice| (saved.token, slice)))
+    }
+
     pub fn start_transaction(&mut self) -> SolverTransaction {
         self.start_transaction_with_guard(None)
     }
@@ -205,6 +210,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.savepoints.push(SolverSavepoint {
                 token,
                 operand_bound: None,
+                loop_slice: None,
                 arm_error_prefix: OnceCell::new(),
                 arm_error_blocks: RefCell::default(),
                 events_len: self.transaction_events.len(),

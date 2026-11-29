@@ -125,6 +125,8 @@ pub(in crate::smt) struct PrefixIndex<'ctx> {
 pub(super) struct ProjectionCache {
     pub(super) assertions: Vec<Option<Z3_ast>>,
     complete_assertions: usize,
+    loop_slice: Option<SolverTransaction>,
+    pub(super) visible_assertions: Vec<usize>,
     pub(super) guards: Vec<Z3_ast>,
     pub(super) ordinary: ProjectionLayer,
     pub(super) active: ProjectionLayer,
@@ -452,6 +454,7 @@ impl<'ctx> PrefixIndex<'ctx> {
         let cache = self.projection.get_mut();
         let preserve = preserve.min(cache.assertions.len());
         cache.complete_assertions = cache.complete_assertions.min(preserve);
+        cache.visible_assertions.truncate(cache.visible_assertions.partition_point(|&index| index < preserve));
         if preserve < cache.assertions.len() {
             for facts in cache.ordinary.anchors.values_mut() {
                 // 依赖索引含有被删根的子节点，先丢掉裸指针再释放根引用。
@@ -554,6 +557,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             + layers.capacity() * size_of::<GuardBounds>()
             + guarded_bytes
             + cache.assertions.capacity() * size_of::<Option<Z3_ast>>()
+            + cache.visible_assertions.capacity() * size_of::<usize>()
             + cache.guards.capacity() * size_of::<Z3_ast>()
             + map_bytes::<Sym, Position>(self.guard_abbreviations.capacity())
             + self.asts.heap_bytes()
@@ -743,12 +747,23 @@ impl<'a, B: BV> PathConditions<'a, B> {
     }
 
     pub(super) fn translate_projection_suffix(&self, solver: &Solver<'_, B>, cache: &mut ProjectionCache) {
+        let slice = solver.current_loop_slice().map(|(token, _)| token);
+        if cache.loop_slice != slice {
+            cache.loop_slice = slice;
+            cache.complete_assertions = 0;
+            cache.visible_assertions.clear();
+            cache.ordinary = ProjectionLayer::default();
+            self.index.ordinary_asts.release_all();
+        }
         cache.assertions.resize(self.index.assertions.len(), None);
-        let start = cache.complete_assertions;
-        for (entry, &position) in cache.assertions[start..].iter_mut().zip(&self.index.assertions[start..]) {
-            entry.get_or_insert_with(|| {
-                self.index.asts.keep_stable(solver.translate_projection_assertion(self.assertion(position)))
-            });
+        for index in cache.complete_assertions..self.index.assertions.len() {
+            let exp = self.assertion(self.index.assertions[index]);
+            if slice.is_some() && solver.assertion_excluded_by_loop_slice(exp) {
+                continue;
+            }
+            cache.assertions[index]
+                .get_or_insert_with(|| self.index.asts.keep_stable(solver.translate_projection_assertion(exp)));
+            cache.visible_assertions.push(index);
         }
         cache.complete_assertions = cache.assertions.len();
         self.translate_projection_guards(solver, cache);
@@ -819,7 +834,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
         let asts = &self.index.asts;
         let mut cache = self.index.projection.borrow_mut();
         self.translate_projection_suffix(solver, &mut cache);
-        let ProjectionCache { assertions, guards, ordinary, active, .. } = &mut *cache;
+        let ProjectionCache { assertions, visible_assertions, guards, ordinary, active, .. } = &mut *cache;
         let mut rebuilt = HashMap::new();
         for (is_guard, layer, owners) in [(false, ordinary, &self.index.ordinary_asts), (true, active, asts)] {
             let facts = layer.anchors.entry(owners.keep(anchor.clone())).or_default();
@@ -829,19 +844,20 @@ impl<'a, B: BV> PathConditions<'a, B> {
                 None => 0,
             };
             let mut independent = HashSet::new();
-            let keys = assertions
+            let keys = visible_assertions
                 .iter()
+                .copied()
                 .filter(|_| !is_guard)
-                .map(|key| key.unwrap())
-                .chain(guards.iter().filter(|_| is_guard).copied());
-            for (index, key) in keys.enumerate().skip(facts.indexed) {
+                .map(|index| (index, assertions[index].unwrap()))
+                .chain(guards.iter().copied().enumerate().filter(|_| is_guard));
+            for (index, key) in keys.skip(facts.indexed) {
                 let Some(related) = facts.projection.contains_anchor(key, anchor, value, &mut independent) else {
                     return false;
                 };
                 if related && !facts.projection.has_independent_witness(solver.ctx, key, anchor.z3_ast) {
                     facts.related.push((index, key));
                 }
-                facts.indexed = index + 1;
+                facts.indexed += 1;
             }
             let result = facts.related[checked..].iter().find_map(|&(index, key)| {
                 let fact =

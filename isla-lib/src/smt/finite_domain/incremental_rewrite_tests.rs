@@ -541,3 +541,41 @@ fn projection_rechecks_extract_after_ite_reference_counts_change() {
     drop(pins);
     assert_eq!(project(), Some(bits64(5, 3)));
 }
+
+#[test]
+fn loop_slice_branch_projection_skips_incompatible_assertion_and_restores_it() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let n = solver.declare_bitvector(8, info);
+    let x = solver.declare_bitvector(8, info);
+    let first = solver.define_const(eq(n, 1), info);
+    let value = Ast::mk_bv_u64(&ctx, 8, 2);
+    let anchor = solver.translate_exp(&Var(x));
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        solver.start_transaction_with_guard(Some(Var(first)));
+        solver.assert(eq(x, 1));
+        solver.commit_transaction();
+
+        let later = solver.start_transaction_with_guard(Some(eq(n, 2)));
+        solver.mark_loop_slice();
+        let prefix = PathConditions::new(solver).unwrap();
+        assert!(!prefix.excludes_branch_candidate(solver, &anchor, &value));
+        assert!(prefix.index.projection.borrow().assertions[0].is_none());
+        solver.rollback_transaction(later);
+
+        let earlier = solver.start_transaction_with_guard(Some(eq(n, 1)));
+        solver.mark_loop_slice();
+        let prefix = PathConditions::new(solver).unwrap();
+        prefix.excludes_branch_candidate(solver, &anchor, &value);
+        assert!(prefix.index.projection.borrow().assertions[0].is_some());
+        solver.with_region_resume_queries(|solver| {
+            assert_eq!(solver.check_sat_with(&eq(x, 2), info), Unsat);
+        });
+        solver.rollback_transaction(earlier);
+        solver.commit_transaction();
+    });
+    assert_eq!(solver.check_sat_with(&And(Box::new(eq(n, 2)), Box::new(eq(x, 2))), info), Sat);
+    assert_eq!(solver.check_sat_with(&And(Box::new(eq(n, 1)), Box::new(eq(x, 2))), info), Unsat);
+}

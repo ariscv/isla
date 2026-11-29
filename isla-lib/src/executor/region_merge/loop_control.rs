@@ -305,6 +305,9 @@ pub(in crate::executor) fn resume<B: BV>(
     assert!(retry.matches(frame), "循环控制量重试必须在原函数及调用帧消费");
     retry.candidates.trim(solver);
     if let Some(selected) = retry.candidates.selected() {
+        if retry.is_local() && frame.region_execution.is_some() {
+            solver.mark_loop_slice();
+        }
         install(frame, retry.target, &selected, None);
         if diagnostics::enabled() {
             eprintln!(

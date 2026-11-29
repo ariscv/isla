@@ -425,7 +425,26 @@ impl<'ctx> Ast<'ctx> {
     }
 }
 
+#[derive(Default)]
+pub(super) struct LoopSlice(RefCell<scalar::ArmFacts>);
+
 impl<'ctx, B: BV> Solver<'ctx, B> {
+    pub(crate) fn mark_loop_slice(&mut self) {
+        if !self.region_queries_deferred() {
+            return;
+        }
+        let Some(prefix) = PathConditions::new(self) else { return };
+        let mut slice = LoopSlice::default();
+        slice.0.get_mut().update_guards(self, &prefix);
+        // 只登记进入该片时已成立的前提，后续的临时分支条件不改变前缀视图。
+        self.savepoints.last_mut().expect("循环片必须有保存点").loop_slice = Some(Box::new(slice));
+    }
+
+    pub(super) fn assertion_excluded_by_loop_slice(&self, exp: &Exp<Sym>) -> bool {
+        let Some((_, slice)) = self.current_loop_slice() else { return false };
+        PathConditions::new(self).is_some_and(|prefix| slice.0.borrow_mut().excludes_guarded_assertion(exp, &prefix))
+    }
+
     pub(crate) fn finite_domain_enabled(&self) -> bool {
         self.finite_prefix.is_some()
     }
@@ -912,7 +931,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let mut cache = prefix.index.projection.borrow_mut();
         prefix.translate_projection_suffix(self, &mut cache);
-        let ProjectionCache { assertions, guards, ordinary, active, .. } = &mut *cache;
+        let ProjectionCache { assertions, visible_assertions, guards, ordinary, active, .. } = &mut *cache;
         let asts = &prefix.index.asts;
         let ordinary =
             &mut ordinary.anchors.entry(prefix.index.ordinary_asts.keep(anchor.clone())).or_default().projection;
@@ -922,8 +941,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let empty = HashMap::new();
         let mut dependent = Vec::new();
         let mut independent_residual = false;
-        for (key, is_guard) in
-            assertions.iter().rev().map(|key| (key.unwrap(), false)).chain(guards.iter().map(|&key| (key, true)))
+        for (key, is_guard) in visible_assertions
+            .iter()
+            .rev()
+            .map(|&index| (assertions[index].unwrap(), false))
+            .chain(guards.iter().map(|&key| (key, true)))
         {
             let facts = if is_guard { &mut *active } else { &mut *ordinary };
             if stopping() {

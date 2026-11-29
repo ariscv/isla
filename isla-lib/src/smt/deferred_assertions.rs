@@ -104,6 +104,7 @@ impl<B> DeferredAssertions<B> {
 
 struct DeferredPrefix {
     scanned: usize,
+    loop_slice: Option<SolverTransaction>,
     anchor_event: Option<usize>,
     exit_constraints_len: usize,
     steps: Vec<PrefixStep>,
@@ -117,7 +118,7 @@ struct PrefixStep {
 
 impl DeferredPrefix {
     fn new(event_start: usize) -> Self {
-        Self { scanned: event_start, anchor_event: None, exit_constraints_len: 0, steps: Vec::new() }
+        Self { scanned: event_start, loop_slice: None, anchor_event: None, exit_constraints_len: 0, steps: Vec::new() }
     }
 }
 
@@ -189,7 +190,7 @@ impl<B: BV> Solver<'_, B> {
             let mut anchor = Some(remote.prefix_anchor.expect("远端义务必须引用前缀起点"));
             let mut bad: HashSet<_> =
                 ancestors.iter().flat_map(|_| remote.obligations.iter().map(|item| item.bad)).collect();
-            let prior = self.preceding_prefix(SourceLoc::unknown());
+            let prior = self.preceding_prefix(SourceLoc::unknown(), false);
             for item in suffix {
                 if let Event::Smt(Def::DefineConst(sym, exp), ..) = &mut item.event {
                     if anchor == Some(*sym) {
@@ -376,7 +377,7 @@ impl<B: BV> Solver<'_, B> {
             .iter()
             .cloned()
             .fold(Exp::Bool(true), |a, b| Exp::And(Box::new(a), Box::new(b)));
-        let prefix = self.preceding_prefix(info);
+        let prefix = self.preceding_prefix(info, true);
         let bad = self.define_deferred_const(
             Exp::And(
                 Box::new(Exp::Var(prefix)),
@@ -396,9 +397,10 @@ impl<B: BV> Solver<'_, B> {
         self.define_const(exp, info)
     }
 
-    fn preceding_prefix(&mut self, info: SourceLoc) -> Sym {
+    fn preceding_prefix(&mut self, info: SourceLoc, local_slice: bool) -> Sym {
         // 只取在本义务之前出现的断言；已提交的兄弟臂断言已带守卫。
-        // 当前活动臂中的断言由本义务的完整guard限制，不能拿自己的c证明自己。
+        // 片内义务的反例已包含该片前提。远端臂导入时使用完整前缀。
+        let slice = self.current_loop_slice().filter(|_| local_slice).map(|(token, _)| token);
         let end = self.transaction_events.len();
         if self.deferred_assertions.as_ref().unwrap().arm.prefix_anchor.is_none() {
             let sym = self.define_deferred_const(Exp::Bool(true), info);
@@ -407,13 +409,17 @@ impl<B: BV> Solver<'_, B> {
             state.prefix.anchor_event = Some(end);
         }
         let state = self.deferred_assertions.as_mut().unwrap();
-        if state.prefix.exit_constraints_len != state.arm.exit_constraints.len() {
+        if state.prefix.exit_constraints_len != state.arm.exit_constraints.len() || state.prefix.loop_slice != slice {
             state.rescan_prefix();
+            state.prefix.loop_slice = slice;
         }
         let prefix = &state.prefix;
         let mut sym = prefix.steps.last().map_or_else(|| state.arm.prefix_anchor.unwrap(), |step| step.sym);
         for index in prefix.scanned..end {
             let Event::Smt(Def::Assert(exp), ..) = &self.transaction_events[index] else { continue };
+            if slice.is_some() && self.assertion_excluded_by_loop_slice(exp) {
+                continue;
+            }
             let markers = &self.deferred_assertions.as_ref().unwrap().arm.exit_constraints;
             if !markers.is_empty()
                 && exp.subexpressions().any(|part| matches!(part, Exp::Var(v) if markers.contains(v)))

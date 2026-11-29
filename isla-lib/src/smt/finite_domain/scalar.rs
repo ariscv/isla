@@ -221,6 +221,21 @@ impl ArmFacts {
         })
     }
 
+    pub(super) fn excludes_guarded_assertion<B: BV>(
+        &mut self,
+        mut assertion: &Exp<Sym>,
+        prefix: &PathConditions<'_, B>,
+    ) -> bool {
+        while let Exp::Or(left, next) = assertion {
+            let Exp::Not(guard) = left.as_ref() else { break };
+            if self.guard_truth(guard, prefix) == Some(false) {
+                return true;
+            }
+            assertion = next;
+        }
+        false
+    }
+
     fn guard_truth<B: BV>(&mut self, guard: &Exp<Sym>, prefix: &PathConditions<'_, B>) -> Option<bool> {
         use Exp::*;
         match guard {

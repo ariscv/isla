@@ -482,3 +482,56 @@ fn savepoint_rollback_restores_imported_deferred_metadata() {
         assert_eq!(after.first_blocked, None);
     });
 }
+
+#[test]
+fn loop_slice_prefix_omits_incompatible_history_and_preserves_certification() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    let ctx = Context::new(config);
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let n = solver.declare_bitvector(64, info);
+    let previous = solver.declare_const(Ty::Bool, info);
+    let current = solver.declare_const(Ty::Bool, info);
+    let eq = |value| Exp::Eq(Box::new(Exp::Var(n)), Box::new(bits64(value, 64)));
+    let first = solver.define_const(eq(1), info);
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        solver.start_transaction_with_guard(Some(Exp::Var(first)));
+        solver.mark_loop_slice();
+        solver.assert(Exp::Var(previous));
+        solver.defer_assertion(Exp::Var(previous), info);
+        solver.commit_transaction();
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+        solver.with_region_resume_queries(|solver| {
+            assert_eq!(solver.check_sat_with(&eq(1), info), Sat);
+            assert_eq!(
+                solver
+                    .check_sat_with(&Exp::And(Box::new(eq(1)), Box::new(Exp::Not(Box::new(Exp::Var(previous))))), info),
+                Unsat
+            );
+        });
+
+        let second_arm = solver.start_transaction_with_guard(Some(eq(2)));
+        solver.mark_loop_slice();
+        solver.assert(Exp::Var(current));
+        solver.defer_assertion(Exp::Var(current), info);
+        let state = solver.deferred_assertions.as_ref().unwrap();
+        assert!(state.prefix.steps.iter().all(|step| match &solver.transaction_events[step.assertion_event] {
+            Event::Smt(Def::Assert(exp), ..) => !exp.variables().contains(&previous),
+            _ => unreachable!(),
+        }));
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+        solver.rollback_transaction(second_arm);
+
+        let again = solver.start_transaction_with_guard(Some(eq(1)));
+        solver.mark_loop_slice();
+        solver.defer_assertion(Exp::Var(previous), info);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+        solver.rollback_transaction(again);
+        solver.rollback_transaction(root);
+        assert!(solver.current_loop_slice().is_none());
+    });
+    assert_eq!(solver.check_sat_with(&eq(2), info), Sat);
+}
