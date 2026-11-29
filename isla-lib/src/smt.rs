@@ -3697,6 +3697,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         sym
     }
 
+    pub(crate) fn guard_needs_abbreviation(&self, guard: &Exp<Sym>) -> bool {
+        match guard {
+            Exp::Bool(_) => false,
+            Exp::Var(sym) => {
+                let ast = self.decls[sym].current_ast();
+                ast.get_bool_value().is_none() && !ast.is_open_branch_atom()
+            }
+            _ => true,
+        }
+    }
+
     /// 用独立的原生布尔常量保存到达条件。DefineConst 会把原生表达式内联到每次引用。
     pub(crate) fn abbreviate_guard(&mut self, guard: Exp<Sym>, info: SourceLoc) -> Sym {
         let symbol = self.declare_const(Ty::Bool, info);

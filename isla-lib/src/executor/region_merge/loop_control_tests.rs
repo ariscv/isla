@@ -141,3 +141,99 @@ fn loop_control_domain_follows_trailing_zero_count_through_signed_division() {
     solver.assert(Eq(Box::new(Extract(0, 0, Box::new(Var(address)))), Box::new(Bits64(B64::new(1, 1)))));
     assert_eq!(values(&mut solver), [Val::I64(8)]);
 }
+
+#[test]
+fn loop_back_edge_abbreviates_historical_register_read_guards() {
+    use crate::ir::regions::RegionPoint;
+    use smtlib::Exp::{Bool, Neq};
+
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let function = Name::from_u32(100);
+    let register = Name::from_u32(101);
+    let flag = solver.declare_const(smtlib::Ty::Bool, info);
+    let other = solver.declare_const(smtlib::Ty::Bool, info);
+    let old = solver.define_const(Or(Box::new(Var(flag)), Box::new(Var(other))), info);
+    let history = Var(old);
+    let choice = |guard: smtlib::Exp<Sym>| Neq(Box::new(guard), Box::new(history.clone()));
+
+    let mut frame = LocalFrame::new(function, &[], &Ty::Unit, None, &[Instr::Goto(0)]);
+    frame.region_execution = Some(RegionExecution {
+        remote_cancel: None,
+        region: Arc::new(Region {
+            branch_pc: 0,
+            has_back_edge: true,
+            join: RegionPoint::FunctionExit,
+            nodes: Default::default(),
+            kind: RegionKind::Reconvergent,
+            local_variables: Default::default(),
+        }),
+        entry_depth: 0,
+        catch_return: None,
+        write_depth: 0,
+        depth: 1,
+        remaining: None,
+        iteration_budget: None,
+        additional_fragments: None,
+        mode: crate::config::MergeMode::Adaptive,
+        origin: (function, 0, info),
+        handles_loop_branches: false,
+        local_control_slice: Some(ControlSlice { function, depth: 0, head: 0, info }),
+        pending_branch: None,
+        verified_prefix: None,
+    });
+    cost::make_mut(&mut frame.local_state).speculative_access = Some(AccessLog {
+        writes: WriteSet::default(),
+        reads: [register, Name::from_u32(102), Name::from_u32(103)]
+            .map(|name| (name, Vec::new(), Val::Bool(true)))
+            .into(),
+        read_guards: vec![history.clone(), history.clone(), Bool(true)],
+        guard: Some(Var(flag)),
+        initial_registers: HashMap::new(),
+        initial_variables: HashMap::new(),
+        initial_lets: HashMap::new(),
+        call_scope: 0,
+        function,
+        pc: 0,
+        location: info,
+        arm: None,
+        writes_allowed: true,
+        global_state: true,
+        ordered_events: false,
+    });
+
+    for commit in [false, true] {
+        let mut frame = frame.clone();
+        let root = solver.start_transaction();
+        let first_symbol = solver.next_join_symbol();
+        let alias = solver.with_deferred_region_queries(|solver| {
+            assert!(abbreviate_back_edge(&mut frame, solver));
+            let mut continued = frame.region_arrivals.pop().unwrap();
+            let earlier = frame.local_state.speculative_access.as_ref().unwrap();
+            let reads = &mut cost::make_mut(&mut continued.local_state).speculative_access.as_mut().unwrap();
+            let Var(alias) = reads.read_guards[0] else { panic!("继续帧必须引用缩写") };
+            assert!(alias.as_u32() >= first_symbol, "继续帧仍直接展开上一段的读取条件");
+            assert_eq!(reads.read_guards, [Var(alias), Var(alias), Bool(true)]);
+            assert_eq!(reads.reads, earlier.reads);
+            assert_eq!(earlier.read_guards, [history.clone(), history.clone(), Bool(true)]);
+            solver.defer_assertion(smtlib::Exp::Not(Box::new(choice(Var(alias)))), info);
+            assert_eq!(solver.check_deferred_assertions(info), Some(SmtResult::Unsat));
+            // 后续读取按同样的原始寄存器和字段位置扩充条件。
+            reads.record_read(register, Vec::new(), &Val::Bool(true), false, solver).unwrap();
+            assert_eq!(reads.read_guards[0], Or(Box::new(Var(alias)), Box::new(reads.guard.clone().unwrap())));
+            alias
+        });
+        if commit {
+            solver.commit_transaction();
+            let point = crate::smt::checkpoint(&mut solver);
+            let mut replay = Solver::<B64>::from_checkpoint(&ctx, point);
+            assert_eq!(replay.check_sat_with(&choice(Var(alias)), info), SmtResult::Unsat);
+        } else {
+            solver.rollback_transaction(root);
+            assert!(solver.next_join_symbol() > alias.as_u32());
+            assert_eq!(solver.check_sat_with(&smtlib::Exp::Not(Box::new(history.clone())), info), SmtResult::Sat);
+        }
+    }
+}

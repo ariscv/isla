@@ -168,6 +168,23 @@ impl<B: BV> AccessLog<B> {
         }
     }
 
+    /// 后续段合并读取范围时只引用上一段已记录的条件缩写。
+    fn abbreviate_read_guards(&mut self, solver: &mut Solver<B>, info: SourceLoc) {
+        let mut abbreviations = Vec::new();
+        for guard in &mut self.read_guards {
+            if !solver.guard_needs_abbreviation(guard) {
+                continue;
+            }
+            let symbol = abbreviations.iter().find_map(|(original, sym)| (original == guard).then_some(*sym));
+            let symbol = symbol.unwrap_or_else(|| {
+                let sym = solver.abbreviate_guard(guard.clone(), info);
+                abbreviations.push((guard.clone(), sym));
+                sym
+            });
+            *guard = smtlib::Exp::Var(symbol);
+        }
+    }
+
     /// 每个臂在实际读取处缓冲事件，投影时按读取序号复用事件。
     pub fn record_read(
         &mut self,
