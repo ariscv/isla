@@ -1100,3 +1100,55 @@ fn global_state_register_bindings_share_read_only_clones() {
     assert_eq!(arm.get(relaxed, &shared, &mut solver, info()).unwrap(), Some(&Val::Bool(true)));
     assert_eq!(original.get(relaxed, &shared, &mut solver, info()).unwrap(), Some(&Val::Bool(false)));
 }
+
+#[test]
+fn ordered_compatible_repeated_writes_keep_both_values_and_merge() {
+    let mut shared = empty_shared_state();
+    let reg = shared.symtab.intern("zordered_reg");
+    shared.registers.insert(reg, Ty::Bool);
+    let write = |value| Instr::Copy(Loc::Id(reg), Exp::Bool(value), info());
+    let program = diamond(vec![write(false), write(true)], vec![write(true), write(false)], finish());
+    let mut limits = ExecutionLimits::default().with_region_global_state(true);
+    limits.ordered_events = true;
+    limits.collect_merge_definitions = true;
+    check_organizers(
+        program,
+        &shared,
+        1,
+        limits,
+        |_| (),
+        |merged| {
+            assert_eq!(merged.len(), 1);
+            let path = &merged[0];
+            let context = Context::new(Config::new());
+            let UVal::Init(input) = &path.variables[&test_name(900)] else { panic!("输入必须初始化") };
+            for checkpoint in [path.checkpoint.clone()] {
+                let writes: Vec<_> = checkpoint
+                    .trace()
+                    .as_ref()
+                    .unwrap()
+                    .to_vec()
+                    .into_iter()
+                    .rev()
+                    .filter_map(|event| match event {
+                        Event::WriteReg(name, fields, value) => {
+                            assert_eq!((*name, fields.as_slice()), (reg, &[][..]));
+                            Some(value)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(writes.len(), 2, "同一个寄存器写两次必须保留两个事件");
+                for then in [false, true] {
+                    let mut solver = Solver::from_checkpoint(&context, checkpoint.clone());
+                    use smtlib::Exp::{Bool, Eq};
+                    solver.assert(Eq(Box::new(smt_value(input, info()).unwrap()), Box::new(Bool(then))));
+                    assert!(solver.check_sat(info()).is_sat().unwrap());
+                    let mut model = Model::new(&solver);
+                    let actual: Vec<_> = writes.iter().map(|value| model.get_val(value).unwrap()).collect();
+                    assert_eq!(actual, [Val::Bool(!then), Val::Bool(then)]);
+                }
+            }
+        },
+    );
+}

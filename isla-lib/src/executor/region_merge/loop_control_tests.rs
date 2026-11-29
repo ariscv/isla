@@ -244,6 +244,7 @@ pub(super) fn segment_boundary_frame(flag: Sym) -> LocalFrame<'static, B64> {
         writes_allowed: true,
         global_state: true,
         ordered_events: false,
+        ordered_writes: None,
     });
 
     frame
