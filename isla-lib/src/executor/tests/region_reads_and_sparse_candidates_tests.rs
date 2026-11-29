@@ -74,9 +74,9 @@ fn relaxed寄存器不同构造子历史必须可读且保留标签候选() {
     let mut failures = Vec::new();
     for enabled in [false, true] {
         let mut shared = empty_shared_state();
-        let reg = shared.symtab.intern("zreview32_relaxed");
-        let a = shared.symtab.intern("zreview32_A");
-        let b = shared.symtab.intern("zreview32_B");
+        let reg = shared.symtab.intern("zrelaxed_history");
+        let a = shared.symtab.intern("zrelaxed_ctor_A");
+        let b = shared.symtab.intern("zrelaxed_ctor_B");
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
@@ -319,7 +319,7 @@ fn 极端菱形回边与连续寄存器事件必须逐输入一致() {
                 if special_name == "_TLB" {
                     shared.untraced_registers.insert(source);
                 }
-                let dest = shared.symtab.intern("zreview32_dest");
+                let dest = shared.symtab.intern("zdiamond_dest");
                 let condition = test_name(786);
                 let counter = test_name(787);
                 let looping = test_name(788);

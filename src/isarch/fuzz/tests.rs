@@ -193,7 +193,7 @@ fn model_executor_drains_in_number_order() {
 #[test]
 fn p1b_path_aliases_start_at_one() {
     use super::corpus::{ClassIdentity, Directory};
-    let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-step2/unit/aliases");
+    let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/aliases");
     std::fs::create_dir_all(&output).unwrap();
     let sample = example_sample();
     let identity = ClassIdentity { scenario_config_id: "场景".into(), path_signature: 123, guard_vector: "0".into() };
@@ -226,7 +226,7 @@ fn p1b_path_aliases_start_at_one() {
 #[test]
 fn reconfirm_rejects_changed_path_state_and_rank() {
     let sample = example_sample();
-    let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-step2/unit/reconfirm");
+    let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/reconfirm");
     std::fs::create_dir_all(&output).unwrap();
     let row = json!({"path_signature":123,"guard_vector":"0","guard_unique":true,"post_unique":true,"sample":sample});
     super::corpus::Directory::reconfirm("场景", &[sample.clone()], &[Some(row.clone())], &output);
@@ -251,7 +251,7 @@ fn reconfirm_rejects_changed_path_state_and_rank() {
 }
 
 #[test]
-fn replay_m2_copies_page_and_m5_changes_only_recorded_bits() {
+fn replay_copies_page_and_changes_only_recorded_bits() {
     use isla_lib::executor::samples::MemoryCell;
     let mut parent = example_sample();
     parent.pre_memory[1].value = Some(8);
@@ -281,7 +281,7 @@ fn mutation_metadata_identifies_current_corpus_entry() {
         ClassIdentity { scenario_config_id: "场景".into(), path_signature: 123, guard_vector: "01".into() };
     let directory = Directory { classes: [(identity.clone(), (0, 10))].into_iter().collect() };
     let record = json!({"sample_id":0,"parent_sample_id":11,"parent_path_signature":123,"parent_class_id":0,"prediction_seconds":1.2});
-    let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-step2/unit/metadata");
+    let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/metadata");
     std::fs::create_dir_all(&output).unwrap();
     let options = Options {
         mode: Mode::ReplayLog,
@@ -321,7 +321,7 @@ fn mutation_metadata_identifies_current_corpus_entry() {
 #[test]
 fn judge_only_does_not_invent_a_parent_class_transition() {
     use super::corpus::{ClassIdentity, Directory};
-    let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-step2/unit/judge-only");
+    let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/judge-only");
     std::fs::create_dir_all(&output).unwrap();
     let identity = ClassIdentity { scenario_config_id: "场景".into(), path_signature: 123, guard_vector: "0".into() };
     let directory = Directory { classes: [(identity, (0, 10))].into_iter().collect() };

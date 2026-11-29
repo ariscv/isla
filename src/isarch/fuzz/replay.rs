@@ -64,10 +64,10 @@ impl Mutator for ReplayMutator {
                         memory.extend(moved);
                     }
                     "alias" | "boundary" => (),
-                    _ => panic!("未知 M2 模式"),
+                    _ => panic!("未知页表变异的页面处理模式"),
                 }
             }
-            _ => panic!("本阶段只回放已有 M1/M2/M5 记录"),
+            _ => panic!("回放仅支持单字段位翻转、页号改写和自由位改写"),
         }
         let value = record["new_value"].as_u64().unwrap();
         for i in 0..8 {

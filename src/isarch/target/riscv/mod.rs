@@ -321,7 +321,7 @@ impl<B: BV> Target<B> for RV64<B> {
         regs
     }
     fn must_output_register(&self, reg_name: &str) -> bool {
-        // V 上下文寄存器沿用原必输出集合；f0-f31/vr0-vr31 为 F4 扩展（见 trait
+        // V 上下文寄存器沿用原必输出集合；f0-f31/vr0-vr31 也须保留（见 trait
         // 默认实现的注释），复用 is_vector_register_name 的 vr 判定形态。
         if matches!(reg_name, "vl" | "vstart" | "vtype" | "vcsr") {
             return true;

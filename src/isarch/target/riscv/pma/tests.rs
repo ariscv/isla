@@ -4,7 +4,7 @@ use isla_lib::ir::UVal;
 use isla_lib::smt::{Config, Context, Model, SmtResult};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use toml::Value;
-/// W10（S1）[[pma_regions]] 未配置时必须返回 Ok(None)：不注入任何地图，
+/// [[pma_regions]] 未配置时必须返回 Ok(None)：不注入任何地图，
 /// 行为与现状（IR 固化 zpma_regions 默认值）逐项一致。
 #[test]
 fn pma_regions_absent_returns_none() {
@@ -224,7 +224,7 @@ fn pma_regions_validation_hard_fails() {
     assert!(regions[0].base > regions[1].base, "输出应按 base 降序");
 }
 
-/// S2（W17）：size = "symbolic" 声明符号边界。显式 size_bounds 取闭区间
+/// size = "symbolic" 声明符号边界。显式 size_bounds 取闭区间
 /// [下界, 上界]；未声明时用默认域 [4KiB, 2^43]（emu RAM 顶界锚点）。
 /// 具体与符号 region 可混排（重叠检查按符号域上界保守处理）。
 #[test]
@@ -273,7 +273,7 @@ fn pma_regions_symbolic_size_parsing() {
     assert_eq!(regions.len(), 2, "符号域上界不与具体 region 重叠时应放行");
 }
 
-/// S2（W17）：符号边界自校验硬失败——size_bounds 元数错误/下界为 0/下界超
+/// 符号边界自校验硬失败——size_bounds 元数错误/下界为 0/下界超
 /// 上界/base+上界溢出/具体 size 搭配 size_bounds/符号域上界与邻居重叠。
 #[test]
 fn pma_regions_symbolic_bounds_hard_fails() {
@@ -349,7 +349,7 @@ fn pma_regions_symbolic_bounds_hard_fails() {
     }
 }
 
-/// W10（S1）[[pma_regions]] → zpma_regions 寄存器值构造的测试夹具：
+/// [[pma_regions]] → zpma_regions 寄存器值构造的测试夹具：
 /// 手工搭出与 rv64d.ir 相同形状的 symtab/type_info（struct zPMA_Region、
 /// struct zPMA、enum zmisaligned_fault、enum zReservability、寄存器名
 /// zpma_regions），使构造逻辑可在单测中全量验证；真实 IR 的形状保真由
@@ -558,10 +558,10 @@ fn pma_regions_apply_to_config_registers() {
     assert!(matches!(default_registers.get(&zpma), Some(Val::List(_))), "zpma_regions 应已注入");
 }
 
-/// S2（W17）：符号边界执行期注入。apply_symbolic_pma_regions_to_registers
+/// 符号边界执行期注入。apply_symbolic_pma_regions_to_registers
 /// 对 Symbolic size 的 region 声明 64 位常量、附加闭区间域约束、把混合
 /// （具体+符号）地图赋给执行帧 zpma_regions，并返回 (完整输出键, Sym) 记录。
-/// 具体字段（base/属性/具体 size）保持 W10 构造形状。
+/// 具体字段（base/属性/具体 size）保持 固定大小 PMA 的构造形状。
 #[test]
 fn pma_regions_symbolic_injection_assigns_register_and_records_syms() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);

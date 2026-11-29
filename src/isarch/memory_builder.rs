@@ -453,8 +453,7 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
 /// solve-state 内存装配的可选兜底：`add_default_ram=true` 且配置未声明任何
 /// `Region::Symbolic` 区域时补一个默认符号 RAM 区域。
 ///
-/// W6 起零配置的语义是**彻底全符号化**：数组内存模型（W2
-/// `memory_model::SeqMemory`）下地址与数组内容全部自由，可满足性不依赖区域
+/// 零配置的语义是**彻底全符号化**：数组内存模型（`memory_model::SeqMemory`）下地址与数组内容全部自由，可满足性不依赖区域
 /// （写侧空 OR 链折叠成 `false` 的 bug 已修复），因此默认**不再**隐式补区域。
 /// `ISLA_RISCV_DEFAULT_SYM_RAM=1`（`default_sym_ram_enabled`）显式要求时才补，
 /// 范围与 riscv64_difftest_mem.toml 的 sym_ram 对齐（0x80000000 起 256MB），
@@ -529,7 +528,7 @@ mod tests {
             .any(|region| matches!(region, Region::Excluded(range) if range.start == base && range.end == base + size))
     }
 
-    /// W9 判死区域构造：`add_excluded_region` 产出 `Region::Excluded`，与
+    /// 判死区域构造：`add_excluded_region` 产出 `Region::Excluded`，与
     /// concrete/symbolic 区域并存。
     #[test]
     fn excluded_region_builds_and_coexists() {
@@ -581,9 +580,9 @@ mod tests {
         assert!(has_concrete_region(&memory, 0x2000000, 0xc0000));
     }
 
-    /// W6 语义调整：零配置（默认 difftest 配置只有 CLINT concrete 区域）不再
+    /// 零配置（默认 difftest 配置只有 CLINT concrete 区域）不再
     /// 隐式补默认符号 RAM——数组模型下地址与数组内容全部符号化，可满足性不
-    /// 依赖区域。W5 版本曾默认补 RAM 救活访存路径，当时的写侧空 OR 链折叠
+    /// 依赖区域。早期实现曾默认补 RAM 救活访存路径，当时的写侧空 OR 链折叠
     /// bug（空 Symbolic 区域集被折成 `false` 判死写路径）已在 memory_model
     /// 的 `region_address_constraint` 修复，因此默认关闭改为显式开关。
     #[test]

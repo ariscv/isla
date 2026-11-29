@@ -1,4 +1,4 @@
-//! M2 的全局状态差分与事件检查；寄存器名称和结构均不依赖具体架构。
+//! 全局状态差分与事件检查。寄存器名称和结构均不依赖具体架构。
 use super::*;
 
 fn diamond(
@@ -56,7 +56,7 @@ fn finish() -> Vec<Instr<Name, B64>> {
 }
 
 #[test]
-fn region_m2_nested_unread_preservation_shares_one_initial() {
+fn global_state_nested_unread_preservation_shares_one_initial() {
     let mut shared = empty_shared_state();
     let reg = shared.symtab.intern("zstate");
     let function = shared.symtab.intern("zconditional_write");
@@ -96,7 +96,7 @@ fn region_m2_nested_unread_preservation_shares_one_initial() {
 }
 
 #[test]
-fn region_m2_retained_unread_initial_is_published_without_read_event() {
+fn global_state_retained_unread_initial_is_published_without_read_event() {
     let mut shared = empty_shared_state();
     let reg = shared.symtab.intern("zstate");
     shared.registers.insert(reg, Ty::Bool);
@@ -120,7 +120,7 @@ fn region_m2_retained_unread_initial_is_published_without_read_event() {
 }
 
 #[test]
-fn region_m2_long_finite_callee_preserves_masked_state_in_one_path() {
+fn global_state_long_finite_callee_preserves_masked_state_in_one_path() {
     for (steps, expected_paths) in [(4200, 1), (9000, 1)] {
         let mut shared = empty_shared_state();
         shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
@@ -156,7 +156,7 @@ fn region_m2_long_finite_callee_preserves_masked_state_in_one_path() {
 }
 
 #[test]
-fn region_m2_vector_update_preflight_and_merge() {
+fn global_state_vector_update_preflight_and_merge() {
     let shared = empty_shared_state();
     let vector = test_name(990);
     let updated = test_name(991);
@@ -209,7 +209,7 @@ fn region_m2_vector_update_preflight_and_merge() {
 }
 
 #[test]
-fn region_m2_vector_update_live_after_join() {
+fn global_state_vector_update_live_after_join() {
     let shared = empty_shared_state();
     let vector = test_name(990);
     let update = |index| {
@@ -373,14 +373,16 @@ fn check_vector_update_error_rollback(symbolic_index: bool) {
 }
 
 #[test]
-fn region_m2_vector_update_symbolic_length_rollback() {
+fn global_state_vector_update_symbolic_length_rollback() {
     check_vector_update_error_rollback(true);
 }
 
 #[test]
-fn region_m2_vector_update_out_of_bounds_keeps_error_leaf() {
-    if !run_in_diagnostics_process(concat!(module_path!(), "::region_m2_vector_update_out_of_bounds_keeps_error_leaf"))
-    {
+fn global_state_vector_update_out_of_bounds_keeps_error_leaf() {
+    if !run_in_diagnostics_process(concat!(
+        module_path!(),
+        "::global_state_vector_update_out_of_bounds_keeps_error_leaf"
+    )) {
         return;
     }
     crate::config::RegionOptions { arm_error_leaf: true, ..Default::default() }.configure();
@@ -388,7 +390,7 @@ fn region_m2_vector_update_out_of_bounds_keeps_error_leaf() {
 }
 
 #[test]
-fn region_m2_vector_update_invalid_index_retains_arguments() {
+fn global_state_vector_update_invalid_index_retains_arguments() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
@@ -401,7 +403,7 @@ fn region_m2_vector_update_invalid_index_retains_arguments() {
 }
 
 #[test]
-fn region_m2_callee_register_and_global_let_writes() {
+fn global_state_callee_register_and_global_let_writes() {
     let mut shared = empty_shared_state();
     let reg = shared.symtab.intern("zstate");
     let global = shared.symtab.intern("zglobal");
@@ -456,7 +458,7 @@ fn region_m2_callee_register_and_global_let_writes() {
 }
 
 #[test]
-fn region_m2_repeated_write_and_internal_read() {
+fn global_state_repeated_write_and_internal_read() {
     let mut shared = empty_shared_state();
     let reg = shared.symtab.intern("zstate");
     shared.registers.insert(reg, Ty::Bool);
@@ -475,7 +477,7 @@ fn region_m2_repeated_write_and_internal_read() {
 }
 
 #[test]
-fn region_m2_unrelated_read_after_write_and_first_write_order() {
+fn global_state_unrelated_read_after_write_and_first_write_order() {
     let mut shared = empty_shared_state();
     let a = shared.symtab.intern("za");
     let b = shared.symtab.intern("zb");
@@ -510,7 +512,7 @@ fn region_m2_unrelated_read_after_write_and_first_write_order() {
 }
 
 #[test]
-fn region_m2_callee_address_and_other_write_effects_stay_in_summary() {
+fn global_state_callee_address_and_other_write_effects_stay_in_summary() {
     let mut shared = empty_shared_state();
     let callee = helper(&mut shared);
     let argument = shared.functions[&callee].0[0].0;
@@ -531,7 +533,7 @@ fn region_m2_callee_address_and_other_write_effects_stay_in_summary() {
 }
 
 #[test]
-fn region_m2_read_write_read_and_repeated_pre_state_read() {
+fn global_state_read_write_read_and_repeated_pre_state_read() {
     let mut shared = empty_shared_state();
     let reg = shared.symtab.intern("zstate");
     shared.registers.insert(reg, Ty::Bool);
@@ -554,7 +556,7 @@ fn region_m2_read_write_read_and_repeated_pre_state_read() {
 }
 
 #[test]
-fn region_m2_read_footprint_topology_and_write_cycle() {
+fn global_state_read_footprint_topology_and_write_cycle() {
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let regs: Vec<_> = ["za", "zb", "zc"].iter().map(|name| shared.symtab.intern(name)).collect();
@@ -595,7 +597,7 @@ fn region_m2_read_footprint_topology_and_write_cycle() {
 }
 
 #[test]
-fn region_m2_nested_conditional_write_then_outer_read() {
+fn global_state_nested_conditional_write_then_outer_read() {
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let reg = shared.symtab.intern("zstate");
@@ -679,7 +681,7 @@ fn region_m2_nested_conditional_write_then_outer_read() {
 }
 
 #[test]
-fn region_m2_address_writes_remain_rejected_and_relaxed_obeys_event_policy() {
+fn global_state_address_writes_remain_rejected_and_relaxed_obeys_event_policy() {
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let reg = shared.symtab.intern("zstate");
@@ -746,7 +748,7 @@ fn region_unordered_relaxed_reads_latest_even_when_history_is_visible() {
 }
 
 #[test]
-fn region_m2_opposite_register_order_with_distinct_accessors() {
+fn global_state_opposite_register_order_with_distinct_accessors() {
     let mut shared = empty_shared_state();
     let a = shared.symtab.intern("za");
     let b = shared.symtab.intern("zb");
@@ -777,7 +779,7 @@ fn region_m2_opposite_register_order_with_distinct_accessors() {
 }
 
 #[test]
-fn region_m2_callee_vector_write_uses_register_merge() {
+fn global_state_callee_vector_write_uses_register_merge() {
     let mut shared = empty_shared_state();
     let a = shared.symtab.intern("za");
     let b = shared.symtab.intern("zb");
@@ -824,7 +826,7 @@ fn region_m2_callee_vector_write_uses_register_merge() {
 }
 
 #[test]
-fn region_m2_status_callback_with_conditional_and_repeated_struct_writes() {
+fn global_state_status_callback_with_conditional_and_repeated_struct_writes() {
     let mut shared = empty_shared_state();
     let status = shared.symtab.intern("zstatus");
     let context_reg = shared.symtab.intern("zcontext");
@@ -904,7 +906,7 @@ fn region_m2_status_callback_with_conditional_and_repeated_struct_writes() {
 }
 
 #[test]
-fn region_m2_pre_state_read_after_nested_join_widens_footprint_guard() {
+fn global_state_pre_state_read_after_nested_join_widens_footprint_guard() {
     let mut shared = empty_shared_state();
     let reg = shared.symtab.intern("zstate");
     shared.registers.insert(reg, Ty::Bool);
@@ -949,7 +951,7 @@ fn region_m2_pre_state_read_after_nested_join_widens_footprint_guard() {
 }
 
 #[test]
-fn region_m2_second_arm_pre_state_read_after_first_arm_internal_read() {
+fn global_state_second_arm_pre_state_read_after_first_arm_internal_read() {
     let mut shared = empty_shared_state();
     let reg = shared.symtab.intern("zstate");
     shared.registers.insert(reg, Ty::Bool);
@@ -972,7 +974,7 @@ fn region_m2_second_arm_pre_state_read_after_first_arm_internal_read() {
 }
 
 #[test]
-fn region_m2_scalar_integer_counter_drives_symbolic_vector_update() {
+fn global_state_scalar_integer_counter_drives_symbolic_vector_update() {
     let shared = empty_shared_state();
     let index = test_name(994);
     let vector = test_name(995);
@@ -1007,7 +1009,7 @@ fn region_m2_scalar_integer_counter_drives_symbolic_vector_update() {
 }
 
 #[test]
-fn region_m2_sequential_joins_keep_read_footprint_linear() {
+fn global_state_sequential_joins_keep_read_footprint_linear() {
     let mut shared = empty_shared_state();
     let reg = shared.symtab.intern("zstate");
     let function = shared.symtab.intern("zsequential_joins");
@@ -1062,7 +1064,7 @@ fn region_m2_sequential_joins_keep_read_footprint_linear() {
 }
 
 #[test]
-fn region_m2_register_bindings_share_read_only_clones() {
+fn global_state_register_bindings_share_read_only_clones() {
     let mut shared = empty_shared_state();
     let strict = shared.symtab.intern("zstrict");
     let relaxed = shared.symtab.intern("zrelaxed");

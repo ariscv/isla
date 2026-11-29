@@ -5053,7 +5053,7 @@ mod tests {
 
     #[cfg(feature = "smtperf")]
     #[test]
-    fn review12_transaction_performance_graph_leak() {
+    fn transaction_performance_graph_leak() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
@@ -5073,7 +5073,7 @@ mod tests {
 
     #[cfg(feature = "smtperf")]
     #[test]
-    fn review12_transaction_preserves_existing_performance_graph() {
+    fn transaction_preserves_existing_performance_graph() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
@@ -5319,7 +5319,7 @@ mod tests {
     }
 
     #[test]
-    fn review34_推测臂条件必须隔离且不得进入提交或回滚后的路径() {
+    fn 推测臂条件必须隔离且不得进入提交或回滚后的路径() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
         for commit in [false, true] {

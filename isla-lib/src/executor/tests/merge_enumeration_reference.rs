@@ -1,4 +1,4 @@
-//! F5 差分测试专用：冻结的阻断子句参照算法。
+//! 守卫类枚举差分测试用的阻断子句参照算法。
 use super::*;
 
 fn blocking_satisfiable<B: BV>(solver: &mut Solver<B>) -> Result<bool, ExecError> {

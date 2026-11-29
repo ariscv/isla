@@ -118,7 +118,7 @@ mod tests {
     }
 
     #[test]
-    fn review33_自约束数组在具体区域内必须保持符号写后读一致性() {
+    fn 自约束数组在具体区域内必须保持符号写后读一致性() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
@@ -137,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn review34_具体内容初值与两种地址表示的写后读必须一致() {
+    fn 具体内容初值与两种地址表示的写后读必须一致() {
         for concrete_read in [false, true] {
             isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn 独占写事件按模型语义必已提交_bool钉为真() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-        // F3（campaign24，7 例 AMO 非 aqrl post==pre）：Sail 模型的 write_ram 对
+        // 非 aqrl AMO 的写回：Sail 模型的 write_ram 对
         // 并发接口返回值 `Ok(_) => true`（phys_mem_interface.sail:109-115，IR
         // zwrite_ram 中 zz410 = true），独占写 Bool 被调用方丢弃、永不约束——
         // Z3 可任取 false，使数组 Ite 选旧值、终值重放按 write_success=Some(false)
@@ -387,9 +387,9 @@ mod tests {
         );
     }
 
-    /// W9 判死区域（RED A 读侧）：符号读地址解进判死区域 → 回调追加
+    /// 判死区域（读侧）：符号读地址解进判死区域 → 回调追加
     /// NOT(与判死区域重叠) 约束后与钉死断言联立 Unsat，`read_symbolic` 的
-    /// W7 立即检查直接 BadRead 判死，不发出 ReadMem 事件。
+    /// 立即检查直接 BadRead 判死，不发出 ReadMem 事件。
     #[test]
     #[allow(non_snake_case)] // 保留测试的中文语义名称。
     fn 判死区域内符号读立即BadRead无事件且Unsat() {
@@ -418,7 +418,7 @@ mod tests {
         assert!(matches!(solver.check_sat(SourceLoc::unknown()), SmtResult::Unsat), "判死约束联立应 Unsat");
     }
 
-    /// W9 判死区域（RED A 写侧）：与读侧一视同仁——符号写地址解进判死区域
+    /// 判死区域（写侧）：与读侧一视同仁——符号写地址解进判死区域
     /// → BadWrite 判死、无事件、断言集 Unsat。
     #[test]
     #[allow(non_snake_case)] // 保留测试的中文语义名称。
@@ -454,7 +454,7 @@ mod tests {
         assert!(matches!(solver.check_sat(SourceLoc::unknown()), SmtResult::Unsat), "判死约束联立应 Unsat");
     }
 
-    /// W9 判死区域（RED A 自由地址）：地址未被钉死时读路径保持 Sat、事件
+    /// 判死区域（自由地址）：地址未被钉死时读路径保持 Sat、事件
     /// 可见；模型地址只被排除出判死区域（NOT 链），其余全域自由——包括
     /// 边界精确性：恰好在判死区域外完成的八字节读可满足，跨入一字节即死。
     #[test]
@@ -503,7 +503,7 @@ mod tests {
         );
     }
 
-    /// W9 判死区域对取指（ifetch 读）同样生效：判死语义对一切读一视同仁，
+    /// 判死区域对取指（ifetch 读）同样生效：判死语义对一切读一视同仁，
     /// 不因 ReadOpts::ifetch 而豁免。
     #[test]
     fn 判死区域对ifetch读同样生效() {
@@ -530,7 +530,7 @@ mod tests {
         );
     }
 
-    /// W9 判死区域（多区域并集）：两个判死区域的并集共同生效——落在任一
+    /// 判死区域（多区域并集）：两个判死区域的并集共同生效——落在任一
     /// 区域内即死，区域外可解。
     #[test]
     fn 多判死区域并集生效() {
@@ -583,7 +583,7 @@ mod tests {
         expect_sat_with(&mut solver, anywhere, "未配置区域时任意地址 0x5000 的符号读");
     }
 
-    /// W9 判死区域（RED B 具体地址）：具体地址读/写落在判死区域内 → 具体
+    /// 判死区域（具体地址）：具体地址读/写落在判死区域内 → 具体
     /// 地址分派直接 BadRead/BadWrite，不经 solver；跨界访问（起始在区域外、
     /// 末字节伸入区域）同样判死。
     #[test]
@@ -669,7 +669,7 @@ mod tests {
         }
     }
 
-    /// W9 判死区域与 concrete 区域并存（RED B 回归）：判死不改变 concrete
+    /// 判死区域与 concrete 区域并存：判死不改变 concrete
     /// 区域的具体地址命中语义——快照内容照常可读、事件照常发出。
     #[test]
     fn 判死区域不改变concrete区域具体读取() {
@@ -783,8 +783,8 @@ mod tests {
         );
     }
 
-    /// W9 语义回归：symbolic 区域降级为纯声明后，concrete 区域的具体地址
-    /// 写不再被"圈进 Symbolic 并集"的白名单机制拒绝（W8 定向重放档行为，
+    /// symbolic 区域降级为纯声明后，concrete 区域的具体地址
+    /// 写不再被"圈进 Symbolic 并集"的白名单机制拒绝（旧定向重放档行为，
     /// 已删除）——默认全符号化下具体地址写走 write_symbolic，正常提交。
     #[test]
     fn 具体地址写concrete区域不再被白名单拒绝() {
@@ -804,7 +804,7 @@ mod tests {
             None,
             WriteOpts::default(),
         );
-        assert!(result.is_ok(), "W9 默认语义下具体地址写不应被区域白名单拒绝：{:?}", result.err());
+        assert!(result.is_ok(), "默认具体地址写不应被区域白名单拒绝：{:?}", result.err());
         assert!(
             solver.trace().to_vec().iter().any(|event| matches!(event, Event::WriteMem { bytes, .. } if *bytes == 1)),
             "具体地址写应发出 WriteMem 事件"
@@ -845,7 +845,7 @@ mod tests {
     /// 数组内存模型下读地址的合法性由回调的区域 OR 链约束（`symbolic_read`），
     /// 与写侧 `constrains_symbolic_writes` 对称，未约束的符号读地址不应被
     /// `check_concrete_overlap` 以 BadRead 提前拒绝（默认配置内存只有 CLINT
-    /// concrete 区域时，真实 load 路径会整体死在该预检查上）。W6 起只有
+    /// concrete 区域时，真实 load 路径会整体死在该预检查上）。现在只有
     /// concrete 区域（无 Symbolic）时区域约束整体不生成，读地址全域自由。
     #[test]
     fn 数组模型下未约束符号读地址不被具体区域预检查拒绝() {
@@ -879,7 +879,7 @@ mod tests {
         );
     }
 
-    /// W6 修复（写侧空 OR 链折叠 bug）：只有 concrete 区域（默认 difftest 配置，
+    /// 写侧空析取回归：只有 concrete 区域（默认 difftest 配置，
     /// CLINT concrete + 未声明 [[memory_regions]]）时，`ranges_for_access_checks`
     /// 的 `SmtKind::WriteData` 收集不到任何 Symbolic 区域，旧实现的 OR 链折叠成
     /// `Bool(false)` 直接 Assert，零配置写路径被整体判死。空集的正确语义是
@@ -916,7 +916,7 @@ mod tests {
         );
     }
 
-    /// W6 零配置 = 彻底全符号化（追加组合测试，CLINT 保持默认开启）：不配任何
+    /// 零配置 = 彻底全符号化（追加组合测试，CLINT 保持默认开启）：不配任何
     /// `[[memory_regions]]` 时，数组模型下符号读和符号写都 SAT、事件可见、地址
     /// 模型值不被圈进任何区域（CLINT 内外、0 与接近 2^64 的位置都可满足）。
     /// 内置默认 CLINT 只参与具体地址分派，不参与约束生成。
@@ -978,12 +978,12 @@ mod tests {
         );
     }
 
-    /// W7 机制回归（W9 判死语义）：真实访存路径先经模型侧 `matching_pma`/PMP
+    /// 判死区域的立即可满足性检查：真实访存路径先经模型侧 `matching_pma`/PMP
     /// 检查，range_subset 的析取分支会把读地址断言进对应 PMA 区域。判死区域
     /// 与 PMA 钉死区间重叠时，回调追加的 NOT(判死并集) 约束与路径既有断言
-    /// 联立 Unsat——必须在读入口立即 BadRead 判死（W7 修复），不能静默 Ok
+    /// 联立 Unsat——必须在读入口立即 BadRead 判死，不能静默 Ok
     /// 后把 Unsat 留到路径终值查询（那时已烧掉一次模型查询）。构造方式与
-    /// W6/W7 证据一致：ROM 边界断言 addr ∈ [0x1000,0x2000) + 判死同区间。
+    /// ROM 边界断言 addr ∈ [0x1000,0x2000) + 判死同区间。
     #[test]
     fn 判死约束与既有路径断言矛盾时符号读立即判死() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
@@ -1050,9 +1050,9 @@ mod tests {
         );
     }
 
-    /// W9 默认全符号化：`[[memory_regions]]` 的 symbolic 声明只是"这一段
+    /// 默认全符号化：`[[memory_regions]]` 的 symbolic 声明只是"这一段
     /// 明确是 RAM（内容未知）"的**纯声明**，**不是**"地址必须圈进这一段"
-    /// （W9 已删除圈地址的白名单机制）。Isla 内存层只管内容：符号读地址全域
+    /// （已删除圈地址的白名单机制）。Isla 内存层只管内容：符号读地址全域
     /// 自由，读值来自字节数组，访存可访问性与 trap 完全交给模型自身的
     /// PMA/PMP。锁定：配置 sym_ram 后，地址仍可解在 sym_ram 之外、但属于
     /// 模型 PMA RAM（IR 固化 [0x80000000,0x100000000)）的区间（如
@@ -1089,7 +1089,7 @@ mod tests {
         );
     }
 
-    /// W9 默认全符号化（写侧）：配置 sym_ram（纯声明）后符号写地址同样不被
+    /// 默认全符号化（写侧）：配置 sym_ram（纯声明）后符号写地址同样不被
     /// 区域圈定——数组内容层对全域地址提供写后读一致性，可访问性/trap 由
     /// 模型 PMA/PMP 决定。锁定：sym_ram 之外、模型 PMA RAM 之内的写地址
     /// 可解且 WriteMem 事件可见，写后同址读值等于写数据（内容层语义与区域
@@ -1131,13 +1131,13 @@ mod tests {
         );
     }
 
-    /// 默认全符号化与 W7 立即判死机制的分界（RED C 核心守卫）：只有配置了
+    /// 默认全符号化与 立即可满足性检查的分界：只有配置了
     /// 判死区域（excluded）才生成 NOT 约束并触发"约束矛盾立即判死"；零判死
     /// 区域下即使路径断言已把地址钉在与 sym_ram 不相交的模型 PMA 区域（如
-    /// ROM [0x1000,0x2000)，见上方 W7 测试的构造），读写也只是正常从数组取
+    /// ROM [0x1000,0x2000)），读写也只是正常从数组取
     /// 内容，**不被 BadRead/BadWrite 判死**、事件照常发出——成功/fault 两侧
     /// 路径的取舍交给模型 PMA 分叉，内存层不抹掉任何一侧。symbolic 声明
-    /// 不产生任何约束（W9 纯声明语义）。
+    /// 不产生任何约束。
     #[test]
     #[allow(non_snake_case)] // 保留测试的中文语义名称。
     fn 默认分层下与PMA断言矛盾的读写不被判死() {
@@ -1206,7 +1206,7 @@ mod tests {
         }
     }
 
-    /// W9 判死与 symbolic 声明并存：sym_ram（纯声明，无约束）+ 判死 MMIO 段
+    /// 判死区域与 symbolic 声明并存：sym_ram（纯声明，无约束）+ 判死 MMIO 段
     /// 同时配置时，只有判死区域生效——地址可解在 sym_ram 内、也可解在
     /// sym_ram 外的任意非判死位置（symbolic 声明不圈地址），落进判死段才死。
     #[test]
@@ -1256,9 +1256,9 @@ mod tests {
         );
     }
 
-    /// solve-state 装配（`ensure_solve_state_memory` 开关打开，即 W5 语义）+ 数组
+    /// solve-state 装配（`ensure_solve_state_memory` 开关打开）+ 数组
     /// 内存的组合行为：默认配置内存（仅 CLINT concrete 区域）补默认符号 RAM 后，
-    /// 符号读写被约束进 sym_ram、访存事件可物化且路径可满足。W6 起该兜底由
+    /// 符号读写被约束进 sym_ram、访存事件可物化且路径可满足。该兜底由
     /// `ISLA_RISCV_DEFAULT_SYM_RAM=1` 显式开启，零配置不再隐式补区域。
     #[test]
     fn 默认配置内存经装配后符号读写可满足且事件可见() {

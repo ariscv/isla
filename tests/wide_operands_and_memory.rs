@@ -16,7 +16,7 @@ fn info() -> SourceLoc {
 }
 
 #[test]
-fn review36_get_slice_int_concrete_129_must_match_symbolic() {
+fn get_slice_int_concrete_129_must_match_symbolic() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B129>::new(&ctx);
@@ -39,7 +39,7 @@ fn review36_get_slice_int_concrete_129_must_match_symbolic() {
 }
 
 #[test]
-fn review36_seq_constrained_region_must_match_concrete_address() {
+fn seq_constrained_region_must_match_concrete_address() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
@@ -73,7 +73,7 @@ fn review36_seq_constrained_region_must_match_concrete_address() {
 }
 
 #[test]
-fn review36_b64_subtract_min_must_match_symbolic() {
+fn b64_subtract_min_must_match_symbolic() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
@@ -94,7 +94,7 @@ fn review36_b64_subtract_min_must_match_symbolic() {
 }
 
 #[test]
-fn review36_seq_wrapped_access_must_not_touch_excluded_byte() {
+fn seq_wrapped_access_must_not_touch_excluded_byte() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     use isla_lib::error::ExecError;
     use isla_lib::smt::WriteOpts;
@@ -156,7 +156,7 @@ fn review36_seq_wrapped_access_must_not_touch_excluded_byte() {
 }
 
 #[test]
-fn review36_seq_constrained_diamond_must_preserve_values() {
+fn seq_constrained_diamond_must_preserve_values() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     use isla_lib::executor::{start_single, ExecutionLimits, Run, TaskId, TaskState};
     use isla_lib::ir::{Exp as IRExp, IRTypeInfo, Loc, SharedState, Symtab, RETURN};
@@ -232,7 +232,7 @@ fn review36_seq_constrained_diamond_must_preserve_values() {
 }
 
 #[test]
-fn review36_b129_ripple_oracle_all_widths() {
+fn b129_ripple_oracle_all_widths() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     fn ripple(a: &[bool], n: i128, subtract: bool) -> Vec<bool> {
         let mut carry = subtract;
@@ -276,7 +276,7 @@ fn review36_b129_ripple_oracle_all_widths() {
 }
 
 #[test]
-fn review36_signed_fp_conversion_markers_all_widths() {
+fn signed_fp_conversion_markers_all_widths() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     use isla_lib::smt::{checkpoint, Model};
     let ctx = Context::new(Config::new());
@@ -300,10 +300,10 @@ fn review36_signed_fp_conversion_markers_all_widths() {
 }
 
 #[derive(Clone)]
-struct Review36Device {
+struct DiamondWriteDevice {
     value: u8,
 }
-impl isla_lib::memory::CustomRegion<B64> for Review36Device {
+impl isla_lib::memory::CustomRegion<B64> for DiamondWriteDevice {
     fn read(
         &self,
         kind: Val<B64>,
@@ -333,7 +333,7 @@ impl isla_lib::memory::CustomRegion<B64> for Review36Device {
         Some(B64::new(u64::from(self.value), 8))
     }
     fn region_name(&self) -> &'static str {
-        "review36_device"
+        "diamond_device"
     }
     fn clone_dyn(&self) -> Box<dyn Send + Sync + isla_lib::memory::CustomRegion<B64>> {
         Box::new(self.clone())
@@ -341,7 +341,7 @@ impl isla_lib::memory::CustomRegion<B64> for Review36Device {
 }
 
 #[test]
-fn review36_seq_custom_diamond_write_must_reach_device() {
+fn seq_custom_diamond_write_must_reach_device() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     use isla_lib::executor::{start_single, ExecutionLimits, Run, TaskId, TaskState};
     use isla_lib::ir::{Exp as IRExp, IRTypeInfo, Loc, SharedState, Symtab, RETURN};
@@ -390,7 +390,7 @@ fn review36_seq_custom_diamond_write_must_reach_device() {
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
         let mut frame = LocalFrame::new(function, &[], &Ty::Bits(8), None, &instrs);
-        frame.memory_mut().add_region(Region::Custom(0x1000..0x1002, Box::new(Review36Device { value: 0 })));
+        frame.memory_mut().add_region(Region::Custom(0x1000..0x1002, Box::new(DiamondWriteDevice { value: 0 })));
         install_seq_memory(frame.memory_mut(), 64, &mut solver);
         let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
         let out = Mutex::new(Vec::new());

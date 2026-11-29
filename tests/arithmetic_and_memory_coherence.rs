@@ -16,7 +16,7 @@ fn info() -> SourceLoc {
     SourceLoc::unknown()
 }
 #[test]
-fn review37_constrained_write_read_coherence() {
+fn constrained_write_read_coherence() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let mut mismatches = vec![];
     for sw in [false, true] {
@@ -52,7 +52,7 @@ fn review37_constrained_write_read_coherence() {
     assert!(mismatches.is_empty(), "写入0xa5后仍可读出0x42：(符号写,符号读)={mismatches:?}");
 }
 #[test]
-fn review37_abs_min_differential() {
+fn abs_min_differential() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut s = Solver::<B129>::new(&ctx);
@@ -67,7 +67,7 @@ fn review37_abs_min_differential() {
     assert!(matches!(concrete, Err(ExecError::Overflow)), "具体 MIN 的绝对值不可表示，应返回 Overflow");
 }
 #[test]
-fn review37_b129_arithmetic_differential() {
+fn b129_arithmetic_differential() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut s = Solver::<B129>::new(&ctx);
@@ -101,7 +101,7 @@ fn review37_b129_arithmetic_differential() {
     }
 }
 #[test]
-fn review37_set_slice_integer_empty_boundary() {
+fn set_slice_integer_empty_boundary() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut s = Solver::<B129>::new(&ctx);
@@ -116,7 +116,7 @@ fn review37_set_slice_integer_empty_boundary() {
     }
 }
 #[test]
-fn review37_shadowed_generator_does_not_block_array_reads() {
+fn shadowed_generator_does_not_block_array_reads() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut s = Solver::<B64>::new(&ctx);
@@ -138,7 +138,7 @@ fn review37_shadowed_generator_does_not_block_array_reads() {
         .unwrap());
 }
 #[test]
-fn review37_fp_from_integer_preserves_target_format() {
+fn fp_from_integer_preserves_target_format() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut s = Solver::<B129>::new(&ctx);
@@ -169,7 +169,7 @@ fn review37_fp_from_integer_preserves_target_format() {
     assert!(wrong.is_empty(), "2049可由fp32/64/128精确表示，实际却按fp16截断成2048：{wrong:?}");
 }
 #[test]
-fn review37_shadowed_generator_end_to_end_preserves_paths() {
+fn shadowed_generator_end_to_end_preserves_paths() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     use isla_lib::executor::{start_multi, ExecutionLimits, Run, TaskId, TaskState};
     use isla_lib::ir::{Exp as IrExp, Loc, SharedState, Symtab, UVal, RETURN};
@@ -179,7 +179,7 @@ fn review37_shadowed_generator_end_to_end_preserves_paths() {
     for workers in [0, 1, 4] {
         for merge in [false, true] {
             let mut symtab = Symtab::new();
-            let function = symtab.intern("zreview37");
+            let function = symtab.intern("zshadowed_generator");
             let addr = symtab.intern("zaddress");
             let shared = SharedState::<B64>::empty(symtab);
             let instrs = vec![
@@ -263,7 +263,7 @@ fn review37_shadowed_generator_end_to_end_preserves_paths() {
     );
 }
 #[test]
-fn review37_diamond_extremes_preserve_values_and_register_dependencies() {
+fn diamond_extremes_preserve_values_and_register_dependencies() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     use isla_lib::executor::{start_single, ExecutionLimits, Run, TaskId, TaskState};
     use isla_lib::ir::{Exp as IrExp, Loc, SharedState, Symtab, UVal, RETURN};
@@ -273,7 +273,7 @@ fn review37_diamond_extremes_preserve_values_and_register_dependencies() {
         for name in ["_TLB", "core_TLB", "_TLB_cache", "rdata"] {
             for (merge, filtered) in [(false, false), (true, false), (false, true), (true, true)] {
                 let mut symtab = Symtab::new();
-                let function = symtab.intern("zreview37_diamond");
+                let function = symtab.intern("zdiamond_extremes");
                 let encoded = isla_lib::zencode::encode(name);
                 let reg = symtab.intern(&encoded);
                 let flag = symtab.intern("zflag");

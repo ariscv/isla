@@ -424,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn predict_a1_缺省精确计算超过旧分量上限() {
+    fn predict_缺省精确计算超过旧分量上限() {
         use Formula::*;
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
@@ -442,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn predict_a1_精确结果超出浮点范围仍返回字符串() {
+    fn predict_精确结果超出浮点范围仍返回字符串() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);

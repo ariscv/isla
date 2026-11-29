@@ -15,7 +15,7 @@ fn loop_control_finished_and_foreach_use_only_the_bound() {
     let finished = name(3);
     let read = name(4);
     let loc = SourceLoc::unknown();
-    // 与 L2 一样，两臂先改下标或 finished，再由 finished 决定是否回边。
+    // 两臂先改下标或 finished，再由 finished 决定是否回边。
     let repeat: Vec<Instr<Name, B64>> = vec![
         Instr::Init(i, Ty::I64, Exp::I64(0), loc),
         Instr::Init(finished, Ty::Bool, Exp::Bool(false), loc),

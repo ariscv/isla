@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""E2 四场景闭环及逐字段验收；硬件始终只有一个八路池。"""
+"""核对四个符号前态场景的闭环输出。硬件使用一个八路池。"""
 import argparse
 from collections import Counter, defaultdict
 import json
@@ -8,8 +8,8 @@ from pathlib import Path
 import subprocess
 import time
 
-from step5_evaluate import compress_logs
-from step5_validate import canonical, lines, validate
+from evaluate_feedback import compress_logs
+from validate_corpus_feedback import canonical, lines, validate
 
 SCENARIOS = ('sv39-store', 'sv39-load', 'sv48-store', 'sv48-load')
 

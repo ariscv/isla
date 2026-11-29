@@ -1,7 +1,7 @@
-//! P2（plan-bughunt 编码维度预分片）：`[[encoding_slices]]` 的维度表、分片
+//! `[[encoding_slices]]` 的维度表、分片
 //! 枚举与编码构造。
 //!
-//! 整片自由求解从未选中具体编码（B3 归因：51 例 VSSEG 无一产出 vsseg3e32，
+//! 整片自由求解从未选中具体编码（51 例 VSSEG 无一产出 vsseg3e32，
 //! #6475 确定性 abort 因此漏掉；VLX/VSX 整片 3600s 超时零产物）。本模块把
 //! clause 载荷元组的编码维度（nf×eew×mop…）按维度表展开为钉死编码字段的
 //! 求解批：每片构造具体 Ctor 经 zencdec_forwards 求编码，复用

@@ -1,4 +1,4 @@
-"""E2 接线必须保留符号前态，并重新生成属于本场景的编码对照。"""
+"""符号前态配置保留约束并按场景重新生成编码对照。"""
 import json
 from pathlib import Path
 import sys
@@ -10,15 +10,15 @@ sys.path.insert(0, str(ROOT / 'tools/fuzz'))
 
 
 class E2CampaignTests(unittest.TestCase):
-    def test_four_scenarios_use_e2_templates_and_controls(self):
-        import e2_campaign
+    def test_four_scenarios_use_symbolic_prestate_and_encoding_controls(self):
+        import symbolic_prestate_campaign
         experiment = ROOT.parent / 'isla-sym-config/output/fuzz-step6a'
         source = ROOT.parent / 'replay-p0/output/ecfg4b'
         for scene, count in [('sv39-load', 1359), ('sv39-store', 609),
                              ('sv48-load', 2074), ('sv48-store', 958)]:
             with self.subTest(scene=scene), tempfile.TemporaryDirectory() as temporary:
                 out = Path(temporary)
-                command, corpus, controls = e2_campaign.prepare(
+                command, corpus, controls = symbolic_prestate_campaign.prepare(
                     ROOT, experiment, source, scene, out, 1, 12)
                 self.assertEqual(len(corpus.read_text().splitlines()), count)
                 self.assertEqual(command[command.index('-C')+1], str(
@@ -39,5 +39,5 @@ class E2CampaignTests(unittest.TestCase):
                     self.assertEqual(status & 0xfffffffffff3ffff, 0xa00000000)
                 first = [(out/name).read_bytes() for name in ('controls.json', 'control-inputs.jsonl')]
                 with tempfile.TemporaryDirectory() as second:
-                    e2_campaign.prepare(ROOT, experiment, source, scene, Path(second), 1, 12)
+                    symbolic_prestate_campaign.prepare(ROOT, experiment, source, scene, Path(second), 1, 12)
                     self.assertEqual(first, [(Path(second)/name).read_bytes() for name in ('controls.json', 'control-inputs.jsonl')])

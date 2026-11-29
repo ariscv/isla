@@ -4979,9 +4979,12 @@ mod tests {
     mod platform_primops_tests;
     // dc76449 固定的 IR 契约：@unsigned/@signed 参数是目标机器整数位宽（64），
     // 源位宽由操作数决定；宽输入、负数与溢出测试不能将源位宽传作该参数。
+    mod address_projection_and_write_domains_tests;
     mod boundary_regression_tests;
     mod cow_tests;
+    mod ctor_and_address_split_tests;
     mod merge_history_tests;
+    mod merged_read_and_ifetch_tests;
     mod nested_enum_tests;
     mod nested_merge_failure_tests;
     mod read_size_tests;
@@ -4992,21 +4995,18 @@ mod tests {
     mod region_measurement_tests;
     mod region_memory_write_tests;
     mod region_merge_tests;
-    mod review27_tests;
-    mod review28_tests;
-    mod review29_tests;
-    mod review30_tests;
-    mod review31_tests;
-    mod review32_tests;
-    mod review33_tests;
-    mod review35_tests;
+    mod region_priority_and_ctor_errors_tests;
+    mod region_reads_and_sparse_candidates_tests;
+    mod register_vector_and_wide_arithmetic_tests;
     mod slice_endpoint_tests;
     mod symbolic_ctor_unwrap_tests;
     mod symbolic_finite_domain_tests;
     mod task_queue_tests;
     mod union_vector_tests;
+    mod wide_address_and_monomorphization_tests;
+    mod wide_read_and_candidate_correlation_tests;
 
-    mod review26_tests {
+    mod merge_wide_address_and_value_tests {
         use super::*;
 
         #[test]
@@ -5249,7 +5249,7 @@ mod tests {
             }
         }
     }
-    mod review25_tests {
+    mod memory_access_length_retry_tests {
         use super::*;
 
         #[test]
@@ -5502,7 +5502,7 @@ mod tests {
             assert!(observed.iter().all(|(_, count)| *count > 0), "合法访存路径因合并丢失：{observed:?}");
         }
     }
-    mod review24_tests {
+    mod address_bounds_and_event_filtering_tests {
         use super::*;
 
         #[test]
@@ -5784,7 +5784,7 @@ mod tests {
             eprintln!("特殊寄存器轨迹：{observations:?}");
         }
     }
-    mod review23_tests {
+    mod address_retry_and_read_trace_tests {
         use super::*;
 
         #[test]
@@ -5795,7 +5795,7 @@ mod tests {
                 Region::Concrete(0..1, Arc::new(HashMap::from([(0, 42)]))),
                 Region::Excluded(0..1),
                 Region::Constrained(0..1, Arc::new(|solver| solver.define_bitvector(smtlib::bits64(42, 8), info()))),
-                Region::Custom(0..1, Box::new(super::review15_tests::AuditDevice { value: 42 })),
+                Region::Custom(0..1, Box::new(super::merged_memory_and_wide_slice_tests::AuditDevice { value: 42 })),
                 Region::SymbolicCode(0..1),
                 Region::Symbolic(0..1),
             ];
@@ -5902,7 +5902,7 @@ mod tests {
             let mut observations = Vec::new();
             for enabled in [false, true] {
                 let mut shared = empty_shared_state();
-                let reg = shared.symtab.intern("zreview23_reg");
+                let reg = shared.symtab.intern("zrepeated_read_reg");
                 let cond = test_name(580);
                 let value = test_name(581);
                 let mut frame = make_frame(vec![
@@ -5943,7 +5943,7 @@ mod tests {
             let mut observations = Vec::new();
             for enabled in [false, true] {
                 let mut shared = empty_shared_state();
-                let reg = shared.symtab.intern("zreview23_fresh");
+                let reg = shared.symtab.intern("zfirst_read_reg");
                 let cond = test_name(580);
                 let value = test_name(581);
                 let mut frame = make_frame(vec![
@@ -6162,7 +6162,7 @@ mod tests {
         }
     }
 
-    mod review22_tests {
+    mod operand_cache_and_index_retry_tests {
         use super::*;
 
         #[test]
@@ -6305,7 +6305,7 @@ mod tests {
                     for reverse in [false, true] {
                         for enabled in [false, true] {
                             let mut shared = SharedState::<B129>::empty(Symtab::new());
-                            let function = shared.symtab.intern("zreview22_idx");
+                            let function = shared.symtab.intern("zregister_index_retry");
                             let cond = shared.symtab.intern("zcond22");
                             let index = shared.symtab.intern("zindex22");
                             let regs = [shared.symtab.intern("zr0_22"), shared.symtab.intern("zr1_22")];
@@ -6479,7 +6479,7 @@ mod tests {
         }
     }
 
-    mod review21_tests {
+    mod integer_overflow_and_register_index_tests {
         use super::*;
         use crate::bitvector::b129::B129;
 
@@ -6559,7 +6559,7 @@ mod tests {
                     let ctx = Context::new(Config::new());
                     let mut solver = Solver::<B129>::new(&ctx);
                     let mut shared = SharedState::<B129>::empty(Symtab::new());
-                    let f = shared.symtab.intern("zreview21_indices");
+                    let f = shared.symtab.intern("zbounded_register_indices");
                     let regs = [shared.symtab.intern("zr0"), shared.symtab.intern("zr1")];
                     let instrs = Box::leak(vec![Instr::End].into_boxed_slice());
                     let mut frame = LocalFrame::new(f, &[], &Ty::Unit, None, instrs);
@@ -6638,7 +6638,7 @@ mod tests {
         }
 
         #[test]
-        fn review21_symbolic_unsigned_overflow() {
+        fn symbolic_unsigned_overflow() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B129>::new(&ctx);
@@ -6660,7 +6660,7 @@ mod tests {
         }
 
         #[test]
-        fn review21_symbolic_signed_overflow() {
+        fn symbolic_signed_overflow() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B129>::new(&ctx);
@@ -6677,12 +6677,12 @@ mod tests {
         }
 
         #[test]
-        fn review21_merged_overflow_path() {
+        fn merged_overflow_path() {
             for width in [65, 128, 129] {
                 for signed in [false, true] {
                     for merge in [false, true] {
                         let mut shared = SharedState::<B129>::empty(Symtab::new());
-                        let f = shared.symtab.intern("zreview21");
+                        let f = shared.symtab.intern("zwide_integer_case");
                         let cond = shared.symtab.intern("zcond");
                         let bits = shared.symtab.intern("zbits");
                         let left = shared.symtab.intern("zleft");
@@ -6752,7 +6752,7 @@ mod tests {
         }
 
         #[test]
-        fn review21_concrete_register_index_out_of_bounds() {
+        fn concrete_register_index_out_of_bounds() {
             let mut bad = Vec::new();
             for write in [false, true] {
                 crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -6797,14 +6797,14 @@ mod tests {
         }
 
         #[test]
-        fn review21_wide_concrete_register_index() {
+        fn wide_concrete_register_index() {
             let mut bad = Vec::new();
             for write in [false, true] {
                 crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
                 let ctx = Context::new(Config::new());
                 let mut solver = Solver::<B129>::new(&ctx);
                 let mut shared = SharedState::<B129>::empty(Symtab::new());
-                let f = shared.symtab.intern("zreview21");
+                let f = shared.symtab.intern("zwide_integer_case");
                 let regs = [shared.symtab.intern("zr0"), shared.symtab.intern("zr1")];
                 let instrs = Box::leak(vec![Instr::End].into_boxed_slice());
                 let mut frame = LocalFrame::new(f, &[], &Ty::Unit, None, instrs);
@@ -6846,7 +6846,7 @@ mod tests {
         }
 
         #[test]
-        fn review21_wide_conversion_equality() {
+        fn wide_conversion_equality() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B129>::new(&ctx);
@@ -6858,9 +6858,9 @@ mod tests {
         }
 
         #[test]
-        fn review21_free_multi_register_index() {
+        fn free_multi_register_index() {
             let mut shared = empty_shared_state();
-            let f = shared.symtab.intern("zreview21_free");
+            let f = shared.symtab.intern("zfree_register_index");
             let index = shared.symtab.intern("zindex");
             let refs = shared.symtab.intern("zrefs");
             let regs = [shared.symtab.intern("zr0"), shared.symtab.intern("zr1")];
@@ -6901,7 +6901,7 @@ mod tests {
         }
 
         #[test]
-        fn review21_wide_conversion_consumer() {
+        fn wide_conversion_consumer() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B129>::new(&ctx);
@@ -6931,7 +6931,7 @@ mod tests {
         }
     }
 
-    mod review20_tests {
+    mod wide_conversion_and_register_vector_tests {
         use super::*;
         use crate::bitvector::b129::B129;
 
@@ -7231,7 +7231,9 @@ mod tests {
                     let mut shared = empty_shared_state();
                     let mut frame = make_frame(vec![Instr::End]);
                     let regs: Vec<_> = (0..count)
-                        .map(|index| shared.symtab.intern(Box::leak(format!("zreview20_reg{index}").into_boxed_str())))
+                        .map(|index| {
+                            shared.symtab.intern(Box::leak(format!("zwide_index_reg{index}").into_boxed_str()))
+                        })
                         .collect();
                     for reg in &regs {
                         frame.regs_mut().insert(*reg, false, UVal::Init(Val::Bits(B64::new(42, 8))));
@@ -7302,16 +7304,16 @@ mod tests {
         }
     }
 
-    mod review19_tests {
+    mod singleton_and_wide_monomorphization_tests {
         use super::*;
 
         #[test]
-        fn review19_singleton_mixed_index_keeps_zero_candidate() {
+        fn singleton_mixed_index_keeps_zero_candidate() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
             let mut shared = empty_shared_state();
-            let reg = shared.symtab.intern("zreview19_singleton");
+            let reg = shared.symtab.intern("zsingleton_read_reg");
             let mut frame = make_frame(vec![Instr::End]);
             frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B64::new(42, 8))));
             let choice = solver.declare_const(smtlib::Ty::Bool, info());
@@ -7339,12 +7341,12 @@ mod tests {
         }
 
         #[test]
-        fn review19_singleton_write_mixed_index_keeps_zero_candidate() {
+        fn singleton_write_mixed_index_keeps_zero_candidate() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
             let mut shared = empty_shared_state();
-            let reg = shared.symtab.intern("zreview19_singleton_write");
+            let reg = shared.symtab.intern("zsingleton_write_reg");
             let mut frame = make_frame(vec![Instr::End]);
             frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B64::new(42, 8))));
             let choice = solver.declare_const(smtlib::Ty::Bool, info());
@@ -7378,7 +7380,7 @@ mod tests {
         }
 
         #[test]
-        fn review19_proven_i128_completion_keeps_free_variable_symbolic() {
+        fn proven_i128_completion_keeps_free_variable_symbolic() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
@@ -7392,7 +7394,7 @@ mod tests {
         }
 
         #[test]
-        fn review19_wide_anybits_monomorphize() {
+        fn wide_anybits_monomorphize() {
             use crate::bitvector::b129::B129;
             let bits = test_name(1901);
             let instrs = Box::leak(
@@ -7434,7 +7436,7 @@ mod tests {
         }
 
         #[test]
-        fn review19_wide_unassigned_monomorphize() {
+        fn wide_unassigned_monomorphize() {
             use crate::bitvector::b129::B129;
             let bits = test_name(1902);
             let instrs = Box::leak(
@@ -7470,7 +7472,7 @@ mod tests {
         }
 
         #[test]
-        fn review19_wide_anybits_after_diamond() {
+        fn wide_anybits_after_diamond() {
             use crate::bitvector::b129::B129;
             for enabled in [false, true] {
                 let branch = test_name(1910);
@@ -7512,7 +7514,7 @@ mod tests {
         }
     }
 
-    mod review18_tests {
+    mod guarded_vector_and_ctor_access_tests {
         use super::*;
 
         #[test]
@@ -8039,11 +8041,11 @@ mod tests {
             }
         }
     }
-    mod review17_tests {
+    mod slice_ifetch_and_model_tests {
         use super::*;
 
         #[test]
-        fn review17_subrange_all_representations() {
+        fn subrange_all_representations() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
@@ -8076,7 +8078,7 @@ mod tests {
         }
 
         #[test]
-        fn review17_symbolic_code_ifetch() {
+        fn symbolic_code_ifetch() {
             for enabled in [false, true] {
                 let branch = test_name(490);
                 let addr = test_name(491);
@@ -8119,7 +8121,7 @@ mod tests {
         }
 
         #[test]
-        fn review17_ifetch_region_dispatch() {
+        fn ifetch_region_dispatch() {
             for enabled in [false, true] {
                 for (other, expected) in
                     [(0x3004, vec![true, true]), (0x4000, vec![true, true]), (0x5000, vec![false, true])]
@@ -8168,7 +8170,7 @@ mod tests {
         }
 
         #[test]
-        fn review17_hex_machine_integer_width() {
+        fn hex_machine_integer_width() {
             for enabled in [false, true] {
                 let branch = test_name(490);
                 let bits = test_name(491);
@@ -8209,7 +8211,7 @@ mod tests {
         }
 
         #[test]
-        fn review17_float_bitvector_shift_category() {
+        fn float_bitvector_shift_category() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<crate::bitvector::b129::B129>::new(&ctx);
@@ -8269,7 +8271,7 @@ mod tests {
         }
 
         #[test]
-        fn review17_subrange_bounds() {
+        fn subrange_bounds() {
             for enabled in [false, true] {
                 let branch = test_name(490);
                 let bits = test_name(491);
@@ -8302,7 +8304,7 @@ mod tests {
         }
 
         #[test]
-        fn review17_mixed_bits_string_representation() {
+        fn mixed_bits_string_representation() {
             for name in ["string_of_bits", "decimal_string_of_bits"] {
                 for enabled in [false, true] {
                     let branch = test_name(490);
@@ -8362,7 +8364,7 @@ mod tests {
         }
 
         #[test]
-        fn review17_boolean_trace_result_collector() {
+        fn boolean_trace_result_collector() {
             for enabled in [false, true] {
                 let branch = test_name(490);
                 let frame = make_frame(vec![
@@ -8419,10 +8421,10 @@ mod tests {
         }
 
         #[test]
-        fn review17_initial_register_model_materialization() {
+        fn initial_register_model_materialization() {
             for enabled in [false, true] {
                 let mut shared = empty_shared_state();
-                let reg = shared.symtab.intern("zreview17_output");
+                let reg = shared.symtab.intern("zmodel_output");
                 let branch = test_name(490);
                 let mut frame = make_frame(vec![
                     Instr::Decl(branch, Ty::Bool, info()),
@@ -8463,7 +8465,7 @@ mod tests {
             }
         }
     }
-    mod review16_tests {
+    mod memory_dispatch_and_value_conversion_tests {
         use super::*;
 
         #[test]
@@ -8851,7 +8853,7 @@ mod tests {
             }
         }
     }
-    mod review15_tests {
+    mod merged_memory_and_wide_slice_tests {
         use super::*;
 
         #[derive(Clone)]
@@ -9137,7 +9139,7 @@ mod tests {
         }
     }
 
-    mod review15_boundary_tests {
+    mod aliased_register_write_tests {
         use super::*;
 
         #[test]
@@ -9182,7 +9184,7 @@ mod tests {
         }
     }
 
-    mod review14_tests {
+    mod merged_length_and_index_retry_tests {
         #[test]
         fn memory_read_bitvector_category_survives_checkpoint() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -9562,7 +9564,7 @@ mod tests {
         }
     }
 
-    mod review13_tests {
+    mod merged_value_retry_and_control_tests {
         use super::*;
 
         #[test]
@@ -9793,7 +9795,7 @@ mod tests {
         fn check_concrete_register_observer(observer: &str) {
             for enabled in [false, true] {
                 let mut shared = empty_shared_state();
-                let reg = shared.symtab.intern("zreview13_observed_register");
+                let reg = shared.symtab.intern("zobserved_register");
                 let branch = test_name(320);
                 let data = test_name(321);
                 let mut instrs = vec![
@@ -10138,7 +10140,7 @@ mod tests {
         }
     }
 
-    mod review12_tests {
+    mod primop_retry_and_slice_tests {
         use super::*;
 
         fn slice_program(enabled: bool) {
@@ -10570,7 +10572,7 @@ mod tests {
         fn nested_vector_access_after_merge() {
             for enabled in [false, true] {
                 let mut shared = empty_shared_state();
-                let vector = shared.symtab.intern("zreview12_nested_vector");
+                let vector = shared.symtab.intern("znested_vector");
                 let branch = test_name(310);
                 let data = test_name(311);
                 let index = test_name(312);
@@ -10706,7 +10708,7 @@ mod tests {
         fn pc_limit_after_merge() {
             for enabled in [false, true] {
                 let mut shared = empty_shared_state();
-                let pc = shared.symtab.intern("zreview12_pc");
+                let pc = shared.symtab.intern("zannounce_pc");
                 let branch = test_name(310);
                 let mut frame = make_frame(vec![
                     Instr::Decl(branch, Ty::Bool, info()),
@@ -10814,10 +10816,10 @@ mod tests {
         }
     }
 
-    mod review11_tests {
+    mod bitvector_boundaries_tests {
 
         #[test]
-        fn review11_conversion_range_forks() {
+        fn conversion_range_forks() {
             for (name, width) in [("sail_unsigned", 128), ("sail_unsigned", 129), ("sail_signed", 129)] {
                 let data = test_name(303);
                 let unary = crate::primop::unary_primops::<B64>();
@@ -10845,7 +10847,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_integer_slice_result_category() {
+        fn integer_slice_result_category() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
@@ -10864,7 +10866,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_bit_access_original_index_bounds() {
+        fn bit_access_original_index_bounds() {
             for mixed in [false, true] {
                 crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
                 let ctx = Context::new(Config::new());
@@ -10892,7 +10894,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_slice_indices_do_not_wrap() {
+        fn slice_indices_do_not_wrap() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
@@ -10920,7 +10922,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_bitvector_categories_and_replay() {
+        fn bitvector_categories_and_replay() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B129>::new(&ctx);
@@ -10971,7 +10973,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_zero_width_operations() {
+        fn zero_width_operations() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
@@ -10990,7 +10992,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_equality_width_matrix() {
+        fn equality_width_matrix() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
@@ -11028,7 +11030,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_signed_129_boundaries() {
+        fn signed_129_boundaries() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B129>::new(&ctx);
@@ -11043,7 +11045,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_ctz_width_boundaries() {
+        fn ctz_width_boundaries() {
             for width in [0, 1, 8, 64, 128, 129] {
                 assert_eq!(B129::zeros(width).trailing_zeros(), width);
             }
@@ -11051,7 +11053,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_run_loop_narrow_overflow() {
+        fn run_loop_narrow_overflow() {
             for enabled in [false, true] {
                 let cond = test_name(300);
                 let data = test_name(301);
@@ -11084,7 +11086,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_unsigned_mixed_128() {
+        fn unsigned_mixed_128() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B129>::new(&ctx);
@@ -11117,7 +11119,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_ctz_b129_zero() {
+        fn ctz_b129_zero() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B129>::new(&ctx);
@@ -11144,7 +11146,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_empty_shift_amount() {
+        fn empty_shift_amount() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
@@ -11168,7 +11170,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_zero_width_add_int() {
+        fn zero_width_add_int() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
@@ -11194,7 +11196,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_narrow_overflow() {
+        fn narrow_overflow() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
@@ -11218,7 +11220,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_different_width_equality() {
+        fn different_width_equality() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
@@ -11244,7 +11246,7 @@ mod tests {
         use crate::bitvector::b129::B129;
 
         #[test]
-        fn review11_bitvector_category_after_not() {
+        fn bitvector_category_after_not() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B129>::new(&ctx);
@@ -11280,7 +11282,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_merged_129_unsigned() {
+        fn merged_129_unsigned() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B129>::new(&ctx);
@@ -11303,7 +11305,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_merged_129_signed() {
+        fn merged_129_signed() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B129>::new(&ctx);
@@ -11324,10 +11326,10 @@ mod tests {
         }
 
         #[test]
-        fn review11_write_read_interleaving() {
+        fn write_read_interleaving() {
             let mut shared = empty_shared_state();
-            let written = shared.symtab.intern("zreview11_written");
-            let read = shared.symtab.intern("zreview11_read");
+            let written = shared.symtab.intern("zinterleaved_write");
+            let read = shared.symtab.intern("zinterleaved_read");
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
@@ -11369,7 +11371,7 @@ mod tests {
         }
 
         #[test]
-        fn review11_bit_access_large_index() {
+        fn bit_access_large_index() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
@@ -11395,10 +11397,10 @@ mod tests {
             assert!(result.is_err());
         }
     }
-    mod review10_tests {
+    mod merged_consumer_and_observation_tests {
         use super::*;
         #[test]
-        fn review10_b129_integer_arithmetic_variants() {
+        fn b129_integer_arithmetic_variants() {
             use crate::bitvector::b129::B129;
             for op in ["add_bits_int", "sub_bits_int"] {
                 for number in [i128::MIN, -1, 0, 1, i128::MAX] {
@@ -11434,7 +11436,7 @@ mod tests {
         }
 
         #[test]
-        fn review10_signed_conversion_preserves_negative_shift() {
+        fn signed_conversion_preserves_negative_shift() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
@@ -11453,7 +11455,7 @@ mod tests {
         }
 
         #[test]
-        fn review10_bitvector_category_survives_checkpoint_and_rollback() {
+        fn bitvector_category_survives_checkpoint_and_rollback() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
@@ -11476,7 +11478,7 @@ mod tests {
         }
 
         #[test]
-        fn review10_vector_index_domain_and_out_of_bounds() {
+        fn vector_index_domain_and_out_of_bounds() {
             let access = *crate::primop::binary_primops::<B64>().get("vector_access").unwrap();
             for len in [2, 3] {
                 crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -11509,7 +11511,7 @@ mod tests {
         }
 
         #[test]
-        fn review10_different_register_read_order_rejects_merge() {
+        fn different_register_read_order_rejects_merge() {
             let mut shared = empty_shared_state();
             let left = shared.symtab.intern("zreview_read_left");
             let right = shared.symtab.intern("zreview_read_right");
@@ -11545,7 +11547,7 @@ mod tests {
         }
 
         #[test]
-        fn current_review_structured_vector_access() {
+        fn structured_vector_access() {
             for enabled in [false, true] {
                 let mut shared = empty_shared_state();
                 let cond = shared.symtab.intern("zreview_cond");
@@ -11589,7 +11591,7 @@ mod tests {
         }
 
         #[test]
-        fn current_review_symbolic_ctor_model() {
+        fn symbolic_ctor_model() {
             let shared = empty_shared_state();
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
@@ -11622,7 +11624,7 @@ mod tests {
                 merge_region_for_test(cond, 3, &mut frame, &shared, &mut solver, info(), None, None).unwrap(),
                 Some(4)
             );
-            // F4：实际区域合并后的 SymbolicCtor 必须能按模型具体化。
+            // 实际区域合并后的 SymbolicCtor 必须能按模型具体化。
             let UVal::Init(value) = &frame.vars()[&RETURN] else { panic!("合并返回值必须已初始化") };
             assert_eq!(solver.check_sat(info()), crate::smt::SmtResult::Sat);
             let mut model = Model::new(&solver);
@@ -11633,7 +11635,7 @@ mod tests {
         }
 
         #[test]
-        fn current_review_b129_add_after_merge() {
+        fn b129_add_after_merge() {
             use crate::bitvector::b129::B129;
             let shared = SharedState::<B129>::empty(Symtab::new());
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -11684,7 +11686,7 @@ mod tests {
         }
 
         #[test]
-        fn current_review_arith_bit_shift_after_merge() {
+        fn arith_bit_shift_after_merge() {
             for enabled in [false, true] {
                 let cond = test_name(200);
                 let amount = test_name(201);
@@ -11717,7 +11719,7 @@ mod tests {
         }
 
         #[test]
-        fn current_review_disjoint_reads() {
+        fn disjoint_reads() {
             let mut shared = empty_shared_state();
             let left = shared.symtab.intern("zreview_left");
             let right = shared.symtab.intern("zreview_right");
@@ -11752,7 +11754,7 @@ mod tests {
         }
 
         #[test]
-        fn current_review_register_order() {
+        fn register_order() {
             let mut shared = empty_shared_state();
             let left = shared.symtab.intern("zreview_left");
             let right = shared.symtab.intern("zreview_right");
@@ -11796,7 +11798,7 @@ mod tests {
         }
 
         #[test]
-        fn current_review_model_value_must_belong_to_merged_paths() {
+        fn model_value_must_belong_to_merged_paths() {
             let shared = empty_shared_state();
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
@@ -11827,7 +11829,7 @@ mod tests {
         }
 
         #[test]
-        fn current_review_intrinsic_control_dependency() {
+        fn intrinsic_control_dependency() {
             let mut shared = empty_shared_state();
             let reg = shared.symtab.intern("zreview_input");
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -11872,7 +11874,7 @@ mod tests {
         }
 
         #[test]
-        fn current_review_pow_exp_complexity() {
+        fn pow_exp_complexity() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
@@ -11897,7 +11899,7 @@ mod tests {
         }
 
         #[test]
-        fn current_review_vector_access_bounds() {
+        fn vector_access_bounds() {
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::<B64>::new(&ctx);
@@ -11927,7 +11929,7 @@ mod tests {
         }
 
         #[test]
-        fn current_review_trace_definition_read_order() {
+        fn trace_definition_read_order() {
             let mut shared = empty_shared_state();
             let reg = shared.symtab.intern("zreview_input");
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -11982,7 +11984,7 @@ mod tests {
         }
 
         #[test]
-        fn current_review_unsigned_representable_129() {
+        fn unsigned_representable_129() {
             use crate::bitvector::b129::B129;
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
@@ -11996,7 +11998,7 @@ mod tests {
         }
 
         #[test]
-        fn current_review_footprint_collector_boolean_phi() {
+        fn footprint_collector_boolean_phi() {
             for enabled in [false, true] {
                 let shared = empty_shared_state();
                 let cond = test_name(200);
@@ -12019,7 +12021,7 @@ mod tests {
         }
 
         #[test]
-        fn current_review_undefined_bitvector_finite_length() {
+        fn undefined_bitvector_finite_length() {
             for enabled in [false, true] {
                 let cond = test_name(200);
                 let byte = test_name(201);
@@ -12052,7 +12054,7 @@ mod tests {
         }
 
         #[test]
-        fn current_review_arith_unsigned_128_count_changes_direction() {
+        fn arith_unsigned_128_count_changes_direction() {
             use crate::bitvector::b129::B129;
             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             let ctx = Context::new(Config::new());
@@ -12080,7 +12082,7 @@ mod tests {
             assert_eq!(query, crate::smt::SmtResult::Unsat);
         }
     }
-    mod review8_tests {
+    mod merge_primop_and_trace_tests {
         use super::*;
 
         // 保留未合流行为与合流行为的差分证据。
@@ -13171,7 +13173,7 @@ fn zrX(z3zE1756) {
 }
 "#;
 
-    /// W17（S2 spike）：复刻 rv64d.ir 的 PMA 匹配链最小形状——
+    /// 复刻 rv64d.ir 的 PMA 匹配链最小形状——
     /// `register zpma_regions : %list(%struct)` + `@is_empty/@hd/@tl` 遍历 +
     /// 字段访问 + `zrange_subset`（bv 加减 + 无符号比较）逐字复制自
     /// rv64d.ir:9997（zrange_subset）与 rv64d.ir:7988（`<=u`），用于验证
@@ -15761,7 +15763,7 @@ fn zcaller(za, zb) {
         assert!(results.iter().all(Result::is_ok));
     }
 
-    /// W17（S2 spike）：含 Symbolic 字段（zsizze）的 Struct 装进 List 写入
+    /// 含 Symbolic 字段（zsizze）的 Struct 装进 List 写入
     /// 寄存器 zpma_regions（defaults 路径，与 initialize_register 相同的
     /// UVal::Init 注入），执行 zspike_match 验证三点：
     /// 1. plausible 放行（形状检查不拒嵌套 Symbolic）；
@@ -16498,7 +16500,7 @@ fn zmemreadfork(zu) {
         }
     }
 
-    mod review9_tests {
+    mod shift_ctor_and_vector_tests {
         use super::*;
 
         #[test]
@@ -17036,7 +17038,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review7_unsigned_128_preserves_nonnegative() {
+    fn unsigned_128_preserves_nonnegative() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
@@ -17056,7 +17058,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review7_slice_machine_index_width() {
+    fn slice_machine_index_width() {
         for enabled in [false, true] {
             let cond = test_name(180);
             let index = test_name(181);
@@ -17092,7 +17094,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review7_retry_preserves_finite_operand() {
+    fn retry_preserves_finite_operand() {
         for stored in [true, false] {
             let zeros = *crate::primop::unary_primops::<B64>().get("zeros").unwrap();
             let mut shared = empty_shared_state();
@@ -17188,7 +17190,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review7_vector_update_i64_index() {
+    fn vector_update_i64_index() {
         for enabled in [false, true] {
             let mut shared = empty_shared_state();
             let cond = shared.symtab.intern("zcond");
@@ -17222,7 +17224,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review7_dynamic_length_slice() {
+    fn dynamic_length_slice() {
         for consumer in ["slice"] {
             for enabled in [false, true] {
                 let cond = test_name(160);
@@ -17311,7 +17313,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review7_pow_int_after_i64_merge() {
+    fn pow_int_after_i64_merge() {
         for consumer in ["pow_int"] {
             for enabled in [false, true] {
                 let cond = test_name(160);
@@ -17399,7 +17401,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review7_dynamic_length_missing_consumers() {
+    fn dynamic_length_missing_consumers() {
         for consumer in ["sail_truncate", "slice"] {
             for enabled in [false, true] {
                 let cond = test_name(160);
@@ -17488,7 +17490,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review6_i64_dynamic_length() {
+    fn i64_dynamic_length() {
         for consumer in [
             "zeros",
             "ones",
@@ -17587,7 +17589,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review6_constructor_dynamic_length() {
+    fn constructor_dynamic_length() {
         for enabled in [false, true] {
             let mut shared = empty_shared_state();
             let a = shared.symtab.intern("za");
@@ -17642,7 +17644,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review6_bits_dynamic_length() {
+    fn bits_dynamic_length() {
         for enabled in [false, true] {
             let cond = test_name(160);
             let bits = test_name(161);
@@ -17690,7 +17692,7 @@ fn zmemreadfork(zu) {
 
     // 第三轮审查反例：只写入临时副本。
     #[test]
-    fn review3_lazy_read_must_keep_identity() {
+    fn lazy_read_must_keep_identity() {
         let shared = empty_shared_state();
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -17729,7 +17731,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review3_live_out_declared_in_both_arms() {
+    fn live_out_declared_in_both_arms() {
         for enabled in [false, true] {
             let mut shared = empty_shared_state();
             let cond = shared.symtab.intern("zcond");
@@ -17758,7 +17760,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review3_first_enum_use_must_not_panic() {
+    fn first_enum_use_must_not_panic() {
         let enum_name = test_name(122);
         let shared =
             shared_state_from_defs(vec![crate::ir::Def::Enum(enum_name, vec![test_name(123), test_name(124)])]);
@@ -17780,7 +17782,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review3_successful_merge_must_preserve_register_reads() {
+    fn successful_merge_must_preserve_register_reads() {
         let mut shared = empty_shared_state();
         let reg = shared.symtab.intern("zregister");
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -17808,7 +17810,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review3_relaxed_register_must_keep_intermediate_writes() {
+    fn relaxed_register_must_keep_intermediate_writes() {
         let mut shared = empty_shared_state();
         let reg = shared.symtab.intern("zregister");
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -17859,7 +17861,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review3_merge_must_respect_depth_limit() {
+    fn merge_must_respect_depth_limit() {
         for enabled in [false, true] {
             let cond = test_name(127);
             let result = test_name(128);
@@ -18015,7 +18017,7 @@ fn zmemreadfork(zu) {
     #[test]
     fn diamond_simulation_rejects_memory_and_assertion_primops_before_execution() {
         // 迁移：内存继续预拒绝；assume/乐观断言按条件提交。
-        // 具体悲观断言与嵌套符号悲观断言的成功域见 region_merge_f2_* 对照测试。
+        // 具体悲观断言与嵌套符号悲观断言的成功域见 region_merge_* 对照测试。
         region_merge_tests::check_direct_memory_effect_rejection();
         region_merge_tests::region_merge_dead_arm_and_guarded_assume();
     }
@@ -18047,7 +18049,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review4_single_arm_live_out() {
+    fn single_arm_live_out() {
         for enabled in [false, true] {
             let mut shared = empty_shared_state();
             let cond = shared.symtab.intern("zcond");
@@ -18078,7 +18080,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review4_unequal_depth() {
+    fn unequal_depth() {
         for enabled in [false, true] {
             let cond = test_name(130);
             let instrs = vec![
@@ -18105,7 +18107,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review4_different_bit_widths() {
+    fn different_bit_widths() {
         for enabled in [false, true] {
             let cond = test_name(130);
             let result = test_name(131);
@@ -18132,7 +18134,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review4_field_read_accessor() {
+    fn field_read_accessor() {
         let mut shared = empty_shared_state();
         let reg = shared.symtab.intern("zreg");
         let field = shared.symtab.intern("zfield");
@@ -18168,7 +18170,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review4_lazy_register_read_taint() {
+    fn lazy_register_read_taint() {
         let mut shared = empty_shared_state();
         let reg = shared.symtab.intern("zreg");
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -18198,7 +18200,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review4_lazy_register_identity_and_asymmetry() {
+    fn lazy_register_identity_and_asymmetry() {
         for symmetric in [true, false] {
             let mut shared = empty_shared_state();
             let reg = shared.symtab.intern("zreg");
@@ -18237,7 +18239,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review4_enum_rollback_replay() {
+    fn enum_rollback_replay() {
         let enum_name = test_name(122);
         let shared =
             shared_state_from_defs(vec![crate::ir::Def::Enum(enum_name, vec![test_name(123), test_name(124)])]);
@@ -18255,7 +18257,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review5_dynamic_length() {
+    fn dynamic_length() {
         for enabled in [false, true] {
             let cond = test_name(140);
             let length = test_name(141);
@@ -18286,7 +18288,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review5_loop_history() {
+    fn loop_history() {
         for enabled in [false, true] {
             let cond = test_name(140);
             let rounds = test_name(141);
@@ -18325,7 +18327,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review5_unsigned_128_continuation() {
+    fn unsigned_128_continuation() {
         use crate::bitvector::b129::B129;
         let defs: &[crate::ir::Def<Name, B129>] = &[];
         let shared = SharedState::new(
@@ -18370,7 +18372,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review5_constructor_condition_truth_table() {
+    fn constructor_condition_truth_table() {
         use crate::smt::smtlib::Exp as SExp;
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -18380,7 +18382,7 @@ fn zmemreadfork(zu) {
         let b = solver.declare_const(smtlib::Ty::Bool, info());
         let tag_a = test_name(150);
         let tag_b = test_name(151);
-        // F4：路径合并复用既有构造子编码，判别值和载荷必须满足真值表。
+        // 路径合并复用既有构造子编码，判别值和载荷必须满足真值表。
         let ca = Val::Ctor(tag_a, Box::new(Val::Bits(B64::new(11, 64))));
         let cb = Val::Ctor(tag_b, Box::new(Val::Bits(B64::new(22, 64))));
         let sa = crate::primop_util::build_ite(
@@ -18442,7 +18444,7 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn review5_nary_register_history() {
+    fn nary_register_history() {
         let mut shared = empty_shared_state();
         let reg = shared.symtab.intern("zreg");
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);

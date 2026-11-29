@@ -49,10 +49,10 @@ fn 寄存器向量的合并写索引必须保留错误构造子解包路径() {
     let mut observations = Vec::new();
     for enabled in [false, true] {
         let mut shared = empty_shared_state();
-        let a = shared.symtab.intern("zreview33_write_A");
-        let b = shared.symtab.intern("zreview33_write_B");
-        let r0 = shared.symtab.intern("zreview33_write_r0");
-        let r1 = shared.symtab.intern("zreview33_write_r1");
+        let a = shared.symtab.intern("zvector_write_A");
+        let b = shared.symtab.intern("zvector_write_B");
+        let r0 = shared.symtab.intern("zvector_write_r0");
+        let r1 = shared.symtab.intern("zvector_write_r1");
         let condition = test_name(804);
         let index = test_name(805);
         let refs = test_name(806);
@@ -111,10 +111,10 @@ fn 寄存器向量的合并索引必须保留错误构造子解包路径() {
     let mut observations = Vec::new();
     for enabled in [false, true] {
         let mut shared = empty_shared_state();
-        let a = shared.symtab.intern("zreview33_A");
-        let b = shared.symtab.intern("zreview33_B");
-        let r0 = shared.symtab.intern("zreview33_r0");
-        let r1 = shared.symtab.intern("zreview33_r1");
+        let a = shared.symtab.intern("zvector_read_A");
+        let b = shared.symtab.intern("zvector_read_B");
+        let r0 = shared.symtab.intern("zvector_read_r0");
+        let r1 = shared.symtab.intern("zvector_read_r1");
         let condition = test_name(800);
         let index = test_name(801);
         let refs = test_name(802);
@@ -165,12 +165,12 @@ fn 寄存器向量的合并索引必须保留错误构造子解包路径() {
     );
 }
 
-fn review34_检查符号构造子解包(through_field: bool) {
+fn 检查符号构造子解包(through_field: bool) {
     let mut observations = Vec::new();
     for enabled in [false, true] {
         let mut shared = empty_shared_state();
-        let a = shared.symtab.intern("zreview34_A");
-        let b = shared.symtab.intern("zreview34_B");
+        let a = shared.symtab.intern("zunwrap_ctor_A");
+        let b = shared.symtab.intern("zunwrap_ctor_B");
         let value = test_name(850);
         let field = test_name(851);
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -223,20 +223,20 @@ fn review34_检查符号构造子解包(through_field: bool) {
 }
 
 #[test]
-fn review34_菱形推测必须保留直接解包的错误标签路径() {
-    review34_检查符号构造子解包(false);
+fn 菱形推测必须保留直接解包的错误标签路径() {
+    检查符号构造子解包(false);
 }
 
 #[test]
-fn review34_菱形推测必须保留字段解包的错误标签路径() {
-    review34_检查符号构造子解包(true);
+fn 菱形推测必须保留字段解包的错误标签路径() {
+    检查符号构造子解包(true);
 }
 
 #[test]
-fn review34_臂条件能证明标签正确时允许合流且不得泄漏条件() {
+fn 臂条件能证明标签正确时允许合流且不得泄漏条件() {
     let mut shared = empty_shared_state();
-    let a = shared.symtab.intern("zreview34_safe_A");
-    let b = shared.symtab.intern("zreview34_safe_B");
+    let a = shared.symtab.intern("zsafe_unwrap_A");
+    let b = shared.symtab.intern("zsafe_unwrap_B");
     let value = test_name(852);
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
@@ -272,7 +272,7 @@ fn review34_臂条件能证明标签正确时允许合流且不得泄漏条件()
 }
 
 #[test]
-fn review34_位向量访问也必须保留混合索引的越界路径() {
+fn 位向量访问也必须保留混合索引的越界路径() {
     for enabled in [false, true] {
         let condition = test_name(864);
         let bits = test_name(865);
@@ -324,11 +324,11 @@ fn review34_位向量访问也必须保留混合索引的越界路径() {
 }
 
 #[test]
-fn review34_臂内标签仍有正确与错误候选时必须拒绝合流并回滚() {
+fn 臂内标签仍有正确与错误候选时必须拒绝合流并回滚() {
     for owned in [false, true] {
         let mut shared = empty_shared_state();
-        let a = shared.symtab.intern("zreview34_mixed_A");
-        let b = shared.symtab.intern("zreview34_mixed_B");
+        let a = shared.symtab.intern("zmixed_unwrap_A");
+        let b = shared.symtab.intern("zmixed_unwrap_B");
         let value = test_name(868);
         let field = test_name(869);
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -381,7 +381,7 @@ fn review34_臂内标签仍有正确与错误候选时必须拒绝合流并回�
 }
 
 #[test]
-fn review34_普通向量访问必须保留合并后索引的越界错误路径() {
+fn 普通向量访问必须保留合并后索引的越界错误路径() {
     let mut observations = Vec::new();
     for enabled in [false, true] {
         let condition = test_name(860);

@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn review35_vector_update_must_keep_oob_path() {
+fn vector_update_must_keep_oob_path() {
     let mut observations = Vec::new();
     for width in [64, 128] {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -46,7 +46,7 @@ fn review35_vector_update_must_keep_oob_path() {
 }
 
 #[test]
-fn review35_bitvector_update_must_reject_oob() {
+fn bitvector_update_must_reject_oob() {
     let mut failures = Vec::new();
     for n in [-1, 8, 1_i128 << 64] {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -69,7 +69,7 @@ fn review35_bitvector_update_must_reject_oob() {
 }
 
 #[test]
-fn review35_unwrap_must_not_succeed_for_wrong_symbolic_tag() {
+fn unwrap_must_not_succeed_for_wrong_symbolic_tag() {
     let mut failures = Vec::new();
     for owned in [false, true] {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -107,7 +107,7 @@ fn review35_unwrap_must_not_succeed_for_wrong_symbolic_tag() {
 }
 
 #[test]
-fn review35_vector_register_access_must_filter_tlb() {
+fn vector_register_access_must_filter_tlb() {
     let mut failures = Vec::new();
     for write in [false, true] {
         let mut shared = empty_shared_state();
@@ -154,7 +154,7 @@ fn review35_vector_register_access_must_filter_tlb() {
 }
 
 #[test]
-fn review35_concrete_vector_indices_must_not_truncate() {
+fn concrete_vector_indices_must_not_truncate() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
@@ -180,7 +180,7 @@ fn review35_concrete_vector_indices_must_not_truncate() {
 }
 
 #[test]
-fn review35_b129_arithmetic_independent_oracle() {
+fn b129_arithmetic_independent_oracle() {
     use crate::bitvector::b129::B129;
     use num_bigint::{BigInt, Sign};
     for width in [1u32, 64, 128, 129] {
@@ -213,7 +213,7 @@ fn review35_b129_arithmetic_independent_oracle() {
 }
 
 #[test]
-fn review35_fp_classification_and_conversion_markers() {
+fn fp_classification_and_conversion_markers() {
     use crate::bitvector::b129::B129;
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
@@ -264,7 +264,7 @@ fn review35_fp_classification_and_conversion_markers() {
 }
 
 #[test]
-fn review35_named_tlb_register_must_keep_read_dependency() {
+fn named_tlb_register_must_keep_read_dependency() {
     let mut observations = Vec::new();
     for enabled in [false, true] {
         let mut shared = empty_shared_state();
@@ -297,7 +297,7 @@ fn review35_named_tlb_register_must_keep_read_dependency() {
 }
 
 #[test]
-fn review35_diamond_depth_and_workers_differential() {
+fn diamond_depth_and_workers_differential() {
     use std::collections::BTreeSet;
     for balanced in [false, true] {
         for max_depth in 0..8 {

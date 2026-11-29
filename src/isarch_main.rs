@@ -126,12 +126,12 @@ fn print_usage(opts: &getopts::Options, code: i32) -> ! {
     eprintln!(
         "campaign：--fuzz-budget 2000 --fuzz-control-percent 0；形态 A 固定类换取值，形态 B 选择同一路径的邻近类。"
     );
-    eprintln!("第 0 步认证 corpus，mutant 使用快档；--fuzz-certify-all 供认证对拍。探索后导出 dag/；--executor difftest 连接 Python worker，默认 8 路 emu。");
+    eprintln!("先认证 corpus，变异体使用快档；--fuzz-certify-all 供认证对拍。探索后导出 dag/；--executor difftest 连接 Python worker，默认 8 路 emu。");
     eprintln!(
         r#"配置枚举符号前态：-C TOML 的 [symbolic_registers] 中写 cur_privilege = {{ allowed = ["User", "Supervisor", "Machine"] }}；固定编码译码借用首项，执行保留完整集合。"#
     );
     eprintln!("allowed 必须是该枚举的非空、不重复成员名集合，不能与位约束混用；与 --prestate 或 registers.defaults 同名仍报错。");
-    // M0 原型参数参与解析，但不进入公共帮助。
+    // 解析诊断原型参数，公共帮助只展示常规选项。
     for line in opts.usage(brief).lines().filter(|line| !line.contains("--judge-resident")) {
         eprintln!("{line}");
     }
@@ -765,7 +765,7 @@ fn isla_main() -> i32 {
     }
     let pma_regions = model_target.platform.pma_regions.clone();
 
-    // W21：符号化 CSR 与具体默认值的冲突兜底。[registers.defaults] 的同名
+    // 符号化 CSR 与具体默认值的冲突兜底。[registers.defaults] 的同名
     // 冲突在配置解析期已硬失败；PMP 规则在上面才注入 default_registers，
     // 这里对注入后的全集复查一次。
     if !isa_config.symbolic_registers.is_empty() {
@@ -861,7 +861,7 @@ fn isla_main() -> i32 {
                     return 1;
                 }
             };
-            // W21：--prestate 与 [symbolic_registers] 同名冲突（防歧义，硬失败）
+            // --prestate 与 [symbolic_registers] 同名冲突（防歧义，硬失败）
             if !isa_config.symbolic_registers.is_empty() {
                 let conflict = isa_config.symbolic_registers.iter().find_map(|csr| {
                     let name = shared_state.symtab.get(&isla_lib::zencode::encode(&csr.name))?;
@@ -1087,7 +1087,7 @@ mod tests {
             ),
         ] {
             let text = format!("[execution_limits]\nstrict = true\nir_sha256 = \"{}\"\n[[execution_limits.path_merge.regions]]\nkind = \"merge_policy\"\nmode = \"adaptive\"\n{}", "0".repeat(64), rule);
-            let path = std::env::temp_dir().join(format!("i3-loaded-policy-{}.toml", std::process::id()));
+            let path = std::env::temp_dir().join(format!("loaded-region-policy-{}.toml", std::process::id()));
             std::fs::write(&path, text).unwrap();
             let config = ExecutionLimitsConfig::from_file(&path).unwrap();
             std::fs::remove_file(path).unwrap();

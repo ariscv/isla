@@ -1,4 +1,4 @@
-//! W2 数组内存模型：用 SMT 字节数组 `(Array (_ BitVec addr_size) (_ BitVec 8))`
+//! 数组内存模型：用 SMT 字节数组 `(Array (_ BitVec addr_size) (_ BitVec 8))`
 //! 建模符号内存，使同一条执行路径内同地址读写保持一致：
 //!
 //! - 读：读值 == 逐字节 `Select` 后按小端 `Concat` 拼接（低地址在低位，与
@@ -8,15 +8,15 @@
 //! - Concrete／Constrained 区域：按需将具体内容或生成器约束接入初始数组；
 //!   普通具体读与符号读共享当前数组，后续写入可以覆盖初值；
 //! - Custom 由 Memory 保留设备分派；Constrained 保留整区域读取合同，读值查询当前数组；
-//! - **默认（W9 语义）：全符号化**。符号读写地址全域自由、读值/写效来自
+//! - **默认：全符号化**。符号读写地址全域自由、读值/写效来自
 //!   字节数组，`[[memory_regions]]` 的 symbolic 声明只是"这一段是 RAM、
 //!   内容未知"的**纯声明**，不产生任何约束；可访问性/trap 完全交给模型
 //!   自身的 PMA/PMP：可访问则正常访存，不可访问则由模型分叉出访存 trap/
 //!   access fault，**fault 路径是合法输出、不许被内存层抹掉**；
-//! - **判死区域（W9 新语义，`region_type = "excluded"`）**：声明"这一段
+//! - **判死区域（`region_type = "excluded"`）**：声明"这一段
 //!   不关心，遇到了是 unsat"。符号读写地址追加 NOT(与判死区域并集重叠)
-//!   约束（`smt_excluded_constraint`），并沿用 W7 的"回调追加约束后立即
-//!   check_sat"机制——与路径既有断言（如模型侧 PMA 分支）联立 Unsat 时
+//!   约束（`smt_excluded_constraint`），并沿用“回调追加约束后立即
+//!   check_sat”机制——与路径既有断言（如模型侧 PMA 分支）联立 Unsat 时
 //!   立即以 BadRead/BadWrite 判死、不发出访存事件；具体地址与判死区域
 //!   重叠时由 `Memory` 的具体地址分派直接 BadRead/BadWrite。判死对读和
 //!   写一视同仁；零判死区域 = 零约束零开销，与默认一致。
@@ -306,8 +306,8 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         self.memory_var = solver.fresh();
         solver.add(Def::DefineConst(self.memory_var, next_exp));
 
-        // 判死区域（W9）：与读侧对称，追加 NOT(与判死区域并集重叠) 约束，
-        // 返回 true 触发 write_symbolic 的 W7 立即判死检查；零判死区域不加
+        // 判死区域：与读侧对称，追加 NOT(与判死区域并集重叠) 约束，
+        // 返回 true 触发 write_symbolic 的立即可满足性检查；零判死区域不加
         // 任何约束。
         match smt_excluded_constraint(regions, &array_addr, bytes, solver) {
             Some(not_overlap) => {
@@ -327,6 +327,6 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         _address: &Val<B>,
         _tag: &Val<B>,
     ) {
-        // RV64 无 capability tag，按 W2 约定空实现；默认路径的事件语义保持不变
+        // RV64 无 capability tag，使用空实现；默认路径的事件语义保持不变
     }
 }

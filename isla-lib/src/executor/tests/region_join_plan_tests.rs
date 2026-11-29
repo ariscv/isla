@@ -29,7 +29,7 @@ fn region_join_plan_fixed_tree_union_permutations() {
 }
 
 #[test]
-fn region_join_plan_d8_five_leaves_in_stack_and_fifo_order() {
+fn region_join_plan_groups_five_leaves_equally_in_stack_and_fifo_order() {
     for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
         check_arrival_permutations(ValueShape::Strings, strategy);
     }

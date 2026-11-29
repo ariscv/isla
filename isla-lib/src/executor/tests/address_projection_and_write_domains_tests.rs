@@ -146,7 +146,7 @@ fn 排除谓词必须与完整低位投影访问区间一致() {
                     bits[width as usize - 1] = true;
                 }
                 let concrete = smtlib::Exp::Bits(bits);
-                // Review 36：按实际位宽回绕；用两个不回绕区间构造独立预期值。
+                // 按实际位宽回绕；用两个不回绕区间构造独立预期值。
                 let domain_end = 1u128 << width.min(64);
                 let end = u128::from(low) + u128::from(bytes);
                 let overlap = regions.iter().any(|region| {
@@ -456,7 +456,7 @@ fn 宽位符号程序计数器必须与等值具体计数器保持公告限制�
                     Vec::new(),
                     Vec::new(),
                 );
-                let pc = shared.symtab.intern("zreview28_pc");
+                let pc = shared.symtab.intern("zcrossing_jump_pc");
                 crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
                 let ctx = Context::new(Config::new());
                 let mut solver = Solver::<B129>::new(&ctx);

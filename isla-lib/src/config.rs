@@ -257,7 +257,7 @@ pub struct PmpConfig {
     pub symbolic: bool,
 }
 
-/// W22：`derive_bit` 派生位约束。声明"target 位 ⇔ OR(每组组内全 1)"的
+/// `derive_bit` 派生位约束。声明"target 位 ⇔ OR(每组组内全 1)"的
 /// **双向等价**（不是单向蕴含）：任一组全 1 则 target 位必为 1；target 位为 1
 /// 则必有某组全 1。用于架构只读镜像位——如 mstatus.SD ⇔ FS=Dirty(11) ∨
 /// VS=Dirty(11) ∨ XS=Dirty(11)。钉 0 会与位组自由取值矛盾（组可取 Dirty），
@@ -269,7 +269,7 @@ pub struct DerivedBitConfig {
     pub groups: Vec<Vec<u32>>,
 }
 
-/// W21：`[symbolic_registers]` 声明的 CSR 符号化条目。寄存器不再从
+/// `[symbolic_registers]` 声明的 CSR 符号化条目。寄存器不再从
 /// `[registers.defaults]` 取具体值（那里同名即冲突硬失败），改在 solve-state
 /// 启动、checkpoint 之前注入 solver 期符号常量（见 target.rs
 /// `apply_symbolic_csrs_to_registers`）。
@@ -283,7 +283,7 @@ pub struct DerivedBitConfig {
 ///   最小复刻）。组内位不得与 pin_mask 重叠（钉死位的组约束是恒真或恒假，
 ///   配置歧义，硬失败）。
 /// - `allowed`：枚举寄存器的允许成员名集合；与位约束互斥，不能为空或重复。
-/// - `derive_bit`（W22）：派生位等价约束，见 [DerivedBitConfig]。派生位与
+/// - `derive_bit`：派生位等价约束，见 [DerivedBitConfig]。派生位与
 ///   组内位都不得与 pin_mask 重叠，派生位不得出现在任何组内（自引用退化）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SymbolicRegisterConfig {
@@ -296,9 +296,9 @@ pub struct SymbolicRegisterConfig {
     pub allowed: Option<Vec<String>>,
 }
 
-/// P1（plan-bughunt 值域 signposting）：`[[value_hints]]` 声明的维度类别。
+/// `[[value_hints]]` 声明的维度类别。
 /// solve-state 自由求解存在系统性取值退化（成功路径地址恒对齐、基址退化 x0/
-/// 低位、源数据初值全零/任意——W24 campaign + B2/B3 归因），错位/边界类 bug
+/// 低位、源数据初值全零/任意），错位/边界类 bug
 /// 在生成层不可见。维度类别把"哪一类寄存器的取值域需要定向探索"声明为配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueHintTarget {
@@ -431,7 +431,7 @@ fn get_value_hints(config: &Value) -> Result<Option<Vec<ValueHintConfig>>, Strin
     Ok(Some(hints))
 }
 
-/// P2（plan-bughunt 编码维度预分片）：`[[encoding_slices]]` 单条声明。
+/// `[[encoding_slices]]` 单条声明。
 /// 整片自由求解从未选中具体编码（51 例 VSSEG 无 vsseg3e32、VLX/VSX 整片超时），
 /// 编码维度（nf×eew×mop…）按维度表预分片枚举——每片钉死编码字段独立求解，
 /// 替代自由求解撞运气。维度值域推导与编码构造见 isarch 侧 `encoding_slices`
@@ -857,7 +857,7 @@ fn get_clint_enabled(config: &Value) -> Result<Option<bool>, String> {
     }
 }
 
-/// 解析 `[symbolic_registers]`（W21）。每个键是寄存器名（须存在于 symtab，
+/// 解析 `[symbolic_registers]`。每个键是寄存器名（须存在于 symtab，
 /// 否则硬失败——静默跳过会让用户误以为已符号化）；值二选一：
 ///
 /// ```toml
@@ -1014,7 +1014,7 @@ fn get_symbolic_registers<B: BV>(
     Ok(registers)
 }
 
-/// 解析 `derive_bit = { bit, groups }`（W22）。位号/组形状/与 pin_mask 的
+/// 解析 `derive_bit = { bit, groups }`。位号/组形状/与 pin_mask 的
 /// 冲突/自引用都在这里硬失败；与实际寄存器位宽的比较在注入期（配置期不知宽）。
 fn parse_derive_bit(sub: &toml::value::Table, root: &str, pin_mask: u64) -> Result<Option<DerivedBitConfig>, String> {
     let Some(value) = sub.get("derive_bit") else { return Ok(None) };
@@ -2244,7 +2244,7 @@ pub struct ISAConfig<B> {
     pub page_table_config: Option<PageTableConfig>,
     /// Optional PMP configuration
     pub pmp: Option<PmpConfig>,
-    /// W21：`[symbolic_registers]` 声明的 CSR 符号化条目（solver 期注入）
+    /// `[symbolic_registers]` 声明的 CSR 符号化条目（solver 期注入）
     pub symbolic_registers: Vec<SymbolicRegisterConfig>,
     /// P1：`[[value_hints]]` 声明的值域 signposting 条目（solve-state 批调度）
     pub value_hints: Vec<ValueHintConfig>,
@@ -3201,7 +3201,7 @@ obligation_dump_dir = "obligations"
     }
 
     #[test]
-    fn execution_limits_a1_终值查询仅在显式配置时有独立时限() {
+    fn execution_limits_终值查询仅在显式配置时有独立时限() {
         let table = "[execution_limits.solver]";
         assert_eq!(merge_config(table).unwrap().solver.model_timeout_ms, None);
         let explicit = merge_config(&format!("{table}\nmodel_timeout_ms=5000")).unwrap();
@@ -3212,7 +3212,7 @@ obligation_dump_dir = "obligations"
     }
 
     #[test]
-    fn execution_limits_a1_单二进制省略配置时无枚举和字节上限() {
+    fn execution_limits_单二进制省略配置时无枚举和字节上限() {
         let text = "[execution_limits.path_merge.enumeration]\nenabled=true\n[[execution_limits.path_merge.enumeration.outputs]]\nformat='binary'\npath='samples.bin'";
         let config = merge_config(text).unwrap().path_merge.enumeration.unwrap();
         assert_eq!(config.max_output_bytes, None);
@@ -3784,7 +3784,7 @@ kind = "fork_limit"
         assert!(error.contains("max_global_forks"));
     }
 
-    /// W9 判死区域解析：region_type = "excluded" 进入 MemoryRegionConfig，
+    /// 判死区域解析：region_type = "excluded" 进入 MemoryRegionConfig，
     /// 与 concrete/symbolic 并存；未知取值仍报错。
     #[test]
     fn memory_regions_parse_excluded_type() {
@@ -3824,7 +3824,7 @@ kind = "fork_limit"
         assert!(get_memory_regions(&bad).is_err(), "未知 region_type 仍应报错");
     }
 
-    /// W21：[symbolic_registers] 最小夹具——只 intern zmstatus/zsatp 的 symtab
+    /// [symbolic_registers] 最小夹具——只 intern zmstatus/zsatp 的 symtab
     /// 与空/含默认值的 default_registers。
     fn symbolic_registers_fixture(register_names: &[&str]) -> (Symtab<'static>, HashMap<Name, Val<B64>>) {
         let mut symtab = Symtab::new();
@@ -3931,7 +3931,7 @@ cur_privilege = { allowed = ["User", "Supervisor"] }
         let _ = satp;
     }
 
-    /// W22：derive_bit 派生位约束解析（mstatus.SD 形状：位 63 ⇔ 三组全 1 的或）。
+    /// derive_bit 派生位约束解析（mstatus.SD 形状：位 63 ⇔ 三组全 1 的或）。
     #[test]
     fn symbolic_registers_parses_derive_bit() {
         let (symtab, defaults) = symbolic_registers_fixture(&["mstatus"]);
@@ -3957,7 +3957,7 @@ cur_privilege = { allowed = ["User", "Supervisor"] }
         );
     }
 
-    /// W22：derive_bit 非法配置全部硬失败（钉死冲突、自引用、空组、形状错误）。
+    /// derive_bit 非法配置全部硬失败（钉死冲突、自引用、空组、形状错误）。
     #[test]
     fn symbolic_registers_derive_bit_hard_fails() {
         let cases = [
@@ -4115,7 +4115,7 @@ cur_privilege = { allowed = ["User", "Supervisor"] }
         assert!(error.contains("冲突"), "{}", error);
     }
 
-    /// P1（plan-bughunt 值域 signposting）：[[value_hints]] 合法解析——维度类别、
+    /// [[value_hints]] 合法解析——维度类别、
     /// 内置模式名集合、显式数值列表、per-clause 作用域与全局作用域（缺省）。
     #[test]
     fn value_hints_parsing_dimensions_patterns_scope() {

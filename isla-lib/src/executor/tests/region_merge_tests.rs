@@ -1495,7 +1495,7 @@ fn policy_limits(shared: &SharedState<B64>, rules: Vec<(Name, crate::config::Mer
 #[test]
 fn region_merge_force_process_failure_and_off_conflict() {
     use crate::config::MergeMode;
-    if let Ok(case) = std::env::var("ISLA_I2_FORCE_CHILD") {
+    if let Ok(case) = std::env::var("ISLA_REGION_FORCE_CASE") {
         let mut shared = empty_shared_state();
         let root = shared.symtab.intern("zroot");
         let callee = helper(&mut shared);
@@ -1583,7 +1583,7 @@ fn region_merge_force_process_failure_and_off_conflict() {
             .arg("--exact")
             .arg("executor::tests::region_merge_tests::region_merge_force_process_failure_and_off_conflict")
             .arg("--nocapture")
-            .env("ISLA_I2_FORCE_CHILD", case)
+            .env("ISLA_REGION_FORCE_CASE", case)
             .env("ISLA_STATS", "1")
             .output()
             .unwrap();
@@ -2536,7 +2536,7 @@ fn region_merge_real_ir_effects() {
 
 #[test]
 fn region_merge_records_json_lines_and_parallel_writes() {
-    const CHILD: &str = "ISLA_I3_RECORD_CHILD";
+    const CHILD: &str = "ISLA_REGION_RECORDS_CHILD";
     if std::env::var_os(CHILD).is_some() {
         let mut shared = empty_shared_state();
         let register = shared.symtab.intern("zrecord_register");
@@ -2591,7 +2591,7 @@ fn region_merge_records_json_lines_and_parallel_writes() {
         );
         return;
     }
-    let path = std::env::temp_dir().join(format!("isla-i3-records-{}.jsonl", std::process::id()));
+    let path = std::env::temp_dir().join(format!("isla-region-records-{}.jsonl", std::process::id()));
     let file = std::fs::File::create(&path).unwrap();
     drop(file);
     let result = std::process::Command::new(std::env::current_exe().unwrap())
@@ -2644,7 +2644,7 @@ fn region_merge_records_json_lines_and_parallel_writes() {
 
 #[test]
 fn region_merge_force_toml_exits_with_rule_stats() {
-    const CHILD: &str = "ISLA_I3_FORCE_TOML";
+    const CHILD: &str = "ISLA_REGION_FORCE_TOML";
     if let Some(path) = std::env::var_os(CHILD) {
         let mut shared = empty_shared_state();
         let root = shared.symtab.intern("zforce_rejected");
@@ -2679,7 +2679,7 @@ fn region_merge_force_toml_exits_with_rule_stats() {
         );
         panic!("Force 拒绝不能正常返回");
     }
-    let path = std::env::temp_dir().join(format!("isla-i3-force-{}.toml", std::process::id()));
+    let path = std::env::temp_dir().join(format!("isla-region-force-{}.toml", std::process::id()));
     std::fs::write(
         &path,
         "[execution_limits.path_merge]\nordered_events = true\n[[execution_limits.path_merge.regions]]\nkind = \"merge_policy\"\nmode = \"force\"\nfunction = \"force_rejected\"\n",
@@ -2805,7 +2805,7 @@ fn zcaller(zunit) {
 }
 
 #[test]
-fn region_merge_f2_union_initial_value_constraints() {
+fn region_merge_union_initial_value_constraints() {
     for nested in [false, true] {
         for composite in [false, true] {
             for binding in ["register", "variable", "let"] {
@@ -2910,7 +2910,7 @@ fn region_merge_f2_union_initial_value_constraints() {
 }
 
 #[test]
-fn region_merge_f2_nested_pessimistic_assert_success_domain() {
+fn region_merge_nested_pessimistic_assert_success_domain() {
     let mut shared = empty_shared_state();
     let function = helper(&mut shared);
     let arg = test_name(980);
@@ -2973,7 +2973,7 @@ fn region_merge_f2_nested_pessimistic_assert_success_domain() {
 }
 
 #[test]
-fn region_merge_f2_concrete_pessimistic_assert() {
+fn region_merge_concrete_pessimistic_assert() {
     for value in [false, true] {
         let shared = empty_shared_state();
         let unit = test_name(982);
@@ -2998,16 +2998,16 @@ fn region_merge_f2_concrete_pessimistic_assert() {
 }
 
 #[test]
-fn region_merge_f2_pow_before_region_inputs() {
-    if std::env::var_os("ISLA_F2_INPUT_CHILD").is_none() {
-        let path = std::env::temp_dir().join(format!("isla-f2-inputs-{}.jsonl", std::process::id()));
+fn region_merge_pow_before_region_inputs() {
+    if std::env::var_os("ISLA_REGION_INPUT_CHILD").is_none() {
+        let path = std::env::temp_dir().join(format!("isla-region-inputs-{}.jsonl", std::process::id()));
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "executor::tests::region_merge_tests::region_merge_f2_pow_before_region_inputs",
+                "executor::tests::region_merge_tests::region_merge_pow_before_region_inputs",
                 "--nocapture",
             ])
-            .env("ISLA_F2_INPUT_CHILD", "1")
+            .env("ISLA_REGION_INPUT_CHILD", "1")
             .env("ISLA_MERGE_RECORDS", &path)
             .output()
             .unwrap();
@@ -3054,7 +3054,7 @@ fn region_merge_f2_pow_before_region_inputs() {
     assert_eq!(merged[0].records[0].input_symbols, HashSet::from([Sym { id: 0 }, Sym { id: 1 }]).into());
 }
 
-fn f2_error(case: &str) -> ExecError {
+fn region_error_for_case(case: &str) -> ExecError {
     if case == "timeout" {
         return ExecError::Timeout;
     }
@@ -3065,8 +3065,8 @@ fn f2_error(case: &str) -> ExecError {
 }
 
 #[test]
-fn region_merge_f2_force_and_adaptive_errors() {
-    if let Ok(case) = std::env::var("ISLA_F2_ERROR_CHILD") {
+fn region_merge_force_and_adaptive_errors() {
+    if let Ok(case) = std::env::var("ISLA_REGION_ERROR_CASE") {
         crate::config::RegionOptions { arm_error_leaf: false, ..Default::default() }.configure();
         let mut shared = empty_shared_state();
         let root = shared.symtab.intern("zf2errors");
@@ -3080,7 +3080,7 @@ fn region_merge_f2_force_and_adaptive_errors() {
                 Loc::Id(RETURN),
                 Arc::new(move |_, _, solver| {
                     if solver.transaction_depth() != 0 {
-                        Err(f2_error(&error_case))
+                        Err(region_error_for_case(&error_case))
                     } else {
                         Ok(Val::Bool(true))
                     }
@@ -3091,7 +3091,7 @@ fn region_merge_f2_force_and_adaptive_errors() {
             ),
             Instr::End,
         ];
-        let force = std::env::var_os("ISLA_F2_FORCE").is_some();
+        let force = std::env::var_os("ISLA_REGION_FORCE_ERROR_CASE").is_some();
         let mut state = TaskState::new().with_execution_limits(policy_limits(
             &shared,
             vec![(root, if force { crate::config::MergeMode::Force } else { crate::config::MergeMode::Adaptive })],
@@ -3130,14 +3130,14 @@ fn region_merge_f2_force_and_adaptive_errors() {
             command
                 .args([
                     "--exact",
-                    "executor::tests::region_merge_tests::region_merge_f2_force_and_adaptive_errors",
+                    "executor::tests::region_merge_tests::region_merge_force_and_adaptive_errors",
                     "--nocapture",
                 ])
-                .env("ISLA_F2_ERROR_CHILD", case)
+                .env("ISLA_REGION_ERROR_CASE", case)
                 .env("ISLA_STATS", "1")
-                .env_remove("ISLA_F2_FORCE");
+                .env_remove("ISLA_REGION_FORCE_ERROR_CASE");
             if force {
-                command.env("ISLA_F2_FORCE", "1");
+                command.env("ISLA_REGION_FORCE_ERROR_CASE", "1");
             }
             let started = Instant::now();
             let output = command.output().unwrap();
@@ -3163,8 +3163,8 @@ fn region_merge_f2_force_and_adaptive_errors() {
 }
 
 #[test]
-fn region_merge_f2_records_disabled_skips_scan() {
-    if std::env::var_os("ISLA_F2_NO_RECORDS_CHILD").is_some() {
+fn region_merge_records_disabled_skips_scan() {
+    if std::env::var_os("ISLA_REGION_NO_RECORDS_CHILD").is_some() {
         assert!(std::env::var_os("ISLA_MERGE_RECORDS").is_none());
         let shared = empty_shared_state();
         let program = vec![
@@ -3176,7 +3176,7 @@ fn region_merge_f2_records_disabled_skips_scan() {
         ];
         let state = TaskState::<B64>::new();
         assert!(state.execution_limits.is_none());
-        let ignored = std::env::temp_dir().join(format!("isla-f2-ignored-{}.jsonl", std::process::id()));
+        let ignored = std::env::temp_dir().join(format!("isla-region-ignored-{}.jsonl", std::process::id()));
         std::env::set_var("ISLA_MERGE_RECORDS", &ignored);
         let before = merge_record::DEPENDENCY_SCANS.load(Ordering::Relaxed);
         assert_eq!(paths(program, &shared, 1, true).len(), 1);
@@ -3186,10 +3186,10 @@ fn region_merge_f2_records_disabled_skips_scan() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "executor::tests::region_merge_tests::region_merge_f2_records_disabled_skips_scan",
+            "executor::tests::region_merge_tests::region_merge_records_disabled_skips_scan",
             "--nocapture",
         ])
-        .env("ISLA_F2_NO_RECORDS_CHILD", "1")
+        .env("ISLA_REGION_NO_RECORDS_CHILD", "1")
         .env_remove("ISLA_MERGE_RECORDS")
         .output()
         .unwrap();
@@ -3199,7 +3199,7 @@ fn region_merge_f2_records_disabled_skips_scan() {
 /// 人工注入内部不变量违反：不是某个现有原语的可达反例。
 #[test]
 #[should_panic(expected = "臂提交前保存点必须有效")]
-fn region_merge_f2_invalid_savepoint_panics_before_arm_commit() {
+fn region_merge_invalid_savepoint_panics_before_arm_commit() {
     let shared = empty_shared_state();
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
@@ -3350,7 +3350,7 @@ fn assert_merge_enumeration_reference(
     }
 }
 
-// E1：上下文投影必须折叠外层不成立时的无关内层条件。
+// 上下文投影必须折叠外层不成立时的无关内层条件。
 #[test]
 fn merge_enumeration_nested_context_and_fork_inheritance() {
     let shared = empty_shared_state();
@@ -3617,7 +3617,7 @@ fn merge_enumeration_extract_of_derived_symbol() {
 }
 
 #[test]
-fn merge_enumeration_f5_深守卫与记录倒序不依赖保存点栈深度() {
+fn merge_enumeration_深守卫与记录倒序不依赖保存点栈深度() {
     use smtlib::Exp::*;
     let shared = empty_shared_state();
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -3668,8 +3668,8 @@ fn merge_enumeration_f5_深守卫与记录倒序不依赖保存点栈深度() {
 }
 
 #[test]
-#[ignore = "F5 万类压力验证，显式运行"]
-fn merge_enumeration_f5_单路径16384类且每类只消费一次模型() {
+#[ignore = "守卫类枚举压力验证，显式运行"]
+fn merge_enumeration_单路径16384类且每类只消费一次模型() {
     let shared = empty_shared_state();
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
@@ -3858,7 +3858,7 @@ fn merge_enumeration_多分区耦合守卫规范编号与计数() {
     assert_eq!(solver.transaction_depth(), 0);
 }
 
-/// 与 I2–I5 共用真实 IR、架构初始化及固定原语配置；显式运行以避免依赖外部文件。
+/// 与其他真实指令回归共用 IR、架构初始化及固定原语配置；显式运行以避免依赖外部文件。
 #[test]
 #[ignore = "需要 ISLA_REGIONS_IR 指向真实 rv64d.ir"]
 fn merge_enumeration_real_ir_pte_is_invalid() {
@@ -4215,7 +4215,7 @@ fn samples_real_ir_pte_cross_mode() {
 }
 
 #[test]
-fn region_merge_f4_union_match_and_nested_tags() {
+fn region_merge_union_match_and_nested_tags() {
     let mut shared = empty_shared_state();
     let definitions = crate::ir_parser::IrParser::new()
         .parse(
@@ -4257,7 +4257,7 @@ fn region_merge_f4_union_match_and_nested_tags() {
 }
 
 #[test]
-fn region_merge_f4_union_success_domain_unwrap() {
+fn region_merge_union_success_domain_unwrap() {
     let mut shared = empty_shared_state();
     let definitions = crate::ir_parser::IrParser::new()
         .parse(&mut shared.symtab, crate::ir_lexer::new_ir_lexer("union zF4Check { zSuccess: %bool, zFailure: %unit }"))
@@ -4408,7 +4408,7 @@ fn unwrap_reuses_simplified_tag_only_when_guard_selects_one_payload() {
 }
 
 #[test]
-fn region_merge_f4_unreachable_unknown_extern() {
+fn region_merge_unreachable_unknown_extern() {
     let mut shared = empty_shared_state();
     let unknown = shared.symtab.intern("zf4unknown");
     let helper = helper(&mut shared);
@@ -4561,7 +4561,7 @@ fn stateful_memory_callback_preserves_read_count_after_diamond() {
 }
 
 #[test]
-fn region_merge_f4_memory_read_union() {
+fn region_merge_memory_read_union() {
     use crate::memory::Memory;
     for concrete in [false, true] {
         for same_address in [false, true] {
@@ -4686,7 +4686,7 @@ impl crate::memory::MemoryCallbacks<B64> for F4ReadConstraint {
 }
 
 #[test]
-fn region_merge_f4_memory_constraints_are_guarded_and_reads_survive_checkpoint() {
+fn region_merge_memory_constraints_are_guarded_and_reads_survive_checkpoint() {
     use smtlib::Exp::{And, Eq, Not, Var};
     let shared = empty_shared_state();
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -4762,10 +4762,10 @@ fn region_merge_f4_memory_constraints_are_guarded_and_reads_survive_checkpoint()
     }
 }
 
-/// F4 诊断回归：真实 match 链可分析，固定权限不分叉；辅助入口默认关闭合并。
+/// match 链诊断回归：真实 match 链可分析，固定权限不分叉；辅助入口默认关闭合并。
 #[test]
 #[ignore = "需要 ISLA_REGIONS_IR 指向真实 Sail IR"]
-fn region_merge_f4_real_get_xlpe_diagnosis() {
+fn region_merge_real_get_xlpe_diagnosis() {
     let text = std::fs::read_to_string(std::env::var("ISLA_REGIONS_IR").unwrap()).unwrap();
     let mut symtab = Symtab::new();
     let mut definitions =
@@ -4856,7 +4856,7 @@ fn region_merge_f4_real_get_xlpe_diagnosis() {
         );
         let count = results.into_inner().unwrap().len();
         eprintln!(
-            "F4 get_xLPE fixed={fixed} merge={merge} paths={count} forks={:?} merges={:?}",
+            "get_xLPE fixed={fixed} merge={merge} paths={count} forks={:?} merges={:?}",
             shared.execution_stats.fork_json(&shared.symtab),
             shared.execution_stats.merge_json()
         );
@@ -4865,7 +4865,7 @@ fn region_merge_f4_real_get_xlpe_diagnosis() {
 }
 
 #[test]
-fn region_merge_f4_special_calls_still_rejected_statically() {
+fn region_merge_special_calls_still_rejected_statically() {
     let shared = empty_shared_state();
     for name in [RESET_REGISTERS, INTERRUPT_PENDING, INSTR_ANNOUNCE, ABSTRACT_CALL, ABSTRACT_PRIMOP] {
         let instr = Instr::Call(Loc::Id(RETURN), false, name, Vec::new(), info());
@@ -5097,7 +5097,7 @@ fn merge_enumeration_stride_只消费dfs序号倍数且预算不变() {
             memory_guards: BTreeMap::new(),
         };
         let directory = std::env::temp_dir().join(format!(
-            "e2-fixed-trace-{}-{}-{stride}-{class_cap}-{path_cap}",
+            "fixed-trace-corpus-{}-{}-{stride}-{class_cap}-{path_cap}",
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));

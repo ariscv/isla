@@ -115,10 +115,10 @@ pub enum Region<B> {
     SymbolicCode(Range<Address>),
     /// 具体内存的字节表按区域共享，写入时仅分离目标区域。
     Concrete(Range<Address>, Arc<HashMap<Address, u8>>),
-    /// 判死区域（W9 语义）：声明"这一段不关心"。任何访问（读或写，符号或
+    /// 判死区域：声明"这一段不关心"。任何访问（读或写，符号或
     /// 具体地址）与该区域重叠即判死该执行路径——具体地址直接 BadRead/
     /// BadWrite；符号地址由回调追加 NOT(与判死区域并集重叠) 约束，与路径
-    /// 既有断言联立 Unsat 时经 W7 机制立即判死。区域内没有任何内容语义。
+    /// 既有断言联立 Unsat 时立即判死。区域内没有任何内容语义。
     Excluded(Range<Address>),
     /// A custom region
     Custom(Range<Address>, Box<dyn Send + Sync + CustomRegion<B>>),
@@ -230,7 +230,7 @@ pub trait MemoryCallbacks<B>: fmt::Debug + MemoryCallbacksClone<B> + Send + Sync
     }
 
     /// 读回调返回已知数据或为本次读取分配的符号。布尔值表示是否向 solver 追加了**读地址约束**
-    /// （W9 起如数组内存模型的判死区域 NOT 链）：为真时 `read_symbolic` 会在
+    /// （例如数组内存模型的判死区域 NOT 链）：为真时 `read_symbolic` 会在
     /// 回调返回后立即检查可满足性，约束与路径上更早的断言矛盾（例如模型侧
     /// PMA/PMP 分支已把地址钉进判死区域）时直接以 BadRead 判死路径，而不是
     /// 把 Unsat 留到路径终值查询。
@@ -647,7 +647,7 @@ impl<B: BV> Memory<B> {
 
             match address {
                 Val::Bits(concrete_addr) => {
-                    // 判死区域（W9）参与具体地址分派：访问与判死区域重叠直接
+                    // 判死区域参与具体地址分派：访问与判死区域重叠直接
                     // BadRead 判死该路径，不查内容、不发事件。
                     if excluded_concrete_hit(&self.regions, concrete_addr.lower_u64(), bytes) {
                         return Err(ExecError::BadRead("excluded memory region"));
@@ -1032,7 +1032,7 @@ impl<B: BV> Memory<B> {
 
         match address {
             Val::Bits(concrete_addr) => {
-                // 判死区域（W9）参与具体地址分派：访问与判死区域重叠直接
+                // 判死区域参与具体地址分派：访问与判死区域重叠直接
                 // BadWrite 判死该路径，不写数组、不发事件。
                 let bytes = data_bytes(&data, solver)?;
                 if excluded_concrete_hit(&self.regions, concrete_addr.lower_u64(), bytes) {
@@ -1139,11 +1139,11 @@ impl<B: BV> Memory<B> {
             }
             (value, constrained)
         };
-        // W7：回调追加了读地址约束（W9 起即判死区域的 NOT 链）时立即检查可
+        // 回调追加了读地址约束（例如判死区域的 NOT 链）时立即检查可
         // 满足性。真实访存路径在读之前已先经模型侧 PMA/PMP 检查，其
         // range_subset 分支可能已把地址断言进判死区域内的 PMA 区间；不在此处
         // 判死的话路径会跑完整条指令、烧掉一次终值模型查询后才在 collector 被
-        // 丢弃（W7 修复，端到端证据 /tmp/isla-memimpl-w6-1532/unsat_dump/）。
+        // 丢弃。
         if constrained && solver.check_sat(SourceLoc::unknown()).is_unsat()? {
             return Err(ExecError::BadRead("symbolic address falls in excluded memory region"));
         }
@@ -1199,8 +1199,8 @@ impl<B: BV> Memory<B> {
         } else {
             false
         };
-        // W7：与读侧对称——回调追加了写地址约束（W9 起即判死区域的 NOT 链）
-        // 时立即判死矛盾路径（见 `read_symbolic` 的 W7 注释）。
+        // 与读侧对称——回调追加了写地址约束（例如判死区域的 NOT 链）
+        // 时立即判死矛盾路径（见 `read_symbolic` 对可满足性的检查）。
         if constrained && solver.check_sat(SourceLoc::unknown()).is_unsat()? {
             return Err(ExecError::BadWrite("symbolic address falls in excluded memory region"));
         }
@@ -1781,7 +1781,7 @@ mod tests {
     }
 
     #[test]
-    fn review33_自约束回调必须能够处理未收窄的普通读地址() {
+    fn 自约束回调必须能够处理未收窄的普通读地址() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);

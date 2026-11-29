@@ -14,7 +14,7 @@ def main():
     parser.add_argument('--scenario', required=True, choices=['sv39-store', 'sv39-load', 'sv48-store', 'sv48-load'])
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--source', type=Path, default=Path('../replay-p0/output'))
-    parser.add_argument('--e2-experiment', type=Path, help='第 6a 步 E2 导出根目录；使用新的场景配置 id')
+    parser.add_argument('--e2-experiment', type=Path, help='符号前态 corpus 与模型配置的导出根目录')
     parser.add_argument('--budget', type=int, default=300)
     parser.add_argument('--threads', type=int, choices=[1, 32], default=32)
     parser.add_argument('--random-seed', type=int, default=42)
@@ -24,7 +24,7 @@ def main():
     root, output, source = Path.cwd(), args.output.resolve(), args.source.resolve()
     output.mkdir(parents=True, exist_ok=False)
     if args.e2_experiment:
-        from e2_campaign import prepare
+        from symbolic_prestate_campaign import prepare
         argv, corpus, mutations = prepare(root, args.e2_experiment.resolve(), source / 'ecfg4b',
                                          args.scenario, output, args.random_seed)
         extra += ['--fuzz-inputs', str(output / 'control-inputs.jsonl')]

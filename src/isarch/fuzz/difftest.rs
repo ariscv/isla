@@ -373,7 +373,7 @@ mod tests {
     fn executor_orders_results_and_cancels_independent_process_groups() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("output/fuzz-step4/unit-process-{}-{nonce}", std::process::id()));
+            .join(format!("output/fuzz-unit/process-{}-{nonce}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let worker = root.join("fake.py");
         std::fs::write(
