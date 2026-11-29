@@ -1,6 +1,6 @@
 // --- TOML
 // title = "具体为假的条件短路掉有状态原语"
-// intent = "res 恒为 false，& 短路使 reserved() 不执行；两臂除写入值外相同。"
+// intent = "res 为 false，短路跳过 reserved。x=0 返回 1，x=1 返回 0，两臂均无访存。"
 // inputs = { path_x = 1 }
 // const_primops = { reserved = "undefined : %bool" }
 // expect_paths_merged = 1

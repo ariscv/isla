@@ -1,0 +1,6 @@
+(declare-const path_x (_ BitVec 3))
+(= path_x #b000)
+(= path_x #b001)
+(or (= path_x #b010) (= path_x #b011))
+(or (= path_x #b100) (= path_x #b101))
+(or (= path_x #b110) (= path_x #b111))

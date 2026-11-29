@@ -1,7 +1,8 @@
 // --- TOML
 // sequential_ram = true
 // title = "译址 Err 提前返回，Ok 臂按符号写宽写内存"
-// intent = "模仿 vmem_write_addr：match 译址结果，Err 直接返回错误码，Ok 写内存后返回成功。"
+// intent = "模仿 vmem_write_addr：match 译址结果，Err 直接返回错误码，Ok 写内存后返回成功。译址失败与成功的三种写宽共用 write 返回后的赋值。"
+// tail_function = "finish_value"
 // inputs = { path_x = 2, path_mode = 2 }
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
@@ -51,9 +52,11 @@ function write(x : bits(2), m : bits(2)) -> bits(2) = {
   }
 }
 
+function finish_value(value : bits(2)) -> bits(2) = value
+
 function prop(x : bits(2), m : bits(2)) -> bool = {
   path_x = x;
   path_mode = m;
-  out_value = write(x, m);
+  out_value = finish_value(write(x, m));
   out_value == (if x == 0b11 then 0b01 else 0b00)
 }

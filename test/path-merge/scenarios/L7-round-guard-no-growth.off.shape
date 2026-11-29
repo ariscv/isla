@@ -1,0 +1,6 @@
+(declare-const path_cfg (_ BitVec 4))
+(= ((_ extract 0 0) path_cfg) #b0)
+(and (= ((_ extract 0 0) path_cfg) #b1) (= ((_ extract 1 1) path_cfg) #b0))
+(and (= ((_ extract 0 0) path_cfg) #b1) (= ((_ extract 1 1) path_cfg) #b1) (= ((_ extract 2 2) path_cfg) #b0))
+(and (= ((_ extract 0 0) path_cfg) #b1) (= ((_ extract 1 1) path_cfg) #b1) (= ((_ extract 2 2) path_cfg) #b1) (= ((_ extract 3 3) path_cfg) #b0))
+(and (= ((_ extract 0 0) path_cfg) #b1) (= ((_ extract 1 1) path_cfg) #b1) (= ((_ extract 2 2) path_cfg) #b1) (= ((_ extract 3 3) path_cfg) #b1))

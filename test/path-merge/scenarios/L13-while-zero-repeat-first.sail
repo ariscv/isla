@@ -1,7 +1,8 @@
 // --- TOML
 // sequential_ram = true
 // title = "同一界限下，while 可零轮而 repeat 先执行一轮"
-// intent = "R14：界限为 0 时 while 直接退出、repeat 写一次。界限为 2 时各写两次。用不同地址比较每个循环进入、继续和退出的位置。"
+// intent = "界限为 0 时 while 直接退出、repeat 写一次。界限为 2 时各写两次。用不同地址比较每个循环进入、继续和退出的位置。两种界限分别跑完两个循环，再共用拼接结果的写回。"
+// tail_function = "finish_value"
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
@@ -39,11 +40,13 @@ function repeat_steps(n : bits(2)) -> bits(2) = {
   count
 }
 
+function finish_value(value : bits(4)) -> bits(4) = value
+
 function prop(x : bits(1)) -> bool = {
   path_x = x;
   let n : bits(2) = if x == 0b1 then 0b10 else 0b00;
   let before = while_steps(n);
   let after = repeat_steps(n);
-  out_value = before @ after;
+  out_value = finish_value(before @ after);
   true
 }

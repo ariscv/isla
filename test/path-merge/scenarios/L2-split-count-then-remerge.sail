@@ -1,7 +1,8 @@
 // --- TOML
 // sequential_ram = true
 // title = "段数由地址低位决定：入口按段数拆开，出口再合并"
-// intent = "R3＋R5：模仿 split_misaligned 与 vmem_write_addr 的 repeat；段数 n∈{1,2,4} 是循环控制变量，进入循环前按值分开，每支轮数具体；各支结束后合并，写事件带守卫。"
+// intent = "模仿 split_misaligned 与 vmem_write_addr 的 repeat；段数 n∈{1,2,4} 是循环控制变量，进入循环前按值分开，每支轮数具体；各支结束后合并，写事件带守卫。三种段数结束后只写回一次计数。"
+// tail_function = "finish_value"
 // inputs = { path_low = 2 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
@@ -42,11 +43,13 @@ function write_segments(n, bytes, data) = {
   count
 }
 
+function finish_value(value : bits(3)) -> bits(3) = value
+
 function prop(low : bits(2)) -> bool = {
   path_low = low;
   let data : bits(32) = 0xDEADBEEF;
   let ('n, 'bytes) = split(low);
   let count = write_segments(n, bytes, data);
-  out_value = count;
+  out_value = finish_value(count);
   count == (if low == 0b00 then 0b001 else if low == 0b10 then 0b010 else 0b100)
 }

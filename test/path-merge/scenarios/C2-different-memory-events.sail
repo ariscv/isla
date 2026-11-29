@@ -1,11 +1,15 @@
 // --- TOML
 // sequential_ram = true
 // title = "保留不同数量的访存事件"
-// intent = "保留一臂的一次写和另一臂的两次写，以及各自的地址和数据。"
+// intent = "x=0 向 0x1000 写 A1。x=1 向 0x1000 写 B2，再向 0x1001 写 C3。各写一字节，输出 x。"
 // inputs = { path_x = 1 }
 // expect_paths_merged = 1
 // must_merge = "一条路径保留各臂的一笔或两笔写，以及原有次序。"
 // expect_paths_unmerged = 2
+// expected_outcomes = [
+//   { input = [0], values = { out_value = "#b0" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0xa1" }] },
+//   { input = [1], values = { out_value = "#b1" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0xb2" }, { operation = "write", address = "0x1001", bytes = 1, data = "0xc3" }] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>

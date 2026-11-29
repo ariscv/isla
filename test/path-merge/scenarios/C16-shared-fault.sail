@@ -1,7 +1,7 @@
 // --- TOML
 // sequential_ram = true
 // title = "物理检查失败与设备拒绝返回同一错误"
-// intent = "检查失败返回 WErr(AF)；设备区只接受 8 字节，否则也返回 WErr(AF)；其余写 RAM。"
+// intent = "a=3 在物理检查处拒绝，a=2 且 w=0 在设备处拒绝；a=2 且 w=1 写设备，其余写 RAM。四条流完成 write 的匹配后共用一次写回。"
 // inputs = { path_a = 2, path_w = 1 }
 // registers = ["dev_time", "fault_address"]
 // expect_paths_unmerged = 4
@@ -17,6 +17,8 @@
 //   { input = [3, 0], values = { out_value = "#b01", dev_time = "#x00000000000000a5", fault_address = "#x0000000000003000" }, writes = [] },
 //   { input = [3, 1], values = { out_value = "#b01", dev_time = "#x00000000000000a5", fault_address = "#x0000000000003000" }, writes = [] },
 // ]
+// tail_function = "write_result_value"
+// tail_function_calls = { off = 4, merged = 1 }
 // ---
 default Order dec
 $include <prelude.sail>
@@ -41,15 +43,18 @@ function write(a : bits(2), w : bits(1)) -> write_result =
               else { let _ = store((), 64, 0x0000000000003000, 8, 0x0000000000000042); WOk(()) }
   }
 
+function write_result_value(value : bits(2)) -> unit = { out_value = value }
+
 function prop(a : bits(2), w : bits(1)) -> bool = {
   path_a = a;
   path_w = w;
   dev_time = 0x00000000000000A5;
   fault_address = 0xFFFFFFFFFFFFFFFF;
-  out_value = match write(a, w) {
+  let result_value : bits(2) = match write(a, w) {
     WOk(()) => 0b00,
     WErr(e) => { fault_address = 0x0000000000003000; e }
   };
+  write_result_value(result_value);
   let fault = a == 0b11 | (a == 0b10 & w == 0b0);
   out_value == (if fault then 0b01 else 0b00)
     & (fault_address == (if fault then 0x0000000000003000 else 0xFFFFFFFFFFFFFFFF))

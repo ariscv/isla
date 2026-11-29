@@ -1,10 +1,16 @@
 // --- TOML
 // title = "保留符号访存读值"
-// intent = "在汇合后继续使用实际访存产生的符号字节，并保留读事件。"
+// intent = "分支之前从 0x1000 读一字节，高七位为零，最低位是 path_mem。x 只选择输出高位，保持一笔读。"
 // inputs = { path_x = 1, path_mem = 1 }
 // must_merge = "两臂读取同一个已取得的字节，后续只选择返回位。"
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
+// expected_outcomes = [
+//   { input = [0, 0], values = { out_value = "#b00" }, accesses = [{ operation = "read", address = "0x1000", bytes = 1, data = "0x00" }] },
+//   { input = [0, 1], values = { out_value = "#b01" }, accesses = [{ operation = "read", address = "0x1000", bytes = 1, data = "0x01" }] },
+//   { input = [1, 0], values = { out_value = "#b10" }, accesses = [{ operation = "read", address = "0x1000", bytes = 1, data = "0x00" }] },
+//   { input = [1, 1], values = { out_value = "#b11" }, accesses = [{ operation = "read", address = "0x1000", bytes = 1, data = "0x01" }] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>

@@ -1,12 +1,16 @@
 // --- TOML
 // title = "交换两个独立寄存器的写入次序"
-// intent = "两臂各写 R 和 S 一次，比较交换写序后的完整寄存器后态。"
+// intent = "两臂各写 R、S 一次。两个独立寄存器的写序可交换，R 的一次写和两寄存器终值 R=x、S=1−x 可以分别核对。"
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// must_merge = "忽略独立寄存器的写入次序，按 x 恢复两次写的效果，最终 R=x、S=1−x。"
+// must_merge = "忽略独立寄存器的写入次序，按 x 恢复两次写的效果，最终 R=x、S=1−x。独立寄存器写序可交换，次序不入判据。"
 // status = "ready"
 // registers = ["R", "S"]
+// expected_outcomes = [
+//   { input = [0], values = { out_value = "#b01", R = "#b0", S = "#b1" }, initialized = { R = true, S = true }, accesses = [{ register = "R", operation = "write", data = "#b0" }, { register = "S", operation = "write", data = "#b1" }] },
+//   { input = [1], values = { out_value = "#b10", R = "#b1", S = "#b0" }, initialized = { R = true, S = true }, accesses = [{ register = "S", operation = "write", data = "#b0" }, { register = "R", operation = "write", data = "#b1" }] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>

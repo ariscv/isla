@@ -1,7 +1,7 @@
 // --- TOML
 // sequential_ram = true
 // title = "同一个段数控制两个循环，并在出口作为写入数据"
-// intent = "R13：两个顺序循环分别按同一个 n 取值执行；每个循环出口都能汇合。第二个出口将 n 当作一般数据写入公共地址。"
+// intent = "两个顺序循环分别按同一个 n 取值执行；每个循环出口都能汇合。第二个出口将 n 当作一般数据写入公共地址。"
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1

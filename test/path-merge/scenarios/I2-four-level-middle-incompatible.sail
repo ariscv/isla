@@ -1,6 +1,7 @@
 // --- TOML
 // title = "四层嵌套，中间层失败，内外两侧都有已合并内容"
-// intent = "d（最外）、a、b、c（最内）四层。c 层两臂标签相同，先合并成功；b 层两臂标签 p/q 不同，在 b 的汇合点失败；a、d 层仍合并。没有“最外层/最内层”特殊层。"
+// intent = "d（最外）、a、b、c（最内）四层。c 层两臂标签相同，先合并成功；b 层两臂标签 p/q 不同，在 b 的汇合点失败；a、d 层仍合并。没有“最外层/最内层”特殊层。五个分支出口按 p、q 分两组拼接结果。"
+// tail_function = "encode_label"
 // inputs = { path_d = 1, path_a = 1, path_b = 1, path_c = 1 }
 // merge_concrete_values = false
 // expect_local_rejections = [{ function = "prop", pc = 49, reason = "IncompatibleState" }, { function = "prop", pc = 36, reason = "IncompatibleState" }]
@@ -8,6 +9,24 @@
 // expect_paths_merged = 2
 // must_merge = "标签 p 的到达项（d=1、a=1、b=0 下的 c 两种）必须并成一条路径；c 层已合并的前缀保留。"
 // must_not_merge = "d=0,a=0,b=1 的标签是 q，单独一条路径。"
+// expected_outcomes = [
+//   { input = [0, 0, 0, 0], values = { out_value = "#b000" }, writes = [] },
+//   { input = [0, 0, 0, 1], values = { out_value = "#b010" }, writes = [] },
+//   { input = [0, 0, 1, 0], values = { out_value = "#b101" }, writes = [] },
+//   { input = [0, 0, 1, 1], values = { out_value = "#b101" }, writes = [] },
+//   { input = [0, 1, 0, 0], values = { out_value = "#b110" }, writes = [] },
+//   { input = [0, 1, 0, 1], values = { out_value = "#b110" }, writes = [] },
+//   { input = [0, 1, 1, 0], values = { out_value = "#b110" }, writes = [] },
+//   { input = [0, 1, 1, 1], values = { out_value = "#b110" }, writes = [] },
+//   { input = [1, 0, 0, 0], values = { out_value = "#b110" }, writes = [] },
+//   { input = [1, 0, 0, 1], values = { out_value = "#b110" }, writes = [] },
+//   { input = [1, 0, 1, 0], values = { out_value = "#b110" }, writes = [] },
+//   { input = [1, 0, 1, 1], values = { out_value = "#b110" }, writes = [] },
+//   { input = [1, 1, 0, 0], values = { out_value = "#b110" }, writes = [] },
+//   { input = [1, 1, 0, 1], values = { out_value = "#b110" }, writes = [] },
+//   { input = [1, 1, 1, 0], values = { out_value = "#b110" }, writes = [] },
+//   { input = [1, 1, 1, 1], values = { out_value = "#b110" }, writes = [] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -17,6 +36,9 @@ register path_a : bits(1)
 register path_b : bits(1)
 register path_c : bits(1)
 register out_value : bits(3)
+
+function encode_label(r : bits(2), label : string) -> bits(3) =
+  r @ (if label == "p" then 0b0 else 0b1)
 
 function prop(d : bits(1), a : bits(1), b : bits(1), c : bits(1)) -> bool = {
   path_d = d;
@@ -43,7 +65,7 @@ function prop(d : bits(1), a : bits(1), b : bits(1), c : bits(1)) -> bool = {
     label = "p";
     r = 0b11
   };
-  out_value = r @ (if label == "p" then 0b0 else 0b1);
+  out_value = encode_label(r, label);
   let expected : bits(3) =
     if d == 0b1 then 0b110
     else if a == 0b1 then 0b110

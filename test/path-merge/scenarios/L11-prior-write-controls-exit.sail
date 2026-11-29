@@ -1,17 +1,18 @@
 // --- TOML
 // sequential_ram = true
 // title = "下一轮读上轮写入的数据，据此提前退出"
-// intent = "R12：三轮固定上界内，每轮先读上轮写入的字节，读到 1 即退出。输入只影响写入数据，直到数据被读回才影响是否继续。"
+// intent = "三轮固定上界内，每轮先读上轮写入的字节，读到 1 即退出。输入只影响写入数据，直到数据被读回才影响是否继续。首个读回的 1 决定提前返回，两个提前出口和走满三轮的出口共用写回。"
+// tail_function = "finish_value"
 // inputs = { path_x = 2 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
 // loop_entries = [{ function = "walk_memory", arg = 0, values = ["symbolic"] }]
 // must_merge = "带守卫地保留提前退出前的写入，并汇合三种出口。"
 // expected_outcomes = [
-//   { input = [0], values = { out_value = "#b11" }, writes = [{ address = "0x9200", bytes = 1, data = "0x00" }, { address = "0x9201", bytes = 1, data = "0x00" }, { address = "0x9202", bytes = 1, data = "0x00" }] },
-//   { input = [1], values = { out_value = "#b01" }, writes = [{ address = "0x9200", bytes = 1, data = "0x01" }] },
-//   { input = [2], values = { out_value = "#b10" }, writes = [{ address = "0x9200", bytes = 1, data = "0x00" }, { address = "0x9201", bytes = 1, data = "0x01" }] },
-//   { input = [3], values = { out_value = "#b01" }, writes = [{ address = "0x9200", bytes = 1, data = "0x01" }] },
+//   { input = [0], values = { out_value = "#b11" }, accesses = [{ operation = "write", address = "0x9200", bytes = 1, data = "0x00" }, { operation = "read", address = "0x9200", bytes = 1, data = "0x00" }, { operation = "write", address = "0x9201", bytes = 1, data = "0x00" }, { operation = "read", address = "0x9201", bytes = 1, data = "0x00" }, { operation = "write", address = "0x9202", bytes = 1, data = "0x00" }] },
+//   { input = [1], values = { out_value = "#b01" }, accesses = [{ operation = "write", address = "0x9200", bytes = 1, data = "0x01" }, { operation = "read", address = "0x9200", bytes = 1, data = "0x01" }] },
+//   { input = [2], values = { out_value = "#b10" }, accesses = [{ operation = "write", address = "0x9200", bytes = 1, data = "0x00" }, { operation = "read", address = "0x9200", bytes = 1, data = "0x00" }, { operation = "write", address = "0x9201", bytes = 1, data = "0x01" }, { operation = "read", address = "0x9201", bytes = 1, data = "0x01" }] },
+//   { input = [3], values = { out_value = "#b01" }, accesses = [{ operation = "write", address = "0x9200", bytes = 1, data = "0x01" }, { operation = "read", address = "0x9200", bytes = 1, data = "0x01" }] },
 // ]
 // ---
 default Order dec
@@ -37,8 +38,10 @@ function walk_memory(x : bits(2)) -> bits(2) = {
   0b11
 }
 
+function finish_value(value : bits(2)) -> bits(2) = value
+
 function prop(x : bits(2)) -> bool = {
   path_x = x;
-  out_value = walk_memory(x);
+  out_value = finish_value(walk_memory(x));
   true
 }

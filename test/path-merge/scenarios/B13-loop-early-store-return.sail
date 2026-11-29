@@ -1,7 +1,7 @@
 // --- TOML
 // sequential_ram = true
 // title = "两次迭代的循环里任一次可提前返回"
-// intent = "每次迭代先检查对应输入位，置位则返回迭代号，否则写一个字节。"
+// intent = "先查第 0 位，再查第 1 位。命中即返回轮号加一，未命中的轮次各写一字节，三个正常出口共用一次写回。"
 // inputs = { path_x = 2 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
@@ -12,6 +12,8 @@
 //   { input = [2], values = { out_value = "#b10" }, writes = [{ address = "0x4000", bytes = 1, data = "0xaa" }] },
 //   { input = [3], values = { out_value = "#b01" }, writes = [] },
 // ]
+// tail_function = "write_result_value"
+// tail_function_calls = { off = 3, merged = 1 }
 // ---
 default Order dec
 $include <prelude.sail>
@@ -29,8 +31,10 @@ function write2(x : bits(2)) -> bits(2) = {
   0b00
 }
 
+function write_result_value(value : bits(2)) -> unit = { out_value = value }
+
 function prop(x : bits(2)) -> bool = {
   path_x = x;
-  out_value = write2(x);
+  write_result_value(write2(x));
   out_value == (if x[0] == bitone then 0b01 else if x[1] == bitone then 0b10 else 0b00)
 }

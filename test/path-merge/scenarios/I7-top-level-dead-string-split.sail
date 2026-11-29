@@ -7,6 +7,10 @@
 // merge_concrete_values = false
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
+// expected_outcomes = [
+//   { input = [0], values = { out_value = "#b0" }, writes = [] },
+//   { input = [1], values = { out_value = "#b1" }, writes = [] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>

@@ -1,0 +1,3 @@
+(declare-const path_mode (_ BitVec 1))
+(= path_mode #b0)
+(= path_mode #b1)

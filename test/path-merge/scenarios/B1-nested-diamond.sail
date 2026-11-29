@@ -1,10 +1,19 @@
 // --- TOML
 // title = "合并两层菱形分叉"
-// intent = "完成内层和外层汇合，并保留四个输入对应的结果。"
+// intent = "两次内层选择分别给出 00/01 和 10/11，因此结果是 x @ y。每个内层后继合并后各进入一次，外层公共写回从四次降到一次。"
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 4
 // must_merge = "四种结果都是两位位向量，且状态写入相同。"
 // expect_paths_merged = 1
+// tail_function = "write_result_value"
+// tail_function_calls = { off = 4, merged = 1 }
+// loop_entries = [{ function = "inner_result", arg = 0, values = [0, 1] }]
+// expected_outcomes = [
+//   { input = [0, 0], values = { out_value = "#b00" }, accesses = [] },
+//   { input = [0, 1], values = { out_value = "#b01" }, accesses = [] },
+//   { input = [1, 0], values = { out_value = "#b10" }, accesses = [] },
+//   { input = [1, 1], values = { out_value = "#b11" }, accesses = [] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -13,13 +22,20 @@ register path_x : bits(1)
 register path_y : bits(1)
 register out_value : bits(2)
 
+function write_result_value(value : bits(2)) -> unit = { out_value = value }
+
+function inner_result(arm : bits(1), value : bits(2)) -> bits(2) = value
+
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
-  out_value = if x == 0b0 then {
-    if y == 0b0 then 0b00 else 0b01
+  let result_value = if x == 0b0 then {
+    let value = if y == 0b0 then 0b00 else 0b01;
+    inner_result(0b0, value)
   } else {
-    if y == 0b0 then 0b10 else 0b11
+    let value = if y == 0b0 then 0b10 else 0b11;
+    inner_result(0b1, value)
   };
+  write_result_value(result_value);
   out_value == (x @ y)
 }
