@@ -2872,6 +2872,10 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
     let pc = frame.pc;
     let control = matches!(&retry, ConsumerRetry::LoopControl { .. });
     let nested = frame.region_execution.is_some();
+    let local_retry = mode == MergeMode::Adaptive
+        && can_split_nested_branch(frame, state)
+        && crate::config::RegionOptions::current().partial_commit_retry_operand
+        && !matches!(&retry, ConsumerRetry::Operand { split: Some(_), .. });
     let depth = frame.region_execution.as_ref().map_or(1, |parent| parent.depth + 1);
     if crate::config::RegionOptions::current().merge_depth_limit().is_some_and(|limit| depth > limit) {
         if nested && !control {
@@ -2889,7 +2893,12 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
                 let summaries = state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global));
                 let candidate = match region(frame, shared, summaries, false) {
                     Ok(candidate) if !candidate.has_back_edge => candidate,
-                    Ok(_) if nested => return Err(reject(frame, SpeculativeRejectReason::HasBackEdge)),
+                    Ok(_) if nested && !local_retry => return Err(reject(frame, SpeculativeRejectReason::HasBackEdge)),
+                    Err(error) if local_retry => {
+                        // 调用方仍持有这条指令已求值的操作数和完整守卫。
+                        record_local_rejection(frame, state, shared, &error);
+                        return Ok(None);
+                    }
                     Err(error) if nested => return Err(error),
                     _ => return Ok(None),
                 };
