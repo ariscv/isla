@@ -370,8 +370,40 @@ impl<B: BV> Solver<'_, B> {
         true
     }
 
+    // 标签相等只需比较当前绑定。若标签是 ITE，活动守卫直接选中
+    // 字面量臂时也可证明；冻结的作用域与当前守卫必须仍代表同一条件。
+    fn guard_proves_tag(&self, condition: &Exp<Sym>) -> bool {
+        let Exp::Eq(left, right) = condition else { return false };
+        let (Exp::Var(tag), Exp::Bits64(label)) = (&**left, &**right) else { return false };
+        let tag = self.decls[tag].current_ast();
+        let label = Ast::mk_bv_u64(self.ctx, label.len(), label.lower_u64());
+        if tag.z3_ast == label.z3_ast {
+            return true;
+        }
+        let equal = tag.mk_eq(&label);
+        let choice = tag.rewrite_kind(DeclKind::ITE).then(|| tag.rewrite_args());
+        self.transaction_conditions.iter().zip(&self.transaction_condition_scopes).rev().any(|(guard, frozen)| {
+            let Some(frozen) = frozen else { return false };
+            let Some((sym, positive)) = dedup::literal(guard) else { return false };
+            let current = self.decls[&sym].current_ast();
+            let active = if positive { current } else { current.mk_not() };
+            if active.z3_ast != frozen.z3_ast {
+                return false;
+            }
+            active.z3_ast == equal.z3_ast
+                || choice.as_ref().is_some_and(|args| {
+                    (active.z3_ast == args[0].z3_ast && args[1].z3_ast == label.z3_ast)
+                        || (active.z3_ast == args[0].mk_not().z3_ast && args[2].z3_ast == label.z3_ast)
+                })
+        })
+    }
+
     pub(crate) fn defer_assertion(&mut self, condition: Exp<Sym>, info: SourceLoc) {
         assert!(self.deferred_region_queries && !self.savepoints.is_empty(), "义务必须在延迟区域事务中记录");
+        if self.guard_proves_tag(&condition) {
+            self.assert(condition);
+            return;
+        }
         let guard = self
             .transaction_conditions
             .iter()

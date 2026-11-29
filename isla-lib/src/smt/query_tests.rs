@@ -840,3 +840,33 @@ fn default_rebinding_invalidates_witness_for_buffered_assertions() {
         }
     });
 }
+
+#[test]
+fn deferred_tag_obligation_uses_frozen_guard_and_keeps_assertion() {
+    in_default_process("deferred_tag_obligation_uses_frozen_guard_and_keeps_assertion", || {
+        crate::config::RegionOptions { lazy_z3_scope: true, ..Default::default() }.configure();
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let guard = solver.declare_const(Ty::Bool, info);
+        let other = solver.declare_const(Ty::Bool, info);
+        let choice = |guard| {
+            Exp::Ite(Box::new(Exp::Var(guard)), Box::new(smtlib::bits64(2, 32)), Box::new(smtlib::bits64(1, 32)))
+        };
+        let tag = solver.define_const(choice(guard), info);
+        let test = Exp::Eq(Box::new(Exp::Var(tag)), Box::new(smtlib::bits64(2, 32)));
+        solver.with_deferred_region_queries(|solver| {
+            let tx = solver.start_transaction_with_guard(Some(Exp::Var(guard)));
+            solver.defer_assertion(test.clone(), info);
+            assert_eq!(solver.deferred_assertions.as_ref().unwrap().arm.obligations.len(), 0);
+            assert!(solver
+                .transaction_events
+                .iter()
+                .any(|e| matches!(e,Event::Smt(Def::Assert(exp),..) if exp == &test)));
+            solver.add(Def::DefineConst(tag, choice(other)));
+            solver.defer_assertion(test, info);
+            assert_eq!(solver.deferred_assertions.as_ref().unwrap().arm.obligations.len(), 1);
+            solver.rollback_transaction(tx);
+        });
+    });
+}
