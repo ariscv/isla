@@ -103,6 +103,7 @@ pub(in crate::smt) struct PrefixIndex<'ctx> {
     pub(super) arm_facts: RefCell<ArmFacts>,
     pub(super) layouts: HashMap<Sym, ScalarLayout>,
     symbols: ahash::AHashMap<Sym, Position>,
+    guard_abbreviations: HashMap<Sym, Position>,
     symbol_upper_bounds: RefCell<HashMap<Sym, ScalarUpperBound>>,
     rebindings: usize,
     // 守卫和断言不改变定义。符号绑定回退或重绑时统一清空。
@@ -122,7 +123,8 @@ pub(in crate::smt) struct PrefixIndex<'ctx> {
 
 #[derive(Default)]
 pub(super) struct ProjectionCache {
-    pub(super) assertions: Vec<Z3_ast>,
+    pub(super) assertions: Vec<Option<Z3_ast>>,
+    complete_assertions: usize,
     pub(super) guards: Vec<Z3_ast>,
     pub(super) ordinary: ProjectionLayer,
     pub(super) active: ProjectionLayer,
@@ -261,6 +263,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             arm_facts: Default::default(),
             layouts: Default::default(),
             symbols: Default::default(),
+            guard_abbreviations: Default::default(),
             symbol_upper_bounds: Default::default(),
             rebindings: 0,
             definitions: RefCell::default(),
@@ -313,7 +316,11 @@ impl<'ctx> PrefixIndex<'ctx> {
                 self.domains.get_mut().clear();
                 self.bool_symbols.push((position, sym));
             }
-        } else if let Event::Smt(Def::Assert(exp), ..) = event {
+        } else if let Event::Smt(Def::Assert(exp), attrs, _) = event {
+            if attrs.is_guard_abbreviation() {
+                let (symbol, _) = guard_abbreviation_parts(exp);
+                assert!(self.guard_abbreviations.insert(symbol, position).is_none());
+            }
             // 缓冲断言可能在提交时套上臂守卫。只登记已发布的公式。
             if segment != BUFFERED {
                 if let Some((slice, value)) = slice_exclusion(exp) {
@@ -370,6 +377,12 @@ impl<'ctx> PrefixIndex<'ctx> {
         let has_suffix = reversed.peek().is_some();
         let mut removed_binding = false;
         for (segment, index, event) in reversed {
+            if let Event::Smt(Def::Assert(exp), attrs, _) = event {
+                if attrs.is_guard_abbreviation() {
+                    let (symbol, _) = guard_abbreviation_parts(exp);
+                    self.guard_abbreviations.remove(&symbol);
+                }
+            }
             if let Some((sym, _)) = binding(event) {
                 removed_binding = true;
                 if self.incremental_choices {
@@ -438,6 +451,7 @@ impl<'ctx> PrefixIndex<'ctx> {
         self.bounds.get_mut().clear();
         let cache = self.projection.get_mut();
         let preserve = preserve.min(cache.assertions.len());
+        cache.complete_assertions = cache.complete_assertions.min(preserve);
         if preserve < cache.assertions.len() {
             for facts in cache.ordinary.anchors.values_mut() {
                 // 依赖索引含有被删根的子节点，先丢掉裸指针再释放根引用。
@@ -453,7 +467,7 @@ impl<'ctx> PrefixIndex<'ctx> {
                 facts.indexed = 0;
                 facts.related.clear();
             }
-            for key in cache.assertions.drain(preserve..) {
+            for key in cache.assertions.drain(preserve..).flatten() {
                 self.asts.release_stable(key);
             }
         }
@@ -539,7 +553,9 @@ impl<'ctx> PrefixIndex<'ctx> {
             + map_bytes::<Z3_ast, usize>(self.asts.stable.borrow().capacity())
             + layers.capacity() * size_of::<GuardBounds>()
             + guarded_bytes
-            + (cache.assertions.capacity() + cache.guards.capacity()) * size_of::<Z3_ast>()
+            + cache.assertions.capacity() * size_of::<Option<Z3_ast>>()
+            + cache.guards.capacity() * size_of::<Z3_ast>()
+            + map_bytes::<Sym, Position>(self.guard_abbreviations.capacity())
             + self.asts.heap_bytes()
             + self.ordinary_asts.heap_bytes()
             + [&cache.ordinary, &cache.active]
@@ -660,6 +676,11 @@ impl<'a, B: BV> PathConditions<'a, B> {
         }
     }
 
+    pub(super) fn guard_abbreviation(&self, sym: Sym) -> Option<&'a Exp<Sym>> {
+        let assertion = self.assertion(*self.index.guard_abbreviations.get(&sym)?);
+        Some(guard_abbreviation_parts(assertion).1)
+    }
+
     pub(super) fn assertions(&self) -> impl Iterator<Item = &'a Exp<Sym>> + '_ {
         self.index.assertions.iter().rev().map(|position| self.assertion(*position)).chain(self.guards)
     }
@@ -722,10 +743,31 @@ impl<'a, B: BV> PathConditions<'a, B> {
     }
 
     pub(super) fn translate_projection_suffix(&self, solver: &Solver<'_, B>, cache: &mut ProjectionCache) {
-        for &position in &self.index.assertions[cache.assertions.len()..] {
-            let ast = solver.translate_projection_assertion(self.assertion(position));
-            cache.assertions.push(self.index.asts.keep_stable(ast));
+        cache.assertions.resize(self.index.assertions.len(), None);
+        let start = cache.complete_assertions;
+        for (entry, &position) in cache.assertions[start..].iter_mut().zip(&self.index.assertions[start..]) {
+            entry.get_or_insert_with(|| {
+                self.index.asts.keep_stable(solver.translate_projection_assertion(self.assertion(position)))
+            });
         }
+        cache.complete_assertions = cache.assertions.len();
+        self.translate_projection_guards(solver, cache);
+    }
+
+    pub(super) fn projection_assertion(
+        &self,
+        solver: &Solver<'_, B>,
+        cache: &mut ProjectionCache,
+        reverse_index: usize,
+        exp: &Exp<Sym>,
+    ) -> Ast<'_> {
+        cache.assertions.resize(self.index.assertions.len(), None);
+        let entry = &mut cache.assertions[self.index.assertions.len() - 1 - reverse_index];
+        let key = *entry.get_or_insert_with(|| self.index.asts.keep_stable(solver.translate_projection_assertion(exp)));
+        self.index.asts.get(key)
+    }
+
+    pub(super) fn translate_projection_guards(&self, solver: &Solver<'_, B>, cache: &mut ProjectionCache) {
         for guard in &self.guards[cache.guards.len()..] {
             let ast = solver.translate_projection_assertion(guard);
             let key = if self.index.incremental_choices {
@@ -777,11 +819,9 @@ impl<'a, B: BV> PathConditions<'a, B> {
         let asts = &self.index.asts;
         let mut cache = self.index.projection.borrow_mut();
         self.translate_projection_suffix(solver, &mut cache);
-        let ProjectionCache { assertions, guards, ordinary, active } = &mut *cache;
+        let ProjectionCache { assertions, guards, ordinary, active, .. } = &mut *cache;
         let mut rebuilt = HashMap::new();
-        for (is_guard, layer, roots, owners) in
-            [(false, ordinary, assertions, &self.index.ordinary_asts), (true, active, guards, asts)]
-        {
+        for (is_guard, layer, owners) in [(false, ordinary, &self.index.ordinary_asts), (true, active, asts)] {
             let facts = layer.anchors.entry(owners.keep(anchor.clone())).or_default();
             let checked = match facts.candidates.get(&value.z3_ast) {
                 Some(BranchCheck::ExcludedAt(_)) => return true,
@@ -789,7 +829,12 @@ impl<'a, B: BV> PathConditions<'a, B> {
                 None => 0,
             };
             let mut independent = HashSet::new();
-            for (index, &key) in roots.iter().enumerate().skip(facts.indexed) {
+            let keys = assertions
+                .iter()
+                .filter(|_| !is_guard)
+                .map(|key| key.unwrap())
+                .chain(guards.iter().filter(|_| is_guard).copied());
+            for (index, key) in keys.enumerate().skip(facts.indexed) {
                 let Some(related) = facts.projection.contains_anchor(key, anchor, value, &mut independent) else {
                     return false;
                 };

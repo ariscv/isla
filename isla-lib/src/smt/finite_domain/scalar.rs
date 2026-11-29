@@ -93,7 +93,9 @@ impl Facts {
                 Var(sym) => {
                     if seen.insert((*sym, truth)) {
                         self.constant(*sym, Bool(truth));
-                        pending.extend(prefix.definition(*sym).map(|exp| (exp, truth)));
+                        pending.extend(
+                            prefix.definition(*sym).or_else(|| prefix.guard_abbreviation(*sym)).map(|exp| (exp, truth)),
+                        );
                     }
                 }
                 Not(inner) => pending.push((inner, !truth)),
@@ -137,6 +139,7 @@ pub(super) struct ArmFacts {
     ordinary: Facts,
     guards: Facts,
     derived: HashMap<Sym, Option<Exp<Sym>>>,
+    guard_truths: HashMap<Sym, Option<bool>>,
 }
 
 impl ArmFacts {
@@ -144,6 +147,7 @@ impl ArmFacts {
         use crate::executor::stats::memory_stats::{exp_heap_bytes, map_bytes};
         self.ordinary.heap_bytes()
             + self.guards.heap_bytes()
+            + map_bytes::<Sym, Option<bool>>(self.guard_truths.capacity())
             + map_bytes::<Sym, Option<Exp<Sym>>>(self.derived.capacity())
             + self.derived.values().flatten().map(exp_heap_bytes).sum::<usize>()
     }
@@ -151,6 +155,7 @@ impl ArmFacts {
     pub(super) fn truncate_guards(&mut self, depth: usize) {
         self.guards.truncate(depth);
         self.derived.clear();
+        self.guard_truths.clear();
     }
 
     pub(super) fn truncate_assertions(&mut self, depth: usize) {
@@ -180,19 +185,24 @@ impl ArmFacts {
         for guard in &solver.transaction_conditions[self.guards.marks.len()..] {
             self.guards.record(guard, prefix);
             self.derived.clear();
+            self.guard_truths.clear();
         }
     }
 
     /// 只有仍在作用域内的布尔前提可以化简普通断言的守卫。
     /// 前提本身仍参加枚举和认证，产生的条件残余不写回原路径。
-    pub(super) fn guarded_assertion<'a>(&self, assertion: &'a Exp<Sym>) -> Cow<'a, Exp<Sym>> {
+    pub(super) fn guarded_assertion<'a, B: BV>(
+        &mut self,
+        assertion: &'a Exp<Sym>,
+        prefix: &PathConditions<'_, B>,
+    ) -> Cow<'a, Exp<Sym>> {
         use Exp::*;
         let mut tail = assertion;
         let mut antecedents = Vec::new();
         let mut changed = false;
         while let Or(left, next) = tail {
             let Not(guard) = left.as_ref() else { break };
-            let remainder = self.guard_remainder(guard);
+            let remainder = self.guard_remainder(guard, prefix);
             match remainder.as_ref() {
                 Bool(false) => return Cow::Owned(Bool(true)),
                 Bool(true) => changed = true,
@@ -211,24 +221,67 @@ impl ArmFacts {
         })
     }
 
-    fn guard_remainder<'a>(&self, guard: &'a Exp<Sym>) -> Cow<'a, Exp<Sym>> {
+    fn guard_truth<B: BV>(&mut self, guard: &Exp<Sym>, prefix: &PathConditions<'_, B>) -> Option<bool> {
         use Exp::*;
         match guard {
-            Var(sym) => match self.guards.constants.get(sym) {
-                Some(Bool(truth)) => Cow::Owned(Bool(*truth)),
-                _ => Cow::Borrowed(guard),
-            },
-            Not(inner) => match self.guard_remainder(inner) {
+            Bool(value) => Some(*value),
+            Var(sym) => {
+                if let Some(Bool(truth)) = self.guards.constants.get(sym) {
+                    return Some(*truth);
+                }
+                if let Some(&truth) = self.guard_truths.get(sym) {
+                    return truth;
+                }
+                let truth = prefix
+                    .definition(*sym)
+                    .or_else(|| prefix.guard_abbreviation(*sym))
+                    .and_then(|definition| self.guard_truth(definition, prefix));
+                self.guard_truths.insert(*sym, truth);
+                truth
+            }
+            Eq(left, right) | Neq(left, right) => {
+                let bits = |exp: &Exp<Sym>| {
+                    if let Var(sym) = exp {
+                        if let Some(value) = self.guards.constants.get(sym) {
+                            return constant(value);
+                        }
+                    }
+                    constant(resolve(exp, prefix))
+                };
+                Some((bits(left.as_ref())? == bits(right.as_ref())?) == matches!(guard, Eq(..)))
+            }
+            Not(inner) => self.guard_truth(inner, prefix).map(|truth| !truth),
+            And(left, right) | Or(left, right) => {
+                let decisive = matches!(guard, Or(..));
+                let left = self.guard_truth(left, prefix);
+                if left == Some(decisive) {
+                    return left;
+                }
+                let right = self.guard_truth(right, prefix);
+                if right == Some(decisive) || left == right {
+                    right
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn guard_remainder<'a, B: BV>(&mut self, guard: &'a Exp<Sym>, prefix: &PathConditions<'_, B>) -> Cow<'a, Exp<Sym>> {
+        use Exp::*;
+        match guard {
+            Not(inner) => match self.guard_remainder(inner, prefix) {
                 Cow::Owned(Bool(truth)) => Cow::Owned(Bool(!truth)),
                 Cow::Owned(inner) => Cow::Owned(Not(Box::new(inner))),
                 Cow::Borrowed(_) => Cow::Borrowed(guard),
             },
             And(left, right) => {
-                let left = self.guard_remainder(left);
+                let left = self.guard_remainder(left, prefix);
                 if matches!(left.as_ref(), Bool(false)) {
                     return Cow::Owned(Bool(false));
                 }
-                let right = self.guard_remainder(right);
+                let right = self.guard_remainder(right, prefix);
                 match (left.as_ref(), right.as_ref()) {
                     (_, Bool(false)) => Cow::Owned(Bool(false)),
                     (Bool(true), _) => Cow::Owned(right.into_owned()),
@@ -239,7 +292,7 @@ impl ArmFacts {
                     _ => Cow::Borrowed(guard),
                 }
             }
-            _ => Cow::Borrowed(guard),
+            _ => self.guard_truth(guard, prefix).map_or(Cow::Borrowed(guard), |truth| Cow::Owned(Bool(truth))),
         }
     }
 

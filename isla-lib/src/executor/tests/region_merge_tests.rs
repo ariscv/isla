@@ -2017,6 +2017,7 @@ fn region_merge_unique_retry_gate_preserves_guard_checkpoint_and_fraction() {
         mode: crate::config::MergeMode::Adaptive,
         origin: (frame.function_name, 0, info()),
         handles_loop_branches: false,
+        local_control_slice: None,
         pending_branch: None,
         verified_prefix: None,
     });

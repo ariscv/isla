@@ -957,9 +957,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         for (event, condition) in
             self.transaction_events[start..].iter_mut().zip(&mut self.transaction_event_guards[start..])
         {
-            if let Event::Smt(Def::Assert(exp), ..) = event {
-                // 现有 Exp 没有 Implies；¬g∨c 与 g→c 等价，不新增全局表达式变体。
-                *exp = Exp::Or(Box::new(Exp::Not(Box::new(guard.clone()))), Box::new(exp.clone()));
+            if let Event::Smt(Def::Assert(exp), attrs, _) = event {
+                // 新符号的定义可跨臂共享，且它的输入已先发布为声明或定义。
+                if !attrs.is_guard_abbreviation() {
+                    *exp = Exp::Or(Box::new(Exp::Not(Box::new(guard.clone()))), Box::new(exp.clone()));
+                }
             }
             *condition = Some(match condition.take() {
                 Some(inner) => Exp::And(Box::new(guard.clone()), Box::new(inner)),

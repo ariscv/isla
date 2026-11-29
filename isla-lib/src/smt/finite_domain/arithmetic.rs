@@ -1,5 +1,6 @@
 //! 对原始定义建立共享表达式图。沿一组输入赋值遍历，只展开当前 ITE 值臂。
 use super::*;
+use std::borrow::Cow;
 use std::rc::Rc;
 
 type Formula = Exp<Sym>;
@@ -791,45 +792,41 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let batch_refutation = skip_false && self.ctx.has_unbounded_rewriting();
             let mut outputs = Vec::new();
             let stage1 = super::scalar::enabled() || graph.incremental;
-            let facts: Vec<_> = if stage1 {
-                let mut cache = prefix.index.projection.borrow_mut();
-                prefix.translate_projection_suffix(self, &mut cache);
-                prefix
-                    .assertions()
-                    .zip(cache.assertions.iter().rev().chain(&cache.guards))
-                    .map(|(exp, key)| (exp, prefix.index.asts.get(*key)))
-                    .collect()
-            } else {
-                prefix.assertions().map(|exp| (exp, self.translate_exp(exp))).collect()
-            };
-            // 条件残余只用于当前查询。保存点回退后原断言及其守卫仍在原处。
+            // 先化简前件，互斥臂留下的整条断言无需翻译。兼容其它投影入口的原式缓存。
             let ordinary = prefix.ordinary_assertion_count();
-            let facts: Vec<_> = {
-                let mut active = (self.region_queries_deferred() && !self.transaction_conditions.is_empty())
-                    .then(|| prefix.index.arm_facts.borrow_mut());
-                if let Some(active) = &mut active {
-                    active.update_guards(self, prefix);
-                }
-                facts
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(index, (exp, ast))| {
-                        let is_guard = index >= ordinary;
-                        let mut reduced = std::borrow::Cow::Borrowed(exp);
-                        let mut ast = ast;
-                        if let Some(active) = active.as_ref().filter(|_| !is_guard) {
-                            reduced = active.guarded_assertion(exp);
-                            if matches!(reduced.as_ref(), Exp::Bool(true)) {
-                                return None;
-                            }
-                            if !std::ptr::eq(exp, reduced.as_ref()) {
-                                ast = self.translate_exp(reduced.as_ref());
-                            }
+            let mut cache = stage1.then(|| prefix.index.projection.borrow_mut());
+            if let Some(cache) = &mut cache {
+                prefix.translate_projection_guards(self, cache);
+            }
+            let mut active = (self.region_queries_deferred() && !self.transaction_conditions.is_empty())
+                .then(|| prefix.index.arm_facts.borrow_mut());
+            if let Some(active) = &mut active {
+                active.update_guards(self, prefix);
+            }
+            let facts: Vec<_> = prefix
+                .assertions()
+                .enumerate()
+                .filter_map(|(index, exp)| {
+                    let is_guard = index >= ordinary;
+                    let reduced = match active.as_mut().filter(|_| !is_guard) {
+                        Some(active) => active.guarded_assertion(exp, prefix),
+                        None => Cow::Borrowed(exp),
+                    };
+                    if matches!(reduced.as_ref(), Exp::Bool(true)) {
+                        return None;
+                    }
+                    let ast = match (&mut cache, &reduced) {
+                        (Some(cache), Cow::Borrowed(_)) if is_guard => {
+                            prefix.index.asts.get(cache.guards[index - ordinary])
                         }
-                        Some((reduced, ast, is_guard))
-                    })
-                    .collect()
-            };
+                        (Some(cache), Cow::Borrowed(_)) => prefix.projection_assertion(self, cache, index, exp),
+                        _ => self.translate_exp(reduced.as_ref()),
+                    };
+                    Some((reduced, ast, is_guard))
+                })
+                .collect();
+            drop(active);
+            drop(cache);
             // 固定守卫同样要进入断言的依赖掩码，但在枚举栈中没有候选位置。
             let fixed_base = graph.state.inputs.len();
             let fixed_indices: HashMap<_, _> =

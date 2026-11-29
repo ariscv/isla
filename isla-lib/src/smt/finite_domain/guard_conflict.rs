@@ -47,7 +47,7 @@ impl<'a, B: BV> Facts<'a, '_, B> {
             return false;
         }
         use Exp::*;
-        let exp = resolve(exp, self.prefix);
+        let exp = resolve_guard(exp, self.prefix);
         let child = depth - 1;
         match exp {
             Bool(value) => *value != expected,
@@ -55,10 +55,10 @@ impl<'a, B: BV> Facts<'a, '_, B> {
             And(a, b) | Or(a, b) if matches!(exp, And(..)) == expected => {
                 self.require(a, expected, child) || self.require(b, expected, child)
             }
-            Ite(g, a, b) if matches!(resolve(a, self.prefix), Bool(value) if *value != expected) => {
+            Ite(g, a, b) if matches!(resolve_guard(a, self.prefix), Bool(value) if *value != expected) => {
                 self.require(g, false, child) || self.require(b, expected, child)
             }
-            Ite(g, a, b) if matches!(resolve(b, self.prefix), Bool(value) if *value != expected) => {
+            Ite(g, a, b) if matches!(resolve_guard(b, self.prefix), Bool(value) if *value != expected) => {
                 self.require(g, true, child) || self.require(a, expected, child)
             }
             And(..) | Or(..) | Ite(..) => {
@@ -78,7 +78,7 @@ impl<'a, B: BV> Facts<'a, '_, B> {
             return None;
         }
         use Exp::*;
-        let exp = resolve(exp, self.prefix);
+        let exp = resolve_guard(exp, self.prefix);
         let child = depth - 1;
         match exp {
             Bool(value) => Some(*value),

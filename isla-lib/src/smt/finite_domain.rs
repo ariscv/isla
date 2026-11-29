@@ -69,6 +69,16 @@ fn resolve<'a, 'prefix: 'a, B: BV>(mut exp: &'a Exp<Sym>, prefix: &PathCondition
     exp
 }
 
+// 只在布尔前提中沿缩写查找源表达式。原生翻译和候选锚点保留真实声明。
+fn resolve_guard<'a, 'prefix: 'a, B: BV>(mut exp: &'a Exp<Sym>, prefix: &PathConditions<'prefix, B>) -> &'a Exp<Sym> {
+    loop {
+        exp = resolve(exp, prefix);
+        let Exp::Var(sym) = exp else { return exp };
+        let Some(guard) = prefix.guard_abbreviation(*sym) else { return exp };
+        exp = guard;
+    }
+}
+
 /// 赋值的符号在表中预置为真。只在原始定义上查找指向这些符号的依赖。
 fn definition_uses_input<B: BV>(sym: Sym, prefix: &PathConditions<'_, B>, memo: &mut HashMap<Sym, bool>) -> bool {
     if let Some(&depends) = memo.get(&sym) {
@@ -113,10 +123,10 @@ fn implies_equality<B: BV>(
     mut negated: bool,
     visited: &mut HashSet<(*const Exp<Sym>, bool)>,
 ) -> bool {
-    let mut guard = resolve(guard, prefix);
+    let mut guard = resolve_guard(guard, prefix);
     while let Exp::Not(inner) = guard {
         negated = !negated;
-        guard = resolve(inner, prefix);
+        guard = resolve_guard(inner, prefix);
     }
     match guard {
         Exp::Eq(a, b) | Exp::Neq(a, b) if matches!(guard, Exp::Neq(..)) == negated => {
@@ -209,7 +219,7 @@ fn bound<B: BV>(
                 }
                 #[cfg(test)]
                 BOUND_NODE_VISITS.set(BOUND_NODE_VISITS.get() + 1);
-                let exp = resolve(exp, prefix);
+                let exp = resolve_guard(exp, prefix);
                 match exp {
                     Eq(lhs, rhs) | Neq(lhs, rhs) if matches!(exp, Eq(..)) != negated => {
                         let (lhs, rhs) = (resolve(lhs, prefix), resolve(rhs, prefix));
@@ -902,7 +912,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let mut cache = prefix.index.projection.borrow_mut();
         prefix.translate_projection_suffix(self, &mut cache);
-        let ProjectionCache { assertions, guards, ordinary, active } = &mut *cache;
+        let ProjectionCache { assertions, guards, ordinary, active, .. } = &mut *cache;
         let asts = &prefix.index.asts;
         let ordinary =
             &mut ordinary.anchors.entry(prefix.index.ordinary_asts.keep(anchor.clone())).or_default().projection;
@@ -912,7 +922,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let empty = HashMap::new();
         let mut dependent = Vec::new();
         let mut independent_residual = false;
-        for (&key, is_guard) in assertions.iter().rev().map(|k| (k, false)).chain(guards.iter().map(|k| (k, true))) {
+        for (key, is_guard) in
+            assertions.iter().rev().map(|key| (key.unwrap(), false)).chain(guards.iter().map(|&key| (key, true)))
+        {
             let facts = if is_guard { &mut *active } else { &mut *ordinary };
             if stopping() {
                 return FiniteDomain::Unknown;

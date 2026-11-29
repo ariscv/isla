@@ -231,6 +231,10 @@ pub(in crate::executor) struct Retry<B> {
 }
 
 impl<B: BV> Retry<B> {
+    pub(super) fn is_local(&self) -> bool {
+        matches!(self.target, Target::Local(_))
+    }
+
     fn matches(&self, frame: &LocalFrame<B>) -> bool {
         (self.function, self.pc, self.depth) == (frame.function_name, frame.pc, frame.backtrace.len())
     }
@@ -326,6 +330,48 @@ pub(in crate::executor) fn resume<B: BV>(
     frame.region_arrivals[0].loop_control_retry = Some(first);
     frame.region_arrivals[1].loop_control_retry = Some(retry);
     Ok(Some(true))
+}
+
+/// 已选定控制量的循环片可能穿过嵌套区域。随区域继承原调用深度和循环头。
+#[derive(Clone, Copy, Debug)]
+pub(in crate::executor) struct ControlSlice {
+    function: Name,
+    depth: usize,
+    head: usize,
+    info: SourceLoc,
+}
+
+impl ControlSlice {
+    pub(super) fn new(function: Name, depth: usize, region: &Arc<Region>, sites: Option<&[ControlSite]>) -> Self {
+        let site = sites
+            .and_then(|sites| {
+                sites.iter().find(|site| site.region.as_ref().is_some_and(|control| Arc::ptr_eq(control, region)))
+            })
+            .expect("控制量拆片必须来自当前调用的循环分析");
+        Self { function, depth, head: site.head, info: site.info }
+    }
+}
+
+/// 到达下一段时只交回一个继续帧。组织者照常为该帧建立保存点与活动条件。
+pub(in crate::executor) fn abbreviate_back_edge<B: BV>(frame: &mut LocalFrame<B>, solver: &mut Solver<B>) -> bool {
+    let Some(execution) = &frame.region_execution else { return false };
+    let Some(slice) = execution.local_control_slice else { return false };
+    if execution.remote_cancel.is_some()
+        || (frame.function_name, frame.backtrace.len(), frame.pc) != (slice.function, slice.depth, slice.head)
+    {
+        return false;
+    }
+    let access = frame.local_state.speculative_access.as_ref().unwrap();
+    let guard = access.guard.as_ref().expect("继续帧必须有到达条件");
+    let symbol = solver.abbreviate_guard(guard.clone(), slice.info);
+    let mut continued = frame.clone();
+    let owner = solver.new_logical_arm(frame.region_arm);
+    continued.region_arm = Some(owner);
+    let access = cost::make_mut(&mut continued.local_state).speculative_access.as_mut().unwrap();
+    access.guard = Some(Var(symbol));
+    access.arm = Some(owner);
+    frame.region_arrivals.push(continued);
+    true
 }
 
 fn enabled<B: BV>(frame: &LocalFrame<B>, state: &TaskState<B>, info: SourceLoc) -> bool {

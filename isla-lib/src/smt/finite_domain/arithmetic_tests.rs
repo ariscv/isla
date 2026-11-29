@@ -326,3 +326,112 @@ fn stage3_choice_dag_reuses_completed_combinations_and_remaps_arrival_bounds() {
     solver.rollback_transaction(root);
     assert!(!PathConditions::new(&solver).unwrap().index.joined_choices.contains_key(&out));
 }
+
+#[test]
+fn segment_carry_excludes_previous_bitvector_slice() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    config.solver_options.incremental_choice_dag = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let n = solver.declare_bitvector(64, info);
+    let first = solver.define_const(Eq(Box::new(Var(n)), Box::new(bits64(1, 64))), info);
+    let fourth = solver.define_const(Eq(Box::new(bits64(4, 64)), Box::new(Var(n))), info);
+    let previous = And(Box::new(Var(first)), Box::new(Var(solver.declare_const(Ty::Bool, info))));
+    let input = solver.declare_bitvector(128, info);
+    solver.assert(Or(Box::new(eq(input, 2)), Box::new(eq(input, 3))));
+    let projected = Bvmul(Box::new(Var(input)), Box::new(integer(9)));
+    let mem = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(64)), Box::new(Ty::BitVec(8))), info);
+    let read = solver.declare_bitvector(8, info);
+    let equality = Eq(Box::new(Var(read)), Box::new(Select(Box::new(Var(mem)), Box::new(bits64(0, 64)))));
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        solver.start_transaction_with_guard(Some(previous));
+        solver.assert(equality);
+        solver.commit_transaction();
+        let later = solver.start_transaction_with_guard(Some(Var(fourth)));
+        let prefix = PathConditions::new(solver).unwrap();
+        let ordinary = prefix.ordinary_suffix(0).last().unwrap();
+        let mut facts = prefix.index.arm_facts.borrow_mut();
+        facts.update_guards(solver, &prefix);
+        assert_eq!(facts.guarded_assertion(ordinary, &prefix).as_ref(), &Bool(true));
+        drop(facts);
+        let mut outcomes = Vec::new();
+        solver
+            .combined_values(&prefix, &projected, |_, exact| {
+                outcomes.push(exact);
+                true
+            })
+            .unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert!(prefix.index.projection.borrow().assertions.last().unwrap().is_none());
+        solver.rollback_transaction(later);
+        solver.rollback_transaction(root);
+    });
+}
+
+fn segment_carry_alias(solver: &mut Solver<'_, B64>, guard: Exp<Sym>, info: SourceLoc) -> Sym {
+    solver.abbreviate_guard(guard, info)
+}
+
+#[test]
+fn segment_carry_alias_preserves_pte_facts_and_certification() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    config.solver_options.incremental_choice_dag = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let pte = solver.declare_bitvector(64, info);
+    let valid_bit = solver.define_bitvector(Extract(0, 0, Box::new(Var(pte))), info);
+    let valid = Eq(Box::new(Var(valid_bit)), Box::new(bits64(1, 1)));
+    let enabled = Var(solver.declare_const(Ty::Bool, info));
+    let success = And(Box::new(enabled), Box::new(valid.clone()));
+    let width = solver.define_const(Ite(Box::new(valid.clone()), Box::new(integer(8)), Box::new(integer(16))), info);
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        let alias = segment_carry_alias(solver, success.clone(), info);
+        assert_ne!(solver.translate_exp(&Var(alias)).z3_ast, solver.translate_exp(&success).z3_ast);
+        let arm = solver.start_transaction_with_guard(Some(Var(alias)));
+        let prefix = PathConditions::new(solver).unwrap();
+        assert_eq!(prefix.known_choice(solver, &valid), Some(true));
+        let bit = Var(valid_bit);
+        assert_eq!(prefix.assertion_bound(&bit, resolve(&bit, &prefix)), Some(vec![bits64(1, 1)]));
+        let start = test_query_count();
+        assert_eq!(solver.check_sat_with_for_bool(&eq(width, 16), info), SmtResult::Unsat);
+        assert_eq!(test_query_count(), start);
+        solver.rollback_transaction(arm);
+        solver.rollback_transaction(root);
+    });
+}
+
+#[test]
+fn segment_carry_alias_ancestor_rollback_restores_scope() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let pte = solver.declare_bitvector(8, info);
+    let valid = Eq(Box::new(Var(pte)), Box::new(bits64(1, 8)));
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        let boundary = solver.start_transaction();
+        let alias = segment_carry_alias(solver, valid.clone(), info);
+        let continued = solver.start_transaction_with_guard(Some(Var(alias)));
+        assert_eq!(PathConditions::new(solver).unwrap().known_choice(solver, &valid), Some(true));
+        solver.rollback_transaction(continued);
+        assert_eq!(PathConditions::new(solver).unwrap().known_choice(solver, &valid), None);
+        solver.commit_transaction();
+        solver.rollback_transaction(root);
+        assert_eq!(solver.length(pte), Some(8));
+        assert!(!solver.decls.contains_key(&alias));
+        assert!(solver.transaction_events.is_empty());
+        assert_eq!(PathConditions::new(solver).unwrap().known_choice(solver, &valid), None);
+        let _ = boundary;
+    });
+}

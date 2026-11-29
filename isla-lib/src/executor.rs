@@ -2992,6 +2992,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         return Err(ExecError::Type(format!("Jump on non boolean {:?}", &value), *info));
                     }
                 }
+                if frame.pc < jump_pc && region_merge::loop_control::abbreviate_back_edge(frame, solver) {
+                    return Ok(Run::Suspended);
+                }
             }
             // Goto 是无条件跳转，没有分支条件可供具体化，因此限制触发时只能截断。
             Instr::Goto(target) => {
@@ -3021,10 +3024,14 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         panic!("goto returned an invalid execution-limit decision")
                     }
                 }
-                if *target < frame.pc {
+                let source = frame.pc;
+                if *target < source {
                     path_account::back_edge(frame.function_name);
                 }
                 frame.pc = *target;
+                if *target < source && region_merge::loop_control::abbreviate_back_edge(frame, solver) {
+                    return Ok(Run::Suspended);
+                }
             }
             Instr::Copy(loc, exp, info) => {
                 let mut value =

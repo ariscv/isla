@@ -103,6 +103,7 @@ pub(super) struct RegionExecution {
     pub mode: MergeMode,
     pub origin: (Name, usize, SourceLoc),
     pub(super) handles_loop_branches: bool,
+    pub(super) local_control_slice: Option<loop_control::ControlSlice>,
     pub pending_branch: Option<(Sym, usize, Arc<Region>, SourceLoc)>,
     pub verified_prefix: Option<prefix_commit::Cut>,
 }
@@ -1322,6 +1323,7 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
         region: region.clone(),
         handles_loop_branches: false,
         pending_branch: None,
+        local_control_slice: parent.as_ref().and_then(|outer| outer.local_control_slice),
         verified_prefix: None,
         entry_depth: frame.backtrace.len(),
         catch_return: None,
@@ -1532,6 +1534,14 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         // 没有真实入口 Jump，循环的真实回边继续使用共享预算。
         let execution = base.region_execution.as_mut().unwrap();
         execution.iteration_budget = None;
+        if control_retry.as_ref().is_some_and(loop_control::Retry::is_local) {
+            execution.local_control_slice = Some(loop_control::ControlSlice::new(
+                base.function_name,
+                base.backtrace.len(),
+                &region,
+                base.loop_control_sites.as_deref(),
+            ));
+        }
         if let Some(parent) = &frame.region_execution {
             execution.remaining = parent.remaining.clone();
         }

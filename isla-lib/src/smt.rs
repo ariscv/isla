@@ -564,7 +564,7 @@ pub struct DefAttrs {
 impl fmt::Debug for DefAttrs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // DAG 导出沿用路径缓存可持久化的属性，不包括执行器内部的汇合来源。
-        f.debug_struct("DefAttrs").field("attrs", &(self.attrs & !8)).finish()
+        f.debug_struct("DefAttrs").field("attrs", &(self.attrs & !24)).finish()
     }
 }
 
@@ -589,6 +589,10 @@ impl DefAttrs {
         Self { attrs: self.attrs | 8 }
     }
 
+    fn is_guard_abbreviation(self) -> bool {
+        self.attrs & 16 != 0
+    }
+
     /// 只供延后义务认证使用的定义。
     #[cfg(test)]
     fn deferred_obligation(self) -> Self {
@@ -603,6 +607,15 @@ impl DefAttrs {
     pub fn is_uninteresting(self) -> bool {
         self.attrs & 1 > 0
     }
+}
+
+fn guard_abbreviation_parts(exp: &Exp<Sym>) -> (Sym, &Exp<Sym>) {
+    if let Exp::Eq(left, right) = exp {
+        if let Exp::Var(symbol) = **left {
+            return (symbol, right);
+        }
+    }
+    unreachable!("守卫缩写必须用独立布尔符号和等式表示")
 }
 
 #[derive(Clone, Debug)]
@@ -3508,6 +3521,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let _ = &cost_scope;
         match &def {
             Def::Assert(exp) => {
+                if self.def_attrs.is_guard_abbreviation() {
+                    let (symbol, guard) = guard_abbreviation_parts(exp);
+                    // 只沿原守卫选 RAM 和汇合值，原生绑定仍为独立常量。
+                    let relation = self.choice_guard(guard);
+                    self.decls.get_mut(&symbol).expect("守卫缩写必须已声明").choice_relation = relation;
+                }
                 self.knowledge.constrain();
                 self.asserts_since_check += 1;
                 self.clear_stashed_model();
@@ -3676,6 +3695,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let sym = self.fresh();
         self.add_with_location(Def::DefineConst(sym, exp), info);
         sym
+    }
+
+    /// 用独立的原生布尔常量保存到达条件。DefineConst 会把原生表达式内联到每次引用。
+    pub(crate) fn abbreviate_guard(&mut self, guard: Exp<Sym>, info: SourceLoc) -> Sym {
+        let symbol = self.declare_const(Ty::Bool, info);
+        let equality = Exp::Eq(Box::new(Exp::Var(symbol)), Box::new(guard));
+        self.add_event(Event::Smt(Def::Assert(equality), DefAttrs { attrs: 16 }, info));
+        symbol
     }
 
     pub fn declare_bitvector(&mut self, width: u32, info: SourceLoc) -> Sym {
