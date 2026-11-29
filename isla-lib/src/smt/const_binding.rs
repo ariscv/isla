@@ -11,8 +11,8 @@ pub(super) struct ConstBinding<'ctx> {
     replay_ast: Option<Ast<'ctx>>,
     identity: OnceCell<Rc<()>>,
     pub(super) choice_relation: Option<Ast<'ctx>>,
-    pub(super) join_guard: Option<super::join_selection::JoinSelector<'ctx>>,
-    pub(super) join_choice: Option<super::join_selection::JoinChoice<'ctx>>,
+    pub(super) join_guard: Option<Rc<super::join_selection::JoinSelector<'ctx>>>,
+    pub(super) join_choice: Option<Rc<super::join_selection::JoinChoice<'ctx>>>,
 }
 
 impl<'ctx> ConstBinding<'ctx> {

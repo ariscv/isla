@@ -965,7 +965,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         {
             if let Event::Smt(Def::Assert(exp), attrs, _) = event {
                 // 新符号的定义可跨臂共享，且它的输入已先发布为声明或定义。
-                if !attrs.is_guard_abbreviation() {
+                if !attrs.is_abbreviation() {
                     *exp = Exp::Or(Box::new(Exp::Not(Box::new(guard.clone()))), Box::new(exp.clone()));
                 }
             }

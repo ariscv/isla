@@ -103,7 +103,7 @@ pub(in crate::smt) struct PrefixIndex<'ctx> {
     pub(super) arm_facts: RefCell<ArmFacts>,
     pub(super) layouts: HashMap<Sym, ScalarLayout>,
     symbols: ahash::AHashMap<Sym, Position>,
-    guard_abbreviations: HashMap<Sym, Position>,
+    abbreviations: HashMap<Sym, Position>,
     symbol_upper_bounds: RefCell<HashMap<Sym, ScalarUpperBound>>,
     rebindings: usize,
     // 守卫和断言不改变定义。符号绑定回退或重绑时统一清空。
@@ -265,7 +265,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             arm_facts: Default::default(),
             layouts: Default::default(),
             symbols: Default::default(),
-            guard_abbreviations: Default::default(),
+            abbreviations: Default::default(),
             symbol_upper_bounds: Default::default(),
             rebindings: 0,
             definitions: RefCell::default(),
@@ -319,9 +319,9 @@ impl<'ctx> PrefixIndex<'ctx> {
                 self.bool_symbols.push((position, sym));
             }
         } else if let Event::Smt(Def::Assert(exp), attrs, _) = event {
-            if attrs.is_guard_abbreviation() {
-                let (symbol, _) = guard_abbreviation_parts(exp);
-                assert!(self.guard_abbreviations.insert(symbol, position).is_none());
+            if attrs.is_abbreviation() {
+                let (symbol, _) = abbreviation_parts(exp);
+                assert!(self.abbreviations.insert(symbol, position).is_none());
             }
             // 缓冲断言可能在提交时套上臂守卫。只登记已发布的公式。
             if segment != BUFFERED {
@@ -380,9 +380,9 @@ impl<'ctx> PrefixIndex<'ctx> {
         let mut removed_binding = false;
         for (segment, index, event) in reversed {
             if let Event::Smt(Def::Assert(exp), attrs, _) = event {
-                if attrs.is_guard_abbreviation() {
-                    let (symbol, _) = guard_abbreviation_parts(exp);
-                    self.guard_abbreviations.remove(&symbol);
+                if attrs.is_abbreviation() {
+                    let (symbol, _) = abbreviation_parts(exp);
+                    self.abbreviations.remove(&symbol);
                 }
             }
             if let Some((sym, _)) = binding(event) {
@@ -559,7 +559,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             + cache.assertions.capacity() * size_of::<Option<Z3_ast>>()
             + cache.visible_assertions.capacity() * size_of::<usize>()
             + cache.guards.capacity() * size_of::<Z3_ast>()
-            + map_bytes::<Sym, Position>(self.guard_abbreviations.capacity())
+            + map_bytes::<Sym, Position>(self.abbreviations.capacity())
             + self.asts.heap_bytes()
             + self.ordinary_asts.heap_bytes()
             + [&cache.ordinary, &cache.active]
@@ -676,13 +676,19 @@ impl<'a, B: BV> PathConditions<'a, B> {
     pub(super) fn definition(&self, sym: Sym) -> Option<&'a Exp<Sym>> {
         match self.event(*self.index.symbols.get(&sym)?) {
             Event::Smt(Def::DefineConst(_, exp), ..) => Some(exp),
-            _ => None,
+            _ => self.abbreviation(sym, DefAttrs::is_value_abbreviation),
         }
     }
 
     pub(super) fn guard_abbreviation(&self, sym: Sym) -> Option<&'a Exp<Sym>> {
-        let assertion = self.assertion(*self.index.guard_abbreviations.get(&sym)?);
-        Some(guard_abbreviation_parts(assertion).1)
+        self.abbreviation(sym, DefAttrs::is_guard_abbreviation)
+    }
+
+    fn abbreviation(&self, sym: Sym, matches: impl FnOnce(DefAttrs) -> bool) -> Option<&'a Exp<Sym>> {
+        let Event::Smt(Def::Assert(equality), attrs, _) = self.event(*self.index.abbreviations.get(&sym)?) else {
+            unreachable!("缩写位置必须引用等式断言");
+        };
+        matches(*attrs).then(|| abbreviation_parts(equality).1)
     }
 
     pub(super) fn assertions(&self) -> impl Iterator<Item = &'a Exp<Sym>> + '_ {

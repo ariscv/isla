@@ -1858,6 +1858,30 @@ pub fn validate_force_regions<B: BV>(shared: &SharedState<B>, limits: &Execution
     Ok(())
 }
 
+/// 继续帧读取已写入寄存器的新鲜符号。原臂和已有事件继续引用原值。
+fn abbreviate_written_registers<B: BV>(continued: &mut LocalFrame<B>, solver: &mut Solver<B>, info: SourceLoc) {
+    let local = cost::make_mut(&mut continued.local_state);
+    let modified = &local.speculative_access.as_ref().unwrap().writes.modified_regs;
+    let mut symbols = HashSet::with_hasher(ahash::RandomState::new());
+    for &register in modified {
+        if let Some(value) = local.regs.get_last_if_initialized(register) {
+            value.collect_symbolic_variables(&mut symbols);
+        }
+    }
+    let mut symbols: Vec<_> = symbols.into_iter().collect();
+    symbols.sort_unstable_by_key(|sym| sym.as_u32());
+    let substitutions: HashMap<_, _> =
+        symbols.into_iter().filter_map(|sym| solver.abbreviate_value(sym, info).map(|alias| (sym, alias))).collect();
+    if !substitutions.is_empty() {
+        let remap = crate::smt::SymRemap::for_value_substitution(substitutions);
+        local.regs.update_values(|name, value| {
+            if modified.contains(&name) && value.symbolic_variables().iter().any(|&sym| remap.get(sym) != sym) {
+                *value = value.remap_symbols(&remap);
+            }
+        });
+    }
+}
+
 /// 循环轮次和平级臂都复用相同入口初值，防止另一臂重新创建自由变量。
 pub(super) fn promote_initials<'ir, B: BV>(
     base: &mut LocalFrame<'ir, B>,

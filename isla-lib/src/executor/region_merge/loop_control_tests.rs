@@ -144,14 +144,12 @@ fn loop_control_domain_follows_trailing_zero_count_through_signed_division() {
 
 #[test]
 fn loop_back_edge_abbreviates_historical_register_read_guards() {
-    use crate::ir::regions::RegionPoint;
     use smtlib::Exp::{Bool, Neq};
 
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
     let info = SourceLoc::unknown();
-    let function = Name::from_u32(100);
     let register = Name::from_u32(101);
     let flag = solver.declare_const(smtlib::Ty::Bool, info);
     let other = solver.declare_const(smtlib::Ty::Bool, info);
@@ -159,50 +157,11 @@ fn loop_back_edge_abbreviates_historical_register_read_guards() {
     let history = Var(old);
     let choice = |guard: smtlib::Exp<Sym>| Neq(Box::new(guard), Box::new(history.clone()));
 
-    let mut frame = LocalFrame::new(function, &[], &Ty::Unit, None, &[Instr::Goto(0)]);
-    frame.region_execution = Some(RegionExecution {
-        remote_cancel: None,
-        region: Arc::new(Region {
-            branch_pc: 0,
-            has_back_edge: true,
-            join: RegionPoint::FunctionExit,
-            nodes: Default::default(),
-            kind: RegionKind::Reconvergent,
-            local_variables: Default::default(),
-        }),
-        entry_depth: 0,
-        catch_return: None,
-        write_depth: 0,
-        depth: 1,
-        remaining: None,
-        iteration_budget: None,
-        additional_fragments: None,
-        mode: crate::config::MergeMode::Adaptive,
-        origin: (function, 0, info),
-        handles_loop_branches: false,
-        local_control_slice: Some(ControlSlice { function, depth: 0, head: 0, info }),
-        pending_branch: None,
-        verified_prefix: None,
-    });
-    cost::make_mut(&mut frame.local_state).speculative_access = Some(AccessLog {
-        writes: WriteSet::default(),
-        reads: [register, Name::from_u32(102), Name::from_u32(103)]
-            .map(|name| (name, Vec::new(), Val::Bool(true)))
-            .into(),
-        read_guards: vec![history.clone(), history.clone(), Bool(true)],
-        guard: Some(Var(flag)),
-        initial_registers: HashMap::new(),
-        initial_variables: HashMap::new(),
-        initial_lets: HashMap::new(),
-        call_scope: 0,
-        function,
-        pc: 0,
-        location: info,
-        arm: None,
-        writes_allowed: true,
-        global_state: true,
-        ordered_events: false,
-    });
+    let mut frame = segment_boundary_frame(flag);
+    let access = cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap();
+    access.reads =
+        [register, Name::from_u32(102), Name::from_u32(103)].map(|name| (name, Vec::new(), Val::Bool(true))).into();
+    access.read_guards = vec![history.clone(), history.clone(), Bool(true)];
 
     for commit in [false, true] {
         let mut frame = frame.clone();
@@ -234,6 +193,126 @@ fn loop_back_edge_abbreviates_historical_register_read_guards() {
             solver.rollback_transaction(root);
             assert!(solver.next_join_symbol() > alias.as_u32());
             assert_eq!(solver.check_sat_with(&smtlib::Exp::Not(Box::new(history.clone())), info), SmtResult::Sat);
+        }
+    }
+}
+
+fn segment_boundary_frame(flag: Sym) -> LocalFrame<'static, B64> {
+    use crate::ir::regions::RegionPoint;
+
+    let function = Name::from_u32(100);
+    let info = SourceLoc::unknown();
+    let mut frame = LocalFrame::new(function, &[], &Ty::Unit, None, &[Instr::Goto(0)]);
+    frame.region_execution = Some(RegionExecution {
+        remote_cancel: None,
+        region: Arc::new(Region {
+            branch_pc: 0,
+            has_back_edge: true,
+            join: RegionPoint::FunctionExit,
+            nodes: Default::default(),
+            kind: RegionKind::Reconvergent,
+            local_variables: Default::default(),
+        }),
+        entry_depth: 0,
+        catch_return: None,
+        write_depth: 0,
+        depth: 1,
+        remaining: None,
+        iteration_budget: None,
+        additional_fragments: None,
+        mode: crate::config::MergeMode::Adaptive,
+        origin: (function, 0, info),
+        handles_loop_branches: false,
+        local_control_slice: Some(ControlSlice { function, depth: 0, head: 0, info }),
+        pending_branch: None,
+        verified_prefix: None,
+    });
+    cost::make_mut(&mut frame.local_state).speculative_access = Some(AccessLog {
+        writes: WriteSet::default(),
+        reads: Vec::new(),
+        read_guards: Vec::new(),
+        guard: Some(Var(flag)),
+        initial_registers: HashMap::new(),
+        initial_variables: HashMap::new(),
+        initial_lets: HashMap::new(),
+        call_scope: 0,
+        function,
+        pc: 0,
+        location: info,
+        arm: None,
+        writes_allowed: true,
+        global_state: true,
+        ordered_events: false,
+    });
+
+    frame
+}
+
+#[test]
+fn loop_back_edge_abbreviates_written_register_values() {
+    use smtlib::Exp::{Bvadd, Neq};
+
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    config.solver_options.incremental_choice_dag = true;
+    let ctx = Context::new(config);
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let flag = solver.declare_const(smtlib::Ty::Bool, info);
+    let input = solver.declare_bitvector(8, info);
+    let bits = |value| Bits64(B64::new(value, 8));
+    solver.assert(Eq(Box::new(Var(input)), Box::new(bits(6))));
+    let old = solver.define_bitvector(Bvadd(Box::new(Var(input)), Box::new(bits(1))), info);
+    let record = Name::from_u32(101);
+    let field = Name::from_u32(102);
+    let untouched = Name::from_u32(103);
+    let packet = |symbol| {
+        Val::Vector(vec![Val::Ctor(
+            field,
+            Box::new(Val::Struct([(field, Val::Symbolic(symbol))].into_iter().collect())),
+        )])
+    };
+    let mut frame = segment_boundary_frame(flag);
+    frame.regs_mut().insert(record, false, UVal::Init(packet(old)));
+    frame.regs_mut().insert(untouched, false, UVal::Init(Val::Symbolic(old)));
+    cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap().writes.modified_regs.insert(record);
+
+    for commit in [false, true] {
+        let mut frame = frame.clone();
+        let root = solver.start_transaction();
+        let first_symbol = solver.next_join_symbol();
+        let alias = solver.with_deferred_region_queries(|solver| {
+            assert!(abbreviate_back_edge(&mut frame, solver));
+            let continued = frame.region_arrivals.pop().unwrap();
+            let current = continued.regs().get_last_if_initialized(record).unwrap();
+            let alias = *current.symbolic_variables().iter().next().unwrap();
+            assert!(alias.as_u32() >= first_symbol, "继续帧仍直接展开上一段的寄存器值");
+            assert_eq!(*current, packet(alias));
+            assert_eq!(frame.regs().get_last_if_initialized(record), Some(&packet(old)));
+            assert_eq!(continued.regs().get_last_if_initialized(untouched), Some(&Val::Symbolic(old)));
+            assert!(solver.is_sail_bitvector(alias));
+            let (FiniteDomain::Known(values) | FiniteDomain::Bounded(values)) = solver.finite_domain(alias) else {
+                panic!("有限域投影必须读取缩写的右侧");
+            };
+            assert_eq!(values, [bits(7)]);
+            let equality = Eq(Box::new(Var(alias)), Box::new(Var(old)));
+            solver.defer_assertion(equality, info);
+            assert_eq!(solver.check_deferred_assertions(info), Some(SmtResult::Unsat));
+            alias
+        });
+        if commit {
+            solver.commit_transaction();
+            let point = crate::smt::checkpoint(&mut solver);
+            let mut replay = Solver::<B64>::from_checkpoint(&ctx, point);
+            assert_eq!(replay.check_sat_with(&Neq(Box::new(Var(alias)), Box::new(Var(old))), info), SmtResult::Unsat);
+        } else {
+            solver.rollback_transaction(root);
+            assert_eq!(solver.length(alias), None);
+            let (FiniteDomain::Known(values) | FiniteDomain::Bounded(values)) = solver.finite_domain(old) else {
+                panic!("回滚必须保留原寄存器值的有限域");
+            };
+            assert_eq!(values, [bits(7)]);
         }
     }
 }

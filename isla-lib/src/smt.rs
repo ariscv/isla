@@ -593,6 +593,14 @@ impl DefAttrs {
         self.attrs & 16 != 0
     }
 
+    fn is_value_abbreviation(self) -> bool {
+        self.attrs & 32 != 0
+    }
+
+    fn is_abbreviation(self) -> bool {
+        self.is_guard_abbreviation() || self.is_value_abbreviation()
+    }
+
     /// 只供延后义务认证使用的定义。
     #[cfg(test)]
     fn deferred_obligation(self) -> Self {
@@ -609,13 +617,13 @@ impl DefAttrs {
     }
 }
 
-fn guard_abbreviation_parts(exp: &Exp<Sym>) -> (Sym, &Exp<Sym>) {
+fn abbreviation_parts(exp: &Exp<Sym>) -> (Sym, &Exp<Sym>) {
     if let Exp::Eq(left, right) = exp {
         if let Exp::Var(symbol) = **left {
             return (symbol, right);
         }
     }
-    unreachable!("守卫缩写必须用独立布尔符号和等式表示")
+    unreachable!("缩写必须用独立符号和等式表示")
 }
 
 #[derive(Clone, Debug)]
@@ -3522,10 +3530,20 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         match &def {
             Def::Assert(exp) => {
                 if self.def_attrs.is_guard_abbreviation() {
-                    let (symbol, guard) = guard_abbreviation_parts(exp);
+                    let (symbol, guard) = abbreviation_parts(exp);
                     // 只沿原守卫选 RAM 和汇合值，原生绑定仍为独立常量。
                     let relation = self.choice_guard(guard);
                     self.decls.get_mut(&symbol).expect("守卫缩写必须已声明").choice_relation = relation;
+                } else if self.def_attrs.is_value_abbreviation() {
+                    let (symbol, old) = abbreviation_parts(exp);
+                    let Exp::Var(old) = old else { unreachable!("值缩写必须保留原定义符号") };
+                    let source = &self.decls[old];
+                    let (relation, guard, choice) =
+                        (source.choice_relation.clone(), source.join_guard.clone(), source.join_choice.clone());
+                    let binding = self.decls.get_mut(&symbol).expect("值缩写必须已声明");
+                    binding.choice_relation = relation;
+                    binding.join_guard = guard;
+                    binding.join_choice = choice;
                 }
                 self.knowledge.constrain();
                 self.asserts_since_check += 1;
@@ -3590,9 +3608,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let relation = self.choice_relation(exp, join);
                 let ast = self.definition_ast(exp);
                 let keep_replay = self.replaying_arm_entry && self.replay_assertions.is_some();
-                let choice =
-                    (join && matches!(exp, Exp::Ite(..))).then(|| join_selection::JoinChoice::new(self, exp, &ast));
-                let guard = (join && matches!(exp, Exp::Var(_))).then(|| self.register_join_guard(exp, &ast));
+                let choice = (join && matches!(exp, Exp::Ite(..)))
+                    .then(|| std::rc::Rc::new(join_selection::JoinChoice::new(self, exp, &ast)));
+                let guard =
+                    (join && matches!(exp, Exp::Var(_))).then(|| std::rc::Rc::new(self.register_join_guard(exp, &ast)));
                 let mut binding = ConstBinding::new(ast, true, keep_replay);
                 binding.choice_relation = relation;
                 binding.join_choice = choice;
@@ -3714,6 +3733,25 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let equality = Exp::Eq(Box::new(Exp::Var(symbol)), Box::new(guard));
         self.add_event(Event::Smt(Def::Assert(equality), DefAttrs { attrs: 16 }, info));
         symbol
+    }
+
+    /// 冻结跨段携带的非原子标量。断言的右侧仍供投影和重放读取。
+    pub(crate) fn abbreviate_value(&mut self, source: Sym, info: SourceLoc) -> Option<Sym> {
+        let ast = self.decls[&source].current_ast();
+        let z3 = self.ctx.z3_ctx;
+        if unsafe { !Z3_is_app(z3, ast.z3_ast) || Z3_get_app_num_args(z3, Z3_to_app(z3, ast.z3_ast)) == 0 } {
+            return None;
+        }
+        let ty = self.scalar_sort(source)?;
+        let symbol = if self.is_sail_bitvector(source) {
+            let Ty::BitVec(width) = ty else { unreachable!("位向量标记必须对应位向量类型") };
+            self.declare_bitvector(width, info)
+        } else {
+            self.declare_const(ty, info)
+        };
+        let equality = Exp::Eq(Box::new(Exp::Var(symbol)), Box::new(Exp::Var(source)));
+        self.add_event(Event::Smt(Def::Assert(equality), DefAttrs { attrs: 32 }, info));
+        Some(symbol)
     }
 
     pub fn declare_bitvector(&mut self, width: u32, info: SourceLoc) -> Sym {

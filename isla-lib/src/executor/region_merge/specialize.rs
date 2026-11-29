@@ -24,7 +24,7 @@ pub(in crate::executor) fn branch<'ctx, B: BV>(
             select_value(value, solver, &mut selection);
         }
     }
-    local.regs.update_values(|value| select_value(value, solver, &mut selection));
+    local.regs.update_values(|_, value| select_value(value, solver, &mut selection));
     for value in local.expression_values.values_mut().chain(local.expression_retry_operands.iter_mut().flatten()) {
         select_value(value, solver, &mut selection);
     }
