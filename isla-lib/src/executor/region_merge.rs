@@ -787,6 +787,44 @@ pub(super) fn separate_nested_retry<B: BV>(
     Ok(())
 }
 
+/// 零编码退出按原始路径交付回调。仍可执行公告的续行需要保留成员。
+fn can_reach_instruction_announcement<'ir, B: BV>(frame: &LocalFrame<'ir, B>, shared: &SharedState<'ir, B>) -> bool {
+    use crate::ir::regions::RegionCfg;
+
+    if shared.functions.contains_key(&INSTR_ANNOUNCE) {
+        return false;
+    }
+    let mut pending = vec![(frame.instrs, frame.pc)];
+    for (caller, pc) in frame.backtrace.iter() {
+        let Some((_, _, body)) = shared.functions.get(caller) else { return true };
+        pending.push((*body, pc + 1));
+    }
+
+    let mut cfgs = HashMap::new();
+    let mut reached = HashSet::new();
+    while let Some((body, pc)) = pending.pop() {
+        let Some(instr) = body.get(pc) else { continue };
+        if !reached.insert((body.as_ptr(), body.len(), pc)) {
+            continue;
+        }
+        if let Instr::Call(_, _, callee, _, _) = instr {
+            if *callee == INSTR_ANNOUNCE {
+                return true;
+            }
+            if let Some((_, _, callee_body)) = shared.functions.get(callee) {
+                pending.push((*callee_body, 0));
+            }
+        }
+        let cfg =
+            cfgs.entry((body.as_ptr(), body.len())).or_insert_with(|| RegionCfg::new(body, RegionOptions::default()));
+        pending.extend(cfg.successors(pc).filter_map(|(point, _)| match point {
+            RegionPoint::Instruction(next) => Some((body, next)),
+            RegionPoint::FunctionExit => None,
+        }));
+    }
+    false
+}
+
 /// 组织区域事务。可局部化的汇合失败保留原片段；其余推演拒绝沿原错误出口处理。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
@@ -812,6 +850,13 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
         return Ok(RegionResult::Suspended);
     }
     let mode = policy(frame, state, info);
+    if mode == MergeMode::Adaptive && state.zero_announce_exit && can_reach_instruction_announcement(frame, shared) {
+        return if frame.region_execution.is_some() {
+            Err(reject(frame, SpeculativeRejectReason::ZeroInstruction))
+        } else {
+            Ok(RegionResult::Rejected)
+        };
+    }
     if loop_control::recursive_queries(frame, solver, shared) {
         loop_control::report_recursive_unproven(frame, info, shared);
         if can_split_nested_branch(frame, state) {

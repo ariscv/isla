@@ -7075,3 +7075,125 @@ fn overlay_error_snapshot_only_publishes_reachable_writes() {
         assert!(queue.is_empty());
     }
 }
+
+#[test]
+fn zero_announcement_after_join_preserves_members() {
+    if !run_in_diagnostics_process(concat!(module_path!(), "::zero_announcement_after_join_preserves_members")) {
+        return;
+    }
+    crate::config::RegionOptions { defer_exit_check: true, partial_commit_prefix: true, ..Default::default() }
+        .configure();
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    run_deep_region_test(|| {
+        let shared = empty_shared_state();
+        let first = test_name(2723);
+        let opcode = test_name(2724);
+        let result = test_name(2725);
+        // 从 0 进入区域侧出口，从 3 开始则首个菱形在公告之前已到顶层出口。
+        for (start, assert_after) in [(0, false), (0, true), (3, false), (3, true)] {
+            for mode in [0, 1, 2] {
+                let program = vec![
+                    Instr::Jump(input(0), 3, info()),
+                    Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+                    Instr::Goto(13),
+                    Instr::Jump(input(1), 6, info()),
+                    Instr::Copy(Loc::Id(first), Exp::Bool(false), info()),
+                    Instr::Goto(7),
+                    Instr::Copy(Loc::Id(first), Exp::Bool(true), info()),
+                    Instr::Jump(input(2), 10, info()),
+                    Instr::Copy(Loc::Id(RETURN), Exp::Id(first), info()),
+                    Instr::Goto(13),
+                    Instr::Call(Loc::Id(result), false, INSTR_ANNOUNCE, vec![Exp::Id(opcode)], info()),
+                    if assert_after {
+                        Instr::PrimopBinary(
+                            Loc::Id(result),
+                            primop::pessimistic_assert::<B64>,
+                            Exp::Id(first),
+                            Exp::String("first".into()),
+                            info(),
+                        )
+                    } else {
+                        Instr::Copy(Loc::Id(result), Exp::Unit, info())
+                    },
+                    Instr::Copy(Loc::Id(RETURN), Exp::Id(first), info()),
+                    Instr::End,
+                ];
+                let context = Context::new(Config::new());
+                let mut solver = Solver::<B64>::new(&context);
+                let mut frame = make_frame(program);
+                frame.function_name = TOP_LEVEL_LET;
+                frame.pc = start;
+                let inputs = [0, 1, 2].map(|index| {
+                    let sym = solver.declare_const(smtlib::Ty::Bool, info());
+                    frame.vars_mut().insert(test_name(900 + index), UVal::Init(Val::Symbolic(sym)));
+                    sym
+                });
+                frame.vars_mut().insert(first, UVal::Init(Val::Bool(false)));
+                let code = solver.declare_bitvector(1, info());
+                frame.vars_mut().insert(opcode, UVal::Init(Val::Symbolic(code)));
+                frame.vars_mut().insert(result, UVal::Init(Val::Unit));
+                let mut limits = ExecutionLimits::default().with_path_merging(mode != 0);
+                limits.merge_strategy = if mode == 2 {
+                    crate::config::MergeStrategy::Flat
+                } else {
+                    crate::config::MergeStrategy::Recursive
+                };
+                let task = TaskState::new().with_execution_limits(limits).with_zero_announce_exit(true);
+                let collected = Mutex::new((Vec::new(), vec![Vec::new(); 16]));
+                start_single(
+                    frame.task_with_checkpoint(TaskId::fresh(), &task, checkpoint(&mut solver)),
+                    &shared,
+                    &collected,
+                    &move |_, _, r, _, mut solver, collected| {
+                        let (kind, value) = match r {
+                            Ok((Run::Finished(v), _)) => ("normal", Some(v)),
+                            Ok((Run::Exit, _)) => ("zero", None),
+                            Ok((Run::Dead, _)) => ("dead", None),
+                            Err((ExecError::AssertionFailure(..), _)) => ("assert", None),
+                            _ => panic!("意外结果"),
+                        };
+                        let mut rows = collected.lock().unwrap();
+                        rows.0.push(kind);
+                        for (mask, out) in rows.1.iter_mut().enumerate() {
+                            let mut guard = Formula::Eq(
+                                Box::new(Formula::Var(code)),
+                                Box::new(crate::primop_util::smt_sbits(B64::new(((mask >> 3) & 1) as u64, 1))),
+                            );
+                            for (i, symbol) in inputs.into_iter().enumerate() {
+                                let val = Formula::Var(symbol);
+                                let bit = if mask & (1 << i) != 0 { val } else { Formula::Not(Box::new(val)) };
+                                guard = Formula::And(Box::new(guard), Box::new(bit));
+                            }
+                            if solver.check_sat_with(&guard, info()) == SmtResult::Sat {
+                                if let Some(v) = &value {
+                                    assert_eq!(
+                                        Model::new(&solver).get_val(v).unwrap(),
+                                        Val::Bool((start == 3 || mask & 1 != 0) && mask & 2 != 0)
+                                    );
+                                }
+                                out.push(kind);
+                            }
+                        }
+                    },
+                );
+                let (calls, outcomes) = collected.into_inner().unwrap();
+                for (mask, kinds) in outcomes.iter().enumerate() {
+                    let announced = (start == 3 || mask & 1 != 0) && mask & 4 != 0;
+                    let expected = if announced && mask & 8 == 0 {
+                        "zero"
+                    } else if assert_after && announced && mask & 2 == 0 {
+                        "assert"
+                    } else {
+                        "normal"
+                    };
+                    assert_eq!(kinds, &[expected], "mode={mode}, mask={mask}, assert_after={assert_after}");
+                }
+                assert_eq!(
+                    calls.iter().filter(|kind| **kind == "zero").count(),
+                    2,
+                    "每个原成员的零编码各有一次退出回调，mode={mode}"
+                );
+            }
+        }
+    });
+}
