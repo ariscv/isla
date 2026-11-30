@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from run_scenarios import (CheckError, DEFAULTS, ModeResult, config_text, main, read_scene,
                            run, run_mode, run_profile, semantic_difference, summarize_paths, verify_expected_outcomes,
-                           verify_loop_observations)
+                           verify_loop_observations, verify_rejections, merged_expectations)
 
 
 def memory_read(data, guard, address="#x10"):
@@ -40,6 +40,35 @@ def path(guard="", memory=(), registers=()):
     }
 
 
+class ExactRejections(unittest.TestCase):
+    def test_propagation_counts_once_and_subreasons_are_distinct(self):
+        site = {"function": "prop", "pc": 7}
+        first = {"kind": "merge_value_reject", "at": site, "reason": "RetryOperand",
+                 "subreason": "read_width", "rejection_id": 1}
+        rows = [first, {"kind": "merge_root_end", "outcome": "rejected", "failure": first},
+                {**first, "subreason": "WriteWidth", "rejection_id": 2}]
+        spec = {"reason": "RetryOperand", "subreason": "ReadWidth", **site, "count": 1}
+        self.assertEqual(verify_rejections(rows, [spec], "default"), [1])
+        with self.assertRaisesRegex(CheckError, "实际 1"):
+            verify_rejections(rows, [{**spec, "count": 0}], "default")
+
+    def test_long_profile_can_pin_its_own_partition_and_tail_count(self):
+        source = Path("test.sail")
+        scene = {**DEFAULTS, "expect_paths_merged": 1, "expect_paths_unmerged": 3,
+                 "long_merged": {"paths": 2, "tail_calls": 2},
+                 "tail_function_calls": {"off": 3, "merged": 1}}
+        self.assertEqual(merged_expectations(scene, "default", "recursive", source), (1, 1, Path("test.shape")))
+        self.assertEqual(merged_expectations(scene, "long", "flat", source), (2, 2, Path("test.long.shape")))
+        self.assertEqual(merged_expectations(scene, "long", "off", source), (3, 3, Path("test.off.shape")))
+
+    def test_profile_and_global_absence(self):
+        specs = [{"reason": "StateEffect", "profile": "long", "count": 1},
+                 {"reason": "StateEffect", "profile": "default", "count": 0}]
+        self.assertEqual(verify_rejections([], specs, "default"), [0])
+        with self.assertRaisesRegex(CheckError, "诊断被截断"):
+            verify_rejections([{"kind": "merge_value_summary", "details_suppressed": 1}], specs, "default")
+
+
 class ProjectEvents(unittest.TestCase):
     scene = {
         "inputs": {"path_x": 1}, "observe": "out_value", "registers": [],
@@ -55,6 +84,20 @@ class ProjectEvents(unittest.TestCase):
 
     def summarize(self, paths, **overrides):
         return summarize_paths(paths, {**self.scene, **overrides}, 30)[0]
+
+    def test_explicit_exit_retains_state_and_is_not_a_completion(self):
+        normal, stopped = self.baseline
+        stopped = {**stopped, "terminal": "exit", "return_value": "()"}
+        scene = {**self.scene, "expected_outcomes": [
+            {"input": [0], "values": {"out_value": "#b0"}, "accesses": []},
+            {"input": [1], "values": {"out_value": "#b1"}, "terminal": "exit", "accesses": [
+                {"operation": "read", "address": "0x10", "bytes": 1, "data": "0x2a"}]},
+        ]}
+        outcomes, partition = summarize_paths([normal, stopped], scene, 30)
+        self.assertEqual(partition, [((0,),)])
+        verify_expected_outcomes(scene, outcomes)
+        with self.assertRaisesRegex(CheckError, "终态"):
+            verify_expected_outcomes(scene, self.summarize([normal, self.baseline[1]]))
 
     def test_inactive_memory_value_may_be_unconstrained(self):
         merged = path(self.bound, [memory_read("byte", self.selected)])
