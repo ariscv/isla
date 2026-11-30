@@ -2102,6 +2102,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         None
     };
     base.region_execution.as_mut().unwrap().continuation_pc = continuation;
+    let first_continuation_symbol = solver.next_join_symbol();
     let ordinary_effect_exits = consumer.is_none()
         && control_retry.is_none()
         && catch_return.is_none()
@@ -2348,6 +2349,12 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         solver,
         info,
     )?;
+    if continuation.is_some()
+        && matches!(result, RegionResult::Merged)
+        && matches!(frame.instrs.get(frame.pc), Some(Instr::End))
+    {
+        normal_continuation::share_return(frame, first_continuation_symbol, solver, info);
+    }
     if consumer.is_none()
         && matches!(result, RegionResult::Separate { reason: SpeculativeRejectReason::IncompatibleState, .. })
     {
