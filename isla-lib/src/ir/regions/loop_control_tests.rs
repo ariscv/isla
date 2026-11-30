@@ -109,8 +109,21 @@ fn loop_control_uses_live_entry_values_for_start_end_and_step() {
     assert_eq!(sites.len(), 1);
     assert_eq!(
         sites[0].source,
-        Source::Entry { pc: 3, slots: Arc::from([(index, Ty::I64), (end, Ty::I64), (step, Ty::I64)]) }
+        Source::Entry {
+            pc: 3,
+            slots: Arc::from([(index, Ty::I64), (end, Ty::I64), (step, Ty::I64)]),
+            iterations: Some(EntryIterations { index, end, step: Some(step) }),
+        }
     );
+}
+
+#[test]
+fn inclusive_loop_count_respects_signed_order_and_wrapping() {
+    assert_eq!(EntryIterations::count(4, 3), Some(0));
+    assert_eq!(EntryIterations::count(-2, -2), Some(1));
+    assert_eq!(EntryIterations::count(-2, 2), Some(5));
+    assert_eq!(EntryIterations::count(i64::MIN, i64::MAX - 1), Some(i128::from(u64::MAX)));
+    assert_eq!(EntryIterations::count(i64::MAX, i64::MAX), None);
 }
 
 #[test]

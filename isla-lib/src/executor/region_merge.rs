@@ -2149,7 +2149,10 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 .unwrap_or_else(|| Not(Box::new(Var(condition)))),
         ],
     };
-    ready.extend([split_pc.unwrap_or(target), split_pc.unwrap_or(fallthrough)].into_iter().zip(guards).enumerate());
+    let sides = if control_retry.as_ref().is_some_and(loop_control::Retry::single_iteration_group) { 1 } else { 2 };
+    ready.extend(
+        [split_pc.unwrap_or(target), split_pc.unwrap_or(fallthrough)].into_iter().zip(guards).enumerate().take(sides),
+    );
     let live_forks = stats::merge_timing::LiveForks::start();
     let (cost, remote) = arm_task_entry
         .filter(|_| catcher.is_none() && continuation.is_none() && !ordinary_effect_exits)

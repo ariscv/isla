@@ -1,10 +1,12 @@
 //! 按已认证的循环控制值推演，将片段交回原区域的汇合与交付逻辑。
 use super::*;
-use crate::ir::regions::loop_control::{recursive_control, RecursiveControl, Site as ControlSite, Source, WidthInput};
+use crate::ir::regions::loop_control::{
+    recursive_control, EntryIterations, RecursiveControl, Site as ControlSite, Source, WidthInput,
+};
 
 mod shared_prefix;
 use crate::ir::regions::{instruction_operands, RegionKind};
-use crate::primop_util::smt_value;
+use crate::primop_util::{guarded_integer_expr, smt_value};
 use crate::smt::FiniteDomain;
 pub(super) use shared_prefix::try_shared_prefix;
 pub(in crate::executor) use shared_prefix::{check_shared_prefix, PendingLoopSplit};
@@ -168,6 +170,7 @@ enum Target {
     Local(Name),
     Field(Name, Arc<[Name]>),
     Locals(Arc<[Name]>),
+    Iterations(Arc<[Name]>),
 }
 
 #[derive(Clone)]
@@ -265,6 +268,10 @@ impl<B: BV> Retry<B> {
 
     pub(super) fn remainder_guard(&self) -> Option<smtlib::Exp<Sym>> {
         self.shared.as_ref().map(|_| self.candidates.union(1))
+    }
+
+    pub(super) fn single_iteration_group(&self) -> bool {
+        matches!(self.target, Target::Iterations(_)) && self.candidates.selected().is_some()
     }
 
     pub(super) fn is_local(&self) -> bool {
@@ -406,6 +413,7 @@ fn install<B: BV>(
             };
             shared_prefix::set_field(binding, fields, candidate.value.clone());
         }
+        Target::Iterations(_) => unreachable!("轮数只写入当前循环片"),
         Target::Locals(names) => {
             let Val::Vector(values) = &candidate.value else { unreachable!() };
             assert_eq!(names.len(), values.len());
@@ -435,7 +443,25 @@ pub(in crate::executor) fn resume<B: BV>(
                 slice.index = Some(range.start);
             }
         }
-        if let Some(shared) = &retry.shared {
+        if let Target::Iterations(names) = &retry.target {
+            let Val::I128(count) = selected.value else { unreachable!("循环轮数必须具体") };
+            if let Some(slice) =
+                frame.region_execution.as_mut().and_then(|execution| execution.local_control_slice.as_mut())
+            {
+                if (slice.function, slice.depth, slice.head) == (retry.function, retry.depth, retry.pc) {
+                    slice.iterations = Some(count);
+                    for name in names.iter() {
+                        let Some(UVal::Init(value @ Val::Guarded(..))) = frame.vars_mut().get_mut(name) else {
+                            continue;
+                        };
+                        // 将条件整数留作同宽数据，使下标算术无需选择某一个原始入口。
+                        let term = guarded_integer_expr(value, retry.info)?;
+                        *value = Val::Symbolic(solver.define_const(term, retry.info));
+                    }
+                }
+            }
+            install_choices(frame, &selected);
+        } else if let Some(shared) = &retry.shared {
             let Candidates::Finite { range, .. } = &retry.candidates else { unreachable!() };
             shared.install(frame, range.start);
             install_choices(frame, &selected);
@@ -476,6 +502,8 @@ pub(in crate::executor) struct ControlSlice {
     depth: usize,
     head: usize,
     info: SourceLoc,
+    comparison: usize,
+    iterations: Option<i128>,
     pub(super) index: Option<usize>,
 }
 
@@ -502,7 +530,30 @@ impl ControlSlice {
                 sites.iter().find(|site| site.region.as_ref().is_some_and(|control| Arc::ptr_eq(control, region)))
             })
             .expect("控制量拆片必须来自当前调用的循环分析");
-        Self { function, depth, head: site.head, info: site.info, index: None }
+        Self {
+            function,
+            depth,
+            head: site.head,
+            info: site.info,
+            comparison: site.comparison,
+            iterations: None,
+            index: None,
+        }
+    }
+}
+
+/// 同一片的每个成员都从已证明的轮数开始，每次继续只执行一次单位更新。
+pub(in crate::executor) fn iteration_jump<B: BV>(frame: &mut LocalFrame<B>) -> Option<bool> {
+    let slice = frame.region_execution.as_mut()?.local_control_slice.as_mut()?;
+    if (slice.function, slice.depth, slice.comparison) != (frame.function_name, frame.backtrace.len(), frame.pc) {
+        return None;
+    }
+    let remaining = slice.iterations.as_mut()?;
+    if *remaining == 0 {
+        Some(true)
+    } else {
+        *remaining -= 1;
+        Some(false)
     }
 }
 
@@ -635,9 +686,51 @@ pub(super) fn report_recursive_unproven<B: BV>(frame: &LocalFrame<B>, info: Sour
     }
 }
 
+/// 以完整组合守卫覆盖每个轮数。片内原始下标、上界和数据绑定都继续使用原值。
+fn group_entry_iterations<B: BV>(
+    shape: &EntryIterations,
+    frame: &LocalFrame<B>,
+    names: &[Name],
+    combinations: &[Candidate<B>],
+) -> Option<Vec<Candidate<B>>> {
+    let input = |slot| {
+        let position = names.iter().position(|&name| name == slot);
+        let Some(UVal::Init(value)) = frame.vars().get(&slot) else { unreachable!("组合槽必须已初始化") };
+        move |selected: &[Val<B>]| match position.map_or(value, |index| &selected[index]) {
+            Val::I64(value) => Some(*value),
+            _ => None,
+        }
+    };
+    let start = input(shape.index);
+    let end = input(shape.end);
+    let step = shape.step.map(input);
+    let mut groups: BTreeMap<i128, Candidate<B>> = BTreeMap::new();
+    for candidate in combinations {
+        let Val::Vector(values) = &candidate.value else { unreachable!("循环入口需要组合值") };
+        if step.as_ref().is_some_and(|step| step(values) != Some(1)) {
+            return None;
+        }
+        let count = EntryIterations::count(start(values)?, end(values)?)?;
+        groups
+            .entry(count)
+            .and_modify(|group| {
+                group.guard =
+                    Or(Box::new(std::mem::replace(&mut group.guard, Bool(false))), Box::new(candidate.guard.clone()));
+                group.choices.retain(|sym, side| candidate.choices.get(sym) == Some(side));
+            })
+            .or_insert_with(|| Candidate {
+                value: Val::I128(count),
+                guard: candidate.guard.clone(),
+                choices: candidate.choices.clone(),
+            });
+    }
+    (groups.len() < combinations.len()).then(|| groups.into_values().collect())
+}
+
 fn entry_domain<B: BV>(
     frame: &LocalFrame<B>,
     slots: &[(Name, Ty<Name>)],
+    iterations: Option<&EntryIterations>,
     site: &ControlSite,
     shared: &SharedState<B>,
     solver: &mut Solver<B>,
@@ -667,7 +760,7 @@ fn entry_domain<B: BV>(
     }
 
     // 每个分量已有穷尽值域。合取守卫只保留在同一前态可取得的值。
-    let target = Target::Locals(domains.iter().map(|(name, _)| *name).collect());
+    let names: Arc<[Name]> = domains.iter().map(|(name, _)| *name).collect();
     let mut combinations =
         vec![Candidate { value: Val::Vector(Vec::new()), guard: Bool(true), choices: HashMap::new() }];
     for (_, domain) in domains {
@@ -702,7 +795,10 @@ fn entry_domain<B: BV>(
         }
         combinations = next;
     }
-    Ok((!combinations.is_empty()).then_some((target, combinations)))
+    if let Some(groups) = iterations.and_then(|shape| group_entry_iterations(shape, frame, &names, &combinations)) {
+        return Ok(Some((Target::Iterations(names), groups)));
+    }
+    Ok((!combinations.is_empty()).then_some((Target::Locals(names), combinations)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -853,19 +949,33 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
         .get_or_insert_with(|| controls(frame.function_name, frame.instrs, state, shared))
         .clone();
     for site in sites.iter() {
-        if let Source::Entry { pc, slots } = &site.source {
+        if let Source::Entry { pc, slots, iterations } = &site.source {
             if *pc != frame.pc {
                 continue;
             }
             let info = stats::instr_source_loc(&frame.instrs[frame.pc]).unwrap_or(site.info);
             let Some(region) = site.region.as_ref().filter(|region| fits_parent(frame, region)) else { continue };
-            if !enabled(frame, state, info) {
+            if !enabled(frame, state, info)
+                || frame.region_execution.as_ref().and_then(|execution| execution.local_control_slice).is_some_and(
+                    |slice| {
+                        slice.iterations.is_some()
+                            && (slice.function, slice.depth, slice.head)
+                                == (frame.function_name, frame.backtrace.len(), frame.pc)
+                    },
+                )
+            {
                 continue;
             }
-            let Some((target, candidates)) = entry_domain(frame, slots, site, shared, solver, info)? else { continue };
-            if let [only] = candidates.as_slice() {
-                install(frame, &target, only, None, &[]);
+            let Some((target, candidates)) =
+                entry_domain(frame, slots, iterations.as_ref(), site, shared, solver, info)?
+            else {
                 continue;
+            };
+            if !matches!(target, Target::Iterations(_)) {
+                if let [only] = candidates.as_slice() {
+                    install(frame, &target, only, None, &[]);
+                    continue;
+                }
             }
             if let Some(result) = partition(
                 target,

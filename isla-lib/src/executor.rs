@@ -2710,7 +2710,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 };
                 let symbolic_condition = if let Val::Symbolic(symbol) = &value { Some(*symbol) } else { None };
                 // 只对本次条件做结构判定，可读取有限域前缀。不查询 SMT，也不重复求值 IR。
-                let value = if crate::config::RegionOptions::current().prune_constant_branches {
+                let value = if let Some(jump) = region_merge::loop_control::iteration_jump(frame) {
+                    Val::Bool(jump)
+                } else if crate::config::RegionOptions::current().prune_constant_branches {
                     match value {
                         Val::Symbolic(v) => match solver.structural_bool(&smtlib::Exp::Var(v)) {
                             Some(value) => {
