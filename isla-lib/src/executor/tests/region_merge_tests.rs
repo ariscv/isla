@@ -7269,3 +7269,50 @@ fn pessimistic_assertion_after_standard_root_join_uses_original_paths() {
     let merged = paths(program, &shared, 1, true);
     assert_eq!(equivalent_paths(&ordinary, &merged, 1, false), (1, 1));
 }
+
+#[test]
+fn shared_continuation_returns_a_single_native_scalar_binding() {
+    run_deep_region_test(|| {
+        let shared = empty_shared_state();
+        let byte = |x| Exp::Bits(B64::new(x, 8));
+        let program = vec![
+            Instr::Jump(input(0), 2, info()),
+            Instr::Goto(4),
+            Instr::Jump(input(1), 6, info()),
+            Instr::Goto(4),
+            Instr::Copy(Loc::Id(RETURN), byte(11), info()),
+            Instr::Goto(7),
+            Instr::Copy(Loc::Id(RETURN), byte(19), info()),
+            Instr::End,
+        ];
+        let merged = paths(program, &shared, 2, true);
+        assert_eq!(merged.len(), 1);
+        let Val::Symbolic(value) = merged[0].value else { panic!("两种返回值必须共用一个符号") };
+        for a in [false, true] {
+            for b in [false, true] {
+                let ctx = Context::new(Config::new());
+                let mut solver = Solver::from_checkpoint(&ctx, merged[0].checkpoint.clone());
+                for (i, flag) in [a, b].into_iter().enumerate() {
+                    solver.assert(smtlib::Exp::Eq(
+                        Box::new(smtlib::Exp::Var(Sym::from_u32(i as u32))),
+                        Box::new(smtlib::Exp::Bool(flag)),
+                    ));
+                }
+                assert!(solver.check_sat(info()).is_sat().unwrap());
+                let expected = smtlib::bits64(if a && b { 19 } else { 11 }, 8);
+                assert!(solver
+                    .check_sat_with(&smtlib::Exp::Neq(Box::new(smtlib::Exp::Var(value)), Box::new(expected)), info())
+                    .is_unsat()
+                    .unwrap());
+            }
+        }
+        let trace = merged[0].checkpoint.trace().as_ref().unwrap();
+        assert!(
+            trace.events_with_guards_rev().any(|(event, _)| matches!(
+                event, Event::Smt(smtlib::Def::Assert(smtlib::Exp::Eq(a, b)), _, _)
+                    if a.as_ref() == &smtlib::Exp::Var(value) && matches!(b.as_ref(), smtlib::Exp::Var(_))
+            )),
+            "返回值应由独立的原生绑定承载，避免调用者反复展开整个选择表达式"
+        );
+    });
+}
