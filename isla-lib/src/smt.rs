@@ -2273,6 +2273,9 @@ pub struct Solver<'ctx, B> {
     /// 最后一次 check（含 `check_sat_with` 的 assumption 查询）是否返回 Sat。
     last_check_sat: bool,
     knowledge: dedup::Knowledge,
+    /// 主求解器已排除的范围反例。原生 AST 键保留证明时的符号绑定，
+    /// 并用 Ast 持有引用，防止 Z3 回收并复用键。
+    range_refutations: HashMap<Z3_ast, Ast<'ctx>>,
     /// 活动区域尚未在出口验证；内部查询只允许返回 Unknown。
     deferred_region_queries: bool,
     ordinary_region_resume_queries: bool,
@@ -3160,6 +3163,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 asserts_since_check: 0,
                 last_check_sat: false,
                 knowledge: dedup::Knowledge::default(),
+                range_refutations: HashMap::new(),
                 deferred_region_queries: false,
                 ordinary_region_resume_queries: false,
                 boolean_proof_active: false,
@@ -4295,6 +4299,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return result;
         }
 
+        // 普通任务的已发布原生断言只会增长。事务的临时条件和工作线程
+        // 重放的入口前提可以撤销，因此它们的证明不进入此表。
+        let reusable_range = matches!(purpose, query::QueryPurpose::RangeProof)
+            && self.savepoints.is_empty()
+            && self.arm_body_enums.is_none();
+        if reusable_range && self.range_refutations.contains_key(&ast.z3_ast) {
+            self.record_check_result(&Unsat, self.z3_solver);
+            self.performance_info.assign_cost(exp);
+            return Unsat;
+        }
+
         // 已有见证满足当前全部已发布及缓冲断言。仅在同一见证把新增条件
         // 求值为 true 时复用 Sat；false 或非具体结果仍走完整求解，绝不据此判 Unsat。
         {
@@ -4424,6 +4439,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
 
         self.record_check_result(&result, query.z3_solver);
+        if reusable_range && result == Unsat {
+            // 保留同一路径近期复用的反例，限制跨长循环持有的 AST 数量。
+            const MAX_RANGE_REFUTATIONS: usize = 32;
+            if self.range_refutations.len() == MAX_RANGE_REFUTATIONS {
+                self.range_refutations.clear();
+            }
+            self.range_refutations.insert(ast.z3_ast, ast);
+        }
         if matches!(result, Sat) {
             self.knowledge.literal = dedup::literal(exp);
         }

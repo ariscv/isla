@@ -384,6 +384,42 @@ fn default_range_interrupt_keeps_complete_dump_and_rollback_model() {
 }
 
 #[test]
+fn range_refutations_reuse_published_prefix_and_keep_arm_guards_local() {
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::range_refutations_reuse_published_prefix_and_keep_arm_guards_local"
+    )) {
+        return;
+    }
+    configure_tastic(Tactic::Default);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let left = solver.declare_bitvector(8, info);
+    let right = solver.declare_bitvector(8, info);
+    let width = solver.define_const(Var(right), info);
+    let mismatch = Neq(Box::new(Var(left)), Box::new(Var(width)));
+    let equal = Eq(Box::new(Var(left)), Box::new(Var(right)));
+    solver.start_transaction_with_guard(Some(equal.clone()));
+    assert_eq!(solver.check_sat_with_for_range(&mismatch, info), Unsat);
+    solver.commit_transaction();
+    assert_eq!(solver.check_sat_with_for_range(&mismatch, info), Sat, "提交后臂条件已退出");
+
+    solver.assert(equal);
+    assert_eq!(solver.check_sat_with_for_range(&mismatch, info), Unsat);
+    let other = solver.declare_const(smtlib::Ty::Bool, info);
+    solver.assert(Var(other));
+    let regenerated = solver.define_const(Var(right), info);
+    let same_check = Neq(Box::new(Var(left)), Box::new(Var(regenerated)));
+    let before = path_smt_stats().solver_checks;
+    assert_eq!(solver.check_sat_with_for_range(&same_check, info), Unsat);
+    assert_eq!(path_smt_stats().solver_checks, before, "增强前缀后复用相同范围反例的判定");
+
+    solver.add(Def::DefineConst(width, smtlib::bits64(3, 8)));
+    assert_eq!(solver.check_sat_with_for_range(&mismatch, info), Sat, "重绑后必须检查新的原生表达式");
+}
+
+#[test]
 fn default_vector_bounds_use_fresh_snapshot_and_preserve_values() {
     in_default_process("default_vector_bounds_use_fresh_snapshot_and_preserve_values", || {
         let context = Context::new(Config::new());
