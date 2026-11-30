@@ -27,6 +27,93 @@ fn numeric(domain: FiniteDomain) -> Vec<u64> {
 }
 
 #[test]
+fn narrow_permission_and_lock_fields_keep_shared_choices() {
+    let mut config = Config::new();
+    config.solver_options.incremental_choice_dag = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let loc = SourceLoc::unknown();
+    let cfg = solver.declare_bitvector(8, loc);
+    let field = |bit| Extract(bit, bit, Box::new(Var(cfg)));
+    let equals = |value, expected| Eq(Box::new(value), Box::new(bits64(expected, 1)));
+
+    let first_read = solver.define_bitvector(field(0), loc);
+    let second_read = solver.define_bitvector(field(0), loc);
+    let write = solver.define_bitvector(field(1), loc);
+    let execute = solver.define_bitvector(field(2), loc);
+    let locked = solver.define_bitvector(field(7), loc);
+    let inconsistent = And(Box::new(equals(Var(first_read), 1)), Box::new(equals(Var(second_read), 0)));
+    let independent = And(Box::new(equals(Var(write), 1)), Box::new(equals(Var(execute), 0)));
+    let lock_is_set = equals(field(7), 1);
+    let inconsistent_lock = And(Box::new(lock_is_set.clone()), Box::new(equals(Var(locked), 0)));
+
+    let start = test_query_count();
+    assert!(solver.finite_domain_predicate_impossible(&inconsistent));
+    assert!(solver.finite_domain_predicate_impossible(&inconsistent_lock));
+    assert!(!solver.finite_domain_predicate_impossible(&independent));
+    assert!(!solver.finite_domain_predicate_impossible(&lock_is_set));
+    assert!(!solver.finite_domain_predicate_impossible(&Not(Box::new(lock_is_set))));
+    assert_eq!(test_query_count(), start);
+}
+
+#[test]
+fn narrow_address_mode_keeps_all_four_decode_values() {
+    let mut config = Config::new();
+    config.solver_options.incremental_choice_dag = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let loc = SourceLoc::unknown();
+    let cfg = solver.declare_bitvector(8, loc);
+    let mode = solver.define_bitvector(Extract(4, 3, Box::new(Var(cfg))), loc);
+    let alias = solver.define_bitvector(Var(mode), loc);
+    let decodes_as = |symbol, value| Eq(Box::new(Var(symbol)), Box::new(bits64(value, 2)));
+    let start = test_query_count();
+    let decodable = (0..4).map(|value| decodes_as(mode, value)).reduce(|a, b| Or(Box::new(a), Box::new(b))).unwrap();
+    assert!(solver.finite_domain_predicate_impossible(&Not(Box::new(decodable))));
+    for value in 0..4 {
+        assert!(!solver.finite_domain_predicate_impossible(&decodes_as(mode, value)));
+        let other = (value + 1) % 4;
+        let impossible = And(Box::new(decodes_as(mode, value)), Box::new(decodes_as(alias, other)));
+        assert!(solver.finite_domain_predicate_impossible(&impossible));
+    }
+    assert_eq!(solver.finite_domain(mode), FiniteDomain::Unknown);
+    assert_eq!(test_query_count(), start);
+}
+
+#[test]
+fn finite_bitwise_operands_keep_shared_choices_and_exact_values() {
+    let mut config = Config::new();
+    config.solver_options.incremental_choice_dag = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let loc = SourceLoc::unknown();
+    let operand = solver.declare_bitvector(8, loc);
+    let is_value = |operand, value| Eq(Box::new(Var(operand)), Box::new(bits64(value, 8)));
+    solver.assert(Or(Box::new(is_value(operand, 3)), Box::new(is_value(operand, 8))));
+    let and = Bvand(Box::new(Var(operand)), Box::new(bits64(7, 8)));
+    let or = Bvor(Box::new(Var(operand)), Box::new(bits64(4, 8)));
+    let shift = Bvlshr(Box::new(or.clone()), Box::new(Var(operand)));
+    let start = test_query_count();
+    for target in [
+        Bvugt(Box::new(and.clone()), Box::new(bits64(3, 8))),
+        Bvult(Box::new(or), Box::new(bits64(7, 8))),
+        Neq(Box::new(shift.clone()), Box::new(bits64(0, 8))),
+    ] {
+        assert!(solver.finite_domain_predicate_impossible(&target), "{target:?}");
+    }
+    let prefix = PathConditions::new(&solver).unwrap();
+    let mut values = Vec::new();
+    solver
+        .combined_values(&prefix, &shift, |mut value, exact| {
+            values.push((value.finite_bits().unwrap(), exact));
+            true
+        })
+        .unwrap();
+    assert_eq!(values, vec![(bits64(0, 8), true); 2]);
+    assert_eq!(test_query_count(), start);
+}
+
+#[test]
 fn finite_domain_arithmetic_correlates_slice_endpoints() {
     configure_tastic(Tactic::Qfaufbv);
     for no_smt in [true, false] {

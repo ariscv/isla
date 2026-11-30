@@ -42,6 +42,11 @@ fn required_constant<T>(value: Option<T>, invariant: &str) -> Option<T> {
 
 type Bound = Option<Vec<Exp<Sym>>>;
 
+// 小字段的结果本身就有完整上界，即使产生它的宽输入没有有限候选。
+fn narrow_width_bound(width: u32) -> Bound {
+    matches!(width, 1 | 2).then(|| (0..1 << width).map(|value| bits64(value, width)).collect())
+}
+
 fn intersect(lhs: Bound, rhs: Bound) -> Bound {
     match (lhs, rhs) {
         (Some(mut lhs), Some(rhs)) => {
@@ -329,7 +334,7 @@ fn value_bound<B: BV>(exp: &Exp<Sym>, prefix: &PathConditions<'_, B>) -> Bound {
 }
 
 impl<B: BV> PathConditions<'_, B> {
-    // 只从公式显式给出的有限集合取值。自由位向量的位宽不能作为枚举依据。
+    // 收集公式显式给出的有限集合。构图可另用窄结果的位宽补全上界。
     fn bounds(&self, subject: &Exp<Sym>) -> Bound {
         #[cfg(test)]
         BOUND_SEARCHES.set(BOUND_SEARCHES.get() + 1);
