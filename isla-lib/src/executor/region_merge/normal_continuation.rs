@@ -46,6 +46,16 @@ pub(super) fn crosses_pause<'ir, B: BV>(
     region(frame, shared, summaries, loops).is_ok_and(|child| child.nodes.contains(&pc))
 }
 
+/// 上层消费的是完整到达域。用同一事务内的布尔等式共享非原子守卫，
+/// 使续行的状态选择和下游查询可以重复引用它。
+fn share_guard<B: BV>(frame: &mut LocalFrame<B>, solver: &mut Solver<B>, info: SourceLoc) {
+    let access = cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap();
+    let guard = access.guard.as_mut().expect("续行成员必须有完整守卫");
+    if solver.guard_needs_abbreviation(guard) {
+        *guard = smtlib::Exp::Var(solver.abbreviate_guard(guard.clone(), info));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resume<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     pc: usize,
@@ -80,6 +90,7 @@ pub(super) fn resume<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             finished.push(frame);
             continue;
         }
+        share_guard(&mut frame, solver, info);
         let owner = frame.region_arm.expect("正常延续必须拥有逻辑臂");
         let guard = frame.local_state.speculative_access.as_ref().unwrap().guard.clone().unwrap();
         let tx = solver.start_transaction_with_guard(Some(guard));
@@ -105,6 +116,9 @@ pub(super) fn resume<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         }
     }
     // 续行组可能涵盖分叉的两边。出口规划必须读取每组完整守卫。
+    for frame in &mut finished {
+        share_guard(frame, solver, info);
+    }
     arms[0] = finished;
     Ok(cut)
 }

@@ -7246,6 +7246,10 @@ fn early_return_does_not_duplicate_shared_continuation() {
         let merged = paths(program, &shared, 2, true);
         assert_eq!(equivalent_paths(&ordinary, &merged, 2, true), (3, 1));
         assert_eq!(visits.load(Ordering::Relaxed), 1, "普通延续只需要执行一次");
+        let trace = merged[0].checkpoint.trace().as_ref().unwrap();
+        assert!(trace.events_with_guards_rev().any(|(event, _)| matches!(
+            event, Event::Smt(smtlib::Def::Assert(smtlib::Exp::Eq(a, _)), _, _) if matches!(a.as_ref(), smtlib::Exp::Var(_))
+        )), "继续帧和提前返回的成员应通过等式共享完整的到达条件");
         assert!(merged[0].records.iter().any(|record| record.join == crate::ir::regions::RegionPoint::Instruction(4)));
     });
 }
