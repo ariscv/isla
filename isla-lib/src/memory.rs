@@ -313,6 +313,12 @@ enum Overlap {
 }
 
 impl<B> Memory<B> {
+    /// 这些处理器接收执行值和路径私有状态，合并可能改变调用参数或次数。
+    pub(crate) fn has_opaque_read_callback(&self) -> bool {
+        self.client_info.as_ref().is_some_and(|client| !client.is_pure_reader())
+            || self.regions.iter().any(|region| matches!(region, Region::Custom(..) | Region::Constrained(..)))
+    }
+
     /// 只有所有自定义读取都明确满足纯观察契约，才允许共享整个内存容器。
     /// Constrained 的任意闭包没有纯读取声明接口，保守地保留原帧复制行为。
     pub fn is_pure_reader(&self) -> bool {

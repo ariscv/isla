@@ -372,3 +372,121 @@ fn region_loop_exit_skips_shared_binding_tables() {
         assert!(visits < 512, "共有入口 let 槽不应参与逐槽扫描");
     });
 }
+
+#[test]
+fn region_loop_exit_keeps_original_members_until_exact_partition() {
+    use super::loop_segment_tests::segment_paths;
+
+    run_deep_region_test(|| {
+        let mut shared = empty_shared_state();
+        let p = shared.symtab.intern("zp");
+        let q = shared.symtab.intern("zq");
+        let sum = shared.symtab.intern("zchoice");
+        let [round, choices, hit, labels, label] = [1900, 1901, 1902, 1903, 1904].map(test_name);
+        let at = |destination, vector| {
+            Instr::PrimopBinary(
+                Loc::Id(destination),
+                primop::binary_primops()["vector_access"],
+                Exp::Id(vector),
+                Exp::Id(round),
+                info(),
+            )
+        };
+        let program = vec![
+            Instr::Init(round, Ty::I128, Exp::I128(0), info()),
+            Instr::Decl(label, Ty::FixedVector(3, Box::new(Ty::Union(sum))), info()),
+            Instr::Jump(Exp::Call(Op::Eq, vec![Exp::Id(round), Exp::I128(3)]), 10, info()),
+            at(hit, choices),
+            Instr::Jump(Exp::Id(hit), 7, info()),
+            Instr::PrimopBinary(
+                Loc::Id(round),
+                primop::binary_primops()["add_int"],
+                Exp::Id(round),
+                Exp::I128(1),
+                info(),
+            ),
+            Instr::Goto(2),
+            at(label, labels),
+            Instr::Copy(Loc::Id(RETURN), Exp::Id(round), info()),
+            Instr::Goto(13),
+            at(label, labels),
+            Instr::Copy(Loc::Id(RETURN), Exp::Id(round), info()),
+            Instr::Goto(13),
+            Instr::End,
+        ];
+        let run = |merge, strategy| {
+            let mut limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true);
+            limits.merge_strategy = strategy;
+            limits.merge_concrete_values = false;
+            segment_paths(program.clone(), &shared, 3, limits, 10_000, crate::memory::Memory::new(), |frame| {
+                let inputs = (0..3)
+                    .map(|i| match &frame.vars()[&test_name(900 + i)] {
+                        UVal::Init(value) => value.clone(),
+                        _ => panic!("输入必须初始化"),
+                    })
+                    .collect();
+                frame.vars_mut().insert(choices, UVal::Init(Val::Vector(inputs)));
+                frame.vars_mut().insert(hit, UVal::Uninit(&Ty::Bool));
+                // 每个槽用同一标签下的不同字符串表示一条冲突边。
+                let values = (0..4)
+                    .map(|i| {
+                        Val::Vector(
+                            [(0, 2), (2, 3), (3, 1)]
+                                .into_iter()
+                                .map(|(a, b)| {
+                                    if i == a || i == b {
+                                        Val::Ctor(p, Box::new(Val::String(if i == a { "p" } else { "q" }.into())))
+                                    } else {
+                                        Val::Ctor(q, Box::new(Val::Unit))
+                                    }
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect();
+                frame.vars_mut().insert(labels, UVal::Init(Val::Vector(values)));
+            })
+        };
+        let ordinary = run(false, crate::config::MergeStrategy::Recursive);
+        assert_eq!(ordinary.len(), 4);
+        for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
+            region_merge::CLOSED_ARMS_REMOVED.set(0);
+            region_merge::FOLD_SAMPLES.replace(Some(Vec::new()));
+            let merged = run(true, strategy);
+            assert!(region_merge::CLOSED_ARMS_REMOVED.get() > 0, "闭合后只保留分组所需的逻辑臂");
+            let samples = region_merge::FOLD_SAMPLES.take().unwrap();
+            assert!(samples.iter().any(|s| s[0] > 2 && s[7] > 0), "保留多个原始出口时也应缩短臂图：{samples:?}");
+            equivalent_scalar_paths(&ordinary, &merged, 3);
+            // 冲突边给出两组下界，{0,3}、{1,2} 是达到下界的划分。
+            assert_eq!(merged.len(), 2, "第 0、1 轮预先折叠会挡住最佳划分");
+            let ctx = Context::new(Config::new());
+            let labels_for = |paths: &[Path], mask: u32| {
+                paths
+                    .iter()
+                    .filter_map(|path| {
+                        let mut solver = Solver::from_checkpoint(&ctx, path.checkpoint.clone());
+                        for index in 0..3 {
+                            solver.assert(smtlib::Exp::Eq(
+                                Box::new(smtlib::Exp::Var(Sym::from_u32(index))),
+                                Box::new(smtlib::Exp::Bool(mask & (1 << index) != 0)),
+                            ));
+                        }
+                        if solver.check_sat(info()).is_unsat().unwrap() {
+                            return None;
+                        }
+                        let UVal::Init(value) = &path.variables[&label] else {
+                            panic!("出口必须给标签槽赋值")
+                        };
+                        let concrete = crate::smt::Model::new(&solver).get_val(value).unwrap();
+                        Some(concrete)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for mask in 0..8 {
+                let expected = labels_for(&ordinary, mask);
+                assert_eq!(expected.len(), 1);
+                assert_eq!(labels_for(&merged, mask), expected, "每个输入的联合标签与字符串载荷必须保留");
+            }
+        }
+    });
+}

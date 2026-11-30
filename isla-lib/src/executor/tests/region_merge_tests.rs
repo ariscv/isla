@@ -2,6 +2,12 @@
 use super::*;
 use std::collections::BTreeMap;
 
+#[path = "region_execution_limit_tests.rs"]
+mod execution_limit_tests;
+
+#[path = "region_interrupt_tests.rs"]
+mod interrupt_tests;
+
 #[path = "merge_cond_specialize_tests.rs"]
 mod merge_cond_specialize_tests;
 
@@ -2003,6 +2009,9 @@ fn region_merge_unique_retry_gate_preserves_guard_checkpoint_and_fraction() {
         pending_branch: None,
         verified_prefix: None,
         wave_stop: None,
+        continuation_pc: None,
+        ordinary_effect_exits: false,
+        ordinary_effect: None,
     });
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
@@ -4521,7 +4530,15 @@ fn stateful_memory_callback_preserves_read_count_after_diamond() {
             paths_with_solver_state(program.clone(), &shared, 1, limits, memory.clone(), |_, _| (), false);
         check(&paths);
         assert_eq!(rejects[SpeculativeRejectReason::ImpureMemoryRead.reason_name()], 1);
-        assert!(paths.iter().all(|path| path.records.is_empty()));
+        assert_eq!(paths.len(), 2);
+        for path in &paths {
+            let reads = path.events.iter().filter(|event| event.is_memory_read_or_write()).count();
+            assert_eq!(
+                path.records.iter().any(|record| record.branch_pc == 1),
+                reads == 1,
+                "未在臂内访问内存的成员可正常提交区域出口",
+            );
+        }
     }
 
     let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
@@ -7178,5 +7195,124 @@ fn zero_announcement_after_join_preserves_members() {
                 );
             }
         }
+    });
+}
+
+#[test]
+fn early_return_does_not_duplicate_shared_continuation() {
+    run_deep_region_test(|| {
+        let shared = empty_shared_state();
+        let visits = Arc::new(AtomicUsize::new(0));
+        let count = visits.clone();
+        let program = vec![
+            Instr::Jump(input(0), 2, info()),
+            Instr::Goto(4),
+            Instr::Jump(input(1), 6, info()),
+            Instr::Goto(4),
+            Instr::PrimopReset(
+                Loc::Id(RETURN),
+                Arc::new(move |_, _, _| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Ok(Val::Bool(true))
+                }),
+                primop::Effect::Pure,
+                None,
+                info(),
+            ),
+            Instr::Goto(7),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+            Instr::End,
+        ];
+        let ordinary = paths(program.clone(), &shared, 2, false);
+        assert_eq!(visits.swap(0, Ordering::Relaxed), 2);
+        let merged = paths(program, &shared, 2, true);
+        assert_eq!(equivalent_paths(&ordinary, &merged, 2, true), (3, 1));
+        assert_eq!(visits.load(Ordering::Relaxed), 1, "普通延续只需要执行一次");
+        let trace = merged[0].checkpoint.trace().as_ref().unwrap();
+        assert!(trace.events_with_guards_rev().any(|(event, _)| matches!(
+            event, Event::Smt(smtlib::Def::Assert(smtlib::Exp::Eq(a, _)), _, _) if matches!(a.as_ref(), smtlib::Exp::Var(_))
+        )), "继续帧和提前返回的成员应通过等式共享完整的到达条件");
+        assert!(merged[0].records.iter().any(|record| record.join == crate::ir::regions::RegionPoint::Instruction(4)));
+    });
+}
+
+#[test]
+fn pessimistic_assertion_after_standard_root_join_uses_original_paths() {
+    if !run_in_diagnostics_process(concat!(
+        module_path!(),
+        "::pessimistic_assertion_after_standard_root_join_uses_original_paths"
+    )) {
+        return;
+    }
+    crate::config::RegionOptions { defer_exit_check: true, ..Default::default() }.configure();
+    let shared = empty_shared_state();
+    let selected = test_name(2721);
+    let checked = test_name(2722);
+    let program = vec![
+        Instr::Decl(selected, Ty::Bool, info()),
+        Instr::Decl(checked, Ty::Unit, info()),
+        Instr::Jump(input(0), 5, info()),
+        Instr::Copy(Loc::Id(selected), Exp::Bool(false), info()),
+        Instr::Goto(6),
+        Instr::Copy(Loc::Id(selected), Exp::Bool(true), info()),
+        Instr::PrimopBinary(
+            Loc::Id(checked),
+            primop::pessimistic_assert::<B64>,
+            Exp::Id(selected),
+            Exp::String("必须保留原路径的成功结果".into()),
+            info(),
+        ),
+        Instr::Copy(Loc::Id(RETURN), Exp::Id(selected), info()),
+        Instr::End,
+    ];
+    let ordinary = paths(program.clone(), &shared, 1, false);
+    let merged = paths(program, &shared, 1, true);
+    assert_eq!(equivalent_paths(&ordinary, &merged, 1, false), (1, 1));
+}
+
+#[test]
+fn shared_continuation_returns_a_single_native_scalar_binding() {
+    run_deep_region_test(|| {
+        let shared = empty_shared_state();
+        let byte = |x| Exp::Bits(B64::new(x, 8));
+        let program = vec![
+            Instr::Jump(input(0), 2, info()),
+            Instr::Goto(4),
+            Instr::Jump(input(1), 6, info()),
+            Instr::Goto(4),
+            Instr::Copy(Loc::Id(RETURN), byte(11), info()),
+            Instr::Goto(7),
+            Instr::Copy(Loc::Id(RETURN), byte(19), info()),
+            Instr::End,
+        ];
+        let merged = paths(program, &shared, 2, true);
+        assert_eq!(merged.len(), 1);
+        let Val::Symbolic(value) = merged[0].value else { panic!("两种返回值必须共用一个符号") };
+        for a in [false, true] {
+            for b in [false, true] {
+                let ctx = Context::new(Config::new());
+                let mut solver = Solver::from_checkpoint(&ctx, merged[0].checkpoint.clone());
+                for (i, flag) in [a, b].into_iter().enumerate() {
+                    solver.assert(smtlib::Exp::Eq(
+                        Box::new(smtlib::Exp::Var(Sym::from_u32(i as u32))),
+                        Box::new(smtlib::Exp::Bool(flag)),
+                    ));
+                }
+                assert!(solver.check_sat(info()).is_sat().unwrap());
+                let expected = smtlib::bits64(if a && b { 19 } else { 11 }, 8);
+                assert!(solver
+                    .check_sat_with(&smtlib::Exp::Neq(Box::new(smtlib::Exp::Var(value)), Box::new(expected)), info())
+                    .is_unsat()
+                    .unwrap());
+            }
+        }
+        let trace = merged[0].checkpoint.trace().as_ref().unwrap();
+        assert!(
+            trace.events_with_guards_rev().any(|(event, _)| matches!(
+                event, Event::Smt(smtlib::Def::Assert(smtlib::Exp::Eq(a, b)), _, _)
+                    if a.as_ref() == &smtlib::Exp::Var(value) && matches!(b.as_ref(), smtlib::Exp::Var(_))
+            )),
+            "返回值应由独立的原生绑定承载，避免调用者反复展开整个选择表达式"
+        );
     });
 }

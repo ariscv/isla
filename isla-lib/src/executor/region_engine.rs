@@ -59,6 +59,10 @@ pub(super) fn advance_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized
     tx: crate::smt::SolverTransaction,
     info: SourceLoc,
 ) -> Result<Option<bool>, ExecError> {
+    if arm.region_execution.as_ref().is_some_and(|execution| execution.ordinary_effect.is_some()) {
+        solver.commit_transaction();
+        return Ok(Some(true));
+    }
     let resuming = prefix_resume::active(arm);
     let mut advance = |solver: &mut Solver<B>| {
         let mut run = || run_loop(tid, task_id, fraction, timeout, stop, sink, arm, state, shared, solver);
@@ -856,6 +860,43 @@ fn prepare_state<'ir, B: BV>(
     {
         return Err(incompatible());
     }
+    if left.memory().has_opaque_read_callback()
+        && region_merge::continuation_contains(left, shared, |instruction| {
+            matches!(instruction, Instr::PrimopVariadic(_, f, _, _)
+                if primop::variadic_effect(*f) == Some(primop::Effect::ReadsMemory))
+        })
+    {
+        return Err(incompatible());
+    }
+    if !state.interrupts.is_empty()
+        && region_merge::continuation_contains(left, shared, |instruction| {
+            region_merge::ordinary_effect::is_interrupt(instruction, state, shared)
+        })
+    {
+        return Err(incompatible());
+    }
+    if base.region_execution.as_ref().unwrap().depth == 1 {
+        // 普通悲观断言按整条路径判定。汇合不得把一条成功成员扩大到失败域。
+        for instruction in &left.instrs[left.pc..] {
+            match instruction {
+                Instr::PrimopBinary(_, f, condition, _, _)
+                    if std::ptr::fn_addr_eq(*f, primop::pessimistic_assert::<B> as primop::Binary<B>)
+                        && !matches!(condition, Exp::Bool(true)) =>
+                {
+                    return Err(incompatible());
+                }
+                Instr::Jump(..)
+                | Instr::Goto(..)
+                | Instr::Call(..)
+                | Instr::End
+                | Instr::Arbitrary
+                | Instr::Exit(..) => {
+                    break;
+                }
+                _ => (),
+            }
+        }
+    }
     let mut merged = base.clone();
     let (left_ram, right_ram) = (left.memory.ram_version(), right.memory.ram_version());
     match (left_ram, right_ram) {
@@ -875,16 +916,20 @@ fn prepare_state<'ir, B: BV>(
     }
     let lhs = left.local_state.speculative_access.as_ref().unwrap();
     let rhs = right.local_state.speculative_access.as_ref().unwrap();
-    if let Some(limits) = &state.execution_limits {
-        if limits.max_path_depth.is_some()
+    let limits = state.execution_limits.as_ref();
+    let mut policy_mismatch = None;
+    if let Some(limits) = limits {
+        // 即使计数相同，合并值仍可能在消费者处引入额外分叉。
+        if limits.tracks_policy_forks() && !Arc::ptr_eq(&left.execution_limit_state, &right.execution_limit_state) {
+            policy_mismatch = Some(SpeculativeRejectReason::SamplingState);
+        } else if limits.max_path_depth.is_some()
             && left.execution_limit_state.control_flow_steps() != right.execution_limit_state.control_flow_steps()
         {
-            return Err(reject(base, SpeculativeRejectReason::DepthMismatch));
-        }
-        if limits.max_backjumps_per_loop.is_some()
+            policy_mismatch = Some(SpeculativeRejectReason::DepthMismatch);
+        } else if limits.max_backjumps_per_loop.is_some()
             && left.execution_limit_state.loop_counts != right.execution_limit_state.loop_counts
         {
-            return Err(reject(base, SpeculativeRejectReason::LoopHistoryMismatch));
+            policy_mismatch = Some(SpeculativeRejectReason::LoopHistoryMismatch);
         }
     }
     if let Some((reg, _)) = state.pc_limit {
@@ -1394,6 +1439,15 @@ fn prepare_state<'ir, B: BV>(
     access.writes.register_write_order = write_order;
     local.speculative_access = Some(access);
     merged.pc = left.pc;
+    if let Some(reason) = policy_mismatch {
+        let limits = limits.unwrap();
+        if ![left, right, &merged]
+            .into_iter()
+            .all(|frame| region_merge::limits_unreachable(frame, solver, shared, limits))
+        {
+            return Err(reject(base, reason));
+        }
+    }
     Ok(PreparedState { frame: merged, single_arm_reads })
 }
 

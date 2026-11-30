@@ -1188,12 +1188,14 @@ fn dynamic_state_effect_runs_outside_ancestor_transactions_without_replaying_pre
         assert_eq!(read_calls.swap(0, Ordering::Relaxed), 2);
         let resumed = run(true);
         assert_eq!(equivalent_paths(&ordinary, &resumed, 3, true), (4, 3));
-        assert_eq!(prefix_calls.load(Ordering::Relaxed), 1, "失败分支的已认证前缀不能重跑");
-        assert_eq!(read_calls.load(Ordering::Relaxed), 1, "读取回调只能执行一次");
-        let done = resumed.iter().find(|path| path.events.iter().any(Event::is_memory_read)).unwrap();
-        assert_eq!(done.events.iter().filter(|event| event.is_cycle()).count(), 1);
-        assert_eq!(done.events.iter().filter(|event| event.is_memory_read()).count(), 1);
-        assert!(done.records.iter().any(|record| record.branch_pc == 6));
+        assert_eq!(prefix_calls.load(Ordering::Relaxed), 2, "每个原成员只执行一次已认证前缀");
+        assert_eq!(read_calls.load(Ordering::Relaxed), 2, "每个原成员各调用一次读取");
+        let read_paths: Vec<_> = resumed.iter().filter(|path| path.events.iter().any(Event::is_memory_read)).collect();
+        assert_eq!(read_paths.len(), 2);
+        for path in read_paths {
+            assert_eq!(path.events.iter().filter(|event| event.is_cycle()).count(), 1);
+            assert_eq!(path.events.iter().filter(|event| event.is_memory_read()).count(), 1);
+        }
         let rejected = shared.execution_stats.arm_unsupported_json(&shared.symtab);
         assert!(rejected["top"].as_array().unwrap().iter().any(|row| {
             row["reason"] == serde_json::json!(SpeculativeRejectReason::ImpureMemoryRead) && row["target_pc"] == 11
@@ -1434,4 +1436,174 @@ fn region_admission_force_rejects_reachable_back_edge() {
     assert_eq!(diagnostic["function"], "force_admission_candidate");
     assert_eq!(diagnostic["branch_pc"], 2);
     assert_eq!(diagnostic["reason"], "SpeculativeRejectReason::NoJoin");
+}
+
+#[test]
+fn opaque_read_in_continuation_keeps_original_operands() {
+    if !run_in_diagnostics_process(concat!(module_path!(), "::opaque_read_in_continuation_keeps_original_operands")) {
+        return;
+    }
+    run_deep_region_test(|| {
+        use crate::config::MergeStrategy::{Flat, Recursive};
+        use crate::memory::{Memory, MemoryCallbacks, Region};
+        use crate::smt::{ReadOpts, WriteOpts};
+        use smtlib::Exp::{Bool, Not, Var};
+
+        #[derive(Clone, Debug)]
+        struct Reads(Arc<Mutex<Vec<u64>>>);
+        impl MemoryCallbacks<B64> for Reads {
+            fn symbolic_read(
+                &self,
+                _: &[Region<B64>],
+                solver: &mut Solver<B64>,
+                _: &Val<B64>,
+                address: &Val<B64>,
+                bytes: u32,
+                _: &Option<Val<B64>>,
+                _: &ReadOpts,
+            ) -> (Val<B64>, bool) {
+                assert_eq!(solver.transaction_depth(), 0, "不透明读只在普通任务调用");
+                assert_eq!(bytes, 1);
+                let Val::Bits(address) = address else { panic!("应收到原成员的具体地址") };
+                let address = address.lower_u64();
+                self.0.lock().unwrap().push(address);
+                (Val::Bits(B64::new(address & 0xff, 8)), false)
+            }
+
+            fn symbolic_write(
+                &mut self,
+                _: &[Region<B64>],
+                _: &mut Solver<B64>,
+                _: Sym,
+                _: &Val<B64>,
+                _: &Val<B64>,
+                _: &Val<B64>,
+                _: u32,
+                _: &Option<Val<B64>>,
+                _: &WriteOpts,
+            ) -> bool {
+                panic!("本夹具只读内存");
+            }
+
+            fn symbolic_write_tag(
+                &mut self,
+                _: &[Region<B64>],
+                _: &mut Solver<B64>,
+                _: Sym,
+                _: &Val<B64>,
+                _: &Val<B64>,
+                _: &Val<B64>,
+            ) {
+                panic!("本夹具只读内存");
+            }
+        }
+
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let addresses = Arc::new(Mutex::new(Vec::new()));
+        let mut memory = Memory::new();
+        memory.set_client_info(Box::new(Reads(addresses.clone())));
+        let mut shared = empty_shared_state();
+        let function = shared.symtab.intern("zopaque_read");
+        let address = test_name(2300);
+        let result = test_name(2301);
+        let input_eq = |value| Exp::Call(Op::Eq, vec![Exp::Id(result), Exp::Bits(B64::new(value, 8))]);
+        let ret = |value| Instr::Copy(Loc::Id(RETURN), Exp::Bool(value), info());
+        let addr = |value| Instr::Copy(Loc::Id(address), Exp::Bits(B64::new(value, 64)), info());
+        let read = Instr::PrimopVariadic(
+            Loc::Id(result),
+            primop::variadic_primops()["platform_read_mem"],
+            vec![Exp::Unit, Exp::I128(64), Exp::Id(address), Exp::I128(1)],
+            info(),
+        );
+        let program = vec![
+            Instr::Jump(input(0), 5, info()),
+            Instr::Jump(input(1), 4, info()),
+            addr(0x1000),
+            Instr::Goto(8),
+            Instr::Goto(7),
+            ret(false),
+            Instr::Goto(10),
+            addr(0x1001),
+            read,
+            Instr::Copy(Loc::Id(RETURN), input_eq(1), info()),
+            Instr::End,
+        ];
+
+        for (merge, strategy, workers) in
+            [(false, Recursive, 0), (true, Recursive, 0), (true, Flat, 0), (true, Recursive, 3)]
+        {
+            let context = Context::new(Config::new());
+            let mut solver = Solver::new(&context);
+            let mut frame = make_frame(program.clone());
+            frame.function_name = function;
+            frame.set_memory(memory.clone());
+            frame.vars_mut().insert(address, UVal::Init(Val::Bits(B64::zeros(64))));
+            frame.vars_mut().insert(result, UVal::Init(Val::Unit));
+            let inputs: [Sym; 3] = std::array::from_fn(|index| {
+                let symbol = solver.declare_const(smtlib::Ty::Bool, info());
+                frame.vars_mut().insert(test_name(900 + index as u32), UVal::Init(Val::Symbolic(symbol)));
+                symbol
+            });
+            let mut limits = ExecutionLimits::default().with_path_merging(merge);
+            limits.merge_strategy = strategy;
+            limits.arms_as_tasks = workers != 0;
+            limits.parallel.min_arm_instructions = 0;
+            limits.parallel.arm_cost_ratio_percent = 0;
+            let state = TaskState::new().with_execution_limits(limits);
+            let outcomes = Arc::new(Mutex::new(Vec::new()));
+            start_multi(
+                workers,
+                None,
+                vec![frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver))],
+                &shared,
+                outcomes.clone(),
+                &|_, _, result, _, mut solver, observed| {
+                    let Ok((Run::Finished(value), _)) = result else {
+                        panic!("预期只交付正常结果");
+                    };
+                    let value = smt_value(&value, info()).unwrap();
+                    let accesses: Vec<_> = solver
+                        .trace()
+                        .to_vec()
+                        .into_iter()
+                        .filter_map(|event| match event {
+                            Event::ReadMem { address: Val::Bits(value), .. } => Some(value.lower_u64()),
+                            Event::ReadMem { .. } => panic!("普通回调的访存迹必须保留具体地址"),
+                            _ => None,
+                        })
+                        .collect();
+                    let mut outcomes = observed.lock().unwrap();
+                    for bits in 0usize..8 {
+                        let tx = solver.start_transaction();
+                        for (index, input) in inputs.iter().enumerate() {
+                            solver.assert(if bits & (1 << index) != 0 {
+                                Var(*input)
+                            } else {
+                                Not(Box::new(Var(*input)))
+                            });
+                        }
+                        if solver.check_sat(info()).is_sat().unwrap() {
+                            let a = bits & 1 != 0;
+                            let b = bits & 2 != 0;
+                            let expected = !a && b;
+                            use smtlib::Exp::Neq;
+                            assert!(solver
+                                .check_sat_with(&Neq(Box::new(value.clone()), Box::new(Bool(expected))), info())
+                                .is_unsat()
+                                .unwrap());
+                            assert_eq!(accesses, if a { vec![] } else { vec![0x1000 + u64::from(b)] });
+                            outcomes.push(bits);
+                        }
+                        solver.rollback_transaction(tx);
+                    }
+                },
+            );
+            let mut outcomes = outcomes.lock().unwrap();
+            outcomes.sort_unstable();
+            assert_eq!(*outcomes, (0..8).collect::<Vec<_>>());
+            let mut calls = std::mem::take(&mut *addresses.lock().unwrap());
+            calls.sort_unstable();
+            assert_eq!(calls, vec![0x1000, 0x1001], "每个原成员只调用一次读取回调");
+        }
+    });
 }

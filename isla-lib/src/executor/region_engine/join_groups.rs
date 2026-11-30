@@ -22,19 +22,28 @@ pub(in crate::executor) struct PreparedFold<'ir, B> {
     pair: PreparedPair<'ir, B>,
 }
 
-/// 两臂携带同一个完整前提时，互补的最后一项才足以在该域内选值。
+/// 两个完整守卫同时要求的父条件，连同各自的局部条件。
+fn common_guard_factors<'a>(
+    left: &'a smtlib::Exp<Sym>,
+    right: &'a smtlib::Exp<Sym>,
+) -> Option<(&'a smtlib::Exp<Sym>, &'a smtlib::Exp<Sym>, &'a smtlib::Exp<Sym>)> {
+    use smtlib::Exp::And;
+    let (And(parent, a), And(other, b)) = (left, right) else { return None };
+    (parent == other).then_some((parent, a, b))
+}
+
+fn complementary_guards(a: &smtlib::Exp<Sym>, b: &smtlib::Exp<Sym>) -> bool {
+    use smtlib::Exp::Not;
+    matches!(a, Not(inner) if inner.as_ref() == b) || matches!(b, Not(inner) if inner.as_ref() == a)
+}
+
+/// 互补的两个局部条件覆盖整个父域。
 pub(in crate::executor) fn factor_guards<'a>(
     left: &'a smtlib::Exp<Sym>,
     right: &'a smtlib::Exp<Sym>,
 ) -> Option<(&'a smtlib::Exp<Sym>, &'a smtlib::Exp<Sym>)> {
-    use smtlib::Exp::{And, Not};
-    let (And(p, q), And(other_parent, other)) = (left, right) else { return None };
-    if p != other_parent {
-        return None;
-    }
-    let complementary = matches!(other.as_ref(), Not(negated) if negated == q)
-        || matches!(q.as_ref(), Not(negated) if negated == other);
-    complementary.then_some((p.as_ref(), q.as_ref()))
+    let (parent, a, b) = common_guard_factors(left, right)?;
+    complementary_guards(a, b).then_some((parent, a))
 }
 
 /// 保留分支条件的结合顺序，去掉同一前提中重复出现的布尔字面量。
@@ -77,14 +86,21 @@ impl<'ir, B: BV> PreparedFold<'ir, B> {
             |frame: &LocalFrame<'ir, B>| frame.local_state.speculative_access.as_ref().unwrap().guard.clone().unwrap();
         let (a, b) = (guard(left), guard(right));
         let mark = terms.mark();
-        let (condition, value_condition, reach) = match factor_guards(&a, &b) {
-            Some((parent, local)) => {
+        let (condition, value_condition, reach) = match common_guard_factors(&a, &b) {
+            Some((parent, local, other)) => {
                 let condition = terms.define_const(dedup_conjunction(&a), info);
                 let value_condition = match local {
                     Var(sym) => *sym,
                     _ => terms.define_const(local.clone(), info),
                 };
-                (condition, value_condition, dedup_conjunction(parent))
+                // 在到达域内父条件为真，局部左守卫足以选值。非互补时仍须保留两臂的析取。
+                let parent = dedup_conjunction(parent);
+                let reach = if complementary_guards(local, other) {
+                    parent
+                } else {
+                    smtlib::Exp::And(Box::new(parent), Box::new(Or(Box::new(local.clone()), Box::new(other.clone()))))
+                };
+                (condition, value_condition, reach)
             }
             None => {
                 let condition = terms.define_const(a.clone(), info);
@@ -391,6 +407,36 @@ impl<'ir, B: BV> Planner<'_, '_, 'ir, B> {
         let mut members: Vec<_> = (0..self.arrivals.len()).collect();
         let strict = !self.state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values);
         let start = self.terms.mark();
+        // 同侧循环出口若能全部配对，已达到一组的下界。让相邻来源逐层合并，
+        // 避免每个新出口都在原返回值外面再包一层选择条件。
+        if self.region.has_back_edge && self.arrivals.iter().all(|a| a.source.0 == self.arrivals[0].source.0) {
+            let mut level = members.clone();
+            let mut pairs = self.shared.execution_stats.measure_merge_scan(Kind::GreedyFolds);
+            'levels: while level.len() > 1 {
+                let mut next = Vec::with_capacity(level.len().div_ceil(2));
+                for chunk in level.chunks(2) {
+                    if let [a, b] = *chunk {
+                        pairs.items += 1;
+                        match self.fold(a, b) {
+                            Ok(node) => next.push(node),
+                            Err(ExecError::SpeculativeReject { reason, .. }) if is_join_rejection(reason) => {
+                                // 原始成员仍在，以原有精确分组处理不兼容的配对。
+                                self.folds.clear();
+                                self.terms.discard(start);
+                                break 'levels;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        next.push(chunk[0]);
+                    }
+                }
+                level = next;
+            }
+            if level.len() == 1 {
+                return Ok((level, None));
+            }
+        }
         if strict {
             // 严格模式中，一个已有的 SMT 整数可承载多个具体值。优先用此表示，再按来源坐标排列。
             members.sort_by_cached_key(|&node| {

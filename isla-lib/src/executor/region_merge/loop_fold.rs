@@ -27,7 +27,36 @@ pub(super) fn compact_frontiers<'ir, B: BV>(
     next: &mut LocalFrame<'ir, B>,
     exit_ids: &mut Option<HashSet<usize>>,
     base: &LocalFrame<'ir, B>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) {
+    compact_history(exit_prefix, next, base, solver, info);
+    // append_loop_exit 只会继续折叠最后一组。
+    *exit_ids = exit_prefix.last().map(|exit| {
+        exit.region_merge_records.suffix(base.region_merge_records.len()).map(|record| record.record_id).collect()
+    });
+}
+
+/// 保留继续帧及每个原始出口的身份与事件可见性，仅合并等价的历史臂。
+pub(super) fn compact_arms<'ir, B: BV>(
+    exit_prefix: &mut [LocalFrame<'ir, B>],
+    next: &mut LocalFrame<'ir, B>,
     arm_start: usize,
+    solver: &mut Solver<B>,
+) {
+    let mut live: Vec<_> =
+        exit_prefix.iter().chain([&*next]).map(|frame| frame.region_arm.expect("循环前沿必须属于逻辑臂")).collect();
+    solver.compact_loop_arms(arm_start, &mut live);
+    for (frame, id) in exit_prefix.iter_mut().chain(std::iter::once(&mut *next)).zip(live) {
+        frame.region_arm = Some(id);
+    }
+}
+
+/// 仅压缩已完成轮次的记录，保留完整状态和守卫供闭合时配对。
+pub(super) fn compact_history<'ir, B: BV>(
+    exit_prefix: &mut [LocalFrame<'ir, B>],
+    next: &mut LocalFrame<'ir, B>,
+    base: &LocalFrame<'ir, B>,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) {
@@ -40,16 +69,6 @@ pub(super) fn compact_frontiers<'ir, B: BV>(
             info,
         );
     }
-    // append_loop_exit 只会继续折叠最后一组。
-    *exit_ids = exit_prefix.last().map(|exit| {
-        exit.region_merge_records.suffix(base.region_merge_records.len()).map(|record| record.record_id).collect()
-    });
-    let mut live: Vec<_> =
-        exit_prefix.iter().chain([&*next]).map(|frame| frame.region_arm.expect("循环前沿必须属于逻辑臂")).collect();
-    solver.compact_loop_arms(arm_start, &mut live);
-    for (frame, id) in exit_prefix.iter_mut().chain(std::iter::once(&mut *next)).zip(live) {
-        frame.region_arm = Some(id);
-    }
 }
 
 #[cfg(test)]
@@ -58,6 +77,7 @@ pub(super) fn sample_frontiers<'ir, B: BV>(
     next: &LocalFrame<'ir, B>,
     exit_ids: &Option<HashSet<usize>>,
     solver: &Solver<B>,
+    arms_before: usize,
 ) {
     FOLD_SAMPLES.with_borrow_mut(|samples| {
         if let Some(samples) = samples {
@@ -71,7 +91,176 @@ pub(super) fn sample_frontiers<'ir, B: BV>(
                 solver.loop_arm_count(),
                 solver.transaction_depth(),
                 solver.loop_event_count(),
+                arms_before - solver.loop_arm_count(),
             ]);
         }
     });
+}
+
+type ScalarSort = (smtlib::Ty, bool);
+
+fn expr_sort(exp: &Exp<Name>, id_sort: &impl Fn(Name) -> Option<ScalarSort>) -> Option<ScalarSort> {
+    use smtlib::Ty as Sort;
+    let boolean = (Sort::Bool, false);
+    match exp {
+        Exp::Bool(_) => Some(boolean),
+        Exp::Bits(bits) if bits.len() > 0 => Some((Sort::BitVec(bits.len()), true)),
+        Exp::I128(_) => Some((Sort::BitVec(128), false)),
+        Exp::Id(name) => id_sort(*name),
+        Exp::Call(Op::Eq | Op::Neq, args) if args.len() == 2 => {
+            let first = expr_sort(&args[0], id_sort)?;
+            (expr_sort(&args[1], id_sort)? == first).then_some(boolean)
+        }
+        Exp::Call(Op::Not, args) if args.len() == 1 => (expr_sort(&args[0], id_sort)? == boolean).then_some(boolean),
+        Exp::Call(Op::And | Op::Or, args) if args.len() == 2 => {
+            args.iter().all(|arg| expr_sort(arg, id_sort).as_ref() == Some(&boolean)).then_some(boolean)
+        }
+        _ => None,
+    }
+}
+
+/// 只有证明所有可到达循环出口的状态可以无条件汇合，才可丢弃早期成员。
+/// 这是对少量类型保持原语的归纳证明。未识别的赋值、调用及顺序约束交给闭合后的规划。
+pub(super) fn exits_always_compatible<B: BV>(
+    base: &LocalFrame<B>,
+    region: &Region,
+    solver: &Solver<B>,
+    merge_concrete_values: bool,
+) -> bool {
+    use std::ptr::fn_addr_eq;
+    type Sort = smtlib::Ty;
+
+    // 具体机器整数不是严格汇合下的封闭类别。Sail 整数与定长位向量的
+    // SMT 排序相同，但其表示不同，必须分别核对。
+    let value_sort = |value: &Val<B>| match value {
+        Val::Bool(_) => Some((Sort::Bool, false)),
+        Val::I128(_) => Some((Sort::BitVec(128), false)),
+        Val::Bits(bits) if bits.len() > 0 => Some((Sort::BitVec(bits.len()), true)),
+        Val::Symbolic(sym) => match solver.scalar_sort(*sym) {
+            Some(sort @ Sort::Bool) => Some((sort, false)),
+            Some(sort @ Sort::BitVec(width)) if solver.is_sail_bitvector(*sym) && width > 0 => Some((sort, true)),
+            Some(sort @ Sort::BitVec(128)) => Some((sort, false)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let type_sort = |ty: &Ty<Name>| match ty {
+        Ty::Bool => Some((Sort::Bool, false)),
+        Ty::I128 => Some((Sort::BitVec(128), false)),
+        Ty::Bits(width) if *width > 0 => Some((Sort::BitVec(*width), true)),
+        _ => None,
+    };
+    let slot_sort = |slot: &UVal<B>| match slot {
+        UVal::Init(value) => value_sort(value),
+        UVal::Uninit(ty) => type_sort(ty),
+    };
+
+    let access = base.local_state.speculative_access.as_ref().unwrap();
+    if access.ordered_events {
+        return false;
+    }
+    // 已有状态可能来自外层推演。读、写寄存器必须拥有定长且非 relaxed 的基态。
+    let reg_sort = |name: Name| {
+        let regs = base.regs();
+        if regs.contains_key(name) && !regs.is_relaxed(name) && !regs.has_old_writes(name) {
+            value_sort(regs.get_last_if_initialized(name)?)
+        } else {
+            None
+        }
+    };
+    if access.writes.read_regs.iter().chain(&access.writes.modified_regs).any(|&name| reg_sort(name).is_none()) {
+        return false;
+    }
+
+    let id_sort = |name| {
+        if let Some(slot) = base.vars().get(&name) {
+            slot_sort(slot)
+        } else if base.regs().contains_key(name) {
+            reg_sort(name)
+        } else {
+            base.lets().get(&name).and_then(slot_sort)
+        }
+    };
+    let expression_sort = |exp: &Exp<Name>| expr_sort(exp, &id_sort);
+
+    let mut written = HashSet::new();
+    let mut vector_inputs = HashSet::new();
+    let mut return_sort = None;
+    for pc in region.nodes.iter().copied().chain([region.branch_pc]) {
+        let (slot, sort) = match &base.instrs[pc] {
+            Instr::Goto(_) | Instr::End => continue,
+            Instr::Jump(exp, ..) if expression_sort(exp) == Some((Sort::Bool, false)) => continue,
+            Instr::Copy(Loc::Id(slot), exp, ..) => (*slot, expression_sort(exp)),
+            Instr::PrimopBinary(Loc::Id(slot), f, a, b, _)
+                if fn_addr_eq(*f, primop::add_int::<B> as primop::Binary<B>) =>
+            {
+                let sort = Some((Sort::BitVec(128), false));
+                (
+                    *slot,
+                    sort.filter(|sort| {
+                        expression_sort(a).as_ref() == Some(sort) && expression_sort(b).as_ref() == Some(sort)
+                    }),
+                )
+            }
+            Instr::PrimopBinary(Loc::Id(slot), f, Exp::Id(vector), index, _)
+                if fn_addr_eq(*f, primop::vector_access::<B> as primop::Binary<B>)
+                    && expression_sort(index) == Some((Sort::BitVec(128), false)) =>
+            {
+                vector_inputs.insert(*vector);
+                let Some(UVal::Init(Val::Vector(values))) = base.vars().get(vector) else { return false };
+                let sort = values.first().and_then(value_sort);
+                (*slot, sort.filter(|sort| values.iter().all(|value| value_sort(value).as_ref() == Some(sort))))
+            }
+            Instr::PrimopVariadic(Loc::Id(slot), f, args, _)
+                if base.memory.ram_version().is_some()
+                    && fn_addr_eq(*f, primop::variadic_primops::<B>()["platform_write_mem"])
+                    && args.len() == 5
+                    && matches!(args[0], Exp::Unit)
+                    && args[1..].iter().all(|arg| expression_sort(arg).is_some()) =>
+            {
+                (*slot, Some((Sort::Bool, false)))
+            }
+            _ => return false,
+        };
+        let Some(sort) = sort else { return false };
+        if !merge_concrete_values && sort == (Sort::BitVec(128), false) {
+            // 具体整数、符号整数的可合关系在严格模式下不具传递性。
+            return false;
+        }
+        written.insert(slot);
+        if slot == RETURN {
+            if return_sort.as_ref().is_some_and(|previous| previous != &sort) {
+                return false;
+            }
+            return_sort = Some(sort);
+        } else if base.lets().contains_key(&slot) || id_sort(slot) != Some(sort) {
+            return false;
+        }
+    }
+    if !vector_inputs.is_disjoint(&written) {
+        return false;
+    }
+    let Some(return_sort) = return_sort else { return true };
+    if base.vars().get(&RETURN).and_then(slot_sort) == Some(return_sort) {
+        return true;
+    }
+    // 入口可能用占位类型（例如将单元槽交给测试执行的函数体）。仅当每条
+    // 到 End 的静态路径都先写入结果时，才允许跳过入口类型。
+    let mut pending = vec![region.branch_pc];
+    let mut seen = HashSet::new();
+    while let Some(pc) = pending.pop() {
+        if !seen.insert(pc) {
+            continue;
+        }
+        match base.instrs.get(pc) {
+            Some(Instr::Copy(Loc::Id(RETURN), ..))
+            | Some(Instr::PrimopBinary(Loc::Id(RETURN), ..))
+            | Some(Instr::PrimopVariadic(Loc::Id(RETURN), ..)) => (),
+            Some(Instr::Goto(target)) => pending.push(*target),
+            Some(Instr::Jump(_, target, _)) => pending.extend([*target, pc + 1]),
+            Some(Instr::End) | None => return false,
+            _ => pending.push(pc + 1),
+        }
+    }
+    true
 }
