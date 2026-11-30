@@ -273,10 +273,6 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         if let Some(tag_value) = tag {
             panic!("顺序数组内存不支持带 capability tag 的符号写: {:?}", tag_value);
         }
-        if bytes == 0 {
-            panic!("数组内存模型不支持 0 字节符号写");
-        }
-
         let data_exp = smt_value(data, SourceLoc::unknown())
             .unwrap_or_else(|err| panic!("符号写数据不是位向量 {:?}: {}", data, err));
         let array_addr = self.array_address(address, solver);
