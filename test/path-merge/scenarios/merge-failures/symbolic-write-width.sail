@@ -1,0 +1,42 @@
+// --- TOML
+// title = "活臂写入一或两字节"
+// intent = "按 y 写入 0xA1 或 0xB2A1，x=0 无访存。带守卫的写宽在消费处处理并回到一个尾段。"
+// inputs = { path_x = 1, path_y = 1 }
+// expect_paths_unmerged = 3
+// expect_paths_merged = 1
+// tail_function = "finish"
+// tail_function_calls = { off = 3, merged = 1 }
+// sequential_ram = true
+// expect_rejections = [{ reason = "RetryOperand", subreason = "WriteWidth", count = 0 }]
+// expected_outcomes = [
+//   { input = [0, 0], values = { out_value = "#x00" }, accesses = [] },
+//   { input = [0, 1], values = { out_value = "#x00" }, accesses = [] },
+//   { input = [1, 0], values = { out_value = "#x01" }, accesses = [{ address = "0x1000", bytes = 1, data = "0xa1", operation = "write" }] },
+//   { input = [1, 1], values = { out_value = "#x01" }, accesses = [{ address = "0x1000", bytes = 2, data = "0xb2a1", operation = "write" }] },
+// ]
+// ---
+default Order dec
+$include <prelude.sail>
+
+register path_x : bits(1)
+register path_y : bits(1)
+register out_value : bits(8)
+
+function finish(value : bits(8)) -> bool = {
+  out_value = value;
+  true
+}
+
+val store = {c: "platform_write_mem"} : forall 'n, 'n in {0, 1, 2}. (unit, int, bits(64), int('n), bits(8 * 'n)) -> bool
+
+function prop(x : bits(1), y : bits(1)) -> bool = {
+  path_x = x;
+  path_y = y;
+  if x == 0b1 then {
+    let 'width = if y == 0b0 then 1 else 2;
+    let data = 0xB2A1[8 * width - 1 .. 0];
+    let _ = store((), 64, 0x0000000000001000, width, data);
+    ()
+  };
+  finish(sail_zero_extend(x, 8))
+}

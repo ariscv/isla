@@ -63,13 +63,15 @@ python3 -m unittest discover -s test/path-merge
 | `reverse_region_ready` | 另用同一份 IR 逆序选择每次同时就绪的片段，比较守卫划分和观测。缺省关闭。 |
 | `merge_concrete_values` | 省略时使用执行器缺省值。内层不兼容和最少路径场景显式关闭，保留不同字符串造成的状态不兼容。 |
 | `expect_local_rejection` | 递归和平铺模式均须观察到指定枚举原因的内层区域拒绝。通过 property 共用的 `--merge-diagnostics detail` 读取拒绝诊断。 |
+| `expect_rejections` | 在合并模式核对拒绝次数，按 `rejection_id` 去重。每项填写 `reason` 和 `count`，正次数还须填写 `function` 和 `pc`。可指定 `subreason`、诊断 `stage`、`handling` 或 `profile`。省略站点的零次数断言覆盖该个原因在整个场景的出现次数。处理方式可匹配根区域的结果（如 `rejected`）或日志事件（如 `partial_commit_prefix`）。 |
 | `expect_prefix_rejection` | 支持 `UnknownDeferredMode`。递归和平铺都启用延后检查和前缀提交，验证指定拒绝后的固化诊断、完成路径中的合并记录及失败点之前的区域运行次数。 |
 | `expect_native_checks` | 在 recursive 和 flat 中核对指定源码行的原生 Z3 查询次数。填写从 1 开始的 `line` 和非负 `count`。运行器开启查询诊断，并要求记录完整。 |
 | `path_merge` | 逐项覆盖两套配置的标量选项。`enabled` 和 `strategy` 由运行模式指定。 |
 | `const_primops` | 原语名到 Isla 值字符串的表，写入顶层 `[const_primops]`。 |
-| `expected_outcomes` | 按 `inputs` 顺序枚举全部有限输入，逐项指定输出、后态寄存器值和 `accesses` 或 `writes`。访存需给出十六进制地址、字节数和十六进制数据，`accesses` 还须逐笔指定 `operation`（`read` 或 `write`）。`writes` 简写核对全部生效写入，两侧应用同一顺序规则。未捕获异常还需指定构造子和标量载荷。 |
+| `expected_outcomes` | 按 `inputs` 顺序枚举全部有限输入，逐项指定输出、后态寄存器值和 `accesses` 或 `writes`。访存需给出十六进制地址、字节数和十六进制数据，`accesses` 还须逐笔指定 `operation`（`read` 或 `write`）。`writes` 简写核对全部生效写入，两侧应用同一顺序规则。未捕获异常还需指定构造子和标量载荷。显式退出填写 `terminal = "exit"`，断言失败填写 `terminal = "assertion_failure"` 并登记 `assertion_failures`。两者都能核对终态寄存器和事件。 |
 | `root_rejection` | 核对目标入口函数、分叉 PC、拒绝 PC、阶段和原因。已标记 `xfail` 的场景在出现叶数或形状差距时核对该诊断。 |
 | `loop_entries` | 所有组均可使用。在 recursive 和 flat 中，按 `function` 和从零开始的 `arg` 核对 `values` 实参多重集合。整数要求对应的具体值。`"symbolic"` 表示非具体值，接受 SMT 符号值与带守卫的备选，因为二者能表示相同的运行时数据选择。 |
+| `long_merged` | 长跑配置的合并形状有不同规格时使用。填写 `paths` 和 `tail_calls`，并提供 `.long.shape`。off 与通用配置仍使用各自原有规格。 |
 | `tail_function`、`tail_function_calls` | 所有组均可统计尾段函数实际进入次数。缺省各模式期望与其完成路径数相同，也可写 `tail_function_calls = { off = 4, merged = 1 }`。可以给继续执行的代码加一层纯 Sail 函数调用，使其进入次数可观测。 |
 | `status`、`reason` | 默认 `ready`。标 `todo` 或 `xfail` 时填写原因。 |
 

@@ -50,6 +50,8 @@ DEFAULTS = {
     "initialized_registers": [],
     "merge_concrete_values": None,
     "expect_local_rejections": None,
+    "expect_rejections": [],
+    "long_merged": None,
     "expect_prefix_rejection": None,
     "expect_merge_records": None,
     "expect_exit_slices": None,
@@ -113,6 +115,18 @@ def validate_exact_expectations(scene):
         isinstance(row, dict) and row.keys() == {"function", "pc", "reason"}
         and is_name(row["function"]) and is_count(row["pc"]) and is_name(row["reason"]) for row in local)),
         "expect_local_rejections 须逐条登记内层拒绝的函数、PC 和原因")
+    rejections = scene["expect_rejections"]
+    required = {"reason", "count"}
+    optional = {"subreason", "function", "pc", "stage", "handling", "profile"}
+    require(isinstance(rejections, list) and all(
+        isinstance(row, dict) and required <= row.keys() <= required | optional
+        and is_name(row["reason"]) and is_count(row["count"])
+        and all(is_name(row[key]) for key in ("subreason", "function", "stage", "handling") if key in row)
+        and (("function" in row) == ("pc" in row))
+        and ("pc" not in row or is_count(row["pc"]))
+        and (row["count"] == 0 or "pc" in row)
+        and ("profile" not in row or row["profile"] in PROFILES) for row in rejections),
+        "expect_rejections 须登记原因、次数和命中站点，可按子原因、阶段、处理方式及配置检查")
     prefix = scene["expect_prefix_rejection"]
     require(prefix is None or (
         isinstance(prefix, dict) and prefix.keys() == {"function", "root_pc", "pc", "reason", "fixed_records"}
@@ -278,6 +292,12 @@ def read_scene(path):
         shape = path.with_suffix(SHAPE_SUFFIXES[mode])
         require(not (1 < scene[key] < domain_size) or shape.is_file(),
                 f"{key} 介于 1 与输入域大小 {domain_size} 之间，须提供 {shape.name}")
+    long_merged = scene["long_merged"]
+    if long_merged is not None:
+        require(isinstance(long_merged, dict) and long_merged.keys() == {"paths", "tail_calls"}
+                and all(is_count(value) for value in long_merged.values())
+                and scene["tail_function"] is not None and path.with_suffix(".long.shape").is_file(),
+                "long_merged 须配套登记 .long.shape、完成路径数、尾段函数及其进入次数")
     assertion_inputs = scene["assertion_inputs"]
     require(assertion_inputs is None or (isinstance(assertion_inputs, list)
             and all(isinstance(row, list) and len(row) == len(inputs)
@@ -324,7 +344,7 @@ def read_scene(path):
         for row in expected:
             event_key = "accesses" if access_spec else "writes"
             keys = {"input", "values", event_key}
-            require(isinstance(row, dict) and keys <= row.keys() <= keys | {"exception", "initialized"},
+            require(isinstance(row, dict) and keys <= row.keys() <= keys | {"exception", "initialized", "terminal"},
                     f"逐输入规格须包含 input、values 和 {event_key}")
             values, events = row["values"], row[event_key]
             require(isinstance(row["input"], list) and all(type(value) is int for value in row["input"]),
@@ -335,6 +355,12 @@ def read_scene(path):
             require(isinstance(values, dict) and values.keys() == {observe, *registers}
                     and all(valid_scalar(value) for value in values.values()),
                     f"规格输入 {key} 须列出全部观测寄存器的布尔值或位向量")
+            if "terminal" in row:
+                terminal = row["terminal"]
+                require("exception" not in row and terminal in ("exit", "assertion_failure"),
+                        f"规格输入 {key} 的 terminal 须为 exit 或 assertion_failure，且与 exception 互斥")
+                require((terminal == "assertion_failure") == (list(key) in scene["assertion_failures"]),
+                        f"规格输入 {key} 的 terminal 与 assertion_failures 不一致")
             initialized = row.get("initialized", {})
             require(isinstance(initialized, dict)
                     and all(is_name(name) and type(value) is bool for name, value in initialized.items()),
@@ -425,11 +451,12 @@ def model_values(guard, requests, seconds):
 def path_outcomes(path, scene, domain, seconds):
     inputs = scene["inputs"]
     terminal = path.get("terminal")
-    names = [] if terminal == "assertion_failure" else [scene["observe"], *scene["registers"]]
+    observes_failed_state = any(row.get("terminal") == "assertion_failure" for row in scene.get("expected_outcomes", ()))
+    names = [] if terminal == "assertion_failure" and not observes_failed_state else [scene["observe"], *scene["registers"]]
     registers = path["register_values"]
     input_terms = [register_term(registers, name) for name in inputs]
     state_terms = [register_term(registers, name) for name in names]
-    if terminal != "uncaught_exception":
+    if terminal in (None, "assertion_failure"):
         names.insert(0, "prop")
         state_terms.insert(0, path["return_value"])
     if terminal == "uncaught_exception":
@@ -647,6 +674,9 @@ def verify_expected_outcomes(scene, outcomes):
                     and outcome["异常构造子"] == exception["constructor"]
                     and scalar(outcome["值"]["exception_payload"]) == scalar(exception["payload"]),
                     f"输入 {inputs} 的未捕获异常与规格不同 {outcome}")
+        elif "terminal" in row:
+            require(outcome.get("终态") == row["terminal"],
+                    f"输入 {inputs} 的终态期望 {row['terminal']}，实际 {outcome.get('终态')}")
         else:
             require("终态" not in outcome and outcome["值"]["prop"] == "true",
                     f"输入 {inputs} 应到达返回 true 的正常出口，实际 {outcome}")
@@ -747,6 +777,35 @@ def verify_local_rejections(rows, expected):
     require(Counter((fn, pc, reason_key(reason)) for fn, pc, reason in actual) == Counter(
         (row["function"], row["pc"], reason_key(row["reason"])) for row in expected),
         f"内层区域拒绝期望 {expected}，实际 {actual}")
+
+
+def verify_rejections(rows, expectations, profile):
+    summaries = [row for row in rows if row.get("kind") == "merge_value_summary"]
+    require(not any(row["details_suppressed"] for row in summaries), "拒绝诊断被截断")
+    rejections = []
+    for row in rows:
+        kind = row.get("kind")
+        record = row.get("failure") if kind == "merge_root_end" else row
+        if kind in ("merge_root_end", "merge_value_reject", "partial_commit_prefix") and record:
+            if record.get("rejection_id") is not None:
+                handling = row["outcome"] if kind == "merge_root_end" else kind
+                rejections.append((record, handling))
+    counts = []
+    for spec in expectations:
+        if spec.get("profile", profile) != profile:
+            continue
+        matching = {
+            row["rejection_id"] for row, handling in rejections
+            if rejects_as(row, spec["reason"])
+            and ("subreason" not in spec or reason_key(row["subreason"]) == reason_key(spec["subreason"]))
+            and ("function" not in spec or (row["at"]["function"], row["at"]["pc"]) == (spec["function"], spec["pc"]))
+            and ("stage" not in spec or row.get("stage") == spec["stage"])
+            and ("handling" not in spec or handling == spec["handling"])
+        }
+        count = len(matching)
+        require(count == spec["count"], f"拒绝次数期望 {spec}，实际 {count}")
+        counts.append(count)
+    return counts
 
 
 def verify_prefix_rejection(rows, expected):
@@ -965,6 +1024,16 @@ def verify_symbolic_loop_report(scene, result, stderr):
             f"静态循环报告的分类、函数、源码位置或依赖符号不符 {row}")
 
 
+def merged_expectations(scene, profile, mode, source):
+    expectation = "off" if mode == "off" else "merged"
+    if expectation == "merged" and profile == "long" and scene.get("long_merged") is not None:
+        spec = scene["long_merged"]
+        return spec["paths"], spec["tail_calls"], source.with_suffix(".long.shape")
+    paths = scene[PATH_COUNTS[expectation]]
+    calls = (scene["tail_function_calls"] or {}).get(expectation, paths)
+    return paths, calls, source.with_suffix(SHAPE_SUFFIXES[expectation])
+
+
 def run_mode(scene, source, profile, mode, binary, directory, seconds, *, reverse=False):
     result = ModeResult()
     output_name = f"{mode}-reverse" if reverse else mode
@@ -972,10 +1041,10 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
     stats = directory / f"{output_name}.stats.json"
     config = directory / f"{mode}.toml"
     enabled = mode != "off"
-    expectation = "merged" if enabled else "off"
     expected_failures = scene["assertion_inputs"]
     local_rejections = scene["expect_local_rejections"] if enabled else None
     prefix_rejection = scene["expect_prefix_rejection"] if enabled else None
+    rejection_specs = scene["expect_rejections"] if enabled else []
     root_rejection = scene["root_rejection"] if enabled else None
     exit_slices = scene["expect_exit_slices"] if enabled else None
     read_data_ite = scene["read_data_ite"] if enabled else None
@@ -996,8 +1065,9 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             require(process.returncode == 0, f"property 静态循环诊断执行失败（退出 {process.returncode}），见 {log}")
             verify_symbolic_loop_report(scene, result, process.stderr)
             return result
-        expected = scene[PATH_COUNTS[expectation]]
-        detailed = (local_rejections is not None or prefix_rejection or root_rejection or exit_slices or read_data_ite)
+        expected, expected_calls, shape = merged_expectations(scene, profile, mode, source)
+        detailed = (local_rejections is not None or prefix_rejection or root_rejection or rejection_specs
+                    or exit_slices or read_data_ite)
         diagnostic_level = "detail" if detailed else (
             "summary" if loop_observations else None)
         command.extend(["-p", "prop", "-T", "2",
@@ -1019,6 +1089,18 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             result.diagnostics = json.loads(stats.read_text(encoding="utf-8"))
             require(all(type(result.diagnostics[key]) is int and result.diagnostics[key] >= 0
                         for key in ("region_attempts", "native_z3_checks")), f"执行计数无效，见 {stats}")
+        if detailed or scene["tail_function"]:
+            diagnostic_rows = [json.loads(line) for line in process.stderr.splitlines() if line.startswith('{"')]
+        if rejection_specs:
+            try:
+                counts = verify_rejections(diagnostic_rows, rejection_specs, profile)
+                if result.diagnostics is not None:
+                    result.diagnostics["rejection_counts"] = counts
+                if process.returncode in (0, 2):
+                    require(any(row.get("kind") == "merge_value_summary" and row.get("trigger") == "final"
+                                for row in diagnostic_rows), f"拒绝诊断缺少最终快照，见 {log}")
+            except CheckError as error:
+                result.errors.append(str(error))
         require(process.returncode in (0, 2) and "ok" in process.stdout.splitlines(),
                 f"property 执行或性质失败（退出 {process.returncode}），见 {log}")
         require(result.diagnostics is not None, f"缺少执行计数，见 {log}")
@@ -1026,6 +1108,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
         result.count = sum(path.get("terminal") is None for path in paths)
         failures = [path for path in paths if path.get("terminal") is not None]
         known = {"assertion_failure", "uncaught_exception"} if observes_exception else {"assertion_failure"}
+        known.update(row["terminal"] for row in scene["expected_outcomes"] if "terminal" in row)
         require(all(path["terminal"] in known for path in failures), "未知场景错误终态")
         wrong_count = result.count != expected
         if wrong_count:
@@ -1054,7 +1137,6 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             require(failures == set(map(tuple, expected_failures)), f"失败断言输入不符，实际 {sorted(failures)}")
             normal_inputs = {values for values, outcome in result.observations[0].items() if "终态" not in outcome}
             require(failures.isdisjoint(normal_inputs), "失败断言输入也到达了正常出口")
-        shape = source.with_suffix(SHAPE_SUFFIXES[expectation])
         if shape.is_file():
             checked = run(["ruby", str(PROPERTY / "include/check_paths.rb"), str(target), str(shape)], seconds)
             (directory / f"{output_name}.shape.log").write_text(checked.stdout + checked.stderr, encoding="utf-8")
@@ -1069,7 +1151,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             domain = input_domain(scene)
             error_inputs = set(map(tuple, scene["assertion_failures"]))
             error_inputs.update(map(tuple, expected_failures or ()))
-            error_inputs.update(tuple(row["input"]) for row in scene["expected_outcomes"] if "exception" in row)
+            error_inputs.update(tuple(row["input"]) for row in scene["expected_outcomes"] if "exception" in row or "terminal" in row)
             singletons = [(values,) for values in domain if values not in error_inputs]
             actual = result.observations[1]
             if expected in (len(domain), len(singletons)) and actual != singletons:
@@ -1077,7 +1159,6 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
         if loop_observations:
             verify_loop_observations(scene, result, seconds)
         if detailed or scene["tail_function"]:
-            diagnostic_rows = [json.loads(line) for line in process.stderr.splitlines() if line.startswith('{"')]
             if exit_slices:
                 verify_exit_slices(diagnostic_rows, paths, exit_slices, seconds)
             if read_data_ite:
@@ -1089,7 +1170,6 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
                 result.diagnostics["tail_calls"] = sum(row.get("kind") == "call_census_enter"
                                                        and row.get("function") == scene["tail_function"]
                                                        for row in diagnostic_rows)
-                expected_calls = (scene["tail_function_calls"] or {}).get("merged" if enabled else "off", expected)
                 actual_calls = result.diagnostics["tail_calls"]
                 if scene["group"] == "loops" and expected_calls:
                     require(actual_calls > 0, f"没有观测到调用 {scene['tail_function']}，见 {log}")
@@ -1259,10 +1339,10 @@ def write_report(path, scenes, table, diagnostics):
             if scene[key]:
                 sections += ["", f"**{label}**　{scene[key]}"]
         sections += ["", "```sail", scene["source"].rstrip(), "```"]
-        for mode, suffix in SHAPE_SUFFIXES.items():
+        for mode, suffix in (*SHAPE_SUFFIXES.items(), ("long", ".long.shape")):
             shape = source.with_suffix(suffix)
             if shape.is_file():
-                label = "off" if mode == "off" else "recursive 和 flat"
+                label = {"off": "off", "merged": "recursive 和 flat", "long": "长跑配置的 recursive 和 flat"}[mode]
                 sections += ["", f"**{label} 的期望守卫形状**", "", "```smtlib",
                              shape.read_text(encoding="utf-8").rstrip(), "```"]
     path.parent.mkdir(parents=True, exist_ok=True)

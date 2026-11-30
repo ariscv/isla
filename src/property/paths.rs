@@ -151,6 +151,9 @@ impl PathOptions {
                 observe_uncaught_exceptions: self.observe_uncaught_exceptions,
             });
             executor::start_multi(threads, None, vec![task], shared, collected.clone(), &collect_path);
+            if executor::stats::merge_diagnostics::enabled() {
+                shared.execution_stats.print(shared);
+            }
             (collected.passed.load(Ordering::Acquire), self.report(&collected))
         };
         if let Some(file) = &self.scenario_stats {
@@ -594,6 +597,20 @@ fn collect_path<'ir, B: BV>(
                 return;
             }
         }
+        Ok((Run::Exit, frame)) if collected.scenario_observations => match solver.check_sat(SourceLoc::unknown()) {
+            SmtResult::Sat => {
+                let context = Context::new(Config::new());
+                let mut replay = Solver::from_checkpoint(&context, checkpoint(&mut solver));
+                let mut summary = path_summary(&Val::Unit, frame, shared, &mut replay, true);
+                summary.terminal = Some("exit");
+                collected.paths.lock().unwrap().push(summary);
+            }
+            SmtResult::Unsat => (),
+            SmtResult::Unproven(error) | SmtResult::Error(error) => {
+                eprintln!("显式退出路径求解失败：{error}");
+                collected.incomplete.store(true, Ordering::Release);
+            }
+        },
         Ok((Run::Dead, _)) => (),
         Ok((Run::Exit | Run::Suspended { .. }, _)) => collected.incomplete.store(true, Ordering::Release),
         Err((ExecError::AssertionFailure(..), frame))
