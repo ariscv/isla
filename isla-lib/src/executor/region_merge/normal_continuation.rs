@@ -56,6 +56,29 @@ fn share_guard<B: BV>(frame: &mut LocalFrame<B>, solver: &mut Solver<B>, info: S
     }
 }
 
+/// 用等式共享返回数据中的位向量。整数位宽、构造子标签和布尔守卫
+/// 保留原定义，供后续的分支选边和有限域投影直接读取。
+pub(super) fn share_return<B: BV>(
+    frame: &mut LocalFrame<B>,
+    first_symbol: u32,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) {
+    let Some(UVal::Init(value)) = frame.vars().get(&RETURN) else { return };
+    let mut symbols: Vec<_> = value
+        .symbolic_variables()
+        .into_iter()
+        .filter(|s| s.as_u32() >= first_symbol && solver.is_sail_bitvector(*s))
+        .collect();
+    symbols.sort_unstable_by_key(|sym| sym.as_u32());
+    let aliases: HashMap<_, _> =
+        symbols.into_iter().filter_map(|s| solver.abbreviate_value(s, info).map(|alias| (s, alias))).collect();
+    if !aliases.is_empty() {
+        let value = value.remap_symbols(&crate::smt::SymRemap::for_value_substitution(aliases));
+        frame.vars_mut().insert(RETURN, UVal::Init(value));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resume<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     pc: usize,
@@ -121,4 +144,36 @@ pub(super) fn resume<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     }
     arms[0] = finished;
     Ok(cut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitvector::b64::B64;
+    use crate::smt::{Config, Context};
+
+    #[test]
+    fn shared_return_preserves_the_integer_width_choice() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let flag = solver.declare_const(smtlib::Ty::Bool, info);
+        let first = solver.next_join_symbol();
+        let width = solver.define_const(
+            smtlib::Exp::Ite(
+                Box::new(smtlib::Exp::Var(flag)),
+                Box::new(crate::primop_util::smt_i64(9)),
+                Box::new(crate::primop_util::smt_i64(18)),
+            ),
+            info,
+        );
+        let mut frame = LocalFrame::new(Name::from_u32(100), &[], &Ty::I64, None, &[Instr::End]);
+        frame.vars_mut().insert(RETURN, UVal::Init(Val::Symbolic(width)));
+        share_return(&mut frame, first, &mut solver, info);
+        assert!(
+            matches!(&frame.vars()[&RETURN], UVal::Init(Val::Symbolic(s)) if *s == width),
+            "整数选择可能用作位宽，必须保留原始有限域定义"
+        );
+    }
 }
