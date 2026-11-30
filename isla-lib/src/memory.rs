@@ -622,9 +622,8 @@ impl<B: BV> Memory<B> {
         }
     }
 
-    /// Read from the memory region determined by the address. If the address is symbolic the read
-    /// value is always also symbolic. The number of bytes must be concrete otherwise will return a
-    /// SymbolicLength error.
+    /// 按地址分派读取。无标签的数据读取在字节数为零时直接返回空位向量。
+    /// 字节数必须是具体值，否则返回 `SymbolicLength`。
     ///
     /// # Panics
     ///
@@ -646,6 +645,9 @@ impl<B: BV> Memory<B> {
             let bytes = u32::try_from(bytes).expect("Bytes did not fit in u32 in memory read");
 
             match address {
+                Val::Bits(_) | Val::Symbolic(_) if bytes == 0 && !tag && !opts.is_ifetch => {
+                    Ok(Val::Bits(B::zero_width()))
+                }
                 Val::Bits(concrete_addr) => {
                     // 判死区域参与具体地址分派：访问与判死区域重叠直接
                     // BadRead 判死该路径，不查内容、不发事件。
@@ -1029,12 +1031,14 @@ impl<B: BV> Memory<B> {
     ) -> Result<Val<B>, ExecError> {
         log!(log::MEMORY, &format!("Write: {:?} {:?} {:?} {:?}", write_kind, address, data, tag));
         let address = replace_mixed_bits(address, solver, SourceLoc::unknown())?;
+        let bytes = data_bytes(&data, solver)?;
 
         match address {
+            // 无字节可写时直接返回 Sail 的成功值，不记录访存事件。
+            Val::Bits(_) | Val::Symbolic(_) if bytes == 0 && tag.is_none() => Ok(Val::Bool(true)),
             Val::Bits(concrete_addr) => {
                 // 判死区域参与具体地址分派：访问与判死区域重叠直接
                 // BadWrite 判死该路径，不写数组、不发事件。
-                let bytes = data_bytes(&data, solver)?;
                 if excluded_concrete_hit(&self.regions, concrete_addr.lower_u64(), bytes) {
                     return Err(ExecError::BadWrite("excluded memory region"));
                 }
@@ -1050,13 +1054,12 @@ impl<B: BV> Memory<B> {
                     }
                 }
 
-                self.write_symbolic(write_kind, address, data, solver, tag, opts, DEFAULT_REGION_NAME)
+                self.write_symbolic(write_kind, address, data, bytes, solver, tag, opts, DEFAULT_REGION_NAME)
             }
 
             Val::Symbolic(symbolic_addr) => {
                 let callback_writes =
                     self.client_info.as_ref().is_some_and(|client| client.constrains_symbolic_writes());
-                let bytes = data_bytes(&data, solver)?;
                 match self.check_concrete_overlap(
                     symbolic_addr,
                     bytes,
@@ -1091,7 +1094,7 @@ impl<B: BV> Memory<B> {
                     }
                     Overlap::NoOverlap => {}
                 }
-                self.write_symbolic(write_kind, address, data, solver, tag, opts, DEFAULT_REGION_NAME)
+                self.write_symbolic(write_kind, address, data, bytes, solver, tag, opts, DEFAULT_REGION_NAME)
             }
 
             _ => Err(ExecError::Type("Non bitvector address in write".to_string(), SourceLoc::unknown())),
@@ -1168,23 +1171,19 @@ impl<B: BV> Memory<B> {
 
     /// `write_symbolic` just adds a WriteMem event to the trace,
     /// returning a symbolic boolean (the semantics of which is controlled
-    /// by a memory model if required, but can be ignored in
-    /// others). Raises a type error if the data argument is not a
-    /// bitvector with a length that is a multiple of 8. This should be
-    /// guaranteed by the Sail type system.
+    /// by a memory model if required, but can be ignored in others).
     fn write_symbolic(
         &mut self,
         write_kind: Val<B>,
         address: Val<B>,
         data: Val<B>,
+        bytes: u32,
         solver: &mut Solver<B>,
         tag: Option<Val<B>>,
         opts: WriteOpts,
         region: &'static str,
     ) -> Result<Val<B>, ExecError> {
         use crate::smt::smtlib::*;
-
-        let bytes = data_bytes(&data, solver)?;
 
         let value = solver.fresh();
         solver.add(Def::DeclareConst(value, Ty::Bool));
@@ -1270,8 +1269,7 @@ fn excluded_concrete_hit<B: BV>(regions: &[Region<B>], address: Address, bytes: 
     })
 }
 
-/// 写数据的字节长度（位长必须是 8 的倍数，否则类型错误——与
-/// `write_symbolic` 的既有检查一致，供具体地址分派复用）。
+/// 写数据的字节长度。位长必须是 8 的倍数，否则返回类型错误。
 fn data_bytes<B: BV>(data: &Val<B>, solver: &mut Solver<B>) -> Result<u32, ExecError> {
     let data_length = crate::primop_util::length_bits(data, solver, SourceLoc::unknown())?;
     if data_length % 8 != 0 {
@@ -1529,6 +1527,50 @@ mod tests {
     }
 
     #[test]
+    fn zero_byte_write_preserves_sequential_ram() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut memory = Memory::new();
+        install_seq_memory(&mut memory, 64, &mut solver, false);
+        let address = Val::Bits(B64::new(0x1000, 64));
+        let data = Val::Bits(B64::new(0xa1, 8));
+        memory.write(Val::Unit, address.clone(), data.clone(), &mut solver, None, WriteOpts::default()).unwrap();
+        let version = memory.ram_version();
+        let symbolic_address = solver.declare_bitvector(64, SourceLoc::unknown());
+        let events = solver.trace().to_vec().len();
+        for address in [address.clone(), Val::Symbolic(symbolic_address)] {
+            let result = memory
+                .write(Val::Unit, address, Val::Bits(B64::zero_width()), &mut solver, None, WriteOpts::default())
+                .unwrap();
+            assert_eq!(result, Val::Bool(true));
+        }
+        assert_eq!(memory.ram_version(), version);
+        assert_eq!(solver.trace().to_vec().len(), events);
+        assert_eq!(
+            memory.read(Val::Unit, address, Val::I128(1), &mut solver, false, ReadOpts::default()).unwrap(),
+            data
+        );
+    }
+
+    #[test]
+    fn zero_byte_read_returns_empty_without_memory_events() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut memory = Memory::new();
+        install_seq_memory(&mut memory, 64, &mut solver, false);
+        let symbolic_address = solver.declare_bitvector(64, SourceLoc::unknown());
+        let events = solver.trace().to_vec().len();
+        for address in [Val::Symbolic(symbolic_address), Val::Bits(B64::new(0x1000, 64))] {
+            let result =
+                memory.read(Val::Unit, address, Val::I128(0), &mut solver, false, ReadOpts::default()).unwrap();
+            assert_eq!(result, Val::Bits(B64::zero_width()));
+        }
+        assert_eq!(solver.trace().to_vec().len(), events);
+    }
+
+    #[test]
     fn sequential_ram_returns_concrete_bytes_until_a_write_may_overlap() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
@@ -1746,6 +1788,7 @@ mod tests {
                         Val::Unit,
                         Val::Symbolic(addr),
                         Val::Bits(B64::new(42, 8)),
+                        1,
                         &mut solver,
                         None,
                         WriteOpts::default(),

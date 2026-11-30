@@ -9,6 +9,30 @@ fn equal(symbol: Sym, value: u64, width: u32) -> Formula<Sym> {
     Formula::Eq(Box::new(Formula::Var(symbol)), Box::new(smtlib::bits64(value, width)))
 }
 
+#[test]
+fn zero_byte_read_is_allowed_when_resolving_memory_width() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::zero_byte_read_is_allowed_when_resolving_memory_width")) {
+        return;
+    }
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    crate::config::RegionOptions { symbolic_scalar_resolver: true, ..Default::default() }.configure();
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let mut frame = make_frame(vec![Instr::End]);
+    let read = primop::variadic_primops()["read_mem"];
+    let args = |bytes| vec![Val::Unit, Val::I128(64), Val::Bits(B64::new(ADDRESS, 64)), bytes];
+
+    let unknown = solver.declare_bitvector(128, info());
+    assert!(matches!(
+        read(args(Val::Symbolic(unknown)), &mut solver, &mut frame, info()),
+        Err(ExecError::SymbolicNatural { minimum: 0, .. })
+    ));
+    let zero = solver.define_const(smtlib::bits64(0, 128), info());
+    for bytes in [Val::I128(0), Val::Symbolic(zero)] {
+        assert_eq!(read(args(bytes), &mut solver, &mut frame, info()).unwrap(), Val::Bits(B64::zero_width()));
+    }
+}
+
 fn read_with_finite_size(no_smt: bool, strategy: Option<MergeStrategy>, constrained: bool, excluded: bool) {
     use Formula::{Bvule, Extract, Not, Or, SignExtend, Var, ZeroExtend};
 

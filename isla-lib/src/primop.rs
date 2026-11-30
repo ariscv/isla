@@ -4947,6 +4947,7 @@ fn choice<B: BV>(xs: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<
 fn read_mem_byte_count<B: BV>(
     value: Val<B>,
     operation: &'static str,
+    minimum: u32,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<i128, ExecError> {
@@ -4957,18 +4958,12 @@ fn read_mem_byte_count<B: BV>(
         value => value,
     };
     if let Val::Symbolic(symbol) = value {
-        // 符号内存使用非空位向量保存读数据，按字节展开后位宽须能用 u32 表示。
-        return Err(ExecError::SymbolicNatural {
-            symbol,
-            minimum: 1,
-            maximum: u32::MAX / 8,
-            operation,
-            location: info,
-        });
+        // 按字节展开后的位宽须能用 u32 表示。
+        return Err(ExecError::SymbolicNatural { symbol, minimum, maximum: u32::MAX / 8, operation, location: info });
     }
     let bytes = i128::try_from(concrete_len(value, operation, info)?).unwrap();
     if crate::config::RegionOptions::current().symbolic_scalar_resolver
-        && !(1..=i128::from(u32::MAX / 8)).contains(&bytes)
+        && !(i128::from(minimum)..=i128::from(u32::MAX / 8)).contains(&bytes)
     {
         return Err(ExecError::Overflow);
     }
@@ -4981,7 +4976,7 @@ fn read_mem<B: BV>(
     frame: &mut LocalFrame<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    let bytes = read_mem_byte_count(args[3].clone(), "read_mem", solver, info)?;
+    let bytes = read_mem_byte_count(args[3].clone(), "read_mem", 0, solver, info)?;
     frame.memory().read(args[0].clone(), args[2].clone(), Val::I128(bytes), solver, false, ReadOpts::default())
 }
 
@@ -4991,7 +4986,7 @@ fn read_mem_ifetch<B: BV>(
     frame: &mut LocalFrame<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    let bytes = read_mem_byte_count(args[3].clone(), "read_mem_ifetch", solver, info)?;
+    let bytes = read_mem_byte_count(args[3].clone(), "read_mem_ifetch", 1, solver, info)?;
     frame.memory().read(args[0].clone(), args[2].clone(), Val::I128(bytes), solver, false, ReadOpts::ifetch())
 }
 
@@ -5001,7 +4996,7 @@ fn read_mem_exclusive<B: BV>(
     frame: &mut LocalFrame<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    let bytes = read_mem_byte_count(args[3].clone(), "read_mem_exclusive", solver, info)?;
+    let bytes = read_mem_byte_count(args[3].clone(), "read_mem_exclusive", 0, solver, info)?;
     frame.memory().read(args[0].clone(), args[2].clone(), Val::I128(bytes), solver, false, ReadOpts::exclusive())
 }
 
@@ -5011,7 +5006,7 @@ fn read_memt<B: BV>(
     frame: &mut LocalFrame<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    let bytes = read_mem_byte_count(args[2].clone(), "platform_read_memt", solver, info)?;
+    let bytes = read_mem_byte_count(args[2].clone(), "platform_read_memt", 1, solver, info)?;
     frame.memory().read(args[0].clone(), args[1].clone(), Val::I128(bytes), solver, true, ReadOpts::default())
 }
 
