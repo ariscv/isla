@@ -2278,6 +2278,7 @@ pub struct Solver<'ctx, B> {
     /// 丢弃自己的"最后模型"，所以必须由本侧缓存；`Def::Assert` 使其失效。
     stashed_model: Option<Z3_model>,
     shadow_witnesses: witness_shadow::Bank<'ctx>,
+    loop_exit_witness: Option<loop_exit::LoopExitWitness<'ctx>>,
     savepoints: Vec<SolverSavepoint<'ctx, B>>,
     declaration_undo: Vec<DeclarationUndo<'ctx>>,
     // 批量错误叶认证独占的翻译器。每条断言在当时的符号绑定下冻结。
@@ -3160,6 +3161,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 deferred_assertions: None,
                 stashed_model: None,
                 shadow_witnesses: witness_shadow::Bank::new(ctx),
+                loop_exit_witness: None,
                 savepoints: Vec::new(),
                 declaration_undo: Vec::new(),
                 replay_assertions: None,
@@ -4316,6 +4318,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.knowledge.literal = dedup::literal(exp);
             self.performance_info.assign_cost(exp);
             return Sat;
+        }
+        if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility) {
+            if let Some(result) = self.check_delivered_branch(&ast, &assumptions, exp, info) {
+                if result == Sat {
+                    self.knowledge.literal = dedup::literal(exp);
+                }
+                self.performance_info.assign_cost(exp);
+                return result;
+            }
         }
         let query = if let Some(limit) = proof_limit {
             let setup = WorkTimer::start(WorkKind::QuerySetup);

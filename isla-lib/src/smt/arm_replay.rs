@@ -228,6 +228,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         solver.clear_stashed_model();
         solver.last_check_sat = false;
         solver.shadow_witnesses = witness_shadow::Bank::new(solver.ctx);
+        solver.loop_exit_witness = None;
         if let Some(prefix) = &mut solver.finite_prefix {
             prefix.invalidate_candidates();
         }

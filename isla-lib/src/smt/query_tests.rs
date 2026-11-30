@@ -915,3 +915,86 @@ fn loop_slice_exit_matches_complete_query_and_model() {
         }
     });
 }
+
+#[test]
+fn delivered_exit_witness_checks_both_branch_directions() {
+    in_default_process("delivered_exit_witness_checks_both_branch_directions", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let count = solver.declare_bitvector(2, info);
+        let field = solver.declare_bitvector(8, info);
+        let mode = solver.declare_bitvector(8, info);
+        let enabled = Eq(Box::new(Var(mode)), Box::new(smtlib::bits64(0x19, 8)));
+        solver.assert(enabled.clone());
+        let access = And(Box::new(enabled), Box::new(Eq(Box::new(Var(field)), Box::new(smtlib::bits64(0x35, 8)))));
+        let aligned = Eq(Box::new(Var(count)), Box::new(smtlib::bits64(1, 2)));
+        let split = Eq(Box::new(Var(count)), Box::new(smtlib::bits64(2, 2)));
+        solver.assert(Or(Box::new(aligned.clone()), Box::new(split.clone())));
+        solver.start_transaction();
+        let slices = [&aligned, &split].map(|guard| {
+            let mut slice = solver.loop_exit_slice(guard, &HashMap::new());
+            slice.reach = Some(guard.clone());
+            slice
+        });
+        assert_eq!(solver.check_loop_slice_exit(&slices, info), Sat);
+        solver.commit_transaction();
+
+        let ok = And(Box::new(aligned), Box::new(access.clone()));
+        let mismatch = Not(Box::new(ok.clone()));
+        let mut reference = Solver::<B64>::from_checkpoint(&ctx, checkpoint(&mut solver));
+        for condition in [&mismatch, &ok] {
+            let expected = reference.check_sat_with(condition, info);
+            assert_eq!(expected, Sat);
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_sat_with_for_branch(condition, info, false), Some(expected));
+            assert_eq!(z3_timeout::test_query_count() - before, 0, "分支须由完整前提验真的见证回答");
+            assert_eq!(solver.cached_bool_value(condition).unwrap(), Some(true));
+        }
+        solver.assert(Not(Box::new(access)));
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&ok, info, false), Some(Unsat));
+        assert!(z3_timeout::test_query_count() > before, "前提冲突仍交给原查询");
+    });
+}
+
+#[test]
+fn delivered_slice_model_is_rechecked_against_the_current_branch_prefix() {
+    in_default_process("delivered_slice_model_is_rechecked_against_the_current_branch_prefix", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for change_slice in [false, true] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let count = solver.declare_bitvector(2, info);
+            let field = solver.declare_bitvector(8, info);
+            let other = solver.declare_bitvector(8, info);
+            let first = Eq(Box::new(Var(count)), Box::new(smtlib::bits64(1, 2)));
+            let second = Eq(Box::new(Var(count)), Box::new(smtlib::bits64(2, 2)));
+            solver.assert(Or(Box::new(first.clone()), Box::new(second.clone())));
+            solver.start_transaction();
+            let slices = [&first, &second].map(|guard| {
+                let mut slice = solver.loop_exit_slice(guard, &HashMap::new());
+                slice.reach = Some(guard.clone());
+                slice
+            });
+            assert_eq!(solver.check_loop_slice_exit(&slices, info), Sat);
+            solver.commit_transaction();
+
+            if change_slice {
+                solver.assert(second.clone());
+            }
+            let target = And(
+                Box::new(Eq(Box::new(Var(field)), Box::new(smtlib::bits64(0x35, 8)))),
+                Box::new(Eq(Box::new(Var(other)), Box::new(smtlib::bits64(0x79, 8)))),
+            );
+            let mut reference = Solver::<B64>::from_checkpoint(&ctx, checkpoint(&mut solver));
+            let expected = reference.check_sat_with(&target, info);
+            assert_eq!(expected, Sat);
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_sat_with_for_branch(&target, info, false), Some(expected));
+            assert_eq!(z3_timeout::test_query_count() - before, if change_slice { 2 } else { 1 });
+            assert_eq!(solver.cached_bool_value(&target).unwrap(), Some(true));
+            assert_eq!(solver.cached_bool_value(&second).unwrap(), Some(change_slice));
+        }
+    });
+}
