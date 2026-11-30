@@ -156,6 +156,12 @@ fn read_with_finite_size(no_smt: bool, strategy: Option<MergeStrategy>, constrai
 
 #[test]
 fn region_finite_domain_read_size_preserves_guards_and_footprint() {
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::region_finite_domain_read_size_preserves_guards_and_footprint"
+    )) {
+        return;
+    }
     for no_smt in [true, false] {
         for strategy in [None, Some(MergeStrategy::Recursive), Some(MergeStrategy::Flat)] {
             read_with_finite_size(no_smt, strategy, true, false);
@@ -165,12 +171,19 @@ fn region_finite_domain_read_size_preserves_guards_and_footprint() {
 
 #[test]
 fn region_finite_domain_read_size_unknown_preserves_error() {
-    read_with_finite_size(true, Some(MergeStrategy::Recursive), false, false);
+    if crate::run_in_test_process(concat!(module_path!(), "::region_finite_domain_read_size_unknown_preserves_error")) {
+        read_with_finite_size(true, Some(MergeStrategy::Recursive), false, false);
+    }
 }
 
 #[test]
 fn region_finite_domain_read_size_checks_the_entire_interval() {
-    read_with_finite_size(true, Some(MergeStrategy::Recursive), true, true);
+    if crate::run_in_test_process(concat!(
+        module_path!(),
+        "::region_finite_domain_read_size_checks_the_entire_interval"
+    )) {
+        read_with_finite_size(true, Some(MergeStrategy::Recursive), true, true);
+    }
 }
 
 #[test]

@@ -465,6 +465,10 @@ mod tests {
 
     #[test]
     fn components_两两可行不能证明三分量独立() {
+        if !crate::run_in_test_process(concat!(module_path!(), "::components_两两可行不能证明三分量独立"))
+        {
+            return;
+        }
         use Formula::*;
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
@@ -507,7 +511,6 @@ mod tests {
             &SharedState::<B64>::empty(Symtab::new()),
         )
         .unwrap();
-        std::env::remove_var("ISLA_ENUM_GLUE_DETAIL");
         let report: Value = serde_json::from_slice(&std::fs::read(directory.join("glue-17.json")).unwrap()).unwrap();
         assert_eq!(report["first_class_domain_at_cap_256"]["exact"], 1);
         assert_eq!(report["guard_domain_product"], "8");

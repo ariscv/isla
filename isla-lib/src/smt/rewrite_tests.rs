@@ -254,6 +254,9 @@ fn verified_small_fixpoint_is_shared_by_plain_simplification() {
 #[test]
 #[ignore = "手工计时：同一表达式、同一线程比较登记开销"]
 fn program_call_simplification_cost() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::program_call_simplification_cost")) {
+        return;
+    }
     use crate::executor::program_control::CheckScope;
     use std::time::Instant;
     configure_tastic(Tactic::Default);
