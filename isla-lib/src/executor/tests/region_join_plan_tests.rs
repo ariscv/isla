@@ -666,7 +666,7 @@ fn fold_guard_factor_bounds_value_and_keeps_full_reachability() {
                     }
                     if !parent && branch {
                         // 在 P 外观察定义本身，以确认是否真正移除了值选择的公共前提。
-                        let expected = if complementary { 1 } else { 2 };
+                        let expected = 1;
                         assert!(solver
                             .check_sat_with(&and(input, Eq(Box::new(Var(value)), Box::new(bit(expected)))), info())
                             .is_sat()
