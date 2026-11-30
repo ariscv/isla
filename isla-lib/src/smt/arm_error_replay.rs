@@ -8,7 +8,7 @@ struct ReplayStep<B> {
     next_var: u32,
 }
 
-pub(super) struct ArmErrorReplay<'ctx, B> {
+pub(crate) struct ArmErrorReplay<'ctx, B> {
     verifier: Solver<'ctx, B>,
     steps: Vec<ReplayStep<B>>,
     // 回放 DefineEnum 时分配的成员编号，与失败点已经发布的 next_var 分开。
@@ -16,11 +16,17 @@ pub(super) struct ArmErrorReplay<'ctx, B> {
 }
 
 impl<'ctx, B: BV> ArmErrorReplay<'ctx, B> {
-    pub(super) fn new(ctx: &'ctx Context) -> Self {
+    pub(crate) fn new(ctx: &'ctx Context) -> Self {
         let mut verifier = Solver::new(ctx);
         verifier.replaying_arm_entry = true;
         verifier.replay_assertions = Some(Vec::new());
         Self { verifier, steps: Vec::new(), replay_next_var: 0 }
+    }
+
+    pub(crate) fn proves_dead(&mut self, point: &Checkpoint<B>, guard: Sym) -> bool {
+        let verifier = self.restore(point);
+        let target = verifier.translate_exp(&Exp::Var(guard));
+        arm_error_proof::proves_dead(&target, verifier.replay_assertions.as_ref().unwrap())
     }
 
     pub(super) fn restore(&mut self, point: &Checkpoint<B>) -> &Solver<'ctx, B> {
@@ -70,6 +76,117 @@ mod tests {
     use crate::bitvector::b64::B64;
     use smtlib::Def::*;
     use smtlib::Exp::*;
+
+    #[test]
+    fn arm_error_disjunction_certifies_only_verified_leaves() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "smt::arm_error_replay::tests::arm_error_disjunction_child", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn arm_error_disjunction_child() {
+        configure_tastic(Tactic::Default);
+        let ctx = Context::new(Config::new());
+        let loc = SourceLoc::unknown();
+        let mut parent = Solver::<B64>::new(&ctx);
+        let flag = parent.declare_const(Ty::Bool, loc);
+        let entry = checkpoint(&mut parent);
+        let make_leaf = |premise, binding| {
+            let mut solver = Solver::from_checkpoint(&ctx, entry.clone());
+            solver.assert(if premise { Var(flag) } else { Not(Box::new(Var(flag))) });
+            let guard = solver.define_const(Var(flag), loc);
+            solver.add(DefineConst(flag, Bool(binding)));
+            (guard, checkpoint(&mut solver))
+        };
+        // 两个活叶的旧绑定互斥。重绑定之后的 false 也不得替换已翻译的守卫。
+        let (guard, left) = make_leaf(true, false);
+        let (dead, impossible) = make_leaf(false, true);
+        let mut right = Solver::from_checkpoint(&ctx, entry.clone());
+        right.assert(Not(Box::new(Var(flag))));
+        right.add(DefineConst(flag, Bool(true)));
+        let right = checkpoint(&mut right);
+        let mut replay = ArmErrorReplay::new(&ctx);
+        let both_dead = [(dead, &impossible, loc), (dead, &impossible, loc)];
+        let mixed = [(guard, &left, loc), (flag, &right, loc), (dead, &impossible, loc)];
+        let before = z3_timeout::test_query_count();
+        assert_eq!(parent.check_arm_error_disjunction(&mut replay, &both_dead), Some(vec![Some(Unsat), Some(Unsat)]));
+        assert_eq!(z3_timeout::test_query_count() - before, 1);
+        let results = parent.check_arm_error_disjunction(&mut replay, &mixed).unwrap();
+        assert!(matches!(results.as_slice(), [Some(Sat), None, None] | [None, Some(Sat), None]));
+        let restored: Vec<_> = mixed
+            .iter()
+            .zip(results)
+            .map(|(&(guard, point, source), result)| {
+                result.or_else(|| parent.check_arm_error(guard, point, source, None))
+            })
+            .collect();
+        assert_eq!(restored, vec![Some(Sat), Some(Sat), Some(Unsat)]);
+        test_queries::with_results([Some(Z3_L_UNDEF)], || {
+            assert_eq!(parent.check_arm_error_disjunction(&mut replay, &mixed), Some(vec![None; 3]));
+        });
+        let recovered: Vec<_> =
+            mixed.iter().map(|&(guard, point, source)| parent.check_arm_error(guard, point, source, None)).collect();
+        assert_eq!(recovered, restored);
+    }
+
+    #[test]
+    fn arm_error_proves_guarded_bit_sources_before_querying() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let loc = SourceLoc::unknown();
+        for (validate_right, opaque, expected, calls) in
+            [(true, false, Unsat, 0), (false, false, Sat, 1), (true, true, Sat, 1)]
+        {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let left = solver.declare_bitvector(2, loc);
+            let right = solver.declare_bitvector(2, loc);
+            let select = solver.declare_const(Ty::Bool, loc);
+            let invalid = |value| Box::new(Eq(Box::new(Var(value)), Box::new(smtlib::bits64(2, 2))));
+            solver.assert(Or(Box::new(Not(Box::new(Var(select)))), Box::new(Not(invalid(left)))));
+            if validate_right {
+                solver.assert(Or(Box::new(Var(select)), Box::new(Not(invalid(right)))));
+            }
+            let right = if opaque {
+                solver.define_bitvector(Bvadd(Box::new(Var(right)), Box::new(smtlib::bits64(1, 2))), loc)
+            } else {
+                right
+            };
+            let value =
+                solver.define_bitvector(Ite(Box::new(Var(select)), Box::new(Var(left)), Box::new(Var(right))), loc);
+            let is_bit = |bit, value| {
+                Box::new(Eq(
+                    Box::new(Extract(bit, bit, Box::new(Var(value)))),
+                    Box::new(smtlib::bits64(u64::from(bit), 1)),
+                ))
+            };
+            let widened = solver.define_bitvector(ZeroExtend(62, Box::new(Var(value))), loc);
+            let alias = solver.declare_bitvector(64, loc);
+            solver.assert_eq(Var(alias), Var(widened));
+            let value = solver.declare_bitvector(64, loc);
+            solver.assert_eq(Var(value), Var(alias));
+            let failure = solver.define_const(And(is_bit(1, value), is_bit(0, value)), loc);
+            let failed_at = checkpoint(&mut solver);
+            let before = z3_timeout::test_query_count();
+            assert_eq!(
+                if ArmErrorReplay::new(solver.context()).proves_dead(&failed_at, failure) {
+                    Some(Unsat)
+                } else {
+                    solver.check_arm_error(failure, &failed_at, loc, None)
+                },
+                Some(expected)
+            );
+            assert_eq!(z3_timeout::test_query_count() - before, calls);
+        }
+    }
 
     #[test]
     fn arm_error_replay_restores_rebindings_and_each_failure_formula() {

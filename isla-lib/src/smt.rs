@@ -337,7 +337,9 @@ pub(crate) use deferred_assertions::{reset_test_mandatory_query_count, test_mand
 mod finite_domain;
 pub(crate) use finite_domain::ArrivalFactSummary;
 pub(crate) use finite_domain::{FiniteDomain, OperandBounds, ScalarChoice, ScalarLayout};
+mod arm_error_proof;
 mod arm_error_replay;
+pub(crate) use arm_error_replay::ArmErrorReplay;
 mod loop_observations;
 pub mod no_smt;
 mod query;

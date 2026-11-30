@@ -521,6 +521,16 @@ unsafe fn copy_constants(ctx: &Context, source: Z3_model) -> ModelCopy<'_> {
     }
     ModelCopy { ctx, model }
 }
+pub(super) fn verify_query_formulas(ctx: &Context, query: Z3_solver, formulas: &[Ast<'_>]) -> Vec<bool> {
+    unsafe {
+        let model = Z3_solver_get_model(ctx.z3_ctx, query);
+        assert!(!model.is_null(), "可满足的查询必须提供求解模型");
+        Z3_model_inc_ref(ctx.z3_ctx, model);
+        let model = ModelCopy { ctx, model };
+        formulas.iter().map(|formula| evaluate_bool(ctx, model.model, formula.z3_ast, true) == Some(true)).collect()
+    }
+}
+
 unsafe fn evaluate_bool(ctx: &Context, model: Z3_model, ast: Z3_ast, completion: bool) -> Option<bool> {
     let mut result = std::ptr::null_mut();
     if !z3_timeout::program_call(ctx.z3_ctx, || Z3_model_eval(ctx.z3_ctx, model, ast, completion, &mut result))? {

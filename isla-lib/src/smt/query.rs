@@ -123,6 +123,54 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             checked: 0,
         })
     }
+
+    /// 每个选择符只启用自己的冻结公式。只把这个模型逐叶验真后的 Sat 交给发布者。
+    pub(crate) fn check_arm_error_disjunction(
+        &self,
+        replay: &mut ArmErrorReplay<'ctx, B>,
+        leaves: &[(Sym, &Checkpoint<B>, SourceLoc)],
+    ) -> Option<Vec<Option<SmtResult>>> {
+        if leaves.len() < 2
+            || !self.validates_candidates()
+            || SMT_CONFIG.get().unwrap().tactic != Tactic::Default
+            || dump::dumps_slow_queries()
+        {
+            return None;
+        }
+        let ctx = self.ctx;
+        let z3_solver = unsafe { new_z3_solver(ctx.z3_ctx, Tactic::Default.as_c_str(), None) };
+        let query = QuerySolver { ctx, z3_solver, independent: false };
+        let mut selectors = Vec::new();
+        let mut formulas = Vec::new();
+        for &(guard, point, _) in leaves {
+            if crate::executor::program_control::stopping() {
+                return Some(vec![Some(Error(SmtError::ProgramStopped)); leaves.len()]);
+            }
+            let verifier = replay.restore(point);
+            let (selector, formula) = query.assert_arm_error(verifier, &Exp::Var(guard));
+            selectors.push(selector);
+            formulas.push(formula);
+        }
+        let goal = unsafe {
+            let terms: Vec<_> = selectors.iter().map(|selector| selector.z3_ast).collect();
+            witness_shadow::owned_ast(ctx, Z3_mk_or(ctx.z3_ctx, terms.len().try_into().unwrap(), terms.as_ptr()))
+        };
+        let _scope = crate::executor::stats::region_progress::QueryScope::enter("arm_error_batch");
+        let info = leaves[0].2;
+        let result = match timeout_Z3_solver_check_assumptions(ctx.z3_ctx, z3_solver, &[goal.z3_ast], info) {
+            Ok(Z3_L_FALSE) => vec![Some(Unsat); leaves.len()],
+            Ok(Z3_L_TRUE) => witness_shadow::verify_query_formulas(ctx, z3_solver, &formulas)
+                .into_iter()
+                .map(|verified| verified.then_some(Sat))
+                .collect(),
+            _ => vec![None; leaves.len()],
+        };
+        if crate::executor::program_control::interrupted() {
+            Some(vec![Some(Error(SmtError::ProgramStopped)); leaves.len()])
+        } else {
+            Some(result)
+        }
+    }
 }
 
 impl<B: BV> ArmErrorQueries<'_, B> {
@@ -169,13 +217,11 @@ impl QuerySolver<'_> {
         z3_query_error(info, elapsed, self.ctx.native_timeout, reason, rlimit_exhausted)
     }
 
-    /// 每个选择器只启用自己冻结的完整公式。其它选择器可以全为假，因此两条错误域无需相容。
-    fn check_arm_error<B: BV>(&self, verifier: &Solver<B>, target: &Exp<Sym>, info: SourceLoc) -> SmtResult {
-        let native = self.z3_solver;
+    /// 公式持有重放当时的 AST，后续恢复其它叶的常量绑定不影响此项。
+    fn assert_arm_error<B: BV>(&self, verifier: &Solver<B>, target: &Exp<Sym>) -> (Ast<'_>, Ast<'_>) {
         let ctx = self.ctx;
-        let _scope = crate::executor::stats::region_progress::QueryScope::fallback("arm_error");
         let goal = verifier.translate_exp(target);
-        let selector = unsafe {
+        unsafe {
             let mut terms: Vec<_> = verifier.replay_assertions.as_ref().unwrap().iter().map(|a| a.z3_ast).collect();
             terms.push(goal.z3_ast);
             let formula = Z3_mk_and(ctx.z3_ctx, terms.len().try_into().unwrap(), terms.as_ptr());
@@ -184,9 +230,16 @@ impl QuerySolver<'_> {
             let flag = Z3_mk_fresh_const(ctx.z3_ctx, c"isla_arm_error".as_ptr(), Z3_mk_bool_sort(ctx.z3_ctx));
             Z3_inc_ref(ctx.z3_ctx, flag);
             let selector = Ast { ctx, z3_ast: flag };
-            Z3_solver_assert(ctx.z3_ctx, native, Z3_mk_implies(ctx.z3_ctx, flag, formula.z3_ast));
-            selector
-        };
+            Z3_solver_assert(ctx.z3_ctx, self.z3_solver, Z3_mk_implies(ctx.z3_ctx, flag, formula.z3_ast));
+            (selector, formula)
+        }
+    }
+
+    fn check_arm_error<B: BV>(&self, verifier: &Solver<B>, target: &Exp<Sym>, info: SourceLoc) -> SmtResult {
+        let native = self.z3_solver;
+        let ctx = self.ctx;
+        let _scope = crate::executor::stats::region_progress::QueryScope::fallback("arm_error");
+        let (selector, _formula) = self.assert_arm_error(verifier, target);
         let slow = verifier.slow_query_begin(native);
         let resource_budget = self.resource_budget(None);
         let started = Instant::now();

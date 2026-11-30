@@ -102,13 +102,16 @@ pub(super) fn advance_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized
                 failed.arm_error = Some((error.clone(), false));
                 failed.arm_error_memory_guards = memory_guards.into();
                 failed.speculation_mode = SpeculationMode::Off;
+                let slice = failed.region_execution.as_ref().and_then(|execution| execution.local_control_slice);
                 failed.region_execution = None;
                 failed.region_replay = None;
                 failed.capture_path_smt_stats();
+                let mut frame = freeze_frame(&failed);
+                frame.arm_error_slice = slice;
                 sink.submit_consumer_error(Task {
                     id: task_id,
                     fraction: fraction.clone(),
-                    frame: freeze_frame(&failed),
+                    frame,
                     checkpoint,
                     fork_cond: Some((
                         smtlib::Def::Assert(smtlib::Exp::Var(selector)),

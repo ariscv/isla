@@ -75,6 +75,13 @@ extern "C" {
     pub(super) fn decl_kind_raw(ctx: Z3_context, decl: Z3_func_decl) -> u32;
 }
 
+pub(super) unsafe fn application(ctx: Z3_context, node: Z3_ast) -> Option<(Z3_app, u32)> {
+    (Z3_get_ast_kind(ctx, node) == AstKind::App).then(|| {
+        let app = Z3_to_app(ctx, node);
+        (app, decl_kind_raw(ctx, Z3_get_app_decl(ctx, app)))
+    })
+}
+
 impl<'ctx> Ast<'ctx> {
     pub(super) fn rewrite_decl_kind(&self) -> Option<u32> {
         unsafe {

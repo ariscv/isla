@@ -515,6 +515,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2",
+ "splr",
  "stacker",
  "toml",
  "z3-sys",
@@ -1083,6 +1084,15 @@ name = "smallvec"
 version = "2.0.0-alpha.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef784004ca8777809dcdad6ac37629f0a97caee4c685fcea805278d81dd8b857"
+
+[[package]]
+name = "splr"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6c8d72268886573a95520ff76c282876c69d3776e02a0b4ac8eea2b310d69ca"
+dependencies = [
+ "bitflags 2.5.0",
+]
 
 [[package]]
 name = "stable_deref_trait"

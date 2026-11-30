@@ -360,6 +360,12 @@ pub(in crate::smt) fn fold_shallow<'ctx>(input: &Ast<'ctx>) -> Option<Ast<'ctx>>
     }
 }
 
+/// 无符号移位量。超过 u32 的值对 Z3 支持的任意位宽都越界。
+pub(in crate::smt) fn ground_shift_amount(ctx: &Context, root: Z3_ast) -> Option<u32> {
+    let Value::Bits(value) = AstEvaluator::new(ctx).project_value(root, None, &mut 64)? else { return None };
+    Some(if value.len() - value.leading_zeros() > 32 { u32::MAX } else { value.lower_u64() as u32 })
+}
+
 pub(super) struct AstEvaluator<'a> {
     ctx: &'a Context,
 }
