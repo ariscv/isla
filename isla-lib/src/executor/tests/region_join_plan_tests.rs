@@ -706,3 +706,23 @@ fn sibling_frontier_union_recovers_the_original_parent_symbol() {
     let (_, union, _) = plan.publish_guards(&mut case.solver);
     assert_eq!(union, parent);
 }
+
+#[test]
+fn compatible_loop_exits_keep_logarithmic_selection_depth() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut case = PlanCase::new(&ctx, |x, _, _| vec![Val::Symbolic(x); 16]);
+    case.region.has_back_edge = true;
+    let order = (0..case.leaves.len()).collect::<Vec<_>>();
+    let plan = case.prepare(case.arrivals(&order));
+    let join_groups::Joined::Complete { arms, .. } =
+        plan.construct(&case.base, &case.region, &case.state, &case.shared, &mut case.solver, info()).unwrap()
+    else {
+        panic!("全部同侧出口可以汇为一组")
+    };
+    let records = &arms[0].as_ref().unwrap().region_merge_records;
+    let parents: HashMap<_, _> = records.iter().map(|r| (r.record_id, r.parent_record)).collect();
+    assert_eq!(parents.len(), 15);
+    let depth = parents.keys().map(|id| std::iter::successors(Some(*id), |id| parents[id]).count()).max();
+    assert_eq!(depth, Some(4), "16 个原始出口的最长选择链应只经过四次合并");
+}
