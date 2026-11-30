@@ -13,7 +13,25 @@ pub(crate) enum Source {
     Local { pc: usize, slot: Name },
     Order { pc: usize, function: Name, slot: Name },
     CallResult { pc: usize, slot: Name, fields: Arc<[Name]>, forwarded_by: Vec<Name> },
-    Entry { pc: usize, slots: Arc<[(Name, Ty<Name>)]> },
+    Entry { pc: usize, slots: Arc<[(Name, Ty<Name>)]>, iterations: Option<EntryIterations> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EntryIterations {
+    pub index: Name,
+    pub end: Name,
+    pub step: Option<Name>,
+}
+
+impl EntryIterations {
+    pub(crate) fn count(start: i64, end: i64) -> Option<i128> {
+        if start > end {
+            return Some(0);
+        }
+        // 含端点循环还要比较最后一次自增后的下标，禁止把回绕算成正常退出。
+        let exit = end.checked_add(1)?;
+        Some(i128::from(exit) - i128::from(start))
+    }
 }
 
 #[derive(Debug)]
@@ -623,6 +641,59 @@ fn call_result_source<B: BV>(slice: &Slice<'_, B>, term: &Term) -> Option<Source
     Some(Source::CallResult { pc, slot: *slot, fields: Arc::from(fields), forwarded_by })
 }
 
+/// 只有直接的有符号比较和唯一的单位更新可以按轮数推导循环跳转。
+fn entry_iterations<B: BV>(
+    slice: &Slice<'_, B>,
+    comparison: usize,
+    latches: &[usize],
+    slots: &[(Name, Ty<Name>)],
+) -> Option<EntryIterations> {
+    let Instr::Jump(Exp::Call(Op::Gt, operands), exit, _) = &slice.ir[comparison] else { return None };
+    let [Exp::Id(index), Exp::Id(end)] = operands.as_slice() else { return None };
+    let [latch] = latches else { return None };
+    let update = latch.checked_sub(1)?;
+    if !(slice.head <= comparison && comparison < update)
+        || slice.cfg.predecessors(slice.head).filter(|pc| slice.members.contains(pc)).ne([*latch])
+        || slice.members.contains(exit)
+        || !slice.members.contains(&(comparison + 1))
+        || !slice.members.contains(&update)
+        || !matches!(slice.ir[*latch], Instr::Goto(head) if head == slice.head)
+        || slice.cfg.predecessors(*latch).ne([update])
+        || !(slice.head..comparison)
+            .all(|pc| matches!(slice.ir[pc], Instr::Decl(..)) && slice.cfg.predecessors(pc + 1).eq([pc]))
+    {
+        return None;
+    }
+    let Instr::Copy(Loc::Id(written), Exp::Call(Op::Add, args), _) = &slice.ir[update] else { return None };
+    if written != index
+        || slice
+            .members
+            .iter()
+            .any(|&pc| pc != update && destination(&slice.ir[pc]).is_some_and(|(written, _)| written == *index))
+    {
+        return None;
+    }
+    let step = match args.as_slice() {
+        [Exp::Id(name), step] | [step, Exp::Id(name)] if name == index => match step {
+            Exp::I64(1) => None,
+            Exp::Id(step) => Some(*step),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let constituents = [Some(*index), Some(*end), step];
+    if constituents
+        .into_iter()
+        .flatten()
+        .any(|name| slice.address_taken.contains(&name) || !slots.contains(&(name, Ty::I64)))
+        || slice.writes.contains(end)
+        || step.is_some_and(|step| slice.writes.contains(&step))
+    {
+        return None;
+    }
+    Some(EntryIterations { index: *index, end: *end, step })
+}
+
 fn entry_sources<B: BV>(slice: &mut Slice<'_, B>, a: &Term, b: &Term, latches: &[usize]) -> Option<BTreeSet<Name>> {
     let (counter, bound) = if let Some(counter) = a.counter() { (counter, b) } else { (b.counter()?, a) };
     let (steps, updates) = slice.progress(counter, latches)?;
@@ -961,7 +1032,8 @@ impl<B: BV> FunctionRegions<B> {
                                     Some((name, ty))
                                 })
                                 .collect::<Option<Vec<_>>>()?;
-                            Some((Source::Entry { pc: head, slots: slots.into() }, None))
+                            let iterations = entry_iterations(&entry, comparison, &latches, &slots);
+                            Some((Source::Entry { pc: head, slots: slots.into(), iterations }, None))
                         })
                         .or(legacy)
                 } else {
