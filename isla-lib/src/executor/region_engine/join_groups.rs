@@ -22,19 +22,28 @@ pub(in crate::executor) struct PreparedFold<'ir, B> {
     pair: PreparedPair<'ir, B>,
 }
 
-/// 两臂携带同一个完整前提时，互补的最后一项才足以在该域内选值。
+/// 两个完整守卫同时要求的父条件，连同各自的局部条件。
+fn common_guard_factors<'a>(
+    left: &'a smtlib::Exp<Sym>,
+    right: &'a smtlib::Exp<Sym>,
+) -> Option<(&'a smtlib::Exp<Sym>, &'a smtlib::Exp<Sym>, &'a smtlib::Exp<Sym>)> {
+    use smtlib::Exp::And;
+    let (And(parent, a), And(other, b)) = (left, right) else { return None };
+    (parent == other).then_some((parent, a, b))
+}
+
+fn complementary_guards(a: &smtlib::Exp<Sym>, b: &smtlib::Exp<Sym>) -> bool {
+    use smtlib::Exp::Not;
+    matches!(a, Not(inner) if inner.as_ref() == b) || matches!(b, Not(inner) if inner.as_ref() == a)
+}
+
+/// 互补的两个局部条件覆盖整个父域。
 pub(in crate::executor) fn factor_guards<'a>(
     left: &'a smtlib::Exp<Sym>,
     right: &'a smtlib::Exp<Sym>,
 ) -> Option<(&'a smtlib::Exp<Sym>, &'a smtlib::Exp<Sym>)> {
-    use smtlib::Exp::{And, Not};
-    let (And(p, q), And(other_parent, other)) = (left, right) else { return None };
-    if p != other_parent {
-        return None;
-    }
-    let complementary = matches!(other.as_ref(), Not(negated) if negated == q)
-        || matches!(q.as_ref(), Not(negated) if negated == other);
-    complementary.then_some((p.as_ref(), q.as_ref()))
+    let (parent, a, b) = common_guard_factors(left, right)?;
+    complementary_guards(a, b).then_some((parent, a))
 }
 
 /// 保留分支条件的结合顺序，去掉同一前提中重复出现的布尔字面量。
@@ -77,14 +86,21 @@ impl<'ir, B: BV> PreparedFold<'ir, B> {
             |frame: &LocalFrame<'ir, B>| frame.local_state.speculative_access.as_ref().unwrap().guard.clone().unwrap();
         let (a, b) = (guard(left), guard(right));
         let mark = terms.mark();
-        let (condition, value_condition, reach) = match factor_guards(&a, &b) {
-            Some((parent, local)) => {
+        let (condition, value_condition, reach) = match common_guard_factors(&a, &b) {
+            Some((parent, local, other)) => {
                 let condition = terms.define_const(dedup_conjunction(&a), info);
                 let value_condition = match local {
                     Var(sym) => *sym,
                     _ => terms.define_const(local.clone(), info),
                 };
-                (condition, value_condition, dedup_conjunction(parent))
+                // 在到达域内父条件为真，局部左守卫足以选值。非互补时仍须保留两臂的析取。
+                let parent = dedup_conjunction(parent);
+                let reach = if complementary_guards(local, other) {
+                    parent
+                } else {
+                    smtlib::Exp::And(Box::new(parent), Box::new(Or(Box::new(local.clone()), Box::new(other.clone()))))
+                };
+                (condition, value_condition, reach)
             }
             None => {
                 let condition = terms.define_const(a.clone(), info);
