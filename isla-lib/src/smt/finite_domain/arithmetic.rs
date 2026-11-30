@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 type Formula = Exp<Sym>;
 
-// 只给可选的上界证明计预算，完整有限域推导不受影响。
+// 限制可选的上界证明及新增位运算子图的组合数。
 const SCALAR_PROOF_BUDGET: usize = 512;
 const SCALAR_PROOF_DEPTH: usize = 128;
 
@@ -58,6 +58,9 @@ enum Binary {
     Bvmul,
     Bvsdiv,
     Bvshl,
+    Bvand,
+    Bvor,
+    Bvlshr,
     Eq,
     Neq,
     Bvult,
@@ -88,8 +91,10 @@ struct Input {
 
 #[derive(Default)]
 struct ChoiceGraph {
-    symbols: HashMap<Sym, Option<Node>>,
+    // 原构图可能缓存失败；补入窄字段之后的节点也不能用于精确枚举。
+    symbols: [HashMap<Sym, Option<Node>>; 2],
     guards: HashMap<Z3_ast, usize>,
+    narrow_inputs: HashMap<Z3_ast, usize>,
     bounds: HashMap<Sym, Bound>,
     inputs: Vec<Input>,
     // 每个节点的去重结果只在完整遍历后发布。中途停止则保留可复用的图。
@@ -181,6 +186,7 @@ struct Graph<'a, 'prefix, 'ctx, B> {
     prefix: &'a PathConditions<'prefix, B>,
     state: &'a mut ChoiceGraph,
     incremental: bool,
+    width_bounds: bool,
     // 上界证明只读取定义前的普通断言，不借用活动臂事实。
     scalar_proof_assertions: Option<usize>,
 }
@@ -212,10 +218,49 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
         self.build_definition(exp, None)
     }
 
+    fn build_for_projection(&mut self, exp: &Formula, refute: bool) -> Option<Node> {
+        let root = self.build(exp);
+        if root.is_none() && refute {
+            self.width_bounds = true;
+            return self.build(exp);
+        }
+        root
+    }
+
+    fn narrow_input(&mut self, exp: &Formula, symbol: Option<Sym>, width: u32) -> Option<Node> {
+        let choices = narrow_width_bound(width)?;
+        let anchor = self.solver.translate_exp(exp);
+        // 同一原生字段可能以匿名切片或不同的 DefineConst 符号出现。
+        let index = *self.state.narrow_inputs.entry(anchor.z3_ast).or_insert_with(|| {
+            let index = self.state.inputs.len();
+            self.state.inputs.push(Input {
+                symbol,
+                guard_symbol: None,
+                anchor: ChoiceAst::keep(anchor),
+                choices,
+                free: matches!(resolve(exp, self.prefix), Exp::Var(_)),
+            });
+            index
+        });
+        Some(Rc::new(Expression::Input(index)))
+    }
+
+    fn build_small_bitwise(&mut self, op: Binary, lhs: &Formula, rhs: &Formula) -> Option<Node> {
+        let node = Expression::Binary(op, self.build(lhs)?, self.build(rhs)?);
+        let (inputs, _) = node.reachable_inputs();
+        // 公用输入只枚举一次。普通位运算仍使用宽度匹配的原生语义。
+        inputs.into_iter().try_fold(1usize, |combinations, input| {
+            let combinations = combinations.checked_mul(self.state.inputs[input].choices.len())?;
+            (combinations <= SCALAR_PROOF_BUDGET).then_some(combinations)
+        })?;
+        Some(Rc::new(node))
+    }
+
     fn build_definition(&mut self, exp: &Formula, output: Option<Sym>) -> Option<Node> {
         use Exp::*;
         if let Var(sym) = exp {
-            if let Some(cached) = self.state.symbols.get(sym) {
+            let mode = usize::from(self.width_bounds);
+            if let Some(cached) = self.state.symbols[mode].get(sym) {
                 return cached.clone();
             }
             let definition = self.prefix.definition(*sym);
@@ -233,7 +278,13 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                     self.state.bounds.entry(*sym).or_insert_with(|| self.prefix.bounds(exp)).clone()
                 } else {
                     self.prefix.bounds(exp)
-                }?;
+                };
+                let Some(choices) = choices else {
+                    if !self.width_bounds {
+                        return None;
+                    }
+                    return self.narrow_input(exp, Some(*sym), self.solver.length(*sym)?);
+                };
                 let index = self.state.inputs.len();
                 self.state.inputs.push(Input {
                     symbol: Some(*sym),
@@ -244,7 +295,7 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                 });
                 Some(Rc::new(Expression::Input(index)))
             });
-            self.state.symbols.insert(*sym, node.clone());
+            self.state.symbols[mode].insert(*sym, node.clone());
             return node;
         }
         let node = match exp {
@@ -294,6 +345,9 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             Bvmul(lhs, rhs) => Expression::Binary(Binary::Bvmul, self.build(lhs)?, self.build(rhs)?),
             Bvsdiv(lhs, rhs) => Expression::Binary(Binary::Bvsdiv, self.build(lhs)?, self.build(rhs)?),
             Bvshl(lhs, rhs) => Expression::Binary(Binary::Bvshl, self.build(lhs)?, self.build(rhs)?),
+            Bvand(lhs, rhs) => return self.build_small_bitwise(Binary::Bvand, lhs, rhs),
+            Bvor(lhs, rhs) => return self.build_small_bitwise(Binary::Bvor, lhs, rhs),
+            Bvlshr(lhs, rhs) => return self.build_small_bitwise(Binary::Bvlshr, lhs, rhs),
             Eq(lhs, rhs) => Expression::Binary(Binary::Eq, self.build(lhs)?, self.build(rhs)?),
             Neq(lhs, rhs) => Expression::Binary(Binary::Neq, self.build(lhs)?, self.build(rhs)?),
             Bvult(lhs, rhs) => Expression::Binary(Binary::Bvult, self.build(lhs)?, self.build(rhs)?),
@@ -308,7 +362,11 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             Or(lhs, rhs) => Expression::Binary(Binary::Or, self.build(lhs)?, self.build(rhs)?),
             ZeroExtend(width, value) => Expression::Unary(Unary::ZeroExtend(*width), self.build(value)?),
             SignExtend(width, value) => Expression::Unary(Unary::SignExtend(*width), self.build(value)?),
-            Extract(hi, lo, value) => Expression::Unary(Unary::Extract(*hi, *lo), self.build(value)?),
+            Extract(hi, lo, value) => match self.build(value) {
+                Some(value) => Expression::Unary(Unary::Extract(*hi, *lo), value),
+                None if self.width_bounds && output.is_none() => return self.narrow_input(exp, None, hi - lo + 1),
+                None => return None,
+            },
             Not(value) => Expression::Unary(Unary::Not, self.build(value)?),
             Bvneg(value) => Expression::Unary(Unary::Bvneg, self.build(value)?),
             _ => return None,
@@ -370,9 +428,7 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
         let mut possible = vec![false; values.len()];
         // 守卫和目标可以共享中间定义。例如段数和宽度分别转换位宽前共用同一个移位结果。
         // 将本组合已求出的值一起代回守卫，无需为同一定义另建一组枚举。
-        let (predicates, scalars): (Vec<_>, Vec<_>) = self
-            .state
-            .symbols
+        let (predicates, scalars): (Vec<_>, Vec<_>) = self.state.symbols[usize::from(self.width_bounds)]
             .iter()
             .filter_map(|(&sym, node)| {
                 let node = node.as_ref()?;
@@ -539,6 +595,9 @@ impl Expression {
                     Binary::Bvmul => lhs.mk_bvmul(&rhs),
                     Binary::Bvsdiv => lhs.mk_bvsdiv(&rhs),
                     Binary::Bvshl => lhs.mk_bvshl(&rhs),
+                    Binary::Bvand => lhs.mk_bvand(&rhs),
+                    Binary::Bvor => lhs.mk_bvor(&rhs),
+                    Binary::Bvlshr => lhs.mk_bvlshr(&rhs),
                     Binary::Eq => lhs.mk_eq(&rhs),
                     Binary::Neq => lhs.mk_eq(&rhs).mk_not(),
                     Binary::Bvult => lhs.mk_bvult(&rhs),
@@ -641,10 +700,24 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let mut scopes = dag.scopes.borrow_mut();
             let (guards, revision) = prefix.index.choice_revision();
             let state = IncrementalChoiceDag::current(&mut scopes, guards, revision);
-            f(&mut Graph { solver: self, prefix, state, incremental: true, scalar_proof_assertions: None })
+            f(&mut Graph {
+                solver: self,
+                prefix,
+                state,
+                incremental: true,
+                width_bounds: false,
+                scalar_proof_assertions: None,
+            })
         } else {
             let mut state = ChoiceGraph::default();
-            f(&mut Graph { solver: self, prefix, state: &mut state, incremental: false, scalar_proof_assertions: None })
+            f(&mut Graph {
+                solver: self,
+                prefix,
+                state: &mut state,
+                incremental: false,
+                width_bounds: false,
+                scalar_proof_assertions: None,
+            })
         }
     }
 
@@ -689,8 +762,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     pub(super) fn scalar_definition_upper(&self, prefix: &PathConditions<'_, B>, sym: Sym, count: usize) -> Bound {
         let mut state = ChoiceGraph::default();
-        let mut graph =
-            Graph { solver: self, prefix, state: &mut state, incremental: false, scalar_proof_assertions: Some(count) };
+        let mut graph = Graph {
+            solver: self,
+            prefix,
+            state: &mut state,
+            incremental: false,
+            width_bounds: false,
+            scalar_proof_assertions: Some(count),
+        };
         let root = graph.build(&Exp::Var(sym))?;
         let mut seen = HashMap::new();
         let mut output = Vec::new();
@@ -803,7 +882,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     return (!stopping()).then_some(completed);
                 }
             }
-            let root = graph.build(exp)?;
+            let root = graph.build_for_projection(exp, skip_false)?;
+            if graph.width_bounds {
+                // 位宽补出的上界允许直接排除恒假的目标。只要还有候选，
+                // 就保持原反证入口的未证成结果，避免为新候选回读整段历史。
+                let excluded = graph.visit(&root, None, |mut value, _, _, _| value.structural_bool() == Some(false));
+                return (!stopping()).then_some(excluded);
+            }
             let (reachable, fixed) = root.reachable_inputs();
             if reachable.is_empty() && fixed.is_empty() && (graph.incremental || graph.state.inputs.is_empty()) {
                 return None;
