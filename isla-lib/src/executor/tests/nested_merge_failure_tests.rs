@@ -398,8 +398,9 @@ fn nested_failure_is_local_to_its_join_without_ancestor() {
     for strategy in strategies() {
         let observed = observe_boundary(strategy, false, true);
         observed.assert_local_rejection(&observed.root_function, 1, "SpeculativeRejectReason::IncompatibleState");
-        assert_eq!(observed.paths, (3, 2));
-        assert!(!observed.committed(TOP_LEVEL_LET, 1), "失败的汇合点不得提交");
+        let ordered = strategy.limits().ordered_events;
+        assert_eq!(observed.paths, (3, if ordered { 2 } else { 1 }));
+        assert_eq!(observed.committed(TOP_LEVEL_LET, 1), !ordered, "{strategy:?}");
         assert!(observed.committed(TOP_LEVEL_LET, 2), "正常的子区域必须仍能合并");
     }
 }

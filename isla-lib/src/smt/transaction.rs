@@ -722,6 +722,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.logical_arms.mark_register_read(occurrence, ordered);
     }
 
+    pub(crate) fn add_ordered_region_register_write(&mut self, event: Event<B>) {
+        assert!(event.is_register_write(), "有序写标记必须对应寄存器写");
+        if !self.savepoints.is_empty() {
+            self.logical_arms.ordered_register_reads = true;
+        }
+        self.add_event(event);
+    }
+
     /// 将已 alpha 重命名的远端臂事件加入当前保存点。
     ///
     /// 后缀携带纯 SMTLIB 和执行迹数据，断言已应用远端臂的守卫。当前保存点提交时
@@ -749,6 +757,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     item.guard.map(Arc::new);
                 if let Some(occurrence) = item.register_read_occurrence {
                     solver.logical_arms.mark_register_read(occurrence, item.ordered_register_read);
+                } else if item.ordered_register_read {
+                    assert!(solver.transaction_events.last().unwrap().is_register_write());
+                    solver.logical_arms.ordered_register_reads = true;
                 }
                 if item.cycle {
                     solver.logical_arms.mark_cycle(solver.transaction_events.len());
@@ -771,7 +782,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     guard: guard.as_deref().cloned(),
                     event: event.as_ref().clone(),
                     register_read_occurrence: read.map(|value| value.get() - 1),
-                    ordered_register_read: read.is_some() && self.logical_arms.ordered_register_reads,
+                    ordered_register_read: (read.is_some() || event.is_register_write())
+                        && self.logical_arms.ordered_register_reads,
                     cycle,
                 })
             })
@@ -1022,6 +1034,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(crate) fn transaction_has_memory_writes(&self) -> bool {
         let start = self.savepoints.last().expect("检查事务效果需要活动保存点").events_len;
         self.transaction_events[start..].iter().map(Arc::as_ref).any(Event::is_memory_write)
+    }
+
+    /// 延长顶层汇合范围前检查保存点内有无外部可见的事件。根替换会失去尚无统一守卫的事件投影。
+    pub(crate) fn transaction_has_observable_events(&self, allow_scenario_register_writes: bool) -> bool {
+        let start = self.savepoints.last().expect("检查事务效果需要活动保存点").events_len;
+        self.transaction_events[start..].iter().any(|event| {
+            !matches!(event.as_ref(), Event::Smt(..) | Event::Fork(..) | Event::Merge(..))
+                && !(allow_scenario_register_writes && matches!(event.as_ref(), Event::ScenarioWriteReg { .. }))
+        })
     }
 
     /// 最近一次最外层提交的带条件事件，用于收集合并记录。新根事务或普通检查点发布后清空。

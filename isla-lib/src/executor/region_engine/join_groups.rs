@@ -268,7 +268,7 @@ impl<'ir, B: BV> Planner<'_, '_, 'ir, B> {
         Ok(node)
     }
 
-    fn complete(&mut self, condition: Sym) -> Result<Output<'ir, B>, ExecError> {
+    fn complete(&mut self, condition: Option<Sym>) -> Result<Output<'ir, B>, ExecError> {
         let mut sides = [None, None];
         for (node, arrival) in self.arrivals.iter().enumerate() {
             let side = &mut sides[arrival.source.0];
@@ -278,7 +278,7 @@ impl<'ir, B: BV> Planner<'_, '_, 'ir, B> {
             });
         }
         let pair = match sides {
-            [Some(left), Some(right)] => Some(self.pair(condition, left, right)?),
+            [Some(left), Some(right)] => Some(self.pair(condition.expect("两侧汇合必须有分支条件"), left, right)?),
             _ => None,
         };
         Ok(Output::Complete { sides, pair })
@@ -464,7 +464,7 @@ impl<'ir, B: BV> JoinPlan<'ir, B> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::executor) fn prepare(
         mut arrivals: Vec<Arrival<'ir, B>>,
-        condition: Sym,
+        condition: impl Into<Option<Sym>>,
         keep_separate: bool,
         base: &LocalFrame<'ir, B>,
         region: &Region,
@@ -487,7 +487,7 @@ impl<'ir, B: BV> JoinPlan<'ir, B> {
             info,
         };
         let output = if arrivals.len() <= 2 {
-            match planner.complete(condition) {
+            match planner.complete(condition.into()) {
                 Ok(output) => output,
                 Err(ExecError::SpeculativeReject { reason, .. }) if keep_separate && is_join_rejection(reason) => {
                     Output::Groups { nodes: vec![0, 1], reason }

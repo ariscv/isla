@@ -824,6 +824,10 @@ impl<B: BV> Event<B> {
         matches!(self, Event::Merge(_, _, _))
     }
 
+    fn is_register_write(&self) -> bool {
+        matches!(self, Event::WriteReg(..) | Event::Abstract { name: crate::ir::WRITE_REGISTER_FROM_VECTOR, .. })
+    }
+
     pub fn is_memory_read_or_write(&self) -> bool {
         matches!(self, Event::ReadMem { .. } | Event::WriteMem { .. })
     }
@@ -839,6 +843,7 @@ impl<B: BV> Event<B> {
     fn has_trace_guard(&self, ordered_reads: bool) -> bool {
         self.is_memory_read_or_write()
             || ((ordered_reads || TRACE_EVENT_GUARDS.get().is_some()) && matches!(self, Event::ReadReg(..)))
+            || (ordered_reads && self.is_register_write())
             || (scenario_access_events_enabled()
                 && matches!(self, Event::ScenarioWriteReg { .. } | Event::Abstract { primitive: true, .. }))
     }

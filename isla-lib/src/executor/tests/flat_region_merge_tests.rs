@@ -525,3 +525,97 @@ fn flat_four_way_top_merge_survives_incompatible_inner_joins() {
         super::region_engine_tests::check_symmetric_top_merge(limits(true));
     }
 }
+
+#[test]
+fn flat_wavefront_merges_sequential_diamonds_after_overwrite() {
+    if !flat_child("flat_wavefront_merges_sequential_diamonds_after_overwrite") {
+        return;
+    }
+    run_deep_region_test(|| {
+        for through_call in [false, true] {
+            check_sequential_diamonds_after_overwrite(through_call, false);
+        }
+    });
+}
+
+#[test]
+fn flat_wavefront_keeps_common_work_with_an_unused_backjump_limit() {
+    run_deep_region_test(|| check_sequential_diamonds_after_overwrite(false, true));
+}
+
+fn check_sequential_diamonds_after_overwrite(through_call: bool, limit_backjumps: bool) {
+    let mut shared = empty_shared_state();
+    let label = test_name(1840);
+    let counter_value = test_name(1841);
+    let helper = shared.symtab.intern("zwave_unit");
+    let helper_body = [Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()), Instr::End];
+    shared.functions.insert(helper, (Vec::new(), &Ty::Unit, Box::leak(Box::new(helper_body))));
+    let between = if through_call {
+        Instr::Call(Loc::Id(counter_value), false, helper, Vec::new(), info())
+    } else {
+        Instr::Copy(Loc::Id(counter_value), Exp::Unit, info())
+    };
+    let visits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count_visit: crate::ir::Reset<B64> = {
+        let visits = visits.clone();
+        Arc::new(move |_, _, _| {
+            visits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Val::Unit)
+        })
+    };
+    let diamonds = 6;
+    let other_arm = 3 + 8 * diamonds + 2;
+    let end = other_arm + 3;
+    let mut program = vec![
+        Instr::Init(label, Ty::String, Exp::String("start".into()), info()),
+        Instr::Decl(counter_value, Ty::Unit, info()),
+        Instr::Jump(input(0), other_arm, info()),
+    ];
+    for index in 1..=diamonds {
+        let pc = program.len();
+        program.extend([
+            Instr::Jump(input(index as u32), pc + 3, info()),
+            Instr::Copy(Loc::Id(label), Exp::String("left".into()), info()),
+            Instr::Goto(pc + 5),
+            Instr::Copy(Loc::Id(label), Exp::String("right".into()), info()),
+            Instr::Goto(pc + 5),
+            // 子区域不能以“汇合后立即覆盖”为由跳过字符串冲突。
+            between.clone(),
+            Instr::Copy(Loc::Id(label), Exp::String("done".into()), info()),
+            Instr::PrimopReset(Loc::Id(counter_value), count_visit.clone(), primop::Effect::Pure, None, info()),
+        ]);
+    }
+    program.extend([
+        Instr::Copy(Loc::Id(RETURN), input(1), info()),
+        Instr::Goto(end),
+        Instr::Copy(Loc::Id(label), Exp::String("done".into()), info()),
+        Instr::Copy(Loc::Id(counter_value), Exp::Unit, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::End,
+    ]);
+    let ordinary = paths(program.clone(), &shared, diamonds + 1, false);
+    for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
+        for reverse in [false, true] {
+            use std::sync::atomic::Ordering::Relaxed;
+            visits.store(0, Relaxed);
+            let mut limits = limits(true);
+            limits.merge_strategy = strategy;
+            limits.merge_concrete_values = false;
+            if limit_backjumps {
+                limits = limits.with_max_backjumps_per_loop(1);
+            }
+            let merged = paths_with_state_in_order(
+                program.clone(),
+                &shared,
+                diamonds + 1,
+                limits,
+                crate::memory::Memory::new(),
+                |_| (),
+                reverse,
+            );
+            assert_eq!(equivalent_paths(&ordinary, &merged, diamonds + 1, true), (65, 1));
+            assert_eq!(visits.load(Relaxed), diamonds, "{strategy:?}, reverse={reverse}, through_call={through_call}");
+            assert_eq!(merged[0].records.len(), diamonds + 1, "公共历史每轮只记一次");
+        }
+    }
+}

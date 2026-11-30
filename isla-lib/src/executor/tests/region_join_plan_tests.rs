@@ -415,7 +415,7 @@ fn outer_join_merges_equivalent_fragments_to_fewest_paths() {
     let mut shared = empty_shared_state();
     let slot = shared.symtab.intern("zlabel");
     let write = |s: &str| Instr::Copy(Loc::Id(slot), Exp::String(s.into()), info());
-    for (labels, expected) in [(["p", "q", "p", "q"], 2), (["p", "q", "q", "s"], 3), (["p", "q", "r", "s"], 4)] {
+    for labels in [["p", "q", "p", "q"], ["p", "q", "q", "s"], ["p", "q", "r", "s"]] {
         let program = vec![
             Instr::Decl(slot, Ty::String, info()),
             Instr::Jump(input(0), 7, info()),
@@ -444,7 +444,7 @@ fn outer_join_merges_equivalent_fragments_to_fewest_paths() {
             let mut limits = ExecutionLimits::default().with_path_merging(true);
             limits.merge_concrete_values = false;
             limits.merge_strategy = strategy;
-            assert_eq!(equivalent_paths(&ordinary, &run(limits), 3, true), (4, expected));
+            assert_eq!(equivalent_paths(&ordinary, &run(limits), 3, true), (4, 1));
         }
     }
 }

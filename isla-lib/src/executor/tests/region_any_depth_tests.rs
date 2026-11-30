@@ -461,19 +461,45 @@ fn outer_join_merges_equivalent_fragments_to_fewest_paths() {
             for reverse in [false, true] {
                 let mut limits = strategy.limits();
                 limits.merge_concrete_values = false;
+                let ordered = limits.ordered_events;
                 let merged = run(limits, reverse);
-                let expect = if different { 4 } else { 2 };
+                let expect = if ordered {
+                    if different {
+                        4
+                    } else {
+                        2
+                    }
+                } else {
+                    1
+                };
                 assert_eq!(equivalent_paths(&plain, &merged, 2, true), (4, expect), "{strategy:?}，逆序 {reverse}");
                 equivalent_register_paths(&plain, &merged, 2);
+                let context = Context::new(Config::new());
                 for path in &merged {
-                    assert_eq!(
-                        path.events
-                            .iter()
-                            .filter(|event| matches!(event, Event::WriteReg(name, _, _) if *name == reg))
-                            .count(),
-                        1,
-                        "每个组只发布一次寄存器写，{strategy:?}，逆序 {reverse}"
-                    );
+                    for branch in [false, true] {
+                        use smtlib::Exp::{Not, Var};
+                        let mut solver = Solver::from_checkpoint(&context, path.checkpoint.clone());
+                        let input = Var(Sym::from_u32(1));
+                        solver.assert(if branch { input } else { Not(Box::new(input)) });
+                        if solver.check_sat(info()).is_unsat().unwrap() {
+                            continue;
+                        }
+                        let mut model = Model::new(&solver);
+                        model.set_complete_model(true);
+                        let writes: Vec<_> = solver
+                            .trace()
+                            .events_with_guards_rev()
+                            .filter_map(|(event, guard)| {
+                                let Event::WriteReg(name, _, value) = event else { return None };
+                                (*name == reg
+                                    && guard.is_none_or(|guard| {
+                                        model.get_exp(guard).unwrap().unwrap_exp() == smtlib::Exp::Bool(true)
+                                    }))
+                                .then(|| model.get_val(value).unwrap())
+                            })
+                            .collect();
+                        assert_eq!(writes, [Val::Bool(branch)], "{strategy:?}，逆序 {reverse}");
+                    }
                 }
             }
         }

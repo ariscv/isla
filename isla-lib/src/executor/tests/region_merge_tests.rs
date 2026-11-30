@@ -2020,6 +2020,7 @@ fn region_merge_unique_retry_gate_preserves_guard_checkpoint_and_fraction() {
         local_control_slice: None,
         pending_branch: None,
         verified_prefix: None,
+        wave_stop: None,
     });
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());

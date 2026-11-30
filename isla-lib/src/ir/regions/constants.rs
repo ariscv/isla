@@ -28,6 +28,66 @@ fn boolean(exp: &Exp<Name>, facts: &HashMap<Name, bool>) -> Option<bool> {
     }
 }
 
+/// 间接赋值的真正目标由运行帧中的引用决定，引用可以来自调用者。
+fn indirect_destination(mut loc: &Loc<Name>) -> bool {
+    loop {
+        match loc {
+            Loc::Id(_) => return false,
+            Loc::Addr(_) => return true,
+            Loc::Field(inner, _) | Loc::Index(inner, _) => loc = inner,
+        }
+    }
+}
+
+impl<B: BV> FunctionRegions<B> {
+    /// 准入只裁剪由本次调用的只读实参证明不可达的指令，原区域和出口不变。
+    pub(crate) fn reachable_with_arguments(
+        &self,
+        region: &Region,
+        mut facts: HashMap<Name, bool>,
+    ) -> Option<HashSet<usize>> {
+        let analysis = self.analysis();
+        facts.retain(|name, _| !analysis.address_taken.contains(name));
+        for &pc in &region.nodes {
+            match &self.instrs[pc] {
+                Instr::Decl(name, ..) | Instr::Init(name, ..) | Instr::Monomorphize(name, ..) => {
+                    facts.remove(name);
+                }
+                instr => {
+                    if let Some(loc) = instruction_operands(instr).1 {
+                        if indirect_destination(loc) {
+                            return None;
+                        }
+                        facts.remove(&loc.id());
+                    }
+                }
+            }
+        }
+        if facts.is_empty() {
+            return None;
+        }
+        let mut reached = HashSet::from([region.branch_pc]);
+        let mut pending = vec![region.branch_pc];
+        while let Some(pc) = pending.pop() {
+            let condition = match &self.instrs[pc] {
+                Instr::Jump(test, ..) => boolean(test, &facts),
+                _ => None,
+            };
+            for (next, edge) in analysis.full_cfg.successors(pc) {
+                if matches!((condition, edge), (Some(value), EdgeKind::Jump(polarity)) if value != polarity) {
+                    continue;
+                }
+                if let RegionPoint::Instruction(next) = next {
+                    if region.nodes.contains(&next) && reached.insert(next) {
+                        pending.push(next);
+                    }
+                }
+            }
+        }
+        Some(reached)
+    }
+}
+
 impl RegionCfg {
     /// 不可达是None；可达状态只保存确定的局部布尔值，缺项表示未知。
     /// 合流取共同常量，循环用工作队列迭代到不动点，不设次数或时间限制。
@@ -89,11 +149,7 @@ impl RegionCfg {
                 _ => None,
             };
             if let Some((loc, value)) = assignment {
-                let mut root = &loc;
-                while let Loc::Field(inner, _) = root {
-                    root = inner;
-                }
-                if matches!(root, Loc::Addr(_)) {
+                if indirect_destination(&loc) {
                     output.clear();
                 } else if let (Loc::Id(name), Some(value)) = (&loc, value) {
                     if locals.contains(name) {

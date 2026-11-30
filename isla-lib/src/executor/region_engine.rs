@@ -1,5 +1,5 @@
 //! 区域引擎的执行、状态合并与记录边界，不决定待办的调度顺序。
-use super::region_merge::{reject, union_read_guard, AccessLog, RegionResult};
+use super::region_merge::{reject, union_read_guard, AccessLog, OrderedWrites, RegionResult};
 use super::stats::merge_diagnostics as diagnostics;
 use super::*;
 use crate::executor::stats::region_cost as cost;
@@ -14,7 +14,7 @@ mod organizer;
 mod poison_slots;
 pub(super) mod prefix_resume;
 pub(super) use dependencies::LoopDependencies;
-pub(super) use organizer::ReadyFragments;
+pub(super) use organizer::{ReadyFragments, WaveOrder};
 
 #[cfg(test)]
 thread_local! {
@@ -660,6 +660,22 @@ pub(super) fn publish_register_writes<B: BV>(
     solver: &mut Solver<B>,
 ) {
     let access = cost::make_mut(&mut frame.local_state).speculative_access.take().unwrap();
+    if let Some(ordered) = access.ordered_writes {
+        if let OrderedWrites::AtExit(writes) = ordered {
+            let last: HashMap<_, _> = writes.iter().enumerate().map(|(index, (reg, _, _))| (*reg, index)).collect();
+            for (index, (reg, accessor, value)) in writes.into_iter().enumerate() {
+                let value = if last[&reg] == index {
+                    // 复用终态位向量的读写投影。此前的写各自保留原值。
+                    frame.regs_mut().prepare_write_event(reg, solver, SourceLoc::unknown());
+                    frame.regs().get_last_if_initialized(reg).unwrap().clone()
+                } else {
+                    value
+                };
+                solver.add_ordered_region_register_write(Event::WriteReg(reg, accessor, value));
+            }
+        }
+        return;
+    }
     for reg in access.writes.register_write_order {
         if !shared.untraced_registers.contains(&reg) {
             frame.regs_mut().prepare_write_event(reg, solver, SourceLoc::unknown());
@@ -1186,6 +1202,31 @@ fn prepare_state<'ir, B: BV>(
     for reg in read_or_written {
         merged.regs_mut().merge_initialization(*reg, condition, left.regs(), right.regs(), solver, info);
     }
+    let ordered_writes = match (&lhs.ordered_writes, &rhs.ordered_writes) {
+        (None, None) => None,
+        (Some(OrderedWrites::Emitted), Some(OrderedWrites::Emitted)) => Some(OrderedWrites::Emitted),
+        (Some(OrderedWrites::AtExit(a)), Some(OrderedWrites::AtExit(b))) if a.len() == b.len() => {
+            let mut writes = Vec::with_capacity(a.len());
+            let reject_order = || reject(base, SpeculativeRejectReason::RegisterSequence);
+            for ((reg, path, a), (other_reg, other_path, b)) in a.iter().zip(b) {
+                if reg != other_reg || path != other_path {
+                    return Err(reject_order());
+                }
+                register_value_enums(a, &shared.type_info, solver);
+                register_value_enums(b, &shared.type_info, solver);
+                let value = merge_val_mode::<B, false>(condition, a, b, solver, info).map_err(|error| match error {
+                    ExecError::Smt(_) | ExecError::Timeout => error,
+                    _ => reject_order(),
+                })?;
+                if value.contains_sym_bits() {
+                    return Err(reject_order());
+                }
+                writes.push((*reg, path.clone(), value));
+            }
+            Some(OrderedWrites::AtExit(writes))
+        }
+        _ => return Err(reject(base, SpeculativeRejectReason::RegisterSequence)),
+    };
     let merge_read_footprint = lhs.global_state || !lhs.ordered_events;
     let shared_regs: HashSet<_> = if merge_read_footprint {
         HashSet::new()
@@ -1241,6 +1282,7 @@ fn prepare_state<'ir, B: BV>(
         writes_allowed: lhs.writes_allowed,
         global_state: lhs.global_state,
         ordered_events: lhs.ordered_events,
+        ordered_writes,
     };
     let local = cost::make_mut(&mut merged.local_state);
     local.pure_definitions.clone_from(&left.local_state.pure_definitions);
