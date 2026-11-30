@@ -450,7 +450,10 @@ fn region_loop_exit_keeps_original_members_until_exact_partition() {
         let ordinary = run(false, crate::config::MergeStrategy::Recursive);
         assert_eq!(ordinary.len(), 4);
         for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
+            region_merge::FOLD_SAMPLES.replace(Some(Vec::new()));
             let merged = run(true, strategy);
+            let samples = region_merge::FOLD_SAMPLES.take().unwrap();
+            assert!(samples.iter().any(|s| s[0] > 2 && s[7] > 0), "保留多个原始出口时也应缩短臂图：{samples:?}");
             equivalent_scalar_paths(&ordinary, &merged, 3);
             // 冲突边给出两组下界，{0,3}、{1,2} 是达到下界的划分。
             assert_eq!(merged.len(), 2, "第 0、1 轮预先折叠会挡住最佳划分");

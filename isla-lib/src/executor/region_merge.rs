@@ -2537,7 +2537,7 @@ pub(super) fn fold_loop_exit<'ir, B: BV>(
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static FOLD_SAMPLES: std::cell::RefCell<Option<Vec<[usize; 7]>>> = const { std::cell::RefCell::new(None) };
+    pub(super) static FOLD_SAMPLES: std::cell::RefCell<Option<Vec<[usize; 8]>>> = const { std::cell::RefCell::new(None) };
     pub(super) static FOLD_HISTORY_ID_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -3102,6 +3102,8 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         })
                     })?;
                     assert!(matches!(result, RegionResult::Merged));
+                    #[cfg(test)]
+                    let arms_before = solver.loop_arm_count();
                     if crate::config::RegionOptions::current().prefix_compact {
                         if compact {
                             loop_fold::compact_frontiers(
@@ -3109,7 +3111,6 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                 &mut next,
                                 &mut exit_ids,
                                 &original_base,
-                                arm_start,
                                 solver,
                                 info,
                             );
@@ -3122,9 +3123,10 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                 info,
                             );
                         }
+                        loop_fold::compact_arms(&mut exit_prefix, &mut next, arm_start, solver);
                     }
                     #[cfg(test)]
-                    loop_fold::sample_frontiers(&exit_prefix, &next, &exit_ids, solver);
+                    loop_fold::sample_frontiers(&exit_prefix, &next, &exit_ids, solver, arms_before);
                     solver.compact_region_query_prefix();
                     // 返回选择器已保存完整到达条件。下一轮引用它的补集，避免每个事件
                     // 复制前面所有轮次的守卫树。

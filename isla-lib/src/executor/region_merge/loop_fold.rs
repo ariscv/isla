@@ -27,7 +27,6 @@ pub(super) fn compact_frontiers<'ir, B: BV>(
     next: &mut LocalFrame<'ir, B>,
     exit_ids: &mut Option<HashSet<usize>>,
     base: &LocalFrame<'ir, B>,
-    arm_start: usize,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) {
@@ -36,6 +35,15 @@ pub(super) fn compact_frontiers<'ir, B: BV>(
     *exit_ids = exit_prefix.last().map(|exit| {
         exit.region_merge_records.suffix(base.region_merge_records.len()).map(|record| record.record_id).collect()
     });
+}
+
+/// 保留继续帧及每个原始出口的身份与事件可见性，仅合并等价的历史臂。
+pub(super) fn compact_arms<'ir, B: BV>(
+    exit_prefix: &mut [LocalFrame<'ir, B>],
+    next: &mut LocalFrame<'ir, B>,
+    arm_start: usize,
+    solver: &mut Solver<B>,
+) {
     let mut live: Vec<_> =
         exit_prefix.iter().chain([&*next]).map(|frame| frame.region_arm.expect("循环前沿必须属于逻辑臂")).collect();
     solver.compact_loop_arms(arm_start, &mut live);
@@ -69,6 +77,7 @@ pub(super) fn sample_frontiers<'ir, B: BV>(
     next: &LocalFrame<'ir, B>,
     exit_ids: &Option<HashSet<usize>>,
     solver: &Solver<B>,
+    arms_before: usize,
 ) {
     FOLD_SAMPLES.with_borrow_mut(|samples| {
         if let Some(samples) = samples {
@@ -82,6 +91,7 @@ pub(super) fn sample_frontiers<'ir, B: BV>(
                 solver.loop_arm_count(),
                 solver.transaction_depth(),
                 solver.loop_event_count(),
+                arms_before - solver.loop_arm_count(),
             ]);
         }
     });
