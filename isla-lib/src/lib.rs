@@ -69,3 +69,27 @@ pub mod tracetool;
 pub mod zencode;
 
 pub const ISLA_VERSION: &str = env!("ISLA_VERSION");
+
+// 进程级配置只在单项测试自己的进程内写入。
+#[cfg(test)]
+pub(crate) fn run_in_test_process(test_path: &str) -> bool {
+    let (_, test_name) = test_path.split_once("::").unwrap();
+    let args = ["--exact", test_name, "--nocapture", "--include-ignored"];
+    if std::env::args_os().skip(1).eq(args.map(std::ffi::OsStr::new)) {
+        return true;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap()).args(args).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success()
+            && stdout.lines().any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")),
+        "子进程必须执行并通过一项测试（{}）\n{stdout}{stderr}",
+        output.status
+    );
+    if !stderr.is_empty() {
+        eprint!("{stderr}");
+    }
+    false
+}

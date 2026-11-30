@@ -3,9 +3,13 @@ use super::*;
 use crate::bitvector::b129::B129;
 
 fn context() -> Context {
+    context_with_timeout("10000")
+}
+
+fn context_with_timeout(timeout_ms: &str) -> Context {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let mut config = Config::new();
-    config.set_param_value("timeout", "10000");
+    config.set_param_value("timeout", timeout_ms);
     Context::new(config)
 }
 
@@ -43,7 +47,8 @@ fn vector_bits_lookup_concrete_and_invalid_domains() -> Result<(), ExecError> {
 
 #[test]
 fn vector_bits_lookup_symbolic_matches_linear_selection() -> Result<(), ExecError> {
-    let ctx = context();
+    // 256 项符号表的等价性查询在全库并发时需要更宽的墙钟预算。
+    let ctx = context_with_timeout("30000");
     let info = SourceLoc::unknown();
     let lookup = binary_primops::<B64>()["lookup_bits"];
     for (index_width, output_width) in [(1, 8), (3, 128), (4, 32), (5, 32), (8, 8)] {

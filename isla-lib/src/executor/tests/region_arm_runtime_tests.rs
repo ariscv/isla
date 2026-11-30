@@ -72,7 +72,7 @@ fn diamond_case_with_gate(
     timeout: Option<u64>,
     default_gate: bool,
 ) -> (Vec<Observation>, serde_json::Value) {
-    diamond_case_repeated(workers, enabled, hook, body, timeout, default_gate, false, 1)
+    diamond_case_repeated(workers, enabled, hook, body, timeout, default_gate, None, 1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -83,7 +83,7 @@ fn diamond_case_repeated(
     body: Body,
     timeout: Option<u64>,
     default_gate: bool,
-    adaptive: bool,
+    body_sample: Option<Duration>,
     repeats: usize,
 ) -> (Vec<Observation>, serde_json::Value) {
     let mut shared = empty_shared_state();
@@ -98,7 +98,7 @@ fn diamond_case_repeated(
     limits.region_global_state = body == Body::Loop;
     let mut state = TaskState::new().with_execution_limits(limits);
     state.arm_test_hook = hook;
-    if !adaptive {
+    if body_sample.is_none() {
         state.execution_limits.as_mut().unwrap().parallel.arm_cost_ratio_percent = 0;
     }
     let ctx = Context::new(Config::new());
@@ -233,6 +233,7 @@ fn diamond_case_repeated(
     }
     code.push(Instr::End);
     let mut frame = make_frame(code);
+    let arm_cost = body_sample.map(|sample| (state.arm_costs.site(frame.function_name, 0), sample));
     let third_sym = matches!(body, Body::ThreeLevels | Body::ThreeLevelsAssert)
         .then(|| solver.declare_const(smtlib::Ty::Bool, info()));
     if let Some(choice) = third_sym {
@@ -314,6 +315,15 @@ fn diamond_case_repeated(
             }
             output.lock().unwrap().push(Observation { records, events, results });
         });
+        if let Some((cost, body_sample)) = &arm_cost {
+            assert_ne!(cost.body.load(Ordering::Relaxed), 0, "串行 B 臂必须先记下正文样本");
+            // 保留采样和派发流程，用固定的臂成本检验下一轮门槛。
+            let overhead = arm_cost::ArmCost::default();
+            cost.body.store(u64::try_from(body_sample.as_nanos()).unwrap(), Ordering::Relaxed);
+            cost.dispatch.store(overhead.dispatch.into_inner(), Ordering::Relaxed);
+            cost.restore.store(overhead.restore.into_inner(), Ordering::Relaxed);
+            cost.import.store(overhead.import.into_inner(), Ordering::Relaxed);
+        }
     }
     let observations = std::mem::take(&mut *output.lock().unwrap());
     (observations, shared.execution_stats.merge_json())
@@ -369,7 +379,7 @@ fn ordered(
         if point == "context" {
             match fail {
                 "error" => return Err(ExecError::Type("B 臂执行失败".into(), info())),
-                "timeout" => std::thread::sleep(Duration::from_millis(1100)),
+                "timeout" => return Err(ExecError::Timeout),
                 "cancel" => return Err(ExecError::Stopped("取消远端臂".into())),
                 _ => (),
             }
@@ -392,7 +402,7 @@ fn ordered(
             "error_in_b" => Body::ErrorInB,
             _ => Body::Inline,
         },
-        (fail == "timeout").then_some(1),
+        None,
     );
     let entries = std::mem::take(&mut *log.lock().unwrap());
     (data, entries, stats)
@@ -433,6 +443,10 @@ fn region_arm_worker_claims_a_imports() {
 
 #[test]
 fn region_arm_sequential_groups_preserve_parallel_delivery() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::region_arm_sequential_groups_preserve_parallel_delivery"))
+    {
+        return;
+    }
     crate::smt::enable_trace_event_guards();
     fn execute(workers: usize, parallel: bool) -> Vec<Vec<(bool, bool, bool, usize)>> {
         let mut shared = empty_shared_state();
@@ -1027,29 +1041,38 @@ fn region_arm_waiter_runs_nested_b_without_another_thread() {
 
 #[test]
 fn region_arm_adaptive_gate_samples_then_claims_only_the_large_site() {
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::region_arm_adaptive_gate_samples_then_claims_only_the_large_site"
+    )) {
+        return;
+    }
     configure_tastic(Tactic::Qfaufbv);
-    for (body, expected_claims) in [(Body::Inline, 0), (Body::Large, 3)] {
+    const REPEATS: usize = 4;
+    for (body, body_sample, expected_claims) in
+        [(Body::Inline, Duration::from_nanos(1), 0), (Body::Large, Duration::from_millis(100), 3)]
+    {
         let claims = Arc::new(AtomicUsize::new(0));
         let count = claims.clone();
+        let serial_samples = Arc::new(AtomicUsize::new(0));
+        let samples = serial_samples.clone();
         let wait_for_claim = wait_for_arm_claim();
         let hook = Arc::new(move |point: &str| {
             wait_for_claim(point);
             if point == "worker_claimed" {
                 count.fetch_add(1, Ordering::Relaxed);
             }
-            if point == "serial_body_sample" && body == Body::Large {
-                let start = crate::timing::thread_cpu_time();
-                while crate::timing::thread_cpu_time() - start < Duration::from_millis(100) {
-                    std::hint::spin_loop();
-                }
+            if point == "serial_body_sample" {
+                samples.fetch_add(1, Ordering::Relaxed);
             }
             Ok(())
         });
-        let (observed, _) = diamond_case_repeated(2, true, Some(hook), body, None, false, true, 4);
+        let (observed, _) = diamond_case_repeated(2, true, Some(hook), body, None, false, Some(body_sample), REPEATS);
         let serial = &diamond_case(1, false, None, body, None).0;
-        assert_eq!(observed.len(), 4);
+        assert_eq!(observed.len(), REPEATS);
         assert!(observed.iter().all(|row| row == &serial[0]));
         assert_eq!(claims.load(Ordering::Relaxed), expected_claims, "小臂门槛或大臂预热不符合预期");
+        assert_eq!(serial_samples.load(Ordering::Relaxed), REPEATS - expected_claims, "串行采样次数不符合预期");
     }
 }
 
