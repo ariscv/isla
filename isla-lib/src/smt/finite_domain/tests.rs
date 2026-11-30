@@ -307,13 +307,13 @@ fn projection_slices_definitions_and_assertions_by_anchor() {
         assert_eq!(solver.project_order_guard(&guard, &prefix, &mut projected, None), Some(n <= 6));
         assert_eq!(projected[&widened], Some(bits64(n / 2, 8)));
         let mut sliced = HashMap::from([(source, Some(candidate.clone()))]);
-        let mut dependencies = HashMap::from([(source, true)]);
+        let dependencies = prefix.affected_definitions([source]);
         PROJECT_DEFINITION_VISITS.set(0);
         assert_eq!(
-            solver.project_finite_definition_with_dependencies(target, &prefix, &mut sliced, Some(&mut dependencies)),
+            solver.project_finite_definition_with_dependencies(target, &prefix, &mut sliced, Some(&dependencies)),
             projected[&target],
         );
-        assert_eq!(solver.project_order_guard(&guard, &prefix, &mut sliced, Some(&mut dependencies)), Some(n <= 6));
+        assert_eq!(solver.project_order_guard(&guard, &prefix, &mut sliced, Some(&dependencies)), Some(n <= 6));
         assert_eq!(sliced[&widened], projected[&widened]);
         assert_eq!(PROJECT_DEFINITION_VISITS.get(), 3, "活动比较只额外展开位宽转换");
         PROJECT_DEFINITION_VISITS.set(0);
@@ -351,14 +351,9 @@ fn projection_handles_5000_definitions_on_a_small_stack() {
             assert_eq!(solver.project_finite_definition(tail, &prefix, &mut projected), Some(bits64(5042, 16)));
             assert_eq!(projected.len(), 5001);
             projected.retain(|sym, _| *sym == anchor);
-            let mut dependencies = HashMap::from([(anchor, true)]);
+            let dependencies = prefix.affected_definitions([anchor]);
             assert_eq!(
-                solver.project_finite_definition_with_dependencies(
-                    tail,
-                    &prefix,
-                    &mut projected,
-                    Some(&mut dependencies)
-                ),
+                solver.project_finite_definition_with_dependencies(tail, &prefix, &mut projected, Some(&dependencies)),
                 Some(bits64(5042, 16)),
             );
             assert_eq!(dependencies.len(), 5001);
@@ -1158,8 +1153,8 @@ fn joint_definition_dependencies_follow_rollback() {
         let abbreviation = solver.abbreviate_value(reused, loc).unwrap();
         solver.assert(not(equal(abbreviation, 3)));
         let prefix = PathConditions::new(&solver).unwrap();
-        let mut dependencies = HashMap::from([(x, true)]);
-        assert_eq!(definition_uses_input(abbreviation, &prefix, &mut dependencies), rejected);
+        let dependencies = prefix.affected_definitions([x]);
+        assert_eq!(dependencies.contains(&abbreviation), rejected);
         let mut values = Vec::new();
         solver
             .combined_values(&prefix, &Var(x), |mut value, _| {
@@ -2074,4 +2069,24 @@ fn indexed_bounds_match_ordered_full_scan_after_wrapping_and_late_abbreviations(
     check(&solver);
     let replay = Solver::from_checkpoint(&ctx, checkpoint(&mut solver));
     check(&replay);
+}
+
+#[test]
+fn late_source_dependency_walk_skips_unrelated_definitions() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let mut unrelated = solver.declare_bitvector(8, info);
+    for _ in 0..128 {
+        unrelated = solver.define_bitvector(Exp::Bvadd(Box::new(Exp::Var(unrelated)), Box::new(bits64(1, 8))), info);
+    }
+    let source = solver.declare_bitvector(8, info);
+    let dependent =
+        solver.define_bitvector(Exp::Bvadd(Box::new(Exp::Var(source)), Box::new(Exp::Var(unrelated))), info);
+    let prefix = PathConditions::new(&solver).unwrap();
+    let affected = prefix.affected_definitions([source]);
+    assert!(affected.contains(&dependent));
+    assert!(!affected.contains(&unrelated));
+    assert_eq!(affected.len(), 2, "只需登记输入和消费该输入的定义");
 }

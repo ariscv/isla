@@ -943,12 +943,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     .chain(fixed_indices.iter().map(|(&anchor, &i)| (i, anchor))),
             );
             // 原始定义也可能含有被 Z3 化简消去的锚点，须同时检查两个表达式图。
-            let mut source_dependencies = HashMap::new();
-            for &index in &reachable {
-                if let Some(sym) = graph.state.inputs[index].symbol {
-                    source_dependencies.insert(sym, true);
-                }
-            }
+            let mut source_dependencies = None;
             let mut relevant_facts = Vec::new();
             for (exp, ast, is_guard) in &facts {
                 let exp = exp.as_ref();
@@ -957,7 +952,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let inputs = direct_inputs(exp);
                 let depends = !stage1
                     || mask != 0
-                    || inputs.iter().any(|&sym| definition_uses_input(sym, prefix, &mut source_dependencies));
+                    || inputs.iter().any(|sym| {
+                        source_dependencies
+                            .get_or_insert_with(|| {
+                                prefix.affected_definitions(
+                                    reachable.iter().filter_map(|&i| graph.state.inputs[i].symbol),
+                                )
+                            })
+                            .contains(sym)
+                    });
                 if !depends && !batch_refutation {
                     match prefix.index.rewrites.for_assertion(is_guard).simplified(ast.clone()).0 {
                         Some(true) => continue,
@@ -986,7 +989,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             // 同一组已赋值符号的依赖只取决于原定义，与具体值无关。只在当前证明内
             // 复用最近一组符号的判定，定义版本或活动前缀变化后会重新初始化。
             let mut last_inputs = Vec::new();
-            let mut candidate_dependencies = HashMap::new();
+            let mut candidate_dependencies = None;
             let mut subgraphs = rewrites::SubgraphRewrites::new(self.ctx);
             let completed = graph.visit(&root, None, |value, stack, assignments, evaluated| {
                 // 此组合已无法满足目标，路径约束只会继续缩小可行域。
@@ -1057,8 +1060,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let mut assigned_inputs: Vec<_> = projected.keys().copied().collect();
                 assigned_inputs.sort_unstable_by_key(|sym| sym.as_u32());
                 if assigned_inputs != last_inputs {
-                    candidate_dependencies.clear();
-                    candidate_dependencies.extend(assigned_inputs.iter().map(|&sym| (sym, true)));
+                    candidate_dependencies = None;
                     last_inputs = assigned_inputs;
                 }
                 let mut residual = Ast::mk_bool(self.ctx, true);
@@ -1126,9 +1128,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             *depends
                                 && !last_inputs.is_empty()
                                 && (is_guard
-                                    || inputs
-                                        .iter()
-                                        .any(|&sym| definition_uses_input(sym, prefix, &mut candidate_dependencies)))
+                                    || inputs.iter().any(|&sym| {
+                                        candidate_dependencies
+                                            .get_or_insert_with(|| {
+                                                prefix.affected_definitions(last_inputs.iter().copied())
+                                            })
+                                            .contains(&sym)
+                                    }))
                         }) {
                             #[cfg(test)]
                             JOINT_SOURCE_VISITS.set(JOINT_SOURCE_VISITS.get() + usize::from(!is_guard));
@@ -1142,7 +1148,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                             sym,
                                             prefix,
                                             &mut projected,
-                                            Some(&mut candidate_dependencies),
+                                            Some(candidate_dependencies.get_or_insert_with(|| {
+                                                prefix.affected_definitions(last_inputs.iter().copied())
+                                            })),
                                         )
                                         .is_some(),
                                 };

@@ -94,41 +94,6 @@ fn direct_inputs(exp: &Exp<Sym>) -> Box<[Sym]> {
         .collect()
 }
 
-/// 赋值的符号在表中预置为真。只在原始定义上查找指向这些符号的依赖。
-fn definition_uses_input<B: BV>(sym: Sym, prefix: &PathConditions<'_, B>, memo: &mut HashMap<Sym, bool>) -> bool {
-    if let Some(&depends) = memo.get(&sym) {
-        return depends;
-    }
-    enum Step<'a> {
-        Visit(Sym),
-        Resolve(Sym, &'a [Sym]),
-    }
-    let mut pending = vec![Step::Visit(sym)];
-    let mut visiting = HashSet::new();
-    while let Some(step) = pending.pop() {
-        match step {
-            Step::Visit(current) => {
-                if memo.contains_key(&current) {
-                    continue;
-                }
-                let Some(inputs) = prefix.definition_inputs(current) else {
-                    memo.insert(current, false);
-                    continue;
-                };
-                assert!(visiting.insert(current), "有限域投影的定义链含环：{current:?}");
-                let resolve = pending.len();
-                pending.extend(inputs.iter().filter(|input| !memo.contains_key(*input)).copied().map(Step::Visit));
-                pending.insert(resolve, Step::Resolve(current, inputs));
-            }
-            Step::Resolve(current, inputs) => {
-                memo.insert(current, inputs.iter().any(|input| memo[input]));
-                visiting.remove(&current);
-            }
-        }
-    }
-    memo[&sym]
-}
-
 fn implies_equality<B: BV>(
     guard: &Exp<Sym>,
     lhs: &Exp<Sym>,
@@ -845,7 +810,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         sym: Sym,
         prefix: &PathConditions<'_, B>,
         projected: &mut HashMap<Sym, Option<Exp<Sym>>>,
-        mut dependencies: Option<&mut HashMap<Sym, bool>>,
+        dependencies: Option<&ahash::AHashSet<Sym>>,
     ) -> Option<Exp<Sym>> {
         if let Some(value) = projected.get(&sym) {
             return value.clone();
@@ -862,7 +827,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     if projected.contains_key(&current) {
                         continue;
                     }
-                    if dependencies.as_deref_mut().is_some_and(|memo| !definition_uses_input(current, prefix, memo)) {
+                    if dependencies.is_some_and(|affected| !affected.contains(&current)) {
                         projected.insert(current, None);
                         continue;
                     }
@@ -964,7 +929,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         guard: &Exp<Sym>,
         prefix: &PathConditions<'_, B>,
         projected: &mut HashMap<Sym, Option<Exp<Sym>>>,
-        mut dependencies: Option<&mut HashMap<Sym, bool>>,
+        dependencies: Option<&ahash::AHashSet<Sym>>,
     ) -> Option<bool> {
         use Exp::*;
         let mut atom = resolve(guard, prefix);
@@ -993,7 +958,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     operand = *sym;
                 }
                 let value = if matches!(projected.get(&operand), Some(Some(_))) {
-                    self.project_finite_definition_with_dependencies(*v, prefix, projected, dependencies.as_deref_mut())
+                    self.project_finite_definition_with_dependencies(*v, prefix, projected, dependencies)
                 } else {
                     None
                 };
@@ -1137,7 +1102,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 None if !free => {
                     let mut projected = HashMap::from([(source, Some(candidate))]);
                     let definition_dependencies =
-                        definition_dependencies.get_or_insert_with(|| HashMap::from([(source, true)]));
+                        definition_dependencies.get_or_insert_with(|| prefix.affected_definitions([source]));
                     let Some(value) = self.project_finite_definition_with_dependencies(
                         target,
                         prefix,
@@ -1160,10 +1125,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         prefix
                             .assertions()
                             .filter(|assertion| {
-                                assertion
-                                    .variables()
-                                    .into_iter()
-                                    .any(|sym| definition_uses_input(sym, prefix, definition_dependencies))
+                                assertion.variables().into_iter().any(|sym| definition_dependencies.contains(&sym))
                             })
                             .collect::<Vec<_>>()
                     });
