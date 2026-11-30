@@ -104,6 +104,7 @@ pub(in crate::smt) struct PrefixIndex<'ctx> {
     pub(super) layouts: HashMap<Sym, ScalarLayout>,
     symbols: ahash::AHashMap<Sym, Position>,
     definition_inputs: ahash::AHashMap<Sym, Box<[Sym]>>,
+    definition_users: ahash::AHashMap<Sym, Vec<Sym>>,
     abbreviations: HashMap<Sym, Position>,
     symbol_upper_bounds: RefCell<HashMap<Sym, ScalarUpperBound>>,
     rebindings: usize,
@@ -279,6 +280,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             layouts: Default::default(),
             symbols: Default::default(),
             definition_inputs: Default::default(),
+            definition_users: Default::default(),
             abbreviations: Default::default(),
             symbol_upper_bounds: Default::default(),
             rebindings: 0,
@@ -309,6 +311,24 @@ impl<'ctx> PrefixIndex<'ctx> {
         (&self.choice_guards, (assertions, self.choice_binding_revision))
     }
 
+    fn record_inputs(&mut self, output: Sym, exp: &Exp<Sym>) {
+        let inputs = direct_inputs(exp);
+        for &input in &inputs {
+            self.definition_users.entry(input).or_default().push(output);
+        }
+        assert!(self.definition_inputs.insert(output, inputs).is_none());
+    }
+
+    fn remove_inputs(&mut self, output: Sym) {
+        for input in self.definition_inputs.remove(&output).expect("定义必须已登记直接输入") {
+            let users = self.definition_users.get_mut(&input).unwrap();
+            assert_eq!(users.pop(), Some(output), "定义须按相反顺序撤销");
+            if users.is_empty() {
+                self.definition_users.remove(&input);
+            }
+        }
+    }
+
     pub(in crate::smt) fn push<B: BV>(
         &mut self,
         segment: usize,
@@ -324,7 +344,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             if let std::collections::hash_map::Entry::Vacant(entry) = self.symbols.entry(sym) {
                 entry.insert(position);
                 if let Event::Smt(Def::DefineConst(_, exp), ..) = event {
-                    assert!(self.definition_inputs.insert(sym, direct_inputs(exp)).is_none());
+                    self.record_inputs(sym, exp);
                 }
                 if super::scalar::enabled() {
                     let layout = match event {
@@ -377,7 +397,7 @@ impl<'ctx> PrefixIndex<'ctx> {
                 }
                 assert!(self.abbreviations.insert(symbol, position).is_none());
                 if attrs.is_value_abbreviation() {
-                    assert!(self.definition_inputs.insert(symbol, direct_inputs(value)).is_none());
+                    self.record_inputs(symbol, value);
                 }
             }
             // 缓冲断言可能在提交时套上臂守卫。只登记已发布的公式。
@@ -453,7 +473,7 @@ impl<'ctx> PrefixIndex<'ctx> {
                     self.abbreviations.remove(&symbol);
                     self.guard_shapes.remove(&symbol);
                     if attrs.is_value_abbreviation() {
-                        self.definition_inputs.remove(&symbol).expect("值缩写必须已登记直接输入");
+                        self.remove_inputs(symbol);
                         removed_binding = true;
                     }
                 }
@@ -467,7 +487,7 @@ impl<'ctx> PrefixIndex<'ctx> {
                 if first == Position(segment, index) {
                     self.symbols.remove(&sym);
                     if matches!(event, Event::Smt(Def::DefineConst(..), ..)) {
-                        self.definition_inputs.remove(&sym).expect("定义必须已登记直接输入");
+                        self.remove_inputs(sym);
                     }
                     if !publishing {
                         self.joined_choices.remove(&sym);
@@ -692,6 +712,8 @@ impl<'ctx> PrefixIndex<'ctx> {
                 })
                 .sum::<usize>()
             + map_bytes::<Sym, Position>(self.symbols.capacity())
+            + map_bytes::<Sym, Vec<Sym>>(self.definition_users.capacity())
+            + self.definition_users.values().map(|users| users.capacity() * size_of::<Sym>()).sum::<usize>()
             + map_bytes::<Sym, Box<[Sym]>>(self.definition_inputs.capacity())
             + self.definition_inputs.values().map(|inputs| std::mem::size_of_val(&**inputs)).sum::<usize>()
             + map_bytes::<Sym, ScalarUpperBound>(self.symbol_upper_bounds.borrow().capacity())
@@ -767,6 +789,20 @@ impl<'a, B: BV> PathConditions<'a, B> {
     pub(super) fn known_choice(&self, solver: &Solver<'_, B>, guard: &Exp<Sym>) -> Option<bool> {
         let mut facts = self.index.arm_facts.borrow_mut();
         facts.choice(guard, solver, self)
+    }
+
+    /// 赋值只会影响原始定义图中可从这些输入到达的消费方。
+    pub(super) fn affected_definitions(&self, inputs: impl IntoIterator<Item = Sym>) -> ahash::AHashSet<Sym> {
+        let mut affected = ahash::AHashSet::default();
+        let mut pending: Vec<_> = inputs.into_iter().collect();
+        while let Some(sym) = pending.pop() {
+            if affected.insert(sym) {
+                if let Some(users) = self.index.definition_users.get(&sym) {
+                    pending.extend(users.iter().copied());
+                }
+            }
+        }
+        affected
     }
 
     pub(super) fn definition_inputs(&self, sym: Sym) -> Option<&'a [Sym]> {
