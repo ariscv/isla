@@ -2,6 +2,53 @@
 use super::*;
 use prefix_index::ProjectionAsts;
 
+/// 每个原生子项第一次出现在第几条可见普通断言中。已登记断言的根保活其子项。
+#[derive(Default)]
+pub(super) struct FirstOccurrence {
+    pub(super) nodes: ahash::AHashMap<Z3_ast, usize>,
+    indexed: usize,
+    opaque: Option<usize>,
+}
+
+impl FirstOccurrence {
+    pub(super) fn first_possible(
+        &mut self,
+        anchor: &Ast,
+        visible: &[usize],
+        assertions: &[Option<Z3_ast>],
+    ) -> Option<usize> {
+        let z3 = anchor.ctx.z3_ctx;
+        let mut pending = Vec::new();
+        for (position, &index) in visible.iter().enumerate().skip(self.indexed) {
+            pending.push(assertions[index].expect("可见普通断言必须已翻译"));
+            while let Some(node) = pending.pop() {
+                if stopping() {
+                    // 即使稍后恢复，也不能把半棵树当作已经完整登记。
+                    *self = Self::default();
+                    return None;
+                }
+                let std::collections::hash_map::Entry::Vacant(entry) = self.nodes.entry(node) else { continue };
+                entry.insert(position);
+                unsafe {
+                    match Z3_get_ast_kind(z3, node) {
+                        AstKind::Numeral | AstKind::Var => (),
+                        AstKind::App => {
+                            let app = Z3_to_app(z3, node);
+                            pending.extend((0..Z3_get_app_num_args(z3, app)).map(|i| Z3_get_app_arg(z3, app, i)));
+                        }
+                        _ => {
+                            // 绑定器内可能含锚点，由原有代入检查处理。
+                            self.opaque.get_or_insert(position);
+                        }
+                    }
+                }
+            }
+        }
+        self.indexed = visible.len();
+        Some(self.nodes.get(&anchor.z3_ast).copied().unwrap_or(self.indexed).min(self.opaque.unwrap_or(self.indexed)))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct AnchorProjection {
     dependencies: HashMap<Z3_ast, bool>,

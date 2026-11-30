@@ -135,8 +135,14 @@ pub(super) struct ProjectionCache {
     pub(super) active: ProjectionLayer,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ORDINARY_ANCHOR_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Default)]
 pub(super) struct ProjectionLayer {
+    first: projection::FirstOccurrence,
     pub(super) anchors: HashMap<Z3_ast, AnchorFacts>,
 }
 
@@ -541,6 +547,7 @@ impl<'ctx> PrefixIndex<'ctx> {
         cache.complete_assertions = cache.complete_assertions.min(preserve);
         cache.visible_assertions.truncate(cache.visible_assertions.partition_point(|&index| index < preserve));
         if preserve < cache.assertions.len() {
+            cache.ordinary.first = Default::default();
             for facts in cache.ordinary.anchors.values_mut() {
                 // 依赖索引含有被删根的子节点，先丢掉裸指针再释放根引用。
                 facts.projection = AnchorProjection::default();
@@ -650,7 +657,8 @@ impl<'ctx> PrefixIndex<'ctx> {
             + [&cache.ordinary, &cache.active]
                 .into_iter()
                 .map(|layer| {
-                    map_bytes::<Z3_ast, AnchorFacts>(layer.anchors.capacity())
+                    map_bytes::<Z3_ast, usize>(layer.first.nodes.capacity())
+                        + map_bytes::<Z3_ast, AnchorFacts>(layer.anchors.capacity())
                         + layer
                             .anchors
                             .values()
@@ -942,6 +950,12 @@ impl<'a, B: BV> PathConditions<'a, B> {
                 Some(BranchCheck::Checked(count)) => *count,
                 None => 0,
             };
+            if !is_guard && facts.indexed < visible_assertions.len() {
+                let Some(first) = layer.first.first_possible(anchor, visible_assertions, assertions) else {
+                    return false;
+                };
+                facts.indexed = facts.indexed.max(first);
+            }
             let mut independent = HashSet::new();
             let keys = visible_assertions
                 .iter()
@@ -950,6 +964,10 @@ impl<'a, B: BV> PathConditions<'a, B> {
                 .map(|index| (index, assertions[index].unwrap()))
                 .chain(guards.iter().copied().enumerate().filter(|_| is_guard));
             for (index, key) in keys.skip(facts.indexed) {
+                #[cfg(test)]
+                if !is_guard {
+                    ORDINARY_ANCHOR_CHECKS.set(ORDINARY_ANCHOR_CHECKS.get() + 1);
+                }
                 let Some(related) = facts.projection.contains_anchor(key, anchor, value, &mut independent) else {
                     return false;
                 };
