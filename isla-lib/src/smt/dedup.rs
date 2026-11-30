@@ -83,7 +83,8 @@ impl<B: BV> Solver<'_, B> {
             // 分支可行性必须完整判定；仅复用复杂查询策略，不复用可选常量证明预算。
             self.check_sat_with_strategy(exp, info, query::QueryPurpose::BranchFeasibility)
         } else if self.transaction_depth() == 0 {
-            let result = self.check_sat_with_strategy(predicate, info, query::QueryPurpose::EntryBranchFeasibility);
+            let purpose = query::QueryPurpose::EntryBranchFeasibility { projected: projected.is_some() };
+            let result = self.check_sat_with_strategy(predicate, info, purpose);
             if projected.is_some() && result == Sat {
                 self.knowledge.literal = literal(exp);
             }

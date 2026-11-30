@@ -4232,10 +4232,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         target: Option<Ast<'ctx>>,
     ) -> SmtResult {
         let label = match purpose {
-            query::QueryPurpose::General | query::QueryPurpose::EntryBranchFeasibility => "general",
+            query::QueryPurpose::General | query::QueryPurpose::EntryBranchFeasibility { .. } => "general",
             query::QueryPurpose::RangeProof => "range_proof",
             query::QueryPurpose::BooleanProof => "boolean_proof",
             query::QueryPurpose::BranchFeasibility => "branch_feasibility",
+            query::QueryPurpose::RegionPrefixFeasibility => "prefix_group_certification",
         };
         if self.no_smt() && !matches!(purpose, query::QueryPurpose::BooleanProof) {
             return Error(self.no_smt_cannot_continue("mandatory_query", info));
@@ -4331,7 +4332,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assumptions.push(ast.z3_ast);
         if self.witness_fast_sat(
             &assumptions,
-            matches!(purpose, query::QueryPurpose::EntryBranchFeasibility),
+            matches!(purpose, query::QueryPurpose::EntryBranchFeasibility { .. }),
             info,
             SmtOperation::CheckSatAssuming,
         ) {
@@ -4339,7 +4340,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return Sat;
         }
-        if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility) {
+        if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility { .. }) {
             if let Some(result) = self.check_delivered_branch(&ast, &assumptions, exp, info) {
                 if result == Sat {
                     self.knowledge.literal = dedup::literal(exp);
@@ -4348,9 +4349,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return result;
             }
         }
-        let query = if let Some(limit) = proof_limit {
+        // 前缀组守卫和投影后的标签条件需要同时化简历史断言。首次普通查询
+        // 允许 default 策略处理整式，活动臂和缓冲断言一并装入新求解器。
+        let fresh_guarded_query = matches!(
+            purpose,
+            query::QueryPurpose::RegionPrefixFeasibility
+                | query::QueryPurpose::EntryBranchFeasibility { projected: true },
+        ) && SMT_CONFIG.get().unwrap().tactic == Tactic::Default
+            && !self.incremental_checks;
+        let query = if proof_limit.is_some() || fresh_guarded_query {
             let setup = WorkTimer::start(WorkKind::QuerySetup);
-            let query = self.independent_query(&assumptions, Some(limit));
+            let query = self.independent_query(&assumptions, proof_limit);
             drop(setup);
             query
         } else {

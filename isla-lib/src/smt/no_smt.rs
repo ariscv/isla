@@ -48,7 +48,8 @@ impl<B: BV> Solver<'_, B> {
 
     pub(crate) fn check_region_prefix_candidate(&mut self, guard: &Exp<Sym>, info: SourceLoc) -> SmtResult {
         self.with_region_resume_queries(|solver| {
-            solver.check_candidate_sat_with(guard, info).expect("区域前缀必须经过求解器认证")
+            assert!(solver.validates_candidates(), "区域前缀必须经过求解器认证");
+            solver.check_sat_with_strategy(guard, info, query::QueryPurpose::RegionPrefixFeasibility)
         })
     }
 

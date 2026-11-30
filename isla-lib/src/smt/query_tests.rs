@@ -1034,3 +1034,67 @@ fn delivered_slice_model_is_rechecked_against_the_current_branch_prefix() {
         }
     });
 }
+
+#[test]
+fn guarded_feasibility_prefix_checks_published_buffered_and_active_conditions() {
+    in_default_process("guarded_feasibility_prefix_checks_published_buffered_and_active_conditions", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let published = Var(solver.declare_const(Ty::Bool, info));
+        let buffered = Var(solver.declare_const(Ty::Bool, info));
+        let active = Var(solver.declare_const(Ty::Bool, info));
+        let free = Var(solver.declare_const(Ty::Bool, info));
+        let opposite = |term: &Exp<Sym>| Not(Box::new(term.clone()));
+        solver.assert(published.clone());
+        let tx = solver.start_transaction();
+        solver.assert(buffered.clone());
+        solver.with_transaction_condition(&active, |solver| {
+            solver.with_deferred_region_queries(|solver| {
+                for term in [&published, &buffered, &active] {
+                    assert_eq!(solver.check_region_prefix_candidate(&opposite(term), info), Unsat);
+                }
+                assert_eq!(solver.check_region_prefix_candidate(&free, info), Sat);
+                assert_eq!(z3_timeout::last_solver_query().1, 0, "前缀认证用完整快照的首次普通查询");
+                for term in [&published, &buffered, &active, &free] {
+                    assert_eq!(solver.cached_bool_value(term).unwrap(), Some(true));
+                }
+            });
+        });
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.check_sat_with(&opposite(&buffered), info), Sat);
+        assert_eq!(solver.check_sat_with(&opposite(&published), info), Unsat);
+    });
+}
+
+#[test]
+fn guarded_feasibility_projected_constructor_after_acyclic_delivery() {
+    in_default_process("guarded_feasibility_projected_constructor_after_acyclic_delivery", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let first = Name::from_u32(1);
+        let second = Name::from_u32(2);
+        let selector = solver.declare_const(Ty::Bool, info);
+        let guard = Var(selector);
+        solver.start_transaction();
+        let tag = solver.fresh();
+        solver.add_join_definition(
+            Def::DefineConst(tag, Ite(Box::new(guard.clone()), Box::new(first.to_smt()), Box::new(second.to_smt()))),
+            true,
+            info,
+        );
+        solver.commit_transaction();
+        let mismatch = Var(solver.define_ctor_mismatch(tag, first, info));
+        assert_eq!(solver.project_ctor_branch(&mismatch, info), Some(Not(Box::new(guard.clone()))));
+
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&mismatch, info, false), Some(Sat));
+        assert_eq!(z3_timeout::test_query_count() - before, 1);
+        assert_eq!(z3_timeout::last_solver_query().1, 0, "无环汇合后的标签查询使用完整快照");
+        assert_eq!(solver.cached_bool_value(&guard).unwrap(), Some(false));
+        assert_eq!(solver.check_sat_with_for_branch(&Not(Box::new(mismatch.clone())), info, false), Some(Sat));
+        solver.assert(guard);
+        assert_eq!(solver.check_sat_with_for_branch(&mismatch, info, false), Some(Unsat));
+    });
+}
