@@ -623,3 +623,27 @@ fn joint_rewrites_keep_shared_descendants_across_the_old_cache_limit() {
     let unique = 2 * leaf_count as usize - 1 + roots.len();
     assert_eq!(SUBGRAPH_REBUILDS.get(), unique, "同一证明内每个唯一键只重算一次");
 }
+
+#[test]
+fn new_anchor_skips_the_independent_ordinary_prefix() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let old = solver.declare_bitvector(8, info);
+    let new = solver.declare_bitvector(8, info);
+    for i in 0..64 {
+        solver.assert(Or(Box::new(eq(old, i)), Box::new(allowed(old))));
+    }
+    let check = |solver: &Solver<'_, B64>, anchor, value| {
+        let prefix = PathConditions::new(solver).unwrap();
+        prefix.excludes_branch_candidate(solver, &solver.translate_exp(&Var(anchor)), &Ast::mk_bv_u64(&ctx, 8, value))
+    };
+    assert!(!check(&solver, old, 1));
+    let inner = solver.start_transaction();
+    solver.assert(eq(new, 7));
+    super::prefix_index::ORDINARY_ANCHOR_CHECKS.set(0);
+    assert!(check(&solver, new, 8));
+    assert_eq!(super::prefix_index::ORDINARY_ANCHOR_CHECKS.get(), 1, "新锚点只出现在最后一条普通断言中");
+    solver.rollback_transaction(inner);
+    assert!(!check(&solver, new, 8));
+}
