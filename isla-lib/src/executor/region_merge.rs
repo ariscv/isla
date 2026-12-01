@@ -113,7 +113,8 @@ pub(super) struct RegionExecution {
     pub(super) wave_stop: Option<WaveStop>,
     pub(super) continuation_pc: Option<usize>,
     pub(super) ordinary_effect_exits: bool,
-    pub(super) ordinary_effect: Option<ExecError>,
+    pub(super) ordinary_effect: Option<ordinary_effect::Frontier>,
+    pub(super) terminal_exits: bool,
 }
 
 #[derive(Clone)]
@@ -621,15 +622,15 @@ pub(super) fn preflight<B: BV>(
     frame: &mut LocalFrame<B>,
     state: &TaskState<B>,
     shared: &SharedState<B>,
-) -> Result<(), ExecError> {
+) -> Result<bool, ExecError> {
     if frame.region_execution.is_none() {
-        return Ok(());
+        return Ok(false);
     }
     if frame.region_execution.as_ref().unwrap().ordinary_effect_exits
         && ordinary_effect::is_interrupt(&frame.instrs[frame.pc], state, shared)
     {
         // 触发的复位已从区域交回普通执行，留在本臂的调用只返回 false。
-        return Ok(());
+        return Ok(false);
     }
     let ordered_events = state.execution_limits.as_ref().is_some_and(|limits| limits.ordered_events);
     let instruction = &frame.instrs[frame.pc];
@@ -681,6 +682,11 @@ pub(super) fn preflight<B: BV>(
                     .get_or_init(|| super::region_summary::filtered_terminal_calls(shared, summaries, limits))
                     .contains(callee)
             {
+                if frame.region_execution.as_ref().unwrap().terminal_exits {
+                    frame.region_execution.as_mut().unwrap().ordinary_effect =
+                        Some(ordinary_effect::Frontier::Terminal);
+                    return Ok(true);
+                }
                 return Err(reject(frame, SpeculativeRejectReason::RegionEscaped));
             }
         }
@@ -716,7 +722,7 @@ pub(super) fn preflight<B: BV>(
     ) {
         return Err(rejection.error(frame, RejectionStage::ArmExecution));
     }
-    Ok(())
+    Ok(false)
 }
 
 fn function_regions<B: BV>(
@@ -1717,6 +1723,7 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
                     .execution_limits
                     .as_ref()
                     .and_then(|limits| limits.max_region_fragments)
+        terminal_exits: false,
                     .map(|limit| Arc::new(AtomicUsize::new(limit - 1)))
             },
             |execution| execution.additional_fragments.clone(),
@@ -2176,6 +2183,12 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         loop_control::try_shared_prefix(tid, task_id, fraction, timeout, stop, &mut base, retry, state, shared, solver)?
     } else {
         None
+    base.region_execution.as_mut().unwrap().terminal_exits = mode == MergeMode::Adaptive
+        && !state.execution_limits.as_ref().unwrap().ordered_events
+        && consumer.is_none()
+        && catcher.is_none()
+        && !region.has_back_edge
+        && frame.region_execution.as_ref().is_none_or(|parent| parent.terminal_exits);
     };
     let mut arms = [Vec::new(), Vec::new()];
     let mut ready = ReadyFragments::new(state);

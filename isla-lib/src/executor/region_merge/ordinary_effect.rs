@@ -2,6 +2,12 @@
 use super::*;
 use smtlib::Exp::{Eq, Not, Var};
 
+#[derive(Clone)]
+pub(in crate::executor) enum Frontier {
+    Callback(ExecError),
+    Terminal,
+}
+
 pub(in crate::executor) fn is_interrupt<B: BV>(
     instruction: &Instr<Name, B>,
     state: &TaskState<B>,
@@ -89,7 +95,7 @@ fn suspend<B: BV>(frame: &mut LocalFrame<B>, reason: SpeculativeRejectReason) ->
     } else {
         reject(frame, reason)
     };
-    frame.region_execution.as_mut().unwrap().ordinary_effect = Some(error);
+    frame.region_execution.as_mut().unwrap().ordinary_effect = Some(Frontier::Callback(error));
     Run::Suspended
 }
 
@@ -107,7 +113,16 @@ pub(super) fn finish<'ir, B: BV>(
 ) -> Result<RegionResult, ExecError> {
     let (mut effects, normal): (Vec<_>, Vec<_>) =
         arms.into_iter().flatten().partition(|arm| arm.region_execution.as_ref().unwrap().ordinary_effect.is_some());
-    let first_reason = effects[0].region_execution.as_ref().unwrap().ordinary_effect.clone().unwrap();
+    let first_reason =
+        effects.iter().find_map(|arm| match arm.region_execution.as_ref()?.ordinary_effect.as_ref()? {
+            Frontier::Callback(reason) => Some(reason.clone()),
+            Frontier::Terminal => None,
+        });
+    if frame.region_execution.is_none() && first_reason.is_none() {
+        for arm in &mut effects {
+            record_projected_arrival(arm, base, region, solver, info);
+        }
+    }
     if !normal.is_empty() {
         let guard = loop_exit_guard(&normal);
         let condition = solver.define_const(guard.clone(), info);
@@ -144,10 +159,14 @@ pub(super) fn finish<'ir, B: BV>(
         group.region_execution = frame.region_execution.clone();
         group.speculation_mode = frame.speculation_mode;
         if let Some(parent) = &mut group.region_execution {
-            assert!(parent.ordinary_effect_exits, "父区域必须支持普通回调交付");
+            debug_assert!(match &effect {
+                Some(Frontier::Callback(_)) => parent.ordinary_effect_exits,
+                Some(Frontier::Terminal) => parent.terminal_exits,
+                None => true,
+            });
             parent.ordinary_effect = effect;
         }
     }
     frame.region_arrivals = effects;
-    Ok(RegionResult::VerifiedPrefix(first_reason))
+    Ok(first_reason.map_or(RegionResult::GuardedExits, RegionResult::VerifiedPrefix))
 }

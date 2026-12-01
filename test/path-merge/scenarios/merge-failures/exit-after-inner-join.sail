@@ -15,12 +15,6 @@
 //   { input = [1, 0], values = { out_value = "#xb2" }, accesses = [], terminal = "exit" },
 //   { input = [1, 1], values = { out_value = "#xc3" }, accesses = [], terminal = "exit" },
 // ]
-// [[capability_xfails]]
-// mode = "recursive"
-// checks = { "expect_rejections.1" = "交付已汇合前缀后，仍记录 Exit 拒绝" }
-// [[capability_xfails]]
-// mode = "flat"
-// checks = { "expect_rejections.1" = "交付已汇合前缀后，仍记录 Exit 拒绝" }
 // ---
 default Order dec
 $include <prelude.sail>
