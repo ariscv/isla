@@ -7,6 +7,8 @@ type Formula = Exp<Sym>;
 
 // 限制可选的上界证明及新增位运算子图的组合数。
 const SCALAR_PROOF_BUDGET: usize = 512;
+// 八个宽度与 64 位输入的 65 个尾零数可在同一个循环入口相遇。
+const LOOP_PROOF_BUDGET: usize = 2 * SCALAR_PROOF_BUDGET;
 const SCALAR_PROOF_DEPTH: usize = 128;
 
 #[cfg(test)]
@@ -351,7 +353,7 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
         let mut seen = HashMap::new();
         let mut output = Vec::new();
         // 完整遍历才可使用上界。标量缓存保留原来的预算边界。
-        let mut remaining = SCALAR_PROOF_BUDGET;
+        let mut remaining = if self.loop_inputs { LOOP_PROOF_BUDGET } else { SCALAR_PROOF_BUDGET };
         let complete = self.visit(&root, None, |mut value, _, _, _| {
             if remaining == 0 {
                 return false;

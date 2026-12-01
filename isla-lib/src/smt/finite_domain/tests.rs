@@ -2309,3 +2309,40 @@ fn loop_domain_projects_trailing_zeros_of_deep_address_selection() {
     });
     assert_eq!(values, [0, 1, 2, 4, 8].map(|value| bits64(value, 64)));
 }
+
+#[test]
+fn loop_domain_projects_symbolic_width_and_trailing_zeros_together() {
+    use Exp::*;
+
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+
+    let width_input = solver.declare_bitvector(64, info);
+    let width_shift = ZeroExtend(125, Box::new(Extract(5, 3, Box::new(Var(width_input)))));
+    let width = solver.define_bitvector(Bvshl(Box::new(bits64(1, 128)), Box::new(width_shift)), info);
+    let address = solver.declare_bitvector(64, info);
+    let ctz = crate::primop::unary_primops()["count_trailing_zeros"];
+    let Val::Symbolic(exponent) = ctz(Val::Symbolic(address), &mut solver, info).unwrap() else {
+        panic!("地址的尾零数必须是符号值");
+    };
+    let divisor = solver.define_bitvector(Bvshl(Box::new(bits64(1, 128)), Box::new(Var(exponent))), info);
+    let quotient = solver.define_bitvector(Bvsdiv(Box::new(Var(width)), Box::new(Var(divisor))), info);
+    let aligned = solver.declare_const(Ty::Bool, info);
+    let count = solver.define_bitvector(
+        Extract(63, 0, Box::new(Ite(Box::new(Var(aligned)), Box::new(bits64(1, 128)), Box::new(Var(quotient))))),
+        info,
+    );
+
+    let FiniteDomain::Bounded(mut values) = solver.project_loop_domain(count, false) else {
+        panic!("应覆盖全部宽度和尾零数组合");
+    };
+    values.sort_by_key(|value| match value {
+        Bits64(bits) => bits.lower_u64(),
+        _ => unreachable!(),
+    });
+    assert_eq!(values, [0, 1, 2, 4, 8, 16, 32, 64, 128].map(|value| bits64(value, 64)));
+}
