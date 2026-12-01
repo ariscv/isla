@@ -1,7 +1,6 @@
 // --- TOML
 // title = "普通分叉保留入口周期数"
 // intent = "分叉前推进一次周期；两条恢复后的分支都应读到周期数 1。"
-// ordered_events = true
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1

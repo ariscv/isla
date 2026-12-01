@@ -55,8 +55,7 @@ python3 -m unittest discover -s test/path-merge
 | `expect_paths_unmerged`、`expect_paths_merged` | 可选的历史完成路径数，写入诊断与实测数对照。 |
 | `must_merge`、`must_not_merge` | 应该合并或分开保留的语义原因。都默认留空，部分分组可同时填两项。 |
 | `modes` | 默认 `["off", "recursive", "flat"]`，三种都运行。 |
-| `ordered_events` | 默认 `false`。执行器和判据均采用有效的 `path_merge.ordered_events`，顶层字段提供默认值。为 `true` 时比较完整的事件交错。为 `false` 时按多重集合核对读、写、寄存器事件和带实参的抽象调用。写入另按每个字节地址核对数据及内存标签等访问属性的序列，重叠写按小端拆字节，只比较同一字节的写入先后。顺序 RAM 还核对每个读字节之前的同址写入次数。 |
-| `ordered_primitives` | 默认空列表。在 `ordered_events = false` 时，额外核对每个登记原语自己的实参序列。 |
+| `ordered_primitives` | 默认空列表。额外核对每个登记原语自己的实参序列。 |
 | `register_reads` | 寄存器名到预期读次数的表，默认空表。对每条路径的每个可达输入检查所列寄存器的生效读次数，并与 off 比较字段路径和读值。 |
 | `sequential_ram` | 开启顺序 RAM，关闭合并时也用同一数组模型。缺省关闭。 |
 | `initialized_registers` | 比较所列寄存器的逐输入初始化位。也可在 `expected_outcomes` 的每个输入行写 `initialized = { R = false }`，运行器会自动观测该寄存器，无需读取其值。 |
@@ -108,7 +107,7 @@ bitvector = 64
 checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次公共续接", groups = [[[0]], [[1]]] } }
 ```
 
-`expect_rejections`、`expect_root_rejections`、`expect_local_rejections`、`root_rejection`、`expect_prefix_rejection`和 `expect_merge_records` 是诊断参考。循环诊断保留 `loop_entries`、`round_guard`、`read_data_ite`、`decided_read_ite_refs`、`symbolic_loop_decisions` 和 `refutation_windows`。内部事件次数、符号编号和诊断缺失均不影响判定。`symbolic_loop_report` 是只读 IR 的独立场景，按函数、源码位置和依赖符号核对静态报告。
+`expect_rejections`、`expect_root_rejections`、`expect_local_rejections`、`root_rejection`、`expect_prefix_rejection`和 `expect_merge_records` 是诊断参考。循环诊断保留 `loop_entries`、`round_guard`、`read_data_ite`、`decided_read_ite_refs`、`symbolic_loop_decisions` 和 `refutation_windows`。内部事件次数、符号编号和诊断缺失均不影响判定。
 
 ## 路径 JSON
 

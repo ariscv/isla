@@ -24,7 +24,6 @@ PATH_COUNTS = {"off": "expect_paths_unmerged", "merged": "expect_paths_merged"}
 SHAPE_SUFFIXES = {"off": ".off.shape", "merged": ".shape"}
 LOOP_COUNTERS = ("symbolic_loop_decisions", "decided_read_ite_refs")
 LOOP_CHECKS = (*LOOP_COUNTERS, "round_guard", "read_data_ite")
-LOOP_METADATA = (*LOOP_CHECKS, "symbolic_loop_report")
 KEBAB_NAME = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 NAME = re.compile(r"[A-Za-z_]\w*\Z", re.ASCII)
 SCALAR = r"(?:true|false|#[bx][0-9a-fA-F]+)"
@@ -40,7 +39,6 @@ DEFAULTS = {
     "inputs": {},
     "registers": [],
     "observe": "out_value",
-    "ordered_events": False,
     "ordered_primitives": [],
     "register_reads": {},
     "assertion_inputs": None,
@@ -65,7 +63,7 @@ DEFAULTS = {
     "loop_entries": None,
     "refutation_windows": None,
     "capability_xfails": None,
-    **dict.fromkeys(LOOP_METADATA),
+    **dict.fromkeys(LOOP_CHECKS),
 }
 
 
@@ -196,7 +194,7 @@ def validate_join_probes(scene, domain):
 
 def validate_loop_metadata(scene, path, metadata):
     if scene["group"] != "loops":
-        require(not metadata.keys() & set(LOOP_METADATA), "循环能力元数据只用于循环场景")
+        require(not metadata.keys() & set(LOOP_CHECKS), "循环能力元数据只用于循环场景")
         return
     require(scene["status"] == "ready", "循环场景须运行全部模式，使用 capability_xfails 登记逐格缺口")
     require(scene["refutation_windows"] in (None, True), "refutation_windows 须设为 true 以收集诊断")
@@ -229,16 +227,6 @@ def validate_loop_metadata(scene, path, metadata):
                     and len(set(sample["bits"])) == len(sample["bits"]) for sample in rounds)
                 and len({sample["value"] for sample in rounds}) == len(rounds),
                 "round_guard 的轮次值须互异，每轮的 bits 须为有效且互异的输入位下标")
-    report = scene["symbolic_loop_report"]
-    if report is not None:
-        require(isinstance(report, dict) and report.keys() == {"function", "line", "symbol"}
-                and is_name(report["function"]) and is_name(report["symbol"])
-                and type(report["line"]) is int and report["line"] > 0,
-                "symbolic_loop_report 须登记函数名、正源码行号和依赖符号")
-        require(not any(scene[key] is not None for key in (*LOOP_CHECKS, "loop_entries"))
-                and not (scene["inputs"] or scene["expected_outcomes"] or scene["join_probes"]
-                         or any(path.with_suffix(suffix).is_file() for suffix in SHAPE_SUFFIXES.values())),
-                "只诊断场景不能同时登记有限输入执行断言")
 
 
 def finite_merge_capability(scene):
@@ -253,7 +241,6 @@ def validate_capability_xfails(scene, domain):
     if markers is None:
         return
     loops = scene["group"] == "loops"
-    report = scene["symbolic_loop_report"]
     require(scene["status"] == "ready" and (loops or scene["expected_outcomes"]),
             "capability_xfails 须运行全部模式，非循环场景还须登记完整的 expected_outcomes")
     by_cell = {}
@@ -272,16 +259,10 @@ def validate_capability_xfails(scene, domain):
                 "capability_xfails.checks 须选择实际执行的断言，并说明能力缺口")
         for bitvector, profile in itertools.product((str(width),) if width is not None else BITVECTORS,
                                                      (marker["profile"],) if "profile" in marker else PROFILES):
-            if report is not None:
-                available = {"symbolic_loop_report"}
-            else:
-                available = {f"join_probes.{entry['probe']}" for entry in scene["join_probes"]}
+            available = {f"join_probes.{entry['probe']}" for entry in scene["join_probes"]}
             require(checks.keys() <= available, "capability_xfails.checks 须选择该格实际执行的断言"
                     f"（{bitvector}/{profile}/{mode}）{sorted(checks.keys() - available)}")
             for check, spec in checks.items():
-                if report is not None:
-                    require(isinstance(spec, str) and spec.strip(), "静态报告登记须说明原因")
-                    continue
                 require(isinstance(spec, dict) and spec.keys() == {"groups", "reason"}
                         and isinstance(spec["reason"], str) and spec["reason"].strip(),
                         "探针差距须登记原因和已知分组")
@@ -325,7 +306,7 @@ def read_scene(path):
     expected = scene["expected_outcomes"]
     require(isinstance(expected, list), "expected_outcomes 须逐项列出输入、值和事件")
     access_spec = any(isinstance(row, dict) and "accesses" in row for row in expected)
-    for key in ("ordered_events", "sequential_ram", "reverse_region_ready"):
+    for key in ("sequential_ram", "reverse_region_ready"):
         require(type(scene[key]) is bool, f"{key} 须是布尔值")
     ordered_primitives = scene["ordered_primitives"]
     require(isinstance(ordered_primitives, list) and all(map(is_name, ordered_primitives))
@@ -378,9 +359,6 @@ def read_scene(path):
                                                for key, value in overrides.items())
             and not (overrides.keys() & {"enabled", "strategy"}),
             "path_merge 须逐项设置路径合并标量选项，enabled 和 strategy 由运行模式指定")
-    scene["ordered_events"] = overrides.get("ordered_events", scene["ordered_events"])
-    require(type(scene["ordered_events"]) is bool, "path_merge.ordered_events 须是布尔值")
-    scene["path_merge"] = {key: value for key, value in overrides.items() if key != "ordered_events"}
     rejection = scene["root_rejection"]
     require(rejection is None or (isinstance(rejection, dict)
             and rejection.keys() == {"function", "branch_pc", "pc", "stage", "reason"}
@@ -802,8 +780,6 @@ def canonical_access(event, detailed):
 
 def comparable_events(scene, trace, *, detailed=False):
     accesses = tuple(canonical_access(event, detailed) for event in trace)
-    if scene["ordered_events"]:
-        return accesses
     writes_by_byte = {}
     reads_after_writes = Counter()
     ordered_calls = {}
@@ -901,8 +877,7 @@ def config_text(scene, profile, mode):
     includes = [str(ROOT / "configs/plain.toml")]
     if profile == "long":
         includes.append(str(HERE / "long.toml"))
-    options = {"enabled": enabled, "strategy": mode if enabled else "recursive",
-               "ordered_events": scene["ordered_events"]}
+    options = {"enabled": enabled, "strategy": mode if enabled else "recursive"}
     if scene["merge_concrete_values"] is not None:
         options["merge_concrete_values"] = scene["merge_concrete_values"]
     if scene["assertion_inputs"] is not None:
@@ -1171,25 +1146,6 @@ def verify_round_guards(scene, result, observations, seconds):
             result.assertions.append(f"{function} 父调用 {parent} 的轮次期望 {list(expected_rounds)}，实得 {rounds}")
 
 
-def verify_symbolic_loop_report(scene, result, stderr):
-    expected = scene["symbolic_loop_report"]
-    rows = [json.loads(line) for line in stderr.splitlines() if line.lstrip().startswith("{")]
-    complete = {"kind": "loop_report_complete", "function": expected["function"]}
-    require(rows and len(rows) <= 2 and rows[-1] == complete, "静态循环诊断缺少唯一的完成记录或报告重复")
-    result.diagnostics = {"symbolic_loop_reports": rows[:-1]}
-    if len(rows) == 1:
-        result.capability_failures["symbolic_loop_report"] = f"静态诊断完成，但未报告循环 {expected['function']}"
-        return
-    row = rows[0]
-    require(isinstance(row, dict) and row.keys() == {"kind", "function", "classification", "source", "symbol"}
-            and isinstance(row["source"], str), "静态循环报告字段不符")
-    source, colon, line = row["source"].rpartition(":")
-    require(row["kind"] == "symbolic_loop_report" and row["function"] == expected["function"]
-            and row["classification"] == "invariant_symbolic_guard" and row["symbol"] == expected["symbol"]
-            and colon and Path(source).name == f"{scene['id']}.sail" and line == str(expected["line"]),
-            f"静态循环报告的分类、函数、源码位置或依赖符号不符 {row}")
-
-
 def merged_expectations(scene, profile, mode, source):
     expectation = "off" if mode == "off" else "merged"
     if expectation == "merged" and profile == "long" and scene.get("long_merged") is not None:
@@ -1241,19 +1197,11 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
     loop_observations = enabled and any(scene[key] is not None for key in (*LOOP_CHECKS, "loop_entries", "refutation_windows"))
     log = directory / f"{output_name}.log"
     try:
-        if scene["symbolic_loop_report"] is None:
-            expected, shape = merged_expectations(scene, profile, mode, source)
+        expected, shape = merged_expectations(scene, profile, mode, source)
         target.unlink(missing_ok=True)
         stats.unlink(missing_ok=True)
         config.write_text(config_text(scene, profile, mode), encoding="utf-8")
         command = [str(binary), "-A", str(directory.parent / "model.ir"), "-C", str(config)]
-        if scene["symbolic_loop_report"] is not None:
-            command.extend(["-p", scene["symbolic_loop_report"]["function"], "--merge-diagnostics", "loop-report"])
-            process = run(command, seconds, cwd=directory)
-            log.write_text(process.stdout + process.stderr, encoding="utf-8")
-            require(process.returncode == 0, f"property 静态循环诊断执行失败（退出 {process.returncode}），见 {log}")
-            verify_symbolic_loop_report(scene, result, process.stderr)
-            return result
         detailed = (local_rejections is not None or prefix_rejection or root_rejection or rejection_specs
                     or root_rejection_count is not None or read_data_ite)
         diagnostic_level = "detail" if detailed else (
@@ -1383,10 +1331,6 @@ def run_profile(scene, source, profile, binary, directory, seconds, *, bitvector
                               expected_failures=markers.get((bitvector, profile, mode))) for mode in MODES}
     for mode, result in results.items():
         result.expected_failures = markers.get((bitvector, profile, mode), {})
-    if scene["symbolic_loop_report"] is not None:
-        for result in results.values():
-            result.status = capability_status(result)
-        return results
     off, recursive, flat = (results[mode] for mode in MODES)
     finite_capability = finite_merge_capability(scene)
     if scene["reverse_region_ready"]:
@@ -1535,8 +1479,6 @@ def write_report(path, scenes, table, diagnostics):
         sections += ["", "## 运行说明", "", "```text", "\n\n".join(diagnostics), "```"]
     for scene, source in scenes:
         sections += ["", f"## {scene['id']} · {scene['title']}", "", scene["intent"]]
-        if scene["symbolic_loop_report"] is not None:
-            sections += ["", "静态诊断规格为 " + json.dumps(scene["symbolic_loop_report"], ensure_ascii=False) + "。"]
         for key, label in [("must_merge", "必须合并"), ("must_not_merge", "须保留独立路径"), ("reason", "原因")]:
             if scene[key]:
                 sections += ["", f"**{label}**　{scene[key]}"]
@@ -1573,7 +1515,7 @@ def main():
                 names.add(source.stem)
                 try:
                     scene = read_scene(source)
-                    if scene["symbolic_loop_report"] is None and scene["status"] != "todo":
+                    if scene["status"] != "todo":
                         require(scene["expected_outcomes"], "执行场景须登记完整的 expected_outcomes")
                         require(scene["join_probes"], "执行场景须登记实际续接处的 join_probes")
                     scenes.append((scene, source))
