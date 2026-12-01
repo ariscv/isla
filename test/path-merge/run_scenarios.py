@@ -607,7 +607,7 @@ def path_outcomes(path, scene, domain, seconds):
 def expected_probe_groups(scene, entry, mode, profile):
     key = "off" if mode == "off" else ("long" if profile == "long" and "long" in entry else "merged")
     domain = sorted(set(input_domain(scene)) - set(map(tuple, scene["excluded_inputs"])))
-    return sorted(tuple(domain) if group == ["*"] else tuple(sorted(map(tuple, group))) for group in entry[key])
+    return [tuple(domain) if group == ["*"] else tuple(sorted(map(tuple, group))) for group in entry[key]]
 
 
 def probe_coverage(groups):
@@ -618,41 +618,59 @@ def join_probe_differences(paths, scene, mode, seconds, *, profile="default", re
     names = {entry["probe"] for entry in scene["join_probes"]}
     domain = input_domain(scene)
     occurrences = {}
+    delivered = []
     for index, path in enumerate(paths):
         events = path.get("join_probes", [])
+        if reachability is None:
+            conditions = input_conditions(scene, path, domain)
+            replies = replay(path["guard_smtlib"], "".join(query(cond) for cond in conditions), seconds).splitlines()
+            require(len(replies) == len(domain) and set(replies) <= {"sat", "unsat"}, "Z3 路径守卫判定异常")
+            reachable = [values for values, reply in zip(domain, replies) if reply == "sat"]
+        else:
+            reachable = reachability[index]
+        trace = {values: {} for values in reachable}
+        delivered.append(trace)
         if not events:
             continue
-        reachable = domain if reachability is None else reachability[index]
         guard = path["guard_smtlib"]
         conditions = input_conditions(scene, path, reachable)
         guarded = []
         queries = []
+        active = []
         for event in events:
             name, occurrence = event["probe"], event["occurrence"]
             require(name in names and is_count(occurrence), f"无效的探针事件 {event}")
             previous, covered = occurrences.setdefault(occurrence, (name, set()))
             require(previous == name, f"探针执行标识对应不同函数：{previous}、{name}")
+            members = set()
+            active.append((name, occurrence, covered, members))
             predicate = event["guard_smtlib"]
             if predicate == "false":
                 continue
-            if predicate == "true" and reachability is not None:
-                covered.update(reachable)
+            if predicate == "true":
+                members.update(reachable)
                 continue
             alias = f"isla_join_probe_guard_{len(guarded)}"
             guard += f"\n(define-fun {alias} () Bool {predicate})"
-            guarded.append((name, covered))
+            guarded.append((name, members))
             queries.extend(query(f"(and {condition} {test})") for condition in conditions
                            for test in (alias, f"(not {alias})"))
         if queries:
             replies = replay(guard, "".join(queries), seconds).splitlines()
             require(len(replies) == len(queries) and set(replies) <= {"sat", "unsat"}, "Z3 探针守卫判定异常")
             pairs = iter(replies)
-            for name, covered in guarded:
+            for name, members in guarded:
                 for values in reachable:
                     enabled, disabled = next(pairs), next(pairs)
                     if enabled == "sat":
                         require(disabled == "unsat", f"探针 {name} 的生效守卫对输入 {values} 不唯一")
-                        covered.add(values)
+                        members.add(values)
+        for name, occurrence, covered, members in active:
+            covered.update(members)
+            for values in members:
+                sequence = trace[values].setdefault(name, [])
+                require(occurrence not in sequence, f"探针 {name} 在同一交付迹上对输入 {values} 重复交付同一次调用")
+                sequence.append(occurrence)
     groups = {name: [] for name in sorted(names)}
     for name, covered in occurrences.values():
         if covered:
@@ -663,8 +681,16 @@ def join_probe_differences(paths, scene, mode, seconds, *, profile="default", re
         actual = groups[name]
         actual.sort()
         expected = expected_probe_groups(scene, entry, mode, profile)
-        if actual != expected:
+        if actual != sorted(expected):
             differences[f"join_probes.{name}"] = f"探针 {name} 的输入划分期望 {expected}，实际 {actual}"
+            continue
+        # 只比较同一输入上同一位置的先后；独立臂和执行迹的枚举顺序任意。
+        for trace in delivered:
+            for values, calls in trace.items():
+                actual_sequence = [tuple(sorted(occurrences[occurrence][1])) for occurrence in calls.get(name, ())]
+                expected_sequence = [group for group in expected if values in group]
+                require(actual_sequence == expected_sequence,
+                        f"探针 {name} 输入 {values} 的调用轮次期望 {expected_sequence}，实际 {actual_sequence}")
     return groups, differences
 
 
@@ -1056,7 +1082,7 @@ def verify_loop_observations(scene, result, seconds=30):
                     and observations["read_ite_explicit_conditions"] <= observations["read_ite_samples"]
                     and observations["read_ite_incomplete_samples"] == 0 and actual <= observations["read_ite_observed"],
                     "缺少完整的读及 ITE 遍历观测，或计数不一致")
-        if actual != expected:
+        if actual != sorted(expected):
             result.capability_failures[key] = f"{key} 期望 {expected}，实际 {actual}"
     entry_errors = []
     for entry in scene["loop_entries"] or ():

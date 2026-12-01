@@ -898,6 +898,19 @@ class JoinProbes(unittest.TestCase):
             {**path("(assert (= x #b1))"), "join_probes": [self.probe("before", 2), self.probe("after", 3)]},
         ]), {})
 
+    def test_same_occurrence_cannot_be_delivered_twice_for_one_input_on_one_trace(self):
+        event = self.probe("after", 3)
+        with self.assertRaisesRegex(CheckError, "重复"):
+            self.check([{**path(), "join_probes": [event, event]}])
+
+    def test_shared_first_iteration_cannot_be_swapped_with_private_second_iteration(self):
+        from run_scenarios import join_probe_differences
+        scene = {**self.scene, "join_probes": [{"probe": "step", "off": [], "merged": [["*"], [[1]]]}]}
+        shared, private = self.probe("step", 1), self.probe("step", 2, "(= x #b1)")
+        self.assertFalse(join_probe_differences([{**path(), "join_probes": [shared, private]}], scene, "flat", 5)[1])
+        with self.assertRaisesRegex(CheckError, "轮次"):
+            join_probe_differences([{**path(), "join_probes": [private, shared]}], scene, "flat", 5)
+
     def test_probe_guard_must_be_decided_by_input(self):
         with self.assertRaisesRegex(CheckError, "唯一"):
             self.check([{**path(), "join_probes": [self.probe("after", 3, "free")]}])
