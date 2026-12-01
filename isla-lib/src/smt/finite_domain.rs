@@ -775,12 +775,42 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         // 只在精确投影未得到结果时使用定义的结构上界。
         // 位宽规则与断言无关，所得候选仍须由调用方检查或带守卫交付。
-        let Some((width, upper)) =
+        if let Some((width, upper)) =
             self.length(target).zip(self.structural_unsigned_upper(target).and_then(|upper| u8::try_from(upper).ok()))
-        else {
-            return FiniteDomain::Unknown;
-        };
-        FiniteDomain::Bounded((0..=upper).map(|value| bits64(u64::from(value), width)).collect())
+        {
+            return FiniteDomain::Bounded((0..=upper).map(|value| bits64(u64::from(value), width)).collect());
+        }
+        let Some(prefix) = PathConditions::new(self) else { return FiniteDomain::Unknown };
+        self.loop_choice_upper(&prefix, target).map_or(FiniteDomain::Unknown, FiniteDomain::Bounded)
+    }
+
+    /// 已成立的小区间用作投影输入。候选仍保留原位宽及补码。
+    fn loop_input_bound(&self, prefix: &PathConditions<'_, B>, source: Sym) -> Bound {
+        let width = self.length(source).filter(|width| (1..=128).contains(width))?;
+        let signed = self.known_signed_range(source).expect("循环投影使用同一个有效前缀");
+        let signed_max = i128::MAX >> (128 - width);
+        let lower = (*signed.start()).max(!signed_max);
+        let upper = (*signed.end()).min(signed_max);
+        if upper.checked_sub(lower).is_some_and(|span| (0..=i128::from(u8::MAX)).contains(&span)) {
+            let literal = |value: i128| {
+                if width <= 64 {
+                    Exp::Bits64(B64::get_slice_int(width, value, 0))
+                } else {
+                    Exp::Bits((0..width).map(|bit| value >> bit & 1 == 1).collect())
+                }
+            };
+            return Some((lower..=upper).map(literal).collect());
+        }
+        let upper = prefix
+            .assertions()
+            .filter_map(|exp| {
+                unsigned_anchor_upper(exp, &Exp::Var(source), prefix, |guard| {
+                    prefix.known_choice(self, guard) == Some(true)
+                })
+            })
+            .min()?;
+        let upper = upper.min(u8::MAX >> (8 - width.min(8)));
+        Some((0..=upper).map(|value| bits64(u64::from(value), width)).collect())
     }
 
     /// 循环控制量可由未离散化的外部输入计算。先取该输入已证明的小区间，再投影实际控制量。
@@ -801,33 +831,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 pending.extend(dependencies);
                 continue;
             }
-            let Some(width) = self.length(source).filter(|width| (1..=128).contains(width)) else { continue };
-            let signed = self.known_signed_range(source).expect("循环投影使用同一个有效前缀");
-            let signed_max = i128::MAX >> (128 - width);
-            let lower = (*signed.start()).max(!signed_max);
-            let upper = (*signed.end()).min(signed_max);
-            let candidates = if upper.checked_sub(lower).is_some_and(|span| (0..=i128::from(u8::MAX)).contains(&span)) {
-                let literal = |value: i128| {
-                    if width <= 64 {
-                        Exp::Bits64(B64::get_slice_int(width, value, 0))
-                    } else {
-                        Exp::Bits((0..width).map(|bit| value >> bit & 1 == 1).collect())
-                    }
-                };
-                (lower..=upper).map(literal).collect()
-            } else {
-                let upper = prefix
-                    .assertions()
-                    .filter_map(|exp| {
-                        unsigned_anchor_upper(exp, &Exp::Var(source), &prefix, |guard| {
-                            prefix.known_choice(self, guard) == Some(true)
-                        })
-                    })
-                    .min();
-                let Some(upper) = upper else { continue };
-                let upper = upper.min(u8::MAX >> (8 - width.min(8)));
-                (0..=upper).map(|value| bits64(u64::from(value), width)).collect()
-            };
+            let Some(candidates) = self.loop_input_bound(&prefix, source) else { continue };
             let domain = self.project_finite_values(&prefix, target, source, candidates);
             if !matches!(domain, FiniteDomain::Unknown) {
                 return domain;

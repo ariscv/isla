@@ -2226,3 +2226,48 @@ fn loop_domain_projects_a_negative_narrow_input_at_its_original_width() {
     };
     assert_eq!(values, [bits64(u64::MAX - 1, 64), bits64(u64::MAX, 64), bits64(0, 64), bits64(1, 64)]);
 }
+
+#[test]
+fn loop_domain_projects_coexisting_bounds_through_signed_remainder() {
+    use Exp::*;
+
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let start = solver.declare_bitvector(64, info);
+    let choose = solver.declare_const(Ty::Bool, info);
+    let divisor =
+        solver.define_bitvector(Ite(Box::new(Var(choose)), Box::new(bits64(2, 64)), Box::new(bits64(4, 64))), info);
+    solver.assert(Bvule(Box::new(Var(start)), Box::new(bits64(15, 64))));
+    let remainder = solver.define_bitvector(Bvsrem(Box::new(Var(start)), Box::new(Var(divisor))), info);
+    let quotient = solver.define_bitvector(Bvsdiv(Box::new(Var(start)), Box::new(Var(divisor))), info);
+    for (target, size) in [(remainder, 4), (quotient, 8)] {
+        let FiniteDomain::Bounded(mut values) = solver.project_loop_domain(target, true) else {
+            panic!("联合投影应给出保守的有限域");
+        };
+        values.sort_by_key(|value| match value {
+            Bits64(bits) => bits.lower_u64(),
+            _ => unreachable!(),
+        });
+        assert_eq!(values, (0..size).map(|n| bits64(n, 64)).collect::<Vec<_>>());
+    }
+
+    // 另一臂除数为零时，余数仍是被除数。联合投影必须保留负数原位模式和该臂的取值。
+    let signed_start = solver.declare_bitvector(64, info);
+    solver.assert(Bvsge(Box::new(Var(signed_start)), Box::new(bits64(u64::MAX - 2, 64))));
+    solver.assert(Bvsle(Box::new(Var(signed_start)), Box::new(bits64(2, 64))));
+    let divisor =
+        solver.define_bitvector(Ite(Box::new(Var(choose)), Box::new(bits64(2, 64)), Box::new(bits64(0, 64))), info);
+    let target = solver.define_bitvector(Bvsrem(Box::new(Var(signed_start)), Box::new(Var(divisor))), info);
+    let FiniteDomain::Bounded(mut values) = solver.project_loop_domain(target, true) else {
+        panic!("须覆盖除零和负数余数");
+    };
+    values.sort_by_key(|value| match value {
+        Bits64(bits) => bits.signed(),
+        _ => unreachable!(),
+    });
+    assert_eq!(values, (-3i64..=2).map(|n| bits64(n as u64, 64)).collect::<Vec<_>>());
+}
