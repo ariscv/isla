@@ -105,15 +105,16 @@ fn domain_candidates<B: BV>(
             (false, values)
         }
         Val::Symbolic(sym) => {
-            let resolved = if solver.finite_domain_enabled() {
-                solver.resolve_scalar(*sym, info)
-            } else {
-                solver.with_finite_domain(|solver| solver.resolve_scalar(*sym, info))
+            let resolve = |solver: &Solver<B>| match solver.resolve_scalar(*sym, info) {
+                FiniteDomain::Unknown if matches!(ty, Ty::I64 | Ty::I128) => {
+                    solver.project_loop_domain(*sym, project_range)
+                }
+                domain => domain,
             };
-            let resolved = if project_range && matches!(resolved, FiniteDomain::Unknown) {
-                solver.project_unsigned_loop_domain(*sym)
+            let resolved = if solver.finite_domain_enabled() {
+                resolve(solver)
             } else {
-                resolved
+                solver.with_finite_domain(|s| resolve(s))
             };
             let (known, values) = match resolved {
                 FiniteDomain::Known(values) => (true, values),
@@ -145,7 +146,6 @@ fn domain<B: BV>(
     ty: &Ty<Name>,
     solver: &mut Solver<B>,
     info: SourceLoc,
-    recursive: bool,
     project_range: bool,
 ) -> Result<Option<Vec<Candidate<B>>>, ExecError> {
     let Some((known, candidates)) = domain_candidates(value, ty, solver, info, project_range) else {
@@ -157,13 +157,9 @@ fn domain<B: BV>(
             SmtResult::Sat
         } else if solver.structural_bool(&candidate.guard) == Some(false) {
             SmtResult::Unsat
-        } else if solver.region_queries_deferred()
-            && (recursive || solver.structural_bool(&candidate.guard) == Some(true))
-        {
-            // 递归拆片穷尽实参的有限上界，各片的到达性由延后区域出口认证。
-            SmtResult::Sat
         } else if solver.region_queries_deferred() {
-            return Ok(None);
+            // 这些守卫穷尽当前域。保留未决候选，由外层区域出口认证各片的到达性。
+            SmtResult::Sat
         } else {
             solver.check_sat_with(&candidate.guard, info)
         };
@@ -934,7 +930,7 @@ fn entry_combinations<B: BV>(
                         Some(candidates)
                     }
                 } else {
-                    domain(value, ty, solver, info, false, true)?
+                    domain(value, ty, solver, info, true)?
                 };
                 let Some(values) = values else {
                     if !batch {
@@ -1087,7 +1083,7 @@ pub(in crate::executor) fn call<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         };
         (Some(site), index, ty)
     };
-    let mut candidates = match domain(&args[index], ty, solver, info, recursive.is_some(), false)? {
+    let mut candidates = match domain(&args[index], ty, solver, info, false)? {
         Some(candidates) => candidates.into(),
         None => match (&args[index], ty) {
             (Val::Symbolic(symbol), Ty::Bits(width)) if recursive.is_some() && *width <= B::MAX_WIDTH => {
@@ -1278,7 +1274,7 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
             continue;
         }
         let value = value.clone();
-        let Some(candidates) = domain(&value, ty, solver, info, false, false)? else {
+        let Some(candidates) = domain(&value, ty, solver, info, false)? else {
             report_unproven(site, frame.function_name, &value, shared);
             continue;
         };

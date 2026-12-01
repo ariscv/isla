@@ -7,6 +7,8 @@ type Formula = Exp<Sym>;
 
 // 限制可选的上界证明及新增位运算子图的组合数。
 const SCALAR_PROOF_BUDGET: usize = 512;
+// 八个宽度与 64 位输入的 65 个尾零数可在同一个循环入口相遇。
+const LOOP_PROOF_BUDGET: usize = 2 * SCALAR_PROOF_BUDGET;
 const SCALAR_PROOF_DEPTH: usize = 128;
 
 #[cfg(test)]
@@ -55,6 +57,8 @@ enum Binary {
     Bvsub,
     Bvmul,
     Bvsdiv,
+    Bvsrem,
+    Bvashr,
     Bvshl,
     Bvand,
     Bvor,
@@ -121,6 +125,8 @@ struct Graph<'a, 'prefix, 'ctx, B> {
     prefix: &'a PathConditions<'prefix, B>,
     state: &'a mut ChoiceGraph,
     width_bounds: bool,
+    loop_inputs: bool,
+    opaque_guards: bool,
     // 上界证明只读取定义前的普通断言，不借用活动臂事实。
     scalar_proof_assertions: Option<usize>,
 }
@@ -148,6 +154,8 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                 return None;
             }
             (0..count).map(|i| bits64(i as u64, width)).collect()
+        } else if self.loop_inputs && width == 3 {
+            (0..8).map(|value| bits64(value, width)).collect()
         } else {
             narrow_width_bound(width)?
         };
@@ -199,6 +207,13 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                 } else {
                     self.prefix.bounds(exp)
                 };
+                let choices = choices.or_else(|| {
+                    if self.loop_inputs && definition.is_none() {
+                        self.solver.loop_input_bound(self.prefix, *sym)
+                    } else {
+                        None
+                    }
+                });
                 let Some(choices) = choices else {
                     if !self.width_bounds {
                         return None;
@@ -225,7 +240,8 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             Ite(guard, yes, no) => {
                 let yes = self.build(yes)?;
                 let no = self.build(no)?;
-                let guard = self.build(guard).unwrap_or_else(|| {
+                let guard_node = if self.opaque_guards { None } else { self.build(guard) };
+                let guard = guard_node.unwrap_or_else(|| {
                     let mut anchor = self.solver.translate_exp(guard);
                     if let Some(value) = anchor.structural_bool() {
                         return Rc::new(Expression::Constant(ChoiceAst::keep(Ast::mk_bool(self.solver.ctx, value))));
@@ -252,6 +268,12 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             Bvsub(lhs, rhs) => Expression::Binary(Binary::Bvsub, self.build(lhs)?, self.build(rhs)?),
             Bvmul(lhs, rhs) => Expression::Binary(Binary::Bvmul, self.build(lhs)?, self.build(rhs)?),
             Bvsdiv(lhs, rhs) => Expression::Binary(Binary::Bvsdiv, self.build(lhs)?, self.build(rhs)?),
+            Bvsrem(lhs, rhs) if self.loop_inputs => {
+                Expression::Binary(Binary::Bvsrem, self.build(lhs)?, self.build(rhs)?)
+            }
+            Bvashr(lhs, rhs) if self.loop_inputs => {
+                Expression::Binary(Binary::Bvashr, self.build(lhs)?, self.build(rhs)?)
+            }
             Bvshl(lhs, rhs) => Expression::Binary(Binary::Bvshl, self.build(lhs)?, self.build(rhs)?),
             Bvand(lhs, rhs) => return self.build_small_bitwise(Binary::Bvand, lhs, rhs),
             Bvor(lhs, rhs) => return self.build_small_bitwise(Binary::Bvor, lhs, rhs),
@@ -324,6 +346,28 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                 return true;
             }
         }
+    }
+
+    fn enumerate_upper(&mut self, sym: Sym) -> Bound {
+        let root = self.build(&Exp::Var(sym))?;
+        let mut seen = HashMap::new();
+        let mut output = Vec::new();
+        // 完整遍历才可使用上界。标量缓存保留原来的预算边界。
+        let mut remaining = if self.loop_inputs { LOOP_PROOF_BUDGET } else { SCALAR_PROOF_BUDGET };
+        let complete = self.visit(&root, None, |mut value, _, _, _| {
+            if remaining == 0 {
+                return false;
+            }
+            let Some(constant) = required_constant(value.finite_bits(), "标量上界必须为位向量常量") else {
+                return false;
+            };
+            if seen.insert(value.z3_ast, value).is_none() {
+                output.push(constant);
+            }
+            remaining -= 1;
+            self.loop_inputs || remaining > 0
+        });
+        complete.then_some(output)
     }
 
     fn retain_guarded(
@@ -490,6 +534,8 @@ impl Expression {
                     Binary::Bvsub => lhs.mk_bvsub(&rhs),
                     Binary::Bvmul => lhs.mk_bvmul(&rhs),
                     Binary::Bvsdiv => lhs.mk_bvsdiv(&rhs),
+                    Binary::Bvsrem => lhs.mk_bvsrem(&rhs),
+                    Binary::Bvashr => lhs.mk_bvashr(&rhs),
                     Binary::Bvshl => lhs.mk_bvshl(&rhs),
                     Binary::Bvand => lhs.mk_bvand(&rhs),
                     Binary::Bvor => lhs.mk_bvor(&rhs),
@@ -526,16 +572,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         f: impl FnOnce(&mut Graph<'_, '_, 'ctx, B>) -> T,
     ) -> T {
         let mut state = ChoiceGraph::default();
-        f(&mut Graph { solver: self, prefix, state: &mut state, width_bounds: false, scalar_proof_assertions: None })
+        f(&mut Graph {
+            solver: self,
+            prefix,
+            state: &mut state,
+            width_bounds: false,
+            loop_inputs: false,
+            opaque_guards: false,
+            scalar_proof_assertions: None,
+        })
     }
 
-    /// 若连忽略断言相关性所得的上界都满足消费者，便无需逐组证明可达性。
-    pub(super) fn choice_values_within(
-        &self,
-        prefix: &PathConditions<'_, B>,
-        sym: Sym,
-        fits: impl Fn(&Formula) -> bool,
-    ) -> bool {
+    fn choice_depth_ok(prefix: &PathConditions<'_, B>, sym: Sym, opaque_guards: bool) -> bool {
         // 在递归构图之前，用定义内的节点数保守估计每条引用链所需的栈深。
         // 只有做过更深的检查，才可以跳过同一符号的共享子图。
         use crate::executor::stats::memory_stats::exp_stats;
@@ -551,10 +599,49 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 continue;
             }
             *previous = remaining;
+            if let (true, Exp::Ite(_, yes, no)) = (opaque_guards, definition) {
+                let Some(remaining) = remaining.checked_sub(1 + exp_stats(yes).0 + exp_stats(no).0) else {
+                    return false;
+                };
+                pending.extend(yes.variables().into_iter().chain(no.variables()).map(|input| (input, remaining)));
+                continue;
+            }
             let Some(remaining) = remaining.checked_sub(exp_stats(definition).0) else { return false };
             pending.extend(definition.variables().into_iter().map(|input| (input, remaining)));
         }
+        true
+    }
 
+    /// 只枚举有限控制量，联合输入之间未证明的相关性留给各片的守卫验证。
+    pub(super) fn loop_choice_upper(&self, prefix: &PathConditions<'_, B>, sym: Sym) -> Bound {
+        // 深守卫也可以只作布尔选择，两个值臂都必须覆盖。候选的原始等式守卫照常认证。
+        let opaque_guards = !Self::choice_depth_ok(prefix, sym, false);
+        if opaque_guards && !Self::choice_depth_ok(prefix, sym, true) {
+            return None;
+        }
+        let mut state = ChoiceGraph::default();
+        let mut graph = Graph {
+            solver: self,
+            prefix,
+            state: &mut state,
+            width_bounds: true,
+            loop_inputs: true,
+            opaque_guards,
+            scalar_proof_assertions: None,
+        };
+        graph.enumerate_upper(sym)
+    }
+
+    /// 若连忽略断言相关性所得的上界都满足消费者，便无需逐组证明可达性。
+    pub(super) fn choice_values_within(
+        &self,
+        prefix: &PathConditions<'_, B>,
+        sym: Sym,
+        fits: impl Fn(&Formula) -> bool,
+    ) -> bool {
+        if !Self::choice_depth_ok(prefix, sym, false) {
+            return false;
+        }
         self.with_choice_graph(prefix, |graph| {
             let Some(root) = graph.build(&Exp::Var(sym)) else { return false };
             let mut remaining = SCALAR_PROOF_BUDGET;
@@ -580,24 +667,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     fn definition_upper(&self, prefix: &PathConditions<'_, B>, sym: Sym, count: usize, width_bounds: bool) -> Bound {
         let mut state = ChoiceGraph::default();
-        let mut graph =
-            Graph { solver: self, prefix, state: &mut state, width_bounds, scalar_proof_assertions: Some(count) };
-        let root = graph.build(&Exp::Var(sym))?;
-        let mut seen = HashMap::new();
-        let mut output = Vec::new();
-        // 上界缓存只做有限的预计算。达到缓存预算时，继续用原入口完整推导。
-        let mut remaining = SCALAR_PROOF_BUDGET;
-        let complete = graph.visit(&root, None, |mut value, _, _, _| {
-            let Some(constant) = required_constant(value.finite_bits(), "标量上界必须为位向量常量") else {
-                return false;
-            };
-            if seen.insert(value.z3_ast, value).is_none() {
-                output.push(constant);
-            }
-            remaining -= 1;
-            remaining > 0
-        });
-        complete.then_some(output)
+        let mut graph = Graph {
+            solver: self,
+            prefix,
+            state: &mut state,
+            width_bounds,
+            loop_inputs: false,
+            opaque_guards: false,
+            scalar_proof_assertions: Some(count),
+        };
+        graph.enumerate_upper(sym)
     }
 
     /// 按产生目标值的输入重算活动守卫。只要一组赋值尚未被排除，就保留该值。

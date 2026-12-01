@@ -173,7 +173,6 @@ impl ArmFacts {
         self.derived.clear();
     }
 
-    #[cfg(test)]
     pub(super) fn choice<B: BV>(
         &mut self,
         exp: &Exp<Sym>,
