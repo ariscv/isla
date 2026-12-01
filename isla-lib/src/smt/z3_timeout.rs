@@ -50,6 +50,7 @@ pub(super) enum Z3TimeoutError {
 
 struct Z3InterruptHandle {
     context: Z3_context,
+    interrupted: bool,
 }
 
 unsafe impl Send for Z3InterruptHandle {}
@@ -57,7 +58,7 @@ unsafe impl Sync for Z3InterruptHandle {}
 
 impl Z3InterruptHandle {
     fn from_context(context: Z3_context) -> Self {
-        Z3InterruptHandle { context }
+        Z3InterruptHandle { context, interrupted: false }
     }
 
     fn interrupt(&self) {
@@ -92,16 +93,28 @@ thread_local! {
 
 pub(crate) fn interrupt_program_checks() {
     for slot in PROGRAM_CHECKS.lock().unwrap().iter() {
-        if let Some(handle) = slot.lock().unwrap().as_ref() {
+        if let Some(handle) = slot.lock().unwrap().as_mut() {
+            handle.interrupted = true;
             handle.interrupt();
         }
     }
 }
 
-struct ActiveCall<'a>(&'a CallSlot);
+struct ActiveCall<'a>(&'a CallSlot, &'a Cell<bool>);
 impl Drop for ActiveCall<'_> {
     fn drop(&mut self) {
-        self.0.lock().unwrap().take();
+        self.1.set(self.0.lock().unwrap().take().unwrap().interrupted);
+    }
+}
+
+fn clear_context_cancellation(context: Z3_context) {
+    unsafe {
+        // Z3_interrupt 直接设置 Context 的资源取消状态，即使目标调用已经退出。
+        // 空求解器的原生 check 进入并退出 scoped_rlimit，清除取消状态，保留原求解器的栈。
+        let empty = z3_sys::Z3_mk_solver(context);
+        z3_sys::Z3_solver_inc_ref(context, empty);
+        assert_eq!(Z3_solver_check(context, empty), z3_sys::Z3_L_TRUE, "清除 Z3 Context 的取消状态失败");
+        z3_sys::Z3_solver_dec_ref(context, empty);
     }
 }
 
@@ -118,10 +131,15 @@ pub(super) fn program_call<T>(context: Z3_context, call: impl FnOnce() -> T) -> 
             }
             *active = Some(Z3InterruptHandle::from_context(context));
         }
-        let guard = ActiveCall(&slot.0);
+        let interrupted = Cell::new(false);
+        let guard = ActiveCall(&slot.0, &interrupted);
         let value = call();
         drop(guard);
-        (!program_control::stopping()).then_some(value)
+        if interrupted.get() {
+            clear_context_cancellation(context);
+        }
+        let stopped = program_control::stopping();
+        (!stopped && !interrupted.get()).then_some(value)
     })
 }
 
@@ -626,6 +644,33 @@ mod direct_tests {
     use crate::timeout::SmtDumpSource;
 
     struct TestDump;
+
+    #[test]
+    fn program_interrupt_leaves_native_solver_scopes_usable() {
+        use crate::executor::program_control::CheckScope;
+        use crate::smt::{Config, Context};
+
+        let context = Context::new(Config::new());
+        let z3 = context.z3_ctx;
+        let _checks = CheckScope::enter(true);
+        unsafe {
+            // 保留真实 Z3 错误供断言检查，避免默认处理器终止测试进程。
+            z3_sys::Z3_set_error_handler(z3, None);
+            let solver = z3_sys::Z3_mk_solver(z3);
+            z3_sys::Z3_solver_inc_ref(z3, solver);
+            z3_sys::Z3_solver_push(z3, solver);
+            // watchdog 可能在原生调用已返回、Rust 尚未注销槽时中断。
+            program_call(z3, interrupt_program_checks);
+            z3_sys::Z3_solver_push(z3, solver);
+            let error = z3_sys::Z3_get_error_code(z3);
+            let scopes = z3_sys::Z3_solver_get_num_scopes(z3, solver);
+            z3_sys::Z3_solver_pop(z3, solver, scopes);
+            z3_sys::Z3_solver_dec_ref(z3, solver);
+
+            assert_eq!(error, z3_sys::ErrorCode::OK);
+            assert_eq!(scopes, 2);
+        }
+    }
 
     impl SmtDumpSource for TestDump {
         fn materialize(&self) -> Result<String, String> {
