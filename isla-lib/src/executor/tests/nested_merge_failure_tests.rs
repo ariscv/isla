@@ -602,16 +602,17 @@ fn unknown_z3_exit_obligation_replays_and_drops_per_path() {
     for strategy in strategies() {
         let mut shared = empty_shared_state();
         shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
-        // 窄化仍须在区域出口证明。回放后的普通路径各自处理范围查询的 Unknown。
+        // 将 129 位有符号位串转成 i128；出口先检验可表示性，回放时每条普通路径独立处理 Unknown。
         let wide = test_name(1850);
-        let check = || Instr::PrimopUnary(Loc::Id(RETURN), primop::unary_primops()["%i->%i64"], Exp::Id(wide), info());
+        let check =
+            || Instr::PrimopUnary(Loc::Id(RETURN), primop::unary_primops()["sail_signed"], Exp::Id(wide), info());
         let program = vec![
-            Instr::Decl(wide, Ty::I128, info()),
+            Instr::Decl(wide, Ty::Bits(129), info()),
             Instr::PrimopReset(
                 Loc::Id(wide),
                 Arc::new(|_, _, solver| {
-                    let raw = solver.declare_bitvector(128, info());
-                    solver.assert(smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(raw)), Box::new(smtlib::bits64(5, 128))));
+                    let raw = solver.declare_bitvector(129, info());
+                    solver.assert(smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(raw)), Box::new(smtlib::bits64(5, 129))));
                     Ok(Val::Symbolic(raw))
                 }),
                 primop::Effect::Pure,

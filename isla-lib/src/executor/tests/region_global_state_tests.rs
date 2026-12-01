@@ -764,7 +764,16 @@ fn region_unordered_relaxed_reads_latest_even_when_history_is_visible() {
         assert_eq!(equivalent_paths(&reference, merged, 1, true), (2, 1));
         equivalent_register_paths(&reference, merged, 1);
         assert!(merged[0].registers.has_old_writes(reg), "无序合并仍需保留区域之外可能读到的历史");
-        assert_eq!(merged[0].events.iter().filter(|event| matches!(event, Event::ReadReg(..))).count(), 1);
+        let values: Vec<_> = merged[0]
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ReadReg(id, _, Val::Bool(value)) if *id == reg => Some(*value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(values.len(), 2);
+        assert!(values.contains(&true) && values.contains(&false), "两个互斥臂分别读取前态和刚写入的值");
     });
 }
 
