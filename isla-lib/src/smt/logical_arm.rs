@@ -230,7 +230,7 @@ impl<B: BV> Solver<'_, B> {
             }
         }
         if let (Some(prefix), Some(start)) = (&mut self.finite_prefix, first_removed) {
-            prefix.remove_suffix(finite_domain::BUFFERED, &self.transaction_events, start, false);
+            prefix.remove_suffix(finite_domain::BUFFERED, &self.transaction_events, start);
         }
         let mut drop = remove.iter();
         self.transaction_events.retain(|_| !drop.next().unwrap());

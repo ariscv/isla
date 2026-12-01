@@ -11,8 +11,6 @@ mod prefix_index;
 mod projection;
 mod rewrites;
 mod scalar;
-pub(crate) use arithmetic::ArrivalFactSummary;
-pub(super) use arithmetic::IncrementalChoiceDag;
 use prefix_index::{BranchCandidates, Candidate, PathConditions, ProjectionCache};
 pub(super) use prefix_index::{PrefixIndex, BUFFERED};
 use projection::{AnchorProjection, ProjectedFact};
@@ -585,9 +583,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.finite_prefix = Some(index);
         let result = use_domain(self);
         self.finite_prefix = None;
-        if let Some(dag) = &mut self.choice_dag {
-            dag.clear();
-        }
         result
     }
 
@@ -622,7 +617,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let prepared = &mut cache.as_mut().unwrap().subjects;
         for (index, subject) in subjects.into_iter().enumerate() {
             if index == prepared.len() {
-                prepared.push(self.choice_bounds(&prefix, subject).map(|candidates| {
+                prepared.push(prefix.bounds(subject).map(|candidates| {
                     candidates.into_iter().map(|value| Candidate { value, excluded: None }).collect()
                 }));
             }

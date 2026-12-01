@@ -408,7 +408,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         restore_path_smt_stats(savepoint.smt_stats);
         if let Some(prefix) = &mut self.finite_prefix {
             prefix.guards_changed(self.transaction_conditions.len());
-            prefix.remove_suffix(BUFFERED, &self.transaction_events, savepoint.events_len, false);
+            prefix.remove_suffix(BUFFERED, &self.transaction_events, savepoint.events_len);
         }
         self.invalidate_error_snapshot(savepoint.events_len);
         if let Some(footprint) = &mut self.transaction_footprint {
@@ -589,7 +589,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             // 主solver和其模型各自持有引用；释放辅助资源不改变已提交约束。
             self.region_query = None;
             if let Some(prefix) = &mut self.finite_prefix {
-                prefix.remove_suffix(BUFFERED, &self.transaction_events, 0, true);
+                prefix.remove_suffix(BUFFERED, &self.transaction_events, 0);
             }
             if self.logical_arms.has_register_reads() {
                 let (mut reads, _) = self.project_register_reads(None);
@@ -1200,7 +1200,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     fn remove_published_suffix(&mut self, start: usize) {
         if let Some(prefix) = &mut self.finite_prefix {
-            prefix.remove_suffix(self.trace.checkpoints, &self.trace.head, start, false);
+            prefix.remove_suffix(self.trace.checkpoints, &self.trace.head, start);
         }
     }
 

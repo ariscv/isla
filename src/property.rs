@@ -75,10 +75,6 @@ fn isla_main() -> i32 {
             return 3;
         }
         options.configure();
-        isla_lib::smt::configure_solver_options(isla_lib::smt::SolverOptions {
-            incremental_choice_dag: config.path_merge.incremental_choice_dag,
-            ..Default::default()
-        });
     }
     let use_model_reg_init = !matches.opt_present("no-model-reg-init");
 

@@ -372,8 +372,6 @@ define_path_merge_fields! {
                 => boolean("width-closed-continuation", "true");
         }
         solver {
-            incremental_choice_dag: bool = false, "在当前臂复用增量选择图。缺省关闭"
-                => boolean("region-incremental-choice-dag");
             finite_domain_enumeration: bool = true, "需要具体值时按精确有限域枚举。缺省开启"
                 => boolean("finite-domain-enumeration");
             finite_domain_ground_eval: bool = true, "使用 Isla 求值检查全为具体值的有限域候选。缺省开启。";

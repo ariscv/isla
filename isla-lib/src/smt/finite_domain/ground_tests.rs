@@ -135,11 +135,10 @@ fn ground_assertions_follow_deep_definition_chains() {
     assert_eq!(eval_assertion(&assertion, |sym| assignments.get(&sym), |sym| definitions.get(&sym)), Some(true));
 }
 
-fn candidate_fixture<T>(stage3: bool, direct: bool, check: impl FnOnce(&mut Solver<'_, B64>, Sym, Sym, Sym) -> T) -> T {
+fn candidate_fixture<T>(direct: bool, check: impl FnOnce(&mut Solver<'_, B64>, Sym, Sym, Sym) -> T) -> T {
     configure_tastic(Tactic::Qfaufbv);
     let mut config = Config::new();
     config.solver_options.finite_domain_ground_eval = direct;
-    config.solver_options.incremental_choice_dag = stage3;
     let ctx = Context::new(config);
     let mut solver = Solver::<B64>::new(&ctx);
     let info = SourceLoc::unknown();
@@ -158,8 +157,8 @@ fn candidate_fixture<T>(stage3: bool, direct: bool, check: impl FnOnce(&mut Solv
 
 #[test]
 fn ground_branch_exclusions_preserve_candidate_order() {
-    let run = |stage3, direct| {
-        candidate_fixture(stage3, direct, |solver, x, _, _| {
+    let run = |direct| {
+        candidate_fixture(direct, |solver, x, _, _| {
             let prefix = PathConditions::new(solver).unwrap();
             let anchor = solver.translate_exp(&Var(x));
             let before = STRUCTURAL_BOOLS.get();
@@ -170,36 +169,32 @@ fn ground_branch_exclusions_preserve_candidate_order() {
             (excluded, STRUCTURAL_BOOLS.get() - before)
         })
     };
-    for stage3 in [false, true] {
-        let (direct, direct_checks) = run(stage3, true);
-        let (sparse_only, sparse_checks) = run(stage3, false);
-        assert_eq!(direct, [false, true], "阶段 3={stage3}");
-        assert_eq!(direct, sparse_only, "阶段 3={stage3}");
-        assert!(direct_checks < sparse_checks, "阶段 3={stage3} 时直接求值应跳过结构判定");
-    }
+    let (direct, direct_checks) = run(true);
+    let (sparse_only, sparse_checks) = run(false);
+    assert_eq!(direct, [false, true]);
+    assert_eq!(direct, sparse_only);
+    assert!(direct_checks < sparse_checks, "直接求值应跳过结构判定");
 }
 
 #[test]
 fn ground_single_projection_preserves_candidates_and_certification() {
-    let run = |stage3, direct| {
-        candidate_fixture(stage3, direct, |solver, x, target, _| {
+    let run = |direct| {
+        candidate_fixture(direct, |solver, x, target, _| {
             let prefix = PathConditions::new(solver).unwrap();
             solver.project_finite_values(&prefix, target, x, vec![bits64(1, 8), bits64(2, 8)])
         })
     };
-    for stage3 in [false, true] {
-        let direct = run(stage3, true);
-        assert_eq!(direct, FiniteDomain::Bounded(vec![bits64(2, 8)]), "阶段 3={stage3}");
-        assert_eq!(direct, run(stage3, false), "阶段 3={stage3}");
-    }
+    let direct = run(true);
+    assert_eq!(direct, FiniteDomain::Bounded(vec![bits64(2, 8)]));
+    assert_eq!(direct, run(false));
 }
 
 #[test]
 fn ground_joint_narrowing_preserves_candidates_and_certification() {
     let base = vec![(bits64(2, 8), true), (bits64(3, 8), true)];
     let guarded = vec![(bits64(3, 8), true)];
-    let run = |stage3, direct| {
-        candidate_fixture(stage3, direct, |solver, x, _, joint| {
+    let run = |direct| {
+        candidate_fixture(direct, |solver, x, _, joint| {
             let collect = |solver: &Solver<'_, B64>| {
                 let prefix = PathConditions::new(solver).unwrap();
                 let mut combined = Vec::new();
@@ -227,11 +222,9 @@ fn ground_joint_narrowing_preserves_candidates_and_certification() {
         })
     };
     let expected = (vec![base.clone(), base.clone(), guarded.clone(), guarded, base], Unsat);
-    for stage3 in [false, true] {
-        let direct = run(stage3, true);
-        assert_eq!(direct, expected, "阶段 3={stage3}");
-        assert_eq!(direct, run(stage3, false), "阶段 3={stage3}");
-    }
+    let direct = run(true);
+    assert_eq!(direct, expected);
+    assert_eq!(direct, run(false));
 }
 
 #[test]

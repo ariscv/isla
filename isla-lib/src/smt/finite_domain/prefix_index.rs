@@ -94,12 +94,6 @@ struct ScalarUpperBound {
 type DefinitionProjection = (Exp<Sym>, Option<Exp<Sym>>);
 
 pub(in crate::smt) struct PrefixIndex<'ctx> {
-    choice_epoch: u64,
-    choice_assertions: Vec<u64>,
-    choice_guards: Vec<u64>,
-    choice_binding_revision: u64,
-    incremental_choices: bool,
-    pub(super) joined_choices: HashMap<Sym, super::arithmetic::JoinedChoices>,
     pub(super) arm_facts: RefCell<ArmFacts>,
     pub(super) layouts: HashMap<Sym, ScalarLayout>,
     symbols: ahash::AHashMap<Sym, Position>,
@@ -270,12 +264,6 @@ impl<'ctx> PrefixIndex<'ctx> {
 
     pub(in crate::smt) fn new(ctx: &'ctx Context) -> Self {
         Self {
-            choice_epoch: 0,
-            choice_assertions: Vec::new(),
-            choice_guards: Vec::new(),
-            choice_binding_revision: 0,
-            incremental_choices: ctx.solver_options.incremental_choice_dag,
-            joined_choices: HashMap::new(),
             arm_facts: Default::default(),
             layouts: Default::default(),
             symbols: Default::default(),
@@ -299,16 +287,6 @@ impl<'ctx> PrefixIndex<'ctx> {
             rewrites: rewrites::ScopedRewriteCache::new(ctx),
             branch: RefCell::default(),
         }
-    }
-
-    fn next_choice_epoch(&mut self) -> u64 {
-        self.choice_epoch = self.choice_epoch.checked_add(1).expect("选择图版本溢出");
-        self.choice_epoch
-    }
-
-    pub(super) fn choice_revision(&self) -> (&[u64], (u64, u64)) {
-        let assertions = self.choice_assertions.last().copied().unwrap_or(0);
-        (&self.choice_guards, (assertions, self.choice_binding_revision))
     }
 
     fn record_inputs(&mut self, output: Sym, exp: &Exp<Sym>) {
@@ -409,10 +387,6 @@ impl<'ctx> PrefixIndex<'ctx> {
             self.domains.get_mut().clear();
             self.bound_index.push(shape);
             self.assertions.push(position);
-            if self.incremental_choices {
-                let epoch = self.next_choice_epoch();
-                self.choice_assertions.push(epoch);
-            }
         } else {
             return;
         }
@@ -424,12 +398,10 @@ impl<'ctx> PrefixIndex<'ctx> {
         segment: usize,
         events: &[impl std::borrow::Borrow<Event<B>>],
         start: usize,
-        publishing: bool,
     ) {
         self.rewind(
             segment,
             start,
-            publishing,
             events.iter().enumerate().skip(start).rev().map(|(offset, event)| (segment, offset, event.borrow())),
         );
     }
@@ -438,7 +410,6 @@ impl<'ctx> PrefixIndex<'ctx> {
         &mut self,
         segment: usize,
         start: usize,
-        publishing: bool,
         reversed: impl Iterator<Item = (usize, usize, &'a Event<B>)>,
     ) {
         let first = Position(segment, start);
@@ -449,9 +420,6 @@ impl<'ctx> PrefixIndex<'ctx> {
                 facts.truncate(facts.partition_point(|(position, _)| *position < first));
                 !facts.is_empty()
             });
-        }
-        if self.incremental_choices {
-            self.choice_assertions.truncate(self.assertions.len());
         }
         self.bool_symbols.truncate(self.bool_symbols.partition_point(|(position, _)| *position < first));
         let mut reversed = reversed.peekable();
@@ -480,17 +448,11 @@ impl<'ctx> PrefixIndex<'ctx> {
             }
             if let Some((sym, _)) = binding(event) {
                 removed_binding = true;
-                if self.incremental_choices {
-                    self.choice_binding_revision = self.next_choice_epoch();
-                }
                 let first = self.symbols[&sym];
                 if first == Position(segment, index) {
                     self.symbols.remove(&sym);
                     if matches!(event, Event::Smt(Def::DefineConst(..), ..)) {
                         self.remove_inputs(sym);
-                    }
-                    if !publishing {
-                        self.joined_choices.remove(&sym);
                     }
                     self.layouts.remove(&sym);
                     for layer in self.guard_bounds.get_mut() {
@@ -516,18 +478,9 @@ impl<'ctx> PrefixIndex<'ctx> {
 
     pub(in crate::smt) fn invalidate_candidates(&mut self) {
         self.definitions.get_mut().clear();
-        if self.incremental_choices {
-            self.choice_binding_revision = self.next_choice_epoch();
-        }
-        self.joined_choices.clear();
         self.symbol_upper_bounds.get_mut().clear();
         *self.arm_facts.get_mut() = ArmFacts::default();
         self.guard_bounds.get_mut().clear();
-        if self.incremental_choices {
-            for key in self.projection.get_mut().guards.drain(..) {
-                self.asts.release_stable(key);
-            }
-        }
         self.projection.get_mut().ordinary = ProjectionLayer::default();
         self.ordinary_asts.release_all();
         self.clear_candidate_caches(0);
@@ -535,10 +488,6 @@ impl<'ctx> PrefixIndex<'ctx> {
 
     pub(in crate::smt) fn guarded_suffix(&mut self, offset: usize, guard_depth: usize) {
         let retained = self.assertions.partition_point(|p| *p < Position(BUFFERED, offset));
-        if self.incremental_choices && retained < self.choice_assertions.len() {
-            let epoch = self.next_choice_epoch();
-            self.choice_assertions[retained..].fill(epoch);
-        }
         self.symbol_upper_bounds.get_mut().retain(|_, bound| bound.proof_assertions <= retained);
         self.arm_facts.get_mut().truncate_assertions(retained);
         self.truncate_guards(guard_depth);
@@ -590,18 +539,6 @@ impl<'ctx> PrefixIndex<'ctx> {
     }
 
     fn truncate_guards(&mut self, depth: usize) {
-        if self.incremental_choices {
-            let guards = &mut self.projection.get_mut().guards;
-            let keep = depth.min(guards.len());
-            for key in guards.drain(keep..) {
-                self.asts.release_stable(key);
-            }
-            self.choice_guards.truncate(depth);
-            while self.choice_guards.len() < depth {
-                let epoch = self.next_choice_epoch();
-                self.choice_guards.push(epoch);
-            }
-        }
         self.arm_facts.get_mut().truncate_guards(depth);
         self.guard_bounds.get_mut().truncate(depth);
     }
@@ -620,9 +557,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             cache.ordinary = ProjectionLayer::default();
             self.ordinary_asts.release_all();
         }
-        if !self.incremental_choices {
-            cache.guards.clear();
-        }
+        cache.guards.clear();
         self.asts.release_all();
         self.domains.get_mut().clear();
         self.rewrites.advance();
@@ -786,6 +721,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn known_choice(&self, solver: &Solver<'_, B>, guard: &Exp<Sym>) -> Option<bool> {
         let mut facts = self.index.arm_facts.borrow_mut();
         facts.choice(guard, solver, self)
@@ -928,12 +864,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
     pub(super) fn translate_projection_guards(&self, solver: &Solver<'_, B>, cache: &mut ProjectionCache) {
         for guard in &self.guards[cache.guards.len()..] {
             let ast = solver.translate_projection_assertion(guard);
-            let key = if self.index.incremental_choices {
-                self.index.asts.keep_stable(ast)
-            } else {
-                self.index.asts.keep(ast)
-            };
-            cache.guards.push(key);
+            cache.guards.push(self.index.asts.keep(ast));
         }
     }
 
