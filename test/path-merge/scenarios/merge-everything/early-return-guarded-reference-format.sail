@@ -26,14 +26,6 @@
 //   { input = [3, 1, 0], values = { out_value = "#x00", R = "#x00", S = "#x00" }, accesses = [{ register = "R", data = "#x00", operation = "write" }, { register = "S", data = "#x00", operation = "write" }] },
 //   { input = [3, 1, 1], values = { out_value = "#x01", R = "#x00", S = "#x00" }, accesses = [{ register = "R", data = "#x00", operation = "write" }, { register = "S", data = "#x00", operation = "write" }] },
 // ]
-// [[capability_xfails]]
-// mode = "recursive"
-// profile = "long"
-// checks = { expect_paths = "提前返回与八条正常臂保持分开。", shape = "正常臂仍按引用、下标与格式化输入分组。", tail_function = "九组各自进入调用方尾段。", "expect_rejections.3" = "不同引用触发两次状态不兼容。", "expect_rejections.5" = "延后认证在格式化位置拒绝一次。" }
-// [[capability_xfails]]
-// mode = "flat"
-// profile = "long"
-// checks = { expect_paths = "提前返回与八条正常臂保持分开。", shape = "正常臂仍按引用、下标与格式化输入分组。", tail_function = "九组各自进入调用方尾段。", "expect_rejections.3" = "不同引用触发两次状态不兼容。", "expect_rejections.5" = "延后认证在格式化位置拒绝一次。" }
 // ---
 default Order dec
 $include <prelude.sail>
