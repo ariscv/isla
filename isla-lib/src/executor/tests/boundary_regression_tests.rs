@@ -293,3 +293,58 @@ fn register_vector_write_proves_zero_extended_index_without_query() {
         assert!(solver.check_sat_with(&different, info()).is_unsat().unwrap());
     }
 }
+
+#[test]
+fn register_vector_read_keeps_only_unproven_index_obligations() {
+    use smtlib::Exp::{And, Eq, Neq, SignExtend, Var, ZeroExtend};
+
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let shared = empty_shared_state();
+    let mut frame = make_frame(vec![Instr::End]);
+    let regs: Vec<_> = (950..982).map(test_name).collect();
+    for (slot, &reg) in regs.iter().enumerate() {
+        frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B64::new(slot as u64, 8))));
+    }
+    let low = solver.declare_bitvector(5, info());
+    let wide = solver.define_const(ZeroExtend(123, Box::new(Var(low))), info());
+    let signed = solver.define_const(SignExtend(123, Box::new(Var(low))), info());
+    let read = |registers: &[Name], index, solver: &mut Solver<B64>, frame: &mut LocalFrame<B64>| {
+        read_register_from_vector(
+            Val::Symbolic(index),
+            Val::Vector(registers.iter().copied().map(Val::Ref).collect()),
+            Arc::make_mut(&mut frame.local_state),
+            &shared,
+            solver,
+            info(),
+        )
+        .unwrap()
+    };
+
+    for (index, len, obligations) in [(wide, 32, 0), (wide, 31, 1), (signed, 32, 1)] {
+        let root = solver.start_transaction();
+        let result = solver.with_deferred_region_queries(|solver| {
+            let before = crate::smt::test_query_count();
+            let result = read(&regs[..len], index, solver, &mut frame);
+            assert_eq!(crate::smt::test_query_count(), before);
+            assert_eq!(solver.region_definition_footprint()["obligations"], obligations);
+            assert_eq!(
+                solver.check_deferred_assertions(info()),
+                Some(if obligations == 0 { SmtResult::Unsat } else { SmtResult::Sat })
+            );
+            result
+        });
+        if obligations == 0 {
+            for slot in [0, 17, 31] {
+                let selected = Eq(Box::new(Var(low)), Box::new(smtlib::bits64(slot, 5)));
+                let different = Neq(Box::new(smt_value(&result, info()).unwrap()), Box::new(smtlib::bits64(slot, 8)));
+                assert!(solver
+                    .check_sat_with(&And(Box::new(selected), Box::new(different)), info())
+                    .is_unsat()
+                    .unwrap());
+            }
+        }
+        solver.rollback_transaction(root);
+    }
+}
