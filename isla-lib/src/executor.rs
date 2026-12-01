@@ -342,6 +342,35 @@ fn check_register_index<B: BV>(
     Ok(())
 }
 
+/// 每层复用一个下标位。最后一个未配对的槽只可能由已通过范围检查的下标选中。
+fn select_register_bits<B: BV>(
+    index: Sym,
+    values: &[Val<B>],
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
+    use smtlib::Exp::{Eq, Extract, Ite, Var};
+    if values.iter().all(|value| value == &values[0]) {
+        return Ok(values[0].clone());
+    }
+    let mut level = values.iter().map(|value| smt_value(value, info)).collect::<Result<Vec<_>, _>>()?;
+    let mut bit = 0;
+    while level.len() > 1 {
+        let selected = solver
+            .define_const(Eq(Box::new(Extract(bit, bit, Box::new(Var(index)))), Box::new(smtlib::bits64(1, 1))), info);
+        let mut pairs = level.into_iter();
+        level = Vec::with_capacity(pairs.len().div_ceil(2));
+        while let Some(low) = pairs.next() {
+            level.push(match pairs.next() {
+                Some(high) if high != low => Ite(Box::new(Var(selected)), Box::new(high), Box::new(low)),
+                _ => low,
+            });
+        }
+        bit += 1;
+    }
+    Ok(Val::Symbolic(solver.define_bitvector(level.pop().unwrap(), info)))
+}
+
 fn read_register_from_vector<'ir, B: BV>(
     n: Val<B>,
     regs_vector: Val<B>,
@@ -453,10 +482,25 @@ fn read_register_from_vector<'ir, B: BV>(
             if let Some(access) = &mut local_state.speculative_access {
                 access.record_read(regs[0], Vec::new(), &chain, true, solver)?;
             }
+            // 只替换已初始化、等宽的普通位向量。其它值保留逐项的兼容性检查与重试位置。
+            let bit_width = |value: &Val<B>| match value {
+                Val::Bits(bits) if bits.len() > 0 => Some(bits.len()),
+                Val::Symbolic(sym) if solver.is_sail_bitvector(*sym) => solver.length(*sym),
+                _ => None,
+            };
+            let balanced = regs.len() >= 4
+                && bit_width(&chain).is_some_and(|width| {
+                    regs.iter().all(|reg| {
+                        !local_state.regs.is_relaxed(*reg)
+                            && local_state.regs.get_last_if_initialized(*reg).and_then(bit_width) == Some(width)
+                    })
+                });
             let mut reg_values = vec![chain.clone()];
             for (j, reg) in regs[1..].iter().enumerate() {
-                let choice = solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
-                    solver.define_const(Eq(Box::new(Var(i)), Box::new(Bits64(B64::new((j + 1) as u64, rib)))), info)
+                let choice = (!balanced).then(|| {
+                    solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
+                        solver.define_const(Eq(Box::new(Var(i)), Box::new(Bits64(B64::new((j + 1) as u64, rib)))), info)
+                    })
                 });
                 let value = read_register(
                     &mut local_state.regs,
@@ -473,6 +517,7 @@ fn read_register_from_vector<'ir, B: BV>(
                     access.record_read(*reg, Vec::new(), &value, true, solver)?;
                 }
                 reg_values.push(value.clone());
+                let Some(choice) = choice else { continue };
                 chain = match solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
                     build_vector_ite(choice, &value, &chain, solver, info)
                 }) {
@@ -494,6 +539,11 @@ fn read_register_from_vector<'ir, B: BV>(
                     }
                     Err(error) => return Err(error),
                 }
+            }
+            if balanced {
+                chain = solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
+                    select_register_bits(i, &reg_values, solver, info)
+                })?;
             }
             if local_state.speculative_access.is_some() {
                 return Ok(chain);

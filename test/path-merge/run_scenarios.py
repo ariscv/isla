@@ -2,6 +2,7 @@
 """用 property 的完成路径核对 path merge 场景。"""
 
 import argparse
+import copy
 import itertools
 import json
 import os
@@ -104,6 +105,18 @@ def access_kind(event):
     if "primitive" in event:
         return ("Abstract", event["primitive"])
     return (event["operation"], None)
+
+
+def abstract_scalar_slots(args):
+    """定位需要 SMT 重放的标量，保留寄存器引用及向量的结构与次序。"""
+    for index, arg in enumerate(args):
+        if isinstance(arg, list):
+            yield from abstract_scalar_slots(arg)
+        elif isinstance(arg, dict):
+            require(arg.keys() == {"ref"} and isinstance(arg["ref"], str) and arg["ref"],
+                    "抽象原语的寄存器引用须包含寄存器名")
+        else:
+            yield args, index
 
 
 def selected_accesses(scene):
@@ -437,8 +450,9 @@ def read_scene(path):
                 if access_spec and "primitive" in event:
                     require(event.keys() == {"primitive", "args"} and is_name(event["primitive"])
                             and isinstance(event["args"], list)
-                            and all(valid_scalar(value) or value == "#b" for value in event["args"]),
-                            f"规格输入 {key} 的抽象原语事件须指定名称和标量实参值")
+                            and all(valid_scalar(slots[i]) or slots[i] == "#b"
+                                    for slots, i in abstract_scalar_slots(event["args"])),
+                            f"规格输入 {key} 的抽象原语事件须指定名称和可比较的实参")
                     continue
                 fields = {"address", "bytes", "data"}
                 if access_spec:
@@ -578,16 +592,15 @@ def path_outcomes(path, scene, domain, seconds):
             fields = {key: value for key, value in event.items() if key not in ("guard_smtlib", "trace_index")}
             if kind == "memory":
                 require(fields["kind"] is not None, "场景的访存 kind 须为具体值")
-                keys = [key for key in ("address", "data", "tag") if fields[key] is not None]
-                terms.extend(fields[key] for key in keys)
+                slots = [(fields, key) for key in ("address", "data", "tag") if fields[key] is not None]
             elif kind == "Abstract":
-                keys = [index for index, arg in enumerate(fields["args"]) if arg != "#b"]
-                fields["args"] = fields["args"].copy()
-                terms.extend(fields["args"][index] for index in keys)
+                fields["args"] = copy.deepcopy(fields["args"])
+                slots = [(args, index) for args, index in abstract_scalar_slots(fields["args"])
+                         if args[index] != "#b"]
             else:
-                keys = ["data"]
-                terms.append(fields["data"])
-            active_events.append((event.get("trace_index"), kind, fields, keys))
+                slots = [(fields, "data")]
+            terms.extend(container[key] for container, key in slots)
+            active_events.append((event.get("trace_index"), kind, fields, slots))
         require(all(TERM.fullmatch(term) for term in terms),
                 "生效事件的观测值须为可重放的布尔值或位向量")
         guard_equalities = [f"(= {term} {value})" for term, value in zip(guard_terms, evaluated)]
@@ -603,10 +616,9 @@ def path_outcomes(path, scene, domain, seconds):
         mismatches.append(f"(and {cond} (not {smt_and(equalities)}))")
         event_values = iter(observed[len(state_terms):])
         active_accesses = []
-        for trace_index, kind, event, keys in active_events:
-            target = event["args"] if kind == "Abstract" else event
-            for key in keys:
-                target[key] = next(event_values)
+        for trace_index, _, event, slots in active_events:
+            for container, key in slots:
+                container[key] = next(event_values)
             require(is_count(trace_index), "生效事件缺少执行次序")
             active_accesses.append((trace_index, event))
         trace = [event for _, event in sorted(active_accesses, key=lambda entry: entry[0])]
@@ -780,13 +792,21 @@ class InputEvents:
     trace: list = field(compare=False)
 
 
+def abstract_argument_key(arg):
+    if isinstance(arg, list):
+        return ("vector", tuple(map(abstract_argument_key, arg)))
+    if isinstance(arg, dict):
+        return ("ref", arg["ref"])
+    return scalar(arg)
+
+
 def canonical_access(event, detailed):
     kind, name = access_kind(event)
     if kind in ("ReadReg", "WriteReg"):
         value = scalar(event["data"])
         return (kind, name, tuple(event.get("accessors", ())), value) if detailed else (kind, name, value)
     if kind == "Abstract":
-        return (kind, name, tuple(map(scalar, event["args"])))
+        return (kind, name, tuple(map(abstract_argument_key, event["args"])))
     address, data = (event[key] for key in ("address", "data"))
     tag = event.get("tag")
     memory_kind = event.get("kind", "()")

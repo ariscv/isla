@@ -321,8 +321,32 @@ struct RegisterWrite {
 struct AbstractCall {
     trace_index: usize,
     primitive: String,
-    args: Vec<String>,
+    args: Vec<AbstractArgument>,
     guard_smtlib: String,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum AbstractArgument {
+    Scalar(String),
+    Vector(Vec<AbstractArgument>),
+    Register { r#ref: String },
+}
+
+fn abstract_argument<B: BV>(
+    value: &Val<B>,
+    solver: &mut Solver<B>,
+    shared: &SharedState<B>,
+    observed: &mut Option<HashMap<Sym, Sym>>,
+) -> AbstractArgument {
+    match value {
+        Val::Vector(slots) => AbstractArgument::Vector(
+            slots.iter().map(|slot| abstract_argument(slot, solver, shared, observed)).collect(),
+        ),
+        Val::Ref(name) => AbstractArgument::Register { r#ref: zencode::decode(shared.symtab.to_str(*name)) },
+        Val::Bits(bits) if bits.len() == 0 => AbstractArgument::Scalar("#b".to_owned()),
+        _ => AbstractArgument::Scalar(value_expression(value, solver, shared, observed)),
+    }
 }
 
 #[derive(Serialize)]
@@ -470,13 +494,7 @@ fn path_summary<B: BV>(
                     abstract_calls.as_mut().unwrap().push(AbstractCall {
                         trace_index,
                         primitive: zencode::decode(shared.symtab.to_str(*name)),
-                        args: args
-                            .iter()
-                            .map(|arg| match arg {
-                                Val::Bits(bits) if bits.len() == 0 => "#b".to_string(),
-                                _ => value_expression(arg, solver, shared, &mut observed),
-                            })
-                            .collect(),
+                        args: args.iter().map(|arg| abstract_argument(arg, solver, shared, &mut observed)).collect(),
                         guard_smtlib,
                     })
                 }
@@ -492,8 +510,8 @@ fn path_summary<B: BV>(
                         trace_index,
                         primitive: "branch_announce".to_string(),
                         args: vec![
-                            value_expression(&Val::I128(i128::from(width)), solver, shared, &mut observed),
-                            value_expression(address, solver, shared, &mut observed),
+                            abstract_argument(&Val::I128(i128::from(width)), solver, shared, &mut observed),
+                            abstract_argument(address, solver, shared, &mut observed),
                         ],
                         guard_smtlib,
                     });

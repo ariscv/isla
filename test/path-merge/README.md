@@ -77,7 +77,7 @@ python3 -m unittest discover -s test/path-merge
 在 `accesses` 中，用 `{ register = "R", data = "#b1" }` 登记读寄存器，用
 `{ register = "R", operation = "write", data = "#b1" }` 登记实际赋值。抽象原语用
 `{ primitive = "audit_observe", args = ["#b", "#b000000001"] }` 登记，`#b` 表示零位宽。
-逐输入规格要求全部 RAM 读写和抽象调用，以及任一输入行登记的同类寄存器事件。某行省略这些事件即期望该输入上没有该事件。复合值可在 Sail 中投影为标量。
+逐输入规格要求全部 RAM 读写和抽象调用，以及任一输入行登记的同类寄存器事件。某行省略这些事件即期望该输入上没有该事件。抽象原语的向量实参按槽顺序写成数组，寄存器引用写成 `{ ref = "R" }`，位向量和布尔槽逐输入重放。其他复合值可在 Sail 中投影为标量。
 
 ### 汇合点探针
 

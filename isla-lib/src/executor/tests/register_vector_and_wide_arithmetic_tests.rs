@@ -358,3 +358,38 @@ fn diamond_depth_and_workers_differential() {
         }
     }
 }
+
+#[test]
+fn register_selection_shares_tests_for_each_index_bit() {
+    use smtlib::Exp::{And, Eq, Neq, Var};
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let shared = empty_shared_state();
+    let mut frame = make_frame(vec![Instr::End]);
+    let index = solver.declare_bitvector(5, info());
+    let regs: Vec<_> = (950..982).map(test_name).collect();
+    for (slot, &reg) in regs.iter().enumerate() {
+        frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B64::new(slot as u64 + 7, 8))));
+    }
+    let definitions = |solver: &Solver<B64>| {
+        solver.trace().to_vec().iter().filter(|e| matches!(e, Event::Smt(smtlib::Def::DefineConst(..), ..))).count()
+    };
+    let before = definitions(&solver);
+    let result = read_register_from_vector(
+        Val::Symbolic(index),
+        Val::Vector(regs.iter().copied().map(Val::Ref).collect()),
+        Arc::make_mut(&mut frame.local_state),
+        &shared,
+        &mut solver,
+        info(),
+    )
+    .unwrap();
+    let added = definitions(&solver) - before;
+    for slot in 0..32 {
+        let selected = Eq(Box::new(Var(index)), Box::new(smtlib::bits64(slot, 5)));
+        let different = Neq(Box::new(smt_value(&result, info()).unwrap()), Box::new(smtlib::bits64(slot + 7, 8)));
+        assert!(solver.check_sat_with(&And(Box::new(selected), Box::new(different)), info()).is_unsat().unwrap());
+    }
+    assert!(added <= 6, "5 位下标只需至多 5 个位测试和一个结果定义，实际 {added}");
+}
