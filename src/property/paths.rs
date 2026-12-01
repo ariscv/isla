@@ -9,7 +9,7 @@ use isla_lib::bitvector::BV;
 use isla_lib::error::ExecError;
 use isla_lib::executor::{self, LocalFrame, Run, Task, TaskId, TaskState};
 use isla_lib::ir::{SharedState, Val};
-use isla_lib::primop_util::{guarded_integer_expr, replace_mixed_bits, smt_value};
+use isla_lib::primop_util::{guarded_integer_expr, length_bits, replace_mixed_bits, smt_value};
 use isla_lib::smt::{
     checkpoint, enable_scenario_access_events, enable_trace_event_guards,
     smtlib::{Def, Exp, Ty},
@@ -394,7 +394,11 @@ fn path_summary<B: BV>(
                 event.is_memory_read_or_write()
                     || matches!(
                         event,
-                        Event::ReadReg(..) | Event::ScenarioWriteReg { .. } | Event::Abstract { primitive: true, .. }
+                        Event::ReadReg(..)
+                            | Event::ScenarioWriteReg { .. }
+                            | Event::Abstract { primitive: true, .. }
+                            | Event::Branch { .. }
+                            | Event::Cycle
                     )
             })
             .map(|(event, guard)| (event.clone(), guard.cloned()))
@@ -447,6 +451,25 @@ fn path_summary<B: BV>(
                         guard_smtlib,
                     })
                 }
+                Event::Branch { address } => {
+                    // 分支公告的位宽由 Sail 签名约束为目标地址的位宽。
+                    let width = length_bits(address, solver, SourceLoc::unknown()).unwrap();
+                    abstract_calls.as_mut().unwrap().push(AbstractCall {
+                        trace_index,
+                        primitive: "branch_announce".to_string(),
+                        args: vec![
+                            value_expression(&Val::I128(i128::from(width)), solver, shared, &mut observed),
+                            value_expression(address, solver, shared, &mut observed),
+                        ],
+                        guard_smtlib,
+                    });
+                }
+                Event::Cycle => abstract_calls.as_mut().unwrap().push(AbstractCall {
+                    trace_index,
+                    primitive: "cycle_count".to_string(),
+                    args: Vec::new(),
+                    guard_smtlib,
+                }),
                 _ => {
                     memory_events.as_mut().unwrap().push(memory_event(
                         trace_index,
