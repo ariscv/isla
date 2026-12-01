@@ -739,7 +739,7 @@ def assertion_partition(assertions, scene, seconds):
         require(len(replies) == len(domain) and set(replies) <= {"sat", "unsat"},
                 f"失败断言守卫结果异常 {replies}")
         members = {values for values, reply in zip(domain, replies) if reply == "sat"}
-        require(members and reached.isdisjoint(members), "失败断言须各自可达且守卫互斥")
+        require(members, "失败断言守卫须有可达输入")
         reached.update(members)
     return reached
 
@@ -755,8 +755,7 @@ def summarize_paths(paths, scene, seconds, *, reachability=None):
             group = tuple(sorted(values))
             partition.append(group)
         for key, value in values.items():
-            require(key not in outcomes or (not path.get("terminal") and outcomes[key] == value),
-                    f"同一输入 {key} 有不同结果或重复错误终态")
+            require(key not in outcomes or outcomes[key] == value, f"同一输入 {key} 有不同的终态、值或事件")
             outcomes[key] = value
     failures = [key for key, value in outcomes.items() if value.get("终态") == "assertion_failure"]
     require(sorted(failures) == sorted(map(tuple, scene["assertion_failures"])), f"断言错误输入与预期不一致 {failures}")
@@ -1279,7 +1278,11 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
         result.diagnostics = {}
         if stats.is_file():
             record_diagnostic(result, "stats", lambda: json.loads(stats.read_text(encoding="utf-8")))
-            result.diagnostics.update(result.diagnostics.pop("stats", {}))
+            observed_stats = result.diagnostics.pop("stats", {})
+            if isinstance(observed_stats, dict):
+                result.diagnostics.update(observed_stats)
+            else:
+                result.diagnostics.setdefault("reference_differences", {})["stats"] = "统计 JSON 须为对象"
         paths = json.loads(target.read_text(encoding="utf-8"))
         require(isinstance(paths, list) and all(isinstance(path, dict) for path in paths),
                 f"路径 JSON 须为对象列表，见 {target}")
@@ -1329,16 +1332,25 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
         if loop_observations:
             loop_result = ModeResult(count=result.count, diagnostics=result.diagnostics)
             record_diagnostic(result, "loop_reference", lambda: verify_loop_observations(scene, loop_result, seconds))
-            result.diagnostics.setdefault("reference_differences", {}).update(loop_result.capability_failures)
+            differences = result.diagnostics.setdefault("reference_differences", {})
+            differences.update(loop_result.capability_failures)
+            if loop_result.errors or loop_result.assertions:
+                differences["loop_observations"] = [*loop_result.errors, *loop_result.assertions]
         if enabled and scene["refutation_windows"] is not None:
-            windows = {}
-            for line in process.stderr.splitlines():
-                if line.startswith('{"kind":"loop_refutation_roots"'):
-                    row = json.loads(line)
-                    windows.setdefault(row["window"], []).append(row["count"])
-            result.diagnostics["refutation_windows"] = sorted(sorted(counts) for counts in windows.values())
+            def refutation_windows():
+                windows = {}
+                for line in process.stderr.splitlines():
+                    if line.startswith('{"kind":"loop_refutation_roots"'):
+                        row = json.loads(line)
+                        windows.setdefault(row["window"], []).append(row["count"])
+                return sorted(sorted(counts) for counts in windows.values())
+            record_diagnostic(result, "refutation_windows", refutation_windows)
         if detailed:
-            diagnostic_rows = [json.loads(line) for line in process.stderr.splitlines() if line.startswith('{"')]
+            try:
+                diagnostic_rows = [json.loads(line) for line in process.stderr.splitlines() if line.startswith('{"')]
+            except ValueError as error:
+                result.diagnostics.setdefault("reference_differences", {})["merge_diagnostics"] = str(error)
+                return result
             if rejection_specs:
                 mismatches = {}
                 record_diagnostic(result, "rejection_counts", lambda: verify_rejections(
@@ -1351,8 +1363,8 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
                 record_diagnostic(result, "read_data_ite", lambda: verify_read_data_ite(
                     diagnostic_rows, paths, read_data_ite, result.diagnostics["loop_observations"], seconds))
             if root_rejection:
-                result.diagnostics["root_rejection"] = [
-                    row["failure"] for row in diagnostic_rows if matches_root_rejection(row, root_rejection)]
+                record_diagnostic(result, "root_rejection", lambda: [
+                    row["failure"] for row in diagnostic_rows if matches_root_rejection(row, root_rejection)])
             if local_rejections is not None:
                 record_diagnostic(result, "local_rejections",
                                   lambda: verify_local_rejections(diagnostic_rows, local_rejections))

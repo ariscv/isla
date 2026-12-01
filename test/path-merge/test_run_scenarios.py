@@ -133,6 +133,12 @@ class ProjectEvents(unittest.TestCase):
         with self.assertRaisesRegex(CheckError, "终态"):
             verify_expected_outcomes(scene, self.summarize([normal, self.baseline[1]]))
 
+    def test_identical_error_deliveries_have_the_same_terminal_domain(self):
+        stopped = {**path(), "terminal": "exit"}
+        self.assertEqual(self.summarize([stopped]), self.summarize([stopped, stopped]))
+        with self.assertRaisesRegex(CheckError, "同一输入"):
+            self.summarize([stopped, path()])
+
     def test_inactive_memory_value_may_be_unconstrained(self):
         merged = path(self.bound, [memory_read("byte", self.selected)])
         self.assertIsNone(semantic_difference(self.summarize(self.baseline), self.summarize([merged])))
@@ -674,7 +680,7 @@ class MergeCapabilityFailure(unittest.TestCase):
                 stats = Path(command[command.index("--scenario-stats") + 1])
                 stats.write_text(json.dumps({"region_attempts": 1, "native_z3_checks": 0}))
                 return SimpleNamespace(returncode=code, stdout="ok\n",
-                                       stderr="\n".join(map(json.dumps, logs)))
+                                       stderr="\n".join(map(json.dumps, logs)) + ('\n{"invalid"' if error == "json" else ""))
 
             with patch("run_scenarios.run", side_effect=run_check):
                 return run_profile(scene, source, "default", Path("property"), directory, 30)
@@ -702,7 +708,7 @@ class MergeCapabilityFailure(unittest.TestCase):
                 self.assertEqual([item.status for item in results.values()], ["PASS", "FAIL", "PASS"])
                 self.assertTrue(results["recursive"].errors)
         self.assertEqual([item.status for item in self.execute(off_error=True).values()], ["FAIL", "FAIL", "FAIL"])
-        for diagnostic in ("root", "census", "summary", "truncated", "shape-tool"):
+        for diagnostic in ("root", "census", "summary", "truncated", "shape-tool", "json"):
             with self.subTest(diagnostic=diagnostic):
                 self.assertEqual(self.execute(error=diagnostic)["recursive"].status, "XFAIL")
 
