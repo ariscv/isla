@@ -516,6 +516,14 @@ impl<B: BV> Val<B> {
         vars
     }
 
+    pub(crate) fn carries_register_reference(&self) -> bool {
+        match self {
+            Val::Ref(_) => true,
+            Val::Ctor(_, payload) => payload.carries_register_reference(),
+            _ => false,
+        }
+    }
+
     /// 检查值及其全部载荷是否包含内部的符号位宽。
     pub fn contains_sym_bits(&self) -> bool {
         match self {
