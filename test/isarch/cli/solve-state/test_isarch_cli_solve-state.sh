@@ -633,9 +633,19 @@ PYEOF
     pass
 }
 
+t_symbolic_assertion_domains() {
+    need_bin || return
+    if python3 "$SCRIPT_DIR/symbolic_assertion.py" --isarch "$ISARCH_BIN"; then
+        pass
+    else
+        fail "符号断言未按输入分别保留成功与失败叶"
+    fi
+}
+
 # ========== 注册表 ==========
 
 ALL_TESTS=(
+    t_symbolic_assertion_domains
     t_solve_state_no_filter
     t_solve_state_help
     t_load_no_gates_timeout
