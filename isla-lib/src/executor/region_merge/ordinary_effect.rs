@@ -28,7 +28,7 @@ pub(in crate::executor) fn pause<'ir, B: BV>(
     let instruction = &frame.instrs[frame.pc];
     if matches!(instruction, Instr::PrimopVariadic(_, f, _, _)
         if primop::variadic_effect(*f) == Some(primop::Effect::ReadsMemory))
-        && frame.memory().has_opaque_read_callback(false)
+        && !frame.memory().is_pure_reader()
     {
         if timeout.timed_out_with(|| frame.path_timing.snapshot()) {
             return Err(ExecError::Timeout);

@@ -728,7 +728,6 @@ pub(crate) struct ArmSuffixEvent<B> {
     pub(crate) guard: Option<Exp<Sym>>,
     pub(crate) event: Event<B>,
     pub(crate) register_read_occurrence: Option<usize>,
-    pub(crate) ordered_register_read: bool,
     pub(crate) cycle: bool,
 }
 
@@ -848,12 +847,11 @@ impl<B: BV> Event<B> {
         matches!(self, Event::WriteMem { .. })
     }
 
-    fn has_trace_guard(&self, ordered_reads: bool) -> bool {
+    fn has_trace_guard(&self) -> bool {
         self.is_memory_read_or_write()
             || matches!(self, Event::Branch { .. } | Event::ScenarioJoinProbe { .. })
             || (matches!(self, Event::Abstract { .. }) && !self.is_register_write())
-            || ((ordered_reads || TRACE_EVENT_GUARDS.get().is_some()) && matches!(self, Event::ReadReg(..)))
-            || (ordered_reads && self.is_register_write())
+            || (TRACE_EVENT_GUARDS.get().is_some() && matches!(self, Event::ReadReg(..)))
             || (scenario_access_events_enabled()
                 && matches!(self, Event::ScenarioWriteReg { .. } | Event::Abstract { primitive: true, .. }))
     }
@@ -1000,14 +998,9 @@ impl<B: BV> Trace<B> {
             .flat_map(|trace| trace.head_events().rev())
     }
 
-    fn record_event_guards(
-        &mut self,
-        offset: usize,
-        events: &[(Option<Exp<Sym>>, Event<B>)],
-        ordered_register_reads: bool,
-    ) {
+    fn record_event_guards(&mut self, offset: usize, events: &[(Option<Exp<Sym>>, Event<B>)]) {
         self.event_guards.extend(events.iter().enumerate().filter_map(|(index, (guard, event))| {
-            if event.has_trace_guard(ordered_register_reads) || event.is_cycle() {
+            if event.has_trace_guard() || event.is_cycle() {
                 guard.as_ref().map(|guard| (offset + index, guard.clone()))
             } else {
                 None

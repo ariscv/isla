@@ -3,8 +3,6 @@ use super::*;
 use finite_domain::BUFFERED;
 use std::borrow::Borrow;
 use std::cell::OnceCell;
-use std::collections::BTreeSet;
-use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TRANSACTION_ID: AtomicU64 = AtomicU64::new(0);
@@ -94,7 +92,6 @@ pub struct SolverTransaction {
 pub(crate) struct RegionGroupEffects<B> {
     events: Vec<(Option<Exp<Sym>>, Event<B>)>,
     cycles: i128,
-    ordered_register_reads: bool,
 }
 
 struct RegisterReadSelection<'events, B> {
@@ -635,11 +632,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 .zip(self.transaction_events.iter().map(|event| event.as_ref().clone()))
                 .collect();
             let start = self.trace.head.len();
-            self.trace.record_event_guards(
-                start,
-                &self.committed_transaction_events,
-                self.logical_arms.ordered_register_reads,
-            );
+            self.trace.record_event_guards(start, &self.committed_transaction_events);
             self.trace.head.extend(self.transaction_events.drain(..).map(Arc::unwrap_or_clone));
             if let Some(footprint) = &mut self.transaction_footprint {
                 footprint.clear();
@@ -686,7 +679,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let (cycles, inspected) =
             self.visit_logical_arm(arm, |_, event, guard| events.push((guard.cloned(), event.clone())));
         scan.items = inspected;
-        RegionGroupEffects { events, cycles, ordered_register_reads: self.logical_arms.ordered_register_reads }
+        RegionGroupEffects { events, cycles }
     }
 
     /// 冻结或发布的迹包含逻辑臂的共同前缀，周期也从已发布迹的末尾起算。
@@ -719,17 +712,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         (cycles, inspected)
     }
 
-    pub(crate) fn add_region_register_read(&mut self, event: Event<B>, occurrence: usize, ordered: bool) {
+    pub(crate) fn add_region_register_read(&mut self, event: Event<B>, occurrence: usize) {
         self.add_event(event);
-        self.logical_arms.mark_register_read(occurrence, ordered);
-    }
-
-    pub(crate) fn add_ordered_region_register_write(&mut self, event: Event<B>) {
-        assert!(event.is_register_write(), "有序写标记必须对应寄存器写");
-        if !self.savepoints.is_empty() {
-            self.logical_arms.ordered_register_reads = true;
-        }
-        self.add_event(event);
+        self.logical_arms.mark_register_read(occurrence);
     }
 
     /// 将已 alpha 重命名的远端臂事件加入当前保存点。
@@ -758,10 +743,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 *solver.transaction_event_guards.last_mut().expect("导入事件必须进入事务缓冲") =
                     item.guard.map(Arc::new);
                 if let Some(occurrence) = item.register_read_occurrence {
-                    solver.logical_arms.mark_register_read(occurrence, item.ordered_register_read);
-                } else if item.ordered_register_read {
-                    assert!(solver.transaction_events.last().unwrap().is_register_write());
-                    solver.logical_arms.ordered_register_reads = true;
+                    solver.logical_arms.mark_register_read(occurrence);
                 }
                 if item.cycle {
                     solver.logical_arms.mark_cycle(solver.transaction_events.len());
@@ -784,8 +766,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     guard: guard.as_deref().cloned(),
                     event: event.as_ref().clone(),
                     register_read_occurrence: read.map(|value| value.get() - 1),
-                    ordered_register_read: (read.is_some() || event.is_register_write())
-                        && self.logical_arms.ordered_register_reads,
                     cycle,
                 })
             })
@@ -795,9 +775,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 只合并组内实际读取的同值同序号事件。跨组复用较早的位置时，
     /// 保持读取在引用其值的定义前，并遵守组内非 SMT 事件的顺序。
     fn project_register_reads(&self, arm: Option<LogicalArm>) -> (HashMap<usize, Option<Exp<Sym>>>, usize) {
-        if self.logical_arms.ordered_register_reads {
-            return self.project_ordered_register_reads(arm);
-        }
         let mut reads: HashMap<_, Vec<RegisterReadSelection<'_, B>>> = HashMap::new();
         let mut inspected = self.transaction_events.len();
         for (index, ((event, guard), (selected, _, occurrence))) in self
@@ -852,71 +829,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         (projected, inspected)
     }
 
-    /// 只在两次读取互斥且本次读取不会跨越同一输入可见的事件时复用较早位置。
-    fn project_ordered_register_reads(&self, arm: Option<LogicalArm>) -> (HashMap<usize, Option<Exp<Sym>>>, usize) {
-        let mut reads: HashMap<_, Vec<(&Val<B>, usize)>> = HashMap::new();
-        let mut projected = HashMap::<usize, Option<Exp<Sym>>>::new();
-        let mut positions = BTreeSet::new();
-        let mut inspected = self.transaction_events.len();
-        for (index, ((event, guard), (visible, _, occurrence))) in self
-            .transaction_events
-            .iter()
-            .map(Arc::as_ref)
-            .zip(&self.transaction_event_guards)
-            .zip(self.logical_arms.group_events(arm))
-            .enumerate()
-        {
-            let Some(occurrence) = occurrence else {
-                if visible && !matches!(event, Event::Smt(..) | Event::Fork(..) | Event::Merge(..)) {
-                    positions.insert(index);
-                }
-                continue;
-            };
-            let Event::ReadReg(register, accessor, value) = event else {
-                unreachable!("只有寄存器读取拥有读取序号")
-            };
-            let candidates = reads.entry((*register, accessor.as_slice(), occurrence)).or_default();
-            if !visible {
-                // 其他组的同值读取可以提供早于依赖此值的定义的位置。
-                if !candidates.iter().any(|(prior, _)| *prior == value) {
-                    candidates.push((value, index));
-                }
-                continue;
-            }
-            let earlier = candidates.iter().find(|(prior, position)| {
-                if *prior != value {
-                    return false;
-                }
-                if projected.get(position).is_some_and(|prior| !disjoint_event_guards(prior.as_ref(), guard.as_deref()))
-                {
-                    return false;
-                }
-                // 已复用的读取只在其发布位置挡住同一输入的后续读取。
-                positions.range((Excluded(*position), Unbounded)).rev().all(|between| {
-                    inspected += 1;
-                    let prior = match projected.get(between) {
-                        Some(prior) => prior.as_ref(),
-                        None => self.transaction_event_guards[*between].as_deref(),
-                    };
-                    disjoint_event_guards(prior, guard.as_deref())
-                })
-            });
-            let position = match earlier {
-                Some((_, position)) => *position,
-                None => {
-                    candidates.push((value, index));
-                    index
-                }
-            };
-            positions.insert(position);
-            projected
-                .entry(position)
-                .and_modify(|prior| union_event_guard(prior, guard.as_deref()))
-                .or_insert_with(|| guard.as_deref().cloned());
-        }
-        (projected, inspected)
-    }
-
+    /// 在排除正常域之前，冻结当前臂的前缀和完整到达条件。
     pub(super) fn invalidate_error_snapshot(&mut self, start: usize) {
         if let Some(root) = self.savepoints.first_mut() {
             root.arm_error_blocks.get_mut().truncate(start);
@@ -943,12 +856,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut guards = Vec::new();
         let mut offset = 0;
         let mut memory_index = prefix.memory_events_before_arm;
-        let ordered_reads = self.logical_arms.ordered_register_reads;
         let (cycles, _) = self.visit_logical_arm(arm, |index, event, guard| {
             selected[index] = true;
             let memory = event.is_memory_read_or_write();
             if let Some(guard) = guard {
-                if event.has_trace_guard(ordered_reads) {
+                if event.has_trace_guard() {
                     event_guards.push((offset, guard.clone()));
                 }
                 if memory {
@@ -984,7 +896,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.remove_published_suffix(0);
         self.trace.head = effects.events.iter().map(|(_, event)| event.clone()).collect();
         self.trace.event_guards.clear();
-        self.trace.record_event_guards(0, &effects.events, effects.ordered_register_reads);
+        self.trace.record_event_guards(0, &effects.events);
         self.index_published_suffix(0);
         self.committed_transaction_events = effects.events;
         self.cycles = effects.cycles;
@@ -1223,23 +1135,6 @@ fn union_event_guard(condition: &mut Option<Exp<Sym>>, guard: Option<&Exp<Sym>>)
     };
 }
 
-// 只使用守卫自身能证明的互斥关系，投影不发起求解查询。缺省守卫表示 true。
-fn disjoint_event_guards(left: Option<&Exp<Sym>>, right: Option<&Exp<Sym>>) -> bool {
-    use Exp::{And, Bool, Not, Or};
-
-    match (left, right) {
-        (Some(Bool(false)), _) | (_, Some(Bool(false))) => true,
-        (Some(Not(a)), Some(b)) if a.as_ref() == b => true,
-        (Some(a), Some(Not(b))) if a == b.as_ref() => true,
-        (Some(Or(a, b)), _) => disjoint_event_guards(Some(a), right) && disjoint_event_guards(Some(b), right),
-        (_, Some(Or(a, b))) => disjoint_event_guards(left, Some(a)) && disjoint_event_guards(left, Some(b)),
-        (Some(And(a, b)), _) => disjoint_event_guards(Some(a), right) || disjoint_event_guards(Some(b), right),
-        (_, Some(And(a, b))) => disjoint_event_guards(left, Some(a)) || disjoint_event_guards(left, Some(b)),
-        _ => false,
-    }
-}
-
-// 既有读取整理算法；事件条件随事件一起移动，不能只重排主缓冲。
 fn order_register_reads<B: BV>(
     events: &mut Vec<impl Borrow<Event<B>>>,
     guards: &mut Vec<Option<Arc<Exp<Sym>>>>,

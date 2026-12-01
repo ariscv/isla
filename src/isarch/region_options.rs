@@ -73,19 +73,16 @@ mod tests {
     fn path_merge_cli_defaults_preserve_toml_and_override() {
         let mut limits = ExecutionLimitsConfig::default();
         cli(&mut limits, &[]).unwrap();
-        assert!(limits.path_merge.strategy.is_none() && limits.path_merge.ordered_events.is_none());
-        cli(&mut limits, &["--merge-strategy=flat", "--ordered-events=true"]).unwrap();
+        assert!(limits.path_merge.strategy.is_none());
+        cli(&mut limits, &["--merge-strategy=flat"]).unwrap();
         assert_eq!(limits.path_merge.strategy, Some(MergeStrategy::Flat));
-        assert_eq!(limits.path_merge.ordered_events, Some(true));
         cli(&mut limits, &[]).unwrap();
-        assert_eq!(limits.path_merge.ordered_events, Some(true));
-        cli(&mut limits, &["--merge-strategy=recursive", "--ordered-events=false"]).unwrap();
+        cli(&mut limits, &["--merge-strategy=recursive"]).unwrap();
         assert_eq!(limits.path_merge.strategy, Some(MergeStrategy::Recursive));
-        assert_eq!(limits.path_merge.ordered_events, Some(false));
         assert!(limits.path_merge.regions.is_none());
         for args in [
             ["--merge-strategy=bad"],
-            ["--ordered-events=1"],
+            ["--ordered-events=true"],
             ["--region-coi-query-slicing=true"],
             ["--region-incremental-choice-dag=true"],
         ] {
@@ -105,7 +102,6 @@ bv_rewrite = false
 
 [path_merge]
 strategy = "flat"
-ordered_events = true
 max_merge_depth = 7
 merge_concrete_values = false
 finite_domain_enumeration = false
@@ -124,7 +120,6 @@ query_dump_dir = "queries"
             "--region-bool-proof-rlimit=11",
             "--bv-rewrite=false",
             "--merge-strategy=flat",
-            "--ordered-events=true",
             "--region-max-merge-depth=7",
             "--merge-concrete-values=false",
             "--finite-domain-enumeration=false",

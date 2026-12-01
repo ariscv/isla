@@ -313,12 +313,6 @@ enum Overlap {
 }
 
 impl<B> Memory<B> {
-    /// 有状态的读必须使用原成员。严格模式也保留所有设备的原始调用边界。
-    pub(crate) fn has_opaque_read_callback(&self, ordered_events: bool) -> bool {
-        !self.is_pure_reader()
-            || (ordered_events && self.regions.iter().any(|region| matches!(region, Region::Custom(..))))
-    }
-
     /// 只有所有自定义读取都明确满足纯观察契约，才允许共享整个内存容器。
     /// Constrained 的任意闭包没有纯读取声明接口，保守地保留原帧复制行为。
     pub fn is_pure_reader(&self) -> bool {
@@ -368,14 +362,10 @@ impl<B: BV> Memory<B> {
         address: &Val<B>,
         data: &Val<B>,
         solver: &mut Solver<B>,
-        ordered_events: bool,
     ) -> Result<Option<StateEffectReason>, ExecError> {
-        if ordered_events && self.ram_version().is_none() {
-            return Ok(Some(StateEffectReason::MissingRamVersion));
-        }
         let bytes = data_bytes(data, solver)?;
         if bytes == 0 {
-            return Ok(ordered_events.then_some(StateEffectReason::ZeroByteWrite));
+            return Ok(None);
         }
         if !self.has_mergeable_ram_writes() {
             return Ok(Some(StateEffectReason::MissingRamVersion));

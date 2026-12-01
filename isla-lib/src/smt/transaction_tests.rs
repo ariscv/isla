@@ -49,13 +49,7 @@ fn transaction_definition_footprint_matches_events_without_rescanning() {
         Event::Smt(DefineConst(imported, Or(Box::new(Var(base)), Box::new(Bool(false)))), DefAttrs::default(), info),
         Event::Smt(Assert(Var(imported)), DefAttrs::default(), info),
     ]
-    .map(|event| ArmSuffixEvent {
-        event,
-        guard: Some(Var(base)),
-        register_read_occurrence: None,
-        ordered_register_read: false,
-        cycle: false,
-    });
+    .map(|event| ArmSuffixEvent { event, guard: Some(Var(base)), register_read_occurrence: None, cycle: false });
     solver.import_arm_suffix(arm, suffix);
     solver.abbreviate_guard(Var(input), info);
     solver.get_enum(Name::from_u32(100), 2);
@@ -162,7 +156,6 @@ fn 根事务可导入重命名后的远端臂后缀() {
             guard: item.guard.as_ref().map(|guard| remap.exp(guard)),
             event: remap.event(&item.event),
             register_read_occurrence: item.register_read_occurrence,
-            ordered_register_read: item.ordered_register_read,
             cycle: item.cycle,
         })
         .collect::<Vec<_>>();
@@ -182,11 +175,7 @@ fn 远端臂导入保留寄存器读取投影序号() {
     remote.start_transaction();
     let remote_arm = remote.new_logical_arm(None);
     remote.with_logical_arm(remote_arm, |solver| {
-        solver.add_region_register_read(
-            Event::ReadReg(Name::from_u32(800), Vec::new(), Val::Bits(B64::zeros(64))),
-            7,
-            true,
-        );
+        solver.add_region_register_read(Event::ReadReg(Name::from_u32(800), Vec::new(), Val::Bits(B64::zeros(64))), 7);
     });
     let suffix = remote.export_arm_suffix(remote_arm).unwrap();
     assert_eq!(suffix[0].register_read_occurrence, Some(7));
@@ -197,7 +186,6 @@ fn 远端臂导入保留寄存器读取投影序号() {
     target.import_arm_suffix(target_arm, suffix);
     let imported = target.export_arm_suffix(target_arm).unwrap();
     assert_eq!(imported[0].register_read_occurrence, Some(7));
-    assert!(imported[0].ordered_register_read);
 }
 
 #[test]
@@ -223,7 +211,7 @@ fn nested_remote_suffix_is_relative_to_the_savepoint_and_rolls_back_with_the_par
         let child = remote.new_logical_arm(Some(parent));
         remote.start_transaction_with_guard(Some(Var(child_guard)));
         remote.with_logical_arm(child, |remote| {
-            remote.add_region_register_read(Event::ReadReg(Name::from_u32(40), vec![], Val::I64(4)), 7, false);
+            remote.add_region_register_read(Event::ReadReg(Name::from_u32(40), vec![], Val::I64(4)), 7);
             remote.cycle_count();
             let alias = remote.define_const(Var(value), loc);
             remote.assert(Var(alias));
@@ -1554,14 +1542,14 @@ fn savepoint_rollback_restores_logical_arm_projection() {
         solver.join_logical_arm(joined, [sibling]);
         solver.join_logical_arm(owner, [joined]);
         solver.with_logical_arm(joined, |solver| {
-            solver.add_region_register_read(Event::ReadReg(Name::from_u32(40), vec![], Val::I64(0)), 0, true);
+            solver.add_region_register_read(Event::ReadReg(Name::from_u32(40), vec![], Val::I64(0)), 0);
         });
         if commit_child {
             solver.commit_transaction();
         }
 
         assert_eq!(solver.with_logical_arm(owner, |solver| solver.arm_error_snapshot(owner).0.cycles), 1);
-        assert!(solver.logical_arms.ordered_register_reads);
+        assert!(solver.logical_arms.has_register_reads());
         solver.rollback_transaction(rejected);
 
         assert_eq!(
@@ -1569,7 +1557,7 @@ fn savepoint_rollback_restores_logical_arm_projection() {
             0,
             "撤销的汇合不能把兄弟臂的周期留在错误快照中"
         );
-        assert!(!solver.logical_arms.ordered_register_reads);
+        assert!(!solver.logical_arms.has_register_reads());
         let check_allocation = solver.start_transaction();
         assert_eq!(solver.new_logical_arm(None).id(), joined.id());
         solver.rollback_transaction(check_allocation);

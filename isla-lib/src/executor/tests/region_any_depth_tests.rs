@@ -461,18 +461,8 @@ fn outer_join_merges_equivalent_fragments_to_fewest_paths() {
             for reverse in [false, true] {
                 let mut limits = strategy.limits();
                 limits.merge_concrete_values = false;
-                let ordered = limits.ordered_events;
                 let merged = run(limits, reverse);
-                let expect = if ordered {
-                    if different {
-                        4
-                    } else {
-                        2
-                    }
-                } else {
-                    1
-                };
-                assert_eq!(equivalent_paths(&plain, &merged, 2, true), (4, expect), "{strategy:?}，逆序 {reverse}");
+                assert_eq!(equivalent_paths(&plain, &merged, 2, true), (4, 1), "{strategy:?}，逆序 {reverse}");
                 equivalent_register_paths(&plain, &merged, 2);
                 let context = Context::new(Config::new());
                 for path in &merged {

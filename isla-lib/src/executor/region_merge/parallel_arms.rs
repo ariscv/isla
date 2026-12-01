@@ -18,7 +18,6 @@ pub(super) fn transferable_instruction<B: BV>(
     frame: &LocalFrame<B>,
     shared: &SharedState<B>,
     variadic_effect: Option<primop::Effect>,
-    ordered_events: bool,
     unordered_data_write: bool,
 ) -> bool {
     use primop::Effect;
@@ -34,12 +33,10 @@ pub(super) fn transferable_instruction<B: BV>(
         Instr::PrimopUnary(_, f, ..) => {
             primop::unary_effect(*f) == Some(Effect::Pure)
                 || constraint_unary(*f)
-                || (!ordered_events && primop::cycle_primitive(*f).is_some())
+                || primop::cycle_primitive(*f).is_some()
         }
         Instr::PrimopBinary(_, f, ..) => {
-            primop::binary_effect(*f) == Some(Effect::Pure)
-                || constraint_binary(*f)
-                || (!ordered_events && primop::is_branch_announce(*f))
+            primop::binary_effect(*f) == Some(Effect::Pure) || constraint_binary(*f) || primop::is_branch_announce(*f)
         }
         // 多元内存读已通过共同的 preflight 读取检查。
         Instr::PrimopVariadic(..) => {
@@ -246,8 +243,7 @@ fn run_b<'ir, B: BV>(
                 return Ok(None);
             }
         }
-        let ordered_reads = base.local_state.speculative_access.as_ref().unwrap().ordered_events;
-        if !errors.tasks.get_mut().unwrap().iter().all(|task| transferable_error(task, &prefix, ordered_reads, start)) {
+        if !errors.tasks.get_mut().unwrap().iter().all(|task| transferable_error(task, &prefix, start)) {
             return Ok(None);
         }
         frame.path_timing.pause_active();
@@ -303,12 +299,7 @@ fn guard_available(guard: &smtlib::Exp<Sym>, start: u32, defined: &HashSet<Sym>)
 }
 
 /// 叶快照只交付入口检查点后的本段。没有读取序号的冻结叶仅接纳每个字段的一次读取。
-fn transferable_error<B: BV>(
-    task: &Task<B>,
-    prefix: &Arc<Option<crate::smt::Trace<B>>>,
-    ordered_reads: bool,
-    start: u32,
-) -> bool {
+fn transferable_error<B: BV>(task: &Task<B>, prefix: &Arc<Option<crate::smt::Trace<B>>>, start: u32) -> bool {
     let mut reads = HashSet::new();
     let trace = task.checkpoint.trace().as_ref().expect("错误叶必须有冻结前缀");
     if !Arc::ptr_eq(trace.path_cache_parts().2, prefix) {
@@ -332,7 +323,7 @@ fn transferable_error<B: BV>(
             return false;
         }
         match event {
-            Event::ReadReg(reg, field, _) if ordered_reads || !reads.insert((*reg, field)) => return false,
+            Event::ReadReg(reg, field, _) if !reads.insert((*reg, field)) => return false,
             Event::Smt(smtlib::Def::DefineEnum(..), ..) | Event::WriteMem { .. } => return false,
             _ => (),
         }
@@ -365,7 +356,6 @@ fn import_error<'ir, 'task, B: BV>(
                 guard: guard.map(|g| remap.exp(g)),
                 event: remap.event(event),
                 register_read_occurrence: matches!(event, Event::ReadReg(..)).then_some(0),
-                ordered_register_read: false,
                 cycle: matches!(event, Event::Cycle),
             }),
         );

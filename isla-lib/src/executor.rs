@@ -144,7 +144,7 @@ fn get_and_initialize<'state, 'ir, B: BV>(
     })
 }
 
-/// 正常执行和有序区域保留模型规定的寄存器读，无序区域读当前臂的最新赋值。
+/// 普通执行保留模型规定的寄存器读，区域执行读当前臂的最新赋值。
 fn read_register<'a, 'ir, B: BV>(
     regs: &'a mut RegisterBindings<'ir, B>,
     access: Option<&region_merge::AccessLog<B>>,
@@ -153,11 +153,8 @@ fn read_register<'a, 'ir, B: BV>(
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Option<&'a Val<B>>, ExecError> {
-    let value = if access.is_some_and(|log| !log.ordered_events) {
-        regs.get_latest(id, shared, solver, info)?
-    } else {
-        regs.get(id, shared, solver, info)?
-    };
+    let value =
+        if access.is_some() { regs.get_latest(id, shared, solver, info)? } else { regs.get(id, shared, solver, info)? };
     debug_assert!(!value.is_some_and(Val::contains_sym_bits), "寄存器读取前必须已收束位宽");
     Ok(value)
 }
@@ -596,13 +593,9 @@ fn write_register_from_vector<'ir, B: BV>(
         ConcreteIndex(i) => {
             // This unwrap should be same as all register references must point to value registers
             region_merge::record_write(local_state, regs[i], true)?;
-            if local_state.speculative_access.as_ref().is_none_or(|access| access.ordered_events) {
+            if local_state.speculative_access.is_none() {
                 crate::primop_util::prepare_register_event(&mut value, solver, info)?;
-                region_merge::record_register_write_event(
-                    local_state,
-                    Event::WriteReg(regs[i], Vec::new(), value.clone()),
-                    solver,
-                );
+                solver.add_event(Event::WriteReg(regs[i], Vec::new(), value.clone()));
             }
             if crate::smt::scenario_access_events_enabled() && !shared_state.untraced_registers.contains(&regs[i]) {
                 solver.add_event(Event::ScenarioWriteReg { register: regs[i], data: value.clone(), selected: None });
@@ -684,17 +677,13 @@ fn write_register_from_vector<'ir, B: BV>(
             for (register, selected) in observed {
                 solver.add_event(Event::ScenarioWriteReg { register, data: value.clone(), selected: Some(selected) });
             }
-            if local_state.speculative_access.as_ref().is_none_or(|access| access.ordered_events) {
-                region_merge::record_register_write_event(
-                    local_state,
-                    Event::Abstract {
-                        name: WRITE_REGISTER_FROM_VECTOR,
-                        primitive: true,
-                        args: vec![n, value, regs_vector, Val::Vector(reg_values)],
-                        return_value: Val::Unit,
-                    },
-                    solver,
-                );
+            if local_state.speculative_access.is_none() {
+                solver.add_event(Event::Abstract {
+                    name: WRITE_REGISTER_FROM_VECTOR,
+                    primitive: true,
+                    args: vec![n, value, regs_vector, Val::Vector(reg_values)],
+                    return_value: Val::Unit,
+                });
             }
         }
     }
@@ -1014,13 +1003,9 @@ fn assign_with_accessor<'ir, B: BV>(
                 cost::make_mut(&mut local_state.lets).insert(*id, UVal::Init(v));
             } else {
                 if !shared_state.untraced_registers.contains(id) {
-                    if local_state.speculative_access.as_ref().is_none_or(|access| access.ordered_events) {
+                    if local_state.speculative_access.is_none() {
                         crate::primop_util::prepare_register_event(&mut v, solver, info)?;
-                        region_merge::record_register_write_event(
-                            local_state,
-                            Event::WriteReg(*id, accessor.to_vec(), v.clone()),
-                            solver,
-                        );
+                        solver.add_event(Event::WriteReg(*id, accessor.to_vec(), v.clone()));
                     }
                     if crate::smt::scenario_access_events_enabled() {
                         solver.add_event(Event::ScenarioWriteReg { register: *id, data: v.clone(), selected: None });
@@ -1062,37 +1047,15 @@ fn assign_with_accessor<'ir, B: BV>(
             }
         }
 
-        Loc::Addr(loc) => {
-            if let Some(access) = &local_state.speculative_access {
-                if access.ordered_events && (access.global_state || !access.writes_allowed) {
-                    return Err(access.reject_with_detail(
-                        SpeculativeRejectReason::StateEffect,
-                        RejectionDetail::StateEffect(StateEffectReason::IndirectWriteDepth),
-                    ));
-                }
+        Loc::Addr(loc) => match get_loc_and_initialize(loc, local_state, shared_state, solver, accessor, info, true)? {
+            Val::Ref(reg) => assign_with_accessor(&Loc::Id(reg), v, local_state, shared_state, solver, accessor, info)?,
+            reference @ Val::Guarded(..) => {
+                let mut registers = Vec::new();
+                let index = reference_index(reference, &mut registers, solver, info)?;
+                write_register_from_vector(index, v, Val::Vector(registers), local_state, shared_state, solver, info)?;
             }
-            match get_loc_and_initialize(loc, local_state, shared_state, solver, accessor, info, true)? {
-                Val::Ref(reg) => {
-                    assign_with_accessor(&Loc::Id(reg), v, local_state, shared_state, solver, accessor, info)?
-                }
-                reference @ Val::Guarded(..)
-                    if local_state.speculative_access.as_ref().is_none_or(|r| !r.ordered_events) =>
-                {
-                    let mut registers = Vec::new();
-                    let index = reference_index(reference, &mut registers, solver, info)?;
-                    write_register_from_vector(
-                        index,
-                        v,
-                        Val::Vector(registers),
-                        local_state,
-                        shared_state,
-                        solver,
-                        info,
-                    )?;
-                }
-                _ => panic!("Cannot get address of non-reference {:?}", loc),
-            }
-        }
+            _ => panic!("Cannot get address of non-reference {:?}", loc),
+        },
         Loc::Index(..) => panic!("配置表达式的向量下标不能出现在 IR 赋值位置"),
     };
     Ok(())
@@ -3189,7 +3152,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     solver,
                     if merge_record::enabled() { primop::unary_effect(*f) } else { None },
                     |solver, frame| {
-                        if task_state.execution_limits.as_ref().is_some_and(|limits| !limits.ordered_events) {
+                        if task_state.execution_limits.is_some() {
                             match primop::cycle_primitive(*f) {
                                 Some(primop::CyclePrimitive::Tick) => {
                                     let cycles = &mut cost::make_mut(&mut frame.local_state).cycles;
@@ -6042,7 +6005,7 @@ mod tests {
         #[test]
         fn 合并必须保留重复读取次数() {
             let mut observations = Vec::new();
-            for (enabled, ordered) in [(false, false), (true, false), (true, true)] {
+            for enabled in [false, true] {
                 let mut shared = empty_shared_state();
                 let reg = shared.symtab.intern("zrepeated_read_reg");
                 let cond = test_name(580);
@@ -6060,9 +6023,8 @@ mod tests {
                     Instr::End,
                 ]);
                 frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B64::new(42, 8))));
-                let mut limits = ExecutionLimits::default().with_path_merging(enabled);
-                // 同一输入连续读取同一寄存器两次，有序和无序访问迹都要保留两次。
-                limits.ordered_events = ordered;
+                let limits = ExecutionLimits::default().with_path_merging(enabled);
+                // 同一输入连续读取同一寄存器两次，访问迹保留两次。
                 let state = TaskState::new().with_execution_limits(limits);
                 let out = Mutex::new(Vec::new());
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, solver, out| {
@@ -11567,7 +11529,7 @@ mod tests {
         }
 
         #[test]
-        fn write_read_interleaving() {
+        fn region_publishes_read_and_final_register_write() {
             let mut shared = empty_shared_state();
             let written = shared.symtab.intern("zinterleaved_write");
             let read = shared.symtab.intern("zinterleaved_read");
@@ -11587,14 +11549,6 @@ mod tests {
             frame.regs_mut().insert(written, false, UVal::Init(Val::Bits(B64::new(0, 8))));
             frame.regs_mut().insert(read, false, UVal::Init(Val::Bits(B64::new(3, 8))));
             let merged = merge_region_for_test(cond, 4, &mut frame, &shared, &mut solver, info(), None, None).unwrap();
-            if merged.is_none() {
-                assert!(!solver
-                    .trace()
-                    .to_vec()
-                    .iter()
-                    .any(|event| matches!(event, Event::ReadReg(..) | Event::WriteReg(..))));
-                return;
-            }
             assert_eq!(merged, Some(6));
             let events: Vec<_> = solver
                 .trace()
@@ -11607,8 +11561,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            eprintln!("合并后读写顺序={events:?}");
-            assert_eq!(events, vec![("write", written), ("read", read)]);
+            assert_eq!(events, vec![("read", read), ("write", written)]);
         }
 
         #[test]
@@ -11749,42 +11702,6 @@ mod tests {
                     Err(ExecError::OutOfBounds("vector_access"))
                 ));
             }
-        }
-
-        #[test]
-        fn different_register_read_order_rejects_merge() {
-            let mut shared = empty_shared_state();
-            let left = shared.symtab.intern("zreview_read_left");
-            let right = shared.symtab.intern("zreview_read_right");
-            crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-            let ctx = Context::new(Config::new());
-            let mut solver = Solver::<B64>::new(&ctx);
-            let cond = solver.declare_const(smtlib::Ty::Bool, info());
-            let mut frame = make_frame(vec![
-                Instr::Jump(Exp::Bool(true), 4, info()),
-                Instr::Copy(Loc::Id(RETURN), Exp::Id(left), info()),
-                Instr::Copy(Loc::Id(RETURN), Exp::Id(right), info()),
-                Instr::Goto(6),
-                Instr::Copy(Loc::Id(RETURN), Exp::Id(right), info()),
-                Instr::Copy(Loc::Id(RETURN), Exp::Id(left), info()),
-                Instr::End,
-            ]);
-            for reg in [left, right] {
-                frame.regs_mut().insert(reg, false, UVal::Init(Val::Bool(true)));
-            }
-            // 此处验证只能交付单个结果时的拒绝与回滚。
-            let mut limits = ExecutionLimits::default();
-            limits.ordered_events = true;
-            limits.max_region_fragments = Some(1);
-            let handler = ExecutionLimitHandler::new(&limits);
-            assert_eq!(
-                merge_region_for_test(cond, 4, &mut frame, &shared, &mut solver, info(), Some(&handler), None).unwrap(),
-                None
-            );
-            assert!(
-                !solver.trace().to_vec().iter().any(|event| matches!(event, Event::ReadReg(..))),
-                "拒绝合并必须回滚读取事件"
-            );
         }
 
         #[test]
@@ -11992,50 +11909,6 @@ mod tests {
             assert_eq!(merged, Some(4));
             assert_eq!(reads.iter().copied().collect::<HashSet<_>>(), HashSet::from([left, right]));
             assert_eq!(frame.region_merge_records()[0].single_arm_reads.len(), 2);
-        }
-
-        #[test]
-        fn register_order() {
-            let mut shared = empty_shared_state();
-            let left = shared.symtab.intern("zreview_left");
-            let right = shared.symtab.intern("zreview_right");
-            crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-            let ctx = Context::new(Config::new());
-            let mut solver = Solver::<B64>::new(&ctx);
-            let cond = solver.declare_const(smtlib::Ty::Bool, info());
-            let mut frame = make_frame(vec![
-                Instr::Jump(Exp::Bool(true), 4, info()),
-                Instr::Copy(Loc::Id(left), Exp::Bits(B64::new(1, 8)), info()),
-                Instr::Copy(Loc::Id(right), Exp::Bits(B64::new(2, 8)), info()),
-                Instr::Goto(6),
-                Instr::Copy(Loc::Id(right), Exp::Bits(B64::new(3, 8)), info()),
-                Instr::Copy(Loc::Id(left), Exp::Bits(B64::new(4, 8)), info()),
-                Instr::End,
-            ]);
-            frame.regs_mut().insert(left, false, UVal::Init(Val::Bits(B64::new(0, 8))));
-            frame.regs_mut().insert(right, false, UVal::Init(Val::Bits(B64::new(0, 8))));
-            // 此处验证只能交付单个结果时的拒绝与回滚。
-            let mut limits = ExecutionLimits::default();
-            limits.ordered_events = true;
-            limits.max_region_fragments = Some(1);
-            let handler = ExecutionLimitHandler::new(&limits);
-            let merged =
-                merge_region_for_test(cond, 4, &mut frame, &shared, &mut solver, info(), Some(&handler), None).unwrap();
-            let events = solver.trace().to_vec();
-            let writes: Vec<_> = events
-                .iter()
-                .rev()
-                .filter_map(|event| match event {
-                    Event::WriteReg(reg, _, _) => Some(*reg),
-                    _ => None,
-                })
-                .collect();
-            eprintln!(
-                "写顺序：合并={merged:?}，写入={writes:?}，假分支={:?}，真分支={:?}",
-                [left, right],
-                [right, left]
-            );
-            assert!(merged.is_none(), "互不相同的写事件顺序无法用同一条平铺轨迹表达");
         }
 
         #[test]
@@ -14155,12 +14028,8 @@ fn zcaller(za, zb) {
             assert!(frame.vars_mut().insert(flag, UVal::Init(Val::Symbolic(condition))).is_none());
         }
         shared.function_regions.lock().unwrap().clear();
-        let mut limits =
+        let limits =
             handler.map_or_else(ExecutionLimits::default, |handler| handler.config.clone()).with_path_merging(true);
-        // 旧菱形兼容夹具的拒绝和事件断言以严格次序为判据。
-        if handler.is_none() {
-            limits.ordered_events = true;
-        }
         let mut state = TaskState::new().with_execution_limits(limits);
         state.pc_limit = limited_pc.map(|pc| (pc, usize::MAX));
         let queue = Worker::new_lifo();
@@ -18109,23 +17978,10 @@ fn zmemreadfork(zu) {
             Instr::End,
         ]);
         frame.regs_mut().insert(reg, true, UVal::Init(Val::I64(0)));
-        assert_eq!(merge_region_for_test(cond, 4, &mut frame, &shared, &mut solver, info(), None, None).unwrap(), None);
-        frame.pc = 4;
-        let state = TaskState::new();
-        let queue = Worker::new_lifo();
-        let result = run_loop(
-            0,
-            TaskId::fresh(),
-            &mut Fraction::one(),
-            PathTimeout::unlimited(),
-            None,
-            &SingleForkSink { queue: &queue },
-            &mut frame,
-            &state,
-            &shared,
-            &mut solver,
+        assert_eq!(
+            merge_region_for_test(cond, 4, &mut frame, &shared, &mut solver, info(), None, None).unwrap(),
+            Some(6)
         );
-        assert!(matches!(result, Ok(Run::Finished(_))));
         frame.regs_mut().forget_last_reads();
         let value = frame.regs_mut().get(reg, &shared, &mut solver, info()).unwrap().unwrap().clone();
         let can_read_intermediate = smtlib::Exp::And(
@@ -18288,12 +18144,6 @@ fn zmemreadfork(zu) {
     fn diamond_unsupported_stats_preserve_call_and_instruction_locations() {
         // 纯调用允许；直接副作用的拒绝须报告实际执行到的指令位置。
         region_merge_tests::check_direct_memory_effect_rejection();
-    }
-
-    #[test]
-    fn diamond_unsupported_stats_read_after_write_uses_executed_instruction() {
-        // 迁移：集中访问记录必须保留触发写后读拒绝的指令位置。
-        region_merge_tests::check_region_read_after_write_location();
     }
 
     #[test]

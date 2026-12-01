@@ -180,10 +180,11 @@ fn global_state_vector_update_preflight_and_merge() {
         ]
     };
     let program = diamond(update(0), update(1), vec![Instr::End]);
-    let summaries = region_summary::function_effect_summaries(&shared, true, true);
+    let summaries = region_summary::function_effect_summaries(&shared, true);
     for (pc, instruction) in program.iter().enumerate() {
-        assert!(region_summary::instruction_effect(TOP_LEVEL_LET, pc, instruction, &shared, &summaries, false, true)
-            .is_none());
+        assert!(
+            region_summary::instruction_effect(TOP_LEVEL_LET, pc, instruction, &shared, &summaries, false).is_none()
+        );
     }
     let initial = Val::Vector(vec![Val::Bool(false), Val::Bool(false)]);
     let configure = |frame: &mut LocalFrame<'static, B64>| {
@@ -551,7 +552,7 @@ fn global_state_callee_address_and_other_write_effects_stay_in_summary() {
         ),
     ] {
         shared.functions.get_mut(&callee).unwrap().2 = Box::leak(vec![instruction, Instr::End].into_boxed_slice());
-        let summaries = region_summary::function_effect_summaries(&shared, true, true);
+        let summaries = region_summary::function_effect_summaries(&shared, true);
         assert_eq!(summaries[&callee].rejection.as_ref().unwrap().reason, reason);
     }
 }
@@ -593,7 +594,7 @@ fn global_state_read_footprint_topology_and_write_cycle() {
         check(diamond(vec![read(regs[0]), read(regs[1])], vec![read(regs[1]), read(regs[2])], finish()), &shared, 1);
     assert_eq!(paths[0].records.last().unwrap().single_arm_reads.len(), 2);
     assert_eq!(paths[0].events.iter().filter(|event| matches!(event, Event::ReadReg(..))).count(), 3);
-    // 相反的共同读取和写入次序只在严格模式触发拒绝。
+    // 两臂以相反顺序读写，汇合后仍须保持每个输入的后态。
     for write in [false, true] {
         let access = |reg| if write { Instr::Copy(Loc::Id(reg), Exp::Bool(true), info()) } else { read(reg) };
         let program = diamond(vec![access(regs[0]), access(regs[1])], vec![access(regs[1]), access(regs[0])], finish());
@@ -603,21 +604,12 @@ fn global_state_read_footprint_topology_and_write_cycle() {
             }
         };
         let forked = run(program.clone(), &shared, 1, false, configure);
-        for ordered_events in [false, true] {
-            let mut limits = ExecutionLimits::default().with_region_global_state(true);
-            limits.ordered_events = ordered_events;
-            check_organizers(program.clone(), &shared, 1, limits, configure, |merged| {
-                assert_eq!(equivalent_paths(&forked, merged, 1, true), (2, if ordered_events { 2 } else { 1 }));
-                equivalent_register_paths(&forked, merged, 1);
-            });
-        }
+        let limits = ExecutionLimits::default().with_region_global_state(true);
+        check_organizers(program.clone(), &shared, 1, limits, configure, |merged| {
+            assert_eq!(equivalent_paths(&forked, merged, 1, true), (2, 1));
+            equivalent_register_paths(&forked, merged, 1);
+        });
     }
-    assert!(
-        shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::RegisterSequence"]
-            .as_u64()
-            .unwrap()
-            >= 2
-    );
 }
 
 #[test]
@@ -705,7 +697,7 @@ fn global_state_nested_conditional_write_then_outer_read() {
 }
 
 #[test]
-fn global_state_indirect_and_relaxed_writes_obey_event_policy() {
+fn global_state_merges_indirect_and_relaxed_writes() {
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let reg = shared.symtab.intern("zstate");
@@ -726,21 +718,12 @@ fn global_state_indirect_and_relaxed_writes_obey_event_policy() {
             frame.regs_mut().insert(reg, !address, UVal::Init(Val::Bool(false)));
         };
         let forked = run(program.clone(), &shared, 1, false, configure);
-        for ordered_events in [false, true] {
-            let mut limits = ExecutionLimits::default().with_region_global_state(true);
-            limits.ordered_events = ordered_events;
-            check_organizers(program.clone(), &shared, 1, limits, configure, |merged| {
-                assert_eq!(equivalent_paths(&forked, merged, 1, true), (2, if ordered_events { 2 } else { 1 }));
-                equivalent_register_paths(&forked, merged, 1);
-            });
-        }
+        let limits = ExecutionLimits::default().with_region_global_state(true);
+        check_organizers(program.clone(), &shared, 1, limits, configure, |merged| {
+            assert_eq!(equivalent_paths(&forked, merged, 1, true), (2, 1));
+            equivalent_register_paths(&forked, merged, 1);
+        });
     }
-    assert!(
-        shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::RelaxedRegister"]
-            .as_u64()
-            .unwrap()
-            > 0
-    );
 }
 
 #[test]
@@ -1129,56 +1112,4 @@ fn global_state_register_bindings_share_read_only_clones() {
     arm.assign(relaxed, Val::Bool(true), &shared);
     assert_eq!(arm.get(relaxed, &shared, &mut solver, info()).unwrap(), Some(&Val::Bool(true)));
     assert_eq!(original.get(relaxed, &shared, &mut solver, info()).unwrap(), Some(&Val::Bool(false)));
-}
-
-#[test]
-fn ordered_compatible_repeated_writes_keep_both_values_and_merge() {
-    let mut shared = empty_shared_state();
-    let reg = shared.symtab.intern("zordered_reg");
-    shared.registers.insert(reg, Ty::Bool);
-    let write = |value| Instr::Copy(Loc::Id(reg), Exp::Bool(value), info());
-    let program = diamond(vec![write(false), write(true)], vec![write(true), write(false)], finish());
-    let mut limits = ExecutionLimits::default().with_region_global_state(true);
-    limits.ordered_events = true;
-    limits.collect_merge_definitions = true;
-    check_organizers(
-        program,
-        &shared,
-        1,
-        limits,
-        |_| (),
-        |merged| {
-            assert_eq!(merged.len(), 1);
-            let path = &merged[0];
-            let context = Context::new(Config::new());
-            let UVal::Init(input) = &path.variables[&test_name(900)] else { panic!("输入必须初始化") };
-            for checkpoint in [path.checkpoint.clone()] {
-                let writes: Vec<_> = checkpoint
-                    .trace()
-                    .as_ref()
-                    .unwrap()
-                    .to_vec()
-                    .into_iter()
-                    .rev()
-                    .filter_map(|event| match event {
-                        Event::WriteReg(name, fields, value) => {
-                            assert_eq!((*name, fields.as_slice()), (reg, &[][..]));
-                            Some(value)
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(writes.len(), 2, "同一个寄存器写两次必须保留两个事件");
-                for then in [false, true] {
-                    let mut solver = Solver::from_checkpoint(&context, checkpoint.clone());
-                    use smtlib::Exp::{Bool, Eq};
-                    solver.assert(Eq(Box::new(smt_value(input, info()).unwrap()), Box::new(Bool(then))));
-                    assert!(solver.check_sat(info()).is_sat().unwrap());
-                    let mut model = Model::new(&solver);
-                    let actual: Vec<_> = writes.iter().map(|value| model.get_val(value).unwrap()).collect();
-                    assert_eq!(actual, [Val::Bool(!then), Val::Bool(then)]);
-                }
-            }
-        },
-    );
 }

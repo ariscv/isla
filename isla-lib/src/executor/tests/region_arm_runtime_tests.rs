@@ -93,7 +93,6 @@ fn diamond_case_repeated(
     if !default_gate {
         limits.parallel.min_arm_instructions = 0;
     }
-    limits.ordered_events = body == Body::OrderedReads;
     limits.region_loop_analysis = body == Body::Loop;
     limits.region_global_state = body == Body::Loop;
     let mut state = TaskState::new().with_execution_limits(limits);

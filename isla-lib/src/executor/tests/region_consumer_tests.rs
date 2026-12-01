@@ -67,8 +67,7 @@ fn region_consumer_mixed_integer_and_strict_operand_read() {
     let mut shared = empty_shared_state();
     shared.registers.insert(test_name(1801), Ty::I64);
     for strategy in strategies() {
-        let mut settings = limits(strategy);
-        settings.ordered_events = true;
+        let settings = limits(strategy);
         let code = vec![Instr::Copy(Loc::Id(RETURN), compare(Op::Lteq, Exp::Id(test_name(1801))), info()), Instr::End];
         let (result, _, _) = paths_with_solver_state(
             code,
@@ -410,8 +409,7 @@ fn region_consumer_closes_widths_through_wrappers() {
             Instr::End,
         ];
         let run = |strategy, merge| {
-            let mut settings = limits(strategy).with_path_merging(merge);
-            settings.ordered_events = true;
+            let settings = limits(strategy).with_path_merging(merge);
             let [narrow, wide] = [1805, 1806].map(test_name);
             let mut code = code.clone();
             if !merge {
