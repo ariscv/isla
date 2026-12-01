@@ -60,8 +60,8 @@ function prop(x : bits(1)) -> bool = {
   path_x = x;
   let _ = store((), 64, 0x0000000000009000, 1, 0x11);
   let _ = store((), 64, 0x0000000000009001, 1, 0x22);
-  out_value = walk(x);
-  let scenario_result = true;
+  let joined = walk(x);
   probe_join_caller();
-  scenario_result
+  out_value = joined;
+  true
 }

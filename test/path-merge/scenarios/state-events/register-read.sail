@@ -33,8 +33,8 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   path_y = y;
   R = y;
   S = not_vec(y);
-  out_value = if x == 0b0 then R else S;
-  let scenario_result = out_value == xor_vec(x, y);
+  let joined = if x == 0b0 then R else S;
   probe_join_caller();
-  scenario_result
+  out_value = joined;
+  out_value == xor_vec(x, y)
 }

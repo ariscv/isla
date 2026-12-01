@@ -10,6 +10,7 @@
 //   { input = [1], values = { out_value = "#x1034" }, accesses = [] },
 // ]
 // join_probes = [
+//   { probe = "observe", off = [[[0]], [[1]]], merged = [["*"]] },
 //   { probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---

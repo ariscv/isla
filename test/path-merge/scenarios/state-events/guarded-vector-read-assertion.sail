@@ -54,7 +54,6 @@ function prop(index : bits(1), value : bits(2), check : bits(1)) -> bool = {
     let invalid = (chosen[1] == bitone) & (chosen[0] == bitzero);
     if invalid then assert(false) else ()
   } else { () };
-  let scenario_result = true;
   probe_join_caller();
-  scenario_result
+  true
 }

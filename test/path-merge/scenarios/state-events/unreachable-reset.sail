@@ -30,8 +30,8 @@ function probe_join_caller() -> unit = ()
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  out_value = do_write(false, x);
-  let scenario_result = out_value == not_vec(x);
+  let joined = do_write(false, x);
   probe_join_caller();
-  scenario_result
+  out_value = joined;
+  out_value == not_vec(x)
 }

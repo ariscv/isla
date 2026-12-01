@@ -12,6 +12,7 @@
 //   { input = [1, 1], values = { out_value = "#xb2" }, accesses = [{ register = "R", data = "#xa1", operation = "write" }, { register = "S", data = "#xb2", operation = "write" }, { register = "S", data = "#xb2" }] },
 // ]
 // join_probes = [
+//   { probe = "probe_after_operand", off = [[[1, 0]], [[1, 1]]], merged = [[[1, 0], [1, 1]]] },
 //   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
 // ]
 // ---
@@ -30,6 +31,8 @@ function finish(value : bits(8)) -> bool = {
 }
 
 
+function probe_after_operand() -> unit = ()
+
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
@@ -38,6 +41,7 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   let refs : vector(2, register(bits(8))) = [ref S, ref R];
   let value = if x == 0b0 then 0xC3 else {
     let chosen = refs[unsigned(y)];
+    probe_after_operand();
     *chosen
   };
   finish(value)

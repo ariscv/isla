@@ -39,9 +39,8 @@ function prop(ctrl : bits(3)) -> bool = {
   path_control = ctrl;
   var flags : bits(2) = 0b00;
   foreach (i from 0 to 5) { flags = update(flags, ctrl) };
+  probe_join_caller();
   out_flags = flags;
   out_test = if flags == 0b00 then 0b0 else 0b1;
-  let scenario_result = true;
-  probe_join_caller();
-  scenario_result
+  true
 }

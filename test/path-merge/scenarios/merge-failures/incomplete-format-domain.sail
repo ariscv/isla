@@ -12,6 +12,7 @@
 //   { input = [1, 1], values = { out_value = "#xc3" }, accesses = [] },
 // ]
 // join_probes = [
+//   { probe = "probe_after_operand", off = [[[1, 0]], [[1, 1]]], merged = [[[1, 0], [1, 1]]] },
 //   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
 // ]
 // ---
@@ -29,12 +30,15 @@ function finish(value : bits(8)) -> bool = {
 }
 
 
+function probe_after_operand() -> unit = ()
+
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
   let value = if x == 0b0 then 0xA1 else {
     let 'n = 12 + unsigned(y);
     let text = bits_str(sail_zeros(n));
+    probe_after_operand();
     if text == bits_str(0x000) then 0xB2 else 0xC3
   };
   finish(value)

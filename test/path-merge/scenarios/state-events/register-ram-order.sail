@@ -33,7 +33,7 @@ function prop(x : bits(1)) -> bool = {
   path_x = x;
   R = 0xA7;
   let _ = store((), 64, 0x0000000000001000, 1, 0x35);
-  out_value = if x == 0b0 then {
+  let joined = if x == 0b0 then {
     let r = R;
     let b = load((), 64, 0x0000000000001000, 1);
     let _ = store((), 64, 0x0000000000001001, 1, b);
@@ -44,7 +44,7 @@ function prop(x : bits(1)) -> bool = {
     let r = R;
     r @ b
   };
-  let scenario_result = out_value == 0xA735;
   probe_join_caller();
-  scenario_result
+  out_value = joined;
+  out_value == 0xA735
 }

@@ -14,6 +14,7 @@
 //   { input = [3], values = { out_value = "#x01" }, accesses = [] },
 // ]
 // join_probes = [
+//   { probe = "item_at", off = [[[0]], [[2]], [[2]], [[3]]], merged = [[[0], [3]], [[2]], [[2]]] },
 //   { probe = "probe_join_caller", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
 // ]
 // ---
@@ -35,8 +36,7 @@ function prop(x : bits(2)) -> bool = {
   foreach (i from first to last) {
     total = total + item_at(i)
   };
-  out_value = total;
-  let scenario_result = true;
   probe_join_caller();
-  scenario_result
+  out_value = total;
+  true
 }

@@ -4,7 +4,7 @@
 // intent = "x=0 向 0x1000 写 A1。x=1 向 0x1000 写 B2，再向 0x1001 写 C3。各写一字节，输出 x。"
 // inputs = { path_x = 1 }
 // expect_paths_merged = 1
-// must_merge = "一条路径保留各臂的一笔或两笔写，以及原有次序。"
+// must_merge = "两臂在写后共用续接，分别保留一笔或两笔写的地址与数据。"
 // expect_paths_unmerged = 2
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b0" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0xa1" }] },
@@ -33,8 +33,7 @@ function prop(x : bits(1)) -> bool = {
     let _ = store((), 64, 0x0000000000001001, 1, 0xC3);
     ()
   };
-  out_value = x;
-  let scenario_result = true;
   probe_join_caller();
-  scenario_result
+  out_value = x;
+  true
 }

@@ -2,7 +2,7 @@
 // title = "保留符号访存读值"
 // intent = "分支之前从 0x1000 读一字节，高七位为零，最低位是 path_mem。x 只选择输出高位，保持一笔读。"
 // inputs = { path_x = 1, path_mem = 1 }
-// must_merge = "两臂读取同一个已取得的字节，后续只选择返回位。"
+// must_merge = "一次读取发生在分支之前，两臂共用读值，汇合后写出返回位。"
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
 // expected_outcomes = [
@@ -32,8 +32,7 @@ function prop(x : bits(1)) -> bool = {
   path_x = x;
   path_mem = byte[0 .. 0];
   let high = if x == 0b0 then 0b0 else 0b1;
-  out_value = high @ byte[0 .. 0];
-  let scenario_result = out_value == (x @ path_mem);
   probe_join_caller();
-  scenario_result
+  out_value = high @ byte[0 .. 0];
+  out_value == (x @ path_mem)
 }

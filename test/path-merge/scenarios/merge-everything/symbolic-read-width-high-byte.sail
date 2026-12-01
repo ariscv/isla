@@ -13,6 +13,7 @@
 //   { input = [1, 1], values = { out_value = "#xb2" }, accesses = [{ address = "0x1000", bytes = 2, data = "0xb2a1", operation = "write" }, { address = "0x1000", bytes = 2, data = "0xb2a1", operation = "read" }] },
 // ]
 // join_probes = [
+//   { probe = "probe_after_read", off = [[[1, 0]], [[1, 1]]], merged = [[[1, 0], [1, 1]]] },
 //   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
 // ]
 // ---
@@ -31,6 +32,8 @@ function finish(value : bits(8)) -> bool = {
 val store = {c: "platform_write_mem"} : (unit, int, bits(64), int(2), bits(16)) -> bool
 val load = {c: "platform_read_mem"} : forall 'n, 'n in {1, 2}. (unit, int, bits(64), int('n)) -> bits(8 * 'n)
 
+function probe_after_read() -> unit = ()
+
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
@@ -38,6 +41,7 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   let high = if x == 0b0 then 0xFF else {
     let 'width = if y == 0b0 then 1 else 2;
     let data = load((), 64, 0x0000000000001000, width);
+    probe_after_read();
     sail_zero_extend(data, 16)[15 .. 8]
   };
   finish(high)

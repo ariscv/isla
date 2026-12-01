@@ -33,8 +33,7 @@ function prop(x : bits(1)) -> bool = {
     let _ = store((), 64, 0x0000000000001000, 1, 0xB2);
     ()
   };
-  out_value = x;
-  let scenario_result = true;
   probe_join_caller();
-  scenario_result
+  out_value = x;
+  true
 }

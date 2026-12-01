@@ -30,8 +30,7 @@ function probe_join_caller() -> unit = ()
 function prop(x : bits(1)) -> bool = {
   path_x = x;
   if x == 0b0 then put(0b0) else R = 0b1;
-  out_value = R;
-  let scenario_result = out_value == x;
   probe_join_caller();
-  scenario_result
+  out_value = R;
+  out_value == x
 }
