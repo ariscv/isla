@@ -92,12 +92,19 @@ fn guarded<B: BV>(
     Some(found)
 }
 
+#[derive(Clone, Copy)]
+enum DomainUse {
+    Operand,
+    Entry,
+    RegisterIndex(usize),
+}
+
 fn domain<B: BV>(
     value: &Val<B>,
     ty: &Ty<Name>,
     solver: &mut Solver<B>,
     info: SourceLoc,
-    project_range: bool,
+    usage: DomainUse,
 ) -> Result<Option<Vec<Candidate<B>>>, ExecError> {
     let (known, candidates): (_, BTreeMap<_, _>) = match value {
         Val::Guarded(..) => {
@@ -105,11 +112,28 @@ fn domain<B: BV>(
             (false, values)
         }
         Val::Symbolic(sym) => {
-            let resolve = |solver: &Solver<B>| match solver.resolve_scalar(*sym, info) {
-                FiniteDomain::Unknown if matches!(ty, Ty::I64 | Ty::I128) => {
-                    solver.project_loop_domain(*sym, project_range)
+            let resolve = |solver: &Solver<B>| {
+                match (solver.resolve_scalar(*sym, info), usage) {
+                    (FiniteDomain::Unknown, DomainUse::RegisterIndex(registers)) => {
+                        // 只枚举原符号的已证范围。寄存器组大小本身不能排除越界输入。
+                        let width = solver.length(*sym).expect("寄存器下标必须为位向量");
+                        let upper = if width < usize::BITS && (1usize << width) <= registers {
+                            Some((1u128 << width) - 1)
+                        } else {
+                            solver.structural_unsigned_upper(*sym)
+                        };
+                        match upper.filter(|upper| *upper < registers as u128) {
+                            Some(upper) => FiniteDomain::Bounded(
+                                (0..=upper as u64).map(|index| smtlib::bits64(index, width)).collect(),
+                            ),
+                            None => FiniteDomain::Unknown,
+                        }
+                    }
+                    (FiniteDomain::Unknown, _) if matches!(ty, Ty::I64 | Ty::I128) => {
+                        solver.project_loop_domain(*sym, matches!(usage, DomainUse::Entry))
+                    }
+                    (domain, _) => domain,
                 }
-                domain => domain,
             };
             let resolved = if solver.finite_domain_enabled() {
                 resolve(solver)
@@ -135,6 +159,10 @@ fn domain<B: BV>(
         }
         _ => return Ok(None),
     };
+    if matches!(usage, DomainUse::RegisterIndex(registers) if candidates.len() > registers) {
+        // 组内偏移的来源有时是宽整数；此处不截取其候选。
+        return Ok(None);
+    }
     let mut feasible = Vec::new();
     // 高位优先，稳定地按无符号位模式排序。类型由声明保留。
     let mut ordered: Vec<_> = candidates.into_iter().collect();
@@ -164,6 +192,7 @@ fn domain<B: BV>(
 enum Target {
     Argument { index: usize, exit: Option<(Name, usize)> },
     Local(Name),
+    RegisterIndex(Name),
     Field(Name, Arc<[Name]>),
     Locals(Arc<[Name]>),
     Iterations { slots: Arc<[Name]>, prefixes: Arc<[Vec<IterationPrefix>]> },
@@ -483,7 +512,7 @@ fn install<B: BV>(
                 operands[*index] = candidate.value.clone();
             }
         }
-        Target::Local(name) => {
+        Target::Local(name) | Target::RegisterIndex(name) => {
             let previous = frame.vars_mut().insert(*name, UVal::Init(candidate.value.clone()));
             assert!(matches!(previous, Some(UVal::Init(_))), "控制量必须已初始化");
             for width in widths {
@@ -563,7 +592,8 @@ pub(in crate::executor) fn resume<B: BV>(
                 })
             );
         }
-        return Ok(Some(false));
+        // 同一循环还可以有其他下标和轮数控制量。安装后该槽已具体，重新检查同一入口。
+        return Ok((!matches!(retry.target, Target::RegisterIndex(_))).then_some(false));
     }
     if frame.region_execution.is_none() {
         // 认证切点可把整个余集交回普通执行；此时保留其守卫和已求值实参。
@@ -850,7 +880,7 @@ fn entry_domain<B: BV>(
         let Some(UVal::Init(value)) = frame.vars().get(name) else { return Ok(None) };
         match value {
             Val::Symbolic(_) | Val::Guarded(..) => {
-                let Some(values) = domain(value, ty, solver, info, true)? else {
+                let Some(values) = domain(value, ty, solver, info, DomainUse::Entry)? else {
                     report_unproven(site, frame.function_name, value, shared);
                     return Ok(None);
                 };
@@ -977,7 +1007,7 @@ pub(in crate::executor) fn call<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         };
         (Some(site), index, ty)
     };
-    let mut candidates = match domain(&args[index], ty, solver, info, false)? {
+    let mut candidates = match domain(&args[index], ty, solver, info, DomainUse::Operand)? {
         Some(candidates) => candidates.into(),
         None => match (&args[index], ty) {
             (Val::Symbolic(symbol), Ty::Bits(width)) if recursive.is_some() && *width <= B::MAX_WIDTH => {
@@ -1111,7 +1141,7 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
             continue;
         }
         let (slot, fields) = match &site.source {
-            Source::Local { pc, slot } if *pc == frame.pc => (*slot, None),
+            Source::Local { pc, slot } | Source::RegisterIndex { pc, slot, .. } if *pc == frame.pc => (*slot, None),
             Source::CallResult { pc, slot, fields, forwarded_by } if *pc == frame.pc => {
                 if forwarded_by.iter().any(|function| {
                     frame.function_assumptions.contains_key(function)
@@ -1161,6 +1191,8 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
             };
             let Some(value) = shared_prefix::field(binding, fields) else { continue };
             (value, ty, Target::Field(slot, fields.clone()))
+        } else if matches!(site.source, Source::RegisterIndex { .. }) {
+            (binding, ty, Target::RegisterIndex(slot))
         } else {
             (binding, ty, Target::Local(slot))
         };
@@ -1168,7 +1200,11 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
             continue;
         }
         let value = value.clone();
-        let Some(candidates) = domain(&value, ty, solver, info, false)? else {
+        let usage = match site.source {
+            Source::RegisterIndex { registers, .. } => DomainUse::RegisterIndex(registers),
+            _ => DomainUse::Operand,
+        };
+        let Some(candidates) = domain(&value, ty, solver, info, usage)? else {
             report_unproven(site, frame.function_name, &value, shared);
             continue;
         };
