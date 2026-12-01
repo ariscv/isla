@@ -140,7 +140,17 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
     }
 
     fn narrow_input(&mut self, exp: &Formula, symbol: Option<Sym>, width: u32) -> Option<Node> {
-        let choices = narrow_width_bound(width)?;
+        let choices = if self.scalar_proof_assertions.is_some() && self.width_bounds {
+            // 只在构造位向量的容量证明中枚举整个小字段。沿用标量证明预算；
+            // 超出预算的图不产生上界，不限制实际输入。
+            let count = 1usize.checked_shl(width)?;
+            if count > SCALAR_PROOF_BUDGET {
+                return None;
+            }
+            (0..count).map(|i| bits64(i as u64, width)).collect()
+        } else {
+            narrow_width_bound(width)?
+        };
         let anchor = self.solver.translate_exp(exp);
         // 同一原生字段可能以匿名切片或不同的 DefineConst 符号出现。
         let index = *self.state.narrow_inputs.entry(anchor.z3_ast).or_insert_with(|| {
@@ -559,14 +569,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub(super) fn scalar_definition_upper(&self, prefix: &PathConditions<'_, B>, sym: Sym, count: usize) -> Bound {
+        self.definition_upper(prefix, sym, count, false)
+    }
+
+    /// 只依赖完整字段取值的容量证明；停止、中途求值失败和未遍历的组合均无结果。
+    pub(crate) fn bit_length_candidates(&self, sym: Sym) -> Bound {
+        let prefix = PathConditions::new(self)?;
+        self.definition_upper(&prefix, sym, 0, true)
+    }
+
+    fn definition_upper(&self, prefix: &PathConditions<'_, B>, sym: Sym, count: usize, width_bounds: bool) -> Bound {
         let mut state = ChoiceGraph::default();
-        let mut graph = Graph {
-            solver: self,
-            prefix,
-            state: &mut state,
-            width_bounds: false,
-            scalar_proof_assertions: Some(count),
-        };
+        let mut graph =
+            Graph { solver: self, prefix, state: &mut state, width_bounds, scalar_proof_assertions: Some(count) };
         let root = graph.build(&Exp::Var(sym))?;
         let mut seen = HashMap::new();
         let mut output = Vec::new();

@@ -298,6 +298,7 @@ fn scoped_fill_cap<B: BV>(len: &Term, solver: &Solver<B>, info: SourceLoc) -> Op
     }
     let values = match solver.resolve_scalar(*sym, info) {
         crate::smt::FiniteDomain::Known(values) | crate::smt::FiniteDomain::Bounded(values) => values,
+        crate::smt::FiniteDomain::Unknown if solver.region_queries_deferred() => solver.bit_length_candidates(*sym)?,
         crate::smt::FiniteDomain::Unknown => return None,
     };
     let mut values = values.iter().map(constant_length);

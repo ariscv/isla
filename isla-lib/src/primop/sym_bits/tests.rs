@@ -553,3 +553,38 @@ fn fill_uses_arm_length_bounds_without_selecting_a_width() -> Result<(), ExecErr
     assert!(matches!(zeros(Val::Symbolic(len), &mut solver, info), Err(ExecError::SymbolicLength("zeros", _))));
     Ok(())
 }
+
+#[test]
+fn fill_capacity_from_a_scaled_signed_field_preserves_each_width() -> Result<(), ExecError> {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let input = solver.declare_bitvector(64, info);
+    let field = solver.define_const(Exp::Extract(2, 0, Box::new(Exp::Var(input))), info);
+    let signed = solver.define_const(Exp::SignExtend(125, Box::new(Exp::Var(field))), info);
+    let shift =
+        solver.define_const(choose(binary(Exp::Bvslt, Exp::Var(signed), int(0)), int(0), Exp::Var(signed)), info);
+    let scale = solver.define_const(binary(Exp::Bvshl, int(1), Exp::Var(shift)), info);
+    let groups = solver.define_const(binary(Exp::Bvmul, Exp::Var(scale), int(128)), info);
+    let n = solver.define_const(binary(Exp::Bvsdiv, Exp::Var(groups), int(32)), info);
+    let word = solver.define_const(Exp::Extract(63, 0, Box::new(Exp::Var(n))), info);
+    let n = solver.define_const(Exp::SignExtend(64, Box::new(Exp::Var(word))), info);
+    solver.start_transaction();
+    let value = solver.with_deferred_region_queries(|solver| {
+        let filled = zeros(Val::Symbolic(n), solver, info)?;
+        not_bits(filled, solver, info)
+    })?;
+    solver.commit_transaction();
+    let Val::SymBits { cap, .. } = value else { panic!("应按字段全域确定容量") };
+    assert_eq!(cap, 32);
+    for i in 0..8 {
+        let arm = solver.start_transaction();
+        solver.assert_eq(Exp::Var(field), bits64(i, 3));
+        assert_eq!(solver.check_sat(info), SmtResult::Sat);
+        let n = if i < 4 { 4 << i } else { 4 };
+        assert_eq!(Model::new(&solver).get_val(&value)?, Val::Bits(B64::ones(n)));
+        solver.rollback_transaction(arm);
+    }
+    Ok(())
+}
