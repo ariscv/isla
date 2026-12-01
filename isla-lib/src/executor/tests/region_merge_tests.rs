@@ -2969,7 +2969,7 @@ fn region_merge_nested_pessimistic_assert_success_domain() {
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
         Instr::End,
     ];
-    assert_eq!(differential(resumed, &shared, 3, false), (4, 2), "回放离开函数出口区域后恢复合并");
+    assert_eq!(differential(resumed, &shared, 3, false), (4, 1), "成功域在函数返回后共用一条正常续接");
 }
 
 #[test]
