@@ -744,6 +744,7 @@ fn function_regions<B: BV>(
                 .collect::<Vec<_>>(),
         },
     )
+    .with_reference_writes(&shared.type_info)
     .with_constant_returns(
         summaries.iter().filter_map(|(name, summary)| summary.constant_return.map(|value| (*name, value))).collect(),
     )
@@ -769,7 +770,7 @@ pub(super) fn region<'ir, B: BV>(
     summaries: &HashMap<Name, FunctionEffect>,
     loop_analysis: bool,
 ) -> Result<Arc<Region>, ExecError> {
-    region_candidate(frame, shared, summaries, loop_analysis).map(|(region, _)| region)
+    region_candidate(frame, shared, summaries, loop_analysis, false).map(|(region, _)| region)
 }
 
 fn region_candidate<'ir, B: BV>(
@@ -777,9 +778,28 @@ fn region_candidate<'ir, B: BV>(
     shared: &SharedState<'ir, B>,
     summaries: &HashMap<Name, FunctionEffect>,
     loop_analysis: bool,
+    relocate_references: bool,
 ) -> Result<(Arc<Region>, bool), ExecError> {
     let (region, cache_hit) = with_function_regions(frame, shared, summaries, loop_analysis, |analysis| {
-        analysis.region_with_cache_hit(frame.pc)
+        let (candidate, hit) = analysis.region_with_cache_hit(frame.pc);
+        let candidate = candidate.map(|region| {
+            if !relocate_references {
+                return region;
+            }
+            let extended = analysis.reference_region(region.clone());
+            if let Some(parent) = &frame.region_execution {
+                if parent.entry_depth == frame.backtrace.len()
+                    && extended
+                        .nodes
+                        .difference(&region.nodes)
+                        .any(|pc| !parent.region.nodes.contains(pc) || parent.continuation_pc == Some(*pc))
+                {
+                    return region;
+                }
+            }
+            extended
+        });
+        (candidate, hit)
     });
     region.map(|region| (region, cache_hit)).map_err(|reason| {
         reject(
@@ -1226,6 +1246,8 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                     shared,
                     summaries,
                     state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis),
+                    mode == MergeMode::Adaptive
+                        && state.execution_limits.as_ref().is_some_and(|limits| !limits.ordered_events),
                 )
                 .and_then(|(region, cache_hit)| {
                     use super::stats::merge_scan::Kind;
@@ -1711,6 +1733,7 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
         wave_stop: None,
         continuation_pc: None,
         ordinary_effect_exits: false,
+        terminal_exits: false,
         ordinary_effect: None,
         entry_depth: frame.backtrace.len(),
         catch_return: None,
@@ -1733,7 +1756,6 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
                     .execution_limits
                     .as_ref()
                     .and_then(|limits| limits.max_region_fragments)
-        terminal_exits: false,
                     .map(|limit| Arc::new(AtomicUsize::new(limit - 1)))
             },
             |execution| execution.additional_fragments.clone(),
@@ -2171,6 +2193,12 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         && (!state.interrupts.is_empty() || frame.memory().has_opaque_read_callback(false))
         && frame.region_execution.as_ref().is_none_or(|parent| parent.ordinary_effect_exits);
     base.region_execution.as_mut().unwrap().ordinary_effect_exits = ordinary_effect_exits;
+    base.region_execution.as_mut().unwrap().terminal_exits = mode == MergeMode::Adaptive
+        && !state.execution_limits.as_ref().unwrap().ordered_events
+        && consumer.is_none()
+        && catcher.is_none()
+        && !region.has_back_edge
+        && frame.region_execution.as_ref().is_none_or(|parent| parent.terminal_exits);
     if crate::config::RegionOptions::current().partial_commit_prefix
         && (frame.speculation_mode == SpeculationMode::Off || frame.region_execution.is_some())
         && unrestricted_adaptive(state, mode)
@@ -2193,12 +2221,6 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         loop_control::try_shared_prefix(tid, task_id, fraction, timeout, stop, &mut base, retry, state, shared, solver)?
     } else {
         None
-    base.region_execution.as_mut().unwrap().terminal_exits = mode == MergeMode::Adaptive
-        && !state.execution_limits.as_ref().unwrap().ordered_events
-        && consumer.is_none()
-        && catcher.is_none()
-        && !region.has_back_edge
-        && frame.region_execution.as_ref().is_none_or(|parent| parent.terminal_exits);
     };
     let mut arms = [Vec::new(), Vec::new()];
     let mut ready = ReadyFragments::new(state);

@@ -606,6 +606,8 @@ pub struct FunctionRegions<B> {
     analysis: OnceLock<FunctionAnalysis>,
     regions: HashMap<usize, Result<Arc<Region>, RegionRejection>>,
     normal_continuations: HashMap<(usize, bool), Option<usize>>,
+    reference_writes: BTreeMap<usize, Name>,
+    reference_regions: HashMap<usize, Arc<Region>>,
 }
 
 /// 显式表达式、目的槽和隐式读取，供槽位与当前内容的分析共用。
@@ -667,6 +669,8 @@ impl<B: BV> FunctionRegions<B> {
             analysis: OnceLock::new(),
             regions: HashMap::new(),
             normal_continuations: HashMap::new(),
+            reference_writes: BTreeMap::new(),
+            reference_regions: HashMap::new(),
         }
     }
 
@@ -690,8 +694,7 @@ impl<B: BV> FunctionRegions<B> {
     /// 当前槽在后续指令中不再使用，也未通过地址逃逸。
     pub(crate) fn slot_unused_at(&self, pc: usize, name: Name) -> bool {
         assert!(self.recreated_slot_liveness, "必须计入普通赋值对现有槽位的使用");
-        let analysis = self.analysis();
-        !analysis.address_taken.contains(&name) && !analysis.future_reads[pc].contains(&name)
+        self.reference_unused(pc, name)
     }
 
     /// 仅接受比较赋值后沿直线运行到唯一读者的本地布尔槽。
@@ -869,6 +872,108 @@ impl<B: BV> FunctionRegions<B> {
         };
         self.normal_continuations.insert((branch_pc, allow_terminal), continuation);
         continuation
+    }
+
+    /// 在指令已绑定到架构类型后，索引能产生寄存器引用的局部写入。
+    pub(crate) fn with_reference_writes(mut self, types: &super::IRTypeInfo) -> Self {
+        fn carries(ty: &super::Ty<Name>, types: &super::IRTypeInfo, seen: &mut HashSet<Name>) -> bool {
+            match ty {
+                super::Ty::Ref(_) => true,
+                super::Ty::Union(name) if seen.insert(*name) => {
+                    types.unions.get(name).is_some_and(|ctors| ctors.iter().any(|(_, ty)| carries(ty, types, seen)))
+                }
+                _ => false,
+            }
+        }
+        let slots: HashSet<_> = self
+            .instrs
+            .iter()
+            .filter_map(|instr| match instr {
+                Instr::Init(name, ty, ..) | Instr::Decl(name, ty, ..) if carries(ty, types, &mut HashSet::new()) => {
+                    Some(*name)
+                }
+                _ => None,
+            })
+            .collect();
+        if !slots.is_empty() {
+            for (pc, instr) in self.instrs.iter().enumerate() {
+                let name = match instr {
+                    Instr::Init(name, ..)
+                    | Instr::Copy(Loc::Id(name), ..)
+                    | Instr::Call(Loc::Id(name), ..)
+                    | Instr::PrimopUnary(Loc::Id(name), ..)
+                    | Instr::PrimopBinary(Loc::Id(name), ..)
+                    | Instr::PrimopVariadic(Loc::Id(name), ..) => name,
+                    _ => continue,
+                };
+                if slots.contains(name) {
+                    self.reference_writes.insert(pc, *name);
+                }
+            }
+        }
+        self
+    }
+
+    pub(crate) fn reference_region(&mut self, region: Arc<Region>) -> Arc<Region> {
+        if self.reference_writes.is_empty() || region.has_back_edge || region.join == RegionPoint::FunctionExit {
+            return region;
+        }
+        if let Some(cached) = self.reference_regions.get(&region.branch_pc) {
+            return cached.clone();
+        }
+        let mut extended = region;
+        loop {
+            let slots = self
+                .reference_writes
+                .iter()
+                .filter(|(pc, _)| extended.nodes.contains(pc))
+                .map(|(_, name)| *name)
+                .collect();
+            let Some(next) = self.after_reference_use(&extended, &slots) else { break };
+            extended = Arc::new(next);
+        }
+        self.reference_regions.insert(extended.branch_pc, extended.clone());
+        extended
+    }
+
+    /// 沿共同后继推过引用的最后一次使用。只有经 CFG 校验的无环延续可以纳入。
+    pub(crate) fn after_reference_use(&self, region: &Region, slots: &HashSet<Name>) -> Option<Region> {
+        let RegionPoint::Instruction(start) = region.join else { return None };
+        let analysis = self.analysis();
+        let unused = |pc: usize| slots.iter().all(|name| self.reference_unused(pc, *name));
+        let mut join = start;
+        while !unused(join) {
+            let RegionPoint::Instruction(next) = analysis.cfg.immediate_postdominator(join).ok()? else { return None };
+            if next <= join {
+                return None;
+            }
+            join = next;
+        }
+        if join == start {
+            return None;
+        }
+        let join = RegionPoint::Instruction(join);
+        let mut nodes = region.nodes.clone();
+        let mut pending = vec![region.join];
+        while let Some(point) = pending.pop() {
+            if point == join {
+                continue;
+            }
+            let RegionPoint::Instruction(pc) = point else { return None };
+            if pc == region.branch_pc {
+                return None;
+            }
+            if nodes.insert(pc) {
+                pending.extend(analysis.cfg.successors(pc).map(|(next, _)| next));
+            }
+        }
+        analysis.cfg.validate_region(region.branch_pc, join, &nodes).ok()?;
+        Some(self.build_region(region.branch_pc, join, nodes, false))
+    }
+
+    pub(crate) fn reference_unused(&self, pc: usize, name: Name) -> bool {
+        let analysis = self.analysis();
+        !analysis.address_taken.contains(&name) && !analysis.future_reads[pc].contains(&name)
     }
 
     fn compute_region(&self, branch_pc: usize) -> Result<Region, RegionRejection> {
@@ -1123,6 +1228,9 @@ mod tests {
                 Err(RegionRejection::HasBackEdge | RegionRejection::NoJoin)
             ));
         }
+        let all_failed =
+            [jump(2), Instr::Exit(ExitCause::AssertionFailure, info), Instr::Exit(ExitCause::AssertionFailure, info)];
+        assert_eq!(loop_regions(&all_failed, HAVE_EXCEPTION).region(0).unwrap().join, RegionPoint::FunctionExit);
         let body =
             vec![jump(3), Instr::Exit(ExitCause::AssertionFailure, info), Instr::Goto(4), decl(name(1)), Instr::End];
         let mut filtered = loop_regions(&body, HAVE_EXCEPTION);
@@ -1228,9 +1336,6 @@ mod tests {
         assert_eq!(FunctionRegions::new(&triangle, HAVE_EXCEPTION).region(0).unwrap().nodes, [1].into_iter().collect());
     }
 
-        let all_failed =
-            [jump(2), Instr::Exit(ExitCause::AssertionFailure, info), Instr::Exit(ExitCause::AssertionFailure, info)];
-        assert_eq!(loop_regions(&all_failed, HAVE_EXCEPTION).region(0).unwrap().join, RegionPoint::FunctionExit);
     #[test]
     fn regions_four_term_or_chain_and_shared_join() {
         let body = vec![

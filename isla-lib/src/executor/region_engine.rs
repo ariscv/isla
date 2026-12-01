@@ -1192,6 +1192,16 @@ fn prepare_state<'ir, B: BV>(
                     let guard = solver.define_join(smtlib::Exp::Var(condition), false, info);
                     Ok(Val::Guarded(guard, Box::new((a.clone(), b.clone()))))
                 }
+                _ if !lets && name != RETURN && (a.carries_register_reference() || b.carries_register_reference())
+                    && limits.is_some_and(|limits| !limits.ordered_events &&
+                        matches!(region.join, RegionPoint::Instruction(pc) if
+                            shared.function_regions.lock().unwrap().get(&(base.function_name, limits.region_loop_analysis))
+                                .is_some_and(|regions| regions.reference_unused(pc, name)))) =>
+                {
+                    // 后续 IR 不再读取该槽。收集器仍可按输入守卫查看原引用或完整的构造子。
+                    let guard = solver.define_join(smtlib::Exp::Var(condition), false, info);
+                    Ok(Val::Guarded(guard, Box::new((a.clone(), b.clone()))))
+                }
                 (Val::String(_), Val::String(_)) if !lets && overwrites_string(region, left, name) => {
                     merge_val_mode::<B, true>(condition, a, b, solver, info)
                 }
