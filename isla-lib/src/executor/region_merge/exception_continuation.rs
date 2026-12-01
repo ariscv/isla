@@ -165,6 +165,12 @@ pub(super) fn finish_catch<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Size
     for part in arms.iter().flatten() {
         assert!(Arc::ptr_eq(part.stack_call.as_ref().unwrap(), base.stack_call.as_ref().unwrap()));
     }
+    // 普通返回值在 End 已经就绪。同一返回位置先合并，再沿包装和捕获点续接。
+    let (normal, exceptional): (Vec<_>, Vec<_>) =
+        arms.into_iter().flatten().partition(|part| matches!(part.instrs[part.pc], Instr::End));
+    let mut reached = merge_same_pc(normal, &base, state, shared, solver, info)?;
+    reached.extend(exceptional);
+    arms = [reached, Vec::new()];
     let mut execution = base.region_execution.take().unwrap();
     for (hop, region) in catcher.forwarders.into_iter().chain(std::iter::once(Arc::clone(&catcher.region))).enumerate()
     {
