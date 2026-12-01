@@ -4234,7 +4234,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         target: Option<Ast<'ctx>>,
     ) -> SmtResult {
         let label = match purpose {
-            query::QueryPurpose::General | query::QueryPurpose::EntryBranchFeasibility => "general",
+            query::QueryPurpose::General
+            | query::QueryPurpose::EntryBranchFeasibility
+            | query::QueryPurpose::PrefixGroupFeasibility => "general",
             query::QueryPurpose::RangeProof => "range_proof",
             query::QueryPurpose::BooleanProof => "boolean_proof",
             query::QueryPurpose::BranchFeasibility => "branch_feasibility",
@@ -4330,10 +4332,24 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
         let pending = self.transaction_assertions();
         let mut assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
+        if matches!(purpose, query::QueryPurpose::PrefixGroupFeasibility)
+            && self.with_witness_terms(self.z3_solver, &assumptions, |terms| {
+                let premises: Vec<_> =
+                    terms.iter().map(|&term| unsafe { witness_shadow::owned_ast(self.ctx, term) }).collect();
+                arm_error_proof::proves_dead(&ast, &premises)
+            })
+        {
+            self.record_check_result(&Unsat, self.z3_solver);
+            self.performance_info.assign_cost(exp);
+            return Unsat;
+        }
         assumptions.push(ast.z3_ast);
         if self.witness_fast_sat(
             &assumptions,
-            matches!(purpose, query::QueryPurpose::EntryBranchFeasibility),
+            matches!(
+                purpose,
+                query::QueryPurpose::EntryBranchFeasibility | query::QueryPurpose::PrefixGroupFeasibility
+            ),
             info,
             SmtOperation::CheckSatAssuming,
         ) {

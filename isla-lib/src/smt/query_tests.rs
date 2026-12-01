@@ -878,6 +878,28 @@ fn default_rebinding_invalidates_witness_for_buffered_assertions() {
 }
 
 #[test]
+fn region_prefix_proves_group_dead_under_buffered_assertion_and_active_guard() {
+    in_default_process("region_prefix_proves_group_dead_under_buffered_assertion_and_active_guard", || {
+        crate::config::RegionOptions { lazy_z3_scope: true, ..Default::default() }.configure();
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let active = solver.declare_const(smtlib::Ty::Bool, info);
+        let reach = solver.declare_const(smtlib::Ty::Bool, info);
+        let tx = solver.start_transaction();
+        solver.assert(Or(Box::new(Not(Box::new(Var(active)))), Box::new(Not(Box::new(Var(reach))))));
+        solver.with_transaction_condition(&Var(active), |solver| {
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_region_prefix_candidate(&Var(reach), info), Unsat);
+            assert_eq!(z3_timeout::test_query_count() - before, 0);
+            assert_eq!(solver.check_region_prefix_candidate(&Not(Box::new(Var(reach))), info), Sat);
+        });
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.check_sat_with(&Var(reach), info), Sat);
+    });
+}
+
+#[test]
 fn deferred_tag_obligation_uses_frozen_guard_and_keeps_assertion() {
     in_default_process("deferred_tag_obligation_uses_frozen_guard_and_keeps_assertion", || {
         crate::config::RegionOptions { lazy_z3_scope: true, ..Default::default() }.configure();
@@ -1019,10 +1041,14 @@ fn delivered_slice_model_is_rechecked_against_the_current_branch_prefix() {
             if change_slice {
                 solver.assert(second.clone());
             }
-            let target = And(
-                Box::new(Eq(Box::new(Var(field)), Box::new(smtlib::bits64(0x35, 8)))),
-                Box::new(Eq(Box::new(Var(other)), Box::new(smtlib::bits64(0x79, 8)))),
-            );
+            // 严格区间保留原生的片内求解，避免等式修补提前完成本次查询。
+            let interval = |sym, lower, upper| {
+                Box::new(And(
+                    Box::new(Bvult(Box::new(smtlib::bits64(lower, 8)), Box::new(Var(sym)))),
+                    Box::new(Bvult(Box::new(Var(sym)), Box::new(smtlib::bits64(upper, 8)))),
+                ))
+            };
+            let target = And(interval(field, 0x34, 0x36), interval(other, 0x78, 0x7a));
             let mut reference = Solver::<B64>::from_checkpoint(&ctx, checkpoint(&mut solver));
             let expected = reference.check_sat_with(&target, info);
             assert_eq!(expected, Sat);

@@ -7,12 +7,13 @@ pub(super) enum QueryPurpose {
     BooleanProof,
     BranchFeasibility,
     EntryBranchFeasibility,
+    PrefixGroupFeasibility,
 }
 
 impl QueryPurpose {
     pub(super) fn requests_snapshot<B: BV>(&self, solver: &Solver<B>, ast: &Ast) -> bool {
         match self {
-            Self::General | Self::EntryBranchFeasibility => false,
+            Self::General | Self::EntryBranchFeasibility | Self::PrefixGroupFeasibility => false,
             Self::RangeProof => true,
             Self::BooleanProof | Self::BranchFeasibility => {
                 if SMT_CONFIG.get().unwrap().tactic != Tactic::Default || solver.incremental_checks {
