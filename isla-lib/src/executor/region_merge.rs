@@ -111,7 +111,7 @@ pub(super) struct RegionExecution {
     pub pending_branch: Option<(Sym, usize, Arc<Region>, SourceLoc)>,
     pub verified_prefix: Option<prefix_commit::Cut>,
     pub(super) wave_stop: Option<WaveStop>,
-    pub(super) continuation_pc: Option<usize>,
+    pub(super) continuation_pc: Option<normal_continuation::Pause>,
     pub(super) ordinary_effect_exits: bool,
     pub(super) ordinary_effect: Option<ordinary_effect::Frontier>,
     pub(super) terminal_exits: bool,
@@ -589,8 +589,11 @@ pub(super) fn step<B: BV>(frame: &mut LocalFrame<B>) -> Result<bool, ExecError> 
     if depth < execution.entry_depth {
         return Err(reject(frame, SpeculativeRejectReason::StackEscaped));
     }
+    if execution.continuation_pc.is_some_and(|pause| pause.at(frame.function_name, depth, frame.pc)) {
+        return Ok(true);
+    }
     if depth == execution.entry_depth {
-        if execution.region.join == RegionPoint::Instruction(frame.pc) || execution.continuation_pc == Some(frame.pc) {
+        if execution.region.join == RegionPoint::Instruction(frame.pc) {
             return Ok(true);
         }
         if execution.region.join == RegionPoint::FunctionExit
@@ -809,10 +812,12 @@ fn region_candidate<'ir, B: BV>(
             let extended = analysis.reference_region(region.clone());
             if let Some(parent) = &frame.region_execution {
                 if parent.entry_depth == frame.backtrace.len()
-                    && extended
-                        .nodes
-                        .difference(&region.nodes)
-                        .any(|pc| !parent.region.nodes.contains(pc) || parent.continuation_pc == Some(*pc))
+                    && extended.nodes.difference(&region.nodes).any(|pc| {
+                        !parent.region.nodes.contains(pc)
+                            || parent
+                                .continuation_pc
+                                .is_some_and(|pause| pause.at(frame.function_name, frame.backtrace.len(), *pc))
+                    })
                 {
                     return region;
                 }
@@ -2187,7 +2192,14 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     });
     base.region_execution.as_mut().unwrap().catch_return = catch_return;
     let continuation = if consumer.is_none() && catch_return.is_none() {
-        normal_continuation::pause_pc(frame, state, shared, &region, mode)
+        normal_continuation::pause_pc(frame, state, shared, &region, mode).map(|pc| normal_continuation::Pause {
+            function: frame.function_name,
+            depth: frame.backtrace.len(),
+            pc,
+            callee_scope: None,
+        })
+    } else if mode == MergeMode::Adaptive {
+        control_retry.as_ref().and_then(|retry| retry.normal_exit(&base, &region, shared))
     } else {
         None
     };
@@ -2390,7 +2402,20 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     }
     if let Some(pc) = continuation.filter(|_| !cut) {
         cut = normal_continuation::resume(
-            pc, &mut base, &mut arms, tid, task_id, fraction, timeout, stop, sink, state, shared, solver, info,
+            pc,
+            control_retry.is_some(),
+            &mut base,
+            &mut arms,
+            tid,
+            task_id,
+            fraction,
+            timeout,
+            stop,
+            sink,
+            state,
+            shared,
+            solver,
+            info,
         )?;
     }
     live_forks.set(arms.iter().map(Vec::len).sum::<usize>().saturating_sub(1));

@@ -20,12 +20,6 @@
 //   { probe = "probe_join_loop_exit", off = [[[0]], [[2]], [[1], [3]]], merged = [["*"]] },
 //   { probe = "finish_value", off = [[[0]], [[2]], [[1], [3]]], merged = [["*"]] },
 // ]
-// [[capability_xfails]]
-// mode = "recursive"
-// checks = { "join_probes.probe_join_loop_exit" = { reason = "1／2／4 段各自执行循环出口，返回到调用方后才合并。", groups = [[[0]], [[1], [3]], [[2]]] } }
-// [[capability_xfails]]
-// mode = "flat"
-// checks = { "join_probes.probe_join_loop_exit" = { reason = "1／2／4 段各自执行循环出口，返回到调用方后才合并。", groups = [[[0]], [[1], [3]], [[2]]] } }
 // ---
 default Order dec
 $include <prelude.sail>

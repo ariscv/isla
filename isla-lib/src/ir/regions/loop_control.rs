@@ -42,6 +42,7 @@ pub(crate) struct Site {
     pub source: Source,
     pub info: SourceLoc,
     pub join: RegionPoint,
+    pub normal_exit: Option<usize>,
     pub entry_pure: bool,
     pub order_fields: Option<[Name; 3]>,
     pub region: Option<Arc<Region>>,
@@ -1069,7 +1070,26 @@ impl<B: BV> FunctionRegions<B> {
                         Source::Local { pc, slot } => (self.control_region(*pc, join), self.slot_type(*slot)),
                         Source::Entry { pc, .. } => (self.control_region(*pc, join), None),
                     };
+                    // repeat 可先设置完成标志，再在回边前检查它。各回边必须指向同一个正常出口。
+                    let mut exits = latches.iter().map(|&latch| {
+                        let test = match self.instrs[latch] {
+                            Instr::Jump(..) => latch,
+                            Instr::Goto(_) => {
+                                let mut preds = cfg.predecessors(latch);
+                                let test = preds.next()?;
+                                (preds.next().is_none() && matches!(self.instrs[test], Instr::Jump(..)))
+                                    .then_some(test)?
+                            }
+                            _ => return None,
+                        };
+                        cfg.successors(test).find_map(|(point, _)| match point {
+                            RegionPoint::Instruction(pc) if !members.contains(&pc) => Some(pc),
+                            _ => None,
+                        })
+                    });
+                    let normal_exit = exits.next().flatten().filter(|first| exits.all(|exit| exit == Some(*first)));
                     sites.push(Site {
+                        normal_exit,
                         head,
                         comparison,
                         latches: latches.clone(),

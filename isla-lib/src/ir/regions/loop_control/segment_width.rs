@@ -214,6 +214,7 @@ mod tests {
             Instr::End,
         ];
         let site = Site {
+            normal_exit: None,
             head: 7,
             comparison: 7,
             latches: vec![],
