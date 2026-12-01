@@ -798,34 +798,40 @@ fn group_entry_iterations<B: BV>(
     let start = input(shape.index);
     let end = input(shape.end);
     let step = shape.step.map(input);
-    let mut groups: BTreeMap<i128, (Candidate<B>, Vec<IterationPrefix>)> = BTreeMap::new();
+    fn disjunction(guards: &[&smtlib::Exp<Sym>]) -> smtlib::Exp<Sym> {
+        if let [guard] = guards {
+            return (*guard).clone();
+        }
+        let (left, right) = guards.split_at(guards.len() / 2);
+        Or(Box::new(disjunction(left)), Box::new(disjunction(right)))
+    }
+
+    let mut groups = BTreeMap::new();
     for candidate in combinations {
         let Val::Vector(values) = &candidate.value else { unreachable!("循环入口需要组合值") };
         if step.as_ref().is_some_and(|step| step(values) != Some(1)) {
             return None;
         }
         let count = EntryIterations::count(start(values)?, end(values)?)?;
-        groups
-            .entry(count)
-            .and_modify(|(group, prefixes)| {
-                group.guard =
-                    Or(Box::new(std::mem::replace(&mut group.guard, Bool(false))), Box::new(candidate.guard.clone()));
-                group.choices.retain(|sym, side| candidate.choices.get(sym) == Some(side));
-                for (prefix, value) in prefixes.iter_mut().zip(values) {
-                    prefix.include(value);
-                }
-            })
-            .or_insert_with(|| {
-                let group = Candidate {
-                    value: Val::I128(count),
-                    guard: candidate.guard.clone(),
-                    choices: candidate.choices.clone(),
-                };
-                (group, values.iter().map(IterationPrefix::new).collect())
-            });
+        let (guards, choices, prefixes) = groups.entry(count).or_insert_with(|| {
+            (Vec::new(), candidate.choices.clone(), values.iter().map(IterationPrefix::new).collect::<Vec<_>>())
+        });
+        if !guards.is_empty() {
+            choices.retain(|sym, side| candidate.choices.get(sym) == Some(side));
+            for (prefix, value) in prefixes.iter_mut().zip(values) {
+                prefix.include(value);
+            }
+        }
+        guards.push(&candidate.guard);
     }
     (groups.len() < combinations.len()).then(|| {
-        let (groups, prefixes): (Vec<_>, Vec<_>) = groups.into_values().unzip();
+        // 大量入口组合可归入同一轮数。保持叶序，按半区间构造析取以限制映射守卫时的栈深。
+        let (groups, prefixes): (Vec<_>, Vec<_>) = groups
+            .into_iter()
+            .map(|(count, (guards, choices, prefixes))| {
+                (Candidate { value: Val::I128(count), guard: disjunction(&guards), choices }, prefixes)
+            })
+            .unzip();
         (Target::Iterations { slots: names, prefixes: prefixes.into() }, groups)
     })
 }
