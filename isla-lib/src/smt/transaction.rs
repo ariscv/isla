@@ -1042,8 +1042,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(crate) fn transaction_has_observable_events(&self, allow_scenario_register_writes: bool) -> bool {
         let start = self.savepoints.last().expect("检查事务效果需要活动保存点").events_len;
         self.transaction_events[start..].iter().any(|event| {
-            !matches!(event.as_ref(), Event::Smt(..) | Event::Fork(..) | Event::Merge(..))
-                && !(allow_scenario_register_writes && matches!(event.as_ref(), Event::ScenarioWriteReg { .. }))
+            !matches!(
+                event.as_ref(),
+                Event::Smt(..) | Event::Fork(..) | Event::Merge(..) | Event::ScenarioJoinProbe { .. }
+            ) && !(allow_scenario_register_writes && matches!(event.as_ref(), Event::ScenarioWriteReg { .. }))
         })
     }
 

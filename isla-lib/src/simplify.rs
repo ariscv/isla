@@ -96,7 +96,7 @@ where
                 renumber_val(v, f);
             }
         }
-        Cycle | MarkReg { .. } | Function { .. } | Assume(_) => (),
+        Cycle | MarkReg { .. } | Function { .. } | ScenarioJoinProbe { .. } | Assume(_) => (),
     }
 }
 
@@ -495,7 +495,7 @@ fn calculate_more_uses<B, E: Borrow<Event<B>>>(events: &[E], uses: &mut HashMap<
             Cycle => (),
             Instr(val) => uses_in_value(uses, val),
             MarkReg { .. } => (),
-            Function { .. } => (),
+            Function { .. } | ScenarioJoinProbe { .. } => (),
             Assume(_) => (),
             AssumeReg(_, _, val) => uses_in_value(uses, val),
         }
@@ -582,7 +582,7 @@ fn calculate_required_uses<B, E: Borrow<Event<B>>>(events: &[E]) -> HashMap<Sym,
             Cycle => (),
             Instr(val) => uses_in_value(&mut uses, val),
             MarkReg { .. } => (),
-            Function { .. } => (),
+            Function { .. } | ScenarioJoinProbe { .. } => (),
             Assume(_) => (),
             AssumeReg(_, _, val) => uses_in_value(&mut uses, val),
         }
@@ -1921,7 +1921,7 @@ pub fn write_events_in_context<B: BV>(
                 write!(buf, ")")
             }
 
-            ScenarioWriteReg { .. } => Ok(()),
+            ScenarioWriteReg { .. } | ScenarioJoinProbe { .. } => Ok(()),
             ReadReg(n, acc, v) => {
                 if *n == HAVE_EXCEPTION {
                     Ok(())

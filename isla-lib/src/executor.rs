@@ -3805,6 +3805,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                             }
                         }
 
+                        solver.observe_scenario_join_probe(*f);
                         let caller_scope =
                             cost::make_mut(&mut frame.local_state).speculative_access.as_mut().map(|access| {
                                 let caller = access.call_scope;
