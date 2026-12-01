@@ -524,6 +524,10 @@ pub(super) fn record_exit_arrival<B: BV>(exit_slices: &mut [LoopExitSlice], arri
 }
 
 impl ControlSlice {
+    pub(super) fn key(self) -> Option<(Name, usize, usize, usize)> {
+        Some((self.function, self.depth, self.head, self.index?))
+    }
+
     pub(super) fn new(function: Name, depth: usize, region: &Arc<Region>, sites: Option<&[ControlSite]>) -> Self {
         let site = sites
             .and_then(|sites| {

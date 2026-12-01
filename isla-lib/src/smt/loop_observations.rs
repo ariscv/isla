@@ -1,4 +1,5 @@
 //! 只读度量当前执行点的选择与活动前提。观测不向求解器加入断言。
+use super::rewrite::application;
 use super::*;
 use crate::executor::stats::loop_observations::ReadChoices;
 use std::collections::BTreeMap;
@@ -222,13 +223,6 @@ impl<B: BV> Solver<'_, B> {
         }
         counts
     }
-}
-
-unsafe fn application(ctx: Z3_context, node: Z3_ast) -> Option<(Z3_app, u32)> {
-    (Z3_get_ast_kind(ctx, node) == AstKind::App).then(|| {
-        let app = Z3_to_app(ctx, node);
-        (app, rewrite::decl_kind_raw(ctx, Z3_get_app_decl(ctx, app)))
-    })
 }
 
 unsafe fn unsigned_condition(ctx: Z3_context, mut node: Z3_ast) -> Z3_ast {
