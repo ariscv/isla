@@ -18,12 +18,6 @@
 //   { probe = "check_result", off = [[[0]], [[1]], [[2]]], merged = [[[0], [1], [2]]] },
 //   { probe = "probe_join_dispatch_return", off = [[[0]], [[1]]], merged = [[[0], [1]]] },
 // ]
-// [[capability_xfails]]
-// mode = "recursive"
-// checks = { "join_probes.probe_join_dispatch_return" = { reason = "两个正常返回守卫分别执行 wrapper 返回后的赋值，之后才与捕获路径汇合。", groups = [[[0]], [[1]]] } }
-// [[capability_xfails]]
-// mode = "flat"
-// checks = { "join_probes.probe_join_dispatch_return" = { reason = "两个正常返回守卫分别执行 wrapper 返回后的赋值，之后才与捕获路径汇合。", groups = [[[0]], [[1]]] } }
 // ---
 default Order dec
 $include <prelude.sail>

@@ -1,6 +1,24 @@
 //! 提前返回前沿留在原区域，先在内部会合点汇合可继续执行的臂。
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(in crate::executor) struct Pause {
+    pub(super) function: Name,
+    pub(super) depth: usize,
+    pub(super) pc: usize,
+    pub(super) callee_scope: Option<usize>,
+}
+
+impl Pause {
+    pub(in crate::executor) fn scope_for_call(self, function: Name, depth: usize) -> Option<usize> {
+        self.callee_scope.filter(|_| self.function == function && self.depth == depth + 1)
+    }
+
+    pub(super) fn at(self, function: Name, depth: usize, pc: usize) -> bool {
+        (self.function, self.depth, self.pc) == (function, depth, pc)
+    }
+}
+
 pub(super) fn pause_pc<'ir, B: BV>(
     frame: &LocalFrame<'ir, B>,
     state: &TaskState<B>,
@@ -38,13 +56,13 @@ pub(super) fn crosses_pause<'ir, B: BV>(
     mode: MergeMode,
 ) -> bool {
     let Some(parent) = &frame.region_execution else { return false };
-    let Some(pc) = parent.continuation_pc else { return false };
-    if mode != MergeMode::Adaptive || parent.entry_depth != frame.backtrace.len() {
+    let Some(pause) = parent.continuation_pc else { return false };
+    if mode != MergeMode::Adaptive || pause.function != frame.function_name || pause.depth != frame.backtrace.len() {
         return false;
     }
     let summaries = state.effect_summaries(shared);
     let loops = state.execution_limits.as_ref().unwrap().region_loop_analysis;
-    region(frame, shared, summaries, loops).is_ok_and(|child| child.nodes.contains(&pc))
+    region(frame, shared, summaries, loops).is_ok_and(|child| child.nodes.contains(&pause.pc))
 }
 
 /// 上层消费的是完整到达域。用同一事务内的布尔等式共享非原子守卫，
@@ -82,7 +100,8 @@ pub(super) fn share_return<B: BV>(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resume<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
-    pc: usize,
+    pause: Pause,
+    control: bool,
     base: &mut LocalFrame<'ir, B>,
     arms: &mut [Vec<LocalFrame<'ir, B>>; 2],
     tid: usize,
@@ -101,15 +120,56 @@ pub(super) fn resume<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     for mut frame in arms.iter_mut().flat_map(|arm| arm.drain(..)) {
         let execution = frame.region_execution.as_mut().unwrap();
         execution.continuation_pc = None;
-        if execution.ordinary_effect.is_none() && frame.backtrace.len() == execution.entry_depth && frame.pc == pc {
+        if execution.ordinary_effect.is_none() && pause.at(frame.function_name, frame.backtrace.len(), frame.pc) {
             arrivals.push(frame);
         } else {
             finished.push(frame);
         }
     }
     base.region_execution.as_mut().unwrap().continuation_pc = None;
+    let mut callee_base;
+    let join_base = if let (Some(scope), Some(first)) = (pause.callee_scope, arrivals.first()) {
+        // 所有片都在本次直接调用之前拆开。恢复这一调用共同的调用者快照，
+        // 保留被调函数内各片自己的返回值、内存和事件。
+        callee_base = base.clone();
+        push_call_stack(&mut callee_base);
+        callee_base.function_name = first.function_name;
+        callee_base.instrs = first.instrs;
+        callee_base.pc = pause.pc;
+        callee_base.backtrace = first.backtrace.clone();
+        callee_base.stack_call = first.stack_call.clone();
+        callee_base.loop_control_sites = first.loop_control_sites.clone();
+        callee_base.region_execution.as_mut().unwrap().entry_depth = pause.depth;
+        let local = cost::make_mut(&mut callee_base.local_state);
+        local.call_instance = first.local_state.call_instance;
+        local.speculative_access.as_mut().unwrap().call_scope = scope;
+        for part in &mut arrivals {
+            assert_eq!(part.local_state.speculative_access.as_ref().unwrap().call_scope, scope);
+            part.stack_call = callee_base.stack_call.clone();
+        }
+        &callee_base
+    } else if control && base.stack_call.is_some() && arrivals.len() > 1 {
+        // 拆片入口已有的控制槽也可能在正常出口失活，例如保存段数的结构字段。
+        callee_base = base.clone();
+        let summaries = state.effect_summaries(shared);
+        with_function_regions(base, shared, summaries, true, |analysis| {
+            callee_base.vars_mut().retain(|name, _| *name == RETURN || !analysis.slot_unused_at(pause.pc, *name));
+        });
+        &callee_base
+    } else {
+        &*base
+    };
+    if control {
+        // 选择缓存只对所属片成立。交给汇合规划的各帧保留完整到达守卫。
+        for part in &mut arrivals {
+            cost::make_mut(&mut part.local_state).concrete_choices.clone_from(&base.local_state.concrete_choices);
+        }
+    }
     let mut cut = false;
-    for mut frame in merge_same_pc(arrivals, base, state, shared, solver, info)? {
+    for mut frame in merge_same_pc(arrivals, join_base, state, shared, solver, info)? {
+        if pause.callee_scope.is_some() {
+            frame.region_execution.clone_from(&base.region_execution);
+        }
         if cut {
             finished.push(frame);
             continue;

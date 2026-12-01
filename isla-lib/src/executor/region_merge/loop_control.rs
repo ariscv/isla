@@ -166,7 +166,7 @@ fn domain<B: BV>(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
-    Argument(usize),
+    Argument { index: usize, exit: Option<(Name, usize)> },
     Local(Name),
     Field(Name, Arc<[Name]>),
     Locals(Arc<[Name]>),
@@ -321,7 +321,51 @@ impl<B: BV> Retry<B> {
     }
 
     pub(super) fn is_local(&self) -> bool {
-        !matches!(self.target, Target::Argument(_))
+        !matches!(self.target, Target::Argument { .. })
+    }
+
+    pub(super) fn normal_exit(
+        &self,
+        frame: &LocalFrame<B>,
+        region: &Arc<Region>,
+        shared: &SharedState<B>,
+    ) -> Option<normal_continuation::Pause> {
+        let (function, pc, instrs, callee) = if let Target::Argument { exit, .. } = self.target {
+            let (function, pc) = exit?;
+            (function, pc, shared.functions[&function].2, true)
+        } else {
+            let pc = frame
+                .loop_control_sites
+                .as_ref()?
+                .iter()
+                .find(|site| site.region.as_ref().is_some_and(|owner| Arc::ptr_eq(owner, region)))?
+                .normal_exit?;
+            if !region.nodes.contains(&pc) || region.join == RegionPoint::Instruction(pc) {
+                return None;
+            }
+            (frame.function_name, pc, frame.instrs, false)
+        };
+        // 若出口只把本地结果装入返回槽，已有返回汇合同时处理提前返回。
+        // 在这里截断嵌套的有环区域会拆散尚未汇合的迭代，而没有共享续接可节省。
+        let local = |name: &Name| !shared.registers.contains_key(name) && !frame.lets().contains_key(name);
+        let forwarded = |exp: &Exp<Name>| matches!(exp, Exp::Unit) || matches!(exp, Exp::Id(n) if local(n));
+        let forwards_return = instrs[pc..].iter().find(|instr| match instr {
+            Instr::Decl(..) => false,
+            Instr::Copy(Loc::Id(dest), exp, _) => !local(dest) || !forwarded(exp),
+            Instr::Call(Loc::Id(dest), _, f, args, _) if shared.type_info.union_ctors.contains(f) => {
+                !local(dest) || !args.iter().all(forwarded)
+            }
+            _ => true,
+        });
+        if matches!(forwards_return, Some(Instr::End)) {
+            return None;
+        }
+        Some(normal_continuation::Pause {
+            function,
+            pc,
+            depth: frame.backtrace.len() + usize::from(callee),
+            callee_scope: callee.then(fresh_call_scope),
+        })
     }
 
     fn matches(&self, frame: &LocalFrame<B>) -> bool {
@@ -433,7 +477,7 @@ fn install<B: BV>(
 ) {
     install_choices(frame, candidate);
     match target {
-        Target::Argument(index) => {
+        Target::Argument { index, .. } => {
             if let Some(operands) = args {
                 operands[*index] = candidate.value.clone();
             } else {
@@ -555,18 +599,19 @@ pub(in crate::executor) struct ControlSlice {
 
 /// 同一控制量可从多条正常路径退出。按入口序号保留每一条到达守卫。
 pub(super) fn record_exit_arrival<B: BV>(exit_slices: &mut [LoopExitSlice], arrival: &LocalFrame<B>) {
-    let index = arrival
-        .region_execution
-        .as_ref()
-        .and_then(|execution| execution.local_control_slice)
-        .and_then(|slice| slice.index)
-        .expect("完整循环到达帧必须保留控制量片序号");
-    let guard = arrival.local_state.speculative_access.as_ref().unwrap().guard.clone().expect("退出帧必须有到达守卫");
-    let reach = &mut exit_slices[index].reach;
-    *reach = Some(match reach.take() {
-        None => guard,
-        Some(previous) => smtlib::Exp::Or(Box::new(previous), Box::new(guard)),
-    });
+    let slice = arrival.region_execution.as_ref().unwrap().local_control_slice.expect("循环出口必须来自控制量拆片");
+    let guard = arrival.local_state.speculative_access.as_ref().unwrap().guard.clone().expect("出口必须有到达守卫");
+    // 正常出口已跨片汇合时，每片认证仍与自己的入口守卫合取。
+    let slices = match slice.index {
+        Some(i) => &mut exit_slices[i..=i],
+        None => exit_slices,
+    };
+    for slice in slices {
+        slice.reach = Some(match slice.reach.take() {
+            None => guard.clone(),
+            Some(previous) => smtlib::Exp::Or(Box::new(previous), Box::new(guard.clone())),
+        });
+    }
 }
 
 impl ControlSlice {
@@ -945,7 +990,7 @@ pub(in crate::executor) fn call<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         },
     };
     candidates.trim(solver);
-    let target = Target::Argument(index);
+    let target = Target::Argument { index, exit: site.and_then(|s| s.normal_exit.map(|pc| (function, pc))) };
     if let Some(only) = candidates.selected() {
         install(frame, &target, &only, Some(args), &[]);
         return Ok(None);

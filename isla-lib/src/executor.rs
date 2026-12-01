@@ -3515,6 +3515,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                 primop::sym_bits::concretize(value, solver, *info)?;
                             }
                             Some(operands)
+                        } else if matches!(*f, ABSTRACT_CALL | ABSTRACT_PRIMOP) {
+                            // 复用完整实参快照，按宽度重试时只执行当前调用。
+                            Some(symbolic_length::eval_operands(args, frame, shared_state, solver, *info)?)
                         } else {
                             None
                         };
@@ -3806,10 +3809,16 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         }
 
                         solver.observe_scenario_join_probe(*f);
+                        let slice_scope = frame.region_execution.as_ref().and_then(|execution| {
+                            execution
+                                .continuation_pc
+                                .filter(|_| execution.region.branch_pc == frame.pc)?
+                                .scope_for_call(*f, frame.backtrace.len())
+                        });
                         let caller_scope =
                             cost::make_mut(&mut frame.local_state).speculative_access.as_mut().map(|access| {
                                 let caller = access.call_scope;
-                                access.call_scope = region_merge::fresh_call_scope();
+                                access.call_scope = slice_scope.unwrap_or_else(region_merge::fresh_call_scope);
                                 caller
                             });
                         let caller_instance = frame.local_state.call_instance;

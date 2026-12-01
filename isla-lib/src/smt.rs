@@ -851,6 +851,7 @@ impl<B: BV> Event<B> {
     fn has_trace_guard(&self, ordered_reads: bool) -> bool {
         self.is_memory_read_or_write()
             || matches!(self, Event::Branch { .. } | Event::ScenarioJoinProbe { .. })
+            || (matches!(self, Event::Abstract { .. }) && !self.is_register_write())
             || ((ordered_reads || TRACE_EVENT_GUARDS.get().is_some()) && matches!(self, Event::ReadReg(..)))
             || (ordered_reads && self.is_register_write())
             || (scenario_access_events_enabled()
