@@ -1,13 +1,14 @@
 // --- TOML
 // title = "分支内出现零字节写"
-// intent = "零宽数据无字节可写；另一臂以相同地址写一字节。"
+// intent = "推演原先拒绝零字节写；空写不改变 RAM，汇合后只保留 x=0 的一字节写事件。"
+// # 推演原先在空写入口拒绝；空写现在保留原 RAM 版本，并直接交付成功。
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
-// expect_paths_merged = 2
+// expect_paths_merged = 1
 // tail_function = "finish"
-// tail_function_calls = { off = 2, merged = 2 }
+// tail_function_calls = { off = 2, merged = 1 }
 // sequential_ram = true
-// expect_rejections = [{ reason = "StateEffect", subreason = "ZeroByteWrite", function = "prop", pc = 22, handling = "rejected", count = 1 }]
+// expect_rejections = [{ reason = "StateEffect", subreason = "ZeroByteWrite", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x00" }, accesses = [{ address = "0x1000", bytes = 1, data = "0xa1", operation = "write" }] },
 //   { input = [1], values = { out_value = "#x01" }, accesses = [] },

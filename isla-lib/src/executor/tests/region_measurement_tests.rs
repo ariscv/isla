@@ -44,7 +44,7 @@ fn regions_loop_merge_real_ir_measurement() {
     }
     eprintln!("已核对 FVFTYPE 的 pc28821、pc29115；开始静态效应摘要");
     let global_state = std::env::var_os("ISLA_REGION_MEASUREMENT_GLOBAL_STATE").is_some();
-    let summaries = region_summary::function_effect_summaries(&shared, global_state);
+    let summaries = region_summary::function_effect_summaries(&shared, global_state, true);
     let terminals: Vec<_> =
         summaries.iter().filter_map(|(name, effect)| effect.non_returning.then_some(*name)).collect();
     eprintln!("静态效应摘要已完成");
@@ -112,9 +112,15 @@ fn regions_loop_merge_real_ir_measurement() {
                 let mut rejections = Vec::new();
                 // 与 try_region 的静态预检完全相同，按原始 pc 顺序检查区域全部节点。
                 for node in &region.nodes {
-                    if let Some(rejection) =
-                        region_summary::instruction_effect(function, *node, &body[*node], &shared, &summaries, false)
-                    {
+                    if let Some(rejection) = region_summary::instruction_effect(
+                        function,
+                        *node,
+                        &body[*node],
+                        &shared,
+                        &summaries,
+                        false,
+                        true,
+                    ) {
                         let callee = match &body[*node] {
                             Instr::Call(_, _, callee, _, _) => {
                                 Some(crate::zencode::decode(shared.symtab.to_str(*callee)))

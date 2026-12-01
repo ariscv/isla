@@ -309,8 +309,7 @@ pub(in crate::executor::region_merge) fn try_join<'ir, 'task, B: BV, S: ForkSink
         return Ok(None);
     }
 
-    let global = state.execution_limits.as_ref().is_some_and(|limits| limits.region_global_state);
-    let summaries = state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global));
+    let summaries = state.effect_summaries(shared);
     let mut scan = Scan { shared, summaries, assumptions: &frame.function_assumptions, wrappers: HashMap::new() };
     let mut scan_origin = frame.clone();
     if same_producer {

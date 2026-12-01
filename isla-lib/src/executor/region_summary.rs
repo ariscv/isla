@@ -62,11 +62,25 @@ fn direct_effect<B: BV>(instr: &Instr<Name, B>, shared: &SharedState<B>) -> Effe
     }
 }
 
+impl<B: BV> TaskState<B> {
+    pub(super) fn effect_summaries(&self, shared: &SharedState<B>) -> &HashMap<Name, FunctionEffect> {
+        self.region_effect_summaries.get_or_init(|| {
+            let limits = self.execution_limits.as_ref();
+            function_effect_summaries(
+                shared,
+                limits.is_some_and(|limits| limits.region_global_state),
+                limits.is_some_and(|limits| limits.ordered_events),
+            )
+        })
+    }
+}
+
 /// 从格底 Pure 开始，按调用图的 SCC 逆拓扑序处理；分量内迭代到最小不动点。
 /// 递归边只传播已知效应，不凭空增加效应；实际递归仍受共享推演步数预算约束。
 pub(super) fn function_effect_summaries<B: BV>(
     shared: &SharedState<B>,
     global_state: bool,
+    ordered_events: bool,
 ) -> HashMap<Name, FunctionEffect> {
     // 函数假设可以跳过实际函数体，原字面量返回不能代表这些调用的结果。
     let assumed: HashSet<_> =
@@ -190,7 +204,7 @@ pub(super) fn function_effect_summaries<B: BV>(
             {
                 None
             } else {
-                instruction_effect(*function, pc, instr, shared, &HashMap::new(), false)
+                instruction_effect(*function, pc, instr, shared, &HashMap::new(), false, ordered_events)
             };
             let mut reads = HashSet::new();
             let mut destination = None;
@@ -228,13 +242,14 @@ pub(super) fn function_effect_summaries<B: BV>(
                 || destination.map_or(false, |loc| !locals.contains(&loc.id()) || matches!(loc, Loc::Addr(_)))
             {
                 effect = effect.max(Effect::WritesState);
-                // 普通寄存器写共用调用者的访问日志；地址写仍不能推演。
+                // 无序的寄存器写（含间接写）共用调用者的访问日志。
                 let mut root = destination;
                 while let Some(Loc::Field(loc, _)) = root {
                     root = Some(loc);
                 }
                 let register_write = root.is_some_and(|loc| shared.registers.contains_key(&loc.id()));
-                if matches!(root, Some(Loc::Addr(_))) || (!global_state && !register_write) {
+                let indirect = matches!(root, Some(Loc::Addr(_)));
+                if if indirect { ordered_events } else { !global_state && !register_write } {
                     rejection = Some(CachedReject {
                         reason: SpeculativeRejectReason::CalleeStateWrite,
                         detail: RejectionDetail::General,
@@ -279,8 +294,11 @@ pub(super) fn instruction_effect<B: BV>(
     shared: &SharedState<B>,
     summaries: &HashMap<Name, FunctionEffect>,
     defer_call_effect_checks: bool,
+    ordered_events: bool,
 ) -> Option<CachedReject> {
     match instr {
+        Instr::PrimopUnary(_, f, _, _) if !ordered_events && primop::cycle_primitive(*f).is_some() => return None,
+        Instr::PrimopBinary(_, f, _, _, _) if !ordered_events && primop::is_branch_announce(*f) => return None,
         Instr::PrimopUnary(_, f, _, _) if constraint_unary(*f) => return None,
         Instr::PrimopBinary(_, f, _, _, _) if constraint_binary(*f) => return None,
         Instr::PrimopVariadic(_, f, args, _)

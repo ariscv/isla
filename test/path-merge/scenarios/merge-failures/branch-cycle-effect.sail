@@ -1,12 +1,13 @@
 // --- TOML
 // title = "分支内推进外部周期"
-// intent = "只有 x=1 调用周期原语，尾段观测周期是否从 0 增为 1。"
+// intent = "原先周期原语被分类为静态效应；合并后按 x 保留推进，尾段依周期数返回 0 或 1。"
+// # 周期原语原先按外部效应拒绝；周期数在汇合点按各臂守卫选择。
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
-// expect_paths_merged = 2
+// expect_paths_merged = 1
 // tail_function = "finish"
-// tail_function_calls = { off = 2, merged = 2 }
-// expect_rejections = [{ reason = "StateEffect", subreason = "static_primitive", function = "prop", pc = 11, handling = "rejected", count = 1 }]
+// tail_function_calls = { off = 2, merged = 1 }
+// expect_rejections = [{ reason = "StateEffect", subreason = "static_primitive", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x00" }, accesses = [] },
 //   { input = [1], values = { out_value = "#x01" }, accesses = [] },

@@ -19,6 +19,9 @@ pub(in crate::executor) fn branch<'ctx, B: BV>(
         }
     }
     let local = cost::make_mut(&mut frame.local_state);
+    if let Some(cycles) = &mut local.cycles {
+        select_value(cycles, solver, &mut selection);
+    }
     for slot in local.vars.values_mut() {
         if let UVal::Init(value) = slot {
             select_value(value, solver, &mut selection);

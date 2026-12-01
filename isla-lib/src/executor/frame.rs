@@ -64,6 +64,8 @@ pub struct LocalState<'ir, B> {
     /// 当前路径继承的根区域拒绝次数；仅用于终态来源诊断。
     pub(super) region_fallbacks: usize,
     pub(super) vars: Bindings<'ir, B>,
+    /// 无序执行的架构周期数；空值表示尚未推进。
+    pub(super) cycles: Option<Val<B>>,
     pub(super) regs: RegisterBindings<'ir, B>,
     pub(super) lets: Arc<Bindings<'ir, B>>,
     pub(super) probes: LocalDebugProbes,
@@ -86,6 +88,9 @@ impl<'ir, B: BV> LocalState<'ir, B> {
             }
         }
         self.regs.remap_symbols(remap);
+        if let Some(cycles) = &mut self.cycles {
+            *cycles = cycles.remap_symbols(remap);
+        }
         for value in self.expression_values.values_mut() {
             *value = value.remap_symbols(remap);
         }
@@ -122,6 +127,9 @@ impl<'ir, B: BV> LocalState<'ir, B> {
         }
         for value in self.expression_values.values() {
             value.collect_symbolic_variables(vars);
+        }
+        if let Some(cycles) = &self.cycles {
+            cycles.collect_symbolic_variables(vars);
         }
         for (_, reg) in self.regs.iter() {
             reg.collect_symbolic_variables(vars)
@@ -683,8 +691,10 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         data: Val<B>,
         solver: &mut Solver<B>,
     ) -> Result<Val<B>, ExecError> {
-        if self.region_execution.is_some() {
-            if let Some(reason) = self.memory.speculative_ram_write_rejection(&address, &data, solver)? {
+        if let Some(access) = &self.local_state.speculative_access {
+            if let Some(reason) =
+                self.memory.speculative_ram_write_rejection(&address, &data, solver, access.ordered_events)?
+            {
                 return Err(super::region_merge::reject_with_detail(
                     self,
                     super::SpeculativeRejectReason::StateEffect,
@@ -764,6 +774,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
                 loop_attempt_seen: false,
                 region_fallbacks: 0,
                 vars,
+                cycles: None,
                 regs,
                 lets: Arc::new(lets),
                 probes,

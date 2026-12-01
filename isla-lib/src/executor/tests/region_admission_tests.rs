@@ -129,7 +129,9 @@ fn diagnostics_region_rejection_keeps_the_origin_across_attempts() {
         let function = shared.symtab.intern("zreject_origin");
         let mut frame = make_frame(deferred_write_program());
         frame.function_name = function;
-        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+        let mut limits = ExecutionLimits::default().with_path_merging(true);
+        limits.ordered_events = true;
+        let state = TaskState::new().with_execution_limits(limits);
         let region = Arc::new(Region {
             branch_pc: 0,
             join: RegionPoint::Instruction(3),
@@ -221,10 +223,11 @@ fn diagnostics_loop_exit_prefix_rejection_keeps_the_continuing_fragment() {
                 Instr::Goto(13),
                 Instr::End,
             ];
-            let limits = ExecutionLimits::default()
+            let mut limits = ExecutionLimits::default()
                 .with_path_merging(true)
                 .with_region_loop_analysis(true)
                 .with_region_global_state(true);
+            limits.ordered_events = true;
             let (paths, _, _) = paths_with_solver_state(
                 program,
                 &shared,
@@ -318,7 +321,7 @@ fn zreset_caller(zu) {
         vec![],
     );
     let frame = make_frame(vec![Instr::End]);
-    let summaries = region_summary::function_effect_summaries(&shared, true);
+    let summaries = region_summary::function_effect_summaries(&shared, true, true);
     let error = summaries[&function].rejection.clone().unwrap().error(&frame, RejectionStage::StaticAdmission);
     let record = assert_rejection_origin(&error, &shared, "static_reset", "reset_caller", 0, "static_admission");
     assert_eq!(record["primitive"], "test_config_primop");
@@ -510,9 +513,10 @@ fn zstate_effect_fixture(zu) {
         (1, &body[1], "static_primitive", Some("prerr_endline")),
         (7, &reset, "static_reset", None),
     ] {
-        let rejection = region_summary::instruction_effect(function, pc, instruction, &shared, &HashMap::new(), false)
-            .expect("直接效应必须在区域准入时拒绝")
-            .error(&base, RejectionStage::StaticAdmission);
+        let rejection =
+            region_summary::instruction_effect(function, pc, instruction, &shared, &HashMap::new(), false, true)
+                .expect("直接效应必须在区域准入时拒绝")
+                .error(&base, RejectionStage::StaticAdmission);
         let record =
             assert_rejection_origin(&rejection, &shared, subreason, "state_effect_fixture", pc, "static_admission");
         assert_eq!(record["primitive"].as_str(), primitive);
@@ -814,8 +818,9 @@ fn deferred_rejected_width_arm_keeps_the_original_rejection_if_reachable() {
             value
         });
         deferred_write_inputs(&mut frame, &mut solver, DeferredWriteWidths::ZeroReachable);
-        let mut state = TaskState::new()
-            .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_region_global_state(true));
+        let mut limits = ExecutionLimits::default().with_path_merging(true).with_region_global_state(true);
+        limits.ordered_events = true;
+        let mut state = TaskState::new().with_execution_limits(limits);
         state.speculation_stats = speculation::SpeculationStats::new(true);
         let queue = Worker::new_lifo();
         let result = region_merge::try_region(
@@ -854,8 +859,9 @@ fn deferred_rejected_retry_fragment_preserves_an_earlier_failure_and_a_completed
     use smtlib::Exp::{Not, Var};
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let shared = empty_shared_state();
-    let state = TaskState::new()
-        .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_region_global_state(true));
+    let mut limits = ExecutionLimits::default().with_path_merging(true).with_region_global_state(true);
+    limits.ordered_events = true;
+    let state = TaskState::new().with_execution_limits(limits);
     let queue = Worker::new_lifo();
     let sink = SingleForkSink { queue: &queue };
     let region = Arc::new(Region {
@@ -1428,7 +1434,7 @@ fn admit_forced_region(
     let (args, result, body) = &shared.functions[&candidate];
     let mut frame = LocalFrame::new(candidate, args, result, None, body);
     frame.pc = 2;
-    let summaries = region_summary::function_effect_summaries(shared, false);
+    let summaries = region_summary::function_effect_summaries(shared, false, true);
     let region = region_merge::region(&frame, shared, &summaries, false)?;
     let cache = shared.function_regions.lock().unwrap();
     let successors = cache[&(candidate, false)].cfg().successors(5).map(|(target, _)| target).collect();

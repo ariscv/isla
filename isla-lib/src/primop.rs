@@ -5014,7 +5014,7 @@ fn bad_read<B: BV>(_: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>,
     Err(ExecError::BadRead("spec-defined bad read"))
 }
 
-fn write_mem<B: BV>(
+pub(crate) fn write_mem<B: BV>(
     args: Vec<Val<B>>,
     solver: &mut Solver<B>,
     frame: &mut LocalFrame<B>,
@@ -5061,6 +5061,22 @@ fn bad_write<B: BV>(_: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>
     Err(ExecError::BadWrite("spec-defined bad write"))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CyclePrimitive {
+    Tick,
+    Read,
+}
+
+pub(crate) fn cycle_primitive<B: BV>(f: Unary<B>) -> Option<CyclePrimitive> {
+    if std::ptr::fn_addr_eq(f, cycle_count::<B> as Unary<B>) {
+        Some(CyclePrimitive::Tick)
+    } else if std::ptr::fn_addr_eq(f, get_cycle_count::<B> as Unary<B>) {
+        Some(CyclePrimitive::Read)
+    } else {
+        None
+    }
+}
+
 fn cycle_count<B: BV>(_: Val<B>, solver: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {
     solver.cycle_count();
     Ok(Val::Unit)
@@ -5088,6 +5104,10 @@ fn wakeup_request<B: BV>(_: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<V
 
 fn sleep_request<B: BV>(_: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {
     Ok(Val::Unit)
+}
+
+pub(crate) fn is_branch_announce<B: BV>(f: Binary<B>) -> bool {
+    std::ptr::fn_addr_eq(f, branch_announce::<B> as Binary<B>)
 }
 
 fn branch_announce<B: BV>(

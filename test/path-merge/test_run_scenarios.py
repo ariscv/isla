@@ -11,8 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from run_scenarios import (CheckError, DEFAULTS, ModeResult, config_text, main, read_scene,
-                           run, run_mode, run_profile, semantic_difference, summarize_paths, verify_expected_outcomes,
+from run_scenarios import (CheckError, DEFAULTS, ModeResult, config_text, count_root_rejections, main, read_scene,
+                           run, run_mode, run_profile, run_scene, semantic_difference, summarize_paths, verify_expected_outcomes,
                            verify_loop_observations, verify_rejections, merged_expectations)
 
 
@@ -41,6 +41,17 @@ def path(guard="", memory=(), registers=()):
 
 
 class ExactRejections(unittest.TestCase):
+    def test_root_zero_requires_evidence_and_nested_attempts_are_not_root_rejections(self):
+        started = {"kind": "merge_root_start", "attempt": 1}
+        ended = {"kind": "merge_root_end", "attempt": 1, "outcome": "partial_commit_prefix"}
+        self.assertEqual(count_root_rejections([], 0), 0)
+        self.assertEqual(count_root_rejections([started, ended], 2), 0)
+        self.assertEqual(count_root_rejections([started, {**ended, "outcome": "rejected"}], 2), 1)
+        for rows, attempts in (([], 1), ([started, ended], 0), ([started], 1), ([ended], 1),
+                               ([started, ended, ended], 1), ([started, {**ended, "outcome": "unfinished"}], 1)):
+            with self.subTest(rows=rows, attempts=attempts), self.assertRaises(CheckError):
+                count_root_rejections(rows, attempts)
+
     def test_propagation_counts_once_and_subreasons_are_distinct(self):
         site = {"function": "prop", "pc": 7}
         first = {"kind": "merge_value_reject", "at": site, "reason": "RetryOperand",
@@ -67,6 +78,30 @@ class ExactRejections(unittest.TestCase):
         self.assertEqual(verify_rejections([], specs, "default"), [0])
         with self.assertRaisesRegex(CheckError, "诊断被截断"):
             verify_rejections([{"kind": "merge_value_summary", "details_suppressed": 1}], specs, "default")
+
+    def test_reason_only_survives_limited_detail_with_complete_event_evidence(self):
+        rejected = {"kind": "merge_value_reject", "reason": "RetryOperand", "subreason": "read_width",
+                    "rejection_id": 1}
+        other = {"kind": "merge_root_end", "outcome": "rejected",
+                 "failure": {"reason": "NoJoin", "subreason": "NoJoin", "rejection_id": 2}}
+        summary = {"kind": "merge_value_summary", "trigger": "final", "details_suppressed": 3,
+                   "rejection_counts": {"read_width": 1, "NoJoin": 1}}
+        specs = [{"reason": "RetryOperand", "count": 0}, {"reason": "NoJoin", "count": 0}]
+        rows = [rejected, rejected, other, summary]
+        mismatches = {}
+        self.assertEqual(verify_rejections(rows, specs, "default", mismatches=mismatches,
+                                           recover_truncated=True), [1, 1])
+        self.assertEqual(set(mismatches), {"expect_rejections.1", "expect_rejections.2"})
+        for incomplete, spec in (
+            ([rejected, summary], specs),
+            ([rejected, other, {**summary, "rejection_counts": {"read_width": True, "NoJoin": 1}}], specs),
+            ([rejected, other, {**summary, "rejection_counts": {"write_width": 1, "NoJoin": 1}}], specs),
+            ([rejected, other, {**summary, "trigger": "periodic"}], specs),
+            ([rejected, {**rejected, "reason": "StateEffect"}, other, summary], specs),
+            (rows, [{**specs[0], "subreason": "ReadWidth"}]),
+        ):
+            with self.subTest(rows=incomplete, spec=spec), self.assertRaisesRegex(CheckError, "诊断被截断"):
+                verify_rejections(incomplete, spec, "default", recover_truncated=True)
 
 
 class ProjectEvents(unittest.TestCase):
@@ -467,6 +502,144 @@ class ExpectedShapeFailure(unittest.TestCase):
         self.assertEqual([result.status for result in self.results().values()], ["PASS", "XFAIL", "XFAIL"])
         self.assertEqual(self.results(errors=["执行异常"])["recursive"].status, "FAIL")
         self.assertEqual(self.results(changed=True)["recursive"].status, "FAIL")
+
+
+class MergeCapabilityFailure(unittest.TestCase):
+    header = ('inputs = { path_x = 1 }\n'
+              'expected_outcomes = [\n'
+              '  { input = [0], values = { out_value = "#b0" }, accesses = [] },\n'
+              '  { input = [1], values = { out_value = "#b1" }, accesses = [] },\n'
+              ']\n'
+              'tail_function = "finish"\n'
+              'tail_function_calls = { off = 2, merged = 1 }\n'
+              'expect_root_rejections = 0\n'
+              'expect_rejections = [{ reason = "NoJoin", count = 0 },\n'
+              '                     { reason = "NoJoin", count = 0, profile = "long" }]\n')
+    marker = ('[[capability_xfails]]\nmode = "recursive"\nprofile = "default"\nbitvector = 64\n'
+              'checks = { expect_paths = "完成路径尚未合并", shape = "守卫仍分开", '
+              'tail_function = "续接重复", expect_root_rejections = "根区域遭到拒绝", '
+              '"expect_rejections.1" = "没有找到汇合点" }\n')
+    scenario = "merge-everything/early-return"
+
+    def test_selector_requires_a_full_semantic_spec_and_an_applicable_check(self):
+        scene = parse_scene(self.header + self.marker, self.scenario, shapes=(".shape",))
+        self.assertEqual(set(scene["capability_xfails"]), {("64", "default", "recursive")})
+        self.assertIn("expect_rejections.1", scene["capability_xfails"][("64", "default", "recursive")])
+        self.assertFalse(scene["ordered_memory_events"])
+        for header, marker, shapes in (
+            (self.header.split("expected_outcomes")[0], self.marker, (".shape",)),
+            (self.header, self.marker.replace("expect_rejections.1", "expect_rejections.2"), (".shape",)),
+            (self.header, self.marker, ()),
+            (self.header, self.marker.replace("expect_paths =", "expected_outcomes ="), (".shape",)),
+            (self.header, self.marker.replace('"recursive"', '"off"'), (".shape",)),
+        ):
+            with self.subTest(marker=marker, shapes=shapes), self.assertRaises(CheckError):
+                parse_scene(header + marker, self.scenario, shapes=shapes)
+
+    def execute(self, *, repaired=False, error=None, extra=False, off_error=False, off_split=False):
+        header = self.header + self.marker
+        if off_split:
+            header = ('expect_paths_merged = 1\nexpect_paths_unmerged = 1\n'
+                      + header.replace("off = 2", "off = 1")
+                      + '[[capability_xfails]]\nmode = "off"\n'
+                      'checks = { expect_paths = "逐值展开", tail_function = "逐值运行续接" }\n')
+        scene = parse_scene(header, self.scenario, shapes=(".shape",), add_counts=not off_split)
+        started = {"kind": "merge_root_start", "attempt": 1}
+        censused = {"kind": "call_census_enter", "function": "finish"}
+        failure = {"kind": "merge_value_reject", "reason": "NoJoin", "rejection_id": 1}
+        summary = {"kind": "merge_value_summary", "trigger": "final", "details_suppressed": 0}
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            source = directory / "early-return.sail"
+            source.with_suffix(".shape").touch()
+
+            def run_check(command, seconds, *, cwd=None, **kwargs):
+                if command[0] == "ruby":
+                    if error == "shape-tool" and Path(command[2]).stem.startswith("recursive."):
+                        return SimpleNamespace(returncode=2, stdout="", stderr="Z3 重放失败")
+                    split = not repaired and Path(command[2]).stem.startswith("recursive.")
+                    return SimpleNamespace(returncode=2 if split else 0, stdout="",
+                                           stderr="形状不符" if split else "")
+                if command[0] != "property":
+                    return run(command, seconds, cwd=cwd, **kwargs)
+                target = Path(command[command.index("--dump-paths") + 1])
+                mode = target.name.split(".")[0]
+                broken = mode == "recursive" and not repaired
+                if mode == "recursive" and error == "timeout":
+                    raise CheckError("property 执行超时")
+                logs = [censused, started, {"kind": "merge_root_end", "attempt": 1,
+                                           "outcome": "rejected" if broken else "success"}, summary]
+                if broken:
+                    logs.extend((censused, failure))
+                elif mode == "off":
+                    logs.append(censused)
+                actual = [path(f"(assert (= x #b{i}))") for i in (0, 1)] if mode == "off" or broken else [path()]
+                code = 2 if broken or (mode == "off" and off_split) else 0
+                if mode == "off" and off_error:
+                    actual = actual[:1]
+                    code = 2
+                if mode == "recursive":
+                    if error == "value":
+                        actual[1]["register_values"]["out_value"] = "#b0"
+                    if error == "terminal":
+                        actual[1]["terminal"] = "exit"
+                    if error in ("crash", "execution"):
+                        code = -6 if error == "crash" else 3
+                    if error == "root":
+                        logs = [row for row in logs if row["kind"] != "merge_root_end"]
+                    if error == "census":
+                        logs = [row for row in logs if row["kind"] != "call_census_enter"]
+                    if error == "summary":
+                        logs = [row for row in logs if row["kind"] != "merge_value_summary"]
+                    if error == "truncated":
+                        logs.append({**summary, "trigger": "signal", "details_suppressed": 1})
+                if mode == "flat" and extra:
+                    logs.append(failure)
+                target.write_text(json.dumps(actual))
+                stats = Path(command[command.index("--scenario-stats") + 1])
+                stats.write_text(json.dumps({"region_attempts": 1, "native_z3_checks": 0}))
+                return SimpleNamespace(returncode=code, stdout="ok\n",
+                                       stderr="\n".join(map(json.dumps, logs)))
+
+            with patch("run_scenarios.run", side_effect=run_check):
+                return run_profile(scene, source, "default", Path("property"), directory, 30)
+
+    def test_only_verified_marked_differences_are_xfail_and_fix_passes(self):
+        results = self.execute()
+        self.assertEqual([item.status for item in results.values()], ["PASS", "XFAIL", "PASS"])
+        self.assertEqual(set(results["recursive"].capability_failures), set(results["recursive"].expected_failures))
+        self.assertEqual(results["recursive"].diagnostics["rejection_counts"], [1])
+        self.assertEqual(results["recursive"].diagnostics["root_rejections"], 1)
+        self.assertEqual([item.status for item in self.execute(repaired=True).values()], ["PASS", "PASS", "PASS"])
+        self.assertEqual([item.status for item in self.execute(extra=True).values()], ["PASS", "XFAIL", "FAIL"])
+        self.assertEqual([item.status for item in self.execute(off_split=True).values()], ["XFAIL", "XFAIL", "PASS"])
+
+    def test_process_semantics_and_missing_evidence_override_markers(self):
+        for error in ("crash", "execution", "timeout", "value", "terminal", "shape-tool", "root", "census",
+                      "summary", "truncated"):
+            with self.subTest(error=error):
+                results = self.execute(error=error)
+                self.assertEqual([item.status for item in results.values()], ["PASS", "FAIL", "PASS"])
+                self.assertTrue(results["recursive"].errors)
+        self.assertEqual([item.status for item in self.execute(off_error=True).values()], ["FAIL", "FAIL", "FAIL"])
+
+    def test_sail_compile_failure_is_reported_in_every_cell(self):
+        scene = parse_scene(self.header + self.marker, self.scenario, shapes=(".shape",))
+        with tempfile.TemporaryDirectory() as directory, patch("run_scenarios.run", return_value=SimpleNamespace(
+                returncode=1, stdout="", stderr="Sail type error")):
+            rows = list(run_scene(scene, Path("scenario.sail"), {"64": "property", "129": "property129"},
+                                  Path("plugin"), Path(directory), 1))
+        self.assertEqual(len(rows), 4)
+        for _, _, _, results in rows:
+            for result in results.values():
+                self.assertEqual(result.status, "FAIL")
+                self.assertIn("Sail 编译失败", result.errors[0])
+
+    def test_shared_unexpected_ram_read_fails_the_independent_spec(self):
+        scene = parse_scene(self.header, self.scenario, shapes=(".shape",))
+        observed, _ = summarize_paths([path(memory=[memory_read("#x2a", "true")])], scene, 30)
+        with self.assertRaisesRegex(CheckError, "访问顺序与次数"):
+            verify_expected_outcomes(scene, observed)
 
 
 class CapabilityFailure(unittest.TestCase):

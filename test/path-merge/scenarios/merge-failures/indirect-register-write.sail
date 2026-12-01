@@ -1,6 +1,6 @@
 // --- TOML
 // title = "经寄存器引用间接写"
-// intent = "两臂各写 R 一次，x=1 经过寄存器引用，之后统一读回。property 缺省允许同深度间接写；这里只使用缺省配置。"
+// intent = "间接写以调用深度区分准入；本场景的引用在区域所在函数内解引用，汇合后统一读回 R。"
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1

@@ -98,8 +98,7 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     if !local_step(&frame.instrs[branch], &independent) || policy(frame, state, *branch_info) != MergeMode::Adaptive {
         return Ok(None);
     }
-    let global = state.execution_limits.as_ref().is_some_and(|limits| limits.region_global_state);
-    let summaries = state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global));
+    let summaries = state.effect_summaries(shared);
     let Some((next, join)) = with_function_regions(frame, shared, summaries, true, |analysis| {
         let next = analysis.region(branch).ok()?;
         let RegionPoint::Instruction(join) = next.join else { return None };

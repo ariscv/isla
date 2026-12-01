@@ -844,6 +844,7 @@ impl<B: BV> Event<B> {
 
     fn has_trace_guard(&self, ordered_reads: bool) -> bool {
         self.is_memory_read_or_write()
+            || matches!(self, Event::Branch { .. })
             || ((ordered_reads || TRACE_EVENT_GUARDS.get().is_some()) && matches!(self, Event::ReadReg(..)))
             || (ordered_reads && self.is_register_write())
             || (scenario_access_events_enabled()
@@ -999,7 +1000,7 @@ impl<B: BV> Trace<B> {
         ordered_register_reads: bool,
     ) {
         self.event_guards.extend(events.iter().enumerate().filter_map(|(index, (guard, event))| {
-            if event.has_trace_guard(ordered_register_reads) {
+            if event.has_trace_guard(ordered_register_reads) || event.is_cycle() {
                 guard.as_ref().map(|guard| (offset + index, guard.clone()))
             } else {
                 None
@@ -3213,9 +3214,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub(crate) fn arm_entry_checkpoint(&mut self) -> Checkpoint<B> {
-        let mut entry = checkpoint(self);
-        entry.cycles = self.cycles;
-        entry
+        checkpoint(self)
     }
 
     pub(crate) fn arm_context_options(&self) -> (SolverOptions, bool) {
@@ -4744,7 +4743,9 @@ pub fn checkpoint<B: BV>(solver: &mut Solver<B>) -> Checkpoint<B> {
     assert!(solver.savepoints.is_empty(), "普通任务检查点需要关闭全部保存点");
     solver.last_committed_transaction = None;
     solver.committed_transaction_events.clear();
-    solver.trace.checkpoint(solver.next_var)
+    let mut point = solver.trace.checkpoint(solver.next_var);
+    point.cycles = solver.cycles;
+    point
 }
 
 /// This function just calls Z3_finalize_memory(). It's useful because

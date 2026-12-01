@@ -985,6 +985,34 @@ fn eval_exp<'state, 'ir, B: BV>(
 // 表达式缓存的其余键来自非空指针。
 const REGISTER_ASSIGNMENT_VALUE: usize = 0;
 
+/// 把引用选择转换为已有寄存器向量写的有限索引。
+fn reference_index<B: BV>(
+    reference: Val<B>,
+    registers: &mut Vec<Val<B>>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
+    match reference {
+        Val::Ref(reg) => {
+            let index = registers.iter().position(|candidate| *candidate == Val::Ref(reg)).unwrap_or_else(|| {
+                registers.push(Val::Ref(reg));
+                registers.len() - 1
+            });
+            Ok(Val::I128(index as i128))
+        }
+        Val::Guarded(guard, choices) => {
+            let (yes, no) = *choices;
+            if let Some(side) = solver.structural_bool(&smtlib::Exp::Var(guard)) {
+                return reference_index(if side { yes } else { no }, registers, solver, info);
+            }
+            let yes = reference_index(yes, registers, solver, info)?;
+            let no = reference_index(no, registers, solver, info)?;
+            crate::primop_util::build_ite(guard, &yes, &no, solver, info)
+        }
+        _ => panic!("带守卫的寄存器引用只能包含寄存器引用"),
+    }
+}
+
 fn assign_with_accessor<'ir, B: BV>(
     loc: &Loc<Name>,
     mut v: Val<B>,
@@ -1062,18 +1090,33 @@ fn assign_with_accessor<'ir, B: BV>(
 
         Loc::Addr(loc) => {
             if let Some(access) = &local_state.speculative_access {
-                if access.global_state || !access.writes_allowed {
+                if access.ordered_events && (access.global_state || !access.writes_allowed) {
                     return Err(access.reject_with_detail(
                         SpeculativeRejectReason::StateEffect,
                         RejectionDetail::StateEffect(StateEffectReason::IndirectWriteDepth),
                     ));
                 }
             }
-            if let Val::Ref(reg) = get_loc_and_initialize(loc, local_state, shared_state, solver, accessor, info, true)?
-            {
-                assign_with_accessor(&Loc::Id(reg), v, local_state, shared_state, solver, accessor, info)?
-            } else {
-                panic!("Cannot get address of non-reference {:?}", loc)
+            match get_loc_and_initialize(loc, local_state, shared_state, solver, accessor, info, true)? {
+                Val::Ref(reg) => {
+                    assign_with_accessor(&Loc::Id(reg), v, local_state, shared_state, solver, accessor, info)?
+                }
+                reference @ Val::Guarded(..)
+                    if local_state.speculative_access.as_ref().is_none_or(|r| !r.ordered_events) =>
+                {
+                    let mut registers = Vec::new();
+                    let index = reference_index(reference, &mut registers, solver, info)?;
+                    write_register_from_vector(
+                        index,
+                        v,
+                        Val::Vector(registers),
+                        local_state,
+                        shared_state,
+                        solver,
+                        info,
+                    )?;
+                }
+                _ => panic!("Cannot get address of non-reference {:?}", loc),
             }
         }
         Loc::Index(..) => panic!("配置表达式的向量下标不能出现在 IR 赋值位置"),
@@ -3165,7 +3208,23 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     solver,
                     if merge_record::enabled() { primop::unary_effect(*f) } else { None },
                     |solver, frame| {
-                        let _ = frame;
+                        if task_state.execution_limits.as_ref().is_some_and(|limits| !limits.ordered_events) {
+                            match primop::cycle_primitive(*f) {
+                                Some(primop::CyclePrimitive::Tick) => {
+                                    let cycles = &mut cost::make_mut(&mut frame.local_state).cycles;
+                                    *cycles = Some(primop::add_int(
+                                        cycles.clone().unwrap_or(Val::I128(0)),
+                                        Val::I128(1),
+                                        solver,
+                                        *info,
+                                    )?);
+                                }
+                                Some(primop::CyclePrimitive::Read) => {
+                                    return Ok(frame.local_state.cycles.clone().unwrap_or(Val::I128(0)));
+                                }
+                                None => (),
+                            }
+                        }
                         f(arg.clone(), solver, *info)
                     },
                 ) {
