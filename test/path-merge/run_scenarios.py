@@ -797,21 +797,25 @@ def comparable_events(scene, trace, *, detailed=False):
     if scene["ordered_events"]:
         return accesses
     writes_by_byte = {}
+    reads_after_writes = Counter()
     ordered_calls = {}
     for event in accesses:
         kind = event[0]
-        if kind == "write":
+        if kind == "write" or (kind == "read" and scene.get("sequential_ram", False)):
             address, size, data = event[1:4]
             if detailed:
                 address, data = address[1], data[1]
             # RAM 的低地址对应数据的低字节，地址按 64 位回绕。
             for offset in range(size):
                 byte_address = (address + offset) % (1 << 64)
-                byte = (data >> (offset * 8)) & 0xff
-                writes_by_byte.setdefault(byte_address, []).append(byte)
+                if kind == "read":
+                    reads_after_writes[event, offset, len(writes_by_byte.get(byte_address, ()))] += 1
+                else:
+                    byte = (data >> (offset * 8)) & 0xff
+                    writes_by_byte.setdefault(byte_address, []).append(byte)
         elif kind == "Abstract" and event[1] in scene["ordered_primitives"]:
             ordered_calls.setdefault(event[1], []).append(event[2])
-    return Counter(accesses), writes_by_byte, ordered_calls
+    return Counter(accesses), writes_by_byte, reads_after_writes, ordered_calls
 
 
 def verify_expected_outcomes(scene, outcomes):

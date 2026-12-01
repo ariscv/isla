@@ -367,6 +367,16 @@ class ProjectEvents(unittest.TestCase):
         with self.assertRaisesRegex(CheckError, "写入序列"):
             verify_expected_outcomes(scene, right)
 
+    def test_overlapping_ram_read_cannot_move_across_a_write(self):
+        scene = {**self.scene, "sequential_ram": True}
+        write = {"operation": "write", "address": "0x10", "bytes": 2, "data": "0xbbaa"}
+        read = {"operation": "read", "address": "0x11", "bytes": 1, "data": "0xbb"}
+        other = {**read, "address": "0x12"}
+        compare = lambda events: comparable_events(scene, events)
+        self.assertNotEqual(compare([write, read]), compare([read, write]))
+        self.assertEqual(compare([write, other]), compare([other, write]))
+        self.assertEqual(compare([write, other, read]), compare([write, read, other]))
+
     def test_overlapping_writes_use_little_endian_bytes(self):
         wide = {"operation": "write", "address": "0x10", "bytes": 2, "data": "0xbbaa"}
         high = {**wide, "address": "0x11", "bytes": 1, "data": "0xbb"}
