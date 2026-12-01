@@ -2271,3 +2271,41 @@ fn loop_domain_projects_coexisting_bounds_through_signed_remainder() {
     });
     assert_eq!(values, (-3i64..=2).map(|n| bits64(n as u64, 64)).collect::<Vec<_>>());
 }
+
+#[test]
+fn loop_domain_projects_trailing_zeros_of_deep_address_selection() {
+    use Exp::*;
+
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+
+    let mut address = solver.declare_bitvector(64, info);
+    for _ in 0..40 {
+        let choice = solver.declare_const(Ty::Bool, info);
+        let other = solver.declare_bitvector(64, info);
+        address =
+            solver.define_bitvector(Ite(Box::new(Var(choice)), Box::new(Var(other)), Box::new(Var(address))), info);
+    }
+    let offset = solver.declare_bitvector(64, info);
+    let address = solver.define_bitvector(Bvadd(Box::new(Var(address)), Box::new(Var(offset))), info);
+    let ctz = crate::primop::unary_primops()["count_trailing_zeros"];
+    let Val::Symbolic(exponent) = ctz(Val::Symbolic(address), &mut solver, info).unwrap() else {
+        panic!("地址的尾零数仍为符号值");
+    };
+    let divisor = solver.define_bitvector(Bvshl(Box::new(bits64(1, 128)), Box::new(Var(exponent))), info);
+    let quotient = solver.define_bitvector(Bvsdiv(Box::new(bits64(8, 128)), Box::new(Var(divisor))), info);
+    let count = solver.define_bitvector(Extract(63, 0, Box::new(Var(quotient))), info);
+
+    let FiniteDomain::Bounded(mut values) = solver.project_loop_domain(count, false) else {
+        panic!("深层地址选择只影响尾零数的守卫，段数仍有完整上界");
+    };
+    values.sort_by_key(|value| match value {
+        Bits64(bits) => bits.lower_u64(),
+        _ => unreachable!(),
+    });
+    assert_eq!(values, [0, 1, 2, 4, 8].map(|value| bits64(value, 64)));
+}

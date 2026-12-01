@@ -124,6 +124,7 @@ struct Graph<'a, 'prefix, 'ctx, B> {
     state: &'a mut ChoiceGraph,
     width_bounds: bool,
     loop_inputs: bool,
+    opaque_guards: bool,
     // 上界证明只读取定义前的普通断言，不借用活动臂事实。
     scalar_proof_assertions: Option<usize>,
 }
@@ -237,7 +238,8 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             Ite(guard, yes, no) => {
                 let yes = self.build(yes)?;
                 let no = self.build(no)?;
-                let guard = self.build(guard).unwrap_or_else(|| {
+                let guard_node = if self.opaque_guards { None } else { self.build(guard) };
+                let guard = guard_node.unwrap_or_else(|| {
                     let mut anchor = self.solver.translate_exp(guard);
                     if let Some(value) = anchor.structural_bool() {
                         return Rc::new(Expression::Constant(ChoiceAst::keep(Ast::mk_bool(self.solver.ctx, value))));
@@ -568,10 +570,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         f: impl FnOnce(&mut Graph<'_, '_, 'ctx, B>) -> T,
     ) -> T {
         let mut state = ChoiceGraph::default();
-        f(&mut Graph { solver: self, prefix, state: &mut state, width_bounds: false, loop_inputs: false, scalar_proof_assertions: None })
+        f(&mut Graph {
+            solver: self,
+            prefix,
+            state: &mut state,
+            width_bounds: false,
+            loop_inputs: false,
+            opaque_guards: false,
+            scalar_proof_assertions: None,
+        })
     }
 
-    fn choice_depth_ok(prefix: &PathConditions<'_, B>, sym: Sym) -> bool {
+    fn choice_depth_ok(prefix: &PathConditions<'_, B>, sym: Sym, opaque_guards: bool) -> bool {
         // 在递归构图之前，用定义内的节点数保守估计每条引用链所需的栈深。
         // 只有做过更深的检查，才可以跳过同一符号的共享子图。
         use crate::executor::stats::memory_stats::exp_stats;
@@ -587,6 +597,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 continue;
             }
             *previous = remaining;
+            if let (true, Exp::Ite(_, yes, no)) = (opaque_guards, definition) {
+                let Some(remaining) = remaining.checked_sub(1 + exp_stats(yes).0 + exp_stats(no).0) else {
+                    return false;
+                };
+                pending.extend(yes.variables().into_iter().chain(no.variables()).map(|input| (input, remaining)));
+                continue;
+            }
             let Some(remaining) = remaining.checked_sub(exp_stats(definition).0) else { return false };
             pending.extend(definition.variables().into_iter().map(|input| (input, remaining)));
         }
@@ -595,7 +612,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 只枚举有限控制量，联合输入之间未证明的相关性留给各片的守卫验证。
     pub(super) fn loop_choice_upper(&self, prefix: &PathConditions<'_, B>, sym: Sym) -> Bound {
-        if !Self::choice_depth_ok(prefix, sym) {
+        // 深守卫也可以只作布尔选择，两个值臂都必须覆盖。候选的原始等式守卫照常认证。
+        let opaque_guards = !Self::choice_depth_ok(prefix, sym, false);
+        if opaque_guards && !Self::choice_depth_ok(prefix, sym, true) {
             return None;
         }
         let mut state = ChoiceGraph::default();
@@ -605,6 +624,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             state: &mut state,
             width_bounds: true,
             loop_inputs: true,
+            opaque_guards,
             scalar_proof_assertions: None,
         };
         graph.enumerate_upper(sym)
@@ -617,7 +637,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         sym: Sym,
         fits: impl Fn(&Formula) -> bool,
     ) -> bool {
-        if !Self::choice_depth_ok(prefix, sym) {
+        if !Self::choice_depth_ok(prefix, sym, false) {
             return false;
         }
         self.with_choice_graph(prefix, |graph| {
@@ -651,6 +671,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             state: &mut state,
             width_bounds,
             loop_inputs: false,
+            opaque_guards: false,
             scalar_proof_assertions: Some(count),
         };
         graph.enumerate_upper(sym)
