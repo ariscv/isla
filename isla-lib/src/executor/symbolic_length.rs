@@ -330,7 +330,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
         "isla_pack_vreg" => &[0, 1],
         "isla_read_vreg" => &[0, 1, 2],
         "extension" | "replicate_bits" | "sail_truncate" | "sail_truncateLSB" | "pow_int" | "vector_access"
-        | "vector_update" | "string_take" | "string_drop" => &[1],
+        | "vector_update" | "string_take" | "string_drop" | "prefix_popcount" => &[1],
         "slice_internal" | "read_mem_address" | "write_mem_address" => &[2],
         "read_memt_address" | "write_memt_address" => &[1],
         "subrange_internal" | "vector_subrange" => &[1, 2],
