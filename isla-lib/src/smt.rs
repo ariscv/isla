@@ -2569,13 +2569,13 @@ impl<'ctx, B: BV> Model<'ctx, B> {
         self.complete_model = true;
         let result = (|| match var {
             SymBits { data, len, cap } => {
-                let ModelVal::Exp(Exp::Bits(length)) = self.get_var(*len)? else {
+                let ModelVal::Exp(Exp::Bits(length)) = &self.get_var(*len)? else {
                     panic!("符号长度必须是 128 位整数");
                 };
                 let length = crate::primop::i128_from_model_bits(&length).expect("长度必须能表示为整数");
                 let length = usize::try_from(length).expect("长度必须非负");
                 let bits = match self.get_var(*data)? {
-                    ModelVal::Exp(Exp::Bits(bits)) => bits,
+                    ModelVal::Exp(Exp::Bits(ref mut bits)) => std::mem::take(bits),
                     ModelVal::Exp(Exp::Bits64(bits)) => bits.to_vec(),
                     _ => panic!("符号长度位向量的承载数据必须是位向量"),
                 };
@@ -2593,7 +2593,7 @@ impl<'ctx, B: BV> Model<'ctx, B> {
                     ModelVal::Exp(Exp::Bits64(bv)) => Ok(Val::Bits(B::new(bv.lower_u64(), bv.len()))),
                     ModelVal::Exp(Exp::Bool(b)) => Ok(Val::Bool(b)),
                     ModelVal::Exp(Exp::Enum(m)) => Ok(Val::Enum(m)),
-                    ModelVal::Exp(Exp::Bits(bv)) => Ok(Val::from_bits_slice(&bv)),
+                    ModelVal::Exp(Exp::Bits(ref bv)) => Ok(Val::from_bits_slice(bv)),
                     ModelVal::Exp(exp) => {
                         // 对于其他复杂的表达式，返回错误
                         Err(ExecError::Type(
@@ -2622,7 +2622,7 @@ impl<'ctx, B: BV> Model<'ctx, B> {
             Bits(b) => Ok(Bits(*b)),
             FormattedString(fmt, sym, width, len) => {
                 let bits = match self.get_var(*sym)? {
-                    ModelVal::Exp(Exp::Bits(bits)) => bits,
+                    ModelVal::Exp(Exp::Bits(ref mut bits)) => std::mem::take(bits),
                     ModelVal::Exp(Exp::Bits64(bits)) => bits.to_vec(),
                     value => panic!("文本格式化预期位向量，收到 {value:?}"),
                 };
@@ -2630,7 +2630,7 @@ impl<'ctx, B: BV> Model<'ctx, B> {
                 let n = match len {
                     None => bits.len(),
                     Some(len) => {
-                        let ModelVal::Exp(Exp::Bits(raw)) = self.get_var(*len)? else {
+                        let ModelVal::Exp(Exp::Bits(raw)) = &self.get_var(*len)? else {
                             unreachable!("长度为128位整数")
                         };
                         usize::try_from(crate::primop::i128_from_model_bits(&raw).unwrap()).unwrap()
@@ -2653,7 +2653,7 @@ impl<'ctx, B: BV> Model<'ctx, B> {
 
             // 递归处理复合类型
             VectorPrefix { len, slots } => {
-                let ModelVal::Exp(Exp::Bits(bits)) = self.get_var(*len)? else {
+                let ModelVal::Exp(Exp::Bits(bits)) = &self.get_var(*len)? else {
                     panic!("向量长度必须为 128 位整数")
                 };
                 let n = crate::primop::i128_from_model_bits(&bits)
@@ -2675,7 +2675,7 @@ impl<'ctx, B: BV> Model<'ctx, B> {
                         crate::ir::VectorIndex::Concrete(i) => i,
                         crate::ir::VectorIndex::Symbolic(index) => {
                             let bits = match self.get_var(index)? {
-                                ModelVal::Exp(Exp::Bits(bits)) => bits,
+                                ModelVal::Exp(Exp::Bits(ref mut bits)) => std::mem::take(bits),
                                 ModelVal::Exp(Exp::Bits64(bits)) => bits.to_vec(),
                                 _ => unreachable!("向量下标必须是位向量"),
                             };
@@ -2736,7 +2736,7 @@ impl<'ctx, B: BV> Model<'ctx, B> {
                         assert_eq!(bits.len(), 32, "构造子标签必须为 32 位 Name");
                         bits.lower_u64() as u32
                     }
-                    ModelVal::Exp(Exp::Bits(bits)) => {
+                    ModelVal::Exp(Exp::Bits(ref bits)) => {
                         assert_eq!(bits.len(), 32, "构造子标签必须为 32 位 Name");
                         bits.iter().enumerate().fold(0u32, |tag, (i, bit)| tag | (u32::from(*bit) << i))
                     }
@@ -3284,48 +3284,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.with_def_attrs(attrs, |solver| solver.add_with_location(def, info));
     }
 
-    /// 翻译两个位向量操作数，位宽不同则在交给 Z3 之前 panic，并报出算子名、
-    /// 两个位宽和被翻译的表达式（Z3 自身的 C 错误只给出排序，且直接结束进程）。
-    fn translate_same_width_pair(&self, op: &str, lhs: &Exp<Sym>, rhs: &Exp<Sym>) -> (Ast<'ctx>, Ast<'ctx>) {
-        let (left, right) = (self.translate_exp(lhs), self.translate_exp(rhs));
-        let (left_width, right_width) = (left.bv_width(), right.bv_width());
-        if left_width != right_width {
-            panic!(
-                "位向量操作数位宽不一致：{op} 的左操作数位宽 {left_width:?}，右操作数位宽 {right_width:?}；\
-                 左 {:.300}；右 {:.300}",
-                format!("{lhs:?}"),
-                format!("{rhs:?}")
-            );
-        }
-        (left, right)
-    }
-
-    fn translate_boolean_left_spine(&self, mut exp: &Exp<Sym>) -> Ast<'ctx> {
-        // 循环臂守卫和义务析取都是左折叠。保留操作数次序和结合方式，逐层从内向外翻译。
-        let mut spine = Vec::new();
-        while let Exp::And(left, right) | Exp::Or(left, right) = exp {
-            spine.push((matches!(exp, Exp::And(..)), right.as_ref()));
-            exp = left;
-        }
-        if !spine.is_empty() {
-            crate::executor::stats::region_cost::count(
-                crate::executor::stats::region_cost::Category::Translate,
-                spine.len(),
-                0,
-            );
-        }
-        let mut ast = self.translate_exp(exp);
-        for (and, right) in spine.into_iter().rev() {
-            let right = self.translate_exp(right);
-            ast = if and { ast.mk_and(&right) } else { ast.mk_or(&right) };
-        }
-        ast
-    }
-
     fn translate_exp(&self, exp: &Exp<Sym>) -> Ast<'ctx> {
         let cost_scope =
             crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Translate);
         let _ = &cost_scope;
+        exp.try_fold(|exp, children| {
         crate::executor::stats::region_cost::count(crate::executor::stats::region_cost::Category::Translate, 1, 0);
         use Exp::*;
         if matches!(
@@ -3340,146 +3303,74 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         ) {
             self.floating_point_seen.set(true);
         }
+        let operands: &[Ast<'ctx>] = children.as_slice();
+        let same_width = |op: &str, lhs: &Exp<Sym>, rhs: &Exp<Sym>, apply: fn(&Ast<'ctx>, &Ast<'ctx>) -> Ast<'ctx>| {
+            let (left, right) = (&operands[0], &operands[1]);
+            let (left_width, right_width) = (left.bv_width(), right.bv_width());
+            assert!(left_width == right_width, "位向量操作数位宽不一致：{op} 的左操作数位宽 {left_width:?}，右操作数位宽 {right_width:?}；左 {lhs:?}；右 {rhs:?}");
+            apply(left, right)
+        };
         let ast = match exp {
             Var(v) => match self.decls.get(v) {
                 None => panic!("Could not get Z3 func_decl {}", *v),
-                Some(binding) if self.replaying_arm_entry => return binding.raw_ast(),
+                Some(binding) if self.replaying_arm_entry => return Ok(binding.raw_ast()),
                 Some(binding) => binding.ast(),
             },
             Bits(bv) => Ast::mk_bv(self.ctx, bv.len().try_into().unwrap(), bv),
             Bits64(bv) => Ast::mk_bv_u64(self.ctx, bv.len(), bv.lower_u64()),
             Enum(e) => Ast::mk_enum_member(&self.enums, e.enum_id, e.member),
             Bool(b) => Ast::mk_bool(self.ctx, *b),
-            Not(exp) => Ast::mk_not(&self.translate_exp(exp)),
-            Eq(lhs, rhs) => Ast::mk_eq(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Neq(lhs, rhs) => {
-                let equality = self.translate_exp(lhs).mk_eq(&self.translate_exp(rhs));
+            Not(_) => Ast::mk_not(&operands[0]),
+            Eq(_, _) => Ast::mk_eq(&operands[0], &operands[1]),
+            Neq(_, _) => {
+                let equality = operands[0].mk_eq(&operands[1]);
                 rewrite::apply(equality, self.ctx.solver_options.bv_rewrite).mk_not()
             }
-            And(lhs, rhs) => Ast::mk_and(&self.translate_boolean_left_spine(lhs), &self.translate_exp(rhs)),
-            Or(lhs, rhs) => Ast::mk_or(&self.translate_boolean_left_spine(lhs), &self.translate_exp(rhs)),
-            Bvnot(exp) => Ast::mk_bvnot(&self.translate_exp(exp)),
-            Bvand(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvand", lhs, rhs);
-                Ast::mk_bvand(&lhs, &rhs)
-            }
-            Bvor(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvor", lhs, rhs);
-                Ast::mk_bvor(&lhs, &rhs)
-            }
-            Bvxor(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvxor", lhs, rhs);
-                Ast::mk_bvxor(&lhs, &rhs)
-            }
-            Bvnand(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvnand", lhs, rhs);
-                Ast::mk_bvnand(&lhs, &rhs)
-            }
-            Bvnor(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvnor", lhs, rhs);
-                Ast::mk_bvnor(&lhs, &rhs)
-            }
-            Bvxnor(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvxnor", lhs, rhs);
-                Ast::mk_bvxnor(&lhs, &rhs)
-            }
-            Bvneg(exp) => Ast::mk_bvneg(&self.translate_exp(exp)),
-            Bvadd(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvadd", lhs, rhs);
-                Ast::mk_bvadd(&lhs, &rhs)
-            }
-            Bvsub(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvsub", lhs, rhs);
-                Ast::mk_bvsub(&lhs, &rhs)
-            }
-            Bvmul(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvmul", lhs, rhs);
-                Ast::mk_bvmul(&lhs, &rhs)
-            }
-            Bvudiv(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvudiv", lhs, rhs);
-                Ast::mk_bvudiv(&lhs, &rhs)
-            }
-            Bvsdiv(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvsdiv", lhs, rhs);
-                Ast::mk_bvsdiv(&lhs, &rhs)
-            }
-            Bvurem(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvurem", lhs, rhs);
-                Ast::mk_bvurem(&lhs, &rhs)
-            }
-            Bvsrem(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvsrem", lhs, rhs);
-                Ast::mk_bvsrem(&lhs, &rhs)
-            }
-            Bvsmod(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvsmod", lhs, rhs);
-                Ast::mk_bvsmod(&lhs, &rhs)
-            }
-            Bvult(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvult", lhs, rhs);
-                Ast::mk_bvult(&lhs, &rhs)
-            }
-            Bvslt(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvslt", lhs, rhs);
-                Ast::mk_bvslt(&lhs, &rhs)
-            }
-            Bvule(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvule", lhs, rhs);
-                Ast::mk_bvule(&lhs, &rhs)
-            }
-            Bvsle(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvsle", lhs, rhs);
-                Ast::mk_bvsle(&lhs, &rhs)
-            }
-            Bvuge(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvuge", lhs, rhs);
-                Ast::mk_bvuge(&lhs, &rhs)
-            }
-            Bvsge(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvsge", lhs, rhs);
-                Ast::mk_bvsge(&lhs, &rhs)
-            }
-            Bvugt(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvugt", lhs, rhs);
-                Ast::mk_bvugt(&lhs, &rhs)
-            }
-            Bvsgt(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvsgt", lhs, rhs);
-                Ast::mk_bvsgt(&lhs, &rhs)
-            }
-            Extract(hi, lo, bv) => self.translate_exp(bv).extract(*hi, *lo),
-            ZeroExtend(i, bv) => self.translate_exp(bv).zero_extend(*i),
-            SignExtend(i, bv) => self.translate_exp(bv).sign_extend(*i),
-            Bvshl(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvshl", lhs, rhs);
-                Ast::mk_bvshl(&lhs, &rhs)
-            }
-            Bvlshr(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvlshr", lhs, rhs);
-                Ast::mk_bvlshr(&lhs, &rhs)
-            }
-            Bvashr(lhs, rhs) => {
-                let (lhs, rhs) = self.translate_same_width_pair("bvashr", lhs, rhs);
-                Ast::mk_bvashr(&lhs, &rhs)
-            }
-            Concat(lhs, rhs) => Ast::mk_concat(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-            Ite(cond, t, f) => self.translate_exp(cond).ite(&self.translate_exp(t), &self.translate_exp(f)),
-            App(f, args) => {
-                let args_ast: Vec<_> = args.iter().map(|arg| self.translate_exp(arg)).collect();
+            And(..) => Ast::mk_and(&operands[0], &operands[1]),
+            Or(..) => Ast::mk_or(&operands[0], &operands[1]),
+            Bvnot(_) => Ast::mk_bvnot(&operands[0]),
+            Bvand(lhs, rhs) => same_width("bvand", lhs, rhs, Ast::mk_bvand),
+            Bvor(lhs, rhs) => same_width("bvor", lhs, rhs, Ast::mk_bvor),
+            Bvxor(lhs, rhs) => same_width("bvxor", lhs, rhs, Ast::mk_bvxor),
+            Bvnand(lhs, rhs) => same_width("bvnand", lhs, rhs, Ast::mk_bvnand),
+            Bvnor(lhs, rhs) => same_width("bvnor", lhs, rhs, Ast::mk_bvnor),
+            Bvxnor(lhs, rhs) => same_width("bvxnor", lhs, rhs, Ast::mk_bvxnor),
+            Bvneg(_) => Ast::mk_bvneg(&operands[0]),
+            Bvadd(lhs, rhs) => same_width("bvadd", lhs, rhs, Ast::mk_bvadd),
+            Bvsub(lhs, rhs) => same_width("bvsub", lhs, rhs, Ast::mk_bvsub),
+            Bvmul(lhs, rhs) => same_width("bvmul", lhs, rhs, Ast::mk_bvmul),
+            Bvudiv(lhs, rhs) => same_width("bvudiv", lhs, rhs, Ast::mk_bvudiv),
+            Bvsdiv(lhs, rhs) => same_width("bvsdiv", lhs, rhs, Ast::mk_bvsdiv),
+            Bvurem(lhs, rhs) => same_width("bvurem", lhs, rhs, Ast::mk_bvurem),
+            Bvsrem(lhs, rhs) => same_width("bvsrem", lhs, rhs, Ast::mk_bvsrem),
+            Bvsmod(lhs, rhs) => same_width("bvsmod", lhs, rhs, Ast::mk_bvsmod),
+            Bvult(lhs, rhs) => same_width("bvult", lhs, rhs, Ast::mk_bvult),
+            Bvslt(lhs, rhs) => same_width("bvslt", lhs, rhs, Ast::mk_bvslt),
+            Bvule(lhs, rhs) => same_width("bvule", lhs, rhs, Ast::mk_bvule),
+            Bvsle(lhs, rhs) => same_width("bvsle", lhs, rhs, Ast::mk_bvsle),
+            Bvuge(lhs, rhs) => same_width("bvuge", lhs, rhs, Ast::mk_bvuge),
+            Bvsge(lhs, rhs) => same_width("bvsge", lhs, rhs, Ast::mk_bvsge),
+            Bvugt(lhs, rhs) => same_width("bvugt", lhs, rhs, Ast::mk_bvugt),
+            Bvsgt(lhs, rhs) => same_width("bvsgt", lhs, rhs, Ast::mk_bvsgt),
+            Extract(hi, lo, _) => operands[0].extract(*hi, *lo),
+            ZeroExtend(i, _) => operands[0].zero_extend(*i),
+            SignExtend(i, _) => operands[0].sign_extend(*i),
+            Bvshl(lhs, rhs) => same_width("bvshl", lhs, rhs, Ast::mk_bvshl),
+            Bvlshr(lhs, rhs) => same_width("bvlshr", lhs, rhs, Ast::mk_bvlshr),
+            Bvashr(lhs, rhs) => same_width("bvashr", lhs, rhs, Ast::mk_bvashr),
+            Concat(_, _) => Ast::mk_concat(&operands[0], &operands[1]),
+            Ite(_, _, _) => operands[0].ite(&operands[1], &operands[2]),
+            App(f, _) => {
                 match self.func_decls.get(f) {
                     None => panic!("Could not get Z3 func_decl {}", *f),
-                    Some(fd) => Ast::mk_app(fd, &args_ast),
+                    Some(fd) => Ast::mk_app(fd, operands),
                 }
             }
-            Select(array, index) => Ast::mk_select(&self.translate_exp(array), &self.translate_exp(index)),
-            Store(array, index, val) => {
-                Ast::mk_store(&self.translate_exp(array), &self.translate_exp(index), &self.translate_exp(val))
+            Select(_, _) => Ast::mk_select(&operands[0], &operands[1]),
+            Store(_, _, _) => {
+                Ast::mk_store(&operands[0], &operands[1], &operands[2])
             }
-            Distinct(exps) => {
-                let exps_ast: Vec<_> = exps.iter().map(|exp| self.translate_exp(exp)).collect();
-                Ast::mk_distinct(self.ctx, &exps_ast)
-            }
+            Distinct(_) => Ast::mk_distinct(self.ctx, operands),
             &FPConstant(c, ebits, sbits) => {
                 use smtlib::FPConstant::*;
                 match c {
@@ -3498,70 +3389,71 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     RoundTowardZero => Ast::mk_fpa_round_toward_zero(self.ctx),
                 }
             }
-            FPUnary(op, exp) => {
+            FPUnary(op, _) => {
                 use smtlib::FPUnary::*;
                 match op {
-                    Abs => Ast::mk_fpa_abs(&self.translate_exp(exp)),
-                    Neg => Ast::mk_fpa_neg(&self.translate_exp(exp)),
-                    IsNormal => Ast::mk_fpa_is_normal(&self.translate_exp(exp)),
-                    IsSubnormal => Ast::mk_fpa_is_subnormal(&self.translate_exp(exp)),
-                    IsZero => Ast::mk_fpa_is_zero(&self.translate_exp(exp)),
-                    IsInfinite => Ast::mk_fpa_is_infinite(&self.translate_exp(exp)),
-                    IsNaN => Ast::mk_fpa_is_nan(&self.translate_exp(exp)),
-                    IsNegative => Ast::mk_fpa_is_negative(&self.translate_exp(exp)),
-                    IsPositive => Ast::mk_fpa_is_positive(&self.translate_exp(exp)),
-                    FromIEEE(ebits, sbits) => Ast::mk_fpa_to_fp_bv(&self.translate_exp(exp), *ebits, *sbits),
-                    ToIEEE(..) => Ast::mk_fpa_to_ieee_bv(&self.translate_exp(exp)),
+                    Abs => Ast::mk_fpa_abs(&operands[0]),
+                    Neg => Ast::mk_fpa_neg(&operands[0]),
+                    IsNormal => Ast::mk_fpa_is_normal(&operands[0]),
+                    IsSubnormal => Ast::mk_fpa_is_subnormal(&operands[0]),
+                    IsZero => Ast::mk_fpa_is_zero(&operands[0]),
+                    IsInfinite => Ast::mk_fpa_is_infinite(&operands[0]),
+                    IsNaN => Ast::mk_fpa_is_nan(&operands[0]),
+                    IsNegative => Ast::mk_fpa_is_negative(&operands[0]),
+                    IsPositive => Ast::mk_fpa_is_positive(&operands[0]),
+                    FromIEEE(ebits, sbits) => Ast::mk_fpa_to_fp_bv(&operands[0], *ebits, *sbits),
+                    ToIEEE(..) => Ast::mk_fpa_to_ieee_bv(&operands[0]),
                 }
             }
-            FPRoundingUnary(op, rm, exp) => {
+            FPRoundingUnary(op, _, _) => {
                 use smtlib::FPRoundingUnary::*;
                 match op {
-                    Sqrt => Ast::mk_fpa_sqrt(&self.translate_exp(rm), &self.translate_exp(exp)),
-                    RoundToIntegral => Ast::mk_fpa_round_to_integral(&self.translate_exp(rm), &self.translate_exp(exp)),
+                    Sqrt => Ast::mk_fpa_sqrt(&operands[0], &operands[1]),
+                    RoundToIntegral => Ast::mk_fpa_round_to_integral(&operands[0], &operands[1]),
                     Convert(ebits, sbits) => {
-                        Ast::mk_fpa_to_fp_float(&self.translate_exp(rm), &self.translate_exp(exp), *ebits, *sbits)
+                        Ast::mk_fpa_to_fp_float(&operands[0], &operands[1], *ebits, *sbits)
                     }
                     FromSigned(ebits, sbits) => {
-                        Ast::mk_fpa_to_fp_signed(&self.translate_exp(rm), &self.translate_exp(exp), *ebits, *sbits)
+                        Ast::mk_fpa_to_fp_signed(&operands[0], &operands[1], *ebits, *sbits)
                     }
                     FromUnsigned(ebits, sbits) => {
-                        Ast::mk_fpa_to_fp_unsigned(&self.translate_exp(rm), &self.translate_exp(exp), *ebits, *sbits)
+                        Ast::mk_fpa_to_fp_unsigned(&operands[0], &operands[1], *ebits, *sbits)
                     }
-                    ToSigned(sz) => Ast::mk_fpa_to_sbv(&self.translate_exp(rm), &self.translate_exp(exp), *sz),
-                    ToUnsigned(sz) => Ast::mk_fpa_to_ubv(&self.translate_exp(rm), &self.translate_exp(exp), *sz),
+                    ToSigned(sz) => Ast::mk_fpa_to_sbv(&operands[0], &operands[1], *sz),
+                    ToUnsigned(sz) => Ast::mk_fpa_to_ubv(&operands[0], &operands[1], *sz),
                 }
             }
-            FPBinary(op, lhs, rhs) => {
+            FPBinary(op, _, _) => {
                 use smtlib::FPBinary::*;
                 match op {
-                    Rem => Ast::mk_fpa_rem(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-                    Min => Ast::mk_fpa_min(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-                    Max => Ast::mk_fpa_max(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-                    Leq => Ast::mk_fpa_leq(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-                    Lt => Ast::mk_fpa_lt(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-                    Geq => Ast::mk_fpa_geq(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-                    Gt => Ast::mk_fpa_gt(&self.translate_exp(lhs), &self.translate_exp(rhs)),
-                    Eq => Ast::mk_fpa_eq(&self.translate_exp(lhs), &self.translate_exp(rhs)),
+                    Rem => Ast::mk_fpa_rem(&operands[0], &operands[1]),
+                    Min => Ast::mk_fpa_min(&operands[0], &operands[1]),
+                    Max => Ast::mk_fpa_max(&operands[0], &operands[1]),
+                    Leq => Ast::mk_fpa_leq(&operands[0], &operands[1]),
+                    Lt => Ast::mk_fpa_lt(&operands[0], &operands[1]),
+                    Geq => Ast::mk_fpa_geq(&operands[0], &operands[1]),
+                    Gt => Ast::mk_fpa_gt(&operands[0], &operands[1]),
+                    Eq => Ast::mk_fpa_eq(&operands[0], &operands[1]),
                 }
             }
-            FPRoundingBinary(op, rm, lhs, rhs) => {
+            FPRoundingBinary(op, _, _, _) => {
                 use smtlib::FPRoundingBinary::*;
                 match op {
-                    Add => Ast::mk_fpa_add(&self.translate_exp(rm), &self.translate_exp(lhs), &self.translate_exp(rhs)),
-                    Sub => Ast::mk_fpa_sub(&self.translate_exp(rm), &self.translate_exp(lhs), &self.translate_exp(rhs)),
-                    Mul => Ast::mk_fpa_mul(&self.translate_exp(rm), &self.translate_exp(lhs), &self.translate_exp(rhs)),
-                    Div => Ast::mk_fpa_div(&self.translate_exp(rm), &self.translate_exp(lhs), &self.translate_exp(rhs)),
+                    Add => Ast::mk_fpa_add(&operands[0], &operands[1], &operands[2]),
+                    Sub => Ast::mk_fpa_sub(&operands[0], &operands[1], &operands[2]),
+                    Mul => Ast::mk_fpa_mul(&operands[0], &operands[1], &operands[2]),
+                    Div => Ast::mk_fpa_div(&operands[0], &operands[1], &operands[2]),
                 }
             }
-            FPfma(rm, x, y, z) => Ast::mk_fpa_fma(
-                &self.translate_exp(rm),
-                &self.translate_exp(x),
-                &self.translate_exp(y),
-                &self.translate_exp(z),
+            FPfma(_, _, _, _) => Ast::mk_fpa_fma(
+                &operands[0],
+                &operands[1],
+                &operands[2],
+                &operands[3],
             ),
         };
-        rewrite::apply(ast, self.ctx.solver_options.bv_rewrite)
+        Ok::<_, std::convert::Infallible>(rewrite::apply(ast, self.ctx.solver_options.bv_rewrite))
+        }).unwrap()
     }
 
     /// 取零扩展新增的高位时，不必先把整个绑定展开成 concat。

@@ -49,13 +49,13 @@ fn randomized_sample_preserves_constraints_and_fills_wide_inputs() {
         solver.fill_unassigned_witness(seed).unwrap();
         let mut model = Model::new(&solver);
         assert_eq!(model.get_var(fixed).unwrap().unwrap_exp(), smtlib::bits64(0xa5, 8));
-        let Exp::Bits(bits) = model.get_var(wide).unwrap().unwrap_exp() else {
+        let Exp::Bits(ref mut bits) = model.get_var(wide).unwrap().unwrap_exp() else {
             panic!("129 位输入必须具体化为完整的位向量");
         };
         let byte = bits[64..72].iter().enumerate().fold(0, |value, (index, bit)| value | (u64::from(*bit) << index));
         assert_eq!(model.get_var(alias).unwrap().unwrap_exp(), smtlib::bits64(byte, 8));
         assert!(bits[64..].iter().any(|bit| *bit));
-        bits
+        std::mem::take(bits)
     };
     assert_eq!(run(42), run(42));
     assert_ne!(run(42), run(43));

@@ -350,7 +350,7 @@ fn concrete_value<B: BV>(model: &mut Model<B>, val: &Val<B>) -> Result<Val<B>, E
     match val {
         Val::Symbolic(v) => match model.get_var(*v) {
             Ok(ModelVal::Exp(Exp::Bits64(bv))) => Ok(Val::Bits(B::new(bv.lower_u64(), bv.len()))),
-            Ok(ModelVal::Exp(Exp::Bits(bs))) => Ok(Val::Bits(bits_to_bv(&bs))),
+            Ok(ModelVal::Exp(Exp::Bits(ref bs))) => Ok(Val::Bits(bits_to_bv(bs))),
             Err(error @ ExecError::Smt(_)) => Err(error),
             _ => Ok(val.clone()),
         },

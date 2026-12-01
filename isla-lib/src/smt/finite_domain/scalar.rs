@@ -494,7 +494,7 @@ impl<B: BV> Solver<'_, B> {
             width,
             candidates: candidates.map(|v| {
                 v.into_iter()
-                    .map(|v| match v {
+                    .map(|v| match &v {
                         Exp::Bits64(b) => b.to_string(),
                         Exp::Bits(bits) => {
                             let mut text = Vec::new();
