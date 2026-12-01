@@ -156,6 +156,46 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
         }
         _ => return Err(error),
     };
+    if op == "vector_access"
+        && frame.region_execution.is_some()
+        && consumer.is_some()
+        && matches!(frame.instrs[frame.pc], Instr::PrimopBinary(_, f, ..) if std::ptr::fn_addr_eq(f,primop::vector_access::<B> as primop::Binary<B>))
+        && frame.local_state.expression_retry_operands.is_none()
+    {
+        if let [Val::Vector(slots), Val::Symbolic(index)] = operands {
+            let width = solver.length(*index).expect("向量下标必须有位宽");
+            let upper = solver.structural_unsigned_upper(*index).unwrap_or(u128::MAX);
+            let count = slots.len().min(usize::try_from(upper.saturating_add(1)).unwrap_or(usize::MAX));
+            let mut choices: Vec<_> = (0..count)
+                .map(|i| {
+                    let guard = Eq(Box::new(Var(*index)), Box::new(smtlib::bits64(i as u64, width)));
+                    (guard, i)
+                })
+                .collect();
+            if upper >= slots.len() as u128 {
+                // 普通向量读对所有越界值都报告同一个错误；保留这条错误叶的完整守卫。
+                choices.push((
+                    Bvuge(Box::new(Var(*index)), Box::new(smtlib::bits64(slots.len() as u64, width))),
+                    slots.len(),
+                ));
+            }
+            let parent = frame.region_arm.expect("区域内的值拆分必须有逻辑臂");
+            super::region_engine::charge_fragment_growth(frame, choices.len().saturating_sub(1))?;
+            assert!(frame.region_arrivals.is_empty());
+            frame.region_arrivals = choices
+                .into_iter()
+                .map(|(guard, i)| {
+                    let mut part =
+                        super::region_engine::branch_arm(frame, frame.pc, guard, solver.new_logical_arm(Some(parent)));
+                    let mut cached = operands.to_vec();
+                    cached[1] = Val::I128(i as i128);
+                    cache_retry_operand(&mut part, &cached);
+                    part
+                })
+                .collect();
+            return Ok(true);
+        }
+    }
     if consumer.is_some()
         && !solver.finite_domain_enabled()
         && task_state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values)
