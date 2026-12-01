@@ -1115,6 +1115,7 @@ mod tests {
 
     #[test]
     fn deep_boolean_expressions_preserve_structure_and_value() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let config = Config::new();
         let ctx = Context::new(config);
         let mut solver = Solver::<B64>::new(&ctx);
