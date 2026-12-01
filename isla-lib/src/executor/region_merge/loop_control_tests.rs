@@ -244,6 +244,7 @@ pub(super) fn segment_boundary_frame(flag: Sym) -> LocalFrame<'static, B64> {
     cost::make_mut(&mut frame.local_state).speculative_access = Some(AccessLog {
         writes: WriteSet::default(),
         reads: Vec::new(),
+        read_occurrences: Default::default(),
         read_guards: Vec::new(),
         guard: Some(Var(flag)),
         initial_registers: HashMap::new(),

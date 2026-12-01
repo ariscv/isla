@@ -104,6 +104,7 @@ fn region_util_defer_ctor_obligation_checks_original_guard() {
                 arm: None,
                 writes: WriteSet::default(),
                 reads: Vec::new(),
+                read_occurrences: Default::default(),
                 read_guards: Vec::new(),
                 guard: Some(smtlib::Exp::Bool(true)),
                 initial_registers: HashMap::new(),

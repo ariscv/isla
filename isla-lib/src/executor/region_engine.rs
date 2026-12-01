@@ -1385,8 +1385,15 @@ fn prepare_state<'ir, B: BV>(
         order.sort_unstable();
         order
     };
+    // 两臂互斥，共同尾段的读取必须晚于任一臂上已发生的同位置读取。
+    let mut read_occurrences = lhs.read_occurrences.clone();
+    for (key, count) in &rhs.read_occurrences {
+        let next = read_occurrences.entry(key.clone()).or_default();
+        *next = (*next).max(*count);
+    }
     let mut access = AccessLog {
         writes: lhs.writes.clone(),
+        read_occurrences,
         reads: if merge_read_footprint { Vec::new() } else { lhs.reads.clone() },
         read_guards: if merge_read_footprint { Vec::new() } else { lhs.read_guards.clone() },
         guard: base.local_state.speculative_access.as_ref().unwrap().guard.clone(),

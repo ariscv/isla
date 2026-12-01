@@ -144,6 +144,8 @@ pub(super) struct AccessLog<B> {
     pub writes: WriteSet,
     pub reads: Vec<(Name, Vec<Accessor>, Val<B>)>,
     pub read_guards: Vec<smtlib::Exp<Sym>>,
+    /// 无序访问迹的下一读取序号。前态读取足迹独立去重。
+    pub read_occurrences: HashMap<(Name, Vec<Accessor>), usize>,
     pub guard: Option<smtlib::Exp<Sym>>,
     pub initial_registers: HashMap<Name, Val<B>>,
     pub initial_variables: HashMap<(usize, Name, Name), Val<B>>,
@@ -203,6 +205,7 @@ impl<B: BV> AccessLog<B> {
                 .iter()
                 .map(|(name, accessor, value)| (*name, accessor.clone(), value.remap_symbols(remap)))
                 .collect(),
+            read_occurrences: self.read_occurrences.clone(),
             read_guards: self.read_guards.iter().map(|guard| remap.exp(guard)).collect(),
             guard: self.guard.as_ref().map(|guard| remap.exp(guard)),
             initial_registers: self
@@ -264,34 +267,51 @@ impl<B: BV> AccessLog<B> {
     ) -> Result<(), ExecError> {
         let cost_scope = cost::Scope::enter(cost::Category::StateMerge);
         let _ = &cost_scope;
-        if self.global_state || !self.ordered_events {
-            // 内部读取使用当前臂的值；前态足迹按寄存器和字段路径只记录一次。
+        let footprint = if self.global_state || !self.ordered_events {
             if self.writes.modified_regs.contains(&reg) {
-                return Ok(());
-            }
-            if let Some(index) = self.reads.iter().position(|(name, path, _)| *name == reg && *path == accessor) {
-                // 内层仅一臂读取后，汇合点之后的读取可以扩大原足迹的条件。
+                false
+            } else if let Some(index) = self.reads.iter().position(|(name, path, _)| *name == reg && *path == accessor)
+            {
                 let guard = self.guard.as_ref().expect("区域读取必须有臂条件");
                 union_read_guard(&mut self.read_guards[index], guard, |expr| expr);
-                return Ok(());
+                false
+            } else {
+                true
             }
-        } else if !self.writes.register_write_order.is_empty() {
-            return Err(self.reject(SpeculativeRejectReason::RegisterReadAfterWrite));
+        } else {
+            if !self.writes.register_write_order.is_empty() {
+                return Err(self.reject(SpeculativeRejectReason::RegisterReadAfterWrite));
+            }
+            true
+        };
+        let trace_occurrences = !self.global_state && !self.ordered_events;
+        if !footprint && !(traced && trace_occurrences) {
+            return Ok(());
         }
-        let occurrence = self.reads.iter().filter(|(name, path, _)| *name == reg && *path == accessor).count();
-        self.initial_registers.entry(reg).or_insert_with(|| value.clone());
-        self.writes.read_regs.insert(reg);
-        self.read_guards.push(self.guard.clone().expect("区域读取必须有臂条件"));
+
         let mut observed = value.clone();
         if traced {
             crate::primop_util::materialize_overlays(&mut observed, solver, self.location)?;
+            let occurrence = if trace_occurrences {
+                let next = self.read_occurrences.entry((reg, accessor.clone())).or_default();
+                let occurrence = *next;
+                *next += 1;
+                occurrence
+            } else {
+                self.reads.iter().filter(|(name, path, _)| *name == reg && *path == accessor).count()
+            };
             solver.add_region_register_read(
                 Event::ReadReg(reg, accessor.clone(), observed.clone()),
                 occurrence,
                 self.ordered_events,
             );
         }
-        self.reads.push((reg, accessor, observed));
+        if footprint {
+            self.initial_registers.entry(reg).or_insert_with(|| value.clone());
+            self.writes.read_regs.insert(reg);
+            self.read_guards.push(self.guard.clone().expect("区域读取必须有臂条件"));
+            self.reads.push((reg, accessor, observed));
+        }
         Ok(())
     }
 
@@ -1778,6 +1798,7 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
             writes: WriteSet::default(),
             reads: Vec::new(),
             read_guards: Vec::new(),
+            read_occurrences: HashMap::new(),
             guard: None,
             initial_registers: HashMap::new(),
             initial_variables: HashMap::new(),
