@@ -318,6 +318,10 @@ pub(super) fn instruction_effect<B: BV>(
                 })
                 .cloned();
         }
+        // 抽象调用只生成返回值和带守卫的事件，不调用外部实现。
+        Instr::Call(_, _, ABSTRACT_CALL | ABSTRACT_PRIMOP, args, _) if !ordered_events && !args.is_empty() => {
+            return None
+        }
         Instr::Call(
             _,
             _,

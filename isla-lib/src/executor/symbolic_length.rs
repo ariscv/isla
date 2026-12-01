@@ -726,6 +726,7 @@ pub(super) fn fork_symbolic_value<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> 
     };
     let width = solver.length(sym).expect("长度参数必须是位向量");
     assert!(width > 0, "待枚举的位向量必须具有正位宽");
+    let bounded_consumer = consumer.filter(|_| matches!(bounds, Some(OperandBounds::Established(_))));
     let resolution = solver.resolve_scalar_choice(sym, bounds, consumer.is_some(), info);
     if let Ok(choice) = resolution {
         let crate::smt::ScalarChoice { values, bounded, restricted, pass_bound, requires_checked_replay } = choice;
@@ -885,8 +886,11 @@ pub(super) fn fork_symbolic_value<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> 
         return Ok(ValueRetry::Unique);
     }
 
-    if !fork_retry_operand(
+    // 已知取值有界时，按模型得到的等值和余集也能在本条消费者之后重新汇合。
+    if !retry_partition(
         operand,
+        bounded_consumer,
+        None,
         sym,
         equal,
         remainder,

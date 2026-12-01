@@ -3515,6 +3515,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                 primop::sym_bits::concretize(value, solver, *info)?;
                             }
                             Some(operands)
+                        } else if matches!(*f, ABSTRACT_CALL | ABSTRACT_PRIMOP) {
+                            // 复用完整实参快照，按宽度重试时只执行当前调用。
+                            Some(symbolic_length::eval_operands(args, frame, shared_state, solver, *info)?)
                         } else {
                             None
                         };
