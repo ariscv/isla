@@ -14679,11 +14679,15 @@ fn zcaller(za, zb) {
                                         if condition == Some(false) { SmtResult::Unsat } else { SmtResult::Sat }
                                     );
                                 }
-                                "optimistic_assert" if condition != Some(false) => {
-                                    assert!(matches!(result, Ok(Run::Finished(_))))
-                                }
-                                "pessimistic_assert" if condition == Some(true) => {
-                                    assert!(matches!(result, Ok(Run::Finished(_))))
+                                "optimistic_assert" | "pessimistic_assert" if condition != Some(false) => {
+                                    assert!(matches!(result, Ok(Run::Finished(_))));
+                                    assert_eq!(sink.0.load(Ordering::Relaxed), usize::from(condition.is_none()));
+                                    if condition.is_none() {
+                                        assert!(solver
+                                            .check_sat_with(&smtlib::Exp::Not(Box::new(smtlib::Exp::Var(sym))), info())
+                                            .is_unsat()
+                                            .unwrap());
+                                    }
                                 }
                                 "optimistic_assert" | "pessimistic_assert" | "assertion_failure" => {
                                     assert!(matches!(result, Err(ExecError::AssertionFailure(..))))

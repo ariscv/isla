@@ -76,8 +76,9 @@ pub(super) fn advance_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized
     let result = if resuming { solver.with_region_resume_queries(advance) } else { advance(solver) };
     if let Err(error) = &result {
         let assertion = matches!(error, ExecError::AssertionFailure(..));
-        let keep_error = assertion
-            || ((consumer || crate::config::RegionOptions::current().arm_error_leaf) && is_arm_execution_error(error));
+        let keep_error = (assertion && is_assertion_instruction(&arm.instrs[arm.pc]))
+            || ((consumer || crate::config::RegionOptions::current().arm_error_leaf)
+                && (assertion || is_arm_execution_error(error)));
         if keep_error {
             let reach = arm.local_state.speculative_access.as_ref().unwrap().guard.as_ref().unwrap();
             buffer_error(error, reach, arm, task_id, fraction, stop, sink, state, shared, solver);
@@ -160,6 +161,7 @@ pub(super) fn split_assertion<'ir, 'task, B: BV>(
     info: SourceLoc,
 ) -> Result<bool, ExecError> {
     use smtlib::Exp::{And, Not, Var};
+    let _scope = stats::region_progress::QueryScope::enter("assertion");
     let success = Var(condition);
     let failure = Not(Box::new(success.clone()));
     let feasible = |guard: &smtlib::Exp<Sym>, solver: &mut Solver<B>| {
@@ -210,6 +212,11 @@ pub(super) fn split_assertion<'ir, 'task, B: BV>(
     }
     solver.assert(success);
     Ok(true)
+}
+
+fn is_assertion_instruction<B: BV>(instruction: &Instr<Name, B>) -> bool {
+    matches!(instruction, Instr::Exit(ExitCause::AssertionFailure, _))
+        || matches!(instruction, Instr::PrimopBinary(_, f, _, _, _) if region_summary::constraint_binary(*f))
 }
 
 /// 只接纳执行值或原语错误；控制信号、求解失败与不变量走既有出口。
@@ -280,16 +287,7 @@ pub(super) fn close_arm<B: BV>(
                 }
             }
         }
-        Err(ExecError::AssertionFailure(..))
-            if !match &arm.instrs[arm.pc] {
-                Instr::Exit(ExitCause::AssertionFailure, _) => true,
-                Instr::PrimopBinary(_, f, _, _, _) => {
-                    std::ptr::fn_addr_eq(*f, primop::optimistic_assert::<B> as primop::Binary<B>)
-                        || std::ptr::fn_addr_eq(*f, primop::pessimistic_assert::<B> as primop::Binary<B>)
-                }
-                _ => false,
-            } =>
-        {
+        Err(ExecError::AssertionFailure(..)) if !is_assertion_instruction(&arm.instrs[arm.pc]) => {
             solver.rollback_transaction(tx);
             Err(reject(arm, SpeculativeRejectReason::SymbolicAssertion))
         }
@@ -921,28 +919,6 @@ fn prepare_state<'ir, B: BV>(
         })
     {
         return Err(incompatible());
-    }
-    if base.region_execution.as_ref().unwrap().depth == 1 {
-        // 普通悲观断言按整条路径判定。汇合不得把一条成功成员扩大到失败域。
-        for instruction in &left.instrs[left.pc..] {
-            match instruction {
-                Instr::PrimopBinary(_, f, condition, _, _)
-                    if std::ptr::fn_addr_eq(*f, primop::pessimistic_assert::<B> as primop::Binary<B>)
-                        && !matches!(condition, Exp::Bool(true)) =>
-                {
-                    return Err(incompatible());
-                }
-                Instr::Jump(..)
-                | Instr::Goto(..)
-                | Instr::Call(..)
-                | Instr::End
-                | Instr::Arbitrary
-                | Instr::Exit(..) => {
-                    break;
-                }
-                _ => (),
-            }
-        }
     }
     let mut merged = base.clone();
     if left.local_state.cycles != right.local_state.cycles {
