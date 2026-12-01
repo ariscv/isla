@@ -357,3 +357,64 @@ fn loop_slice_reunites_arrivals_by_original_index() {
     record_exit_arrival(&mut slices, &arrival(1, second.clone()));
     assert_eq!(slices[1].reach, Some(second));
 }
+
+#[test]
+fn iteration_groups_keep_only_varying_control_bits() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let selector = solver.declare_const(smtlib::Ty::Bool, info);
+    let mut frame = segment_boundary_frame(selector);
+    let index = Name::from_u32(101);
+    let end = Name::from_u32(102);
+    use crate::primop_util::smt_i64;
+    let original_index = solver.declare_bitvector(64, info);
+    let original_end = solver.declare_bitvector(64, info);
+    frame.vars_mut().insert(index, UVal::Init(Val::Symbolic(original_index)));
+    frame.vars_mut().insert(end, UVal::Init(Val::Symbolic(original_end)));
+    let bound = |zero, one| smtlib::Exp::Ite(Box::new(Var(selector)), Box::new(smt_i64(zero)), Box::new(smt_i64(one)));
+    solver.assert(Eq(Box::new(Var(original_index)), Box::new(bound(0, 1))));
+    solver.assert(Eq(Box::new(Var(original_end)), Box::new(bound(1, 2))));
+    let names: Arc<[Name]> = [index, end].into();
+    let combinations = [
+        Candidate {
+            value: Val::Vector(vec![Val::I64(0), Val::I64(1)]),
+            guard: Var(selector),
+            choices: HashMap::from([(selector, true)]),
+        },
+        Candidate {
+            value: Val::Vector(vec![Val::I64(1), Val::I64(2)]),
+            guard: Not(Box::new(Var(selector))),
+            choices: HashMap::from([(selector, false)]),
+        },
+    ];
+    let shape = EntryIterations { index, end, step: None };
+    let (target, groups) = group_entry_iterations(&shape, &frame, names, &combinations).unwrap();
+    assert_eq!(groups.len(), 1);
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let root = solver.start_transaction();
+    frame.loop_control_retry = Some(Retry {
+        function: frame.function_name,
+        pc: frame.pc,
+        depth: frame.backtrace.len(),
+        target,
+        info,
+        candidates: groups.into(),
+        shared: None,
+        segment_widths: Arc::from([]),
+    });
+    assert_eq!(resume(&mut frame, &mut solver, &shared).unwrap(), Some(false));
+    assert_eq!(frame.region_execution.as_ref().unwrap().local_control_slice.unwrap().iterations, Some(2));
+    let Some(UVal::Init(Val::Symbolic(narrowed))) = frame.vars().get(&index) else {
+        panic!("同轮数的两个不同下标必须保留为符号值");
+    };
+    assert_ne!(*narrowed, original_index, "片内下标仍引用未经收窄的原始控制量");
+    assert_eq!(
+        solver.check_sat_with(&smtlib::Exp::Neq(Box::new(Var(*narrowed)), Box::new(Var(original_index))), info),
+        SmtResult::Unsat
+    );
+    let high_bits_clear = Eq(Box::new(Extract(63, 1, Box::new(Var(*narrowed)))), Box::new(Bits64(B64::new(0, 63))));
+    assert_eq!(solver.check_sat_with(&Not(Box::new(high_bits_clear)), info), SmtResult::Unsat);
+    solver.rollback_transaction(root);
+}

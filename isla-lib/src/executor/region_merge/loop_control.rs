@@ -170,7 +170,53 @@ enum Target {
     Local(Name),
     Field(Name, Arc<[Name]>),
     Locals(Arc<[Name]>),
-    Iterations(Arc<[Name]>),
+    Iterations { slots: Arc<[Name]>, prefixes: Arc<[Vec<IterationPrefix>]> },
+}
+
+/// 同轮数的所有入口组合中，控制量保持不变的高位。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IterationPrefix {
+    first: u64,
+    varying: u64,
+}
+
+impl IterationPrefix {
+    fn new<B>(value: &Val<B>) -> Self {
+        match value {
+            Val::I64(value) => Self { first: *value as u64, varying: 0 },
+            _ => Self { first: 0, varying: u64::MAX },
+        }
+    }
+
+    fn include<B>(&mut self, value: &Val<B>) {
+        match value {
+            Val::I64(value) => self.varying |= self.first ^ (*value as u64),
+            _ => self.varying = u64::MAX,
+        }
+    }
+
+    fn bind<B: BV>(&self, value: &Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+        let width = u64::BITS - self.varying.leading_zeros();
+        if width == 0 {
+            return Ok(Val::I64(self.first as i64));
+        }
+        if width == u64::BITS && !matches!(value, Val::Guarded(..)) {
+            return Ok(value.clone());
+        }
+        let term = guarded_integer_expr(value, info)?;
+        let term = if width == u64::BITS {
+            term
+        } else {
+            let low = Extract(width - 1, 0, Box::new(term));
+            let high = self.first >> width;
+            if high == 0 {
+                smtlib::Exp::ZeroExtend(u64::BITS - width, Box::new(low))
+            } else {
+                smtlib::Exp::Concat(Box::new(Bits64(B64::new(high, u64::BITS - width))), Box::new(low))
+            }
+        };
+        Ok(Val::Symbolic(solver.define_const(term, info)))
+    }
 }
 
 #[derive(Clone)]
@@ -271,7 +317,7 @@ impl<B: BV> Retry<B> {
     }
 
     pub(super) fn single_iteration_group(&self) -> bool {
-        matches!(self.target, Target::Iterations(_)) && self.candidates.selected().is_some()
+        matches!(self.target, Target::Iterations { .. }) && self.candidates.selected().is_some()
     }
 
     pub(super) fn is_local(&self) -> bool {
@@ -413,7 +459,7 @@ fn install<B: BV>(
             };
             shared_prefix::set_field(binding, fields, candidate.value.clone());
         }
-        Target::Iterations(_) => unreachable!("轮数只写入当前循环片"),
+        Target::Iterations { .. } => unreachable!("轮数只写入当前循环片"),
         Target::Locals(names) => {
             let Val::Vector(values) = &candidate.value else { unreachable!() };
             assert_eq!(names.len(), values.len());
@@ -443,20 +489,20 @@ pub(in crate::executor) fn resume<B: BV>(
                 slice.index = Some(range.start);
             }
         }
-        if let Target::Iterations(names) = &retry.target {
+        if let Target::Iterations { slots, prefixes } = &retry.target {
             let Val::I128(count) = selected.value else { unreachable!("循环轮数必须具体") };
             if let Some(slice) =
                 frame.region_execution.as_mut().and_then(|execution| execution.local_control_slice.as_mut())
             {
                 if (slice.function, slice.depth, slice.head) == (retry.function, retry.depth, retry.pc) {
                     slice.iterations = Some(count);
-                    for name in names.iter() {
-                        let Some(UVal::Init(value @ Val::Guarded(..))) = frame.vars_mut().get_mut(name) else {
-                            continue;
+                    let Candidates::Finite { range, .. } = &retry.candidates else { unreachable!() };
+                    for (name, prefix) in slots.iter().zip(&prefixes[range.start]) {
+                        let Some(UVal::Init(value)) = frame.vars_mut().get_mut(name) else {
+                            unreachable!("循环入口的控制量必须已初始化");
                         };
-                        // 将条件整数留作同宽数据，使下标算术无需选择某一个原始入口。
-                        let term = guarded_integer_expr(value, retry.info)?;
-                        *value = Val::Symbolic(solver.define_const(term, retry.info));
+                        // 进片守卫保证控制量来自本组组合。只把仍可变化的低位交给后续算术。
+                        *value = prefix.bind(value, solver, retry.info)?;
                     }
                 }
             }
@@ -698,9 +744,9 @@ pub(super) fn report_recursive_unproven<B: BV>(frame: &LocalFrame<B>, info: Sour
 fn group_entry_iterations<B: BV>(
     shape: &EntryIterations,
     frame: &LocalFrame<B>,
-    names: &[Name],
+    names: Arc<[Name]>,
     combinations: &[Candidate<B>],
-) -> Option<Vec<Candidate<B>>> {
+) -> Option<(Target, Vec<Candidate<B>>)> {
     let input = |slot| {
         let position = names.iter().position(|&name| name == slot);
         let Some(UVal::Init(value)) = frame.vars().get(&slot) else { unreachable!("组合槽必须已初始化") };
@@ -712,7 +758,7 @@ fn group_entry_iterations<B: BV>(
     let start = input(shape.index);
     let end = input(shape.end);
     let step = shape.step.map(input);
-    let mut groups: BTreeMap<i128, Candidate<B>> = BTreeMap::new();
+    let mut groups: BTreeMap<i128, (Candidate<B>, Vec<IterationPrefix>)> = BTreeMap::new();
     for candidate in combinations {
         let Val::Vector(values) = &candidate.value else { unreachable!("循环入口需要组合值") };
         if step.as_ref().is_some_and(|step| step(values) != Some(1)) {
@@ -721,18 +767,27 @@ fn group_entry_iterations<B: BV>(
         let count = EntryIterations::count(start(values)?, end(values)?)?;
         groups
             .entry(count)
-            .and_modify(|group| {
+            .and_modify(|(group, prefixes)| {
                 group.guard =
                     Or(Box::new(std::mem::replace(&mut group.guard, Bool(false))), Box::new(candidate.guard.clone()));
                 group.choices.retain(|sym, side| candidate.choices.get(sym) == Some(side));
+                for (prefix, value) in prefixes.iter_mut().zip(values) {
+                    prefix.include(value);
+                }
             })
-            .or_insert_with(|| Candidate {
-                value: Val::I128(count),
-                guard: candidate.guard.clone(),
-                choices: candidate.choices.clone(),
+            .or_insert_with(|| {
+                let group = Candidate {
+                    value: Val::I128(count),
+                    guard: candidate.guard.clone(),
+                    choices: candidate.choices.clone(),
+                };
+                (group, values.iter().map(IterationPrefix::new).collect())
             });
     }
-    (groups.len() < combinations.len()).then(|| groups.into_values().collect())
+    (groups.len() < combinations.len()).then(|| {
+        let (groups, prefixes): (Vec<_>, Vec<_>) = groups.into_values().unzip();
+        (Target::Iterations { slots: names, prefixes: prefixes.into() }, groups)
+    })
 }
 
 fn entry_domain<B: BV>(
@@ -803,8 +858,10 @@ fn entry_domain<B: BV>(
         }
         combinations = next;
     }
-    if let Some(groups) = iterations.and_then(|shape| group_entry_iterations(shape, frame, &names, &combinations)) {
-        return Ok(Some((Target::Iterations(names), groups)));
+    if let Some(grouped) =
+        iterations.and_then(|shape| group_entry_iterations(shape, frame, names.clone(), &combinations))
+    {
+        return Ok(Some(grouped));
     }
     Ok((!combinations.is_empty()).then_some((Target::Locals(names), combinations)))
 }
@@ -979,7 +1036,7 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
             else {
                 continue;
             };
-            if !matches!(target, Target::Iterations(_)) {
+            if !matches!(target, Target::Iterations { .. }) {
                 if let [only] = candidates.as_slice() {
                     install(frame, &target, only, None, &[]);
                     continue;

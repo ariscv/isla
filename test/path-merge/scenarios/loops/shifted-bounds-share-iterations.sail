@@ -5,8 +5,8 @@
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
 // symbolic_loop_decisions = 0
-// loop_entries = [{ function = "item_at", arg = 0, values = ["symbolic", "symbolic", "symbolic"] }]
-// must_merge = "两个一轮区间共用一次循环体调用，循环体总共运行三次。"
+// loop_entries = [{ function = "item_at", arg = 0, values = ["symbolic", 0, 1] }]
+// must_merge = "两个一轮区间共用一次循环体调用，两轮区间的下标可具体化，循环体总共运行三次。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x00" }, writes = [] },
 //   { input = [1], values = { out_value = "#x00" }, writes = [] },
