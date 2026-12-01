@@ -262,8 +262,9 @@ backing = "memory"
 并限制 CAS 最大宽度。`atomic=false` 与允许 AMO／reservation 的显式明细冲突时拒绝配置。
 未写 `atomic` 和 `atomic_support` 的旧平台默认 `AMOCASQ`，保留其已启用 AMO 的
 原接纳范围；指令译码仍负责检查扩展启用。新编码需要含 `PMA.atomic_support` 的新 IR。
-`backing` 可省略或取 `memory`、`device_bus`、`denied`，只作接线记录。
-普通非对齐访问的拆分前检查和 PBMT 传播由 Sail 模型执行。
+`backing` 可省略或取 `memory`、`device_bus`、`denied`，只记录接线，
+不注入 Sail 字段，也不据此过滤 testcase。旧别名的“别名底座→明细覆盖”顺序保持不变。
+Sail 的 cacheable／coherent 执行效果仍有模型能力缺口。
 
 Isla 的顺序 reservation 模型需用严格 IR 入口加
 `--variable ISLA_RESERVATION=true` 生成。两个寄存器 `reservation_valid`（bool）和

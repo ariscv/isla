@@ -706,6 +706,7 @@ fn pma_regions_real_nine_regions_match_configured_encoding() {
     assert_eq!(legacy.len(), 9);
     let (mut symtab, types) = pma_type_fixture();
     let register = symtab.intern("zpma_regions");
+    // 56bae3f2 将香山的六个设备区改为 AccessFault（夹具枚举成员 1）。
     let expected: serde_json::Value = serde_json::from_str(include_str!("xiangshan-nine-regions.json")).unwrap();
     let value = encoded(&legacy, &symtab, &types);
     assert_eq!(normalized(&value, &symtab), expected);
@@ -721,6 +722,7 @@ fn pma_regions_atomic_metadata_maps_permissions() {
     let legacy = "[[pma_regions]]\nname='ram'\nbase=4096\nsize=4096\nattr='ram'\n";
     let (symtab, types) = pma_type_fixture();
     let old = get_pma_regions(&legacy.parse().unwrap()).unwrap().unwrap();
+    let old_value = normalized(&encoded(&old, &symtab, &types), &symtab);
     assert_eq!(old[0].atomic, None);
     assert_eq!(old[0].backing, None);
     for (name, backing) in
@@ -741,6 +743,10 @@ fn pma_regions_atomic_metadata_maps_permissions() {
             );
             let value = normalized(&encoded(&new, &symtab, &types), &symtab);
             assert_eq!(value[0]["attributes"]["atomic_support"], serde_json::json!({"enum":if atomic {3} else {0}}));
+            let mut expected = old_value.clone();
+            expected[0]["attributes"]["atomic_support"] = value[0]["attributes"]["atomic_support"].clone();
+            expected[0]["attributes"]["reservability"] = serde_json::json!({"enum":if atomic {2} else {0}});
+            assert_eq!(value, expected);
         }
     }
     for bad in ["atomic='true'", "backing=true", "backing='ram'", "typo=true"] {
