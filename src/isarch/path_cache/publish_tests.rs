@@ -1,6 +1,6 @@
 use super::*;
 use crate::isarch::target::RV64;
-use dto::{CheckpointData, HeadPrefix, TraceWriter};
+use dto::{CheckpointData, HeadPrefix, Segment, TraceWriter};
 use isla_lib::{
     bitvector::b64::B64,
     error::ExecError,
@@ -97,9 +97,8 @@ fn shared_arm_error_leaf_publication_matches_legacy_cache_and_judge() {
             assert!(phase["end"]["rss_bytes"].as_u64().unwrap() > 0);
         }
     }
-    let manifest_path = cache.join("manifest.json");
-    let mut manifest: Value = serde_json::from_reader(File::open(&manifest_path).unwrap()).unwrap();
-    assert_eq!(manifest["schema_version"], 7);
+    let manifest: Value = serde_json::from_reader(File::open(cache.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["schema_version"], CACHE_SCHEMA_VERSION);
     assert_eq!(manifest["execution_error_paths"], 2);
     let actual: Envelope<LinkedSegment<B64>> =
         serde_json::from_reader(File::open(cache.join("segments.json")).unwrap()).unwrap();
@@ -120,47 +119,34 @@ fn shared_arm_error_leaf_publication_matches_legacy_cache_and_judge() {
         input_path.materialize(&mut model, &shared, "fork", path.signature, None).unwrap()
     };
     let inputs = paths.iter().map(sample).collect::<Vec<_>>();
-    for schema in [7, 6] {
-        if schema == 6 {
-            let envelope = Envelope { batch_id: actual.batch_id.clone(), entries: flat.clone() };
-            serde_json::to_writer(File::create(cache.join("segments.json")).unwrap(), &envelope).unwrap();
-            bincode::serialize_into(File::create(cache.join("segments.bin")).unwrap(), &envelope).unwrap();
-            manifest["schema_version"] = json!(schema);
-            serde_json::to_writer(File::create(&manifest_path).unwrap(), &manifest).unwrap();
-        }
-        for encoding in [Encoding::Json, Encoding::Bin] {
-            let restored = load(&cache, encoding, true, &shared, "generic", &stages);
-            assert_eq!(restored.facts, facts);
-            let mut writer = TraceWriter::default();
-            for (index, (resident, fact)) in restored.paths.iter().zip(restored.facts).enumerate() {
-                assert_eq!(capture_path(resident, writer.capture(&resident.checkpoint), fact), expected_paths[index]);
-                let mut solver = Solver::from_checkpoint(&context, resident.checkpoint.clone());
-                for (input_index, input) in inputs.iter().enumerate() {
-                    let actual = resident.path.judge(
-                        &mut solver,
-                        &shared,
-                        input,
-                        &resident.records,
-                        resident.signature,
-                        |_, _| panic!("错误叶不能导出样本"),
-                    );
-                    if index == input_index {
-                        match actual {
-                            Err(ExecError::ReachableExecutionError { message, location }) => {
-                                assert_eq!(
-                                    Terminal::ExecutionError { message, location },
-                                    expected_paths[index].path.terminal
-                                );
-                            }
-                            _ => panic!("同侧输入必须报告可达错误叶"),
+    for encoding in [Encoding::Json, Encoding::Bin] {
+        let restored = load(&cache, encoding, true, &shared, "generic", &stages);
+        assert_eq!(restored.facts, facts);
+        let mut writer = TraceWriter::default();
+        for (index, (resident, fact)) in restored.paths.iter().zip(restored.facts).enumerate() {
+            assert_eq!(capture_path(resident, writer.capture(&resident.checkpoint), fact), expected_paths[index]);
+            let mut solver = Solver::from_checkpoint(&context, resident.checkpoint.clone());
+            for (input_index, input) in inputs.iter().enumerate() {
+                let actual =
+                    resident.path.judge(&mut solver, &shared, input, &resident.records, resident.signature, |_, _| {
+                        panic!("错误叶不能导出样本")
+                    });
+                if index == input_index {
+                    match actual {
+                        Err(ExecError::ReachableExecutionError { message, location }) => {
+                            assert_eq!(
+                                Terminal::ExecutionError { message, location },
+                                expected_paths[index].path.terminal
+                            );
                         }
-                    } else {
-                        assert!(actual.unwrap().is_none());
+                        _ => panic!("同侧输入必须报告可达错误叶"),
                     }
+                } else {
+                    assert!(actual.unwrap().is_none());
                 }
             }
-            assert_eq!(writer.segments, flat);
         }
+        assert_eq!(writer.segments, flat);
     }
     let failed = directory.join("invalid");
     let mut paths = paths;

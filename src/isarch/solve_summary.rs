@@ -3,6 +3,8 @@ use isla_lib::executor::stats::solver_failures::SolverPathDrops;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+pub(super) const MODEL_EXCEPTION_FILTER_SCOPE: &str = "prestates-excluding-filtered-model-exception-conditions";
+
 #[derive(Default, Clone, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) struct SolveSummary {
@@ -18,6 +20,7 @@ pub(super) struct SolveSummary {
     pub smt_timeouts: usize,
     pub unfinished_paths: usize,
     pub model_exception_paths: usize,
+    pub filtered_model_exception_arms: usize,
     pub filtered_model_exception_paths: usize,
     pub filtered_model_exception_sites: std::collections::BTreeMap<String, usize>,
     pub assertion_filtered_paths: usize,
@@ -62,6 +65,9 @@ impl SolveSummary {
             let count = self.failure_reasons.get(&rejection.to_string()).copied().unwrap_or(0);
             value["category_counts"] = json!(std::collections::BTreeMap::from([(rejection.category(), count)]));
         }
+        if self.filtered_model_exception_arms != 0 || self.filtered_model_exception_paths != 0 {
+            value["filtered-model-exception-scope"] = json!(MODEL_EXCEPTION_FILTER_SCOPE);
+        }
         value["model-coverage"] = json!("not-measured");
         if self.solver_path_drops.count > 0 {
             value["valid"] = json!(false);
@@ -89,10 +95,11 @@ impl SolveSummary {
     }
 
     pub fn print_model_exception_filter(&self) {
-        if self.filtered_model_exception_paths > 0 {
+        if self.filtered_model_exception_arms != 0 || self.filtered_model_exception_paths != 0 {
             eprintln!(
                 "[MODEL_EXCEPTION_FILTER] {}",
                 serde_json::json!({
+                    "filtered-model-exception-arms": self.filtered_model_exception_arms,
                     "filtered-model-exception-paths": self.filtered_model_exception_paths,
                     "filtered-model-exception-sites": self.filtered_model_exception_sites,
                 })
@@ -104,6 +111,7 @@ impl SolveSummary {
         self.solver_path_drops.merge(&other.solver_path_drops);
         self.stop_reason = self.stop_reason.take().or_else(|| other.stop_reason.clone());
         self.uncertified |= other.uncertified;
+        self.filtered_model_exception_arms += other.filtered_model_exception_arms;
         self.filtered_model_exception_paths += other.filtered_model_exception_paths;
         for (site, count) in &other.filtered_model_exception_sites {
             *self.filtered_model_exception_sites.entry(site.clone()).or_default() += count;

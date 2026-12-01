@@ -1760,6 +1760,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
     use isla_lib::smt::checkpoint;
 
     let drop_start = shared_state.execution_stats.solver_path_drop_count();
+    let filter_start = shared_state.execution_stats.filtered_model_exception_sites();
     let mut cache = super::path_cache::Run::new(
         &samples.path_cache,
         instruction_name,
@@ -3230,6 +3231,16 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
     state.summary.model_query_timeouts = state.model_query_timeouts;
     state.summary.encoding_filtered_paths = state.encdec_guard_rejects;
     state.summary.solver_path_drops = shared_state.execution_stats.solver_path_drops_since(drop_start);
+    for (site, counts) in shared_state.execution_stats.filtered_model_exception_sites() {
+        let before = filter_start.get(&site).copied().unwrap_or_default();
+        let arms = counts.arms.checked_sub(before.arms).expect("批内模型异常臂过滤计数不能回退");
+        let paths = counts.paths.checked_sub(before.paths).expect("批内模型异常路径过滤计数不能回退");
+        if arms != 0 || paths != 0 {
+            state.summary.filtered_model_exception_arms += arms;
+            state.summary.filtered_model_exception_paths += paths;
+            *state.summary.filtered_model_exception_sites.entry(site).or_default() += arms + paths;
+        }
+    }
     let invalid_exploration = state.summary.solver_path_drops.count > 0;
     state.summary.print_model_exception_filter();
     cache.summary = state.summary.json();
@@ -4050,6 +4061,7 @@ mod tests {
         SailException,
         UnexplainedPoison,
         MixedModelExceptions,
+        FilteredModelExceptionArm,
     }
 
     /// 内联 collector 夹具的译码器：原夹具只检查编码路径，这里补回环所需的
@@ -4360,6 +4372,26 @@ mod tests {
                 Instr::Arbitrary,
             ]);
         }
+        if matches!(mode, EncodingFixture::FilteredModelExceptionArm) {
+            execute_body = vec![Instr::Decl(bit, Ty::Bits(1), source), Instr::Decl(condition, Ty::Bool, source)];
+            execute_body.extend(bit_guard(10));
+            execute_body.extend([
+                Instr::Jump(isla_lib::ir::Exp::Id(condition), 6, source),
+                Instr::Goto(8),
+                Instr::Call(
+                    Loc::Id(isla_lib::ir::CURRENT_EXCEPTION),
+                    false,
+                    internal,
+                    vec![isla_lib::ir::Exp::String("fixture.sail:42: internal".into())],
+                    source,
+                ),
+                Instr::Copy(Loc::Id(isla_lib::ir::HAVE_EXCEPTION), isla_lib::ir::Exp::Bool(true), source),
+                Instr::Jump(isla_lib::ir::Exp::Id(isla_lib::ir::HAVE_EXCEPTION), 11, source),
+                Instr::Call(Loc::Id(RETURN), false, retire, vec![isla_lib::ir::Exp::Id(mstatus)], source),
+                Instr::End,
+                Instr::Arbitrary,
+            ]);
+        }
         let mut defs = vec![
             Def::Register(mstatus, Ty::Bits(64), vec![]),
             Def::Union(
@@ -4411,6 +4443,19 @@ mod tests {
             limits.merge_enumeration.enabled = true;
             limits.merge_enumeration.class_cap = Some(1);
         }
+        if matches!(mode, EncodingFixture::FilteredModelExceptionArm) {
+            limits = limits
+                .with_config(
+                    &isla_lib::config::ExecutionLimitsConfig {
+                        filter_model_exceptions: filters.iter().map(|name| name.to_string()).collect(),
+                        ..Default::default()
+                    },
+                    &shared.symtab,
+                )
+                .with_path_merging(true)
+                .with_region_global_state(true)
+                .with_region_loop_analysis(true);
+        }
         let cache_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
             "output/terminal-collector-{}-{}-{store}",
             std::process::id(),
@@ -4421,7 +4466,10 @@ mod tests {
         let mut initial_lets = Bindings::default();
         if matches!(
             mode,
-            EncodingFixture::SailException | EncodingFixture::UnexplainedPoison | EncodingFixture::MixedModelExceptions
+            EncodingFixture::SailException
+                | EncodingFixture::UnexplainedPoison
+                | EncodingFixture::MixedModelExceptions
+                | EncodingFixture::FilteredModelExceptionArm
         ) {
             options.path_cache.write = Some(cache_dir.clone());
             options.path_cache.format =
@@ -4461,6 +4509,38 @@ mod tests {
         }
         let execution = execution.unwrap();
         let data = batch_json(&execution);
+        if matches!(mode, EncodingFixture::FilteredModelExceptionArm) {
+            assert!(execution.error.is_none());
+            assert_eq!(shared.execution_stats.merge_json()["filtered_model_exception_arms"], 1);
+            let manifest: serde_json::Value =
+                serde_json::from_reader(std::fs::File::open(cache_dir.join("manifest.json")).unwrap()).unwrap();
+            assert_eq!(manifest["normal_paths"], 1);
+            assert_eq!(manifest["model_exception_paths"], 0);
+            assert_eq!(manifest["errors"]["filtered-model-exception-arms"], 1);
+            assert_eq!(manifest["completeness"], "filtered");
+            assert_eq!(manifest["errors"]["filtered-model-exception-paths"], 0);
+            let sites = serde_json::json!({"Error_internal_error: \"fixture.sail:42: internal\"": 1});
+            assert_eq!(manifest["errors"]["filtered-model-exception-sites"], sites);
+            assert_eq!(data["summary"]["filtered-model-exception-arms"], 1);
+            assert_eq!(data["summary"]["filtered-model-exception-sites"], sites);
+            let scope = super::super::solve_summary::MODEL_EXCEPTION_FILTER_SCOPE;
+            assert_eq!(manifest["errors"]["filtered-model-exception-scope"], scope);
+            assert_eq!(data["summary"]["filtered-model-exception-scope"], scope);
+            let mut loaded = super::super::path_cache::load::<B64>(
+                &cache_dir,
+                super::super::path_cache::Encoding::Bin,
+                true,
+                &shared,
+                &clause,
+                &super::super::path_cache::Stages::new(None, std::time::Instant::now()),
+            );
+            let restored = loaded.filter_model_exceptions(&options.filter_model_exceptions, &shared).json();
+            assert_eq!(restored["filtered-model-exception-arms"], 1);
+            assert_eq!(restored["filtered-model-exception-sites"], sites);
+            assert_eq!(restored["filtered-model-exception-scope"], scope);
+            std::fs::remove_dir_all(cache_dir).unwrap();
+            return;
+        }
         if matches!(mode, EncodingFixture::MixedModelExceptions) {
             let filtered = filters.len();
             assert!(execution.error.is_none());
@@ -4485,6 +4565,7 @@ mod tests {
             assert_eq!(loaded.paths.len(), 4 - filtered);
             assert_eq!(loaded.manifest.normal_paths, 1);
             assert_eq!(loaded.manifest.model_exception_paths, (3 - filtered) as u64);
+            assert_eq!(loaded.manifest.completeness, if filtered == 0 { "complete" } else { "filtered" });
             std::fs::remove_dir_all(cache_dir).unwrap();
             return;
         }
@@ -4600,6 +4681,15 @@ mod tests {
         {
             check_encoding_fixture_with_filter(EncodingFixture::MixedModelExceptions, false, &filters);
         }
+    }
+
+    #[test]
+    fn collector_publishes_filtered_model_exception_arm_in_manifest() {
+        check_encoding_fixture_with_filter(
+            EncodingFixture::FilteredModelExceptionArm,
+            false,
+            &["Error_internal_error"],
+        );
     }
 
     #[test]
