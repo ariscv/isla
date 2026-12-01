@@ -522,3 +522,34 @@ fn dynamic_bit_read_and_write_check_actual_length_before_shifting() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn fill_uses_arm_length_bounds_without_selecting_a_width() -> Result<(), ExecError> {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let len = solver.declare_const(Ty::BitVec(128), info);
+    let bounds =
+        binary(Exp::And, binary(Exp::Bvsle, int(8), Exp::Var(len)), binary(Exp::Bvsle, Exp::Var(len), int(16)));
+    let branch = solver.start_transaction_with_guard(Some(bounds));
+    let value = solver.with_deferred_region_queries(|solver| {
+        let value = zeros(Val::Symbolic(len), solver, info)?;
+        not_bits(value, solver, info)
+    })?;
+    let Val::SymBits { data, len: result_len, cap: 16 } = value else {
+        panic!("取反后的位向量应保留符号长度");
+    };
+    assert_eq!(len, result_len);
+    for width in [8, 9, 15, 16] {
+        let check = solver.start_transaction();
+        solver.assert_eq(Exp::Var(len), int(width));
+        assert_eq!(solver.check_sat(info), SmtResult::Sat);
+        let wrong = binary(Exp::Neq, Exp::Var(data), bits64((1 << width) - 1, 16));
+        assert_eq!(solver.check_sat_with(&wrong, info), SmtResult::Unsat);
+        solver.rollback_transaction(check);
+    }
+    solver.rollback_transaction(branch);
+    assert!(matches!(zeros(Val::Symbolic(len), &mut solver, info), Err(ExecError::SymbolicLength("zeros", _))));
+    Ok(())
+}

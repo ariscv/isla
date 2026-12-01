@@ -278,6 +278,30 @@ fn cap_for<B: BV>(len: &Term, solver: &Solver<B>) -> Option<(i128, u32)> {
     Some((min, u32::try_from(max).ok()?.max(1)))
 }
 
+/// 在当前路径已登记的宽度范围内构造载荷。有限候选允许包含不可行项，
+/// 这里仅取覆盖全部候选的容量，不把候选当作新的路径假设。
+fn scoped_fill_cap<B: BV>(len: &Term, solver: &Solver<B>, info: SourceLoc) -> Option<(i128, u32)> {
+    let Exp::Var(sym) = len else { return None };
+    if let Some(range) = solver.known_signed_range(*sym) {
+        if let Ok(cap) = u32::try_from(*range.end()) {
+            if !range.is_empty() && range.start() < range.end() {
+                return Some((*range.start(), cap.max(1)));
+            }
+        }
+    }
+    let values = match solver.resolve_scalar(*sym, info) {
+        crate::smt::FiniteDomain::Known(values) | crate::smt::FiniteDomain::Bounded(values) => values,
+        crate::smt::FiniteDomain::Unknown => return None,
+    };
+    let mut values = values.iter().map(constant_length);
+    let first = values.next()??;
+    let (min, max) = values.try_fold((first, first), |(min, max), n| {
+        let n = n?;
+        Some((min.min(n), max.max(n)))
+    })?;
+    (min < max).then_some((min, u32::try_from(max).ok()?.max(1)))
+}
+
 pub(super) fn fill<B: BV>(
     len: &Val<B>,
     ones: bool,
@@ -288,7 +312,8 @@ pub(super) fn fill<B: BV>(
         return Ok(None);
     }
     let len = int_exp_128(len, solver, "位向量构造", info)?;
-    let Some((min, cap)) = cap_for(&len, solver) else { return Ok(None) };
+    let cap = cap_for(&len, solver).or_else(|| scoped_fill_cap(&len, solver, info));
+    let Some((min, cap)) = cap else { return Ok(None) };
     if min < 0 {
         require(binary(Exp::Bvsge, len.clone(), int(0)), "位向量构造", solver, info)?;
     }
@@ -661,7 +686,7 @@ pub(super) fn proven_bit_index<B: BV>(bits: &Val<B>, index: &Val<B>, solver: &So
         return None;
     }
     let in_bounds = |min| i128::from(index) < min;
-    (solver.known_signed_lower_bound(*len).is_some_and(in_bounds)
+    (solver.known_signed_range(*len).is_some_and(|range| in_bounds(*range.start()))
         || solver.structural_int_bounds(&Exp::Var(*len)).is_some_and(|(min, _)| in_bounds(min)))
     .then_some((*data, index))
 }

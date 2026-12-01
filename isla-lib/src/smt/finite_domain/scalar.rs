@@ -694,11 +694,11 @@ impl<B: BV> Solver<'_, B> {
     }
 
     /// 当前作用域已登记的范围，无候选投影或 SMT 查询。
-    pub(crate) fn known_signed_lower_bound(&self, sym: Sym) -> Option<i128> {
+    pub(crate) fn known_signed_range(&self, sym: Sym) -> Option<RangeInclusive<i128>> {
         let prefix = PathConditions::new(self)?;
         let mut facts = prefix.index.arm_facts.borrow_mut();
         facts.update(self, &prefix);
-        Some(*facts.signed_range(sym).start())
+        Some(facts.signed_range(sym))
     }
 
     pub(crate) fn resolve_scalar(&self, sym: Sym, site: SourceLoc) -> FiniteDomain {
