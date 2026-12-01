@@ -139,13 +139,42 @@ pub(super) enum OrderedWrites<B> {
     AtExit(Vec<(Name, Vec<Accessor>, Val<B>)>),
 }
 
+/// 未读取寄存器的帧不分配计数表。分叉后仅在某臂继续读取时复制共享表。
+#[derive(Clone, Default, Debug)]
+pub(super) struct ReadOccurrences(Option<Arc<HashMap<(Name, Vec<Accessor>), usize>>>);
+
+impl ReadOccurrences {
+    fn next(&mut self, reg: Name, accessor: &[Accessor]) -> usize {
+        let counts = Arc::make_mut(self.0.get_or_insert_with(Arc::default));
+        let next = counts.entry((reg, accessor.to_vec())).or_default();
+        let occurrence = *next;
+        *next += 1;
+        occurrence
+    }
+
+    pub(super) fn merge(&self, other: &Self) -> Self {
+        let (Some(left), Some(right)) = (&self.0, &other.0) else {
+            return if self.0.is_some() { self.clone() } else { other.clone() };
+        };
+        let mut merged = Arc::clone(left);
+        if !Arc::ptr_eq(left, right) {
+            for (key, count) in right.iter() {
+                if left.get(key).is_none_or(|previous| previous < count) {
+                    Arc::make_mut(&mut merged).insert(key.clone(), *count);
+                }
+            }
+        }
+        Self(Some(merged))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct AccessLog<B> {
     pub writes: WriteSet,
     pub reads: Vec<(Name, Vec<Accessor>, Val<B>)>,
     pub read_guards: Vec<smtlib::Exp<Sym>>,
     /// 无序访问迹的下一读取序号。前态读取足迹独立去重。
-    pub read_occurrences: HashMap<(Name, Vec<Accessor>), usize>,
+    pub read_occurrences: ReadOccurrences,
     pub guard: Option<smtlib::Exp<Sym>>,
     pub initial_registers: HashMap<Name, Val<B>>,
     pub initial_variables: HashMap<(usize, Name, Name), Val<B>>,
@@ -293,10 +322,7 @@ impl<B: BV> AccessLog<B> {
         if traced {
             crate::primop_util::materialize_overlays(&mut observed, solver, self.location)?;
             let occurrence = if trace_occurrences {
-                let next = self.read_occurrences.entry((reg, accessor.clone())).or_default();
-                let occurrence = *next;
-                *next += 1;
-                occurrence
+                self.read_occurrences.next(reg, &accessor)
             } else {
                 self.reads.iter().filter(|(name, path, _)| *name == reg && *path == accessor).count()
             };
@@ -1793,7 +1819,7 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
             writes: WriteSet::default(),
             reads: Vec::new(),
             read_guards: Vec::new(),
-            read_occurrences: HashMap::new(),
+            read_occurrences: ReadOccurrences::default(),
             guard: None,
             initial_registers: HashMap::new(),
             initial_variables: HashMap::new(),
