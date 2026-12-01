@@ -114,3 +114,90 @@ pub(super) fn prefix_popcount<B: BV>(
     }
     Ok(Val::Vector(result))
 }
+
+/// 寄存器参数已经求值。各 SEW 布局只参与纯切片，合法输入在出口按元素数和
+/// 寄存器宽度联合认证。每个元素保留同一个 SEW 符号，元素数只存一次。
+pub(super) fn read_symbolic_layout<B: BV>(
+    count: Val<B>,
+    sew: Val<B>,
+    vrid: Val<B>,
+    regs: &[Val<B>],
+    vlen: u32,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
+    let count = concretize_proven_i128(count, solver, info)?;
+    let sew = concretize_proven_i128(sew, solver, info)?;
+    let count_exp = int_exp_128(&count, solver, "isla_read_vreg count", info)?;
+    let sew_exp = int_exp_128(&sew, solver, "isla_read_vreg SEW", info)?;
+    let vrid_exp = int_exp_128(&vrid, solver, "isla_read_vreg vrid", info)?;
+    let known_width = concrete_i128_arg(&sew);
+    let known_count = concrete_i128_arg(&count);
+    let mut layouts = Vec::new();
+    let mut valid = Exp::Bool(false);
+    for width in [8, 16, 32, 64] {
+        if vlen == 0 || vlen % width != 0 || known_width.is_some_and(|s| s != i128::from(width)) {
+            continue;
+        }
+        let per_reg = (vlen / width) as usize;
+        let capacity = per_reg * regs.len();
+        if known_count.is_some_and(|c| c < 0 || c > capacity as i128) {
+            continue;
+        }
+        let selected = Exp::Eq(Box::new(sew_exp.clone()), Box::new(smt_i128(i128::from(width))));
+        let fits = Exp::Bvule(Box::new(count_exp.clone()), Box::new(smt_i128(capacity as i128)));
+        let layout = Exp::And(Box::new(selected.clone()), Box::new(fits));
+        valid = Exp::Or(Box::new(valid), Box::new(layout));
+        layouts.push((width, selected, per_reg, capacity));
+    }
+    let Some(&(cap, _, _, _)) = layouts.last() else {
+        return Err(ExecError::Type("isla_read_vreg invalid vector layout".to_string(), info));
+    };
+    let valid_id = Exp::Bvult(Box::new(vrid_exp), Box::new(smt_i128(32)));
+    assert!(solver.defer_safety_check(&Exp::And(Box::new(valid_id), Box::new(valid)), true, "vreg_layout", info));
+
+    let mut capacity = layouts[0].3;
+    if let Some(n) = known_count {
+        capacity = usize::try_from(n).expect("合法布局的元素数非负");
+    } else if let Exp::Var(n) = count_exp {
+        if let Some(max) = solver.structural_unsigned_upper(n) {
+            capacity = capacity.min(usize::try_from(max).unwrap_or(usize::MAX));
+        }
+    }
+    let element_len = if layouts.len() > 1 {
+        Some(match sew_exp {
+            Exp::Var(s) => s,
+            e => solver.define_const(e, info),
+        })
+    } else {
+        None
+    };
+    let mut slots = Vec::with_capacity(capacity);
+    for i in 0..capacity {
+        if let [(width, _, per_reg, _)] = layouts.as_slice() {
+            slots.push(vreg_element(regs[i / per_reg].clone(), (i % per_reg) as u32 * width, *width, solver, info)?);
+            continue;
+        }
+        let mut data = smt_zeros(i128::from(cap));
+        for (width, selected, per_reg, limit) in &layouts {
+            // 该布局中的此槽不可见，不从寄存器组越界读取。
+            if i >= *limit {
+                continue;
+            }
+            let v = vreg_element(regs[i / per_reg].clone(), (i % per_reg) as u32 * width, *width, solver, info)?;
+            let element = smt_value(&v, info)?;
+            let padded = if cap == *width { element } else { Exp::ZeroExtend(cap - width, Box::new(element)) };
+            data = Exp::Ite(Box::new(selected.clone()), Box::new(padded), Box::new(data));
+        }
+        slots.push(Val::SymBits { data: solver.define_bitvector(data, info), len: element_len.unwrap(), cap });
+    }
+    if known_count.is_some() && element_len.is_none() {
+        Ok(Val::Vector(slots))
+    } else {
+        let len = match count_exp {
+            Exp::Var(s) => s,
+            e => solver.define_const(e, info),
+        };
+        Ok(Val::VectorPrefix { len, slots })
+    }
+}

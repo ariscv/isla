@@ -103,6 +103,7 @@ impl<B> From<crate::ir::Val<B>> for Val<B> {
                 let (left, right) = *values;
                 Val::Guarded(guard.id, Box::new((left.into(), right.into())))
             }
+            crate::ir::Val::VectorPrefix { .. } => panic!("未收束元素数的向量不能写入路径缓存"),
             crate::ir::Val::SymBits { .. } => panic!("未收束位宽的 SymBits 不能写入路径缓存"),
             crate::ir::Val::Poison => Val::Poison,
         }

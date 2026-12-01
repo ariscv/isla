@@ -1018,6 +1018,9 @@ fn merge_val_inner_mode<B: BV, const CONCRETE: bool>(
             }
         };
     }
+    if matches!(val_a, Val::VectorPrefix { .. }) || matches!(val_b, Val::VectorPrefix { .. }) {
+        return crate::primop::vector_prefix::merge::<B, CONCRETE>(cond, val_a, val_b, solver, info);
+    }
     let a_width = merge_bit_width(val_a, solver, info)?;
     let b_width = merge_bit_width(val_b, solver, info)?;
     let dynamic = crate::primop::sym_bits::is_dynamic(val_a) || crate::primop::sym_bits::is_dynamic(val_b);

@@ -125,6 +125,10 @@ where
             renumber_val(&mut values.0, f);
             renumber_val(&mut values.1, f);
         }
+        VectorPrefix { len, slots } => {
+            *len = Sym { id: f(len.id) };
+            slots.iter_mut().for_each(|slot| renumber_val(slot, f));
+        }
         SymBits { data, len, .. } => {
             *data = Sym { id: f(data.id) };
             *len = Sym { id: f(len.id) };
@@ -271,6 +275,10 @@ fn uses_in_value<B>(uses: &mut HashMap<Sym, u32>, val: &Val<B>) {
             uses.insert(*guard, uses.get(guard).unwrap_or(&0) + 1);
             uses_in_value(uses, &values.0);
             uses_in_value(uses, &values.1);
+        }
+        VectorPrefix { len, slots } => {
+            *uses.entry(*len).or_default() += 1;
+            slots.iter().for_each(|slot| uses_in_value(uses, slot));
         }
         SymBits { data, len, .. } => {
             *uses.entry(*data).or_default() += 1;

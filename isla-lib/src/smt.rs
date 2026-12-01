@@ -2637,6 +2637,15 @@ impl<'ctx, B: BV> Model<'ctx, B> {
             Poison => Ok(Poison),
 
             // 递归处理复合类型
+            VectorPrefix { len, slots } => {
+                let ModelVal::Exp(Exp::Bits(bits)) = self.get_var(*len)? else {
+                    panic!("向量长度必须为 128 位整数")
+                };
+                let n = crate::primop::i128_from_model_bits(&bits)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .expect("向量长度必须在宿主索引范围内");
+                Ok(Vector(slots[..n].iter().map(|v| self.get_val(v)).collect::<Result<_, _>>()?))
+            }
             OverlayVector(vector) => {
                 let mut slots: Vec<_> = vector.base.iter().collect();
                 for write in &vector.writes {

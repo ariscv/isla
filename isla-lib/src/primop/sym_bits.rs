@@ -41,6 +41,13 @@ pub(crate) fn concretize<B: BV>(value: &mut Val<B>, solver: &mut Solver<B>, info
             crate::primop_util::materialize_overlays(value, solver, info)?;
             concretize(value, solver, info)?;
         }
+        Val::VectorPrefix { len, slots } => {
+            let cap = u32::try_from(slots.len()).expect("向量容量超出符号长度的范围");
+            let length = concrete_length(*len, cap, solver, info)?;
+            slots.truncate(length as usize);
+            *value = Val::Vector(std::mem::take(slots));
+            concretize(value, solver, info)?;
+        }
         Val::SymBits { data, len, cap } => {
             let length = concrete_length(*len, *cap, solver, info)?;
             *value = if length == 0 {
@@ -701,7 +708,8 @@ pub(crate) fn supports_unary<B: BV>(f: Unary<B>) -> bool {
 pub(crate) fn supports_binary<B: BV>(f: Binary<B>, args: &[Val<B>]) -> bool {
     if std::ptr::fn_addr_eq(f, vector_access::<B> as Binary<B>) {
         let [bits, index] = args else { unreachable!("二元原语须有两个操作数") };
-        return is_dynamic(bits) && matches!(index, Val::I128(_) | Val::I64(_) | Val::Symbolic(_));
+        return (is_dynamic(bits) || matches!(bits, Val::VectorPrefix { .. }))
+            && matches!(index, Val::I128(_) | Val::I64(_) | Val::Symbolic(_));
     }
     [
         eq_bits::<B> as Binary<B>,
@@ -733,7 +741,10 @@ pub(crate) fn supports_binary<B: BV>(f: Binary<B>, args: &[Val<B>]) -> bool {
 pub(crate) fn supports_variadic<B: BV>(f: Variadic<B>, args: &[Val<B>], solver: &Solver<B>) -> bool {
     [super::slice::<B> as Variadic<B>, super::subrange].iter().any(|&candidate| std::ptr::fn_addr_eq(f, candidate))
         || (std::ptr::fn_addr_eq(f, vector_update::<B> as Variadic<B>)
-            && matches!(args, [Val::SymBits { .. }, Val::I128(_) | Val::I64(_) | Val::Symbolic(_), _]))
+            && matches!(
+                args,
+                [Val::SymBits { .. } | Val::VectorPrefix { .. }, Val::I128(_) | Val::I64(_) | Val::Symbolic(_), _]
+            ))
         || (std::ptr::fn_addr_eq(f, vector_update_subrange::<B> as Variadic<B>)
             && supports_update_subrange(args, solver))
 }

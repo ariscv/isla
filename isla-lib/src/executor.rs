@@ -279,7 +279,9 @@ fn get_loc_and_initialize<'ir, B: BV>(
             let vector =
                 get_loc_and_initialize(loc, local_state, shared_state, solver, &mut Vec::new(), info, for_write)?;
             match vector {
-                Val::OverlayVector(_) => primop::vector_access(vector, Val::I128(i128::from(*index)), solver, info)?,
+                Val::OverlayVector(_) | Val::VectorPrefix { .. } => {
+                    primop::vector_access(vector, Val::I128(i128::from(*index)), solver, info)?
+                }
                 Val::Vector(values) => {
                     values.into_iter().nth(*index as usize).ok_or(ExecError::OutOfBounds("约束的向量下标"))?
                 }
@@ -757,7 +759,7 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                         | Op::Concat
                         | Op::Slice(_)
                         | Op::ZeroExtend(_)
-                ) && !(matches!(op, Op::Bvaccess) && primop::sym_bits::is_dynamic(value))
+                ) && !(matches!(op, Op::Bvaccess) && matches!(value, Val::SymBits { .. } | Val::VectorPrefix { .. }))
                 {
                     primop::sym_bits::concretize(value, solver, info)?;
                 }

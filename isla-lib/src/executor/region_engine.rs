@@ -752,7 +752,7 @@ fn register_value_enums<B: BV>(value: &Val<B>, types: &IRTypeInfo, solver: &mut 
             }
         }
         Val::Ctor(_, value) => register_value_enums(value, types, solver),
-        Val::Vector(values) | Val::List(values) => {
+        Val::Vector(values) | Val::List(values) | Val::VectorPrefix { slots: values, .. } => {
             for value in values {
                 register_value_enums(value, types, solver);
             }

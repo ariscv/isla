@@ -64,6 +64,7 @@ mod stable_pack;
 pub(crate) mod sym_bits;
 pub(crate) mod text;
 mod vector_bits;
+pub(crate) mod vector_prefix;
 
 #[cfg(test)]
 mod primitive_operator_tests;
@@ -1107,7 +1108,7 @@ fn sub_nat<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc)
 
 pub(crate) fn length<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
     match x {
-        Val::SymBits { len, .. } => Ok(Val::Symbolic(len)),
+        Val::SymBits { len, .. } | Val::VectorPrefix { len, .. } => Ok(Val::Symbolic(len)),
         Val::Guarded(guard, values) => {
             let yes = guarded_comparison_arm(guard, length(values.0, solver, info), info)?;
             let no = guarded_comparison_arm(guard, length(values.1, solver, info), info)?;
@@ -2654,11 +2655,12 @@ pub(crate) fn vector_access<B: BV>(
     if let Some((data, index)) = sym_bits::proven_bit_index(&vec, &n, solver) {
         return solver.define_bitvector(Exp::Extract(index, index, Box::new(Exp::Var(data))), info).into();
     }
+    if let Val::VectorPrefix { len, slots } = vec {
+        return vector_prefix::access(len, slots, n, None, solver, info);
+    }
     if let Val::SymBits { data, len, cap } = vec {
-        let index = int_exp_128(&n, solver, "vector_access", info)?;
-        let valid = Exp::Bvult(Box::new(index.clone()), Box::new(Exp::Var(len)));
-        check_vector_range(valid, "vector_access", solver, info)?;
-        let shifted = smt_shift(Exp::Var(data), cap, index, 128, Exp::Bvlshr, smt_zeros(i128::from(cap)));
+        let (index, width) = vector_prefix::checked_index(len, &n, "vector_access", solver, info)?;
+        let shifted = smt_shift(Exp::Var(data), cap, index, width, Exp::Bvlshr, smt_zeros(i128::from(cap)));
         return solver.define_bitvector(Exp::Extract(0, 0, Box::new(shifted)), info).into();
     }
     if matches!(&vec, Val::Bits(_) | Val::MixedBits(_) | Val::Symbolic(_)) {
@@ -3104,6 +3106,11 @@ pub fn vector_update<B: BV>(
     _: &mut LocalFrame<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
+    if matches!(args[0], Val::VectorPrefix { .. }) {
+        let mut args = args.into_iter();
+        let Val::VectorPrefix { len, slots } = args.next().unwrap() else { unreachable!() };
+        return vector_prefix::access(len, slots, args.next().unwrap(), args.next(), solver, info);
+    }
     if sym_bits::is_dynamic(&args[0]) {
         return sym_bits::update_subrange(&args[0], &args[1], &args[2], solver, info);
     }
@@ -3831,20 +3838,7 @@ fn isla_read_vreg_internal<B: BV>(
         return Err(ExecError::Type(format!("isla_read_vreg expected 11 arguments, got {}", args.len()), info));
     }
 
-    let sew = expect_concrete_len(args[1].clone(), "isla_read_vreg", solver, info)?;
-    let sew = u32::try_from(sew).map_err(|_| ExecError::Overflow)?;
-    let vrid = concretize_proven_i128(args[2].clone(), solver, info)?;
-    if matches!(vrid, Val::Symbolic(_)) {
-        return Err(ExecError::SymbolicLength("isla_read_vreg", info));
-    }
-    let vrid = usize::try_from(expect_i128_arg(&vrid, "isla_read_vreg vrid", solver, info)?)
-        .map_err(|_| ExecError::Overflow)?;
-    let num_elem_arg = args[0].clone();
-
-    if !matches!(sew, 8 | 16 | 32 | 64) {
-        return Err(ExecError::Type(format!("isla_read_vreg invalid SEW {}", sew), info));
-    }
-
+    let [num_elem_arg, sew_arg, vrid_arg] = std::array::from_fn(|i| args[i].clone());
     let regs = args
         .into_iter()
         .skip(3)
@@ -3852,15 +3846,33 @@ fn isla_read_vreg_internal<B: BV>(
         .collect::<Result<Vec<_>, _>>()?;
 
     let vlen = length_bits(&regs[0], solver, info)?;
-    if vlen == 0 || vlen % sew != 0 {
-        return Err(ExecError::Type(format!("isla_read_vreg invalid VLEN {} for SEW {}", vlen, sew), info));
-    }
     for reg in &regs[1..] {
         if length_bits(reg, solver, info)? != vlen {
             return Err(ExecError::Type("isla_read_vreg register width mismatch".to_string(), info));
         }
     }
 
+    if solver.region_queries_deferred()
+        && [&num_elem_arg, &sew_arg, &vrid_arg].iter().any(|v| matches!(v, Val::Symbolic(_)))
+    {
+        return vector_bits::read_symbolic_layout(num_elem_arg, sew_arg, vrid_arg, &regs, vlen, solver, info);
+    }
+    let sew = expect_concrete_len(sew_arg, "isla_read_vreg", solver, info)?;
+    let sew = u32::try_from(sew).map_err(|_| ExecError::Overflow)?;
+    let vrid = concretize_proven_i128(vrid_arg, solver, info)?;
+    if matches!(vrid, Val::Symbolic(_)) {
+        return Err(ExecError::SymbolicLength("isla_read_vreg", info));
+    }
+    let vrid = usize::try_from(expect_i128_arg(&vrid, "isla_read_vreg vrid", solver, info)?)
+        .map_err(|_| ExecError::Overflow)?;
+
+    if !matches!(sew, 8 | 16 | 32 | 64) {
+        return Err(ExecError::Type(format!("isla_read_vreg invalid SEW {}", sew), info));
+    }
+
+    if vlen == 0 || vlen % sew != 0 {
+        return Err(ExecError::Type(format!("isla_read_vreg invalid VLEN {} for SEW {}", vlen, sew), info));
+    }
     let elem_per_reg = (vlen / sew) as usize;
     let max_num_elem = elem_per_reg * regs.len();
     let num_elem = expect_concrete_len(num_elem_arg, "isla_read_vreg", solver, info)?;
@@ -7573,6 +7585,97 @@ mod tests {
             value => panic!("expected vector result, got {:?}", value),
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn read_vreg_deferred_keeps_count_width_and_register_data() -> Result<(), ExecError> {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let info = SourceLoc::unknown();
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let count = solver.declare_const(Ty::BitVec(128), info);
+        let wide = solver.declare_const(Ty::Bool, info);
+        let sew = solver
+            .define_const(Exp::Ite(Box::new(Exp::Var(wide)), Box::new(smt_i128(16)), Box::new(smt_i128(8))), info);
+        let reg = solver.declare_bitvector(32, info);
+        solver.assert(Exp::Bvule(Box::new(Exp::Var(count)), Box::new(smt_i128(3))));
+        let mut args = vec![Val::Symbolic(count), Val::Symbolic(sew), Val::I128(0), Val::Symbolic(reg)];
+        args.extend((1..8).map(|_| Val::Bits(B64::new(0x12345678, 32))));
+        solver.start_transaction();
+        let result = solver.with_deferred_region_queries(|solver| {
+            let result = isla_read_vreg_internal(args, solver, info)?;
+            assert!(matches!(solver.check_deferred_assertions(info), None | Some(SmtResult::Unsat)));
+            Ok::<_, ExecError>(result)
+        })?;
+        solver.commit_transaction();
+        for (wide_value, n, expected) in
+            [(false, 0, vec![]), (false, 3, vec![0x44, 0x33, 0x22]), (true, 3, vec![0x3344, 0x1122, 0x5678])]
+        {
+            let arm = solver.start_transaction();
+            solver.assert_eq(Exp::Var(reg), bits64(0x11223344, 32));
+            solver.assert_eq(Exp::Var(wide), Exp::Bool(wide_value));
+            solver.assert_eq(Exp::Var(count), smt_i128(n));
+            assert_eq!(solver.check_sat(info), SmtResult::Sat);
+            let width = if wide_value { 16 } else { 8 };
+            let expected: Vec<_> = expected.into_iter().map(|v| Val::Bits(B64::new(v, width))).collect();
+            assert_eq!(Model::new(&solver).get_val(&result)?, Val::Vector(expected.clone()));
+            assert_eq!(length(result.clone(), &mut solver, info)?, Val::Symbolic(count));
+            if n == 0 {
+                assert!(matches!(
+                    vector_access(result.clone(), Val::I128(0), &mut solver, info),
+                    Err(ExecError::OutOfBounds("vector_access"))
+                ));
+            } else {
+                let idx = solver.declare_const(Ty::BitVec(1), info);
+                let lane = vector_access(result.clone(), Val::Symbolic(idx), &mut solver, info)?;
+                let mut frame = LocalFrame::new(crate::ir::RETURN, &[], &crate::ir::Ty::Unit, None, &[]);
+                let updated = vector_update(
+                    vec![result.clone(), Val::Symbolic(idx), Val::Bits(B64::zeros(width))],
+                    &mut solver,
+                    &mut frame,
+                    info,
+                )?;
+                for selected in 0..2 {
+                    let branch = solver.start_transaction();
+                    solver.assert_eq(Exp::Var(idx), bits64(selected, 1));
+                    assert_eq!(solver.check_sat(info), SmtResult::Sat);
+                    assert_eq!(Model::new(&solver).get_val(&lane)?, expected[selected as usize]);
+                    let mut after = expected.clone();
+                    after[selected as usize] = Val::Bits(B64::zeros(width));
+                    assert_eq!(Model::new(&solver).get_val(&updated)?, Val::Vector(after));
+                    solver.rollback_transaction(branch);
+                }
+            }
+            solver.rollback_transaction(arm);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_vreg_deferred_invalid_layout_has_an_exit_counterexample() -> Result<(), ExecError> {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let info = SourceLoc::unknown();
+        let ctx = Context::new(Config::new());
+        for control in 0..3 {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let invalid = solver.declare_const(Ty::Bool, info);
+            let mut controls = vec![Val::I128(1), Val::I128(16), Val::I128(31)];
+            let bad = [17, 9, 32][control];
+            let good = concrete_i128_arg(&controls[control]).unwrap();
+            controls[control] = Val::Symbolic(solver.define_const(
+                Exp::Ite(Box::new(Exp::Var(invalid)), Box::new(smt_i128(bad)), Box::new(smt_i128(good))),
+                info,
+            ));
+            controls.extend((0..8).map(|_| Val::Bits(B64::zeros(32))));
+            let arm = solver.start_transaction();
+            solver.with_deferred_region_queries(|solver| -> Result<(), ExecError> {
+                isla_read_vreg_internal(controls, solver, info)?;
+                assert_eq!(solver.check_deferred_assertions(info), Some(SmtResult::Sat));
+                Ok(())
+            })?;
+            solver.rollback_transaction(arm);
+        }
         Ok(())
     }
 

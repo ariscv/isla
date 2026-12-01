@@ -201,7 +201,7 @@ fn project_overlays<B: BV, const KEEP_LOG: bool>(
                 project_overlays::<B, KEEP_LOG>(value, solver, info)?;
             }
         }
-        Val::Vector(values) | Val::List(values) => {
+        Val::Vector(values) | Val::List(values) | Val::VectorPrefix { slots: values, .. } => {
             for value in values {
                 project_overlays::<B, KEEP_LOG>(value, solver, info)?;
             }
