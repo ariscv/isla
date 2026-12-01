@@ -1,14 +1,14 @@
 // --- TOML
-// title = "区域中途格式化仍保留合并前缀"
-// intent = "原来内层汇合后取格式化操作数的求解模型，导致前缀提交。符号字符串允许外侧汇合，两次合并记录随结果一起交付。"
+// title = "区域中途失败：失败点之前已合并的前缀保留"
+// intent = "a=0 臂先汇合由 b 选择的值并写入寄存器。随后的 bits_str(a) 需要求解模型，在延后模式下触发 UnknownDeferredMode。应固化已完成的合并并只重试该原语。已固化的前缀与外侧臂各一次进入核对。"
 // tail_function = "check_result"
 // inputs = { path_a = 1, path_b = 1 }
 // registers = ["prefix_value"]
 // expect_paths_unmerged = 3
-// expect_paths_merged = 1
-// expect_rejections = [{ reason = "UnknownDeferredMode", count = 0 }]
-// expect_merge_records = { off = [{ inputs = [[0, 0]], count = 0 }, { inputs = [[0, 1]], count = 0 }, { inputs = [[1, 0], [1, 1]], count = 0 }], merged = [{ inputs = [[0, 0], [0, 1], [1, 0], [1, 1]], count = 2 }] }
-// must_merge = "内层和外层各汇合一次，四个输入共享续接。"
+// expect_paths_merged = 2
+// expect_prefix_rejection = { function = "prop", root_pc = 15, pc = 41, reason = "UnknownDeferredMode", fixed_records = 1 }
+// expect_merge_records = { off = [{ inputs = [[0, 0]], count = 0 }, { inputs = [[0, 1]], count = 0 }, { inputs = [[1, 0], [1, 1]], count = 0 }], merged = [{ inputs = [[0, 0], [0, 1]], count = 1 }, { inputs = [[1, 0], [1, 1]], count = 0 }] }
+// must_merge = "a=0 时 b=0 和 b=1 共用一条完成路径，并保留已固化的内层合并记录与 prefix_value。"
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b0", prefix_value = "#b0" }, writes = [] },
 //   { input = [0, 1], values = { out_value = "#b1", prefix_value = "#b1" }, writes = [] },
