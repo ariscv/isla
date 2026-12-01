@@ -3213,9 +3213,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub(crate) fn arm_entry_checkpoint(&mut self) -> Checkpoint<B> {
-        let mut entry = checkpoint(self);
-        entry.cycles = self.cycles;
-        entry
+        checkpoint(self)
     }
 
     pub(crate) fn arm_context_options(&self) -> (SolverOptions, bool) {
@@ -4744,7 +4742,9 @@ pub fn checkpoint<B: BV>(solver: &mut Solver<B>) -> Checkpoint<B> {
     assert!(solver.savepoints.is_empty(), "普通任务检查点需要关闭全部保存点");
     solver.last_committed_transaction = None;
     solver.committed_transaction_events.clear();
-    solver.trace.checkpoint(solver.next_var)
+    let mut point = solver.trace.checkpoint(solver.next_var);
+    point.cycles = solver.cycles;
+    point
 }
 
 /// This function just calls Z3_finalize_memory(). It's useful because
