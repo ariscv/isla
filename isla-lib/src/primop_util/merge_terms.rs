@@ -15,25 +15,7 @@ pub(crate) trait MergeTerms<B: BV> {
     fn record_guarded_value(&mut self);
 
     fn expression_sort(&self, exp: &Exp<Sym>) -> Option<smtlib::Ty> {
-        use smtlib::{Exp::*, Ty};
-        match exp {
-            Var(sym) => self.sort(*sym),
-            Bits(bits) => Some(Ty::BitVec(u32::try_from(bits.len()).unwrap())),
-            Bits64(bits) => Some(Ty::BitVec(bits.len())),
-            Bool(_) | Not(_) | Or(_, _) | And(_, _) | Eq(_, _) => Some(Ty::Bool),
-            Enum(member) => Some(Ty::Enum(member.enum_id)),
-            Ite(_, yes, _) => self.expression_sort(yes),
-            Extract(high, low, _) => Some(Ty::BitVec(high - low + 1)),
-            ZeroExtend(extension, inner) => match self.expression_sort(inner)? {
-                Ty::BitVec(width) => Some(Ty::BitVec(width.checked_add(*extension)?)),
-                _ => None,
-            },
-            Concat(left, right) => match (self.expression_sort(left)?, self.expression_sort(right)?) {
-                (Ty::BitVec(left), Ty::BitVec(right)) => Some(Ty::BitVec(left + right)),
-                _ => None,
-            },
-            _ => unreachable!("汇合只定义值、守卫和连接"),
-        }
+        exp.infer_with(&|symbol| self.sort(symbol), &|_| None)
     }
 
     fn length(&self, symbol: Sym) -> Option<u32> {
