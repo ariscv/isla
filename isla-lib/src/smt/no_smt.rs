@@ -348,11 +348,22 @@ unsafe fn bv_application(z3: Z3_context, ast: Z3_ast) -> Option<(Z3_app, Z3_func
 }
 
 unsafe fn bitvector_range(ctx: &Context, root: Z3_ast) -> Option<BitvectorRange> {
+    enum Visit {
+        Enter(Z3_ast),
+        OperandsReady(Z3_ast),
+        SignBaseReady { ast: Z3_ast, base: Z3_ast },
+    }
+
     let z3 = ctx.z3_ctx;
     let mut bounds = HashMap::new();
-    let mut pending = vec![(root, false)];
+    let mut pending = vec![Visit::Enter(root)];
     // Z3 在本次查询持有整棵 AST；共享子式可直接用 AST 指针为键。
-    while let Some((ast, children_ready)) = pending.pop() {
+    while let Some(visit) = pending.pop() {
+        let (ast, children_ready, sign_base) = match visit {
+            Visit::Enter(ast) => (ast, false, None),
+            Visit::OperandsReady(ast) => (ast, true, None),
+            Visit::SignBaseReady { ast, base } => (ast, true, Some(base)),
+        };
         if bounds.contains_key(&ast) {
             continue;
         }
@@ -364,6 +375,11 @@ unsafe fn bitvector_range(ctx: &Context, root: Z3_ast) -> Option<BitvectorRange>
         let from_upper = |upper| BitvectorRange::from_upper(upper, mask);
         let full = from_upper(mask);
         let with_signed = |(min, max)| full.intersect_signed(min, max, mask);
+        if let Some(base) = sign_base {
+            let range: BitvectorRange = bounds[&base].unwrap();
+            bounds.insert(ast, Some(with_signed((range.min, range.max))));
+            continue;
+        }
         if let Some(value) = numeral(ctx, ast) {
             let signed = ((value << (128 - width)) as i128) >> (128 - width);
             bounds.insert(ast, Some(with_signed((signed, signed))));
@@ -376,23 +392,15 @@ unsafe fn bitvector_range(ctx: &Context, root: Z3_ast) -> Option<BitvectorRange>
         let kind = rewrite::decl_kind_raw(z3, decl);
         let arg = |index| Z3_get_app_arg(z3, app, index);
         let arity = Z3_get_app_num_args(z3, app);
-        let sign_concat = if kind == DeclKind::CONCAT as u32 && numeral(ctx, arg(0)).is_none() {
+        if !children_ready && kind == DeclKind::CONCAT as u32 && numeral(ctx, arg(0)).is_none() {
             Z3_inc_ref(z3, ast);
-            let ast = Ast { ctx, z3_ast: ast };
-            ast.sign_extension_parts().map(|(base, _)| base.z3_ast)
-        } else {
-            None
-        };
-        if let Some(base) = sign_concat {
-            // base 是根 AST 的子节点，遍历期间由根引用保活。
-            if !children_ready {
-                pending.push((ast, true));
-                pending.push((base, false));
-            } else {
-                let range: BitvectorRange = bounds[&base].unwrap();
-                bounds.insert(ast, Some(with_signed((range.min, range.max))));
+            let concat = Ast { ctx, z3_ast: ast };
+            if let Some((base, _)) = concat.sign_extension_parts() {
+                // base 由根 AST 保活。原生化简可中断，回访时沿用首次识别的依赖。
+                pending.push(Visit::SignBaseReady { ast, base: base.z3_ast });
+                pending.push(Visit::Enter(base.z3_ast));
+                continue;
             }
-            continue;
         }
         let negated = if kind == DeclKind::BMUL as u32 && arity == 2 {
             (0..2).find(|&index| numeral(ctx, arg(1 - index)) == Some(mask))
@@ -417,8 +425,8 @@ unsafe fn bitvector_range(ctx: &Context, root: Z3_ast) -> Option<BitvectorRange>
             }
         };
         if !children_ready {
-            pending.push((ast, true));
-            pending.extend(args.rev().map(|index| (arg(index), false)));
+            pending.push(Visit::OperandsReady(ast));
+            pending.extend(args.rev().map(|index| Visit::Enter(arg(index))));
             continue;
         }
 
@@ -565,6 +573,24 @@ unsafe fn structural_comparison(ctx: &Context, ast: Z3_ast) -> Option<bool> {
 mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
+
+    #[test]
+    fn range_walk_classifies_sign_concat_once() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+        let base = solver.translate_exp(&Exp::Var(symbol));
+        let sign = base.extract(7, 7);
+        let value = sign.mk_concat(&sign.mk_concat(&base));
+        let before = crate::smt::AST_SIMPLIFY_CALLS.get();
+
+        let range = unsafe { bitvector_range(&ctx, value.z3_ast) }.unwrap();
+
+        assert_eq!((range.min, range.max), (-128, 127));
+        // 原生化简可能被程序限时打断，已登记的依赖必须沿用首次识别结果。
+        assert_eq!(crate::smt::AST_SIMPLIFY_CALLS.get() - before, 1);
+    }
 
     #[test]
     fn define_const_simplifies_only_when_value_is_read() {
