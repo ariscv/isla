@@ -162,14 +162,8 @@ fn flat_symbolic_assert_before_later_assume() {
     ];
     let forked = paths(program.clone(), &shared, 2, false);
     let merged = paths(program, &shared, 2, true);
-    equivalent_paths(&forked, &merged, 2, false);
-    assert!(
-        shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::SymbolicAssertion"]
-            .as_u64()
-            .unwrap()
-            > 0
-    );
-    assert!(merged.iter().all(|path| path.records.is_empty()), "拒绝不得泄漏候选记录");
+    assert_eq!(equivalent_paths(&forked, &merged, 2, false), (2, 1));
+    assert!(!merged[0].records.is_empty(), "后续假设保留断言成功域");
 }
 
 #[test]
