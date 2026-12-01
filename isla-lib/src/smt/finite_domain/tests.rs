@@ -2012,6 +2012,26 @@ fn independent_finite_choices_require_a_shared_witness_for_each_other_input() {
 }
 
 #[test]
+fn deep_choice_bounds_retain_both_values_and_open_arms() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let flag = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+    let unknown = solver.declare_bitvector(8, SourceLoc::unknown());
+    let prefix = PathConditions::new(&solver).unwrap();
+    for terminal in [bits64(2, 8), Exp::Var(unknown)] {
+        let known = matches!(terminal, Exp::Bits64(_));
+        let mut value = terminal;
+        for _ in 0..10_001 {
+            value = Exp::Ite(Box::new(Exp::Var(flag)), Box::new(bits64(1, 8)), Box::new(value));
+        }
+        let expected = known.then(|| vec![bits64(1, 8), bits64(2, 8)]);
+        assert_eq!(value_bound(&value, &prefix), expected);
+        assert_eq!(prefix.bounds(&value), expected);
+    }
+}
+
+#[test]
 fn assertion_bound_only_visits_matching_positions_and_forgets_the_rolled_back_suffix() {
     use Exp::*;
     configure_tastic(Tactic::Qfaufbv);

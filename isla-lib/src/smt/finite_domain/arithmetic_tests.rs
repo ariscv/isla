@@ -17,7 +17,7 @@ fn numeric(domain: FiniteDomain) -> Vec<u64> {
     };
     let mut values: Vec<_> = values
         .into_iter()
-        .map(|value| match value {
+        .map(|value| match &value {
             Bits(bits) => bits.iter().enumerate().fold(0, |n, (i, bit)| if *bit { n | (1 << i) } else { n }),
             _ => panic!("应为 128 位整数"),
         })

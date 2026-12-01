@@ -1552,7 +1552,7 @@ fn proven_symbolic_i128_in_scope<B: BV>(
         model.set_complete_model(true);
         match model.get_var(sym)? {
             ModelVal::Exp(Exp::Bits64(bv)) => bv.signed(),
-            ModelVal::Exp(Exp::Bits(bits)) => match i128_from_model_bits(&bits) {
+            ModelVal::Exp(Exp::Bits(ref bits)) => match i128_from_model_bits(bits) {
                 Some(value) => value,
                 None => return Ok(None),
             },

@@ -157,7 +157,7 @@ pub enum FPRoundingBinary {
     Div,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub enum Exp<V> {
     Var(V),
     Bits(Vec<bool>),
@@ -252,9 +252,9 @@ fn extract_bits64<V>(exp: &Exp<V>) -> B64 {
     }
 }
 
-fn extract_bits<V>(exp: Exp<V>) -> Vec<bool> {
+fn extract_bits<V>(mut exp: Exp<V>) -> Vec<bool> {
     match exp {
-        Exp::Bits(bv) => bv,
+        Exp::Bits(ref mut bv) => std::mem::take(bv),
         _ => unreachable!(),
     }
 }
@@ -263,46 +263,6 @@ fn extract_bool<V>(exp: &Exp<V>) -> Option<bool> {
     match exp {
         Exp::Bool(b) => Some(*b),
         _ => None,
-    }
-}
-
-macro_rules! binary_eval {
-    ($eval:path, $exp_op:path, $small_op:path, $lhs:ident, $rhs:ident) => {{
-        *$lhs = $lhs.eval();
-        *$rhs = $rhs.eval();
-        if is_bits64(&$lhs) & is_bits64(&$rhs) {
-            Exp::Bits64($small_op(extract_bits64(&$lhs), extract_bits64(&$rhs)))
-        } else {
-            $exp_op($lhs, $rhs)
-        }
-    }};
-}
-
-macro_rules! under_binary_eval {
-    ($exp_op:path, $lhs:ident, $rhs:ident) => {{
-        *$lhs = $lhs.eval();
-        *$rhs = $rhs.eval();
-        $exp_op($lhs, $rhs)
-    }};
-}
-
-fn collapsing_bvor<V>(lhs: Box<Exp<V>>, rhs: Box<Exp<V>>) -> Exp<V> {
-    match (lhs.deref(), rhs.deref()) {
-        (Exp::Bits64(bits), _) if bits.is_zero() => *rhs,
-        (Exp::Bits(bits), _) if bits.iter().all(|b| !b) => *rhs,
-        (_, Exp::Bits64(bits)) if bits.is_zero() => *lhs,
-        (_, Exp::Bits(bits)) if bits.iter().all(|b| !b) => *lhs,
-        _ => Exp::Bvor(lhs, rhs),
-    }
-}
-
-fn collapsing_bvand<V>(lhs: Box<Exp<V>>, rhs: Box<Exp<V>>) -> Exp<V> {
-    match (lhs.deref(), rhs.deref()) {
-        (Exp::Bits64(bits), _) if bits.is_zero() => Exp::Bits64(B64::zeros(bits.len())),
-        (Exp::Bits(bits), _) if bits.iter().all(|b| !b) => bits64(0, bits.len() as u32),
-        (_, Exp::Bits64(bits)) if bits.is_zero() => Exp::Bits64(B64::zeros(bits.len())),
-        (_, Exp::Bits(bits)) if bits.iter().all(|b| !b) => bits64(0, bits.len() as u32),
-        _ => Exp::Bvand(lhs, rhs),
     }
 }
 
@@ -415,337 +375,164 @@ fn eval_bvshl<V>(lhs: Box<Exp<V>>, rhs: Box<Exp<V>>) -> Exp<V> {
     }
 }
 
+fn opposite_literals<V: PartialEq>(a: &Exp<V>, b: &Exp<V>) -> bool {
+    match (a, b) {
+        (Exp::Var(x), Exp::Not(neg)) | (Exp::Not(neg), Exp::Var(x)) => matches!(&**neg, Exp::Var(y) if x == y),
+        _ => false,
+    }
+}
+
 impl<V: PartialEq> Exp<V> {
-    pub fn eval(self) -> Self {
+    pub fn eval(mut self) -> Self {
         use Exp::*;
-        match self {
-            Bvnot(mut exp) => {
-                *exp = exp.eval();
-                match *exp {
-                    Bits64(bv) => Bits64(!bv),
-                    Bits(mut vec) => {
-                        vec.iter_mut().for_each(|b| *b = !*b);
-                        Bits(vec)
+        self.modify_when(
+            |node| {
+                !matches!(
+                    node,
+                    App(..)
+                        | Select(..)
+                        | Store(..)
+                        | Distinct(..)
+                        | FPUnary(..)
+                        | FPBinary(..)
+                        | FPRoundingUnary(..)
+                        | FPRoundingBinary(..)
+                        | FPfma(..)
+                )
+            },
+            &mut |node| {
+                let result = match node {
+                    Bvnot(inner) => match inner.as_mut() {
+                        Bits64(bv) => Bits64(!*bv),
+                        Bits(bits) => Bits(std::mem::take(bits).into_iter().map(|bit| !bit).collect()),
+                        _ => return,
+                    },
+                    And(lhs, rhs) => match (extract_bool(lhs), extract_bool(rhs)) {
+                        (Some(false), _) | (_, Some(false)) => Bool(false),
+                        (Some(true), _) => rhs.take(),
+                        (_, Some(true)) => lhs.take(),
+                        _ if opposite_literals(lhs, rhs) => Bool(false),
+                        _ => return,
+                    },
+                    Or(lhs, rhs) => match (extract_bool(lhs), extract_bool(rhs)) {
+                        (Some(true), _) | (_, Some(true)) => Bool(true),
+                        (Some(false), _) => rhs.take(),
+                        (_, Some(false)) => lhs.take(),
+                        _ if opposite_literals(lhs, rhs) => Bool(true),
+                        _ => return,
+                    },
+                    Not(inner) => match extract_bool(inner) {
+                        Some(value) => Bool(!value),
+                        None => return,
+                    },
+                    Bvand(lhs, rhs)
+                    | Bvor(lhs, rhs)
+                    | Bvxor(lhs, rhs)
+                    | Bvadd(lhs, rhs)
+                    | Bvsub(lhs, rhs)
+                    | Bvlshr(lhs, rhs)
+                        if is_bits64(lhs) && is_bits64(rhs) =>
+                    {
+                        match node {
+                            Bvand(lhs, rhs) => Bits64(extract_bits64(lhs).bitand(extract_bits64(rhs))),
+                            Bvor(lhs, rhs) => Bits64(extract_bits64(lhs).bitor(extract_bits64(rhs))),
+                            Bvxor(lhs, rhs) => Bits64(extract_bits64(lhs).bitxor(extract_bits64(rhs))),
+                            Bvadd(lhs, rhs) => Bits64(extract_bits64(lhs).add(extract_bits64(rhs))),
+                            Bvsub(lhs, rhs) => Bits64(extract_bits64(lhs).sub(extract_bits64(rhs))),
+                            Bvlshr(lhs, rhs) => Bits64(extract_bits64(lhs).shr(extract_bits64(rhs))),
+                            _ => unreachable!(),
+                        }
                     }
-                    _ => Bvnot(exp),
-                }
-            }
-            Eq(mut lhs, mut rhs) => under_binary_eval!(Eq, lhs, rhs),
-            Neq(mut lhs, mut rhs) => under_binary_eval!(Neq, lhs, rhs),
-            And(mut lhs, mut rhs) => {
-                *lhs = lhs.eval();
-                *rhs = rhs.eval();
-                match (extract_bool(&lhs), extract_bool(&rhs)) {
-                    (Some(blhs), Some(brhs)) => Bool(blhs & brhs),
-                    (Some(false), _) => Bool(false),
-                    (Some(true), _) => *rhs,
-                    (_, Some(false)) => Bool(false),
-                    (_, Some(true)) => *lhs,
-                    _ => match (lhs.deref(), rhs.deref()) {
-                        (Var(var1), Not(neg)) | (Not(neg), Var(var1)) => match neg.deref() {
-                            Var(var2) if var1 == var2 => Bool(false),
-                            _ => And(lhs, rhs),
-                        },
-                        _ => And(lhs, rhs),
+                    Bvand(lhs, rhs) | Bvor(lhs, rhs) => {
+                        let zero = |arg: &Self| match arg {
+                            Bits64(bits) => bits.is_zero(),
+                            Bits(bits) => bits.iter().all(|b| !b),
+                            _ => false,
+                        };
+                        let left = zero(lhs);
+                        if !left && !zero(rhs) {
+                            return;
+                        }
+                        match node {
+                            Bvor(a, b) => {
+                                if left {
+                                    b.take()
+                                } else {
+                                    a.take()
+                                }
+                            }
+                            Bvand(a, b) => match if left { a.as_ref() } else { b.as_ref() } {
+                                Bits64(bits) => Bits64(B64::zeros(bits.len())),
+                                Bits(bits) => bits64(0, bits.len() as u32),
+                                _ => unreachable!(),
+                            },
+                            _ => unreachable!(),
+                        }
+                    }
+                    Extract(hi, lo, value) => eval_extract(*hi, *lo, Box::new(value.take())),
+                    ZeroExtend(n, value) => eval_zero_extend(*n, Box::new(value.take())),
+                    SignExtend(n, value) => eval_sign_extend(*n, Box::new(value.take())),
+                    Bvshl(a, b) => eval_bvshl(Box::new(a.take()), Box::new(b.take())),
+                    Concat(a, b) if is_bits64(a) && is_bits64(b) => match extract_bits64(a).append(extract_bits64(b)) {
+                        Some(bits) => Bits64(bits),
+                        None => return,
                     },
-                }
-            }
-            Or(mut lhs, mut rhs) => {
-                *lhs = lhs.eval();
-                *rhs = rhs.eval();
-                match (extract_bool(&lhs), extract_bool(&rhs)) {
-                    (Some(blhs), Some(brhs)) => Bool(blhs | brhs),
-                    (Some(false), _) => *rhs,
-                    (Some(true), _) => Bool(true),
-                    (_, Some(false)) => *lhs,
-                    (_, Some(true)) => Bool(true),
-                    _ => match (lhs.deref(), rhs.deref()) {
-                        (Var(var1), Not(neg)) | (Not(neg), Var(var1)) => match neg.deref() {
-                            Var(var2) if var1 == var2 => Bool(true),
-                            _ => Or(lhs, rhs),
-                        },
-                        _ => Or(lhs, rhs),
+                    Ite(guard, yes, no) => match extract_bool(guard) {
+                        Some(true) => yes.take(),
+                        Some(false) => no.take(),
+                        None if yes == no => yes.take(),
+                        None => return,
                     },
-                }
-            }
-            Not(mut exp) => {
-                *exp = exp.eval();
-                if let Some(b) = extract_bool(&exp) {
-                    Bool(!b)
-                } else {
-                    Not(exp)
-                }
-            }
-            Bvand(mut lhs, mut rhs) => binary_eval!(Exp::eval, collapsing_bvand, B64::bitand, lhs, rhs),
-            Bvor(mut lhs, mut rhs) => binary_eval!(Exp::eval, collapsing_bvor, B64::bitor, lhs, rhs),
-            Bvxor(mut lhs, mut rhs) => binary_eval!(Exp::eval, Bvxor, B64::bitxor, lhs, rhs),
-            Bvadd(mut lhs, mut rhs) => binary_eval!(Exp::eval, Bvadd, B64::add, lhs, rhs),
-            Bvsub(mut lhs, mut rhs) => binary_eval!(Exp::eval, Bvsub, B64::sub, lhs, rhs),
-            Bvlshr(mut lhs, mut rhs) => binary_eval!(Exp::eval, Bvlshr, B64::shr, lhs, rhs),
-            Bvshl(mut lhs, mut rhs) => {
-                *lhs = lhs.eval();
-                *rhs = rhs.eval();
-                eval_bvshl(lhs, rhs)
-            }
+                    _ => return,
+                };
+                *node = result;
+            },
+        );
+        self
+    }
 
-            Bvneg(mut exp) => {
-                *exp = exp.eval();
-                Bvneg(exp)
-            }
-            Bvnand(mut lhs, mut rhs) => under_binary_eval!(Bvnand, lhs, rhs),
-            Bvnor(mut lhs, mut rhs) => under_binary_eval!(Bvnor, lhs, rhs),
-            Bvxnor(mut lhs, mut rhs) => under_binary_eval!(Bvxnor, lhs, rhs),
-            Bvmul(mut lhs, mut rhs) => under_binary_eval!(Bvmul, lhs, rhs),
-            Bvudiv(mut lhs, mut rhs) => under_binary_eval!(Bvudiv, lhs, rhs),
-            Bvsdiv(mut lhs, mut rhs) => under_binary_eval!(Bvsdiv, lhs, rhs),
-            Bvurem(mut lhs, mut rhs) => under_binary_eval!(Bvurem, lhs, rhs),
-            Bvsrem(mut lhs, mut rhs) => under_binary_eval!(Bvsrem, lhs, rhs),
-            Bvsmod(mut lhs, mut rhs) => under_binary_eval!(Bvsmod, lhs, rhs),
-            Bvashr(mut lhs, mut rhs) => under_binary_eval!(Bvashr, lhs, rhs),
+    /// 从左到右后序修改，每次回调都能看到已处理的子项。
+    pub fn modify<F: FnMut(&mut Self)>(&mut self, f: &mut F) {
+        self.modify_when(|_| true, f);
+    }
 
-            Bvult(mut lhs, mut rhs) => under_binary_eval!(Bvult, lhs, rhs),
-            Bvslt(mut lhs, mut rhs) => under_binary_eval!(Bvslt, lhs, rhs),
-            Bvule(mut lhs, mut rhs) => under_binary_eval!(Bvule, lhs, rhs),
-            Bvsle(mut lhs, mut rhs) => under_binary_eval!(Bvsle, lhs, rhs),
-            Bvuge(mut lhs, mut rhs) => under_binary_eval!(Bvuge, lhs, rhs),
-            Bvsge(mut lhs, mut rhs) => under_binary_eval!(Bvsge, lhs, rhs),
-            Bvugt(mut lhs, mut rhs) => under_binary_eval!(Bvugt, lhs, rhs),
-            Bvsgt(mut lhs, mut rhs) => under_binary_eval!(Bvsgt, lhs, rhs),
-
-            Extract(hi, lo, mut exp) => {
-                *exp = exp.eval();
-                eval_extract(hi, lo, exp)
+    fn modify_when(&mut self, descend: impl Fn(&Self) -> bool, f: &mut impl FnMut(&mut Self)) {
+        let mut pending = vec![(self as *mut Self, false)];
+        while let Some((ptr, finished)) = pending.pop() {
+            // 安全性：调用者独占整棵树。处理子树期间，祖先只在栈上等待。
+            // 回调可以替换当前节点，此时工作栈中已没有指向其后代的指针。
+            let node = unsafe { &mut *ptr };
+            if finished || node.leaf() || !descend(node) {
+                f(node);
+            } else {
+                pending.push((ptr, true));
+                node.for_each_child_mut_rev(|child| pending.push((child, false)));
             }
-            ZeroExtend(len, mut exp) => {
-                *exp = exp.eval();
-                eval_zero_extend(len, exp)
-            }
-            SignExtend(len, mut exp) => {
-                *exp = exp.eval();
-                eval_sign_extend(len, exp)
-            }
-            Concat(mut lhs, mut rhs) => {
-                *lhs = lhs.eval();
-                *rhs = rhs.eval();
-                if is_bits64(&lhs) & is_bits64(&rhs) {
-                    let lh_bits = extract_bits64(&lhs);
-                    let rh_bits = extract_bits64(&rhs);
-                    lh_bits.append(rh_bits).map(Exp::Bits64).unwrap_or(Exp::Concat(lhs, rhs))
-                } else {
-                    Exp::Concat(lhs, rhs)
-                }
-            }
-            Ite(mut guard, mut true_exp, mut false_exp) => {
-                *guard = guard.eval();
-                *true_exp = true_exp.eval();
-                *false_exp = false_exp.eval();
-                match extract_bool(&guard) {
-                    Some(true) => *true_exp,
-                    Some(false) => *false_exp,
-                    None if true_exp == false_exp => *true_exp,
-                    None => Ite(guard, true_exp, false_exp),
-                }
-            }
-            _ => self,
         }
     }
 
-    /// Recursivly apply the supplied function to each sub-expression in a bottom-up order
-    pub fn modify<F>(&mut self, f: &mut F)
-    where
-        F: FnMut(&mut Exp<V>),
-    {
-        use Exp::*;
-        match self {
-            Var(_) | Bits(_) | Bits64(_) | Enum(_) | Bool(_) | FPConstant(..) | FPRoundingMode(_) => (),
-            Not(exp)
-            | Bvnot(exp)
-            | Bvneg(exp)
-            | Extract(_, _, exp)
-            | ZeroExtend(_, exp)
-            | SignExtend(_, exp)
-            | FPUnary(_, exp) => exp.modify(f),
-            Eq(lhs, rhs)
-            | Neq(lhs, rhs)
-            | And(lhs, rhs)
-            | Or(lhs, rhs)
-            | Bvand(lhs, rhs)
-            | Bvor(lhs, rhs)
-            | Bvxor(lhs, rhs)
-            | Bvnand(lhs, rhs)
-            | Bvnor(lhs, rhs)
-            | Bvxnor(lhs, rhs)
-            | Bvadd(lhs, rhs)
-            | Bvsub(lhs, rhs)
-            | Bvmul(lhs, rhs)
-            | Bvudiv(lhs, rhs)
-            | Bvsdiv(lhs, rhs)
-            | Bvurem(lhs, rhs)
-            | Bvsrem(lhs, rhs)
-            | Bvsmod(lhs, rhs)
-            | Bvult(lhs, rhs)
-            | Bvslt(lhs, rhs)
-            | Bvule(lhs, rhs)
-            | Bvsle(lhs, rhs)
-            | Bvuge(lhs, rhs)
-            | Bvsge(lhs, rhs)
-            | Bvugt(lhs, rhs)
-            | Bvsgt(lhs, rhs)
-            | Bvshl(lhs, rhs)
-            | Bvlshr(lhs, rhs)
-            | Bvashr(lhs, rhs)
-            | Concat(lhs, rhs)
-            | FPBinary(_, lhs, rhs) => {
-                lhs.modify(f);
-                rhs.modify(f);
-            }
-            Ite(cond, then_exp, else_exp) => {
-                cond.modify(f);
-                then_exp.modify(f);
-                else_exp.modify(f)
-            }
-            App(_, args) => {
-                for exp in args {
-                    exp.modify(f)
-                }
-            }
-            Select(array, index) => {
-                array.modify(f);
-                index.modify(f);
-            }
-            Store(array, index, val) => {
-                array.modify(f);
-                index.modify(f);
-                val.modify(f);
-            }
-            Distinct(exps) => {
-                for exp in exps {
-                    exp.modify(f)
-                }
-            }
-            FPRoundingUnary(_, rm, exp) => {
-                rm.modify(f);
-                exp.modify(f);
-            }
-            FPRoundingBinary(_, rm, lhs, rhs) => {
-                rm.modify(f);
-                lhs.modify(f);
-                rhs.modify(f);
-            }
-            FPfma(rm, x, y, z) => {
-                rm.modify(f);
-                x.modify(f);
-                y.modify(f);
-                z.modify(f);
-            }
-        };
-        f(self)
-    }
-
-    /// Recursivly apply the supplied function to each sub-expression in a top down order
-    pub fn modify_top_down<F>(&mut self, f: &mut F)
-    where
-        F: FnMut(&mut Exp<V>),
-    {
-        use Exp::*;
+    /// 先修改根，再按原有后序依次处理替换后的各棵子树。
+    pub fn modify_top_down<F: FnMut(&mut Self)>(&mut self, f: &mut F) {
         f(self);
-        match self {
-            Var(_) | Bits(_) | Bits64(_) | Enum(_) | Bool(_) | FPConstant(..) | FPRoundingMode(_) => (),
-            Not(exp)
-            | Bvnot(exp)
-            | Bvneg(exp)
-            | Extract(_, _, exp)
-            | ZeroExtend(_, exp)
-            | SignExtend(_, exp)
-            | FPUnary(_, exp) => exp.modify(f),
-            Eq(lhs, rhs)
-            | Neq(lhs, rhs)
-            | And(lhs, rhs)
-            | Or(lhs, rhs)
-            | Bvand(lhs, rhs)
-            | Bvor(lhs, rhs)
-            | Bvxor(lhs, rhs)
-            | Bvnand(lhs, rhs)
-            | Bvnor(lhs, rhs)
-            | Bvxnor(lhs, rhs)
-            | Bvadd(lhs, rhs)
-            | Bvsub(lhs, rhs)
-            | Bvmul(lhs, rhs)
-            | Bvudiv(lhs, rhs)
-            | Bvsdiv(lhs, rhs)
-            | Bvurem(lhs, rhs)
-            | Bvsrem(lhs, rhs)
-            | Bvsmod(lhs, rhs)
-            | Bvult(lhs, rhs)
-            | Bvslt(lhs, rhs)
-            | Bvule(lhs, rhs)
-            | Bvsle(lhs, rhs)
-            | Bvuge(lhs, rhs)
-            | Bvsge(lhs, rhs)
-            | Bvugt(lhs, rhs)
-            | Bvsgt(lhs, rhs)
-            | Bvshl(lhs, rhs)
-            | Bvlshr(lhs, rhs)
-            | Bvashr(lhs, rhs)
-            | Concat(lhs, rhs)
-            | FPBinary(_, lhs, rhs) => {
-                lhs.modify(f);
-                rhs.modify(f);
-            }
-            Ite(cond, then_exp, else_exp) => {
-                cond.modify(f);
-                then_exp.modify(f);
-                else_exp.modify(f)
-            }
-            App(_, args) => {
-                for exp in args {
-                    exp.modify(f)
-                }
-            }
-            Select(array, index) => {
-                array.modify(f);
-                index.modify(f);
-            }
-            Store(array, index, val) => {
-                array.modify(f);
-                index.modify(f);
-                val.modify(f);
-            }
-            Distinct(exps) => {
-                for exp in exps {
-                    exp.modify(f)
-                }
-            }
-            FPRoundingUnary(_, rm, exp) => {
-                rm.modify(f);
-                exp.modify(f);
-            }
-            FPRoundingBinary(_, rm, lhs, rhs) => {
-                rm.modify(f);
-                lhs.modify(f);
-                rhs.modify(f);
-            }
-            FPfma(rm, x, y, z) => {
-                rm.modify(f);
-                x.modify(f);
-                y.modify(f);
-                z.modify(f);
-            }
+        let mut children = Vec::new();
+        self.for_each_child_mut_rev(|child| children.push(child));
+        for child in children.into_iter().rev() {
+            child.modify(f);
         }
     }
 
     #[allow(clippy::type_complexity)]
-    fn binary_commute_extract(self) -> Result<(fn(Box<Self>, Box<Self>) -> Self, Box<Self>, Box<Self>), Self> {
+    fn binary_commute_extract(mut self) -> Result<(fn(Box<Self>, Box<Self>) -> Self, Box<Self>, Box<Self>), Self> {
         use Exp::*;
-        match self {
-            Bvand(lhs, rhs) => Ok((Bvand, lhs, rhs)),
-            Bvor(lhs, rhs) => Ok((Bvor, lhs, rhs)),
-            Bvxor(lhs, rhs) => Ok((Bvxor, lhs, rhs)),
-            Bvnand(lhs, rhs) => Ok((Bvnand, lhs, rhs)),
-            Bvnor(lhs, rhs) => Ok((Bvnor, lhs, rhs)),
-            Bvxnor(lhs, rhs) => Ok((Bvxnor, lhs, rhs)),
-            Bvadd(lhs, rhs) => Ok((Bvadd, lhs, rhs)),
-            Bvsub(lhs, rhs) => Ok((Bvsub, lhs, rhs)),
+        match &mut self {
+            Bvand(lhs, rhs) => Ok((Bvand, Box::new(lhs.take()), Box::new(rhs.take()))),
+            Bvor(lhs, rhs) => Ok((Bvor, Box::new(lhs.take()), Box::new(rhs.take()))),
+            Bvxor(lhs, rhs) => Ok((Bvxor, Box::new(lhs.take()), Box::new(rhs.take()))),
+            Bvnand(lhs, rhs) => Ok((Bvnand, Box::new(lhs.take()), Box::new(rhs.take()))),
+            Bvnor(lhs, rhs) => Ok((Bvnor, Box::new(lhs.take()), Box::new(rhs.take()))),
+            Bvxnor(lhs, rhs) => Ok((Bvxnor, Box::new(lhs.take()), Box::new(rhs.take()))),
+            Bvadd(lhs, rhs) => Ok((Bvadd, Box::new(lhs.take()), Box::new(rhs.take()))),
+            Bvsub(lhs, rhs) => Ok((Bvsub, Box::new(lhs.take()), Box::new(rhs.take()))),
             _ => Err(self),
         }
     }
@@ -763,169 +550,319 @@ impl<V: PartialEq> Exp<V> {
     }
 }
 
-impl<'a, V: 'a> Exp<V> {
-    pub fn map_var<F, Err, V2>(&'a self, f: &mut F) -> Result<Exp<V2>, Err>
+// 各变体的直接子项按逆序入栈，使弹栈次序与操作数次序一致。
+macro_rules! visit_children_rev {
+    ($node:expr, $visit:expr) => {{
+        use Exp::*;
+        match $node {
+            Not(a) | Bvnot(a) | Bvneg(a) | Extract(_, _, a) | ZeroExtend(_, a) | SignExtend(_, a) | FPUnary(_, a) => {
+                ($visit)(a)
+            }
+            Eq(a, b)
+            | Neq(a, b)
+            | And(a, b)
+            | Or(a, b)
+            | Bvand(a, b)
+            | Bvor(a, b)
+            | Bvxor(a, b)
+            | Bvnand(a, b)
+            | Bvnor(a, b)
+            | Bvxnor(a, b)
+            | Bvadd(a, b)
+            | Bvsub(a, b)
+            | Bvmul(a, b)
+            | Bvudiv(a, b)
+            | Bvsdiv(a, b)
+            | Bvurem(a, b)
+            | Bvsrem(a, b)
+            | Bvsmod(a, b)
+            | Bvult(a, b)
+            | Bvslt(a, b)
+            | Bvule(a, b)
+            | Bvsle(a, b)
+            | Bvuge(a, b)
+            | Bvsge(a, b)
+            | Bvugt(a, b)
+            | Bvsgt(a, b)
+            | Bvshl(a, b)
+            | Bvlshr(a, b)
+            | Bvashr(a, b)
+            | Concat(a, b)
+            | Select(a, b)
+            | FPBinary(_, a, b)
+            | FPRoundingUnary(_, a, b) => {
+                ($visit)(b);
+                ($visit)(a);
+            }
+            Ite(a, b, c) | Store(a, b, c) | FPRoundingBinary(_, a, b, c) => {
+                ($visit)(c);
+                ($visit)(b);
+                ($visit)(a);
+            }
+            FPfma(a, b, c, d) => {
+                ($visit)(d);
+                ($visit)(c);
+                ($visit)(b);
+                ($visit)(a);
+            }
+            App(_, args) | Distinct(args) => args.into_iter().rev().for_each($visit),
+            Var(_) | Bits(_) | Bits64(_) | Enum(_) | Bool(_) | FPConstant(..) | FPRoundingMode(_) => (),
+        }
+    }};
+}
+impl<V> Exp<V> {
+    pub(crate) fn for_each_child_rev<'a>(&'a self, mut visit: impl FnMut(&'a Self)) {
+        visit_children_rev!(self, &mut visit)
+    }
+
+    fn for_each_child_mut_rev<'a>(&'a mut self, mut visit: impl FnMut(&'a mut Self)) {
+        visit_children_rev!(self, &mut visit)
+    }
+
+    pub(crate) fn subexpressions(&self) -> impl Iterator<Item = &Self> {
+        let mut root = Some(self);
+        let mut pending = Vec::new();
+        std::iter::from_fn(move || {
+            let node = root.take().or_else(|| pending.pop())?;
+            node.for_each_child_rev(|child| pending.push(child));
+            Some(node)
+        })
+    }
+
+    /// 子项结果依次放在同一结果栈的末尾，父节点可以直接取走这些值。
+    pub(crate) fn try_fold<'a, T, E>(
+        &'a self,
+        finish: impl FnMut(&'a Self, std::vec::Drain<'_, T>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.try_fold_resolving(|node| node, finish)
+    }
+
+    fn try_fold_resolving<'a, T, E>(
+        &'a self,
+        resolve: impl Fn(&'a Self) -> &'a Self,
+        mut finish: impl FnMut(&'a Self, std::vec::Drain<'_, T>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        enum Work<'a, V> {
+            Visit(&'a Exp<V>),
+            Finish(&'a Exp<V>, usize),
+        }
+        let mut pending = Vec::new();
+        let mut results = Vec::new();
+        let mut work = Work::Visit(self);
+        loop {
+            let (node, base) = match work {
+                Work::Visit(node) => {
+                    let node = resolve(node);
+                    let start = pending.len();
+                    node.for_each_child_rev(|child| pending.push(Work::Visit(child)));
+                    if pending.len() > start {
+                        // 将第一个子项换到当前工作项，父节点留在所有子项之后处理。
+                        let last = pending.pop().unwrap();
+                        pending.insert(start, Work::Finish(node, results.len()));
+                        work = last;
+                        continue;
+                    }
+                    (node, results.len())
+                }
+                Work::Finish(node, base) => (node, base),
+            };
+            let value = finish(node, results.drain(base..))?;
+            match pending.pop() {
+                Some(next) => {
+                    results.push(value);
+                    work = next;
+                }
+                None => return Ok(value),
+            }
+        }
+    }
+
+    pub fn map_var<'a, F, Err, V2>(&'a self, f: &mut F) -> Result<Exp<V2>, Err>
     where
         F: FnMut(&'a V) -> Result<Exp<V2>, Err>,
     {
-        let cost_scope =
-            crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Traverse);
-        let _ = &cost_scope;
-        crate::executor::stats::region_cost::count(crate::executor::stats::region_cost::Category::Traverse, 1, 0);
+        use crate::executor::stats::region_cost::{self, Category, Scope};
+        let scope = Scope::enter(Category::Traverse);
+        let _ = &scope;
+        self.try_fold(|node, args| {
+            region_cost::count(Category::Traverse, 1, 0);
+            node.rebuild(args, f)
+        })
+    }
+
+    fn rebuild<'a, V2, Err>(
+        &'a self,
+        mut args: impl Iterator<Item = Exp<V2>>,
+        f: &mut impl FnMut(&'a V) -> Result<Exp<V2>, Err>,
+    ) -> Result<Exp<V2>, Err> {
         use Exp::*;
         match self {
-            Var(v) => Ok(f(v)?),
+            Var(v) => f(v),
             Bits(bv) => Ok(Bits(bv.clone())),
             Bits64(bs) => Ok(Bits64(*bs)),
             Enum(mem) => Ok(Enum(*mem)),
             Bool(b) => Ok(Bool(*b)),
-            Not(exp) => Ok(Not(Box::new(exp.map_var(f)?))),
-            Bvnot(exp) => Ok(Bvnot(Box::new(exp.map_var(f)?))),
-            Bvneg(exp) => Ok(Bvneg(Box::new(exp.map_var(f)?))),
-            Extract(hi, lo, exp) => Ok(Extract(*hi, *lo, Box::new(exp.map_var(f)?))),
-            ZeroExtend(n, exp) => Ok(ZeroExtend(*n, Box::new(exp.map_var(f)?))),
-            SignExtend(n, exp) => Ok(SignExtend(*n, Box::new(exp.map_var(f)?))),
-            Eq(lhs, rhs) => Ok(Eq(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Neq(lhs, rhs) => Ok(Neq(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            And(lhs, rhs) => Ok(And(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Or(lhs, rhs) => Ok(Or(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvand(lhs, rhs) => Ok(Bvand(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvor(lhs, rhs) => Ok(Bvor(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvxor(lhs, rhs) => Ok(Bvxor(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvnand(lhs, rhs) => Ok(Bvnand(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvnor(lhs, rhs) => Ok(Bvnor(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvxnor(lhs, rhs) => Ok(Bvxnor(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvadd(lhs, rhs) => Ok(Bvadd(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvsub(lhs, rhs) => Ok(Bvsub(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvmul(lhs, rhs) => Ok(Bvmul(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvudiv(lhs, rhs) => Ok(Bvudiv(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvsdiv(lhs, rhs) => Ok(Bvsdiv(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvurem(lhs, rhs) => Ok(Bvurem(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvsrem(lhs, rhs) => Ok(Bvsrem(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvsmod(lhs, rhs) => Ok(Bvsmod(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvult(lhs, rhs) => Ok(Bvult(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvslt(lhs, rhs) => Ok(Bvslt(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvule(lhs, rhs) => Ok(Bvule(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvsle(lhs, rhs) => Ok(Bvsle(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvuge(lhs, rhs) => Ok(Bvuge(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvsge(lhs, rhs) => Ok(Bvsge(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvugt(lhs, rhs) => Ok(Bvugt(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvsgt(lhs, rhs) => Ok(Bvsgt(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvshl(lhs, rhs) => Ok(Bvshl(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvlshr(lhs, rhs) => Ok(Bvlshr(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Bvashr(lhs, rhs) => Ok(Bvashr(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Concat(lhs, rhs) => Ok(Concat(Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            Ite(cond, then_exp, else_exp) => {
-                Ok(Ite(Box::new(cond.map_var(f)?), Box::new(then_exp.map_var(f)?), Box::new(else_exp.map_var(f)?)))
+            Not(_) => Ok(Not(Box::new(args.next().unwrap()))),
+            Bvnot(_) => Ok(Bvnot(Box::new(args.next().unwrap()))),
+            Bvneg(_) => Ok(Bvneg(Box::new(args.next().unwrap()))),
+            Extract(hi, lo, _) => Ok(Extract(*hi, *lo, Box::new(args.next().unwrap()))),
+            ZeroExtend(n, _) => Ok(ZeroExtend(*n, Box::new(args.next().unwrap()))),
+            SignExtend(n, _) => Ok(SignExtend(*n, Box::new(args.next().unwrap()))),
+            Eq(_, _) => Ok(Eq(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Neq(_, _) => Ok(Neq(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            And(_, _) => Ok(And(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Or(_, _) => Ok(Or(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvand(_, _) => Ok(Bvand(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvor(_, _) => Ok(Bvor(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvxor(_, _) => Ok(Bvxor(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvnand(_, _) => Ok(Bvnand(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvnor(_, _) => Ok(Bvnor(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvxnor(_, _) => Ok(Bvxnor(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvadd(_, _) => Ok(Bvadd(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvsub(_, _) => Ok(Bvsub(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvmul(_, _) => Ok(Bvmul(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvudiv(_, _) => Ok(Bvudiv(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvsdiv(_, _) => Ok(Bvsdiv(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvurem(_, _) => Ok(Bvurem(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvsrem(_, _) => Ok(Bvsrem(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvsmod(_, _) => Ok(Bvsmod(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvult(_, _) => Ok(Bvult(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvslt(_, _) => Ok(Bvslt(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvule(_, _) => Ok(Bvule(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvsle(_, _) => Ok(Bvsle(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvuge(_, _) => Ok(Bvuge(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvsge(_, _) => Ok(Bvsge(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvugt(_, _) => Ok(Bvugt(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvsgt(_, _) => Ok(Bvsgt(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvshl(_, _) => Ok(Bvshl(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvlshr(_, _) => Ok(Bvlshr(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Bvashr(_, _) => Ok(Bvashr(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Concat(_, _) => Ok(Concat(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Ite(_, _, _) => {
+                Ok(Ite(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()), Box::new(args.next().unwrap())))
             }
-            App(name, args) => Ok(App(*name, args.iter().map(|exp| exp.map_var(f)).collect::<Result<Vec<_>, _>>()?)),
-            Select(array, index) => Ok(Select(Box::new(array.map_var(f)?), Box::new(index.map_var(f)?))),
-            Store(array, index, val) => {
-                Ok(Store(Box::new(array.map_var(f)?), Box::new(index.map_var(f)?), Box::new(val.map_var(f)?)))
-            }
-            Distinct(exps) => Ok(Distinct(exps.iter().map(|exp| exp.map_var(f)).collect::<Result<Vec<_>, _>>()?)),
+            App(name, _) => Ok(App(*name, args.collect())),
+            Select(_, _) => Ok(Select(Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            Store(_, _, _) => Ok(Store(
+                Box::new(args.next().unwrap()),
+                Box::new(args.next().unwrap()),
+                Box::new(args.next().unwrap()),
+            )),
+            Distinct(_) => Ok(Distinct(args.collect())),
             FPConstant(c, sbits, ebits) => Ok(FPConstant(*c, *sbits, *ebits)),
             FPRoundingMode(rm) => Ok(FPRoundingMode(*rm)),
-            FPUnary(op, exp) => Ok(FPUnary(*op, Box::new(exp.map_var(f)?))),
-            FPRoundingUnary(op, rm, exp) => {
-                Ok(FPRoundingUnary(*op, Box::new(rm.map_var(f)?), Box::new(exp.map_var(f)?)))
+            FPUnary(op, _) => Ok(FPUnary(*op, Box::new(args.next().unwrap()))),
+            FPRoundingUnary(op, _, _) => {
+                Ok(FPRoundingUnary(*op, Box::new(args.next().unwrap()), Box::new(args.next().unwrap())))
             }
-            FPBinary(op, lhs, rhs) => Ok(FPBinary(*op, Box::new(lhs.map_var(f)?), Box::new(rhs.map_var(f)?))),
-            FPRoundingBinary(op, rm, lhs, rhs) => Ok(FPRoundingBinary(
+            FPBinary(op, _, _) => Ok(FPBinary(*op, Box::new(args.next().unwrap()), Box::new(args.next().unwrap()))),
+            FPRoundingBinary(op, _, _, _) => Ok(FPRoundingBinary(
                 *op,
-                Box::new(rm.map_var(f)?),
-                Box::new(lhs.map_var(f)?),
-                Box::new(rhs.map_var(f)?),
+                Box::new(args.next().unwrap()),
+                Box::new(args.next().unwrap()),
+                Box::new(args.next().unwrap()),
             )),
-            FPfma(rm, x, y, z) => Ok(FPfma(
-                Box::new(rm.map_var(f)?),
-                Box::new(x.map_var(f)?),
-                Box::new(y.map_var(f)?),
-                Box::new(z.map_var(f)?),
+            FPfma(_, _, _, _) => Ok(FPfma(
+                Box::new(args.next().unwrap()),
+                Box::new(args.next().unwrap()),
+                Box::new(args.next().unwrap()),
+                Box::new(args.next().unwrap()),
             )),
         }
     }
 }
 
-impl<V> Exp<V> {
-    /// 遍历表达式本身及其子表达式，长链的遍历栈保存在堆上。
-    pub(crate) fn subexpressions(&self) -> impl Iterator<Item = &Self> {
-        use Exp::*;
-        let mut root = Some(self);
-        let mut pending = Vec::new();
-        std::iter::from_fn(move || {
-            let exp = root.take().or_else(|| pending.pop())?;
-            match exp {
-                Not(a)
-                | Bvnot(a)
-                | Bvneg(a)
-                | Extract(_, _, a)
-                | ZeroExtend(_, a)
-                | SignExtend(_, a)
-                | FPUnary(_, a) => pending.push(a),
-                Eq(a, b)
-                | Neq(a, b)
-                | And(a, b)
-                | Or(a, b)
-                | Bvand(a, b)
-                | Bvor(a, b)
-                | Bvxor(a, b)
-                | Bvnand(a, b)
-                | Bvnor(a, b)
-                | Bvxnor(a, b)
-                | Bvadd(a, b)
-                | Bvsub(a, b)
-                | Bvmul(a, b)
-                | Bvudiv(a, b)
-                | Bvsdiv(a, b)
-                | Bvurem(a, b)
-                | Bvsrem(a, b)
-                | Bvsmod(a, b)
-                | Bvult(a, b)
-                | Bvslt(a, b)
-                | Bvule(a, b)
-                | Bvsle(a, b)
-                | Bvuge(a, b)
-                | Bvsge(a, b)
-                | Bvugt(a, b)
-                | Bvsgt(a, b)
-                | Bvshl(a, b)
-                | Bvlshr(a, b)
-                | Bvashr(a, b)
-                | Concat(a, b)
-                | Select(a, b)
-                | FPBinary(_, a, b)
-                | FPRoundingUnary(_, a, b) => {
-                    pending.push(b);
-                    pending.push(a);
-                }
-                Ite(a, b, c) | Store(a, b, c) | FPRoundingBinary(_, a, b, c) => {
-                    pending.push(c);
-                    pending.push(b);
-                    pending.push(a);
-                }
-                FPfma(a, b, c, d) => {
-                    pending.push(d);
-                    pending.push(c);
-                    pending.push(b);
-                    pending.push(a);
-                }
-                App(_, args) | Distinct(args) => pending.extend(args.iter().rev()),
-                Var(_) | Bits(_) | Bits64(_) | Enum(_) | Bool(_) | FPConstant(..) | FPRoundingMode(_) => (),
-            }
-            Some(exp)
-        })
+impl<V: Clone> Clone for Exp<V> {
+    fn clone(&self) -> Self {
+        self.try_fold(|node, args| node.rebuild(args, &mut |v| Ok::<_, std::convert::Infallible>(Exp::Var(v.clone()))))
+            .unwrap()
     }
 }
 
+impl<V> Exp<V> {
+    pub(crate) fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::Bool(false))
+    }
+
+    fn leaf(&self) -> bool {
+        use Exp::*;
+        matches!(self, Var(..) | Bits(..) | Bits64(..) | Enum(..) | Bool(..) | FPConstant(..) | FPRoundingMode(..))
+    }
+}
+
+impl<V> Drop for Exp<V> {
+    fn drop(&mut self) {
+        if self.leaf() {
+            return;
+        }
+        let mut pending = Vec::new();
+        let detach = |node: &mut Self, pending: &mut Vec<Self>| {
+            let mut nested = false;
+            node.for_each_child_rev(|child| nested |= !child.leaf());
+            if nested {
+                node.for_each_child_mut_rev(|child| pending.push(child.take()));
+            }
+        };
+        detach(self, &mut pending);
+        while let Some(mut node) = pending.pop() {
+            detach(&mut node, &mut pending);
+        }
+    }
+}
+
+impl<V: PartialEq> PartialEq for Exp<V> {
+    fn eq(&self, other: &Self) -> bool {
+        use Exp::*;
+        let mut left = self.subexpressions();
+        let mut right = other.subexpressions();
+        loop {
+            let (a, b) = match (left.next(), right.next()) {
+                (Some(a), Some(b)) => (a, b),
+                (None, None) => return true,
+                _ => return false,
+            };
+            let equal = match (a, b) {
+                (Var(a0), Var(b0)) => a0 == b0,
+                (Bits(a0), Bits(b0)) => a0 == b0,
+                (Bits64(a0), Bits64(b0)) => a0 == b0,
+                (Enum(a0), Enum(b0)) => a0 == b0,
+                (Bool(a0), Bool(b0)) => a0 == b0,
+                (Extract(a0, a1, _), Extract(b0, b1, _)) => a0 == b0 && a1 == b1,
+                (ZeroExtend(a0, _), ZeroExtend(b0, _)) => a0 == b0,
+                (SignExtend(a0, _), SignExtend(b0, _)) => a0 == b0,
+                (App(a0, a1), App(b0, b1)) => a0 == b0 && a1.len() == b1.len(),
+                (Distinct(a0), Distinct(b0)) => a0.len() == b0.len(),
+                (FPConstant(a0, a1, a2), FPConstant(b0, b1, b2)) => a0 == b0 && a1 == b1 && a2 == b2,
+                (FPRoundingMode(a0), FPRoundingMode(b0)) => a0 == b0,
+                (FPUnary(a0, _), FPUnary(b0, _)) => a0 == b0,
+                (FPRoundingUnary(a0, _, _), FPRoundingUnary(b0, _, _)) => a0 == b0,
+                (FPBinary(a0, _, _), FPBinary(b0, _, _)) => a0 == b0,
+                (FPRoundingBinary(a0, _, _, _), FPRoundingBinary(b0, _, _, _)) => a0 == b0,
+                _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+            };
+            if !equal {
+                return false;
+            }
+        }
+    }
+}
 impl Exp<Sym> {
     pub fn clone_expand(&self, defs: &HashMap<Sym, &Exp<Sym>>) -> Self {
-        self.map_var(&mut |v| {
-            Ok::<_, ()>(match defs.get(v) {
-                Some(exp) => exp.clone_expand(defs),
-                None => Exp::Var(*v),
-            })
-        })
+        use crate::executor::stats::region_cost::{self, Category, Scope};
+        let scope = Scope::enter(Category::Traverse);
+        let _ = &scope;
+        self.try_fold_resolving(
+            |mut node| {
+                region_cost::count(Category::Traverse, 1, 0);
+                while let Exp::Var(sym) = node {
+                    let Some(definition) = defs.get(sym) else { break };
+                    region_cost::count(Category::Traverse, 1, 0);
+                    node = definition;
+                }
+                node
+            },
+            |node, args| node.rebuild(args, &mut |v| Ok::<_, std::convert::Infallible>(Exp::Var(*v))),
+        )
         .unwrap()
     }
 
@@ -951,100 +888,16 @@ impl Exp<Sym> {
         let cost_scope =
             crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Traverse);
         let _ = &cost_scope;
-        crate::executor::stats::region_cost::count(crate::executor::stats::region_cost::Category::Traverse, 1, 0);
-        use Exp::*;
-        match self {
-            Var(v) => {
-                if let Some(exp) = substs.get_mut(v) {
-                    if let Some(exp) = exp.take() {
-                        *self = exp
-                    } else {
-                        panic!("Tried to substitute {:?} twice in subst_once_in_place", v)
-                    }
+        self.modify(&mut |node| {
+            crate::executor::stats::region_cost::count(crate::executor::stats::region_cost::Category::Traverse, 1, 0);
+            if let Exp::Var(v) = node {
+                if let Some(slot) = substs.get_mut(v) {
+                    *node = slot
+                        .take()
+                        .unwrap_or_else(|| panic!("Tried to substitute {:?} twice in subst_once_in_place", v));
                 }
             }
-            Bits(_) | Bits64(_) | Enum(_) | Bool(_) | FPConstant(..) | FPRoundingMode(_) => (),
-            Not(exp)
-            | Bvnot(exp)
-            | Bvneg(exp)
-            | Extract(_, _, exp)
-            | ZeroExtend(_, exp)
-            | SignExtend(_, exp)
-            | FPUnary(_, exp) => exp.subst_once_in_place(substs),
-            Eq(lhs, rhs)
-            | Neq(lhs, rhs)
-            | And(lhs, rhs)
-            | Or(lhs, rhs)
-            | Bvand(lhs, rhs)
-            | Bvor(lhs, rhs)
-            | Bvxor(lhs, rhs)
-            | Bvnand(lhs, rhs)
-            | Bvnor(lhs, rhs)
-            | Bvxnor(lhs, rhs)
-            | Bvadd(lhs, rhs)
-            | Bvsub(lhs, rhs)
-            | Bvmul(lhs, rhs)
-            | Bvudiv(lhs, rhs)
-            | Bvsdiv(lhs, rhs)
-            | Bvurem(lhs, rhs)
-            | Bvsrem(lhs, rhs)
-            | Bvsmod(lhs, rhs)
-            | Bvult(lhs, rhs)
-            | Bvslt(lhs, rhs)
-            | Bvule(lhs, rhs)
-            | Bvsle(lhs, rhs)
-            | Bvuge(lhs, rhs)
-            | Bvsge(lhs, rhs)
-            | Bvugt(lhs, rhs)
-            | Bvsgt(lhs, rhs)
-            | Bvshl(lhs, rhs)
-            | Bvlshr(lhs, rhs)
-            | Bvashr(lhs, rhs)
-            | Concat(lhs, rhs)
-            | FPBinary(_, lhs, rhs) => {
-                lhs.subst_once_in_place(substs);
-                rhs.subst_once_in_place(substs);
-            }
-            Ite(cond, then_exp, else_exp) => {
-                cond.subst_once_in_place(substs);
-                then_exp.subst_once_in_place(substs);
-                else_exp.subst_once_in_place(substs)
-            }
-            App(_, args) => {
-                for exp in args {
-                    exp.subst_once_in_place(substs)
-                }
-            }
-            Select(array, index) => {
-                array.subst_once_in_place(substs);
-                index.subst_once_in_place(substs);
-            }
-            Store(array, index, val) => {
-                array.subst_once_in_place(substs);
-                index.subst_once_in_place(substs);
-                val.subst_once_in_place(substs);
-            }
-            Distinct(exps) => {
-                for exp in exps {
-                    exp.subst_once_in_place(substs)
-                }
-            }
-            FPRoundingUnary(_, rm, exp) => {
-                rm.subst_once_in_place(substs);
-                exp.subst_once_in_place(substs);
-            }
-            FPRoundingBinary(_, rm, lhs, rhs) => {
-                rm.subst_once_in_place(substs);
-                lhs.subst_once_in_place(substs);
-                rhs.subst_once_in_place(substs);
-            }
-            FPfma(rm, x, y, z) => {
-                rm.subst_once_in_place(substs);
-                x.subst_once_in_place(substs);
-                y.subst_once_in_place(substs);
-                z.subst_once_in_place(substs);
-            }
-        }
+        });
     }
 
     /// Infer the type of an already well-formed SMTLIB expression
@@ -1058,85 +911,144 @@ impl Exp<Sym> {
         function: &impl Fn(Sym) -> Option<Ty>,
     ) -> Option<Ty> {
         use Exp::*;
-        match self {
-            Var(v) => constant(*v),
-            Bits(bv) => Some(Ty::BitVec(bv.len() as u32)),
-            Bits64(bv) => Some(Ty::BitVec(bv.len())),
-            Enum(e) => Some(Ty::Enum(e.enum_id)),
-            Bool(_)
-            | Not(_)
-            | Eq(_, _)
-            | Neq(_, _)
-            | And(_, _)
-            | Or(_, _)
-            | Bvult(_, _)
-            | Bvslt(_, _)
-            | Bvule(_, _)
-            | Bvsle(_, _)
-            | Bvuge(_, _)
-            | Bvsge(_, _)
-            | Bvugt(_, _)
-            | Bvsgt(_, _)
-            | Distinct(_) => Some(Ty::Bool),
-            Bvnot(exp) | Bvneg(exp) => exp.infer_with(constant, function),
-            Extract(i, j, _) => Some(Ty::BitVec((i - j) + 1)),
-            ZeroExtend(ext, exp) | SignExtend(ext, exp) => match exp.infer_with(constant, function) {
-                Some(Ty::BitVec(sz)) => Some(Ty::BitVec(sz + ext)),
-                _ => None,
-            },
-            Bvand(lhs, _)
-            | Bvor(lhs, _)
-            | Bvxor(lhs, _)
-            | Bvnand(lhs, _)
-            | Bvnor(lhs, _)
-            | Bvxnor(lhs, _)
-            | Bvadd(lhs, _)
-            | Bvsub(lhs, _)
-            | Bvmul(lhs, _)
-            | Bvudiv(lhs, _)
-            | Bvsdiv(lhs, _)
-            | Bvurem(lhs, _)
-            | Bvsrem(lhs, _)
-            | Bvsmod(lhs, _)
-            | Bvshl(lhs, _)
-            | Bvlshr(lhs, _)
-            | Bvashr(lhs, _) => lhs.infer_with(constant, function),
-            Concat(lhs, rhs) => match (lhs.infer_with(constant, function), rhs.infer_with(constant, function)) {
-                (Some(Ty::BitVec(lsz)), Some(Ty::BitVec(rsz))) => Some(Ty::BitVec(lsz + rsz)),
-                (_, _) => None,
-            },
-            Ite(_, then_exp, _) => then_exp.infer_with(constant, function),
-            App(f, _) => function(*f),
-            Select(array, _) => match array.infer_with(constant, function) {
-                Some(Ty::Array(_, codom_ty)) => Some(*codom_ty),
-                _ => None,
-            },
-            Store(array, _, _) => array.infer_with(constant, function),
-            FPConstant(_, ebits, sbits) => Some(Ty::Float(*ebits, *sbits)),
-            FPRoundingMode(_) => Some(Ty::RoundingMode),
-            FPUnary(op, exp) => {
-                if let Some(ty) = op.result_ty() {
-                    Some(ty)
-                } else {
-                    exp.infer_with(constant, function)
+        enum Step<'a> {
+            Extend(u32),
+            Concat(&'a Exp<Sym>),
+            Select,
+        }
+        let mut current = self;
+        let mut pending = Vec::new();
+        loop {
+            let ty = match current {
+                Var(v) => constant(*v),
+                Bits(bv) => Some(Ty::BitVec(bv.len() as u32)),
+                Bits64(bv) => Some(Ty::BitVec(bv.len())),
+                Enum(e) => Some(Ty::Enum(e.enum_id)),
+                Bool(_)
+                | Not(_)
+                | Eq(_, _)
+                | Neq(_, _)
+                | And(_, _)
+                | Or(_, _)
+                | Bvult(_, _)
+                | Bvslt(_, _)
+                | Bvule(_, _)
+                | Bvsle(_, _)
+                | Bvuge(_, _)
+                | Bvsge(_, _)
+                | Bvugt(_, _)
+                | Bvsgt(_, _)
+                | Distinct(_) => Some(Ty::Bool),
+                Bvnot(exp) | Bvneg(exp) => {
+                    current = exp;
+                    continue;
+                }
+                Extract(i, j, _) => Some(Ty::BitVec((i - j) + 1)),
+                ZeroExtend(ext, exp) | SignExtend(ext, exp) => {
+                    pending.push(Step::Extend(*ext));
+                    current = exp;
+                    continue;
+                }
+                Bvand(lhs, _)
+                | Bvor(lhs, _)
+                | Bvxor(lhs, _)
+                | Bvnand(lhs, _)
+                | Bvnor(lhs, _)
+                | Bvxnor(lhs, _)
+                | Bvadd(lhs, _)
+                | Bvsub(lhs, _)
+                | Bvmul(lhs, _)
+                | Bvudiv(lhs, _)
+                | Bvsdiv(lhs, _)
+                | Bvurem(lhs, _)
+                | Bvsrem(lhs, _)
+                | Bvsmod(lhs, _)
+                | Bvshl(lhs, _)
+                | Bvlshr(lhs, _)
+                | Bvashr(lhs, _) => {
+                    current = lhs;
+                    continue;
+                }
+                Concat(lhs, rhs) => {
+                    pending.push(Step::Concat(rhs));
+                    current = lhs;
+                    continue;
+                }
+                Ite(_, then_exp, _) => {
+                    current = then_exp;
+                    continue;
+                }
+                App(f, _) => function(*f),
+                Select(array, _) => {
+                    pending.push(Step::Select);
+                    current = array;
+                    continue;
+                }
+                Store(array, _, _) => {
+                    current = array;
+                    continue;
+                }
+                FPConstant(_, ebits, sbits) => Some(Ty::Float(*ebits, *sbits)),
+                FPRoundingMode(_) => Some(Ty::RoundingMode),
+                FPUnary(op, exp) => {
+                    if let Some(ty) = op.result_ty() {
+                        Some(ty)
+                    } else {
+                        {
+                            current = exp;
+                            continue;
+                        }
+                    }
+                }
+                FPRoundingUnary(op, _, exp) => {
+                    if let Some(ty) = op.result_ty() {
+                        Some(ty)
+                    } else {
+                        {
+                            current = exp;
+                            continue;
+                        }
+                    }
+                }
+                FPBinary(op, lhs, _) => {
+                    if op.is_predicate() {
+                        Some(Ty::Bool)
+                    } else {
+                        {
+                            current = lhs;
+                            continue;
+                        }
+                    }
+                }
+                FPRoundingBinary(_, _, lhs, _) => {
+                    current = lhs;
+                    continue;
+                }
+                FPfma(_, x, _, _) => {
+                    current = x;
+                    continue;
+                }
+            };
+            let mut ty = ty?;
+            loop {
+                match pending.pop() {
+                    None => return Some(ty),
+                    Some(Step::Extend(extra)) => match ty {
+                        Ty::BitVec(width) => ty = Ty::BitVec(width + extra),
+                        _ => return None,
+                    },
+                    Some(Step::Concat(rhs)) => {
+                        let Ty::BitVec(width) = ty else { return None };
+                        pending.push(Step::Extend(width));
+                        current = rhs;
+                        break;
+                    }
+                    Some(Step::Select) => match ty {
+                        Ty::Array(_, element) => ty = *element,
+                        _ => return None,
+                    },
                 }
             }
-            FPRoundingUnary(op, _, exp) => {
-                if let Some(ty) = op.result_ty() {
-                    Some(ty)
-                } else {
-                    exp.infer_with(constant, function)
-                }
-            }
-            FPBinary(op, lhs, _) => {
-                if op.is_predicate() {
-                    Some(Ty::Bool)
-                } else {
-                    lhs.infer_with(constant, function)
-                }
-            }
-            FPRoundingBinary(_, _, lhs, _) => lhs.infer_with(constant, function),
-            FPfma(_, x, _, _) => x.infer_with(constant, function),
         }
     }
 }
@@ -1157,6 +1069,122 @@ mod tests {
     use super::*;
     use crate::smt::{Config, Context, Solver, Unsat};
     use crate::source_loc::SourceLoc;
+
+    #[test]
+    fn map_var_preserves_deep_ite_arms_and_variable_order() {
+        const DEPTH: u32 = 10_001;
+        let mut source = Bool(false);
+        for i in (0..DEPTH).rev() {
+            source = Ite(Box::new(Var(i)), Box::new(Bool(true)), Box::new(source));
+        }
+        let mut visits = 0;
+        let mut mapped = source
+            .map_var(&mut |v| {
+                assert_eq!(*v, visits);
+                visits += 1;
+                Ok::<_, ()>(Var(u64::from(*v) + 1))
+            })
+            .unwrap();
+        assert_eq!(visits, DEPTH);
+        // 逐层拆开两棵树，独立验证每个操作数及映射结果。
+        for i in 0..DEPTH {
+            let Ite(condition, yes, no) = &mut source else { panic!("源表达式缺少选择节点") };
+            assert_eq!((condition.take(), yes.take()), (Var(i), Bool(true)));
+            source = no.take();
+            let Ite(condition, yes, no) = &mut mapped else { panic!("映射结果缺少选择节点") };
+            assert_eq!((condition.take(), yes.take()), (Var(u64::from(i) + 1), Bool(true)));
+            mapped = no.take();
+        }
+        assert_eq!((source, mapped), (Bool(false), Bool(false)));
+    }
+
+    #[test]
+    fn deep_definition_chain_expands_to_its_terminal_value() {
+        let definitions: Vec<_> = (0..10_001).map(|i| (Sym::from_u32(i), Var(Sym::from_u32(i + 1)))).collect();
+        let defs = definitions.iter().map(|(sym, exp)| (*sym, exp)).collect();
+        assert_eq!(Var(Sym::from_u32(0)).clone_expand(&defs), Var(Sym::from_u32(10_001)));
+    }
+
+    #[test]
+    fn map_var_stops_at_first_error_in_argument_order() {
+        let expr = Distinct(vec![Var(3), App(Sym::from_u32(0), vec![Var(1), Var(4)]), Var(2)]);
+        let mut seen = Vec::new();
+        let result = expr.map_var(&mut |v| {
+            seen.push(*v);
+            if *v == 4 {
+                Err(*v)
+            } else {
+                Ok(Var(*v))
+            }
+        });
+        assert_eq!(result, Err(4));
+        assert_eq!(seen, [3, 1, 4]);
+    }
+
+    #[test]
+    fn deep_boolean_expressions_preserve_structure_and_value() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let config = Config::new();
+        let ctx = Context::new(config);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let symbol = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        for choice in [false, true] {
+            let mut source = Var(symbol);
+            for _ in 0..10_001 {
+                source = if choice {
+                    Ite(Box::new(Bool(true)), Box::new(source), Box::new(Bool(false)))
+                } else {
+                    Or(Box::new(source), Box::new(Bool(false)))
+                };
+            }
+            let mut copy = source.clone();
+            assert!(copy == source);
+            let mut types = HashMap::new();
+            types.insert(symbol, Ty::Bool);
+            assert_eq!(copy.infer(&types, &HashMap::new()), Some(Ty::Bool));
+            assert_eq!(copy.variables().len(), 1);
+            let mut visited = 0;
+            copy.modify(&mut |_| visited += 1);
+            assert_eq!(visited, 1 + 10_001 * if choice { 3 } else { 2 });
+            let mut visited_top = 0;
+            copy.modify_top_down(&mut |_| visited_top += 1);
+            assert_eq!(visited, visited_top);
+            copy.subst_once_in_place(&mut HashMap::from([(symbol, Some(Bool(true)))]));
+            assert!(copy != source);
+            assert_eq!(copy.eval(), Bool(true));
+            let different = Neq(Box::new(source), Box::new(Var(symbol)));
+            assert_eq!(solver.check_sat_with(&different, SourceLoc::unknown()), Unsat);
+        }
+    }
+
+    #[test]
+    fn deep_infer_with_uses_constant_and_function_sorts() {
+        const DEPTH: u32 = 10_001;
+        let value = Sym::from_u32(0);
+        let function = Sym::from_u32(1);
+        let mut exp = App(function, Vec::new());
+        for _ in 0..DEPTH {
+            exp = Concat(Box::new(SignExtend(1, Box::new(exp))), Box::new(Var(value)));
+        }
+        assert_eq!(
+            exp.infer_with(&|sym| (sym == value).then_some(Ty::BitVec(1)), &|sym| {
+                (sym == function).then_some(Ty::BitVec(8))
+            }),
+            Some(Ty::BitVec(8 + 2 * DEPTH)),
+        );
+    }
+
+    #[test]
+    fn modify_top_down_visits_root_then_each_child_bottom_up() {
+        let mut source = Not(Box::new(Not(Box::new(Var(2)))));
+        let mut seen = Vec::new();
+        source.modify_top_down(&mut |exp| match exp {
+            Not(_) => seen.push(0),
+            Var(n) => seen.push(*n),
+            _ => unreachable!(),
+        });
+        assert_eq!(seen, [0, 2, 0]);
+    }
 
     #[test]
     fn bits_to_i128_test() {

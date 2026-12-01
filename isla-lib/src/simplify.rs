@@ -177,92 +177,9 @@ where
 
 /// `uses_in_exp` counts the number of occurences of each variable in an SMTLIB expression.
 fn uses_in_exp(uses: &mut HashMap<Sym, u32>, exp: &Exp<Sym>) {
-    use Exp::*;
-    match exp {
-        Var(v) => {
-            uses.insert(*v, uses.get(v).unwrap_or(&0) + 1);
-        }
-        Bits(_) | Bits64(_) | Enum(_) | Bool(_) | FPConstant(..) | FPRoundingMode(_) => (),
-        Not(exp)
-        | Bvnot(exp)
-        | Bvneg(exp)
-        | Extract(_, _, exp)
-        | ZeroExtend(_, exp)
-        | SignExtend(_, exp)
-        | FPUnary(_, exp) => uses_in_exp(uses, exp),
-        Eq(lhs, rhs)
-        | Neq(lhs, rhs)
-        | And(lhs, rhs)
-        | Or(lhs, rhs)
-        | Bvand(lhs, rhs)
-        | Bvor(lhs, rhs)
-        | Bvxor(lhs, rhs)
-        | Bvnand(lhs, rhs)
-        | Bvnor(lhs, rhs)
-        | Bvxnor(lhs, rhs)
-        | Bvadd(lhs, rhs)
-        | Bvsub(lhs, rhs)
-        | Bvmul(lhs, rhs)
-        | Bvudiv(lhs, rhs)
-        | Bvsdiv(lhs, rhs)
-        | Bvurem(lhs, rhs)
-        | Bvsrem(lhs, rhs)
-        | Bvsmod(lhs, rhs)
-        | Bvult(lhs, rhs)
-        | Bvslt(lhs, rhs)
-        | Bvule(lhs, rhs)
-        | Bvsle(lhs, rhs)
-        | Bvuge(lhs, rhs)
-        | Bvsge(lhs, rhs)
-        | Bvugt(lhs, rhs)
-        | Bvsgt(lhs, rhs)
-        | Bvshl(lhs, rhs)
-        | Bvlshr(lhs, rhs)
-        | Bvashr(lhs, rhs)
-        | Concat(lhs, rhs)
-        | FPBinary(_, lhs, rhs) => {
-            uses_in_exp(uses, lhs);
-            uses_in_exp(uses, rhs)
-        }
-        Ite(cond, then_exp, else_exp) => {
-            uses_in_exp(uses, cond);
-            uses_in_exp(uses, then_exp);
-            uses_in_exp(uses, else_exp)
-        }
-        App(f, args) => {
-            uses.insert(*f, uses.get(f).unwrap_or(&0) + 1);
-            for arg in args {
-                uses_in_exp(uses, arg);
-            }
-        }
-        Select(array, index) => {
-            uses_in_exp(uses, array);
-            uses_in_exp(uses, index)
-        }
-        Store(array, index, val) => {
-            uses_in_exp(uses, array);
-            uses_in_exp(uses, index);
-            uses_in_exp(uses, val)
-        }
-        Distinct(exps) => {
-            for exp in exps {
-                uses_in_exp(uses, exp);
-            }
-        }
-        FPRoundingUnary(_, rm, exp) => {
-            uses_in_exp(uses, rm);
-            uses_in_exp(uses, exp);
-        }
-        FPRoundingBinary(_, rm, lhs, rhs) => {
-            uses_in_exp(uses, rm);
-            uses_in_exp(uses, lhs);
-            uses_in_exp(uses, rhs)
-        }
-        FPfma(rm, x, y, z) => {
-            uses_in_exp(uses, rm);
-            uses_in_exp(uses, x);
-            uses_in_exp(uses, y);
-            uses_in_exp(uses, z)
+    for node in exp.subexpressions() {
+        if let Exp::Var(symbol) | Exp::App(symbol, _) = node {
+            *uses.entry(*symbol).or_insert(0) += 1;
         }
     }
 }
@@ -1461,236 +1378,160 @@ fn write_exp<B: BV, V: WriteVar>(
     opts: &WriteOpts,
 ) -> std::io::Result<()> {
     use Exp::*;
-    match exp {
-        Var(v) => v.write_var(buf, opts),
-        Bits(bv) => write_bits(buf, bv),
-        Bits64(bv) => write_bits64(buf, bv.lower_u64(), bv.len()),
-        Enum(e) => {
-            let members = shared_state.type_info.enums.get(&e.enum_id.to_name()).ok_or_else(|| {
-                Error::new(ErrorKind::Other, format!("Failed to get enumeration '{}'", e.enum_id.to_name()))
-            })?;
-            let name = zencode::decode(shared_state.symtab.to_str(members[e.member]));
-            write!(buf, "|{}|", name)
-        }
-        Bool(b) => write!(buf, "{}", b),
-        Eq(lhs, rhs) => write_binop(buf, "=", lhs, rhs, shared_state, opts),
-        Neq(lhs, rhs) => {
-            write!(buf, "(not ")?;
-            write_binop(buf, "=", lhs, rhs, shared_state, opts)?;
-            write!(buf, ")")
-        }
-        And(lhs, rhs) => write_binop(buf, "and", lhs, rhs, shared_state, opts),
-        Or(lhs, rhs) => write_binop(buf, "or", lhs, rhs, shared_state, opts),
-        Not(exp) => write_unop(buf, "not", exp, shared_state, opts),
-        Bvnot(exp) => write_unop(buf, "bvnot", exp, shared_state, opts),
-        Bvand(lhs, rhs) => write_binop(buf, "bvand", lhs, rhs, shared_state, opts),
-        Bvor(lhs, rhs) => write_binop(buf, "bvor", lhs, rhs, shared_state, opts),
-        Bvxor(lhs, rhs) => write_binop(buf, "bvxor", lhs, rhs, shared_state, opts),
-        Bvnand(lhs, rhs) => write_binop(buf, "bvnand", lhs, rhs, shared_state, opts),
-        Bvnor(lhs, rhs) => write_binop(buf, "bvnor", lhs, rhs, shared_state, opts),
-        Bvxnor(lhs, rhs) => write_binop(buf, "bvxnor", lhs, rhs, shared_state, opts),
-        Bvneg(exp) => write_unop(buf, "bvneg", exp, shared_state, opts),
-        Bvadd(lhs, rhs) => write_binop(buf, "bvadd", lhs, rhs, shared_state, opts),
-        Bvsub(lhs, rhs) => write_binop(buf, "bvsub", lhs, rhs, shared_state, opts),
-        Bvmul(lhs, rhs) => write_binop(buf, "bvmul", lhs, rhs, shared_state, opts),
-        Bvudiv(lhs, rhs) => write_binop(buf, "bvudiv", lhs, rhs, shared_state, opts),
-        Bvsdiv(lhs, rhs) => write_binop(buf, "bvsdiv", lhs, rhs, shared_state, opts),
-        Bvurem(lhs, rhs) => write_binop(buf, "bvurem", lhs, rhs, shared_state, opts),
-        Bvsrem(lhs, rhs) => write_binop(buf, "bvsrem", lhs, rhs, shared_state, opts),
-        Bvsmod(lhs, rhs) => write_binop(buf, "bvsmod", lhs, rhs, shared_state, opts),
-        Bvult(lhs, rhs) => write_binop(buf, "bvult", lhs, rhs, shared_state, opts),
-        Bvslt(lhs, rhs) => write_binop(buf, "bvslt", lhs, rhs, shared_state, opts),
-        Bvule(lhs, rhs) => write_binop(buf, "bvule", lhs, rhs, shared_state, opts),
-        Bvsle(lhs, rhs) => write_binop(buf, "bvsle", lhs, rhs, shared_state, opts),
-        Bvuge(lhs, rhs) => write_binop(buf, "bvuge", lhs, rhs, shared_state, opts),
-        Bvsge(lhs, rhs) => write_binop(buf, "bvsge", lhs, rhs, shared_state, opts),
-        Bvugt(lhs, rhs) => write_binop(buf, "bvugt", lhs, rhs, shared_state, opts),
-        Bvsgt(lhs, rhs) => write_binop(buf, "bvsgt", lhs, rhs, shared_state, opts),
-        Extract(i, j, exp) => {
-            write!(buf, "((_ extract {} {}) ", i, j)?;
-            write_exp(buf, exp, shared_state, opts)?;
-            write!(buf, ")")
-        }
-        ZeroExtend(n, exp) => {
-            write!(buf, "((_ zero_extend {}) ", n)?;
-            write_exp(buf, exp, shared_state, opts)?;
-            write!(buf, ")")
-        }
-        SignExtend(n, exp) => {
-            write!(buf, "((_ sign_extend {}) ", n)?;
-            write_exp(buf, exp, shared_state, opts)?;
-            write!(buf, ")")
-        }
-        Bvshl(lhs, rhs) => write_binop(buf, "bvshl", lhs, rhs, shared_state, opts),
-        Bvlshr(lhs, rhs) => write_binop(buf, "bvlshr", lhs, rhs, shared_state, opts),
-        Bvashr(lhs, rhs) => write_binop(buf, "bvashr", lhs, rhs, shared_state, opts),
-        Concat(lhs, rhs) => write_binop(buf, "concat", lhs, rhs, shared_state, opts),
-        Ite(cond, then_exp, else_exp) => {
-            write!(buf, "(ite ")?;
-            write_exp(buf, cond, shared_state, opts)?;
-            write!(buf, " ")?;
-            write_exp(buf, then_exp, shared_state, opts)?;
-            write!(buf, " ")?;
-            write_exp(buf, else_exp, shared_state, opts)?;
-            write!(buf, ")")
-        }
-        App(f, args) => {
-            write!(buf, "({}{}", opts.variable_prefix, f)?;
-            for arg in args {
-                write!(buf, " ")?;
-                write_exp(buf, arg, shared_state, opts)?;
-            }
-            write!(buf, ")")
-        }
-        Select(array, index) => write_binop(buf, "select", array, index, shared_state, opts),
-        Store(array, index, val) => {
-            write!(buf, "(store ")?;
-            write_exp(buf, array, shared_state, opts)?;
-            write!(buf, " ")?;
-            write_exp(buf, index, shared_state, opts)?;
-            write!(buf, " ")?;
-            write_exp(buf, val, shared_state, opts)?;
-            write!(buf, ")")
-        }
-        Distinct(exps) => {
-            write!(buf, "(distinct")?;
-            for exp in exps {
-                write!(buf, " ")?;
-                write_exp(buf, exp, shared_state, opts)?;
-            }
-            write!(buf, ")")
-        }
-        FPConstant(c, ebits, sbits) => {
-            use smtlib::FPConstant::*;
-            write!(buf, "(_ ")?;
-            match c {
-                NaN => write!(buf, "NaN")?,
-                Inf { negative: false } => write!(buf, "+oo")?,
-                Inf { negative: true } => write!(buf, "-oo")?,
-                Zero { negative: false } => write!(buf, "+zero")?,
-                Zero { negative: true } => write!(buf, "-zero")?,
-            }
-            write!(buf, " {} {})", ebits, sbits)
-        }
-        FPRoundingMode(rm) => {
-            use smtlib::FPRoundingMode::*;
-            match rm {
-                RoundNearestTiesToEven => write!(buf, "roundNearestTiesToEven"),
-                RoundNearestTiesToAway => write!(buf, "roundNearestTiesToAway"),
-                RoundTowardPositive => write!(buf, "roundTowardPositive"),
-                RoundTowardNegative => write!(buf, "roundTowardNegative"),
-                RoundTowardZero => write!(buf, "roundTowardZero"),
-            }
-        }
-        FPUnary(op, exp) => {
-            use smtlib::FPUnary::*;
-            write!(buf, "(")?;
-            match op {
-                Abs => write!(buf, "fp.abs ")?,
-                Neg => write!(buf, "fp.neg ")?,
-                IsNormal => write!(buf, "fp.isNormal ")?,
-                IsSubnormal => write!(buf, "fp.isSubnormal ")?,
-                IsZero => write!(buf, "fp.isZero ")?,
-                IsInfinite => write!(buf, "fp.isInfinite ")?,
-                IsNaN => write!(buf, "fp.isNaN ")?,
-                IsNegative => write!(buf, "fp.isNegative ")?,
-                IsPositive => write!(buf, "fp.isPositive ")?,
-                FromIEEE(ebits, sbits) => write!(buf, "(_ to_fp {} {}) ", ebits, sbits)?,
-                ToIEEE(..) => write!(buf, "(_ fp.to_ieee_bv) ")?,
-            }
-            write_exp(buf, exp, shared_state, opts)?;
-            write!(buf, ")")
-        }
-        FPRoundingUnary(op, rm, exp) => {
-            use smtlib::FPRoundingUnary::*;
-            write!(buf, "(")?;
-            match op {
-                Sqrt => write!(buf, "fp.sqrt ")?,
-                RoundToIntegral => write!(buf, "fp.roundToIntegral ")?,
-                Convert(ebits, sbits) => write!(buf, "(_ to_fp {} {}) ", ebits, sbits)?,
-                FromSigned(ebits, sbits) => write!(buf, "(_ to_fp {} {}) ", ebits, sbits)?,
-                FromUnsigned(ebits, sbits) => write!(buf, "(_ to_fp_unsigned {} {}) ", ebits, sbits)?,
-                ToSigned(sz) => write!(buf, "(_ fp.to_sbv {}) ", sz)?,
-                ToUnsigned(sz) => write!(buf, "(_ fp.to_ubv {}) ", sz)?,
-            }
-            write_exp(buf, rm, shared_state, opts)?;
-            write!(buf, " ")?;
-            write_exp(buf, exp, shared_state, opts)?;
-            write!(buf, ")")
-        }
-        FPBinary(op, lhs, rhs) => {
-            use smtlib::FPBinary::*;
-            write!(buf, "(")?;
-            match op {
-                Rem => write!(buf, "fp.rem ")?,
-                Min => write!(buf, "fp.min ")?,
-                Max => write!(buf, "fp.max ")?,
-                Leq => write!(buf, "fp.leq ")?,
-                Lt => write!(buf, "fp.lt ")?,
-                Geq => write!(buf, "fp.geq ")?,
-                Gt => write!(buf, "fp.gt ")?,
-                Eq => write!(buf, "fp.eq ")?,
-            }
-            write_exp(buf, lhs, shared_state, opts)?;
-            write!(buf, " ")?;
-            write_exp(buf, rhs, shared_state, opts)?;
-            write!(buf, ")")
-        }
-        FPRoundingBinary(op, rm, lhs, rhs) => {
-            use smtlib::FPRoundingBinary::*;
-            write!(buf, "(")?;
-            match op {
-                Add => write!(buf, "fp.add ")?,
-                Sub => write!(buf, "fp.sub ")?,
-                Mul => write!(buf, "fp.mul ")?,
-                Div => write!(buf, "fp.div ")?,
-            }
-            write_exp(buf, rm, shared_state, opts)?;
-            write!(buf, " ")?;
-            write_exp(buf, lhs, shared_state, opts)?;
-            write!(buf, " ")?;
-            write_exp(buf, rhs, shared_state, opts)?;
-            write!(buf, ")")
-        }
-        FPfma(rm, x, y, z) => {
-            write!(buf, "(fp.fma ")?;
-            write_exp(buf, rm, shared_state, opts)?;
-            write!(buf, " ")?;
-            write_exp(buf, x, shared_state, opts)?;
-            write!(buf, " ")?;
-            write_exp(buf, y, shared_state, opts)?;
-            write!(buf, " ")?;
-            write_exp(buf, z, shared_state, opts)?;
-            write!(buf, ")")
-        }
+    enum Work<'a, V> {
+        Node(&'a Exp<V>),
+        Text(&'static [u8]),
     }
-}
-
-fn write_unop<B: BV, V: WriteVar>(
-    buf: &mut dyn Write,
-    op: &str,
-    exp: &Exp<V>,
-    shared_state: &SharedState<B>,
-    opts: &WriteOpts,
-) -> std::io::Result<()> {
-    write!(buf, "({} ", op)?;
-    write_exp(buf, exp, shared_state, opts)?;
-    write!(buf, ")")
-}
-
-fn write_binop<B: BV, V: WriteVar>(
-    buf: &mut dyn Write,
-    op: &str,
-    lhs: &Exp<V>,
-    rhs: &Exp<V>,
-    shared_state: &SharedState<B>,
-    opts: &WriteOpts,
-) -> std::io::Result<()> {
-    write!(buf, "({} ", op)?;
-    write_exp(buf, lhs, shared_state, opts)?;
-    write!(buf, " ")?;
-    write_exp(buf, rhs, shared_state, opts)?;
-    write!(buf, ")")
+    let mut pending = vec![Work::Node(exp)];
+    while let Some(work) = pending.pop() {
+        let exp = match work {
+            Work::Node(node) => node,
+            Work::Text(text) => {
+                buf.write_all(text)?;
+                continue;
+            }
+        };
+        match exp {
+            Var(v) => v.write_var(buf, opts),
+            Bits(bv) => write_bits(buf, bv),
+            Bits64(bv) => write_bits64(buf, bv.lower_u64(), bv.len()),
+            Enum(e) => {
+                let members = shared_state.type_info.enums.get(&e.enum_id.to_name()).ok_or_else(|| {
+                    Error::new(ErrorKind::Other, format!("Failed to get enumeration '{}'", e.enum_id.to_name()))
+                })?;
+                let name = zencode::decode(shared_state.symtab.to_str(members[e.member]));
+                write!(buf, "|{}|", name)
+            }
+            Bool(b) => write!(buf, "{}", b),
+            FPConstant(c, ebits, sbits) => {
+                use smtlib::FPConstant::*;
+                write!(buf, "(_ ")?;
+                match c {
+                    NaN => write!(buf, "NaN")?,
+                    Inf { negative: false } => write!(buf, "+oo")?,
+                    Inf { negative: true } => write!(buf, "-oo")?,
+                    Zero { negative: false } => write!(buf, "+zero")?,
+                    Zero { negative: true } => write!(buf, "-zero")?,
+                }
+                write!(buf, " {} {})", ebits, sbits)
+            }
+            FPRoundingMode(rm) => {
+                use smtlib::FPRoundingMode::*;
+                match rm {
+                    RoundNearestTiesToEven => write!(buf, "roundNearestTiesToEven"),
+                    RoundNearestTiesToAway => write!(buf, "roundNearestTiesToAway"),
+                    RoundTowardPositive => write!(buf, "roundTowardPositive"),
+                    RoundTowardNegative => write!(buf, "roundTowardNegative"),
+                    RoundTowardZero => write!(buf, "roundTowardZero"),
+                }
+            }
+            Eq(..) => write!(buf, "(="),
+            And(..) => write!(buf, "(and"),
+            Or(..) => write!(buf, "(or"),
+            Not(..) => write!(buf, "(not"),
+            Bvnot(..) => write!(buf, "(bvnot"),
+            Bvand(..) => write!(buf, "(bvand"),
+            Bvor(..) => write!(buf, "(bvor"),
+            Bvxor(..) => write!(buf, "(bvxor"),
+            Bvnand(..) => write!(buf, "(bvnand"),
+            Bvnor(..) => write!(buf, "(bvnor"),
+            Bvxnor(..) => write!(buf, "(bvxnor"),
+            Bvneg(..) => write!(buf, "(bvneg"),
+            Bvadd(..) => write!(buf, "(bvadd"),
+            Bvsub(..) => write!(buf, "(bvsub"),
+            Bvmul(..) => write!(buf, "(bvmul"),
+            Bvudiv(..) => write!(buf, "(bvudiv"),
+            Bvsdiv(..) => write!(buf, "(bvsdiv"),
+            Bvurem(..) => write!(buf, "(bvurem"),
+            Bvsrem(..) => write!(buf, "(bvsrem"),
+            Bvsmod(..) => write!(buf, "(bvsmod"),
+            Bvult(..) => write!(buf, "(bvult"),
+            Bvslt(..) => write!(buf, "(bvslt"),
+            Bvule(..) => write!(buf, "(bvule"),
+            Bvsle(..) => write!(buf, "(bvsle"),
+            Bvuge(..) => write!(buf, "(bvuge"),
+            Bvsge(..) => write!(buf, "(bvsge"),
+            Bvugt(..) => write!(buf, "(bvugt"),
+            Bvsgt(..) => write!(buf, "(bvsgt"),
+            Bvshl(..) => write!(buf, "(bvshl"),
+            Bvlshr(..) => write!(buf, "(bvlshr"),
+            Bvashr(..) => write!(buf, "(bvashr"),
+            Concat(..) => write!(buf, "(concat"),
+            Select(..) => write!(buf, "(select"),
+            Neq(..) => write!(buf, "(not (="),
+            Ite(..) => write!(buf, "(ite"),
+            Store(..) => write!(buf, "(store"),
+            Distinct(..) => write!(buf, "(distinct"),
+            FPfma(..) => write!(buf, "(fp.fma"),
+            App(f, _) => write!(buf, "({}{}", opts.variable_prefix, f),
+            Extract(i, j, _) => write!(buf, "((_ extract {} {})", i, j),
+            ZeroExtend(n, _) => write!(buf, "((_ zero_extend {})", n),
+            SignExtend(n, _) => write!(buf, "((_ sign_extend {})", n),
+            FPUnary(op, ..) => {
+                use smtlib::FPUnary::*;
+                write!(buf, "(")?;
+                match op {
+                    Abs => write!(buf, "fp.abs"),
+                    Neg => write!(buf, "fp.neg"),
+                    IsNormal => write!(buf, "fp.isNormal"),
+                    IsSubnormal => write!(buf, "fp.isSubnormal"),
+                    IsZero => write!(buf, "fp.isZero"),
+                    IsInfinite => write!(buf, "fp.isInfinite"),
+                    IsNaN => write!(buf, "fp.isNaN"),
+                    IsNegative => write!(buf, "fp.isNegative"),
+                    IsPositive => write!(buf, "fp.isPositive"),
+                    FromIEEE(ebits, sbits) => write!(buf, "(_ to_fp {} {})", ebits, sbits),
+                    ToIEEE(..) => write!(buf, "(_ fp.to_ieee_bv)"),
+                }
+            }
+            FPRoundingUnary(op, ..) => {
+                use smtlib::FPRoundingUnary::*;
+                write!(buf, "(")?;
+                match op {
+                    Sqrt => write!(buf, "fp.sqrt"),
+                    RoundToIntegral => write!(buf, "fp.roundToIntegral"),
+                    Convert(ebits, sbits) => write!(buf, "(_ to_fp {} {})", ebits, sbits),
+                    FromSigned(ebits, sbits) => write!(buf, "(_ to_fp {} {})", ebits, sbits),
+                    FromUnsigned(ebits, sbits) => write!(buf, "(_ to_fp_unsigned {} {})", ebits, sbits),
+                    ToSigned(sz) => write!(buf, "(_ fp.to_sbv {})", sz),
+                    ToUnsigned(sz) => write!(buf, "(_ fp.to_ubv {})", sz),
+                }
+            }
+            FPBinary(op, ..) => {
+                use smtlib::FPBinary::*;
+                write!(buf, "(")?;
+                match op {
+                    Rem => write!(buf, "fp.rem"),
+                    Min => write!(buf, "fp.min"),
+                    Max => write!(buf, "fp.max"),
+                    Leq => write!(buf, "fp.leq"),
+                    Lt => write!(buf, "fp.lt"),
+                    Geq => write!(buf, "fp.geq"),
+                    Gt => write!(buf, "fp.gt"),
+                    Eq => write!(buf, "fp.eq"),
+                }
+            }
+            FPRoundingBinary(op, ..) => {
+                use smtlib::FPRoundingBinary::*;
+                write!(buf, "(")?;
+                match op {
+                    Add => write!(buf, "fp.add"),
+                    Sub => write!(buf, "fp.sub"),
+                    Mul => write!(buf, "fp.mul"),
+                    Div => write!(buf, "fp.div"),
+                }
+            }
+        }?;
+        if matches!(exp, Var(_) | Bits(_) | Bits64(_) | Enum(_) | Bool(_) | FPConstant(..) | FPRoundingMode(_)) {
+            continue;
+        }
+        pending.push(Work::Text(if matches!(exp, Neq(..)) { b"))" } else { b")" }));
+        exp.for_each_child_rev(|child| {
+            pending.push(Work::Node(child));
+            pending.push(Work::Text(b" "));
+        });
+    }
+    Ok(())
 }
 
 pub fn write_events_in_context<B: BV>(
@@ -2062,6 +1903,34 @@ mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
     use crate::source_loc::SourceLoc;
+
+    #[test]
+    fn deep_smtlib_output_preserves_operand_order_and_delimiters() {
+        let shared = SharedState::<B64>::empty(crate::ir::Symtab::new());
+        for ite in [false, true] {
+            let mut exp = Exp::<Sym>::Bool(false);
+            for _ in 0..10_001 {
+                exp = if ite {
+                    Exp::Ite(Box::new(Exp::Bool(true)), Box::new(exp), Box::new(Exp::Bool(false)))
+                } else {
+                    Exp::Or(Box::new(Exp::Bool(true)), Box::new(exp))
+                };
+            }
+            let mut bytes = Vec::new();
+            write_exp(&mut bytes, &exp, &shared, &WriteOpts::default()).unwrap();
+            let function = Sym::from_u32(7);
+            exp.modify(&mut |node| {
+                if matches!(node, Exp::Bool(true)) {
+                    *node = Exp::App(function, vec![Exp::Var(function)]);
+                }
+            });
+            let mut uses = HashMap::new();
+            uses_in_exp(&mut uses, &exp);
+            assert_eq!(uses.get(&function), Some(&(2 * 10_001)));
+            let (open, close) = if ite { ("(ite true ", " false)") } else { ("(or true ", ")") };
+            assert_eq!(String::from_utf8(bytes).unwrap(), open.repeat(10_001) + "false" + &close.repeat(10_001));
+        }
+    }
 
     #[test]
     fn break_forks_simple() {
