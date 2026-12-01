@@ -1,0 +1,3 @@
+(declare-const path_t (_ BitVec 1))
+(declare-const path_x (_ BitVec 1))
+true

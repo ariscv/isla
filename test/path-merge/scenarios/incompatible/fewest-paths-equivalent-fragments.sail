@@ -4,7 +4,7 @@
 // tail_function = "encode_label"
 // tail_function_calls = { off = 4, merged = 2 }
 // inputs = { path_a = 1, path_z = 1, path_w = 1 }
-// merge_concrete_values = false
+// merge_concrete_values = false # 非缺省配置
 // expect_local_rejections = [{ function = "prop", pc = 46, reason = "IncompatibleState" }, { function = "prop", pc = 27, reason = "IncompatibleState" }]
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1

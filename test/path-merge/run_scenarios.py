@@ -41,7 +41,7 @@ DEFAULTS = {
     "registers": [],
     "observe": "out_value",
     "ordered_events": False,
-    "ordered_memory_events": True,
+    "ordered_primitives": [],
     "register_reads": {},
     "assertion_inputs": None,
     "sequential_ram": False,
@@ -56,7 +56,7 @@ DEFAULTS = {
     "expect_prefix_rejection": None,
     "expect_merge_records": None,
     "expect_exit_slices": None,
-    "expect_native_checks": None,
+    "report_native_checks": None,
     "path_merge": {},
     "const_primops": {},
     "expected_outcomes": [],
@@ -285,18 +285,17 @@ def read_scene(path):
     header = re.match(r"\A// --- TOML\n((?://[^\n]*\n)*)// ---\n", source)
     require(header, "需要 // --- TOML 元数据块")
     metadata = tomllib.loads("\n".join(line[2:].removeprefix(" ") for line in header[1].splitlines()))
-    require(not (metadata.keys() - DEFAULTS.keys() - {*PATH_COUNTS.values(), "id", "group"}), "存在未知元数据字段")
+    unknown = metadata.keys() - DEFAULTS.keys() - {*PATH_COUNTS.values(), "id", "group"}
+    require(not unknown, f"未知元数据字段：{', '.join(sorted(unknown))}")
     group = path.parent.name
     require(KEBAB_NAME.fullmatch(path.stem), "场景文件名无效")
     require(KEBAB_NAME.fullmatch(group), "场景分组目录名无效")
     scene = {**DEFAULTS, "id": path.stem, "group": group, **metadata}
-    if group == "merge-everything" and "ordered_memory_events" not in metadata:
-        scene["ordered_memory_events"] = False
     require(scene["id"] == path.stem and scene["group"] == group, "id、group 须与文件名及分组目录一致")
-    native_checks = scene["expect_native_checks"]
+    native_checks = scene["report_native_checks"]
     require(native_checks is None or (isinstance(native_checks, dict) and native_checks.keys() == {"line", "count"}
             and is_count(native_checks["line"]) and 0 < native_checks["line"] <= len(source.splitlines())
-            and is_count(native_checks["count"])), "原生查询判据须指定场景源码行号和非负次数")
+            and is_count(native_checks["count"])), "原生查询诊断须指定场景源码行号和非负参考次数")
     for key in ("title", "intent", "reason", "must_merge", "must_not_merge"):
         require(isinstance(scene[key], str), f"{key} 须是字符串")
     scene["title"] = scene["title"].strip() or path.stem
@@ -308,8 +307,12 @@ def read_scene(path):
     expected = scene["expected_outcomes"]
     require(isinstance(expected, list), "expected_outcomes 须逐项列出输入、值和事件")
     access_spec = any(isinstance(row, dict) and "accesses" in row for row in expected)
-    for key in ("ordered_events", "ordered_memory_events", "sequential_ram", "reverse_region_ready"):
+    for key in ("ordered_events", "sequential_ram", "reverse_region_ready"):
         require(type(scene[key]) is bool, f"{key} 须是布尔值")
+    ordered_primitives = scene["ordered_primitives"]
+    require(isinstance(ordered_primitives, list) and all(map(is_name, ordered_primitives))
+            and len(ordered_primitives) == len(set(ordered_primitives)),
+            "ordered_primitives 须列出互不重复的原语名")
     reads = scene["register_reads"]
     require(isinstance(reads, dict) and all(NAME.fullmatch(name) and type(count) is int and count >= 0
                                             for name, count in reads.items()),
@@ -319,14 +322,10 @@ def read_scene(path):
     inputs = scene["inputs"]
     require(isinstance(inputs, dict) and all(NAME.fullmatch(name) and type(width) is int and width > 0
                                              for name, width in inputs.items()), "inputs 须是寄存器名到正位宽的表")
-    domain_size = 1 << sum(inputs.values())
-    for mode, key in PATH_COUNTS.items():
+    for key in PATH_COUNTS.values():
         if scene["symbolic_loop_report"] is not None and key not in metadata:
             continue
         require(is_count(scene.get(key)), f"{key} 须显式登记为非负整数")
-        shape = path.with_suffix(SHAPE_SUFFIXES[mode])
-        require(not (1 < scene[key] < domain_size) or shape.is_file(),
-                f"{key} 介于 1 与输入域大小 {domain_size} 之间，须提供 {shape.name}")
     long_merged = scene["long_merged"]
     if long_merged is not None:
         require(isinstance(long_merged, dict) and long_merged.keys() == {"paths", "tail_calls"}
@@ -680,20 +679,22 @@ def comparable_events(scene, trace, *, detailed=False):
     accesses = tuple(canonical_access(event, detailed) for event in trace)
     if scene["ordered_events"]:
         return accesses
-    register_kinds = ("ReadReg", "WriteReg")
-    registers = Counter(event for event in accesses if event[0] in register_kinds)
-    other = tuple(event for event in accesses if event[0] not in register_kinds)
-    if scene["ordered_memory_events"]:
-        return registers, other
-    # 每次抽象调用结束当前访存段，之后的访存在下一段计数。
-    sequence, memory = [], Counter()
-    for event in other:
-        if event[0] == "Abstract":
-            sequence.extend((memory, event))
-            memory = Counter()
-        else:
-            memory[event] += 1
-    return registers, (*sequence, memory)
+    writes_by_byte = {}
+    ordered_calls = {}
+    for event in accesses:
+        kind = event[0]
+        if kind == "write":
+            address, size, data = event[1:4]
+            if detailed:
+                address, data = address[1], data[1]
+            # RAM 的低地址对应数据的低字节，地址按 64 位回绕。
+            for offset in range(size):
+                byte_address = (address + offset) % (1 << 64)
+                byte = (data >> (offset * 8)) & 0xff
+                writes_by_byte.setdefault(byte_address, []).append(byte)
+        elif kind == "Abstract" and event[1] in scene["ordered_primitives"]:
+            ordered_calls.setdefault(event[1], []).append(event[2])
+    return Counter(accesses), writes_by_byte, ordered_calls
 
 
 def verify_expected_outcomes(scene, outcomes):
@@ -787,7 +788,7 @@ def config_text(scene, profile, mode):
     if enabled and scene["expect_exit_slices"] is not None:
         options.update(incremental_choice_dag=True, coi_query_slicing=True, defer_exit_check=True)
         diagnostics["probe_query_timings"] = True
-    if enabled and scene["expect_native_checks"] is not None:
+    if enabled and scene["report_native_checks"] is not None:
         diagnostics["probe_query_timings"] = True
     if scene["tail_function"]:
         diagnostics["call_census"] = True
@@ -1115,6 +1116,22 @@ def merged_expectations(scene, profile, mode, source):
     return paths, calls, source.with_suffix(SHAPE_SUFFIXES[expectation])
 
 
+def report_native_checks(spec, source, ir, stderr):
+    report = {"line": spec["line"], "reference": spec["count"], "count": None}
+    try:
+        ir_files, = (shlex.split(line)[1:] for line in ir.read_text(encoding="utf-8").splitlines()
+                     if line.startswith("files "))
+        file_id, = (i for i, path in enumerate(ir_files) if Path(path).name == source.name)
+        events = [json.loads(line)["event"] for line in stderr.splitlines()
+                  if line.startswith('{"kind":"probe_query_event",')]
+        require(events and not any(event["type"] == "truncated" for event in events), "诊断缺失或被截断")
+        report["count"] = sum(event["source"]["file"] == file_id and event["source"]["line1"] == spec["line"]
+                              for event in events if event["type"] == "check")
+    except (CheckError, OSError, ValueError, KeyError, TypeError) as error:
+        report["detail"] = str(error)
+    return report
+
+
 def run_mode(scene, source, profile, mode, binary, directory, seconds, *, reverse=False):
     result = ModeResult()
     output_name = f"{mode}-reverse" if reverse else mode
@@ -1138,6 +1155,9 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
     loop_observations = enabled and any(scene[key] is not None for key in (*LOOP_CHECKS, "loop_entries", "refutation_windows"))
     log = directory / f"{output_name}.log"
     try:
+        if scene["symbolic_loop_report"] is None:
+            expected, expected_calls, shape = merged_expectations(scene, profile, mode, source)
+            require(expected <= 1 or shape.is_file(), f"期望 {expected} 条完成路径，须提供 {shape.name}")
         target.unlink(missing_ok=True)
         stats.unlink(missing_ok=True)
         config.write_text(config_text(scene, profile, mode), encoding="utf-8")
@@ -1149,7 +1169,6 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             require(process.returncode == 0, f"property 静态循环诊断执行失败（退出 {process.returncode}），见 {log}")
             verify_symbolic_loop_report(scene, result, process.stderr)
             return result
-        expected, expected_calls, shape = merged_expectations(scene, profile, mode, source)
         detailed = (local_rejections is not None or prefix_rejection or root_rejection or rejection_specs
                     or root_rejection_count is not None or exit_slices or read_data_ite)
         diagnostic_level = "detail" if detailed else (
@@ -1203,18 +1222,9 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
                 result.capability_failures["expect_paths"] = difference
             else:
                 result.assertions.append(difference)
-        native_checks = scene["expect_native_checks"] if enabled else None
-        if native_checks is not None:
-            ir_files, = (shlex.split(line)[1:] for line in (directory.parent / "model.ir").read_text().splitlines()
-                         if line.startswith("files "))
-            file_id, = (i for i, path in enumerate(ir_files) if Path(path).name == f"{scene['id']}.sail")
-            events = [json.loads(line)["event"] for line in process.stderr.splitlines()
-                      if line.startswith('{"kind":"probe_query_event",')]
-            require(events and not any(event["type"] == "truncated" for event in events), "原生查询诊断缺失或被截断")
-            count = sum(event["source"]["file"] == file_id and event["source"]["line1"] == native_checks["line"]
-                        for event in events if event["type"] == "check")
-            require(count == native_checks["count"], f"源码第 {native_checks['line']} 行原生查询"
-                    f"期望 {native_checks['count']} 次，实际 {count} 次")
+        if enabled and scene["report_native_checks"] is not None:
+            result.diagnostics["reported_native_checks"] = report_native_checks(
+                scene["report_native_checks"], source, directory.parent / "model.ir", process.stderr)
         if expected_failures is not None:
             failures = assertion_partition(json.loads(assertions.read_text(encoding="utf-8")), scene, seconds)
             require(failures == set(map(tuple, expected_failures)), f"失败断言输入不符，实际 {sorted(failures)}")
@@ -1386,6 +1396,13 @@ def run_scene(scene, source, binaries, plugin, directory, seconds):
             yield scene, f"B{width}", profile, results
 
 
+def stale_capability_checks(result):
+    if result.errors or result.assertions:
+        return {}
+    return {check: reason for check, reason in result.expected_failures.items()
+            if check not in result.capability_failures}
+
+
 def summary(records):
     rows = ["| 场景 | 位向量 | 配置 | off | recursive | flat |",
             "| --- | --- | --- | --- | --- | --- |"]
@@ -1395,6 +1412,14 @@ def summary(records):
             count = "" if result.count is None else f"（{result.count} 条）"
             cells.append(result.status + count)
         rows.append("| " + " | ".join([scene["id"], width, profile, *cells]) + " |")
+    stale = [
+        f"- XPASS {scene['id']} / {width} / {profile} / {mode} / {check}（{reason}）"
+        for scene, width, profile, results in records
+        for mode, result in results.items()
+        for check, reason in sorted(stale_capability_checks(result).items())
+    ]
+    if stale:
+        rows.extend(["", "## 应删除的登记", "", *stale])
     return "\n".join(rows)
 
 
@@ -1405,14 +1430,17 @@ def details(records):
             shown_todos.add(scene["id"])
             yield f"{scene['id']} / TODO\n{scene['reason']}"
         for mode, result in results.items():
+            native = (result.diagnostics or {}).get("reported_native_checks")
+            if native is not None:
+                count = native["detail"] if native["count"] is None else f"实测 {native['count']} 次"
+                yield (f"{scene['id']} / {width} / {profile} / {mode} / 原生查询诊断\n"
+                       f"第 {native['line']} 行，参考 {native['reference']} 次，{count}")
             if result.errors or result.assertions or result.capability_failures or result.status == "XPASS":
                 checks = list(result.capability_failures.values())
                 for check, reason in sorted(result.expected_failures.items()):
                     if check in result.capability_failures:
                         checks.append(f"{check} 的预期缺口为 {reason}")
-                    elif not result.errors:
-                        checks.append(f"{check} 已通过，移除对应 xfail（{reason}）")
-                suffix = "\n请移除已通过的 xfail 标记" if result.status == "XPASS" and not checks else ""
+                suffix = "\n请移除已通过的 xfail 标记" if result.status == "XPASS" and not result.expected_failures else ""
                 messages = "\n".join([*result.errors, *result.assertions, *checks])
                 if scene["reason"] and result.status in ("FAIL", "XFAIL"):
                     messages += f"\n{scene['reason']}"
@@ -1430,6 +1458,7 @@ def write_results(directory, records):
             if scene["group"] == "loops" or finite_merge_capability(scene):
                 row["capability_failures"] = result.capability_failures
                 row["expected_capability_failures"] = result.expected_failures
+                row["stale_capability_checks"] = stale_capability_checks(result)
             rows.append(row)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "results.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

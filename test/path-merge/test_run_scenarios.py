@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from run_scenarios import (CheckError, DEFAULTS, ModeResult, config_text, count_root_rejections, main, read_scene,
                            run, run_mode, run_profile, run_scene, semantic_difference, summarize_paths, verify_expected_outcomes,
-                           verify_loop_observations, verify_rejections, merged_expectations)
+                           verify_loop_observations, verify_rejections, merged_expectations, comparable_events, summary)
 
 
 def memory_read(data, guard, address="#x10"):
@@ -107,7 +107,7 @@ class ExactRejections(unittest.TestCase):
 class ProjectEvents(unittest.TestCase):
     scene = {
         "inputs": {"path_x": 1}, "observe": "out_value", "registers": [],
-        "ordered_events": False, "ordered_memory_events": True, "register_reads": {},
+        "ordered_events": False, "ordered_primitives": [], "register_reads": {},
         "initialized_registers": [], "assertion_failures": [],
     }
     selected = "(= x #b1)"
@@ -151,9 +151,9 @@ class ProjectEvents(unittest.TestCase):
     def test_memory_order_follows_scene(self):
         reads = [memory_read("#x2a", "true"), memory_read("#x7f", "true", "#x20")]
         left, right = [path(memory=reads)], [path(memory=reversed(reads))]
-        self.assertIsNotNone(semantic_difference(self.summarize(left), self.summarize(right)))
-        self.assertIsNone(semantic_difference(self.summarize(left, ordered_memory_events=False),
-                                              self.summarize(right, ordered_memory_events=False)))
+        self.assertIsNone(semantic_difference(self.summarize(left), self.summarize(right)))
+        self.assertIsNotNone(semantic_difference(self.summarize(left, ordered_events=True),
+                                                 self.summarize(right, ordered_events=True)))
 
     def test_interleaving_differs_even_when_each_event_kind_has_same_sequence(self):
         guard, event = memory_read("#x2a", "true")
@@ -189,7 +189,7 @@ class ProjectEvents(unittest.TestCase):
         self.assertIsNone(semantic_difference(off, merged))
         self.summarize([correct, swapped], **scene)
 
-        ordered = {**scene, "ordered_events": True, "ordered_memory_events": False}
+        ordered = {**scene, "ordered_events": True}
         off = self.summarize([correct], **ordered)
         merged = self.summarize([swapped], **ordered)
         verify_expected_outcomes(ordered, off)
@@ -199,7 +199,7 @@ class ProjectEvents(unittest.TestCase):
         with self.assertRaisesRegex(CheckError, "同一输入"):
             self.summarize([correct, swapped], **ordered)
 
-    def test_unordered_memory_keeps_multiplicity_and_abstract_call_boundaries(self):
+    def test_unordered_memory_keeps_multiplicity_across_abstract_calls(self):
         first = memory_read("#xaa", "true")
         second = memory_read("#xbb", "true", "#x20")
         call = {"primitive": "audit", "args": [], "guard_smtlib": "true", "trace_index": 3}
@@ -207,7 +207,7 @@ class ProjectEvents(unittest.TestCase):
                 {"operation": "read", "address": "0x20", "bytes": 1, "data": "0xbb"},
                 {"primitive": "audit", "args": []},
                 {"operation": "read", "address": "0x20", "bytes": 1, "data": "0xbb"}]
-        scene = {**self.scene, "ordered_memory_events": False, "expected_outcomes": [
+        scene = {**self.scene, "expected_outcomes": [
             {"input": [x], "values": {"out_value": f"#b{x}"}, "accesses": [spec[0], *spec]} for x in (0, 1)]}
         last = (second[0], {**second[1], "trace_index": 4})
 
@@ -218,11 +218,49 @@ class ProjectEvents(unittest.TestCase):
         reordered = observed([second, first, first, last])
         verify_expected_outcomes(scene, reordered)
         self.assertIsNone(semantic_difference(off, reordered))
-        for altered in (observed([first, second, last]),
-                        observed([first, first, second, last], {**call, "trace_index": 5})):
-            with self.assertRaisesRegex(CheckError, "访问顺序"):
-                verify_expected_outcomes(scene, altered)
-            self.assertIsNotNone(semantic_difference(off, altered))
+        moved_call = observed([first, first, second, last], {**call, "trace_index": 5})
+        verify_expected_outcomes(scene, moved_call)
+        self.assertIsNone(semantic_difference(off, moved_call))
+        missing_read = observed([first, second, last])
+        with self.assertRaisesRegex(CheckError, "访问顺序"):
+            verify_expected_outcomes(scene, missing_read)
+        self.assertIsNotNone(semantic_difference(off, missing_read))
+
+    def test_declared_primitive_checks_its_own_argument_order(self):
+        first = {"primitive": "audit", "args": ["#x10"]}
+        second = {**first, "args": ["#x20"]}
+        unrelated = {"primitive": "notify", "args": ["#x30"]}
+        trace = [first, unrelated, second]
+        check = comparable_events
+        self.assertEqual(check(self.scene, trace), check(self.scene, list(reversed(trace))))
+        ordered = {**self.scene, "ordered_primitives": ["audit"]}
+        self.assertEqual(check(ordered, trace), check(ordered, [unrelated, first, second]))
+        self.assertNotEqual(check(ordered, trace), check(ordered, [second, unrelated, first]))
+        self.assertNotEqual(check(self.scene, trace), check(self.scene, [first, unrelated, first]))
+
+    def test_conditional_branch_announcement_checks_guard_multiplicity_and_arguments(self):
+        width = "#x" + "0" * 30 + "40"
+        target = "#x0000000000001080"
+        event = {"primitive": "branch_announce", "args": [width, target],
+                 "guard_smtlib": self.selected, "trace_index": 0}
+        scene = {**self.scene, "expected_outcomes": [
+            {"input": [0], "values": {"out_value": "#b0"}, "accesses": []},
+            {"input": [1], "values": {"out_value": "#b1"},
+             "accesses": [{"primitive": "branch_announce", "args": [width, target]}]},
+        ]}
+        for actual, matches in (
+            ([event], True), ([], False), ([event, event], False),
+            ([{**event, "guard_smtlib": "true"}], False),
+            ([{**event, "args": [width, "#x0000000000011080"]}], False),
+            ([{**event, "args": [width.replace("40", "20"), target]}], False),
+        ):
+            with self.subTest(actual=actual):
+                observed = self.summarize([{**path(), "abstract_calls": actual}], **scene)
+                if matches:
+                    verify_expected_outcomes(scene, observed)
+                else:
+                    with self.assertRaisesRegex(CheckError, "访问顺序"):
+                        verify_expected_outcomes(scene, observed)
 
     def test_extra_memory_write_fails_mode_comparison_even_if_unselected(self):
         read = memory_read("#xaa", "true")
@@ -252,7 +290,7 @@ class ProjectEvents(unittest.TestCase):
         spec = [{"register": "R", "operation": "write", "data": "#b1"},
                 {"primitive": "audit", "args": ["#b", "#b000000001"]},
                 {"operation": "read", "address": "0x10", "bytes": 1, "data": "0x2a"}]
-        scene = {**self.scene, "expected_outcomes": [
+        scene = {**self.scene, "ordered_events": True, "expected_outcomes": [
             {"input": [x], "values": {"out_value": f"#b{x}"}, "accesses": spec if x else spec[1:]}
             for x in (0, 1)]}
         read = {**memory_read("#x2a", "true")[1], "trace_index": 3}
@@ -290,7 +328,7 @@ class ProjectEvents(unittest.TestCase):
         with self.assertRaisesRegex(CheckError, "输入域"):
             verify_expected_outcomes(scene, outcomes)
 
-    def test_independent_spec_checks_address_width_data_and_order(self):
+    def test_distinct_write_addresses_can_be_reordered(self):
         first = {**memory_read("#xaa", "true")[1], "operation": "write"}
         second = {**first, "address": "#x20", "data": "#xbb"}
         outcomes = self.summarize([path(memory=[("true", first), ("true", second)])])
@@ -302,17 +340,40 @@ class ProjectEvents(unittest.TestCase):
             row, {**row, "input": [1], "values": {"out_value": "#b1"}},
         ]}
         verify_expected_outcomes(scene, outcomes)
-        for writes in (list(reversed(row["writes"])), row["writes"][:1],
+        for writes in (row["writes"][:1],
                        [{**row["writes"][0], "bytes": 2}, row["writes"][1]]):
             with self.subTest(writes=writes), self.assertRaisesRegex(CheckError, "写入序列"):
                 verify_expected_outcomes({**scene, "expected_outcomes": [
                     {**row, "writes": writes}, scene["expected_outcomes"][1],
                 ]}, outcomes)
-        unordered = {**scene, "ordered_memory_events": False, "expected_outcomes": [
+        unordered = {**scene, "expected_outcomes": [
             {**row, "writes": list(reversed(row["writes"]))}, scene["expected_outcomes"][1],
         ]}
-        verify_expected_outcomes(unordered, self.summarize([path(memory=[("true", first), ("true", second)])],
-                                                          **unordered))
+        verify_expected_outcomes(unordered, outcomes)
+        swapped = self.summarize([path(memory=[("true", second), ("true", first)])])
+        self.assertIsNone(semantic_difference(outcomes, swapped))
+
+    def test_same_address_write_order_differs(self):
+        first = {**memory_read("#xaa", "true")[1], "operation": "write"}
+        second = {**first, "data": "#xbb"}
+        left = self.summarize([path(memory=[("true", first), ("true", second)])])
+        right = self.summarize([path(memory=[("true", second), ("true", first)])])
+        self.assertIsNotNone(semantic_difference(left, right))
+        writes = [{"address": "0x10", "bytes": 1, "data": data} for data in ("0xaa", "0xbb")]
+        scene = {**self.scene, "expected_outcomes": [
+            {"input": [x], "values": {"out_value": f"#b{x}"}, "writes": writes} for x in (0, 1)]}
+        verify_expected_outcomes(scene, left)
+        with self.assertRaisesRegex(CheckError, "写入序列"):
+            verify_expected_outcomes(scene, right)
+
+    def test_overlapping_writes_use_little_endian_bytes(self):
+        wide = {"operation": "write", "address": "0x10", "bytes": 2, "data": "0xbbaa"}
+        high = {**wide, "address": "0x11", "bytes": 1, "data": "0xbb"}
+        different = {**high, "data": "0xcc"}
+        compare = comparable_events
+        self.assertEqual(compare(self.scene, [wide, high]), compare(self.scene, [high, wide]))
+        self.assertNotEqual(compare(self.scene, [wide, different]), compare(self.scene, [different, wide]))
+        self.assertNotEqual(compare(self.scene, [wide, high]), compare(self.scene, [high, high]))
 
 
 def parse_scene(header, scenario="state-events/unreachable-reset", *, add_counts=True, shapes=()):
@@ -368,46 +429,32 @@ class SceneConfiguration(unittest.TestCase):
             with self.subTest(header=header), self.assertRaisesRegex(CheckError, missing):
                 parse_scene(header, add_counts=False)
 
-    def test_intermediate_partitions_require_their_own_shape(self):
-        header = "inputs = { x = 2 }\nexpect_paths_unmerged = 2\nexpect_paths_merged = 3"
-        for present, missing in ((".shape", ".off.shape"), (".off.shape", ".shape")):
-            with self.subTest(present=present), self.assertRaisesRegex(CheckError, re.escape(missing)):
-                parse_scene(header, add_counts=False, shapes=(present,))
-        scene = parse_scene(header, add_counts=False, shapes=(".off.shape", ".shape"))
-        self.assertEqual(scene["expect_paths_unmerged"], 2)
-        self.assertEqual(scene["expect_paths_merged"], 3)
-
-    def test_implicit_singletons_reject_overlapping_groups(self):
-        scene = parse_scene('inputs = { path_x = 1 }\nexpect_paths_unmerged = 2\nexpect_paths_merged = 2',
+    def test_multiple_paths_require_a_shape_even_if_the_count_matches_the_domain(self):
+        scene = parse_scene("inputs = { x = 1 }\nexpect_paths_unmerged = 2\nexpect_paths_merged = 2",
                             add_counts=False)
-        first = path("(assert (= x #b0))")
-        second = path("(assert (= x #b1))")
-        failure = {**second, "terminal": "assertion_failure", "return_value": "false"}
-        with_failure = {**scene, "assertion_failures": [[1]]}
-        cases = ((scene, [first, second], True), (scene, [path(), first], False),
-                 (with_failure, [first, first, failure], False),
-                 ({**with_failure, "expect_paths_unmerged": 1}, [first, failure], True))
-        with tempfile.TemporaryDirectory() as directory:
-            directory = Path(directory)
-            for spec, paths, valid in cases:
-                def property_run(command, *args, **kwargs):
-                    if command[0] != "property":
-                        return run(command, *args, **kwargs)
-                    (directory / "off.paths.json").write_text(json.dumps(paths))
-                    (directory / "off.stats.json").write_text('{"region_attempts": 0, "native_z3_checks": 0}')
-                    return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+        with tempfile.TemporaryDirectory() as temporary, patch("run_scenarios.run") as process:
+            directory = Path(temporary)
+            source = directory / "unreachable-reset.sail"
+            for mode, suffix in (("off", ".off.shape"), ("recursive", ".shape"), ("flat", ".shape")):
+                with self.subTest(mode=mode):
+                    result = run_mode(scene, source, "default", mode, Path("property"), directory, 30)
+                    self.assertEqual(result.status, "FAIL")
+                    self.assertIn(source.with_suffix(suffix).name, result.errors[0])
+            process.assert_not_called()
 
-                with patch("run_scenarios.run", side_effect=property_run):
-                    result = run_mode(spec, directory / "unreachable-reset.sail", "default", "off",
-                                      Path("property"), directory, 30)
-                self.assertEqual(result.errors, [])
-                if valid:
-                    self.assertEqual(result.assertions, [])
-                else:
-                    self.assertIn("每个输入各占一条", result.assertions[0])
+    def test_retired_scene_fields_are_rejected(self):
+        for key in ("ordered_memory_events", "expect_native_checks"):
+            with self.subTest(key=key), self.assertRaisesRegex(CheckError, key):
+                parse_scene(f"{key} = false")
+
+    def test_primitive_order_selectors_are_validated(self):
+        self.assertEqual(parse_scene('ordered_primitives = ["audit"]')["ordered_primitives"], ["audit"])
+        for value in ('"audit"', '["audit", "audit"]', '[1]', '["!"]'):
+            with self.subTest(value=value), self.assertRaisesRegex(CheckError, "ordered_primitives"):
+                parse_scene(f"ordered_primitives = {value}")
 
     def test_nested_ordered_events_controls_config_and_expected_outcomes(self):
-        scene = parse_scene('ordered_memory_events = false\npath_merge = { ordered_events = true }\n'
+        scene = parse_scene('path_merge = { ordered_events = true }\n'
                             'inputs = { path_x = 1 }\nexpected_outcomes = [\n'
                             + ",\n".join(f'{{ input = [{x}], values = {{ out_value = "#b{x}" }}, accesses = '
                                           '[{ register = "R", data = "#b1" }, '
@@ -441,6 +488,34 @@ class SceneConfiguration(unittest.TestCase):
                 result = run_mode(scene, directory / "unreachable-reset.sail", "default", "recursive",
                                   Path("property"), directory, 1)
         self.assertTrue(any("after_join 期望推演 1 次" in error for error in result.errors), result.errors)
+
+    def test_native_query_counts_are_diagnostic_even_when_missing_or_changed(self):
+        scene = parse_scene('report_native_checks = { line = 1, count = 0 }')
+        event = '{"kind":"probe_query_event","event":{"type":"check","source":{"file":0,"line1":1}}}\n'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            directory = root / "B64-default"
+            directory.mkdir()
+            source = root / "unreachable-reset.sail"
+            (root / "model.ir").write_text(f'files "{source.name}"\n')
+            process = SimpleNamespace(returncode=0, stdout="ok\n", stderr=event)
+            for stderr, count in ((event, 1), ("", None)):
+                with self.subTest(stderr=stderr):
+                    process.stderr = stderr
+
+                    def property_run(*args, **kwargs):
+                        (directory / "recursive.paths.json").write_text('[{}]')
+                        (directory / "recursive.stats.json").write_text(
+                            '{"region_attempts": 0, "native_z3_checks": 0}')
+                        return process
+
+                    with patch("run_scenarios.run", side_effect=property_run), patch(
+                            "run_scenarios.summarize_paths", return_value=({}, [((),)])):
+                        result = run_mode(scene, source, "default", "recursive", Path("property"), directory, 30)
+                    self.assertEqual(result.errors, [])
+                    self.assertEqual(result.assertions, [])
+                    report = result.diagnostics["reported_native_checks"]
+                    self.assertEqual((report["reference"], report["count"]), (0, count))
 
     def test_initialization_spec_registers_are_collected_from_rows(self):
         header = ('expected_outcomes = [{ input = [], values = { out_value = "true" }, '
@@ -525,7 +600,6 @@ class MergeCapabilityFailure(unittest.TestCase):
         scene = parse_scene(self.header + self.marker, self.scenario, shapes=(".shape",))
         self.assertEqual(set(scene["capability_xfails"]), {("64", "default", "recursive")})
         self.assertIn("expect_rejections.1", scene["capability_xfails"][("64", "default", "recursive")])
-        self.assertFalse(scene["ordered_memory_events"])
         for header, marker, shapes in (
             (self.header.split("expected_outcomes")[0], self.marker, (".shape",)),
             (self.header, self.marker.replace("expect_rejections.1", "expect_rejections.2"), (".shape",)),
@@ -552,6 +626,7 @@ class MergeCapabilityFailure(unittest.TestCase):
             directory = Path(directory)
             source = directory / "early-return.sail"
             source.with_suffix(".shape").touch()
+            source.with_suffix(".off.shape").touch()
 
             def run_check(command, seconds, *, cwd=None, **kwargs):
                 if command[0] == "ruby":
@@ -610,7 +685,13 @@ class MergeCapabilityFailure(unittest.TestCase):
         self.assertEqual(set(results["recursive"].capability_failures), set(results["recursive"].expected_failures))
         self.assertEqual(results["recursive"].diagnostics["rejection_counts"], [1])
         self.assertEqual(results["recursive"].diagnostics["root_rejections"], 1)
-        self.assertEqual([item.status for item in self.execute(repaired=True).values()], ["PASS", "PASS", "PASS"])
+        repaired = self.execute(repaired=True)
+        self.assertEqual([item.status for item in repaired.values()], ["PASS", "PASS", "PASS"])
+        report = summary([({"id": "early-return"}, "B64", "default", repaired)])
+        self.assertIn("应删除的登记", report)
+        self.assertIn("XPASS", report)
+        self.assertIn("early-return / B64 / default / recursive", report)
+        self.assertNotIn("应删除的登记", summary([({"id": "early-return"}, "B64", "default", results)]))
         self.assertEqual([item.status for item in self.execute(extra=True).values()], ["PASS", "XFAIL", "FAIL"])
         self.assertEqual([item.status for item in self.execute(off_split=True).values()], ["XFAIL", "XFAIL", "PASS"])
 

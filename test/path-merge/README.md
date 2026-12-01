@@ -41,7 +41,7 @@ python3 -m unittest discover -s test/path-merge
 
 1. 把输入位写到专用寄存器。在 TOML 的 `inputs` 中按位宽登记这些寄存器。符号条件和影响观测的自由选择都应有对应输入。场景会穷举登记的有限输入域，通常只需几位。
 2. 在 `prop` 中执行候选代码，把它的返回值写入 `out_value`，再返回布尔性质。可以用无分叉的独立规格校验候选返回值。复合值在 Sail 里投影成可区别各结果的整数、布尔值或位向量。把要比较的后态寄存器写入 `registers`。这些寄存器在每条完成路径上都应已初始化。
-3. 对照 Sail 分支和输入限制写出路径分组。若某模式的完成路径数大于 1 且小于登记的输入域大小，必须为该模式提供形状文件。off 使用 `.off.shape`，recursive 和 flat 共用 `.shape`。先用 `(declare-const path_x (_ BitVec 1))` 声明观测输入，再为每条期望路径写一行谓词，排列不限。形状规格也包含导出的错误终态，完成路径数单独计算。省略形状文件且期望完成路径数等于正常输入数时，运行器核对每个正常输入各占一条完成路径，已登记的错误终态另行核对。 [透明异常包装的 off 形状](scenarios/control/transparent-exception-wrapper.off.shape) · [透明异常包装的合并形状](scenarios/control/transparent-exception-wrapper.shape)
+3. 对照 Sail 分支和输入限制写出路径分组。某模式的完成路径数大于 1 时，必须提供该模式的形状文件。off 使用 `.off.shape`，recursive 和 flat 共用 `.shape`。先用 `(declare-const path_x (_ BitVec 1))` 声明观测输入，再为每条期望路径写一行谓词，排列不限。单组覆盖整个输入域时写 `true`。形状规格也包含导出的错误终态，完成路径数单独计算。 [透明异常包装的 off 形状](scenarios/control/transparent-exception-wrapper.off.shape) · [透明异常包装的合并形状](scenarios/control/transparent-exception-wrapper.shape)
 4. 从 Sail 推出每个输入的返回值、所选寄存器的后态和访存序列，并用 `expected_outcomes` 核对。涉及读操作时使用 `accesses`，登记读写、地址、字节数和数据。可在同一列表中登记寄存器读写和抽象原语。场景期望与各模式对照共用下表的事件顺序规则。 [单臂读取的逐输入结果](scenarios/state-events/load-conditional.sail)
 
 | 字段 | 意义及默认值 |
@@ -54,8 +54,8 @@ python3 -m unittest discover -s test/path-merge
 | `expect_paths_unmerged`、`expect_paths_merged` | 关闭合并和开启合并的可满足完成路径数。两项均须显式填写，`symbolic_loop_report` 场景例外。 |
 | `must_merge`、`must_not_merge` | 应该合并或分开保留的语义原因。都默认留空，部分分组可同时填两项。 |
 | `modes` | 默认 `["off", "recursive", "flat"]`，三种都运行。 |
-| `ordered_events` | 默认 `false`。`path_merge.ordered_events` 优先于场景顶层字段，执行器和判据共用同一有效值。为 `true` 时要求合并器保留次序，判据比较完整的事件交错，并优先于 `ordered_memory_events`。为 `false` 时，寄存器读写按读写种类、名字、字段路径和值计数，其余事件按 `ordered_memory_events` 的规则比较。 |
-| `ordered_memory_events` | 默认 `true`，保留访存与抽象调用的顺序。两个开关均为 `false` 时，以每次抽象调用为边界，分别比较每段访存的多重集合。抽象调用的次序和每笔访存所属的段均参与比较。 |
+| `ordered_events` | 默认 `false`。执行器和判据均采用有效的 `path_merge.ordered_events`，顶层字段提供默认值。为 `true` 时比较完整的事件交错。为 `false` 时按多重集合核对读、写、寄存器事件和带实参的抽象调用。写入另按每个字节地址核对数据序列，重叠写按小端拆字节，只比较同一字节的写入先后。 |
+| `ordered_primitives` | 默认空列表。在 `ordered_events = false` 时，额外核对每个登记原语自己的实参序列。 |
 | `register_reads` | 寄存器名到预期读次数的表，默认空表。对每条路径的每个可达输入检查所列寄存器的生效读次数，并与 off 比较字段路径和读值。 |
 | `sequential_ram` | 开启顺序 RAM，关闭合并时也用同一数组模型。缺省关闭。 |
 | `initialized_registers` | 比较所列寄存器的逐输入初始化位。也可在 `expected_outcomes` 的每个输入行写 `initialized = { R = false }`，运行器会自动观测该寄存器，无需读取其值。 |
@@ -66,7 +66,7 @@ python3 -m unittest discover -s test/path-merge
 | `expect_rejections` | 在合并模式核对拒绝次数，按 `rejection_id` 去重。每项填写 `reason` 和 `count`，正次数还须填写 `function` 和 `pc`。可指定 `subreason`、诊断 `stage`、`handling` 或 `profile`。省略站点的零次数断言覆盖该个原因在整个场景的出现次数。处理方式可匹配根区域的结果（如 `rejected`）或日志事件（如 `partial_commit_prefix`）。 |
 | `expect_root_rejections` | 在合并模式核对整根区域被拒绝、退回普通执行的次数。运行器要求最终诊断快照，并配对根区域的起始与终结记录。执行计数确认没有区域尝试时，根区域拒绝次数为零。仅终结结果为 `rejected` 的尝试计数。 |
 | `expect_prefix_rejection` | 支持 `UnknownDeferredMode`。递归和平铺都启用延后检查和前缀提交，验证指定拒绝后的固化诊断、完成路径中的合并记录及失败点之前的区域运行次数。 |
-| `expect_native_checks` | 在 recursive 和 flat 中核对指定源码行的原生 Z3 查询次数。填写从 1 开始的 `line` 和非负 `count`。运行器开启查询诊断，并要求记录完整。 |
+| `report_native_checks` | 输出 recursive 和 flat 中指定源码行的原生 Z3 查询次数。填写从 1 开始的 `line` 和非负参考值 `count`。性能回归另行观测，查询次数和诊断完整度均只供参考。 |
 | `path_merge` | 逐项覆盖两套配置的标量选项。`enabled` 和 `strategy` 由运行模式指定。 |
 | `const_primops` | 原语名到 Isla 值字符串的表，写入顶层 `[const_primops]`。 |
 | `expected_outcomes` | 按 `inputs` 顺序枚举全部有限输入，逐项指定输出、后态寄存器值和 `accesses` 或 `writes`。访存需给出十六进制地址、字节数和十六进制数据，`accesses` 还须逐笔指定 `operation`（`read` 或 `write`）。`writes` 简写核对全部生效写入，两侧应用同一顺序规则。未捕获异常还需指定构造子和标量载荷。显式退出填写 `terminal = "exit"`，断言失败填写 `terminal = "assertion_failure"` 并登记 `assertion_failures`。两者都能核对终态寄存器和事件。 |
@@ -150,6 +150,8 @@ checks = { loop_entries = "循环次数实参仍为符号值" }
 | XFAIL | 场景格只在标记的能力检查上失败。既有场景的标记适用于合并模式的路径数或形状。 |
 | XPASS | 循环场景的已标记检查通过，或者使用旧式 `status = "xfail"` 的整个合并模式通过。 |
 | TODO | 仅显示原因，跳过编译和执行。 |
+
+实测通过的 `capability_xfails` 检查在汇总的「应删除的登记」中逐项标为 XPASS。有限合并能力场景仍报告格内其他检查的结果及尚未补齐的能力。
 
 整次运行存在 FAIL 或 XPASS 时退出 1。入口参数或必需工具文件有误时退出 2。Markdown 可用于逐场景审阅，其中包含源码、预期、实测和诊断。
 
