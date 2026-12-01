@@ -443,7 +443,12 @@ def read_scene(path):
                 fields = {"address", "bytes", "data"}
                 if access_spec:
                     fields.add("operation")
-                require(event.keys() == fields and (not access_spec or event["operation"] in ("read", "write"))
+                attributes = {"kind", "tag", "exclusive", "ifetch", "region"}
+                require(fields <= event.keys() <= fields | attributes
+                        and all(isinstance(event.get(k, ""), str) for k in ("kind", "region"))
+                        and ("tag" not in event or valid_scalar(event["tag"]))
+                        and all(type(event.get(k, False)) is bool for k in ("exclusive", "ifetch"))
+                        and (not access_spec or event["operation"] in ("read", "write"))
                         and valid_hex(event["address"]) and valid_hex(event["data"])
                         and type(event["bytes"]) is int and event["bytes"] > 0
                         and int(event["data"], 16) < 1 << (8 * event["bytes"]),
@@ -784,12 +789,16 @@ def canonical_access(event, detailed):
     if kind == "Abstract":
         return (kind, name, tuple(map(scalar, event["args"])))
     address, data = (event[key] for key in ("address", "data"))
+    tag = event.get("tag")
+    memory_kind = event.get("kind", "()")
+    attributes = (None if tag is None else scalar(tag), "()" if memory_kind == "(_ unit)" else memory_kind,
+                  event.get("exclusive", False), event.get("ifetch", False), event.get("region", "default"))
+    if data.startswith("#"):
+        require(scalar(data)[0] == 8 * event["bytes"], "访存数据位宽与字节数不符")
     if detailed:
-        tag = event["tag"]
-        return (kind, scalar(address), event["bytes"], scalar(data), None if tag is None else scalar(tag),
-                event["kind"], event["exclusive"], event["ifetch"], event["region"])
+        return (kind, scalar(address), event["bytes"], scalar(data), *attributes)
     return (kind, bits(address) if address.startswith("#") else int(address, 16), event["bytes"],
-            bits(data) if data.startswith("#") else int(data, 16))
+            bits(data) if data.startswith("#") else int(data, 16), *attributes)
 
 
 def comparable_events(scene, trace, *, detailed=False):
@@ -826,12 +835,6 @@ def verify_expected_outcomes(scene, outcomes):
             f"规格与执行的输入域不同，缺少 {sorted(expected.keys() - outcomes.keys())}，"
             f"多出 {sorted(outcomes.keys() - expected.keys())}")
     selected = selected_accesses(scene)
-    memory = {("write", None)}
-    if any("accesses" in row for row in expected.values()):
-        memory.add(("read", None))
-        selected.update(memory)
-        selected.update(("Abstract", event["primitive"]) for outcome in outcomes.values()
-                        for event in outcome["事件"].trace if "primitive" in event)
     for inputs, row in expected.items():
         outcome = outcomes[inputs]
         exception = row.get("exception")
@@ -854,12 +857,12 @@ def verify_expected_outcomes(scene, outcomes):
             require(actual == str(initialized).lower(),
                     f"输入 {inputs} 的 {name} 的初始化状态期望 {initialized}，实际 {actual}")
         trace = outcome["事件"].trace
+        actual = comparable_events(scene, (event for event in trace
+                                           if "register" not in event or access_kind(event) in selected))
         if "accesses" in row:
-            actual = comparable_events(scene, (event for event in trace if access_kind(event) in selected))
             expected_events = comparable_events(scene, row["accesses"])
             label = "访问顺序与次数"
         else:
-            actual = comparable_events(scene, (event for event in trace if access_kind(event) in memory))
             expected_events = comparable_events(scene, ({**write, "operation": "write"} for write in row["writes"]))
             label = "写入序列与次数"
         require(actual == expected_events, f"输入 {inputs} 的{label}期望 {expected_events}，实际 {actual}")

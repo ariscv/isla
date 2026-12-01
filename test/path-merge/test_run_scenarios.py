@@ -20,7 +20,7 @@ def memory_read(data, guard, address="#x10"):
     return guard, {
         "operation": "read", "kind": "()", "address": address, "bytes": 1,
         "data": data, "tag": None, "exclusive": False, "ifetch": False,
-        "region": "symbolic",
+        "region": "default",
     }
 
 
@@ -260,6 +260,22 @@ class ProjectEvents(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(CheckError, "访问顺序"):
                         verify_expected_outcomes(scene, observed)
+
+    def test_default_ram_kind_and_flags_are_checked_against_sail(self):
+        guard, read = memory_read("#xaa", "true")
+        scene = {**self.scene, "expected_outcomes": [
+            {"input": [x], "values": {"out_value": f"#b{x}"}, "accesses": [
+                {"operation": "read", "address": "0x10", "bytes": 1, "data": "0xaa"}]} for x in (0, 1)]}
+        for change in ({"kind": "device"}, {"tag": "#b0"}, {"exclusive": True}, {"ifetch": True}):
+            observed = self.summarize([path(memory=[(guard, {**read, **change})])], **scene)
+            with self.subTest(change=change), self.assertRaises(CheckError):
+                verify_expected_outcomes(scene, observed)
+
+    def test_empty_writes_spec_detects_an_extra_read(self):
+        scene = {**self.scene, "expected_outcomes": [
+            {"input": [x], "values": {"out_value": f"#b{x}"}, "writes": []} for x in (0, 1)]}
+        with self.assertRaises(CheckError):
+            verify_expected_outcomes(scene, self.summarize([path(memory=[memory_read("#xaa", "true")])]))
 
     def test_extra_memory_write_fails_spec_and_mode_comparison(self):
         read = memory_read("#xaa", "true")
