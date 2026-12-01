@@ -672,7 +672,7 @@ pub(super) fn proven_bit_index<B: BV>(bits: &Val<B>, index: &Val<B>, solver: &So
 
 /// 其余原语在执行前走同一个位宽具体化入口，包括字符串、RAM 和宿主向量。
 pub(crate) fn supports_unary<B: BV>(f: Unary<B>) -> bool {
-    [length::<B> as Unary<B>, not_bits, sail_unsigned, sail_signed]
+    [length::<B> as Unary<B>, not_bits, sail_unsigned, sail_signed, string_of_bits, decimal_string_of_bits]
         .iter()
         .any(|&candidate| std::ptr::fn_addr_eq(f, candidate))
 }

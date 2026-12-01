@@ -1,6 +1,6 @@
 // --- TOML
 // title = "格式化需要完整的具体值候选"
-// intent = "x=1 时按 y 格式化 12 或 13 位零，并与 12 位零的字符串比较。两种长度产生不同的返回值。"
+// intent = "原先宽度具体化缺候选，现在格式化保留长度和数据。x=1 时按 y 格式化 12 或 13 位零，并与 12 位零的字符串比较。两种长度产生不同的返回值。"
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
@@ -13,22 +13,6 @@
 //   { input = [1, 0], values = { out_value = "#xb2" }, accesses = [] },
 //   { input = [1, 1], values = { out_value = "#xc3" }, accesses = [] },
 // ]
-// [[capability_xfails]]
-// mode = "recursive"
-// profile = "default"
-// checks = { "expect_rejections.2" = "动态宽度格式化回退后才按候选执行。" }
-// [[capability_xfails]]
-// mode = "flat"
-// profile = "default"
-// checks = { "expect_rejections.2" = "动态宽度格式化回退后才按候选执行。" }
-// [[capability_xfails]]
-// mode = "recursive"
-// profile = "long"
-// checks = { expect_paths = "延后认证缺少宽度候选，保留三条路径。", shape = "外臂和两种宽度分别到达公共尾段。", tail_function = "格式化以后没有在公共尾段前合回。", "expect_rejections.1" = "延后认证未能列出两个可行宽度。" }
-// [[capability_xfails]]
-// mode = "flat"
-// profile = "long"
-// checks = { expect_paths = "延后认证缺少宽度候选，保留三条路径。", shape = "外臂和两种宽度分别到达公共尾段。", tail_function = "格式化以后没有在公共尾段前合回。", "expect_rejections.1" = "延后认证未能列出两个可行宽度。" }
 // ---
 // 此前通用配置需回退并拆分，长跑配置缺少有限域候选而拒绝。12 和 13 两种宽度都须处理并合回。
 default Order dec

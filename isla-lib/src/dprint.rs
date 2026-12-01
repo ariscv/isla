@@ -272,6 +272,7 @@ impl<B: BV> Val<B> {
                     .collect();
                 format!("{}[{}]", indent_str, parts.join(", "))
             }
+            Val::FormattedString(..) | Val::StringConcat(_) => format!("{self:?}"),
             Val::String(s) => format!("{}\"{}\"", indent_str, s),
             Val::Unit => format!("{}()", indent_str),
             Val::OverlayVector(vector) => format!("{indent_str}{vector:?}"),
@@ -460,7 +461,7 @@ impl<B: BV> Val<B> {
             Bool(_) => "Bool".to_string(),
             Bits(_) => "Bits".to_string(),
             MixedBits(_) => "MixedBits".to_string(),
-            String(_) => "String".to_string(),
+            FormattedString(..) | StringConcat(_) | String(_) => "String".to_string(),
             Enum(_) => "Enum".to_string(),
             Unit => "Unit".to_string(),
             List(_) => "List".to_string(),

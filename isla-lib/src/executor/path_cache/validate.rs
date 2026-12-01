@@ -529,6 +529,16 @@ impl<B: BV> Validator<'_, B> {
                 self.value(&values.1);
             }
             Val::SymBits { data, len, cap } => self.reject_sym_bits(*data, *len, *cap),
+            Val::StringConcat(parts) => {
+                self.value(&parts.0);
+                self.value(&parts.1);
+            }
+            Val::FormattedString(_, s, _, len) => {
+                self.constant(*s);
+                if let Some(len) = len {
+                    self.constant(*len);
+                }
+            }
             Val::Symbolic(s) => self.constant(*s),
             Val::MixedBits(parts) => {
                 for p in parts {

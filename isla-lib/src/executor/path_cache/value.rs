@@ -51,6 +51,8 @@ pub enum Val<B> {
         len: u32,
         cap: u32,
     },
+    FormattedString(crate::ir::TextFormat, u32, u32, Option<u32>),
+    StringConcat(Box<(Val<B>, Val<B>)>),
 }
 impl<B> Val<B> {
     pub(super) fn legacy_sym_bits(&self) -> Option<(u32, u32, u32)> {
@@ -75,6 +77,10 @@ impl<B> From<crate::ir::Val<B>> for Val<B> {
             crate::ir::Val::Bool(field0) => Val::Bool(field0),
             crate::ir::Val::Bits(field0) => Val::Bits(field0),
             crate::ir::Val::MixedBits(field0) => Val::MixedBits(field0.into_iter().map(|item| (item).into()).collect()),
+            crate::ir::Val::FormattedString(fmt, sym, width, len) => {
+                Val::FormattedString(fmt, sym.id, width, len.map(|s| s.id))
+            }
+            crate::ir::Val::StringConcat(parts) => Val::StringConcat(Box::new((parts.0.into(), parts.1.into()))),
             crate::ir::Val::String(field0) => Val::String(field0),
             crate::ir::Val::Unit => Val::Unit,
             crate::ir::Val::OverlayVector(_) => panic!("路径缓存只能接收已展开的向量"),
@@ -111,6 +117,13 @@ impl<B> From<Val<B>> for crate::ir::Val<B> {
             Val::Bool(field0) => crate::ir::Val::Bool(field0),
             Val::Bits(field0) => crate::ir::Val::Bits(field0),
             Val::MixedBits(field0) => crate::ir::Val::MixedBits(field0.into_iter().map(|item| (item).into()).collect()),
+            Val::FormattedString(fmt, sym, width, len) => crate::ir::Val::FormattedString(
+                fmt,
+                crate::smt::Sym::from_u32(sym),
+                width,
+                len.map(crate::smt::Sym::from_u32),
+            ),
+            Val::StringConcat(parts) => crate::ir::Val::StringConcat(Box::new((parts.0.into(), parts.1.into()))),
             Val::String(field0) => crate::ir::Val::String(field0),
             Val::Unit => crate::ir::Val::Unit,
             Val::Vector(field0) => crate::ir::Val::Vector(field0.into_iter().map(|item| (item).into()).collect()),

@@ -265,15 +265,6 @@
 //   { input = [254], values = { out_value = "#xfe", formatted_match = "false" }, accesses = [] },
 //   { input = [255], values = { out_value = "#xff", formatted_match = "false" }, accesses = [] },
 // ]
-// [[capability_xfails]]
-// mode = "off"
-// checks = { expect_paths = "格式化按 256 个可行位型逐值拆分路径。", shape = "每个格式化输入单独到达打印和比较。", tail_function = "格式化后的逐值路径各执行一次尾段。" }
-// [[capability_xfails]]
-// mode = "recursive"
-// checks = { expect_paths = "格式化按 256 个可行位型逐值拆分路径。", shape = "每个格式化输入单独到达打印和比较。", tail_function = "格式化后的逐值路径各执行一次尾段。" }
-// [[capability_xfails]]
-// mode = "flat"
-// checks = { expect_paths = "格式化按 256 个可行位型逐值拆分路径。", shape = "每个格式化输入单独到达打印和比较。", tail_function = "格式化后的逐值路径各执行一次尾段。" }
 // ---
 default Order dec
 $include <prelude.sail>
