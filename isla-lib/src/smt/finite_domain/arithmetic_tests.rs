@@ -1,4 +1,4 @@
-use super::arithmetic::JOINT_ORDINARY_VISITS;
+use super::arithmetic::{GUARD_DECLARATION_VISITS, JOINT_ORDINARY_VISITS};
 use super::*;
 use crate::bitvector::b64::B64;
 use Exp::*;
@@ -24,6 +24,30 @@ fn numeric(domain: FiniteDomain) -> Vec<u64> {
         .collect();
     values.sort_unstable();
     values
+}
+
+#[test]
+fn choice_guard_does_not_scan_earlier_boolean_declarations() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let first = solver.declare_const(Ty::Bool, info);
+    let alias = solver.define_const(Var(first), info);
+    for _ in 0..256 {
+        solver.declare_const(Ty::Bool, info);
+    }
+    let queries = test_query_count();
+    for (guard, visits) in [(Var(alias), 2), (Not(Box::new(Var(alias))), 0)] {
+        let choice = Ite(Box::new(guard), Box::new(integer(1)), Box::new(integer(2)));
+        let impossible = Eq(Box::new(choice.clone()), Box::new(integer(3)));
+        let possible = Eq(Box::new(choice), Box::new(integer(1)));
+        GUARD_DECLARATION_VISITS.set(0);
+        assert!(solver.finite_domain_predicate_impossible(&impossible));
+        assert!(!solver.finite_domain_predicate_impossible(&possible));
+        assert_eq!(GUARD_DECLARATION_VISITS.get(), visits);
+    }
+    assert_eq!(test_query_count(), queries);
 }
 
 #[test]
