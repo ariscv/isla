@@ -12,12 +12,6 @@
 //   { input = [0], values = { out_value = "#xa1", R = "#xa1", S = "#xb2" }, accesses = [{ register = "R", operation = "write", data = "#xa1" }, { register = "S", operation = "write", data = "#xb2" }, { register = "R", data = "#xa1" }] },
 //   { input = [1], values = { out_value = "#xb2", R = "#xa1", S = "#xb2" }, accesses = [{ register = "R", operation = "write", data = "#xa1" }, { register = "S", operation = "write", data = "#xb2" }, { register = "S", data = "#xb2" }] },
 // ]
-// [[capability_xfails]]
-// mode = "recursive"
-// checks = { expect_paths = "不同引用仍分开交付", shape = "引用选择的两侧仍由不同路径覆盖", tail_function = "按引用分别进入尾段", "expect_rejections.1" = "不同寄存器引用仍触发 IncompatibleState" }
-// [[capability_xfails]]
-// mode = "flat"
-// checks = { expect_paths = "不同引用仍分开交付", shape = "引用选择的两侧仍由不同路径覆盖", tail_function = "按引用分别进入尾段", "expect_rejections.1" = "不同寄存器引用仍触发 IncompatibleState" }
 // ---
 default Order dec
 $include <prelude.sail>

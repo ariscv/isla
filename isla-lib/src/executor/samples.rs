@@ -87,7 +87,9 @@ fn materialized<B: BV>(value: &Val<B>, model: &mut Model<B>, shared: &SharedStat
                 values.iter().map(|value| materialized(value, model, shared)).collect::<Result<Vec<_>, _>>()?;
             Ok(if matches!(value, Val::Vector(_)) { json!({"vector":values}) } else { json!({"list":values}) })
         }
-        Val::SymbolicCtor(..) | Val::SymBits { .. } => materialized(&model.get_val(value)?, model, shared),
+        Val::SymbolicCtor(..) | Val::SymBits { .. } | Val::VectorPrefix { .. } => {
+            materialized(&model.get_val(value)?, model, shared)
+        }
         Val::Guarded(guard, values) => {
             let selected = model.select_guarded(*guard, values)?;
             materialized(selected, model, shared)
@@ -256,6 +258,20 @@ fn equal<B: BV>(
             for (name, value) in fields {
                 let key = zencode::decode(shared.symtab.to_str(*name));
                 condition = Exp::And(Box::new(condition), Box::new(equal(value, &values[&key], shared, solver)?));
+            }
+            return Ok(condition);
+        }
+        Val::VectorPrefix { len, slots } => {
+            let Some(values) = right.get("vector").and_then(serde_json::Value::as_array) else {
+                return Ok(Exp::Bool(false));
+            };
+            if values.len() > slots.len() {
+                return Ok(Exp::Bool(false));
+            }
+            let mut condition =
+                Exp::Eq(Box::new(Exp::Var(*len)), Box::new(crate::primop_util::smt_i128(values.len() as i128)));
+            for (slot, value) in slots.iter().zip(values) {
+                condition = Exp::And(Box::new(condition), Box::new(equal(slot, value, shared, solver)?));
             }
             return Ok(condition);
         }

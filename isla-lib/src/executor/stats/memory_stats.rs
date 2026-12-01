@@ -202,7 +202,7 @@ pub fn value_heap_bytes<B: BV>(value: &Val<B>) -> usize {
                 + v.writes.capacity() * size_of::<crate::ir::VectorWrite<B>>()
                 + v.writes.iter().map(|write| value_heap_bytes(&write.value)).sum::<usize>()
         }
-        Val::Vector(v) | Val::List(v) => {
+        Val::Vector(v) | Val::List(v) | Val::VectorPrefix { slots: v, .. } => {
             v.capacity() * size_of::<Val<B>>() + v.iter().map(value_heap_bytes).sum::<usize>()
         }
         Val::Struct(v) | Val::SymbolicCtor(_, v) => {

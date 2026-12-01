@@ -16,12 +16,6 @@
 //   { input = [2], values = { out_value = "#xc3", A = "#x55" }, accesses = [{ register = "A", operation = "write", data = "#x55" }] },
 //   { input = [3], values = { out_value = "#x00", A = "#xd4" }, accesses = [{ register = "A", operation = "write", data = "#x55" }, { register = "A", operation = "write", data = "#xd4" }], terminal = "exit" },
 // ]
-// [[capability_xfails]]
-// mode = "recursive"
-// checks = { expect_paths = "三个正常臂仍分别交付", shape = "正常输入各保留独立守卫", tail_function = "被拒区域试探及普通分叉重复进入尾段", "expect_rejections.3" = "退出叶仍触发 Exit", expect_root_rejections = "根区域拒绝后退回普通执行" }
-// [[capability_xfails]]
-// mode = "flat"
-// checks = { expect_paths = "三个正常臂仍分别交付", shape = "正常输入各保留独立守卫", tail_function = "被拒区域试探及普通分叉重复进入尾段", "expect_rejections.3" = "退出叶仍触发 Exit", expect_root_rejections = "根区域拒绝后退回普通执行" }
 // ---
 default Order dec
 $include <prelude.sail>

@@ -170,7 +170,7 @@ fn region_merge_loop_assertion_forms_and_dead_arms_differential() {
 }
 
 #[test]
-fn region_merge_loop_pessimistic_symbolic_assertion_is_rejected() {
+fn region_merge_loop_pessimistic_symbolic_assertion_preserves_success_domain() {
     for condition in [Exp::Bool(true), Exp::Bool(false), input(2)] {
         let mut shared = empty_shared_state();
         shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
@@ -179,18 +179,10 @@ fn region_merge_loop_pessimistic_symbolic_assertion_is_rejected() {
         if symbolic {
             let forked = paths(program.clone(), &shared, 3, false);
             let merged = paths(program, &shared, 3, true);
-            assert_eq!(equivalent_paths(&forked, &merged, 3, false), (1, 1));
-            assert!(merged[0].records.is_empty(), "符号悲观断言必须拒绝整个区域推演");
+            assert_eq!(equivalent_paths(&forked, &merged, 3, false), (2, 1));
+            assert!(!merged[0].records.is_empty(), "循环中的断言成功域应汇合");
         } else {
             differential(program, &shared, 3, false);
-        }
-        if symbolic {
-            assert!(
-                shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::SymbolicAssertion"]
-                    .as_u64()
-                    .unwrap()
-                    > 0
-            );
         }
     }
 }
@@ -573,11 +565,6 @@ fn region_crossing_loop_no_join_and_mode_cache_isolation() {
     for body in [
         vec![Instr::Jump(input(0), 0, info()), Instr::Goto(0)],
         vec![Instr::Jump(input(0), 2, info()), Instr::Goto(1), Instr::End],
-        vec![
-            Instr::Jump(input(0), 2, info()),
-            Instr::Exit(crate::ir::ExitCause::AssertionFailure, info()),
-            Instr::Exit(crate::ir::ExitCause::AssertionFailure, info()),
-        ],
     ] {
         let options = RegionOptions { bounded_loops: true, filter_assertion_failures: true, ..Default::default() };
         assert_eq!(FunctionRegions::<B64>::with_options(&body, options).region(0), Err(RegionRejection::NoJoin));

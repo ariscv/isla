@@ -14,12 +14,6 @@
 //   { input = [2], values = { out_value = "#x00", R = "#xa1", S = "#xb2" }, accesses = [{ register = "R", operation = "write", data = "#xa1" }, { register = "S", operation = "write", data = "#xb2" }] },
 //   { input = [3], values = { out_value = "#x00", R = "#xa1", S = "#xb2" }, accesses = [{ register = "R", operation = "write", data = "#xa1" }, { register = "S", operation = "write", data = "#xb2" }] },
 // ]
-// [[capability_xfails]]
-// mode = "recursive"
-// checks = { expect_paths = "引用载荷不能同时交付", shape = "x=0 仍单独交付", tail_function = "两组分别进入尾段", "expect_rejections.2" = "同构造子的引用载荷仍触发 UnionPayload" }
-// [[capability_xfails]]
-// mode = "flat"
-// checks = { expect_paths = "引用载荷不能同时交付", shape = "x=0 仍单独交付", tail_function = "两组分别进入尾段", "expect_rejections.2" = "同构造子的引用载荷仍触发 UnionPayload" }
 // ---
 default Order dec
 $include <prelude.sail>

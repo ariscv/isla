@@ -2015,6 +2015,7 @@ fn region_merge_unique_retry_gate_preserves_guard_checkpoint_and_fraction() {
         wave_stop: None,
         continuation_pc: None,
         ordinary_effect_exits: false,
+        terminal_exits: false,
         ordinary_effect: None,
     });
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -2949,7 +2950,7 @@ fn region_merge_nested_pessimistic_assert_success_domain() {
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
         Instr::End,
     ];
-    assert_eq!(differential(program.clone(), &shared, 2, false), (2, 2));
+    assert_eq!(differential(program.clone(), &shared, 2, false), (2, 1));
     shared.function_regions.lock().unwrap().clear();
     let wrapper = shared.symtab.intern("zf2wrapper");
     shared.functions.insert(
@@ -2968,7 +2969,7 @@ fn region_merge_nested_pessimistic_assert_success_domain() {
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
         Instr::End,
     ];
-    assert_eq!(differential(resumed, &shared, 3, false), (4, 2), "回放离开函数出口区域后恢复合并");
+    assert_eq!(differential(resumed, &shared, 3, false), (4, 1), "成功域在函数返回后共用一条正常续接");
 }
 
 #[test]
@@ -5813,13 +5814,8 @@ fn deferred_assert_obligation_keeps_safe_and_rejects_failing_arms() {
     ];
     let forked = paths(failing.clone(), &shared, 2, false);
     let merged = paths(failing, &shared, 2, true);
-    equivalent_paths(&forked, &merged, 2, false);
-    assert!(
-        shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::SymbolicAssertion"]
-            .as_u64()
-            .unwrap()
-            > 0
-    );
+    assert_eq!(equivalent_paths(&forked, &merged, 2, false), (2, 1));
+    assert!(!merged[0].records.is_empty(), "断言成功域可与另一个正常臂汇合");
 }
 
 #[test]
@@ -7246,10 +7242,10 @@ fn early_return_does_not_duplicate_shared_continuation() {
 }
 
 #[test]
-fn pessimistic_assertion_after_standard_root_join_uses_original_paths() {
+fn pessimistic_assertion_after_standard_root_join_preserves_success_guard() {
     if !run_in_diagnostics_process(concat!(
         module_path!(),
-        "::pessimistic_assertion_after_standard_root_join_uses_original_paths"
+        "::pessimistic_assertion_after_standard_root_join_preserves_success_guard"
     )) {
         return;
     }
@@ -7277,6 +7273,7 @@ fn pessimistic_assertion_after_standard_root_join_uses_original_paths() {
     let ordinary = paths(program.clone(), &shared, 1, false);
     let merged = paths(program, &shared, 1, true);
     assert_eq!(equivalent_paths(&ordinary, &merged, 1, false), (1, 1));
+    assert!(!merged[0].records.is_empty(), "共同尾段中的断言可在汇合后按真假分流");
 }
 
 #[test]

@@ -455,22 +455,136 @@ fn vector_access_uses_known_lower_bound_without_resolving_length() -> Result<(),
     let index = Val::I128(0);
     let args = [bits.clone(), index.clone()];
     let before = CONCRETE_LENGTH_CALLS.with(std::cell::Cell::get);
+    solver.assert(binary(Exp::Bvule, Exp::Var(len), int(16)));
     let lower_bound = binary(Exp::Bvsle, int(8), Exp::Var(len));
     let arm = solver.start_transaction_with_guard(Some(lower_bound));
-    assert!(supports_binary(vector_access::<B64>, &args, solver));
+    assert!(supports_binary(vector_access::<B64>, &args));
     let actual = vector_access(bits.clone(), index.clone(), solver, info)?;
     assert_eq!(length_bits(&actual, solver, info)?, 1);
     assert_eq!(CONCRETE_LENGTH_CALLS.with(std::cell::Cell::get), before);
     let expected = Exp::Extract(0, 0, Box::new(Exp::Var(data)));
     let different = binary(Exp::Neq, expected, smt_value(&actual, info)?);
     assert_eq!(solver.check_sat_with(&different, info), SmtResult::Unsat);
-    assert!(!supports_binary(vector_access, &[bits.clone(), Val::I128(-1)], solver));
-    assert!(!supports_binary(vector_access, &[bits.clone(), Val::I128(8)], solver));
+    assert!(matches!(
+        vector_access(bits.clone(), Val::I128(-1), solver, info),
+        Err(ExecError::OutOfBounds("vector_access"))
+    ));
+    assert!(matches!(vector_access(bits.clone(), Val::I128(8), solver, info), Err(ExecError::RetryCondition(..))));
     solver.rollback_transaction(arm);
-    assert!(!supports_binary(vector_access, &args, solver));
+    assert!(supports_binary(vector_access, &args));
     assert!(matches!(
         concretize(&mut bits.clone(), solver, info),
         Err(ExecError::SymbolicNatural { operation: LENGTH_BOUNDARY, .. }),
     ));
+    Ok(())
+}
+
+#[test]
+fn dynamic_bit_read_and_write_check_actual_length_before_shifting() -> Result<(), ExecError> {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let choice = solver.declare_const(Ty::Bool, info);
+    let len = solver.define_const(choose(Exp::Var(choice), int(4), int(8)), info);
+    let data = solver.define_bitvector(bits64(2, 8), info);
+    let index = solver.declare_const(Ty::BitVec(128), info);
+    let bits = Val::SymBits { data, len, cap: 8 };
+    let idx = Val::Symbolic(index);
+    let mut frame = LocalFrame::new(RETURN, &[], &crate::ir::Ty::Unit, None, &[]);
+    let update_args = vec![bits.clone(), idx.clone(), Val::Bits(B64::BIT_ONE)];
+    assert!(supports_binary(vector_access, &[bits.clone(), idx.clone()]));
+    assert!(supports_variadic(vector_update, &update_args, &solver));
+    assert!(matches!(vector_access(bits.clone(), idx.clone(), &mut solver, info), Err(ExecError::RetryCondition(..))));
+    assert!(matches!(
+        vector_update(update_args.clone(), &mut solver, &mut frame, info),
+        Err(ExecError::RetryCondition(..))
+    ));
+    for (short, i, valid) in [(true, 3, true), (true, 4, false), (false, 4, true), (false, 256, false)] {
+        let mut check = Solver::from_checkpoint(&ctx, checkpoint(&mut solver));
+        check.assert_eq(Exp::Var(choice), Exp::Bool(short));
+        check.assert_eq(Exp::Var(index), int(i));
+        let read = vector_access(bits.clone(), idx.clone(), &mut check, info);
+        let write = vector_update(update_args.clone(), &mut check, &mut frame, info);
+        if valid {
+            let read = smt_value(&read?, info)?;
+            assert_eq!(check.check_sat_with(&binary(Exp::Neq, read, bits64(0, 1)), info), SmtResult::Unsat);
+            let Val::SymBits { data, len: updated_len, .. } = write? else { panic!("更新须保留符号宽度") };
+            assert_eq!(updated_len, len);
+            assert_eq!(
+                check.check_sat_with(&binary(Exp::Neq, Exp::Var(data), bits64(2 | 1 << i, 8)), info),
+                SmtResult::Unsat
+            );
+        } else {
+            assert!(matches!(read, Err(ExecError::OutOfBounds("vector_access"))));
+            assert!(matches!(write, Err(ExecError::OutOfBounds("vector_update"))));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fill_uses_arm_length_bounds_without_selecting_a_width() -> Result<(), ExecError> {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let len = solver.declare_const(Ty::BitVec(128), info);
+    let bounds =
+        binary(Exp::And, binary(Exp::Bvsle, int(8), Exp::Var(len)), binary(Exp::Bvsle, Exp::Var(len), int(16)));
+    let branch = solver.start_transaction_with_guard(Some(bounds));
+    let value = solver.with_deferred_region_queries(|solver| {
+        let value = zeros(Val::Symbolic(len), solver, info)?;
+        not_bits(value, solver, info)
+    })?;
+    let Val::SymBits { data, len: result_len, cap: 16 } = value else {
+        panic!("取反后的位向量应保留符号长度");
+    };
+    assert_eq!(len, result_len);
+    for width in [8, 9, 15, 16] {
+        let check = solver.start_transaction();
+        solver.assert_eq(Exp::Var(len), int(width));
+        assert_eq!(solver.check_sat(info), SmtResult::Sat);
+        let wrong = binary(Exp::Neq, Exp::Var(data), bits64((1 << width) - 1, 16));
+        assert_eq!(solver.check_sat_with(&wrong, info), SmtResult::Unsat);
+        solver.rollback_transaction(check);
+    }
+    solver.rollback_transaction(branch);
+    assert!(matches!(zeros(Val::Symbolic(len), &mut solver, info), Err(ExecError::SymbolicLength("zeros", _))));
+    Ok(())
+}
+
+#[test]
+fn fill_capacity_from_a_scaled_signed_field_preserves_each_width() -> Result<(), ExecError> {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let input = solver.declare_bitvector(64, info);
+    let field = solver.define_const(Exp::Extract(2, 0, Box::new(Exp::Var(input))), info);
+    let signed = solver.define_const(Exp::SignExtend(125, Box::new(Exp::Var(field))), info);
+    let shift =
+        solver.define_const(choose(binary(Exp::Bvslt, Exp::Var(signed), int(0)), int(0), Exp::Var(signed)), info);
+    let scale = solver.define_const(binary(Exp::Bvshl, int(1), Exp::Var(shift)), info);
+    let groups = solver.define_const(binary(Exp::Bvmul, Exp::Var(scale), int(128)), info);
+    let n = solver.define_const(binary(Exp::Bvsdiv, Exp::Var(groups), int(32)), info);
+    let word = solver.define_const(Exp::Extract(63, 0, Box::new(Exp::Var(n))), info);
+    let n = solver.define_const(Exp::SignExtend(64, Box::new(Exp::Var(word))), info);
+    solver.start_transaction();
+    let value = solver.with_deferred_region_queries(|solver| {
+        let filled = zeros(Val::Symbolic(n), solver, info)?;
+        not_bits(filled, solver, info)
+    })?;
+    solver.commit_transaction();
+    let Val::SymBits { cap, .. } = value else { panic!("应按字段全域确定容量") };
+    assert_eq!(cap, 32);
+    for i in 0..8 {
+        let arm = solver.start_transaction();
+        solver.assert_eq(Exp::Var(field), bits64(i, 3));
+        assert_eq!(solver.check_sat(info), SmtResult::Sat);
+        let n = if i < 4 { 4 << i } else { 4 };
+        assert_eq!(Model::new(&solver).get_val(&value)?, Val::Bits(B64::ones(n)));
+        solver.rollback_transaction(arm);
+    }
     Ok(())
 }

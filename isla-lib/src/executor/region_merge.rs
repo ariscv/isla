@@ -113,7 +113,8 @@ pub(super) struct RegionExecution {
     pub(super) wave_stop: Option<WaveStop>,
     pub(super) continuation_pc: Option<usize>,
     pub(super) ordinary_effect_exits: bool,
-    pub(super) ordinary_effect: Option<ExecError>,
+    pub(super) ordinary_effect: Option<ordinary_effect::Frontier>,
+    pub(super) terminal_exits: bool,
 }
 
 #[derive(Clone)]
@@ -143,6 +144,8 @@ pub(super) struct AccessLog<B> {
     pub writes: WriteSet,
     pub reads: Vec<(Name, Vec<Accessor>, Val<B>)>,
     pub read_guards: Vec<smtlib::Exp<Sym>>,
+    /// 无序访问迹的下一读取序号。前态读取足迹独立去重。
+    pub read_occurrences: HashMap<(Name, Vec<Accessor>), usize>,
     pub guard: Option<smtlib::Exp<Sym>>,
     pub initial_registers: HashMap<Name, Val<B>>,
     pub initial_variables: HashMap<(usize, Name, Name), Val<B>>,
@@ -202,6 +205,7 @@ impl<B: BV> AccessLog<B> {
                 .iter()
                 .map(|(name, accessor, value)| (*name, accessor.clone(), value.remap_symbols(remap)))
                 .collect(),
+            read_occurrences: self.read_occurrences.clone(),
             read_guards: self.read_guards.iter().map(|guard| remap.exp(guard)).collect(),
             guard: self.guard.as_ref().map(|guard| remap.exp(guard)),
             initial_registers: self
@@ -263,34 +267,51 @@ impl<B: BV> AccessLog<B> {
     ) -> Result<(), ExecError> {
         let cost_scope = cost::Scope::enter(cost::Category::StateMerge);
         let _ = &cost_scope;
-        if self.global_state || !self.ordered_events {
-            // 内部读取使用当前臂的值；前态足迹按寄存器和字段路径只记录一次。
+        let footprint = if self.global_state || !self.ordered_events {
             if self.writes.modified_regs.contains(&reg) {
-                return Ok(());
-            }
-            if let Some(index) = self.reads.iter().position(|(name, path, _)| *name == reg && *path == accessor) {
-                // 内层仅一臂读取后，汇合点之后的读取可以扩大原足迹的条件。
+                false
+            } else if let Some(index) = self.reads.iter().position(|(name, path, _)| *name == reg && *path == accessor)
+            {
                 let guard = self.guard.as_ref().expect("区域读取必须有臂条件");
                 union_read_guard(&mut self.read_guards[index], guard, |expr| expr);
-                return Ok(());
+                false
+            } else {
+                true
             }
-        } else if !self.writes.register_write_order.is_empty() {
-            return Err(self.reject(SpeculativeRejectReason::RegisterReadAfterWrite));
+        } else {
+            if !self.writes.register_write_order.is_empty() {
+                return Err(self.reject(SpeculativeRejectReason::RegisterReadAfterWrite));
+            }
+            true
+        };
+        let trace_occurrences = !self.global_state && !self.ordered_events;
+        if !footprint && !(traced && trace_occurrences) {
+            return Ok(());
         }
-        let occurrence = self.reads.iter().filter(|(name, path, _)| *name == reg && *path == accessor).count();
-        self.initial_registers.entry(reg).or_insert_with(|| value.clone());
-        self.writes.read_regs.insert(reg);
-        self.read_guards.push(self.guard.clone().expect("区域读取必须有臂条件"));
+
         let mut observed = value.clone();
         if traced {
             crate::primop_util::materialize_overlays(&mut observed, solver, self.location)?;
+            let occurrence = if trace_occurrences {
+                let next = self.read_occurrences.entry((reg, accessor.clone())).or_default();
+                let occurrence = *next;
+                *next += 1;
+                occurrence
+            } else {
+                self.reads.iter().filter(|(name, path, _)| *name == reg && *path == accessor).count()
+            };
             solver.add_region_register_read(
                 Event::ReadReg(reg, accessor.clone(), observed.clone()),
                 occurrence,
                 self.ordered_events,
             );
         }
-        self.reads.push((reg, accessor, observed));
+        if footprint {
+            self.initial_registers.entry(reg).or_insert_with(|| value.clone());
+            self.writes.read_regs.insert(reg);
+            self.read_guards.push(self.guard.clone().expect("区域读取必须有臂条件"));
+            self.reads.push((reg, accessor, observed));
+        }
         Ok(())
     }
 
@@ -621,15 +642,15 @@ pub(super) fn preflight<B: BV>(
     frame: &mut LocalFrame<B>,
     state: &TaskState<B>,
     shared: &SharedState<B>,
-) -> Result<(), ExecError> {
+) -> Result<bool, ExecError> {
     if frame.region_execution.is_none() {
-        return Ok(());
+        return Ok(false);
     }
     if frame.region_execution.as_ref().unwrap().ordinary_effect_exits
         && ordinary_effect::is_interrupt(&frame.instrs[frame.pc], state, shared)
     {
         // 触发的复位已从区域交回普通执行，留在本臂的调用只返回 false。
-        return Ok(());
+        return Ok(false);
     }
     let ordered_events = state.execution_limits.as_ref().is_some_and(|limits| limits.ordered_events);
     let instruction = &frame.instrs[frame.pc];
@@ -681,6 +702,11 @@ pub(super) fn preflight<B: BV>(
                     .get_or_init(|| super::region_summary::filtered_terminal_calls(shared, summaries, limits))
                     .contains(callee)
             {
+                if frame.region_execution.as_ref().unwrap().terminal_exits {
+                    frame.region_execution.as_mut().unwrap().ordinary_effect =
+                        Some(ordinary_effect::Frontier::Terminal);
+                    return Ok(true);
+                }
                 return Err(reject(frame, SpeculativeRejectReason::RegionEscaped));
             }
         }
@@ -716,7 +742,7 @@ pub(super) fn preflight<B: BV>(
     ) {
         return Err(rejection.error(frame, RejectionStage::ArmExecution));
     }
-    Ok(())
+    Ok(false)
 }
 
 fn function_regions<B: BV>(
@@ -738,6 +764,7 @@ fn function_regions<B: BV>(
                 .collect::<Vec<_>>(),
         },
     )
+    .with_reference_writes(&shared.type_info)
     .with_constant_returns(
         summaries.iter().filter_map(|(name, summary)| summary.constant_return.map(|value| (*name, value))).collect(),
     )
@@ -763,7 +790,7 @@ pub(super) fn region<'ir, B: BV>(
     summaries: &HashMap<Name, FunctionEffect>,
     loop_analysis: bool,
 ) -> Result<Arc<Region>, ExecError> {
-    region_candidate(frame, shared, summaries, loop_analysis).map(|(region, _)| region)
+    region_candidate(frame, shared, summaries, loop_analysis, false).map(|(region, _)| region)
 }
 
 fn region_candidate<'ir, B: BV>(
@@ -771,9 +798,28 @@ fn region_candidate<'ir, B: BV>(
     shared: &SharedState<'ir, B>,
     summaries: &HashMap<Name, FunctionEffect>,
     loop_analysis: bool,
+    relocate_references: bool,
 ) -> Result<(Arc<Region>, bool), ExecError> {
     let (region, cache_hit) = with_function_regions(frame, shared, summaries, loop_analysis, |analysis| {
-        analysis.region_with_cache_hit(frame.pc)
+        let (candidate, hit) = analysis.region_with_cache_hit(frame.pc);
+        let candidate = candidate.map(|region| {
+            if !relocate_references {
+                return region;
+            }
+            let extended = analysis.reference_region(region.clone());
+            if let Some(parent) = &frame.region_execution {
+                if parent.entry_depth == frame.backtrace.len()
+                    && extended
+                        .nodes
+                        .difference(&region.nodes)
+                        .any(|pc| !parent.region.nodes.contains(pc) || parent.continuation_pc == Some(*pc))
+                {
+                    return region;
+                }
+            }
+            extended
+        });
+        (candidate, hit)
     });
     region.map(|region| (region, cache_hit)).map_err(|reason| {
         reject(
@@ -1220,6 +1266,8 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                     shared,
                     summaries,
                     state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis),
+                    mode == MergeMode::Adaptive
+                        && state.execution_limits.as_ref().is_some_and(|limits| !limits.ordered_events),
                 )
                 .and_then(|(region, cache_hit)| {
                     use super::stats::merge_scan::Kind;
@@ -1695,6 +1743,7 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
         wave_stop: None,
         continuation_pc: None,
         ordinary_effect_exits: false,
+        terminal_exits: false,
         ordinary_effect: None,
         entry_depth: frame.backtrace.len(),
         catch_return: None,
@@ -1739,6 +1788,7 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
             writes: WriteSet::default(),
             reads: Vec::new(),
             read_guards: Vec::new(),
+            read_occurrences: HashMap::new(),
             guard: None,
             initial_registers: HashMap::new(),
             initial_variables: HashMap::new(),
@@ -2154,6 +2204,12 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         && (!state.interrupts.is_empty() || frame.memory().has_opaque_read_callback(false))
         && frame.region_execution.as_ref().is_none_or(|parent| parent.ordinary_effect_exits);
     base.region_execution.as_mut().unwrap().ordinary_effect_exits = ordinary_effect_exits;
+    base.region_execution.as_mut().unwrap().terminal_exits = mode == MergeMode::Adaptive
+        && !state.execution_limits.as_ref().unwrap().ordered_events
+        && consumer.is_none()
+        && catcher.is_none()
+        && !region.has_back_edge
+        && frame.region_execution.as_ref().is_none_or(|parent| parent.terminal_exits);
     if crate::config::RegionOptions::current().partial_commit_prefix
         && (frame.speculation_mode == SpeculationMode::Off || frame.region_execution.is_some())
         && unrestricted_adaptive(state, mode)
@@ -2321,10 +2377,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     }
                 }
                 cut = arms[side].iter().any(prefix_commit::is_cut);
-            } else if consumer.is_some()
-                || crate::config::RegionOptions::current().arm_error_leaf
-                || state.observe_assertion_failures
-            {
+            } else {
                 solver.discard_logical_arm_effects(owner);
             }
         }
@@ -3337,9 +3390,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 work.active_arm = None;
             }
         } else {
-            if crate::config::RegionOptions::current().arm_error_leaf || state.observe_assertion_failures {
-                solver.discard_logical_arm_effects(owner);
-            }
+            solver.discard_logical_arm_effects(owner);
             work.completed += 1;
             work.active_arm = None;
         }

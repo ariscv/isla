@@ -279,7 +279,9 @@ fn get_loc_and_initialize<'ir, B: BV>(
             let vector =
                 get_loc_and_initialize(loc, local_state, shared_state, solver, &mut Vec::new(), info, for_write)?;
             match vector {
-                Val::OverlayVector(_) => primop::vector_access(vector, Val::I128(i128::from(*index)), solver, info)?,
+                Val::OverlayVector(_) | Val::VectorPrefix { .. } => {
+                    primop::vector_access(vector, Val::I128(i128::from(*index)), solver, info)?
+                }
                 Val::Vector(values) => {
                     values.into_iter().nth(*index as usize).ok_or(ExecError::OutOfBounds("约束的向量下标"))?
                 }
@@ -304,6 +306,40 @@ fn fix_index_length<B: BV>(i: Sym, from: u32, to: u32, solver: &mut Solver<B>, i
     } else {
         solver.define_const(ZeroExtend(to - from, Box::new(Var(i))), info)
     }
+}
+
+/// 检查未截断的寄存器下标。区域出口须在原到达条件下排除越界输入。
+fn check_register_index<B: BV>(
+    index: Sym,
+    width: u32,
+    count: usize,
+    operation: &'static str,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<(), ExecError> {
+    use smtlib::Exp::*;
+    if (width < 128 && (1u128 << width) <= count as u128)
+        || solver.structural_unsigned_upper(index).is_some_and(|upper| upper < count as u128)
+    {
+        return Ok(());
+    }
+    let limit = smtlib::bits64(count as u64, width);
+    let in_bounds = Bvult(Box::new(Var(index)), Box::new(limit.clone()));
+    if solver.defer_safety_check(&in_bounds, true, "register_index_obligation", info) {
+        return Ok(());
+    }
+    let in_bounds_sat =
+        solver.check_candidate_sat_with(&in_bounds, info).map(|result| result.is_sat()).transpose()?.unwrap_or(true);
+    let out_of_bounds = Bvuge(Box::new(Var(index)), Box::new(limit));
+    let out_of_bounds_sat =
+        !solver.no_smt_safety(&in_bounds, info) && !solver.check_sat_with(&out_of_bounds, info).is_unsat()?;
+    if in_bounds_sat && out_of_bounds_sat {
+        return Err(ExecError::SymbolicLength(operation, info));
+    }
+    if !in_bounds_sat {
+        return Err(ExecError::Type(format!("{operation} invalid index"), info));
+    }
+    Ok(())
 }
 
 fn read_register_from_vector<'ir, B: BV>(
@@ -367,47 +403,10 @@ fn read_register_from_vector<'ir, B: BV>(
         }
         Val::Symbolic(v) => {
             if let Some(len) = solver.length(v) {
+                check_register_index(v, len, regs.len(), "read_register_from_vector", solver, info)?;
                 if regs.len() == 1 {
-                    let zero = Eq(Box::new(Var(v)), Box::new(primop::smt_zeros(i128::from(len))));
-                    let nonzero = Neq(Box::new(Var(v)), Box::new(primop::smt_zeros(i128::from(len))));
-                    if !solver.no_smt_safety(&zero, info) {
-                        let zero_sat = !solver.check_sat_with(&zero, info).is_unsat()?;
-                        let nonzero_sat = !solver.check_sat_with(&nonzero, info).is_unsat()?;
-                        if zero_sat && nonzero_sat {
-                            return Err(ExecError::SymbolicLength("read_register_from_vector", info));
-                        }
-                        if !zero_sat {
-                            return Err(ExecError::Type(invalid_index_argument.to_string(), info));
-                        }
-                    }
                     ConcreteIndex(0)
                 } else {
-                    // 必须先按原始位宽检查边界，防止截断高位后访问错误寄存器。
-                    if !(len < 128 && (1u128 << len) <= regs.len() as u128) {
-                        let limit = smtlib::bits64(regs.len() as u64, len);
-                        let in_bounds = Bvult(Box::new(Var(v)), Box::new(limit.clone()));
-                        if solver.region_queries_deferred() {
-                            // 区域内不能用 general 查询判定范围；把原始位宽的安全条件登记为
-                            // 出口义务。defer_safety_check 同时在当前路径假设该条件，使随后
-                            // 的截断和 31 路 ITE 与普通路径相同；出口不能证明时区域仍会拒绝。
-                            assert!(solver.defer_safety_check(&in_bounds, true, "register_index_obligation", info));
-                        } else {
-                            let out_of_bounds = Bvuge(Box::new(Var(v)), Box::new(limit));
-                            let in_bounds_sat = solver
-                                .check_candidate_sat_with(&in_bounds, info)
-                                .map(|result| result.is_sat())
-                                .transpose()?
-                                .unwrap_or(true);
-                            let out_of_bounds_sat = !solver.no_smt_safety(&in_bounds, info)
-                                && !solver.check_sat_with(&out_of_bounds, info).is_unsat()?;
-                            if in_bounds_sat && out_of_bounds_sat {
-                                return Err(ExecError::SymbolicLength("read_register_from_vector", info));
-                            }
-                            if !in_bounds_sat {
-                                return Err(ExecError::Type(invalid_index_argument.to_string(), info));
-                            }
-                        }
-                    }
                     let v = fix_index_length(v, len, rib, solver, info);
                     SymbolicIndex(v)
                 }
@@ -572,42 +571,10 @@ fn write_register_from_vector<'ir, B: BV>(
         }
         Val::Symbolic(v) => {
             if let Some(len) = solver.length(v) {
+                check_register_index(v, len, regs.len(), "write_register_from_vector", solver, info)?;
                 if regs.len() == 1 {
-                    let zero = Eq(Box::new(Var(v)), Box::new(primop::smt_zeros(i128::from(len))));
-                    let nonzero = Neq(Box::new(Var(v)), Box::new(primop::smt_zeros(i128::from(len))));
-                    if !solver.no_smt_safety(&zero, info) {
-                        let zero_sat = !solver.check_sat_with(&zero, info).is_unsat()?;
-                        let nonzero_sat = !solver.check_sat_with(&nonzero, info).is_unsat()?;
-                        if zero_sat && nonzero_sat {
-                            return Err(ExecError::SymbolicLength("write_register_from_vector", info));
-                        }
-                        if !zero_sat {
-                            return Err(ExecError::Type(invalid_index_argument.to_string(), info));
-                        }
-                    }
                     ConcreteIndex(0)
                 } else {
-                    // 必须先按原始值域检查边界，防止截断高位后访问错误寄存器。
-                    let in_range = (len < 128 && (1u128 << len) <= regs.len() as u128)
-                        || solver.structural_unsigned_upper(v).is_some_and(|upper| upper < regs.len() as u128);
-                    if !in_range {
-                        let limit = smtlib::bits64(regs.len() as u64, len);
-                        let in_bounds = Bvult(Box::new(Var(v)), Box::new(limit.clone()));
-                        let out_of_bounds = Bvuge(Box::new(Var(v)), Box::new(limit));
-                        let in_bounds_sat = solver
-                            .check_candidate_sat_with(&in_bounds, info)
-                            .map(|result| result.is_sat())
-                            .transpose()?
-                            .unwrap_or(true);
-                        let out_of_bounds_sat = !solver.no_smt_safety(&in_bounds, info)
-                            && !solver.check_sat_with(&out_of_bounds, info).is_unsat()?;
-                        if in_bounds_sat && out_of_bounds_sat {
-                            return Err(ExecError::SymbolicLength("write_register_from_vector", info));
-                        }
-                        if !in_bounds_sat {
-                            return Err(ExecError::Type(invalid_index_argument.to_string(), info));
-                        }
-                    }
                     let v = fix_index_length(v, len, rib, solver, info);
                     SymbolicIndex(v)
                 }
@@ -792,7 +759,8 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                         | Op::Concat
                         | Op::Slice(_)
                         | Op::ZeroExtend(_)
-                ) {
+                ) && !(matches!(op, Op::Bvaccess) && matches!(value, Val::SymBits { .. } | Val::VectorPrefix { .. }))
+                {
                     primop::sym_bits::concretize(value, solver, info)?;
                 }
             }
@@ -812,7 +780,13 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                 Op::Bvadd => primop::add_bits(args[0].clone(), args[1].clone(), solver, info),
                 Op::Bvsub => primop::sub_bits(args[0].clone(), args[1].clone(), solver, info),
                 Op::Bvmul => primop::mul_bits(args[0].clone(), args[1].clone(), solver, info),
-                Op::Bvaccess => primop::vector_access(args[0].clone(), args[1].clone(), solver, info),
+                Op::Bvaccess => primop::vector_access_with_choices(
+                    args[0].clone(),
+                    args[1].clone(),
+                    local_state.speculative_access.is_some() && local_state.concrete_choices.is_some(),
+                    solver,
+                    info,
+                ),
                 Op::Concat => primop::append(args[0].clone(), args[1].clone(), solver, info),
                 Op::Not => primop::not_bool(args[0].clone(), solver, info),
                 Op::And => primop::and_bool(args[0].clone(), args[1].clone(), solver, info),
@@ -1875,9 +1849,14 @@ fn run_special_primop<'ir, B: BV>(
         }
         frame.pc += 1
     } else if f == REG_DEREF && args.len() == 1 {
-        if let Val::Ref(reg) =
-            eval_exp(&args[0], cost::make_mut(&mut frame.local_state), shared_state, solver, info)?.into_owned()
-        {
+        let mut operands =
+            symbolic_length::eval_operands_before_concrete_choice(args, frame, shared_state, solver, info)?;
+        let mut reference = operands.pop().unwrap();
+        if matches!(&reference, Val::Guarded(..)) {
+            frame.pending_retry_operand = Some((frame.pc, Val::Vector(vec![reference.clone()])));
+            concrete_values::resolve(&mut reference, &frame.local_state.concrete_choices, solver, info)?;
+        }
+        if let Val::Ref(reg) = reference {
             let local = cost::make_mut(&mut frame.local_state);
             let value =
                 read_register(&mut local.regs, local.speculative_access.as_ref(), reg, shared_state, solver, info)?
@@ -2601,7 +2580,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     return Ok(result);
                 }
             }
-            region_merge::preflight(frame, task_state, shared_state)?;
+            if region_merge::preflight(frame, task_state, shared_state)? {
+                return Ok(Run::Suspended);
+            }
         }
         if matches!(&frame.pending_retry_operand, Some((pc, Val::Unit)) if *pc != frame.pc) {
             frame.pending_retry_operand = None;
@@ -3264,15 +3245,8 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             }
 
             Instr::PrimopBinary(loc, f, arg1, arg2, info) => {
-                if frame.speculation_mode == SpeculationMode::On
-                    && frame.region_execution.is_none()
-                    && [
-                        primop::optimistic_assert::<B> as primop::Binary<B>,
-                        primop::pessimistic_assert::<B> as primop::Binary<B>,
-                    ]
-                    .iter()
-                    .any(|assertion| std::ptr::fn_addr_eq(*f, *assertion))
-                {
+                let is_assertion = region_summary::constraint_binary(*f);
+                if is_assertion && frame.speculation_mode == SpeculationMode::On && frame.region_execution.is_none() {
                     branch_decision(frame, task_state, SpeculativeRejectReason::Assert)?;
                 }
                 let bits_equal = std::ptr::fn_addr_eq(*f, primop::eq_bits::<B> as primop::Binary<B>);
@@ -3294,7 +3268,8 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 } else {
                     symbolic_length::eval_operands([arg1, arg2], frame, shared_state, solver, *info)?
                 };
-                if !std::ptr::fn_addr_eq(*f, primop::vector_access::<B> as primop::Binary<B>) {
+                let vector_access = std::ptr::fn_addr_eq(*f, primop::vector_access::<B> as primop::Binary<B>);
+                if !vector_access {
                     for value in &mut args {
                         crate::primop_util::materialize_overlays(value, solver, *info)?;
                     }
@@ -3309,7 +3284,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         )?;
                     }
                 }
-                if !primop::sym_bits::supports_binary(*f, &args, solver) {
+                if !primop::sym_bits::supports_binary(*f, &args) {
                     for value in &mut args {
                         primop::sym_bits::concretize(value, solver, *info)?;
                     }
@@ -3317,14 +3292,22 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 assert_eq!(args.len(), 2, "二元算子必须有两个操作数");
                 let arg2 = args.pop().unwrap();
                 let arg1 = args.pop().unwrap();
-                // 延后区域由断言原语登记义务。即时区域仍不能把悲观断言的反例当成整臂不可达。
-                if frame.region_execution.is_some()
-                    && !solver.region_queries_deferred()
-                    && std::ptr::fn_addr_eq(*f, primop::pessimistic_assert::<B> as primop::Binary<B>)
-                    && matches!(arg1, Val::Symbolic(_))
-                {
-                    return Err(region_merge::reject(frame, SpeculativeRejectReason::SymbolicAssertion));
-                }
+                let arg1 = match arg1 {
+                    Val::Symbolic(condition) if is_assertion => Val::Bool(region_engine::split_assertion(
+                        condition,
+                        &arg2,
+                        frame,
+                        task_id,
+                        task_fraction,
+                        stop_conditions,
+                        fork_sink,
+                        task_state,
+                        shared_state,
+                        solver,
+                        *info,
+                    )?),
+                    value => value,
+                };
                 let deferred_jump = if (bits_equal || bits_unequal)
                     && matches!(arg1, Val::Symbolic(_))
                     && matches!(arg2, Val::Symbolic(_))
@@ -3338,8 +3321,15 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     solver,
                     if merge_record::enabled() { primop::binary_effect(*f) } else { None },
                     |solver, frame| {
-                        let _ = frame;
-                        if deferred_jump.is_some() {
+                        if vector_access {
+                            primop::vector_access_with_choices(
+                                arg1.clone(),
+                                arg2.clone(),
+                                frame.region_execution.is_some() && frame.local_state.concrete_choices.is_some(),
+                                solver,
+                                *info,
+                            )
+                        } else if deferred_jump.is_some() {
                             primop::bits_comparison_guard(arg1.clone(), arg2.clone(), bits_unequal, solver, *info)
                         } else {
                             f(arg1.clone(), arg2.clone(), solver, *info)
@@ -4203,6 +4193,16 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             // C++ compilers). The value should never be used, so we
             // return Val::Poison here.
             Instr::Arbitrary => {
+                if frame
+                    .region_execution
+                    .as_ref()
+                    .is_some_and(|execution| execution.terminal_exits && execution.catch_return.is_none())
+                    && frame.get_exception().is_some()
+                {
+                    frame.region_execution.as_mut().unwrap().ordinary_effect =
+                        Some(region_merge::ordinary_effect::Frontier::Terminal);
+                    return Ok(Run::Suspended);
+                }
                 if !frame.region_execution.as_ref().is_some_and(|execution| {
                     execution.catch_return.is_some() && frame.backtrace.len() == execution.entry_depth + 1
                 }) || frame.get_exception().is_none()
@@ -4240,14 +4240,16 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         model_exception::FilteredPath::MatchFailure,
                     ));
                 }
-                // 区域推演把断言失败交给臂事务处理；普通推演与其他终止仍须拒绝。
-                if !matches!(cause, ExitCause::AssertionFailure)
-                    || frame.region_execution.is_none()
-                    || (!solver.region_queries_deferred()
-                        && !crate::config::RegionOptions::current().arm_error_leaf
-                        && !task_state.observe_assertion_failures
-                        && !task_state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis))
+                if matches!(cause, ExitCause::Explicit | ExitCause::MatchFailure)
+                    && frame.region_execution.as_ref().is_some_and(|execution| execution.terminal_exits)
                 {
+                    // 终止指令在交付该守卫的任务中执行，正常成员留在区域内汇合。
+                    frame.region_execution.as_mut().unwrap().ordinary_effect =
+                        Some(region_merge::ordinary_effect::Frontier::Terminal);
+                    return Ok(Run::Suspended);
+                }
+                // 区域推演把断言失败交给臂事务处理；普通推演与其他终止仍须拒绝。
+                if !matches!(cause, ExitCause::AssertionFailure) || frame.region_execution.is_none() {
                     branch_decision(frame, task_state, SpeculativeRejectReason::Exit)?;
                 }
                 return match cause {
@@ -6030,7 +6032,7 @@ mod tests {
         #[test]
         fn 合并必须保留重复读取次数() {
             let mut observations = Vec::new();
-            for enabled in [false, true] {
+            for (enabled, ordered) in [(false, false), (true, false), (true, true)] {
                 let mut shared = empty_shared_state();
                 let reg = shared.symtab.intern("zrepeated_read_reg");
                 let cond = test_name(580);
@@ -6049,8 +6051,8 @@ mod tests {
                 ]);
                 frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B64::new(42, 8))));
                 let mut limits = ExecutionLimits::default().with_path_merging(enabled);
-                // 严格模式保留每次读取，默认模式记录去重后的前态足迹。
-                limits.ordered_events = true;
+                // 同一输入连续读取同一寄存器两次，有序和无序访问迹都要保留两次。
+                limits.ordered_events = ordered;
                 let state = TaskState::new().with_execution_limits(limits);
                 let out = Mutex::new(Vec::new());
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, solver, out| {
@@ -7744,6 +7746,58 @@ mod tests {
         }
 
         #[test]
+        fn write_register_vector_deferred_bounds_and_selected_update() {
+            for upper in [30, 32] {
+                crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+                let ctx = Context::new(Config::new());
+                let mut solver = Solver::<B64>::new(&ctx);
+                let shared = empty_shared_state();
+                let mut frame = make_frame(vec![Instr::End]);
+                let info = info();
+                let index = solver.declare_const(smtlib::Ty::BitVec(8), info);
+                let regs: Vec<_> = (0..31).map(|i| test_name(100 + i)).collect();
+                for reg in &regs {
+                    frame.regs_mut().insert(*reg, false, UVal::Init(Val::Bits(B64::new(0, 8))));
+                }
+                solver
+                    .assert(smtlib::Exp::Bvule(Box::new(smtlib::Exp::Var(index)), Box::new(smtlib::bits64(upper, 8))));
+                let transaction = solver.start_transaction();
+                solver.with_deferred_region_queries(|solver| {
+                    crate::smt::reset_test_mandatory_query_count();
+                    write_register_from_vector(
+                        Val::Symbolic(index),
+                        Val::Bits(B64::new(1, 8)),
+                        Val::Vector(regs.iter().copied().map(Val::Ref).collect()),
+                        cost::make_mut(&mut frame.local_state),
+                        &shared,
+                        solver,
+                        info,
+                    )
+                    .unwrap();
+                    assert_eq!(crate::smt::test_mandatory_query_count(), 0);
+                    assert_eq!(
+                        solver.check_deferred_assertions(info),
+                        Some(if upper == 30 { SmtResult::Unsat } else { SmtResult::Sat })
+                    );
+                });
+                if upper == 30 {
+                    solver.commit_transaction();
+                    solver.assert_eq(smtlib::Exp::Var(index), smtlib::bits64(30, 8));
+                    assert_eq!(solver.check_sat(info), SmtResult::Sat);
+                    for (i, reg) in regs.into_iter().enumerate() {
+                        let val = frame.regs_mut().get(reg, &shared, &mut solver, info).unwrap().unwrap().clone();
+                        assert_eq!(
+                            Model::new(&solver).get_val(&val).unwrap(),
+                            Val::Bits(B64::new(u64::from(i == 30), 8))
+                        );
+                    }
+                } else {
+                    solver.rollback_transaction(transaction);
+                }
+            }
+        }
+
+        #[test]
         fn singleton_register_vector_symbolic_read_and_write() {
             for width in [8, 64, 128] {
                 for index in [0, 1] {
@@ -8307,7 +8361,7 @@ mod tests {
                 let branch = test_name(490);
                 let bits = test_name(491);
                 let integer = test_name(492);
-                let outcomes = run_all_with_shared_state(
+                let outcomes = run_all_observed(
                     vec![
                         Instr::Decl(branch, Ty::Bool, info()),
                         Instr::Decl(bits, Ty::Bits(8), info()),
@@ -8326,8 +8380,14 @@ mod tests {
                         Instr::End,
                     ],
                     ExecutionLimits::default().with_path_merging(enabled),
-                    empty_shared_state(),
-                );
+                    &empty_shared_state(),
+                    RegisterBindings::new(),
+                    HashMap::default(),
+                    observe_finished,
+                )
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
                 let values: Vec<_> = outcomes
                     .into_iter()
                     .map(|r| match r {
@@ -8485,7 +8545,7 @@ mod tests {
                     );
                     let outcomes = outcomes.into_inner().unwrap();
                     eprintln!("分段位向量：算子={name}，合并={enabled}，结果={outcomes:?}");
-                    let expected = if name == "string_of_bits" { "#x0a0b" } else { "2571" };
+                    let expected = if name == "string_of_bits" { "0x0A0B" } else { "2571" };
                     assert!(!outcomes.is_empty(), "字符串转换必须有可达结果");
                     assert!(
                         outcomes.iter().all(|r| *r == format!("完成 String(\"{expected}\")")),
@@ -8725,7 +8785,7 @@ mod tests {
                     let integer = test_name(472);
                     let text = test_name(473);
                     let unary = primop::unary_primops::<B64>();
-                    let results = run_all_with_shared_state(
+                    let results = run_all_observed(
                         vec![
                             Instr::Decl(branch, Ty::Bool, info()),
                             Instr::Decl(bits, Ty::Bits(8), info()),
@@ -8747,8 +8807,14 @@ mod tests {
                             Instr::End,
                         ],
                         retry_test_limits(enabled),
-                        empty_shared_state(),
-                    );
+                        &empty_shared_state(),
+                        RegisterBindings::new(),
+                        HashMap::default(),
+                        observe_finished,
+                    )
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>();
                     let values: Vec<_> = results
                         .iter()
                         .map(|r| match r {
@@ -9188,7 +9254,7 @@ mod tests {
             solver.assert(smtlib::Exp::Var(c));
             let result = f(merged, &mut solver, info());
             eprintln!("129 位唯一候选的十进制转换：{result:?}");
-            assert_eq!(result.unwrap(), Val::String("1".into()));
+            assert_eq!(observed_scalars(&result.unwrap(), &mut solver), vec![Val::String("1".into())]);
         }
 
         #[test]
@@ -9221,17 +9287,27 @@ mod tests {
                 let state =
                     TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
                 let results = Mutex::new(Vec::new());
-                start_single(frame.task(TaskId::fresh(), &state), &shared, &results, &|_, _, result, _, _, results| {
-                    let outcome = match result {
-                        Ok((Run::Finished(value), _)) => format!("完成 {value:?}"),
-                        Err((error, _)) => format!("错误 {error:?}"),
-                        _ => panic!("异常结果"),
-                    };
-                    results.lock().unwrap().push(outcome);
-                });
-                let results = results.into_inner().unwrap();
-                eprintln!("129 位十进制字符串：合并={enabled}，结果={results:?}");
-                assert_eq!(results.iter().filter(|r| r.starts_with("完成")).count(), 2);
+                start_single(
+                    frame.task(TaskId::fresh(), &state),
+                    &shared,
+                    &results,
+                    &|_, _, result, _, mut solver, results| {
+                        let Ok((Run::Finished(value), _)) = result else { panic!("必须完成") };
+                        let strings = observed_scalars(&value, &mut solver)
+                            .into_iter()
+                            .map(|v| match v {
+                                Val::String(s) => s,
+                                _ => unreachable!(),
+                            })
+                            .collect::<Vec<_>>();
+                        results.lock().unwrap().push(strings);
+                    },
+                );
+                let paths = results.into_inner().unwrap();
+                assert_eq!(paths.len(), if enabled { 1 } else { 2 });
+                let mut values: Vec<_> = paths.into_iter().flatten().collect();
+                values.sort();
+                assert_eq!(values, ["1", "2"]);
             }
         }
 
@@ -9681,17 +9757,27 @@ mod tests {
                 let state =
                     TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
                 let results = Mutex::new(Vec::new());
-                start_single(frame.task(TaskId::fresh(), &state), &shared, &results, &|_, _, result, _, _, results| {
-                    let outcome = match result {
-                        Ok((Run::Finished(value), _)) => format!("完成 {value:?}"),
-                        Err((error, _)) => format!("错误 {error:?}"),
-                        _ => panic!("异常结果"),
-                    };
-                    results.lock().unwrap().push(outcome);
-                });
-                let results = results.into_inner().unwrap();
-                eprintln!("129位字符串：合并={enabled}，结果={results:?}");
-                assert_eq!(results.iter().filter(|r| r.starts_with("完成")).count(), 2);
+                start_single(
+                    frame.task(TaskId::fresh(), &state),
+                    &shared,
+                    &results,
+                    &|_, _, result, _, mut solver, results| {
+                        let Ok((Run::Finished(value), _)) = result else { panic!("必须完成") };
+                        let strings = observed_scalars(&value, &mut solver)
+                            .into_iter()
+                            .map(|v| match v {
+                                Val::String(s) => s,
+                                _ => unreachable!(),
+                            })
+                            .collect::<Vec<_>>();
+                        results.lock().unwrap().push(strings);
+                    },
+                );
+                let paths = results.into_inner().unwrap();
+                assert_eq!(paths.len(), if enabled { 1 } else { 2 });
+                let mut values: Vec<_> = paths.into_iter().flatten().collect();
+                values.sort();
+                assert_eq!(values, [format!("0b{}1", "0".repeat(128)), format!("0b{}10", "0".repeat(127))]);
             }
         }
     }
@@ -9843,7 +9929,7 @@ mod tests {
                     let branch = test_name(330);
                     let data = test_name(331);
                     let integer = test_name(332);
-                    let results = run_all_with_bindings(
+                    let results = run_all_observed(
                         vec![
                             Instr::Decl(branch, Ty::Bool, info()),
                             Instr::Decl(data, Ty::Bits(8), info()),
@@ -9867,10 +9953,14 @@ mod tests {
                             Instr::End,
                         ],
                         ExecutionLimits::default().with_path_merging(enabled),
-                        empty_shared_state(),
+                        &empty_shared_state(),
                         RegisterBindings::new(),
                         HashMap::default(),
-                    );
+                        observe_finished,
+                    )
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>();
                     let mut values: Vec<String> = results
                         .into_iter()
                         .map(|r| match r.unwrap() {
@@ -10233,7 +10323,7 @@ mod tests {
                 let branch = test_name(320);
                 let data = test_name(321);
                 let string = test_name(322);
-                let results = run_all_with_bindings(
+                let results = run_all_observed(
                     vec![
                         Instr::Decl(branch, Ty::Bool, info()),
                         Instr::Decl(data, Ty::Bits(8), info()),
@@ -10252,16 +10342,20 @@ mod tests {
                             Loc::Id(RETURN),
                             primop::binary_primops()["eq_string"],
                             Exp::Id(string),
-                            Exp::String(B64::new(1, 8).to_string()),
+                            Exp::String("0x01".into()),
                             info(),
                         ),
                         Instr::End,
                     ],
                     retry_test_limits(enabled),
-                    empty_shared_state(),
+                    &empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
-                );
+                    observe_finished,
+                )
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
                 for r in &results {
                     match r {
                         Ok(Run::Finished(v)) => eprintln!("字符串转换：合并={enabled}，返回={v:?}"),
@@ -14131,6 +14225,39 @@ fn zcaller(za, zb) {
         run_all_observed(instrs, limits, shared_state, regs, lets, |result, _| result)
     }
 
+    // 在完成路径的同一求解器中枚举观测结果，并阻断已经计入的结果。
+    fn observed_scalars<B: BV>(value: &Val<B>, solver: &mut Solver<B>) -> Vec<Val<B>> {
+        let mut values = Vec::new();
+        while solver.check_sat(info()).is_sat().unwrap() {
+            let concrete = Model::new(solver).get_val(value).unwrap();
+            let equal = match &concrete {
+                Val::String(_) => primop::eq_string(value.clone(), concrete.clone(), solver, info()).unwrap(),
+                Val::Bool(_) => primop::eq_anything(value.clone(), concrete.clone(), solver, info()).unwrap(),
+                _ => panic!("预期字符串或布尔观测"),
+            };
+            values.push(concrete);
+            match equal {
+                Val::Bool(true) => break,
+                Val::Symbolic(sym) => solver.assert(smtlib::Exp::Not(Box::new(smtlib::Exp::Var(sym)))),
+                _ => panic!("模型必须满足观测值等式"),
+            }
+            assert!(values.len() <= 4, "该夹具至多有四个结果");
+        }
+        values
+    }
+
+    fn observe_finished(
+        result: Result<Run<B64>, ExecError>,
+        solver: &mut Solver<B64>,
+    ) -> Vec<Result<Run<B64>, ExecError>> {
+        match result {
+            Ok(Run::Finished(value)) => {
+                observed_scalars(&value, solver).into_iter().map(|v| Ok(Run::Finished(v))).collect()
+            }
+            other => vec![other],
+        }
+    }
+
     // 在完成路径上核对符号数据只有一个值；位宽仍由执行器出口确定。
     fn verify_constant_bit_result(
         result: Result<Run<B64>, ExecError>,
@@ -14591,11 +14718,15 @@ fn zcaller(za, zb) {
                                         if condition == Some(false) { SmtResult::Unsat } else { SmtResult::Sat }
                                     );
                                 }
-                                "optimistic_assert" if condition != Some(false) => {
-                                    assert!(matches!(result, Ok(Run::Finished(_))))
-                                }
-                                "pessimistic_assert" if condition == Some(true) => {
-                                    assert!(matches!(result, Ok(Run::Finished(_))))
+                                "optimistic_assert" | "pessimistic_assert" if condition != Some(false) => {
+                                    assert!(matches!(result, Ok(Run::Finished(_))));
+                                    assert_eq!(sink.0.load(Ordering::Relaxed), usize::from(condition.is_none()));
+                                    if condition.is_none() {
+                                        assert!(solver
+                                            .check_sat_with(&smtlib::Exp::Not(Box::new(smtlib::Exp::Var(sym))), info())
+                                            .is_unsat()
+                                            .unwrap());
+                                    }
                                 }
                                 "optimistic_assert" | "pessimistic_assert" | "assertion_failure" => {
                                     assert!(matches!(result, Err(ExecError::AssertionFailure(..))))
@@ -15199,12 +15330,16 @@ fn zcaller(za, zb) {
                     }
                 }
             }
-            let results = run_all_with_shared_state(
+            let results = run_all_observed(
                 program,
                 ExecutionLimits::default().with_path_merging(true),
-                empty_shared_state(),
+                &empty_shared_state(),
+                RegisterBindings::new(),
+                HashMap::default(),
+                observe_finished,
             );
-            assert_eq!(results.len(), if observed { 4 } else { 1 }, "只有实际读取字符串的消费者才能触发四值枚举");
+            assert_eq!(results.len(), 1, "比较只产生布尔谓词");
+            let results = results.into_iter().flatten().collect::<Vec<_>>();
             if condition {
                 assert!(results.iter().any(|result| matches!(result, Ok(Run::Finished(Val::Bool(true))))));
                 if observed {

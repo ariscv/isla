@@ -602,16 +602,29 @@ fn unknown_z3_exit_obligation_replays_and_drops_per_path() {
     for strategy in strategies() {
         let mut shared = empty_shared_state();
         shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
-        let check = || {
-            Instr::PrimopBinary(
-                Loc::Id(RETURN),
-                primop::optimistic_assert::<B64>,
-                input(1),
-                Exp::String("assertion".into()),
+        // 将 129 位有符号位串转成 i128；出口先检验可表示性，回放时每条普通路径独立处理 Unknown。
+        let wide = test_name(1850);
+        let check =
+            || Instr::PrimopUnary(Loc::Id(RETURN), primop::unary_primops()["sail_signed"], Exp::Id(wide), info());
+        let program = vec![
+            Instr::Decl(wide, Ty::Bits(129), info()),
+            Instr::PrimopReset(
+                Loc::Id(wide),
+                Arc::new(|_, _, solver| {
+                    let raw = solver.declare_bitvector(129, info());
+                    solver.assert(smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(raw)), Box::new(smtlib::bits64(5, 129))));
+                    Ok(Val::Symbolic(raw))
+                }),
+                primop::Effect::Pure,
+                None,
                 info(),
-            )
-        };
-        let program = vec![Instr::Jump(input(0), 3, info()), check(), Instr::Goto(4), check(), Instr::End];
+            ),
+            Instr::Jump(input(0), 5, info()),
+            check(),
+            Instr::Goto(6),
+            check(),
+            Instr::End,
+        ];
         let mut replay = empty_shared_state();
         replay.execution_stats = Arc::new(stats::ExecutionStats::new(true));
         let paths = crate::smt::test_queries::with_unknown_purposes(&["exit_obligations"], || {
@@ -621,7 +634,7 @@ fn unknown_z3_exit_obligation_replays_and_drops_per_path() {
         assert_eq!(replay.execution_stats.solver_path_drop_count(), 0);
         assert_eq!(replay.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::UnknownZ3"], 1);
         let paths = super::path_failure_policy_tests::with_solver_dead(|| {
-            crate::smt::test_queries::with_unknown_purposes(&["exit_obligations", "assertion", "assertion"], || {
+            crate::smt::test_queries::with_unknown_purposes(&["exit_obligations", "range_proof", "range_proof"], || {
                 paths_with_state(program, &shared, 2, strategy.limits(), crate::memory::Memory::new(), |_| ())
             })
         });
@@ -630,7 +643,7 @@ fn unknown_z3_exit_obligation_replays_and_drops_per_path() {
         assert_eq!(diagnostics["solver_timeout_dropped_paths"], 2);
         assert_eq!(diagnostics["failure_reasons"]["SpeculativeRejectReason::UnknownZ3"], 1);
         let drops = shared.execution_stats.solver_path_drops_since(0);
-        assert!(drops.first_locations.iter().all(|drop| drop.purpose == "assertion"));
+        assert!(drops.first_locations.iter().all(|drop| drop.purpose == "range_proof"));
     }
 }
 

@@ -272,8 +272,10 @@ impl<B: BV> Val<B> {
                     .collect();
                 format!("{}[{}]", indent_str, parts.join(", "))
             }
+            Val::FormattedString(..) | Val::StringConcat(_) => format!("{self:?}"),
             Val::String(s) => format!("{}\"{}\"", indent_str, s),
             Val::Unit => format!("{}()", indent_str),
+            Val::VectorPrefix { len, slots } => format!("{indent_str}VectorPrefix(v{len}, {slots:?})"),
             Val::OverlayVector(vector) => format!("{indent_str}{vector:?}"),
             Val::Vector(vec) => {
                 if vec.is_empty() {
@@ -460,11 +462,11 @@ impl<B: BV> Val<B> {
             Bool(_) => "Bool".to_string(),
             Bits(_) => "Bits".to_string(),
             MixedBits(_) => "MixedBits".to_string(),
-            String(_) => "String".to_string(),
+            FormattedString(..) | StringConcat(_) | String(_) => "String".to_string(),
             Enum(_) => "Enum".to_string(),
             Unit => "Unit".to_string(),
             List(_) => "List".to_string(),
-            Vector(_) | OverlayVector(_) => "Vector".to_string(),
+            Vector(_) | OverlayVector(_) | VectorPrefix { .. } => "Vector".to_string(),
             Struct(_) => "Struct".to_string(),
             Ctor(_, _) => "Ctor".to_string(),
             SymbolicCtor(_, _) => "SymbolicCtor".to_string(),

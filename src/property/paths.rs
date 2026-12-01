@@ -104,10 +104,7 @@ impl PathOptions {
     }
 
     pub fn task_state<B>(&self, state: TaskState<B>) -> TaskState<B> {
-        state.with_region_observations(
-            self.reverse_region_ready,
-            self.observe_assertion_failures || self.dump_assertions.is_some(),
-        )
+        state.with_reversed_region_ready(self.reverse_region_ready)
     }
 
     pub fn task<'ir, 'task, B: BV>(

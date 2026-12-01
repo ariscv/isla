@@ -76,51 +76,12 @@ pub(super) fn advance_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized
     let result = if resuming { solver.with_region_resume_queries(advance) } else { advance(solver) };
     if let Err(error) = &result {
         let assertion = matches!(error, ExecError::AssertionFailure(..));
-        let keep_error = ((consumer || crate::config::RegionOptions::current().arm_error_leaf)
-            && (is_arm_execution_error(error) || assertion))
-            || (state.observe_assertion_failures && assertion);
+        let keep_error = (assertion && is_assertion_instruction(&arm.instrs[arm.pc]))
+            || ((consumer || crate::config::RegionOptions::current().arm_error_leaf)
+                && (assertion || is_arm_execution_error(error)));
         if keep_error {
             let reach = arm.local_state.speculative_access.as_ref().unwrap().guard.as_ref().unwrap();
-            if !solver.arm_error_guard_is_dead(reach) {
-                let owner = arm.region_arm.expect("失败前沿必须有逻辑臂");
-                let location = error.source_loc();
-                let selector = solver.define_const(reach.clone(), location);
-                let mut failed = arm.clone();
-                // 认证只依赖失败点的断言。含向量的写入连同原写序冻结，
-                // 在失败叶实际交付时才生成外部寄存器值。
-                let defer_writes =
-                    failed.local_state.speculative_access.as_ref().unwrap().writes.register_write_order.iter().any(
-                        |reg| {
-                            !shared.untraced_registers.contains(reg)
-                                && failed.regs().get_last_if_initialized(*reg).is_some_and(Val::contains_overlay_vector)
-                        },
-                    );
-                if !defer_writes {
-                    publish_register_writes(&mut failed, shared, solver);
-                }
-                let (checkpoint, memory_guards) = solver.arm_error_snapshot(owner);
-                failed.arm_error = Some((error.clone(), false));
-                failed.arm_error_memory_guards = memory_guards.into();
-                failed.speculation_mode = SpeculationMode::Off;
-                let slice = failed.region_execution.as_ref().and_then(|execution| execution.local_control_slice);
-                failed.region_execution = None;
-                failed.region_replay = None;
-                failed.capture_path_smt_stats();
-                let mut frame = freeze_frame(&failed);
-                frame.arm_error_slice = slice;
-                sink.submit_consumer_error(Task {
-                    id: task_id,
-                    fraction: fraction.clone(),
-                    frame,
-                    checkpoint,
-                    fork_cond: Some((
-                        smtlib::Def::Assert(smtlib::Exp::Var(selector)),
-                        Event::Fork(0, selector, 0, location),
-                    )),
-                    state,
-                    stop_conditions: stop,
-                });
-            }
+            buffer_error(error, reach, arm, task_id, fraction, stop, sink, state, shared, solver);
             // 正常域排除此臂。失败守卫已在独立前缀冻结，后续断言不会改变它。
             solver.commit_dead_transaction();
             return Ok(Some(false));
@@ -132,6 +93,130 @@ pub(super) fn advance_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized
         assert!(matches!(result, Ok(Run::Suspended)), "只有区域挂起点可以交付未合并片段");
         Ok(None)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn buffer_error<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
+    error: &ExecError,
+    reach: &smtlib::Exp<Sym>,
+    arm: &LocalFrame<'ir, B>,
+    task_id: TaskId,
+    fraction: &Fraction,
+    stop: Option<&'task StopConditions>,
+    sink: &S,
+    state: &'task TaskState<B>,
+    shared: &SharedState<'ir, B>,
+    solver: &mut Solver<B>,
+) {
+    if !solver.arm_error_guard_is_dead(reach) {
+        let owner = arm.region_arm.expect("失败前沿必须有逻辑臂");
+        let location = error.source_loc();
+        let selector = solver.define_const(reach.clone(), location);
+        let mut failed = arm.clone();
+        // 认证只依赖失败点的断言。含向量的写入连同原写序冻结，
+        // 在失败叶实际交付时才生成外部寄存器值。
+        let defer_writes =
+            failed.local_state.speculative_access.as_ref().unwrap().writes.register_write_order.iter().any(|reg| {
+                !shared.untraced_registers.contains(reg)
+                    && failed.regs().get_last_if_initialized(*reg).is_some_and(Val::contains_overlay_vector)
+            });
+        if !defer_writes {
+            publish_register_writes(&mut failed, shared, solver);
+        }
+        let (checkpoint, memory_guards) = solver.arm_error_snapshot(owner);
+        failed.arm_error = Some((error.clone(), false));
+        failed.arm_error_memory_guards = memory_guards.into();
+        failed.speculation_mode = SpeculationMode::Off;
+        let slice = failed.region_execution.as_ref().and_then(|execution| execution.local_control_slice);
+        failed.region_execution = None;
+        failed.region_replay = None;
+        failed.capture_path_smt_stats();
+        let mut frame = freeze_frame(&failed);
+        frame.arm_error_slice = slice;
+        sink.submit_consumer_error(Task {
+            id: task_id,
+            fraction: fraction.clone(),
+            frame,
+            checkpoint,
+            fork_cond: Some((smtlib::Def::Assert(smtlib::Exp::Var(selector)), Event::Fork(0, selector, 0, location))),
+            state,
+            stop_conditions: stop,
+        });
+    }
+}
+
+/// 按断言真假划分输入域，分别交付错误叶并继续正常执行。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn split_assertion<'ir, 'task, B: BV>(
+    condition: Sym,
+    message: &Val<B>,
+    frame: &mut LocalFrame<'ir, B>,
+    task_id: TaskId,
+    fraction: &mut Fraction,
+    stop: Option<&'task StopConditions>,
+    sink: &dyn ForkSink<'ir, 'task, B>,
+    state: &'task TaskState<B>,
+    shared: &SharedState<'ir, B>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<bool, ExecError> {
+    use smtlib::Exp::{And, Not, Var};
+    let _scope = stats::region_progress::QueryScope::enter("assertion");
+    let success = Var(condition);
+    let failure = Not(Box::new(success.clone()));
+    let feasible = |guard: &smtlib::Exp<Sym>, solver: &mut Solver<B>| {
+        solver.with_region_resume_queries(|solver| solver.check_sat_with(guard, info).is_sat())
+    };
+    if solver.no_smt() {
+        if let Some(value) = solver.structural_bool(&success) {
+            return Ok(value);
+        }
+    } else {
+        if !feasible(&failure, solver)? {
+            return Ok(true);
+        }
+        if !feasible(&success, solver)? {
+            return Ok(false);
+        }
+    }
+    let error = ExecError::AssertionFailure(
+        match message {
+            Val::String(msg) => Some(msg.clone()),
+            _ => None,
+        },
+        info,
+    );
+    if let Some(access) = &frame.local_state.speculative_access {
+        let reach = And(Box::new(access.guard.clone().unwrap()), Box::new(failure.clone()));
+        let tx = solver.start_transaction_with_guard(Some(failure));
+        buffer_error(&error, &reach, frame, task_id, fraction, stop, sink, state, shared, solver);
+        solver.rollback_transaction(tx);
+    } else {
+        let id = cost::make_mut(&mut frame.execution_limit_state).record_fork();
+        fraction.halve();
+        frame.capture_path_smt_stats();
+        let mut failed = freeze_frame(frame);
+        failed.arm_error = Some((error, solver.validates_candidates()));
+        cost::make_mut(&mut failed.execution_limit_state).advance_path_signature(false);
+        cost::make_mut(&mut frame.execution_limit_state).advance_path_signature(true);
+        sink.submit(Task {
+            id: task_id,
+            fraction: fraction.clone(),
+            frame: failed,
+            checkpoint: checkpoint(solver),
+            fork_cond: Some((smtlib::Def::Assert(failure), Event::Fork(id, condition, 1, info))),
+            state,
+            stop_conditions: stop,
+        });
+        solver.add_event(Event::Fork(id, condition, 0, info));
+    }
+    solver.assert(success);
+    Ok(true)
+}
+
+fn is_assertion_instruction<B: BV>(instruction: &Instr<Name, B>) -> bool {
+    matches!(instruction, Instr::Exit(ExitCause::AssertionFailure, _))
+        || matches!(instruction, Instr::PrimopBinary(_, f, _, _, _) if region_summary::constraint_binary(*f))
 }
 
 /// 只接纳执行值或原语错误；控制信号、求解失败与不变量走既有出口。
@@ -202,16 +287,7 @@ pub(super) fn close_arm<B: BV>(
                 }
             }
         }
-        Err(ExecError::AssertionFailure(..))
-            if !match &arm.instrs[arm.pc] {
-                Instr::Exit(ExitCause::AssertionFailure, _) => true,
-                Instr::PrimopBinary(_, f, _, _, _) => {
-                    std::ptr::fn_addr_eq(*f, primop::optimistic_assert::<B> as primop::Binary<B>)
-                        || std::ptr::fn_addr_eq(*f, primop::pessimistic_assert::<B> as primop::Binary<B>)
-                }
-                _ => false,
-            } =>
-        {
+        Err(ExecError::AssertionFailure(..)) if !is_assertion_instruction(&arm.instrs[arm.pc]) => {
             solver.rollback_transaction(tx);
             Err(reject(arm, SpeculativeRejectReason::SymbolicAssertion))
         }
@@ -676,7 +752,7 @@ fn register_value_enums<B: BV>(value: &Val<B>, types: &IRTypeInfo, solver: &mut 
             }
         }
         Val::Ctor(_, value) => register_value_enums(value, types, solver),
-        Val::Vector(values) | Val::List(values) => {
+        Val::Vector(values) | Val::List(values) | Val::VectorPrefix { slots: values, .. } => {
             for value in values {
                 register_value_enums(value, types, solver);
             }
@@ -843,28 +919,6 @@ fn prepare_state<'ir, B: BV>(
         })
     {
         return Err(incompatible());
-    }
-    if base.region_execution.as_ref().unwrap().depth == 1 {
-        // 普通悲观断言按整条路径判定。汇合不得把一条成功成员扩大到失败域。
-        for instruction in &left.instrs[left.pc..] {
-            match instruction {
-                Instr::PrimopBinary(_, f, condition, _, _)
-                    if std::ptr::fn_addr_eq(*f, primop::pessimistic_assert::<B> as primop::Binary<B>)
-                        && !matches!(condition, Exp::Bool(true)) =>
-                {
-                    return Err(incompatible());
-                }
-                Instr::Jump(..)
-                | Instr::Goto(..)
-                | Instr::Call(..)
-                | Instr::End
-                | Instr::Arbitrary
-                | Instr::Exit(..) => {
-                    break;
-                }
-                _ => (),
-            }
-        }
     }
     let mut merged = base.clone();
     if left.local_state.cycles != right.local_state.cycles {
@@ -1085,6 +1139,16 @@ fn prepare_state<'ir, B: BV>(
                     let guard = solver.define_join(smtlib::Exp::Var(condition), false, info);
                     Ok(Val::Guarded(guard, Box::new((a.clone(), b.clone()))))
                 }
+                _ if !lets && name != RETURN && (a.carries_register_reference() || b.carries_register_reference())
+                    && limits.is_some_and(|limits| !limits.ordered_events &&
+                        matches!(region.join, RegionPoint::Instruction(pc) if
+                            shared.function_regions.lock().unwrap().get(&(base.function_name, limits.region_loop_analysis))
+                                .is_some_and(|regions| regions.reference_unused(pc, name)))) =>
+                {
+                    // 后续 IR 不再读取该槽。收集器仍可按输入守卫查看原引用或完整的构造子。
+                    let guard = solver.define_join(smtlib::Exp::Var(condition), false, info);
+                    Ok(Val::Guarded(guard, Box::new((a.clone(), b.clone()))))
+                }
                 (Val::String(_), Val::String(_)) if !lets && overwrites_string(region, left, name) => {
                     merge_val_mode::<B, true>(condition, a, b, solver, info)
                 }
@@ -1287,8 +1351,15 @@ fn prepare_state<'ir, B: BV>(
         order.sort_unstable();
         order
     };
+    // 两臂互斥，共同尾段的读取必须晚于任一臂上已发生的同位置读取。
+    let mut read_occurrences = lhs.read_occurrences.clone();
+    for (key, count) in &rhs.read_occurrences {
+        let next = read_occurrences.entry(key.clone()).or_default();
+        *next = (*next).max(*count);
+    }
     let mut access = AccessLog {
         writes: lhs.writes.clone(),
+        read_occurrences,
         reads: if merge_read_footprint { Vec::new() } else { lhs.reads.clone() },
         read_guards: if merge_read_footprint { Vec::new() } else { lhs.read_guards.clone() },
         guard: base.local_state.speculative_access.as_ref().unwrap().guard.clone(),

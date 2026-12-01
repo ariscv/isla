@@ -24,7 +24,10 @@ pub(super) fn pause_pc<'ir, B: BV>(
     }
     let summaries = state.effect_summaries(shared);
     with_function_regions(frame, shared, summaries, limits.region_loop_analysis, |regions| {
-        regions.normal_continuation(frame.pc)
+        regions.normal_continuation(
+            frame.pc,
+            !limits.ordered_events && limits.filter_model_exceptions.is_empty() && !limits.filter_match_failures,
+        )
     })
 }
 
@@ -132,7 +135,7 @@ pub(super) fn resume<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     finished.push(reached);
                 }
             }
-        } else if crate::config::RegionOptions::current().arm_error_leaf || state.observe_assertion_failures {
+        } else {
             solver.discard_logical_arm_effects(owner);
         }
     }

@@ -41,6 +41,13 @@ pub(crate) fn concretize<B: BV>(value: &mut Val<B>, solver: &mut Solver<B>, info
             crate::primop_util::materialize_overlays(value, solver, info)?;
             concretize(value, solver, info)?;
         }
+        Val::VectorPrefix { len, slots } => {
+            let cap = u32::try_from(slots.len()).expect("向量容量超出符号长度的范围");
+            let length = concrete_length(*len, cap, solver, info)?;
+            slots.truncate(length as usize);
+            *value = Val::Vector(std::mem::take(slots));
+            concretize(value, solver, info)?;
+        }
         Val::SymBits { data, len, cap } => {
             let length = concrete_length(*len, *cap, solver, info)?;
             *value = if length == 0 {
@@ -278,6 +285,31 @@ fn cap_for<B: BV>(len: &Term, solver: &Solver<B>) -> Option<(i128, u32)> {
     Some((min, u32::try_from(max).ok()?.max(1)))
 }
 
+/// 在当前路径已登记的宽度范围内构造载荷。有限候选允许包含不可行项，
+/// 这里仅取覆盖全部候选的容量，不把候选当作新的路径假设。
+fn scoped_fill_cap<B: BV>(len: &Term, solver: &Solver<B>, info: SourceLoc) -> Option<(i128, u32)> {
+    let Exp::Var(sym) = len else { return None };
+    if let Some(range) = solver.known_signed_range(*sym) {
+        if let Ok(cap) = u32::try_from(*range.end()) {
+            if !range.is_empty() && range.start() < range.end() {
+                return Some((*range.start(), cap.max(1)));
+            }
+        }
+    }
+    let values = match solver.resolve_scalar(*sym, info) {
+        crate::smt::FiniteDomain::Known(values) | crate::smt::FiniteDomain::Bounded(values) => values,
+        crate::smt::FiniteDomain::Unknown if solver.region_queries_deferred() => solver.bit_length_candidates(*sym)?,
+        crate::smt::FiniteDomain::Unknown => return None,
+    };
+    let mut values = values.iter().map(constant_length);
+    let first = values.next()??;
+    let (min, max) = values.try_fold((first, first), |(min, max), n| {
+        let n = n?;
+        Some((min.min(n), max.max(n)))
+    })?;
+    (min < max).then_some((min, u32::try_from(max).ok()?.max(1)))
+}
+
 pub(super) fn fill<B: BV>(
     len: &Val<B>,
     ones: bool,
@@ -288,7 +320,8 @@ pub(super) fn fill<B: BV>(
         return Ok(None);
     }
     let len = int_exp_128(len, solver, "位向量构造", info)?;
-    let Some((min, cap)) = cap_for(&len, solver) else { return Ok(None) };
+    let cap = cap_for(&len, solver).or_else(|| scoped_fill_cap(&len, solver, info));
+    let Some((min, cap)) = cap else { return Ok(None) };
     if min < 0 {
         require(binary(Exp::Bvsge, len.clone(), int(0)), "位向量构造", solver, info)?;
     }
@@ -471,23 +504,19 @@ pub(super) fn update_subrange<B: BV>(
 ) -> Result<Val<B>, ExecError> {
     let target = Word::from_value(target, solver, info)?;
     let update = Word::from_value(update, solver, info)?;
-    let length = u32::try_from(constant_length(&target.len).expect("更新目标必须具有固定长度")).unwrap();
-    let Val::Symbolic(index) = *index else { unreachable!("更新索引必须是符号整数") };
-    let index_width = solver.length(index).expect("更新索引必须是位向量");
-    let index = Exp::Var(index);
+    let index = int_exp_128(index, solver, "vector_update", info)?;
     let max_index = binary(Exp::Bvsub, target.len.clone(), update.len.clone());
-    // 先以原始索引位宽判定范围，再把位置调整到目标容量。无符号比较同时排除负索引。
-    let in_bounds = binary(Exp::Bvule, index.clone(), resize(max_index, 128, index_width));
-    let in_bounds = if update.cap <= length {
+    let in_bounds = binary(Exp::Bvule, index.clone(), max_index);
+    let in_bounds = if constant_length(&target.len).is_some_and(|width| i128::from(update.cap) <= width) {
         in_bounds
     } else {
         let fits = binary(Exp::Bvule, update.len.clone(), target.len.clone());
         // 长度可能超过目标时，单独约束长度，防止差值下溢放行错误的位置。
         binary(Exp::And, fits, in_bounds)
     };
-    check_slice_update_range(in_bounds, solver, info)?;
+    check_vector_range(in_bounds, "vector_update", solver, info)?;
 
-    let shift = |data| smt_shift(data, target.cap, index.clone(), index_width, Exp::Bvshl, zero(target.cap));
+    let shift = |data| smt_shift(data, target.cap, index.clone(), 128, Exp::Bvshl, zero(target.cap));
     let mask = shift(low_mask(target.cap, update.len.clone()));
     let kept = binary(Exp::Bvand, target.data, Exp::Bvnot(Box::new(mask.clone())));
     let written = binary(Exp::Bvand, shift(update.low(target.cap)), mask);
@@ -665,22 +694,23 @@ pub(super) fn proven_bit_index<B: BV>(bits: &Val<B>, index: &Val<B>, solver: &So
         return None;
     }
     let in_bounds = |min| i128::from(index) < min;
-    (solver.known_signed_lower_bound(*len).is_some_and(in_bounds)
+    (solver.known_signed_range(*len).is_some_and(|range| in_bounds(*range.start()))
         || solver.structural_int_bounds(&Exp::Var(*len)).is_some_and(|(min, _)| in_bounds(min)))
     .then_some((*data, index))
 }
 
 /// 其余原语在执行前走同一个位宽具体化入口，包括字符串、RAM 和宿主向量。
 pub(crate) fn supports_unary<B: BV>(f: Unary<B>) -> bool {
-    [length::<B> as Unary<B>, not_bits, sail_unsigned, sail_signed]
+    [length::<B> as Unary<B>, not_bits, sail_unsigned, sail_signed, string_of_bits, decimal_string_of_bits]
         .iter()
         .any(|&candidate| std::ptr::fn_addr_eq(f, candidate))
 }
 
-pub(crate) fn supports_binary<B: BV>(f: Binary<B>, args: &[Val<B>], solver: &Solver<B>) -> bool {
+pub(crate) fn supports_binary<B: BV>(f: Binary<B>, args: &[Val<B>]) -> bool {
     if std::ptr::fn_addr_eq(f, vector_access::<B> as Binary<B>) {
         let [bits, index] = args else { unreachable!("二元原语须有两个操作数") };
-        return proven_bit_index(bits, index, solver).is_some();
+        return (is_dynamic(bits) || matches!(bits, Val::VectorPrefix { .. }))
+            && matches!(index, Val::I128(_) | Val::I64(_) | Val::Symbolic(_));
     }
     [
         eq_bits::<B> as Binary<B>,
@@ -711,6 +741,11 @@ pub(crate) fn supports_binary<B: BV>(f: Binary<B>, args: &[Val<B>], solver: &Sol
 
 pub(crate) fn supports_variadic<B: BV>(f: Variadic<B>, args: &[Val<B>], solver: &Solver<B>) -> bool {
     [super::slice::<B> as Variadic<B>, super::subrange].iter().any(|&candidate| std::ptr::fn_addr_eq(f, candidate))
+        || (std::ptr::fn_addr_eq(f, vector_update::<B> as Variadic<B>)
+            && matches!(
+                args,
+                [Val::SymBits { .. } | Val::VectorPrefix { .. }, Val::I128(_) | Val::I64(_) | Val::Symbolic(_), _]
+            ))
         || (std::ptr::fn_addr_eq(f, vector_update_subrange::<B> as Variadic<B>)
             && supports_update_subrange(args, solver))
 }

@@ -125,9 +125,23 @@ where
             renumber_val(&mut values.0, f);
             renumber_val(&mut values.1, f);
         }
+        VectorPrefix { len, slots } => {
+            *len = Sym { id: f(len.id) };
+            slots.iter_mut().for_each(|slot| renumber_val(slot, f));
+        }
         SymBits { data, len, .. } => {
             *data = Sym { id: f(data.id) };
             *len = Sym { id: f(len.id) };
+        }
+        StringConcat(parts) => {
+            renumber_val(&mut parts.0, f);
+            renumber_val(&mut parts.1, f);
+        }
+        FormattedString(_, v, _, len) => {
+            *v = Sym { id: f(v.id) };
+            if let Some(len) = len {
+                *len = Sym { id: f(len.id) };
+            }
         }
         Symbolic(v) => *v = Sym { id: f(v.id) },
         MixedBits(segments) => segments.iter_mut().for_each(|segment| match segment {
@@ -262,9 +276,23 @@ fn uses_in_value<B>(uses: &mut HashMap<Sym, u32>, val: &Val<B>) {
             uses_in_value(uses, &values.0);
             uses_in_value(uses, &values.1);
         }
+        VectorPrefix { len, slots } => {
+            *uses.entry(*len).or_default() += 1;
+            slots.iter().for_each(|slot| uses_in_value(uses, slot));
+        }
         SymBits { data, len, .. } => {
             *uses.entry(*data).or_default() += 1;
             *uses.entry(*len).or_default() += 1;
+        }
+        StringConcat(parts) => {
+            uses_in_value(uses, &parts.0);
+            uses_in_value(uses, &parts.1);
+        }
+        FormattedString(_, v, _, len) => {
+            *uses.entry(*v).or_default() += 1;
+            if let Some(len) = len {
+                *uses.entry(*len).or_default() += 1;
+            }
         }
         Symbolic(v) => {
             uses.insert(*v, uses.get(v).unwrap_or(&0) + 1);

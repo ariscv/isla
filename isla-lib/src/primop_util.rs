@@ -929,7 +929,7 @@ pub fn merge_concrete_val<B: BV>(
 
 fn concrete_kind<B>(value: &Val<B>) -> Option<bool> {
     match value {
-        Val::String(_) => Some(true),
+        Val::String(_) | Val::FormattedString(..) | Val::StringConcat(_) => Some(true),
         Val::I64(_) => Some(false),
         Val::Guarded(_, values) => {
             let kind = concrete_kind(&values.0)?;
@@ -1017,6 +1017,9 @@ fn merge_val_inner_mode<B: BV, const CONCRETE: bool>(
                 Ok(Val::Guarded(guard, Box::new((val_a.clone(), val_b.clone()))))
             }
         };
+    }
+    if matches!(val_a, Val::VectorPrefix { .. }) || matches!(val_b, Val::VectorPrefix { .. }) {
+        return crate::primop::vector_prefix::merge::<B, CONCRETE>(cond, val_a, val_b, solver, info);
     }
     let a_width = merge_bit_width(val_a, solver, info)?;
     let b_width = merge_bit_width(val_b, solver, info)?;

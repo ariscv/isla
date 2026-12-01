@@ -300,6 +300,14 @@ impl<B: PartialEq> PartialEq for OverlayVector<B> {
 
 impl<B: Eq> Eq for OverlayVector<B> {}
 
+/// 位向量的文本格式。整数十六进制省略前导零，十进制解释为补码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TextFormat {
+    Bits,
+    Hex,
+    Decimal,
+}
+
 /// A value is either a symbolic value, represented as `Symbolic(n)`
 /// for where n is the identifier of the variable in the SMT solver,
 /// or one of the concrete values in this enum.
@@ -319,6 +327,8 @@ pub enum Val<B> {
     Bits(B),
     MixedBits(Vec<BitsSegment<B>>),
     String(String),
+    FormattedString(TextFormat, Sym, u32, Option<Sym>),
+    StringConcat(Box<(Val<B>, Val<B>)>),
     /// 布尔守卫选取备选值。不同位宽的备选各自保留原生位宽。
     Guarded(Sym, Box<(Val<B>, Val<B>)>),
     /// 数据的 SMT 宽度为 cap，长度是 128 位整数，长度以上的位均为零。
@@ -330,6 +340,11 @@ pub enum Val<B> {
     Unit,
     Vector(Vec<Val<B>>),
     OverlayVector(Box<OverlayVector<B>>),
+    /// 只有 slots[..len] 是 Sail 向量的元素，len 为 128 位非负整数。
+    VectorPrefix {
+        len: Sym,
+        slots: Vec<Val<B>>,
+    },
     List(Vec<Val<B>>),
     Enum(EnumMember),
     Struct(HashMap<Name, Val<B>, ahash::RandomState>),
@@ -368,11 +383,18 @@ impl<B: BV> Val<B> {
                     })
                     .collect(),
             ),
+            FormattedString(fmt, sym, width, len) => {
+                FormattedString(*fmt, remap.get(*sym), *width, len.map(|s| remap.get(s)))
+            }
+            StringConcat(parts) => StringConcat(Box::new((parts.0.remap_symbols(remap), parts.1.remap_symbols(remap)))),
             String(value) => String(value.clone()),
             Guarded(guard, values) => {
                 Guarded(remap.get(*guard), Box::new((values.0.remap_symbols(remap), values.1.remap_symbols(remap))))
             }
             Unit => Unit,
+            VectorPrefix { len, slots } => {
+                VectorPrefix { len: remap.get(*len), slots: slots.iter().map(|v| v.remap_symbols(remap)).collect() }
+            }
             OverlayVector(vector) => OverlayVector(Box::new(crate::ir::OverlayVector {
                 published: None, // 导入臂使用新符号，在目的检查点重新展开。
                 uniform_base: vector.uniform_base,
@@ -445,6 +467,14 @@ impl<B: BV> Val<B> {
                 vars.insert(*data);
                 vars.insert(*len);
             }
+            StringConcat(parts) => {
+                parts.0.collect_symbolic_variables(vars);
+                parts.1.collect_symbolic_variables(vars);
+            }
+            FormattedString(_, v, _, len) => {
+                vars.insert(*v);
+                vars.extend(*len);
+            }
             Symbolic(v) => {
                 vars.insert(*v);
             }
@@ -471,6 +501,10 @@ impl<B: BV> Val<B> {
                     write.value.collect_symbolic_variables(vars);
                 }
             }
+            VectorPrefix { len, slots } => {
+                vars.insert(*len);
+                slots.iter().for_each(|v| v.collect_symbolic_variables(vars));
+            }
             Vector(vals) | List(vals) => vals.iter().for_each(|val| val.collect_symbolic_variables(vars)),
             Struct(vals) => vals.iter().for_each(|(_, val)| val.collect_symbolic_variables(vars)),
             Ctor(_, val) => val.collect_symbolic_variables(vars),
@@ -494,10 +528,18 @@ impl<B: BV> Val<B> {
         vars
     }
 
+    pub(crate) fn carries_register_reference(&self) -> bool {
+        match self {
+            Val::Ref(_) => true,
+            Val::Ctor(_, payload) => payload.carries_register_reference(),
+            _ => false,
+        }
+    }
+
     /// 检查值及其全部载荷是否包含内部的符号位宽。
     pub fn contains_sym_bits(&self) -> bool {
         match self {
-            Val::SymBits { .. } => true,
+            Val::SymBits { .. } | Val::VectorPrefix { .. } => true,
             Val::OverlayVector(vector) => {
                 vector.base.iter().any(Val::contains_sym_bits)
                     || vector.writes.iter().any(|write| write.value.contains_sym_bits())
@@ -513,6 +555,7 @@ impl<B: BV> Val<B> {
     pub fn contains_overlay_vector(&self) -> bool {
         match self {
             Val::OverlayVector(_) => true,
+            Val::VectorPrefix { slots, .. } => slots.iter().any(Val::contains_overlay_vector),
             Val::Guarded(_, values) => values.0.contains_overlay_vector() || values.1.contains_overlay_vector(),
             Val::Struct(values) | Val::SymbolicCtor(_, values) => values.values().any(Val::contains_overlay_vector),
             Val::Vector(values) | Val::List(values) => values.iter().any(Val::contains_overlay_vector),
@@ -541,6 +584,14 @@ impl<B: BV> Val<B> {
         let symtab = &shared_state.symtab;
         match self {
             Symbolic(v) => write!(buf, "v{}", v),
+            VectorPrefix { len, slots } => {
+                write!(buf, "(vector-prefix v{}", len)?;
+                for slot in slots {
+                    write!(buf, " ")?;
+                    slot.write(buf, shared_state)?;
+                }
+                write!(buf, ")")
+            }
             SymBits { data, len, cap } => write!(buf, "(sym-bits v{} v{} {})", data, len, cap),
             I64(n) => write!(buf, "(_ bv{} 64)", n),
             I128(n) => write!(buf, "(_ bv{} 128)", n),
@@ -566,6 +617,7 @@ impl<B: BV> Val<B> {
                 values.1.write(buf, shared_state)?;
                 write!(buf, ")")
             }
+            FormattedString(..) | StringConcat(_) => write!(buf, "{self:?}"),
             String(s) => write!(buf, "\"{}\"", s),
             Enum(EnumMember { enum_id, member }) => {
                 let members = shared_state.type_info.enums.get(&enum_id.to_name()).ok_or_else(|| {
@@ -678,13 +730,13 @@ impl<B: BV> Val<B> {
             }
             (Val::String(_), Ty::String) => Ok(()),
             (Val::Unit, Ty::Unit) => Ok(()),
-            (Val::Vector(_) | Val::OverlayVector(_), Ty::Vector(_)) => Ok(()), // TODO: element type
-            (Val::Vector(_) | Val::OverlayVector(_), Ty::FixedVector(_, _)) => Ok(()), // TODO: element type
-            (Val::List(_), Ty::List(_)) => Ok(()),                             // TODO: element type
-            (Val::Enum(_), Ty::Enum(_)) => Ok(()),                             // TODO: element type
-            (Val::Struct(_), Ty::Struct(_)) => Ok(()),                         // TODO: element type
-            (Val::Ctor(_, _), _) => Ok(()),                                    // TODO
-            (Val::Ref(_), _) => Ok(()),                                        // TODO
+            (Val::Vector(_) | Val::OverlayVector(_) | Val::VectorPrefix { .. }, Ty::Vector(_)) => Ok(()), // TODO: element type
+            (Val::Vector(_) | Val::OverlayVector(_) | Val::VectorPrefix { .. }, Ty::FixedVector(_, _)) => Ok(()), // TODO: element type
+            (Val::List(_), Ty::List(_)) => Ok(()),     // TODO: element type
+            (Val::Enum(_), Ty::Enum(_)) => Ok(()),     // TODO: element type
+            (Val::Struct(_), Ty::Struct(_)) => Ok(()), // TODO: element type
+            (Val::Ctor(_, _), _) => Ok(()),            // TODO
+            (Val::Ref(_), _) => Ok(()),                // TODO
             (Val::Poison, _) => Ok(()),
             (_, _) => Err(format!("value {} doesn't appear to match type {:?}", self.to_string(shared_state), ty)),
         }

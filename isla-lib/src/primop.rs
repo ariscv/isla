@@ -62,7 +62,9 @@ pub mod float;
 pub mod memory;
 mod stable_pack;
 pub(crate) mod sym_bits;
+pub(crate) mod text;
 mod vector_bits;
+pub(crate) mod vector_prefix;
 
 #[cfg(test)]
 mod primitive_operator_tests;
@@ -1106,7 +1108,7 @@ fn sub_nat<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc)
 
 pub(crate) fn length<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
     match x {
-        Val::SymBits { len, .. } => Ok(Val::Symbolic(len)),
+        Val::SymBits { len, .. } | Val::VectorPrefix { len, .. } => Ok(Val::Symbolic(len)),
         Val::Guarded(guard, values) => {
             let yes = guarded_comparison_arm(guard, length(values.0, solver, info), info)?;
             let no = guarded_comparison_arm(guard, length(values.1, solver, info), info)?;
@@ -2650,8 +2652,26 @@ pub(crate) fn vector_access<B: BV>(
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
+    vector_access_with_choices(vec, n, false, solver, info)
+}
+
+pub(crate) fn vector_access_with_choices<B: BV>(
+    vec: Val<B>,
+    n: Val<B>,
+    keep_choices: bool,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
     if let Some((data, index)) = sym_bits::proven_bit_index(&vec, &n, solver) {
         return solver.define_bitvector(Exp::Extract(index, index, Box::new(Exp::Var(data))), info).into();
+    }
+    if let Val::VectorPrefix { len, slots } = vec {
+        return vector_prefix::access(len, slots, n, None, solver, info);
+    }
+    if let Val::SymBits { data, len, cap } = vec {
+        let (index, width) = vector_prefix::checked_index(len, &n, "vector_access", solver, info)?;
+        let shifted = smt_shift(Exp::Var(data), cap, index, width, Exp::Bvlshr, smt_zeros(i128::from(cap)));
+        return solver.define_bitvector(Exp::Extract(0, 0, Box::new(shifted)), info).into();
     }
     if matches!(&vec, Val::Bits(_) | Val::MixedBits(_) | Val::Symbolic(_)) {
         let length = length_bits(&vec, solver, info)?;
@@ -2744,7 +2764,7 @@ pub(crate) fn vector_access<B: BV>(
             Some(bit) => Ok(Val::Bits(bit)),
             None => Err(ExecError::Type(format!("vector_access {:?} {:?}", &bits, &n), info)),
         },
-        (v @ (Val::Vector(_) | Val::OverlayVector(_)), n) => overlay_vector::read(v, n, solver, info),
+        (v @ (Val::Vector(_) | Val::OverlayVector(_)), n) => overlay_vector::read(v, n, keep_choices, solver, info),
         (vec, n) => Err(ExecError::Type(format!("vector_access {:?} {:?}", &vec, &n), info)),
     }
 }
@@ -2768,11 +2788,12 @@ fn check_slice_update_bounds<B: BV>(
     };
     assert!(matches!(width, 64 | 128), "更新索引必须是机器整数或整数");
     let in_bounds = Exp::Bvule(Box::new(index), Box::new(smt_u64_width(u64::from(max_index), width)));
-    check_slice_update_range(in_bounds, solver, info)
+    check_vector_range(in_bounds, "vector_update", solver, info)
 }
 
-fn check_slice_update_range<B: BV>(
+fn check_vector_range<B: BV>(
     in_bounds: Exp<Sym>,
+    operation: &'static str,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<(), ExecError> {
@@ -2780,7 +2801,7 @@ fn check_slice_update_range<B: BV>(
         && solver.check_sat_with_for_range(&Exp::Not(Box::new(in_bounds.clone())), info).is_sat()?
     {
         if !solver.check_sat_with_for_range(&in_bounds, info).is_sat()? {
-            return Err(ExecError::OutOfBounds("vector_update"));
+            return Err(ExecError::OutOfBounds(operation));
         }
         return Err(ExecError::RetryCondition(in_bounds, info));
     }
@@ -3095,6 +3116,14 @@ pub fn vector_update<B: BV>(
     _: &mut LocalFrame<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
+    if matches!(args[0], Val::VectorPrefix { .. }) {
+        let mut args = args.into_iter();
+        let Val::VectorPrefix { len, slots } = args.next().unwrap() else { unreachable!() };
+        return vector_prefix::access(len, slots, args.next().unwrap(), args.next(), solver, info);
+    }
+    if sym_bits::is_dynamic(&args[0]) {
+        return sym_bits::update_subrange(&args[0], &args[1], &args[2], solver, info);
+    }
     // We could support some MixedBits cases directly, if necessary
     if matches!(args[0], Val::Vector(_) | Val::OverlayVector(_)) {
         if !matches!(args[1], Val::I64(_) | Val::I128(_) | Val::Symbolic(_)) {
@@ -3256,6 +3285,7 @@ pub(crate) fn eq_string<B: BV>(
             }
             (Val::Guarded(guard, values), rhs) => (guard, (&values.0, rhs), (&values.1, rhs)),
             (lhs, Val::Guarded(guard, values)) => (guard, (lhs, &values.0), (lhs, &values.1)),
+            (a, b) if text::is_string(a) && text::is_string(b) => return text::equal(a, b, solver, info),
             _ => return Err(ExecError::Type(format!("eq_string {lhs:?} {rhs:?}"), info)),
         };
         let yes = compare(yes.0, yes.1, solver, info)?;
@@ -3268,28 +3298,17 @@ pub(crate) fn eq_string<B: BV>(
 fn concat_str<B: BV>(lhs: Val<B>, rhs: Val<B>, _: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
     match (lhs, rhs) {
         (Val::String(lhs), Val::String(rhs)) => Ok(Val::String(format!("{}{}", lhs, rhs))),
+        (lhs, rhs) if text::is_string(&lhs) && text::is_string(&rhs) => Ok(Val::StringConcat(Box::new((lhs, rhs)))),
         (lhs, rhs) => Err(ExecError::Type(format!("concat_str {:?} {:?}", &lhs, &rhs), info)),
     }
 }
 
 fn hex_str<B: BV>(n: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
-    let is_i64 = matches!(&n, Val::Symbolic(sym) if solver.length(*sym) == Some(64));
-    match concretize_proven_i128(n, solver, info)? {
-        Val::I128(n) if is_i64 => Ok(Val::String(format!("0x{:x}", i64::try_from(n).unwrap()))),
-        Val::I128(n) => Ok(Val::String(format!("0x{:x}", n))),
-        Val::I64(n) => Ok(Val::String(format!("0x{:x}", n))),
-        Val::Symbolic(_) => Err(ExecError::SymbolicLength("hex_str", info)),
-        other => Err(ExecError::Type(format!("hex_str {other:?}"), info)),
-    }
+    text::format(n, crate::ir::TextFormat::Hex, solver, info)
 }
 
 fn dec_str<B: BV>(n: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
-    match concretize_proven_i128(n, solver, info)? {
-        Val::I128(n) => Ok(Val::String(format!("{}", n))),
-        Val::I64(n) => Ok(Val::String(format!("{}", n))),
-        Val::Symbolic(_) => Err(ExecError::SymbolicLength("dec_str", info)),
-        other => Err(ExecError::Type(format!("dec_str {other:?}"), info)),
-    }
+    text::format(n, crate::ir::TextFormat::Decimal, solver, info)
 }
 
 // Strings can never be symbolic
@@ -3353,6 +3372,11 @@ pub fn eq_anything<B: BV>(
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
+    if matches!(lhs, Val::FormattedString(..) | Val::StringConcat(_))
+        || matches!(rhs, Val::FormattedString(..) | Val::StringConcat(_))
+    {
+        return eq_string(lhs, rhs, solver, info);
+    }
     if matches!(lhs, Val::Guarded(..)) || matches!(rhs, Val::Guarded(..)) {
         return compare_guarded(lhs, rhs, solver, info, eq_anything);
     }
@@ -3591,115 +3615,16 @@ fn string_take<B: BV>(s: Val<B>, n: Val<B>, solver: &mut Solver<B>, info: Source
     }
 }
 
-fn string_of_segment<B: BV>(
-    segment: &BitsSegment<B>,
-    solver: &mut Solver<B>,
-    op: &'static str,
-    info: SourceLoc,
-) -> Result<String, ExecError> {
-    match segment {
-        BitsSegment::Concrete(bv) => Ok(bv.to_string()),
-        BitsSegment::Symbolic(sym) => {
-            if !solver.check_sat(info).is_sat()? {
-                return Err(ExecError::SymbolicLength(op, info));
-            }
-            let width = solver.length(*sym).expect("字符串转换参数必须是位向量");
-            let (candidate, string) = {
-                let mut model = Model::new(solver);
-                model.set_complete_model(true);
-                let ModelVal::Exp(candidate @ (Exp::Bits(_) | Exp::Bits64(_))) = model.get_var(*sym)? else {
-                    panic!("字符串转换的模型必须是位向量")
-                };
-                let string = if width <= B::MAX_WIDTH {
-                    let Val::Bits(bits) = model.get_val(&Val::Symbolic(*sym))? else {
-                        panic!("字符串转换必须物化为位向量")
-                    };
-                    bits.to_string()
-                } else {
-                    // 超过具体表示上限的符号位向量直接格式化完整模型，不能经过 i128。
-                    let mut bits = match &candidate {
-                        Exp::Bits(bits) => bits.clone(),
-                        Exp::Bits64(bits) => bits.to_vec(),
-                        _ => unreachable!("候选已经确认是位向量"),
-                    };
-                    if width == 129 {
-                        // 与 B129 的标签位加 32 位十六进制数据格式保持一致。
-                        bits.resize(132, false);
-                    }
-                    let mut buf = Vec::new();
-                    crate::simplify::write_bits(&mut buf, &bits).unwrap();
-                    String::from_utf8(buf).unwrap()
-                };
-                (candidate, string)
-            };
-            if solver.check_sat_with(&Exp::Neq(Box::new(Exp::Var(*sym)), Box::new(candidate)), info).is_unsat()? {
-                Ok(string)
-            } else {
-                Err(ExecError::SymbolicLength(op, info))
-            }
-        }
-    }
+fn string_of_bits<B: BV>(v: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+    text::format(v, crate::ir::TextFormat::Bits, solver, info)
 }
 
-fn string_of_bits<B: BV>(bv: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
-    let string = match replace_mixed_bits(bv, solver, info)? {
-        Val::Bits(bv) => bv.to_string(),
-        Val::Symbolic(sym) => string_of_segment::<B>(&BitsSegment::Symbolic(sym), solver, "string_of_bits", info)?,
-        other => return Err(ExecError::Type(format!("string_of_bits {other:?}"), info)),
-    };
-    Ok(Val::String(string))
-}
-
-fn decimal_string_of_bits<B: BV>(bv: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
-    let bits = match replace_mixed_bits(bv, solver, info)? {
-        Val::Bits(bv) => bv.to_vec(),
-        Val::Symbolic(sym) => {
-            if !solver.check_sat(info).is_sat()? {
-                return Err(ExecError::SymbolicLength("decimal_string_of_bits", info));
-            }
-            let candidate = {
-                let mut model = Model::new(solver);
-                model.set_complete_model(true);
-                let ModelVal::Exp(candidate @ (Exp::Bits(_) | Exp::Bits64(_))) = model.get_var(sym)? else {
-                    panic!("十进制字符串转换的模型必须是位向量")
-                };
-                candidate
-            };
-            if !solver
-                .check_sat_with(&Exp::Neq(Box::new(Exp::Var(sym)), Box::new(candidate.clone())), info)
-                .is_unsat()?
-            {
-                return Err(ExecError::SymbolicLength("decimal_string_of_bits", info));
-            }
-            match candidate {
-                Exp::Bits(bits) => bits,
-                Exp::Bits64(bits) => bits.to_vec(),
-                _ => unreachable!("候选已经确认是位向量"),
-            }
-        }
-        other => return Err(ExecError::Type(format!("decimal_string_of_bits {other:?}"), info)),
-    };
-    // 按完整位宽解释二进制补码，避免宽位向量经过 i128 时丢失高位。
-    let mut bytes = vec![0_u8; bits.len().div_ceil(8)];
-    for (index, bit) in bits.iter().enumerate() {
-        if *bit {
-            bytes[index / 8] |= 1 << (index % 8);
-        }
-    }
-    let mut value = num_bigint::BigInt::from_bytes_le(num_bigint::Sign::Plus, &bytes);
-    if bits.last() == Some(&true) {
-        value -= num_bigint::BigInt::from(1) << bits.len();
-    }
-    Ok(Val::String(value.to_string()))
+fn decimal_string_of_bits<B: BV>(v: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+    text::format(v, crate::ir::TextFormat::Decimal, solver, info)
 }
 
 fn string_of_int<B: BV>(n: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
-    match concretize_proven_i128(n, solver, info)? {
-        Val::I128(n) => Ok(Val::String(n.to_string())),
-        Val::I64(n) => Ok(Val::String(n.to_string())),
-        Val::Symbolic(_) => Err(ExecError::SymbolicLength("string_of_int", info)),
-        other => Err(ExecError::Type(format!("string_of_int {other:?}"), info)),
-    }
+    dec_str(n, solver, info)
 }
 
 fn putchar<B: BV>(_c: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {
@@ -3709,35 +3634,31 @@ fn putchar<B: BV>(_c: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>,
     Ok(Val::Unit)
 }
 
-fn print<B: BV>(_message: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {
-    //if let Val::String(message) = message {
-    //    eprintln!("Stdout: {}", message)
-    //}
+fn print<B: BV>(message: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {
+    if text::is_string(&message) && !matches!(message, Val::String(_)) {
+        eprintln!("{message:?}");
+    }
     Ok(Val::Unit)
 }
 
-fn prerr<B: BV>(_message: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {
-    //if let Val::String(message) = message {
-    //    eprintln!("Stderr: {}", message)
-    //}
+fn prerr<B: BV>(message: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {
+    if text::is_string(&message) && !matches!(message, Val::String(_)) {
+        eprintln!("{message:?}");
+    }
     Ok(Val::Unit)
 }
 
-fn print_string<B: BV>(
-    _prefix: Val<B>,
-    _message: Val<B>,
-    _: &mut Solver<B>,
-    _: SourceLoc,
-) -> Result<Val<B>, ExecError> {
+fn print_string<B: BV>(prefix: Val<B>, message: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {
+    if !matches!((&prefix, &message), (Val::String(_), Val::String(_))) {
+        eprintln!("{prefix:?} {message:?}");
+    }
     Ok(Val::Unit)
 }
 
-fn prerr_string<B: BV>(
-    _prefix: Val<B>,
-    _message: Val<B>,
-    _: &mut Solver<B>,
-    _: SourceLoc,
-) -> Result<Val<B>, ExecError> {
+fn prerr_string<B: BV>(prefix: Val<B>, message: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {
+    if !matches!((&prefix, &message), (Val::String(_), Val::String(_))) {
+        eprintln!("{prefix:?} {message:?}");
+    }
     Ok(Val::Unit)
 }
 
@@ -3749,11 +3670,17 @@ fn prerr_int<B: BV>(_prefix: Val<B>, _n: Val<B>, _: &mut Solver<B>, _: SourceLoc
     Ok(Val::Unit)
 }
 
-fn print_endline<B: BV>(_message: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {
+fn print_endline<B: BV>(message: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {
+    if text::is_string(&message) && !matches!(message, Val::String(_)) {
+        eprintln!("{message:?}");
+    }
     Ok(Val::Unit)
 }
 
-fn prerr_endline<B: BV>(_message: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {
+fn prerr_endline<B: BV>(message: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {
+    if text::is_string(&message) && !matches!(message, Val::String(_)) {
+        eprintln!("{message:?}");
+    }
     Ok(Val::Unit)
 }
 
@@ -3921,20 +3848,7 @@ fn isla_read_vreg_internal<B: BV>(
         return Err(ExecError::Type(format!("isla_read_vreg expected 11 arguments, got {}", args.len()), info));
     }
 
-    let sew = expect_concrete_len(args[1].clone(), "isla_read_vreg", solver, info)?;
-    let sew = u32::try_from(sew).map_err(|_| ExecError::Overflow)?;
-    let vrid = concretize_proven_i128(args[2].clone(), solver, info)?;
-    if matches!(vrid, Val::Symbolic(_)) {
-        return Err(ExecError::SymbolicLength("isla_read_vreg", info));
-    }
-    let vrid = usize::try_from(expect_i128_arg(&vrid, "isla_read_vreg vrid", solver, info)?)
-        .map_err(|_| ExecError::Overflow)?;
-    let num_elem_arg = args[0].clone();
-
-    if !matches!(sew, 8 | 16 | 32 | 64) {
-        return Err(ExecError::Type(format!("isla_read_vreg invalid SEW {}", sew), info));
-    }
-
+    let [num_elem_arg, sew_arg, vrid_arg] = std::array::from_fn(|i| args[i].clone());
     let regs = args
         .into_iter()
         .skip(3)
@@ -3942,15 +3856,33 @@ fn isla_read_vreg_internal<B: BV>(
         .collect::<Result<Vec<_>, _>>()?;
 
     let vlen = length_bits(&regs[0], solver, info)?;
-    if vlen == 0 || vlen % sew != 0 {
-        return Err(ExecError::Type(format!("isla_read_vreg invalid VLEN {} for SEW {}", vlen, sew), info));
-    }
     for reg in &regs[1..] {
         if length_bits(reg, solver, info)? != vlen {
             return Err(ExecError::Type("isla_read_vreg register width mismatch".to_string(), info));
         }
     }
 
+    if solver.region_queries_deferred()
+        && [&num_elem_arg, &sew_arg, &vrid_arg].iter().any(|v| matches!(v, Val::Symbolic(_)))
+    {
+        return vector_bits::read_symbolic_layout(num_elem_arg, sew_arg, vrid_arg, &regs, vlen, solver, info);
+    }
+    let sew = expect_concrete_len(sew_arg, "isla_read_vreg", solver, info)?;
+    let sew = u32::try_from(sew).map_err(|_| ExecError::Overflow)?;
+    let vrid = concretize_proven_i128(vrid_arg, solver, info)?;
+    if matches!(vrid, Val::Symbolic(_)) {
+        return Err(ExecError::SymbolicLength("isla_read_vreg", info));
+    }
+    let vrid = usize::try_from(expect_i128_arg(&vrid, "isla_read_vreg vrid", solver, info)?)
+        .map_err(|_| ExecError::Overflow)?;
+
+    if !matches!(sew, 8 | 16 | 32 | 64) {
+        return Err(ExecError::Type(format!("isla_read_vreg invalid SEW {}", sew), info));
+    }
+
+    if vlen == 0 || vlen % sew != 0 {
+        return Err(ExecError::Type(format!("isla_read_vreg invalid VLEN {} for SEW {}", vlen, sew), info));
+    }
     let elem_per_reg = (vlen / sew) as usize;
     let max_num_elem = elem_per_reg * regs.len();
     let num_elem = expect_concrete_len(num_elem_arg, "isla_read_vreg", solver, info)?;
@@ -6256,9 +6188,18 @@ mod tests {
         for width in [7, 8, 64, 128] {
             let sym = solver.declare_const(Ty::BitVec(width), info);
             solver.assert_eq(Exp::Var(sym), smt_ones(i128::from(width)));
-            let expected = crate::bitvector::b129::B129::get_slice_int(width, -1, 0).to_string();
-            assert_eq!(string_of_bits(Val::Symbolic(sym), &mut solver, info)?, Val::String(expected));
-            assert_eq!(decimal_string_of_bits(Val::Symbolic(sym), &mut solver, info)?, Val::String("-1".into()));
+            let expected = if width % 4 == 0 {
+                format!("0x{}", "F".repeat((width / 4) as usize))
+            } else {
+                format!("0b{}", "1".repeat(width as usize))
+            };
+            for (f, expected) in
+                [(string_of_bits::<B64> as Unary<B64>, expected), (decimal_string_of_bits, "-1".into())]
+            {
+                let text = f(Val::Symbolic(sym), &mut solver, info)?;
+                assert!(solver.check_sat(info).is_sat()?);
+                assert_eq!(Model::new(&mut solver).get_val(&text)?, Val::String(expected));
+            }
         }
         Ok(())
     }
@@ -7658,6 +7599,97 @@ mod tests {
             value => panic!("expected vector result, got {:?}", value),
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn read_vreg_deferred_keeps_count_width_and_register_data() -> Result<(), ExecError> {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let info = SourceLoc::unknown();
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let count = solver.declare_const(Ty::BitVec(128), info);
+        let wide = solver.declare_const(Ty::Bool, info);
+        let sew = solver
+            .define_const(Exp::Ite(Box::new(Exp::Var(wide)), Box::new(smt_i128(16)), Box::new(smt_i128(8))), info);
+        let reg = solver.declare_bitvector(32, info);
+        solver.assert(Exp::Bvule(Box::new(Exp::Var(count)), Box::new(smt_i128(3))));
+        let mut args = vec![Val::Symbolic(count), Val::Symbolic(sew), Val::I128(0), Val::Symbolic(reg)];
+        args.extend((1..8).map(|_| Val::Bits(B64::new(0x12345678, 32))));
+        solver.start_transaction();
+        let result = solver.with_deferred_region_queries(|solver| {
+            let result = isla_read_vreg_internal(args, solver, info)?;
+            assert!(matches!(solver.check_deferred_assertions(info), None | Some(SmtResult::Unsat)));
+            Ok::<_, ExecError>(result)
+        })?;
+        solver.commit_transaction();
+        for (wide_value, n, expected) in
+            [(false, 0, vec![]), (false, 3, vec![0x44, 0x33, 0x22]), (true, 3, vec![0x3344, 0x1122, 0x5678])]
+        {
+            let arm = solver.start_transaction();
+            solver.assert_eq(Exp::Var(reg), bits64(0x11223344, 32));
+            solver.assert_eq(Exp::Var(wide), Exp::Bool(wide_value));
+            solver.assert_eq(Exp::Var(count), smt_i128(n));
+            assert_eq!(solver.check_sat(info), SmtResult::Sat);
+            let width = if wide_value { 16 } else { 8 };
+            let expected: Vec<_> = expected.into_iter().map(|v| Val::Bits(B64::new(v, width))).collect();
+            assert_eq!(Model::new(&solver).get_val(&result)?, Val::Vector(expected.clone()));
+            assert_eq!(length(result.clone(), &mut solver, info)?, Val::Symbolic(count));
+            if n == 0 {
+                assert!(matches!(
+                    vector_access(result.clone(), Val::I128(0), &mut solver, info),
+                    Err(ExecError::OutOfBounds("vector_access"))
+                ));
+            } else {
+                let idx = solver.declare_const(Ty::BitVec(1), info);
+                let lane = vector_access(result.clone(), Val::Symbolic(idx), &mut solver, info)?;
+                let mut frame = LocalFrame::new(crate::ir::RETURN, &[], &crate::ir::Ty::Unit, None, &[]);
+                let updated = vector_update(
+                    vec![result.clone(), Val::Symbolic(idx), Val::Bits(B64::zeros(width))],
+                    &mut solver,
+                    &mut frame,
+                    info,
+                )?;
+                for selected in 0..2 {
+                    let branch = solver.start_transaction();
+                    solver.assert_eq(Exp::Var(idx), bits64(selected, 1));
+                    assert_eq!(solver.check_sat(info), SmtResult::Sat);
+                    assert_eq!(Model::new(&solver).get_val(&lane)?, expected[selected as usize]);
+                    let mut after = expected.clone();
+                    after[selected as usize] = Val::Bits(B64::zeros(width));
+                    assert_eq!(Model::new(&solver).get_val(&updated)?, Val::Vector(after));
+                    solver.rollback_transaction(branch);
+                }
+            }
+            solver.rollback_transaction(arm);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_vreg_deferred_invalid_layout_has_an_exit_counterexample() -> Result<(), ExecError> {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let info = SourceLoc::unknown();
+        let ctx = Context::new(Config::new());
+        for control in 0..3 {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let invalid = solver.declare_const(Ty::Bool, info);
+            let mut controls = vec![Val::I128(1), Val::I128(16), Val::I128(31)];
+            let bad = [17, 9, 32][control];
+            let good = concrete_i128_arg(&controls[control]).unwrap();
+            controls[control] = Val::Symbolic(solver.define_const(
+                Exp::Ite(Box::new(Exp::Var(invalid)), Box::new(smt_i128(bad)), Box::new(smt_i128(good))),
+                info,
+            ));
+            controls.extend((0..8).map(|_| Val::Bits(B64::zeros(32))));
+            let arm = solver.start_transaction();
+            solver.with_deferred_region_queries(|solver| -> Result<(), ExecError> {
+                isla_read_vreg_internal(controls, solver, info)?;
+                assert_eq!(solver.check_deferred_assertions(info), Some(SmtResult::Sat));
+                Ok(())
+            })?;
+            solver.rollback_transaction(arm);
+        }
         Ok(())
     }
 
