@@ -399,6 +399,13 @@ class ProjectEvents(unittest.TestCase):
         self.assertEqual(compare([write, other]), compare([other, write]))
         self.assertEqual(compare([write, other, read]), compare([write, read, other]))
 
+    def test_overlapping_writes_preserve_tag_order_at_equal_byte_value(self):
+        first = {"operation": "write", "address": "#x10", "bytes": 1, "data": "#xaa", "tag": "#b0"}
+        second = {**first, "tag": "#b1"}
+        for detailed in (False, True):
+            self.assertNotEqual(comparable_events(self.scene, [first, second], detailed=detailed),
+                                comparable_events(self.scene, [second, first], detailed=detailed))
+
     def test_overlapping_writes_use_little_endian_bytes(self):
         wide = {"operation": "write", "address": "0x10", "bytes": 2, "data": "0xbbaa"}
         high = {**wide, "address": "0x11", "bytes": 1, "data": "0xbb"}

@@ -820,7 +820,7 @@ def comparable_events(scene, trace, *, detailed=False):
                     reads_after_writes[event, offset, len(writes_by_byte.get(byte_address, ()))] += 1
                 else:
                     byte = (data >> (offset * 8)) & 0xff
-                    writes_by_byte.setdefault(byte_address, []).append(byte)
+                    writes_by_byte.setdefault(byte_address, []).append((byte, *event[4:]))
         elif kind == "Abstract" and event[1] in scene["ordered_primitives"]:
             ordered_calls.setdefault(event[1], []).append(event[2])
     return Counter(accesses), writes_by_byte, reads_after_writes, ordered_calls
