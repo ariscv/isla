@@ -130,7 +130,12 @@ fn constant(exp: &Exp<Sym>) -> Option<Exp<Sym>> {
 }
 
 // 小的无符号闭区间可作为现有有限域投影的锚点。合取取交，析取须两侧都覆盖。
-fn unsigned_anchor_upper<B: BV>(exp: &Exp<Sym>, target: &Exp<Sym>, prefix: &PathConditions<'_, B>) -> Option<u8> {
+fn unsigned_anchor_upper<B: BV>(
+    exp: &Exp<Sym>,
+    target: &Exp<Sym>,
+    prefix: &PathConditions<'_, B>,
+    guard_holds: impl Fn(&Exp<Sym>) -> bool + Copy,
+) -> Option<u8> {
     use Exp::*;
     stacker::maybe_grow(32 * 1024, 1024 * 1024, || {
         let literal = |value| match resolve(value, prefix) {
@@ -140,17 +145,38 @@ fn unsigned_anchor_upper<B: BV>(exp: &Exp<Sym>, target: &Exp<Sym>, prefix: &Path
             }
             _ => None,
         };
-        let upper = |operand| unsigned_anchor_upper(operand, target, prefix);
+        let matches_anchor = |operand| {
+            let mut operand = resolve(operand, prefix);
+            while let ZeroExtend(_, inner) | SignExtend(_, inner) = operand {
+                // 扩展只添加高位，扩展后的无符号上界也覆盖原位模式。
+                operand = resolve(inner, prefix);
+            }
+            operand == target
+        };
+        let upper = |operand| unsigned_anchor_upper(operand, target, prefix, guard_holds);
         match resolve_guard(exp, prefix) {
             And(a, b) => match (upper(a), upper(b)) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             },
-            Or(a, b) => Some(upper(a)?.max(upper(b)?)),
-            Bvule(a, b) | Eq(a, b) if resolve(a, prefix) == target => literal(b),
-            Bvuge(a, b) | Eq(a, b) if resolve(b, prefix) == target => literal(a),
-            Bvult(a, b) if resolve(a, prefix) == target => literal(b)?.checked_sub(1),
-            Bvugt(a, b) if resolve(b, prefix) == target => literal(a)?.checked_sub(1),
+            Or(a, b) => {
+                let right = upper(b)?;
+                if let Not(guard) = resolve_guard(a, prefix) {
+                    if guard_holds(guard) {
+                        return Some(right);
+                    }
+                }
+                Some(upper(a)?.max(right))
+            }
+            Not(inner) => match resolve_guard(inner, prefix) {
+                Not(value) => upper(value),
+                _ => None,
+            },
+            Bool(false) => Some(0),
+            Bvule(a, b) | Eq(a, b) if matches_anchor(a) => literal(b),
+            Bvuge(a, b) | Eq(a, b) if matches_anchor(b) => literal(a),
+            Bvult(a, b) if matches_anchor(a) => literal(b)?.checked_sub(1),
+            Bvugt(a, b) if matches_anchor(b) => literal(a)?.checked_sub(1),
             _ => None,
         }
     })
@@ -737,8 +763,28 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         answer
     }
 
+    pub(crate) fn project_loop_domain(&self, target: Sym, project_assertions: bool) -> FiniteDomain {
+        if project_assertions {
+            let domain = self.project_loop_input_domain(target);
+            if !matches!(domain, FiniteDomain::Unknown) {
+                return domain;
+            }
+        }
+        if stopping() {
+            return FiniteDomain::Unknown;
+        }
+        // 只在精确投影未得到结果时使用定义的结构上界。
+        // 位宽规则与断言无关，所得候选仍须由调用方检查或带守卫交付。
+        let Some((width, upper)) =
+            self.length(target).zip(self.structural_unsigned_upper(target).and_then(|upper| u8::try_from(upper).ok()))
+        else {
+            return FiniteDomain::Unknown;
+        };
+        FiniteDomain::Bounded((0..=upper).map(|value| bits64(u64::from(value), width)).collect())
+    }
+
     /// 循环控制量可由未离散化的外部输入计算。先取该输入已证明的小区间，再投影实际控制量。
-    pub(crate) fn project_unsigned_loop_domain(&self, target: Sym) -> FiniteDomain {
+    fn project_loop_input_domain(&self, target: Sym) -> FiniteDomain {
         let Some(prefix) = PathConditions::new(self) else { return FiniteDomain::Unknown };
         let mut pending = vec![target];
         let mut seen = HashSet::new();
@@ -755,15 +801,36 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 pending.extend(dependencies);
                 continue;
             }
-            let Some(width) = self.length(source) else { continue };
-            let upper =
-                prefix.assertions().filter_map(|exp| unsigned_anchor_upper(exp, &Exp::Var(source), &prefix)).min();
-            if let Some(upper) = upper {
-                let values = (0..=upper).map(|value| bits64(u64::from(value), width)).collect();
-                let domain = self.project_finite_values(&prefix, target, source, values);
-                if !matches!(domain, FiniteDomain::Unknown) {
-                    return domain;
-                }
+            let Some(width) = self.length(source).filter(|width| (1..=128).contains(width)) else { continue };
+            let signed = self.known_signed_range(source).expect("循环投影使用同一个有效前缀");
+            let signed_max = i128::MAX >> (128 - width);
+            let lower = (*signed.start()).max(!signed_max);
+            let upper = (*signed.end()).min(signed_max);
+            let candidates = if upper.checked_sub(lower).is_some_and(|span| (0..=i128::from(u8::MAX)).contains(&span)) {
+                let literal = |value: i128| {
+                    if width <= 64 {
+                        Exp::Bits64(B64::get_slice_int(width, value, 0))
+                    } else {
+                        Exp::Bits((0..width).map(|bit| value >> bit & 1 == 1).collect())
+                    }
+                };
+                (lower..=upper).map(literal).collect()
+            } else {
+                let upper = prefix
+                    .assertions()
+                    .filter_map(|exp| {
+                        unsigned_anchor_upper(exp, &Exp::Var(source), &prefix, |guard| {
+                            prefix.known_choice(self, guard) == Some(true)
+                        })
+                    })
+                    .min();
+                let Some(upper) = upper else { continue };
+                let upper = upper.min(u8::MAX >> (8 - width.min(8)));
+                (0..=upper).map(|value| bits64(u64::from(value), width)).collect()
+            };
+            let domain = self.project_finite_values(&prefix, target, source, candidates);
+            if !matches!(domain, FiniteDomain::Unknown) {
+                return domain;
             }
         }
         FiniteDomain::Unknown

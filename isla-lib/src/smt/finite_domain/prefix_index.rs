@@ -721,7 +721,6 @@ impl<'a, B: BV> PathConditions<'a, B> {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn known_choice(&self, solver: &Solver<'_, B>, guard: &Exp<Sym>) -> Option<bool> {
         let mut facts = self.index.arm_facts.borrow_mut();
         facts.choice(guard, solver, self)

@@ -2134,3 +2134,95 @@ fn late_source_dependency_walk_skips_unrelated_definitions() {
     assert!(!affected.contains(&unrelated));
     assert_eq!(affected.len(), 2, "只需登记输入和消费该输入的定义");
 }
+
+#[test]
+fn loop_domain_covers_a_widened_three_bit_field_without_an_equality_assertion() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let input = solver.declare_bitvector(64, info);
+    let last =
+        solver.define_bitvector(Exp::ZeroExtend(61, Box::new(Exp::Extract(31, 29, Box::new(Exp::Var(input))))), info);
+
+    assert_eq!(solver.project_loop_domain(last, true), FiniteDomain::Bounded((0..8).map(|n| bits64(n, 64)).collect()),);
+}
+
+#[test]
+fn loop_domain_projects_guarded_equalities_through_sign_extension() {
+    use Exp::*;
+
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let input = solver.declare_bitvector(64, info);
+    let skip = solver.declare_const(Ty::Bool, info);
+    let widened = solver.define_bitvector(SignExtend(64, Box::new(Var(input))), info);
+    let endpoint = solver.define_bitvector(Bvsub(Box::new(Var(input)), Box::new(bits64(1, 64))), info);
+    let allows = |value| Box::new(Eq(Box::new(Var(widened)), Box::new(bits64(value, 128))));
+    let allowed = Box::new(Or(allows(1), allows(8)));
+    solver.assert(Or(Box::new(Not(Box::new(Not(Box::new(Var(skip)))))), allowed));
+
+    assert_eq!(solver.project_loop_domain(endpoint, true), FiniteDomain::Unknown);
+    let scoped = solver.start_transaction_with_guard(Some(Not(Box::new(Var(skip)))));
+    let found = solver.project_loop_domain(endpoint, true);
+    let (FiniteDomain::Known(values) | FiniteDomain::Bounded(values)) = found else {
+        panic!("活动守卫已推出有限域");
+    };
+    assert!(values.contains(&bits64(0, 64)));
+    assert!(values.contains(&bits64(7, 64)));
+    solver.rollback_transaction(scoped);
+    assert_eq!(solver.project_loop_domain(endpoint, true), FiniteDomain::Unknown);
+}
+
+#[test]
+fn loop_domain_projects_a_signed_range_without_losing_negative_endpoints() {
+    use Exp::*;
+
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let n = solver.declare_bitvector(64, info);
+    let last = solver.define_bitvector(Bvsub(Box::new(Var(n)), Box::new(bits64(1, 64))), info);
+    solver.assert(Bvsge(Box::new(Var(n)), Box::new(bits64(0, 64))));
+    solver.assert(Bvsle(Box::new(Var(n)), Box::new(bits64(2, 64))));
+
+    let (FiniteDomain::Known(mut values) | FiniteDomain::Bounded(mut values)) = solver.project_loop_domain(last, true)
+    else {
+        panic!("有符号闭区间已给出完整取值");
+    };
+    values.sort_by_key(|value| match value {
+        Bits64(bits) => bits.signed(),
+        _ => unreachable!(),
+    });
+    assert_eq!(values, [bits64(u64::MAX, 64), bits64(0, 64), bits64(1, 64)]);
+}
+
+#[test]
+fn loop_domain_projects_a_negative_narrow_input_at_its_original_width() {
+    use Exp::*;
+
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    let context = Context::new(config);
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let input = solver.declare_bitvector(8, info);
+    let last = solver.define_bitvector(SignExtend(56, Box::new(Var(input))), info);
+    solver.assert(Bvsge(Box::new(Var(input)), Box::new(bits64(254, 8))));
+    solver.assert(Bvsle(Box::new(Var(input)), Box::new(bits64(1, 8))));
+
+    let (FiniteDomain::Known(values) | FiniteDomain::Bounded(values)) = solver.project_loop_domain(last, true) else {
+        panic!("窄输入的负值经过符号扩展后仍可枚举");
+    };
+    assert_eq!(values, [bits64(u64::MAX - 1, 64), bits64(u64::MAX, 64), bits64(0, 64), bits64(1, 64)]);
+}

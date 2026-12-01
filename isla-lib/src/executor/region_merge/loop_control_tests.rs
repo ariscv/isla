@@ -14,7 +14,7 @@ fn loop_control_domains_group_equal_values_and_filter_by_parent() {
     let c = solver.declare_const(smtlib::Ty::Bool, info);
     let guard = |sym, x, y| Val::Guarded(sym, Box::new((x, y)));
     let count = guard(a, guard(b, Val::I64(1), Val::I64(4)), guard(c, Val::I64(4), Val::I64(2)));
-    let candidates = domain(&count, &Ty::I64, &mut solver, info, false, false).unwrap().unwrap();
+    let candidates = domain(&count, &Ty::I64, &mut solver, info, false).unwrap().unwrap();
     assert_eq!(candidates.iter().map(|v| v.value.clone()).collect::<Vec<_>>(), [Val::I64(1), Val::I64(2), Val::I64(4)]);
     for (index, x) in candidates.iter().enumerate() {
         for y in &candidates[index + 1..] {
@@ -27,10 +27,10 @@ fn loop_control_domains_group_equal_values_and_filter_by_parent() {
     });
     assert_eq!(solver.check_sat_with(&missing, info), SmtResult::Unsat);
     solver.assert(smtlib::Exp::Var(a));
-    let candidates = domain(&count, &Ty::I64, &mut solver, info, false, false).unwrap().unwrap();
+    let candidates = domain(&count, &Ty::I64, &mut solver, info, false).unwrap().unwrap();
     assert_eq!(candidates.iter().map(|v| v.value.clone()).collect::<Vec<_>>(), [Val::I64(1), Val::I64(4)]);
     solver.assert(smtlib::Exp::Not(Box::new(smtlib::Exp::Var(b))));
-    let candidates = domain(&count, &Ty::I64, &mut solver, info, false, false).unwrap().unwrap();
+    let candidates = domain(&count, &Ty::I64, &mut solver, info, false).unwrap().unwrap();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].value, Val::I64(4));
 }
@@ -44,12 +44,12 @@ fn loop_control_domains_keep_signed_integer_and_bitvector_types() {
     let info = SourceLoc::unknown();
     let flag = solver.declare_const(smtlib::Ty::Bool, info);
     let free = solver.declare_const(smtlib::Ty::BitVec(64), info);
-    assert!(domain(&Val::Symbolic(free), &Ty::I64, &mut solver, info, false, false).unwrap().is_none());
+    assert!(domain(&Val::Symbolic(free), &Ty::I64, &mut solver, info, false).unwrap().is_none());
     let both = Val::Guarded(flag, Box::new((Val::I128(-1), Val::I128(1))));
     assert!(concrete_recursive_control(&both, &solver));
     let mixed = Val::Guarded(flag, Box::new((Val::I64(1), Val::Symbolic(free))));
     assert!(!concrete_recursive_control(&mixed, &solver));
-    let found = domain(&both, &Ty::I128, &mut solver, info, false, false).unwrap().unwrap();
+    let found = domain(&both, &Ty::I128, &mut solver, info, false).unwrap().unwrap();
     assert!(found.iter().any(|part| part.value == Val::I128(-1)));
     for width in [2, 32, 64] {
         let symbol = solver.define_const(
@@ -60,7 +60,7 @@ fn loop_control_domains_keep_signed_integer_and_bitvector_types() {
             ),
             info,
         );
-        let found = domain(&Val::Symbolic(symbol), &Ty::Bits(width), &mut solver, info, false, false).unwrap().unwrap();
+        let found = domain(&Val::Symbolic(symbol), &Ty::Bits(width), &mut solver, info, false).unwrap().unwrap();
         assert_eq!(
             found.iter().map(|part| part.value.clone()).collect::<Vec<_>>(),
             [Val::Bits(B64::new(1, width)), Val::Bits(B64::new(2, width))]
@@ -131,7 +131,7 @@ fn loop_control_domain_follows_trailing_zero_count_through_signed_division() {
     let count = Val::Symbolic(solver.define_const(Extract(63, 0, Box::new(Var(merged))), info));
 
     let values = |solver: &mut Solver<B64>| {
-        domain(&count, &Ty::I64, solver, info, false, false)
+        domain(&count, &Ty::I64, solver, info, false)
             .unwrap()
             .expect("尾零数的有限候选通过移位和整除到达段数")
             .into_iter()
@@ -417,5 +417,22 @@ fn iteration_groups_keep_only_varying_control_bits() {
     );
     let high_bits_clear = Eq(Box::new(Extract(63, 1, Box::new(Var(*narrowed)))), Box::new(Bits64(B64::new(0, 63))));
     assert_eq!(solver.check_sat_with(&Not(Box::new(high_bits_clear)), info), SmtResult::Unsat);
+    solver.rollback_transaction(root);
+}
+
+#[test]
+fn nested_loop_keeps_all_guarded_candidates_for_exit_validation() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let flag = solver.declare_const(smtlib::Ty::Bool, info);
+    let count = Val::Guarded(flag, Box::new((Val::I64(1), Val::I64(4))));
+    let root = solver.start_transaction();
+    let candidates =
+        solver.with_deferred_region_queries(|solver| domain(&count, &Ty::I64, solver, info, false).unwrap().unwrap());
+    assert_eq!(candidates.len(), 2);
+    assert_eq!((candidates[0].value.clone(), &candidates[0].guard), (Val::I64(1), &Var(flag)));
+    assert_eq!((candidates[1].value.clone(), &candidates[1].guard), (Val::I64(4), &Not(Box::new(Var(flag)))));
     solver.rollback_transaction(root);
 }
