@@ -2652,6 +2652,16 @@ pub(crate) fn vector_access<B: BV>(
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
+    vector_access_with_choices(vec, n, false, solver, info)
+}
+
+pub(crate) fn vector_access_with_choices<B: BV>(
+    vec: Val<B>,
+    n: Val<B>,
+    keep_choices: bool,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
     if let Some((data, index)) = sym_bits::proven_bit_index(&vec, &n, solver) {
         return solver.define_bitvector(Exp::Extract(index, index, Box::new(Exp::Var(data))), info).into();
     }
@@ -2754,7 +2764,7 @@ pub(crate) fn vector_access<B: BV>(
             Some(bit) => Ok(Val::Bits(bit)),
             None => Err(ExecError::Type(format!("vector_access {:?} {:?}", &bits, &n), info)),
         },
-        (v @ (Val::Vector(_) | Val::OverlayVector(_)), n) => overlay_vector::read(v, n, solver, info),
+        (v @ (Val::Vector(_) | Val::OverlayVector(_)), n) => overlay_vector::read(v, n, keep_choices, solver, info),
         (vec, n) => Err(ExecError::Type(format!("vector_access {:?} {:?}", &vec, &n), info)),
     }
 }

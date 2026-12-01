@@ -780,7 +780,13 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                 Op::Bvadd => primop::add_bits(args[0].clone(), args[1].clone(), solver, info),
                 Op::Bvsub => primop::sub_bits(args[0].clone(), args[1].clone(), solver, info),
                 Op::Bvmul => primop::mul_bits(args[0].clone(), args[1].clone(), solver, info),
-                Op::Bvaccess => primop::vector_access(args[0].clone(), args[1].clone(), solver, info),
+                Op::Bvaccess => primop::vector_access_with_choices(
+                    args[0].clone(),
+                    args[1].clone(),
+                    local_state.speculative_access.is_some() && local_state.concrete_choices.is_some(),
+                    solver,
+                    info,
+                ),
                 Op::Concat => primop::append(args[0].clone(), args[1].clone(), solver, info),
                 Op::Not => primop::not_bool(args[0].clone(), solver, info),
                 Op::And => primop::and_bool(args[0].clone(), args[1].clone(), solver, info),
@@ -1843,9 +1849,14 @@ fn run_special_primop<'ir, B: BV>(
         }
         frame.pc += 1
     } else if f == REG_DEREF && args.len() == 1 {
-        if let Val::Ref(reg) =
-            eval_exp(&args[0], cost::make_mut(&mut frame.local_state), shared_state, solver, info)?.into_owned()
-        {
+        let mut operands =
+            symbolic_length::eval_operands_before_concrete_choice(args, frame, shared_state, solver, info)?;
+        let mut reference = operands.pop().unwrap();
+        if matches!(&reference, Val::Guarded(..)) {
+            frame.pending_retry_operand = Some((frame.pc, Val::Vector(vec![reference.clone()])));
+            concrete_values::resolve(&mut reference, &frame.local_state.concrete_choices, solver, info)?;
+        }
+        if let Val::Ref(reg) = reference {
             let local = cost::make_mut(&mut frame.local_state);
             let value =
                 read_register(&mut local.regs, local.speculative_access.as_ref(), reg, shared_state, solver, info)?
@@ -3257,7 +3268,8 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 } else {
                     symbolic_length::eval_operands([arg1, arg2], frame, shared_state, solver, *info)?
                 };
-                if !std::ptr::fn_addr_eq(*f, primop::vector_access::<B> as primop::Binary<B>) {
+                let vector_access = std::ptr::fn_addr_eq(*f, primop::vector_access::<B> as primop::Binary<B>);
+                if !vector_access {
                     for value in &mut args {
                         crate::primop_util::materialize_overlays(value, solver, *info)?;
                     }
@@ -3309,8 +3321,15 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     solver,
                     if merge_record::enabled() { primop::binary_effect(*f) } else { None },
                     |solver, frame| {
-                        let _ = frame;
-                        if deferred_jump.is_some() {
+                        if vector_access {
+                            primop::vector_access_with_choices(
+                                arg1.clone(),
+                                arg2.clone(),
+                                frame.region_execution.is_some() && frame.local_state.concrete_choices.is_some(),
+                                solver,
+                                *info,
+                            )
+                        } else if deferred_jump.is_some() {
                             primop::bits_comparison_guard(arg1.clone(), arg2.clone(), bits_unequal, solver, *info)
                         } else {
                             f(arg1.clone(), arg2.clone(), solver, *info)

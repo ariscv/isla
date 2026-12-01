@@ -224,7 +224,13 @@ fn bounded<B: BV>(
     }
 }
 
-pub(crate) fn read<B: BV>(v: Val<B>, n: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+pub(crate) fn read<B: BV>(
+    v: Val<B>,
+    n: Val<B>,
+    keep_choices: bool,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
     let (base, writes) = parts(&v);
     let index = match n {
         Val::I128(n) => {
@@ -249,7 +255,17 @@ pub(crate) fn read<B: BV>(v: Val<B>, n: Val<B>, solver: &mut Solver<B>, info: So
             } else if candidates.iter().any(|v| v.contains_overlay_vector()) {
                 let mut v = v;
                 materialize_overlays(&mut v, solver, info)?;
-                return read(v, Val::Symbolic(n), solver, info);
+                return read(v, Val::Symbolic(n), keep_choices, solver, info);
+            } else if keep_choices {
+                // 原始下标已检查；最后一个槽覆盖所有剩余合法值。
+                let mut result = base[count - 1].clone();
+                for (i, item) in base[..count - 1].iter().enumerate().rev() {
+                    if item != &base[count - 1] {
+                        let hit = same_index(VectorIndex::Symbolic(n), VectorIndex::Concrete(i), solver);
+                        result = Val::Guarded(condition_sym(hit, solver, info), Box::new((item.clone(), result)));
+                    }
+                }
+                return Ok(result);
             } else {
                 let unsigned = if width < 128 {
                     solver.define_const(Exp::ZeroExtend(128 - width, Box::new(Exp::Var(n))), info)
