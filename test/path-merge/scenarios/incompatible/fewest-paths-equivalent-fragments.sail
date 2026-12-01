@@ -1,6 +1,6 @@
 // --- TOML
 // title = "字符串最后一次使用后合并结果"
-// intent = "同标签的片段共用一次 encode_label 调用。字符串在调用后失活，四个原始片段可以在函数出口交付一组。"
+// intent = "显式关闭不同具体值合并。同标签的片段共用一次 encode_label 调用。字符串在调用后失活，四个原始片段可以在函数出口交付一组。"
 // inputs = { path_a = 1, path_z = 1, path_w = 1 }
 // merge_concrete_values = false # 非缺省配置
 // expect_local_rejections = [{ function = "prop", pc = 46, reason = "IncompatibleState" }, { function = "prop", pc = 27, reason = "IncompatibleState" }]

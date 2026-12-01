@@ -1,6 +1,6 @@
 // --- TOML
 // title = "标签两两不同的片段不得过度合并"
-// intent = "两个内层分支产生三种标签 p、q、s：(a=0,z=0)->p，(a=0,z=1) 与 (a=1,w=0)->q，(a=1,w=1)->s。状态不等价的片段不能并，期望正好 3 条路径。四个内层出口按 p、q、s 分三组计算标签。"
+// intent = "显式关闭不同具体值合并。两个内层分支产生三种标签 p、q、s：(a=0,z=0)->p，(a=0,z=1) 与 (a=1,w=0)->q，(a=1,w=1)->s。当前配置按仍活跃的标签分成三组。四个内层出口按 p、q、s 分三组计算标签。"
 // inputs = { path_a = 1, path_z = 1, path_w = 1 }
 // merge_concrete_values = false # 非缺省配置
 // expect_local_rejections = [{ function = "prop", pc = 46, reason = "IncompatibleState" }, { function = "prop", pc = 27, reason = "IncompatibleState" }]

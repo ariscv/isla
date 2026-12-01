@@ -5,7 +5,7 @@
 // inputs = { path_n = 2 }
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
-// must_merge = "零至三层的调用树返回后共享同一后续，保留递归进入顺序上的写事件。"
+// must_merge = "零至三层的调用树返回后共享同一后续，每一层在其深度对应的地址恰写一次。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b00" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b01" }, accesses = [{ operation = "write", address = "0x9901", bytes = 1, data = "0x65" }] },

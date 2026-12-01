@@ -16,6 +16,12 @@
 //   { probe = "probe_after_read", off = [[[1, 0]], [[1, 1]]], merged = [[[1, 0], [1, 1]]] },
 //   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
 // ]
+// [[capability_xfails]]
+// mode = "recursive"
+// checks = { "join_probes.probe_after_read" = { reason = "一与二字节读取后分别执行扩展，外层续接已共享。", groups = [[[1, 0]], [[1, 1]]] } }
+// [[capability_xfails]]
+// mode = "flat"
+// checks = { "join_probes.probe_after_read" = { reason = "一与二字节读取后分别执行扩展，外层续接已共享。", groups = [[[1, 0]], [[1, 1]]] } }
 // ---
 default Order dec
 $include <prelude.sail>

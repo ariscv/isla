@@ -41,7 +41,7 @@ function prop(mode : bits(2)) -> bool = {
   device_state = 0xABCDEF0100000002;
   let 'width = if mode[0] == bitzero then 4 else 8;
   let data = 0x1122334455667789[8 * width - 1 .. 0];
-  let joined = match device_access(mode[1 .. 1], width, data) {
+  let joined : bits(64) = match device_access(mode[1 .. 1], width, data) {
     Some(raw) => sail_zero_extend(raw, 64),
     None() => 0xFFFFFFFFFFFFFFFF,
   };

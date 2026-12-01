@@ -6,7 +6,7 @@
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
 // loop_entries = [{ function = "segment_order", arg = 0, values = [1, 2] }]
-// must_merge = "两种具体段数与失败出口在共同返回点汇合，按输入保留返回值和 RAM 访问顺序。"
+// must_merge = "两种具体段数与失败出口在共同返回点汇合，按输入保留返回值和 RAM 读写依赖。"
 // must_not_merge = "译址分支仍在循环内，成功臂继续读取在该分支前取得的字节，不可按出口活跃性裁剪。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x11" }, accesses = [{ operation = "write", address = "0x9a00", bytes = 1, data = "0x10" }, { operation = "read", address = "0x9a00", bytes = 1, data = "0x10" }, { operation = "write", address = "0x9a00", bytes = 1, data = "0x11" }] },

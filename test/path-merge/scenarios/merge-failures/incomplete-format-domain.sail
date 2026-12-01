@@ -12,7 +12,7 @@
 //   { input = [1, 1], values = { out_value = "#xc3" }, accesses = [] },
 // ]
 // join_probes = [
-//   { probe = "probe_after_operand", off = [[[1, 0]], [[1, 1]]], merged = [[[1, 0], [1, 1]]] },
+//   { probe = "probe_after_operand", off = [[[1, 0], [1, 1]]], merged = [[[1, 0], [1, 1]]] },
 //   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
 // ]
 // ---

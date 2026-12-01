@@ -10,7 +10,7 @@
 //   { input = [0], values = { out_value = "#x11" }, accesses = [{ operation = "write", address = "0x9000", bytes = 1, data = "0x11" }, { operation = "write", address = "0x9001", bytes = 1, data = "0x22" }, { operation = "read", address = "0x9000", bytes = 1, data = "0x11" }, { operation = "write", address = "0x9008", bytes = 2, data = "0x1111" }] },
 //   { input = [1], values = { out_value = "#x22" }, accesses = [{ operation = "write", address = "0x9000", bytes = 1, data = "0x11" }, { operation = "write", address = "0x9001", bytes = 1, data = "0x22" }, { operation = "read", address = "0x9000", bytes = 1, data = "0x11" }, { operation = "write", address = "0x9008", bytes = 1, data = "0x11" }, { operation = "read", address = "0x9001", bytes = 1, data = "0x22" }, { operation = "write", address = "0x9009", bytes = 1, data = "0x22" }] },
 // ]
-// must_merge = "两个段数各自执行后，带守卫保留逐输入的返回字节与有序访存，并在同一续点合成一条完成路径。"
+// must_merge = "两个段数各自执行后，带守卫保留逐输入的返回字节、读写地址和数据，并在同一续点合成一条完成路径。"
 // join_probes = [
 //   { probe = "read_table", off = [[[0]], [[1]], [[1]]], merged = [["*"], [[1]]] },
 //   { probe = "probe_join_after_loop", off = [[[0]], [[1]]], merged = [["*"]] },

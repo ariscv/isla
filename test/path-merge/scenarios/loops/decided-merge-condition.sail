@@ -16,6 +16,7 @@
 //   { input = [3], values = { out_value = "#x22", out_payload = "#x22" }, accesses = [{ operation = "write", address = "0x3000", bytes = 1, data = "0x22" }, { operation = "read", address = "0x3000", bytes = 1, data = "0x22" }] },
 // ]
 // join_probes = [
+//   { probe = "before_match", off = [[[0], [2]], [[1]], [[3]]], merged = [["*"]] },
 //   { probe = "finish_value", off = [[[0], [2]], [[1]], [[3]]], merged = [["*"]] },
 // ]
 // ---
@@ -40,9 +41,13 @@ function step(x : bits(2)) -> step_result = {
 
 function finish_value(value : bits(8)) -> bits(8) = value
 
+function before_match() -> unit = ()
+
 function prop(x : bits(2)) -> bool = {
   path_x = x;
-  let (value, payload) : (bits(8), bits(8)) = match step(x) {
+  let result = step(x);
+  before_match();
+  let (value, payload) : (bits(8), bits(8)) = match result {
     StepOk(data) => (load((), 64, 0x0000000000003000, 1), data),
     StepErr() => (0x00, 0x00)
   };

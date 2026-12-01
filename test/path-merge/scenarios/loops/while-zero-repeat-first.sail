@@ -14,6 +14,7 @@
 // ]
 //
 // join_probes = [
+//   { probe = "after_while", off = [[[0]], [[1]]], merged = [["*"]] },
 //   { probe = "finish_value", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---
@@ -44,10 +45,13 @@ function repeat_steps(n : bits(2)) -> bits(2) = {
 
 function finish_value(value : bits(4)) -> bits(4) = value
 
+function after_while() -> unit = ()
+
 function prop(x : bits(1)) -> bool = {
   path_x = x;
   let n : bits(2) = if x == 0b1 then 0b10 else 0b00;
   let before = while_steps(n);
+  after_while();
   let after = repeat_steps(n);
   out_value = finish_value(before @ after);
   true

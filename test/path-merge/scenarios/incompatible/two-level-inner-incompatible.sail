@@ -1,6 +1,6 @@
 // --- TOML
 // title = "内层不能合并，外层仍合并"
-// intent = "内层区域的两臂字符串不同且不合并（merge_concrete_values=false），内层岔成两个普通片段；外层 a 的两臂仍在自己的汇合点合并，并把标签相同的到达项并成一组。三个分支出口按 p、q 分两组计算尾段。"
+// intent = "显式关闭不同具体值合并。内层区域的两臂字符串不同且不合并（merge_concrete_values=false），内层岔成两个普通片段；外层 a 的两臂仍在自己的汇合点合并，并把标签相同的到达项并成一组。三个分支出口按 p、q 分两组计算尾段。"
 // inputs = { path_a = 1, path_z = 1 }
 // merge_concrete_values = false # 非缺省配置
 // expect_local_rejections = [{ function = "prop", pc = 30, reason = "IncompatibleState" }]

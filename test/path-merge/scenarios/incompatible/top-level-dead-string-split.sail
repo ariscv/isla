@@ -28,8 +28,8 @@ function prop(a : bits(1)) -> bool = {
   var label : string = "init";
   var r : bits(1) = 0b0;
   if a == 0b0 then { label = "p"; r = 0b0 } else { label = "q"; r = 0b1 };
-  probe_join_caller();
   label = "done";
+  probe_join_caller();
   out_value = if label == "done" then r else not_vec(r);
   out_value == a
 }

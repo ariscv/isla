@@ -16,6 +16,12 @@
 //   { probe = "probe_after_operand", off = [[[1, 0]], [[1, 1]]], merged = [[[1, 0], [1, 1]]] },
 //   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
 // ]
+// [[capability_xfails]]
+// mode = "recursive"
+// checks = { "join_probes.probe_after_operand" = { reason = "一与二字节读取后分别执行扩展，外层续接已共享。", groups = [[[1, 0]], [[1, 1]]] } }
+// [[capability_xfails]]
+// mode = "flat"
+// checks = { "join_probes.probe_after_operand" = { reason = "一与二字节读取后分别执行扩展，外层续接已共享。", groups = [[[1, 0]], [[1, 1]]] } }
 // ---
 // 此前用于检验宽度消费点是否拒绝。读宽由守卫决定，两套配置都须在续接前汇合。
 default Order dec

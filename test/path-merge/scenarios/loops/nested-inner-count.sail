@@ -17,6 +17,7 @@
 // ]
 //
 // join_probes = [
+//   { probe = "after_inner", off = [[[0], [2]], [[1], [3]], [[0]], [[1]], [[2]], [[3]]], merged = [["*"], ["*"]] },
 //   { probe = "finish_value", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
 // ]
 // ---
@@ -43,12 +44,15 @@ function write_inner(m, j, prior_count) = {
 
 function finish_value(value : bits(3)) -> bits(3) = value
 
+function after_inner() -> unit = ()
+
 function prop(x : bits(2)) -> bool = {
   path_x = x;
   var count : bits(3) = 0b000;
   foreach (j from 0 to 1) {
     let 'm : range(1, 2) = if x[j] == bitone then 2 else 1;
-    count = write_inner(m, j, count)
+    count = write_inner(m, j, count);
+    after_inner()
   };
   out_value = finish_value(count);
   count == 0b010 + sail_zero_extend(x[0 .. 0], 3) + sail_zero_extend(x[1 .. 1], 3)
