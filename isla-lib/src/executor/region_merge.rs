@@ -880,6 +880,46 @@ fn static_call_rejection<B: BV>(
     })
 }
 
+/// 汇合产生的标签分支可由新的根区域认证。仍使用原始标签守卫构造两臂。
+pub(super) fn defer_joined_ctor_branch<'ir, B: BV>(
+    condition: Sym,
+    frame: &LocalFrame<'ir, B>,
+    state: &TaskState<B>,
+    shared: &SharedState<'ir, B>,
+    solver: &Solver<B>,
+    info: SourceLoc,
+) -> bool {
+    if frame.region_execution.is_some()
+        || frame.region_replay.is_some()
+        || frame.speculation_mode != SpeculationMode::Off
+        || frame.execution_limit_state.has_sampled_branch()
+        || super::region_engine::prefix_resume::active(frame)
+        || !solver.validates_candidates()
+        || !solver.defer_region_checks()
+        || solver.joined_ctor_test(condition).is_none()
+        || !can_fold_iterations(state, policy(frame, state, info))
+        || state.region_negative_cache.lock().unwrap().contains_key(&(frame.function_name, frame.pc))
+        || (state.zero_announce_exit && can_reach_instruction_announcement(frame, shared))
+    {
+        return false;
+    }
+    let limits = state.execution_limits.as_ref().expect("区域准入须有执行配置");
+    let summaries =
+        state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, limits.region_global_state));
+    region(frame, shared, summaries, limits.region_loop_analysis).is_ok_and(|region| {
+        !region.has_back_edge
+            && region.kind == RegionKind::Reconvergent
+            && static_call_rejection(
+                &mut region.nodes.iter().copied(),
+                frame,
+                shared,
+                summaries,
+                limits.defer_call_effect_checks,
+            )
+            .is_none()
+    })
+}
+
 pub(super) enum RegionResult {
     GuardedExits,
     Merged,
