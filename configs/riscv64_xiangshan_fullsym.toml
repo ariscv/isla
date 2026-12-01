@@ -59,10 +59,8 @@ plat_enable_dirty_update = false
 plat_enable_misaligned_access = true
 plat_clint_base = "0x0000000038000000"
 plat_clint_size = "0x0000000000010000"
-# 外部 reservation 判断也保持符号，避免固定成功。
-match_reservation = "undefined : %bool"
-cancel_reservation = "()"
-load_reservation = "()"
+# Isla reservation 普通函数使用两个符号状态；香山按 64 字节 cache block 比较。
+sys_reservation_set_size = "64 : %i64"
 # Sail model/core/callbacks.sail:60-63，已知 CSR 名称反查后只进入空写回调。
 csr_name_write_callback = "()"
 # Sail model/core/callbacks.sail:64-67，CSR 号转名称后只进入空写回调。
@@ -286,7 +284,7 @@ initial = [
     "or (bvslt sys_pmp_grain #x0000000000000001) (not (= ((_ extract 4 3) pmpcfg_n[63].bits) #b10))",
 ]
 
-# 香山 PMA 九段地图，全部为左闭右开。Sail 无独立 atomic 属性。
+# 香山 PMA 九段地图，全部为左闭右开。DRAM 支持 AMOCAS.W/D/Q，设备区拒绝 AMO 和 LR/SC。
 # misaligned：香山可缓存 DRAM 的普通非对齐访问由硬件完成（no_fault）；PMA 不可缓存的设备区非对齐报
 # access fault（5/7），故这些段用 access_fault；空洞靠 R/W/X=false 报权限错误，保持 no_fault 以免 4/6 抢先。
 # 需要具有拆分前区域检查与 PBMT 传播的新 Sail IR；旧 IR 先拆分再检查，不能保证此策略生效。
@@ -296,6 +294,8 @@ name = "xiangshan_0"
 base = "0x0000000000000000"
 size = "0x0000000010000000"
 attr = "mmio"
+atomic = false
+atomic_support = "none"
 executable = false
 misaligned = "access_fault"
 
@@ -304,6 +304,8 @@ name = "xiangshan_1"
 base = "0x0000000010000000"
 size = "0x0000000010000000"
 attr = "mmio"
+atomic = false
+atomic_support = "none"
 executable = true
 misaligned = "access_fault"
 
@@ -312,6 +314,8 @@ name = "xiangshan_2"
 base = "0x0000000020000000"
 size = "0x0000000018020000"
 attr = "mmio"
+atomic = false
+atomic_support = "none"
 executable = false
 misaligned = "access_fault"
 
@@ -320,6 +324,8 @@ name = "xiangshan_3"
 base = "0x0000000038020000"
 size = "0x0000000000001000"
 attr = "mmio"
+atomic = false
+atomic_support = "none"
 executable = true
 misaligned = "access_fault"
 
@@ -328,6 +334,8 @@ name = "xiangshan_4"
 base = "0x0000000038021000"
 size = "0x0000000000fe1000"
 attr = "mmio"
+atomic = false
+atomic_support = "none"
 executable = false
 misaligned = "access_fault"
 
@@ -336,12 +344,16 @@ name = "xiangshan_5"
 base = "0x0000000039002000"
 size = "0x0000000000ffe000"
 attr = "hole"
+atomic = false
+atomic_support = "none"
 
 [[pma_regions]]
 name = "xiangshan_6"
 base = "0x000000003a000000"
 size = "0x0000000046000000"
 attr = "mmio"
+atomic = false
+atomic_support = "none"
 executable = false
 misaligned = "access_fault"
 
@@ -350,6 +362,8 @@ name = "xiangshan_7"
 base = "0x0000000080000000"
 size = "0x000007ff80000000"
 attr = "ram"
+atomic = true
+atomic_support = "cas_q"
 misaligned = "no_fault"
 
 [[pma_regions]]
@@ -357,3 +371,5 @@ name = "xiangshan_8"
 base = "0x0000080000000000"
 size = "0x0000f80000000000"
 attr = "hole"
+atomic = false
+atomic_support = "none"

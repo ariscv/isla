@@ -241,10 +241,10 @@ clint_enabled = false
 
 PMA 的配置类型、别名、解析、校验、Sail IR 编码与符号 size 注入位于
 `src/isarch/target/riscv/`，通用配置库不解释 PMA。
-配置只使用顶层 `[[pma_regions]]`，既有配置无需修改。
+配置只使用顶层 `[[pma_regions]]`。注入地图时，IR 须包含 11 字段的 `PMA` record，旧 IR 的 10 字段布局会报错。
 includes 中的 PMA 数组由后加载文件整体替换，不按 region 名合并。
 
-同一张表内可选填 `atomic`、`backing`：
+同一张表内可选填 `atomic`、`atomic_support`、`backing`：
 
 ```toml
 [[pma_regions]]
@@ -256,18 +256,30 @@ atomic = true
 backing = "memory"
 ```
 
-`atomic` 可省略，省略表示未声明；`backing` 可省略或取 `memory`、
-`device_bus`、`denied`。二者仅记录硬件能力和接线，不注入 Sail 字段，
-本阶段也不据此过滤 testcase。旧别名的属性和“别名底座→明细覆盖”顺序保持不变。
-Sail 的 AMO 支持级别、cacheable／coherent 执行效果仍有模型能力缺口；模型侧建议
-是后续独立补齐相应语义，本次不改 Sail。
+`atomic=false` 编码为 `AMONone`＋`RsrvNone`；`atomic=true` 未写明细时采用
+`AMOArithmetic`，CAS 宽度必须另写。`atomic_support` 可取 `none`、`swap`、
+`logical`、`arithmetic`、`cas_w`、`cas_d`、`cas_q`。各 CAS 等级包含经典 AMO，
+并限制 CAS 最大宽度。`atomic=false` 与允许 AMO／reservation 的显式明细冲突时拒绝配置。
+未写 `atomic` 和 `atomic_support` 的旧平台默认 `AMOCASQ`，保留其已启用 AMO 的
+原接纳范围；指令译码仍负责检查扩展启用。新编码需要含 `PMA.atomic_support` 的新 IR。
+`backing` 可省略或取 `memory`、`device_bus`、`denied`，只作接线记录。
+普通非对齐访问的拆分前检查和 PBMT 传播由 Sail 模型执行。
+
+Isla 的顺序 reservation 模型需用严格 IR 入口加
+`--variable ISLA_RESERVATION=true` 生成。两个寄存器 `reservation_valid`（bool）和
+`reservation_addr`（模型物理地址位宽）由 target 主动符号化并随样本导出／重放，
+无需放入不支持 bool 的 `[symbolic_registers]`。默认按精确地址匹配；平台可在
+`[const_primops]` 写 `sys_reservation_set_size = "64 : %i64"`，将匹配粒度设为
+64 字节 block（香山配置采用此值）。大小必须为 1..4096 的二次幂，否则启动报错。
+该模型不模拟其他 hart 的干扰或任意 SC 失败；其他后端默认仍使用外部 reservation
+接口。香山 DRAM 采用 `atomic_support = "cas_q"`，MMIO 采用 `atomic = false`。配置与 IR 应配套使用。
 
 以下 W10／W17 示例可直接使用。符号 size 输出仍为
 `pma_regions.<name>.size`，路径缓存的 `pma_sizes` 和 schema 保持原格式。
 
 把模型 PMA 地图写入 IR 顶层寄存器 `zpma_regions`（`%list(%struct zPMA_Region)`，
 模型的 `zpmaCheck`/`zmatching_pma` 逐项遍历）——启动时按配置构造
-list-of-records 值注入 `default_registers`，模型逻辑与 IR **零改动**。
+list-of-records 值注入 `default_registers`，权限语义由同版模型 IR 执行。
 region 布局与 IR record 对齐：**base+size（非 base+end）**；配置列表按 base
 降序注入（与 IR 固化列表次序一致）。与 `[[memory_regions]]` 的关系是**正交
 两层**：
@@ -286,7 +298,8 @@ region 布局与 IR record 对齐：**base+size（非 base+end）**；配置列�
 | `readable`/`writable`/`executable`/`cacheable`/`coherent`/`read_idempotent`/`write_idempotent`/`supports_cbo_zero`/`include_in_device_tree` | bool | 全 false，唯 `include_in_device_tree=true` |
 | `misaligned` | `"no_fault"` / `"access_fault"` / `"alignment_fault"` | `no_fault` |
 | `reservability` | `"eventual"` / `"non_eventual"` / `"none"` | `none` |
-| `atomic`（可选元数据） | bool | 未声明，不由别名推导 |
+| `atomic` | bool | 未声明 |
+| `atomic_support` | `none` / `swap` / `logical` / `arithmetic` / `cas_w` / `cas_d` / `cas_q` | 旧平台 `cas_q`；显式 atomic=true 时 `arithmetic`，false 时 `none` |
 | `backing`（可选元数据） | `"memory"` / `"device_bus"` / `"denied"` | 未声明 |
 
 注意 `supports_cbo_zero` 是单个 z（IR 里 `zsupports_cbo_zzero` 的双 z 是
