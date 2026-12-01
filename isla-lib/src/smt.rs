@@ -1047,6 +1047,15 @@ impl<B: BV> Trace<B> {
     pub fn to_vec(&self) -> Vec<&Event<B>> {
         self.events_rev().collect()
     }
+
+    /// 时间顺序的检查点段长度，包含空段和共享头部事件。
+    pub fn segment_event_counts(&self) -> Vec<usize> {
+        let mut counts = std::iter::successors(Some(self), |trace| trace.tail.as_ref().as_ref())
+            .map(|trace| trace.local_len() + trace.head_prefix.as_ref().map_or(0, |prefix| prefix.events.len()))
+            .collect::<Vec<_>>();
+        counts.reverse();
+        counts
+    }
 }
 
 static TRACE_EVENT_GUARDS: OnceLock<()> = OnceLock::new();

@@ -1806,7 +1806,8 @@ pub fn write_events_in_context<B: BV>(
                     }
                     Def::DeclareFun(v, arg_tys, result_ty) => {
                         ftcx.to_mut().insert(*v, (arg_tys.clone(), result_ty.clone()));
-                        write!(buf, "(declare_fun {}{} (", opts.variable_prefix, v)?;
+                        let command = if opts.just_smt { "declare-fun" } else { "declare_fun" };
+                        write!(buf, "({} {}{} (", command, opts.variable_prefix, v)?;
                         for ty in arg_tys {
                             write_ty(buf, ty, symtab)?;
                             write!(buf, " ")?
@@ -1831,7 +1832,18 @@ pub fn write_events_in_context<B: BV>(
                         }
                     }
                     Def::DefineEnum(name, size) => {
-                        if !opts.just_smt {
+                        if opts.just_smt && opts.define_enum {
+                            let members = &shared_state.type_info.enums[name];
+                            let name = zencode::decode(symtab.to_str(*name));
+                            write!(buf, "(declare-datatypes ((|{}| 0)) ((", name)?;
+                            for (index, member) in members.iter().enumerate() {
+                                if index > 0 {
+                                    write!(buf, " ")?;
+                                }
+                                write!(buf, "(|{}|)", zencode::decode(symtab.to_str(*member)))?;
+                            }
+                            write!(buf, ")))")?;
+                        } else if !opts.just_smt {
                             let members = shared_state.type_info.enums.get(name).ok_or_else(|| {
                                 Error::new(ErrorKind::Other, format!("Failed to get enumeration '{}'", name))
                             })?;

@@ -57,6 +57,8 @@ enum Subcommand {
     ListInstructions,
     /// 显示指令执行路径树
     Tree { instruction: String },
+    /// 离线路径缓存导出。
+    ExportDag { output: std::path::PathBuf },
     /// 复用 solve-state 的探索条件，常驻判定或回放变异记录。
     Fuzz { clauses: Vec<String>, extensions: Vec<String>, instruction_names: Vec<String>, run_all: bool },
     /// 求解具体 ISA 状态值，支持通过 clause/扩展/指令名筛选。
@@ -75,6 +77,14 @@ fn parse_subcommand(matches: &getopts::Matches) -> Result<Subcommand, String> {
                 return Err("'tree' 命令需要指定指令参数".to_string());
             }
             Ok(Subcommand::Tree { instruction: matches.free[1].clone() })
+        }
+        "export-dag" => {
+            if matches.free.len() != 2 || !matches.opt_present("path-cache-read") {
+                return Err(
+                    "用法：isarch export-dag <新目录> --path-cache-read <缓存目录> [--path-cache-encoding bin]".into(),
+                );
+            }
+            Ok(Subcommand::ExportDag { output: matches.free[1].clone().into() })
         }
         "solve-state" | "fuzz" => {
             let clauses = matches.opt_strs("clause");
@@ -112,6 +122,7 @@ fn print_usage(opts: &getopts::Options, code: i32) -> ! {
                  子命令：\n\
                    list-instructions   列出可用指令\n\
                    tree <instruction>  显示指令路径树\n\
+                   export-dag <目录>   用 --path-cache-read 指定离线缓存并导出 DAG\n\
                    solve-state         求解具体 ISA 状态\n\
                    fuzz                路径引导变异、常驻判定与变异记录回放\n\
                  solve-state / fuzz 共用筛选参数：\n\
@@ -619,6 +630,11 @@ fn isla_main() -> i32 {
             print_usage(&opts, 1);
         }
     };
+    if let Subcommand::ExportDag { output } = &subcommand {
+        let cache = isarch::path_cache::Options::parse(&matches);
+        isarch::path_cache::export_cache(&cache.read.unwrap(), output, cache.encoding.unwrap(), cache.crosscheck);
+        return 0;
+    }
 
     if matches.opt_present("witness-randomization") && !matches!(subcommand, Subcommand::SolveState { .. }) {
         eprintln!("--witness-randomization 仅用于 solve-state");
@@ -804,6 +820,7 @@ fn isla_main() -> i32 {
     set_global_shared_state(*shared_state);
 
     match subcommand {
+        Subcommand::ExportDag { .. } => unreachable!(),
         Subcommand::ListInstructions => {
             let instructions = isarch::list_instructions(*shared_state, regs, lets);
             let total_inst: usize = instructions.iter().map(|(_, names)| names.len()).sum();

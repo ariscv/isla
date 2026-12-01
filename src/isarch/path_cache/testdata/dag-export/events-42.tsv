@@ -1,0 +1,6 @@
+trace_index	kind	source
+0	define_enum	0:0 - 0:0
+1	declare_const	0:0 - 0:0
+2	cycle	
+3	define_const	0:0 - 0:0
+4	assert	0:0 - 0:0
