@@ -11,6 +11,95 @@ use isla_lib::{
 };
 
 #[test]
+fn dag_export_reads_binary_cache_and_matches_all_four_files() {
+    use isla_lib::smt::{
+        smtlib::{Def, Exp, Ty},
+        DefAttrs, EnumId, EnumMember, Event,
+    };
+
+    let mut shared = SharedState::<B64>::empty(Symtab::new());
+    let mode = shared.symtab.intern("zMode");
+    let off = shared.symtab.intern("zOff");
+    let on = shared.symtab.intern("zOn");
+    shared.type_info.enums.insert(mode, vec![off, on]);
+    shared.type_info.enum_members.insert(off, (0, 2, mode));
+    shared.type_info.enum_members.insert(on, (1, 2, mode));
+    let id = EnumId::from_name(mode);
+    let input = Sym::from_u32(0);
+    let result = Sym::from_u32(1);
+    let loc = SourceLoc::unknown();
+    let smt = |def| Event::Smt(def, DefAttrs::default(), loc).into();
+    let segments = [
+        Segment {
+            id: 0,
+            parent: None,
+            checkpoints: 0,
+            events: vec![smt(Def::DefineEnum(mode, 2)), smt(Def::DeclareConst(input, Ty::Enum(id)))],
+        },
+        Segment { id: 1, parent: Some(0), checkpoints: 1, events: vec![] },
+        Segment {
+            id: 2,
+            parent: Some(1),
+            checkpoints: 2,
+            events: vec![
+                Event::Cycle.into(),
+                smt(Def::DefineConst(
+                    result,
+                    Exp::Eq(Box::new(Exp::Var(input)), Box::new(Exp::Enum(EnumMember { enum_id: id, member: 1 }))),
+                )),
+                smt(Def::Assert(Exp::Var(result))),
+            ],
+        },
+    ];
+    let path = ResidentPath {
+        signature: 42,
+        checkpoint: TraceReader::new(&segments).restore(&CheckpointData { num: 3, next_var: 2, leaf: Some(2) }),
+        path: SamplePath {
+            terminal: Terminal::Normal,
+            pre: [("mode".into(), Val::Symbolic(input))].into(),
+            post: [
+                ("conditional".into(), Val::Guarded(result, Box::new((Val::Bool(true), Val::Poison)))),
+                ("flag".into(), Val::Symbolic(result)),
+            ]
+            .into(),
+            result: Val::Symbolic(result),
+            memory: vec![],
+            memory_guards: Default::default(),
+        },
+        records: Vec::new().into(),
+        pure_definitions: vec![],
+    };
+    let directory = std::env::temp_dir().join(format!("isarch-dag-golden-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let cache = directory.join("cache");
+    let output = directory.join("export");
+    let stages = Stages::new(None, Instant::now());
+    save(
+        &Options { write: Some(cache.clone()), format: vec![Encoding::Bin], ..Default::default() },
+        "generic",
+        &[path],
+        &[Facts { guard_unique: false, post_unique: false, simple_pre: false }.into()],
+        &shared,
+        &RV64::default(),
+        &super::super::solve_summary::SolveSummary::default().json(),
+        &json!({"command":[],"inputs":{},"binary":{"path":"fixture","sha256":"fixture"}}),
+        &mut Timing::default(),
+        &stages,
+    );
+    export_cache(&cache, &output, Encoding::Bin, false);
+    for (name, expected) in [
+        ("dag-42.json", include_str!("testdata/dag-export/dag-42.json")),
+        ("trace-42.smt2", include_str!("testdata/dag-export/trace-42.smt2")),
+        ("events-42.tsv", include_str!("testdata/dag-export/events-42.tsv")),
+        ("segments-42.json", include_str!("testdata/dag-export/segments-42.json")),
+    ] {
+        assert_eq!(fs::read_to_string(output.join(name)).unwrap(), expected, "{name}");
+    }
+    assert_eq!(fs::read_dir(output).unwrap().count(), 4);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn shared_arm_error_leaf_publication_matches_legacy_cache_and_judge() {
     smt::configure_tastic(smt::Tactic::Qfaufbv);
     let shared = SharedState::<B64>::empty(Symtab::new());

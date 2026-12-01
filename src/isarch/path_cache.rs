@@ -1,4 +1,6 @@
 //! isarch 缓存适配：来源、文件发布、Target 数据和常驻路径。
+mod dag_export;
+pub use dag_export::export_cache;
 #[cfg(test)]
 #[path = "path_cache_memory_write_tests.rs"]
 mod memory_write_tests;
@@ -877,7 +879,7 @@ pub fn load<B: BV>(
     clause: &str,
     stages: &Stages,
 ) -> Loaded<B> {
-    load_inner(dir, encoding, crosscheck, shared, clause, stages, false)
+    load_inner(dir, encoding, crosscheck, Some((shared, clause)), stages, false, read_manifest(dir))
 }
 
 /// 候选缓存只能送入真正重新求解的 judge；导样本和 fuzz 继续使用 load。
@@ -889,22 +891,25 @@ pub fn load_for_judge<B: BV>(
     clause: &str,
     stages: &Stages,
 ) -> Loaded<B> {
-    load_inner(dir, encoding, crosscheck, shared, clause, stages, true)
+    load_inner(dir, encoding, crosscheck, Some((shared, clause)), stages, true, read_manifest(dir))
+}
+
+fn read_manifest(dir: &Path) -> (Instant, Value) {
+    let started = Instant::now();
+    let raw = serde_json::from_reader(File::open(dir.join("manifest.json")).expect("缓存 manifest 缺失，目录尚未发布"))
+        .expect("缓存 manifest 损坏");
+    (started, raw)
 }
 
 fn load_inner<B: BV>(
     dir: &Path,
     encoding: Encoding,
     crosscheck: bool,
-    shared: &SharedState<B>,
-    clause: &str,
+    current: Option<(&SharedState<B>, &str)>,
     stages: &Stages,
     allow_uncertified: bool,
+    (started, raw): (Instant, Value),
 ) -> Loaded<B> {
-    let started = Instant::now();
-    let raw: Value =
-        serde_json::from_reader(File::open(dir.join("manifest.json")).expect("缓存 manifest 缺失，目录尚未发布"))
-            .expect("缓存 manifest 损坏");
     assert!(
         raw["schema_version"] == json!(CACHE_SCHEMA_VERSION)
             || raw["schema_version"] == json!(6)
@@ -928,7 +933,10 @@ fn load_inner<B: BV>(
     assert_eq!(manifest.bit_width, B::MAX_WIDTH, "缓存位宽不兼容");
     assert_eq!(manifest.current_ir_review, "未做当前 IR 复核", "缓存 IR 复核标注无效");
     assert!(matches!(manifest.completeness.as_str(), "complete" | "partial"), "缓存完整性标注无效");
-    assert_eq!(manifest.clause, clause, "缓存 clause 不一致");
+    if let Some((shared, clause)) = current {
+        assert_eq!(manifest.clause, clause, "缓存 clause 不一致");
+        manifest.names.validate(&shared.symtab, &shared.type_info);
+    }
     let summary = restored_summary(&manifest.errors);
     assert_eq!(manifest.errors.status, summary.status(), "缓存摘要状态不一致");
     assert_eq!(
@@ -936,7 +944,6 @@ fn load_inner<B: BV>(
         if summary.status() == "finished" { "complete" } else { "partial" },
         "缓存完整性与摘要不一致"
     );
-    manifest.names.validate(&shared.symtab, &shared.type_info);
     for entry in manifest.segments.iter().chain(&manifest.paths) {
         assert_eq!(entry.batch_id, manifest.batch_id, "缓存 manifest 混用批次");
         assert!(dir.join(&entry.file).is_file(), "缓存 manifest 声明的数据文件缺失");

@@ -4,7 +4,7 @@ use crate::executor::merge_record::{context, guard_order};
 use crate::simplify::{write_events_in_context, WriteOpts};
 use crate::smt::{
     smtlib::{Def, Ty},
-    DefAttrs,
+    DefAttrs, Trace,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -39,18 +39,32 @@ impl<B: BV> SamplePath<B> {
         signature: u64,
     ) -> Value {
         assert_eq!(solver.transaction_depth(), 0, "DAG 必须在探索结束后导出");
+        self.export_dag_trace(Some(solver.trace()), solver.no_smt(), shared, records, signature)
+    }
+
+    /// 直接从检查点主迹导出；保持缓存发布时的认证标注。
+    pub fn export_dag_trace(
+        &self,
+        trace: Option<&Trace<B>>,
+        uncertified: bool,
+        shared: &SharedState<B>,
+        records: &[super::super::RegionMergeRecord<B>],
+        signature: u64,
+    ) -> Value {
         let mut types = Cow::Owned(HashMap::new());
         let mut functions = Cow::Owned(HashMap::new());
         let mut definitions = Vec::new();
         let mut declared = HashSet::new();
-        for (trace_index, event) in solver.trace().to_vec().into_iter().rev().enumerate() {
+        let opts = WriteOpts { define_enum: true, ..WriteOpts::smtlib() };
+        let events = trace.map_or_else(Vec::new, Trace::to_vec);
+        for (trace_index, event) in events.into_iter().rev().enumerate() {
             if let Event::Smt(def, attrs, location) = event {
                 let mut text = Vec::new();
                 write_events_in_context(
                     &mut text,
                     std::slice::from_ref(event),
                     shared,
-                    &WriteOpts::smtlib(),
+                    &opts,
                     &mut types,
                     &mut functions,
                 )
@@ -118,6 +132,17 @@ impl<B: BV> SamplePath<B> {
                     result
                 }
                 Val::MixedBits(_) => expression(&smt_value(v, SourceLoc::unknown()).unwrap()),
+                Val::Guarded(guard, branches) => {
+                    json!({"guarded":{"condition":expression(&Exp::Var(*guard)),"then":value(&branches.0,shared,expression),"else":value(&branches.1,shared,expression)}})
+                }
+                Val::FormattedString(format, bits, width, length) => {
+                    json!({"formatted_string":{"format":format,"bits":expression(&Exp::Var(*bits)),"width":width,"length":length.map(|symbol|expression(&Exp::Var(symbol)))}})
+                }
+                Val::StringConcat(parts) => {
+                    json!({"string_concat":[value(&parts.0,shared,expression),value(&parts.1,shared,expression)]})
+                }
+                Val::Ref(name) => json!({"ref":shared.name(*name)}),
+                Val::Poison => json!({"poison":true}),
                 Val::Struct(fields) => {
                     json!({"struct":fields.iter().map(|(n,v)|(shared.name(*n),value(v,shared,expression))).collect::<BTreeMap<_,_>>()})
                 }
@@ -173,7 +198,7 @@ impl<B: BV> SamplePath<B> {
         let mut declarations=declared.into_iter().map(|s|json!({"symbol":format!("v{s}"),"type":type_json(&types[&s],shared),"input_reference":input_symbols.contains(&s),"meaning":"声明保持自由；约束见 definitions，活动读取由具体前态内存绑定"})).collect::<Vec<_>>();
         declarations.sort_by(|a, b| a["symbol"].as_str().cmp(&b["symbol"].as_str()));
         let mut dag = json!({"schema_version":3,"terminal":self.terminal,"path_signature":signature,"definitions":definitions,"guards":guards,"declarations":declarations,"state":{"pre":self.pre.iter().map(|(n,v)|(n,value(v,shared,&expression))).collect::<BTreeMap<_,_>>(),"post":self.post.iter().map(|(n,v)|(n,value(v,shared,&expression))).collect::<BTreeMap<_,_>>(),"result":value(&self.result,shared,&expression),"ret_val":self.result.to_string(shared),"memory":memory}});
-        if solver.no_smt() || matches!(self.terminal, Terminal::ExecutionError { .. }) {
+        if uncertified || matches!(self.terminal, Terminal::ExecutionError { .. }) {
             dag["certification"] = json!("uncertified");
         }
         dag
