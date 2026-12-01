@@ -1,0 +1,4 @@
+(declare-const path_choose (_ BitVec 1))
+(declare-const path_x (_ BitVec 2))
+(= path_choose #b0)
+(= path_choose #b1)

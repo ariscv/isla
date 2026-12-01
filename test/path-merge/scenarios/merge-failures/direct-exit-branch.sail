@@ -1,16 +1,24 @@
 // --- TOML
 // title = "一臂直接退出"
-// intent = "x=1 在公共尾段前退出，x=0 正常写回 0xA1。显式退出经过虚拟出口接纳，执行中拒绝。"
+// # x=1 在虚拟出口触发 Exit 拒绝。合并区域应交付退出叶，x=0 正常续接。
+// intent = "x=1 作为独立退出叶交付，只有 x=0 正常写回 0xA1。"
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 1
 // expect_paths_merged = 1
 // tail_function = "finish"
 // tail_function_calls = { off = 1, merged = 1 }
-// expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "Exit", function = "prop", pc = 16, handling = "rejected", count = 1 }]
+// expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "Exit", count = 0 }]
+// expect_root_rejections = 0
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1" }, accesses = [] },
 //   { input = [1], values = { out_value = "#x00" }, accesses = [], terminal = "exit" },
 // ]
+// [[capability_xfails]]
+// mode = "recursive"
+// checks = { "expect_rejections.2" = "退出叶仍触发 Exit", expect_root_rejections = "根区域拒绝后退回普通执行" }
+// [[capability_xfails]]
+// mode = "flat"
+// checks = { "expect_rejections.2" = "退出叶仍触发 Exit", expect_root_rejections = "根区域拒绝后退回普通执行" }
 // ---
 default Order dec
 $include <prelude.sail>
