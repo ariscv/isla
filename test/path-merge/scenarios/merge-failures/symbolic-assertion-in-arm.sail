@@ -16,14 +16,6 @@
 //   { input = [1, 0], values = { out_value = "#x00" }, accesses = [], terminal = "assertion_failure" },
 //   { input = [1, 1], values = { out_value = "#x00" }, accesses = [], terminal = "assertion_failure" },
 // ]
-// [[capability_xfails]]
-// mode = "recursive"
-// profile = "long"
-// checks = { "expect_rejections.1" = "延后认证仍触发 SymbolicAssertion", expect_root_rejections = "根区域拒绝后退回普通执行" }
-// [[capability_xfails]]
-// mode = "flat"
-// profile = "long"
-// checks = { "expect_rejections.1" = "延后认证仍触发 SymbolicAssertion", expect_root_rejections = "根区域拒绝后退回普通执行" }
 // ---
 default Order dec
 $include <prelude.sail>
