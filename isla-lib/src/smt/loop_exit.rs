@@ -16,6 +16,32 @@ pub(super) struct LoopExitWitness<'ctx> {
 }
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
+    fn check_feasibility_query(
+        &self,
+        query: &query::QuerySolver<'_>,
+        condition: &Exp<Sym>,
+        info: SourceLoc,
+    ) -> SmtResult {
+        let budget = query.resource_budget(None);
+        let slow = self.slow_query_begin(query.z3_solver);
+        let start = Instant::now();
+        match timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, &[], info) {
+            Ok(result) => {
+                self.slow_query_finish(slow, query.z3_solver, Some(condition), info, result);
+                match result {
+                    Z3_L_TRUE => Sat,
+                    Z3_L_FALSE => Unsat,
+                    _ => Error(query.failure(info, start.elapsed(), budget)),
+                }
+            }
+            Err(Z3TimeoutError::Interrupted(limit)) => {
+                let request = SmtDumpRequest::CheckSatWith(condition.clone());
+                let dump = timeout_dump_from_checkpoint(self.checkpoint_snapshot(), request);
+                Error(z3_timeout_error(SmtOperation::CheckSatAssuming, info, start.elapsed(), limit, dump))
+            }
+        }
+    }
+
     /// 拆片时冻结绑定。稍后检查出口时仍使用入口的选择表达式。
     pub(crate) fn loop_exit_slice(&self, guard: &Exp<Sym>, choices: &HashMap<Sym, bool>) -> LoopExitSlice<'ctx> {
         let mut equalities: Vec<_> = choices
@@ -79,7 +105,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     "premises":complete.len(),"nodes":nodes,"truncated":truncated,"prepare_seconds":start.elapsed().as_secs_f64()})
                 );
             }
-            let checked = self.check_feasibility_query(&query, Some(&slice.condition), info);
+            let checked = self.check_feasibility_query(&query, &slice.condition, info);
             if detailed {
                 eprintln!(
                     "{}",
@@ -173,7 +199,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 serde_json::json!({"kind":"loop_exit_branch_begin","source":info,"nodes":nodes,"truncated":truncated,"fixed_inputs":fixed.len()})
             );
         }
-        let result = self.check_feasibility_query(&query, Some(condition), info);
+        let result = self.check_feasibility_query(&query, condition, info);
         let verified = if result == Sat {
             let (current, _) = self.region_query_complete(assumptions, false);
             let root = unsafe {

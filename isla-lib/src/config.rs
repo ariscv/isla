@@ -2596,7 +2596,7 @@ r0 = "0x0000000000000000"
             region.max_merge_depth.is_none() && path_merge.max_fragments.is_none() && path_merge.step_budget.is_none()
         );
         let solver = crate::smt::SolverOptions::default();
-        assert!(!solver.incremental_choice_dag && !solver.coi_query_slicing);
+        assert!(!solver.incremental_choice_dag);
         assert!(solver.finite_domain_enumeration && solver.finite_domain_ground_eval);
     }
 
@@ -2605,6 +2605,7 @@ r0 = "0x0000000000000000"
         for (section, key, diagnostic) in [
             ("execution_limits", "region_options", "execution_limits.region_options 已删除"),
             ("execution_limits.path_merge", "scalar_domain_persist", "unknown field `scalar_domain_persist`"),
+            ("execution_limits.path_merge", "coi_query_slicing", "unknown field `coi_query_slicing`"),
             (
                 "execution_limits.path_merge",
                 "partial_commit_solver_unknown",

@@ -587,18 +587,7 @@ fn collect_path<'ir, B: BV>(
                 collected.incomplete.store(true, Ordering::Release);
                 return;
             }
-            match if collected.scenario_observations && solver.coi_query_slicing_enabled() {
-                let mut symbols = value.symbolic_variables();
-                if poison {
-                    frame.get_exception().unwrap().0.collect_symbolic_variables(&mut symbols);
-                }
-                for (_, register) in frame.regs().iter() {
-                    register.collect_symbolic_variables(&mut symbols);
-                }
-                solver.check_exit_feasibility(symbols, SourceLoc::unknown())
-            } else {
-                solver.check_sat(SourceLoc::unknown())
-            } {
+            match solver.check_sat(SourceLoc::unknown()) {
                 SmtResult::Sat => {
                     let summary = if collected.scenario_observations {
                         // 单独重放到未求解的 solver，避免把 Z3 的模型转换器写进守卫。

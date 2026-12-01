@@ -140,7 +140,6 @@ fn candidate_fixture<T>(stage3: bool, direct: bool, check: impl FnOnce(&mut Solv
     let mut config = Config::new();
     config.solver_options.finite_domain_ground_eval = direct;
     config.solver_options.incremental_choice_dag = stage3;
-    config.solver_options.coi_query_slicing = stage3;
     let ctx = Context::new(config);
     let mut solver = Solver::<B64>::new(&ctx);
     let info = SourceLoc::unknown();
@@ -219,19 +218,12 @@ fn ground_joint_narrowing_preserves_candidates_and_certification() {
             solver.rollback_transaction(tx);
             results.push(collect(solver));
 
-            // 候选之外的独立断言只在开启 COI 的分支查询中移除。
+            // 独立断言不改变候选的可行性。
             let loc = SourceLoc::unknown();
             let independent = solver.declare_const(Ty::Bool, loc);
             solver.assert(Var(independent));
             let impossible = Eq(Box::new(Var(x)), Box::new(bits64(2, 8)));
-            let sliced = solver.coi_feasibility(&[impossible.clone()], Some(&impossible), loc, "branch_feasibility");
-            if stage3 {
-                assert_eq!(sliced, Some(Unsat));
-                assert!(solver.coi_removed_assertions() > 0);
-            } else {
-                assert_eq!(sliced, None);
-            }
-            (results, sliced.unwrap_or_else(|| solver.check_sat_with(&impossible, loc)))
+            (results, solver.check_sat_with(&impossible, loc))
         })
     };
     let expected = (vec![base.clone(), base.clone(), guarded.clone(), guarded, base], Unsat);

@@ -1,11 +1,11 @@
 // --- TOML
-// title = "出口切除独立的断言"
-// intent = "一组位向量等式限定独立自由输入，另一组等式限定分支与输出。启用约束锥切片时应实际省略前一组约束。0xff 被排除，两种可达赋值结束后共用比较续接。"
+// title = "出口保留独立断言"
+// intent = "一组位向量等式限定独立自由输入，另一组等式限定分支与输出。完成路径必须同时满足两组约束。0xff 被排除，两种可达赋值结束后共用比较续接。"
 // tail_function = "check_result"
 // inputs = { path_x = 8 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// expect_exit_slices = { count = 3, input = "path_x", kept_not = "#xff", removed_not = "#x00" }
+// path_merge = { defer_exit_check = true }
 // must_merge = "两个出口的宽度与布局相同，可用 ITE 合并。"
 // must_not_merge = "无。"
 // ---

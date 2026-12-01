@@ -2221,16 +2221,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                         } else if samples.enabled() {
                             if !solver.has_stashed_model() {
                                 let info = SourceLoc::unknown();
-                                let checked = if samples.path_cache.dag_only
-                                    && solver.coi_query_slicing_enabled()
-                                    && !solver.no_smt()
-                                {
-                                    let mut symbols = ret_val.symbolic_variables();
-                                    frame.collect_symbolic_variables(&mut symbols);
-                                    Some(solver.check_exit_feasibility(symbols, info))
-                                } else {
-                                    solver.check_candidate_sat(info)
-                                };
+                                let checked = solver.check_candidate_sat(info);
                                 if let Some(result) = checked {
                                     if !error_recorder.terminal_path_is_sat(result, frame, shared_state) {
                                         return;

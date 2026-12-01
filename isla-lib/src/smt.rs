@@ -1488,7 +1488,6 @@ macro_rules! z3_float_binary_op {
 
 mod arithmetic;
 mod arm_replay;
-mod coi;
 mod const_binding;
 mod join_selection;
 mod loop_exit;
@@ -2301,7 +2300,6 @@ pub struct Solver<'ctx, B> {
     transaction_events: Vec<Arc<Event<B>>>,
     transaction_footprint: Option<transaction::TransactionFootprint>,
     finite_prefix: Option<finite_domain::PrefixIndex<'ctx>>,
-    coi: Option<coi::Coi<'ctx>>,
     choice_dag: Option<finite_domain::IncrementalChoiceDag<'ctx>>,
     logical_arms: logical_arm::LogicalArms,
     // 与缓冲事件一一对应；不改变 Event，避免波及全部迹消费方。
@@ -3187,7 +3185,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     .solver_options
                     .finite_domain_enumeration
                     .then(|| finite_domain::PrefixIndex::new(ctx)),
-                coi: ctx.solver_options.coi_query_slicing.then(coi::Coi::default),
                 choice_dag: ctx
                     .solver_options
                     .incremental_choice_dag
@@ -6338,6 +6335,3 @@ impl<B: BV> Solver<'_, B> {
 
 // 有界短探针的只读逐查询诊断。
 pub(crate) use z3_timeout::{probe_query_event, probe_query_timings_enabled, thread_smt_check_count, ArmErrorSmtCall};
-
-#[cfg(test)]
-mod coi_tests;

@@ -898,7 +898,6 @@ fn region_arm_nested_imports_guarded_assertions() {
     if mode == "choice_dag_and_coi" {
         crate::smt::configure_solver_options(crate::smt::SolverOptions {
             incremental_choice_dag: true,
-            coi_query_slicing: true,
             ..Default::default()
         });
     }
@@ -1103,7 +1102,6 @@ fn region_arm_stage3_preserves_sequential_siblings_with_replay() {
     }
     crate::smt::configure_solver_options(crate::smt::SolverOptions {
         incremental_choice_dag: true,
-        coi_query_slicing: true,
         ..Default::default()
     });
     check_sequential_siblings_reuse();

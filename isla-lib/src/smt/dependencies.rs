@@ -1,6 +1,35 @@
 //! 辅助求解只重建可访问输入和断言的传递依赖；原执行保存点不变。
 use super::*;
 
+/// 从目标出发同时沿定义和共享符号的前提取闭包。
+fn connected_partition(
+    supports: &[Vec<Sym>],
+    mut symbols: HashSet<Sym, impl std::hash::BuildHasher>,
+    mut expand_definition: impl FnMut(Sym, &mut Vec<Sym>),
+) -> Vec<bool> {
+    let mut users = HashMap::<_, Vec<_>>::new();
+    let mut keep = vec![false; supports.len()];
+    for (index, support) in supports.iter().enumerate() {
+        // 无自由符号的断言可能恒假，直接保留。
+        keep[index] = support.is_empty();
+        for &symbol in support {
+            users.entry(symbol).or_default().push(index);
+        }
+    }
+    let mut pending: Vec<_> = symbols.iter().copied().collect();
+    let mut reached = Vec::new();
+    while let Some(symbol) = pending.pop() {
+        expand_definition(symbol, &mut reached);
+        for index in users.remove(&symbol).into_iter().flatten() {
+            if !std::mem::replace(&mut keep[index], true) {
+                reached.extend_from_slice(&supports[index]);
+            }
+        }
+        pending.extend(reached.drain(..).filter(|symbol| symbols.insert(*symbol)));
+    }
+    keep
+}
+
 impl<B: BV> Checkpoint<B> {
     /// 生成不读取历史事件的辅助SMT上下文。调用者须给出所有可访问初始值的符号。
     /// 所有断言和类型/声明保留，只移除无关定义与非SMT历史事件；保留原符号编号空间。
@@ -48,7 +77,7 @@ impl<B: BV> Checkpoint<B> {
                 })
                 .collect();
             // 事实同时引用多个绑定时，把新符号加入同一工作队列，直到无新依赖。
-            coi::connected_partition(&supports, roots, |sym, reached| {
+            connected_partition(&supports, roots, |sym, reached| {
                 for exp in definitions.remove(&sym).into_iter().flatten() {
                     reached.extend(support(exp));
                 }
