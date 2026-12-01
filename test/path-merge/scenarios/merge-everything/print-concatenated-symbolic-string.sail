@@ -5,8 +5,6 @@
 // registers = ["formatted_match"]
 // expect_paths_unmerged = 1
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 1, merged = 1 }
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x00", formatted_match = "false" }, accesses = [] },
 //   { input = [1], values = { out_value = "#x01", formatted_match = "false" }, accesses = [] },
@@ -264,6 +262,9 @@
 //   { input = [253], values = { out_value = "#xfd", formatted_match = "false" }, accesses = [] },
 //   { input = [254], values = { out_value = "#xfe", formatted_match = "false" }, accesses = [] },
 //   { input = [255], values = { out_value = "#xff", formatted_match = "false" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [["*"]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

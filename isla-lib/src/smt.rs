@@ -64,6 +64,7 @@ use std::io::Write;
 use std::mem;
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::bitvector::BV;
@@ -166,6 +167,7 @@ impl SymRemap {
             Fork(id, condition, branch, location) => Fork(*id, self.get(*condition), *branch, *location),
             Merge(id, paths, location) => Merge(*id, *paths, *location),
             Function { name, call } => Function { name: *name, call: *call },
+            ScenarioJoinProbe { name, occurrence } => ScenarioJoinProbe { name: *name, occurrence: *occurrence },
             Abstract { name, primitive, args, return_value } => Abstract {
                 name: *name,
                 primitive: *primitive,
@@ -663,6 +665,11 @@ pub enum Event<B> {
     },
     ReadReg(Name, Vec<Accessor>, Val<B>),
     WriteReg(Name, Vec<Accessor>, Val<B>),
+    /// 一次 property 探针调用。后续分叉共享同一次调用的标识。
+    ScenarioJoinProbe {
+        name: Name,
+        occurrence: usize,
+    },
     /// 场景观测的实际赋值。根区域补发的寄存器写入摘要不在此列。
     ScenarioWriteReg {
         register: Name,
@@ -843,7 +850,7 @@ impl<B: BV> Event<B> {
 
     fn has_trace_guard(&self, ordered_reads: bool) -> bool {
         self.is_memory_read_or_write()
-            || matches!(self, Event::Branch { .. })
+            || matches!(self, Event::Branch { .. } | Event::ScenarioJoinProbe { .. })
             || ((ordered_reads || TRACE_EVENT_GUARDS.get().is_some()) && matches!(self, Event::ReadReg(..)))
             || (ordered_reads && self.is_register_write())
             || (scenario_access_events_enabled()
@@ -1049,6 +1056,13 @@ pub fn enable_trace_event_guards() {
 }
 
 static SCENARIO_ACCESS_EVENTS: OnceLock<()> = OnceLock::new();
+static SCENARIO_JOIN_PROBES: OnceLock<HashSet<Name>> = OnceLock::new();
+static SCENARIO_JOIN_PROBE_ID: AtomicUsize = AtomicUsize::new(0);
+
+/// property 在启动 worker 前指定需要观测的 Sail 函数。
+pub fn enable_scenario_join_probes(probes: HashSet<Name>) {
+    assert!(SCENARIO_JOIN_PROBES.set(probes).is_ok(), "场景汇合探针只能设置一次");
+}
 
 /// property 在启动场景执行前启用实际寄存器写入及抽象原语的事件观测。
 pub fn enable_scenario_access_events() {
@@ -3997,6 +4011,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             | Event::Merge(..)
             | Event::Cycle
             | Event::Function { .. }
+            | Event::ScenarioJoinProbe { .. }
             | Event::MarkReg { .. }
             | Event::Assume(_) => (),
         }
@@ -4032,6 +4047,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         } else if let Some(prefix) = &mut self.finite_prefix {
             // 即使失效保存点不记录 SMT 事件，add_event_internal 仍可能修改符号绑定。
             prefix.invalidate_candidates();
+        }
+    }
+
+    pub(crate) fn observe_scenario_join_probe(&mut self, name: Name) {
+        if SCENARIO_JOIN_PROBES.get().is_some_and(|probes| probes.contains(&name)) {
+            let occurrence = SCENARIO_JOIN_PROBE_ID.fetch_add(1, Ordering::Relaxed);
+            self.add_event(Event::ScenarioJoinProbe { name, occurrence });
         }
     }
 

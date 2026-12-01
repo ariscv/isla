@@ -4,12 +4,13 @@
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// tail_function = "write_and_check"
-// tail_function_calls = { off = 2, merged = 1 }
 // must_merge = "保留 P 标签，在其负载内按 x 选择位宽。解包后 length 在 x=0 时为 4，在 x=1 时为 8。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "false" }, accesses = [] },
 //   { input = [1], values = { out_value = "true" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "write_and_check", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

@@ -6,14 +6,16 @@
 // expect_paths_merged = 1
 // must_merge = "调用没有额外效应且返回位宽相同。"
 // status = "ready"
-// tail_function = "write_result_value"
-// tail_function_calls = { off = 2, merged = 1 }
 // loop_entries = [{ function = "flip", arg = 0, values = ["symbolic"] }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b0" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#b1" }, accesses = [] },
 //   { input = [1, 0], values = { out_value = "#b1" }, accesses = [] },
 //   { input = [1, 1], values = { out_value = "#b0" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "flip", off = [[[1, 0], [1, 1]]], merged = [[[1, 0], [1, 1]]] },
+//   { probe = "write_result_value", off = [[[0, 0], [0, 1]], [[1, 0], [1, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

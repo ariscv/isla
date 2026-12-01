@@ -12,6 +12,9 @@
 //   { input = [1, 0], values = { out_value = "#b1" }, accesses = [{ register = "S", data = "#b1" }] },
 //   { input = [1, 1], values = { out_value = "#b0" }, accesses = [{ register = "S", data = "#b0" }] },
 // ]
+// join_probes = [
+//   { probe = "probe_join_caller", off = [[[0, 0], [0, 1]], [[1, 0], [1, 1]]], merged = [["*"]] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -23,11 +26,15 @@ register path_x : bits(1)
 register path_y : bits(1)
 register out_value : bits(1)
 
+function probe_join_caller() -> unit = ()
+
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
   R = y;
   S = not_vec(y);
-  out_value = if x == 0b0 then R else S;
+  let joined = if x == 0b0 then R else S;
+  probe_join_caller();
+  out_value = joined;
   out_value == xor_vec(x, y)
 }

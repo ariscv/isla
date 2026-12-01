@@ -4,8 +4,6 @@
 // inputs = { path_x = 1, path_a = 1, path_b = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 2, merged = 1 }
 // registers = ["R", "S"]
 // ordered_events = false
 // expect_rejections = [{ reason = "StateEffect", count = 0 }, { reason = "RegisterSequence", count = 0 }]
@@ -18,6 +16,9 @@
 //   { input = [1, 0, 1], values = { out_value = "#b01", R = "#b0", S = "#b1" }, accesses = [{ register = "S", operation = "write", data = "#b1" }, { register = "R", operation = "write", data = "#b0" }] },
 //   { input = [1, 1, 0], values = { out_value = "#b10", R = "#b1", S = "#b0" }, accesses = [{ register = "S", operation = "write", data = "#b0" }, { register = "R", operation = "write", data = "#b1" }] },
 //   { input = [1, 1, 1], values = { out_value = "#b11", R = "#b1", S = "#b1" }, accesses = [{ register = "S", operation = "write", data = "#b1" }, { register = "R", operation = "write", data = "#b1" }] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1]], [[1, 0, 0], [1, 0, 1], [1, 1, 0], [1, 1, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

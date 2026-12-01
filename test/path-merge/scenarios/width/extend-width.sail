@@ -7,14 +7,16 @@
 // expect_paths_merged = 1
 // must_merge = "切片按带守卫的位宽只执行一次（不必按四个位宽拆开），扩展后两个比较都产生固定位宽的结果。"
 // status = "ready"
-// tail_function = "compare_extensions"
-// tail_function_calls = { off = 4, merged = 1 }
 // loop_entries = [{ function = "slice_address", arg = 0, values = ["symbolic"] }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "false", zero_match = "false" }, accesses = [] },
 //   { input = [1], values = { out_value = "false", zero_match = "false" }, accesses = [] },
 //   { input = [2], values = { out_value = "false", zero_match = "true" }, accesses = [] },
 //   { input = [3], values = { out_value = "true", zero_match = "true" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "slice_address", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
+//   { probe = "compare_extensions", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

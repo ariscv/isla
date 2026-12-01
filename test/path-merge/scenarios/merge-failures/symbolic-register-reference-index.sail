@@ -4,14 +4,16 @@
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 3, merged = 1 }
 // expect_rejections = [{ reason = "RetryOperand", subreason = "Index", count = 0 }, { reason = "UnknownDeferredMode", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xc3" }, accesses = [{ register = "R", data = "#xa1", operation = "write" }, { register = "S", data = "#xb2", operation = "write" }] },
 //   { input = [0, 1], values = { out_value = "#xc3" }, accesses = [{ register = "R", data = "#xa1", operation = "write" }, { register = "S", data = "#xb2", operation = "write" }] },
 //   { input = [1, 0], values = { out_value = "#xa1" }, accesses = [{ register = "R", data = "#xa1", operation = "write" }, { register = "S", data = "#xb2", operation = "write" }, { register = "R", data = "#xa1" }] },
 //   { input = [1, 1], values = { out_value = "#xb2" }, accesses = [{ register = "R", data = "#xa1", operation = "write" }, { register = "S", data = "#xb2", operation = "write" }, { register = "S", data = "#xb2" }] },
+// ]
+// join_probes = [
+//   { probe = "probe_after_operand", off = [[[1, 0]], [[1, 1]]], merged = [[[1, 0], [1, 1]]] },
+//   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
 // ]
 // ---
 // 此前延后认证在符号下标处放弃汇合。读取应按下标选择寄存器，随后同外臂汇合。
@@ -29,6 +31,8 @@ function finish(value : bits(8)) -> bool = {
 }
 
 
+function probe_after_operand() -> unit = ()
+
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
@@ -37,6 +41,7 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   let refs : vector(2, register(bits(8))) = [ref S, ref R];
   let value = if x == 0b0 then 0xC3 else {
     let chosen = refs[unsigned(y)];
+    probe_after_operand();
     *chosen
   };
   finish(value)

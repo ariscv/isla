@@ -7,8 +7,6 @@
 // reason = "早期长跑配置在 translate 的位宽断言处返回 SymbolicAssertion，曾交付五条正常路径。当前场景继承两套配置，均要求译址出口合并。"
 // must_merge = "断言在所有合法位宽上成立，Bare 与三个翻译出口最终均返回带标签和负载的正常结果。"
 // status = "ready"
-// tail_function = "project_walk"
-// tail_function_calls = { off = 5, merged = 1 }
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b101" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b101" }, accesses = [] },
@@ -18,6 +16,9 @@
 //   { input = [5], values = { out_value = "#b000" }, accesses = [] },
 //   { input = [6], values = { out_value = "#b000" }, accesses = [] },
 //   { input = [7], values = { out_value = "#b000" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "project_walk", off = [[[4], [5], [6], [7]], [[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

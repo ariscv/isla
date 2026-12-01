@@ -11,6 +11,9 @@
 //   { input = [1, 0], values = { out_value = "#b0" }, accesses = [{ operation = "read", address = "0x1001", bytes = 1, data = "0x00" }] },
 //   { input = [1, 1], values = { out_value = "#b1" }, accesses = [{ operation = "read", address = "0x1001", bytes = 1, data = "0x01" }] },
 // ]
+// join_probes = [
+//   { probe = "probe_join_caller", off = [[[0, 0], [0, 1]], [[1, 0], [1, 1]]], merged = [["*"]] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -21,6 +24,8 @@ val "assume" : bool -> unit
 register path_x : bits(1)
 register path_y : bits(1)
 register out_value : bits(1)
+
+function probe_join_caller() -> unit = ()
 
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
@@ -34,6 +39,7 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
     assume(b == (0b0000000 @ y));
     b
   };
+  probe_join_caller();
   out_value = v[0 .. 0];
   out_value == y
 }

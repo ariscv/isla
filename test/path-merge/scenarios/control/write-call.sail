@@ -11,6 +11,10 @@
 //   { input = [0], values = { out_value = "#b0", R = "#b0" }, initialized = { R = true }, accesses = [{ register = "R", operation = "write", data = "#b0" }, { register = "R", data = "#b0" }] },
 //   { input = [1], values = { out_value = "#b1", R = "#b1" }, initialized = { R = true }, accesses = [{ register = "R", operation = "write", data = "#b1" }, { register = "R", data = "#b1" }] },
 // ]
+// join_probes = [
+//   { probe = "put", off = [[[0]]], merged = [[[0]]] },
+//   { probe = "probe_join_caller", off = [[[0]], [[1]]], merged = [["*"]] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -21,9 +25,12 @@ function put(b : bits(1)) -> unit = { R = b }
 register path_x : bits(1)
 register out_value : bits(1)
 
+function probe_join_caller() -> unit = ()
+
 function prop(x : bits(1)) -> bool = {
   path_x = x;
   if x == 0b0 then put(0b0) else R = 0b1;
+  probe_join_caller();
   out_value = R;
   out_value == x
 }

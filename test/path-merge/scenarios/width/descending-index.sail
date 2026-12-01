@@ -5,14 +5,15 @@
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
 // must_merge = "循环次数一致，按下标分别读取字符串并保留各自守卫。"
-// tail_function = "check_result"
-// tail_function_calls = { off = 4, merged = 1 }
 // loop_entries = [{ function = "round_level", arg = 0, values = [1, 0] }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b01" }, accesses = [{ operation = "write", register = "out_value", data = "#b00" }, { operation = "write", register = "out_value", data = "#b00" }, { operation = "write", register = "out_value", data = "#b01" }] },
 //   { input = [1], values = { out_value = "#b00" }, accesses = [{ operation = "write", register = "out_value", data = "#b00" }, { operation = "write", register = "out_value", data = "#b00" }, { operation = "write", register = "out_value", data = "#b00" }] },
 //   { input = [2], values = { out_value = "#b11" }, accesses = [{ operation = "write", register = "out_value", data = "#b00" }, { operation = "write", register = "out_value", data = "#b01" }, { operation = "write", register = "out_value", data = "#b11" }] },
 //   { input = [3], values = { out_value = "#b01" }, accesses = [{ operation = "write", register = "out_value", data = "#b00" }, { operation = "write", register = "out_value", data = "#b00" }, { operation = "write", register = "out_value", data = "#b01" }] },
+// ]
+// join_probes = [
+//   { probe = "check_result", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

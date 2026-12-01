@@ -11,7 +11,7 @@ use isla_lib::executor::{self, LocalFrame, Run, Task, TaskId, TaskState};
 use isla_lib::ir::{SharedState, Val};
 use isla_lib::primop_util::{guarded_integer_expr, length_bits, replace_mixed_bits, smt_value};
 use isla_lib::smt::{
-    checkpoint, enable_scenario_access_events, enable_trace_event_guards,
+    checkpoint, enable_scenario_access_events, enable_scenario_join_probes, enable_trace_event_guards,
     smtlib::{Def, Exp, Ty},
     Config, Context, Event, SmtResult, Solver, Sym,
 };
@@ -33,6 +33,7 @@ pub fn add_options(opts: &mut getopts::Options) {
     opts.optflag("", "observe-uncaught-exceptions", "将未捕获的 Sail 异常导出为独立场景终态");
     opts.optflag("", "sequential-ram", "用顺序字节数组建模 RAM 读写");
     opts.optflag("", "scenario-observations", "在路径 JSON 中保留场景观测及有序读写和抽象原语事件");
+    opts.optmulti("", "join-probe", "从交付的执行迹导出指定函数的各次调用", "<函数>");
     opts.optopt("", "scenario-stats", "输出被测执行的区域尝试数和原生 Z3 检查数", "<文件>");
     opts.optopt("", "merge-diagnostics", "输出区域合并诊断，默认 off", "off|summary|detail|loop-report");
 }
@@ -49,6 +50,7 @@ pub struct PathOptions {
     observe_assertion_failures: bool,
     observe_uncaught_exceptions: bool,
     scenario_stats: Option<PathBuf>,
+    join_probes: Vec<String>,
 }
 
 impl PathOptions {
@@ -61,6 +63,10 @@ impl PathOptions {
         let dump = matches.opt_str("dump-paths").map(PathBuf::from);
         let dump_assertions = matches.opt_str("dump-assertions").map(PathBuf::from);
         let scenario_observations = matches.opt_present("scenario-observations");
+        let join_probes = matches.opt_strs("join-probe");
+        if !join_probes.is_empty() && !scenario_observations {
+            return Err("--join-probe 需要 --scenario-observations".into());
+        }
         let observe_assertion_failures = matches.opt_present("observe-assertion-failures");
         let observe_uncaught_exceptions = matches.opt_present("observe-uncaught-exceptions");
         if observe_assertion_failures && !scenario_observations {
@@ -100,6 +106,7 @@ impl PathOptions {
             observe_assertion_failures,
             observe_uncaught_exceptions,
             scenario_stats: matches.opt_str("scenario-stats").map(PathBuf::from),
+            join_probes,
         })
     }
 
@@ -124,6 +131,20 @@ impl PathOptions {
     }
 
     pub fn run<'ir, B: BV>(&self, threads: usize, task: Task<'ir, '_, B>, shared: &SharedState<'ir, B>) -> i32 {
+        if !self.join_probes.is_empty() {
+            let mut probes = std::collections::HashSet::new();
+            for probe in &self.join_probes {
+                let Some(name) = shared.symtab.get(&zencode::encode(probe)) else {
+                    eprintln!("找不到汇合探针 {probe}");
+                    return 3;
+                };
+                if !shared.functions.contains_key(&name) || !probes.insert(name) {
+                    eprintln!("汇合探针须为互不相同的 Sail 函数：{probe}");
+                    return 3;
+                }
+            }
+            enable_scenario_join_probes(probes);
+        }
         if self.scenario_stats.is_some() {
             assert!(shared.execution_stats.enabled(), "--scenario-stats 需要 ISLA_STATS=1");
             isla_lib::smt::enable_native_check_count();
@@ -255,6 +276,8 @@ struct PathSummary {
     register_write_events: Option<Vec<RegisterWrite>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     abstract_calls: Option<Vec<AbstractCall>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    join_probes: Vec<JoinProbe>,
 }
 
 #[derive(Serialize)]
@@ -299,6 +322,13 @@ struct AbstractCall {
     trace_index: usize,
     primitive: String,
     args: Vec<String>,
+    guard_smtlib: String,
+}
+
+#[derive(Serialize)]
+struct JoinProbe {
+    probe: String,
+    occurrence: usize,
     guard_smtlib: String,
 }
 
@@ -383,6 +413,7 @@ fn path_summary<B: BV>(
     let mut register_reads = scenario_observations.then(Vec::new);
     let mut register_write_events = scenario_observations.then(Vec::new);
     let mut abstract_calls = scenario_observations.then(Vec::new);
+    let mut join_probes = Vec::new();
     if scenario_observations {
         let event_trace: Vec<_> = solver
             .trace()
@@ -394,6 +425,7 @@ fn path_summary<B: BV>(
                         Event::ReadReg(..)
                             | Event::ScenarioWriteReg { .. }
                             | Event::Abstract { primitive: true, .. }
+                            | Event::ScenarioJoinProbe { .. }
                             | Event::Branch { .. }
                             | Event::Cycle
                     )
@@ -448,6 +480,11 @@ fn path_summary<B: BV>(
                         guard_smtlib,
                     })
                 }
+                Event::ScenarioJoinProbe { name, occurrence } => join_probes.push(JoinProbe {
+                    probe: zencode::decode(shared.symtab.to_str(*name)),
+                    occurrence: *occurrence,
+                    guard_smtlib,
+                }),
                 Event::Branch { address } => {
                     // 分支公告的位宽由 Sail 签名约束为目标地址的位宽。
                     let width = length_bits(address, solver, SourceLoc::unknown()).unwrap();
@@ -535,6 +572,7 @@ fn path_summary<B: BV>(
         register_reads,
         register_write_events,
         abstract_calls,
+        join_probes,
     }
 }
 

@@ -5,10 +5,13 @@
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// must_merge = "一条路径按 x 投影两笔内存写，保留各自的字节与先后。x=0 先写 0x1000，x=1 先写 0x1001。"
+// must_merge = "两臂在写后共用续接。每个输入都在两个不同地址各写一次 0xA1。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b0" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0xa1" }, { operation = "write", address = "0x1001", bytes = 1, data = "0xa1" }] },
 //   { input = [1], values = { out_value = "#b1" }, accesses = [{ operation = "write", address = "0x1001", bytes = 1, data = "0xa1" }, { operation = "write", address = "0x1000", bytes = 1, data = "0xa1" }] },
+// ]
+// join_probes = [
+//   { probe = "probe_join_caller", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec
@@ -18,6 +21,8 @@ val store = {c: "platform_write_mem"} : (unit, int, bits(64), int, bits(8)) -> b
 
 register path_x : bits(1)
 register out_value : bits(1)
+
+function probe_join_caller() -> unit = ()
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
@@ -30,6 +35,7 @@ function prop(x : bits(1)) -> bool = {
     let _ = store((), 64, 0x0000000000001000, 1, 0xA1);
     ()
   };
+  probe_join_caller();
   out_value = x;
   true
 }

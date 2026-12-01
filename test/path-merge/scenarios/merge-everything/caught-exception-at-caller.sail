@@ -4,8 +4,6 @@
 // inputs = { path_x = 2 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 2, merged = 1 }
 // expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "RegionEscaped", count = 0 }, { reason = "Arbitrary", count = 0 }, { reason = "ExceptionCheck", count = 0 }]
 // registers = ["A"]
 // expected_outcomes = [
@@ -13,6 +11,10 @@
 //   { input = [1], values = { out_value = "#x01", A = "#x10" }, accesses = [{ register = "A", operation = "write", data = "#x10" }] },
 //   { input = [2], values = { out_value = "#xe2", A = "#xe2" }, accesses = [{ register = "A", operation = "write", data = "#x10" }, { register = "A", operation = "write", data = "#xe2" }] },
 //   { input = [3], values = { out_value = "#xe3", A = "#xe3" }, accesses = [{ register = "A", operation = "write", data = "#x10" }, { register = "A", operation = "write", data = "#xe3" }] },
+// ]
+// join_probes = [
+//   { probe = "probe_join_handler", off = [[[2], [3]]], merged = [[[2], [3]]] },
+//   { probe = "finish", off = [[[0], [1]], [[2], [3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec
@@ -36,6 +38,8 @@ function maybe(x : bits(2)) -> bits(8) = {
 
 function wrapper(x : bits(2)) -> bits(8) = maybe(x)
 
+function probe_join_handler() -> unit = ()
+
 function prop(x : bits(2)) -> bool = {
   path_x = x;
   A = 0x10;
@@ -43,6 +47,7 @@ function prop(x : bits(2)) -> bool = {
     wrapper(x)
   } catch {
     E(payload) => {
+      probe_join_handler();
       A = payload;
       payload
     }

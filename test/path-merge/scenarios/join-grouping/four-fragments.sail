@@ -5,13 +5,14 @@
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
 // must_merge = "带守卫的字符串由 y 选择，结果高位由 x 选择，四个输入共用一条路径。"
-// tail_function = "project_label"
-// tail_function_calls = { off = 4, merged = 1 }
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b00" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#b01" }, accesses = [] },
 //   { input = [1, 0], values = { out_value = "#b10" }, accesses = [] },
 //   { input = [1, 1], values = { out_value = "#b11" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "project_label", off = [[[0, 0]], [[0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

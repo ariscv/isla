@@ -4,8 +4,10 @@
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
-// tail_function = "read_selected"
-// tail_function_calls = { off = 2, merged = 1 }
+// join_probes = [
+//   { probe = "read_selected", off = [[[1, 0]], [[1, 1]]], merged = [[[1, 0], [1, 1]]] },
+//   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
+// ]
 // expect_rejections = [{ reason = "RetryOperand", subreason = "Index", count = 0 }, { reason = "UnknownDeferredMode", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xc3" }, accesses = [{ register = "R", data = "#xa1", operation = "write" }, { register = "S", data = "#xb2", operation = "write" }] },

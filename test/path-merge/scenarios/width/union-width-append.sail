@@ -5,12 +5,14 @@
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
 // must_merge = "4 位与 8 位负载的拼接按符号长度只执行一次（不按宽度拆），最后扩展到共同的 12 位。"
-// tail_function = "check_payload"
-// tail_function_calls = { off = 2, merged = 1 }
 // loop_entries = [{ function = "append_nibble", arg = 0, values = ["symbolic"] }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x0a5" }, accesses = [] },
 //   { input = [1], values = { out_value = "#x3a5" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "append_nibble", off = [[[0]], [[1]]], merged = [["*"]] },
+//   { probe = "check_payload", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

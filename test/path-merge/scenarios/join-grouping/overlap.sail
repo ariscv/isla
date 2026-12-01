@@ -6,13 +6,14 @@
 // expect_paths_merged = 1
 // must_merge = "按 x、y 选择字符串 b、c 或 d，两个 c 取同一值，四个输入共用一个出口。"
 // status = "ready"
-// tail_function = "project_label"
-// tail_function_calls = { off = 4, merged = 1 }
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b00" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#b01" }, accesses = [] },
 //   { input = [1, 0], values = { out_value = "#b01" }, accesses = [] },
 //   { input = [1, 1], values = { out_value = "#b10" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "project_label", off = [[[0, 0]], [[0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

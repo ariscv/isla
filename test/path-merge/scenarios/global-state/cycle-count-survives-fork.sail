@@ -5,11 +5,12 @@
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 2, merged = 1 }
 // expected_outcomes = [
-//   { input = [0], values = { out_value = "#x11" }, accesses = [] },
-//   { input = [1], values = { out_value = "#x21" }, accesses = [] },
+//   { input = [0], values = { out_value = "#x11" }, accesses = [{ primitive = "cycle_count", args = [] }] },
+//   { input = [1], values = { out_value = "#x21" }, accesses = [{ primitive = "cycle_count", args = [] }] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

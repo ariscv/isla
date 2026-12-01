@@ -7,14 +7,16 @@
 // expect_paths_merged = 1
 // must_merge = "两个消费者共享一个模式，切片按带守卫的位宽只执行一次，四个互斥输入共用一条路径。"
 // status = "ready"
-// tail_function = "sign_bit"
-// tail_function_calls = { off = 4, merged = 1 }
 // loop_entries = [{ function = "slice_address", arg = 0, values = ["symbolic"] }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b1", wide = "false" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b0", wide = "false" }, accesses = [] },
 //   { input = [2], values = { out_value = "#b1", wide = "true" }, accesses = [] },
 //   { input = [3], values = { out_value = "#b0", wide = "true" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "slice_address", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
+//   { probe = "sign_bit", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

@@ -7,8 +7,6 @@
 // registers = ["R"]
 // expect_paths_unmerged = 5
 // expect_paths_merged = 1
-// tail_function = "join_tail"
-// tail_function_calls = { off = 5, merged = 1 }
 // must_merge = "五个片段到达同一续点，差异只有返回值和带守卫的效应，应在汇合点合成一条路径，尾段只执行一次。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x10", R = "#xa5" }, accesses = [{ operation = "write", register = "R", data = "#xa5" }, { operation = "write", address = "0x2002", bytes = 1, data = "0x10" }] },
@@ -19,6 +17,9 @@
 //   { input = [5], values = { out_value = "#x43", R = "#x43" }, accesses = [{ operation = "write", register = "R", data = "#xa5" }, { operation = "write", register = "R", data = "#x43" }, { operation = "write", address = "0x2002", bytes = 1, data = "0x43" }] },
 //   { input = [6], values = { out_value = "#x54", R = "#xa5" }, accesses = [{ operation = "write", register = "R", data = "#xa5" }, { operation = "write", address = "0x2001", bytes = 1, data = "0x54" }, { operation = "write", address = "0x2002", bytes = 1, data = "0x54" }] },
 //   { input = [7], values = { out_value = "#x54", R = "#xa5" }, accesses = [{ operation = "write", register = "R", data = "#xa5" }, { operation = "write", address = "0x2001", bytes = 1, data = "0x54" }, { operation = "write", address = "0x2002", bytes = 1, data = "0x54" }] },
+// ]
+// join_probes = [
+//   { probe = "join_tail", off = [[[0]], [[1]], [[2], [3]], [[4], [5]], [[6], [7]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

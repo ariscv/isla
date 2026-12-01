@@ -6,8 +6,6 @@
 // expect_paths_merged = 1
 // must_merge = "3、unsigned(y)、7 按 x 选取。整数消费者均须使用活动守卫下的原整数，本例核对三位切片。"
 // status = "ready"
-// tail_function = "project_integer"
-// tail_function_calls = { off = 3, merged = 1 }
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b011" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#b011" }, accesses = [] },
@@ -17,6 +15,9 @@
 //   { input = [2, 1], values = { out_value = "#b111" }, accesses = [] },
 //   { input = [3, 0], values = { out_value = "#b111" }, accesses = [] },
 //   { input = [3, 1], values = { out_value = "#b111" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "project_integer", off = [[[1, 0], [1, 1]], [[0, 0], [0, 1]], [[2, 0], [2, 1], [3, 0], [3, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

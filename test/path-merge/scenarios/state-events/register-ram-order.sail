@@ -13,6 +13,9 @@
 //   { input = [0], values = { out_value = "#xa735" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0x35" }, { register = "R", data = "#xa7" }, { operation = "read", address = "0x1000", bytes = 1, data = "0x35" }, { operation = "write", address = "0x1001", bytes = 1, data = "0x35" }] },
 //   { input = [1], values = { out_value = "#xa735" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0x35" }, { operation = "read", address = "0x1000", bytes = 1, data = "0x35" }, { operation = "write", address = "0x1002", bytes = 1, data = "0x35" }, { register = "R", data = "#xa7" }] },
 // ]
+// join_probes = [
+//   { probe = "probe_join_caller", off = [[[0]], [[1]]], merged = [["*"]] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -24,11 +27,13 @@ register R : bits(8)
 register path_x : bits(1)
 register out_value : bits(16)
 
+function probe_join_caller() -> unit = ()
+
 function prop(x : bits(1)) -> bool = {
   path_x = x;
   R = 0xA7;
   let _ = store((), 64, 0x0000000000001000, 1, 0x35);
-  out_value = if x == 0b0 then {
+  let joined = if x == 0b0 then {
     let r = R;
     let b = load((), 64, 0x0000000000001000, 1);
     let _ = store((), 64, 0x0000000000001001, 1, b);
@@ -39,5 +44,7 @@ function prop(x : bits(1)) -> bool = {
     let r = R;
     r @ b
   };
+  probe_join_caller();
+  out_value = joined;
   out_value == 0xA735
 }

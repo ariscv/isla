@@ -5,7 +5,7 @@
 // expect_paths_unmerged = 8
 // expect_paths_merged = 1
 // assertion_inputs = []
-// report_native_checks = { line = 50, count = 0 }
+// report_native_checks = { line = 55, count = 0 }
 // path_merge = { arm_error_leaf = true, defer_exit_check = true }
 // expected_outcomes = [
 //   { input = [0, 0, 0], values = { out_value = "#b00" }, accesses = [] },
@@ -25,6 +25,9 @@
 //   { input = [1, 3, 0], values = { out_value = "#b00" }, accesses = [] },
 //   { input = [1, 3, 1], values = { out_value = "#b00" }, accesses = [] },
 // ]
+// join_probes = [
+//   { probe = "probe_join_caller", off = [[[0, 0, 0], [0, 1, 0], [1, 0, 0], [1, 1, 0]], [[0, 0, 1], [0, 1, 1], [1, 0, 1], [1, 1, 1]], [[0, 2, 0], [1, 2, 0]], [[0, 3, 0], [1, 3, 0]], [[0, 2, 1]], [[1, 2, 1]], [[0, 3, 1]], [[1, 3, 1]]], merged = [["*"]] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -34,6 +37,8 @@ register path_value : bits(2)
 register path_check : bits(1)
 register slots : vector(2, bits(2))
 register out_value : bits(2)
+
+function probe_join_caller() -> unit = ()
 
 function prop(index : bits(1), value : bits(2), check : bits(1)) -> bool = {
   path_index = index;
@@ -49,5 +54,6 @@ function prop(index : bits(1), value : bits(2), check : bits(1)) -> bool = {
     let invalid = (chosen[1] == bitone) & (chosen[0] == bitzero);
     if invalid then assert(false) else ()
   } else { () };
+  probe_join_caller();
   true
 }

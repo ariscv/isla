@@ -4,14 +4,15 @@
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 3, merged = 1 }
 // expect_rejections = [{ reason = "UnknownDeferredMode", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x11" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#x22" }, accesses = [] },
 //   { input = [1, 0], values = { out_value = "#x33" }, accesses = [] },
 //   { input = [1, 1], values = { out_value = "#x33" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0, 0]], [[0, 1]], [[1, 0], [1, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

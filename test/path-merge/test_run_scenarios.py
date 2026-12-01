@@ -20,7 +20,7 @@ def memory_read(data, guard, address="#x10"):
     return guard, {
         "operation": "read", "kind": "()", "address": address, "bytes": 1,
         "data": data, "tag": None, "exclusive": False, "ifetch": False,
-        "region": "symbolic",
+        "region": "default",
     }
 
 
@@ -63,14 +63,13 @@ class ExactRejections(unittest.TestCase):
         with self.assertRaisesRegex(CheckError, "实际 1"):
             verify_rejections(rows, [{**spec, "count": 0}], "default")
 
-    def test_long_profile_can_pin_its_own_partition_and_tail_count(self):
+    def test_long_profile_can_pin_its_own_partition(self):
         source = Path("test.sail")
         scene = {**DEFAULTS, "expect_paths_merged": 1, "expect_paths_unmerged": 3,
-                 "long_merged": {"paths": 2, "tail_calls": 2},
-                 "tail_function_calls": {"off": 3, "merged": 1}}
-        self.assertEqual(merged_expectations(scene, "default", "recursive", source), (1, 1, Path("test.shape")))
-        self.assertEqual(merged_expectations(scene, "long", "flat", source), (2, 2, Path("test.long.shape")))
-        self.assertEqual(merged_expectations(scene, "long", "off", source), (3, 3, Path("test.off.shape")))
+                 "long_merged": {"paths": 2}}
+        self.assertEqual(merged_expectations(scene, "default", "recursive", source), (1, Path("test.shape")))
+        self.assertEqual(merged_expectations(scene, "long", "flat", source), (2, Path("test.long.shape")))
+        self.assertEqual(merged_expectations(scene, "long", "off", source), (3, Path("test.off.shape")))
 
     def test_profile_and_global_absence(self):
         specs = [{"reason": "StateEffect", "profile": "long", "count": 1},
@@ -133,6 +132,12 @@ class ProjectEvents(unittest.TestCase):
         verify_expected_outcomes(scene, outcomes)
         with self.assertRaisesRegex(CheckError, "终态"):
             verify_expected_outcomes(scene, self.summarize([normal, self.baseline[1]]))
+
+    def test_identical_error_deliveries_have_the_same_terminal_domain(self):
+        stopped = {**path(), "terminal": "exit"}
+        self.assertEqual(self.summarize([stopped]), self.summarize([stopped, stopped]))
+        with self.assertRaisesRegex(CheckError, "同一输入"):
+            self.summarize([stopped, path()])
 
     def test_inactive_memory_value_may_be_unconstrained(self):
         merged = path(self.bound, [memory_read("byte", self.selected)])
@@ -262,7 +267,23 @@ class ProjectEvents(unittest.TestCase):
                     with self.assertRaisesRegex(CheckError, "访问顺序"):
                         verify_expected_outcomes(scene, observed)
 
-    def test_extra_memory_write_fails_mode_comparison_even_if_unselected(self):
+    def test_default_ram_kind_and_flags_are_checked_against_sail(self):
+        guard, read = memory_read("#xaa", "true")
+        scene = {**self.scene, "expected_outcomes": [
+            {"input": [x], "values": {"out_value": f"#b{x}"}, "accesses": [
+                {"operation": "read", "address": "0x10", "bytes": 1, "data": "0xaa"}]} for x in (0, 1)]}
+        for change in ({"kind": "device"}, {"tag": "#b0"}, {"exclusive": True}, {"ifetch": True}):
+            observed = self.summarize([path(memory=[(guard, {**read, **change})])], **scene)
+            with self.subTest(change=change), self.assertRaises(CheckError):
+                verify_expected_outcomes(scene, observed)
+
+    def test_empty_writes_spec_detects_an_extra_read(self):
+        scene = {**self.scene, "expected_outcomes": [
+            {"input": [x], "values": {"out_value": f"#b{x}"}, "writes": []} for x in (0, 1)]}
+        with self.assertRaises(CheckError):
+            verify_expected_outcomes(scene, self.summarize([path(memory=[memory_read("#xaa", "true")])]))
+
+    def test_extra_memory_write_fails_spec_and_mode_comparison(self):
         read = memory_read("#xaa", "true")
         write = (read[0], {**read[1], "operation": "write"})
         for accesses in ([{"operation": "read", "address": "0x10", "bytes": 1, "data": "0xaa"}], []):
@@ -271,7 +292,8 @@ class ProjectEvents(unittest.TestCase):
                     {"input": [x], "values": {"out_value": f"#b{x}"}, "accesses": accesses} for x in (0, 1)]}
                 baseline = summarize_paths([path(memory=[read])], scene, 30)
                 merged = summarize_paths([path(memory=[read, write])], scene, 30)
-                verify_expected_outcomes(scene, merged[0])
+                with self.assertRaisesRegex(CheckError, "访问顺序"):
+                    verify_expected_outcomes(scene, merged[0])
                 with tempfile.TemporaryDirectory() as directory, patch("run_scenarios.run_mode", side_effect=[
                     ModeResult(observations=baseline), ModeResult(observations=merged), ModeResult(observations=baseline),
                 ]):
@@ -289,7 +311,8 @@ class ProjectEvents(unittest.TestCase):
     def test_accesses_check_selected_writes_calls_and_reads_in_trace_order(self):
         spec = [{"register": "R", "operation": "write", "data": "#b1"},
                 {"primitive": "audit", "args": ["#b", "#b000000001"]},
-                {"operation": "read", "address": "0x10", "bytes": 1, "data": "0x2a"}]
+                {"operation": "read", "address": "0x10", "bytes": 1, "data": "0x2a"},
+                {"operation": "write", "address": "0x10", "bytes": 1, "data": "0x2a"}]
         scene = {**self.scene, "ordered_events": True, "expected_outcomes": [
             {"input": [x], "values": {"out_value": f"#b{x}"}, "accesses": spec if x else spec[1:]}
             for x in (0, 1)]}
@@ -366,6 +389,23 @@ class ProjectEvents(unittest.TestCase):
         with self.assertRaisesRegex(CheckError, "写入序列"):
             verify_expected_outcomes(scene, right)
 
+    def test_overlapping_ram_read_cannot_move_across_a_write(self):
+        scene = {**self.scene, "sequential_ram": True}
+        write = {"operation": "write", "address": "0x10", "bytes": 2, "data": "0xbbaa"}
+        read = {"operation": "read", "address": "0x11", "bytes": 1, "data": "0xbb"}
+        other = {**read, "address": "0x12"}
+        compare = lambda events: comparable_events(scene, events)
+        self.assertNotEqual(compare([write, read]), compare([read, write]))
+        self.assertEqual(compare([write, other]), compare([other, write]))
+        self.assertEqual(compare([write, other, read]), compare([write, read, other]))
+
+    def test_overlapping_writes_preserve_tag_order_at_equal_byte_value(self):
+        first = {"operation": "write", "address": "#x10", "bytes": 1, "data": "#xaa", "tag": "#b0"}
+        second = {**first, "tag": "#b1"}
+        for detailed in (False, True):
+            self.assertNotEqual(comparable_events(self.scene, [first, second], detailed=detailed),
+                                comparable_events(self.scene, [second, first], detailed=detailed))
+
     def test_overlapping_writes_use_little_endian_bytes(self):
         wide = {"operation": "write", "address": "0x10", "bytes": 2, "data": "0xbbaa"}
         high = {**wide, "address": "0x11", "bytes": 1, "data": "0xbb"}
@@ -421,29 +461,13 @@ class SceneConfiguration(unittest.TestCase):
                 self.assertEqual(main(), 2)
             self.assertIn("场景名重复", errors.getvalue())
 
-    def test_completed_path_counts_are_required(self):
-        for header, missing in (("expect_paths_unmerged = 2", "expect_paths_merged"),
-                                ("expect_paths_merged = 1", "expect_paths_unmerged"),
-                                ('expected_outcomes = [{ input = [], values = { out_value = "true" }, accesses = [] }]',
-                                 "expect_paths_unmerged")):
-            with self.subTest(header=header), self.assertRaisesRegex(CheckError, missing):
-                parse_scene(header, add_counts=False)
-
-    def test_multiple_paths_require_a_shape_even_if_the_count_matches_the_domain(self):
-        scene = parse_scene("inputs = { x = 1 }\nexpect_paths_unmerged = 2\nexpect_paths_merged = 2",
-                            add_counts=False)
-        with tempfile.TemporaryDirectory() as temporary, patch("run_scenarios.run") as process:
-            directory = Path(temporary)
-            source = directory / "unreachable-reset.sail"
-            for mode, suffix in (("off", ".off.shape"), ("recursive", ".shape"), ("flat", ".shape")):
-                with self.subTest(mode=mode):
-                    result = run_mode(scene, source, "default", mode, Path("property"), directory, 30)
-                    self.assertEqual(result.status, "FAIL")
-                    self.assertIn(source.with_suffix(suffix).name, result.errors[0])
-            process.assert_not_called()
+    def test_path_counts_are_optional_diagnostics(self):
+        self.assertIsNone(merged_expectations(parse_scene("", add_counts=False), "default", "off", Path("x.sail"))[0])
+        with self.assertRaisesRegex(CheckError, "expect_paths_merged"):
+            parse_scene("expect_paths_merged = -1", add_counts=False)
 
     def test_retired_scene_fields_are_rejected(self):
-        for key in ("ordered_memory_events", "expect_native_checks"):
+        for key in ("ordered_memory_events", "expect_native_checks", "tail_function", "tail_function_calls"):
             with self.subTest(key=key), self.assertRaisesRegex(CheckError, key):
                 parse_scene(f"{key} = false")
 
@@ -472,22 +496,12 @@ class SceneConfiguration(unittest.TestCase):
         with self.assertRaisesRegex(CheckError, "ordered_events"):
             parse_scene('path_merge = { ordered_events = 1 }')
 
-    def test_tail_call_counts_are_checked_outside_the_loop_group(self):
-        scene = parse_scene('tail_function = "after_join"\ntail_function_calls = { off = 2, merged = 1 }')
-        self.assertEqual(scene["tail_function_calls"], {"off": 2, "merged": 1})
-        with tempfile.TemporaryDirectory() as directory:
-            directory = Path(directory)
-
-            def property_run(command, *args, **kwargs):
-                (directory / "recursive.paths.json").write_text("[{}]")
-                (directory / "recursive.stats.json").write_text(json.dumps(dict(region_attempts=0,
-                                                                                native_z3_checks=0)))
-                return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
-
-            with patch("run_scenarios.run", side_effect=property_run), patch("run_scenarios.summarize_paths"):
-                result = run_mode(scene, directory / "unreachable-reset.sail", "default", "recursive",
-                                  Path("property"), directory, 1)
-        self.assertTrue(any("after_join 期望推演 1 次" in error for error in result.errors), result.errors)
+    def test_probe_groups_must_have_valid_unique_inputs(self):
+        common = 'inputs = { path_x = 1 }\n'
+        for groups in ('[[[2]]]', '[[[0], [0]]]', '[[]]', '[["*", [0]]]'):
+            with self.subTest(groups=groups), self.assertRaises(CheckError):
+                parse_scene(common + 'join_probes = [{ probe = "after_join", off = [["*"]], merged = '
+                            + groups + ' }]')
 
     def test_native_query_counts_are_diagnostic_even_when_missing_or_changed(self):
         scene = parse_scene('report_native_checks = { line = 1, count = 0 }')
@@ -585,27 +599,24 @@ class MergeCapabilityFailure(unittest.TestCase):
               '  { input = [0], values = { out_value = "#b0" }, accesses = [] },\n'
               '  { input = [1], values = { out_value = "#b1" }, accesses = [] },\n'
               ']\n'
-              'tail_function = "finish"\n'
-              'tail_function_calls = { off = 2, merged = 1 }\n'
+              'join_probes = [{ probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] }]\n'
               'expect_root_rejections = 0\n'
               'expect_rejections = [{ reason = "NoJoin", count = 0 },\n'
               '                     { reason = "NoJoin", count = 0, profile = "long" }]\n')
     marker = ('[[capability_xfails]]\nmode = "recursive"\nprofile = "default"\nbitvector = 64\n'
-              'checks = { expect_paths = "完成路径尚未合并", shape = "守卫仍分开", '
-              'tail_function = "续接重复", expect_root_rejections = "根区域遭到拒绝", '
-              '"expect_rejections.1" = "没有找到汇合点" }\n')
+              'checks = { '
+              '"join_probes.finish" = { reason = "续接仍有两组", groups = [[[0]], [[1]]] } }\n')
     scenario = "merge-everything/early-return"
 
     def test_selector_requires_a_full_semantic_spec_and_an_applicable_check(self):
         scene = parse_scene(self.header + self.marker, self.scenario, shapes=(".shape",))
         self.assertEqual(set(scene["capability_xfails"]), {("64", "default", "recursive")})
-        self.assertIn("expect_rejections.1", scene["capability_xfails"][("64", "default", "recursive")])
+        self.assertIn("join_probes.finish", scene["capability_xfails"][("64", "default", "recursive")])
         for header, marker, shapes in (
             (self.header.split("expected_outcomes")[0], self.marker, (".shape",)),
-            (self.header, self.marker.replace("expect_rejections.1", "expect_rejections.2"), (".shape",)),
-            (self.header, self.marker, ()),
-            (self.header, self.marker.replace("expect_paths =", "expected_outcomes ="), (".shape",)),
-            (self.header, self.marker.replace('"recursive"', '"off"'), (".shape",)),
+            (self.header, self.marker.replace("join_probes.finish", "join_probes.other"), (".shape",)),
+            (self.header, self.marker.replace('"join_probes.finish"', 'expect_root_rejections'), (".shape",)),
+            (self.header, self.marker.replace("join_probes.finish", "expect_paths"), (".shape",)),
         ):
             with self.subTest(marker=marker, shapes=shapes), self.assertRaises(CheckError):
                 parse_scene(header + marker, self.scenario, shapes=shapes)
@@ -614,9 +625,9 @@ class MergeCapabilityFailure(unittest.TestCase):
         header = self.header + self.marker
         if off_split:
             header = ('expect_paths_merged = 1\nexpect_paths_unmerged = 1\n'
-                      + header.replace("off = 2", "off = 1")
+                      + header.replace("off = [[[0]], [[1]]]", 'off = [["*"]]')
                       + '[[capability_xfails]]\nmode = "off"\n'
-                      'checks = { expect_paths = "逐值展开", tail_function = "逐值运行续接" }\n')
+                      'checks = { "join_probes.finish" = { reason = "逐值运行续接", groups = [[[0]], [[1]]] } }\n')
         scene = parse_scene(header, self.scenario, shapes=(".shape",), add_counts=not off_split)
         started = {"kind": "merge_root_start", "attempt": 1}
         censused = {"kind": "call_census_enter", "function": "finish"}
@@ -649,10 +660,12 @@ class MergeCapabilityFailure(unittest.TestCase):
                 elif mode == "off":
                     logs.append(censused)
                 actual = [path(f"(assert (= x #b{i}))") for i in (0, 1)] if mode == "off" or broken else [path()]
-                code = 2 if broken or (mode == "off" and off_split) else 0
+                for occurrence, observed in enumerate(actual):
+                    if error != "missing-probe" or mode != "recursive":
+                        observed["join_probes"] = [{"probe": "finish", "occurrence": occurrence, "guard_smtlib": "true"}]
+                code = 0
                 if mode == "off" and off_error:
                     actual = actual[:1]
-                    code = 2
                 if mode == "recursive":
                     if error == "value":
                         actual[1]["register_values"]["out_value"] = "#b0"
@@ -674,7 +687,7 @@ class MergeCapabilityFailure(unittest.TestCase):
                 stats = Path(command[command.index("--scenario-stats") + 1])
                 stats.write_text(json.dumps({"region_attempts": 1, "native_z3_checks": 0}))
                 return SimpleNamespace(returncode=code, stdout="ok\n",
-                                       stderr="\n".join(map(json.dumps, logs)))
+                                       stderr="\n".join(map(json.dumps, logs)) + ('\n{"invalid"' if error == "json" else ""))
 
             with patch("run_scenarios.run", side_effect=run_check):
                 return run_profile(scene, source, "default", Path("property"), directory, 30)
@@ -692,17 +705,19 @@ class MergeCapabilityFailure(unittest.TestCase):
         self.assertIn("XPASS", report)
         self.assertIn("early-return / B64 / default / recursive", report)
         self.assertNotIn("应删除的登记", summary([({"id": "early-return"}, "B64", "default", results)]))
-        self.assertEqual([item.status for item in self.execute(extra=True).values()], ["PASS", "XFAIL", "FAIL"])
+        self.assertEqual([item.status for item in self.execute(extra=True).values()], ["PASS", "XFAIL", "PASS"])
         self.assertEqual([item.status for item in self.execute(off_split=True).values()], ["XFAIL", "XFAIL", "PASS"])
 
     def test_process_semantics_and_missing_evidence_override_markers(self):
-        for error in ("crash", "execution", "timeout", "value", "terminal", "shape-tool", "root", "census",
-                      "summary", "truncated"):
+        for error in ("crash", "execution", "timeout", "value", "terminal", "missing-probe"):
             with self.subTest(error=error):
                 results = self.execute(error=error)
                 self.assertEqual([item.status for item in results.values()], ["PASS", "FAIL", "PASS"])
                 self.assertTrue(results["recursive"].errors)
         self.assertEqual([item.status for item in self.execute(off_error=True).values()], ["FAIL", "FAIL", "FAIL"])
+        for diagnostic in ("root", "census", "summary", "truncated", "shape-tool", "json"):
+            with self.subTest(diagnostic=diagnostic):
+                self.assertEqual(self.execute(error=diagnostic)["recursive"].status, "XFAIL")
 
     def test_sail_compile_failure_is_reported_in_every_cell(self):
         scene = parse_scene(self.header + self.marker, self.scenario, shapes=(".shape",))
@@ -725,17 +740,18 @@ class MergeCapabilityFailure(unittest.TestCase):
 
 class CapabilityFailure(unittest.TestCase):
     def results(self, *, profile="default", bitvector="64", failures=None, errors=(), semantic=False,
-                split=False, expect_paths=False):
+                split=False, extra_probe=False):
         observed = ({(0,): "ok", (1,): "ok"}, [((0,), (1,))])
         alternative = ({(0,): "bad", (1,): "ok"} if semantic else observed[0],
                        [((0,),), ((1,),)] if split else observed[1])
-        header = ('symbolic_loop_decisions = 0\n[[capability_xfails]]\nmode = "recursive"\n'
+        header = ('inputs = { path_x = 1 }\njoin_probes = [{ probe = "finish", off = [["*"]], merged = [["*"]] }]\n'
+                  '[[capability_xfails]]\nmode = "recursive"\n'
                   'profile = "default"\nbitvector = 64\n'
-                  'checks = { symbolic_loop_decisions = "回边条件保持符号"'
-                  + (', expect_paths = "出口尚未合并"' if expect_paths else '') + ' }')
-        scene = parse_scene(header, "loops/fixed-loop-body-merge")
+                  'checks = { "join_probes.finish" = { reason = "共同续接进了两次", groups = [[[0]], [[1]]] }'
+                  + (', "join_probes.after" = { reason = "调用方未汇合", groups = [[[0]], [[1]]] }' if extra_probe else '') + ' }')
+        scene = parse_scene(header.replace('merged = [["*"]] }]', 'merged = [["*"]] }, { probe = "after", off = [["*"]], merged = [["*"]] }]'), "loops/fixed-loop-body-merge")
         if failures is None:
-            failures = {"symbolic_loop_decisions": "仍有符号回边"}
+            failures = {"join_probes.finish": "仍有两组"}
         with tempfile.TemporaryDirectory() as directory, patch("run_scenarios.run_mode", side_effect=[
             ModeResult(count=2, observations=observed),
             ModeResult(count=2 if split else 1, observations=alternative, capability_failures=failures,
@@ -753,13 +769,10 @@ class CapabilityFailure(unittest.TestCase):
         self.assertEqual(self.results(errors=["执行失败"])["recursive"].status, "FAIL")
         self.assertEqual(self.results(semantic=True)["recursive"].status, "FAIL")
         self.assertEqual(self.results(failures={"loop_entry_splits": "出错"})["recursive"].status, "FAIL")
-        self.assertEqual(self.results(expect_paths=True)["recursive"].status, "XPASS")
+        self.assertEqual(self.results(extra_probe=True)["recursive"].status, "XPASS")
 
-    def test_only_declared_leaf_count_mismatch_allows_different_partition(self):
-        self.assertEqual([r.status for r in self.results(split=True).values()], ["PASS", "FAIL", "FAIL"])
-        failures = {"symbolic_loop_decisions": "仍符号", "expect_paths": "两条叶"}
-        results = self.results(split=True, expect_paths=True, failures=failures)
-        self.assertEqual([r.status for r in results.values()], ["PASS", "XFAIL", "PASS"])
+    def test_delivery_partition_alone_cannot_fail_the_cell(self):
+        self.assertEqual([r.status for r in self.results(split=True).values()], ["PASS", "XFAIL", "PASS"])
 
     def diagnostic(self, stderr, returncode=0):
         scene = parse_scene('symbolic_loop_report = { function = "spin", line = 14, symbol = "keep_going" }',
@@ -880,6 +893,76 @@ class LoopObservations(unittest.TestCase):
                 verify_loop_observations(scene, ModeResult(diagnostics={"loop_observations": {
                     **observations, **changes,
                 }}))
+
+
+class JoinProbes(unittest.TestCase):
+    scene = {**DEFAULTS, "inputs": {"path_x": 1}, "join_probes": [
+        {"probe": "before", "off": [[[0]], [[1]]], "merged": [[[0]], [[1]]]},
+        {"probe": "after", "off": [[[0]], [[1]]], "merged": [["*"]]},
+    ]}
+
+    def probe(self, name, occurrence, predicate="true"):
+        return {"probe": name, "occurrence": occurrence, "guard_smtlib": predicate}
+
+    def check(self, paths):
+        from run_scenarios import join_probe_differences
+        return join_probe_differences(paths, self.scene, "recursive", 10)[1]
+
+    def test_multiple_probes_and_unordered_equivalent_guards(self):
+        self.assertEqual(self.check([{**path(), "join_probes": [
+            self.probe("before", 10, "(not (= x #b0))"),
+            self.probe("after", 12, "(or (= x #b0) (= x #b1))"),
+            self.probe("before", 11, "(= x #b0)"),
+        ]}]), {})
+
+    def test_missing_and_duplicate_input(self):
+        before = [self.probe("before", 1, "(= x #b0)"), self.probe("before", 2, "(= x #b1)")]
+        for after in (
+            [self.probe("after", 3, "(= x #b0)")],
+            [self.probe("after", 3), self.probe("after", 4, "(= x #b0)")],
+        ):
+            with self.subTest(after=after):
+                self.assertEqual(set(self.check([{**path(), "join_probes": before + after}])), {"join_probes.after"})
+
+    def test_early_and_late_join(self):
+        self.assertEqual(set(self.check([{**path(), "join_probes": [
+            self.probe("before", 1),
+            self.probe("after", 2, "(= x #b0)"),
+            self.probe("after", 3, "(= x #b1)"),
+        ]}])), {"join_probes.before", "join_probes.after"})
+
+    def test_shared_prefix_counts_as_one_execution(self):
+        self.assertEqual(self.check([
+            {**path("(assert (= x #b0))"), "join_probes": [self.probe("before", 1), self.probe("after", 3)]},
+            {**path("(assert (= x #b1))"), "join_probes": [self.probe("before", 2), self.probe("after", 3)]},
+        ]), {})
+
+    def test_same_multiplicity_different_known_partition_is_a_failure(self):
+        from run_scenarios import join_probe_differences
+        scene = {**self.scene, "inputs": {"path_x": 2}, "join_probes": [
+            {"probe": "finish", "off": [], "merged": [["*"]]}]}
+        split = {**path(), "guard_smtlib": "(declare-const x (_ BitVec 2))", "join_probes": [
+            self.probe("finish", 1, "(bvult x #b10)"), self.probe("finish", 2, "(bvuge x #b10)")]}
+        known = {"join_probes.finish": {"reason": "按低位分组", "groups": [[[0], [2]], [[1], [3]]]}}
+        with self.assertRaisesRegex(CheckError, "已登记差距"):
+            join_probe_differences([split], scene, "flat", 5, expected_failures=known)
+
+    def test_same_occurrence_cannot_be_delivered_twice_for_one_input_on_one_trace(self):
+        event = self.probe("after", 3)
+        with self.assertRaisesRegex(CheckError, "重复"):
+            self.check([{**path(), "join_probes": [event, event]}])
+
+    def test_shared_first_iteration_cannot_be_swapped_with_private_second_iteration(self):
+        from run_scenarios import join_probe_differences
+        scene = {**self.scene, "join_probes": [{"probe": "step", "off": [], "merged": [["*"], [[1]]]}]}
+        shared, private = self.probe("step", 1), self.probe("step", 2, "(= x #b1)")
+        self.assertFalse(join_probe_differences([{**path(), "join_probes": [shared, private]}], scene, "flat", 5)[1])
+        with self.assertRaisesRegex(CheckError, "轮次"):
+            join_probe_differences([{**path(), "join_probes": [private, shared]}], scene, "flat", 5)
+
+    def test_probe_guard_must_be_decided_by_input(self):
+        with self.assertRaisesRegex(CheckError, "唯一"):
+            self.check([{**path(), "join_probes": [self.probe("after", 3, "free")]}])
 
 
 if __name__ == "__main__":

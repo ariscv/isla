@@ -5,11 +5,12 @@
 // must_merge = "两个值的位宽相同，一条路径可按守卫选择值。"
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// tail_function = "write_and_check"
-// tail_function_calls = { off = 2, merged = 1 }
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b10" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b11" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "write_and_check", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

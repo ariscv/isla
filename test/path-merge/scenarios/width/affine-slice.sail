@@ -5,14 +5,16 @@
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
 // must_merge = "高低端点共用一个层号，四个结果位宽相同。"
-// tail_function = "check_nibble"
-// tail_function_calls = { off = 4, merged = 1 }
 // loop_entries = [{ function = "slice_level", arg = 0, values = [0xabcd] }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xd" }, accesses = [] },
 //   { input = [1], values = { out_value = "#xc" }, accesses = [] },
 //   { input = [2], values = { out_value = "#xb" }, accesses = [] },
 //   { input = [3], values = { out_value = "#xa" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "slice_level", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
+//   { probe = "check_nibble", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

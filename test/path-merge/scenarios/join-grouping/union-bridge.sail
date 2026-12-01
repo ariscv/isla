@@ -5,13 +5,14 @@
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
 // must_merge = "标签按输入选择；P 域内按守卫取 a 或 c，Q 取单位负载。与另一种嵌套次序的路径数和输入划分完全相同，唯一守卫覆盖 x=0…3。"
-// tail_function = "project_union"
-// tail_function_calls = { off = 3, merged = 1 }
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b00" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b01" }, accesses = [] },
 //   { input = [2], values = { out_value = "#b10" }, accesses = [] },
 //   { input = [3], values = { out_value = "#b10" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "project_union", off = [[[1]], [[0]], [[2], [3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

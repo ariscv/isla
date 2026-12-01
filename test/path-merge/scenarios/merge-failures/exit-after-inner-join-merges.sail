@@ -4,14 +4,16 @@
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 3, merged = 1 }
 // expect_rejections = [{ reason = "Exit", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xa1" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#xa1" }, accesses = [] },
 //   { input = [1, 0], values = { out_value = "#xb2" }, accesses = [] },
 //   { input = [1, 1], values = { out_value = "#xc3" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
+//   { probe = "probe_join_inner", off = [[[1, 0]], [[1, 1]]], merged = [[[1, 0], [1, 1]]] },
 // ]
 // ---
 default Order dec
@@ -27,6 +29,8 @@ function finish(value : bits(8)) -> bool = {
 }
 
 
+function probe_join_inner() -> unit = ()
+
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
@@ -34,6 +38,7 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   let value = if x == 0b0 then 0xA1 else {
     let selected = if y == 0b0 then 0xB2 else 0xC3;
     out_value = selected;
+    probe_join_inner();
     selected
   };
   finish(value)

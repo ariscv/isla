@@ -4,8 +4,6 @@
 // inputs = { path_x = 2, path_y = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 2, merged = 1 }
 // expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "RegionEscaped", count = 0 }, { reason = "SymbolicAssertion", count = 0 }, { reason = "Assert", count = 0 }]
 // expect_root_rejections = 0
 // registers = ["A"]
@@ -20,6 +18,9 @@
 //   { input = [2, 1], values = { out_value = "#x12", A = "#x55" }, accesses = [{ register = "A", operation = "write", data = "#x55" }] },
 //   { input = [3, 0], values = { out_value = "#x13", A = "#x55" }, accesses = [{ register = "A", operation = "write", data = "#x55" }] },
 //   { input = [3, 1], values = { out_value = "#x13", A = "#x55" }, accesses = [{ register = "A", operation = "write", data = "#x55" }] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0, 1]], [[1, 0], [1, 1], [2, 0], [2, 1], [3, 0], [3, 1]]], merged = [[[0, 1], [1, 0], [1, 1], [2, 0], [2, 1], [3, 0], [3, 1]]] },
 // ]
 // ---
 default Order dec

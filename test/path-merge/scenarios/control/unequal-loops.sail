@@ -5,12 +5,15 @@
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
 // must_merge = "循环结束后只保留最终一位，且没有外部效应。"
-// tail_function = "write_result_value"
-// tail_function_calls = { off = 2, merged = 1 }
 // loop_entries = [{ function = "left_step", arg = 0, values = [0] }, { function = "right_step", arg = 0, values = [0, 1] }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b1" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b0" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "left_step", off = [[[0]]], merged = [[[0]]] },
+//   { probe = "right_step", off = [[[1]], [[1]]], merged = [[[1]], [[1]]] },
+//   { probe = "write_result_value", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

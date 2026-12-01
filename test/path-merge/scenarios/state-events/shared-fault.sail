@@ -8,17 +8,18 @@
 // expect_paths_merged = 1
 // must_merge = "两处 WErr(AF) 的后续完全相同；RAM 写为带守卫事件。"
 // expected_outcomes = [
-//   { input = [0, 0], values = { out_value = "#b00", dev_time = "#x00000000000000a5", fault_address = "#xffffffffffffffff" }, writes = [{ address = "0x3000", bytes = 8, data = "0x42" }] },
-//   { input = [0, 1], values = { out_value = "#b00", dev_time = "#x00000000000000a5", fault_address = "#xffffffffffffffff" }, writes = [{ address = "0x3000", bytes = 8, data = "0x42" }] },
-//   { input = [1, 0], values = { out_value = "#b00", dev_time = "#x00000000000000a5", fault_address = "#xffffffffffffffff" }, writes = [{ address = "0x3000", bytes = 8, data = "0x42" }] },
-//   { input = [1, 1], values = { out_value = "#b00", dev_time = "#x00000000000000a5", fault_address = "#xffffffffffffffff" }, writes = [{ address = "0x3000", bytes = 8, data = "0x42" }] },
-//   { input = [2, 0], values = { out_value = "#b01", dev_time = "#x00000000000000a5", fault_address = "#x0000000000003000" }, writes = [] },
-//   { input = [2, 1], values = { out_value = "#b00", dev_time = "#x0000000000000042", fault_address = "#xffffffffffffffff" }, writes = [] },
-//   { input = [3, 0], values = { out_value = "#b01", dev_time = "#x00000000000000a5", fault_address = "#x0000000000003000" }, writes = [] },
-//   { input = [3, 1], values = { out_value = "#b01", dev_time = "#x00000000000000a5", fault_address = "#x0000000000003000" }, writes = [] },
+//   { input = [0, 0], values = { out_value = "#b00", dev_time = "#x00000000000000a5", fault_address = "#xffffffffffffffff" }, accesses = [{ operation = "write", address = "0x3000", bytes = 8, data = "0x42" }] },
+//   { input = [0, 1], values = { out_value = "#b00", dev_time = "#x00000000000000a5", fault_address = "#xffffffffffffffff" }, accesses = [{ operation = "write", address = "0x3000", bytes = 8, data = "0x42" }] },
+//   { input = [1, 0], values = { out_value = "#b00", dev_time = "#x00000000000000a5", fault_address = "#xffffffffffffffff" }, accesses = [{ operation = "write", address = "0x3000", bytes = 8, data = "0x42" }] },
+//   { input = [1, 1], values = { out_value = "#b00", dev_time = "#x00000000000000a5", fault_address = "#xffffffffffffffff" }, accesses = [{ operation = "write", address = "0x3000", bytes = 8, data = "0x42" }] },
+//   { input = [2, 0], values = { out_value = "#b01", dev_time = "#x00000000000000a5", fault_address = "#x0000000000003000" }, accesses = [] },
+//   { input = [2, 1], values = { out_value = "#b00", dev_time = "#x0000000000000042", fault_address = "#xffffffffffffffff" }, accesses = [] },
+//   { input = [3, 0], values = { out_value = "#b01", dev_time = "#x00000000000000a5", fault_address = "#x0000000000003000" }, accesses = [] },
+//   { input = [3, 1], values = { out_value = "#b01", dev_time = "#x00000000000000a5", fault_address = "#x0000000000003000" }, accesses = [] },
 // ]
-// tail_function = "write_result_value"
-// tail_function_calls = { off = 4, merged = 1 }
+// join_probes = [
+//   { probe = "write_result_value", off = [[[0, 0], [0, 1], [1, 0], [1, 1]], [[2, 0]], [[2, 1]], [[3, 0], [3, 1]]], merged = [["*"]] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>

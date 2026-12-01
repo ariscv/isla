@@ -5,11 +5,12 @@
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
 // must_merge = "异常被捕获后有共同的正常后继。"
-// tail_function = "write_result_value"
-// tail_function_calls = { off = 2, merged = 1 }
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b0" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b1" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "write_result_value", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

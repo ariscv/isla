@@ -4,8 +4,6 @@
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 2, merged = 1 }
 // sequential_ram = true
 // expect_rejections = [{ reason = "RetryOperand", subreason = "Address", count = 0 }]
 // expected_outcomes = [
@@ -13,6 +11,9 @@
 //   { input = [0, 1], values = { out_value = "#x00" }, accesses = [{ address = "0x1000", bytes = 2, data = "0xb2a1", operation = "write" }] },
 //   { input = [1, 0], values = { out_value = "#xa1" }, accesses = [{ address = "0x1000", bytes = 2, data = "0xb2a1", operation = "write" }, { address = "0x1000", bytes = 1, data = "0xa1", operation = "read" }] },
 //   { input = [1, 1], values = { out_value = "#xa1" }, accesses = [{ address = "0x1000", bytes = 2, data = "0xb2a1", operation = "write" }, { address = "0x1000", bytes = 1, data = "0xa1", operation = "read" }] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0], [1, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

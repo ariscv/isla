@@ -4,13 +4,14 @@
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// tail_function = "write_and_check"
-// tail_function_calls = { off = 2, merged = 1 }
 // must_merge = "P 的负载按 x 选择原字符串，解包后与 c 比较仅在 x=1 时为真。"
 // status = "ready"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "false" }, accesses = [] },
 //   { input = [1], values = { out_value = "true" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "write_and_check", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

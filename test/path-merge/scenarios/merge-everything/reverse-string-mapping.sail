@@ -4,13 +4,14 @@
 // inputs = { path_x = 2 }
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 4, merged = 1 }
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x10" }, accesses = [] },
 //   { input = [1], values = { out_value = "#x20" }, accesses = [] },
 //   { input = [2], values = { out_value = "#x30" }, accesses = [] },
 //   { input = [3], values = { out_value = "#x40" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

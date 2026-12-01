@@ -6,8 +6,6 @@
 // expect_paths_merged = 1
 // must_merge = "五个叶子的 a、b、c 可按原输入选择。所有八个输入覆盖同一条路径，字符串比较仍能区分三个值。"
 // status = "ready"
-// tail_function = "project_label"
-// tail_function_calls = { off = 5, merged = 1 }
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b00" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b01" }, accesses = [] },
@@ -17,6 +15,9 @@
 //   { input = [5], values = { out_value = "#b10" }, accesses = [] },
 //   { input = [6], values = { out_value = "#b10" }, accesses = [] },
 //   { input = [7], values = { out_value = "#b10" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "project_label", off = [[[0]], [[1]], [[2]], [[3]], [[4], [5], [6], [7]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

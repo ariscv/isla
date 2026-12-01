@@ -1,31 +1,34 @@
 // --- TOML
 // title = "四层嵌套，中间层失败，内外两侧都有已合并内容"
-// intent = "d（最外）、a、b、c（最内）四层。c 层两臂标签相同，先合并成功；b 层两臂标签 p/q 不同，在 b 的汇合点失败；a、d 层仍合并。没有“最外层/最内层”特殊层。五个分支出口按 p、q 分两组拼接结果。"
-// tail_function = "encode_label"
+// intent = "显式关闭不同具体值合并。d（最外）、a、b、c（最内）四层。c 层两臂标签相同，先合并成功；b 层两臂标签 p/q 不同，在 b 的汇合点失败；a、d 层仍合并。没有“最外层/最内层”特殊层。五个分支出口按 p、q 分两组拼接结果。"
 // inputs = { path_d = 1, path_a = 1, path_b = 1, path_c = 1 }
 // merge_concrete_values = false # 非缺省配置
 // expect_local_rejections = [{ function = "prop", pc = 49, reason = "IncompatibleState" }, { function = "prop", pc = 36, reason = "IncompatibleState" }]
 // expect_paths_unmerged = 5
 // expect_paths_merged = 2
-// must_merge = "标签 p 的到达项（d=1、a=1、b=0 下的 c 两种）必须并成一条路径；c 层已合并的前缀保留。"
+// must_merge = "最内层 c 的两种取值共用续接。外层使用 p 的片段合为一组，q 单独成组。"
 // must_not_merge = "d=0,a=0,b=1 的标签是 q，单独一条路径。"
 // expected_outcomes = [
-//   { input = [0, 0, 0, 0], values = { out_value = "#b000" }, writes = [] },
-//   { input = [0, 0, 0, 1], values = { out_value = "#b010" }, writes = [] },
-//   { input = [0, 0, 1, 0], values = { out_value = "#b101" }, writes = [] },
-//   { input = [0, 0, 1, 1], values = { out_value = "#b101" }, writes = [] },
-//   { input = [0, 1, 0, 0], values = { out_value = "#b110" }, writes = [] },
-//   { input = [0, 1, 0, 1], values = { out_value = "#b110" }, writes = [] },
-//   { input = [0, 1, 1, 0], values = { out_value = "#b110" }, writes = [] },
-//   { input = [0, 1, 1, 1], values = { out_value = "#b110" }, writes = [] },
-//   { input = [1, 0, 0, 0], values = { out_value = "#b110" }, writes = [] },
-//   { input = [1, 0, 0, 1], values = { out_value = "#b110" }, writes = [] },
-//   { input = [1, 0, 1, 0], values = { out_value = "#b110" }, writes = [] },
-//   { input = [1, 0, 1, 1], values = { out_value = "#b110" }, writes = [] },
-//   { input = [1, 1, 0, 0], values = { out_value = "#b110" }, writes = [] },
-//   { input = [1, 1, 0, 1], values = { out_value = "#b110" }, writes = [] },
-//   { input = [1, 1, 1, 0], values = { out_value = "#b110" }, writes = [] },
-//   { input = [1, 1, 1, 1], values = { out_value = "#b110" }, writes = [] },
+//   { input = [0, 0, 0, 0], values = { out_value = "#b000" }, accesses = [] },
+//   { input = [0, 0, 0, 1], values = { out_value = "#b010" }, accesses = [] },
+//   { input = [0, 0, 1, 0], values = { out_value = "#b101" }, accesses = [] },
+//   { input = [0, 0, 1, 1], values = { out_value = "#b101" }, accesses = [] },
+//   { input = [0, 1, 0, 0], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [0, 1, 0, 1], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [0, 1, 1, 0], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [0, 1, 1, 1], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [1, 0, 0, 0], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [1, 0, 0, 1], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [1, 0, 1, 0], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [1, 0, 1, 1], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [1, 1, 0, 0], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [1, 1, 0, 1], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [1, 1, 1, 0], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [1, 1, 1, 1], values = { out_value = "#b110" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "probe_join_after_c", off = [[[0, 0, 0, 0]], [[0, 0, 0, 1]]], merged = [[[0, 0, 0, 0], [0, 0, 0, 1]]] },
+//   { probe = "encode_label", off = [[[1, 0, 0, 0], [1, 0, 0, 1], [1, 0, 1, 0], [1, 0, 1, 1], [1, 1, 0, 0], [1, 1, 0, 1], [1, 1, 1, 0], [1, 1, 1, 1]], [[0, 1, 0, 0], [0, 1, 0, 1], [0, 1, 1, 0], [0, 1, 1, 1]], [[0, 0, 1, 0], [0, 0, 1, 1]], [[0, 0, 0, 0]], [[0, 0, 0, 1]]], merged = [[[0, 0, 0, 0], [0, 0, 0, 1], [0, 1, 0, 0], [0, 1, 0, 1], [0, 1, 1, 0], [0, 1, 1, 1], [1, 0, 0, 0], [1, 0, 0, 1], [1, 0, 1, 0], [1, 0, 1, 1], [1, 1, 0, 0], [1, 1, 0, 1], [1, 1, 1, 0], [1, 1, 1, 1]], [[0, 0, 1, 0], [0, 0, 1, 1]]] },
 // ]
 // ---
 default Order dec
@@ -40,6 +43,8 @@ register out_value : bits(3)
 function encode_label(r : bits(2), label : string) -> bits(3) =
   r @ (if label == "p" then 0b0 else 0b1)
 
+function probe_join_after_c() -> unit = ()
+
 function prop(d : bits(1), a : bits(1), b : bits(1), c : bits(1)) -> bool = {
   path_d = d;
   path_a = a;
@@ -51,7 +56,8 @@ function prop(d : bits(1), a : bits(1), b : bits(1), c : bits(1)) -> bool = {
     if a == 0b0 then {
       if b == 0b0 then {
         // 最内层：标签相同，可合并。
-        if c == 0b0 then { label = "p"; r = 0b00 } else { label = "p"; r = 0b01 }
+        if c == 0b0 then { label = "p"; r = 0b00 } else { label = "p"; r = 0b01 };
+        probe_join_after_c()
       } else {
         // 中间层：到这里标签与上面的 p 不同（q），b 区域在汇合点不兼容。
         label = "q";

@@ -7,13 +7,16 @@
 // expect_paths_merged = 1
 // symbolic_loop_decisions = 0
 // loop_entries = [{ function = "write_first", arg = 0, values = [1, 2] }, { function = "write_middle", arg = 0, values = ["symbolic"] }, { function = "write_second", arg = 0, values = [1, 2] }]
-// tail_function = "write_final"
 // must_merge = "第一个循环完成后先汇合写一次公共地址，第二个循环在其入口按值区分；第二个出口只调用一次写公共地址的尾段。"
 // expected_outcomes = [
-//   { input = [0], values = { out_value = "#x01" }, writes = [{ address = "0x9400", bytes = 1, data = "0xa1" }, { address = "0x94ff", bytes = 1, data = "0x01" }, { address = "0x9500", bytes = 1, data = "0xb2" }, { address = "0x9600", bytes = 1, data = "0x01" }] },
-//   { input = [1], values = { out_value = "#x02" }, writes = [{ address = "0x9400", bytes = 1, data = "0xa1" }, { address = "0x9401", bytes = 1, data = "0xa1" }, { address = "0x94ff", bytes = 1, data = "0x02" }, { address = "0x9500", bytes = 1, data = "0xb2" }, { address = "0x9501", bytes = 1, data = "0xb2" }, { address = "0x9600", bytes = 1, data = "0x02" }] },
+//   { input = [0], values = { out_value = "#x01" }, accesses = [{ operation = "write", address = "0x9400", bytes = 1, data = "0xa1" }, { operation = "write", address = "0x94ff", bytes = 1, data = "0x01" }, { operation = "write", address = "0x9500", bytes = 1, data = "0xb2" }, { operation = "write", address = "0x9600", bytes = 1, data = "0x01" }] },
+//   { input = [1], values = { out_value = "#x02" }, accesses = [{ operation = "write", address = "0x9400", bytes = 1, data = "0xa1" }, { operation = "write", address = "0x9401", bytes = 1, data = "0xa1" }, { operation = "write", address = "0x94ff", bytes = 1, data = "0x02" }, { operation = "write", address = "0x9500", bytes = 1, data = "0xb2" }, { operation = "write", address = "0x9501", bytes = 1, data = "0xb2" }, { operation = "write", address = "0x9600", bytes = 1, data = "0x02" }] },
 // ]
 //
+// join_probes = [
+//   { probe = "write_final", off = [[[0]], [[1]]], merged = [["*"]] },
+//   { probe = "write_middle", off = [[[0]], [[1]]], merged = [["*"]] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>

@@ -5,14 +5,16 @@
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
 // must_merge = "每级位数是带守卫的 9／10，取下标的切片只执行一次（不必按位数拆两组），扩展到 10 位后共用一条路径。"
-// tail_function = "check_result"
-// tail_function_calls = { off = 4, merged = 1 }
 // loop_entries = [{ function = "slice_vpn", arg = 0, values = ["symbolic"] }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b1010101111" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b0101011110" }, accesses = [] },
 //   { input = [2], values = { out_value = "#b0101011110" }, accesses = [] },
 //   { input = [3], values = { out_value = "#b0101011110" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "slice_vpn", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
+//   { probe = "check_result", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

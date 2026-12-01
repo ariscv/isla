@@ -6,14 +6,16 @@
 // expect_paths_merged = 1
 // must_merge = "两臂都读取 R 一次，最终值可条件选择。"
 // status = "ready"
-// tail_function = "write_result_value"
-// tail_function_calls = { off = 2, merged = 1 }
 // register_reads = { R = 1 }
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b0" }, accesses = [{ register = "R", data = "#b0" }] },
 //   { input = [0, 1], values = { out_value = "#b1" }, accesses = [{ register = "R", data = "#b1" }] },
 //   { input = [1, 0], values = { out_value = "#b1" }, accesses = [{ register = "R", data = "#b0" }] },
 //   { input = [1, 1], values = { out_value = "#b0" }, accesses = [{ register = "R", data = "#b1" }] },
+// ]
+// join_probes = [
+//   { probe = "getR", off = [[[0, 0], [0, 1]]], merged = [[[0, 0], [0, 1]]] },
+//   { probe = "write_result_value", off = [[[0, 0], [0, 1]], [[1, 0], [1, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

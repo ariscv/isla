@@ -2,28 +2,30 @@
 // sequential_ram = true
 // title = "译址 Err 提前返回，Ok 臂按符号写宽写内存"
 // intent = "模仿 vmem_write_addr：match 译址结果，Err 直接返回错误码，Ok 写内存后返回成功。译址失败与成功的三种写宽共用 write 返回后的赋值。"
-// tail_function = "finish_value"
 // inputs = { path_x = 2, path_mode = 2 }
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
 // must_merge = "提前返回与写内存在函数出口汇合；写事件带守卫，错误码与成功值由守卫选择。"
 // expected_outcomes = [
-//   { input = [0, 0], values = { out_value = "#b00" }, writes = [{ address = "0x1000", bytes = 1, data = "0xef" }] },
-//   { input = [0, 1], values = { out_value = "#b00" }, writes = [{ address = "0x1000", bytes = 2, data = "0xcdef" }] },
-//   { input = [0, 2], values = { out_value = "#b00" }, writes = [{ address = "0x1000", bytes = 4, data = "0x89abcdef" }] },
-//   { input = [0, 3], values = { out_value = "#b00" }, writes = [{ address = "0x1000", bytes = 4, data = "0x89abcdef" }] },
-//   { input = [1, 0], values = { out_value = "#b00" }, writes = [{ address = "0x1001", bytes = 1, data = "0xef" }] },
-//   { input = [1, 1], values = { out_value = "#b00" }, writes = [{ address = "0x1001", bytes = 2, data = "0xcdef" }] },
-//   { input = [1, 2], values = { out_value = "#b00" }, writes = [{ address = "0x1001", bytes = 4, data = "0x89abcdef" }] },
-//   { input = [1, 3], values = { out_value = "#b00" }, writes = [{ address = "0x1001", bytes = 4, data = "0x89abcdef" }] },
-//   { input = [2, 0], values = { out_value = "#b00" }, writes = [{ address = "0x1002", bytes = 1, data = "0xef" }] },
-//   { input = [2, 1], values = { out_value = "#b00" }, writes = [{ address = "0x1002", bytes = 2, data = "0xcdef" }] },
-//   { input = [2, 2], values = { out_value = "#b00" }, writes = [{ address = "0x1002", bytes = 4, data = "0x89abcdef" }] },
-//   { input = [2, 3], values = { out_value = "#b00" }, writes = [{ address = "0x1002", bytes = 4, data = "0x89abcdef" }] },
-//   { input = [3, 0], values = { out_value = "#b01" }, writes = [] },
-//   { input = [3, 1], values = { out_value = "#b01" }, writes = [] },
-//   { input = [3, 2], values = { out_value = "#b01" }, writes = [] },
-//   { input = [3, 3], values = { out_value = "#b01" }, writes = [] },
+//   { input = [0, 0], values = { out_value = "#b00" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0xef" }] },
+//   { input = [0, 1], values = { out_value = "#b00" }, accesses = [{ operation = "write", address = "0x1000", bytes = 2, data = "0xcdef" }] },
+//   { input = [0, 2], values = { out_value = "#b00" }, accesses = [{ operation = "write", address = "0x1000", bytes = 4, data = "0x89abcdef" }] },
+//   { input = [0, 3], values = { out_value = "#b00" }, accesses = [{ operation = "write", address = "0x1000", bytes = 4, data = "0x89abcdef" }] },
+//   { input = [1, 0], values = { out_value = "#b00" }, accesses = [{ operation = "write", address = "0x1001", bytes = 1, data = "0xef" }] },
+//   { input = [1, 1], values = { out_value = "#b00" }, accesses = [{ operation = "write", address = "0x1001", bytes = 2, data = "0xcdef" }] },
+//   { input = [1, 2], values = { out_value = "#b00" }, accesses = [{ operation = "write", address = "0x1001", bytes = 4, data = "0x89abcdef" }] },
+//   { input = [1, 3], values = { out_value = "#b00" }, accesses = [{ operation = "write", address = "0x1001", bytes = 4, data = "0x89abcdef" }] },
+//   { input = [2, 0], values = { out_value = "#b00" }, accesses = [{ operation = "write", address = "0x1002", bytes = 1, data = "0xef" }] },
+//   { input = [2, 1], values = { out_value = "#b00" }, accesses = [{ operation = "write", address = "0x1002", bytes = 2, data = "0xcdef" }] },
+//   { input = [2, 2], values = { out_value = "#b00" }, accesses = [{ operation = "write", address = "0x1002", bytes = 4, data = "0x89abcdef" }] },
+//   { input = [2, 3], values = { out_value = "#b00" }, accesses = [{ operation = "write", address = "0x1002", bytes = 4, data = "0x89abcdef" }] },
+//   { input = [3, 0], values = { out_value = "#b01" }, accesses = [] },
+//   { input = [3, 1], values = { out_value = "#b01" }, accesses = [] },
+//   { input = [3, 2], values = { out_value = "#b01" }, accesses = [] },
+//   { input = [3, 3], values = { out_value = "#b01" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "finish_value", off = [[[3, 0], [3, 1], [3, 2], [3, 3]], [[0, 0], [1, 0], [2, 0]], [[0, 1], [1, 1], [2, 1]], [[0, 2], [0, 3], [1, 2], [1, 3], [2, 2], [2, 3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

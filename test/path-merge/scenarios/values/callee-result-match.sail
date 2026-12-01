@@ -4,8 +4,6 @@
 // inputs = { path_x = 2 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
-// tail_function = "write_and_check"
-// tail_function_calls = { off = 3, merged = 1 }
 // must_merge = "被调函数的返回标签及载荷汇合，调用方逐输入得到同样的结果。"
 // status = "ready"
 // expected_outcomes = [
@@ -13,6 +11,10 @@
 //   { input = [1], values = { out_value = "#xee" }, accesses = [] },
 //   { input = [2], values = { out_value = "#x50" }, accesses = [] },
 //   { input = [3], values = { out_value = "#xee" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "probe_join_callee_return", off = [[[0]], [[1], [3]], [[2]]], merged = [["*"]] },
+//   { probe = "write_and_check", off = [[[0]], [[2]], [[1], [3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec
@@ -33,9 +35,12 @@ function write_and_check(value : bits(8), x : bits(2)) -> bool = {
   out_value == (if x == 0b00 then 0x30 else if x == 0b10 then 0x50 else 0xEE)
 }
 
+function probe_join_callee_return() -> unit = ()
+
 function prop(x : bits(2)) -> bool = {
   path_x = x;
   let result = access(x);
+  probe_join_callee_return();
   let value : bits(8) = match result { Ok(data) => data, Err() => 0xEE };
   write_and_check(value, x)
 }

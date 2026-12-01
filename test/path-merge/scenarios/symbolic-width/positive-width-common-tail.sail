@@ -5,11 +5,13 @@
 // sequential_ram = true
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// tail_function = "width_tail"
 // must_merge = "原语执行保留各自的读取宽度，扩展后合并；尾段的写入发生在初始化写和读取之后。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x0034" }, accesses = [{ operation = "write", address = "0x7000", bytes = 2, data = "0x1234" }, { operation = "read", address = "0x7000", bytes = 1, data = "0x34" }, { operation = "write", address = "0x7002", bytes = 1, data = "0x00" }] },
 //   { input = [1], values = { out_value = "#x1234" }, accesses = [{ operation = "write", address = "0x7000", bytes = 2, data = "0x1234" }, { operation = "read", address = "0x7000", bytes = 2, data = "0x1234" }, { operation = "write", address = "0x7002", bytes = 1, data = "0x12" }] },
+// ]
+// join_probes = [
+//   { probe = "width_tail", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec
