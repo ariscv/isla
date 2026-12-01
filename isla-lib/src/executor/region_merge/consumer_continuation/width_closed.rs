@@ -309,6 +309,16 @@ pub(in crate::executor::region_merge) fn try_join<'ir, 'task, B: BV, S: ForkSink
         return Ok(None);
     }
 
+    // 可携带的读取结果在读指令之后立即汇合，保留各次访问的宽度和守卫。
+    if matches!(&frame.instrs[pc], Instr::PrimopVariadic(_, f, ..)
+        if primop::variadic_effect(*f) == Some(Effect::ReadsMemory))
+        && arms.iter().flatten().all(|part| {
+            matches!(part.vars().get(&dest),
+            Some(UVal::Init(value)) if crate::primop_util::guarded_bits::is_bits(value, solver))
+        })
+    {
+        return Ok(None);
+    }
     let summaries = state.effect_summaries(shared);
     let mut scan = Scan { shared, summaries, assumptions: &frame.function_assumptions, wrappers: HashMap::new() };
     let mut scan_origin = frame.clone();
