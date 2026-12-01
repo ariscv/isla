@@ -18,6 +18,7 @@ thread_local! {
     pub(super) static JOINT_ORDINARY_VISITS: Cell<usize> = const { Cell::new(0) };
     pub(super) static JOINT_SOURCE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static COMBINED_VALUES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static GUARD_DECLARATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 #[cfg(test)]
 fn record_joint_residual(residual: &Ast<'_>) {
@@ -239,7 +240,19 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             return Rc::new(Expression(Kind::Constant(ChoiceAst::keep(Ast::mk_bool(self.solver.ctx, value)))));
         }
         let index = *self.state.guards.entry(anchor.z3_ast).or_insert_with(|| {
-            let free = self.prefix.bool_symbols().any(|sym| self.solver.decls[&sym].ast().z3_ast == anchor.z3_ast);
+            // 守卫已化简，别名可指向更早的声明。用同一原生节点核对声明身份。
+            let z3 = anchor.ctx.z3_ctx;
+            let name = unsafe {
+                rewrite::application(z3, anchor.z3_ast).and_then(|(app, _)| {
+                    (Z3_get_app_num_args(z3, app) == 0).then(|| Z3_get_decl_name(z3, Z3_get_app_decl(z3, app)))
+                })
+            };
+            let free =
+                name.and_then(|name| self.solver.symbol_namer.decode_symbol(anchor.ctx, name)).is_some_and(|sym| {
+                    #[cfg(test)]
+                    GUARD_DECLARATION_VISITS.set(GUARD_DECLARATION_VISITS.get() + 1);
+                    self.prefix.declares_bool(sym) && self.solver.decls[&sym].current_ast().z3_ast == anchor.z3_ast
+                });
             let index = self.state.inputs.len();
             let guard_symbol = if let Var(sym) = guard { Some(*sym) } else { None };
             self.state.inputs.push(Input {

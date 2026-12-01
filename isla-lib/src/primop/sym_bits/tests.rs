@@ -443,6 +443,26 @@ fn sym_bits_merge_and_constant_collapse() -> Result<(), ExecError> {
 }
 
 #[test]
+fn vector_access_preserves_symbolic_element_width() -> Result<(), ExecError> {
+    configure_tastic(Tactic::Qfaufbv);
+    let info = SourceLoc::unknown();
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let choice = solver.declare_const(Ty::Bool, info);
+    let len = solver.define_const(choose(Exp::Var(choice), int(1), int(8)), info);
+    let data = solver.define_bitvector(bits64(1, 8), info);
+    let element = Val::SymBits { data, len, cap: 8 };
+    let vector = Val::Vector(vec![element.clone(), element.clone()]);
+    let args = [vector.clone(), Val::I128(1)];
+    assert!(supports_binary(vector_access, &args));
+    let before = CONCRETE_LENGTH_CALLS.with(std::cell::Cell::get);
+    let actual = vector_access(vector, Val::I128(1), &mut solver, info)?;
+    assert_eq!(actual, element);
+    assert_eq!(CONCRETE_LENGTH_CALLS.with(std::cell::Cell::get), before);
+    Ok(())
+}
+
+#[test]
 fn vector_access_uses_known_lower_bound_without_resolving_length() -> Result<(), ExecError> {
     configure_tastic(Tactic::Qfaufbv);
     let info = SourceLoc::unknown();

@@ -3197,45 +3197,53 @@ fn get_slice_int_internal<B: BV>(
 ) -> Result<Val<B>, ExecError> {
     let length = concretize_proven_i128(length, solver, info)?;
     panic_if_negative_concretized_nat("get_slice_int", &length);
-    match length {
-        Val::I128(length) => match n {
-            Val::I128(n) if matches!(from, Val::I128(0..=127)) && length <= B::MAX_WIDTH as i128 => {
-                let Val::I128(from) = from else { unreachable!() };
-                Ok(Val::Bits(B::get_slice_int(length as u32, n, from as u32)))
-            }
-            Val::Symbolic(_) | Val::I128(_) => {
-                let length = u32::try_from(length).map_err(|_| ExecError::Overflow)?;
-                if length == 0 {
-                    return Ok(Val::Bits(B::zeros(0)));
+    let (cap, dynamic_width) = match length {
+        Val::I128(length) => {
+            if let (Val::I128(n), Val::I128(from @ 0..=127)) = (&n, &from) {
+                if length <= B::MAX_WIDTH as i128 {
+                    return Ok(Val::Bits(B::get_slice_int(length as u32, *n, *from as u32)));
                 }
-                let bits = smt_value(&n, info)?;
-                // 整数右移必须保留符号位，包括起点已超出 127 的情况。
-                let shifted = match from {
-                    Val::I64(from) => Exp::Bvashr(Box::new(bits), Box::new(smt_i128(i128::from(from)))),
-                    Val::I128(from) => Exp::Bvashr(Box::new(bits), Box::new(smt_i128(from))),
-                    Val::Symbolic(from) => smt_shift(
-                        bits.clone(),
-                        128,
-                        Exp::Var(from),
-                        solver.length(from).expect("整数切片索引必须是位向量"),
-                        Exp::Bvashr,
-                        Exp::SignExtend(127, Box::new(Exp::Extract(127, 127, Box::new(bits)))),
-                    ),
-                    value => return Err(ExecError::Type(format!("get_slice_int from {value:?}"), info)),
-                };
-                let result = if length < 128 {
-                    Exp::Extract(length - 1, 0, Box::new(shifted))
-                } else if length > 128 {
-                    Exp::SignExtend(length - 128, Box::new(shifted))
-                } else {
-                    shifted
-                };
-                solver.define_bitvector(result, info).into()
             }
-            _ => Err(ExecError::Type(format!("get_slice_int {:?}", &length), info)),
-        },
-        Val::Symbolic(_) => Err(ExecError::SymbolicLength("get_slice_int", info)),
-        _ => Err(ExecError::Type(format!("get_slice_int length is {:?}", &length), info)),
+            (u32::try_from(length).map_err(|_| ExecError::Overflow)?, None)
+        }
+        Val::Symbolic(_) => {
+            let width = int_exp_128(&length, solver, "get_slice_int", info)?;
+            let Some(cap) = sym_bits::output_width_cap(&width, 0, "get_slice_int", solver, info)? else {
+                return Err(ExecError::SymbolicLength("get_slice_int", info));
+            };
+            (cap, Some(width))
+        }
+        _ => return Err(ExecError::Type(format!("get_slice_int length is {length:?}"), info)),
+    };
+    if !matches!(n, Val::Symbolic(_) | Val::I128(_)) {
+        return Err(ExecError::Type(format!("get_slice_int integer is {n:?}"), info));
+    }
+    if cap == 0 {
+        return Ok(Val::Bits(B::zeros(0)));
+    }
+    let bits = smt_value(&n, info)?;
+    // 整数右移必须保留符号位，包括起点已超出 127 的情况。
+    let shifted = match from {
+        Val::I64(from) => Exp::Bvashr(Box::new(bits), Box::new(smt_i128(i128::from(from)))),
+        Val::I128(from) => Exp::Bvashr(Box::new(bits), Box::new(smt_i128(from))),
+        Val::Symbolic(from) => smt_shift(
+            bits.clone(),
+            128,
+            Exp::Var(from),
+            solver.length(from).expect("整数切片索引必须是位向量"),
+            Exp::Bvashr,
+            Exp::SignExtend(127, Box::new(Exp::Extract(127, 127, Box::new(bits)))),
+        ),
+        value => return Err(ExecError::Type(format!("get_slice_int from {value:?}"), info)),
+    };
+    let data = match cap.cmp(&128) {
+        std::cmp::Ordering::Less => Exp::Extract(cap - 1, 0, Box::new(shifted)),
+        std::cmp::Ordering::Equal => shifted,
+        std::cmp::Ordering::Greater => Exp::SignExtend(cap - 128, Box::new(shifted)),
+    };
+    match dynamic_width {
+        Some(width) => sym_bits::with_output_width(data, width, cap, solver, info),
+        None => solver.define_bitvector(data, info).into(),
     }
 }
 
@@ -6899,6 +6907,35 @@ mod tests {
 
         assert_eq!(i64_to_i128(Val::Bits(B64::new(u64::MAX, 64)), &mut solver, SourceLoc::unknown())?, Val::I128(-1));
 
+        Ok(())
+    }
+
+    #[test]
+    fn get_slice_int_carries_multiple_widths_and_signed_data() -> Result<(), ExecError> {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let wide = solver.declare_const(Ty::Bool, info);
+        let len = solver
+            .define_const(Exp::Ite(Box::new(Exp::Var(wide)), Box::new(smt_i128(129)), Box::new(smt_i128(4))), info);
+        let actual = get_slice_int_internal(Val::Symbolic(len), Val::I128(-39), Val::I128(2), &mut solver, info)?;
+        assert!(matches!(actual, Val::SymBits { cap: 129, .. }));
+        for (condition, width) in [(Exp::Var(wide), 129), (Exp::Not(Box::new(Exp::Var(wide))), 4)] {
+            let transaction = solver.start_transaction();
+            solver.assert(condition);
+            let mut value = actual.clone();
+            sym_bits::concretize(&mut value, &mut solver, info)?;
+            let expected = get_slice_int_internal(Val::I128(width), Val::I128(-39), Val::I128(2), &mut solver, info)?;
+            assert_eq!(
+                solver.check_sat_with(
+                    &Exp::Neq(Box::new(smt_value(&value, info)?), Box::new(smt_value(&expected, info)?)),
+                    info
+                ),
+                SmtResult::Unsat
+            );
+            solver.rollback_transaction(transaction);
+        }
         Ok(())
     }
 

@@ -97,6 +97,41 @@ fn vector_bits_lookup_symbolic_matches_linear_selection() -> Result<(), ExecErro
 }
 
 #[test]
+fn vector_bits_prefix_carries_symbolic_output_width() -> Result<(), ExecError> {
+    let ctx = context();
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let wide = solver.declare_const(Ty::Bool, info);
+    let width =
+        solver.define_const(Exp::Ite(Box::new(Exp::Var(wide)), Box::new(smt_i128(8)), Box::new(smt_i128(1))), info);
+    let input = solver.declare_bitvector(4, info);
+    let prefix = binary_primops::<B64>()["prefix_popcount"];
+    let result = prefix(Val::Symbolic(input), Val::Symbolic(width), &mut solver, info)?;
+    let Val::Vector(elements) = &result else { panic!("前缀计数必须返回向量") };
+    assert_eq!(elements.len(), 4);
+    assert!(elements.iter().all(|element| matches!(element, Val::SymBits { cap: 8, .. })));
+    for (condition, width) in [(Exp::Var(wide), 8), (Exp::Not(Box::new(Exp::Var(wide))), 1)] {
+        let tx = solver.start_transaction();
+        solver.assert(condition);
+        let mut value = result.clone();
+        sym_bits::concretize(&mut value, &mut solver, info)?;
+        let reference = prefix(Val::Symbolic(input), Val::I128(width), &mut solver, info)?;
+        let (Val::Vector(value), Val::Vector(reference)) = (value, reference) else { unreachable!() };
+        for (actual, expected) in value.iter().zip(&reference) {
+            assert_eq!(
+                solver.check_sat_with(
+                    &Exp::Neq(Box::new(smt_value(actual, info)?), Box::new(smt_value(expected, info)?)),
+                    info,
+                ),
+                SmtResult::Unsat
+            );
+        }
+        solver.rollback_transaction(tx);
+    }
+    Ok(())
+}
+
+#[test]
 fn vector_bits_prefix_exhaustive_and_truncation() -> Result<(), ExecError> {
     let ctx = context();
     let info = SourceLoc::unknown();

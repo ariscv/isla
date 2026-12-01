@@ -902,6 +902,14 @@ impl Exp<Sym> {
 
     /// Infer the type of an already well-formed SMTLIB expression
     pub fn infer(&self, tcx: &HashMap<Sym, Ty>, ftcx: &HashMap<Sym, (Vec<Ty>, Ty)>) -> Option<Ty> {
+        self.infer_with(&|symbol| tcx.get(&symbol).cloned(), &|symbol| ftcx.get(&symbol).map(|entry| entry.1.clone()))
+    }
+
+    pub(crate) fn infer_with(
+        &self,
+        constant: &impl Fn(Sym) -> Option<Ty>,
+        function: &impl Fn(Sym) -> Option<Ty>,
+    ) -> Option<Ty> {
         use Exp::*;
         enum Step<'a> {
             Extend(u32),
@@ -912,7 +920,7 @@ impl Exp<Sym> {
         let mut pending = Vec::new();
         loop {
             let ty = match current {
-                Var(v) => tcx.get(v).cloned(),
+                Var(v) => constant(*v),
                 Bits(bv) => Some(Ty::BitVec(bv.len() as u32)),
                 Bits64(bv) => Some(Ty::BitVec(bv.len())),
                 Enum(e) => Some(Ty::Enum(e.enum_id)),
@@ -970,7 +978,7 @@ impl Exp<Sym> {
                     current = then_exp;
                     continue;
                 }
-                App(f, _) => ftcx.get(f).map(|x| x.1.clone()),
+                App(f, _) => function(*f),
                 Select(array, _) => {
                     pending.push(Step::Select);
                     current = array;
@@ -1147,6 +1155,23 @@ mod tests {
             let different = Neq(Box::new(source), Box::new(Var(symbol)));
             assert_eq!(solver.check_sat_with(&different, SourceLoc::unknown()), Unsat);
         }
+    }
+
+    #[test]
+    fn deep_infer_with_uses_constant_and_function_sorts() {
+        const DEPTH: u32 = 10_001;
+        let value = Sym::from_u32(0);
+        let function = Sym::from_u32(1);
+        let mut exp = App(function, Vec::new());
+        for _ in 0..DEPTH {
+            exp = Concat(Box::new(SignExtend(1, Box::new(exp))), Box::new(Var(value)));
+        }
+        assert_eq!(
+            exp.infer_with(&|sym| (sym == value).then_some(Ty::BitVec(1)), &|sym| {
+                (sym == function).then_some(Ty::BitVec(8))
+            }),
+            Some(Ty::BitVec(8 + 2 * DEPTH)),
+        );
     }
 
     #[test]
