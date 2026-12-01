@@ -419,3 +419,68 @@ fn iteration_groups_keep_only_varying_control_bits() {
     assert_eq!(solver.check_sat_with(&Not(Box::new(high_bits_clear)), info), SmtResult::Unsat);
     solver.rollback_transaction(root);
 }
+
+#[test]
+fn loop_entry_checks_reachable_round_groups() {
+    use crate::primop_util::smt_i64;
+    use crate::smt::thread_smt_check_count;
+    use smtlib::Exp::Bvslt;
+
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let flag = solver.declare_const(smtlib::Ty::Bool, info);
+    let mut frame = segment_boundary_frame(flag);
+    let [index, end] = [101, 102].map(Name::from_u32);
+    let [start, last] = [index, end].map(|name| {
+        let sym = solver.declare_bitvector(64, info);
+        frame.vars_mut().insert(name, UVal::Init(Val::Symbolic(sym)));
+        solver.assert(
+            (0..8)
+                .map(|value| Eq(Box::new(Var(sym)), Box::new(smt_i64(value))))
+                .reduce(|lhs, rhs| Or(Box::new(lhs), Box::new(rhs)))
+                .unwrap(),
+        );
+        sym
+    });
+    solver.assert(Bvslt(Box::new(Var(start)), Box::new(Var(last))));
+    let shape = EntryIterations { index, end, step: None };
+    let slots: Arc<[_]> = [(index, Ty::I64), (end, Ty::I64)].into();
+    let site = ControlSite {
+        head: 0,
+        comparison: 0,
+        latches: vec![],
+        source: Source::Entry { pc: 0, slots: slots.clone(), iterations: Some(shape.clone()) },
+        info,
+        join: RegionPoint::FunctionExit,
+        normal_exit: None,
+        entry_pure: true,
+        order_fields: None,
+        region: None,
+        ty: None,
+        reported: Default::default(),
+        order_supported: Default::default(),
+        shared_prefix: Default::default(),
+        segment_widths: Default::default(),
+    };
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let before = thread_smt_check_count();
+    let (target, groups) =
+        entry_domain(&frame, &slots, Some(&shape), &site, &shared, &mut solver, info).unwrap().unwrap();
+    assert!(matches!(target, Target::Iterations { .. }));
+    assert_eq!(
+        groups.iter().map(|group| group.value.clone()).collect::<Vec<_>>(),
+        (2..=8).map(Val::I128).collect::<Vec<_>>()
+    );
+    let checks = thread_smt_check_count() - before;
+    assert!(checks <= 18, "上界模型与轮数组最多各一次原生查询，实际 {checks} 次");
+    for a in 0..8 {
+        for b in a + 1..8 {
+            let pair =
+                and(Eq(Box::new(Var(start)), Box::new(smt_i64(a))), Eq(Box::new(Var(last)), Box::new(smt_i64(b))));
+            let group = &groups[(b - a - 1) as usize];
+            assert_eq!(solver.check_sat_with(&and(pair, Not(Box::new(group.guard.clone()))), info), SmtResult::Unsat);
+        }
+    }
+}

@@ -7,7 +7,7 @@ use crate::ir::regions::loop_control::{
 mod shared_prefix;
 use crate::ir::regions::{instruction_operands, RegionKind};
 use crate::primop_util::{guarded_integer_expr, smt_value};
-use crate::smt::FiniteDomain;
+use crate::smt::{FiniteDomain, Model, ModelVal};
 pub(super) use shared_prefix::try_shared_prefix;
 pub(in crate::executor) use shared_prefix::{check_shared_prefix, PendingLoopSplit};
 use smtlib::Exp::{And, Bits, Bits64, Bool, Eq, Extract, Not, Or, Var};
@@ -92,17 +92,16 @@ fn guarded<B: BV>(
     Some(found)
 }
 
-fn domain<B: BV>(
+fn domain_candidates<B: BV>(
     value: &Val<B>,
     ty: &Ty<Name>,
     solver: &mut Solver<B>,
     info: SourceLoc,
-    recursive: bool,
     project_range: bool,
-) -> Result<Option<Vec<Candidate<B>>>, ExecError> {
+) -> Option<(bool, Vec<Candidate<B>>)> {
     let (known, candidates): (_, BTreeMap<_, _>) = match value {
         Val::Guarded(..) => {
-            let Some(values) = guarded(value, ty, solver, info) else { return Ok(None) };
+            let Some(values) = guarded(value, ty, solver, info) else { return None };
             (false, values)
         }
         Val::Symbolic(sym) => {
@@ -119,12 +118,12 @@ fn domain<B: BV>(
             let (known, values) = match resolved {
                 FiniteDomain::Known(values) => (true, values),
                 FiniteDomain::Bounded(values) => (false, values),
-                FiniteDomain::Unknown => return Ok(None),
+                FiniteDomain::Unknown => return None,
             };
             let mut candidates = BTreeMap::new();
             for literal in values {
                 let (Some(bits), Some(value)) = (candidate_bits(&literal), typed(&literal, ty)) else {
-                    return Ok(None);
+                    return None;
                 };
                 candidates.insert(
                     bits,
@@ -133,13 +132,27 @@ fn domain<B: BV>(
             }
             (known, candidates)
         }
-        _ => return Ok(None),
+        _ => return None,
     };
-    let mut feasible = Vec::new();
     // 高位优先，稳定地按无符号位模式排序。类型由声明保留。
     let mut ordered: Vec<_> = candidates.into_iter().collect();
     ordered.sort_unstable_by(|(a, _), (b, _)| a.iter().rev().cmp(b.iter().rev()));
-    for (_, candidate) in ordered {
+    Some((known, ordered.into_iter().map(|(_, candidate)| candidate).collect()))
+}
+
+fn domain<B: BV>(
+    value: &Val<B>,
+    ty: &Ty<Name>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+    recursive: bool,
+    project_range: bool,
+) -> Result<Option<Vec<Candidate<B>>>, ExecError> {
+    let Some((known, candidates)) = domain_candidates(value, ty, solver, info, project_range) else {
+        return Ok(None);
+    };
+    let mut feasible = Vec::new();
+    for candidate in candidates {
         let status = if known {
             SmtResult::Sat
         } else if solver.structural_bool(&candidate.guard) == Some(false) {
@@ -162,6 +175,43 @@ fn domain<B: BV>(
         }
     }
     Ok((!feasible.is_empty()).then_some(feasible))
+}
+
+/// 上界的可行值通常少于静态上界。每个模型确认一个值，最后一次
+/// 不可满足检查一次排除所有尚未出现的值。
+fn certify_entry_end<B: BV>(
+    sym: Sym,
+    ty: &Ty<Name>,
+    mut candidates: Vec<Candidate<B>>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Option<Vec<Candidate<B>>>, ExecError> {
+    let mut seen = vec![false; candidates.len()];
+    let mut remaining = candidates.len();
+    let mut excluded = Bool(false);
+    while remaining > 0 {
+        match solver.check_sat_with(&Not(Box::new(excluded.clone())), info) {
+            SmtResult::Sat => {
+                let mut model = Model::new(solver);
+                model.set_complete_model(true);
+                let ModelVal::Exp(value) = model.get_var(sym)? else {
+                    unreachable!("有限域上界必须在模型中取到具体值");
+                };
+                let value = typed(&value, ty).expect("上界的模型值必须与声明类型一致");
+                let index = candidates.iter().position(|candidate| candidate.value == value).unwrap();
+                assert!(!std::mem::replace(&mut seen[index], true), "已确认值不能满足剩余域守卫");
+                let guard = candidates[index].guard.clone();
+                excluded = if remaining == candidates.len() { guard } else { Or(Box::new(excluded), Box::new(guard)) };
+                remaining -= 1;
+            }
+            SmtResult::Unsat => break,
+            SmtResult::Error(SmtError::ProgramStopped) => return Err(ExecError::ProgramStopped),
+            _ => return Ok(None),
+        }
+    }
+    let mut found = seen.into_iter();
+    candidates.retain(|_| found.next().unwrap());
+    Ok((!candidates.is_empty()).then_some(candidates))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -843,13 +893,53 @@ fn entry_domain<B: BV>(
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<Option<(Target, Vec<Candidate<B>>)>, ExecError> {
+    if solver.validates_candidates() && !solver.region_queries_deferred() {
+        if let Some(shape) = iterations {
+            if let Some(groups) = entry_combinations(frame, slots, Some(shape), site, shared, solver, info, true)? {
+                return Ok(Some(groups));
+            }
+        }
+    }
+    entry_combinations(frame, slots, iterations, site, shared, solver, info, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn entry_combinations<B: BV>(
+    frame: &LocalFrame<B>,
+    slots: &[(Name, Ty<Name>)],
+    iterations: Option<&EntryIterations>,
+    site: &ControlSite,
+    shared: &SharedState<B>,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+    batch: bool,
+) -> Result<Option<(Target, Vec<Candidate<B>>)>, ExecError> {
     let mut domains = Vec::new();
     for (name, ty) in slots {
         let Some(UVal::Init(value)) = frame.vars().get(name) else { return Ok(None) };
         match value {
             Val::Symbolic(_) | Val::Guarded(..) => {
-                let Some(values) = domain(value, ty, solver, info, false, true)? else {
-                    report_unproven(site, frame.function_name, value, shared);
+                let values = if batch {
+                    let shape = iterations.unwrap();
+                    let Val::Symbolic(sym) = value else { return Ok(None) };
+                    if *name != shape.index && *name != shape.end {
+                        return Ok(None);
+                    }
+                    let Some((known, candidates)) = domain_candidates(value, ty, solver, info, true) else {
+                        return Ok(None);
+                    };
+                    if *name == shape.end && !known {
+                        certify_entry_end(*sym, ty, candidates, solver, info)?
+                    } else {
+                        Some(candidates)
+                    }
+                } else {
+                    domain(value, ty, solver, info, false, true)?
+                };
+                let Some(values) = values else {
+                    if !batch {
+                        report_unproven(site, frame.function_name, value, shared);
+                    }
                     return Ok(None);
                 };
                 domains.push((*name, values));
@@ -862,11 +952,14 @@ fn entry_domain<B: BV>(
         return Ok(None);
     }
     if domains.len() == 1 {
+        if batch {
+            return Ok(None);
+        }
         let (name, values) = domains.pop().unwrap();
         return Ok(Some((Target::Local(name), values)));
     }
 
-    // 每个分量已有穷尽值域。合取守卫只保留在同一前态可取得的值。
+    // 每个分量已有穷尽上界。按轮数合并时，先组合守卫，再认证整组。
     let names: Arc<[Name]> = domains.iter().map(|(name, _)| *name).collect();
     let mut combinations =
         vec![Candidate { value: Val::Vector(Vec::new()), guard: Bool(true), choices: HashMap::new() }];
@@ -879,7 +972,7 @@ fn entry_domain<B: BV>(
                     continue;
                 }
                 let guard = and(prefix.guard.clone(), candidate.guard.clone());
-                if !values.is_empty() {
+                if !batch && !values.is_empty() {
                     let status = match solver.structural_bool(&guard) {
                         Some(true) => SmtResult::Sat,
                         Some(false) => SmtResult::Unsat,
@@ -902,12 +995,31 @@ fn entry_domain<B: BV>(
         }
         combinations = next;
     }
-    if let Some(grouped) =
-        iterations.and_then(|shape| group_entry_iterations(shape, frame, names.clone(), &combinations))
-    {
-        return Ok(Some(grouped));
+    let grouped = iterations.and_then(|shape| group_entry_iterations(shape, frame, names.clone(), &combinations));
+    if !batch {
+        return Ok(grouped.or_else(|| (!combinations.is_empty()).then_some((Target::Locals(names), combinations))));
     }
-    Ok((!combinations.is_empty()).then_some((Target::Locals(names), combinations)))
+    let Some((Target::Iterations { slots, prefixes }, groups)) = grouped else { return Ok(None) };
+    let mut feasible = Vec::new();
+    let mut ranges = Vec::new();
+    // 组守卫保留原值组合的析取。不可行组合不影响语义，只可能让公共高位的上界更保守。
+    for (group, range) in groups.into_iter().zip(prefixes.iter()) {
+        let status = match solver.structural_bool(&group.guard) {
+            Some(false) => SmtResult::Unsat,
+            Some(true) => SmtResult::Sat,
+            None => solver.check_sat_with(&group.guard, info),
+        };
+        match status {
+            SmtResult::Sat => {
+                feasible.push(group);
+                ranges.push(range.clone());
+            }
+            SmtResult::Unsat => (),
+            SmtResult::Error(SmtError::ProgramStopped) => return Err(ExecError::ProgramStopped),
+            _ => return Ok(None),
+        }
+    }
+    Ok((!feasible.is_empty()).then_some((Target::Iterations { slots, prefixes: ranges.into() }, feasible)))
 }
 
 #[allow(clippy::too_many_arguments)]
