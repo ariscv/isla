@@ -5,11 +5,12 @@
 // must_merge = "字符串的选择由输入决定，并能在后续比较时恢复。"
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// tail_function = "write_and_check"
-// tail_function_calls = { off = 2, merged = 1 }
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b0" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b1" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "write_and_check", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

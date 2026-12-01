@@ -4,12 +4,13 @@
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 2, merged = 1 }
 // expect_rejections = [{ reason = "UnionPayload", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x12" }, accesses = [] },
 //   { input = [1], values = { out_value = "#x34" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

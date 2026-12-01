@@ -4,14 +4,15 @@
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 3, merged = 1 }
 // expect_rejections = [{ reason = "UnknownFiniteDomain", count = 0 }, { reason = "RetryOperand", subreason = "Scalar", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xa1" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#xa1" }, accesses = [] },
 //   { input = [1, 0], values = { out_value = "#xb2" }, accesses = [] },
 //   { input = [1, 1], values = { out_value = "#xc3" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
 // ]
 // ---
 // 此前通用配置需回退并拆分，长跑配置缺少有限域候选而拒绝。12 和 13 两种宽度都须处理并合回。

@@ -2,7 +2,6 @@
 // sequential_ram = true
 // title = "段数由地址低位决定：入口按段数拆开，出口再合并"
 // intent = "模仿 split_misaligned 与 vmem_write_addr 的 repeat；段数 n∈{1,2,4} 是循环控制变量，进入循环前按值分开，每支轮数具体；各支结束后合并，写事件带守卫。三种段数结束后只写回一次计数。"
-// tail_function = "finish_value"
 // inputs = { path_low = 2 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
@@ -11,12 +10,22 @@
 // must_merge = "三种段数的循环出口汇合为一条路径；各次子写为带守卫的写事件。"
 // must_not_merge = "段数 n 在进入 repeat 前不合成 ite：合并后循环次数变成符号，每轮都要判定继续或退出（非对齐拆分的符号回边问题、STORE 写根逐段变慢的来源）。"
 // expected_outcomes = [
-//   { input = [0], values = { out_value = "#b001" }, writes = [{ address = "0x2000", bytes = 4, data = "0xdeadbeef" }] },
-//   { input = [1], values = { out_value = "#b100" }, writes = [{ address = "0x2000", bytes = 1, data = "0xef" }, { address = "0x2001", bytes = 1, data = "0xbe" }, { address = "0x2002", bytes = 1, data = "0xad" }, { address = "0x2003", bytes = 1, data = "0xde" }] },
-//   { input = [2], values = { out_value = "#b010" }, writes = [{ address = "0x2000", bytes = 2, data = "0xbeef" }, { address = "0x2002", bytes = 2, data = "0xdead" }] },
-//   { input = [3], values = { out_value = "#b100" }, writes = [{ address = "0x2000", bytes = 1, data = "0xef" }, { address = "0x2001", bytes = 1, data = "0xbe" }, { address = "0x2002", bytes = 1, data = "0xad" }, { address = "0x2003", bytes = 1, data = "0xde" }] },
+//   { input = [0], values = { out_value = "#b001" }, accesses = [{ operation = "write", address = "0x2000", bytes = 4, data = "0xdeadbeef" }] },
+//   { input = [1], values = { out_value = "#b100" }, accesses = [{ operation = "write", address = "0x2000", bytes = 1, data = "0xef" }, { operation = "write", address = "0x2001", bytes = 1, data = "0xbe" }, { operation = "write", address = "0x2002", bytes = 1, data = "0xad" }, { operation = "write", address = "0x2003", bytes = 1, data = "0xde" }] },
+//   { input = [2], values = { out_value = "#b010" }, accesses = [{ operation = "write", address = "0x2000", bytes = 2, data = "0xbeef" }, { operation = "write", address = "0x2002", bytes = 2, data = "0xdead" }] },
+//   { input = [3], values = { out_value = "#b100" }, accesses = [{ operation = "write", address = "0x2000", bytes = 1, data = "0xef" }, { operation = "write", address = "0x2001", bytes = 1, data = "0xbe" }, { operation = "write", address = "0x2002", bytes = 1, data = "0xad" }, { operation = "write", address = "0x2003", bytes = 1, data = "0xde" }] },
 // ]
 //
+// join_probes = [
+//   { probe = "probe_join_loop_exit", off = [[[0]], [[2]], [[1], [3]]], merged = [["*"]] },
+//   { probe = "finish_value", off = [[[0]], [[2]], [[1], [3]]], merged = [["*"]] },
+// ]
+// [[capability_xfails]]
+// mode = "recursive"
+// checks = { "join_probes.probe_join_loop_exit" = "1／2／4 段各自执行循环出口，返回到调用方后才合并。" }
+// [[capability_xfails]]
+// mode = "flat"
+// checks = { "join_probes.probe_join_loop_exit" = "1／2／4 段各自执行循环出口，返回到调用方后才合并。" }
 // ---
 default Order dec
 $include <prelude.sail>
@@ -29,6 +38,8 @@ function split(low : bits(2)) -> {'n 'b, 'n * 'b == 4 & 'b in {1, 2, 4}. (int('n
   if low == 0b00 then (1, 4) else if low == 0b10 then (2, 2) else (4, 1)
 
 val write_segments : forall 'n 'b, 'n * 'b == 4 & 'b in {1, 2, 4}. (int('n), int('b), bits(32)) -> bits(3)
+function probe_join_loop_exit() -> unit = ()
+
 function write_segments(n, bytes, data) = {
   var i : range(0, 'n - 1) = 0;
   var finished : bool = false;
@@ -40,6 +51,7 @@ function write_segments(n, bytes, data) = {
     count = count + 0b001;
     if off == n - 1 then finished = true else i = off + 1
   } until finished;
+  probe_join_loop_exit();
   count
 }
 

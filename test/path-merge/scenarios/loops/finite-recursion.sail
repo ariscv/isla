@@ -2,16 +2,18 @@
 // sequential_ram = true
 // title = "有限深度的递归展开与出口汇合"
 // intent = "二位参数每层减 1，遇零停止。每层先写入再调用下一层，回程累计层数。深度 0 至 3 的递归全部返回 prop 后共用写回。"
-// tail_function = "finish_value"
 // inputs = { path_n = 2 }
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
 // must_merge = "零至三层的调用树返回后共享同一后续，保留递归进入顺序上的写事件。"
 // expected_outcomes = [
-//   { input = [0], values = { out_value = "#b00" }, writes = [] },
-//   { input = [1], values = { out_value = "#b01" }, writes = [{ address = "0x9901", bytes = 1, data = "0x65" }] },
-//   { input = [2], values = { out_value = "#b10" }, writes = [{ address = "0x9902", bytes = 1, data = "0x65" }, { address = "0x9901", bytes = 1, data = "0x65" }] },
-//   { input = [3], values = { out_value = "#b11" }, writes = [{ address = "0x9903", bytes = 1, data = "0x65" }, { address = "0x9902", bytes = 1, data = "0x65" }, { address = "0x9901", bytes = 1, data = "0x65" }] },
+//   { input = [0], values = { out_value = "#b00" }, accesses = [] },
+//   { input = [1], values = { out_value = "#b01" }, accesses = [{ operation = "write", address = "0x9901", bytes = 1, data = "0x65" }] },
+//   { input = [2], values = { out_value = "#b10" }, accesses = [{ operation = "write", address = "0x9902", bytes = 1, data = "0x65" }, { operation = "write", address = "0x9901", bytes = 1, data = "0x65" }] },
+//   { input = [3], values = { out_value = "#b11" }, accesses = [{ operation = "write", address = "0x9903", bytes = 1, data = "0x65" }, { operation = "write", address = "0x9902", bytes = 1, data = "0x65" }, { operation = "write", address = "0x9901", bytes = 1, data = "0x65" }] },
+// ]
+// join_probes = [
+//   { probe = "finish_value", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

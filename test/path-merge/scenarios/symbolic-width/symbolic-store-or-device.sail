@@ -2,7 +2,6 @@
 // sequential_ram = true
 // title = "区域内按符号写宽写 RAM，另一臂写寄存器"
 // intent = "写宽取自有限域 {1,2,4}；RAM 臂发带守卫的写事件，设备臂只写寄存器，两臂之后的继续相同。三种写宽各遇到 RAM 或设备臂，六个出口在核对结果前汇合。"
-// tail_function = "check_result"
 // inputs = { path_mode = 2, path_dev = 1 }
 // registers = ["dev_reg"]
 // expect_paths_unmerged = 6
@@ -17,6 +16,9 @@
 //   { input = [2, 1], values = { out_value = "#b1", dev_reg = "#x78" }, accesses = [{ register = "dev_reg", operation = "write", data = "#xa5" }, { register = "dev_reg", operation = "write", data = "#x78" }, { register = "out_value", operation = "write", data = "#b1" }] },
 //   { input = [3, 0], values = { out_value = "#b0", dev_reg = "#xa5" }, accesses = [{ register = "dev_reg", operation = "write", data = "#xa5" }, { operation = "write", address = "0x1000", bytes = 4, data = "0x12345678" }, { register = "out_value", operation = "write", data = "#b0" }] },
 //   { input = [3, 1], values = { out_value = "#b1", dev_reg = "#x78" }, accesses = [{ register = "dev_reg", operation = "write", data = "#xa5" }, { register = "dev_reg", operation = "write", data = "#x78" }, { register = "out_value", operation = "write", data = "#b1" }] },
+// ]
+// join_probes = [
+//   { probe = "check_result", off = [[[0, 0]], [[0, 1]], [[1, 0]], [[1, 1]], [[2, 0], [3, 0]], [[2, 1], [3, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

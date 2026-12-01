@@ -4,8 +4,6 @@
 // inputs = { path_x = 1, path_a = 1, path_b = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 2
-// tail_function = "finish"
-// tail_function_calls = { off = 2, merged = 2 }
 // registers = ["R", "S"]
 // ordered_events = true
 // expected_outcomes = [
@@ -18,6 +16,10 @@
 //   { input = [1, 1, 0], values = { out_value = "#b10", R = "#b1", S = "#b0" }, accesses = [{ register = "S", operation = "write", data = "#b0" }, { register = "R", operation = "write", data = "#b1" }] },
 //   { input = [1, 1, 1], values = { out_value = "#b11", R = "#b1", S = "#b1" }, accesses = [{ register = "S", operation = "write", data = "#b1" }, { register = "R", operation = "write", data = "#b1" }] },
 // ]
+// join_probes = [
+//   { probe = "finish", off = [[[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1]], [[1, 0, 0], [1, 0, 1], [1, 1, 0], [1, 1, 1]]], merged = [[[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1]], [[1, 0, 0], [1, 0, 1], [1, 1, 0], [1, 1, 1]]] },
+// ]
+// must_not_merge = "显式启用 ordered_events，两个输入的同组寄存器写入次序不同。"
 // ---
 default Order dec
 $include <prelude.sail>

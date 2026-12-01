@@ -4,25 +4,27 @@
 // inputs = { path_d = 1, path_a = 1, path_b = 1, path_c = 1 }
 // expect_paths_unmerged = 5
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 5, merged = 1 }
 // expected_outcomes = [
-//   { input = [0, 0, 0, 0], values = { out_value = "#b000" }, writes = [] },
-//   { input = [0, 0, 0, 1], values = { out_value = "#b010" }, writes = [] },
-//   { input = [0, 0, 1, 0], values = { out_value = "#b101" }, writes = [] },
-//   { input = [0, 0, 1, 1], values = { out_value = "#b101" }, writes = [] },
-//   { input = [0, 1, 0, 0], values = { out_value = "#b110" }, writes = [] },
-//   { input = [0, 1, 0, 1], values = { out_value = "#b110" }, writes = [] },
-//   { input = [0, 1, 1, 0], values = { out_value = "#b110" }, writes = [] },
-//   { input = [0, 1, 1, 1], values = { out_value = "#b110" }, writes = [] },
-//   { input = [1, 0, 0, 0], values = { out_value = "#b110" }, writes = [] },
-//   { input = [1, 0, 0, 1], values = { out_value = "#b110" }, writes = [] },
-//   { input = [1, 0, 1, 0], values = { out_value = "#b110" }, writes = [] },
-//   { input = [1, 0, 1, 1], values = { out_value = "#b110" }, writes = [] },
-//   { input = [1, 1, 0, 0], values = { out_value = "#b110" }, writes = [] },
-//   { input = [1, 1, 0, 1], values = { out_value = "#b110" }, writes = [] },
-//   { input = [1, 1, 1, 0], values = { out_value = "#b110" }, writes = [] },
-//   { input = [1, 1, 1, 1], values = { out_value = "#b110" }, writes = [] },
+//   { input = [0, 0, 0, 0], values = { out_value = "#b000" }, accesses = [] },
+//   { input = [0, 0, 0, 1], values = { out_value = "#b010" }, accesses = [] },
+//   { input = [0, 0, 1, 0], values = { out_value = "#b101" }, accesses = [] },
+//   { input = [0, 0, 1, 1], values = { out_value = "#b101" }, accesses = [] },
+//   { input = [0, 1, 0, 0], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [0, 1, 0, 1], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [0, 1, 1, 0], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [0, 1, 1, 1], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [1, 0, 0, 0], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [1, 0, 0, 1], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [1, 0, 1, 0], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [1, 0, 1, 1], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [1, 1, 0, 0], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [1, 1, 0, 1], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [1, 1, 1, 0], values = { out_value = "#b110" }, accesses = [] },
+//   { input = [1, 1, 1, 1], values = { out_value = "#b110" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "probe_join_after_c", off = [[[0, 0, 0, 0]], [[0, 0, 0, 1]]], merged = [[[0, 0, 0, 0], [0, 0, 0, 1]]] },
+//   { probe = "finish", off = [[[1, 0, 0, 0], [1, 0, 0, 1], [1, 0, 1, 0], [1, 0, 1, 1], [1, 1, 0, 0], [1, 1, 0, 1], [1, 1, 1, 0], [1, 1, 1, 1]], [[0, 1, 0, 0], [0, 1, 0, 1], [0, 1, 1, 0], [0, 1, 1, 1]], [[0, 0, 1, 0], [0, 0, 1, 1]], [[0, 0, 0, 0]], [[0, 0, 0, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec
@@ -37,6 +39,8 @@ register out_value : bits(3)
 function finish(r : bits(2), label : string) -> bits(3) =
   r @ (if label == "p" then 0b0 else 0b1)
 
+function probe_join_after_c() -> unit = ()
+
 function prop(d : bits(1), a : bits(1), b : bits(1), c : bits(1)) -> bool = {
   path_d = d;
   path_a = a;
@@ -47,7 +51,8 @@ function prop(d : bits(1), a : bits(1), b : bits(1), c : bits(1)) -> bool = {
   if d == 0b0 then {
     if a == 0b0 then {
       if b == 0b0 then {
-        if c == 0b0 then { label = "p"; r = 0b00 } else { label = "p"; r = 0b01 }
+        if c == 0b0 then { label = "p"; r = 0b00 } else { label = "p"; r = 0b01 };
+        probe_join_after_c()
       } else {
         label = "q";
         r = 0b10

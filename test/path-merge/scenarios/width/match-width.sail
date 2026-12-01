@@ -6,14 +6,16 @@
 // expect_paths_merged = 1
 // must_merge = "四个互斥输入抵达同一个返回点，一个带守卫的整数即可表示全部结果。"
 // status = "ready"
-// tail_function = "check_result"
-// tail_function_calls = { off = 4, merged = 1 }
 // loop_entries = [{ function = "slice_width", arg = 0, values = [6] }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b100000" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b100111" }, accesses = [] },
 //   { input = [2], values = { out_value = "#b110000" }, accesses = [] },
 //   { input = [3], values = { out_value = "#b111001" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "slice_width", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
+//   { probe = "check_result", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

@@ -5,8 +5,6 @@
 // expect_paths_unmerged = 8
 // expect_paths_merged = 1
 // must_merge = "切片宽度 4／5 带守卫，切片只执行一次（不按 size 或 8 个模式拆），扩展后共用一条路径。"
-// tail_function = "check_index"
-// tail_function_calls = { off = 8, merged = 1 }
 // loop_entries = [{ function = "slice_level", arg = 0, values = ["symbolic"] }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b01110" }, accesses = [] },
@@ -17,6 +15,10 @@
 //   { input = [5], values = { out_value = "#b00110" }, accesses = [] },
 //   { input = [6], values = { out_value = "#b01111" }, accesses = [] },
 //   { input = [7], values = { out_value = "#b10101" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "slice_level", off = [[[0]], [[1]], [[2]], [[3]], [[4]], [[5]], [[6]], [[7]]], merged = [["*"]] },
+//   { probe = "check_index", off = [[[0]], [[1]], [[2]], [[3]], [[4]], [[5]], [[6]], [[7]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

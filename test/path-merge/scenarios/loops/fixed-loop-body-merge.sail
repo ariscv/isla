@@ -6,26 +6,27 @@
 // expect_paths_merged = 1
 // symbolic_loop_decisions = 0
 // loop_entries = [{ function = "count_ones", arg = 0, values = ["symbolic"] }]
-// tail_function = "round_join"
-// tail_function_calls = { off = 30, merged = 4 }
 // must_merge = "循环变量 i 始终为具体值；每轮的加一与不加汇合为数据差异，最终一条路径。"
 // expected_outcomes = [
-//   { input = [0], values = { out_value = "#b000" }, writes = [] },
-//   { input = [1], values = { out_value = "#b001" }, writes = [] },
-//   { input = [2], values = { out_value = "#b001" }, writes = [] },
-//   { input = [3], values = { out_value = "#b010" }, writes = [] },
-//   { input = [4], values = { out_value = "#b001" }, writes = [] },
-//   { input = [5], values = { out_value = "#b010" }, writes = [] },
-//   { input = [6], values = { out_value = "#b010" }, writes = [] },
-//   { input = [7], values = { out_value = "#b011" }, writes = [] },
-//   { input = [8], values = { out_value = "#b001" }, writes = [] },
-//   { input = [9], values = { out_value = "#b010" }, writes = [] },
-//   { input = [10], values = { out_value = "#b010" }, writes = [] },
-//   { input = [11], values = { out_value = "#b011" }, writes = [] },
-//   { input = [12], values = { out_value = "#b010" }, writes = [] },
-//   { input = [13], values = { out_value = "#b011" }, writes = [] },
-//   { input = [14], values = { out_value = "#b011" }, writes = [] },
-//   { input = [15], values = { out_value = "#b100" }, writes = [] },
+//   { input = [0], values = { out_value = "#b000" }, accesses = [] },
+//   { input = [1], values = { out_value = "#b001" }, accesses = [] },
+//   { input = [2], values = { out_value = "#b001" }, accesses = [] },
+//   { input = [3], values = { out_value = "#b010" }, accesses = [] },
+//   { input = [4], values = { out_value = "#b001" }, accesses = [] },
+//   { input = [5], values = { out_value = "#b010" }, accesses = [] },
+//   { input = [6], values = { out_value = "#b010" }, accesses = [] },
+//   { input = [7], values = { out_value = "#b011" }, accesses = [] },
+//   { input = [8], values = { out_value = "#b001" }, accesses = [] },
+//   { input = [9], values = { out_value = "#b010" }, accesses = [] },
+//   { input = [10], values = { out_value = "#b010" }, accesses = [] },
+//   { input = [11], values = { out_value = "#b011" }, accesses = [] },
+//   { input = [12], values = { out_value = "#b010" }, accesses = [] },
+//   { input = [13], values = { out_value = "#b011" }, accesses = [] },
+//   { input = [14], values = { out_value = "#b011" }, accesses = [] },
+//   { input = [15], values = { out_value = "#b100" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "round_join", off = [[[0], [2], [4], [6], [8], [10], [12], [14]], [[1], [3], [5], [7], [9], [11], [13], [15]], [[0], [4], [8], [12]], [[1], [5], [9], [13]], [[2], [6], [10], [14]], [[3], [7], [11], [15]], [[0], [8]], [[1], [9]], [[2], [10]], [[3], [11]], [[4], [12]], [[5], [13]], [[6], [14]], [[7], [15]], [[0]], [[1]], [[2]], [[3]], [[4]], [[5]], [[6]], [[7]], [[8]], [[9]], [[10]], [[11]], [[12]], [[13]], [[14]], [[15]]], merged = [["*"], ["*"], ["*"], ["*"]] },
 // ]
 // ---
 default Order dec

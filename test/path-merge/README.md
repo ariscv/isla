@@ -33,7 +33,7 @@ Make 用 `--bitvector both` 运行 B64 和 B129，将 `PATH_MERGE_FILTER` 透传
 python3 -m unittest discover -s test/path-merge
 ```
 
-[按层级计算掩码](scenarios/values/symbolic-level-mask.sail) 在三种合并模式下均要求一条完成路径，并逐一检查四种输入层级的掩码结果。[观察抽象原语的变长实参](scenarios/values/symbolic-bitwidth-abstract.sail) 将同一个掩码传给抽象原语，抽象事件只保存已具体化位宽的实参，四种位宽各需一条完成路径。
+[按层级计算掩码](scenarios/values/symbolic-level-mask.sail) 在三种合并模式下均要求一条完成路径，并逐一检查四种输入层级的掩码结果。[观察抽象原语的变长实参](scenarios/values/symbolic-bitwidth-abstract.sail) 将同一个掩码传给抽象原语，逐输入检查四种实参位宽。合并模式要求调用后的续接覆盖全部输入，仍按位宽拆开的实现差距单独登记。
 
 ## 新增场景
 
@@ -42,7 +42,8 @@ python3 -m unittest discover -s test/path-merge
 1. 把输入位写到专用寄存器。在 TOML 的 `inputs` 中按位宽登记这些寄存器。符号条件和影响观测的自由选择都应有对应输入。场景会穷举登记的有限输入域，通常只需几位。
 2. 在 `prop` 中执行候选代码，把它的返回值写入 `out_value`，再返回布尔性质。可以用无分叉的独立规格校验候选返回值。复合值在 Sail 里投影成可区别各结果的整数、布尔值或位向量。把要比较的后态寄存器写入 `registers`。这些寄存器在每条完成路径上都应已初始化。
 3. 对照 Sail 分支和输入限制写出路径分组。某模式的完成路径数大于 1 时，必须提供该模式的形状文件。off 使用 `.off.shape`，recursive 和 flat 共用 `.shape`。先用 `(declare-const path_x (_ BitVec 1))` 声明观测输入，再为每条期望路径写一行谓词，排列不限。单组覆盖整个输入域时写 `true`。形状规格也包含导出的错误终态，完成路径数单独计算。 [透明异常包装的 off 形状](scenarios/control/transparent-exception-wrapper.off.shape) · [透明异常包装的合并形状](scenarios/control/transparent-exception-wrapper.shape)
-4. 从 Sail 推出每个输入的返回值、所选寄存器的后态和访存序列，并用 `expected_outcomes` 核对。涉及读操作时使用 `accesses`，登记读写、地址、字节数和数据。可在同一列表中登记寄存器读写和抽象原语。场景期望与各模式对照共用下表的事件顺序规则。 [单臂读取的逐输入结果](scenarios/state-events/load-conditional.sail)
+4. 从 Sail 推出每个可达输入的终态、返回值、所选寄存器的后态和事件，并用 `expected_outcomes` 核对。涉及读操作时使用 `accesses`，登记读写、地址、字节数和数据。可在同一列表中登记寄存器读写和抽象原语。场景期望与各模式对照共用下表的事件顺序规则。 [单臂读取的逐输入结果](scenarios/state-events/load-conditional.sail)
+5. 在预期的汇合点插入不改变状态的 Sail 函数调用，在 `join_probes` 写出各模式下每次调用应覆盖的输入。必要时在臂内或循环体内另加探针，核对哪些输入在到达汇合点前仍应分开。
 
 | 字段 | 意义及默认值 |
 | --- | --- |
@@ -62,69 +63,52 @@ python3 -m unittest discover -s test/path-merge
 | `assertion_failures` | 断言失败对应的完整输入列表，顺序与 `inputs` 相同。失败叶独立导出，完成路径计数只统计正常返回。 |
 | `reverse_region_ready` | 另用同一份 IR 逆序选择每次同时就绪的片段，比较守卫划分和观测。缺省关闭。 |
 | `merge_concrete_values` | 省略时使用执行器缺省值。内层不兼容和最少路径场景显式关闭，保留不同字符串造成的状态不兼容。 |
-| `expect_local_rejection` | 递归和平铺模式均须观察到指定枚举原因的内层区域拒绝。通过 property 共用的 `--merge-diagnostics detail` 读取拒绝诊断。 |
-| `expect_rejections` | 在合并模式核对拒绝次数，按 `rejection_id` 去重。每项填写 `reason` 和 `count`，正次数还须填写 `function` 和 `pc`。可指定 `subreason`、诊断 `stage`、`handling` 或 `profile`。省略站点的零次数断言覆盖该个原因在整个场景的出现次数。处理方式可匹配根区域的结果（如 `rejected`）或日志事件（如 `partial_commit_prefix`）。 |
-| `expect_root_rejections` | 在合并模式核对整根区域被拒绝、退回普通执行的次数。运行器要求最终诊断快照，并配对根区域的起始与终结记录。执行计数确认没有区域尝试时，根区域拒绝次数为零。仅终结结果为 `rejected` 的尝试计数。 |
-| `expect_prefix_rejection` | 支持 `UnknownDeferredMode`。递归和平铺都启用延后检查和前缀提交，验证指定拒绝后的固化诊断、完成路径中的合并记录及失败点之前的区域运行次数。 |
 | `report_native_checks` | 输出 recursive 和 flat 中指定源码行的原生 Z3 查询次数。填写从 1 开始的 `line` 和非负参考值 `count`。性能回归另行观测，查询次数和诊断完整度均只供参考。 |
 | `path_merge` | 逐项覆盖两套配置的标量选项。`enabled` 和 `strategy` 由运行模式指定。 |
 | `const_primops` | 原语名到 Isla 值字符串的表，写入顶层 `[const_primops]`。 |
-| `expected_outcomes` | 按 `inputs` 顺序枚举全部有限输入，逐项指定输出、后态寄存器值和 `accesses` 或 `writes`。访存需给出十六进制地址、字节数和十六进制数据，`accesses` 还须逐笔指定 `operation`（`read` 或 `write`）。`writes` 简写核对全部生效写入，两侧应用同一顺序规则。未捕获异常还需指定构造子和标量载荷。显式退出填写 `terminal = "exit"`，断言失败填写 `terminal = "assertion_failure"` 并登记 `assertion_failures`。两者都能核对终态寄存器和事件。 |
-| `root_rejection` | 核对目标入口函数、分叉 PC、拒绝 PC、阶段和原因。已标记 `xfail` 的场景在出现叶数或形状差距时核对该诊断。 |
-| `loop_entries` | 所有组均可使用。在 recursive 和 flat 中，按 `function` 和从零开始的 `arg` 核对 `values` 实参多重集合。整数要求对应的具体值。`"symbolic"` 表示非具体值，接受 SMT 符号值与带守卫的备选，因为二者能表示相同的运行时数据选择。 |
-| `long_merged` | 长跑配置的合并形状有不同规格时使用。填写 `paths` 和 `tail_calls`，并提供 `.long.shape`。off 与通用配置仍使用各自原有规格。 |
-| `tail_function`、`tail_function_calls` | 所有组均可统计尾段函数实际进入次数。缺省各模式期望与其完成路径数相同，也可写 `tail_function_calls = { off = 4, merged = 1 }`。可以给继续执行的代码加一层纯 Sail 函数调用，使其进入次数可观测。 |
+| `expected_outcomes` | 判据。按 `inputs` 顺序枚举全部可达输入，并写出 `values`、`accesses` 和终态。正常路径须返回 true。显式退出填 `terminal = "exit"`，断言失败填 `terminal = "assertion_failure"` 并登记 `assertion_failures`。未捕获异常用 `exception` 指定构造子和标量载荷。未初始化的寄存器用 `initialized = { R = false }`，此时省略其 `values` 值。 |
+| `long_merged` | 长跑配置若需要不同的合并形状，填写 `paths` 并提供 `.long.shape`。 |
+| `join_probes` | 判据。一次函数调用对应一个输入集合，每模式列出全部调用。详见下节。 |
+| `excluded_inputs` | 列出 Sail 前提明确排除的有限输入。运行器仍求解这些输入，执行可达时直接 FAIL。 |
 | `status`、`reason` | 默认 `ready`。标 `todo` 或 `xfail` 时填写原因。 |
 
 访存事件比较地址、宽度、读写数据、标签及访问类型。遇到抽象内存的读值时，把能决定该字节的自由量登记为输入。符号访存读值场景把高七位限制为零，将最低位作为输入。单臂读取场景检查 `x=1` 恰好有一笔读，`x=0` 的访存序列为空。四片段读寄存器场景检查四个路径组的每个可达输入都恰好读一次 `R`。[符号访存读值](scenarios/state-events/symbolic-memory-read.sail) · [单臂读取](scenarios/state-events/load-conditional.sail) · [四片段读寄存器](scenarios/join-grouping/four-register-reads.sail)
 
 在 `accesses` 中，用 `{ register = "R", data = "#b1" }` 登记读寄存器，用
-`{ register = "R", operation = "write", data = "#b1" }` 登记实际执行的寄存器赋值。
-抽象原语用 `{ primitive = "audit_observe", args = ["#b", "#b000000001"] }` 登记，位向量的字面量指定位宽与值，
-`#b` 表示零位宽。所有输入行共同选择 `accesses` 核对的读写种类、寄存器名和原语名。
-例如某行未列出被其他行选中的寄存器写入，则该输入预期不执行该写入。复合值可在 Sail 中投影为标量。
-模式对照始终比较全部生效访存和抽象调用，并观测场景登记的寄存器读写。即使 `accesses` 只列读操作或为空，合并模式多出一笔 RAM 写也会报错。原始执行迹保留在路径 JSON 中以供排查。
+`{ register = "R", operation = "write", data = "#b1" }` 登记实际赋值。抽象原语用
+`{ primitive = "audit_observe", args = ["#b", "#b000000001"] }` 登记，`#b` 表示零位宽。
+逐输入规格要求全部 RAM 读写和抽象调用，以及任一输入行登记的同类寄存器事件。某行省略这些事件即期望该输入上没有该事件。复合值可在 Sail 中投影为标量。
 
-### 循环观测
+### 汇合点探针
 
-在 `recursive` 和 `flat` 模式下，运行器通过 `--merge-diagnostics summary` 和 `--scenario-stats` 核对循环观测。`off` 仍作为逐输入语义和事件的对照。通用调用观测也包括区域试探期间实际执行的传参。
+下面的例子声明 `x` 为一位输入。两臂在同一处续接，off 模式分别到达一次，recursive 和 flat 都应只到达一次。
 
-| 字段 | 断言 |
-| --- | --- |
-| `symbolic_loop_decisions` | 已访问的循环判定位置上，仍以符号值判断的次数。期望零时也须有实际访问记录。 |
-| `decided_read_ite_refs` | 读地址和读回值中，以当前显式活动条件可判定的 ITE 数。须有实际读样本和完整遍历。具体读值也可得到零，因此需要结合样本和条件计数解释结果。 |
-| `round_guard` | 指定 `function`、从零开始的轮次参数 `arg`、输入寄存器 `input` 和逐轮 `rounds`。每轮填写轮次值 `value` 和必须为 1 的位下标 `bits`，空数组表示 `true`。合并模式下，每个父调用必须按顺序观察到所列各轮。Z3 对入口守卫与期望的异或证不可满足，同时入口断言展开顶层合取后必须恰好是所列位等式。 |
-| `symbolic_loop_report` | 只读 IR 的静态报告，登记 `function`、`line`、`symbol`。两种位宽、两种配置和三种模式都运行 `--merge-diagnostics loop-report`，校验诊断和完成记录。此类场景没有执行路径数。 |
+```toml
+inputs = { path_x = 1 }
+join_probes = [
+  { probe = "probe_join_after_if", off = [[[0]], [[1]]], merged = [["*"]] },
+]
+```
 
-将已知能力缺口登记到具体模式和检查项。可以省略 `profile` 或 `bitvector`，覆盖该维度的所有取值。同一格的同一个检查项只登记一次。
+在 Sail 中定义 `function probe_join_after_if() -> unit = ()`，并在分支之后调用。也可登记已有的续接函数，或对每个独立的观测位置使用不同的无副作用函数。每个最内层数组是一组输入值，顺序由 `inputs` 决定。`["*"]` 表示全部可达输入，`[]` 表示本模式没有调用。可在探针条目中用 `long` 写出长跑配置的合并规格。
+
+property 使用 `--join-probe <函数>` 从交付的路径导出事件。每次真正执行的调用分配一个标识，后续分叉共享此标识。同标识跨路径的生效守卫取并集，每条路径上的守卫由路径守卫与事件守卫合取。回滚或被拒的试探没有交付事件。Z3 证明对每个输入探针是否生效，再按输入集合比较调用的多重集合，忽略输出顺序及标识值。缺少输入、同一输入多跑、或汇合前后分组不符均显示实际划分。旧 `tail_function`、`tail_function_calls` 字段报错。 [内外两层探针](scenarios/control/nested-diamond.sail)
+
+### 判据和诊断
+
+`expected_outcomes`、`assertion_failures`、`assertion_inputs`、`expect_paths_*`、形状文件和 `join_probes` 共同决定结果。有限输入场景必须有逐输入规格和续接探针。正常路径数大于 1 时提供形状规格。独立的退出、失败断言和未捕获异常也在形状中指定守卫。
+
+可按模式、配置和位向量宽度登记已知形状差距。省略 `profile` 或 `bitvector` 时覆盖该维度。仅在编译、执行、终态和逐输入语义均正确且同一探针逐输入的执行次数完整时，才可豁免 `expect_paths`、`shape` 或 `join_probes.<函数>` 的分组差距。
 
 ```toml
 [[capability_xfails]]
 mode = "recursive"
 profile = "long"
 bitvector = 64
-checks = { loop_entries = "循环次数实参仍为符号值" }
+checks = { expect_paths = "提前返回的两臂仍分别交付", "join_probes.probe_join_caller" = "调用方仍执行两组" }
 ```
 
-循环场景可登记的检查项还包括 `expect_paths`、已有守卫规格的 `shape`、`tail_function` 和表中的直接观测字段。有限循环场景的 `off` 必须通过。任一未登记的断言失败、语义差异、观测缺失或工具故障使该格 FAIL。已登记的检查转为通过时，该格为 XPASS，即便另一项已登记的检查仍有缺口。若两种合并策略仅因已登记且实测命中的叶数差距得到不同分组，各自按所在格的断言判断。
-
-### 合并能力观测
-
-`merge-everything` 和使用 `capability_xfails` 的其他非循环场景要求完整的 `expected_outcomes`。逐输入规格核对所有生效的 RAM 读写。`merge-everything` 缺省按多重集合比较 RAM 读写。形状文件包括正常完成路径和显式退出、断言失败等独立终态的守卫。`expect_paths_unmerged` 与 `expect_paths_merged` 只数正常完成路径。
-
-只有该格的编译、执行、观测与逐输入语义核对均通过时，以下差距才可登记为 XFAIL。
-
-| 检查项 | 判据 |
-| --- | --- |
-| `expect_paths` | 完成路径数。 |
-| `shape` | 该格的显式守卫规格。 |
-| `tail_function` | 指定续接函数的实际进入次数，包括试探中已执行的调用。 |
-| `expect_rejections.N` | `expect_rejections` 中从 1 开始编号的第 N 条。该项须适用于目标格的配置。 |
-| `expect_root_rejections` | 整根区域拒绝次数。 |
-
-例如，`checks = { expect_paths = "提前返回的两臂仍分别交付", "expect_rejections.1" = "两臂仍未找到汇合点" }` 登记两个独立差距。`merge-everything` 的 `off` 格也可登记路径数、守卫形状和续接次数，只要逐输入语义通过，就能继续与合并模式对照。某格实际差距全部消失后自动转为 PASS。
-
-拒绝明细达到输出上限时，按一级原因核对零次的规格仍需完整证据。运行器以保留的拒绝明细和根区域终结记录恢复事件编号，并要求按子原因去重后的计数与最终快照一致。带站点、阶段、处理方式或子原因的规格要求完整明细。
+`expect_rejections`、`expect_root_rejections`、`expect_local_rejections`、`root_rejection`、`expect_prefix_rejection`和 `expect_merge_records` 是诊断参考。循环诊断保留 `loop_entries`、`round_guard`、`read_data_ite`、`decided_read_ite_refs`、`symbolic_loop_decisions` 和 `refutation_windows`。内部事件次数、符号编号和诊断缺失均不影响判定。`symbolic_loop_report` 是只读 IR 的独立场景，按函数、源码位置和依赖符号核对静态报告。
 
 ## 路径 JSON
 
@@ -133,6 +117,7 @@ checks = { loop_entries = "循环次数实参仍为符号值" }
 - `memory_event_guards[i]` 是 `memory_events[i]` 的生效条件，两数组等长，均按执行迹顺序记录。既有 `memory_events` 对象的字段保持原样。
 - `register_reads` 按执行迹顺序列出主迹的 `ReadReg`，每项有 `register`、`accessors`、`data` 和 `guard_smtlib`。寄存器读反映执行器发布的访问事件，默认合并策略可折叠重复访问。
 - 守卫为 `true` 时，该事件在这条路径的全部可达输入上生效。其余条件可以是由外层 SMT-LIB 声明并约束的布尔别名。条件访存并集中，每一笔读写都有自己对应的条件。
+- `join_probes` 中每项保存 `probe`、`occurrence` 和相对于外层路径的 `guard_smtlib`。空列表省略。
 - `register_initialized` 保存寄存器的布尔初始化位，可引用同一守卫文本中的符号。
 - `terminal: "assertion_failure"` 标记启用断言观测时导出的失败叶。失败叶同样保存到达条件和失败前的访存事件。
 - `terminal: "uncaught_exception"` 标记 Sail 把仍带异常的 `arbitrary` 传到顶层的终态。`exception` 保存构造子和载荷，守卫、寄存器及先前事件照常导出。正常路径数与异常终态分开统计。
@@ -145,9 +130,9 @@ checks = { loop_entries = "循环次数实参仍为符号值" }
 
 | 结果 | 含义 |
 | --- | --- |
-| PASS | 性质、观测、路径数和适用的守卫断言均通过。 |
+| PASS | 逐输入语义、路径数、适用的形状和探针断言均通过。 |
 | FAIL | 编译、执行、求解、语义、两策略分组一致性或普通场景断言失败。 |
-| XFAIL | 场景格只在标记的能力检查上失败。既有场景的标记适用于合并模式的路径数或形状。 |
+| XFAIL | 场景格只在标记的能力检查上失败。标记适用于路径数、守卫形状或探针的输入分组。 |
 | XPASS | 循环场景的已标记检查通过，或者使用旧式 `status = "xfail"` 的整个合并模式通过。 |
 | TODO | 仅显示原因，跳过编译和执行。 |
 

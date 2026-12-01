@@ -5,14 +5,17 @@
 // expect_paths_unmerged = 4
 // must_merge = "四种结果都是两位位向量，且状态写入相同。"
 // expect_paths_merged = 1
-// tail_function = "write_result_value"
-// tail_function_calls = { off = 4, merged = 1 }
 // loop_entries = [{ function = "inner_result", arg = 0, values = [0, 1] }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b00" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#b01" }, accesses = [] },
 //   { input = [1, 0], values = { out_value = "#b10" }, accesses = [] },
 //   { input = [1, 1], values = { out_value = "#b11" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "probe_join_left", off = [[[0, 0]], [[0, 1]]], merged = [[[0, 0], [0, 1]]] },
+//   { probe = "probe_join_right", off = [[[1, 0]], [[1, 1]]], merged = [[[1, 0], [1, 1]]] },
+//   { probe = "write_result_value", off = [[[0, 0]], [[0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec
@@ -26,14 +29,19 @@ function write_result_value(value : bits(2)) -> unit = { out_value = value }
 
 function inner_result(arm : bits(1), value : bits(2)) -> bits(2) = value
 
+function probe_join_left() -> unit = ()
+function probe_join_right() -> unit = ()
+
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
   let result_value = if x == 0b0 then {
     let value = if y == 0b0 then 0b00 else 0b01;
+    probe_join_left();
     inner_result(0b0, value)
   } else {
     let value = if y == 0b0 then 0b10 else 0b11;
+    probe_join_right();
     inner_result(0b1, value)
   };
   write_result_value(result_value);

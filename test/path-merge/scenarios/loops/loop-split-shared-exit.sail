@@ -2,7 +2,6 @@
 // sequential_ram = true
 // title = "循环拆片后的提前退出与跨段 RAM 读写"
 // intent = "段数由输入低位决定，译址成败由另一位决定。失败提前返回，成功依次读取上段写入并写回。两种段数各有成功与提前失败出口，四个结果共用写回。"
-// tail_function = "finish_value"
 // inputs = { path_x = 2 }
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
@@ -15,6 +14,16 @@
 //   { input = [2], values = { out_value = "#xff" }, accesses = [{ operation = "write", address = "0x9a00", bytes = 1, data = "0x10" }, { operation = "read", address = "0x9a00", bytes = 1, data = "0x10" }] },
 //   { input = [3], values = { out_value = "#xff" }, accesses = [{ operation = "write", address = "0x9a00", bytes = 1, data = "0x10" }, { operation = "read", address = "0x9a00", bytes = 1, data = "0x10" }] },
 // ]
+// join_probes = [
+//   { probe = "probe_join_loop_exit", off = [[[0]], [[1]]], merged = [[[0], [1]]] },
+//   { probe = "finish_value", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
+// ]
+// [[capability_xfails]]
+// mode = "recursive"
+// checks = { "join_probes.probe_join_loop_exit" = "正常回边组在 walk 的循环出口仍按 1／2 轮分别续接，调用方才合并。" }
+// [[capability_xfails]]
+// mode = "flat"
+// checks = { "join_probes.probe_join_loop_exit" = "正常回边组在 walk 的循环出口仍按 1／2 轮分别续接，调用方才合并。" }
 // ---
 default Order dec
 $include <prelude.sail>
@@ -28,6 +37,8 @@ struct segment_range = { first : int, last : int, step : int }
 
 function segment_order(n : int) -> segment_range =
   struct { first = 0, last = n - 1, step = 1 }
+
+function probe_join_loop_exit() -> unit = ()
 
 function walk(x : bits(2)) -> bits(8) = {
   let addr = 0x0000000000009a00;
@@ -44,6 +55,7 @@ function walk(x : bits(2)) -> bits(8) = {
     let _ = store((), 64, addr, 1, data);
     if i == order.last then done = true else i = i + order.step
   } until done;
+  probe_join_loop_exit();
   data
 }
 

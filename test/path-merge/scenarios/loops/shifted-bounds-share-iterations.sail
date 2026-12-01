@@ -8,10 +8,13 @@
 // loop_entries = [{ function = "item_at", arg = 0, values = ["symbolic", 0, 1] }]
 // must_merge = "两个一轮区间共用一次循环体调用，两轮区间的下标可具体化，循环体总共运行三次。"
 // expected_outcomes = [
-//   { input = [0], values = { out_value = "#x00" }, writes = [] },
-//   { input = [1], values = { out_value = "#x00" }, writes = [] },
-//   { input = [2], values = { out_value = "#x01" }, writes = [] },
-//   { input = [3], values = { out_value = "#x01" }, writes = [] },
+//   { input = [0], values = { out_value = "#x00" }, accesses = [] },
+//   { input = [1], values = { out_value = "#x00" }, accesses = [] },
+//   { input = [2], values = { out_value = "#x01" }, accesses = [] },
+//   { input = [3], values = { out_value = "#x01" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "probe_join_caller", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec
@@ -22,6 +25,8 @@ register out_value : bits(8)
 
 function item_at(i : range(0, 4)) -> bits(8) = get_slice_int(8, i, 0)
 
+function probe_join_caller() -> unit = ()
+
 function prop(x : bits(2)) -> bool = {
   path_x = x;
   let first : range(0, 1) = if x[0] == bitone then 1 else 0;
@@ -31,5 +36,7 @@ function prop(x : bits(2)) -> bool = {
     total = total + item_at(i)
   };
   out_value = total;
-  true
+  let scenario_result = true;
+  probe_join_caller();
+  scenario_result
 }

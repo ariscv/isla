@@ -4,8 +4,6 @@
 // inputs = { path_x = 2 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 3, merged = 1 }
 // expect_rejections = [{ reason = "IncompatibleState", count = 0 }, { reason = "UnionPayload", count = 0 }]
 // registers = ["R", "S"]
 // expected_outcomes = [
@@ -13,6 +11,9 @@
 //   { input = [1], values = { out_value = "#xb2", R = "#xa1", S = "#xb2" }, accesses = [{ register = "R", operation = "write", data = "#xa1" }, { register = "S", operation = "write", data = "#xb2" }, { register = "S", data = "#xb2" }] },
 //   { input = [2], values = { out_value = "#x00", R = "#xa1", S = "#xb2" }, accesses = [{ register = "R", operation = "write", data = "#xa1" }, { register = "S", operation = "write", data = "#xb2" }] },
 //   { input = [3], values = { out_value = "#x00", R = "#xa1", S = "#xb2" }, accesses = [{ register = "R", operation = "write", data = "#xa1" }, { register = "S", operation = "write", data = "#xb2" }] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0]], [[1]], [[2], [3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

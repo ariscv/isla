@@ -4,8 +4,6 @@
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 3, merged = 1 }
 // sequential_ram = true
 // expect_rejections = [{ reason = "RetryOperand", subreason = "WriteWidth", count = 0 }, { reason = "UnknownDeferredMode", count = 0 }]
 // expected_outcomes = [
@@ -13,6 +11,9 @@
 //   { input = [0, 1], values = { out_value = "#x00" }, accesses = [] },
 //   { input = [1, 0], values = { out_value = "#x01" }, accesses = [{ address = "0x1000", bytes = 1, data = "0xa1", operation = "write" }] },
 //   { input = [1, 1], values = { out_value = "#x01" }, accesses = [{ address = "0x1000", bytes = 2, data = "0xb2a1", operation = "write" }] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
 // ]
 // ---
 // 此前记录宽度消费点的拒绝。先在活臂按写宽处理，再与不写的一臂汇合。

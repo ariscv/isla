@@ -10,6 +10,9 @@
 //   { input = [0], values = { out_value = "#b0" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0xa1" }] },
 //   { input = [1], values = { out_value = "#b1" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0xb2" }, { operation = "write", address = "0x1001", bytes = 1, data = "0xc3" }] },
 // ]
+// join_probes = [
+//   { probe = "probe_join_caller", off = [[[0]], [[1]]], merged = [["*"]] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -17,6 +20,8 @@ val store = {c: "platform_write_mem"} : (unit, int, bits(64), int, bits(8)) -> b
 
 register path_x : bits(1)
 register out_value : bits(1)
+
+function probe_join_caller() -> unit = ()
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
@@ -29,5 +34,7 @@ function prop(x : bits(1)) -> bool = {
     ()
   };
   out_value = x;
-  true
+  let scenario_result = true;
+  probe_join_caller();
+  scenario_result
 }

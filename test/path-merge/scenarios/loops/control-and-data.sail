@@ -2,7 +2,6 @@
 // sequential_ram = true
 // title = "段数与写入数据同时不同：只按段数拆，数据仍合并"
 // intent = "path_low 决定段数（控制变量），path_v 决定写入数据（数据）。八个输入共享三种段数，循环入口应有 3 支，关闭合并时有 6 条完成路径。每支内写入数据是带守卫的值。三种段数各含两种数据，循环出口共用一次计数写回。"
-// tail_function = "finish_value"
 // inputs = { path_low = 2, path_v = 1 }
 // expect_paths_unmerged = 6
 // expect_paths_merged = 1
@@ -11,16 +10,19 @@
 // must_merge = "path_v 的两种取值只影响写入数据，在每个段数分支内合并；循环结束后三支再合并为一条。"
 // must_not_merge = "段数不在进入循环前合并。"
 // expected_outcomes = [
-//   { input = [0, 0], values = { out_value = "#b001" }, writes = [{ address = "0x2000", bytes = 4, data = "0x01234567" }] },
-//   { input = [0, 1], values = { out_value = "#b001" }, writes = [{ address = "0x2000", bytes = 4, data = "0xdeadbeef" }] },
-//   { input = [1, 0], values = { out_value = "#b100" }, writes = [{ address = "0x2000", bytes = 1, data = "0x67" }, { address = "0x2001", bytes = 1, data = "0x45" }, { address = "0x2002", bytes = 1, data = "0x23" }, { address = "0x2003", bytes = 1, data = "0x01" }] },
-//   { input = [1, 1], values = { out_value = "#b100" }, writes = [{ address = "0x2000", bytes = 1, data = "0xef" }, { address = "0x2001", bytes = 1, data = "0xbe" }, { address = "0x2002", bytes = 1, data = "0xad" }, { address = "0x2003", bytes = 1, data = "0xde" }] },
-//   { input = [2, 0], values = { out_value = "#b010" }, writes = [{ address = "0x2000", bytes = 2, data = "0x4567" }, { address = "0x2002", bytes = 2, data = "0x0123" }] },
-//   { input = [2, 1], values = { out_value = "#b010" }, writes = [{ address = "0x2000", bytes = 2, data = "0xbeef" }, { address = "0x2002", bytes = 2, data = "0xdead" }] },
-//   { input = [3, 0], values = { out_value = "#b100" }, writes = [{ address = "0x2000", bytes = 1, data = "0x67" }, { address = "0x2001", bytes = 1, data = "0x45" }, { address = "0x2002", bytes = 1, data = "0x23" }, { address = "0x2003", bytes = 1, data = "0x01" }] },
-//   { input = [3, 1], values = { out_value = "#b100" }, writes = [{ address = "0x2000", bytes = 1, data = "0xef" }, { address = "0x2001", bytes = 1, data = "0xbe" }, { address = "0x2002", bytes = 1, data = "0xad" }, { address = "0x2003", bytes = 1, data = "0xde" }] },
+//   { input = [0, 0], values = { out_value = "#b001" }, accesses = [{ operation = "write", address = "0x2000", bytes = 4, data = "0x01234567" }] },
+//   { input = [0, 1], values = { out_value = "#b001" }, accesses = [{ operation = "write", address = "0x2000", bytes = 4, data = "0xdeadbeef" }] },
+//   { input = [1, 0], values = { out_value = "#b100" }, accesses = [{ operation = "write", address = "0x2000", bytes = 1, data = "0x67" }, { operation = "write", address = "0x2001", bytes = 1, data = "0x45" }, { operation = "write", address = "0x2002", bytes = 1, data = "0x23" }, { operation = "write", address = "0x2003", bytes = 1, data = "0x01" }] },
+//   { input = [1, 1], values = { out_value = "#b100" }, accesses = [{ operation = "write", address = "0x2000", bytes = 1, data = "0xef" }, { operation = "write", address = "0x2001", bytes = 1, data = "0xbe" }, { operation = "write", address = "0x2002", bytes = 1, data = "0xad" }, { operation = "write", address = "0x2003", bytes = 1, data = "0xde" }] },
+//   { input = [2, 0], values = { out_value = "#b010" }, accesses = [{ operation = "write", address = "0x2000", bytes = 2, data = "0x4567" }, { operation = "write", address = "0x2002", bytes = 2, data = "0x0123" }] },
+//   { input = [2, 1], values = { out_value = "#b010" }, accesses = [{ operation = "write", address = "0x2000", bytes = 2, data = "0xbeef" }, { operation = "write", address = "0x2002", bytes = 2, data = "0xdead" }] },
+//   { input = [3, 0], values = { out_value = "#b100" }, accesses = [{ operation = "write", address = "0x2000", bytes = 1, data = "0x67" }, { operation = "write", address = "0x2001", bytes = 1, data = "0x45" }, { operation = "write", address = "0x2002", bytes = 1, data = "0x23" }, { operation = "write", address = "0x2003", bytes = 1, data = "0x01" }] },
+//   { input = [3, 1], values = { out_value = "#b100" }, accesses = [{ operation = "write", address = "0x2000", bytes = 1, data = "0xef" }, { operation = "write", address = "0x2001", bytes = 1, data = "0xbe" }, { operation = "write", address = "0x2002", bytes = 1, data = "0xad" }, { operation = "write", address = "0x2003", bytes = 1, data = "0xde" }] },
 // ]
 //
+// join_probes = [
+//   { probe = "finish_value", off = [[[0, 0]], [[0, 1]], [[2, 0]], [[2, 1]], [[1, 0], [3, 0]], [[1, 1], [3, 1]]], merged = [["*"]] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>

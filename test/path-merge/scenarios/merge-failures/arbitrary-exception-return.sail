@@ -5,13 +5,14 @@
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 1
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 1, merged = 1 }
 // expect_rejections = [{ reason = "Arbitrary", count = 0 }, { reason = "RegionEscaped", count = 0 }]
 // expect_root_rejections = 0
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1" }, accesses = [] },
 //   { input = [1], values = { out_value = "#x00" }, accesses = [], exception = { constructor = "E", payload = "#xe1" } },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0]]], merged = [[[0]]] },
 // ]
 // ---
 default Order dec

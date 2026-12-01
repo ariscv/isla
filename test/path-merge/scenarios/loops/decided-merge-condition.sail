@@ -2,7 +2,6 @@
 // sequential_ram = true
 // title = "按结果标签分支后，已定的成功／失败合并条件不再留在 RAM 里"
 // intent = "输入低位独立选择成功或失败，高位选择成功时的写入数据。调用方按 Ok 标签进入成功臂后，读回同一地址并记录返回负载。读回值定义应收回已经确定的成功选择；高位仍能选择两种数据。两个成功出口与失败出口共用后态写回。"
-// tail_function = "finish_value"
 // inputs = { path_x = 2 }
 // registers = ["out_payload"]
 // expect_paths_unmerged = 3
@@ -15,6 +14,9 @@
 //   { input = [1], values = { out_value = "#x11", out_payload = "#x11" }, accesses = [{ operation = "write", address = "0x3000", bytes = 1, data = "0x11" }, { operation = "read", address = "0x3000", bytes = 1, data = "0x11" }] },
 //   { input = [2], values = { out_value = "#x00", out_payload = "#x00" }, accesses = [] },
 //   { input = [3], values = { out_value = "#x22", out_payload = "#x22" }, accesses = [{ operation = "write", address = "0x3000", bytes = 1, data = "0x22" }, { operation = "read", address = "0x3000", bytes = 1, data = "0x22" }] },
+// ]
+// join_probes = [
+//   { probe = "finish_value", off = [[[0], [2]], [[1]], [[3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

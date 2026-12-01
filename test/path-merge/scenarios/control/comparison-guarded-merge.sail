@@ -5,13 +5,16 @@
 // inputs = { path_x = 1, path_flags = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// report_native_checks = { line = 28, count = 0 }
+// report_native_checks = { line = 33, count = 0 }
 // path_merge = { defer_exit_check = true }
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x12" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#x34" }, accesses = [] },
 //   { input = [1, 0], values = { out_value = "#x12" }, accesses = [] },
 //   { input = [1, 1], values = { out_value = "#x12" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "probe_join_caller", off = [[[0, 1]], [[0, 0], [1, 0], [1, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec
@@ -21,11 +24,15 @@ register path_x : bits(1)
 register path_flags : bits(1)
 register out_value : bits(8)
 
+function probe_join_caller() -> unit = ()
+
 function prop(x : bits(1), flags : bits(1)) -> bool = {
   path_x = x;
   path_flags = flags;
   let updated = or_vec(x, flags);
   let changed = x != updated;
   out_value = if changed then 0x34 else 0x12;
-  true
+  let scenario_result = true;
+  probe_join_caller();
+  scenario_result
 }

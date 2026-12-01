@@ -4,8 +4,6 @@
 // inputs = { path_x = 2, path_y = 1, path_v = 1 }
 // expect_paths_unmerged = 9
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 9, merged = 1 }
 // registers = ["R", "S"]
 // expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "RegionEscaped", count = 0 }, { reason = "IncompatibleState", count = 0 }, { reason = "StateEffect", count = 0 }, { reason = "UnknownDeferredMode", count = 0 }, { reason = "UnknownFiniteDomain", count = 0 }, { reason = "RetryOperand", count = 0 }, { reason = "Exit", count = 0 }, { reason = "UnionPayload", count = 0 }, { reason = "CalleeStateWrite", count = 0 }]
 // expected_outcomes = [
@@ -25,6 +23,9 @@
 //   { input = [3, 0, 1], values = { out_value = "#x01", R = "#x00", S = "#x00" }, accesses = [{ register = "R", data = "#x00", operation = "write" }, { register = "S", data = "#x00", operation = "write" }] },
 //   { input = [3, 1, 0], values = { out_value = "#x00", R = "#x00", S = "#x00" }, accesses = [{ register = "R", data = "#x00", operation = "write" }, { register = "S", data = "#x00", operation = "write" }] },
 //   { input = [3, 1, 1], values = { out_value = "#x01", R = "#x00", S = "#x00" }, accesses = [{ register = "R", data = "#x00", operation = "write" }, { register = "S", data = "#x00", operation = "write" }] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[3, 0, 0], [3, 0, 1], [3, 1, 0], [3, 1, 1]], [[0, 0, 0], [2, 0, 0]], [[0, 0, 1], [2, 0, 1]], [[0, 1, 0], [2, 1, 0]], [[0, 1, 1], [2, 1, 1]], [[1, 0, 0]], [[1, 0, 1]], [[1, 1, 0]], [[1, 1, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

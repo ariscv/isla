@@ -4,8 +4,6 @@
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 2, merged = 1 }
 // expect_rejections = [{ reason = "IncompatibleState", count = 0 }, { reason = "StateEffect", subreason = "IndirectWriteDepth", count = 0 }]
 // registers = ["R", "S"]
 // expected_outcomes = [
@@ -13,6 +11,9 @@
 //   { input = [0, 1], values = { out_value = "#x01", R = "#x01", S = "#x00" }, accesses = [{ register = "R", operation = "write", data = "#x00" }, { register = "S", operation = "write", data = "#x00" }, { register = "R", operation = "write", data = "#x01" }, { register = "R", data = "#x01" }, { register = "S", data = "#x00" }] },
 //   { input = [1, 0], values = { out_value = "#x00", R = "#x00", S = "#x00" }, accesses = [{ register = "R", operation = "write", data = "#x00" }, { register = "S", operation = "write", data = "#x00" }, { register = "S", operation = "write", data = "#x00" }, { register = "R", data = "#x00" }, { register = "S", data = "#x00" }] },
 //   { input = [1, 1], values = { out_value = "#x01", R = "#x00", S = "#x01" }, accesses = [{ register = "R", operation = "write", data = "#x00" }, { register = "S", operation = "write", data = "#x00" }, { register = "S", operation = "write", data = "#x01" }, { register = "R", data = "#x00" }, { register = "S", data = "#x01" }] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0], [1, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

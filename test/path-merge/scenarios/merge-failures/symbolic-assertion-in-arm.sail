@@ -5,8 +5,6 @@
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 1
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 1, merged = 1 }
 // assertion_failures = [[1, 0], [1, 1]]
 // expect_rejections = [{ reason = "SymbolicAssertion", count = 0 }, { reason = "Assert", count = 0 }]
 // expect_root_rejections = 0
@@ -15,6 +13,9 @@
 //   { input = [0, 1], values = { out_value = "#xa1" }, accesses = [] },
 //   { input = [1, 0], values = { out_value = "#x00" }, accesses = [], terminal = "assertion_failure" },
 //   { input = [1, 1], values = { out_value = "#x00" }, accesses = [], terminal = "assertion_failure" },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0, 0], [0, 1]]], merged = [[[0, 0], [0, 1]]] },
 // ]
 // ---
 default Order dec

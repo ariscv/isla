@@ -4,13 +4,14 @@
 // inputs = { path_level = 2 }
 // expect_paths_unmerged = 1
 // expect_paths_merged = 1
-// tail_function = "variable_ones"
-// tail_function_calls = { off = 1, merged = 1 }
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b111111111111111111111111111111111111111111111" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b111111111111111111111111111111111111000000000" }, accesses = [] },
 //   { input = [2], values = { out_value = "#b111111111111111111111111111000000000000000000" }, accesses = [] },
 //   { input = [3], values = { out_value = "#b111111111111111111000000000000000000000000000" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "variable_ones", off = [["*"]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

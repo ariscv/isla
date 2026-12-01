@@ -13,6 +13,9 @@
 //   { input = [0], values = { out_value = "#xa735" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0x35" }, { register = "R", data = "#xa7" }, { operation = "read", address = "0x1000", bytes = 1, data = "0x35" }, { operation = "write", address = "0x1001", bytes = 1, data = "0x35" }] },
 //   { input = [1], values = { out_value = "#xa735" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0x35" }, { operation = "read", address = "0x1000", bytes = 1, data = "0x35" }, { operation = "write", address = "0x1002", bytes = 1, data = "0x35" }, { register = "R", data = "#xa7" }] },
 // ]
+// join_probes = [
+//   { probe = "probe_join_caller", off = [[[0]], [[1]]], merged = [["*"]] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -23,6 +26,8 @@ val store = {c: "platform_write_mem"} : (unit, int, bits(64), int, bits(8)) -> b
 register R : bits(8)
 register path_x : bits(1)
 register out_value : bits(16)
+
+function probe_join_caller() -> unit = ()
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
@@ -39,5 +44,7 @@ function prop(x : bits(1)) -> bool = {
     let r = R;
     r @ b
   };
-  out_value == 0xA735
+  let scenario_result = out_value == 0xA735;
+  probe_join_caller();
+  scenario_result
 }

@@ -5,13 +5,14 @@
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
 // must_merge = "调用者只检查标签时，三个输入域共用一条继续路径。"
-// tail_function = "is_ok"
-// tail_function_calls = { off = 3, merged = 1 }
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "true" }, accesses = [] },
 //   { input = [1], values = { out_value = "true" }, accesses = [] },
 //   { input = [2], values = { out_value = "true" }, accesses = [] },
 //   { input = [3], values = { out_value = "false" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "is_ok", off = [[[3]], [[0]], [[1], [2]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

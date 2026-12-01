@@ -2,7 +2,6 @@
 // sequential_ram = true
 // title = "四轮“检查→写→读表”，任一轮检查失败即退出：每轮守卫精确包含前轮检查"
 // intent = "模仿 STORE 写根的逐段 PMP 检查、写入与后段页表读。每轮先在 step 中用四项符号配置检查地址，成功写一个字节，失败不写。调用方失败即返回，成功才读表，并用读值计算下一轮地址。每轮入口守卫只合取已经通过的 path_cfg 位检查。四次可能的失败和走满四轮的出口共用写回。"
-// tail_function = "finish_value"
 // inputs = { path_cfg = 4 }
 // expect_paths_unmerged = 5
 // expect_paths_merged = 1
@@ -29,6 +28,10 @@
 //   { input = [15], values = { out_value = "#b100" }, accesses = [{ operation = "write", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "write", address = "0x8001", bytes = 1, data = "0x02" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "write", address = "0x8002", bytes = 1, data = "0x03" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }, { operation = "write", address = "0x8003", bytes = 1, data = "0x04" }, { operation = "read", address = "0x8000", bytes = 1, data = "0x01" }] },
 // ]
 //
+// join_probes = [
+//   { probe = "finish_value", off = [[[0], [2], [4], [6], [8], [10], [12], [14]], [[1], [5], [9], [13]], [[3], [11]], [[7]], [[15]]], merged = [["*"]] },
+//   { probe = "step", off = [["*"], [[1], [3], [5], [7], [9], [11], [13], [15]], [[3], [7], [11], [15]], [[7], [15]]], merged = [["*"], [[1], [3], [5], [7], [9], [11], [13], [15]], [[3], [7], [11], [15]], [[7], [15]]] },
+// ]
 // [round_guard]
 // function = "step"
 // arg = 0

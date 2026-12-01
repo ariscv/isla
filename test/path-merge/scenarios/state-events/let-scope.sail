@@ -6,13 +6,14 @@
 // expect_paths_merged = 1
 // must_merge = "两臂的局部绑定离开作用域后只留返回位。"
 // status = "ready"
-// tail_function = "write_result_value"
-// tail_function_calls = { off = 2, merged = 1 }
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b1" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#b0" }, accesses = [] },
 //   { input = [1, 0], values = { out_value = "#b0" }, accesses = [] },
 //   { input = [1, 1], values = { out_value = "#b1" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "write_result_value", off = [[[0, 0], [0, 1]], [[1, 0], [1, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

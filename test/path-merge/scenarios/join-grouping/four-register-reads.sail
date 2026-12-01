@@ -6,8 +6,6 @@
 // expect_paths_merged = 1
 // register_reads = { R = 1 }
 // must_merge = "四个字符串按 x、y 选择，每个输入仍恰好产生原分支的一笔 ReadReg(R)，读值与 path_z 相同。"
-// tail_function = "project_label"
-// tail_function_calls = { off = 4, merged = 1 }
 // expected_outcomes = [
 //   { input = [0, 0, 0], values = { out_value = "#b0" }, accesses = [{ register = "R", data = "#b0" }] },
 //   { input = [0, 0, 1], values = { out_value = "#b1" }, accesses = [{ register = "R", data = "#b1" }] },
@@ -17,6 +15,9 @@
 //   { input = [1, 0, 1], values = { out_value = "#b1" }, accesses = [{ register = "R", data = "#b1" }] },
 //   { input = [1, 1, 0], values = { out_value = "#b0" }, accesses = [{ register = "R", data = "#b0" }] },
 //   { input = [1, 1, 1], values = { out_value = "#b1" }, accesses = [{ register = "R", data = "#b1" }] },
+// ]
+// join_probes = [
+//   { probe = "project_label", off = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]], [[1, 0, 0], [1, 0, 1]], [[1, 1, 0], [1, 1, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

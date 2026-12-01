@@ -6,13 +6,14 @@
 // expect_paths_merged = 1
 // must_merge = "三臂都提供两位结果，默认臂保留 x。"
 // status = "ready"
-// tail_function = "write_result_value"
-// tail_function_calls = { off = 3, merged = 1 }
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b11" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b10" }, accesses = [] },
 //   { input = [2], values = { out_value = "#b10" }, accesses = [] },
 //   { input = [3], values = { out_value = "#b11" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "write_result_value", off = [[[0]], [[1]], [[2], [3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

@@ -4,8 +4,6 @@
 // inputs = { path_n = 2, path_v = 1 }
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 4, merged = 1 }
 // sequential_ram = true
 // expect_rejections = [{ reason = "StateEffect", subreason = "LoopMemoryWrite", count = 0 }]
 // expected_outcomes = [
@@ -17,6 +15,9 @@
 //   { input = [2, 1], values = { out_value = "#x33a1a1" }, accesses = [{ operation = "write", address = "0x1000", bytes = 3, data = "0x332211" }, { operation = "write", address = "0x1000", bytes = 1, data = "0xa1" }, { operation = "write", address = "0x1001", bytes = 1, data = "0xa1" }, { operation = "read", address = "0x1000", bytes = 3, data = "0x33a1a1" }] },
 //   { input = [3, 0], values = { out_value = "#xa0a0a0" }, accesses = [{ operation = "write", address = "0x1000", bytes = 3, data = "0x332211" }, { operation = "write", address = "0x1000", bytes = 1, data = "0xa0" }, { operation = "write", address = "0x1001", bytes = 1, data = "0xa0" }, { operation = "write", address = "0x1002", bytes = 1, data = "0xa0" }, { operation = "read", address = "0x1000", bytes = 3, data = "0xa0a0a0" }] },
 //   { input = [3, 1], values = { out_value = "#xa1a1a1" }, accesses = [{ operation = "write", address = "0x1000", bytes = 3, data = "0x332211" }, { operation = "write", address = "0x1000", bytes = 1, data = "0xa1" }, { operation = "write", address = "0x1001", bytes = 1, data = "0xa1" }, { operation = "write", address = "0x1002", bytes = 1, data = "0xa1" }, { operation = "read", address = "0x1000", bytes = 3, data = "0xa1a1a1" }] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0], [1, 1]], [[2, 0], [2, 1]], [[3, 0], [3, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

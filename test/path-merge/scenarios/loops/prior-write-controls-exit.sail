@@ -2,7 +2,6 @@
 // sequential_ram = true
 // title = "下一轮读上轮写入的数据，据此提前退出"
 // intent = "三轮固定上界内，每轮先读上轮写入的字节，读到 1 即退出。输入只影响写入数据，直到数据被读回才影响是否继续。首个读回的 1 决定提前返回，两个提前出口和走满三轮的出口共用写回。"
-// tail_function = "finish_value"
 // inputs = { path_x = 2 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
@@ -14,6 +13,10 @@
 //   { input = [2], values = { out_value = "#b10" }, accesses = [{ operation = "write", address = "0x9200", bytes = 1, data = "0x00" }, { operation = "read", address = "0x9200", bytes = 1, data = "0x00" }, { operation = "write", address = "0x9201", bytes = 1, data = "0x01" }, { operation = "read", address = "0x9201", bytes = 1, data = "0x01" }] },
 //   { input = [3], values = { out_value = "#b01" }, accesses = [{ operation = "write", address = "0x9200", bytes = 1, data = "0x01" }, { operation = "read", address = "0x9200", bytes = 1, data = "0x01" }] },
 // ]
+// join_probes = [
+//   { probe = "probe_join_loop_exit", off = [[[0]]], merged = [[[0]]] },
+//   { probe = "finish_value", off = [[[1], [3]], [[2]], [[0]]], merged = [["*"]] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -22,6 +25,8 @@ val store = {c: "platform_write_mem"} : (unit, int, bits(64), int(1), bits(8)) -
 val load = {c: "platform_read_mem"} : (unit, int, bits(64), int(1)) -> bits(8)
 register path_x : bits(2)
 register out_value : bits(2)
+
+function probe_join_loop_exit() -> unit = ()
 
 function walk_memory(x : bits(2)) -> bits(2) = {
   let base = 0x0000000000009200;
@@ -35,6 +40,7 @@ function walk_memory(x : bits(2)) -> bits(2) = {
     let _ = store((), 64, base + get_slice_int(64, i, 0), 1, byte);
     ()
   };
+  probe_join_loop_exit();
   0b11
 }
 

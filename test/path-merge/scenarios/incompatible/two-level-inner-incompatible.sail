@@ -1,7 +1,6 @@
 // --- TOML
 // title = "内层不能合并，外层仍合并"
 // intent = "内层区域的两臂字符串不同且不合并（merge_concrete_values=false），内层岔成两个普通片段；外层 a 的两臂仍在自己的汇合点合并，并把标签相同的到达项并成一组。三个分支出口按 p、q 分两组计算尾段。"
-// tail_function = "encode_label"
 // inputs = { path_a = 1, path_z = 1 }
 // merge_concrete_values = false # 非缺省配置
 // expect_local_rejections = [{ function = "prop", pc = 30, reason = "IncompatibleState" }]
@@ -10,10 +9,13 @@
 // must_merge = "a=0,z=0 与 a=1 的标签同为 p，状态等价，必须在外层汇合点并成一条路径。"
 // must_not_merge = "a=0,z=1 的标签是 q，与 p 不能并。"
 // expected_outcomes = [
-//   { input = [0, 0], values = { out_value = "#b00" }, writes = [] },
-//   { input = [0, 1], values = { out_value = "#b11" }, writes = [] },
-//   { input = [1, 0], values = { out_value = "#b10" }, writes = [] },
-//   { input = [1, 1], values = { out_value = "#b10" }, writes = [] },
+//   { input = [0, 0], values = { out_value = "#b00" }, accesses = [] },
+//   { input = [0, 1], values = { out_value = "#b11" }, accesses = [] },
+//   { input = [1, 0], values = { out_value = "#b10" }, accesses = [] },
+//   { input = [1, 1], values = { out_value = "#b10" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "encode_label", off = [[[0, 0]], [[0, 1]], [[1, 0], [1, 1]]], merged = [[[0, 0], [1, 0], [1, 1]], [[0, 1]]] },
 // ]
 // ---
 default Order dec

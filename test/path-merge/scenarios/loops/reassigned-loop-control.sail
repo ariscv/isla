@@ -2,7 +2,6 @@
 // sequential_ram = true
 // title = "首轮改写剩余次数，后轮按新取值退出"
 // intent = "入口剩余次数固定为 3，首轮根据输入减 1 或 2。后续每轮减 1，出口分别完成 3 或 2 次写入。共同首轮只写一次；剩余次数分别为 2、1，两支写完共用写回。"
-// tail_function = "finish_value"
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
@@ -11,10 +10,13 @@
 // must_merge = "同一个控制初值执行共同的首轮，两种轮数的出口再汇合。"
 // must_not_merge = "首轮改写后的控制取值分别决定后续轮数。"
 // expected_outcomes = [
-//   { input = [0], values = { out_value = "#b11" }, writes = [{ address = "0x9000", bytes = 1, data = "0x51" }, { address = "0x9001", bytes = 1, data = "0x51" }, { address = "0x9002", bytes = 1, data = "0x51" }] },
-//   { input = [1], values = { out_value = "#b10" }, writes = [{ address = "0x9000", bytes = 1, data = "0x51" }, { address = "0x9001", bytes = 1, data = "0x51" }] },
+//   { input = [0], values = { out_value = "#b11" }, accesses = [{ operation = "write", address = "0x9000", bytes = 1, data = "0x51" }, { operation = "write", address = "0x9001", bytes = 1, data = "0x51" }, { operation = "write", address = "0x9002", bytes = 1, data = "0x51" }] },
+//   { input = [1], values = { out_value = "#b10" }, accesses = [{ operation = "write", address = "0x9000", bytes = 1, data = "0x51" }, { operation = "write", address = "0x9001", bytes = 1, data = "0x51" }] },
 // ]
 //
+// join_probes = [
+//   { probe = "finish_value", off = [[[0]], [[1]]], merged = [["*"]] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>

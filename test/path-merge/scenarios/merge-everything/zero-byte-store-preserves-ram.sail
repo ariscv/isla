@@ -4,13 +4,14 @@
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 2, merged = 1 }
 // sequential_ram = true
 // expect_rejections = [{ reason = "StateEffect", subreason = "ZeroByteWrite", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0x5e" }, { operation = "write", address = "0x1000", bytes = 1, data = "0xa1" }, { operation = "read", address = "0x1000", bytes = 1, data = "0xa1" }] },
 //   { input = [1], values = { out_value = "#x5e" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0x5e" }, { operation = "read", address = "0x1000", bytes = 1, data = "0x5e" }] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

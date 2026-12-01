@@ -1,8 +1,6 @@
 // --- TOML
 // title = "字符串最后一次使用后合并结果"
 // intent = "同标签的片段共用一次 encode_label 调用。字符串在调用后失活，四个原始片段可以在函数出口交付一组。"
-// tail_function = "encode_label"
-// tail_function_calls = { off = 4, merged = 2 }
 // inputs = { path_a = 1, path_z = 1, path_w = 1 }
 // merge_concrete_values = false # 非缺省配置
 // expect_local_rejections = [{ function = "prop", pc = 46, reason = "IncompatibleState" }, { function = "prop", pc = 27, reason = "IncompatibleState" }]
@@ -10,14 +8,19 @@
 // expect_paths_merged = 1
 // must_merge = "四条普通路径合成一个完整输入域，保留逐输入的两位输出。"
 // expected_outcomes = [
-//   { input = [0, 0, 0], values = { out_value = "#b00" }, writes = [] },
-//   { input = [0, 0, 1], values = { out_value = "#b00" }, writes = [] },
-//   { input = [0, 1, 0], values = { out_value = "#b11" }, writes = [] },
-//   { input = [0, 1, 1], values = { out_value = "#b11" }, writes = [] },
-//   { input = [1, 0, 0], values = { out_value = "#b10" }, writes = [] },
-//   { input = [1, 0, 1], values = { out_value = "#b01" }, writes = [] },
-//   { input = [1, 1, 0], values = { out_value = "#b10" }, writes = [] },
-//   { input = [1, 1, 1], values = { out_value = "#b01" }, writes = [] },
+//   { input = [0, 0, 0], values = { out_value = "#b00" }, accesses = [] },
+//   { input = [0, 0, 1], values = { out_value = "#b00" }, accesses = [] },
+//   { input = [0, 1, 0], values = { out_value = "#b11" }, accesses = [] },
+//   { input = [0, 1, 1], values = { out_value = "#b11" }, accesses = [] },
+//   { input = [1, 0, 0], values = { out_value = "#b10" }, accesses = [] },
+//   { input = [1, 0, 1], values = { out_value = "#b01" }, accesses = [] },
+//   { input = [1, 1, 0], values = { out_value = "#b10" }, accesses = [] },
+//   { input = [1, 1, 1], values = { out_value = "#b01" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "probe_join_after_z", off = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]]], merged = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]]] },
+//   { probe = "probe_join_after_w", off = [[[1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]], merged = [[[1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]] },
+//   { probe = "encode_label", off = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]], [[1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]], merged = [[[0, 0, 0], [0, 0, 1], [1, 0, 0], [1, 1, 0]], [[0, 1, 0], [0, 1, 1], [1, 0, 1], [1, 1, 1]]] },
 // ]
 // ---
 default Order dec
@@ -31,6 +34,10 @@ register out_value : bits(2)
 function encode_label(r : bits(1), label : string) -> bits(2) =
   r @ (if label == "p" then 0b0 else 0b1)
 
+function probe_join_after_z() -> unit = ()
+
+function probe_join_after_w() -> unit = ()
+
 function prop(a : bits(1), z : bits(1), w : bits(1)) -> bool = {
   path_a = a;
   path_z = z;
@@ -38,9 +45,11 @@ function prop(a : bits(1), z : bits(1), w : bits(1)) -> bool = {
   var label : string = "init";
   var r : bits(1) = 0b0;
   if a == 0b0 then {
-    if z == 0b0 then { label = "p"; r = 0b0 } else { label = "q"; r = 0b1 }
+    if z == 0b0 then { label = "p"; r = 0b0 } else { label = "q"; r = 0b1 };
+    probe_join_after_z()
   } else {
-    if w == 0b0 then { label = "p"; r = 0b1 } else { label = "q"; r = 0b0 }
+    if w == 0b0 then { label = "p"; r = 0b1 } else { label = "q"; r = 0b0 };
+    probe_join_after_w()
   };
   out_value = encode_label(r, label);
   let expected : bits(2) =

@@ -5,13 +5,15 @@
 // expect_paths_unmerged = 4
 // reverse_region_ready = true
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 4, merged = 1 }
 // expected_outcomes = [
-//   { input = [0, 0], values = { out_value = "#b00" }, writes = [] },
-//   { input = [0, 1], values = { out_value = "#b01" }, writes = [] },
-//   { input = [1, 0], values = { out_value = "#b11" }, writes = [] },
-//   { input = [1, 1], values = { out_value = "#b10" }, writes = [] },
+//   { input = [0, 0], values = { out_value = "#b00" }, accesses = [] },
+//   { input = [0, 1], values = { out_value = "#b01" }, accesses = [] },
+//   { input = [1, 0], values = { out_value = "#b11" }, accesses = [] },
+//   { input = [1, 1], values = { out_value = "#b10" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "probe_join_first_choice", off = [[[0, 0], [0, 1]], [[1, 0], [1, 1]]], merged = [["*"]] },
+//   { probe = "finish", off = [[[0, 0]], [[0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec
@@ -24,12 +26,15 @@ register out_value : bits(2)
 function finish(a : bits(1), s2 : string) -> bits(2) =
   a @ (if s2 == "p" then 0b0 else 0b1)
 
+function probe_join_first_choice() -> unit = ()
+
 function prop(a : bits(1), b : bits(1)) -> bool = {
   path_a = a;
   path_b = b;
   var s1 : string = "init";
   var s2 : string = "init";
   if a == 0b0 then { s1 = "p" } else { s1 = "q" };
+  probe_join_first_choice();
   if b == 0b0 then { s2 = s1 } else { s2 = if s1 == "p" then "q" else "p" };
   // 续点在比较 s2 之前，此时 s1 已死，s2 仍活跃。
   out_value = finish(a, s2);

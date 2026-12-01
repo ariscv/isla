@@ -16,6 +16,9 @@
 //   { input = [6], values = { out_flags = "#b01", out_test = "#b1" }, accesses = [] },
 //   { input = [7], values = { out_flags = "#b00", out_test = "#b0" }, accesses = [] },
 // ]
+// join_probes = [
+//   { probe = "probe_join_caller", off = [[[0]], [[1]], [[2]], [[3]], [[4]], [[5]], [[6]], [[7]]], merged = [["*"]] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>
@@ -30,11 +33,15 @@ function update(previous : bits(2), ctrl : bits(3)) -> bits(2) = {
   if ctrl[2] == bitone then left else right
 }
 
+function probe_join_caller() -> unit = ()
+
 function prop(ctrl : bits(3)) -> bool = {
   path_control = ctrl;
   var flags : bits(2) = 0b00;
   foreach (i from 0 to 5) { flags = update(flags, ctrl) };
   out_flags = flags;
   out_test = if flags == 0b00 then 0b0 else 0b1;
-  true
+  let scenario_result = true;
+  probe_join_caller();
+  scenario_result
 }

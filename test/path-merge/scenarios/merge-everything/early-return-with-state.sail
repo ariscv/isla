@@ -4,8 +4,6 @@
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// tail_function = "finish"
-// tail_function_calls = { off = 2, merged = 1 }
 // expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "RegionEscaped", count = 0 }, { reason = "Exit", count = 0 }]
 // registers = ["A"]
 // expected_outcomes = [
@@ -13,6 +11,10 @@
 //   { input = [0, 1], values = { out_value = "#xa1", A = "#x11" }, accesses = [{ register = "A", operation = "write", data = "#x11" }] },
 //   { input = [1, 0], values = { out_value = "#x01", A = "#x00" }, accesses = [{ register = "A", operation = "write", data = "#x00" }] },
 //   { input = [1, 1], values = { out_value = "#x02", A = "#x01" }, accesses = [{ register = "A", operation = "write", data = "#x01" }] },
+// ]
+// join_probes = [
+//   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0], [1, 1]]], merged = [["*"]] },
+//   { probe = "probe_join_fallthrough", off = [[[1, 0], [1, 1]]], merged = [[[1, 0], [1, 1]]] },
 // ]
 // ---
 default Order dec
@@ -28,6 +30,8 @@ function finish(value : bits(8)) -> bool = {
   true
 }
 
+function probe_join_fallthrough() -> unit = ()
+
 function pick(x : bits(1), y : bits(1)) -> bits(8) = {
   let value : bits(8) = sail_zero_extend(y, 8);
   if x == 0b0 then {
@@ -36,6 +40,7 @@ function pick(x : bits(1), y : bits(1)) -> bits(8) = {
   } else {
     A = value
   };
+  probe_join_fallthrough();
   value + 0x01
 }
 

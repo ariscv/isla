@@ -4,13 +4,14 @@
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// tail_function = "write_and_check"
-// tail_function_calls = { off = 2, merged = 1 }
 // must_merge = "单个布尔表达式可以表示两臂的真值。"
 // status = "ready"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "false" }, accesses = [] },
 //   { input = [1], values = { out_value = "true" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "write_and_check", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

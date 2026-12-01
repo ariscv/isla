@@ -6,14 +6,16 @@
 // expect_paths_merged = 1
 // must_merge = "外层跳过内层时直接给出零。"
 // status = "ready"
-// tail_function = "write_result_value"
-// tail_function_calls = { off = 3, merged = 1 }
 // loop_entries = [{ function = "inner_result", arg = 0, values = [1] }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b0" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#b0" }, accesses = [] },
 //   { input = [1, 0], values = { out_value = "#b0" }, accesses = [] },
 //   { input = [1, 1], values = { out_value = "#b1" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "write_result_value", off = [[[0, 0], [0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
+//   { probe = "inner_result", off = [[[1, 0]], [[1, 1]]], merged = [[[1, 0], [1, 1]]] },
 // ]
 // ---
 default Order dec

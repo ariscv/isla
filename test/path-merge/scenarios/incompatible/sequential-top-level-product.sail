@@ -3,17 +3,19 @@
 // group = "incompatible"
 // title = "两个顺序区域汇合时复用相同的 s2 取值"
 // intent = "第一个区域产生两种 s1，第二个区域按 b 选择保持或翻转 s1。末尾按四组逐输入检查 out_value。第二个区域出口只按仍要使用的 s2 分两组拼接。"
-// tail_function = "encode_label"
 // inputs = { path_a = 1, path_b = 1 }
 // merge_concrete_values = false # 非缺省配置
 // expect_paths_unmerged = 4
 // expect_paths_merged = 2
 // reverse_region_ready = true
 // expected_outcomes = [
-//   { input = [0, 0], values = { out_value = "#b00" }, writes = [] },
-//   { input = [0, 1], values = { out_value = "#b01" }, writes = [] },
-//   { input = [1, 0], values = { out_value = "#b11" }, writes = [] },
-//   { input = [1, 1], values = { out_value = "#b10" }, writes = [] },
+//   { input = [0, 0], values = { out_value = "#b00" }, accesses = [] },
+//   { input = [0, 1], values = { out_value = "#b01" }, accesses = [] },
+//   { input = [1, 0], values = { out_value = "#b11" }, accesses = [] },
+//   { input = [1, 1], values = { out_value = "#b10" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "encode_label", off = [[[0, 0]], [[0, 1]], [[1, 0]], [[1, 1]]], merged = [[[0, 0], [1, 1]], [[0, 1], [1, 0]]] },
 // ]
 // ---
 default Order dec

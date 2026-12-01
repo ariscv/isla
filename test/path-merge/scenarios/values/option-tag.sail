@@ -4,13 +4,14 @@
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// tail_function = "write_and_check"
-// tail_function_calls = { off = 2, merged = 1 }
 // must_merge = "可选值的标签由 x 唯一决定，Some 的负载为一位。"
 // status = "ready"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b00" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b11" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "write_and_check", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

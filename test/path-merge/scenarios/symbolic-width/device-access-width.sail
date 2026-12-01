@@ -7,10 +7,13 @@
 // expect_paths_merged = 1
 // must_merge = "不同读宽的结果扩展到共同位宽，设备写入由各自的地址和宽度守卫选择。"
 // expected_outcomes = [
-//   { input = [0], values = { out_value = "#x0000000000000001", device_state = "#xabcdef0100000003" }, writes = [] },
-//   { input = [1], values = { out_value = "#x0000000000000001", device_state = "#xabcdef0100000003" }, writes = [] },
-//   { input = [2], values = { out_value = "#x0000000000000003", device_state = "#xabcdef0155667789" }, writes = [] },
-//   { input = [3], values = { out_value = "#xffffffffffffffff", device_state = "#xabcdef0100000002" }, writes = [] },
+//   { input = [0], values = { out_value = "#x0000000000000001", device_state = "#xabcdef0100000003" }, accesses = [] },
+//   { input = [1], values = { out_value = "#x0000000000000001", device_state = "#xabcdef0100000003" }, accesses = [] },
+//   { input = [2], values = { out_value = "#x0000000000000003", device_state = "#xabcdef0155667789" }, accesses = [] },
+//   { input = [3], values = { out_value = "#xffffffffffffffff", device_state = "#xabcdef0100000002" }, accesses = [] },
+// ]
+// join_probes = [
+//   { probe = "probe_join_caller", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec
@@ -31,6 +34,8 @@ function device_access(addr, width, data) =
     Some(sail_zero_extend(0b11, 8 * width))
   } else None()
 
+function probe_join_caller() -> unit = ()
+
 function prop(mode : bits(2)) -> bool = {
   path_mode = mode;
   device_state = 0xABCDEF0100000002;
@@ -40,5 +45,7 @@ function prop(mode : bits(2)) -> bool = {
     Some(raw) => sail_zero_extend(raw, 64),
     None() => 0xFFFFFFFFFFFFFFFF,
   };
-  true
+  let scenario_result = true;
+  probe_join_caller();
+  scenario_result
 }

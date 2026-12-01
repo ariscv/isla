@@ -2,7 +2,6 @@
 // sequential_ram = true
 // title = "写入一或两字节"
 // intent = "同一条写操作通过符号长度选取待写数据，事件保留相应字节。两个宽度分别截取 0xABCD 的低一、二字节，写后共用续接。"
-// tail_function = "finish_value"
 // inputs = { path_mode = 1 }
 // must_merge = "两种输入各写一次，同一地址的不同长度和数据由守卫区分。"
 // expect_paths_unmerged = 2
@@ -10,6 +9,9 @@
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b0" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0xcd" }] },
 //   { input = [1], values = { out_value = "#b1" }, accesses = [{ operation = "write", address = "0x1000", bytes = 2, data = "0xabcd" }] },
+// ]
+// join_probes = [
+//   { probe = "finish_value", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec

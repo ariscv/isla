@@ -9,12 +9,14 @@
 // loop_entries = [{ function = "write_twice", arg = 0, values = ["symbolic"] }]
 // must_merge = "四个 arm 在进入循环前汇合，写入值为带守卫的数据；循环只执行一次。"
 // expected_outcomes = [
-//   { input = [0], values = { out_value = "#x11" }, writes = [{ address = "0x6000", bytes = 1, data = "0x11" }, { address = "0x6001", bytes = 1, data = "0x11" }] },
-//   { input = [1], values = { out_value = "#x22" }, writes = [{ address = "0x6000", bytes = 1, data = "0x22" }, { address = "0x6001", bytes = 1, data = "0x22" }] },
-//   { input = [2], values = { out_value = "#x44" }, writes = [{ address = "0x6000", bytes = 1, data = "0x44" }, { address = "0x6001", bytes = 1, data = "0x44" }] },
-//   { input = [3], values = { out_value = "#x88" }, writes = [{ address = "0x6000", bytes = 1, data = "0x88" }, { address = "0x6001", bytes = 1, data = "0x88" }] },
+//   { input = [0], values = { out_value = "#x11" }, accesses = [{ operation = "write", address = "0x6000", bytes = 1, data = "0x11" }, { operation = "write", address = "0x6001", bytes = 1, data = "0x11" }] },
+//   { input = [1], values = { out_value = "#x22" }, accesses = [{ operation = "write", address = "0x6000", bytes = 1, data = "0x22" }, { operation = "write", address = "0x6001", bytes = 1, data = "0x22" }] },
+//   { input = [2], values = { out_value = "#x44" }, accesses = [{ operation = "write", address = "0x6000", bytes = 1, data = "0x44" }, { operation = "write", address = "0x6001", bytes = 1, data = "0x44" }] },
+//   { input = [3], values = { out_value = "#x88" }, accesses = [{ operation = "write", address = "0x6000", bytes = 1, data = "0x88" }, { operation = "write", address = "0x6001", bytes = 1, data = "0x88" }] },
 // ]
-// tail_function = "write_twice"
+// join_probes = [
+//   { probe = "write_twice", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
+// ]
 // ---
 default Order dec
 $include <prelude.sail>

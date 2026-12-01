@@ -5,14 +5,15 @@
 // sequential_ram = true
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
-// tail_function = "loop_tail"
-// tail_function_calls = { off = 4, merged = 1 }
 // must_merge = "无回跳预算时，四个正常出口共用一条路径和一次尾段推演。"
 // expected_outcomes = [
-//   { input = [0], values = { out_value = "#b00" }, writes = [{ address = "0x50ff", bytes = 1, data = "0x5f" }] },
-//   { input = [1], values = { out_value = "#b01" }, writes = [{ address = "0x5000", bytes = 1, data = "0x51" }, { address = "0x50ff", bytes = 1, data = "0x5f" }] },
-//   { input = [2], values = { out_value = "#b10" }, writes = [{ address = "0x5000", bytes = 1, data = "0x51" }, { address = "0x5001", bytes = 1, data = "0x51" }, { address = "0x50ff", bytes = 1, data = "0x5f" }] },
-//   { input = [3], values = { out_value = "#b11" }, writes = [{ address = "0x5000", bytes = 1, data = "0x51" }, { address = "0x5001", bytes = 1, data = "0x51" }, { address = "0x5002", bytes = 1, data = "0x51" }, { address = "0x50ff", bytes = 1, data = "0x5f" }] },
+//   { input = [0], values = { out_value = "#b00" }, accesses = [{ operation = "write", address = "0x50ff", bytes = 1, data = "0x5f" }] },
+//   { input = [1], values = { out_value = "#b01" }, accesses = [{ operation = "write", address = "0x5000", bytes = 1, data = "0x51" }, { operation = "write", address = "0x50ff", bytes = 1, data = "0x5f" }] },
+//   { input = [2], values = { out_value = "#b10" }, accesses = [{ operation = "write", address = "0x5000", bytes = 1, data = "0x51" }, { operation = "write", address = "0x5001", bytes = 1, data = "0x51" }, { operation = "write", address = "0x50ff", bytes = 1, data = "0x5f" }] },
+//   { input = [3], values = { out_value = "#b11" }, accesses = [{ operation = "write", address = "0x5000", bytes = 1, data = "0x51" }, { operation = "write", address = "0x5001", bytes = 1, data = "0x51" }, { operation = "write", address = "0x5002", bytes = 1, data = "0x51" }, { operation = "write", address = "0x50ff", bytes = 1, data = "0x5f" }] },
+// ]
+// join_probes = [
+//   { probe = "loop_tail", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
 // ]
 // ---
 default Order dec
