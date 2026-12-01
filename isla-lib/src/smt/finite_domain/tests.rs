@@ -17,6 +17,51 @@ fn values(solver: &Solver<'_, B64>, symbol: Sym, expected: &[u64]) {
 }
 
 #[test]
+fn finite_domain_reuses_shared_value_arms() {
+    use Exp::*;
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    let ctx = Context::new(config);
+    let mut solver = Solver::<B64>::new(&ctx);
+    let location = SourceLoc::unknown();
+    let input = solver.declare_bitvector(8, location);
+    solver.assert(Or(Box::new(equal(input, 1)), Box::new(equal(input, 2))));
+    let guards: Vec<_> = (0..36).map(|_| solver.declare_const(Ty::Bool, location)).collect();
+    for initial in [bits64(1, 8), Var(input)] {
+        let constrained = initial == Var(input);
+        let mut prior = initial;
+        for guards in guards.chunks_exact(3) {
+            let mut select = |guard, yes, no| {
+                Var(solver.define_bitvector(Ite(Box::new(Var(guard)), Box::new(yes), Box::new(no)), location))
+            };
+            let left = select(guards[0], prior.clone(), bits64(3, 8));
+            let right = select(guards[1], bits64(4, 8), prior);
+            prior = select(guards[2], left, right);
+        }
+        let extract = |solver: &Solver<'_, B64>| {
+            BOUND_VALUE_VISITS.set(0);
+            BOUND_SEARCHES.set(0);
+            let Some(values) = PathConditions::new(solver).unwrap().bounds(&prior) else {
+                panic!("共享的值臂必须给出有限集合");
+            };
+            (values, BOUND_VALUE_VISITS.get(), BOUND_SEARCHES.get())
+        };
+        let (values, visits, searches) = extract(&solver);
+        eprintln!("值定义访问 {visits} 次，上界查询 {searches} 次");
+        let expected = if constrained { vec![1, 2, 3, 4] } else { vec![1, 3, 4] };
+        assert_eq!(values, expected.into_iter().map(|n| bits64(n, 8)).collect::<Vec<_>>());
+        assert!(visits <= 36 && searches <= 73, "值定义访问 {visits} 次，上界查询 {searches} 次");
+        if constrained {
+            let arm = solver.start_transaction_with_guard(Some(equal(input, 2)));
+            assert_eq!(extract(&solver).0, [2, 3, 4].map(|n| bits64(n, 8)));
+            solver.rollback_transaction(arm);
+            assert_eq!(extract(&solver).0, values);
+        }
+    }
+}
+
+#[test]
 fn finite_domain_bool_rejects_the_fourth_loop_reentry_through_ite() {
     configure_tastic(Tactic::Qfaufbv);
     let mut config = Config::new();

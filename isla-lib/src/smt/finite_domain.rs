@@ -288,28 +288,57 @@ fn bound<B: BV>(
     result
 }
 
-// 定义为 ITE 的位向量即使没有显式等式断言，两个值臂也可给出上界。
-fn value_bound<B: BV>(exp: &Exp<Sym>, prefix: &PathConditions<'_, B>) -> Bound {
-    let exp = resolve(exp, prefix);
-    if let Exp::Ite(_, yes, no) = exp {
-        union(value_bound(yes, prefix), value_bound(no, prefix))
-    } else {
-        constant(exp).map(|value| vec![value])
+// 一次查询内的定义和活动守卫不变。按共享子项记忆上界，兄弟臂及回滚后的查询另算。
+#[derive(Default)]
+struct ValueBoundSearch {
+    values: ahash::AHashMap<*const Exp<Sym>, Bound>,
+    contextual: ahash::AHashMap<(Option<Sym>, *const Exp<Sym>), Bound>,
+}
+
+impl ValueBoundSearch {
+    // ITE 的两个值臂即使没有显式断言，也可能给出有限上界。
+    fn value<B: BV>(&mut self, exp: &Exp<Sym>, prefix: &PathConditions<'_, B>) -> Bound {
+        let exp = resolve(exp, prefix);
+        let Exp::Ite(_, yes, no) = exp else { return constant(exp).map(|value| vec![value]) };
+        let key = std::ptr::from_ref(exp);
+        if let Some(cached) = self.values.get(&key) {
+            return cached.clone();
+        }
+        #[cfg(test)]
+        BOUND_VALUE_VISITS.set(BOUND_VALUE_VISITS.get() + 1);
+        let result = union(self.value(yes, prefix), self.value(no, prefix));
+        self.values.insert(key, result.clone());
+        result
     }
+
+    fn bound<B: BV>(&mut self, input: &Exp<Sym>, prefix: &PathConditions<'_, B>) -> Bound {
+        let subject = resolve(input, prefix);
+        // 断言索引按输入符号缓存。即使解析为同一表达式，也保留各符号的索引身份。
+        let symbol = if let Exp::Var(sym) = input { Some(*sym) } else { None };
+        let key = (symbol, std::ptr::from_ref(subject));
+        if let Some(cached) = self.contextual.get(&key) {
+            return cached.clone();
+        }
+        #[cfg(test)]
+        BOUND_SEARCHES.set(BOUND_SEARCHES.get() + 1);
+        let candidates = intersect(self.value(subject, prefix), prefix.assertion_bound(input, subject));
+        let result = candidates.or_else(|| match subject {
+            Exp::Ite(_, yes, no) => union(self.bound(yes, prefix), self.bound(no, prefix)),
+            _ => None,
+        });
+        self.contextual.insert(key, result.clone());
+        result
+    }
+}
+
+fn value_bound<B: BV>(exp: &Exp<Sym>, prefix: &PathConditions<'_, B>) -> Bound {
+    ValueBoundSearch::default().value(exp, prefix)
 }
 
 impl<B: BV> PathConditions<'_, B> {
     // 收集公式显式给出的有限集合。构图可另用窄结果的位宽补全上界。
     fn bounds(&self, subject: &Exp<Sym>) -> Bound {
-        #[cfg(test)]
-        BOUND_SEARCHES.set(BOUND_SEARCHES.get() + 1);
-        let input = subject;
-        let subject = resolve(subject, self);
-        let candidates = intersect(value_bound(subject, self), self.assertion_bound(input, subject));
-        candidates.or_else(|| match subject {
-            Exp::Ite(_, yes, no) => union(self.bounds(yes), self.bounds(no)),
-            _ => None,
-        })
+        ValueBoundSearch::default().bound(subject, self)
     }
 
     /// 每条断言都是一个自由位向量的显式取值集合时，各变量可独立选取见证。
@@ -1197,6 +1226,7 @@ thread_local! {
     static NARROW_CALLS: Cell<usize> = const { Cell::new(0) };
     static SUBGRAPH_REBUILDS: Cell<usize> = const { Cell::new(0) };
     static AFTER_NARROW: Cell<usize> = const { Cell::new(0) };
+    static BOUND_VALUE_VISITS: Cell<usize> = const { Cell::new(0) };
     static BOUND_SEARCHES: Cell<usize> = const { Cell::new(0) };
 }
 
