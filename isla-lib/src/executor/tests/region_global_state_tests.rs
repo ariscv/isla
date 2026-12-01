@@ -180,11 +180,10 @@ fn global_state_vector_update_preflight_and_merge() {
         ]
     };
     let program = diamond(update(0), update(1), vec![Instr::End]);
-    let summaries = region_summary::function_effect_summaries(&shared, true);
+    let summaries = region_summary::function_effect_summaries(&shared, true, true);
     for (pc, instruction) in program.iter().enumerate() {
-        assert!(
-            region_summary::instruction_effect(TOP_LEVEL_LET, pc, instruction, &shared, &summaries, false).is_none()
-        );
+        assert!(region_summary::instruction_effect(TOP_LEVEL_LET, pc, instruction, &shared, &summaries, false, true)
+            .is_none());
     }
     let initial = Val::Vector(vec![Val::Bool(false), Val::Bool(false)]);
     let configure = |frame: &mut LocalFrame<'static, B64>| {
@@ -512,6 +511,31 @@ fn global_state_unrelated_read_after_write_and_first_write_order() {
 }
 
 #[test]
+fn global_state_callee_indirect_write_matches_forked_state() {
+    let mut shared = empty_shared_state();
+    let reg = shared.symtab.intern("zstate");
+    let callee = shared.symtab.intern("zput_ref");
+    let reference = test_name(993);
+    shared.registers.insert(reg, Ty::Bool);
+    let body = vec![
+        Instr::Copy(Loc::Addr(Box::new(Loc::Id(reference))), Exp::Bool(true), info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::End,
+    ];
+    shared.functions.insert(
+        callee,
+        (
+            vec![(reference, Box::leak(Box::new(Ty::Ref(Box::new(Ty::Bool)))))],
+            &Ty::Bool,
+            Box::leak(body.into_boxed_slice()),
+        ),
+    );
+    let arm = vec![Instr::Call(Loc::Id(RETURN), false, callee, vec![Exp::Ref(reg)], info())];
+    let tail = vec![Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), info()), Instr::End];
+    check(diamond(arm, vec![], tail), &shared, 1);
+}
+
+#[test]
 fn global_state_callee_address_and_other_write_effects_stay_in_summary() {
     let mut shared = empty_shared_state();
     let callee = helper(&mut shared);
@@ -527,7 +551,7 @@ fn global_state_callee_address_and_other_write_effects_stay_in_summary() {
         ),
     ] {
         shared.functions.get_mut(&callee).unwrap().2 = Box::leak(vec![instruction, Instr::End].into_boxed_slice());
-        let summaries = region_summary::function_effect_summaries(&shared, true);
+        let summaries = region_summary::function_effect_summaries(&shared, true, true);
         assert_eq!(summaries[&callee].rejection.as_ref().unwrap().reason, reason);
     }
 }
@@ -681,7 +705,7 @@ fn global_state_nested_conditional_write_then_outer_read() {
 }
 
 #[test]
-fn global_state_address_writes_remain_rejected_and_relaxed_obeys_event_policy() {
+fn global_state_indirect_and_relaxed_writes_obey_event_policy() {
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let reg = shared.symtab.intern("zstate");
@@ -706,10 +730,7 @@ fn global_state_address_writes_remain_rejected_and_relaxed_obeys_event_policy() 
             let mut limits = ExecutionLimits::default().with_region_global_state(true);
             limits.ordered_events = ordered_events;
             check_organizers(program.clone(), &shared, 1, limits, configure, |merged| {
-                assert_eq!(
-                    equivalent_paths(&forked, merged, 1, true),
-                    (2, if address || ordered_events { 2 } else { 1 })
-                );
+                assert_eq!(equivalent_paths(&forked, merged, 1, true), (2, if ordered_events { 2 } else { 1 }));
                 equivalent_register_paths(&forked, merged, 1);
             });
         }

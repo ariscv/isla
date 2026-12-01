@@ -22,8 +22,7 @@ pub(super) fn pause_pc<'ir, B: BV>(
     }) {
         return None;
     }
-    let summaries =
-        state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, limits.region_global_state));
+    let summaries = state.effect_summaries(shared);
     with_function_regions(frame, shared, summaries, limits.region_loop_analysis, |regions| {
         regions.normal_continuation(frame.pc)
     })
@@ -33,7 +32,6 @@ pub(super) fn crosses_pause<'ir, B: BV>(
     frame: &LocalFrame<'ir, B>,
     state: &TaskState<B>,
     shared: &SharedState<'ir, B>,
-    global_state: bool,
     mode: MergeMode,
 ) -> bool {
     let Some(parent) = &frame.region_execution else { return false };
@@ -41,7 +39,7 @@ pub(super) fn crosses_pause<'ir, B: BV>(
     if mode != MergeMode::Adaptive || parent.entry_depth != frame.backtrace.len() {
         return false;
     }
-    let summaries = state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global_state));
+    let summaries = state.effect_summaries(shared);
     let loops = state.execution_limits.as_ref().unwrap().region_loop_analysis;
     region(frame, shared, summaries, loops).is_ok_and(|child| child.nodes.contains(&pc))
 }

@@ -74,8 +74,7 @@ fn continuation<'ir, B: BV>(
     }
 
     different_strings.sort_unstable();
-    let summaries =
-        state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, limits.region_global_state));
+    let summaries = state.effect_summaries(shared);
     with_function_regions(frame, shared, summaries, true, |analysis| {
         let cfg = analysis.cfg();
         let mut join = start;

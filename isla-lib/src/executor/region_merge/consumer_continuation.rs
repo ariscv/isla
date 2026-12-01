@@ -55,8 +55,7 @@ pub(super) fn try_join_after_last_use<'ir, 'task, B: BV>(
         return Ok(None);
     }
 
-    let global = state.execution_limits.as_ref().is_some_and(|limits| limits.region_global_state);
-    let summaries = state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global));
+    let summaries = state.effect_summaries(shared);
     let Some(join) = with_function_regions(frame, shared, summaries, true, |analysis| {
         for next in pc + 1..frame.instrs.len() {
             if local_parent.is_some_and(|execution| !execution.region.nodes.contains(&next)) {
@@ -73,8 +72,16 @@ pub(super) fn try_join_after_last_use<'ir, 'task, B: BV>(
                 | Instr::PrimopUnary(..)
                 | Instr::PrimopBinary(..)
                 | Instr::PrimopVariadic(..)
-                    if instruction_effect(frame.function_name, next, &frame.instrs[next], shared, summaries, false)
-                        .is_none() =>
+                    if instruction_effect(
+                        frame.function_name,
+                        next,
+                        &frame.instrs[next],
+                        shared,
+                        summaries,
+                        false,
+                        state.execution_limits.as_ref().is_some_and(|limits| limits.ordered_events),
+                    )
+                    .is_none() =>
                 {
                     ()
                 }

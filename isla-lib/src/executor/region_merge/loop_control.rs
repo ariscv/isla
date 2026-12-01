@@ -654,8 +654,7 @@ fn controls<B: BV>(
     }) {
         return Arc::from([]);
     }
-    let global = state.execution_limits.as_ref().is_some_and(|limits| limits.region_global_state);
-    let summaries = state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global));
+    let summaries = state.effect_summaries(shared);
     let mut cache = shared.function_regions.lock().unwrap();
     cache
         .entry((function, true))

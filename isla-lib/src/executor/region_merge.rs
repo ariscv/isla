@@ -631,18 +631,22 @@ pub(super) fn preflight<B: BV>(
         // 触发的复位已从区域交回普通执行，留在本臂的调用只返回 false。
         return Ok(());
     }
-    let variadic_effect = match &frame.instrs[frame.pc] {
+    let ordered_events = state.execution_limits.as_ref().is_some_and(|limits| limits.ordered_events);
+    let instruction = &frame.instrs[frame.pc];
+    let variadic_effect = match instruction {
         Instr::PrimopVariadic(_, f, _, _) => primop::variadic_effect(*f),
         _ => None,
     };
+    let unordered_data_write = !ordered_events
+        && matches!(instruction, Instr::PrimopVariadic(_, f, _, _)
+        if std::ptr::fn_addr_eq(*f, primop::write_mem::<B> as primop::Variadic<B>));
     // 两个组织者和远程臂都在调用读原语前检查回调状态。RAM 版本只记录数组内容。
     if variadic_effect == Some(primop::Effect::ReadsMemory) {
         let memory = frame.memory();
         if !memory.is_pure_reader() {
             return Err(reject(frame, SpeculativeRejectReason::ImpureMemoryRead));
         }
-        // 保留 Custom 设备原有的推演准入限制。
-        if memory.regions().iter().any(|region| matches!(region, crate::memory::Region::Custom(..))) {
+        if ordered_events && memory.regions().iter().any(|region| matches!(region, crate::memory::Region::Custom(..))) {
             return Err(reject_with_detail(
                 frame,
                 SpeculativeRejectReason::StateEffect,
@@ -651,7 +655,13 @@ pub(super) fn preflight<B: BV>(
         }
     }
     if frame.region_execution.as_ref().unwrap().remote_cancel.is_some()
-        && !parallel_arms::transferable_instruction(frame, shared, variadic_effect)
+        && !parallel_arms::transferable_instruction(
+            frame,
+            shared,
+            variadic_effect,
+            ordered_events,
+            unordered_data_write,
+        )
     {
         return Err(reject_with_detail(
             frame,
@@ -660,7 +670,7 @@ pub(super) fn preflight<B: BV>(
         ));
     }
     let global_state = state.execution_limits.as_ref().is_some_and(|limits| limits.region_global_state);
-    let summaries = state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global_state));
+    let summaries = state.effect_summaries(shared);
     if let Instr::Call(_, _, callee, _, _) = &frame.instrs[frame.pc] {
         if summaries.get(callee).is_some_and(|summary| summary.non_returning) {
             let limits = state.execution_limits.as_ref().unwrap();
@@ -682,7 +692,11 @@ pub(super) fn preflight<B: BV>(
     {
         cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap().writes_allowed = true;
     }
-    if variadic_effect == Some(primop::Effect::WritesMemory) && frame.memory().ram_version().is_none() {
+    // 数据写按实际字节数在 write_ram 检查，空写不会调用任何回调。
+    if variadic_effect == Some(primop::Effect::WritesMemory)
+        && !unordered_data_write
+        && frame.memory().ram_version().is_none()
+    {
         return Err(reject_with_detail(
             frame,
             SpeculativeRejectReason::StateEffect,
@@ -698,6 +712,7 @@ pub(super) fn preflight<B: BV>(
         shared,
         summaries,
         defer_call_effect_checks,
+        ordered_events,
     ) {
         return Err(rejection.error(frame, RejectionStage::ArmExecution));
     }
@@ -838,8 +853,7 @@ pub(super) fn comparison_jump<'ir, B: BV>(
         return None;
     }
     let limits = state.execution_limits.as_ref().expect("区域准入须有执行配置");
-    let summaries =
-        state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, limits.region_global_state));
+    let summaries = state.effect_summaries(shared);
     let region = with_function_regions(frame, shared, summaries, limits.region_loop_analysis, |analysis| {
         (analysis.comparison_jump(frame.pc, *name) == Some(jump)).then(|| analysis.region(jump).ok()).flatten()
     })?;
@@ -875,7 +889,7 @@ fn static_call_rejection<B: BV>(
         if !matches!(instr, Instr::Call(_, _, callee, _, _) if shared.functions.contains_key(callee)) {
             return None;
         }
-        instruction_effect(frame.function_name, pc, instr, shared, summaries, defer_call_effect_checks)
+        instruction_effect(frame.function_name, pc, instr, shared, summaries, defer_call_effect_checks, true)
             .map(|rejection| (pc, rejection))
     })
 }
@@ -1117,12 +1131,11 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
         }
         return Err(reject(frame, SpeculativeRejectReason::RecursiveEffect));
     }
-    let global_state = state.execution_limits.as_ref().is_some_and(|limits| limits.region_global_state);
     let defer_call_effect_checks =
         state.execution_limits.as_ref().is_some_and(|limits| limits.defer_call_effect_checks);
     assert_ne!(mode, MergeMode::Off, "Off 不能进入区域合并");
     let nested = frame.region_execution.is_some();
-    if normal_continuation::crosses_pause(frame, state, shared, global_state, mode) {
+    if normal_continuation::crosses_pause(frame, state, shared, mode) {
         separate_nested_branch(condition, target, frame, solver)?;
         return Ok(RegionResult::Suspended);
     }
@@ -1130,7 +1143,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
     if frame.region_execution.as_ref().is_some_and(|execution| {
         execution.handles_loop_branches && execution.entry_depth == frame.backtrace.len() && execution.mode == mode
     }) {
-        let summaries = state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global_state));
+        let summaries = state.effect_summaries(shared);
         if let Ok(candidate) = region(frame, shared, summaries, true) {
             let execution = frame.region_execution.as_mut().unwrap();
             if candidate.has_back_edge
@@ -1202,8 +1215,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                 Err(cached.error(frame, RejectionStage::StaticAdmission))
             }
             None => {
-                let summaries =
-                    state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global_state));
+                let summaries = state.effect_summaries(shared);
                 region_candidate(
                     frame,
                     shared,
@@ -1805,9 +1817,7 @@ pub(super) fn merge_same_pc<'ir, B: BV>(
         if unknown_slots.is_empty() {
             unknown_slots
         } else {
-            let summaries = state
-                .region_effect_summaries
-                .get_or_init(|| function_effect_summaries(shared, limits.region_global_state));
+            let summaries = state.effect_summaries(shared);
             with_function_regions(base, shared, summaries, true, |analysis| {
                 unknown_slots.into_iter().filter(|slot| analysis.slot_unused_at(first.pc, *slot)).collect()
             })
@@ -1886,9 +1896,7 @@ fn advance_region_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         && execution.mode == MergeMode::Adaptive)
         .then(|| {
             let limits = state.execution_limits.as_ref().unwrap();
-            let summaries = state
-                .region_effect_summaries
-                .get_or_init(|| function_effect_summaries(shared, limits.region_global_state));
+            let summaries = state.effect_summaries(shared);
             with_function_regions(arm, shared, summaries, limits.region_loop_analysis, |analysis| {
                 WaveOrder::new(&execution.region, analysis.cfg())
             })
@@ -2154,7 +2162,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         && solver.validates_candidates()
         && state.pc_limit.is_none()
         && state.execution_limits.as_ref().is_some_and(|limits| !limits.ordered_events)
-        && (!state.interrupts.is_empty() || frame.memory().has_opaque_read_callback())
+        && (!state.interrupts.is_empty() || frame.memory().has_opaque_read_callback(false))
         && frame.region_execution.as_ref().is_none_or(|parent| parent.ordinary_effect_exits);
     base.region_execution.as_mut().unwrap().ordinary_effect_exits = ordinary_effect_exits;
     if crate::config::RegionOptions::current().partial_commit_prefix
@@ -2430,8 +2438,9 @@ pub fn validate_force_regions<B: BV>(shared: &SharedState<B>, limits: &Execution
                 if limits.merge_mode(*function, *info, None) == MergeMode::Force {
                     let mut cache = shared.function_regions.lock().unwrap();
                     let regions = cache.entry((*function, limits.region_loop_analysis)).or_insert_with(|| {
-                        let summaries =
-                            summaries.get_or_init(|| function_effect_summaries(shared, limits.region_global_state));
+                        let summaries = summaries.get_or_init(|| {
+                            function_effect_summaries(shared, limits.region_global_state, limits.ordered_events)
+                        });
                         function_regions(body, shared, summaries, limits.region_loop_analysis)
                     });
                     match regions.region(pc) {
@@ -2569,12 +2578,18 @@ pub(super) fn fold_loop_exit<'ir, B: BV>(
     let _ = &cost_scope;
     for exit in [&previous, &next] {
         let access = exit.local_state.speculative_access.as_ref().unwrap();
-        let detail = if !matches!(exit.instrs.get(exit.pc), Some(Instr::End)) {
+        let at_end = matches!(exit.instrs.get(exit.pc), Some(Instr::End));
+        let at_join = region.join == RegionPoint::Instruction(exit.pc);
+        let detail = if !(at_end || (!access.ordered_events && at_join)) {
             StateEffectReason::LoopExitShape
         } else if access.ordered_events && !access.global_state && !access.writes.modified_regs.is_empty() {
             StateEffectReason::LoopRegisterOrder
         } else if loop_writes_memory
-            && !(crate::config::RegionOptions::current().loop_fold_shapes && exit.memory.ram_version().is_some())
+            && !(if access.ordered_events {
+                crate::config::RegionOptions::current().loop_fold_shapes && exit.memory.ram_version().is_some()
+            } else {
+                exit.memory.has_mergeable_ram_writes()
+            })
         {
             StateEffectReason::LoopMemoryWrite
         } else {
@@ -3089,7 +3104,12 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     && exit_spine
                     && region.branch_pc == root_branch
                     && fold_writes
-                    && ((expanded && arm.memory.ram_version().is_some()) || !loop_writes_memory)
+                    && (!loop_writes_memory
+                        || if access.ordered_events {
+                            expanded && arm.memory.ram_version().is_some()
+                        } else {
+                            arm.memory.has_mergeable_ram_writes()
+                        })
                 {
                     let children = pending.drain_spine(&mut frontier);
                     let work = pending.work_mut(frontier);
@@ -3250,7 +3270,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     largest_round = 0;
                     continue;
                 }
-                if !exit_prefix.is_empty() && !(expanded && region.branch_pc != root_branch) {
+                if access.ordered_events && !exit_prefix.is_empty() && !(expanded && region.branch_pc != root_branch) {
                     return Err(reject_with_detail(
                         &arm,
                         SpeculativeRejectReason::StateEffect,
@@ -3380,8 +3400,7 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         match &frame.instrs[pc] {
             Instr::End => return Ok(None),
             Instr::Jump(..) => {
-                let global = state.execution_limits.as_ref().is_some_and(|limits| limits.region_global_state);
-                let summaries = state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, global));
+                let summaries = state.effect_summaries(shared);
                 let candidate = match region(frame, shared, summaries, false) {
                     Ok(candidate) if !candidate.has_back_edge => candidate,
                     Ok(_) if nested && !local_retry => return Err(reject(frame, SpeculativeRejectReason::HasBackEdge)),

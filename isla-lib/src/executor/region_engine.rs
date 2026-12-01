@@ -863,7 +863,7 @@ fn prepare_state<'ir, B: BV>(
     {
         return Err(incompatible());
     }
-    if left.memory().has_opaque_read_callback()
+    if left.memory().has_opaque_read_callback(left.local_state.speculative_access.as_ref().unwrap().ordered_events)
         && region_merge::continuation_contains(left, shared, |instruction| {
             matches!(instruction, Instr::PrimopVariadic(_, f, _, _)
                 if primop::variadic_effect(*f) == Some(primop::Effect::ReadsMemory))
@@ -901,6 +901,13 @@ fn prepare_state<'ir, B: BV>(
         }
     }
     let mut merged = base.clone();
+    if left.local_state.cycles != right.local_state.cycles {
+        let left = left.local_state.cycles.as_ref().unwrap_or(&Val::I128(0));
+        let right = right.local_state.cycles.as_ref().unwrap_or(&Val::I128(0));
+        cost::make_mut(&mut merged.local_state).cycles = Some(build_join_ite(condition, left, right, solver, info)?);
+    } else if merged.local_state.cycles != left.local_state.cycles {
+        cost::make_mut(&mut merged.local_state).cycles = left.local_state.cycles.clone();
+    }
     let (left_ram, right_ram) = (left.memory.ram_version(), right.memory.ram_version());
     match (left_ram, right_ram) {
         (Some(a), Some(b)) if a == b => {

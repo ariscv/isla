@@ -844,6 +844,7 @@ impl<B: BV> Event<B> {
 
     fn has_trace_guard(&self, ordered_reads: bool) -> bool {
         self.is_memory_read_or_write()
+            || matches!(self, Event::Branch { .. })
             || ((ordered_reads || TRACE_EVENT_GUARDS.get().is_some()) && matches!(self, Event::ReadReg(..)))
             || (ordered_reads && self.is_register_write())
             || (scenario_access_events_enabled()
@@ -999,7 +1000,7 @@ impl<B: BV> Trace<B> {
         ordered_register_reads: bool,
     ) {
         self.event_guards.extend(events.iter().enumerate().filter_map(|(index, (guard, event))| {
-            if event.has_trace_guard(ordered_register_reads) {
+            if event.has_trace_guard(ordered_register_reads) || event.is_cycle() {
                 guard.as_ref().map(|guard| (offset + index, guard.clone()))
             } else {
                 None

@@ -18,6 +18,8 @@ pub(super) fn transferable_instruction<B: BV>(
     frame: &LocalFrame<B>,
     shared: &SharedState<B>,
     variadic_effect: Option<primop::Effect>,
+    ordered_events: bool,
+    unordered_data_write: bool,
 ) -> bool {
     use primop::Effect;
     match &frame.instrs[frame.pc] {
@@ -29,10 +31,20 @@ pub(super) fn transferable_instruction<B: BV>(
         | Instr::Jump(..)
         | Instr::Exit(..)
         | Instr::Arbitrary => true,
-        Instr::PrimopUnary(_, f, ..) => primop::unary_effect(*f) == Some(Effect::Pure) || constraint_unary(*f),
-        Instr::PrimopBinary(_, f, ..) => primop::binary_effect(*f) == Some(Effect::Pure) || constraint_binary(*f),
+        Instr::PrimopUnary(_, f, ..) => {
+            primop::unary_effect(*f) == Some(Effect::Pure)
+                || constraint_unary(*f)
+                || (!ordered_events && primop::cycle_primitive(*f).is_some())
+        }
+        Instr::PrimopBinary(_, f, ..) => {
+            primop::binary_effect(*f) == Some(Effect::Pure)
+                || constraint_binary(*f)
+                || (!ordered_events && primop::is_branch_announce(*f))
+        }
         // 多元内存读已通过共同的 preflight 读取检查。
-        Instr::PrimopVariadic(..) => matches!(variadic_effect, Some(Effect::Pure | Effect::ReadsMemory)),
+        Instr::PrimopVariadic(..) => {
+            unordered_data_write || matches!(variadic_effect, Some(Effect::Pure | Effect::ReadsMemory))
+        }
         Instr::Call(_, _, name, ..) => {
             shared.functions.contains_key(name)
                 || shared.type_info.union_ctors.contains(name)
@@ -215,7 +227,6 @@ fn run_b<'ir, B: BV>(
             || frame.arm_error.is_some()
             || frame.pending_retry_operand.is_some()
             || frame.local_state.expression_retry_operands.is_some()
-            || solver.transaction_has_memory_writes()
         {
             return Ok(None);
         }

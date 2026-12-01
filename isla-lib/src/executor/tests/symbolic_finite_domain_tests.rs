@@ -239,7 +239,7 @@ fn check_region_retry_and_rollback(partial_commit: bool) {
         Instr::Goto(3),
         Instr::End,
     ]);
-    let summaries = region_summary::function_effect_summaries(&shared, false);
+    let summaries = region_summary::function_effect_summaries(&shared, false, true);
     let region = region_merge::region(&frame, &shared, &summaries, false).unwrap();
     let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, &state, info());
     let queue = Worker::new_lifo();

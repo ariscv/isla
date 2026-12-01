@@ -313,10 +313,10 @@ enum Overlap {
 }
 
 impl<B> Memory<B> {
-    /// 这些处理器接收执行值和路径私有状态，合并可能改变调用参数或次数。
-    pub(crate) fn has_opaque_read_callback(&self) -> bool {
-        self.client_info.as_ref().is_some_and(|client| !client.is_pure_reader())
-            || self.regions.iter().any(|region| matches!(region, Region::Custom(..) | Region::Constrained(..)))
+    /// 有状态的读必须使用原成员。严格模式也保留所有设备的原始调用边界。
+    pub(crate) fn has_opaque_read_callback(&self, ordered_events: bool) -> bool {
+        !self.is_pure_reader()
+            || (ordered_events && self.regions.iter().any(|region| matches!(region, Region::Custom(..))))
     }
 
     /// 只有所有自定义读取都明确满足纯观察契约，才允许共享整个内存容器。
@@ -354,23 +354,31 @@ impl<B: BV> Memory<B> {
         self.client_info.as_ref().and_then(|client| client.ram_version())
     }
 
+    pub(crate) fn has_mergeable_ram_writes(&self) -> bool {
+        self.client_info.is_none() || self.ram_version().is_some()
+    }
+
     pub(crate) fn set_ram_version(&mut self, version: Sym) {
         self.client_info.as_mut().expect("RAM 版本必须有内存回调").set_ram_version(version);
     }
 
-    /// 已声明可回滚的回调才可推演写。设备或任意生成器覆盖的字节仍须走设备边界。
+    /// 已声明可回滚的回调才可推演写。没有回调的内存只发布带守卫的写事件。
     pub(crate) fn speculative_ram_write_rejection(
         &self,
         address: &Val<B>,
         data: &Val<B>,
         solver: &mut Solver<B>,
+        ordered_events: bool,
     ) -> Result<Option<StateEffectReason>, ExecError> {
-        if self.ram_version().is_none() {
+        if ordered_events && self.ram_version().is_none() {
             return Ok(Some(StateEffectReason::MissingRamVersion));
         }
         let bytes = data_bytes(data, solver)?;
         if bytes == 0 {
-            return Ok(Some(StateEffectReason::ZeroByteWrite));
+            return Ok(ordered_events.then_some(StateEffectReason::ZeroByteWrite));
+        }
+        if !self.has_mergeable_ram_writes() {
+            return Ok(Some(StateEffectReason::MissingRamVersion));
         }
         let opaque = self.regions.iter().filter_map(|region| match region {
             Region::Custom(range, _) | Region::Constrained(range, _) => Some(range),
