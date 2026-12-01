@@ -6045,7 +6045,7 @@ mod tests {
         #[test]
         fn 合并必须保留重复读取次数() {
             let mut observations = Vec::new();
-            for enabled in [false, true] {
+            for (enabled, ordered) in [(false, false), (true, false), (true, true)] {
                 let mut shared = empty_shared_state();
                 let reg = shared.symtab.intern("zrepeated_read_reg");
                 let cond = test_name(580);
@@ -6064,8 +6064,8 @@ mod tests {
                 ]);
                 frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B64::new(42, 8))));
                 let mut limits = ExecutionLimits::default().with_path_merging(enabled);
-                // 严格模式保留每次读取，默认模式记录去重后的前态足迹。
-                limits.ordered_events = true;
+                // 同一输入连续读取同一寄存器两次，有序和无序访问迹都要保留两次。
+                limits.ordered_events = ordered;
                 let state = TaskState::new().with_execution_limits(limits);
                 let out = Mutex::new(Vec::new());
                 start_single(frame.task(TaskId::fresh(), &state), &shared, &out, &|_, _, result, _, solver, out| {
