@@ -731,7 +731,7 @@ pub(crate) fn supports_unary<B: BV>(f: Unary<B>) -> bool {
 pub(crate) fn supports_binary<B: BV>(f: Binary<B>, args: &[Val<B>]) -> bool {
     if std::ptr::fn_addr_eq(f, vector_access::<B> as Binary<B>) {
         let [bits, index] = args else { unreachable!("二元原语须有两个操作数") };
-        return (is_dynamic(bits) || matches!(bits, Val::VectorPrefix { .. }))
+        return (is_dynamic(bits) || matches!(bits, Val::VectorPrefix { .. } | Val::Vector(_) | Val::OverlayVector(_)))
             && matches!(index, Val::I128(_) | Val::I64(_) | Val::Symbolic(_));
     }
     [
