@@ -1049,9 +1049,17 @@ impl Exp<Sym> {
 
     /// Infer the type of an already well-formed SMTLIB expression
     pub fn infer(&self, tcx: &HashMap<Sym, Ty>, ftcx: &HashMap<Sym, (Vec<Ty>, Ty)>) -> Option<Ty> {
+        self.infer_with(&|symbol| tcx.get(&symbol).cloned(), &|symbol| ftcx.get(&symbol).map(|entry| entry.1.clone()))
+    }
+
+    pub(crate) fn infer_with(
+        &self,
+        constant: &impl Fn(Sym) -> Option<Ty>,
+        function: &impl Fn(Sym) -> Option<Ty>,
+    ) -> Option<Ty> {
         use Exp::*;
         match self {
-            Var(v) => tcx.get(v).cloned(),
+            Var(v) => constant(*v),
             Bits(bv) => Some(Ty::BitVec(bv.len() as u32)),
             Bits64(bv) => Some(Ty::BitVec(bv.len())),
             Enum(e) => Some(Ty::Enum(e.enum_id)),
@@ -1070,9 +1078,9 @@ impl Exp<Sym> {
             | Bvugt(_, _)
             | Bvsgt(_, _)
             | Distinct(_) => Some(Ty::Bool),
-            Bvnot(exp) | Bvneg(exp) => exp.infer(tcx, ftcx),
+            Bvnot(exp) | Bvneg(exp) => exp.infer_with(constant, function),
             Extract(i, j, _) => Some(Ty::BitVec((i - j) + 1)),
-            ZeroExtend(ext, exp) | SignExtend(ext, exp) => match exp.infer(tcx, ftcx) {
+            ZeroExtend(ext, exp) | SignExtend(ext, exp) => match exp.infer_with(constant, function) {
                 Some(Ty::BitVec(sz)) => Some(Ty::BitVec(sz + ext)),
                 _ => None,
             },
@@ -1092,43 +1100,43 @@ impl Exp<Sym> {
             | Bvsmod(lhs, _)
             | Bvshl(lhs, _)
             | Bvlshr(lhs, _)
-            | Bvashr(lhs, _) => lhs.infer(tcx, ftcx),
-            Concat(lhs, rhs) => match (lhs.infer(tcx, ftcx), rhs.infer(tcx, ftcx)) {
+            | Bvashr(lhs, _) => lhs.infer_with(constant, function),
+            Concat(lhs, rhs) => match (lhs.infer_with(constant, function), rhs.infer_with(constant, function)) {
                 (Some(Ty::BitVec(lsz)), Some(Ty::BitVec(rsz))) => Some(Ty::BitVec(lsz + rsz)),
                 (_, _) => None,
             },
-            Ite(_, then_exp, _) => then_exp.infer(tcx, ftcx),
-            App(f, _) => ftcx.get(f).map(|x| x.1.clone()),
-            Select(array, _) => match array.infer(tcx, ftcx) {
+            Ite(_, then_exp, _) => then_exp.infer_with(constant, function),
+            App(f, _) => function(*f),
+            Select(array, _) => match array.infer_with(constant, function) {
                 Some(Ty::Array(_, codom_ty)) => Some(*codom_ty),
                 _ => None,
             },
-            Store(array, _, _) => array.infer(tcx, ftcx),
+            Store(array, _, _) => array.infer_with(constant, function),
             FPConstant(_, ebits, sbits) => Some(Ty::Float(*ebits, *sbits)),
             FPRoundingMode(_) => Some(Ty::RoundingMode),
             FPUnary(op, exp) => {
                 if let Some(ty) = op.result_ty() {
                     Some(ty)
                 } else {
-                    exp.infer(tcx, ftcx)
+                    exp.infer_with(constant, function)
                 }
             }
             FPRoundingUnary(op, _, exp) => {
                 if let Some(ty) = op.result_ty() {
                     Some(ty)
                 } else {
-                    exp.infer(tcx, ftcx)
+                    exp.infer_with(constant, function)
                 }
             }
             FPBinary(op, lhs, _) => {
                 if op.is_predicate() {
                     Some(Ty::Bool)
                 } else {
-                    lhs.infer(tcx, ftcx)
+                    lhs.infer_with(constant, function)
                 }
             }
-            FPRoundingBinary(_, _, lhs, _) => lhs.infer(tcx, ftcx),
-            FPfma(_, x, _, _) => x.infer(tcx, ftcx),
+            FPRoundingBinary(_, _, lhs, _) => lhs.infer_with(constant, function),
+            FPfma(_, x, _, _) => x.infer_with(constant, function),
         }
     }
 }
