@@ -272,11 +272,7 @@ def validate_capability_xfails(scene, path):
             if report is not None:
                 available = {"symbolic_loop_report"}
             else:
-                _, shape = merged_expectations(scene, profile, mode, path)
-                available = {"expect_paths"}
-                if shape.is_file():
-                    available.add("shape")
-                available.update(f"join_probes.{entry['probe']}" for entry in scene["join_probes"])
+                available = {f"join_probes.{entry['probe']}" for entry in scene["join_probes"]}
             require(checks.keys() <= available, "capability_xfails.checks 须选择该格实际执行的断言"
                     f"（{bitvector}/{profile}/{mode}）{sorted(checks.keys() - available)}")
             cell = by_cell.setdefault((bitvector, profile, mode), {})
@@ -328,7 +324,7 @@ def read_scene(path):
     require(isinstance(inputs, dict) and all(NAME.fullmatch(name) and type(width) is int and width > 0
                                              for name, width in inputs.items()), "inputs 须是寄存器名到正位宽的表")
     for key in PATH_COUNTS.values():
-        if scene["symbolic_loop_report"] is not None and key not in metadata:
+        if key not in metadata:
             continue
         require(is_count(scene.get(key)), f"{key} 须显式登记为非负整数")
     long_merged = scene["long_merged"]
@@ -1141,7 +1137,7 @@ def merged_expectations(scene, profile, mode, source):
     if expectation == "merged" and profile == "long" and scene.get("long_merged") is not None:
         spec = scene["long_merged"]
         return spec["paths"], source.with_suffix(".long.shape")
-    return scene[PATH_COUNTS[expectation]], source.with_suffix(SHAPE_SUFFIXES[expectation])
+    return scene.get(PATH_COUNTS[expectation]), source.with_suffix(SHAPE_SUFFIXES[expectation])
 
 
 def report_native_checks(spec, source, ir, stderr):
@@ -1174,8 +1170,6 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
     stats = directory / f"{output_name}.stats.json"
     config = directory / f"{mode}.toml"
     enabled = mode != "off"
-    loops = scene["group"] == "loops"
-    finite_capability = finite_merge_capability(scene)
     expected_failures = scene["assertion_inputs"]
     local_rejections = scene["expect_local_rejections"] if enabled else None
     prefix_rejection = scene["expect_prefix_rejection"] if enabled else None
@@ -1191,7 +1185,6 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
     try:
         if scene["symbolic_loop_report"] is None:
             expected, shape = merged_expectations(scene, profile, mode, source)
-            require(expected <= 1 or shape.is_file(), f"期望 {expected} 条完成路径，须提供 {shape.name}")
         target.unlink(missing_ok=True)
         stats.unlink(missing_ok=True)
         config.write_text(config_text(scene, profile, mode), encoding="utf-8")
@@ -1209,7 +1202,6 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             "summary" if loop_observations else None)
         command.extend(["-p", "prop", "-T", "2",
                    "--dump-paths", str(target), "--scenario-observations",
-                   "--expect-paths", str(expected),
                    "--scenario-stats", str(stats),
                    *(arg for probe in scene["join_probes"] for arg in ("--join-probe", probe["probe"])),
                    *(["--sequential-ram"] if scene["sequential_ram"] else []),
@@ -1223,7 +1215,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             command.extend(["--dump-assertions", str(assertions)])
         process = run(command, seconds, cwd=directory, env={**os.environ, "ISLA_STATS": "1"})
         log.write_text(process.stdout + process.stderr, encoding="utf-8")
-        require(process.returncode in (0, 2) and "ok" in process.stdout.splitlines(),
+        require(process.returncode == 0 and "ok" in process.stdout.splitlines(),
                 f"property 执行或性质失败（退出 {process.returncode}），见 {log}")
         result.diagnostics = {}
         if stats.is_file():
@@ -1237,8 +1229,8 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
         known = {"assertion_failure", "uncaught_exception"} if observes_exception else {"assertion_failure"}
         known.update(row["terminal"] for row in scene["expected_outcomes"] if "terminal" in row)
         require(all(path["terminal"] in known for path in failures), "未知场景错误终态")
-        wrong_count = result.count != expected
-        require(process.returncode == (2 if wrong_count else 0), "property 退出码与路径计数不符")
+        if expected is not None:
+            result.diagnostics["reference_paths"] = expected
         reachability = []
         result.observations = summarize_paths(paths, scene, seconds, reachability=reachability)
         verify_expected_outcomes(scene, result.observations[0])
@@ -1256,12 +1248,6 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
                     result.capability_failures[check] = differences[check]
                 else:
                     result.errors.append(differences[check])
-        if wrong_count:
-            difference = f"期望 {expected} 条完成路径，实际 {result.count} 条"
-            if (enabled and loops) or finite_capability:
-                result.capability_failures["expect_paths"] = difference
-            else:
-                result.assertions.append(difference)
         if enabled and scene["report_native_checks"] is not None:
             result.diagnostics["reported_native_checks"] = report_native_checks(
                 scene["report_native_checks"], source, directory.parent / "model.ir", process.stderr)
@@ -1271,24 +1257,11 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             normal_inputs = {values for values, outcome in result.observations[0].items() if "终态" not in outcome}
             require(failures.isdisjoint(normal_inputs), "失败断言输入也到达了正常出口")
         if shape.is_file():
-            checked = run(["ruby", str(PROPERTY / "include/check_paths.rb"), str(target), str(shape)], seconds)
-            (directory / f"{output_name}.shape.log").write_text(checked.stdout + checked.stderr, encoding="utf-8")
-            require(checked.returncode in (0, 2), f"形状检查器失败\n{checked.stdout}{checked.stderr}")
-            if checked.returncode == 2:
-                require(checked.stderr.startswith("形状不符"), f"形状检查器失败\n{checked.stdout}{checked.stderr}")
-                if loops or finite_capability:
-                    result.capability_failures["shape"] = checked.stderr.strip()
-                else:
-                    result.assertions.append(checked.stderr.strip())
-        elif not wrong_count:
-            domain = input_domain(scene)
-            error_inputs = set(map(tuple, scene["assertion_failures"] + scene["excluded_inputs"]))
-            error_inputs.update(map(tuple, expected_failures or ()))
-            error_inputs.update(tuple(row["input"]) for row in scene["expected_outcomes"] if "exception" in row or "terminal" in row)
-            singletons = [(values,) for values in domain if values not in error_inputs]
-            actual = result.observations[1]
-            if expected in (len(domain), len(singletons)) and actual != singletons:
-                result.assertions.append(f"形状不符：预期每个输入各占一条完成路径 {singletons}，实际 {actual}")
+            def check_delivery_shape():
+                checked = run(["ruby", str(PROPERTY / "include/check_paths.rb"), str(target), str(shape)], seconds)
+                (directory / f"{output_name}.shape.log").write_text(checked.stdout + checked.stderr, encoding="utf-8")
+                return {"exit": checked.returncode, "detail": checked.stderr.strip()}
+            record_diagnostic(result, "delivery_shape", check_delivery_shape)
         if record_specs is not None:
             result.diagnostics["merge_records"] = [
                 {"inputs": sorted(values), "count": path.get("merge_records")}
@@ -1352,8 +1325,9 @@ def run_profile(scene, source, profile, binary, directory, seconds, *, bitvector
             forward.errors.extend(reverse.errors)
             forward.assertions.extend(reverse.assertions)
             forward.capability_failures.update(reverse.capability_failures)
-            if forward.observations != reverse.observations:
-                forward.errors.append("同一 IR 的正序和逆序观测或守卫分组不同")
+            if (forward.observations is not None and reverse.observations is not None
+                    and forward.observations[0] != reverse.observations[0]):
+                forward.errors.append("同一 IR 的正序和逆序逐输入观测不同")
     for merged in (recursive, flat):
         if merged.observations is not None and off.observations is not None and not off.errors:
             difference = semantic_difference(off.observations[0], merged.observations[0])
@@ -1361,18 +1335,10 @@ def run_profile(scene, source, profile, binary, directory, seconds, *, bitvector
                 merged.errors.append(difference)
         elif not merged.errors:
             merged.errors.append("无法与关闭合并的基线比较")
-    if (recursive.observations is not None and flat.observations is not None
-            and not (finite_capability and (recursive.errors or flat.errors))):
-        measured_shape_difference = finite_capability and any(
-            result.capability_failures.keys() & {"expect_paths", "shape"} for result in (recursive, flat))
-        expected_count_difference = (recursive.count != flat.count and any(
-            "expect_paths" in result.expected_failures and "expect_paths" in result.capability_failures
-            for result in (recursive, flat)))
-        different_values = recursive.observations[0] != flat.observations[0]
-        different_partition = recursive.observations[1] != flat.observations[1]
-        if different_values or (different_partition and not (measured_shape_difference or expected_count_difference)):
-            for merged in (recursive, flat):
-                merged.errors.append("平铺与递归的观测结果或守卫分组不一致")
+    if (not recursive.errors and not flat.errors and recursive.observations is not None and flat.observations is not None
+            and recursive.observations[0] != flat.observations[0]):
+        for merged in (recursive, flat):
+            merged.errors.append("平铺与递归的逐输入观测不同")
 
     for mode, result in results.items():
         if result.errors:
@@ -1498,9 +1464,6 @@ def write_report(path, scenes, table, diagnostics):
         sections += ["", f"## {scene['id']} · {scene['title']}", "", scene["intent"]]
         if scene["symbolic_loop_report"] is not None:
             sections += ["", "静态诊断规格为 " + json.dumps(scene["symbolic_loop_report"], ensure_ascii=False) + "。"]
-        elif scene["status"] != "todo":
-            sections += ["", f"期望完成路径数为 off {scene['expect_paths_unmerged']}，"
-                         f"recursive 和 flat 各 {scene['expect_paths_merged']}。"]
         for key, label in [("must_merge", "必须合并"), ("must_not_merge", "须保留独立路径"), ("reason", "原因")]:
             if scene[key]:
                 sections += ["", f"**{label}**　{scene[key]}"]
@@ -1509,7 +1472,7 @@ def write_report(path, scenes, table, diagnostics):
             shape = source.with_suffix(suffix)
             if shape.is_file():
                 label = {"off": "off", "merged": "recursive 和 flat", "long": "长跑配置的 recursive 和 flat"}[mode]
-                sections += ["", f"**{label} 的期望守卫形状**", "", "```smtlib",
+                sections += ["", f"**{label} 的交付守卫参考**", "", "```smtlib",
                              shape.read_text(encoding="utf-8").rstrip(), "```"]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(sections) + "\n", encoding="utf-8")

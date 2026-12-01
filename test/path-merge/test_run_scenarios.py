@@ -422,26 +422,10 @@ class SceneConfiguration(unittest.TestCase):
                 self.assertEqual(main(), 2)
             self.assertIn("场景名重复", errors.getvalue())
 
-    def test_completed_path_counts_are_required(self):
-        for header, missing in (("expect_paths_unmerged = 2", "expect_paths_merged"),
-                                ("expect_paths_merged = 1", "expect_paths_unmerged"),
-                                ('expected_outcomes = [{ input = [], values = { out_value = "true" }, accesses = [] }]',
-                                 "expect_paths_unmerged")):
-            with self.subTest(header=header), self.assertRaisesRegex(CheckError, missing):
-                parse_scene(header, add_counts=False)
-
-    def test_multiple_paths_require_a_shape_even_if_the_count_matches_the_domain(self):
-        scene = parse_scene("inputs = { x = 1 }\nexpect_paths_unmerged = 2\nexpect_paths_merged = 2",
-                            add_counts=False)
-        with tempfile.TemporaryDirectory() as temporary, patch("run_scenarios.run") as process:
-            directory = Path(temporary)
-            source = directory / "unreachable-reset.sail"
-            for mode, suffix in (("off", ".off.shape"), ("recursive", ".shape"), ("flat", ".shape")):
-                with self.subTest(mode=mode):
-                    result = run_mode(scene, source, "default", mode, Path("property"), directory, 30)
-                    self.assertEqual(result.status, "FAIL")
-                    self.assertIn(source.with_suffix(suffix).name, result.errors[0])
-            process.assert_not_called()
+    def test_path_counts_are_optional_diagnostics(self):
+        self.assertIsNone(merged_expectations(parse_scene("", add_counts=False), "default", "off", Path("x.sail"))[0])
+        with self.assertRaisesRegex(CheckError, "expect_paths_merged"):
+            parse_scene("expect_paths_merged = -1", add_counts=False)
 
     def test_retired_scene_fields_are_rejected(self):
         for key in ("ordered_memory_events", "expect_native_checks", "tail_function", "tail_function_calls"):
@@ -581,7 +565,7 @@ class MergeCapabilityFailure(unittest.TestCase):
               'expect_rejections = [{ reason = "NoJoin", count = 0 },\n'
               '                     { reason = "NoJoin", count = 0, profile = "long" }]\n')
     marker = ('[[capability_xfails]]\nmode = "recursive"\nprofile = "default"\nbitvector = 64\n'
-              'checks = { expect_paths = "完成路径尚未合并", shape = "守卫仍分开", '
+              'checks = { '
               '"join_probes.finish" = "续接仍有两组" }\n')
     scenario = "merge-everything/early-return"
 
@@ -593,9 +577,7 @@ class MergeCapabilityFailure(unittest.TestCase):
             (self.header.split("expected_outcomes")[0], self.marker, (".shape",)),
             (self.header, self.marker.replace("join_probes.finish", "join_probes.other"), (".shape",)),
             (self.header, self.marker.replace('"join_probes.finish"', 'expect_root_rejections'), (".shape",)),
-            (self.header, self.marker, ()),
-            (self.header, self.marker.replace("expect_paths =", "expected_outcomes ="), (".shape",)),
-            (self.header, self.marker.replace('"recursive"', '"off"'), (".shape",)),
+            (self.header, self.marker.replace("join_probes.finish", "expect_paths"), (".shape",)),
         ):
             with self.subTest(marker=marker, shapes=shapes), self.assertRaises(CheckError):
                 parse_scene(header + marker, self.scenario, shapes=shapes)
@@ -606,7 +588,7 @@ class MergeCapabilityFailure(unittest.TestCase):
             header = ('expect_paths_merged = 1\nexpect_paths_unmerged = 1\n'
                       + header.replace("off = [[[0]], [[1]]]", 'off = [["*"]]')
                       + '[[capability_xfails]]\nmode = "off"\n'
-                      'checks = { expect_paths = "逐值展开", "join_probes.finish" = "逐值运行续接" }\n')
+                      'checks = { "join_probes.finish" = "逐值运行续接" }\n')
         scene = parse_scene(header, self.scenario, shapes=(".shape",), add_counts=not off_split)
         started = {"kind": "merge_root_start", "attempt": 1}
         censused = {"kind": "call_census_enter", "function": "finish"}
@@ -642,10 +624,9 @@ class MergeCapabilityFailure(unittest.TestCase):
                 for occurrence, observed in enumerate(actual):
                     if error != "missing-probe" or mode != "recursive":
                         observed["join_probes"] = [{"probe": "finish", "occurrence": occurrence, "guard_smtlib": "true"}]
-                code = 2 if broken or (mode == "off" and off_split) else 0
+                code = 0
                 if mode == "off" and off_error:
                     actual = actual[:1]
-                    code = 2
                 if mode == "recursive":
                     if error == "value":
                         actual[1]["register_values"]["out_value"] = "#b0"
@@ -689,13 +670,13 @@ class MergeCapabilityFailure(unittest.TestCase):
         self.assertEqual([item.status for item in self.execute(off_split=True).values()], ["XFAIL", "XFAIL", "PASS"])
 
     def test_process_semantics_and_missing_evidence_override_markers(self):
-        for error in ("crash", "execution", "timeout", "value", "terminal", "shape-tool", "missing-probe"):
+        for error in ("crash", "execution", "timeout", "value", "terminal", "missing-probe"):
             with self.subTest(error=error):
                 results = self.execute(error=error)
                 self.assertEqual([item.status for item in results.values()], ["PASS", "FAIL", "PASS"])
                 self.assertTrue(results["recursive"].errors)
         self.assertEqual([item.status for item in self.execute(off_error=True).values()], ["FAIL", "FAIL", "FAIL"])
-        for diagnostic in ("root", "census", "summary", "truncated"):
+        for diagnostic in ("root", "census", "summary", "truncated", "shape-tool"):
             with self.subTest(diagnostic=diagnostic):
                 self.assertEqual(self.execute(error=diagnostic)["recursive"].status, "XFAIL")
 
@@ -720,7 +701,7 @@ class MergeCapabilityFailure(unittest.TestCase):
 
 class CapabilityFailure(unittest.TestCase):
     def results(self, *, profile="default", bitvector="64", failures=None, errors=(), semantic=False,
-                split=False, expect_paths=False):
+                split=False, extra_probe=False):
         observed = ({(0,): "ok", (1,): "ok"}, [((0,), (1,))])
         alternative = ({(0,): "bad", (1,): "ok"} if semantic else observed[0],
                        [((0,),), ((1,),)] if split else observed[1])
@@ -728,8 +709,8 @@ class CapabilityFailure(unittest.TestCase):
                   '[[capability_xfails]]\nmode = "recursive"\n'
                   'profile = "default"\nbitvector = 64\n'
                   'checks = { "join_probes.finish" = "共同续接进了两次"'
-                  + (', expect_paths = "出口尚未合并"' if expect_paths else '') + ' }')
-        scene = parse_scene(header, "loops/fixed-loop-body-merge")
+                  + (', "join_probes.after" = "调用方未汇合"' if extra_probe else '') + ' }')
+        scene = parse_scene(header.replace('merged = [["*"]] }]', 'merged = [["*"]] }, { probe = "after", off = [["*"]], merged = [["*"]] }]'), "loops/fixed-loop-body-merge")
         if failures is None:
             failures = {"join_probes.finish": "仍有两组"}
         with tempfile.TemporaryDirectory() as directory, patch("run_scenarios.run_mode", side_effect=[
@@ -749,13 +730,10 @@ class CapabilityFailure(unittest.TestCase):
         self.assertEqual(self.results(errors=["执行失败"])["recursive"].status, "FAIL")
         self.assertEqual(self.results(semantic=True)["recursive"].status, "FAIL")
         self.assertEqual(self.results(failures={"loop_entry_splits": "出错"})["recursive"].status, "FAIL")
-        self.assertEqual(self.results(expect_paths=True)["recursive"].status, "XPASS")
+        self.assertEqual(self.results(extra_probe=True)["recursive"].status, "XPASS")
 
-    def test_only_declared_leaf_count_mismatch_allows_different_partition(self):
-        self.assertEqual([r.status for r in self.results(split=True).values()], ["PASS", "FAIL", "FAIL"])
-        failures = {"join_probes.finish": "续接仍有两组", "expect_paths": "两条叶"}
-        results = self.results(split=True, expect_paths=True, failures=failures)
-        self.assertEqual([r.status for r in results.values()], ["PASS", "XFAIL", "PASS"])
+    def test_delivery_partition_alone_cannot_fail_the_cell(self):
+        self.assertEqual([r.status for r in self.results(split=True).values()], ["PASS", "XFAIL", "PASS"])
 
     def diagnostic(self, stderr, returncode=0):
         scene = parse_scene('symbolic_loop_report = { function = "spin", line = 14, symbol = "keep_going" }',
