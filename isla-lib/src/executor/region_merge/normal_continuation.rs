@@ -135,7 +135,7 @@ pub(super) fn resume<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     finished.push(reached);
                 }
             }
-        } else if crate::config::RegionOptions::current().arm_error_leaf || state.observe_assertion_failures {
+        } else {
             solver.discard_logical_arm_effects(owner);
         }
     }

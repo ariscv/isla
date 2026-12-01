@@ -76,9 +76,8 @@ pub(super) fn advance_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized
     let result = if resuming { solver.with_region_resume_queries(advance) } else { advance(solver) };
     if let Err(error) = &result {
         let assertion = matches!(error, ExecError::AssertionFailure(..));
-        let keep_error = ((consumer || crate::config::RegionOptions::current().arm_error_leaf)
-            && (is_arm_execution_error(error) || assertion))
-            || (state.observe_assertion_failures && assertion);
+        let keep_error = assertion
+            || ((consumer || crate::config::RegionOptions::current().arm_error_leaf) && is_arm_execution_error(error));
         if keep_error {
             let reach = arm.local_state.speculative_access.as_ref().unwrap().guard.as_ref().unwrap();
             buffer_error(error, reach, arm, task_id, fraction, stop, sink, state, shared, solver);
@@ -145,9 +144,9 @@ fn buffer_error<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     }
 }
 
-/// 在观察断言反例时，失败与成功各自只覆盖使断言为假或为真的输入。
+/// 按断言真假划分输入域，分别交付错误叶并继续正常执行。
 #[allow(clippy::too_many_arguments)]
-pub(super) fn observe_assertion<'ir, 'task, B: BV>(
+pub(super) fn split_assertion<'ir, 'task, B: BV>(
     condition: Sym,
     message: &Val<B>,
     frame: &mut LocalFrame<'ir, B>,
@@ -166,11 +165,17 @@ pub(super) fn observe_assertion<'ir, 'task, B: BV>(
     let feasible = |guard: &smtlib::Exp<Sym>, solver: &mut Solver<B>| {
         solver.with_region_resume_queries(|solver| solver.check_sat_with(guard, info).is_sat())
     };
-    if !feasible(&failure, solver)? {
-        return Ok(true);
-    }
-    if !feasible(&success, solver)? {
-        return Ok(false);
+    if solver.no_smt() {
+        if let Some(value) = solver.structural_bool(&success) {
+            return Ok(value);
+        }
+    } else {
+        if !feasible(&failure, solver)? {
+            return Ok(true);
+        }
+        if !feasible(&success, solver)? {
+            return Ok(false);
+        }
     }
     let error = ExecError::AssertionFailure(
         match message {
@@ -189,7 +194,7 @@ pub(super) fn observe_assertion<'ir, 'task, B: BV>(
         fraction.halve();
         frame.capture_path_smt_stats();
         let mut failed = freeze_frame(frame);
-        failed.arm_error = Some((error, true));
+        failed.arm_error = Some((error, solver.validates_candidates()));
         cost::make_mut(&mut failed.execution_limit_state).advance_path_signature(false);
         cost::make_mut(&mut frame.execution_limit_state).advance_path_signature(true);
         sink.submit(Task {

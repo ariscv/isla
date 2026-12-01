@@ -3266,15 +3266,8 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             }
 
             Instr::PrimopBinary(loc, f, arg1, arg2, info) => {
-                if frame.speculation_mode == SpeculationMode::On
-                    && frame.region_execution.is_none()
-                    && [
-                        primop::optimistic_assert::<B> as primop::Binary<B>,
-                        primop::pessimistic_assert::<B> as primop::Binary<B>,
-                    ]
-                    .iter()
-                    .any(|assertion| std::ptr::fn_addr_eq(*f, *assertion))
-                {
+                let is_assertion = region_summary::constraint_binary(*f);
+                if is_assertion && frame.speculation_mode == SpeculationMode::On && frame.region_execution.is_none() {
                     branch_decision(frame, task_state, SpeculativeRejectReason::Assert)?;
                 }
                 let bits_equal = std::ptr::fn_addr_eq(*f, primop::eq_bits::<B> as primop::Binary<B>);
@@ -3320,39 +3313,21 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 let arg2 = args.pop().unwrap();
                 let arg1 = args.pop().unwrap();
                 let arg1 = match arg1 {
-                    Val::Symbolic(condition)
-                        if task_state.observe_assertion_failures
-                            && [
-                                primop::optimistic_assert::<B> as primop::Binary<B>,
-                                primop::pessimistic_assert::<B>,
-                            ]
-                            .iter()
-                            .any(|assertion| std::ptr::fn_addr_eq(*f, *assertion)) =>
-                    {
-                        Val::Bool(region_engine::observe_assertion(
-                            condition,
-                            &arg2,
-                            frame,
-                            task_id,
-                            task_fraction,
-                            stop_conditions,
-                            fork_sink,
-                            task_state,
-                            shared_state,
-                            solver,
-                            *info,
-                        )?)
-                    }
+                    Val::Symbolic(condition) if is_assertion => Val::Bool(region_engine::split_assertion(
+                        condition,
+                        &arg2,
+                        frame,
+                        task_id,
+                        task_fraction,
+                        stop_conditions,
+                        fork_sink,
+                        task_state,
+                        shared_state,
+                        solver,
+                        *info,
+                    )?),
                     value => value,
                 };
-                // 延后区域由断言原语登记义务。即时区域仍不能把悲观断言的反例当成整臂不可达。
-                if frame.region_execution.is_some()
-                    && !solver.region_queries_deferred()
-                    && std::ptr::fn_addr_eq(*f, primop::pessimistic_assert::<B> as primop::Binary<B>)
-                    && matches!(arg1, Val::Symbolic(_))
-                {
-                    return Err(region_merge::reject(frame, SpeculativeRejectReason::SymbolicAssertion));
-                }
                 let deferred_jump = if (bits_equal || bits_unequal)
                     && matches!(arg1, Val::Symbolic(_))
                     && matches!(arg2, Val::Symbolic(_))
@@ -4287,13 +4262,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     return Ok(Run::Suspended);
                 }
                 // 区域推演把断言失败交给臂事务处理；普通推演与其他终止仍须拒绝。
-                if !matches!(cause, ExitCause::AssertionFailure)
-                    || frame.region_execution.is_none()
-                    || (!solver.region_queries_deferred()
-                        && !crate::config::RegionOptions::current().arm_error_leaf
-                        && !task_state.observe_assertion_failures
-                        && !task_state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis))
-                {
+                if !matches!(cause, ExitCause::AssertionFailure) || frame.region_execution.is_none() {
                     branch_decision(frame, task_state, SpeculativeRejectReason::Exit)?;
                 }
                 return match cause {

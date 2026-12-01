@@ -2366,10 +2366,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     }
                 }
                 cut = arms[side].iter().any(prefix_commit::is_cut);
-            } else if consumer.is_some()
-                || crate::config::RegionOptions::current().arm_error_leaf
-                || state.observe_assertion_failures
-            {
+            } else {
                 solver.discard_logical_arm_effects(owner);
             }
         }
@@ -3382,9 +3379,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 work.active_arm = None;
             }
         } else {
-            if crate::config::RegionOptions::current().arm_error_leaf || state.observe_assertion_failures {
-                solver.discard_logical_arm_effects(owner);
-            }
+            solver.discard_logical_arm_effects(owner);
             work.completed += 1;
             work.active_arm = None;
         }
