@@ -269,7 +269,6 @@ fn loop_back_edge_abbreviates_written_register_values() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let mut config = Config::new();
     config.solver_options.finite_domain_enumeration = true;
-    config.solver_options.incremental_choice_dag = true;
     let ctx = Context::new(config);
     let mut solver = Solver::<B64>::new(&ctx);
     let info = SourceLoc::unknown();

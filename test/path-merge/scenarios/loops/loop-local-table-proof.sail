@@ -7,7 +7,7 @@
 // expect_paths_merged = 1
 // must_merge = "两个计数片的正常返回在相同的尾段写回。"
 // must_not_merge = "段数在循环体内保持具体。"
-// path_merge = { incremental_choice_dag = true, defer_exit_check = true, partial_commit_deferred_mode = true }
+// path_merge = { defer_exit_check = true, partial_commit_deferred_mode = true }
 // refutation_windows = [[1], [1], [1], [1]]
 // assertion_inputs = []
 // expected_outcomes = [

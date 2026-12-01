@@ -1944,7 +1944,6 @@ fn assert_read_width_for_loop_count(abbreviate: bool) {
     configure_tastic(Tactic::Qfaufbv);
     let mut config = Config::new();
     config.solver_options.finite_domain_enumeration = true;
-    config.solver_options.incremental_choice_dag = true;
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
     let site = SourceLoc::unknown();

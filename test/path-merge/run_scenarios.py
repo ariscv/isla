@@ -55,7 +55,6 @@ DEFAULTS = {
     "long_merged": None,
     "expect_prefix_rejection": None,
     "expect_merge_records": None,
-    "expect_exit_slices": None,
     "report_native_checks": None,
     "path_merge": {},
     "const_primops": {},
@@ -151,13 +150,6 @@ def validate_exact_expectations(scene):
                     and all(is_count(value) and value < 1 << width for value, width in zip(values, inputs.values()))
                     for values in row["inputs"]) for row in rows),
                 "每条完成路径须登记覆盖的输入元组和合并记录数")
-    slices = scene["expect_exit_slices"]
-    if slices is not None:
-        require(isinstance(slices, dict) and slices.keys() == {"count", "input", "kept_not", "removed_not"}
-                and is_count(slices["count"]) and is_name(slices["input"]) and slices["input"] in inputs
-                and all(valid_scalar(slices[key]) and slices[key].startswith("#")
-                        and scalar(slices[key])[0] == inputs[slices["input"]] for key in ("kept_not", "removed_not")),
-                "expect_exit_slices 须指定次数、输入寄存器和删留等式的位向量常量")
 
 
 def validate_call_expectations(scene):
@@ -785,9 +777,6 @@ def config_text(scene, profile, mode):
     if enabled and scene["expect_prefix_rejection"] is not None:
         options.update(defer_exit_check=True, partial_commit_deferred_mode=True, partial_commit_prefix=True)
     diagnostics = {}
-    if enabled and scene["expect_exit_slices"] is not None:
-        options.update(incremental_choice_dag=True, coi_query_slicing=True, defer_exit_check=True)
-        diagnostics["probe_query_timings"] = True
     if enabled and scene["report_native_checks"] is not None:
         diagnostics["probe_query_timings"] = True
     if scene["tail_function"]:
@@ -904,40 +893,6 @@ def verify_prefix_rejection(rows, expected):
     require(started == [(root_pc, prefix["attempt"])],
             f"固化之前的根区域应在 {function}@{root_pc} 启动一次并交付固化，实际 {started}")
 
-
-def verify_exit_slices(rows, paths, spec, seconds):
-    events = [row["event"] for row in rows if row.get("kind") == "probe_query_event"]
-    require(not any(event["type"] == "truncated" for event in events), "出口切片诊断被截断")
-    slices = [event for event in events if event["type"] == "coi_slice" and event["purpose"] == "exit_feasibility"]
-    require(len(slices) == spec["count"], f"出口切片期望 {spec['count']} 次，实际 {len(slices)} 次")
-    require(len(paths) == 1, "出口切片的断言须与唯一完成路径的输入对应")
-    path = paths[0]
-    guard = path["guard_smtlib"]
-    declarations = guard.split("(assert ", 1)[0]
-    path_input = register_term(path["register_values"], spec["input"])
-    # 完成路径为导出的寄存器值建立等式别名，切片仍使用原输入。
-    aliases = re.findall(rf"\(assert \(= {re.escape(path_input)} (k!\d+)\)\)", guard)
-    require(len(aliases) <= 1 and re.fullmatch(r"k!\d+", path_input), "无法定位出口切片的原输入")
-    x = aliases[0] if aliases else path_input
-    constant = re.escape(spec["removed_not"])
-    independent = re.findall(rf"\(assert \(not \(= (?:(k!\d+) {constant}|{constant} (k!\d+))\)\)\)",
-                             " ".join(guard.split()))
-    require(len(independent) == 1, "完成路径须保留唯一的独立前提")
-    scratch = "".join(independent[0])
-    require(scratch != x, f"省略的前提须独立于 {spec['input']}")
-    for event in slices:
-        kept, removed = event.get("kept_assertions"), event.get("removed_assertions")
-        require(event["kept"] == event["removed"] == 1 and isinstance(kept, list) and len(kept) == 1
-                and isinstance(removed, list) and len(removed) == 1,
-                f"出口切片须恰留一条、删一条断言，实际 {event}")
-        require(set(re.findall(r"\bk!\d+\b", removed[0])) == {scratch},
-                f"省略的断言须只引用独立输入 {scratch}，实际 {removed}")
-        for actual, expected in (
-            (kept[0], f"(not (= {x} {spec['kept_not']}))"),
-            (removed[0], f"(not (= {scratch} {spec['removed_not']}))"),
-        ):
-            require(equivalence(declarations, actual, expected, seconds) == "unsat",
-                    f"出口切片断言期望 {expected}，实际 {actual}")
 
 
 def verify_read_data_ite(rows, paths, spec, observations, seconds):
@@ -1147,7 +1102,6 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
     rejection_specs = scene["expect_rejections"] if enabled else []
     root_rejection = scene["root_rejection"] if enabled else None
     root_rejection_count = scene["expect_root_rejections"] if enabled else None
-    exit_slices = scene["expect_exit_slices"] if enabled else None
     read_data_ite = scene["read_data_ite"] if enabled else None
     record_specs = scene["expect_merge_records"]
     expected_records = None if record_specs is None else record_specs["merged" if enabled else "off"]
@@ -1170,7 +1124,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             verify_symbolic_loop_report(scene, result, process.stderr)
             return result
         detailed = (local_rejections is not None or prefix_rejection or root_rejection or rejection_specs
-                    or root_rejection_count is not None or exit_slices or read_data_ite)
+                    or root_rejection_count is not None or read_data_ite)
         diagnostic_level = "detail" if detailed else (
             "summary" if loop_observations else None)
         command.extend(["-p", "prop", "-T", "2",
@@ -1274,8 +1228,6 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
                         result.capability_failures["expect_root_rejections"] = difference
                     else:
                         result.errors.append(difference)
-            if exit_slices:
-                verify_exit_slices(diagnostic_rows, paths, exit_slices, seconds)
             if read_data_ite:
                 verify_read_data_ite(diagnostic_rows, paths, read_data_ite, result.diagnostics["loop_observations"],
                                      seconds)

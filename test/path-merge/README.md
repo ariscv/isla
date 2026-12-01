@@ -21,7 +21,7 @@ Make 用 `--bitvector both` 运行 B64 和 B129，将 `PATH_MERGE_FILTER` 透传
 | 路径合并的启用来源 | 运行器逐模式写入 `enabled`，入口也接受 `--path-merging` | 同 B64 | 缺省开启，可由配置、命令行和局部规则控制 |
 | `region_loop_analysis` | 跟随合并开关 | 同 B64 | 跟随合并开关 |
 | `region_global_state` | 库缺省 `false` | 同 B64 | 跟随合并开关，参与区域访问记录初始化 |
-| 求解器选项 | 从配置复制 `incremental_choice_dag`、`coi_query_slicing`；其余采用求解器缺省 | 同 B64 | 应用完整的求解配置，含未知结果策略、无 SMT、有限域和位向量改写 |
+| 求解器选项 | 采用求解器缺省 | 同 B64 | 应用完整的求解配置，含未知结果策略、无 SMT、有限域和位向量改写 |
 | 断言与过滤 | 缺省悲观断言；夹具采用 plain 配置，按场景导出失败断言或未捕获异常 | 同 B64 | 乐观断言；按配置过滤模式匹配失败和指定模型异常，可应用函数或源码范围规则 |
 | 顺序 RAM | 由场景 `sequential_ram` 启用 64 位地址的顺序数组；安装参数中的独占写选项为 `false` | 同 B64 | 在构造出的初始内存上缺省安装顺序数组，独占写选项为 `true`；`ISLA_RISCV_MEMORY_MODEL=fresh` 关闭数组 |
 
@@ -264,7 +264,7 @@ checks = { loop_entries = "循环次数实参仍为符号值" }
 
 ### 不兼容与最少路径（`incompatible/`）
 
-- [出口切除独立的断言](scenarios/incompatible/coi-independent-assertion.sail)
+- [出口保留独立断言](scenarios/incompatible/coi-independent-assertion.sail)
 - [双臂各产生两个到达片段，同标签的片段合为两组](scenarios/incompatible/fewest-paths-equivalent-fragments.sail)
 - [四层嵌套中保留深层合并与外层分组](scenarios/incompatible/four-level-middle-incompatible.sail)
 - [三种不同标签分为三组](scenarios/incompatible/no-over-merge-distinct-labels.sail)

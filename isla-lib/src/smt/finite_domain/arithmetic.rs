@@ -31,7 +31,6 @@ fn record_joint_residual(residual: &Ast<'_>) {
 #[derive(Default)]
 struct Evaluated<'ctx> {
     values: HashMap<*const Expression, Ast<'ctx>>,
-    fixed: Vec<Rc<FixedChoice>>,
 }
 type Node = Rc<Expression>;
 
@@ -39,7 +38,6 @@ enum Expression {
     Constant(ChoiceAst),
     Input(usize),
     Select(Node, Node, Node),
-    FixedSelect(Rc<FixedChoice>, Node),
     Unary(Unary, Node),
     Binary(Binary, Node, Node),
 }
@@ -75,12 +73,6 @@ enum Binary {
     Or,
 }
 
-struct FixedChoice {
-    sym: Sym,
-    truth: bool,
-    anchor: ChoiceAst,
-}
-
 struct Input {
     symbol: Option<Sym>,
     guard_symbol: Option<Sym>,
@@ -95,13 +87,10 @@ struct ChoiceGraph {
     symbols: [HashMap<Sym, Option<Node>>; 2],
     guards: HashMap<Z3_ast, usize>,
     narrow_inputs: HashMap<Z3_ast, usize>,
-    bounds: HashMap<Sym, Bound>,
     inputs: Vec<Input>,
-    // 每个节点的去重结果只在完整遍历后发布。中途停止则保留可复用的图。
-    outputs: Vec<(Formula, bool, Vec<(ChoiceAst, bool)>)>,
 }
 
-// 选择图只在当前 Solver 内共享。原生引用由节点持有，借用时验证所属 Context。
+// 当前证明的节点持有原生引用，借用时验证所属 Context。
 struct ChoiceAst {
     context: Z3_context,
     z3_ast: Z3_ast,
@@ -127,93 +116,16 @@ impl Drop for ChoiceAst {
     }
 }
 
-/// 到达时的保守候选上界，以当前臂和全部祖先条件为生效前提。
-#[derive(Clone)]
-pub(crate) struct ArrivalFactSummary {
-    guards: Vec<Formula>,
-    slots: HashMap<Sym, Vec<Formula>>,
-}
-
-impl ArrivalFactSummary {
-    pub(crate) fn remap_symbols(&mut self, remap: &SymRemap) {
-        self.guards = self.guards.iter().map(|guard| remap.exp(guard)).collect();
-        self.slots = self.slots.drain().map(|(sym, values)| (remap.get(sym), values)).collect();
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct JoinedChoices {
-    pub(super) ancestors: Vec<Formula>,
-    pub(super) operands: [Option<Arc<Vec<Formula>>>; 2],
-}
-
-type ChoiceRevision = (u64, u64);
-
-pub(in crate::smt) struct IncrementalChoiceDag<'ctx> {
-    context: &'ctx Context,
-    scopes: RefCell<Vec<(u64, Option<ChoiceRevision>, ChoiceGraph)>>,
-}
-
-impl<'ctx> IncrementalChoiceDag<'ctx> {
-    pub(in crate::smt) fn new(context: &'ctx Context) -> Self {
-        Self { context, scopes: RefCell::default() }
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.scopes.get_mut().clear();
-    }
-
-    fn current<'a>(
-        scopes: &'a mut Vec<(u64, Option<ChoiceRevision>, ChoiceGraph)>,
-        guards: &[u64],
-        revision: ChoiceRevision,
-    ) -> &'a mut ChoiceGraph {
-        let ids = std::iter::once(0).chain(guards.iter().copied());
-        let shared = ids.clone().zip(scopes.iter()).take_while(|(id, scope)| *id == scope.0).count();
-        scopes.truncate(shared);
-        scopes.extend(ids.skip(shared).map(|id| (id, None, ChoiceGraph::default())));
-        let (_, cached, graph) = scopes.last_mut().unwrap();
-        if *cached != Some(revision) {
-            *graph = ChoiceGraph::default();
-            *cached = Some(revision);
-        }
-        graph
-    }
-}
-
 struct Graph<'a, 'prefix, 'ctx, B> {
     solver: &'a Solver<'ctx, B>,
     prefix: &'a PathConditions<'prefix, B>,
     state: &'a mut ChoiceGraph,
-    incremental: bool,
     width_bounds: bool,
     // 上界证明只读取定义前的普通断言，不借用活动臂事实。
     scalar_proof_assertions: Option<usize>,
 }
 
 impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
-    fn build_join_arm(&mut self, output: Option<Sym>, exp: &Formula, side: usize) -> Option<Node> {
-        if let (None, Some(output), Exp::Var(symbol)) = (self.scalar_proof_assertions, output, exp) {
-            if let Some(joined) = self.prefix.index.joined_choices.get(&output) {
-                if let Some(values) = &joined.operands[side] {
-                    if joined.ancestors.iter().all(|guard| self.prefix.known_choice(self.solver, guard) == Some(true)) {
-                        let index = self.state.inputs.len();
-                        self.state.inputs.push(Input {
-                            // 这是对该次 ITE 值臂的限制，不能无条件改写其它使用点。
-                            symbol: Some(*symbol),
-                            guard_symbol: None,
-                            anchor: ChoiceAst::keep(self.solver.translate_exp(exp)),
-                            choices: values.as_ref().clone(),
-                            free: false,
-                        });
-                        return Some(Rc::new(Expression::Input(index)));
-                    }
-                }
-            }
-        }
-        self.build(exp)
-    }
-
     fn build(&mut self, exp: &Formula) -> Option<Node> {
         self.build_definition(exp, None)
     }
@@ -247,7 +159,7 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
 
     fn build_small_bitwise(&mut self, op: Binary, lhs: &Formula, rhs: &Formula) -> Option<Node> {
         let node = Expression::Binary(op, self.build(lhs)?, self.build(rhs)?);
-        let (inputs, _) = node.reachable_inputs();
+        let inputs = node.reachable_inputs();
         // 公用输入只枚举一次。普通位运算仍使用宽度匹配的原生语义。
         inputs.into_iter().try_fold(1usize, |combinations, input| {
             let combinations = combinations.checked_mul(self.state.inputs[input].choices.len())?;
@@ -274,8 +186,6 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                             intersect(previous, bound(assertion, subject, self.prefix, false, &mut memo))
                         },
                     )
-                } else if self.incremental {
-                    self.state.bounds.entry(*sym).or_insert_with(|| self.prefix.bounds(exp)).clone()
                 } else {
                     self.prefix.bounds(exp)
                 };
@@ -303,20 +213,8 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                 Expression::Constant(ChoiceAst::keep(self.solver.translate_exp(exp)))
             }
             Ite(guard, yes, no) => {
-                if let Var(sym) = **guard {
-                    // 自由布尔选择已有当前臂事实时，保留认证所需字面量，不再枚举守卫。
-                    if self.incremental && self.prefix.definition(sym).is_none() {
-                        if let Some(truth) = self.prefix.known_choice(self.solver, guard) {
-                            let selected =
-                                self.build_join_arm(output, if truth { yes } else { no }, usize::from(!truth))?;
-                            let anchor = ChoiceAst::keep(self.solver.translate_exp(guard));
-                            let fixed = Rc::new(FixedChoice { sym, truth, anchor });
-                            return Some(Rc::new(Expression::FixedSelect(fixed, selected)));
-                        }
-                    }
-                }
-                let yes = self.build_join_arm(output, yes, 0)?;
-                let no = self.build_join_arm(output, no, 1)?;
+                let yes = self.build(yes)?;
+                let no = self.build(no)?;
                 let guard = self.build(guard).unwrap_or_else(|| {
                     let mut anchor = self.solver.translate_exp(guard);
                     if let Some(value) = anchor.structural_bool() {
@@ -460,9 +358,6 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                     projected.insert(sym, Some(input.choices[next - 1].clone()));
                 }
             }
-            for fixed in &evaluated.fixed {
-                projected.insert(fixed.sym, Some(Exp::Bool(fixed.truth)));
-            }
             let (symbols, roots): (Vec<_>, Vec<_>) = predicates
                 .iter()
                 .filter_map(|(sym, node)| evaluated.values.get(node).map(|value| (*sym, value)))
@@ -525,9 +420,8 @@ enum EvaluationPending {
 }
 
 impl Expression {
-    fn reachable_inputs(&self) -> (HashSet<usize>, Vec<Z3_ast>) {
+    fn reachable_inputs(&self) -> HashSet<usize> {
         let mut inputs = HashSet::new();
-        let mut fixed = Vec::new();
         let mut seen = HashSet::new();
         let mut pending = vec![self];
         while let Some(node) = pending.pop() {
@@ -540,15 +434,11 @@ impl Expression {
                 }
                 Self::Constant(_) => (),
                 Self::Unary(_, value) => pending.push(value),
-                Self::FixedSelect(fact, value) => {
-                    fixed.push(fact.anchor.z3_ast);
-                    pending.push(value);
-                }
                 Self::Binary(_, left, right) => pending.extend([left.as_ref(), right]),
                 Self::Select(guard, yes, no) => pending.extend([guard.as_ref(), yes, no]),
             }
         }
-        (inputs, fixed)
+        inputs
     }
 
     // 返回本次求值所需的下一个输入。多个操作数引用同一输入时复用其赋值。
@@ -571,10 +461,6 @@ impl Expression {
                 )
                 .ok_or(EvaluationPending::Stopped)?;
                 (if guard { yes } else { no }).evaluate(ctx, assignments, cache)?
-            }
-            Self::FixedSelect(fixed, selected) => {
-                cache.fixed.push(Rc::clone(fixed));
-                selected.evaluate(ctx, assignments, cache)?
             }
             Self::Unary(op, value) => {
                 let value = value.evaluate(ctx, assignments, cache)?;
@@ -624,101 +510,13 @@ pub(super) fn input_bit(index: usize) -> u128 {
 }
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
-    pub(crate) fn arrival_fact_summary(
-        &self,
-        symbols: impl IntoIterator<Item = Sym>,
-    ) -> Option<Arc<ArrivalFactSummary>> {
-        self.choice_dag.as_ref()?;
-        self.transaction_conditions.last()?;
-        let prefix = PathConditions::new(self)?;
-        let domains = prefix.index.domains.borrow();
-        let model = self.has_stashed_model();
-        let deferred = self.region_queries_deferred();
-        let slots: HashMap<_, _> = symbols
-            .into_iter()
-            .filter_map(|sym| {
-                let (FiniteDomain::Known(values) | FiniteDomain::Bounded(values)) =
-                    domains.get(&(sym, model, deferred))?
-                else {
-                    return None;
-                };
-                Some((sym, values.clone()))
-            })
-            .collect();
-        (!slots.is_empty()).then(|| Arc::new(ArrivalFactSummary { guards: self.transaction_conditions.clone(), slots }))
-    }
-
-    /// 只在实际发布的 ITE 上接续到达事实。复杂分组中无法确认的选择关系继续按定义推导。
-    pub(crate) fn install_arrival_choices(
-        &mut self,
-        start: u32,
-        left: Option<&ArrivalFactSummary>,
-        right: Option<&ArrivalFactSummary>,
-    ) {
-        if left.is_none() && right.is_none() {
-            return;
-        }
-        let Some(prefix) = PathConditions::new(self) else { return };
-        let mut updates = Vec::new();
-        for raw in start..self.next_join_symbol() {
-            let output = Sym::from_u32(raw);
-            let Some(Exp::Ite(selector, first, second)) = prefix.definition(output) else {
-                continue;
-            };
-            for (side, (summary, operand)) in [(left, first), (right, second)].into_iter().enumerate() {
-                let (Some(summary), Exp::Var(symbol)) = (summary, operand.as_ref()) else {
-                    continue;
-                };
-                let Some(values) = summary.slots.get(symbol) else { continue };
-                let (arrival, ancestors) = summary.guards.split_last().unwrap();
-                let selected =
-                    if side == 0 { self.translate_exp(selector) } else { self.translate_exp(selector).mk_not() };
-                if self.translate_exp(arrival).z3_ast == selected.z3_ast {
-                    updates.push((output, side, ancestors.to_vec(), Arc::new(values.clone())));
-                }
-            }
-        }
-        let index = self.finite_prefix.as_mut().unwrap();
-        for (output, side, ancestors, values) in updates {
-            let choice = index
-                .joined_choices
-                .entry(output)
-                .or_insert_with(|| JoinedChoices { ancestors: ancestors.clone(), operands: [None, None] });
-            if choice.ancestors == ancestors {
-                choice.operands[side] = Some(values);
-            }
-        }
-    }
-
     fn with_choice_graph<T>(
         &self,
         prefix: &PathConditions<'_, B>,
         f: impl FnOnce(&mut Graph<'_, '_, 'ctx, B>) -> T,
     ) -> T {
-        if let Some(dag) = &self.choice_dag {
-            assert!(std::ptr::eq(dag.context, self.ctx));
-            let mut scopes = dag.scopes.borrow_mut();
-            let (guards, revision) = prefix.index.choice_revision();
-            let state = IncrementalChoiceDag::current(&mut scopes, guards, revision);
-            f(&mut Graph {
-                solver: self,
-                prefix,
-                state,
-                incremental: true,
-                width_bounds: false,
-                scalar_proof_assertions: None,
-            })
-        } else {
-            let mut state = ChoiceGraph::default();
-            f(&mut Graph {
-                solver: self,
-                prefix,
-                state: &mut state,
-                incremental: false,
-                width_bounds: false,
-                scalar_proof_assertions: None,
-            })
-        }
+        let mut state = ChoiceGraph::default();
+        f(&mut Graph { solver: self, prefix, state: &mut state, width_bounds: false, scalar_proof_assertions: None })
     }
 
     /// 若连忽略断言相关性所得的上界都满足消费者，便无需逐组证明可达性。
@@ -766,7 +564,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             solver: self,
             prefix,
             state: &mut state,
-            incremental: false,
             width_bounds: false,
             scalar_proof_assertions: Some(count),
         };
@@ -786,16 +583,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             remaining > 0
         });
         complete.then_some(output)
-    }
-
-    pub(super) fn choice_bounds(&self, prefix: &PathConditions<'_, B>, subject: &Formula) -> Bound {
-        let (Some(dag), Exp::Var(sym)) = (&self.choice_dag, subject) else {
-            return prefix.bounds(subject);
-        };
-        let mut scopes = dag.scopes.borrow_mut();
-        let (guards, revision) = prefix.index.choice_revision();
-        let state = IncrementalChoiceDag::current(&mut scopes, guards, revision);
-        state.bounds.entry(*sym).or_insert_with(|| prefix.bounds(subject)).clone()
     }
 
     /// 按产生目标值的输入重算活动守卫。只要一组赋值尚未被排除，就保留该值。
@@ -870,18 +657,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         #[cfg(test)]
         COMBINED_VALUES_CALLS.set(COMBINED_VALUES_CALLS.get() + 1);
         self.with_choice_graph(prefix, |graph| {
-            let witness = self.has_stashed_model();
-            if graph.incremental {
-                if let Some((_, _, values)) =
-                    graph.state.outputs.iter().find(|(key, certified, _)| key == exp && *certified == witness)
-                {
-                    let completed = values.iter().all(|(value, exact)| {
-                        let value = value.get(self.ctx);
-                        (skip_false && value.clone().structural_bool() == Some(false)) || accept(value, *exact)
-                    });
-                    return (!stopping()).then_some(completed);
-                }
-            }
             let root = graph.build_for_projection(exp, skip_false)?;
             if graph.width_bounds {
                 // 位宽补出的上界允许直接排除恒假的目标。只要还有候选，
@@ -889,14 +664,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let excluded = graph.visit(&root, None, |mut value, _, _, _| value.structural_bool() == Some(false));
                 return (!stopping()).then_some(excluded);
             }
-            let (reachable, fixed) = root.reachable_inputs();
-            if reachable.is_empty() && fixed.is_empty() && (graph.incremental || graph.state.inputs.is_empty()) {
+            let reachable = root.reachable_inputs();
+            if reachable.is_empty() && graph.state.inputs.is_empty() {
                 return None;
             }
-            let collect_outputs = graph.incremental && !skip_false;
             let batch_refutation = skip_false && self.ctx.has_unbounded_rewriting();
-            let mut outputs = Vec::new();
-            let stage1 = super::scalar::enabled() || graph.incremental;
+            let stage1 = super::scalar::enabled();
             // 先化简前件，互斥臂留下的整条断言无需翻译。兼容其它投影入口的原式缓存。
             let ordinary = prefix.ordinary_assertion_count();
             let mut cache = stage1.then(|| prefix.index.projection.borrow_mut());
@@ -945,16 +718,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 .collect();
             drop(active);
             drop(cache);
-            // 固定守卫同样要进入断言的依赖掩码，但在枚举栈中没有候选位置。
-            let fixed_base = graph.state.inputs.len();
-            let fixed_indices: HashMap<_, _> =
-                fixed.into_iter().enumerate().map(|(i, a)| (a, fixed_base + i)).collect();
-            let mut dependencies = rewrites::InputDependencies::new(
-                reachable
-                    .iter()
-                    .map(|&i| (i, graph.state.inputs[i].anchor.z3_ast))
-                    .chain(fixed_indices.iter().map(|(&anchor, &i)| (i, anchor))),
-            );
+            let mut dependencies =
+                rewrites::InputDependencies::new(reachable.iter().map(|&i| (i, graph.state.inputs[i].anchor.z3_ast)));
             // 原始定义也可能含有被 Z3 化简消去的锚点，须同时检查两个表达式图。
             let mut source_dependencies = None;
             let mut relevant_facts = Vec::new();
@@ -1004,7 +769,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let mut last_inputs = Vec::new();
             let mut candidate_dependencies = None;
             let mut subgraphs = rewrites::SubgraphRewrites::new(self.ctx);
-            let completed = graph.visit(&root, None, |value, stack, assignments, evaluated| {
+            let completed = graph.visit(&root, None, |value, stack, assignments, _| {
                 // 此组合已无法满足目标，路径约束只会继续缩小可行域。
                 if skip_false && value.clone().structural_bool() == Some(false) {
                     return true;
@@ -1020,11 +785,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     if let Some(sym) = input.symbol {
                         projected.insert(sym, Some(input.choices[next - 1].clone()));
                     }
-                    if let Some(previous) = anchors.iter().position(|&a| a == input.anchor.z3_ast) {
-                        if graph.incremental && values[previous] != assigned.z3_ast {
-                            return true;
-                        }
-                    }
                     anchors.push(input.anchor.z3_ast);
                     values.push(assigned.z3_ast);
                     if input.free {
@@ -1033,24 +793,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         bindings.push(input.anchor.get(self.ctx).mk_eq(assigned));
                     }
                 }
-                let mut indices: Vec<_> = stack.iter().map(|&(index, _)| index).collect();
-                let mut fixed_values = Vec::new();
-                for fixed in &evaluated.fixed {
-                    let anchor = fixed.anchor.z3_ast;
-                    let assigned = Ast::mk_bool(self.ctx, fixed.truth);
-                    if let Some(index) = anchors.iter().position(|&a| a == anchor) {
-                        if values[index] != assigned.z3_ast {
-                            return true;
-                        }
-                        continue;
-                    }
-                    indices.push(fixed_indices[&anchor]);
-                    anchors.push(anchor);
-                    values.push(assigned.z3_ast);
-                    free_replacements.push((anchor, assigned.z3_ast));
-                    projected.insert(fixed.sym, Some(Exp::Bool(fixed.truth)));
-                    fixed_values.push(assigned);
-                }
+                let indices: Vec<_> = stack.iter().map(|&(index, _)| index).collect();
                 let replacements: Vec<_> = anchors.iter().copied().zip(values.iter().copied()).collect();
                 let mut local_replacements = HashMap::new();
                 let rewrites = prefix.index.rewrites.for_assertion(true);
@@ -1230,26 +973,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 // 反证只需判断整体能否为假。合取共享守卫后再化简，每个共享子图只处理一次。
                 if possible && residual.structural_bool() != Some(false) {
                     let exact = exact || reuse_witness;
-                    if collect_outputs
-                        && !outputs
-                            .iter()
-                            .any(|(ast, cached): &(ChoiceAst, bool)| ast.z3_ast == value.z3_ast && *cached == exact)
-                    {
-                        outputs.push((ChoiceAst::keep(value.clone()), exact));
-                    }
                     return accept(value, exact);
                 }
                 true
             });
             if stopping() {
                 return None;
-            }
-            if collect_outputs && completed {
-                // 缓存容量只影响复用；全部可行候选仍交给调用方。
-                if graph.state.outputs.len() == 64 {
-                    graph.state.outputs.remove(0);
-                }
-                graph.state.outputs.push((exp.clone(), witness, outputs));
             }
             Some(completed)
         })

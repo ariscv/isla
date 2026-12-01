@@ -83,7 +83,12 @@ mod tests {
         assert_eq!(limits.path_merge.strategy, Some(MergeStrategy::Recursive));
         assert_eq!(limits.path_merge.ordered_events, Some(false));
         assert!(limits.path_merge.regions.is_none());
-        for args in [["--merge-strategy=bad"], ["--ordered-events=1"]] {
+        for args in [
+            ["--merge-strategy=bad"],
+            ["--ordered-events=1"],
+            ["--region-coi-query-slicing=true"],
+            ["--region-incremental-choice-dag=true"],
+        ] {
             assert!(cli(&mut limits, &args).is_err());
         }
     }
@@ -104,8 +109,6 @@ ordered_events = true
 max_merge_depth = 7
 merge_concrete_values = false
 finite_domain_enumeration = false
-incremental_choice_dag = true
-coi_query_slicing = true
 
 [path_merge.diagnostics]
 query_dump_sites = ["f@1", "g@2"]
@@ -125,8 +128,6 @@ query_dump_dir = "queries"
             "--region-max-merge-depth=7",
             "--merge-concrete-values=false",
             "--finite-domain-enumeration=false",
-            "--region-incremental-choice-dag=true",
-            "--region-coi-query-slicing=true",
             "--query-dump-sites=f@1,g@2",
             "--query-dump-dir=queries",
         ];
@@ -137,7 +138,7 @@ query_dump_dir = "queries"
         let solver = isla_lib::smt::SolverOptions::from_config(&actual);
         assert_eq!(solver, isla_lib::smt::SolverOptions::from_config(&expected));
         assert_eq!(solver.on_unknown, isla_lib::config::PathFailureAction::Dead);
-        assert!(solver.no_smt && solver.keep_bool_proofs && solver.incremental_choice_dag && solver.coi_query_slicing);
+        assert!(solver.no_smt && solver.keep_bool_proofs);
         assert!(!solver.bv_rewrite.enabled() && !solver.finite_domain_enumeration && solver.finite_domain_ground_eval);
     }
 
