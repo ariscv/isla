@@ -297,7 +297,17 @@ fn zstate_effect_fixture(zu) {
         assert_eq!(record["fragment"], 1);
     };
 
+    let reset = Instr::PrimopReset(
+        Loc::Id(RETURN),
+        Arc::new(|_, _, _| Ok(Val::Unit)),
+        primop::Effect::WritesState,
+        None,
+        info(),
+    );
     let mut remote = arm.clone();
+    let mut remote_body = deferred_write_program();
+    remote_body[remote.pc] = reset.clone();
+    remote.instrs = Box::leak(remote_body.into_boxed_slice());
     remote.region_execution.as_mut().unwrap().remote_cancel =
         Some(region_arm::Cancellation::new(Arc::new(AtomicBool::new(false)), None));
     check(region_merge::preflight(&mut remote, &state, &shared).unwrap_err(), "remote_arm_not_transferable", 2);
@@ -318,13 +328,6 @@ fn zstate_effect_fixture(zu) {
     solver.rollback_transaction(tx);
 
     let body = shared.functions[&function].2;
-    let reset = Instr::PrimopReset(
-        Loc::Id(RETURN),
-        Arc::new(|_, _, _| Ok(Val::Unit)),
-        primop::Effect::WritesState,
-        None,
-        info(),
-    );
     for (pc, instruction, subreason, primitive) in [
         (0, &body[0], "static_primitive", Some("print")),
         (1, &body[1], "static_primitive", Some("prerr_endline")),

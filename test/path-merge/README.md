@@ -71,6 +71,8 @@ python3 -m unittest discover -s test/path-merge
 | `excluded_inputs` | 列出 Sail 前提明确排除的有限输入。运行器仍求解这些输入，执行可达时直接 FAIL。 |
 | `status`、`reason` | 默认 `ready`。标 `todo` 或 `xfail` 时填写原因。 |
 
+访问事件按多重集合核对，保留每种事件的实参、返回值和次数。内存写按小端拆成字节，逐地址核对每个字节的写入序列。在顺序 RAM 模式下，还核对每次读取之前同址的写入次数。
+
 访存事件逐笔比较操作、地址、字节数、数据和属性。普通 RAM 的缺省属性为 unit 类型、无标签、非独占、非取指及 `default` 区域，其他访问可在规格里填写 `kind`、`tag`、`exclusive`、`ifetch`、`region`。旧式 `writes` 列表也会检出额外的 RAM 读或抽象调用。遇到抽象内存的读值时，把能决定该字节的自由量登记为输入。符号访存读值场景把高七位限制为零，将最低位作为输入。单臂读取场景检查 `x=1` 恰好有一笔读，`x=0` 的访存序列为空。四片段读寄存器场景检查四个路径组的每个可达输入都恰好读一次 `R`。[符号访存读值](scenarios/state-events/symbolic-memory-read.sail) · [单臂读取](scenarios/state-events/load-conditional.sail) · [四片段读寄存器](scenarios/join-grouping/four-register-reads.sail)
 
 在 `accesses` 中，用 `{ register = "R", data = "#b1" }` 登记读寄存器，用
@@ -203,7 +205,7 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 - [覆盖局部变量](scenarios/state-events/local-reassign.sail)
 - [两笔写的顺序相反](scenarios/state-events/memory-order.sail)
 - [交换独立寄存器的写序后合为一条](scenarios/state-events/register-order.sail)
-- [寄存器读与 RAM 读写交错](scenarios/state-events/register-ram-order.sail)
+- [两臂读回同一 RAM 初值并写入各自地址](scenarios/state-events/register-ram-order.sail)
 - [从两臂读取不同寄存器](scenarios/state-events/register-read.sail)
 - [同一寄存器接收两种值](scenarios/state-events/same-register-diff-value.sail)
 - [两种错误来源汇合并保留设备和故障状态](scenarios/state-events/shared-fault.sail)
@@ -277,7 +279,10 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 - [四轮“检查→写→读表”，任一轮检查失败即退出：每轮守卫精确包含前轮检查](scenarios/loops/round-guard-no-growth.sail)
 - [四个 arm 控制结构相同、只差写入常量：合并成一条，不拆](scenarios/loops/same-control-diff-data.sail)
 - [段数由地址低位决定：入口按段数拆开，出口再合并](scenarios/loops/split-count-then-remerge.sail)
-- [自由布尔形参可使循环一直继续](scenarios/loops/unbounded-symbolic-count.sail)
+- [逐轮写 RAM 并按位提前退出](scenarios/loops/loop-early-exit-ram.sail)
+- [提前退出与第三轮寄存器写入](scenarios/loops/loop-early-exit-late-write.sail)
+- [循环退出后共用 RAM 回读尾段](scenarios/loops/loop-exit-ram-tail.sail)
+- [逐轮写后读与寄存器后态](scenarios/loops/loop-register-readback.sail)
 - [同一界限下，while 可零轮而 repeat 先执行一轮](scenarios/loops/while-zero-repeat-first.sail)
 
 [符号模式和整数位宽的开关对照](../../agents/path_merge_scenarios_20261119/review-satp.md) · [property 的内层合并索引与独立运行命令](../property/README-nested-merge.md)

@@ -108,7 +108,6 @@ speculative_reject_reasons! {
 pub(crate) enum StateEffectReason {
     OpaqueRangeOverlap,
     MissingRamVersion,
-    CustomRegion,
     RemoteArmNotTransferable,
     LoopMemoryWrite,
 }
