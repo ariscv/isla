@@ -436,3 +436,33 @@ fn nested_loop_keeps_all_guarded_candidates_for_exit_validation() {
     assert_eq!((candidates[1].value.clone(), &candidates[1].guard), (Val::I64(4), &Not(Box::new(Var(flag)))));
     solver.rollback_transaction(root);
 }
+
+#[test]
+fn equal_iteration_group_preserves_every_guard_at_logarithmic_depth() {
+    let mut frame = segment_boundary_frame(Sym::from_u32(1));
+    let index = Name::from_u32(101);
+    let end = Name::from_u32(102);
+    frame.vars_mut().insert(index, UVal::Init(Val::I64(0)));
+    frame.vars_mut().insert(end, UVal::Init(Val::I64(0)));
+    let combinations: Vec<_> = (0..65)
+        .map(|i| Candidate {
+            value: Val::Vector(vec![Val::I64(i.into()), Val::I64(i.into())]),
+            guard: Var(Sym::from_u32(i)),
+            choices: HashMap::new(),
+        })
+        .collect();
+    let shape = EntryIterations { index, end, step: None };
+    let (_, groups) = group_entry_iterations(&shape, &frame, [index, end].into(), &combinations).unwrap();
+    assert_eq!(groups.len(), 1);
+    let mut leaves = Vec::new();
+    let mut pending = vec![(&groups[0].guard, 0)];
+    while let Some((guard, depth)) = pending.pop() {
+        assert!(depth <= 7, "65 个组合的析取超过七层");
+        match guard {
+            Var(sym) => leaves.push(sym.as_u32()),
+            Or(left, right) => pending.extend([(right.as_ref(), depth + 1), (left.as_ref(), depth + 1)]),
+            _ => panic!("组守卫应为源守卫的析取"),
+        }
+    }
+    assert_eq!(leaves, (0..65).collect::<Vec<_>>());
+}
