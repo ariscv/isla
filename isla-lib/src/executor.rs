@@ -306,6 +306,40 @@ fn fix_index_length<B: BV>(i: Sym, from: u32, to: u32, solver: &mut Solver<B>, i
     }
 }
 
+/// 检查未截断的寄存器下标。区域出口须在原到达条件下排除越界输入。
+fn check_register_index<B: BV>(
+    index: Sym,
+    width: u32,
+    count: usize,
+    operation: &'static str,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<(), ExecError> {
+    use smtlib::Exp::*;
+    if (width < 128 && (1u128 << width) <= count as u128)
+        || solver.structural_unsigned_upper(index).is_some_and(|upper| upper < count as u128)
+    {
+        return Ok(());
+    }
+    let limit = smtlib::bits64(count as u64, width);
+    let in_bounds = Bvult(Box::new(Var(index)), Box::new(limit.clone()));
+    if solver.defer_safety_check(&in_bounds, true, "register_index_obligation", info) {
+        return Ok(());
+    }
+    let in_bounds_sat =
+        solver.check_candidate_sat_with(&in_bounds, info).map(|result| result.is_sat()).transpose()?.unwrap_or(true);
+    let out_of_bounds = Bvuge(Box::new(Var(index)), Box::new(limit));
+    let out_of_bounds_sat =
+        !solver.no_smt_safety(&in_bounds, info) && !solver.check_sat_with(&out_of_bounds, info).is_unsat()?;
+    if in_bounds_sat && out_of_bounds_sat {
+        return Err(ExecError::SymbolicLength(operation, info));
+    }
+    if !in_bounds_sat {
+        return Err(ExecError::Type(format!("{operation} invalid index"), info));
+    }
+    Ok(())
+}
+
 fn read_register_from_vector<'ir, B: BV>(
     n: Val<B>,
     regs_vector: Val<B>,
@@ -367,47 +401,10 @@ fn read_register_from_vector<'ir, B: BV>(
         }
         Val::Symbolic(v) => {
             if let Some(len) = solver.length(v) {
+                check_register_index(v, len, regs.len(), "read_register_from_vector", solver, info)?;
                 if regs.len() == 1 {
-                    let zero = Eq(Box::new(Var(v)), Box::new(primop::smt_zeros(i128::from(len))));
-                    let nonzero = Neq(Box::new(Var(v)), Box::new(primop::smt_zeros(i128::from(len))));
-                    if !solver.no_smt_safety(&zero, info) {
-                        let zero_sat = !solver.check_sat_with(&zero, info).is_unsat()?;
-                        let nonzero_sat = !solver.check_sat_with(&nonzero, info).is_unsat()?;
-                        if zero_sat && nonzero_sat {
-                            return Err(ExecError::SymbolicLength("read_register_from_vector", info));
-                        }
-                        if !zero_sat {
-                            return Err(ExecError::Type(invalid_index_argument.to_string(), info));
-                        }
-                    }
                     ConcreteIndex(0)
                 } else {
-                    // 必须先按原始位宽检查边界，防止截断高位后访问错误寄存器。
-                    if !(len < 128 && (1u128 << len) <= regs.len() as u128) {
-                        let limit = smtlib::bits64(regs.len() as u64, len);
-                        let in_bounds = Bvult(Box::new(Var(v)), Box::new(limit.clone()));
-                        if solver.region_queries_deferred() {
-                            // 区域内不能用 general 查询判定范围；把原始位宽的安全条件登记为
-                            // 出口义务。defer_safety_check 同时在当前路径假设该条件，使随后
-                            // 的截断和 31 路 ITE 与普通路径相同；出口不能证明时区域仍会拒绝。
-                            assert!(solver.defer_safety_check(&in_bounds, true, "register_index_obligation", info));
-                        } else {
-                            let out_of_bounds = Bvuge(Box::new(Var(v)), Box::new(limit));
-                            let in_bounds_sat = solver
-                                .check_candidate_sat_with(&in_bounds, info)
-                                .map(|result| result.is_sat())
-                                .transpose()?
-                                .unwrap_or(true);
-                            let out_of_bounds_sat = !solver.no_smt_safety(&in_bounds, info)
-                                && !solver.check_sat_with(&out_of_bounds, info).is_unsat()?;
-                            if in_bounds_sat && out_of_bounds_sat {
-                                return Err(ExecError::SymbolicLength("read_register_from_vector", info));
-                            }
-                            if !in_bounds_sat {
-                                return Err(ExecError::Type(invalid_index_argument.to_string(), info));
-                            }
-                        }
-                    }
                     let v = fix_index_length(v, len, rib, solver, info);
                     SymbolicIndex(v)
                 }
@@ -572,42 +569,10 @@ fn write_register_from_vector<'ir, B: BV>(
         }
         Val::Symbolic(v) => {
             if let Some(len) = solver.length(v) {
+                check_register_index(v, len, regs.len(), "write_register_from_vector", solver, info)?;
                 if regs.len() == 1 {
-                    let zero = Eq(Box::new(Var(v)), Box::new(primop::smt_zeros(i128::from(len))));
-                    let nonzero = Neq(Box::new(Var(v)), Box::new(primop::smt_zeros(i128::from(len))));
-                    if !solver.no_smt_safety(&zero, info) {
-                        let zero_sat = !solver.check_sat_with(&zero, info).is_unsat()?;
-                        let nonzero_sat = !solver.check_sat_with(&nonzero, info).is_unsat()?;
-                        if zero_sat && nonzero_sat {
-                            return Err(ExecError::SymbolicLength("write_register_from_vector", info));
-                        }
-                        if !zero_sat {
-                            return Err(ExecError::Type(invalid_index_argument.to_string(), info));
-                        }
-                    }
                     ConcreteIndex(0)
                 } else {
-                    // 必须先按原始值域检查边界，防止截断高位后访问错误寄存器。
-                    let in_range = (len < 128 && (1u128 << len) <= regs.len() as u128)
-                        || solver.structural_unsigned_upper(v).is_some_and(|upper| upper < regs.len() as u128);
-                    if !in_range {
-                        let limit = smtlib::bits64(regs.len() as u64, len);
-                        let in_bounds = Bvult(Box::new(Var(v)), Box::new(limit.clone()));
-                        let out_of_bounds = Bvuge(Box::new(Var(v)), Box::new(limit));
-                        let in_bounds_sat = solver
-                            .check_candidate_sat_with(&in_bounds, info)
-                            .map(|result| result.is_sat())
-                            .transpose()?
-                            .unwrap_or(true);
-                        let out_of_bounds_sat = !solver.no_smt_safety(&in_bounds, info)
-                            && !solver.check_sat_with(&out_of_bounds, info).is_unsat()?;
-                        if in_bounds_sat && out_of_bounds_sat {
-                            return Err(ExecError::SymbolicLength("write_register_from_vector", info));
-                        }
-                        if !in_bounds_sat {
-                            return Err(ExecError::Type(invalid_index_argument.to_string(), info));
-                        }
-                    }
                     let v = fix_index_length(v, len, rib, solver, info);
                     SymbolicIndex(v)
                 }
@@ -7755,6 +7720,58 @@ mod tests {
                 assert_eq!(solver.check_sat(info), SmtResult::Sat);
                 assert_eq!(Model::new(&solver).get_val(&value).unwrap(), Val::Bits(B64::new(expected, 8)));
                 solver.rollback_transaction(branch);
+            }
+        }
+
+        #[test]
+        fn write_register_vector_deferred_bounds_and_selected_update() {
+            for upper in [30, 32] {
+                crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+                let ctx = Context::new(Config::new());
+                let mut solver = Solver::<B64>::new(&ctx);
+                let shared = empty_shared_state();
+                let mut frame = make_frame(vec![Instr::End]);
+                let info = info();
+                let index = solver.declare_const(smtlib::Ty::BitVec(8), info);
+                let regs: Vec<_> = (0..31).map(|i| test_name(100 + i)).collect();
+                for reg in &regs {
+                    frame.regs_mut().insert(*reg, false, UVal::Init(Val::Bits(B64::new(0, 8))));
+                }
+                solver
+                    .assert(smtlib::Exp::Bvule(Box::new(smtlib::Exp::Var(index)), Box::new(smtlib::bits64(upper, 8))));
+                let transaction = solver.start_transaction();
+                solver.with_deferred_region_queries(|solver| {
+                    crate::smt::reset_test_mandatory_query_count();
+                    write_register_from_vector(
+                        Val::Symbolic(index),
+                        Val::Bits(B64::new(1, 8)),
+                        Val::Vector(regs.iter().copied().map(Val::Ref).collect()),
+                        cost::make_mut(&mut frame.local_state),
+                        &shared,
+                        solver,
+                        info,
+                    )
+                    .unwrap();
+                    assert_eq!(crate::smt::test_mandatory_query_count(), 0);
+                    assert_eq!(
+                        solver.check_deferred_assertions(info),
+                        Some(if upper == 30 { SmtResult::Unsat } else { SmtResult::Sat })
+                    );
+                });
+                if upper == 30 {
+                    solver.commit_transaction();
+                    solver.assert_eq(smtlib::Exp::Var(index), smtlib::bits64(30, 8));
+                    assert_eq!(solver.check_sat(info), SmtResult::Sat);
+                    for (i, reg) in regs.into_iter().enumerate() {
+                        let val = frame.regs_mut().get(reg, &shared, &mut solver, info).unwrap().unwrap().clone();
+                        assert_eq!(
+                            Model::new(&solver).get_val(&val).unwrap(),
+                            Val::Bits(B64::new(u64::from(i == 30), 8))
+                        );
+                    }
+                } else {
+                    solver.rollback_transaction(transaction);
+                }
             }
         }
 
