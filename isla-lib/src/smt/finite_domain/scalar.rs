@@ -248,77 +248,125 @@ impl ArmFacts {
 
     fn guard_truth<B: BV>(&mut self, guard: &Exp<Sym>, prefix: &PathConditions<'_, B>) -> Option<bool> {
         use Exp::*;
-        match guard {
-            Bool(value) => Some(*value),
-            Var(sym) => {
-                if let Some(Bool(truth)) = self.guards.constants.get(sym) {
-                    return Some(*truth);
+        enum Step<'a> {
+            Visit(&'a Exp<Sym>),
+            Cache(Sym),
+            Negate,
+            Right(bool, &'a Exp<Sym>),
+            Combine(bool, Option<bool>),
+        }
+        let mut pending = vec![Step::Visit(guard)];
+        let mut result = None;
+        while let Some(step) = pending.pop() {
+            result = match step {
+                Step::Cache(sym) => {
+                    self.guard_truths.insert(sym, result);
+                    result
                 }
-                if let Some(&truth) = self.guard_truths.get(sym) {
-                    return truth;
+                Step::Negate => result.map(|value: bool| !value),
+                Step::Right(decisive, right) => {
+                    if result != Some(decisive) {
+                        pending.push(Step::Combine(decisive, result));
+                        pending.push(Step::Visit(right));
+                    }
+                    continue;
                 }
-                let truth = prefix
-                    .definition(*sym)
-                    .or_else(|| prefix.guard_abbreviation(*sym))
-                    .and_then(|definition| self.guard_truth(definition, prefix));
-                self.guard_truths.insert(*sym, truth);
-                truth
-            }
-            Eq(left, right) | Neq(left, right) => {
-                let bits = |exp: &Exp<Sym>| {
-                    if let Var(sym) = exp {
-                        if let Some(value) = self.guards.constants.get(sym) {
-                            return constant(value);
+                Step::Combine(decisive, left) => {
+                    if result == Some(decisive) || left == result {
+                        result
+                    } else {
+                        None
+                    }
+                }
+                Step::Visit(exp) => match exp {
+                    Bool(value) => Some(*value),
+                    Var(sym) => {
+                        if let Some(Bool(truth)) = self.guards.constants.get(sym) {
+                            Some(*truth)
+                        } else if let Some(&truth) = self.guard_truths.get(sym) {
+                            truth
+                        } else {
+                            pending.push(Step::Cache(*sym));
+                            if let Some(def) = prefix.definition(*sym).or_else(|| prefix.guard_abbreviation(*sym)) {
+                                pending.push(Step::Visit(def));
+                            }
+                            None
                         }
                     }
-                    constant(resolve(exp, prefix))
-                };
-                Some((bits(left.as_ref())? == bits(right.as_ref())?) == matches!(guard, Eq(..)))
-            }
-            Not(inner) => self.guard_truth(inner, prefix).map(|truth| !truth),
-            And(left, right) | Or(left, right) => {
-                let decisive = matches!(guard, Or(..));
-                let left = self.guard_truth(left, prefix);
-                if left == Some(decisive) {
-                    return left;
-                }
-                let right = self.guard_truth(right, prefix);
-                if right == Some(decisive) || left == right {
-                    right
-                } else {
-                    None
-                }
-            }
-            _ => None,
+                    Eq(left, right) | Neq(left, right) => {
+                        let bits = |exp: &Exp<Sym>| {
+                            if let Var(sym) = exp {
+                                if let Some(value) = self.guards.constants.get(sym) {
+                                    return constant(value);
+                                }
+                            }
+                            constant(resolve(exp, prefix))
+                        };
+                        bits(left).zip(bits(right)).map(|(a, b)| (a == b) == matches!(exp, Eq(..)))
+                    }
+                    Not(inner) => {
+                        pending.extend([Step::Negate, Step::Visit(inner)]);
+                        continue;
+                    }
+                    And(left, right) | Or(left, right) => {
+                        pending.extend([Step::Right(matches!(exp, Or(..)), right), Step::Visit(left)]);
+                        continue;
+                    }
+                    _ => None,
+                },
+            };
         }
+        result
     }
 
     fn guard_remainder<'a, B: BV>(&mut self, guard: &'a Exp<Sym>, prefix: &PathConditions<'_, B>) -> Cow<'a, Exp<Sym>> {
         use Exp::*;
-        match guard {
-            Not(inner) => match self.guard_remainder(inner, prefix) {
-                Cow::Owned(Bool(truth)) => Cow::Owned(Bool(!truth)),
-                Cow::Owned(inner) => Cow::Owned(Not(Box::new(inner))),
-                Cow::Borrowed(_) => Cow::Borrowed(guard),
-            },
-            And(left, right) => {
-                let left = self.guard_remainder(left, prefix);
-                if matches!(left.as_ref(), Bool(false)) {
-                    return Cow::Owned(Bool(false));
-                }
-                let right = self.guard_remainder(right, prefix);
-                match (left.as_ref(), right.as_ref()) {
-                    (_, Bool(false)) => Cow::Owned(Bool(false)),
-                    (Bool(true), _) => Cow::Owned(right.into_owned()),
-                    (_, Bool(true)) => Cow::Owned(left.into_owned()),
-                    _ if matches!(left, Cow::Owned(_)) || matches!(right, Cow::Owned(_)) => {
-                        Cow::Owned(And(Box::new(left.into_owned()), Box::new(right.into_owned())))
-                    }
-                    _ => Cow::Borrowed(guard),
-                }
-            }
-            _ => self.guard_truth(guard, prefix).map_or(Cow::Borrowed(guard), |truth| Cow::Owned(Bool(truth))),
+        enum Step<'a> {
+            Visit(&'a Exp<Sym>),
+            Negate(&'a Exp<Sym>),
+            Right(&'a Exp<Sym>, &'a Exp<Sym>),
+            Combine(&'a Exp<Sym>, Cow<'a, Exp<Sym>>),
         }
+        let mut pending = vec![Step::Visit(guard)];
+        let mut result = Cow::Borrowed(guard);
+        while let Some(step) = pending.pop() {
+            result = match step {
+                Step::Visit(exp) => match exp {
+                    Not(inner) => {
+                        pending.extend([Step::Negate(exp), Step::Visit(inner)]);
+                        continue;
+                    }
+                    And(left, right) => {
+                        pending.extend([Step::Right(exp, right), Step::Visit(left)]);
+                        continue;
+                    }
+                    _ => self.guard_truth(exp, prefix).map_or(Cow::Borrowed(exp), |truth| Cow::Owned(Bool(truth))),
+                },
+                Step::Negate(exp) => match result {
+                    Cow::Owned(Bool(truth)) => Cow::Owned(Bool(!truth)),
+                    Cow::Owned(inner) => Cow::Owned(Not(Box::new(inner))),
+                    Cow::Borrowed(_) => Cow::Borrowed(exp),
+                },
+                Step::Right(exp, right) => {
+                    if matches!(result.as_ref(), Bool(false)) {
+                        Cow::Owned(Bool(false))
+                    } else {
+                        pending.extend([Step::Combine(exp, result), Step::Visit(right)]);
+                        Cow::Borrowed(right)
+                    }
+                }
+                Step::Combine(exp, left) => match (left.as_ref(), result.as_ref()) {
+                    (_, Bool(false)) => Cow::Owned(Bool(false)),
+                    (Bool(true), _) => Cow::Owned(result.into_owned()),
+                    (_, Bool(true)) => Cow::Owned(left.into_owned()),
+                    _ if matches!(left, Cow::Owned(_)) || matches!(result, Cow::Owned(_)) => {
+                        Cow::Owned(And(Box::new(left.into_owned()), Box::new(result.into_owned())))
+                    }
+                    _ => Cow::Borrowed(exp),
+                },
+            }
+        }
+        result
     }
 
     fn update<B: BV>(&mut self, solver: &Solver<B>, prefix: &PathConditions<'_, B>) {
@@ -359,27 +407,41 @@ impl ArmFacts {
     fn evaluate<B: BV>(&self, exp: &Exp<Sym>, solver: &Solver<B>) -> Result<Exp<Sym>, Option<Sym>> {
         use Exp::*;
         let known = |s: &Sym| self.derived.get(s).ok_or(Some(*s))?.clone().ok_or(None);
-        match exp {
-            Bool(_) | Bits(_) | Bits64(_) | Enum(_) => Ok(exp.clone()),
-            Var(sym) => known(sym),
-            Ite(g, a, b) => match self.evaluate(g, solver)? {
-                Bool(g) => self.evaluate(if g { a } else { b }, solver),
-                _ => Err(None),
-            },
-            Eq(..) | Neq(..) | And(..) | Or(..) | Not(..) | Bvadd(..) | Bvsub(..) | Bvmul(..) | Bvshl(..)
-            | Bvand(..) | Bvor(..) | Bvlshr(..) | Bvashr(..) | Bvxor(..) | Bvneg(..) | Bvnot(..) | SignExtend(..)
-            | ZeroExtend(..) | Extract(..) | Concat(..) | Bvult(..) | Bvule(..) | Bvugt(..) | Bvuge(..) | Bvslt(..)
-            | Bvsle(..) | Bvsgt(..) | Bvsge(..) => {
-                let value = exp.map_var(&mut |s| known(s))?;
-                if solver.ctx.has_unbounded_rewriting() && solver.ctx.solver_options.finite_domain_ground_eval {
-                    if let Some(concrete) = ground::eval_projected(&value, |_| None) {
-                        return Ok(concrete);
-                    }
+        let mut current = exp;
+        let mut choices = Vec::new();
+        loop {
+            let value = match current {
+                Bool(_) | Bits(_) | Bits64(_) | Enum(_) => current.clone(),
+                Var(sym) => known(sym)?,
+                Ite(guard, yes, no) => {
+                    choices.push((yes.as_ref(), no.as_ref()));
+                    current = guard;
+                    continue;
                 }
-                let mut ast = solver.translate_exp(&value);
-                ast.finite_bits().or_else(|| ast.structural_bool().map(Bool)).ok_or(None)
-            }
-            _ => Err(None),
+                Eq(..) | Neq(..) | And(..) | Or(..) | Not(..) | Bvadd(..) | Bvsub(..) | Bvmul(..) | Bvshl(..)
+                | Bvand(..) | Bvor(..) | Bvlshr(..) | Bvashr(..) | Bvxor(..) | Bvneg(..) | Bvnot(..)
+                | SignExtend(..) | ZeroExtend(..) | Extract(..) | Concat(..) | Bvult(..) | Bvule(..) | Bvugt(..)
+                | Bvuge(..) | Bvslt(..) | Bvsle(..) | Bvsgt(..) | Bvsge(..) => {
+                    let value = current.map_var(&mut |s| known(s))?;
+                    let concrete = if solver.ctx.has_unbounded_rewriting()
+                        && solver.ctx.solver_options.finite_domain_ground_eval
+                    {
+                        ground::eval_projected(&value, |_| None)
+                    } else {
+                        None
+                    };
+                    concrete
+                        .or_else(|| {
+                            let mut ast = solver.translate_exp(&value);
+                            ast.finite_bits().or_else(|| ast.structural_bool().map(Bool))
+                        })
+                        .ok_or(None)?
+                }
+                _ => return Err(None),
+            };
+            let Some((yes, no)) = choices.pop() else { return Ok(value) };
+            let Bool(truth) = value else { return Err(None) };
+            current = if truth { yes } else { no };
         }
     }
 }
@@ -822,4 +884,27 @@ impl ScalarLayout {
             _ => None,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn deep_scalar_guards_and_choices_retain_short_circuit_semantics() {
+    configure_tastic(Tactic::Qfaufbv);
+    use Exp::*;
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<crate::bitvector::b64::B64>::new(&ctx);
+    let sym = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+    let prefix = PathConditions::new(&solver).unwrap();
+    let mut facts = ArmFacts::default();
+    let mut disjunction = Bool(false);
+    let mut conjunction = Var(sym);
+    let mut choice = Bool(true);
+    for _ in 0..10_001 {
+        disjunction = Or(Box::new(disjunction), Box::new(Bool(false)));
+        conjunction = And(Box::new(conjunction), Box::new(Bool(true)));
+        choice = Ite(Box::new(choice), Box::new(Bool(true)), Box::new(Var(sym)));
+    }
+    assert_eq!(facts.guard_truth(&disjunction, &prefix), Some(false));
+    assert_eq!(facts.guard_remainder(&conjunction, &prefix).as_ref(), &Var(sym));
+    assert_eq!(facts.evaluate(&choice, &solver), Ok(Bool(true)));
 }
