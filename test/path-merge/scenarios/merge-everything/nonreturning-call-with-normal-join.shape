@@ -1,0 +1,3 @@
+(declare-const path_x (_ BitVec 2))
+(distinct path_x #b11)
+(= path_x #b11)

@@ -1,13 +1,13 @@
 // --- TOML
 // title = "活臂写入一或两字节"
-// intent = "按 y 写入 0xA1 或 0xB2A1，x=0 无访存。带守卫的写宽在消费处处理并回到一个尾段。"
+// intent = "按 y 写入 0xA1 或 0xB2A1，x=0 无访存。两套配置均在写入后汇合。"
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
 // tail_function = "finish"
 // tail_function_calls = { off = 3, merged = 1 }
 // sequential_ram = true
-// expect_rejections = [{ reason = "RetryOperand", subreason = "WriteWidth", count = 0 }]
+// expect_rejections = [{ reason = "RetryOperand", subreason = "WriteWidth", count = 0 }, { reason = "UnknownDeferredMode", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x00" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#x00" }, accesses = [] },
@@ -15,6 +15,7 @@
 //   { input = [1, 1], values = { out_value = "#x01" }, accesses = [{ address = "0x1000", bytes = 2, data = "0xb2a1", operation = "write" }] },
 // ]
 // ---
+// 此前记录宽度消费点的拒绝。先在活臂按写宽处理，再与不写的一臂汇合。
 default Order dec
 $include <prelude.sail>
 

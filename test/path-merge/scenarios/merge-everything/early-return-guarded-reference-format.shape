@@ -1,0 +1,4 @@
+(declare-const path_x (_ BitVec 2))
+(declare-const path_y (_ BitVec 1))
+(declare-const path_v (_ BitVec 1))
+true

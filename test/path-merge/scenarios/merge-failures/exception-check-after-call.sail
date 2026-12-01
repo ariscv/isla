@@ -1,16 +1,24 @@
 // --- TOML
 // title = "调用后的异常检查"
-// intent = "x=1 抛 E(0xE1)，x=0 继续，公共尾段只接受正常返回，推演先在被调函数内遇到异常占位返回。"
+// # 调用内因携带异常的 Arbitrary 拒绝。合并区域应保留异常并传播到调用方。
+// intent = "x=1 将 E(0xE1) 交付为未捕获异常，公共尾段只接受 x=0 的正常返回。"
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 1
 // expect_paths_merged = 1
 // tail_function = "finish"
 // tail_function_calls = { off = 1, merged = 1 }
-// expect_rejections = [{ reason = "ExceptionCheck", count = 0 }, { reason = "Arbitrary", function = "maybe", pc = 16, handling = "rejected", count = 1 }]
+// expect_rejections = [{ reason = "ExceptionCheck", count = 0 }, { reason = "Arbitrary", count = 0 }]
+// expect_root_rejections = 0
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1" }, accesses = [] },
 //   { input = [1], values = { out_value = "#x00" }, accesses = [], exception = { constructor = "E", payload = "#xe1" } },
 // ]
+// [[capability_xfails]]
+// mode = "recursive"
+// checks = { "expect_rejections.2" = "异常占位返回仍触发 Arbitrary", expect_root_rejections = "根区域拒绝后退回普通执行" }
+// [[capability_xfails]]
+// mode = "flat"
+// checks = { "expect_rejections.2" = "异常占位返回仍触发 Arbitrary", expect_root_rejections = "根区域拒绝后退回普通执行" }
 // ---
 default Order dec
 $include <prelude.sail>

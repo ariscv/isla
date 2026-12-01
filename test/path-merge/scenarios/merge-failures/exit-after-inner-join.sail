@@ -1,18 +1,26 @@
 // --- TOML
 // title = "汇合内层分支后退出"
-// intent = "x=1 臂由 y 决定退出前的寄存器值，x=0 进入公共尾段。"
+// # 内层前缀已汇合，随后仍因 Exit 拒绝。合并区域应保留前缀并直接交付退出叶。
+// intent = "x=1 保留内层按 y 选择的退出前写入。x=0 正常进入公共尾段。"
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 1
 // expect_paths_merged = 1
 // tail_function = "finish"
 // tail_function_calls = { off = 1, merged = 1 }
-// expect_rejections = [{ reason = "Exit", function = "prop", pc = 31, handling = "partial_commit_prefix", count = 1 }]
+// expect_rejections = [{ reason = "Exit", count = 0 }]
+// expect_root_rejections = 0
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xa1" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#xa1" }, accesses = [] },
 //   { input = [1, 0], values = { out_value = "#xb2" }, accesses = [], terminal = "exit" },
 //   { input = [1, 1], values = { out_value = "#xc3" }, accesses = [], terminal = "exit" },
 // ]
+// [[capability_xfails]]
+// mode = "recursive"
+// checks = { "expect_rejections.1" = "交付已汇合前缀后，仍记录 Exit 拒绝" }
+// [[capability_xfails]]
+// mode = "flat"
+// checks = { "expect_rejections.1" = "交付已汇合前缀后，仍记录 Exit 拒绝" }
 // ---
 default Order dec
 $include <prelude.sail>

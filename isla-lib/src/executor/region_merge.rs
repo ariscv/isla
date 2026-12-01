@@ -918,8 +918,7 @@ pub(super) fn defer_joined_ctor_branch<'ir, B: BV>(
         return false;
     }
     let limits = state.execution_limits.as_ref().expect("区域准入须有执行配置");
-    let summaries =
-        state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, limits.region_global_state));
+    let summaries = state.effect_summaries(shared);
     region(frame, shared, summaries, limits.region_loop_analysis).is_ok_and(|region| {
         !region.has_back_edge
             && region.kind == RegionKind::Reconvergent

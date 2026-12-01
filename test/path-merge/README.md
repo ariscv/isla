@@ -64,6 +64,7 @@ python3 -m unittest discover -s test/path-merge
 | `merge_concrete_values` | 省略时使用执行器缺省值。内层不兼容和最少路径场景显式关闭，保留不同字符串造成的状态不兼容。 |
 | `expect_local_rejection` | 递归和平铺模式均须观察到指定枚举原因的内层区域拒绝。通过 property 共用的 `--merge-diagnostics detail` 读取拒绝诊断。 |
 | `expect_rejections` | 在合并模式核对拒绝次数，按 `rejection_id` 去重。每项填写 `reason` 和 `count`，正次数还须填写 `function` 和 `pc`。可指定 `subreason`、诊断 `stage`、`handling` 或 `profile`。省略站点的零次数断言覆盖该个原因在整个场景的出现次数。处理方式可匹配根区域的结果（如 `rejected`）或日志事件（如 `partial_commit_prefix`）。 |
+| `expect_root_rejections` | 在合并模式核对整根区域被拒绝、退回普通执行的次数。运行器要求最终诊断快照，并配对根区域的起始与终结记录。执行计数确认没有区域尝试时，根区域拒绝次数为零。仅终结结果为 `rejected` 的尝试计数。 |
 | `expect_prefix_rejection` | 支持 `UnknownDeferredMode`。递归和平铺都启用延后检查和前缀提交，验证指定拒绝后的固化诊断、完成路径中的合并记录及失败点之前的区域运行次数。 |
 | `expect_native_checks` | 在 recursive 和 flat 中核对指定源码行的原生 Z3 查询次数。填写从 1 开始的 `line` 和非负 `count`。运行器开启查询诊断，并要求记录完整。 |
 | `path_merge` | 逐项覆盖两套配置的标量选项。`enabled` 和 `strategy` 由运行模式指定。 |
@@ -105,7 +106,25 @@ bitvector = 64
 checks = { loop_entries = "循环次数实参仍为符号值" }
 ```
 
-其他可登记的检查项包括 `expect_paths`、已有守卫规格的 `shape`、`tail_function` 和表中的直接观测字段。有限执行场景的 `off` 必须通过。任一未登记的断言失败、语义差异、观测缺失或工具故障使该格 FAIL。已登记的检查转为通过时，该格为 XPASS，即便另一项已登记的检查仍有缺口。若两种合并策略仅因已登记且实测命中的叶数差距得到不同分组，各自按所在格的断言判断。
+循环场景可登记的检查项还包括 `expect_paths`、已有守卫规格的 `shape`、`tail_function` 和表中的直接观测字段。有限循环场景的 `off` 必须通过。任一未登记的断言失败、语义差异、观测缺失或工具故障使该格 FAIL。已登记的检查转为通过时，该格为 XPASS，即便另一项已登记的检查仍有缺口。若两种合并策略仅因已登记且实测命中的叶数差距得到不同分组，各自按所在格的断言判断。
+
+### 合并能力观测
+
+`merge-everything` 和使用 `capability_xfails` 的其他非循环场景要求完整的 `expected_outcomes`。逐输入规格核对所有生效的 RAM 读写。`merge-everything` 缺省按多重集合比较 RAM 读写。形状文件包括正常完成路径和显式退出、断言失败等独立终态的守卫。`expect_paths_unmerged` 与 `expect_paths_merged` 只数正常完成路径。
+
+只有该格的编译、执行、观测与逐输入语义核对均通过时，以下差距才可登记为 XFAIL。
+
+| 检查项 | 判据 |
+| --- | --- |
+| `expect_paths` | 完成路径数。 |
+| `shape` | 该格的显式守卫规格。 |
+| `tail_function` | 指定续接函数的实际进入次数，包括试探中已执行的调用。 |
+| `expect_rejections.N` | `expect_rejections` 中从 1 开始编号的第 N 条。该项须适用于目标格的配置。 |
+| `expect_root_rejections` | 整根区域拒绝次数。 |
+
+例如，`checks = { expect_paths = "提前返回的两臂仍分别交付", "expect_rejections.1" = "两臂仍未找到汇合点" }` 登记两个独立差距。`merge-everything` 的 `off` 格也可登记路径数、守卫形状和续接次数，只要逐输入语义通过，就能继续与合并模式对照。某格实际差距全部消失后自动转为 PASS。
+
+拒绝明细达到输出上限时，按一级原因核对零次的规格仍需完整证据。运行器以保留的拒绝明细和根区域终结记录恢复事件编号，并要求按子原因去重后的计数与最终快照一致。带站点、阶段、处理方式或子原因的规格要求完整明细。
 
 ## 路径 JSON
 
@@ -129,12 +148,12 @@ checks = { loop_entries = "循环次数实参仍为符号值" }
 | PASS | 性质、观测、路径数和适用的守卫断言均通过。 |
 | FAIL | 编译、执行、求解、语义、两策略分组一致性或普通场景断言失败。 |
 | XFAIL | 场景格只在标记的能力检查上失败。既有场景的标记适用于合并模式的路径数或形状。 |
-| XPASS | 标记的能力检查已通过。循环场景按检查项检测，其余场景核对整个合并模式。 |
+| XPASS | 循环场景的已标记检查通过，或者使用旧式 `status = "xfail"` 的整个合并模式通过。 |
 | TODO | 仅显示原因，跳过编译和执行。 |
 
 整次运行存在 FAIL 或 XPASS 时退出 1。入口参数或必需工具文件有误时退出 2。Markdown 可用于逐场景审阅，其中包含源码、预期、实测和诊断。
 
-输出目录按场景保留 Sail 日志和 IR，按位宽、配置、模式保留配置、日志、路径和计数 JSON。`results.json` 汇总每次被测执行的区域尝试数和原生 Z3 检查数。循环场景还保存已登记的能力缺口、实测断言差异及循环观测。计数覆盖执行器及完成路径的可行性检查，Python 和 Ruby 重放的 Z3 调用在独立进程中。执行计数仅供诊断。
+输出目录按场景保留 Sail 日志和 IR，按位宽、配置、模式保留配置、日志、路径和计数 JSON。`results.json` 汇总每次被测执行的区域尝试数和原生 Z3 检查数。有逐格能力检查的场景还保存每格已登记的能力缺口和实测断言差异。计数覆盖执行器及完成路径的可行性检查，Python 和 Ruby 重放的 Z3 调用在独立进程中。
 
 ## 场景索引
 

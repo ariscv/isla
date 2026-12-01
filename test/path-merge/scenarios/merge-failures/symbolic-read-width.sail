@@ -1,13 +1,13 @@
 // --- TOML
 // title = "活臂读取一或两字节"
-// intent = "读宽由 y 选择，按小端读取；扩宽为 16 位后取相同的低八位。带守卫的读宽在消费处处理并回到一个尾段。"
+// intent = "读宽由 y 选择，按小端读取。扩宽为 16 位后取低八位，两种宽度的读取事件不同。"
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
 // tail_function = "finish"
 // tail_function_calls = { off = 3, merged = 1 }
 // sequential_ram = true
-// expect_rejections = [{ reason = "RetryOperand", subreason = "ReadWidth", count = 0 }]
+// expect_rejections = [{ reason = "RetryOperand", subreason = "ReadWidth", count = 0 }, { reason = "UnknownDeferredMode", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x00" }, accesses = [{ address = "0x1000", bytes = 2, data = "0xb2a1", operation = "write" }] },
 //   { input = [0, 1], values = { out_value = "#x00" }, accesses = [{ address = "0x1000", bytes = 2, data = "0xb2a1", operation = "write" }] },
@@ -15,6 +15,7 @@
 //   { input = [1, 1], values = { out_value = "#xa1" }, accesses = [{ address = "0x1000", bytes = 2, data = "0xb2a1", operation = "write" }, { address = "0x1000", bytes = 2, data = "0xb2a1", operation = "read" }] },
 // ]
 // ---
+// 此前用于检验宽度消费点是否拒绝。读宽由守卫决定，两套配置都须在续接前汇合。
 default Order dec
 $include <prelude.sail>
 
