@@ -908,9 +908,22 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if let Some(active) = &mut active {
                 active.update_guards(self, prefix);
             }
-            let facts: Vec<_> = prefix
-                .assertions()
-                .enumerate()
+            // 此入口仅以 Unsat 排除候选，局部前提仍有解时返回未证成。
+            // 精确枚举继续使用完整前缀。保留原下标以复用同一断言的翻译缓存。
+            let start = if skip_false {
+                self.savepoints.iter().rev().find_map(|point| point.refutation_start).unwrap_or(0)
+            } else {
+                0
+            };
+            if skip_false && start > 0 && crate::executor::stats::loop_observations::enabled() {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"kind":"loop_refutation_roots", "window":start, "count":ordinary - start})
+                );
+            }
+            let facts: Vec<_> = (0..ordinary - start)
+                .map(|index| (index, prefix.ordinary_assertion(ordinary - 1 - index)))
+                .chain(self.transaction_conditions.iter().enumerate().map(|(i, guard)| (ordinary + i, guard)))
                 .filter_map(|(index, exp)| {
                     let is_guard = index >= ordinary;
                     let reduced = match active.as_mut().filter(|_| !is_guard) {

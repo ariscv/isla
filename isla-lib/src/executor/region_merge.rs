@@ -1908,6 +1908,9 @@ fn advance_region_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             let owner = fragment.region_arm.expect("独立片段必须拥有逻辑臂");
             let guard = fragment.local_state.speculative_access.as_ref().unwrap().guard.clone().unwrap();
             let part_tx = solver.start_transaction_with_guard(Some(guard));
+            if loop_control::resumes_loop_body(&fragment) {
+                solver.mark_refutation_start();
+            }
             let outcome = solver.with_logical_arm(owner, |solver| {
                 let step = advance_arm(
                     tid,
