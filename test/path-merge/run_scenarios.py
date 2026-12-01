@@ -63,6 +63,7 @@ DEFAULTS = {
     "tail_function": None,
     "tail_function_calls": None,
     "loop_entries": None,
+    "refutation_windows": None,
     **dict.fromkeys(LOOP_METADATA),
 }
 
@@ -1051,7 +1052,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
     record_specs = scene["expect_merge_records"]
     expected_records = None if record_specs is None else record_specs["merged" if enabled else "off"]
     observes_exception = any("exception" in row for row in scene["expected_outcomes"])
-    loop_observations = enabled and any(scene[key] is not None for key in (*LOOP_CHECKS, "loop_entries"))
+    loop_observations = enabled and any(scene[key] is not None for key in (*LOOP_CHECKS, "loop_entries", "refutation_windows"))
     log = directory / f"{output_name}.log"
     try:
         target.unlink(missing_ok=True)
@@ -1091,6 +1092,15 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
                         for key in ("region_attempts", "native_z3_checks")), f"执行计数无效，见 {stats}")
         if detailed or scene["tail_function"]:
             diagnostic_rows = [json.loads(line) for line in process.stderr.splitlines() if line.startswith('{"')]
+        if enabled and scene["refutation_windows"] is not None:
+            windows = {}
+            for line in process.stderr.splitlines():
+                if line.startswith('{"kind":"loop_refutation_roots"'):
+                    row = json.loads(line)
+                    windows.setdefault(row["window"], []).append(row["count"])
+            observed = sorted(sorted(counts) for counts in windows.values())
+            require(observed == sorted(scene["refutation_windows"]),
+                    f"各轮布尔反证读取的普通断言数不符，实际 {observed}")
         if rejection_specs:
             try:
                 counts = verify_rejections(diagnostic_rows, rejection_specs, profile)

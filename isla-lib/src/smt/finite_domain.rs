@@ -510,6 +510,14 @@ impl<'ctx> Ast<'ctx> {
 pub(super) struct LoopSlice(RefCell<scalar::ArmFacts>);
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
+    /// 当前继续帧的保存点及其子层可以用新增前提作不可达反证。
+    pub(crate) fn mark_refutation_start(&mut self) {
+        if let Some(prefix) = PathConditions::new(self) {
+            let start = prefix.ordinary_assertion_count();
+            self.savepoints.last_mut().expect("继续帧必须有保存点").refutation_start = Some(start);
+        }
+    }
+
     pub(crate) fn mark_loop_slice(&mut self) {
         if !self.region_queries_deferred() {
             return;

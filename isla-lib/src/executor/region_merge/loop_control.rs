@@ -561,13 +561,17 @@ pub(in crate::executor) fn iteration_jump<B: BV>(frame: &mut LocalFrame<B>) -> O
     }
 }
 
+pub(super) fn resumes_loop_body<B: BV>(frame: &LocalFrame<B>) -> bool {
+    frame.region_execution.as_ref().and_then(|execution| execution.local_control_slice).is_some_and(|slice| {
+        (frame.function_name, frame.backtrace.len(), frame.pc) == (slice.function, slice.depth, slice.head)
+    })
+}
+
 /// 到达下一段时只交回一个继续帧。组织者照常为该帧建立保存点与活动条件。
 pub(in crate::executor) fn abbreviate_back_edge<B: BV>(frame: &mut LocalFrame<B>, solver: &mut Solver<B>) -> bool {
     let Some(execution) = &frame.region_execution else { return false };
     let Some(slice) = execution.local_control_slice else { return false };
-    if execution.remote_cancel.is_some()
-        || (frame.function_name, frame.backtrace.len(), frame.pc) != (slice.function, slice.depth, slice.head)
-    {
+    if execution.remote_cancel.is_some() || !resumes_loop_body(frame) {
         return false;
     }
     let access = frame.local_state.speculative_access.as_ref().unwrap();

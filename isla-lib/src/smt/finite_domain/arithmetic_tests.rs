@@ -601,3 +601,35 @@ fn boolean_refutation_keeps_candidates_when_only_the_guard_range_decides() {
     assert!(!solver.finite_domain_predicate_impossible(&eq(input, 2)));
     solver.rollback_transaction(arm);
 }
+
+#[test]
+fn loop_guard_refutation_visits_only_this_iterations_assertions() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    config.solver_options.incremental_choice_dag = true;
+    let ctx = Context::new(config);
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let value = solver.declare_bitvector(128, info);
+    let enabled = solver.declare_const(Ty::Bool, info);
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        solver.mark_loop_slice();
+        solver.assert(Or(Box::new(eq(value, 1)), Box::new(eq(value, 2))));
+        for round in 0..4 {
+            let previous = solver.declare_bitvector(128, info);
+            solver.assert(eq(previous, round));
+            let carry = solver.abbreviate_guard(Var(enabled), info);
+            let arm = solver.start_transaction_with_guard(Some(Var(carry)));
+            solver.mark_refutation_start();
+            let local = solver.declare_bitvector(128, info);
+            solver.assert(eq(local, round));
+            JOINT_ORDINARY_VISITS.set(0);
+            assert!(!solver.finite_domain_predicate_impossible(&eq(value, 2)));
+            assert_eq!(JOINT_ORDINARY_VISITS.get(), 1, "第 {round} 轮");
+            solver.rollback_transaction(arm);
+        }
+        solver.rollback_transaction(root);
+    });
+}
