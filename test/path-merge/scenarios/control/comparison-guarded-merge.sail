@@ -5,7 +5,7 @@
 // inputs = { path_x = 1, path_flags = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
-// expect_native_checks = { line = 28, count = 0 }
+// report_native_checks = { line = 28, count = 0 }
 // path_merge = { defer_exit_check = true }
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x12" }, accesses = [] },

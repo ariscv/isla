@@ -1,0 +1,2 @@
+(declare-const path_control (_ BitVec 3))
+true

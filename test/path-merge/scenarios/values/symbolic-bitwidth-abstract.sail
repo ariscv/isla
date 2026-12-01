@@ -29,7 +29,8 @@ function level_mask_vpn(level : bits(2)) -> bits(45) = {
   vpn & not_vec(sail_zero_extend(levelMask, 45))
 }
 
-function prop() -> bool = {
+function prop(level : bits(2)) -> bool = {
+  path_level = level;
   out_value = level_mask_vpn(path_level);
   let reference = sail_shiftleft(sail_ones(45), unsigned(path_level) * 9);
   out_value == reference

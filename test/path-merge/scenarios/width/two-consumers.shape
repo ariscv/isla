@@ -1,0 +1,2 @@
+(declare-const path_mode (_ BitVec 2))
+true

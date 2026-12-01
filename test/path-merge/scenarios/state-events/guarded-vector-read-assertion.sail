@@ -5,7 +5,7 @@
 // expect_paths_unmerged = 8
 // expect_paths_merged = 1
 // assertion_inputs = []
-// expect_native_checks = { line = 50, count = 0 }
+// report_native_checks = { line = 50, count = 0 }
 // path_merge = { arm_error_leaf = true, defer_exit_check = true }
 // expected_outcomes = [
 //   { input = [0, 0, 0], values = { out_value = "#b00" }, accesses = [] },

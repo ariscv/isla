@@ -3,7 +3,7 @@
 // intent = "d（最外）、a、b、c（最内）四层。c 层两臂标签相同，先合并成功；b 层两臂标签 p/q 不同，在 b 的汇合点失败；a、d 层仍合并。没有“最外层/最内层”特殊层。五个分支出口按 p、q 分两组拼接结果。"
 // tail_function = "encode_label"
 // inputs = { path_d = 1, path_a = 1, path_b = 1, path_c = 1 }
-// merge_concrete_values = false
+// merge_concrete_values = false # 非缺省配置
 // expect_local_rejections = [{ function = "prop", pc = 49, reason = "IncompatibleState" }, { function = "prop", pc = 36, reason = "IncompatibleState" }]
 // expect_paths_unmerged = 5
 // expect_paths_merged = 2
