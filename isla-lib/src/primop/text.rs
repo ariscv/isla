@@ -14,13 +14,7 @@ pub(crate) fn render(fmt: TextFormat, bits: &[bool]) -> String {
     match fmt {
         TextFormat::Bits => {
             let mut bytes = Vec::new();
-            if bits.len() == 129 {
-                let mut padded = bits.to_vec();
-                padded.resize(132, false);
-                crate::simplify::write_bits_prefix(&mut bytes, "0", false, &padded).unwrap();
-            } else {
-                crate::simplify::write_bits_prefix(&mut bytes, "0", false, bits).unwrap();
-            }
+            crate::simplify::write_bits_prefix(&mut bytes, "0", true, bits).unwrap();
             String::from_utf8(bytes).unwrap()
         }
         TextFormat::Hex => format!("0x{:x}", unsigned(bits)),
@@ -72,7 +66,7 @@ fn parse(fmt: TextFormat, width: u32, text: &str) -> Option<Vec<bool>> {
     use num_bigint::BigInt;
     let n = match fmt {
         TextFormat::Bits => {
-            let digits = text.strip_prefix(if width % 4 == 0 || width == 129 { "0x" } else { "0b" })?;
+            let digits = text.strip_prefix(if width % 4 == 0 { "0x" } else { "0b" })?;
             let radix = if text.starts_with("0x") { 16 } else { 2 };
             BigInt::parse_bytes(digits.as_bytes(), radix)?
         }
@@ -104,32 +98,27 @@ pub(super) fn equal<B: BV>(
         }
         (FormattedString(TextFormat::Bits, data, cap, Some(len)), String(literal))
         | (String(literal), FormattedString(TextFormat::Bits, data, cap, Some(len))) => {
-            let widths = if let Some(digits) = literal.strip_prefix("0b") {
-                vec![digits.len()]
+            let width = if let Some(digits) = literal.strip_prefix("0b") {
+                digits.len()
             } else if let Some(digits) = literal.strip_prefix("0x") {
-                let mut widths = vec![digits.len() * 4];
-                if digits.len() == 33 {
-                    widths.push(129);
-                }
-                widths
+                digits.len().saturating_mul(4)
             } else {
                 return Ok(Bool(false));
             };
-            let mut predicate = Exp::Bool(false);
-            for w in widths.into_iter().filter(|w| *w <= *cap as usize) {
-                let mut bits = if w == 0 && literal == "0x" {
-                    vec![]
-                } else if let Some(bits) = parse(TextFormat::Bits, w as u32, literal) {
-                    bits
-                } else {
-                    continue;
-                };
-                bits.resize(*cap as usize, false);
-                let equal = Exp::Eq(Box::new(Exp::Var(*data)), Box::new(Exp::Bits(bits)));
-                let width = Exp::Eq(Box::new(Exp::Var(*len)), Box::new(smt_i128(w as i128)));
-                predicate = Exp::Or(Box::new(predicate), Box::new(Exp::And(Box::new(width), Box::new(equal))));
+            if width > *cap as usize {
+                return Ok(Bool(false));
             }
-            predicate
+            let mut bits = if width == 0 && literal == "0x" {
+                vec![]
+            } else if let Some(bits) = parse(TextFormat::Bits, width as u32, literal) {
+                bits
+            } else {
+                return Ok(Bool(false));
+            };
+            bits.resize(*cap as usize, false);
+            let equal = Exp::Eq(Box::new(Exp::Var(*data)), Box::new(Exp::Bits(bits)));
+            let width = Exp::Eq(Box::new(Exp::Var(*len)), Box::new(smt_i128(width as i128)));
+            Exp::And(Box::new(width), Box::new(equal))
         }
         (StringConcat(pair), String(s)) | (String(s), StringConcat(pair)) => {
             if let String(prefix) = &pair.0 {
@@ -221,7 +210,7 @@ fn packed<B: BV>(v: &Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Packed 
                     let offset = Ite(
                         Box::new(Bvult(Box::new(digit.clone()), Box::new(bits64(10, 8)))),
                         Box::new(bits64(48, 8)),
-                        Box::new(bits64(87, 8)),
+                        Box::new(bits64(55, 8)),
                     );
                     let byte =
                         Packed { data: Bvadd(Box::new(digit), Box::new(offset)), capacity: 8, length: bits64(1, 32) };
@@ -232,10 +221,7 @@ fn packed<B: BV>(v: &Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Packed 
                 }
                 digits
             };
-            let hex = Or(
-                Box::new(Eq(Box::new(Extract(1, 0, Box::new(Var(len)))), Box::new(bits64(0, 2)))),
-                Box::new(Eq(Box::new(Var(len)), Box::new(smt_i128(129)))),
-            );
+            let hex = Eq(Box::new(Extract(1, 0, Box::new(Var(len)))), Box::new(bits64(0, 2)));
             return Packed::select(hex, enc(4), enc(1));
         }
         // 将有效位的符号位移到承载宽度最高位，再算术右移回原位。
@@ -246,20 +232,14 @@ fn packed<B: BV>(v: &Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Packed 
     }
     let decimal = fmt == TextFormat::Decimal;
     let fixed = fmt == TextFormat::Bits;
-    let hex = !decimal && (!fixed || width % 4 == 0 || width == 129);
+    let hex = !decimal && (!fixed || width % 4 == 0);
     let step = if hex { 4 } else { 1 };
     let radix = if decimal { 10 } else { 1 << step };
     let negative = Bvslt(Box::new(Var(source)), Box::new(bits64(0, width)));
-    let prefix = if decimal {
-        Packed::select(negative.clone(), Packed::literal("-"), Packed::literal(""))
-    } else {
-        Packed::literal(if !fixed {
-            "0x"
-        } else if hex {
-            "0x"
-        } else {
-            "0b"
-        })
+    let prefix = match fmt {
+        TextFormat::Bits => Packed::literal(if hex { "0x" } else { "0b" }),
+        TextFormat::Hex => Packed::literal("0x"),
+        TextFormat::Decimal => Packed::select(negative.clone(), Packed::literal("-"), Packed::literal("")),
     };
     // 至少四位才能表示除数 10。绝对值用无符号数，可容纳最负数的幅度。
     let w = width.max(4);
@@ -283,7 +263,7 @@ fn packed<B: BV>(v: &Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Packed 
             Ite(
                 Box::new(Bvult(Box::new(digit.clone()), Box::new(bits64(10, 8)))),
                 Box::new(bits64(48, 8)),
-                Box::new(bits64(87, 8)),
+                Box::new(bits64(if fixed { 55 } else { 87 }, 8)),
             )
         } else {
             bits64(48, 8)
@@ -303,7 +283,13 @@ fn packed<B: BV>(v: &Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Packed 
             value = solver.define_bitvector(next, info);
         }
     }
-    digits.into_iter().rev().fold(prefix, Packed::join)
+    digits.into_iter().rev().fold(prefix, |out, digit| {
+        let mut joined = out.join(digit);
+        // 长二进制串逐位记录定义，避免翻译嵌套移位时耗尽调用栈。
+        joined.data = Var(solver.define_bitvector(joined.data, info));
+        joined.length = Var(solver.define_bitvector(joined.length, info));
+        joined
+    })
 }
 
 fn packed_equal<B: BV>(a: &Val<B>, b: &Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Exp<Sym> {
@@ -314,4 +300,38 @@ fn packed_equal<B: BV>(a: &Val<B>, b: &Val<B>, solver: &mut Solver<B>, info: Sou
         Box::new(Exp::Eq(Box::new(a.length), Box::new(b.length))),
         Box::new(Exp::Eq(Box::new(extend(a.data, a.capacity, width)), Box::new(extend(b.data, b.capacity, width)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitvector::b129::B129;
+    use crate::smt::{configure_tastic, Config, Context, SmtResult, Tactic};
+
+    #[test]
+    fn sail_text_format_matches_concrete_symbolic_and_concatenated_bytes() -> Result<(), ExecError> {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B129>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let wide = format!("0b{}", "1".repeat(129));
+        for (value, fmt, expected) in [
+            (B129::new(0xab, 8), TextFormat::Bits, "0xAB"),
+            (B129::ones(129), TextFormat::Bits, wide.as_str()),
+            (B129::new(0xf6, 8), TextFormat::Hex, "0xf6"),
+        ] {
+            let bits = value.to_vec();
+            assert_eq!(render(fmt, &bits), expected);
+            let sym = solver.declare_bitvector(value.len(), info);
+            let text = format(Val::Symbolic(sym), fmt, &mut solver, info)?;
+            let literal = Val::String(expected.to_owned());
+            let comparison = eq_string(text.clone(), literal.clone(), &mut solver, info)?;
+            solver.assert_eq(Exp::Var(sym), Exp::Bits(bits));
+            assert_eq!(solver.check_sat(info), SmtResult::Sat);
+            assert_eq!(crate::smt::Model::new(&mut solver).get_val(&comparison)?, Val::Bool(true));
+            let packed = packed_equal(&text, &literal, &mut solver, info);
+            assert_eq!(solver.check_sat_with(&Exp::Not(Box::new(packed)), info), SmtResult::Unsat);
+        }
+        Ok(())
+    }
 }

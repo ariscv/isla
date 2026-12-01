@@ -6188,7 +6188,11 @@ mod tests {
         for width in [7, 8, 64, 128] {
             let sym = solver.declare_const(Ty::BitVec(width), info);
             solver.assert_eq(Exp::Var(sym), smt_ones(i128::from(width)));
-            let expected = crate::bitvector::b129::B129::get_slice_int(width, -1, 0).to_string().replacen('#', "0", 1);
+            let expected = if width % 4 == 0 {
+                format!("0x{}", "F".repeat((width / 4) as usize))
+            } else {
+                format!("0b{}", "1".repeat(width as usize))
+            };
             for (f, expected) in
                 [(string_of_bits::<B64> as Unary<B64>, expected), (decimal_string_of_bits, "-1".into())]
             {

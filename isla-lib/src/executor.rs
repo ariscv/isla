@@ -8545,7 +8545,7 @@ mod tests {
                     );
                     let outcomes = outcomes.into_inner().unwrap();
                     eprintln!("分段位向量：算子={name}，合并={enabled}，结果={outcomes:?}");
-                    let expected = if name == "string_of_bits" { "0x0a0b" } else { "2571" };
+                    let expected = if name == "string_of_bits" { "0x0A0B" } else { "2571" };
                     assert!(!outcomes.is_empty(), "字符串转换必须有可达结果");
                     assert!(
                         outcomes.iter().all(|r| *r == format!("完成 String(\"{expected}\")")),
@@ -9777,7 +9777,7 @@ mod tests {
                 assert_eq!(paths.len(), if enabled { 1 } else { 2 });
                 let mut values: Vec<_> = paths.into_iter().flatten().collect();
                 values.sort();
-                assert_eq!(values, ["0x000000000000000000000000000000001", "0x000000000000000000000000000000002"]);
+                assert_eq!(values, [format!("0b{}1", "0".repeat(128)), format!("0b{}10", "0".repeat(127))]);
             }
         }
     }
