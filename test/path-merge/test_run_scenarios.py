@@ -566,7 +566,7 @@ class MergeCapabilityFailure(unittest.TestCase):
               '                     { reason = "NoJoin", count = 0, profile = "long" }]\n')
     marker = ('[[capability_xfails]]\nmode = "recursive"\nprofile = "default"\nbitvector = 64\n'
               'checks = { '
-              '"join_probes.finish" = "续接仍有两组" }\n')
+              '"join_probes.finish" = { reason = "续接仍有两组", groups = [[[0]], [[1]]] } }\n')
     scenario = "merge-everything/early-return"
 
     def test_selector_requires_a_full_semantic_spec_and_an_applicable_check(self):
@@ -588,7 +588,7 @@ class MergeCapabilityFailure(unittest.TestCase):
             header = ('expect_paths_merged = 1\nexpect_paths_unmerged = 1\n'
                       + header.replace("off = [[[0]], [[1]]]", 'off = [["*"]]')
                       + '[[capability_xfails]]\nmode = "off"\n'
-                      'checks = { "join_probes.finish" = "逐值运行续接" }\n')
+                      'checks = { "join_probes.finish" = { reason = "逐值运行续接", groups = [[[0]], [[1]]] } }\n')
         scene = parse_scene(header, self.scenario, shapes=(".shape",), add_counts=not off_split)
         started = {"kind": "merge_root_start", "attempt": 1}
         censused = {"kind": "call_census_enter", "function": "finish"}
@@ -705,11 +705,11 @@ class CapabilityFailure(unittest.TestCase):
         observed = ({(0,): "ok", (1,): "ok"}, [((0,), (1,))])
         alternative = ({(0,): "bad", (1,): "ok"} if semantic else observed[0],
                        [((0,),), ((1,),)] if split else observed[1])
-        header = ('join_probes = [{ probe = "finish", off = [["*"]], merged = [["*"]] }]\n'
+        header = ('inputs = { path_x = 1 }\njoin_probes = [{ probe = "finish", off = [["*"]], merged = [["*"]] }]\n'
                   '[[capability_xfails]]\nmode = "recursive"\n'
                   'profile = "default"\nbitvector = 64\n'
-                  'checks = { "join_probes.finish" = "共同续接进了两次"'
-                  + (', "join_probes.after" = "调用方未汇合"' if extra_probe else '') + ' }')
+                  'checks = { "join_probes.finish" = { reason = "共同续接进了两次", groups = [[[0]], [[1]]] }'
+                  + (', "join_probes.after" = { reason = "调用方未汇合", groups = [[[0]], [[1]]] }' if extra_probe else '') + ' }')
         scene = parse_scene(header.replace('merged = [["*"]] }]', 'merged = [["*"]] }, { probe = "after", off = [["*"]], merged = [["*"]] }]'), "loops/fixed-loop-body-merge")
         if failures is None:
             failures = {"join_probes.finish": "仍有两组"}
@@ -897,6 +897,16 @@ class JoinProbes(unittest.TestCase):
             {**path("(assert (= x #b0))"), "join_probes": [self.probe("before", 1), self.probe("after", 3)]},
             {**path("(assert (= x #b1))"), "join_probes": [self.probe("before", 2), self.probe("after", 3)]},
         ]), {})
+
+    def test_same_multiplicity_different_known_partition_is_a_failure(self):
+        from run_scenarios import join_probe_differences
+        scene = {**self.scene, "inputs": {"path_x": 2}, "join_probes": [
+            {"probe": "finish", "off": [], "merged": [["*"]]}]}
+        split = {**path(), "guard_smtlib": "(declare-const x (_ BitVec 2))", "join_probes": [
+            self.probe("finish", 1, "(bvult x #b10)"), self.probe("finish", 2, "(bvuge x #b10)")]}
+        known = {"join_probes.finish": {"reason": "按低位分组", "groups": [[[0], [2]], [[1], [3]]]}}
+        with self.assertRaisesRegex(CheckError, "已登记差距"):
+            join_probe_differences([split], scene, "flat", 5, expected_failures=known)
 
     def test_same_occurrence_cannot_be_delivered_twice_for_one_input_on_one_trace(self):
         event = self.probe("after", 3)

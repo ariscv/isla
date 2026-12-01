@@ -17,10 +17,10 @@
 // must_merge = "用守卫区分四种实参位宽，抽象调用的续接与调用方写回均只执行一次。"
 // [[capability_xfails]]
 // mode = "recursive"
-// checks = { "join_probes.probe_join_after_abstract" = "抽象调用后仍按位宽执行续接", "join_probes.probe_join_caller" = "调用方仍按四个位宽执行续接" }
+// checks = { "join_probes.probe_join_after_abstract" = { reason = "抽象调用后仍按位宽执行续接", groups = [[[0]], [[1]], [[2]], [[3]]] }, "join_probes.probe_join_caller" = { reason = "调用方仍按四个位宽执行续接", groups = [[[0]], [[1]], [[2]], [[3]]] } }
 // [[capability_xfails]]
 // mode = "flat"
-// checks = { "join_probes.probe_join_after_abstract" = "抽象调用后仍按位宽执行续接", "join_probes.probe_join_caller" = "调用方仍按四个位宽执行续接" }
+// checks = { "join_probes.probe_join_after_abstract" = { reason = "抽象调用后仍按位宽执行续接", groups = [[[0]], [[1]], [[2]], [[3]]] }, "join_probes.probe_join_caller" = { reason = "调用方仍按四个位宽执行续接", groups = [[[0]], [[1]], [[2]], [[3]]] } }
 // ---
 default Order dec
 $include <prelude.sail>

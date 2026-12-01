@@ -166,6 +166,17 @@ def validate_call_expectations(scene):
 
 
 
+def validate_probe_groups(groups, domain, name, mode):
+    require(isinstance(groups, list), f"探针 {name} 的 {mode} 须列出各次调用的输入集合")
+    for group in groups:
+        if group == ["*"]:
+            continue
+        require(isinstance(group, list) and group and all(
+            isinstance(row, list) and all(is_count(value) for value in row) and tuple(row) in domain
+            for row in group) and len(set(map(tuple, group))) == len(group),
+            f"探针 {name} 的 {mode} 含空集合、越界或重复输入")
+
+
 def validate_join_probes(scene, domain):
     probes = scene["join_probes"]
     require(isinstance(probes, list), "join_probes 须为探针列表")
@@ -180,14 +191,7 @@ def validate_join_probes(scene, domain):
         for mode, groups in entry.items():
             if mode == "probe":
                 continue
-            require(isinstance(groups, list), f"探针 {name} 的 {mode} 须列出各次调用的输入集合")
-            for group in groups:
-                if group == ["*"]:
-                    continue
-                require(isinstance(group, list) and group and all(
-                    isinstance(row, list) and all(is_count(value) for value in row) and tuple(row) in domain
-                    for row in group) and len(set(map(tuple, group))) == len(group),
-                    f"探针 {name} 的 {mode} 含空集合、越界或重复输入")
+            validate_probe_groups(groups, domain, name, mode)
 
 
 def validate_loop_metadata(scene, path, metadata):
@@ -242,7 +246,7 @@ def finite_merge_capability(scene):
     return group == "merge-everything" or (group != "loops" and scene.get("capability_xfails") is not None)
 
 
-def validate_capability_xfails(scene, path):
+def validate_capability_xfails(scene, domain):
     markers = scene["capability_xfails"]
     require(markers is None or (isinstance(markers, list) and markers),
             "capability_xfails 须为非空场景格列表")
@@ -264,8 +268,7 @@ def validate_capability_xfails(scene, path):
         width = marker.get("bitvector")
         require(width is None or (type(width) is int and str(width) in BITVECTORS),
                 "capability_xfails 的 bitvector 须为 64 或 129")
-        require(isinstance(checks, dict) and checks
-                and all(isinstance(reason, str) and reason.strip() for reason in checks.values()),
+        require(isinstance(checks, dict) and checks,
                 "capability_xfails.checks 须选择实际执行的断言，并说明能力缺口")
         for bitvector, profile in itertools.product((str(width),) if width is not None else BITVECTORS,
                                                      (marker["profile"],) if "profile" in marker else PROFILES):
@@ -275,6 +278,20 @@ def validate_capability_xfails(scene, path):
                 available = {f"join_probes.{entry['probe']}" for entry in scene["join_probes"]}
             require(checks.keys() <= available, "capability_xfails.checks 须选择该格实际执行的断言"
                     f"（{bitvector}/{profile}/{mode}）{sorted(checks.keys() - available)}")
+            for check, spec in checks.items():
+                if report is not None:
+                    require(isinstance(spec, str) and spec.strip(), "静态报告登记须说明原因")
+                    continue
+                require(isinstance(spec, dict) and spec.keys() == {"groups", "reason"}
+                        and isinstance(spec["reason"], str) and spec["reason"].strip(),
+                        "探针差距须登记原因和已知分组")
+                name = check.removeprefix("join_probes.")
+                validate_probe_groups(spec["groups"], domain, name, mode)
+                target = next(entry for entry in scene["join_probes"] if entry["probe"] == name)
+                expected = expected_probe_groups(scene, target, mode, profile)
+                known = expand_probe_groups(spec["groups"], domain)
+                require(sorted(known) != sorted(expected) and probe_coverage(known) == probe_coverage(expected),
+                        f"探针 {name} 登记的差距须只改变分组且保持逐输入次数")
             cell = by_cell.setdefault((bitvector, profile, mode), {})
             require(not cell.keys() & checks.keys(), "同一场景格的能力断言不得重复 xfail")
             cell.update(checks)
@@ -440,7 +457,7 @@ def read_scene(path):
     validate_exact_expectations(scene)
     validate_call_expectations(scene)
     validate_loop_metadata(scene, path, metadata)
-    validate_capability_xfails(scene, path)
+    validate_capability_xfails(scene, domain)
     require(not finite_merge_capability(scene) or (scene["status"] == "ready" and scene["expected_outcomes"]),
             "合并能力场景须运行全部模式并登记完整的 expected_outcomes")
     scene["source"] = source[header.end():]
@@ -607,14 +624,18 @@ def path_outcomes(path, scene, domain, seconds):
 def expected_probe_groups(scene, entry, mode, profile):
     key = "off" if mode == "off" else ("long" if profile == "long" and "long" in entry else "merged")
     domain = sorted(set(input_domain(scene)) - set(map(tuple, scene["excluded_inputs"])))
-    return [tuple(domain) if group == ["*"] else tuple(sorted(map(tuple, group))) for group in entry[key]]
+    return expand_probe_groups(entry[key], domain)
+
+
+def expand_probe_groups(groups, domain):
+    return [tuple(sorted(domain)) if group == ["*"] else tuple(sorted(map(tuple, group))) for group in groups]
 
 
 def probe_coverage(groups):
     return Counter(itertools.chain.from_iterable(groups))
 
 
-def join_probe_differences(paths, scene, mode, seconds, *, profile="default", reachability=None):
+def join_probe_differences(paths, scene, mode, seconds, *, profile="default", reachability=None, expected_failures=None):
     names = {entry["probe"] for entry in scene["join_probes"]}
     domain = input_domain(scene)
     occurrences = {}
@@ -681,9 +702,14 @@ def join_probe_differences(paths, scene, mode, seconds, *, profile="default", re
         actual = groups[name]
         actual.sort()
         expected = expected_probe_groups(scene, entry, mode, profile)
+        check = f"join_probes.{name}"
         if actual != sorted(expected):
-            differences[f"join_probes.{name}"] = f"探针 {name} 的输入划分期望 {expected}，实际 {actual}"
-            continue
+            differences[check] = f"探针 {name} 的输入划分期望 {expected}，实际 {actual}"
+            known = (expected_failures or {}).get(check)
+            if known is None:
+                continue
+            expected = expand_probe_groups(known["groups"], set(domain) - set(map(tuple, scene["excluded_inputs"])))
+            require(actual == sorted(expected), f"{differences[check]}，已登记差距为 {expected}")
         # 只比较同一输入上同一位置的先后；独立臂和执行迹的枚举顺序任意。
         for trace in delivered:
             for values, calls in trace.items():
@@ -1082,7 +1108,7 @@ def verify_loop_observations(scene, result, seconds=30):
                     and observations["read_ite_explicit_conditions"] <= observations["read_ite_samples"]
                     and observations["read_ite_incomplete_samples"] == 0 and actual <= observations["read_ite_observed"],
                     "缺少完整的读及 ITE 遍历观测，或计数不一致")
-        if actual != sorted(expected):
+        if actual != expected:
             result.capability_failures[key] = f"{key} 期望 {expected}，实际 {actual}"
     entry_errors = []
     for entry in scene["loop_entries"] or ():
@@ -1189,14 +1215,14 @@ def record_diagnostic(result, name, observe):
         result.diagnostics.setdefault("reference_differences", {})[name] = str(error)
 
 
-def run_mode(scene, source, profile, mode, binary, directory, seconds, *, reverse=False):
+def run_mode(scene, source, profile, mode, binary, directory, seconds, *, reverse=False, expected_failures=None):
     result = ModeResult()
     output_name = f"{mode}-reverse" if reverse else mode
     target = directory / f"{output_name}.paths.json"
     stats = directory / f"{output_name}.stats.json"
     config = directory / f"{mode}.toml"
     enabled = mode != "off"
-    expected_failures = scene["assertion_inputs"]
+    assertion_inputs = scene["assertion_inputs"]
     local_rejections = scene["expect_local_rejections"] if enabled else None
     prefix_rejection = scene["expect_prefix_rejection"] if enabled else None
     rejection_specs = scene["expect_rejections"] if enabled else []
@@ -1235,7 +1261,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
                    *(["--observe-assertion-failures"] if scene["assertion_failures"] else []),
                    *(["--observe-uncaught-exceptions"] if observes_exception else []),
                    *(["--reverse-region-ready"] if reverse else [])])
-        if expected_failures is not None:
+        if assertion_inputs is not None:
             assertions = directory / f"{output_name}.assertions.json"
             assertions.unlink(missing_ok=True)
             command.extend(["--dump-assertions", str(assertions)])
@@ -1262,7 +1288,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
         verify_expected_outcomes(scene, result.observations[0])
         if scene["join_probes"]:
             actual, differences = join_probe_differences(
-                paths, scene, mode, seconds, profile=profile, reachability=reachability)
+                paths, scene, mode, seconds, profile=profile, reachability=reachability, expected_failures=expected_failures)
             result.diagnostics["join_probes"] = actual
             for entry in scene["join_probes"]:
                 probe = entry["probe"]
@@ -1277,9 +1303,9 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
         if enabled and scene["report_native_checks"] is not None:
             result.diagnostics["reported_native_checks"] = report_native_checks(
                 scene["report_native_checks"], source, directory.parent / "model.ir", process.stderr)
-        if expected_failures is not None:
+        if assertion_inputs is not None:
             failures = assertion_partition(json.loads(assertions.read_text(encoding="utf-8")), scene, seconds)
-            require(failures == set(map(tuple, expected_failures)), f"失败断言输入不符，实际 {sorted(failures)}")
+            require(failures == set(map(tuple, assertion_inputs)), f"失败断言输入不符，实际 {sorted(failures)}")
             normal_inputs = {values for values, outcome in result.observations[0].items() if "终态" not in outcome}
             require(failures.isdisjoint(normal_inputs), "失败断言输入也到达了正常出口")
         if shape.is_file():
@@ -1333,8 +1359,9 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
 
 def run_profile(scene, source, profile, binary, directory, seconds, *, bitvector="64"):
     directory.mkdir(parents=True, exist_ok=True)
-    results = {mode: run_mode(scene, source, profile, mode, binary, directory, seconds) for mode in MODES}
     markers = scene["capability_xfails"] or {}
+    results = {mode: run_mode(scene, source, profile, mode, binary, directory, seconds,
+                              expected_failures=markers.get((bitvector, profile, mode))) for mode in MODES}
     for mode, result in results.items():
         result.expected_failures = markers.get((bitvector, profile, mode), {})
     if scene["symbolic_loop_report"] is not None:
@@ -1346,7 +1373,8 @@ def run_profile(scene, source, profile, binary, directory, seconds, *, bitvector
     if scene["reverse_region_ready"]:
         for mode in ("recursive", "flat"):
             forward = results[mode]
-            reverse = run_mode(scene, source, profile, mode, binary, directory, seconds, reverse=True)
+            reverse = run_mode(scene, source, profile, mode, binary, directory, seconds, reverse=True,
+                               expected_failures=forward.expected_failures)
             forward.reverse_diagnostics = reverse.diagnostics
             forward.errors.extend(reverse.errors)
             forward.assertions.extend(reverse.assertions)

@@ -20,10 +20,10 @@
 // ]
 // [[capability_xfails]]
 // mode = "recursive"
-// checks = { "join_probes.probe_join_dispatch_return" = "两个正常返回守卫分别执行 wrapper 返回后的赋值，之后才与捕获路径汇合。" }
+// checks = { "join_probes.probe_join_dispatch_return" = { reason = "两个正常返回守卫分别执行 wrapper 返回后的赋值，之后才与捕获路径汇合。", groups = [[[0]], [[1]]] } }
 // [[capability_xfails]]
 // mode = "flat"
-// checks = { "join_probes.probe_join_dispatch_return" = "两个正常返回守卫分别执行 wrapper 返回后的赋值，之后才与捕获路径汇合。" }
+// checks = { "join_probes.probe_join_dispatch_return" = { reason = "两个正常返回守卫分别执行 wrapper 返回后的赋值，之后才与捕获路径汇合。", groups = [[[0]], [[1]]] } }
 // ---
 default Order dec
 $include <prelude.sail>

@@ -20,10 +20,10 @@
 // ]
 // [[capability_xfails]]
 // mode = "recursive"
-// checks = { "join_probes.probe_join_loop_exit" = "正常回边组在 walk 的循环出口仍按 1／2 轮分别续接，调用方才合并。" }
+// checks = { "join_probes.probe_join_loop_exit" = { reason = "正常回边组在 walk 的循环出口仍按 1／2 轮分别续接，调用方才合并。", groups = [[[0]], [[1]]] } }
 // [[capability_xfails]]
 // mode = "flat"
-// checks = { "join_probes.probe_join_loop_exit" = "正常回边组在 walk 的循环出口仍按 1／2 轮分别续接，调用方才合并。" }
+// checks = { "join_probes.probe_join_loop_exit" = { reason = "正常回边组在 walk 的循环出口仍按 1／2 轮分别续接，调用方才合并。", groups = [[[0]], [[1]]] } }
 // ---
 default Order dec
 $include <prelude.sail>
