@@ -1347,14 +1347,7 @@ fn explicit_exit_and_unfiltered_nonreturning_call_keep_their_terminal_frontier()
             assert_eq!(visits.swap(0, Ordering::Relaxed), 2);
             assert_eq!(run(true), (1, 1));
             assert_eq!(visits.load(Ordering::Relaxed), 1, "终止前的已认证汇合不能重跑");
-            let reason =
-                if call_terminal { SpeculativeRejectReason::RegionEscaped } else { SpeculativeRejectReason::Exit };
-            let rejected = shared.execution_stats.arm_unsupported_json(&shared.symtab);
-            assert!(rejected["top"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|row| { row["reason"] == serde_json::json!(reason) && row["target_pc"] == 8 }));
+            assert!(shared.execution_stats.arm_unsupported_json(&shared.symtab)["top"].as_array().unwrap().is_empty());
         }
     });
 }

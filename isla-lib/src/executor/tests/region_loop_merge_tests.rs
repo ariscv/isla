@@ -573,11 +573,6 @@ fn region_crossing_loop_no_join_and_mode_cache_isolation() {
     for body in [
         vec![Instr::Jump(input(0), 0, info()), Instr::Goto(0)],
         vec![Instr::Jump(input(0), 2, info()), Instr::Goto(1), Instr::End],
-        vec![
-            Instr::Jump(input(0), 2, info()),
-            Instr::Exit(crate::ir::ExitCause::AssertionFailure, info()),
-            Instr::Exit(crate::ir::ExitCause::AssertionFailure, info()),
-        ],
     ] {
         let options = RegionOptions { bounded_loops: true, filter_assertion_failures: true, ..Default::default() };
         assert_eq!(FunctionRegions::<B64>::with_options(&body, options).region(0), Err(RegionRejection::NoJoin));

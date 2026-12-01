@@ -13,12 +13,6 @@
 //   { input = [0], values = { out_value = "#xa1" }, accesses = [] },
 //   { input = [1], values = { out_value = "#x00" }, accesses = [], exception = { constructor = "E", payload = "#xe1" } },
 // ]
-// [[capability_xfails]]
-// mode = "recursive"
-// checks = { "expect_rejections.2" = "异常占位返回仍触发 Arbitrary", expect_root_rejections = "根区域拒绝后退回普通执行" }
-// [[capability_xfails]]
-// mode = "flat"
-// checks = { "expect_rejections.2" = "异常占位返回仍触发 Arbitrary", expect_root_rejections = "根区域拒绝后退回普通执行" }
 // ---
 default Order dec
 $include <prelude.sail>

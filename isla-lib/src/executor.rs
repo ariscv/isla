@@ -2601,7 +2601,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     return Ok(result);
                 }
             }
-            region_merge::preflight(frame, task_state, shared_state)?;
+            if region_merge::preflight(frame, task_state, shared_state)? {
+                return Ok(Run::Suspended);
+            }
         }
         if matches!(&frame.pending_retry_operand, Some((pc, Val::Unit)) if *pc != frame.pc) {
             frame.pending_retry_operand = None;
@@ -4229,6 +4231,16 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 (*caller)(Val::Poison, frame, shared_state, solver)?
             }
 
+                if frame
+                    .region_execution
+                    .as_ref()
+                    .is_some_and(|execution| execution.terminal_exits && execution.catch_return.is_none())
+                    && frame.get_exception().is_some()
+                {
+                    frame.region_execution.as_mut().unwrap().ordinary_effect =
+                        Some(region_merge::ordinary_effect::Frontier::Terminal);
+                    return Ok(Run::Suspended);
+                }
             Instr::Exit(cause, info) => {
                 if matches!(cause, ExitCause::MatchFailure)
                     && task_state.execution_limits.as_ref().is_some_and(|limits| limits.filter_match_failures)
@@ -4266,6 +4278,14 @@ fn run_loop_inner<'ir, 'task, B: BV>(
         if frame.local_state.expression_retry_operands.is_some() {
             cost::make_mut(&mut frame.local_state).expression_retry_operands = None;
         }
+                if matches!(cause, ExitCause::Explicit | ExitCause::MatchFailure)
+                    && frame.region_execution.as_ref().is_some_and(|execution| execution.terminal_exits)
+                {
+                    // 终止指令在交付该守卫的任务中执行，正常成员留在区域内汇合。
+                    frame.region_execution.as_mut().unwrap().ordinary_effect =
+                        Some(region_merge::ordinary_effect::Frontier::Terminal);
+                    return Ok(Run::Suspended);
+                }
     }
 }
 

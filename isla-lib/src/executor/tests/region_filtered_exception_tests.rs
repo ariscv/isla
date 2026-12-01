@@ -142,15 +142,15 @@ fn region_filtered_exception_stops_plain_and_nested_calls_at_throw() {
 }
 
 #[test]
-fn region_filtered_exception_empty_and_unmatched_keep_rejection() {
+fn region_filtered_exception_empty_and_unmatched_deliver_the_exception() {
     for (ctor, names) in [(FILTERED, vec![]), ("Error_other", vec![FILTERED])] {
         let fixture = Fixture::new(ctor, false, false);
         let paths = fixture.run(true, &names);
         assert_eq!(paths.len(), 2);
-        assert!(paths.iter().all(|path| path.records.is_empty()));
+        assert!(paths.iter().all(|path| !path.records.is_empty()));
         assert!(paths.iter().any(|path| path.exception.is_some() && fixture.after_throw_executed(path)));
         let rejections = fixture.shared.execution_stats.arm_unsupported_json(&fixture.shared.symtab);
-        assert_eq!(rejections["top"][0]["reason"], "SpeculativeRejectReason::RegionEscaped");
+        assert!(rejections["top"].as_array().unwrap().is_empty());
     }
 }
 

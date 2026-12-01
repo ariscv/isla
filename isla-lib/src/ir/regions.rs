@@ -482,8 +482,14 @@ impl RegionCfg {
         })
     }
 
-    /// 绕过内部会合点的出口必须是普通 End。异常和断言终止沿原有组织者认证。
-    fn ordinary_return_bypass<B: BV>(&self, region: &Region, continuation: usize, instrs: &[Instr<Name, B>]) -> bool {
+    /// 找出绕过共享尾段的正常返回或真正的终止边。
+    fn ordinary_return_bypass<B: BV>(
+        &self,
+        region: &Region,
+        continuation: usize,
+        instrs: &[Instr<Name, B>],
+        allow_terminal: bool,
+    ) -> bool {
         let mut pending = vec![region.branch_pc];
         let mut visited = HashSet::new();
         let mut early_return = false;
@@ -499,9 +505,10 @@ impl RegionCfg {
             if successors.peek().is_none() {
                 return false;
             }
-            for (target, _) in successors {
+            for (target, kind) in successors {
                 match target {
                     RegionPoint::Instruction(next) => pending.push(next),
+                    RegionPoint::FunctionExit if kind == EdgeKind::Terminate && allow_terminal => early_return = true,
                     RegionPoint::FunctionExit => return false,
                 }
             }
@@ -598,7 +605,7 @@ pub struct FunctionRegions<B> {
     constant_returns: Option<HashMap<Name, bool>>,
     analysis: OnceLock<FunctionAnalysis>,
     regions: HashMap<usize, Result<Arc<Region>, RegionRejection>>,
-    normal_continuations: HashMap<usize, Option<usize>>,
+    normal_continuations: HashMap<(usize, bool), Option<usize>>,
 }
 
 /// 显式表达式、目的槽和隐式读取，供槽位与当前内容的分析共用。
@@ -843,8 +850,8 @@ impl<B: BV> FunctionRegions<B> {
     }
 
     /// 保留真实的函数返回边界。提前返回与共享延续分开推进，再一起尝试出口汇合。
-    pub(crate) fn normal_continuation(&mut self, branch_pc: usize) -> Option<usize> {
-        if let Some(pc) = self.normal_continuations.get(&branch_pc) {
+    pub(crate) fn normal_continuation(&mut self, branch_pc: usize, allow_terminal: bool) -> Option<usize> {
+        if let Some(pc) = self.normal_continuations.get(&(branch_pc, allow_terminal)) {
             return *pc;
         }
         let region = self.region(branch_pc).ok()?;
@@ -855,12 +862,12 @@ impl<B: BV> FunctionRegions<B> {
         let continuation = if returns && !region.has_back_edge {
             self.cfg().common_continuation(&region).filter(|pc| {
                 !matches!(self.instrs[*pc], Instr::End | Instr::Exit(..) | Instr::Arbitrary)
-                    && self.cfg().ordinary_return_bypass(&region, *pc, &self.instrs)
+                    && self.cfg().ordinary_return_bypass(&region, *pc, &self.instrs, allow_terminal)
             })
         } else {
             None
         };
-        self.normal_continuations.insert(branch_pc, continuation);
+        self.normal_continuations.insert((branch_pc, allow_terminal), continuation);
         continuation
     }
 
@@ -873,7 +880,11 @@ impl<B: BV> FunctionRegions<B> {
         if cfg.exception_pcs.contains(&branch_pc) {
             return Err(RegionRejection::ExceptionCheck);
         }
-        let join = cfg.immediate_postdominator(branch_pc)?;
+        let join = match cfg.immediate_postdominator(branch_pc) {
+            Ok(join) => join,
+            Err(RegionRejection::NoJoin) if cfg.assertion_tails.contains(&branch_pc) => RegionPoint::FunctionExit,
+            Err(reason) => return Err(reason),
+        };
         let mut nodes = BTreeSet::new();
         let mut pending: Vec<_> = cfg.successors(branch_pc).map(|(point, _)| point).collect();
         while let Some(point) = pending.pop() {
@@ -895,7 +906,11 @@ impl<B: BV> FunctionRegions<B> {
         // 是否在预算内抵达出口由真实推演决定，不能在静态层假定循环终止。
         let has_back_edge = match cfg.validate_region(branch_pc, join, &nodes) {
             Ok(()) => false,
-            Err(RegionRejection::HasBackEdge) if self.bounded_loops => true,
+            Err(RegionRejection::HasBackEdge)
+                if self.bounded_loops && cfg.postdominators.dominators(cfg.pcs[branch_pc]).is_some() =>
+            {
+                true
+            }
             Err(reason) => return Err(reason),
         };
         Ok(self.build_region(branch_pc, join, nodes, has_back_edge))
@@ -1101,12 +1116,6 @@ mod tests {
             vec![jump(4), jump(3), Instr::Goto(1), Instr::Exit(ExitCause::AssertionFailure, info), Instr::End],
             // 一臂无正常出口且无限循环，不能视为断言失败。
             vec![jump(2), Instr::Goto(1), Instr::End],
-            // 两臂均无正常出口。
-            vec![
-                jump(2),
-                Instr::Exit(ExitCause::AssertionFailure, info),
-                Instr::Exit(ExitCause::AssertionFailure, info),
-            ],
             vec![jump(2), Instr::Goto(0), Instr::Exit(ExitCause::AssertionFailure, info)],
         ] {
             assert!(matches!(
@@ -1219,6 +1228,9 @@ mod tests {
         assert_eq!(FunctionRegions::new(&triangle, HAVE_EXCEPTION).region(0).unwrap().nodes, [1].into_iter().collect());
     }
 
+        let all_failed =
+            [jump(2), Instr::Exit(ExitCause::AssertionFailure, info), Instr::Exit(ExitCause::AssertionFailure, info)];
+        assert_eq!(loop_regions(&all_failed, HAVE_EXCEPTION).region(0).unwrap().join, RegionPoint::FunctionExit);
     #[test]
     fn regions_four_term_or_chain_and_shared_join() {
         let body = vec![
