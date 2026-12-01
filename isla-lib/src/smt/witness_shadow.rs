@@ -1,4 +1,5 @@
 //! 独立模型副本的见证求值；只有完整前提为真才证明SAT，不能据此判断UNSAT。
+use super::rewrite::application;
 use super::*;
 
 pub(super) struct Bank<'ctx> {
@@ -245,6 +246,14 @@ impl<'ctx> Bank<'ctx> {
                             }
                         }
                     }
+                    if try_disjuncts {
+                        if let Some(model) = repair_compound(&root, *source, target) {
+                            return (
+                                serde_json::json!({"sat_claim":true,"method":"repair_compound_guard","attempts":attempts+1,"pool_size":self.models.len(),"eval_milliseconds":started.elapsed().as_secs_f64()*1000.0}),
+                                Some(model),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -291,6 +300,26 @@ mod tests {
         drop(solver.take_stashed_model().unwrap());
         assert_eq!(solver.check_sat_deadline(info, Duration::from_secs(1)), Sat);
         assert_eq!(test_query_count(), before + 1, "取走缓存模型后仍可使用见证池");
+    }
+
+    #[test]
+    fn entry_branch_repairs_complement_of_disjunction_with_two_fields() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let x = solver.declare_const(Ty::BitVec(8), info);
+        let y = solver.declare_const(Ty::BitVec(8), info);
+        let eq = |sym, value| Box::new(Exp::Eq(Box::new(Exp::Var(sym)), Box::new(Exp::Bits64(B64::new(value, 8)))));
+        assert_eq!(solver.check_sat_with(&Exp::And(eq(x, 3), eq(y, 4)), info), Sat);
+        let goal = Exp::Not(Box::new(Exp::Or(eq(x, 3), eq(y, 4))));
+        let before = test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&goal, info, false), Some(Sat));
+        assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(true));
+        assert_eq!(test_query_count() - before, 0);
+
+        solver.assert(*eq(y, 4));
+        assert_eq!(solver.check_sat_with_for_branch(&goal, info, false), Some(Unsat));
     }
 
     #[test]
@@ -622,7 +651,12 @@ impl Token {
     }
 }
 impl<'ctx, B: BV> Solver<'ctx, B> {
-    fn with_witness_terms<T>(&self, solver: Z3_solver, assumptions: &[Z3_ast], run: impl FnOnce(&[Z3_ast]) -> T) -> T {
+    pub(super) fn with_witness_terms<T>(
+        &self,
+        solver: Z3_solver,
+        assumptions: &[Z3_ast],
+        run: impl FnOnce(&[Z3_ast]) -> T,
+    ) -> T {
         unsafe {
             let assertions = Z3_solver_get_assertions(self.ctx.z3_ctx, solver);
             Z3_ast_vector_inc_ref(self.ctx.z3_ctx, assertions);
@@ -698,9 +732,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return false;
         }
         let metadata = crate::executor::stats::region_progress::query_metadata();
-        let (evaluation, model) = self.with_witness_terms(self.z3_solver, assumptions, |terms| {
-            self.shadow_witnesses.prove(terms, depth0 && entry_branch)
-        });
+        let (evaluation, model) = self
+            .with_witness_terms(self.z3_solver, assumptions, |terms| self.shadow_witnesses.prove(terms, entry_branch));
         let Some(model) = model else {
             return false;
         };
@@ -762,6 +795,67 @@ fn repair_targets(ctx: &Context, target: Z3_ast, try_disjuncts: bool) -> Vec<Ast
         }
     }
     targets
+}
+
+/// 沿布尔结构组合等式试值。每次改动只作用于模型副本，最终核验完整前提。
+unsafe fn repair_compound<'ctx>(root: &Ast<'ctx>, source: Z3_model, target: Z3_ast) -> Option<ModelCopy<'ctx>> {
+    unsafe fn search<'ctx>(
+        root: &Ast<'ctx>,
+        model: Z3_model,
+        mut pending: Vec<(Z3_ast, bool)>,
+        budget: &mut usize,
+        edited: bool,
+    ) -> Option<ModelCopy<'ctx>> {
+        *budget = budget.checked_sub(1)?;
+        if crate::executor::program_control::stopping() {
+            return None;
+        }
+        let ctx = root.ctx;
+        let z3 = ctx.z3_ctx;
+        let Some((term, positive)) = pending.pop() else {
+            if !edited {
+                return None;
+            }
+            let copy = copy_constants(ctx, model);
+            return (evaluate_bool(ctx, copy.model, root.z3_ast, true) == Some(true)).then_some(copy);
+        };
+        let (app, kind) = application(z3, term)?;
+        let arg = |index| Z3_get_app_arg(z3, app, index);
+        if kind == DeclKind::NOT as u32 {
+            pending.push((arg(0), !positive));
+        } else if kind == DeclKind::AND as u32 || kind == DeclKind::OR as u32 {
+            let children = (0..Z3_get_app_num_args(z3, app)).map(|index| (arg(index), positive));
+            if positive == (kind == DeclKind::AND as u32) {
+                pending.extend(children.rev());
+            } else {
+                return children.into_iter().find_map(|child| {
+                    let mut trial = pending.clone();
+                    trial.push(child);
+                    search(root, model, trial, budget, edited)
+                });
+            }
+        } else if kind == DeclKind::ITE as u32 {
+            let current = evaluate_bool(ctx, model, arg(0), false).unwrap_or(true);
+            return [current, !current].into_iter().find_map(|side| {
+                let mut trial = pending.clone();
+                trial.push((arg(if side { 1 } else { 2 }), positive));
+                trial.push((arg(0), side));
+                search(root, model, trial, budget, edited)
+            });
+        } else if evaluate_bool(ctx, model, term, false) != Some(positive) {
+            let term = owned_ast(ctx, term);
+            let goal = if positive { term } else { term.mk_not() };
+            let copy = repair_equality(ctx, model, goal.z3_ast)?;
+            return search(root, copy.model, pending, budget, true);
+        }
+        search(root, model, pending, budget, edited)
+    }
+
+    let (_, kind) = application(root.ctx.z3_ctx, target)?;
+    if ![DeclKind::NOT, DeclKind::AND, DeclKind::OR, DeclKind::ITE].iter().any(|&operator| kind == operator as u32) {
+        return None;
+    }
+    search(root, source, vec![(target, true)], &mut 48, false)
 }
 
 /// 只识别简单BV等式/不等式，不做搜索；试值后仍必须验证完整前提。

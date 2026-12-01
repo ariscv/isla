@@ -154,12 +154,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 仅改写查询输入。执行迹保留标签比较，供解包检查复用路径守卫。
     pub(super) fn project_ctor_branch(&mut self, exp: &Exp<Sym>, info: SourceLoc) -> Option<Exp<Sym>> {
         let (guard, mismatch) = dedup::literal(exp)?;
-        let (tag, constructor, identity) = self.decls[&guard].ctor_test.as_deref()?;
-        if !self.decls.get(tag).is_some_and(|binding| binding.has_identity(identity)) {
-            return None;
-        }
-        let matches = self.project_ctor_match(*tag, *constructor, info)?;
+        let (tag, constructor) = self.joined_ctor_test(guard)?;
+        let matches = self.project_ctor_match(tag, constructor, info)?;
         Some(if mismatch { Exp::Not(Box::new(matches)) } else { matches })
+    }
+
+    pub(crate) fn joined_ctor_test(&self, guard: Sym) -> Option<(Sym, Name)> {
+        let (tag, constructor, identity) = self.decls[&guard].ctor_test.as_deref()?;
+        self.decls.get(tag).filter(|binding| binding.has_identity(identity)).map(|_| (*tag, *constructor))
     }
 
     fn project_ctor_match(&mut self, tag: Sym, constructor: Name, info: SourceLoc) -> Option<Exp<Sym>> {

@@ -68,6 +68,60 @@ fn rejection_diagnostic_process() -> Option<Vec<serde_json::Value>> {
 }
 
 #[test]
+fn merged_constructor_branch_defers_to_region_exit() {
+    if rejection_diagnostic_process().is_some() {
+        return;
+    }
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    crate::config::RegionOptions { defer_exit_check: true, ..Default::default() }.configure();
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let value = test_name(740);
+    let some = test_name(741);
+    let none = test_name(742);
+    let program = vec![
+        Instr::Jump(Exp::Kind(some, Box::new(Exp::Id(value))), 3, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Unwrap(some, Box::new(Exp::Id(value))), info()),
+        Instr::Goto(4),
+        Instr::Copy(Loc::Id(RETURN), Exp::Unwrap(none, Box::new(Exp::Id(value))), info()),
+        Instr::End,
+    ];
+    let mut frame = make_frame(program);
+    let selector = solver.declare_const(smtlib::Ty::Bool, info());
+    let tag = solver.fresh();
+    solver.add_join_definition(
+        smtlib::Def::DefineConst(
+            tag,
+            Formula::Ite(Box::new(Formula::Var(selector)), Box::new(some.to_smt()), Box::new(none.to_smt())),
+        ),
+        false,
+        info(),
+    );
+    let payloads = [(some, Val::Bits(B64::new(0, 1))), (none, Val::Bits(B64::new(1, 1)))];
+    frame.vars_mut().insert(value, UVal::Init(Val::SymbolicCtor(tag, payloads.into_iter().collect())));
+    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let shared = empty_shared_state();
+    let queue = Worker::new_lifo();
+    let before = crate::smt::test_query_count();
+    let result = run_loop(
+        0,
+        TaskId::fresh(),
+        &mut Fraction::one(),
+        PathTimeout::unlimited(),
+        None,
+        &SingleForkSink { queue: &queue },
+        &mut frame,
+        &state,
+        &shared,
+        &mut solver,
+    );
+    assert!(matches!(result, Ok(Run::Finished(Val::Symbolic(_)))));
+    assert!(queue.is_empty());
+    assert_eq!(frame.region_merge_records().len(), 1);
+    assert_eq!(crate::smt::test_query_count() - before, 1, "只有区域出口认证应查询求解器");
+}
+
+#[test]
 fn diagnostics_region_rejection_keeps_the_origin_across_attempts() {
     let Some(rows) = rejection_diagnostic_process() else {
         diagnostics::configure("detail").unwrap();

@@ -2831,7 +2831,16 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         let test_false = Not(Box::new(Var(v)));
 
                         // 有限额时先核对两侧确实可行，随后只登记一次普通分叉。
-                        let deferred_comparison = deferred_comparison && !tracks_policy_forks;
+                        let defer_feasibility = !tracks_policy_forks
+                            && (deferred_comparison
+                                || region_merge::defer_joined_ctor_branch(
+                                    v,
+                                    frame,
+                                    task_state,
+                                    shared_state,
+                                    solver,
+                                    *info,
+                                ));
                         let ordinary_fork = |frame: &mut LocalFrame<'ir, B>| match limit_handler.as_ref() {
                             Some(handler) => handler.on_branch_fork(
                                 cost::make_mut(&mut frame.execution_limit_state),
@@ -2848,7 +2857,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         let mut attempted = false;
                         let mut prefix_resume;
                         let (can_be_true, can_be_false) = loop {
-                            let (can_be_true, can_be_false) = if deferred_comparison && !attempted {
+                            let (can_be_true, can_be_false) = if defer_feasibility && !attempted {
                                 // 区域事务用互补守卫构造两臂，并由出口认证。
                                 (true, true)
                             } else {
@@ -2921,7 +2930,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                         region_merge::RegionResult::Dead => return Ok(Run::Dead),
                                         region_merge::RegionResult::Suspended
                                         | region_merge::RegionResult::Separate { .. } => return Ok(Run::Suspended),
-                                        region_merge::RegionResult::Rejected if deferred_comparison => {
+                                        region_merge::RegionResult::Rejected if defer_feasibility => {
                                             attempted = true;
                                             continue;
                                         }
