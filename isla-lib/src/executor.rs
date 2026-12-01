@@ -8307,7 +8307,7 @@ mod tests {
                 let branch = test_name(490);
                 let bits = test_name(491);
                 let integer = test_name(492);
-                let outcomes = run_all_with_shared_state(
+                let outcomes = run_all_observed(
                     vec![
                         Instr::Decl(branch, Ty::Bool, info()),
                         Instr::Decl(bits, Ty::Bits(8), info()),
@@ -8326,8 +8326,14 @@ mod tests {
                         Instr::End,
                     ],
                     ExecutionLimits::default().with_path_merging(enabled),
-                    empty_shared_state(),
-                );
+                    &empty_shared_state(),
+                    RegisterBindings::new(),
+                    HashMap::default(),
+                    observe_finished,
+                )
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
                 let values: Vec<_> = outcomes
                     .into_iter()
                     .map(|r| match r {
@@ -8485,7 +8491,7 @@ mod tests {
                     );
                     let outcomes = outcomes.into_inner().unwrap();
                     eprintln!("分段位向量：算子={name}，合并={enabled}，结果={outcomes:?}");
-                    let expected = if name == "string_of_bits" { "#x0a0b" } else { "2571" };
+                    let expected = if name == "string_of_bits" { "0x0a0b" } else { "2571" };
                     assert!(!outcomes.is_empty(), "字符串转换必须有可达结果");
                     assert!(
                         outcomes.iter().all(|r| *r == format!("完成 String(\"{expected}\")")),
@@ -8725,7 +8731,7 @@ mod tests {
                     let integer = test_name(472);
                     let text = test_name(473);
                     let unary = primop::unary_primops::<B64>();
-                    let results = run_all_with_shared_state(
+                    let results = run_all_observed(
                         vec![
                             Instr::Decl(branch, Ty::Bool, info()),
                             Instr::Decl(bits, Ty::Bits(8), info()),
@@ -8747,8 +8753,14 @@ mod tests {
                             Instr::End,
                         ],
                         retry_test_limits(enabled),
-                        empty_shared_state(),
-                    );
+                        &empty_shared_state(),
+                        RegisterBindings::new(),
+                        HashMap::default(),
+                        observe_finished,
+                    )
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>();
                     let values: Vec<_> = results
                         .iter()
                         .map(|r| match r {
@@ -9188,7 +9200,7 @@ mod tests {
             solver.assert(smtlib::Exp::Var(c));
             let result = f(merged, &mut solver, info());
             eprintln!("129 位唯一候选的十进制转换：{result:?}");
-            assert_eq!(result.unwrap(), Val::String("1".into()));
+            assert_eq!(observed_scalars(&result.unwrap(), &mut solver), vec![Val::String("1".into())]);
         }
 
         #[test]
@@ -9221,17 +9233,27 @@ mod tests {
                 let state =
                     TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
                 let results = Mutex::new(Vec::new());
-                start_single(frame.task(TaskId::fresh(), &state), &shared, &results, &|_, _, result, _, _, results| {
-                    let outcome = match result {
-                        Ok((Run::Finished(value), _)) => format!("完成 {value:?}"),
-                        Err((error, _)) => format!("错误 {error:?}"),
-                        _ => panic!("异常结果"),
-                    };
-                    results.lock().unwrap().push(outcome);
-                });
-                let results = results.into_inner().unwrap();
-                eprintln!("129 位十进制字符串：合并={enabled}，结果={results:?}");
-                assert_eq!(results.iter().filter(|r| r.starts_with("完成")).count(), 2);
+                start_single(
+                    frame.task(TaskId::fresh(), &state),
+                    &shared,
+                    &results,
+                    &|_, _, result, _, mut solver, results| {
+                        let Ok((Run::Finished(value), _)) = result else { panic!("必须完成") };
+                        let strings = observed_scalars(&value, &mut solver)
+                            .into_iter()
+                            .map(|v| match v {
+                                Val::String(s) => s,
+                                _ => unreachable!(),
+                            })
+                            .collect::<Vec<_>>();
+                        results.lock().unwrap().push(strings);
+                    },
+                );
+                let paths = results.into_inner().unwrap();
+                assert_eq!(paths.len(), if enabled { 1 } else { 2 });
+                let mut values: Vec<_> = paths.into_iter().flatten().collect();
+                values.sort();
+                assert_eq!(values, ["1", "2"]);
             }
         }
 
@@ -9681,17 +9703,27 @@ mod tests {
                 let state =
                     TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
                 let results = Mutex::new(Vec::new());
-                start_single(frame.task(TaskId::fresh(), &state), &shared, &results, &|_, _, result, _, _, results| {
-                    let outcome = match result {
-                        Ok((Run::Finished(value), _)) => format!("完成 {value:?}"),
-                        Err((error, _)) => format!("错误 {error:?}"),
-                        _ => panic!("异常结果"),
-                    };
-                    results.lock().unwrap().push(outcome);
-                });
-                let results = results.into_inner().unwrap();
-                eprintln!("129位字符串：合并={enabled}，结果={results:?}");
-                assert_eq!(results.iter().filter(|r| r.starts_with("完成")).count(), 2);
+                start_single(
+                    frame.task(TaskId::fresh(), &state),
+                    &shared,
+                    &results,
+                    &|_, _, result, _, mut solver, results| {
+                        let Ok((Run::Finished(value), _)) = result else { panic!("必须完成") };
+                        let strings = observed_scalars(&value, &mut solver)
+                            .into_iter()
+                            .map(|v| match v {
+                                Val::String(s) => s,
+                                _ => unreachable!(),
+                            })
+                            .collect::<Vec<_>>();
+                        results.lock().unwrap().push(strings);
+                    },
+                );
+                let paths = results.into_inner().unwrap();
+                assert_eq!(paths.len(), if enabled { 1 } else { 2 });
+                let mut values: Vec<_> = paths.into_iter().flatten().collect();
+                values.sort();
+                assert_eq!(values, ["0x000000000000000000000000000000001", "0x000000000000000000000000000000002"]);
             }
         }
     }
@@ -9843,7 +9875,7 @@ mod tests {
                     let branch = test_name(330);
                     let data = test_name(331);
                     let integer = test_name(332);
-                    let results = run_all_with_bindings(
+                    let results = run_all_observed(
                         vec![
                             Instr::Decl(branch, Ty::Bool, info()),
                             Instr::Decl(data, Ty::Bits(8), info()),
@@ -9867,10 +9899,14 @@ mod tests {
                             Instr::End,
                         ],
                         ExecutionLimits::default().with_path_merging(enabled),
-                        empty_shared_state(),
+                        &empty_shared_state(),
                         RegisterBindings::new(),
                         HashMap::default(),
-                    );
+                        observe_finished,
+                    )
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>();
                     let mut values: Vec<String> = results
                         .into_iter()
                         .map(|r| match r.unwrap() {
@@ -10233,7 +10269,7 @@ mod tests {
                 let branch = test_name(320);
                 let data = test_name(321);
                 let string = test_name(322);
-                let results = run_all_with_bindings(
+                let results = run_all_observed(
                     vec![
                         Instr::Decl(branch, Ty::Bool, info()),
                         Instr::Decl(data, Ty::Bits(8), info()),
@@ -10252,16 +10288,20 @@ mod tests {
                             Loc::Id(RETURN),
                             primop::binary_primops()["eq_string"],
                             Exp::Id(string),
-                            Exp::String(B64::new(1, 8).to_string()),
+                            Exp::String("0x01".into()),
                             info(),
                         ),
                         Instr::End,
                     ],
                     retry_test_limits(enabled),
-                    empty_shared_state(),
+                    &empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
-                );
+                    observe_finished,
+                )
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
                 for r in &results {
                     match r {
                         Ok(Run::Finished(v)) => eprintln!("字符串转换：合并={enabled}，返回={v:?}"),
@@ -14131,6 +14171,39 @@ fn zcaller(za, zb) {
         run_all_observed(instrs, limits, shared_state, regs, lets, |result, _| result)
     }
 
+    // 在完成路径的同一求解器中枚举观测结果，并阻断已经计入的结果。
+    fn observed_scalars<B: BV>(value: &Val<B>, solver: &mut Solver<B>) -> Vec<Val<B>> {
+        let mut values = Vec::new();
+        while solver.check_sat(info()).is_sat().unwrap() {
+            let concrete = Model::new(solver).get_val(value).unwrap();
+            let equal = match &concrete {
+                Val::String(_) => primop::eq_string(value.clone(), concrete.clone(), solver, info()).unwrap(),
+                Val::Bool(_) => primop::eq_anything(value.clone(), concrete.clone(), solver, info()).unwrap(),
+                _ => panic!("预期字符串或布尔观测"),
+            };
+            values.push(concrete);
+            match equal {
+                Val::Bool(true) => break,
+                Val::Symbolic(sym) => solver.assert(smtlib::Exp::Not(Box::new(smtlib::Exp::Var(sym)))),
+                _ => panic!("模型必须满足观测值等式"),
+            }
+            assert!(values.len() <= 4, "该夹具至多有四个结果");
+        }
+        values
+    }
+
+    fn observe_finished(
+        result: Result<Run<B64>, ExecError>,
+        solver: &mut Solver<B64>,
+    ) -> Vec<Result<Run<B64>, ExecError>> {
+        match result {
+            Ok(Run::Finished(value)) => {
+                observed_scalars(&value, solver).into_iter().map(|v| Ok(Run::Finished(v))).collect()
+            }
+            other => vec![other],
+        }
+    }
+
     // 在完成路径上核对符号数据只有一个值；位宽仍由执行器出口确定。
     fn verify_constant_bit_result(
         result: Result<Run<B64>, ExecError>,
@@ -15199,12 +15272,16 @@ fn zcaller(za, zb) {
                     }
                 }
             }
-            let results = run_all_with_shared_state(
+            let results = run_all_observed(
                 program,
                 ExecutionLimits::default().with_path_merging(true),
-                empty_shared_state(),
+                &empty_shared_state(),
+                RegisterBindings::new(),
+                HashMap::default(),
+                observe_finished,
             );
-            assert_eq!(results.len(), if observed { 4 } else { 1 }, "只有实际读取字符串的消费者才能触发四值枚举");
+            assert_eq!(results.len(), 1, "比较只产生布尔谓词");
+            let results = results.into_iter().flatten().collect::<Vec<_>>();
             if condition {
                 assert!(results.iter().any(|result| matches!(result, Ok(Run::Finished(Val::Bool(true))))));
                 if observed {

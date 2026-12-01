@@ -17,15 +17,6 @@
 //   { input = [1, 2], values = { out_value = "#x02", formatted_match = "false" }, accesses = [] },
 //   { input = [1, 3], values = { out_value = "#x03", formatted_match = "false" }, accesses = [] },
 // ]
-// [[capability_xfails]]
-// mode = "off"
-// checks = { expect_paths = "格式化按符号位向量的四个值拆开。", shape = "选择符号值的一臂被进一步按 x 拆开。", tail_function = "格式化引入的额外分支分别进入尾段。" }
-// [[capability_xfails]]
-// mode = "recursive"
-// checks = { expect_paths = "选择合并后，格式化仍按四个值拆开。", shape = "路径分组由格式化输入的取值决定。", tail_function = "格式化后的逐值路径分别进入尾段。" }
-// [[capability_xfails]]
-// mode = "flat"
-// checks = { expect_paths = "选择合并后，格式化仍按四个值拆开。", shape = "路径分组由格式化输入的取值决定。", tail_function = "格式化后的逐值路径分别进入尾段。" }
 // ---
 default Order dec
 $include <prelude.sail>

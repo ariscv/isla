@@ -300,6 +300,14 @@ impl<B: PartialEq> PartialEq for OverlayVector<B> {
 
 impl<B: Eq> Eq for OverlayVector<B> {}
 
+/// 位向量的文本格式。整数十六进制省略前导零，十进制解释为补码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TextFormat {
+    Bits,
+    Hex,
+    Decimal,
+}
+
 /// A value is either a symbolic value, represented as `Symbolic(n)`
 /// for where n is the identifier of the variable in the SMT solver,
 /// or one of the concrete values in this enum.
@@ -319,6 +327,8 @@ pub enum Val<B> {
     Bits(B),
     MixedBits(Vec<BitsSegment<B>>),
     String(String),
+    FormattedString(TextFormat, Sym, u32, Option<Sym>),
+    StringConcat(Box<(Val<B>, Val<B>)>),
     /// 布尔守卫选取备选值。不同位宽的备选各自保留原生位宽。
     Guarded(Sym, Box<(Val<B>, Val<B>)>),
     /// 数据的 SMT 宽度为 cap，长度是 128 位整数，长度以上的位均为零。
@@ -368,6 +378,10 @@ impl<B: BV> Val<B> {
                     })
                     .collect(),
             ),
+            FormattedString(fmt, sym, width, len) => {
+                FormattedString(*fmt, remap.get(*sym), *width, len.map(|s| remap.get(s)))
+            }
+            StringConcat(parts) => StringConcat(Box::new((parts.0.remap_symbols(remap), parts.1.remap_symbols(remap)))),
             String(value) => String(value.clone()),
             Guarded(guard, values) => {
                 Guarded(remap.get(*guard), Box::new((values.0.remap_symbols(remap), values.1.remap_symbols(remap))))
@@ -444,6 +458,14 @@ impl<B: BV> Val<B> {
             SymBits { data, len, .. } => {
                 vars.insert(*data);
                 vars.insert(*len);
+            }
+            StringConcat(parts) => {
+                parts.0.collect_symbolic_variables(vars);
+                parts.1.collect_symbolic_variables(vars);
+            }
+            FormattedString(_, v, _, len) => {
+                vars.insert(*v);
+                vars.extend(*len);
             }
             Symbolic(v) => {
                 vars.insert(*v);
@@ -566,6 +588,7 @@ impl<B: BV> Val<B> {
                 values.1.write(buf, shared_state)?;
                 write!(buf, ")")
             }
+            FormattedString(..) | StringConcat(_) => write!(buf, "{self:?}"),
             String(s) => write!(buf, "\"{}\"", s),
             Enum(EnumMember { enum_id, member }) => {
                 let members = shared_state.type_info.enums.get(&enum_id.to_name()).ok_or_else(|| {

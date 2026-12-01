@@ -289,7 +289,7 @@ fn shape<B: BV>(value: &Val<B>, solver: &dyn crate::primop_util::merge_terms::Me
         Val::Bool(_) => "Bool",
         Val::Bits(_) => "Bits",
         Val::MixedBits(_) => "MixedBits",
-        Val::String(_) => "String",
+        Val::FormattedString(..) | Val::StringConcat(_) | Val::String(_) => "String",
         Val::Unit => "Unit",
         Val::OverlayVector(_) | Val::Vector(_) => "Vector",
         Val::List(_) => "List",

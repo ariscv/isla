@@ -534,6 +534,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         PathConditions::new(self).is_some_and(|prefix| slice.0.borrow_mut().excludes_guarded_assertion(exp, &prefix))
     }
 
+    pub(crate) fn structural_bits(&self, sym: Sym) -> Option<Vec<bool>> {
+        match self.translate_exp(&Exp::Var(sym)).finite_bits()? {
+            Exp::Bits(bits) => Some(bits),
+            Exp::Bits64(bits) => Some(bits.to_vec()),
+            _ => unreachable!("结构常量必须是位向量"),
+        }
+    }
+
     pub(crate) fn finite_domain_enabled(&self) -> bool {
         self.finite_prefix.is_some()
     }

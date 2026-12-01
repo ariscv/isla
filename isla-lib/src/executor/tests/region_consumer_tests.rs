@@ -618,8 +618,8 @@ fn region_sym_bits_concretizes_at_boundaries() {
         ],
         16,
     );
-    assert_eq!(paths.len(), 2);
-    assert!(paths.iter().all(|path| matches!(path.value, Val::String(_))));
+    assert_eq!(paths.len(), 1);
+    assert!(matches!(paths[0].value, Val::FormattedString(crate::ir::TextFormat::Bits, _, _, Some(_))));
 
     let paths = run(
         vec![
