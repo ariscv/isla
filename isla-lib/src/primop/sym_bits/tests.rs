@@ -455,22 +455,70 @@ fn vector_access_uses_known_lower_bound_without_resolving_length() -> Result<(),
     let index = Val::I128(0);
     let args = [bits.clone(), index.clone()];
     let before = CONCRETE_LENGTH_CALLS.with(std::cell::Cell::get);
+    solver.assert(binary(Exp::Bvule, Exp::Var(len), int(16)));
     let lower_bound = binary(Exp::Bvsle, int(8), Exp::Var(len));
     let arm = solver.start_transaction_with_guard(Some(lower_bound));
-    assert!(supports_binary(vector_access::<B64>, &args, solver));
+    assert!(supports_binary(vector_access::<B64>, &args));
     let actual = vector_access(bits.clone(), index.clone(), solver, info)?;
     assert_eq!(length_bits(&actual, solver, info)?, 1);
     assert_eq!(CONCRETE_LENGTH_CALLS.with(std::cell::Cell::get), before);
     let expected = Exp::Extract(0, 0, Box::new(Exp::Var(data)));
     let different = binary(Exp::Neq, expected, smt_value(&actual, info)?);
     assert_eq!(solver.check_sat_with(&different, info), SmtResult::Unsat);
-    assert!(!supports_binary(vector_access, &[bits.clone(), Val::I128(-1)], solver));
-    assert!(!supports_binary(vector_access, &[bits.clone(), Val::I128(8)], solver));
+    assert!(matches!(
+        vector_access(bits.clone(), Val::I128(-1), solver, info),
+        Err(ExecError::OutOfBounds("vector_access"))
+    ));
+    assert!(matches!(vector_access(bits.clone(), Val::I128(8), solver, info), Err(ExecError::RetryCondition(..))));
     solver.rollback_transaction(arm);
-    assert!(!supports_binary(vector_access, &args, solver));
+    assert!(supports_binary(vector_access, &args));
     assert!(matches!(
         concretize(&mut bits.clone(), solver, info),
         Err(ExecError::SymbolicNatural { operation: LENGTH_BOUNDARY, .. }),
     ));
+    Ok(())
+}
+
+#[test]
+fn dynamic_bit_read_and_write_check_actual_length_before_shifting() -> Result<(), ExecError> {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let choice = solver.declare_const(Ty::Bool, info);
+    let len = solver.define_const(choose(Exp::Var(choice), int(4), int(8)), info);
+    let data = solver.define_bitvector(bits64(2, 8), info);
+    let index = solver.declare_const(Ty::BitVec(128), info);
+    let bits = Val::SymBits { data, len, cap: 8 };
+    let idx = Val::Symbolic(index);
+    let mut frame = LocalFrame::new(RETURN, &[], &crate::ir::Ty::Unit, None, &[]);
+    let update_args = vec![bits.clone(), idx.clone(), Val::Bits(B64::BIT_ONE)];
+    assert!(supports_binary(vector_access, &[bits.clone(), idx.clone()]));
+    assert!(supports_variadic(vector_update, &update_args, &solver));
+    assert!(matches!(vector_access(bits.clone(), idx.clone(), &mut solver, info), Err(ExecError::RetryCondition(..))));
+    assert!(matches!(
+        vector_update(update_args.clone(), &mut solver, &mut frame, info),
+        Err(ExecError::RetryCondition(..))
+    ));
+    for (short, i, valid) in [(true, 3, true), (true, 4, false), (false, 4, true), (false, 256, false)] {
+        let mut check = Solver::from_checkpoint(&ctx, checkpoint(&mut solver));
+        check.assert_eq(Exp::Var(choice), Exp::Bool(short));
+        check.assert_eq(Exp::Var(index), int(i));
+        let read = vector_access(bits.clone(), idx.clone(), &mut check, info);
+        let write = vector_update(update_args.clone(), &mut check, &mut frame, info);
+        if valid {
+            let read = smt_value(&read?, info)?;
+            assert_eq!(check.check_sat_with(&binary(Exp::Neq, read, bits64(0, 1)), info), SmtResult::Unsat);
+            let Val::SymBits { data, len: updated_len, .. } = write? else { panic!("更新须保留符号宽度") };
+            assert_eq!(updated_len, len);
+            assert_eq!(
+                check.check_sat_with(&binary(Exp::Neq, Exp::Var(data), bits64(2 | 1 << i, 8)), info),
+                SmtResult::Unsat
+            );
+        } else {
+            assert!(matches!(read, Err(ExecError::OutOfBounds("vector_access"))));
+            assert!(matches!(write, Err(ExecError::OutOfBounds("vector_update"))));
+        }
+    }
     Ok(())
 }

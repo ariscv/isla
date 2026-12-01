@@ -757,7 +757,8 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                         | Op::Concat
                         | Op::Slice(_)
                         | Op::ZeroExtend(_)
-                ) {
+                ) && !(matches!(op, Op::Bvaccess) && primop::sym_bits::is_dynamic(value))
+                {
                     primop::sym_bits::concretize(value, solver, info)?;
                 }
             }
@@ -3269,7 +3270,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         )?;
                     }
                 }
-                if !primop::sym_bits::supports_binary(*f, &args, solver) {
+                if !primop::sym_bits::supports_binary(*f, &args) {
                     for value in &mut args {
                         primop::sym_bits::concretize(value, solver, *info)?;
                     }

@@ -2654,6 +2654,13 @@ pub(crate) fn vector_access<B: BV>(
     if let Some((data, index)) = sym_bits::proven_bit_index(&vec, &n, solver) {
         return solver.define_bitvector(Exp::Extract(index, index, Box::new(Exp::Var(data))), info).into();
     }
+    if let Val::SymBits { data, len, cap } = vec {
+        let index = int_exp_128(&n, solver, "vector_access", info)?;
+        let valid = Exp::Bvult(Box::new(index.clone()), Box::new(Exp::Var(len)));
+        check_vector_range(valid, "vector_access", solver, info)?;
+        let shifted = smt_shift(Exp::Var(data), cap, index, 128, Exp::Bvlshr, smt_zeros(i128::from(cap)));
+        return solver.define_bitvector(Exp::Extract(0, 0, Box::new(shifted)), info).into();
+    }
     if matches!(&vec, Val::Bits(_) | Val::MixedBits(_) | Val::Symbolic(_)) {
         let length = length_bits(&vec, solver, info)?;
         if length == 0 {
@@ -2769,11 +2776,12 @@ fn check_slice_update_bounds<B: BV>(
     };
     assert!(matches!(width, 64 | 128), "更新索引必须是机器整数或整数");
     let in_bounds = Exp::Bvule(Box::new(index), Box::new(smt_u64_width(u64::from(max_index), width)));
-    check_slice_update_range(in_bounds, solver, info)
+    check_vector_range(in_bounds, "vector_update", solver, info)
 }
 
-fn check_slice_update_range<B: BV>(
+fn check_vector_range<B: BV>(
     in_bounds: Exp<Sym>,
+    operation: &'static str,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<(), ExecError> {
@@ -2781,7 +2789,7 @@ fn check_slice_update_range<B: BV>(
         && solver.check_sat_with_for_range(&Exp::Not(Box::new(in_bounds.clone())), info).is_sat()?
     {
         if !solver.check_sat_with_for_range(&in_bounds, info).is_sat()? {
-            return Err(ExecError::OutOfBounds("vector_update"));
+            return Err(ExecError::OutOfBounds(operation));
         }
         return Err(ExecError::RetryCondition(in_bounds, info));
     }
@@ -3096,6 +3104,9 @@ pub fn vector_update<B: BV>(
     _: &mut LocalFrame<B>,
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
+    if sym_bits::is_dynamic(&args[0]) {
+        return sym_bits::update_subrange(&args[0], &args[1], &args[2], solver, info);
+    }
     // We could support some MixedBits cases directly, if necessary
     if matches!(args[0], Val::Vector(_) | Val::OverlayVector(_)) {
         if !matches!(args[1], Val::I64(_) | Val::I128(_) | Val::Symbolic(_)) {

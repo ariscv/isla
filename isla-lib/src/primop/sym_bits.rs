@@ -471,23 +471,19 @@ pub(super) fn update_subrange<B: BV>(
 ) -> Result<Val<B>, ExecError> {
     let target = Word::from_value(target, solver, info)?;
     let update = Word::from_value(update, solver, info)?;
-    let length = u32::try_from(constant_length(&target.len).expect("更新目标必须具有固定长度")).unwrap();
-    let Val::Symbolic(index) = *index else { unreachable!("更新索引必须是符号整数") };
-    let index_width = solver.length(index).expect("更新索引必须是位向量");
-    let index = Exp::Var(index);
+    let index = int_exp_128(index, solver, "vector_update", info)?;
     let max_index = binary(Exp::Bvsub, target.len.clone(), update.len.clone());
-    // 先以原始索引位宽判定范围，再把位置调整到目标容量。无符号比较同时排除负索引。
-    let in_bounds = binary(Exp::Bvule, index.clone(), resize(max_index, 128, index_width));
-    let in_bounds = if update.cap <= length {
+    let in_bounds = binary(Exp::Bvule, index.clone(), max_index);
+    let in_bounds = if constant_length(&target.len).is_some_and(|width| i128::from(update.cap) <= width) {
         in_bounds
     } else {
         let fits = binary(Exp::Bvule, update.len.clone(), target.len.clone());
         // 长度可能超过目标时，单独约束长度，防止差值下溢放行错误的位置。
         binary(Exp::And, fits, in_bounds)
     };
-    check_slice_update_range(in_bounds, solver, info)?;
+    check_vector_range(in_bounds, "vector_update", solver, info)?;
 
-    let shift = |data| smt_shift(data, target.cap, index.clone(), index_width, Exp::Bvshl, zero(target.cap));
+    let shift = |data| smt_shift(data, target.cap, index.clone(), 128, Exp::Bvshl, zero(target.cap));
     let mask = shift(low_mask(target.cap, update.len.clone()));
     let kept = binary(Exp::Bvand, target.data, Exp::Bvnot(Box::new(mask.clone())));
     let written = binary(Exp::Bvand, shift(update.low(target.cap)), mask);
@@ -677,10 +673,10 @@ pub(crate) fn supports_unary<B: BV>(f: Unary<B>) -> bool {
         .any(|&candidate| std::ptr::fn_addr_eq(f, candidate))
 }
 
-pub(crate) fn supports_binary<B: BV>(f: Binary<B>, args: &[Val<B>], solver: &Solver<B>) -> bool {
+pub(crate) fn supports_binary<B: BV>(f: Binary<B>, args: &[Val<B>]) -> bool {
     if std::ptr::fn_addr_eq(f, vector_access::<B> as Binary<B>) {
         let [bits, index] = args else { unreachable!("二元原语须有两个操作数") };
-        return proven_bit_index(bits, index, solver).is_some();
+        return is_dynamic(bits) && matches!(index, Val::I128(_) | Val::I64(_) | Val::Symbolic(_));
     }
     [
         eq_bits::<B> as Binary<B>,
@@ -711,6 +707,8 @@ pub(crate) fn supports_binary<B: BV>(f: Binary<B>, args: &[Val<B>], solver: &Sol
 
 pub(crate) fn supports_variadic<B: BV>(f: Variadic<B>, args: &[Val<B>], solver: &Solver<B>) -> bool {
     [super::slice::<B> as Variadic<B>, super::subrange].iter().any(|&candidate| std::ptr::fn_addr_eq(f, candidate))
+        || (std::ptr::fn_addr_eq(f, vector_update::<B> as Variadic<B>)
+            && matches!(args, [Val::SymBits { .. }, Val::I128(_) | Val::I64(_) | Val::Symbolic(_), _]))
         || (std::ptr::fn_addr_eq(f, vector_update_subrange::<B> as Variadic<B>)
             && supports_update_subrange(args, solver))
 }
