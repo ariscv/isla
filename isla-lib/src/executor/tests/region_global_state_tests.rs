@@ -537,23 +537,27 @@ fn global_state_callee_indirect_write_matches_forked_state() {
 }
 
 #[test]
-fn global_state_callee_address_and_other_write_effects_stay_in_summary() {
+fn global_state_callee_indirect_writes_are_admitted_and_other_effects_reject() {
     let mut shared = empty_shared_state();
     let callee = helper(&mut shared);
     let argument = shared.functions[&callee].0[0].0;
-    for (instruction, reason) in [
+    for (instruction, effect, reason) in [
         (
             Instr::Copy(Loc::Addr(Box::new(Loc::Id(argument))), Exp::Bool(true), info()),
-            SpeculativeRejectReason::CalleeStateWrite,
+            primop::Effect::WritesState,
+            None,
         ),
         (
             Instr::PrimopVariadic(Loc::Id(RETURN), primop::variadic_primops()["platform_write_mem"], vec![], info()),
-            SpeculativeRejectReason::StateEffect,
+            primop::Effect::WritesMemory,
+            Some(SpeculativeRejectReason::StateEffect),
         ),
     ] {
         shared.functions.get_mut(&callee).unwrap().2 = Box::leak(vec![instruction, Instr::End].into_boxed_slice());
         let summaries = region_summary::function_effect_summaries(&shared, true);
-        assert_eq!(summaries[&callee].rejection.as_ref().unwrap().reason, reason);
+        let summary = &summaries[&callee];
+        assert_eq!(summary.effect, effect);
+        assert_eq!(summary.rejection.as_ref().map(|rejection| rejection.reason), reason);
     }
 }
 

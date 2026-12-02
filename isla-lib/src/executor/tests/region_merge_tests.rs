@@ -582,7 +582,7 @@ fn check_group_register_reads(repeated: bool, omit_one: bool) {
                 }
                 if let Some(root) = path.records.last() {
                     assert_eq!(
-                        reads.len(),
+                        usize::from(!reads.is_empty()),
                         root.single_arm_reads.iter().filter(|read| read.register == register).count()
                     );
                 }
@@ -1391,7 +1391,7 @@ fn region_merge_callee_have_exception_write_rejects() {
 }
 
 #[test]
-fn region_merge_non_returning_helper_exempts_effects_but_rejects_executed_exit() {
+fn region_merge_non_returning_helper_exempts_unreached_effects_and_delivers_exception() {
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let throwing = shared.symtab.intern("zthrowing");
@@ -1442,30 +1442,26 @@ fn region_merge_non_returning_helper_exempts_effects_but_rejects_executed_exit()
         ),
         (2, 1)
     );
-    for execute_exception in [false, true] {
-        let mut frame = make_frame(vec![
-            Instr::Jump(input(0), 3, info()),
-            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
-            Instr::Goto(4),
-            Instr::Call(Loc::Id(RETURN), false, wrapper, vec![Exp::Bool(execute_exception)], info()),
-            Instr::End,
-        ]);
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let program = vec![
+        Instr::Jump(input(0), 3, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(4),
+        Instr::Call(Loc::Id(RETURN), false, wrapper, vec![Exp::Bool(true)], info()),
+        Instr::End,
+    ];
+    for enabled in [false, true] {
+        let deliveries = paths(program.clone(), &shared, 1, enabled);
+        assert_eq!(deliveries.len(), 2);
         let context = Context::new(Config::new());
-        let mut solver = Solver::new(&context);
-        let condition = solver.declare_const(smtlib::Ty::Bool, info());
-        let result = merge_region_for_test(condition, 3, &mut frame, &shared, &mut solver, info(), None, None).unwrap();
-        assert_eq!(result.is_some(), !execute_exception);
-        if execute_exception {
-            let stats = shared.execution_stats.arm_unsupported_json(&shared.symtab);
-            assert_eq!(stats["top"][0]["reason"], "SpeculativeRejectReason::RegionEscaped");
-            assert_eq!(stats["top"][0]["rejected_function"], "region_pure_helper");
-            assert_eq!(stats["top"][0]["target_pc"], 3);
-            assert!(frame.region_merge_records().is_empty(), "拒绝后必须回滚合并记录");
-            assert!(
-                matches!(frame.lets().get(&HAVE_EXCEPTION), Some(UVal::Init(Val::Bool(false)))),
-                "异常出口拒绝不得执行异常状态写入"
-            );
+        for delivery in deliveries {
+            let mut solver = Solver::from_checkpoint(&context, delivery.checkpoint);
+            let constraint = Formula::Var(Sym::from_u32(0));
+            let has_exception = delivery.exception.is_some();
+            let wrong_arm = if has_exception { Formula::Not(Box::new(constraint)) } else { constraint };
+            assert!(solver.check_sat_with(&wrong_arm, info()).is_unsat().unwrap());
+            if !has_exception {
+                assert_eq!(delivery.value, Val::Bool(false));
+            }
         }
     }
 }

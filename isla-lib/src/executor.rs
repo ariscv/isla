@@ -17964,38 +17964,51 @@ fn zmemreadfork(zu) {
     fn relaxed_register_must_keep_intermediate_writes() {
         let mut shared = empty_shared_state();
         let reg = shared.symtab.intern("zregister");
+        let flag = test_name(125);
+        let byte = |value| Exp::Bits(B64::new(value, 8));
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
         let cond = solver.declare_const(smtlib::Ty::Bool, info());
         let mut frame = make_frame(vec![
-            Instr::Jump(Exp::Bool(true), 4, info()),
-            Instr::Copy(Loc::Id(reg), Exp::I64(1), info()),
-            Instr::Copy(Loc::Id(reg), Exp::I64(2), info()),
+            Instr::Jump(Exp::Id(flag), 4, info()),
+            Instr::Copy(Loc::Id(reg), byte(1), info()),
+            Instr::Copy(Loc::Id(reg), byte(2), info()),
             Instr::Goto(6),
-            Instr::Copy(Loc::Id(reg), Exp::I64(3), info()),
-            Instr::Copy(Loc::Id(reg), Exp::I64(4), info()),
+            Instr::Copy(Loc::Id(reg), byte(3), info()),
+            Instr::Copy(Loc::Id(reg), byte(4), info()),
+            Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
             Instr::End,
         ]);
-        frame.regs_mut().insert(reg, true, UVal::Init(Val::I64(0)));
-        assert_eq!(
-            merge_region_for_test(cond, 4, &mut frame, &shared, &mut solver, info(), None, None).unwrap(),
-            Some(6)
+        frame.vars_mut().insert(flag, UVal::Init(Val::Symbolic(cond)));
+        frame.regs_mut().insert(reg, true, UVal::Init(Val::Bits(B64::zeros(8))));
+        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+        let output = Mutex::new(0);
+        start_single(
+            frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
+            &shared,
+            &output,
+            &|_, _, result, _, mut solver, output| {
+                let Ok((Run::Finished(_), mut frame)) = result else { panic!("两臂必须完成") };
+                assert!(!frame.region_merge_records().is_empty(), "必须实际合并寄存器后态");
+                frame.regs_mut().forget_last_reads();
+                let value = frame.regs_mut().get(reg, &shared, &mut solver, info()).unwrap().unwrap().clone();
+                let value = smt_value(&value, info()).unwrap();
+                use smtlib::Exp::{And, Eq, Not, Var};
+                for (guard, expected) in [(Var(cond), 3), (Not(Box::new(Var(cond))), 1)] {
+                    let can_read = And(
+                        Box::new(guard),
+                        Box::new(Eq(Box::new(value.clone()), Box::new(smtlib::bits64(expected, 8)))),
+                    );
+                    assert!(
+                        solver.check_sat_with(&can_read, info()).is_sat().unwrap(),
+                        "区域之外的普通读取必须保留每臂真实执行的中间写入"
+                    );
+                }
+                *output.lock().unwrap() += 1;
+            },
         );
-        frame.regs_mut().forget_last_reads();
-        let value = frame.regs_mut().get(reg, &shared, &mut solver, info()).unwrap().unwrap().clone();
-        let can_read_intermediate = smtlib::Exp::And(
-            Box::new(smtlib::Exp::Var(cond)),
-            Box::new(smtlib::Exp::Eq(
-                Box::new(crate::primop_util::smt_value(&value, info()).unwrap()),
-                Box::new(crate::primop_util::smt_value(&Val::<B64>::I64(3), info()).unwrap()),
-            )),
-        );
-        assert_eq!(
-            solver.check_sat_with(&can_read_intermediate, info()),
-            crate::smt::SmtResult::Sat,
-            "relaxed 寄存器必须允许读取真实执行过的中间写入"
-        );
+        assert_eq!(output.into_inner().unwrap(), 1);
     }
 
     #[test]
