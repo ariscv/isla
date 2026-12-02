@@ -4191,7 +4191,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     ) -> SmtResult {
         let label = match purpose {
             query::QueryPurpose::General
-            | query::QueryPurpose::DeferredObligation
             | query::QueryPurpose::EntryBranchFeasibility
             | query::QueryPurpose::PrefixGroupFeasibility => "general",
             query::QueryPurpose::RangeProof => "range_proof",

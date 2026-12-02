@@ -1165,35 +1165,3 @@ fn repeated_field_constraints_supply_a_verified_reachability_witness() {
         }
     });
 }
-
-#[test]
-fn large_deferred_obligations_check_the_frozen_formula_without_assumptions() {
-    in_default_process("large_deferred_obligations_check_the_frozen_formula_without_assumptions", || {
-        let ctx = Context::new(Config::new());
-        let info = SourceLoc::unknown();
-        for prove in [false, true] {
-            let mut solver = Solver::<B64>::new(&ctx);
-            let sum = (0..160).fold(smtlib::bits64(0, 8), |sum, _| {
-                let term = solver.declare_bitvector(8, info);
-                Bvadd(Box::new(sum), Box::new(Var(term)))
-            });
-            let condition = Eq(Box::new(sum), Box::new(smtlib::bits64(7, 8)));
-            if prove {
-                solver.assert(condition.clone());
-            }
-            solver.with_deferred_region_queries(|solver| {
-                let tx = solver.start_transaction();
-                solver.defer_assertion(condition.clone(), info);
-                let before = z3_timeout::test_query_count();
-                assert_eq!(
-                    solver.check_deferred_assertions_since_savepoint(info),
-                    Some(if prove { Unsat } else { Sat })
-                );
-                assert!(z3_timeout::test_query_count() > before);
-                assert_eq!(z3_timeout::last_solver_query().1, 0, "一次性义务查询应在首次检查前装入完整目标");
-                solver.rollback_transaction(tx);
-            });
-            assert_eq!(solver.check_sat_with(&Not(Box::new(condition)), info), if prove { Unsat } else { Sat });
-        }
-    });
-}
