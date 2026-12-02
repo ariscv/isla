@@ -17,6 +17,7 @@ pub(super) fn finish<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) {
+    let filtered = if frame.region_execution.is_none() { solver.take_filtered_model_exceptions() } else { Vec::new() };
     let cut = matches!(outcome, RegionResult::VerifiedPrefix(_));
     let dead_cut = cut && frame.region_arrivals.is_empty();
     let grouped = !dead_cut
@@ -51,6 +52,9 @@ pub(super) fn finish<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     }
     if let (RegionResult::VerifiedPrefix(error), Some(records)) = (outcome, records) {
         diagnostics::record_prefix_commit(error, records, &shared.symtab);
+    }
+    for (site, unproven) in filtered {
+        site.publish(&shared.execution_stats, true, unproven);
     }
 }
 

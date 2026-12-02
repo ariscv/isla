@@ -1,0 +1,23 @@
+pc = "PC"
+
+[[toolchain]]
+name = "default"
+
+[mmu]
+page_table_base = "0"
+page_size = "4096"
+s2_page_table_base = "0"
+s2_page_size = "4096"
+
+[threads]
+base = "0"
+top = "4096"
+stride = "4096"
+
+[symbolic_addrs]
+base = "4096"
+top = "8192"
+stride = "16"
+
+[registers.defaults]
+cur_privilege = "Machine"

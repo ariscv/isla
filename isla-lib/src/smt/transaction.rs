@@ -150,6 +150,7 @@ pub(super) struct SolverSavepoint<'ctx, B> {
     arm_error_prefix: OnceCell<Arc<TraceHead<B>>>,
     arm_error_blocks: RefCell<error_snapshot::SnapshotBlocks<B>>,
     pub(super) events_len: usize,
+    filtered_model_exceptions_len: usize,
     // 只表示不支持的操作；新层继承父层状态，普通断言不会置位。
     pub(super) invalid: bool,
     declaration_undo_len: usize,
@@ -306,6 +307,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 arm_error_prefix: OnceCell::new(),
                 arm_error_blocks: RefCell::default(),
                 events_len: self.transaction_events.len(),
+                filtered_model_exceptions_len: self.filtered_model_exceptions.len(),
                 invalid: self.transaction_invalid(),
                 declaration_undo_len: self.declaration_undo.len(),
                 def_attrs: self.def_attrs,
@@ -414,6 +416,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.knowledge = savepoint.knowledge;
         self.stashed_model = savepoint.model.model.take();
         self.performance_info = savepoint.performance_info;
+        self.filtered_model_exceptions.truncate(savepoint.filtered_model_exceptions_len);
         if let Some(state) = &mut self.deferred_assertions {
             state.rewind(savepoint.deferred);
         }
@@ -963,7 +966,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.commit_transaction();
             self.discard_dead_transaction_effects(start);
         } else {
+            // 死臂本身已交付。保留已判定的过滤，撤销该臂的其余状态。
+            let filtered = self.filtered_model_exceptions.split_off(savepoint.filtered_model_exceptions_len);
             self.rollback_transaction(token);
+            self.filtered_model_exceptions.extend(filtered);
         }
         let constraint = match &guard {
             Some(g) => Exp::Not(Box::new(g.clone())),

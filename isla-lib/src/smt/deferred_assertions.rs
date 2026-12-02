@@ -1,5 +1,6 @@
 //! 区域断言按执行顺序先验证后假设；不使用自身、后续断言或正常退出域。
 use super::*;
+use crate::executor::model_exception::FilteredModelException;
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 
@@ -111,7 +112,8 @@ struct DeferredPrefix {
 }
 
 struct PrefixStep {
-    assertion_event: usize,
+    first_assertion: usize,
+    last_assertion: usize,
     definition_event: usize,
     sym: Sym,
 }
@@ -139,7 +141,10 @@ pub(crate) struct DeferredArmAssertions {
 pub(super) struct DeferredObligation {
     prefix: Sym,
     bad: Sym,
+    filtered: Option<Box<FilteredModelException>>,
 }
+
+const OBLIGATIONS_PER_QUERY: usize = 512;
 
 impl DeferredArmAssertions {
     pub(crate) fn remap_symbols(&mut self, remap: &SymRemap) {
@@ -245,9 +250,9 @@ impl<B: BV> Solver<'_, B> {
         while prefix
             .steps
             .last()
-            .is_some_and(|step| step.assertion_event >= start || (rollback && step.definition_event >= start))
+            .is_some_and(|step| step.last_assertion >= start || (rollback && step.definition_event >= start))
         {
-            prefix.scanned = prefix.scanned.min(prefix.steps.pop().unwrap().assertion_event);
+            prefix.scanned = prefix.scanned.min(prefix.steps.pop().unwrap().first_assertion);
         }
         if rollback && prefix.anchor_event.is_some_and(|index| index >= start) {
             assert!(prefix.steps.is_empty(), "回滚前缀起点时不得留下后继定义");
@@ -273,7 +278,8 @@ impl<B: BV> Solver<'_, B> {
         prefix.anchor_event = prefix.anchor_event.map(offset);
         let first = prefix.steps.partition_point(|step| step.definition_event < start);
         for step in &mut prefix.steps[first..] {
-            step.assertion_event = offset(step.assertion_event);
+            step.first_assertion = offset(step.first_assertion);
+            step.last_assertion = offset(step.last_assertion);
             step.definition_event = offset(step.definition_event);
         }
     }
@@ -415,6 +421,18 @@ impl<B: BV> Solver<'_, B> {
             self.assert(condition);
             return;
         }
+        let obligation = self.freeze_obligation(Exp::Not(Box::new(condition.clone())), info, None);
+        self.deferred_assertions.as_mut().unwrap().arm.obligations.push(obligation);
+        // 只供正常结果和后续义务使用；当前义务已在此之前冻结。
+        self.assert(condition);
+    }
+
+    fn freeze_obligation(
+        &mut self,
+        violation: Exp<Sym>,
+        info: SourceLoc,
+        filtered: Option<Box<FilteredModelException>>,
+    ) -> DeferredObligation {
         let guard = self
             .transaction_conditions
             .iter()
@@ -422,16 +440,38 @@ impl<B: BV> Solver<'_, B> {
             .fold(Exp::Bool(true), |a, b| Exp::And(Box::new(a), Box::new(b)));
         let prefix = self.preceding_prefix(info, true);
         let bad = self.define_deferred_const(
-            Exp::And(
-                Box::new(Exp::Var(prefix)),
-                Box::new(Exp::And(Box::new(guard), Box::new(Exp::Not(Box::new(condition.clone()))))),
-            ),
+            Exp::And(Box::new(Exp::Var(prefix)), Box::new(Exp::And(Box::new(guard), Box::new(violation)))),
             info,
             false,
         );
-        self.deferred_assertions.as_mut().unwrap().arm.obligations.push(DeferredObligation { prefix, bad });
-        // 只供正常结果和后续义务使用；当前义务已在此之前冻结。
-        self.assert(condition);
+        DeferredObligation { prefix, bad, filtered }
+    }
+
+    pub(crate) fn record_filtered_model_exception(
+        &mut self,
+        filtered: FilteredModelException,
+    ) -> Result<(), ExecError> {
+        assert!(!self.savepoints.is_empty(), "异常臂必须属于活动事务");
+        if self.deferred_assertions.is_some() {
+            let obligation = self.freeze_obligation(Exp::Bool(true), filtered.location, Some(Box::new(filtered)));
+            self.deferred_assertions.as_mut().unwrap().arm.obligations.push(obligation);
+        } else {
+            match self.check_sat_for_arm(filtered.location) {
+                Some(Sat) => self.filtered_model_exceptions.push((filtered, false)),
+                Some(Unsat) => (),
+                Some(Error(SmtError::ProgramStopped)) => return Err(ExecError::ProgramStopped),
+                None | Some(Unproven(_) | Error(_)) => self.filtered_model_exceptions.push((filtered, true)),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_filtered_model_exceptions(&mut self) -> Vec<(FilteredModelException, bool)> {
+        std::mem::take(&mut self.filtered_model_exceptions)
+    }
+
+    pub(crate) fn import_filtered_model_exceptions(&mut self, filtered: Vec<(FilteredModelException, bool)>) {
+        self.filtered_model_exceptions.extend(filtered);
     }
 
     fn define_deferred_const(&mut self, exp: Exp<Sym>, info: SourceLoc, prefix: bool) -> Sym {
@@ -439,6 +479,23 @@ impl<B: BV> Solver<'_, B> {
         #[cfg(test)]
         let attrs = attrs.deferred_obligation();
         self.with_def_attrs(attrs, |solver| solver.define_const(exp, info))
+    }
+
+    fn append_prefix_block(&mut self, prior: Sym, conjuncts: &mut Vec<(usize, Exp<Sym>)>, info: SourceLoc) -> Sym {
+        let first_assertion = conjuncts.first().expect("前缀块必须有断言").0;
+        let last_assertion = conjuncts.last().unwrap().0;
+        let conjunction = conjuncts
+            .drain(..)
+            .fold(Exp::Var(prior), |prefix, (_, assertion)| Exp::And(Box::new(prefix), Box::new(assertion)));
+        let definition_event = self.transaction_events.len();
+        let sym = self.define_deferred_const(conjunction, info, true);
+        self.deferred_assertions.as_mut().unwrap().prefix.steps.push(PrefixStep {
+            first_assertion,
+            last_assertion,
+            definition_event,
+            sym,
+        });
+        sym
     }
 
     fn preceding_prefix(&mut self, info: SourceLoc, local_slice: bool) -> Sym {
@@ -459,6 +516,9 @@ impl<B: BV> Solver<'_, B> {
         }
         let prefix = &state.prefix;
         let mut sym = prefix.steps.last().map_or_else(|| state.arm.prefix_anchor.unwrap(), |step| step.sym);
+        // 合取的原始顺序不变。每块共享一个绑定，保存点只记录这一块的源事件范围。
+        const ASSERTIONS_PER_BLOCK: usize = 64;
+        let mut conjuncts = Vec::new();
         for index in prefix.scanned..end {
             let Event::Smt(Def::Assert(exp), ..) = self.transaction_events[index].as_ref() else { continue };
             if slice.is_some() && self.assertion_excluded_by_loop_slice(exp) {
@@ -470,14 +530,13 @@ impl<B: BV> Solver<'_, B> {
             {
                 continue;
             }
-            let conjunction = Exp::And(Box::new(Exp::Var(sym)), Box::new(exp.clone()));
-            let definition_event = self.transaction_events.len();
-            sym = self.define_deferred_const(conjunction, info, true);
-            self.deferred_assertions.as_mut().unwrap().prefix.steps.push(PrefixStep {
-                assertion_event: index,
-                definition_event,
-                sym,
-            });
+            conjuncts.push((index, exp.clone()));
+            if conjuncts.len() == ASSERTIONS_PER_BLOCK {
+                sym = self.append_prefix_block(sym, &mut conjuncts, info);
+            }
+        }
+        if !conjuncts.is_empty() {
+            sym = self.append_prefix_block(sym, &mut conjuncts, info);
         }
         // 本轮在末尾只追加定义，下轮从新事件起扫描。
         self.deferred_assertions.as_mut().unwrap().prefix.scanned = self.transaction_events.len();
@@ -545,7 +604,7 @@ impl<B: BV> Solver<'_, B> {
     // 只在公共查询入口化简整个析取；原表达式仍用于切片与诊断。
     fn check_obligation_disjunction(
         &mut self,
-        obligations: &[DeferredObligation],
+        obligations: &[&DeferredObligation],
         bad: &Exp<Sym>,
         info: SourceLoc,
     ) -> SmtResult {
@@ -573,48 +632,14 @@ impl<B: BV> Solver<'_, B> {
             return None;
         }
         let state = self.deferred_assertions.as_ref().expect("验证必须在活动义务作用域中");
-        let obligations = &state.arm.obligations[start..];
+        let obligations: Vec<_> =
+            state.arm.obligations[start..].iter().filter(|item| item.filtered.is_none()).collect();
         if obligations.is_empty() {
             return Some(Unsat);
         }
         let started = Instant::now();
-        // 前序断言已经冻结到各自的bad定义中；此处仅重放定义和初始类型域。
-        // 不再无条件加入所有正常结果断言，避免后续约束掩盖前面的错误。
-        let mut definitions: Vec<_> = self.transaction_events[state.event_start..]
-            .iter()
-            .map(Arc::as_ref)
-            .filter(|event| matches!(event,Event::Smt(def,..) if !matches!(def,Def::Assert(_))))
-            .cloned()
-            .collect();
-        definitions.extend(
-            state.arm.input_facts.iter().cloned().map(|fact| Event::Smt(Def::Assert(fact), DefAttrs::default(), info)),
-        );
-        let diagnostic = crate::executor::stats::region_progress::enabled();
-        let definition_nodes: usize = if diagnostic {
-            definitions
-                .iter()
-                .filter_map(|e| match e {
-                    Event::Smt(Def::DefineConst(_, exp), ..) => {
-                        Some(crate::executor::stats::memory_stats::exp_stats(exp).0)
-                    }
-                    _ => None,
-                })
-                .sum()
-        } else {
-            0
-        };
-        let trace = Arc::new(Some(Trace {
-            checkpoints: state.entry.num,
-            head: definitions,
-            event_guards: Vec::new(),
-            head_prefix: None,
-            projected: None,
-            tail: state.entry.trace.clone(),
-        }));
-        let point = Checkpoint { num: state.entry.num + 1, next_var: self.next_var, trace, cycles: 0 };
-        // 每批反例式独立切片与求解，释放 verifier 后再处理下一批。
+        let (point, definition_nodes) = self.obligation_checkpoint(info);
         // 全部批次不可满足才接受正常出口，单一可满足批次已足以证明存在反例。
-        const OBLIGATIONS_PER_QUERY: usize = 512;
         let mut result = Unsat;
         for batch in obligations.chunks(OBLIGATIONS_PER_QUERY) {
             result = self.check_obligation_batch(&point, batch, definition_nodes, obligations.len() <= 8, info);
@@ -628,10 +653,85 @@ impl<B: BV> Solver<'_, B> {
         Some(result)
     }
 
+    pub(crate) fn certify_filtered_model_exceptions(&mut self, info: SourceLoc) -> Result<(), ExecError> {
+        let state = self.deferred_assertions.as_ref().expect("异常臂认证必须在活动义务作用域中");
+        let obligations: Vec<_> = state.arm.obligations.iter().filter(|item| item.filtered.is_some()).collect();
+        if obligations.is_empty() {
+            return Ok(());
+        }
+        let _scope = crate::executor::stats::region_progress::QueryScope::enter("filtered_model_exception");
+        let verifier = self.validates_candidates().then(|| self.obligation_checkpoint(info));
+        let mut results = Vec::new();
+        let mut batches: Vec<_> = obligations.chunks(OBLIGATIONS_PER_QUERY).rev().collect();
+        while let Some(batch) = batches.pop() {
+            let checked =
+                verifier.as_ref().map(|(point, nodes)| self.check_obligation_batch(point, batch, *nodes, false, info));
+            let unproven = match checked {
+                Some(Unsat) => continue,
+                Some(Sat) if batch.len() > 1 => {
+                    // 一个模型只能证明析取中至少一项成立，继续定位可满足的各项。
+                    let (left, right) = batch.split_at(batch.len() / 2);
+                    batches.extend([right, left]);
+                    continue;
+                }
+                Some(Sat) => false,
+                Some(Error(SmtError::ProgramStopped)) => return Err(ExecError::ProgramStopped),
+                None | Some(Unproven(_) | Error(_)) => true,
+            };
+            results.extend(batch.iter().map(|item| (item.filtered.as_deref().unwrap().clone(), unproven)));
+        }
+        self.filtered_model_exceptions.extend(results);
+        Ok(())
+    }
+
+    fn obligation_checkpoint(&self, info: SourceLoc) -> (Checkpoint<B>, usize) {
+        let state = self.deferred_assertions.as_ref().expect("验证必须在活动义务作用域中");
+        // 前序断言已经冻结到各自的bad定义中；此处仅重放定义和初始类型域。
+        // 不再无条件加入所有正常结果断言，避免后续约束掩盖前面的错误。
+        let events = &self.transaction_events[state.event_start..];
+        let selected: Vec<_> = events
+            .iter()
+            .map(Arc::as_ref)
+            .map(|event| matches!(event, Event::Smt(def, ..) if !matches!(def, Def::Assert(_))))
+            .collect();
+        let projected = error_snapshot::SnapshotBlocks::default().project(events, &selected);
+        let facts = state
+            .arm
+            .input_facts
+            .iter()
+            .cloned()
+            .map(|fact| Event::Smt(Def::Assert(fact), DefAttrs::default(), info))
+            .collect();
+        let diagnostic = crate::executor::stats::region_progress::enabled();
+        let definition_nodes: usize = if diagnostic {
+            projected
+                .iter()
+                .flat_map(|segment| segment.iter())
+                .filter_map(|e| match e {
+                    Event::Smt(Def::DefineConst(_, exp), ..) => {
+                        Some(crate::executor::stats::memory_stats::exp_stats(exp).0)
+                    }
+                    _ => None,
+                })
+                .sum()
+        } else {
+            0
+        };
+        let trace = Arc::new(Some(Trace {
+            checkpoints: state.entry.num,
+            head: facts,
+            event_guards: Vec::new(),
+            head_prefix: None,
+            projected,
+            tail: state.entry.trace.clone(),
+        }));
+        (Checkpoint { num: state.entry.num + 1, next_var: self.next_var, trace, cycles: 0 }, definition_nodes)
+    }
+
     fn check_obligation_batch(
         &self,
         point: &Checkpoint<B>,
-        obligations: &[DeferredObligation],
+        obligations: &[&DeferredObligation],
         definition_nodes: usize,
         dump_allowed: bool,
         info: SourceLoc,
@@ -639,7 +739,7 @@ impl<B: BV> Solver<'_, B> {
         let started = Instant::now();
         let diagnostic = crate::executor::stats::region_progress::enabled();
         let state = self.deferred_assertions.as_ref().unwrap();
-        let count = point.trace.as_ref().as_ref().unwrap().head.len();
+        let count = point.trace.as_ref().as_ref().unwrap().local_len();
         let obligation_count = obligations.len();
         let bad = obligations
             .iter()

@@ -3235,8 +3235,10 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         let before = filter_start.get(&site).copied().unwrap_or_default();
         let arms = counts.arms.checked_sub(before.arms).expect("批内模型异常臂过滤计数不能回退");
         let paths = counts.paths.checked_sub(before.paths).expect("批内模型异常路径过滤计数不能回退");
+        let unproven = counts.unproven_arms.checked_sub(before.unproven_arms).expect("批内未证过滤计数不能回退");
         if arms != 0 || paths != 0 {
             state.summary.filtered_model_exception_arms += arms;
+            state.summary.filtered_model_exception_unproven_arms += unproven;
             state.summary.filtered_model_exception_paths += paths;
             *state.summary.filtered_model_exception_sites.entry(site).or_default() += arms + paths;
         }
@@ -3689,15 +3691,11 @@ mod tests {
         (shared_state, mstatus_name)
     }
 
-    /// 根因回归（G6/E/P1 三次撞到的 smt.rs:2168 "Could not get Z3 func_decl"
-    /// 启动期 panic）：concrete_function_result 在独立 solver 中执行译码函数，
-    /// 寄存器表若携带主 solver 声明的符号值（setup_pre_state 之后的
-    /// symbolic_regs），译码守卫的 neq 把该符号送进从未声明它的 solver，
-    /// translate_exp 直接 panic。这是不变量违反，必须硬失败而非静默绕过；
-    /// 调用侧（decode_fixed_instruction）必须传 decode_register_bindings
-    /// 产出的全具体环境。
+    /// concrete_function_result 在独立求解器中执行译码函数。译码守卫的 neq 若
+    /// 收到主求解器声明的符号，choice_relation 查询缺失的声明时会 panic。
+    /// decode_fixed_instruction 必须传入 decode_register_bindings 生成的具体环境。
     #[test]
-    #[should_panic(expected = "Could not get Z3 func_decl")]
+    #[should_panic(expected = "no entry found for key")]
     fn concrete_function_result外部solver符号寄存器硬失败() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let (shared_state, mstatus_name) = decode_probe_shared_state();
@@ -4517,11 +4515,13 @@ mod tests {
             assert_eq!(manifest["normal_paths"], 1);
             assert_eq!(manifest["model_exception_paths"], 0);
             assert_eq!(manifest["errors"]["filtered-model-exception-arms"], 1);
+            assert_eq!(manifest["errors"]["filtered-model-exception-unproven-arms"], 0);
             assert_eq!(manifest["completeness"], "filtered");
             assert_eq!(manifest["errors"]["filtered-model-exception-paths"], 0);
             let sites = serde_json::json!({"Error_internal_error: \"fixture.sail:42: internal\"": 1});
             assert_eq!(manifest["errors"]["filtered-model-exception-sites"], sites);
             assert_eq!(data["summary"]["filtered-model-exception-arms"], 1);
+            assert_eq!(data["summary"]["filtered-model-exception-unproven-arms"], 0);
             assert_eq!(data["summary"]["filtered-model-exception-sites"], sites);
             let scope = super::super::solve_summary::MODEL_EXCEPTION_FILTER_SCOPE;
             assert_eq!(manifest["errors"]["filtered-model-exception-scope"], scope);
@@ -4536,6 +4536,7 @@ mod tests {
             );
             let restored = loaded.filter_model_exceptions(&options.filter_model_exceptions, &shared).json();
             assert_eq!(restored["filtered-model-exception-arms"], 1);
+            assert_eq!(restored["filtered-model-exception-unproven-arms"], 0);
             assert_eq!(restored["filtered-model-exception-sites"], sites);
             assert_eq!(restored["filtered-model-exception-scope"], scope);
             std::fs::remove_dir_all(cache_dir).unwrap();
@@ -5656,22 +5657,14 @@ mod tests {
         let Val::Symbolic(write_sym) = write else { panic!("写结果应为符号Bool") };
         solver.add(isla_lib::smt::smtlib::Def::Assert(Exp::Not(Box::new(Exp::Var(write_sym)))));
         let after = memory.read(Val::Unit, address, Val::I128(1), &mut solver, false, ReadOpts::default()).unwrap();
-        let Val::Symbolic(after_sym) = after else { panic!("写后读应为符号值") };
-        assert_eq!(solver.check_sat(SourceLoc::unknown()), isla_lib::smt::SmtResult::Sat);
-        assert_eq!(
-            solver.check_sat_with(
-                &Exp::Neq(Box::new(Exp::Var(after_sym)), Box::new(Exp::Bits64(B64::new(0xA5, 8)))),
-                SourceLoc::unknown(),
-            ),
-            isla_lib::smt::SmtResult::Unsat,
-        );
+        assert_eq!(after, Val::Bits(B64::new(0xA5, 8)), "写后直接读到写入的具体字节");
 
         assert_eq!(solver.check_sat(SourceLoc::unknown()), isla_lib::smt::SmtResult::Sat);
         let trace = memory_events_chronological(solver.trace());
         assert_eq!(trace.len(), 3);
         assert!(matches!(trace[0], Event::ReadMem { .. }));
         assert!(matches!(trace[1], Event::WriteMem { .. }));
-        assert!(matches!(trace[2], Event::ReadMem { .. }));
+        assert!(matches!(trace[2], Event::ReadMem { value, .. } if value == &after));
         let mut model = Model::new(&solver);
         let accesses: Vec<_> = trace
             .into_iter()
@@ -6024,27 +6017,23 @@ mod tests {
         assert_eq!(result, PathBuf::from("output/itrace_zsub.txt"));
     }
 
-    /// 真 rv64d.ir 的初始化环境（P3 集成测试共用）：加载 IR + difftest pma
-    /// 配置，返回 (shared_state, regs, lets)。加载约 4-5 秒，两个用例各自
-    /// 重建，避免测试间共享可变状态。
-    fn real_ir_env() -> (SharedState<'static, B129>, RegisterBindings<'static, B129>, Bindings<'static, B129>) {
+    /// 译码回环夹具按操作码及功能位区分被测构造子，保留前态解析用的寄存器类型。
+    /// 各用例独立初始化，策略用例可以替换译码函数并收集自己的执行统计。
+    fn encdec_guard_env() -> (SharedState<'static, B129>, RegisterBindings<'static, B129>, Bindings<'static, B129>) {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-        let contents: &'static str = Box::leak(
-            std::fs::read_to_string("rv64d.ir").expect("测试需要从仓库根目录运行，读 rv64d.ir").into_boxed_str(),
-        );
+        let contents = include_str!("../../test/isarch/fixtures/encdec_guard.ir");
         let mut symtab = Symtab::new();
         let arch: &'static mut [Def<Name, B129>] = Box::leak(
             isla_lib::ir_parser::IrParser::new()
                 .parse(&mut symtab, isla_lib::ir_lexer::new_ir_lexer(contents))
-                .expect("解析 rv64d.ir 失败")
+                .expect("解析译码回环 IR 夹具失败")
                 .into_boxed_slice(),
         );
         let type_info = IRTypeInfo::new(&arch);
-        let config_contents = std::fs::read_to_string("configs/riscv64_difftest_mem_excluded_pma.toml")
-            .expect("测试需要从仓库根目录运行，读 configs/riscv64_difftest_mem_excluded_pma.toml");
-        let isa_config =
-            isla_lib::config::ISAConfig::parse(&config_contents, None, &symtab, &type_info).expect("ISA 配置解析失败");
-        let isla_lib::init::Initialized { mut regs, lets, shared_state } = isla_lib::init::initialize_architecture(
+        let config_contents = include_str!("../../test/isarch/fixtures/encdec_guard.toml");
+        let isa_config = isla_lib::config::ISAConfig::parse(config_contents, None, &symtab, &type_info)
+            .expect("译码回环配置解析失败");
+        let isla_lib::init::Initialized { regs, lets, shared_state } = isla_lib::init::initialize_architecture(
             arch,
             symtab,
             type_info,
@@ -6052,17 +6041,12 @@ mod tests {
             isla_lib::ir::AssertionMode::Pessimistic,
             false,
         );
-        // 辅助译码用单个具体架构状态；未钉住 cur_privilege 时，独立求解器
-        // 会探索模型不支持的 H 虚拟特权态并抛 internal_error。
-        let privilege = shared_state.symtab.lookup("zcur_privilege");
-        let machine = shared_state.symtab.lookup("zMachine");
-        regs.assign(privilege, Val::Enum(isla_lib::smt::EnumMember::from_name(machine, &shared_state)), &shared_state);
         (shared_state, regs, lets)
     }
 
     #[test]
     fn encdec_guard_继承策略与固定前置权限() {
-        let (mut shared, regs, lets) = real_ir_env();
+        let (mut shared, regs, lets) = encdec_guard_env();
         let fixed = parse_fixed_prestate(
             &[
                 "cur_privilege=Supervisor".into(),
@@ -6077,13 +6061,23 @@ mod tests {
         )
         .unwrap();
         let decode_regs = decode_register_bindings(&regs, &fixed, &shared, &[]);
+        assert_eq!(fixed.len(), 5);
+        for (&register, value) in &fixed {
+            assert_eq!(decode_regs.get_last_if_initialized(register), Some(value));
+        }
+        let privilege = shared.symtab.lookup("zcur_privilege");
+        let supervisor = shared.symtab.lookup("zSupervisor");
+        assert_eq!(
+            decode_regs.get_last_if_initialized(privilege),
+            Some(&Val::Enum(isla_lib::smt::EnumMember::from_name(supervisor, &shared))),
+        );
         let load = shared.symtab.lookup("zLOAD");
         let bits = Val::Bits(B129::new(0x0000b103, 32));
         for merge in [false, true] {
             let limits = ExecutionLimits::default().with_path_merging(merge);
             assert!(encdec_guard_roundtrip_ok(load, &bits, &shared, &decode_regs, &lets, &limits).unwrap());
         }
-        // 用真实构造子及最小译码体单独检验策略传递；未初始化 Bool 是
+        // 用夹具构造子及最小译码体单独检验策略传递；未初始化 Bool 是
         // 新 solver 自己声明的值，不携带主 solver 的符号。
         shared.execution_stats = Arc::new(isla_lib::executor::stats::ExecutionStats::new(true));
         let gate = shared.symtab.intern("zf5_gate");
@@ -6114,12 +6108,12 @@ mod tests {
         }
     }
 
-    /// P3 集成：ldu 编码（funct3=111，RV64 非法变体——zencdec_forwards 在
+    /// P3：ldu 编码（funct3=111，RV64 非法变体——zencdec_forwards 在
     /// 物化环境越过 valid_load_encdec 守卫产出的形态）必须被译码回环拒绝：
     /// zext_decode 对它译出 ILLEGAL，与 zLOAD 构造子不一致。
     #[test]
     fn encdec_guard_回环拒绝ldu非法编码() {
-        let (shared_state, regs, lets) = real_ir_env();
+        let (shared_state, regs, lets) = encdec_guard_env();
         let load_ctor = shared_state.symtab.lookup("zLOAD");
         // 32'h7e8e_7003：imm=0x7e8, rs1=x28, funct3=111, rd=x0, opcode=0000011
         let ldu_bits = Val::Bits(B129::new(0x7e8e_7003, 32));
@@ -6130,11 +6124,11 @@ mod tests {
         );
     }
 
-    /// P3 集成：AMO 的非法 op×width 组合（amoswap.q——RVA/Zabha 无 16 字节
+    /// P3：AMO 的非法 op×width 组合（amoswap.q——RVA/Zabha 无 16 字节
     /// swap，decode 译出 ILLEGAL）也必须被回环拒绝。
     #[test]
     fn encdec_guard_回环拒绝amoswapq非法编码() {
-        let (shared_state, regs, lets) = real_ir_env();
+        let (shared_state, regs, lets) = encdec_guard_env();
         let amo_ctor = shared_state.symtab.lookup("zAMO");
         // 32'h0900_402f：funct5=amoswap, funct3=100（16 字节 q），实跑产物形态
         let swap_q = Val::Bits(B129::new(0x0900_402f, 32));
@@ -6152,13 +6146,13 @@ mod tests {
         );
     }
 
-    /// P3 集成：向量段 store 构造子（zVSSEGTYPE）的合法编码（vse8.v，
+    /// P3：向量段 store 构造子（zVSSEGTYPE）的合法编码（vse8.v，
     /// P2 验收产物 32'h0000_0027）译回同构造子放行；跨构造子（拿 zLOAD
     /// 校验）拒绝。VSSEG 全量求解超出本测时间盒，产物级扫描由验收战役
     /// 覆盖（见议题状态文档）。
     #[test]
     fn encdec_guard_向量段store编码回环() {
-        let (shared_state, regs, lets) = real_ir_env();
+        let (shared_state, regs, lets) = encdec_guard_env();
         let vsseg_ctor = shared_state.symtab.lookup("zVSSEGTYPE");
         let vse8 = Val::Bits(B129::new(0x0000_0027, 32));
         assert!(
@@ -6174,10 +6168,10 @@ mod tests {
         );
     }
 
-    /// P3 集成：合法 load 编码（lb，funct3=000）译回仍是 zLOAD，回环放行。
+    /// P3：合法 load 编码（lb，funct3=000）译回仍是 zLOAD，回环放行。
     #[test]
     fn encdec_guard_回环放行合法load编码() {
-        let (shared_state, regs, lets) = real_ir_env();
+        let (shared_state, regs, lets) = encdec_guard_env();
         let load_ctor = shared_state.symtab.lookup("zLOAD");
         // 32'h4000_0003：imm=0x400, rs1=x0, funct3=000, rd=x0, opcode=0000011（lb）
         let lb_bits = Val::Bits(B129::new(0x4000_0003, 32));
@@ -6188,11 +6182,11 @@ mod tests {
         );
     }
 
-    /// P3 集成：16 位压缩编码走 zext_decode_compressed 回环；c.nop（0x0001）
+    /// P3：16 位压缩编码走 zext_decode_compressed 回环；c.nop（0x0001）
     /// 译回 zC_NOP。构造子不一致（拿 zLOAD 对 0x0001 校验）时拒绝。
     #[test]
     fn encdec_guard_压缩编码回环与构造子校验() {
-        let (shared_state, regs, lets) = real_ir_env();
+        let (shared_state, regs, lets) = encdec_guard_env();
         let nop_bits = Val::Bits(B129::new(0x0001, 16));
         let c_nop_ctor = shared_state.symtab.lookup("zC_NOP");
         assert!(
@@ -6211,7 +6205,7 @@ mod tests {
     /// P3：非位向量编码是内部不变量违反（防御式，不允许静默放行）。
     #[test]
     fn encdec_guard_非位向量编码报错() {
-        let (shared_state, regs, lets) = real_ir_env();
+        let (shared_state, regs, lets) = encdec_guard_env();
         let load_ctor = shared_state.symtab.lookup("zLOAD");
         let err = encdec_guard_roundtrip_ok(
             load_ctor,

@@ -2,6 +2,8 @@
 use crate::{
     bitvector::BV,
     ir::{Name, SharedState, Symtab, Val},
+    smt::Solver,
+    source_loc::SourceLoc,
     zencode,
 };
 
@@ -59,32 +61,63 @@ pub(super) enum FilteredPath<'a, B> {
     MatchFailure,
 }
 
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) struct FilteredModelException {
+    pub(crate) site: String,
+    pub(crate) location: SourceLoc,
+    pub(crate) diagnostic: Option<serde_json::Value>,
+}
+
+impl FilteredModelException {
+    pub(super) fn publish(self, stats: &super::stats::ExecutionStats, in_region: bool, unproven: bool) {
+        stats.record_filtered_model_exception(in_region, self.site, unproven);
+        if let Some(mut diagnostic) = self.diagnostic {
+            if in_region {
+                diagnostic["unproven"] = serde_json::json!(unproven);
+            }
+            eprintln!("{diagnostic}");
+        }
+    }
+}
+
 pub(super) fn discard_throw<B: BV>(
     frame: &super::LocalFrame<B>,
     names: &[String],
     shared: &SharedState<B>,
-    location: crate::source_loc::SourceLoc,
-) -> Option<super::Run<B>> {
-    let (exception, _) = frame.get_exception()?;
-    let (constructor, payload) = filtered_exception(names, exception, &shared.symtab)?;
-    Some(discard_path(frame, shared, location, FilteredPath::ModelException { constructor: &constructor, payload }))
+    solver: &mut Solver<B>,
+    location: SourceLoc,
+) -> Result<bool, crate::error::ExecError> {
+    let Some((constructor, payload)) =
+        frame.get_exception().and_then(|(exception, _)| filtered_exception(names, exception, &shared.symtab))
+    else {
+        return Ok(false);
+    };
+    let diagnostic = super::stats::merge_diagnostics::filtered_path(
+        frame,
+        shared,
+        location,
+        FilteredPath::ModelException { constructor: &constructor, payload },
+    );
+    let pending = FilteredModelException { site: exception_site(&constructor, payload, shared), location, diagnostic };
+    if frame.region_execution.is_some() {
+        solver.record_filtered_model_exception(pending)?;
+    } else {
+        pending.publish(&shared.execution_stats, false, false);
+    }
+    Ok(true)
 }
 
-pub(super) fn discard_path<B: BV>(
+pub(super) fn discard_match_failure<B: BV>(
     frame: &super::LocalFrame<B>,
     shared: &SharedState<B>,
-    location: crate::source_loc::SourceLoc,
-    reason: FilteredPath<'_, B>,
+    location: SourceLoc,
 ) -> super::Run<B> {
-    let in_region = frame.region_execution.is_some();
-    match &reason {
-        FilteredPath::ModelException { constructor, payload } => {
-            shared
-                .execution_stats
-                .record_filtered_model_exception(in_region, exception_site(constructor, payload, shared));
-        }
-        FilteredPath::MatchFailure => shared.execution_stats.record_filtered_match_failure(in_region),
+    shared.execution_stats.record_filtered_match_failure(frame.region_execution.is_some());
+    if let Some(diagnostic) =
+        super::stats::merge_diagnostics::filtered_path(frame, shared, location, FilteredPath::MatchFailure)
+    {
+        eprintln!("{diagnostic}");
     }
-    super::stats::merge_diagnostics::filtered_path(frame, shared, location, reason);
     super::Run::Dead
 }

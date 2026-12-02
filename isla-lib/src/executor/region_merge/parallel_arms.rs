@@ -244,6 +244,9 @@ fn run_b<'ir, B: BV>(
             frame.region_execution.as_mut().unwrap().remote_cancel = None;
         }
         let suffix = solver.export_slice_suffix();
+        if dead && !suffix.closes_dead_arm(&guard) {
+            return Ok(None);
+        }
         if suffix.events.iter().any(|event| matches!(event.as_ref(), Event::Smt(smtlib::Def::DefineEnum(..), ..))) {
             return Ok(None);
         }
@@ -269,6 +272,7 @@ fn run_b<'ir, B: BV>(
             scalar_layouts: solver.export_scalar_layouts(start),
             suffix,
             deferred: solver.take_arm_assertions(),
+            filtered: solver.take_filtered_model_exceptions(),
             frames,
             timing,
         }))
@@ -684,6 +688,7 @@ pub(super) fn receive<'ir, 'task, B: BV>(
         ));
     }
     solver.import_suffix_assertions(packet.deferred, packet.suffix.events.iter_mut().map(Arc::make_mut));
+    solver.import_filtered_model_exceptions(packet.filtered);
     let mapped = solver.import_slice_suffix(owner, packet.suffix);
     if packet.dead {
         solver.discard_logical_arm_effects(owner);

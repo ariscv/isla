@@ -23,6 +23,17 @@ impl ImportedArms {
 }
 
 impl<B: BV> SliceSuffix<B> {
+    pub(crate) fn closes_dead_arm(&self, guard: &Exp<Sym>) -> bool {
+        self.events.split_last().is_some_and(|(last, prefix)| {
+            prefix
+                .iter()
+                .zip(&self.owners)
+                .all(|(event, owner)| owner.discarded || matches!(event.as_ref(), Event::Smt(..)))
+                && self.guards.last().and_then(Option::as_deref) == Some(guard)
+                && matches!(last.as_ref(), Event::Smt(Def::Assert(Exp::Not(inner)), ..) if inner.as_ref() == guard)
+        })
+    }
+
     pub(crate) fn remap_symbols(&mut self, remap: &SymRemap) {
         for event in &mut self.events {
             *event = Arc::new(remap.event(event));

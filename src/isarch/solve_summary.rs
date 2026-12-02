@@ -21,6 +21,7 @@ pub(super) struct SolveSummary {
     pub unfinished_paths: usize,
     pub model_exception_paths: usize,
     pub filtered_model_exception_arms: usize,
+    pub filtered_model_exception_unproven_arms: usize,
     pub filtered_model_exception_paths: usize,
     pub filtered_model_exception_sites: std::collections::BTreeMap<String, usize>,
     pub assertion_filtered_paths: usize,
@@ -100,6 +101,7 @@ impl SolveSummary {
                 "[MODEL_EXCEPTION_FILTER] {}",
                 serde_json::json!({
                     "filtered-model-exception-arms": self.filtered_model_exception_arms,
+                    "filtered-model-exception-unproven-arms": self.filtered_model_exception_unproven_arms,
                     "filtered-model-exception-paths": self.filtered_model_exception_paths,
                     "filtered-model-exception-sites": self.filtered_model_exception_sites,
                 })
@@ -112,6 +114,7 @@ impl SolveSummary {
         self.stop_reason = self.stop_reason.take().or_else(|| other.stop_reason.clone());
         self.uncertified |= other.uncertified;
         self.filtered_model_exception_arms += other.filtered_model_exception_arms;
+        self.filtered_model_exception_unproven_arms += other.filtered_model_exception_unproven_arms;
         self.filtered_model_exception_paths += other.filtered_model_exception_paths;
         for (site, count) in &other.filtered_model_exception_sites {
             *self.filtered_model_exception_sites.entry(site.clone()).or_default() += count;

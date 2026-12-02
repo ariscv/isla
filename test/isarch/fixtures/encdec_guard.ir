@@ -1,0 +1,69 @@
+union zinstruction {
+  zLOAD: %bv32,
+  zAMO: %bv32,
+  zVSSEGTYPE: %bv32,
+  zC_NOP: %unit,
+  zILLEGAL: %unit
+}
+
+enum zPrivilege {
+  zUser,
+  zSupervisor,
+  zMachine
+}
+
+struct zMstatus {
+  zbits: %bv64
+}
+
+struct zMEnvcfg {
+  zbits: %bv64
+}
+
+struct zSEnvcfg {
+  zbits: %bv64
+}
+
+struct zSeccfg {
+  zbits: %bv64
+}
+
+register zPC : %bv64
+register zcur_privilege : %enum zPrivilege
+register zmstatus : %struct zMstatus
+register zmenvcfg : %struct zMEnvcfg
+register zsenvcfg : %struct zSEnvcfg
+register zmseccfg : %struct zSeccfg
+
+val zand_bits = "and_bits" : (%bv, %bv) -> %bv
+
+val zext_decode : (%bv32) -> %union zinstruction
+fn zext_decode(zbits) {
+  zmasked : %bv32;
+  zmasked = zand_bits(zbits, 0x0000007f);
+  jump @eq(zmasked, 0x00000003) goto 8;
+  zmasked = zand_bits(zbits, 0xf800407f);
+  jump @eq(zmasked, 0x0800002f) goto 12;
+  zmasked = zand_bits(zbits, 0xfdf0707f);
+  jump @eq(zmasked, 0x00000027) goto 14;
+  goto 16;
+  zmasked = zand_bits(zbits, 0x00007000);
+  jump @eq(zmasked, 0x00007000) goto 16;
+  return = zLOAD(zbits);
+  end;
+  return = zAMO(zbits);
+  end;
+  return = zVSSEGTYPE(zbits);
+  end;
+  return = zILLEGAL(());
+  end;
+}
+
+val zext_decode_compressed : (%bv16) -> %union zinstruction
+fn zext_decode_compressed(zbits) {
+  jump @eq(zbits, 0x0001) goto 3;
+  return = zILLEGAL(());
+  end;
+  return = zC_NOP(());
+  end;
+}

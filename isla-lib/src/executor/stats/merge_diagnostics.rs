@@ -840,9 +840,9 @@ pub(in crate::executor) fn filtered_path<B: BV>(
     shared: &crate::ir::SharedState<B>,
     location: SourceLoc,
     reason: FilteredPath<'_, B>,
-) {
+) -> Option<serde_json::Value> {
     if MODE.load(Ordering::Relaxed) != 2 {
-        return;
+        return None;
     }
     let symtab = &shared.symtab;
     let site = |function, pc, loc: SourceLoc| {
@@ -872,7 +872,7 @@ pub(in crate::executor) fn filtered_path<B: BV>(
             record["exit"] = location;
         }
     }
-    eprintln!("{record}");
+    Some(record)
 }
 
 /// 仅在诊断打开时记录解释器刚执行到的 IR 位置，避免正常执行的额外 TLS 操作。

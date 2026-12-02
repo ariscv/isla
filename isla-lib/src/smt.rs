@@ -2305,6 +2305,7 @@ pub struct Solver<'ctx, B> {
     ordinary_region_resume_queries: bool,
     boolean_proof_active: bool,
     deferred_assertions: Option<deferred_assertions::DeferredAssertions<B>>,
+    filtered_model_exceptions: Vec<(crate::executor::model_exception::FilteredModelException, bool)>,
     /// 最近一次返回 Sat 的 check 所产生的模型（已 inc_ref）。断言集此后未变时
     /// 与当前状态一致，可直接取用而不必重解。注意 Z3 在后续 Unsat check 后会
     /// 丢弃自己的"最后模型"，所以必须由本侧缓存；`Def::Assert` 使其失效。
@@ -3224,6 +3225,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 ordinary_region_resume_queries: false,
                 boolean_proof_active: false,
                 deferred_assertions: None,
+                filtered_model_exceptions: Vec::new(),
                 stashed_model: None,
                 shadow_witnesses: witness_shadow::Bank::new(ctx),
                 loop_exit_witness: None,
@@ -4321,11 +4323,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return result;
             }
         }
-        let query = if let Some(limit) = proof_limit {
-            let setup = WorkTimer::start(WorkKind::QuerySetup);
-            let query = self.independent_query(&assumptions, Some(limit));
-            drop(setup);
-            query
+        let fresh_prefix_solver = purpose.uses_fresh_prefix_solver(self, &ast);
+        let query = if proof_limit.is_some() || fresh_prefix_solver {
+            if fresh_prefix_solver && crate::executor::stats::region_progress::needs_footprint() {
+                self.profile_query_footprint(&assumptions);
+            }
+            // 大型前缀认证的原生搜索状态随本次查询释放，Sat 模型照常缓存。
+            let _setup = WorkTimer::start(WorkKind::QuerySetup);
+            self.independent_query(&assumptions, proof_limit)
         } else {
             self.query_solver(&assumptions, purpose.requests_snapshot(self, &ast))
         };
