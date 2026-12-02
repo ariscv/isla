@@ -407,6 +407,36 @@ impl<'ir, B: BV> Planner<'_, '_, 'ir, B> {
         let mut members: Vec<_> = (0..self.arrivals.len()).collect();
         let strict = !self.state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values);
         let start = self.terms.mark();
+        // 同侧循环出口若能全部配对，已达到一组的下界。让相邻来源逐层合并，
+        // 避免每个新出口都在原返回值外面再包一层选择条件。
+        if self.region.has_back_edge && self.arrivals.iter().all(|a| a.source.0 == self.arrivals[0].source.0) {
+            let mut level = members.clone();
+            let mut pairs = self.shared.execution_stats.measure_merge_scan(Kind::GreedyFolds);
+            'levels: while level.len() > 1 {
+                let mut next = Vec::with_capacity(level.len().div_ceil(2));
+                for chunk in level.chunks(2) {
+                    if let [a, b] = *chunk {
+                        pairs.items += 1;
+                        match self.fold(a, b) {
+                            Ok(node) => next.push(node),
+                            Err(ExecError::SpeculativeReject { reason, .. }) if is_join_rejection(reason) => {
+                                // 原始成员仍在，以原有精确分组处理不兼容的配对。
+                                self.folds.clear();
+                                self.terms.discard(start);
+                                break 'levels;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        next.push(chunk[0]);
+                    }
+                }
+                level = next;
+            }
+            if level.len() == 1 {
+                return Ok((level, None));
+            }
+        }
         if strict {
             // 严格模式中，一个已有的 SMT 整数可承载多个具体值。优先用此表示，再按来源坐标排列。
             members.sort_by_cached_key(|&node| {

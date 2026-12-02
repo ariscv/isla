@@ -2544,6 +2544,7 @@ pub(super) fn fold_loop_exit<'ir, B: BV>(
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static CLOSED_ARMS_REMOVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static FOLD_SAMPLES: std::cell::RefCell<Option<Vec<[usize; 8]>>> = const { std::cell::RefCell::new(None) };
     pub(super) static FOLD_HISTORY_ID_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -2763,7 +2764,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 let guard = loop_exit_guard(&exit_prefix);
                 let condition = solver.define_const(guard.clone(), info);
                 solver.assert_region_exit(guard);
-                return finish_arrivals(
+                let result = finish_arrivals(
                     record_id,
                     condition,
                     &root_region,
@@ -2776,7 +2777,24 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     shared,
                     solver,
                     info,
-                );
+                )?;
+                if crate::config::RegionOptions::current().prefix_compact {
+                    // 已闭合的原始成员不再单独到达。保护交回父层的分组以及所有跨入口引用。
+                    let mut live: Vec<_> = frame
+                        .region_arrivals
+                        .iter()
+                        .map(|arrival| arrival.region_arm.expect("独立交付的循环分组必须拥有逻辑臂"))
+                        .collect();
+                    #[cfg(test)]
+                    let before = solver.loop_arm_count();
+                    solver.compact_loop_arms(arm_start, &mut live);
+                    #[cfg(test)]
+                    CLOSED_ARMS_REMOVED.set(before - solver.loop_arm_count());
+                    for (arrival, id) in frame.region_arrivals.iter_mut().zip(live) {
+                        arrival.region_arm = Some(id);
+                    }
+                }
+                return Ok(result);
             }
             let finishing_segment = parent.is_none() && continuation.is_some();
             let mut guard = work.base.local_state.speculative_access.as_ref().unwrap().guard.clone();
@@ -3157,6 +3175,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                             "steps_since_budget_renewal":used,"step_budget_unlimited":remaining.is_none(),"logical_frontiers":exit_prefix.len() + 1,
                             "returned_records":exit_prefix.iter().map(|exit| exit.region_merge_records.len()).sum::<usize>(),
                             "continuation_records":next.region_merge_records.len(),
+                            "logical_arms_since_entry":solver.loop_arm_count()-arm_start,
                             "savepoint_depth":solver.transaction_depth()})
                         );
                     }
