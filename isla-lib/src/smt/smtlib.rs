@@ -693,7 +693,7 @@ impl<V> Exp<V> {
         resolve: impl Fn(&'a Self) -> &'a Self,
         finish: impl FnMut(&'a Self, std::vec::Drain<'_, T>) -> Result<T, E>,
     ) -> Result<T, E> {
-        tree::try_fold(self, resolve, |node, visit| node.for_each_child_rev(visit), finish)
+        tree::try_fold(self, resolve, |node, visit| node.for_each_child_rev(|child| visit.push(child)), finish)
     }
 
     pub fn map_var<'a, F, Err, V2>(&'a self, f: &mut F) -> Result<Exp<V2>, Err>

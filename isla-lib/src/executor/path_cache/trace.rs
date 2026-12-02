@@ -177,7 +177,7 @@ impl<B: BV> TraceReader<B> {
         for segment in segments {
             let prefix = match &segment.head_prefix {
                 Some(HeadPrefix::Define(events)) => {
-                    let prefix = Trace::path_cache_prefix(events.iter().cloned().map(Into::into).collect());
+                    let prefix = Trace::path_cache_prefix(events.iter().map(Into::into).collect());
                     assert!(prefixes.insert(segment.id, prefix.clone()).is_none());
                     Some(prefix)
                 }
@@ -210,7 +210,7 @@ impl<B: BV> TraceReader<B> {
             None => (self.empty.clone(), 0),
         };
         assert_eq!(checkpoints, depth, "缓存空段或检查点计数不一致");
-        let events = events.iter().cloned().map(Into::into).collect();
+        let events = events.iter().map(Into::into).collect();
         self.nodes.push(Arc::new(Some(Trace::from_path_cache_parts(
             depth.try_into().unwrap(),
             events,

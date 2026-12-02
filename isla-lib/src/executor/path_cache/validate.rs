@@ -54,7 +54,7 @@ impl<B> LegacySorts<'_, B> {
                         functions.insert(Sym::from_u32(*symbol), (args, result.clone().into()));
                     }
                     Event::Smt(Def::DefineConst(symbol, exp), _, _) => {
-                        let exp: smtlib::Exp<Sym> = exp.clone().into();
+                        let exp: smtlib::Exp<Sym> = exp.into();
                         let ty = exp.infer(&constants, &functions).expect("缓存无法推导 SMT 常量排序");
                         constants.insert(Sym::from_u32(*symbol), ty);
                     }

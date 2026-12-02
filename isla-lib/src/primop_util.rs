@@ -964,10 +964,10 @@ pub fn guarded_integer_expr<B: BV>(value: &Val<B>, info: SourceLoc) -> Result<Ex
     )
 }
 
-fn guarded_children_rev<'a, B>(node: &'a Val<B>, visit: &mut dyn FnMut(&'a Val<B>)) {
+fn guarded_children_rev<'a, B>(node: &'a Val<B>, visit: &mut crate::smt::smtlib::tree::FoldChildren<'_, 'a, Val<B>>) {
     if let Val::Guarded(_, values) = node {
-        visit(&values.1);
-        visit(&values.0);
+        visit.push(&values.1);
+        visit.push(&values.0);
     }
 }
 

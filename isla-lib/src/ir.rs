@@ -372,19 +372,19 @@ impl<B: BV> Val<B> {
             |node| node,
             |node, visit| match node {
                 StringConcat(values) | Guarded(_, values) => {
-                    visit(&values.1);
-                    visit(&values.0);
+                    visit.push(&values.1);
+                    visit.push(&values.0);
                 }
                 Vector(values) | List(values) | VectorPrefix { slots: values, .. } => {
-                    values.iter().rev().for_each(visit);
+                    values.iter().rev().for_each(|value| visit.push(value));
                 }
                 OverlayVector(vector) => {
-                    vector.writes.iter().rev().for_each(|write| visit(&write.value));
-                    vector.base.iter().rev().for_each(visit);
+                    vector.writes.iter().rev().for_each(|write| visit.push(&write.value));
+                    vector.base.iter().rev().for_each(|value| visit.push(value));
                 }
                 // HashMap 的 keys 与 values 顺序一致，归并时从结果栈尾部取回对应值。
-                Struct(values) | SymbolicCtor(_, values) => values.values().for_each(visit),
-                Ctor(_, value) => visit(value),
+                Struct(values) | SymbolicCtor(_, values) => values.values().for_each(|value| visit.push(value)),
+                Ctor(_, value) => visit.push(value),
                 _ => (),
             },
             |node, mut children| {

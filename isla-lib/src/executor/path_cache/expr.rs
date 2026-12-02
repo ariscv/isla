@@ -306,6 +306,16 @@ impl From<Def> for crate::smt::smtlib::Def {
     }
 }
 
+impl From<&Def> for crate::smt::smtlib::Def {
+    fn from(value: &Def) -> Self {
+        match value {
+            Def::DefineConst(symbol, exp) => Self::DefineConst(crate::smt::Sym::from_u32(*symbol), exp.into()),
+            Def::Assert(exp) => Self::Assert(exp.into()),
+            Def::DeclareConst(..) | Def::DeclareFun(..) | Def::DefineEnum(..) => value.clone().into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Member {
     pub enum_id: Name,

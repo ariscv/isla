@@ -19,7 +19,18 @@ macro_rules! cache_depth_cases {
             #[test]
             fn rec94_readback() {
                 let core: smtlib::Exp<$ty> = deep().into();
-                let mut node = &core;
+                check_core(&core);
+            }
+
+            #[test]
+            fn rec94_borrowed_readback() {
+                let source = deep();
+                let core: smtlib::Exp<$ty> = (&source).into();
+                check_core(&core);
+                assert!(matches!(source, $exp::Not(..)));
+            }
+
+            fn check_core(mut node: &smtlib::Exp<$ty>) {
                 for _ in 0..DEPTH {
                     let smtlib::Exp::Not(child) = node else { panic!("缺少 Not") };
                     node = child;

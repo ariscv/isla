@@ -66,11 +66,15 @@ macro_rules! define_cache_exp {
             }
 
             pub(crate) fn subexpressions(&self) -> impl Iterator<Item = &Self> {
-                let mut root = Some(self);
+                let mut next = Some(self);
                 let mut pending = Vec::new();
                 std::iter::from_fn(move || {
-                    let node = root.take().or_else(|| pending.pop())?;
-                    node.for_each_child_rev(|child| pending.push(child));
+                    let node = next.take().or_else(|| pending.pop())?;
+                    node.for_each_child_rev(|child| {
+                        if let Some(sibling) = next.replace(child) {
+                            pending.push(sibling);
+                        }
+                    });
                     Some(node)
                 })
             }
@@ -93,7 +97,13 @@ macro_rules! define_cache_exp {
 
         impl From<$name> for smtlib::Exp<$core_var> {
             fn from(expr: $name) -> Self {
-                expr_tree::try_fold(&expr, |node| node, |node, visit| node.for_each_child_rev(visit), |node, mut children| {
+                Self::from(&expr)
+            }
+        }
+
+        impl From<&$name> for smtlib::Exp<$core_var> {
+            fn from(expr: &$name) -> Self {
+                expr_tree::try_fold(expr, |node| node, |node, visit| node.for_each_child_rev(|child| visit.push(child)), |node, mut children| {
                     Ok::<_, Infallible>(match node {
                         $($name::$variant($($field,)* $(ignored!($child),)* $(ignored!($list),)?) =>
                             Self::$variant(
@@ -108,7 +118,7 @@ macro_rules! define_cache_exp {
 
         impl Clone for $name {
             fn clone(&self) -> Self {
-                expr_tree::try_fold(self, |node| node, |node, visit| node.for_each_child_rev(visit), |node, mut children| {
+                expr_tree::try_fold(self, |node| node, |node, visit| node.for_each_child_rev(|child| visit.push(child)), |node, mut children| {
                     Ok::<_, Infallible>(match node {
                         $(Self::$variant($($field,)* $(ignored!($child),)* $(ignored!($list),)?) =>
                             Self::$variant(

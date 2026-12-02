@@ -64,35 +64,45 @@ macro_rules! expression_variants {
 }
 pub(crate) use expression_variants;
 
+enum FoldWork<'a, N> {
+    Visit(&'a N),
+    Finish(&'a N, usize),
+}
+
+pub(crate) struct FoldChildren<'work, 'a, N>(&'work mut Vec<FoldWork<'a, N>>);
+
+impl<'a, N> FoldChildren<'_, 'a, N> {
+    #[inline]
+    pub(crate) fn push(&mut self, child: &'a N) {
+        self.0.push(FoldWork::Visit(child));
+    }
+}
+
 /// 子项结果依次放在同一结果栈的末尾，父节点按操作数次序取走这些值。
 pub(crate) fn try_fold<'a, N, T, E>(
     node: &'a N,
     resolve: impl Fn(&'a N) -> &'a N,
-    visit_children_rev: impl Fn(&'a N, &mut dyn FnMut(&'a N)),
+    visit_children_rev: impl Fn(&'a N, &mut FoldChildren<'_, 'a, N>),
     mut finish: impl FnMut(&'a N, std::vec::Drain<'_, T>) -> Result<T, E>,
 ) -> Result<T, E> {
-    enum Work<'a, N> {
-        Visit(&'a N),
-        Finish(&'a N, usize),
-    }
     let mut pending = Vec::new();
     let mut results = Vec::new();
-    let mut work = Work::Visit(node);
+    let mut work = FoldWork::Visit(node);
     loop {
         let (node, base) = match work {
-            Work::Visit(node) => {
+            FoldWork::Visit(node) => {
                 let node = resolve(node);
                 let start = pending.len();
-                visit_children_rev(node, &mut |child| pending.push(Work::Visit(child)));
+                visit_children_rev(node, &mut FoldChildren(&mut pending));
                 if pending.len() > start {
                     let last = pending.pop().unwrap();
-                    pending.insert(start, Work::Finish(node, results.len()));
+                    pending.insert(start, FoldWork::Finish(node, results.len()));
                     work = last;
                     continue;
                 }
                 (node, results.len())
             }
-            Work::Finish(node, base) => (node, base),
+            FoldWork::Finish(node, base) => (node, base),
         };
         let result = finish(node, results.drain(base..))?;
         match pending.pop() {
