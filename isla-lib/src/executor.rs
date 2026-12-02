@@ -2601,6 +2601,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 }
             }
         }
+        let _proof_site = stats::proof_observations::Step::enter(frame, &shared_state.symtab);
         path_account::step(frame.function_name, frame.pc);
 
         if last_z3_reset.elapsed() > Duration::from_millis(500) {

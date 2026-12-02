@@ -776,8 +776,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub(in crate::smt) fn finite_domain_predicate_impossible(&self, exp: &Formula) -> bool {
+        crate::executor::stats::proof_observations::observe("refutation", || serde_json::json!(format!("{exp:?}")), || {
         let Some(prefix) = PathConditions::new(self) else { return false };
         self.visit_combined_values(&prefix, exp, true, |_, _| false) == Some(true)
+        })
     }
 
     fn visit_combined_values(

@@ -221,6 +221,14 @@ pub(crate) fn record_call<B: BV>(
     } else {
         None
     };
+    if super::proof_observations::enabled() {
+        eprintln!(
+            "{}",
+            json!({"kind":"proof_call","function":zencode::decode(symtab.to_str(function)),
+            "instance":frame.local_state.call_instance,"parent":caller_instance,
+            "args":args.iter().map(argument).collect::<Vec<_>>()})
+        );
+    }
     observations.calls.push(json!({
         "function":zencode::decode(symtab.to_str(function)),
         "caller_function":zencode::decode(symtab.to_str(frame.function_name)),

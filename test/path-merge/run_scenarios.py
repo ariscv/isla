@@ -58,6 +58,7 @@ DEFAULTS = {
     "tail_function": None,
     "tail_function_calls": None,
     "loop_entries": None,
+    "proof_rounds": None,
     **dict.fromkeys(LOOP_METADATA),
 }
 
@@ -173,6 +174,9 @@ def validate_loop_metadata(scene, path, metadata):
                         and scalar(read_ite[key])[0] == read_ite["bytes"] * 8 for key in ("zero", "one"))
                 and scalar(read_ite["zero"]) != scalar(read_ite["one"]),
                 "read_data_ite 须指定读取的地址、字节数、输入位及该位两侧的数据")
+    proof = scene["proof_rounds"]
+    require(proof is None or (isinstance(proof, dict) and proof.keys() == {"function", "predicate", "bound"}
+            and all(is_name(value) for value in proof.values())), "proof_rounds 须登记轮函数和两处比较")
     round_guard = scene["round_guard"]
     if round_guard is not None:
         inputs = scene["inputs"]
@@ -831,6 +835,58 @@ def call_arguments(observations, function, index):
     return samples
 
 
+def verify_proof_rounds(spec, rows):
+    calls = {row["instance"]: row for row in rows if row.get("kind") == "proof_call"}
+    def round_of(instance):
+        while instance in calls:
+            call = calls[instance]
+            if call["function"] == spec["function"]:
+                return tuple(int(arg["value"]) if arg["kind"] == "integer" else None for arg in call["args"][:2])
+            instance = call["parent"]
+        return None
+    origins = {row["id"]: round_of((row["site"] or {}).get("instance"))
+               for row in rows if row.get("kind") == "proof_origin"}
+    rounds = [round_of(instance) for instance, call in calls.items() if call["function"] == spec["function"]]
+    for r in range(4):
+        selected = [(4,r)] + ([(None,0)] if r == 0 else [])
+        require(sum(rounds.count(key) for key in selected) == 1, f"四轮片的第 {r} 轮执行次数不符 {rounds}")
+        require(any(origin in selected for origin in origins.values()), f"第 {r} 轮没有生成私有断言")
+    for function, operation in [(spec["predicate"], "refutation"), (spec["bound"], "upper_bound")]:
+        counts = []
+        for r in range(4):
+            selected = [(4, r)] + ([(None, 0)] if r == 0 else [])
+            instances = [i for i, call in calls.items() if call["function"] == function and round_of(i) in selected]
+            require(len(instances) == 1, f"{function} 第 {r} 轮调用次数 {len(instances)}")
+            instance = instances[0]
+            accesses = [row for row in rows if row.get("kind") == "proof_access" and row["operation"] == operation
+                        and row["site"] and row["site"]["instance"] == instance]
+            require(accesses, f"{function} 第 {r} 轮没有实际 {operation} 请求")
+            if operation == "refutation":
+                require(any(row["target"].startswith("Not(Bvsle(") and row["result"] == "true" for row in accesses),
+                        f"{function} 第 {r} 轮没有排除有限比较的失败条件")
+            else:
+                addr = calls[instance]["args"][1]
+                require(addr["kind"] == "symbolic" and any(row["target"]["input"] == addr["symbol"]
+                        and row["result"] == "None" for row in accesses), f"{function} 第 {r} 轮缺少当前地址的上界结果")
+            touched = {root for row in accesses for root in row["roots"]}
+            require(touched <= origins.keys(), f"{function} 出现没有来源的断言")
+            previous = {root for root in touched if origins[root] and origins[root] not in selected}
+            require(not previous, f"{function} 第 {r} 轮访问了早先轮次或兄弟片的私有断言 {sorted(previous)}")
+            counts.append(len(touched))
+        require(max(counts) <= counts[0], f"{function} 后续轮次访问的不同根增多 {counts}")
+
+    # 覆盖两相邻轮次之间的登记和回边包装。整片退出后的统一发布单列。
+    current = None
+    for row in rows:
+        if row.get("kind") == "proof_call" and row["function"] == spec["function"]:
+            current = round_of(row["instance"])
+        elif current and current[0] == 4 and current[1] < 3 and row.get("kind") == "proof_access" and row["operation"].startswith("index"):
+            require(set(row["roots"]) <= origins.keys(), "索引维护访问了没有来源的断言")
+            previous = {root for root in row["roots"] if origins[root] and origins[root] != current}
+            require(not previous, f"第 {current[1]} 轮的索引维护重新扫描了私有断言 {sorted(previous)}")
+
+
+
 def verify_loop_observations(scene, result, seconds=30):
     observations = result.diagnostics.get("loop_observations")
     require(isinstance(observations, dict), "缺少循环执行观测")
@@ -950,7 +1006,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
     record_specs = scene["expect_merge_records"]
     expected_records = None if record_specs is None else record_specs["merged" if enabled else "off"]
     observes_exception = any("exception" in row for row in scene["expected_outcomes"])
-    loop_observations = enabled and any(scene[key] is not None for key in (*LOOP_CHECKS, "loop_entries"))
+    loop_observations = enabled and any(scene[key] is not None for key in (*LOOP_CHECKS, "loop_entries", "proof_rounds"))
     log = directory / f"{output_name}.log"
     try:
         target.unlink(missing_ok=True)
@@ -965,7 +1021,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             verify_symbolic_loop_report(scene, result, process.stderr)
             return result
         expected = scene[PATH_COUNTS[expectation]]
-        detailed = (local_rejections is not None or prefix_rejection or root_rejection or exit_slices or read_data_ite)
+        detailed = (enabled and scene["proof_rounds"] or local_rejections is not None or prefix_rejection or root_rejection or exit_slices or read_data_ite)
         diagnostic_level = "detail" if detailed else (
             "summary" if loop_observations else None)
         command.extend(["-p", "prop", "-T", "2",
@@ -1025,6 +1081,8 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             verify_loop_observations(scene, result, seconds)
         if detailed or scene["tail_function"]:
             diagnostic_rows = [json.loads(line) for line in process.stderr.splitlines() if line.startswith('{"')]
+            if enabled and scene["proof_rounds"]:
+                verify_proof_rounds(scene["proof_rounds"], diagnostic_rows)
             if exit_slices:
                 verify_exit_slices(diagnostic_rows, paths, exit_slices, seconds)
             if read_data_ite:

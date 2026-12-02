@@ -1,3 +1,4 @@
+use crate::executor::stats::proof_observations;
 use super::scalar::{ArmFacts, ScalarLayout};
 use super::*;
 use std::cell::OnceCell;
@@ -709,7 +710,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
         let Event::Smt(Def::Assert(equality), attrs, _) = self.event(*self.index.abbreviations.get(&sym)?) else {
             unreachable!("缩写位置必须引用等式断言");
         };
-        matches(*attrs).then(|| abbreviation_parts(equality).1)
+        matches(*attrs).then(|| { proof_observations::touch(attrs.observation); abbreviation_parts(equality).1 })
     }
 
     pub(super) fn assertions(&self) -> impl Iterator<Item = &'a Exp<Sym>> + '_ {
@@ -727,6 +728,8 @@ impl<'a, B: BV> PathConditions<'a, B> {
     // 原顺序是最新断言在前、活动臂守卫在后。追加后用新后缀作交集的左操作数，
     // 保留第一个给出有限集合的断言所规定的候选顺序。守卫与普通断言分别索引。
     pub(super) fn assertion_bound(&self, input: &Exp<Sym>, subject: &Exp<Sym>) -> Bound {
+        proof_observations::observe("upper_bound", || serde_json::json!({
+           "input":match input { Exp::Var(sym) => Some(sym.as_u32()), _ => None }, "term":format!("{subject:?}") }), || {
         let symbol = match input {
             Exp::Var(s) if self.index.symbols.contains_key(s) => Some(*s),
             _ => None,
@@ -763,6 +766,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
             total = intersect(total, bound(guard, subject, self, false, &mut memo));
         }
         total
+        })
     }
 
     pub(super) fn ordinary_assertion_count(&self) -> usize {
@@ -907,7 +911,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
 
     fn assertion(&self, position: Position) -> &'a Exp<Sym> {
         match self.event(position) {
-            Event::Smt(Def::Assert(exp), ..) => exp,
+            Event::Smt(Def::Assert(exp), attrs, _) => { proof_observations::touch(attrs.observation); exp },
             _ => unreachable!("断言索引必须指向断言"),
         }
     }

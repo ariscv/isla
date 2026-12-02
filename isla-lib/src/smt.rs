@@ -564,6 +564,7 @@ impl WriteOpts {
 #[derive(Copy, Clone, Default)]
 pub struct DefAttrs {
     attrs: u8,
+    observation: u32,
 }
 
 impl fmt::Debug for DefAttrs {
@@ -584,16 +585,16 @@ impl DefAttrs {
     /// trace element. This is used for presentation, as such elements
     /// can be hidden to give a more concise view of the trace.
     pub fn uninteresting() -> Self {
-        DefAttrs { attrs: 1 }
+        DefAttrs { attrs: 1, ..Default::default() }
     }
 
     /// 标记 Sail 位向量，区分同样编码为 BV128 的有符号整数。
     fn sail_bitvector(self) -> Self {
-        DefAttrs { attrs: self.attrs | 2 }
+        DefAttrs { attrs: self.attrs | 2, ..self }
     }
 
     fn join_choice(self) -> Self {
-        Self { attrs: self.attrs | 8 }
+        Self { attrs: self.attrs | 8, ..self }
     }
 
     fn is_guard_abbreviation(self) -> bool {
@@ -611,7 +612,7 @@ impl DefAttrs {
     /// 只供延后义务认证使用的定义。
     #[cfg(test)]
     fn deferred_obligation(self) -> Self {
-        DefAttrs { attrs: self.attrs | 4 }
+        DefAttrs { attrs: self.attrs | 4, ..self }
     }
 
     #[cfg(test)]
@@ -620,7 +621,7 @@ impl DefAttrs {
     }
 
     fn deferred_prefix(self) -> Self {
-        Self { attrs: self.attrs | Self::DEFERRED_PREFIX }
+        Self { attrs: self.attrs | Self::DEFERRED_PREFIX, ..self }
     }
 
     fn is_deferred_prefix(self) -> bool {
@@ -3777,7 +3778,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(crate) fn abbreviate_guard(&mut self, guard: Exp<Sym>, info: SourceLoc) -> Sym {
         let symbol = self.declare_const(Ty::Bool, info);
         let equality = Exp::Eq(Box::new(Exp::Var(symbol)), Box::new(guard));
-        self.add_event(Event::Smt(Def::Assert(equality), DefAttrs { attrs: 16 }, info));
+        self.add_event(Event::Smt(Def::Assert(equality), DefAttrs { attrs: 16, ..Default::default() }, info));
         symbol
     }
 
@@ -3796,7 +3797,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.declare_const(ty, info)
         };
         let equality = Exp::Eq(Box::new(Exp::Var(symbol)), Box::new(Exp::Var(source)));
-        self.add_event(Event::Smt(Def::Assert(equality), DefAttrs { attrs: 32 }, info));
+        self.add_event(Event::Smt(Def::Assert(equality), DefAttrs { attrs: 32, ..Default::default() }, info));
         Some(symbol)
     }
 
@@ -3919,6 +3920,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 保存点内的全部事件共用缓冲出口；只有最外层提交才发布到迹。
     pub fn add_event(&mut self, mut event: Event<B>) {
+        if crate::executor::stats::proof_observations::enabled() {
+            if let Event::Smt(Def::Assert(_), attrs, loc) = &mut event {
+                if attrs.observation == 0 {
+                    attrs.observation = crate::executor::stats::proof_observations::origin(*loc);
+                }
+            }
+        }
         // 所有携带执行值的事件在入迹前展开向量，定义与事件落在同一事务。
         let mut materialize = |value: &mut Val<B>| {
             crate::primop_util::materialize_overlays(value, self, SourceLoc::unknown())
@@ -6101,7 +6109,7 @@ impl From<DefAttrs> for crate::executor::path_cache::event::DefAttrs {
 impl From<crate::executor::path_cache::event::DefAttrs> for DefAttrs {
     fn from(value: crate::executor::path_cache::event::DefAttrs) -> Self {
         assert_eq!(value.bits & !3, 0, "缓存定义属性包含未知位");
-        Self { attrs: value.bits }
+        Self { attrs: value.bits, ..Default::default() }
     }
 }
 impl From<ReadOpts> for crate::executor::path_cache::event::ReadOpts {

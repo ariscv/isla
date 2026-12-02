@@ -8,6 +8,7 @@ pub(crate) mod merge_timing;
 #[cfg(test)]
 mod merge_timing_tests;
 pub(crate) mod path_account;
+pub(crate) mod proof_observations;
 pub(crate) mod region_cost;
 pub(crate) mod region_progress;
 pub mod solver_failures;
