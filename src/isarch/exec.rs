@@ -3689,15 +3689,11 @@ mod tests {
         (shared_state, mstatus_name)
     }
 
-    /// 根因回归（G6/E/P1 三次撞到的 smt.rs:2168 "Could not get Z3 func_decl"
-    /// 启动期 panic）：concrete_function_result 在独立 solver 中执行译码函数，
-    /// 寄存器表若携带主 solver 声明的符号值（setup_pre_state 之后的
-    /// symbolic_regs），译码守卫的 neq 把该符号送进从未声明它的 solver，
-    /// translate_exp 直接 panic。这是不变量违反，必须硬失败而非静默绕过；
-    /// 调用侧（decode_fixed_instruction）必须传 decode_register_bindings
-    /// 产出的全具体环境。
+    /// concrete_function_result 在独立求解器中执行译码函数。译码守卫的 neq 若
+    /// 收到主求解器声明的符号，choice_relation 查询缺失的声明时会 panic。
+    /// decode_fixed_instruction 必须传入 decode_register_bindings 生成的具体环境。
     #[test]
-    #[should_panic(expected = "Could not get Z3 func_decl")]
+    #[should_panic(expected = "no entry found for key")]
     fn concrete_function_result外部solver符号寄存器硬失败() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let (shared_state, mstatus_name) = decode_probe_shared_state();
