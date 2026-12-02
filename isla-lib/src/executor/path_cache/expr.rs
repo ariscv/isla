@@ -316,151 +316,163 @@ pub enum Exp {
 }
 impl From<crate::smt::smtlib::Exp<crate::smt::Sym>> for Exp {
     fn from(value: crate::smt::smtlib::Exp<crate::smt::Sym>) -> Self {
-        match value {
-            crate::smt::smtlib::Exp::Var(field0) => Exp::Var(field0.id),
-            crate::smt::smtlib::Exp::Bits(field0) => Exp::Bits(field0.into_iter().map(|item| item).collect()),
-            crate::smt::smtlib::Exp::Bits64(field0) => Exp::Bits64(field0),
-            crate::smt::smtlib::Exp::Enum(field0) => Exp::Enum((field0).into()),
-            crate::smt::smtlib::Exp::Bool(field0) => Exp::Bool(field0),
-            crate::smt::smtlib::Exp::Eq(field0, field1) => {
-                Exp::Eq(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Neq(field0, field1) => {
-                Exp::Neq(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::And(field0, field1) => {
-                Exp::And(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Or(field0, field1) => {
-                Exp::Or(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Not(field0) => Exp::Not(Box::new((*field0).into())),
-            crate::smt::smtlib::Exp::Bvnot(field0) => Exp::Bvnot(Box::new((*field0).into())),
-            crate::smt::smtlib::Exp::Bvand(field0, field1) => {
-                Exp::Bvand(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvor(field0, field1) => {
-                Exp::Bvor(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvxor(field0, field1) => {
-                Exp::Bvxor(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvnand(field0, field1) => {
-                Exp::Bvnand(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvnor(field0, field1) => {
-                Exp::Bvnor(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvxnor(field0, field1) => {
-                Exp::Bvxnor(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvneg(field0) => Exp::Bvneg(Box::new((*field0).into())),
-            crate::smt::smtlib::Exp::Bvadd(field0, field1) => {
-                Exp::Bvadd(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvsub(field0, field1) => {
-                Exp::Bvsub(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvmul(field0, field1) => {
-                Exp::Bvmul(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvudiv(field0, field1) => {
-                Exp::Bvudiv(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvsdiv(field0, field1) => {
-                Exp::Bvsdiv(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvurem(field0, field1) => {
-                Exp::Bvurem(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvsrem(field0, field1) => {
-                Exp::Bvsrem(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvsmod(field0, field1) => {
-                Exp::Bvsmod(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvult(field0, field1) => {
-                Exp::Bvult(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvslt(field0, field1) => {
-                Exp::Bvslt(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvule(field0, field1) => {
-                Exp::Bvule(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvsle(field0, field1) => {
-                Exp::Bvsle(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvuge(field0, field1) => {
-                Exp::Bvuge(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvsge(field0, field1) => {
-                Exp::Bvsge(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvugt(field0, field1) => {
-                Exp::Bvugt(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvsgt(field0, field1) => {
-                Exp::Bvsgt(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Extract(field0, field1, field2) => {
-                Exp::Extract(field0, field1, Box::new((*field2).into()))
-            }
-            crate::smt::smtlib::Exp::ZeroExtend(field0, field1) => Exp::ZeroExtend(field0, Box::new((*field1).into())),
-            crate::smt::smtlib::Exp::SignExtend(field0, field1) => Exp::SignExtend(field0, Box::new((*field1).into())),
-            crate::smt::smtlib::Exp::Bvshl(field0, field1) => {
-                Exp::Bvshl(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvlshr(field0, field1) => {
-                Exp::Bvlshr(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvashr(field0, field1) => {
-                Exp::Bvashr(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Concat(field0, field1) => {
-                Exp::Concat(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Ite(field0, field1, field2) => {
-                Exp::Ite(Box::new((*field0).into()), Box::new((*field1).into()), Box::new((*field2).into()))
-            }
-            crate::smt::smtlib::Exp::App(field0, field1) => {
-                Exp::App(field0.id, field1.into_iter().map(|item| (item).into()).collect())
-            }
-            crate::smt::smtlib::Exp::Select(field0, field1) => {
-                Exp::Select(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Store(field0, field1, field2) => {
-                Exp::Store(Box::new((*field0).into()), Box::new((*field1).into()), Box::new((*field2).into()))
-            }
-            crate::smt::smtlib::Exp::Distinct(field0) => {
-                Exp::Distinct(field0.into_iter().map(|item| (item).into()).collect())
-            }
-            crate::smt::smtlib::Exp::FPConstant(field0, field1, field2) => {
-                Exp::FPConstant((field0).into(), field1, field2)
-            }
-            crate::smt::smtlib::Exp::FPRoundingMode(field0) => Exp::FPRoundingMode((field0).into()),
-            crate::smt::smtlib::Exp::FPUnary(field0, field1) => {
-                Exp::FPUnary((field0).into(), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::FPRoundingUnary(field0, field1, field2) => {
-                Exp::FPRoundingUnary((field0).into(), Box::new((*field1).into()), Box::new((*field2).into()))
-            }
-            crate::smt::smtlib::Exp::FPBinary(field0, field1, field2) => {
-                Exp::FPBinary((field0).into(), Box::new((*field1).into()), Box::new((*field2).into()))
-            }
-            crate::smt::smtlib::Exp::FPRoundingBinary(field0, field1, field2, field3) => Exp::FPRoundingBinary(
-                (field0).into(),
-                Box::new((*field1).into()),
-                Box::new((*field2).into()),
-                Box::new((*field3).into()),
-            ),
-            crate::smt::smtlib::Exp::FPfma(field0, field1, field2, field3) => Exp::FPfma(
-                Box::new((*field0).into()),
-                Box::new((*field1).into()),
-                Box::new((*field2).into()),
-                Box::new((*field3).into()),
-            ),
-        }
+        value
+            .try_fold(|node, mut children| {
+                Ok::<_, std::convert::Infallible>(match node {
+                    crate::smt::smtlib::Exp::Var(field0) => Exp::Var(field0.id),
+                    crate::smt::smtlib::Exp::Bits(field0) => Exp::Bits(field0.clone()),
+                    crate::smt::smtlib::Exp::Bits64(field0) => Exp::Bits64(*field0),
+                    crate::smt::smtlib::Exp::Enum(field0) => Exp::Enum((*field0).into()),
+                    crate::smt::smtlib::Exp::Bool(field0) => Exp::Bool(*field0),
+                    crate::smt::smtlib::Exp::Eq(_, _) => {
+                        Exp::Eq(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Neq(_, _) => {
+                        Exp::Neq(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::And(_, _) => {
+                        Exp::And(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Or(_, _) => {
+                        Exp::Or(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Not(_) => Exp::Not(Box::new(children.next().unwrap())),
+                    crate::smt::smtlib::Exp::Bvnot(_) => Exp::Bvnot(Box::new(children.next().unwrap())),
+                    crate::smt::smtlib::Exp::Bvand(_, _) => {
+                        Exp::Bvand(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvor(_, _) => {
+                        Exp::Bvor(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvxor(_, _) => {
+                        Exp::Bvxor(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvnand(_, _) => {
+                        Exp::Bvnand(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvnor(_, _) => {
+                        Exp::Bvnor(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvxnor(_, _) => {
+                        Exp::Bvxnor(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvneg(_) => Exp::Bvneg(Box::new(children.next().unwrap())),
+                    crate::smt::smtlib::Exp::Bvadd(_, _) => {
+                        Exp::Bvadd(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvsub(_, _) => {
+                        Exp::Bvsub(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvmul(_, _) => {
+                        Exp::Bvmul(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvudiv(_, _) => {
+                        Exp::Bvudiv(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvsdiv(_, _) => {
+                        Exp::Bvsdiv(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvurem(_, _) => {
+                        Exp::Bvurem(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvsrem(_, _) => {
+                        Exp::Bvsrem(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvsmod(_, _) => {
+                        Exp::Bvsmod(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvult(_, _) => {
+                        Exp::Bvult(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvslt(_, _) => {
+                        Exp::Bvslt(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvule(_, _) => {
+                        Exp::Bvule(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvsle(_, _) => {
+                        Exp::Bvsle(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvuge(_, _) => {
+                        Exp::Bvuge(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvsge(_, _) => {
+                        Exp::Bvsge(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvugt(_, _) => {
+                        Exp::Bvugt(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvsgt(_, _) => {
+                        Exp::Bvsgt(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Extract(field0, field1, _) => {
+                        Exp::Extract(*field0, *field1, Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::ZeroExtend(field0, _) => {
+                        Exp::ZeroExtend(*field0, Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::SignExtend(field0, _) => {
+                        Exp::SignExtend(*field0, Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvshl(_, _) => {
+                        Exp::Bvshl(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvlshr(_, _) => {
+                        Exp::Bvlshr(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvashr(_, _) => {
+                        Exp::Bvashr(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Concat(_, _) => {
+                        Exp::Concat(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Ite(_, _, _) => Exp::Ite(
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                    ),
+                    crate::smt::smtlib::Exp::App(field0, _) => Exp::App(field0.id, children.collect()),
+                    crate::smt::smtlib::Exp::Select(_, _) => {
+                        Exp::Select(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Store(_, _, _) => Exp::Store(
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                    ),
+                    crate::smt::smtlib::Exp::Distinct(_) => Exp::Distinct(children.collect()),
+                    crate::smt::smtlib::Exp::FPConstant(field0, field1, field2) => {
+                        Exp::FPConstant((*field0).into(), *field1, *field2)
+                    }
+                    crate::smt::smtlib::Exp::FPRoundingMode(field0) => Exp::FPRoundingMode((*field0).into()),
+                    crate::smt::smtlib::Exp::FPUnary(field0, _) => {
+                        Exp::FPUnary((*field0).into(), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::FPRoundingUnary(field0, _, _) => Exp::FPRoundingUnary(
+                        (*field0).into(),
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                    ),
+                    crate::smt::smtlib::Exp::FPBinary(field0, _, _) => Exp::FPBinary(
+                        (*field0).into(),
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                    ),
+                    crate::smt::smtlib::Exp::FPRoundingBinary(field0, _, _, _) => Exp::FPRoundingBinary(
+                        (*field0).into(),
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                    ),
+                    crate::smt::smtlib::Exp::FPfma(_, _, _, _) => Exp::FPfma(
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                    ),
+                })
+            })
+            .unwrap()
     }
 }
 impl From<Exp> for crate::smt::smtlib::Exp<crate::smt::Sym> {
@@ -725,155 +737,163 @@ pub enum AssumeExp {
 }
 impl From<crate::smt::smtlib::Exp<crate::ir::Loc<String>>> for AssumeExp {
     fn from(value: crate::smt::smtlib::Exp<crate::ir::Loc<String>>) -> Self {
-        match value {
-            crate::smt::smtlib::Exp::Var(field0) => AssumeExp::Var(field0),
-            crate::smt::smtlib::Exp::Bits(field0) => AssumeExp::Bits(field0.into_iter().map(|item| item).collect()),
-            crate::smt::smtlib::Exp::Bits64(field0) => AssumeExp::Bits64(field0),
-            crate::smt::smtlib::Exp::Enum(field0) => AssumeExp::Enum((field0).into()),
-            crate::smt::smtlib::Exp::Bool(field0) => AssumeExp::Bool(field0),
-            crate::smt::smtlib::Exp::Eq(field0, field1) => {
-                AssumeExp::Eq(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Neq(field0, field1) => {
-                AssumeExp::Neq(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::And(field0, field1) => {
-                AssumeExp::And(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Or(field0, field1) => {
-                AssumeExp::Or(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Not(field0) => AssumeExp::Not(Box::new((*field0).into())),
-            crate::smt::smtlib::Exp::Bvnot(field0) => AssumeExp::Bvnot(Box::new((*field0).into())),
-            crate::smt::smtlib::Exp::Bvand(field0, field1) => {
-                AssumeExp::Bvand(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvor(field0, field1) => {
-                AssumeExp::Bvor(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvxor(field0, field1) => {
-                AssumeExp::Bvxor(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvnand(field0, field1) => {
-                AssumeExp::Bvnand(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvnor(field0, field1) => {
-                AssumeExp::Bvnor(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvxnor(field0, field1) => {
-                AssumeExp::Bvxnor(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvneg(field0) => AssumeExp::Bvneg(Box::new((*field0).into())),
-            crate::smt::smtlib::Exp::Bvadd(field0, field1) => {
-                AssumeExp::Bvadd(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvsub(field0, field1) => {
-                AssumeExp::Bvsub(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvmul(field0, field1) => {
-                AssumeExp::Bvmul(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvudiv(field0, field1) => {
-                AssumeExp::Bvudiv(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvsdiv(field0, field1) => {
-                AssumeExp::Bvsdiv(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvurem(field0, field1) => {
-                AssumeExp::Bvurem(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvsrem(field0, field1) => {
-                AssumeExp::Bvsrem(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvsmod(field0, field1) => {
-                AssumeExp::Bvsmod(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvult(field0, field1) => {
-                AssumeExp::Bvult(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvslt(field0, field1) => {
-                AssumeExp::Bvslt(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvule(field0, field1) => {
-                AssumeExp::Bvule(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvsle(field0, field1) => {
-                AssumeExp::Bvsle(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvuge(field0, field1) => {
-                AssumeExp::Bvuge(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvsge(field0, field1) => {
-                AssumeExp::Bvsge(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvugt(field0, field1) => {
-                AssumeExp::Bvugt(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvsgt(field0, field1) => {
-                AssumeExp::Bvsgt(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Extract(field0, field1, field2) => {
-                AssumeExp::Extract(field0, field1, Box::new((*field2).into()))
-            }
-            crate::smt::smtlib::Exp::ZeroExtend(field0, field1) => {
-                AssumeExp::ZeroExtend(field0, Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::SignExtend(field0, field1) => {
-                AssumeExp::SignExtend(field0, Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvshl(field0, field1) => {
-                AssumeExp::Bvshl(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvlshr(field0, field1) => {
-                AssumeExp::Bvlshr(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Bvashr(field0, field1) => {
-                AssumeExp::Bvashr(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Concat(field0, field1) => {
-                AssumeExp::Concat(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Ite(field0, field1, field2) => {
-                AssumeExp::Ite(Box::new((*field0).into()), Box::new((*field1).into()), Box::new((*field2).into()))
-            }
-            crate::smt::smtlib::Exp::App(field0, field1) => {
-                AssumeExp::App(field0.id, field1.into_iter().map(|item| (item).into()).collect())
-            }
-            crate::smt::smtlib::Exp::Select(field0, field1) => {
-                AssumeExp::Select(Box::new((*field0).into()), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::Store(field0, field1, field2) => {
-                AssumeExp::Store(Box::new((*field0).into()), Box::new((*field1).into()), Box::new((*field2).into()))
-            }
-            crate::smt::smtlib::Exp::Distinct(field0) => {
-                AssumeExp::Distinct(field0.into_iter().map(|item| (item).into()).collect())
-            }
-            crate::smt::smtlib::Exp::FPConstant(field0, field1, field2) => {
-                AssumeExp::FPConstant((field0).into(), field1, field2)
-            }
-            crate::smt::smtlib::Exp::FPRoundingMode(field0) => AssumeExp::FPRoundingMode((field0).into()),
-            crate::smt::smtlib::Exp::FPUnary(field0, field1) => {
-                AssumeExp::FPUnary((field0).into(), Box::new((*field1).into()))
-            }
-            crate::smt::smtlib::Exp::FPRoundingUnary(field0, field1, field2) => {
-                AssumeExp::FPRoundingUnary((field0).into(), Box::new((*field1).into()), Box::new((*field2).into()))
-            }
-            crate::smt::smtlib::Exp::FPBinary(field0, field1, field2) => {
-                AssumeExp::FPBinary((field0).into(), Box::new((*field1).into()), Box::new((*field2).into()))
-            }
-            crate::smt::smtlib::Exp::FPRoundingBinary(field0, field1, field2, field3) => AssumeExp::FPRoundingBinary(
-                (field0).into(),
-                Box::new((*field1).into()),
-                Box::new((*field2).into()),
-                Box::new((*field3).into()),
-            ),
-            crate::smt::smtlib::Exp::FPfma(field0, field1, field2, field3) => AssumeExp::FPfma(
-                Box::new((*field0).into()),
-                Box::new((*field1).into()),
-                Box::new((*field2).into()),
-                Box::new((*field3).into()),
-            ),
-        }
+        value
+            .try_fold(|node, mut children| {
+                Ok::<_, std::convert::Infallible>(match node {
+                    crate::smt::smtlib::Exp::Var(field0) => AssumeExp::Var(field0.clone()),
+                    crate::smt::smtlib::Exp::Bits(field0) => AssumeExp::Bits(field0.clone()),
+                    crate::smt::smtlib::Exp::Bits64(field0) => AssumeExp::Bits64(*field0),
+                    crate::smt::smtlib::Exp::Enum(field0) => AssumeExp::Enum((*field0).into()),
+                    crate::smt::smtlib::Exp::Bool(field0) => AssumeExp::Bool(*field0),
+                    crate::smt::smtlib::Exp::Eq(_, _) => {
+                        AssumeExp::Eq(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Neq(_, _) => {
+                        AssumeExp::Neq(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::And(_, _) => {
+                        AssumeExp::And(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Or(_, _) => {
+                        AssumeExp::Or(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Not(_) => AssumeExp::Not(Box::new(children.next().unwrap())),
+                    crate::smt::smtlib::Exp::Bvnot(_) => AssumeExp::Bvnot(Box::new(children.next().unwrap())),
+                    crate::smt::smtlib::Exp::Bvand(_, _) => {
+                        AssumeExp::Bvand(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvor(_, _) => {
+                        AssumeExp::Bvor(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvxor(_, _) => {
+                        AssumeExp::Bvxor(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvnand(_, _) => {
+                        AssumeExp::Bvnand(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvnor(_, _) => {
+                        AssumeExp::Bvnor(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvxnor(_, _) => {
+                        AssumeExp::Bvxnor(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvneg(_) => AssumeExp::Bvneg(Box::new(children.next().unwrap())),
+                    crate::smt::smtlib::Exp::Bvadd(_, _) => {
+                        AssumeExp::Bvadd(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvsub(_, _) => {
+                        AssumeExp::Bvsub(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvmul(_, _) => {
+                        AssumeExp::Bvmul(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvudiv(_, _) => {
+                        AssumeExp::Bvudiv(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvsdiv(_, _) => {
+                        AssumeExp::Bvsdiv(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvurem(_, _) => {
+                        AssumeExp::Bvurem(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvsrem(_, _) => {
+                        AssumeExp::Bvsrem(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvsmod(_, _) => {
+                        AssumeExp::Bvsmod(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvult(_, _) => {
+                        AssumeExp::Bvult(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvslt(_, _) => {
+                        AssumeExp::Bvslt(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvule(_, _) => {
+                        AssumeExp::Bvule(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvsle(_, _) => {
+                        AssumeExp::Bvsle(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvuge(_, _) => {
+                        AssumeExp::Bvuge(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvsge(_, _) => {
+                        AssumeExp::Bvsge(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvugt(_, _) => {
+                        AssumeExp::Bvugt(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvsgt(_, _) => {
+                        AssumeExp::Bvsgt(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Extract(field0, field1, _) => {
+                        AssumeExp::Extract(*field0, *field1, Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::ZeroExtend(field0, _) => {
+                        AssumeExp::ZeroExtend(*field0, Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::SignExtend(field0, _) => {
+                        AssumeExp::SignExtend(*field0, Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvshl(_, _) => {
+                        AssumeExp::Bvshl(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvlshr(_, _) => {
+                        AssumeExp::Bvlshr(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Bvashr(_, _) => {
+                        AssumeExp::Bvashr(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Concat(_, _) => {
+                        AssumeExp::Concat(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Ite(_, _, _) => AssumeExp::Ite(
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                    ),
+                    crate::smt::smtlib::Exp::App(field0, _) => AssumeExp::App(field0.id, children.collect()),
+                    crate::smt::smtlib::Exp::Select(_, _) => {
+                        AssumeExp::Select(Box::new(children.next().unwrap()), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::Store(_, _, _) => AssumeExp::Store(
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                    ),
+                    crate::smt::smtlib::Exp::Distinct(_) => AssumeExp::Distinct(children.collect()),
+                    crate::smt::smtlib::Exp::FPConstant(field0, field1, field2) => {
+                        AssumeExp::FPConstant((*field0).into(), *field1, *field2)
+                    }
+                    crate::smt::smtlib::Exp::FPRoundingMode(field0) => AssumeExp::FPRoundingMode((*field0).into()),
+                    crate::smt::smtlib::Exp::FPUnary(field0, _) => {
+                        AssumeExp::FPUnary((*field0).into(), Box::new(children.next().unwrap()))
+                    }
+                    crate::smt::smtlib::Exp::FPRoundingUnary(field0, _, _) => AssumeExp::FPRoundingUnary(
+                        (*field0).into(),
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                    ),
+                    crate::smt::smtlib::Exp::FPBinary(field0, _, _) => AssumeExp::FPBinary(
+                        (*field0).into(),
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                    ),
+                    crate::smt::smtlib::Exp::FPRoundingBinary(field0, _, _, _) => AssumeExp::FPRoundingBinary(
+                        (*field0).into(),
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                    ),
+                    crate::smt::smtlib::Exp::FPfma(_, _, _, _) => AssumeExp::FPfma(
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                        Box::new(children.next().unwrap()),
+                    ),
+                })
+            })
+            .unwrap()
     }
 }
 impl From<AssumeExp> for crate::smt::smtlib::Exp<crate::ir::Loc<String>> {

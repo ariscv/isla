@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use isla_lib::bitvector::BV;
 use isla_lib::error::ExecError;
 use isla_lib::executor::{self, LocalFrame, Run, Task, TaskId, TaskState};
-use isla_lib::ir::{SharedState, Val};
+use isla_lib::ir::{SharedState, Val, READ_REGISTER_FROM_VECTOR, WRITE_REGISTER_FROM_VECTOR};
 use isla_lib::primop_util::{guarded_integer_expr, length_bits, replace_mixed_bits, smt_value};
 use isla_lib::smt::{
     checkpoint, enable_scenario_access_events, enable_scenario_join_probes, enable_trace_event_guards,
@@ -450,6 +450,31 @@ fn path_summary<B: BV>(
                         guard_smtlib,
                     })
                 }
+                Event::Abstract { name: READ_REGISTER_FROM_VECTOR, primitive: true, args, return_value } => {
+                    // 符号下标的读取在执行迹中是一次摘要。每个输入只观察它选中的寄存器。
+                    let [index, Val::Vector(refs), _] = args.as_slice() else {
+                        panic!("寄存器组读摘要必须包含下标、引用向量和原值向量")
+                    };
+                    let width = length_bits(index, solver, SourceLoc::unknown()).unwrap();
+                    let index = value_expression(index, solver, shared, &mut observed);
+                    let data = value_expression(return_value, solver, shared, &mut observed);
+                    for (slot, reg) in refs.iter().enumerate() {
+                        let Val::Ref(reg) = reg else { panic!("寄存器组必须包含寄存器引用") };
+                        if shared.untraced_registers.contains(reg) || slot.checked_shr(width).is_some_and(|hi| hi != 0)
+                        {
+                            continue;
+                        }
+                        register_reads.as_mut().unwrap().push(RegisterRead {
+                            trace_index,
+                            register: zencode::decode(shared.symtab.to_str(*reg)),
+                            accessors: Vec::new(),
+                            data: data.clone(),
+                            guard_smtlib: format!("(and {guard_smtlib} (= {index} (_ bv{slot} {width})))"),
+                        });
+                    }
+                }
+                // 符号写已生成逐槽带守卫的 ScenarioWriteReg，摘要和这些事件描述同一次写。
+                Event::Abstract { name: WRITE_REGISTER_FROM_VECTOR, primitive: true, .. } => (),
                 Event::Abstract { name, primitive: true, args, .. } => {
                     abstract_calls.as_mut().unwrap().push(AbstractCall {
                         trace_index,

@@ -983,4 +983,10 @@ impl<'a, B: BV> PathConditions<'a, B> {
     pub(super) fn bool_symbols(&self) -> impl Iterator<Item = Sym> + '_ {
         self.index.bool_symbols.iter().rev().map(|(_, sym)| *sym)
     }
+
+    pub(super) fn declares_bool(&self, sym: Sym) -> bool {
+        self.index.symbols.get(&sym).is_some_and(|position| {
+            self.index.bool_symbols.binary_search_by_key(position, |(position, _)| *position).is_ok()
+        })
+    }
 }

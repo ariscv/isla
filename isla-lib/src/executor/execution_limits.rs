@@ -625,6 +625,19 @@ impl ExecutionLimitPathState {
         self.path_signature = signature;
     }
 
+    pub(super) fn path_signatures(&self) -> (u64, Option<u64>) {
+        (self.path_signature, self.shared_entry.map(|entry| entry.unsigned_signature))
+    }
+
+    pub(super) fn set_path_signatures(&mut self, (signed, unsigned): (u64, Option<u64>)) {
+        self.path_signature = signed;
+        match (&mut self.shared_entry, unsigned) {
+            (Some(entry), Some(signature)) => entry.unsigned_signature = signature,
+            (None, None) => (),
+            _ => panic!("同一区域的入口与交付须保有同一套编码入口"),
+        }
+    }
+
     pub(super) fn has_sampled_branch(&self) -> bool {
         self.sampled_execution_domain
     }

@@ -1134,6 +1134,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
         state.execution_limits.as_ref().is_some_and(|limits| limits.defer_call_effect_checks);
     assert_ne!(mode, MergeMode::Off, "Off 不能进入区域合并");
     let nested = frame.region_execution.is_some();
+    let entry_signatures = frame.execution_limit_state.path_signatures();
     if normal_continuation::crosses_pause(frame, state, shared, mode) {
         separate_nested_branch(condition, target, frame, solver)?;
         return Ok(RegionResult::Suspended);
@@ -1446,6 +1447,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                         delivery::finish(
                             output,
                             frame,
+                            entry_signatures,
                             record_start,
                             &mut pending_errors,
                             task_id,
@@ -3316,6 +3318,7 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
     let pc = frame.pc;
     let control = matches!(&retry, ConsumerRetry::LoopControl { .. });
     let nested = frame.region_execution.is_some();
+    let entry_signatures = frame.execution_limit_state.path_signatures();
     let local_retry = mode == MergeMode::Adaptive
         && can_split_nested_branch(frame, state)
         && crate::config::RegionOptions::current().partial_commit_retry_operand
@@ -3512,6 +3515,7 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
     delivery::finish(
         &result,
         frame,
+        entry_signatures,
         record_start,
         &mut pending_errors,
         task_id,

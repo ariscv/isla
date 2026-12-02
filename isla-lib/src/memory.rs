@@ -1733,9 +1733,10 @@ mod tests {
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
         let addr = solver.declare_bitvector(65, SourceLoc::unknown());
-        let Exp::Bits(mut bits) = bits64::<Sym>(0x1001, 65) else { unreachable!() };
+        let mut address = bits64::<Sym>(0x1001, 65);
+        let Exp::Bits(bits) = &mut address else { unreachable!() };
         bits[64] = true;
-        solver.assert_eq(Exp::Var(addr), Exp::Bits(bits));
+        solver.assert_eq(Exp::Var(addr), address);
 
         assert!(matches!(
             mem.check_concrete_overlap(

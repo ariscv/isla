@@ -231,15 +231,6 @@ pub fn parse_matches(opts: &Options) -> Matches {
     };
     configure_tastic(tactic);
 
-    if !matches.opt_present("arch") {
-        eprintln!("Required option 'arch' missing");
-        exit(1);
-    }
-
-    // if !matches.opt_present("config") {
-    //     eprintln!("Required option 'config' missing");
-    // }
-
     let debug_opts = matches.opt_str("debug").unwrap_or_else(|| "".to_string());
     let logging_flags =
         (if matches.opt_present("verbose") { log::VERBOSE } else { 0u32 }) | log::flags_from_debug_opts(&debug_opts);
@@ -249,7 +240,10 @@ pub fn parse_matches(opts: &Options) -> Matches {
 }
 
 pub fn architecture<B: BV>(hasher: &mut Sha256, matches: &Matches) -> Architecture<B> {
-    let file = matches.opt_str("arch").unwrap();
+    let file = matches.opt_str("arch").unwrap_or_else(|| {
+        eprintln!("缺少必需选项 --arch");
+        exit(1);
+    });
     load_ir(hasher, &file).unwrap_or_else(|error| {
         eprintln!("Error when loading architecture: {error}");
         exit(1)

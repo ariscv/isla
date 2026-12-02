@@ -1894,7 +1894,7 @@ fn run_special_primop<'ir, B: BV>(
                             model.set_complete_model(true);
                             match model.get_var(*sym)? {
                                 ModelVal::Exp(smtlib::Exp::Bits64(b64)) => B::new(b64.lower_u64(), b64.len()),
-                                ModelVal::Exp(smtlib::Exp::Bits(bits)) => crate::smt::model_bits_to_bv(&bits)?,
+                                ModelVal::Exp(smtlib::Exp::Bits(ref bits)) => crate::smt::model_bits_to_bv(bits)?,
                                 _ => panic!("PC 模型值必须是位向量"),
                             }
                         };
@@ -4048,7 +4048,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                 _ => panic!("failed to interpret monomorphized value"),
                             },
 
-                            Ok(ModelVal::Exp(Bits(bv))) => match ty {
+                            Ok(ModelVal::Exp(Bits(ref bv))) => match ty {
                                 Ty::Bits(len) => {
                                     assert_eq!(bv.len(), *len as usize);
                                     (Bits(bv.clone()), Val::Bits(crate::smt::model_bits_to_bv(&bv)?))
@@ -4057,7 +4057,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                 Ty::I128 => {
                                     assert!(bv.len() == 128);
                                     let i = i128_from_bits(&bv);
-                                    (Bits(bv), Val::I128(i))
+                                    (Bits(bv.clone()), Val::I128(i))
                                 }
                                 _ => panic!("failed to interpret monomorphized value"),
                             },

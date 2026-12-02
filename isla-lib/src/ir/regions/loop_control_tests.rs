@@ -9,6 +9,62 @@ fn op(op: Op, args: Vec<Exp<Name>>) -> Exp<Name> {
 }
 
 #[test]
+fn register_index_crosses_offset_helper_without_selecting_written_data_or_counter() {
+    use crate::ir::{SharedState, Symtab, WRITE_REGISTER_FROM_VECTOR};
+    let [outer, writer, offset, index, data, counter, bank, tmp, bound] =
+        [100, 101, 102, 103, 104, 105, 106, 107, 108].map(name);
+    let bank_ty = Ty::FixedVector(4, Box::new(Ty::Ref(Box::new(Ty::Bits(2)))));
+    let bits = Ty::Bits(2);
+    let loc = SourceLoc::unknown();
+    let call = |dst, callee, args| Instr::Call(Loc::Id(dst), false, callee, args, loc);
+    let offset_body: Vec<Instr<Name, B64>> =
+        vec![copy(RETURN, op(Op::Bvadd, vec![Exp::Id(index), Exp::Id(counter)])), Instr::End];
+    let writer_body = vec![
+        call(tmp, offset, vec![Exp::Id(index), Exp::Id(counter)]),
+        call(RETURN, WRITE_REGISTER_FROM_VECTOR, vec![Exp::Id(tmp), Exp::Id(data), Exp::Id(bank)]),
+        Instr::End,
+    ];
+    let outer_body = vec![
+        Instr::Init(counter, bits.clone(), Exp::Bits(B64::new(0, 2)), loc),
+        Instr::Jump(op(Op::Eq, vec![Exp::Id(counter), Exp::Id(bound)]), 5, loc),
+        call(tmp, writer, vec![Exp::Id(index), Exp::Id(data), Exp::Id(counter), Exp::Id(bank)]),
+        copy(counter, op(Op::Bvadd, vec![Exp::Id(counter), Exp::Bits(B64::new(1, 2))])),
+        Instr::Goto(1),
+        Instr::End,
+    ];
+    let mut shared = SharedState::empty(Symtab::new());
+    let args = vec![(index, &bits), (data, &bits), (counter, &bits), (bank, &bank_ty)];
+    shared.functions.insert(offset, (vec![(index, &bits), (counter, &bits)], &bits, &offset_body));
+    shared.functions.insert(writer, (args, &Ty::Unit, &writer_body));
+    shared
+        .functions
+        .insert(outer, (vec![(index, &bits), (data, &bits), (bound, &bits), (bank, &bank_ty)], &Ty::Unit, &outer_body));
+    let sites = FunctionRegions::new(&outer_body, HAVE_EXCEPTION).loop_controls(Some((outer, &shared)));
+    let index_sites: Vec<_> = sites.iter().filter(|s| s.ty.as_ref() == Some(&bits)).collect();
+    assert_eq!(index_sites.len(), 1);
+    assert_eq!(index_sites[0].source, Source::RegisterIndex { pc: 1, slot: index, registers: 4 });
+}
+
+#[test]
+fn register_index_reads_declared_slots_in_top_level_initializer() {
+    use crate::ir::{SharedState, Symtab, READ_REGISTER_FROM_VECTOR, TOP_LEVEL_LET};
+    let [index, bank, result, done] = [100, 101, 102, 103].map(name);
+    let loc = SourceLoc::unknown();
+    let bits = Ty::Bits(2);
+    let body: Vec<Instr<Name, B64>> = vec![
+        Instr::Init(index, bits.clone(), Exp::Undefined(bits), loc),
+        Instr::Decl(bank, Ty::FixedVector(4, Box::new(Ty::Ref(Box::new(Ty::Bits(8))))), loc),
+        Instr::Jump(Exp::Id(done), 5, loc),
+        Instr::Call(Loc::Id(result), false, READ_REGISTER_FROM_VECTOR, vec![Exp::Id(index), Exp::Id(bank)], loc),
+        Instr::Goto(2),
+        Instr::End,
+    ];
+    let shared = SharedState::empty(Symtab::new());
+    let sites = FunctionRegions::new(&body, HAVE_EXCEPTION).loop_controls(Some((TOP_LEVEL_LET, &shared)));
+    assert!(sites.iter().any(|site| site.source == Source::RegisterIndex { pc: 2, slot: index, registers: 4 }));
+}
+
+#[test]
 fn loop_control_finished_and_foreach_use_only_the_bound() {
     let i = name(1);
     let n = name(2);

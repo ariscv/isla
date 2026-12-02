@@ -18,6 +18,7 @@ thread_local! {
     pub(super) static JOINT_ORDINARY_VISITS: Cell<usize> = const { Cell::new(0) };
     pub(super) static JOINT_SOURCE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static COMBINED_VALUES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static GUARD_DECLARATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 #[cfg(test)]
 fn record_joint_residual(residual: &Ast<'_>) {
@@ -36,7 +37,29 @@ struct Evaluated<'ctx> {
 }
 type Node = Rc<Expression>;
 
-enum Expression {
+struct Expression(Kind);
+
+impl Drop for Expression {
+    fn drop(&mut self) {
+        if matches!(self.0, Kind::Input(_) | Kind::Constant(_)) {
+            return;
+        }
+        let mut pending = Vec::new();
+        let mut kind = std::mem::replace(&mut self.0, Kind::Input(0));
+        loop {
+            match kind {
+                Kind::Input(_) | Kind::Constant(_) => (),
+                Kind::Unary(_, value) => pending.push(value),
+                Kind::Binary(_, left, right) => pending.extend([left, right]),
+                Kind::Select(guard, yes, no) => pending.extend([guard, yes, no]),
+            }
+            let Some(mut owned) = std::iter::from_fn(|| pending.pop()).find_map(Rc::into_inner) else { break };
+            kind = std::mem::replace(&mut owned.0, Kind::Input(0));
+        }
+    }
+}
+
+enum Kind {
     Constant(ChoiceAst),
     Input(usize),
     Select(Node, Node, Node),
@@ -172,138 +195,215 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
             });
             index
         });
-        Some(Rc::new(Expression::Input(index)))
+        Some(Rc::new(Expression(Kind::Input(index))))
     }
 
-    fn build_small_bitwise(&mut self, op: Binary, lhs: &Formula, rhs: &Formula) -> Option<Node> {
-        let node = Expression::Binary(op, self.build(lhs)?, self.build(rhs)?);
-        let inputs = node.reachable_inputs();
-        // 公用输入只枚举一次。普通位运算仍使用宽度匹配的原生语义。
-        inputs.into_iter().try_fold(1usize, |combinations, input| {
-            let combinations = combinations.checked_mul(self.state.inputs[input].choices.len())?;
-            (combinations <= SCALAR_PROOF_BUDGET).then_some(combinations)
-        })?;
-        Some(Rc::new(node))
+    fn symbol_input(&mut self, exp: &Formula, sym: Sym, defined: bool) -> Option<Node> {
+        use Exp::*;
+        let choices = if let Some(count) = self.scalar_proof_assertions {
+            let subject = resolve(exp, self.prefix);
+            let mut memo = HashMap::new();
+            self.prefix.ordinary_suffix(0).take(count).fold(value_bound(subject, self.prefix), |previous, assertion| {
+                intersect(previous, bound(assertion, subject, self.prefix, false, &mut memo))
+            })
+        } else {
+            self.prefix.bounds(exp)
+        };
+        let choices = choices.or_else(|| {
+            if self.loop_inputs && !defined {
+                self.solver.loop_input_bound(self.prefix, sym)
+            } else {
+                None
+            }
+        });
+        let Some(choices) = choices else {
+            if !self.width_bounds {
+                return None;
+            }
+            return self.narrow_input(exp, Some(sym), self.solver.length(sym)?);
+        };
+        let index = self.state.inputs.len();
+        self.state.inputs.push(Input {
+            symbol: Some(sym),
+            guard_symbol: None,
+            anchor: ChoiceAst::keep(self.solver.translate_exp(exp)),
+            choices,
+            free: matches!(resolve(exp, self.prefix), Var(_)),
+        });
+        Some(Rc::new(Expression(Kind::Input(index))))
+    }
+
+    fn guard_input(&mut self, guard: &Formula) -> Node {
+        use Exp::*;
+        let mut anchor = self.solver.translate_exp(guard);
+        if let Some(value) = anchor.structural_bool() {
+            return Rc::new(Expression(Kind::Constant(ChoiceAst::keep(Ast::mk_bool(self.solver.ctx, value)))));
+        }
+        let index = *self.state.guards.entry(anchor.z3_ast).or_insert_with(|| {
+            // 守卫已化简，别名可指向更早的声明。用同一原生节点核对声明身份。
+            let z3 = anchor.ctx.z3_ctx;
+            let name = unsafe {
+                rewrite::application(z3, anchor.z3_ast).and_then(|(app, _)| {
+                    (Z3_get_app_num_args(z3, app) == 0).then(|| Z3_get_decl_name(z3, Z3_get_app_decl(z3, app)))
+                })
+            };
+            let free =
+                name.and_then(|name| self.solver.symbol_namer.decode_symbol(anchor.ctx, name)).is_some_and(|sym| {
+                    #[cfg(test)]
+                    GUARD_DECLARATION_VISITS.set(GUARD_DECLARATION_VISITS.get() + 1);
+                    self.prefix.declares_bool(sym) && self.solver.decls[&sym].current_ast().z3_ast == anchor.z3_ast
+                });
+            let index = self.state.inputs.len();
+            let guard_symbol = if let Var(sym) = guard { Some(*sym) } else { None };
+            self.state.inputs.push(Input {
+                symbol: None,
+                guard_symbol,
+                anchor: ChoiceAst::keep(anchor),
+                choices: vec![Bool(true), Bool(false)],
+                free,
+            });
+            index
+        });
+        Rc::new(Expression(Kind::Input(index)))
     }
 
     fn build_definition(&mut self, exp: &Formula, output: Option<Sym>) -> Option<Node> {
         use Exp::*;
-        if let Var(sym) = exp {
-            let mode = usize::from(self.width_bounds);
-            if let Some(cached) = self.state.symbols[mode].get(sym) {
-                return cached.clone();
-            }
-            let definition = self.prefix.definition(*sym);
-            let node = definition.and_then(|exp| self.build_definition(exp, Some(*sym))).or_else(|| {
-                let choices = if let Some(count) = self.scalar_proof_assertions {
-                    let subject = resolve(exp, self.prefix);
-                    let mut memo = HashMap::new();
-                    self.prefix.ordinary_suffix(0).take(count).fold(
-                        value_bound(subject, self.prefix),
-                        |previous, assertion| {
-                            intersect(previous, bound(assertion, subject, self.prefix, false, &mut memo))
-                        },
-                    )
-                } else {
-                    self.prefix.bounds(exp)
-                };
-                let choices = choices.or_else(|| {
-                    if self.loop_inputs && definition.is_none() {
-                        self.solver.loop_input_bound(self.prefix, *sym)
-                    } else {
-                        None
-                    }
-                });
-                let Some(choices) = choices else {
-                    if !self.width_bounds {
-                        return None;
-                    }
-                    return self.narrow_input(exp, Some(*sym), self.solver.length(*sym)?);
-                };
-                let index = self.state.inputs.len();
-                self.state.inputs.push(Input {
-                    symbol: Some(*sym),
-                    guard_symbol: None,
-                    anchor: ChoiceAst::keep(self.solver.translate_exp(exp)),
-                    choices,
-                    free: matches!(resolve(exp, self.prefix), Var(_)),
-                });
-                Some(Rc::new(Expression::Input(index)))
-            });
-            self.state.symbols[mode].insert(*sym, node.clone());
-            return node;
+        enum Step<'a> {
+            Visit(&'a Formula, Option<Sym>),
+            Symbol(&'a Formula, Sym, bool),
+            Unary(Unary),
+            Extract(&'a Formula, u32, u32, bool),
+            Right(Binary, &'a Formula),
+            Binary(Binary, Node),
+            No(&'a Formula, &'a Formula),
+            Guard(&'a Formula, Node),
+            Select(&'a Formula, Node, Node),
         }
-        let node = match exp {
-            Bits(_) | Bits64(_) | Bool(_) | Enum(_) => {
-                Expression::Constant(ChoiceAst::keep(self.solver.translate_exp(exp)))
-            }
-            Ite(guard, yes, no) => {
-                let yes = self.build(yes)?;
-                let no = self.build(no)?;
-                let guard_node = if self.opaque_guards { None } else { self.build(guard) };
-                let guard = guard_node.unwrap_or_else(|| {
-                    let mut anchor = self.solver.translate_exp(guard);
-                    if let Some(value) = anchor.structural_bool() {
-                        return Rc::new(Expression::Constant(ChoiceAst::keep(Ast::mk_bool(self.solver.ctx, value))));
+        let mode = usize::from(self.width_bounds);
+        let mut pending = vec![Step::Visit(exp, output)];
+        let mut result: Option<Node> = None;
+        while let Some(step) = pending.pop() {
+            result = match step {
+                Step::Visit(exp, output) => match exp {
+                    Var(sym) => {
+                        if let Some(cached) = self.state.symbols[mode].get(sym) {
+                            cached.clone()
+                        } else {
+                            let def = self.prefix.definition(*sym);
+                            pending.push(Step::Symbol(exp, *sym, def.is_some()));
+                            if let Some(def) = def {
+                                pending.push(Step::Visit(def, Some(*sym)));
+                            }
+                            None
+                        }
                     }
-                    let index = *self.state.guards.entry(anchor.z3_ast).or_insert_with(|| {
-                        let free =
-                            self.prefix.bool_symbols().any(|sym| self.solver.decls[&sym].ast().z3_ast == anchor.z3_ast);
-                        let index = self.state.inputs.len();
-                        let guard_symbol = if let Var(sym) = guard.as_ref() { Some(*sym) } else { None };
-                        self.state.inputs.push(Input {
-                            symbol: None,
-                            guard_symbol,
-                            anchor: ChoiceAst::keep(anchor),
-                            choices: vec![Bool(true), Bool(false)],
-                            free,
-                        });
-                        index
-                    });
-                    Rc::new(Expression::Input(index))
-                });
-                Expression::Select(guard, yes, no)
-            }
-            Bvadd(lhs, rhs) => Expression::Binary(Binary::Bvadd, self.build(lhs)?, self.build(rhs)?),
-            Bvsub(lhs, rhs) => Expression::Binary(Binary::Bvsub, self.build(lhs)?, self.build(rhs)?),
-            Bvmul(lhs, rhs) => Expression::Binary(Binary::Bvmul, self.build(lhs)?, self.build(rhs)?),
-            Bvsdiv(lhs, rhs) => Expression::Binary(Binary::Bvsdiv, self.build(lhs)?, self.build(rhs)?),
-            Bvsrem(lhs, rhs) if self.loop_inputs => {
-                Expression::Binary(Binary::Bvsrem, self.build(lhs)?, self.build(rhs)?)
-            }
-            Bvashr(lhs, rhs) if self.loop_inputs => {
-                Expression::Binary(Binary::Bvashr, self.build(lhs)?, self.build(rhs)?)
-            }
-            Bvshl(lhs, rhs) => Expression::Binary(Binary::Bvshl, self.build(lhs)?, self.build(rhs)?),
-            Bvand(lhs, rhs) => return self.build_small_bitwise(Binary::Bvand, lhs, rhs),
-            Bvor(lhs, rhs) => return self.build_small_bitwise(Binary::Bvor, lhs, rhs),
-            Bvlshr(lhs, rhs) => return self.build_small_bitwise(Binary::Bvlshr, lhs, rhs),
-            Eq(lhs, rhs) => Expression::Binary(Binary::Eq, self.build(lhs)?, self.build(rhs)?),
-            Neq(lhs, rhs) => Expression::Binary(Binary::Neq, self.build(lhs)?, self.build(rhs)?),
-            Bvult(lhs, rhs) => Expression::Binary(Binary::Bvult, self.build(lhs)?, self.build(rhs)?),
-            Bvule(lhs, rhs) => Expression::Binary(Binary::Bvule, self.build(lhs)?, self.build(rhs)?),
-            Bvugt(lhs, rhs) => Expression::Binary(Binary::Bvugt, self.build(lhs)?, self.build(rhs)?),
-            Bvuge(lhs, rhs) => Expression::Binary(Binary::Bvuge, self.build(lhs)?, self.build(rhs)?),
-            Bvslt(lhs, rhs) => Expression::Binary(Binary::Bvslt, self.build(lhs)?, self.build(rhs)?),
-            Bvsle(lhs, rhs) => Expression::Binary(Binary::Bvsle, self.build(lhs)?, self.build(rhs)?),
-            Bvsgt(lhs, rhs) => Expression::Binary(Binary::Bvsgt, self.build(lhs)?, self.build(rhs)?),
-            Bvsge(lhs, rhs) => Expression::Binary(Binary::Bvsge, self.build(lhs)?, self.build(rhs)?),
-            And(lhs, rhs) => Expression::Binary(Binary::And, self.build(lhs)?, self.build(rhs)?),
-            Or(lhs, rhs) => Expression::Binary(Binary::Or, self.build(lhs)?, self.build(rhs)?),
-            ZeroExtend(width, value) => Expression::Unary(Unary::ZeroExtend(*width), self.build(value)?),
-            SignExtend(width, value) => Expression::Unary(Unary::SignExtend(*width), self.build(value)?),
-            Extract(hi, lo, value) => match self.build(value) {
-                Some(value) => Expression::Unary(Unary::Extract(*hi, *lo), value),
-                None if self.width_bounds && output.is_none() => return self.narrow_input(exp, None, hi - lo + 1),
-                None => return None,
-            },
-            Not(value) => Expression::Unary(Unary::Not, self.build(value)?),
-            Bvneg(value) => Expression::Unary(Unary::Bvneg, self.build(value)?),
-            _ => return None,
-        };
-        Some(Rc::new(node))
+                    Bool(_) | Bits(_) | Bits64(_) | Enum(_) => {
+                        Some(Rc::new(Expression(Kind::Constant(ChoiceAst::keep(self.solver.translate_exp(exp))))))
+                    }
+                    Ite(g, yes, no) => {
+                        pending.extend([Step::No(g, no), Step::Visit(yes, None)]);
+                        continue;
+                    }
+                    Extract(hi, lo, value) => {
+                        pending.extend([Step::Extract(exp, *hi, *lo, output.is_none()), Step::Visit(value, None)]);
+                        continue;
+                    }
+                    ZeroExtend(_, value) | SignExtend(_, value) | Not(value) | Bvneg(value) => {
+                        let op = match exp {
+                            ZeroExtend(w, _) => Unary::ZeroExtend(*w),
+                            SignExtend(w, _) => Unary::SignExtend(*w),
+                            Not(_) => Unary::Not,
+                            Bvneg(_) => Unary::Bvneg,
+                            _ => unreachable!(),
+                        };
+                        pending.extend([Step::Unary(op), Step::Visit(value, None)]);
+                        continue;
+                    }
+                    _ => {
+                        let (op, left, right) = match exp {
+                            Bvadd(a, b) => (Binary::Bvadd, a, b),
+                            Bvsub(a, b) => (Binary::Bvsub, a, b),
+                            Bvmul(a, b) => (Binary::Bvmul, a, b),
+                            Bvsdiv(a, b) => (Binary::Bvsdiv, a, b),
+                            Bvsrem(a, b) if self.loop_inputs => (Binary::Bvsrem, a, b),
+                            Bvashr(a, b) if self.loop_inputs => (Binary::Bvashr, a, b),
+                            Bvshl(a, b) => (Binary::Bvshl, a, b),
+                            Bvand(a, b) => (Binary::Bvand, a, b),
+                            Bvor(a, b) => (Binary::Bvor, a, b),
+                            Bvlshr(a, b) => (Binary::Bvlshr, a, b),
+                            Eq(a, b) => (Binary::Eq, a, b),
+                            Neq(a, b) => (Binary::Neq, a, b),
+                            Bvult(a, b) => (Binary::Bvult, a, b),
+                            Bvule(a, b) => (Binary::Bvule, a, b),
+                            Bvugt(a, b) => (Binary::Bvugt, a, b),
+                            Bvuge(a, b) => (Binary::Bvuge, a, b),
+                            Bvslt(a, b) => (Binary::Bvslt, a, b),
+                            Bvsle(a, b) => (Binary::Bvsle, a, b),
+                            Bvsgt(a, b) => (Binary::Bvsgt, a, b),
+                            Bvsge(a, b) => (Binary::Bvsge, a, b),
+                            And(a, b) => (Binary::And, a, b),
+                            Or(a, b) => (Binary::Or, a, b),
+                            _ => {
+                                result = None;
+                                continue;
+                            }
+                        };
+                        pending.extend([Step::Right(op, right), Step::Visit(left, None)]);
+                        continue;
+                    }
+                },
+                Step::Symbol(exp, sym, defined) => {
+                    let node = result.or_else(|| self.symbol_input(exp, sym, defined));
+                    self.state.symbols[mode].insert(sym, node.clone());
+                    node
+                }
+                Step::Unary(op) => result.map(|v| Rc::new(Expression(Kind::Unary(op, v)))),
+                Step::Extract(exp, hi, lo, anonymous) => match result {
+                    Some(v) => Some(Rc::new(Expression(Kind::Unary(Unary::Extract(hi, lo), v)))),
+                    None if self.width_bounds && anonymous => self.narrow_input(exp, None, hi - lo + 1),
+                    None => None,
+                },
+                Step::Right(op, right) => {
+                    if let Some(left) = result.take() {
+                        pending.extend([Step::Binary(op, left), Step::Visit(right, None)]);
+                    }
+                    continue;
+                }
+                Step::Binary(op, left) => result.and_then(|right| {
+                    let small = matches!(op, Binary::Bvand | Binary::Bvor | Binary::Bvlshr);
+                    let node = Expression(Kind::Binary(op, left, right));
+                    if small {
+                        node.reachable_inputs().into_iter().try_fold(1usize, |count, i| {
+                            let count = count.checked_mul(self.state.inputs[i].choices.len())?;
+                            (count <= SCALAR_PROOF_BUDGET).then_some(count)
+                        })?;
+                    }
+                    Some(Rc::new(node))
+                }),
+                Step::No(g, no) => {
+                    if let Some(yes) = result.take() {
+                        pending.extend([Step::Guard(g, yes), Step::Visit(no, None)]);
+                    }
+                    continue;
+                }
+                Step::Guard(g, yes) => {
+                    if let Some(no) = result.take() {
+                        pending.push(Step::Select(g, yes, no));
+                        if !self.opaque_guards {
+                            pending.push(Step::Visit(g, None));
+                        }
+                    }
+                    continue;
+                }
+                Step::Select(g, yes, no) => {
+                    let guard = result.unwrap_or_else(|| self.guard_input(g));
+                    Some(Rc::new(Expression(Kind::Select(guard, yes, no))))
+                }
+            };
+        }
+        result
     }
-
     // 两种投影共用同一棵按需展开的选择树。返回 false 表示调用方已提前结束遍历。
     fn visit(
         &self,
@@ -482,14 +582,14 @@ impl Expression {
             if !seen.insert(std::ptr::from_ref(node)) {
                 continue;
             }
-            match node {
-                Self::Input(index) => {
+            match &node.0 {
+                Kind::Input(index) => {
                     inputs.insert(*index);
                 }
-                Self::Constant(_) => (),
-                Self::Unary(_, value) => pending.push(value),
-                Self::Binary(_, left, right) => pending.extend([left.as_ref(), right]),
-                Self::Select(guard, yes, no) => pending.extend([guard.as_ref(), yes, no]),
+                Kind::Constant(_) => (),
+                Kind::Unary(_, value) => pending.push(value),
+                Kind::Binary(_, left, right) => pending.extend([left.as_ref(), right]),
+                Kind::Select(guard, yes, no) => pending.extend([guard.as_ref(), yes, no]),
             }
         }
         inputs
@@ -502,61 +602,97 @@ impl Expression {
         assignments: &[Option<Ast<'ctx>>],
         cache: &mut Evaluated<'ctx>,
     ) -> Result<Ast<'ctx>, EvaluationPending> {
-        if let Some(value) = cache.values.get(&(self as *const Self)) {
-            return Ok(value.clone());
+        enum Step<'a> {
+            Visit(&'a Expression),
+            Select(&'a Expression, &'a Expression, &'a Expression, &'a Expression),
+            Selected(&'a Expression, &'a Expression),
+            Apply(&'a Expression),
         }
-        let value = match self {
-            Self::Constant(value) => value.get(ctx),
-            Self::Input(index) => assignments[*index].clone().ok_or(EvaluationPending::Input(*index))?,
-            Self::Select(guard, yes, no) => {
-                let guard = required_constant(
-                    guard.evaluate(ctx, assignments, cache)?.structural_bool(),
-                    "有限域守卫必须为常量",
-                )
-                .ok_or(EvaluationPending::Stopped)?;
-                (if guard { yes } else { no }).evaluate(ctx, assignments, cache)?
-            }
-            Self::Unary(op, value) => {
-                let value = value.evaluate(ctx, assignments, cache)?;
-                match op {
-                    Unary::ZeroExtend(width) => value.zero_extend(*width),
-                    Unary::SignExtend(width) => value.sign_extend(*width),
-                    Unary::Extract(hi, lo) => value.extract(*hi, *lo),
-                    Unary::Not => value.mk_not(),
-                    Unary::Bvneg => value.mk_bvneg(),
+        let mut pending = vec![Step::Visit(self)];
+        while let Some(step) = pending.pop() {
+            let (node, value) = match step {
+                Step::Visit(node) => {
+                    if cache.values.contains_key(&std::ptr::from_ref(node)) {
+                        continue;
+                    }
+                    match &node.0 {
+                        Kind::Constant(v) => (node, v.get(ctx)),
+                        Kind::Input(i) => (node, assignments[*i].clone().ok_or(EvaluationPending::Input(*i))?),
+                        Kind::Select(g, yes, no) => {
+                            pending.extend([Step::Select(node, g, yes, no), Step::Visit(g)]);
+                            continue;
+                        }
+                        Kind::Unary(_, v) => {
+                            pending.extend([Step::Apply(node), Step::Visit(v)]);
+                            continue;
+                        }
+                        Kind::Binary(_, a, b) => {
+                            pending.extend([Step::Apply(node), Step::Visit(b), Step::Visit(a)]);
+                            continue;
+                        }
+                    }
                 }
-            }
-            Self::Binary(op, lhs, rhs) => {
-                let lhs = lhs.evaluate(ctx, assignments, cache)?;
-                let rhs = rhs.evaluate(ctx, assignments, cache)?;
-                match op {
-                    Binary::Bvadd => lhs.mk_bvadd(&rhs),
-                    Binary::Bvsub => lhs.mk_bvsub(&rhs),
-                    Binary::Bvmul => lhs.mk_bvmul(&rhs),
-                    Binary::Bvsdiv => lhs.mk_bvsdiv(&rhs),
-                    Binary::Bvsrem => lhs.mk_bvsrem(&rhs),
-                    Binary::Bvashr => lhs.mk_bvashr(&rhs),
-                    Binary::Bvshl => lhs.mk_bvshl(&rhs),
-                    Binary::Bvand => lhs.mk_bvand(&rhs),
-                    Binary::Bvor => lhs.mk_bvor(&rhs),
-                    Binary::Bvlshr => lhs.mk_bvlshr(&rhs),
-                    Binary::Eq => lhs.mk_eq(&rhs),
-                    Binary::Neq => lhs.mk_eq(&rhs).mk_not(),
-                    Binary::Bvult => lhs.mk_bvult(&rhs),
-                    Binary::Bvule => lhs.mk_bvule(&rhs),
-                    Binary::Bvugt => lhs.mk_bvugt(&rhs),
-                    Binary::Bvuge => lhs.mk_bvuge(&rhs),
-                    Binary::Bvslt => lhs.mk_bvslt(&rhs),
-                    Binary::Bvsle => lhs.mk_bvsle(&rhs),
-                    Binary::Bvsgt => lhs.mk_bvsgt(&rhs),
-                    Binary::Bvsge => lhs.mk_bvsge(&rhs),
-                    Binary::And => lhs.mk_and(&rhs),
-                    Binary::Or => lhs.mk_or(&rhs),
+                Step::Select(node, g, yes, no) => {
+                    let mut guard = cache.values[&std::ptr::from_ref(g)].clone();
+                    let chosen = if required_constant(guard.structural_bool(), "有限域守卫必须为常量")
+                        .ok_or(EvaluationPending::Stopped)?
+                    {
+                        yes
+                    } else {
+                        no
+                    };
+                    pending.extend([Step::Selected(node, chosen), Step::Visit(chosen)]);
+                    continue;
                 }
-            }
-        };
-        cache.values.insert(self, value.clone());
-        Ok(value)
+                Step::Selected(node, chosen) => (node, cache.values[&std::ptr::from_ref(chosen)].clone()),
+                Step::Apply(node) => (
+                    node,
+                    match &node.0 {
+                        Kind::Unary(op, v) => {
+                            let value = &cache.values[&Rc::as_ptr(v)];
+                            match op {
+                                Unary::ZeroExtend(width) => value.zero_extend(*width),
+                                Unary::SignExtend(width) => value.sign_extend(*width),
+                                Unary::Extract(hi, lo) => value.extract(*hi, *lo),
+                                Unary::Not => value.mk_not(),
+                                Unary::Bvneg => value.mk_bvneg(),
+                            }
+                        }
+                        Kind::Binary(op, a, b) => {
+                            let lhs = &cache.values[&Rc::as_ptr(a)];
+                            let rhs = &cache.values[&Rc::as_ptr(b)];
+                            match op {
+                                Binary::Bvadd => lhs.mk_bvadd(rhs),
+                                Binary::Bvsub => lhs.mk_bvsub(rhs),
+                                Binary::Bvmul => lhs.mk_bvmul(rhs),
+                                Binary::Bvsdiv => lhs.mk_bvsdiv(rhs),
+                                Binary::Bvsrem => lhs.mk_bvsrem(rhs),
+                                Binary::Bvashr => lhs.mk_bvashr(rhs),
+                                Binary::Bvshl => lhs.mk_bvshl(rhs),
+                                Binary::Bvand => lhs.mk_bvand(rhs),
+                                Binary::Bvor => lhs.mk_bvor(rhs),
+                                Binary::Bvlshr => lhs.mk_bvlshr(rhs),
+                                Binary::Eq => lhs.mk_eq(rhs),
+                                Binary::Neq => lhs.mk_eq(rhs).mk_not(),
+                                Binary::Bvult => lhs.mk_bvult(rhs),
+                                Binary::Bvule => lhs.mk_bvule(rhs),
+                                Binary::Bvugt => lhs.mk_bvugt(rhs),
+                                Binary::Bvuge => lhs.mk_bvuge(rhs),
+                                Binary::Bvslt => lhs.mk_bvslt(rhs),
+                                Binary::Bvsle => lhs.mk_bvsle(rhs),
+                                Binary::Bvsgt => lhs.mk_bvsgt(rhs),
+                                Binary::Bvsge => lhs.mk_bvsge(rhs),
+                                Binary::And => lhs.mk_and(rhs),
+                                Binary::Or => lhs.mk_or(rhs),
+                            }
+                        }
+                        _ => unreachable!(),
+                    },
+                ),
+            };
+            cache.values.insert(node, value);
+        }
+        Ok(cache.values[&std::ptr::from_ref(self)].clone())
     }
 }
 
@@ -1082,3 +1218,32 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 #[cfg(test)]
 #[path = "arithmetic_reference.rs"]
 mod reference;
+
+#[cfg(test)]
+#[test]
+fn deep_choice_graph_preserves_operators_and_selected_arms() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let solver = Solver::<crate::bitvector::b64::B64>::new(&ctx);
+    let prefix = PathConditions::new(&solver).unwrap();
+    for ite in [false, true] {
+        let mut exp = Exp::Bool(true);
+        for _ in 0..10_001 {
+            exp = if ite {
+                Exp::Ite(Box::new(Exp::Bool(false)), Box::new(Exp::Bool(false)), Box::new(exp))
+            } else {
+                Exp::Or(Box::new(exp), Box::new(Exp::Bool(false)))
+            };
+        }
+        solver.with_choice_graph(&prefix, |graph| {
+            let root = graph.build(&exp).unwrap();
+            let mut visited = 0;
+            assert!(graph.visit(&root, None, |mut value, _, _, _| {
+                assert_eq!(value.structural_bool(), Some(true));
+                visited += 1;
+                true
+            }));
+            assert_eq!(visited, 1);
+        });
+    }
+}

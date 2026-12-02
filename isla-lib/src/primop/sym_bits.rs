@@ -287,7 +287,7 @@ fn cap_for<B: BV>(len: &Term, solver: &Solver<B>) -> Option<(i128, u32)> {
 
 /// 在当前路径已登记的宽度范围内构造载荷。有限候选允许包含不可行项，
 /// 这里仅取覆盖全部候选的容量，不把候选当作新的路径假设。
-fn scoped_fill_cap<B: BV>(len: &Term, solver: &Solver<B>, info: SourceLoc) -> Option<(i128, u32)> {
+fn scoped_width_cap<B: BV>(len: &Term, solver: &Solver<B>, info: SourceLoc) -> Option<(i128, u32)> {
     let Exp::Var(sym) = len else { return None };
     if let Some(range) = solver.known_signed_range(*sym) {
         if let Ok(cap) = u32::try_from(*range.end()) {
@@ -310,6 +310,32 @@ fn scoped_fill_cap<B: BV>(len: &Term, solver: &Solver<B>, info: SourceLoc) -> Op
     (min < max).then_some((min, u32::try_from(max).ok()?.max(1)))
 }
 
+pub(super) fn output_width_cap<B: BV>(
+    len: &Term,
+    minimum: u32,
+    operation: &str,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Option<u32>, ExecError> {
+    let Some((min, cap)) = cap_for(len, solver).or_else(|| scoped_width_cap(len, solver, info)) else {
+        return Ok(None);
+    };
+    if min < i128::from(minimum) {
+        require(binary(Exp::Bvsge, len.clone(), int(minimum)), operation, solver, info)?;
+    }
+    Ok(Some(cap))
+}
+
+pub(super) fn with_output_width<B: BV>(
+    data: Term,
+    len: Term,
+    cap: u32,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) -> Result<Val<B>, ExecError> {
+    finish(masked(data, cap, len.clone()), len, cap, solver, info)
+}
+
 pub(super) fn fill<B: BV>(
     len: &Val<B>,
     ones: bool,
@@ -320,11 +346,7 @@ pub(super) fn fill<B: BV>(
         return Ok(None);
     }
     let len = int_exp_128(len, solver, "位向量构造", info)?;
-    let cap = cap_for(&len, solver).or_else(|| scoped_fill_cap(&len, solver, info));
-    let Some((min, cap)) = cap else { return Ok(None) };
-    if min < 0 {
-        require(binary(Exp::Bvsge, len.clone(), int(0)), "位向量构造", solver, info)?;
-    }
+    let Some(cap) = output_width_cap(&len, 0, "位向量构造", solver, info)? else { return Ok(None) };
     let data = if ones { low_mask(cap, len.clone()) } else { zero(cap) };
     Ok(Some(finish(data, len, cap, solver, info)?))
 }
@@ -709,7 +731,7 @@ pub(crate) fn supports_unary<B: BV>(f: Unary<B>) -> bool {
 pub(crate) fn supports_binary<B: BV>(f: Binary<B>, args: &[Val<B>]) -> bool {
     if std::ptr::fn_addr_eq(f, vector_access::<B> as Binary<B>) {
         let [bits, index] = args else { unreachable!("二元原语须有两个操作数") };
-        return (is_dynamic(bits) || matches!(bits, Val::VectorPrefix { .. }))
+        return (is_dynamic(bits) || matches!(bits, Val::VectorPrefix { .. } | Val::Vector(_) | Val::OverlayVector(_)))
             && matches!(index, Val::I128(_) | Val::I64(_) | Val::Symbolic(_));
     }
     [
