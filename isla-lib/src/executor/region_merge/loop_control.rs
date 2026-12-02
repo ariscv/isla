@@ -444,6 +444,13 @@ pub(super) fn select_arm<B: BV>(arm: &mut LocalFrame<B>, side: usize) {
     arm.loop_control_retry.as_mut().unwrap().candidates.restrict(side == 0);
 }
 
+/// 同线程相邻边界相减，排除其他 worker 在同一时间完成的工作。
+pub(super) fn slice_counters() -> serde_json::Value {
+    serde_json::json!({"thread": format!("{:?}",std::thread::current().id()),
+        "cpu":crate::timing::thread_cpu_time().as_secs_f64(), "checks":crate::smt::thread_smt_check_count(),
+        "simplifications":crate::smt::AST_SIMPLIFY_CALLS.get(),"merges":stats::THREAD_MERGES.get()})
+}
+
 pub(super) fn observe_slice<B>(point: &str, index: usize, tid: usize, state: &TaskState<B>) -> Result<(), ExecError> {
     #[cfg(test)]
     if let Some(hook) = &state.arm_test_hook {
@@ -454,7 +461,7 @@ pub(super) fn observe_slice<B>(point: &str, index: usize, tid: usize, state: &Ta
         eprintln!(
             "{}",
             serde_json::json!({"kind":"loop_slice_worker", "action":point, "index":index, "worker":tid,
-            "unix_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()})
+            "counters": slice_counters(), "unix_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()})
         );
     }
     Ok(())
@@ -739,7 +746,7 @@ pub(in crate::executor) fn resume<B: BV>(
                 serde_json::json!({
                     "kind":"loop_control_fragment", "function":zencode::decode(shared.symtab.to_str(frame.function_name)),
                     "pc":frame.pc, "location":retry.info, "value":format!("{:?}", selected.value),
-                    "unix_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+                    "counters": slice_counters(), "unix_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
                 })
             );
         }

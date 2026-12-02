@@ -1525,9 +1525,8 @@ static PUSH_ITE_BV: &[u8] = b"push_ite_bv\0";
 static BV_LE_EXTRA: &[u8] = b"bv_le_extra\0";
 static BV_SORT_AC: &[u8] = b"bv_sort_ac\0";
 
-#[cfg(test)]
 thread_local! {
-    static AST_SIMPLIFY_CALLS: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static AST_SIMPLIFY_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 impl<'ctx> Ast<'ctx> {
@@ -1546,7 +1545,6 @@ impl<'ctx> Ast<'ctx> {
 
     // false 表示当前探索已停止。只有完整结果才能替换输入。
     fn simplify_native(&mut self) -> bool {
-        #[cfg(test)]
         AST_SIMPLIFY_CALLS.set(AST_SIMPLIFY_CALLS.get() + 1);
         let cost_scope =
             crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Simplify);

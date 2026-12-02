@@ -2284,6 +2284,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         stop,
                         shared,
                         cost.as_deref(),
+                        None,
                     )? {
                         parallel_arms::Received::Dead => continue,
                         parallel_arms::Received::Arrived(arrivals) => {
@@ -2455,7 +2456,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             eprintln!(
                 "{}",
                 serde_json::json!({"kind":"loop_exit_arrivals","function":shared.symtab.to_str(base.function_name),
-                "entry":region.branch_pc,"exit":format!("{:?}",region.join),"slices":exit_slices.iter().filter(|s| s.reach.is_some()).count()})
+                "entry":region.branch_pc,"exit":format!("{:?}",region.join),"counters":loop_control::slice_counters(), "unix_ms":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(),"slices":exit_slices.iter().filter(|s| s.reach.is_some()).count()})
             );
         }
     }

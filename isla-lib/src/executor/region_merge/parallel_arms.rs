@@ -134,7 +134,15 @@ fn run_b<'ir, B: BV>(
     region_arm::observe(state, "context")?;
     let setup = cost.as_ref().map(|_| ArmCpu::start());
     let prefix = Arc::clone(checkpoint.path_cache_parts().2);
+    let entry_address = Arc::as_ptr(&prefix);
     let (solver, visited) = replay.restore(checkpoint);
+    if let Some((index, _)) = slice.filter(|_| diagnostics::detail_enabled()) {
+        let memory = solver.memory_stats();
+        eprintln!(
+            "{}",
+            serde_json::json!({"kind":"loop_slice_replay","index":index,"events":visited,"prefix":format!("{entry_address:p}"),"solver_bytes":memory.bytes,"models":memory.model_caches})
+        );
+    }
     let setup = setup.map_or(Duration::ZERO, |timer| timer.elapsed());
     let body = cost.as_ref().map(|_| ArmCpu::start());
     #[cfg(test)]
@@ -190,6 +198,14 @@ fn run_b<'ir, B: BV>(
                 info,
             )
         });
+        if let Some((index, _)) = slice.filter(|_| diagnostics::detail_enabled()) {
+            loop_control::observe_slice("advanced", index, tid, state)?;
+            let memory = solver.memory_stats();
+            eprintln!(
+                "{}",
+                serde_json::json!({"kind":"loop_slice_storage","index":index,"events":memory.buffered_event_count,"event_bytes":memory.buffered_events_bytes,"solver_bytes":memory.bytes,"errors":errors.tasks.lock().unwrap().len()})
+            );
+        }
         let dead = match result {
             Ok(live) => !live,
             Err(error @ ExecError::SpeculativeReject { .. }) => {
@@ -597,7 +613,23 @@ pub(super) fn receive_slice<'ir, 'task, B: BV>(
         state.execution_limits.as_ref().filter(|limits| limits.parallel.arm_cost_ratio_percent != 0).map(|_| {
             state.arm_costs.site(frame.function_name, frame.region_execution.as_ref().unwrap().region.branch_pc)
         });
-    let result = receive(cell, &initial, &[], frame, state, solver, sink, tid, stop, shared, cost.as_deref())?;
+    if diagnostics::detail_enabled() {
+        loop_control::observe_slice("join", entry.singleton_index(), tid, state)?;
+    }
+    let result = receive(
+        cell,
+        &initial,
+        &[],
+        frame,
+        state,
+        solver,
+        sink,
+        tid,
+        stop,
+        shared,
+        cost.as_deref(),
+        Some(entry.singleton_index()),
+    )?;
     if !matches!(result, Received::Retry) {
         loop_control::observe_slice("import", entry.singleton_index(), tid, state).expect("成功导入后的观察点不可失败");
     }
@@ -616,6 +648,7 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     stop: Option<&'task StopConditions>,
     shared: &SharedState<'ir, B>,
     cost: Option<&ArmCost>,
+    slice: Option<usize>,
 ) -> Result<Received<'ir, B>, ExecError> {
     #[cfg(test)]
     cell.observe_id(state, "join")?;
@@ -666,12 +699,21 @@ pub(super) fn receive<'ir, 'task, B: BV>(
         region_arm::observe(state, "serial_retry")?;
         return Ok(Received::Retry);
     };
+    let phase = |label| {
+        if diagnostics::detail_enabled() {
+            if let Some(index) = slice {
+                loop_control::observe_slice(label, index, tid, state).expect("导入阶段观察点不可失败");
+            }
+        }
+    };
+    phase("take");
     let import = cost.map(|_| ArmCpu::start());
     let remap =
         region_arm::reserve_arm_symbols(solver, packet.region.clone(), packet.arm.clone(), packet.symbols.clone());
     if let Some(remap) = &remap {
         packet.remap_symbols(remap, base.region_merge_records.len());
     }
+    phase("renamed");
     let remap = remap.unwrap_or_default();
     let parent = solver.current_logical_arm();
     let owner = solver.new_logical_arm(parent);
@@ -687,9 +729,12 @@ pub(super) fn receive<'ir, 'task, B: BV>(
             solver,
         ));
     }
+    phase("errors");
     solver.import_suffix_assertions(packet.deferred, packet.suffix.events.iter_mut().map(Arc::make_mut));
     solver.import_filtered_model_exceptions(packet.filtered);
+    phase("assertions");
     let mapped = solver.import_slice_suffix(owner, packet.suffix);
+    phase("events");
     if packet.dead {
         solver.discard_logical_arm_effects(owner);
         if let (Some(cost), Some(timer)) = (cost, import) {
