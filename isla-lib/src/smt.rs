@@ -4343,15 +4343,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         } else {
             None
         };
-        if fresh_prefix_solver {
-            if let Some(result) = self.enum_prefix_probe(&assumptions, info) {
-                if result == Sat {
-                    self.knowledge.literal = dedup::literal(exp);
-                }
-                self.performance_info.assign_cost(exp);
-                return result;
-            }
-        }
         let query = if proof_limit.is_some() || fresh_prefix_solver {
             if fresh_prefix_solver && crate::executor::stats::region_progress::needs_footprint() {
                 self.profile_query_footprint(&assumptions);

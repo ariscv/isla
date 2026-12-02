@@ -54,7 +54,7 @@ fn candidate(state: &mut u64, width: u32) -> Exp<Sym> {
 }
 
 /// 固定子策略顺序，避免 qfaufbv 的进程内存分支影响同随机种子的代表。
-pub(super) unsafe fn tactic_sequence(ctx: Z3_context, names: &[&CStr]) -> Z3_tactic {
+unsafe fn tactic_sequence(ctx: Z3_context, names: &[&CStr]) -> Z3_tactic {
     let make = |name: &CStr| {
         let tactic = Z3_mk_tactic(ctx, name.as_ptr());
         Z3_tactic_inc_ref(ctx, tactic);

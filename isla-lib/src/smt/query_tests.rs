@@ -1165,33 +1165,3 @@ fn repeated_field_constraints_supply_a_verified_reachability_witness() {
         }
     });
 }
-
-#[test]
-fn lowered_enum_prefix_proves_array_reads_and_restores_enum_models() {
-    in_default_process("lowered_enum_prefix_proves_array_reads_and_restores_enum_models", || {
-        let ctx = Context::new(Config::new());
-        let mut solver = Solver::<B64>::new(&ctx);
-        let info = SourceLoc::unknown();
-        let en = solver.get_enum(Name::from_u32(12), 3);
-        let tag = solver.declare_const(Ty::Enum(en), info);
-        let memory = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
-        let index = solver.declare_bitvector(8, info);
-        let member = Eq(Box::new(Var(tag)), Box::new(Enum(EnumMember { enum_id: en, member: 2 })));
-        let read = Eq(Box::new(Select(Box::new(Var(memory)), Box::new(Var(index)))), Box::new(smtlib::bits64(7, 8)));
-        solver.assert(member.clone());
-        let tx = solver.start_transaction_with_guard(Some(read.clone()));
-        for (predicate, result) in [(read.clone(), Sat), (Not(Box::new(read.clone())), Unsat)] {
-            let goal = solver.translate_exp(&predicate);
-            let pending = solver.transaction_assertions();
-            let mut assumptions: Vec<_> = pending.iter().map(|x| x.z3_ast).collect();
-            assumptions.push(goal.z3_ast);
-            assert_eq!(solver.enum_prefix_probe(&assumptions, info), Some(result.clone()));
-            if result == Sat {
-                assert_eq!(solver.cached_bool_value(&member).unwrap(), Some(true));
-                assert_eq!(solver.cached_bool_value(&read).unwrap(), Some(true));
-            }
-        }
-        solver.rollback_transaction(tx);
-        assert_eq!(solver.check_sat_with(&Not(Box::new(read)), info), Sat);
-    });
-}
