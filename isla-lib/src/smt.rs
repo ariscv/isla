@@ -4344,6 +4344,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         } else {
             None
         };
+        if prefix_search.is_some() && matches!(purpose, query::QueryPurpose::DeferredObligation) {
+            if let Some(result) = self.refute_projected_obligation(&ast, info) {
+                self.record_check_result(&result, self.z3_solver);
+                self.performance_info.assign_cost(exp);
+                return result;
+            }
+        }
         let query = if proof_limit.is_some() || fresh_prefix_solver {
             if fresh_prefix_solver && crate::executor::stats::region_progress::needs_footprint() {
                 self.profile_query_footprint(&assumptions);

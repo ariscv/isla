@@ -1197,3 +1197,56 @@ fn large_deferred_obligations_check_the_frozen_formula_without_assumptions() {
         }
     });
 }
+
+#[test]
+fn projected_obligation_needs_the_original_query_for_a_counterexample() {
+    in_default_process("projected_obligation_needs_the_original_query_for_a_counterexample", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (dead, excluded_by_prefix) in [(false, false), (false, true), (true, false)] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let mut words: Vec<_> = (0..1100).map(|_| Var(solver.declare_const(smtlib::Ty::Bool, info))).collect();
+            while words.len() > 1 {
+                words = words
+                    .chunks(2)
+                    .map(|pair| match pair {
+                        [a, b] => Or(Box::new(a.clone()), Box::new(b.clone())),
+                        [a] => a.clone(),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+            }
+            let wide = words.pop().unwrap();
+            let mut alternatives = Vec::new();
+            for expensive in [wide.clone(), Not(Box::new(wide))] {
+                let x = Var(solver.declare_bitvector(8, info));
+                let y = Var(solver.declare_bitvector(8, info));
+                let z = Var(solver.declare_bitvector(8, info));
+                let mut conditions = vec![
+                    Bvult(Box::new(x.clone()), Box::new(y.clone())),
+                    Bvult(Box::new(y), Box::new(z.clone())),
+                    expensive,
+                ];
+                if dead {
+                    conditions.push(Bvult(Box::new(z), Box::new(x)));
+                }
+                alternatives.push(conditions.into_iter().reduce(|a, b| And(Box::new(a), Box::new(b))).unwrap());
+            }
+            let goal = Or(Box::new(alternatives.pop().unwrap()), Box::new(alternatives.pop().unwrap()));
+            if excluded_by_prefix {
+                solver.assert(Not(Box::new(goal.clone())));
+            }
+            let before = z3_timeout::test_query_count();
+            let result = solver.check_sat_with_strategy(&goal, info, query::QueryPurpose::DeferredObligation);
+            assert_eq!(result, if dead || excluded_by_prefix { Unsat } else { Sat });
+            assert_eq!(
+                z3_timeout::test_query_count() - before,
+                if dead { 1 } else { 2 },
+                "弱化后的 Sat 必须回到完整义务，弱化后的 Unsat 可直接证伪"
+            );
+            if result == Sat {
+                assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(true));
+            }
+        }
+    });
+}
