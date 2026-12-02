@@ -284,6 +284,16 @@ impl From<crate::smt::smtlib::Def> for Def {
         }
     }
 }
+impl From<&crate::smt::smtlib::Def> for Def {
+    fn from(value: &crate::smt::smtlib::Def) -> Self {
+        use crate::smt::smtlib::Def as CoreDef;
+        match value {
+            CoreDef::DefineConst(symbol, exp) => Self::DefineConst(symbol.id, exp.into()),
+            CoreDef::Assert(exp) => Self::Assert(exp.into()),
+            CoreDef::DeclareConst(..) | CoreDef::DeclareFun(..) | CoreDef::DefineEnum(..) => value.clone().into(),
+        }
+    }
+}
 impl From<Def> for crate::smt::smtlib::Def {
     fn from(value: Def) -> Self {
         match value {

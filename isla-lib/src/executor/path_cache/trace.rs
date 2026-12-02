@@ -110,7 +110,7 @@ impl<B: BV> TracePlan<B> {
         let (_, events, prefix) = segment.source.as_ref().as_ref().unwrap().path_cache_head();
         let head_prefix = segment.prefix_owner.map(|owner| {
             if owner == id {
-                HeadPrefix::Define(prefix.unwrap().events.iter().cloned().map(Into::into).collect())
+                HeadPrefix::Define(prefix.unwrap().events.iter().map(Into::into).collect())
             } else {
                 HeadPrefix::Reference(owner)
             }
@@ -121,7 +121,7 @@ impl<B: BV> TracePlan<B> {
             checkpoints: segment.depth,
             event_count: segment.event_count,
             head_prefix,
-            events: events.cloned().map(Into::into).collect(),
+            events: events.map(Into::into).collect(),
         }
     }
 
@@ -149,7 +149,7 @@ impl<B: BV> TraceWriter<B> {
                 id: self.segments.len() as u64,
                 parent: segment.parent,
                 checkpoints: segment.depth,
-                events: events.cloned().map(Into::into).collect(),
+                events: events.map(Into::into).collect(),
             });
         }
         result

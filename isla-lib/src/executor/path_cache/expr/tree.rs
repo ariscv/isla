@@ -82,6 +82,12 @@ macro_rules! define_cache_exp {
 
         impl From<smtlib::Exp<$core_var>> for $name {
             fn from(expr: smtlib::Exp<$core_var>) -> Self {
+                Self::from(&expr)
+            }
+        }
+
+        impl From<&smtlib::Exp<$core_var>> for $name {
+            fn from(expr: &smtlib::Exp<$core_var>) -> Self {
                 expr.try_fold(|node, mut children| {
                     Ok::<_, Infallible>(match node {
                         $(smtlib::Exp::$variant($($field,)* $(ignored!($child),)* $(ignored!($list),)?) =>

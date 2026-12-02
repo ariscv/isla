@@ -27,7 +27,7 @@ macro_rules! cache_depth_cases {
                 let source = deep();
                 let core: smtlib::Exp<$ty> = (&source).into();
                 check_core(&core);
-                assert!(matches!(source, $exp::Not(..)));
+                assert_eq!(source, $exp::from(&core));
             }
 
             fn check_core(mut node: &smtlib::Exp<$ty>) {
