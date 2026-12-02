@@ -767,6 +767,7 @@ pub(crate) fn supports_variadic<B: BV>(f: Variadic<B>, args: &[Val<B>], solver: 
             && matches!(
                 args,
                 [Val::SymBits { .. } | Val::VectorPrefix { .. }, Val::I128(_) | Val::I64(_) | Val::Symbolic(_), _]
+                    | [Val::Vector(_), Val::I128(_) | Val::I64(_), _]
             ))
         || (std::ptr::fn_addr_eq(f, vector_update_subrange::<B> as Variadic<B>)
             && supports_update_subrange(args, solver))
