@@ -1060,3 +1060,31 @@ fn delivered_slice_model_is_rechecked_against_the_current_branch_prefix() {
         }
     });
 }
+
+#[test]
+fn repeated_field_constraints_supply_a_verified_reachability_witness() {
+    in_default_process("repeated_field_constraints_supply_a_verified_reachability_witness", || {
+        let context = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for purpose in [query::QueryPurpose::PrefixGroupFeasibility, query::QueryPurpose::EntryBranchFeasibility] {
+            let mut solver = Solver::<B64>::new(&context);
+            let words: Vec<_> = (0..16).map(|_| solver.declare_bitvector(12, info)).collect();
+            for &word in &words {
+                solver.assert(Neq(Box::new(Extract(6, 5, Box::new(Var(word)))), Box::new(smtlib::bits64(2, 2))));
+            }
+            let eq = |word, n| Eq(Box::new(Var(word)), Box::new(smtlib::bits64(n, 12)));
+            let guard = words.iter().map(|&word| eq(word, 1)).reduce(|a, b| Or(Box::new(a), Box::new(b))).unwrap();
+            let main = solver.z3_solver as usize;
+            assert_eq!(solver.check_sat_with_strategy(&guard, info, purpose), Sat);
+            assert_ne!(z3_timeout::last_solver_query().0, main, "在独立子问题中求见证");
+            assert_eq!(solver.cached_bool_value(&guard).unwrap(), Some(true));
+            let required = eq(words[7], 3);
+            let tx = solver.start_transaction_with_guard(Some(required.clone()));
+            assert_eq!(solver.check_region_prefix_candidate(&guard, info), Sat, "受限试值无解时仍须保留原组");
+            assert_eq!(solver.cached_bool_value(&required).unwrap(), Some(true));
+            assert_eq!(solver.check_region_prefix_candidate(&Not(Box::new(required.clone())), info), Unsat);
+            solver.rollback_transaction(tx);
+            assert_eq!(solver.check_sat_with(&Not(Box::new(required)), info), Sat, "试值不得写入路径前态");
+        }
+    });
+}

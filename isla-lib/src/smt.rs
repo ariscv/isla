@@ -4321,6 +4321,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return result;
             }
         }
+        if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility | query::QueryPurpose::PrefixGroupFeasibility)
+        {
+            if let Some(result) = self.repeated_field_witness(&ast, &assumptions, info) {
+                if result == Sat {
+                    self.knowledge.literal = dedup::literal(exp);
+                }
+                self.performance_info.assign_cost(exp);
+                return result;
+            }
+        }
+
         let query = if let Some(limit) = proof_limit {
             let setup = WorkTimer::start(WorkKind::QuerySetup);
             let query = self.independent_query(&assumptions, Some(limit));

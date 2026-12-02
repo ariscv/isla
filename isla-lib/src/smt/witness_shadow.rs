@@ -703,6 +703,75 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
+    /// 以重复字段的一组试值构造子问题。只有完整前提与目标都验真的模型可以交付。
+    pub(super) fn repeated_field_witness(
+        &mut self,
+        goal: &Ast<'ctx>,
+        assumptions: &[Z3_ast],
+        info: SourceLoc,
+    ) -> Option<SmtResult> {
+        if self.incremental_checks
+            || z3_timeout::configured_operation_timeout().is_some()
+            || !self.ctx.has_unbounded_rewriting()
+            || SMT_CONFIG.get().unwrap().tactic != Tactic::Default
+        {
+            return None;
+        }
+        let inputs = self.finite_prefix.as_ref()?.repeated_field_inputs();
+        if inputs.is_empty() {
+            return None;
+        }
+        let bindings: Vec<_> = inputs
+            .into_iter()
+            .map(|sym| {
+                let word = self.translate_exp(&Exp::Var(sym));
+                let zero = Ast::mk_bv_u64(self.ctx, word.bv_width().expect("切片输入必须是位向量"), 0);
+                (word, zero)
+            })
+            .collect();
+        let (from, to): (Vec<_>, Vec<_>) = bindings.iter().map(|(word, zero)| (word.z3_ast, zero.z3_ast)).unzip();
+        let Some(reduced_goal) = goal.substitute_many(&from, &to) else { return Some(Error(SmtError::ProgramStopped)) };
+        if goal.z3_ast == reduced_goal.z3_ast || reduced_goal.get_bool_value() == Some(false) {
+            return None;
+        }
+
+        let (complete, _) = self.region_query_complete(assumptions, false);
+        let ctx = self.ctx.z3_ctx;
+        let original = unsafe {
+            witness_shadow::owned_ast(self.ctx, Z3_mk_and(ctx, complete.len().try_into().unwrap(), complete.as_ptr()))
+        };
+        let Some(reduced) = original.substitute_and_simplify(&bindings) else {
+            return Some(Error(SmtError::ProgramStopped));
+        };
+        if reduced.get_bool_value() == Some(false) {
+            return None;
+        }
+        let fixed: Vec<_> = bindings.iter().map(|(word, value)| word.mk_eq(value)).collect();
+        let mut roots: Vec<_> = fixed.iter().map(|term| term.z3_ast).collect();
+        roots.push(reduced.z3_ast);
+        let query = self.query_from_assertions(&roots);
+        // 时间盒只作用于寻找见证的子问题。未找到见证时，原可达性查询仍检查全部输入。
+        unsafe {
+            let params = Z3_mk_params(ctx);
+            Z3_params_inc_ref(ctx, params);
+            Z3_params_set_uint(ctx, params, Z3_mk_string_symbol(ctx, c"timeout".as_ptr()), 15_000);
+            Z3_solver_set_params(ctx, query.z3_solver, params);
+            Z3_params_dec_ref(ctx, params);
+        }
+        let _scope = crate::executor::stats::region_progress::QueryScope::enter("repeated_field_witness");
+        let result = timeout_Z3_solver_check_assumptions(ctx, query.z3_solver, &[], info);
+        if crate::executor::program_control::stopping() {
+            return Some(Error(SmtError::ProgramStopped));
+        }
+        if !matches!(result, Ok(Z3_L_TRUE)) {
+            return None;
+        }
+        match self.install_verified_query_model(query.z3_solver, &original) {
+            Ok(verified) => verified.then_some(Sat),
+            Err(error) => Some(Error(error)),
+        }
+    }
+
     pub(super) fn depth0_probe(
         &self,
         assumptions: &[Z3_ast],

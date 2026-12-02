@@ -262,6 +262,30 @@ impl<'ctx> PrefixIndex<'ctx> {
         self.symbols.contains_key(&sym)
     }
 
+    /// 在相同切片都排除了同一个非零值时，尝试把组内一部分输入置零以寻找见证。
+    pub(in crate::smt) fn repeated_field_inputs(&self) -> Vec<Sym> {
+        const MIN_GROUP: usize = 8;
+        if self.rebindings != 0 || self.slice_exclusions.len() < MIN_GROUP {
+            return Vec::new();
+        }
+        let mut groups = std::collections::BTreeMap::<_, Vec<Sym>>::new();
+        for (slice, exclusions) in &self.slice_exclusions {
+            if self.definition_inputs.contains_key(&slice.source) || exclusions.iter().any(|(_, v)| v.lower_u64() == 0)
+            {
+                continue;
+            }
+            let excluded = exclusions.iter().map(|(_, v)| v.lower_u64()).min().unwrap();
+            groups.entry((slice.high, slice.low, excluded)).or_default().push(slice.source);
+        }
+        let mut inputs = groups.into_values().max_by_key(Vec::len).unwrap_or_default();
+        if inputs.len() < MIN_GROUP {
+            return Vec::new();
+        }
+        // 保留最早的两个输入自由取值，覆盖相邻控制字段可以不同的情况。
+        inputs.sort_unstable_by_key(|sym| sym.id);
+        inputs.split_off(2)
+    }
+
     pub(in crate::smt) fn new(ctx: &'ctx Context) -> Self {
         Self {
             arm_facts: Default::default(),
