@@ -103,9 +103,9 @@ fn region_util_defer_ctor_obligation_checks_original_guard() {
             speculative_access: Some(region_merge::AccessLog {
                 arm: None,
                 writes: WriteSet::default(),
-                reads: Vec::new(),
+                reads: Default::default(),
                 read_occurrences: Default::default(),
-                read_guards: Vec::new(),
+                read_guards: Default::default(),
                 guard: Some(smtlib::Exp::Bool(true)),
                 initial_registers: HashMap::new(),
                 initial_variables: HashMap::new(),
