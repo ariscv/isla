@@ -454,6 +454,74 @@ fn diagnostics_retry_rejections_name_the_operand_and_instruction() {
     solver.rollback_transaction(tx);
 }
 
+#[test]
+fn deferred_recursion_requires_a_parent_that_can_split() {
+    let mut shared = empty_shared_state();
+    let function = shared.symtab.intern("zrecursive_rejection_fixture");
+    let mut caller = make_frame(vec![
+        Instr::Jump(input(0), 3, info()),
+        Instr::Call(Loc::Id(RETURN), false, function, vec![], info()),
+        Instr::Goto(4),
+        Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
+        Instr::End,
+    ]);
+    caller.function_name = function;
+    shared.functions.insert(function, (vec![], &Ty::Unit, caller.instrs));
+    let summaries = region_summary::function_effect_summaries(&shared, false);
+    let region = region_merge::region(&caller, &shared, &summaries, false).unwrap();
+    let context = Context::new(Config::new());
+
+    for max_path_depth in [None, Some(10)] {
+        let mut limits = ExecutionLimits::default().with_path_merging(true);
+        limits.max_path_depth = max_path_depth;
+        let state = TaskState::new().with_execution_limits(limits);
+        let queue = Worker::new_lifo();
+        let sink = SingleForkSink { queue: &queue };
+        let mut solver = Solver::<B64>::new(&context);
+        let condition = solver.declare_const(smtlib::Ty::Bool, info());
+        let tx = solver.start_transaction();
+        let owner = solver.new_logical_arm(None);
+        let base = region_merge::prepare_region_base(&caller, &region, 1, MergeMode::Adaptive, &state, info());
+        let parent = region_engine::branch_arm(&base, 1, Formula::Bool(true), owner);
+        let mut callee = parent.new_call(function, &[], &Ty::Unit, None, caller.instrs);
+        Arc::make_mut(&mut callee.backtrace).push((function, 1));
+        callee.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
+        let result = solver.with_logical_arm(owner, |solver| {
+            solver.with_deferred_region_queries(|solver| {
+                region_merge::try_region(
+                    condition,
+                    3,
+                    0,
+                    TaskId::fresh(),
+                    &mut Fraction::one(),
+                    PathTimeout::unlimited(),
+                    None,
+                    &sink,
+                    &mut callee,
+                    &state,
+                    &shared,
+                    solver,
+                    info(),
+                )
+            })
+        });
+        match (max_path_depth, result) {
+            (None, Ok(region_merge::RegionResult::Separate { reason, merged_groups: false })) => {
+                assert_eq!(reason, SpeculativeRejectReason::RecursiveEffect);
+                assert_eq!(callee.region_arrivals.iter().map(|arm| arm.pc).collect::<Vec<_>>(), [3, 1]);
+            }
+            (Some(_), Err(error)) => {
+                assert_eq!(error.rejection_reason(), Some(SpeculativeRejectReason::RecursiveEffect));
+                assert!(callee.region_arrivals.is_empty());
+            }
+            _ => panic!("递归前沿必须服从父区域的路径深度限制"),
+        }
+        assert_eq!(callee.pc, 0);
+        assert!(queue.is_empty());
+        solver.rollback_transaction(tx);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeferredWriteWidths {
     Positive,
