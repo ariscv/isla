@@ -36,3 +36,8 @@ __pycache__/
 /probe/*.json
 /probe/data/*.log
 /probe/data/*.elf
+/probe/**/*.log
+/probe/**/*.elf
+/probe/**/*.so
+/probe/**/*.json
+/probe/**/*.sha256
