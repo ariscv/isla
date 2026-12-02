@@ -900,6 +900,44 @@ fn region_prefix_proves_group_dead_under_buffered_assertion_and_active_guard() {
 }
 
 #[test]
+fn large_region_prefix_query_releases_native_solver_and_keeps_complete_model() {
+    in_default_process("large_region_prefix_query_releases_native_solver_and_keeps_complete_model", || {
+        crate::config::RegionOptions { lazy_z3_scope: true, ..Default::default() }.configure();
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let published = solver.declare_const(Ty::Bool, info);
+        let buffered = solver.declare_const(Ty::Bool, info);
+        let active = solver.declare_const(Ty::Bool, info);
+        let sum = (0..160).fold(smtlib::bits64(0, 8), |sum, _| {
+            let term = solver.declare_bitvector(8, info);
+            Bvadd(Box::new(sum), Box::new(Var(term)))
+        });
+        let target = Eq(Box::new(sum), Box::new(smtlib::bits64(7, 8)));
+        let main = solver.z3_solver as usize;
+        solver.assert(Var(published));
+        solver.with_deferred_region_queries(|solver| {
+            let tx = solver.start_transaction_with_guard(Some(Var(active)));
+            solver.assert(Var(buffered));
+            assert_eq!(solver.check_region_prefix_candidate(&target, info), Sat);
+            let (queried, assumptions) = z3_timeout::last_solver_query();
+            assert_ne!(queried, main, "大型前缀查询应在独立求解器内释放原生搜索状态");
+            assert_eq!(assumptions, 0);
+            assert!(solver.region_query.is_none(), "独立求解器不应留在区域缓存中");
+            let mut model = Model::new(solver);
+            for input in [published, buffered, active] {
+                assert_eq!(model.get_var(input).unwrap().unwrap_exp(), Bool(true));
+            }
+            drop(model);
+            solver.rollback_transaction(tx);
+        });
+        assert_eq!(solver.check_sat_with(&Not(Box::new(Var(active))), info), Sat);
+        assert_eq!(solver.check_sat_with(&Not(Box::new(Var(buffered))), info), Sat);
+        assert_eq!(solver.check_sat_with(&Not(Box::new(Var(published))), info), Unsat);
+    });
+}
+
+#[test]
 fn deferred_tag_obligation_uses_frozen_guard_and_keeps_assertion() {
     in_default_process("deferred_tag_obligation_uses_frozen_guard_and_keeps_assertion", || {
         crate::config::RegionOptions { lazy_z3_scope: true, ..Default::default() }.configure();

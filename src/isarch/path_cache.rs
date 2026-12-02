@@ -305,9 +305,12 @@ mod tests {
             .is_err());
         }
         manifest["schema_version"] = json!(CACHE_SCHEMA_VERSION);
-        for field in
-            ["filtered-model-exception-arms", "filtered-model-exception-paths", "filtered-model-exception-sites"]
-        {
+        for field in [
+            "filtered-model-exception-arms",
+            "filtered-model-exception-unproven-arms",
+            "filtered-model-exception-paths",
+            "filtered-model-exception-sites",
+        ] {
             let mut manifest = manifest.clone();
             manifest["errors"].as_object_mut().unwrap().remove(field).unwrap();
             fs::write(directory.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
@@ -595,8 +598,8 @@ impl Stages {
     }
 }
 
-// schema 8 要求记录模型异常过滤，分片沿用带共享前缀的段格式。
-const CACHE_SCHEMA_VERSION: u32 = 8;
+// schema 9 记录经可行性判定的模型异常过滤和未证臂数，分片格式不变。
+const CACHE_SCHEMA_VERSION: u32 = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoding {
@@ -711,6 +714,7 @@ pub struct ExplorationSummary {
     pub unfinished_paths: u64,
     pub model_exception_paths: u64,
     pub filtered_model_exception_arms: u64,
+    pub filtered_model_exception_unproven_arms: u64,
     pub filtered_model_exception_paths: u64,
     pub filtered_model_exception_sites: std::collections::BTreeMap<String, u64>,
     pub filtered_model_exception_scope: Option<String>,
@@ -726,6 +730,10 @@ pub struct ExplorationSummary {
 impl ExplorationSummary {
     fn completeness(&self) -> &'static str {
         let filtered = self.filtered_model_exception_arms + self.filtered_model_exception_paths;
+        assert!(
+            self.filtered_model_exception_unproven_arms <= self.filtered_model_exception_arms,
+            "未证过滤臂超过过滤臂总数"
+        );
         assert_eq!(self.filtered_model_exception_sites.values().sum::<u64>(), filtered, "缓存模型异常过滤计数不一致");
         assert_eq!(
             self.filtered_model_exception_scope.as_deref(),
@@ -1162,6 +1170,7 @@ pub(super) fn restored_summary(summary: &ExplorationSummary) -> super::solve_sum
         unfinished_paths: field(summary.unfinished_paths),
         model_exception_paths: field(summary.model_exception_paths),
         filtered_model_exception_arms: field(summary.filtered_model_exception_arms),
+        filtered_model_exception_unproven_arms: field(summary.filtered_model_exception_unproven_arms),
         filtered_model_exception_paths: field(summary.filtered_model_exception_paths),
         filtered_model_exception_sites: summary
             .filtered_model_exception_sites

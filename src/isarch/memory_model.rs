@@ -323,11 +323,7 @@ mod tests {
             "独占写 Bool 必须为真（模型语义必已提交）",
         );
         let after = read_bytes(&memory, &mut solver, address, 1);
-        expect_unsat(
-            &mut solver,
-            Exp::Neq(Box::new(Exp::Var(read_sym(&after))), Box::new(bits64(0xA5, 8))),
-            "独占写后读值必须等于写数据",
-        );
+        assert_eq!(after, Val::Bits(B64::new(0xA5, 8)), "独占写后直接读到写入的具体字节");
     }
 
     #[test]
@@ -358,11 +354,7 @@ mod tests {
         let after = read_bytes(&memory, &mut solver, address, 1);
 
         assert!(matches!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat));
-        expect_unsat(
-            &mut solver,
-            Exp::Neq(Box::new(Exp::Var(read_sym(&after))), Box::new(bits64(0xA5, 8))),
-            "普通写返回Bool=false不表示写入失败",
-        );
+        assert_eq!(after, Val::Bits(B64::new(0xA5, 8)), "普通写返回 Bool=false 时仍可读到写入的具体字节");
     }
 
     #[test]
@@ -375,16 +367,17 @@ mod tests {
         let mut memory = Memory::<B64>::new();
         install_seq_memory(&mut memory, 64, &mut solver);
         let address = Val::Bits(B64::new(0x1000, 64));
-        let _before = read_bytes(&memory, &mut solver, address.clone(), 1);
+        let before = read_bytes(&memory, &mut solver, address.clone(), 1);
         let write_result = write_bytes_exclusive(&mut memory, &mut solver, address.clone(), B64::new(0xA5, 8));
         let after = read_bytes(&memory, &mut solver, address, 1);
 
         expect_sat_with(&mut solver, Exp::Var(write_sym(&write_result)), "独占写 Bool 恒真");
-        expect_unsat(
+        expect_sat_with(
             &mut solver,
-            Exp::Neq(Box::new(Exp::Var(read_sym(&after))), Box::new(bits64(0xA5, 8))),
-            "独占写后读值必须等于写数据",
+            Exp::Neq(Box::new(Exp::Var(read_sym(&before))), Box::new(bits64(0xA5, 8))),
+            "独占写前的初值可以与写入字节不同",
         );
+        assert_eq!(after, Val::Bits(B64::new(0xA5, 8)), "独占写后直接读到写入的具体字节");
     }
 
     /// 判死区域（读侧）：符号读地址解进判死区域 → 回调追加
@@ -745,11 +738,7 @@ mod tests {
         let written = read_bytes(&writer, &mut solver, address.clone(), 1);
         let untouched = read_bytes(&reader, &mut solver, address, 1);
 
-        expect_unsat(
-            &mut solver,
-            Exp::Neq(Box::new(Exp::Var(read_sym(&written))), Box::new(bits64(0xA5, 8))),
-            "写入路径的读值",
-        );
+        assert_eq!(written, Val::Bits(B64::new(0xA5, 8)), "写入路径直接读到写入的具体字节");
         expect_sat_with(
             &mut solver,
             Exp::Neq(Box::new(Exp::Var(read_sym(&untouched))), Box::new(bits64(0xA5, 8))),
@@ -771,11 +760,7 @@ mod tests {
         let low = read_bytes(&memory, &mut solver, Val::Bits(B64::new(0, 64)), 1);
         let high = read_bytes(&memory, &mut solver, Val::Bits(B64::new(0x1_0000_0000, 64)), 1);
 
-        expect_unsat(
-            &mut solver,
-            Exp::Neq(Box::new(Exp::Var(read_sym(&high))), Box::new(bits64(0xA5, 8))),
-            "高位地址写后读",
-        );
+        assert_eq!(high, Val::Bits(B64::new(0xA5, 8)), "高位地址直接读到写入的具体字节");
         expect_sat_with(
             &mut solver,
             Exp::Neq(Box::new(Exp::Var(read_sym(&low))), Box::new(bits64(0xA5, 8))),

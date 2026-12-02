@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn 唯一低位投影不得改变宽地址写事件() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     use crate::bitvector::b129::B129;
     let mut observations = Vec::new();
     for width in [65, 128, 129] {

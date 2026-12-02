@@ -72,9 +72,9 @@ isarch -A model.ir -C model.toml \
 
 Sail IR 设置 `have_exception = true` 时执行过滤。普通执行立即结束该路径，区域推演沿用死臂事务，撤销该臂的效应并排除它的到达守卫。配置中的异常在任何捕获或返回之前结束路径。区域只有在静态确认终止调用会到达已过滤的 throw 时才放行该调用。
 
-`[MODEL_EXCEPTION_THROW_FILTER]` 记录现场丢弃的普通路径与推演臂。开启 `--merge-diagnostics summary` 可在诊断快照读到这两个计数，`detail` 还会逐次记录构造子、载荷、throw 与直接调用者的 IR 和 Sail 位置。推演计数包含后来被外层回滚的尝试，普通执行再次到达时另计。
+`[MODEL_EXCEPTION_THROW_FILTER]` 记录现场丢弃的普通路径与已提交区域的过滤臂。延迟检查在抛出点冻结路径守卫与前序约束，使用出口义务的 verifier 分批认证。`Unsat` 臂正常关闭，`Sat` 臂计入过滤，求解不确定或超限的臂也保守计入过滤。区域回滚同步撤销这次推演的记录。`--merge-diagnostics detail` 会在发布过滤记录时输出构造子、载荷、throw 和直接调用者的位置。
 
-终态收集和缓存读回按同一个构造子规则处理保留的异常终态。`[MODEL_EXCEPTION_FILTER]`、求解摘要与缓存 manifest 的 `errors` 都记录 `filtered-model-exception-arms`、`filtered-model-exception-paths` 和 `filtered-model-exception-sites`。臂数沿用抛出时的推演计数，路径数包含普通路径在抛出时和在终态过滤时的次数。位置键由构造子与完整载荷组成，分项次数之和等于臂数加路径数。
+终态收集和缓存读回按同一个构造子规则处理保留的异常终态。`[MODEL_EXCEPTION_FILTER]`、求解摘要与缓存 manifest 的 `errors` 都记录 `filtered-model-exception-arms`、`filtered-model-exception-paths` 和 `filtered-model-exception-sites`。`filtered-model-exception-unproven-arms` 是过滤臂中因认证未得出结论而保守计入的数量。路径数包含普通路径在抛出时和在终态过滤时的次数。位置键由构造子与完整载荷组成，分项次数之和等于臂数加路径数。
 
 出现模型异常过滤时，`filtered-model-exception-scope` 记为 `prestates-excluding-filtered-model-exception-conditions`。探索正常结束时，manifest 的 `completeness` 为 `filtered`。探索因到限或其他原因未结束时仍为 `partial`，过滤范围同样可查。过滤计数表示执行期间的丢弃次数，用于审计前态范围。恢复已过滤的前态需要重新探索。
 
@@ -423,7 +423,7 @@ isarch list-instructions 实际输出
 
 `--path-cache-read <目录> --path-cache-encoding bin` 直接恢复完成路径，跳过符号探索。省略 `--fuzz-corpus` 时，沿用现场枚举器，显式使用 `class_cap=1`、`sample_stride=1`，为每个成功遍历的守卫类生成一个代表。路径上限缺省不限。初始 corpus 写入 `initial-corpus.jsonl`，完整枚举元数据写入 `initial-corpus-enumeration.json`。生成的 corpus 经完整 judge 认证后才进入 loop。提供 `--fuzz-corpus` 时跳过生成，认证并复用指定的 corpus。缓存读取也支持普通 `solve-state` 的样本导出和 `--check-samples`。
 
-路径缓存使用 schema 8，要求 manifest 记录模型异常过滤统计。早期 schema 需要重新生成。路径支持带守卫的不同位宽值及错误叶共享前缀。每份前缀随首次引用它的段保存，后续段引用该段号。缓存保存 64 位 fork ID、纯原语定义的符号区间 `pure_definitions` 和终态。JSON 和二进制均保存这些字段，可用 `--path-cache-crosscheck` 交叉核对。初始 corpus 通过恢复路径的完整 judge 认证，检查其输入与后态。跨 IR／配置的语义兼容仍需独立复验。manifest 的来源哈希记录构建和输入来源。partial 缓存只代表已完成路径，完整性和错误数量以 manifest 为准。
+路径缓存使用 schema 9，要求 manifest 记录模型异常过滤以及过滤臂中的未证数量。早期 schema 需要重新生成。路径支持带守卫的不同位宽值及错误叶共享前缀。每份前缀随首次引用它的段保存，后续段引用该段号。缓存保存 64 位 fork ID、纯原语定义的符号区间 `pure_definitions` 和终态。JSON 和二进制均保存这些字段，可用 `--path-cache-crosscheck` 交叉核对。初始 corpus 通过恢复路径的完整 judge 认证，检查其输入与后态。跨 IR／配置的语义兼容仍需独立复验。manifest 的来源哈希记录构建和输入来源。partial 缓存只代表已完成路径，完整性和错误数量以 manifest 为准。
 
 ```sh
 isarch [原探索参数] \
