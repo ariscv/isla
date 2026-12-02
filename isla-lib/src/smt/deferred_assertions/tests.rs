@@ -609,3 +609,26 @@ fn exit_obligations_simplify_one_shared_disjunction() {
         });
     }
 }
+
+#[test]
+fn large_exit_obligations_use_bounded_disjunctions_and_check_the_last_batch() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    for counterexample in [false, true] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let input = solver.declare_const(Ty::Bool, info);
+        solver.with_deferred_region_queries(|solver| {
+            let root = solver.start_transaction();
+            solver.assert(Exp::Var(input));
+            for _ in 0..1024 {
+                solver.defer_assertion(Exp::Var(input), info);
+            }
+            solver.defer_assertion(Exp::Bool(!counterexample), info);
+            let before = AST_SIMPLIFY_CALLS.get();
+            assert_eq!(solver.check_deferred_assertions(info), Some(if counterexample { Sat } else { Unsat }));
+            assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 3, "应逐批认证并覆盖末尾义务");
+            solver.rollback_transaction(root);
+        });
+    }
+}

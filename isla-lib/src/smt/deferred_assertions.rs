@@ -563,15 +563,10 @@ impl<B: BV> Solver<'_, B> {
         }
         let state = self.deferred_assertions.as_ref().expect("验证必须在活动义务作用域中");
         let obligations = &state.arm.obligations[start..];
-        let obligation_count = obligations.len();
         if obligations.is_empty() {
             return Some(Unsat);
         }
         let started = Instant::now();
-        let bad = obligations
-            .iter()
-            .map(|item| Exp::Var(item.bad))
-            .fold(Exp::Bool(false), |a, b| Exp::Or(Box::new(a), Box::new(b)));
         // 前序断言已经冻结到各自的bad定义中；此处仅重放定义和初始类型域。
         // 不再无条件加入所有正常结果断言，避免后续约束掩盖前面的错误。
         let mut definitions: Vec<_> = self.transaction_events[state.event_start..]
@@ -597,7 +592,6 @@ impl<B: BV> Solver<'_, B> {
         } else {
             0
         };
-        let count = definitions.len();
         let trace = Arc::new(Some(Trace {
             checkpoints: state.entry.num,
             head: definitions,
@@ -607,6 +601,39 @@ impl<B: BV> Solver<'_, B> {
             tail: state.entry.trace.clone(),
         }));
         let point = Checkpoint { num: state.entry.num + 1, next_var: self.next_var, trace, cycles: 0 };
+        // 每批反例式独立切片与求解，释放 verifier 后再处理下一批。
+        // 全部批次不可满足才接受正常出口，单一可满足批次已足以证明存在反例。
+        const OBLIGATIONS_PER_QUERY: usize = 512;
+        let mut result = Unsat;
+        for batch in obligations.chunks(OBLIGATIONS_PER_QUERY) {
+            result = self.check_obligation_batch(&point, batch, definition_nodes, obligations.len() <= 8, info);
+            if result != Unsat {
+                break;
+            }
+        }
+        let state = self.deferred_assertions.as_mut().unwrap();
+        state.verification_seconds += started.elapsed().as_secs_f64();
+        state.verification_result = Some(format!("{result:?}"));
+        Some(result)
+    }
+
+    fn check_obligation_batch(
+        &self,
+        point: &Checkpoint<B>,
+        obligations: &[DeferredObligation],
+        definition_nodes: usize,
+        dump_allowed: bool,
+        info: SourceLoc,
+    ) -> SmtResult {
+        let started = Instant::now();
+        let diagnostic = crate::executor::stats::region_progress::enabled();
+        let state = self.deferred_assertions.as_ref().unwrap();
+        let count = point.trace.as_ref().as_ref().unwrap().head.len();
+        let obligation_count = obligations.len();
+        let bad = obligations
+            .iter()
+            .map(|item| Exp::Var(item.bad))
+            .fold(Exp::Bool(false), |a, b| Exp::Or(Box::new(a), Box::new(b)));
         if diagnostic {
             crate::log::json_detail(
                 "",
@@ -619,11 +646,13 @@ impl<B: BV> Solver<'_, B> {
         let slice_seconds = slice_started.elapsed().as_secs_f64();
         let replay_started = Instant::now();
         // 臂入口重放延后化简定义，按需翻译的同时保持入口约束与定义的语义。
-        let mut verifier = Solver::<B>::from_arm_checkpoint(self.ctx, slice);
-        let mut replay_seconds = replay_started.elapsed().as_secs_f64();
-        let check_started = Instant::now();
-        let mut result = verifier.check_obligation_disjunction(obligations, &bad, info);
-        let mut check_seconds = check_started.elapsed().as_secs_f64();
+        let (mut result, mut replay_seconds, mut check_seconds) = {
+            let mut verifier = Solver::<B>::from_arm_checkpoint(self.ctx, slice);
+            let replay_seconds = replay_started.elapsed().as_secs_f64();
+            let check_started = Instant::now();
+            let result = verifier.check_obligation_disjunction(obligations, &bad, info);
+            (result, replay_seconds, check_started.elapsed().as_secs_f64())
+        };
         // 弱化后的公式不可满足已足以证伪。若可满足，还需确认被略去的类型域
         // 事实，避免独立事实本身矛盾时返回伪反例。
         let replayed_full = matches!(result, Sat) && omitted_facts > 0;
@@ -636,7 +665,7 @@ impl<B: BV> Solver<'_, B> {
             check_seconds += check_started.elapsed().as_secs_f64();
         }
         // 仅显式诊断开关导出少量小检查；旧日志没有这些dump，不能冒充旧查询重放。
-        if matches!(result, Sat) && obligation_count <= 8 {
+        if matches!(result, Sat) && dump_allowed {
             if let Some(directory) = &crate::config::RegionOptions::current().obligation_dump_dir {
                 static DUMPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                 let ordinal = DUMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -662,7 +691,7 @@ impl<B: BV> Solver<'_, B> {
                         })
                         .collect();
                     dump::write_obligation_diagnostic(
-                        point,
+                        point.clone(),
                         &bad,
                         &extra,
                         &values,
@@ -675,9 +704,6 @@ impl<B: BV> Solver<'_, B> {
             }
         }
         let seconds = started.elapsed().as_secs_f64();
-        let state = self.deferred_assertions.as_mut().unwrap();
-        state.verification_seconds += seconds;
-        state.verification_result = Some(format!("{result:?}"));
         if diagnostic {
             crate::log::json_detail("", || {
                 serde_json::json!({"kind":"region_assert_obligation_check","obligations":obligation_count,"definition_events":count,"definition_expression_nodes":definition_nodes,"obligation_expression_nodes":crate::executor::stats::memory_stats::exp_stats(&bad).0,"seconds":seconds, "slice_seconds":slice_seconds,"replay_seconds":replay_seconds,
@@ -685,7 +711,7 @@ impl<B: BV> Solver<'_, B> {
                 "replayed_full":replayed_full,"check_seconds":check_seconds,"result":format!("{result:?}")})
             });
         }
-        Some(result)
+        result
     }
 }
 
