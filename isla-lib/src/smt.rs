@@ -4321,11 +4321,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return result;
             }
         }
-        let query = if let Some(limit) = proof_limit {
-            let setup = WorkTimer::start(WorkKind::QuerySetup);
-            let query = self.independent_query(&assumptions, Some(limit));
-            drop(setup);
-            query
+        let fresh_prefix_solver = purpose.uses_fresh_prefix_solver(self, &ast);
+        let query = if proof_limit.is_some() || fresh_prefix_solver {
+            if fresh_prefix_solver && crate::executor::stats::region_progress::needs_footprint() {
+                self.profile_query_footprint(&assumptions);
+            }
+            // 大型前缀认证的原生搜索状态随本次查询释放，Sat 模型照常缓存。
+            let _setup = WorkTimer::start(WorkKind::QuerySetup);
+            self.independent_query(&assumptions, proof_limit)
         } else {
             self.query_solver(&assumptions, purpose.requests_snapshot(self, &ast))
         };

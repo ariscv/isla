@@ -15,40 +15,47 @@ impl QueryPurpose {
         match self {
             Self::General | Self::EntryBranchFeasibility | Self::PrefixGroupFeasibility => false,
             Self::RangeProof => true,
-            Self::BooleanProof | Self::BranchFeasibility => {
-                if SMT_CONFIG.get().unwrap().tactic != Tactic::Default || solver.incremental_checks {
-                    return false;
-                }
-                // 成本启发式只选调用形态，不改变前提、结果或资源预算。
-                // 访问翻译后的DAG，穿过DefineConst内联；节点及边合计访问256次即选快照。
-                let mut pending = vec![ast.z3_ast];
-                let mut visited = HashSet::new();
-                let mut work = 0;
-                while let Some(node) = pending.pop() {
-                    if !visited.insert(node) {
-                        continue;
-                    }
+            Self::BooleanProof | Self::BranchFeasibility => large_default_query(solver, ast),
+        }
+    }
+
+    pub(super) fn uses_fresh_prefix_solver<B: BV>(&self, solver: &Solver<B>, ast: &Ast) -> bool {
+        matches!(self, Self::PrefixGroupFeasibility)
+            && solver.region_queries_deferred()
+            && large_default_query(solver, ast)
+    }
+}
+
+fn large_default_query<B: BV>(solver: &Solver<B>, ast: &Ast) -> bool {
+    if SMT_CONFIG.get().unwrap().tactic != Tactic::Default || solver.incremental_checks {
+        return false;
+    }
+    // 统计翻译后 DAG 的节点和边，沿内联定义识别大型目标。
+    let mut pending = vec![ast.z3_ast];
+    let mut visited = HashSet::new();
+    let mut work = 0;
+    while let Some(node) = pending.pop() {
+        if !visited.insert(node) {
+            continue;
+        }
+        work += 1;
+        if work >= 256 {
+            return true;
+        }
+        unsafe {
+            if Z3_get_ast_kind(solver.ctx.z3_ctx, node) == AstKind::App {
+                let app = Z3_to_app(solver.ctx.z3_ctx, node);
+                for index in 0..Z3_get_app_num_args(solver.ctx.z3_ctx, app) {
                     work += 1;
                     if work >= 256 {
                         return true;
                     }
-                    unsafe {
-                        if Z3_get_ast_kind(solver.ctx.z3_ctx, node) == AstKind::App {
-                            let app = Z3_to_app(solver.ctx.z3_ctx, node);
-                            for index in 0..Z3_get_app_num_args(solver.ctx.z3_ctx, app) {
-                                work += 1;
-                                if work >= 256 {
-                                    return true;
-                                }
-                                pending.push(Z3_get_app_arg(solver.ctx.z3_ctx, app, index));
-                            }
-                        }
-                    }
+                    pending.push(Z3_get_app_arg(solver.ctx.z3_ctx, app, index));
                 }
-                false
             }
         }
     }
+    false
 }
 
 pub(super) fn floating_type(ty: &smtlib::Ty) -> bool {
@@ -431,7 +438,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 每条回边之间只采第一条真实查询；复用已经翻译的断言，不额外translate或check。
-    fn profile_query_footprint(&self, assumptions: &[Z3_ast]) {
+    pub(super) fn profile_query_footprint(&self, assumptions: &[Z3_ast]) {
         let timer = WorkTimer::start(WorkKind::Profiling);
         let mut buffered = 0;
         let mut expression_nodes = 0;
