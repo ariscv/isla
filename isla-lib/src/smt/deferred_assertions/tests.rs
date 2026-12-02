@@ -438,6 +438,54 @@ fn imported_deferred_prefix_includes_local_assertions_in_each_obligation() {
     solver.rollback_transaction(root);
 }
 
+#[test]
+fn imported_loop_obligation_projects_the_serial_slice_prefix() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    let ctx = Context::new(config);
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let n = solver.declare_bitvector(64, info);
+    let previous = solver.declare_const(Ty::Bool, info);
+    let common = solver.declare_const(Ty::Bool, info);
+    let eq = |value| Exp::Eq(Box::new(Exp::Var(n)), Box::new(bits64(value, 64)));
+    let first = solver.define_const(eq(1), info);
+    let remote_ctx = Context::new(Config::new());
+    let mut worker = Solver::from_checkpoint(&remote_ctx, solver.arm_entry_checkpoint());
+    let worker_root = worker.start_transaction_with_guard(Some(eq(2)));
+    let (mut suffix, obligations) = worker.with_deferred_region_queries(|worker| {
+        let owner = worker.new_logical_arm(None);
+        worker.with_logical_arm(owner, |worker| worker.defer_assertion(Exp::Var(common), info));
+        (worker.export_arm_suffix(owner).unwrap(), worker.take_arm_assertions())
+    });
+    let end = worker.next_join_symbol();
+    worker.rollback_transaction(worker_root);
+
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        solver.assert(Exp::Var(common));
+        solver.start_transaction_with_guard(Some(Exp::Var(first)));
+        solver.assert(Exp::Var(previous));
+        solver.commit_transaction();
+        solver.reserve_join_symbols(solver.next_join_symbol(), end);
+        let start = solver.transaction_events.len();
+        solver.import_suffix_assertions(obligations, suffix.iter_mut().map(|item| &mut item.event), Some(eq(2)));
+        let mut referenced = HashSet::new();
+        for event in &solver.transaction_events[start..] {
+            if let Event::Smt(Def::DefineConst(_, value), ..) = event.as_ref() {
+                referenced.extend(value.variables());
+            }
+        }
+        assert!(referenced.contains(&common));
+        assert!(!referenced.contains(&previous), "入口前缀必须投影掉与已选控制值互斥的兄弟历史");
+        let owner = solver.new_logical_arm(None);
+        solver.import_arm_suffix(owner, suffix);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+        solver.rollback_transaction(root);
+    });
+}
+
 fn full_obligation_replay(solver: &Solver<B64>, info: SourceLoc) -> SmtResult {
     let state = solver.deferred_assertions.as_ref().unwrap();
     let bad = Exp::Var(state.arm.obligations.last().unwrap().bad);

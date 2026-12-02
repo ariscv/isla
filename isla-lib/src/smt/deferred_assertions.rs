@@ -187,13 +187,14 @@ impl<B: BV> Solver<'_, B> {
         remote: Option<DeferredArmAssertions>,
         suffix: &mut [ArmSuffixEvent<B>],
     ) {
-        self.import_suffix_assertions(remote, suffix.iter_mut().map(|item| &mut item.event));
+        self.import_suffix_assertions(remote, suffix.iter_mut().map(|item| &mut item.event), None);
     }
 
     pub(crate) fn import_suffix_assertions<'a>(
         &mut self,
         remote: Option<DeferredArmAssertions>,
         suffix: impl Iterator<Item = &'a mut Arc<Event<B>>>,
+        slice_guard: Option<Exp<Sym>>,
     ) where
         B: 'a,
     {
@@ -206,7 +207,17 @@ impl<B: BV> Solver<'_, B> {
             let mut anchor = Some(remote.prefix_anchor.expect("远端义务必须引用前缀起点"));
             let mut bad: HashSet<_> =
                 ancestors.iter().flat_map(|_| remote.obligations.iter().map(|item| item.bad)).collect();
-            let prior = self.preceding_prefix(SourceLoc::unknown(), false);
+            // worker 的每项反例已含整片入口守卫。沿用串行片的前缀投影，
+            // 将互斥兄弟的历史排除在该片锚点之外。定义在临时保存点提交后继续有效。
+            let prior = if let Some(guard) = slice_guard {
+                self.start_transaction_with_guard(Some(guard));
+                self.mark_loop_slice();
+                let prior = self.preceding_prefix(SourceLoc::unknown(), true);
+                self.commit_transaction();
+                prior
+            } else {
+                self.preceding_prefix(SourceLoc::unknown(), false)
+            };
             for item in suffix {
                 let Event::Smt(Def::DefineConst(sym, _), ..) = item.as_ref() else { continue };
                 let is_anchor = anchor == Some(*sym);
@@ -505,7 +516,7 @@ impl<B: BV> Solver<'_, B> {
 
     fn preceding_prefix(&mut self, info: SourceLoc, local_slice: bool) -> Sym {
         // 只取在本义务之前出现的断言；已提交的兄弟臂断言已带守卫。
-        // 片内义务的反例已包含该片前提。远端臂导入时使用完整前缀。
+        // 片内义务的反例已包含该片前提，包括从 worker 导入的循环片。
         let slice = self.current_loop_slice().filter(|_| local_slice).map(|(token, _)| token);
         let end = self.transaction_events.len();
         if self.deferred_assertions.as_ref().unwrap().arm.prefix_anchor.is_none() {

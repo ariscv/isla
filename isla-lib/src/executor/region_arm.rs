@@ -6,6 +6,7 @@ use super::{Fraction, Frame, PathTimeout, SourceLoc, TaskId, TaskState};
 use crate::bitvector::BV;
 use crate::error::ExecError;
 use crate::executor::frame::LocalFrame;
+use crate::smt::smtlib::Exp;
 use crate::smt::{Checkpoint, DeferredArmAssertions, Event, SliceSuffix, Solver, Sym, SymRemap};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,7 +62,7 @@ pub(super) struct ArmJob<'ir, B: BV> {
     pub options: (crate::smt::SolverOptions, bool),
     pub base: LocalFrame<'ir, B>,
     pub pc: usize,
-    pub guard: crate::smt::smtlib::Exp<Sym>,
+    pub guard: Exp<Sym>,
     pub task: TaskId,
     pub fraction: Fraction,
     pub timeout: PathTimeout,
@@ -318,6 +319,8 @@ pub(crate) struct RemoteArrival<'ir, B> {
     pub(crate) arm: ArmPath,
     pub(crate) symbols: std::ops::Range<u32>,
     pub(crate) suffix: SliceSuffix<B>,
+    /// 派发时的片入口条件。只引用公共入口符号，接收端用它投影义务前缀。
+    pub(super) slice_guard: Option<Exp<Sym>>,
     pub(crate) scalar_layouts: Vec<(Sym, crate::smt::ScalarLayout)>,
     pub(crate) deferred: Option<DeferredArmAssertions>,
     pub(super) filtered: Vec<(super::model_exception::FilteredModelException, bool)>,
