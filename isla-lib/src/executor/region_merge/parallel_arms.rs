@@ -296,9 +296,8 @@ fn guard_available(guard: &smtlib::Exp<Sym>, start: u32, defined: &HashSet<Sym>)
     available
 }
 
-/// 叶快照只交付入口检查点后的本段。没有读取序号的冻结叶仅接纳每个字段的一次读取。
+/// 叶快照只交付入口检查点后的本段。定义和守卫必须在失败边界以前可用。
 fn transferable_error<B: BV>(task: &Task<B>, prefix: &Arc<Option<crate::smt::Trace<B>>>, start: u32) -> bool {
-    let mut reads = HashSet::new();
     let trace = task.checkpoint.trace().as_ref().expect("错误叶必须有冻结前缀");
     if !Arc::ptr_eq(trace.path_cache_parts().2, prefix) {
         return false;
@@ -321,8 +320,7 @@ fn transferable_error<B: BV>(task: &Task<B>, prefix: &Arc<Option<crate::smt::Tra
             return false;
         }
         match event {
-            Event::ReadReg(reg, field, _) if !reads.insert((*reg, field)) => return false,
-            Event::Smt(smtlib::Def::DefineEnum(..), ..) | Event::WriteMem { .. } => return false,
+            Event::Smt(smtlib::Def::DefineEnum(..), ..) => return false,
             _ => (),
         }
         defined.extend(event.defines());
@@ -347,13 +345,19 @@ fn import_error<'ir, 'task, B: BV>(
         events.iter().take_while(|(e, _)| matches!(e, Event::Smt(smtlib::Def::Assert(_), ..))).count();
     let (conditions, body) = events.split_at(condition_count);
     let tx = solver.start_transaction();
+    let mut reads = Vec::new();
+    let mut occurrences = leaf.frame.arm_error_reads.iter();
     let (checkpoint, memory_guards) = solver.with_logical_arm(owner, |solver| {
         solver.import_arm_suffix(
             owner,
             body.iter().rev().map(|&(event, guard)| ArmSuffixEvent {
                 guard: guard.map(|g| remap.exp(g)),
                 event: remap.event(event),
-                register_read_occurrence: matches!(event, Event::ReadReg(..)).then_some(0),
+                register_read_occurrence: if matches!(event, Event::ReadReg(..)) {
+                    *occurrences.next().expect("失败前缀必须保存读取序号")
+                } else {
+                    None
+                },
                 cycle: matches!(event, Event::Cycle),
             }),
         );
@@ -366,7 +370,8 @@ fn import_error<'ir, 'task, B: BV>(
                 solver.start_transaction_with_guard(Some(remap.exp(guard)))
             })
             .collect();
-        let result = solver.arm_error_snapshot(owner);
+        assert!(occurrences.next().is_none());
+        let result = solver.freeze_arm_error(owner, Some(&mut reads));
         for scope in scopes.into_iter().rev() {
             solver.rollback_transaction(scope);
         }
@@ -380,6 +385,8 @@ fn import_error<'ir, 'task, B: BV>(
     frame.arm_error_memory_guards = memory_guards.into();
     let mut frame = freeze_frame(&frame);
     frame.path_account = leaf.frame.path_account;
+    frame.arm_error_reads = reads;
+    frame.arm_error_slice = leaf.frame.arm_error_slice;
     Task {
         id: leaf.task,
         fraction: leaf.fraction,

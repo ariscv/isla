@@ -699,7 +699,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut scan = stats.measure_merge_scan(crate::executor::stats::merge_scan::Kind::GroupTrace);
         let mut events = Vec::new();
         let (cycles, inspected) =
-            self.visit_logical_arm(arm, |_, event, guard| events.push((guard.cloned(), event.clone())));
+            self.visit_logical_arm(arm, |_, event, guard, _| events.push((guard.cloned(), event.clone())));
         scan.items = inspected;
         RegionGroupEffects { events, cycles }
     }
@@ -708,7 +708,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     fn visit_logical_arm(
         &self,
         arm: LogicalArm,
-        mut visit: impl FnMut(usize, &Event<B>, Option<&Exp<Sym>>),
+        mut visit: impl FnMut(usize, &Event<B>, Option<&Exp<Sym>>, Option<usize>),
     ) -> (i128, usize) {
         assert_eq!(self.transaction_events.len(), self.transaction_event_guards.len());
         let mut cycles = self.savepoints.first().expect("投影必须处于区域事务中").cycles;
@@ -725,10 +725,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             cycles += i128::from(selected && cycle);
             if read.is_some() {
                 if let Some(condition) = reads.remove(&index) {
-                    visit(index, event, condition.as_ref());
+                    visit(index, event, condition.as_ref(), read.map(|n| n.get() - 1));
                 }
             } else if selected || matches!(event, Event::Smt(..)) {
-                visit(index, event, guard.as_deref());
+                visit(index, event, guard.as_deref(), None);
             }
         }
         (cycles, inspected)
@@ -750,9 +750,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             for item in suffix {
                 let event = &item.event;
                 assert_eq!(item.cycle, matches!(event, Event::Cycle), "周期标记必须与事件对齐");
-                assert_eq!(
-                    item.register_read_occurrence.is_some(),
-                    matches!(event, Event::ReadReg(..)),
+                assert!(
+                    item.register_read_occurrence.is_none() || matches!(event, Event::ReadReg(..)),
                     "读取投影必须与 ReadReg 对齐"
                 );
                 if item.cycle {
@@ -860,6 +859,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 在排除正常域之前，冻结当前臂的前缀和完整到达条件。
     pub(crate) fn arm_error_snapshot(&self, arm: LogicalArm) -> (Checkpoint<B>, Vec<(usize, Exp<Sym>)>) {
+        self.freeze_arm_error(arm, None)
+    }
+
+    pub(crate) fn freeze_arm_error(
+        &self,
+        arm: LogicalArm,
+        mut read_occurrences: Option<&mut Vec<Option<usize>>>,
+    ) -> (Checkpoint<B>, Vec<(usize, Exp<Sym>)>) {
         assert_eq!(self.current_logical_arm(), Some(arm));
         let root = self.savepoints.first().expect("错误叶必须处于根保存点内");
         let prefix = root.arm_error_prefix.get_or_init(|| {
@@ -878,7 +885,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut guards = Vec::new();
         let mut offset = 0;
         let mut memory_index = prefix.memory_events_before_arm;
-        let (cycles, _) = self.visit_logical_arm(arm, |index, event, guard| {
+        let (cycles, _) = self.visit_logical_arm(arm, |index, event, guard, occurrence| {
+            if matches!(event, Event::ReadReg(..)) {
+                if let Some(reads) = read_occurrences.as_deref_mut() {
+                    reads.push(occurrence);
+                }
+            }
             selected[index] = true;
             let memory = event.is_memory_read_or_write();
             if let Some(guard) = guard {

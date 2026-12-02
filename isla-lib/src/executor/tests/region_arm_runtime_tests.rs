@@ -52,6 +52,7 @@ enum Body {
     Loop,
     ErrorLeaf,
     ErrorInB,
+    WriteThenError,
 }
 
 fn diamond_case(
@@ -94,7 +95,7 @@ fn diamond_case_repeated(
         limits.parallel.min_arm_instructions = 0;
     }
     limits.region_loop_analysis = body == Body::Loop;
-    limits.region_global_state = body == Body::Loop;
+    limits.region_global_state = matches!(body, Body::Loop | Body::WriteThenError);
     let mut state = TaskState::new().with_execution_limits(limits);
     state.arm_test_hook = hook;
     if body_sample.is_none() {
@@ -144,6 +145,25 @@ fn diamond_case_repeated(
                 } else {
                     set(b_result)
                 },
+                Instr::End,
+            ],
+            Body::WriteThenError => vec![
+                Instr::Jump(Exp::Id(input), 4, info()),
+                Instr::PrimopVariadic(
+                    Loc::Id(scratch),
+                    primop::variadic_primops()["platform_write_mem"],
+                    vec![
+                        Exp::Unit,
+                        Exp::I128(64),
+                        Exp::Bits(B64::new(0x1000, 64)),
+                        Exp::I128(1),
+                        Exp::Bits(B64::new(42, 8)),
+                    ],
+                    info(),
+                ),
+                Instr::PrimopUnary(Loc::Id(RETURN), primop::not_bool::<B64>, Exp::I128(1), info()),
+                Instr::Goto(5),
+                set(b_result),
                 Instr::End,
             ],
             Body::NestedAssert => vec![
@@ -240,6 +260,10 @@ fn diamond_case_repeated(
     }
     frame.vars_mut().insert(flag, UVal::Init(Val::Symbolic(c)));
     frame.regs_mut().insert(input, false, UVal::Init(Val::Symbolic(x)));
+    if body == Body::WriteThenError {
+        frame.memory_mut().add_concrete_region(0x1000..0x1001, HashMap::new());
+        crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
+    }
     let output = Arc::new(Mutex::new(Vec::new()));
     let entry = checkpoint(&mut solver);
     for _ in 0..repeats {
@@ -247,8 +271,16 @@ fn diamond_case_repeated(
         start_multi(workers, timeout, vec![task], &shared, output.clone(), &|_, _, result, _, mut solver, output| {
             let (value, frame) = match result {
                 Ok((Run::Finished(value), frame)) => (value, frame),
-                Err((ExecError::Type(..), frame)) if matches!(body, Body::ErrorLeaf | Body::ErrorInB) => {
+                Err((ExecError::Type(..), frame))
+                    if matches!(body, Body::ErrorLeaf | Body::ErrorInB | Body::WriteThenError) =>
+                {
                     assert!(frame.arm_error_certified());
+                    if body == Body::WriteThenError {
+                        assert_eq!(
+                            solver.trace().events_with_guards_rev().filter(|(e, _)| e.is_memory_write()).count(),
+                            1
+                        );
+                    }
                     // 单独收集错误叶的输入域，约定其观察值为 true。
                     (Val::Bool(true), frame)
                 }
@@ -398,6 +430,7 @@ fn ordered(
             "three_assert" => Body::ThreeLevelsAssert,
             "ordered_reads" => Body::OrderedReads,
             "error_leaf" => Body::ErrorLeaf,
+            "write_error" => Body::WriteThenError,
             "error_in_b" => Body::ErrorInB,
             _ => Body::Inline,
         },
@@ -941,6 +974,14 @@ fn region_arm_nested_error_leaf_delivered_once() {
     output.sort_by_key(|o| o.results.len());
     assert_eq!(output[0].results, BTreeSet::from([(false, true, true)]));
     assert_eq!(baseline, output);
+    let mut expected = diamond_case(1, false, None, Body::WriteThenError, None).0;
+    let (mut actual, hooks, _) = ordered(2, "worker_claimed", "a_join", "write_error");
+    assert!(hooks.iter().any(|(point, _)| point == "imported_error"), "{hooks:?}");
+    actual.sort_by_key(|o| o.results.len());
+    expected.sort_by_key(|o| o.results.len());
+    assert_eq!(actual.len(), 2);
+    assert_eq!(actual[0].results, BTreeSet::from([(false, false, true)]));
+    assert_eq!(actual, expected);
     let mut expected = diamond_case(4, false, None, Body::ErrorInB, None).0;
     let (mut output, log, _) = ordered(4, "worker_claimed", "a_join", "error_in_b");
     assert_eq!(log.iter().filter(|(p, _)| p == "imported_error").count(), 2, "错误叶须穿过内外两个出口");
