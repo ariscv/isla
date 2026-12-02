@@ -1,6 +1,79 @@
 use super::*;
 use crate::bitvector::b64::B64;
 
+#[test]
+fn filtered_model_exception_obligations_follow_savepoints() {
+    configure_tastic(Tactic::Qfaufbv);
+    for deferred in [false, true] {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let location = SourceLoc::unknown();
+        let root = solver.start_transaction();
+        let run = |solver: &mut Solver<B64>| {
+            let discarded = solver.start_transaction();
+            solver
+                .record_filtered_model_exception(FilteredModelException {
+                    site: "回滚的异常".into(),
+                    location,
+                    diagnostic: None,
+                })
+                .unwrap();
+            solver.rollback_transaction(discarded);
+            solver.start_transaction();
+            solver
+                .record_filtered_model_exception(FilteredModelException {
+                    site: "交付的异常".into(),
+                    location,
+                    diagnostic: None,
+                })
+                .unwrap();
+            solver.commit_dead_transaction();
+            if deferred {
+                assert_eq!(solver.check_deferred_assertions(location), Some(Unsat), "过滤义务不会使正常出口认证失败");
+                solver.certify_filtered_model_exceptions(location).unwrap();
+            }
+        };
+        if deferred {
+            solver.with_deferred_region_queries(run);
+        } else {
+            run(&mut solver);
+        }
+        let [(filtered, unproven)] = solver.filtered_model_exceptions.as_slice() else {
+            panic!("仅交付的异常可以记账");
+        };
+        assert_eq!(filtered.site, "交付的异常");
+        assert!(!unproven);
+        solver.rollback_transaction(root);
+        assert!(solver.take_filtered_model_exceptions().is_empty());
+    }
+}
+
+#[test]
+fn filtered_model_exception_unknown_is_unproven() {
+    test_queries::with_unknown_purposes(&["filtered_model_exception"], || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let location = SourceLoc::unknown();
+        let root = solver.start_transaction();
+        solver.with_deferred_region_queries(|solver| {
+            solver.start_transaction();
+            solver
+                .record_filtered_model_exception(FilteredModelException {
+                    site: "未证的异常".into(),
+                    location,
+                    diagnostic: None,
+                })
+                .unwrap();
+            solver.commit_dead_transaction();
+            solver.certify_filtered_model_exceptions(location).unwrap();
+        });
+        let [(filtered, unproven)] = solver.take_filtered_model_exceptions().try_into().unwrap();
+        assert_eq!(filtered.site, "未证的异常");
+        assert!(unproven);
+        solver.rollback_transaction(root);
+    });
+}
+
 fn verify_prefix(solver: &Solver<B64>) {
     let state = solver.deferred_assertions.as_ref().unwrap();
     let obligation = state.arm.obligations.last().unwrap();

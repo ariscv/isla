@@ -56,3 +56,52 @@ Sail 源码取冻结 IR 生成记录中的 `2a559c1b83ee3897199cf449df152c1d53fc
 ## 阻塞点
 
 当前计数在抛出时登记，缺少区分不可满足推演臂与存在可达前态的异常所需的认证结果。恢复 `complete` 和零过滤的可行后续工作是对异常守卫做可行性判定，将已证不可满足的臂按正常死臂处理，并让可满足的异常在结果中可见。对香山 VU／VS 硬件状态，需要补 Sail 的虚拟访存覆盖。全量完成耗时则需要独立的充分预算复测。上述工作分别涉及执行器、Sail 或运行预算，超出本轮调查及 TOML 范围。
+
+## 续跑 85｜按可行性统计模型异常过滤臂
+
+### 结论
+
+**SD、LOAD 均在 7,200 秒预算内完成，manifest 都为 `complete`，过滤臂、未证过滤臂和过滤路径均为 0。** 两项各有一批 177 条异常义务，认证结果均为 `Unsat`。600 秒同机复验的两项候选也均为零过滤臂，`isarch 7e47230e` 对照各记录 177 条。
+
+两臂回归从 2 个异常位置降为 1 个可满足的位置。回滚和注入 Unknown 的测试通过。路径合并全矩阵无失败。`isarch` 库单测在候选和主线各复现同样的 7 项既有失败，单测全绿门槛仍未满足。[验收汇总](filtered-certify85/test-evidence.json) · [完整运行证据](filtered-certify85/full-evidence.json)
+
+### 实现
+
+- 延迟模式在异常抛出点保存守卫、前序断言和位置。分类复用出口义务的入口检查点、依赖切片、原有分批 verifier。若一批可满足，再细分以定位各可满足的异常臂。`Unsat` 臂正常关闭，`Sat` 臂计入过滤。Unknown 或单次求解超限保守计入，并增加 `filtered-model-exception-unproven-arms`。[异常入口](../isla-lib/src/executor/model_exception.rs#L84) · [义务冻结](../isla-lib/src/smt/deferred_assertions.rs#L417) · [分批认证](../isla-lib/src/smt/deferred_assertions.rs#L624)
+- 义务和已判定记录都随保存点回滚。根区域提交后才发布计数。立即模式沿用臂可行性检查，已判定结果随区域事务交付。并行 B 臂携带义务和判定结果，由 A 侧交付。[事务回滚](../isla-lib/src/smt/transaction.rs#L419) · [根交付](../isla-lib/src/executor/region_merge/delivery.rs#L20) · [并行臂导入](../isla-lib/src/executor/region_merge/parallel_arms.rs#L613)
+- 缓存 schema 升至 9，以便 manifest 和读回的 summary 都能区分已证及未证过滤臂。早期缓存需重新生成。已结束且过滤总数非零的 manifest 仍标 `filtered`。测试与冻结运行复用原始 frozen-v3 TOML 和 IR。[manifest 完整性](../src/isarch/path_cache.rs#L730) · [CLI 说明](../specs/isarch-cli.md#过滤模型异常终态)
+
+### 单测和矩阵
+
+先写两臂回归，旧版分别记录 `fixture.sail:19`、`:23`，得到实际红测。功能实现后通过原 filtered-arms 回归。收到主线更新后以 `git merge --no-ff isarch` 合入 `7e47230e`（合并提交 `601476b8`），再用更新后的源码和冻结 IR 重跑。为避免两个源码目录共享 Cargo 指纹，候选库和基线库分别用独立构建目录。[两臂测试](../isla-lib/src/executor/tests/region_filtered_exception_tests.rs#L204) · [事务与 Unknown 测试](../isla-lib/src/smt/deferred_assertions/tests.rs#L5)
+
+| 验收 | 通过 | 失败 | 忽略 |
+| --- | ---: | ---: | ---: |
+| 候选 `isla-lib --lib` | 1,665 | 0 | 28 |
+| 候选 `isarch` 二进制单测 | 26 | 0 | 0 |
+| 候选 `isla --lib` | 331 | 7 | 1 |
+| 主线 `7e47230e` 的 `isla --lib` | 331 | 7 | 1 |
+
+两边库单测失败名单一致。六项写后读相关用例要求结果一定是 `Val::Symbolic`，当前缓存可以给出具体值。一项外部求解器符号用例在 `join_selection.rs` 查找缺失键时 panic。完整单测全绿的门槛尚未满足。[候选库单测](filtered-certify85/post-isarch-lib.log) · [主线库单测](filtered-certify85/baseline-7e47230e-isarch-lib.log)
+
+路径合并全矩阵共 208 个 Sail 场景。B64 和 B129 分别覆盖 `default`、`long`，每格运行 `off`、`recursive`、`flat`，合计 2,496 项全通过。八个分片复用一次构建的 Sail 插件和两个 property 二进制。[全矩阵分片](filtered-certify85/matrix/shards.json)
+
+### 冻结访存复验
+
+共享 daemon 的会话配置没有 `filtered-certify85`，首次按该会话追加被拒绝。本轮使用已配置的 `default` 会话，所有队列项均保留唯一的 `filtered-certify85-` 前缀。成对实验每条指令申请一次 64 核预约，两套二进制各以 `-T 32` 同时在本机启动。32 GiB 总内存上限由 scheduler 对配对任务执行，分别用 `/usr/bin/time` 记录两个进程的 RSS 和 CPU。完整档的 SD 与 LOAD 各自预约，SD 优先 4090、LOAD 采用本机。
+
+| 600 秒配对 | 墙钟（秒） | CPU（秒） | 峰值 RSS（GiB） | 过滤臂 | manifest |
+| --- | ---: | ---: | ---: | ---: | --- |
+| SD 主线 | 614.74 | 597.52 | 3.278 | 177 | `partial` |
+| SD 候选 | 614.74 | 600.04 | 3.351 | 0 | `partial` |
+| LOAD 主线 | 611.83 | 596.87 | 3.282 | 177 | `partial` |
+| LOAD 候选 | 612.92 | 599.74 | 3.347 | 0 | `partial` |
+
+每组两进程的起跑差均小于 0.1 毫秒。各运行有 1 条未完成路径，过滤路径均为 0，候选未证过滤臂也为 0。SD 的进程墙钟持平，LOAD 候选增加 1.09 秒（0.18%）。CPU 分别增加 2.52 和 2.87 秒，四项日志均有 9 次返回的原生查询。短跑均由程序限时结束，墙钟含限时后的落盘耗时。[600 秒逐项证据](filtered-certify85/short-evidence.json)
+
+| 7,200 秒预算 | 节点 | 完成落盘（12 月 2 日，UTC+8） | 进程（秒） | 探索（秒） | 写出 RSS（GiB） | manifest |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| SD | `public-4090server` | 12:55:39 | 1,887.68 | 1,870.37 | 7.206 | `complete` |
+| LOAD | `public-Super-Server` | 12:54:04 | 1,802.49 | 1,766.96 | 7.152 | `complete` |
+
+两项均退出 0，分别发布 1 条正常路径。summary 与 manifest 一致，未完成路径和三类过滤计数均为 0，位置表为空。每项日志有 14 次返回的原生查询，其中 1 次用于本功能。SD 的 177 条义务同批认证为 `Unsat`，耗时 41.790 秒。LOAD 的 177 条义务同批认证为 `Unsat`，耗时 42.927 秒。两个完成时刻取 manifest 和摘要中较晚的写入时间。本轮队列项均已结束。[完整运行证据](filtered-certify85/full-evidence.json) · [审计脚本](filtered-certify85/audit.py)

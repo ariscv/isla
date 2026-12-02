@@ -136,6 +136,7 @@ impl FilterCounts {
 pub struct ModelExceptionFilterCounts {
     pub arms: usize,
     pub paths: usize,
+    pub unproven_arms: usize,
 }
 
 pub struct ExecutionStats {
@@ -274,11 +275,12 @@ impl ExecutionStats {
             eprintln!("[SPECULATION_REJECT_STATS] {}", self.arm_unsupported_json(&shared.symtab));
         }
     }
-    pub(super) fn record_filtered_model_exception(&self, in_region: bool, site: String) {
+    pub(super) fn record_filtered_model_exception(&self, in_region: bool, site: String, unproven: bool) {
         let mut sites = self.filtered_model_exceptions.lock().unwrap();
         let counts = sites.entry(site).or_default();
         if in_region {
             counts.arms += 1;
+            counts.unproven_arms += usize::from(unproven);
         } else {
             counts.paths += 1;
         }
@@ -286,17 +288,19 @@ impl ExecutionStats {
     pub(super) fn record_filtered_match_failure(&self, in_region: bool) {
         self.filtered_match_failures.record(in_region);
     }
-    /// 按构造子和载荷累计抛出时的过滤，包含后来回滚的区域推演。
+    /// 按构造子和载荷累计普通路径与已提交区域的过滤。
     pub fn filtered_model_exception_sites(&self) -> BTreeMap<String, ModelExceptionFilterCounts> {
         self.filtered_model_exceptions.lock().unwrap().clone()
     }
     pub(super) fn model_exception_filter_counts(&self) -> Option<Value> {
         let sites = self.filtered_model_exceptions.lock().unwrap();
-        let (arms, paths) =
-            sites.values().fold((0, 0), |(arms, paths), counts| (arms + counts.arms, paths + counts.paths));
+        let (arms, paths, unproven) = sites.values().fold((0, 0, 0), |(arms, paths, unproven), counts| {
+            (arms + counts.arms, paths + counts.paths, unproven + counts.unproven_arms)
+        });
         (!sites.is_empty()).then(|| {
             json!({
                 "filtered_model_exception_arms": arms,
+                "filtered_model_exception_unproven_arms": unproven,
                 "filtered_model_exception_paths_at_throw": paths,
             })
         })

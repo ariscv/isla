@@ -201,17 +201,72 @@ fn check_region(strategy: Strategy) {
     }
 }
 
+fn check_filtered_arm_feasibility(strategy: Strategy) {
+    let mut fixture = Fixture::new(FILTERED, false, true);
+    let throw = fixture.program[1].clone();
+    let mut unreachable_throw = throw.clone();
+    let shared = &mut fixture.shared;
+    let dead_leaf = shared.symtab.intern("zunreachable_throw_leaf");
+    let (params, result, body) = shared.functions[&shared.symtab.lookup("zthrow_leaf")].clone();
+    let mut body = body.to_vec();
+    let Instr::Call(_, _, _, args, _) = &mut body[1] else { unreachable!() };
+    args[0] = Exp::String("fixture.sail:23: unreachable".into());
+    shared.functions.insert(dead_leaf, (params, result, Box::leak(body.into_boxed_slice())));
+    let Instr::Call(_, _, callee, _, _) = &mut unreachable_throw else { unreachable!() };
+    *callee = dead_leaf;
+    fixture.inputs = 2;
+    fixture.program = vec![
+        Instr::Jump(input(0), 3, info()),
+        throw,
+        Instr::Goto(8),
+        Instr::Jump(input(1), 7, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::Goto(8),
+        Instr::Arbitrary,
+        unreachable_throw,
+        Instr::Jump(Exp::Id(HAVE_EXCEPTION), 10, info()),
+        Instr::End,
+        Instr::Arbitrary,
+    ];
+    let (paths, _, _) = paths_with_solver_state(
+        fixture.program.clone(),
+        &fixture.shared,
+        fixture.inputs,
+        strategy.apply(fixture.limits(true, &[FILTERED])),
+        Memory::new(),
+        |frame, solver| {
+            let symbol = |index: u32| match &frame.vars()[&test_name(900 + index)] {
+                UVal::Init(Val::Symbolic(symbol)) => smtlib::Exp::Var(*symbol),
+                _ => unreachable!(),
+            };
+            solver.assert(smtlib::Exp::Not(Box::new(smtlib::Exp::And(Box::new(symbol(0)), Box::new(symbol(1))))));
+        },
+        false,
+    );
+    assert_eq!(paths.len(), 1);
+    assert!(paths[0]
+        .records
+        .iter()
+        .any(|record| record.branch_pc == 0 && record.outcome == RegionRecordOutcome::Merged));
+    let counts = fixture.shared.execution_stats.filtered_model_exception_sites();
+    assert_eq!(counts.len(), 1, "仅可达异常计入过滤位置：{:?}", counts.keys().collect::<Vec<_>>());
+    assert_eq!(counts["Error_internal_error: \"fixture.sail:19: failed\""].arms, 1);
+}
+
 #[test]
 fn region_filtered_exception_deferred_and_immediate() {
     let name = "executor::tests::region_merge_tests::filtered_exception_tests::region_filtered_exception_deferred_and_immediate";
     let args = ["--exact", name, "--nocapture", "--test-threads=1"];
     let actual: Vec<_> = std::env::args().skip(1).collect();
     if actual.starts_with(&args.map(str::to_owned)) {
-        RegionOptions { defer_exit_check: actual.contains(&"--include-ignored".to_string()), ..Default::default() }
-            .configure();
+        let deferred = actual.contains(&"--include-ignored".to_string());
+        RegionOptions { defer_exit_check: deferred, ..Default::default() }.configure();
         stats::merge_diagnostics::configure("detail").unwrap();
         for strategy in strategies() {
             check_region(strategy);
+            if deferred {
+                check_filtered_arm_feasibility(strategy);
+            }
         }
         return;
     }

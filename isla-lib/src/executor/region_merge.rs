@@ -1378,9 +1378,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                         let candidate = candidate_frame.as_mut().expect("切点必须有可认证候选");
                         prefix_commit::certify_groups(candidate, solver, info, timeout)?;
                         prefix_dead = candidate.region_arrivals.is_empty();
-                        return output;
-                    }
-                    if owns_obligations && output.is_ok() {
+                    } else if owns_obligations && output.is_ok() {
                         failure_phase = FailurePhase::ExitObligation;
                         log_phase("obligation_start", None);
                         let _scope = stats::region_progress::QueryScope::enter("exit_obligations");
@@ -1399,6 +1397,9 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                             }
                             Some(SmtResult::Error(error)) => return Err(ExecError::Smt(error)),
                         }
+                    }
+                    if owns_obligations && output.is_ok() {
+                        solver.certify_filtered_model_exceptions(info)?;
                     }
                     output
                 };
@@ -3426,6 +3427,9 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
                 }
                 Some(SmtResult::Error(error)) => return Err(ExecError::Smt(error)),
             }
+        }
+        if deferred {
+            solver.certify_filtered_model_exceptions(info)?;
         }
         Ok(output)
     };
