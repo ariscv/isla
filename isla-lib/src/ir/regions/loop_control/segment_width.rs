@@ -20,7 +20,9 @@ impl<B: BV> FunctionRegions<B> {
     pub(crate) fn find_segment_widths(&self, site: &Site, shared: &SharedState<B>) -> Vec<SegmentWidth> {
         let (entry, count_slot) = match site.source {
             Source::Local { pc, slot } | Source::Order { pc, slot, .. } => (pc, slot),
-            Source::Parameter(_) | Source::CallResult { .. } | Source::Entry { .. } => return Vec::new(),
+            Source::Parameter(_) | Source::RegisterIndex { .. } | Source::CallResult { .. } | Source::Entry { .. } => {
+                return Vec::new()
+            }
         };
         let analysis = self.analysis();
         let cfg = &analysis.full_cfg;

@@ -322,36 +322,70 @@ struct ValueBoundSearch {
 impl ValueBoundSearch {
     // ITE 的两个值臂即使没有显式断言，也可能给出有限上界。
     fn value<B: BV>(&mut self, exp: &Exp<Sym>, prefix: &PathConditions<'_, B>) -> Bound {
-        let exp = resolve(exp, prefix);
-        let Exp::Ite(_, yes, no) = exp else { return constant(exp).map(|value| vec![value]) };
-        let key = std::ptr::from_ref(exp);
-        if let Some(cached) = self.values.get(&key) {
-            return cached.clone();
-        }
-        #[cfg(test)]
-        BOUND_VALUE_VISITS.set(BOUND_VALUE_VISITS.get() + 1);
-        let result = union(self.value(yes, prefix), self.value(no, prefix));
-        self.values.insert(key, result.clone());
-        result
+        self.search(exp, prefix, false)
     }
 
-    fn bound<B: BV>(&mut self, input: &Exp<Sym>, prefix: &PathConditions<'_, B>) -> Bound {
-        let subject = resolve(input, prefix);
-        // 断言索引按输入符号缓存。即使解析为同一表达式，也保留各符号的索引身份。
-        let symbol = if let Exp::Var(sym) = input { Some(*sym) } else { None };
-        let key = (symbol, std::ptr::from_ref(subject));
-        if let Some(cached) = self.contextual.get(&key) {
-            return cached.clone();
+    fn bound<B: BV>(&mut self, exp: &Exp<Sym>, prefix: &PathConditions<'_, B>) -> Bound {
+        self.search(exp, prefix, true)
+    }
+
+    fn search<B: BV>(&mut self, root: &Exp<Sym>, prefix: &PathConditions<'_, B>, with_assertions: bool) -> Bound {
+        enum Step<'a> {
+            Visit(&'a Exp<Sym>),
+            Union(Option<Sym>, *const Exp<Sym>),
         }
-        #[cfg(test)]
-        BOUND_SEARCHES.set(BOUND_SEARCHES.get() + 1);
-        let candidates = intersect(self.value(subject, prefix), prefix.assertion_bound(input, subject));
-        let result = candidates.or_else(|| match subject {
-            Exp::Ite(_, yes, no) => union(self.bound(yes, prefix), self.bound(no, prefix)),
-            _ => None,
-        });
-        self.contextual.insert(key, result.clone());
-        result
+        let mut pending = vec![Step::Visit(root)];
+        let mut results = Vec::new();
+        while let Some(step) = pending.pop() {
+            let (symbol, key, result) = match step {
+                Step::Visit(input) => {
+                    let subject = resolve(input, prefix);
+                    let key = std::ptr::from_ref(subject);
+                    // 断言索引保留输入的符号身份，结构上界按解析后的节点共享。
+                    let symbol = if let Exp::Var(sym) = input { Some(*sym) } else { None };
+                    let direct = if with_assertions {
+                        if let Some(cached) = self.contextual.get(&(symbol, key)) {
+                            results.push(cached.clone());
+                            continue;
+                        }
+                        #[cfg(test)]
+                        BOUND_SEARCHES.set(BOUND_SEARCHES.get() + 1);
+                        intersect(self.value(subject, prefix), prefix.assertion_bound(input, subject))
+                    } else {
+                        if !matches!(subject, Exp::Ite(..)) {
+                            results.push(constant(subject).map(|v| vec![v]));
+                            continue;
+                        }
+                        if let Some(cached) = self.values.get(&key) {
+                            results.push(cached.clone());
+                            continue;
+                        }
+                        #[cfg(test)]
+                        BOUND_VALUE_VISITS.set(BOUND_VALUE_VISITS.get() + 1);
+                        None
+                    };
+                    if direct.is_none() {
+                        if let Exp::Ite(_, yes, no) = subject {
+                            pending.extend([Step::Union(symbol, key), Step::Visit(no), Step::Visit(yes)]);
+                            continue;
+                        }
+                    }
+                    (symbol, key, direct)
+                }
+                Step::Union(symbol, key) => {
+                    let right = results.pop().unwrap();
+                    let left = results.pop().unwrap();
+                    (symbol, key, union(left, right))
+                }
+            };
+            if with_assertions {
+                self.contextual.insert((symbol, key), result.clone());
+            } else {
+                self.values.insert(key, result.clone());
+            }
+            results.push(result);
+        }
+        results.pop().unwrap()
     }
 }
 
@@ -560,7 +594,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     pub(crate) fn structural_bits(&self, sym: Sym) -> Option<Vec<bool>> {
         match self.translate_exp(&Exp::Var(sym)).finite_bits()? {
-            Exp::Bits(bits) => Some(bits),
+            Exp::Bits(ref mut bits) => Some(std::mem::take(bits)),
             Exp::Bits64(bits) => Some(bits.to_vec()),
             _ => unreachable!("结构常量必须是位向量"),
         }

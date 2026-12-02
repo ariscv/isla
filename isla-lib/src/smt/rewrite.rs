@@ -210,27 +210,49 @@ pub(super) fn apply(ast: Ast<'_>, rules: BvRewrite) -> Ast<'_> {
 }
 
 fn data_equal<'ctx>(a: &Ast<'ctx>, b: &Ast<'ctx>, memo: &mut HashMap<(Z3_ast, Z3_ast), Ast<'ctx>>) -> Ast<'ctx> {
-    let key = (a.z3_ast, b.z3_ast);
-    if let Some(value) = memo.get(&key) {
-        return value.clone();
+    type Key = (Z3_ast, Z3_ast);
+    enum Step<'ctx> {
+        Visit(Ast<'ctx>, Ast<'ctx>),
+        Join(Key, Ast<'ctx>, Key, Key),
     }
-    let value = if a.rewrite_kind(DeclKind::ITE) {
-        let xs = a.rewrite_args();
-        xs[0].ite(&data_equal(&xs[1], b, memo), &data_equal(&xs[2], b, memo))
-    } else if b.rewrite_kind(DeclKind::ITE) {
-        let xs = b.rewrite_args();
-        xs[0].ite(&data_equal(a, &xs[1], memo), &data_equal(a, &xs[2], memo))
-    } else {
-        if a.ctx.has_unbounded_rewriting() && is_enum_member(a) && is_enum_member(b) {
-            Ast::mk_bool(a.ctx, a.z3_ast == b.z3_ast)
-        } else {
-            let mut eq = a.mk_eq(b);
-            eq.simplify_small();
-            eq
+    let root = (a.z3_ast, b.z3_ast);
+    let mut pending = vec![Step::Visit(a.clone(), b.clone())];
+    while let Some(step) = pending.pop() {
+        match step {
+            Step::Join(key, guard, yes, no) => {
+                let value = guard.ite(&memo[&yes], &memo[&no]);
+                memo.insert(key, value);
+            }
+            Step::Visit(left, right) => {
+                let key = (left.z3_ast, right.z3_ast);
+                if memo.contains_key(&key) {
+                    continue;
+                }
+                let (guard, yes, no) = if left.rewrite_kind(DeclKind::ITE) {
+                    let [guard, yes, no]: [_; 3] = left.rewrite_args().try_into().ok().unwrap();
+                    (guard, (yes, right.clone()), (no, right))
+                } else if right.rewrite_kind(DeclKind::ITE) {
+                    let [guard, yes, no]: [_; 3] = right.rewrite_args().try_into().ok().unwrap();
+                    (guard, (left.clone(), yes), (left, no))
+                } else {
+                    let value = if left.ctx.has_unbounded_rewriting() && is_enum_member(&left) && is_enum_member(&right)
+                    {
+                        Ast::mk_bool(left.ctx, left.z3_ast == right.z3_ast)
+                    } else {
+                        let mut eq = left.mk_eq(&right);
+                        eq.simplify_small();
+                        eq
+                    };
+                    memo.insert(key, value);
+                    continue;
+                };
+                pending.push(Step::Join(key, guard, (yes.0.z3_ast, yes.1.z3_ast), (no.0.z3_ast, no.1.z3_ast)));
+                pending.push(Step::Visit(no.0, no.1));
+                pending.push(Step::Visit(yes.0, yes.1));
+            }
         }
-    };
-    memo.insert(key, value.clone());
-    value
+    }
+    memo[&root].clone()
 }
 
 // Datatype 等号的两侧若均为零元构造子，Z3 只检查构造子身份。

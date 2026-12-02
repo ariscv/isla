@@ -30,6 +30,25 @@ impl Z3SymbolNamer {
         }
     }
 
+    pub(super) fn decode_symbol(&self, ctx: &Context, name: Z3_symbol) -> Option<Sym> {
+        let z3 = ctx.z3_ctx;
+        let kind = unsafe { Z3_get_symbol_kind(z3, name) };
+        let id = match (self, kind) {
+            (Self::Integer, SymbolKind::Int) => u32::try_from(unsafe { Z3_get_symbol_int(z3, name) }).ok()?,
+            (Self::Smtlib2(names), SymbolKind::String) => {
+                let text = unsafe { CStr::from_ptr(Z3_get_symbol_string(z3, name)) }.to_str().ok()?;
+                let id = text.rsplit_once("__s").map(|(_, id)| id).or_else(|| text.strip_prefix("isla_s"))?;
+                let id = id.parse().ok()?;
+                if names.symbol_name(id) != text {
+                    return None;
+                }
+                id
+            }
+            _ => return None,
+        };
+        Some(Sym::from_u32(id))
+    }
+
     pub(super) fn enum_sort(&self, ctx: &Context, name: Name) -> Z3_symbol {
         match self {
             Z3SymbolNamer::Integer => unsafe { Z3_mk_int_symbol(ctx.z3_ctx, name.as_u32() as c_int) },

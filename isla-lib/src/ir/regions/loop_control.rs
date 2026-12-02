@@ -2,8 +2,10 @@ use super::*;
 use crate::ir::Ty;
 use crate::source_loc::SourceLoc;
 
+mod register_index;
 mod segment_width;
 mod shared_prefix;
+pub(crate) use register_index::{bank_size, IndexParameters};
 pub(crate) use segment_width::{SegmentWidth, WidthInput};
 pub(crate) use shared_prefix::{RecoverySlot, SharedPrefix};
 
@@ -11,6 +13,7 @@ pub(crate) use shared_prefix::{RecoverySlot, SharedPrefix};
 pub(crate) enum Source {
     Parameter(Name),
     Local { pc: usize, slot: Name },
+    RegisterIndex { pc: usize, slot: Name, registers: usize },
     Order { pc: usize, function: Name, slot: Name },
     CallResult { pc: usize, slot: Name, fields: Arc<[Name]>, forwarded_by: Vec<Name> },
     Entry { pc: usize, slots: Arc<[(Name, Ty<Name>)]>, iterations: Option<EntryIterations> },
@@ -977,6 +980,38 @@ impl<B: BV> FunctionRegions<B> {
                 next
             };
             let Ok(join) = join else { continue };
+            if let Some((function, shared)) = context {
+                let selectors = self.register_index_slots(function, shared, &slice);
+                if !selectors.is_empty() {
+                    if let (Some(region), Some((comparison, info))) = (
+                        self.control_region(head, join),
+                        members.iter().find_map(|&pc| match self.instrs[pc] {
+                            Instr::Jump(_, _, info) => Some((pc, info)),
+                            _ => None,
+                        }),
+                    ) {
+                        for (slot, ty, registers) in selectors {
+                            sites.push(Site {
+                                normal_exit: None,
+                                head,
+                                comparison,
+                                latches: latches.clone(),
+                                source: Source::RegisterIndex { pc: head, slot, registers },
+                                info,
+                                join,
+                                entry_pure: false,
+                                order_fields: None,
+                                region: Some(region.clone()),
+                                ty: Some(ty),
+                                reported: Default::default(),
+                                order_supported: OnceLock::new(),
+                                shared_prefix: OnceLock::new(),
+                                segment_widths: OnceLock::new(),
+                            });
+                        }
+                    }
+                }
+            }
             let entry_pure = (0..head).all(|pc| match &self.instrs[pc] {
                 Instr::Decl(..) | Instr::Init(..) | Instr::Copy(Loc::Id(_), ..) => true,
                 Instr::PrimopUnary(Loc::Id(_), f, ..) => primop::unary_effect(*f) == Some(primop::Effect::Pure),
@@ -1068,6 +1103,7 @@ impl<B: BV> FunctionRegions<B> {
                             (self.control_region(*pc, join), self.slot_type(*slot))
                         }
                         Source::Local { pc, slot } => (self.control_region(*pc, join), self.slot_type(*slot)),
+                        Source::RegisterIndex { .. } => unreachable!("寄存器下标已在循环入口处理"),
                         Source::Entry { pc, .. } => (self.control_region(*pc, join), None),
                     };
                     // repeat 可先设置完成标志，再在回边前检查它。各回边必须指向同一个正常出口。

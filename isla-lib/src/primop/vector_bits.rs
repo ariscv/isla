@@ -71,11 +71,24 @@ pub(super) fn prefix_popcount<B: BV>(
     info: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
     let bits = expect_bits_arg(bits, "prefix_popcount", solver, info)?;
-    let output_width = expect_i128_arg(&output_width, "prefix_popcount output width", solver, info)?;
-    let output_width = u32::try_from(output_width)
-        .ok()
-        .filter(|width| *width > 0)
-        .ok_or_else(|| ExecError::Type("prefix_popcount requires a positive output width".to_string(), info))?;
+    let output_width = concretize_proven_i128(output_width, solver, info)?;
+    let (output_width, dynamic_width) = match output_width {
+        Val::Symbolic(_) => {
+            let width = int_exp_128(&output_width, solver, "prefix_popcount output width", info)?;
+            let Some(cap) = sym_bits::output_width_cap(&width, 1, "prefix_popcount", solver, info)? else {
+                return Err(ExecError::SymbolicLength("prefix_popcount", info));
+            };
+            (cap, Some(width))
+        }
+        value => {
+            let width = expect_i128_arg(&value, "prefix_popcount output width", solver, info)?;
+            let width = u32::try_from(width)
+                .ok()
+                .filter(|width| *width > 0)
+                .ok_or_else(|| ExecError::Type("prefix_popcount requires a positive output width".to_string(), info))?;
+            (width, None)
+        }
+    };
     let n = length_bits(&bits, solver, info)?;
     let mut result = Vec::with_capacity(n as usize);
     if let Val::Bits(bits) = bits {
@@ -110,6 +123,11 @@ pub(super) fn prefix_popcount<B: BV>(
                 let increment = if count_width == 1 { bit } else { Exp::ZeroExtend(count_width - 1, Box::new(bit)) };
                 count = solver.define_bitvector(Exp::Bvadd(Box::new(Exp::Var(count)), Box::new(increment)), info);
             }
+        }
+    }
+    if let Some(width) = dynamic_width {
+        for value in &mut result {
+            *value = sym_bits::with_output_width(smt_value(value, info)?, width.clone(), output_width, solver, info)?;
         }
     }
     Ok(Val::Vector(result))
