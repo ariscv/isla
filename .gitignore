@@ -30,3 +30,9 @@ output*/
 .*/
 .sisyphus/
 __pycache__/
+# 本地运行日志与探针输出
+/codex-*.log
+/probe/*.log
+/probe/*.json
+/probe/data/*.log
+/probe/data/*.elf
