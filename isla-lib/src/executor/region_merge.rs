@@ -2102,6 +2102,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         None
     };
     base.region_execution.as_mut().unwrap().continuation_pc = continuation;
+    let first_continuation_symbol = solver.next_join_symbol();
     let ordinary_effect_exits = consumer.is_none()
         && control_retry.is_none()
         && catch_return.is_none()
@@ -2348,6 +2349,12 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         solver,
         info,
     )?;
+    if continuation.is_some()
+        && matches!(result, RegionResult::Merged)
+        && matches!(frame.instrs.get(frame.pc), Some(Instr::End))
+    {
+        normal_continuation::share_return(frame, first_continuation_symbol, solver, info);
+    }
     if consumer.is_none()
         && matches!(result, RegionResult::Separate { reason: SpeculativeRejectReason::IncompatibleState, .. })
     {
@@ -2708,6 +2715,8 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     let mut exit_ids = None;
     let mut compact_exits = None;
     let arm_start = solver.loop_arm_count();
+    let loop_profile_start = std::time::Instant::now();
+    let mut graph_time = std::time::Duration::ZERO;
     let root_branch = region.branch_pc;
     let root_region = region.clone();
     let remaining = base.region_execution.as_ref().unwrap().remaining.clone();
@@ -2756,7 +2765,9 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 let guard = loop_exit_guard(&exit_prefix);
                 let condition = solver.define_const(guard.clone(), info);
                 solver.assert_region_exit(guard);
-                return finish_arrivals(
+                let close_start = std::time::Instant::now();
+                let n_exits = exit_prefix.len();
+                let result = finish_arrivals(
                     record_id,
                     condition,
                     &root_region,
@@ -2770,6 +2781,8 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     solver,
                     info,
                 );
+                eprintln!("LOOP_COST {} {} {} {:?} {:?} {:?} {}", shared.symtab.to_str(original_frame.function_name), root_branch, n_exits, graph_time, close_start.elapsed(), loop_profile_start.elapsed(), solver.loop_arm_count() - arm_start);
+                return result;
             }
             let finishing_segment = parent.is_none() && continuation.is_some();
             let mut guard = work.base.local_state.speculative_access.as_ref().unwrap().guard.clone();
@@ -3123,7 +3136,9 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                 info,
                             );
                         }
+                        let graph_start=std::time::Instant::now();
                         loop_fold::compact_arms(&mut exit_prefix, &mut next, arm_start, solver);
+                        graph_time+=graph_start.elapsed();
                     }
                     #[cfg(test)]
                     loop_fold::sample_frontiers(&exit_prefix, &next, &exit_ids, solver, arms_before);
@@ -3150,6 +3165,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                             "steps_since_budget_renewal":used,"step_budget_unlimited":remaining.is_none(),"logical_frontiers":exit_prefix.len() + 1,
                             "returned_records":exit_prefix.iter().map(|exit| exit.region_merge_records.len()).sum::<usize>(),
                             "continuation_records":next.region_merge_records.len(),
+                            "logical_arms_since_entry":solver.loop_arm_count()-arm_start,
                             "savepoint_depth":solver.transaction_depth()})
                         );
                     }

@@ -435,6 +435,18 @@ pub(in crate::executor) fn resume<B: BV>(
                 slice.index = Some(range.start);
             }
         }
+
+        let function = shared.symtab.to_str(frame.function_name);
+        if diagnostics::enabled() && matches!((function, frame.pc), ("zvmem_write_addr", 49 | 95) | ("zvmem_read_addr", 94 | 138)) {
+            crate::log::json_detail("", || {
+                let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+                serde_json::json!({
+                    "kind":"recheck17_slice", "wall_unix":wall.as_secs_f64(), "function":function,
+                    "pc":frame.pc, "call":frame.local_state.call_instance, "arm":format!("{:?}", frame.region_arm),
+                    "value":format!("{:?}", selected.value),
+                })
+            });
+        }
         if let Some(shared) = &retry.shared {
             let Candidates::Finite { range, .. } = &retry.candidates else { unreachable!() };
             shared.install(frame, range.start);

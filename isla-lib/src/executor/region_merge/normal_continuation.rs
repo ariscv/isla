@@ -56,6 +56,25 @@ fn share_guard<B: BV>(frame: &mut LocalFrame<B>, solver: &mut Solver<B>, info: S
     }
 }
 
+/// 用等式共享返回数据中的位向量。整数位宽、构造子标签和布尔守卫
+/// 保留原定义，供后续的分支选边和有限域投影直接读取。
+pub(super) fn share_return<B: BV>(
+    frame: &mut LocalFrame<B>,
+    first_symbol: u32,
+    solver: &mut Solver<B>,
+    info: SourceLoc,
+) {
+    let Some(UVal::Init(value)) = frame.vars().get(&RETURN) else { return };
+    let mut symbols: Vec<_> = value.symbolic_variables().into_iter().filter(|s| s.as_u32() >= first_symbol && solver.is_sail_bitvector(*s)).collect();
+    symbols.sort_unstable_by_key(|sym| sym.as_u32());
+    let aliases: HashMap<_, _> =
+        symbols.into_iter().filter_map(|s| solver.abbreviate_value(s, info).map(|alias| (s, alias))).collect();
+    if !aliases.is_empty() {
+        let value = value.remap_symbols(&crate::smt::SymRemap::for_value_substitution(aliases));
+        frame.vars_mut().insert(RETURN, UVal::Init(value));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resume<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     pc: usize,
