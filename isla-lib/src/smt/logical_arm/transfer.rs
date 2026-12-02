@@ -70,7 +70,7 @@ impl<B: BV> Solver<'_, B> {
     pub(crate) fn freeze_imported_error(
         &mut self,
         owner: LogicalArm,
-        events: impl IntoIterator<Item = ArmSuffixEvent<B>>,
+        events: impl IntoIterator<Item = ArmSuffixEvent<Arc<Event<B>>>>,
         conditions: impl IntoIterator<Item = Exp<Sym>>,
         reads: &mut Vec<Option<usize>>,
     ) -> (Checkpoint<B>, Vec<(usize, Exp<Sym>)>) {
@@ -79,16 +79,16 @@ impl<B: BV> Solver<'_, B> {
             let start = solver.transaction_events.len();
             let depth = solver.transaction_conditions.len();
             for item in events {
-                assert_eq!(item.cycle, matches!(item.event, Event::Cycle));
+                assert_eq!(item.cycle, matches!(item.event.as_ref(), Event::Cycle));
                 if let Some(sym) = item.event.defines() {
                     solver.next_var = solver.next_var.max(sym.id.checked_add(1).expect("错误叶符号编号溢出"));
                 }
                 solver.logical_arms.record_event();
                 if let Some(n) = item.register_read_occurrence {
-                    assert!(matches!(item.event, Event::ReadReg(..)));
+                    assert!(matches!(item.event.as_ref(), Event::ReadReg(..)));
                     solver.logical_arms.mark_register_read(n);
                 }
-                solver.transaction_events.push(Arc::new(item.event));
+                solver.transaction_events.push(item.event);
                 solver.transaction_event_guards.push(item.guard.map(Arc::new));
                 if item.cycle {
                     solver.logical_arms.mark_cycle(solver.transaction_events.len());

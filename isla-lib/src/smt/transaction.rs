@@ -747,7 +747,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 后缀携带纯 SMTLIB 和执行迹数据，断言已应用远端臂的守卫。当前保存点提交时
     /// 再应用本地守卫，事件仍由它的父保存点管理。
     #[cfg(test)]
-    pub(crate) fn import_arm_suffix(&mut self, arm: LogicalArm, suffix: impl IntoIterator<Item = ArmSuffixEvent<B>>) {
+    pub(crate) fn import_arm_suffix(
+        &mut self,
+        arm: LogicalArm,
+        suffix: impl IntoIterator<Item = ArmSuffixEvent<Event<B>>>,
+    ) {
         assert!(!self.savepoints.is_empty() && !self.transaction_invalid(), "远端臂需要有效的保存点");
         let mut next_var = self.next_var;
         self.with_logical_arm(arm, |solver| {
@@ -780,7 +784,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 导出当前保存点内一个逻辑臂可见的纯数据后缀及读取投影元数据。
     #[cfg(test)]
-    pub(crate) fn export_arm_suffix(&self, arm: LogicalArm) -> Option<Vec<ArmSuffixEvent<B>>> {
+    pub(crate) fn export_arm_suffix(&self, arm: LogicalArm) -> Option<Vec<ArmSuffixEvent<Event<B>>>> {
         let start = self.savepoints.last().expect("远端臂导出必须位于保存点内").events_len;
         self.transaction_events[start..]
             .iter()

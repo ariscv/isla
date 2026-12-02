@@ -724,9 +724,9 @@ pub enum Event<B> {
 /// 远端区域臂交付的一个事务后缀事件。读取投影序号不属于 `Event` 本身，
 /// 因而必须与事件一同移交，不能在 A 侧按到达顺序重新猜测。
 #[derive(Clone, Debug)]
-pub(crate) struct ArmSuffixEvent<B> {
+pub(crate) struct ArmSuffixEvent<E> {
     pub(crate) guard: Option<Exp<Sym>>,
-    pub(crate) event: Event<B>,
+    pub(crate) event: E,
     pub(crate) register_read_occurrence: Option<usize>,
     pub(crate) cycle: bool,
 }

@@ -356,7 +356,8 @@ fn transferable_error<B: BV>(task: &Task<B>, prefix: &Arc<Option<crate::smt::Tra
 
 /// 在 A 的 B 入口重新投影错误叶。A 更早产生的定义和可复用读取位置必须进入冻结前缀。
 fn import_error<'ir, 'task, B: BV>(
-    leaf: ErrorLeaf<'ir, B>,
+    leaf: &ErrorLeaf<'ir, B>,
+    mapped_events: &mut HashMap<*const Event<B>, Arc<Event<B>>>,
     owner: crate::smt::LogicalArm,
     remap: &SymRemap,
     history_prefix: usize,
@@ -374,7 +375,7 @@ fn import_error<'ir, 'task, B: BV>(
     let mut occurrences = leaf.frame.arm_error_reads.iter();
     let events = body.iter().rev().map(|&(event, guard)| ArmSuffixEvent {
         guard: guard.map(|g| remap.exp(g)),
-        event: remap.event(event),
+        event: mapped_events.entry(std::ptr::from_ref(event)).or_insert_with(|| Arc::new(remap.event(event))).clone(),
         register_read_occurrence: if matches!(event, Event::ReadReg(..)) {
             *occurrences.next().expect("失败前缀必须保存读取序号")
         } else {
@@ -394,12 +395,12 @@ fn import_error<'ir, 'task, B: BV>(
     frame.arm_error = Some((error.remap_symbols(remap), certified));
     frame.arm_error_memory_guards = memory_guards.into();
     let mut frame = freeze_frame(&frame);
-    frame.path_account = leaf.frame.path_account;
+    frame.path_account = leaf.frame.path_account.clone();
     frame.arm_error_reads = reads;
     frame.arm_error_slice = leaf.frame.arm_error_slice;
     Task {
         id: leaf.task,
-        fraction: leaf.fraction,
+        fraction: leaf.fraction.clone(),
         state,
         stop_conditions: stop,
         checkpoint,
@@ -701,10 +702,13 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     let remap = remap.unwrap_or_default();
     let parent = solver.current_logical_arm();
     let owner = solver.new_logical_arm(parent);
-    for leaf in packet.errors {
+    // 缓存仅属于本包的符号映射。保持所有源检查点存活，直到最后一叶完成投影。
+    let mut mapped_events = HashMap::new();
+    for leaf in &packet.errors {
         region_arm::observe(state, "imported_error").expect("错误叶观察点不可失败");
         sink.submit_consumer_error(import_error(
             leaf,
+            &mut mapped_events,
             owner,
             &remap,
             base.region_merge_records.len(),
@@ -713,6 +717,8 @@ pub(super) fn receive<'ir, 'task, B: BV>(
             solver,
         ));
     }
+    drop(mapped_events);
+    drop(packet.errors);
     phase("errors");
     solver.import_suffix_assertions(packet.deferred, packet.suffix.events.iter_mut().map(Arc::make_mut));
     solver.import_filtered_model_exceptions(packet.filtered);

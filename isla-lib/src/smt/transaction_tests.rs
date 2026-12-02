@@ -1765,7 +1765,7 @@ fn imported_error_snapshot_keeps_private_definitions_out_of_organizer() {
     solver.reserve_join_symbols(start, start + 1);
     let before = REPLAY_SMT_EVENTS.get();
     let item = ArmSuffixEvent {
-        event: Event::Smt(DefineConst(inner, Bool(false)), DefAttrs::default(), loc),
+        event: Arc::new(Event::Smt(DefineConst(inner, Bool(false)), DefAttrs::default(), loc)),
         guard: None,
         cycle: false,
         register_read_occurrence: None,
@@ -1811,4 +1811,36 @@ fn slice_suffix_replays_definition_chain_without_eager_native_simplification() {
     assert_eq!(receiver.check_sat_with(&Not(Box::new(expected.clone())), loc), SmtResult::Unsat);
     receiver.rollback_transaction(tx);
     assert_eq!(receiver.check_sat_with(&Not(Box::new(expected)), loc), SmtResult::Sat);
+}
+
+#[test]
+fn imported_error_leaves_share_remapped_payload_with_separate_guards() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let choice = solver.declare_const(Ty::Bool, loc);
+    let root = solver.start_transaction();
+    let owner = solver.new_logical_arm(None);
+    let payload = Arc::new(Event::Branch { address: Val::I64(17) });
+    let leaves = [Var(choice), Not(Box::new(Var(choice)))].map(|guard| {
+        let item = ArmSuffixEvent {
+            event: payload.clone(),
+            guard: Some(guard.clone()),
+            cycle: false,
+            register_read_occurrence: None,
+        };
+        let mut reads = Vec::new();
+        let (point, _) = solver.freeze_imported_error(owner, [item], [guard.clone()], &mut reads);
+        assert!(reads.is_empty());
+        (point, guard)
+    });
+    solver.rollback_transaction(root);
+    for (point, guard) in leaves {
+        let trace = point.trace().as_ref().unwrap();
+        let (read, condition) =
+            trace.events_with_guards_rev().find(|(e, _)| matches!(e, Event::Branch { .. })).unwrap();
+        assert_eq!(condition, Some(&guard));
+        assert!(std::ptr::eq(read, payload.as_ref()), "同一远端事件经重命名后应由所有错误叶共享");
+    }
 }

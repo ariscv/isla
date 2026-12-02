@@ -185,7 +185,7 @@ impl<B: BV> Solver<'_, B> {
     pub(crate) fn import_arm_assertions(
         &mut self,
         remote: Option<DeferredArmAssertions>,
-        suffix: &mut [ArmSuffixEvent<B>],
+        suffix: &mut [ArmSuffixEvent<Event<B>>],
     ) {
         self.import_suffix_assertions(remote, suffix.iter_mut().map(|item| &mut item.event));
     }
