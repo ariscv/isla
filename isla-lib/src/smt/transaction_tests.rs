@@ -1779,3 +1779,36 @@ fn imported_error_snapshot_keeps_private_definitions_out_of_organizer() {
     assert_eq!(leaf.check_sat_with(&Var(inner), loc), SmtResult::Unsat);
     assert_eq!(leaf.check_sat_with(&Not(Box::new(Var(outer))), loc), SmtResult::Unsat);
 }
+
+#[test]
+fn slice_suffix_replays_definition_chain_without_eager_native_simplification() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let loc = SourceLoc::unknown();
+    let mut receiver = Solver::<B64>::new(&ctx);
+    let input = receiver.declare_const(Ty::BitVec(16), loc);
+    let worker_ctx = Context::new(Config::new());
+    let mut worker = Solver::from_checkpoint(&worker_ctx, receiver.arm_entry_checkpoint());
+    let tx = worker.start_transaction();
+    let arm = worker.new_logical_arm(None);
+    let mut last = input;
+    worker.with_logical_arm(arm, |solver| {
+        for _ in 0..128 {
+            last = solver.define_const(Bvadd(Box::new(Var(last)), Box::new(smtlib::bits64(1, 16))), loc);
+        }
+        solver.assert(Eq(Box::new(Var(last)), Box::new(smtlib::bits64(135, 16))));
+    });
+    let suffix = worker.export_slice_suffix();
+    worker.rollback_transaction(tx);
+    let tx = receiver.start_transaction();
+    let owner = receiver.new_logical_arm(None);
+    let before = AST_SIMPLIFY_CALLS.get();
+    receiver.import_slice_suffix(owner, suffix);
+    let calls = AST_SIMPLIFY_CALLS.get() - before;
+    assert!(calls < 10, "导入 128 项连续定义时逐项原生化简了 {calls} 次");
+    let expected = Eq(Box::new(Var(input)), Box::new(smtlib::bits64(7, 16)));
+    assert_eq!(receiver.check_sat_with(&expected, loc), SmtResult::Sat);
+    assert_eq!(receiver.check_sat_with(&Not(Box::new(expected.clone())), loc), SmtResult::Unsat);
+    receiver.rollback_transaction(tx);
+    assert_eq!(receiver.check_sat_with(&Not(Box::new(expected)), loc), SmtResult::Sat);
+}

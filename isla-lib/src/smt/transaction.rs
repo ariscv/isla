@@ -746,6 +746,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     ///
     /// 后缀携带纯 SMTLIB 和执行迹数据，断言已应用远端臂的守卫。当前保存点提交时
     /// 再应用本地守卫，事件仍由它的父保存点管理。
+    #[cfg(test)]
     pub(crate) fn import_arm_suffix(&mut self, arm: LogicalArm, suffix: impl IntoIterator<Item = ArmSuffixEvent<B>>) {
         assert!(!self.savepoints.is_empty() && !self.transaction_invalid(), "远端臂需要有效的保存点");
         let mut next_var = self.next_var;
