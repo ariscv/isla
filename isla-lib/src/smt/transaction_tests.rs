@@ -5,6 +5,22 @@ use smtlib::Def::*;
 use smtlib::Exp::*;
 
 #[test]
+fn replayed_atomic_value_keeps_serial_abbreviation_decision() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let worker_ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut serial = Solver::<B64>::new(&ctx);
+    let input = serial.declare_bitvector(64, info);
+    let copy = serial.define_bitvector(ZeroExtend(0, Box::new(Var(input))), info);
+    // 串行臂已消费过该值。片入口只传事件，重放的绑定尚未消费。
+    assert_eq!(serial.translate_exp(&Var(copy)).z3_ast, serial.translate_exp(&Var(input)).z3_ast);
+    let mut worker = Solver::from_arm_checkpoint(&worker_ctx, checkpoint(&mut serial));
+    assert_eq!(serial.abbreviate_value(copy, info), None);
+    assert_eq!(worker.abbreviate_value(copy, info), None, "循环边不得为重放的同宽位向量另建私有声明");
+}
+
+#[test]
 fn transaction_definition_footprint_matches_events_without_rescanning() {
     use crate::executor::stats::memory_stats::EXP_STATS_CALLS;
 

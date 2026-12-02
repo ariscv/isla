@@ -3738,7 +3738,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 冻结跨段携带的非原子标量。断言的右侧仍供投影和重放读取。
     pub(crate) fn abbreviate_value(&mut self, source: Sym, info: SourceLoc) -> Option<Sym> {
-        let ast = self.decls[&source].current_ast();
+        // 缩写是该值的一次消费；片入口重放后首次读取也应先消去同宽扩展等恒等式。
+        let ast = self.decls[&source].ast();
         let z3 = self.ctx.z3_ctx;
         if unsafe { !Z3_is_app(z3, ast.z3_ast) || Z3_get_app_num_args(z3, Z3_to_app(z3, ast.z3_ast)) == 0 } {
             return None;
