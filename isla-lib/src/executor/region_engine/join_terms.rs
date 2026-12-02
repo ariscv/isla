@@ -152,3 +152,33 @@ impl<B: BV> MergeTerms<B> for Terms<'_, '_, B> {
         self.operations.push(Operation::GuardedValue);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitvector::b64::B64;
+
+    #[test]
+    fn join_terms_preserve_bitvector_and_predicate_sorts() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = crate::smt::Context::new(crate::smt::Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let input = solver.declare_bitvector(8, info);
+        let mut terms = Terms::new(&solver);
+        let extended = terms.define(Exp::SignExtend(8, Box::new(Exp::Var(input))), true, info);
+        let masked =
+            terms.define(Exp::Bvand(Box::new(Exp::Var(extended)), Box::new(smtlib::bits64(0x1234, 16))), true, info);
+        let predicate = terms.define_join(
+            Exp::Bvult(Box::new(Exp::Var(masked)), Box::new(smtlib::bits64(0x1000, 16))),
+            false,
+            info,
+        );
+        assert_eq!(terms.sort(masked), Some(Ty::BitVec(16)));
+        assert_eq!(terms.sort(predicate), Some(Ty::Bool));
+        let operations = terms.take_operations();
+        emit(operations, &mut solver);
+        assert_eq!(solver.scalar_sort(masked), Some(Ty::BitVec(16)));
+        assert_eq!(solver.scalar_sort(predicate), Some(Ty::Bool));
+    }
+}

@@ -5,6 +5,7 @@ use super::*;
 pub(super) fn finish<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     outcome: &RegionResult,
     frame: &mut LocalFrame<'ir, B>,
+    entry_signatures: (u64, Option<u64>),
     record_start: usize,
     errors: &mut ArmErrorSink<'ir, 'task, B>,
     task_id: TaskId,
@@ -35,6 +36,12 @@ pub(super) fn finish<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             sink.submit_consumer_error(task);
         }
     } else {
+        if grouped
+            && frame.region_arrivals.len() > 1
+            && !state.execution_limits.as_ref().is_some_and(ExecutionLimits::tracks_policy_forks)
+        {
+            prepare_group_signatures(frame, entry_signatures);
+        }
         publish_arm_errors(frame, pending, solver, fraction, sink, shared);
     }
     if grouped {
@@ -44,6 +51,15 @@ pub(super) fn finish<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     }
     if let (RegionResult::VerifiedPrefix(error), Some(records)) = (outcome, records) {
         diagnostics::record_prefix_commit(error, records, &shared.symtab);
+    }
+}
+
+fn prepare_group_signatures<B: BV>(frame: &mut LocalFrame<B>, entry_signatures: (u64, Option<u64>)) {
+    // 推测臂在恢复局部指令时可能积累不同长度的分叉史。交付是真正的任务分叉，
+    // 所有出口和失败叶须从同一入口追加编号，避免某个兄弟组成为另一个组的签名前缀。
+    cost::make_mut(&mut frame.execution_limit_state).set_path_signatures(entry_signatures);
+    for group in &mut frame.region_arrivals {
+        cost::make_mut(&mut group.execution_limit_state).set_path_signatures(entry_signatures);
     }
 }
 
@@ -130,5 +146,31 @@ fn publish_join_groups<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 stop_conditions: stop,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitvector::b64::B64;
+
+    #[test]
+    fn group_delivery_keeps_sibling_histories_prefix_free() {
+        let mut root = LocalFrame::<B64>::new(Name::from_u32(0), &[], &Ty::Unit, None, &[]).with_path_root(1, 3);
+        let left = root.clone();
+        let mut right = root.clone();
+        cost::make_mut(&mut right.execution_limit_state).advance_path_signature(false);
+
+        let entry_signatures = root.execution_limit_state.path_signatures();
+        root.region_arrivals = vec![left, right];
+        prepare_group_signatures(&mut root, entry_signatures);
+        let mut groups = root.region_arrivals.into_iter();
+        let mut left = groups.next().unwrap();
+        let mut right = groups.next().unwrap();
+        cost::make_mut(&mut left.execution_limit_state).advance_path_signature(false);
+        cost::make_mut(&mut right.execution_limit_state).advance_path_signature(true);
+        cost::make_mut(&mut left.execution_limit_state).advance_path_signature(true);
+
+        assert_ne!(left.path_signature(), right.path_signature(), "左组后续分叉不能重用右组的签名");
     }
 }

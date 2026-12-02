@@ -401,3 +401,23 @@ fn native_assert_consumes_boolean_binding_without_forcing_it() {
     assert_eq!(AST_SIMPLIFY_CALLS.get(), before, "原生断言可直接消费绑定的布尔表达式");
     assert_eq!(unsafe { Z3_solver_check(ctx.z3_ctx, solver.z3_solver) }, Z3_L_FALSE);
 }
+
+#[test]
+fn deep_enum_choice_equality_preserves_both_operand_orders() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let ty = solver.get_enum(crate::ir::Name::from_u32(901), 2);
+    let first = Ast::mk_enum_member(&solver.enums, ty, 0);
+    let second = Ast::mk_enum_member(&solver.enums, ty, 1);
+    let guard = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+    let guard = solver.translate_exp(&Exp::Var(guard));
+    let mut choice = first.clone();
+    for _ in 0..10_001 {
+        choice = guard.ite(&choice, &second);
+    }
+    for equality in [choice.mk_eq(&first), first.mk_eq(&choice)] {
+        let result = apply(equality, BvRewrite::parse("data-ite-eq").unwrap());
+        equivalent(&ctx, &result, &guard);
+    }
+}

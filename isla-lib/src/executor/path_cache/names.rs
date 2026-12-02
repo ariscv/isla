@@ -1,5 +1,8 @@
 //! 名字编号保持原样；不做编号重定位或 IR 函数语义复核。
-use crate::ir::{IRTypeInfo, Name, Symtab};
+use crate::{
+    bitvector::BV,
+    ir::{IRTypeInfo, Name, SharedState, Symtab},
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,6 +14,23 @@ pub struct NameEnvironment {
 }
 
 impl NameEnvironment {
+    /// 恢复缓存导出所需的符号表和枚举类型。
+    pub fn restore<B: BV>(&self) -> SharedState<'_, B> {
+        let mut shared = SharedState::empty(Symtab::from_raw_table(&self.symbols, &self.files));
+        for (name, text) in &self.mangled_names {
+            assert!(shared.symtab.mangled_names.insert(*name, text.as_str()).is_none());
+        }
+        for (name, members) in &self.enums {
+            let values = members.iter().map(|(member, _)| *member).collect();
+            assert!(shared.type_info.enums.insert(*name, values).is_none());
+            for (index, (member, _)) in members.iter().enumerate() {
+                assert!(shared.type_info.enum_members.insert(*member, (index, members.len(), *name)).is_none());
+            }
+        }
+        self.validate(&shared.symtab, &shared.type_info);
+        shared
+    }
+
     pub fn capture(symtab: &Symtab, types: &IRTypeInfo) -> Self {
         let (symbols, files) = symtab.to_raw_table();
         let mut mangled_names = symtab.mangled_names.iter().map(|(n, s)| (*n, s.to_string())).collect::<Vec<_>>();

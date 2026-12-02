@@ -1359,6 +1359,9 @@ pub struct SharedState<'ir, B> {
     /// 递归基例对应的形参及报告状态。
     pub(crate) recursive_controls:
         std::sync::Mutex<HashMap<Name, (Option<regions::loop_control::RecursiveControl>, bool)>>,
+    /// 各函数中参与寄存器选择的参数，以及全局寄存器引用向量的静态长度。
+    pub(crate) register_indices: std::sync::OnceLock<HashMap<Name, regions::loop_control::IndexParameters>>,
+    pub(crate) register_banks: HashMap<Name, usize>,
     /// 可选执行统计；不随路径快照复制。
     pub execution_stats: std::sync::Arc<crate::executor::stats::ExecutionStats>,
     /// A map from function identifers to function bodies and parameter lists
@@ -1471,6 +1474,8 @@ impl<'ir, B: BV> SharedState<'ir, B> {
         SharedState {
             function_regions: std::sync::Mutex::new(HashMap::new()),
             recursive_controls: std::sync::Mutex::new(HashMap::new()),
+            register_indices: Default::default(),
+            register_banks: HashMap::new(),
             execution_stats: std::sync::Arc::new(crate::executor::stats::ExecutionStats::default()),
             functions: HashMap::default(),
             externs: HashMap::default(),
@@ -1512,11 +1517,20 @@ impl<'ir, B: BV> SharedState<'ir, B> {
         let mut functions: HashMap<Name, FnDecl<'ir, B>> = HashMap::new();
         let mut externs: HashMap<Name, ExternDecl<'ir>> = HashMap::new();
         let mut registers: HashMap<Name, Ty<Name>> = HashMap::new();
+        let mut register_banks = HashMap::new();
 
         for def in defs {
             match def {
                 Def::Val(f, arg_tys, ret_ty) => {
                     vals.insert(f, (arg_tys, ret_ty));
+                }
+
+                Def::Let(bindings, _) => {
+                    for (name, ty) in bindings {
+                        if let Some(count) = regions::loop_control::bank_size(ty) {
+                            register_banks.insert(*name, count);
+                        }
+                    }
                 }
 
                 Def::Fn(f, args, body) => match vals.get(f) {
@@ -1543,6 +1557,8 @@ impl<'ir, B: BV> SharedState<'ir, B> {
         SharedState {
             function_regions: std::sync::Mutex::new(HashMap::new()),
             recursive_controls: std::sync::Mutex::new(HashMap::new()),
+            register_indices: Default::default(),
+            register_banks,
             execution_stats: std::sync::Arc::new(crate::executor::stats::ExecutionStats::default()),
             functions,
             externs,

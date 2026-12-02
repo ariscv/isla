@@ -67,7 +67,7 @@ fn materialized<B: BV>(value: &Val<B>, model: &mut Model<B>, shared: &SharedStat
         Val::Symbolic(_) | Val::MixedBits(_) => {
             let value = model.get_exp(&smt_value(value, SourceLoc::unknown())?)?.unwrap_exp();
             Ok(match value {
-                Exp::Bits(bits) => {
+                Exp::Bits(ref bits) => {
                     json!({"bits":bits.iter().rev().map(|bit|if *bit {'1'} else {'0'}).collect::<String>()})
                 }
                 Exp::Bits64(bits) => concrete_bits(bits),

@@ -524,7 +524,7 @@ fn materialize_le_bytes<B: BV>(val: &Val<B>, model: &mut Model<'_, B>) -> Result
     match val {
         Val::Symbolic(sym) => match model.get_var(*sym)? {
             ModelVal::Exp(Exp::Bits64(bv)) => Ok(bv.to_le_bytes()),
-            ModelVal::Exp(Exp::Bits(bits)) => Ok(le_bytes_from_bits(&bits)),
+            ModelVal::Exp(Exp::Bits(ref bits)) => Ok(le_bytes_from_bits(bits)),
             _ => Err(invalid()),
         },
         Val::Bits(bv) => Ok(bv.to_le_bytes()),
@@ -543,7 +543,7 @@ fn materialize_le_bytes<B: BV>(val: &Val<B>, model: &mut Model<'_, B>) -> Result
                                 bits.push(bv.slice(index, 1).expect("模型位串索引必须有效").lower_u64() == 1);
                             }
                         }
-                        ModelVal::Exp(Exp::Bits(part)) => bits.extend(part.iter().copied()),
+                        ModelVal::Exp(Exp::Bits(ref part)) => bits.extend(part.iter().copied()),
                         _ => return Err(invalid()),
                     },
                 }
@@ -5268,11 +5268,11 @@ mod tests {
         let candidate = bitvector_candidate(signature, 65);
         assert_eq!(model.get_var(bits).unwrap().unwrap_exp(), candidate);
 
-        let isla_lib::smt::smtlib::Exp::Bits(candidate_bits) = candidate else {
+        let isla_lib::smt::smtlib::Exp::Bits(candidate_bits) = &candidate else {
             panic!("65 位候选必须使用 isla_lib::ir::Exp::Bits 表示")
         };
         let mut expected = B129::zeros(65);
-        for (index, bit) in candidate_bits.into_iter().enumerate() {
+        for (index, bit) in candidate_bits.iter().copied().enumerate() {
             if bit {
                 expected = expected.set_slice(index as u32, B129::BIT_ONE);
             }
