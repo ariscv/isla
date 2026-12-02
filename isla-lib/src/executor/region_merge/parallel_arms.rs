@@ -126,7 +126,7 @@ fn run_b<'ir, B: BV>(
     if state.stopping() {
         return Err(ExecError::ProgramStopped);
     }
-    let ArmJob { cost, checkpoint, options, mut base, pc, guard, task, mut fraction, timeout, info } = job;
+    let ArmJob { slice, cost, checkpoint, options, mut base, pc, guard, task, mut fraction, timeout, info } = job;
     let memory_task = stats::memory_stats::enabled().then(|| stats::memory_stats::begin_task(task.as_usize()));
     let _ = &memory_task;
     base.path_timing.start_active();
@@ -160,9 +160,16 @@ fn run_b<'ir, B: BV>(
         let entry_depth = execution.entry_depth;
         let outer_region = execution.region.clone();
         let owner = solver.new_logical_arm(None);
+        let mut frame = if slice.is_some() {
+            let mut frame = base.clone();
+            frame.region_arm = Some(owner);
+            cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap().arm = Some(owner);
+            frame
+        } else {
+            branch_arm(&base, pc, guard.clone(), owner)
+        };
         let tx = solver.start_transaction_with_guard(Some(guard.clone()));
-        let mut frame = branch_arm(&base, pc, guard.clone(), owner);
-        if frame.execution_limit_state.has_staged_jump_fork() {
+        if slice.is_none() && frame.execution_limit_state.has_staged_jump_fork() {
             cost::make_mut(&mut frame.execution_limit_state).consume_jump_fork(false);
         }
         let result = solver.with_logical_arm(owner, |solver| {
@@ -177,7 +184,8 @@ fn run_b<'ir, B: BV>(
                 state,
                 shared,
                 solver,
-                false,
+                slice.is_some(),
+                &[],
                 tx,
                 info,
             )
@@ -214,6 +222,11 @@ fn run_b<'ir, B: BV>(
                     RegionPoint::Instruction(join) => frame.pc == join,
                     RegionPoint::FunctionExit => matches!(frame.instrs.get(frame.pc), Some(Instr::End)),
                 };
+            let at_join = at_join
+                || (slice.is_some()
+                    && outer
+                        .continuation_pc
+                        .is_some_and(|pause| pause.at(frame.function_name, frame.backtrace.len(), frame.pc)));
             let returned_to_caller = match (&base.stack_call, &frame.stack_call) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -251,7 +264,7 @@ fn run_b<'ir, B: BV>(
             errors,
             dead,
             region,
-            arm: ArmPath::new(vec![1]),
+            arm: ArmPath::new(vec![slice.map_or(1, |(index, _)| index)]),
             symbols: start..solver.next_join_symbol(),
             scalar_layouts: solver.export_scalar_layouts(start),
             suffix,
@@ -260,7 +273,8 @@ fn run_b<'ir, B: BV>(
             timing,
         }))
     };
-    let result = if solver.defer_region_checks() { solver.with_deferred_region_queries(run) } else { run(solver) };
+    let deferred = slice.map_or_else(|| solver.defer_region_checks(), |(_, deferred)| deferred);
+    let result = if deferred { solver.with_deferred_region_queries(run) } else { run(solver) };
     let body = body.map(|timer| timer.elapsed());
     let teardown = cost.as_ref().map(|_| ArmCpu::start());
     solver.rollback_transaction(root);
@@ -440,11 +454,18 @@ pub(in crate::executor) fn execute_job<'ir, B: BV>(
     }
     let prior_smt = RestoreSmt(crate::smt::path_smt_stats());
 
+    let slice = job.slice;
     let result = before_claim.and_then(|()| {
         #[cfg(test)]
         cell.observe_id(state, "claim")?;
         region_arm::observe(state, "worker_claimed")?;
+        if let Some((index, _)) = slice {
+            loop_control::observe_slice("claim", index, tid, state)?;
+        }
         let packet = run_b(job, replay, startup, tid, cell.cancelled.clone(), scheduler, stop, state, shared)?;
+        if let Some((index, _)) = slice {
+            loop_control::observe_slice("ready", index, tid, state)?;
+        }
         region_arm::observe(state, "before_delivery")?;
         Ok(packet)
     });
@@ -452,6 +473,10 @@ pub(in crate::executor) fn execute_job<'ir, B: BV>(
     drop(prior_smt);
     let failed = result.is_err();
     cell.deliver(result);
+    #[cfg(test)]
+    if let Some((index, _)) = slice {
+        loop_control::observe_slice("delivered", index, tid, state).expect("交付后观察点不可失败");
+    }
     cleanup.error = None;
     drop(cleanup);
     region_arm::observe(state, if failed { "failed" } else { "delivered" }).expect("交付后观察点不可失败");
@@ -467,38 +492,72 @@ pub(super) fn with_worker<'ir, B: BV, T>(
     job: ArmJob<'ir, B>,
     local: impl FnOnce(Option<&ArmCell<'ir, B>>) -> Result<T, ExecError>,
 ) -> Result<T, ExecError> {
-    let cell = Arc::new(JoinCell::new());
-    let work =
-        QueuedArm { job, cell: cell.clone(), failure: failure.clone(), parent_attempt: diagnostics::root_attempt() };
-    struct WaitForWorker<'a, T>(&'a JoinCell<T>);
-    impl<T> Drop for WaitForWorker<'_, T> {
+    with_slice_workers(vec![((), slot, job)], scheduler, state, stop, shared, Some(failure), |cells| {
+        local(Some(&cells[0].1))
+    })
+}
+
+pub(super) fn with_slice_workers<'ir, B: BV, T, K>(
+    jobs: Vec<(K, Option<ThreadSlot<'_>>, ArmJob<'ir, B>)>,
+    scheduler: Option<Scheduler<'_, 'ir, B>>,
+    state: &TaskState<B>,
+    stop: Option<&StopConditions>,
+    shared: &SharedState<'ir, B>,
+    failure: Option<ExecError>,
+    local: impl FnOnce(&[(K, Arc<ArmCell<'ir, B>>)]) -> Result<T, ExecError>,
+) -> Result<T, ExecError> {
+    if jobs.is_empty() {
+        return local(&[]);
+    }
+    let failure = failure.expect("派单需要撤回原因");
+    let scheduler = scheduler.expect("调度远端臂必须有任务队列");
+    struct Batch<'a, 'ir, B: BV, K> {
+        cells: Vec<(K, Arc<ArmCell<'ir, B>>)>,
+        scheduler: Scheduler<'a, 'ir, B>,
+        failure: ExecError,
+    }
+    impl<B: BV, K> Drop for Batch<'_, '_, B, K> {
         fn drop(&mut self) {
-            self.0.wait_for_worker();
+            for (_, cell) in &self.cells {
+                cell.cancel(self.failure.clone());
+            }
+            self.scheduler.queue.wake();
+            for (_, cell) in &self.cells {
+                self.scheduler.queue.retire(cell);
+            }
+            for (_, cell) in &self.cells {
+                cell.wait_for_worker();
+            }
         }
     }
     std::thread::scope(|scope| {
-        let _wait = WaitForWorker(&cell);
-        let cleanup = CancelOnDrop { cell: &cell, scheduler, error: Some(failure) };
-        let scheduler = scheduler.expect("调度远端臂必须有任务队列");
-        if let Some(mut slot) = slot {
-            if let Some(work) = scheduler.threads.enqueue_reserved(work, &mut slot) {
-                // 只供直接构造 ForkSink 的定向测试使用。
-                scope.spawn(move || {
-                    let startup = work.job.cost.as_ref().map(|_| ArmCpu::start());
-                    let ctx = arm_context(work.job.options);
-                    let mut replay = ArmReplay::new(&ctx);
-                    let startup = startup.map_or(Duration::ZERO, |timer| timer.elapsed());
-                    execute_job(work, &mut replay, startup, slot.tid, Some(scheduler), state, stop, shared);
-                    drop(slot);
-                });
+        let mut batch = Batch { cells: Vec::with_capacity(jobs.len()), scheduler, failure };
+        for (key, slot, job) in jobs {
+            let cell = Arc::new(JoinCell::new());
+            let work = QueuedArm {
+                job,
+                cell: cell.clone(),
+                failure: batch.failure.clone(),
+                parent_attempt: diagnostics::root_attempt(),
+            };
+            batch.cells.push((key, cell));
+            if let Some(mut slot) = slot {
+                if let Some(work) = scheduler.threads.enqueue_reserved(work, &mut slot) {
+                    // 定向测试直接提供名额，生产队列由既有线程池领取。
+                    scope.spawn(move || {
+                        let startup = work.job.cost.as_ref().map(|_| ArmCpu::start());
+                        let ctx = arm_context(work.job.options);
+                        let mut replay = ArmReplay::new(&ctx);
+                        let startup = startup.map_or(Duration::ZERO, |timer| timer.elapsed());
+                        execute_job(work, &mut replay, startup, slot.tid, Some(scheduler), state, stop, shared);
+                        drop(slot);
+                    });
+                }
+            } else {
+                scheduler.queue.enqueue(work);
             }
-        } else {
-            scheduler.queue.enqueue(work);
         }
-        let result = local(Some(cell.as_ref()));
-        drop(cleanup);
-        scheduler.queue.retire(&cell);
-        result
+        local(&batch.cells)
     })
 }
 
@@ -512,6 +571,33 @@ pub(super) enum Received<'ir, B> {
     Retry,
     Dead,
     Arrived(Vec<LocalFrame<'ir, B>>),
+}
+
+pub(super) fn receive_slice<'ir, 'task, B: BV>(
+    cells: loop_control::SliceCells<'_, 'ir, B>,
+    frame: &mut LocalFrame<'ir, B>,
+    state: &'task TaskState<B>,
+    solver: &mut Solver<B>,
+    sink: &(impl ForkSink<'ir, 'task, B> + ?Sized),
+    tid: usize,
+    stop: Option<&'task StopConditions>,
+    shared: &SharedState<'ir, B>,
+) -> Result<Received<'ir, B>, ExecError> {
+    let Some((entry, cell)) =
+        frame.loop_control_retry.as_ref().and_then(|retry| cells.iter().find(|(entry, _)| retry.same_singleton(entry)))
+    else {
+        return Ok(Received::Retry);
+    };
+    let initial = frame.local_state.clone();
+    let cost =
+        state.execution_limits.as_ref().filter(|limits| limits.parallel.arm_cost_ratio_percent != 0).map(|_| {
+            state.arm_costs.site(frame.function_name, frame.region_execution.as_ref().unwrap().region.branch_pc)
+        });
+    let result = receive(cell, &initial, &[], frame, state, solver, sink, tid, stop, shared, cost.as_deref())?;
+    if !matches!(result, Received::Retry) {
+        loop_control::observe_slice("import", entry.singleton_index(), tid, state).expect("成功导入后的观察点不可失败");
+    }
+    Ok(result)
 }
 
 pub(super) fn receive<'ir, 'task, B: BV>(

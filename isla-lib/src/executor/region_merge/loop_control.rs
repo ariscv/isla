@@ -328,6 +328,21 @@ pub(in crate::executor) struct Retry<B> {
 }
 
 impl<B: BV> Retry<B> {
+    pub(super) fn singleton_index(&self) -> usize {
+        let Candidates::Finite { range, .. } = &self.candidates else { unreachable!() };
+        assert_eq!(range.len(), 1);
+        range.start
+    }
+
+    pub(super) fn same_singleton(&self, other: &Self) -> bool {
+        match (&self.candidates, &other.candidates) {
+            (Candidates::Finite { values, range }, Candidates::Finite { values: other_values, range: other_range }) => {
+                range.len() == 1 && range == other_range && Arc::ptr_eq(values, other_values)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn exit_slices<'ctx>(&self, solver: &Solver<'ctx, B>) -> Vec<LoopExitSlice<'ctx>> {
         match &self.candidates {
             Candidates::Finite { values, range } if self.is_local() && range.len() > 1 => {
@@ -427,6 +442,141 @@ impl<B: BV> Retry<B> {
 
 pub(super) fn select_arm<B: BV>(arm: &mut LocalFrame<B>, side: usize) {
     arm.loop_control_retry.as_mut().unwrap().candidates.restrict(side == 0);
+}
+
+pub(super) fn observe_slice<B>(point: &str, index: usize, tid: usize, state: &TaskState<B>) -> Result<(), ExecError> {
+    #[cfg(test)]
+    if let Some(hook) = &state.arm_test_hook {
+        hook(&format!("slice/{point}/{index}"))?;
+    }
+    let _ = state;
+    if crate::config::RegionOptions::current().progress || diagnostics::detail_enabled() {
+        eprintln!(
+            "{}",
+            serde_json::json!({"kind":"loop_slice_worker", "action":point, "index":index, "worker":tid,
+            "unix_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()})
+        );
+    }
+    Ok(())
+}
+
+pub(super) type SliceCells<'a, 'ir, B> = &'a [(Retry<B>, Arc<parallel_arms::ArmCell<'ir, B>>)];
+
+/// 批内共享入口快照，现场生成的逻辑臂在接收时绑定。
+pub(super) fn slice_jobs<'a, 'ir: 'a, 'task, B: BV>(
+    arm: &LocalFrame<'ir, B>,
+    first_split: Option<(&Retry<B>, usize, &smtlib::Exp<Sym>)>,
+    sink: &'a (impl ForkSink<'ir, 'task, B> + ?Sized),
+    state: &TaskState<B>,
+    solver: &mut Solver<B>,
+    task: TaskId,
+    fraction: &Fraction,
+    timeout: PathTimeout,
+    info: SourceLoc,
+) -> Vec<(Retry<B>, Option<region_arm::ThreadSlot<'a>>, region_arm::ArmJob<'ir, B>)> {
+    let remaining = match first_split {
+        Some((retry, _, _)) => retry,
+        None => {
+            let [first, rest] = arm.region_arrivals.as_slice() else { return Vec::new() };
+            let (Some(first), Some(rest)) = (&first.loop_control_retry, &rest.loop_control_retry) else {
+                return Vec::new();
+            };
+            if !matches!((&first.candidates, &rest.candidates),
+                (Candidates::Finite {values: a, range: x}, Candidates::Finite {values: b, range: y})
+                if Arc::ptr_eq(a,b) && x.len() == 1 && x.end == y.start)
+            {
+                return Vec::new();
+            }
+            rest
+        }
+    };
+    let Candidates::Finite { range, .. } = &remaining.candidates else { return Vec::new() };
+    let range = range.start + usize::from(first_split.is_some())..range.end;
+    if range.is_empty() {
+        return Vec::new();
+    }
+    let Some(limits) = &state.execution_limits else { return Vec::new() };
+    let execution = arm.region_execution.as_ref().unwrap();
+    if state.reverse_region_ready
+        || !limits.can_schedule_slices()
+        || state.region_step_budget().is_some()
+        || execution.remote_cancel.is_some()
+        || execution.remaining.is_some()
+        || execution.additional_fragments.is_some()
+        || execution.mode != MergeMode::Adaptive
+        || state.stopping()
+    {
+        return Vec::new();
+    }
+    let Some(scheduler) = sink.arm_scheduler() else { return Vec::new() };
+    let percent = limits.parallel.arm_cost_ratio_percent;
+    let cost = (percent != 0).then(|| state.arm_costs.site(arm.function_name, execution.region.branch_pc));
+    if cost.as_ref().is_some_and(|cost| !cost.admits(percent)) {
+        return Vec::new();
+    }
+    let mut jobs = Vec::new();
+    let mut rest = None;
+    let mut checkpoint = None;
+    let dispatch = cost.as_ref().map(|_| super::super::arm_cost::ArmCpu::start());
+    for index in range.clone() {
+        let Some(slot) = scheduler.threads.reserve() else { break };
+        let (parent, rest) = rest.get_or_insert_with(|| {
+            let parent =
+                arm.region_arm.or_else(|| solver.current_logical_arm()).unwrap_or_else(|| solver.new_logical_arm(None));
+            let frame = if let Some((retry, pc, guard)) = first_split {
+                let mut frame = branch_arm(arm, pc, guard.clone(), parent);
+                frame.loop_control_retry = Some(retry.clone());
+                select_arm(&mut frame, 1);
+                if frame.execution_limit_state.has_staged_jump_fork() {
+                    cost::make_mut(&mut frame.execution_limit_state).consume_jump_fork(false);
+                }
+                frame
+            } else {
+                arm.region_arrivals[1].clone()
+            };
+            (parent, frame)
+        });
+        let selected = if index + 1 == range.end {
+            rest.clone()
+        } else {
+            let retry = rest.loop_control_retry.as_ref().unwrap();
+            let guard = retry.candidates.guard();
+            let remainder = retry.remainder_guard().unwrap_or_else(|| Not(Box::new(guard.clone())));
+            let mut selected = branch_arm(rest, rest.pc, guard, *parent);
+            select_arm(&mut selected, 0);
+            *rest = branch_arm(rest, rest.pc, remainder, *parent);
+            select_arm(rest, 1);
+            selected
+        };
+        let key = selected.loop_control_retry.as_ref().unwrap().clone();
+        let guard = selected.local_state.speculative_access.as_ref().unwrap().guard.clone().unwrap();
+        let mut base = selected;
+        base.region_execution.as_mut().unwrap().verified_prefix = None;
+        base.path_timing = super::super::path_timing::PathTiming::from_snapshot(arm.path_timing.fork_snapshot());
+        let checkpoint = checkpoint
+            .get_or_insert_with(|| solver.with_logical_arm(*parent, region_arm::capture_arm_entry_checkpoint))
+            .clone();
+        let job = region_arm::ArmJob {
+            slice: Some((index, solver.region_queries_deferred())),
+            pc: base.pc,
+            base,
+            cost: cost.clone(),
+            checkpoint,
+            options: solver.arm_context_options(),
+            guard,
+            task,
+            fraction: fraction.clone(),
+            timeout,
+            info,
+        };
+        jobs.push((key, Some(slot), job));
+    }
+    if let (Some(cost), Some(timer)) = (cost, dispatch) {
+        if !jobs.is_empty() {
+            super::super::arm_cost::ArmCost::sample(&cost.dispatch, timer.elapsed());
+        }
+    }
+    jobs
 }
 
 fn install_choices<B: BV>(frame: &mut LocalFrame<B>, candidate: &Candidate<B>) {
@@ -588,7 +738,8 @@ pub(in crate::executor) fn resume<B: BV>(
                 "{}",
                 serde_json::json!({
                     "kind":"loop_control_fragment", "function":zencode::decode(shared.symtab.to_str(frame.function_name)),
-                    "pc":frame.pc, "location":retry.info, "value":format!("{:?}", selected.value)
+                    "pc":frame.pc, "location":retry.info, "value":format!("{:?}", selected.value),
+                    "unix_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
                 })
             );
         }
@@ -688,7 +839,7 @@ pub(super) fn resumes_loop_body<B: BV>(frame: &LocalFrame<B>) -> bool {
 pub(in crate::executor) fn abbreviate_back_edge<B: BV>(frame: &mut LocalFrame<B>, solver: &mut Solver<B>) -> bool {
     let Some(execution) = &frame.region_execution else { return false };
     let Some(slice) = execution.local_control_slice else { return false };
-    if execution.remote_cancel.is_some() || !resumes_loop_body(frame) {
+    if !resumes_loop_body(frame) {
         return false;
     }
     let access = frame.local_state.speculative_access.as_ref().unwrap();

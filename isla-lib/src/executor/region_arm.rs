@@ -53,6 +53,8 @@ pub(super) struct Scheduler<'a, 'ir, B: BV> {
 }
 
 pub(super) struct ArmJob<'ir, B: BV> {
+    /// 已选定的循环片使用预先分支的帧和实际消费者查询模式。
+    pub slice: Option<(usize, bool)>,
     pub cost: Option<Arc<super::arm_cost::ArmCost>>,
     pub checkpoint: Checkpoint<B>,
     pub options: (crate::smt::SolverOptions, bool),

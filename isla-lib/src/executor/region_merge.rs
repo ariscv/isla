@@ -1861,9 +1861,32 @@ fn advance_region_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     shared: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
     consumer: bool,
+    prepared: loop_control::SliceCells<'_, 'ir, B>,
     tx: crate::smt::SolverTransaction,
     info: SourceLoc,
 ) -> Result<bool, ExecError> {
+    if !prepared.is_empty() {
+        match parallel_arms::receive_slice(prepared, arm, state, solver, sink, tid, stop, shared) {
+            Ok(parallel_arms::Received::Dead) => {
+                solver.commit_dead_transaction();
+                return Ok(false);
+            }
+            Ok(parallel_arms::Received::Arrived(mut arrivals)) => {
+                solver.commit_transaction();
+                if arrivals.len() == 1 {
+                    *arm = arrivals.pop().unwrap();
+                } else {
+                    arm.region_arrivals = arrivals;
+                }
+                return Ok(true);
+            }
+            Err(error) => {
+                solver.rollback_transaction(tx);
+                return Err(error);
+            }
+            Ok(parallel_arms::Received::Retry) => (),
+        }
+    }
     if let Some(alive) =
         advance_arm(tid, task_id, fraction, timeout, stop, sink, arm, state, shared, solver, consumer, tx, info)?
     {
@@ -1874,154 +1897,187 @@ fn advance_region_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         solver.commit_transaction();
         return Ok(true);
     }
-    // 本臂已经分成互斥片段；分别关闭，不把任何一个临时条件留在主求解器上。
-    let execution = arm.region_execution.as_ref().unwrap();
-    let order = (!consumer
-        && !execution.region.has_back_edge
-        && arm.backtrace.len() == execution.entry_depth
-        && execution.remote_cancel.is_none()
-        && state.pc_limit.is_none()
-        && execution.mode == MergeMode::Adaptive)
-        .then(|| {
-            let limits = state.execution_limits.as_ref().unwrap();
-            let summaries = state.effect_summaries(shared);
-            with_function_regions(arm, shared, summaries, limits.region_loop_analysis, |analysis| {
-                WaveOrder::new(&execution.region, analysis.cfg())
-            })
-        })
-        .flatten()
-        .map(Arc::new);
-    type Work<'ir, B> = (Vec<usize>, LocalFrame<'ir, B>, bool);
-    let depth = execution.entry_depth;
-    let location = |frame: &LocalFrame<'ir, B>| (frame.function_name, frame.backtrace.len(), frame.pc);
-    let rank = |(_, frame, _): &Work<'ir, B>| {
-        order
-            .as_ref()
-            .and_then(|order| (frame.backtrace.len() == depth).then(|| order.rank(frame.pc)).flatten())
-            .unwrap_or(0)
-    };
-    let mut pending =
-        if order.is_some() { ReadyFragments::Wave(Default::default()) } else { ReadyFragments::new(state) };
-    let first_site = location(arm);
-    pending.extend_ranked(
-        std::mem::take(&mut arm.region_arrivals).into_iter().enumerate().map(|(index, frame)| {
-            let forward = location(&frame) != first_site;
-            (vec![index], frame, forward)
-        }),
-        rank,
-    );
-    let mut reached = Vec::new();
-    let live_forks = stats::merge_timing::LiveForks::start();
-    'waves: loop {
-        let (mut wave, position) = pending.next_wave();
-        if wave.is_empty() {
-            break;
-        }
-        if position.is_some_and(|(rank, _)| rank != 0) && wave.len() > 1 && wave.iter().all(|part| part.2) {
-            wave.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            let (branches, frames): (Vec<_>, Vec<_>) =
-                wave.into_iter().map(|(branch, frame, _)| (branch, frame)).unzip();
-            let result = merge_same_pc(frames, arm, state, shared, solver, info);
-            wave = match result {
-                Ok(frames) => branches.into_iter().zip(frames).map(|(branch, frame)| (branch, frame, true)).collect(),
-                Err(error) => {
-                    solver.rollback_transaction(tx);
-                    return Err(error);
-                }
-            };
-        }
-        // 不可合的同 PC 成员各走至少一条指令。单成员只赶到下一个仍有人等待的拓扑位置。
-        let minimum = position.and_then(|(rank, next)| match (rank, wave.len()) {
-            (0, 2..) => Some(1),
-            (_, 2..) => Some(rank + 1),
-            _ => next,
-        });
-        let mut wave = wave.into_iter();
-        while let Some((branch, mut fragment, _)) = wave.next() {
-            live_forks.set(wave.len() + pending.len() + reached.len());
-            fragment.region_execution.as_mut().unwrap().wave_stop =
-                minimum.map(|minimum| WaveStop { order: order.as_ref().unwrap().clone(), minimum, reached: false });
-            let owner = fragment.region_arm.expect("独立片段必须拥有逻辑臂");
-            let guard = fragment.local_state.speculative_access.as_ref().unwrap().guard.clone().unwrap();
-            let part_tx = solver.start_transaction_with_guard(Some(guard));
-            if loop_control::resumes_loop_body(&fragment) {
-                solver.mark_refutation_start();
-            }
-            let outcome = solver.with_logical_arm(owner, |solver| {
-                let step = advance_arm(
-                    tid,
-                    task_id,
-                    fraction,
-                    timeout,
-                    stop,
-                    sink,
-                    &mut fragment,
-                    state,
-                    shared,
-                    solver,
-                    consumer,
-                    part_tx,
-                    info,
-                )?;
-                if step.is_none() {
-                    solver.commit_transaction();
-                }
-                Ok(step)
-            });
-            let mut cut = false;
-            match outcome {
-                Ok(Some(true)) => {
-                    cut = prefix_commit::is_cut(&fragment);
-                    if fragment.region_execution.as_mut().unwrap().wave_stop.take().is_some_and(|stop| stop.reached) {
-                        pending.extend_ranked(std::iter::once((branch, fragment, true)), rank);
-                    } else {
-                        reached.push((branch, fragment));
-                    }
-                }
-                Ok(Some(false)) => solver.discard_logical_arm_effects(owner),
-                Ok(None) => {
-                    cut = fragment.region_arrivals.iter().any(prefix_commit::is_cut);
-                    let split_site = location(&fragment);
-                    let children = fragment.region_arrivals.into_iter().enumerate().map(|(index, mut frame)| {
-                        let mut path = branch.clone();
-                        path.push(index);
-                        frame.region_execution.as_mut().unwrap().wave_stop = None;
-                        let forward = location(&frame) != split_site;
-                        (path, frame, forward)
-                    });
-                    if cut {
-                        reached.extend(children.map(|(branch, frame, _)| (branch, frame)));
-                    } else {
-                        pending.extend_ranked(children, rank);
-                    }
-                }
-                Err(error) => {
-                    solver.rollback_transaction(tx);
-                    return Err(error);
-                }
-            }
-            if cut {
-                reached.extend(wave.map(|(branch, frame, _)| (branch, frame)));
-                while let Some((branch, frame, _)) = pending.pop() {
-                    reached.push((branch, frame));
-                }
-                break 'waves;
-            }
-        }
-    }
-    if reached.is_empty() {
-        solver.commit_dead_transaction();
-        return Ok(false);
-    }
-    solver.commit_transaction();
-    if reached.len() == 1 {
-        *arm = reached.pop().unwrap().1;
+    let jobs = if consumer && prepared.is_empty() {
+        loop_control::slice_jobs(arm, None, sink, state, solver, task_id, fraction, timeout, info)
     } else {
-        // 汇合用逻辑臂顺序，不能让调度产生不同的 ITE 折叠或历史父子关系。
-        reached.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-        arm.region_arrivals = reached.into_iter().map(|(_, frame)| frame).collect();
-    }
-    Ok(true)
+        Vec::new()
+    };
+    let failure = (!jobs.is_empty()).then(|| reject(arm, SpeculativeRejectReason::IncompatibleState));
+    parallel_arms::with_slice_workers(jobs, sink.arm_scheduler(), state, stop, shared, failure, |cold| {
+        let cells = if prepared.is_empty() { cold } else { prepared };
+        // 本臂已经分成互斥片段；分别关闭，不把任何一个临时条件留在主求解器上。
+        let execution = arm.region_execution.as_ref().unwrap();
+        let order = (!consumer
+            && !execution.region.has_back_edge
+            && arm.backtrace.len() == execution.entry_depth
+            && execution.remote_cancel.is_none()
+            && state.pc_limit.is_none()
+            && execution.mode == MergeMode::Adaptive)
+            .then(|| {
+                let limits = state.execution_limits.as_ref().unwrap();
+                let summaries = state.effect_summaries(shared);
+                with_function_regions(arm, shared, summaries, limits.region_loop_analysis, |analysis| {
+                    WaveOrder::new(&execution.region, analysis.cfg())
+                })
+            })
+            .flatten()
+            .map(Arc::new);
+        type Work<'ir, B> = (Vec<usize>, LocalFrame<'ir, B>, bool);
+        let depth = execution.entry_depth;
+        let location = |frame: &LocalFrame<'ir, B>| (frame.function_name, frame.backtrace.len(), frame.pc);
+        let rank = |(_, frame, _): &Work<'ir, B>| {
+            order
+                .as_ref()
+                .and_then(|order| (frame.backtrace.len() == depth).then(|| order.rank(frame.pc)).flatten())
+                .unwrap_or(0)
+        };
+        let mut pending =
+            if order.is_some() { ReadyFragments::Wave(Default::default()) } else { ReadyFragments::new(state) };
+        let first_site = location(arm);
+        pending.extend_ranked(
+            std::mem::take(&mut arm.region_arrivals).into_iter().enumerate().map(|(index, frame)| {
+                let forward = location(&frame) != first_site;
+                (vec![index], frame, forward)
+            }),
+            rank,
+        );
+        let mut reached = Vec::new();
+        let live_forks = stats::merge_timing::LiveForks::start();
+        'waves: loop {
+            let (mut wave, position) = pending.next_wave();
+            if wave.is_empty() {
+                break;
+            }
+            if position.is_some_and(|(rank, _)| rank != 0) && wave.len() > 1 && wave.iter().all(|part| part.2) {
+                wave.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                let (branches, frames): (Vec<_>, Vec<_>) =
+                    wave.into_iter().map(|(branch, frame, _)| (branch, frame)).unzip();
+                let result = merge_same_pc(frames, arm, state, shared, solver, info);
+                wave = match result {
+                    Ok(frames) => {
+                        branches.into_iter().zip(frames).map(|(branch, frame)| (branch, frame, true)).collect()
+                    }
+                    Err(error) => {
+                        solver.rollback_transaction(tx);
+                        return Err(error);
+                    }
+                };
+            }
+            // 不可合的同 PC 成员各走至少一条指令。单成员只赶到下一个仍有人等待的拓扑位置。
+            let minimum = position.and_then(|(rank, next)| match (rank, wave.len()) {
+                (0, 2..) => Some(1),
+                (_, 2..) => Some(rank + 1),
+                _ => next,
+            });
+            let mut wave = wave.into_iter();
+            while let Some((branch, mut fragment, _)) = wave.next() {
+                live_forks.set(wave.len() + pending.len() + reached.len());
+                fragment.region_execution.as_mut().unwrap().wave_stop =
+                    minimum.map(|minimum| WaveStop { order: order.as_ref().unwrap().clone(), minimum, reached: false });
+                let owner = fragment.region_arm.expect("独立片段必须拥有逻辑臂");
+                let guard = fragment.local_state.speculative_access.as_ref().unwrap().guard.clone().unwrap();
+                if !cells.is_empty() {
+                    let received = solver.with_logical_arm(owner, |solver| {
+                        parallel_arms::receive_slice(cells, &mut fragment, state, solver, sink, tid, stop, shared)
+                    });
+                    match received {
+                        Ok(parallel_arms::Received::Dead) => continue,
+                        Ok(parallel_arms::Received::Arrived(arrivals)) => {
+                            reached.extend(arrivals.into_iter().enumerate().map(|(i, frame)| {
+                                let mut path = branch.clone();
+                                path.push(i);
+                                (path, frame)
+                            }));
+                            continue;
+                        }
+                        Ok(parallel_arms::Received::Retry) => (),
+                        Err(error) => {
+                            solver.rollback_transaction(tx);
+                            return Err(error);
+                        }
+                    }
+                }
+                let part_tx = solver.start_transaction_with_guard(Some(guard));
+                if loop_control::resumes_loop_body(&fragment) {
+                    solver.mark_refutation_start();
+                }
+                let outcome = solver.with_logical_arm(owner, |solver| {
+                    let step = advance_arm(
+                        tid,
+                        task_id,
+                        fraction,
+                        timeout,
+                        stop,
+                        sink,
+                        &mut fragment,
+                        state,
+                        shared,
+                        solver,
+                        consumer,
+                        part_tx,
+                        info,
+                    )?;
+                    if step.is_none() {
+                        solver.commit_transaction();
+                    }
+                    Ok(step)
+                });
+                let mut cut = false;
+                match outcome {
+                    Ok(Some(true)) => {
+                        cut = prefix_commit::is_cut(&fragment);
+                        if fragment.region_execution.as_mut().unwrap().wave_stop.take().is_some_and(|stop| stop.reached)
+                        {
+                            pending.extend_ranked(std::iter::once((branch, fragment, true)), rank);
+                        } else {
+                            reached.push((branch, fragment));
+                        }
+                    }
+                    Ok(Some(false)) => solver.discard_logical_arm_effects(owner),
+                    Ok(None) => {
+                        cut = fragment.region_arrivals.iter().any(prefix_commit::is_cut);
+                        let split_site = location(&fragment);
+                        let children = fragment.region_arrivals.into_iter().enumerate().map(|(index, mut frame)| {
+                            let mut path = branch.clone();
+                            path.push(index);
+                            frame.region_execution.as_mut().unwrap().wave_stop = None;
+                            let forward = location(&frame) != split_site;
+                            (path, frame, forward)
+                        });
+                        if cut {
+                            reached.extend(children.map(|(branch, frame, _)| (branch, frame)));
+                        } else {
+                            pending.extend_ranked(children, rank);
+                        }
+                    }
+                    Err(error) => {
+                        solver.rollback_transaction(tx);
+                        return Err(error);
+                    }
+                }
+                if cut {
+                    reached.extend(wave.map(|(branch, frame, _)| (branch, frame)));
+                    while let Some((branch, frame, _)) = pending.pop() {
+                        reached.push((branch, frame));
+                    }
+                    break 'waves;
+                }
+            }
+        }
+        if reached.is_empty() {
+            solver.commit_dead_transaction();
+            return Ok(false);
+        }
+        solver.commit_transaction();
+        if reached.len() == 1 {
+            *arm = reached.pop().unwrap().1;
+        } else {
+            // 汇合用逻辑臂顺序，不能让调度产生不同的 ITE 折叠或历史父子关系。
+            reached.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            arm.region_arrivals = reached.into_iter().map(|(_, frame)| frame).collect();
+        }
+        Ok(true)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2160,7 +2216,11 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     };
     let sides = if control_retry.as_ref().is_some_and(loop_control::Retry::single_iteration_group) { 1 } else { 2 };
     ready.extend(
-        [split_pc.unwrap_or(target), split_pc.unwrap_or(fallthrough)].into_iter().zip(guards).enumerate().take(sides),
+        [split_pc.unwrap_or(target), split_pc.unwrap_or(fallthrough)]
+            .into_iter()
+            .zip(guards.clone())
+            .enumerate()
+            .take(sides),
     );
     let live_forks = stats::merge_timing::LiveForks::start();
     let (cost, remote) = arm_task_entry
@@ -2174,6 +2234,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         remote_base.region_execution.as_mut().unwrap().verified_prefix = None;
         remote_base.path_timing = super::path_timing::PathTiming::from_snapshot(base.path_timing.fork_snapshot());
         let job = region_arm::ArmJob {
+            slice: None,
             cost: cost.clone(),
             checkpoint,
             options: solver.arm_context_options(),
@@ -2187,8 +2248,25 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         };
         (slot, job, reject(frame, SpeculativeRejectReason::IncompatibleState))
     });
+    let hot = control_retry.as_ref().filter(|_| sides == 2 && scheduler.is_some()).map_or_else(Vec::new, |retry| {
+        loop_control::slice_jobs(
+            &base,
+            Some((retry, split_pc.unwrap_or(fallthrough), &guards[1])),
+            sink,
+            state,
+            solver,
+            task_id,
+            fraction,
+            timeout,
+            info,
+        )
+    });
+    let hot_initial = (!hot.is_empty()).then(|| base.local_state.clone());
+    let failure = (!hot.is_empty()).then(|| reject(frame, SpeculativeRejectReason::IncompatibleState));
     let mut cut = false;
-    let mut local = |cell: Option<&parallel_arms::ArmCell<'ir, B>>| -> Result<(), ExecError> {
+    let mut local = |cell: Option<&parallel_arms::ArmCell<'ir, B>>,
+                     hot: loop_control::SliceCells<'_, 'ir, B>|
+     -> Result<(), ExecError> {
         while let Some((side, (pc, guard))) = ready.pop() {
             live_forks.set(if side == 0 { 1 } else { arms[0].len() });
             if side == 1 && !cut {
@@ -2252,11 +2330,29 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 let bound = if side == 0 { &values[..1] } else { &values[1..] };
                 solver.set_operand_bound(*sym, info, bound.to_vec());
             }
-            let sample = cost.as_ref().filter(|_| side == 1).map(|_| super::arm_cost::ArmCpu::start());
+            let slice_cost = (side == 0 && control_retry.is_some() && scheduler.is_some())
+                .then(|| {
+                    let limits = state.execution_limits.as_ref().unwrap();
+                    (limits.parallel.arm_cost_ratio_percent != 0)
+                        .then(|| state.arm_costs.site(base.function_name, region.branch_pc))
+                })
+                .flatten();
+            let sampled_cost = slice_cost.as_ref().or_else(|| cost.as_ref().filter(|_| side == 1));
+            let sample = sampled_cost.map(|_| super::arm_cost::ArmCpu::start());
             #[cfg(test)]
             if sample.is_some() {
                 region_arm::observe(state, "serial_body_sample").expect("采样观察点不可失败");
             }
+            let prepared = if side == 1 && hot_initial.as_ref().is_some_and(|old| Arc::ptr_eq(old, &base.local_state)) {
+                hot
+            } else {
+                if side == 1 {
+                    for (_, cell) in hot {
+                        cell.cancel(failure.as_ref().unwrap().clone());
+                    }
+                }
+                &[]
+            };
             let live = solver.with_logical_arm(owner, |solver| {
                 advance_region_arm(
                     tid,
@@ -2270,12 +2366,13 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     shared,
                     solver,
                     consumer.is_some(),
+                    prepared,
                     tx,
                     info,
                 )
             })?;
-            if let (Some(cost), Some(sample)) = (&cost, sample) {
-                if arm.region_arrivals.is_empty() && !prefix_commit::is_cut(&arm) {
+            if let (Some(cost), Some(sample)) = (sampled_cost, sample) {
+                if (arm.region_arrivals.is_empty() || slice_cost.is_some()) && !prefix_commit::is_cut(&arm) {
                     super::arm_cost::ArmCost::sample(&cost.body, sample.elapsed());
                 }
             }
@@ -2297,9 +2394,13 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         Ok(())
     };
     if let Some((slot, work, failure)) = job {
-        parallel_arms::with_worker(slot, scheduler, state, stop, shared, failure, work, local)?;
+        parallel_arms::with_worker(slot, scheduler, state, stop, shared, failure, work, |cell| local(cell, &[]))?;
+    } else if !hot.is_empty() {
+        parallel_arms::with_slice_workers(hot, scheduler, state, stop, shared, failure.clone(), |cells| {
+            local(None, cells)
+        })?;
     } else {
-        local(None)?;
+        local(None, &[])?;
     }
     if let Some(pc) = continuation.filter(|_| !cut) {
         cut = normal_continuation::resume(
@@ -3015,7 +3116,20 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         let tx = solver.start_transaction_with_guard(Some(guard));
         if solver.with_logical_arm(owner, |solver| {
             advance_region_arm(
-                tid, task_id, fraction, timeout, stop, sink, &mut arm, state, shared, solver, false, tx, work.info,
+                tid,
+                task_id,
+                fraction,
+                timeout,
+                stop,
+                sink,
+                &mut arm,
+                state,
+                shared,
+                solver,
+                false,
+                &[],
+                tx,
+                work.info,
             )
         })? {
             if !arm.region_arrivals.is_empty() {
@@ -3383,6 +3497,8 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         .as_ref()
         .filter(|_| deferred && solver.validates_candidates())
         .map_or_else(Vec::new, |retry| retry.exit_slices(solver));
+    let scheduled =
+        ScheduledErrors { errors: &pending_errors, scheduler: control.then(|| sink.arm_scheduler()).flatten() };
     let execute = |solver: &mut Solver<B>| {
         let output = execute_region(
             condition,
@@ -3399,7 +3515,7 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
             fraction,
             timeout,
             stop,
-            &pending_errors,
+            &scheduled,
             &mut candidate,
             state,
             shared,
