@@ -234,9 +234,12 @@ fn run_b<'ir, B: BV>(
             return Ok(None);
         }
         if dead {
-            // commit_dead_transaction 只留下 ¬g。新枚举或其它不可移交的后缀由 A 重跑。
-            if !matches!(suffix.as_slice(), [item] if item.guard.as_ref() == Some(&guard)
-                && matches!(&item.event, Event::Smt(smtlib::Def::Assert(smtlib::Exp::Not(inner)), ..) if **inner == guard))
+            // 死臂可以交付用于认证义务的 SMT 后缀，末尾仍须是排除正常域的 ¬g。
+            if !suffix.split_last().is_some_and(|(closed, prefix)| {
+                prefix.iter().all(|item| matches!(item.event, Event::Smt(..)))
+                    && closed.guard.as_ref() == Some(&guard)
+                    && matches!(&closed.event, Event::Smt(smtlib::Def::Assert(smtlib::Exp::Not(inner)), ..) if **inner == guard)
+            })
             {
                 return Ok(None);
             }
@@ -265,6 +268,7 @@ fn run_b<'ir, B: BV>(
             scalar_layouts: solver.export_scalar_layouts(start),
             suffix,
             deferred: solver.take_arm_assertions(),
+            filtered: solver.take_filtered_model_exceptions(),
             frame,
         }))
     };
@@ -607,6 +611,7 @@ pub(super) fn receive<'ir, 'task, B: BV>(
         ));
     }
     solver.import_arm_assertions(packet.deferred, &mut packet.suffix);
+    solver.import_filtered_model_exceptions(packet.filtered);
     solver.import_arm_suffix(owner, packet.suffix);
     if packet.dead {
         solver.discard_logical_arm_effects(owner);

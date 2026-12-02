@@ -3235,8 +3235,10 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         let before = filter_start.get(&site).copied().unwrap_or_default();
         let arms = counts.arms.checked_sub(before.arms).expect("批内模型异常臂过滤计数不能回退");
         let paths = counts.paths.checked_sub(before.paths).expect("批内模型异常路径过滤计数不能回退");
+        let unproven = counts.unproven_arms.checked_sub(before.unproven_arms).expect("批内未证过滤计数不能回退");
         if arms != 0 || paths != 0 {
             state.summary.filtered_model_exception_arms += arms;
+            state.summary.filtered_model_exception_unproven_arms += unproven;
             state.summary.filtered_model_exception_paths += paths;
             *state.summary.filtered_model_exception_sites.entry(site).or_default() += arms + paths;
         }
@@ -4513,11 +4515,13 @@ mod tests {
             assert_eq!(manifest["normal_paths"], 1);
             assert_eq!(manifest["model_exception_paths"], 0);
             assert_eq!(manifest["errors"]["filtered-model-exception-arms"], 1);
+            assert_eq!(manifest["errors"]["filtered-model-exception-unproven-arms"], 0);
             assert_eq!(manifest["completeness"], "filtered");
             assert_eq!(manifest["errors"]["filtered-model-exception-paths"], 0);
             let sites = serde_json::json!({"Error_internal_error: \"fixture.sail:42: internal\"": 1});
             assert_eq!(manifest["errors"]["filtered-model-exception-sites"], sites);
             assert_eq!(data["summary"]["filtered-model-exception-arms"], 1);
+            assert_eq!(data["summary"]["filtered-model-exception-unproven-arms"], 0);
             assert_eq!(data["summary"]["filtered-model-exception-sites"], sites);
             let scope = super::super::solve_summary::MODEL_EXCEPTION_FILTER_SCOPE;
             assert_eq!(manifest["errors"]["filtered-model-exception-scope"], scope);
@@ -4532,6 +4536,7 @@ mod tests {
             );
             let restored = loaded.filter_model_exceptions(&options.filter_model_exceptions, &shared).json();
             assert_eq!(restored["filtered-model-exception-arms"], 1);
+            assert_eq!(restored["filtered-model-exception-unproven-arms"], 0);
             assert_eq!(restored["filtered-model-exception-sites"], sites);
             assert_eq!(restored["filtered-model-exception-scope"], scope);
             std::fs::remove_dir_all(cache_dir).unwrap();
