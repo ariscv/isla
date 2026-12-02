@@ -569,19 +569,25 @@ impl<B: BV> Solver<'_, B> {
         let started = Instant::now();
         // 前序断言已经冻结到各自的bad定义中；此处仅重放定义和初始类型域。
         // 不再无条件加入所有正常结果断言，避免后续约束掩盖前面的错误。
-        let mut definitions: Vec<_> = self.transaction_events[state.event_start..]
+        let events = &self.transaction_events[state.event_start..];
+        let selected: Vec<_> = events
             .iter()
             .map(Arc::as_ref)
-            .filter(|event| matches!(event,Event::Smt(def,..) if !matches!(def,Def::Assert(_))))
-            .cloned()
+            .map(|event| matches!(event, Event::Smt(def, ..) if !matches!(def, Def::Assert(_))))
             .collect();
-        definitions.extend(
-            state.arm.input_facts.iter().cloned().map(|fact| Event::Smt(Def::Assert(fact), DefAttrs::default(), info)),
-        );
+        let projected = error_snapshot::SnapshotBlocks::default().project(events, &selected);
+        let facts = state
+            .arm
+            .input_facts
+            .iter()
+            .cloned()
+            .map(|fact| Event::Smt(Def::Assert(fact), DefAttrs::default(), info))
+            .collect();
         let diagnostic = crate::executor::stats::region_progress::enabled();
         let definition_nodes: usize = if diagnostic {
-            definitions
+            projected
                 .iter()
+                .flat_map(|segment| segment.iter())
                 .filter_map(|e| match e {
                     Event::Smt(Def::DefineConst(_, exp), ..) => {
                         Some(crate::executor::stats::memory_stats::exp_stats(exp).0)
@@ -594,10 +600,10 @@ impl<B: BV> Solver<'_, B> {
         };
         let trace = Arc::new(Some(Trace {
             checkpoints: state.entry.num,
-            head: definitions,
+            head: facts,
             event_guards: Vec::new(),
             head_prefix: None,
-            projected: None,
+            projected,
             tail: state.entry.trace.clone(),
         }));
         let point = Checkpoint { num: state.entry.num + 1, next_var: self.next_var, trace, cycles: 0 };
@@ -628,7 +634,7 @@ impl<B: BV> Solver<'_, B> {
         let started = Instant::now();
         let diagnostic = crate::executor::stats::region_progress::enabled();
         let state = self.deferred_assertions.as_ref().unwrap();
-        let count = point.trace.as_ref().as_ref().unwrap().head.len();
+        let count = point.trace.as_ref().as_ref().unwrap().local_len();
         let obligation_count = obligations.len();
         let bad = obligations
             .iter()
