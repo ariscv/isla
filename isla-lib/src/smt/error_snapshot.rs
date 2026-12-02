@@ -32,6 +32,28 @@ impl<B> Segment<B> {
         chunks.into_iter().rev().flat_map(|s| s.indices().map(|i| s.events[i].as_ref()))
     }
 
+    /// 按逆时间判定依赖，重建按原顺序重放的投影。
+    pub(super) fn select_rev(self: &Arc<Self>, mut keep: impl FnMut(&Event<B>) -> bool) -> Option<Arc<Self>> {
+        let mut blocks = Vec::new();
+        for block in std::iter::successors(Some(self), |s| s.previous.as_ref()) {
+            let mask =
+                block.indices().rev().fold(0, |mask, i| if keep(&block.events[i]) { mask | (1 << i) } else { mask });
+            blocks.push((block, mask));
+        }
+        let mut tip = None;
+        let mut unchanged = true;
+        for (block, mask) in blocks.into_iter().rev() {
+            unchanged &= mask == block.selected;
+            if unchanged {
+                tip = Some(block.clone());
+            } else if mask != 0 {
+                let len = tip.as_ref().map_or(0, |parent| parent.len) + mask.count_ones() as usize;
+                tip = Some(Arc::new(Self { previous: tip, events: block.events.clone(), selected: mask, len }));
+            }
+        }
+        tip
+    }
+
     pub(super) fn event(&self, index: usize) -> &Event<B> {
         let mut s = self;
         while let Some(prev) = s.previous.as_deref() {

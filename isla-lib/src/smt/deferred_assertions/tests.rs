@@ -129,7 +129,10 @@ fn deferred_prefix_large_transaction_on_small_stack() {
                 for _ in 0..1024 {
                     solver.assert(Exp::Var(input));
                 }
-                for _ in 0..128 {
+                solver.defer_assertion(Exp::Var(input), info);
+                let prefix = &solver.deferred_assertions.as_ref().unwrap().prefix;
+                assert!(prefix.steps.len() <= 32, "长合取应按块发布，前缀定义数为 {}", prefix.steps.len());
+                for _ in 1..128 {
                     solver.defer_assertion(Exp::Var(input), info);
                 }
                 let nodes: usize = solver
@@ -150,6 +153,33 @@ fn deferred_prefix_large_transaction_on_small_stack() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn deferred_prefix_rebuilds_block_after_guard_wraps_its_suffix() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let root_input = solver.declare_const(Ty::Bool, info);
+    let arm_input = solver.declare_const(Ty::Bool, info);
+    let guard = solver.declare_const(Ty::Bool, info);
+    solver.with_deferred_region_queries(|solver| {
+        let root = solver.start_transaction();
+        solver.assert(Exp::Var(root_input));
+        solver.start_transaction_with_guard(Some(Exp::Var(guard)));
+        solver.assert(Exp::Var(arm_input));
+        solver.preceding_prefix(info, true);
+        solver.commit_transaction();
+
+        solver.defer_assertion(Exp::Var(root_input), info);
+        verify_prefix(solver);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+        solver.defer_assertion(Exp::Var(arm_input), info);
+        verify_prefix(solver);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Sat));
+        solver.rollback_transaction(root);
+    });
 }
 
 #[test]
@@ -631,9 +661,13 @@ fn loop_slice_prefix_omits_incompatible_history_and_preserves_certification() {
         solver.assert(Exp::Var(current));
         solver.defer_assertion(Exp::Var(current), info);
         let state = solver.deferred_assertions.as_ref().unwrap();
-        assert!(state.prefix.steps.iter().all(|step| match solver.transaction_events[step.assertion_event].as_ref() {
-            Event::Smt(Def::Assert(exp), ..) => !exp.variables().contains(&previous),
-            _ => unreachable!(),
+        assert!(state.prefix.steps.iter().all(|step| {
+            [step.first_assertion, step.last_assertion].iter().all(|&index| {
+                let Event::Smt(Def::Assert(exp), ..) = solver.transaction_events[index].as_ref() else {
+                    unreachable!()
+                };
+                !exp.variables().contains(&previous)
+            })
         }));
         assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
         solver.rollback_transaction(second_arm);

@@ -55,14 +55,21 @@ impl<B: BV> Checkpoint<B> {
     pub(super) fn obligation_slice(&self, bad: &Exp<Sym>, fact_count: usize) -> (Self, [usize; 2], usize) {
         let trace = self.trace.as_ref().as_ref().expect("义务检查点必须有区域后缀");
         let (body, facts) = trace.head.split_at(trace.head.len() - fact_count);
-        let entry_events = || trace.tail.as_ref().as_ref().into_iter().flat_map(Trace::events_rev);
+        let entry_events = || {
+            trace
+                .head_prefix
+                .iter()
+                .flat_map(|prefix| prefix.events.iter().rev())
+                .chain(trace.tail.as_ref().as_ref().into_iter().flat_map(Trace::events_rev))
+        };
         let mut needed = bad.variables();
         let keep_facts = if facts.is_empty() {
             Vec::new()
         } else {
             let mut roots = needed.clone();
             let mut definitions = HashMap::<_, Vec<_>>::new();
-            for event in body.iter().chain(entry_events()) {
+            let projected = trace.projected.iter().flat_map(|segment| segment.iter());
+            for event in body.iter().chain(projected).chain(entry_events()) {
                 match event {
                     Event::Smt(Def::Assert(exp), ..) => roots.extend(support(exp)),
                     Event::Smt(Def::DefineConst(sym, exp), ..) => definitions.entry(*sym).or_default().push(exp),
@@ -94,10 +101,17 @@ impl<B: BV> Checkpoint<B> {
             &mut needed,
             false,
         );
+        let projected = trace
+            .projected
+            .as_ref()
+            .and_then(|segment| segment.select_rev(|event| keep_smt_dependency(event, &mut needed, false)));
         let tail = smt_dependencies(entry_events(), &mut needed, false);
-        let counts = [head.len(), tail.len()];
+        let tail_count = tail.len();
         let tail = Arc::new(Some(Trace::from_path_cache_parts(0, tail, None, Arc::new(None))));
-        let trace = Arc::new(Some(Trace::from_path_cache_parts(1, head, None, tail)));
+        let mut body = Trace::from_path_cache_parts(1, head, None, tail);
+        body.projected = projected;
+        let counts = [body.local_len(), tail_count];
+        let trace = Arc::new(Some(body));
         (Checkpoint { num: 2, next_var: self.next_var, trace, cycles: 0 }, counts, omitted)
     }
 }
@@ -115,35 +129,69 @@ fn smt_dependencies<'a, B: BV>(
     keep_declarations: bool,
 ) -> Vec<Event<B>> {
     // 按逆时间标活，每次引用沿该位置可见的定义向前追溯。
-    let mut events: Vec<_> = events_rev
-        .filter(|event| match event {
-            Event::Smt(Def::Assert(exp), ..) => {
-                exp.collect_variables(needed);
-                true
-            }
-            Event::Smt(Def::DefineConst(sym, exp), ..) => {
-                if needed.remove(sym) {
-                    exp.collect_variables(needed);
-                    true
-                } else {
-                    false
-                }
-            }
-            Event::Smt(Def::DeclareConst(sym, _), ..) => keep_declarations || needed.remove(sym),
-            // 类型和函数没有常量定义边，保留原声明顺序。
-            Event::Smt(Def::DeclareFun(..) | Def::DefineEnum(..), ..) => true,
-            _ => false,
-        })
-        .cloned()
-        .collect();
+    let mut events: Vec<_> =
+        events_rev.filter(|event| keep_smt_dependency(event, needed, keep_declarations)).cloned().collect();
     events.reverse();
     events
+}
+
+fn keep_smt_dependency<B>(
+    event: &Event<B>,
+    needed: &mut HashSet<Sym, ahash::RandomState>,
+    keep_declarations: bool,
+) -> bool {
+    match event {
+        Event::Smt(Def::Assert(exp), ..) => {
+            exp.collect_variables(needed);
+            true
+        }
+        Event::Smt(Def::DefineConst(sym, exp), ..) if needed.remove(sym) => {
+            exp.collect_variables(needed);
+            true
+        }
+        Event::Smt(Def::DeclareConst(sym, _), ..) => keep_declarations || needed.remove(sym),
+        // 类型和函数没有常量定义边，保留原声明顺序。
+        Event::Smt(Def::DeclareFun(..) | Def::DefineEnum(..), ..) => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
+
+    #[test]
+    fn obligation_projection_shares_only_live_buffered_definitions() {
+        configure_tastic(Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut source = Solver::<B64>::new(&context);
+        let input = source.declare_const(Ty::Bool, info);
+        source.assert(Exp::Var(input));
+        let entry = checkpoint(&mut source);
+        source.start_transaction();
+        let target = source.define_const(Exp::Var(input), info);
+        let unused = source.define_const(Exp::Not(Box::new(Exp::Var(input))), info);
+        let events = &source.transaction_events;
+        let projected = error_snapshot::SnapshotBlocks::default().project(events, &[true, true]);
+        let point = Checkpoint {
+            num: entry.num + 1,
+            next_var: source.next_var,
+            trace: Arc::new(Some(Trace { checkpoints: entry.num, projected, tail: entry.trace, ..Trace::new() })),
+            cycles: 0,
+        };
+        let (slice, [body, _], omitted) = point.obligation_slice(&Exp::Var(target), 0);
+        assert_eq!(omitted, 0);
+        assert_eq!(body, 1, "出口片应只保留依赖的定义");
+        let trace = slice.trace.as_ref().as_ref().unwrap();
+        let retained = trace.head_events().next().unwrap();
+        assert!(std::ptr::eq(retained, events[0].as_ref()), "出口重放必须共享原缓冲定义的载荷");
+        assert!(!trace.head_events().any(|event| event.defines() == Some(unused)));
+        let mut verifier = Solver::<B64>::from_arm_checkpoint(&context, slice);
+        assert_eq!(verifier.check_sat_with(&Exp::Not(Box::new(Exp::Var(target))), info), Unsat);
+        assert_eq!(verifier.check_sat_with(&Exp::Var(target), info), Sat);
+    }
 
     #[test]
     fn dependency_slice_keeps_input_aliases_and_every_assertion() {
