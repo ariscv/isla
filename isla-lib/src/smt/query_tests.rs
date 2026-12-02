@@ -1206,3 +1206,58 @@ fn prefix_range_refutation_requires_all_original_conditions_for_sat() {
         }
     });
 }
+
+#[test]
+fn prefix_divisibility_refutation_uses_the_current_divisor_domain() {
+    in_default_process("prefix_divisibility_refutation_uses_the_current_divisor_domain", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (signed, extra) in [(true, None), (false, None), (true, Some(3)), (false, Some(0)), (true, Some(1 << 31))] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let divisor = solver.declare_bitvector(32, info);
+            let low = solver.declare_bitvector(8, info);
+            let lhs = Concat(Box::new(Var(solver.declare_bitvector(24, info))), Box::new(Var(low)));
+            let rhs = Concat(Box::new(Var(solver.declare_bitvector(24, info))), Box::new(Var(low)));
+            let divisible = |value| {
+                let rem = if signed {
+                    Bvsrem(Box::new(value), Box::new(Var(divisor)))
+                } else {
+                    Bvurem(Box::new(value), Box::new(Var(divisor)))
+                };
+                Eq(Box::new(rem), Box::new(smtlib::bits64(0, 32)))
+            };
+            let domain = [2, 4, 8]
+                .into_iter()
+                .chain(extra)
+                .map(|value| Eq(Box::new(Var(divisor)), Box::new(smtlib::bits64(value, 32))))
+                .reduce(|a, b| Or(Box::new(a), Box::new(b)))
+                .unwrap();
+            let sum = (0..160).fold(smtlib::bits64(0, 8), |sum, _| {
+                let input = solver.declare_bitvector(8, info);
+                Bvadd(Box::new(sum), Box::new(Var(input)))
+            });
+            let other = Eq(Box::new(sum), Box::new(smtlib::bits64(7, 8)));
+            let target =
+                And(Box::new(other), Box::new(And(Box::new(divisible(lhs)), Box::new(Not(Box::new(divisible(rhs)))))));
+            solver.with_deferred_region_queries(|solver| {
+                let tx = solver.start_transaction();
+                solver.assert(domain);
+                let before = z3_timeout::test_query_count();
+                assert_eq!(
+                    solver.check_region_prefix_candidate(&target, info),
+                    if extra.is_some() { Sat } else { Unsat }
+                );
+                assert_eq!(
+                    z3_timeout::test_query_count() - before,
+                    if extra.is_some() { 2 } else { 1 },
+                    "可能有零或非二幂除数时须核验完整组及其见证"
+                );
+                if extra.is_some() {
+                    assert_eq!(solver.cached_bool_value(&target).unwrap(), Some(true));
+                }
+                solver.rollback_transaction(tx);
+            });
+            assert_eq!(solver.check_sat_with(&target, info), Sat, "回滚除数条件后存在反例");
+        }
+    });
+}

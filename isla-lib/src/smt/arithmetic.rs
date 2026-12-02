@@ -47,6 +47,48 @@ impl Ast<'_> {
 }
 
 impl<'ctx> Ast<'ctx> {
+    /// 等于零的位向量余数。核对原生表达式，以兼容不同 Z3 版本的内部余数编号。
+    pub(super) fn divisibility_operands(&self) -> Option<(Self, Self)> {
+        if !self.rewrite_kind(DeclKind::EQ) {
+            return None;
+        }
+        let args = self.rewrite_args();
+        let width = args[0].bv_width()?;
+        let zero = Self::mk_bv_u64(self.ctx, width, 0);
+        let rem = if args[0].z3_ast == zero.z3_ast {
+            &args[1]
+        } else if args[1].z3_ast == zero.z3_ast {
+            &args[0]
+        } else {
+            return None;
+        };
+        let signed = unsafe {
+            let ctx = self.ctx.z3_ctx;
+            let (app, _) = rewrite::application(ctx, rem.z3_ast)?;
+            if Z3_get_app_num_args(ctx, app) != 2 {
+                return None;
+            }
+            let name = Z3_get_decl_name(ctx, Z3_get_app_decl(ctx, app));
+            if Z3_get_symbol_kind(ctx, name) != SymbolKind::String {
+                return None;
+            }
+            match CStr::from_ptr(Z3_get_symbol_string(ctx, name)).to_bytes() {
+                b"bvsrem" | b"bvsrem_i" => true,
+                b"bvurem" | b"bvurem_i" => false,
+                _ => return None,
+            }
+        };
+        let [value, divisor]: [Self; 2] = rem.rewrite_args().try_into().ok().expect("已核对余数的两个操作数");
+        if value.bv_width() != Some(width) || divisor.bv_width() != Some(width) {
+            return None;
+        }
+        let mut builtin = if signed { z3_binary_op!(Z3_mk_bvsrem, value, divisor) } else { value.mk_bvurem(&divisor) };
+        if builtin.z3_ast != rem.z3_ast && (!builtin.simplify_native() || builtin.z3_ast != rem.z3_ast) {
+            return None;
+        }
+        Some((value, divisor))
+    }
+
     pub(super) fn mk_bvsrem(&self, divisor: &Self) -> Self {
         if !divisor.is_power_of_two_or_zero() {
             return z3_binary_op!(Z3_mk_bvsrem, self, divisor);

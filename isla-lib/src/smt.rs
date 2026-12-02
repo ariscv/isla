@@ -4317,7 +4317,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let fresh_prefix_solver = purpose.uses_fresh_prefix_solver(self, &ast);
         if fresh_prefix_solver {
-            if let Some(result) = self.refute_prefix_ranges(&ast, info) {
+            if let Some(result) = self.refute_prefix_arithmetic(&ast, &assumptions[..pending.len()], info) {
                 self.record_check_result(&result, self.z3_solver);
                 self.performance_info.assign_cost(exp);
                 return result;
