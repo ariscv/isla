@@ -242,18 +242,6 @@ pub(super) struct ResourceBudget {
 }
 
 impl QuerySolver<'_> {
-    pub(super) fn set_timeout_ms(&self, milliseconds: u32) {
-        assert!(self.independent, "局部预算只能设置在独立求解器上");
-        unsafe {
-            let ctx = self.ctx.z3_ctx;
-            let params = Z3_mk_params(ctx);
-            Z3_params_inc_ref(ctx, params);
-            Z3_params_set_uint(ctx, params, Z3_mk_string_symbol(ctx, c"timeout".as_ptr()), milliseconds);
-            Z3_solver_set_params(ctx, self.z3_solver, params);
-            Z3_params_dec_ref(ctx, params);
-        }
-    }
-
     pub(super) fn resource_budget(&self, override_limit: Option<u32>) -> Option<ResourceBudget> {
         let limit = override_limit.or(self.ctx.rlimit)?;
         let before = unsafe { proof_budget::resource_count(self.ctx, self.z3_solver).unwrap_or(0) };
@@ -521,17 +509,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         drop(timer);
     }
 
-    pub(super) unsafe fn profile_ast_nodes(&self, pending: Vec<Z3_ast>) -> (usize, bool) {
-        self.bounded_ast_nodes(pending, 100_000)
-    }
-
-    pub(super) unsafe fn bounded_ast_nodes(&self, mut pending: Vec<Z3_ast>, limit: usize) -> (usize, bool) {
+    pub(super) unsafe fn profile_ast_nodes(&self, mut pending: Vec<Z3_ast>) -> (usize, bool) {
         let mut seen = HashSet::new();
         while let Some(node) = pending.pop() {
             if !seen.insert(node as usize) {
                 continue;
             }
-            if seen.len() >= limit {
+            if seen.len() >= 100_000 {
                 return (seen.len(), true);
             }
             match Z3_get_ast_kind(self.ctx.z3_ctx, node) {

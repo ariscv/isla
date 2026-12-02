@@ -607,65 +607,6 @@ impl<B: BV> Solver<'_, B> {
         self.check_sat_with_target(bad, info, query::QueryPurpose::DeferredObligation, Some(target))
     }
 
-    /// 每个候选反例都是一个合取。略去其大子式和入口前提后仍不可满足，就能排除整个义务。
-    pub(super) fn refute_projected_obligation(&self, goal: &Ast<'_>, info: SourceLoc) -> Option<SmtResult> {
-        if !goal.rewrite_kind(DeclKind::OR)
-            || !self.ctx.has_unbounded_rewriting()
-            || z3_timeout::configured_operation_timeout().is_some()
-        {
-            return None;
-        }
-        const TERM_NODES: usize = 1024;
-        let mut small = HashMap::new();
-        let mut projected = Vec::new();
-        let mut omitted = false;
-        let ctx = self.ctx.z3_ctx;
-        for arm in goal.rewrite_args() {
-            if !arm.rewrite_kind(DeclKind::AND) {
-                return None;
-            }
-            let mut kept = Vec::new();
-            for term in arm.rewrite_args() {
-                if crate::executor::program_control::stopping() {
-                    return Some(Error(SmtError::ProgramStopped));
-                }
-                let keep = small
-                    .entry(term.z3_ast)
-                    .or_insert_with(|| unsafe { !self.bounded_ast_nodes(vec![term.z3_ast], TERM_NODES + 1).1 });
-                if *keep {
-                    kept.push(term.z3_ast);
-                } else {
-                    omitted = true;
-                }
-            }
-            // 弱化后只要有一臂恒真，子查询就无法证明整个析取不可满足。
-            if kept.is_empty() {
-                return None;
-            }
-            projected.push(unsafe {
-                witness_shadow::owned_ast(self.ctx, Z3_mk_and(ctx, kept.len().try_into().unwrap(), kept.as_ptr()))
-            });
-        }
-        if !omitted {
-            return None;
-        }
-        let arms: Vec<_> = projected.iter().map(|arm| arm.z3_ast).collect();
-        let reduced = unsafe {
-            witness_shadow::owned_ast(self.ctx, Z3_mk_or(ctx, arms.len().try_into().unwrap(), arms.as_ptr()))
-        };
-        if unsafe { self.bounded_ast_nodes(vec![reduced.z3_ast], 2 * TERM_NODES + 1).1 } {
-            return None;
-        }
-        let query = self.query_from_assertions(&[reduced.z3_ast]);
-        query.set_timeout_ms(1000);
-        let _scope = crate::executor::stats::region_progress::QueryScope::enter("obligation_projection");
-        let result = timeout_Z3_solver_check_assumptions(ctx, query.z3_solver, &[], info);
-        if crate::executor::program_control::stopping() {
-            return Some(Error(SmtError::ProgramStopped));
-        }
-        matches!(result, Ok(Z3_L_FALSE)).then_some(Unsat)
-    }
-
     pub(crate) fn check_deferred_assertions(&mut self, info: SourceLoc) -> Option<SmtResult> {
         self.check_deferred_assertions_from(0, info)
     }
