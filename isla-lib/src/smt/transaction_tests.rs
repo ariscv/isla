@@ -15,9 +15,15 @@ fn replayed_atomic_value_keeps_serial_abbreviation_decision() {
     let copy = serial.define_bitvector(ZeroExtend(0, Box::new(Var(input))), info);
     // 串行臂已消费过该值。片入口只传事件，重放的绑定尚未消费。
     assert_eq!(serial.translate_exp(&Var(copy)).z3_ast, serial.translate_exp(&Var(input)).z3_ast);
-    let mut worker = Solver::from_arm_checkpoint(&worker_ctx, checkpoint(&mut serial));
-    assert_eq!(serial.abbreviate_value(copy, info), None);
-    assert_eq!(worker.abbreviate_value(copy, info), None, "循环边不得为重放的同宽位向量另建私有声明");
+    let point = checkpoint(&mut serial);
+    let mut worker = Solver::from_arm_checkpoint(&worker_ctx, point.clone());
+    let mut replay = ArmReplay::new(&worker_ctx);
+    let (cached, _) = replay.restore(point);
+    for solver in [&mut serial, &mut worker, cached] {
+        assert_eq!(solver.abbreviate_value(copy, info), None, "循环边不得为重放的同宽位向量另建私有声明");
+        let local = solver.define_bitvector(ZeroExtend(0, Box::new(Var(input))), info);
+        assert!(solver.abbreviate_value(local, info).is_some(), "新建且尚未消费的片内定义必须保留串行缩写");
+    }
 }
 
 #[test]

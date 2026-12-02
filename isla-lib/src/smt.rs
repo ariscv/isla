@@ -2317,6 +2317,8 @@ pub struct Solver<'ctx, B> {
     replay_assertions: Option<Vec<Ast<'ctx>>>,
     // B 入口的可变断言后缀，在查询时与正文缓冲一起送入 Z3。
     arm_entry_assumptions: Vec<Ast<'ctx>>,
+    /// 臂入口重放的符号范围为 0..arm_entry_end。该范围之外的绑定保留片内的消费次序。
+    arm_entry_end: u32,
     replaying_arm_entry: bool,
     arm_body_enums: Option<Vec<Name>>,
     transaction_events: Vec<Arc<Event<B>>>,
@@ -3232,6 +3234,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 declaration_undo: Vec::new(),
                 replay_assertions: None,
                 arm_entry_assumptions: Vec::new(),
+                arm_entry_end: 0,
                 replaying_arm_entry: false,
                 arm_body_enums: None,
                 transaction_events: Vec::new(),
@@ -3738,8 +3741,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 冻结跨段携带的非原子标量。断言的右侧仍供投影和重放读取。
     pub(crate) fn abbreviate_value(&mut self, source: Sym, info: SourceLoc) -> Option<Sym> {
-        // 缩写是该值的一次消费；片入口重放后首次读取也应先消去同宽扩展等恒等式。
-        let ast = self.decls[&source].ast();
+        // 入口重放保存的是原始表达式；片内新建的绑定沿用串行边界处的当前 AST。
+        let binding = &self.decls[&source];
+        let ast = if source.id < self.arm_entry_end { binding.ast() } else { binding.current_ast() };
         let z3 = self.ctx.z3_ctx;
         if unsafe { !Z3_is_app(z3, ast.z3_ast) || Z3_get_app_num_args(z3, Z3_to_app(z3, ast.z3_ast)) == 0 } {
             return None;
@@ -4090,7 +4094,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub(crate) fn from_arm_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
-        Self::restore_checkpoint(ctx, point, true)
+        let mut solver = Self::restore_checkpoint(ctx, point, true);
+        solver.arm_entry_end = solver.next_var;
+        solver
     }
 
     fn restore_checkpoint(
