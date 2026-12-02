@@ -113,400 +113,22 @@ impl<B: BV> Validator<'_, B> {
         }
     }
     fn exp(&mut self, exp: &Exp) {
-        match exp {
-            Exp::Var(field0) => {
-                self.constant(*field0);
-            }
-            Exp::Bits(..) => {}
-            Exp::Bits64(..) => {}
-            Exp::Enum(field0) => {
-                self.member(field0);
-            }
-            Exp::Bool(..) => {}
-            Exp::Eq(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Neq(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::And(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Or(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Not(field0) => {
-                self.exp(field0);
-            }
-            Exp::Bvnot(field0) => {
-                self.exp(field0);
-            }
-            Exp::Bvand(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvor(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvxor(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvnand(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvnor(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvxnor(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvneg(field0) => {
-                self.exp(field0);
-            }
-            Exp::Bvadd(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvsub(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvmul(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvudiv(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvsdiv(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvurem(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvsrem(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvsmod(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvult(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvslt(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvule(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvsle(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvuge(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvsge(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvugt(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvsgt(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Extract(_, _, field2) => {
-                self.exp(field2);
-            }
-            Exp::ZeroExtend(_, field1) => {
-                self.exp(field1);
-            }
-            Exp::SignExtend(_, field1) => {
-                self.exp(field1);
-            }
-            Exp::Bvshl(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvlshr(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Bvashr(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Concat(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Ite(field0, field1, field2) => {
-                self.exp(field0);
-                self.exp(field1);
-                self.exp(field2);
-            }
-            Exp::App(field0, field1) => {
-                self.function(*field0);
-                for item in field1 {
-                    self.exp(item);
-                }
-            }
-            Exp::Select(field0, field1) => {
-                self.exp(field0);
-                self.exp(field1);
-            }
-            Exp::Store(field0, field1, field2) => {
-                self.exp(field0);
-                self.exp(field1);
-                self.exp(field2);
-            }
-            Exp::Distinct(field0) => {
-                for item in field0 {
-                    self.exp(item);
-                }
-            }
-            Exp::FPConstant(..) => {}
-            Exp::FPRoundingMode(..) => {}
-            Exp::FPUnary(_, field1) => {
-                self.exp(field1);
-            }
-            Exp::FPRoundingUnary(_, field1, field2) => {
-                self.exp(field1);
-                self.exp(field2);
-            }
-            Exp::FPBinary(_, field1, field2) => {
-                self.exp(field1);
-                self.exp(field2);
-            }
-            Exp::FPRoundingBinary(_, field1, field2, field3) => {
-                self.exp(field1);
-                self.exp(field2);
-                self.exp(field3);
-            }
-            Exp::FPfma(field0, field1, field2, field3) => {
-                self.exp(field0);
-                self.exp(field1);
-                self.exp(field2);
-                self.exp(field3);
+        for node in exp.subexpressions() {
+            match node {
+                Exp::Var(symbol) => self.constant(*symbol),
+                Exp::Enum(member) => self.member(member),
+                Exp::App(function, _) => self.function(*function),
+                _ => (),
             }
         }
     }
+
     fn assumeexp(&mut self, exp: &AssumeExp) {
-        match exp {
-            AssumeExp::Var(..) => {}
-            AssumeExp::Bits(..) => {}
-            AssumeExp::Bits64(..) => {}
-            AssumeExp::Enum(field0) => {
-                self.member(field0);
-            }
-            AssumeExp::Bool(..) => {}
-            AssumeExp::Eq(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Neq(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::And(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Or(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Not(field0) => {
-                self.assumeexp(field0);
-            }
-            AssumeExp::Bvnot(field0) => {
-                self.assumeexp(field0);
-            }
-            AssumeExp::Bvand(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvor(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvxor(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvnand(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvnor(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvxnor(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvneg(field0) => {
-                self.assumeexp(field0);
-            }
-            AssumeExp::Bvadd(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvsub(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvmul(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvudiv(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvsdiv(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvurem(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvsrem(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvsmod(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvult(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvslt(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvule(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvsle(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvuge(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvsge(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvugt(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvsgt(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Extract(_, _, field2) => {
-                self.assumeexp(field2);
-            }
-            AssumeExp::ZeroExtend(_, field1) => {
-                self.assumeexp(field1);
-            }
-            AssumeExp::SignExtend(_, field1) => {
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvshl(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvlshr(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Bvashr(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Concat(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Ite(field0, field1, field2) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-                self.assumeexp(field2);
-            }
-            AssumeExp::App(field0, field1) => {
-                self.function(*field0);
-                for item in field1 {
-                    self.assumeexp(item);
-                }
-            }
-            AssumeExp::Select(field0, field1) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-            }
-            AssumeExp::Store(field0, field1, field2) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-                self.assumeexp(field2);
-            }
-            AssumeExp::Distinct(field0) => {
-                for item in field0 {
-                    self.assumeexp(item);
-                }
-            }
-            AssumeExp::FPConstant(..) => {}
-            AssumeExp::FPRoundingMode(..) => {}
-            AssumeExp::FPUnary(_, field1) => {
-                self.assumeexp(field1);
-            }
-            AssumeExp::FPRoundingUnary(_, field1, field2) => {
-                self.assumeexp(field1);
-                self.assumeexp(field2);
-            }
-            AssumeExp::FPBinary(_, field1, field2) => {
-                self.assumeexp(field1);
-                self.assumeexp(field2);
-            }
-            AssumeExp::FPRoundingBinary(_, field1, field2, field3) => {
-                self.assumeexp(field1);
-                self.assumeexp(field2);
-                self.assumeexp(field3);
-            }
-            AssumeExp::FPfma(field0, field1, field2, field3) => {
-                self.assumeexp(field0);
-                self.assumeexp(field1);
-                self.assumeexp(field2);
-                self.assumeexp(field3);
+        for node in exp.subexpressions() {
+            match node {
+                AssumeExp::Enum(member) => self.member(member),
+                AssumeExp::App(function, _) => self.function(*function),
+                _ => (),
             }
         }
     }
@@ -903,6 +525,26 @@ impl<'a, B: BV> PathValidator<'a, B> {
 mod tests {
     use super::*;
     use crate::{bitvector::b64::B64, source_loc::SourceLoc};
+
+    #[test]
+    fn rec94_validate_exp() {
+        let names = NameEnvironment { symbols: vec![], mangled_names: vec![], enums: vec![], files: vec![] };
+        let mut validator = PathValidator::<B64>::new(&names, &[], &[]);
+        validator.state.constants.insert(7);
+        let exp = (0..10_001).fold(Exp::Var(7), |node, _| Exp::Not(Box::new(node)));
+        validator.state.exp(&exp);
+        assert_eq!(validator.state.max_used, Some(7));
+    }
+
+    #[test]
+    fn rec94_validate_assume_exp() {
+        let names = NameEnvironment { symbols: vec![], mangled_names: vec![], enums: vec![], files: vec![] };
+        let mut validator = PathValidator::<B64>::new(&names, &[], &[]);
+        validator.state.functions.insert(7);
+        let exp = (0..10_001).fold(AssumeExp::App(7, vec![]), |node, _| AssumeExp::Not(Box::new(node)));
+        validator.state.assumeexp(&exp);
+        assert_eq!(validator.state.max_used, Some(7));
+    }
 
     #[test]
     fn legacy_symbolic_length_checks_sorts_defined_in_trace() {
