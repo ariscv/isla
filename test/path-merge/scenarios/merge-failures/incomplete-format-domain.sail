@@ -1,13 +1,12 @@
 // --- TOML
 // title = "格式化需要完整的具体值候选"
-// intent = "x=1 按 y 格式化 12 或 13 位零，比较 12 位零的字符串。通用配置拆片后汇合。非缺省的长跑配置在有限域缺候选时回放整个区域。"
+// intent = "原先因格式化需要具体值而回放。每个可能的位宽仍决定不同的文本，比较结果在 finish 之前汇合。"
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
 // tail_function = "finish"
 // tail_function_calls = { off = 3, merged = 1 }
-// expect_rejections = [{ reason = "UnknownFiniteDomain", profile = "default", count = 0 }, { reason = "RetryOperand", subreason = "Scalar", function = "prop", pc = 36, stage = "local_arm_rejected", profile = "default", count = 1 }, { reason = "UnknownFiniteDomain", function = "prop", pc = 36, handling = "rejected", profile = "long", count = 1 }]
-// long_merged = { paths = 3, tail_calls = 3 }
+// expect_rejections = [{ reason = "UnknownFiniteDomain", count = 0 }, { reason = "RetryOperand", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xa1" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#xa1" }, accesses = [] },

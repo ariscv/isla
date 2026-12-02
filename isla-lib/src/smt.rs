@@ -2608,6 +2608,31 @@ impl<'ctx, B: BV> Model<'ctx, B> {
             I128(i) => Ok(I128(*i)),
             Bool(b) => Ok(Bool(*b)),
             Bits(b) => Ok(Bits(*b)),
+            FormattedString(fmt, sym, width, len) => {
+                let bits = match self.get_var(*sym)? {
+                    ModelVal::Exp(Exp::Bits(bits)) => bits,
+                    ModelVal::Exp(Exp::Bits64(bits)) => bits.to_vec(),
+                    value => panic!("文本格式化预期位向量，收到 {value:?}"),
+                };
+                assert_eq!(bits.len(), *width as usize);
+                let n = match len {
+                    None => bits.len(),
+                    Some(len) => {
+                        let ModelVal::Exp(Exp::Bits(raw)) = self.get_var(*len)? else {
+                            unreachable!("长度为128位整数")
+                        };
+                        usize::try_from(crate::primop::i128_from_model_bits(&raw).unwrap()).unwrap()
+                    }
+                };
+                Ok(String(crate::primop::text::render(*fmt, &bits[..n])))
+            }
+            StringConcat(parts) => {
+                let (String(mut left), String(right)) = (self.get_val(&parts.0)?, self.get_val(&parts.1)?) else {
+                    unreachable!("拼接的操作数必须是字符串");
+                };
+                left.push_str(&right);
+                Ok(String(left))
+            }
             String(s) => Ok(String(s.clone())),
             Unit => Ok(Unit),
             Enum(e) => Ok(Enum(*e)),

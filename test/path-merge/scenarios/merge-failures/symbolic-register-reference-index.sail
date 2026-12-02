@@ -1,13 +1,12 @@
 // --- TOML
 // title = "符号下标选择不同的寄存器引用"
-// intent = "下标在合法域内，选择 R 或 S；通用配置按下标拆片，读回后再与外侧臂汇合。非缺省的长跑配置在延后模式回放整个区域。"
+// intent = "原先延后查询或按下标回放。按下标守卫选择引用，读回结果在 finish 之前汇合。"
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 3
 // expect_paths_merged = 1
 // tail_function = "finish"
 // tail_function_calls = { off = 3, merged = 1 }
-// expect_rejections = [{ reason = "RetryOperand", subreason = "Index", function = "prop", pc = 37, stage = "local_arm_rejected", profile = "default", count = 1 }, { reason = "RetryOperand", subreason = "Index", profile = "long", count = 0 }, { reason = "UnknownDeferredMode", function = "prop", pc = 37, handling = "rejected", profile = "long", count = 1 }]
-// long_merged = { paths = 3, tail_calls = 3 }
+// expect_rejections = [{ reason = "RetryOperand", count = 0 }, { reason = "UnknownDeferredMode", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xc3" }, accesses = [{ register = "R", data = "#xa1", operation = "write" }, { register = "S", data = "#xb2", operation = "write" }] },
 //   { input = [0, 1], values = { out_value = "#xc3" }, accesses = [{ register = "R", data = "#xa1", operation = "write" }, { register = "S", data = "#xb2", operation = "write" }] },

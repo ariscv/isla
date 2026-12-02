@@ -929,7 +929,7 @@ pub fn merge_concrete_val<B: BV>(
 
 fn concrete_kind<B>(value: &Val<B>) -> Option<bool> {
     match value {
-        Val::String(_) => Some(true),
+        Val::String(_) | Val::FormattedString(..) | Val::StringConcat(_) => Some(true),
         Val::I64(_) => Some(false),
         Val::Guarded(_, values) => {
             let kind = concrete_kind(&values.0)?;
