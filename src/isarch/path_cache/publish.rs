@@ -261,17 +261,15 @@ pub fn save<B: BV>(
     drop(plan);
     let normal_paths = paths.len() as u64 - model_exception_paths - execution_error_paths;
     assert_eq!(summary["model-exception-paths"].as_u64(), Some(model_exception_paths), "缓存摘要异常终态计数不一致");
-    let complete = summary["status"] == "finished"
-        && summary["errors"].as_u64() == Some(0)
-        && summary["unfinished-paths"].as_u64() == Some(0);
+    let errors: ExplorationSummary = serde_json::from_value(summary.clone()).expect("缓存执行摘要字段无效");
     let manifest = Manifest {
         schema_version: CACHE_SCHEMA_VERSION,
         bit_width: B::MAX_WIDTH,
         batch_id,
         source: serde_json::from_value(source.clone()).expect("缓存来源记录字段无效"),
         current_ir_review: "未做当前 IR 复核".into(),
-        completeness: if complete { "complete" } else { "partial" }.into(),
-        errors: serde_json::from_value(summary.clone()).expect("缓存执行摘要字段无效"),
+        completeness: errors.completeness().into(),
+        errors,
         clause: clause.into(),
         segments,
         paths: paths_files,

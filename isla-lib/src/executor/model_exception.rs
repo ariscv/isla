@@ -25,7 +25,11 @@ pub(super) fn filtered_exception<'a, B: BV>(
 /// 返回用于审计的“构造子＋载荷”键；原始消息中的源码位置完整保留。
 pub fn filtered_site<B: BV>(names: &[String], exception: &Val<B>, shared: &SharedState<B>) -> Option<String> {
     let (constructor, payload) = filtered_exception(names, exception, &shared.symtab)?;
-    Some(format!("{constructor}: {}", payload.to_str(shared)))
+    Some(exception_site(&constructor, payload, shared))
+}
+
+fn exception_site<B: BV>(constructor: &str, payload: &Val<B>, shared: &SharedState<B>) -> String {
+    format!("{constructor}: {}", payload.to_str(shared))
 }
 
 #[cfg(test)]
@@ -72,7 +76,15 @@ pub(super) fn discard_path<B: BV>(
     location: crate::source_loc::SourceLoc,
     reason: FilteredPath<'_, B>,
 ) -> super::Run<B> {
-    shared.execution_stats.filtered_path(frame.region_execution.is_some(), &reason);
+    let in_region = frame.region_execution.is_some();
+    match &reason {
+        FilteredPath::ModelException { constructor, payload } => {
+            shared
+                .execution_stats
+                .record_filtered_model_exception(in_region, exception_site(constructor, payload, shared));
+        }
+        FilteredPath::MatchFailure => shared.execution_stats.record_filtered_match_failure(in_region),
+    }
     super::stats::merge_diagnostics::filtered_path(frame, shared, location, reason);
     super::Run::Dead
 }

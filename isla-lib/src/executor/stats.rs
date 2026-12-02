@@ -11,7 +11,6 @@ pub(crate) mod path_account;
 pub(crate) mod region_cost;
 pub(crate) mod region_progress;
 pub mod solver_failures;
-use super::model_exception::FilteredPath;
 use super::speculation::reason_category_counts;
 use super::{ForkSink, SpeculativeRejectReason, Task};
 use crate::bitvector::BV;
@@ -133,10 +132,16 @@ impl FilterCounts {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct ModelExceptionFilterCounts {
+    pub arms: usize,
+    pub paths: usize,
+}
+
 pub struct ExecutionStats {
     solver_path_drops: Mutex<Vec<solver_failures::SolverPathDrop>>,
     enabled: bool,
-    filtered_model_exceptions: FilterCounts,
+    filtered_model_exceptions: Mutex<BTreeMap<String, ModelExceptionFilterCounts>>,
     filtered_match_failures: FilterCounts,
     snapshot_symbols: Mutex<Option<(Vec<String>, Vec<String>)>>,
     merge: Mutex<MergeStats>,
@@ -154,7 +159,7 @@ impl ExecutionStats {
         Self {
             solver_path_drops: Mutex::default(),
             enabled,
-            filtered_model_exceptions: FilterCounts::default(),
+            filtered_model_exceptions: Mutex::default(),
             filtered_match_failures: FilterCounts::default(),
             snapshot_symbols: Mutex::new(None),
             merge: Mutex::new(MergeStats::default()),
@@ -269,21 +274,38 @@ impl ExecutionStats {
             eprintln!("[SPECULATION_REJECT_STATS] {}", self.arm_unsupported_json(&shared.symtab));
         }
     }
-    pub(super) fn filtered_path<B: BV>(&self, in_region: bool, reason: &FilteredPath<'_, B>) {
-        match reason {
-            FilteredPath::ModelException { .. } => &self.filtered_model_exceptions,
-            FilteredPath::MatchFailure => &self.filtered_match_failures,
+    pub(super) fn record_filtered_model_exception(&self, in_region: bool, site: String) {
+        let mut sites = self.filtered_model_exceptions.lock().unwrap();
+        let counts = sites.entry(site).or_default();
+        if in_region {
+            counts.arms += 1;
+        } else {
+            counts.paths += 1;
         }
-        .record(in_region);
+    }
+    pub(super) fn record_filtered_match_failure(&self, in_region: bool) {
+        self.filtered_match_failures.record(in_region);
+    }
+    /// 按构造子和载荷累计抛出时的过滤，包含后来回滚的区域推演。
+    pub fn filtered_model_exception_sites(&self) -> BTreeMap<String, ModelExceptionFilterCounts> {
+        self.filtered_model_exceptions.lock().unwrap().clone()
     }
     pub(super) fn model_exception_filter_counts(&self) -> Option<Value> {
-        self.filtered_model_exceptions.json("filtered_model_exception_arms", "filtered_model_exception_paths_at_throw")
+        let sites = self.filtered_model_exceptions.lock().unwrap();
+        let (arms, paths) =
+            sites.values().fold((0, 0), |(arms, paths), counts| (arms + counts.arms, paths + counts.paths));
+        (!sites.is_empty()).then(|| {
+            json!({
+                "filtered_model_exception_arms": arms,
+                "filtered_model_exception_paths_at_throw": paths,
+            })
+        })
     }
     pub(super) fn match_failure_filter_counts(&self) -> Option<Value> {
         self.filtered_match_failures.json("filtered_match_failure_arms", "filtered_match_failure_paths")
     }
     pub fn reset(&self) {
-        self.filtered_model_exceptions.reset();
+        self.filtered_model_exceptions.lock().unwrap().clear();
         self.filtered_match_failures.reset();
         let mut merge = self.merge.lock().unwrap();
         let rules = merge.rules.keys().map(|index| (*index, RuleStats::default())).collect();

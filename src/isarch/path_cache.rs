@@ -42,7 +42,7 @@ mod tests {
         let shared = SharedState::<B64>::empty(Symtab::new());
         for raw in [
             json!({"schema_version":CACHE_SCHEMA_VERSION, "valid":false, "invalid_reasons":["solver_timeout_dropped_paths"]}),
-            json!({"schema_version":3, "errors":{"valid":false}}),
+            json!({"schema_version":CACHE_SCHEMA_VERSION, "errors":{"valid":false}}),
         ] {
             fs::write(directory.join("manifest.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
             let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -291,12 +291,12 @@ mod tests {
         fs::remove_dir_all(candidate_dir).unwrap();
         let mut manifest: Value =
             serde_json::from_reader(File::open(directory.join("manifest.json")).unwrap()).unwrap();
-        for version in [1, 2, 3] {
+        for version in 1..CACHE_SCHEMA_VERSION {
             manifest["schema_version"] = json!(version);
             fs::write(directory.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
             assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load::<B64>(
                 &directory,
-                Encoding::Bin,
+                Encoding::Json,
                 false,
                 &shared,
                 "generic",
@@ -304,30 +304,28 @@ mod tests {
             )))
             .is_err());
         }
-        let mut writer = TraceWriter::default();
-        writer.capture(&paths[0].checkpoint);
-        let legacy_segments =
-            Envelope { batch_id: manifest["batch_id"].as_str().unwrap().into(), entries: writer.segments };
-        serde_json::to_writer(File::create(directory.join("segments.json")).unwrap(), &legacy_segments).unwrap();
-        bincode::serialize_into(File::create(directory.join("segments.bin")).unwrap(), &legacy_segments).unwrap();
-        for version in [4, 5] {
-            manifest["schema_version"] = json!(version);
+        manifest["schema_version"] = json!(CACHE_SCHEMA_VERSION);
+        for field in
+            ["filtered-model-exception-arms", "filtered-model-exception-paths", "filtered-model-exception-sites"]
+        {
+            let mut manifest = manifest.clone();
+            manifest["errors"].as_object_mut().unwrap().remove(field).unwrap();
             fs::write(directory.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
-            let legacy =
-                load::<B64>(&directory, Encoding::Bin, true, &shared, "generic", &Stages::new(None, Instant::now()));
-            assert_eq!(legacy.manifest.schema_version, version);
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load::<B64>(
+                &directory,
+                Encoding::Json,
+                false,
+                &shared,
+                "generic",
+                &Stages::new(None, Instant::now())
+            )))
+            .is_err());
         }
-        manifest["schema_version"] = json!(3);
-        fs::write(directory.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
-        // 旧 JSON 的窄编号可直接读入；旧二进制的字段宽度不兼容。
-        let loaded =
-            load::<B64>(&directory, Encoding::Json, false, &shared, "generic", &Stages::new(None, Instant::now()));
-        assert_eq!(loaded.manifest.schema_version, 3);
         fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
-    fn old_cache_filters_exception_values_and_keeps_facts_aligned() {
+    fn loaded_cache_filters_exception_values_and_keeps_facts_aligned() {
         use super::super::{solve_summary::SolveSummary, target::RV64};
         use isla_lib::{
             executor::samples::{SamplePath, Terminal},
@@ -388,12 +386,6 @@ mod tests {
             &mut Timing::default(),
             &stages,
         );
-        // 旧 schema=3 元数据没有过滤字段；路径格式和来源记录完全不改。
-        let mut manifest: Value =
-            serde_json::from_reader(File::open(directory.join("manifest.json")).unwrap()).unwrap();
-        manifest["errors"].as_object_mut().unwrap().remove("filtered-model-exception-paths");
-        manifest["errors"].as_object_mut().unwrap().remove("filtered-model-exception-sites");
-        fs::write(directory.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         for encoding in [Encoding::Json, Encoding::Bin] {
             let mut loaded = load::<B64>(&directory, encoding, true, &shared, "generic", &stages);
             let summary = loaded.filter_model_exceptions(&[], &shared);
@@ -429,6 +421,7 @@ mod tests {
                 &stages,
             );
             let mut roundtrip = load::<B64>(&new_directory, encoding, true, &shared, "generic", &stages);
+            assert_eq!(roundtrip.manifest.completeness, "filtered");
             let restored = roundtrip.filter_model_exceptions(&["Error_internal_error".into()], &shared);
             assert_eq!(restored.json(), summary.json(), "重新读取不重复累计已过滤路径");
         }
@@ -554,8 +547,7 @@ use isla_lib::{
     bitvector::BV,
     executor::{
         path_cache::{
-            self as dto, CachedPath, Facts, LinkedSegment, NameEnvironment, PathValidator, Segment, TracePlan,
-            TraceReader,
+            self as dto, CachedPath, Facts, LinkedSegment, NameEnvironment, PathValidator, TracePlan, TraceReader,
         },
         samples::fast::FastFacts,
     },
@@ -603,8 +595,8 @@ impl Stages {
     }
 }
 
-// schema 7 以段号引用共享前缀。schema 3–6 保存展开后的事件。
-const CACHE_SCHEMA_VERSION: u32 = 7;
+// schema 8 要求记录模型异常过滤，分片沿用带共享前缀的段格式。
+const CACHE_SCHEMA_VERSION: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoding {
@@ -718,10 +710,10 @@ pub struct ExplorationSummary {
     pub smt_timeouts: u64,
     pub unfinished_paths: u64,
     pub model_exception_paths: u64,
-    #[serde(default)]
+    pub filtered_model_exception_arms: u64,
     pub filtered_model_exception_paths: u64,
-    #[serde(default)]
     pub filtered_model_exception_sites: std::collections::BTreeMap<String, u64>,
+    pub filtered_model_exception_scope: Option<String>,
     pub assertion_filtered_paths: u64,
     pub omitted_cases: u64,
     pub model_query_timeouts: u64,
@@ -730,6 +722,26 @@ pub struct ExplorationSummary {
     pub status: String,
     pub model_coverage: String,
 }
+
+impl ExplorationSummary {
+    fn completeness(&self) -> &'static str {
+        let filtered = self.filtered_model_exception_arms + self.filtered_model_exception_paths;
+        assert_eq!(self.filtered_model_exception_sites.values().sum::<u64>(), filtered, "缓存模型异常过滤计数不一致");
+        assert_eq!(
+            self.filtered_model_exception_scope.as_deref(),
+            (filtered != 0).then_some(super::solve_summary::MODEL_EXCEPTION_FILTER_SCOPE),
+            "缓存模型异常过滤范围与计数不一致"
+        );
+        if self.status != "finished" || self.errors != 0 || self.unfinished_paths != 0 {
+            "partial"
+        } else if filtered != 0 {
+            "filtered"
+        } else {
+            "complete"
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest<B> {
     pub schema_version: u32,
@@ -840,15 +852,6 @@ fn read_data<T: DeserializeOwned>(dir: &Path, files: &[DataFile], encoding: Enco
     check_envelope(&envelope, entry, batch);
     envelope.entries
 }
-fn read_segments<B: BV>(dir: &Path, manifest: &Manifest<B>, encoding: Encoding) -> Vec<LinkedSegment<B>> {
-    if manifest.schema_version < CACHE_SCHEMA_VERSION {
-        let segments: Vec<Segment<B>> = read_data(dir, &manifest.segments, encoding, &manifest.batch_id);
-        segments.into_iter().map(Into::into).collect()
-    } else {
-        read_data(dir, &manifest.segments, encoding, &manifest.batch_id)
-    }
-}
-
 fn extension(encoding: Encoding) -> &'static str {
     match encoding {
         Encoding::Json => "json",
@@ -910,14 +913,7 @@ fn load_inner<B: BV>(
     allow_uncertified: bool,
     (started, raw): (Instant, Value),
 ) -> Loaded<B> {
-    assert!(
-        raw["schema_version"] == json!(CACHE_SCHEMA_VERSION)
-            || raw["schema_version"] == json!(6)
-            || raw["schema_version"] == json!(5)
-            || raw["schema_version"] == json!(4)
-            || (raw["schema_version"] == json!(3) && encoding == Encoding::Json && !crosscheck),
-        "缓存 schema 不兼容。schema 3 请显式读取 JSON 且关闭双格式核对，或重新生成缓存"
-    );
+    assert_eq!(raw["schema_version"], json!(CACHE_SCHEMA_VERSION), "缓存 schema 不兼容，请重新生成缓存");
     assert!(
         raw["valid"] != json!(false) && raw["errors"]["valid"] != json!(false),
         "路径缓存结果作废，拒绝用于 judge、--check-samples 或 fuzz：{}",
@@ -932,18 +928,13 @@ fn load_inner<B: BV>(
     }
     assert_eq!(manifest.bit_width, B::MAX_WIDTH, "缓存位宽不兼容");
     assert_eq!(manifest.current_ir_review, "未做当前 IR 复核", "缓存 IR 复核标注无效");
-    assert!(matches!(manifest.completeness.as_str(), "complete" | "partial"), "缓存完整性标注无效");
+    let summary = restored_summary(&manifest.errors);
+    assert_eq!(manifest.errors.status, summary.status(), "缓存摘要状态不一致");
+    assert_eq!(manifest.completeness, manifest.errors.completeness(), "缓存完整性与摘要不一致");
     if let Some((shared, clause)) = current {
         assert_eq!(manifest.clause, clause, "缓存 clause 不一致");
         manifest.names.validate(&shared.symtab, &shared.type_info);
     }
-    let summary = restored_summary(&manifest.errors);
-    assert_eq!(manifest.errors.status, summary.status(), "缓存摘要状态不一致");
-    assert_eq!(
-        manifest.completeness,
-        if summary.status() == "finished" { "complete" } else { "partial" },
-        "缓存完整性与摘要不一致"
-    );
     for entry in manifest.segments.iter().chain(&manifest.paths) {
         assert_eq!(entry.batch_id, manifest.batch_id, "缓存 manifest 混用批次");
         assert!(dir.join(&entry.file).is_file(), "缓存 manifest 声明的数据文件缺失");
@@ -951,7 +942,7 @@ fn load_inner<B: BV>(
     let manifest_seconds = started.elapsed().as_secs_f64();
     stages.record("cache_manifest", manifest_seconds, json!({}));
     let parsing = Instant::now();
-    let segments = read_segments(dir, &manifest, encoding);
+    let segments: Vec<LinkedSegment<B>> = read_data(dir, &manifest.segments, encoding, &manifest.batch_id);
     let paths: Vec<CachedPath<B>> = read_data(dir, &manifest.paths, encoding, &manifest.batch_id);
     let exception_count = paths
         .iter()
@@ -977,7 +968,7 @@ fn load_inner<B: BV>(
             Encoding::Json => Encoding::Bin,
             Encoding::Bin => Encoding::Json,
         };
-        let other_segments = read_segments(dir, &manifest, other);
+        let other_segments = read_data(dir, &manifest.segments, other, &manifest.batch_id);
         let other_paths = read_data(dir, &manifest.paths, other, &manifest.batch_id);
         stages.record(
             &format!("cache_read_{}", extension(other)),
@@ -1170,6 +1161,7 @@ pub(super) fn restored_summary(summary: &ExplorationSummary) -> super::solve_sum
         smt_timeouts: field(summary.smt_timeouts),
         unfinished_paths: field(summary.unfinished_paths),
         model_exception_paths: field(summary.model_exception_paths),
+        filtered_model_exception_arms: field(summary.filtered_model_exception_arms),
         filtered_model_exception_paths: field(summary.filtered_model_exception_paths),
         filtered_model_exception_sites: summary
             .filtered_model_exception_sites
