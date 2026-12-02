@@ -500,6 +500,36 @@ fn vector_access_uses_known_lower_bound_without_resolving_length() -> Result<(),
 }
 
 #[test]
+fn ordinary_vector_store_preserves_each_element_width() -> Result<(), ExecError> {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let mut frame = LocalFrame::new(RETURN, &[], &crate::ir::Ty::Unit, None, &[]);
+    let mut element = |byte| {
+        let guard = solver.declare_const(Ty::Bool, info);
+        let len = solver.define_const(choose(Exp::Var(guard), int(4), int(8)), info);
+        let data = solver.define_bitvector(bits64(byte, 8), info);
+        Val::SymBits { data, len, cap: 8 }
+    };
+    let old = element(3);
+    let new = element(7);
+    let vector = Val::Vector(vec![old.clone(); 16]);
+    for index in [Val::I128(13), Val::I64(13)] {
+        let args = vec![vector.clone(), index, new.clone()];
+        let written = vector_update(args.clone(), &mut solver, &mut frame, info)?;
+        for i in 0..16 {
+            let value = vector_access(written.clone(), Val::I128(i), &mut solver, info)?;
+            assert_eq!(&value, if i == 13 { &new } else { &old });
+        }
+        assert!(supports_variadic(vector_update, &args, &solver), "普通向量存储不消费元素的位宽");
+    }
+    let invalid = vec![vector, Val::I128(16), new];
+    assert!(matches!(vector_update(invalid, &mut solver, &mut frame, info), Err(ExecError::OutOfBounds(_))));
+    Ok(())
+}
+
+#[test]
 fn dynamic_bit_read_and_write_check_actual_length_before_shifting() -> Result<(), ExecError> {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
