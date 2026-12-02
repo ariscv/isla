@@ -91,7 +91,7 @@ impl<B: BV> Segment<B> {
 }
 
 /// 不含持有该引用的槽位。活动日志与冻结段共用同一份事件和堆载荷。
-pub(super) fn event_allocation_bytes<B: BV>(event: &Event<B>) -> usize {
+pub(crate) fn event_allocation_bytes<B: BV>(event: &Event<B>) -> usize {
     2 * std::mem::size_of::<usize>()
         + std::mem::size_of::<Event<B>>()
         + crate::executor::stats::memory_stats::event_heap_bytes(event)

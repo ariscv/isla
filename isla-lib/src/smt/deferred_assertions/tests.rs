@@ -593,7 +593,7 @@ fn savepoint_rollback_restores_imported_deferred_metadata() {
         let mut delivery = delivery.unwrap();
         delivery.remap_symbols(&remap);
         for item in &mut suffix {
-            item.event = remap.event(&item.event);
+            item.event = Arc::new(remap.event(&item.event));
         }
         let owner = solver.new_logical_arm(None);
         solver.import_arm_assertions(Some(delivery), &mut suffix);

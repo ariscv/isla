@@ -747,16 +747,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 后缀携带纯 SMTLIB 和执行迹数据，断言已应用远端臂的守卫。当前保存点提交时
     /// 再应用本地守卫，事件仍由它的父保存点管理。
     #[cfg(test)]
-    pub(crate) fn import_arm_suffix(
-        &mut self,
-        arm: LogicalArm,
-        suffix: impl IntoIterator<Item = ArmSuffixEvent<Event<B>>>,
-    ) {
+    pub(crate) fn import_arm_suffix(&mut self, arm: LogicalArm, suffix: impl IntoIterator<Item = ArmSuffixEvent<B>>) {
         assert!(!self.savepoints.is_empty() && !self.transaction_invalid(), "远端臂需要有效的保存点");
         let mut next_var = self.next_var;
         self.with_logical_arm(arm, |solver| {
             for item in suffix {
-                let event = &item.event;
+                let event = item.event.as_ref();
                 assert_eq!(item.cycle, matches!(event, Event::Cycle), "周期标记必须与事件对齐");
                 assert!(
                     item.register_read_occurrence.is_none() || matches!(event, Event::ReadReg(..)),
@@ -768,7 +764,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 if let Some(symbol) = event.defines() {
                     next_var = next_var.max(symbol.id.checked_add(1).expect("远端符号编号溢出"));
                 }
-                solver.add_event(item.event);
+                solver.add_buffered_event(item.event);
                 *solver.transaction_event_guards.last_mut().expect("导入事件必须进入事务缓冲") =
                     item.guard.map(Arc::new);
                 if let Some(occurrence) = item.register_read_occurrence {
@@ -784,7 +780,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 导出当前保存点内一个逻辑臂可见的纯数据后缀及读取投影元数据。
     #[cfg(test)]
-    pub(crate) fn export_arm_suffix(&self, arm: LogicalArm) -> Option<Vec<ArmSuffixEvent<Event<B>>>> {
+    pub(crate) fn export_arm_suffix(&self, arm: LogicalArm) -> Option<Vec<ArmSuffixEvent<B>>> {
         let start = self.savepoints.last().expect("远端臂导出必须位于保存点内").events_len;
         self.transaction_events[start..]
             .iter()
@@ -794,7 +790,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 // 死臂也可能定义存活义务引用的符号。未选中的非 SMT 事件需要原来的投影位置。
                 (selected || matches!(event.as_ref(), Event::Smt(..))).then(|| ArmSuffixEvent {
                     guard: guard.as_deref().cloned(),
-                    event: event.as_ref().clone(),
+                    event: event.clone(),
                     register_read_occurrence: read.map(|value| value.get() - 1),
                     cycle,
                 })

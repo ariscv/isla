@@ -448,6 +448,7 @@ pub(super) fn select_arm<B: BV>(arm: &mut LocalFrame<B>, side: usize) {
 pub(super) fn slice_counters() -> serde_json::Value {
     serde_json::json!({"thread": format!("{:?}",std::thread::current().id()),
         "cpu":crate::timing::thread_cpu_time().as_secs_f64(), "checks":crate::smt::thread_smt_check_count(),
+        "process_z3_bytes":unsafe { z3_sys::Z3_get_estimated_alloc_size() },
         "simplifications":crate::smt::AST_SIMPLIFY_CALLS.get(),"merges":stats::THREAD_MERGES.get()})
 }
 

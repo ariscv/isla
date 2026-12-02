@@ -49,7 +49,12 @@ fn transaction_definition_footprint_matches_events_without_rescanning() {
         Event::Smt(DefineConst(imported, Or(Box::new(Var(base)), Box::new(Bool(false)))), DefAttrs::default(), info),
         Event::Smt(Assert(Var(imported)), DefAttrs::default(), info),
     ]
-    .map(|event| ArmSuffixEvent { event, guard: Some(Var(base)), register_read_occurrence: None, cycle: false });
+    .map(|event| ArmSuffixEvent {
+        event: Arc::new(event),
+        guard: Some(Var(base)),
+        register_read_occurrence: None,
+        cycle: false,
+    });
     solver.import_arm_suffix(arm, suffix);
     solver.abbreviate_guard(Var(input), info);
     solver.get_enum(Name::from_u32(100), 2);
@@ -154,7 +159,7 @@ fn 根事务可导入重命名后的远端臂后缀() {
         .iter()
         .map(|item| ArmSuffixEvent {
             guard: item.guard.as_ref().map(|guard| remap.exp(guard)),
-            event: remap.event(&item.event),
+            event: Arc::new(remap.event(&item.event)),
             register_read_occurrence: item.register_read_occurrence,
             cycle: item.cycle,
         })
@@ -232,7 +237,7 @@ fn nested_remote_suffix_is_relative_to_the_savepoint_and_rolls_back_with_the_par
         .into_iter()
         .map(|item| ArmSuffixEvent {
             guard: item.guard.as_ref().map(|guard| remap.exp(guard)),
-            event: remap.event(&item.event),
+            event: Arc::new(remap.event(&item.event)),
             ..item
         })
         .collect();
@@ -1508,7 +1513,7 @@ fn region_arm_deferred_input_fact_and_exit_marker() {
         );
         b.rollback_transaction(root_b);
         for item in &mut suffix {
-            item.event = remap.event(&item.event);
+            item.event = Arc::new(remap.event(&item.event));
             item.guard = item.guard.as_ref().map(|g| remap.exp(g));
         }
         deferred.remap_symbols(&remap);
@@ -1734,7 +1739,7 @@ fn slice_parallel_isolates_worker_symbols_at_import() {
             imported_start..end,
         );
         let imported = if let Some(remap) = remap {
-            suffix.remap_symbols(&remap);
+            suffix.remap_symbols(Some(&remap), &HashMap::new());
             remap.get(data)
         } else {
             data
@@ -1843,4 +1848,27 @@ fn imported_error_leaves_share_remapped_payload_with_separate_guards() {
         assert_eq!(condition, Some(&guard));
         assert!(std::ptr::eq(read, payload.as_ref()), "同一远端事件经重命名后应由所有错误叶共享");
     }
+}
+
+#[test]
+fn imported_slice_keeps_event_shared_with_frozen_error_leaf() {
+    configure_tastic(Tactic::Qfaufbv);
+    let worker_ctx = Context::new(Config::new());
+    let mut worker = Solver::<B64>::new(&worker_ctx);
+    let tx = worker.start_transaction();
+    let arm = worker.new_logical_arm(None);
+    worker.with_logical_arm(arm, |worker| worker.add_event(Event::Branch { address: Val::I64(42) }));
+    let leaf = worker.with_logical_arm(arm, |worker| worker.arm_error_snapshot(arm).0);
+    let suffix = worker.export_slice_suffix();
+    worker.rollback_transaction(tx);
+
+    let ctx = Context::new(Config::new());
+    let mut receiver = Solver::new(&ctx);
+    let root = receiver.start_transaction();
+    let owner = receiver.new_logical_arm(None);
+    receiver.import_slice_suffix(owner, suffix);
+    let source = leaf.trace().as_ref().as_ref().unwrap().local_events().next().unwrap();
+    assert!(std::ptr::eq(source, receiver.transaction_events[0].as_ref()), "主迹应复用错误叶已持有的事件");
+    receiver.rollback_transaction(root);
+    assert!(matches!(source, Event::Branch { address: Val::I64(42) }));
 }

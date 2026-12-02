@@ -34,10 +34,22 @@ impl<B: BV> SliceSuffix<B> {
         })
     }
 
-    pub(crate) fn remap_symbols(&mut self, remap: &SymRemap) {
-        for event in &mut self.events {
-            *event = Arc::new(remap.event(event));
+    pub(crate) fn remap_symbols(
+        &mut self,
+        remap: Option<&SymRemap>,
+        error_events: &HashMap<*const Event<B>, Arc<Event<B>>>,
+    ) {
+        if remap.is_none() && error_events.is_empty() {
+            return;
         }
+        for event in &mut self.events {
+            if let Some(shared) = error_events.get(&Arc::as_ptr(event)) {
+                *event = shared.clone();
+            } else if let Some(remap) = remap {
+                *event = Arc::new(remap.event(event));
+            }
+        }
+        let Some(remap) = remap else { return };
         let mut previous: Option<(Arc<Exp<Sym>>, Arc<Exp<Sym>>)> = None;
         for guard in self.guards.iter_mut().flatten() {
             if let Some((original, mapped)) = &previous {
@@ -70,7 +82,7 @@ impl<B: BV> Solver<'_, B> {
     pub(crate) fn freeze_imported_error(
         &mut self,
         owner: LogicalArm,
-        events: impl IntoIterator<Item = ArmSuffixEvent<Arc<Event<B>>>>,
+        events: impl IntoIterator<Item = ArmSuffixEvent<B>>,
         conditions: impl IntoIterator<Item = Exp<Sym>>,
         reads: &mut Vec<Option<usize>>,
     ) -> (Checkpoint<B>, Vec<(usize, Exp<Sym>)>) {
@@ -122,7 +134,7 @@ impl<B: BV> Solver<'_, B> {
             if let Some(symbol) = event.defines() {
                 self.next_var = self.next_var.max(symbol.id.checked_add(1).expect("片内符号编号溢出"));
             }
-            self.add_event(Arc::unwrap_or_clone(event));
+            self.add_buffered_event(event);
             owner.arm = Some(owner.arm.map_or(parent, |arm| mapped.get(arm)));
             self.cycles += i128::from(owner.cycle);
             *self.logical_arms.owners.last_mut().unwrap() = owner;

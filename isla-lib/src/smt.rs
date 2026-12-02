@@ -318,6 +318,7 @@ impl fmt::Debug for EnumMember {
 }
 mod dump;
 mod error_snapshot;
+pub(crate) use error_snapshot::event_allocation_bytes;
 mod logical_arm;
 mod proof_budget;
 mod transaction;
@@ -724,9 +725,9 @@ pub enum Event<B> {
 /// 远端区域臂交付的一个事务后缀事件。读取投影序号不属于 `Event` 本身，
 /// 因而必须与事件一同移交，不能在 A 侧按到达顺序重新猜测。
 #[derive(Clone, Debug)]
-pub(crate) struct ArmSuffixEvent<E> {
+pub(crate) struct ArmSuffixEvent<B> {
     pub(crate) guard: Option<Exp<Sym>>,
-    pub(crate) event: E,
+    pub(crate) event: Arc<Event<B>>,
     pub(crate) register_read_occurrence: Option<usize>,
     pub(crate) cycle: bool,
 }
@@ -3923,19 +3924,32 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             | Event::MarkReg { .. }
             | Event::Assume(_) => (),
         }
+        if !self.savepoints.is_empty() {
+            self.add_buffered_event(Arc::new(event));
+            return;
+        }
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::EventBuffer,
         );
         let _ = &cost_scope;
         self.add_event_internal(&event);
-        if self.savepoints.is_empty() {
-            if let Some(prefix) = &mut self.finite_prefix {
-                prefix.push(self.trace.checkpoints, self.trace.head.len(), &event, &self.trace, &[]);
-            }
-            self.trace.head.push(event);
-        } else if !matches!(&event, Event::Smt(..))
+        if let Some(prefix) = &mut self.finite_prefix {
+            prefix.push(self.trace.checkpoints, self.trace.head.len(), &event, &self.trace, &[]);
+        }
+        self.trace.head.push(event);
+    }
+
+    /// 在活动事务中重放并保存已经展开执行值的事件。片后缀和错误叶可共同持有它。
+    fn add_buffered_event(&mut self, event: Arc<Event<B>>) {
+        debug_assert!(!self.savepoints.is_empty());
+        let cost_scope = crate::executor::stats::region_cost::Scope::enter(
+            crate::executor::stats::region_cost::Category::EventBuffer,
+        );
+        let _ = &cost_scope;
+        self.add_event_internal(&event);
+        if !matches!(event.as_ref(), Event::Smt(..))
             || !self.transaction_invalid()
-            || matches!(&event, Event::Smt(Def::DefineEnum(..), ..))
+            || matches!(event.as_ref(), Event::Smt(Def::DefineEnum(..), ..))
         {
             if let Some(prefix) = &mut self.finite_prefix {
                 prefix.push(
@@ -3949,7 +3963,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if let Some(footprint) = &mut self.transaction_footprint {
                 footprint.push(&event);
             }
-            self.transaction_events.push(Arc::new(event));
+            self.transaction_events.push(event);
             self.transaction_event_guards.push(None);
             self.logical_arms.record_event();
         } else if let Some(prefix) = &mut self.finite_prefix {

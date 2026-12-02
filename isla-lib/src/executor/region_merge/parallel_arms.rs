@@ -695,14 +695,10 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     let import = cost.map(|_| ArmCpu::start());
     let remap =
         region_arm::reserve_arm_symbols(solver, packet.region.clone(), packet.arm.clone(), packet.symbols.clone());
-    if let Some(remap) = &remap {
-        packet.remap_symbols(remap, base.region_merge_records.len());
-    }
-    phase("renamed");
-    let remap = remap.unwrap_or_default();
+    let identity = SymRemap::default();
     let parent = solver.current_logical_arm();
     let owner = solver.new_logical_arm(parent);
-    // 缓存仅属于本包的符号映射。保持所有源检查点存活，直到最后一叶完成投影。
+    // 源检查点与主事件都存活到重命名结束，缓存中的地址只用于本包内的身份比较。
     let mut mapped_events = HashMap::new();
     for leaf in &packet.errors {
         region_arm::observe(state, "imported_error").expect("错误叶观察点不可失败");
@@ -710,17 +706,30 @@ pub(super) fn receive<'ir, 'task, B: BV>(
             leaf,
             &mut mapped_events,
             owner,
-            &remap,
+            remap.as_ref().unwrap_or(&identity),
             base.region_merge_records.len(),
             state,
             stop,
             solver,
         ));
     }
+    phase("errors");
+    packet.remap_symbols(remap.as_ref(), base.region_merge_records.len(), &mapped_events);
+    if let Some(index) = slice.filter(|_| diagnostics::detail_enabled()) {
+        let mut seen = HashSet::new();
+        let source_bytes: usize = packet.errors.iter().map(|leaf| leaf.checkpoint.estimated_bytes(&mut seen)).sum();
+        let event_bytes: usize = mapped_events.values().map(|event| crate::smt::event_allocation_bytes(event)).sum();
+        let main_shared = packet.suffix.events.iter().filter(|event| Arc::strong_count(event) > 1).count();
+        eprintln!(
+            "{}",
+            serde_json::json!({"kind":"loop_slice_projections","index":index,"source_checkpoint_bytes":source_bytes,
+            "mapped_events":mapped_events.len(),"mapped_event_bytes":event_bytes,"shared_main_events":main_shared})
+        );
+    }
     drop(mapped_events);
     drop(packet.errors);
-    phase("errors");
-    solver.import_suffix_assertions(packet.deferred, packet.suffix.events.iter_mut().map(Arc::make_mut));
+    phase("renamed");
+    solver.import_suffix_assertions(packet.deferred, packet.suffix.events.iter_mut());
     solver.import_filtered_model_exceptions(packet.filtered);
     phase("assertions");
     let mapped = solver.import_slice_suffix(owner, packet.suffix);

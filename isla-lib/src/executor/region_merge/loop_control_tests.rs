@@ -668,6 +668,7 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
         assert_eq!(solver.transaction_depth(), 0);
         if let Some(error) = abort {
             assert_eq!(std::mem::discriminant(&result.unwrap_err()), std::mem::discriminant(&error));
+            assert!(workers.paths.lock().unwrap().is_empty(), "中断后不得发布已导入的帧或错误叶");
             assert_eq!(frame.memory().ram_version(), initial_ram);
             assert_eq!(frame.regs().get_last_if_initialized(reg), Some(&Val::I64(0)));
             assert!(solver.trace().to_vec().iter().all(|e| !e.is_memory_write()));

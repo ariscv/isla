@@ -7,6 +7,7 @@ use crate::bitvector::BV;
 use crate::error::ExecError;
 use crate::executor::frame::LocalFrame;
 use crate::smt::{Checkpoint, DeferredArmAssertions, Event, SliceSuffix, Solver, Sym, SymRemap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -325,11 +326,17 @@ pub(crate) struct RemoteArrival<'ir, B> {
 }
 
 impl<'ir, B: BV> RemoteArrival<'ir, B> {
-    pub(crate) fn remap_symbols(&mut self, remap: &SymRemap, history_prefix: usize) {
+    pub(crate) fn remap_symbols(
+        &mut self,
+        remap: Option<&SymRemap>,
+        history_prefix: usize,
+        error_events: &HashMap<*const Event<B>, Arc<Event<B>>>,
+    ) {
+        self.suffix.remap_symbols(remap, error_events);
+        let Some(remap) = remap else { return };
         for (sym, _) in &mut self.scalar_layouts {
             *sym = remap.get(*sym);
         }
-        self.suffix.remap_symbols(remap);
         if let Some(deferred) = &mut self.deferred {
             deferred.remap_symbols(remap);
         }
