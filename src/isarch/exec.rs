@@ -5656,22 +5656,14 @@ mod tests {
         let Val::Symbolic(write_sym) = write else { panic!("写结果应为符号Bool") };
         solver.add(isla_lib::smt::smtlib::Def::Assert(Exp::Not(Box::new(Exp::Var(write_sym)))));
         let after = memory.read(Val::Unit, address, Val::I128(1), &mut solver, false, ReadOpts::default()).unwrap();
-        let Val::Symbolic(after_sym) = after else { panic!("写后读应为符号值") };
-        assert_eq!(solver.check_sat(SourceLoc::unknown()), isla_lib::smt::SmtResult::Sat);
-        assert_eq!(
-            solver.check_sat_with(
-                &Exp::Neq(Box::new(Exp::Var(after_sym)), Box::new(Exp::Bits64(B64::new(0xA5, 8)))),
-                SourceLoc::unknown(),
-            ),
-            isla_lib::smt::SmtResult::Unsat,
-        );
+        assert_eq!(after, Val::Bits(B64::new(0xA5, 8)), "写后直接读到写入的具体字节");
 
         assert_eq!(solver.check_sat(SourceLoc::unknown()), isla_lib::smt::SmtResult::Sat);
         let trace = memory_events_chronological(solver.trace());
         assert_eq!(trace.len(), 3);
         assert!(matches!(trace[0], Event::ReadMem { .. }));
         assert!(matches!(trace[1], Event::WriteMem { .. }));
-        assert!(matches!(trace[2], Event::ReadMem { .. }));
+        assert!(matches!(trace[2], Event::ReadMem { value, .. } if value == &after));
         let mut model = Model::new(&solver);
         let accesses: Vec<_> = trace
             .into_iter()
