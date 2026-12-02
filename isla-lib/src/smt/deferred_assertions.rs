@@ -604,7 +604,7 @@ impl<B: BV> Solver<'_, B> {
             Z3_inc_ref(self.ctx.z3_ctx, ast);
             Ast { ctx: self.ctx, z3_ast: ast }
         };
-        self.check_sat_with_target(bad, info, query::QueryPurpose::General, Some(target))
+        self.check_sat_with_target(bad, info, query::QueryPurpose::DeferredObligation, Some(target))
     }
 
     pub(crate) fn check_deferred_assertions(&mut self, info: SourceLoc) -> Option<SmtResult> {

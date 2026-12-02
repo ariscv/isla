@@ -39,21 +39,27 @@ pub(super) enum QueryPurpose {
     BranchFeasibility,
     EntryBranchFeasibility,
     PrefixGroupFeasibility,
+    DeferredObligation,
 }
 
 impl QueryPurpose {
     pub(super) fn requests_snapshot<B: BV>(&self, solver: &Solver<B>, ast: &Ast) -> bool {
         match self {
-            Self::General | Self::EntryBranchFeasibility | Self::PrefixGroupFeasibility => false,
+            Self::General | Self::EntryBranchFeasibility | Self::PrefixGroupFeasibility | Self::DeferredObligation => {
+                false
+            }
             Self::RangeProof => true,
             Self::BooleanProof | Self::BranchFeasibility => large_default_query(solver, ast),
         }
     }
 
     pub(super) fn uses_fresh_prefix_solver<B: BV>(&self, solver: &Solver<B>, ast: &Ast) -> bool {
-        matches!(self, Self::PrefixGroupFeasibility)
-            && solver.region_queries_deferred()
-            && large_default_query(solver, ast)
+        let frozen = match self {
+            Self::PrefixGroupFeasibility => solver.region_queries_deferred(),
+            Self::DeferredObligation => true,
+            _ => false,
+        };
+        frozen && large_default_query(solver, ast)
     }
 }
 
