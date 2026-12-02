@@ -2636,6 +2636,42 @@ fn run_loop_inner<'ir, 'task, B: BV>(
         }
         path_account::step(frame.function_name, frame.pc);
 
+        if stats::merge_diagnostics::enabled() {
+            let function = shared_state.symtab.to_str(frame.function_name);
+            let names = match function {
+                "zvmem_write_addr" if matches!(frame.pc, 49 | 72 | 95 | 106 | 231 | 234 | 291 | 292 | 298) =>
+                    Some(["zz418", "zz419", "zz427", "zz429"]),
+                "zvmem_read_addr" if matches!(frame.pc, 94 | 115 | 138 | 271 | 277) =>
+                    Some(["zz426", "zz427", "zz446", "zz447"]),
+                _ => None,
+            };
+            let returned = matches!(function, "ztranslateDataAddr" | "zpmpCheck" | "zchecked_mem_read" | "zchecked_mem_write")
+                && matches!(frame.instrs.get(frame.pc), Some(Instr::End))
+                && frame.backtrace.iter().any(|(name, _)| {
+                    matches!(shared_state.symtab.to_str(*name), "zvmem_write_addr" | "zvmem_read_addr")
+                });
+            if names.is_some() || returned {
+                crate::log::json_detail("", || {
+                    let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+                    let slots = names.map(|slots| slots.map(|slot| {
+                        shared_state.symtab.get(slot).and_then(|name| frame.vars().get(&name)).and_then(|value| match value {
+                            UVal::Init(Val::I64(value)) => Some(*value),
+                            _ => None,
+                        })
+                    }));
+                    let callers = returned.then(|| frame.backtrace.iter().map(|(name, pc)| {
+                        (shared_state.symtab.to_str(*name), *pc)
+                    }).collect::<Vec<_>>());
+                    serde_json::json!({
+                        "kind":"recheck17_segment", "wall_unix":wall.as_secs_f64(), "task":task_id.as_usize(),
+                        "function":function, "pc":frame.pc, "call":frame.local_state.call_instance,
+                        "arm":format!("{:?}", frame.region_arm), "slots":slots, "callers":callers, "returned":returned,
+                    })
+                });
+            }
+        }
+
+
         if last_z3_reset.elapsed() > Duration::from_millis(500) {
             //let mut vars = HashSet::default();
             //frame.collect_symbolic_variables(&mut vars);
