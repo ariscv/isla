@@ -323,7 +323,7 @@ mod proof_budget;
 mod transaction;
 mod witness;
 mod witness_shadow;
-pub(crate) use logical_arm::LogicalArm;
+pub(crate) use logical_arm::{ImportedArms, LogicalArm, SliceSuffix};
 pub use transaction::SolverTransaction;
 use transaction::{DeclarationUndo, SolverSavepoint};
 pub use witness::{sample_witness_seed, WitnessRandomization};

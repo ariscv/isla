@@ -1,0 +1,60 @@
+//! 一片内的前沿共用事务事件和逻辑臂图。编号只在所属求解器内有效。
+use super::*;
+
+pub(crate) struct SliceSuffix<B> {
+    arms: Vec<Arm>,
+    owners: Vec<EffectOwner>,
+    pub(crate) events: Vec<Arc<Event<B>>>,
+    guards: Vec<Option<Arc<Exp<Sym>>>>,
+}
+
+/// 所有局部节点按原顺序分配。循环压缩后的父边、来源边可以指向后面的节点。
+#[derive(Clone, Copy)]
+pub(crate) struct ImportedArms {
+    start: usize,
+    count: usize,
+}
+
+impl ImportedArms {
+    pub(crate) fn get(self, arm: LogicalArm) -> LogicalArm {
+        assert!(arm.id() <= self.count, "前沿必须属于本次导入的片");
+        LogicalArm(NonZeroUsize::new(self.start.checked_add(arm.id()).expect("逻辑臂编号溢出")).unwrap())
+    }
+}
+
+impl<B: BV> Solver<'_, B> {
+    /// worker 即将撤销自己的根保存点。事件载荷与已经冻结的错误快照继续共享。
+    pub(crate) fn export_slice_suffix(&self) -> SliceSuffix<B> {
+        assert_eq!(self.savepoints.len(), 1, "只有片内所有子保存点关闭后才能交付");
+        let journal = &self.logical_arms;
+        assert_eq!(journal.owners.len(), self.transaction_events.len());
+        SliceSuffix {
+            arms: journal.arms.clone(),
+            owners: journal.owners.clone(),
+            events: self.transaction_events.clone(),
+            guards: self.transaction_event_guards.clone(),
+        }
+    }
+
+    /// 共同事件归于片入口；各前沿继续使用原读取序号、周期和已撤销读取的位置。
+    pub(crate) fn import_slice_suffix(&mut self, parent: LogicalArm, suffix: SliceSuffix<B>) -> ImportedArms {
+        assert!(!self.savepoints.is_empty() && !self.transaction_invalid(), "片导入需要有效的保存点");
+        let mapped = ImportedArms { start: self.logical_arms.arms.len(), count: suffix.arms.len() };
+        assert!(parent.id() <= mapped.start);
+        self.logical_arms.arms.extend(suffix.arms.into_iter().map(|node| Arm {
+            parent: Some(node.parent.map_or(parent, |arm| mapped.get(arm))),
+            sources: node.sources.into_iter().map(|arm| mapped.get(arm)).collect(),
+        }));
+        for ((event, guard), mut owner) in suffix.events.into_iter().zip(suffix.guards).zip(suffix.owners) {
+            if let Some(symbol) = event.defines() {
+                self.next_var = self.next_var.max(symbol.id.checked_add(1).expect("片内符号编号溢出"));
+            }
+            self.add_event(Arc::unwrap_or_clone(event));
+            owner.arm = Some(owner.arm.map_or(parent, |arm| mapped.get(arm)));
+            self.cycles += i128::from(owner.cycle);
+            *self.logical_arms.owners.last_mut().unwrap() = owner;
+            *self.transaction_event_guards.last_mut().unwrap() = guard;
+        }
+        mapped
+    }
+}

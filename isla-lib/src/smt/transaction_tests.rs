@@ -1632,3 +1632,76 @@ fn root_commit_reuses_published_events_until_the_owned_view_is_requested() {
         .iter()
         .all(|(guard, event)| guard.as_ref() == Some(&condition) && matches!(event, Event::Cycle)));
 }
+
+#[test]
+fn slice_parallel_probe_can_project_two_arrivals_with_interleaved_events() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let loc = SourceLoc::unknown();
+    let mut worker = Solver::<B64>::new(&ctx);
+    let choice = worker.declare_const(Ty::Bool, loc);
+    let entry = worker.arm_entry_checkpoint();
+    let root = worker.start_transaction();
+    let parent = worker.new_logical_arm(None);
+    let register = Name::from_u32(40);
+    worker.with_logical_arm(parent, |worker| {
+        worker.add_region_register_read(Event::ReadReg(register, vec![], Val::I64(0)), 0);
+    });
+    let arrivals = [worker.new_logical_arm(Some(parent)), worker.new_logical_arm(Some(parent))];
+    for (arrival, (datum, guard)) in arrivals.into_iter().zip([(11, Var(choice)), (22, Not(Box::new(Var(choice))))]) {
+        worker.start_transaction_with_guard(Some(guard.clone()));
+        worker.with_logical_arm(arrival, |worker| {
+            let success = worker.define_const(Bool(true), loc);
+            worker.add_event(Event::WriteMem {
+                value: success,
+                write_kind: Val::Unit,
+                address: Val::Bits(B64::from_u64(8)),
+                data: Val::Bits(B64::new(datum, 8)),
+                bytes: 1,
+                tag_value: None,
+                opts: WriteOpts::default(),
+                region: "RAM",
+            });
+            worker.cycle_count();
+            worker.add_region_register_read(Event::ReadReg(register, vec![], Val::I64(0)), 1);
+            worker.commit_transaction();
+        });
+    }
+
+    let joined = worker.new_logical_arm(None);
+    worker.join_logical_arm(joined, arrivals);
+    let packet = worker.export_slice_suffix();
+    worker.rollback_transaction(root);
+
+    let local_ctx = Context::new(Config::new());
+    let mut solver = Solver::from_checkpoint(&local_ctx, entry);
+    let root = solver.start_transaction();
+    let parent = solver.new_logical_arm(None);
+    let sibling = solver.new_logical_arm(None);
+    let inner = solver.start_transaction();
+    let mapped = solver.import_slice_suffix(parent, packet);
+    for (arm, expected) in [(arrivals[0], vec![11]), (arrivals[1], vec![22]), (joined, vec![11, 22])] {
+        let arm = mapped.get(arm);
+        let (snapshot, guards) = solver.with_logical_arm(arm, |s| s.arm_error_snapshot(arm));
+        assert_eq!(snapshot.cycles, expected.len() as i128);
+        let trace = snapshot.trace().as_ref().unwrap();
+        let mut writes: Vec<_> = trace
+            .events_rev()
+            .filter_map(|event| match event {
+                Event::WriteMem { data: Val::Bits(data), .. } => Some(data.lower_u64()),
+                _ => None,
+            })
+            .collect();
+        writes.reverse();
+        assert_eq!(writes, expected);
+        assert_eq!(trace.events_rev().filter(|e| matches!(e, Event::ReadReg(..))).count(), 2);
+        for (i, data) in expected.iter().enumerate() {
+            assert_eq!(guards[i], (i, if *data == 11 { Var(choice) } else { Not(Box::new(Var(choice))) }));
+        }
+    }
+    assert_eq!(solver.with_logical_arm(sibling, |s| s.arm_error_snapshot(sibling).0.cycles), 0);
+    solver.rollback_transaction(inner);
+    assert_eq!(solver.loop_arm_count(), 2);
+    assert_eq!(solver.get_cycle_count(), 0);
+    solver.rollback_transaction(root);
+}

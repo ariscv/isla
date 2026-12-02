@@ -1,7 +1,9 @@
 //! 逻辑臂跨越多个原生作用域，拥有区域事务内的事件及周期贡献。
 mod dependencies;
+mod transfer;
 use super::*;
 use std::num::NonZeroUsize;
+pub(crate) use transfer::{ImportedArms, SliceSuffix};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LogicalArm(NonZeroUsize);
@@ -20,6 +22,7 @@ struct EffectOwner {
     discarded: bool,
 }
 
+#[derive(Clone)]
 struct Arm {
     parent: Option<LogicalArm>,
     sources: Vec<LogicalArm>,
