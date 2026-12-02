@@ -370,40 +370,24 @@ fn import_error<'ir, 'task, B: BV>(
     let condition_count =
         events.iter().take_while(|(e, _)| matches!(e, Event::Smt(smtlib::Def::Assert(_), ..))).count();
     let (conditions, body) = events.split_at(condition_count);
-    let tx = solver.start_transaction();
     let mut reads = Vec::new();
     let mut occurrences = leaf.frame.arm_error_reads.iter();
-    let (checkpoint, memory_guards) = solver.with_logical_arm(owner, |solver| {
-        solver.import_arm_suffix(
-            owner,
-            body.iter().rev().map(|&(event, guard)| ArmSuffixEvent {
-                guard: guard.map(|g| remap.exp(g)),
-                event: remap.event(event),
-                register_read_occurrence: if matches!(event, Event::ReadReg(..)) {
-                    *occurrences.next().expect("失败前缀必须保存读取序号")
-                } else {
-                    None
-                },
-                cycle: matches!(event, Event::Cycle),
-            }),
-        );
-        // 本层活动条件位于远端条件之前，均由同一快照入口按实际嵌套次序写出。
-        let scopes: Vec<_> = conditions
-            .iter()
-            .rev()
-            .map(|(event, _)| {
-                let Event::Smt(smtlib::Def::Assert(guard), ..) = event else { unreachable!() };
-                solver.start_transaction_with_guard(Some(remap.exp(guard)))
-            })
-            .collect();
-        assert!(occurrences.next().is_none());
-        let result = solver.freeze_arm_error(owner, Some(&mut reads));
-        for scope in scopes.into_iter().rev() {
-            solver.rollback_transaction(scope);
-        }
-        result
+    let events = body.iter().rev().map(|&(event, guard)| ArmSuffixEvent {
+        guard: guard.map(|g| remap.exp(g)),
+        event: remap.event(event),
+        register_read_occurrence: if matches!(event, Event::ReadReg(..)) {
+            *occurrences.next().expect("失败前缀必须保存读取序号")
+        } else {
+            None
+        },
+        cycle: matches!(event, Event::Cycle),
     });
-    solver.rollback_transaction(tx);
+    let conditions = conditions.iter().rev().map(|(event, _)| {
+        let Event::Smt(smtlib::Def::Assert(guard), ..) = event else { unreachable!() };
+        remap.exp(guard)
+    });
+    let (checkpoint, memory_guards) = solver.freeze_imported_error(owner, events, conditions, &mut reads);
+    assert!(occurrences.next().is_none());
     let mut frame = unfreeze_frame(&leaf.frame);
     let (error, certified) = frame.arm_error.take().unwrap();
     frame.remap_symbols(remap, history_prefix);

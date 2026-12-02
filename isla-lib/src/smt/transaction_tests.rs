@@ -1750,3 +1750,32 @@ fn slice_parallel_isolates_worker_symbols_at_import() {
     }
     receiver.rollback_transaction(root);
 }
+
+#[test]
+fn imported_error_snapshot_keeps_private_definitions_out_of_organizer() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let outer = solver.declare_const(Ty::Bool, loc);
+    let tx = solver.start_transaction_with_guard(Some(Var(outer)));
+    let owner = solver.new_logical_arm(None);
+    let start = solver.next_join_symbol();
+    let inner = Sym::from_u32(start);
+    solver.reserve_join_symbols(start, start + 1);
+    let before = REPLAY_SMT_EVENTS.get();
+    let item = ArmSuffixEvent {
+        event: Event::Smt(DefineConst(inner, Bool(false)), DefAttrs::default(), loc),
+        guard: None,
+        cycle: false,
+        register_read_occurrence: None,
+    };
+    let (point, _) = solver.freeze_imported_error(owner, [item], [Not(Box::new(Var(inner)))], &mut Vec::new());
+    assert_eq!(REPLAY_SMT_EVENTS.get(), before, "冻结传入失败叶不应在组织者重建再销毁 Z3 定义");
+    assert_eq!(solver.transaction_depth(), 1);
+    solver.rollback_transaction(tx);
+    let mut leaf = Solver::from_checkpoint(&ctx, point);
+    assert_eq!(leaf.check_sat(loc), SmtResult::Sat);
+    assert_eq!(leaf.check_sat_with(&Var(inner), loc), SmtResult::Unsat);
+    assert_eq!(leaf.check_sat_with(&Not(Box::new(Var(outer))), loc), SmtResult::Unsat);
+}

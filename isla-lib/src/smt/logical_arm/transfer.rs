@@ -66,6 +66,45 @@ impl<B: BV> Solver<'_, B> {
         }
     }
 
+    /// 错误叶单独重放。这里只借用组织者的逻辑臂投影，以保留共同前缀和读取位置。
+    pub(crate) fn freeze_imported_error(
+        &mut self,
+        owner: LogicalArm,
+        events: impl IntoIterator<Item = ArmSuffixEvent<B>>,
+        conditions: impl IntoIterator<Item = Exp<Sym>>,
+        reads: &mut Vec<Option<usize>>,
+    ) -> (Checkpoint<B>, Vec<(usize, Exp<Sym>)>) {
+        assert!(!self.savepoints.is_empty() && !self.transaction_invalid());
+        self.with_logical_arm(owner, |solver| {
+            let start = solver.transaction_events.len();
+            let depth = solver.transaction_conditions.len();
+            for item in events {
+                assert_eq!(item.cycle, matches!(item.event, Event::Cycle));
+                if let Some(sym) = item.event.defines() {
+                    solver.next_var = solver.next_var.max(sym.id.checked_add(1).expect("错误叶符号编号溢出"));
+                }
+                solver.logical_arms.record_event();
+                if let Some(n) = item.register_read_occurrence {
+                    assert!(matches!(item.event, Event::ReadReg(..)));
+                    solver.logical_arms.mark_register_read(n);
+                }
+                solver.transaction_events.push(Arc::new(item.event));
+                solver.transaction_event_guards.push(item.guard.map(Arc::new));
+                if item.cycle {
+                    solver.logical_arms.mark_cycle(solver.transaction_events.len());
+                }
+            }
+            solver.transaction_conditions.extend(conditions);
+            let snapshot = solver.freeze_arm_error(owner, Some(reads));
+            solver.invalidate_error_snapshot(start);
+            solver.transaction_conditions.truncate(depth);
+            solver.logical_arms.owners.truncate(start);
+            solver.transaction_events.truncate(start);
+            solver.transaction_event_guards.truncate(start);
+            snapshot
+        })
+    }
+
     /// 共同事件归于片入口；各前沿继续使用原读取序号、周期和已撤销读取的位置。
     pub(crate) fn import_slice_suffix(&mut self, parent: LogicalArm, suffix: SliceSuffix<B>) -> ImportedArms {
         assert!(!self.savepoints.is_empty() && !self.transaction_invalid(), "片导入需要有效的保存点");
