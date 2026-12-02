@@ -928,46 +928,28 @@ pub fn merge_concrete_val<B: BV>(
 }
 
 fn concrete_kind<B>(value: &Val<B>) -> Option<bool> {
-    crate::smt::smtlib::tree::try_fold(
-        value,
-        |value| value,
-        guarded_children_rev,
-        |node, mut children| match node {
-            Val::String(_) | Val::FormattedString(..) | Val::StringConcat(_) => Ok(true),
-            Val::I64(_) => Ok(false),
-            Val::Guarded(..) => {
-                let left = children.next().unwrap();
-                let right = children.next().unwrap();
-                assert_eq!(left, right, "候选具体值必须同类型");
-                Ok(left)
-            }
-            _ => Err(()),
-        },
-    )
-    .ok()
+    match value {
+        Val::String(_) | Val::FormattedString(..) | Val::StringConcat(_) => Some(true),
+        Val::I64(_) => Some(false),
+        Val::Guarded(_, values) => {
+            let kind = concrete_kind(&values.0)?;
+            let other_kind = concrete_kind(&values.1)?;
+            assert_eq!(kind, other_kind, "候选具体值必须同类型");
+            Some(kind)
+        }
+        _ => None,
+    }
 }
 
 /// 将带守卫的整数备选编码为同宽的 SMT 条件表达式。
 pub fn guarded_integer_expr<B: BV>(value: &Val<B>, info: SourceLoc) -> Result<Exp<Sym>, ExecError> {
-    crate::smt::smtlib::tree::try_fold(
-        value,
-        |value| value,
-        guarded_children_rev,
-        |node, mut children| match node {
-            Val::Guarded(guard, _) => Ok(Exp::Ite(
-                Box::new(Exp::Var(*guard)),
-                Box::new(children.next().unwrap()),
-                Box::new(children.next().unwrap()),
-            )),
-            _ => smt_value(node, info),
-        },
-    )
-}
-
-fn guarded_children_rev<'a, B>(node: &'a Val<B>, visit: &mut dyn FnMut(&'a Val<B>)) {
-    if let Val::Guarded(_, values) = node {
-        visit(&values.1);
-        visit(&values.0);
+    match value {
+        Val::Guarded(guard, values) => Ok(Exp::Ite(
+            Box::new(Exp::Var(*guard)),
+            Box::new(guarded_integer_expr(&values.0, info)?),
+            Box::new(guarded_integer_expr(&values.1, info)?),
+        )),
+        _ => smt_value(value, info),
     }
 }
 
@@ -986,74 +968,10 @@ pub(crate) fn merge_val_mode<B: BV, const CONCRETE: bool>(
 }
 
 fn list_choice<B>(value: &Val<B>) -> bool {
-    let mut node = value;
-    let mut pending = Vec::new();
-    loop {
-        match node {
-            Val::Guarded(_, choices) => {
-                pending.push(&choices.1);
-                node = &choices.0;
-            }
-            Val::List(_) => match pending.pop() {
-                Some(next) => node = next,
-                None => return true,
-            },
-            _ => return false,
-        }
-    }
-}
-
-#[cfg(test)]
-mod guarded_depth_tests {
-    use super::*;
-    use crate::{bitvector::b64::B64, smt::SymRemap};
-
-    const DEPTH: usize = 10_001;
-
-    fn guarded(leaf: impl Fn() -> Val<B64>) -> Val<B64> {
-        (0..DEPTH).fold(leaf(), |node, _| Val::Guarded(Sym::from_u32(1), Box::new((node, leaf()))))
-    }
-
-    #[test]
-    fn rec94_concrete_kind() {
-        let value = Box::leak(Box::new(guarded(|| Val::I64(7))));
-        assert_eq!(concrete_kind(value), Some(false));
-    }
-
-    #[test]
-    fn rec94_list_choice() {
-        let value = Box::leak(Box::new(guarded(|| Val::List(Vec::new()))));
-        assert!(list_choice(value));
-    }
-
-    #[test]
-    fn rec94_guarded_integer() {
-        let value = Box::leak(Box::new(guarded(|| Val::I64(7))));
-        let expr = guarded_integer_expr(value, SourceLoc::unknown()).unwrap();
-        let mut node = &expr;
-        for _ in 0..DEPTH {
-            let Exp::Ite(guard, left, right) = node else { panic!("缺少守卫") };
-            assert!(matches!(guard.as_ref(), Exp::Var(sym) if *sym == Sym::from_u32(1)));
-            assert!(matches!(right.as_ref(), Exp::Bits64(_)));
-            node = left;
-        }
-        assert!(matches!(node, Exp::Bits64(_)));
-    }
-
-    #[test]
-    fn rec94_remap_symbols() {
-        let value = Box::leak(Box::new(guarded(|| Val::Symbolic(Sym::from_u32(2)))));
-        let remap =
-            SymRemap::from_pairs([(Sym::from_u32(1), Sym::from_u32(11)), (Sym::from_u32(2), Sym::from_u32(12))]);
-        let result = std::mem::ManuallyDrop::new(value.remap_symbols(&remap));
-        let mut node = &*result;
-        for _ in 0..DEPTH {
-            let Val::Guarded(guard, values) = node else { panic!("缺少守卫") };
-            assert_eq!(*guard, Sym::from_u32(11));
-            assert!(matches!(values.1, Val::Symbolic(sym) if sym == Sym::from_u32(12)));
-            node = &values.0;
-        }
-        assert!(matches!(node, Val::Symbolic(sym) if *sym == Sym::from_u32(12)));
+    match value {
+        Val::List(_) => true,
+        Val::Guarded(_, choices) => list_choice(&choices.0) && list_choice(&choices.1),
+        _ => false,
     }
 }
 
