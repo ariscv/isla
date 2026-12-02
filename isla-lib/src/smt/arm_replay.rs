@@ -222,6 +222,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
             solver.enums.enums.remove(&name).unwrap().dec_refs(solver.ctx.z3_ctx);
         }
         // 正文创建的枚举可在事务内共享，退出 B 后只保留入口可见的枚举。
+        solver.detach_committed_events();
         solver.trace.head.clear();
         solver.trace.event_guards.clear();
         solver.clear_stashed_model();

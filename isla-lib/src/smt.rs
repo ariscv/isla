@@ -1000,15 +1000,17 @@ impl<B: BV> Trace<B> {
             .flat_map(|trace| trace.head_events().rev())
     }
 
-    fn record_event_guards(
+    fn record_event_guards<'a>(
         &mut self,
         offset: usize,
-        events: &[(Option<Exp<Sym>>, Event<B>)],
+        events: impl Iterator<Item = (Option<&'a Exp<Sym>>, &'a Event<B>)>,
         ordered_register_reads: bool,
-    ) {
-        self.event_guards.extend(events.iter().enumerate().filter_map(|(index, (guard, event))| {
+    ) where
+        B: 'a,
+    {
+        self.event_guards.extend(events.enumerate().filter_map(|(index, (guard, event))| {
             if event.has_trace_guard(ordered_register_reads) || event.is_cycle() {
-                guard.as_ref().map(|guard| (offset + index, guard.clone()))
+                guard.cloned().map(|guard| (offset + index, guard))
             } else {
                 None
             }
@@ -2326,7 +2328,7 @@ pub struct Solver<'ctx, B> {
     logical_arms: logical_arm::LogicalArms,
     // 与缓冲事件一一对应；不改变 Event，避免波及全部迹消费方。
     transaction_event_guards: Vec<Option<Arc<Exp<Sym>>>>,
-    committed_transaction_events: Vec<(Option<Exp<Sym>>, Event<B>)>,
+    committed_transaction_events: transaction::CommittedEvents<B>,
     last_committed_transaction: Option<(SolverTransaction, usize)>,
     transaction_conditions: Vec<Exp<Sym>>,
     // 与条件栈对齐：None 已创建 native scope；Some 持有创建时绑定的延迟 guard。
@@ -3243,7 +3245,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     .then(|| finite_domain::PrefixIndex::new(ctx)),
                 logical_arms: logical_arm::LogicalArms::default(),
                 transaction_event_guards: Vec::new(),
-                committed_transaction_events: Vec::new(),
+                committed_transaction_events: transaction::CommittedEvents::default(),
                 last_committed_transaction: None,
                 transaction_conditions: Vec::new(),
                 transaction_condition_scopes: Vec::new(),
@@ -3810,6 +3812,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 savepoint.invalid = true;
             }
             return;
+        }
+        let committed = self.committed_transaction_events.range();
+        if !committed.is_empty()
+            && (self.trace.head[committed].iter().any(defines_sym)
+                || self.trace.projected.iter().flat_map(|segment| segment.iter()).any(defines_sym))
+        {
+            self.detach_committed_events();
         }
         let mut trace = &mut self.trace;
         loop {
@@ -4692,7 +4701,7 @@ pub(crate) fn take_smtperf_report() -> Option<String> {
 pub fn checkpoint<B: BV>(solver: &mut Solver<B>) -> Checkpoint<B> {
     assert!(solver.savepoints.is_empty(), "普通任务检查点需要关闭全部保存点");
     solver.last_committed_transaction = None;
-    solver.committed_transaction_events.clear();
+    solver.committed_transaction_events = transaction::CommittedEvents::default();
     let mut point = solver.trace.checkpoint(solver.next_var);
     point.cycles = solver.cycles;
     point
