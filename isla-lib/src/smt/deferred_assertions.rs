@@ -176,11 +176,22 @@ impl<B: BV> Solver<'_, B> {
 
     /// B 从私有检查点执行。补齐 A 中排在 B 前面的断言和活动的祖先守卫，
     /// 保留每项义务和类型域事实在臂内的执行边界。
+    #[cfg(test)]
     pub(crate) fn import_arm_assertions(
         &mut self,
         remote: Option<DeferredArmAssertions>,
         suffix: &mut [ArmSuffixEvent<B>],
     ) {
+        self.import_suffix_assertions(remote, suffix.iter_mut().map(|item| &mut item.event));
+    }
+
+    pub(crate) fn import_suffix_assertions<'a>(
+        &mut self,
+        remote: Option<DeferredArmAssertions>,
+        suffix: impl Iterator<Item = &'a mut Event<B>>,
+    ) where
+        B: 'a,
+    {
         assert_eq!(self.deferred_assertions.is_some(), remote.is_some(), "两臂的延后查询模式必须一致");
         let Some(mut remote) = remote else { return };
         let ancestors = (!self.transaction_conditions.is_empty()).then(|| {
@@ -192,7 +203,7 @@ impl<B: BV> Solver<'_, B> {
                 ancestors.iter().flat_map(|_| remote.obligations.iter().map(|item| item.bad)).collect();
             let prior = self.preceding_prefix(SourceLoc::unknown(), false);
             for item in suffix {
-                if let Event::Smt(Def::DefineConst(sym, exp), ..) = &mut item.event {
+                if let Event::Smt(Def::DefineConst(sym, exp), ..) = item {
                     if anchor == Some(*sym) {
                         assert_eq!(*exp, Exp::Bool(true), "远端前缀起点必须从 true 开始");
                         *exp = Exp::Var(prior);

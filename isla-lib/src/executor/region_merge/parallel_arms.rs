@@ -195,57 +195,48 @@ fn run_b<'ir, B: BV>(
             }
             Err(e) => return Err(e),
         };
-        if dead {
-            // 死臂没有继续帧，入口帧只携带公共计时和历史。失败点另有自己的冻结帧。
-            frame = base.clone();
-            frame.region_arm = Some(owner);
-        }
         if cancelled.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let Some(outer) = &frame.region_execution else { return Ok(None) };
-        let at_join = frame.backtrace.len() == entry_depth
-            && match outer_region.join {
-                RegionPoint::Instruction(join) => frame.pc == join,
-                RegionPoint::FunctionExit => matches!(frame.instrs.get(frame.pc), Some(Instr::End)),
+        frame.path_timing.pause_active();
+        let timing = frame.path_timing.snapshot();
+        let mut frames = if dead {
+            Vec::new()
+        } else if frame.region_arrivals.is_empty() {
+            vec![frame]
+        } else {
+            std::mem::take(&mut frame.region_arrivals)
+        };
+        for frame in &mut frames {
+            let Some(outer) = &frame.region_execution else { return Ok(None) };
+            let at_join = frame.backtrace.len() == entry_depth
+                && match outer_region.join {
+                    RegionPoint::Instruction(join) => frame.pc == join,
+                    RegionPoint::FunctionExit => matches!(frame.instrs.get(frame.pc), Some(Instr::End)),
+                };
+            let returned_to_caller = match (&base.stack_call, &frame.stack_call) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
             };
-        let returned_to_caller = match (&base.stack_call, &frame.stack_call) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if (!dead && !at_join)
-            || !returned_to_caller
-            || !Arc::ptr_eq(&outer.region, &outer_region)
-            || outer.pending_branch.is_some()
-            || !frame.region_arrivals.is_empty()
-            || frame.arm_error.is_some()
-            || frame.pending_retry_operand.is_some()
-            || frame.local_state.expression_retry_operands.is_some()
-        {
-            return Ok(None);
-        }
-        // 所有存活片段必须收束到这一条；其逻辑臂可以与最初分配的 owner 不同。
-        let Some(suffix) = solver.export_arm_suffix(frame.region_arm.expect("到达帧必须有逻辑臂")) else {
-            return Ok(None);
-        };
-        // 枚举 sort 在本 Context 首次声明时还会占用成员编号，应在 A 的命名空间中执行。
-        if suffix.iter().any(|item| matches!(item.event, Event::Smt(smtlib::Def::DefineEnum(..), ..))) {
-            return Ok(None);
-        }
-        if dead {
-            // commit_dead_transaction 只留下 ¬g。新枚举或其它不可移交的后缀由 A 重跑。
-            if !matches!(suffix.as_slice(), [item] if item.guard.as_ref() == Some(&guard)
-                && matches!(&item.event, Event::Smt(smtlib::Def::Assert(smtlib::Exp::Not(inner)), ..) if **inner == guard))
+            if !at_join
+                || !returned_to_caller
+                || !Arc::ptr_eq(&outer.region, &outer_region)
+                || outer.pending_branch.is_some()
+                || !region_arm::transferable_entry(frame)
+                || prefix_commit::is_cut(frame)
             {
                 return Ok(None);
             }
+            frame.region_execution.as_mut().unwrap().remote_cancel = None;
+        }
+        let suffix = solver.export_slice_suffix();
+        if suffix.events.iter().any(|event| matches!(event.as_ref(), Event::Smt(smtlib::Def::DefineEnum(..), ..))) {
+            return Ok(None);
         }
         if !errors.tasks.get_mut().unwrap().iter().all(|task| transferable_error(task, &prefix, start)) {
             return Ok(None);
         }
-        frame.path_timing.pause_active();
-        frame.region_execution.as_mut().unwrap().remote_cancel = None;
         let errors = std::mem::take(errors.tasks.get_mut().unwrap())
             .into_iter()
             .map(|task| ErrorLeaf {
@@ -265,7 +256,8 @@ fn run_b<'ir, B: BV>(
             scalar_layouts: solver.export_scalar_layouts(start),
             suffix,
             deferred: solver.take_arm_assertions(),
-            frame,
+            frames,
+            timing,
         }))
     };
     let result = if solver.defer_region_checks() { solver.with_deferred_region_queries(run) } else { run(solver) };
@@ -519,7 +511,7 @@ pub(in crate::executor) fn arm_context(options: (crate::smt::SolverOptions, bool
 pub(super) enum Received<'ir, B> {
     Retry,
     Dead,
-    Arrived(LocalFrame<'ir, B>),
+    Arrived(Vec<LocalFrame<'ir, B>>),
 }
 
 pub(super) fn receive<'ir, 'task, B: BV>(
@@ -577,7 +569,7 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     }
     let result = cell.take();
     if let Ok(Some(packet)) = &result {
-        base.path_timing.include_parallel(packet.frame.path_timing.snapshot());
+        base.path_timing.include_parallel(packet.timing);
     }
     base.path_timing.start_active();
     let Some(mut packet) = result? else {
@@ -585,22 +577,14 @@ pub(super) fn receive<'ir, 'task, B: BV>(
         return Ok(Received::Retry);
     };
     let import = cost.map(|_| ArmCpu::start());
-    let start = solver.next_join_symbol();
-    let count = packet.symbols.end - packet.symbols.start;
-    let end = start.checked_add(count).expect("区域臂编号溢出");
-    let remap = if count != 0 && start != packet.symbols.start {
-        let remap = region_arm::remap_region_arm_symbols(
-            Sym::from_u32(start),
-            vec![(packet.region.clone(), packet.arm.clone(), packet.symbols.clone().map(Sym::from_u32).collect())],
-        );
-        packet.remap_symbols(&remap, base.region_merge_records.len());
-        remap
-    } else {
-        SymRemap::from_pairs([])
-    };
+    let remap =
+        region_arm::reserve_arm_symbols(solver, packet.region.clone(), packet.arm.clone(), packet.symbols.clone());
+    if let Some(remap) = &remap {
+        packet.remap_symbols(remap, base.region_merge_records.len());
+    }
+    let remap = remap.unwrap_or_default();
     let parent = solver.current_logical_arm();
     let owner = solver.new_logical_arm(parent);
-    solver.reserve_join_symbols(start, end);
     for leaf in packet.errors {
         region_arm::observe(state, "imported_error").expect("错误叶观察点不可失败");
         sink.submit_consumer_error(import_error(
@@ -613,8 +597,8 @@ pub(super) fn receive<'ir, 'task, B: BV>(
             solver,
         ));
     }
-    solver.import_arm_assertions(packet.deferred, &mut packet.suffix);
-    solver.import_arm_suffix(owner, packet.suffix);
+    solver.import_suffix_assertions(packet.deferred, packet.suffix.events.iter_mut().map(Arc::make_mut));
+    let mapped = solver.import_slice_suffix(owner, packet.suffix);
     if packet.dead {
         solver.discard_logical_arm_effects(owner);
         if let (Some(cost), Some(timer)) = (cost, import) {
@@ -624,14 +608,22 @@ pub(super) fn receive<'ir, 'task, B: BV>(
         return Ok(Received::Dead);
     }
     solver.import_scalar_layouts(packet.scalar_layouts);
-    packet.frame.region_execution.as_mut().unwrap().remote_cancel =
-        base.region_execution.as_ref().unwrap().remote_cancel.clone();
-    packet.frame.region_arm = Some(owner);
-    packet.frame.path_timing = base.path_timing.clone();
-    promote_initials(base, &packet.frame, solver);
+    for frame in &mut packet.frames {
+        frame.region_execution.as_mut().unwrap().remote_cancel =
+            base.region_execution.as_ref().unwrap().remote_cancel.clone();
+        let arm = mapped.get(frame.region_arm.expect("到达帧必须有逻辑臂"));
+        frame.region_arm = Some(arm);
+        crate::executor::stats::region_cost::make_mut(&mut frame.local_state)
+            .speculative_access
+            .as_mut()
+            .unwrap()
+            .arm = Some(arm);
+        frame.path_timing = base.path_timing.clone();
+        promote_initials(base, frame, solver);
+    }
     if let (Some(cost), Some(timer)) = (cost, import) {
         ArmCost::sample(&cost.import, timer.elapsed());
     }
     region_arm::observe(state, "imported")?;
-    Ok(Received::Arrived(packet.frame))
+    Ok(Received::Arrived(packet.frames))
 }

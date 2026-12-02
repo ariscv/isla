@@ -2207,8 +2207,8 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         cost.as_deref(),
                     )? {
                         parallel_arms::Received::Dead => continue,
-                        parallel_arms::Received::Arrived(arm) => {
-                            arms[1].push(arm);
+                        parallel_arms::Received::Arrived(arrivals) => {
+                            arms[1].extend(arrivals);
                             continue;
                         }
                         parallel_arms::Received::Retry => (),

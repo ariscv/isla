@@ -775,6 +775,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 导出当前保存点内一个逻辑臂可见的纯数据后缀及读取投影元数据。
+    #[cfg(test)]
     pub(crate) fn export_arm_suffix(&self, arm: LogicalArm) -> Option<Vec<ArmSuffixEvent<B>>> {
         let start = self.savepoints.last().expect("远端臂导出必须位于保存点内").events_len;
         self.transaction_events[start..]

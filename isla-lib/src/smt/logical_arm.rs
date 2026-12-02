@@ -3,7 +3,7 @@ mod dependencies;
 mod transfer;
 use super::*;
 use std::num::NonZeroUsize;
-pub(crate) use transfer::{ImportedArms, SliceSuffix};
+pub(crate) use transfer::SliceSuffix;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LogicalArm(NonZeroUsize);

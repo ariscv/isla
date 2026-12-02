@@ -1705,3 +1705,48 @@ fn slice_parallel_probe_can_project_two_arrivals_with_interleaved_events() {
     assert_eq!(solver.get_cycle_count(), 0);
     solver.rollback_transaction(root);
 }
+
+#[test]
+fn slice_parallel_isolates_worker_symbols_at_import() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let worker_ctx = Context::new(Config::new());
+    let mut receiver = Solver::<B64>::new(&ctx);
+    let entry = receiver.arm_entry_checkpoint();
+    let imported_start = receiver.next_join_symbol();
+    let root = receiver.start_transaction();
+    let parent = receiver.new_logical_arm(None);
+    let mut results = Vec::new();
+    for datum in [11, 22] {
+        let mut worker = Solver::from_checkpoint(&worker_ctx, entry.clone());
+        let tx = worker.start_transaction();
+        let arm = worker.new_logical_arm(None);
+        let data = worker
+            .with_logical_arm(arm, |worker| worker.define_bitvector(smtlib::bits64(datum, 8), SourceLoc::unknown()));
+        let end = worker.next_join_symbol();
+        let mut suffix = worker.export_slice_suffix();
+        worker.rollback_transaction(tx);
+        use crate::executor::region_arm::{reserve_arm_symbols, ArmPath, RegionId};
+        let remap = reserve_arm_symbols(
+            &mut receiver,
+            RegionId::new(vec![0]),
+            ArmPath::new(vec![results.len()]),
+            imported_start..end,
+        );
+        let imported = if let Some(remap) = remap {
+            suffix.remap_symbols(&remap);
+            remap.get(data)
+        } else {
+            data
+        };
+        receiver.import_slice_suffix(parent, suffix);
+        results.push((imported, datum));
+    }
+    assert_ne!(results[0].0, results[1].0, "各片即使从同一编号开始，也须得到独立的本地定义");
+    for (symbol, datum) in results {
+        assert!(receiver.is_sail_bitvector(symbol));
+        let differs = Not(Box::new(Eq(Box::new(Var(symbol)), Box::new(smtlib::bits64(datum, 8)))));
+        assert_eq!(receiver.check_sat_with(&differs, SourceLoc::unknown()), Unsat);
+    }
+    receiver.rollback_transaction(root);
+}

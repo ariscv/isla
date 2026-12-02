@@ -22,6 +22,25 @@ impl ImportedArms {
     }
 }
 
+impl<B: BV> SliceSuffix<B> {
+    pub(crate) fn remap_symbols(&mut self, remap: &SymRemap) {
+        for event in &mut self.events {
+            *event = Arc::new(remap.event(event));
+        }
+        let mut previous: Option<(Arc<Exp<Sym>>, Arc<Exp<Sym>>)> = None;
+        for guard in self.guards.iter_mut().flatten() {
+            if let Some((original, mapped)) = &previous {
+                if Arc::ptr_eq(original, guard) {
+                    *guard = mapped.clone();
+                    continue;
+                }
+            }
+            let mapped = Arc::new(remap.exp(guard));
+            previous = Some((std::mem::replace(guard, mapped.clone()), mapped));
+        }
+    }
+}
+
 impl<B: BV> Solver<'_, B> {
     /// worker 即将撤销自己的根保存点。事件载荷与已经冻结的错误快照继续共享。
     pub(crate) fn export_slice_suffix(&self) -> SliceSuffix<B> {
