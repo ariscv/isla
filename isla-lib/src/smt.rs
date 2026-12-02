@@ -4273,6 +4273,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     return Sat;
                 }
                 Ok(_) => (),
+                Err(ExecError::ProgramStopped) => return Error(SmtError::ProgramStopped),
                 Err(ExecError::Smt(error)) => return Error(error),
                 Err(error) => panic!("布尔条件模型求值失败: {error}"),
             }
@@ -5013,6 +5014,35 @@ mod tests {
         assert_eq!(path_smt_stats().calls, 0);
         solver.assert(Var(x));
         assert_eq!(solver.check_sat_with(&Not(Box::new(Var(x))), info), SmtResult::Unsat);
+    }
+
+    #[test]
+    fn cached_bool_model_eval_propagates_program_stop() {
+        if !crate::run_in_test_process(concat!(module_path!(), "::cached_bool_model_eval_propagates_program_stop")) {
+            return;
+        }
+        use crate::executor::program_control::{self, CheckScope, ProgramControl};
+
+        configure_tastic(Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let info = SourceLoc::unknown();
+        let condition = Exp::Var(solver.declare_const(smtlib::Ty::Bool, info));
+        assert_eq!(solver.check_sat_with(&condition, info), SmtResult::Sat);
+        assert_eq!(solver.cached_bool_value(&condition).unwrap(), Some(true));
+
+        // 预热化简缓存，使停止发生在模型求值入口，而非此前的原生化简。
+        let mut target = solver.translate_exp(&condition);
+        assert!(target.simplify_small());
+        assert!(target.simplify());
+        let mut control = ProgramControl::install();
+        control.set_timeout(Instant::now() - Duration::from_secs(1), Duration::from_millis(1));
+        let _checks = CheckScope::enter(true);
+        assert!(target.simplify());
+        assert!(!program_control::interrupted());
+
+        assert_eq!(solver.check_sat_with(&condition, info), SmtResult::Error(SmtError::ProgramStopped));
+        assert!(program_control::interrupted());
     }
 
     #[test]
