@@ -111,7 +111,8 @@ struct DeferredPrefix {
 }
 
 struct PrefixStep {
-    assertion_event: usize,
+    first_assertion: usize,
+    last_assertion: usize,
     definition_event: usize,
     sym: Sym,
 }
@@ -234,9 +235,9 @@ impl<B: BV> Solver<'_, B> {
         while prefix
             .steps
             .last()
-            .is_some_and(|step| step.assertion_event >= start || (rollback && step.definition_event >= start))
+            .is_some_and(|step| step.last_assertion >= start || (rollback && step.definition_event >= start))
         {
-            prefix.scanned = prefix.scanned.min(prefix.steps.pop().unwrap().assertion_event);
+            prefix.scanned = prefix.scanned.min(prefix.steps.pop().unwrap().first_assertion);
         }
         if rollback && prefix.anchor_event.is_some_and(|index| index >= start) {
             assert!(prefix.steps.is_empty(), "回滚前缀起点时不得留下后继定义");
@@ -262,7 +263,8 @@ impl<B: BV> Solver<'_, B> {
         prefix.anchor_event = prefix.anchor_event.map(offset);
         let first = prefix.steps.partition_point(|step| step.definition_event < start);
         for step in &mut prefix.steps[first..] {
-            step.assertion_event = offset(step.assertion_event);
+            step.first_assertion = offset(step.first_assertion);
+            step.last_assertion = offset(step.last_assertion);
             step.definition_event = offset(step.definition_event);
         }
     }
@@ -430,6 +432,23 @@ impl<B: BV> Solver<'_, B> {
         self.with_def_attrs(attrs, |solver| solver.define_const(exp, info))
     }
 
+    fn append_prefix_block(&mut self, prior: Sym, conjuncts: &mut Vec<(usize, Exp<Sym>)>, info: SourceLoc) -> Sym {
+        let first_assertion = conjuncts.first().expect("前缀块必须有断言").0;
+        let last_assertion = conjuncts.last().unwrap().0;
+        let conjunction = conjuncts
+            .drain(..)
+            .fold(Exp::Var(prior), |prefix, (_, assertion)| Exp::And(Box::new(prefix), Box::new(assertion)));
+        let definition_event = self.transaction_events.len();
+        let sym = self.define_deferred_const(conjunction, info, true);
+        self.deferred_assertions.as_mut().unwrap().prefix.steps.push(PrefixStep {
+            first_assertion,
+            last_assertion,
+            definition_event,
+            sym,
+        });
+        sym
+    }
+
     fn preceding_prefix(&mut self, info: SourceLoc, local_slice: bool) -> Sym {
         // 只取在本义务之前出现的断言；已提交的兄弟臂断言已带守卫。
         // 片内义务的反例已包含该片前提。远端臂导入时使用完整前缀。
@@ -448,6 +467,9 @@ impl<B: BV> Solver<'_, B> {
         }
         let prefix = &state.prefix;
         let mut sym = prefix.steps.last().map_or_else(|| state.arm.prefix_anchor.unwrap(), |step| step.sym);
+        // 合取的原始顺序不变。每块共享一个绑定，保存点只记录这一块的源事件范围。
+        const ASSERTIONS_PER_BLOCK: usize = 64;
+        let mut conjuncts = Vec::new();
         for index in prefix.scanned..end {
             let Event::Smt(Def::Assert(exp), ..) = self.transaction_events[index].as_ref() else { continue };
             if slice.is_some() && self.assertion_excluded_by_loop_slice(exp) {
@@ -459,14 +481,13 @@ impl<B: BV> Solver<'_, B> {
             {
                 continue;
             }
-            let conjunction = Exp::And(Box::new(Exp::Var(sym)), Box::new(exp.clone()));
-            let definition_event = self.transaction_events.len();
-            sym = self.define_deferred_const(conjunction, info, true);
-            self.deferred_assertions.as_mut().unwrap().prefix.steps.push(PrefixStep {
-                assertion_event: index,
-                definition_event,
-                sym,
-            });
+            conjuncts.push((index, exp.clone()));
+            if conjuncts.len() == ASSERTIONS_PER_BLOCK {
+                sym = self.append_prefix_block(sym, &mut conjuncts, info);
+            }
+        }
+        if !conjuncts.is_empty() {
+            sym = self.append_prefix_block(sym, &mut conjuncts, info);
         }
         // 本轮在末尾只追加定义，下轮从新事件起扫描。
         self.deferred_assertions.as_mut().unwrap().prefix.scanned = self.transaction_events.len();
