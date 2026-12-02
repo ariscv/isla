@@ -25,7 +25,6 @@ fn continuation<'ir, B: BV>(
         || !frame.backtrace.is_empty()
         || frame.region_arrivals.len() < 2
         || limits.merge_concrete_values
-        || limits.ordered_events
     {
         return None;
     }

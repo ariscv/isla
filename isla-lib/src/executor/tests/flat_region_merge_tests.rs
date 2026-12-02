@@ -7,7 +7,6 @@ fn limits(merge: bool) -> ExecutionLimits {
         .with_region_global_state(true)
         .with_region_loop_analysis(true);
     limits.merge_strategy = crate::config::MergeStrategy::Flat;
-    limits.ordered_events = std::env::args().any(|arg| arg == "--test-threads=2");
     limits
 }
 
@@ -34,17 +33,15 @@ fn flat_child(test: &str) -> bool {
         return true;
     }
     for output_mode in ["--nocapture", "--show-output"] {
-        for threads in ["--test-threads=1", "--test-threads=2"] {
-            let args = ["--exact", &name, output_mode, threads];
-            let defer = output_mode == "--show-output";
-            let output = std::process::Command::new(std::env::current_exe().unwrap()).args(args).output().unwrap();
-            assert!(
-                output.status.success(),
-                "defer={defer}, {threads}: {}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+        let args = ["--exact", &name, output_mode, "--test-threads=1"];
+        let defer = output_mode == "--show-output";
+        let output = std::process::Command::new(std::env::current_exe().unwrap()).args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "defer={defer}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     false
 }
@@ -226,8 +223,8 @@ fn flat_keeps_entry_local_at_interior_join() {
 }
 
 #[test]
-fn flat_ordered_events_opposite_register_orders() {
-    if !flat_child("flat_ordered_events_opposite_register_orders") {
+fn flat_merges_opposite_register_write_orders() {
+    if !flat_child("flat_merges_opposite_register_write_orders") {
         return;
     }
     let mut shared = empty_shared_state();
@@ -253,19 +250,7 @@ fn flat_ordered_events_opposite_register_orders() {
     let forked = run(false);
     let merged = run(true);
     equivalent_register_paths(&forked, &merged, 1);
-    let ordered = limits(true).ordered_events;
-    assert_eq!(equivalent_paths(&forked, &merged, 1, true), (2, if ordered { 2 } else { 1 }));
-    if ordered {
-        assert!(
-            shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::RegisterSequence"]
-                .as_u64()
-                .unwrap()
-                > 0
-        );
-    } else {
-        assert_eq!(merged[0].records.len(), 1);
-        assert_eq!(merged[0].events.iter().filter(|event| matches!(event, Event::WriteReg(..))).count(), 2);
-    }
+    assert_eq!(equivalent_paths(&forked, &merged, 1, true), (2, 1));
 }
 
 fn diamond(

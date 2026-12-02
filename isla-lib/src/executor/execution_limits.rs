@@ -126,7 +126,6 @@ pub struct ExecutionLimits {
     pub arms_as_tasks: bool,
     pub parallel: crate::config::PathMergeParallelConfig,
     pub merge_strategy: crate::config::MergeStrategy,
-    pub ordered_events: bool,
     pub max_region_fragments: Option<usize>,
     /// 已选定的 Sail 异常构造子，在设置 have_exception 时过滤。
     pub filter_model_exceptions: Arc<[String]>,
@@ -169,7 +168,6 @@ impl Default for ExecutionLimits {
             arms_as_tasks: merge.arms_as_tasks,
             parallel: merge.parallel,
             merge_strategy: Default::default(),
-            ordered_events: false,
             max_region_fragments: None,
             filter_model_exceptions: Arc::from([]),
             filter_match_failures: false,
@@ -338,9 +336,6 @@ impl ExecutionLimits {
         self.max_region_fragments = config.path_merge.fragment_limit().expect("区域片段上限必须已校验");
         if let Some(value) = config.path_merge.strategy {
             self.merge_strategy = value;
-        }
-        if let Some(value) = config.path_merge.ordered_events {
-            self.ordered_events = value;
         }
         if let Some(value) = config.path_merge.enabled {
             self = self.with_path_merging(value);

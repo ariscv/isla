@@ -309,7 +309,6 @@ fn region_merge_poison_slots_ptwalk_nested_ppn() {
     let (_, 1, 0) = run(&live, plain) else { panic!("可观察的未初始化 ppn 必须保留错误路径") };
     for strategy in strategies() {
         let limits = strategy.limits().with_region_global_state(true);
-        let ordered = limits.ordered_events;
         let (merged, errors, rejections) = run(&dead, limits.clone());
         assert_eq!((errors, rejections), (0, 0), "{strategy:?}");
         assert_eq!(equivalent_paths(&reference, &merged, 1, true), (2, 1), "{strategy:?}");
@@ -336,7 +335,6 @@ fn region_merge_poison_slots_ptwalk_nested_ppn() {
                     let mut model = Model::new(&mut solver);
                     model.set_complete_model(true);
                     let mut access = Vec::new();
-                    let mut write_order = Vec::new();
                     for (event, guard) in trace.into_iter().rev() {
                         if guard.is_some_and(|guard| {
                             model.get_exp(&guard).unwrap().unwrap_exp() == smtlib::Exp::Bool(false)
@@ -344,14 +342,7 @@ fn region_merge_poison_slots_ptwalk_nested_ppn() {
                             continue;
                         }
                         match event {
-                            Event::WriteReg(name, fields, value) if ordered => {
-                                assert_eq!(name, reg);
-                                assert!(fields.is_empty());
-                                assert_eq!(model.get_val(&value).unwrap(), Val::Bool(direction));
-                                write_order.push("write_reg");
-                            }
                             Event::ReadMem { address, value, bytes, .. } => {
-                                write_order.push("read_mem");
                                 access.push((
                                     false,
                                     model.get_val(&address).unwrap(),
@@ -360,7 +351,6 @@ fn region_merge_poison_slots_ptwalk_nested_ppn() {
                                 ));
                             }
                             Event::WriteMem { address, data, bytes, .. } => {
-                                write_order.push("write_mem");
                                 access.push((
                                     true,
                                     model.get_val(&address).unwrap(),
@@ -374,9 +364,6 @@ fn region_merge_poison_slots_ptwalk_nested_ppn() {
                     let address = Val::Bits(B64::new(0x1000, 64));
                     let byte = Val::Bits(B64::new(if direction { 0x22 } else { 0x11 }, 8));
                     assert_eq!(access, [(true, address.clone(), 1, byte.clone()), (false, address, 1, byte)]);
-                    if ordered {
-                        assert_eq!(write_order, ["write_reg", "write_mem", "read_mem"], "{strategy:?}");
-                    }
                 }
             }
             assert_eq!(checked, 2);

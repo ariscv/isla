@@ -28,17 +28,12 @@ pub(in crate::executor) fn pause<'ir, B: BV>(
     let instruction = &frame.instrs[frame.pc];
     if matches!(instruction, Instr::PrimopVariadic(_, f, _, _)
         if primop::variadic_effect(*f) == Some(primop::Effect::ReadsMemory))
-        && frame.memory().has_opaque_read_callback(false)
+        && !frame.memory().is_pure_reader()
     {
         if timeout.timed_out_with(|| frame.path_timing.snapshot()) {
             return Err(ExecError::Timeout);
         }
-        let reason = if frame.memory().is_pure_reader() {
-            SpeculativeRejectReason::StateEffect
-        } else {
-            SpeculativeRejectReason::ImpureMemoryRead
-        };
-        return Ok(Some(suspend(frame, reason)));
+        return Ok(Some(suspend(frame, SpeculativeRejectReason::ImpureMemoryRead)));
     }
     if is_interrupt(instruction, state, shared) {
         if timeout.timed_out_with(|| frame.path_timing.snapshot()) {
@@ -90,11 +85,7 @@ pub(in crate::executor) fn pause<'ir, B: BV>(
 }
 
 fn suspend<B: BV>(frame: &mut LocalFrame<B>, reason: SpeculativeRejectReason) -> Run<B> {
-    let error = if reason == SpeculativeRejectReason::StateEffect {
-        reject_with_detail(frame, reason, RejectionDetail::StateEffect(StateEffectReason::CustomRegion))
-    } else {
-        reject(frame, reason)
-    };
+    let error = reject(frame, reason);
     frame.region_execution.as_mut().unwrap().ordinary_effect = Some(Frontier::Callback(error));
     Run::Suspended
 }

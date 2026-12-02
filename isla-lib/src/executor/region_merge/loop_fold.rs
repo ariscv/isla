@@ -61,13 +61,7 @@ pub(super) fn compact_history<'ir, B: BV>(
     info: SourceLoc,
 ) {
     for frame in exit_prefix.iter_mut().chain(std::iter::once(&mut *next)) {
-        let access = frame.local_state.speculative_access.as_ref().unwrap();
-        frame.region_merge_records.compact_loop_suffix(
-            &base.region_merge_records,
-            access.global_state || !access.ordered_events,
-            solver,
-            info,
-        );
+        frame.region_merge_records.compact_loop_suffix(&base.region_merge_records, solver, info);
     }
 }
 
@@ -156,9 +150,6 @@ pub(super) fn exits_always_compatible<B: BV>(
     };
 
     let access = base.local_state.speculative_access.as_ref().unwrap();
-    if access.ordered_events {
-        return false;
-    }
     // 已有状态可能来自外层推演。读、写寄存器必须拥有定长且非 relaxed 的基态。
     let reg_sort = |name: Name| {
         let regs = base.regs();

@@ -66,11 +66,7 @@ impl<B: BV> TaskState<B> {
     pub(super) fn effect_summaries(&self, shared: &SharedState<B>) -> &HashMap<Name, FunctionEffect> {
         self.region_effect_summaries.get_or_init(|| {
             let limits = self.execution_limits.as_ref();
-            function_effect_summaries(
-                shared,
-                limits.is_some_and(|limits| limits.region_global_state),
-                limits.is_some_and(|limits| limits.ordered_events),
-            )
+            function_effect_summaries(shared, limits.is_some_and(|limits| limits.region_global_state))
         })
     }
 }
@@ -80,7 +76,6 @@ impl<B: BV> TaskState<B> {
 pub(super) fn function_effect_summaries<B: BV>(
     shared: &SharedState<B>,
     global_state: bool,
-    ordered_events: bool,
 ) -> HashMap<Name, FunctionEffect> {
     // 函数假设可以跳过实际函数体，原字面量返回不能代表这些调用的结果。
     let assumed: HashSet<_> =
@@ -204,7 +199,7 @@ pub(super) fn function_effect_summaries<B: BV>(
             {
                 None
             } else {
-                instruction_effect(*function, pc, instr, shared, &HashMap::new(), false, ordered_events)
+                instruction_effect(*function, pc, instr, shared, &HashMap::new(), false)
             };
             let mut reads = HashSet::new();
             let mut destination = None;
@@ -249,7 +244,7 @@ pub(super) fn function_effect_summaries<B: BV>(
                 }
                 let register_write = root.is_some_and(|loc| shared.registers.contains_key(&loc.id()));
                 let indirect = matches!(root, Some(Loc::Addr(_)));
-                if if indirect { ordered_events } else { !global_state && !register_write } {
+                if !indirect && !global_state && !register_write {
                     rejection = Some(CachedReject {
                         reason: SpeculativeRejectReason::CalleeStateWrite,
                         detail: RejectionDetail::General,
@@ -294,11 +289,10 @@ pub(super) fn instruction_effect<B: BV>(
     shared: &SharedState<B>,
     summaries: &HashMap<Name, FunctionEffect>,
     defer_call_effect_checks: bool,
-    ordered_events: bool,
 ) -> Option<CachedReject> {
     match instr {
-        Instr::PrimopUnary(_, f, _, _) if !ordered_events && primop::cycle_primitive(*f).is_some() => return None,
-        Instr::PrimopBinary(_, f, _, _, _) if !ordered_events && primop::is_branch_announce(*f) => return None,
+        Instr::PrimopUnary(_, f, _, _) if primop::cycle_primitive(*f).is_some() => return None,
+        Instr::PrimopBinary(_, f, _, _, _) if primop::is_branch_announce(*f) => return None,
         Instr::PrimopUnary(_, f, _, _) if constraint_unary(*f) => return None,
         Instr::PrimopBinary(_, f, _, _, _) if constraint_binary(*f) => return None,
         Instr::PrimopVariadic(_, f, args, _)
@@ -319,9 +313,7 @@ pub(super) fn instruction_effect<B: BV>(
                 .cloned();
         }
         // 抽象调用只生成返回值和带守卫的事件，不调用外部实现。
-        Instr::Call(_, _, ABSTRACT_CALL | ABSTRACT_PRIMOP, args, _) if !ordered_events && !args.is_empty() => {
-            return None
-        }
+        Instr::Call(_, _, ABSTRACT_CALL | ABSTRACT_PRIMOP, args, _) if !args.is_empty() => return None,
         Instr::Call(
             _,
             _,

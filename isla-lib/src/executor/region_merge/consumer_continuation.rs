@@ -72,16 +72,8 @@ pub(super) fn try_join_after_last_use<'ir, 'task, B: BV>(
                 | Instr::PrimopUnary(..)
                 | Instr::PrimopBinary(..)
                 | Instr::PrimopVariadic(..)
-                    if instruction_effect(
-                        frame.function_name,
-                        next,
-                        &frame.instrs[next],
-                        shared,
-                        summaries,
-                        false,
-                        state.execution_limits.as_ref().is_some_and(|limits| limits.ordered_events),
-                    )
-                    .is_none() =>
+                    if instruction_effect(frame.function_name, next, &frame.instrs[next], shared, summaries, false)
+                        .is_none() =>
                 {
                     ()
                 }

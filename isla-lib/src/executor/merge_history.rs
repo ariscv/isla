@@ -261,11 +261,10 @@ impl<B: crate::bitvector::BV> MergeHistory<B> {
     }
 
     /// 直接引用原入口，避免短 Range 保活已淘汰的后缀。寄存器足迹可按同值
-    /// 合并守卫；有序访问保留每次读取，执行迹与 RAM 版本由原事务维护。
+    /// 合并守卫，执行迹与 RAM 版本由原事务维护。
     pub(super) fn compact_loop_suffix(
         &mut self,
         entry: &Self,
-        footprint: bool,
         solver: &mut crate::smt::Solver<B>,
         info: crate::source_loc::SourceLoc,
     ) {
@@ -292,19 +291,17 @@ impl<B: crate::bitvector::BV> MergeHistory<B> {
                 values.extend(record.value_symbols.iter().copied());
                 inputs.extend(record.input_symbols.iter().copied());
                 for read in record.single_arm_reads.iter() {
-                    if footprint {
-                        let indices = by_register.entry((read.register, read.accessor.as_slice())).or_default();
-                        if let Some(old) = indices.iter().copied().find(|&i| reads[i].value == read.value) {
-                            if reads[old].guard != read.guard {
-                                reads[old].guard = Exp::Var(solver.define_const(
-                                    Exp::Or(Box::new(reads[old].guard.clone()), Box::new(read.guard.clone())),
-                                    info,
-                                ));
-                            }
-                            continue;
+                    let indices = by_register.entry((read.register, read.accessor.as_slice())).or_default();
+                    if let Some(old) = indices.iter().copied().find(|&i| reads[i].value == read.value) {
+                        if reads[old].guard != read.guard {
+                            reads[old].guard = Exp::Var(solver.define_const(
+                                Exp::Or(Box::new(reads[old].guard.clone()), Box::new(read.guard.clone())),
+                                info,
+                            ));
                         }
-                        indices.push(reads.len());
+                        continue;
                     }
+                    indices.push(reads.len());
                     reads.push(read.clone());
                 }
                 memory.extend(record.memory_reads.iter().cloned());
