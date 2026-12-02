@@ -1911,7 +1911,6 @@ fn advance_region_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         let order = (!consumer
             && !execution.region.has_back_edge
             && arm.backtrace.len() == execution.entry_depth
-            && execution.remote_cancel.is_none()
             && state.pc_limit.is_none()
             && execution.mode == MergeMode::Adaptive)
             .then(|| {
