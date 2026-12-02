@@ -1,12 +1,12 @@
 // --- TOML
 // title = "汇合内层分支后退出"
-// intent = "x=1 臂由 y 决定退出前的寄存器值，x=0 进入公共尾段。"
+// intent = "原先在内层汇合后回放退出指令。退出叶保留已合并的寄存器值。"
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 1
 // expect_paths_merged = 1
 // tail_function = "finish"
 // tail_function_calls = { off = 1, merged = 1 }
-// expect_rejections = [{ reason = "Exit", function = "prop", pc = 31, handling = "partial_commit_prefix", count = 1 }]
+// expect_rejections = [{ reason = "Exit", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xa1" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#xa1" }, accesses = [] },

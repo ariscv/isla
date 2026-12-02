@@ -1,12 +1,12 @@
 // --- TOML
 // title = "调用后的异常检查"
-// intent = "x=1 抛 E(0xE1)，x=0 继续，公共尾段只接受正常返回，推演先在被调函数内遇到异常占位返回。"
+// intent = "原先在被调函数的异常占位返回处拒绝。异常按其守卫返回，正常臂独自进入公共尾段。"
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 1
 // expect_paths_merged = 1
 // tail_function = "finish"
 // tail_function_calls = { off = 1, merged = 1 }
-// expect_rejections = [{ reason = "ExceptionCheck", count = 0 }, { reason = "Arbitrary", function = "maybe", pc = 16, handling = "rejected", count = 1 }]
+// expect_rejections = [{ reason = "ExceptionCheck", count = 0 }, { reason = "Arbitrary", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1" }, accesses = [] },
 //   { input = [1], values = { out_value = "#x00" }, accesses = [], exception = { constructor = "E", payload = "#xe1" } },

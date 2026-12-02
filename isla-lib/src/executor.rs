@@ -2558,7 +2558,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     return Ok(result);
                 }
             }
-            region_merge::preflight(frame, task_state, shared_state)?;
+            if region_merge::preflight(frame, task_state, shared_state)? {
+                return Ok(Run::Suspended);
+            }
         }
         if matches!(&frame.pending_retry_operand, Some((pc, Val::Unit)) if *pc != frame.pc) {
             frame.pending_retry_operand = None;
@@ -3249,6 +3251,32 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 assert_eq!(args.len(), 2, "二元算子必须有两个操作数");
                 let arg2 = args.pop().unwrap();
                 let arg1 = args.pop().unwrap();
+                let arg1 = match arg1 {
+                    Val::Symbolic(condition)
+                        if task_state.observe_assertion_failures
+                            && [
+                                primop::optimistic_assert::<B> as primop::Binary<B>,
+                                primop::pessimistic_assert::<B>,
+                            ]
+                            .iter()
+                            .any(|assertion| std::ptr::fn_addr_eq(*f, *assertion)) =>
+                    {
+                        Val::Bool(region_engine::observe_assertion(
+                            condition,
+                            &arg2,
+                            frame,
+                            task_id,
+                            task_fraction,
+                            stop_conditions,
+                            fork_sink,
+                            task_state,
+                            shared_state,
+                            solver,
+                            *info,
+                        )?)
+                    }
+                    value => value,
+                };
                 // 延后区域由断言原语登记义务。即时区域仍不能把悲观断言的反例当成整臂不可达。
                 if frame.region_execution.is_some()
                     && !solver.region_queries_deferred()
@@ -4135,6 +4163,16 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             // C++ compilers). The value should never be used, so we
             // return Val::Poison here.
             Instr::Arbitrary => {
+                if frame
+                    .region_execution
+                    .as_ref()
+                    .is_some_and(|execution| execution.terminal_exits && execution.catch_return.is_none())
+                    && frame.get_exception().is_some()
+                {
+                    frame.region_execution.as_mut().unwrap().ordinary_effect =
+                        Some(region_merge::ordinary_effect::Frontier::Terminal);
+                    return Ok(Run::Suspended);
+                }
                 if !frame.region_execution.as_ref().is_some_and(|execution| {
                     execution.catch_return.is_some() && frame.backtrace.len() == execution.entry_depth + 1
                 }) || frame.get_exception().is_none()
@@ -4171,6 +4209,14 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         *info,
                         model_exception::FilteredPath::MatchFailure,
                     ));
+                }
+                if matches!(cause, ExitCause::Explicit | ExitCause::MatchFailure)
+                    && frame.region_execution.as_ref().is_some_and(|execution| execution.terminal_exits)
+                {
+                    // 终止指令在交付该守卫的任务中执行，正常成员留在区域内汇合。
+                    frame.region_execution.as_mut().unwrap().ordinary_effect =
+                        Some(region_merge::ordinary_effect::Frontier::Terminal);
+                    return Ok(Run::Suspended);
                 }
                 // 区域推演把断言失败交给臂事务处理；普通推演与其他终止仍须拒绝。
                 if !matches!(cause, ExitCause::AssertionFailure)

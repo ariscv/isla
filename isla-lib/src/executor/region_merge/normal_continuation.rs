@@ -25,7 +25,10 @@ pub(super) fn pause_pc<'ir, B: BV>(
     let summaries =
         state.region_effect_summaries.get_or_init(|| function_effect_summaries(shared, limits.region_global_state));
     with_function_regions(frame, shared, summaries, limits.region_loop_analysis, |regions| {
-        regions.normal_continuation(frame.pc)
+        regions.normal_continuation(
+            frame.pc,
+            !limits.ordered_events && limits.filter_model_exceptions.is_empty() && !limits.filter_match_failures,
+        )
     })
 }
 

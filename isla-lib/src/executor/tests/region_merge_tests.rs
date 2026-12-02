@@ -2011,6 +2011,7 @@ fn region_merge_unique_retry_gate_preserves_guard_checkpoint_and_fraction() {
         wave_stop: None,
         continuation_pc: None,
         ordinary_effect_exits: false,
+        terminal_exits: false,
         ordinary_effect: None,
     });
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);

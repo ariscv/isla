@@ -1,13 +1,13 @@
 // --- TOML
 // title = "分支内断言仍依赖符号输入"
-// intent = "x=1 臂的断言比较 y 和其反码之和，恒为假；x=0 正常写回。通用配置直接交付错误叶。长跑配置延后认证出口，在认证时拒绝。"
+// intent = "原先在长跑出口认证时回放。x=1 的断言恒假，失败叶保留该臂输入，x=0 正常写回。"
 // inputs = { path_x = 1, path_y = 1 }
 // expect_paths_unmerged = 1
 // expect_paths_merged = 1
 // tail_function = "finish"
 // tail_function_calls = { off = 1, merged = 1 }
 // assertion_failures = [[1, 0], [1, 1]]
-// expect_rejections = [{ reason = "SymbolicAssertion", profile = "default", count = 0 }, { reason = "SymbolicAssertion", function = "prop", pc = 16, stage = "exit_obligation", handling = "rejected", profile = "long", count = 1 }]
+// expect_rejections = [{ reason = "SymbolicAssertion", count = 0 }, { reason = "Assert", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xa1" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#xa1" }, accesses = [] },
