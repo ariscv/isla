@@ -751,13 +751,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         roots.push(reduced.z3_ast);
         let query = self.query_from_assertions(&roots);
         // 时间盒只作用于寻找见证的子问题。未找到见证时，原可达性查询仍检查全部输入。
-        unsafe {
-            let params = Z3_mk_params(ctx);
-            Z3_params_inc_ref(ctx, params);
-            Z3_params_set_uint(ctx, params, Z3_mk_string_symbol(ctx, c"timeout".as_ptr()), 15_000);
-            Z3_solver_set_params(ctx, query.z3_solver, params);
-            Z3_params_dec_ref(ctx, params);
-        }
+        query.set_timeout_ms(15_000);
         let _scope = crate::executor::stats::region_progress::QueryScope::enter("repeated_field_witness");
         let result = timeout_Z3_solver_check_assumptions(ctx, query.z3_solver, &[], info);
         if crate::executor::program_control::stopping() {

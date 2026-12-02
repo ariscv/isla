@@ -319,6 +319,7 @@ impl fmt::Debug for EnumMember {
 mod dump;
 mod error_snapshot;
 mod logical_arm;
+mod prefix_range;
 mod proof_budget;
 mod transaction;
 mod witness;
@@ -4314,6 +4315,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return Sat;
         }
+        let fresh_prefix_solver = purpose.uses_fresh_prefix_solver(self, &ast);
+        if fresh_prefix_solver {
+            if let Some(result) = self.refute_prefix_ranges(&ast, info) {
+                self.record_check_result(&result, self.z3_solver);
+                self.performance_info.assign_cost(exp);
+                return result;
+            }
+        }
         if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility) {
             if let Some(result) = self.check_delivered_branch(&ast, &assumptions, exp, info) {
                 if result == Sat {
@@ -4334,7 +4343,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
 
-        let fresh_prefix_solver = purpose.uses_fresh_prefix_solver(self, &ast);
         let prefix_search = if fresh_prefix_solver {
             match query::PrefixSearch::acquire() {
                 Ok(search) => Some(search),

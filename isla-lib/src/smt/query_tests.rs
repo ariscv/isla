@@ -1165,3 +1165,44 @@ fn repeated_field_constraints_supply_a_verified_reachability_witness() {
         }
     });
 }
+
+#[test]
+fn prefix_range_refutation_requires_all_original_conditions_for_sat() {
+    in_default_process("prefix_range_refutation_requires_all_original_conditions_for_sat", || {
+        crate::config::RegionOptions { lazy_z3_scope: true, ..Default::default() }.configure();
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        // 在有符号边界多放入一个值。最后一组只靠事务条件排除这个值。
+        for (upper, restrict, expected) in [(4, false, Unsat), (6, false, Sat), (6, true, Unsat)] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let word = solver.declare_bitvector(8, info);
+            let lower_bound = |value| Bvsle(Box::new(smtlib::bits64(value, 8)), Box::new(Var(word)));
+            let upper_bound = |value| Bvsle(Box::new(Var(word)), Box::new(smtlib::bits64(value, 8)));
+            let within = And(Box::new(lower_bound(0xfd)), Box::new(upper_bound(upper)));
+            let excluded = And(Box::new(lower_bound(0xf8)), Box::new(upper_bound(5)));
+            let sum = (0..180).fold(smtlib::bits64(0, 8), |sum, _| {
+                let input = solver.declare_bitvector(8, info);
+                Bvadd(Box::new(sum), Box::new(Var(input)))
+            });
+            let data = Eq(Box::new(sum), Box::new(smtlib::bits64(7, 8)));
+            let guard = And(Box::new(within), Box::new(And(Box::new(data), Box::new(Not(Box::new(excluded))))));
+            solver.with_deferred_region_queries(|solver| {
+                let tx = solver.start_transaction_with_guard(restrict.then(|| upper_bound(4)));
+                let before = z3_timeout::test_query_count();
+                assert_eq!(solver.check_region_prefix_candidate(&guard, info), expected);
+                assert_eq!(
+                    z3_timeout::test_query_count() - before,
+                    if upper == 4 { 1 } else { 2 },
+                    "范围有交集时须继续核验完整的前缀、事务及数据条件"
+                );
+                if expected == Sat {
+                    assert_eq!(solver.cached_bool_value(&guard).unwrap(), Some(true));
+                }
+                solver.rollback_transaction(tx);
+            });
+            if restrict {
+                assert_eq!(solver.check_sat_with(&guard, info), Sat, "撤销入口条件后应能取到边界值");
+            }
+        }
+    });
+}
