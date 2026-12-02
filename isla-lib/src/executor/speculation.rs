@@ -75,11 +75,6 @@ speculative_reject_reasons! {
     UnknownExtern => Unsupported,
     RecursiveEffect => Unsupported,
     CalleeStateWrite => StateIncompatible,
-    RegisterReadAfterWrite => StateIncompatible,
-    RepeatedRegisterWrite => StateIncompatible,
-    RegisterReadWrite => StateIncompatible,
-    RegisterSequence => StateIncompatible,
-    RelaxedRegister => StateIncompatible,
     IncompatibleState => StateIncompatible,
     UnionPayload => StateIncompatible,
     DepthMismatch => StateIncompatible,
@@ -111,16 +106,10 @@ speculative_reject_reasons! {
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StateEffectReason {
-    ZeroByteWrite,
     OpaqueRangeOverlap,
     MissingRamVersion,
-    CustomRegion,
     RemoteArmNotTransferable,
     LoopMemoryWrite,
-    LoopExitShape,
-    LoopRegisterOrder,
-    LoopExitPrefix,
-    IndirectWriteDepth,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -266,9 +255,7 @@ impl SpeculativeRejectReason {
             | Self::ImpureMemoryRead
             | Self::UnknownExtern
             | Self::CalleeStateWrite
-            | Self::RegisterReadAfterWrite
-            | Self::RepeatedRegisterWrite
-            | Self::RegisterReadWrite => (options.partial_commit_state_effect, Ordinary),
+            => (options.partial_commit_state_effect, Ordinary),
             Self::PolicyOff => (options.partial_commit_control, Nested),
             // 这些指令在普通根前沿重试，保留原有控制、事件和终态处理。
             Self::Interrupt | Self::ZeroInstruction | Self::Assume | Self::Assert | Self::Arbitrary | Self::Exit => {
@@ -282,8 +269,6 @@ impl SpeculativeRejectReason {
             | Self::StepBudget
             | Self::FragmentLimit
             | Self::StackEscaped
-            | Self::RegisterSequence
-            | Self::RelaxedRegister
             | Self::IncompatibleState
             | Self::UnionPayload
             | Self::DepthMismatch
@@ -413,15 +398,7 @@ mod tests {
             ),
             (
                 |options| options.partial_commit_state_effect = true,
-                &[
-                    StateEffect,
-                    ImpureMemoryRead,
-                    UnknownExtern,
-                    CalleeStateWrite,
-                    RegisterReadAfterWrite,
-                    RepeatedRegisterWrite,
-                    RegisterReadWrite,
-                ],
+                &[StateEffect, ImpureMemoryRead, UnknownExtern, CalleeStateWrite],
             ),
             (
                 |options| options.partial_commit_control = true,
@@ -437,8 +414,6 @@ mod tests {
             StepBudget,
             FragmentLimit,
             RecursiveEffect,
-            RegisterSequence,
-            RelaxedRegister,
             IncompatibleState,
             UnionPayload,
             DepthMismatch,
@@ -553,11 +528,6 @@ mod tests {
                     StateEffect,
                     ImpureMemoryRead,
                     CalleeStateWrite,
-                    RegisterReadAfterWrite,
-                    RepeatedRegisterWrite,
-                    RegisterReadWrite,
-                    RegisterSequence,
-                    RelaxedRegister,
                     IncompatibleState,
                     UnionPayload,
                     DepthMismatch,

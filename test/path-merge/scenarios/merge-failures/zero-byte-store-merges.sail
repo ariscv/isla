@@ -5,7 +5,6 @@
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
 // sequential_ram = true
-// expect_rejections = [{ reason = "StateEffect", subreason = "ZeroByteWrite", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x00" }, accesses = [{ address = "0x1000", bytes = 1, data = "0xa1", operation = "write" }] },
 //   { input = [1], values = { out_value = "#x01" }, accesses = [{ address = "0x1000", bytes = 1, data = "0xb2", operation = "write" }] },

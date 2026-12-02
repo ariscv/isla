@@ -29,4 +29,4 @@
 
 ## 探索限制一律默认不限制（2026-11-18 用户多次强调）
 
-符号执行与 path merge 的**探索类限制**（区域步数预算、嵌套深度、片段数上限、`max_forks_per_branch`/`max_forks_per_path`/`max_backjumps_per_loop`/`max_path_depth`/`max_fork_pct_*`、`on_limit_reached` 截断、有限域大小上限、循环/回跳计数等）**默认全部不设**；可以提供配置项，但缺省必须是无限。只保留与 Isla 符号执行无关的**外层硬限制**（时间、内存）。目标是 path merge 之后尽量完整地把信息带进 DAG。Workaround 配置里的执行限制条目一律关闭或注释。**默认忽略寄存器与变量的读写次序**（TOML/flag 可配置，缺省忽略），以便合并。评审时核对：新增代码不得引入缺省有限探索上限。
+符号执行与 path merge 的**探索类限制**（区域步数预算、嵌套深度、片段数上限、`max_forks_per_branch`/`max_forks_per_path`/`max_backjumps_per_loop`/`max_path_depth`/`max_fork_pct_*`、`on_limit_reached` 截断、有限域大小上限、循环/回跳计数等）**默认全部不设**；可以提供配置项，但缺省必须是无限。只保留与 Isla 符号执行无关的**外层硬限制**（时间、内存）。目标是 path merge 之后尽量完整地把信息带进 DAG。Workaround 配置里的执行限制条目一律关闭或注释。**路径合并使用无序的寄存器与变量访问**，各区域臂读取本臂最新的值。评审时核对：新增代码不得引入缺省有限探索上限。

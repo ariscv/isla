@@ -28,7 +28,6 @@ struct Arm {
 pub(super) struct LogicalArmSavepoint {
     pub(super) arms_len: usize,
     sources_undo_len: usize,
-    ordered_register_reads: bool,
 }
 
 #[derive(Default)]
@@ -37,7 +36,6 @@ pub(super) struct LogicalArms {
     sources_undo: Vec<(LogicalArm, usize)>,
     active: Option<LogicalArm>,
     owners: Vec<EffectOwner>,
-    pub(super) ordered_register_reads: bool,
 }
 
 impl LogicalArms {
@@ -57,9 +55,8 @@ impl LogicalArms {
         }
     }
 
-    pub(super) fn mark_register_read(&mut self, occurrence: usize, ordered: bool) {
+    pub(super) fn mark_register_read(&mut self, occurrence: usize) {
         assert!(self.active.is_some(), "区域读取必须属于活动逻辑臂");
-        self.ordered_register_reads |= ordered;
         self.owners.last_mut().expect("区域读取必须有缓冲事件").register_read =
             Some(NonZeroUsize::new(occurrence.checked_add(1).expect("读取序号溢出")).unwrap());
     }
@@ -69,11 +66,7 @@ impl LogicalArms {
     }
 
     pub(super) fn savepoint(&self) -> LogicalArmSavepoint {
-        LogicalArmSavepoint {
-            arms_len: self.arms.len(),
-            sources_undo_len: self.sources_undo.len(),
-            ordered_register_reads: self.ordered_register_reads,
-        }
+        LogicalArmSavepoint { arms_len: self.arms.len(), sources_undo_len: self.sources_undo.len() }
     }
 
     pub(super) fn rewind(&mut self, saved: LogicalArmSavepoint, events_len: usize) {
@@ -86,7 +79,6 @@ impl LogicalArms {
         }
         self.arms.truncate(saved.arms_len);
         self.owners.truncate(events_len);
-        self.ordered_register_reads = saved.ordered_register_reads;
     }
 
     pub(super) fn record_global_event(&mut self) {
@@ -100,7 +92,6 @@ impl LogicalArms {
         self.arms.clear();
         self.sources_undo.clear();
         self.owners.clear();
-        self.ordered_register_reads = false;
     }
 
     pub(super) fn heap_bytes(&self) -> usize {

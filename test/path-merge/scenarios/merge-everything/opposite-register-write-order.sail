@@ -5,8 +5,7 @@
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
 // registers = ["R", "S"]
-// ordered_events = false
-// expect_rejections = [{ reason = "StateEffect", count = 0 }, { reason = "RegisterSequence", count = 0 }]
+// expect_rejections = [{ reason = "StateEffect", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0, 0], values = { out_value = "#b00", R = "#b0", S = "#b0" }, accesses = [{ register = "R", operation = "write", data = "#b0" }, { register = "S", operation = "write", data = "#b0" }] },
 //   { input = [0, 0, 1], values = { out_value = "#b01", R = "#b0", S = "#b1" }, accesses = [{ register = "R", operation = "write", data = "#b0" }, { register = "S", operation = "write", data = "#b1" }] },

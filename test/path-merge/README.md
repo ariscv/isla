@@ -55,8 +55,7 @@ python3 -m unittest discover -s test/path-merge
 | `expect_paths_unmerged`、`expect_paths_merged` | 可选的历史完成路径数，写入诊断与实测数对照。 |
 | `must_merge`、`must_not_merge` | 应该合并或分开保留的语义原因。都默认留空，部分分组可同时填两项。 |
 | `modes` | 默认 `["off", "recursive", "flat"]`，三种都运行。 |
-| `ordered_events` | 默认 `false`。执行器和判据均采用有效的 `path_merge.ordered_events`，顶层字段提供默认值。为 `true` 时比较完整的事件交错。为 `false` 时按多重集合核对读、写、寄存器事件和带实参的抽象调用。写入另按每个字节地址核对数据及内存标签等访问属性的序列，重叠写按小端拆字节，只比较同一字节的写入先后。顺序 RAM 还核对每个读字节之前的同址写入次数。 |
-| `ordered_primitives` | 默认空列表。在 `ordered_events = false` 时，额外核对每个登记原语自己的实参序列。 |
+| `ordered_primitives` | 默认空列表。额外核对每个登记原语自己的实参序列。 |
 | `register_reads` | 寄存器名到预期读次数的表，默认空表。对每条路径的每个可达输入检查所列寄存器的生效读次数，并与 off 比较字段路径和读值。 |
 | `sequential_ram` | 开启顺序 RAM，关闭合并时也用同一数组模型。缺省关闭。 |
 | `initialized_registers` | 比较所列寄存器的逐输入初始化位。也可在 `expected_outcomes` 的每个输入行写 `initialized = { R = false }`，运行器会自动观测该寄存器，无需读取其值。 |
@@ -71,6 +70,8 @@ python3 -m unittest discover -s test/path-merge
 | `join_probes` | 判据。一次函数调用对应一个输入集合，每模式列出全部调用。详见下节。 |
 | `excluded_inputs` | 列出 Sail 前提明确排除的有限输入。运行器仍求解这些输入，执行可达时直接 FAIL。 |
 | `status`、`reason` | 默认 `ready`。标 `todo` 或 `xfail` 时填写原因。 |
+
+访问事件按多重集合核对，保留每种事件的实参、返回值和次数。内存写按小端拆成字节，逐地址核对每个字节的写入序列。在顺序 RAM 模式下，还核对每次读取之前同址的写入次数。
 
 访存事件逐笔比较操作、地址、字节数、数据和属性。普通 RAM 的缺省属性为 unit 类型、无标签、非独占、非取指及 `default` 区域，其他访问可在规格里填写 `kind`、`tag`、`exclusive`、`ifetch`、`region`。旧式 `writes` 列表也会检出额外的 RAM 读或抽象调用。遇到抽象内存的读值时，把能决定该字节的自由量登记为输入。符号访存读值场景把高七位限制为零，将最低位作为输入。单臂读取场景检查 `x=1` 恰好有一笔读，`x=0` 的访存序列为空。四片段读寄存器场景检查四个路径组的每个可达输入都恰好读一次 `R`。[符号访存读值](scenarios/state-events/symbolic-memory-read.sail) · [单臂读取](scenarios/state-events/load-conditional.sail) · [四片段读寄存器](scenarios/join-grouping/four-register-reads.sail)
 
@@ -108,7 +109,7 @@ bitvector = 64
 checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次公共续接", groups = [[[0]], [[1]]] } }
 ```
 
-`expect_rejections`、`expect_root_rejections`、`expect_local_rejections`、`root_rejection`、`expect_prefix_rejection`和 `expect_merge_records` 是诊断参考。循环诊断保留 `loop_entries`、`round_guard`、`read_data_ite`、`decided_read_ite_refs`、`symbolic_loop_decisions` 和 `refutation_windows`。内部事件次数、符号编号和诊断缺失均不影响判定。`symbolic_loop_report` 是只读 IR 的独立场景，按函数、源码位置和依赖符号核对静态报告。
+`expect_rejections`、`expect_root_rejections`、`expect_local_rejections`、`root_rejection`、`expect_prefix_rejection`和 `expect_merge_records` 是诊断参考。循环诊断保留 `loop_entries`、`round_guard`、`read_data_ite`、`decided_read_ite_refs`、`symbolic_loop_decisions` 和 `refutation_windows`。内部事件次数、符号编号和诊断缺失均不影响判定。
 
 ## 路径 JSON
 
@@ -204,7 +205,7 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 - [覆盖局部变量](scenarios/state-events/local-reassign.sail)
 - [两笔写的顺序相反](scenarios/state-events/memory-order.sail)
 - [交换独立寄存器的写序后合为一条](scenarios/state-events/register-order.sail)
-- [寄存器读与 RAM 读写交错](scenarios/state-events/register-ram-order.sail)
+- [两臂读回同一 RAM 初值并写入各自地址](scenarios/state-events/register-ram-order.sail)
 - [从两臂读取不同寄存器](scenarios/state-events/register-read.sail)
 - [同一寄存器接收两种值](scenarios/state-events/same-register-diff-value.sail)
 - [两种错误来源汇合并保留设备和故障状态](scenarios/state-events/shared-fault.sail)
@@ -278,7 +279,10 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 - [四轮“检查→写→读表”，任一轮检查失败即退出：每轮守卫精确包含前轮检查](scenarios/loops/round-guard-no-growth.sail)
 - [四个 arm 控制结构相同、只差写入常量：合并成一条，不拆](scenarios/loops/same-control-diff-data.sail)
 - [段数由地址低位决定：入口按段数拆开，出口再合并](scenarios/loops/split-count-then-remerge.sail)
-- [自由布尔形参可使循环一直继续](scenarios/loops/unbounded-symbolic-count.sail)
+- [逐轮写 RAM 并按位提前退出](scenarios/loops/loop-early-exit-ram.sail)
+- [提前退出与第三轮寄存器写入](scenarios/loops/loop-early-exit-late-write.sail)
+- [循环退出后共用 RAM 回读尾段](scenarios/loops/loop-exit-ram-tail.sail)
+- [逐轮写后读与寄存器后态](scenarios/loops/loop-register-readback.sail)
 - [同一界限下，while 可零轮而 repeat 先执行一轮](scenarios/loops/while-zero-repeat-first.sail)
 
 [符号模式和整数位宽的开关对照](../../agents/path_merge_scenarios_20261119/review-satp.md) · [property 的内层合并索引与独立运行命令](../property/README-nested-merge.md)

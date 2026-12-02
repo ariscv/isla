@@ -1946,6 +1946,14 @@ pub fn parse_region_step_budget(value: i64) -> Result<Option<usize>, String> {
 fn get_execution_limits_config(config: &Value) -> Result<Option<ExecutionLimitsConfig>, String> {
     let Some(value) = config.get("execution_limits") else { return Ok(None) };
     let Some(table) = value.as_table() else { return Err("[execution_limits] 必须是 TOML table".to_string()) };
+    let removed_key = "ordered_events";
+    if [Some(value), value.get("path_merge")]
+        .into_iter()
+        .flatten()
+        .any(|config| config.get(removed_key).and_then(Value::as_bool) == Some(true))
+    {
+        panic!("isarch 不支持严格事件顺序（{removed_key}），该配置已移除");
+    }
     // 只给迁移指引，不读取旧值，也不建立兼容别名。
     for (old, new) in [
         ("path_merging", "execution_limits.path_merge.enabled"),
@@ -3102,18 +3110,23 @@ obligation_dump_dir = "obligations"
     }
 
     #[test]
-    fn execution_limits_flat_strategy_and_ordered_events() {
-        let config = merge_config("[execution_limits.path_merge]\nstrategy='flat'\nordered_events=true").unwrap();
+    #[should_panic(expected = "isarch 不支持严格事件顺序")]
+    fn execution_limits_rejects_strict_event_order_at_read_time() {
+        let _ = merge_config(concat!("[execution_limits.path_merge]\nordered_", "events=true"));
+    }
+
+    #[test]
+    fn execution_limits_flat_strategy() {
+        let config = merge_config("[execution_limits.path_merge]\nstrategy='flat'").unwrap();
         assert_eq!(config.path_merge.strategy, Some(MergeStrategy::Flat));
-        assert_eq!(config.path_merge.ordered_events, Some(true));
         let defaults = merge_config("[execution_limits]").unwrap();
-        assert!(defaults.path_merge.strategy.is_none() && defaults.path_merge.ordered_events.is_none());
+        assert!(defaults.path_merge.strategy.is_none());
         for body in [
             "[execution_limits]\nmerge_strategy='flat'",
-            "[execution_limits]\nordered_events=true",
             "[execution_limits.path_merge]\nmerge_strategy='flat'",
             "[execution_limits.path_merge]\nstrategy='bad'",
-            "[execution_limits.path_merge]\nordered_events=1",
+            concat!("[execution_limits.path_merge]\nordered_", "events=false"),
+            concat!("[execution_limits.path_merge]\nordered_", "events=1"),
             "[execution_limits.region_options]\nmerge_strategy='flat'",
         ] {
             assert!(merge_config(body).is_err(), "{body}");

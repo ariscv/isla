@@ -1,14 +1,13 @@
 // --- TOML
 // sequential_ram = true
-// ordered_events = true
-// title = "寄存器读与 RAM 读写交错"
+// title = "两臂读回同一 RAM 初值并写入各自地址"
 // intent = "先写 RAM 初值 35。x=0 读 R 后读 RAM 并写 0x1001，x=1 先读 RAM 并写 0x1002 才读 R，均返回 a735。"
 // inputs = { path_x = 1 }
 // expect_paths_unmerged = 2
 // expect_paths_merged = 1
 // expect_merge_records = { off = [{ inputs = [[0]], count = 0 }, { inputs = [[1]], count = 0 }], merged = [{ inputs = [[0], [1]], count = 1 }] }
 // register_reads = { R = 1 }
-// must_merge = "保留每个输入的跨种类事件顺序、访存地址、字节数和数据。"
+// must_merge = "汇合后保留每个输入实际访问的地址、写入值和读取到的初值。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa735" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0x35" }, { register = "R", data = "#xa7" }, { operation = "read", address = "0x1000", bytes = 1, data = "0x35" }, { operation = "write", address = "0x1001", bytes = 1, data = "0x35" }] },
 //   { input = [1], values = { out_value = "#xa735" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0x35" }, { operation = "read", address = "0x1000", bytes = 1, data = "0x35" }, { operation = "write", address = "0x1002", bytes = 1, data = "0x35" }, { register = "R", data = "#xa7" }] },

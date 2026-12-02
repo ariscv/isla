@@ -248,12 +248,6 @@ pub(super) fn certify_groups<B: BV>(
         let access = group.local_state.speculative_access.as_ref().unwrap();
         let guard = access.guard.as_ref().unwrap();
         match solver.check_region_prefix_candidate(guard, info) {
-            SmtResult::Sat
-                if access.ordered_events && !access.global_state && !access.writes.modified_regs.is_empty() =>
-            {
-                // 组发布在末尾补发寄存器写。要求严格顺序的路径从原入口保留原始事件次序。
-                return Err(reject(group, SpeculativeRejectReason::RegisterSequence));
-            }
             SmtResult::Sat => keep.push(true),
             SmtResult::Unsat => keep.push(false),
             SmtResult::Unproven(cause) | SmtResult::Error(cause) => return Err(refusal(group, cause)),
