@@ -4335,6 +4335,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
 
         let fresh_prefix_solver = purpose.uses_fresh_prefix_solver(self, &ast);
+        let prefix_search = if fresh_prefix_solver {
+            match query::PrefixSearch::acquire() {
+                Ok(search) => Some(search),
+                Err(error) => return Error(error),
+            }
+        } else {
+            None
+        };
         let query = if proof_limit.is_some() || fresh_prefix_solver {
             if fresh_prefix_solver && crate::executor::stats::region_progress::needs_footprint() {
                 self.profile_query_footprint(&assumptions);
@@ -4440,6 +4448,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.knowledge.literal = dedup::literal(exp);
         }
         self.performance_info.assign_cost(exp);
+        drop(query);
+        drop(prefix_search);
         drop(query_scope);
         result
     }

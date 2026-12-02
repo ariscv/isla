@@ -1,6 +1,37 @@
 //! 查询资源边界：事务内复用完整约束前缀，事务外保留既有策略及显式增量范围。
 use super::*;
 
+// 大型前缀的位向量搜索会同时构造大量子句。把其原生工作空间分批使用，
+// 其余执行线程仍可重写、查模型、寻找见证和进行普通查询。
+static PREFIX_SEARCHES: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+pub(super) struct PrefixSearch;
+
+impl PrefixSearch {
+    pub(super) const CAPACITY: usize = 8;
+
+    pub(super) fn acquire() -> Result<Self, SmtError> {
+        let mut active = PREFIX_SEARCHES.0.lock().unwrap();
+        while *active >= Self::CAPACITY {
+            if crate::executor::program_control::stopping() {
+                return Err(SmtError::ProgramStopped);
+            }
+            (active, _) = PREFIX_SEARCHES.1.wait_timeout(active, Duration::from_millis(50)).unwrap();
+        }
+        *active += 1;
+        Ok(Self)
+    }
+}
+
+impl Drop for PrefixSearch {
+    fn drop(&mut self) {
+        let mut active = PREFIX_SEARCHES.0.lock().unwrap();
+        *active = active.checked_sub(1).expect("大型前缀搜索计数失衡");
+        PREFIX_SEARCHES.1.notify_one();
+    }
+}
+
 pub(super) enum QueryPurpose {
     General,
     RangeProof,

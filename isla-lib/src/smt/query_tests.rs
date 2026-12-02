@@ -938,6 +938,45 @@ fn large_region_prefix_query_releases_native_solver_and_keeps_complete_model() {
 }
 
 #[test]
+fn large_prefix_search_waits_for_native_workspace_and_keeps_the_model() {
+    in_default_process("large_prefix_search_waits_for_native_workspace_and_keeps_the_model", || {
+        use std::sync::mpsc;
+        let mut held: Vec<_> =
+            (0..query::PrefixSearch::CAPACITY).map(|_| query::PrefixSearch::acquire().unwrap()).collect();
+        let (ready, started) = mpsc::channel();
+        let (done, checked) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let ctx = Context::new(Config::new());
+                let mut solver = Solver::<B64>::new(&ctx);
+                let info = SourceLoc::unknown();
+                let flag = solver.declare_const(Ty::Bool, info);
+                let sum = (0..160).fold(smtlib::bits64(0, 8), |sum, _| {
+                    let term = solver.declare_bitvector(8, info);
+                    Bvadd(Box::new(sum), Box::new(Var(term)))
+                });
+                let target = Eq(Box::new(sum), Box::new(smtlib::bits64(7, 8)));
+                solver.with_deferred_region_queries(|solver| {
+                    let tx = solver.start_transaction_with_guard(Some(Var(flag)));
+                    ready.send(()).unwrap();
+                    assert_eq!(solver.check_region_prefix_candidate(&target, info), Sat);
+                    assert_eq!(solver.cached_bool_value(&target).unwrap(), Some(true));
+                    assert_eq!(solver.cached_bool_value(&Var(flag)).unwrap(), Some(true));
+                    solver.rollback_transaction(tx);
+                });
+                assert_eq!(solver.check_sat_with(&Not(Box::new(Var(flag))), info), Sat);
+                done.send(()).unwrap();
+            });
+            started.recv().unwrap();
+            let blocked = checked.recv_timeout(Duration::from_millis(150));
+            drop(held.pop().unwrap());
+            assert_eq!(blocked, Err(mpsc::RecvTimeoutError::Timeout));
+            checked.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+    });
+}
+
+#[test]
 fn deferred_tag_obligation_uses_frozen_guard_and_keeps_assertion() {
     in_default_process("deferred_tag_obligation_uses_frozen_guard_and_keeps_assertion", || {
         crate::config::RegionOptions { lazy_z3_scope: true, ..Default::default() }.configure();
