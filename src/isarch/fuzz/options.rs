@@ -6,6 +6,10 @@ pub enum Mode {
     JudgeOnly,
     ReplayLog,
     Campaign,
+    ExportCorpus,
+    Ablation,
+    MutationProbe,
+    ReproducibilityProbe,
 }
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -30,6 +34,10 @@ impl Options {
             Some("judge-only") => Mode::JudgeOnly,
             Some("replay-log") => Mode::ReplayLog,
             Some("campaign") => Mode::Campaign,
+            Some("export-corpus") => Mode::ExportCorpus,
+            Some("ablation") => Mode::Ablation,
+            Some("mutation-probe") => Mode::MutationProbe,
+            Some("reproducibility-probe") => Mode::ReproducibilityProbe,
             _ => return Err("--fuzz-mode 必须是 judge-only、replay-log 或 campaign".into()),
         };
         let required = |name: &str| matches.opt_str(name).ok_or_else(|| format!("fuzz 需要 --{name}"));
@@ -202,5 +210,16 @@ mod cache_fuzz_tests {
         let mut args = args.to_vec();
         args.extend(["--path-cache-read", "cache"]);
         assert!(Options::parse(&parser.parse(args).unwrap()).is_ok());
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TestcaseOptions {
+    pub compiler: PathBuf,
+    pub entry_mode: super::testcase::EntryMode,
+}
+impl Default for TestcaseOptions {
+    fn default() -> Self {
+        Self { compiler: "riscv64-unknown-elf-gcc".into(), entry_mode: super::testcase::EntryMode::Mprv }
     }
 }

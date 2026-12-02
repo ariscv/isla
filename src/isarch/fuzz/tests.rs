@@ -387,3 +387,30 @@ fn difftest_oracle_keeps_unknown_causes_and_counts_rule_identity() {
     agree["nemu_cause"] = json!(15);
     assert!(oracle.compare(&expected, &agree).is_none());
 }
+
+#[test]
+fn reconfirm_sampled_corpus_keeps_guard_identity_and_records_source_numbers() {
+    let mut sample = example_sample();
+    sample.class_id = Some(7);
+    let row = json!({"path_signature":123,"guard_vector":"1","guard_unique":true,"post_unique":true,"sample":sample});
+    let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-step2/unit/sampled-reconfirm");
+    std::fs::create_dir_all(&output).unwrap();
+    let directory =
+        super::corpus::Directory::reconfirm_sampled("场景", &[sample.clone()], &[Some(row.clone())], &output);
+    let (identity, (local_id, _)) = directory.classes.iter().next().unwrap();
+    assert_eq!(identity.guard_vector, "1");
+    assert_eq!(*local_id, 0);
+    assert_eq!(sample.class_id, Some(7), "原始导出编号不能被原地改写");
+    let sources: Value =
+        serde_json::from_reader(std::fs::File::open(output.join("corpus-source-class-ids.json")).unwrap()).unwrap();
+    assert_eq!(sources[0]["export_class_id"], 7);
+    let mut wrong = row;
+    wrong["path_signature"] = json!(124);
+    assert!(std::panic::catch_unwind(|| super::corpus::Directory::reconfirm_sampled(
+        "场景",
+        &[sample],
+        &[Some(wrong)],
+        &output
+    ))
+    .is_err());
+}

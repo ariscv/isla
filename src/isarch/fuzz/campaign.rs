@@ -137,7 +137,7 @@ pub(super) fn run<B: BV>(
             .map(|sample| classes.iter().find(|key| directory.classes[*key].1 == sample.sample_id).unwrap().clone())
             .collect::<Vec<_>>();
         let initial_features = if options.feedback {
-            super::feedback::extract(corpus, &initial_identities, &options.output)
+            super::feedback::extract(corpus, &initial_identities)
         } else {
             initial_identities
                 .iter()
@@ -307,7 +307,9 @@ pub(super) fn run<B: BV>(
                 jobs.push(Job { target_index, parent: parent.clone(), record, rng });
             }
             generator.submit(jobs);
-            completed.extend(generator.drain());
+            completed.extend(
+                generator.drain().into_iter().map(|(id, sample, record)| (id, sample.expect("目标类输入耗尽"), record)),
+            );
             completed.sort_by_key(|(id, _, _)| *id);
             for (offset, (id, sample, record)) in completed.into_iter().enumerate() {
                 assert_eq!(id as usize, begin + offset);
@@ -330,7 +332,7 @@ pub(super) fn run<B: BV>(
                 accepted
                     .iter()
                     .map(|(i, _)| begin + i)
-                    .zip(super::feedback::extract(&feature_samples, &feature_identities, &options.output))
+                    .zip(super::feedback::extract(&feature_samples, &feature_identities))
                     .collect::<BTreeMap<_, _>>()
             } else {
                 accepted

@@ -1,4 +1,5 @@
 //! 常驻 fuzz 骨架：一次探索、corpus 认证、确定性批次与 v1 输出。
+pub mod ablation;
 mod campaign;
 mod classifier;
 mod corpus;
@@ -12,7 +13,11 @@ mod options;
 mod oracle;
 mod replay;
 mod report;
+mod sampling;
+pub mod testcase;
 mod traits;
+mod value_features;
+pub use options::TestcaseOptions;
 
 use isla_lib::executor::samples::{Sample, SampleChecker};
 pub use options::{Mode, Options};

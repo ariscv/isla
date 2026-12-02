@@ -4649,3 +4649,93 @@ fn region_merge_constant_liveness_dead_read_allows_missing_slot_merge() {
     assert!(!merged[0].records.is_empty(), "必须实际提交区域合并");
     assert!(!merged[0].variables.contains_key(&local));
 }
+
+#[test]
+fn random_fill_enumeration_keeps_classes_and_recomputes_slices_and_results() {
+    use smtlib::Exp::*;
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let shared = empty_shared_state();
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let input = solver.declare_bitvector(64, info());
+    solver.assert(Bvugt(Box::new(Var(input)), Box::new(smtlib::bits64(5, 64))));
+    let condition =
+        solver.define_const(Eq(Box::new(Extract(0, 0, Box::new(Var(input)))), Box::new(smtlib::bits64(1, 1))), info());
+    let mut frame = make_frame(vec![Instr::End]);
+    frame.region_merge_records.push(RegionMergeRecord {
+        record_id: 0,
+        parent_record: None,
+        arm: "root",
+        function: TOP_LEVEL_LET,
+        branch_pc: 0,
+        join: crate::ir::regions::RegionPoint::FunctionExit,
+        condition,
+        source_loc: info(),
+        depth: 1,
+        dead: false,
+        value_symbols: HashSet::new(),
+        input_symbols: HashSet::new(),
+        single_arm_reads: vec![],
+        memory_reads: vec![],
+    });
+    let path = crate::executor::samples::SamplePath {
+        terminal: crate::executor::samples::Terminal::Normal,
+        pre: BTreeMap::from([("x".into(), Val::Symbolic(input))]),
+        post: BTreeMap::from([("x".into(), Val::Symbolic(input))]),
+        result: Val::Symbolic(input),
+        memory: vec![],
+        memory_guards: BTreeMap::new(),
+    };
+    let mut reference = None;
+    for threads in [1, 4] {
+        let mut limits = ExecutionLimits::default();
+        limits.merge_enumeration = crate::config::MergeEnumerationConfig {
+            enabled: true,
+            class_cap: 1,
+            path_cap: 100,
+            enumeration_threads: threads,
+            ..Default::default()
+        };
+        let state = TaskState::new().with_execution_limits(limits);
+        let values = Mutex::new(BTreeMap::new());
+        let output = frame
+            .enumerate_merges_randomized_output_with(
+                &mut solver,
+                &state,
+                &shared,
+                &Val::Symbolic(input),
+                &|class, solution, _, _, model| {
+                    assert_eq!(solution, 0);
+                    let sample = path.materialize(model, &shared, "merge", 1, Some(class))?;
+                    let bits = sample.pre_registers["x"]["bits"].as_str().unwrap();
+                    assert_eq!(sample.pre_registers["x"], sample.result);
+                    assert!(u64::from_str_radix(bits, 2).unwrap() > 1, "不能先钉死为规范最小值");
+                    values.lock().unwrap().insert(class, bits.to_owned());
+                    Ok(())
+                },
+                None,
+                true,
+                Some(&crate::executor::samples::SampleRandomization {
+                    seed: &|class, _| 42 + class as u32,
+                    prepare: &|class, _, solver, condition| {
+                        crate::executor::samples::fill_arbitrary_inputs(solver, condition, &mut || 0xa0 + class as u64)
+                    },
+                }),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(output["counted_classes"], 2);
+        assert_eq!(values.lock().unwrap().len(), 2);
+        let values = values.into_inner().unwrap();
+        if let Some(reference) = &reference {
+            assert_eq!(&values, reference);
+        } else {
+            reference = Some(values);
+        }
+        assert_eq!(solver.transaction_depth(), 0);
+        assert!(solver
+            .check_sat_with(&Eq(Box::new(Var(input)), Box::new(smtlib::bits64(6, 64))), info())
+            .is_sat()
+            .unwrap());
+    }
+}
