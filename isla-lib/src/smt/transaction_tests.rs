@@ -1601,3 +1601,46 @@ fn nested_event_guards_share_storage_and_publish_the_original_condition() {
     assert_eq!(events.len(), 512);
     assert!(events.iter().all(|(guard, event)| guard.as_ref() == Some(&expected) && matches!(event, Event::Cycle)));
 }
+
+#[test]
+fn root_commit_reuses_published_events_until_the_owned_view_is_requested() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let outer = Var(solver.declare_const(Ty::Bool, SourceLoc::unknown()));
+    let inner = Var(solver.declare_const(Ty::Bool, SourceLoc::unknown()));
+    let flag = Var(solver.declare_const(Ty::Bool, SourceLoc::unknown()));
+    let cycles = 4096;
+    solver.start_transaction();
+    solver.start_transaction_with_guard(Some(outer.clone()));
+    solver.start_transaction_with_guard(Some(inner.clone()));
+    solver.assert(flag.clone());
+    for _ in 0..cycles {
+        solver.add_event(Event::Cycle);
+    }
+    solver.commit_transaction();
+    solver.commit_transaction();
+    solver.commit_transaction();
+
+    let condition = And(Box::new(outer.clone()), Box::new(inner.clone()));
+    let implication = Or(Box::new(Not(Box::new(outer))), Box::new(Or(Box::new(Not(Box::new(inner))), Box::new(flag))));
+    assert_eq!(
+        solver
+            .trace()
+            .events_with_guards_rev()
+            .take(cycles)
+            .filter(|(event, guard)| { matches!(event, Event::Cycle) && *guard == Some(&condition) })
+            .count(),
+        cycles
+    );
+    let bytes = solver.memory_stats().bytes;
+    assert!(bytes < cycles * std::mem::size_of::<Event<B64>>() / 2, "根事务额外保留了 {bytes} 字节");
+    let events = solver.committed_transaction_events();
+    assert_eq!(events.len(), cycles + 1);
+    assert!(
+        matches!(&events[0], (Some(guard), Event::Smt(Assert(exp), ..)) if guard == &condition && exp == &implication)
+    );
+    assert!(events[1..]
+        .iter()
+        .all(|(guard, event)| guard.as_ref() == Some(&condition) && matches!(event, Event::Cycle)));
+}

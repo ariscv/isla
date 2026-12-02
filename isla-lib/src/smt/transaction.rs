@@ -97,6 +97,25 @@ pub(crate) struct RegionGroupEffects<B> {
     ordered_register_reads: bool,
 }
 
+/// 根事务交付后，守卫槽与主迹的后缀对齐。旧的拥有所有权的视图按需冻结。
+pub(super) struct CommittedEvents<B> {
+    start: usize,
+    guards: Vec<Option<Arc<Exp<Sym>>>>,
+    owned: OnceCell<Vec<(Option<Exp<Sym>>, Event<B>)>>,
+}
+
+impl<B> Default for CommittedEvents<B> {
+    fn default() -> Self {
+        Self { start: 0, guards: Vec::new(), owned: OnceCell::new() }
+    }
+}
+
+impl<B> CommittedEvents<B> {
+    pub(super) fn range(&self) -> std::ops::Range<usize> {
+        self.start..self.start + self.guards.len()
+    }
+}
+
 struct RegisterReadSelection<'events, B> {
     value: &'events Val<B>,
     first: usize,
@@ -268,7 +287,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             assert!(self.transaction_event_guards.is_empty(), "事件及其条件必须同时清空");
             assert!(self.declaration_undo.is_empty(), "根保存点之间不得保留声明撤销记录");
             self.last_committed_transaction = None;
-            self.committed_transaction_events.clear();
+            self.committed_transaction_events = CommittedEvents::default();
         }
         if let Some(model) = self.stashed_model {
             unsafe { Z3_model_inc_ref(self.ctx.z3_ctx, model) };
@@ -615,32 +634,25 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             // 定义已在符号表中跨 pop 保留；只把缓冲的断言重放到 Z3。
             // 内层不写 Z3，由父层再次包装，所以得到 g1→(g2→c)。
             // 断言计数和性能记录在入缓冲时已更新，重放不再次记账。
-            let assertions: Vec<_> = self
-                .transaction_events
-                .iter()
-                .filter_map(|event| match event.as_ref() {
-                    Event::Smt(Def::Assert(exp), ..) => Some(exp.clone()),
-                    _ => None,
-                })
-                .collect();
+            let mut events = std::mem::take(&mut self.transaction_events);
             // 这些断言已经参与模型查询；新增 assert 本身会清除旧模型。
             // 提交只发布缓冲内容，不凭空恢复没有验证过的见证。
-            for exp in assertions {
-                self.z3_assert(&exp);
+            for event in &events {
+                if let Event::Smt(Def::Assert(exp), ..) = event.as_ref() {
+                    self.z3_assert(exp);
+                }
             }
-            self.committed_transaction_events = self
-                .transaction_event_guards
-                .drain(..)
-                .map(|guard| guard.map(Arc::unwrap_or_clone))
-                .zip(self.transaction_events.iter().map(|event| event.as_ref().clone()))
-                .collect();
             let start = self.trace.head.len();
+            let guards = std::mem::take(&mut self.transaction_event_guards);
+            assert_eq!(guards.len(), events.len());
             self.trace.record_event_guards(
                 start,
-                &self.committed_transaction_events,
+                guards.iter().map(Option::as_deref).zip(events.iter().map(Arc::as_ref)),
                 self.logical_arms.ordered_register_reads,
             );
-            self.trace.head.extend(self.transaction_events.drain(..).map(Arc::unwrap_or_clone));
+            self.trace.head.extend(events.drain(..).map(Arc::unwrap_or_clone));
+            self.transaction_events = events;
+            self.committed_transaction_events = CommittedEvents { start, guards, owned: OnceCell::new() };
             if let Some(footprint) = &mut self.transaction_footprint {
                 footprint.clear();
             }
@@ -668,7 +680,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let groups = arms.iter().map(|arm| self.project_logical_arm(*arm, stats)).collect();
         self.commit_transaction();
         self.remove_published_suffix(prefix);
-        self.trace.head.truncate(prefix);
+        // 主迹即将放弃整个发布后缀，直接移交事件以保留提交快照。
+        let committed = &mut self.committed_transaction_events;
+        assert_eq!(committed.range(), prefix..self.trace.head.len());
+        let owned: Vec<_> = committed
+            .guards
+            .drain(..)
+            .map(|guard| guard.map(Arc::unwrap_or_clone))
+            .zip(self.trace.head.drain(prefix..))
+            .collect();
+        *committed = CommittedEvents { owned: OnceCell::from(owned), ..CommittedEvents::default() };
         self.trace.event_guards.retain(|(index, _)| *index < prefix);
         self.trace.checkpoint(self.next_var);
         self.last_committed_transaction = None;
@@ -982,11 +1003,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(crate) fn select_region_group(&mut self, effects: RegionGroupEffects<B>) {
         assert!(self.savepoints.is_empty(), "切换已发布的组迹需要关闭全部保存点");
         self.remove_published_suffix(0);
-        self.trace.head = effects.events.iter().map(|(_, event)| event.clone()).collect();
         self.trace.event_guards.clear();
-        self.trace.record_event_guards(0, &effects.events, effects.ordered_register_reads);
+        self.trace.record_event_guards(
+            0,
+            effects.events.iter().map(|(guard, event)| (guard.as_ref(), event)),
+            effects.ordered_register_reads,
+        );
+        let (guards, head) = effects.events.into_iter().map(|(guard, event)| (guard.map(Arc::new), event)).unzip();
+        self.trace.head = head;
         self.index_published_suffix(0);
-        self.committed_transaction_events = effects.events;
+        self.committed_transaction_events = CommittedEvents { start: 0, guards, owned: OnceCell::new() };
         self.cycles = effects.cycles;
     }
 
@@ -1023,9 +1049,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
         self.assert(constraint);
         if self.savepoints.is_empty() {
-            self.committed_transaction_events =
-                self.trace.head[token.head_len..].iter().cloned().map(|event| (None, event)).collect();
-            self.committed_transaction_events.last_mut().unwrap().0 = guard;
+            let start = token.head_len;
+            let mut guards = vec![None; self.trace.head.len() - start];
+            *guards.last_mut().unwrap() = guard.map(Arc::new);
+            self.committed_transaction_events = CommittedEvents { start, guards, owned: OnceCell::new() };
             self.last_committed_transaction = Some((token, self.trace.head.len()));
         } else {
             *self.transaction_event_guards.last_mut().unwrap() = guard.map(Arc::new);
@@ -1051,7 +1078,30 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 最近一次最外层提交的带条件事件，用于收集合并记录。新根事务或普通检查点发布后清空。
     pub fn committed_transaction_events(&self) -> &[(Option<Exp<Sym>>, Event<B>)] {
-        &self.committed_transaction_events
+        self.committed_transaction_events
+            .owned
+            .get_or_init(|| self.committed_events().map(|(guard, event)| (guard.cloned(), event.clone())).collect())
+    }
+
+    pub(crate) fn committed_events(&self) -> impl Iterator<Item = (Option<&Exp<Sym>>, &Event<B>)> {
+        let committed = &self.committed_transaction_events;
+        let owned = committed.owned.get();
+        let head = owned.is_none().then(|| &self.trace.head[committed.range()]);
+        committed
+            .guards
+            .iter()
+            .map(Option::as_deref)
+            .zip(head.into_iter().flatten())
+            .chain(owned.into_iter().flatten().map(|(guard, event)| (guard.as_ref(), event)))
+    }
+
+    /// 轨迹需要原地改写时，保留提交时的记录供已有消费者读取。
+    pub(super) fn detach_committed_events(&mut self) {
+        if !self.committed_transaction_events.guards.is_empty() {
+            self.committed_transaction_events();
+            self.committed_transaction_events.guards = Vec::new();
+        }
+        self.committed_transaction_events.start = 0;
     }
 
     fn guard_transaction_events(&mut self, start: usize, guard: &Exp<Sym>) {
@@ -1156,6 +1206,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let (committed, published_end) = self.last_committed_transaction.expect("只能重排本求解器最近提交的事务");
         assert_eq!(committed, tx, "只能重排本求解器最近提交的最外层事务");
+        self.detach_committed_events();
         // 旧执行器显式调用此整理口，用补发的合并读取替换两臂的原始读写，
         // 随后再补发合并写入。commit 出口本身始终发布全部缓冲事件。
         // 只清理本次提交区间的寄存器事件，保留其他事件和真正重复的合并读取。
@@ -1310,12 +1361,22 @@ impl<B: BV> Solver<'_, B> {
             + event_guard_bytes
             + self.logical_arms.heap_bytes()
             + self.finite_prefix.as_ref().map_or(0, finite_domain::PrefixIndex::heap_bytes)
-            + self.committed_transaction_events.capacity() * size_of::<(Option<Exp<Sym>>, Event<B>)>()
+            + self.committed_transaction_events.guards.capacity() * size_of::<Option<Arc<Exp<Sym>>>>()
             + self
                 .committed_transaction_events
+                .guards
                 .iter()
-                .map(|(g, e)| g.as_ref().map_or(0, exp_heap_bytes) + event_heap_bytes(e))
+                .flatten()
+                .filter(|guard| seen_guards.insert(Arc::as_ptr(guard)))
+                .map(|guard| 2 * size_of::<usize>() + size_of::<Exp<Sym>>() + exp_heap_bytes(guard))
                 .sum::<usize>()
+            + self.committed_transaction_events.owned.get().map_or(0, |events| {
+                events.capacity() * size_of::<(Option<Exp<Sym>>, Event<B>)>()
+                    + events
+                        .iter()
+                        .map(|(guard, event)| guard.as_ref().map_or(0, exp_heap_bytes) + event_heap_bytes(event))
+                        .sum::<usize>()
+            })
             + self.transaction_condition_scopes.capacity() * size_of::<Option<Ast>>()
             + self.transaction_choice_guards.capacity() * size_of::<Option<Ast>>()
             + self.transaction_conditions.capacity() * size_of::<Exp<Sym>>()
