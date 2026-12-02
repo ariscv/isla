@@ -291,7 +291,7 @@ fn compact_single_root_and_verify_parent_metadata() {
     let mut current = base.clone();
     current.region_merge_records.clear();
     current.region_merge_records.append_suffix(&hidden.into(), 64);
-    current.region_merge_records.compact_loop_suffix(&base.region_merge_records, true, &mut solver, info());
+    current.region_merge_records.compact_loop_suffix(&base.region_merge_records, &mut solver, info());
     assert!(current.region_merge_records.retained_record_slots() < 64);
     assert!(std::ptr::eq(&base.region_merge_records[0], current.region_merge_records.iter().next().unwrap()));
 
@@ -303,7 +303,7 @@ fn compact_single_root_and_verify_parent_metadata() {
         })
     });
     current.region_merge_records.push(record(91));
-    current.region_merge_records.compact_loop_suffix(&base.region_merge_records, true, &mut solver, info());
+    current.region_merge_records.compact_loop_suffix(&base.region_merge_records, &mut solver, info());
     assert_eq!(current.region_merge_records.iter().next().unwrap().arm, "else");
     assert_eq!(current.region_merge_records.len(), 4);
 }

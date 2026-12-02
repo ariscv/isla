@@ -308,7 +308,7 @@ fn 超宽读事件必须保留符号高位和相关长度排除约束() {
 }
 
 #[test]
-fn 极端菱形回边与连续寄存器事件必须逐输入一致() {
+fn 极端菱形回边必须保留逐输入寄存器后态和读取次数() {
     use std::collections::BTreeSet;
     for padding in [0, 27, 28, 29, 30, 31, 63, 64, 65] {
         for special_name in ["_TLB", "core_TLB", "普通源寄存器"] {
@@ -370,9 +370,7 @@ fn 极端菱形回边与连续寄存器事件必须逐输入一致() {
                 let mut frame = make_frame(instrs);
                 frame.regs_mut().insert(source, false, UVal::Init(Val::Bits(B64::zeros(8))));
                 frame.regs_mut().insert(dest, false, UVal::Init(Val::Bits(B64::zeros(8))));
-                // 此用例检查指令级读写顺序，显式选择严格次序。
-                let mut limits = ExecutionLimits::default().with_path_merging(enabled);
-                limits.ordered_events = true;
+                let limits = ExecutionLimits::default().with_path_merging(enabled);
                 let state = TaskState::new().with_execution_limits(limits);
                 let out = Mutex::new(BTreeSet::new());
                 start_single(
@@ -391,29 +389,27 @@ fn 极端菱形回边与连续寄存器事件必须逐输入一致() {
                             )),
                         );
                         assert!(solver.check_sat_with(&wrong, info()).is_unsat().unwrap());
-                        let events: Vec<_> = solver
-                            .trace()
-                            .to_vec()
-                            .into_iter()
-                            .rev()
-                            .filter_map(|event| match event {
-                                Event::ReadReg(name, _, _) => Some((false, *name)),
-                                Event::WriteReg(name, _, _) => Some((true, *name)),
-                                _ => None,
-                            })
-                            .collect();
-                        let mut expected = Vec::new();
-                        for _ in 0..2 {
-                            expected.push((true, dest));
-                            if special_name != "_TLB" {
-                                expected.push((true, source));
-                            }
-                            expected.push((false, dest));
-                            if special_name != "_TLB" {
-                                expected.push((false, source));
-                            }
+                        let reads = solver.trace().to_vec();
+                        for (reg, count) in [(dest, 2), (source, if special_name == "_TLB" { 0 } else { 2 })] {
+                            assert_eq!(
+                                reads
+                                    .iter()
+                                    .filter(|event| matches!(event, Event::ReadReg(name, ..) if *name == reg))
+                                    .count(),
+                                count,
+                                "填充={padding}，寄存器={special_name}，合并={enabled}",
+                            );
                         }
-                        assert_eq!(events, expected, "填充={padding}，寄存器={special_name}，合并={enabled}");
+                        let source_value = frame.regs().get_last_if_initialized(source).unwrap();
+                        let wrong_source = smtlib::Exp::Neq(
+                            Box::new(smt_value(source_value, info()).unwrap()),
+                            Box::new(smtlib::Exp::Ite(
+                                Box::new(smt_value(cond, info()).unwrap()),
+                                Box::new(smtlib::bits64(8, 8)),
+                                Box::new(smtlib::bits64(2, 8)),
+                            )),
+                        );
+                        assert!(solver.check_sat_with(&wrong_source, info()).is_unsat().unwrap());
                         for boolean in [false, true] {
                             let query = smtlib::Exp::Eq(
                                 Box::new(smt_value(cond, info()).unwrap()),

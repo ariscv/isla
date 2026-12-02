@@ -685,10 +685,8 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         data: Val<B>,
         solver: &mut Solver<B>,
     ) -> Result<Val<B>, ExecError> {
-        if let Some(access) = &self.local_state.speculative_access {
-            if let Some(reason) =
-                self.memory.speculative_ram_write_rejection(&address, &data, solver, access.ordered_events)?
-            {
+        if self.local_state.speculative_access.is_some() {
+            if let Some(reason) = self.memory.speculative_ram_write_rejection(&address, &data, solver)? {
                 return Err(super::region_merge::reject_with_detail(
                     self,
                     super::SpeculativeRejectReason::StateEffect,

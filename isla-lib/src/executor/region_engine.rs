@@ -1,5 +1,5 @@
 //! 区域引擎的执行、状态合并与记录边界，不决定待办的调度顺序。
-use super::region_merge::{reject, union_read_guard, AccessLog, OrderedWrites, RegionResult};
+use super::region_merge::{reject, union_read_guard, AccessLog, RegionResult};
 use super::stats::merge_diagnostics as diagnostics;
 use super::*;
 use crate::executor::stats::region_cost as cost;
@@ -113,7 +113,7 @@ fn buffer_error<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         let location = error.source_loc();
         let selector = solver.define_const(reach.clone(), location);
         let mut failed = arm.clone();
-        // 认证只依赖失败点的断言。含向量的写入连同原写序冻结，
+        // 认证只依赖失败点的断言。含向量的写入冻结，
         // 在失败叶实际交付时才生成外部寄存器值。
         let defer_writes =
             failed.local_state.speculative_access.as_ref().unwrap().writes.register_write_order.iter().any(|reg| {
@@ -419,8 +419,6 @@ fn is_join_rejection(reason: SpeculativeRejectReason) -> bool {
         reason,
         SpeculativeRejectReason::IncompatibleState
             | SpeculativeRejectReason::UnionPayload
-            | SpeculativeRejectReason::RegisterSequence
-            | SpeculativeRejectReason::RelaxedRegister
             | SpeculativeRejectReason::LoopHistoryMismatch
             // 到达汇合点的独立组仍保留各自的控制流计数和 PC。
             | SpeculativeRejectReason::DepthMismatch
@@ -708,22 +706,6 @@ pub(super) fn publish_register_writes<B: BV>(
     solver: &mut Solver<B>,
 ) {
     let access = cost::make_mut(&mut frame.local_state).speculative_access.take().unwrap();
-    if let Some(ordered) = access.ordered_writes {
-        if let OrderedWrites::AtExit(writes) = ordered {
-            let last: HashMap<_, _> = writes.iter().enumerate().map(|(index, (reg, _, _))| (*reg, index)).collect();
-            for (index, (reg, accessor, value)) in writes.into_iter().enumerate() {
-                let value = if last[&reg] == index {
-                    // 复用终态位向量的读写投影。此前的写各自保留原值。
-                    frame.regs_mut().prepare_write_event(reg, solver, SourceLoc::unknown());
-                    frame.regs().get_last_if_initialized(reg).unwrap().clone()
-                } else {
-                    value
-                };
-                solver.add_ordered_region_register_write(Event::WriteReg(reg, accessor, value));
-            }
-        }
-        return;
-    }
     for reg in access.writes.register_write_order {
         if !shared.untraced_registers.contains(&reg) {
             frame.regs_mut().prepare_write_event(reg, solver, SourceLoc::unknown());
@@ -904,7 +886,7 @@ fn prepare_state<'ir, B: BV>(
     {
         return Err(incompatible());
     }
-    if left.memory().has_opaque_read_callback(left.local_state.speculative_access.as_ref().unwrap().ordered_events)
+    if !left.memory().is_pure_reader()
         && region_merge::continuation_contains(left, shared, |instruction| {
             matches!(instruction, Instr::PrimopVariadic(_, f, _, _)
                 if primop::variadic_effect(*f) == Some(primop::Effect::ReadsMemory))
@@ -1139,7 +1121,7 @@ fn prepare_state<'ir, B: BV>(
                     Ok(Val::Guarded(guard, Box::new((a.clone(), b.clone()))))
                 }
                 _ if !lets && name != RETURN && (a.carries_register_reference() || b.carries_register_reference())
-                    && limits.is_some_and(|limits| !limits.ordered_events &&
+                    && limits.is_some_and(|limits|
                         matches!(region.join, RegionPoint::Instruction(pc) if
                             shared.function_regions.lock().unwrap().get(&(base.function_name, limits.region_loop_analysis))
                                 .is_some_and(|regions| regions.reference_unused(pc, name)))) =>
@@ -1192,9 +1174,6 @@ fn prepare_state<'ir, B: BV>(
     let read_or_written: std::collections::BTreeSet<_> =
         lhs.writes.read_regs.union(&rhs.writes.read_regs).chain(registers.iter()).collect();
     for &reg in &read_or_written {
-        if lhs.ordered_events && (base.regs().is_relaxed(*reg) || base.regs().has_old_writes(*reg)) {
-            return Err(reject(base, SpeculativeRejectReason::RelaxedRegister));
-        }
         let a = left.regs().get_last_if_initialized(*reg);
         let b = right.regs().get_last_if_initialized(*reg);
         if base.regs().is_relaxed(*reg) {
@@ -1286,76 +1265,12 @@ fn prepare_state<'ir, B: BV>(
     for reg in read_or_written {
         merged.regs_mut().merge_initialization(*reg, condition, left.regs(), right.regs(), solver, info);
     }
-    let ordered_writes = match (&lhs.ordered_writes, &rhs.ordered_writes) {
-        (None, None) => None,
-        (Some(OrderedWrites::Emitted), Some(OrderedWrites::Emitted)) => Some(OrderedWrites::Emitted),
-        (Some(OrderedWrites::AtExit(a)), Some(OrderedWrites::AtExit(b))) if a.len() == b.len() => {
-            let mut writes = Vec::with_capacity(a.len());
-            let reject_order = || reject(base, SpeculativeRejectReason::RegisterSequence);
-            for ((reg, path, a), (other_reg, other_path, b)) in a.iter().zip(b) {
-                if reg != other_reg || path != other_path {
-                    return Err(reject_order());
-                }
-                register_value_enums(a, &shared.type_info, solver);
-                register_value_enums(b, &shared.type_info, solver);
-                let value = merge_val_mode::<B, false>(condition, a, b, solver, info).map_err(|error| match error {
-                    ExecError::Smt(_) | ExecError::Timeout => error,
-                    _ => reject_order(),
-                })?;
-                if value.contains_sym_bits() {
-                    return Err(reject_order());
-                }
-                writes.push((*reg, path.clone(), value));
-            }
-            Some(OrderedWrites::AtExit(writes))
-        }
-        _ => return Err(reject(base, SpeculativeRejectReason::RegisterSequence)),
-    };
-    let merge_read_footprint = lhs.global_state || !lhs.ordered_events;
-    let shared_regs: HashSet<_> = if merge_read_footprint {
-        HashSet::new()
-    } else {
-        lhs.writes.read_regs.intersection(&rhs.writes.read_regs).copied().collect()
-    };
-    let write_order = if lhs.ordered_events {
-        let common = |access: &AccessLog<B>| {
-            access
-                .reads
-                .iter()
-                .filter(|(reg, _, _)| shared_regs.contains(reg))
-                .map(|(reg, accessor, _)| (*reg, accessor.clone()))
-                .collect::<Vec<_>>()
-        };
-        if !lhs.global_state && common(lhs) != common(rhs) {
-            return Err(reject(base, SpeculativeRejectReason::RegisterSequence));
-        }
-        // 严格模式同时保留两臂的写偏序。
-        let mut graph = petgraph::graph::DiGraph::<Name, ()>::new();
-        let mut nodes = HashMap::new();
-        for order in [&lhs.writes.register_write_order, &rhs.writes.register_write_order] {
-            for reg in order {
-                nodes.entry(*reg).or_insert_with(|| graph.add_node(*reg));
-            }
-            for pair in order.windows(2) {
-                graph.update_edge(nodes[&pair[0]], nodes[&pair[1]], ());
-            }
-        }
-        petgraph::algo::toposort(&graph, None)
-            .map_err(|_| reject(base, SpeculativeRejectReason::RegisterSequence))?
-            .into_iter()
-            .map(|node| graph[node])
-            .collect()
-    } else {
-        let mut order: Vec<_> = registers.iter().copied().collect();
-        order.sort_unstable();
-        order
-    };
     // 两臂互斥，共同尾段的读取必须晚于任一臂上已发生的同位置读取。
     let mut access = AccessLog {
         writes: lhs.writes.clone(),
         read_occurrences: lhs.read_occurrences.merge(&rhs.read_occurrences),
-        reads: if merge_read_footprint { Vec::new() } else { lhs.reads.clone() },
-        read_guards: if merge_read_footprint { Vec::new() } else { lhs.read_guards.clone() },
+        reads: Vec::new(),
+        read_guards: Vec::new(),
         guard: base.local_state.speculative_access.as_ref().unwrap().guard.clone(),
         initial_registers: lhs.initial_registers.clone(),
         initial_variables: lhs.initial_variables.clone(),
@@ -1367,8 +1282,6 @@ fn prepare_state<'ir, B: BV>(
         arm: base.region_arm,
         writes_allowed: lhs.writes_allowed,
         global_state: lhs.global_state,
-        ordered_events: lhs.ordered_events,
-        ordered_writes,
     };
     let local = cost::make_mut(&mut merged.local_state);
     local.pure_definitions.clone_from(&left.local_state.pure_definitions);
@@ -1376,98 +1289,49 @@ fn prepare_state<'ir, B: BV>(
         .pure_definitions
         .extend(right.local_state.pure_definitions[base.local_state.pure_definitions.len()..].iter().copied());
     let mut single_arm_reads = Vec::new();
-    if merge_read_footprint {
-        // 与写入相同，前态读取按两臂首次访问的偏序合并；节点包含完整 accessor。
-        let mut graph = petgraph::graph::DiGraph::new();
-        let mut nodes = HashMap::new();
-        let mut reads = HashMap::new();
-        for (side, source) in [lhs, rhs].into_iter().enumerate() {
-            let side = 1u8 << side;
-            let mut previous = None;
-            for ((reg, accessor, value), guard) in source.reads.iter().zip(&source.read_guards) {
-                #[cfg(test)]
-                {
-                    READ_FOOTPRINT_INPUTS.set(READ_FOOTPRINT_INPUTS.get() + 1);
-                    READ_FOOTPRINT_VISITS.set(READ_FOOTPRINT_VISITS.get() + 1);
-                }
-                let key = (*reg, accessor.as_slice());
-                if lhs.ordered_events {
-                    let node = *nodes.entry(key).or_insert_with(|| graph.add_node(key));
-                    if let Some(previous) = previous {
-                        graph.update_edge(previous, node, ());
-                    }
-                    previous = Some(node);
-                }
-                reads
-                    .entry(key)
-                    .and_modify(|(_, old_guard, sides): &mut (Val<B>, smtlib::Exp<Sym>, u8)| {
-                        *sides |= side;
-                        union_read_guard(old_guard, guard, |expr| smtlib::Exp::Var(solver.define_const(expr, info)));
-                    })
-                    .or_insert_with(|| (value.clone(), guard.clone(), side));
+    let mut reads = HashMap::new();
+    for (side, source) in [lhs, rhs].into_iter().enumerate() {
+        let side = 1u8 << side;
+        for ((reg, accessor, value), guard) in source.reads.iter().zip(&source.read_guards) {
+            #[cfg(test)]
+            {
+                READ_FOOTPRINT_INPUTS.set(READ_FOOTPRINT_INPUTS.get() + 1);
+                READ_FOOTPRINT_VISITS.set(READ_FOOTPRINT_VISITS.get() + 1);
             }
-        }
-        let order = if lhs.ordered_events {
-            petgraph::algo::toposort(&graph, None)
-                .map_err(|_| reject(base, SpeculativeRejectReason::RegisterSequence))?
-                .into_iter()
-                .map(|node| graph[node])
-                .collect::<Vec<_>>()
-        } else {
-            let mut order: Vec<_> = reads.keys().copied().collect();
-            order.sort_unstable_by(|(a, p), (b, q)| {
-                a.cmp(b).then_with(|| {
-                    let name = |accessor: &Accessor| match accessor {
-                        Accessor::Field(name) => *name,
-                    };
-                    p.iter().map(name).cmp(q.iter().map(name))
+            let key = (*reg, accessor.as_slice());
+            reads
+                .entry(key)
+                .and_modify(|(_, old_guard, sides): &mut (Val<B>, smtlib::Exp<Sym>, u8)| {
+                    *sides |= side;
+                    union_read_guard(old_guard, guard, |expr| smtlib::Exp::Var(solver.define_const(expr, info)));
                 })
+                .or_insert_with(|| (value.clone(), guard.clone(), side));
+        }
+    }
+    let mut order: Vec<_> = reads.keys().copied().collect();
+    order.sort_unstable_by(|(a, p), (b, q)| {
+        a.cmp(b).then_with(|| {
+            let name = |accessor: &Accessor| match accessor {
+                Accessor::Field(name) => *name,
+            };
+            p.iter().map(name).cmp(q.iter().map(name))
+        })
+    });
+    access.reads.reserve(order.len());
+    access.read_guards.reserve(order.len());
+    for (reg, accessor) in order {
+        let (value, guard, sides) = reads.remove(&(reg, accessor)).unwrap();
+        let accessor = accessor.to_vec();
+        if sides != 0b11 {
+            single_arm_reads.push(GuardedRegisterRead {
+                register: reg,
+                accessor: accessor.clone(),
+                value: value.clone(),
+                guard: guard.clone(),
             });
-            order
-        };
-        access.reads.reserve(order.len());
-        access.read_guards.reserve(order.len());
-        for (reg, accessor) in order {
-            let (value, guard, sides) = reads.remove(&(reg, accessor)).unwrap();
-            let accessor = accessor.to_vec();
-            if sides != 0b11 {
-                single_arm_reads.push(GuardedRegisterRead {
-                    register: reg,
-                    accessor: accessor.clone(),
-                    value: value.clone(),
-                    guard: guard.clone(),
-                });
-            }
-            access.reads.push((reg, accessor, value));
-            access.read_guards.push(guard);
         }
-    } else {
-        for source in [lhs, rhs] {
-            for ((reg, accessor, value), guard) in source.reads.iter().zip(&source.read_guards) {
-                if !shared_regs.contains(reg) {
-                    single_arm_reads.push(GuardedRegisterRead {
-                        register: *reg,
-                        accessor: accessor.clone(),
-                        value: value.clone(),
-                        guard: guard.clone(),
-                    });
-                }
-            }
-        }
-        let mut right_common =
-            rhs.reads.iter().zip(&rhs.read_guards).filter(|((reg, _, _), _)| shared_regs.contains(reg));
-        for ((reg, _, _), guard) in access.reads.iter().zip(&mut access.read_guards) {
-            if shared_regs.contains(reg) {
-                let (_, right_guard) = right_common.next().expect("共同读取序列必须对齐");
-                union_read_guard(guard, right_guard, |expr| smtlib::Exp::Var(solver.define_const(expr, info)));
-            }
-        }
-        for (read, guard) in rhs.reads.iter().zip(&rhs.read_guards) {
-            if !shared_regs.contains(&read.0) {
-                access.reads.push(read.clone());
-                access.read_guards.push(guard.clone());
-            }
-        }
+        access.reads.push((reg, accessor, value));
+        access.read_guards.push(guard);
     }
     access.initial_registers.extend(rhs.initial_registers.clone());
     // 外层另一臂必须复用同一入口初值，不能为嵌套保留状态再次创建自由变量。
@@ -1477,7 +1341,8 @@ fn prepare_state<'ir, B: BV>(
     access.writes.modified_vars.extend(&rhs.writes.modified_vars);
     access.writes.read_regs.extend(&rhs.writes.read_regs);
     access.writes.modified_regs.extend(&rhs.writes.modified_regs);
-    access.writes.register_write_order = write_order;
+    access.writes.register_write_order = registers.into_iter().collect();
+    access.writes.register_write_order.sort_unstable();
     local.speculative_access = Some(access);
     merged.pc = left.pc;
     if let Some(reason) = policy_mismatch {

@@ -305,8 +305,6 @@ define_path_merge_fields! {
             solver: PathMergeSolverConfig = Default::default(), "路径合并求解参数。";
             strategy: Option<super::MergeStrategy> = None, "区域组织者，缺省 recursive"
                 => value("merge-strategy", "recursive|flat", None, |_, text: &str| text.parse().map(Some));
-            ordered_events: Option<bool> = None, "两种组织者共用的访问偏序设置，缺省 false"
-                => value("ordered-events", "true|false", None, |flag, text| cli_bool(flag, text).map(Some));
             enabled: Option<bool> = None, "启用自适应区域路径合并（省略时沿用入口缺省）"
                 => toggle("path-merging", "no-path-merging", "关闭区域路径合并");
             arms_as_tasks: bool = false, "区域臂和根错误叶认证可使用空闲线程，缺省关闭。";

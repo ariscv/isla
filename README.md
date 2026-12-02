@@ -888,7 +888,7 @@ no_smt = true
 
 在 `[execution_limits.path_merge]` 中，`strategy = "recursive" | "flat"` 选择就绪片段的栈或 FIFO 队列。缺省为 `recursive`。两者共用区域准入、汇合、循环和出口检查。CLI 使用 `--merge-strategy` 覆盖此字段。
 
-`ordered_events` 缺省为 `false`，CLI 使用 `--ordered-events=true|false`。无序时，区域臂读取本臂最新的寄存器和变量值，前态读足迹按寄存器与字段合并。若需要保留寄存器访问偏序，可显式设为 `true`。两种策略都使用此配置。
+区域臂读取本臂最新的寄存器和变量值。两种策略均按寄存器与字段合并前态读足迹。
 
 区域步数、嵌套深度与片段数缺省不限。循环的可配置步数预算及切段规则由两个组织者共用。旧 `[execution_limits]` 下的策略字段和旧 `region_options` 配置位置报错。
 

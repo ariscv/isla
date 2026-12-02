@@ -10,11 +10,11 @@ pub(super) type Program = Vec<Instr<Name, B64>>;
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Strategy {
     Recursive,
-    Flat { ordered_events: bool },
+    Flat,
 }
 
 pub(super) fn strategies() -> impl IntoIterator<Item = Strategy> {
-    [Strategy::Recursive, Strategy::Flat { ordered_events: false }, Strategy::Flat { ordered_events: true }]
+    [Strategy::Recursive, Strategy::Flat]
 }
 
 impl Strategy {
@@ -24,9 +24,8 @@ impl Strategy {
 
     pub(super) fn apply(self, mut limits: ExecutionLimits) -> ExecutionLimits {
         limits.path_merging = true;
-        if let Self::Flat { ordered_events } = self {
+        if let Self::Flat = self {
             limits.merge_strategy = crate::config::MergeStrategy::Flat;
-            limits.ordered_events = ordered_events;
         }
         limits
     }
@@ -398,9 +397,8 @@ fn nested_failure_is_local_to_its_join_without_ancestor() {
     for strategy in strategies() {
         let observed = observe_boundary(strategy, false, true);
         observed.assert_local_rejection(&observed.root_function, 1, "SpeculativeRejectReason::IncompatibleState");
-        let ordered = strategy.limits().ordered_events;
-        assert_eq!(observed.paths, (3, if ordered { 2 } else { 1 }));
-        assert_eq!(observed.committed(TOP_LEVEL_LET, 1), !ordered, "{strategy:?}");
+        assert_eq!(observed.paths, (3, 1));
+        assert!(observed.committed(TOP_LEVEL_LET, 1), "{strategy:?}");
         assert!(observed.committed(TOP_LEVEL_LET, 2), "正常的子区域必须仍能合并");
     }
 }
