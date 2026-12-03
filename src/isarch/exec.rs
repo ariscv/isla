@@ -1760,7 +1760,6 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
     use isla_lib::smt::checkpoint;
 
     let drop_start = shared_state.execution_stats.solver_path_drop_count();
-    let filter_start = shared_state.execution_stats.filtered_model_exception_sites();
     let mut cache = super::path_cache::Run::new(
         &samples.path_cache,
         instruction_name,
@@ -1781,7 +1780,6 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         );
         super::path_cache::restore_target(&loaded.manifest, target);
         let summary = loaded.filter_model_exceptions(&samples.filter_model_exceptions, shared_state);
-        summary.print_model_exception_filter();
         if samples.fuzz.is_none()
             && samples.path_cache.recompute_facts
             && isla_lib::executor::program_control::reason().is_none()
@@ -2034,19 +2032,15 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
             // 仅检查正常完成帧的通用异常槽；错误、超时及未知 Poison 不经过过滤。
             // 早于见证查询、终态计数和 ResidentPath 保存，避免异常进入 DAG 或样本。
             if let Ok((Run::Finished(_), frame)) = &exec_result {
-                if let Some((exception, _)) = frame.get_exception() {
-                    if let Some(site) = isla_lib::executor::model_exception::filtered_site(
+                if frame.get_exception().is_some_and(|(exception, _)| {
+                    isla_lib::executor::model_exception::filtered_site(
                         &samples.filter_model_exceptions,
                         exception,
                         shared_state,
-                    ) {
-                        collected
-                            .lock()
-                            .expect("solve collector mutex poisoned")
-                            .summary
-                            .record_filtered_model_exception(site);
-                        return;
-                    }
+                    )
+                    .is_some()
+                }) {
+                    return;
                 }
             }
             // 仅将带有明确 Sail 异常状态的完成终态独立保存；未知 Poison 与执行错误仍失败。
@@ -3231,20 +3225,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
     state.summary.model_query_timeouts = state.model_query_timeouts;
     state.summary.encoding_filtered_paths = state.encdec_guard_rejects;
     state.summary.solver_path_drops = shared_state.execution_stats.solver_path_drops_since(drop_start);
-    for (site, counts) in shared_state.execution_stats.filtered_model_exception_sites() {
-        let before = filter_start.get(&site).copied().unwrap_or_default();
-        let arms = counts.arms.checked_sub(before.arms).expect("批内模型异常臂过滤计数不能回退");
-        let paths = counts.paths.checked_sub(before.paths).expect("批内模型异常路径过滤计数不能回退");
-        let unproven = counts.unproven_arms.checked_sub(before.unproven_arms).expect("批内未证过滤计数不能回退");
-        if arms != 0 || paths != 0 {
-            state.summary.filtered_model_exception_arms += arms;
-            state.summary.filtered_model_exception_unproven_arms += unproven;
-            state.summary.filtered_model_exception_paths += paths;
-            *state.summary.filtered_model_exception_sites.entry(site).or_default() += arms + paths;
-        }
-    }
     let invalid_exploration = state.summary.solver_path_drops.count > 0;
-    state.summary.print_model_exception_filter();
     cache.summary = state.summary.json();
     let start_consumers = !invalid_exploration && isla_lib::executor::program_control::reason().is_none();
     if let Some(session) = samples.fuzz.as_ref().filter(|_| start_consumers) {
@@ -4509,23 +4490,16 @@ mod tests {
         let data = batch_json(&execution);
         if matches!(mode, EncodingFixture::FilteredModelExceptionArm) {
             assert!(execution.error.is_none());
-            assert_eq!(shared.execution_stats.merge_json()["filtered_model_exception_arms"], 1);
             let manifest: serde_json::Value =
                 serde_json::from_reader(std::fs::File::open(cache_dir.join("manifest.json")).unwrap()).unwrap();
             assert_eq!(manifest["normal_paths"], 1);
             assert_eq!(manifest["model_exception_paths"], 0);
-            assert_eq!(manifest["errors"]["filtered-model-exception-arms"], 1);
-            assert_eq!(manifest["errors"]["filtered-model-exception-unproven-arms"], 0);
-            assert_eq!(manifest["completeness"], "filtered");
-            assert_eq!(manifest["errors"]["filtered-model-exception-paths"], 0);
-            let sites = serde_json::json!({"Error_internal_error: \"fixture.sail:42: internal\"": 1});
-            assert_eq!(manifest["errors"]["filtered-model-exception-sites"], sites);
-            assert_eq!(data["summary"]["filtered-model-exception-arms"], 1);
-            assert_eq!(data["summary"]["filtered-model-exception-unproven-arms"], 0);
-            assert_eq!(data["summary"]["filtered-model-exception-sites"], sites);
-            let scope = super::super::solve_summary::MODEL_EXCEPTION_FILTER_SCOPE;
-            assert_eq!(manifest["errors"]["filtered-model-exception-scope"], scope);
-            assert_eq!(data["summary"]["filtered-model-exception-scope"], scope);
+            assert_eq!(manifest["schema_version"], 10);
+            assert_eq!(manifest["completeness"], "complete");
+            for summary in [&manifest["errors"], &data["summary"]] {
+                let fields = summary.as_object().unwrap();
+                assert_eq!(fields.keys().filter(|key| key.starts_with("filtered-model-exception-")).count(), 0);
+            }
             let mut loaded = super::super::path_cache::load::<B64>(
                 &cache_dir,
                 super::super::path_cache::Encoding::Bin,
@@ -4534,11 +4508,9 @@ mod tests {
                 &clause,
                 &super::super::path_cache::Stages::new(None, std::time::Instant::now()),
             );
-            let restored = loaded.filter_model_exceptions(&options.filter_model_exceptions, &shared).json();
-            assert_eq!(restored["filtered-model-exception-arms"], 1);
-            assert_eq!(restored["filtered-model-exception-unproven-arms"], 0);
-            assert_eq!(restored["filtered-model-exception-sites"], sites);
-            assert_eq!(restored["filtered-model-exception-scope"], scope);
+            let restored = loaded.filter_model_exceptions(&options.filter_model_exceptions, &shared);
+            assert_eq!(restored.model_exception_paths, 0);
+            assert_eq!(loaded.paths.len(), 1);
             std::fs::remove_dir_all(cache_dir).unwrap();
             return;
         }
@@ -4546,15 +4518,9 @@ mod tests {
             let filtered = filters.len();
             assert!(execution.error.is_none());
             assert_eq!(execution.summary.model_exception_paths, 3 - filtered);
-            assert_eq!(data["summary"]["filtered-model-exception-paths"], filtered);
             assert_eq!(execution.summary.assertion_filtered_paths, 1);
             assert_eq!(execution.summary.unfinished_paths, 0);
             assert_eq!(execution.summary.status(), "finished");
-            let sites = data["summary"]["filtered-model-exception-sites"].as_object().unwrap();
-            assert_eq!(sites.values().map(|value| value.as_u64().unwrap()).sum::<u64>(), filtered as u64);
-            for name in filters {
-                assert!(sites.keys().any(|site| site.starts_with(name) && site.contains("fixture.sail:")));
-            }
             let loaded = super::super::path_cache::load::<B64>(
                 &cache_dir,
                 super::super::path_cache::Encoding::Bin,
@@ -4566,7 +4532,7 @@ mod tests {
             assert_eq!(loaded.paths.len(), 4 - filtered);
             assert_eq!(loaded.manifest.normal_paths, 1);
             assert_eq!(loaded.manifest.model_exception_paths, (3 - filtered) as u64);
-            assert_eq!(loaded.manifest.completeness, if filtered == 0 { "complete" } else { "filtered" });
+            assert_eq!(loaded.manifest.completeness, "complete");
             std::fs::remove_dir_all(cache_dir).unwrap();
             return;
         }
@@ -4677,7 +4643,7 @@ mod tests {
     }
 
     #[test]
-    fn collector_filters_only_configured_model_exceptions_and_counts_sites() {
+    fn collector_filters_only_configured_model_exceptions() {
         for filters in [vec![], vec!["Error_internal_error", "Error_reserved_behavior"], vec!["Error_not_implemented"]]
         {
             check_encoding_fixture_with_filter(EncodingFixture::MixedModelExceptions, false, &filters);
@@ -4685,7 +4651,7 @@ mod tests {
     }
 
     #[test]
-    fn collector_publishes_filtered_model_exception_arm_in_manifest() {
+    fn collector_keeps_only_the_normal_arm() {
         check_encoding_fixture_with_filter(
             EncodingFixture::FilteredModelExceptionArm,
             false,

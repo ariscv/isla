@@ -11,7 +11,7 @@ use isla_lib::{
 };
 
 #[test]
-fn dag_export_reads_filtered_binary_cache_and_matches_all_four_files() {
+fn dag_export_reads_binary_cache_and_matches_all_four_files() {
     use isla_lib::smt::{
         smtlib::{Def, Exp, Ty},
         DefAttrs, EnumId, EnumMember, Event,
@@ -74,11 +74,7 @@ fn dag_export_reads_filtered_binary_cache_and_matches_all_four_files() {
     let cache = directory.join("cache");
     let output = directory.join("export");
     let stages = Stages::new(None, Instant::now());
-    let summary = super::super::solve_summary::SolveSummary {
-        filtered_model_exception_arms: 1,
-        filtered_model_exception_sites: [("模型异常".into(), 1)].into(),
-        ..Default::default()
-    };
+    let summary = super::super::solve_summary::SolveSummary::default();
     save(
         &Options { write: Some(cache.clone()), format: vec![Encoding::Bin], ..Default::default() },
         "generic",
