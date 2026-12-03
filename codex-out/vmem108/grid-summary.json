@@ -1,0 +1,50 @@
+{
+  "base": {
+    "完整": [
+      "C_SH"
+    ],
+    "程序到限": [
+      "C_LW",
+      "C_SD",
+      "C_FLD",
+      "C_FLDSP",
+      "C_FSD",
+      "C_FSDSP",
+      "C_LD",
+      "C_LDSP",
+      "C_LH",
+      "C_LHU",
+      "C_SDSP",
+      "C_SW",
+      "C_SWSP",
+      "LOADRES",
+      "LOAD_FP",
+      "STORE_FP"
+    ],
+    "错误叶": {}
+  },
+  "candidate": {
+    "完整": [
+      "C_LW",
+      "C_SH",
+      "C_SW",
+      "C_SWSP"
+    ],
+    "程序到限": [
+      "C_SD",
+      "C_FLD",
+      "C_FLDSP",
+      "C_FSD",
+      "C_FSDSP",
+      "C_LD",
+      "C_LDSP",
+      "C_LH",
+      "C_LHU",
+      "C_SDSP",
+      "LOADRES",
+      "LOAD_FP",
+      "STORE_FP"
+    ],
+    "错误叶": {}
+  }
+}
