@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/values/integer-return-from-mapping.sail

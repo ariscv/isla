@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/strings/inner-join-format-guarded-zero.sail

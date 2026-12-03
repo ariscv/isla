@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/memory/event-only-conditional-write.sail

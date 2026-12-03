@@ -1153,6 +1153,7 @@ impl<B: BV> Run<B> {
 pub(super) fn restored_summary(summary: &ExplorationSummary) -> super::solve_summary::SolveSummary {
     let field = |value: u64| value.try_into().expect("缓存执行摘要越界");
     super::solve_summary::SolveSummary {
+        path_count: Default::default(),
         solver_path_drops: Default::default(),
         applicable_batches: 1,
         inapplicable_batches: 0,

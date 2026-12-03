@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/terminals/exit-with-normal-join.sail

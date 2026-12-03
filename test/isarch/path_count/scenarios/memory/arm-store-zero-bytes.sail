@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/memory/arm-store-zero-bytes.sail

@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/terminals/mixed-terminal-guards.sail

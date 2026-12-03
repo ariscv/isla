@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/branches/join-preserves-independent-assumption.sail

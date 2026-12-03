@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/references/early-return-guarded-reference-format.sail

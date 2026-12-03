@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/strings/formatted-string-predicate.sail
