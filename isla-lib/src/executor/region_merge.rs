@@ -3256,7 +3256,8 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     assert!(matches!(result, RegionResult::Merged));
                     #[cfg(test)]
                     let arms_before = solver.loop_arm_count();
-                    if crate::config::RegionOptions::current().prefix_compact {
+                    let compact_prefix = crate::config::RegionOptions::current().prefix_compact;
+                    if compact_prefix {
                         if compact {
                             loop_fold::compact_frontiers(
                                 &mut exit_prefix,
@@ -3280,10 +3281,14 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     #[cfg(test)]
                     loop_fold::sample_frontiers(&exit_prefix, &next, &exit_ids, solver, arms_before);
                     solver.compact_region_query_prefix();
-                    // 返回选择器已保存完整到达条件。下一轮引用它的补集，避免每个事件
-                    // 复制前面所有轮次的守卫树。
-                    cost::make_mut(&mut next.local_state).speculative_access.as_mut().unwrap().guard =
-                        Some(Not(Box::new(Var(returned))));
+                    // DefineConst 的名字会在原生 AST 中内联。用事务内的等式保存
+                    // 非原子的继续条件，下一轮只需将这个布尔量与本轮条件合取。
+                    let next_guard = if compact_prefix && solver.guard_needs_abbreviation(&Var(returned)) {
+                        Var(solver.abbreviate_guard(guard, info))
+                    } else {
+                        Not(Box::new(Var(returned)))
+                    };
+                    cost::make_mut(&mut next.local_state).speculative_access.as_mut().unwrap().guard = Some(next_guard);
                     let id = NEXT_RECORD
                         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                         .expect("合并记录编号溢出");
