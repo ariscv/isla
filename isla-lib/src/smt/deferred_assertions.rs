@@ -764,6 +764,12 @@ impl<B: BV> Solver<'_, B> {
             result = full.check_obligation_disjunction(obligations, &bad, info);
             check_seconds += check_started.elapsed().as_secs_f64();
         }
+        // 大型冻结求解器已销毁。此处归还空闲页不会阻塞程序限时的轮询线程。
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if check_seconds >= 1.0 {
+            static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+            reclaim_after_large_verifier(&LAST, Instant::now(), unsafe { Z3_get_estimated_alloc_size() });
+        }
         // 仅显式诊断开关导出少量小检查；旧日志没有这些dump，不能冒充旧查询重放。
         if matches!(result, Sat) && dump_allowed {
             if let Some(directory) = &crate::config::RegionOptions::current().obligation_dump_dir {
@@ -813,6 +819,22 @@ impl<B: BV> Solver<'_, B> {
         }
         result
     }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn reclaim_after_large_verifier(last: &std::sync::Mutex<Option<Instant>>, now: Instant, native_bytes: u64) -> bool {
+    // 多个验证器共用进程堆，单个线程结束一次查询就有机会回收以前释放的页。
+    if native_bytes < 8 * 1024 * 1024 * 1024 {
+        return false;
+    }
+    let mut previous = last.lock().expect("进程堆回收时钟锁已中毒");
+    if previous.is_some_and(|time| now.saturating_duration_since(time) < std::time::Duration::from_secs(60)) {
+        return false;
+    }
+    *previous = Some(now);
+    drop(previous);
+    unsafe { libc::malloc_trim(0) };
+    true
 }
 
 #[cfg(test)]

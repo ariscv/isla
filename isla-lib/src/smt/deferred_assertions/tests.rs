@@ -739,3 +739,23 @@ fn large_exit_obligations_use_bounded_disjunctions_and_check_the_last_batch() {
         });
     }
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn large_verifiers_share_one_heap_reclaim_interval() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    let last = Arc::new(Mutex::new(None));
+    let start = Instant::now();
+    assert!(!reclaim_after_large_verifier(&last, start, 128 * 1024 * 1024));
+    let workers: Vec<_> = (0..8)
+        .map(|_| {
+            let last = Arc::clone(&last);
+            std::thread::spawn(move || reclaim_after_large_verifier(&last, start, 12 * 1024 * 1024 * 1024))
+        })
+        .collect();
+    let claims = workers.into_iter().map(|worker| worker.join().unwrap()).filter(|claimed| *claimed).count();
+    assert_eq!(claims, 1);
+    assert!(!reclaim_after_large_verifier(&last, start + Duration::from_secs(59), 12 * 1024 * 1024 * 1024));
+    assert!(reclaim_after_large_verifier(&last, start + Duration::from_secs(60), 12 * 1024 * 1024 * 1024));
+}
