@@ -46,7 +46,7 @@ fn check(program: Vec<Instr<Name, B64>>, shared: &SharedState<'static, B64>, inp
     let forked = run(program.clone(), shared, inputs, false, |_| ());
     let merged = run(program, shared, inputs, true, |_| ());
     assert_eq!(equivalent_paths(&forked, &merged, inputs, true), (2, 1));
-    assert!(!merged[0].records.is_empty());
+    assert_eq!(merged[0].records.len(), 1, "全局状态变更的合并记录数");
     equivalent_register_paths(&forked, &merged, inputs);
     merged
 }
@@ -88,7 +88,7 @@ fn global_state_nested_unread_preservation_shares_one_initial() {
             _ => None,
         })
         .collect();
-    assert!(!initials.is_empty());
+    assert_eq!(initials.len(), 1, "嵌套未读全局状态的初值数");
     assert!(
         initials.iter().all(|value| *value == initials[0]),
         "两外臂内的保留状态必须引用同一个入口初值：{initials:?}"

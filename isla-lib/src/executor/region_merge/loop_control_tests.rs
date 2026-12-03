@@ -219,7 +219,7 @@ fn loop_back_edge_abbreviates_historical_register_read_guards() {
             assert_eq!(replay.check_sat_with(&choice(Var(alias)), info), SmtResult::Unsat);
         } else {
             solver.rollback_transaction(root);
-            assert!(solver.next_join_symbol() > alias.as_u32());
+            assert_eq!(solver.next_join_symbol() - alias.as_u32(), 4, "继续帧的缩写与下一可分配符号间的距离");
             assert_eq!(solver.check_sat_with(&smtlib::Exp::Not(Box::new(history.clone())), info), SmtResult::Sat);
         }
     }
@@ -518,15 +518,17 @@ fn equal_iteration_group_preserves_every_guard_at_logarithmic_depth() {
     let (_, groups) = group_entry_iterations(&shape, &frame, [index, end].into(), &combinations).unwrap();
     assert_eq!(groups.len(), 1);
     let mut leaves = Vec::new();
+    let mut max_depth = 0usize;
     let mut pending = vec![(&groups[0].guard, 0)];
     while let Some((guard, depth)) = pending.pop() {
-        assert!(depth <= 7, "65 个组合的析取超过七层");
+        max_depth = max_depth.max(depth);
         match guard {
             Var(sym) => leaves.push(sym.as_u32()),
             Or(left, right) => pending.extend([(right.as_ref(), depth + 1), (left.as_ref(), depth + 1)]),
             _ => panic!("组守卫应为源守卫的析取"),
         }
     }
+    assert_eq!(max_depth, 7, "65 个守卫的平衡析取深度");
     assert_eq!(leaves, (0..65).collect::<Vec<_>>());
 }
 

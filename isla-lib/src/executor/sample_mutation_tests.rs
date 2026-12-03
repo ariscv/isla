@@ -97,7 +97,11 @@ fn mutation_a_blocks_previous_values_and_keeps_the_class() {
         assert_ne!(bits, "00000001");
         assert!(bits.ends_with('1'));
         assert!(values.insert(bits));
-        assert!(!changed.changes.is_empty());
+        assert_eq!(
+            changed.changes.iter().map(|change| change["field"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["pre.x"],
+            "类内变异只记录使用中的前态寄存器 x"
+        );
         assert_eq!(
             changed.sample.pre_registers["unused"], parent.pre_registers["unused"],
             "不能用未使用寄存器制造取值多样性"
@@ -133,7 +137,7 @@ fn mutation_b_opens_only_bits_related_to_different_guards() {
     let records = vec![super::tests::judge_record(4, g)];
     let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
     let changed = mutator.generate(&path, &mut solver, &shared, &parent, "0", true, &mut || u64::MAX).unwrap().unwrap();
-    assert!(mutator.profile.fixed_buckets > 0);
+    assert_eq!(mutator.profile.fixed_buckets, 1, "邻类变异固定的桶数");
     assert_eq!(changed.sample.pre_registers["x"]["bits"], "10100100");
     assert_eq!(solver.transaction_depth(), 0);
     assert!(

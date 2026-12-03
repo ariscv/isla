@@ -19,8 +19,9 @@ fn differential(
     shared: &SharedState<'static, B64>,
     inputs: usize,
     complete: bool,
+    expected_records: usize,
 ) -> (usize, usize) {
-    differential_organizers(instrs, shared, inputs, complete, limits(true))
+    differential_organizers(instrs, shared, inputs, complete, limits(true), expected_records)
 }
 
 fn flat_child(test: &str) -> bool {
@@ -59,7 +60,7 @@ fn flat_single_if() {
         Instr::Copy(Loc::Id(RETURN), input(1), info()),
         Instr::End,
     ];
-    assert_eq!(differential(program, &shared, 2, true), (2, 1));
+    assert_eq!(differential(program, &shared, 2, true, 1), (2, 1));
 }
 
 #[test]
@@ -129,7 +130,7 @@ fn flat_calls_keep_caller_locals_and_context() {
         Instr::Copy(Loc::Id(RETURN), Exp::Call(Op::Or, vec![Exp::Id(RETURN), Exp::Id(saved)]), info()),
         Instr::End,
     ];
-    assert_eq!(differential(program, &shared, 3, true), (4, 1));
+    assert_eq!(differential(program, &shared, 3, true, 3), (4, 1));
 }
 
 #[test]
@@ -160,7 +161,7 @@ fn flat_symbolic_assert_before_later_assume() {
     let forked = paths(program.clone(), &shared, 2, false);
     let merged = paths(program, &shared, 2, true);
     assert_eq!(equivalent_paths(&forked, &merged, 2, false), (2, 1));
-    assert!(!merged[0].records.is_empty(), "后续假设保留断言成功域");
+    assert_eq!(merged[0].records.len(), 1, "后续假设保留断言成功域的合并记录数");
 }
 
 #[test]
@@ -187,7 +188,7 @@ fn flat_dead_arm_keeps_live_sibling() {
     let forked = paths(program.clone(), &shared, 2, false);
     let merged = paths(program, &shared, 2, true);
     assert_eq!(equivalent_paths(&forked, &merged, 2, false), (1, 1));
-    assert!(!merged[0].records.is_empty());
+    assert_eq!(merged[0].records.len(), 1, "死臂保留可行兄弟臂后的合并记录数");
     assert_eq!(shared.execution_stats.merge_json()["failures"], 0);
 }
 
@@ -217,7 +218,7 @@ fn flat_keeps_entry_local_at_interior_join() {
         |merged| {
             assert_eq!(equivalent_paths(&forked, merged, 2, true), (2, 1));
             assert!(matches!(merged[0].variables.get(&dead), Some(UVal::Init(Val::Guarded(..)))));
-            assert!(!merged[0].records.is_empty());
+            assert_eq!(merged[0].records.len(), 1, "保留入口局部值的合并记录数");
         },
     );
 }
@@ -285,7 +286,7 @@ fn flat_preserves_slot_assigned_after_join() {
         Instr::Copy(Loc::Id(RETURN), input(0), info()),
         Instr::End,
     ];
-    assert_eq!(differential(program, &shared, 2, true), (2, 1));
+    assert_eq!(differential(program, &shared, 2, true, 1), (2, 1));
 }
 
 #[test]
@@ -450,7 +451,7 @@ fn assert_independent_scan(wrapped: bool) {
             .unwrap_or(0),
         0
     );
-    assert!(on[0].records.len() >= 4);
+    assert_eq!(on[0].records.len(), 5, "独立扫描的合并记录数");
 }
 
 #[test]

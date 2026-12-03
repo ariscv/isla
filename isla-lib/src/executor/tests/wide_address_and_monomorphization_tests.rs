@@ -189,7 +189,11 @@ fn 菱形长度边界与循环后继不能丢失可行路径() {
                     out.lock().unwrap().push(());
                 },
             );
-            assert!(!out.into_inner().unwrap().is_empty(), "臂长={arm_length}，合并={enabled}");
+            assert_eq!(
+                out.into_inner().unwrap().len(),
+                if enabled { 1 } else { 2 },
+                "臂长={arm_length}、合并={enabled} 时的完成路径数"
+            );
         }
     }
 }

@@ -48,7 +48,7 @@ fn merge_timing_totals_means_maxima_and_bounded_locations() {
         counts.finish(&json!({"function":"choose","pc":pc}), "success", m, m, true);
     }
     let sites = counts.site_rows();
-    assert!(sites.len() <= 4096);
+    assert_eq!(sites.len(), 4096, "计时位置表保留的位置数");
     let summary = counts.summary();
     assert!(summary["other_sites"]["inclusive"]["count"].as_u64().unwrap() > 0);
     assert_eq!(counts.rows()[0]["inclusive"]["count"], 4202);

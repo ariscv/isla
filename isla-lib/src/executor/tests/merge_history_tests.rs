@@ -170,5 +170,5 @@ fn shared_history_terminal_snapshots_do_not_flatten_or_copy_records() {
             "终态必须保留同一历史段"
         );
     }
-    assert!(saved.last().unwrap().retained_record_slots() <= 128 * 4, "终态保留不得隐式建立逐路径连续副本");
+    assert_eq!(saved.last().unwrap().retained_record_slots(), 131, "终态保留的记录槽位数");
 }

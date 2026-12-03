@@ -296,7 +296,7 @@ fn check_union_vector_delivery(fragment_limit: Option<usize>) {
     let observed = primop::vector_access(updated, Val::I128(0), &mut solver, info()).unwrap();
     observed.collect_symbolic_variables(&mut symbols);
     symbols.remove(&index);
-    assert!(!symbols.is_empty());
+    assert_eq!(symbols.len(), 1, "更新后的联合向量元素包含一个片内符号");
     solver.rollback_transaction(tx);
     assert!(symbols.iter().all(|sym| solver.scalar_sort(*sym).is_none()));
     assert_eq!(solver.scalar_sort(index), Some(smtlib::Ty::BitVec(128)));
@@ -552,7 +552,7 @@ fn overlay_vector_cost_and_guarded_read() {
     check_vector_oracle(&mut solver, diff);
     assert_eq!(counts[0], 0);
     assert_eq!(counts[1], 0);
-    assert!(counts[2] + counts[3] < 16);
+    assert_eq!(counts[2] + counts[3], 6, "覆盖向量合并新增的声明与定义总数");
     // 两臂都用具体下标覆盖槽 0；该槽的两个不同机器整数必须沿用严格合并规则。
     let rhs = primop::vector_update(vec![right, Val::I128(0), Val::I64(4)], &mut solver, &mut frame, info()).unwrap();
     assert!(matches!(
@@ -703,7 +703,7 @@ fn published_overlay_register_read_in_callee() {
     let Run::Finished(result) = result else { panic!("读取函数必须正常返回") };
     let count = defs(&solver) - start;
     eprintln!("发布后跨函数读取（含读事件）新增 {count} 个定义");
-    assert!(count <= 6, "含读事件的一次符号读新增 {count} 个定义");
+    assert_eq!(count, 2, "被调用函数中的寄存器符号读新增定义数");
     // 读下标和写下标的最低位可以单独传播，其余位仍须全部相等。
     let low_bit = |e: &S<Sym>| matches!(e, S::Extract(0, 0, _));
     assert!(

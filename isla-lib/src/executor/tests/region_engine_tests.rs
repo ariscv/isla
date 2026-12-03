@@ -174,7 +174,7 @@ pub(super) fn check_symmetric_top_merge(mut limits: ExecutionLimits) {
                 .unwrap_or(0)
                 > 0
         );
-        assert!(merged.len() > 1, "超限不能截断或无视普通分叉");
+        assert_eq!(merged.len(), 8, "超限区域恢复普通分叉后的路径数");
         return;
     }
     assert_eq!(merged.len(), 1, "顶层应在自己的出口合并八个片段：{}", shared.execution_stats.merge_json());

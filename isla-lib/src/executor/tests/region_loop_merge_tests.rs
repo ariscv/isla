@@ -17,12 +17,15 @@ fn differential(
     shared: &SharedState<'static, B64>,
     inputs: usize,
     complete: bool,
+    expected_records: Option<usize>,
 ) -> (usize, usize) {
     let forked = paths(instrs.clone(), shared, inputs, false);
     let merged = paths(instrs, shared, inputs, true);
-    if merged.len() == 1 {
-        assert!(!merged[0].records.is_empty());
-    }
+    let records = match merged.as_slice() {
+        [path] => Some(path.records.len()),
+        _ => None,
+    };
+    assert_eq!(records, expected_records, "单条循环终态的合并记录数");
     equivalent_paths(&forked, &merged, inputs, complete)
 }
 
@@ -145,18 +148,18 @@ fn loop_program(assertion: Exp<Name>, other: Exp<Name>, jumps: bool, pessimistic
 #[test]
 fn region_merge_loop_assertion_forms_and_dead_arms_differential() {
     for jumps in [false, true] {
-        for (condition, other) in [
-            (Exp::Bool(true), Exp::Bool(true)),
-            (Exp::Bool(false), Exp::Bool(true)),
-            (input(2), Exp::Bool(true)),
-            (Exp::Bool(false), Exp::Bool(false)),
-            (input(2), input(2).bool_not()),
+        for (condition, other, records) in [
+            (Exp::Bool(true), Exp::Bool(true), Some(3)),
+            (Exp::Bool(false), Exp::Bool(true), Some(1)),
+            (input(2), Exp::Bool(true), Some(if jumps { 4 } else { 3 })),
+            (Exp::Bool(false), Exp::Bool(false), None),
+            (input(2), input(2).bool_not(), Some(if jumps { 5 } else { 3 })),
         ] {
             let mut shared = empty_shared_state();
             shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
             let complete = matches!((&condition, &other), (Exp::Bool(true), Exp::Bool(true)));
             let program = loop_program(condition, other, jumps, false);
-            differential(program.clone(), &shared, 3, complete);
+            differential(program.clone(), &shared, 3, complete, records);
             for path in paths(program, &shared, 3, true) {
                 assert!(matches!(path.variables.get(&test_name(1100)), Some(UVal::Init(Val::I64(3)))));
                 assert!(!path.variables.contains_key(&test_name(1101)), "下一轮声明前可删除临时槽位");
@@ -171,7 +174,7 @@ fn region_merge_loop_assertion_forms_and_dead_arms_differential() {
 
 #[test]
 fn region_merge_loop_pessimistic_symbolic_assertion_preserves_success_domain() {
-    for condition in [Exp::Bool(true), Exp::Bool(false), input(2)] {
+    for (condition, records) in [(Exp::Bool(true), Some(3)), (Exp::Bool(false), Some(1)), (input(2), None)] {
         let mut shared = empty_shared_state();
         shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
         let symbolic = matches!(condition, Exp::Id(_));
@@ -180,9 +183,9 @@ fn region_merge_loop_pessimistic_symbolic_assertion_preserves_success_domain() {
             let forked = paths(program.clone(), &shared, 3, false);
             let merged = paths(program, &shared, 3, true);
             assert_eq!(equivalent_paths(&forked, &merged, 3, false), (2, 1));
-            assert!(!merged[0].records.is_empty(), "循环中的断言成功域应汇合");
+            assert_eq!(merged[0].records.len(), 3, "循环断言成功域的合并记录数");
         } else {
-            differential(program, &shared, 3, false);
+            differential(program, &shared, 3, false, records);
         }
     }
 }
@@ -222,7 +225,7 @@ fn region_merge_loop_base_slot_and_late_entry_preserve_state() {
                 _ => (),
             }
         }
-        assert_eq!(differential(program.clone(), &shared, 3, true), (2, 1));
+        assert_eq!(differential(program.clone(), &shared, 3, true, Some(1)), (2, 1));
         let merged = paths(program, &shared, 3, true);
         let path = &merged[0];
         assert!(path.variables.contains_key(&temporary), "基态已有槽位必须保留");
@@ -304,7 +307,7 @@ fn region_merge_assignment_keeps_local_slot_and_register_events() {
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
         Instr::End,
     ];
-    assert_eq!(differential(program.clone(), &shared, 1, true), (2, 2));
+    assert_eq!(differential(program.clone(), &shared, 1, true, None), (2, 2));
     for merge in [false, true] {
         for path in paths(program.clone(), &shared, 1, merge) {
             let local = path.variables.contains_key(&slot);
@@ -344,7 +347,7 @@ fn region_premerge_review_loop_options_keep_shared_cache_separate() {
                 crate::memory::Memory::new(),
                 |_| (),
             );
-            assert!(!result.is_empty());
+            assert_eq!(result.len(), if enabled { 1 } else { 2 }, "启用或关闭循环分析后的路径数");
             let mut cache = shared.function_regions.lock().unwrap();
             let region = cache.get_mut(&(TOP_LEVEL_LET, enabled)).unwrap().region(0);
             if enabled {
@@ -471,7 +474,7 @@ fn region_crossing_loop_nontermination_rolls_back_inner_commits() {
         shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::StepBudget"].as_u64().unwrap()
             > 0
     );
-    assert!(shared.execution_stats.merge_json()["successes"].as_u64().unwrap() > 0);
+    assert_eq!(shared.execution_stats.merge_json()["successes"].as_u64().unwrap(), 11, "外层未终止前成功提交的区域数");
     assert_eq!(frame.pc, 0);
     assert_eq!(format!("{:?}", frame.vars()), before_vars);
     assert_eq!(frame.regs().get_last_if_initialized(reg), Some(&Val::Bool(false)));
@@ -554,7 +557,11 @@ fn region_crossing_loop_budget_rejection_preserves_complete_execution() {
                     .unwrap(),
                 rejected_before
             );
-            assert!(shared.execution_stats.merge_json()["successes"].as_u64().unwrap() > successes_before);
+            assert_eq!(
+                shared.execution_stats.merge_json()["successes"].as_u64().unwrap() - successes_before,
+                4,
+                "每轮补足预算时新提交的合并次数"
+            );
         }
     }
 }
@@ -779,11 +786,11 @@ fn region_merge_unlimited_budget_applies_to_independent_loop_rounds() {
             .as_u64()
             .unwrap_or(0);
         if budget == Some(8192) {
-            assert!(failures > 0, "{:?}", shared.execution_stats.merge_json());
+            assert_eq!(failures, 2, "独立循环轮次的区域拒绝次数");
         } else {
             assert_eq!(failures, 0);
             assert_eq!(merged.len(), 1);
-            assert!(!merged[0].records.is_empty());
+            assert_eq!(merged[0].records.len(), 6, "独立循环轮次的合并记录数");
         }
     }
 }

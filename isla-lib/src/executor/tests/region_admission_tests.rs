@@ -735,7 +735,7 @@ fn nesting_limit_splits_the_inner_branch_before_a_child_savepoint() {
         assert_eq!(equivalent_paths(&ordinary, &resumed, 2, true), (3, 1));
         assert_eq!(touched.load(Ordering::Relaxed), 1, "内层准入拒绝不能重跑父臂");
         assert_eq!(resumed[0].events.iter().filter(|event| event.is_cycle()).count(), 1);
-        assert!(!resumed[0].records.is_empty());
+        assert_eq!(resumed[0].records.len(), 3, "内层分叉拆开后的合并记录数");
         assert!(resumed[0].records.iter().all(|record| record.branch_pc == 0));
         let rejected = shared.execution_stats.arm_unsupported_json(&shared.symtab);
         let rows = rejected["top"].as_array().unwrap();
@@ -774,7 +774,7 @@ fn structural_rejection_and_its_negative_cache_hit_keep_both_parent_branches() {
         let ordinary = paths(program.clone(), &shared, 3, false);
         let resumed = paths(program, &shared, 3, true);
         assert_eq!(equivalent_paths(&ordinary, &resumed, 3, true), (4, 1));
-        assert!(!resumed[0].records.is_empty());
+        assert_eq!(resumed[0].records.len(), 4, "结构拒绝复用负缓存后的合并记录数");
         assert!(resumed[0].records.iter().all(|record| record.function == TOP_LEVEL_LET));
         assert_eq!(shared.execution_stats.merge_json()["negative_cache_hits"], 1);
         let rejected = shared.execution_stats.arm_unsupported_json(&shared.symtab);
