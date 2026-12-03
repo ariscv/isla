@@ -174,16 +174,16 @@ function prop(x : bits(6), v : bits(1)) -> bool = {
   R = 0xA1;
   S = 0xB2;
   var acc : bits(8) = v @ 0b1111100;
-  if x[0] == bitone then acc = acc + 0x01;
-  probe_join_after_bit_0(); // @fork choose-probe-join-after-bit-0
-  if x[1] == bitone then acc = xor_vec(acc, 0x02); // @join resume-x-acc
-  probe_join_after_bit_1(); // @fork choose-probe-join-after-bit-1
-  if x[2] == bitone then acc = acc + 0x04; // @join resume-x-acc-2
-  probe_join_after_bit_2(); // @fork choose-probe-join-after-bit-2
-  if x[3] == bitone then R = acc; // @join resume-x-r
-  probe_join_after_bit_3(); // @fork choose-probe-join-after-bit-3
-  if x[4] == bitone then acc = xor_vec(acc, 0x10); // @join resume-x-acc-3
-  probe_join_after_bit_4(); // @fork choose-probe-join-after-bit-4
-  if x[5] == bitone then S = acc; // @join resume-x-s
-  finish(acc) // @fork choose-finish-acc
-} // @join resume-result
+  if x[0] == bitone then acc = acc + 0x01; // @fork choose-x-acc
+  probe_join_after_bit_0(); // @join resume-probe-join-after-bit-0
+  if x[1] == bitone then acc = xor_vec(acc, 0x02); // @fork choose-x-acc-2
+  probe_join_after_bit_1(); // @join resume-probe-join-after-bit-1
+  if x[2] == bitone then acc = acc + 0x04; // @fork choose-x-acc-3
+  probe_join_after_bit_2(); // @join resume-probe-join-after-bit-2
+  if x[3] == bitone then R = acc; // @fork choose-x-r
+  probe_join_after_bit_3(); // @join resume-probe-join-after-bit-3
+  if x[4] == bitone then acc = xor_vec(acc, 0x10); // @fork choose-x-acc-4
+  probe_join_after_bit_4(); // @join resume-probe-join-after-bit-4
+  if x[5] == bitone then S = acc; // @fork choose-x-s
+  finish(acc) // @join resume-finish-acc
+}
