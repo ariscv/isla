@@ -22,21 +22,6 @@ pub(super) fn back_edge_predecessors(cfg: &crate::ir::regions::RegionCfg, region
     reaches
 }
 
-pub(super) fn compact_frontiers<'ir, B: BV>(
-    exit_prefix: &mut [LocalFrame<'ir, B>],
-    next: &mut LocalFrame<'ir, B>,
-    exit_ids: &mut Option<HashSet<usize>>,
-    base: &LocalFrame<'ir, B>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) {
-    compact_history(exit_prefix, next, base, solver, info);
-    // append_loop_exit 只会继续折叠最后一组。
-    *exit_ids = exit_prefix.last().map(|exit| {
-        exit.region_merge_records.suffix(base.region_merge_records.len()).map(|record| record.record_id).collect()
-    });
-}
-
 /// 保留继续帧及每个原始出口的身份与事件可见性，仅合并等价的历史臂。
 pub(super) fn compact_arms<'ir, B: BV>(
     exit_prefix: &mut [LocalFrame<'ir, B>],

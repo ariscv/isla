@@ -12,6 +12,8 @@ struct Segment<B> {
     len: usize,
     // 从此位置到末尾只有最后一条记录无父记录。仅在汇合收尾或投影后登记。
     closed_from: Option<usize>,
+    // 即使是 Range，也必须保证其保活的源分段没有载荷。
+    payload_free: bool,
     items: Option<Items<B>>,
     flat: OnceLock<Vec<RegionMergeRecord<B>>>,
 }
@@ -20,6 +22,13 @@ enum Items<B> {
     Leaf(Vec<RegionMergeRecord<B>>),
     Concat(MergeHistory<B>, MergeHistory<B>),
     Range(MergeHistory<B>, usize),
+}
+
+fn has_payload<B>(record: &RegionMergeRecord<B>) -> bool {
+    !record.value_symbols.is_empty()
+        || !record.input_symbols.is_empty()
+        || !record.single_arm_reads.is_empty()
+        || !record.memory_reads.is_empty()
 }
 // 长时间执行可产生很长的前缀链，最后一个引用释放时用迭代销毁。
 impl<B> Drop for Segment<B> {
@@ -49,6 +58,7 @@ impl<B> From<Vec<RegionMergeRecord<B>>> for MergeHistory<B> {
         Self(Arc::new(Segment {
             len: items.len(),
             closed_from: None,
+            payload_free: !items.iter().any(has_payload),
             items: Some(Items::Leaf(items)),
             flat: OnceLock::new(),
         }))
@@ -91,7 +101,19 @@ impl<B> MergeHistory<B> {
     where
         B: crate::bitvector::BV,
     {
-        self.edit_occurrences(start, |record| Some(record.remap_symbols(remap)));
+        self.edit_occurrences(start, |record| {
+            if has_payload(record) {
+                return Some(record.remap_symbols(remap));
+            }
+            let condition = remap.get(record.condition);
+            if condition == record.condition {
+                return None;
+            }
+            let mut record = record.clone();
+            // 已剥离的记录只需改写条件，继续共享空载荷。
+            record.condition = condition;
+            Some(record)
+        });
     }
 
     pub fn len(&self) -> usize {
@@ -186,22 +208,42 @@ impl<B> MergeHistory<B> {
         *self = Self(Arc::new(Segment {
             len: self.len().checked_add(right.len()).expect("合并历史长度溢出"),
             closed_from: None,
+            payload_free: self.0.payload_free && right.0.payload_free,
             items: Some(Items::Concat(self.clone(), right)),
             flat: OnceLock::new(),
         }));
     }
-    fn range(&self, start: usize, end: usize) -> Self {
+    fn range(&self, mut start: usize, mut end: usize) -> Self {
         assert!(start <= end && end <= self.len());
         if start == end {
             return Self::default();
         }
-        if start == 0 && end == self.len() {
-            return self.clone();
+        let mut source = self;
+        loop {
+            if start == 0 && end == source.len() {
+                return source.clone();
+            }
+            // 区间完全落在一侧时，直接引用那一侧，避免保活已替换的兄弟段。
+            match source.0.items.as_ref().unwrap() {
+                Items::Concat(left, _) if end <= left.len() => source = left,
+                Items::Concat(left, right) if start >= left.len() => {
+                    start -= left.len();
+                    end -= left.len();
+                    source = right;
+                }
+                Items::Range(inner, offset) => {
+                    start += offset;
+                    end += offset;
+                    source = inner;
+                }
+                _ => break,
+            }
         }
         Self(Arc::new(Segment {
             len: end - start,
             closed_from: None,
-            items: Some(Items::Range(self.clone(), start)),
+            payload_free: source.0.payload_free,
+            items: Some(Items::Range(source.clone(), start)),
             flat: OnceLock::new(),
         }))
     }
@@ -212,6 +254,7 @@ impl<B> MergeHistory<B> {
     pub fn push(&mut self, record: RegionMergeRecord<B>) {
         if let Some(segment) = Arc::get_mut(&mut self.0) {
             if let Some(Items::Leaf(items)) = &mut segment.items {
+                segment.payload_free &= !has_payload(&record);
                 items.push(record);
                 segment.len += 1;
                 segment.closed_from = None;
@@ -260,34 +303,85 @@ impl<B: crate::bitvector::BV> MergeHistory<B> {
         }
     }
 
-    /// 直接引用原入口，避免短 Range 保活已淘汰的后缀。寄存器足迹可按同值
-    /// 合并守卫，执行迹与 RAM 版本由原事务维护。
+    /// 保留每条记录的守卫与父臂，将后缀载荷集中到末尾的根记录。
     pub(super) fn compact_loop_suffix(
         &mut self,
         entry: &Self,
         solver: &mut crate::smt::Solver<B>,
         info: crate::source_loc::SourceLoc,
     ) {
-        use crate::smt::smtlib::Exp;
+        use crate::smt::{smtlib::Exp, Sym};
         use std::collections::{HashMap, HashSet};
+        static EMPTY_SYMBOLS: OnceLock<Arc<HashSet<Sym>>> = OnceLock::new();
+
         if !self.has_prefix(entry) {
             return;
         }
         let start = entry.len();
-        let Some(mut root) = self.suffix(start).last().cloned() else {
+        if self.len() == start {
             *self = entry.clone();
             return;
-        };
+        }
+        let last = self.len() - 1;
+        let root = self.suffix(last).next().unwrap();
         if root.parent_record.is_some() || root.arm != "root" {
             return;
         }
-        if self.len() > start + 1 {
+        let closed = self.0.closed_from.is_some_and(|closed| closed <= start)
+            || self.suffix(start).take(last - start).all(|record| record.parent_record.is_some());
+        let empty_symbols = EMPTY_SYMBOLS.get_or_init(Arc::default);
+        let empty_reads = Arc::default();
+        let empty_memory = Arc::default();
+        let mut stripped = Self::default();
+        let mut payloads = Vec::new();
+        let mut pending = vec![(self as &Self, start, last)];
+        while let Some((history, from, until)) = pending.pop() {
+            if from == until {
+                continue;
+            }
+            if history.0.payload_free && from == 0 && until == history.len() {
+                // 前轮已经剥离的整段直接共享；不逐条复制守卫。
+                stripped.concat(history.clone());
+                continue;
+            }
+            match history.0.items.as_ref().unwrap() {
+                Items::Leaf(items) => stripped.concat(
+                    items[from..until]
+                        .iter()
+                        .map(|record| {
+                            let mut stripped = record.clone();
+                            if has_payload(record) {
+                                payloads.push(record);
+                                stripped.value_symbols = empty_symbols.clone();
+                                stripped.input_symbols = empty_symbols.clone();
+                                stripped.single_arm_reads = Arc::clone(&empty_reads);
+                                stripped.memory_reads = Arc::clone(&empty_memory);
+                            }
+                            stripped
+                        })
+                        .collect::<Vec<_>>()
+                        .into(),
+                ),
+                Items::Concat(left, right) => {
+                    let split = left.len();
+                    if until > split {
+                        pending.push((right, from.saturating_sub(split), until - split));
+                    }
+                    if from < split {
+                        pending.push((left, from, until.min(split)));
+                    }
+                }
+                Items::Range(source, offset) => pending.push((source, from + offset, until + offset)),
+            }
+        }
+        let mut combined = root.clone();
+        if !payloads.is_empty() {
             let mut values = HashSet::new();
             let mut inputs = HashSet::new();
             let mut reads: Vec<super::GuardedRegisterRead<B>> = Vec::new();
             let mut memory = Vec::new();
             let mut by_register = HashMap::<_, Vec<usize>>::new();
-            for record in self.suffix(start) {
+            for record in payloads.into_iter().chain([root]) {
                 values.extend(record.value_symbols.iter().copied());
                 inputs.extend(record.input_symbols.iter().copied());
                 for read in record.single_arm_reads.iter() {
@@ -306,14 +400,18 @@ impl<B: crate::bitvector::BV> MergeHistory<B> {
                 }
                 memory.extend(record.memory_reads.iter().cloned());
             }
-            root.value_symbols = values.into();
-            root.input_symbols = inputs.into();
-            root.single_arm_reads = reads.into();
-            root.memory_reads = memory.into();
+            combined.value_symbols = values.into();
+            combined.input_symbols = inputs.into();
+            combined.single_arm_reads = reads.into();
+            combined.memory_reads = memory.into();
         }
+        // 入口直接引用原段，已剥离的后缀作为独立子树供下一轮共享。
+        stripped.concat(vec![combined].into());
         let mut compact = entry.clone();
-        compact.push(root);
-        compact.mark_closed(start);
+        compact.concat(stripped);
+        if closed {
+            compact.mark_closed(start);
+        }
         *self = compact;
     }
 }
@@ -396,6 +494,7 @@ impl<B: Clone> MergeHistory<B> {
         }
         let segment = Arc::get_mut(&mut self.0).unwrap();
         segment.closed_from = None;
+        segment.payload_free = false;
         match segment.items.as_mut().unwrap() {
             Items::Leaf(items) => items.last_mut(),
             Items::Concat(_, tail) => tail.last_mut(),
@@ -423,6 +522,7 @@ impl<B: Clone> DerefMut for MergeHistory<B> {
         }
         let segment = Arc::get_mut(&mut self.0).unwrap();
         segment.closed_from = None;
+        segment.payload_free = false;
         match segment.items.as_mut().unwrap() {
             Items::Leaf(items) => items,
             _ => unreachable!(),

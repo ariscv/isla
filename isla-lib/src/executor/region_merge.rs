@@ -3258,24 +3258,15 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     let arms_before = solver.loop_arm_count();
                     let compact_prefix = crate::config::RegionOptions::current().prefix_compact;
                     if compact_prefix {
-                        if compact {
-                            loop_fold::compact_frontiers(
-                                &mut exit_prefix,
-                                &mut next,
-                                &mut exit_ids,
-                                &original_base,
-                                solver,
-                                info,
-                            );
-                        } else {
-                            loop_fold::compact_history(
-                                &mut exit_prefix[before..],
-                                &mut next,
-                                &original_base,
-                                solver,
-                                info,
-                            );
-                        }
+                        // 只有最后一组旧出口可能被折叠；压缩载荷保留原有 ID 索引。
+                        let first_changed = if compact { before.saturating_sub(1) } else { before };
+                        loop_fold::compact_history(
+                            &mut exit_prefix[first_changed..],
+                            &mut next,
+                            &original_base,
+                            solver,
+                            info,
+                        );
                         loop_fold::compact_arms(&mut exit_prefix, &mut next, arm_start, solver);
                     }
                     #[cfg(test)]
