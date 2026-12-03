@@ -1,0 +1,373 @@
+"""读取、生成并核对路径合并场景的 KDL 2.0 期望。"""
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+from functools import cache
+from itertools import product
+import json
+import re
+
+import ckdl
+
+
+class ShapeError(ValueError):
+    """形状格式或语义不符。"""
+
+
+def check(condition, message):
+    if not condition:
+        raise ShapeError(message)
+
+
+@dataclass(frozen=True)
+class Shape:
+    kind: str
+    args: tuple[str, ...] = ()
+    props: tuple[tuple[str, str], ...] = ()
+    children: tuple = ()
+    domain: str | None = field(default=None, compare=False)
+
+    def property(self, name):
+        return dict(self.props)[name]
+
+
+EVENTS = {"fork", "join", "ret", "throw", "leaf"}
+FACTS = {"guard", "return", "reg"}
+TERMINALS = {"normal", "assert", "exit", "exception"}
+POSITION = re.compile(r"(.+):(end|#[1-9]\d*|[1-9]\d*)$")
+SOURCE_TAG = re.compile(r"@(fork|join|ret|throw|leaf)\s+([-\w]+)")
+
+
+def parse_node(node):
+    check(node.type_annotation is None, f"{node.name} 不允许 KDL 类型注解")
+    check(all(isinstance(value, str) for value in (*node.args, *node.properties.values())),
+          f"{node.name} 的参数及属性必须是字符串")
+    return Shape(node.name, tuple(node.args), tuple(sorted(node.properties.items())),
+                 tuple(map(parse_node, node.children)))
+
+
+def structure(nodes, observe):
+    """核对落出股的数量和挂起的返回；捕获位置由实际图核对。"""
+    fronts, parked = 1, []
+    for index, node in enumerate(nodes):
+        kind = node.kind
+        check(kind in EVENTS, f"序列内的非法节点 {kind}")
+        context = f"{kind} {' '.join(node.args)}"
+        expected_props = {"at", "kind"} if kind == "leaf" else {"at"}
+        check(len(node.args) == 1 and node.args[0] and set(dict(node.props)) == expected_props,
+              f"{context} 的参数或属性无效")
+        at = node.property("at")
+        location = POSITION.fullmatch(at)
+        allowed = location and (location[2] != "end" or kind in {"join", "leaf"})
+        check(allowed and (kind != "leaf" or not location[2].startswith("#")), f"{context} 的位置无效 {at}")
+        if kind == "join":
+            resumed = [target for target in parked if target == at]
+            parked = [target for target in parked if target != at]
+            # KDL 无显式 catch 目标。结构比较会核对抛出股实际在哪个汇合点恢复。
+            if None in parked and location[2] != "end":
+                resumed.extend(target for target in parked if target is None)
+                parked = [target for target in parked if target is not None]
+            available = fronts + len(resumed)
+            check(available >= 2, f"{context} 没有至少两股可以汇合")
+            if node.children:
+                check(len(node.children) >= 2, f"{context} 单组汇合应省略 group")
+                check(sum(len(group.args) for group in node.children) == available and
+                      len({arg for group in node.children for arg in group.args}) == available,
+                      f"{context} 的分组须恰好划分全部来股")
+                fronts = 0
+                for group in node.children:
+                    check(group.kind == "group" and group.args and not group.props,
+                          f"{context} 只允许带臂条件的 group")
+                    tail, suspended = structure(group.children, observe)
+                    fronts += tail
+                    parked.extend(suspended)
+            else:
+                fronts = 1
+            continue
+        check(fronts == 1, f"{context} 前缺少汇合，或前面的节点应在序列最后")
+        if kind == "fork":
+            check(len(node.children) >= 2, f"{context} 须有至少两臂")
+            fronts = 0
+            for arm in node.children:
+                check(arm.kind == "arm" and len(arm.args) == 1 and arm.args[0] and not arm.props,
+                      f"{context} 只允许带一个条件的 arm")
+                tail, suspended = structure(arm.children, observe)
+                fronts += tail
+                parked.extend(suspended)
+            continue
+        check(index == len(nodes) - 1, f"{context} 只能是序列最后一个节点")
+        fronts = 0
+        if kind == "leaf":
+            terminal = node.property("kind")
+            check(terminal in TERMINALS and (terminal != "normal" or at == "prop:end"),
+                  f"{context} 的终态或位置无效")
+            fact_keys = set()
+            for fact in node.children:
+                check(fact.kind in FACTS and not fact.children and not fact.props and
+                      len(fact.args) == (2 if fact.kind == "reg" else 1) and all(fact.args),
+                      f"{context} 的事实无效 {fact.kind}")
+                name = fact.args[0] if fact.kind == "reg" else None
+                check(name is None or name in observe, f"{context} 的寄存器 {name} 没有登记 observe")
+                key = fact.kind, name
+                check(key not in fact_keys, f"{context} 有重复的事实 {key}")
+                fact_keys.add(key)
+            check(("guard", None) in fact_keys and (terminal != "normal" or ("return", None) in fact_keys)
+                  and (terminal == "normal" or ("return", None) not in fact_keys),
+                  f"{context} 须有 guard，正常终态还须有 return")
+        elif node.children:
+            fronts, suspended = structure(node.children, observe)
+            parked.extend(suspended)
+        else:
+            parked.append(f"{location[1]}:end" if kind == "ret" else None)
+    return fronts, parked
+
+
+def parse(contents, scenario):
+    try:
+        document = tuple(map(parse_node, ckdl.parse(contents, version=2).nodes))
+    except ckdl.ParseError as error:
+        raise ShapeError(f"KDL 2.0 格式错误：{error}") from error
+    check(document and document[0] == Shape("shape", (scenario,)), f"形状文件头须为 shape {scenario}")
+    body = document[1:]
+    observe = ()
+    if body and body[0].kind == "observe":
+        observe = body[0].args
+        check(observe and len(set(observe)) == len(observe) and not body[0].props and not body[0].children,
+              "observe 须列出互异的寄存器")
+        body = body[1:]
+    modes = {}
+    for mode in body:
+        check(mode.kind == "mode" and len(mode.args) == 1 and
+              mode.args[0] in {"off", "merged", "recursive", "flat"} and mode.props in ((), (("profile", "long"),)),
+              "mode 须为 off、merged、recursive 或 flat，可指定 profile=long")
+        profile = "long" if mode.props else "default"
+        key = profile, mode.args[0]
+        check(key not in modes, f"重复的 mode {key}")
+        fronts, parked = structure(mode.children, observe)
+        check(not fronts and not parked, f"{key} 在入口块末尾仍有落出股或挂起股 {parked}")
+        modes[key] = mode.children
+    for profile in ("default", "long"):
+        check(not ((profile, "merged") in modes and
+                   any((profile, mode) in modes for mode in ("recursive", "flat"))),
+              f"{profile} 同时登记了 merged 和单独的合并模式")
+    check(bool(modes), "缺少 mode")
+    return modes, observe
+
+
+def events(nodes):
+    for node in nodes:
+        if node.kind in EVENTS:
+            yield node
+        yield from events(node.children)
+
+
+def source_labels(source):
+    labels = defaultdict(list)
+    for line, text in enumerate(source.splitlines(), 1):
+        comment = text.partition("//")[2]
+        for kind, name in SOURCE_TAG.findall(comment):
+            labels[kind, line].append(name)
+    return labels
+
+
+def verify_labels(modes, source):
+    labels = source_labels(source)
+    for nodes in modes.values():
+        for node in events(nodes):
+            function, place = POSITION.fullmatch(node.property("at")).groups()
+            if not place.isdecimal():
+                continue
+            name, = node.args
+            if name not in labels.get((node.kind, int(place)), ()):
+                moved = [f"{function}:{line}" for (kind, line), names in labels.items()
+                         if kind == node.kind and name in names]
+                raise ShapeError(f"{node.kind} {name} 在源码的位置 {', '.join(moved) or '缺失'}，"
+                                 f"形状填写 {function}:{place}")
+
+
+def select_mode(modes, profile, mode):
+    alias = mode if mode == "off" else "merged"
+    for key in ((profile, mode), (profile, alias), ("default", mode), ("default", alias)):
+        if key in modes:
+            return modes[key], f"mode {key[1]}" + (" profile=long" if key[0] == "long" else "")
+    raise ShapeError(f"缺少 {profile}/{mode} 的形状")
+
+
+def smt_or(terms):
+    terms = tuple(terms)
+    return "false" if not terms else terms[0] if len(terms) == 1 else f"(or {' '.join(terms)})"
+
+
+def smt_and(terms):
+    terms = tuple(terms)
+    return "true" if not terms else terms[0] if len(terms) == 1 else f"(and {' '.join(terms)})"
+
+
+class InputGuards:
+    def __init__(self, inputs, domain):
+        self.inputs = tuple(inputs.items())
+        self.domain = frozenset(domain)
+
+    def condition(self, values, within=None):
+        """在可达域内按单个输入取值分组，省去固定的前缀条件。"""
+        chosen = frozenset(values)
+        domain = self.domain if within is None else frozenset(within)
+        check(chosen <= domain, f"条件包含域外输入 {sorted(chosen - domain)}")
+        return self.describe(chosen, domain, 0)
+
+    @cache
+    def describe(self, chosen, domain, index):
+        if not chosen:
+            return "false"
+        if chosen == domain:
+            return "true"
+        name, width = self.inputs[index]
+        groups = defaultdict(list)
+        whole = {values[index] for values in domain}
+        for value in sorted(whole):
+            selection = frozenset(values for values in domain if values[index] == value)
+            suffix = self.describe(chosen & selection, selection, index + 1)
+            if suffix != "false":
+                groups[suffix].append(value)
+        terms = []
+        for suffix, values in groups.items():
+            selector = smt_or(f"(= {name} #b{value:0{width}b})" for value in values)
+            if len(values) == len(whole):
+                selector = "true"
+            terms.append(smt_and(term for term in (selector, suffix) if term != "true"))
+        return smt_or(terms)
+
+    def value(self, samples):
+        groups = defaultdict(set)
+        for values, term in sorted(samples.items()):
+            groups[term].add(values)
+        last = next(reversed(groups))
+        result = last
+        for term, values in reversed(list(groups.items())[:-1]):
+            result = f"(ite {self.condition(values, samples)} {term} {result})"
+        return result
+
+
+class Comparison:
+    def __init__(self, inputs, domain, seconds, replay, query, equivalence):
+        self.names = tuple(inputs)
+        self.base = "\n".join(f"(declare-const {name} (_ BitVec {width}))" for name, width in inputs.items())
+        whole = product(*(range(1 << width) for width in inputs.values()))
+        self.domain = InputGuards(inputs, whole).condition(domain)
+        self.seconds = seconds
+        self.replay = replay
+        self.query = query
+        self.equivalence = equivalence
+
+    def difference(self, expected, actual, within, *, predicate=True):
+        if expected == actual:
+            return None
+        guard = self.base + f"\n(assert {within})"
+        if predicate:
+            answer = self.equivalence(guard, actual, expected, self.seconds)
+        else:
+            answer = self.replay(guard, self.query(f"(distinct {expected} {actual})"), self.seconds)
+        check(answer in {"sat", "unsat"}, f"Z3 等价检查没有结论 {answer}")
+        if answer == "unsat":
+            return None
+        if not self.names:
+            return "无符号输入"
+        witness = self.replay(
+            guard, self.query(f"(distinct {expected} {actual})", f"(get-value ({' '.join(self.names)}))"), self.seconds)
+        return " ".join(witness.splitlines()[1:])
+
+    def compare_blocks(self, expected, actual, context, within):
+        for left, right in zip(expected, actual):
+            place = f"{context} > {left.kind} {left.args[0]}"
+            check((left.kind, left.args, left.props) == (right.kind, right.args, right.props),
+                  f"{place} 期望 {left.kind} {left.args} {dict(left.props)}，"
+                  f"实际 {right.kind} {right.args} {dict(right.props)}")
+            if left.kind in {"fork", "join"}:
+                self.compare_arms(left.children, right.children, place, right.domain or within)
+            elif left.kind == "leaf":
+                observed = {(fact.kind, fact.args[:-1]): fact.args[-1] for fact in right.children}
+                for fact in left.children:
+                    key = fact.kind, fact.args[:-1]
+                    check(key in observed, f"{place} 缺少 {fact.kind} {' '.join(fact.args[:-1])}")
+                    predicate = fact.kind == "guard"
+                    domain = self.domain if predicate else smt_and((within, observed["guard", ()]))
+                    other = observed[key]
+                    witness = self.difference(fact.args[-1], other, domain, predicate=predicate)
+                    check(witness is None, f"{place} > {fact.kind} {' '.join(fact.args[:-1])} "
+                          f"期望 {fact.args[-1]}，实际 {other}，反例 {witness}")
+            else:
+                self.compare_blocks(left.children, right.children, place, within)
+        if len(expected) != len(actual):
+            tail = expected[len(actual):] or actual[len(expected):]
+            side = "少了" if len(expected) > len(actual) else "多了"
+            check(False, f"{context} {side} {tail[0].kind} {tail[0].args[0]} {dict(tail[0].props)}")
+
+    def compare_arms(self, expected, actual, context, within):
+        unmatched = list(actual)
+        for arm in expected:
+            differences = []
+            for index, other in enumerate(unmatched):
+                if arm.kind != other.kind or len(arm.args) != len(other.args):
+                    continue
+                terms = list(other.args)
+                for term in arm.args:
+                    for candidate in terms:
+                        witness = self.difference(term, candidate, within)
+                        if witness is None:
+                            terms.remove(candidate)
+                            break
+                        differences.append(f"期望 {term}，实际 {candidate}，反例 {witness}")
+                    else:
+                        break
+                else:
+                    unmatched.pop(index)
+                    domain = smt_and((within, smt_or(other.args)))
+                    self.compare_blocks(arm.children, other.children, f"{context} > {arm.kind} {arm.args}", domain)
+                    break
+            else:
+                detail = differences[0] if differences else f"实际剩余 {[item.args for item in unmatched]}"
+                raise ShapeError(f"{context} > {arm.kind} {arm.args} 少了对应的臂或分组，{detail}")
+        check(not unmatched, f"{context} 多了臂或分组 {[item.args for item in unmatched]}")
+
+    def check(self, expected, actual, context):
+        self.compare_blocks(expected, actual, context, self.domain)
+
+
+def render(node, depth=0):
+    def argument(value):
+        if node.kind not in {"arm", "group", "guard", "return"} and re.fullmatch(r"[-a-zA-Z_][\w-]*", value):
+            return value
+        return json.dumps(value, ensure_ascii=False)
+
+    args = [argument(arg) for arg in node.args]
+    props = [f"{name}={json.dumps(value, ensure_ascii=False)}" for name, value in node.props]
+    indent = "    " * depth
+    header = indent + " ".join((node.kind, *args, *props))
+    if not node.children:
+        return header
+    return "\n".join((header + " {", *(render(child, depth + 1) for child in node.children), indent + "}"))
+
+
+def render_file(scenario, observe, cells):
+    def modes(profile):
+        off, recursive, flat = (cells.get((profile, mode)) for mode in ("off", "recursive", "flat"))
+        yield "off", off
+        if recursive == flat:
+            yield "merged", recursive
+        else:
+            yield "recursive", recursive
+            yield "flat", flat
+
+    lines = [render(Shape("shape", (scenario,)))]
+    if observe:
+        lines.append(render(Shape("observe", observe)))
+    default = dict(modes("default"))
+    for profile in ("default", "long"):
+        for mode, nodes in modes(profile):
+            if nodes is None:
+                continue
+            if profile == "long" and nodes == default.get(mode, default.get("merged") if mode != "off" else None):
+                continue
+            props = (("profile", "long"),) if profile == "long" else ()
+            lines.extend(("", render(Shape("mode", (mode,), props, nodes))))
+    return "\n".join(lines) + "\n"

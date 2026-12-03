@@ -21,7 +21,6 @@ MODES = ("off", "recursive", "flat")
 PROFILES = ("default", "long")
 BITVECTORS = ("64", "129")
 PATH_COUNTS = {"off": "expect_paths_unmerged", "merged": "expect_paths_merged"}
-SHAPE_SUFFIXES = {"off": ".off.shape", "merged": ".shape"}
 LOOP_COUNTERS = ("symbolic_loop_decisions", "decided_read_ite_refs")
 LOOP_CHECKS = (*LOOP_COUNTERS, "round_guard", "read_data_ite")
 KEBAB_NAME = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
@@ -864,6 +863,7 @@ class ModeResult:
     reverse_diagnostics: dict | None = None
     capability_failures: dict = field(default_factory=dict)
     expected_failures: dict = field(default_factory=dict)
+    shape_capture: tuple | None = None
 
 
 def reason_key(reason):
@@ -1149,12 +1149,12 @@ def verify_round_guards(scene, result, observations, seconds):
             result.assertions.append(f"{function} 父调用 {parent} 的轮次期望 {list(expected_rounds)}，实得 {rounds}")
 
 
-def merged_expectations(scene, profile, mode, source):
+def merged_expectations(scene, profile, mode):
     expectation = "off" if mode == "off" else "merged"
     if expectation == "merged" and profile == "long" and scene.get("long_merged") is not None:
         spec = scene["long_merged"]
-        return spec["paths"], source.with_suffix(".long.shape")
-    return scene.get(PATH_COUNTS[expectation]), source.with_suffix(SHAPE_SUFFIXES[expectation])
+        return spec["paths"]
+    return scene.get(PATH_COUNTS[expectation])
 
 
 def report_native_checks(spec, source, ir, stderr):
@@ -1180,10 +1180,10 @@ def record_diagnostic(result, name, observe):
         result.diagnostics.setdefault("reference_differences", {})[name] = str(error)
 
 
-def run_mode(scene, source, profile, mode, binary, directory, seconds, *, reverse=False, expected_failures=None):
+def run_mode(scene, source, profile, mode, binary, directory, seconds, *, reverse=False, expected_failures=None, capture_shape=False):
     result = ModeResult()
     output_name = f"{mode}-reverse" if reverse else mode
-    target = directory / f"{output_name}.paths.json"
+    target = directory / f"{output_name}.paths.{"jsonl" if capture_shape else "json"}"
     stats = directory / f"{output_name}.stats.json"
     config = directory / f"{mode}.toml"
     enabled = mode != "off"
@@ -1200,7 +1200,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
     loop_observations = enabled and any(scene[key] is not None for key in (*LOOP_CHECKS, "loop_entries", "refutation_windows"))
     log = directory / f"{output_name}.log"
     try:
-        expected, shape = merged_expectations(scene, profile, mode, source)
+        expected = merged_expectations(scene, profile, mode)
         target.unlink(missing_ok=True)
         stats.unlink(missing_ok=True)
         config.write_text(config_text(scene, profile, mode), encoding="utf-8")
@@ -1212,6 +1212,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
         command.extend(["-p", "prop", "-T", "2",
                    "--dump-paths", str(target), "--scenario-observations",
                    "--scenario-stats", str(stats),
+                   *(["--dump-paths-jsonl"] if capture_shape else []),
                    *(arg for probe in scene["join_probes"] for arg in ("--join-probe", probe["probe"])),
                    *(["--sequential-ram"] if scene["sequential_ram"] else []),
                    *(["--merge-diagnostics", diagnostic_level] if diagnostic_level else []),
@@ -1234,7 +1235,8 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
                 result.diagnostics.update(observed_stats)
             else:
                 result.diagnostics.setdefault("reference_differences", {})["stats"] = "统计 JSON 须为对象"
-        paths = json.loads(target.read_text(encoding="utf-8"))
+        with target.open(encoding="utf-8") as stream:
+            paths = [json.loads(line) for line in stream] if capture_shape else json.load(stream)
         require(isinstance(paths, list) and all(isinstance(path, dict) for path in paths),
                 f"路径 JSON 须为对象列表，见 {target}")
         result.count = sum(path.get("terminal") is None for path in paths)
@@ -1269,12 +1271,6 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             require(failures == set(map(tuple, assertion_inputs)), f"失败断言输入不符，实际 {sorted(failures)}")
             normal_inputs = {values for values, outcome in result.observations[0].items() if "终态" not in outcome}
             require(failures.isdisjoint(normal_inputs), "失败断言输入也到达了正常出口")
-        if shape.is_file():
-            def check_delivery_shape():
-                checked = run(["ruby", str(PROPERTY / "include/check_paths.rb"), str(target), str(shape)], seconds)
-                (directory / f"{output_name}.shape.log").write_text(checked.stdout + checked.stderr, encoding="utf-8")
-                return {"exit": checked.returncode, "detail": checked.stderr.strip()}
-            record_diagnostic(result, "delivery_shape", check_delivery_shape)
         if record_specs is not None:
             result.diagnostics["merge_records"] = [
                 {"inputs": sorted(values), "count": path.get("merge_records")}
@@ -1328,16 +1324,19 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             if prefix_rejection:
                 record_diagnostic(result, "prefix_rejection",
                                   lambda: verify_prefix_rejection(diagnostic_rows, prefix_rejection))
+        if capture_shape:
+            result.shape_capture = paths, reachability
     except (CheckError, OSError, ValueError, KeyError, TypeError) as error:
         result.errors.append(str(error))
     return result
 
 
-def run_profile(scene, source, profile, binary, directory, seconds, *, bitvector="64"):
+def run_profile(scene, source, profile, binary, directory, seconds, *, bitvector="64", capture_shape=False):
     directory.mkdir(parents=True, exist_ok=True)
     markers = scene["capability_xfails"] or {}
     results = {mode: run_mode(scene, source, profile, mode, binary, directory, seconds,
-                              expected_failures=markers.get((bitvector, profile, mode))) for mode in MODES}
+                              expected_failures=markers.get((bitvector, profile, mode)), capture_shape=capture_shape)
+               for mode in MODES}
     for mode, result in results.items():
         result.expected_failures = markers.get((bitvector, profile, mode), {})
     off, recursive, flat = (results[mode] for mode in MODES)
@@ -1392,7 +1391,7 @@ def capability_status(result, *, stale_is_error=True):
     return "XFAIL" if failures else "PASS"
 
 
-def run_scene(scene, source, binaries, plugin, directory, seconds):
+def run_scene(scene, source, binaries, plugin, directory, seconds, *, shape_check=False, bless=False):
     status, errors = "TODO", []
     if scene["status"] != "todo":
         directory.mkdir(parents=True, exist_ok=True)
@@ -1404,14 +1403,107 @@ def run_scene(scene, source, binaries, plugin, directory, seconds):
             require(compile_result.returncode == 0, f"Sail 编译失败，见 {log}")
         except (CheckError, OSError) as error:
             status, errors = "FAIL", [str(error)]
+    records = []
     for width, binary in binaries.items():
         for profile in PROFILES:
             if scene["status"] == "todo" or errors:
                 results = {mode: ModeResult(status=status, errors=errors.copy()) for mode in MODES}
             else:
                 results = run_profile(scene, source, profile, binary, directory / f"B{width}-{profile}", seconds,
-                                      bitvector=width)
-            yield scene, f"B{width}", profile, results
+                                      bitvector=width, capture_shape=shape_check)
+            records.append((scene, f"B{width}", profile, results))
+    if shape_check and scene["status"] != "todo" and not errors:
+        verify_shapes(scene, source, directory, records, seconds, bless)
+    yield from records
+
+
+def verify_shapes(scene, source, directory, records, seconds, bless):
+    from shape_expectations import Comparison, ShapeError, events, parse, render_file, select_mode, verify_labels
+    from shape_graph import Locations
+    from shape_observation import build_tree, prepare, render_cells, select_edges
+
+    target = source.with_suffix(".shape.kdl")
+    allowed = tuple(dict.fromkeys((scene["observe"], *scene["registers"])))
+    actual_source = source.read_text(encoding="utf-8")
+    all_results = {(width, profile, mode): result for _, width, profile, results in records
+                   for mode, result in results.items()}
+
+    def fail(cell, message):
+        result = all_results[cell]
+        result.errors.append(f"形状 {source.stem} {cell[0]}/{cell[1]}/{cell[2]} > {message}")
+        result.status = "FAIL"
+
+    observe = allowed
+    if not bless:
+        try:
+            modes, observe = parse(target.read_text(encoding="utf-8"), scene["id"])
+            require(set(observe) <= set(allowed), "形状 observe 包含未在场景登记的寄存器")
+            verify_labels(modes, actual_source)
+        except (CheckError, OSError, ShapeError) as error:
+            for cell in all_results:
+                fail(cell, str(error))
+            return
+
+    locations = Locations(directory / "model.ir")
+
+    def edge_observer(path, reachable):
+        conditions = input_conditions(scene, path, reachable)
+        return select_edges(path, reachable, conditions, model_values, replay, query, seconds)
+
+    cells = {}
+    for key, result in all_results.items():
+        if result.status not in {"PASS", "XFAIL"}:
+            continue
+        try:
+            paths, reachability = result.shape_capture
+            cells[key] = prepare(paths, reachability, result.observations[0], scene, locations, edge_observer)
+        except (CheckError, ValueError, KeyError) as error:
+            fail(key, str(error))
+
+    if not cells:
+        return
+    try:
+        labels, labeled_source, malformed = render_cells(cells, actual_source, generate=bless)
+    except (CheckError, ValueError) as error:
+        for cell in cells:
+            fail(cell, str(error))
+        return
+
+    domain = sorted(set(input_domain(scene)) - set(map(tuple, scene["excluded_inputs"])))
+    comparison = Comparison(scene["inputs"], domain, seconds, replay, query, equivalence)
+    generated = {}
+    for key, cell in cells.items():
+        width, profile, mode = key
+        try:
+            require(key not in malformed, malformed.get(key))
+            actual = build_tree(cell, labels, scene["inputs"], all_results[key].observations[0], observe)
+            if bless:
+                # 逐输入终态、值、事件、探针及登记缺口已由原有判定核对。
+                joins = [node for node in events(actual) if node.kind == "join"]
+                require(mode == "off" or not scene["must_merge"] or joins,
+                        f"必须合并但没有实际汇合，{scene['must_merge']}")
+                require(mode != "off" or not joins, "关闭合并时出现实际汇合")
+                other = generated.setdefault((profile, mode), actual)
+                comparison.check(other, actual, f"mode {mode} 的共用位宽期望")
+            else:
+                expected, context = select_mode(modes, profile, mode)
+                comparison.check(expected, actual, context)
+        except (CheckError, OSError, ValueError, KeyError) as error:
+            fail(key, str(error))
+
+    if bless and generated:
+        content = render_file(scene["id"], observe, generated)
+        try:
+            modes, _ = parse(content, scene["id"])
+            verify_labels(modes, labeled_source)
+        except ShapeError as error:
+            for key in cells:
+                fail(key, f"生成的初稿无效 {error}")
+            (directory / target.name).write_text(content, encoding="utf-8")
+            return
+        if labeled_source != actual_source:
+            source.write_text(labeled_source, encoding="utf-8")
+        target.write_text(content, encoding="utf-8")
 
 
 def stale_capability_checks(result):
@@ -1492,12 +1584,10 @@ def write_report(path, scenes, table, diagnostics):
             if scene[key]:
                 sections += ["", f"**{label}**　{scene[key]}"]
         sections += ["", "```sail", scene["source"].rstrip(), "```"]
-        for mode, suffix in (*SHAPE_SUFFIXES.items(), ("long", ".long.shape")):
-            shape = source.with_suffix(suffix)
-            if shape.is_file():
-                label = {"off": "off", "merged": "recursive 和 flat", "long": "长跑配置的 recursive 和 flat"}[mode]
-                sections += ["", f"**{label} 的交付守卫参考**", "", "```smtlib",
-                             shape.read_text(encoding="utf-8").rstrip(), "```"]
+        shape = source.with_suffix(".shape.kdl")
+        if shape.is_file():
+            sections += ["", "**交付形状**", "", '```kdl',
+                         shape.read_text(encoding="utf-8").rstrip(), '```']
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(sections) + "\n", encoding="utf-8")
 
@@ -1510,6 +1600,7 @@ def main():
     parser.add_argument("--scenarios-dir", type=Path, default=HERE / "scenarios")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "output/path-merge-scenarios")
     parser.add_argument("--markdown", type=Path, help="写出含 Sail 源码的 Markdown")
+    parser.add_argument("--bless", nargs="+", help="生成指定场景的形状初稿及缺少的源码标签")
     parser.add_argument("--bitvector", choices=(*BITVECTORS, "both"), default="64")
     parser.add_argument("--timeout", type=int, default=30, help="每条外部命令的墙钟外限，单位秒")
     args = parser.parse_args()
@@ -1519,7 +1610,7 @@ def main():
         scenes = []
         names = set()
         for source in sorted(args.scenarios_dir.resolve().glob("*/*.sail")):
-            if selector.search(source.stem):
+            if selector.search(source.stem) and (args.bless is None or source.stem in args.bless):
                 require(source.stem not in names, f"场景名重复：{source.stem}")
                 names.add(source.stem)
                 try:
@@ -1531,6 +1622,8 @@ def main():
                 except (CheckError, ValueError, OSError) as error:
                     raise CheckError(f"{source.name} 的元数据无效\n{error}") from error
         require(scenes, "没有匹配的场景")
+        if args.bless:
+            require(set(args.bless) == names, f"--bless 未匹配场景 {sorted(set(args.bless) - names)}")
         widths = BITVECTORS if args.bitvector == "both" else (args.bitvector,)
         binaries = {}
         for width in widths:
@@ -1542,7 +1635,8 @@ def main():
         directory = args.output_dir.resolve()
         plugin = args.plugin.resolve()
         records = [record for scene, source in scenes
-                   for record in run_scene(scene, source, binaries, plugin, directory / scene["id"], args.timeout)]
+                   for record in run_scene(scene, source, binaries, plugin, directory / scene["id"], args.timeout,
+                                           shape_check=True, bless=bool(args.bless))]
         write_results(directory, records)
         table = summary(records)
         diagnostics = list(details(records))

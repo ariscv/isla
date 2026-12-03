@@ -16,6 +16,64 @@ from run_scenarios import (CheckError, DEFAULTS, ModeResult, config_text, count_
                            verify_loop_observations, verify_rejections, merged_expectations, comparable_events, summary)
 
 
+class ShapeExpectations(unittest.TestCase):
+    def test_kdl2_and_grouped_continuation(self):
+        from shape_expectations import parse
+        modes, observe = parse("""shape diamond
+observe out_value
+mode off {
+    leaf done kind=normal at="prop:end" {
+        guard "true"
+        return "true"
+    }
+}
+mode merged {
+    fork choose at="prop:12" {
+        arm "(= path_x #b00)"
+        arm "(= path_x #b01)"
+        arm "(= path_x #b10)"
+    }
+    join first at="prop:15" {
+        group "(= path_x #b00)" "(= path_x #b01)"
+        group "(= path_x #b10)"
+    }
+    join second at="prop:15"
+    leaf done kind=normal at="prop:end" {
+        guard "true"
+        return "true"
+    }
+}""", "diamond")
+        self.assertEqual(observe, ("out_value",))
+        self.assertEqual([node.kind for node in modes["default", "merged"]], ["fork", "join", "join", "leaf"])
+
+    def test_invalid_order_and_labels(self):
+        from shape_expectations import ShapeError, parse, verify_labels
+        leaf = 'leaf done kind=normal at="prop:end" { guard "true"; return "true"; }'
+        with self.assertRaisesRegex(ShapeError, "最后"):
+            parse("shape diamond; mode off { " + leaf + "; " + leaf + "; }", "diamond")
+        modes, _ = parse(
+            'shape diamond; mode off { fork pick at="prop:2" { arm "true"; arm "false"; };'
+            'join resume at="prop:end"; ' + leaf + '; }', "diamond"
+        )
+        with self.assertRaisesRegex(ShapeError, "prop:3"):
+            verify_labels(modes, "function prop() = {\n true\n true // @fork pick\n}\n")
+
+    def test_smt_arm_order_and_counterexample(self):
+        from run_scenarios import equivalence, query, replay
+        from shape_expectations import Comparison, ShapeError, parse
+        leaf = 'leaf done kind=normal at="prop:end" { guard "true"; return "true"; }'
+        prefix = 'shape diamond; mode merged { fork pick at="prop:2" { '
+        suffix = '}; join resume at="prop:end"; ' + leaf + '; }'
+        a, b = '(= path_x #b0)', '(= path_x #b1)'
+        def tree(first, second):
+            modes, _ = parse(prefix + f'arm "{first}"; arm "{second}";' + suffix, "diamond")
+            return modes["default", "merged"]
+        compare = Comparison({"path_x": 1}, [(0,), (1,)], 5, replay, query, equivalence)
+        compare.check(tree(a, b), tree("(not (= path_x #b0))", a), "mode merged")
+        with self.assertRaisesRegex(ShapeError, r"mode merged > fork pick.*path_x"):
+            compare.check(tree(a, b), tree(a, "true"), "mode merged")
+
+
 def memory_read(data, guard, address="#x10"):
     return guard, {
         "operation": "read", "kind": "()", "address": address, "bytes": 1,
@@ -64,12 +122,11 @@ class ExactRejections(unittest.TestCase):
             verify_rejections(rows, [{**spec, "count": 0}], "default")
 
     def test_long_profile_can_pin_its_own_partition(self):
-        source = Path("test.sail")
         scene = {**DEFAULTS, "expect_paths_merged": 1, "expect_paths_unmerged": 3,
                  "long_merged": {"paths": 2}}
-        self.assertEqual(merged_expectations(scene, "default", "recursive", source), (1, Path("test.shape")))
-        self.assertEqual(merged_expectations(scene, "long", "flat", source), (2, Path("test.long.shape")))
-        self.assertEqual(merged_expectations(scene, "long", "off", source), (3, Path("test.off.shape")))
+        self.assertEqual(merged_expectations(scene, "default", "recursive"), 1)
+        self.assertEqual(merged_expectations(scene, "long", "flat"), 2)
+        self.assertEqual(merged_expectations(scene, "long", "off"), 3)
 
     def test_profile_and_global_absence(self):
         specs = [{"reason": "StateEffect", "profile": "long", "count": 1},
@@ -454,7 +511,7 @@ class SceneConfiguration(unittest.TestCase):
             self.assertIn("场景名重复", errors.getvalue())
 
     def test_path_counts_are_optional_diagnostics(self):
-        self.assertIsNone(merged_expectations(parse_scene("", add_counts=False), "default", "off", Path("x.sail"))[0])
+        self.assertIsNone(merged_expectations(parse_scene("", add_counts=False), "default", "off"))
         with self.assertRaisesRegex(CheckError, "expect_paths_merged"):
             parse_scene("expect_paths_merged = -1", add_counts=False)
 
