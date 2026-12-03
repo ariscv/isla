@@ -276,7 +276,7 @@ pub(super) fn segment_boundary_frame(flag: Sym) -> LocalFrame<'static, B64> {
         read_guards: Default::default(),
         guard: Some(Var(flag)),
         initial_registers: HashMap::new(),
-        initial_variables: HashMap::new(),
+        initial_variables: Default::default(),
         initial_lets: HashMap::new(),
         call_scope: 0,
         function,
@@ -288,6 +288,42 @@ pub(super) fn segment_boundary_frame(flag: Sym) -> LocalFrame<'static, B64> {
     });
 
     frame
+}
+
+#[test]
+fn branch_shares_local_initials_across_call_scopes() {
+    let mut frame = segment_boundary_frame(Sym::from_u32(1));
+    let function = frame.function_name;
+    let slot = Name::from_u32(123);
+    let access = cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap();
+    for scope in 0..128 {
+        access.initial_variables.record(scope, function, slot, &Val::I128(scope as i128));
+    }
+    let left_only = Name::from_u32(125);
+    access.initial_variables.record(3, function, left_only, &Val::Bool(false));
+    let mut sibling = frame.clone();
+    let inherited =
+        &mut cost::make_mut(&mut sibling.local_state).speculative_access.as_mut().unwrap().initial_variables;
+    let original = &frame.local_state.speculative_access.as_ref().unwrap().initial_variables;
+    for scope in 0..128 {
+        assert!(
+            std::ptr::eq(original.scope(scope, function).unwrap(), inherited.scope(scope, function).unwrap()),
+            "分叉必须共享已有作用域的局部初值"
+        );
+    }
+    let other = Name::from_u32(124);
+    inherited.record(3, function, other, &Val::Bool(true));
+    inherited.forget(3, function, left_only);
+    inherited.forget(3, function, slot);
+    inherited.record(3, function, slot, &Val::I128(-1));
+    inherited.forget(4, function, slot);
+    let joined = original.merge(inherited);
+    assert_eq!(original.scope(3, function).unwrap()[&slot], Val::I128(3));
+    assert_eq!(joined.scope(3, function).unwrap()[&slot], Val::I128(-1));
+    assert_eq!(joined.scope(3, function).unwrap()[&other], Val::Bool(true));
+    assert_eq!(joined.scope(3, function).unwrap()[&left_only], Val::Bool(false));
+    assert!(std::ptr::eq(original.scope(4, function).unwrap(), joined.scope(4, function).unwrap()));
+    assert!(std::ptr::eq(original.scope(5, function).unwrap(), joined.scope(5, function).unwrap()));
 }
 
 #[test]
