@@ -480,13 +480,11 @@ def parse_scene(header, scenario="state-events/unreachable-reset", *, add_counts
 
 class SceneConfiguration(unittest.TestCase):
     def test_group_and_id_come_from_the_scenario_path(self):
-        scene = parse_scene('id = "unreachable-reset"\ngroup = "state-events"')
+        scene = parse_scene("")
         self.assertEqual((scene["id"], scene["group"]), ("unreachable-reset", "state-events"))
         for header in ('id = "other"', 'group = "loops"'):
-            with self.subTest(header=header), self.assertRaisesRegex(CheckError, "id、group"):
+            with self.subTest(header=header), self.assertRaisesRegex(CheckError, "未知元数据字段"):
                 parse_scene(header)
-        with self.assertRaisesRegex(CheckError, "循环.*场景"):
-            parse_scene("symbolic_loop_decisions = 0", "control/call")
 
     def test_discovers_grouped_scenarios_and_filters_by_name(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -603,6 +601,19 @@ class SceneConfiguration(unittest.TestCase):
                        "symbolic_loop_decisions = 0\n" + marker.replace('"仍用符号回边"', '" "')):
             with self.subTest(header=header), self.assertRaises(CheckError):
                 parse_scene(header, "loops/fixed-loop-body-merge")
+
+    def test_capabilities_follow_metadata_when_scene_is_moved(self):
+        from run_scenarios import finite_merge_capability, has_loop_checks
+
+        for group in ("branches", "loops", "merge-everything"):
+            path = f"{group}/diamond"
+            with self.subTest(group=group):
+                self.assertFalse(finite_merge_capability(parse_scene("", path)))
+                self.assertFalse(has_loop_checks(parse_scene("", path)))
+                self.assertTrue(finite_merge_capability(parse_scene(
+                    'finite_merge = true\nexpected_outcomes = [{input = [], values = {out_value = "true"}, accesses = []}]',
+                    path)))
+                self.assertTrue(has_loop_checks(parse_scene("symbolic_loop_decisions = 0", path)))
 
 
 class ExpectedShapeFailure(unittest.TestCase):
@@ -773,7 +784,8 @@ class CapabilityFailure(unittest.TestCase):
         observed = ({(0,): "ok", (1,): "ok"}, [((0,), (1,))])
         alternative = ({(0,): "bad", (1,): "ok"} if semantic else observed[0],
                        [((0,),), ((1,),)] if split else observed[1])
-        header = ('inputs = { path_x = 1 }\njoin_probes = [{ probe = "finish", off = [["*"]], merged = [["*"]] }]\n'
+        header = ('symbolic_loop_decisions = 0\n'
+                  'inputs = { path_x = 1 }\njoin_probes = [{ probe = "finish", off = [["*"]], merged = [["*"]] }]\n'
                   '[[capability_xfails]]\nmode = "recursive"\n'
                   'profile = "default"\nbitvector = 64\n'
                   'checks = { "join_probes.finish" = { reason = "共同续接进了两次", groups = [[[0]], [[1]]] }'
@@ -847,7 +859,7 @@ class LoopObservations(unittest.TestCase):
                 self.assertFalse(result.errors or result.capability_failures)
                 calls.append(calls[0])
                 verify_loop_observations(scene, result)
-                self.assertIn("期望 [32, 'symbolic']", result.errors[0])
+                self.assertIn("期望 [32, 'symbolic']", result.capability_failures["loop_entries"])
 
     def test_round_guards_require_exact_atoms_and_complete_ordered_rounds(self):
         scene = parse_scene('inputs = { path_cfg = 2 }\nround_guard = { function = "step", arg = 0, '

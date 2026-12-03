@@ -62,6 +62,7 @@ DEFAULTS = {
     "loop_entries": None,
     "refutation_windows": None,
     "capability_xfails": None,
+    "finite_merge": False,
     **dict.fromkeys(LOOP_CHECKS),
 }
 
@@ -191,9 +192,12 @@ def validate_join_probes(scene, domain):
             validate_probe_groups(groups, domain, name, mode)
 
 
-def validate_loop_metadata(scene, path, metadata):
-    if scene["group"] != "loops":
-        require(not metadata.keys() & set(LOOP_CHECKS), "循环能力元数据只用于循环场景")
+def has_loop_checks(scene):
+    return any(scene.get(key) is not None for key in (*LOOP_CHECKS, "loop_entries", "refutation_windows"))
+
+
+def validate_loop_metadata(scene):
+    if not has_loop_checks(scene):
         return
     require(scene["status"] == "ready", "循环场景须运行全部模式，使用 capability_xfails 登记逐格缺口")
     windows = scene["refutation_windows"]
@@ -232,8 +236,7 @@ def validate_loop_metadata(scene, path, metadata):
 
 
 def finite_merge_capability(scene):
-    group = scene.get("group")
-    return group == "merge-everything" or (group != "loops" and scene.get("capability_xfails") is not None)
+    return scene.get("finite_merge", False) or (not has_loop_checks(scene) and scene.get("capability_xfails") is not None)
 
 
 def validate_capability_xfails(scene, domain):
@@ -242,7 +245,7 @@ def validate_capability_xfails(scene, domain):
             "capability_xfails 须为非空场景格列表")
     if markers is None:
         return
-    loops = scene["group"] == "loops"
+    loops = has_loop_checks(scene)
     require(scene["status"] == "ready" and (loops or scene["expected_outcomes"]),
             "capability_xfails 须运行全部模式，非循环场景还须登记完整的 expected_outcomes")
     by_cell = {}
@@ -286,13 +289,12 @@ def read_scene(path):
     header = re.match(r"\A// --- TOML\n((?://[^\n]*\n)*)// ---\n", source)
     require(header, "需要 // --- TOML 元数据块")
     metadata = tomllib.loads("\n".join(line[2:].removeprefix(" ") for line in header[1].splitlines()))
-    unknown = metadata.keys() - DEFAULTS.keys() - {*PATH_COUNTS.values(), "id", "group"}
+    unknown = metadata.keys() - DEFAULTS.keys() - set(PATH_COUNTS.values())
     require(not unknown, f"未知元数据字段：{', '.join(sorted(unknown))}")
     group = path.parent.name
     require(KEBAB_NAME.fullmatch(path.stem), "场景文件名无效")
     require(KEBAB_NAME.fullmatch(group), "场景分组目录名无效")
     scene = {**DEFAULTS, "id": path.stem, "group": group, **metadata}
-    require(scene["id"] == path.stem and scene["group"] == group, "id、group 须与文件名及分组目录一致")
     native_checks = scene["report_native_checks"]
     require(native_checks is None or (isinstance(native_checks, dict) and native_checks.keys() == {"line", "count"}
             and is_count(native_checks["line"]) and 0 < native_checks["line"] <= len(source.splitlines())
@@ -308,7 +310,7 @@ def read_scene(path):
     expected = scene["expected_outcomes"]
     require(isinstance(expected, list), "expected_outcomes 须逐项列出输入、值和事件")
     access_spec = any(isinstance(row, dict) and "accesses" in row for row in expected)
-    for key in ("sequential_ram", "reverse_region_ready"):
+    for key in ("sequential_ram", "reverse_region_ready", "finite_merge"):
         require(type(scene[key]) is bool, f"{key} 须是布尔值")
     ordered_primitives = scene["ordered_primitives"]
     require(isinstance(ordered_primitives, list) and all(map(is_name, ordered_primitives))
@@ -330,9 +332,8 @@ def read_scene(path):
     long_merged = scene["long_merged"]
     if long_merged is not None:
         require(isinstance(long_merged, dict) and long_merged.keys() == {"paths"}
-                and all(is_count(value) for value in long_merged.values())
-                and path.with_suffix(".long.shape").is_file(),
-                "long_merged 须配套登记 .long.shape 与完成路径数")
+                and all(is_count(value) for value in long_merged.values()),
+                "long_merged 须登记完成路径参考数")
     assertion_inputs = scene["assertion_inputs"]
     require(assertion_inputs is None or (isinstance(assertion_inputs, list)
             and all(isinstance(row, list) and len(row) == len(inputs)
@@ -441,7 +442,7 @@ def read_scene(path):
         require(seen == domain, f"逐输入规格未覆盖全域，缺少 {sorted(domain - seen)}")
     validate_exact_expectations(scene)
     validate_call_expectations(scene)
-    validate_loop_metadata(scene, path, metadata)
+    validate_loop_metadata(scene)
     validate_capability_xfails(scene, domain)
     require(not finite_merge_capability(scene) or (scene["status"] == "ready" and scene["expected_outcomes"]),
             "合并能力场景须运行全部模式并登记完整的 expected_outcomes")
@@ -1101,7 +1102,7 @@ def verify_loop_observations(scene, result, seconds=30):
         if Counter(nonconcrete) != Counter(entry["values"]):
             entry_errors.append(f"{entry['function']} 的参数 {entry['arg']} 期望 {entry['values']}，实际 {values}")
     if entry_errors:
-        if scene["group"] == "loops":
+        if has_loop_checks(scene):
             result.capability_failures["loop_entries"] = "\n".join(entry_errors)
         else:
             result.errors.extend(entry_errors)
@@ -1197,7 +1198,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
     record_specs = scene["expect_merge_records"]
     expected_records = None if record_specs is None else record_specs["merged" if enabled else "off"]
     observes_exception = any("exception" in row for row in scene["expected_outcomes"])
-    loop_observations = enabled and any(scene[key] is not None for key in (*LOOP_CHECKS, "loop_entries", "refutation_windows"))
+    loop_observations = enabled and has_loop_checks(scene)
     log = directory / f"{output_name}.log"
     try:
         expected = merged_expectations(scene, profile, mode)
@@ -1368,7 +1369,7 @@ def run_profile(scene, source, profile, binary, directory, seconds, *, bitvector
     for mode, result in results.items():
         if result.errors:
             result.status = "FAIL"
-        elif scene.get("group") == "loops":
+        elif has_loop_checks(scene):
             result.status = capability_status(result)
         elif finite_capability:
             result.status = capability_status(result, stale_is_error=False)
@@ -1565,7 +1566,7 @@ def write_results(directory, records):
                    "status": result.status, "paths": result.count, "diagnostics": result.diagnostics,
                    "reverse_diagnostics": result.reverse_diagnostics,
                    "errors": result.errors, "shape_differences": result.assertions}
-            if scene["group"] == "loops" or finite_merge_capability(scene) or result.capability_failures:
+            if has_loop_checks(scene) or finite_merge_capability(scene) or result.capability_failures:
                 row["capability_failures"] = result.capability_failures
                 row["expected_capability_failures"] = result.expected_failures
                 row["stale_capability_checks"] = stale_capability_checks(result)

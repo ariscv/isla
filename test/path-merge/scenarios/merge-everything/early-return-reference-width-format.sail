@@ -13,6 +13,7 @@
 //   { probe = "probe_after_format", off = [[[0]], [[1]], [[2]]], merged = [[[0], [1], [2]]] },
 //   { probe = "finish", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
 // ]
+// finite_merge = true
 // ---
 default Order dec
 $include <prelude.sail>

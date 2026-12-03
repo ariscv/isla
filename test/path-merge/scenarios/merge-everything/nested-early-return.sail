@@ -20,6 +20,7 @@
 //   { probe = "finish", off = [[[0, 0], [0, 1], [1, 0], [1, 1]], [[2, 0], [2, 1]], [[3, 0], [3, 1]]], merged = [["*"]] },
 //   { probe = "probe_join_fallthrough", off = [[[0, 1], [1, 0], [1, 1], [0, 0]], [[2, 0], [2, 1]]], merged = [[[0, 0], [0, 1], [1, 0], [1, 1], [2, 0], [2, 1]]] },
 // ]
+// finite_merge = true
 // ---
 default Order dec
 $include <prelude.sail>

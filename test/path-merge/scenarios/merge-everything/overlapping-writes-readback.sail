@@ -8,6 +8,7 @@
 //   { input = [1], values = { out_value = "#x2211" }, accesses = [{ operation = "write", address = "0x1001", bytes = 1, data = "0x33" }, { operation = "write", address = "0x1000", bytes = 2, data = "0x2211" }, { operation = "read", address = "0x1000", bytes = 2, data = "0x2211" }] },
 // ]
 // join_probes = [{ probe = "read_back", off = [[[0]], [[1]]], merged = [["*"]] }]
+// finite_merge = true
 // ---
 default Order dec
 $include <prelude.sail>

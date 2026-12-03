@@ -266,6 +266,7 @@
 // join_probes = [
 //   { probe = "finish", off = [["*"]], merged = [["*"]] },
 // ]
+// finite_merge = true
 // ---
 default Order dec
 $include <prelude.sail>

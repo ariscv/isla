@@ -13,6 +13,7 @@
 //   { probe = "observe", off = [[[0]], [[1]]], merged = [["*"]] },
 //   { probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]
+// finite_merge = true
 // ---
 default Order dec
 $include <prelude.sail>
