@@ -17,8 +17,21 @@ mod representative;
 #[path = "merge_predict.rs"]
 mod predict;
 
+#[path = "merge_bound.rs"]
+mod bound;
+pub use bound::BoundCount;
+
 type SampleConsumer<'a, B> = dyn Fn(usize, usize, &[String], bool, &mut Model<B>) -> Result<(), ExecError> + Sync + 'a;
 type ClassConsumer<'a> = dyn Fn(usize, &Value) -> Result<(), ExecError> + Sync + 'a;
+
+fn parent_arm<B>(record: &RegionMergeRecord<B>) -> Option<(usize, bool)> {
+    match (record.parent_record, record.arm) {
+        (None, "root") => None,
+        (Some(parent), "then") => Some((parent, true)),
+        (Some(parent), "else") => Some((parent, false)),
+        (parent, arm) => panic!("无效的记录父臂 {parent:?} {arm}"),
+    }
+}
 
 pub(crate) fn guard_order<B>(records: &[RegionMergeRecord<B>]) -> Vec<usize> {
     let positions: HashMap<_, _> =
@@ -50,18 +63,11 @@ pub(crate) fn context<B>(
         return context.clone();
     }
     assert!(visiting.insert(record.record_id), "记录上下文不得成环");
-    let result = match record.parent_record {
-        None => {
-            assert_eq!(record.arm, "root", "根记录不得属于某个分支臂");
-            Bool(true)
-        }
-        Some(parent) => {
+    let result = match parent_arm(record) {
+        None => Bool(true),
+        Some((parent, side)) => {
             let parent = records.get(&parent).expect("父记录必须保存在同一路径帧中");
-            let guard = match record.arm {
-                "then" => Var(parent.condition),
-                "else" => Not(Box::new(Var(parent.condition))),
-                arm => panic!("无效的记录臂 {arm}"),
-            };
+            let guard = if side { Var(parent.condition) } else { Not(Box::new(Var(parent.condition))) };
             And(Box::new(context(parent, records, visiting, contexts)), Box::new(guard))
         }
     };
@@ -216,6 +222,18 @@ fn satisfiable<B: BV>(solver: &mut Solver<B>, condition: &Formula<Sym>) -> Resul
 }
 
 impl<B: BV> LocalFrame<'_, B> {
+    fn merge_enumeration(&self) -> MergeEnumeration<'_, B> {
+        MergeEnumeration {
+            records: &self.region_merge_records,
+            pure_definitions: &self.local_state.pure_definitions,
+            signature: self.path_signature(),
+        }
+    }
+
+    pub fn merge_bound(&self, solver: &mut Solver<B>, cap: Option<usize>) -> Result<BoundCount, ExecError> {
+        self.merge_enumeration().bound(solver, cap)
+    }
+
     /// 未开启时不读取执行迹、不查询模型、不改变输出。
     pub fn enumerate_merges(
         &self,
@@ -275,12 +293,7 @@ impl<B: BV> LocalFrame<'_, B> {
         retain_solutions: bool,
         witness_seed: Option<u64>,
     ) -> Result<Option<Value>, ExecError> {
-        MergeEnumeration {
-            records: &self.region_merge_records,
-            pure_definitions: &self.local_state.pure_definitions,
-            signature: self.path_signature(),
-        }
-        .enumerate_merges_output_with(
+        self.merge_enumeration().enumerate_merges_output_with(
             solver,
             state,
             shared,
@@ -301,6 +314,10 @@ pub struct MergeEnumeration<'a, B> {
 }
 
 impl<B: BV> MergeEnumeration<'_, B> {
+    pub fn bound(&self, solver: &mut Solver<B>, cap: Option<usize>) -> Result<BoundCount, ExecError> {
+        bound::enumerate(self, solver, cap)
+    }
+
     /// 输出端收到同一个模型、被测片段与最终截断标志；显式外置解可避免在 gen JSON 中积攒全部组合。
     pub fn enumerate_merges_output_with(
         &self,
@@ -318,6 +335,9 @@ impl<B: BV> MergeEnumeration<'_, B> {
         };
         if !config.enabled {
             return Ok(None);
+        }
+        if config.mode == crate::config::MergeEnumerationMode::Bound {
+            return self.bound(solver, config.bound_class_cap).map(|bound| Some(bound.json()));
         }
         // 分量诊断需要完整的原顺序联合见证，继续使用其专用串行参照遍历。
         if config.mode == crate::config::MergeEnumerationMode::Predict

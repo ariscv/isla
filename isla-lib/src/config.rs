@@ -1659,6 +1659,7 @@ pub struct MergeEnumerationConfig {
     pub enabled: bool,
     pub mode: MergeEnumerationMode,
     pub class_cap: Option<usize>,
+    pub bound_class_cap: Option<usize>,
     pub path_cap: Option<usize>,
     pub sample_stride: usize,
     pub enumeration_threads: usize,
@@ -1697,6 +1698,7 @@ impl Default for MergeEnumerationConfig {
             enabled: false,
             mode: MergeEnumerationMode::Samples,
             class_cap: None,
+            bound_class_cap: None,
             path_cap: None,
             sample_stride: 1,
             enumeration_threads: std::thread::available_parallelism().unwrap().get().min(16),
@@ -1709,12 +1711,13 @@ impl Default for MergeEnumerationConfig {
     }
 }
 
-/// 枚举时导出代表样本，或只统计投影域。
+/// 导出代表样本、统计投影域或计算守卫取值组合数的上界。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeEnumerationMode {
     Samples,
     Count,
     Predict,
+    Bound,
 }
 
 /// 局部路径合并策略；这里只描述配置，不改变解释器行为。
@@ -2012,6 +2015,7 @@ fn parse_merge_enumeration(table: &toml::value::Table) -> Result<Option<MergeEnu
                     "enabled",
                     "mode",
                     "class_cap",
+                    "bound_class_cap",
                     "path_cap",
                     "sample_stride",
                     "enumeration_threads",
@@ -2052,7 +2056,8 @@ fn parse_merge_enumeration(table: &toml::value::Table) -> Result<Option<MergeEnu
                     Some("samples") => MergeEnumerationMode::Samples,
                     Some("count") => MergeEnumerationMode::Count,
                     Some("predict") => MergeEnumerationMode::Predict,
-                    _ => return Err(format!("{root}.mode 必须是 samples、count 或 predict")),
+                    Some("bound") => MergeEnumerationMode::Bound,
+                    _ => return Err(format!("{root}.mode 必须是 samples、count、predict 或 bound")),
                 };
             }
             if let Some(enabled) = optional_bool(sub, "enabled", root)? {
@@ -2098,6 +2103,7 @@ fn parse_merge_enumeration(table: &toml::value::Table) -> Result<Option<MergeEnu
                     .transpose()
             };
             config.class_cap = positive_usize("class_cap")?;
+            config.bound_class_cap = positive_usize("bound_class_cap")?;
             config.path_cap = positive_usize("path_cap")?;
             if let Some(stride) = positive_usize("sample_stride")? {
                 config.sample_stride = stride;
@@ -3280,6 +3286,19 @@ obligation_dump_dir = "obligations"
         }
         for mode in ["\"unknown\"", "1", "true"] {
             assert!(merge_config(&format!("[execution_limits.path_merge.enumeration]\nmode = {mode}")).is_err());
+        }
+    }
+
+    #[test]
+    fn execution_limits_merge_enumeration_bound_mode() {
+        let table = "[execution_limits.path_merge.enumeration]\nmode = 'bound'\nenabled = true";
+        let config = merge_config(table).unwrap().path_merge.enumeration.unwrap();
+        assert_eq!(config.mode, MergeEnumerationMode::Bound);
+        assert_eq!(config.bound_class_cap, None);
+        let config = merge_config(&format!("{table}\nbound_class_cap = 7")).unwrap().path_merge.enumeration.unwrap();
+        assert_eq!(config.bound_class_cap, Some(7));
+        for value in ["0", "-1", "true", "1.5"] {
+            assert!(merge_config(&format!("{table}\nbound_class_cap = {value}")).is_err());
         }
     }
 

@@ -2,7 +2,7 @@
 //!
 //! 同一臂内的多条记录先后发生，路径数相乘；一条记录的两臂互斥，路径数相加。
 //! 计数不检查条件之间能否同时成立。
-use super::RegionMergeRecord;
+use super::{BoundCount, RegionMergeRecord};
 use num_bigint::BigUint;
 use std::collections::HashMap;
 
@@ -45,6 +45,8 @@ pub struct PathCount {
     pub terminal_paths: u64,
     /// 各终态按守卫结构展开后的路径数之和。
     pub expanded_paths: BigUint,
+    bound: Option<BoundCount>,
+    bound_paths: u64,
 }
 
 impl PathCount {
@@ -56,11 +58,33 @@ impl PathCount {
     pub fn merge(&mut self, other: &Self) {
         self.terminal_paths += other.terminal_paths;
         self.expanded_paths += &other.expanded_paths;
+        if let Some(bound) = &other.bound {
+            self.bound.get_or_insert_with(Default::default).merge(bound);
+            self.bound_paths += other.bound_paths;
+        }
+    }
+
+    pub fn enable_bound(&mut self) {
+        self.bound.get_or_insert_with(Default::default);
+    }
+
+    pub fn add_bound(&mut self, bound: &BoundCount) {
+        self.bound.as_mut().expect("必须先启用路径数上界统计").merge(bound);
+        self.bound_paths += 1;
     }
 
     /// 展开数可能超出机器整数，用十进制字符串。
     pub fn json(&self) -> serde_json::Value {
-        serde_json::json!({"terminal-paths": self.terminal_paths, "expanded-paths": self.expanded_paths.to_string()})
+        let mut json = serde_json::json!({"terminal-paths": self.terminal_paths, "expanded-paths": self.expanded_paths.to_string()});
+        if let Some(bound) = &self.bound {
+            if self.bound_paths == self.terminal_paths {
+                json["upper-paths"] = bound.upper_paths.to_string().into();
+            }
+            json["peak-classes"] = bound.peak_classes.into();
+            json["queries"] = bound.queries.into();
+            json["capped"] = bound.capped.into();
+        }
+        json
     }
 }
 

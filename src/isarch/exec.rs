@@ -8,12 +8,12 @@ use super::timeout_report::TimeoutReporter;
 pub use super::timeout_report::{TimeoutReportConfig, TimeoutSmtOutput};
 use super::{get_all_clause_names, list_instructions, try_get_assembly_encdec, try_get_assembly_name};
 use isla_lib::bitvector::BV;
-use isla_lib::config::ExecutionLimitsConfig;
+use isla_lib::config::{ExecutionLimitsConfig, MergeEnumerationMode};
 use isla_lib::error::IslaError;
 use isla_lib::error::{ExecError, SmtError, Z3Timeout};
 use isla_lib::executor::stats::solver_failures::{handle_solver_path_failure, is_solver_failure};
 use isla_lib::executor::{backtrace_string, execute_ir_function_with_limits, LocalFrame, Run, ScopedCollector};
-use isla_lib::executor::{ExecutionLimits, TaskId, TaskState};
+use isla_lib::executor::{ExecutionLimits, MergeEnumeration, TaskId, TaskState};
 use isla_lib::fmtval::FmtVal;
 use isla_lib::ir::*;
 use isla_lib::ir_lexer::new_ir_lexer;
@@ -1761,6 +1761,8 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
 
     let drop_start = shared_state.execution_stats.solver_path_drop_count();
     let filter_start = shared_state.execution_stats.filtered_model_exception_sites();
+    let enumeration = &execution_limits.merge_enumeration;
+    let bound_enabled = enumeration.enabled && enumeration.mode == MergeEnumerationMode::Bound;
     let mut cache = super::path_cache::Run::new(
         &samples.path_cache,
         instruction_name,
@@ -1782,9 +1784,30 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         super::path_cache::restore_target(&loaded.manifest, target);
         let mut summary = loaded.filter_model_exceptions(&samples.filter_model_exceptions, shared_state);
         summary.print_model_exception_filter();
-        // 路径计数只读缓存里的守卫记录，不重放求解器。
         for path in &loaded.paths {
             summary.path_count.add_path(path.records.iter());
+        }
+        if bound_enabled {
+            summary.path_count.enable_bound();
+            // 上界模式对每条缓存路径重放检查点。大型缓存的重放可能很慢。
+            let context = Context::new(Config::new());
+            for path in &loaded.paths {
+                if isla_lib::executor::program_control::reason().is_some() {
+                    break;
+                }
+                let mut solver = Solver::from_checkpoint(&context, path.checkpoint.clone());
+                let frame = MergeEnumeration {
+                    records: &path.records,
+                    pure_definitions: &path.pure_definitions,
+                    signature: path.signature,
+                };
+                match frame.bound(&mut solver, enumeration.bound_class_cap) {
+                    Ok(bound) => summary.path_count.add_bound(&bound),
+                    Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => break,
+                    Err(error) => return Err(error),
+                }
+            }
+            summary.stop_reason = isla_lib::executor::program_control::reason().map(str::to_owned);
         }
         eprintln!("[PATH_COUNT] {}", summary.path_count.json());
         if samples.fuzz.is_none()
@@ -1978,9 +2001,13 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
     };
     let entries = entry::plan(entry_encodings, &cp, shared_load)?;
     if entries.is_empty() {
+        let mut summary = SolveSummary { inapplicable_batches: 1, ..SolveSummary::default() };
+        if bound_enabled {
+            summary.path_count.enable_bound();
+        }
         return Ok(BatchOutcome {
             items: Vec::new(),
-            summary: SolveSummary { inapplicable_batches: 1, ..SolveSummary::default() },
+            summary,
             diagnostics: Vec::new(),
             error: None,
             encdec_guard_rejects: 0,
@@ -1990,7 +2017,13 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
     // 使用checkpoint执行函数，支持错误传播
     let result: Arc<Mutex<SolveCollectorState>> =
         Arc::new(Mutex::new(SolveCollectorState::with_case_quota(case_quota)));
-    result.lock().unwrap().summary.applicable_batches = 1;
+    {
+        let mut state = result.lock().unwrap();
+        state.summary.applicable_batches = 1;
+        if bound_enabled {
+            state.summary.path_count.enable_bound();
+        }
+    }
 
     let mut path_limits = execution_limits.clone();
     path_limits.collect_merge_definitions |= samples.path_cache.write.is_some();
@@ -2085,15 +2118,27 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                 }
             }
             // 每个终态路径计一次，含 exit、异常与断言失败；死路径和挂起路径不是终态。
-            match &exec_result {
-                Ok((Run::Dead | Run::Suspended, _)) => (),
-                Ok((_, frame)) | Err((_, frame)) => collected
-                    .lock()
-                    .expect("solve collector mutex poisoned")
-                    .summary
-                    .path_count
-                    .add_path(frame.region_merge_records().iter()),
-            }
+            let bound = match &exec_result {
+                Ok((Run::Dead | Run::Suspended, _)) => None,
+                Ok((_, frame)) | Err((_, frame)) => {
+                    collected.lock().unwrap().summary.path_count.add_path(frame.region_merge_records().iter());
+                    if bound_enabled {
+                        match frame.merge_bound(&mut solver, enumeration.bound_class_cap) {
+                            Ok(bound) => {
+                                collected.lock().unwrap().summary.path_count.add_bound(&bound);
+                                Some(bound)
+                            }
+                            Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
+                                collected.lock().unwrap().summary.record_program_stop(1);
+                                return;
+                            }
+                            Err(error) => panic!("完成路径的上界计数失败：{error}"),
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
             if let Err((error, frame)) = &exec_result {
                 if frame.arm_error().is_some() {
                     let certified = frame.arm_error_certified();
@@ -2226,9 +2271,8 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                         });
                         // 检查原路径约束：必须早于有限域代表值钉选和 encdec/输出过滤。
                         // 样本功能独立于旧 JSON 是否被消费方过滤，每条可行完成路径均参与。
-                        let count_enumeration = execution_limits.merge_enumeration.enabled
-                            && execution_limits.merge_enumeration.mode
-                                != isla_lib::config::MergeEnumerationMode::Samples;
+                        let count_enumeration = enumeration.enabled
+                            && matches!(enumeration.mode, MergeEnumerationMode::Count | MergeEnumerationMode::Predict);
                         let sample_enumeration = if count_enumeration && !samples.enabled() {
                             // 计数必须早于代表值钉选与输出过滤，和完整样本使用同一原路径条件。
                             frame
@@ -2352,40 +2396,44 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                                 );
                                 Ok(())
                             };
-                            let merge_enumeration = frame
-                                .enumerate_merges_output_with(
-                                    &mut solver,
-                                    &task_state,
-                                    shared_state,
-                                    ret_val,
-                                    &|class_id, solution, slices, truncated, model| {
-                                        if let Some(writer) = &samples.writer {
-                                            if let Some(reason) = writer.stop_reason() {
-                                                return Err(ExecError::SampleOutputStopped(reason));
+                            let merge_enumeration = if bound_enabled {
+                                None
+                            } else {
+                                frame
+                                    .enumerate_merges_output_with(
+                                        &mut solver,
+                                        &task_state,
+                                        shared_state,
+                                        ret_val,
+                                        &|class_id, solution, slices, truncated, model| {
+                                            if let Some(writer) = &samples.writer {
+                                                if let Some(reason) = writer.stop_reason() {
+                                                    return Err(ExecError::SampleOutputStopped(reason));
+                                                }
+                                                let mut sample = sample_path.materialize(
+                                                    model,
+                                                    shared_state,
+                                                    mode,
+                                                    frame.path_signature(),
+                                                    Some(class_id),
+                                                )?;
+                                                sample.isa_state =
+                                                    super::samples::isa_state(target, &sample, model, shared_state)?;
+                                                sample.truncated = truncated;
+                                                if !writer.append(output_path.unwrap(), solution, slices, sample) {
+                                                    return Err(ExecError::SampleOutputStopped(
+                                                        writer.stop_reason().unwrap(),
+                                                    ));
+                                                }
                                             }
-                                            let mut sample = sample_path.materialize(
-                                                model,
-                                                shared_state,
-                                                mode,
-                                                frame.path_signature(),
-                                                Some(class_id),
-                                            )?;
-                                            sample.isa_state =
-                                                super::samples::isa_state(target, &sample, model, shared_state)?;
-                                            sample.truncated = truncated;
-                                            if !writer.append(output_path.unwrap(), solution, slices, sample) {
-                                                return Err(ExecError::SampleOutputStopped(
-                                                    writer.stop_reason().unwrap(),
-                                                ));
-                                            }
-                                        }
-                                        Ok(())
-                                    },
-                                    if grouped { Some(&complete_class) } else { None },
-                                    samples.retain_solutions,
-                                    samples.writer.as_ref().and(samples.witness_randomization_seed),
-                                )
-                                .expect("完成路径的合并枚举失败");
+                                            Ok(())
+                                        },
+                                        if grouped { Some(&complete_class) } else { None },
+                                        samples.retain_solutions,
+                                        samples.writer.as_ref().and(samples.witness_randomization_seed),
+                                    )
+                                    .expect("完成路径的合并枚举失败")
+                            };
                             if let Some(writer) = &samples.writer {
                                 // 未启动投影枚举时，每条终态路径输出一份原路径模型作为代表。
                                 if merge_enumeration.is_none() && writer.stop_reason().is_none() {
@@ -2419,11 +2467,14 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                                 );
                             }
                             merge_enumeration
-                        } else {
+                        } else if !bound_enabled {
                             frame
                                 .enumerate_merges(&mut solver, &task_state, shared_state, ret_val)
                                 .expect("完成路径的合并枚举失败")
+                        } else {
+                            None
                         };
+                        let sample_enumeration = bound.as_ref().map(|bound| bound.json()).or(sample_enumeration);
                         if sail_exception {
                             // 异常只走带类型的样本／缓存通道，不生成正常指令的旧 JSON 后态。
                             submit_trace(frame, &mut trace_diagnostics);

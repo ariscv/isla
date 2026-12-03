@@ -164,7 +164,11 @@ fn root(parents: &mut [usize], mut n: usize) -> usize {
     n
 }
 
-fn partition(nodes: &[Formula<Sym>], constraints: &[Formula<Sym>], support: &mut Support) -> Vec<Vec<usize>> {
+pub(super) fn partition(
+    nodes: &[Formula<Sym>],
+    constraints: &[Formula<Sym>],
+    support: &mut Support,
+) -> Vec<Vec<usize>> {
     let mut parents: Vec<_> = (0..nodes.len()).collect();
     let mut atoms = std::collections::BTreeMap::<Atom, usize>::new();
     for (index, exp) in nodes.iter().chain(constraints.iter()).enumerate() {
@@ -196,7 +200,9 @@ fn partition(nodes: &[Formula<Sym>], constraints: &[Formula<Sym>], support: &mut
     groups
 }
 
-fn event_support<B: BV>(events: &[Event<B>]) -> (Support, Vec<Formula<Sym>>) {
+pub(super) fn event_support<'a, B: BV + 'a>(
+    events: impl IntoIterator<Item = &'a Event<B>>,
+) -> (Support, Vec<Formula<Sym>>) {
     use Formula::*;
     let mut definitions = HashMap::new();
     let mut types = HashMap::new();
