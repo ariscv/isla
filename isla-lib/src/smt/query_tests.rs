@@ -1167,6 +1167,42 @@ fn repeated_field_constraints_supply_a_verified_reachability_witness() {
 }
 
 #[test]
+fn repeated_fields_include_the_first_inputs_in_a_verified_group_witness() {
+    in_default_process("repeated_fields_include_the_first_inputs_in_a_verified_group_witness", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let words: Vec<_> = (0..16).map(|_| solver.declare_bitvector(12, info)).collect();
+        for &word in &words {
+            solver.assert(Neq(Box::new(Extract(6, 5, Box::new(Var(word)))), Box::new(smtlib::bits64(2, 2))));
+        }
+        let data = solver.declare_bitvector(12, info);
+        let eq = |sym, n| Eq(Box::new(Var(sym)), Box::new(smtlib::bits64(n, 12)));
+        let guard = Bvult(Box::new(Var(words[0])), Box::new(Var(data)));
+        solver.with_deferred_region_queries(|solver| {
+            let required = eq(data, 9);
+            let tx = solver.start_transaction_with_guard(Some(required.clone()));
+            assert_eq!(solver.check_region_prefix_candidate(&guard, info), Sat);
+            assert_ne!(z3_timeout::last_solver_query().0, solver.z3_solver as usize, "首项也应参与独立的字段试值");
+            for &word in &words {
+                assert_eq!(solver.cached_bool_value(&eq(word, 0)).unwrap(), Some(true));
+            }
+            assert_eq!(solver.cached_bool_value(&required).unwrap(), Some(true));
+            solver.rollback_transaction(tx);
+
+            let nonzero = eq(words[0], 11);
+            let tx = solver.start_transaction_with_guard(Some(nonzero.clone()));
+            assert_eq!(solver.check_region_prefix_candidate(&guard, info), Sat);
+            assert_eq!(solver.cached_bool_value(&nonzero).unwrap(), Some(true));
+            assert_eq!(solver.cached_bool_value(&guard).unwrap(), Some(true));
+            assert_eq!(solver.check_region_prefix_candidate(&eq(words[0], 0), info), Unsat);
+            solver.rollback_transaction(tx);
+        });
+        assert_eq!(solver.check_sat_with(&eq(words[0], 0), info), Sat);
+    });
+}
+
+#[test]
 fn prefix_range_refutation_requires_all_original_conditions_for_sat() {
     in_default_process("prefix_range_refutation_requires_all_original_conditions_for_sat", || {
         crate::config::RegionOptions { lazy_z3_scope: true, ..Default::default() }.configure();

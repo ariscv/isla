@@ -729,41 +729,50 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 (word, zero)
             })
             .collect();
-        let (from, to): (Vec<_>, Vec<_>) = bindings.iter().map(|(word, zero)| (word.z3_ast, zero.z3_ast)).unzip();
-        let Some(reduced_goal) = goal.substitute_many(&from, &to) else { return Some(Error(SmtError::ProgramStopped)) };
-        if goal.z3_ast == reduced_goal.z3_ast || reduced_goal.get_bool_value() == Some(false) {
-            return None;
+        // 先消除整组字段。需要不同字段值的路径仍可让最早的两个输入自由取值。
+        // 两个时限只用于寻找见证，受限子问题无解时继续完整认证。
+        let mut original = None;
+        for (trial, timeout_ms, purpose) in [
+            (bindings.as_slice(), 4_000, "repeated_field_zero_witness"),
+            (&bindings[2..], 15_000, "repeated_field_witness"),
+        ] {
+            let (from, to): (Vec<_>, Vec<_>) = trial.iter().map(|(word, value)| (word.z3_ast, value.z3_ast)).unzip();
+            let Some(reduced_goal) = goal.substitute_many(&from, &to) else {
+                return Some(Error(SmtError::ProgramStopped));
+            };
+            if goal.z3_ast == reduced_goal.z3_ast || reduced_goal.get_bool_value() == Some(false) {
+                continue;
+            }
+            let ctx = self.ctx.z3_ctx;
+            let original = original.get_or_insert_with(|| {
+                let (complete, _) = self.region_query_complete(assumptions, false);
+                unsafe { owned_ast(self.ctx, Z3_mk_and(ctx, complete.len().try_into().unwrap(), complete.as_ptr())) }
+            });
+            let Some(reduced) = original.substitute_and_simplify(trial) else {
+                return Some(Error(SmtError::ProgramStopped));
+            };
+            if reduced.get_bool_value() == Some(false) {
+                continue;
+            }
+            let fixed: Vec<_> = trial.iter().map(|(word, value)| word.mk_eq(value)).collect();
+            let mut roots: Vec<_> = fixed.iter().map(|term| term.z3_ast).collect();
+            roots.push(reduced.z3_ast);
+            let query = self.query_from_assertions(&roots);
+            query.set_timeout_ms(timeout_ms);
+            let _scope = crate::executor::stats::region_progress::QueryScope::enter(purpose);
+            let result = timeout_Z3_solver_check_assumptions(ctx, query.z3_solver, &[], info);
+            if crate::executor::program_control::stopping() {
+                return Some(Error(SmtError::ProgramStopped));
+            }
+            if matches!(result, Ok(Z3_L_TRUE)) {
+                match self.install_verified_query_model(query.z3_solver, original) {
+                    Ok(true) => return Some(Sat),
+                    Ok(false) => (),
+                    Err(error) => return Some(Error(error)),
+                }
+            }
         }
-
-        let (complete, _) = self.region_query_complete(assumptions, false);
-        let ctx = self.ctx.z3_ctx;
-        let original = unsafe {
-            witness_shadow::owned_ast(self.ctx, Z3_mk_and(ctx, complete.len().try_into().unwrap(), complete.as_ptr()))
-        };
-        let Some(reduced) = original.substitute_and_simplify(&bindings) else {
-            return Some(Error(SmtError::ProgramStopped));
-        };
-        if reduced.get_bool_value() == Some(false) {
-            return None;
-        }
-        let fixed: Vec<_> = bindings.iter().map(|(word, value)| word.mk_eq(value)).collect();
-        let mut roots: Vec<_> = fixed.iter().map(|term| term.z3_ast).collect();
-        roots.push(reduced.z3_ast);
-        let query = self.query_from_assertions(&roots);
-        // 时间盒只作用于寻找见证的子问题。未找到见证时，原可达性查询仍检查全部输入。
-        query.set_timeout_ms(15_000);
-        let _scope = crate::executor::stats::region_progress::QueryScope::enter("repeated_field_witness");
-        let result = timeout_Z3_solver_check_assumptions(ctx, query.z3_solver, &[], info);
-        if crate::executor::program_control::stopping() {
-            return Some(Error(SmtError::ProgramStopped));
-        }
-        if !matches!(result, Ok(Z3_L_TRUE)) {
-            return None;
-        }
-        match self.install_verified_query_model(query.z3_solver, &original) {
-            Ok(verified) => verified.then_some(Sat),
-            Err(error) => Some(Error(error)),
-        }
+        None
     }
 
     pub(super) fn depth0_probe(
