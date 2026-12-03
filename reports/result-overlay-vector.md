@@ -56,7 +56,7 @@ LOAD 已记录的认证正常终态均为 6 个，已记录的错误终态均为
 [union]: ../isla-lib/src/executor/tests/union_vector_tests.rs
 [boundary]: ../isla-lib/src/executor/tests/region_consumer_tests.rs
 [validation]: ../artifacts/validation/final
-[sail]: ../test/path-merge/scenarios/incompatible/overlay-vector.sail
+[sail]: ../test/path-merge/scenarios/values/overlay-vector.sail
 [verify]: ../artifacts/validation/verify-snapshot.sh
 [summary]: ../artifacts/probe/summary.json
 [bll]: ../artifacts/probe/baseline-final-long-LOAD/meta.json

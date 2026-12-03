@@ -465,7 +465,7 @@ class ProjectEvents(unittest.TestCase):
         self.assertNotEqual(compare(self.scene, [wide, high]), compare(self.scene, [high, high]))
 
 
-def parse_scene(header, scenario="state-events/unreachable-reset", *, add_counts=True, shapes=()):
+def parse_scene(header, scenario="effects/short-circuited-reserved-call", *, add_counts=True, shapes=()):
     if add_counts:
         header = "expect_paths_unmerged = 2\nexpect_paths_merged = 1\n" + header
     with tempfile.TemporaryDirectory() as directory:
@@ -489,7 +489,7 @@ class SceneConfiguration(unittest.TestCase):
     def test_discovers_grouped_scenarios_and_filters_by_name(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in ("control/early-return.sail", "loops/fixed-count.sail"):
+            for name in ("terminals/arm-early-return.sail", "loops/fixed-count.sail"):
                 source = root / "scenarios" / name
                 source.parent.mkdir(parents=True)
                 source.write_text('// --- TOML\n// status = "todo"\n// reason = "仅测试场景发现"\n'
@@ -503,7 +503,7 @@ class SceneConfiguration(unittest.TestCase):
             self.assertEqual({row["scenario"] for row in results}, {"early-return"})
 
             (root / "scenarios/loops/early-return.sail").write_text(
-                (root / "scenarios/control/early-return.sail").read_text(encoding="utf-8"), encoding="utf-8")
+                (root / "scenarios/terminals/arm-early-return.sail").read_text(encoding="utf-8"), encoding="utf-8")
             with patch("sys.argv", args), redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(main(), 2)
             self.assertIn("场景名重复", errors.getvalue())
@@ -847,7 +847,7 @@ class LoopObservations(unittest.TestCase):
 
     def test_general_call_observations_check_counts_and_concrete_values(self):
         scene = parse_scene('loop_entries = [{ function = "step", arg = 0, values = [32, "symbolic"] }]',
-                            "width/vpn-index")
+                            "widths/vpn-index")
         concrete = {"kind": "integer", "value": "32"}
         guarded = {"kind": "guarded", "selector": 7, "choices": 2}
         symbolic = {"kind": "symbolic", "symbol": 8}
@@ -890,7 +890,7 @@ class LoopObservations(unittest.TestCase):
         self.assertIn("轮次期望", result.assertions[0])
 
     def test_read_ref_zero_requires_complete_read_observations(self):
-        scene = parse_scene("decided_read_ite_refs = 0", "loops/decided-merge-condition")
+        scene = parse_scene("decided_read_ite_refs = 0", "memory/ram-read-after-decided-guard")
         observations = {"decided_read_ite_refs": 0, "read_ite_samples": 2, "read_ite_symbolic_samples": 2,
                         "read_ite_explicit_conditions": 1, "read_ite_observed": 0, "read_ite_incomplete_samples": 0}
         result = ModeResult(diagnostics={"loop_observations": observations})

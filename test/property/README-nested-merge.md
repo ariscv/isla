@@ -14,7 +14,7 @@
 | 三臂共享标签 c | 9 | 1 |
 | 错误规格 | — | 均应找到反例 |
 
-关闭具体值合并时的字符串分组仍由 [四片段字符串分组](../path-merge/scenarios/join-grouping/four-fragments.sail)和 Rust 的 `region_merge_grouped_arrivals_keep_guards_and_register_traces` 检查。
+关闭具体值合并时的字符串分组仍由 [四片段字符串分组](../path-merge/scenarios/strings/four-fragments.sail)和 Rust 的 `region_merge_grouped_arrivals_keep_guards_and_register_traces` 检查。
 
 `ruby test/run_tests.rb --property-filter '^nested_merge_'` 按 B64 和 B129 分别运行每个文件的递归、平铺及关闭合并配置。可用 `--property-bin-dir <目录>` 指定预先编译的两个 property 程序。需要 Sail、Isla Sail 插件和 PATH 中的 Z3。
 
