@@ -1332,7 +1332,7 @@ fn prepare_state<'ir, B: BV>(
         read_guards: merged_guards,
         guard: base.local_state.speculative_access.as_ref().unwrap().guard.clone(),
         initial_registers: lhs.initial_registers.clone(),
-        initial_variables: lhs.initial_variables.clone(),
+        initial_variables: lhs.initial_variables.merge(&rhs.initial_variables),
         initial_lets: lhs.initial_lets.clone(),
         call_scope: lhs.call_scope,
         function: lhs.function,
@@ -1345,7 +1345,6 @@ fn prepare_state<'ir, B: BV>(
     access.initial_registers.extend(rhs.initial_registers.clone());
     // 外层另一臂必须复用同一入口初值，不能为嵌套保留状态再次创建自由变量。
     access.initial_registers.extend(retained_initials);
-    access.initial_variables.extend(rhs.initial_variables.clone());
     access.initial_lets.extend(rhs.initial_lets.clone());
     access.writes.modified_vars.extend(&rhs.writes.modified_vars);
     access.writes.read_regs.extend(&rhs.writes.read_regs);

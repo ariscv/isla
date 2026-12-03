@@ -197,7 +197,10 @@ def validate_loop_metadata(scene, path, metadata):
         require(not metadata.keys() & set(LOOP_CHECKS), "循环能力元数据只用于循环场景")
         return
     require(scene["status"] == "ready", "循环场景须运行全部模式，使用 capability_xfails 登记逐格缺口")
-    require(scene["refutation_windows"] in (None, True), "refutation_windows 须设为 true 以收集诊断")
+    windows = scene["refutation_windows"]
+    require(windows is None or windows is True or (isinstance(windows, list) and windows
+            and all(isinstance(counts, list) and counts and all(is_count(n) for n in counts) for counts in windows)),
+            "refutation_windows 须为 true 或逐窗登记每次反证访问的根数")
     for key in LOOP_COUNTERS:
         require(scene[key] is None or is_count(scene[key]), f"{key} 须为非负整数")
     read_ite = scene["read_data_ite"]
@@ -1292,7 +1295,13 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
                         row = json.loads(line)
                         windows.setdefault(row["window"], []).append(row["count"])
                 return sorted(sorted(counts) for counts in windows.values())
-            record_diagnostic(result, "refutation_windows", refutation_windows)
+            if scene["refutation_windows"] is True:
+                record_diagnostic(result, "refutation_windows", refutation_windows)
+            else:
+                actual = refutation_windows()
+                result.diagnostics["refutation_windows"] = actual
+                expected = sorted(sorted(counts) for counts in scene["refutation_windows"])
+                require(actual == expected, f"逐轮反证访问的根数期望 {expected}，实际 {actual}")
         if detailed:
             try:
                 diagnostic_rows = [json.loads(line) for line in process.stderr.splitlines() if line.startswith('{"')]

@@ -109,7 +109,7 @@ bitvector = 64
 checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次公共续接", groups = [[[0]], [[1]]] } }
 ```
 
-`expect_rejections`、`expect_root_rejections`、`expect_local_rejections`、`root_rejection`、`expect_prefix_rejection`和 `expect_merge_records` 是诊断参考。循环诊断保留 `loop_entries`、`round_guard`、`read_data_ite`、`decided_read_ite_refs`、`symbolic_loop_decisions` 和 `refutation_windows`。内部事件次数、符号编号和诊断缺失均不影响判定。
+`expect_rejections`、`expect_root_rejections`、`expect_local_rejections`、`root_rejection`、`expect_prefix_rejection`和 `expect_merge_records` 是诊断参考。循环诊断保留 `loop_entries`、`round_guard`、`read_data_ite`、`decided_read_ite_refs`、`symbolic_loop_decisions` 和 `refutation_windows`。默认只记录这些诊断。场景可用嵌套数组为 `refutation_windows` 指定每个窗口历次访问的根数，运行器忽略窗口与访问的排列顺序，并核对重数。
 
 ## 路径 JSON
 

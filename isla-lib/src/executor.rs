@@ -125,10 +125,7 @@ fn get_and_initialize<'state, 'ir, B: BV>(
                     if is_let {
                         access.initial_lets.entry(v).or_insert_with(|| sym.clone());
                     } else {
-                        access
-                            .initial_variables
-                            .entry((access.call_scope, access.function, v))
-                            .or_insert_with(|| sym.clone());
+                        access.initial_variables.record(access.call_scope, access.function, v, &sym);
                     }
                 }
                 *uval = UVal::Init(sym);
@@ -2688,7 +2685,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
         match &frame.instrs[frame.pc] {
             Instr::Decl(v, ty, _) => {
                 if let Some(access) = &mut cost::make_mut(&mut frame.local_state).speculative_access {
-                    access.initial_variables.remove(&(access.call_scope, frame.function_name, *v));
+                    access.initial_variables.forget(access.call_scope, frame.function_name, *v);
                 }
                 frame.vars_mut().insert(*v, UVal::Uninit(ty));
                 frame.pc += 1;

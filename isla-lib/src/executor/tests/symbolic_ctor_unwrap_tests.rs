@@ -108,7 +108,7 @@ fn region_util_defer_ctor_obligation_checks_original_guard() {
                 read_guards: Default::default(),
                 guard: Some(smtlib::Exp::Bool(true)),
                 initial_registers: HashMap::new(),
-                initial_variables: HashMap::new(),
+                initial_variables: Default::default(),
                 initial_lets: HashMap::new(),
                 call_scope: 0,
                 function: frame.function_name,

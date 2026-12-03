@@ -16,6 +16,7 @@ use crate::ir::regions::{FunctionRegions, Region, RegionKind, RegionOptions, Reg
 mod consumer_continuation;
 mod delivery;
 mod exception_continuation;
+mod local_initials;
 pub(super) mod loop_control;
 mod loop_fold;
 mod normal_continuation;
@@ -171,7 +172,7 @@ pub(super) struct AccessLog<B> {
     pub read_occurrences: ReadOccurrences,
     pub guard: Option<smtlib::Exp<Sym>>,
     pub initial_registers: HashMap<Name, Val<B>>,
-    pub initial_variables: HashMap<(usize, Name, Name), Val<B>>,
+    pub initial_variables: local_initials::LocalInitials<B>,
     pub initial_lets: HashMap<Name, Val<B>>,
     pub call_scope: usize,
     pub function: Name,
@@ -235,11 +236,7 @@ impl<B: BV> AccessLog<B> {
                 .iter()
                 .map(|(name, value)| (*name, value.remap_symbols(remap)))
                 .collect(),
-            initial_variables: self
-                .initial_variables
-                .iter()
-                .map(|(name, value)| (*name, value.remap_symbols(remap)))
-                .collect(),
+            initial_variables: self.initial_variables.remap_symbols(remap),
             initial_lets: self.initial_lets.iter().map(|(name, value)| (*name, value.remap_symbols(remap))).collect(),
             call_scope: self.call_scope,
             function: self.function,
@@ -1752,7 +1749,7 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
             read_occurrences: ReadOccurrences::default(),
             guard: None,
             initial_registers: HashMap::new(),
-            initial_variables: HashMap::new(),
+            initial_variables: Default::default(),
             initial_lets: HashMap::new(),
             call_scope: fresh_call_scope(),
             function: frame.function_name,
@@ -2600,13 +2597,13 @@ pub(super) fn promote_initials<'ir, B: BV>(
             base.regs_mut().reserve_initial(*reg, initial.clone());
         }
     }
-    for ((scope, function, name), value) in &access.initial_variables {
-        if *scope == base.local_state.speculative_access.as_ref().unwrap().call_scope
-            && *function == base.function_name
-            && matches!(base.vars().get(name), Some(UVal::Uninit(_)))
-        {
-            assert_initial_type(value, solver);
-            base.vars_mut().insert(*name, UVal::Init(value.clone()));
+    let scope = base.local_state.speculative_access.as_ref().unwrap().call_scope;
+    if let Some(slots) = access.initial_variables.scope(scope, base.function_name) {
+        for (name, value) in slots {
+            if matches!(base.vars().get(name), Some(UVal::Uninit(_))) {
+                assert_initial_type(value, solver);
+                base.vars_mut().insert(*name, UVal::Init(value.clone()));
+            }
         }
     }
     for (name, value) in &access.initial_lets {

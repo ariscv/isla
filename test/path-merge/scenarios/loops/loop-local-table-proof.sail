@@ -13,7 +13,8 @@
 //   { probe = "probe_join_after_loop", off = [[[0, 0], [0, 4], [0, 8], [0, 12]], [[0, 1], [0, 5], [0, 9], [0, 13]], [[0, 2], [0, 6], [0, 10], [0, 14]], [[0, 3], [0, 7], [0, 11], [0, 15]], [[1, 0]], [[1, 1]], [[1, 2]], [[1, 3]], [[1, 4]], [[1, 5]], [[1, 6]], [[1, 7]], [[1, 8]], [[1, 9]], [[1, 10]], [[1, 11]], [[1, 12]], [[1, 13]], [[1, 14]], [[1, 15]]], merged = [["*"]] },
 //   { probe = "probe_join_caller", off = [[[0, 0], [0, 4], [0, 8], [0, 12]], [[0, 1], [0, 5], [0, 9], [0, 13]], [[0, 2], [0, 6], [0, 10], [0, 14]], [[0, 3], [0, 7], [0, 11], [0, 15]], [[1, 0]], [[1, 1]], [[1, 2]], [[1, 3]], [[1, 4]], [[1, 5]], [[1, 6]], [[1, 7]], [[1, 8]], [[1, 9]], [[1, 10]], [[1, 11]], [[1, 12]], [[1, 13]], [[1, 14]], [[1, 15]]], merged = [["*"]] },
 // ]
-// refutation_windows = true
+// long_merged = { paths = 1 }
+// refutation_windows = [[1], [1], [1], [1]]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x2" }, accesses = [{ operation = "write", address = "0x9000", bytes = 1, data = "0x00" }, { operation = "write", address = "0x9001", bytes = 1, data = "0x00" }, { operation = "write", address = "0x9002", bytes = 1, data = "0x00" }, { operation = "write", address = "0x9003", bytes = 1, data = "0x00" }, { operation = "read", address = "0x9000", bytes = 1, data = "0x00" }, { operation = "read", address = "0x9001", bytes = 1, data = "0x00" }] },
 //   { input = [0, 1], values = { out_value = "#x4" }, accesses = [{ operation = "write", address = "0x9100", bytes = 1, data = "0x01" }, { operation = "write", address = "0x9101", bytes = 1, data = "0x00" }, { operation = "write", address = "0x9102", bytes = 1, data = "0x00" }, { operation = "write", address = "0x9103", bytes = 1, data = "0x00" }, { operation = "read", address = "0x9100", bytes = 1, data = "0x01" }, { operation = "read", address = "0x9101", bytes = 1, data = "0x00" }] },
