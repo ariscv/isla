@@ -44,7 +44,7 @@ Make 用 `--bitvector both` 运行 B64 和 B129，将 `PATH_MERGE_FILTER` 透传
 
 1. 把输入位写到专用寄存器。在 TOML 的 `inputs` 中按位宽登记这些寄存器。符号条件和影响观测的自由选择都应有对应输入。场景会穷举登记的有限输入域，通常只需几位。
 2. 在 `prop` 中执行候选代码，把它的返回值写入 `out_value`，再返回布尔性质。可以用无分叉的独立规格校验候选返回值。复合值在 Sail 里投影成可区别各结果的整数、布尔值或位向量。把要比较的后态寄存器写入 `registers`。这些寄存器在每条完成路径上都应已初始化。
-3. 从 Sail 控制流推出终态守卫和预期分组，生成形状初稿后核对每次分叉、汇合和结束。
+3. 从 Sail 控制流推出终态守卫、预期分组和正常完成路径数。生成形状初稿后核对每次分叉、汇合和结束。
 4. 从 Sail 推出每个可达输入的终态、返回值、所选寄存器的后态和事件，并用 `expected_outcomes` 核对。涉及读操作时使用 `accesses`，登记读写、地址、字节数和数据。可在同一列表中登记寄存器读写和抽象原语。场景期望与各模式对照共用下表的事件顺序规则。 [单臂读取的逐输入结果](scenarios/memory/load-conditional.sail)
 5. 在预期的汇合点插入不改变状态的 Sail 函数调用，在 `join_probes` 写出各模式下每次调用应覆盖的输入。必要时在臂内或循环体内另加探针，核对哪些输入在到达汇合点前仍应分开。
 
@@ -56,7 +56,7 @@ Make 用 `--bitvector both` 运行 B64 和 B129，将 `PATH_MERGE_FILTER` 透传
 | `inputs` | 观测寄存器名到正位宽的表。默认 `{}`，即没有外部输入。 |
 | `observe`、`registers` | 候选返回值寄存器默认 `out_value`。其他后态寄存器默认空列表。 |
 | `assertion_inputs` | 失败断言应覆盖的完整输入取值列表。每个取值按 `inputs` 的顺序填写。省略时沿用普通性质判定。 |
-| `expect_paths_unmerged`、`expect_paths_merged` | 可选的历史完成路径数，写入诊断与实测数对照。 |
+| `expect_paths_unmerged`、`expect_paths_merged` | 执行场景必填。分别精确核对 off 和两种合并模式的正常完成路径数，不符即 FAIL。 |
 | `must_merge`、`must_not_merge` | 应该合并或分开保留的语义原因。都默认留空，部分分组可同时填两项。 |
 | `modes` | 默认 `["off", "recursive", "flat"]`，三种都运行。 |
 | `ordered_primitives` | 默认空列表。额外核对每个登记原语自己的实参序列。 |
@@ -66,11 +66,11 @@ Make 用 `--bitvector both` 运行 B64 和 B129，将 `PATH_MERGE_FILTER` 透传
 | `assertion_failures` | 断言失败对应的完整输入列表，顺序与 `inputs` 相同。失败叶独立导出，完成路径计数只统计正常返回。 |
 | `reverse_region_ready` | 另用同一份 IR 逆序选择每次同时就绪的片段，两种就绪顺序均与写死的探针分组和逐输入结果比较。缺省关闭。 |
 | `merge_concrete_values` | 省略时使用执行器缺省值。内层不兼容和最少路径场景显式关闭，保留不同字符串造成的状态不兼容。 |
-| `report_native_checks` | 输出 recursive 和 flat 中指定源码行的原生 Z3 查询次数。填写从 1 开始的 `line` 和非负参考值 `count`。性能回归另行观测，查询次数和诊断完整度均只供参考。 |
+| `report_native_checks` | 精确核对 recursive 和 flat 中指定源码行的原生 Z3 查询次数。填写从 1 开始的 `line` 和期望次数 `count`。次数不符或缺少完整诊断即 FAIL。 |
 | `path_merge` | 逐项覆盖两套配置的标量选项。`enabled` 和 `strategy` 由运行模式指定。 |
 | `const_primops` | 原语名到 Isla 值字符串的表，写入顶层 `[const_primops]`。 |
 | `expected_outcomes` | 判据。按 `inputs` 顺序枚举全部可达输入，并写出 `values`、`accesses` 和终态。正常路径须返回 true。显式退出填 `terminal = "exit"`，断言失败填 `terminal = "assertion_failure"` 并登记 `assertion_failures`。未捕获异常用 `exception` 指定构造子和标量载荷。未初始化的寄存器用 `initialized = { R = false }`，此时省略其 `values` 值。 |
-| `long_merged` | 长跑配置可登记独立的完成路径数参考 `paths`。 |
+| `long_merged` | 可用 `paths` 覆盖长跑配置中两种合并模式的正常完成路径数。实测须精确相等。 |
 | `join_probes` | 判据。一次函数调用对应一个输入集合，每模式列出全部调用。详见下节。 |
 | `excluded_inputs` | 列出 Sail 前提明确排除的有限输入。运行器仍求解这些输入，执行可达时直接 FAIL。 |
 | `status`、`reason` | 默认 `ready`。标 `todo` 或 `xfail` 时填写原因。 |
@@ -101,7 +101,7 @@ property 使用 `--join-probe <函数>` 从交付的路径导出事件。每次�
 
 ### 判据和诊断
 
-有限场景的判据包括逐输入观测、`join_probes` 和 `.shape.kdl`。运行器对每种输入证明终态、数据和选定事件，并检查全部叶子守卫不重叠且覆盖场景合法输入域。`expect_paths_*`、交付叶数和内部计数供诊断。
+场景的判据包括正常完成路径数、逐输入观测、`join_probes`、`.shape.kdl` 和场景登记的其他期望。运行器对每种输入证明终态、数据和选定事件，并检查全部叶子守卫不重叠且覆盖场景合法输入域。
 
 已知探针差距按模式登记，可进一步指定配置和位宽。每项填写原因和已知的输入分组 `groups`。逐输入终态、数据、事件和调用次数须全部正确。若出现第三种分组，即使每个输入的调用次数仍然相同，该格也会 FAIL。
 
@@ -113,7 +113,13 @@ bitvector = 64
 checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次公共续接", groups = [[[0]], [[1]]] } }
 ```
 
-`expect_rejections`、`expect_root_rejections`、`expect_local_rejections`、`root_rejection`、`expect_prefix_rejection`和 `expect_merge_records` 是诊断参考。循环诊断保留 `loop_entries`、`round_guard`、`read_data_ite`、`decided_read_ite_refs`、`symbolic_loop_decisions` 和 `refutation_windows`。默认只记录这些诊断。场景可用嵌套数组为 `refutation_windows` 指定每个窗口历次访问的根数，运行器忽略窗口与访问的排列顺序，并核对重数。
+以下字段登记后均为判据。实际不符即 FAIL，错误会列出字段、期望和实际观测。
+
+- `expect_rejections` 按已登记的原因与站点等条件，精确核对去重后的拒绝次数。`expect_root_rejections` 核对被拒根区域总数，`expect_local_rejections` 核对内层拒绝的函数、PC、原因和重数。`root_rejection` 和 `expect_prefix_rejection` 核对指定的根区域拒绝和前缀固化。
+- `expect_merge_records` 按覆盖的输入集合和记录数精确核对正常完成路径，保留重数并忽略路径输出顺序。
+- `loop_entries` 精确核对所列调用的参数值和重数，符号值与带守卫值均记作 `symbolic`。`symbolic_loop_decisions` 和 `decided_read_ite_refs` 精确核对计数并要求完整观测。`read_data_ite` 核对读取地址、宽度、ITE 两臂和选择条件的等价性。
+- `round_guard` 精确核对轮次与各轮入口断言。可用 `shared_bits` 指定哪几位须共用一个布尔量。运行器精确核对该布尔量的定义，并用 Z3 证明投影后的守卫等价。
+- `refutation_windows` 用嵌套数组精确登记每个窗口历次访问的根数。比较忽略窗口与访问的排列顺序，保留重数。
 
 ## 形状规格
 
