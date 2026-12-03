@@ -206,6 +206,27 @@ impl<B> From<Event<B>> for crate::smt::Event<B> {
     }
 }
 
+impl<B: Clone> From<&crate::smt::Event<B>> for Event<B> {
+    fn from(value: &crate::smt::Event<B>) -> Self {
+        use crate::smt::Event as CoreEvent;
+        match value {
+            CoreEvent::Smt(def, attrs, source) => Self::Smt(def.into(), (*attrs).into(), *source),
+            CoreEvent::Assume(exp) => Self::Assume(exp.into()),
+            _ => value.clone().into(),
+        }
+    }
+}
+
+impl<B: Clone> From<&Event<B>> for crate::smt::Event<B> {
+    fn from(value: &Event<B>) -> Self {
+        match value {
+            Event::Smt(def, attrs, source) => Self::Smt(def.into(), attrs.clone().into(), *source),
+            Event::Assume(exp) => Self::Assume(exp.into()),
+            _ => value.clone().into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RegionPoint {
     Instruction(u64),

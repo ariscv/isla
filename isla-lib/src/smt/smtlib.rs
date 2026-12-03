@@ -157,7 +157,8 @@ pub enum FPRoundingBinary {
     Div,
 }
 
-#[derive(Debug)]
+pub(crate) mod tree;
+
 pub enum Exp<V> {
     Var(V),
     Bits(Vec<bool>),
@@ -212,6 +213,56 @@ pub enum Exp<V> {
     FPBinary(FPBinary, Box<Exp<V>>, Box<Exp<V>>),
     FPRoundingBinary(FPRoundingBinary, Box<Exp<V>>, Box<Exp<V>>, Box<Exp<V>>),
     FPfma(Box<Exp<V>>, Box<Exp<V>>, Box<Exp<V>>, Box<Exp<V>>),
+}
+
+impl<V: std::fmt::Debug> std::fmt::Debug for Exp<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use tree::{debug_tree, expression_variants, DebugField};
+
+        macro_rules! fields {
+            ([] $($tag:literal $variant:ident ($($field:ident: $ty:ty),*) [$($child:ident),*] $(($list:ident))?;)*) => {
+                debug_tree(self, f, |node, fields| match node {
+                    $(Self::$variant($($field,)* $($child,)* $($list,)?) => {
+                        $(fields.push(DebugField::Value($field));)*
+                        $(fields.push(DebugField::Node($child.as_ref()));)*
+                        $(fields.push(DebugField::List($list));)?
+                        stringify!($variant)
+                    })*
+                })
+            }
+        }
+
+        expression_variants!(fields [], V, Sym, EnumMember)
+    }
+}
+
+#[cfg(test)]
+mod debug_depth_tests {
+    use super::Exp;
+
+    #[test]
+    fn rec94_core_debug() {
+        let expr = (0..10_001).fold(Exp::<u32>::Bool(true), |node, _| Exp::Not(Box::new(node)));
+        assert_eq!(format!("{expr:?}"), "Not(".repeat(10_001) + "Bool(true)" + &")".repeat(10_001));
+    }
+
+    #[test]
+    #[allow(dead_code)]
+    fn rec94_core_shallow_debug() {
+        #[derive(Debug)]
+        enum Derived {
+            App(crate::smt::Sym, Vec<Derived>),
+            Not(Box<Derived>),
+            Var(u32),
+            Bool(bool),
+        }
+        let symbol = crate::smt::Sym::from_u32(7);
+        let derived = Derived::App(symbol, vec![Derived::Var(0x3a), Derived::Not(Box::new(Derived::Bool(true)))]);
+        let expr = Exp::App(symbol, vec![Exp::Var(0x3au32), Exp::Not(Box::new(Exp::Bool(true)))]);
+        assert_eq!(format!("{expr:?}"), format!("{derived:?}"));
+        assert_eq!(format!("{expr:#?}"), format!("{derived:#?}"));
+        assert_eq!(format!("{expr:04x?}"), format!("{derived:04x?}"));
+    }
 }
 
 #[allow(clippy::needless_range_loop)]
@@ -640,41 +691,9 @@ impl<V> Exp<V> {
     fn try_fold_resolving<'a, T, E>(
         &'a self,
         resolve: impl Fn(&'a Self) -> &'a Self,
-        mut finish: impl FnMut(&'a Self, std::vec::Drain<'_, T>) -> Result<T, E>,
+        finish: impl FnMut(&'a Self, std::vec::Drain<'_, T>) -> Result<T, E>,
     ) -> Result<T, E> {
-        enum Work<'a, V> {
-            Visit(&'a Exp<V>),
-            Finish(&'a Exp<V>, usize),
-        }
-        let mut pending = Vec::new();
-        let mut results = Vec::new();
-        let mut work = Work::Visit(self);
-        loop {
-            let (node, base) = match work {
-                Work::Visit(node) => {
-                    let node = resolve(node);
-                    let start = pending.len();
-                    node.for_each_child_rev(|child| pending.push(Work::Visit(child)));
-                    if pending.len() > start {
-                        // 将第一个子项换到当前工作项，父节点留在所有子项之后处理。
-                        let last = pending.pop().unwrap();
-                        pending.insert(start, Work::Finish(node, results.len()));
-                        work = last;
-                        continue;
-                    }
-                    (node, results.len())
-                }
-                Work::Finish(node, base) => (node, base),
-            };
-            let value = finish(node, results.drain(base..))?;
-            match pending.pop() {
-                Some(next) => {
-                    results.push(value);
-                    work = next;
-                }
-                None => return Ok(value),
-            }
-        }
+        tree::try_fold(self, resolve, |node, visit| node.for_each_child_rev(|child| visit.push(child)), finish)
     }
 
     pub fn map_var<'a, F, Err, V2>(&'a self, f: &mut F) -> Result<Exp<V2>, Err>

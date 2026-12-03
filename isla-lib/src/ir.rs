@@ -367,63 +367,84 @@ impl<B: BV> Val<B> {
     /// 用于将远端区域臂导回 A 的求解器。只改符号标识，不改变值的结构或位宽。
     pub fn remap_symbols(&self, remap: &crate::smt::SymRemap) -> Self {
         use Val::*;
-        match self {
-            Symbolic(symbol) => Symbolic(remap.get(*symbol)),
-            SymBits { data, len, cap } => SymBits { data: remap.get(*data), len: remap.get(*len), cap: *cap },
-            I64(value) => I64(*value),
-            I128(value) => I128(*value),
-            Bool(value) => Bool(*value),
-            Bits(value) => Bits(*value),
-            MixedBits(parts) => MixedBits(
-                parts
-                    .iter()
-                    .map(|part| match part {
-                        BitsSegment::Symbolic(symbol) => BitsSegment::Symbolic(remap.get(*symbol)),
-                        BitsSegment::Concrete(value) => BitsSegment::Concrete(*value),
-                    })
-                    .collect(),
-            ),
-            FormattedString(fmt, sym, width, len) => {
-                FormattedString(*fmt, remap.get(*sym), *width, len.map(|s| remap.get(s)))
-            }
-            StringConcat(parts) => StringConcat(Box::new((parts.0.remap_symbols(remap), parts.1.remap_symbols(remap)))),
-            String(value) => String(value.clone()),
-            Guarded(guard, values) => {
-                Guarded(remap.get(*guard), Box::new((values.0.remap_symbols(remap), values.1.remap_symbols(remap))))
-            }
-            Unit => Unit,
-            VectorPrefix { len, slots } => {
-                VectorPrefix { len: remap.get(*len), slots: slots.iter().map(|v| v.remap_symbols(remap)).collect() }
-            }
-            OverlayVector(vector) => OverlayVector(Box::new(crate::ir::OverlayVector {
-                published: None, // 导入臂使用新符号，在目的检查点重新展开。
-                uniform_base: vector.uniform_base,
-                base: Arc::new(vector.base.iter().map(|value| value.remap_symbols(remap)).collect()),
-                writes: vector
-                    .writes
-                    .iter()
-                    .map(|write| VectorWrite {
-                        index: match write.index {
-                            VectorIndex::Concrete(i) => VectorIndex::Concrete(i),
-                            VectorIndex::Symbolic(s) => VectorIndex::Symbolic(remap.get(s)),
-                        },
-                        guard: write.guard.map(|s| remap.get(s)),
-                        value: write.value.remap_symbols(remap),
-                    })
-                    .collect(),
-            })),
-            Vector(values) => Vector(values.iter().map(|value| value.remap_symbols(remap)).collect()),
-            List(values) => List(values.iter().map(|value| value.remap_symbols(remap)).collect()),
-            Enum(member) => Enum(*member),
-            Struct(values) => Struct(values.iter().map(|(name, value)| (*name, value.remap_symbols(remap))).collect()),
-            Ctor(name, value) => Ctor(*name, Box::new(value.remap_symbols(remap))),
-            SymbolicCtor(discriminant, values) => SymbolicCtor(
-                remap.get(*discriminant),
-                values.iter().map(|(name, value)| (*name, value.remap_symbols(remap))).collect(),
-            ),
-            Ref(name) => Ref(*name),
-            Poison => Poison,
-        }
+        crate::smt::smtlib::tree::try_fold(
+            self,
+            |node| node,
+            |node, visit| match node {
+                StringConcat(values) | Guarded(_, values) => {
+                    visit.push(&values.1);
+                    visit.push(&values.0);
+                }
+                Vector(values) | List(values) | VectorPrefix { slots: values, .. } => {
+                    values.iter().rev().for_each(|value| visit.push(value));
+                }
+                OverlayVector(vector) => {
+                    vector.writes.iter().rev().for_each(|write| visit.push(&write.value));
+                    vector.base.iter().rev().for_each(|value| visit.push(value));
+                }
+                // HashMap 的 keys 与 values 顺序一致，归并时从结果栈尾部取回对应值。
+                Struct(values) | SymbolicCtor(_, values) => values.values().for_each(|value| visit.push(value)),
+                Ctor(_, value) => visit.push(value),
+                _ => (),
+            },
+            |node, mut children| {
+                Ok::<_, std::convert::Infallible>(match node {
+                    Symbolic(symbol) => Symbolic(remap.get(*symbol)),
+                    SymBits { data, len, cap } => SymBits { data: remap.get(*data), len: remap.get(*len), cap: *cap },
+                    I64(value) => I64(*value),
+                    I128(value) => I128(*value),
+                    Bool(value) => Bool(*value),
+                    Bits(value) => Bits(*value),
+                    MixedBits(parts) => MixedBits(
+                        parts
+                            .iter()
+                            .map(|part| match part {
+                                BitsSegment::Symbolic(symbol) => BitsSegment::Symbolic(remap.get(*symbol)),
+                                BitsSegment::Concrete(value) => BitsSegment::Concrete(*value),
+                            })
+                            .collect(),
+                    ),
+                    FormattedString(fmt, sym, width, len) => {
+                        FormattedString(*fmt, remap.get(*sym), *width, len.map(|s| remap.get(s)))
+                    }
+                    StringConcat(_) => StringConcat(Box::new((children.next().unwrap(), children.next().unwrap()))),
+                    String(value) => String(value.clone()),
+                    Guarded(guard, _) => {
+                        Guarded(remap.get(*guard), Box::new((children.next().unwrap(), children.next().unwrap())))
+                    }
+                    Unit => Unit,
+                    VectorPrefix { len, .. } => VectorPrefix { len: remap.get(*len), slots: children.collect() },
+                    OverlayVector(vector) => OverlayVector(Box::new(crate::ir::OverlayVector {
+                        published: None, // 导入臂使用新符号，在目的检查点重新展开。
+                        uniform_base: vector.uniform_base,
+                        base: Arc::new(children.by_ref().take(vector.base.len()).collect()),
+                        writes: vector
+                            .writes
+                            .iter()
+                            .map(|write| VectorWrite {
+                                index: match write.index {
+                                    VectorIndex::Concrete(i) => VectorIndex::Concrete(i),
+                                    VectorIndex::Symbolic(s) => VectorIndex::Symbolic(remap.get(s)),
+                                },
+                                guard: write.guard.map(|s| remap.get(s)),
+                                value: children.next().unwrap(),
+                            })
+                            .collect(),
+                    })),
+                    Vector(_) => Vector(children.collect()),
+                    List(_) => List(children.collect()),
+                    Enum(member) => Enum(*member),
+                    Struct(values) => Struct(values.keys().copied().zip(children.rev()).collect()),
+                    Ctor(name, _) => Ctor(*name, Box::new(children.next().unwrap())),
+                    SymbolicCtor(discriminant, values) => {
+                        SymbolicCtor(remap.get(*discriminant), values.keys().copied().zip(children.rev()).collect())
+                    }
+                    Ref(name) => Ref(*name),
+                    Poison => Poison,
+                })
+            },
+        )
+        .unwrap()
     }
 
     pub fn parse_bits_literal(bits: String) -> Self {
