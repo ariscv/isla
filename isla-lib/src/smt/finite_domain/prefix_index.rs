@@ -262,7 +262,7 @@ impl<'ctx> PrefixIndex<'ctx> {
         self.symbols.contains_key(&sym)
     }
 
-    /// 在相同切片都排除了同一个非零值时，尝试把组内一部分输入置零以寻找见证。
+    /// 收集具有相同切片排除条件的输入，按声明顺序供独立见证查询试值。
     pub(in crate::smt) fn repeated_field_inputs(&self) -> Vec<Sym> {
         const MIN_GROUP: usize = 8;
         if self.rebindings != 0 || self.slice_exclusions.len() < MIN_GROUP {
@@ -281,9 +281,8 @@ impl<'ctx> PrefixIndex<'ctx> {
         if inputs.len() < MIN_GROUP {
             return Vec::new();
         }
-        // 保留最早的两个输入自由取值，覆盖相邻控制字段可以不同的情况。
         inputs.sort_unstable_by_key(|sym| sym.id);
-        inputs.split_off(2)
+        inputs
     }
 
     pub(in crate::smt) fn new(ctx: &'ctx Context) -> Self {

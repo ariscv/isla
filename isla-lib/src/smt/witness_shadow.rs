@@ -703,6 +703,121 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
+    fn check_field_witness(
+        &mut self,
+        bindings: &[(Ast<'ctx>, Ast<'ctx>)],
+        reduced: &Ast<'ctx>,
+        original: &Ast<'ctx>,
+        timeout_ms: u32,
+        purpose: &'static str,
+        info: SourceLoc,
+    ) -> Option<SmtResult> {
+        if reduced.get_bool_value() == Some(false) {
+            return None;
+        }
+        let fixed: Vec<_> = bindings.iter().map(|(word, value)| word.mk_eq(value)).collect();
+        let mut roots: Vec<_> = fixed.iter().map(|term| term.z3_ast).collect();
+        roots.push(reduced.z3_ast);
+        let query = self.query_from_assertions(&roots);
+        query.set_timeout_ms(timeout_ms);
+        let _scope = crate::executor::stats::region_progress::QueryScope::enter(purpose);
+        let result = timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, &[], info);
+        if crate::executor::program_control::stopping() {
+            return Some(Error(SmtError::ProgramStopped));
+        }
+        if !matches!(result, Ok(Z3_L_TRUE)) {
+            return None;
+        }
+        match self.install_verified_query_model(query.z3_solver, original) {
+            Ok(verified) => verified.then_some(Sat),
+            Err(error) => Some(Error(error)),
+        }
+    }
+
+    /// 小前提的模型只提供试值，完整字段约束和原始前提仍在交付前逐项核实。
+    fn small_premise_field_witness(
+        &mut self,
+        fields: &[(Ast<'ctx>, Ast<'ctx>)],
+        reduced: &Ast<'ctx>,
+        original: &Ast<'ctx>,
+        info: SourceLoc,
+    ) -> Option<SmtResult> {
+        if !reduced.rewrite_kind(DeclKind::AND) {
+            return None;
+        }
+        let mut pending = reduced.rewrite_args();
+        let mut small = Vec::new();
+        let mut omitted = false;
+        while let Some(term) = pending.pop() {
+            if crate::executor::program_control::stopping() {
+                return Some(Error(SmtError::ProgramStopped));
+            }
+            if term.rewrite_kind(DeclKind::AND) {
+                pending.extend(term.rewrite_args());
+            } else if unsafe { self.bounded_ast_nodes(vec![term.z3_ast], 17).1 } {
+                omitted = true;
+            } else {
+                small.push(term.z3_ast);
+            }
+        }
+        if !omitted || small.is_empty() {
+            return None;
+        }
+        let mut pending = vec![reduced.clone()];
+        let mut seen = HashSet::new();
+        let divisor = loop {
+            let term = pending.pop()?;
+            if !seen.insert(term.z3_ast) {
+                continue;
+            }
+            if crate::executor::program_control::stopping() {
+                return Some(Error(SmtError::ProgramStopped));
+            }
+            if seen.len() > 8192 {
+                return None;
+            }
+            if let Some((_, divisor)) = term.divisibility_operands() {
+                if !unsafe { Z3_is_numeral_ast(self.ctx.z3_ctx, divisor.z3_ast) } {
+                    break divisor;
+                }
+            }
+            if term.rewrite_decl_kind().is_some() {
+                pending.extend(term.rewrite_args());
+            }
+        };
+        let query = self.query_from_assertions(&small);
+        query.set_timeout_ms(250);
+        let result = {
+            let _scope = crate::executor::stats::region_progress::QueryScope::enter("divisor_witness_small_premises");
+            timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, &[], info)
+        };
+        if crate::executor::program_control::stopping() {
+            return Some(Error(SmtError::ProgramStopped));
+        }
+        if !matches!(result, Ok(Z3_L_TRUE)) {
+            return None;
+        }
+        let z3 = self.ctx.z3_ctx;
+        let value = unsafe {
+            let model = Z3_solver_get_model(z3, query.z3_solver);
+            assert!(!model.is_null(), "小前提可满足时必须有模型");
+            let mut value = std::ptr::null_mut();
+            match z3_timeout::program_call(z3, || Z3_model_eval(z3, model, divisor.z3_ast, true, &mut value)) {
+                Some(true) if Z3_is_numeral_ast(z3, value) => owned_ast(self.ctx, value),
+                Some(_) => return None,
+                None => return Some(Error(SmtError::ProgramStopped)),
+            }
+        };
+        drop(query);
+        let extra = [(divisor, value)];
+        let Some(focus) = reduced.substitute_and_simplify(&extra) else {
+            return Some(Error(SmtError::ProgramStopped));
+        };
+        let mut bindings = fields.to_vec();
+        bindings.extend(extra);
+        self.check_field_witness(&bindings, &focus, original, 3_000, "divisor_witness_completion", info)
+    }
+
     /// 以重复字段的一组试值构造子问题。只有完整前提与目标都验真的模型可以交付。
     pub(super) fn repeated_field_witness(
         &mut self,
@@ -729,41 +844,41 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 (word, zero)
             })
             .collect();
-        let (from, to): (Vec<_>, Vec<_>) = bindings.iter().map(|(word, zero)| (word.z3_ast, zero.z3_ast)).unzip();
-        let Some(reduced_goal) = goal.substitute_many(&from, &to) else { return Some(Error(SmtError::ProgramStopped)) };
-        if goal.z3_ast == reduced_goal.z3_ast || reduced_goal.get_bool_value() == Some(false) {
-            return None;
+        // 先消除整组字段。需要不同字段值的路径仍可让最早的两个输入自由取值。
+        // 两个时限只用于寻找见证，受限子问题无解时继续完整认证。
+        let mut original = None;
+        for (trial, timeout_ms, purpose) in [
+            (bindings.as_slice(), 4_000, "repeated_field_zero_witness"),
+            (&bindings[2..], 15_000, "repeated_field_witness"),
+        ] {
+            let (from, to): (Vec<_>, Vec<_>) = trial.iter().map(|(word, value)| (word.z3_ast, value.z3_ast)).unzip();
+            let Some(reduced_goal) = goal.substitute_many(&from, &to) else {
+                return Some(Error(SmtError::ProgramStopped));
+            };
+            if goal.z3_ast == reduced_goal.z3_ast || reduced_goal.get_bool_value() == Some(false) {
+                continue;
+            }
+            let ctx = self.ctx.z3_ctx;
+            let original = original.get_or_insert_with(|| {
+                let (complete, _) = self.region_query_complete(assumptions, false);
+                unsafe { owned_ast(self.ctx, Z3_mk_and(ctx, complete.len().try_into().unwrap(), complete.as_ptr())) }
+            });
+            let Some(reduced) = original.substitute_and_simplify(trial) else {
+                return Some(Error(SmtError::ProgramStopped));
+            };
+            if reduced.get_bool_value() == Some(false) {
+                continue;
+            }
+            if trial.len() == bindings.len() {
+                if let Some(result) = self.small_premise_field_witness(trial, &reduced, original, info) {
+                    return Some(result);
+                }
+            }
+            if let Some(result) = self.check_field_witness(trial, &reduced, original, timeout_ms, purpose, info) {
+                return Some(result);
+            }
         }
-
-        let (complete, _) = self.region_query_complete(assumptions, false);
-        let ctx = self.ctx.z3_ctx;
-        let original = unsafe {
-            witness_shadow::owned_ast(self.ctx, Z3_mk_and(ctx, complete.len().try_into().unwrap(), complete.as_ptr()))
-        };
-        let Some(reduced) = original.substitute_and_simplify(&bindings) else {
-            return Some(Error(SmtError::ProgramStopped));
-        };
-        if reduced.get_bool_value() == Some(false) {
-            return None;
-        }
-        let fixed: Vec<_> = bindings.iter().map(|(word, value)| word.mk_eq(value)).collect();
-        let mut roots: Vec<_> = fixed.iter().map(|term| term.z3_ast).collect();
-        roots.push(reduced.z3_ast);
-        let query = self.query_from_assertions(&roots);
-        // 时间盒只作用于寻找见证的子问题。未找到见证时，原可达性查询仍检查全部输入。
-        query.set_timeout_ms(15_000);
-        let _scope = crate::executor::stats::region_progress::QueryScope::enter("repeated_field_witness");
-        let result = timeout_Z3_solver_check_assumptions(ctx, query.z3_solver, &[], info);
-        if crate::executor::program_control::stopping() {
-            return Some(Error(SmtError::ProgramStopped));
-        }
-        if !matches!(result, Ok(Z3_L_TRUE)) {
-            return None;
-        }
-        match self.install_verified_query_model(query.z3_solver, &original) {
-            Ok(verified) => verified.then_some(Sat),
-            Err(error) => Some(Error(error)),
-        }
+        None
     }
 
     pub(super) fn depth0_probe(
