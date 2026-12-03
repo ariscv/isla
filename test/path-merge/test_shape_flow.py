@@ -3,6 +3,8 @@ import unittest
 
 from shape_flow import Graph, Node, reconstruct
 from shape_graph import flatten_same_site, terminal_site
+from shape_expectations import InputGuards
+from shape_observation import build_tree, prepare
 
 
 def graph(spec):
@@ -11,6 +13,21 @@ def graph(spec):
 
 
 class StructureTests(unittest.TestCase):
+    def test_delivered_leaf_keeps_original_solver_terms(self):
+        trace = [
+            {"id": 0, "kind": "entry", "pc": 0, "function": "prop", "depth": 0, "parents": [None, None]},
+            {"id": 1, "kind": "end", "pc": 1, "function": "prop", "depth": 0, "parents": [0, None]},
+        ]
+        path = {"control_events": trace, "return_value": "choice",
+                "register_values": {"path_x": "x", "R": "other"},
+                "guard_smtlib": "(assert (= x #b1))"}
+        reached = ((1,),)
+        cell = prepare([path], [reached], {(1,): {}}, lambda *_: {})
+        guards = InputGuards({"path_x": 1}, [(0,), (1,)])
+        leaf, = build_tree(cell, {}, guards, [path], ["R"])
+        self.assertEqual([fact.args for fact in leaf.children], [("(= path_x #b1)",), ("choice",), ("R", "other")])
+        self.assertEqual(leaf.evidence.smtlib, "(assert (= x #b1))\n(define-fun path_x () (_ BitVec 1) x)")
+
     def test_diamond(self):
         actual = graph([
             ("entry", "prop:0", (), None),

@@ -1420,7 +1420,7 @@ def run_scene(scene, source, binaries, plugin, directory, seconds, *, shape_chec
 
 def verify_shapes(scene, source, directory, records, seconds, bless):
     from shape_expectations import Comparison, ShapeError, events, parse, render_file, select_mode, verify_labels
-    from shape_observation import build_tree, prepare, render_cells, select_edges
+    from shape_observation import build_tree, draft_tree, prepare, render_cells, select_edges
 
     target = source.with_suffix(".shape.kdl")
     allowed = tuple(dict.fromkeys((scene["observe"], *scene["registers"])))
@@ -1437,7 +1437,11 @@ def verify_shapes(scene, source, directory, records, seconds, bless):
     if not bless:
         try:
             modes, observe = parse(target.read_text(encoding="utf-8"), scene["id"])
-            require(set(observe) <= set(allowed), "形状 observe 包含未在场景登记的寄存器")
+            expected_registers = set(allowed)
+            observed_registers = set(observe)
+            require(observed_registers == expected_registers,
+                    f"形状 observe 须等于场景登记的寄存器，缺少 {sorted(expected_registers - observed_registers)}，"
+                    f"多出 {sorted(observed_registers - expected_registers)}")
             verify_labels(modes, actual_source)
         except (CheckError, OSError, ShapeError) as error:
             for cell in all_results:
@@ -1474,16 +1478,22 @@ def verify_shapes(scene, source, directory, records, seconds, bless):
         width, profile, mode = key
         try:
             require(key not in malformed, malformed.get(key))
-            actual = build_tree(cell, labels, scene["inputs"], all_results[key].observations[0], observe)
+            result = all_results[key]
+            actual = build_tree(cell, labels, comparison.guards, result.shape_capture[0], observe)
             if bless:
                 # 逐输入终态、值、事件、探针及登记缺口已由原有判定核对。
                 joins = [node for node in events(actual) if node.kind == "join"]
-                normal_inputs = sum("终态" not in outcome for outcome in all_results[key].observations[0].values())
+                outcomes = result.observations[0]
+                normal_inputs = sum("终态" not in outcome for outcome in outcomes.values())
                 require(mode == "off" or not scene["must_merge"] or normal_inputs <= 1 or joins,
                         f"必须合并但没有实际汇合，{scene['must_merge']}")
                 require(mode != "off" or not joins, "关闭合并时出现实际汇合")
-                other = generated.setdefault((profile, mode), actual)
-                comparison.check(other, actual, f"mode {mode} 的共用位宽期望")
+                key_mode = profile, mode
+                expected = generated.get(key_mode)
+                if expected is None:
+                    expected = draft_tree(actual, comparison.guards, outcomes)
+                comparison.check(expected, actual, f"mode {mode} 的共用位宽期望")
+                generated[key_mode] = expected
             else:
                 expected, context = select_mode(modes, profile, mode)
                 comparison.check(expected, actual, context)

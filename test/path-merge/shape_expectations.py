@@ -14,9 +14,19 @@ class ShapeError(ValueError):
     """形状格式或语义不符。"""
 
 
+class LeafProofError(ValueError):
+    """叶子证明未完成，不能通过其他臂的配对消解。"""
+
+
 def check(condition, message):
     if not condition:
         raise ShapeError(message)
+
+
+@dataclass(frozen=True)
+class LeafEvidence:
+    smtlib: str
+    reachable: frozenset[tuple[int, ...]]
 
 
 @dataclass(frozen=True)
@@ -26,6 +36,7 @@ class Shape:
     props: tuple[tuple[str, str], ...] = ()
     children: tuple = ()
     domain: str | None = field(default=None, compare=False)
+    evidence: LeafEvidence | None = field(default=None, compare=False)
 
     def property(self, name):
         return dict(self.props)[name]
@@ -252,20 +263,18 @@ class Comparison:
         self.names = tuple(inputs)
         self.base = "\n".join(f"(declare-const {name} (_ BitVec {width}))" for name, width in inputs.items())
         whole = product(*(range(1 << width) for width in inputs.values()))
-        self.domain = InputGuards(inputs, whole).condition(domain)
+        self.guards = InputGuards(inputs, whole)
+        self.domain = self.guards.condition(domain)
         self.seconds = seconds
         self.replay = replay
         self.query = query
         self.equivalence = equivalence
 
-    def difference(self, expected, actual, within, *, predicate=True):
+    def difference(self, expected, actual, within):
         if expected == actual:
             return None
         guard = self.base + f"\n(assert {within})"
-        if predicate:
-            answer = self.equivalence(guard, actual, expected, self.seconds)
-        else:
-            answer = self.replay(guard, self.query(f"(distinct {expected} {actual})"), self.seconds)
+        answer = self.equivalence(guard, actual, expected, self.seconds)
         check(answer in {"sat", "unsat"}, f"Z3 等价检查没有结论 {answer}")
         if answer == "unsat":
             return None
@@ -274,6 +283,59 @@ class Comparison:
         witness = self.replay(
             guard, self.query(f"(distinct {expected} {actual})", f"(get-value ({' '.join(self.names)}))"), self.seconds)
         return " ".join(witness.splitlines()[1:])
+
+    def leaf_witness(self, smtlib, condition, terms):
+        names = tuple(dict.fromkeys((*self.names, *terms)))
+        if not names:
+            return "无符号输入"
+        response = self.replay(smtlib, self.query(condition, f"(get-value ({' '.join(names)}))"), self.seconds)
+        lines = response.splitlines()
+        if not lines or lines[0] != "sat" or len(lines) < 2:
+            raise LeafProofError(f"Z3 未给出叶子反例 {response}")
+        return " ".join(lines[1:])
+
+    def compare_leaf(self, expected, actual, context):
+        expected_facts = {(fact.kind, *fact.args[:-1]): fact.args[-1] for fact in expected.children}
+        actual_facts = {(fact.kind, *fact.args[:-1]): fact.args[-1] for fact in actual.children}
+        extra = actual_facts.keys() - expected_facts.keys()
+        missing = expected_facts.keys() - actual_facts.keys()
+        check(not extra and not missing,
+              f"{context} 的叶子事实不全，期望缺少且实际多出 {sorted(extra)}，实际缺少 {sorted(missing)}")
+
+        evidence = actual.evidence
+        assert evidence is not None, "实际叶子必须关联交付路径的 SMT 守卫"
+        guard = ("guard",)
+        expected_guard, projected_guard = expected_facts[guard], actual_facts[guard]
+        # 逆向检查在独立的输入域内进行，包含执行确实排除的输入。
+        outside = f"(and {expected_guard} (not {projected_guard}))"
+        # 单独检查期望值只引用场景输入，防止引用求解器内部的自由符号。
+        terms = [term for key, term in expected_facts.items() if key != guard]
+        declarations = "".join(f"\n(assert (= {term} {term}))" for term in terms)
+        verdict = self.replay(self.base + declarations, self.query(outside), self.seconds)
+        if verdict not in {"sat", "unsat"}:
+            raise LeafProofError(f"{context} > guard 的覆盖证明没有结论 {verdict}")
+        if verdict == "sat":
+            witness = self.leaf_witness(self.base, outside, ())
+            raise ShapeError(f"{context} > guard 期望覆盖实际不可达的输入，反例 {witness}")
+
+        # 正向守卫检查和值等价检查都保留交付路径上的所有符号与约束。
+        obligations = [(guard, f"(not {expected_guard})", ())]
+        for key, term in expected_facts.items():
+            if key != guard:
+                values = term, actual_facts[key]
+                obligations.append((key, f"(distinct {' '.join(values)})", values))
+        requests = "".join(self.query(predicate) for _, predicate, _ in obligations)
+        responses = self.replay(evidence.smtlib, requests, self.seconds).splitlines()
+        if len(responses) != len(obligations):
+            raise LeafProofError(f"{context} 的叶子证明输出不完整 {responses}")
+        for (key, predicate, values), answer in zip(obligations, responses, strict=True):
+            if answer not in {"sat", "unsat"}:
+                raise LeafProofError(f"{context} > {' '.join(key)} 的等价证明没有结论 {answer}")
+        for (key, predicate, values), answer in zip(obligations, responses, strict=True):
+            if answer == "sat":
+                witness = self.leaf_witness(evidence.smtlib, predicate, values)
+                raise ShapeError(f"{context} > {' '.join(key)} 期望 {expected_facts[key]}，"
+                                 f"实际 {actual_facts[key]}，反例 {witness}")
 
     def compare_blocks(self, expected, actual, context, within):
         for left, right in zip(expected, actual):
@@ -284,16 +346,7 @@ class Comparison:
             if left.kind in {"fork", "join"}:
                 self.compare_arms(left.children, right.children, place, right.domain or within)
             elif left.kind == "leaf":
-                observed = {(fact.kind, fact.args[:-1]): fact.args[-1] for fact in right.children}
-                for fact in left.children:
-                    key = fact.kind, fact.args[:-1]
-                    check(key in observed, f"{place} 缺少 {fact.kind} {' '.join(fact.args[:-1])}")
-                    predicate = fact.kind == "guard"
-                    domain = self.domain if predicate else smt_and((within, observed["guard", ()]))
-                    other = observed[key]
-                    witness = self.difference(fact.args[-1], other, domain, predicate=predicate)
-                    check(witness is None, f"{place} > {fact.kind} {' '.join(fact.args[:-1])} "
-                          f"期望 {fact.args[-1]}，实际 {other}，反例 {witness}")
+                self.compare_leaf(left, right, place)
             else:
                 self.compare_blocks(left.children, right.children, place, within)
         if len(expected) != len(actual):

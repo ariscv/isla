@@ -1,9 +1,10 @@
-"""用实际来边、守卫重放和逐输入观测构造形状。"""
+"""用交付路径的控制边和符号事实构造形状。"""
 
 from collections import Counter, defaultdict
+from dataclasses import replace
 import re
 
-from shape_expectations import InputGuards, POSITION, Shape, ShapeError, check, smt_or, source_labels
+from shape_expectations import LeafEvidence, POSITION, Shape, ShapeError, check, smt_or, source_labels
 from shape_flow import Edge, Reconstructor
 from shape_graph import control_graph
 
@@ -149,9 +150,8 @@ def render_cells(cells, source, *, generate):
     return mapping, "".join(lines), malformed
 
 
-def build_tree(cell, labels, inputs, outcomes, observe):
+def build_tree(cell, labels, guards, paths, observe):
     graph, tree, edges = cell
-    guards = InputGuards(inputs, outcomes)
 
     def guard_set(coordinates):
         return set().union(*(edges[Edge(*edge)] for edge in coordinates))
@@ -178,6 +178,7 @@ def build_tree(cell, labels, inputs, outcomes, observe):
         props = [("at", at)]
         children = ()
         domain = None
+        evidence = None
         if kind == "fork":
             incoming = edges[Edge(actual.id, 0)]
             arm_sets = [guard_set((arm["edge"],)) for arm in data["arms"]]
@@ -200,19 +201,42 @@ def build_tree(cell, labels, inputs, outcomes, observe):
                 for group, current in zip(data["groups"], group_sets, strict=True)
             ), key=lambda child: child.args))
         elif kind == "leaf":
-            terminal = TERMINAL.get(outcomes[min(edges[Edge(actual.id, 0)])].get("终态"))
+            path = paths[actual.detail["path_index"]]
+            terminal = TERMINAL[path.get("terminal")]
             props.append(("kind", terminal))
-            reached = edges[Edge(actual.id, 0)]
+            reached = frozenset(edges[Edge(actual.id, 0)])
+            registers = path["register_values"]
+            # 绑定路径已导出的输入寄存器项。求解器的其他符号保留原名和原约束。
+            aliases = "".join(f"\n(define-fun {name} () (_ BitVec {width}) {registers[name]})"
+                              for name, width in guards.inputs if registers[name] != name)
+            evidence = LeafEvidence(path["guard_smtlib"] + aliases, reached)
             facts = [Shape("guard", (guards.condition(reached),))]
             if terminal == "normal":
-                facts.append(Shape("return", (guards.value({values: outcomes[values]["值"]["prop"] for values in reached}),)))
+                facts.append(Shape("return", (path["return_value"],)))
             for name in observe:
-                if all(name in outcomes[values]["值"] for values in reached):
-                    term = guards.value({values: outcomes[values]["值"][name] for values in reached})
-                    facts.append(Shape("reg", (name, term)))
+                if name in registers:
+                    facts.append(Shape("reg", (name, registers[name])))
             children = tuple(facts)
         elif "children" in data:
             children = tuple(map(convert, data["children"]))
-        return Shape(kind, (annotate(actual),), tuple(props), children, domain)
+        return Shape(kind, (annotate(actual),), tuple(props), children, domain, evidence)
+
+    return tuple(map(convert, tree))
+
+
+def draft_tree(tree, guards, outcomes):
+    """为 bless 拟合可读的输入表达式，写入前仍须与原符号叶子证明等价。"""
+    def convert(node):
+        if node.kind != "leaf":
+            return replace(node, children=tuple(map(convert, node.children)))
+        parts = []
+        for fact in node.children:
+            if fact.kind == "guard":
+                parts.append(fact)
+            else:
+                name = "prop" if fact.kind == "return" else fact.args[0]
+                samples = {values: outcomes[values]["值"][name] for values in node.evidence.reachable}
+                parts.append(replace(fact, args=(*fact.args[:-1], guards.value(samples))))
+        return replace(node, children=tuple(parts), evidence=None)
 
     return tuple(map(convert, tree))

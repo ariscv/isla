@@ -7,6 +7,7 @@ import tempfile
 import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,6 +18,16 @@ from run_scenarios import (CheckError, DEFAULTS, ModeResult, config_text, count_
 
 
 class ShapeExpectations(unittest.TestCase):
+    @staticmethod
+    def symbolic_leaves(nodes, smtlib, reachable):
+        from shape_expectations import LeafEvidence
+
+        return tuple(
+            replace(node, evidence=LeafEvidence(smtlib, frozenset(reachable))) if node.kind == "leaf"
+            else replace(node, children=ShapeExpectations.symbolic_leaves(node.children, smtlib, reachable))
+            for node in nodes
+        )
+
     def test_kdl2_and_grouped_continuation(self):
         from shape_expectations import parse
         modes, observe = parse("""shape diamond
@@ -69,9 +80,11 @@ mode merged {
             modes, _ = parse(prefix + f'arm "{first}"; arm "{second}";' + suffix, "diamond")
             return modes["default", "merged"]
         compare = Comparison({"path_x": 1}, [(0,), (1,)], 5, replay, query, equivalence)
-        compare.check(tree(a, b), tree("(not (= path_x #b0))", a), "mode merged")
+        def observed(first, second):
+            return self.symbolic_leaves(tree(first, second), compare.base, [(0,), (1,)])
+        compare.check(tree(a, b), observed("(not (= path_x #b0))", a), "mode merged")
         with self.assertRaisesRegex(ShapeError, r"mode merged > fork pick.*path_x"):
-            compare.check(tree(a, b), tree(a, "true"), "mode merged")
+            compare.check(tree(a, b), observed(a, "true"), "mode merged")
 
     def test_shape_mismatch_fails_the_cell_without_rewriting_the_file(self):
         from run_scenarios import verify_shapes
@@ -110,7 +123,81 @@ mode merged {
                         f'join resume at="prop:end"; {leaf}; }}')
             return parse(contents, "diamond")[0]["default", "merged"]
         compare = Comparison({}, [()], 5, replay, query, equivalence)
-        compare.check(tree(left, right), tree(right, left), "mode merged")
+        compare.check(tree(left, right), self.symbolic_leaves(tree(right, left), compare.base, [()]), "mode merged")
+
+    def verify_leaf(self, *, guard="true", observe="out_value", facts='reg out_value "#b0";',
+                    registers=(), actual_registers=None, actual_return="true", reachable=((0,), (1,)),
+                    constraints="", replay_override=None):
+        from run_scenarios import verify_shapes
+
+        scene = {**DEFAULTS, "id": "diamond", "inputs": {"path_x": 1}, "registers": registers,
+                 "excluded_inputs": [values for values in ((0,), (1,)) if values not in reachable]}
+        observed = path("(declare-const variable (_ BitVec 1))\n" + constraints)
+        observed["return_value"] = actual_return
+        observed["register_values"] = {"path_x": "x", **(actual_registers or {"out_value": "#b0"})}
+        observed["control_events"] = [
+            {"id": 0, "kind": "entry", "pc": 0, "function": "prop", "depth": 0, "parents": [None, None]},
+            {"id": 1, "kind": "end", "pc": 1, "function": "prop", "depth": 0, "parents": [0, None]},
+        ]
+        sampled = {"prop": "true", "out_value": "#b0", **dict.fromkeys(registers, "#b0")}
+        outcomes = {values: {"值": sampled} for values in reachable}
+        result = ModeResult(status="PASS", observations=(outcomes, []), shape_capture=([observed], [reachable]))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "diamond.sail"
+            source.write_text("function prop() -> bool = true\n")
+            source.with_suffix(".shape.kdl").write_text(
+                f'shape diamond; observe {observe}; mode off {{ leaf done kind=normal at="prop:end" {{ '
+                f'guard "{guard}"; return "true"; {facts} }}; }}')
+            records = [(scene, "B64", "default", {"off": result})]
+            if replay_override is None:
+                verify_shapes(scene, source, root, records, 5, False)
+            else:
+                with patch("run_scenarios.replay", side_effect=replay_override):
+                    verify_shapes(scene, source, root, records, 5, False)
+        return result
+
+    def test_symbolic_leaf_values_must_be_equal_for_all_models(self):
+        cases = (("reg out_value", {"actual_registers": {"out_value": "variable"}}),
+                 ("return", {"actual_return": "(= variable #b0)"}))
+        for fact, kwargs in cases:
+            with self.subTest(fact=fact):
+                result = self.verify_leaf(**kwargs)
+                self.assertEqual(result.status, "FAIL")
+                self.assertRegex(result.errors[0], f"{fact}.*反例.*variable")
+
+    def test_leaf_requires_every_available_observed_register(self):
+        result = self.verify_leaf(facts="")
+        self.assertEqual(result.status, "FAIL")
+        self.assertRegex(result.errors[0], "期望缺少.*out_value")
+
+    def test_observe_must_include_every_configured_register(self):
+        result = self.verify_leaf(registers=("R",), actual_registers={"out_value": "#b0", "R": "#b0"})
+        self.assertEqual(result.status, "FAIL")
+        self.assertRegex(result.errors[0], "observe.*缺少.*R")
+
+    def test_extra_actual_leaf_fact_is_a_failure(self):
+        result = self.verify_leaf(observe="out_value R", registers=("R",),
+                                  actual_registers={"out_value": "#b0", "R": "#b0"})
+        self.assertEqual(result.status, "FAIL")
+        self.assertRegex(result.errors[0], "实际多出.*R")
+
+    def test_leaf_guard_rejects_one_extra_or_missing_input_with_counterexample(self):
+        for guard, reachable, constraints, counterexample in (
+            ("true", ((1,),), "(assert (= x #b1))", "#b0"),
+            ("(= path_x #b1)", ((0,), (1,)), "", "#b0"),
+        ):
+            with self.subTest(guard=guard):
+                result = self.verify_leaf(guard=guard, reachable=reachable, constraints=constraints)
+                self.assertEqual(result.status, "FAIL")
+                self.assertRegex(result.errors[0], f"guard.*反例.*path_x {counterexample}")
+
+    def test_leaf_proof_unknown_or_timeout_is_a_failure(self):
+        for reply in ("unknown", CheckError("Z3 执行失败（超时）")):
+            with self.subTest(reply=reply):
+                result = self.verify_leaf(replay_override=[reply])
+                self.assertEqual(result.status, "FAIL")
+                self.assertRegex(result.errors[0], "unknown|超时")
 
 
 def memory_read(data, guard, address="#x10"):
