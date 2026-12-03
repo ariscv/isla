@@ -902,14 +902,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let stage1 = super::scalar::enabled();
             // 先化简前件，互斥臂留下的整条断言无需翻译。兼容其它投影入口的原式缓存。
             let ordinary = prefix.ordinary_assertion_count();
-            let mut cache = stage1.then(|| prefix.index.projection.borrow_mut());
-            if let Some(cache) = &mut cache {
-                prefix.translate_projection_guards(self, cache);
+            if stage1 {
+                prefix.translate_projection_guards(self, &mut prefix.index.projection.borrow_mut());
             }
-            let mut active = (self.region_queries_deferred() && !self.transaction_conditions.is_empty())
-                .then(|| prefix.index.arm_facts.borrow_mut());
-            if let Some(active) = &mut active {
-                active.update_guards(self, prefix);
+            let has_arm_guards = self.region_queries_deferred() && !self.transaction_conditions.is_empty();
+            if has_arm_guards {
+                prefix.index.arm_facts.borrow_mut().update_guards(self, prefix);
             }
             // 此入口仅以 Unsat 排除候选，局部前提仍有解时返回未证成。
             // 精确枚举继续使用完整前缀。保留原下标以复用同一断言的翻译缓存。
@@ -924,40 +922,37 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     serde_json::json!({"kind":"loop_refutation_roots", "window":start, "count":ordinary - start})
                 );
             }
-            let facts: Vec<_> = (0..ordinary - start)
-                .map(|index| (index, prefix.ordinary_assertion(ordinary - 1 - index)))
-                .chain(self.transaction_conditions.iter().enumerate().map(|(i, guard)| (ordinary + i, guard)))
-                .filter_map(|(index, exp)| {
-                    let is_guard = index >= ordinary;
-                    let reduced = match active.as_mut().filter(|_| !is_guard) {
-                        Some(active) => active.guarded_assertion(exp, prefix),
-                        None => Cow::Borrowed(exp),
-                    };
-                    if matches!(reduced.as_ref(), Exp::Bool(true)) {
-                        return None;
-                    }
-                    let ast = match (&mut cache, &reduced) {
-                        (Some(cache), Cow::Borrowed(_)) if is_guard => {
-                            prefix.index.asts.get(cache.guards[index - ordinary])
-                        }
-                        (Some(cache), Cow::Borrowed(_)) => prefix.projection_assertion(self, cache, index, exp),
-                        _ => self.translate_exp(reduced.as_ref()),
-                    };
-                    Some((reduced, ast, is_guard))
-                })
-                .collect();
-            drop(active);
-            drop(cache);
             let mut dependencies =
                 rewrites::InputDependencies::new(reachable.iter().map(|&i| (i, graph.state.inputs[i].anchor.z3_ast)));
-            // 原始定义也可能含有被 Z3 化简消去的锚点，须同时检查两个表达式图。
             let mut source_dependencies = None;
-            let mut relevant_facts = Vec::new();
-            for (exp, ast, is_guard) in &facts {
-                let exp = exp.as_ref();
-                let is_guard = *is_guard;
+            let mut prepare = |index: usize, dependencies: &mut rewrites::InputDependencies| {
+                let is_guard = index >= ordinary;
+                let exp = if is_guard {
+                    &self.transaction_conditions[index - ordinary]
+                } else {
+                    prefix.ordinary_assertion(ordinary - 1 - index)
+                };
+                let reduced = if !is_guard && has_arm_guards {
+                    prefix.index.arm_facts.borrow_mut().guarded_assertion(exp, prefix)
+                } else {
+                    Cow::Borrowed(exp)
+                };
+                if matches!(reduced.as_ref(), Exp::Bool(true)) {
+                    return None;
+                }
+                let ast = if stage1 && matches!(reduced, Cow::Borrowed(_)) {
+                    let mut cache = prefix.index.projection.borrow_mut();
+                    if is_guard {
+                        prefix.index.asts.get(cache.guards[index - ordinary])
+                    } else {
+                        prefix.projection_assertion(self, &mut cache, index, exp)
+                    }
+                } else {
+                    self.translate_exp(reduced.as_ref())
+                };
                 let mask = dependencies.mask(ast.z3_ast, ast.ctx.z3_ctx)?;
-                let inputs = direct_inputs(exp);
+                let inputs = direct_inputs(reduced.as_ref());
+                // 原生化简可能消去了输入，原始定义的依赖也参与判定。
                 let depends = !stage1
                     || mask != 0
                     || inputs.iter().any(|sym| {
@@ -969,22 +964,34 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             })
                             .contains(sym)
                     });
-                if !depends && !batch_refutation {
-                    match prefix.index.rewrites.for_assertion(is_guard).simplified(ast.clone()).0 {
-                        Some(true) => continue,
-                        Some(false) => return Some(true),
-                        None => (),
-                    }
-                }
-                relevant_facts.push((exp, inputs, ast, mask, depends, is_guard));
-            }
-            // 普通断言原本按从新到旧排列。只在批量布尔反证中提前访问活动守卫。
-            let guard_start = if batch_refutation {
-                relevant_facts.partition_point(|(_, _, _, _, _, is_guard)| !is_guard)
-            } else {
-                relevant_facts.len()
+                Some((reduced, inputs, ast, mask, depends))
             };
-            let (ordinary_facts, active_guards) = relevant_facts.split_at(guard_start);
+            let mut facts = Vec::new();
+            let guard_count = self.transaction_conditions.len();
+            for index in (0..ordinary - start).chain(ordinary..ordinary + guard_count) {
+                let entry = std::cell::OnceCell::new();
+                if !batch_refutation {
+                    let Some((exp, inputs, ast, mask, depends)) = prepare(index, &mut dependencies) else {
+                        if stopping() {
+                            return None;
+                        }
+                        continue;
+                    };
+                    if !depends {
+                        match prefix.index.rewrites.for_assertion(index >= ordinary).simplified(ast.clone()).0 {
+                            Some(true) => continue,
+                            Some(false) => return Some(true),
+                            None => (),
+                        }
+                    }
+                    entry.get_or_init(|| Some((exp, inputs, ast, mask, depends)));
+                }
+                facts.push((index, entry));
+            }
+            // 反证先读活动守卫。每条普通断言只在有候选抵达时才翻译并计算依赖。
+            if batch_refutation {
+                facts.rotate_right(guard_count);
+            }
             let mut negative_atoms = Vec::new();
             let mut literals = HashMap::new();
             for sym in prefix.bool_symbols().filter(|_| !batch_refutation) {
@@ -1055,11 +1062,20 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let mut reuse_witness = self.has_stashed_model() && bindings.is_empty();
                 let mut possible = true;
                 let mut guard_and_binding_residuals = Vec::new();
-                let assertions =
-                    active_guards.iter().chain(ordinary_facts).map(|(exp, inputs, ast, mask, depends, is_guard)| {
-                        (Some((*exp, inputs.as_ref(), *mask, *depends)), *ast, *is_guard)
-                    });
-                for (source, original, is_guard) in assertions.chain(bindings.iter().map(|ast| (None, ast, true))) {
+                for pos in 0..facts.len() + bindings.len() {
+                    let (source, original, is_guard) = if let Some((index, entry)) = facts.get(pos) {
+                        let Some((exp, inputs, ast, mask, depends)) =
+                            entry.get_or_init(|| prepare(*index, &mut dependencies))
+                        else {
+                            if stopping() {
+                                return false;
+                            }
+                            continue;
+                        };
+                        (Some((exp.as_ref(), inputs.as_ref(), *mask, *depends)), ast, *index >= ordinary)
+                    } else {
+                        (None, &bindings[pos - facts.len()], true)
+                    };
                     #[cfg(test)]
                     JOINT_ORDINARY_VISITS.set(JOINT_ORDINARY_VISITS.get() + usize::from(!is_guard));
                     let early_guard = batch_refutation && is_guard && source.is_some();

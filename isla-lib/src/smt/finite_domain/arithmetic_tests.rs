@@ -470,8 +470,10 @@ fn boolean_refutation_checks_active_guard_before_old_assertions() {
         let target = eq(input, 2);
         let arm = solver.start_transaction_with_guard(Some(Not(Box::new(eq(parity, 0)))));
         JOINT_ORDINARY_VISITS.set(0);
+        PROJECT_TRANSLATIONS.set(0);
         assert!(solver.finite_domain_predicate_impossible(&target));
         assert_eq!(JOINT_ORDINARY_VISITS.get(), 0, "被活动守卫排除的候选无需投影旧断言");
+        assert!(PROJECT_TRANSLATIONS.get() <= 1, "只需翻译活动守卫，实际翻译 {} 次", PROJECT_TRANSLATIONS.get());
         solver.rollback_transaction(arm);
         assert!(!solver.finite_domain_predicate_impossible(&target));
         solver.rollback_transaction(root);
