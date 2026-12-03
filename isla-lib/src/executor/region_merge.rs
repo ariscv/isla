@@ -164,8 +164,9 @@ impl ReadOccurrences {
 #[derive(Clone, Debug)]
 pub(super) struct AccessLog<B> {
     pub writes: WriteSet,
-    pub reads: Vec<(Name, Vec<Accessor>, Val<B>)>,
-    pub read_guards: Vec<smtlib::Exp<Sym>>,
+    // 继续帧可只改到达守卫，继承的读取值和位置仍与原臂共享。
+    pub reads: Arc<Vec<(Name, Vec<Accessor>, Val<B>)>>,
+    pub read_guards: Arc<Vec<smtlib::Exp<Sym>>>,
     /// 无序访问迹的下一读取序号。前态读取足迹独立去重。
     pub read_occurrences: ReadOccurrences,
     pub guard: Option<smtlib::Exp<Sym>>,
@@ -224,9 +225,10 @@ impl<B: BV> AccessLog<B> {
                 .reads
                 .iter()
                 .map(|(name, accessor, value)| (*name, accessor.clone(), value.remap_symbols(remap)))
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
             read_occurrences: self.read_occurrences.clone(),
-            read_guards: self.read_guards.iter().map(|guard| remap.exp(guard)).collect(),
+            read_guards: self.read_guards.iter().map(|guard| remap.exp(guard)).collect::<Vec<_>>().into(),
             guard: self.guard.as_ref().map(|guard| remap.exp(guard)),
             initial_registers: self
                 .initial_registers
@@ -252,7 +254,8 @@ impl<B: BV> AccessLog<B> {
     /// 后续段合并读取范围时只引用上一段已记录的条件缩写。
     fn abbreviate_read_guards(&mut self, solver: &mut Solver<B>, info: SourceLoc) {
         let mut abbreviations = Vec::new();
-        for guard in &mut self.read_guards {
+        for index in 0..self.read_guards.len() {
+            let guard = &self.read_guards[index];
             if !solver.guard_needs_abbreviation(guard) {
                 continue;
             }
@@ -262,7 +265,7 @@ impl<B: BV> AccessLog<B> {
                 abbreviations.push((guard.clone(), sym));
                 sym
             });
-            *guard = smtlib::Exp::Var(symbol);
+            Arc::make_mut(&mut self.read_guards)[index] = smtlib::Exp::Var(symbol);
         }
     }
 
@@ -281,7 +284,9 @@ impl<B: BV> AccessLog<B> {
             false
         } else if let Some(index) = self.reads.iter().position(|(name, path, _)| *name == reg && *path == accessor) {
             let guard = self.guard.as_ref().expect("区域读取必须有臂条件");
-            union_read_guard(&mut self.read_guards[index], guard, |expr| expr);
+            if &self.read_guards[index] != guard {
+                union_read_guard(&mut Arc::make_mut(&mut self.read_guards)[index], guard, |expr| expr);
+            }
             false
         } else {
             true
@@ -304,8 +309,8 @@ impl<B: BV> AccessLog<B> {
         if footprint {
             self.initial_registers.entry(reg).or_insert_with(|| value.clone());
             self.writes.read_regs.insert(reg);
-            self.read_guards.push(self.guard.clone().expect("区域读取必须有臂条件"));
-            self.reads.push((reg, accessor, observed));
+            Arc::make_mut(&mut self.read_guards).push(self.guard.clone().expect("区域读取必须有臂条件"));
+            Arc::make_mut(&mut self.reads).push((reg, accessor, observed));
         }
         Ok(())
     }
@@ -1742,8 +1747,8 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
     if base.local_state.speculative_access.is_none() {
         cost::make_mut(&mut base.local_state).speculative_access = Some(AccessLog {
             writes: WriteSet::default(),
-            reads: Vec::new(),
-            read_guards: Vec::new(),
+            reads: Default::default(),
+            read_guards: Default::default(),
             read_occurrences: ReadOccurrences::default(),
             guard: None,
             initial_registers: HashMap::new(),
