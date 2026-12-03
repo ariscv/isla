@@ -563,7 +563,6 @@ fn record_single_arrival<B: BV>(
         })
         .collect();
     arm.region_merge_records.push(RegionMergeRecord {
-        control_node: None,
         record_id,
         parent_record: None,
         arm: "root",
@@ -633,7 +632,6 @@ pub(super) fn finish_prepared_region<'ir, B: BV>(
     let mut merged = match (left, right) {
         (None, None) => {
             frame.region_merge_records.push(RegionMergeRecord {
-                control_node: None,
                 record_id,
                 parent_record: None,
                 arm: "root",
@@ -1380,12 +1378,11 @@ fn assemble_state<'ir, B: BV>(
     info: SourceLoc,
 ) -> LocalFrame<'ir, B> {
     let PreparedState { frame: mut merged, single_arm_reads } = prepared;
-    let control_node = merged.observe_control_join(&left, &right);
+    merged.observe_control_join(&left, &right, condition);
     let prefix = base.region_merge_records.len();
     merged.region_merge_records.append_suffix(&left.region_merge_records, prefix);
     merged.region_merge_records.append_suffix(&right.region_merge_records, prefix);
     merged.region_merge_records.push(RegionMergeRecord {
-        control_node,
         record_id,
         parent_record: None,
         arm: "root",

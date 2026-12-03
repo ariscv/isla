@@ -422,6 +422,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         #[cfg(feature = "tracetool")]
         cost::make_mut(&mut self.trace_path).remap_branch_conditions(remap);
         self.region_merge_records.remap_suffix(history_prefix, remap);
+        self.remap_control_selectors(remap);
         self.arm_error_memory_guards = Arc::from(
             self.arm_error_memory_guards.iter().map(|(index, guard)| (*index, remap.exp(guard))).collect::<Vec<_>>(),
         );

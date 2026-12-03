@@ -44,8 +44,6 @@ pub enum RegionRecordOutcome {
 #[derive(Clone, Debug)]
 pub struct RegionMergeRecord<B> {
     pub record_id: usize,
-    /// 观测开启时，实际双臂汇合在交付控制图中的稳定编号。
-    pub control_node: Option<usize>,
     pub parent_record: Option<usize>,
     /// 自己所在的父区域臂；根记录为 root。
     pub arm: &'static str,
@@ -74,7 +72,6 @@ impl<B> RegionMergeRecord<B> {
     {
         Self {
             record_id: self.record_id,
-            control_node: self.control_node,
             parent_record: self.parent_record,
             arm: self.arm,
             function: self.function,
@@ -109,7 +106,6 @@ impl<B> RegionMergeRecord<B> {
     /// 更新位置元数据后，复用仍完全相同的历史前缀；载荷身份只用于共享判定。
     pub(super) fn same_occurrence(&self, other: &Self) -> bool {
         self.record_id == other.record_id
-            && self.control_node == other.control_node
             && self.parent_record == other.parent_record
             && self.arm == other.arm
             && self.function == other.function

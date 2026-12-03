@@ -1,15 +1,17 @@
 //! 场景取证使用的控制图。只保留已交付路径可追溯的指令与汇合。
 use super::{stats::instr_source_loc, LocalFrame};
 use crate::ir::{Instr, Loc, Name, HAVE_EXCEPTION, RETURN, THROW_LOCATION};
+use crate::smt::{Sym, SymRemap};
 use crate::source_loc::SourceLoc;
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 pub(super) struct ControlObservation {
     nodes: Arc<Mutex<Vec<ControlNode>>>,
     tail: usize,
+    selectors: Arc<HashMap<usize, Sym>>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -50,8 +52,11 @@ impl<B> LocalFrame<'_, B> {
 
     pub fn enable_control_observation(&mut self) {
         assert!(self.control_observation.is_none(), "交付任务的控制观测只能初始化一次");
-        self.control_observation =
-            Some(ControlObservation { nodes: Arc::new(Mutex::new(vec![self.control_node("entry")])), tail: 0 });
+        self.control_observation = Some(ControlObservation {
+            nodes: Arc::new(Mutex::new(vec![self.control_node("entry")])),
+            tail: 0,
+            selectors: Arc::default(),
+        });
     }
 
     pub(super) fn observe_control_step(&mut self) {
@@ -95,10 +100,10 @@ impl<B> LocalFrame<'_, B> {
         self.control_observation.as_mut().unwrap().append(node);
     }
 
-    pub(super) fn observe_control_join(&mut self, left: &Self, right: &Self) -> Option<usize> {
+    pub(super) fn observe_control_join(&mut self, left: &Self, right: &Self, selector: Sym) {
         let Some(left) = &left.control_observation else {
             assert!(right.control_observation.is_none());
-            return None;
+            return;
         };
         let right = right.control_observation.as_ref().expect("参与观测的汇合必须保留两侧控制端");
         assert!(Arc::ptr_eq(&left.nodes, &right.nodes));
@@ -106,12 +111,23 @@ impl<B> LocalFrame<'_, B> {
         node.parents = [Some(left.tail), Some(right.tail)];
         let mut joined = left.clone();
         joined.append(node);
-        let id = joined.tail;
+        let selectors = Arc::make_mut(&mut joined.selectors);
+        for (&id, &condition) in right.selectors.iter() {
+            assert_eq!(*selectors.entry(id).or_insert(condition), condition, "同一控制汇合的选择条件必须一致");
+        }
+        assert!(selectors.insert(joined.tail, selector).is_none());
         self.control_observation = Some(joined);
-        Some(id)
     }
 
-    pub fn control_nodes(&self) -> Option<Vec<ControlNode>> {
+    pub(super) fn remap_control_selectors(&mut self, remap: &SymRemap) {
+        if let Some(observation) = &mut self.control_observation {
+            for selector in Arc::make_mut(&mut observation.selectors).values_mut() {
+                *selector = remap.get(*selector);
+            }
+        }
+    }
+
+    pub fn control_nodes(&self) -> Option<Vec<(ControlNode, Option<Sym>)>> {
         let flow = self.control_observation.as_ref()?;
         let nodes = flow.nodes.lock().unwrap();
         let mut ancestry = BTreeSet::new();
@@ -121,6 +137,6 @@ impl<B> LocalFrame<'_, B> {
                 pending.extend(nodes[id].parents.iter().flatten().copied());
             }
         }
-        Some(ancestry.into_iter().map(|id| nodes[id]).collect())
+        Some(ancestry.into_iter().map(|id| (nodes[id], flow.selectors.get(&id).copied())).collect())
     }
 }
