@@ -1297,3 +1297,35 @@ fn prefix_divisibility_refutation_uses_the_current_divisor_domain() {
         }
     });
 }
+
+#[test]
+fn repeated_fields_use_a_divisor_from_small_premises() {
+    in_default_process("repeated_fields_use_a_divisor_from_small_premises", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let fields: Vec<_> = (0..12).map(|_| solver.declare_bitvector(12, info)).collect();
+        for &field in &fields {
+            solver.assert(Neq(Box::new(Extract(6, 5, Box::new(Var(field)))), Box::new(smtlib::bits64(2, 2))));
+        }
+        let control = solver.declare_bitvector(12, info);
+        let choice = |value| Eq(Box::new(Var(control)), Box::new(smtlib::bits64(value, 12)));
+        solver.assert(Or(Box::new(choice(3)), Box::new(choice(7))));
+        let sum = (0..96).fold(Var(fields[7]), |sum, _| {
+            let input = solver.declare_bitvector(12, info);
+            Bvadd(Box::new(sum), Box::new(Var(input)))
+        });
+        let goal = Eq(Box::new(Bvurem(Box::new(sum), Box::new(Var(control)))), Box::new(smtlib::bits64(0, 12)));
+        solver.with_deferred_region_queries(|solver| {
+            let tx = solver.start_transaction_with_guard(Some(choice(7)));
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_region_prefix_candidate(&goal, info), Sat);
+            assert_eq!(z3_timeout::test_query_count() - before, 2, "先求小前提试值，再核验完整原式");
+            assert_eq!(solver.cached_bool_value(&goal).unwrap(), Some(true));
+            assert_eq!(solver.cached_bool_value(&choice(7)).unwrap(), Some(true));
+            assert_eq!(solver.check_region_prefix_candidate(&choice(3), info), Unsat);
+            solver.rollback_transaction(tx);
+        });
+        assert_eq!(solver.check_sat_with(&choice(3), info), Sat);
+    });
+}
