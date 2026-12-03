@@ -71,6 +71,10 @@ impl<B: BV> Checkpoint<B> {
             let projected = trace.projected.iter().flat_map(|segment| segment.iter());
             for event in body.iter().chain(projected).chain(entry_events()) {
                 match event {
+                    Event::Smt(Def::Assert(exp), attrs, _) if attrs.is_abbreviation() => {
+                        let (symbol, rhs) = abbreviation_parts(exp);
+                        definitions.entry(symbol).or_default().push(rhs);
+                    }
                     Event::Smt(Def::Assert(exp), ..) => roots.extend(support(exp)),
                     Event::Smt(Def::DefineConst(sym, exp), ..) => definitions.entry(*sym).or_default().push(exp),
                     _ => (),
@@ -101,10 +105,16 @@ impl<B: BV> Checkpoint<B> {
             &mut needed,
             false,
         );
-        let projected = trace
-            .projected
-            .as_ref()
-            .and_then(|segment| segment.select_rev(|event| keep_smt_dependency(event, &mut needed, false)));
+        let projected = trace.projected.as_ref().and_then(|segment| {
+            segment.select_rev(|event| {
+                if let Event::Smt(Def::Assert(exp), attrs, _) = event {
+                    if attrs.is_abbreviation() && !needed.contains(&abbreviation_parts(exp).0) {
+                        return false;
+                    }
+                }
+                keep_smt_dependency(event, &mut needed, false)
+            })
+        });
         let tail = smt_dependencies(entry_events(), &mut needed, false);
         let tail_count = tail.len();
         let tail = Arc::new(Some(Trace::from_path_cache_parts(0, tail, None, Arc::new(None))));

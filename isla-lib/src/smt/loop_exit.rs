@@ -95,7 +95,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             // 保留原选择，使对带选择前提等价的化简也能交付原输入的模型。
             let roots = [slice.guard.z3_ast, reduced.z3_ast];
-            let query = self.query_from_assertions(&roots);
             let detailed = crate::executor::stats::merge_diagnostics::detail_enabled();
             if detailed {
                 let (nodes, truncated) = unsafe { self.profile_ast_nodes(roots.to_vec()) };
@@ -105,7 +104,23 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     "premises":complete.len(),"nodes":nodes,"truncated":truncated,"prepare_seconds":start.elapsed().as_secs_f64()})
                 );
             }
-            let checked = self.check_feasibility_query(&query, &slice.condition, info);
+            let checked = if let Some(result) = self.loop_slice_premise_witness(&slice.guard, &reduced, &reached, info)
+            {
+                result
+            } else {
+                let query = self.query_from_assertions(&roots);
+                let result = self.check_feasibility_query(&query, &slice.condition, info);
+                match &result {
+                    Sat => match self.install_verified_query_model(query.z3_solver, &reached) {
+                        Ok(true) => (),
+                        Ok(false) => panic!("出口片模型必须满足原整组前提和到达守卫"),
+                        Err(error) => return Error(error),
+                    },
+                    Unsat => (),
+                    other => self.record_check_result(other, query.z3_solver),
+                }
+                result
+            };
             if detailed {
                 eprintln!(
                     "{}",
@@ -116,11 +131,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             match checked {
                 Unsat => continue,
                 Sat => {
-                    match self.install_verified_query_model(query.z3_solver, &reached) {
-                        Ok(true) => (),
-                        Ok(false) => panic!("出口片模型必须满足原整组前提和到达守卫"),
-                        Err(error) => return Error(error),
-                    }
                     if self.transaction_depth() == 1 {
                         let bindings = from
                             .into_iter()
@@ -134,10 +144,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     }
                     return Sat;
                 }
-                other => {
-                    self.record_check_result(&other, query.z3_solver);
-                    return other;
-                }
+                other => return other,
             }
         }
         self.last_check_sat = false;
