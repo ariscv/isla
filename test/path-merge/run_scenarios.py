@@ -201,9 +201,9 @@ def validate_loop_metadata(scene):
         return
     require(scene["status"] == "ready", "循环场景须运行全部模式，使用 capability_xfails 登记逐格缺口")
     windows = scene["refutation_windows"]
-    require(windows is None or windows is True or (isinstance(windows, list) and windows
+    require(windows is None or (isinstance(windows, list) and windows
             and all(isinstance(counts, list) and counts and all(is_count(n) for n in counts) for counts in windows)),
-            "refutation_windows 须为 true 或逐窗登记每次反证访问的根数")
+            "refutation_windows 须逐窗登记每次反证访问的根数")
     for key in LOOP_COUNTERS:
         require(scene[key] is None or is_count(scene[key]), f"{key} 须为非负整数")
     read_ite = scene["read_data_ite"]
@@ -227,12 +227,18 @@ def validate_loop_metadata(scene):
                 "round_guard 须指定函数名、轮次参数下标、输入寄存器和逐轮守卫")
         width = inputs[round_guard["input"]]
         rounds = round_guard["rounds"]
-        require(all(isinstance(sample, dict) and sample.keys() == {"value", "bits"}
+        require(all(isinstance(sample, dict) and {"value", "bits"} <= sample.keys() <= {"value", "bits", "shared_bits"}
                     and type(sample["value"]) is int and isinstance(sample["bits"], list)
                     and all(is_count(bit) and bit < width for bit in sample["bits"])
                     and len(set(sample["bits"])) == len(sample["bits"]) for sample in rounds)
                 and len({sample["value"] for sample in rounds}) == len(rounds),
                 "round_guard 的轮次值须互异，每轮的 bits 须为有效且互异的输入位下标")
+        for sample in rounds:
+            if "shared_bits" in sample:
+                shared = sample["shared_bits"]
+                require(isinstance(shared, list) and len(shared) >= 2
+                        and all(is_count(bit) and bit in sample["bits"] for bit in shared)
+                        and len(set(shared)) == len(shared), "round_guard 的 shared_bits 须列出至少两个互异的已登记位")
 
 
 def finite_merge_capability(scene):
@@ -298,7 +304,7 @@ def read_scene(path):
     native_checks = scene["report_native_checks"]
     require(native_checks is None or (isinstance(native_checks, dict) and native_checks.keys() == {"line", "count"}
             and is_count(native_checks["line"]) and 0 < native_checks["line"] <= len(source.splitlines())
-            and is_count(native_checks["count"])), "原生查询诊断须指定场景源码行号和非负参考次数")
+            and is_count(native_checks["count"])), "report_native_checks 须指定场景源码行号和非负期望次数")
     for key in ("title", "intent", "reason", "must_merge", "must_not_merge"):
         require(isinstance(scene[key], str), f"{key} 须是字符串")
     scene["title"] = scene["title"].strip() or path.stem
@@ -326,14 +332,13 @@ def read_scene(path):
     require(isinstance(inputs, dict) and all(NAME.fullmatch(name) and type(width) is int and width > 0
                                              for name, width in inputs.items()), "inputs 须是寄存器名到正位宽的表")
     for key in PATH_COUNTS.values():
-        if key not in metadata:
-            continue
-        require(is_count(scene.get(key)), f"{key} 须显式登记为非负整数")
+        if scene["status"] != "todo" or key in metadata:
+            require(is_count(scene.get(key)), f"{key} 须显式登记为非负整数")
     long_merged = scene["long_merged"]
     if long_merged is not None:
         require(isinstance(long_merged, dict) and long_merged.keys() == {"paths"}
                 and all(is_count(value) for value in long_merged.values()),
-                "long_merged 须登记完成路径参考数")
+                "long_merged 须登记完成路径期望数")
     assertion_inputs = scene["assertion_inputs"]
     require(assertion_inputs is None or (isinstance(assertion_inputs, list)
             and all(isinstance(row, list) and len(row) == len(inputs)
@@ -961,10 +966,11 @@ def verify_rejections(rows, expectations, profile, *, mismatches=None, recover_t
         }
         count = len(matching)
         if count != spec["count"]:
-            difference = f"拒绝次数期望 {spec}，实际 {count}"
+            key = f"expect_rejections.{index}"
+            difference = f"{key} 期望 {spec}，实际 {count} 次"
             if mismatches is None:
                 raise CheckError(difference)
-            mismatches[f"expect_rejections.{index}"] = difference
+            mismatches[key] = difference
         counts.append(count)
     return counts
 
@@ -1006,12 +1012,14 @@ def verify_prefix_rejection(rows, expected):
 def verify_read_data_ite(rows, paths, spec, observations, seconds):
     counts = {key: observations.get(key) for key in
               ("read_ite_samples", "read_ite_symbolic_samples", "read_ite_observed", "read_ite_incomplete_samples")}
-    require(list(counts.values()) == [1, 1, 1, 0], f"期望一次完整符号读且恰有一个 ITE，实际 {counts}")
+    require(all(map(is_count, counts.values())) and list(counts.values()) == [1, 1, 1, 0],
+            f"期望一次完整符号读且恰有一个 ITE，实际 {counts}")
     reads = [(path, event) for path in paths for event in path["memory_events"] if event["operation"] == "read"]
     require(len(reads) == 1, f"期望恰一次读取，实际 {len(reads)} 次")
     path, read = reads[0]
     require(valid_scalar(read["address"]) and read["address"].startswith("#")
-            and bits(read["address"]) == int(spec["address"], 16) and read["bytes"] == spec["bytes"]
+            and bits(read["address"]) == int(spec["address"], 16)
+            and is_count(read["bytes"]) and read["bytes"] == spec["bytes"]
             and re.fullmatch(r"k!\d+", read["data"]),
             f"期望在 {spec['address']} 符号读取 {spec['bytes']} 字节，实际 {read}")
     choices = [row for row in rows if row.get("kind") == "read_ite"]
@@ -1100,7 +1108,8 @@ def verify_loop_observations(scene, result, seconds=30):
         values = [value for _, value in call_arguments(observations, entry["function"], entry["arg"])]
         nonconcrete = ["symbolic" if value == "guarded" else value for value in values]
         if Counter(nonconcrete) != Counter(entry["values"]):
-            entry_errors.append(f"{entry['function']} 的参数 {entry['arg']} 期望 {entry['values']}，实际 {values}")
+            entry_errors.append(f"loop_entries {entry['function']} 的参数 {entry['arg']} "
+                                f"期望 {entry['values']}，实际 {values}")
     if entry_errors:
         if has_loop_checks(scene):
             result.capability_failures["loop_entries"] = "\n".join(entry_errors)
@@ -1108,12 +1117,13 @@ def verify_loop_observations(scene, result, seconds=30):
             result.errors.extend(entry_errors)
     if scene["round_guard"] is not None:
         verify_round_guards(scene, result, observations, seconds)
+    return observations
 
 
 def verify_round_guards(scene, result, observations, seconds):
     spec = scene["round_guard"]
     function, input_name = spec["function"], spec["input"]
-    expected_rounds = {row["value"]: row["bits"] for row in spec["rounds"]}
+    expected_rounds = {row["value"]: row for row in spec["rounds"]}
     series = {}
     for call, round_id in call_arguments(observations, function, spec["arg"]):
         parent = call.get("parent_instance")
@@ -1131,54 +1141,64 @@ def verify_round_guards(scene, result, observations, seconds):
                 and isinstance(observed_input.get("term"), str) and re.fullmatch(r"k!\d+", observed_input["term"]),
                 f"{function} 第 {round_id} 轮缺少自由输入 {input_name}")
         term = observed_input["term"]
-        bits = expected_rounds[round_id]
-        extracts = [f"((_ extract {bit} {bit}) {term})" for bit in bits]
-        expected = [f"(= {extract} #b1)" for extract in extracts]
+        expected_round = expected_rounds[round_id]
+        extracts = {bit: f"((_ extract {bit} {bit}) {term})" for bit in expected_round["bits"]}
+        bit_atoms = {bit: f"(= {extract} #b1)" for bit, extract in extracts.items()}
+        expected = list(bit_atoms.values())
+        expected_atoms = expected
+        actual_guard = smt_and(actual)
+        normalized = [" ".join(item.split()) for item in actual]
+        shared = expected_round.get("shared_bits")
+        if shared is not None:
+            aliases = [atom for atom in normalized if re.fullmatch(r"k!\d+", atom)]
+            require(len(aliases) == 1, f"round_guard {function} 第 {round_id} 轮期望位 {shared} 共用一个布尔量，"
+                    f"实际 {actual}")
+            alias, = aliases
+            definition = smt_and([bit_atoms[bit] for bit in shared])
+            expected_atoms = [atom for bit, atom in bit_atoms.items() if bit not in shared]
+            expected_atoms.extend([alias, f"(= {alias} {definition})"])
+            # 守卫定义引入一个局部布尔量，投影掉该量后核对输入守卫的逻辑等价性。
+            actual_guard = f"(exists (({alias} Bool)) {actual_guard})"
         if not re.search(rf"\(declare-fun\s+{re.escape(term)}\s", declarations):
             declarations += f"\n(declare-const {term} (_ BitVec {expected_width}))"
-        equivalent = equivalence(declarations, smt_and(actual), smt_and(expected), seconds)
+        equivalent = equivalence(declarations, actual_guard, smt_and(expected), seconds)
         require(equivalent in ("sat", "unsat"), f"{function} 第 {round_id} 轮守卫等价检查结果为 {equivalent}")
         # 保留重复项供计数，只忽略合取顺序、排版与等号两边的位置。
-        reversed_atoms = {f"(= #b1 {extract})": atom for extract, atom in zip(extracts, expected)}
-        normalized = [" ".join(item.split()) for item in actual]
-        if equivalent != "unsat" or Counter(reversed_atoms.get(item, item) for item in normalized) != Counter(expected):
+        reversed_atoms = {f"(= #b1 {extract})": bit_atoms[bit] for bit, extract in extracts.items()}
+        if equivalent != "unsat" or Counter(reversed_atoms.get(item, item) for item in normalized) != Counter(expected_atoms):
             result.assertions.append(
-                f"{function} 第 {round_id} 轮守卫期望 {expected or ['true']}，实得 {actual or ['true']}，"
+                f"round_guard {function} 第 {round_id} 轮守卫期望 {expected_atoms or ['true']}，实际 {actual or ['true']}，"
                 f"等价反例检查 {equivalent}")
     for parent, rounds in series.items():
         if rounds != list(expected_rounds):
-            result.assertions.append(f"{function} 父调用 {parent} 的轮次期望 {list(expected_rounds)}，实得 {rounds}")
+            result.assertions.append(f"round_guard {function} 父调用 {parent} 的轮次期望 {list(expected_rounds)}，实际 {rounds}")
 
 
-def merged_expectations(scene, profile, mode):
+def path_expectation(scene, profile, mode):
     expectation = "off" if mode == "off" else "merged"
     if expectation == "merged" and profile == "long" and scene.get("long_merged") is not None:
-        spec = scene["long_merged"]
-        return spec["paths"]
-    return scene.get(PATH_COUNTS[expectation])
+        return "long_merged.paths", scene["long_merged"]["paths"]
+    key = PATH_COUNTS[expectation]
+    return key, scene.get(key)
 
 
 def report_native_checks(spec, source, ir, stderr):
-    report = {"line": spec["line"], "reference": spec["count"], "count": None}
-    try:
-        ir_files, = (shlex.split(line)[1:] for line in ir.read_text(encoding="utf-8").splitlines()
-                     if line.startswith("files "))
-        file_id, = (i for i, path in enumerate(ir_files) if Path(path).name == source.name)
-        events = [json.loads(line)["event"] for line in stderr.splitlines()
-                  if line.startswith('{"kind":"probe_query_event",')]
-        require(events and not any(event["type"] == "truncated" for event in events), "诊断缺失或被截断")
-        report["count"] = sum(event["source"]["file"] == file_id and event["source"]["line1"] == spec["line"]
-                              for event in events if event["type"] == "check")
-    except (CheckError, OSError, ValueError, KeyError, TypeError) as error:
-        report["detail"] = str(error)
-    return report
+    ir_files, = (shlex.split(line)[1:] for line in ir.read_text(encoding="utf-8").splitlines()
+                 if line.startswith("files "))
+    file_id, = (i for i, path in enumerate(ir_files) if Path(path).name == source.name)
+    events = [json.loads(line)["event"] for line in stderr.splitlines()
+              if line.startswith('{"kind":"probe_query_event",')]
+    require(events and not any(event["type"] == "truncated" for event in events),
+            f"第 {spec['line']} 行期望 {spec['count']} 次，实际无法计数，诊断缺失或被截断")
+    return sum(event["source"]["file"] == file_id and event["source"]["line1"] == spec["line"]
+               for event in events if event["type"] == "check")
 
 
 def record_diagnostic(result, name, observe):
     try:
         result.diagnostics[name] = observe()
     except (CheckError, OSError, KeyError, ValueError, TypeError) as error:
-        result.diagnostics.setdefault("reference_differences", {})[name] = str(error)
+        result.errors.append(f"{name} {error}")
 
 
 def run_mode(scene, source, profile, mode, binary, directory, seconds, *, reverse=False, expected_failures=None, capture_shape=False):
@@ -1201,7 +1221,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
     loop_observations = enabled and has_loop_checks(scene)
     log = directory / f"{output_name}.log"
     try:
-        expected = merged_expectations(scene, profile, mode)
+        count_field, expected = path_expectation(scene, profile, mode)
         target.unlink(missing_ok=True)
         stats.unlink(missing_ok=True)
         config.write_text(config_text(scene, profile, mode), encoding="utf-8")
@@ -1235,7 +1255,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             if isinstance(observed_stats, dict):
                 result.diagnostics.update(observed_stats)
             else:
-                result.diagnostics.setdefault("reference_differences", {})["stats"] = "统计 JSON 须为对象"
+                result.errors.append("stats 统计 JSON 须为对象")
         with target.open(encoding="utf-8") as stream:
             paths = [json.loads(line) for line in stream] if capture_shape else json.load(stream)
         require(isinstance(paths, list) and all(isinstance(path, dict) for path in paths),
@@ -1245,8 +1265,8 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
         known = {"assertion_failure", "uncaught_exception"} if observes_exception else {"assertion_failure"}
         known.update(row["terminal"] for row in scene["expected_outcomes"] if "terminal" in row)
         require(all(path["terminal"] in known for path in failures), "未知场景错误终态")
-        if expected is not None:
-            result.diagnostics["reference_paths"] = expected
+        if expected is not None and result.count != expected:
+            result.errors.append(f"{count_field} 期望 {expected}，实际 {result.count}")
         reachability = []
         result.observations = summarize_paths(paths, scene, seconds, reachability=reachability)
         verify_expected_outcomes(scene, result.observations[0])
@@ -1265,65 +1285,73 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
                 else:
                     result.errors.append(differences[check])
         if enabled and scene["report_native_checks"] is not None:
-            result.diagnostics["reported_native_checks"] = report_native_checks(
-                scene["report_native_checks"], source, directory.parent / "model.ir", process.stderr)
+            spec = scene["report_native_checks"]
+            record_diagnostic(result, "report_native_checks", lambda: report_native_checks(
+                spec, source, directory.parent / "model.ir", process.stderr))
+            if "report_native_checks" in result.diagnostics and result.diagnostics["report_native_checks"] != spec["count"]:
+                result.errors.append(f"report_native_checks 第 {spec['line']} 行期望 {spec['count']} 次，"
+                                     f"实际 {result.diagnostics['report_native_checks']} 次")
         if assertion_inputs is not None:
             failures = assertion_partition(json.loads(assertions.read_text(encoding="utf-8")), scene, seconds)
             require(failures == set(map(tuple, assertion_inputs)), f"失败断言输入不符，实际 {sorted(failures)}")
             normal_inputs = {values for values, outcome in result.observations[0].items() if "终态" not in outcome}
             require(failures.isdisjoint(normal_inputs), "失败断言输入也到达了正常出口")
         if record_specs is not None:
-            result.diagnostics["merge_records"] = [
-                {"inputs": sorted(values), "count": path.get("merge_records")}
+            actual = [
+                {"inputs": [list(inputs) for inputs in sorted(values)], "count": path.get("merge_records")}
                 for path, values in zip(paths, reachability) if path.get("terminal") is None]
-            result.diagnostics["merge_records_reference"] = expected_records
+            result.diagnostics["merge_records"] = actual
+            expected = [{"inputs": sorted(record["inputs"]), "count": record["count"]} for record in expected_records]
+            if (not all(is_count(record["count"]) for record in actual)
+                    or sorted(actual, key=lambda record: (record["inputs"], record["count"]))
+                    != sorted(expected, key=lambda record: (record["inputs"], record["count"]))):
+                result.errors.append(f"expect_merge_records 期望 {expected}，实际 {actual}")
         if loop_observations:
             loop_result = ModeResult(count=result.count, diagnostics=result.diagnostics)
-            record_diagnostic(result, "loop_reference", lambda: verify_loop_observations(scene, loop_result, seconds))
-            differences = result.diagnostics.setdefault("reference_differences", {})
-            differences.update(loop_result.capability_failures)
-            if loop_result.errors or loop_result.assertions:
-                differences["loop_observations"] = [*loop_result.errors, *loop_result.assertions]
+            record_diagnostic(result, "loop_observations", lambda: verify_loop_observations(scene, loop_result, seconds))
+            result.errors.extend([*loop_result.errors, *loop_result.assertions, *loop_result.capability_failures.values()])
         if enabled and scene["refutation_windows"] is not None:
-            def refutation_windows():
-                windows = {}
-                for line in process.stderr.splitlines():
-                    if line.startswith('{"kind":"loop_refutation_roots"'):
-                        row = json.loads(line)
-                        windows.setdefault(row["window"], []).append(row["count"])
-                return sorted(sorted(counts) for counts in windows.values())
-            if scene["refutation_windows"] is True:
-                record_diagnostic(result, "refutation_windows", refutation_windows)
-            else:
-                actual = refutation_windows()
-                result.diagnostics["refutation_windows"] = actual
-                expected = sorted(sorted(counts) for counts in scene["refutation_windows"])
-                require(actual == expected, f"逐轮反证访问的根数期望 {expected}，实际 {actual}")
+            windows = {}
+            for line in process.stderr.splitlines():
+                if line.startswith('{"kind":"loop_refutation_roots"'):
+                    row = json.loads(line)
+                    require(is_count(row["window"]) and is_count(row["count"]),
+                            f"refutation_windows 期望非负整数的窗口编号和根数，实际 {row}")
+                    windows.setdefault(row["window"], []).append(row["count"])
+            actual = sorted(sorted(counts) for counts in windows.values())
+            result.diagnostics["refutation_windows"] = actual
+            expected = sorted(sorted(counts) for counts in scene["refutation_windows"])
+            if actual != expected:
+                result.errors.append(f"refutation_windows 期望 {expected}，实际 {actual}")
         if detailed:
             try:
                 diagnostic_rows = [json.loads(line) for line in process.stderr.splitlines() if line.startswith('{"')]
             except ValueError as error:
-                result.diagnostics.setdefault("reference_differences", {})["merge_diagnostics"] = str(error)
+                result.errors.append(f"merge_diagnostics {error}")
                 return result
             if rejection_specs:
                 mismatches = {}
-                record_diagnostic(result, "rejection_counts", lambda: verify_rejections(
+                record_diagnostic(result, "expect_rejections", lambda: verify_rejections(
                     diagnostic_rows, rejection_specs, profile, mismatches=mismatches, recover_truncated=True))
-                result.diagnostics.setdefault("reference_differences", {}).update(mismatches)
+                result.errors.extend(mismatches.values())
             if root_rejection_count is not None:
-                record_diagnostic(result, "root_rejections",
+                record_diagnostic(result, "expect_root_rejections",
                                   lambda: count_root_rejections(diagnostic_rows, result.diagnostics["region_attempts"]))
+                actual = result.diagnostics.get("expect_root_rejections")
+                if actual is not None and actual != root_rejection_count:
+                    result.errors.append(f"expect_root_rejections 期望 {root_rejection_count}，实际 {actual}")
             if read_data_ite:
                 record_diagnostic(result, "read_data_ite", lambda: verify_read_data_ite(
                     diagnostic_rows, paths, read_data_ite, result.diagnostics["loop_observations"], seconds))
             if root_rejection:
-                record_diagnostic(result, "root_rejection", lambda: [
-                    row["failure"] for row in diagnostic_rows if matches_root_rejection(row, root_rejection)])
+                matching = [row for row in diagnostic_rows if matches_root_rejection(row, root_rejection)]
+                if len(matching) != 1:
+                    result.errors.append(f"root_rejection 期望恰一次 {root_rejection}，实际 {matching}")
             if local_rejections is not None:
-                record_diagnostic(result, "local_rejections",
+                record_diagnostic(result, "expect_local_rejections",
                                   lambda: verify_local_rejections(diagnostic_rows, local_rejections))
             if prefix_rejection:
-                record_diagnostic(result, "prefix_rejection",
+                record_diagnostic(result, "expect_prefix_rejection",
                                   lambda: verify_prefix_rejection(diagnostic_rows, prefix_rejection))
         if capture_shape:
             result.shape_capture = paths, reachability
@@ -1549,11 +1577,6 @@ def details(records):
             shown_todos.add(scene["id"])
             yield f"{scene['id']} / TODO\n{scene['reason']}"
         for mode, result in results.items():
-            native = (result.diagnostics or {}).get("reported_native_checks")
-            if native is not None:
-                count = native["detail"] if native["count"] is None else f"实测 {native['count']} 次"
-                yield (f"{scene['id']} / {width} / {profile} / {mode} / 原生查询诊断\n"
-                       f"第 {native['line']} 行，参考 {native['reference']} 次，{count}")
             if result.errors or result.assertions or result.capability_failures or result.status == "XPASS":
                 checks = list(result.capability_failures.values())
                 for check, reason in sorted(result.expected_failures.items()):

@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from run_scenarios import (CheckError, DEFAULTS, ModeResult, config_text, count_root_rejections, main, read_scene,
                            run, run_mode, run_profile, run_scene, semantic_difference, summarize_paths, verify_expected_outcomes,
-                           verify_loop_observations, verify_rejections, merged_expectations, comparable_events, summary)
+                           verify_loop_observations, verify_rejections, path_expectation, comparable_events, summary)
 
 
 class ShapeExpectations(unittest.TestCase):
@@ -327,6 +327,102 @@ def path(guard="", memory=(), registers=()):
     }
 
 
+class ExactSceneExpectations(unittest.TestCase):
+    def check_mismatch(self, field, expected, actual, *, metadata, profile="default", mode="recursive",
+                       paths=None, diagnostics=(), stats=None):
+        scene = {**DEFAULTS, **metadata}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "scenario.sail"
+            (root / "model.ir").write_text(f'files "{source.name}"\n', encoding="utf-8")
+
+            def property_run(command, seconds, *, cwd, env):
+                def output(option):
+                    return Path(command[command.index(option) + 1])
+
+                output("--dump-paths").write_text(json.dumps(paths if paths is not None else [{}]), encoding="utf-8")
+                output("--scenario-stats").write_text(json.dumps(stats or {}), encoding="utf-8")
+                stderr = "\n".join(json.dumps(row, separators=(",", ":")) for row in diagnostics)
+                return SimpleNamespace(returncode=0, stdout="ok\n", stderr=stderr)
+
+            def summarize(paths, scene, seconds, *, reachability):
+                reachability.extend([((),)] * len(paths))
+                return {}, []
+
+            with patch("run_scenarios.run", side_effect=property_run), patch(
+                    "run_scenarios.summarize_paths", side_effect=summarize):
+                result = run_profile(scene, source, profile, Path("property"), root / "cell", 30)[mode]
+        self.assertEqual(result.status, "FAIL")
+        self.assertRegex("\n".join(result.errors), rf"{re.escape(field)}.*期望.*{re.escape(str(expected))}.*实际.*{re.escape(str(actual))}")
+
+    def test_path_counts(self):
+        for field, metadata, profile, mode in (
+            ("expect_paths_unmerged", {"expect_paths_unmerged": 2}, "default", "off"),
+            ("expect_paths_merged", {"expect_paths_merged": 2}, "default", "recursive"),
+            ("long_merged.paths", {"expect_paths_merged": 1, "long_merged": {"paths": 2}}, "long", "flat"),
+        ):
+            with self.subTest(field=field):
+                self.check_mismatch(field, 2, 1, metadata=metadata, profile=profile, mode=mode)
+
+    def test_native_query_count(self):
+        event = {"kind": "probe_query_event", "event": {"type": "check", "source": {"file": 0, "line1": 7}}}
+        self.check_mismatch("report_native_checks", 2, 1,
+                            metadata={"report_native_checks": {"line": 7, "count": 2}}, diagnostics=[event])
+
+    def test_rejection_count(self):
+        row = {"kind": "merge_value_reject", "reason": "RetryOperand", "rejection_id": 1}
+        self.check_mismatch("expect_rejections", "'count': 0", 1,
+                            metadata={"expect_rejections": [{"reason": "RetryOperand", "count": 0}]}, diagnostics=[row])
+
+    def test_root_rejection_count(self):
+        rows = [{"kind": "merge_root_start", "attempt": 1},
+                {"kind": "merge_root_end", "attempt": 1, "outcome": "rejected"}]
+        self.check_mismatch("expect_root_rejections", 0, 1, metadata={"expect_root_rejections": 0},
+                            diagnostics=rows, stats={"region_attempts": 1})
+
+    def test_local_rejections(self):
+        row = {"kind": "merge_value_reject", "at": {"function": "prop", "pc": 7}, "reason": "RetryOperand",
+               "stage": "local_join_rejected", "parent_attempt": 1}
+        self.check_mismatch("expect_local_rejections", "'pc': 8", "'prop', 7",
+                            metadata={"expect_local_rejections": [{"function": "prop", "pc": 8,
+                                                                   "reason": "RetryOperand"}]}, diagnostics=[row])
+
+    def test_read_data_ite(self):
+        observed = path(memory=[memory_read("k!1", "true")])
+        metadata = {"read_data_ite": {"address": "0x20", "bytes": 1, "input": "path_x", "bit": 0,
+                                      "zero": "#x00", "one": "#x01"}}
+        counts = dict.fromkeys(("read_ite_samples", "read_ite_symbolic_samples", "read_ite_observed"), 1)
+        self.check_mismatch("read_data_ite", "0x20", "#x10", metadata=metadata, paths=[observed],
+                            stats={"loop_observations": {**counts, "read_ite_incomplete_samples": 0}})
+
+    def test_refutation_windows(self):
+        row = {"kind": "loop_refutation_roots", "window": 0, "count": 3}
+        self.check_mismatch("refutation_windows", [[2]], [[3]], metadata={"refutation_windows": [[2]]},
+                            diagnostics=[row], stats={"loop_observations": {}})
+
+    def test_merge_records(self):
+        records = {"off": [{"inputs": [[]], "count": 0}], "merged": [{"inputs": [[]], "count": 2}]}
+        self.check_mismatch("expect_merge_records", "'count': 2", "'count': 1",
+                            metadata={"expect_merge_records": records}, paths=[{"merge_records": 1}])
+
+    def test_symbolic_loop_decisions(self):
+        site = {"function": "prop", "pc": 2, "in_region": True, "visits": 4, "symbolic": 1}
+        self.check_mismatch("symbolic_loop_decisions", 0, 1, metadata={"symbolic_loop_decisions": 0},
+                            stats={"loop_observations": {"symbolic_loop_decisions": 1, "loop_decision_sites": [site]}})
+
+    def test_decided_read_ite_refs(self):
+        counts = dict.fromkeys(("read_ite_samples", "read_ite_symbolic_samples", "read_ite_observed",
+                                "read_ite_explicit_conditions", "decided_read_ite_refs"), 1)
+        self.check_mismatch("decided_read_ite_refs", 0, 1, metadata={"decided_read_ite_refs": 0},
+                            stats={"loop_observations": {**counts, "read_ite_incomplete_samples": 0}})
+
+    def test_loop_entries(self):
+        calls = [{"function": "step", "args": [{"kind": "integer", "value": "3"}]}]
+        self.check_mismatch("loop_entries", [2], [3],
+                            metadata={"loop_entries": [{"function": "step", "arg": 0, "values": [2]}]},
+                            stats={"loop_observations": {"calls": calls, "calls_truncated": False}})
+
+
 class ExactRejections(unittest.TestCase):
     def test_root_zero_requires_evidence_and_nested_attempts_are_not_root_rejections(self):
         started = {"kind": "merge_root_start", "attempt": 1}
@@ -353,9 +449,9 @@ class ExactRejections(unittest.TestCase):
     def test_long_profile_can_pin_its_own_partition(self):
         scene = {**DEFAULTS, "expect_paths_merged": 1, "expect_paths_unmerged": 3,
                  "long_merged": {"paths": 2}}
-        self.assertEqual(merged_expectations(scene, "default", "recursive"), 1)
-        self.assertEqual(merged_expectations(scene, "long", "flat"), 2)
-        self.assertEqual(merged_expectations(scene, "long", "off"), 3)
+        self.assertEqual(path_expectation(scene, "default", "recursive"), ("expect_paths_merged", 1))
+        self.assertEqual(path_expectation(scene, "long", "flat"), ("long_merged.paths", 2))
+        self.assertEqual(path_expectation(scene, "long", "off"), ("expect_paths_unmerged", 3))
 
     def test_profile_and_global_absence(self):
         specs = [{"reason": "StateEffect", "profile": "long", "count": 1},
@@ -735,10 +831,17 @@ class SceneConfiguration(unittest.TestCase):
                 self.assertEqual(main(), 2)
             self.assertIn("场景名重复", errors.getvalue())
 
-    def test_path_counts_are_optional_diagnostics(self):
-        self.assertIsNone(merged_expectations(parse_scene("", add_counts=False), "default", "off"))
+    def test_path_counts_must_be_nonnegative_integers(self):
         with self.assertRaisesRegex(CheckError, "expect_paths_merged"):
-            parse_scene("expect_paths_merged = -1", add_counts=False)
+            parse_scene("expect_paths_unmerged = 1\nexpect_paths_merged = -1", add_counts=False)
+        for field in ("expect_paths_unmerged", "expect_paths_merged"):
+            other = "expect_paths_merged" if field == "expect_paths_unmerged" else "expect_paths_unmerged"
+            with self.subTest(field=field), self.assertRaisesRegex(CheckError, field):
+                parse_scene(f"{other} = 1", add_counts=False)
+
+    def test_refutation_windows_requires_exact_counts(self):
+        with self.assertRaisesRegex(CheckError, "refutation_windows"):
+            parse_scene("refutation_windows = true")
 
     def test_retired_scene_fields_are_rejected(self):
         for key in ("ordered_memory_events", "expect_native_checks", "tail_function", "tail_function_calls"):
@@ -758,7 +861,7 @@ class SceneConfiguration(unittest.TestCase):
                 parse_scene(common + 'join_probes = [{ probe = "after_join", off = [["*"]], merged = '
                             + groups + ' }]')
 
-    def test_native_query_counts_are_diagnostic_even_when_missing_or_changed(self):
+    def test_native_query_count_requires_complete_diagnostics(self):
         scene = parse_scene('report_native_checks = { line = 1, count = 0 }')
         event = '{"kind":"probe_query_event","event":{"type":"check","source":{"file":0,"line1":1}}}\n'
         with tempfile.TemporaryDirectory() as temporary:
@@ -768,7 +871,7 @@ class SceneConfiguration(unittest.TestCase):
             source = root / "unreachable-reset.sail"
             (root / "model.ir").write_text(f'files "{source.name}"\n')
             process = SimpleNamespace(returncode=0, stdout="ok\n", stderr=event)
-            for stderr, count in ((event, 1), ("", None)):
+            for stderr in ("", '{"kind":"probe_query_event","event":{"type":"truncated"}}\n' + event):
                 with self.subTest(stderr=stderr):
                     process.stderr = stderr
 
@@ -781,10 +884,8 @@ class SceneConfiguration(unittest.TestCase):
                     with patch("run_scenarios.run", side_effect=property_run), patch(
                             "run_scenarios.summarize_paths", return_value=({}, [((),)])):
                         result = run_mode(scene, source, "default", "recursive", Path("property"), directory, 30)
-                    self.assertEqual(result.errors, [])
-                    self.assertEqual(result.assertions, [])
-                    report = result.diagnostics["reported_native_checks"]
-                    self.assertEqual((report["reference"], report["count"]), (0, count))
+                    self.assertEqual(len(result.errors), 1)
+                    self.assertRegex(result.errors[0], r"report_native_checks.*期望 0 次.*实际无法计数")
 
     def test_initialization_spec_registers_are_collected_from_rows(self):
         header = ('expected_outcomes = [{ input = [], values = { out_value = "true" }, '
@@ -891,13 +992,12 @@ class MergeCapabilityFailure(unittest.TestCase):
     def execute(self, *, repaired=False, error=None, extra=False, off_error=False, off_split=False):
         header = self.header + self.marker
         if off_split:
-            header = ('expect_paths_merged = 1\nexpect_paths_unmerged = 1\n'
+            header = ('expect_paths_merged = 1\nexpect_paths_unmerged = 2\n'
                       + header.replace("off = [[[0]], [[1]]]", 'off = [["*"]]')
                       + '[[capability_xfails]]\nmode = "off"\n'
                       'checks = { "join_probes.finish" = { reason = "逐值运行续接", groups = [[[0]], [[1]]] } }\n')
         scene = parse_scene(header, self.scenario, add_counts=not off_split)
         started = {"kind": "merge_root_start", "attempt": 1}
-        censused = {"kind": "call_census_enter", "function": "finish"}
         failure = {"kind": "merge_value_reject", "reason": "NoJoin", "rejection_id": 1}
         summary = {"kind": "merge_value_summary", "trigger": "final", "details_suppressed": 0}
         with tempfile.TemporaryDirectory() as directory:
@@ -912,32 +1012,28 @@ class MergeCapabilityFailure(unittest.TestCase):
                 broken = mode == "recursive" and not repaired
                 if mode == "recursive" and error == "timeout":
                     raise CheckError("property 执行超时")
-                logs = [censused, started, {"kind": "merge_root_end", "attempt": 1,
-                                           "outcome": "rejected" if broken else "success"}, summary]
-                if broken:
-                    logs.extend((censused, failure))
-                elif mode == "off":
-                    logs.append(censused)
-                actual = [path(f"(assert (= x #b{i}))") for i in (0, 1)] if mode == "off" or broken else [path()]
+                logs = [started, {"kind": "merge_root_end", "attempt": 1, "outcome": "success"}, summary]
+                actual = [path(f"(assert (= x #b{i}))") for i in (0, 1)] if mode == "off" else [path()]
                 for occurrence, observed in enumerate(actual):
                     if error != "missing-probe" or mode != "recursive":
                         observed["join_probes"] = [{"probe": "finish", "occurrence": occurrence, "guard_smtlib": "true"}]
+                if broken and error != "missing-probe":
+                    actual[0]["join_probes"] = [{"probe": "finish", "occurrence": i, "guard_smtlib": f"(= x #b{i})"}
+                                                for i in (0, 1)]
                 code = 0
                 if mode == "off" and off_error:
                     actual = actual[:1]
                 if mode == "recursive":
                     if error == "value":
-                        actual[1]["register_values"]["out_value"] = "#b0"
+                        actual[0]["register_values"]["out_value"] = "#b0"
                     if error == "terminal":
-                        actual[1]["terminal"] = "exit"
+                        actual[0]["terminal"] = "exit"
                     if error in ("crash", "execution"):
                         code = -6 if error == "crash" else 3
                     if error == "root":
                         logs = [row for row in logs if row["kind"] != "merge_root_end"]
-                    if error == "census":
-                        logs = [row for row in logs if row["kind"] != "call_census_enter"]
-                    if error == "summary":
-                        logs = [row for row in logs if row["kind"] != "merge_value_summary"]
+                    if error == "rejected":
+                        logs[1]["outcome"] = "rejected"
                     if error == "truncated":
                         logs.append({**summary, "trigger": "signal", "details_suppressed": 1})
                 if mode == "flat" and extra:
@@ -955,8 +1051,8 @@ class MergeCapabilityFailure(unittest.TestCase):
         results = self.execute()
         self.assertEqual([item.status for item in results.values()], ["PASS", "XFAIL", "PASS"])
         self.assertEqual(set(results["recursive"].capability_failures), set(results["recursive"].expected_failures))
-        self.assertEqual(results["recursive"].diagnostics["rejection_counts"], [1])
-        self.assertEqual(results["recursive"].diagnostics["root_rejections"], 1)
+        self.assertEqual(results["recursive"].diagnostics["expect_rejections"], [0])
+        self.assertEqual(results["recursive"].diagnostics["expect_root_rejections"], 0)
         repaired = self.execute(repaired=True)
         self.assertEqual([item.status for item in repaired.values()], ["PASS", "PASS", "PASS"])
         report = summary([({"id": "early-return"}, "B64", "default", repaired)])
@@ -964,7 +1060,7 @@ class MergeCapabilityFailure(unittest.TestCase):
         self.assertIn("XPASS", report)
         self.assertIn("early-return / B64 / default / recursive", report)
         self.assertNotIn("应删除的登记", summary([({"id": "early-return"}, "B64", "default", results)]))
-        self.assertEqual([item.status for item in self.execute(extra=True).values()], ["PASS", "XFAIL", "PASS"])
+        self.assertEqual([item.status for item in self.execute(extra=True).values()], ["PASS", "XFAIL", "FAIL"])
         self.assertEqual([item.status for item in self.execute(off_split=True).values()], ["XFAIL", "XFAIL", "PASS"])
 
     def test_process_semantics_and_missing_evidence_override_markers(self):
@@ -974,9 +1070,9 @@ class MergeCapabilityFailure(unittest.TestCase):
                 self.assertEqual([item.status for item in results.values()], ["PASS", "FAIL", "PASS"])
                 self.assertTrue(results["recursive"].errors)
         self.assertEqual([item.status for item in self.execute(off_error=True).values()], ["FAIL", "FAIL", "FAIL"])
-        for diagnostic in ("root", "census", "summary", "truncated", "json"):
+        for diagnostic in ("root", "rejected", "truncated", "json"):
             with self.subTest(diagnostic=diagnostic):
-                self.assertEqual(self.execute(error=diagnostic)["recursive"].status, "XFAIL")
+                self.assertEqual(self.execute(error=diagnostic)["recursive"].status, "FAIL")
 
     def test_sail_compile_failure_is_reported_in_every_cell(self):
         scene = parse_scene(self.header + self.marker, self.scenario)
@@ -1107,6 +1203,32 @@ class LoopObservations(unittest.TestCase):
         result.assertions.clear()
         verify_loop_observations(scene, result)
         self.assertIn("轮次期望", result.assertions[0])
+
+    def test_round_guard_pins_the_bits_shared_by_one_boolean(self):
+        scene = parse_scene('inputs = { path_cfg = 3 }\nround_guard = { function = "step", arg = 0, '
+                            'input = "path_cfg", rounds = [{ value = 3, bits = [0, 1, 2], shared_bits = [0, 1] }] }',
+                            "loops/round-guard-no-growth")
+        bits = [f"(= ((_ extract {i} {i}) k!1) #b1)" for i in range(3)]
+        for alias in ("k!39", "k!41"):
+            definition = f"(= {alias} (and {bits[0]} {bits[1]}))"
+            snapshot = {"atoms": [alias, bits[2], definition], "inputs": {"path_cfg": {"width": 3, "term": "k!1"}},
+                        "declarations": f"(declare-fun k!1 () (_ BitVec 3))\n(declare-fun {alias} () Bool)\n"}
+            call = {"function": "step", "args": [{"kind": "integer", "value": "3"}], "parent_instance": 1,
+                    "path_assertions": snapshot}
+            observations = {"calls": [call], "calls_truncated": False}
+            result = ModeResult(diagnostics={"loop_observations": observations})
+            verify_loop_observations(scene, result)
+            self.assertEqual(result.assertions, [])
+            for atoms in ([alias, bits[2], definition, bits[2]], [alias, bits[2], f"(= {alias} {bits[0]})"],
+                          [alias, bits[0], f"(= {alias} (and {bits[1]} {bits[2]}))"]):
+                with self.subTest(atoms=atoms):
+                    snapshot["atoms"] = atoms
+                    result.assertions.clear()
+                    verify_loop_observations(scene, result)
+                    self.assertIn("round_guard", result.assertions[0])
+            snapshot["atoms"] = bits
+            with self.assertRaisesRegex(CheckError, "round_guard.*期望.*实际"):
+                verify_loop_observations(scene, result)
 
     def test_read_ref_zero_requires_complete_read_observations(self):
         scene = parse_scene("decided_read_ite_refs = 0", "memory/ram-read-after-decided-guard")
