@@ -1362,3 +1362,36 @@ fn repeated_fields_use_a_divisor_from_small_premises() {
         assert_eq!(solver.check_sat_with(&choice(3), info), Sat);
     });
 }
+
+#[test]
+fn partitioned_exit_uses_complete_first_check_only_for_fragment_errors() {
+    in_default_process("partitioned_exit_uses_complete_first_check_only_for_fragment_errors", || {
+        for partitioned in [false, true] {
+            let ctx = Context::new(Config::new());
+            let mut solver = Solver::<B64>::new(&ctx);
+            let loc = SourceLoc::unknown();
+            let input = solver.declare_bitvector(8, loc);
+            let select = solver.declare_const(smtlib::Ty::Bool, loc);
+            let actual = solver.declare_bitvector(8, loc);
+            solver.assert_eq(Var(input), smtlib::bits64(7, 8));
+            let scope = solver.start_transaction_with_guard(Some(Var(select)));
+            solver.assert_eq(Var(actual), Bvadd(Box::new(Var(input)), Box::new(smtlib::bits64(2, 8))));
+            assert_eq!(solver.check_region_exit(loc, partitioned), Some(Sat));
+            let (used, assumptions) = z3_timeout::last_solver_query();
+            assert_eq!(used != solver.z3_solver as usize, partitioned, "仅认证已拆片的失败出口时使用完整公式首查");
+            if partitioned {
+                assert_eq!(assumptions, 0);
+            }
+            let mut model = solver.take_stashed_model().unwrap();
+            assert_eq!(model.get_var(actual).unwrap().unwrap_exp(), smtlib::bits64(9, 8));
+            assert_eq!(model.get_var(select).unwrap().unwrap_exp(), Bool(true));
+            drop(model);
+            let arm = solver.start_transaction_with_guard(Some(Not(Box::new(Var(select)))));
+            assert_eq!(solver.check_region_exit(loc, partitioned), Some(Unsat));
+            solver.rollback_transaction(arm);
+            solver.rollback_transaction(scope);
+            solver.assert(Not(Box::new(Var(select))));
+            assert_eq!(solver.check_sat(loc), Sat);
+        }
+    });
+}

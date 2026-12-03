@@ -807,3 +807,32 @@ fn large_verifiers_share_one_heap_reclaim_interval() {
     assert!(!reclaim_after_large_verifier(&last, start + Duration::from_secs(59), 12 * 1024 * 1024 * 1024));
     assert!(reclaim_after_large_verifier(&last, start + Duration::from_secs(60), 12 * 1024 * 1024 * 1024));
 }
+
+#[test]
+fn preceding_proven_conjunct_removes_only_later_identical_violations() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    for possible in [false, true] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let requires = solver.declare_const(Ty::Bool, info);
+        let independent = solver.declare_const(Ty::Bool, info);
+        solver.assert(Exp::Var(requires));
+        if !possible {
+            solver.assert(Exp::Var(independent));
+        }
+        solver.with_deferred_region_queries(|solver| {
+            let root = solver.start_transaction();
+            let other = solver.declare_const(Ty::Bool, info);
+            // 独立谓词即使出现在先前的析取项中，其反例仍可能成立。
+            solver.assert(Exp::Or(Box::new(Exp::Var(independent)), Box::new(Exp::Var(other))));
+            for _ in 0..32 {
+                solver.defer_assertion(Exp::Var(requires), info);
+            }
+            solver.defer_assertion(Exp::Var(independent), info);
+            assert_eq!(solver.check_deferred_assertions(info), Some(if possible { Sat } else { Unsat }));
+            assert_eq!(TEST_RETAINED_OBLIGATIONS.get(), 2, "只有第一项和独立的末项仍需认证");
+            solver.rollback_transaction(root);
+        });
+    }
+}

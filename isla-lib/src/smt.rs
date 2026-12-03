@@ -4506,6 +4506,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub fn check_sat(&mut self, info: SourceLoc) -> SmtResult {
+        self.check_sat_for_exit(info, false)
+    }
+
+    fn check_sat_for_exit(&mut self, info: SourceLoc, partitioned_errors: bool) -> SmtResult {
         if self.no_smt() && !self.boolean_proof_active {
             return Error(self.no_smt_cannot_continue("model_or_general_query", info));
         }
@@ -4526,7 +4530,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if self.witness_fast_sat(&assumptions, false, info, SmtOperation::CheckSat) {
             return Sat;
         }
-        let query = self.query_solver(&assumptions, false);
+        // 已有错误叶来自具体控制片时，汇合后的正常域要同时覆盖这些互斥片。
+        // 完整前提一次装入，避免增量假设使位向量首查失去预处理。
+        let query =
+            if partitioned_errors && !self.incremental_checks && SMT_CONFIG.get().unwrap().tactic == Tactic::Default {
+                if crate::executor::stats::region_progress::needs_footprint() {
+                    self.profile_query_footprint(&assumptions);
+                }
+                let _setup = WorkTimer::start(WorkKind::QuerySetup);
+                self.independent_query(&assumptions, None)
+            } else {
+                self.query_solver(&assumptions, false)
+            };
         let shadow = self.shadow_probe(query.z3_solver, query.assumptions(&assumptions));
         let slow_query = self.slow_query_begin(query.z3_solver);
         let resource_budget = query.resource_budget(None);

@@ -340,6 +340,7 @@ fn projection_slices_definitions_and_assertions_by_anchor() {
         solver.assert(Exp::Or(Box::new(Exp::Var(flag)), Box::new(equal(sibling, 19))));
     }
     let guard = not(Exp::Bvugt(Box::new(Exp::Var(widened)), Box::new(bits64(3, 8))));
+    let scope = solver.start_transaction();
     solver.assert(not(Exp::Eq(Box::new(Exp::Var(width)), Box::new(bits64(3, 7)))));
     let prefix = PathConditions::new(&solver).unwrap();
     let anchor = solver.translate_exp(&Exp::Var(source));
@@ -378,8 +379,20 @@ fn projection_slices_definitions_and_assertions_by_anchor() {
     let expected = solver.reference_projection(&prefix, target, source, candidates.clone());
     PROJECT_DEFINITION_VISITS.set(0);
     PROJECT_ASSERTION_VISITS.set(0);
-    assert_eq!(solver.project_finite_values(&prefix, target, source, candidates), expected);
+    PROJECT_ASSERTION_TRANSLATIONS.set(0);
+    assert_eq!(solver.project_finite_values(&prefix, target, source, candidates.clone()), expected);
     assert_eq!((PROJECT_DEFINITION_VISITS.get(), PROJECT_ASSERTION_VISITS.get()), visits);
+    assert_eq!(PROJECT_ASSERTION_TRANSLATIONS.get(), 0, "相同断言和代入已分别查过");
+    drop(prefix);
+    solver.rollback_transaction(scope);
+    let sibling = solver.start_transaction();
+    solver.assert(not(Exp::Eq(Box::new(Exp::Var(width)), Box::new(bits64(1, 7)))));
+    let prefix = PathConditions::new(&solver).unwrap();
+    let distinct = solver.reference_projection(&prefix, target, source, candidates.clone());
+    assert_ne!(distinct, expected, "同一断言位置在兄弟臂排除另一写宽");
+    assert_eq!(solver.project_finite_values(&prefix, target, source, candidates), distinct);
+    drop(prefix);
+    solver.rollback_transaction(sibling);
 }
 
 #[test]
