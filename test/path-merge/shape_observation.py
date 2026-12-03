@@ -62,17 +62,17 @@ def prepare(paths, reachability, outcomes, scene, locations, edge_observer):
     repeated = sorted(value for value, count in counts.items() if count != 1)
     check(not repeated and set(counts) == expected,
           f"叶子守卫未形成合法输入分区，重叠 {repeated}，缺失 {sorted(expected - counts.keys())}")
+    native_edges = defaultdict(set)
+    for path, reachable in zip(paths, reachability, strict=True):
+        for edge, values in edge_observer(path, reachable).items():
+            native_edges[edge].update(values)
     try:
-        graph = control_graph(paths, locations)
+        graph = control_graph(paths, locations, native_edges)
         analysis = Reconstructor(graph)
         tree = analysis.run()
         check(tree is not None, f"实际 DAG 无法写成第七稿结构 {analysis.explanation()}")
     except (AssertionError, RecursionError) as error:
         raise ShapeError(f"控制边不符合第七稿 {error}") from error
-    native_edges = defaultdict(set)
-    for path, reachable in zip(paths, reachability, strict=True):
-        for edge, values in edge_observer(path, reachable).items():
-            native_edges[edge].update(values)
     edges = {}
     for identifier, node in graph.nodes.items():
         for edge in graph.inputs[identifier]:
@@ -92,7 +92,7 @@ def location_key(node):
     if result is None:
         raise ShapeError(f"{node.kind} {node.detail['label']} 无法定位")
     function, place = result.groups()
-    return (node.kind, int(place)), (node.detail.get("site_pc", node.detail["pc"]), function) if place.isdecimal() else None
+    return (node.kind, int(place)), (node.detail.get("site_pc", node.detail["pc"]), function)
 
 
 def render_cells(cells, source, *, generate):
@@ -156,7 +156,7 @@ def build_tree(cell, labels, inputs, outcomes, observe):
     def guard_set(coordinates):
         return set().union(*(edges[Edge(*edge)] for edge in coordinates))
 
-    def annotate(node, site):
+    def annotate(node):
         at = node.detail["label"]
         match = POSITION.fullmatch(at)
         check(match, f"{node.kind} {at} 无法定位")
@@ -213,6 +213,6 @@ def build_tree(cell, labels, inputs, outcomes, observe):
             children = tuple(facts)
         elif "children" in data:
             children = tuple(map(convert, data["children"]))
-        return Shape(kind, (annotate(actual, at),), tuple(props), children, domain)
+        return Shape(kind, (annotate(actual),), tuple(props), children, domain)
 
     return tuple(map(convert, tree))

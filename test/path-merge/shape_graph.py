@@ -195,8 +195,21 @@ def has_catch(identifier, raw, successors):
     return False
 
 
-def control_graph(paths, locations):
+def control_graph(paths, locations, live_edges):
     raw, endings = read_native(paths)
+    for identifier, node in list(raw.items()):
+        if not node["parents"]:
+            continue
+        live = [(slot, parent) for slot, parent in enumerate(node["parents"])
+                if live_edges.get((identifier, slot))]
+        if not live:
+            del raw[identifier]
+            continue
+        node["parents"] = tuple(parent for _, parent in live)
+        if node["kind"] == "join" and len(live) == 1:
+            # 交付守卫判定只剩一臂时，原指令仍可作为另一分组的到达点。
+            node["kind"] = "step"
+            node["incoming"] = [(identifier, live[0][0])]
     for index, (tail, path) in enumerate(endings):
         terminal = path.get("terminal", "normal")
         identifier = max(raw) + 1
