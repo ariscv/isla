@@ -16,7 +16,7 @@ pub(super) struct LoopExitWitness<'ctx> {
 }
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
-    fn check_feasibility_query(
+    pub(super) fn check_feasibility_query(
         &self,
         query: &query::QuerySolver<'_>,
         condition: &Exp<Sym>,

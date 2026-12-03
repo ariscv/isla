@@ -29,6 +29,26 @@ impl<'ctx, B: BV> ArmErrorReplay<'ctx, B> {
         arm_error_proof::proves_dead(&target, verifier.replay_assertions.as_ref().unwrap())
     }
 
+    pub(crate) fn sliced_contradiction(&mut self, point: &Checkpoint<B>, guard: Sym, info: SourceLoc) -> bool {
+        let verifier = self.restore(point);
+        if !verifier.validates_candidates()
+            || SMT_CONFIG.get().unwrap().tactic != Tactic::Default
+            || dump::dumps_slow_queries()
+        {
+            return false;
+        }
+        let target = Exp::Var(guard);
+        let goal = verifier.translate_exp(&target);
+        let assertions = verifier.replay_assertions.as_ref().unwrap();
+        let Some(mut roots) = arm_error_proof::relevant_assertions(&goal, assertions) else {
+            return false;
+        };
+        roots.push(goal.z3_ast);
+        let query = verifier.query_from_assertions(&roots);
+        let _scope = crate::executor::stats::region_progress::QueryScope::enter("arm_error_dependency_slice");
+        matches!(verifier.check_feasibility_query(&query, &target, info), Unsat)
+    }
+
     pub(super) fn restore(&mut self, point: &Checkpoint<B>) -> &Solver<'ctx, B> {
         let verifier = &mut self.verifier;
         // verifier.trace.tail 持有上一叶直到比较结束，两侧地址都来自仍存活的不可变事件。

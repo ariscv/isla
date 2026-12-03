@@ -151,6 +151,12 @@ fn prepare<B: BV>(errors: &[Task<B>], solver: &Solver<B>) -> Vec<Option<SmtResul
         if replay.proves_dead(&task.checkpoint, guard) {
             prepared[index] = Some(SmtResult::Unsat);
         } else if let Some(key) = task.frame.arm_error_slice.and_then(|slice| slice.key()) {
+            let (_, source) = failed_goal(task);
+            if replay.sliced_contradiction(&task.checkpoint, guard, source) {
+                prepared[index] = Some(SmtResult::Unsat);
+                record(task, "dependency_slice", prepared[index].as_ref(), start.elapsed());
+                continue;
+            }
             slices.entry(key).or_default().push(index);
         }
         record(task, "local", prepared[index].as_ref(), start.elapsed());
