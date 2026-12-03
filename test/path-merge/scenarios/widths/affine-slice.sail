@@ -2,8 +2,6 @@
 // title = "层号乘加得到同宽切片"
 // intent = "两端点之差恒为 3，四个层号共用一次四位切片。从最低半字节起依次读到 D、C、B、A。"
 // inputs = { path_level = 2 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "高低端点共用一个层号，四个结果位宽相同。"
 // loop_entries = [{ function = "slice_level", arg = 0, values = [0xabcd] }]
 // expected_outcomes = [

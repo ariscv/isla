@@ -2,8 +2,6 @@
 // title = "分支将断言失败输入隔离成叶子"
 // intent = "x=0 且 y=0 时断言失败。失败叶保留断言前的 A 写入，另外两种正常控制流共用一次写回。"
 // inputs = { path_x = 2, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "RegionEscaped", count = 0 }, { reason = "SymbolicAssertion", count = 0 }, { reason = "Assert", count = 0 }]
 // expect_root_rejections = 0
 // registers = ["A"]

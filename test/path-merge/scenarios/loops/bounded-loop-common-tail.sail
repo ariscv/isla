@@ -3,8 +3,6 @@
 // intent = "n 次迭代从 0x5000 起逐字节写 0x51，再写 0x50ff 并返回 n。公共尾段关闭合并时进入四次，合并后一次。"
 // inputs = { path_n = 2 }
 // sequential_ram = true
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "无回跳预算时，四个正常出口共用一条路径和一次尾段推演。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b00" }, accesses = [{ operation = "write", address = "0x50ff", bytes = 1, data = "0x5f" }] },

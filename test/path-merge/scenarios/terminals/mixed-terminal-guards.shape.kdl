@@ -2,31 +2,31 @@ shape mixed-terminal-guards
 observe out_value
 
 mode off {
-    fork choose-x-b010 at="prop:37" {
+    fork choose-x-b010 at="prop:35" {
         arm "(= path_x #b010)" {
-            leaf finish-x-b010 at="prop:37" kind="exit" {
+            leaf finish-x-b010 at="prop:35" kind="exit" {
                 guard "(= path_x #b010)"
                 reg out_value "#x55"
             }
         }
         arm "(or (= path_x #b000) (= path_x #b001) (= path_x #b011) (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-            fork choose-x-b011 at="prop:38" {
+            fork choose-x-b011 at="prop:36" {
                 arm "(= path_x #b011)" {
-                    leaf finish-x-b011 at="prop:38" kind="assert" {
+                    leaf finish-x-b011 at="prop:36" kind="assert" {
                         guard "(= path_x #b011)"
                         reg out_value "#x55"
                     }
                 }
                 arm "(or (= path_x #b000) (= path_x #b001) (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-                    fork choose-x-b100 at="prop:39" {
+                    fork choose-x-b100 at="prop:37" {
                         arm "(= path_x #b100)" {
-                            leaf finish-x-b100 at="prop:39" kind="exception" {
+                            leaf finish-x-b100 at="prop:37" kind="exception" {
                                 guard "(= path_x #b100)"
                                 reg out_value "#x55"
                             }
                         }
                         arm "(or (= path_x #b000) (= path_x #b001) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-                            fork choose-value-x at="prop:40" {
+                            fork choose-value-x at="prop:38" {
                                 arm "(= path_x #b000)" {
                                     leaf done at="prop:end" kind="normal" {
                                         guard "(= path_x #b000)"
@@ -51,31 +51,31 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b010 at="prop:37" {
+    fork choose-x-b010 at="prop:35" {
         arm "(= path_x #b010)" {
-            leaf finish-x-b010 at="prop:37" kind="exit" {
+            leaf finish-x-b010 at="prop:35" kind="exit" {
                 guard "(= path_x #b010)"
                 reg out_value "#x55"
             }
         }
         arm "(or (= path_x #b000) (= path_x #b001) (= path_x #b011) (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-            fork choose-x-b011 at="prop:38" {
+            fork choose-x-b011 at="prop:36" {
                 arm "(= path_x #b011)" {
-                    leaf finish-x-b011 at="prop:38" kind="assert" {
+                    leaf finish-x-b011 at="prop:36" kind="assert" {
                         guard "(= path_x #b011)"
                         reg out_value "#x55"
                     }
                 }
                 arm "(or (= path_x #b000) (= path_x #b001) (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-                    fork choose-x-b100 at="prop:39" {
+                    fork choose-x-b100 at="prop:37" {
                         arm "(= path_x #b100)" {
-                            leaf finish-x-b100 at="prop:39" kind="exception" {
+                            leaf finish-x-b100 at="prop:37" kind="exception" {
                                 guard "(= path_x #b100)"
                                 reg out_value "#x55"
                             }
                         }
                         arm "(or (= path_x #b000) (= path_x #b001) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-                            fork choose-value-x at="prop:40" {
+                            fork choose-value-x at="prop:38" {
                                 arm "(= path_x #b000)"
                                 arm "(or (= path_x #b001) (= path_x #b101) (= path_x #b110) (= path_x #b111))"
                             }
@@ -85,7 +85,7 @@ mode merged {
             }
         }
     }
-    join resume-finish-value at="prop:41"
+    join resume-finish-value at="prop:39"
     leaf done at="prop:end" kind="normal" {
         guard "(or (= path_x #b000) (= path_x #b001) (= path_x #b101) (= path_x #b110) (= path_x #b111))"
         return "true"

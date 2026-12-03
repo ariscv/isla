@@ -2,13 +2,13 @@ shape loop-first-set-return
 observe out_value
 
 mode off {
-    fork choose-v-i at="find:46" {
+    fork choose-v-i at="find:44" {
         arm "(or (= path_x #b0000) (= path_x #b0010) (= path_x #b0100) (= path_x #b0110) (= path_x #b1000) (= path_x #b1010) (= path_x #b1100) (= path_x #b1110))" {
-            fork choose-v-i at="find:46" {
+            fork choose-v-i at="find:44" {
                 arm "(or (= path_x #b0000) (= path_x #b0100) (= path_x #b1000) (= path_x #b1100))" {
-                    fork choose-v-i at="find:46" {
+                    fork choose-v-i at="find:44" {
                         arm "(or (= path_x #b0000) (= path_x #b1000))" {
-                            fork choose-v-i at="find:46" {
+                            fork choose-v-i at="find:44" {
                                 arm "(= path_x #b0000)" {
                                     leaf done at="prop:end" kind="normal" {
                                         guard "(= path_x #b0000)"
@@ -62,13 +62,13 @@ mode off {
 }
 
 mode merged {
-    fork choose-v-i at="find:46" {
+    fork choose-v-i at="find:44" {
         arm "(or (= path_x #b0000) (= path_x #b0010) (= path_x #b0100) (= path_x #b0110) (= path_x #b1000) (= path_x #b1010) (= path_x #b1100) (= path_x #b1110))" {
-            fork choose-v-i at="find:46" {
+            fork choose-v-i at="find:44" {
                 arm "(or (= path_x #b0000) (= path_x #b0100) (= path_x #b1000) (= path_x #b1100))" {
-                    fork choose-v-i at="find:46" {
+                    fork choose-v-i at="find:44" {
                         arm "(or (= path_x #b0000) (= path_x #b1000))" {
-                            fork choose-v-i at="find:46" {
+                            fork choose-v-i at="find:44" {
                                 arm "(= path_x #b0000)"
                                 arm "(= path_x #b1000)" {
                                     ret find-ret-1 at="find:#1"

@@ -2,8 +2,6 @@
 // title = "循环内未捕获异常到达占位返回"
 // intent = "x=1 且 y=1 时抛出 E(0xe1)。有回边的区域不能直接发布这个占位返回。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 2
 // expect_rejections = [{ reason = "Arbitrary", count = 2, function = "prop", pc = 58, stage = "arm_execution", handling = "rejected" }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x00" }, accesses = [] },

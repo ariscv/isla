@@ -2,9 +2,9 @@ shape overlapping-string-label-sets
 observe out_value
 
 mode off {
-    fork choose-label-x at="prop:32" {
+    fork choose-label-x at="prop:30" {
         arm "(= path_x #b0)" {
-            fork choose-y-b0 at="prop:33" {
+            fork choose-y-b0 at="prop:31" {
                 arm "(= path_y #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_x #b0) (= path_y #b0))"
@@ -22,7 +22,7 @@ mode off {
             }
         }
         arm "(= path_x #b1)" {
-            fork choose-y-b0-2 at="prop:35" {
+            fork choose-y-b0-2 at="prop:33" {
                 arm "(= path_y #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_x #b1) (= path_y #b0))"
@@ -43,25 +43,25 @@ mode off {
 }
 
 mode merged {
-    fork choose-label-x at="prop:32" {
+    fork choose-label-x at="prop:30" {
         arm "(= path_x #b0)" {
-            fork choose-y-b0 at="prop:33" {
+            fork choose-y-b0 at="prop:31" {
                 arm "(= path_y #b0)"
                 arm "(= path_y #b1)"
             }
         }
         arm "(= path_x #b1)" {
-            fork choose-y-b0-2 at="prop:35" {
+            fork choose-y-b0-2 at="prop:33" {
                 arm "(= path_y #b0)"
                 arm "(= path_y #b1)"
             }
         }
     }
-    join resume-out-value-project-label at="prop:37"
-    fork choose-label-b at="project_label:27" {
+    join resume-out-value-project-label at="prop:35"
+    fork choose-label-b at="project_label:25" {
         arm "(and (= path_x #b0) (= path_y #b0))"
         arm "(or (and (= path_x #b0) (= path_y #b1)) (= path_x #b1))" {
-            fork choose-label-b-2 at="project_label:27" {
+            fork choose-label-b-2 at="project_label:25" {
                 arm "(and (= path_x #b1) (= path_y #b1))"
                 arm "(or (= path_x #b0) (and (= path_x #b1) (= path_y #b0)))"
             }

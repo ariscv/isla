@@ -4,8 +4,6 @@
 // inputs = { path_a = 1, path_z = 1, path_w = 1 }
 // merge_concrete_values = false # 非缺省配置
 // expect_local_rejections = [{ function = "prop", pc = 49, reason = "IncompatibleState" }, { function = "prop", pc = 28, reason = "IncompatibleState" }]
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "四条普通路径合成一个完整输入域，保留逐输入的两位输出。"
 // expected_outcomes = [
 //   { input = [0, 0, 0], values = { out_value = "#b00" }, accesses = [] },

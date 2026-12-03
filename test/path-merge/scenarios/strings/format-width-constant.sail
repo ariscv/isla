@@ -2,8 +2,6 @@
 // title = "格式化需要完整的具体值候选的合并对照"
 // intent = "用固定十二位零代替格式化实参。取消宽度具体化需求，x=1 统一取 0xB2。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "UnknownFiniteDomain", count = 0 }, { reason = "RetryOperand", subreason = "Scalar", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xa1" }, accesses = [] },

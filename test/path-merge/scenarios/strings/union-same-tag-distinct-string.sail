@@ -2,8 +2,6 @@
 // title = "比较同一标签的不同字符串"
 // intent = "两臂均取 P，解包后分别得到 a 和 c，仅后者等于 c。关闭合并时两臂各进入一次续接，汇合后只进入一次。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "P 的负载按 x 选择原字符串，解包后与 c 比较仅在 x=1 时为真。"
 // status = "ready"
 // expected_outcomes = [

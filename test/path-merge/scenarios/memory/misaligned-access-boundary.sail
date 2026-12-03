@@ -3,8 +3,6 @@
 // intent = "两字节 LOAD 和 STORE 分别覆盖逆序先访高地址、正序立即报错以及后半段落在设备或 IO 时的部分访存。"
 // sequential_ram = true
 // inputs = { path_boundary_case = 2, path_store = 1 }
-// expect_paths_unmerged = 0
-// expect_paths_merged = 0
 // observe = "last_data"
 // registers = ["last_address"]
 // expected_outcomes = [

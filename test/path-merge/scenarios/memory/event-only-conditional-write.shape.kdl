@@ -2,7 +2,7 @@ shape event-only-conditional-write
 observe out_value
 
 mode off {
-    fork choose-x-b0 at="prop:32" {
+    fork choose-x-b0 at="prop:30" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,11 +21,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b0 at="prop:32" {
+    fork choose-x-b0 at="prop:30" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-finish-sail-zero-extend at="prop:34"
+    join resume-finish-sail-zero-extend at="prop:32"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

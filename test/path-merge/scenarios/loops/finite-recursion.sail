@@ -3,8 +3,6 @@
 // title = "有限深度的递归展开与出口汇合"
 // intent = "二位参数每层减 1，遇零停止。每层先写入再调用下一层，回程累计层数。深度 0 至 3 的递归全部返回 prop 后共用写回。"
 // inputs = { path_n = 2 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "零至三层的调用树返回后共享同一后续，每一层在其深度对应的地址恰写一次。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b00" }, accesses = [] },

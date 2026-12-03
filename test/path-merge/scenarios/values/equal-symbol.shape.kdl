@@ -2,7 +2,7 @@ shape equal-symbol
 observe out_value
 
 mode off {
-    fork choose-v-x at="prop:34" {
+    fork choose-v-x at="prop:32" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,11 +21,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-v-x at="prop:34" {
+    fork choose-v-x at="prop:32" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-write-and-check-v at="prop:35"
+    join resume-write-and-check-v at="prop:33"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

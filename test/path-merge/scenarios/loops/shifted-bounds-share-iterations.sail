@@ -2,8 +2,6 @@
 // title = "相同轮数的不同起点共享一次展开"
 // intent = "两组不同下标各走一轮，另外两组分别走零轮和两轮。核对每轮从实际下标计算数据。"
 // inputs = { path_x = 2 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // symbolic_loop_decisions = 0
 // loop_entries = [{ function = "item_at", arg = 0, values = ["symbolic", 0, 1] }]
 // must_merge = "两个一轮区间共用一次循环体调用，两轮区间的下标可具体化，循环体总共运行三次。"

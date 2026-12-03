@@ -2,7 +2,7 @@ shape vector-index-symbolic
 observe out_value
 
 mode off {
-    fork choose-value-x at="prop:35" {
+    fork choose-value-x at="prop:33" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,11 +21,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-value-x at="prop:35" {
+    fork choose-value-x at="prop:33" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-finish-value at="prop:36"
+    join resume-finish-value at="prop:34"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

@@ -2,8 +2,6 @@
 // title = "一臂直接退出的合并对照"
 // intent = "把显式退出改为空操作，两个输入都执行 finish 并分别写回 0xA1／0xB2。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "Exit", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1" }, accesses = [] },

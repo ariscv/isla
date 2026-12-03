@@ -3,8 +3,6 @@
 // title = "段数由地址低位决定：入口按段数拆开，出口再合并"
 // intent = "模仿 split_misaligned 与 vmem_write_addr 的 repeat；段数 n∈{1,2,4} 是循环控制变量，进入循环前按值分开，每支轮数具体；各支结束后合并，写事件带守卫。三种段数结束后只写回一次计数。"
 // inputs = { path_low = 2 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // symbolic_loop_decisions = 0
 // loop_entries = [{ function = "write_segments", arg = 0, values = [1, 2, 4] }]
 // must_merge = "三种段数的循环出口汇合为一条路径；各次子写为带守卫的写事件。"

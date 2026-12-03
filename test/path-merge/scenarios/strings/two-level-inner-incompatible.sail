@@ -4,8 +4,6 @@
 // inputs = { path_a = 1, path_z = 1 }
 // merge_concrete_values = false # 非缺省配置
 // expect_local_rejections = [{ function = "prop", pc = 30, reason = "IncompatibleState" }]
-// expect_paths_unmerged = 3
-// expect_paths_merged = 2
 // must_merge = "a=0,z=0 与 a=1 的标签同为 p，状态等价，必须在外层汇合点并成一条路径。"
 // must_not_merge = "a=0,z=1 的标签是 q，与 p 不能并。"
 // expected_outcomes = [

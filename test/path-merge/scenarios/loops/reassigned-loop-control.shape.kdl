@@ -2,7 +2,7 @@ shape reassigned-loop-control
 observe out_value
 
 mode off {
-    fork choose-remaining-count at="count_rounds:36" {
+    fork choose-remaining-count at="count_rounds:34" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,16 +21,16 @@ mode off {
 }
 
 mode merged {
-    fork choose-remaining-count at="count_rounds:36" {
+    fork choose-remaining-count at="count_rounds:34" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-remaining-count at="count_rounds:36"
+    join resume-remaining-count at="count_rounds:34"
     fork count-rounds-fork-1 at="count_rounds:#1" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-while-remaining at="count_rounds:34"
+    join resume-while-remaining at="count_rounds:32"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

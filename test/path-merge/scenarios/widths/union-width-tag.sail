@@ -2,8 +2,6 @@
 // title = "调用者只检查 Ok 标签"
 // intent = "x=3 返回 Err，x=0、1/2 分别返回 32、64 位的 Ok。调用方对全部输入只需做一次标签投影。"
 // inputs = { path_x = 2 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // must_merge = "调用者只检查标签时，三个输入域共用一条继续路径。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "true" }, accesses = [] },

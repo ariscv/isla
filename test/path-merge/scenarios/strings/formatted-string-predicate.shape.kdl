@@ -2,7 +2,7 @@ shape formatted-string-predicate
 observe out_value
 
 mode off {
-    fork choose-value-text at="prop:31" {
+    fork choose-value-text at="prop:29" {
         arm "(= path_x #b01)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b01)"
@@ -21,11 +21,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-value-text at="prop:31" {
+    fork choose-value-text at="prop:29" {
         arm "(= path_x #b01)"
         arm "(or (= path_x #b00) (= path_x #b10) (= path_x #b11))"
     }
-    join resume-finish-value at="prop:32"
+    join resume-finish-value at="prop:30"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

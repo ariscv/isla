@@ -2,7 +2,7 @@ shape union-width-tag
 observe out_value
 
 mode off {
-    fork choose-x-b11 at="respond:25" {
+    fork choose-x-b11 at="respond:23" {
         arm "(= path_x #b11)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b11)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))" {
-            fork choose-x-b00 at="respond:26" {
+            fork choose-x-b00 at="respond:24" {
                 arm "(= path_x #b00)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b00)"
@@ -32,21 +32,21 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b11 at="respond:25" {
+    fork choose-x-b11 at="respond:23" {
         arm "(= path_x #b11)"
         arm "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))" {
-            fork choose-x-b00 at="respond:26" {
+            fork choose-x-b00 at="respond:24" {
                 arm "(= path_x #b00)"
                 arm "(or (= path_x #b01) (= path_x #b10))"
             }
         }
     }
     join respond-join-end at="respond:end"
-    fork choose-v-ok at="is_ok:33" {
+    fork choose-v-ok at="is_ok:31" {
         arm "(= path_x #b11)"
         arm "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))"
     }
-    join resume-v-ok at="is_ok:33"
+    join resume-v-ok at="is_ok:31"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

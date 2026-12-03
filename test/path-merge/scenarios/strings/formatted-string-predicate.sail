@@ -2,8 +2,6 @@
 // title = "按格式化字符串的相等条件分组"
 // intent = "只按字符串相等的真假分组。0b01 对应 0xA1，其余三种输入对应 0xB2。"
 // inputs = { path_x = 2 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xb2" }, accesses = [] },
 //   { input = [1], values = { out_value = "#xa1" }, accesses = [] },

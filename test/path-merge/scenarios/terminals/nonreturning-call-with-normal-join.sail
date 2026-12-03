@@ -2,8 +2,6 @@
 // title = "不返回的调用与三个正常臂共享分支"
 // intent = "x=3 保留退出前写入，另外三个输入各返回一个值并汇合到同一次尾段。"
 // inputs = { path_x = 2 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "RegionEscaped", count = 0 }, { reason = "Exit", count = 0 }]
 // expect_root_rejections = 0
 // registers = ["A"]

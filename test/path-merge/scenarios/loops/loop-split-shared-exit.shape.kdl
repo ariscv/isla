@@ -2,9 +2,9 @@ shape loop-split-shared-exit
 observe out_value
 
 mode off {
-    fork choose-n-x at="walk:40" {
+    fork choose-n-x at="walk:38" {
         arm "(or (= path_x #b00) (= path_x #b10))" {
-            fork choose-x-xff at="walk:47" {
+            fork choose-x-xff at="walk:45" {
                 arm "(= path_x #b00)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b00)"
@@ -24,7 +24,7 @@ mode off {
             }
         }
         arm "(or (= path_x #b01) (= path_x #b11))" {
-            fork choose-x-xff at="walk:47" {
+            fork choose-x-xff at="walk:45" {
                 arm "(= path_x #b01)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b01)"
@@ -47,19 +47,19 @@ mode off {
 }
 
 mode merged {
-    fork choose-n-x at="walk:40" {
+    fork choose-n-x at="walk:38" {
         arm "(or (= path_x #b00) (= path_x #b10))"
         arm "(or (= path_x #b01) (= path_x #b11))"
     }
-    join resume-n-x at="walk:40"
-    fork choose-order-segment-order at="walk:41" {
+    join resume-n-x at="walk:38"
+    fork choose-order-segment-order at="walk:39" {
         arm "(or (= path_x #b00) (= path_x #b10))"
         arm "(or (= path_x #b01) (= path_x #b11))"
     }
-    join resume-order-segment-order at="walk:41"
-    fork choose-order-segment-order-2 at="walk:41" {
+    join resume-order-segment-order at="walk:39"
+    fork choose-order-segment-order-2 at="walk:39" {
         arm "(or (= path_x #b00) (= path_x #b10))" {
-            fork choose-x-xff at="walk:47" {
+            fork choose-x-xff at="walk:45" {
                 arm "(= path_x #b00)"
                 arm "(= path_x #b10)" {
                     ret walk-ret-1 at="walk:#1"
@@ -67,7 +67,7 @@ mode merged {
             }
         }
         arm "(or (= path_x #b01) (= path_x #b11))" {
-            fork choose-x-xff at="walk:47" {
+            fork choose-x-xff at="walk:45" {
                 arm "(= path_x #b01)"
                 arm "(= path_x #b11)" {
                     ret walk-ret-1 at="walk:#1"
@@ -75,7 +75,7 @@ mode merged {
             }
         }
     }
-    join resume-repeat at="walk:45"
+    join resume-repeat at="walk:43"
     join walk-join-end at="walk:end"
     leaf done at="prop:end" kind="normal" {
         guard "true"
@@ -85,19 +85,19 @@ mode merged {
 }
 
 mode merged profile="long" {
-    fork choose-n-x at="walk:40" {
+    fork choose-n-x at="walk:38" {
         arm "(or (= path_x #b00) (= path_x #b10))"
         arm "(or (= path_x #b01) (= path_x #b11))"
     }
-    join resume-n-x at="walk:40"
-    fork choose-order-segment-order at="walk:41" {
+    join resume-n-x at="walk:38"
+    fork choose-order-segment-order at="walk:39" {
         arm "(or (= path_x #b00) (= path_x #b10))"
         arm "(or (= path_x #b01) (= path_x #b11))"
     }
-    join resume-order-segment-order at="walk:41"
-    fork choose-order-segment-order-2 at="walk:41" {
+    join resume-order-segment-order at="walk:39"
+    fork choose-order-segment-order-2 at="walk:39" {
         arm "(or (= path_x #b00) (= path_x #b10))" {
-            fork choose-x-xff at="walk:47" {
+            fork choose-x-xff at="walk:45" {
                 arm "(= path_x #b00)"
                 arm "(= path_x #b10)" {
                     ret walk-ret-1 at="walk:#1"
@@ -105,9 +105,9 @@ mode merged profile="long" {
             }
         }
         arm "(or (= path_x #b01) (= path_x #b11))" {
-            fork choose-x-xff at="walk:47" {
+            fork choose-x-xff at="walk:45" {
                 arm "(= path_x #b01)" {
-                    fork choose-x-xff at="walk:47" {
+                    fork choose-x-xff at="walk:45" {
                         arm "false" {
                             ret walk-ret-1 at="walk:#1"
                         }
@@ -120,7 +120,7 @@ mode merged profile="long" {
             }
         }
     }
-    join resume-repeat at="walk:45"
+    join resume-repeat at="walk:43"
     join walk-join-end at="walk:end"
     leaf done at="prop:end" kind="normal" {
         guard "true"

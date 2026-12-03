@@ -2,7 +2,7 @@ shape callee-arm-exception-caught
 observe out_value
 
 mode off {
-    fork choose-maybe-x at="maybe:20" {
+    fork choose-maybe-x at="maybe:18" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(= path_x #b1)" {
-            throw raise-maybe-x at="maybe:20" {
+            throw raise-maybe-x at="maybe:18" {
                 leaf done at="prop:end" kind="normal" {
                     guard "(= path_x #b1)"
                     return "true"
@@ -23,13 +23,13 @@ mode off {
 }
 
 mode merged {
-    fork choose-maybe-x at="maybe:20" {
+    fork choose-maybe-x at="maybe:18" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)" {
-            throw raise-maybe-x at="maybe:20"
+            throw raise-maybe-x at="maybe:18"
         }
     }
-    join resume-result-value-try at="prop:29"
+    join resume-result-value-try at="prop:27"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

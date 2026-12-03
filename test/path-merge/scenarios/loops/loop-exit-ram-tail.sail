@@ -3,8 +3,6 @@
 // title = "循环退出后共用 RAM 回读尾段"
 // intent = "输入 n 决定 0 到 3 轮，每轮读旧值再加一写回。共同尾段读取 R 和累计值，并把累计值复制到 0x3001。"
 // inputs = { path_n = 2 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "四种轮数的出口在循环后汇合，共用读取 R、读取累计值和写入 0x3001 的尾部。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x10" }, accesses = [{ operation = "write", address = "0x3000", bytes = 1, data = "0x10" }, { register = "R", data = "#x00" }, { operation = "read", address = "0x3000", bytes = 1, data = "0x10" }, { operation = "write", address = "0x3001", bytes = 1, data = "0x10" }] },

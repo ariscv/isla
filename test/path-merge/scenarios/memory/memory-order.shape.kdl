@@ -2,7 +2,7 @@ shape memory-order
 observe out_value
 
 mode off {
-    fork choose-x-b0 at="prop:29" {
+    fork choose-x-b0 at="prop:27" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,11 +21,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b0 at="prop:29" {
+    fork choose-x-b0 at="prop:27" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-probe-join-caller at="prop:38"
+    join resume-probe-join-caller at="prop:36"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

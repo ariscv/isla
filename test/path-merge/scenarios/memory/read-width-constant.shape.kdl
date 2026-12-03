@@ -2,7 +2,7 @@ shape read-width-constant
 observe out_value
 
 mode off {
-    fork choose-value-x at="prop:38" {
+    fork choose-value-x at="prop:36" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(= path_x #b1)" {
-            fork choose-width-y at="prop:39" {
+            fork choose-width-y at="prop:37" {
                 arm "(= path_y #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_x #b1) (= path_y #b0))"
@@ -32,17 +32,17 @@ mode off {
 }
 
 mode merged {
-    fork choose-value-x at="prop:38" {
+    fork choose-value-x at="prop:36" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)" {
-            fork choose-width-y at="prop:39" {
+            fork choose-width-y at="prop:37" {
                 arm "(= path_y #b0)"
                 arm "(= path_y #b1)"
             }
-            join resume-width-y at="prop:39"
+            join resume-width-y at="prop:37"
         }
     }
-    join resume-finish-value at="prop:43"
+    join resume-finish-value at="prop:41"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

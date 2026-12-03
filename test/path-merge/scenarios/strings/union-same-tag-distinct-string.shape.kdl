@@ -2,7 +2,7 @@ shape union-same-tag-distinct-string
 observe out_value
 
 mode off {
-    fork choose-v-u at="prop:32" {
+    fork choose-v-u at="prop:30" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,11 +21,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-v-u at="prop:32" {
+    fork choose-v-u at="prop:30" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-value-bool at="prop:33"
+    join resume-value-bool at="prop:31"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

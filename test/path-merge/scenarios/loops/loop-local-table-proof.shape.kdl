@@ -2,12 +2,12 @@ shape loop-local-table-proof
 observe out_value
 
 mode off {
-    fork choose-count-for-t at="count_for:82" {
+    fork choose-count-for-t at="count_for:79" {
         arm "(= path_t #b0)" {
-            fork choose-v-int at="table_round:71" {
+            fork choose-v-int at="table_round:68" {
                 arm "(or (= path_x #b0000) (= path_x #b0010) (= path_x #b0100) (= path_x #b0110) (= path_x #b1000) (= path_x #b1010) (= path_x #b1100) (= path_x #b1110))" {
                     ret table-round-ret-1 at="table_round:#1" {
-                        fork choose-v-int at="table_round:71" {
+                        fork choose-v-int at="table_round:68" {
                             arm "(or (= path_x #b0000) (= path_x #b0100) (= path_x #b1000) (= path_x #b1100))" {
                                 ret table-round-ret-1 at="table_round:#1" {
                                     leaf done at="prop:end" kind="normal" {
@@ -31,7 +31,7 @@ mode off {
                 }
                 arm "(or (= path_x #b0001) (= path_x #b0011) (= path_x #b0101) (= path_x #b0111) (= path_x #b1001) (= path_x #b1011) (= path_x #b1101) (= path_x #b1111))" {
                     ret table-round-ret-1 at="table_round:#1" {
-                        fork choose-v-int at="table_round:71" {
+                        fork choose-v-int at="table_round:68" {
                             arm "(or (= path_x #b0001) (= path_x #b0101) (= path_x #b1001) (= path_x #b1101))" {
                                 ret table-round-ret-1 at="table_round:#1" {
                                     leaf done at="prop:end" kind="normal" {
@@ -56,16 +56,16 @@ mode off {
             }
         }
         arm "(= path_t #b1)" {
-            fork choose-v-int at="table_round:71" {
+            fork choose-v-int at="table_round:68" {
                 arm "(or (= path_x #b0000) (= path_x #b0010) (= path_x #b0100) (= path_x #b0110) (= path_x #b1000) (= path_x #b1010) (= path_x #b1100) (= path_x #b1110))" {
                     ret table-round-ret-1 at="table_round:#1" {
-                        fork choose-v-int at="table_round:71" {
+                        fork choose-v-int at="table_round:68" {
                             arm "(or (= path_x #b0000) (= path_x #b0100) (= path_x #b1000) (= path_x #b1100))" {
                                 ret table-round-ret-1 at="table_round:#1" {
-                                    fork choose-v-int at="table_round:71" {
+                                    fork choose-v-int at="table_round:68" {
                                         arm "(or (= path_x #b0000) (= path_x #b1000))" {
                                             ret table-round-ret-1 at="table_round:#1" {
-                                                fork choose-v-int at="table_round:71" {
+                                                fork choose-v-int at="table_round:68" {
                                                     arm "(= path_x #b0000)" {
                                                         ret table-round-ret-1 at="table_round:#1" {
                                                             leaf done at="prop:end" kind="normal" {
@@ -89,7 +89,7 @@ mode off {
                                         }
                                         arm "(or (= path_x #b0100) (= path_x #b1100))" {
                                             ret table-round-ret-1 at="table_round:#1" {
-                                                fork choose-v-int at="table_round:71" {
+                                                fork choose-v-int at="table_round:68" {
                                                     arm "(= path_x #b0100)" {
                                                         ret table-round-ret-1 at="table_round:#1" {
                                                             leaf done at="prop:end" kind="normal" {
@@ -116,10 +116,10 @@ mode off {
                             }
                             arm "(or (= path_x #b0010) (= path_x #b0110) (= path_x #b1010) (= path_x #b1110))" {
                                 ret table-round-ret-1 at="table_round:#1" {
-                                    fork choose-v-int at="table_round:71" {
+                                    fork choose-v-int at="table_round:68" {
                                         arm "(or (= path_x #b0010) (= path_x #b1010))" {
                                             ret table-round-ret-1 at="table_round:#1" {
-                                                fork choose-v-int at="table_round:71" {
+                                                fork choose-v-int at="table_round:68" {
                                                     arm "(= path_x #b0010)" {
                                                         ret table-round-ret-1 at="table_round:#1" {
                                                             leaf done at="prop:end" kind="normal" {
@@ -143,7 +143,7 @@ mode off {
                                         }
                                         arm "(or (= path_x #b0110) (= path_x #b1110))" {
                                             ret table-round-ret-1 at="table_round:#1" {
-                                                fork choose-v-int at="table_round:71" {
+                                                fork choose-v-int at="table_round:68" {
                                                     arm "(= path_x #b0110)" {
                                                         ret table-round-ret-1 at="table_round:#1" {
                                                             leaf done at="prop:end" kind="normal" {
@@ -173,13 +173,13 @@ mode off {
                 }
                 arm "(or (= path_x #b0001) (= path_x #b0011) (= path_x #b0101) (= path_x #b0111) (= path_x #b1001) (= path_x #b1011) (= path_x #b1101) (= path_x #b1111))" {
                     ret table-round-ret-1 at="table_round:#1" {
-                        fork choose-v-int at="table_round:71" {
+                        fork choose-v-int at="table_round:68" {
                             arm "(or (= path_x #b0001) (= path_x #b0101) (= path_x #b1001) (= path_x #b1101))" {
                                 ret table-round-ret-1 at="table_round:#1" {
-                                    fork choose-v-int at="table_round:71" {
+                                    fork choose-v-int at="table_round:68" {
                                         arm "(or (= path_x #b0001) (= path_x #b1001))" {
                                             ret table-round-ret-1 at="table_round:#1" {
-                                                fork choose-v-int at="table_round:71" {
+                                                fork choose-v-int at="table_round:68" {
                                                     arm "(= path_x #b0001)" {
                                                         ret table-round-ret-1 at="table_round:#1" {
                                                             leaf done at="prop:end" kind="normal" {
@@ -203,7 +203,7 @@ mode off {
                                         }
                                         arm "(or (= path_x #b0101) (= path_x #b1101))" {
                                             ret table-round-ret-1 at="table_round:#1" {
-                                                fork choose-v-int at="table_round:71" {
+                                                fork choose-v-int at="table_round:68" {
                                                     arm "(= path_x #b0101)" {
                                                         ret table-round-ret-1 at="table_round:#1" {
                                                             leaf done at="prop:end" kind="normal" {
@@ -230,10 +230,10 @@ mode off {
                             }
                             arm "(or (= path_x #b0011) (= path_x #b0111) (= path_x #b1011) (= path_x #b1111))" {
                                 ret table-round-ret-1 at="table_round:#1" {
-                                    fork choose-v-int at="table_round:71" {
+                                    fork choose-v-int at="table_round:68" {
                                         arm "(or (= path_x #b0011) (= path_x #b1011))" {
                                             ret table-round-ret-1 at="table_round:#1" {
-                                                fork choose-v-int at="table_round:71" {
+                                                fork choose-v-int at="table_round:68" {
                                                     arm "(= path_x #b0011)" {
                                                         ret table-round-ret-1 at="table_round:#1" {
                                                             leaf done at="prop:end" kind="normal" {
@@ -257,7 +257,7 @@ mode off {
                                         }
                                         arm "(or (= path_x #b0111) (= path_x #b1111))" {
                                             ret table-round-ret-1 at="table_round:#1" {
-                                                fork choose-v-int at="table_round:71" {
+                                                fork choose-v-int at="table_round:68" {
                                                     arm "(= path_x #b0111)" {
                                                         ret table-round-ret-1 at="table_round:#1" {
                                                             leaf done at="prop:end" kind="normal" {
@@ -291,53 +291,53 @@ mode off {
 }
 
 mode merged {
-    fork choose-count-for-t at="count_for:82" {
+    fork choose-count-for-t at="count_for:79" {
         arm "(= path_t #b0)"
         arm "(= path_t #b1)"
     }
     join count-for-join-end at="count_for:end"
-    fork choose-order-order-for at="walk_table:85" {
+    fork choose-order-order-for at="walk_table:82" {
         arm "(= path_t #b0)" {
-            fork choose-v-int at="table_round:71" {
+            fork choose-v-int at="table_round:68" {
                 arm "(or (= path_x #b0000) (= path_x #b0010) (= path_x #b0100) (= path_x #b0110) (= path_x #b1000) (= path_x #b1010) (= path_x #b1100) (= path_x #b1110))"
                 arm "(or (= path_x #b0001) (= path_x #b0011) (= path_x #b0101) (= path_x #b0111) (= path_x #b1001) (= path_x #b1011) (= path_x #b1101) (= path_x #b1111))"
             }
         }
         arm "(= path_t #b1)" {
-            fork choose-v-int at="table_round:71" {
+            fork choose-v-int at="table_round:68" {
                 arm "(or (= path_x #b0000) (= path_x #b0010) (= path_x #b0100) (= path_x #b0110) (= path_x #b1000) (= path_x #b1010) (= path_x #b1100) (= path_x #b1110))"
                 arm "(or (= path_x #b0001) (= path_x #b0011) (= path_x #b0101) (= path_x #b0111) (= path_x #b1001) (= path_x #b1011) (= path_x #b1101) (= path_x #b1111))"
             }
         }
     }
-    join resume-finite-comparison-i at="table_round:72" {
+    join resume-finite-comparison-i at="table_round:69" {
         group "(and (= path_t #b0) (or (= path_x #b0000) (= path_x #b0010) (= path_x #b0100) (= path_x #b0110) (= path_x #b1000) (= path_x #b1010) (= path_x #b1100) (= path_x #b1110)))" "(and (= path_t #b0) (or (= path_x #b0001) (= path_x #b0011) (= path_x #b0101) (= path_x #b0111) (= path_x #b1001) (= path_x #b1011) (= path_x #b1101) (= path_x #b1111)))"
         group "(and (= path_t #b1) (or (= path_x #b0000) (= path_x #b0010) (= path_x #b0100) (= path_x #b0110) (= path_x #b1000) (= path_x #b1010) (= path_x #b1100) (= path_x #b1110)))" "(and (= path_t #b1) (or (= path_x #b0001) (= path_x #b0011) (= path_x #b0101) (= path_x #b0111) (= path_x #b1001) (= path_x #b1011) (= path_x #b1101) (= path_x #b1111)))" {
-            fork choose-address-comparison-i at="table_round:73" {
+            fork choose-address-comparison-i at="table_round:70" {
                 arm "false"
                 arm "true" {
                     ret table-round-ret-1 at="table_round:#1"
                 }
             }
             join table-round-join-end at="table_round:end"
-            fork choose-v-int at="table_round:71" {
+            fork choose-v-int at="table_round:68" {
                 arm "(or (= path_x #b0000) (= path_x #b0001) (= path_x #b0100) (= path_x #b0101) (= path_x #b1000) (= path_x #b1001) (= path_x #b1100) (= path_x #b1101))"
                 arm "(or (= path_x #b0010) (= path_x #b0011) (= path_x #b0110) (= path_x #b0111) (= path_x #b1010) (= path_x #b1011) (= path_x #b1110) (= path_x #b1111))"
             }
         }
     }
-    join resume-finite-comparison-i at="table_round:72" {
+    join resume-finite-comparison-i at="table_round:69" {
         group "(= path_t #b0)"
         group "(and (= path_t #b1) (or (= path_x #b0000) (= path_x #b0001) (= path_x #b0100) (= path_x #b0101) (= path_x #b1000) (= path_x #b1001) (= path_x #b1100) (= path_x #b1101)))" "(and (= path_t #b1) (or (= path_x #b0010) (= path_x #b0011) (= path_x #b0110) (= path_x #b0111) (= path_x #b1010) (= path_x #b1011) (= path_x #b1110) (= path_x #b1111)))" {
-            fork choose-unsigned-base at="address_comparison:66" {
+            fork choose-unsigned-base at="address_comparison:63" {
                 arm "false"
                 arm "true"
             }
         }
     }
-    join resume-unsigned-base at="address_comparison:66" {
+    join resume-unsigned-base at="address_comparison:63" {
         group "(= path_t #b0)" {
-            fork choose-address-comparison-i at="table_round:73" {
+            fork choose-address-comparison-i at="table_round:70" {
                 arm "false"
                 arm "true" {
                     ret table-round-ret-1 at="table_round:#1"
@@ -345,7 +345,7 @@ mode merged {
             }
         }
         group "(= path_t #b1)" "false" {
-            fork choose-address-comparison-i at="table_round:73" {
+            fork choose-address-comparison-i at="table_round:70" {
                 arm "false"
                 arm "true" {
                     ret table-round-ret-1 at="table_round:#1"
@@ -356,17 +356,17 @@ mode merged {
     join table-round-join-end at="table_round:end" {
         group "(= path_t #b0)" "false"
         group "(= path_t #b1)" "false" {
-            fork choose-v-int at="table_round:71" {
+            fork choose-v-int at="table_round:68" {
                 arm "(or (= path_x #b0000) (= path_x #b0001) (= path_x #b0010) (= path_x #b0011) (= path_x #b1000) (= path_x #b1001) (= path_x #b1010) (= path_x #b1011))"
                 arm "(or (= path_x #b0100) (= path_x #b0101) (= path_x #b0110) (= path_x #b0111) (= path_x #b1100) (= path_x #b1101) (= path_x #b1110) (= path_x #b1111))"
             }
-            join resume-finite-comparison-i at="table_round:72"
-            fork choose-unsigned-base at="address_comparison:66" {
+            join resume-finite-comparison-i at="table_round:69"
+            fork choose-unsigned-base at="address_comparison:63" {
                 arm "false"
                 arm "true"
             }
-            join resume-unsigned-base at="address_comparison:66"
-            fork choose-address-comparison-i at="table_round:73" {
+            join resume-unsigned-base at="address_comparison:63"
+            fork choose-address-comparison-i at="table_round:70" {
                 arm "false"
                 arm "true" {
                     ret table-round-ret-1 at="table_round:#1"
@@ -376,35 +376,35 @@ mode merged {
     }
     join table-round-join-end at="table_round:end" {
         group "(= path_t #b0)" {
-            fork choose-v-int at="table_round:71" {
+            fork choose-v-int at="table_round:68" {
                 arm "(or (= path_x #b0000) (= path_x #b0001) (= path_x #b0100) (= path_x #b0101) (= path_x #b1000) (= path_x #b1001) (= path_x #b1100) (= path_x #b1101))"
                 arm "(or (= path_x #b0010) (= path_x #b0011) (= path_x #b0110) (= path_x #b0111) (= path_x #b1010) (= path_x #b1011) (= path_x #b1110) (= path_x #b1111))"
             }
         }
         group "(= path_t #b1)" "false" {
-            fork choose-v-int at="table_round:71" {
+            fork choose-v-int at="table_round:68" {
                 arm "(or (= path_x #b0000) (= path_x #b0001) (= path_x #b0010) (= path_x #b0011) (= path_x #b0100) (= path_x #b0101) (= path_x #b0110) (= path_x #b0111))"
                 arm "(or (= path_x #b1000) (= path_x #b1001) (= path_x #b1010) (= path_x #b1011) (= path_x #b1100) (= path_x #b1101) (= path_x #b1110) (= path_x #b1111))"
             }
         }
     }
-    join resume-finite-comparison-i at="table_round:72" {
+    join resume-finite-comparison-i at="table_round:69" {
         group "(and (= path_t #b0) (or (= path_x #b0000) (= path_x #b0001) (= path_x #b0100) (= path_x #b0101) (= path_x #b1000) (= path_x #b1001) (= path_x #b1100) (= path_x #b1101)))" "(and (= path_t #b0) (or (= path_x #b0010) (= path_x #b0011) (= path_x #b0110) (= path_x #b0111) (= path_x #b1010) (= path_x #b1011) (= path_x #b1110) (= path_x #b1111)))" {
-            fork choose-unsigned-base at="address_comparison:66" {
+            fork choose-unsigned-base at="address_comparison:63" {
                 arm "false"
                 arm "true"
             }
         }
         group "(and (= path_t #b1) (or (= path_x #b0000) (= path_x #b0001) (= path_x #b0010) (= path_x #b0011) (= path_x #b0100) (= path_x #b0101) (= path_x #b0110) (= path_x #b0111)))" "(and (= path_t #b1) (or (= path_x #b1000) (= path_x #b1001) (= path_x #b1010) (= path_x #b1011) (= path_x #b1100) (= path_x #b1101) (= path_x #b1110) (= path_x #b1111)))" {
-            fork choose-unsigned-base at="address_comparison:66" {
+            fork choose-unsigned-base at="address_comparison:63" {
                 arm "false"
                 arm "true"
             }
         }
     }
-    join resume-unsigned-base at="address_comparison:66" {
+    join resume-unsigned-base at="address_comparison:63" {
         group "(= path_t #b0)" "false" {
-            fork choose-address-comparison-i at="table_round:73" {
+            fork choose-address-comparison-i at="table_round:70" {
                 arm "false"
                 arm "true" {
                     ret table-round-ret-1 at="table_round:#1"
@@ -412,7 +412,7 @@ mode merged {
             }
         }
         group "(= path_t #b1)" "false" {
-            fork choose-address-comparison-i at="table_round:73" {
+            fork choose-address-comparison-i at="table_round:70" {
                 arm "false"
                 arm "true" {
                     ret table-round-ret-1 at="table_round:#1"
@@ -424,7 +424,7 @@ mode merged {
         group "(= path_t #b0)" "false"
         group "(= path_t #b1)" "false"
     }
-    join resume-repeat at="walk_table:89"
+    join resume-repeat at="walk_table:86"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

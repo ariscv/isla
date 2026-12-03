@@ -2,8 +2,6 @@
 // title = "三级上界、按数据提前退出（pt_walk 形状）：不拆、出口合并"
 // intent = "次数上界写死为 3，第 level 级按输入位决定是否为叶子提前返回；这是有限次循环，不做入口拆分，也不报告为第二类循环。三个提前返回和走满三级之后共用写回。"
 // inputs = { path_x = 3 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // loop_entries = [{ function = "walk", arg = 0, values = ["symbolic"] }]
 // must_merge = "三次提前返回与走满三级四种出口汇合。"
 // expected_outcomes = [

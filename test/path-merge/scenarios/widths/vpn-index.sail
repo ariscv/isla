@@ -2,8 +2,6 @@
 // title = "按模式选择 VPN 每级位数后切片"
 // intent = "模式 0 取 VPN 的 [19..10]，其余取 [17..9]。按 10、9 两个宽度取值，扩至十位后共用一次结果核对。"
 // inputs = { path_mode = 2 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "每级位数是带守卫的 9／10，取下标的切片只执行一次（不必按位数拆两组），扩展到 10 位后共用一条路径。"
 // loop_entries = [{ function = "slice_vpn", arg = 0, values = ["symbolic"] }]
 // expected_outcomes = [

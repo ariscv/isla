@@ -2,8 +2,6 @@
 // title = "提前返回与调用后返回"
 // intent = "x=0 提前返回并保留 A 初值，x=1 调用 helper 写 A 并返回其反码，调用方续接只执行一次。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "RegionEscaped", count = 0 }, { reason = "Exit", count = 0 }]
 // registers = ["A"]
 // expected_outcomes = [

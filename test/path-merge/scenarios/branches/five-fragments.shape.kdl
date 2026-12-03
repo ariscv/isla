@@ -2,11 +2,11 @@ shape five-fragments
 observe out_value R
 
 mode off {
-    fork choose-x-b0 at="prop:43" {
+    fork choose-x-b0 at="prop:41" {
         arm "(or (= path_x #b000) (= path_x #b001) (= path_x #b010) (= path_x #b011))" {
-            fork choose-x-b0-2 at="prop:44" {
+            fork choose-x-b0-2 at="prop:42" {
                 arm "(or (= path_x #b000) (= path_x #b001))" {
-                    fork choose-x-b0-3 at="prop:45" {
+                    fork choose-x-b0-3 at="prop:43" {
                         arm "(= path_x #b000)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(= path_x #b000)"
@@ -36,7 +36,7 @@ mode off {
             }
         }
         arm "(or (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-            fork choose-x-b0-4 at="prop:51" {
+            fork choose-x-b0-4 at="prop:49" {
                 arm "(or (= path_x #b100) (= path_x #b101))" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(or (= path_x #b100) (= path_x #b101))"
@@ -59,11 +59,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b0 at="prop:43" {
+    fork choose-x-b0 at="prop:41" {
         arm "(or (= path_x #b000) (= path_x #b001) (= path_x #b010) (= path_x #b011))" {
-            fork choose-x-b0-2 at="prop:44" {
+            fork choose-x-b0-2 at="prop:42" {
                 arm "(or (= path_x #b000) (= path_x #b001))" {
-                    fork choose-x-b0-3 at="prop:45" {
+                    fork choose-x-b0-3 at="prop:43" {
                         arm "(= path_x #b000)"
                         arm "(= path_x #b001)"
                     }
@@ -72,18 +72,18 @@ mode merged {
             }
         }
         arm "(or (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-            fork choose-x-b0-4 at="prop:51" {
+            fork choose-x-b0-4 at="prop:49" {
                 arm "(or (= path_x #b100) (= path_x #b101))"
                 arm "(or (= path_x #b110) (= path_x #b111))"
             }
         }
     }
-    join resume-out-value-join-tail at="prop:59"
-    fork choose-out-value-x at="prop:60" {
+    join resume-out-value-join-tail at="prop:57"
+    fork choose-out-value-x at="prop:58" {
         arm "(or (= path_x #b000) (= path_x #b001) (= path_x #b010) (= path_x #b011))" {
-            fork choose-out-value-x-2 at="prop:60" {
+            fork choose-out-value-x-2 at="prop:58" {
                 arm "(or (= path_x #b000) (= path_x #b001))" {
-                    fork choose-out-value-x-3 at="prop:60" {
+                    fork choose-out-value-x-3 at="prop:58" {
                         arm "(= path_x #b000)"
                         arm "(= path_x #b001)"
                     }
@@ -92,13 +92,13 @@ mode merged {
             }
         }
         arm "(or (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-            fork choose-x-b0-5 at="prop:61" {
+            fork choose-x-b0-5 at="prop:59" {
                 arm "(or (= path_x #b100) (= path_x #b101))"
                 arm "(or (= path_x #b110) (= path_x #b111))"
             }
         }
     }
-    join resume-out-value-x at="prop:60"
+    join resume-out-value-x at="prop:58"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

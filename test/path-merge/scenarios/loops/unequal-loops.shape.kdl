@@ -2,7 +2,7 @@ shape unequal-loops
 observe out_value
 
 mode off {
-    fork choose-x-b0 at="prop:34" {
+    fork choose-x-b0 at="prop:32" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,11 +21,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b0 at="prop:34" {
+    fork choose-x-b0 at="prop:32" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-write-result-value-b at="prop:39"
+    join resume-write-result-value-b at="prop:37"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

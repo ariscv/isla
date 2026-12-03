@@ -2,7 +2,7 @@ shape union-guarded-register-reference
 observe out_value R S
 
 mode off {
-    fork choose-x-b00 at="prop:39" {
+    fork choose-x-b00 at="prop:37" {
         arm "(= path_x #b00)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b00)"
@@ -13,7 +13,7 @@ mode off {
             }
         }
         arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))" {
-            fork choose-x-b01 at="prop:40" {
+            fork choose-x-b01 at="prop:38" {
                 arm "(= path_x #b01)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b01)"
@@ -38,16 +38,16 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b00 at="prop:39" {
+    fork choose-x-b00 at="prop:37" {
         arm "(= path_x #b00)"
         arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))" {
-            fork choose-x-b01 at="prop:40" {
+            fork choose-x-b01 at="prop:38" {
                 arm "(= path_x #b01)"
                 arm "(or (= path_x #b10) (= path_x #b11))"
             }
         }
     }
-    join resume-value-chosen at="prop:41"
+    join resume-value-chosen at="prop:39"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

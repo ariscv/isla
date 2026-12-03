@@ -3,8 +3,6 @@
 // intent = "推演原先拒绝零字节写；空写不改变 RAM，汇合后只保留 x=0 的一字节写事件。"
 // # 推演原先在空写入口拒绝；空写现在保留原 RAM 版本，并直接交付成功。
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // sequential_ram = true
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x00" }, accesses = [{ address = "0x1000", bytes = 1, data = "0xa1", operation = "write" }] },

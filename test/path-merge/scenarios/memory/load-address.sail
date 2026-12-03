@@ -2,8 +2,6 @@
 // title = "两臂从不同地址读取"
 // intent = "x 选择读地址 0x1000 或 0x1001，每个输入读一次。读字节高七位为零，最低位和返回值为 y。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "每臂恰好一次读；相同种类和宽度允许按守卫选择地址与数据。"
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b0" }, accesses = [{ operation = "read", address = "0x1000", bytes = 1, data = "0x00" }] },

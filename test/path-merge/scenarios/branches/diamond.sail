@@ -2,8 +2,6 @@
 // title = "单菱形的共同后继"
 // intent = "两臂先给出 1−x，公共尾段取反写回 x。关闭合并时取反两次，合并后一次。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "共同后继只需要被选择的一位。"
 // status = "ready"
 // expected_outcomes = [

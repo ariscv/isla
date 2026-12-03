@@ -3,8 +3,6 @@
 // title = "译址 Err 提前返回，Ok 臂按符号写宽写内存"
 // intent = "模仿 vmem_write_addr：match 译址结果，Err 直接返回错误码，Ok 写内存后返回成功。译址失败与成功的三种写宽共用 write 返回后的赋值。"
 // inputs = { path_x = 2, path_mode = 2 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "提前返回与写内存在函数出口汇合；写事件带守卫，错误码与成功值由守卫选择。"
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b00" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0xef" }] },

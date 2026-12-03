@@ -2,8 +2,6 @@
 // title = "活臂写入一或两字节"
 // intent = "按 y 写入 0xA1 或 0xB2A1，x=0 无访存。两套配置均在写入后汇合。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // sequential_ram = true
 // expect_rejections = [{ reason = "RetryOperand", subreason = "WriteWidth", count = 0 }, { reason = "UnknownDeferredMode", count = 0 }]
 // expected_outcomes = [

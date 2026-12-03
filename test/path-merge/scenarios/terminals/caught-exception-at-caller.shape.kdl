@@ -2,7 +2,7 @@ shape caught-exception-at-caller
 observe out_value A
 
 mode off {
-    fork choose-x-e at="maybe:36" {
+    fork choose-x-e at="maybe:34" {
         arm "(or (= path_x #b00) (= path_x #b01))" {
             leaf done at="prop:end" kind="normal" {
                 guard "(or (= path_x #b00) (= path_x #b01))"
@@ -12,7 +12,7 @@ mode off {
             }
         }
         arm "(or (= path_x #b10) (= path_x #b11))" {
-            throw raise-x-e at="maybe:36" {
+            throw raise-x-e at="maybe:34" {
                 leaf done at="prop:end" kind="normal" {
                     guard "(or (= path_x #b10) (= path_x #b11))"
                     return "true"
@@ -25,13 +25,13 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-e at="maybe:36" {
+    fork choose-x-e at="maybe:34" {
         arm "(or (= path_x #b00) (= path_x #b01))"
         arm "(or (= path_x #b10) (= path_x #b11))" {
-            throw raise-x-e at="maybe:36"
+            throw raise-x-e at="maybe:34"
         }
     }
-    join resume-result-try at="prop:46"
+    join resume-result-try at="prop:44"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

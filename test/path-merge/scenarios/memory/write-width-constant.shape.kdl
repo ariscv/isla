@@ -2,7 +2,7 @@ shape write-width-constant
 observe out_value
 
 mode off {
-    fork choose-x-b1 at="prop:36" {
+    fork choose-x-b1 at="prop:34" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,11 +21,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b1 at="prop:36" {
+    fork choose-x-b1 at="prop:34" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-finish-sail-zero-extend at="prop:42"
+    join resume-finish-sail-zero-extend at="prop:40"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

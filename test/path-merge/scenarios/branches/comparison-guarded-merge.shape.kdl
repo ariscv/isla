@@ -2,7 +2,7 @@ shape comparison-guarded-merge
 observe out_value
 
 mode off {
-    fork choose-joined-changed at="prop:34" {
+    fork choose-joined-changed at="prop:32" {
         arm "(and (= path_x #b0) (= path_flags #b1))" {
             leaf done at="prop:end" kind="normal" {
                 guard "(and (= path_x #b0) (= path_flags #b1))"
@@ -21,11 +21,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-joined-changed at="prop:34" {
+    fork choose-joined-changed at="prop:32" {
         arm "(and (= path_x #b0) (= path_flags #b1))"
         arm "(or (and (= path_x #b0) (= path_flags #b0)) (= path_x #b1))"
     }
-    join resume-probe-join-caller at="prop:35"
+    join resume-probe-join-caller at="prop:33"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

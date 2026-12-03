@@ -2,8 +2,6 @@
 // title = "活跃寄存器引用汇合后读取"
 // intent = "R 与 S 引用同型，由 x 选中一个，公共续接解引用只产生被选中寄存器的读事件。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "IncompatibleState", count = 0 }]
 // registers = ["R", "S"]
 // expected_outcomes = [

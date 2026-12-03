@@ -2,8 +2,6 @@
 // title = "出口保留独立断言"
 // intent = "排除 x=255 后，x=18 返回 1，其余可达输入返回 2。两个分支在比较前汇合，最终性质也核对独立的 scratch 非零约束。"
 // inputs = { path_x = 8 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // path_merge = { defer_exit_check = true }
 // must_merge = "两个出口的宽度与布局相同，可用 ITE 合并。"
 // join_probes = [

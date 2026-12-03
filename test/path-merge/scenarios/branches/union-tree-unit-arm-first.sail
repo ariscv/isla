@@ -2,8 +2,6 @@
 // title = "P(\"a\")、Q(())、P(\"c\") 的分组"
 // intent = "x=1 返回 Q，x=0 返回 P(a)，其余返回 P(c)。一次投影依次将 P(a)、Q、P(c) 编为 0、1、2。"
 // inputs = { path_x = 2 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // must_merge = "标签按输入选择；P 域内按守卫取 a 或 c，Q 取单位负载。与另一种嵌套次序的路径数和输入划分完全相同，唯一守卫覆盖 x=0…3。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b00" }, accesses = [] },

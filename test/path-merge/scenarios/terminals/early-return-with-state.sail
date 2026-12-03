@@ -2,8 +2,6 @@
 // title = "显式分支中提前返回并写寄存器"
 // intent = "提前返回臂和另一臂分别写 A，调用方将两个返回值带守卫写回一次。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "RegionEscaped", count = 0 }, { reason = "Exit", count = 0 }]
 // registers = ["A"]
 // expected_outcomes = [

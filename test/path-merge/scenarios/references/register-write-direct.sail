@@ -2,8 +2,6 @@
 // title = "经寄存器引用间接写的合并对照"
 // intent = "把间接写替换为对 R 的直接写。逐输入的寄存器值和读写次数保持相同。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // registers = ["R"]
 // expect_rejections = [{ reason = "StateEffect", subreason = "IndirectWriteDepth", count = 0 }]
 // expected_outcomes = [

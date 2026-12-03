@@ -2,7 +2,7 @@ shape three-match
 observe out_value
 
 mode off {
-    fork choose-result-value-x at="prop:29" {
+    fork choose-result-value-x at="prop:27" {
         arm "(= path_x #b00)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b00)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))" {
-            fork choose-result-value-x-2 at="prop:29" {
+            fork choose-result-value-x-2 at="prop:27" {
                 arm "(= path_x #b01)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b01)"
@@ -32,16 +32,16 @@ mode off {
 }
 
 mode merged {
-    fork choose-result-value-x at="prop:29" {
+    fork choose-result-value-x at="prop:27" {
         arm "(= path_x #b00)"
         arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))" {
-            fork choose-result-value-x-2 at="prop:29" {
+            fork choose-result-value-x-2 at="prop:27" {
                 arm "(= path_x #b01)"
                 arm "(or (= path_x #b10) (= path_x #b11))"
             }
         }
     }
-    join resume-result-value-x at="prop:29"
+    join resume-result-value-x at="prop:27"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

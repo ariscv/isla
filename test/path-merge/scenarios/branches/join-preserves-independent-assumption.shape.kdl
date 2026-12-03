@@ -2,7 +2,7 @@ shape join-preserves-independent-assumption
 observe out_value
 
 mode off {
-    fork choose-out-value-x at="prop:290" {
+    fork choose-out-value-x at="prop:288" {
         arm "(= path_x #b00010010)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b00010010)"
@@ -21,16 +21,16 @@ mode off {
 }
 
 mode merged {
-    fork choose-out-value-x at="prop:290" {
+    fork choose-out-value-x at="prop:288" {
         arm "(= path_x #b00010010)"
         arm "(distinct path_x #x12)"
     }
-    join resume-out-value-x at="prop:290"
-    fork choose-check-result-x at="check_result:284" {
+    join resume-out-value-x at="prop:288"
+    fork choose-check-result-x at="check_result:282" {
         arm "(= path_x #b00010010)"
         arm "(distinct path_x #x12)"
     }
-    join resume-check-result-x at="check_result:284"
+    join resume-check-result-x at="check_result:282"
     leaf done at="prop:end" kind="normal" {
         guard "(distinct path_x #xff)"
         return "true"

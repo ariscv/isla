@@ -3,8 +3,6 @@
 // intent = "遍历全部八位输入，加前缀后用同一字符串打印和比较。全程保持一条路径，观测原位向量和字符串比较的结果。"
 // inputs = { path_x = 8 }
 // registers = ["formatted_match"]
-// expect_paths_unmerged = 1
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x00", formatted_match = "false" }, accesses = [] },
 //   { input = [1], values = { out_value = "#x01", formatted_match = "false" }, accesses = [] },

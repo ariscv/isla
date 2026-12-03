@@ -2,8 +2,6 @@
 // title = "内外分支的字符串汇合后共用续接"
 // intent = "三个分支出口携带 p 或 q，汇合后只调用一次 finish。"
 // inputs = { path_a = 1, path_z = 1 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b00" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#b11" }, accesses = [] },

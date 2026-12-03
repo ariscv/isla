@@ -2,9 +2,9 @@ shape five-leaves-ready-order
 observe out_value
 
 mode off {
-    fork choose-label-x at="prop:36" {
+    fork choose-label-x at="prop:34" {
         arm "(or (= path_x #b000) (= path_x #b001))" {
-            fork choose-x-b0 at="prop:37" {
+            fork choose-x-b0 at="prop:35" {
                 arm "(= path_x #b000)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b000)"
@@ -22,9 +22,9 @@ mode off {
             }
         }
         arm "(or (= path_x #b010) (= path_x #b011) (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-            fork choose-x-b1 at="prop:39" {
+            fork choose-x-b1 at="prop:37" {
                 arm "(or (= path_x #b010) (= path_x #b011))" {
-                    fork choose-x-b1-2 at="prop:39" {
+                    fork choose-x-b1-2 at="prop:37" {
                         arm "(= path_x #b010)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(= path_x #b010)"
@@ -54,17 +54,17 @@ mode off {
 }
 
 mode merged {
-    fork choose-label-x at="prop:36" {
+    fork choose-label-x at="prop:34" {
         arm "(or (= path_x #b000) (= path_x #b001))" {
-            fork choose-x-b0 at="prop:37" {
+            fork choose-x-b0 at="prop:35" {
                 arm "(= path_x #b000)"
                 arm "(= path_x #b001)"
             }
         }
         arm "(or (= path_x #b010) (= path_x #b011) (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-            fork choose-x-b1 at="prop:39" {
+            fork choose-x-b1 at="prop:37" {
                 arm "(or (= path_x #b010) (= path_x #b011))" {
-                    fork choose-x-b1-2 at="prop:39" {
+                    fork choose-x-b1-2 at="prop:37" {
                         arm "(= path_x #b010)"
                         arm "(= path_x #b011)"
                     }
@@ -73,11 +73,11 @@ mode merged {
             }
         }
     }
-    join resume-out-value-project-label at="prop:41"
-    fork choose-label-a at="project_label:32" {
+    join resume-out-value-project-label at="prop:39"
+    fork choose-label-a at="project_label:30" {
         arm "(or (= path_x #b000) (= path_x #b010))"
         arm "(or (= path_x #b001) (= path_x #b011) (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-            fork choose-label-a-2 at="project_label:32" {
+            fork choose-label-a-2 at="project_label:30" {
                 arm "(or (= path_x #b001) (= path_x #b011))"
                 arm "(or (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))"
             }

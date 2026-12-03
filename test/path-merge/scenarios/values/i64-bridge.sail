@@ -2,8 +2,6 @@
 // title = "三个 I64 片段 3、符号值、7"
 // intent = "x=1 取 y，x=0 取 3，其余取 7。三个片段共用一次三位切片。"
 // inputs = { path_x = 2, path_y = 1 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // must_merge = "3、unsigned(y)、7 按 x 选取。整数消费者均须使用活动守卫下的原整数，本例核对三位切片。"
 // status = "ready"
 // expected_outcomes = [

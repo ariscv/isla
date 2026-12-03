@@ -2,7 +2,7 @@ shape unsigned-field-endpoint
 observe out_value
 
 mode off {
-    fork choose-foreach-i at="prop:36" {
+    fork choose-foreach-i at="prop:34" {
         arm "(= path_x #b000)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b000)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(or (= path_x #b001) (= path_x #b010) (= path_x #b011) (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-            fork choose-foreach-i at="prop:36" {
+            fork choose-foreach-i at="prop:34" {
                 arm "(= path_x #b001)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b001)"
@@ -20,7 +20,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_x #b010) (= path_x #b011) (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-                    fork choose-foreach-i at="prop:36" {
+                    fork choose-foreach-i at="prop:34" {
                         arm "(= path_x #b010)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(= path_x #b010)"
@@ -29,7 +29,7 @@ mode off {
                             }
                         }
                         arm "(or (= path_x #b011) (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-                            fork choose-foreach-i at="prop:36" {
+                            fork choose-foreach-i at="prop:34" {
                                 arm "(= path_x #b011)" {
                                     leaf done at="prop:end" kind="normal" {
                                         guard "(= path_x #b011)"
@@ -38,7 +38,7 @@ mode off {
                                     }
                                 }
                                 arm "(or (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-                                    fork choose-foreach-i at="prop:36" {
+                                    fork choose-foreach-i at="prop:34" {
                                         arm "(= path_x #b100)" {
                                             leaf done at="prop:end" kind="normal" {
                                                 guard "(= path_x #b100)"
@@ -47,7 +47,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-                                            fork choose-foreach-i at="prop:36" {
+                                            fork choose-foreach-i at="prop:34" {
                                                 arm "(= path_x #b101)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b101)"
@@ -56,7 +56,7 @@ mode off {
                                                     }
                                                 }
                                                 arm "(or (= path_x #b110) (= path_x #b111))" {
-                                                    fork choose-foreach-i at="prop:36" {
+                                                    fork choose-foreach-i at="prop:34" {
                                                         arm "(= path_x #b110)" {
                                                             leaf done at="prop:end" kind="normal" {
                                                                 guard "(= path_x #b110)"
@@ -90,22 +90,22 @@ mode merged {
     fork endpoint-fork-1 at="endpoint:#1" {
         arm "(= path_x #b000)"
         arm "(or (= path_x #b001) (= path_x #b010) (= path_x #b011) (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-            fork choose-total-x00 at="prop:35" {
+            fork choose-total-x00 at="prop:33" {
                 arm "(= path_x #b001)"
                 arm "(or (= path_x #b010) (= path_x #b011) (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-                    fork choose-total-x00 at="prop:35" {
+                    fork choose-total-x00 at="prop:33" {
                         arm "(= path_x #b010)"
                         arm "(or (= path_x #b011) (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-                            fork choose-total-x00 at="prop:35" {
+                            fork choose-total-x00 at="prop:33" {
                                 arm "(= path_x #b011)"
                                 arm "(or (= path_x #b100) (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-                                    fork choose-total-x00 at="prop:35" {
+                                    fork choose-total-x00 at="prop:33" {
                                         arm "(= path_x #b100)"
                                         arm "(or (= path_x #b101) (= path_x #b110) (= path_x #b111))" {
-                                            fork choose-total-x00 at="prop:35" {
+                                            fork choose-total-x00 at="prop:33" {
                                                 arm "(= path_x #b101)"
                                                 arm "(or (= path_x #b110) (= path_x #b111))" {
-                                                    fork choose-total-x00 at="prop:35" {
+                                                    fork choose-total-x00 at="prop:33" {
                                                         arm "(= path_x #b110)"
                                                         arm "(= path_x #b111)"
                                                     }
@@ -121,26 +121,26 @@ mode merged {
             }
         }
     }
-    join resume-foreach-i at="prop:36"
-    fork choose-total-get-slice-int at="prop:41" {
+    join resume-foreach-i at="prop:34"
+    fork choose-total-get-slice-int at="prop:39" {
         arm "(= path_x #b111)"
         arm "(or (= path_x #b000) (= path_x #b001) (= path_x #b010) (= path_x #b011) (= path_x #b100) (= path_x #b101) (= path_x #b110))" {
-            fork choose-total-get-slice-int at="prop:41" {
+            fork choose-total-get-slice-int at="prop:39" {
                 arm "(= path_x #b110)"
                 arm "(or (= path_x #b000) (= path_x #b001) (= path_x #b010) (= path_x #b011) (= path_x #b100) (= path_x #b101))" {
-                    fork choose-total-get-slice-int at="prop:41" {
+                    fork choose-total-get-slice-int at="prop:39" {
                         arm "(= path_x #b101)"
                         arm "(or (= path_x #b000) (= path_x #b001) (= path_x #b010) (= path_x #b011) (= path_x #b100))" {
-                            fork choose-total-get-slice-int at="prop:41" {
+                            fork choose-total-get-slice-int at="prop:39" {
                                 arm "(= path_x #b100)"
                                 arm "(or (= path_x #b000) (= path_x #b001) (= path_x #b010) (= path_x #b011))" {
-                                    fork choose-total-get-slice-int at="prop:41" {
+                                    fork choose-total-get-slice-int at="prop:39" {
                                         arm "(= path_x #b011)"
                                         arm "(or (= path_x #b000) (= path_x #b001) (= path_x #b010))" {
-                                            fork choose-total-get-slice-int at="prop:41" {
+                                            fork choose-total-get-slice-int at="prop:39" {
                                                 arm "(= path_x #b010)"
                                                 arm "(or (= path_x #b000) (= path_x #b001))" {
-                                                    fork choose-total-get-slice-int at="prop:41" {
+                                                    fork choose-total-get-slice-int at="prop:39" {
                                                         arm "(= path_x #b000)"
                                                         arm "(= path_x #b001)"
                                                     }
@@ -156,7 +156,7 @@ mode merged {
             }
         }
     }
-    join resume-total-get-slice-int at="prop:41"
+    join resume-total-get-slice-int at="prop:39"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

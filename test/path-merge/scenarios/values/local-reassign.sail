@@ -2,8 +2,6 @@
 // title = "覆盖局部变量"
 // intent = "局部 v 起初为 y，x=0 时改为 1−y，x=1 时改为 0。覆盖后的 v 在共同后继写回一次。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "旧值已被覆盖且无外部写。"
 // status = "ready"
 // expected_outcomes = [

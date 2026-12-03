@@ -3,8 +3,6 @@
 // title = "倒序首笔地址不同的两片保留各自读取"
 // intent = "段数与宽度来自同一返回元组，倒序时首段下标随段数改变，表读取仍按各片执行。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // loop_entries = [{ function = "read_table", arg = 0, values = [0, 1, 0] }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x11" }, accesses = [{ operation = "write", address = "0x9000", bytes = 1, data = "0x11" }, { operation = "write", address = "0x9001", bytes = 1, data = "0x22" }, { operation = "read", address = "0x9000", bytes = 1, data = "0x11" }, { operation = "write", address = "0x9008", bytes = 2, data = "0x1111" }] },

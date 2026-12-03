@@ -3,9 +3,7 @@
 // title = "位向量比较作为区域入口守卫"
 // intent = "比较的布尔结果只由一处分支读取。两臂都可达，分别写入预期值并汇合。"
 // inputs = { path_x = 1, path_flags = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
-// report_native_checks = { line = 33, count = 0 }
+// report_native_checks = { line = 31, count = 0 }
 // path_merge = { defer_exit_check = true }
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x12" }, accesses = [] },

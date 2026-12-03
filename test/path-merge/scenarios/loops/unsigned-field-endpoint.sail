@@ -2,8 +2,6 @@
 // title = "无符号字段控制循环轮数"
 // intent = "符号输入转换成整数，范围由三位位宽证明。每个输入都执行从零到该字段的循环。"
 // inputs = { path_x = 3 }
-// expect_paths_unmerged = 8
-// expect_paths_merged = 1
 // symbolic_loop_decisions = 0
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x01" }, accesses = [] },

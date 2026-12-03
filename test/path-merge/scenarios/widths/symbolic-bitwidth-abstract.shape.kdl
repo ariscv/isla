@@ -2,7 +2,7 @@ shape symbolic-bitwidth-abstract
 observe out_value
 
 mode off {
-    fork choose-audit-observe-levelmask at="level_mask_vpn:33" {
+    fork choose-audit-observe-levelmask at="level_mask_vpn:31" {
         arm "(= path_level #b01)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_level #b01)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(or (= path_level #b00) (= path_level #b10) (= path_level #b11))" {
-            fork choose-audit-observe-levelmask at="level_mask_vpn:33" {
+            fork choose-audit-observe-levelmask at="level_mask_vpn:31" {
                 arm "(= path_level #b10)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_level #b10)"
@@ -20,7 +20,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_level #b00) (= path_level #b11))" {
-                    fork choose-audit-observe-levelmask at="level_mask_vpn:33" {
+                    fork choose-audit-observe-levelmask at="level_mask_vpn:31" {
                         arm "(= path_level #b00)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(= path_level #b00)"
@@ -43,13 +43,13 @@ mode off {
 }
 
 mode merged {
-    fork choose-audit-observe-levelmask at="level_mask_vpn:33" {
+    fork choose-audit-observe-levelmask at="level_mask_vpn:31" {
         arm "(= path_level #b01)"
         arm "(or (= path_level #b00) (= path_level #b10) (= path_level #b11))" {
-            fork choose-audit-observe-levelmask at="level_mask_vpn:33" {
+            fork choose-audit-observe-levelmask at="level_mask_vpn:31" {
                 arm "(= path_level #b10)"
                 arm "(or (= path_level #b00) (= path_level #b11))" {
-                    fork choose-audit-observe-levelmask at="level_mask_vpn:33" {
+                    fork choose-audit-observe-levelmask at="level_mask_vpn:31" {
                         arm "(= path_level #b00)"
                         arm "(= path_level #b11)"
                     }
@@ -57,7 +57,7 @@ mode merged {
             }
         }
     }
-    join resume-probe-join-after-abstract at="level_mask_vpn:34"
+    join resume-probe-join-after-abstract at="level_mask_vpn:32"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

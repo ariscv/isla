@@ -2,8 +2,6 @@
 // title = "臂内符号断言失败与正常路径汇合"
 // intent = "直接断言 y 非零，失败叶只覆盖 x=0 且 y=0；x=0 且 y=1 仍应进入正常尾段。"
 // inputs = { path_x = 2, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "RegionEscaped", count = 0 }, { reason = "SymbolicAssertion", count = 0 }, { reason = "Assert", count = 0 }]
 // expect_root_rejections = 0
 // registers = ["A"]

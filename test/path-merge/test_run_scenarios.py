@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from run_scenarios import (CheckError, DEFAULTS, ModeResult, config_text, count_root_rejections, main, read_scene,
                            run, run_mode, run_profile, run_scene, semantic_difference, summarize_paths, verify_expected_outcomes,
-                           verify_loop_observations, verify_rejections, path_expectation, comparable_events, summary)
+                           verify_loop_observations, verify_rejections, comparable_events, summary)
 
 
 class ShapeExpectations(unittest.TestCase):
@@ -328,8 +328,7 @@ def path(guard="", memory=(), registers=()):
 
 
 class ExactSceneExpectations(unittest.TestCase):
-    def check_mismatch(self, field, expected, actual, *, metadata, profile="default", mode="recursive",
-                       paths=None, diagnostics=(), stats=None):
+    def check_mismatch(self, field, expected, actual, *, metadata, paths=None, diagnostics=(), stats=None):
         scene = {**DEFAULTS, **metadata}
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -351,18 +350,9 @@ class ExactSceneExpectations(unittest.TestCase):
 
             with patch("run_scenarios.run", side_effect=property_run), patch(
                     "run_scenarios.summarize_paths", side_effect=summarize):
-                result = run_profile(scene, source, profile, Path("property"), root / "cell", 30)[mode]
+                result = run_profile(scene, source, "default", Path("property"), root / "cell", 30)["recursive"]
         self.assertEqual(result.status, "FAIL")
         self.assertRegex("\n".join(result.errors), rf"{re.escape(field)}.*期望.*{re.escape(str(expected))}.*实际.*{re.escape(str(actual))}")
-
-    def test_path_counts(self):
-        for field, metadata, profile, mode in (
-            ("expect_paths_unmerged", {"expect_paths_unmerged": 2}, "default", "off"),
-            ("expect_paths_merged", {"expect_paths_merged": 2}, "default", "recursive"),
-            ("long_merged.paths", {"expect_paths_merged": 1, "long_merged": {"paths": 2}}, "long", "flat"),
-        ):
-            with self.subTest(field=field):
-                self.check_mismatch(field, 2, 1, metadata=metadata, profile=profile, mode=mode)
 
     def test_native_query_count(self):
         event = {"kind": "probe_query_event", "event": {"type": "check", "source": {"file": 0, "line1": 7}}}
@@ -445,13 +435,6 @@ class ExactRejections(unittest.TestCase):
         self.assertEqual(verify_rejections(rows, [spec], "default"), [1])
         with self.assertRaisesRegex(CheckError, "实际 1"):
             verify_rejections(rows, [{**spec, "count": 0}], "default")
-
-    def test_long_profile_can_pin_its_own_partition(self):
-        scene = {**DEFAULTS, "expect_paths_merged": 1, "expect_paths_unmerged": 3,
-                 "long_merged": {"paths": 2}}
-        self.assertEqual(path_expectation(scene, "default", "recursive"), ("expect_paths_merged", 1))
-        self.assertEqual(path_expectation(scene, "long", "flat"), ("long_merged.paths", 2))
-        self.assertEqual(path_expectation(scene, "long", "off"), ("expect_paths_unmerged", 3))
 
     def test_profile_and_global_absence(self):
         specs = [{"reason": "StateEffect", "profile": "long", "count": 1},
@@ -790,9 +773,7 @@ class ProjectEvents(unittest.TestCase):
         self.assertNotEqual(compare(self.scene, [wide, high]), compare(self.scene, [high, high]))
 
 
-def parse_scene(header, scenario="effects/short-circuited-reserved-call", *, add_counts=True):
-    if add_counts:
-        header = "expect_paths_unmerged = 2\nexpect_paths_merged = 1\n" + header
+def parse_scene(header, scenario="effects/short-circuited-reserved-call"):
     with tempfile.TemporaryDirectory() as directory:
         source = (Path(directory) / scenario).with_suffix(".sail")
         source.parent.mkdir()
@@ -815,8 +796,7 @@ class SceneConfiguration(unittest.TestCase):
             for name in ("terminals/arm-early-return.sail", "loops/fixed-count.sail"):
                 source = root / "scenarios" / name
                 source.parent.mkdir(parents=True)
-                source.write_text('// --- TOML\n// status = "todo"\n// reason = "仅测试场景发现"\n'
-                                  '// expect_paths_unmerged = 1\n// expect_paths_merged = 1\n// ---\n',
+                source.write_text('// --- TOML\n// status = "todo"\n// reason = "仅测试场景发现"\n// ---\n',
                                   encoding="utf-8")
             args = ["run_scenarios.py", "--scenarios-dir", str(root / "scenarios"),
                     "--output-dir", str(root / "output"), "--path-merge-filter", "^arm-early-return$"]
@@ -831,17 +811,15 @@ class SceneConfiguration(unittest.TestCase):
                 self.assertEqual(main(), 2)
             self.assertIn("场景名重复", errors.getvalue())
 
-    def test_path_counts_must_be_nonnegative_integers(self):
-        with self.assertRaisesRegex(CheckError, "expect_paths_merged"):
-            parse_scene("expect_paths_unmerged = 1\nexpect_paths_merged = -1", add_counts=False)
-        for field in ("expect_paths_unmerged", "expect_paths_merged"):
-            other = "expect_paths_merged" if field == "expect_paths_unmerged" else "expect_paths_unmerged"
-            with self.subTest(field=field), self.assertRaisesRegex(CheckError, field):
-                parse_scene(f"{other} = 1", add_counts=False)
-
     def test_refutation_windows_requires_exact_counts(self):
         with self.assertRaisesRegex(CheckError, "refutation_windows"):
             parse_scene("refutation_windows = true")
+
+    def test_retired_path_count_fields_are_unknown(self):
+        for field, value in (("expect_paths_unmerged", "2"), ("expect_paths_merged", "1"),
+                             ("long_merged", "{ paths = 1 }")):
+            with self.subTest(field=field), self.assertRaisesRegex(CheckError, rf"未知元数据字段.*{field}"):
+                parse_scene(f"{field} = {value}")
 
     def test_retired_scene_fields_are_rejected(self):
         for key in ("ordered_memory_events", "expect_native_checks", "tail_function", "tail_function_calls"):
@@ -984,7 +962,6 @@ class MergeCapabilityFailure(unittest.TestCase):
             (self.header.split("expected_outcomes")[0], self.marker),
             (self.header, self.marker.replace("join_probes.finish", "join_probes.other")),
             (self.header, self.marker.replace('"join_probes.finish"', 'expect_root_rejections')),
-            (self.header, self.marker.replace("join_probes.finish", "expect_paths")),
         ):
             with self.subTest(marker=marker), self.assertRaises(CheckError):
                 parse_scene(header + marker, self.scenario)
@@ -992,11 +969,10 @@ class MergeCapabilityFailure(unittest.TestCase):
     def execute(self, *, repaired=False, error=None, extra=False, off_error=False, off_split=False):
         header = self.header + self.marker
         if off_split:
-            header = ('expect_paths_merged = 1\nexpect_paths_unmerged = 2\n'
-                      + header.replace("off = [[[0]], [[1]]]", 'off = [["*"]]')
+            header = (header.replace("off = [[[0]], [[1]]]", 'off = [["*"]]')
                       + '[[capability_xfails]]\nmode = "off"\n'
                       'checks = { "join_probes.finish" = { reason = "逐值运行续接", groups = [[[0]], [[1]]] } }\n')
-        scene = parse_scene(header, self.scenario, add_counts=not off_split)
+        scene = parse_scene(header, self.scenario)
         started = {"kind": "merge_root_start", "attempt": 1}
         failure = {"kind": "merge_value_reject", "reason": "NoJoin", "rejection_id": 1}
         summary = {"kind": "merge_value_summary", "trigger": "final", "details_suppressed": 0}
@@ -1109,10 +1085,9 @@ class CapabilityFailure(unittest.TestCase):
         if failures is None:
             failures = {"join_probes.finish": "仍有两组"}
         with tempfile.TemporaryDirectory() as directory, patch("run_scenarios.run_mode", side_effect=[
-            ModeResult(count=2, observations=observed),
-            ModeResult(count=2 if split else 1, observations=alternative, capability_failures=failures,
-                       errors=list(errors)),
-            ModeResult(count=1, observations=observed),
+            ModeResult(observations=observed),
+            ModeResult(observations=alternative, capability_failures=failures, errors=list(errors)),
+            ModeResult(observations=observed),
         ]):
             return run_profile(scene, None, profile, None, Path(directory), 30, bitvector=bitvector)
 

@@ -2,8 +2,6 @@
 // title = "同一 union 构造子的不同寄存器引用的合并对照"
 // intent = "让两臂的 P 都携带 ref R，仍解包并读取寄存器，公共续接执行一次。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "UnionPayload", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1" }, accesses = [{ register = "R", data = "#xa1", operation = "write" }, { register = "S", data = "#xb2", operation = "write" }, { register = "R", data = "#xa1" }] },

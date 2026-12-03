@@ -3,8 +3,6 @@
 // title = "外层常量两轮，内层次数由每轮一个输入位决定"
 // intent = "外层循环变量始终具体；内层次数 1 或 2 由 path_x[j] 决定，是内层的控制变量，在内层入口按值拆开，内层结束后再合并，外层每轮都回到一条路径。两轮各有两种内层轮数，四种组合共用最终写回。"
 // inputs = { path_x = 2 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // symbolic_loop_decisions = 0
 // loop_entries = [{ function = "write_inner", arg = 0, values = [1, 1, 2, 2] }]
 // must_merge = "每个外层轮次结束时内层的两支合并；最终一条路径。"

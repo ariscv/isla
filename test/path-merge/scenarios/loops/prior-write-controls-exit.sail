@@ -3,8 +3,6 @@
 // title = "下一轮读上轮写入的数据，据此提前退出"
 // intent = "三轮固定上界内，每轮先读上轮写入的字节，读到 1 即退出。输入只影响写入数据，直到数据被读回才影响是否继续。首个读回的 1 决定提前返回，两个提前出口和走满三轮的出口共用写回。"
 // inputs = { path_x = 2 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // loop_entries = [{ function = "walk_memory", arg = 0, values = ["symbolic"] }]
 // must_merge = "带守卫地保留提前退出前的写入，并汇合三种出口。"
 // expected_outcomes = [

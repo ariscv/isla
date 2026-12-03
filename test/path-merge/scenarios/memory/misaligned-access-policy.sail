@@ -3,8 +3,6 @@
 // intent = "检查设备 PMA、NC 覆盖设备、静态对齐错误和未映射地址。共同规则由区域场景检查。"
 // must_merge = "四种策略结果都是两位宽，共用同一个检查续接。"
 // inputs = { path_policy_case = 2 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b10" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b01" }, accesses = [] },

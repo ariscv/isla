@@ -2,8 +2,6 @@
 // title = "单臂赋值"
 // intent = "局部值起初为 0，仅 x=1 时改为 1，所以写回 x。两条控制流共用一次写回。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "按 x 选取入口值或赋值后的结果。"
 // status = "ready"
 // expected_outcomes = [

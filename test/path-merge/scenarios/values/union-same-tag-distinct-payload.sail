@@ -2,8 +2,6 @@
 // title = "区分 union 的相同标签与不同负载"
 // intent = "两臂均取 P，负载为 x，匹配 P 后在负载高位拼 1。关闭合并时两臂各进入一次续接，汇合后只进入一次。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "标签与一位负载都可按输入确定。"
 // status = "ready"
 // expected_outcomes = [

@@ -2,8 +2,6 @@
 // title = "零字节写保留 RAM 旧值"
 // intent = "先写入 0x5E；然后一臂把它改为 0xA1，另一臂空写成功且没有访存事件，尾段读回当前字节。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // sequential_ram = true
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0x5e" }, { operation = "write", address = "0x1000", bytes = 1, data = "0xa1" }, { operation = "read", address = "0x1000", bytes = 1, data = "0xa1" }] },

@@ -4,8 +4,6 @@
 // inputs = { path_a = 1, path_z = 1, path_w = 1 }
 // merge_concrete_values = false # 非缺省配置
 // expect_local_rejections = [{ function = "prop", pc = 49, reason = "IncompatibleState" }, { function = "prop", pc = 28, reason = "IncompatibleState" }]
-// expect_paths_unmerged = 4
-// expect_paths_merged = 3
 // must_merge = "(a=0,z=1) 与 (a=1,w=0) 标签同为 q，并成一条。"
 // must_not_merge = "p 与 s 单独保留，不得为了少路径而合并不等价的状态。"
 // expected_outcomes = [

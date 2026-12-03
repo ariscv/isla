@@ -2,8 +2,6 @@
 // title = "按段数拆片的循环切片"
 // intent = "按地址位选择一段或两段，每片的循环下标给出具体的写入切片端点。"
 // inputs = { path_addr = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "两个段数在写回结果处汇合。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x0001" }, accesses = [] },

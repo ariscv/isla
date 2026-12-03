@@ -2,9 +2,9 @@ shape misaligned-access-split
 observe out_value
 
 mode off {
-    fork choose-out-value-store at="prop:49" {
+    fork choose-out-value-store at="prop:47" {
         arm "(= path_store #b0)" {
-            fork choose-split-case at="access_dram:37" {
+            fork choose-split-case at="access_dram:35" {
                 arm "(= path_split_case #b000)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_split_case #b000) (= path_store #b0))"
@@ -13,7 +13,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_split_case #b001) (= path_split_case #b010) (= path_split_case #b011) (= path_split_case #b100))" {
-                    fork choose-split-case-2 at="access_dram:37" {
+                    fork choose-split-case-2 at="access_dram:35" {
                         arm "(= path_split_case #b001)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(and (= path_split_case #b001) (= path_store #b0))"
@@ -22,7 +22,7 @@ mode off {
                             }
                         }
                         arm "(or (= path_split_case #b010) (= path_split_case #b011) (= path_split_case #b100))" {
-                            fork choose-split-case-3 at="access_dram:37" {
+                            fork choose-split-case-3 at="access_dram:35" {
                                 arm "(= path_split_case #b010)" {
                                     leaf done at="prop:end" kind="normal" {
                                         guard "(and (= path_split_case #b010) (= path_store #b0))"
@@ -31,7 +31,7 @@ mode off {
                                     }
                                 }
                                 arm "(or (= path_split_case #b011) (= path_split_case #b100))" {
-                                    fork choose-split-case-4 at="access_dram:37" {
+                                    fork choose-split-case-4 at="access_dram:35" {
                                         arm "(= path_split_case #b011)" {
                                             leaf done at="prop:end" kind="normal" {
                                                 guard "(and (= path_split_case #b011) (= path_store #b0))"
@@ -55,7 +55,7 @@ mode off {
             }
         }
         arm "(= path_store #b1)" {
-            fork choose-split-case at="access_dram:37" {
+            fork choose-split-case at="access_dram:35" {
                 arm "(= path_split_case #b000)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_split_case #b000) (= path_store #b1))"
@@ -64,7 +64,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_split_case #b001) (= path_split_case #b010) (= path_split_case #b011) (= path_split_case #b100))" {
-                    fork choose-split-case-2 at="access_dram:37" {
+                    fork choose-split-case-2 at="access_dram:35" {
                         arm "(= path_split_case #b001)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(and (= path_split_case #b001) (= path_store #b1))"
@@ -73,7 +73,7 @@ mode off {
                             }
                         }
                         arm "(or (= path_split_case #b010) (= path_split_case #b011) (= path_split_case #b100))" {
-                            fork choose-split-case-3 at="access_dram:37" {
+                            fork choose-split-case-3 at="access_dram:35" {
                                 arm "(= path_split_case #b010)" {
                                     leaf done at="prop:end" kind="normal" {
                                         guard "(and (= path_split_case #b010) (= path_store #b1))"
@@ -82,7 +82,7 @@ mode off {
                                     }
                                 }
                                 arm "(or (= path_split_case #b011) (= path_split_case #b100))" {
-                                    fork choose-split-case-4 at="access_dram:37" {
+                                    fork choose-split-case-4 at="access_dram:35" {
                                         arm "(= path_split_case #b011)" {
                                             leaf done at="prop:end" kind="normal" {
                                                 guard "(and (= path_split_case #b011) (= path_store #b1))"
@@ -109,18 +109,18 @@ mode off {
 }
 
 mode merged {
-    fork choose-out-value-store at="prop:49" {
+    fork choose-out-value-store at="prop:47" {
         arm "(= path_store #b0)" {
-            fork choose-split-case at="access_dram:37" {
+            fork choose-split-case at="access_dram:35" {
                 arm "(= path_split_case #b000)"
                 arm "(or (= path_split_case #b001) (= path_split_case #b010) (= path_split_case #b011) (= path_split_case #b100))" {
-                    fork choose-split-case-2 at="access_dram:37" {
+                    fork choose-split-case-2 at="access_dram:35" {
                         arm "(= path_split_case #b001)"
                         arm "(or (= path_split_case #b010) (= path_split_case #b011) (= path_split_case #b100))" {
-                            fork choose-split-case-3 at="access_dram:37" {
+                            fork choose-split-case-3 at="access_dram:35" {
                                 arm "(= path_split_case #b010)"
                                 arm "(or (= path_split_case #b011) (= path_split_case #b100))" {
-                                    fork choose-split-case-4 at="access_dram:37" {
+                                    fork choose-split-case-4 at="access_dram:35" {
                                         arm "(= path_split_case #b011)"
                                         arm "(= path_split_case #b100)"
                                     }
@@ -132,16 +132,16 @@ mode merged {
             }
         }
         arm "(= path_store #b1)" {
-            fork choose-split-case at="access_dram:37" {
+            fork choose-split-case at="access_dram:35" {
                 arm "(= path_split_case #b000)"
                 arm "(or (= path_split_case #b001) (= path_split_case #b010) (= path_split_case #b011) (= path_split_case #b100))" {
-                    fork choose-split-case-2 at="access_dram:37" {
+                    fork choose-split-case-2 at="access_dram:35" {
                         arm "(= path_split_case #b001)"
                         arm "(or (= path_split_case #b010) (= path_split_case #b011) (= path_split_case #b100))" {
-                            fork choose-split-case-3 at="access_dram:37" {
+                            fork choose-split-case-3 at="access_dram:35" {
                                 arm "(= path_split_case #b010)"
                                 arm "(or (= path_split_case #b011) (= path_split_case #b100))" {
-                                    fork choose-split-case-4 at="access_dram:37" {
+                                    fork choose-split-case-4 at="access_dram:35" {
                                         arm "(= path_split_case #b011)"
                                         arm "(= path_split_case #b100)"
                                     }
@@ -153,11 +153,11 @@ mode merged {
             }
         }
     }
-    join resume-split-case at="access_dram:37" {
+    join resume-split-case at="access_dram:35" {
         group "(and (= path_split_case #b000) (= path_store #b0))" "(and (= path_split_case #b001) (= path_store #b0))" "(and (= path_split_case #b010) (= path_store #b0))" "(and (= path_split_case #b011) (= path_store #b0))" "(and (= path_split_case #b100) (= path_store #b0))"
         group "(and (= path_split_case #b000) (= path_store #b1))" "(and (= path_split_case #b001) (= path_store #b1))" "(and (= path_split_case #b010) (= path_store #b1))" "(and (= path_split_case #b011) (= path_store #b1))" "(and (= path_split_case #b100) (= path_store #b1))"
     }
-    join resume-out-value-store at="prop:49"
+    join resume-out-value-store at="prop:47"
     leaf done at="prop:end" kind="normal" {
         guard "(or (= path_split_case #b000) (= path_split_case #b001) (= path_split_case #b010) (= path_split_case #b011) (= path_split_case #b100))"
         return "true"

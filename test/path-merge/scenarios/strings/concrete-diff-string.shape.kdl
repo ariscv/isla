@@ -2,7 +2,7 @@ shape concrete-diff-string
 observe out_value
 
 mode off {
-    fork choose-label-x at="prop:29" {
+    fork choose-label-x at="prop:27" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,16 +21,16 @@ mode off {
 }
 
 mode merged {
-    fork choose-label-x at="prop:29" {
+    fork choose-label-x at="prop:27" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-value-label at="prop:30"
-    fork choose-value-label at="prop:30" {
+    join resume-value-label at="prop:28"
+    fork choose-value-label at="prop:28" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-write-and-check-value at="prop:31"
+    join resume-write-and-check-value at="prop:29"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

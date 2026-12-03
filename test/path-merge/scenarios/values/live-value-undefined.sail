@@ -2,8 +2,6 @@
 // title = "汇合后仍读未指定值"
 // intent = "x=0 保留 undefined，异或自身为 0；x=1 覆盖后读到 0x12。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "IncompatibleState", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x00" }, accesses = [] },

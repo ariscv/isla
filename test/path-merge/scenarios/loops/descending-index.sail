@@ -2,8 +2,6 @@
 // title = "层号递减时的组合下标"
 // intent = "循环轮号依次为 1、0。每轮按 (start+i-1)*stride+1 取一位，第一次取的位成为高位。两轮结束后只核对一次结果。"
 // inputs = { path_mode = 2 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "循环次数一致，按下标分别读取字符串并保留各自守卫。"
 // loop_entries = [{ function = "round_level", arg = 0, values = [1, 0] }]
 // expected_outcomes = [

@@ -3,8 +3,6 @@
 // # 长跑配置在出口认证时拒绝 SymbolicAssertion。应交付独立失败叶并保留正常续接。
 // intent = "x=1 臂的断言对所有 y 恒为假，应单独交付失败叶。x=0 正常写回。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 1
-// expect_paths_merged = 1
 // assertion_failures = [[1, 0], [1, 1]]
 // expect_rejections = [{ reason = "SymbolicAssertion", count = 0 }, { reason = "Assert", count = 0 }]
 // expect_root_rejections = 0

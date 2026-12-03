@@ -2,8 +2,6 @@
 // title = "有界循环改写 RAM 前缀"
 // intent = "循环最多写三个连续字节。每次到达 n 就退出，出口读回三字节，核对已写字节和未写后缀。"
 // inputs = { path_n = 2, path_v = 1 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // sequential_ram = true
 // expect_rejections = [{ reason = "StateEffect", subreason = "LoopMemoryWrite", count = 0 }]
 // expected_outcomes = [

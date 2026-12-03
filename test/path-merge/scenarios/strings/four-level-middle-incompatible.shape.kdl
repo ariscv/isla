@@ -2,13 +2,13 @@ shape four-level-middle-incompatible
 observe out_value
 
 mode off {
-    fork choose-d-b0 at="prop:55" {
+    fork choose-d-b0 at="prop:53" {
         arm "(= path_d #b0)" {
-            fork choose-a-b0 at="prop:56" {
+            fork choose-a-b0 at="prop:54" {
                 arm "(= path_a #b0)" {
-                    fork choose-b-b0 at="prop:57" {
+                    fork choose-b-b0 at="prop:55" {
                         arm "(= path_b #b0)" {
-                            fork choose-c-b0 at="prop:59" {
+                            fork choose-c-b0 at="prop:57" {
                                 arm "(= path_c #b0)" {
                                     leaf done at="prop:end" kind="normal" {
                                         guard "(and (= path_d #b0) (and (= path_a #b0) (and (= path_b #b0) (= path_c #b0))))"
@@ -54,13 +54,13 @@ mode off {
 }
 
 mode merged {
-    fork choose-d-b0 at="prop:55" {
+    fork choose-d-b0 at="prop:53" {
         arm "(= path_d #b0)" {
-            fork choose-a-b0 at="prop:56" {
+            fork choose-a-b0 at="prop:54" {
                 arm "(= path_a #b0)" {
-                    fork choose-b-b0 at="prop:57" {
+                    fork choose-b-b0 at="prop:55" {
                         arm "(= path_b #b0)" {
-                            fork choose-c-b0 at="prop:59" {
+                            fork choose-c-b0 at="prop:57" {
                                 arm "(= path_c #b0)"
                                 arm "(= path_c #b1)"
                             }
@@ -73,19 +73,19 @@ mode merged {
                             }
                         }
                     }
-                    join resume-probe-join-after-c at="prop:60"
+                    join resume-probe-join-after-c at="prop:58"
                 }
                 arm "(= path_a #b1)"
             }
         }
         arm "(= path_d #b1)"
     }
-    join resume-out-value-encode-label at="prop:74"
-    fork choose-d-b1 at="prop:76" {
+    join resume-out-value-encode-label at="prop:72"
+    fork choose-d-b1 at="prop:74" {
         arm "(= path_d #b0)" {
-            fork choose-a-b1 at="prop:77" {
+            fork choose-a-b1 at="prop:75" {
                 arm "(= path_a #b0)" {
-                    fork choose-b-b0-3 at="prop:78" {
+                    fork choose-b-b0-3 at="prop:76" {
                         arm "(= path_c #b0)"
                         arm "(= path_c #b1)"
                     }
@@ -95,7 +95,7 @@ mode merged {
         }
         arm "(= path_d #b1)"
     }
-    join resume-out-value-expected at="prop:80"
+    join resume-out-value-expected at="prop:78"
     leaf done at="prop:end" kind="normal" {
         guard "(or (and (= path_d #b0) (or (and (= path_a #b0) (= path_b #b0)) (= path_a #b1))) (= path_d #b1))"
         return "true"
@@ -104,13 +104,13 @@ mode merged {
 }
 
 mode merged profile="long" {
-    fork choose-d-b0 at="prop:55" {
+    fork choose-d-b0 at="prop:53" {
         arm "(= path_d #b0)" {
-            fork choose-a-b0 at="prop:56" {
+            fork choose-a-b0 at="prop:54" {
                 arm "(= path_a #b0)" {
-                    fork choose-b-b0 at="prop:57" {
+                    fork choose-b-b0 at="prop:55" {
                         arm "(= path_b #b0)" {
-                            fork choose-c-b0 at="prop:59" {
+                            fork choose-c-b0 at="prop:57" {
                                 arm "(= path_c #b0)"
                                 arm "(= path_c #b1)"
                             }
@@ -123,22 +123,22 @@ mode merged profile="long" {
                             }
                         }
                     }
-                    join resume-probe-join-after-c at="prop:60"
+                    join resume-probe-join-after-c at="prop:58"
                 }
                 arm "(= path_a #b1)"
             }
         }
         arm "(= path_d #b1)"
     }
-    join resume-out-value-encode-label at="prop:74"
-    fork choose-d-b1 at="prop:76" {
+    join resume-out-value-encode-label at="prop:72"
+    fork choose-d-b1 at="prop:74" {
         arm "(= path_d #b0)" {
-            fork choose-a-b1 at="prop:77" {
+            fork choose-a-b1 at="prop:75" {
                 arm "(= path_a #b0)" {
-                    fork choose-b-b0-2 at="prop:78" {
+                    fork choose-b-b0-2 at="prop:76" {
                         arm "false"
                         arm "true" {
-                            fork choose-b-b0-3 at="prop:78" {
+                            fork choose-b-b0-3 at="prop:76" {
                                 arm "(= path_c #b0)"
                                 arm "(= path_c #b1)"
                             }
@@ -150,7 +150,7 @@ mode merged profile="long" {
         }
         arm "(= path_d #b1)"
     }
-    join resume-out-value-expected at="prop:80"
+    join resume-out-value-expected at="prop:78"
     leaf done at="prop:end" kind="normal" {
         guard "(or (and (= path_d #b0) (or (and (= path_a #b0) (= path_b #b0)) (= path_a #b1))) (= path_d #b1))"
         return "true"

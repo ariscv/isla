@@ -3,8 +3,6 @@
 // intent = "第 i 轮写 A=i、读 A 并写 B=A+1。最后读取 B，逐输入核对每轮读写的值和 A、B 的最终值。"
 // inputs = { path_n = 2 }
 // registers = ["A", "B"]
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "四种轮数在函数出口汇合，仍可逐输入读取实际执行各轮的结果。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x01", A = "#x00", B = "#x01" }, accesses = [{ register = "A", operation = "write", data = "#x00" }, { register = "A", data = "#x00" }, { register = "B", operation = "write", data = "#x01" }, { register = "B", data = "#x01" }] },

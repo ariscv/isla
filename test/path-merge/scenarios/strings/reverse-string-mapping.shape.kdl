@@ -73,13 +73,13 @@ mode merged {
         }
     }
     join name-of-backwards-join-end at="name_of_backwards:end"
-    fork choose-value-code at="prop:39" {
+    fork choose-value-code at="prop:37" {
         arm "(= path_x #b00)"
         arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))" {
-            fork choose-value-code-2 at="prop:39" {
+            fork choose-value-code-2 at="prop:37" {
                 arm "(= path_x #b01)"
                 arm "(or (= path_x #b10) (= path_x #b11))" {
-                    fork choose-value-code-3 at="prop:39" {
+                    fork choose-value-code-3 at="prop:37" {
                         arm "(= path_x #b10)"
                         arm "(= path_x #b11)"
                     }
@@ -87,7 +87,7 @@ mode merged {
             }
         }
     }
-    join resume-value-code at="prop:39"
+    join resume-value-code at="prop:37"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

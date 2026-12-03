@@ -3,8 +3,6 @@
 // intent = "先在固定零与符号 x 间选择，再格式化。核对选择的位向量以及格式化文本与二进制 01 文本的比较结果。"
 // inputs = { path_choose = 1, path_x = 2 }
 // registers = ["formatted_match"]
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x00", formatted_match = "false" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#x00", formatted_match = "false" }, accesses = [] },

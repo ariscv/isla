@@ -2,9 +2,7 @@
 // title = "顺序区域传递字符串后共用续接"
 // intent = "第一个区域产生 s1，第二个区域按 b 保持或翻转标签，最后只调用一次 finish。"
 // inputs = { path_a = 1, path_b = 1 }
-// expect_paths_unmerged = 4
 // reverse_region_ready = true
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b00" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#b01" }, accesses = [] },

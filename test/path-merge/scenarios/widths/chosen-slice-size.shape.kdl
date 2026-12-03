@@ -4,7 +4,7 @@ observe out_value
 mode off {
     fork levels-forwards-fork-1 at="levels_forwards:#1" {
         arm "(or (= path_mode #b000) (= path_mode #b100))" {
-            fork choose-size-m at="prop:44" {
+            fork choose-size-m at="prop:42" {
                 arm "(= path_mode #b000)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_mode #b000)"
@@ -24,7 +24,7 @@ mode off {
         arm "(or (= path_mode #b001) (= path_mode #b010) (= path_mode #b011) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))" {
             fork levels-forwards-fork-2 at="levels_forwards:#2" {
                 arm "(or (= path_mode #b001) (= path_mode #b101))" {
-                    fork choose-size-m at="prop:44" {
+                    fork choose-size-m at="prop:42" {
                         arm "(= path_mode #b001)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(= path_mode #b001)"
@@ -44,7 +44,7 @@ mode off {
                 arm "(or (= path_mode #b010) (= path_mode #b011) (= path_mode #b110) (= path_mode #b111))" {
                     fork levels-forwards-fork-3 at="levels_forwards:#3" {
                         arm "(or (= path_mode #b010) (= path_mode #b110))" {
-                            fork choose-size-m at="prop:44" {
+                            fork choose-size-m at="prop:42" {
                                 arm "(= path_mode #b010)" {
                                     leaf done at="prop:end" kind="normal" {
                                         guard "(= path_mode #b010)"
@@ -62,7 +62,7 @@ mode off {
                             }
                         }
                         arm "(or (= path_mode #b011) (= path_mode #b111))" {
-                            fork choose-size-m at="prop:44" {
+                            fork choose-size-m at="prop:42" {
                                 arm "(= path_mode #b011)" {
                                     leaf done at="prop:end" kind="normal" {
                                         guard "(= path_mode #b011)"
@@ -102,13 +102,13 @@ mode merged {
         }
     }
     join levels-forwards-join-end at="levels_forwards:end"
-    fork choose-level-levels at="prop:43" {
+    fork choose-level-levels at="prop:41" {
         arm "(or (= path_mode #b000) (= path_mode #b100))"
         arm "(or (= path_mode #b001) (= path_mode #b010) (= path_mode #b011) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))" {
-            fork choose-level-levels at="prop:43" {
+            fork choose-level-levels at="prop:41" {
                 arm "(or (= path_mode #b001) (= path_mode #b101))"
                 arm "(or (= path_mode #b010) (= path_mode #b011) (= path_mode #b110) (= path_mode #b111))" {
-                    fork choose-level-levels at="prop:43" {
+                    fork choose-level-levels at="prop:41" {
                         arm "(or (= path_mode #b010) (= path_mode #b110))"
                         arm "(or (= path_mode #b011) (= path_mode #b111))"
                     }
@@ -116,19 +116,19 @@ mode merged {
             }
         }
     }
-    join resume-level-levels at="prop:43"
-    fork choose-size-m at="prop:44" {
+    join resume-level-levels at="prop:41"
+    fork choose-size-m at="prop:42" {
         arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))"
         arm "(or (= path_mode #b100) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))"
     }
-    join resume-size-m at="prop:44"
-    fork choose-slice-level-size at="slice_level:32" {
+    join resume-size-m at="prop:42"
+    fork choose-slice-level-size at="slice_level:30" {
         arm "(or (= path_mode #b000) (= path_mode #b100))"
         arm "(or (= path_mode #b001) (= path_mode #b010) (= path_mode #b011) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))" {
-            fork choose-slice-level-size at="slice_level:32" {
+            fork choose-slice-level-size at="slice_level:30" {
                 arm "(or (= path_mode #b001) (= path_mode #b101))"
                 arm "(or (= path_mode #b010) (= path_mode #b011) (= path_mode #b110) (= path_mode #b111))" {
-                    fork choose-slice-level-size at="slice_level:32" {
+                    fork choose-slice-level-size at="slice_level:30" {
                         arm "(or (= path_mode #b010) (= path_mode #b110))"
                         arm "(or (= path_mode #b011) (= path_mode #b111))"
                     }
@@ -136,29 +136,29 @@ mode merged {
             }
         }
     }
-    join resume-slice-level-size at="slice_level:32"
-    fork choose-slice-level-size-2 at="slice_level:32" {
+    join resume-slice-level-size at="slice_level:30"
+    fork choose-slice-level-size-2 at="slice_level:30" {
         arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))"
         arm "(or (= path_mode #b100) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))"
     }
-    join resume-slice-level-size-2 at="slice_level:32"
-    fork choose-slice-level-size-3 at="slice_level:32" {
+    join resume-slice-level-size-2 at="slice_level:30"
+    fork choose-slice-level-size-3 at="slice_level:30" {
         arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))"
         arm "(or (= path_mode #b100) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))"
     }
-    join resume-slice-level-size-3 at="slice_level:32"
-    fork choose-slice-level-size-4 at="slice_level:32" {
+    join resume-slice-level-size-3 at="slice_level:30"
+    fork choose-slice-level-size-4 at="slice_level:30" {
         arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))"
         arm "(or (= path_mode #b100) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))"
     }
-    join resume-slice-level-size-4 at="slice_level:32"
-    fork choose-slice-level-size-5 at="slice_level:32" {
+    join resume-slice-level-size-4 at="slice_level:30"
+    fork choose-slice-level-size-5 at="slice_level:30" {
         arm "(or (= path_mode #b000) (= path_mode #b100))"
         arm "(or (= path_mode #b001) (= path_mode #b010) (= path_mode #b011) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))" {
-            fork choose-slice-level-size-5 at="slice_level:32" {
+            fork choose-slice-level-size-5 at="slice_level:30" {
                 arm "(or (= path_mode #b001) (= path_mode #b101))"
                 arm "(or (= path_mode #b010) (= path_mode #b011) (= path_mode #b110) (= path_mode #b111))" {
-                    fork choose-slice-level-size-5 at="slice_level:32" {
+                    fork choose-slice-level-size-5 at="slice_level:30" {
                         arm "(or (= path_mode #b010) (= path_mode #b110))"
                         arm "(or (= path_mode #b011) (= path_mode #b111))"
                     }
@@ -166,17 +166,17 @@ mode merged {
             }
         }
     }
-    join resume-slice-level-size-5 at="slice_level:32"
-    fork choose-slice-level-size-6 at="slice_level:32" {
+    join resume-slice-level-size-5 at="slice_level:30"
+    fork choose-slice-level-size-6 at="slice_level:30" {
         arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))"
         arm "(or (= path_mode #b100) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))"
     }
-    join resume-slice-level-size-6 at="slice_level:32"
-    fork choose-expected-m at="check_index:37" {
+    join resume-slice-level-size-6 at="slice_level:30"
+    fork choose-expected-m at="check_index:35" {
         arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))"
         arm "(or (= path_mode #b100) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))"
     }
-    join resume-out-value-expected at="check_index:38"
+    join resume-out-value-expected at="check_index:36"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

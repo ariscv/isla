@@ -2,7 +2,7 @@ shape callee-result-match
 observe out_value
 
 mode off {
-    fork choose-x-b00 at="access:29" {
+    fork choose-x-b00 at="access:27" {
         arm "(= path_x #b00)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b00)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))" {
-            fork choose-x-b10 at="access:30" {
+            fork choose-x-b10 at="access:28" {
                 arm "(= path_x #b10)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b10)"
@@ -32,31 +32,31 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b00 at="access:29" {
+    fork choose-x-b00 at="access:27" {
         arm "(= path_x #b00)"
         arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))" {
-            fork choose-x-b10 at="access:30" {
+            fork choose-x-b10 at="access:28" {
                 arm "(= path_x #b10)"
                 arm "(or (= path_x #b01) (= path_x #b11))"
             }
         }
     }
     join access-join-end at="access:end"
-    fork choose-value-result at="prop:44" {
+    fork choose-value-result at="prop:42" {
         arm "(or (= path_x #b00) (= path_x #b10))"
         arm "(or (= path_x #b01) (= path_x #b11))"
     }
-    join resume-value-result at="prop:44"
-    fork choose-out-value-x at="write_and_check:35" {
+    join resume-value-result at="prop:42"
+    fork choose-out-value-x at="write_and_check:33" {
         arm "(= path_x #b00)"
         arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))" {
-            fork choose-out-value-x-2 at="write_and_check:35" {
+            fork choose-out-value-x-2 at="write_and_check:33" {
                 arm "(= path_x #b10)"
                 arm "(or (= path_x #b01) (= path_x #b11))"
             }
         }
     }
-    join resume-out-value-x at="write_and_check:35"
+    join resume-out-value-x at="write_and_check:33"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

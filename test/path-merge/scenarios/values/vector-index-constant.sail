@@ -2,8 +2,6 @@
 // title = "向量原语消费符号下标的合并对照"
 // intent = "将下标改为常量 0。x=1 总取向量右端的 0xB2，x=0 仍返回 0xC3。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "RetryOperand", subreason = "Index", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xc3" }, accesses = [] },

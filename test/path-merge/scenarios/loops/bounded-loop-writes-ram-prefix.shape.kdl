@@ -2,7 +2,7 @@ shape bounded-loop-writes-ram-prefix
 observe out_value
 
 mode off {
-    fork choose-i-unsigned at="write_prefix:35" {
+    fork choose-i-unsigned at="write_prefix:33" {
         arm "(= path_n #b00)" {
             ret write-prefix-ret-1 at="write_prefix:#1" {
                 leaf done at="prop:end" kind="normal" {
@@ -13,7 +13,7 @@ mode off {
             }
         }
         arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
-            fork choose-i-unsigned at="write_prefix:35" {
+            fork choose-i-unsigned at="write_prefix:33" {
                 arm "(= path_n #b01)" {
                     ret write-prefix-ret-1 at="write_prefix:#1" {
                         leaf done at="prop:end" kind="normal" {
@@ -24,7 +24,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_n #b10) (= path_n #b11))" {
-                    fork choose-i-unsigned at="write_prefix:35" {
+                    fork choose-i-unsigned at="write_prefix:33" {
                         arm "(= path_n #b10)" {
                             ret write-prefix-ret-1 at="write_prefix:#1" {
                                 leaf done at="prop:end" kind="normal" {
@@ -51,17 +51,17 @@ mode off {
 }
 
 mode merged {
-    fork choose-i-unsigned at="write_prefix:35" {
+    fork choose-i-unsigned at="write_prefix:33" {
         arm "(= path_n #b00)" {
             ret write-prefix-ret-1 at="write_prefix:#1"
         }
         arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
-            fork choose-i-unsigned at="write_prefix:35" {
+            fork choose-i-unsigned at="write_prefix:33" {
                 arm "(= path_n #b01)" {
                     ret write-prefix-ret-1 at="write_prefix:#1"
                 }
                 arm "(or (= path_n #b10) (= path_n #b11))" {
-                    fork choose-i-unsigned at="write_prefix:35" {
+                    fork choose-i-unsigned at="write_prefix:33" {
                         arm "(= path_n #b10)" {
                             ret write-prefix-ret-1 at="write_prefix:#1"
                         }
@@ -82,22 +82,22 @@ mode merged {
 }
 
 mode merged profile="long" {
-    fork choose-i-unsigned at="write_prefix:35" {
+    fork choose-i-unsigned at="write_prefix:33" {
         arm "(= path_n #b00)" {
             ret write-prefix-ret-1 at="write_prefix:#1"
         }
         arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
-            fork choose-i-unsigned at="write_prefix:35" {
+            fork choose-i-unsigned at="write_prefix:33" {
                 arm "(= path_n #b01)" {
                     ret write-prefix-ret-1 at="write_prefix:#1"
                 }
                 arm "(or (= path_n #b10) (= path_n #b11))" {
-                    fork choose-i-unsigned at="write_prefix:35" {
+                    fork choose-i-unsigned at="write_prefix:33" {
                         arm "(= path_n #b10)" {
                             ret write-prefix-ret-1 at="write_prefix:#1"
                         }
                         arm "(= path_n #b11)" {
-                            fork choose-i-unsigned at="write_prefix:35" {
+                            fork choose-i-unsigned at="write_prefix:33" {
                                 arm "false"
                                 arm "true" {
                                     ret write-prefix-ret-1 at="write_prefix:#1"

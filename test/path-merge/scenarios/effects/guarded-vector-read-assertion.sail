@@ -2,10 +2,8 @@
 // title = "通过检查的寄存器向量写入保持读取断言"
 // intent = "只把通过有效性检查的值写入寄存器向量，用符号下标读回后，所有输入都满足断言。"
 // inputs = { path_index = 1, path_value = 2, path_check = 1 }
-// expect_paths_unmerged = 8
-// expect_paths_merged = 1
 // assertion_inputs = []
-// report_native_checks = { line = 55, count = 0 }
+// report_native_checks = { line = 53, count = 0 }
 // path_merge = { arm_error_leaf = true, defer_exit_check = true }
 // expected_outcomes = [
 //   { input = [0, 0, 0], values = { out_value = "#b00" }, accesses = [] },

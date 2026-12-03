@@ -2,8 +2,6 @@
 // title = "同一 union 构造子的不同载荷位宽"
 // intent = "两臂都取 P，保留原宽度，公共续接投影低八位。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "UnionPayload", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x12" }, accesses = [] },

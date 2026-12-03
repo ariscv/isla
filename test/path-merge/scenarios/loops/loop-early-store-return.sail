@@ -3,8 +3,6 @@
 // title = "两次迭代的循环里任一次可提前返回"
 // intent = "先查第 0 位，再查第 1 位。命中即返回轮号加一，未命中的轮次各写一字节，三个正常出口共用一次写回。"
 // inputs = { path_x = 2 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // must_merge = "第 0 次、第 1 次提前返回与正常结束三种出口汇合；已提交的写事件带守卫。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b00" }, accesses = [{ operation = "write", address = "0x4000", bytes = 1, data = "0xaa" }, { operation = "write", address = "0x4001", bytes = 1, data = "0xaa" }] },

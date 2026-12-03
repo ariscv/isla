@@ -2,8 +2,6 @@
 // title = "调用后的异常检查的合并对照"
 // intent = "让 maybe 的抛出臂返回 unit。x=1 现在正常写回 0xB2，两个输入共享 finish。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "ExceptionCheck", count = 0 }, { reason = "Arbitrary", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1" }, accesses = [] },

@@ -20,7 +20,6 @@ PROPERTY = HERE.parent / "property"
 MODES = ("off", "recursive", "flat")
 PROFILES = ("default", "long")
 BITVECTORS = ("64", "129")
-PATH_COUNTS = {"off": "expect_paths_unmerged", "merged": "expect_paths_merged"}
 LOOP_COUNTERS = ("symbolic_loop_decisions", "decided_read_ite_refs")
 LOOP_CHECKS = (*LOOP_COUNTERS, "round_guard", "read_data_ite")
 KEBAB_NAME = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
@@ -49,7 +48,6 @@ DEFAULTS = {
     "expect_local_rejections": None,
     "expect_rejections": [],
     "expect_root_rejections": None,
-    "long_merged": None,
     "expect_prefix_rejection": None,
     "expect_merge_records": None,
     "report_native_checks": None,
@@ -295,7 +293,7 @@ def read_scene(path):
     header = re.match(r"\A// --- TOML\n((?://[^\n]*\n)*)// ---\n", source)
     require(header, "需要 // --- TOML 元数据块")
     metadata = tomllib.loads("\n".join(line[2:].removeprefix(" ") for line in header[1].splitlines()))
-    unknown = metadata.keys() - DEFAULTS.keys() - set(PATH_COUNTS.values())
+    unknown = metadata.keys() - DEFAULTS.keys()
     require(not unknown, f"未知元数据字段：{', '.join(sorted(unknown))}")
     group = path.parent.name
     require(KEBAB_NAME.fullmatch(path.stem), "场景文件名无效")
@@ -331,14 +329,6 @@ def read_scene(path):
     inputs = scene["inputs"]
     require(isinstance(inputs, dict) and all(NAME.fullmatch(name) and type(width) is int and width > 0
                                              for name, width in inputs.items()), "inputs 须是寄存器名到正位宽的表")
-    for key in PATH_COUNTS.values():
-        if scene["status"] != "todo" or key in metadata:
-            require(is_count(scene.get(key)), f"{key} 须显式登记为非负整数")
-    long_merged = scene["long_merged"]
-    if long_merged is not None:
-        require(isinstance(long_merged, dict) and long_merged.keys() == {"paths"}
-                and all(is_count(value) for value in long_merged.values()),
-                "long_merged 须登记完成路径期望数")
     assertion_inputs = scene["assertion_inputs"]
     require(assertion_inputs is None or (isinstance(assertion_inputs, list)
             and all(isinstance(row, list) and len(row) == len(inputs)
@@ -860,7 +850,6 @@ def semantic_difference(baseline, other):
 
 @dataclass
 class ModeResult:
-    count: int | None = None
     status: str = "FAIL"
     observations: tuple | None = None
     errors: list = field(default_factory=list)
@@ -1174,14 +1163,6 @@ def verify_round_guards(scene, result, observations, seconds):
             result.assertions.append(f"round_guard {function} 父调用 {parent} 的轮次期望 {list(expected_rounds)}，实际 {rounds}")
 
 
-def path_expectation(scene, profile, mode):
-    expectation = "off" if mode == "off" else "merged"
-    if expectation == "merged" and profile == "long" and scene.get("long_merged") is not None:
-        return "long_merged.paths", scene["long_merged"]["paths"]
-    key = PATH_COUNTS[expectation]
-    return key, scene.get(key)
-
-
 def report_native_checks(spec, source, ir, stderr):
     ir_files, = (shlex.split(line)[1:] for line in ir.read_text(encoding="utf-8").splitlines()
                  if line.startswith("files "))
@@ -1221,7 +1202,6 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
     loop_observations = enabled and has_loop_checks(scene)
     log = directory / f"{output_name}.log"
     try:
-        count_field, expected = path_expectation(scene, profile, mode)
         target.unlink(missing_ok=True)
         stats.unlink(missing_ok=True)
         config.write_text(config_text(scene, profile, mode), encoding="utf-8")
@@ -1260,13 +1240,10 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
             paths = [json.loads(line) for line in stream] if capture_shape else json.load(stream)
         require(isinstance(paths, list) and all(isinstance(path, dict) for path in paths),
                 f"路径 JSON 须为对象列表，见 {target}")
-        result.count = sum(path.get("terminal") is None for path in paths)
         failures = [path for path in paths if path.get("terminal") is not None]
         known = {"assertion_failure", "uncaught_exception"} if observes_exception else {"assertion_failure"}
         known.update(row["terminal"] for row in scene["expected_outcomes"] if "terminal" in row)
         require(all(path["terminal"] in known for path in failures), "未知场景错误终态")
-        if expected is not None and result.count != expected:
-            result.errors.append(f"{count_field} 期望 {expected}，实际 {result.count}")
         reachability = []
         result.observations = summarize_paths(paths, scene, seconds, reachability=reachability)
         verify_expected_outcomes(scene, result.observations[0])
@@ -1307,7 +1284,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
                     != sorted(expected, key=lambda record: (record["inputs"], record["count"]))):
                 result.errors.append(f"expect_merge_records 期望 {expected}，实际 {actual}")
         if loop_observations:
-            loop_result = ModeResult(count=result.count, diagnostics=result.diagnostics)
+            loop_result = ModeResult(diagnostics=result.diagnostics)
             record_diagnostic(result, "loop_observations", lambda: verify_loop_observations(scene, loop_result, seconds))
             result.errors.extend([*loop_result.errors, *loop_result.assertions, *loop_result.capability_failures.values()])
         if enabled and scene["refutation_windows"] is not None:
@@ -1554,10 +1531,7 @@ def summary(records):
     rows = ["| 场景 | 位向量 | 配置 | off | recursive | flat |",
             "| --- | --- | --- | --- | --- | --- |"]
     for scene, width, profile, results in records:
-        cells = []
-        for result in results.values():
-            count = "" if result.count is None else f"（{result.count} 条）"
-            cells.append(result.status + count)
+        cells = [result.status for result in results.values()]
         rows.append("| " + " | ".join([scene["id"], width, profile, *cells]) + " |")
     stale = [
         f"- XPASS {scene['id']} / {width} / {profile} / {mode} / {check}（{reason}）"
@@ -1594,7 +1568,7 @@ def write_results(directory, records):
     for scene, width, profile, results in records:
         for mode, result in results.items():
             row = {"scenario": scene["id"], "bitvector": width, "profile": profile, "mode": mode,
-                   "status": result.status, "paths": result.count, "diagnostics": result.diagnostics,
+                   "status": result.status, "diagnostics": result.diagnostics,
                    "reverse_diagnostics": result.reverse_diagnostics,
                    "errors": result.errors, "shape_differences": result.assertions}
             if has_loop_checks(scene) or finite_merge_capability(scene) or result.capability_failures:

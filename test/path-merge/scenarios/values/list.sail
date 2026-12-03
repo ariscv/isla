@@ -2,8 +2,6 @@
 // title = "读取等长列表的首项"
 // intent = "两臂都是单元素列表，首项等于 x，匹配后在高位拼 1。关闭合并时两臂各进入一次续接，汇合后只进入一次。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "两个列表都只有一个元素，其值可由守卫选择。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b10" }, accesses = [] },

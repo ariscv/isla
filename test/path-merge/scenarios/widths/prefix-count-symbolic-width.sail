@@ -2,8 +2,6 @@
 // title = "以前缀置位数构造两种宽度的向量元素"
 // intent = "最低三位各有一个置位。前三位的计数 3 在 1 位上截断为 1，在 8 位上保留为 3。"
 // inputs = { path_wide = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b00000001" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b00000011" }, accesses = [] },

@@ -2,8 +2,6 @@
 // title = "分支内调用经引用写寄存器的函数"
 // intent = "R 先设为 0x5E，只有 x=1 让被调函数通过调用方传入的引用改写 R；尾段只读回一次。"
 // inputs = { path_x = 1, path_v = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // registers = ["R"]
 // expect_rejections = [{ reason = "StateEffect", subreason = "IndirectWriteDepth", count = 0 }, { reason = "CalleeStateWrite", count = 0 }]
 // expected_outcomes = [

@@ -2,7 +2,7 @@ shape translation-error-skips-store
 observe out_value
 
 mode off {
-    fork choose-x-b11 at="translate:41" {
+    fork choose-x-b11 at="translate:39" {
         arm "(= path_x #b11)" {
             ret write-ret-1 at="write:#1" {
                 leaf done at="prop:end" kind="normal" {
@@ -13,7 +13,7 @@ mode off {
             }
         }
         arm "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))" {
-            fork choose-m-b00 at="width_of:44" {
+            fork choose-m-b00 at="width_of:42" {
                 arm "(= path_mode #b00)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (or (= path_x #b00) (= path_x #b01) (= path_x #b10)) (= path_mode #b00))"
@@ -22,7 +22,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-                    fork choose-m-b00-2 at="width_of:44" {
+                    fork choose-m-b00-2 at="width_of:42" {
                         arm "(= path_mode #b01)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(and (or (= path_x #b00) (= path_x #b01) (= path_x #b10)) (= path_mode #b01))"
@@ -45,20 +45,20 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b11 at="translate:41" {
+    fork choose-x-b11 at="translate:39" {
         arm "(= path_x #b11)"
         arm "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))"
     }
     join translate-join-end at="translate:end"
-    fork choose-terr-e at="write:48" {
+    fork choose-terr-e at="write:46" {
         arm "(= path_x #b11)" {
             ret write-ret-1 at="write:#1"
         }
         arm "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))" {
-            fork choose-m-b00 at="width_of:44" {
+            fork choose-m-b00 at="width_of:42" {
                 arm "(= path_mode #b00)"
                 arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-                    fork choose-m-b00-2 at="width_of:44" {
+                    fork choose-m-b00-2 at="width_of:42" {
                         arm "(= path_mode #b01)"
                         arm "(or (= path_mode #b10) (= path_mode #b11))"
                     }
@@ -67,42 +67,42 @@ mode merged {
         }
     }
     join width-of-join-end at="width_of:end"
-    fork choose-w-width-of at="write:50" {
+    fork choose-w-width-of at="write:48" {
         arm "(= path_mode #b00)"
         arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-            fork choose-w-width-of at="write:50" {
+            fork choose-w-width-of at="write:48" {
                 arm "(= path_mode #b01)"
                 arm "(or (= path_mode #b10) (= path_mode #b11))"
             }
         }
     }
-    join resume-w-width-of at="write:50"
-    fork choose-store-pa at="write:51" {
+    join resume-w-width-of at="write:48"
+    fork choose-store-pa at="write:49" {
         arm "(= path_mode #b00)"
         arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-            fork choose-store-pa at="write:51" {
+            fork choose-store-pa at="write:49" {
                 arm "(= path_mode #b01)"
                 arm "(or (= path_mode #b10) (= path_mode #b11))"
             }
         }
     }
-    join resume-store-pa at="write:51"
-    fork choose-store-pa-2 at="write:51" {
+    join resume-store-pa at="write:49"
+    fork choose-store-pa-2 at="write:49" {
         arm "(= path_mode #b00)"
         arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-            fork choose-store-pa-2 at="write:51" {
+            fork choose-store-pa-2 at="write:49" {
                 arm "(= path_mode #b01)"
                 arm "(or (= path_mode #b10) (= path_mode #b11))"
             }
         }
     }
-    join resume-store-pa-2 at="write:51"
+    join resume-store-pa-2 at="write:49"
     join write-join-end at="write:end"
-    fork choose-out-value-x at="prop:63" {
+    fork choose-out-value-x at="prop:61" {
         arm "(= path_x #b11)"
         arm "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))"
     }
-    join resume-out-value-x at="prop:63"
+    join resume-out-value-x at="prop:61"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

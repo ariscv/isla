@@ -2,7 +2,7 @@ shape conditional-arm-call-returns-unit
 observe out_value
 
 mode off {
-    fork choose-x-b1 at="prop:34" {
+    fork choose-x-b1 at="prop:32" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,16 +21,16 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b1 at="prop:34" {
+    fork choose-x-b1 at="prop:32" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-finish-x at="prop:35"
-    fork choose-finish-x at="prop:35" {
+    join resume-finish-x at="prop:33"
+    fork choose-finish-x at="prop:33" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-finish-x-2 at="prop:35"
+    join resume-finish-x-2 at="prop:33"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

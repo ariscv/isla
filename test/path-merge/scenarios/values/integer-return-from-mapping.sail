@@ -2,8 +2,6 @@
 // title = "直接返回 mapping 正向映射的整数"
 // intent = "四个正向 mapping 项依次取 32、39、48、57。映射后共用六位切片及结果核对。"
 // inputs = { path_mode = 2 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "正向映射是全函数，四个整数可共用一个带守卫的返回槽。"
 // status = "ready"
 // loop_entries = [{ function = "slice_width", arg = 0, values = [6] }]

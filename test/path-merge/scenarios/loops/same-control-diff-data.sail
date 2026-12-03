@@ -3,8 +3,6 @@
 // title = "四个 arm 控制结构相同、只差写入常量：合并成一条，不拆"
 // intent = "用户举的 width 例子的一面。四个 arm 走同样两轮写循环，只有写入数据不同；差异只是数据，应合并为一次符号执行。"
 // inputs = { path_sel = 2 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // symbolic_loop_decisions = 0
 // loop_entries = [{ function = "write_twice", arg = 0, values = ["symbolic"] }]
 // must_merge = "四个 arm 在进入循环前汇合，写入值为带守卫的数据；循环只执行一次。"

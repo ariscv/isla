@@ -2,9 +2,9 @@ shape descending-index
 observe out_value
 
 mode off {
-    fork choose-start-m at="prop:33" {
+    fork choose-start-m at="prop:31" {
         arm "(or (= path_mode #b00) (= path_mode #b10))" {
-            fork choose-stride-m at="prop:34" {
+            fork choose-stride-m at="prop:32" {
                 arm "(= path_mode #b00)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_mode #b00)"
@@ -22,7 +22,7 @@ mode off {
             }
         }
         arm "(or (= path_mode #b01) (= path_mode #b11))" {
-            fork choose-stride-m at="prop:34" {
+            fork choose-stride-m at="prop:32" {
                 arm "(= path_mode #b01)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_mode #b01)"
@@ -43,56 +43,56 @@ mode off {
 }
 
 mode merged {
-    fork choose-start-m at="prop:33" {
+    fork choose-start-m at="prop:31" {
         arm "(or (= path_mode #b00) (= path_mode #b10))"
         arm "(or (= path_mode #b01) (= path_mode #b11))"
     }
-    join resume-start-m at="prop:33"
-    fork choose-stride-m at="prop:34" {
+    join resume-start-m at="prop:31"
+    fork choose-stride-m at="prop:32" {
         arm "(or (= path_mode #b00) (= path_mode #b01))"
         arm "(or (= path_mode #b10) (= path_mode #b11))"
     }
-    join resume-stride-m at="prop:34"
-    fork choose-start-i at="round_level:29" {
+    join resume-stride-m at="prop:32"
+    fork choose-start-i at="round_level:27" {
         arm "(or (= path_mode #b00) (= path_mode #b10))"
         arm "(or (= path_mode #b01) (= path_mode #b11))"
     }
-    join resume-start-i at="round_level:29"
-    fork choose-bit-data at="prop:39" {
+    join resume-start-i at="round_level:27"
+    fork choose-bit-data at="prop:37" {
         arm "(or (= path_mode #b00) (= path_mode #b01))"
         arm "(or (= path_mode #b10) (= path_mode #b11))"
     }
-    join resume-bit-data at="prop:39"
-    fork choose-bit-data-2 at="prop:39" {
+    join resume-bit-data at="prop:37"
+    fork choose-bit-data-2 at="prop:37" {
         arm "(= path_mode #b00)"
         arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))"
     }
-    join resume-bit-data-2 at="prop:39"
-    fork choose-bit-data-3 at="prop:39" {
+    join resume-bit-data-2 at="prop:37"
+    fork choose-bit-data-3 at="prop:37" {
         arm "(= path_mode #b10)"
         arm "(or (= path_mode #b00) (= path_mode #b01) (= path_mode #b11))"
     }
-    join resume-out-value-out-value at="prop:40"
-    fork choose-start-i at="round_level:29" {
+    join resume-out-value-out-value at="prop:38"
+    fork choose-start-i at="round_level:27" {
         arm "(or (= path_mode #b00) (= path_mode #b10))"
         arm "(or (= path_mode #b01) (= path_mode #b11))"
     }
-    join resume-start-i at="round_level:29"
-    fork choose-bit-data at="prop:39" {
+    join resume-start-i at="round_level:27"
+    fork choose-bit-data at="prop:37" {
         arm "(or (= path_mode #b00) (= path_mode #b01))"
         arm "(or (= path_mode #b10) (= path_mode #b11))"
     }
-    join resume-bit-data at="prop:39"
-    fork choose-bit-data-2 at="prop:39" {
+    join resume-bit-data at="prop:37"
+    fork choose-bit-data-2 at="prop:37" {
         arm "(or (= path_mode #b00) (= path_mode #b10))"
         arm "(or (= path_mode #b01) (= path_mode #b11))"
     }
-    join resume-bit-data-2 at="prop:39"
-    fork choose-bit-data-3 at="prop:39" {
+    join resume-bit-data-2 at="prop:37"
+    fork choose-bit-data-3 at="prop:37" {
         arm "(= path_mode #b01)"
         arm "(or (= path_mode #b00) (= path_mode #b10) (= path_mode #b11))"
     }
-    join resume-out-value-out-value at="prop:40"
+    join resume-out-value-out-value at="prop:38"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

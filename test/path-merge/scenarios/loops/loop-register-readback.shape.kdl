@@ -2,7 +2,7 @@ shape loop-register-readback
 observe out_value A B
 
 mode off {
-    fork choose-foreach-i at="rounds:28" {
+    fork choose-foreach-i at="rounds:26" {
         arm "(= path_n #b00)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_n #b00)"
@@ -13,7 +13,7 @@ mode off {
             }
         }
         arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
-            fork choose-foreach-i at="rounds:28" {
+            fork choose-foreach-i at="rounds:26" {
                 arm "(= path_n #b01)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_n #b01)"
@@ -24,7 +24,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_n #b10) (= path_n #b11))" {
-                    fork choose-foreach-i at="rounds:28" {
+                    fork choose-foreach-i at="rounds:26" {
                         arm "(= path_n #b10)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(= path_n #b10)"
@@ -51,13 +51,13 @@ mode off {
 }
 
 mode merged {
-    fork choose-foreach-i at="rounds:28" {
+    fork choose-foreach-i at="rounds:26" {
         arm "(= path_n #b00)"
         arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
-            fork choose-foreach-i at="rounds:28" {
+            fork choose-foreach-i at="rounds:26" {
                 arm "(= path_n #b01)"
                 arm "(or (= path_n #b10) (= path_n #b11))" {
-                    fork choose-foreach-i at="rounds:28" {
+                    fork choose-foreach-i at="rounds:26" {
                         arm "(= path_n #b10)"
                         arm "(= path_n #b11)"
                     }
@@ -65,7 +65,7 @@ mode merged {
             }
         }
     }
-    join resume-foreach-i at="rounds:28"
+    join resume-foreach-i at="rounds:26"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

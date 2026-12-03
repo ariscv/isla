@@ -2,7 +2,7 @@ shape early-return-guarded-reference-format
 observe out_value R S
 
 mode off {
-    fork choose-x-b11 at="step:47" {
+    fork choose-x-b11 at="step:45" {
         arm "(= path_x #b11)" {
             ret step-ret-1 at="step:#1" {
                 leaf done at="prop:end" kind="normal" {
@@ -15,11 +15,11 @@ mode off {
             }
         }
         arm "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))" {
-            fork choose-chosen-x at="step:48" {
+            fork choose-chosen-x at="step:46" {
                 arm "(= path_x #b01)" {
-                    fork choose-indexed-refs at="step:52" {
+                    fork choose-indexed-refs at="step:50" {
                         arm "(= path_y #b0)" {
-                            fork choose-text-bits-str at="step:53" {
+                            fork choose-text-bits-str at="step:51" {
                                 arm "(= path_v #b0)" {
                                     leaf done at="prop:end" kind="normal" {
                                         guard "(and (= path_x #b01) (and (= path_y #b0) (= path_v #b0)))"
@@ -41,7 +41,7 @@ mode off {
                             }
                         }
                         arm "(= path_y #b1)" {
-                            fork choose-text-bits-str at="step:53" {
+                            fork choose-text-bits-str at="step:51" {
                                 arm "(= path_v #b0)" {
                                     leaf done at="prop:end" kind="normal" {
                                         guard "(and (= path_x #b01) (and (= path_y #b1) (= path_v #b0)))"
@@ -65,9 +65,9 @@ mode off {
                     }
                 }
                 arm "(or (= path_x #b00) (= path_x #b10))" {
-                    fork choose-indexed-refs at="step:52" {
+                    fork choose-indexed-refs at="step:50" {
                         arm "(= path_y #b0)" {
-                            fork choose-text-bits-str at="step:53" {
+                            fork choose-text-bits-str at="step:51" {
                                 arm "(= path_v #b0)" {
                                     leaf done at="prop:end" kind="normal" {
                                         guard "(and (or (= path_x #b00) (= path_x #b10)) (and (= path_y #b0) (= path_v #b0)))"
@@ -89,7 +89,7 @@ mode off {
                             }
                         }
                         arm "(= path_y #b1)" {
-                            fork choose-text-bits-str at="step:53" {
+                            fork choose-text-bits-str at="step:51" {
                                 arm "(= path_v #b0)" {
                                     leaf done at="prop:end" kind="normal" {
                                         guard "(and (or (= path_x #b00) (= path_x #b10)) (and (= path_y #b1) (= path_v #b0)))"
@@ -118,24 +118,24 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b11 at="step:47" {
+    fork choose-x-b11 at="step:45" {
         arm "(= path_x #b11)" {
             ret step-ret-1 at="step:#1"
         }
         arm "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))" {
-            fork choose-chosen-x at="step:48" {
+            fork choose-chosen-x at="step:46" {
                 arm "(= path_x #b01)"
                 arm "(or (= path_x #b00) (= path_x #b10))"
             }
         }
     }
-    join resume-text-bits-str at="step:50"
-    fork choose-indexed-refs-2 at="step:52" {
+    join resume-text-bits-str at="step:48"
+    fork choose-indexed-refs-2 at="step:50" {
         arm "(= path_y #b0)"
         arm "(= path_y #b1)"
     }
-    join resume-text-bits-str-2 at="step:53"
-    fork choose-text-bits-str at="step:53" {
+    join resume-text-bits-str-2 at="step:51"
+    fork choose-text-bits-str at="step:51" {
         arm "(= path_v #b0)"
         arm "(= path_v #b1)"
     }

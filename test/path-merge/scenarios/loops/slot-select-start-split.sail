@@ -4,8 +4,6 @@
 // inputs = { path_vstart = 2 }
 // observe = "V0"
 // registers = ["V1", "V2", "V3"]
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "四个起点在循环出口汇合。"
 // expected_outcomes = [
 //   { input = [0], values = { V0 = "#x11", V1 = "#x21", V2 = "#x31", V3 = "#x41" }, accesses = [] },

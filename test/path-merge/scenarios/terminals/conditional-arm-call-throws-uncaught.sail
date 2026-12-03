@@ -3,8 +3,6 @@
 // # 推演进入抛异常的函数前触发 RegionEscaped。合并区域应传播异常构造子与载荷。
 // intent = "x=1 交付未捕获的 E(0xE1)，x=0 继续写回。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 1
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "Arbitrary", count = 0 }, { reason = "RegionEscaped", count = 0 }]
 // expect_root_rejections = 0
 // expected_outcomes = [

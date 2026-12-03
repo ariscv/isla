@@ -17,11 +17,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-foreach-i at="write_cfg:35" {
+    fork choose-foreach-i at="write_cfg:33" {
         arm "(= path_n #b0)"
         arm "(= path_n #b1)"
     }
-    join resume-foreach-i at="write_cfg:35"
+    join resume-foreach-i at="write_cfg:33"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

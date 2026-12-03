@@ -58,13 +58,13 @@ mode merged {
         }
     }
     join levels-forwards-join-end at="levels_forwards:end"
-    fork choose-level-levels at="prop:37" {
+    fork choose-level-levels at="prop:35" {
         arm "(= path_level #b00)"
         arm "(or (= path_level #b01) (= path_level #b10) (= path_level #b11))" {
-            fork choose-level-levels at="prop:37" {
+            fork choose-level-levels at="prop:35" {
                 arm "(= path_level #b01)"
                 arm "(or (= path_level #b10) (= path_level #b11))" {
-                    fork choose-level-levels at="prop:37" {
+                    fork choose-level-levels at="prop:35" {
                         arm "(= path_level #b10)"
                         arm "(= path_level #b11)"
                     }
@@ -72,14 +72,14 @@ mode merged {
             }
         }
     }
-    join resume-level-levels at="prop:37"
-    fork choose-vpn-level at="slice_level:28" {
+    join resume-level-levels at="prop:35"
+    fork choose-vpn-level at="slice_level:26" {
         arm "(= path_level #b00)"
         arm "(or (= path_level #b01) (= path_level #b10) (= path_level #b11))" {
-            fork choose-vpn-level at="slice_level:28" {
+            fork choose-vpn-level at="slice_level:26" {
                 arm "(= path_level #b01)"
                 arm "(or (= path_level #b10) (= path_level #b11))" {
-                    fork choose-vpn-level at="slice_level:28" {
+                    fork choose-vpn-level at="slice_level:26" {
                         arm "(= path_level #b10)"
                         arm "(= path_level #b11)"
                     }
@@ -87,14 +87,14 @@ mode merged {
             }
         }
     }
-    join resume-vpn-level at="slice_level:28"
-    fork choose-vpn-level-2 at="slice_level:28" {
+    join resume-vpn-level at="slice_level:26"
+    fork choose-vpn-level-2 at="slice_level:26" {
         arm "(= path_level #b00)"
         arm "(or (= path_level #b01) (= path_level #b10) (= path_level #b11))" {
-            fork choose-vpn-level-2 at="slice_level:28" {
+            fork choose-vpn-level-2 at="slice_level:26" {
                 arm "(= path_level #b01)"
                 arm "(or (= path_level #b10) (= path_level #b11))" {
-                    fork choose-vpn-level-2 at="slice_level:28" {
+                    fork choose-vpn-level-2 at="slice_level:26" {
                         arm "(= path_level #b10)"
                         arm "(= path_level #b11)"
                     }
@@ -102,7 +102,7 @@ mode merged {
             }
         }
     }
-    join resume-vpn-level-2 at="slice_level:28"
+    join resume-vpn-level-2 at="slice_level:26"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

@@ -2,7 +2,7 @@ shape while-zero-repeat-first
 observe out_value
 
 mode off {
-    fork choose-n-x at="prop:52" {
+    fork choose-n-x at="prop:50" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,21 +21,21 @@ mode off {
 }
 
 mode merged {
-    fork choose-n-x at="prop:52" {
+    fork choose-n-x at="prop:50" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-before-while-steps at="prop:53"
-    fork choose-before-while-steps at="prop:53" {
+    join resume-before-while-steps at="prop:51"
+    fork choose-before-while-steps at="prop:51" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-after-while at="prop:54"
-    fork choose-after-repeat-steps at="prop:55" {
+    join resume-after-while at="prop:52"
+    fork choose-after-repeat-steps at="prop:53" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-out-value-finish-value at="prop:56"
+    join resume-out-value-finish-value at="prop:54"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

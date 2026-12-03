@@ -2,7 +2,7 @@ shape early-return-reference-width-format
 observe out_value R S
 
 mode off {
-    fork choose-x-b11 at="choose:31" {
+    fork choose-x-b11 at="choose:29" {
         arm "(= path_x #b11)" {
             ret choose-ret-1 at="choose:#1" {
                 leaf done at="prop:end" kind="normal" {
@@ -15,7 +15,7 @@ mode off {
             }
         }
         arm "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))" {
-            fork choose-target-x at="choose:32" {
+            fork choose-target-x at="choose:30" {
                 arm "(= path_x #b01)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b01)"
@@ -26,7 +26,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_x #b00) (= path_x #b10))" {
-                    fork choose-width-x at="choose:35" {
+                    fork choose-width-x at="choose:33" {
                         arm "(= path_x #b00)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(= path_x #b00)"
@@ -53,33 +53,33 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b11 at="choose:31" {
+    fork choose-x-b11 at="choose:29" {
         arm "(= path_x #b11)" {
             ret choose-ret-1 at="choose:#1"
         }
         arm "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))" {
-            fork choose-target-x at="choose:32" {
+            fork choose-target-x at="choose:30" {
                 arm "(= path_x #b01)"
                 arm "(or (= path_x #b00) (= path_x #b10))"
             }
         }
     }
-    join resume-width-x at="choose:35"
-    fork choose-width-x at="choose:35" {
+    join resume-width-x at="choose:33"
+    fork choose-width-x at="choose:33" {
         arm "(= path_x #b10)"
         arm "(or (= path_x #b00) (= path_x #b01))"
     }
-    join resume-width-x-2 at="choose:35"
-    fork choose-text-bits-str at="choose:36" {
+    join resume-width-x-2 at="choose:33"
+    fork choose-text-bits-str at="choose:34" {
         arm "(= path_x #b10)"
         arm "(or (= path_x #b00) (= path_x #b01))"
     }
-    join resume-text-bits-str at="choose:36"
-    fork choose-text-bits-str-2 at="choose:38" {
+    join resume-text-bits-str at="choose:34"
+    fork choose-text-bits-str-2 at="choose:36" {
         arm "(= path_x #b10)"
         arm "(or (= path_x #b00) (= path_x #b01))"
     }
-    join resume-width-x-3 at="choose:35"
+    join resume-width-x-3 at="choose:33"
     join choose-join-end at="choose:end"
     leaf done at="prop:end" kind="normal" {
         guard "true"
@@ -91,38 +91,38 @@ mode merged {
 }
 
 mode merged profile="long" {
-    fork choose-x-b11 at="choose:31" {
+    fork choose-x-b11 at="choose:29" {
         arm "(= path_x #b11)" {
             ret choose-ret-1 at="choose:#1"
         }
         arm "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))" {
-            fork choose-target-x at="choose:32" {
+            fork choose-target-x at="choose:30" {
                 arm "(= path_x #b01)"
                 arm "(or (= path_x #b00) (= path_x #b10))"
             }
         }
     }
-    join resume-width-x at="choose:35"
-    fork choose-width-x at="choose:35" {
+    join resume-width-x at="choose:33"
+    fork choose-width-x at="choose:33" {
         arm "(= path_x #b10)"
         arm "(or (= path_x #b00) (= path_x #b01))"
     }
-    join resume-width-x-2 at="choose:35"
-    fork choose-text-bits-str at="choose:36" {
+    join resume-width-x-2 at="choose:33"
+    fork choose-text-bits-str at="choose:34" {
         arm "(= path_x #b10)"
         arm "(or (= path_x #b00) (= path_x #b01))"
     }
-    join resume-text-bits-str at="choose:36"
-    fork choose-text-bits-str-2 at="choose:38" {
+    join resume-text-bits-str at="choose:34"
+    fork choose-text-bits-str-2 at="choose:36" {
         arm "(= path_x #b10)" {
-            fork choose-text-bits-str-3 at="choose:38" {
+            fork choose-text-bits-str-3 at="choose:36" {
                 arm "false"
                 arm "true"
             }
         }
         arm "(or (= path_x #b00) (= path_x #b01))"
     }
-    join resume-width-x-3 at="choose:35"
+    join resume-width-x-3 at="choose:33"
     join choose-join-end at="choose:end"
     leaf done at="prop:end" kind="normal" {
         guard "true"

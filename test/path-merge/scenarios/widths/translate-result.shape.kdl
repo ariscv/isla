@@ -2,7 +2,7 @@ shape translate-result
 observe out_value
 
 mode off {
-    fork choose-m-b1 at="translate:32" {
+    fork choose-m-b1 at="translate:30" {
         arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))" {
             fork mode-width-forwards-fork-1 at="mode_width_forwards:#1" {
                 arm "(= path_mode #b000)" {
@@ -56,7 +56,7 @@ mode off {
 }
 
 mode merged {
-    fork choose-m-b1 at="translate:32" {
+    fork choose-m-b1 at="translate:30" {
         arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))" {
             fork mode-width-forwards-fork-1 at="mode_width_forwards:#1" {
                 arm "(= path_mode #b000)"
@@ -78,13 +78,13 @@ mode merged {
         }
     }
     join mode-width-forwards-join-end at="mode_width_forwards:end"
-    fork choose-w-mode-width at="translate:33" {
+    fork choose-w-mode-width at="translate:31" {
         arm "(= path_mode #b000)"
         arm "(or (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))" {
-            fork choose-w-mode-width at="translate:33" {
+            fork choose-w-mode-width at="translate:31" {
                 arm "(= path_mode #b001)"
                 arm "(or (= path_mode #b010) (= path_mode #b011))" {
-                    fork choose-w-mode-width at="translate:33" {
+                    fork choose-w-mode-width at="translate:31" {
                         arm "(= path_mode #b010)"
                         arm "(= path_mode #b011)"
                     }
@@ -92,14 +92,14 @@ mode merged {
             }
         }
     }
-    join resume-w-mode-width at="translate:33"
-    fork choose-w-length at="translate:35" {
+    join resume-w-mode-width at="translate:31"
+    fork choose-w-length at="translate:33" {
         arm "(= path_mode #b000)"
         arm "(or (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))" {
-            fork choose-w-length at="translate:35" {
+            fork choose-w-length at="translate:33" {
                 arm "(= path_mode #b001)"
                 arm "(or (= path_mode #b010) (= path_mode #b011))" {
-                    fork choose-w-length at="translate:35" {
+                    fork choose-w-length at="translate:33" {
                         arm "(= path_mode #b010)"
                         arm "(= path_mode #b011)"
                     }
@@ -107,14 +107,14 @@ mode merged {
             }
         }
     }
-    join resume-w-length at="translate:35"
-    fork choose-low-addr at="translate:36" {
+    join resume-w-length at="translate:33"
+    fork choose-low-addr at="translate:34" {
         arm "(= path_mode #b000)"
         arm "(or (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))" {
-            fork choose-low-addr at="translate:36" {
+            fork choose-low-addr at="translate:34" {
                 arm "(= path_mode #b001)"
                 arm "(or (= path_mode #b010) (= path_mode #b011))" {
-                    fork choose-low-addr at="translate:36" {
+                    fork choose-low-addr at="translate:34" {
                         arm "(= path_mode #b010)"
                         arm "(= path_mode #b011)"
                     }
@@ -122,39 +122,39 @@ mode merged {
             }
         }
     }
-    join resume-low-addr at="translate:36"
-    fork choose-sail-sign-extend-low at="translate:37" {
+    join resume-low-addr at="translate:34"
+    fork choose-sail-sign-extend-low at="translate:35" {
         arm "(or (= path_mode #b000) (= path_mode #b001))"
         arm "(or (= path_mode #b010) (= path_mode #b011))" {
-            fork choose-walk-w at="walk:30" {
+            fork choose-walk-w at="walk:28" {
                 arm "(= path_mode #b010)"
                 arm "(= path_mode #b011)"
             }
-            join resume-walk-w at="walk:30"
-            fork choose-walk-w-2 at="walk:30" {
+            join resume-walk-w at="walk:28"
+            fork choose-walk-w-2 at="walk:28" {
                 arm "(= path_mode #b010)"
                 arm "(= path_mode #b011)"
             }
-            join resume-walk-w-2 at="walk:30"
-            fork choose-walk-w-3 at="walk:30" {
+            join resume-walk-w-2 at="walk:28"
+            fork choose-walk-w-3 at="walk:28" {
                 arm "(= path_mode #b010)"
                 arm "(= path_mode #b011)"
             }
             join walk-join-end at="walk:end"
-            fork choose-walk-w-4 at="translate:38" {
+            fork choose-walk-w-4 at="translate:36" {
                 arm "(= path_mode #b010)"
                 arm "(= path_mode #b011)"
             }
-            join resume-walk-w-3 at="translate:38"
+            join resume-walk-w-3 at="translate:36"
         }
     }
-    join resume-w-mode-width-2 at="translate:33"
+    join resume-w-mode-width-2 at="translate:31"
     join translate-join-end at="translate:end"
-    fork choose-result-ok at="project_walk:43" {
+    fork choose-result-ok at="project_walk:41" {
         arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010))"
         arm "(or (= path_mode #b011) (= path_mode #b100) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))"
     }
-    join resume-result-ok at="project_walk:43"
+    join resume-result-ok at="project_walk:41"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"
@@ -163,7 +163,7 @@ mode merged {
 }
 
 mode merged profile="long" {
-    fork choose-m-b1 at="translate:32" {
+    fork choose-m-b1 at="translate:30" {
         arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))" {
             fork mode-width-forwards-fork-1 at="mode_width_forwards:#1" {
                 arm "(= path_mode #b000)"
@@ -185,13 +185,13 @@ mode merged profile="long" {
         }
     }
     join mode-width-forwards-join-end at="mode_width_forwards:end"
-    fork choose-w-mode-width at="translate:33" {
+    fork choose-w-mode-width at="translate:31" {
         arm "(= path_mode #b000)"
         arm "(or (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))" {
-            fork choose-w-mode-width at="translate:33" {
+            fork choose-w-mode-width at="translate:31" {
                 arm "(= path_mode #b001)"
                 arm "(or (= path_mode #b010) (= path_mode #b011))" {
-                    fork choose-w-mode-width at="translate:33" {
+                    fork choose-w-mode-width at="translate:31" {
                         arm "(= path_mode #b010)"
                         arm "(= path_mode #b011)"
                     }
@@ -199,14 +199,14 @@ mode merged profile="long" {
             }
         }
     }
-    join resume-w-mode-width at="translate:33"
-    fork choose-w-length at="translate:35" {
+    join resume-w-mode-width at="translate:31"
+    fork choose-w-length at="translate:33" {
         arm "(= path_mode #b000)"
         arm "(or (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))" {
-            fork choose-w-length at="translate:35" {
+            fork choose-w-length at="translate:33" {
                 arm "(= path_mode #b001)"
                 arm "(or (= path_mode #b010) (= path_mode #b011))" {
-                    fork choose-w-length at="translate:35" {
+                    fork choose-w-length at="translate:33" {
                         arm "(= path_mode #b010)"
                         arm "(= path_mode #b011)"
                     }
@@ -214,14 +214,14 @@ mode merged profile="long" {
             }
         }
     }
-    join resume-w-length at="translate:35"
-    fork choose-low-addr at="translate:36" {
+    join resume-w-length at="translate:33"
+    fork choose-low-addr at="translate:34" {
         arm "(= path_mode #b000)"
         arm "(or (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))" {
-            fork choose-low-addr at="translate:36" {
+            fork choose-low-addr at="translate:34" {
                 arm "(= path_mode #b001)"
                 arm "(or (= path_mode #b010) (= path_mode #b011))" {
-                    fork choose-low-addr at="translate:36" {
+                    fork choose-low-addr at="translate:34" {
                         arm "(= path_mode #b010)"
                         arm "(= path_mode #b011)"
                     }
@@ -229,17 +229,17 @@ mode merged profile="long" {
             }
         }
     }
-    join resume-low-addr at="translate:36"
-    fork choose-sail-sign-extend-low at="translate:37" {
+    join resume-low-addr at="translate:34"
+    fork choose-sail-sign-extend-low at="translate:35" {
         arm "(or (= path_mode #b000) (= path_mode #b001))"
         arm "(or (= path_mode #b010) (= path_mode #b011))" {
-            fork choose-walk-w at="walk:30" {
+            fork choose-walk-w at="walk:28" {
                 arm "false"
                 arm "true" {
-                    fork choose-walk-w at="walk:30" {
+                    fork choose-walk-w at="walk:28" {
                         arm "false"
                         arm "true" {
-                            fork choose-walk-w at="walk:30" {
+                            fork choose-walk-w at="walk:28" {
                                 arm "(= path_mode #b010)"
                                 arm "(= path_mode #b011)"
                             }
@@ -247,14 +247,14 @@ mode merged profile="long" {
                     }
                 }
             }
-            join resume-walk-w at="walk:30"
-            fork choose-walk-w-2 at="walk:30" {
+            join resume-walk-w at="walk:28"
+            fork choose-walk-w-2 at="walk:28" {
                 arm "false"
                 arm "true" {
-                    fork choose-walk-w-2 at="walk:30" {
+                    fork choose-walk-w-2 at="walk:28" {
                         arm "false"
                         arm "true" {
-                            fork choose-walk-w-2 at="walk:30" {
+                            fork choose-walk-w-2 at="walk:28" {
                                 arm "(= path_mode #b010)"
                                 arm "(= path_mode #b011)"
                             }
@@ -262,26 +262,26 @@ mode merged profile="long" {
                     }
                 }
             }
-            join resume-walk-w-2 at="walk:30"
-            fork choose-walk-w-3 at="walk:30" {
+            join resume-walk-w-2 at="walk:28"
+            fork choose-walk-w-3 at="walk:28" {
                 arm "(= path_mode #b010)"
                 arm "(= path_mode #b011)"
             }
             join walk-join-end at="walk:end"
-            fork choose-walk-w-4 at="translate:38" {
+            fork choose-walk-w-4 at="translate:36" {
                 arm "(= path_mode #b010)"
                 arm "(= path_mode #b011)"
             }
-            join resume-walk-w-3 at="translate:38"
+            join resume-walk-w-3 at="translate:36"
         }
     }
-    join resume-w-mode-width-2 at="translate:33"
+    join resume-w-mode-width-2 at="translate:31"
     join translate-join-end at="translate:end"
-    fork choose-result-ok at="project_walk:43" {
+    fork choose-result-ok at="project_walk:41" {
         arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010))"
         arm "(or (= path_mode #b011) (= path_mode #b100) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))"
     }
-    join resume-result-ok at="project_walk:43"
+    join resume-result-ok at="project_walk:41"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

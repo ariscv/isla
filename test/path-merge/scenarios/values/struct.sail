@@ -2,8 +2,6 @@
 // title = "读取结构体的两个字段"
 // intent = "hi 恒为 1，lo 等于 x，按 hi、lo 拼接。关闭合并时两臂各进入一次续接，汇合后只进入一次。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "字段同型且 lo 的差异可以用一位表示。"
 // status = "ready"
 // expected_outcomes = [

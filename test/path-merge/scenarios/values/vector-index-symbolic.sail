@@ -2,8 +2,6 @@
 // title = "向量原语消费符号下标"
 // intent = "x=1 时才读取向量，y=0/1 选择 0xB2/0xA1，x=0 返回 0xC3。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "RetryOperand", subreason = "Index", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xc3" }, accesses = [] },

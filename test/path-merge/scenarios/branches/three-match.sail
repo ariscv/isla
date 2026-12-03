@@ -2,8 +2,6 @@
 // title = "三路 match 共用后继"
 // intent = "00、01 分别映射到 11、10，默认臂原样返回 10 或 11。三条控制流在写回前汇成一条。"
 // inputs = { path_x = 2 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // must_merge = "三臂都提供两位结果，默认臂保留 x。"
 // status = "ready"
 // expected_outcomes = [

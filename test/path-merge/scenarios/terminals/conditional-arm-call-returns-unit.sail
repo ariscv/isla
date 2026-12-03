@@ -2,8 +2,6 @@
 // title = "异常占位返回的合并对照"
 // intent = "让 raise_e 正常返回 unit。原异常输入与另一臂共享正常续接。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "Arbitrary", count = 0 }, { reason = "RegionEscaped", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1" }, accesses = [] },

@@ -2,7 +2,7 @@ shape distinct-int
 observe out_value
 
 mode off {
-    fork choose-v-range at="prop:30" {
+    fork choose-v-range at="prop:28" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,16 +21,16 @@ mode off {
 }
 
 mode merged {
-    fork choose-v-range at="prop:30" {
+    fork choose-v-range at="prop:28" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-write-and-check-v at="prop:31"
-    fork choose-out-value-get-slice-int at="write_and_check:24" {
+    join resume-write-and-check-v at="prop:29"
+    fork choose-out-value-get-slice-int at="write_and_check:22" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-out-value-get-slice-int at="write_and_check:24"
+    join resume-out-value-get-slice-int at="write_and_check:22"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

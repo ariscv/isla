@@ -2,7 +2,7 @@ shape opposite-register-write-order
 observe out_value R S
 
 mode off {
-    fork choose-x-b0 at="prop:42" {
+    fork choose-x-b0 at="prop:40" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -25,11 +25,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b0 at="prop:42" {
+    fork choose-x-b0 at="prop:40" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-finish-r at="prop:43"
+    join resume-finish-r at="prop:41"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

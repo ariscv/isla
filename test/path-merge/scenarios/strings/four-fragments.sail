@@ -2,8 +2,6 @@
 // title = "四个片段按兼容性汇合"
 // intent = "x 选高位，y 选 left 或 right 并投影为低位。四个叶片段共用一次拼接。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "带守卫的字符串由 y 选择，结果高位由 x 选择，四个输入共用一条路径。"
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b00" }, accesses = [] },

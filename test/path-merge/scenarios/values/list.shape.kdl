@@ -2,7 +2,7 @@ shape list
 observe out_value
 
 mode off {
-    fork choose-v-list at="prop:31" {
+    fork choose-v-list at="prop:29" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,11 +21,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-v-list at="prop:31" {
+    fork choose-v-list at="prop:29" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-write-and-check-v at="prop:32"
+    join resume-write-and-check-v at="prop:30"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

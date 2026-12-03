@@ -2,7 +2,7 @@ shape i64-bridge
 observe out_value
 
 mode off {
-    fork choose-v-range at="prop:36" {
+    fork choose-v-range at="prop:34" {
         arm "(= path_x #b01)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b01)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(or (= path_x #b00) (= path_x #b10) (= path_x #b11))" {
-            fork choose-v-range-2 at="prop:36" {
+            fork choose-v-range-2 at="prop:34" {
                 arm "(= path_x #b00)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b00)"
@@ -32,16 +32,16 @@ mode off {
 }
 
 mode merged {
-    fork choose-v-range at="prop:36" {
+    fork choose-v-range at="prop:34" {
         arm "(= path_x #b01)"
         arm "(or (= path_x #b00) (= path_x #b10) (= path_x #b11))" {
-            fork choose-v-range-2 at="prop:36" {
+            fork choose-v-range-2 at="prop:34" {
                 arm "(= path_x #b00)"
                 arm "(or (= path_x #b10) (= path_x #b11))"
             }
         }
     }
-    join resume-out-value-project-integer at="prop:37"
+    join resume-out-value-project-integer at="prop:35"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

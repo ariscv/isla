@@ -2,8 +2,6 @@
 // title = "检查负载长度，再拼接和扩展"
 // intent = "4 位的 A 与 8 位的 3A 分别接上 5，扩至十二位得到 0A5、3A5。长度比较和拼接共用同一负载，扩展后核对一次。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "4 位与 8 位负载的拼接按符号长度只执行一次（不按宽度拆），最后扩展到共同的 12 位。"
 // loop_entries = [{ function = "append_nibble", arg = 0, values = ["symbolic"] }]
 // expected_outcomes = [

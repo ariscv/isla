@@ -2,8 +2,6 @@
 // title = "循环按最低置位提前返回"
 // intent = "四个提前返回位置与未命中的出口汇合后，调用方只执行一次写回。"
 // inputs = { path_x = 4 }
-// expect_paths_unmerged = 5
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "RegionEscaped", count = 0 }, { reason = "Exit", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x07" }, accesses = [] },

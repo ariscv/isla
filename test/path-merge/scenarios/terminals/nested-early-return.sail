@@ -2,8 +2,6 @@
 // title = "嵌套分支从内层提前返回"
 // intent = "x=3 提前返回并保留 A 初值，另外两种控制流各写 A，三个出口共享调用方续接。"
 // inputs = { path_x = 2, path_y = 1 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "RegionEscaped", count = 0 }, { reason = "Exit", count = 0 }]
 // registers = ["A"]
 // expected_outcomes = [

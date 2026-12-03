@@ -3,8 +3,6 @@
 // title = "循环提前退出与第三轮寄存器写入"
 // intent = "每轮向本轮 RAM 地址写入轮次值。只有到达第三轮的输入写入 Late，退出后逐输入核对写入事件及返回值。"
 // inputs = { path_x = 3 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "不同轮数的出口汇合，Late 的写入仅对到达第三轮的输入可见。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b11" }, accesses = [{ operation = "write", address = "0x4000", bytes = 1, data = "0x00" }, { operation = "write", address = "0x4001", bytes = 1, data = "0x01" }, { operation = "write", address = "0x4002", bytes = 1, data = "0x02" }, { register = "Late", operation = "write", data = "#x01" }] },

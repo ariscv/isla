@@ -4,8 +4,6 @@
 // sequential_ram = true
 // must_merge = "PBMT=00 的六个正常输入在访存后共用续接，异常叶保留各自的构造子与载荷。"
 // inputs = { path_region = 2, path_width = 2, path_store = 1 }
-// expect_paths_unmerged = 6
-// expect_paths_merged = 1
 // excluded_inputs = [[0, 3, 0], [0, 3, 1], [1, 3, 0], [1, 3, 1], [2, 3, 0], [2, 3, 1], [3, 3, 0], [3, 3, 1]]
 // expected_outcomes = [
 //   { input = [0, 0, 0], values = { out_value = "#x0000000000000000" }, accesses = [], exception = { constructor = "E_Load_Access_Fault", payload = "#x0000000010000001" } },

@@ -2,8 +2,6 @@
 // title = "经寄存器引用间接写"
 // intent = "间接写以调用深度区分准入；本场景的引用在区域所在函数内解引用，汇合后统一读回 R。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // registers = ["R"]
 // expect_rejections = [{ reason = "StateEffect", subreason = "IndirectWriteDepth", count = 0 }]
 // expected_outcomes = [

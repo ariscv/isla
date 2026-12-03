@@ -3,8 +3,6 @@
 // intent = "地址仅第 47 位为 1。四种宽度分别切片，零扩展仅在 48、57 位匹配，符号扩展仅在 57 位匹配。两项扩展结果共用一次后续比较。"
 // inputs = { path_mode = 2 }
 // registers = ["zero_match"]
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "切片按带守卫的位宽只执行一次（不必按四个位宽拆开），扩展后两个比较都产生固定位宽的结果。"
 // status = "ready"
 // loop_entries = [{ function = "slice_address", arg = 0, values = ["symbolic"] }]

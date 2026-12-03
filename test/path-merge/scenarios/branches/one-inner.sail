@@ -2,8 +2,6 @@
 // title = "只在外层一臂再分叉"
 // intent = "x=0 直接返回 0，x=1 时由 y 选择 0 或 1，结果为 x & y。内层两条边和外层三个叶各自共享后继。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // must_merge = "外层跳过内层时直接给出零。"
 // status = "ready"
 // loop_entries = [{ function = "inner_result", arg = 0, values = [1] }]

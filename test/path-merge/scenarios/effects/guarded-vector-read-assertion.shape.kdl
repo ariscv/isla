@@ -2,9 +2,9 @@ shape guarded-vector-read-assertion
 observe out_value
 
 mode off {
-    fork choose-value-b10 at="prop:48" {
+    fork choose-value-b10 at="prop:46" {
         arm "(= path_value #b10)" {
-            fork choose-check-b1 at="prop:53" {
+            fork choose-check-b1 at="prop:51" {
                 arm "(= path_check #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_value #b10) (= path_check #b0))"
@@ -13,7 +13,7 @@ mode off {
                     }
                 }
                 arm "(= path_check #b1)" {
-                    fork choose-invalid-chosen at="prop:54" {
+                    fork choose-invalid-chosen at="prop:52" {
                         arm "(= path_index #b0)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(and (= path_index #b0) (and (= path_value #b10) (= path_check #b1)))"
@@ -33,9 +33,9 @@ mode off {
             }
         }
         arm "(or (= path_value #b00) (= path_value #b01) (= path_value #b11))" {
-            fork choose-other-b10 at="prop:50" {
+            fork choose-other-b10 at="prop:48" {
                 arm "(= path_value #b11)" {
-                    fork choose-check-b1 at="prop:53" {
+                    fork choose-check-b1 at="prop:51" {
                         arm "(= path_check #b0)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(and (= path_value #b11) (= path_check #b0))"
@@ -44,7 +44,7 @@ mode off {
                             }
                         }
                         arm "(= path_check #b1)" {
-                            fork choose-invalid-chosen at="prop:54" {
+                            fork choose-invalid-chosen at="prop:52" {
                                 arm "(= path_index #b0)" {
                                     leaf done at="prop:end" kind="normal" {
                                         guard "(and (= path_index #b0) (and (= path_value #b11) (= path_check #b1)))"
@@ -64,7 +64,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_value #b00) (= path_value #b01))" {
-                    fork choose-check-b1 at="prop:53" {
+                    fork choose-check-b1 at="prop:51" {
                         arm "(= path_check #b0)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(and (or (= path_value #b00) (= path_value #b01)) (= path_check #b0))"
@@ -87,27 +87,27 @@ mode off {
 }
 
 mode merged {
-    fork choose-value-b10 at="prop:48" {
+    fork choose-value-b10 at="prop:46" {
         arm "(= path_value #b10)"
         arm "(or (= path_value #b00) (= path_value #b01) (= path_value #b11))"
     }
-    join resume-other-xor-vec at="prop:49"
-    fork choose-other-b10 at="prop:50" {
+    join resume-other-xor-vec at="prop:47"
+    fork choose-other-b10 at="prop:48" {
         arm "(= path_value #b11)"
         arm "(or (= path_value #b00) (= path_value #b01) (= path_value #b10))"
     }
-    join resume-chosen-slots at="prop:51"
-    fork choose-check-b1 at="prop:53" {
+    join resume-chosen-slots at="prop:49"
+    fork choose-check-b1 at="prop:51" {
         arm "(= path_check #b0)"
         arm "(= path_check #b1)" {
-            fork choose-invalid-chosen at="prop:54" {
+            fork choose-invalid-chosen at="prop:52" {
                 arm "(or (and (= path_index #b0) (= path_value #b11)) (and (= path_index #b1) (= path_value #b10)))"
                 arm "(or (and (= path_index #b0) (or (= path_value #b00) (= path_value #b01) (= path_value #b10))) (and (= path_index #b1) (or (= path_value #b00) (= path_value #b01) (= path_value #b11))))"
             }
-            join resume-invalid-chosen at="prop:54"
+            join resume-invalid-chosen at="prop:52"
         }
     }
-    join resume-probe-join-caller at="prop:57"
+    join resume-probe-join-caller at="prop:55"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

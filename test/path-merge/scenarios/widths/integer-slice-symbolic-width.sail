@@ -2,8 +2,6 @@
 // title = "以符号位宽切片有符号整数"
 // intent = "将 -39 算术右移两位，按输入取 4 或 8 位，再零扩展至 8 位。"
 // inputs = { path_wide = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b00000110" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b11110110" }, accesses = [] },

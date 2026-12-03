@@ -2,8 +2,6 @@
 // title = "符号下标选择不同的寄存器引用"
 // intent = "原先在推演中查询下标，现在按候选下标拆片后共享续接。下标 0 读取 R，下标 1 读取 S。只在活臂读取，被跳过的一臂不读这两个寄存器。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "RetryOperand", subreason = "Index", count = 0 }, { reason = "UnknownDeferredMode", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xc3" }, accesses = [{ register = "R", data = "#xa1", operation = "write" }, { register = "S", data = "#xb2", operation = "write" }] },

@@ -2,9 +2,9 @@ shape nested-inner-count
 observe out_value
 
 mode off {
-    fork choose-m-range at="prop:53" {
+    fork choose-m-range at="prop:51" {
         arm "(or (= path_x #b00) (= path_x #b10))" {
-            fork choose-m-range at="prop:53" {
+            fork choose-m-range at="prop:51" {
                 arm "(= path_x #b00)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b00)"
@@ -22,7 +22,7 @@ mode off {
             }
         }
         arm "(or (= path_x #b01) (= path_x #b11))" {
-            fork choose-m-range at="prop:53" {
+            fork choose-m-range at="prop:51" {
                 arm "(= path_x #b01)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b01)"
@@ -43,26 +43,26 @@ mode off {
 }
 
 mode merged {
-    fork choose-m-range at="prop:53" {
+    fork choose-m-range at="prop:51" {
         arm "(or (= path_x #b00) (= path_x #b10))"
         arm "(or (= path_x #b01) (= path_x #b11))"
     }
-    join resume-m-range at="prop:53"
-    fork choose-count-write-inner at="prop:54" {
+    join resume-m-range at="prop:51"
+    fork choose-count-write-inner at="prop:52" {
         arm "(or (= path_x #b00) (= path_x #b10))"
         arm "(or (= path_x #b01) (= path_x #b11))"
     }
-    join resume-count-write-inner at="prop:54"
-    fork choose-m-range at="prop:53" {
+    join resume-count-write-inner at="prop:52"
+    fork choose-m-range at="prop:51" {
         arm "(or (= path_x #b00) (= path_x #b01))"
         arm "(or (= path_x #b10) (= path_x #b11))"
     }
-    join resume-m-range at="prop:53"
-    fork choose-count-write-inner at="prop:54" {
+    join resume-m-range at="prop:51"
+    fork choose-count-write-inner at="prop:52" {
         arm "(or (= path_x #b00) (= path_x #b01))"
         arm "(or (= path_x #b10) (= path_x #b11))"
     }
-    join resume-count-write-inner at="prop:54"
+    join resume-count-write-inner at="prop:52"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

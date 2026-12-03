@@ -2,8 +2,6 @@
 // title = "臂内调用写寄存器函数"
 // intent = "x=0 经 put 写 R←0，x=1 直接写 R←1。每个输入恰写一次再读一次，R 和输出均为 x。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "两臂都写同一个一位寄存器一次。"
 // registers = ["R"]
 // loop_entries = [{ function = "put", arg = 0, values = [0] }]

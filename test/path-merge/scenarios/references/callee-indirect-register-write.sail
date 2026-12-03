@@ -2,8 +2,6 @@
 // title = "经调用写入寄存器引用"
 // intent = "两臂各写 R 一次，x=1 经过被调函数内的引用，之后统一读回。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // registers = ["R"]
 // # 跨调用的间接写原先被效应摘要拒绝；被调函数现在记入调用者的守卫写日志。
 // expect_rejections = [{ reason = "StateEffect", subreason = "IndirectWriteDepth", count = 0 }]

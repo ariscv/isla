@@ -2,11 +2,11 @@ shape guarded-assertion-with-normal-join
 observe out_value A
 
 mode off {
-    fork choose-value-x at="prop:44" {
+    fork choose-value-x at="prop:42" {
         arm "(= path_x #b00)" {
-            fork choose-y-b0 at="prop:46" {
+            fork choose-y-b0 at="prop:44" {
                 arm "(= path_y #b0)" {
-                    leaf finish-y-b0 at="prop:46" kind="assert" {
+                    leaf finish-y-b0 at="prop:44" kind="assert" {
                         guard "(and (= path_x #b00) (= path_y #b0))"
                         reg out_value "#x00"
                         reg A "#xa1"
@@ -34,11 +34,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-value-x at="prop:44" {
+    fork choose-value-x at="prop:42" {
         arm "(= path_x #b00)" {
-            fork choose-y-b0 at="prop:46" {
+            fork choose-y-b0 at="prop:44" {
                 arm "(= path_y #b0)" {
-                    leaf finish-y-b0 at="prop:46" kind="assert" {
+                    leaf finish-y-b0 at="prop:44" kind="assert" {
                         guard "(and (= path_x #b00) (= path_y #b0))"
                         reg out_value "#x00"
                         reg A "#xa1"
@@ -49,7 +49,7 @@ mode merged {
         }
         arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))"
     }
-    join resume-finish-value at="prop:51"
+    join resume-finish-value at="prop:49"
     leaf done at="prop:end" kind="normal" {
         guard "(or (and (= path_x #b00) (= path_y #b1)) (or (= path_x #b01) (= path_x #b10) (= path_x #b11)))"
         return "true"

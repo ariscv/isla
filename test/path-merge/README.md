@@ -44,7 +44,7 @@ Make 用 `--bitvector both` 运行 B64 和 B129，将 `PATH_MERGE_FILTER` 透传
 
 1. 把输入位写到专用寄存器。在 TOML 的 `inputs` 中按位宽登记这些寄存器。符号条件和影响观测的自由选择都应有对应输入。场景会穷举登记的有限输入域，通常只需几位。
 2. 在 `prop` 中执行候选代码，把它的返回值写入 `out_value`，再返回布尔性质。可以用无分叉的独立规格校验候选返回值。复合值在 Sail 里投影成可区别各结果的整数、布尔值或位向量。把要比较的后态寄存器写入 `registers`。这些寄存器在每条完成路径上都应已初始化。
-3. 从 Sail 控制流推出终态守卫、预期分组和正常完成路径数。生成形状初稿后核对每次分叉、汇合和结束。
+3. 从 Sail 控制流推出终态守卫和预期分组。生成形状初稿后核对每次分叉、汇合和结束。
 4. 从 Sail 推出每个可达输入的终态、返回值、所选寄存器的后态和事件，并用 `expected_outcomes` 核对。涉及读操作时使用 `accesses`，登记读写、地址、字节数和数据。可在同一列表中登记寄存器读写和抽象原语。场景期望与各模式对照共用下表的事件顺序规则。 [单臂读取的逐输入结果](scenarios/memory/load-conditional.sail)
 5. 在预期的汇合点插入不改变状态的 Sail 函数调用，在 `join_probes` 写出各模式下每次调用应覆盖的输入。必要时在臂内或循环体内另加探针，核对哪些输入在到达汇合点前仍应分开。
 
@@ -56,21 +56,19 @@ Make 用 `--bitvector both` 运行 B64 和 B129，将 `PATH_MERGE_FILTER` 透传
 | `inputs` | 观测寄存器名到正位宽的表。默认 `{}`，即没有外部输入。 |
 | `observe`、`registers` | 候选返回值寄存器默认 `out_value`。其他后态寄存器默认空列表。 |
 | `assertion_inputs` | 失败断言应覆盖的完整输入取值列表。每个取值按 `inputs` 的顺序填写。省略时沿用普通性质判定。 |
-| `expect_paths_unmerged`、`expect_paths_merged` | 执行场景必填。分别精确核对 off 和两种合并模式的正常完成路径数，不符即 FAIL。 |
 | `must_merge`、`must_not_merge` | 应该合并或分开保留的语义原因。都默认留空，部分分组可同时填两项。 |
 | `modes` | 默认 `["off", "recursive", "flat"]`，三种都运行。 |
 | `ordered_primitives` | 默认空列表。额外核对每个登记原语自己的实参序列。 |
 | `register_reads` | 寄存器名到预期读次数的表，默认空表。对每条路径的每个可达输入检查所列寄存器的生效读次数，并与 off 比较字段路径和读值。 |
 | `sequential_ram` | 开启顺序 RAM，关闭合并时也用同一数组模型。缺省关闭。 |
 | `initialized_registers` | 比较所列寄存器的逐输入初始化位。也可在 `expected_outcomes` 的每个输入行写 `initialized = { R = false }`，运行器会自动观测该寄存器，无需读取其值。 |
-| `assertion_failures` | 断言失败对应的完整输入列表，顺序与 `inputs` 相同。失败叶独立导出，完成路径计数只统计正常返回。 |
+| `assertion_failures` | 断言失败对应的完整输入列表，顺序与 `inputs` 相同。失败叶独立导出并按形状核对。 |
 | `reverse_region_ready` | 另用同一份 IR 逆序选择每次同时就绪的片段，两种就绪顺序均与写死的探针分组和逐输入结果比较。缺省关闭。 |
 | `merge_concrete_values` | 省略时使用执行器缺省值。内层不兼容和最少路径场景显式关闭，保留不同字符串造成的状态不兼容。 |
 | `report_native_checks` | 精确核对 recursive 和 flat 中指定源码行的原生 Z3 查询次数。填写从 1 开始的 `line` 和期望次数 `count`。次数不符或缺少完整诊断即 FAIL。 |
 | `path_merge` | 逐项覆盖两套配置的标量选项。`enabled` 和 `strategy` 由运行模式指定。 |
 | `const_primops` | 原语名到 Isla 值字符串的表，写入顶层 `[const_primops]`。 |
 | `expected_outcomes` | 判据。按 `inputs` 顺序枚举全部可达输入，并写出 `values`、`accesses` 和终态。正常路径须返回 true。显式退出填 `terminal = "exit"`，断言失败填 `terminal = "assertion_failure"` 并登记 `assertion_failures`。未捕获异常用 `exception` 指定构造子和标量载荷。未初始化的寄存器用 `initialized = { R = false }`，此时省略其 `values` 值。 |
-| `long_merged` | 可用 `paths` 覆盖长跑配置中两种合并模式的正常完成路径数。实测须精确相等。 |
 | `join_probes` | 判据。一次函数调用对应一个输入集合，每模式列出全部调用。详见下节。 |
 | `excluded_inputs` | 列出 Sail 前提明确排除的有限输入。运行器仍求解这些输入，执行可达时直接 FAIL。 |
 | `status`、`reason` | 默认 `ready`。标 `todo` 或 `xfail` 时填写原因。 |
@@ -101,7 +99,7 @@ property 使用 `--join-probe <函数>` 从交付的路径导出事件。每次�
 
 ### 判据和诊断
 
-场景的判据包括正常完成路径数、逐输入观测、`join_probes`、`.shape.kdl` 和场景登记的其他期望。运行器对每种输入证明终态、数据和选定事件，并检查全部叶子守卫不重叠且覆盖场景合法输入域。
+场景的判据包括逐输入观测、`join_probes`、`.shape.kdl` 和场景登记的其他期望。路径数量由 `.shape.kdl` 的叶子树决定，多出或缺少叶子均报 FAIL。运行器对每种输入证明终态、数据和选定事件，并检查全部叶子守卫不重叠且覆盖场景合法输入域。
 
 已知探针差距按模式登记，可进一步指定配置和位宽。每项填写原因和已知的输入分组 `groups`。逐输入终态、数据、事件和调用次数须全部正确。若出现第三种分组，即使每个输入的调用次数仍然相同，该格也会 FAIL。
 
@@ -155,13 +153,13 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 - `join_probes` 中每项保存 `probe`、`occurrence` 和相对于外层路径的 `guard_smtlib`。空列表省略。
 - `register_initialized` 保存寄存器的布尔初始化位，可引用同一守卫文本中的符号。
 - `terminal: "assertion_failure"` 标记启用断言观测时导出的失败叶。失败叶同样保存到达条件和失败前的访存事件。
-- `terminal: "uncaught_exception"` 标记 Sail 把仍带异常的 `arbitrary` 传到顶层的终态。`exception` 保存构造子和载荷，守卫、寄存器及先前事件照常导出。正常路径数与异常终态分开统计。
+- `terminal: "uncaught_exception"` 标记 Sail 把仍带异常的 `arbitrary` 传到顶层的终态。`exception` 保存构造子和载荷，守卫、寄存器及先前事件照常导出。
 
 设置 `assertion_inputs` 的场景另用 `--dump-assertions` 导出失败断言。Z3 验证失败叶各自可达、其守卫并集覆盖指定的失败输入，且正常出口与失败域分开。失败断言场景的普通出口只覆盖 `x=1`，一条独立失败叶覆盖 `x=0`。 [失败断言](scenarios/terminals/assert-leaf.sail)
 
 ## 读结果
 
-每格显示模式结果和实际完成路径数。Z3 对每个输入核对可完成性及各事件是否生效，证明返回值、选定寄存器和生效事件的观测在该输入下唯一。场景期望、同一输入的多条路径、off 与合并、平铺与递归、正序与逆序就绪均使用同一顺序规则。自由量未登记导致非唯一时，该场景报 FAIL。各模式的探针独立对比同一份适用规格。五片段场景通过 `--reverse-region-ready` 验证同一棵树的相反就绪次序。
+每格显示模式结果。Z3 对每个输入核对可完成性及各事件是否生效，证明返回值、选定寄存器和生效事件的观测在该输入下唯一。场景期望、同一输入的多条路径、off 与合并、平铺与递归、正序与逆序就绪均使用同一顺序规则。自由量未登记导致非唯一时，该场景报 FAIL。各模式的探针独立对比同一份适用规格。五片段场景通过 `--reverse-region-ready` 验证同一棵树的相反就绪次序。
 
 | 结果 | 含义 |
 | --- | --- |
@@ -175,7 +173,7 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 
 整次运行存在 FAIL 或 XPASS 时退出 1。入口参数或必需工具文件有误时退出 2。Markdown 可用于逐场景审阅，其中包含源码、预期、实测和诊断。
 
-输出目录按场景保留 Sail 日志和 IR，按位宽、配置、模式保留配置、日志、路径和计数 JSON。`results.json` 汇总每次被测执行的区域尝试数和原生 Z3 检查数。有逐格能力检查的场景还保存每格已登记的能力缺口和实测断言差异。计数覆盖执行器及完成路径的可行性检查，Python 重放的 Z3 调用在独立进程中。
+输出目录按场景保留 Sail 日志和 IR，按位宽、配置、模式保留配置、日志、路径和执行统计。`results.json` 汇总每次被测执行的区域尝试数和原生 Z3 检查数。有逐格能力检查的场景还保存每格已登记的能力缺口和实测断言差异。原生 Z3 检查数涵盖执行器及完成路径的可行性检查，Python 重放的 Z3 调用在独立进程中。
 
 ## 场景索引
 

@@ -2,7 +2,7 @@ shape same-control-diff-data
 observe out_value
 
 mode off {
-    fork choose-v-sel at="prop:38" {
+    fork choose-v-sel at="prop:36" {
         arm "(= path_sel #b00)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_sel #b00)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(or (= path_sel #b01) (= path_sel #b10) (= path_sel #b11))" {
-            fork choose-v-sel-2 at="prop:38" {
+            fork choose-v-sel-2 at="prop:36" {
                 arm "(= path_sel #b01)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_sel #b01)"
@@ -20,7 +20,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_sel #b10) (= path_sel #b11))" {
-                    fork choose-v-sel-3 at="prop:38" {
+                    fork choose-v-sel-3 at="prop:36" {
                         arm "(= path_sel #b10)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(= path_sel #b10)"
@@ -43,13 +43,13 @@ mode off {
 }
 
 mode merged {
-    fork choose-v-sel at="prop:38" {
+    fork choose-v-sel at="prop:36" {
         arm "(= path_sel #b00)"
         arm "(or (= path_sel #b01) (= path_sel #b10) (= path_sel #b11))" {
-            fork choose-v-sel-2 at="prop:38" {
+            fork choose-v-sel-2 at="prop:36" {
                 arm "(= path_sel #b01)"
                 arm "(or (= path_sel #b10) (= path_sel #b11))" {
-                    fork choose-v-sel-3 at="prop:38" {
+                    fork choose-v-sel-3 at="prop:36" {
                         arm "(= path_sel #b10)"
                         arm "(= path_sel #b11)"
                     }
@@ -57,7 +57,7 @@ mode merged {
             }
         }
     }
-    join resume-v-sel at="prop:38"
+    join resume-v-sel at="prop:36"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

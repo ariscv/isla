@@ -3,13 +3,11 @@
 // intent = "res 为 false，短路跳过 reserved。x=0 返回 1，x=1 返回 0，两臂均无访存。"
 // inputs = { path_x = 1 }
 // const_primops = { reserved = "undefined : %bool" }
-// expect_paths_merged = 1
 // must_merge = "不可达的重置原语不得使同函数的符号分支入口报 StateEffect。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b1" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b0" }, accesses = [] },
 // ]
-// expect_paths_unmerged = 2
 // join_probes = [
 //   { probe = "probe_join_caller", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]

@@ -2,8 +2,6 @@
 // title = "同一 union 构造子汇合后保留载荷位宽"
 // intent = "P 的八位和十六位载荷汇合后，同时观测原始位宽和数据，以检出在汇合时提前扩宽。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "UnionPayload", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x0812" }, accesses = [] },
