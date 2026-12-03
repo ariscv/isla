@@ -111,7 +111,7 @@ def wrapper(source):
     return "\n".join(lines) + "\n"
 
 
-def config(scene, merging):
+def config(scene, merging, mode=None):
     text = BASE_CONFIG
     if scene.get("const_primops"):
         text += "\n[const_primops]\n" + "".join(
@@ -122,15 +122,22 @@ def config(scene, merging):
             options["merge_concrete_values"] = scene["merge_concrete_values"]
         if "assertion_inputs" in scene:
             options["arm_error_leaf"] = True
+        if mode:
+            options["prefix_compact"] = False
         text += "\n[execution_limits.path_merge]\n" + "".join(
             f"{k} = {json.dumps(v)}\n" for k, v in options.items())
+        if mode:
+            text += f'\n[execution_limits.path_merge.enumeration]\nenabled = true\nmode = "{mode}"\n'
+        if mode == "count":
+            # 只限制每个守卫类内的位片组合，守卫类本身仍全部计数。
+            text += "class_cap = 1\nenumeration_threads = 1\n"
     return text
 
 
-def command(argv, cwd, seconds, log):
+def command(argv, cwd, seconds, log, env=None):
     with open(log, "w", encoding="utf-8") as out:
         try:
-            return subprocess.run(argv, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
+            return subprocess.run(argv, cwd=cwd, stdout=out, stderr=subprocess.STDOUT, env=env,
                                   timeout=seconds).returncode
         except subprocess.TimeoutExpired:
             raise Unsupported(f"超过 {seconds} 秒限时，见 {log}")
@@ -158,15 +165,17 @@ def build(scenario, directory, args):
     return metadata(source)
 
 
-def run(scene, directory, merging, args):
+def run(scene, directory, merging, args, mode=None):
     """返回结果摘要里的路径计数。超时等不完整执行直接报错，绝不把部分结果当总数。"""
-    work = directory / ("merged" if merging else "off")
+    work = directory / (mode or ("merged" if merging else "off"))
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    (work / "config.toml").write_text(config(scene, merging), encoding="utf-8")
+    (work / "config.toml").write_text(config(scene, merging, mode), encoding="utf-8")
     argv = [str(args.isarch), "-A", str(directory / "model.ir"), "-C", "config.toml", "-T", str(args.threads),
             "--path-merging" if merging else "--no-path-merging", "solve-state", f"--clause={CLAUSE}"]
-    code = command(argv, work, args.timeout, work / "isarch.log")
+    log = work / "isarch.log"
+    env = {**os.environ, "ISLA_ENUM_MEASURE": "1"} if mode == "count" else None
+    code = command(argv, work, args.timeout, log, env)
     result = work / "output" / f"rv64_z{CLAUSE}.json"
     if not result.is_file():
         raise Unsupported(f"isarch 退出码 {code}，没有结果文件，见 {work / 'isarch.log'}")
@@ -177,13 +186,23 @@ def run(scene, directory, merging, args):
         "solver_timeout_dropped_paths") if summary.get(key)}
     if lost:
         raise Unsupported(f"执行不完整：{lost}")
-    return summary["path-count"]["terminal-paths"], int(summary["path-count"]["expanded-paths"])
+    counts = summary["path-count"]
+    if mode == "count":
+        reports = [json.loads(line.split(" ", 1)[1]) for line in log.read_text().splitlines()
+                   if line.startswith("[MERGE_ENUMERATION_MEASURE] ")]
+        complete = [report for report in reports if report["phase"] == "complete"]
+        if any(report["path_truncated"] for report in complete):
+            raise Unsupported(f"守卫类计数被截断，见 {log}")
+        counts["counted_classes"] = sum(report["counted_classes"] for report in complete)
+        counts["counted_terminals"] = len(complete)
+    return counts
 
 
 def measure(scene, directory, args):
-    unmerged, _ = run(scene, directory, False, args)
-    merged, expanded = run(scene, directory, True, args)
-    return {"unmerged": unmerged, "merged": merged, "expanded": expanded}
+    unmerged = run(scene, directory, False, args)
+    merged = run(scene, directory, True, args)
+    return {"unmerged": unmerged["terminal-paths"], "merged": merged["terminal-paths"],
+            "expanded": int(merged["expanded-paths"])}
 
 
 def read_expected(path):
@@ -227,6 +246,32 @@ def bless(source, args):
     link.with_suffix(".shape.kdl").write_text("".join(f"{key} {actual[key]}\n" for key in KEYS), encoding="utf-8")
     return name, "BLESS", describe(actual), actual
 
+
+def compare_bound(scenario, args):
+    name = f"{scenario.parent.name}/{scenario.stem}"
+    directory = args.output / name
+    try:
+        scene = build(scenario, directory, args)
+        bound = run(scene, directory, True, args, "bound")
+        exact = run(scene, directory, True, args, "count")
+        for key in ("terminal-paths", "expanded-paths"):
+            if bound[key] != exact[key]:
+                raise Unsupported(f"两种模式的 {key} 不一致，见 {directory}")
+        upper = int(bound["upper-paths"])
+        counted = exact["counted_classes"]
+        detail = (f"上界 {upper}，守卫类 {counted}，峰值 {bound['peak-classes']}，"
+                  f"查询 {bound['queries']}，count 覆盖 {exact['counted_terminals']}/{exact['terminal-paths']} 个终态")
+        if upper < counted:
+            status = "FAIL"
+        elif exact["counted_terminals"] != exact["terminal-paths"]:
+            status = "PARTIAL"
+        else:
+            status = "EQUAL" if upper == counted else "UPPER"
+        return name, status, detail, None
+    except (Unsupported, KeyError, ValueError, OSError) as error:
+        return name, "FAIL", str(error), None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--isarch", type=Path, default=ROOT / "target/release/isarch")
@@ -236,7 +281,9 @@ def main():
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=120)
-    parser.add_argument("--bless", action="store_true", help="按实测结果登记 path-merge 场景")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--bless", action="store_true", help="按实测结果登记 path-merge 场景")
+    mode.add_argument("--compare-bound", action="store_true", help="关闭前缀压缩，对照上界与已枚举的守卫类数")
     args = parser.parse_args()
     for key in ("isarch", "plugin", "output"):
         setattr(args, key, getattr(args, key).resolve())
@@ -248,15 +295,16 @@ def main():
                 if re.search(args.filter, f"{p.parent.name}/{p.stem}")]
     if not selected:
         parser.error("没有匹配的场景")
-    worker = bless if args.bless else check
+    worker = compare_bound if args.compare_bound else bless if args.bless else check
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         results = list(pool.map(lambda path: worker(path, args), selected))
     for name, status, detail, _ in results:
         print(f"{status} {name}: {detail}")
     differ = [(name, counts) for name, _, _, counts in results if counts and counts["expanded"] != counts["unmerged"]]
-    print(f"展开数与不合并路径数不同的场景：{len(differ)}")
-    for name, counts in differ:
-        print(f"  {name}: {describe(counts)}")
+    if not args.compare_bound:
+        print(f"展开数与不合并路径数不同的场景：{len(differ)}")
+        for name, counts in differ:
+            print(f"  {name}: {describe(counts)}")
     counts = {status: sum(r[1] == status for r in results) for status in sorted({r[1] for r in results})}
     print("汇总：" + "，".join(f"{k} {v}" for k, v in counts.items()))
     return 1 if counts.get("FAIL") else 0

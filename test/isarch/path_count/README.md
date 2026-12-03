@@ -51,6 +51,14 @@ python3 test/isarch/path_count/run.py --filter 'loops/'
 ```
 
 运行结束时另列出 `expanded` 与 `unmerged` 不同的场景。输出在 `target/isarch-path-count/<组>/<名>/`。
+
+构建后可运行 `python3 test/isarch/path_count/run.py --compare-bound --output <目录>`。脚本关闭前缀压缩，
+按同一配置各运行一次 `bound` 和 `count`，逐场景核对 `upper-paths` 是否至少等于 `counted_classes` 之和。
+报告同时列出峰值类数、查询数和 `count` 覆盖的终态条数。`PARTIAL` 表示 `count` 只覆盖部分终态。
+
+`bound` 由 `[execution_limits.path_merge.enumeration]` 中的 `enabled = true` 和 `mode = "bound"` 启用。
+可选的 `bound_class_cap` 是正整数，缺省不限。超过上限后用公共字面量合并类，统计还会输出 `capped`。
+上界描述 DAG 已记录守卫的可行取值组合数。记录压缩或执行未完成会限制它的适用范围。算法见 [BOUNDS.md](BOUNDS.md)。
 12 并发本机全量约 2 分钟（含增量构建）。
 
 ## 登记
