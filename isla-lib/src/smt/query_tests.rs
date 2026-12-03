@@ -1089,7 +1089,7 @@ fn delivered_exit_witness_checks_both_branch_directions() {
         solver.assert(Not(Box::new(access)));
         let before = z3_timeout::test_query_count();
         assert_eq!(solver.check_sat_with_for_branch(&ok, info, false), Some(Unsat));
-        assert!(z3_timeout::test_query_count() > before, "前提冲突仍交给原查询");
+        assert_eq!(z3_timeout::test_query_count() - before, 2, "前提冲突时原生求解查询增量");
     });
 }
 

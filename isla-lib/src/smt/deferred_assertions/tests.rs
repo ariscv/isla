@@ -131,7 +131,7 @@ fn deferred_prefix_large_transaction_on_small_stack() {
                 }
                 solver.defer_assertion(Exp::Var(input), info);
                 let prefix = &solver.deferred_assertions.as_ref().unwrap().prefix;
-                assert!(prefix.steps.len() <= 32, "长合取应按块发布，前缀定义数为 {}", prefix.steps.len());
+                assert_eq!(prefix.steps.len(), 16, "长合取分块发布的前缀步数");
                 for _ in 1..128 {
                     solver.defer_assertion(Exp::Var(input), info);
                 }
@@ -146,7 +146,7 @@ fn deferred_prefix_large_transaction_on_small_stack() {
                         _ => None,
                     })
                     .sum();
-                assert!(nodes <= 3 * (1024 + 128) + 8 * 128 + 1, "定义节点数为 {nodes}");
+                assert_eq!(nodes, 3214, "长合取分块发布的定义节点数");
                 solver.rollback_transaction(root);
             });
         })

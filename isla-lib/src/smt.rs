@@ -6156,7 +6156,11 @@ mod tests {
         // 钉住 var0 = true（此断言先使缓存失效，随后重新 Sat 产生新缓存）
         solver.add(Assert(Var(Sym::from_u32(0))));
         assert_eq!(solver.check_sat(SourceLoc::unknown()), Sat);
-        assert!(solver.take_stashed_model().is_some(), "Sat check 后应缓存模型");
+        assert_eq!(
+            solver.take_stashed_model().expect("SAT 查询必须缓存模型").get_var(Sym::from_u32(0)).unwrap().unwrap_exp(),
+            Bool(true),
+            "首次 SAT 缓存必须给出 var0 的具体值"
+        );
         assert!(solver.take_stashed_model().is_none(), "取出后缓存应转移为空");
 
         // 重新 Sat 恢复缓存
@@ -6165,17 +6169,29 @@ mod tests {
 
         // Unsat 探测（var0 已钉成 true，取反必 Unsat）不清空缓存
         assert_eq!(solver.check_sat_with(&Not(Box::new(Var(Sym::from_u32(0)))), SourceLoc::unknown()), Unsat);
-        assert!(solver.take_stashed_model().is_some(), "Unsat 探测不应使缓存失效");
+        assert_eq!(
+            solver.take_stashed_model().expect("SAT 查询必须缓存模型").get_var(Sym::from_u32(0)).unwrap().unwrap_exp(),
+            Bool(true),
+            "UNSAT 探测后保留模型中 var0 的具体值"
+        );
 
         // check_sat_with 的 Sat 查询同样刷新缓存（assumption 只收紧约束）
         assert_eq!(solver.check_sat_with(&Var(Sym::from_u32(0)), SourceLoc::unknown()), Sat);
-        assert!(solver.take_stashed_model().is_some());
+        assert_eq!(
+            solver.take_stashed_model().expect("SAT 查询必须缓存模型").get_var(Sym::from_u32(0)).unwrap().unwrap_exp(),
+            Bool(true),
+            "带假设 SAT 缓存中 var0 的具体值"
+        );
 
         // 新增 Assert 后缓存失效（即使是语义上恒真的断言）
         solver.add(Assert(Bool(true)));
         assert!(solver.take_stashed_model().is_none(), "新增断言后缓存必须失效");
         assert_eq!(solver.check_sat(SourceLoc::unknown()), Sat);
-        assert!(solver.take_stashed_model().is_some());
+        assert_eq!(
+            solver.take_stashed_model().expect("SAT 查询必须缓存模型").get_var(Sym::from_u32(0)).unwrap().unwrap_exp(),
+            Bool(true),
+            "新增断言并重新求解后缓存中 var0 的具体值"
+        );
     }
 
     /// 复用缓存模型与重解取模型结果一致：断言集未变时，缓存模型满足当前

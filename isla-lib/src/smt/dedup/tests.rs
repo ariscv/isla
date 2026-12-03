@@ -594,7 +594,7 @@ fn no_smt_third_mode_only_permits_boolean_proofs_even_in_defer() {
     s.with_deferred_region_queries(|s| {
         reset_path_smt_stats();
         assert_eq!(s.check_sat_with_for_bool(&Not(Box::new(Var(x))), info), Unsat);
-        assert!(path_smt_stats().calls > 0);
+        assert_eq!(path_smt_stats().calls, 1, "延后查询中的布尔证明调用次数");
         reset_path_smt_stats();
         assert_eq!(s.check_sat_with_for_branch(&Var(x), info, true), None);
         assert!(matches!(s.check_sat(info), Error(SmtError::NoSmt { .. })));
