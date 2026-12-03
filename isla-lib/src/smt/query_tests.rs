@@ -1167,6 +1167,34 @@ fn repeated_field_constraints_supply_a_verified_reachability_witness() {
 }
 
 #[test]
+fn repeated_fields_supply_a_verified_model_for_a_complete_path() {
+    in_default_process("repeated_fields_supply_a_verified_model_for_a_complete_path", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let fields: Vec<_> = (0..16).map(|_| solver.declare_bitvector(12, info)).collect();
+        for &field in &fields {
+            solver.assert(Neq(Box::new(Extract(6, 5, Box::new(Var(field)))), Box::new(smtlib::bits64(2, 2))));
+        }
+        let sum = (0..160).fold(Var(fields[7]), |sum, _| {
+            let input = solver.declare_bitvector(12, info);
+            Bvadd(Box::new(sum), Box::new(Var(input)))
+        });
+        let payload = Eq(Box::new(sum), Box::new(smtlib::bits64(13, 12)));
+        solver.assert(payload.clone());
+        assert_eq!(solver.check_sat(info), Sat);
+        assert_ne!(z3_timeout::last_solver_query().0, solver.z3_solver as usize, "整条路径的字段试值使用独立求解器");
+        assert_eq!(solver.cached_bool_value(&payload).unwrap(), Some(true));
+        let required = Eq(Box::new(Var(fields[7])), Box::new(smtlib::bits64(3, 12)));
+        solver.assert(required.clone());
+        assert_eq!(solver.check_sat(info), Sat, "试值排除的可行路径必须继续搜索");
+        assert_eq!(solver.cached_bool_value(&required).unwrap(), Some(true));
+        solver.assert(Not(Box::new(payload)));
+        assert_eq!(solver.check_sat(info), Unsat);
+    });
+}
+
+#[test]
 fn repeated_fields_include_the_first_inputs_in_a_verified_group_witness() {
     in_default_process("repeated_fields_include_the_first_inputs_in_a_verified_group_witness", || {
         let ctx = Context::new(Config::new());
@@ -1344,7 +1372,7 @@ fn repeated_fields_use_a_divisor_from_small_premises() {
         let control = solver.declare_bitvector(12, info);
         let choice = |value| Eq(Box::new(Var(control)), Box::new(smtlib::bits64(value, 12)));
         solver.assert(Or(Box::new(choice(3)), Box::new(choice(7))));
-        let sum = (0..96).fold(Var(fields[7]), |sum, _| {
+        let sum = (0..160).fold(Var(fields[7]), |sum, _| {
             let input = solver.declare_bitvector(12, info);
             Bvadd(Box::new(sum), Box::new(Var(input)))
         });
@@ -1360,6 +1388,14 @@ fn repeated_fields_use_a_divisor_from_small_premises() {
             solver.rollback_transaction(tx);
         });
         assert_eq!(solver.check_sat_with(&choice(3), info), Sat);
+        let mut path = Solver::from_checkpoint(&ctx, checkpoint(&mut solver));
+        path.assert(choice(7));
+        path.assert(goal.clone());
+        let before = z3_timeout::test_query_count();
+        assert_eq!(path.check_sat(info), Sat);
+        assert_eq!(z3_timeout::test_query_count() - before, 2, "普通路径也从小前提取得除数，然后验真完整模型");
+        assert_eq!(path.cached_bool_value(&choice(7)).unwrap(), Some(true));
+        assert_eq!(path.cached_bool_value(&goal).unwrap(), Some(true));
     });
 }
 

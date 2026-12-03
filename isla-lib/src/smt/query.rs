@@ -57,7 +57,7 @@ impl QueryPurpose {
     }
 }
 
-fn large_default_query<B: BV>(solver: &Solver<B>, ast: &Ast) -> bool {
+pub(super) fn large_default_query<B: BV>(solver: &Solver<B>, ast: &Ast) -> bool {
     if SMT_CONFIG.get().unwrap().tactic != Tactic::Default || solver.incremental_checks {
         return false;
     }

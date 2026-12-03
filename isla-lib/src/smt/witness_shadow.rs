@@ -821,7 +821,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 以重复字段的一组试值构造子问题。只有完整前提与目标都验真的模型可以交付。
     pub(super) fn repeated_field_witness(
         &mut self,
-        goal: &Ast<'ctx>,
+        goal: Option<&Ast<'ctx>>,
         assumptions: &[Z3_ast],
         info: SourceLoc,
     ) -> Option<SmtResult> {
@@ -844,6 +844,34 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 (word, zero)
             })
             .collect();
+        let complete_premises = |solver: &Self| {
+            let (terms, _) = solver.region_query_complete(assumptions, false);
+            unsafe {
+                owned_ast(solver.ctx, Z3_mk_and(solver.ctx.z3_ctx, terms.len().try_into().unwrap(), terms.as_ptr()))
+            }
+        };
+        let Some(goal) = goal else {
+            // 普通路径没有额外目标。只有存在大型前提时才尝试整组取零，
+            // 由与分支查询相同的模型核验确认整条路径的可满足性。
+            let original = complete_premises(self);
+            if !original.rewrite_args().iter().any(|term| query::large_default_query(self, term)) {
+                return None;
+            }
+            let Some(reduced) = original.substitute_and_simplify(&bindings) else {
+                return Some(Error(SmtError::ProgramStopped));
+            };
+            if let Some(result) = self.small_premise_field_witness(&bindings, &reduced, &original, info) {
+                return Some(result);
+            }
+            return self.check_field_witness(
+                &bindings,
+                &reduced,
+                &original,
+                4_000,
+                "complete_path_field_witness",
+                info,
+            );
+        };
         // 先消除整组字段。需要不同字段值的路径仍可让最早的两个输入自由取值。
         // 两个时限只用于寻找见证，受限子问题无解时继续完整认证。
         let mut original = None;
@@ -858,11 +886,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if goal.z3_ast == reduced_goal.z3_ast || reduced_goal.get_bool_value() == Some(false) {
                 continue;
             }
-            let ctx = self.ctx.z3_ctx;
-            let original = original.get_or_insert_with(|| {
-                let (complete, _) = self.region_query_complete(assumptions, false);
-                unsafe { owned_ast(self.ctx, Z3_mk_and(ctx, complete.len().try_into().unwrap(), complete.as_ptr())) }
-            });
+            let original = original.get_or_insert_with(|| complete_premises(self));
             let Some(reduced) = original.substitute_and_simplify(trial) else {
                 return Some(Error(SmtError::ProgramStopped));
             };
