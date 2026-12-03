@@ -158,8 +158,8 @@ fn seq_wrapped_access_must_not_touch_excluded_byte() {
 #[test]
 fn seq_constrained_diamond_must_preserve_values() {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-    use isla_lib::executor::{start_single, ExecutionLimits, Run, TaskId, TaskState};
-    use isla_lib::ir::{Exp as IRExp, IRTypeInfo, Loc, SharedState, Symtab, RETURN};
+    use isla_lib::executor::{start_single, ExecutionLimits, RegionRecordOutcome, Run, TaskId, TaskState};
+    use isla_lib::ir::{regions::RegionPoint, Exp as IRExp, IRTypeInfo, Loc, SharedState, Symtab, UVal, RETURN};
     use std::{collections::HashSet, sync::Mutex};
     let defs = &[];
     let mut symtab = Symtab::new();
@@ -177,26 +177,38 @@ fn seq_constrained_diamond_must_preserve_values() {
         Vec::new(),
         Vec::new(),
     );
-    let instrs = vec![
-        Instr::Decl(cond, Ty::Bool, info()),
-        Instr::Decl(addr, Ty::Bits(64), info()),
-        Instr::Jump(IRExp::Id(cond), 5, info()),
-        Instr::Copy(Loc::Id(addr), IRExp::Bits(B64::new(0x1000, 64)), info()),
-        Instr::Goto(6),
-        Instr::Copy(Loc::Id(addr), IRExp::Bits(B64::new(0x1001, 64)), info()),
-        Instr::PrimopVariadic(
-            Loc::Id(RETURN),
-            primop::variadic_primops()["read_mem"],
-            vec![IRExp::Unit, IRExp::I128(64), IRExp::Id(addr), IRExp::I128(1)],
-            info(),
-        ),
-        Instr::End,
-    ];
-    let mut observations = Vec::new();
-    for enabled in [false, true] {
+    for (read_in_ir, enabled, expected_paths) in
+        [(true, false, 2), (true, true, 2), (false, false, 2), (false, true, 1)]
+    {
+        let (read_or_return, return_ty) = if read_in_ir {
+            // 执行器须保留不透明生成器读取前的原始输入成员。
+            (
+                Instr::PrimopVariadic(
+                    Loc::Id(RETURN),
+                    primop::variadic_primops()["read_mem"],
+                    vec![IRExp::Unit, IRExp::I128(64), IRExp::Id(addr), IRExp::I128(1)],
+                    info(),
+                ),
+                Ty::Bits(8),
+            )
+        } else {
+            // 先汇合地址，再通过 Memory::read 验证读值。
+            (Instr::Copy(Loc::Id(RETURN), IRExp::Id(addr), info()), Ty::Bits(64))
+        };
+        let instrs = [
+            Instr::Decl(addr, Ty::Bits(64), info()),
+            Instr::Jump(IRExp::Id(cond), 4, info()),
+            Instr::Copy(Loc::Id(addr), IRExp::Bits(B64::new(0x1000, 64)), info()),
+            Instr::Goto(5),
+            Instr::Copy(Loc::Id(addr), IRExp::Bits(B64::new(0x1001, 64)), info()),
+            read_or_return,
+            Instr::End,
+        ];
         let ctx = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&ctx);
-        let mut frame = LocalFrame::new(function, &[], &Ty::Bits(8), None, &instrs);
+        let input = solver.declare_const(smtlib::Ty::Bool, info());
+        let mut frame = LocalFrame::new(function, &[], &return_ty, None, &instrs);
+        frame.vars_mut().insert(cond, UVal::Init(Val::Symbolic(input)));
         for (a, b) in [(0x1000, 0x11), (0x1001, 0x22)] {
             frame.memory_mut().add_region(Region::Constrained(
                 a..a + 1,
@@ -205,30 +217,53 @@ fn seq_constrained_diamond_must_preserve_values() {
         }
         install_seq_memory(frame.memory_mut(), 64, &mut solver);
         let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
-        let out = Mutex::new((0, 0, false));
+        let out = Mutex::new((0, Vec::new(), [0; 2]));
         start_single(
             frame.task_with_checkpoint(TaskId::fresh(), &state, isla_lib::smt::checkpoint(&mut solver)),
             &shared,
             &out,
             &|_, _, result, _, mut solver, out| {
-                let Ok((Run::Finished(value), _)) = result else { panic!("区域读取必须完成") };
-                let mut obs = out.lock().unwrap();
-                obs.0 += 1;
-                obs.1 +=
-                    solver.trace().to_vec().iter().filter(|e| matches!(e, isla_lib::smt::Event::Merge(..))).count();
-                let allowed = Exp::Or(
-                    Box::new(Exp::Eq(Box::new(smt_value(&value, info()).unwrap()), Box::new(smtlib::bits64(0x11, 8)))),
-                    Box::new(Exp::Eq(Box::new(smt_value(&value, info()).unwrap()), Box::new(smtlib::bits64(0x22, 8)))),
-                );
-                obs.2 |= solver.check_sat_with(&Exp::Not(Box::new(allowed)), info()).is_sat().unwrap();
+                let Ok((Run::Finished(value), frame)) = result else { panic!("菱形执行必须完成") };
+                let value = if read_in_ir {
+                    value
+                } else {
+                    frame
+                        .memory()
+                        .read(Val::Unit, value, Val::I128(1), &mut solver, false, ReadOpts::default())
+                        .unwrap()
+                };
+                let value = smt_value(&value, info()).unwrap();
+                assert!(solver.check_sat(info()).is_sat().unwrap(), "完成路径必须可达");
+
+                let mut observed = out.lock().unwrap();
+                observed.0 += 1;
+                observed.1.extend(frame.region_merge_records().iter().filter_map(|record| {
+                    (record.outcome == RegionRecordOutcome::Merged).then_some((record.branch_pc, record.join))
+                }));
+                for (index, expected) in [0x11, 0x22].into_iter().enumerate() {
+                    let guard = if index == 0 { Exp::Not(Box::new(Exp::Var(input))) } else { Exp::Var(input) };
+                    if solver.check_sat_with(&guard, info()).is_sat().unwrap() {
+                        observed.2[index] += 1;
+                        let mismatch = Exp::Neq(Box::new(value.clone()), Box::new(smtlib::bits64(expected, 8)));
+                        assert!(
+                            solver
+                                .check_sat_with(&Exp::And(Box::new(guard), Box::new(mismatch)), info())
+                                .is_unsat()
+                                .unwrap(),
+                            "输入 {} 对应的区域必须只读出 {expected:#04x}",
+                            index != 0,
+                        );
+                    }
+                }
             },
         );
-        observations.push((enabled, out.into_inner().unwrap()));
+        let expected_joins = if enabled && !read_in_ir { vec![(1, RegionPoint::Instruction(5))] } else { vec![] };
+        assert_eq!(
+            out.into_inner().unwrap(),
+            (expected_paths, expected_joins, [1, 1]),
+            "IR 内读取={read_in_ir}，路径合并={enabled}",
+        );
     }
-    eprintln!("合流开关、完成数、合流数、可读出非法值：{observations:?}");
-    assert_eq!(observations[0].1, (2, 0, false));
-    assert!(observations[1].1 .1 > 0);
-    assert!(!observations[1].1 .2, "合流不能将0x11/0x22区域读变成任意字节：{observations:?}");
 }
 
 #[test]
