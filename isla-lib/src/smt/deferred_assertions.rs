@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 #[cfg(test)]
 thread_local! {
+    static TEST_RETAINED_OBLIGATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_MANDATORY_QUERY_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -170,7 +171,7 @@ fn prepend_conjunction(exp: &mut Exp<Sym>, prefix: &Exp<Sym>) {
     *first = prefix.clone();
 }
 
-impl<B: BV> Solver<'_, B> {
+impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(crate) fn take_arm_assertions(&mut self) -> Option<DeferredArmAssertions> {
         self.deferred_assertions.as_mut().map(|state| {
             state.prefix = DeferredPrefix::new(state.event_start);
@@ -625,11 +626,45 @@ impl<B: BV> Solver<'_, B> {
         info: SourceLoc,
     ) -> SmtResult {
         let roots: Vec<_> = obligations.iter().map(|item| self.decls[&item.bad].current_ast()).collect();
-        let args: Vec<_> = roots.iter().map(|root| root.z3_ast).collect();
-        let target = unsafe {
-            let ast = Z3_mk_or(self.ctx.z3_ctx, args.len().try_into().expect("出口义务过多"), args.as_ptr());
-            Z3_inc_ref(self.ctx.z3_ctx, ast);
-            Ast { ctx: self.ctx, z3_ast: ast }
+        // 冻结根为“此前前提 ∧ (到达守卫 ∧ 违例)”。若前提或守卫已经合取
+        // 违例的否定，整项恒假。只沿 AND 展开，不能越过析取、选择式或其它守卫。
+        let and_pair = |term: &Ast<'ctx>| -> Option<[Ast<'ctx>; 2]> {
+            term.rewrite_kind(DeclKind::AND).then(|| term.rewrite_args())?.try_into().ok()
+        };
+        let mut args = Vec::with_capacity(roots.len());
+        'obligation: for root in &roots {
+            let parts = and_pair(root).and_then(|[prior, reach]| {
+                let [guard, violation] = and_pair(&reach)?;
+                violation.rewrite_kind(DeclKind::NOT).then(|| (prior, guard, violation.rewrite_args().pop().unwrap()))
+            });
+            if let Some((prior, guard, wanted)) = parts {
+                let mut pending = vec![prior, guard];
+                let mut seen = HashSet::new();
+                while let Some(term) = pending.pop() {
+                    if term.z3_ast == wanted.z3_ast {
+                        continue 'obligation;
+                    }
+                    if crate::executor::program_control::stopping() {
+                        return Error(SmtError::ProgramStopped);
+                    }
+                    if seen.insert(term.z3_ast) && term.rewrite_kind(DeclKind::AND) {
+                        pending.extend(term.rewrite_args());
+                    }
+                }
+            }
+            args.push(root.z3_ast);
+        }
+        #[cfg(test)]
+        TEST_RETAINED_OBLIGATIONS.set(args.len());
+        let target = if args.is_empty() {
+            Ast::mk_bool(self.ctx, false)
+        } else {
+            unsafe {
+                witness_shadow::owned_ast(
+                    self.ctx,
+                    Z3_mk_or(self.ctx.z3_ctx, args.len().try_into().expect("出口义务过多"), args.as_ptr()),
+                )
+            }
         };
         self.check_sat_with_target(bad, info, query::QueryPurpose::General, Some(target))
     }
