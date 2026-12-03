@@ -72,7 +72,7 @@ impl SolveSummary {
             value["filtered-model-exception-scope"] = json!(MODEL_EXCEPTION_FILTER_SCOPE);
         }
         value["model-coverage"] = json!("not-measured");
-        value["path-count"] = self.path_count.json();
+        value["path-count"] = self.path_count.json(self.stop_reason.is_some());
         if self.solver_path_drops.count > 0 {
             value["valid"] = json!(false);
             value["invalid_reasons"] = json!(["solver_timeout_dropped_paths"]);

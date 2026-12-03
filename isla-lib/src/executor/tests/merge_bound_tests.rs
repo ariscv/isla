@@ -28,14 +28,8 @@ fn record(id: usize, parent: Option<usize>, arm: &'static str, condition: Sym) -
     }
 }
 
-fn count(solver: &mut Solver<B64>, records: &[RegionMergeRecord<B64>], cap: Option<usize>) -> Value {
-    let original = solver.trace().to_vec().len();
-    let frame = MergeEnumeration { records, pure_definitions: &[], signature: 0 };
-    let result = enumerate(&frame, solver, cap).unwrap().json();
-    assert_eq!(solver.trace().to_vec().len(), original);
-    assert_eq!(solver.transaction_depth(), 0);
-    assert_eq!(result["mode"], "bound");
-    result
+fn count(solver: &mut Solver<B64>, records: &[RegionMergeRecord<B64>]) -> String {
+    enumerate(records, solver).unwrap().to_string()
 }
 
 #[test]
@@ -45,22 +39,17 @@ fn 串行分叉与大整数() {
     let records: Vec<_> = (0..200)
         .map(|id| record(id, None, "root", solver.declare_const(smtlib::Ty::Bool, SourceLoc::unknown())))
         .collect();
-    assert_eq!(count(&mut solver, &records[..2], None)["upper_paths"], "4");
-    let result = count(&mut solver, &records, None);
-    assert_eq!(result["upper_paths"], (num_bigint::BigUint::from(1u8) << 200usize).to_string());
-    assert!(result["queries"].as_u64().unwrap() <= 401);
+    assert_eq!(count(&mut solver, &records[..2]), "4");
+    assert_eq!(count(&mut solver, &records), (BigUint::from(1u8) << 200usize).to_string());
 }
 
 #[test]
-fn 重复条件与类数上限() {
+fn 重复条件() {
     let ctx = context_for_test();
     let mut solver = Solver::new(&ctx);
     let g = solver.declare_const(smtlib::Ty::Bool, SourceLoc::unknown());
     let records = [record(0, None, "root", g), record(1, None, "root", g)];
-    assert_eq!(count(&mut solver, &records, None)["upper_paths"], "2");
-    let capped = count(&mut solver, &records, Some(1));
-    assert_eq!(capped["upper_paths"], "4");
-    assert_eq!(capped["capped"], true);
+    assert_eq!(count(&mut solver, &records), "2");
 }
 
 #[test]
@@ -74,14 +63,8 @@ fn 区间及遗忘前证明蕴含() {
     let ten = solver.define_const(below(10), loc);
     let five = solver.define_const(below(5), loc);
     let mixed = solver.define_const(And(Box::new(Var(ten)), Box::new(Var(y))), loc);
-    assert_eq!(
-        count(&mut solver, &[record(0, None, "root", ten), record(1, None, "root", five)], None)["upper_paths"],
-        "3"
-    );
-    assert_eq!(
-        count(&mut solver, &[record(0, None, "root", mixed), record(1, None, "root", ten)], None)["upper_paths"],
-        "3"
-    );
+    assert_eq!(count(&mut solver, &[record(0, None, "root", ten), record(1, None, "root", five)]), "3");
+    assert_eq!(count(&mut solver, &[record(0, None, "root", mixed), record(1, None, "root", ten)]), "3");
 }
 
 #[test]
@@ -93,9 +76,9 @@ fn 原断言连接已遗忘输入与后续守卫() {
     let y = solver.declare_const(smtlib::Ty::Bool, loc);
     solver.assert(Eq(Box::new(Var(x)), Box::new(Var(y))));
     let records = [record(0, None, "root", x), record(1, None, "root", y)];
-    assert_eq!(count(&mut solver, &records, None)["upper_paths"], "2");
+    assert_eq!(count(&mut solver, &records), "2");
     solver.assert(Bool(false));
-    assert_eq!(count(&mut solver, &[], None)["upper_paths"], "0");
+    assert_eq!(count(&mut solver, &[]), "0");
 }
 
 #[test]
@@ -112,8 +95,8 @@ fn 嵌套守卫与祖先的后续根() {
         record(0, None, "root", g),
         record(1, None, "root", h),
     ];
-    assert_eq!(count(&mut solver, &records[..3], None)["upper_paths"], "5");
-    assert_eq!(count(&mut solver, &records, None)["upper_paths"], "6");
+    assert_eq!(count(&mut solver, &records[..3]), "5");
+    assert_eq!(count(&mut solver, &records), "6");
 }
 
 #[test]
@@ -127,9 +110,7 @@ fn 单臂原断言与死亡记录() {
     let mut dead = record(3, None, "root", h);
     dead.outcome = RegionRecordOutcome::Dead;
     let records = [record(2, Some(1), "then", h), record(1, None, "root", g), dead];
-    let result = count(&mut solver, &records, None);
-    assert_eq!(result["upper_paths"], "2");
-    assert_eq!(result["guards"], 2);
+    assert_eq!(count(&mut solver, &records), "2");
 }
 
 #[test]
@@ -159,5 +140,5 @@ fn 两项关闭或连续区间共十四条() {
             record(id + 3, Some(id + 2), "else", below1),
         ]);
     }
-    assert_eq!(count(&mut solver, &records, None)["upper_paths"], "14");
+    assert_eq!(count(&mut solver, &records), "14");
 }

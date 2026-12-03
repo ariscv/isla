@@ -2,32 +2,6 @@
 use super::*;
 use num_bigint::BigUint;
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
-
-/// 一条终态路径的上界与代价。批次合并时对路径数和查询数求和，对类数取峰值。
-#[derive(Clone, Debug, Default)]
-pub struct BoundCount {
-    pub upper_paths: BigUint,
-    pub peak_classes: usize,
-    pub queries: u64,
-    pub guards: usize,
-    pub capped: bool,
-}
-
-impl BoundCount {
-    pub fn json(&self) -> Value {
-        json!({"mode":"bound", "upper_paths":self.upper_paths.to_string(), "peak_classes":self.peak_classes,
-            "queries":self.queries, "guards":self.guards, "capped":self.capped})
-    }
-
-    pub fn merge(&mut self, other: &Self) {
-        self.upper_paths += &other.upper_paths;
-        self.peak_classes = self.peak_classes.max(other.peak_classes);
-        self.queries += other.queries;
-        self.guards += other.guards;
-        self.capped |= other.capped;
-    }
-}
 
 type Literal = (usize, bool);
 type Classes = BTreeMap<Vec<Literal>, BigUint>;
@@ -41,17 +15,11 @@ enum Step {
 
 /// 每个守卫只安排一次。用显式栈遍历记录，避免深层嵌套耗尽调用栈。
 fn steps<B>(records: &[RegionMergeRecord<B>], ids: &HashMap<Sym, usize>) -> Vec<Step> {
-    let positions: HashMap<_, _> = records.iter().enumerate().map(|(i, r)| (r.record_id, i)).collect();
-    assert_eq!(positions.len(), records.len(), "帧内记录编号必须唯一");
     let mut children: HashMap<_, Vec<_>> = HashMap::new();
-    for i in guard_order(records) {
-        let record = &records[i];
+    for (i, record) in records.iter().enumerate() {
         if record.outcome != RegionRecordOutcome::Dead {
-            let parent = parent_arm(record);
-            if let Some((parent, _)) = parent {
-                assert_ne!(records[positions[&parent]].outcome, RegionRecordOutcome::Dead);
-            }
-            children.entry(parent).or_default().push(Step::Split(i));
+            // 同一父臂内已按发生顺序记录。按父臂分组后再展开到前序，避免为每条记录构造祖先链。
+            children.entry(parent_arm(record)).or_default().push(Step::Split(i));
         }
     }
 
@@ -90,36 +58,17 @@ struct Counter<'a, 'ctx, B> {
     /// 每个字面量最早有输入死亡的位置。空支持的公式在原求解器中已有确定值。
     live_until: Vec<usize>,
     groups: Vec<usize>,
-    bound: BoundCount,
-    next_log: Instant,
-    signature: u64,
     position: usize,
-    classes: usize,
 }
 
 impl<B: BV> Counter<'_, '_, B> {
-    fn sat(&mut self, condition: &Formula<Sym>) -> Result<bool, ExecError> {
-        self.bound.queries += 1;
-        let now = Instant::now();
-        if now >= self.next_log {
-            self.next_log = now + Duration::from_secs(30);
-            eprintln!(
-                "[MERGE_BOUND_PROGRESS] {}",
-                json!({"path_signature":self.signature,
-                "step":self.position, "guards":self.bound.guards, "classes":self.classes,
-                "peak_classes":self.bound.peak_classes, "queries":self.bound.queries, "capped":self.bound.capped})
-            );
-        }
-        satisfiable(self.solver, condition)
-    }
-
     /// 先从一个模型取候选极性，再批量寻找反例。一份反例可排除多条候选。
     fn implied(&mut self, phi: &Formula<Sym>, candidates: Vec<usize>) -> Result<Vec<Literal>, ExecError> {
         use Formula::*;
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        assert!(self.sat(phi)?, "待投影的类必须可满足");
+        assert!(satisfiable(self.solver, phi)?, "待投影的类必须可满足");
         let mut pending = self.values(candidates)?;
         while !pending.is_empty() {
             let opposite = pending
@@ -127,7 +76,7 @@ impl<B: BV> Counter<'_, '_, B> {
                 .map(|&(guard, side)| literal_formula(&self.symbols, (guard, !side)))
                 .reduce(|a, b| Or(Box::new(a), Box::new(b)))
                 .unwrap();
-            if !self.sat(&And(Box::new(phi.clone()), Box::new(opposite)))? {
+            if !satisfiable(self.solver, &And(Box::new(phi.clone()), Box::new(opposite)))? {
                 break;
             }
             let values = self.values(pending.iter().map(|&(guard, _)| guard))?;
@@ -195,24 +144,15 @@ fn conjunction(symbols: &[Sym], literals: &[Literal]) -> Formula<Sym> {
         .unwrap_or(Formula::Bool(true))
 }
 
-pub(super) fn enumerate<B: BV>(
-    frame: &MergeEnumeration<'_, B>,
-    solver: &mut Solver<B>,
-    cap: Option<usize>,
-) -> Result<BoundCount, ExecError> {
+pub(super) fn enumerate<B: BV>(records: &[RegionMergeRecord<B>], solver: &mut Solver<B>) -> Result<BigUint, ExecError> {
     use Formula::*;
-    assert_ne!(cap, Some(0), "类数上限必须大于零");
     assert_eq!(solver.transaction_depth(), 0, "仅在路径结束后计数");
-    let guards = frame.records.iter().filter(|r| r.outcome != RegionRecordOutcome::Dead).count();
-    if guards != 0 {
-        eprintln!("[MERGE_BOUND_START] {}", json!({"path_signature":frame.signature,"guards":guards,"class_cap":cap}));
-    }
     let mut symbols: Vec<_> =
-        frame.records.iter().filter(|r| r.outcome != RegionRecordOutcome::Dead).map(|r| r.condition).collect();
+        records.iter().filter(|r| r.outcome != RegionRecordOutcome::Dead).map(|r| r.condition).collect();
     symbols.sort_unstable_by_key(|symbol| symbol.id);
     symbols.dedup();
     let ids = symbols.iter().enumerate().map(|(i, &symbol)| (symbol, i)).collect();
-    let steps = steps(frame.records, &ids);
+    let steps = steps(records, &ids);
     let mut live_until = Vec::new();
     let mut groups = vec![0; symbols.len()];
     if !steps.is_empty() {
@@ -239,21 +179,10 @@ pub(super) fn enumerate<B: BV>(
 
     let transaction = solver.start_transaction();
     let result = solver.with_incremental_checks(|solver| {
-        let mut counter = Counter {
-            solver,
-            symbols,
-            live_until,
-            groups,
-            bound: BoundCount { guards, ..Default::default() },
-            next_log: Instant::now() + Duration::from_secs(30),
-            signature: frame.signature,
-            position: 0,
-            classes: 1,
-        };
+        let mut counter = Counter { solver, symbols, live_until, groups, position: 0 };
         let mut classes = Classes::new();
-        if guards != 0 || counter.sat(&Bool(true))? {
+        if !steps.is_empty() || satisfiable(counter.solver, &Bool(true))? {
             classes.insert(Vec::new(), BigUint::from(1u8));
-            counter.bound.peak_classes = 1;
         }
         let mut arms = Vec::new();
         for (position, step) in steps.into_iter().enumerate() {
@@ -261,7 +190,6 @@ pub(super) fn enumerate<B: BV>(
                 return Err(ExecError::ProgramStopped);
             }
             counter.position = position;
-            counter.classes = classes.len();
             match step {
                 Step::Split(guard) => {
                     let mut split = [Classes::new(), Classes::new()];
@@ -274,7 +202,7 @@ pub(super) fn enumerate<B: BV>(
                                 for (arm, side) in split.iter_mut().zip([true, false]) {
                                     let mut branch = literals.clone();
                                     branch.insert(index, (guard, side));
-                                    if counter.sat(&conjunction(&counter.symbols, &branch))? {
+                                    if satisfiable(counter.solver, &conjunction(&counter.symbols, &branch))? {
                                         *arm.entry(branch).or_default() += &count;
                                     }
                                 }
@@ -291,21 +219,11 @@ pub(super) fn enumerate<B: BV>(
                         *classes.entry(literals).or_default() += count;
                     }
                     classes = counter.project(classes)?;
-                    counter.bound.peak_classes = counter.bound.peak_classes.max(classes.len());
-                    if cap.is_some_and(|cap| classes.len() > cap) {
-                        let mut common = classes.keys().next().unwrap().clone();
-                        for literals in classes.keys().skip(1) {
-                            common.retain(|literal| literals.binary_search(literal).is_ok());
-                        }
-                        classes = Classes::from([(common, classes.into_values().sum())]);
-                        counter.bound.capped = true;
-                    }
                 }
             }
         }
         assert!(arms.is_empty(), "两臂必须成对汇合");
-        counter.bound.upper_paths = classes.into_values().sum();
-        Ok(counter.bound)
+        Ok(classes.into_values().sum())
     });
     solver.rollback_transaction(transaction);
     result

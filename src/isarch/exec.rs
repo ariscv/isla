@@ -1801,15 +1801,15 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                     pure_definitions: &path.pure_definitions,
                     signature: path.signature,
                 };
-                match frame.bound(&mut solver, enumeration.bound_class_cap) {
-                    Ok(bound) => summary.path_count.add_bound(&bound),
+                match frame.bound(&mut solver) {
+                    Ok(bound) => summary.path_count.add_bound(bound),
                     Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => break,
                     Err(error) => return Err(error),
                 }
             }
             summary.stop_reason = isla_lib::executor::program_control::reason().map(str::to_owned);
         }
-        eprintln!("[PATH_COUNT] {}", summary.path_count.json());
+        eprintln!("[PATH_COUNT] {}", summary.path_count.json(summary.stop_reason.is_some()));
         if samples.fuzz.is_none()
             && samples.path_cache.recompute_facts
             && isla_lib::executor::program_control::reason().is_none()
@@ -2118,15 +2118,14 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                 }
             }
             // 每个终态路径计一次，含 exit、异常与断言失败；死路径和挂起路径不是终态。
-            let bound = match &exec_result {
-                Ok((Run::Dead | Run::Suspended, _)) => None,
+            match &exec_result {
+                Ok((Run::Dead | Run::Suspended, _)) => (),
                 Ok((_, frame)) | Err((_, frame)) => {
                     collected.lock().unwrap().summary.path_count.add_path(frame.region_merge_records().iter());
                     if bound_enabled {
-                        match frame.merge_bound(&mut solver, enumeration.bound_class_cap) {
+                        match frame.merge_bound(&mut solver) {
                             Ok(bound) => {
-                                collected.lock().unwrap().summary.path_count.add_bound(&bound);
-                                Some(bound)
+                                collected.lock().unwrap().summary.path_count.add_bound(bound);
                             }
                             Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
                                 collected.lock().unwrap().summary.record_program_stop(1);
@@ -2134,11 +2133,9 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                             }
                             Err(error) => panic!("完成路径的上界计数失败：{error}"),
                         }
-                    } else {
-                        None
                     }
                 }
-            };
+            }
             if let Err((error, frame)) = &exec_result {
                 if frame.arm_error().is_some() {
                     let certified = frame.arm_error_certified();
@@ -2474,7 +2471,6 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                         } else {
                             None
                         };
-                        let sample_enumeration = bound.as_ref().map(|bound| bound.json()).or(sample_enumeration);
                         if sail_exception {
                             // 异常只走带类型的样本／缓存通道，不生成正常指令的旧 JSON 后态。
                             submit_trace(frame, &mut trace_diagnostics);

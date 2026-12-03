@@ -76,7 +76,7 @@ pub mod samples;
 pub use merge_history::MergeHistory;
 mod merge_path_count;
 pub use merge_path_count::{structural_path_count, PathCount};
-pub use merge_record::{BoundCount, GuardedRegisterRead, MergeEnumeration, RegionMergeRecord, RegionRecordOutcome};
+pub use merge_record::{GuardedRegisterRead, MergeEnumeration, RegionMergeRecord, RegionRecordOutcome};
 pub use region_merge::validate_force_regions;
 mod speculation;
 pub mod stats;

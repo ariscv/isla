@@ -1659,7 +1659,6 @@ pub struct MergeEnumerationConfig {
     pub enabled: bool,
     pub mode: MergeEnumerationMode,
     pub class_cap: Option<usize>,
-    pub bound_class_cap: Option<usize>,
     pub path_cap: Option<usize>,
     pub sample_stride: usize,
     pub enumeration_threads: usize,
@@ -1698,7 +1697,6 @@ impl Default for MergeEnumerationConfig {
             enabled: false,
             mode: MergeEnumerationMode::Samples,
             class_cap: None,
-            bound_class_cap: None,
             path_cap: None,
             sample_stride: 1,
             enumeration_threads: std::thread::available_parallelism().unwrap().get().min(16),
@@ -2015,7 +2013,6 @@ fn parse_merge_enumeration(table: &toml::value::Table) -> Result<Option<MergeEnu
                     "enabled",
                     "mode",
                     "class_cap",
-                    "bound_class_cap",
                     "path_cap",
                     "sample_stride",
                     "enumeration_threads",
@@ -2103,7 +2100,6 @@ fn parse_merge_enumeration(table: &toml::value::Table) -> Result<Option<MergeEnu
                     .transpose()
             };
             config.class_cap = positive_usize("class_cap")?;
-            config.bound_class_cap = positive_usize("bound_class_cap")?;
             config.path_cap = positive_usize("path_cap")?;
             if let Some(stride) = positive_usize("sample_stride")? {
                 config.sample_stride = stride;
@@ -3294,12 +3290,6 @@ obligation_dump_dir = "obligations"
         let table = "[execution_limits.path_merge.enumeration]\nmode = 'bound'\nenabled = true";
         let config = merge_config(table).unwrap().path_merge.enumeration.unwrap();
         assert_eq!(config.mode, MergeEnumerationMode::Bound);
-        assert_eq!(config.bound_class_cap, None);
-        let config = merge_config(&format!("{table}\nbound_class_cap = 7")).unwrap().path_merge.enumeration.unwrap();
-        assert_eq!(config.bound_class_cap, Some(7));
-        for value in ["0", "-1", "true", "1.5"] {
-            assert!(merge_config(&format!("{table}\nbound_class_cap = {value}")).is_err());
-        }
     }
 
     #[test]

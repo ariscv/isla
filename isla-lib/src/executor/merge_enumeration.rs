@@ -19,7 +19,6 @@ mod predict;
 
 #[path = "merge_bound.rs"]
 mod bound;
-pub use bound::BoundCount;
 
 type SampleConsumer<'a, B> = dyn Fn(usize, usize, &[String], bool, &mut Model<B>) -> Result<(), ExecError> + Sync + 'a;
 type ClassConsumer<'a> = dyn Fn(usize, &Value) -> Result<(), ExecError> + Sync + 'a;
@@ -230,8 +229,8 @@ impl<B: BV> LocalFrame<'_, B> {
         }
     }
 
-    pub fn merge_bound(&self, solver: &mut Solver<B>, cap: Option<usize>) -> Result<BoundCount, ExecError> {
-        self.merge_enumeration().bound(solver, cap)
+    pub fn merge_bound(&self, solver: &mut Solver<B>) -> Result<num_bigint::BigUint, ExecError> {
+        self.merge_enumeration().bound(solver)
     }
 
     /// 未开启时不读取执行迹、不查询模型、不改变输出。
@@ -314,8 +313,8 @@ pub struct MergeEnumeration<'a, B> {
 }
 
 impl<B: BV> MergeEnumeration<'_, B> {
-    pub fn bound(&self, solver: &mut Solver<B>, cap: Option<usize>) -> Result<BoundCount, ExecError> {
-        bound::enumerate(self, solver, cap)
+    pub fn bound(&self, solver: &mut Solver<B>) -> Result<num_bigint::BigUint, ExecError> {
+        bound::enumerate(self.records, solver)
     }
 
     /// 输出端收到同一个模型、被测片段与最终截断标志；显式外置解可避免在 gen JSON 中积攒全部组合。
@@ -337,7 +336,7 @@ impl<B: BV> MergeEnumeration<'_, B> {
             return Ok(None);
         }
         if config.mode == crate::config::MergeEnumerationMode::Bound {
-            return self.bound(solver, config.bound_class_cap).map(|bound| Some(bound.json()));
+            return self.bound(solver).map(|bound| Some(json!({"mode":"bound", "upper_paths":bound.to_string()})));
         }
         // 分量诊断需要完整的原顺序联合见证，继续使用其专用串行参照遍历。
         if config.mode == crate::config::MergeEnumerationMode::Predict
