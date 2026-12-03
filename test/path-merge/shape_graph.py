@@ -14,95 +14,29 @@ def connections(nodes):
     return successors
 
 
-def decode_name(encoded):
-    decoded = []
-    characters = iter(encoded.removeprefix("z"))
-    for letter in characters:
-        if letter != "z":
-            decoded.append(letter)
-            continue
-        code = ord(next(characters))
-        if code <= 57:
-            code -= 16
-        elif code <= 70:
-            code -= 23
-        elif code <= 77:
-            code -= 13
-        elif code <= 83:
-            code += 13
-        elif code != 122:
-            code += 39
-        decoded.append(chr(code))
-    return "".join(decoded)
+def display(node, *, resume=None, ending=False):
+    function = node["function"]
+    if ending:
+        return f"{function}:end"
+    location = (resume or node).get("location")
+    if location and location["file"] >= 0:
+        return f'{function}:{location["line1"]}'
+    if not resume and node.get("unknown_fork_ordinal") is not None:
+        return f'{function}:#{node["unknown_fork_ordinal"]}'
+    return f'{function}:PC{(resume or node)["pc"]}'
 
 
-class Locations:
-    def __init__(self, source):
-        functions = {}
-        body = None
-        for line in source.read_text().splitlines():
-            function = re.match(r"^fn (\w+)\(", line)
-            if function:
-                body = functions.setdefault(decode_name(function[1]), [])
-            elif line == "}":
-                body = None
-            elif body is not None and line.strip().endswith(";") and not line.strip().startswith(("!", "/*")):
-                body.append(line.strip())
-        self.functions = functions
-
-    def normalized(self, node):
-        function, pc = node["function"], node["pc"]
-        instructions = self.functions.get(function, ())
-        seen = set()
-        while pc not in seen and 0 <= pc < len(instructions):
-            seen.add(pc)
-            command = instructions[pc]
-            jump = re.fullmatch(r"goto (\d+);", command)
-            if jump:
-                pc = int(jump[1])
-            elif re.search(r" = .* `\d+;$", command) and "(" not in command.split(" = ", 1)[1]:
-                pc += 1
-            else:
-                return pc, command == "end;"
-        return node["pc"], node["kind"] == "end"
-
-    def display(self, node, pc=None, ending=False):
-        function = node["function"]
-        if ending:
-            return f"{function}:end"
-        if pc is not None:
-            instructions = self.functions.get(function, ())
-            if 0 <= pc < len(instructions):
-                where = re.search(r" `\d+ (\d+):\d+-\d+:\d+;$", instructions[pc])
-                if where:
-                    return f"{function}:{where[1]}"
-        location = node.get("location")
-        if location and location["file"] >= 0:
-            return f'{function}:{location["line1"]}'
-        # 结构分析始终用函数、PC 和栈深识别位置，显示时才能附上第五稿序号。
-        return f'{function}:PC{node["pc"] if pc is None else pc}'
-
-    def label_unknown(self, nodes):
-        candidates = defaultdict(set)
-        unknown = []
-        for node in nodes:
-            if node.detail is None:
-                continue
+def label_unknown(nodes):
+    pending = defaultdict(list)
+    for node in nodes:
+        if node.detail is not None:
             marker = re.fullmatch(r"(.+):PC(\d+)", node.detail["label"])
             if marker:
-                function, pc = marker[1], int(marker[2])
-                candidates[node.kind, function].add(pc)
-                unknown.append((node, function, pc))
-        for kind, function in candidates:
-            if kind == "fork":
-                candidates[kind, function].update(
-                    pc for pc, statement in enumerate(self.functions.get(function, ()))
-                    if statement.startswith(("jump ", "monomorphize ")) and re.search(r" `\d+;$", statement)
-                )
-        ordinals = {(kind, function): {pc: i for i, pc in enumerate(sorted(pcs), 1)}
-                    for (kind, function), pcs in candidates.items()}
-        for node, function, pc in unknown:
-            node.detail["label"] = f"{function}:#{ordinals[node.kind, function][pc]}"
+                pending[node.kind, marker[1]].append((int(marker[2]), node))
+    for (_, function), entries in pending.items():
+        ordinals = {pc: index for index, pc in enumerate(sorted({pc for pc, _ in entries}), 1)}
+        for pc, node in entries:
+            node.detail["label"] = f"{function}:#{ordinals[pc]}"
 
 
 def key(node, pc):
@@ -124,9 +58,10 @@ def read_native(paths):
     return raw, endings
 
 
-def flatten_same_site(raw, locations):
+def flatten_same_site(raw):
     successors = connections(raw)
-    joins = {i: locations.normalized(node) for i, node in raw.items() if node["kind"] == "join"}
+    joins = {i: (node["resume"]["pc"], node["resume"]["function_end"])
+             for i, node in raw.items() if node["kind"] == "join"}
     origins = {}
     for identifier in sorted(joins, reverse=True):
         if identifier not in joins:
@@ -161,7 +96,7 @@ def flatten_same_site(raw, locations):
     return joins, origins
 
 
-def target_after_transfer(node, raw, successors, joins, locations):
+def target_after_transfer(node, raw, successors, joins):
     identifier = node["id"]
     caught = False
     while len(successors[identifier]) == 1:
@@ -195,27 +130,34 @@ def has_catch(identifier, raw, successors):
     return False
 
 
-def control_graph(paths, locations, live_edges):
+def terminal_site(raw, tail, terminal):
+    if terminal != "uncaught_exception":
+        return raw[tail]
+    pending = [tail]
+    seen = set()
+    throws = {}
+    while pending:
+        identifier = pending.pop()
+        if identifier in seen:
+            continue
+        seen.add(identifier)
+        node = raw[identifier]
+        if node["kind"] == "throw":
+            throws[node["function"], node["pc"]] = node
+        else:
+            pending.extend(node["parents"])
+    assert len(throws) == 1, ("未捕获异常的交付叶应有一个抛出位置", sorted(throws))
+    return next(iter(throws.values()))
+
+
+def control_graph(paths):
     raw, endings = read_native(paths)
-    for identifier, node in list(raw.items()):
-        if not node["parents"]:
-            continue
-        live = [(slot, parent) for slot, parent in enumerate(node["parents"])
-                if live_edges.get((identifier, slot))]
-        if not live:
-            del raw[identifier]
-            continue
-        node["parents"] = tuple(parent for _, parent in live)
-        if node["kind"] == "join" and len(live) == 1:
-            # 交付守卫判定只剩一臂时，原指令仍可作为另一分组的到达点。
-            node["kind"] = "step"
-            node["incoming"] = [(identifier, live[0][0])]
     for index, (tail, path) in enumerate(endings):
         terminal = path.get("terminal", "normal")
         identifier = max(raw) + 1
-        raw[identifier] = {**raw[tail], "id": identifier, "parents": (tail,), "kind": "leaf",
+        raw[identifier] = {**terminal_site(raw, tail, terminal), "id": identifier, "parents": (tail,), "kind": "leaf",
                            "terminal": terminal, "target": None, "path_index": index}
-    joins, origins = flatten_same_site(raw, locations)
+    joins, origins = flatten_same_site(raw)
     successors = connections(raw)
     joining_sites = defaultdict(list)
     for identifier, (pc, _) in joins.items():
@@ -232,20 +174,20 @@ def control_graph(paths, locations, live_edges):
         parents = tuple(seen[parent] for parent in node["parents"]) or (-1,)
         kind = node["kind"]
         site = key(node, node["pc"])
-        label = locations.display(node)
+        label = display(node)
         target = None
         if identifier in joins:
             pc, ending = joins[identifier]
             site = key(node, pc)
-            label = locations.display(node, pc=pc, ending=ending)
+            label = display(node, resume=node["resume"], ending=ending)
             node["site_pc"] = pc
             kind = "join"
         elif len(successors[identifier]) > 1:
             kind = "fork"
         elif kind == "leaf":
-            label = locations.display(node, ending=node["terminal"] == "normal")
+            label = display(node, ending=node["terminal"] == "normal")
         elif kind == "ret" or kind == "throw" and has_catch(identifier, raw, successors):
-            target = target_after_transfer(node, raw, successors, joins, locations)
+            target = target_after_transfer(node, raw, successors, joins)
         elif kind not in {"arm", "entry"} and any(
             not (ancestors[identifier] & (1 << joined) or ancestors[joined] & (1 << identifier))
             for joined in joining_sites[site]
@@ -260,5 +202,5 @@ def control_graph(paths, locations, live_edges):
             detail["incoming"] = origins[identifier]
         graph.append(Node(identifier, kind, site, parents, target, detail))
         seen[identifier] = identifier
-    locations.label_unknown(graph)
+    label_unknown(graph)
     return Graph(graph)

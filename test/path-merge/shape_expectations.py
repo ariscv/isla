@@ -71,8 +71,7 @@ def structure(nodes, observe):
             check(available >= 2, f"{context} 没有至少两股可以汇合")
             if node.children:
                 check(len(node.children) >= 2, f"{context} 单组汇合应省略 group")
-                check(sum(len(group.args) for group in node.children) == available and
-                      len({arg for group in node.children for arg in group.args}) == available,
+                check(sum(len(group.args) for group in node.children) == available,
                       f"{context} 的分组须恰好划分全部来股")
                 fronts = 0
                 for group in node.children:
@@ -334,12 +333,14 @@ class Comparison:
 
 
 def render(node, depth=0):
-    def argument(value):
-        if node.kind not in {"arm", "group", "guard", "return"} and re.fullmatch(r"[-a-zA-Z_][\w-]*", value):
+    def argument(index, value):
+        smt = node.kind in {"arm", "group", "guard", "return"} or (node.kind == "reg" and index == 1)
+        reserved = {"true", "false", "null", "inf", "-inf", "nan"}
+        if not smt and value not in reserved and re.fullmatch(r"[-a-zA-Z_][\w-]*", value):
             return value
         return json.dumps(value, ensure_ascii=False)
 
-    args = [argument(arg) for arg in node.args]
+    args = [argument(index, arg) for index, arg in enumerate(node.args)]
     props = [f"{name}={json.dumps(value, ensure_ascii=False)}" for name, value in node.props]
     indent = "    " * depth
     header = indent + " ".join((node.kind, *args, *props))

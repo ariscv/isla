@@ -2,7 +2,7 @@
 import unittest
 
 from shape_flow import Graph, Node, reconstruct
-from shape_graph import flatten_same_site
+from shape_graph import flatten_same_site, terminal_site
 
 
 def graph(spec):
@@ -87,12 +87,8 @@ class ConsecutiveJoinTests(unittest.TestCase):
     def native(index, kind, parents=(), pc=7):
         return {
             "id": index, "kind": kind, "parents": parents, "pc": pc,
-            "function": "prop", "depth": 0, "record": index if kind == "join" else None,
+            "function": "prop", "depth": 0, "resume": {"pc": pc, "function_end": False},
         }
-
-    @staticmethod
-    def normalized(node):
-        return node["pc"], False
 
     def test_all_links_of_same_position_chain_are_coalesced(self):
         nodes = [self.native(index, "step") for index in range(4)] + [
@@ -101,7 +97,7 @@ class ConsecutiveJoinTests(unittest.TestCase):
             self.native(6, "join", (5, 3)),
         ]
         raw = {node["id"]: node for node in nodes}
-        joins, origins = flatten_same_site(raw, self)
+        joins, origins = flatten_same_site(raw)
         self.assertEqual(set(joins), {6})
         self.assertEqual(raw[6]["parents"], (0, 1, 2, 3))
         self.assertEqual(origins[6], [(4, 0), (4, 1), (5, 1), (6, 1)])
@@ -113,9 +109,17 @@ class ConsecutiveJoinTests(unittest.TestCase):
             self.native(5, "join", (4, 2)),
         ]
         raw = {node["id"]: node for node in nodes}
-        joins, origins = flatten_same_site(raw, self)
+        joins, origins = flatten_same_site(raw)
         self.assertEqual(set(joins), {3, 5})
         self.assertEqual(origins, {})
+
+    def test_uncaught_exception_uses_throw_site_across_calls(self):
+        nodes = [
+            {**self.native(0, "throw"), "function": "step", "location": {"file": 0, "line1": 19}},
+            self.native(1, "arbitrary", (0,)),
+            self.native(2, "arbitrary", (1,)),
+        ]
+        self.assertEqual(terminal_site({node["id"]: node for node in nodes}, 2, "uncaught_exception"), nodes[0])
 
 
 if __name__ == "__main__":

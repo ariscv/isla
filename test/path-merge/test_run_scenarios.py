@@ -73,6 +73,31 @@ mode merged {
         with self.assertRaisesRegex(ShapeError, r"mode merged > fork pick.*path_x"):
             compare.check(tree(a, b), tree(a, "true"), "mode merged")
 
+    def test_shape_mismatch_fails_the_cell_without_rewriting_the_file(self):
+        from run_scenarios import verify_shapes
+
+        scene = {**DEFAULTS, "id": "diamond", "inputs": {"path_x": 1}}
+        observed = path("(assert (= x #b1))")
+        observed["control_events"] = [
+            {"id": 0, "kind": "entry", "pc": 0, "function": "prop", "depth": 0, "parents": [None, None]},
+            {"id": 1, "kind": "end", "pc": 1, "function": "prop", "depth": 0, "parents": [0, None]},
+        ]
+        expected = ('shape diamond; observe out_value; mode off { leaf done kind=normal at="prop:end" { '
+                    'guard "(= path_x #b1)"; return "true"; reg out_value "#b0"; }; }')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "diamond.sail"
+            source.write_text("function prop() -> bool = true\n")
+            shape = source.with_suffix(".shape.kdl")
+            shape.write_text(expected)
+            outcomes = {(1,): {"值": {"prop": "true", "out_value": "#b1"}}}
+            result = ModeResult(status="PASS", observations=(outcomes, []), shape_capture=([observed], [((1,),)]))
+            verify_shapes({**scene, "excluded_inputs": [[0]]}, source, root,
+                          [(scene, "B64", "default", {"off": result})], 5, False)
+            self.assertEqual(result.status, "FAIL")
+            self.assertRegex(result.errors[0], r"mode off > leaf done > reg out_value.*反例.*path_x")
+            self.assertEqual(shape.read_text(), expected)
+
 
 def memory_read(data, guard, address="#x10"):
     return guard, {
@@ -465,7 +490,7 @@ class ProjectEvents(unittest.TestCase):
         self.assertNotEqual(compare(self.scene, [wide, high]), compare(self.scene, [high, high]))
 
 
-def parse_scene(header, scenario="effects/short-circuited-reserved-call", *, add_counts=True, shapes=()):
+def parse_scene(header, scenario="effects/short-circuited-reserved-call", *, add_counts=True):
     if add_counts:
         header = "expect_paths_unmerged = 2\nexpect_paths_merged = 1\n" + header
     with tempfile.TemporaryDirectory() as directory:
@@ -473,15 +498,13 @@ def parse_scene(header, scenario="effects/short-circuited-reserved-call", *, add
         source.parent.mkdir()
         source.write_text("// --- TOML\n" + "".join(f"// {line}\n" for line in header.splitlines()) +
                           "// ---\n", encoding="utf-8")
-        for suffix in shapes:
-            source.with_suffix(suffix).write_text("(declare-const x (_ BitVec 2))\ntrue\n", encoding="utf-8")
         return read_scene(source)
 
 
 class SceneConfiguration(unittest.TestCase):
     def test_group_and_id_come_from_the_scenario_path(self):
         scene = parse_scene("")
-        self.assertEqual((scene["id"], scene["group"]), ("unreachable-reset", "state-events"))
+        self.assertEqual((scene["id"], scene["group"]), ("short-circuited-reserved-call", "effects"))
         for header in ('id = "other"', 'group = "loops"'):
             with self.subTest(header=header), self.assertRaisesRegex(CheckError, "未知元数据字段"):
                 parse_scene(header)
@@ -496,13 +519,13 @@ class SceneConfiguration(unittest.TestCase):
                                   '// expect_paths_unmerged = 1\n// expect_paths_merged = 1\n// ---\n',
                                   encoding="utf-8")
             args = ["run_scenarios.py", "--scenarios-dir", str(root / "scenarios"),
-                    "--output-dir", str(root / "output"), "--path-merge-filter", "^early-return$"]
+                    "--output-dir", str(root / "output"), "--path-merge-filter", "^arm-early-return$"]
             with patch("sys.argv", args), redirect_stdout(io.StringIO()):
                 self.assertEqual(main(), 0)
             results = json.loads((root / "output/results.json").read_text(encoding="utf-8"))
-            self.assertEqual({row["scenario"] for row in results}, {"early-return"})
+            self.assertEqual({row["scenario"] for row in results}, {"arm-early-return"})
 
-            (root / "scenarios/loops/early-return.sail").write_text(
+            (root / "scenarios/loops/arm-early-return.sail").write_text(
                 (root / "scenarios/terminals/arm-early-return.sail").read_text(encoding="utf-8"), encoding="utf-8")
             with patch("sys.argv", args), redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(main(), 2)
@@ -646,20 +669,20 @@ class MergeCapabilityFailure(unittest.TestCase):
     marker = ('[[capability_xfails]]\nmode = "recursive"\nprofile = "default"\nbitvector = 64\n'
               'checks = { '
               '"join_probes.finish" = { reason = "续接仍有两组", groups = [[[0]], [[1]]] } }\n')
-    scenario = "merge-everything/early-return"
+    scenario = "terminals/arm-early-return"
 
     def test_selector_requires_a_full_semantic_spec_and_an_applicable_check(self):
-        scene = parse_scene(self.header + self.marker, self.scenario, shapes=(".shape",))
+        scene = parse_scene(self.header + self.marker, self.scenario)
         self.assertEqual(set(scene["capability_xfails"]), {("64", "default", "recursive")})
         self.assertIn("join_probes.finish", scene["capability_xfails"][("64", "default", "recursive")])
-        for header, marker, shapes in (
-            (self.header.split("expected_outcomes")[0], self.marker, (".shape",)),
-            (self.header, self.marker.replace("join_probes.finish", "join_probes.other"), (".shape",)),
-            (self.header, self.marker.replace('"join_probes.finish"', 'expect_root_rejections'), (".shape",)),
-            (self.header, self.marker.replace("join_probes.finish", "expect_paths"), (".shape",)),
+        for header, marker in (
+            (self.header.split("expected_outcomes")[0], self.marker),
+            (self.header, self.marker.replace("join_probes.finish", "join_probes.other")),
+            (self.header, self.marker.replace('"join_probes.finish"', 'expect_root_rejections')),
+            (self.header, self.marker.replace("join_probes.finish", "expect_paths")),
         ):
-            with self.subTest(marker=marker, shapes=shapes), self.assertRaises(CheckError):
-                parse_scene(header + marker, self.scenario, shapes=shapes)
+            with self.subTest(marker=marker), self.assertRaises(CheckError):
+                parse_scene(header + marker, self.scenario)
 
     def execute(self, *, repaired=False, error=None, extra=False, off_error=False, off_split=False):
         header = self.header + self.marker
@@ -668,7 +691,7 @@ class MergeCapabilityFailure(unittest.TestCase):
                       + header.replace("off = [[[0]], [[1]]]", 'off = [["*"]]')
                       + '[[capability_xfails]]\nmode = "off"\n'
                       'checks = { "join_probes.finish" = { reason = "逐值运行续接", groups = [[[0]], [[1]]] } }\n')
-        scene = parse_scene(header, self.scenario, shapes=(".shape",), add_counts=not off_split)
+        scene = parse_scene(header, self.scenario, add_counts=not off_split)
         started = {"kind": "merge_root_start", "attempt": 1}
         censused = {"kind": "call_census_enter", "function": "finish"}
         failure = {"kind": "merge_value_reject", "reason": "NoJoin", "rejection_id": 1}
@@ -676,16 +699,8 @@ class MergeCapabilityFailure(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             source = directory / "early-return.sail"
-            source.with_suffix(".shape").touch()
-            source.with_suffix(".off.shape").touch()
 
             def run_check(command, seconds, *, cwd=None, **kwargs):
-                if command[0] == "ruby":
-                    if error == "shape-tool" and Path(command[2]).stem.startswith("recursive."):
-                        return SimpleNamespace(returncode=2, stdout="", stderr="Z3 重放失败")
-                    split = not repaired and Path(command[2]).stem.startswith("recursive.")
-                    return SimpleNamespace(returncode=2 if split else 0, stdout="",
-                                           stderr="形状不符" if split else "")
                 if command[0] != "property":
                     return run(command, seconds, cwd=cwd, **kwargs)
                 target = Path(command[command.index("--dump-paths") + 1])
@@ -755,12 +770,12 @@ class MergeCapabilityFailure(unittest.TestCase):
                 self.assertEqual([item.status for item in results.values()], ["PASS", "FAIL", "PASS"])
                 self.assertTrue(results["recursive"].errors)
         self.assertEqual([item.status for item in self.execute(off_error=True).values()], ["FAIL", "FAIL", "FAIL"])
-        for diagnostic in ("root", "census", "summary", "truncated", "shape-tool", "json"):
+        for diagnostic in ("root", "census", "summary", "truncated", "json"):
             with self.subTest(diagnostic=diagnostic):
                 self.assertEqual(self.execute(error=diagnostic)["recursive"].status, "XFAIL")
 
     def test_sail_compile_failure_is_reported_in_every_cell(self):
-        scene = parse_scene(self.header + self.marker, self.scenario, shapes=(".shape",))
+        scene = parse_scene(self.header + self.marker, self.scenario)
         with tempfile.TemporaryDirectory() as directory, patch("run_scenarios.run", return_value=SimpleNamespace(
                 returncode=1, stdout="", stderr="Sail type error")):
             rows = list(run_scene(scene, Path("scenario.sail"), {"64": "property", "129": "property129"},
@@ -772,7 +787,7 @@ class MergeCapabilityFailure(unittest.TestCase):
                 self.assertIn("Sail 编译失败", result.errors[0])
 
     def test_shared_unexpected_ram_read_fails_the_independent_spec(self):
-        scene = parse_scene(self.header, self.scenario, shapes=(".shape",))
+        scene = parse_scene(self.header, self.scenario)
         observed, _ = summarize_paths([path(memory=[memory_read("#x2a", "true")])], scene, 30)
         with self.assertRaisesRegex(CheckError, "访问顺序与次数"):
             verify_expected_outcomes(scene, observed)
@@ -864,7 +879,7 @@ class LoopObservations(unittest.TestCase):
     def test_round_guards_require_exact_atoms_and_complete_ordered_rounds(self):
         scene = parse_scene('inputs = { path_cfg = 2 }\nround_guard = { function = "step", arg = 0, '
                             'input = "path_cfg", rounds = [{ value = 0, bits = [] }, '
-                            '{ value = 1, bits = [0] }] }', "loops/round-guard-no-growth", shapes=(".off.shape",))
+                            '{ value = 1, bits = [0] }] }', "loops/round-guard-no-growth")
         predicate = "(= ((_ extract 0 0) k!1) #b1)"
         calls = [
             {"function": "step", "args": [{"kind": "integer", "value": str(round_id)}], "parent_instance": 1,

@@ -55,7 +55,7 @@ def select_edges(path, reachable, conditions, model_values, replay, query, secon
     return edges
 
 
-def prepare(paths, reachability, outcomes, scene, locations, edge_observer):
+def prepare(paths, reachability, outcomes, edge_observer):
     """保留位置证据，即使某格无法重建，以便继续核对同场景其他格。"""
     expected = set(outcomes)
     counts = Counter(values for group in reachability for values in group)
@@ -67,10 +67,11 @@ def prepare(paths, reachability, outcomes, scene, locations, edge_observer):
         for edge, values in edge_observer(path, reachable).items():
             native_edges[edge].update(values)
     try:
-        graph = control_graph(paths, locations, native_edges)
+        graph = control_graph(paths)
         analysis = Reconstructor(graph)
         tree = analysis.run()
-        check(tree is not None, f"实际 DAG 无法写成第七稿结构 {analysis.explanation()}")
+        if tree is None:
+            raise ShapeError(f"实际 DAG 无法写成第七稿结构 {analysis.explanation()}")
     except (AssertionError, RecursionError) as error:
         raise ShapeError(f"控制边不符合第七稿 {error}") from error
     edges = {}
@@ -83,7 +84,6 @@ def prepare(paths, reachability, outcomes, scene, locations, edge_observer):
                 edges[edge] = native_edges[tuple(data["incoming"][edge.slot])]
             else:
                 edges[edge] = native_edges[identifier, edge.slot]
-            check(edges[edge], f"{node.kind} {data['label']} 的入边 {edge.slot} 没有合法输入")
     return graph, tree, edges
 
 

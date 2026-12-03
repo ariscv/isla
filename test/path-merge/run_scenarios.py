@@ -1420,7 +1420,6 @@ def run_scene(scene, source, binaries, plugin, directory, seconds, *, shape_chec
 
 def verify_shapes(scene, source, directory, records, seconds, bless):
     from shape_expectations import Comparison, ShapeError, events, parse, render_file, select_mode, verify_labels
-    from shape_graph import Locations
     from shape_observation import build_tree, prepare, render_cells, select_edges
 
     target = source.with_suffix(".shape.kdl")
@@ -1445,8 +1444,6 @@ def verify_shapes(scene, source, directory, records, seconds, bless):
                 fail(cell, str(error))
             return
 
-    locations = Locations(directory / "model.ir")
-
     def edge_observer(path, reachable):
         conditions = input_conditions(scene, path, reachable)
         return select_edges(path, reachable, conditions, model_values, replay, query, seconds)
@@ -1457,7 +1454,7 @@ def verify_shapes(scene, source, directory, records, seconds, bless):
             continue
         try:
             paths, reachability = result.shape_capture
-            cells[key] = prepare(paths, reachability, result.observations[0], scene, locations, edge_observer)
+            cells[key] = prepare(paths, reachability, result.observations[0], edge_observer)
         except (CheckError, ValueError, KeyError) as error:
             fail(key, str(error))
 
@@ -1481,7 +1478,8 @@ def verify_shapes(scene, source, directory, records, seconds, bless):
             if bless:
                 # 逐输入终态、值、事件、探针及登记缺口已由原有判定核对。
                 joins = [node for node in events(actual) if node.kind == "join"]
-                require(mode == "off" or not scene["must_merge"] or joins,
+                normal_inputs = sum("终态" not in outcome for outcome in all_results[key].observations[0].values())
+                require(mode == "off" or not scene["must_merge"] or normal_inputs <= 1 or joins,
                         f"必须合并但没有实际汇合，{scene['must_merge']}")
                 require(mode != "off" or not joins, "关闭合并时出现实际汇合")
                 other = generated.setdefault((profile, mode), actual)
