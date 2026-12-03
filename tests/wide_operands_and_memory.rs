@@ -178,10 +178,10 @@ fn seq_constrained_diamond_must_preserve_values() {
         Vec::new(),
     );
     for (read_in_ir, enabled, expected_paths) in
-        [(true, false, 2), (true, true, 2), (false, false, 2), (false, true, 1)]
+        [(true, false, 2), (true, true, 1), (false, false, 2), (false, true, 1)]
     {
         let (read_or_return, return_ty) = if read_in_ir {
-            // 执行器须保留不透明生成器读取前的原始输入成员。
+            // 在原 IR 中读取，验证汇合后的地址和读值仍与输入守卫对应。
             (
                 Instr::PrimopVariadic(
                     Loc::Id(RETURN),
@@ -257,7 +257,7 @@ fn seq_constrained_diamond_must_preserve_values() {
                 }
             },
         );
-        let expected_joins = if enabled && !read_in_ir { vec![(1, RegionPoint::Instruction(5))] } else { vec![] };
+        let expected_joins = if enabled { vec![(1, RegionPoint::Instruction(5))] } else { vec![] };
         assert_eq!(
             out.into_inner().unwrap(),
             (expected_paths, expected_joins, [1, 1]),

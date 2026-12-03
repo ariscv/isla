@@ -358,8 +358,6 @@ fn region_consumer_closes_widths_through_wrappers() {
     let enabled = std::env::var_os("ISLA_TEST_DISABLE_WIDTH_CLOSED_CONTINUATION").is_none();
     crate::config::RegionOptions { width_closed_continuation: enabled, ..Default::default() }.configure();
     crate::executor::stats::merge_diagnostics::configure("detail").unwrap();
-    // 先生成有状态读拒绝，再在同一诊断进程记录定长汇合成功。
-    stateful_memory_callback_preserves_read_count_after_diamond();
     for writes_register in [false, true] {
         let mut shared = empty_shared_state();
         let outer = shared.symtab.intern("zwidth_outer_wrapper");

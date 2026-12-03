@@ -889,14 +889,6 @@ fn prepare_state<'ir, B: BV>(
     {
         return Err(incompatible());
     }
-    if !left.memory().is_pure_reader()
-        && region_merge::continuation_contains(left, shared, |instruction| {
-            matches!(instruction, Instr::PrimopVariadic(_, f, _, _)
-                if primop::variadic_effect(*f) == Some(primop::Effect::ReadsMemory))
-        })
-    {
-        return Err(incompatible());
-    }
     if !state.interrupts.is_empty()
         && region_merge::continuation_contains(left, shared, |instruction| {
             region_merge::ordinary_effect::is_interrupt(instruction, state, shared)
@@ -925,6 +917,7 @@ fn prepare_state<'ir, B: BV>(
             merged.memory_mut().set_ram_version(version);
         }
         (None, None) if Arc::ptr_eq(&left.memory, &right.memory) => merged.memory = left.memory.clone(),
+        // 宿主侧回调状态视为与路径无关，合并帧沿用区域入口的回调。
         (None, None) => (),
         _ => panic!("同一分支区域的内存回调必须具有相同的版本契约"),
     }

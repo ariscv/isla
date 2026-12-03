@@ -1,4 +1,4 @@
-//! 只将需要不透明回调的原成员交回普通执行，其余成员仍在原区域汇合。
+//! 将需要执行中断复位或到达终止边界的成员交回普通执行。
 use super::*;
 use smtlib::Exp::{Eq, Not, Var};
 
@@ -26,15 +26,6 @@ pub(in crate::executor) fn pause<'ir, B: BV>(
     timeout: PathTimeout,
 ) -> Result<Option<Run<B>>, ExecError> {
     let instruction = &frame.instrs[frame.pc];
-    if matches!(instruction, Instr::PrimopVariadic(_, f, _, _)
-        if primop::variadic_effect(*f) == Some(primop::Effect::ReadsMemory))
-        && !frame.memory().is_pure_reader()
-    {
-        if timeout.timed_out_with(|| frame.path_timing.snapshot()) {
-            return Err(ExecError::Timeout);
-        }
-        return Ok(Some(suspend(frame, SpeculativeRejectReason::ImpureMemoryRead)));
-    }
     if is_interrupt(instruction, state, shared) {
         if timeout.timed_out_with(|| frame.path_timing.snapshot()) {
             return Err(ExecError::Timeout);

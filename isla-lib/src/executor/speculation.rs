@@ -71,7 +71,6 @@ speculative_reject_reasons! {
     FragmentLimit => Limit,
     /// 平铺循环的继续/退出前沿不能在同一边界收敛。
     StateEffect => StateIncompatible,
-    ImpureMemoryRead => StateIncompatible,
     UnknownExtern => Unsupported,
     RecursiveEffect => Unsupported,
     CalleeStateWrite => StateIncompatible,
@@ -251,11 +250,9 @@ impl SpeculativeRejectReason {
             Self::NoJoin | Self::HasBackEdge | Self::ExceptionCheck | Self::NestingLimit | Self::RegionEscaped => {
                 (options.partial_commit_structure, Ordinary)
             }
-            Self::StateEffect
-            | Self::ImpureMemoryRead
-            | Self::UnknownExtern
-            | Self::CalleeStateWrite
-            => (options.partial_commit_state_effect, Ordinary),
+            Self::StateEffect | Self::UnknownExtern | Self::CalleeStateWrite => {
+                (options.partial_commit_state_effect, Ordinary)
+            }
             Self::PolicyOff => (options.partial_commit_control, Nested),
             // 这些指令在普通根前沿重试，保留原有控制、事件和终态处理。
             Self::Interrupt | Self::ZeroInstruction | Self::Assume | Self::Assert | Self::Arbitrary | Self::Exit => {
@@ -396,10 +393,7 @@ mod tests {
                 |options| options.partial_commit_structure = true,
                 &[NoJoin, HasBackEdge, ExceptionCheck, NestingLimit, RegionEscaped],
             ),
-            (
-                |options| options.partial_commit_state_effect = true,
-                &[StateEffect, ImpureMemoryRead, UnknownExtern, CalleeStateWrite],
-            ),
+            (|options| options.partial_commit_state_effect = true, &[StateEffect, UnknownExtern, CalleeStateWrite]),
             (
                 |options| options.partial_commit_control = true,
                 &[PolicyOff, Interrupt, ZeroInstruction, Assume, Assert, Arbitrary, Exit],
@@ -526,7 +520,6 @@ mod tests {
                 StateIncompatible,
                 &[
                     StateEffect,
-                    ImpureMemoryRead,
                     CalleeStateWrite,
                     IncompatibleState,
                     UnionPayload,

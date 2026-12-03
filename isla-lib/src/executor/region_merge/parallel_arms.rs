@@ -38,7 +38,7 @@ pub(super) fn transferable_instruction<B: BV>(
         Instr::PrimopBinary(_, f, ..) => {
             primop::binary_effect(*f) == Some(Effect::Pure) || constraint_binary(*f) || primop::is_branch_announce(*f)
         }
-        // 多元内存读已通过共同的 preflight 读取检查。
+        // 多元内存读通过返回值和求解器约束交付符号效果。
         Instr::PrimopVariadic(..) => data_write || matches!(variadic_effect, Some(Effect::Pure | Effect::ReadsMemory)),
         Instr::Call(_, _, name, ..) => {
             shared.functions.contains_key(name)
