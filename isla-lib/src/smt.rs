@@ -4373,7 +4373,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility | query::QueryPurpose::PrefixGroupFeasibility)
         {
-            if let Some(result) = self.repeated_field_witness(&ast, &assumptions, info) {
+            if let Some(result) = self.repeated_field_witness(Some(&ast), &assumptions, info) {
                 if result == Sat {
                     self.knowledge.literal = dedup::literal(exp);
                 }
@@ -4529,6 +4529,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
         if self.witness_fast_sat(&assumptions, false, info, SmtOperation::CheckSat) {
             return Sat;
+        }
+        if self.transaction_depth() == 0 {
+            if let Some(result) = self.repeated_field_witness(None, &assumptions, info) {
+                return result;
+            }
         }
         // 已有错误叶来自具体控制片时，汇合后的正常域要同时覆盖这些互斥片。
         // 完整前提一次装入，避免增量假设使位向量首查失去预处理。
