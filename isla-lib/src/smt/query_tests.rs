@@ -1007,6 +1007,41 @@ fn deferred_tag_obligation_uses_frozen_guard_and_keeps_assertion() {
 }
 
 #[test]
+fn loop_slice_exit_completes_a_small_premise_model_and_verifies_the_whole_exit() {
+    in_default_process("loop_slice_exit_completes_a_small_premise_model_and_verifies_the_whole_exit", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let choice = Var(solver.declare_const(Ty::Bool, info));
+        let enabled = Var(solver.declare_const(Ty::Bool, info));
+        let atoms: Vec<_> = (0..32).map(|_| Var(solver.declare_const(Ty::Bool, info))).collect();
+        let alternatives = atoms.iter().cloned().reduce(|a, b| Or(Box::new(a), Box::new(b))).unwrap();
+        solver.assert(enabled.clone());
+        solver.assert(alternatives.clone());
+        let tx = solver.start_transaction();
+        let slices = [choice.clone(), Not(Box::new(choice.clone()))].map(|guard| {
+            let mut slice = solver.loop_exit_slice(&guard, &HashMap::new());
+            slice.reach = Some(guard);
+            slice
+        });
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_loop_slice_exit(&slices, info), Sat);
+        assert_eq!(z3_timeout::test_query_count() - before, 2, "先对小前提求模，再补全整片");
+        for term in [choice, enabled, alternatives] {
+            assert_eq!(solver.cached_bool_value(&term).unwrap(), Some(true));
+        }
+        solver.rollback_transaction(tx);
+        // 每个小前提都能成立，但合起来与原来的大析取矛盾。
+        for atom in atoms {
+            solver.assert(Not(Box::new(atom)));
+        }
+        let tx = solver.start_transaction();
+        assert_eq!(solver.check_loop_slice_exit(&slices, info), Unsat);
+        solver.rollback_transaction(tx);
+    });
+}
+
+#[test]
 fn loop_slice_exit_matches_complete_query_and_model() {
     in_default_process("loop_slice_exit_matches_complete_query_and_model", || {
         let ctx = Context::new(Config::new());

@@ -33,16 +33,7 @@ impl<'ctx> Bank<'ctx> {
             let Some(&model) = self.models.iter().min_by_key(|&&model| Z3_model_get_num_consts(z3, model)) else {
                 return Some((target.clone(), Vec::new()));
             };
-            (0..Z3_model_get_num_consts(z3, model))
-                .map(|i| {
-                    let decl = Z3_model_get_const_decl(z3, model, i);
-                    let input = owned_ast(self.ctx, Z3_mk_app(z3, decl, 0, std::ptr::null()));
-                    let interpretation = Z3_model_get_const_interp(z3, model, decl);
-                    assert!(!interpretation.is_null(), "已枚举的模型常量必须有解释");
-                    let value = owned_ast(self.ctx, interpretation);
-                    (input, value)
-                })
-                .collect::<Vec<_>>()
+            model_bindings(self.ctx, model)
         };
         inputs.sort_by_key(|(input, _)| unsafe { Z3_get_ast_id(z3, input.z3_ast) });
         let mut residual = target.clone();
@@ -552,12 +543,16 @@ unsafe fn copy_constants(ctx: &Context, source: Z3_model) -> ModelCopy<'_> {
 }
 pub(super) fn verify_query_formulas(ctx: &Context, query: Z3_solver, formulas: &[Ast<'_>]) -> Vec<bool> {
     unsafe {
-        let model = Z3_solver_get_model(ctx.z3_ctx, query);
-        assert!(!model.is_null(), "可满足的查询必须提供求解模型");
-        Z3_model_inc_ref(ctx.z3_ctx, model);
-        let model = ModelCopy { ctx, model };
+        let model = query_model(ctx, query);
         formulas.iter().map(|formula| evaluate_bool(ctx, model.model, formula.z3_ast, true) == Some(true)).collect()
     }
+}
+
+unsafe fn query_model(ctx: &Context, query: Z3_solver) -> ModelCopy<'_> {
+    let model = Z3_solver_get_model(ctx.z3_ctx, query);
+    assert!(!model.is_null(), "可满足的查询必须提供求解模型");
+    Z3_model_inc_ref(ctx.z3_ctx, model);
+    ModelCopy { ctx, model }
 }
 
 unsafe fn evaluate_bool(ctx: &Context, model: Z3_model, ast: Z3_ast, completion: bool) -> Option<bool> {
@@ -686,10 +681,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         premises: &Ast<'ctx>,
     ) -> Result<bool, SmtError> {
         unsafe {
-            let raw = Z3_solver_get_model(self.ctx.z3_ctx, query);
-            assert!(!raw.is_null(), "可满足的查询必须提供求解模型");
-            Z3_model_inc_ref(self.ctx.z3_ctx, raw);
-            let model = ModelCopy { ctx: self.ctx, model: raw };
+            let model = query_model(self.ctx, query);
             let verified = evaluate_bool(self.ctx, model.model, premises.z3_ast, true);
             if crate::executor::program_control::stopping() {
                 return Err(SmtError::ProgramStopped);
@@ -734,23 +726,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    /// 小前提的模型只提供试值，完整字段约束和原始前提仍在交付前逐项核实。
-    fn small_premise_field_witness(
-        &mut self,
-        fields: &[(Ast<'ctx>, Ast<'ctx>)],
-        reduced: &Ast<'ctx>,
-        original: &Ast<'ctx>,
-        info: SourceLoc,
-    ) -> Option<SmtResult> {
+    fn small_witness_premises(&self, reduced: &Ast<'ctx>) -> Result<Vec<Z3_ast>, SmtError> {
         if !reduced.rewrite_kind(DeclKind::AND) {
-            return None;
+            return Ok(Vec::new());
         }
         let mut pending = reduced.rewrite_args();
         let mut small = Vec::new();
         let mut omitted = false;
         while let Some(term) = pending.pop() {
             if crate::executor::program_control::stopping() {
-                return Some(Error(SmtError::ProgramStopped));
+                return Err(SmtError::ProgramStopped);
             }
             if term.rewrite_kind(DeclKind::AND) {
                 pending.extend(term.rewrite_args());
@@ -760,9 +745,74 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 small.push(term.z3_ast);
             }
         }
-        if !omitted || small.is_empty() {
+        if !omitted {
+            small.clear();
+        }
+        Ok(small)
+    }
+
+    /// 用片守卫和短合取项给长出口公式选取输入。只有在完整到达前提上验真才交付模型。
+    pub(super) fn loop_slice_premise_witness(
+        &mut self,
+        guard: &Ast<'ctx>,
+        reduced: &Ast<'ctx>,
+        reached: &Ast<'ctx>,
+        info: SourceLoc,
+    ) -> Option<SmtResult> {
+        if self.incremental_checks
+            || z3_timeout::configured_operation_timeout().is_some()
+            || !self.ctx.has_unbounded_rewriting()
+            || SMT_CONFIG.get().unwrap().tactic != Tactic::Default
+        {
             return None;
         }
+        let mut small = match self.small_witness_premises(reduced) {
+            Ok(small) if small.is_empty() => return None,
+            Ok(small) => small,
+            Err(e) => return Some(Error(e)),
+        };
+        // 遍历合取用栈，反转后先提交守卫，再按原顺序提交这些前提。
+        small.push(guard.z3_ast);
+        small.reverse();
+        let query = self.query_from_assertions(&small);
+        query.set_timeout_ms(4_000);
+        let result = {
+            let _scope = crate::executor::stats::region_progress::QueryScope::enter("loop_exit_witness_seed");
+            timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, &[], info)
+        };
+        if crate::executor::program_control::stopping() {
+            return Some(Error(SmtError::ProgramStopped));
+        }
+        if !matches!(result, Ok(Z3_L_TRUE)) {
+            return None;
+        }
+        let inputs = unsafe {
+            let model = query_model(self.ctx, query.z3_solver);
+            model_bindings(self.ctx, model.model)
+        };
+        drop(query);
+        if inputs.is_empty() {
+            return None;
+        }
+        let Some(focus) = guard.mk_and(reduced).substitute_and_simplify(&inputs) else {
+            return Some(Error(SmtError::ProgramStopped));
+        };
+        self.check_field_witness(&inputs, &focus, reached, 4_000, "loop_exit_witness_completion", info)
+    }
+
+    /// 小前提的模型只提供试值，完整字段约束和原始前提仍在交付前逐项核实。
+    fn small_premise_field_witness(
+        &mut self,
+        fields: &[(Ast<'ctx>, Ast<'ctx>)],
+        reduced: &Ast<'ctx>,
+        original: &Ast<'ctx>,
+        info: SourceLoc,
+    ) -> Option<SmtResult> {
+        let small = match self.small_witness_premises(reduced) {
+            Ok(small) if small.is_empty() => return None,
+            Ok(small) => small,
+            Err(e) => return Some(Error(e)),
+        };
         let mut pending = vec![reduced.clone()];
         let mut seen = HashSet::new();
         let divisor = loop {
@@ -950,6 +1000,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 pub(super) unsafe fn owned_ast(ctx: &Context, ast: Z3_ast) -> Ast<'_> {
     Z3_inc_ref(ctx.z3_ctx, ast);
     Ast { ctx, z3_ast: ast }
+}
+
+unsafe fn model_bindings(ctx: &Context, model: Z3_model) -> Vec<(Ast<'_>, Ast<'_>)> {
+    let z3 = ctx.z3_ctx;
+    (0..Z3_model_get_num_consts(z3, model))
+        .map(|i| {
+            let decl = Z3_model_get_const_decl(z3, model, i);
+            let input = owned_ast(ctx, Z3_mk_app(z3, decl, 0, std::ptr::null()));
+            let interpretation = Z3_model_get_const_interp(z3, model, decl);
+            assert!(!interpretation.is_null(), "已枚举的模型常量必须有解释");
+            (input, owned_ast(ctx, interpretation))
+        })
+        .collect()
 }
 
 fn repair_targets(ctx: &Context, target: Z3_ast, try_disjuncts: bool) -> Vec<Ast<'_>> {
