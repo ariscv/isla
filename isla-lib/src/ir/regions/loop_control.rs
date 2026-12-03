@@ -24,6 +24,7 @@ pub(crate) struct EntryIterations {
     pub index: Name,
     pub end: Name,
     pub step: Option<Name>,
+    pub indexed: bool,
 }
 
 impl EntryIterations {
@@ -695,7 +696,7 @@ fn entry_iterations<B: BV>(
     {
         return None;
     }
-    Some(EntryIterations { index: *index, end: *end, step })
+    Some(EntryIterations { index: *index, end: *end, step, indexed: false })
 }
 
 fn entry_sources<B: BV>(slice: &mut Slice<'_, B>, a: &Term, b: &Term, latches: &[usize]) -> Option<BTreeSet<Name>> {
@@ -950,6 +951,7 @@ impl<B: BV> FunctionRegions<B> {
             })
             .collect();
         let mut sites = Vec::new();
+        let mut positioned_banks = HashMap::new();
         for (head, members, mut latches) in loops {
             latches.sort_unstable();
             latches.dedup();
@@ -980,6 +982,7 @@ impl<B: BV> FunctionRegions<B> {
                 next
             };
             let Ok(join) = join else { continue };
+            let mut register_counters = HashMap::new();
             if let Some((function, shared)) = context {
                 let selectors = self.register_index_slots(function, shared, &slice);
                 if !selectors.is_empty() {
@@ -991,6 +994,10 @@ impl<B: BV> FunctionRegions<B> {
                         }),
                     ) {
                         for (slot, ty, registers) in selectors {
+                            if slice.writes.contains(&slot) {
+                                register_counters.insert(slot, registers);
+                                continue;
+                            }
                             sites.push(Site {
                                 normal_exit: None,
                                 head,
@@ -1068,7 +1075,14 @@ impl<B: BV> FunctionRegions<B> {
                                     Some((name, ty))
                                 })
                                 .collect::<Option<Vec<_>>>()?;
-                            let iterations = entry_iterations(&entry, comparison, &latches, &slots);
+                            // 若循环下标选择寄存器，保留各个起点，使内层写回可沿用具体槽号。
+                            let iterations = entry_iterations(&entry, comparison, &latches, &slots).map(|mut shape| {
+                                if let Some(&count) = register_counters.get(&shape.index) {
+                                    positioned_banks.insert(head, count);
+                                    shape.indexed = true;
+                                }
+                                shape
+                            });
                             Some((Source::Entry { pc: head, slots: slots.into(), iterations }, None))
                         })
                         .or(legacy)
@@ -1145,6 +1159,13 @@ impl<B: BV> FunctionRegions<B> {
                 }
             }
         }
+        // 位置已按入口分片时，位宽恰好覆盖整组的基址交给既有的符号寄存器读写。
+        // 原始 R/W 仍检查索引、记录事件并处理不相容的寄存器值。
+        sites.retain(|site| {
+            !matches!((&site.source, &site.ty),
+            (Source::RegisterIndex { registers, .. }, Some(Ty::Bits(width)))
+            if positioned_banks.get(&site.head) == Some(registers) && 1usize.checked_shl(*width) == Some(*registers))
+        });
         sites.into()
     }
 }

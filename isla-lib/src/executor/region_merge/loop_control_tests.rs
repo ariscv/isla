@@ -253,6 +253,7 @@ pub(super) fn segment_boundary_frame(flag: Sym) -> LocalFrame<'static, B64> {
             info,
             comparison: 0,
             iterations: None,
+            optional: 0,
             index: None,
         }),
         pending_branch: None,
@@ -410,7 +411,7 @@ fn iteration_groups_keep_only_varying_control_bits() {
             choices: HashMap::from([(selector, false)]),
         },
     ];
-    let shape = EntryIterations { index, end, step: None };
+    let shape = EntryIterations { index, end, step: None, indexed: false };
     let (target, groups) = group_entry_iterations(&shape, &frame, names, &combinations).unwrap();
     assert_eq!(groups.len(), 1);
     let shared = SharedState::empty(crate::ir::Symtab::new());
@@ -472,7 +473,7 @@ fn equal_iteration_group_preserves_every_guard_at_logarithmic_depth() {
             choices: HashMap::new(),
         })
         .collect();
-    let shape = EntryIterations { index, end, step: None };
+    let shape = EntryIterations { index, end, step: None, indexed: false };
     let (_, groups) = group_entry_iterations(&shape, &frame, [index, end].into(), &combinations).unwrap();
     assert_eq!(groups.len(), 1);
     let mut leaves = Vec::new();
@@ -486,4 +487,72 @@ fn equal_iteration_group_preserves_every_guard_at_logarithmic_depth() {
         }
     }
     assert_eq!(leaves, (0..65).collect::<Vec<_>>());
+}
+#[test]
+fn indexed_iterations_share_prefix_for_each_concrete_start() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let guard = solver.declare_const(smtlib::Ty::Bool, info);
+    let frame = segment_boundary_frame(guard);
+    let index = Name::from_u32(101);
+    let end = Name::from_u32(102);
+    let mut frame = frame;
+    let a = solver.declare_bitvector(64, info);
+    let b = solver.declare_bitvector(64, info);
+    frame.vars_mut().insert(index, UVal::Init(Val::Symbolic(a)));
+    frame.vars_mut().insert(end, UVal::Init(Val::Symbolic(b)));
+    let mut combinations = Vec::new();
+    for i in 0..3 {
+        for j in -1..3 {
+            combinations.push(Candidate {
+                value: Val::Vector(vec![Val::I64(i), Val::I64(j)]),
+                guard: and(
+                    Eq(Box::new(Var(a)), Box::new(crate::primop_util::smt_i64(i))),
+                    Eq(Box::new(Var(b)), Box::new(crate::primop_util::smt_i64(j))),
+                ),
+                choices: HashMap::new(),
+            });
+        }
+    }
+    let shape = EntryIterations { index, end, step: None, indexed: true };
+    let (target, groups) = group_entry_iterations(&shape, &frame, [index, end].into(), &combinations).unwrap();
+    assert_eq!(groups.len(), 4, "全部零轮和三个起点各执行一次");
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let tx = solver.start_transaction();
+    for (part, g) in groups.iter().enumerate() {
+        let mut arm = frame.clone();
+        for i in 0..3 {
+            for j in -1..3 {
+                let k = if i > j { 0 } else { i as usize + 1 };
+                let chosen = &combinations[(i * 4 + j + 1) as usize].guard;
+                let violation = if k == part { Not(Box::new(g.guard.clone())) } else { g.guard.clone() };
+                assert_eq!(solver.check_sat_with(&and(chosen.clone(), violation), info), SmtResult::Unsat);
+            }
+        }
+        arm.loop_control_retry = Some(Retry {
+            function: arm.function_name,
+            pc: arm.pc,
+            depth: arm.backtrace.len(),
+            target: target.clone(),
+            info,
+            candidates: Candidates::Finite { values: groups.clone().into(), range: part..part + 1 },
+            shared: None,
+            segment_widths: Arc::from([]),
+        });
+        resume(&mut arm, &mut solver, &shared).unwrap();
+        if part == 0 {
+            assert_eq!(iteration_jump(&mut arm), Some(true));
+            continue;
+        }
+        let start = part as i64 - 1;
+        assert!(matches!(arm.vars().get(&index),Some(UVal::Init(Val::I64(actual))) if *actual==start));
+        assert_eq!(iteration_jump(&mut arm), Some(false));
+        for _ in (start + 1)..3 {
+            assert_eq!(iteration_jump(&mut arm), None);
+        }
+        assert_eq!(iteration_jump(&mut arm), Some(true));
+    }
+    solver.rollback_transaction(tx);
 }
