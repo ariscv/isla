@@ -595,6 +595,10 @@ impl DefAttrs {
         DefAttrs { attrs: self.attrs | 2 }
     }
 
+    fn is_sail_bitvector(self) -> bool {
+        self.attrs & 2 != 0
+    }
+
     fn join_choice(self) -> Self {
         Self { attrs: self.attrs | 8 }
     }
@@ -3466,9 +3470,25 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }).unwrap()
     }
 
-    /// 取零扩展新增的高位时，不必先把整个绑定展开成 concat。
+    /// 构造外层选择式或提取零扩展高位时，可直接引用尚未化简的绑定。
     /// 只在构造定义时使用，公开的结构读取和臂重放仍保留原来的 AST。
     fn definition_ast(&self, exp: &Exp<Sym>) -> Ast<'ctx> {
+        if let Exp::Ite(guard, left, right) = exp {
+            if self.def_attrs.is_sail_bitvector() && !self.replaying_arm_entry && self.ctx.has_unbounded_rewriting() {
+                // 外层只保存位向量分支。首次读取整个数据值时再一起化简嵌套选择链。
+                let data = |exp: &Exp<Sym>| {
+                    if let Exp::Var(sym) = exp {
+                        let current = self.decls[sym].current_ast();
+                        if current.rewrite_kind(DeclKind::ITE) {
+                            return current;
+                        }
+                    }
+                    self.translate_exp(exp)
+                };
+                let ast = self.translate_exp(guard).ite(&data(left), &data(right));
+                return rewrite::apply(ast, self.ctx.solver_options.bv_rewrite);
+            }
+        }
         if let Exp::Extract(hi, lo, operand) = exp {
             if let Exp::Var(sym) = operand.as_ref() {
                 if !self.replaying_arm_entry && self.ctx.has_unbounded_rewriting() {
@@ -3571,7 +3591,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 self.performance_info.add_var_node(*v, info);
                 let fd = FuncDecl::new(self.ctx, *v, &self.enums, &[], ty, &self.symbol_namer);
                 self.bind_constant(*v, ConstBinding::new(Ast::mk_constant(&fd), false, false));
-                if self.def_attrs.attrs & 2 != 0 {
+                if self.def_attrs.is_sail_bitvector() {
                     self.tag_bitvector(*v);
                 }
             }
@@ -3619,7 +3639,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 binding.join_choice = choice;
                 binding.join_guard = guard;
                 self.bind_constant(*v, binding);
-                if self.def_attrs.attrs & 2 != 0 {
+                if self.def_attrs.is_sail_bitvector() {
                     self.tag_bitvector(*v);
                 }
             }

@@ -274,6 +274,31 @@ fn program_call_simplification_cost() {
 }
 
 #[test]
+fn data_choice_construction_defers_nested_native_simplification() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let base = solver.declare_bitvector(64, loc);
+    let data = solver.declare_bitvector(64, loc);
+    let mut tail = base;
+    let mut expected = solver.translate_exp(&Exp::Var(base));
+    let payload = solver.translate_exp(&Exp::Var(data));
+    let before = AST_SIMPLIFY_CALLS.get();
+    for _ in 0..32 {
+        let guard = solver.declare_const(Ty::Bool, loc);
+        expected = solver.translate_exp(&Exp::Var(guard)).ite(&payload, &expected);
+        tail = solver.define_bitvector(
+            Exp::Ite(Box::new(Exp::Var(guard)), Box::new(Exp::Var(data)), Box::new(Exp::Var(tail))),
+            loc,
+        );
+    }
+    let calls = AST_SIMPLIFY_CALLS.get() - before;
+    equivalent(&ctx, &solver.translate_exp(&Exp::Var(tail)), &expected);
+    assert!(calls <= 1, "构建选择链触发了 {calls} 次原生化简");
+}
+
+#[test]
 fn first_read_reuses_terminal_choices_and_preserves_native_results() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
