@@ -143,6 +143,11 @@ def build(scenario, directory, args):
     link = directory / "scenario.sail"
     link.unlink(missing_ok=True)
     link.symlink_to(scenario.resolve())
+    # 场景按相对路径引用同目录的 .inc 公共片段。
+    for shared in scenario.resolve().parent.glob("*.inc"):
+        linked = directory / shared.name
+        linked.unlink(missing_ok=True)
+        linked.symlink_to(shared)
     (directory / "entry.sail").write_text(wrapper(source), encoding="utf-8")
     argv = ["sail", "-plugin", str(args.plugin), "-isla"]
     for name in PRESERVE:
