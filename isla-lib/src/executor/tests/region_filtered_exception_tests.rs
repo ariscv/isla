@@ -163,6 +163,36 @@ fn region_filtered_exception_empty_and_unmatched_deliver_the_exception() {
     }
 }
 
+fn check_query_counts(merge: bool) {
+    let run = |throws: bool| {
+        let mut fixture = Fixture::new(FILTERED, false, false);
+        if !throws {
+            let leaf = fixture.shared.symtab.lookup("zthrow_leaf");
+            let (_, _, body) = fixture.shared.functions.get_mut(&leaf).unwrap();
+            let mut replacement = body.to_vec();
+            replacement[3] = Instr::Exit(ExitCause::MatchFailure, info());
+            *body = Box::leak(replacement.into_boxed_slice());
+        }
+        let mut limits = fixture.limits(merge, &[FILTERED]);
+        limits.filter_match_failures = true;
+        let before = crate::smt::test_query_count();
+        let paths = paths_with_state(fixture.program.clone(), &fixture.shared, 1, limits, Memory::new(), |_| ());
+        let queries = crate::smt::test_query_count() - before;
+        assert_eq!(paths.len(), 1);
+        assert!(matches!(paths[0].value, Val::Bool(true)));
+        assert!(paths[0].exception.is_none());
+        assert_eq!(fixture.writes_after_throw(&paths[0]), 0);
+        assert_eq!(
+            paths[0].records.iter().filter(|record| record.outcome == RegionRecordOutcome::Merged).count(),
+            usize::from(merge)
+        );
+        fixture.shared.execution_stats.print(&fixture.shared);
+        queries
+    };
+    assert_eq!(run(false), 3, "同构 IR 的查询次数");
+    assert_eq!(run(true), 3, "过滤异常的查询次数应与同构 IR 完全一致");
+}
+
 fn check_region(strategy: Strategy) {
     for (nested, both, global) in
         [(false, false, true), (true, false, true), (false, true, true), (false, false, false)]
@@ -264,6 +294,8 @@ fn region_filtered_exception_deferred_and_immediate() {
         let deferred = actual.contains(&"--include-ignored".to_string());
         RegionOptions { defer_exit_check: deferred, ..Default::default() }.configure();
         stats::merge_diagnostics::configure("detail").unwrap();
+        check_query_counts(false);
+        check_query_counts(true);
         for strategy in strategies() {
             check_region(strategy);
             if deferred {
