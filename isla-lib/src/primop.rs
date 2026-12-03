@@ -64,6 +64,7 @@ mod stable_pack;
 pub(crate) mod sym_bits;
 pub(crate) mod text;
 mod vector_bits;
+pub(crate) use vector_bits::lookup_bits;
 pub(crate) mod vector_prefix;
 
 #[cfg(test)]

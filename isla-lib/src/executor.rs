@@ -450,11 +450,22 @@ fn read_register_from_vector<'ir, B: BV>(
             if let Some(access) = &mut local_state.speculative_access {
                 access.record_read(regs[0], Vec::new(), &chain, true, solver)?;
             }
+            // 全域同宽的位向量可按下标位共用守卫。延迟寄存器仍按实际读取顺序处理。
+            let width = |value: &Val<B>| match value {
+                Val::Bits(bits) => Some(bits.len()),
+                Val::Symbolic(sym) if solver.is_sail_bitvector(*sym) => solver.length(*sym),
+                _ => None,
+            };
+            let balanced = regs.len().is_power_of_two()
+                && width(&chain).is_some_and(|bits| {
+                    bits > 0
+                        && regs.iter().all(|reg| {
+                            !local_state.regs.is_relaxed(*reg)
+                                && local_state.regs.get_last_if_initialized(*reg).and_then(width) == Some(bits)
+                        })
+                });
             let mut reg_values = vec![chain.clone()];
             for (j, reg) in regs[1..].iter().enumerate() {
-                let choice = solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
-                    solver.define_const(Eq(Box::new(Var(i)), Box::new(Bits64(B64::new((j + 1) as u64, rib)))), info)
-                });
                 let value = read_register(
                     &mut local_state.regs,
                     local_state.speculative_access.as_ref(),
@@ -470,6 +481,12 @@ fn read_register_from_vector<'ir, B: BV>(
                     access.record_read(*reg, Vec::new(), &value, true, solver)?;
                 }
                 reg_values.push(value.clone());
+                if balanced {
+                    continue;
+                }
+                let choice = solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
+                    solver.define_const(Eq(Box::new(Var(i)), Box::new(Bits64(B64::new((j + 1) as u64, rib)))), info)
+                });
                 chain = match solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
                     build_vector_ite(choice, &value, &chain, solver, info)
                 }) {
@@ -491,6 +508,11 @@ fn read_register_from_vector<'ir, B: BV>(
                     }
                     Err(error) => return Err(error),
                 }
+            }
+            if balanced {
+                chain = solver.with_def_attrs(DefAttrs::uninteresting(), |solver| {
+                    primop::lookup_bits(Val::Symbolic(i), Val::Vector(reg_values.clone()), solver, info)
+                })?;
             }
             if local_state.speculative_access.is_some() {
                 return Ok(chain);

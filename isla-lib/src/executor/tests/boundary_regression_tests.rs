@@ -249,6 +249,53 @@ fn 空切片在末尾更新必须保持原值而超长更新必须拒绝() {
 }
 
 #[test]
+fn complete_register_table_reads_with_one_guard_per_index_bit() {
+    use smtlib::Exp::{And, Eq, Neq, Var};
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let regs: Vec<_> = (900..932).map(test_name).collect();
+    let shared = empty_shared_state();
+    let mut frame = make_frame(vec![Instr::End]);
+    let words: Vec<_> = regs
+        .iter()
+        .map(|&reg| {
+            let data = solver.declare_bitvector(64, info());
+            frame.regs_mut().insert(reg, false, UVal::Init(Val::Symbolic(data)));
+            data
+        })
+        .collect();
+    let index = solver.declare_bitvector(5, info());
+    let val = read_register_from_vector(
+        Val::Symbolic(index),
+        Val::Vector(regs.iter().copied().map(Val::Ref).collect()),
+        Arc::make_mut(&mut frame.local_state),
+        &shared,
+        &mut solver,
+        info(),
+    )
+    .unwrap();
+    let comparisons = solver
+        .trace()
+        .to_vec()
+        .iter()
+        .filter(|evt| matches!(evt, Event::Smt(crate::smt::smtlib::Def::DefineConst(_, Eq(..)), ..)))
+        .count();
+    let value = smt_value(&val, info()).unwrap();
+    for (i, data) in words.into_iter().enumerate() {
+        let selected = Eq(Box::new(Var(index)), Box::new(smtlib::bits64(i as u64, 5)));
+        assert_eq!(
+            solver.check_sat_with(
+                &And(Box::new(selected), Box::new(Neq(Box::new(value.clone()), Box::new(Var(data))))),
+                info()
+            ),
+            SmtResult::Unsat
+        );
+    }
+    assert_eq!(comparisons, 5, "32 槽读取应共用五个下标位守卫");
+}
+
+#[test]
 fn register_vector_write_proves_zero_extended_index_without_query() {
     use smtlib::Exp::{Eq, SignExtend, Var, ZeroExtend};
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
