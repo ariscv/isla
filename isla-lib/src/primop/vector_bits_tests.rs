@@ -315,7 +315,7 @@ fn vector_stable_pack_maximum_shape_and_tail() -> Result<(), ExecError> {
         panic!("pack必须返回vector")
     };
     let cp = crate::smt::checkpoint(&mut solver);
-    assert!(cp.trace().as_ref().unwrap().to_vec().len() < 12 * n as usize + 10, "最大构造的定义数量应为线性");
+    assert_eq!(cp.trace().as_ref().unwrap().to_vec().len(), 896, "128 路构造在检查点保留的求解器事件数");
     for mask in [0u128, u128::MAX, 1u128 << 127, 0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa] {
         let tx = solver.start_transaction();
         let bits = B129::from_str(&format!("#b{mask:0128b}")).unwrap();
