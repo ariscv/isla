@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/terminals/direct-arm-exit.sail

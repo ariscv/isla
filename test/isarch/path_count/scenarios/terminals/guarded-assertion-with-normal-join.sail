@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/terminals/guarded-assertion-with-normal-join.sail

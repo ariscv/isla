@@ -1780,8 +1780,13 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
             &cache.stages,
         );
         super::path_cache::restore_target(&loaded.manifest, target);
-        let summary = loaded.filter_model_exceptions(&samples.filter_model_exceptions, shared_state);
+        let mut summary = loaded.filter_model_exceptions(&samples.filter_model_exceptions, shared_state);
         summary.print_model_exception_filter();
+        // 路径计数只读缓存里的守卫记录，不重放求解器。
+        for path in &loaded.paths {
+            summary.path_count.add_path(path.records.iter());
+        }
+        eprintln!("[PATH_COUNT] {}", summary.path_count.json());
         if samples.fuzz.is_none()
             && samples.path_cache.recompute_facts
             && isla_lib::executor::program_control::reason().is_none()
@@ -1821,7 +1826,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                 samples.resident_fast,
                 samples.resident_batch_size,
             );
-        } else {
+        } else if samples.writer.is_some() || samples.checker.is_some() {
             let mut config = Config::new();
             if judge_candidates {
                 config.solver_options = Default::default();
@@ -2078,6 +2083,16 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                     ));
                     return;
                 }
+            }
+            // 每个终态路径计一次，含 exit、异常与断言失败；死路径和挂起路径不是终态。
+            match &exec_result {
+                Ok((Run::Dead | Run::Suspended, _)) => (),
+                Ok((_, frame)) | Err((_, frame)) => collected
+                    .lock()
+                    .expect("solve collector mutex poisoned")
+                    .summary
+                    .path_count
+                    .add_path(frame.region_merge_records().iter()),
             }
             if let Err((error, frame)) = &exec_result {
                 if frame.arm_error().is_some() {

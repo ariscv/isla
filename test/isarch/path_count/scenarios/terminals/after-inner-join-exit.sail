@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/terminals/after-inner-join-exit.sail

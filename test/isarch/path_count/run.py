@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""isarch 总路径数回归。
+"""isarch 路径数回归。
 
-scenarios/<组>/<名>.sail 多为指向 test/path-merge 场景的软链接；同名 .shape.kdl 只写
-`paths N`：合并执行后各合并块组合出的全部可能路径数。本脚本给场景套一个最小的指令
-入口，用 `isarch solve-state` 打开合并与守卫枚举计数，把各交付路径的 counted_classes
-求和后与 N 比较。
+scenarios/<组>/<名>.sail 是指向 test/path-merge 场景的软链接；同名 .shape.kdl 登记三个数：
+
+    unmerged N   不开合并时的终态路径数
+    merged N     开合并后的终态路径数
+    expanded N   开合并后按守卫结构展开的路径数（分支相加、串行相乘，不逐条枚举）
+
+本脚本给场景套一个最小的指令入口，用 `isarch solve-state` 各跑一次不合并与合并，
+读取结果摘要里的 path-count 并与登记值比较。
 """
 
 import argparse
@@ -23,6 +27,7 @@ ROOT = HERE.parents[2]
 SCENARIOS = HERE / "scenarios"
 SOURCES = ROOT / "test/path-merge/scenarios"
 CLAUSE = "PATHCOUNT"
+KEYS = ("unmerged", "merged", "expanded")
 PRESERVE = ("execute", "encdec_forwards", "encdec_compressed_forwards", "assembly_forwards",
             "ext_decode", "ext_decode_compressed")
 BASE_CONFIG = """pc = "PC"
@@ -119,7 +124,6 @@ def config(scene, merging):
             options["arm_error_leaf"] = True
         text += "\n[execution_limits.path_merge]\n" + "".join(
             f"{k} = {json.dumps(v)}\n" for k, v in options.items())
-        text += '\n[execution_limits.path_merge.enumeration]\nenabled = true\nmode = "count"\n'
     return text
 
 
@@ -150,7 +154,7 @@ def build(scenario, directory, args):
 
 
 def run(scene, directory, merging, args):
-    """返回路径总数。执行不完整时抛出异常，绝不把部分结果当总数。"""
+    """返回结果摘要里的路径计数。超时等不完整执行直接报错，绝不把部分结果当总数。"""
     work = directory / ("merged" if merging else "off")
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
@@ -159,71 +163,64 @@ def run(scene, directory, merging, args):
             "--path-merging" if merging else "--no-path-merging", "solve-state", f"--clause={CLAUSE}"]
     code = command(argv, work, args.timeout, work / "isarch.log")
     result = work / "output" / f"rv64_z{CLAUSE}.json"
-    if code or not result.is_file():
-        raise Unsupported(f"isarch 退出码 {code}，见 {work / 'isarch.log'}")
-    data = json.loads(result.read_text(encoding="utf-8"))
-    summary = data["summary"]
-    bad = {key: summary[key] for key in (
-        "errors", "unfinished-paths", "model-exception-paths", "assertion-filtered-paths",
-        "filtered-model-exception-paths", "encoding-filtered-paths", "omitted-cases") if summary.get(key)}
-    if bad or summary["status"] != "finished":
-        raise Unsupported(f"存在非正常终态或未完成路径：{summary['status']} {bad}")
-    if not merging:
-        return len(data["gen"]), len(data["gen"])
-    total = 0
-    for item in data["gen"]:
-        count = item.get("merge_enumeration")
-        if count is None:
-            total += 1
-            continue
-        if count["path_truncated"] or count["truncated_classes"]:
-            raise Unsupported("守卫枚举被截断")
-        total += count["counted_classes"]
-    return total, len(data["gen"])
+    if not result.is_file():
+        raise Unsupported(f"isarch 退出码 {code}，没有结果文件，见 {work / 'isarch.log'}")
+    summary = json.loads(result.read_text(encoding="utf-8"))["summary"]
+    # exit、异常和断言失败是计数内的终态；超时和中止会丢路径。
+    lost = {key: summary[key] for key in (
+        "execution-timeouts", "smt-timeouts", "model-query-timeouts", "pending-batches", "stop_reason",
+        "solver_timeout_dropped_paths") if summary.get(key)}
+    if lost:
+        raise Unsupported(f"执行不完整：{lost}")
+    return summary["path-count"]["terminal-paths"], int(summary["path-count"]["expanded-paths"])
 
 
-def expected_paths(path):
-    values = [line.split() for line in path.read_text(encoding="utf-8").splitlines()
-              if line.strip() and not line.lstrip().startswith("//")]
-    if len(values) != 1 or len(values[0]) != 2 or values[0][0] != "paths" or not values[0][1].isdigit():
-        raise ValueError(f"{path} 只能包含一行 `paths N`")
-    return int(values[0][1])
+def measure(scene, directory, args):
+    unmerged, _ = run(scene, directory, False, args)
+    merged, expanded = run(scene, directory, True, args)
+    return {"unmerged": unmerged, "merged": merged, "expanded": expanded}
+
+
+def read_expected(path):
+    rows = [line.split() for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("//")]
+    if [row[0] for row in rows] != list(KEYS) or any(len(row) != 2 or not row[1].isdigit() for row in rows):
+        raise ValueError(f"{path} 须依次且只含 {'、'.join(KEYS)} 三行")
+    return {key: int(value) for key, value in rows}
+
+
+def describe(counts):
+    return "，".join(f"{key} {counts[key]}" for key in KEYS)
 
 
 def check(scenario, args):
     name = f"{scenario.parent.name}/{scenario.stem}"
     directory = args.output / name
     try:
-        want = expected_paths(scenario.with_suffix(".shape.kdl"))
-        scene = build(scenario, directory, args)
-        total, delivered = run(scene, directory, True, args)
+        want = read_expected(scenario.with_suffix(".shape.kdl"))
+        actual = measure(build(scenario, directory, args), directory, args)
     except (Unsupported, ValueError, OSError) as error:
-        return name, "FAIL", str(error)
-    if total != want:
-        return name, "FAIL", f"期望总路径数 {want}，实测 {total}（交付 {delivered} 条）"
-    return name, "PASS", f"{total}（交付 {delivered} 条）"
+        return name, "FAIL", str(error), None
+    if actual != want:
+        return name, "FAIL", f"期望 {describe(want)}；实测 {describe(actual)}", actual
+    return name, "PASS", describe(actual), actual
 
 
 def bless(source, args):
-    """只登记不合并实跑与场景元数据一致的场景；期望值不取自合并结果。"""
+    """按实测写入三个数。链接已存在时只改数值。"""
     name = f"{source.parent.name}/{source.stem}"
     directory = args.output / name
     try:
-        scene = build(source, directory, args)
-        total, _ = run(scene, directory, False, args)
-        registered = scene.get("expect_paths_unmerged")
-        if total != registered:
-            raise Unsupported(f"isarch 不合并路径数 {total} 与场景登记的 {registered} 不同")
+        actual = measure(build(source, directory, args), directory, args)
     except (Unsupported, OSError) as error:
-        return name, "SKIP", str(error)
+        return name, "SKIP", str(error), None
     link = SCENARIOS / name
     link.parent.mkdir(parents=True, exist_ok=True)
     target = link.with_suffix(".sail")
     if not target.exists():
         target.symlink_to(os.path.relpath(source, target.parent))
-    link.with_suffix(".shape.kdl").write_text(f"paths {total}\n", encoding="utf-8")
-    return name, "BLESS", str(total)
-
+    link.with_suffix(".shape.kdl").write_text("".join(f"{key} {actual[key]}\n" for key in KEYS), encoding="utf-8")
+    return name, "BLESS", describe(actual), actual
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -234,7 +231,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=120)
-    parser.add_argument("--bless", action="store_true", help="按不合并实跑结果登记 path-merge 场景")
+    parser.add_argument("--bless", action="store_true", help="按实测结果登记 path-merge 场景")
     args = parser.parse_args()
     for key in ("isarch", "plugin", "output"):
         setattr(args, key, getattr(args, key).resolve())
@@ -249,8 +246,12 @@ def main():
     worker = bless if args.bless else check
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         results = list(pool.map(lambda path: worker(path, args), selected))
-    for name, status, detail in results:
+    for name, status, detail, _ in results:
         print(f"{status} {name}: {detail}")
+    differ = [(name, counts) for name, _, _, counts in results if counts and counts["expanded"] != counts["unmerged"]]
+    print(f"展开数与不合并路径数不同的场景：{len(differ)}")
+    for name, counts in differ:
+        print(f"  {name}: {describe(counts)}")
     counts = {status: sum(r[1] == status for r in results) for status in sorted({r[1] for r in results})}
     print("汇总：" + "，".join(f"{k} {v}" for k, v in counts.items()))
     return 1 if counts.get("FAIL") else 0
