@@ -3,11 +3,14 @@
 from collections import defaultdict
 from dataclasses import dataclass, field
 from functools import cache
+from hashlib import sha256
 from itertools import product
 import json
 import re
 
 import ckdl
+
+from smt_depth import IteDepth
 
 
 class ShapeError(ValueError):
@@ -113,9 +116,13 @@ def structure(nodes, observe):
                   f"{context} 的终态或位置无效")
             fact_keys = set()
             for fact in node.children:
-                check(fact.kind in FACTS and not fact.children and not fact.props and
+                check(fact.kind in FACTS and not fact.children and
                       len(fact.args) == (2 if fact.kind == "reg" else 1) and all(fact.args),
                       f"{context} 的事实无效 {fact.kind}")
+                if fact.props:
+                    check(fact.kind == "reg" and len(fact.props) == 1 and fact.props[0][0] == "ite-depth"
+                          and re.fullmatch(r"[0-9]+", fact.props[0][1]),
+                          f'{context} 的 {fact.kind} 只允许 reg 使用 ite-depth="非负十进制整数"')
                 name = fact.args[0] if fact.kind == "reg" else None
                 check(name is None or name in observe, f"{context} 的寄存器 {name} 没有登记 observe")
                 key = fact.kind, name
@@ -259,7 +266,7 @@ class InputGuards:
 
 
 class Comparison:
-    def __init__(self, inputs, domain, seconds, replay, query, equivalence):
+    def __init__(self, inputs, domain, seconds, replay, query, equivalence, *, output_dir=None):
         self.names = tuple(inputs)
         self.base = "\n".join(f"(declare-const {name} (_ BitVec {width}))" for name, width in inputs.items())
         whole = product(*(range(1 << width) for width in inputs.values()))
@@ -269,6 +276,7 @@ class Comparison:
         self.replay = replay
         self.query = query
         self.equivalence = equivalence
+        self.output_dir = output_dir
 
     def difference(self, expected, actual, within):
         if expected == actual:
@@ -336,6 +344,26 @@ class Comparison:
                 witness = self.leaf_witness(evidence.smtlib, predicate, values)
                 raise ShapeError(f"{context} > {' '.join(key)} 期望 {expected_facts[key]}，"
                                  f"实际 {actual_facts[key]}，反例 {witness}")
+
+        depth_facts = [fact for fact in expected.children if fact.props]
+        if depth_facts:
+            measures = IteDepth(evidence.smtlib, (term for key, term in actual_facts.items() if key != guard))
+            for fact in depth_facts:
+                name = fact.args[0]
+                wanted = fact.property("ite-depth")
+                term = actual_facts["reg", name]
+                depth, definitions = measures.measure(term)
+                if str(depth) == (wanted.lstrip("0") or "0"):
+                    continue
+                description = measures.describe(term, definitions)
+                if len(description) > 2000:
+                    assert self.output_dir is not None, "长 SMT-LIB 项须有场景输出目录"
+                    digest = sha256(description.encode("utf-8")).hexdigest()[:16]
+                    path = self.output_dir / f"ite-depth-{digest}.txt"
+                    path.write_text(description + "\n", encoding="utf-8")
+                    description = f"{description[:2000]}…（全文见 {path}）"
+                raise ShapeError(f"{context} > reg {name} 期望层数 {wanted}，实际层数 {depth}，"
+                                 f"层数不符，需查原因。实际项及其绑定\n{description}")
 
     def compare_blocks(self, expected, actual, context, within):
         for left, right in zip(expected, actual):

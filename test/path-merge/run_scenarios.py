@@ -1472,7 +1472,7 @@ def verify_shapes(scene, source, directory, records, seconds, bless):
         return
 
     domain = sorted(set(input_domain(scene)) - set(map(tuple, scene["excluded_inputs"])))
-    comparison = Comparison(scene["inputs"], domain, seconds, replay, query, equivalence)
+    comparison = Comparison(scene["inputs"], domain, seconds, replay, query, equivalence, output_dir=directory)
     generated = {}
     for key, cell in cells.items():
         width, profile, mode = key

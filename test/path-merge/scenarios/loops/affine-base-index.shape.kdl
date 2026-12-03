@@ -1,0 +1,37 @@
+shape affine-base-index
+observe C0 C1 C2 C3 C4 C5 C6 C7
+
+mode off {
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg C0 "(ite (= path_n #b0) #x00 #x10)"
+        reg C1 "(ite (= path_n #b0) #x01 #x11)"
+        reg C2 "(ite (= path_n #b0) #x02 #x12)"
+        reg C3 "(ite (= path_n #b0) #x03 #x13)"
+        reg C4 "(ite (= path_n #b1) #x00 #x14)"
+        reg C5 "(ite (= path_n #b1) #x01 #x15)"
+        reg C6 "(ite (= path_n #b1) #x02 #x16)"
+        reg C7 "(ite (= path_n #b1) #x03 #x17)"
+    }
+}
+
+mode merged {
+    fork choose-foreach-i at="write_cfg:35" {
+        arm "(= path_n #b0)"
+        arm "(= path_n #b1)"
+    }
+    join resume-foreach-i at="write_cfg:35"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg C0 "(ite (= path_n #b0) #x00 #x10)" ite-depth="1"
+        reg C1 "(ite (= path_n #b0) #x01 #x11)" ite-depth="1"
+        reg C2 "(ite (= path_n #b0) #x02 #x12)" ite-depth="1"
+        reg C3 "(ite (= path_n #b0) #x03 #x13)" ite-depth="1"
+        reg C4 "(ite (= path_n #b1) #x00 #x14)" ite-depth="1"
+        reg C5 "(ite (= path_n #b1) #x01 #x15)" ite-depth="1"
+        reg C6 "(ite (= path_n #b1) #x02 #x16)" ite-depth="1"
+        reg C7 "(ite (= path_n #b1) #x03 #x17)" ite-depth="1"
+    }
+}

@@ -126,7 +126,11 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 - `leaf` 位于所在序列末尾，写 `kind` 和 `guard`，正常出口再写 `return`。`observe` 须列全场景登记的观测寄存器，叶子须为该交付路径上存在的每个观测寄存器写一个 `reg`。
 - 有 Sail 位置的节点写 `at="函数:行"`，在该行的注释中登记相应的 `@fork`、`@join`、`@ret`、`@throw` 或 `@leaf` 标签。同一行有多个位置时按执行顺序列出标签。函数出口用 `函数:end`，生成的无源码位置用 `函数:#n`。
 
-运行器通过 Z3 匹配臂条件。叶子值与原始符号项比较，要求在交付守卫下对所有自由符号都等价。叶子守卫双向核对，反向覆盖包括声明位宽内的每个输入。`unknown` 或超时会导致失败，发现不等价时报告节点路径及反例。用如下命令生成指定场景的初稿，初稿通过已有语义检查、探针和叶子证明后才写出。
+运行器通过 Z3 匹配臂条件。叶子值与原始符号项比较，要求在交付守卫下对所有自由符号都等价。叶子守卫双向核对，反向覆盖包括声明位宽内的每个输入。`unknown` 或超时会导致失败，发现不等价时报告节点路径及反例。
+
+`reg` 可选填 `ite-depth="1"`，属性值为双引号内的非负十进制整数。层数从值等价检查使用的同一个原始符号项计算。展开 property 导出的观测别名、`define-const`、零参 `define-fun` 和 `let`，不调用 Z3。对 `ite` 取条件、真臂和假臂的最大层数再加一，其他应用取子项的最大层数，变量和常量为零。共享绑定只计算一次。值等价与层数相等都通过时，该事实才通过。层数不等即 FAIL，需查明原因，层数的增减本身不预设含义。
+
+用如下命令生成指定场景的初稿，初稿通过已有语义检查、探针和叶子证明后才写出。
 
 ```sh
 .tmp/venv/bin/python test/path-merge/run_scenarios.py --bitvector both --bless nested-diamond
@@ -204,6 +208,7 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 | [same-register-diff-value](scenarios/effects/same-register-diff-value.sail) | 状态与事件 | 应合并 | 同一寄存器接收两种值 |
 | [short-circuited-reserved-call](scenarios/effects/short-circuited-reserved-call.sail) | 状态与事件 | 应合并 | 具体为假的条件短路掉有状态原语 |
 | [write-call](scenarios/effects/write-call.sail) | 状态与事件 | 应合并 | 臂内调用写寄存器函数 |
+| [affine-base-index](scenarios/loops/affine-base-index.sail) | 循环 | 按探针和形状 | 观察仿射下标写回后的寄存器值和 ITE 层数 |
 | [bounded-early-exit](scenarios/loops/bounded-early-exit.sail) | 循环 | 应合并 | 三级上界、按数据提前退出（pt_walk 形状）：不拆、出口合并 |
 | [bounded-loop-common-tail](scenarios/loops/bounded-loop-common-tail.sail) | 循环 | 应合并 | 零至三次迭代之后执行公共尾段 |
 | [bounded-loop-writes-ram-prefix](scenarios/loops/bounded-loop-writes-ram-prefix.sail) | 循环 | 按探针和形状 | 有界循环改写 RAM 前缀 |
@@ -232,6 +237,8 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 | [same-control-diff-data](scenarios/loops/same-control-diff-data.sail) | 循环 | 应合并 | 四个 arm 控制结构相同、只差写入常量：合并成一条，不拆 |
 | [shared-flag-value-arms](scenarios/loops/shared-flag-value-arms.sail) | 循环 | 按探针和形状 | 多轮标志值共享上一轮结果 |
 | [shifted-bounds-share-iterations](scenarios/loops/shifted-bounds-share-iterations.sail) | 循环 | 应合并 | 相同轮数的不同起点共享一次展开 |
+| [slice-by-segment-count](scenarios/loops/slice-by-segment-count.sail) | 循环 | 应合并 | 按段数拆片，使用具体端点写入切片后汇合 |
+| [slot-select-start-split](scenarios/loops/slot-select-start-split.sail) | 循环 | 应合并 | 按具体起点拆片，片内逐槽加一后汇合 |
 | [split-count-then-remerge](scenarios/loops/split-count-then-remerge.sail) | 循环 | 部分合并 | 段数由地址低位决定：入口按段数拆开，出口再合并 |
 | [split-store-loop](scenarios/loops/split-store-loop.sail) | 循环 | 应合并 | 按地址低位拆成 1、2、4 次子写的循环 |
 | [unequal-loops](scenarios/loops/unequal-loops.sail) | 循环 | 应合并 | 两臂执行不同次数的有界循环 |

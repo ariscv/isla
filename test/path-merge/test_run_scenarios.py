@@ -166,6 +166,109 @@ mode merged {
                 self.assertEqual(result.status, "FAIL")
                 self.assertRegex(result.errors[0], f"{fact}.*反例.*variable")
 
+    def test_ite_depth_and_value_are_independent_leaf_checks(self):
+        one = "(ite (= x #b0) #b0 #b1)"
+        three = "(ite (= x #b0) #b0 (ite (= x #b1) #b1 (ite (= x #b0) #b0 #b1)))"
+        for expected, observed, term, value in (
+            (1, 3, three, "path_x"),
+            (3, 1, one, "path_x"),
+            (0, 1, "(ite (= x #b0) #b0 #b0)", "#b0"),
+        ):
+            with self.subTest(expected=expected, observed=observed):
+                result = self.verify_leaf(facts=f'reg out_value "{value}" ite-depth="{expected}";',
+                                          actual_registers={"out_value": "selected"},
+                                          constraints=f"(define-const selected (_ BitVec 1) {term})")
+                self.assertEqual(result.status, "FAIL")
+                self.assertRegex(result.errors[0], rf"diamond.*mode off > leaf done > reg out_value"
+                                 rf".*期望层数 {expected}.*实际层数 {observed}.*层数不符，需查原因")
+                self.assertIn(term, result.errors[0])
+        result = self.verify_leaf(facts='reg out_value "#b0" ite-depth="1";',
+                                  actual_registers={"out_value": one})
+        self.assertEqual(result.status, "FAIL")
+        self.assertRegex(result.errors[0], "reg out_value.*反例")
+
+    def test_ite_depth_expands_shared_bindings_and_counts_conditions(self):
+        constraints = (
+            "(define-const |shared bit| (_ BitVec 1) (ite free #b0 #b1))\n"
+            "(define-fun selected () (_ BitVec 1)\n"
+            "  (let ((arm |shared bit|))\n"
+            "    (ite (= arm #b0) #b0 #b0)))"
+        )
+        result = self.verify_leaf(facts='reg out_value "#b0" ite-depth="2";',
+                                  actual_registers={"out_value": "selected"}, constraints=constraints)
+        self.assertEqual((result.status, result.errors), ("PASS", []))
+        result = self.verify_leaf(facts='reg out_value "#b0" ite-depth="1";',
+                                  actual_registers={"out_value": "(bvxor |shared bit| |shared bit|)"},
+                                  constraints=constraints)
+        self.assertEqual((result.status, result.errors), ("PASS", []))
+
+    def test_ite_depth_uses_parallel_let_scope_and_global_definition_scope(self):
+        term = "(let ((shared #b0)) (let ((shared (ite free #b0 #b1)) (saved shared)) (bvxor saved alias)))"
+        result = self.verify_leaf(facts='reg out_value "#b0" ite-depth="0";',
+                                  actual_registers={"out_value": term},
+                                  constraints="(define-const shared (_ BitVec 1) #b0)\n"
+                                              "(define-fun alias () (_ BitVec 1) shared)")
+        self.assertEqual((result.status, result.errors), ("PASS", []))
+
+    def test_ite_depth_uses_the_property_observation_alias(self):
+        constraints = (
+            "(declare-fun k!0 () (_ BitVec 1))\n"
+            "(declare-fun k!1 () (_ BitVec 1))\n"
+            "(assert (= k!0 (ite (ite free true false) #b0 #b1)))\n"
+            "(assert (let ((a!1 (ite free #b0 #b0))) (= k!1 (ite (= k!0 #b0) a!1 a!1))))"
+        )
+        result = self.verify_leaf(facts='reg out_value "#b0" ite-depth="2";',
+                                  actual_registers={"out_value": "k!1"}, constraints=constraints)
+        self.assertEqual((result.status, result.errors), ("PASS", []))
+
+    def test_reg_without_ite_depth_skips_structure_check(self):
+        result = self.verify_leaf(actual_registers={"out_value": "(ite free #b0 #b0)"})
+        self.assertEqual((result.status, result.errors), ("PASS", []))
+
+    def test_ite_depth_property_validation_and_render_round_trip(self):
+        from shape_expectations import Shape, ShapeError, parse, render
+
+        prefix = ('shape diamond; observe out_value; mode off { '
+                  'leaf done kind=normal at="prop:end" { ')
+        for facts in (
+            'guard "true" ite-depth="0"; return "true";',
+            'guard "true"; return "true" ite-depth="0";',
+            'guard "true"; return "true"; reg out_value "#b0" other="0";',
+            'guard "true"; return "true"; reg out_value "#b0" ite-depth="x";',
+            'guard "true"; return "true"; reg out_value "#b0" ite-depth="-1";',
+            'guard "true"; return "true"; reg out_value "#b0" ite-depth=1;',
+        ):
+            with self.subTest(facts=facts), self.assertRaises(ShapeError):
+                parse(prefix + facts + " }; }", "diamond")
+        text = prefix + 'guard "true"; return "true"; reg out_value "#b0" ite-depth="01"; }; }'
+        modes, observe = parse(text, "diamond")
+        mode = render(Shape("mode", ("off",), children=modes["default", "off"]))
+        self.assertIn('ite-depth="01"', mode)
+        self.assertEqual(parse("shape diamond; observe out_value;\n" + mode, "diamond"), (modes, observe))
+
+    def test_ite_depth_long_term_is_saved_with_its_definitions(self):
+        from shape_expectations import Comparison, ShapeError, parse
+        from run_scenarios import equivalence, query, replay
+
+        modes, _ = parse('shape diamond; observe out_value; mode merged { '
+                         'leaf done kind=normal at="prop:end" { guard "true"; return "true"; '
+                         'reg out_value "#b0" ite-depth="0"; }; }', "diamond")
+        expected = modes["default", "merged"]
+        body = "(ite " + "(and " + "true " * 450 + "free) #b0 #b0)"
+        definition = f"(define-const selected (_ BitVec 1) {body})"
+        actual = self.symbolic_leaves(expected, "(declare-const free Bool)\n" + definition, [()])
+        leaf, = actual
+        observed = replace(leaf.children[-1], args=("out_value", "selected"), props=())
+        actual = (replace(leaf, children=(*leaf.children[:-1], observed)),)
+        with tempfile.TemporaryDirectory() as directory:
+            compare = Comparison({}, [()], 5, replay, query, equivalence, output_dir=Path(directory))
+            with self.assertRaisesRegex(ShapeError, "期望层数 0.*实际层数 1") as raised:
+                compare.check(expected, actual, "mode merged")
+            saved, = Path(directory).iterdir()
+            self.assertIn(str(saved), str(raised.exception))
+            self.assertNotIn(body, str(raised.exception))
+            self.assertEqual(saved.read_text(), definition + "\nselected\n")
+
     def test_leaf_requires_every_available_observed_register(self):
         result = self.verify_leaf(facts="")
         self.assertEqual(result.status, "FAIL")

@@ -1,0 +1,44 @@
+shape slice-by-segment-count
+observe out_value
+
+mode off {
+    fork choose-n-range at="gather:23" {
+        arm "(= path_addr #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_addr #b0)"
+                return "true"
+                reg out_value "#x0001"
+            }
+        }
+        arm "(= path_addr #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_addr #b1)"
+                return "true"
+                reg out_value "#x0201"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-n-range at="gather:23" {
+        arm "(= path_addr #b0)"
+        arm "(= path_addr #b1)"
+    }
+    join resume-r-x0000 at="gather:24"
+    fork choose-foreach-i at="gather:25" {
+        arm "(= path_addr #b0)"
+        arm "(= path_addr #b1)"
+    }
+    join resume-foreach-i at="gather:25"
+    fork choose-foreach-i-2 at="gather:25" {
+        arm "(= path_addr #b0)"
+        arm "(= path_addr #b1)"
+    }
+    join resume-foreach-i-2 at="gather:25"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_addr #b0) #x0001 #x0201)" ite-depth="1"
+    }
+}
