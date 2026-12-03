@@ -182,10 +182,14 @@ fn loop_back_edge_abbreviates_historical_register_read_guards() {
 
     let mut frame = segment_boundary_frame(flag);
     let access = cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap();
-    access.reads =
-        [register, Name::from_u32(102), Name::from_u32(103)].map(|name| (name, Vec::new(), Val::Bool(true))).into();
-    access.read_guards = vec![history.clone(), history.clone(), Bool(true)];
+    access.reads = [register, Name::from_u32(102), Name::from_u32(103)]
+        .map(|name| (name, Vec::new(), Val::Bool(true)))
+        .to_vec()
+        .into();
+    access.read_guards = vec![history.clone(), history.clone(), Bool(true)].into();
 
+    let saved = access.clone();
+    assert!(std::ptr::eq(saved.read_guards.as_ptr(), access.read_guards.as_ptr()), "分叉必须共享既有读取守卫");
     for commit in [false, true] {
         let mut frame = frame.clone();
         let root = solver.start_transaction();
@@ -197,9 +201,10 @@ fn loop_back_edge_abbreviates_historical_register_read_guards() {
             let reads = &mut cost::make_mut(&mut continued.local_state).speculative_access.as_mut().unwrap();
             let Var(alias) = reads.read_guards[0] else { panic!("继续帧必须引用缩写") };
             assert!(alias.as_u32() >= first_symbol, "继续帧仍直接展开上一段的读取条件");
-            assert_eq!(reads.read_guards, [Var(alias), Var(alias), Bool(true)]);
+            assert_eq!(reads.read_guards.as_slice(), [Var(alias), Var(alias), Bool(true)]);
             assert_eq!(reads.reads, earlier.reads);
-            assert_eq!(earlier.read_guards, [history.clone(), history.clone(), Bool(true)]);
+            assert!(std::ptr::eq(reads.reads.as_ptr(), earlier.reads.as_ptr()), "改写守卫必须保留原读取载荷");
+            assert_eq!(earlier.read_guards.as_slice(), [history.clone(), history.clone(), Bool(true)]);
             solver.defer_assertion(smtlib::Exp::Not(Box::new(choice(Var(alias)))), info);
             assert_eq!(solver.check_deferred_assertions(info), Some(SmtResult::Unsat));
             // 后续读取按同样的原始寄存器和字段位置扩充条件。
@@ -265,9 +270,9 @@ pub(super) fn segment_boundary_frame(flag: Sym) -> LocalFrame<'static, B64> {
     });
     cost::make_mut(&mut frame.local_state).speculative_access = Some(AccessLog {
         writes: WriteSet::default(),
-        reads: Vec::new(),
+        reads: Default::default(),
         read_occurrences: Default::default(),
-        read_guards: Vec::new(),
+        read_guards: Default::default(),
         guard: Some(Var(flag)),
         initial_registers: HashMap::new(),
         initial_variables: HashMap::new(),

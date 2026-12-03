@@ -336,7 +336,7 @@ fn state_bytes<B: BV>(state: &LocalState<B>, seen: &mut HashSet<usize>) -> usize
 // 同一份 census 内共享状态去重；活动线程的独立样本不能跨时间去重。
 fn shared_bytes<B: BV>(
     state: &std::sync::Arc<LocalState<B>>,
-    stack: &std::sync::Arc<Vec<crate::ir::Bindings<B>>>,
+    stack: &std::sync::Arc<Vec<std::sync::Arc<crate::ir::Bindings<B>>>>,
     seen: &mut HashSet<usize>,
 ) -> usize {
     let mut bytes = 0;
@@ -344,9 +344,12 @@ fn shared_bytes<B: BV>(
         bytes += state_bytes(state, seen);
     }
     if seen.insert(std::sync::Arc::as_ptr(stack) as usize) {
-        bytes += size_of_val(stack.as_ref())
-            + stack.capacity() * size_of::<crate::ir::Bindings<B>>()
-            + stack.iter().map(bindings_bytes).sum::<usize>();
+        bytes += size_of_val(stack.as_ref()) + stack.capacity() * size_of::<std::sync::Arc<crate::ir::Bindings<B>>>();
+        for bindings in stack.iter() {
+            if seen.insert(std::sync::Arc::as_ptr(bindings) as usize) {
+                bytes += size_of_val(bindings.as_ref()) + bindings_bytes(bindings);
+            }
+        }
     }
     bytes
 }

@@ -190,7 +190,7 @@ pub struct Frame<'ir, B> {
     pub(super) local_state: Arc<LocalState<'ir, B>>,
     pub(super) memory: Arc<Memory<B>>,
     pub(super) instrs: &'ir [Instr<Name, B>],
-    pub(super) stack_vars: Arc<Vec<Bindings<'ir, B>>>,
+    pub(super) stack_vars: Arc<Vec<Arc<Bindings<'ir, B>>>>,
     pub(super) stack_call: Stack<'ir, B>,
     pub(super) backtrace: Arc<Backtrace>,
     pub(super) function_assumptions: Arc<HashMap<Name, Vec<(Vec<Val<B>>, Val<B>)>>>,
@@ -278,7 +278,7 @@ pub struct LocalFrame<'ir, B> {
     pub(super) local_state: Arc<LocalState<'ir, B>>,
     pub(super) memory: Arc<Memory<B>>,
     pub(super) instrs: &'ir [Instr<Name, B>],
-    pub(super) stack_vars: Arc<Vec<Bindings<'ir, B>>>,
+    pub(super) stack_vars: Arc<Vec<Arc<Bindings<'ir, B>>>>,
     pub(super) stack_call: Stack<'ir, B>,
     pub(super) backtrace: Arc<Backtrace>,
     pub(super) function_assumptions: Arc<HashMap<Name, Vec<(Vec<Val<B>>, Val<B>)>>>,
@@ -431,7 +431,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
             retry.remap(remap);
         }
         for bindings in Arc::make_mut(&mut self.stack_vars) {
-            for value in bindings.values_mut() {
+            for value in Arc::make_mut(bindings).values_mut() {
                 if let UVal::Init(value) = value {
                     *value = value.remap_symbols(remap);
                 }
@@ -904,12 +904,13 @@ impl<'ir, B: BV> Frame<'ir, B> {
 pub(super) fn push_call_stack<B: BV>(frame: &mut LocalFrame<'_, B>) {
     let mut vars = HashMap::default();
     mem::swap(&mut vars, frame.vars_mut());
-    cost::make_mut(&mut frame.stack_vars).push(vars)
+    // 进出调用只修改栈顶，各分支仍可共用暂停调用者的绑定。
+    cost::make_mut(&mut frame.stack_vars).push(Arc::new(vars))
 }
 
 pub(super) fn pop_call_stack<B: BV>(frame: &mut LocalFrame<'_, B>) {
-    if let Some(mut vars) = cost::make_mut(&mut frame.stack_vars).pop() {
-        mem::swap(&mut vars, frame.vars_mut())
+    if let Some(vars) = cost::make_mut(&mut frame.stack_vars).pop() {
+        *frame.vars_mut() = Arc::unwrap_or_clone(vars);
     }
 }
 
@@ -975,6 +976,26 @@ pub(super) mod tests {
         assert!(snapshot.stack_vars.is_empty());
         assert!(second.stack_vars.is_empty());
         assert!(!Arc::ptr_eq(&snapshot.stack_vars, &first.stack_vars));
+    }
+
+    #[test]
+    fn nested_calls_share_suspended_bindings_across_a_fork() {
+        let code = [Instr::End];
+        let name = Name::from_u32(42);
+        let mut frame = LocalFrame::<B64>::new(name, &[], &Ty::Unit, None, &code);
+        frame.vars_mut().insert(name, UVal::Init(Val::I64(1)));
+        push_call_stack(&mut frame);
+        frame.vars_mut().insert(name, UVal::Init(Val::I64(2)));
+        let mut fork = frame.clone();
+        push_call_stack(&mut fork);
+        assert!(std::ptr::eq(&frame.stack_vars[0][&name], &fork.stack_vars[0][&name]), "进栈必须共享暂停的调用者绑定");
+        pop_call_stack(&mut fork);
+        assert!(matches!(fork.vars()[&name], UVal::Init(Val::I64(2))));
+        pop_call_stack(&mut fork);
+        fork.vars_mut().insert(name, UVal::Init(Val::I64(3)));
+        pop_call_stack(&mut frame);
+        assert!(matches!(frame.vars()[&name], UVal::Init(Val::I64(1))));
+        assert!(matches!(fork.vars()[&name], UVal::Init(Val::I64(3))));
     }
 
     #[test]

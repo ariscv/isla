@@ -48,7 +48,7 @@ pub(in crate::executor) fn branch<'ctx, B: BV>(
         select_value(value, solver, &mut selection);
     }
     for bindings in std::sync::Arc::make_mut(&mut frame.stack_vars) {
-        for slot in bindings.values_mut() {
+        for slot in std::sync::Arc::make_mut(bindings).values_mut() {
             if let UVal::Init(value) = slot {
                 select_value(value, solver, &mut selection);
             }

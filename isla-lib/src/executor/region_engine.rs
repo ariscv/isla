@@ -549,7 +549,7 @@ fn record_single_arrival<B: BV>(
     let single_arm_reads: Vec<_> = access
         .reads
         .iter()
-        .zip(&access.read_guards)
+        .zip(access.read_guards.iter())
         .skip(base.local_state.speculative_access.as_ref().unwrap().reads.len())
         .map(|((register, accessor, value), guard)| GuardedRegisterRead {
             register: *register,
@@ -1265,12 +1265,68 @@ fn prepare_state<'ir, B: BV>(
     for reg in read_or_written {
         merged.regs_mut().merge_initialization(*reg, condition, left.regs(), right.regs(), solver, info);
     }
+    let local = cost::make_mut(&mut merged.local_state);
+    local.pure_definitions.clone_from(&left.local_state.pure_definitions);
+    local
+        .pure_definitions
+        .extend(right.local_state.pure_definitions[base.local_state.pure_definitions.len()..].iter().copied());
+    // 两臂继承同一份有序足迹时，每个位置都在两臂出现，且守卫无需合并。
+    // 首次读取按实际访问顺序追加；非规范顺序继续经下方排序后发布。
+    let inherited = Arc::ptr_eq(&lhs.reads, &rhs.reads)
+        && Arc::ptr_eq(&lhs.read_guards, &rhs.read_guards)
+        && lhs.reads.windows(2).all(|pair| {
+            let [(a, p, _), (b, q, _)] = pair else { unreachable!() };
+            compare_read_locations(*a, p, *b, q).is_lt()
+        });
+    let (merged_reads, merged_guards, single_arm_reads) = if inherited {
+        (lhs.reads.clone(), lhs.read_guards.clone(), Vec::new())
+    } else {
+        let mut single_arm_reads = Vec::new();
+        let mut reads = HashMap::new();
+        for (side, source) in [lhs, rhs].into_iter().enumerate() {
+            let side = 1u8 << side;
+            for ((reg, accessor, value), guard) in source.reads.iter().zip(source.read_guards.iter()) {
+                #[cfg(test)]
+                {
+                    READ_FOOTPRINT_INPUTS.set(READ_FOOTPRINT_INPUTS.get() + 1);
+                    READ_FOOTPRINT_VISITS.set(READ_FOOTPRINT_VISITS.get() + 1);
+                }
+                let key = (*reg, accessor.as_slice());
+                reads
+                    .entry(key)
+                    .and_modify(|(_, old_guard, sides): &mut (Val<B>, smtlib::Exp<Sym>, u8)| {
+                        *sides |= side;
+                        union_read_guard(old_guard, guard, |expr| smtlib::Exp::Var(solver.define_const(expr, info)));
+                    })
+                    .or_insert_with(|| (value.clone(), guard.clone(), side));
+            }
+        }
+        let mut order: Vec<_> = reads.keys().copied().collect();
+        order.sort_unstable_by(|(a, p), (b, q)| compare_read_locations(*a, p, *b, q));
+        let mut merged_reads = Vec::with_capacity(order.len());
+        let mut merged_guards = Vec::with_capacity(order.len());
+        for (reg, accessor) in order {
+            let (value, guard, sides) = reads.remove(&(reg, accessor)).unwrap();
+            let accessor = accessor.to_vec();
+            if sides != 0b11 {
+                single_arm_reads.push(GuardedRegisterRead {
+                    register: reg,
+                    accessor: accessor.clone(),
+                    value: value.clone(),
+                    guard: guard.clone(),
+                });
+            }
+            merged_reads.push((reg, accessor, value));
+            merged_guards.push(guard);
+        }
+        (Arc::new(merged_reads), Arc::new(merged_guards), single_arm_reads)
+    };
     // 两臂互斥，共同尾段的读取必须晚于任一臂上已发生的同位置读取。
     let mut access = AccessLog {
         writes: lhs.writes.clone(),
         read_occurrences: lhs.read_occurrences.merge(&rhs.read_occurrences),
-        reads: Vec::new(),
-        read_guards: Vec::new(),
+        reads: merged_reads,
+        read_guards: merged_guards,
         guard: base.local_state.speculative_access.as_ref().unwrap().guard.clone(),
         initial_registers: lhs.initial_registers.clone(),
         initial_variables: lhs.initial_variables.clone(),
@@ -1283,56 +1339,6 @@ fn prepare_state<'ir, B: BV>(
         writes_allowed: lhs.writes_allowed,
         global_state: lhs.global_state,
     };
-    let local = cost::make_mut(&mut merged.local_state);
-    local.pure_definitions.clone_from(&left.local_state.pure_definitions);
-    local
-        .pure_definitions
-        .extend(right.local_state.pure_definitions[base.local_state.pure_definitions.len()..].iter().copied());
-    let mut single_arm_reads = Vec::new();
-    let mut reads = HashMap::new();
-    for (side, source) in [lhs, rhs].into_iter().enumerate() {
-        let side = 1u8 << side;
-        for ((reg, accessor, value), guard) in source.reads.iter().zip(&source.read_guards) {
-            #[cfg(test)]
-            {
-                READ_FOOTPRINT_INPUTS.set(READ_FOOTPRINT_INPUTS.get() + 1);
-                READ_FOOTPRINT_VISITS.set(READ_FOOTPRINT_VISITS.get() + 1);
-            }
-            let key = (*reg, accessor.as_slice());
-            reads
-                .entry(key)
-                .and_modify(|(_, old_guard, sides): &mut (Val<B>, smtlib::Exp<Sym>, u8)| {
-                    *sides |= side;
-                    union_read_guard(old_guard, guard, |expr| smtlib::Exp::Var(solver.define_const(expr, info)));
-                })
-                .or_insert_with(|| (value.clone(), guard.clone(), side));
-        }
-    }
-    let mut order: Vec<_> = reads.keys().copied().collect();
-    order.sort_unstable_by(|(a, p), (b, q)| {
-        a.cmp(b).then_with(|| {
-            let name = |accessor: &Accessor| match accessor {
-                Accessor::Field(name) => *name,
-            };
-            p.iter().map(name).cmp(q.iter().map(name))
-        })
-    });
-    access.reads.reserve(order.len());
-    access.read_guards.reserve(order.len());
-    for (reg, accessor) in order {
-        let (value, guard, sides) = reads.remove(&(reg, accessor)).unwrap();
-        let accessor = accessor.to_vec();
-        if sides != 0b11 {
-            single_arm_reads.push(GuardedRegisterRead {
-                register: reg,
-                accessor: accessor.clone(),
-                value: value.clone(),
-                guard: guard.clone(),
-            });
-        }
-        access.reads.push((reg, accessor, value));
-        access.read_guards.push(guard);
-    }
     access.initial_registers.extend(rhs.initial_registers.clone());
     // 外层另一臂必须复用同一入口初值，不能为嵌套保留状态再次创建自由变量。
     access.initial_registers.extend(retained_initials);
@@ -1355,6 +1361,13 @@ fn prepare_state<'ir, B: BV>(
         }
     }
     Ok(PreparedState { frame: merged, single_arm_reads })
+}
+
+fn compare_read_locations(a: Name, p: &[Accessor], b: Name, q: &[Accessor]) -> std::cmp::Ordering {
+    let name = |accessor: &Accessor| match accessor {
+        Accessor::Field(name) => *name,
+    };
+    a.cmp(&b).then_with(|| p.iter().map(name).cmp(q.iter().map(name)))
 }
 
 #[allow(clippy::too_many_arguments)]
