@@ -333,6 +333,12 @@ fn projection_slices_definitions_and_assertions_by_anchor() {
         info,
     );
     let widened = solver.define_bitvector(Exp::ZeroExtend(1, Box::new(Exp::Var(width))), info);
+    // 这些兄弟定义依赖同一锚点，但不在求取目标的定义链中，候选没有为它们赋值。
+    for i in 1..65 {
+        let sibling = solver.define_bitvector(Exp::Bvadd(Box::new(Exp::Var(source)), Box::new(bits64(i, 8))), info);
+        let flag = solver.declare_const(Ty::Bool, info);
+        solver.assert(Exp::Or(Box::new(Exp::Var(flag)), Box::new(equal(sibling, 19))));
+    }
     let guard = not(Exp::Bvugt(Box::new(Exp::Var(widened)), Box::new(bits64(3, 8))));
     solver.assert(not(Exp::Eq(Box::new(Exp::Var(width)), Box::new(bits64(3, 7)))));
     let prefix = PathConditions::new(&solver).unwrap();

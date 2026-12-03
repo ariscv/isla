@@ -1261,3 +1261,36 @@ fn prefix_divisibility_refutation_uses_the_current_divisor_domain() {
         }
     });
 }
+
+#[test]
+fn failure_dependency_slice_follows_transitive_aliases_without_certifying_a_relaxed_sat_leaf() {
+    in_default_process(
+        "failure_dependency_slice_follows_transitive_aliases_without_certifying_a_relaxed_sat_leaf",
+        || {
+            let ctx = Context::new(Config::new());
+            let loc = SourceLoc::unknown();
+            let mut s = Solver::<B64>::new(&ctx);
+            let x = s.declare_bitvector(8, loc);
+            let alias = s.declare_bitvector(8, loc);
+            let is_value = |v, n| Eq(Box::new(Var(v)), Box::new(smtlib::bits64(n, 8)));
+            s.assert(Eq(Box::new(Var(alias)), Box::new(Bvadd(Box::new(Var(x)), Box::new(smtlib::bits64(1, 8))))));
+            s.assert(is_value(x, 2));
+            let data = s.declare_bitvector(8, loc);
+            let payload = s.declare_bitvector(8, loc);
+            s.assert(Eq(Box::new(Var(payload)), Box::new(Bvmul(Box::new(Var(data)), Box::new(Var(x))))));
+            let dead = s.define_const(is_value(alias, 9), loc);
+            let live = s.define_const(is_value(alias, 3), loc);
+            let entry = checkpoint(&mut s);
+            let mut replay = ArmErrorReplay::new(&ctx);
+            assert!(replay.sliced_contradiction(&entry, dead, loc), "沿定义找到 x=2 后可证不可达");
+            assert!(!replay.sliced_contradiction(&entry, live, loc), "局部可满足不能认证完整失败叶");
+            let mut branch = Solver::from_checkpoint(&ctx, entry.clone());
+            branch.assert(is_value(data, 3));
+            branch.assert(is_value(payload, 7));
+            let bad = checkpoint(&mut branch);
+            assert!(!replay.sliced_contradiction(&bad, live, loc), "与目标无关的矛盾只由完整公式发现");
+            assert_eq!(s.check_arm_error(live, &bad, loc, None), Some(Unsat));
+            assert_eq!(s.check_arm_error(live, &entry, loc, None), Some(Sat));
+        },
+    );
+}

@@ -1269,27 +1269,32 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let related_assertions = related_assertions.get_or_insert_with(|| {
                         prefix
                             .assertions()
-                            .filter(|assertion| {
-                                assertion.variables().into_iter().any(|sym| definition_dependencies.contains(&sym))
+                            .filter_map(|assertion| {
+                                let inputs: Vec<_> = assertion
+                                    .variables()
+                                    .into_iter()
+                                    .filter(|sym| definition_dependencies.contains(sym))
+                                    .collect();
+                                (!inputs.is_empty()).then_some((assertion, inputs))
                             })
                             .collect::<Vec<_>>()
                     });
-                    for &assertion in related_assertions.iter() {
+                    for (assertion, inputs) in related_assertions.iter() {
+                        // 同锚点的兄弟定义可以随它变化，但本候选只给目标和活动守卫的依赖赋值。
+                        if !inputs.iter().any(|sym| matches!(projected.get(sym), Some(Some(_)))) {
+                            continue;
+                        }
                         #[cfg(test)]
                         PROJECT_ASSERTION_VISITS.set(PROJECT_ASSERTION_VISITS.get() + 1);
-                        let mut changed = false;
                         let substituted = assertion
                             .map_var(&mut |sym| {
                                 Ok::<_, std::convert::Infallible>(match projected.get(sym) {
-                                    Some(Some(value)) => {
-                                        changed = true;
-                                        value.clone()
-                                    }
+                                    Some(Some(value)) => value.clone(),
                                     _ => Exp::Var(*sym),
                                 })
                             })
                             .unwrap();
-                        if changed && self.translate_exp(&substituted).structural_bool() == Some(false) {
+                        if self.translate_exp(&substituted).structural_bool() == Some(false) {
                             continue 'candidate;
                         }
                     }

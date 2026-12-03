@@ -717,12 +717,20 @@ pub(in crate::executor) fn resume<B: BV>(
             }
         }
         if let Target::Iterations { slots, prefixes } = &retry.target {
-            let Val::I128(count) = selected.value else { unreachable!("循环轮数必须具体") };
+            let (count, optional) = match &selected.value {
+                Val::I128(count) => (*count, 0),
+                Val::Vector(bounds) => match bounds.as_slice() {
+                    [Val::I128(min), Val::I128(max)] => (*min, max - min),
+                    _ => unreachable!("循环轮数区间必须有上下界"),
+                },
+                _ => unreachable!("循环轮数必须有界"),
+            };
             if let Some(slice) =
                 frame.region_execution.as_mut().and_then(|execution| execution.local_control_slice.as_mut())
             {
                 if (slice.function, slice.depth, slice.head) == (retry.function, retry.depth, retry.pc) {
                     slice.iterations = Some(count);
+                    slice.optional = optional;
                     let Candidates::Finite { range, .. } = &retry.candidates else { unreachable!() };
                     for (name, prefix) in slots.iter().zip(&prefixes[range.start]) {
                         let Some(UVal::Init(value)) = frame.vars_mut().get_mut(name) else {
@@ -779,6 +787,7 @@ pub(in crate::executor) struct ControlSlice {
     info: SourceLoc,
     comparison: usize,
     iterations: Option<i128>,
+    optional: i128,
     pub(super) index: Option<usize>,
 }
 
@@ -817,6 +826,7 @@ impl ControlSlice {
             info: site.info,
             comparison: site.comparison,
             iterations: None,
+            optional: 0,
             index: None,
         }
     }
@@ -829,7 +839,11 @@ pub(in crate::executor) fn iteration_jump<B: BV>(frame: &mut LocalFrame<B>) -> O
         return None;
     }
     let remaining = slice.iterations.as_mut()?;
-    if *remaining == 0 {
+    if *remaining == 0 && slice.optional > 0 {
+        // 同一起点存在多个终点。本轮由原比较决定是否退出，继续臂继承剩余上界。
+        slice.optional -= 1;
+        None
+    } else if *remaining == 0 {
         Some(true)
     } else {
         *remaining -= 1;
@@ -1002,9 +1016,19 @@ fn group_entry_iterations<B: BV>(
             return None;
         }
         let count = EntryIterations::count(start(values)?, end(values)?)?;
-        let (guards, choices, prefixes) = groups.entry(count).or_insert_with(|| {
-            (Vec::new(), candidate.choices.clone(), values.iter().map(IterationPrefix::new).collect::<Vec<_>>())
+        let position = if shape.indexed && count > 0 { Some(start(values)?) } else { None };
+        let key = (if shape.indexed { 0 } else { count }, position);
+        let (guards, choices, prefixes, min, max) = groups.entry(key).or_insert_with(|| {
+            (
+                Vec::new(),
+                candidate.choices.clone(),
+                values.iter().map(IterationPrefix::new).collect::<Vec<_>>(),
+                count,
+                count,
+            )
         });
+        *min = (*min).min(count);
+        *max = (*max).max(count);
         if !guards.is_empty() {
             choices.retain(|sym, side| candidate.choices.get(sym) == Some(side));
             for (prefix, value) in prefixes.iter_mut().zip(values) {
@@ -1017,8 +1041,24 @@ fn group_entry_iterations<B: BV>(
         // 大量入口组合可归入同一轮数。保持叶序，按半区间构造析取以限制映射守卫时的栈深。
         let (groups, prefixes): (Vec<_>, Vec<_>) = groups
             .into_iter()
-            .map(|(count, (guards, choices, prefixes))| {
-                (Candidate { value: Val::I128(count), guard: disjunction(&guards), choices }, prefixes)
+            .map(|((_, position), (guards, choices, prefixes, min, max))| {
+                let value = if min == max { Val::I128(min) } else { Val::Vector(vec![Val::I128(min), Val::I128(max)]) };
+                let endpoint = |slot| match frame.vars().get(&slot) {
+                    Some(UVal::Init(Val::Symbolic(sym))) if names.contains(&slot) => Some(*sym),
+                    _ => None,
+                };
+                let endpoints = endpoint(shape.index)
+                    .zip(endpoint(shape.end))
+                    .filter(|_| shape.indexed && names.len() == 2 && combinations.iter().all(|c| c.choices.is_empty()));
+                let guard = match (endpoints, position) {
+                    (Some((a, b)), None) => smtlib::Exp::Bvsgt(Box::new(Var(a)), Box::new(Var(b))),
+                    (Some((a, b)), Some(start)) => and(
+                        Eq(Box::new(Var(a)), Box::new(crate::primop_util::smt_i64(start))),
+                        smtlib::Exp::Bvsle(Box::new(Var(a)), Box::new(Var(b))),
+                    ),
+                    _ => disjunction(&guards),
+                };
+                (Candidate { value, guard, choices }, prefixes)
             })
             .unzip();
         (Target::Iterations { slots: names, prefixes: prefixes.into() }, groups)
@@ -1043,6 +1083,27 @@ fn entry_domain<B: BV>(
                     report_unproven(site, frame.function_name, value, shared);
                     return Ok(None);
                 };
+                let values = if iterations.is_some_and(|shape| shape.indexed)
+                    && solver.region_queries_deferred()
+                    && solver.validates_candidates()
+                {
+                    // 先独立过滤每个端点。只要单个分量已不可达，包含它的所有组合都可去除。
+                    let mut keep = Vec::new();
+                    for candidate in values {
+                        match solver.check_region_prefix_candidate(&candidate.guard, info) {
+                            SmtResult::Unsat => (),
+                            SmtResult::Error(SmtError::ProgramStopped) => return Err(ExecError::ProgramStopped),
+                            SmtResult::Error(error) => return Err(ExecError::Smt(error)),
+                            SmtResult::Unproven(_) | SmtResult::Sat => keep.push(candidate),
+                        }
+                    }
+                    keep
+                } else {
+                    values
+                };
+                if values.is_empty() {
+                    return Ok(None);
+                }
                 domains.push((*name, values));
             }
             Val::I64(_) | Val::I128(_) | Val::Bits(_) => (),

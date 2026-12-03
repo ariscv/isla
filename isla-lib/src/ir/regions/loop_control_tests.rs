@@ -168,9 +168,64 @@ fn loop_control_uses_live_entry_values_for_start_end_and_step() {
         Source::Entry {
             pc: 3,
             slots: Arc::from([(index, Ty::I64), (end, Ty::I64), (step, Ty::I64)]),
-            iterations: Some(EntryIterations { index, end, step: Some(step) }),
+            iterations: Some(EntryIterations { index, end, step: Some(step), indexed: false }),
         }
     );
+}
+
+#[test]
+fn keep_loop_entry_positions_when_the_counter_selects_a_register() {
+    use crate::ir::{SharedState, Symtab, WRITE_REGISTER_FROM_VECTOR};
+    let [function, index, end, start, bound, bank, result, base] = [100, 101, 102, 103, 104, 105, 106, 107].map(name);
+    let loc = SourceLoc::unknown();
+    let bank_ty = Ty::FixedVector(32, Box::new(Ty::Ref(Box::new(Ty::I64))));
+    for index_selects_slot in [false, true] {
+        let (selector, payload) =
+            if index_selects_slot { (Exp::Id(index), Exp::I64(0)) } else { (Exp::I64(0), Exp::Id(index)) };
+        let body: Vec<Instr<Name, B64>> = vec![
+            Instr::Init(index, Ty::I64, Exp::Id(start), loc),
+            Instr::Init(end, Ty::I64, Exp::Id(bound), loc),
+            Instr::Jump(op(Op::Gt, vec![Exp::Id(index), Exp::Id(end)]), 7, loc),
+            Instr::Call(
+                Loc::Id(result),
+                false,
+                WRITE_REGISTER_FROM_VECTOR,
+                vec![selector, payload, Exp::Id(bank)],
+                loc,
+            ),
+            Instr::Call(
+                Loc::Id(result),
+                false,
+                WRITE_REGISTER_FROM_VECTOR,
+                vec![Exp::Id(base), Exp::I64(0), Exp::Id(bank)],
+                loc,
+            ),
+            copy(index, op(Op::Add, vec![Exp::Id(index), Exp::I64(1)])),
+            Instr::Goto(2),
+            Instr::End,
+        ];
+        for base_width in [5, 6] {
+            let base_ty = Ty::Bits(base_width);
+            let mut shared = SharedState::empty(Symtab::new());
+            shared.functions.insert(function, (vec![(bank, &bank_ty), (base, &base_ty)], &Ty::Unit, &body));
+            let sites = FunctionRegions::new(&body, HAVE_EXCEPTION).loop_controls(Some((function, &shared)));
+            let shape = sites
+                .iter()
+                .find_map(|site| match &site.source {
+                    Source::Entry { pc: 2, iterations, .. } => Some(iterations),
+                    _ => None,
+                })
+                .expect("两个动态端点必须按入口值覆盖");
+            assert_eq!(
+                shape.as_ref().unwrap().indexed,
+                index_selects_slot,
+                "位置循环仍须识别零轮，避免为从未执行的寄存器访问展开每一个起点"
+            );
+            let splits_base =
+                sites.iter().any(|site| matches!(site.source, Source::RegisterIndex {slot, ..} if slot==base));
+            assert_eq!(splits_base, !index_selects_slot || base_width != 5, "位置拆片中宽度恰好覆盖组的基址可保持符号");
+        }
+    }
 }
 
 #[test]

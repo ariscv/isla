@@ -2,10 +2,10 @@
 use super::*;
 
 /// 从目标出发同时沿定义和共享符号的前提取闭包。
-fn connected_partition(
-    supports: &[Vec<Sym>],
-    mut symbols: HashSet<Sym, impl std::hash::BuildHasher>,
-    mut expand_definition: impl FnMut(Sym, &mut Vec<Sym>),
+pub(super) fn connected_partition<T: Copy + Eq + std::hash::Hash>(
+    supports: &[Vec<T>],
+    mut symbols: HashSet<T, impl std::hash::BuildHasher>,
+    mut expand_definition: impl FnMut(T, &mut Vec<T>),
 ) -> Vec<bool> {
     let mut users = HashMap::<_, Vec<_>>::new();
     let mut keep = vec![false; supports.len()];

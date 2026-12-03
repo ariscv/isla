@@ -33,6 +33,69 @@ struct Proof<'ctx> {
     choices_left: usize,
 }
 
+/// 等式左侧的自由常量可以沿右侧追溯输入；其它约束按共享输入相连。
+/// 保留的每一项都是失败点的原始断言。这个较弱公式只有不可满足时才能证明原叶不可达。
+pub(super) fn relevant_assertions(goal: &Ast, assertions: &[Ast]) -> Option<Vec<Z3_ast>> {
+    let z3 = goal.ctx.z3_ctx;
+    let free_kind = goal.ctx.small_simplifications.borrow_mut().uninterpreted_kind(z3);
+    let free = |node| unsafe {
+        rewrite::application(z3, node).is_some_and(|(app, kind)| kind == free_kind && Z3_get_app_num_args(z3, app) == 0)
+    };
+    let inputs = |root| {
+        let mut seen = ahash::AHashSet::new();
+        let mut pending = vec![root];
+        let mut symbols = Vec::new();
+        while let Some(node) = pending.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            if crate::executor::program_control::stopping() {
+                return None;
+            }
+            unsafe {
+                let Some((app, kind)) = rewrite::application(z3, node) else {
+                    continue;
+                };
+                let n = Z3_get_app_num_args(z3, app);
+                if n == 0 && kind == free_kind {
+                    symbols.push(node);
+                } else {
+                    pending.extend((0..n).map(|i| Z3_get_app_arg(z3, app, i)));
+                }
+            }
+        }
+        Some(symbols)
+    };
+    let roots: HashSet<_> = inputs(goal.z3_ast)?.into_iter().collect();
+    let mut definitions = HashMap::<_, Vec<_>>::new();
+    let mut supports = Vec::with_capacity(assertions.len());
+    for term in assertions {
+        let variables = inputs(term.z3_ast)?;
+        let binding = unsafe {
+            rewrite::application(z3, term.z3_ast).filter(|(_, kind)| *kind == DeclKind::EQ as u32).and_then(
+                |(app, _)| {
+                    [Z3_get_app_arg(z3, app, 0), Z3_get_app_arg(z3, app, 1)].into_iter().find(|node| free(*node))
+                },
+            )
+        };
+        if let Some(binding) = binding {
+            definitions.entry(binding).or_default().extend(variables);
+            supports.push(vec![binding]);
+        } else {
+            supports.push(variables);
+        }
+    }
+    let keep = dependencies::connected_partition(&supports, roots, |sym, reached| {
+        if let Some(inputs) = definitions.remove(&sym) {
+            reached.extend(inputs);
+        }
+    });
+    if keep.iter().all(|keep| *keep) {
+        return None;
+    }
+    Some(assertions.iter().zip(keep).filter_map(|(term, keep)| keep.then_some(term.z3_ast)).collect())
+}
+
 pub(super) fn proves_dead(target: &Ast<'_>, assertions: &[Ast<'_>]) -> bool {
     let mut proof = Proof {
         ctx: target.ctx,

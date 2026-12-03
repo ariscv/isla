@@ -91,6 +91,13 @@ impl<'a, B: BV> Flow<'a, B> {
                     None => {
                         result.insert(*name);
                     }
+                    Some(Some(Instr::Copy(Loc::Id(_), exp @ Exp::Call(Op::Add, args), _)))
+                        if args.iter().any(|arg| matches!(arg, Exp::Id(input) if input == name)) =>
+                    {
+                        // 逐轮自增的槽也依赖入口值。加数仍参与下标来源分析。
+                        result.insert(*name);
+                        pending.push(exp);
+                    }
                     Some(Some(Instr::Init(_, _, exp, _) | Instr::Copy(Loc::Id(_), exp, _))) => pending.push(exp),
                     Some(Some(Instr::PrimopUnary(Loc::Id(_), f, arg, _)))
                         if ["%i64->%i", "%i->%i64", "sail_unsigned", "sail_signed", "neg_int"]
@@ -230,10 +237,7 @@ impl<B: BV> FunctionRegions<B> {
         flow.index_inputs(summaries, slice.primitives)
             .into_iter()
             .filter_map(|(name, count)| {
-                if slice.address_taken.contains(&name)
-                    || slice.writes.contains(&name)
-                    || shared.registers.contains_key(&name)
-                {
+                if slice.address_taken.contains(&name) || shared.registers.contains_key(&name) {
                     return None;
                 }
                 let ty = self

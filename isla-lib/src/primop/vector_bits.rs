@@ -4,7 +4,7 @@ use super::*;
 /// K位无符号索引选择2^K项中的一项，vector下标0对应索引0。
 /// 要求K>0、表长恰为2^K、表项为同一正位宽；域不匹配直接报类型错误。
 /// 直接按索引位建立平衡选择树，不经过Sail整数转换或索引范围查询。
-pub(super) fn lookup_bits<B: BV>(
+pub(crate) fn lookup_bits<B: BV>(
     index: Val<B>,
     table: Val<B>,
     solver: &mut Solver<B>,
