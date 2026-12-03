@@ -120,6 +120,7 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 形状使用 KDL 2.0。文件头写 `shape 场景名`，`observe` 列出需要核对的寄存器。模式用 `mode off`、`mode merged`，递归与平铺不同时分别使用 `mode recursive`、`mode flat`。长跑的差异用 `profile="long"` 覆盖。两个位宽共用同一份期望。
 
 - `fork` 包含 `arm`，每臂的 SMT-LIB 条件使用 `inputs` 的寄存器名，并用双引号包住。臂顺序不参与比较。
+- 实际参与汇合后被交付守卫判定不可达的来股保留在形状里，条件写 `"false"`。
 - `join` 位于续接的第一条语句。同一位置连续的二元汇合归并为多臂汇合。部分臂汇合时用 `group`，组内指定各来股的条件。各组落出后可以接下一个汇合。
 - `ret` 和 `throw` 跳到函数出口或捕获处。子节点描述该股恢复后的独立续接。空块表示挂起，等待目标处的汇合。
 - `leaf` 位于所在序列末尾，写 `kind` 和 `guard`，正常出口再写 `return`。可用 `reg` 核对 `observe` 中指定的叶子值。

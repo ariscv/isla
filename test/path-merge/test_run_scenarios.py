@@ -98,6 +98,20 @@ mode merged {
             self.assertRegex(result.errors[0], r"mode off > leaf done > reg out_value.*反例.*path_x")
             self.assertEqual(shape.read_text(), expected)
 
+    def test_unreachable_arms_match_their_own_subtrees_after_reordering(self):
+        from run_scenarios import equivalence, query, replay
+        from shape_expectations import Comparison, parse
+
+        left = 'arm "false" { fork first at="prop:3" { arm "false"; arm "false"; }; }'
+        right = 'arm "false" { fork second at="prop:4" { arm "false"; arm "false"; }; }'
+        leaf = 'leaf done kind=normal at="prop:end" { guard "true"; return "true"; }'
+        def tree(first, second):
+            contents = (f'shape diamond; mode merged {{ fork root at="prop:2" {{ {first}; {second}; arm "true"; }}; '
+                        f'join resume at="prop:end"; {leaf}; }}')
+            return parse(contents, "diamond")[0]["default", "merged"]
+        compare = Comparison({}, [()], 5, replay, query, equivalence)
+        compare.check(tree(left, right), tree(right, left), "mode merged")
+
 
 def memory_read(data, guard, address="#x10"):
     return guard, {

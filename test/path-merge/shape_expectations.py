@@ -305,6 +305,7 @@ class Comparison:
         unmatched = list(actual)
         for arm in expected:
             differences = []
+            subtree_errors = []
             for index, other in enumerate(unmatched):
                 if arm.kind != other.kind or len(arm.args) != len(other.args):
                     continue
@@ -319,11 +320,17 @@ class Comparison:
                     else:
                         break
                 else:
-                    unmatched.pop(index)
                     domain = smt_and((within, smt_or(other.args)))
-                    self.compare_blocks(arm.children, other.children, f"{context} > {arm.kind} {arm.args}", domain)
+                    try:
+                        self.compare_blocks(arm.children, other.children, f"{context} > {arm.kind} {arm.args}", domain)
+                    except ShapeError as error:
+                        subtree_errors.append(error)
+                        continue
+                    unmatched.pop(index)
                     break
             else:
+                if subtree_errors:
+                    raise subtree_errors[0]
                 detail = differences[0] if differences else f"实际剩余 {[item.args for item in unmatched]}"
                 raise ShapeError(f"{context} > {arm.kind} {arm.args} 少了对应的臂或分组，{detail}")
         check(not unmatched, f"{context} 多了臂或分组 {[item.args for item in unmatched]}")
