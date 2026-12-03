@@ -208,6 +208,7 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 | [same-register-diff-value](scenarios/effects/same-register-diff-value.sail) | 状态与事件 | 应合并 | 同一寄存器接收两种值 |
 | [short-circuited-reserved-call](scenarios/effects/short-circuited-reserved-call.sail) | 状态与事件 | 应合并 | 具体为假的条件短路掉有状态原语 |
 | [write-call](scenarios/effects/write-call.sail) | 状态与事件 | 应合并 | 臂内调用写寄存器函数 |
+| [affine-base-index](scenarios/loops/affine-base-index.sail) | 循环 | 按探针和形状 | 观察仿射下标写回后的寄存器值和 ITE 层数 |
 | [bounded-early-exit](scenarios/loops/bounded-early-exit.sail) | 循环 | 应合并 | 三级上界、按数据提前退出（pt_walk 形状）：不拆、出口合并 |
 | [bounded-loop-common-tail](scenarios/loops/bounded-loop-common-tail.sail) | 循环 | 应合并 | 零至三次迭代之后执行公共尾段 |
 | [bounded-loop-writes-ram-prefix](scenarios/loops/bounded-loop-writes-ram-prefix.sail) | 循环 | 按探针和形状 | 有界循环改写 RAM 前缀 |
@@ -236,6 +237,8 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 | [same-control-diff-data](scenarios/loops/same-control-diff-data.sail) | 循环 | 应合并 | 四个 arm 控制结构相同、只差写入常量：合并成一条，不拆 |
 | [shared-flag-value-arms](scenarios/loops/shared-flag-value-arms.sail) | 循环 | 按探针和形状 | 多轮标志值共享上一轮结果 |
 | [shifted-bounds-share-iterations](scenarios/loops/shifted-bounds-share-iterations.sail) | 循环 | 应合并 | 相同轮数的不同起点共享一次展开 |
+| [slice-by-segment-count](scenarios/loops/slice-by-segment-count.sail) | 循环 | 应合并 | 按段数拆片，使用具体端点写入切片后汇合 |
+| [slot-select-start-split](scenarios/loops/slot-select-start-split.sail) | 循环 | 应合并 | 按具体起点拆片，片内逐槽加一后汇合 |
 | [split-count-then-remerge](scenarios/loops/split-count-then-remerge.sail) | 循环 | 部分合并 | 段数由地址低位决定：入口按段数拆开，出口再合并 |
 | [split-store-loop](scenarios/loops/split-store-loop.sail) | 循环 | 应合并 | 按地址低位拆成 1、2、4 次子写的循环 |
 | [unequal-loops](scenarios/loops/unequal-loops.sail) | 循环 | 应合并 | 两臂执行不同次数的有界循环 |

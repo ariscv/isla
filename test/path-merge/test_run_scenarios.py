@@ -192,7 +192,7 @@ mode merged {
             "(define-const |shared bit| (_ BitVec 1) (ite free #b0 #b1))\n"
             "(define-fun selected () (_ BitVec 1)\n"
             "  (let ((arm |shared bit|))\n"
-            "    (ite (= arm #b0) (bvxor arm arm) (bvxor arm arm))))"
+            "    (ite (= arm #b0) #b0 #b0)))"
         )
         result = self.verify_leaf(facts='reg out_value "#b0" ite-depth="2";',
                                   actual_registers={"out_value": "selected"}, constraints=constraints)

@@ -1,0 +1,81 @@
+shape slot-select-start-split
+observe V0 V1 V2 V3
+
+mode off {
+    fork choose-foreach-i-2 at="bump:34" {
+        arm "(= path_vstart #b11)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_vstart #b11)"
+                return "true"
+                reg V0 "#x10"
+                reg V1 "#x20"
+                reg V2 "#x30"
+                reg V3 "#x41"
+            }
+        }
+        arm "(or (= path_vstart #b00) (= path_vstart #b01) (= path_vstart #b10))" {
+            fork choose-foreach-i-2 at="bump:34" {
+                arm "(= path_vstart #b10)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_vstart #b10)"
+                        return "true"
+                        reg V0 "#x10"
+                        reg V1 "#x20"
+                        reg V2 "#x31"
+                        reg V3 "#x41"
+                    }
+                }
+                arm "(or (= path_vstart #b00) (= path_vstart #b01))" {
+                    fork choose-foreach-i-2 at="bump:34" {
+                        arm "(= path_vstart #b00)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_vstart #b00)"
+                                return "true"
+                                reg V0 "#x11"
+                                reg V1 "#x21"
+                                reg V2 "#x31"
+                                reg V3 "#x41"
+                            }
+                        }
+                        arm "(= path_vstart #b01)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_vstart #b01)"
+                                return "true"
+                                reg V0 "#x10"
+                                reg V1 "#x21"
+                                reg V2 "#x31"
+                                reg V3 "#x41"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-foreach-i at="bump:34" {
+        arm "(= path_vstart #b00)"
+        arm "(or (= path_vstart #b01) (= path_vstart #b10) (= path_vstart #b11))" {
+            fork choose-foreach-i-2 at="bump:34" {
+                arm "(= path_vstart #b01)"
+                arm "(or (= path_vstart #b10) (= path_vstart #b11))" {
+                    fork choose-foreach-i-2 at="bump:34" {
+                        arm "(= path_vstart #b10)"
+                        arm "(= path_vstart #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-foreach-i at="bump:34"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg V0 "(ite (bvule path_vstart #b00) #x11 #x10)" ite-depth="1"
+        reg V1 "(ite (bvule path_vstart #b01) #x21 #x20)" ite-depth="1"
+        reg V2 "(ite (bvule path_vstart #b10) #x31 #x30)" ite-depth="1"
+        reg V3 "#x41" ite-depth="0"
+    }
+}
