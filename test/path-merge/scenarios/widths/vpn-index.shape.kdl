@@ -1,0 +1,121 @@
+shape vpn-index
+observe out_value
+
+mode off {
+    fork mode-width-forwards-fork-1 at="mode_width_forwards:#1" {
+        arm "(= path_mode #b00)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_mode #b00)"
+                return "true"
+                reg out_value "#b1010101111"
+            }
+        }
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
+            fork mode-width-forwards-fork-2 at="mode_width_forwards:#2" {
+                arm "(= path_mode #b01)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_mode #b01)"
+                        return "true"
+                        reg out_value "#b0101011110"
+                    }
+                }
+                arm "(or (= path_mode #b10) (= path_mode #b11))" {
+                    fork mode-width-forwards-fork-3 at="mode_width_forwards:#3" {
+                        arm "(= path_mode #b10)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_mode #b10)"
+                                return "true"
+                                reg out_value "#b0101011110"
+                            }
+                        }
+                        arm "(= path_mode #b11)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_mode #b11)"
+                                return "true"
+                                reg out_value "#b0101011110"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork mode-width-forwards-fork-1 at="mode_width_forwards:#1" {
+        arm "(= path_mode #b00)"
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
+            fork mode-width-forwards-fork-2 at="mode_width_forwards:#2" {
+                arm "(= path_mode #b01)"
+                arm "(or (= path_mode #b10) (= path_mode #b11))" {
+                    fork mode-width-forwards-fork-3 at="mode_width_forwards:#3" {
+                        arm "(= path_mode #b10)"
+                        arm "(= path_mode #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join mode-width-forwards-join-end at="mode_width_forwards:end"
+    fork choose-n-w at="prop:38" {
+        arm "(= path_mode #b00)"
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
+            fork choose-n-w at="prop:38" {
+                arm "(= path_mode #b01)"
+                arm "(or (= path_mode #b10) (= path_mode #b11))" {
+                    fork choose-n-w at="prop:38" {
+                        arm "(= path_mode #b10)"
+                        arm "(= path_mode #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-n-w at="prop:38"
+    fork choose-n-w-2 at="prop:38" {
+        arm "(= path_mode #b00)"
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
+            fork choose-n-w-2 at="prop:38" {
+                arm "(= path_mode #b01)"
+                arm "(or (= path_mode #b10) (= path_mode #b11))" {
+                    fork choose-n-w-2 at="prop:38" {
+                        arm "(= path_mode #b10)"
+                        arm "(= path_mode #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-n-w-2 at="prop:38"
+    fork choose-n-w-3 at="prop:38" {
+        arm "(= path_mode #b00)"
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))"
+    }
+    join resume-n-w-3 at="prop:38"
+    fork choose-slice-vpn-n at="slice_vpn:28" {
+        arm "(= path_mode #b00)"
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))"
+    }
+    join resume-slice-vpn-n at="slice_vpn:28"
+    fork choose-slice-vpn-n-2 at="slice_vpn:28" {
+        arm "(= path_mode #b00)"
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))"
+    }
+    join resume-slice-vpn-n-2 at="slice_vpn:28"
+    fork choose-slice-vpn-n-3 at="slice_vpn:28" {
+        arm "(= path_mode #b00)"
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))"
+    }
+    join resume-slice-vpn-n-3 at="slice_vpn:28"
+    fork choose-slice-vpn-n-4 at="slice_vpn:28" {
+        arm "(= path_mode #b00)"
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))"
+    }
+    join resume-slice-vpn-n-4 at="slice_vpn:28"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_mode #b00) #b1010101111 #b0101011110)"
+    }
+}

@@ -29,7 +29,7 @@ function write_and_check(value : bool, x : bits(1)) -> bool = {
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let v : Colour = if x == 0b0 then Red else Blue;
-  let value : bool = match v { Red => false, Blue => true };
+  let v : Colour = if x == 0b0 then Red else Blue; // @fork choose-v-colour
+  let value : bool = match v { Red => false, Blue => true }; // @fork choose-value-bool @join resume-value-bool @join resume-value-bool-2
   write_and_check(value, x)
 }

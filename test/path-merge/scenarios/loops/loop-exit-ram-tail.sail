@@ -30,7 +30,7 @@ function probe_after_loop() -> unit = ()
 
 function bump(n : bits(2)) -> bits(8) = {
   let _ = store((), 64, 0x0000000000003000, 1, 0x10);
-  foreach (i from 1 to unsigned(n)) {
+  foreach (i from 1 to unsigned(n)) { // @fork choose-foreach-i @fork choose-foreach-i-2 @join resume-foreach-i
     let b = load((), 64, 0x0000000000003000, 1);
     let _ = store((), 64, 0x0000000000003000, 1, b + 0x01);
   };

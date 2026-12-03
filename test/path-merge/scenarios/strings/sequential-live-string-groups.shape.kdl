@@ -1,0 +1,75 @@
+shape sequential-live-string-groups
+observe out_value
+
+mode off {
+    fork choose-a-b0 at="prop:36" {
+        arm "(= path_a #b0)" {
+            fork choose-b-b0 at="prop:37" {
+                arm "(= path_b #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_a #b0) (= path_b #b0))"
+                        return "true"
+                        reg out_value "#b00"
+                    }
+                }
+                arm "(= path_b #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_a #b0) (= path_b #b1))"
+                        return "true"
+                        reg out_value "#b01"
+                    }
+                }
+            }
+        }
+        arm "(= path_a #b1)" {
+            fork choose-b-b0 at="prop:37" {
+                arm "(= path_b #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_a #b1) (= path_b #b0))"
+                        return "true"
+                        reg out_value "#b11"
+                    }
+                }
+                arm "(= path_b #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_a #b1) (= path_b #b1))"
+                        return "true"
+                        reg out_value "#b10"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-a-b0 at="prop:36" {
+        arm "(= path_a #b0)" {
+            fork choose-b-b0 at="prop:37" {
+                arm "(= path_b #b0)"
+                arm "(= path_b #b1)"
+            }
+        }
+        arm "(= path_a #b1)" {
+            fork choose-b-b0 at="prop:37" {
+                arm "(= path_b #b0)"
+                arm "(= path_b #b1)"
+            }
+        }
+    }
+    join resume-out-value-encode-label at="prop:39" {
+        group "(and (= path_a #b0) (= path_b #b0))" "(and (= path_a #b1) (= path_b #b1))" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(or (and (= path_a #b0) (= path_b #b0)) (and (= path_a #b1) (= path_b #b1)))"
+                return "true"
+                reg out_value "(ite (= path_a #b0) #b00 #b10)"
+            }
+        }
+        group "(and (= path_a #b0) (= path_b #b1))" "(and (= path_a #b1) (= path_b #b0))"
+    }
+    leaf done at="prop:end" kind="normal" {
+        guard "(or (and (= path_a #b0) (= path_b #b1)) (and (= path_a #b1) (= path_b #b0)))"
+        return "true"
+        reg out_value "(ite (= path_a #b0) #b01 #b11)"
+    }
+}

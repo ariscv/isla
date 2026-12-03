@@ -1,0 +1,39 @@
+shape option-tag
+observe out_value
+
+mode off {
+    fork choose-v-option at="prop:32" {
+        arm "(= path_x #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b0)"
+                return "true"
+                reg out_value "#b00"
+            }
+        }
+        arm "(= path_x #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b1)"
+                return "true"
+                reg out_value "#b11"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-v-option at="prop:32" {
+        arm "(= path_x #b0)"
+        arm "(= path_x #b1)"
+    }
+    join resume-value-v at="prop:33"
+    fork choose-value-v at="prop:33" {
+        arm "(= path_x #b0)"
+        arm "(= path_x #b1)"
+    }
+    join resume-value-v-2 at="prop:33"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_x #b0) #b00 #b11)"
+    }
+}

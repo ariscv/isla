@@ -32,7 +32,7 @@ function write_first(n : range(1, 2)) -> unit =
   }
 
 function write_middle(n : range(1, 2)) -> unit = {
-  let _ = store((), 64, 0x00000000000094FF, 1, get_slice_int(8, n, 0));
+  let _ = store((), 64, 0x00000000000094FF, 1, get_slice_int(8, n, 0)); // @fork choose-store-x00000000000094ff @join resume-store-x00000000000094ff
   ()
 }
 
@@ -49,10 +49,10 @@ function write_final(data : bits(8)) -> bits(8) = {
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let n : range(1, 2) = if x == 0b1 then 2 else 1;
-  write_first(n);
-  write_middle(n);
-  write_second(n);
-  out_value = write_final(get_slice_int(8, n, 0));
+  let n : range(1, 2) = if x == 0b1 then 2 else 1; // @fork choose-n-range
+  write_first(n); // @fork choose-write-first-n @join resume-write-first-n
+  write_middle(n); // @join resume-write-middle-n
+  write_second(n); // @fork choose-write-second-n
+  out_value = write_final(get_slice_int(8, n, 0)); // @fork choose-out-value-write-final @join resume-out-value-write-final @join resume-out-value-write-final-2
   true
 }

@@ -32,6 +32,7 @@ pub(super) fn branch_arm<'ir, B: BV>(
 ) -> LocalFrame<'ir, B> {
     let mut arm = base.clone();
     arm.pc = pc;
+    arm.observe_control_arm(base);
     arm.region_arm = Some(owner);
     arm.pending_join_branch = Some(Arc::new(guard.clone()));
     let access = cost::make_mut(&mut arm.local_state).speculative_access.as_mut().unwrap();
@@ -1377,6 +1378,7 @@ fn assemble_state<'ir, B: BV>(
     info: SourceLoc,
 ) -> LocalFrame<'ir, B> {
     let PreparedState { frame: mut merged, single_arm_reads } = prepared;
+    merged.observe_control_join(&left, &right, condition);
     let prefix = base.region_merge_records.len();
     merged.region_merge_records.append_suffix(&left.region_merge_records, prefix);
     merged.region_merge_records.append_suffix(&right.region_merge_records, prefix);

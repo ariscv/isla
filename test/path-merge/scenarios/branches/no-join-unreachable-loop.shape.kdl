@@ -1,0 +1,60 @@
+shape no-join-unreachable-loop
+observe out_value
+
+mode off {
+    fork choose-value-x at="prop:35" {
+        arm "(= path_x #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b0)"
+                return "true"
+                reg out_value "#xc3"
+            }
+        }
+        arm "(= path_x #b1)" {
+            fork choose-y-b0 at="prop:37" {
+                arm "(= path_y #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_x #b1) (= path_y #b0))"
+                        return "true"
+                        reg out_value "#xb2"
+                    }
+                }
+                arm "(= path_y #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_x #b1) (= path_y #b1))"
+                        return "true"
+                        reg out_value "#xa1"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-value-x at="prop:35" {
+        arm "(= path_x #b0)"
+        arm "(= path_x #b1)" {
+            fork choose-y-b0 at="prop:37" {
+                arm "(= path_y #b0)"
+                arm "(= path_y #b1)"
+            }
+        }
+    }
+    join resume-finish-value at="prop:39" {
+        group "(= path_x #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b0)"
+                return "true"
+                reg out_value "#xc3"
+            }
+        }
+        group "(and (= path_x #b1) (= path_y #b0))" "(and (= path_x #b1) (= path_y #b1))" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b1)"
+                return "true"
+                reg out_value "(ite (= path_y #b0) #xb2 #xa1)"
+            }
+        }
+    }
+}

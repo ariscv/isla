@@ -1,5 +1,0 @@
-(declare-const path_level (_ BitVec 2))
-(= path_level #b00)
-(= path_level #b01)
-(= path_level #b10)
-(= path_level #b11)

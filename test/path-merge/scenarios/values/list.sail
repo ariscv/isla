@@ -28,6 +28,6 @@ function write_and_check(v : list(bits(1)), x : bits(1)) -> bool = {
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let v : list(bits(1)) = if x == 0b0 then push_bit(0b0, [||]) else push_bit(0b1, [||]);
-  write_and_check(v, x)
+  let v : list(bits(1)) = if x == 0b0 then push_bit(0b0, [||]) else push_bit(0b1, [||]); // @fork choose-v-list
+  write_and_check(v, x) // @join resume-write-and-check-v
 }

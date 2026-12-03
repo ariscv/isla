@@ -1,0 +1,81 @@
+shape four-register-reads
+observe out_value
+
+mode off {
+    fork choose-data-x at="prop:40" {
+        arm "(= path_x #b0)" {
+            fork choose-y-b0 at="prop:41" {
+                arm "(= path_y #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_x #b0) (= path_y #b0))"
+                        return "true"
+                        reg out_value "(ite (= path_z #b0) #b0 #b1)"
+                    }
+                }
+                arm "(= path_y #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_x #b0) (= path_y #b1))"
+                        return "true"
+                        reg out_value "(ite (= path_z #b0) #b0 #b1)"
+                    }
+                }
+            }
+        }
+        arm "(= path_x #b1)" {
+            fork choose-y-b0-2 at="prop:43" {
+                arm "(= path_y #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_x #b1) (= path_y #b0))"
+                        return "true"
+                        reg out_value "(ite (= path_z #b0) #b0 #b1)"
+                    }
+                }
+                arm "(= path_y #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_x #b1) (= path_y #b1))"
+                        return "true"
+                        reg out_value "(ite (= path_z #b0) #b0 #b1)"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-data-x at="prop:40" {
+        arm "(= path_x #b0)" {
+            fork choose-y-b0 at="prop:41" {
+                arm "(= path_y #b0)"
+                arm "(= path_y #b1)"
+            }
+        }
+        arm "(= path_x #b1)" {
+            fork choose-y-b0-2 at="prop:43" {
+                arm "(= path_y #b0)"
+                arm "(= path_y #b1)"
+            }
+        }
+    }
+    join resume-path-z-data at="prop:45"
+    fork choose-label-a at="project_label:34" {
+        arm "(and (= path_x #b0) (= path_y #b0))"
+        arm "(or (and (= path_x #b0) (= path_y #b1)) (= path_x #b1))" {
+            fork choose-label-a-2 at="project_label:34" {
+                arm "(= path_x #b0)"
+                arm "(= path_x #b1)" {
+                    fork choose-label-a-3 at="project_label:34" {
+                        arm "(= path_y #b0)"
+                        arm "(= path_y #b1)"
+                    }
+                }
+            }
+        }
+    }
+    join project-label-join-end at="project_label:end"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_z #b0) #b0 #b1)"
+    }
+}

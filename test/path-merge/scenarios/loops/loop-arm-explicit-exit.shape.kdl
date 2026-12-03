@@ -1,0 +1,60 @@
+shape loop-arm-explicit-exit
+observe out_value
+
+mode off {
+    fork choose-while-i at="prop:35" {
+        arm "(= path_x #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b0)"
+                return "true"
+                reg out_value "#x00"
+            }
+        }
+        arm "(= path_x #b1)" {
+            fork choose-y-b1 at="prop:36" {
+                arm "(= path_y #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_x #b1) (= path_y #b0))"
+                        return "true"
+                        reg out_value "#x01"
+                    }
+                }
+                arm "(= path_y #b1)" {
+                    leaf finish-y-b1 at="prop:36" kind="exit" {
+                        guard "(and (= path_x #b1) (= path_y #b1))"
+                        reg out_value "#x00"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-while-i at="prop:35" {
+        arm "(= path_x #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b0)"
+                return "true"
+                reg out_value "#x00"
+            }
+        }
+        arm "(= path_x #b1)" {
+            fork choose-y-b1 at="prop:36" {
+                arm "(= path_y #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_x #b1) (= path_y #b0))"
+                        return "true"
+                        reg out_value "#x01"
+                    }
+                }
+                arm "(= path_y #b1)" {
+                    leaf finish-y-b1 at="prop:36" kind="exit" {
+                        guard "(and (= path_x #b1) (= path_y #b1))"
+                        reg out_value "#x00"
+                    }
+                }
+            }
+        }
+    }
+}

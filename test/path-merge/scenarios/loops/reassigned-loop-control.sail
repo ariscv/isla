@@ -31,9 +31,9 @@ function round_address(count : bits(2), remaining : bits(2)) -> bits(64) =
 function count_rounds(x : bits(1)) -> bits(2) = {
   var remaining : bits(2) = 0b11;
   var count : bits(2) = 0b00;
-  while remaining != 0b00 do {
+  while remaining != 0b00 do { // @join resume-while-remaining
     let _ = store((), 64, round_address(count, remaining), 1, 0x51);
-    remaining = if count == 0b00 & x == 0b1 then sub_bits(remaining, 0b10) else sub_bits(remaining, 0b01);
+    remaining = if count == 0b00 & x == 0b1 then sub_bits(remaining, 0b10) else sub_bits(remaining, 0b01); // @fork choose-remaining-count @join resume-remaining-count
     count = count + 0b01
   };
   count

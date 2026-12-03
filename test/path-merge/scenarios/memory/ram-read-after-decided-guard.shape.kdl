@@ -1,0 +1,60 @@
+shape ram-read-after-decided-guard
+observe out_value out_payload
+
+mode off {
+    fork choose-x at="step:35" {
+        arm "(or (= path_x #b00) (= path_x #b10))" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(or (= path_x #b00) (= path_x #b10))"
+                return "true"
+                reg out_value "#x00"
+                reg out_payload "#x00"
+            }
+        }
+        arm "(or (= path_x #b01) (= path_x #b11))" {
+            fork choose-data-x at="step:36" {
+                arm "(= path_x #b01)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_x #b01)"
+                        return "true"
+                        reg out_value "#x11"
+                        reg out_payload "#x11"
+                    }
+                }
+                arm "(= path_x #b11)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_x #b11)"
+                        return "true"
+                        reg out_value "#x22"
+                        reg out_payload "#x22"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-x at="step:35" {
+        arm "(or (= path_x #b00) (= path_x #b10))"
+        arm "(or (= path_x #b01) (= path_x #b11))" {
+            fork choose-data-x at="step:36" {
+                arm "(= path_x #b01)"
+                arm "(= path_x #b11)"
+            }
+            join resume-store-x0000000000003000 at="step:37"
+        }
+    }
+    join step-join-end at="step:end"
+    fork choose-stepok-data at="prop:51" {
+        arm "(or (= path_x #b00) (= path_x #b10))"
+        arm "(or (= path_x #b01) (= path_x #b11))"
+    }
+    join resume-value-payload at="prop:50"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (or (= path_x #b00) (= path_x #b10)) #x00 (ite (= path_x #b01) #x11 #x22))"
+        reg out_payload "(ite (or (= path_x #b00) (= path_x #b10)) #x00 (ite (= path_x #b01) #x11 #x22))"
+    }
+}

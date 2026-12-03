@@ -1,0 +1,34 @@
+shape overwrite-dead-string-at-join
+observe out_value
+
+mode off {
+    fork choose-a-b0 at="prop:30" {
+        arm "(= path_a #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_a #b0)"
+                return "true"
+                reg out_value "#b0"
+            }
+        }
+        arm "(= path_a #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_a #b1)"
+                return "true"
+                reg out_value "#b1"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-a-b0 at="prop:30" {
+        arm "(= path_a #b0)"
+        arm "(= path_a #b1)"
+    }
+    join resume-label-done at="prop:31"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_a #b0) #b0 #b1)"
+    }
+}

@@ -49,13 +49,13 @@ register out_value : bits(3)
 
 function check(addr : bits(64)) -> bool = {
   foreach (j from 0 to 3) {
-    if addr[1 .. 0] == get_slice_int(2, j, 0) & path_cfg[j] == bitone then return true
+    if addr[1 .. 0] == get_slice_int(2, j, 0) & path_cfg[j] == bitone then return true // @fork choose-addr-get-slice-int
   };
   false
 }
 
 function step(i : range(0, 3), addr : bits(64)) -> bool =
-  if check(addr) then {
+  if check(addr) then { // @fork choose-check-addr
     let _ = store((), 64, addr, 1, get_slice_int(8, i + 1, 0));
     true
   } else false
@@ -63,7 +63,7 @@ function step(i : range(0, 3), addr : bits(64)) -> bool =
 function rounds() -> bits(3) = {
   var addr : bits(64) = 0x0000000000008000;
   foreach (i from 0 to 3) {
-    if not_bool(step(i, addr)) then return get_slice_int(3, i, 0);
+    if not_bool(step(i, addr)) then return get_slice_int(3, i, 0); // @fork choose-not-bool-step
     let entry = load((), 64, 0x0000000000008000, 1);
     addr = addr + sail_zero_extend(entry, 64)
   };

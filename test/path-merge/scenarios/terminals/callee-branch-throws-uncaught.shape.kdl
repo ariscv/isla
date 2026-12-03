@@ -1,0 +1,38 @@
+shape callee-branch-throws-uncaught
+observe out_value
+
+mode off {
+    fork choose-x-b1 at="maybe:32" {
+        arm "(= path_x #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b0)"
+                return "true"
+                reg out_value "#xa1"
+            }
+        }
+        arm "(= path_x #b1)" {
+            leaf finish-x-b1 at="maybe:32" kind="exception" {
+                guard "(= path_x #b1)"
+                reg out_value "#x00"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-x-b1 at="maybe:32" {
+        arm "(= path_x #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b0)"
+                return "true"
+                reg out_value "#xa1"
+            }
+        }
+        arm "(= path_x #b1)" {
+            leaf finish-x-b1 at="maybe:32" kind="exception" {
+                guard "(= path_x #b1)"
+                reg out_value "#x00"
+            }
+        }
+    }
+}

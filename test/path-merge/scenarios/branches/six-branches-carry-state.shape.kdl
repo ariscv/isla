@@ -1,0 +1,871 @@
+shape six-branches-carry-state
+observe out_value R S
+
+mode off {
+    fork choose-x-acc at="prop:177" {
+        arm "(or (= path_x #b000000) (= path_x #b000010) (= path_x #b000100) (= path_x #b000110) (= path_x #b001000) (= path_x #b001010) (= path_x #b001100) (= path_x #b001110) (= path_x #b010000) (= path_x #b010010) (= path_x #b010100) (= path_x #b010110) (= path_x #b011000) (= path_x #b011010) (= path_x #b011100) (= path_x #b011110) (= path_x #b100000) (= path_x #b100010) (= path_x #b100100) (= path_x #b100110) (= path_x #b101000) (= path_x #b101010) (= path_x #b101100) (= path_x #b101110) (= path_x #b110000) (= path_x #b110010) (= path_x #b110100) (= path_x #b110110) (= path_x #b111000) (= path_x #b111010) (= path_x #b111100) (= path_x #b111110))" {
+            fork choose-x-acc-2 at="prop:179" {
+                arm "(or (= path_x #b000000) (= path_x #b000100) (= path_x #b001000) (= path_x #b001100) (= path_x #b010000) (= path_x #b010100) (= path_x #b011000) (= path_x #b011100) (= path_x #b100000) (= path_x #b100100) (= path_x #b101000) (= path_x #b101100) (= path_x #b110000) (= path_x #b110100) (= path_x #b111000) (= path_x #b111100))" {
+                    fork choose-x-acc-3 at="prop:181" {
+                        arm "(or (= path_x #b000000) (= path_x #b001000) (= path_x #b010000) (= path_x #b011000) (= path_x #b100000) (= path_x #b101000) (= path_x #b110000) (= path_x #b111000))" {
+                            fork choose-x-r at="prop:183" {
+                                arm "(or (= path_x #b000000) (= path_x #b010000) (= path_x #b100000) (= path_x #b110000))" {
+                                    fork choose-x-acc-4 at="prop:185" {
+                                        arm "(or (= path_x #b000000) (= path_x #b100000))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b000000)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b000000)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x7c #xfc)"
+                                                        reg R "#xa1"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b100000)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b100000)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x7c #xfc)"
+                                                        reg R "#xa1"
+                                                        reg S "(ite (= path_v #b0) #x7c #xfc)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_x #b010000) (= path_x #b110000))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b010000)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b010000)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x6c #xec)"
+                                                        reg R "#xa1"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b110000)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b110000)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x6c #xec)"
+                                                        reg R "#xa1"
+                                                        reg S "(ite (= path_v #b0) #x6c #xec)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                arm "(or (= path_x #b001000) (= path_x #b011000) (= path_x #b101000) (= path_x #b111000))" {
+                                    fork choose-x-acc-4 at="prop:185" {
+                                        arm "(or (= path_x #b001000) (= path_x #b101000))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b001000)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b001000)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x7c #xfc)"
+                                                        reg R "(ite (= path_v #b0) #x7c #xfc)"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b101000)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b101000)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x7c #xfc)"
+                                                        reg R "(ite (= path_v #b0) #x7c #xfc)"
+                                                        reg S "(ite (= path_v #b0) #x7c #xfc)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_x #b011000) (= path_x #b111000))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b011000)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b011000)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x6c #xec)"
+                                                        reg R "(ite (= path_v #b0) #x7c #xfc)"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b111000)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b111000)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x6c #xec)"
+                                                        reg R "(ite (= path_v #b0) #x7c #xfc)"
+                                                        reg S "(ite (= path_v #b0) #x6c #xec)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        arm "(or (= path_x #b000100) (= path_x #b001100) (= path_x #b010100) (= path_x #b011100) (= path_x #b100100) (= path_x #b101100) (= path_x #b110100) (= path_x #b111100))" {
+                            fork choose-x-r at="prop:183" {
+                                arm "(or (= path_x #b000100) (= path_x #b010100) (= path_x #b100100) (= path_x #b110100))" {
+                                    fork choose-x-acc-4 at="prop:185" {
+                                        arm "(or (= path_x #b000100) (= path_x #b100100))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b000100)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b000100)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x80 #x00)"
+                                                        reg R "#xa1"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b100100)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b100100)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x80 #x00)"
+                                                        reg R "#xa1"
+                                                        reg S "(ite (= path_v #b0) #x80 #x00)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_x #b010100) (= path_x #b110100))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b010100)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b010100)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x90 #x10)"
+                                                        reg R "#xa1"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b110100)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b110100)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x90 #x10)"
+                                                        reg R "#xa1"
+                                                        reg S "(ite (= path_v #b0) #x90 #x10)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                arm "(or (= path_x #b001100) (= path_x #b011100) (= path_x #b101100) (= path_x #b111100))" {
+                                    fork choose-x-acc-4 at="prop:185" {
+                                        arm "(or (= path_x #b001100) (= path_x #b101100))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b001100)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b001100)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x80 #x00)"
+                                                        reg R "(ite (= path_v #b0) #x80 #x00)"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b101100)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b101100)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x80 #x00)"
+                                                        reg R "(ite (= path_v #b0) #x80 #x00)"
+                                                        reg S "(ite (= path_v #b0) #x80 #x00)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_x #b011100) (= path_x #b111100))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b011100)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b011100)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x90 #x10)"
+                                                        reg R "(ite (= path_v #b0) #x80 #x00)"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b111100)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b111100)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x90 #x10)"
+                                                        reg R "(ite (= path_v #b0) #x80 #x00)"
+                                                        reg S "(ite (= path_v #b0) #x90 #x10)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                arm "(or (= path_x #b000010) (= path_x #b000110) (= path_x #b001010) (= path_x #b001110) (= path_x #b010010) (= path_x #b010110) (= path_x #b011010) (= path_x #b011110) (= path_x #b100010) (= path_x #b100110) (= path_x #b101010) (= path_x #b101110) (= path_x #b110010) (= path_x #b110110) (= path_x #b111010) (= path_x #b111110))" {
+                    fork choose-x-acc-3 at="prop:181" {
+                        arm "(or (= path_x #b000010) (= path_x #b001010) (= path_x #b010010) (= path_x #b011010) (= path_x #b100010) (= path_x #b101010) (= path_x #b110010) (= path_x #b111010))" {
+                            fork choose-x-r at="prop:183" {
+                                arm "(or (= path_x #b000010) (= path_x #b010010) (= path_x #b100010) (= path_x #b110010))" {
+                                    fork choose-x-acc-4 at="prop:185" {
+                                        arm "(or (= path_x #b000010) (= path_x #b100010))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b000010)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b000010)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x7e #xfe)"
+                                                        reg R "#xa1"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b100010)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b100010)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x7e #xfe)"
+                                                        reg R "#xa1"
+                                                        reg S "(ite (= path_v #b0) #x7e #xfe)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_x #b010010) (= path_x #b110010))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b010010)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b010010)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x6e #xee)"
+                                                        reg R "#xa1"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b110010)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b110010)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x6e #xee)"
+                                                        reg R "#xa1"
+                                                        reg S "(ite (= path_v #b0) #x6e #xee)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                arm "(or (= path_x #b001010) (= path_x #b011010) (= path_x #b101010) (= path_x #b111010))" {
+                                    fork choose-x-acc-4 at="prop:185" {
+                                        arm "(or (= path_x #b001010) (= path_x #b101010))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b001010)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b001010)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x7e #xfe)"
+                                                        reg R "(ite (= path_v #b0) #x7e #xfe)"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b101010)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b101010)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x7e #xfe)"
+                                                        reg R "(ite (= path_v #b0) #x7e #xfe)"
+                                                        reg S "(ite (= path_v #b0) #x7e #xfe)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_x #b011010) (= path_x #b111010))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b011010)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b011010)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x6e #xee)"
+                                                        reg R "(ite (= path_v #b0) #x7e #xfe)"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b111010)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b111010)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x6e #xee)"
+                                                        reg R "(ite (= path_v #b0) #x7e #xfe)"
+                                                        reg S "(ite (= path_v #b0) #x6e #xee)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        arm "(or (= path_x #b000110) (= path_x #b001110) (= path_x #b010110) (= path_x #b011110) (= path_x #b100110) (= path_x #b101110) (= path_x #b110110) (= path_x #b111110))" {
+                            fork choose-x-r at="prop:183" {
+                                arm "(or (= path_x #b000110) (= path_x #b010110) (= path_x #b100110) (= path_x #b110110))" {
+                                    fork choose-x-acc-4 at="prop:185" {
+                                        arm "(or (= path_x #b000110) (= path_x #b100110))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b000110)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b000110)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x82 #x02)"
+                                                        reg R "#xa1"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b100110)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b100110)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x82 #x02)"
+                                                        reg R "#xa1"
+                                                        reg S "(ite (= path_v #b0) #x82 #x02)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_x #b010110) (= path_x #b110110))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b010110)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b010110)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x92 #x12)"
+                                                        reg R "#xa1"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b110110)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b110110)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x92 #x12)"
+                                                        reg R "#xa1"
+                                                        reg S "(ite (= path_v #b0) #x92 #x12)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                arm "(or (= path_x #b001110) (= path_x #b011110) (= path_x #b101110) (= path_x #b111110))" {
+                                    fork choose-x-acc-4 at="prop:185" {
+                                        arm "(or (= path_x #b001110) (= path_x #b101110))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b001110)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b001110)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x82 #x02)"
+                                                        reg R "(ite (= path_v #b0) #x82 #x02)"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b101110)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b101110)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x82 #x02)"
+                                                        reg R "(ite (= path_v #b0) #x82 #x02)"
+                                                        reg S "(ite (= path_v #b0) #x82 #x02)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_x #b011110) (= path_x #b111110))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b011110)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b011110)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x92 #x12)"
+                                                        reg R "(ite (= path_v #b0) #x82 #x02)"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b111110)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b111110)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x92 #x12)"
+                                                        reg R "(ite (= path_v #b0) #x82 #x02)"
+                                                        reg S "(ite (= path_v #b0) #x92 #x12)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        arm "(or (= path_x #b000001) (= path_x #b000011) (= path_x #b000101) (= path_x #b000111) (= path_x #b001001) (= path_x #b001011) (= path_x #b001101) (= path_x #b001111) (= path_x #b010001) (= path_x #b010011) (= path_x #b010101) (= path_x #b010111) (= path_x #b011001) (= path_x #b011011) (= path_x #b011101) (= path_x #b011111) (= path_x #b100001) (= path_x #b100011) (= path_x #b100101) (= path_x #b100111) (= path_x #b101001) (= path_x #b101011) (= path_x #b101101) (= path_x #b101111) (= path_x #b110001) (= path_x #b110011) (= path_x #b110101) (= path_x #b110111) (= path_x #b111001) (= path_x #b111011) (= path_x #b111101) (= path_x #b111111))" {
+            fork choose-x-acc-2 at="prop:179" {
+                arm "(or (= path_x #b000001) (= path_x #b000101) (= path_x #b001001) (= path_x #b001101) (= path_x #b010001) (= path_x #b010101) (= path_x #b011001) (= path_x #b011101) (= path_x #b100001) (= path_x #b100101) (= path_x #b101001) (= path_x #b101101) (= path_x #b110001) (= path_x #b110101) (= path_x #b111001) (= path_x #b111101))" {
+                    fork choose-x-acc-3 at="prop:181" {
+                        arm "(or (= path_x #b000001) (= path_x #b001001) (= path_x #b010001) (= path_x #b011001) (= path_x #b100001) (= path_x #b101001) (= path_x #b110001) (= path_x #b111001))" {
+                            fork choose-x-r at="prop:183" {
+                                arm "(or (= path_x #b000001) (= path_x #b010001) (= path_x #b100001) (= path_x #b110001))" {
+                                    fork choose-x-acc-4 at="prop:185" {
+                                        arm "(or (= path_x #b000001) (= path_x #b100001))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b000001)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b000001)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x7d #xfd)"
+                                                        reg R "#xa1"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b100001)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b100001)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x7d #xfd)"
+                                                        reg R "#xa1"
+                                                        reg S "(ite (= path_v #b0) #x7d #xfd)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_x #b010001) (= path_x #b110001))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b010001)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b010001)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x6d #xed)"
+                                                        reg R "#xa1"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b110001)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b110001)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x6d #xed)"
+                                                        reg R "#xa1"
+                                                        reg S "(ite (= path_v #b0) #x6d #xed)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                arm "(or (= path_x #b001001) (= path_x #b011001) (= path_x #b101001) (= path_x #b111001))" {
+                                    fork choose-x-acc-4 at="prop:185" {
+                                        arm "(or (= path_x #b001001) (= path_x #b101001))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b001001)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b001001)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x7d #xfd)"
+                                                        reg R "(ite (= path_v #b0) #x7d #xfd)"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b101001)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b101001)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x7d #xfd)"
+                                                        reg R "(ite (= path_v #b0) #x7d #xfd)"
+                                                        reg S "(ite (= path_v #b0) #x7d #xfd)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_x #b011001) (= path_x #b111001))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b011001)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b011001)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x6d #xed)"
+                                                        reg R "(ite (= path_v #b0) #x7d #xfd)"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b111001)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b111001)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x6d #xed)"
+                                                        reg R "(ite (= path_v #b0) #x7d #xfd)"
+                                                        reg S "(ite (= path_v #b0) #x6d #xed)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        arm "(or (= path_x #b000101) (= path_x #b001101) (= path_x #b010101) (= path_x #b011101) (= path_x #b100101) (= path_x #b101101) (= path_x #b110101) (= path_x #b111101))" {
+                            fork choose-x-r at="prop:183" {
+                                arm "(or (= path_x #b000101) (= path_x #b010101) (= path_x #b100101) (= path_x #b110101))" {
+                                    fork choose-x-acc-4 at="prop:185" {
+                                        arm "(or (= path_x #b000101) (= path_x #b100101))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b000101)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b000101)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x81 #x01)"
+                                                        reg R "#xa1"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b100101)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b100101)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x81 #x01)"
+                                                        reg R "#xa1"
+                                                        reg S "(ite (= path_v #b0) #x81 #x01)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_x #b010101) (= path_x #b110101))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b010101)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b010101)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x91 #x11)"
+                                                        reg R "#xa1"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b110101)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b110101)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x91 #x11)"
+                                                        reg R "#xa1"
+                                                        reg S "(ite (= path_v #b0) #x91 #x11)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                arm "(or (= path_x #b001101) (= path_x #b011101) (= path_x #b101101) (= path_x #b111101))" {
+                                    fork choose-x-acc-4 at="prop:185" {
+                                        arm "(or (= path_x #b001101) (= path_x #b101101))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b001101)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b001101)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x81 #x01)"
+                                                        reg R "(ite (= path_v #b0) #x81 #x01)"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b101101)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b101101)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x81 #x01)"
+                                                        reg R "(ite (= path_v #b0) #x81 #x01)"
+                                                        reg S "(ite (= path_v #b0) #x81 #x01)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_x #b011101) (= path_x #b111101))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b011101)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b011101)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x91 #x11)"
+                                                        reg R "(ite (= path_v #b0) #x81 #x01)"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b111101)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b111101)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x91 #x11)"
+                                                        reg R "(ite (= path_v #b0) #x81 #x01)"
+                                                        reg S "(ite (= path_v #b0) #x91 #x11)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                arm "(or (= path_x #b000011) (= path_x #b000111) (= path_x #b001011) (= path_x #b001111) (= path_x #b010011) (= path_x #b010111) (= path_x #b011011) (= path_x #b011111) (= path_x #b100011) (= path_x #b100111) (= path_x #b101011) (= path_x #b101111) (= path_x #b110011) (= path_x #b110111) (= path_x #b111011) (= path_x #b111111))" {
+                    fork choose-x-acc-3 at="prop:181" {
+                        arm "(or (= path_x #b000011) (= path_x #b001011) (= path_x #b010011) (= path_x #b011011) (= path_x #b100011) (= path_x #b101011) (= path_x #b110011) (= path_x #b111011))" {
+                            fork choose-x-r at="prop:183" {
+                                arm "(or (= path_x #b000011) (= path_x #b010011) (= path_x #b100011) (= path_x #b110011))" {
+                                    fork choose-x-acc-4 at="prop:185" {
+                                        arm "(or (= path_x #b000011) (= path_x #b100011))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b000011)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b000011)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x7f #xff)"
+                                                        reg R "#xa1"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b100011)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b100011)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x7f #xff)"
+                                                        reg R "#xa1"
+                                                        reg S "(ite (= path_v #b0) #x7f #xff)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_x #b010011) (= path_x #b110011))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b010011)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b010011)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x6f #xef)"
+                                                        reg R "#xa1"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b110011)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b110011)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x6f #xef)"
+                                                        reg R "#xa1"
+                                                        reg S "(ite (= path_v #b0) #x6f #xef)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                arm "(or (= path_x #b001011) (= path_x #b011011) (= path_x #b101011) (= path_x #b111011))" {
+                                    fork choose-x-acc-4 at="prop:185" {
+                                        arm "(or (= path_x #b001011) (= path_x #b101011))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b001011)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b001011)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x7f #xff)"
+                                                        reg R "(ite (= path_v #b0) #x7f #xff)"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b101011)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b101011)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x7f #xff)"
+                                                        reg R "(ite (= path_v #b0) #x7f #xff)"
+                                                        reg S "(ite (= path_v #b0) #x7f #xff)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_x #b011011) (= path_x #b111011))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b011011)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b011011)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x6f #xef)"
+                                                        reg R "(ite (= path_v #b0) #x7f #xff)"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b111011)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b111011)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x6f #xef)"
+                                                        reg R "(ite (= path_v #b0) #x7f #xff)"
+                                                        reg S "(ite (= path_v #b0) #x6f #xef)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        arm "(or (= path_x #b000111) (= path_x #b001111) (= path_x #b010111) (= path_x #b011111) (= path_x #b100111) (= path_x #b101111) (= path_x #b110111) (= path_x #b111111))" {
+                            fork choose-x-r at="prop:183" {
+                                arm "(or (= path_x #b000111) (= path_x #b010111) (= path_x #b100111) (= path_x #b110111))" {
+                                    fork choose-x-acc-4 at="prop:185" {
+                                        arm "(or (= path_x #b000111) (= path_x #b100111))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b000111)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b000111)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x83 #x03)"
+                                                        reg R "#xa1"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b100111)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b100111)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x83 #x03)"
+                                                        reg R "#xa1"
+                                                        reg S "(ite (= path_v #b0) #x83 #x03)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_x #b010111) (= path_x #b110111))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b010111)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b010111)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x93 #x13)"
+                                                        reg R "#xa1"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b110111)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b110111)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x93 #x13)"
+                                                        reg R "#xa1"
+                                                        reg S "(ite (= path_v #b0) #x93 #x13)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                arm "(or (= path_x #b001111) (= path_x #b011111) (= path_x #b101111) (= path_x #b111111))" {
+                                    fork choose-x-acc-4 at="prop:185" {
+                                        arm "(or (= path_x #b001111) (= path_x #b101111))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b001111)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b001111)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x83 #x03)"
+                                                        reg R "(ite (= path_v #b0) #x83 #x03)"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b101111)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b101111)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x83 #x03)"
+                                                        reg R "(ite (= path_v #b0) #x83 #x03)"
+                                                        reg S "(ite (= path_v #b0) #x83 #x03)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_x #b011111) (= path_x #b111111))" {
+                                            fork choose-x-s at="prop:187" {
+                                                arm "(= path_x #b011111)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b011111)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x93 #x13)"
+                                                        reg R "(ite (= path_v #b0) #x83 #x03)"
+                                                        reg S "#xb2"
+                                                    }
+                                                }
+                                                arm "(= path_x #b111111)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_x #b111111)"
+                                                        return "true"
+                                                        reg out_value "(ite (= path_v #b0) #x93 #x13)"
+                                                        reg R "(ite (= path_v #b0) #x83 #x03)"
+                                                        reg S "(ite (= path_v #b0) #x93 #x13)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-x-acc at="prop:177" {
+        arm "(or (= path_x #b000000) (= path_x #b000010) (= path_x #b000100) (= path_x #b000110) (= path_x #b001000) (= path_x #b001010) (= path_x #b001100) (= path_x #b001110) (= path_x #b010000) (= path_x #b010010) (= path_x #b010100) (= path_x #b010110) (= path_x #b011000) (= path_x #b011010) (= path_x #b011100) (= path_x #b011110) (= path_x #b100000) (= path_x #b100010) (= path_x #b100100) (= path_x #b100110) (= path_x #b101000) (= path_x #b101010) (= path_x #b101100) (= path_x #b101110) (= path_x #b110000) (= path_x #b110010) (= path_x #b110100) (= path_x #b110110) (= path_x #b111000) (= path_x #b111010) (= path_x #b111100) (= path_x #b111110))"
+        arm "(or (= path_x #b000001) (= path_x #b000011) (= path_x #b000101) (= path_x #b000111) (= path_x #b001001) (= path_x #b001011) (= path_x #b001101) (= path_x #b001111) (= path_x #b010001) (= path_x #b010011) (= path_x #b010101) (= path_x #b010111) (= path_x #b011001) (= path_x #b011011) (= path_x #b011101) (= path_x #b011111) (= path_x #b100001) (= path_x #b100011) (= path_x #b100101) (= path_x #b100111) (= path_x #b101001) (= path_x #b101011) (= path_x #b101101) (= path_x #b101111) (= path_x #b110001) (= path_x #b110011) (= path_x #b110101) (= path_x #b110111) (= path_x #b111001) (= path_x #b111011) (= path_x #b111101) (= path_x #b111111))"
+    }
+    join resume-probe-join-after-bit-0 at="prop:178"
+    fork choose-x-acc-2 at="prop:179" {
+        arm "(or (= path_x #b000000) (= path_x #b000001) (= path_x #b000100) (= path_x #b000101) (= path_x #b001000) (= path_x #b001001) (= path_x #b001100) (= path_x #b001101) (= path_x #b010000) (= path_x #b010001) (= path_x #b010100) (= path_x #b010101) (= path_x #b011000) (= path_x #b011001) (= path_x #b011100) (= path_x #b011101) (= path_x #b100000) (= path_x #b100001) (= path_x #b100100) (= path_x #b100101) (= path_x #b101000) (= path_x #b101001) (= path_x #b101100) (= path_x #b101101) (= path_x #b110000) (= path_x #b110001) (= path_x #b110100) (= path_x #b110101) (= path_x #b111000) (= path_x #b111001) (= path_x #b111100) (= path_x #b111101))"
+        arm "(or (= path_x #b000010) (= path_x #b000011) (= path_x #b000110) (= path_x #b000111) (= path_x #b001010) (= path_x #b001011) (= path_x #b001110) (= path_x #b001111) (= path_x #b010010) (= path_x #b010011) (= path_x #b010110) (= path_x #b010111) (= path_x #b011010) (= path_x #b011011) (= path_x #b011110) (= path_x #b011111) (= path_x #b100010) (= path_x #b100011) (= path_x #b100110) (= path_x #b100111) (= path_x #b101010) (= path_x #b101011) (= path_x #b101110) (= path_x #b101111) (= path_x #b110010) (= path_x #b110011) (= path_x #b110110) (= path_x #b110111) (= path_x #b111010) (= path_x #b111011) (= path_x #b111110) (= path_x #b111111))"
+    }
+    join resume-probe-join-after-bit-1 at="prop:180"
+    fork choose-x-acc-3 at="prop:181" {
+        arm "(or (= path_x #b000000) (= path_x #b000001) (= path_x #b000010) (= path_x #b000011) (= path_x #b001000) (= path_x #b001001) (= path_x #b001010) (= path_x #b001011) (= path_x #b010000) (= path_x #b010001) (= path_x #b010010) (= path_x #b010011) (= path_x #b011000) (= path_x #b011001) (= path_x #b011010) (= path_x #b011011) (= path_x #b100000) (= path_x #b100001) (= path_x #b100010) (= path_x #b100011) (= path_x #b101000) (= path_x #b101001) (= path_x #b101010) (= path_x #b101011) (= path_x #b110000) (= path_x #b110001) (= path_x #b110010) (= path_x #b110011) (= path_x #b111000) (= path_x #b111001) (= path_x #b111010) (= path_x #b111011))"
+        arm "(or (= path_x #b000100) (= path_x #b000101) (= path_x #b000110) (= path_x #b000111) (= path_x #b001100) (= path_x #b001101) (= path_x #b001110) (= path_x #b001111) (= path_x #b010100) (= path_x #b010101) (= path_x #b010110) (= path_x #b010111) (= path_x #b011100) (= path_x #b011101) (= path_x #b011110) (= path_x #b011111) (= path_x #b100100) (= path_x #b100101) (= path_x #b100110) (= path_x #b100111) (= path_x #b101100) (= path_x #b101101) (= path_x #b101110) (= path_x #b101111) (= path_x #b110100) (= path_x #b110101) (= path_x #b110110) (= path_x #b110111) (= path_x #b111100) (= path_x #b111101) (= path_x #b111110) (= path_x #b111111))"
+    }
+    join resume-probe-join-after-bit-2 at="prop:182"
+    fork choose-x-r at="prop:183" {
+        arm "(or (= path_x #b000000) (= path_x #b000001) (= path_x #b000010) (= path_x #b000011) (= path_x #b000100) (= path_x #b000101) (= path_x #b000110) (= path_x #b000111) (= path_x #b010000) (= path_x #b010001) (= path_x #b010010) (= path_x #b010011) (= path_x #b010100) (= path_x #b010101) (= path_x #b010110) (= path_x #b010111) (= path_x #b100000) (= path_x #b100001) (= path_x #b100010) (= path_x #b100011) (= path_x #b100100) (= path_x #b100101) (= path_x #b100110) (= path_x #b100111) (= path_x #b110000) (= path_x #b110001) (= path_x #b110010) (= path_x #b110011) (= path_x #b110100) (= path_x #b110101) (= path_x #b110110) (= path_x #b110111))"
+        arm "(or (= path_x #b001000) (= path_x #b001001) (= path_x #b001010) (= path_x #b001011) (= path_x #b001100) (= path_x #b001101) (= path_x #b001110) (= path_x #b001111) (= path_x #b011000) (= path_x #b011001) (= path_x #b011010) (= path_x #b011011) (= path_x #b011100) (= path_x #b011101) (= path_x #b011110) (= path_x #b011111) (= path_x #b101000) (= path_x #b101001) (= path_x #b101010) (= path_x #b101011) (= path_x #b101100) (= path_x #b101101) (= path_x #b101110) (= path_x #b101111) (= path_x #b111000) (= path_x #b111001) (= path_x #b111010) (= path_x #b111011) (= path_x #b111100) (= path_x #b111101) (= path_x #b111110) (= path_x #b111111))"
+    }
+    join resume-probe-join-after-bit-3 at="prop:184"
+    fork choose-x-acc-4 at="prop:185" {
+        arm "(or (= path_x #b000000) (= path_x #b000001) (= path_x #b000010) (= path_x #b000011) (= path_x #b000100) (= path_x #b000101) (= path_x #b000110) (= path_x #b000111) (= path_x #b001000) (= path_x #b001001) (= path_x #b001010) (= path_x #b001011) (= path_x #b001100) (= path_x #b001101) (= path_x #b001110) (= path_x #b001111) (= path_x #b100000) (= path_x #b100001) (= path_x #b100010) (= path_x #b100011) (= path_x #b100100) (= path_x #b100101) (= path_x #b100110) (= path_x #b100111) (= path_x #b101000) (= path_x #b101001) (= path_x #b101010) (= path_x #b101011) (= path_x #b101100) (= path_x #b101101) (= path_x #b101110) (= path_x #b101111))"
+        arm "(or (= path_x #b010000) (= path_x #b010001) (= path_x #b010010) (= path_x #b010011) (= path_x #b010100) (= path_x #b010101) (= path_x #b010110) (= path_x #b010111) (= path_x #b011000) (= path_x #b011001) (= path_x #b011010) (= path_x #b011011) (= path_x #b011100) (= path_x #b011101) (= path_x #b011110) (= path_x #b011111) (= path_x #b110000) (= path_x #b110001) (= path_x #b110010) (= path_x #b110011) (= path_x #b110100) (= path_x #b110101) (= path_x #b110110) (= path_x #b110111) (= path_x #b111000) (= path_x #b111001) (= path_x #b111010) (= path_x #b111011) (= path_x #b111100) (= path_x #b111101) (= path_x #b111110) (= path_x #b111111))"
+    }
+    join resume-probe-join-after-bit-4 at="prop:186"
+    fork choose-x-s at="prop:187" {
+        arm "(or (= path_x #b000000) (= path_x #b000001) (= path_x #b000010) (= path_x #b000011) (= path_x #b000100) (= path_x #b000101) (= path_x #b000110) (= path_x #b000111) (= path_x #b001000) (= path_x #b001001) (= path_x #b001010) (= path_x #b001011) (= path_x #b001100) (= path_x #b001101) (= path_x #b001110) (= path_x #b001111) (= path_x #b010000) (= path_x #b010001) (= path_x #b010010) (= path_x #b010011) (= path_x #b010100) (= path_x #b010101) (= path_x #b010110) (= path_x #b010111) (= path_x #b011000) (= path_x #b011001) (= path_x #b011010) (= path_x #b011011) (= path_x #b011100) (= path_x #b011101) (= path_x #b011110) (= path_x #b011111))"
+        arm "(or (= path_x #b100000) (= path_x #b100001) (= path_x #b100010) (= path_x #b100011) (= path_x #b100100) (= path_x #b100101) (= path_x #b100110) (= path_x #b100111) (= path_x #b101000) (= path_x #b101001) (= path_x #b101010) (= path_x #b101011) (= path_x #b101100) (= path_x #b101101) (= path_x #b101110) (= path_x #b101111) (= path_x #b110000) (= path_x #b110001) (= path_x #b110010) (= path_x #b110011) (= path_x #b110100) (= path_x #b110101) (= path_x #b110110) (= path_x #b110111) (= path_x #b111000) (= path_x #b111001) (= path_x #b111010) (= path_x #b111011) (= path_x #b111100) (= path_x #b111101) (= path_x #b111110) (= path_x #b111111))"
+    }
+    join resume-finish-acc at="prop:188"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (and (or (= path_x #b000000) (= path_x #b001000) (= path_x #b100000) (= path_x #b101000)) (= path_v #b0)) #x7c (ite (and (or (= path_x #b000000) (= path_x #b001000) (= path_x #b100000) (= path_x #b101000)) (= path_v #b1)) #xfc (ite (and (or (= path_x #b000001) (= path_x #b001001) (= path_x #b100001) (= path_x #b101001)) (= path_v #b0)) #x7d (ite (and (or (= path_x #b000001) (= path_x #b001001) (= path_x #b100001) (= path_x #b101001)) (= path_v #b1)) #xfd (ite (and (or (= path_x #b000010) (= path_x #b001010) (= path_x #b100010) (= path_x #b101010)) (= path_v #b0)) #x7e (ite (and (or (= path_x #b000010) (= path_x #b001010) (= path_x #b100010) (= path_x #b101010)) (= path_v #b1)) #xfe (ite (and (or (= path_x #b000011) (= path_x #b001011) (= path_x #b100011) (= path_x #b101011)) (= path_v #b0)) #x7f (ite (and (or (= path_x #b000011) (= path_x #b001011) (= path_x #b100011) (= path_x #b101011)) (= path_v #b1)) #xff (ite (and (or (= path_x #b000100) (= path_x #b001100) (= path_x #b100100) (= path_x #b101100)) (= path_v #b0)) #x80 (ite (and (or (= path_x #b000100) (= path_x #b001100) (= path_x #b100100) (= path_x #b101100)) (= path_v #b1)) #x00 (ite (and (or (= path_x #b000101) (= path_x #b001101) (= path_x #b100101) (= path_x #b101101)) (= path_v #b0)) #x81 (ite (and (or (= path_x #b000101) (= path_x #b001101) (= path_x #b100101) (= path_x #b101101)) (= path_v #b1)) #x01 (ite (and (or (= path_x #b000110) (= path_x #b001110) (= path_x #b100110) (= path_x #b101110)) (= path_v #b0)) #x82 (ite (and (or (= path_x #b000110) (= path_x #b001110) (= path_x #b100110) (= path_x #b101110)) (= path_v #b1)) #x02 (ite (and (or (= path_x #b000111) (= path_x #b001111) (= path_x #b100111) (= path_x #b101111)) (= path_v #b0)) #x83 (ite (and (or (= path_x #b000111) (= path_x #b001111) (= path_x #b100111) (= path_x #b101111)) (= path_v #b1)) #x03 (ite (and (or (= path_x #b010000) (= path_x #b011000) (= path_x #b110000) (= path_x #b111000)) (= path_v #b0)) #x6c (ite (and (or (= path_x #b010000) (= path_x #b011000) (= path_x #b110000) (= path_x #b111000)) (= path_v #b1)) #xec (ite (and (or (= path_x #b010001) (= path_x #b011001) (= path_x #b110001) (= path_x #b111001)) (= path_v #b0)) #x6d (ite (and (or (= path_x #b010001) (= path_x #b011001) (= path_x #b110001) (= path_x #b111001)) (= path_v #b1)) #xed (ite (and (or (= path_x #b010010) (= path_x #b011010) (= path_x #b110010) (= path_x #b111010)) (= path_v #b0)) #x6e (ite (and (or (= path_x #b010010) (= path_x #b011010) (= path_x #b110010) (= path_x #b111010)) (= path_v #b1)) #xee (ite (and (or (= path_x #b010011) (= path_x #b011011) (= path_x #b110011) (= path_x #b111011)) (= path_v #b0)) #x6f (ite (and (or (= path_x #b010011) (= path_x #b011011) (= path_x #b110011) (= path_x #b111011)) (= path_v #b1)) #xef (ite (and (or (= path_x #b010100) (= path_x #b011100) (= path_x #b110100) (= path_x #b111100)) (= path_v #b0)) #x90 (ite (and (or (= path_x #b010100) (= path_x #b011100) (= path_x #b110100) (= path_x #b111100)) (= path_v #b1)) #x10 (ite (and (or (= path_x #b010101) (= path_x #b011101) (= path_x #b110101) (= path_x #b111101)) (= path_v #b0)) #x91 (ite (and (or (= path_x #b010101) (= path_x #b011101) (= path_x #b110101) (= path_x #b111101)) (= path_v #b1)) #x11 (ite (and (or (= path_x #b010110) (= path_x #b011110) (= path_x #b110110) (= path_x #b111110)) (= path_v #b0)) #x92 (ite (and (or (= path_x #b010110) (= path_x #b011110) (= path_x #b110110) (= path_x #b111110)) (= path_v #b1)) #x12 (ite (and (or (= path_x #b010111) (= path_x #b011111) (= path_x #b110111) (= path_x #b111111)) (= path_v #b0)) #x93 #x13)))))))))))))))))))))))))))))))"
+        reg R "(ite (or (= path_x #b000000) (= path_x #b000001) (= path_x #b000010) (= path_x #b000011) (= path_x #b000100) (= path_x #b000101) (= path_x #b000110) (= path_x #b000111) (= path_x #b010000) (= path_x #b010001) (= path_x #b010010) (= path_x #b010011) (= path_x #b010100) (= path_x #b010101) (= path_x #b010110) (= path_x #b010111) (= path_x #b100000) (= path_x #b100001) (= path_x #b100010) (= path_x #b100011) (= path_x #b100100) (= path_x #b100101) (= path_x #b100110) (= path_x #b100111) (= path_x #b110000) (= path_x #b110001) (= path_x #b110010) (= path_x #b110011) (= path_x #b110100) (= path_x #b110101) (= path_x #b110110) (= path_x #b110111)) #xa1 (ite (and (or (= path_x #b001000) (= path_x #b011000) (= path_x #b101000) (= path_x #b111000)) (= path_v #b0)) #x7c (ite (and (or (= path_x #b001000) (= path_x #b011000) (= path_x #b101000) (= path_x #b111000)) (= path_v #b1)) #xfc (ite (and (or (= path_x #b001001) (= path_x #b011001) (= path_x #b101001) (= path_x #b111001)) (= path_v #b0)) #x7d (ite (and (or (= path_x #b001001) (= path_x #b011001) (= path_x #b101001) (= path_x #b111001)) (= path_v #b1)) #xfd (ite (and (or (= path_x #b001010) (= path_x #b011010) (= path_x #b101010) (= path_x #b111010)) (= path_v #b0)) #x7e (ite (and (or (= path_x #b001010) (= path_x #b011010) (= path_x #b101010) (= path_x #b111010)) (= path_v #b1)) #xfe (ite (and (or (= path_x #b001011) (= path_x #b011011) (= path_x #b101011) (= path_x #b111011)) (= path_v #b0)) #x7f (ite (and (or (= path_x #b001011) (= path_x #b011011) (= path_x #b101011) (= path_x #b111011)) (= path_v #b1)) #xff (ite (and (or (= path_x #b001100) (= path_x #b011100) (= path_x #b101100) (= path_x #b111100)) (= path_v #b0)) #x80 (ite (and (or (= path_x #b001100) (= path_x #b011100) (= path_x #b101100) (= path_x #b111100)) (= path_v #b1)) #x00 (ite (and (or (= path_x #b001101) (= path_x #b011101) (= path_x #b101101) (= path_x #b111101)) (= path_v #b0)) #x81 (ite (and (or (= path_x #b001101) (= path_x #b011101) (= path_x #b101101) (= path_x #b111101)) (= path_v #b1)) #x01 (ite (and (or (= path_x #b001110) (= path_x #b011110) (= path_x #b101110) (= path_x #b111110)) (= path_v #b0)) #x82 (ite (and (or (= path_x #b001110) (= path_x #b011110) (= path_x #b101110) (= path_x #b111110)) (= path_v #b1)) #x02 (ite (and (or (= path_x #b001111) (= path_x #b011111) (= path_x #b101111) (= path_x #b111111)) (= path_v #b0)) #x83 #x03))))))))))))))))"
+        reg S "(ite (or (= path_x #b000000) (= path_x #b000001) (= path_x #b000010) (= path_x #b000011) (= path_x #b000100) (= path_x #b000101) (= path_x #b000110) (= path_x #b000111) (= path_x #b001000) (= path_x #b001001) (= path_x #b001010) (= path_x #b001011) (= path_x #b001100) (= path_x #b001101) (= path_x #b001110) (= path_x #b001111) (= path_x #b010000) (= path_x #b010001) (= path_x #b010010) (= path_x #b010011) (= path_x #b010100) (= path_x #b010101) (= path_x #b010110) (= path_x #b010111) (= path_x #b011000) (= path_x #b011001) (= path_x #b011010) (= path_x #b011011) (= path_x #b011100) (= path_x #b011101) (= path_x #b011110) (= path_x #b011111)) #xb2 (ite (and (or (= path_x #b100000) (= path_x #b101000)) (= path_v #b0)) #x7c (ite (and (or (= path_x #b100000) (= path_x #b101000)) (= path_v #b1)) #xfc (ite (and (or (= path_x #b100001) (= path_x #b101001)) (= path_v #b0)) #x7d (ite (and (or (= path_x #b100001) (= path_x #b101001)) (= path_v #b1)) #xfd (ite (and (or (= path_x #b100010) (= path_x #b101010)) (= path_v #b0)) #x7e (ite (and (or (= path_x #b100010) (= path_x #b101010)) (= path_v #b1)) #xfe (ite (and (or (= path_x #b100011) (= path_x #b101011)) (= path_v #b0)) #x7f (ite (and (or (= path_x #b100011) (= path_x #b101011)) (= path_v #b1)) #xff (ite (and (or (= path_x #b100100) (= path_x #b101100)) (= path_v #b0)) #x80 (ite (and (or (= path_x #b100100) (= path_x #b101100)) (= path_v #b1)) #x00 (ite (and (or (= path_x #b100101) (= path_x #b101101)) (= path_v #b0)) #x81 (ite (and (or (= path_x #b100101) (= path_x #b101101)) (= path_v #b1)) #x01 (ite (and (or (= path_x #b100110) (= path_x #b101110)) (= path_v #b0)) #x82 (ite (and (or (= path_x #b100110) (= path_x #b101110)) (= path_v #b1)) #x02 (ite (and (or (= path_x #b100111) (= path_x #b101111)) (= path_v #b0)) #x83 (ite (and (or (= path_x #b100111) (= path_x #b101111)) (= path_v #b1)) #x03 (ite (and (or (= path_x #b110000) (= path_x #b111000)) (= path_v #b0)) #x6c (ite (and (or (= path_x #b110000) (= path_x #b111000)) (= path_v #b1)) #xec (ite (and (or (= path_x #b110001) (= path_x #b111001)) (= path_v #b0)) #x6d (ite (and (or (= path_x #b110001) (= path_x #b111001)) (= path_v #b1)) #xed (ite (and (or (= path_x #b110010) (= path_x #b111010)) (= path_v #b0)) #x6e (ite (and (or (= path_x #b110010) (= path_x #b111010)) (= path_v #b1)) #xee (ite (and (or (= path_x #b110011) (= path_x #b111011)) (= path_v #b0)) #x6f (ite (and (or (= path_x #b110011) (= path_x #b111011)) (= path_v #b1)) #xef (ite (and (or (= path_x #b110100) (= path_x #b111100)) (= path_v #b0)) #x90 (ite (and (or (= path_x #b110100) (= path_x #b111100)) (= path_v #b1)) #x10 (ite (and (or (= path_x #b110101) (= path_x #b111101)) (= path_v #b0)) #x91 (ite (and (or (= path_x #b110101) (= path_x #b111101)) (= path_v #b1)) #x11 (ite (and (or (= path_x #b110110) (= path_x #b111110)) (= path_v #b0)) #x92 (ite (and (or (= path_x #b110110) (= path_x #b111110)) (= path_v #b1)) #x12 (ite (and (or (= path_x #b110111) (= path_x #b111111)) (= path_v #b0)) #x93 #x13))))))))))))))))))))))))))))))))"
+    }
+}

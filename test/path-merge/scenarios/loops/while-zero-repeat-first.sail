@@ -49,10 +49,10 @@ function after_while() -> unit = ()
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let n : bits(2) = if x == 0b1 then 0b10 else 0b00;
-  let before = while_steps(n);
-  after_while();
-  let after = repeat_steps(n);
-  out_value = finish_value(before @ after);
+  let n : bits(2) = if x == 0b1 then 0b10 else 0b00; // @fork choose-n-x
+  let before = while_steps(n); // @fork choose-before-while-steps @join resume-before-while-steps
+  after_while(); // @join resume-after-while
+  let after = repeat_steps(n); // @fork choose-after-repeat-steps
+  out_value = finish_value(before @ after); // @join resume-out-value-finish-value
   true
 }

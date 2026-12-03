@@ -1,0 +1,85 @@
+shape group-live-labels-before-last-use
+observe out_value
+
+mode off {
+    fork choose-a-b0 at="prop:47" {
+        arm "(= path_a #b0)" {
+            fork choose-z-b0 at="prop:48" {
+                arm "(= path_z #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_a #b0) (= path_z #b0))"
+                        return "true"
+                        reg out_value "#b00"
+                    }
+                }
+                arm "(= path_z #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_a #b0) (= path_z #b1))"
+                        return "true"
+                        reg out_value "#b11"
+                    }
+                }
+            }
+        }
+        arm "(= path_a #b1)" {
+            fork choose-w-b0 at="prop:51" {
+                arm "(= path_w #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_a #b1) (= path_w #b0))"
+                        return "true"
+                        reg out_value "#b10"
+                    }
+                }
+                arm "(= path_w #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_a #b1) (= path_w #b1))"
+                        return "true"
+                        reg out_value "#b01"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-a-b0 at="prop:47" {
+        arm "(= path_a #b0)" {
+            fork choose-z-b0 at="prop:48" {
+                arm "(= path_z #b0)"
+                arm "(= path_z #b1)"
+            }
+        }
+        arm "(= path_a #b1)" {
+            fork choose-w-b0 at="prop:51" {
+                arm "(= path_w #b0)"
+                arm "(= path_w #b1)"
+            }
+        }
+    }
+    join resume-out-value-encode-label at="prop:54" {
+        group "(and (= path_a #b0) (= path_z #b0))" "(and (= path_a #b1) (= path_w #b0))"
+        group "(and (= path_a #b0) (= path_z #b1))" "(and (= path_a #b1) (= path_w #b1))"
+    }
+    join resume-out-value-encode-label-2 at="prop:54"
+    fork choose-a-b0-2 at="prop:56" {
+        arm "(= path_a #b0)" {
+            fork choose-a-b0-4 at="prop:56" {
+                arm "(= path_z #b0)"
+                arm "(= path_z #b1)"
+            }
+        }
+        arm "(= path_a #b1)" {
+            fork choose-a-b0-3 at="prop:56" {
+                arm "(= path_w #b0)"
+                arm "(= path_w #b1)"
+            }
+        }
+    }
+    join resume-out-value-expected at="prop:57"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (and (= path_a #b0) (= path_z #b0)) #b00 (ite (and (= path_a #b0) (= path_z #b1)) #b11 (ite (and (= path_a #b1) (= path_w #b0)) #b10 #b01)))"
+    }
+}

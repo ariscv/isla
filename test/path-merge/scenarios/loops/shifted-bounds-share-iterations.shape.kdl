@@ -1,0 +1,71 @@
+shape shifted-bounds-share-iterations
+observe out_value
+
+mode off {
+    fork choose-first-range at="prop:33" {
+        arm "(or (= path_x #b00) (= path_x #b10))" {
+            fork choose-last-range at="prop:34" {
+                arm "(= path_x #b00)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_x #b00)"
+                        return "true"
+                        reg out_value "#x00"
+                    }
+                }
+                arm "(= path_x #b10)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_x #b10)"
+                        return "true"
+                        reg out_value "#x01"
+                    }
+                }
+            }
+        }
+        arm "(or (= path_x #b01) (= path_x #b11))" {
+            fork choose-last-range at="prop:34" {
+                arm "(= path_x #b01)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_x #b01)"
+                        return "true"
+                        reg out_value "#x00"
+                    }
+                }
+                arm "(= path_x #b11)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_x #b11)"
+                        return "true"
+                        reg out_value "#x01"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-first-range at="prop:33" {
+        arm "(or (= path_x #b00) (= path_x #b10))"
+        arm "(or (= path_x #b01) (= path_x #b11))"
+    }
+    join resume-last-range at="prop:34"
+    fork choose-last-range at="prop:34" {
+        arm "(or (= path_x #b00) (= path_x #b01))"
+        arm "(or (= path_x #b10) (= path_x #b11))"
+    }
+    join resume-total-x00 at="prop:35"
+    fork choose-foreach-i at="prop:36" {
+        arm "(= path_x #b01)"
+        arm "(or (= path_x #b00) (= path_x #b10) (= path_x #b11))" {
+            fork choose-foreach-i-2 at="prop:36" {
+                arm "(= path_x #b10)"
+                arm "(or (= path_x #b00) (= path_x #b11))"
+            }
+        }
+    }
+    join resume-foreach-i at="prop:36"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (or (= path_x #b00) (= path_x #b01)) #x00 #x01)"
+    }
+}

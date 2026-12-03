@@ -4,9 +4,7 @@
 # 两区域均 4K 对齐且 size>0，可通过 config.rs 的 TOML 解析
 # （get_memory_regions 只查 4K 对齐与 size>0），目标是在
 # MemoryBuilder::build 中触发 "overlapping regions" 硬错误，
-# 而非解析期错误。供
-# test/isarch/cli/solve-state/test_isarch_cli_solve-state.sh 的
-# memory_config_error_hard_fails 用例使用。
+# 而非解析期错误。
 
 pc = "PC"
 

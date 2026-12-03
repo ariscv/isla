@@ -1,0 +1,96 @@
+shape reverse-string-mapping
+observe out_value
+
+mode off {
+    fork name-of-forwards-fork-1 at="name_of_forwards:#1" {
+        arm "(= path_x #b00)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b00)"
+                return "true"
+                reg out_value "#x10"
+            }
+        }
+        arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))" {
+            fork name-of-forwards-fork-2 at="name_of_forwards:#2" {
+                arm "(= path_x #b01)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_x #b01)"
+                        return "true"
+                        reg out_value "#x20"
+                    }
+                }
+                arm "(or (= path_x #b10) (= path_x #b11))" {
+                    fork name-of-forwards-fork-3 at="name_of_forwards:#3" {
+                        arm "(= path_x #b10)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_x #b10)"
+                                return "true"
+                                reg out_value "#x30"
+                            }
+                        }
+                        arm "(= path_x #b11)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_x #b11)"
+                                return "true"
+                                reg out_value "#x40"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork name-of-forwards-fork-1 at="name_of_forwards:#1" {
+        arm "(= path_x #b00)"
+        arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))" {
+            fork name-of-forwards-fork-2 at="name_of_forwards:#2" {
+                arm "(= path_x #b01)"
+                arm "(or (= path_x #b10) (= path_x #b11))" {
+                    fork name-of-forwards-fork-3 at="name_of_forwards:#3" {
+                        arm "(= path_x #b10)"
+                        arm "(= path_x #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join name-of-forwards-join-end at="name_of_forwards:end"
+    fork name-of-backwards-fork-1 at="name_of_backwards:#1" {
+        arm "(= path_x #b00)"
+        arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))" {
+            fork name-of-backwards-fork-2 at="name_of_backwards:#2" {
+                arm "(= path_x #b01)"
+                arm "(or (= path_x #b10) (= path_x #b11))" {
+                    fork name-of-backwards-fork-3 at="name_of_backwards:#3" {
+                        arm "(= path_x #b10)"
+                        arm "(= path_x #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join name-of-backwards-join-end at="name_of_backwards:end"
+    fork choose-value-code at="prop:39" {
+        arm "(= path_x #b00)"
+        arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))" {
+            fork choose-value-code-2 at="prop:39" {
+                arm "(= path_x #b01)"
+                arm "(or (= path_x #b10) (= path_x #b11))" {
+                    fork choose-value-code-3 at="prop:39" {
+                        arm "(= path_x #b10)"
+                        arm "(= path_x #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-value-code at="prop:39"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_x #b00) #x10 (ite (= path_x #b01) #x20 (ite (= path_x #b10) #x30 #x40)))"
+    }
+}

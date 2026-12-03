@@ -1,0 +1,111 @@
+shape integer-return-from-match
+observe out_value
+
+mode off {
+    fork choose-m-b00 at="mode_width:24" {
+        arm "(= path_mode #b00)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_mode #b00)"
+                return "true"
+                reg out_value "#b100000"
+            }
+        }
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
+            fork choose-m-b00-2 at="mode_width:24" {
+                arm "(= path_mode #b01)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_mode #b01)"
+                        return "true"
+                        reg out_value "#b100111"
+                    }
+                }
+                arm "(or (= path_mode #b10) (= path_mode #b11))" {
+                    fork choose-m-b00-3 at="mode_width:24" {
+                        arm "(= path_mode #b10)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_mode #b10)"
+                                return "true"
+                                reg out_value "#b110000"
+                            }
+                        }
+                        arm "(= path_mode #b11)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_mode #b11)"
+                                return "true"
+                                reg out_value "#b111001"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-m-b00 at="mode_width:24" {
+        arm "(= path_mode #b00)"
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
+            fork choose-m-b00-2 at="mode_width:24" {
+                arm "(= path_mode #b01)"
+                arm "(or (= path_mode #b10) (= path_mode #b11))" {
+                    fork choose-m-b00-3 at="mode_width:24" {
+                        arm "(= path_mode #b10)"
+                        arm "(= path_mode #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-m-b00 at="mode_width:24"
+    fork choose-out-value-slice-width at="prop:38" {
+        arm "(= path_mode #b00)"
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
+            fork choose-out-value-slice-width at="prop:38" {
+                arm "(= path_mode #b01)"
+                arm "(or (= path_mode #b10) (= path_mode #b11))" {
+                    fork choose-out-value-slice-width at="prop:38" {
+                        arm "(= path_mode #b10)"
+                        arm "(= path_mode #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-out-value-slice-width at="prop:38"
+    fork choose-get-slice-int-count at="slice_width:28" {
+        arm "(= path_mode #b00)"
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
+            fork choose-get-slice-int-count at="slice_width:28" {
+                arm "(= path_mode #b01)"
+                arm "(or (= path_mode #b10) (= path_mode #b11))" {
+                    fork choose-get-slice-int-count at="slice_width:28" {
+                        arm "(= path_mode #b10)"
+                        arm "(= path_mode #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-get-slice-int-count at="slice_width:28"
+    fork choose-get-slice-int-count-2 at="slice_width:28" {
+        arm "(= path_mode #b00)"
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
+            fork choose-get-slice-int-count-2 at="slice_width:28" {
+                arm "(= path_mode #b01)"
+                arm "(or (= path_mode #b10) (= path_mode #b11))" {
+                    fork choose-get-slice-int-count-2 at="slice_width:28" {
+                        arm "(= path_mode #b10)"
+                        arm "(= path_mode #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-get-slice-int-count-2 at="slice_width:28"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_mode #b00) #b100000 (ite (= path_mode #b01) #b100111 (ite (= path_mode #b10) #b110000 #b111001)))"
+    }
+}

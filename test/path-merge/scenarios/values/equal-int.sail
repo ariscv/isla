@@ -27,6 +27,6 @@ function write_and_check(v : range(0, 7)) -> bool = {
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let v : range(0, 7) = if x == 0b0 then 3 else 3;
-  write_and_check(v)
+  let v : range(0, 7) = if x == 0b0 then 3 else 3; // @fork choose-v-range
+  write_and_check(v) // @join resume-write-and-check-v
 }

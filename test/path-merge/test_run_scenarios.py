@@ -7,6 +7,7 @@ import tempfile
 import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,6 +15,189 @@ from unittest.mock import patch
 from run_scenarios import (CheckError, DEFAULTS, ModeResult, config_text, count_root_rejections, main, read_scene,
                            run, run_mode, run_profile, run_scene, semantic_difference, summarize_paths, verify_expected_outcomes,
                            verify_loop_observations, verify_rejections, merged_expectations, comparable_events, summary)
+
+
+class ShapeExpectations(unittest.TestCase):
+    @staticmethod
+    def symbolic_leaves(nodes, smtlib, reachable):
+        from shape_expectations import LeafEvidence
+
+        return tuple(
+            replace(node, evidence=LeafEvidence(smtlib, frozenset(reachable))) if node.kind == "leaf"
+            else replace(node, children=ShapeExpectations.symbolic_leaves(node.children, smtlib, reachable))
+            for node in nodes
+        )
+
+    def test_kdl2_and_grouped_continuation(self):
+        from shape_expectations import parse
+        modes, observe = parse("""shape diamond
+observe out_value
+mode off {
+    leaf done kind=normal at="prop:end" {
+        guard "true"
+        return "true"
+    }
+}
+mode merged {
+    fork choose at="prop:12" {
+        arm "(= path_x #b00)"
+        arm "(= path_x #b01)"
+        arm "(= path_x #b10)"
+    }
+    join first at="prop:15" {
+        group "(= path_x #b00)" "(= path_x #b01)"
+        group "(= path_x #b10)"
+    }
+    join second at="prop:15"
+    leaf done kind=normal at="prop:end" {
+        guard "true"
+        return "true"
+    }
+}""", "diamond")
+        self.assertEqual(observe, ("out_value",))
+        self.assertEqual([node.kind for node in modes["default", "merged"]], ["fork", "join", "join", "leaf"])
+
+    def test_invalid_order_and_labels(self):
+        from shape_expectations import ShapeError, parse, verify_labels
+        leaf = 'leaf done kind=normal at="prop:end" { guard "true"; return "true"; }'
+        with self.assertRaisesRegex(ShapeError, "最后"):
+            parse("shape diamond; mode off { " + leaf + "; " + leaf + "; }", "diamond")
+        modes, _ = parse(
+            'shape diamond; mode off { fork pick at="prop:2" { arm "true"; arm "false"; };'
+            'join resume at="prop:end"; ' + leaf + '; }', "diamond"
+        )
+        with self.assertRaisesRegex(ShapeError, "prop:3"):
+            verify_labels(modes, "function prop() = {\n true\n true // @fork pick\n}\n")
+
+    def test_smt_arm_order_and_counterexample(self):
+        from run_scenarios import equivalence, query, replay
+        from shape_expectations import Comparison, ShapeError, parse
+        leaf = 'leaf done kind=normal at="prop:end" { guard "true"; return "true"; }'
+        prefix = 'shape diamond; mode merged { fork pick at="prop:2" { '
+        suffix = '}; join resume at="prop:end"; ' + leaf + '; }'
+        a, b = '(= path_x #b0)', '(= path_x #b1)'
+        def tree(first, second):
+            modes, _ = parse(prefix + f'arm "{first}"; arm "{second}";' + suffix, "diamond")
+            return modes["default", "merged"]
+        compare = Comparison({"path_x": 1}, [(0,), (1,)], 5, replay, query, equivalence)
+        def observed(first, second):
+            return self.symbolic_leaves(tree(first, second), compare.base, [(0,), (1,)])
+        compare.check(tree(a, b), observed("(not (= path_x #b0))", a), "mode merged")
+        with self.assertRaisesRegex(ShapeError, r"mode merged > fork pick.*path_x"):
+            compare.check(tree(a, b), observed(a, "true"), "mode merged")
+
+    def test_shape_mismatch_fails_the_cell_without_rewriting_the_file(self):
+        from run_scenarios import verify_shapes
+
+        scene = {**DEFAULTS, "id": "diamond", "inputs": {"path_x": 1}}
+        observed = path("(assert (= x #b1))")
+        observed["control_events"] = [
+            {"id": 0, "kind": "entry", "pc": 0, "function": "prop", "depth": 0, "parents": [None, None]},
+            {"id": 1, "kind": "end", "pc": 1, "function": "prop", "depth": 0, "parents": [0, None]},
+        ]
+        expected = ('shape diamond; observe out_value; mode off { leaf done kind=normal at="prop:end" { '
+                    'guard "(= path_x #b1)"; return "true"; reg out_value "#b0"; }; }')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "diamond.sail"
+            source.write_text("function prop() -> bool = true\n")
+            shape = source.with_suffix(".shape.kdl")
+            shape.write_text(expected)
+            outcomes = {(1,): {"值": {"prop": "true", "out_value": "#b1"}}}
+            result = ModeResult(status="PASS", observations=(outcomes, []), shape_capture=([observed], [((1,),)]))
+            verify_shapes({**scene, "excluded_inputs": [[0]]}, source, root,
+                          [(scene, "B64", "default", {"off": result})], 5, False)
+            self.assertEqual(result.status, "FAIL")
+            self.assertRegex(result.errors[0], r"mode off > leaf done > reg out_value.*反例.*path_x")
+            self.assertEqual(shape.read_text(), expected)
+
+    def test_unreachable_arms_match_their_own_subtrees_after_reordering(self):
+        from run_scenarios import equivalence, query, replay
+        from shape_expectations import Comparison, parse
+
+        left = 'arm "false" { fork first at="prop:3" { arm "false"; arm "false"; }; }'
+        right = 'arm "false" { fork second at="prop:4" { arm "false"; arm "false"; }; }'
+        leaf = 'leaf done kind=normal at="prop:end" { guard "true"; return "true"; }'
+        def tree(first, second):
+            contents = (f'shape diamond; mode merged {{ fork root at="prop:2" {{ {first}; {second}; arm "true"; }}; '
+                        f'join resume at="prop:end"; {leaf}; }}')
+            return parse(contents, "diamond")[0]["default", "merged"]
+        compare = Comparison({}, [()], 5, replay, query, equivalence)
+        compare.check(tree(left, right), self.symbolic_leaves(tree(right, left), compare.base, [()]), "mode merged")
+
+    def verify_leaf(self, *, guard="true", observe="out_value", facts='reg out_value "#b0";',
+                    registers=(), actual_registers=None, actual_return="true", reachable=((0,), (1,)),
+                    constraints="", replay_override=None):
+        from run_scenarios import verify_shapes
+
+        scene = {**DEFAULTS, "id": "diamond", "inputs": {"path_x": 1}, "registers": registers,
+                 "excluded_inputs": [values for values in ((0,), (1,)) if values not in reachable]}
+        observed = path("(declare-const variable (_ BitVec 1))\n" + constraints)
+        observed["return_value"] = actual_return
+        observed["register_values"] = {"path_x": "x", **(actual_registers or {"out_value": "#b0"})}
+        observed["control_events"] = [
+            {"id": 0, "kind": "entry", "pc": 0, "function": "prop", "depth": 0, "parents": [None, None]},
+            {"id": 1, "kind": "end", "pc": 1, "function": "prop", "depth": 0, "parents": [0, None]},
+        ]
+        sampled = {"prop": "true", "out_value": "#b0", **dict.fromkeys(registers, "#b0")}
+        outcomes = {values: {"值": sampled} for values in reachable}
+        result = ModeResult(status="PASS", observations=(outcomes, []), shape_capture=([observed], [reachable]))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "diamond.sail"
+            source.write_text("function prop() -> bool = true\n")
+            source.with_suffix(".shape.kdl").write_text(
+                f'shape diamond; observe {observe}; mode off {{ leaf done kind=normal at="prop:end" {{ '
+                f'guard "{guard}"; return "true"; {facts} }}; }}')
+            records = [(scene, "B64", "default", {"off": result})]
+            if replay_override is None:
+                verify_shapes(scene, source, root, records, 5, False)
+            else:
+                with patch("run_scenarios.replay", side_effect=replay_override):
+                    verify_shapes(scene, source, root, records, 5, False)
+        return result
+
+    def test_symbolic_leaf_values_must_be_equal_for_all_models(self):
+        cases = (("reg out_value", {"actual_registers": {"out_value": "variable"}}),
+                 ("return", {"actual_return": "(= variable #b0)"}))
+        for fact, kwargs in cases:
+            with self.subTest(fact=fact):
+                result = self.verify_leaf(**kwargs)
+                self.assertEqual(result.status, "FAIL")
+                self.assertRegex(result.errors[0], f"{fact}.*反例.*variable")
+
+    def test_leaf_requires_every_available_observed_register(self):
+        result = self.verify_leaf(facts="")
+        self.assertEqual(result.status, "FAIL")
+        self.assertRegex(result.errors[0], "期望缺少.*out_value")
+
+    def test_observe_must_include_every_configured_register(self):
+        result = self.verify_leaf(registers=("R",), actual_registers={"out_value": "#b0", "R": "#b0"})
+        self.assertEqual(result.status, "FAIL")
+        self.assertRegex(result.errors[0], "observe.*缺少.*R")
+
+    def test_extra_actual_leaf_fact_is_a_failure(self):
+        result = self.verify_leaf(observe="out_value R", registers=("R",),
+                                  actual_registers={"out_value": "#b0", "R": "#b0"})
+        self.assertEqual(result.status, "FAIL")
+        self.assertRegex(result.errors[0], "实际多出.*R")
+
+    def test_leaf_guard_rejects_one_extra_or_missing_input_with_counterexample(self):
+        for guard, reachable, constraints, counterexample in (
+            ("true", ((1,),), "(assert (= x #b1))", "#b0"),
+            ("(= path_x #b1)", ((0,), (1,)), "", "#b0"),
+        ):
+            with self.subTest(guard=guard):
+                result = self.verify_leaf(guard=guard, reachable=reachable, constraints=constraints)
+                self.assertEqual(result.status, "FAIL")
+                self.assertRegex(result.errors[0], f"guard.*反例.*path_x {counterexample}")
+
+    def test_leaf_proof_unknown_or_timeout_is_a_failure(self):
+        for reply in ("unknown", CheckError("Z3 执行失败（超时）")):
+            with self.subTest(reply=reply):
+                result = self.verify_leaf(replay_override=[reply])
+                self.assertEqual(result.status, "FAIL")
+                self.assertRegex(result.errors[0], "unknown|超时")
 
 
 def memory_read(data, guard, address="#x10"):
@@ -64,12 +248,11 @@ class ExactRejections(unittest.TestCase):
             verify_rejections(rows, [{**spec, "count": 0}], "default")
 
     def test_long_profile_can_pin_its_own_partition(self):
-        source = Path("test.sail")
         scene = {**DEFAULTS, "expect_paths_merged": 1, "expect_paths_unmerged": 3,
                  "long_merged": {"paths": 2}}
-        self.assertEqual(merged_expectations(scene, "default", "recursive", source), (1, Path("test.shape")))
-        self.assertEqual(merged_expectations(scene, "long", "flat", source), (2, Path("test.long.shape")))
-        self.assertEqual(merged_expectations(scene, "long", "off", source), (3, Path("test.off.shape")))
+        self.assertEqual(merged_expectations(scene, "default", "recursive"), 1)
+        self.assertEqual(merged_expectations(scene, "long", "flat"), 2)
+        self.assertEqual(merged_expectations(scene, "long", "off"), 3)
 
     def test_profile_and_global_absence(self):
         specs = [{"reason": "StateEffect", "profile": "long", "count": 1},
@@ -408,7 +591,7 @@ class ProjectEvents(unittest.TestCase):
         self.assertNotEqual(compare(self.scene, [wide, high]), compare(self.scene, [high, high]))
 
 
-def parse_scene(header, scenario="state-events/unreachable-reset", *, add_counts=True, shapes=()):
+def parse_scene(header, scenario="effects/short-circuited-reserved-call", *, add_counts=True):
     if add_counts:
         header = "expect_paths_unmerged = 2\nexpect_paths_merged = 1\n" + header
     with tempfile.TemporaryDirectory() as directory:
@@ -416,45 +599,41 @@ def parse_scene(header, scenario="state-events/unreachable-reset", *, add_counts
         source.parent.mkdir()
         source.write_text("// --- TOML\n" + "".join(f"// {line}\n" for line in header.splitlines()) +
                           "// ---\n", encoding="utf-8")
-        for suffix in shapes:
-            source.with_suffix(suffix).write_text("(declare-const x (_ BitVec 2))\ntrue\n", encoding="utf-8")
         return read_scene(source)
 
 
 class SceneConfiguration(unittest.TestCase):
     def test_group_and_id_come_from_the_scenario_path(self):
-        scene = parse_scene('id = "unreachable-reset"\ngroup = "state-events"')
-        self.assertEqual((scene["id"], scene["group"]), ("unreachable-reset", "state-events"))
+        scene = parse_scene("")
+        self.assertEqual((scene["id"], scene["group"]), ("short-circuited-reserved-call", "effects"))
         for header in ('id = "other"', 'group = "loops"'):
-            with self.subTest(header=header), self.assertRaisesRegex(CheckError, "id、group"):
+            with self.subTest(header=header), self.assertRaisesRegex(CheckError, "未知元数据字段"):
                 parse_scene(header)
-        with self.assertRaisesRegex(CheckError, "循环.*场景"):
-            parse_scene("symbolic_loop_decisions = 0", "control/call")
 
     def test_discovers_grouped_scenarios_and_filters_by_name(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in ("control/early-return.sail", "loops/fixed-count.sail"):
+            for name in ("terminals/arm-early-return.sail", "loops/fixed-count.sail"):
                 source = root / "scenarios" / name
                 source.parent.mkdir(parents=True)
                 source.write_text('// --- TOML\n// status = "todo"\n// reason = "仅测试场景发现"\n'
                                   '// expect_paths_unmerged = 1\n// expect_paths_merged = 1\n// ---\n',
                                   encoding="utf-8")
             args = ["run_scenarios.py", "--scenarios-dir", str(root / "scenarios"),
-                    "--output-dir", str(root / "output"), "--path-merge-filter", "^early-return$"]
+                    "--output-dir", str(root / "output"), "--path-merge-filter", "^arm-early-return$"]
             with patch("sys.argv", args), redirect_stdout(io.StringIO()):
                 self.assertEqual(main(), 0)
             results = json.loads((root / "output/results.json").read_text(encoding="utf-8"))
-            self.assertEqual({row["scenario"] for row in results}, {"early-return"})
+            self.assertEqual({row["scenario"] for row in results}, {"arm-early-return"})
 
-            (root / "scenarios/loops/early-return.sail").write_text(
-                (root / "scenarios/control/early-return.sail").read_text(encoding="utf-8"), encoding="utf-8")
+            (root / "scenarios/loops/arm-early-return.sail").write_text(
+                (root / "scenarios/terminals/arm-early-return.sail").read_text(encoding="utf-8"), encoding="utf-8")
             with patch("sys.argv", args), redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(main(), 2)
             self.assertIn("场景名重复", errors.getvalue())
 
     def test_path_counts_are_optional_diagnostics(self):
-        self.assertIsNone(merged_expectations(parse_scene("", add_counts=False), "default", "off", Path("x.sail"))[0])
+        self.assertIsNone(merged_expectations(parse_scene("", add_counts=False), "default", "off"))
         with self.assertRaisesRegex(CheckError, "expect_paths_merged"):
             parse_scene("expect_paths_merged = -1", add_counts=False)
 
@@ -547,6 +726,19 @@ class SceneConfiguration(unittest.TestCase):
             with self.subTest(header=header), self.assertRaises(CheckError):
                 parse_scene(header, "loops/fixed-loop-body-merge")
 
+    def test_capabilities_follow_metadata_when_scene_is_moved(self):
+        from run_scenarios import finite_merge_capability, has_loop_checks
+
+        for group in ("branches", "loops", "merge-everything"):
+            path = f"{group}/diamond"
+            with self.subTest(group=group):
+                self.assertFalse(finite_merge_capability(parse_scene("", path)))
+                self.assertFalse(has_loop_checks(parse_scene("", path)))
+                self.assertTrue(finite_merge_capability(parse_scene(
+                    'finite_merge = true\nexpected_outcomes = [{input = [], values = {out_value = "true"}, accesses = []}]',
+                    path)))
+                self.assertTrue(has_loop_checks(parse_scene("symbolic_loop_decisions = 0", path)))
+
 
 class ExpectedShapeFailure(unittest.TestCase):
     def results(self, *, errors=(), changed=False):
@@ -578,20 +770,20 @@ class MergeCapabilityFailure(unittest.TestCase):
     marker = ('[[capability_xfails]]\nmode = "recursive"\nprofile = "default"\nbitvector = 64\n'
               'checks = { '
               '"join_probes.finish" = { reason = "续接仍有两组", groups = [[[0]], [[1]]] } }\n')
-    scenario = "merge-everything/early-return"
+    scenario = "terminals/arm-early-return"
 
     def test_selector_requires_a_full_semantic_spec_and_an_applicable_check(self):
-        scene = parse_scene(self.header + self.marker, self.scenario, shapes=(".shape",))
+        scene = parse_scene(self.header + self.marker, self.scenario)
         self.assertEqual(set(scene["capability_xfails"]), {("64", "default", "recursive")})
         self.assertIn("join_probes.finish", scene["capability_xfails"][("64", "default", "recursive")])
-        for header, marker, shapes in (
-            (self.header.split("expected_outcomes")[0], self.marker, (".shape",)),
-            (self.header, self.marker.replace("join_probes.finish", "join_probes.other"), (".shape",)),
-            (self.header, self.marker.replace('"join_probes.finish"', 'expect_root_rejections'), (".shape",)),
-            (self.header, self.marker.replace("join_probes.finish", "expect_paths"), (".shape",)),
+        for header, marker in (
+            (self.header.split("expected_outcomes")[0], self.marker),
+            (self.header, self.marker.replace("join_probes.finish", "join_probes.other")),
+            (self.header, self.marker.replace('"join_probes.finish"', 'expect_root_rejections')),
+            (self.header, self.marker.replace("join_probes.finish", "expect_paths")),
         ):
-            with self.subTest(marker=marker, shapes=shapes), self.assertRaises(CheckError):
-                parse_scene(header + marker, self.scenario, shapes=shapes)
+            with self.subTest(marker=marker), self.assertRaises(CheckError):
+                parse_scene(header + marker, self.scenario)
 
     def execute(self, *, repaired=False, error=None, extra=False, off_error=False, off_split=False):
         header = self.header + self.marker
@@ -600,7 +792,7 @@ class MergeCapabilityFailure(unittest.TestCase):
                       + header.replace("off = [[[0]], [[1]]]", 'off = [["*"]]')
                       + '[[capability_xfails]]\nmode = "off"\n'
                       'checks = { "join_probes.finish" = { reason = "逐值运行续接", groups = [[[0]], [[1]]] } }\n')
-        scene = parse_scene(header, self.scenario, shapes=(".shape",), add_counts=not off_split)
+        scene = parse_scene(header, self.scenario, add_counts=not off_split)
         started = {"kind": "merge_root_start", "attempt": 1}
         censused = {"kind": "call_census_enter", "function": "finish"}
         failure = {"kind": "merge_value_reject", "reason": "NoJoin", "rejection_id": 1}
@@ -608,16 +800,8 @@ class MergeCapabilityFailure(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             source = directory / "early-return.sail"
-            source.with_suffix(".shape").touch()
-            source.with_suffix(".off.shape").touch()
 
             def run_check(command, seconds, *, cwd=None, **kwargs):
-                if command[0] == "ruby":
-                    if error == "shape-tool" and Path(command[2]).stem.startswith("recursive."):
-                        return SimpleNamespace(returncode=2, stdout="", stderr="Z3 重放失败")
-                    split = not repaired and Path(command[2]).stem.startswith("recursive.")
-                    return SimpleNamespace(returncode=2 if split else 0, stdout="",
-                                           stderr="形状不符" if split else "")
                 if command[0] != "property":
                     return run(command, seconds, cwd=cwd, **kwargs)
                 target = Path(command[command.index("--dump-paths") + 1])
@@ -687,12 +871,12 @@ class MergeCapabilityFailure(unittest.TestCase):
                 self.assertEqual([item.status for item in results.values()], ["PASS", "FAIL", "PASS"])
                 self.assertTrue(results["recursive"].errors)
         self.assertEqual([item.status for item in self.execute(off_error=True).values()], ["FAIL", "FAIL", "FAIL"])
-        for diagnostic in ("root", "census", "summary", "truncated", "shape-tool", "json"):
+        for diagnostic in ("root", "census", "summary", "truncated", "json"):
             with self.subTest(diagnostic=diagnostic):
                 self.assertEqual(self.execute(error=diagnostic)["recursive"].status, "XFAIL")
 
     def test_sail_compile_failure_is_reported_in_every_cell(self):
-        scene = parse_scene(self.header + self.marker, self.scenario, shapes=(".shape",))
+        scene = parse_scene(self.header + self.marker, self.scenario)
         with tempfile.TemporaryDirectory() as directory, patch("run_scenarios.run", return_value=SimpleNamespace(
                 returncode=1, stdout="", stderr="Sail type error")):
             rows = list(run_scene(scene, Path("scenario.sail"), {"64": "property", "129": "property129"},
@@ -704,7 +888,7 @@ class MergeCapabilityFailure(unittest.TestCase):
                 self.assertIn("Sail 编译失败", result.errors[0])
 
     def test_shared_unexpected_ram_read_fails_the_independent_spec(self):
-        scene = parse_scene(self.header, self.scenario, shapes=(".shape",))
+        scene = parse_scene(self.header, self.scenario)
         observed, _ = summarize_paths([path(memory=[memory_read("#x2a", "true")])], scene, 30)
         with self.assertRaisesRegex(CheckError, "访问顺序与次数"):
             verify_expected_outcomes(scene, observed)
@@ -716,7 +900,8 @@ class CapabilityFailure(unittest.TestCase):
         observed = ({(0,): "ok", (1,): "ok"}, [((0,), (1,))])
         alternative = ({(0,): "bad", (1,): "ok"} if semantic else observed[0],
                        [((0,),), ((1,),)] if split else observed[1])
-        header = ('inputs = { path_x = 1 }\njoin_probes = [{ probe = "finish", off = [["*"]], merged = [["*"]] }]\n'
+        header = ('symbolic_loop_decisions = 0\n'
+                  'inputs = { path_x = 1 }\njoin_probes = [{ probe = "finish", off = [["*"]], merged = [["*"]] }]\n'
                   '[[capability_xfails]]\nmode = "recursive"\n'
                   'profile = "default"\nbitvector = 64\n'
                   'checks = { "join_probes.finish" = { reason = "共同续接进了两次", groups = [[[0]], [[1]]] }'
@@ -778,7 +963,7 @@ class LoopObservations(unittest.TestCase):
 
     def test_general_call_observations_check_counts_and_concrete_values(self):
         scene = parse_scene('loop_entries = [{ function = "step", arg = 0, values = [32, "symbolic"] }]',
-                            "width/vpn-index")
+                            "widths/vpn-index")
         concrete = {"kind": "integer", "value": "32"}
         guarded = {"kind": "guarded", "selector": 7, "choices": 2}
         symbolic = {"kind": "symbolic", "symbol": 8}
@@ -790,12 +975,12 @@ class LoopObservations(unittest.TestCase):
                 self.assertFalse(result.errors or result.capability_failures)
                 calls.append(calls[0])
                 verify_loop_observations(scene, result)
-                self.assertIn("期望 [32, 'symbolic']", result.errors[0])
+                self.assertIn("期望 [32, 'symbolic']", result.capability_failures["loop_entries"])
 
     def test_round_guards_require_exact_atoms_and_complete_ordered_rounds(self):
         scene = parse_scene('inputs = { path_cfg = 2 }\nround_guard = { function = "step", arg = 0, '
                             'input = "path_cfg", rounds = [{ value = 0, bits = [] }, '
-                            '{ value = 1, bits = [0] }] }', "loops/round-guard-no-growth", shapes=(".off.shape",))
+                            '{ value = 1, bits = [0] }] }', "loops/round-guard-no-growth")
         predicate = "(= ((_ extract 0 0) k!1) #b1)"
         calls = [
             {"function": "step", "args": [{"kind": "integer", "value": str(round_id)}], "parent_instance": 1,
@@ -821,7 +1006,7 @@ class LoopObservations(unittest.TestCase):
         self.assertIn("轮次期望", result.assertions[0])
 
     def test_read_ref_zero_requires_complete_read_observations(self):
-        scene = parse_scene("decided_read_ite_refs = 0", "loops/decided-merge-condition")
+        scene = parse_scene("decided_read_ite_refs = 0", "memory/ram-read-after-decided-guard")
         observations = {"decided_read_ite_refs": 0, "read_ite_samples": 2, "read_ite_symbolic_samples": 2,
                         "read_ite_explicit_conditions": 1, "read_ite_observed": 0, "read_ite_incomplete_samples": 0}
         result = ModeResult(diagnostics={"loop_observations": observations})

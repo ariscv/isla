@@ -1,5 +1,0 @@
-(declare-const path_x (_ BitVec 3))
-(= ((_ extract 0 0) path_x) #b1)
-(and (= ((_ extract 0 0) path_x) #b0) (= ((_ extract 1 1) path_x) #b1))
-(and (= ((_ extract 0 0) path_x) #b0) (= ((_ extract 1 1) path_x) #b0) (= ((_ extract 2 2) path_x) #b1))
-(and (= ((_ extract 0 0) path_x) #b0) (= ((_ extract 1 1) path_x) #b0) (= ((_ extract 2 2) path_x) #b0))

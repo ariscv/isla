@@ -1,0 +1,205 @@
+shape device-access-width
+observe out_value device_state
+
+mode off {
+    fork choose-width-mode at="prop:42" {
+        arm "(or (= path_mode #b00) (= path_mode #b10))" {
+            fork choose-addr-b0 at="device_access:29" {
+                arm "(= path_mode #b00)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_mode #b00)"
+                        return "true"
+                        reg out_value "#x0000000000000001"
+                        reg device_state "#xabcdef0100000003"
+                    }
+                }
+                arm "(= path_mode #b10)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_mode #b10)"
+                        return "true"
+                        reg out_value "#x0000000000000003"
+                        reg device_state "#xabcdef0155667789"
+                    }
+                }
+            }
+        }
+        arm "(or (= path_mode #b01) (= path_mode #b11))" {
+            fork choose-addr-b0 at="device_access:29" {
+                arm "(= path_mode #b01)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_mode #b01)"
+                        return "true"
+                        reg out_value "#x0000000000000001"
+                        reg device_state "#xabcdef0100000003"
+                    }
+                }
+                arm "(= path_mode #b11)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_mode #b11)"
+                        return "true"
+                        reg out_value "#xffffffffffffffff"
+                        reg device_state "#xabcdef0100000002"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-width-mode at="prop:42" {
+        arm "(or (= path_mode #b00) (= path_mode #b10))"
+        arm "(or (= path_mode #b01) (= path_mode #b11))"
+    }
+    join resume-width-mode at="prop:42"
+    fork choose-data-x1122334455667789 at="prop:43" {
+        arm "(or (= path_mode #b00) (= path_mode #b10))"
+        arm "(or (= path_mode #b01) (= path_mode #b11))"
+    }
+    join resume-data-x1122334455667789 at="prop:43"
+    fork choose-addr-b0 at="device_access:29" {
+        arm "(or (= path_mode #b00) (= path_mode #b01))" {
+            fork choose-addr-b0-2 at="device_access:29" {
+                arm "(= path_mode #b00)"
+                arm "(= path_mode #b01)"
+            }
+            join resume-addr-b0 at="device_access:29"
+            fork choose-addr-b0-3 at="device_access:29" {
+                arm "(= path_mode #b00)"
+                arm "(= path_mode #b01)"
+            }
+            join resume-addr-b0-2 at="device_access:29"
+            fork choose-addr-b0-4 at="device_access:29" {
+                arm "(= path_mode #b00)"
+                arm "(= path_mode #b01)"
+            }
+            join resume-addr-b0-3 at="device_access:29"
+        }
+        arm "(or (= path_mode #b10) (= path_mode #b11))"
+    }
+    join resume-addr-b0-4 at="device_access:29"
+    fork choose-addr-b0-5 at="device_access:29" {
+        arm "(or (= path_mode #b00) (= path_mode #b01))" {
+            fork choose-some-sail-zero-extend at="device_access:31" {
+                arm "(= path_mode #b00)"
+                arm "(= path_mode #b01)"
+            }
+            join resume-some-sail-zero-extend at="device_access:31"
+            fork choose-some-sail-zero-extend-2 at="device_access:31" {
+                arm "(= path_mode #b00)"
+                arm "(= path_mode #b01)"
+            }
+            join resume-some-sail-zero-extend-2 at="device_access:31"
+        }
+        arm "(or (= path_mode #b10) (= path_mode #b11))" {
+            fork choose-addr-b1-2 at="device_access:32" {
+                arm "(= path_mode #b10)"
+                arm "(= path_mode #b11)"
+            }
+            join resume-addr-b1 at="device_access:32"
+            fork choose-addr-b1-3 at="device_access:32" {
+                arm "(= path_mode #b10)"
+                arm "(= path_mode #b11)"
+            }
+            join resume-addr-b1-2 at="device_access:32"
+            fork choose-addr-b1-4 at="device_access:32" {
+                arm "(= path_mode #b10)"
+                arm "(= path_mode #b11)"
+            }
+        }
+    }
+    join device-access-join-end at="device_access:end"
+    fork choose-some-raw at="prop:45" {
+        arm "(= path_mode #b11)"
+        arm "(or (= path_mode #b00) (= path_mode #b01) (= path_mode #b10))"
+    }
+    join resume-joined-device-access at="prop:44"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (or (= path_mode #b00) (= path_mode #b01)) #x0000000000000001 (ite (= path_mode #b10) #x0000000000000003 #xffffffffffffffff))"
+        reg device_state "(ite (or (= path_mode #b00) (= path_mode #b01)) #xabcdef0100000003 (ite (= path_mode #b10) #xabcdef0155667789 #xabcdef0100000002))"
+    }
+}
+
+mode merged profile="long" {
+    fork choose-width-mode at="prop:42" {
+        arm "(or (= path_mode #b00) (= path_mode #b10))"
+        arm "(or (= path_mode #b01) (= path_mode #b11))"
+    }
+    join resume-width-mode at="prop:42"
+    fork choose-data-x1122334455667789 at="prop:43" {
+        arm "(or (= path_mode #b00) (= path_mode #b10))"
+        arm "(or (= path_mode #b01) (= path_mode #b11))"
+    }
+    join resume-data-x1122334455667789 at="prop:43"
+    fork choose-addr-b0 at="device_access:29" {
+        arm "(or (= path_mode #b00) (= path_mode #b01))" {
+            fork choose-addr-b0-2 at="device_access:29" {
+                arm "(= path_mode #b00)"
+                arm "(= path_mode #b01)"
+            }
+            join resume-addr-b0 at="device_access:29"
+            fork choose-addr-b0-3 at="device_access:29" {
+                arm "(= path_mode #b00)"
+                arm "(= path_mode #b01)"
+            }
+            join resume-addr-b0-2 at="device_access:29"
+            fork choose-addr-b0-4 at="device_access:29" {
+                arm "(= path_mode #b00)"
+                arm "(= path_mode #b01)"
+            }
+            join resume-addr-b0-3 at="device_access:29"
+        }
+        arm "(or (= path_mode #b10) (= path_mode #b11))"
+    }
+    join resume-addr-b0-4 at="device_access:29"
+    fork choose-addr-b0-5 at="device_access:29" {
+        arm "(or (= path_mode #b00) (= path_mode #b01))" {
+            fork choose-some-sail-zero-extend at="device_access:31" {
+                arm "(= path_mode #b00)"
+                arm "(= path_mode #b01)"
+            }
+            join resume-some-sail-zero-extend at="device_access:31"
+            fork choose-some-sail-zero-extend-2 at="device_access:31" {
+                arm "(= path_mode #b00)"
+                arm "(= path_mode #b01)"
+            }
+            join resume-some-sail-zero-extend-2 at="device_access:31"
+        }
+        arm "(or (= path_mode #b10) (= path_mode #b11))" {
+            fork choose-addr-b1 at="device_access:32" {
+                arm "false"
+                arm "true" {
+                    fork choose-addr-b1-2 at="device_access:32" {
+                        arm "(= path_mode #b10)"
+                        arm "(= path_mode #b11)"
+                    }
+                    join resume-addr-b1 at="device_access:32"
+                    fork choose-addr-b1-3 at="device_access:32" {
+                        arm "(= path_mode #b10)"
+                        arm "(= path_mode #b11)"
+                    }
+                    join resume-addr-b1-2 at="device_access:32"
+                }
+            }
+            join resume-addr-b1-3 at="device_access:32"
+            fork choose-addr-b1-4 at="device_access:32" {
+                arm "(= path_mode #b10)"
+                arm "(= path_mode #b11)"
+            }
+        }
+    }
+    join device-access-join-end at="device_access:end"
+    fork choose-some-raw at="prop:45" {
+        arm "(= path_mode #b11)"
+        arm "(or (= path_mode #b00) (= path_mode #b01) (= path_mode #b10))"
+    }
+    join resume-joined-device-access at="prop:44"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (or (= path_mode #b00) (= path_mode #b01)) #x0000000000000001 (ite (= path_mode #b10) #x0000000000000003 #xffffffffffffffff))"
+        reg device_state "(ite (or (= path_mode #b00) (= path_mode #b01)) #xabcdef0100000003 (ite (= path_mode #b10) #xabcdef0155667789 #xabcdef0100000002))"
+    }
+}

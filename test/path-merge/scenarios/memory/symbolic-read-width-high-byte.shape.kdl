@@ -1,0 +1,56 @@
+shape symbolic-read-width-high-byte
+observe out_value
+
+mode off {
+    fork choose-high-x at="prop:41" {
+        arm "(= path_x #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b0)"
+                return "true"
+                reg out_value "#xff"
+            }
+        }
+        arm "(= path_x #b1)" {
+            fork choose-width-y at="prop:42" {
+                arm "(= path_y #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_x #b1) (= path_y #b0))"
+                        return "true"
+                        reg out_value "#x00"
+                    }
+                }
+                arm "(= path_y #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_x #b1) (= path_y #b1))"
+                        return "true"
+                        reg out_value "#xb2"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-high-x at="prop:41" {
+        arm "(= path_x #b0)"
+        arm "(= path_x #b1)" {
+            fork choose-width-y at="prop:42" {
+                arm "(= path_y #b0)"
+                arm "(= path_y #b1)"
+            }
+            join resume-width-y at="prop:42"
+            fork choose-data-load at="prop:43" {
+                arm "(= path_y #b0)"
+                arm "(= path_y #b1)"
+            }
+            join resume-probe-after-read at="prop:44"
+        }
+    }
+    join resume-finish-high at="prop:47"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_x #b0) #xff (ite (and (= path_x #b1) (= path_y #b0)) #x00 #xb2))"
+    }
+}

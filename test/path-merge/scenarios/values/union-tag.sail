@@ -29,7 +29,7 @@ function write_and_check(value : bits(2), x : bits(1)) -> bool = {
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let v : U = if x == 0b0 then Q() else P(0b1);
-  let value : bits(2) = match v { P(b) => 0b1 @ b, Q() => 0b00 };
+  let v : U = if x == 0b0 then Q() else P(0b1); // @fork choose-v-u
+  let value : bits(2) = match v { P(b) => 0b1 @ b, Q() => 0b00 }; // @fork choose-value-v @join resume-value-v @join resume-value-v-2
   write_and_check(value, x)
 }

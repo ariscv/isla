@@ -1,3 +1,0 @@
-(declare-const path_x (_ BitVec 2))
-(= path_x #b01)
-(not (= path_x #b01))

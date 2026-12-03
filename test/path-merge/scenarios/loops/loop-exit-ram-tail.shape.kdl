@@ -1,0 +1,66 @@
+shape loop-exit-ram-tail
+observe out_value
+
+mode off {
+    fork choose-foreach-i-2 at="bump:33" {
+        arm "(= path_n #b00)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_n #b00)"
+                return "true"
+                reg out_value "#x10"
+            }
+        }
+        arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
+            fork choose-foreach-i-2 at="bump:33" {
+                arm "(= path_n #b01)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_n #b01)"
+                        return "true"
+                        reg out_value "#x11"
+                    }
+                }
+                arm "(or (= path_n #b10) (= path_n #b11))" {
+                    fork choose-foreach-i-2 at="bump:33" {
+                        arm "(= path_n #b10)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_n #b10)"
+                                return "true"
+                                reg out_value "#x12"
+                            }
+                        }
+                        arm "(= path_n #b11)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_n #b11)"
+                                return "true"
+                                reg out_value "#x13"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-foreach-i at="bump:33" {
+        arm "(= path_n #b00)"
+        arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
+            fork choose-foreach-i-2 at="bump:33" {
+                arm "(= path_n #b01)"
+                arm "(or (= path_n #b10) (= path_n #b11))" {
+                    fork choose-foreach-i-2 at="bump:33" {
+                        arm "(= path_n #b10)"
+                        arm "(= path_n #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-foreach-i at="bump:33"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_n #b00) #x10 (ite (= path_n #b01) #x11 (ite (= path_n #b10) #x12 #x13)))"
+    }
+}

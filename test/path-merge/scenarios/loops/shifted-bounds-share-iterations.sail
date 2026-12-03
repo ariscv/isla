@@ -30,10 +30,10 @@ function probe_join_caller() -> unit = ()
 
 function prop(x : bits(2)) -> bool = {
   path_x = x;
-  let first : range(0, 1) = if x[0] == bitone then 1 else 0;
-  let last : range(0, 1) = if x[1] == bitone then 1 else 0;
-  var total : bits(8) = 0x00;
-  foreach (i from first to last) {
+  let first : range(0, 1) = if x[0] == bitone then 1 else 0; // @fork choose-first-range
+  let last : range(0, 1) = if x[1] == bitone then 1 else 0; // @fork choose-last-range @join resume-last-range
+  var total : bits(8) = 0x00; // @join resume-total-x00
+  foreach (i from first to last) { // @fork choose-foreach-i @fork choose-foreach-i-2 @join resume-foreach-i
     total = total + item_at(i)
   };
   probe_join_caller();

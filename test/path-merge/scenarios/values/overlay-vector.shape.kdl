@@ -1,0 +1,37 @@
+shape overlay-vector
+observe out_value saved_bits
+
+mode off {
+    fork choose-arm-b0 at="prop:40" {
+        arm "(= path_arm #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_arm #b0)"
+                return "true"
+                reg out_value "#b0"
+                reg saved_bits "#x0"
+            }
+        }
+        arm "(= path_arm #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_arm #b1)"
+                return "true"
+                reg out_value "#b1"
+                reg saved_bits "(ite (= path_index #b00) #x1 (ite (= path_index #b01) #x2 (ite (= path_index #b10) #x4 #x8)))"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-arm-b0 at="prop:40" {
+        arm "(= path_arm #b0)"
+        arm "(= path_arm #b1)"
+    }
+    join resume-saved-slots at="prop:41"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_arm #b0) #b0 #b1)"
+        reg saved_bits "(ite (= path_arm #b0) #x0 (ite (and (= path_index #b00) (= path_arm #b1)) #x1 (ite (and (= path_index #b01) (= path_arm #b1)) #x2 (ite (and (= path_index #b10) (= path_arm #b1)) #x4 #x8))))"
+    }
+}

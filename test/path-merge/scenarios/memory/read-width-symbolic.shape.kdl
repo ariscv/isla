@@ -1,0 +1,56 @@
+shape read-width-symbolic
+observe out_value
+
+mode off {
+    fork choose-value-x at="prop:42" {
+        arm "(= path_x #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b0)"
+                return "true"
+                reg out_value "#x00"
+            }
+        }
+        arm "(= path_x #b1)" {
+            fork choose-width-y at="prop:43" {
+                arm "(= path_y #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_x #b1) (= path_y #b0))"
+                        return "true"
+                        reg out_value "#xa1"
+                    }
+                }
+                arm "(= path_y #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_x #b1) (= path_y #b1))"
+                        return "true"
+                        reg out_value "#xa1"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-value-x at="prop:42" {
+        arm "(= path_x #b0)"
+        arm "(= path_x #b1)" {
+            fork choose-width-y at="prop:43" {
+                arm "(= path_y #b0)"
+                arm "(= path_y #b1)"
+            }
+            join resume-width-y at="prop:43"
+            fork choose-raw-load at="prop:44" {
+                arm "(= path_y #b0)"
+                arm "(= path_y #b1)"
+            }
+            join resume-probe-after-operand at="prop:45"
+        }
+    }
+    join resume-finish-value at="prop:48"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_x #b0) #x00 #xa1)"
+    }
+}

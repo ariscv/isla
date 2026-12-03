@@ -35,7 +35,7 @@ function write_twice(v : bits(8)) -> bits(8) = {
 
 function prop(sel : bits(2)) -> bool = {
   path_sel = sel;
-  let v : bits(8) = match sel {
+  let v : bits(8) = match sel { // @fork choose-v-sel @fork choose-v-sel-2 @fork choose-v-sel-3 @join resume-v-sel
     0b00 => 0x11,
     0b01 => 0x22,
     0b10 => 0x44,

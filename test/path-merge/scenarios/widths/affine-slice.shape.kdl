@@ -1,0 +1,111 @@
+shape affine-slice
+observe out_value
+
+mode off {
+    fork levels-forwards-fork-1 at="levels_forwards:#1" {
+        arm "(= path_level #b00)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_level #b00)"
+                return "true"
+                reg out_value "#xd"
+            }
+        }
+        arm "(or (= path_level #b01) (= path_level #b10) (= path_level #b11))" {
+            fork levels-forwards-fork-2 at="levels_forwards:#2" {
+                arm "(= path_level #b01)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_level #b01)"
+                        return "true"
+                        reg out_value "#xc"
+                    }
+                }
+                arm "(or (= path_level #b10) (= path_level #b11))" {
+                    fork levels-forwards-fork-3 at="levels_forwards:#3" {
+                        arm "(= path_level #b10)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_level #b10)"
+                                return "true"
+                                reg out_value "#xb"
+                            }
+                        }
+                        arm "(= path_level #b11)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_level #b11)"
+                                return "true"
+                                reg out_value "#xa"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork levels-forwards-fork-1 at="levels_forwards:#1" {
+        arm "(= path_level #b00)"
+        arm "(or (= path_level #b01) (= path_level #b10) (= path_level #b11))" {
+            fork levels-forwards-fork-2 at="levels_forwards:#2" {
+                arm "(= path_level #b01)"
+                arm "(or (= path_level #b10) (= path_level #b11))" {
+                    fork levels-forwards-fork-3 at="levels_forwards:#3" {
+                        arm "(= path_level #b10)"
+                        arm "(= path_level #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join levels-forwards-join-end at="levels_forwards:end"
+    fork choose-level-levels at="prop:37" {
+        arm "(= path_level #b00)"
+        arm "(or (= path_level #b01) (= path_level #b10) (= path_level #b11))" {
+            fork choose-level-levels at="prop:37" {
+                arm "(= path_level #b01)"
+                arm "(or (= path_level #b10) (= path_level #b11))" {
+                    fork choose-level-levels at="prop:37" {
+                        arm "(= path_level #b10)"
+                        arm "(= path_level #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-level-levels at="prop:37"
+    fork choose-vpn-level at="slice_level:28" {
+        arm "(= path_level #b00)"
+        arm "(or (= path_level #b01) (= path_level #b10) (= path_level #b11))" {
+            fork choose-vpn-level at="slice_level:28" {
+                arm "(= path_level #b01)"
+                arm "(or (= path_level #b10) (= path_level #b11))" {
+                    fork choose-vpn-level at="slice_level:28" {
+                        arm "(= path_level #b10)"
+                        arm "(= path_level #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-vpn-level at="slice_level:28"
+    fork choose-vpn-level-2 at="slice_level:28" {
+        arm "(= path_level #b00)"
+        arm "(or (= path_level #b01) (= path_level #b10) (= path_level #b11))" {
+            fork choose-vpn-level-2 at="slice_level:28" {
+                arm "(= path_level #b01)"
+                arm "(or (= path_level #b10) (= path_level #b11))" {
+                    fork choose-vpn-level-2 at="slice_level:28" {
+                        arm "(= path_level #b10)"
+                        arm "(= path_level #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-vpn-level-2 at="slice_level:28"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_level #b00) #xd (ite (= path_level #b01) #xc (ite (= path_level #b10) #xb #xa)))"
+    }
+}

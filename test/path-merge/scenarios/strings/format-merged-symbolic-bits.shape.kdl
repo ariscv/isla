@@ -1,0 +1,37 @@
+shape format-merged-symbolic-bits
+observe out_value formatted_match
+
+mode off {
+    fork choose-value-choose at="prop:42" {
+        arm "(= path_choose #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_choose #b0)"
+                return "true"
+                reg out_value "#x00"
+                reg formatted_match "false"
+            }
+        }
+        arm "(= path_choose #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_choose #b1)"
+                return "true"
+                reg out_value "(ite (= path_x #b00) #x00 (ite (= path_x #b01) #x01 (ite (= path_x #b10) #x02 #x03)))"
+                reg formatted_match "(ite (or (= path_x #b00) (= path_x #b10) (= path_x #b11)) false true)"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-value-choose at="prop:42" {
+        arm "(= path_choose #b0)"
+        arm "(= path_choose #b1)"
+    }
+    join resume-probe-before-format at="prop:43"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (or (= path_choose #b0) (and (= path_choose #b1) (= path_x #b00))) #x00 (ite (and (= path_choose #b1) (= path_x #b01)) #x01 (ite (and (= path_choose #b1) (= path_x #b10)) #x02 #x03)))"
+        reg formatted_match "(ite (or (= path_choose #b0) (and (= path_choose #b1) (or (= path_x #b00) (= path_x #b10) (= path_x #b11)))) false true)"
+    }
+}

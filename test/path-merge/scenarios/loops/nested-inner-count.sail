@@ -50,8 +50,8 @@ function prop(x : bits(2)) -> bool = {
   path_x = x;
   var count : bits(3) = 0b000;
   foreach (j from 0 to 1) {
-    let 'm : range(1, 2) = if x[j] == bitone then 2 else 1;
-    count = write_inner(m, j, count);
+    let 'm : range(1, 2) = if x[j] == bitone then 2 else 1; // @fork choose-m-range @join resume-m-range
+    count = write_inner(m, j, count); // @fork choose-count-write-inner @join resume-count-write-inner
     after_inner()
   };
   out_value = finish_value(count);

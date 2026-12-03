@@ -1,0 +1,154 @@
+shape round-guard-no-growth
+observe out_value
+
+mode off {
+    fork choose-addr-get-slice-int at="check:52" {
+        arm "(or (= path_cfg #b0000) (= path_cfg #b0010) (= path_cfg #b0100) (= path_cfg #b0110) (= path_cfg #b1000) (= path_cfg #b1010) (= path_cfg #b1100) (= path_cfg #b1110))" {
+            ret rounds-ret-1 at="rounds:#1" {
+                leaf done at="prop:end" kind="normal" {
+                    guard "(or (= path_cfg #b0000) (= path_cfg #b0010) (= path_cfg #b0100) (= path_cfg #b0110) (= path_cfg #b1000) (= path_cfg #b1010) (= path_cfg #b1100) (= path_cfg #b1110))"
+                    return "true"
+                    reg out_value "#b000"
+                }
+            }
+        }
+        arm "(or (= path_cfg #b0001) (= path_cfg #b0011) (= path_cfg #b0101) (= path_cfg #b0111) (= path_cfg #b1001) (= path_cfg #b1011) (= path_cfg #b1101) (= path_cfg #b1111))" {
+            ret check-ret-1 at="check:#1" {
+                fork choose-addr-get-slice-int at="check:52" {
+                    arm "(or (= path_cfg #b0001) (= path_cfg #b0101) (= path_cfg #b1001) (= path_cfg #b1101))" {
+                        ret rounds-ret-1 at="rounds:#1" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(or (= path_cfg #b0001) (= path_cfg #b0101) (= path_cfg #b1001) (= path_cfg #b1101))"
+                                return "true"
+                                reg out_value "#b001"
+                            }
+                        }
+                    }
+                    arm "(or (= path_cfg #b0011) (= path_cfg #b0111) (= path_cfg #b1011) (= path_cfg #b1111))" {
+                        ret check-ret-1 at="check:#1" {
+                            fork choose-addr-get-slice-int at="check:52" {
+                                arm "(or (= path_cfg #b0011) (= path_cfg #b1011))" {
+                                    ret rounds-ret-1 at="rounds:#1" {
+                                        leaf done at="prop:end" kind="normal" {
+                                            guard "(or (= path_cfg #b0011) (= path_cfg #b1011))"
+                                            return "true"
+                                            reg out_value "#b010"
+                                        }
+                                    }
+                                }
+                                arm "(or (= path_cfg #b0111) (= path_cfg #b1111))" {
+                                    ret check-ret-1 at="check:#1" {
+                                        fork choose-addr-get-slice-int at="check:52" {
+                                            arm "(= path_cfg #b0111)" {
+                                                ret rounds-ret-1 at="rounds:#1" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_cfg #b0111)"
+                                                        return "true"
+                                                        reg out_value "#b011"
+                                                    }
+                                                }
+                                            }
+                                            arm "(= path_cfg #b1111)" {
+                                                ret check-ret-1 at="check:#1" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(= path_cfg #b1111)"
+                                                        return "true"
+                                                        reg out_value "#b100"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-addr-get-slice-int at="check:52" {
+        arm "(or (= path_cfg #b0000) (= path_cfg #b0010) (= path_cfg #b0100) (= path_cfg #b0110) (= path_cfg #b1000) (= path_cfg #b1010) (= path_cfg #b1100) (= path_cfg #b1110))"
+        arm "(or (= path_cfg #b0001) (= path_cfg #b0011) (= path_cfg #b0101) (= path_cfg #b0111) (= path_cfg #b1001) (= path_cfg #b1011) (= path_cfg #b1101) (= path_cfg #b1111))" {
+            ret check-ret-1 at="check:#1"
+        }
+    }
+    join check-join-end at="check:end"
+    fork choose-check-addr at="step:58" {
+        arm "(or (= path_cfg #b0000) (= path_cfg #b0010) (= path_cfg #b0100) (= path_cfg #b0110) (= path_cfg #b1000) (= path_cfg #b1010) (= path_cfg #b1100) (= path_cfg #b1110))"
+        arm "(or (= path_cfg #b0001) (= path_cfg #b0011) (= path_cfg #b0101) (= path_cfg #b0111) (= path_cfg #b1001) (= path_cfg #b1011) (= path_cfg #b1101) (= path_cfg #b1111))"
+    }
+    join step-join-end at="step:end"
+    fork choose-not-bool-step at="rounds:66" {
+        arm "(or (= path_cfg #b0000) (= path_cfg #b0010) (= path_cfg #b0100) (= path_cfg #b0110) (= path_cfg #b1000) (= path_cfg #b1010) (= path_cfg #b1100) (= path_cfg #b1110))" {
+            ret rounds-ret-1 at="rounds:#1"
+        }
+        arm "(or (= path_cfg #b0001) (= path_cfg #b0011) (= path_cfg #b0101) (= path_cfg #b0111) (= path_cfg #b1001) (= path_cfg #b1011) (= path_cfg #b1101) (= path_cfg #b1111))" {
+            fork choose-addr-get-slice-int at="check:52" {
+                arm "(or (= path_cfg #b0001) (= path_cfg #b0101) (= path_cfg #b1001) (= path_cfg #b1101))"
+                arm "(or (= path_cfg #b0011) (= path_cfg #b0111) (= path_cfg #b1011) (= path_cfg #b1111))" {
+                    ret check-ret-1 at="check:#1"
+                }
+            }
+        }
+    }
+    join check-join-end at="check:end"
+    fork choose-check-addr at="step:58" {
+        arm "(or (= path_cfg #b0001) (= path_cfg #b0101) (= path_cfg #b1001) (= path_cfg #b1101))"
+        arm "(or (= path_cfg #b0011) (= path_cfg #b0111) (= path_cfg #b1011) (= path_cfg #b1111))"
+    }
+    join step-join-end at="step:end"
+    fork choose-not-bool-step at="rounds:66" {
+        arm "(or (= path_cfg #b0001) (= path_cfg #b0101) (= path_cfg #b1001) (= path_cfg #b1101))" {
+            ret rounds-ret-1 at="rounds:#1"
+        }
+        arm "(or (= path_cfg #b0011) (= path_cfg #b0111) (= path_cfg #b1011) (= path_cfg #b1111))" {
+            fork choose-addr-get-slice-int at="check:52" {
+                arm "(or (= path_cfg #b0011) (= path_cfg #b1011))"
+                arm "(or (= path_cfg #b0111) (= path_cfg #b1111))" {
+                    ret check-ret-1 at="check:#1"
+                }
+            }
+        }
+    }
+    join check-join-end at="check:end"
+    fork choose-check-addr at="step:58" {
+        arm "(or (= path_cfg #b0011) (= path_cfg #b1011))"
+        arm "(or (= path_cfg #b0111) (= path_cfg #b1111))"
+    }
+    join step-join-end at="step:end"
+    fork choose-not-bool-step at="rounds:66" {
+        arm "(or (= path_cfg #b0011) (= path_cfg #b1011))" {
+            ret rounds-ret-1 at="rounds:#1"
+        }
+        arm "(or (= path_cfg #b0111) (= path_cfg #b1111))" {
+            fork choose-addr-get-slice-int at="check:52" {
+                arm "(= path_cfg #b0111)"
+                arm "(= path_cfg #b1111)" {
+                    ret check-ret-1 at="check:#1"
+                }
+            }
+        }
+    }
+    join check-join-end at="check:end"
+    fork choose-check-addr at="step:58" {
+        arm "(= path_cfg #b0111)"
+        arm "(= path_cfg #b1111)"
+    }
+    join step-join-end at="step:end"
+    fork choose-not-bool-step at="rounds:66" {
+        arm "(= path_cfg #b0111)" {
+            ret rounds-ret-1 at="rounds:#1"
+        }
+        arm "(= path_cfg #b1111)"
+    }
+    join rounds-join-end at="rounds:end"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (or (= path_cfg #b0000) (= path_cfg #b0010) (= path_cfg #b0100) (= path_cfg #b0110) (= path_cfg #b1000) (= path_cfg #b1010) (= path_cfg #b1100) (= path_cfg #b1110)) #b000 (ite (or (= path_cfg #b0001) (= path_cfg #b0101) (= path_cfg #b1001) (= path_cfg #b1101)) #b001 (ite (or (= path_cfg #b0011) (= path_cfg #b1011)) #b010 (ite (= path_cfg #b0111) #b011 #b100))))"
+    }
+}

@@ -1,0 +1,34 @@
+shape arm-reference-same
+observe out_value
+
+mode off {
+    fork choose-chosen-x at="prop:33" {
+        arm "(= path_x #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b0)"
+                return "true"
+                reg out_value "#xa1"
+            }
+        }
+        arm "(= path_x #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b1)"
+                return "true"
+                reg out_value "#xa1"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-chosen-x at="prop:33" {
+        arm "(= path_x #b0)"
+        arm "(= path_x #b1)"
+    }
+    join resume-finish-chosen at="prop:34"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "#xa1"
+    }
+}

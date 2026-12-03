@@ -1,0 +1,76 @@
+shape loop-register-readback
+observe out_value A B
+
+mode off {
+    fork choose-foreach-i at="rounds:28" {
+        arm "(= path_n #b00)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_n #b00)"
+                return "true"
+                reg out_value "#x01"
+                reg A "#x00"
+                reg B "#x01"
+            }
+        }
+        arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
+            fork choose-foreach-i at="rounds:28" {
+                arm "(= path_n #b01)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_n #b01)"
+                        return "true"
+                        reg out_value "#x02"
+                        reg A "#x01"
+                        reg B "#x02"
+                    }
+                }
+                arm "(or (= path_n #b10) (= path_n #b11))" {
+                    fork choose-foreach-i at="rounds:28" {
+                        arm "(= path_n #b10)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_n #b10)"
+                                return "true"
+                                reg out_value "#x03"
+                                reg A "#x02"
+                                reg B "#x03"
+                            }
+                        }
+                        arm "(= path_n #b11)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_n #b11)"
+                                return "true"
+                                reg out_value "#x04"
+                                reg A "#x03"
+                                reg B "#x04"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-foreach-i at="rounds:28" {
+        arm "(= path_n #b00)"
+        arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
+            fork choose-foreach-i at="rounds:28" {
+                arm "(= path_n #b01)"
+                arm "(or (= path_n #b10) (= path_n #b11))" {
+                    fork choose-foreach-i at="rounds:28" {
+                        arm "(= path_n #b10)"
+                        arm "(= path_n #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-foreach-i at="rounds:28"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_n #b00) #x01 (ite (= path_n #b01) #x02 (ite (= path_n #b10) #x03 #x04)))"
+        reg A "(ite (= path_n #b00) #x00 (ite (= path_n #b01) #x01 (ite (= path_n #b10) #x02 #x03)))"
+        reg B "(ite (= path_n #b00) #x01 (ite (= path_n #b01) #x02 (ite (= path_n #b10) #x03 #x04)))"
+    }
+}

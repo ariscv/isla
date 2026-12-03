@@ -1,0 +1,39 @@
+shape prefix-count-symbolic-width
+observe out_value
+
+mode off {
+    fork choose-w-wide at="prop:30" {
+        arm "(= path_wide #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_wide #b0)"
+                return "true"
+                reg out_value "#x01"
+            }
+        }
+        arm "(= path_wide #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_wide #b1)"
+                return "true"
+                reg out_value "#x03"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-w-wide at="prop:30" {
+        arm "(= path_wide #b0)"
+        arm "(= path_wide #b1)"
+    }
+    join resume-w-wide at="prop:30"
+    fork choose-counts-prefix-counts at="prop:32" {
+        arm "(= path_wide #b0)"
+        arm "(= path_wide #b1)"
+    }
+    join resume-counts-prefix-counts at="prop:32"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_wide #b0) #x01 #x03)"
+    }
+}

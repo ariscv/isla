@@ -1,8 +1,0 @@
-(declare-const path_mode (_ BitVec 2))
-(declare-const path_dev (_ BitVec 1))
-(and (= path_mode #b00) (= path_dev #b0))
-(and (= path_mode #b00) (= path_dev #b1))
-(and (= path_mode #b01) (= path_dev #b0))
-(and (= path_mode #b01) (= path_dev #b1))
-(and (bvuge path_mode #b10) (= path_dev #b0))
-(and (bvuge path_mode #b10) (= path_dev #b1))

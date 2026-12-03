@@ -25,7 +25,7 @@ register path_n : bits(2)
 register out_value : bits(8)
 
 function rounds(n : bits(2)) -> bits(8) = {
-  foreach (i from 0 to unsigned(n)) {
+  foreach (i from 0 to unsigned(n)) { // @fork choose-foreach-i @join resume-foreach-i
     A = get_slice_int(8, i, 0);
     B = A + 0x01;
   };

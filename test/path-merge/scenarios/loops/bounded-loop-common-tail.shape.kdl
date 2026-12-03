@@ -1,0 +1,66 @@
+shape bounded-loop-common-tail
+observe out_value
+
+mode off {
+    fork choose-while-unsigned at="prop:35" {
+        arm "(= path_n #b00)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_n #b00)"
+                return "true"
+                reg out_value "#b00"
+            }
+        }
+        arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
+            fork choose-while-unsigned at="prop:35" {
+                arm "(= path_n #b01)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_n #b01)"
+                        return "true"
+                        reg out_value "#b01"
+                    }
+                }
+                arm "(or (= path_n #b10) (= path_n #b11))" {
+                    fork choose-while-unsigned at="prop:35" {
+                        arm "(= path_n #b10)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_n #b10)"
+                                return "true"
+                                reg out_value "#b10"
+                            }
+                        }
+                        arm "(= path_n #b11)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_n #b11)"
+                                return "true"
+                                reg out_value "#b11"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-while-unsigned at="prop:35" {
+        arm "(= path_n #b00)"
+        arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
+            fork choose-while-unsigned at="prop:35" {
+                arm "(= path_n #b01)"
+                arm "(or (= path_n #b10) (= path_n #b11))" {
+                    fork choose-while-unsigned at="prop:35" {
+                        arm "(= path_n #b10)"
+                        arm "(= path_n #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-while-unsigned at="prop:35"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_n #b00) #b00 (ite (= path_n #b01) #b01 (ite (= path_n #b10) #b10 #b11)))"
+    }
+}

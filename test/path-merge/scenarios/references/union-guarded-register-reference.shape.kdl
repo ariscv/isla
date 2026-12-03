@@ -1,0 +1,58 @@
+shape union-guarded-register-reference
+observe out_value R S
+
+mode off {
+    fork choose-x-b00 at="prop:39" {
+        arm "(= path_x #b00)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b00)"
+                return "true"
+                reg out_value "#xa1"
+                reg R "#xa1"
+                reg S "#xb2"
+            }
+        }
+        arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))" {
+            fork choose-x-b01 at="prop:40" {
+                arm "(= path_x #b01)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_x #b01)"
+                        return "true"
+                        reg out_value "#xb2"
+                        reg R "#xa1"
+                        reg S "#xb2"
+                    }
+                }
+                arm "(or (= path_x #b10) (= path_x #b11))" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(or (= path_x #b10) (= path_x #b11))"
+                        return "true"
+                        reg out_value "#x00"
+                        reg R "#xa1"
+                        reg S "#xb2"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-x-b00 at="prop:39" {
+        arm "(= path_x #b00)"
+        arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))" {
+            fork choose-x-b01 at="prop:40" {
+                arm "(= path_x #b01)"
+                arm "(or (= path_x #b10) (= path_x #b11))"
+            }
+        }
+    }
+    join resume-value-chosen at="prop:41"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_x #b00) #xa1 (ite (= path_x #b01) #xb2 #x00))"
+        reg R "#xa1"
+        reg S "#xb2"
+    }
+}
