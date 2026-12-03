@@ -3,7 +3,7 @@ observe out_value
 
 mode off {
     leaf done at="prop:end" kind="normal" {
-        guard "true"
+        guard "(= path_x #b0)"
         return "true"
         reg out_value "#xc3"
     }
@@ -11,7 +11,7 @@ mode off {
 
 mode merged {
     leaf done at="prop:end" kind="normal" {
-        guard "true"
+        guard "(= path_x #b0)"
         return "true"
         reg out_value "#xc3"
     }
