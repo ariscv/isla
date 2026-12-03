@@ -37,7 +37,7 @@
 // arg = 0
 // input = "path_cfg"
 // rounds = [{ value = 0, bits = [] }, { value = 1, bits = [0] },
-//           { value = 2, bits = [0, 1] }, { value = 3, bits = [0, 1, 2] }]
+//           { value = 2, bits = [0, 1] }, { value = 3, bits = [0, 1, 2], shared_bits = [0, 1] }]
 // ---
 default Order dec
 $include <prelude.sail>

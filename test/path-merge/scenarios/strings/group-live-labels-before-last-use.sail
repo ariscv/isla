@@ -3,7 +3,7 @@
 // intent = "显式关闭不同具体值合并。同标签的片段共用一次 encode_label 调用。字符串在调用后失活，四个原始片段可以在函数出口交付一组。"
 // inputs = { path_a = 1, path_z = 1, path_w = 1 }
 // merge_concrete_values = false # 非缺省配置
-// expect_local_rejections = [{ function = "prop", pc = 46, reason = "IncompatibleState" }, { function = "prop", pc = 27, reason = "IncompatibleState" }]
+// expect_local_rejections = [{ function = "prop", pc = 49, reason = "IncompatibleState" }, { function = "prop", pc = 28, reason = "IncompatibleState" }]
 // expect_paths_unmerged = 4
 // expect_paths_merged = 1
 // must_merge = "四条普通路径合成一个完整输入域，保留逐输入的两位输出。"

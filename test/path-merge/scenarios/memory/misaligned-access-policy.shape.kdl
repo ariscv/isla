@@ -2,7 +2,7 @@ shape misaligned-access-policy
 observe out_value
 
 mode off {
-    fork choose-out-value-policy-case at="prop:25" {
+    fork choose-out-value-policy-case at="prop:27" {
         arm "(= path_policy_case #b00)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_policy_case #b00)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(or (= path_policy_case #b01) (= path_policy_case #b10) (= path_policy_case #b11))" {
-            fork choose-out-value-policy-case-2 at="prop:25" {
+            fork choose-out-value-policy-case-2 at="prop:27" {
                 arm "(= path_policy_case #b01)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_policy_case #b01)"
@@ -20,7 +20,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_policy_case #b10) (= path_policy_case #b11))" {
-                    fork choose-out-value-policy-case-3 at="prop:25" {
+                    fork choose-out-value-policy-case-3 at="prop:27" {
                         arm "(= path_policy_case #b10)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(= path_policy_case #b10)"
@@ -43,13 +43,13 @@ mode off {
 }
 
 mode merged {
-    fork choose-out-value-policy-case at="prop:25" {
+    fork choose-out-value-policy-case at="prop:27" {
         arm "(= path_policy_case #b00)"
         arm "(or (= path_policy_case #b01) (= path_policy_case #b10) (= path_policy_case #b11))" {
-            fork choose-out-value-policy-case-2 at="prop:25" {
+            fork choose-out-value-policy-case-2 at="prop:27" {
                 arm "(= path_policy_case #b01)"
                 arm "(or (= path_policy_case #b10) (= path_policy_case #b11))" {
-                    fork choose-out-value-policy-case-3 at="prop:25" {
+                    fork choose-out-value-policy-case-3 at="prop:27" {
                         arm "(= path_policy_case #b10)"
                         arm "(= path_policy_case #b11)"
                     }
@@ -57,7 +57,7 @@ mode merged {
             }
         }
     }
-    join resume-out-value-policy-case at="prop:25"
+    join resume-out-value-policy-case at="prop:27"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

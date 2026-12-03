@@ -2,36 +2,36 @@ shape misaligned-access-boundary
 observe last_data last_address
 
 mode off {
-    fork choose-store-b1 at="prop:43" {
+    fork choose-store-b1 at="prop:45" {
         arm "(= path_store #b0)" {
-            fork choose-boundary-case at="access_boundary:30" {
+            fork choose-boundary-case at="access_boundary:32" {
                 arm "(= path_boundary_case #b00)" {
-                    leaf finish-raise-access-error-error at="raise_access_error:24" kind="exception" {
+                    leaf finish-raise-access-error-error at="raise_access_error:26" kind="exception" {
                         guard "(and (= path_boundary_case #b00) (= path_store #b0))"
                         reg last_data "#x0000000000000020"
                         reg last_address "#x0000000080000000"
                     }
                 }
                 arm "(or (= path_boundary_case #b01) (= path_boundary_case #b10) (= path_boundary_case #b11))" {
-                    fork choose-boundary-case-2 at="access_boundary:30" {
+                    fork choose-boundary-case-2 at="access_boundary:32" {
                         arm "(= path_boundary_case #b01)" {
-                            leaf finish-raise-access-error-error at="raise_access_error:24" kind="exception" {
+                            leaf finish-raise-access-error-error at="raise_access_error:26" kind="exception" {
                                 guard "(and (= path_boundary_case #b01) (= path_store #b0))"
                                 reg last_data "#x0000000000000000"
                                 reg last_address "#x0000000000000000"
                             }
                         }
                         arm "(or (= path_boundary_case #b10) (= path_boundary_case #b11))" {
-                            fork choose-boundary-case-3 at="access_boundary:30" {
+                            fork choose-boundary-case-3 at="access_boundary:32" {
                                 arm "(= path_boundary_case #b10)" {
-                                    leaf finish-raise-access-error-error at="raise_access_error:24" kind="exception" {
+                                    leaf finish-raise-access-error-error at="raise_access_error:26" kind="exception" {
                                         guard "(and (= path_boundary_case #b10) (= path_store #b0))"
                                         reg last_data "#x0000000000000010"
                                         reg last_address "#x0000000080001fff"
                                     }
                                 }
                                 arm "(= path_boundary_case #b11)" {
-                                    leaf finish-raise-access-error-error at="raise_access_error:24" kind="exception" {
+                                    leaf finish-raise-access-error-error at="raise_access_error:26" kind="exception" {
                                         guard "(and (= path_boundary_case #b11) (= path_store #b0))"
                                         reg last_data "#x0000000000000010"
                                         reg last_address "#x0000000080000fff"
@@ -44,34 +44,34 @@ mode off {
             }
         }
         arm "(= path_store #b1)" {
-            fork choose-boundary-case at="access_boundary:30" {
+            fork choose-boundary-case at="access_boundary:32" {
                 arm "(= path_boundary_case #b00)" {
-                    leaf finish-raise-access-error-error at="raise_access_error:24" kind="exception" {
+                    leaf finish-raise-access-error-error at="raise_access_error:26" kind="exception" {
                         guard "(and (= path_boundary_case #b00) (= path_store #b1))"
                         reg last_data "#x0000000000000022"
                         reg last_address "#x0000000080000000"
                     }
                 }
                 arm "(or (= path_boundary_case #b01) (= path_boundary_case #b10) (= path_boundary_case #b11))" {
-                    fork choose-boundary-case-2 at="access_boundary:30" {
+                    fork choose-boundary-case-2 at="access_boundary:32" {
                         arm "(= path_boundary_case #b01)" {
-                            leaf finish-raise-access-error-error at="raise_access_error:24" kind="exception" {
+                            leaf finish-raise-access-error-error at="raise_access_error:26" kind="exception" {
                                 guard "(and (= path_boundary_case #b01) (= path_store #b1))"
                                 reg last_data "#x0000000000000000"
                                 reg last_address "#x0000000000000000"
                             }
                         }
                         arm "(or (= path_boundary_case #b10) (= path_boundary_case #b11))" {
-                            fork choose-boundary-case-3 at="access_boundary:30" {
+                            fork choose-boundary-case-3 at="access_boundary:32" {
                                 arm "(= path_boundary_case #b10)" {
-                                    leaf finish-raise-access-error-error at="raise_access_error:24" kind="exception" {
+                                    leaf finish-raise-access-error-error at="raise_access_error:26" kind="exception" {
                                         guard "(and (= path_boundary_case #b10) (= path_store #b1))"
                                         reg last_data "#x0000000000000011"
                                         reg last_address "#x0000000080001fff"
                                     }
                                 }
                                 arm "(= path_boundary_case #b11)" {
-                                    leaf finish-raise-access-error-error at="raise_access_error:24" kind="exception" {
+                                    leaf finish-raise-access-error-error at="raise_access_error:26" kind="exception" {
                                         guard "(and (= path_boundary_case #b11) (= path_store #b1))"
                                         reg last_data "#x0000000000000011"
                                         reg last_address "#x0000000080000fff"
@@ -87,36 +87,36 @@ mode off {
 }
 
 mode merged {
-    fork choose-store-b1 at="prop:43" {
+    fork choose-store-b1 at="prop:45" {
         arm "(= path_store #b0)" {
-            fork choose-boundary-case at="access_boundary:30" {
+            fork choose-boundary-case at="access_boundary:32" {
                 arm "(= path_boundary_case #b00)" {
-                    leaf finish-raise-access-error-error at="raise_access_error:24" kind="exception" {
+                    leaf finish-raise-access-error-error at="raise_access_error:26" kind="exception" {
                         guard "(and (= path_boundary_case #b00) (= path_store #b0))"
                         reg last_data "#x0000000000000020"
                         reg last_address "#x0000000080000000"
                     }
                 }
                 arm "(or (= path_boundary_case #b01) (= path_boundary_case #b10) (= path_boundary_case #b11))" {
-                    fork choose-boundary-case-2 at="access_boundary:30" {
+                    fork choose-boundary-case-2 at="access_boundary:32" {
                         arm "(= path_boundary_case #b01)" {
-                            leaf finish-raise-access-error-error at="raise_access_error:24" kind="exception" {
+                            leaf finish-raise-access-error-error at="raise_access_error:26" kind="exception" {
                                 guard "(and (= path_boundary_case #b01) (= path_store #b0))"
                                 reg last_data "#x0000000000000000"
                                 reg last_address "#x0000000000000000"
                             }
                         }
                         arm "(or (= path_boundary_case #b10) (= path_boundary_case #b11))" {
-                            fork choose-boundary-case-3 at="access_boundary:30" {
+                            fork choose-boundary-case-3 at="access_boundary:32" {
                                 arm "(= path_boundary_case #b10)" {
-                                    leaf finish-raise-access-error-error at="raise_access_error:24" kind="exception" {
+                                    leaf finish-raise-access-error-error at="raise_access_error:26" kind="exception" {
                                         guard "(and (= path_boundary_case #b10) (= path_store #b0))"
                                         reg last_data "#x0000000000000010"
                                         reg last_address "#x0000000080001fff"
                                     }
                                 }
                                 arm "(= path_boundary_case #b11)" {
-                                    leaf finish-raise-access-error-error at="raise_access_error:24" kind="exception" {
+                                    leaf finish-raise-access-error-error at="raise_access_error:26" kind="exception" {
                                         guard "(and (= path_boundary_case #b11) (= path_store #b0))"
                                         reg last_data "#x0000000000000010"
                                         reg last_address "#x0000000080000fff"
@@ -129,34 +129,34 @@ mode merged {
             }
         }
         arm "(= path_store #b1)" {
-            fork choose-boundary-case at="access_boundary:30" {
+            fork choose-boundary-case at="access_boundary:32" {
                 arm "(= path_boundary_case #b00)" {
-                    leaf finish-raise-access-error-error at="raise_access_error:24" kind="exception" {
+                    leaf finish-raise-access-error-error at="raise_access_error:26" kind="exception" {
                         guard "(and (= path_boundary_case #b00) (= path_store #b1))"
                         reg last_data "#x0000000000000022"
                         reg last_address "#x0000000080000000"
                     }
                 }
                 arm "(or (= path_boundary_case #b01) (= path_boundary_case #b10) (= path_boundary_case #b11))" {
-                    fork choose-boundary-case-2 at="access_boundary:30" {
+                    fork choose-boundary-case-2 at="access_boundary:32" {
                         arm "(= path_boundary_case #b01)" {
-                            leaf finish-raise-access-error-error at="raise_access_error:24" kind="exception" {
+                            leaf finish-raise-access-error-error at="raise_access_error:26" kind="exception" {
                                 guard "(and (= path_boundary_case #b01) (= path_store #b1))"
                                 reg last_data "#x0000000000000000"
                                 reg last_address "#x0000000000000000"
                             }
                         }
                         arm "(or (= path_boundary_case #b10) (= path_boundary_case #b11))" {
-                            fork choose-boundary-case-3 at="access_boundary:30" {
+                            fork choose-boundary-case-3 at="access_boundary:32" {
                                 arm "(= path_boundary_case #b10)" {
-                                    leaf finish-raise-access-error-error at="raise_access_error:24" kind="exception" {
+                                    leaf finish-raise-access-error-error at="raise_access_error:26" kind="exception" {
                                         guard "(and (= path_boundary_case #b10) (= path_store #b1))"
                                         reg last_data "#x0000000000000011"
                                         reg last_address "#x0000000080001fff"
                                     }
                                 }
                                 arm "(= path_boundary_case #b11)" {
-                                    leaf finish-raise-access-error-error at="raise_access_error:24" kind="exception" {
+                                    leaf finish-raise-access-error-error at="raise_access_error:26" kind="exception" {
                                         guard "(and (= path_boundary_case #b11) (= path_store #b1))"
                                         reg last_data "#x0000000000000011"
                                         reg last_address "#x0000000080000fff"

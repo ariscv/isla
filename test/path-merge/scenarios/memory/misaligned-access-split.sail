@@ -4,6 +4,8 @@
 // sequential_ram = true
 // must_merge = "读写及不同块宽的访存由各自的守卫观测，十个输入共用一处正常续接。"
 // inputs = { path_split_case = 3, path_store = 1 }
+// expect_paths_unmerged = 10
+// expect_paths_merged = 1
 // excluded_inputs = [[5, 0], [5, 1], [6, 0], [6, 1], [7, 0], [7, 1]]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x0000000000002010" }, accesses = [{ operation = "read", address = "0x80000001", bytes = 1, data = "0x10" }, { operation = "read", address = "0x80000002", bytes = 1, data = "0x20" }] },

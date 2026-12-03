@@ -2,6 +2,8 @@
 // title = "三类错误终态与两个正常分支共用入口"
 // intent = "退出、断言和未捕获异常分别只接受一个输入。两种正常结果在写回处汇合，所有输入都经历分流前的公共调用。"
 // inputs = { path_x = 3 }
+// expect_paths_unmerged = 2
+// expect_paths_merged = 1
 // assertion_failures = [[3]]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1" }, accesses = [] },

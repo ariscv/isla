@@ -2,6 +2,8 @@
 // title = "按寄存器组下标拆片，三轮读写共用一个选择"
 // intent = "每轮只更新下标选中的槽。同一槽的两种增量在轮内汇合。"
 // inputs = { path_index = 2, path_data = 1 }
+// expect_paths_unmerged = 2
+// expect_paths_merged = 1
 // registers = ["R0", "R1", "R2", "R3"]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x13", R0 = "#x13", R1 = "#x20", R2 = "#x30", R3 = "#x40" }, accesses = [

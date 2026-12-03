@@ -2,7 +2,7 @@ shape register-index-rounds
 observe out_value R0 R1 R2 R3
 
 mode off {
-    fork choose-updated-data at="prop:103" {
+    fork choose-updated-data at="prop:105" {
         arm "(= path_data #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_data #b0)"
@@ -29,31 +29,31 @@ mode off {
 }
 
 mode merged {
-    fork choose-foreach-i at="prop:101" {
+    fork choose-foreach-i at="prop:103" {
         arm "(= path_index #b00)" {
-            fork choose-updated-data at="prop:103" {
+            fork choose-updated-data at="prop:105" {
                 arm "(= path_data #b0)"
                 arm "(= path_data #b1)"
             }
         }
         arm "(or (= path_index #b01) (= path_index #b10) (= path_index #b11))" {
-            fork choose-foreach-i-2 at="prop:101" {
+            fork choose-foreach-i-2 at="prop:103" {
                 arm "(= path_index #b01)" {
-                    fork choose-updated-data at="prop:103" {
+                    fork choose-updated-data at="prop:105" {
                         arm "(= path_data #b0)"
                         arm "(= path_data #b1)"
                     }
                 }
                 arm "(or (= path_index #b10) (= path_index #b11))" {
-                    fork choose-foreach-i-2 at="prop:101" {
+                    fork choose-foreach-i-2 at="prop:103" {
                         arm "(= path_index #b10)" {
-                            fork choose-updated-data at="prop:103" {
+                            fork choose-updated-data at="prop:105" {
                                 arm "(= path_data #b0)"
                                 arm "(= path_data #b1)"
                             }
                         }
                         arm "(= path_index #b11)" {
-                            fork choose-updated-data at="prop:103" {
+                            fork choose-updated-data at="prop:105" {
                                 arm "(= path_data #b0)"
                                 arm "(= path_data #b1)"
                             }
@@ -63,41 +63,41 @@ mode merged {
             }
         }
     }
-    join resume-bank-write-slot at="prop:104" {
+    join resume-bank-write-slot at="prop:106" {
         group "(and (= path_index #b00) (= path_data #b0))" "(and (= path_index #b00) (= path_data #b1))"
         group "(and (= path_index #b01) (= path_data #b0))" "(and (= path_index #b01) (= path_data #b1))"
         group "(and (= path_index #b10) (= path_data #b0))" "(and (= path_index #b10) (= path_data #b1))"
         group "(and (= path_index #b11) (= path_data #b0))" "(and (= path_index #b11) (= path_data #b1))" {
-            fork choose-updated-data at="prop:103" {
+            fork choose-updated-data at="prop:105" {
                 arm "(= path_data #b0)"
                 arm "(= path_data #b1)"
             }
         }
     }
-    join resume-bank-write-slot at="prop:104" {
+    join resume-bank-write-slot at="prop:106" {
         group "(= path_index #b00)" {
-            fork choose-updated-data at="prop:103" {
+            fork choose-updated-data at="prop:105" {
                 arm "(= path_data #b0)"
                 arm "(= path_data #b1)"
             }
         }
         group "(= path_index #b01)" {
-            fork choose-updated-data at="prop:103" {
+            fork choose-updated-data at="prop:105" {
                 arm "(= path_data #b0)"
                 arm "(= path_data #b1)"
             }
         }
         group "(= path_index #b10)" {
-            fork choose-updated-data at="prop:103" {
+            fork choose-updated-data at="prop:105" {
                 arm "(= path_data #b0)"
                 arm "(= path_data #b1)"
             }
         }
         group "(and (= path_index #b11) (= path_data #b0))" "(and (= path_index #b11) (= path_data #b1))"
     }
-    join resume-bank-write-slot at="prop:104" {
+    join resume-bank-write-slot at="prop:106" {
         group "(= path_index #b11)" {
-            fork choose-updated-data at="prop:103" {
+            fork choose-updated-data at="prop:105" {
                 arm "(= path_data #b0)"
                 arm "(= path_data #b1)"
             }
@@ -106,41 +106,41 @@ mode merged {
         group "(and (= path_index #b01) (= path_data #b0))" "(and (= path_index #b01) (= path_data #b1))"
         group "(and (= path_index #b10) (= path_data #b0))" "(and (= path_index #b10) (= path_data #b1))"
     }
-    join resume-bank-write-slot at="prop:104" {
+    join resume-bank-write-slot at="prop:106" {
         group "(= path_index #b00)" {
-            fork choose-updated-data at="prop:103" {
+            fork choose-updated-data at="prop:105" {
                 arm "(= path_data #b0)"
                 arm "(= path_data #b1)"
             }
         }
         group "(= path_index #b01)" {
-            fork choose-updated-data at="prop:103" {
+            fork choose-updated-data at="prop:105" {
                 arm "(= path_data #b0)"
                 arm "(= path_data #b1)"
             }
         }
         group "(= path_index #b10)" {
-            fork choose-updated-data at="prop:103" {
+            fork choose-updated-data at="prop:105" {
                 arm "(= path_data #b0)"
                 arm "(= path_data #b1)"
             }
         }
         group "(and (= path_index #b11) (= path_data #b0))" "(and (= path_index #b11) (= path_data #b1))"
     }
-    join resume-bank-write-slot at="prop:104" {
+    join resume-bank-write-slot at="prop:106" {
         group "(= path_index #b11)"
         group "(and (= path_index #b00) (= path_data #b0))" "(and (= path_index #b00) (= path_data #b1))"
         group "(and (= path_index #b01) (= path_data #b0))" "(and (= path_index #b01) (= path_data #b1))"
         group "(and (= path_index #b10) (= path_data #b0))" "(and (= path_index #b10) (= path_data #b1))"
     }
-    join resume-foreach-i at="prop:101"
-    fork choose-out-value-bank-read at="prop:107" {
+    join resume-foreach-i at="prop:103"
+    fork choose-out-value-bank-read at="prop:109" {
         arm "(= path_index #b11)"
         arm "(or (= path_index #b00) (= path_index #b01) (= path_index #b10))" {
-            fork choose-out-value-bank-read at="prop:107" {
+            fork choose-out-value-bank-read at="prop:109" {
                 arm "(= path_index #b10)"
                 arm "(or (= path_index #b00) (= path_index #b01))" {
-                    fork choose-out-value-bank-read at="prop:107" {
+                    fork choose-out-value-bank-read at="prop:109" {
                         arm "(= path_index #b00)"
                         arm "(= path_index #b01)"
                     }
@@ -148,7 +148,7 @@ mode merged {
             }
         }
     }
-    join resume-out-value-bank-read at="prop:107"
+    join resume-out-value-bank-read at="prop:109"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

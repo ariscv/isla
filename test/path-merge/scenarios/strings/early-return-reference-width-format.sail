@@ -2,6 +2,8 @@
 // title = "提前返回与按输入位宽格式化引用读值"
 // intent = "x=3 提前返回。其余输入选 R 或 S 写入 0xAB，读回后的低四位或八位参与格式化。调用方共用一次写回。"
 // inputs = { path_x = 2 }
+// expect_paths_unmerged = 4
+// expect_paths_merged = 1
 // registers = ["R", "S"]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x04", R = "#xab", S = "#x00" }, accesses = [{ register = "R", operation = "write", data = "#x00" }, { register = "S", operation = "write", data = "#x00" }, { register = "R", operation = "write", data = "#xab" }, { register = "R", data = "#xab" }] },

@@ -3,6 +3,8 @@
 // intent = "两臂向 0x1000 写入小端 0x2211，向 0x1001 写入 0x33。交换两笔写只改变高字节，公共读回只执行一次。"
 // sequential_ram = true
 // inputs = { path_x = 1 }
+// expect_paths_unmerged = 2
+// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x3311" }, accesses = [{ operation = "write", address = "0x1000", bytes = 2, data = "0x2211" }, { operation = "write", address = "0x1001", bytes = 1, data = "0x33" }, { operation = "read", address = "0x1000", bytes = 2, data = "0x3311" }] },
 //   { input = [1], values = { out_value = "#x2211" }, accesses = [{ operation = "write", address = "0x1001", bytes = 1, data = "0x33" }, { operation = "write", address = "0x1000", bytes = 2, data = "0x2211" }, { operation = "read", address = "0x1000", bytes = 2, data = "0x2211" }] }, ]
