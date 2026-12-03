@@ -173,7 +173,7 @@ fn ground_branch_exclusions_preserve_candidate_order() {
     let (sparse_only, sparse_checks) = run(false);
     assert_eq!(direct, [false, true]);
     assert_eq!(direct, sparse_only);
-    assert!(direct_checks < sparse_checks, "直接求值应跳过结构判定");
+    assert_eq!((direct_checks, sparse_checks), (0, 2), "直接求值与稀疏重写各自的结构判定次数");
 }
 
 #[test]

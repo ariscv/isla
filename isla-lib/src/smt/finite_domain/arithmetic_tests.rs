@@ -473,7 +473,7 @@ fn boolean_refutation_checks_active_guard_before_old_assertions() {
         PROJECT_TRANSLATIONS.set(0);
         assert!(solver.finite_domain_predicate_impossible(&target));
         assert_eq!(JOINT_ORDINARY_VISITS.get(), 0, "被活动守卫排除的候选无需投影旧断言");
-        assert!(PROJECT_TRANSLATIONS.get() <= 1, "只需翻译活动守卫，实际翻译 {} 次", PROJECT_TRANSLATIONS.get());
+        assert_eq!(PROJECT_TRANSLATIONS.get(), 1, "旧断言反驳所需的活动守卫翻译次数");
         solver.rollback_transaction(arm);
         assert!(!solver.finite_domain_predicate_impossible(&target));
         solver.rollback_transaction(root);

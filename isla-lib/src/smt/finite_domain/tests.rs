@@ -51,7 +51,7 @@ fn finite_domain_reuses_shared_value_arms() {
         eprintln!("值定义访问 {visits} 次，上界查询 {searches} 次");
         let expected = if constrained { vec![1, 2, 3, 4] } else { vec![1, 3, 4] };
         assert_eq!(values, expected.into_iter().map(|n| bits64(n, 8)).collect::<Vec<_>>());
-        assert!(visits <= 36 && searches <= 73, "值定义访问 {visits} 次，上界查询 {searches} 次");
+        assert_eq!((visits, searches), if constrained { (36, 62) } else { (36, 1) }, "值定义访问与上界查询次数");
         if constrained {
             let arm = solver.start_transaction_with_guard(Some(equal(input, 2)));
             assert_eq!(extract(&solver).0, [2, 3, 4].map(|n| bits64(n, 8)));
@@ -524,7 +524,7 @@ fn projection_factors_independent_assertions() {
     assert_eq!(actual, expected);
     assert_eq!((old_sub, old_bool), (16 * 258, 16 * 257));
     eprintln!("投影代入 {old_sub} → {sub}，结构判定 {old_bool} → {boolean}");
-    assert!(sub <= 256 + 16 * 2 && boolean <= 256 + 16);
+    assert_eq!((sub, boolean), (16, 256), "独立断言的代入与结构判定次数");
 }
 
 #[test]
@@ -673,10 +673,10 @@ fn projection_related_candidates_share_a_dag_and_reuse_results() {
     solver.rollback_transaction(tx);
     let restored = check(&solver, alias);
     eprintln!("相关断言（全量代入、结构判定），首次 {cold:?}，换目标 {warm:?}，追加 {appended:?}，回滚 {restored:?}");
-    assert!(cold.0 <= 16 && restored.0 <= 16);
-    assert!(cold.1 <= 32 && restored.1 <= 32);
+    assert_eq!((cold.0, restored.0), (16, 16), "首轮与回滚后相关候选的全量代入次数");
+    assert_eq!((cold.1, restored.1), (32, 0), "首轮与回滚后相关候选的结构判定次数");
     assert_eq!(warm, (16, 0));
-    assert!(appended.0 <= 16 && appended.1 <= 1);
+    assert_eq!((appended.0, appended.1), (15, 1), "追加断言后的全量代入与结构判定次数");
 }
 
 #[test]
@@ -733,7 +733,7 @@ fn slice_queries_reuse_candidate_facts_across_sibling_guards() {
         solver.rollback_transaction(tx);
     }
     eprintln!("相邻活动臂的全量代入／化简 {counts:?}");
-    assert!(counts[1].1 < 16);
+    assert_eq!(counts[1].1, 0, "兄弟守卫共用候选事实后的原生化简次数");
 }
 
 #[test]
@@ -754,7 +754,7 @@ fn slice_queries_bound_shared_boolean_dag_once() {
     assert_eq!(prefix.bounds(&Exp::Var(x)), Some(expected));
     let visits = BOUND_NODE_VISITS.get();
     eprintln!("共享子式上界访问 {visits}");
-    assert!(visits <= 16);
+    assert_eq!(visits, 13, "共享布尔 DAG 的节点访问次数");
 }
 
 #[test]
@@ -812,8 +812,8 @@ fn slice_queries_joint_combinations_reuse_native_rewrites() {
     }
     eprintln!("联合切片相邻臂的全量代入／化简 {counts:?}");
     // 第一次联合查询也应只代入引用当前锚点的断言：两条上界各有两种局部赋值。
-    assert!(counts[0].0 <= 4, "无关断言不应随四组输入被重复代入");
-    assert!(counts[1].0 <= 12 && counts[1].1 <= 32);
+    assert_eq!(counts[0].0, 0, "四组输入对无关断言的代入次数");
+    assert_eq!((counts[1].0, counts[1].1), (0, 0), "联合候选的代入与原生化简次数");
 }
 
 #[test]
@@ -836,7 +836,7 @@ fn slice_queries_append_bounds_in_latest_assertion_order() {
     assert_eq!(bounds(&solver), [bits64(2, 8), bits64(1, 8)]);
     let visits = BOUND_NODE_VISITS.get();
     eprintln!("追加约束后的上界访问 {visits}");
-    assert!(visits <= 3);
+    assert_eq!(visits, 3, "最后追加有界断言后的访问次数");
 }
 
 #[test]
@@ -856,13 +856,15 @@ fn slice_queries_bound_guarded_disjunction_short_circuits() {
     let or = Exp::Or(Box::new(not(Exp::Var(g))), Box::new(body.clone()));
     let and = Exp::And(Box::new(Exp::Bool(false)), Box::new(body.clone()));
     let ite = Exp::Ite(Box::new(Exp::Var(g)), Box::new(Exp::Var(g)), Box::new(body));
-    for (exp, negated) in [(or.clone(), false), (not(or), true), (and, false), (ite, false)] {
+    for (exp, negated, expected_visits) in
+        [(or.clone(), false, 3), (not(or), true, 4), (and, false, 2), (ite, false, 2)]
+    {
         let expected = reference_bound(&exp, &target, &prefix, negated);
         BOUND_NODE_VISITS.set(0);
         assert_eq!(bound(&exp, &target, &prefix, negated, &mut HashMap::new()), expected);
         let visits = BOUND_NODE_VISITS.get();
         eprintln!("守卫子树访问 {visits}");
-        assert!(visits <= 5);
+        assert_eq!(visits, expected_visits, "守卫子树短路前访问的节点数");
     }
 }
 
@@ -899,7 +901,7 @@ fn slice_queries_bound_retains_only_stable_assertions_across_guards() {
     let tx = solver.start_transaction_with_guard(Some(equal(x, 1)));
     bounds(&solver);
     solver.rollback_transaction(tx);
-    assert!(visits <= 2);
+    assert_eq!(visits, 1, "跨守卫只保留稳定断言时的节点访问次数");
 }
 
 fn reference_bound<B: BV>(exp: &Exp<Sym>, target: &Exp<Sym>, prefix: &PathConditions<'_, B>, negated: bool) -> Bound {
@@ -977,7 +979,7 @@ fn slice_queries_mixed_single_and_joint_keep_the_previous_joint_results() {
         solver.rollback_transaction(tx);
     }
     eprintln!("交替查询各轮的全量代入／化简 {counts:?}");
-    assert!(counts[2].1 < 10 && counts[3].0 < 10 && counts[3].1 < 20);
+    assert_eq!((counts[2].1, counts[3].0, counts[3].1), (0, 0, 0), "单值查询化简次数与联合查询代入及化简次数");
 }
 
 #[test]
@@ -1098,7 +1100,7 @@ fn joint_rejects_inconsistent_derived_guards_before_rewriting_path() {
     eprintln!("派生守卫四组赋值的代入次数 {subs}");
     assert_eq!(new, old);
     assert_eq!(new.len(), 2);
-    assert!(subs <= 40, "先用自由输入验证绑定，只让一致的两组触碰普通断言");
+    assert_eq!(subs, 0, "跳过冲突绑定后的断言代入次数");
 }
 
 #[test]
@@ -1150,7 +1152,7 @@ fn joint_prunes_definitions_and_assertions_for_each_assignment() {
     let counts = (PROJECT_DEFINITION_VISITS.get(), JOINT_SOURCE_VISITS.get());
     eprintln!("联合投影访问定义及代入普通断言 {counts:?}");
     assert!(solver.finite_domain_predicate_impossible(&Eq(Box::new(expr), Box::new(bits64(2, 8)))));
-    assert!(counts.0 <= 4 && counts.1 <= 51, "只展开相关定义，未赋值的一臂跳过普通断言代入");
+    assert_eq!((counts.0, counts.1), (4, 51), "赋值后相关定义和断言的处理次数");
 }
 
 #[test]
@@ -2067,7 +2069,7 @@ fn assertion_bound_only_visits_matching_positions_and_forgets_the_rolled_back_su
         solver.assert(Or(Box::new(And(Box::new(Bool(false)), Box::new(Var(flag)))), Box::new(equal(y, n))));
     }
     solver.assert(choices(4, 2));
-    let check = |solver: &Solver<'_, B64>, expected: &[Exp<Sym>], max_visits| {
+    let check = |solver: &Solver<'_, B64>, expected: &[Exp<Sym>], expected_visits| {
         let prefix = PathConditions::new(solver).unwrap();
         let mut memo = HashMap::new();
         let reference = prefix
@@ -2076,7 +2078,7 @@ fn assertion_bound_only_visits_matching_positions_and_forgets_the_rolled_back_su
         assert_eq!(reference.as_deref(), Some(expected));
         BOUND_NODE_VISITS.set(0);
         assert_eq!(prefix.assertion_bound(&subject, &subject), reference);
-        assert!(BOUND_NODE_VISITS.get() <= max_visits, "访问了 {} 个断言节点", BOUND_NODE_VISITS.get());
+        assert_eq!(BOUND_NODE_VISITS.get(), expected_visits, "仅访问匹配位置的断言节点数");
     };
     let original = [bits64(4, 8), bits64(2, 8)];
     check(&solver, &original, 3);
@@ -2089,7 +2091,7 @@ fn assertion_bound_only_visits_matching_positions_and_forgets_the_rolled_back_su
     solver.assert(equal(y, 8));
     check(&solver, &original, 3);
     solver.assert(Bool(false));
-    check(&solver, &[], 1);
+    check(&solver, &[], 0);
     solver.rollback_transaction(arm);
     check(&solver, &original, 3);
 }
