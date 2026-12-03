@@ -922,6 +922,7 @@ pub(super) mod tests {
     use crate::bitvector::b64::B64;
     use crate::source_loc::SourceLoc;
     use crate::timeout::{SmtCallStats, SmtOperation};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1015,19 +1016,62 @@ pub(super) mod tests {
     }
 
     #[derive(Debug, Default)]
-    pub(in crate::executor) struct CountingReader(std::sync::atomic::AtomicU64);
+    pub(in crate::executor) struct CountingReader {
+        path_reads: AtomicU64,
+        total_reads: Arc<AtomicU64>,
+        return_address: bool,
+    }
+
+    impl CountingReader {
+        pub(in crate::executor) fn for_address_reads() -> Self {
+            Self { return_address: true, ..Self::default() }
+        }
+
+        fn next_read(&self) -> u64 {
+            self.total_reads.fetch_add(1, Ordering::SeqCst);
+            self.path_reads.fetch_add(1, Ordering::SeqCst)
+        }
+
+        pub(in crate::executor) fn take_read_count(&self) -> u64 {
+            self.total_reads.swap(0, Ordering::SeqCst)
+        }
+    }
 
     impl Clone for CountingReader {
         fn clone(&self) -> Self {
             let cost_scope = cost::Scope::enter(cost::Category::FrameClone);
             let _ = &cost_scope;
-            Self(std::sync::atomic::AtomicU64::new(self.0.load(std::sync::atomic::Ordering::SeqCst)))
+            Self {
+                path_reads: AtomicU64::new(self.path_reads.load(Ordering::SeqCst)),
+                total_reads: self.total_reads.clone(),
+                return_address: self.return_address,
+            }
         }
     }
 
     impl crate::memory::CustomRegion<B64> for CountingReader {
-        fn read(&self, _: Val<B64>, _: u64, _: u32, _: &mut Solver<B64>, _: bool) -> Result<Val<B64>, ExecError> {
-            Ok(Val::Bits(B64::new(self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 64)))
+        fn read(
+            &self,
+            read_kind: Val<B64>,
+            address: u64,
+            bytes: u32,
+            solver: &mut Solver<B64>,
+            tag: bool,
+        ) -> Result<Val<B64>, ExecError> {
+            assert_eq!(bytes, 8);
+            assert!(!tag);
+            let count = self.next_read();
+            let value = Val::Bits(B64::new(if self.return_address { address } else { count }, 64));
+            solver.add_memory_read_event(crate::smt::Event::ReadMem {
+                value: value.clone(),
+                read_kind,
+                address: Val::Bits(B64::new(address, 64)),
+                bytes,
+                tag_value: None,
+                opts: crate::smt::ReadOpts::default(),
+                region: self.region_name(),
+            });
+            Ok(value)
         }
         fn write(
             &mut self,
@@ -1101,7 +1145,7 @@ pub(super) mod tests {
             _: &crate::smt::ReadOpts,
         ) -> (Val<B64>, bool) {
             let value = solver.declare_bitvector(8 * bytes, SourceLoc::unknown());
-            let count = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let count = self.next_read();
             solver.assert_eq(crate::smt::smtlib::Exp::Var(value), crate::smt::smtlib::bits64(count, 64));
             (Val::Symbolic(value), false)
         }

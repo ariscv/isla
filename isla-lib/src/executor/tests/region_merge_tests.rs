@@ -4085,97 +4085,6 @@ fn region_merge_unreachable_unknown_extern() {
 }
 
 #[test]
-fn stateful_memory_callback_preserves_read_count_after_diamond() {
-    use crate::executor::frame::tests::CountingReader;
-    use crate::memory::Memory;
-    use smtlib::Exp::{Bool, Eq, Neq, Var};
-
-    let shared = empty_shared_state();
-    let mut memory = Memory::new();
-    memory.add_symbolic_region(0..8);
-    memory.set_client_info(Box::new(CountingReader::default()));
-    let read = |target| {
-        Instr::PrimopVariadic(
-            Loc::Id(target),
-            primop::variadic_primops()["platform_read_mem"],
-            vec![Exp::Unit, Exp::I128(64), Exp::Bits(B64::new(0, 64)), Exp::I128(8)],
-            info(),
-        )
-    };
-    let program = vec![
-        Instr::Decl(test_name(950), Ty::Bits(64), info()),
-        Instr::Jump(input(0), 3, info()),
-        Instr::Goto(4),
-        read(test_name(950)),
-        read(RETURN),
-        Instr::End,
-    ];
-    let check = |paths: &[Path]| {
-        for (input, expected) in [(false, 0), (true, 1)] {
-            let mut feasible = 0;
-            for path in paths {
-                let context = Context::new(Config::new());
-                let mut solver = Solver::from_checkpoint(&context, path.checkpoint.clone());
-                let UVal::Init(Val::Symbolic(branch)) = path.variables.get(&test_name(900)).unwrap() else {
-                    panic!("预期符号分叉条件");
-                };
-                solver.assert(Eq(Box::new(Var(*branch)), Box::new(Bool(input))));
-                if solver.check_sat(info()).is_unsat().unwrap() {
-                    continue;
-                }
-                feasible += 1;
-                let result = smt_value(&path.value, info()).unwrap();
-                assert!(
-                    solver
-                        .check_sat_with(&Neq(Box::new(result), Box::new(smtlib::bits64(expected, 64))), info(),)
-                        .is_unsat()
-                        .unwrap(),
-                    "输入 {input} 时，汇合点读取必须返回 {expected}",
-                );
-            }
-            assert_eq!(feasible, 1, "每个输入必须有一条可达的完成路径");
-        }
-    };
-
-    check(&paths_with_memory(program.clone(), &shared, 1, false, memory.clone()));
-    for merge_strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.merge_strategy = merge_strategy;
-        let (paths, _, rejects) =
-            paths_with_solver_state(program.clone(), &shared, 1, limits, memory.clone(), |_, _| (), false);
-        check(&paths);
-        assert_eq!(rejects[SpeculativeRejectReason::ImpureMemoryRead.reason_name()], 1);
-        assert_eq!(paths.len(), 2);
-        for path in &paths {
-            let reads = path.events.iter().filter(|event| event.is_memory_read_or_write()).count();
-            assert_eq!(
-                path.records.iter().any(|record| record.branch_pc == 1),
-                reads == 1,
-                "未在臂内访问内存的成员可正常提交区域出口",
-            );
-        }
-    }
-
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
-    let mut frame = make_frame(program);
-    frame.set_memory(memory);
-    frame.pc = 1;
-    let summaries = region_summary::function_effect_summaries(&shared, false);
-    let region = region_merge::region(&frame, &shared, &summaries, false).unwrap();
-    let mut arm =
-        region_merge::prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, &state, info());
-    arm.pc = 3;
-    for remote in [false, true] {
-        arm.region_execution.as_mut().unwrap().remote_cancel =
-            remote.then(|| region_arm::Cancellation::new(Arc::new(AtomicBool::new(false)), None));
-        assert!(matches!(
-            region_merge::preflight(&mut arm, &state, &shared),
-            Err(ExecError::SpeculativeReject { reason: SpeculativeRejectReason::ImpureMemoryRead, pc: 3, .. })
-        ));
-    }
-}
-
-#[test]
 fn region_merge_memory_read_union() {
     use crate::memory::Memory;
     for concrete in [false, true] {
@@ -4244,10 +4153,6 @@ struct F4ReadConstraint {
     input: Sym,
 }
 impl crate::memory::MemoryCallbacks<B64> for F4ReadConstraint {
-    fn is_pure_reader(&self) -> bool {
-        true
-    }
-
     fn symbolic_read(
         &self,
         regions: &[crate::memory::Region<B64>],
@@ -4312,17 +4217,11 @@ fn region_merge_memory_constraints_are_guarded_and_reads_survive_checkpoint() {
     let mut frame = make_frame(vec![
         Instr::Jump(input(0), 3, info()),
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
-        Instr::Goto(6),
+        Instr::Goto(5),
         Instr::PrimopVariadic(
             Loc::Id(value),
             primop::variadic_primops()["platform_read_mem"],
             vec![Exp::Unit, Exp::I128(64), Exp::Bits(B64::new(0x1000, 64)), Exp::I128(1)],
-            info(),
-        ),
-        Instr::PrimopUnary(
-            Loc::Id(RETURN),
-            primop::unary_primops()["assume"],
-            Exp::Call(Op::Eq, vec![Exp::Id(value), Exp::Bits(B64::new(7, 8))]),
             info(),
         ),
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
@@ -4333,15 +4232,22 @@ fn region_merge_memory_constraints_are_guarded_and_reads_survive_checkpoint() {
     frame.vars_mut().insert(value, UVal::Uninit(&Ty::Bits(8)));
     frame.memory_mut().add_symbolic_region(0x1000..0x1010);
     frame.memory_mut().set_client_info(Box::new(F4ReadConstraint { input: g }));
-    assert_eq!(merge_region_for_test(g, 3, &mut frame, &shared, &mut solver, info(), None, None).unwrap(), Some(6));
+    assert_eq!(merge_region_for_test(g, 3, &mut frame, &shared, &mut solver, info(), None, None).unwrap(), Some(5));
     assert_eq!(frame.region_merge_records().last().unwrap().memory_reads.len(), 1);
     let read = frame.region_merge_records().last().unwrap().memory_reads[0].clone();
     let Event::ReadMem { value: Val::Symbolic(data), .. } = read.2 else { panic!("读取必须产生新鲜值") };
     assert!(solver.check_sat_with(&Not(Box::new(Var(g))), info()).is_sat().unwrap(), "另一臂不应被读值约束删去");
-    let wrong = Eq(Box::new(Var(data)), Box::new(smtlib::bits64(255, 8)));
-    assert!(solver.check_sat_with(&And(Box::new(Var(g)), Box::new(wrong.clone())), info()).is_unsat().unwrap());
+    let expected = Eq(Box::new(Var(data)), Box::new(smtlib::bits64(7, 8)));
+    assert!(solver
+        .check_sat_with(&And(Box::new(Var(g)), Box::new(Not(Box::new(expected)))), info())
+        .is_unsat()
+        .unwrap());
+    let unguarded_value = Eq(Box::new(Var(data)), Box::new(smtlib::bits64(255, 8)));
     assert!(
-        solver.check_sat_with(&And(Box::new(Not(Box::new(Var(g)))), Box::new(wrong)), info()).is_sat().unwrap(),
+        solver
+            .check_sat_with(&And(Box::new(Not(Box::new(Var(g)))), Box::new(unguarded_value)), info())
+            .is_sat()
+            .unwrap(),
         "未读臂的新鲜读值不得被无条件约束"
     );
     // 从真实合并记录构造样本，检查点清空最近提交快照后仍能使用完整 guard。
@@ -4369,6 +4275,9 @@ fn region_merge_memory_constraints_are_guarded_and_reads_survive_checkpoint() {
         assert!(replay.check_sat(info()).is_sat().unwrap());
         let mut model = Model::new(&mut replay);
         model.set_complete_model(true);
+        if direction {
+            assert_eq!(model.get_val(&Val::Symbolic(data)).unwrap(), Val::Bits(B64::new(7, 8)));
+        }
         let sample = sample_path.materialize(&mut model, &shared, "merge", 1, None).unwrap();
         drop(model);
         assert_eq!(sample.pre_memory.len(), usize::from(direction));

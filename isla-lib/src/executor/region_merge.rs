@@ -635,13 +635,6 @@ pub(super) fn preflight<B: BV>(
     };
     let data_write = matches!(instruction, Instr::PrimopVariadic(_, f, _, _)
         if std::ptr::fn_addr_eq(*f, primop::write_mem::<B> as primop::Variadic<B>));
-    // 两个组织者和远程臂都在调用读原语前检查回调状态。RAM 版本只记录数组内容。
-    if variadic_effect == Some(primop::Effect::ReadsMemory) {
-        let memory = frame.memory();
-        if !memory.is_pure_reader() {
-            return Err(reject(frame, SpeculativeRejectReason::ImpureMemoryRead));
-        }
-    }
     if frame.region_execution.as_ref().unwrap().remote_cancel.is_some()
         && !parallel_arms::transferable_instruction(frame, shared, variadic_effect, data_write)
     {
@@ -2176,7 +2169,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         && solver.validates_candidates()
         && state.pc_limit.is_none()
         && state.execution_limits.is_some()
-        && (!state.interrupts.is_empty() || !frame.memory().is_pure_reader())
+        && !state.interrupts.is_empty()
         && frame.region_execution.as_ref().is_none_or(|parent| parent.ordinary_effect_exits);
     base.region_execution.as_mut().unwrap().ordinary_effect_exits = ordinary_effect_exits;
     base.region_execution.as_mut().unwrap().terminal_exits = mode == MergeMode::Adaptive
