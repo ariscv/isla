@@ -320,6 +320,7 @@ mod dump;
 mod error_snapshot;
 pub(crate) use error_snapshot::event_allocation_bytes;
 mod logical_arm;
+mod prefix_range;
 mod proof_budget;
 mod transaction;
 mod witness;
@@ -4333,6 +4334,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return Sat;
         }
+        let fresh_prefix_solver = purpose.uses_fresh_prefix_solver(self, &ast);
+        if fresh_prefix_solver {
+            if let Some(result) = self.refute_prefix_arithmetic(&ast, &assumptions[..pending.len()], info) {
+                self.record_check_result(&result, self.z3_solver);
+                self.performance_info.assign_cost(exp);
+                return result;
+            }
+        }
         if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility) {
             if let Some(result) = self.check_delivered_branch(&ast, &assumptions, exp, info) {
                 if result == Sat {
@@ -4342,7 +4351,25 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return result;
             }
         }
-        let fresh_prefix_solver = purpose.uses_fresh_prefix_solver(self, &ast);
+        if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility | query::QueryPurpose::PrefixGroupFeasibility)
+        {
+            if let Some(result) = self.repeated_field_witness(&ast, &assumptions, info) {
+                if result == Sat {
+                    self.knowledge.literal = dedup::literal(exp);
+                }
+                self.performance_info.assign_cost(exp);
+                return result;
+            }
+        }
+
+        let prefix_search = if fresh_prefix_solver {
+            match query::PrefixSearch::acquire() {
+                Ok(search) => Some(search),
+                Err(error) => return Error(error),
+            }
+        } else {
+            None
+        };
         let query = if proof_limit.is_some() || fresh_prefix_solver {
             if fresh_prefix_solver && crate::executor::stats::region_progress::needs_footprint() {
                 self.profile_query_footprint(&assumptions);
@@ -4448,6 +4475,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.knowledge.literal = dedup::literal(exp);
         }
         self.performance_info.assign_cost(exp);
+        drop(query);
+        drop(prefix_search);
         drop(query_scope);
         result
     }
