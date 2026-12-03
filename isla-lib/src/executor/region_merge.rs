@@ -1393,9 +1393,6 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                             Some(SmtResult::Error(error)) => return Err(ExecError::Smt(error)),
                         }
                     }
-                    if owns_obligations && output.is_ok() {
-                        solver.certify_filtered_model_exceptions(info)?;
-                    }
                     output
                 };
                 let result = if defer { solver.with_deferred_region_queries(execute) } else { execute(solver) };
@@ -3549,9 +3546,6 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
                 }
                 Some(SmtResult::Error(error)) => return Err(ExecError::Smt(error)),
             }
-        }
-        if deferred {
-            solver.certify_filtered_model_exceptions(info)?;
         }
         Ok(output)
     };

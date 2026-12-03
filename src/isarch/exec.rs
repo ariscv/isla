@@ -2033,12 +2033,11 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
             // 早于见证查询、终态计数和 ResidentPath 保存，避免异常进入 DAG 或样本。
             if let Ok((Run::Finished(_), frame)) = &exec_result {
                 if frame.get_exception().is_some_and(|(exception, _)| {
-                    isla_lib::executor::model_exception::filtered_site(
+                    isla_lib::executor::model_exception::filtered_exception(
                         &samples.filter_model_exceptions,
                         exception,
-                        shared_state,
+                        &shared_state.symtab,
                     )
-                    .is_some()
                 }) {
                     return;
                 }

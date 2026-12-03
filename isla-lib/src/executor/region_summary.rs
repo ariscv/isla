@@ -401,7 +401,6 @@ pub(super) fn filtered_terminal_calls<B: BV>(
         .copied()
         .filter(|ctor| {
             super::model_exception::filtered_constructor(&limits.filter_model_exceptions, *ctor, &shared.symtab)
-                .is_some()
         })
         .collect();
     let candidates: Vec<_> = shared

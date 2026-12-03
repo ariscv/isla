@@ -289,7 +289,6 @@ fn run_b<'ir, B: BV>(
             suffix,
             slice_guard: slice.map(|_| guard.clone()),
             deferred: solver.take_arm_assertions(),
-            filtered: solver.take_filtered_model_exceptions(),
             frames,
             timing,
         }))
@@ -731,7 +730,6 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     drop(packet.errors);
     phase("renamed");
     solver.import_suffix_assertions(packet.deferred, packet.suffix.events.iter_mut(), packet.slice_guard);
-    solver.import_filtered_model_exceptions(packet.filtered);
     phase("assertions");
     let mapped = solver.import_slice_suffix(owner, packet.suffix);
     phase("events");

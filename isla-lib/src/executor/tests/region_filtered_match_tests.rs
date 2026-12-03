@@ -61,7 +61,17 @@ fn region_filtered_match_plain_and_opt_out() {
     assert_eq!(outcomes(program.clone(), &shared, true, false), ["match_failure", "return"]);
     assert!(shared.execution_stats.arm_unsupported_json(&shared.symtab)["top"].as_array().unwrap().is_empty());
     assert_eq!(outcomes(program, &shared, false, true), ["dead", "return"]);
-    assert_eq!(shared.execution_stats.merge_json()["filtered_match_failure_paths"], 1);
+    assert_eq!(
+        shared
+            .execution_stats
+            .merge_json()
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|key| key.starts_with("filtered_match_failure_"))
+            .count(),
+        0
+    );
     for (cause, outcome) in [(ExitCause::Explicit, "explicit_exit"), (ExitCause::AssertionFailure, "assertion_failure")]
     {
         assert_eq!(outcomes(vec![Instr::Exit(cause, info())], &shared, false, true), [outcome]);
@@ -99,7 +109,6 @@ fn check_merge(strategy: Strategy) {
     shared.function_regions.lock().unwrap().clear();
     let both = vec![Instr::Jump(input(0), 2, info()), failure(), failure()];
     assert_eq!(equivalent_paths(&run(both.clone(), false), &run(both, true), 2, false), (0, 0));
-    assert_eq!(shared.execution_stats.merge_json()["filtered_match_failure_arms"], 3);
     shared.execution_stats.print(&shared);
 }
 
@@ -128,7 +137,6 @@ fn region_filtered_match_merge_in_both_exit_modes() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "defer={deferred}: {stdout}\n{stderr}");
-        assert!(stderr.contains("\"kind\":\"filtered_match_failure_arm\""));
-        assert!(stderr.contains("\"kind\":\"filtered_match_failure_summary\""));
+        assert_eq!(stderr.matches("filtered_match_failure_").count(), 0, "{stderr}");
     }
 }
