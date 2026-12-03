@@ -28,7 +28,7 @@ make test-isarch-path-count
 python3 test/isarch/path_count/run.py --filter 'loops/'
 ```
 
-输出在 `target/isarch-path-count/<组>/<名>/`。
+输出在 `target/isarch-path-count/<组>/<名>/`。12 并发本机全量约 2 分钟（含增量构建）。
 
 ## 登记新场景
 
@@ -44,7 +44,7 @@ python3 test/isarch/path_count/run.py --bless --filter '<正则>'
 ## 实现
 
 脚本给场景套一个最小指令入口：`prop` 的参数作为指令 `PATHCOUNT` 的字段，由 isarch 按符号操作数给出。
-编码函数是占位实现，运行时用 `ISLA_RISCV_ALLOW_RESERVED_ENCODINGS=1` 关闭编码回环过滤。
+操作数依次拼进 32 位指令字（低两位固定 `11`），译码按相同切片取回，所以能通过 isarch 的编码回环核对。参数总宽超过 30 位的场景不支持。
 
 ## 当前已知失败（isarch `5a8dc9db`）
 
@@ -53,4 +53,4 @@ python3 test/isarch/path_count/run.py --bless --filter '<正则>'
 | `loops/loop-inner-branch-early-return` | 22 | 12 | 22，循环记录压缩丢守卫 |
 | `loops/loop-exit-ram-tail` | 4 | 2 | 仍为 2，原因未查 |
 | `loops/loop-split-shared-exit` | 4 | 3 | 仍为 3，原因未查 |
-| `references/register-index-rounds` | 2 | 5 | 仍为 5，实测偏多，原因未查 |
+| `references/register-index-rounds` | 2 | 5 | 仍为 5。合并执行按寄存器组下标取值拆片，守卫记录区分了下标；不合并执行时这里不分叉。期望值口径待定 |

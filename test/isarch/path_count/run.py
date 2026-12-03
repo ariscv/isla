@@ -75,10 +75,19 @@ def wrapper(source):
             raise Unsupported(f"不支持的 prop 参数：{parameter}")
         types.append(match[1])
     names = [f"a{i}" for i in range(len(types))]
+    widths = [int(t[5:-1]) for t in types]
+    if sum(widths) > 30:
+        raise Unsupported(f"prop 参数共 {sum(widths)} 位，放不进指令字")
     payload = {0: "unit", 1: types[0] if types else ""}.get(len(types), f"({', '.join(types)})")
     pattern = f"{CLAUSE}({', '.join(names) if names else '()'})"
-    zero = [f"sail_zeros({t[5:-1]})" for t in types]
-    value = f"{CLAUSE}({', '.join(zero) if zero else '()'})"
+    # 操作数依次拼进指令字（低两位固定 11），译码按相同切片取回，编码回环可核对。
+    parts = [f"sail_zeros({30 - sum(widths)})"] if sum(widths) < 30 else []
+    word = " @ ".join([*parts, *names, "0b11"])
+    low, slices = 2 + sum(widths), []
+    for width in widths:
+        low -= width
+        slices.append(f"bv[{low + width - 1} .. {low}]")
+    decoded = f"{CLAUSE}({', '.join(slices) if slices else '()'})"
     lines = ['$include "scenario.sail"', ""]
     if not re.search(r"^register PC\b", source, re.M):
         lines.append("register PC : bits(64)")
@@ -86,11 +95,11 @@ def wrapper(source):
         lines.append("let xlen : int(64) = 64")
     lines += [
         f"union instruction = {{{CLAUSE} : {payload}}}",
-        "function encdec_forwards(_ : instruction) -> bits(32) = 0x0000000B",
+        f"function encdec_forwards({pattern} : instruction) -> bits(32) = {word}",
         "function encdec_compressed_forwards(_ : instruction) -> bits(16) = 0x0000",
         'function assembly_forwards(_ : instruction) -> string = "pathcount"',
-        f"function ext_decode(_ : bits(32)) -> instruction = {value}",
-        f"function ext_decode_compressed(_ : bits(16)) -> instruction = {value}",
+        f"function ext_decode(bv : bits(32)) -> instruction = {decoded}",
+        f"function ext_decode_compressed(_ : bits(16)) -> instruction = ext_decode(0x00000003)",
         "val execute : instruction -> bool",
         f"function execute({pattern}) = prop({', '.join(names)})",
     ]
@@ -114,11 +123,11 @@ def config(scene, merging):
     return text
 
 
-def command(argv, cwd, seconds, log, env=None):
+def command(argv, cwd, seconds, log):
     with open(log, "w", encoding="utf-8") as out:
         try:
             return subprocess.run(argv, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
-                                  timeout=seconds, env=env).returncode
+                                  timeout=seconds).returncode
         except subprocess.TimeoutExpired:
             raise Unsupported(f"超过 {seconds} 秒限时，见 {log}")
 
@@ -146,11 +155,9 @@ def run(scene, directory, merging, args):
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
     (work / "config.toml").write_text(config(scene, merging), encoding="utf-8")
-    # 测试入口的编码是占位值，关闭按真实指令编码做的回环过滤。
-    env = {**os.environ, "ISLA_RISCV_ALLOW_RESERVED_ENCODINGS": "1"}
     argv = [str(args.isarch), "-A", str(directory / "model.ir"), "-C", "config.toml", "-T", str(args.threads),
             "--path-merging" if merging else "--no-path-merging", "solve-state", f"--clause={CLAUSE}"]
-    code = command(argv, work, args.timeout, work / "isarch.log", env)
+    code = command(argv, work, args.timeout, work / "isarch.log")
     result = work / "output" / f"rv64_z{CLAUSE}.json"
     if code or not result.is_file():
         raise Unsupported(f"isarch 退出码 {code}，见 {work / 'isarch.log'}")
