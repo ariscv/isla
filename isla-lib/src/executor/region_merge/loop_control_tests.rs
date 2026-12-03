@@ -492,3 +492,270 @@ fn equal_iteration_group_preserves_every_guard_at_logarithmic_depth() {
     }
     assert_eq!(leaves, (0..65).collect::<Vec<_>>());
 }
+
+#[test]
+fn loop_slices_use_available_workers_and_preserve_all_four_results() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    struct Workers<'ir> {
+        queue: region_arm::ArmQueue<'ir, B64>,
+        free: AtomicUsize,
+        paths: Mutex<Vec<(Frame<'ir, B64>, Checkpoint<B64>, Option<(smtlib::Def, Event<B64>)>)>>,
+    }
+    impl<'ir> region_arm::ArmThreads<'ir, B64> for Workers<'ir> {
+        fn reserve(&self) -> Option<region_arm::ThreadSlot<'_>> {
+            let tid = self.free.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).ok()?;
+            Some(region_arm::ThreadSlot {
+                tid,
+                release: Some(Box::new(|| {
+                    self.free.fetch_add(1, Ordering::Release);
+                })),
+            })
+        }
+    }
+    impl<'ir, 'task> ForkSink<'ir, 'task, B64> for Workers<'ir> {
+        fn arm_scheduler(&self) -> Option<region_arm::Scheduler<'_, 'ir, B64>> {
+            Some(region_arm::Scheduler { threads: self, queue: &self.queue })
+        }
+        fn submit(&self, task: Task<'ir, 'task, B64>) {
+            self.paths.lock().unwrap().push((task.frame, task.checkpoint, task.fork_cond));
+        }
+    }
+    for (threads, width, abort) in [
+        (1, 4, None),
+        (2, 4, None),
+        (4, 4, None),
+        (2, 2, None),
+        (4, 4, Some(ExecError::ProgramStopped)),
+        (4, 4, Some(ExecError::Timeout)),
+    ] {
+        let loc = SourceLoc::unknown();
+        let mut shared = SharedState::empty(crate::ir::Symtab::new());
+        let caller = shared.symtab.intern("zslice_caller");
+        let callee = shared.symtab.intern("zslice_identity");
+        let n = shared.symtab.intern("zslice_count");
+        let reg = shared.symtab.intern("zslice_result_register");
+        shared.registers.insert(reg, Ty::I64);
+        let flag = shared.symtab.intern("zslice_wrote");
+        let store = |byte| {
+            Instr::PrimopVariadic(
+                Loc::Id(flag),
+                primop::variadic_primops()["write_mem"],
+                vec![
+                    Exp::Unit,
+                    Exp::I128(64),
+                    Exp::Bits(B64::new(0x1000, 64)),
+                    Exp::I128(1),
+                    Exp::Bits(B64::new(byte, 8)),
+                ],
+                loc,
+            )
+        };
+        let body = [
+            Instr::Decl(flag, Ty::Bool, loc),
+            Instr::Copy(Loc::Id(reg), Exp::Id(n), loc),
+            Instr::Jump(Exp::Call(crate::ir::Op::Eq, vec![Exp::Id(n), Exp::I64(4)]), 5, loc),
+            store(0x11),
+            Instr::Goto(6),
+            store(0x44),
+            Instr::Jump(Exp::Call(crate::ir::Op::Eq, vec![Exp::Id(n), Exp::I64(8)]), 9, loc),
+            Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), loc),
+            Instr::Goto(10),
+            Instr::PrimopUnary(Loc::Id(RETURN), primop::not_bool::<B64>, Exp::I128(1), loc),
+            Instr::End,
+        ];
+        let code = [Instr::Call(Loc::Id(RETURN), false, callee, vec![Exp::Id(n)], loc), Instr::End];
+        shared.functions.insert(callee, (vec![(n, &Ty::I64)], &Ty::I64, &body));
+        shared.functions.insert(caller, (vec![(n, &Ty::I64)], &Ty::I64, &code));
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::new(&ctx);
+        let bits = if width == 2 { 1 } else { 2 };
+        let input = solver.declare_bitvector(bits, loc);
+        let mut limits = ExecutionLimits::default().with_path_merging(true).with_region_global_state(true);
+        limits.merge_concrete_values = true;
+        limits.parallel.arm_cost_ratio_percent = 0;
+        let mut state = TaskState::new().with_execution_limits(limits);
+        let gate = (Mutex::new(std::collections::HashSet::<String>::new()), std::sync::Condvar::new());
+        let imports = Arc::new(Mutex::new(Vec::new()));
+        let seen = imports.clone();
+        let injected = abort.clone();
+        state.arm_test_hook = Some(Arc::new(move |point| {
+            if threads == 4 {
+                if let Some(index) = point.strip_prefix("slice/delivered/") {
+                    gate.0.lock().unwrap().insert(format!("done/{index}"));
+                    gate.1.notify_all();
+                }
+                if let Some(index) = point.strip_prefix("slice/ready/") {
+                    let index: usize = index.parse().unwrap();
+                    if index < 3 {
+                        let later = format!("done/{}", index + 1);
+                        let (done, _) = gate
+                            .1
+                            .wait_timeout_while(gate.0.lock().unwrap(), Duration::from_secs(10), |set| {
+                                !set.contains(&later)
+                            })
+                            .unwrap();
+                        assert!(done.contains(&later), "后片须先交付");
+                    }
+                    if index == 2 {
+                        if let Some(error) = &injected {
+                            return Err(error.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(id) = point.strip_prefix("claim/") {
+                gate.0.lock().unwrap().insert(id.to_string());
+                gate.1.notify_all();
+            } else if let Some(id) = point.strip_prefix("join/") {
+                let (claimed, _) = gate
+                    .1
+                    .wait_timeout_while(gate.0.lock().unwrap(), Duration::from_secs(10), |set| !set.contains(id))
+                    .unwrap();
+                assert!(claimed.contains(id), "等候领取 {id}: {claimed:?}");
+            } else if let Some(i) = point.strip_prefix("slice/import/") {
+                seen.lock().unwrap().push(i.parse::<usize>().unwrap());
+            }
+            Ok(())
+        }));
+        let workers = Workers {
+            queue: region_arm::ArmQueue::new(),
+            free: AtomicUsize::new(threads - 1),
+            paths: Mutex::default(),
+        };
+        let counts = &[1, 2, 4, 8][..width];
+        let guards = counts
+            .iter()
+            .enumerate()
+            .map(|(i, _)| Eq(Box::new(Var(input)), Box::new(smtlib::bits64(i as u64, bits))))
+            .collect::<Vec<_>>();
+        let value = counts.iter().zip(&guards).rev().fold(crate::primop_util::smt_i64(8), |tail, (&n, g)| {
+            smtlib::Exp::Ite(Box::new(g.clone()), Box::new(crate::primop_util::smt_i64(n)), Box::new(tail))
+        });
+        let arg = Val::Symbolic(solver.define_const(value, loc));
+        let mut frame = LocalFrame::new(caller, &[(n, &Ty::I64)], &Ty::I64, Some(std::slice::from_ref(&arg)), &code);
+        frame.regs_mut().insert(reg, false, UVal::Init(Val::I64(0)));
+        frame.memory_mut().add_concrete_region(0x1000..0x1001, HashMap::new());
+        crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
+        let initial_ram = frame.memory().ram_version();
+        frame.path_timing.start_active();
+        let region = Arc::new(Region {
+            branch_pc: 0,
+            has_back_edge: false,
+            join: RegionPoint::Instruction(1),
+            nodes: [0].into_iter().collect(),
+            kind: RegionKind::Reconvergent,
+            local_variables: Default::default(),
+        });
+        let candidates: Vec<_> = counts
+            .iter()
+            .zip(&guards)
+            .map(|(&n, guard)| Candidate { value: Val::I64(n), guard: guard.clone(), choices: HashMap::new() })
+            .collect();
+        let result = partition(
+            Target::Argument { index: 0, exit: None },
+            candidates.into(),
+            region,
+            Some(&[arg]),
+            Arc::from([]),
+            loc,
+            0,
+            TaskId::fresh(),
+            &mut Fraction::one(),
+            PathTimeout::unlimited(),
+            None,
+            &workers,
+            &mut frame,
+            &state,
+            &shared,
+            &mut solver,
+        );
+        assert_eq!(workers.free.load(Ordering::Acquire), threads - 1);
+        assert_eq!(solver.transaction_depth(), 0);
+        if let Some(error) = abort {
+            assert_eq!(std::mem::discriminant(&result.unwrap_err()), std::mem::discriminant(&error));
+            assert!(workers.paths.lock().unwrap().is_empty(), "中断后不得发布已导入的帧或错误叶");
+            assert_eq!(frame.memory().ram_version(), initial_ram);
+            assert_eq!(frame.regs().get_last_if_initialized(reg), Some(&Val::I64(0)));
+            assert!(solver.trace().to_vec().iter().all(|e| !e.is_memory_write()));
+            assert_eq!(*imports.lock().unwrap(), [1]);
+            continue;
+        }
+        assert!(result.unwrap().is_some(), "已认证的片应全部到达");
+        let mut paths = workers.paths.lock().unwrap();
+        paths.push((freeze_frame(&frame), checkpoint(&mut solver), None));
+        let mut covered = vec![0; width];
+        for (frame, entry, fork) in paths.drain(..) {
+            let frame = unfreeze_frame(&frame);
+            let mut solver = Solver::from_checkpoint(&ctx, entry);
+            if let Some((def, event)) = fork {
+                solver.add_event(event);
+                solver.add(def);
+            }
+            let error = frame.arm_error.as_ref().map(|(error, _)| error);
+            let result = if error.is_none() {
+                let Some(UVal::Init(result)) = frame.vars().get(&RETURN) else { panic!("出口缺少返回值") };
+                Some(guarded_integer_expr(result, loc).unwrap())
+            } else {
+                None
+            };
+            let register = guarded_integer_expr(frame.regs().get_last_if_initialized(reg).unwrap(), loc).unwrap();
+            let byte = frame
+                .memory()
+                .read(Val::Unit, Val::Bits(B64::new(0x1000, 64)), Val::I128(1), &mut solver, false, Default::default())
+                .unwrap();
+            let byte = smt_value(&byte, loc).unwrap();
+            let point = checkpoint(&mut solver);
+            for (slot, (guard, &count)) in guards.iter().zip(counts).enumerate() {
+                let mut verify = Solver::from_checkpoint(&ctx, point.clone());
+                verify.assert(guard.clone());
+                if verify.check_sat(loc) == SmtResult::Unsat {
+                    continue;
+                }
+                covered[slot] += 1;
+                assert_eq!(matches!(error, Some(ExecError::Type(..))), count == 8);
+                if let Some(result) = &result {
+                    assert_eq!(
+                        verify.check_sat_with(
+                            &smtlib::Exp::Neq(Box::new(result.clone()), Box::new(crate::primop_util::smt_i64(count))),
+                            loc
+                        ),
+                        SmtResult::Unsat
+                    );
+                }
+                let expected = if count == 4 { 0x44 } else { 0x11 };
+                for (actual, value) in
+                    [(&register, crate::primop_util::smt_i64(count)), (&byte, smtlib::bits64(expected, 8))]
+                {
+                    assert_eq!(
+                        verify.check_sat_with(&smtlib::Exp::Neq(Box::new(actual.clone()), Box::new(value)), loc),
+                        SmtResult::Unsat
+                    );
+                }
+                assert_eq!(verify.check_sat(loc), SmtResult::Sat);
+                let mut model = crate::smt::Model::new(&mut verify);
+                model.set_complete_model(true);
+                let mut writes = Vec::new();
+                for (event, guard) in solver.trace().events_with_guards_rev() {
+                    if guard.is_some_and(|g| model.get_exp(g).unwrap().unwrap_exp() == Bool(false)) {
+                        continue;
+                    }
+                    if let Event::WriteMem { address, data, bytes, .. } = event {
+                        writes.push((model.get_val(address).unwrap(), model.get_val(data).unwrap(), *bytes));
+                    }
+                }
+                assert_eq!(writes, [(Val::Bits(B64::new(0x1000, 64)), Val::Bits(B64::new(expected, 8)), 1)]);
+            }
+        }
+        assert_eq!(covered, vec![1; width]);
+        assert_eq!(
+            *imports.lock().unwrap(),
+            match threads {
+                1 => vec![],
+                2 => vec![1],
+                4 => vec![1, 2, 3],
+                _ => unreachable!(),
+            },
+            "T{threads} 实际导入"
+        );
+    }
+}

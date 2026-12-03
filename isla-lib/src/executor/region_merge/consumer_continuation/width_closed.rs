@@ -370,8 +370,20 @@ pub(in crate::executor::region_merge) fn try_join<'ir, 'task, B: BV, S: ForkSink
                 let part_tx = solver.start_transaction_with_guard(Some(guard));
                 let alive = solver.with_logical_arm(owner, |solver| {
                     advance_region_arm(
-                        tid, task_id, fraction, timeout, stop, &pending, &mut part, state, shared, solver, true,
-                        part_tx, info,
+                        tid,
+                        task_id,
+                        fraction,
+                        timeout,
+                        stop,
+                        &pending,
+                        &mut part,
+                        state,
+                        shared,
+                        solver,
+                        true,
+                        &[],
+                        part_tx,
+                        info,
                     )
                 })?;
                 if alive {

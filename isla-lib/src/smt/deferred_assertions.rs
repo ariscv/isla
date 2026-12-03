@@ -181,11 +181,23 @@ impl<B: BV> Solver<'_, B> {
 
     /// B 从私有检查点执行。补齐 A 中排在 B 前面的断言和活动的祖先守卫，
     /// 保留每项义务和类型域事实在臂内的执行边界。
+    #[cfg(test)]
     pub(crate) fn import_arm_assertions(
         &mut self,
         remote: Option<DeferredArmAssertions>,
         suffix: &mut [ArmSuffixEvent<B>],
     ) {
+        self.import_suffix_assertions(remote, suffix.iter_mut().map(|item| &mut item.event), None);
+    }
+
+    pub(crate) fn import_suffix_assertions<'a>(
+        &mut self,
+        remote: Option<DeferredArmAssertions>,
+        suffix: impl Iterator<Item = &'a mut Arc<Event<B>>>,
+        slice_guard: Option<Exp<Sym>>,
+    ) where
+        B: 'a,
+    {
         assert_eq!(self.deferred_assertions.is_some(), remote.is_some(), "两臂的延后查询模式必须一致");
         let Some(mut remote) = remote else { return };
         let ancestors = (!self.transaction_conditions.is_empty()).then(|| {
@@ -195,18 +207,33 @@ impl<B: BV> Solver<'_, B> {
             let mut anchor = Some(remote.prefix_anchor.expect("远端义务必须引用前缀起点"));
             let mut bad: HashSet<_> =
                 ancestors.iter().flat_map(|_| remote.obligations.iter().map(|item| item.bad)).collect();
-            let prior = self.preceding_prefix(SourceLoc::unknown(), false);
+            // worker 的每项反例已含整片入口守卫。沿用串行片的前缀投影，
+            // 将互斥兄弟的历史排除在该片锚点之外。定义在临时保存点提交后继续有效。
+            let prior = if let Some(guard) = slice_guard {
+                self.start_transaction_with_guard(Some(guard));
+                self.mark_loop_slice();
+                let prior = self.preceding_prefix(SourceLoc::unknown(), true);
+                self.commit_transaction();
+                prior
+            } else {
+                self.preceding_prefix(SourceLoc::unknown(), false)
+            };
             for item in suffix {
-                if let Event::Smt(Def::DefineConst(sym, exp), ..) = &mut item.event {
-                    if anchor == Some(*sym) {
-                        assert_eq!(*exp, Exp::Bool(true), "远端前缀起点必须从 true 开始");
-                        *exp = Exp::Var(prior);
-                        anchor = None;
-                    } else if bad.remove(sym) {
-                        let Exp::And(_, rest) = exp else { unreachable!("义务反例必须包含前序断言") };
-                        let Exp::And(guard, _) = rest.as_mut() else { unreachable!("义务反例必须包含守卫") };
-                        prepend_conjunction(guard, ancestors.as_ref().unwrap());
-                    }
+                let Event::Smt(Def::DefineConst(sym, _), ..) = item.as_ref() else { continue };
+                let is_anchor = anchor == Some(*sym);
+                if !is_anchor && !bad.remove(sym) {
+                    continue;
+                }
+                // 只有这些定义需要补入本地前缀。错误叶继续持有改写前的事件。
+                let Event::Smt(Def::DefineConst(_, exp), ..) = Arc::make_mut(item) else { unreachable!() };
+                if is_anchor {
+                    assert_eq!(*exp, Exp::Bool(true), "远端前缀起点必须从 true 开始");
+                    *exp = Exp::Var(prior);
+                    anchor = None;
+                } else {
+                    let Exp::And(_, rest) = exp else { unreachable!("义务反例必须包含前序断言") };
+                    let Exp::And(guard, _) = rest.as_mut() else { unreachable!("义务反例必须包含守卫") };
+                    prepend_conjunction(guard, ancestors.as_ref().unwrap());
                 }
             }
             assert!(anchor.is_none() && bad.is_empty(), "前缀起点和反例定义必须随臂交付");
@@ -489,7 +516,7 @@ impl<B: BV> Solver<'_, B> {
 
     fn preceding_prefix(&mut self, info: SourceLoc, local_slice: bool) -> Sym {
         // 只取在本义务之前出现的断言；已提交的兄弟臂断言已带守卫。
-        // 片内义务的反例已包含该片前提。远端臂导入时使用完整前缀。
+        // 片内义务的反例已包含该片前提，包括从 worker 导入的循环片。
         let slice = self.current_loop_slice().filter(|_| local_slice).map(|(token, _)| token);
         let end = self.transaction_events.len();
         if self.deferred_assertions.as_ref().unwrap().arm.prefix_anchor.is_none() {

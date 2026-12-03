@@ -43,6 +43,10 @@ pub fn instr_source_loc<B>(instr: &Instr<Name, B>) -> Option<SourceLoc> {
     }
 }
 
+thread_local! {
+    pub(super) static THREAD_MERGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Default, Serialize)]
 struct RuleStats {
     attempts: usize,
@@ -342,6 +346,7 @@ impl ExecutionStats {
     }
     pub(super) fn merge_attempt(&self) {
         if self.enabled {
+            THREAD_MERGES.set(THREAD_MERGES.get() + 1);
             self.merge.lock().unwrap().attempts += 1;
         }
     }

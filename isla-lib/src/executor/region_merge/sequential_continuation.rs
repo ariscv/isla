@@ -142,8 +142,20 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             let scheduled = ScheduledErrors { errors: &errors, scheduler: sink.arm_scheduler() };
             let alive = solver.with_logical_arm(owner, |solver| {
                 advance_region_arm(
-                    tid, task_id, fraction, timeout, stop, &scheduled, &mut part, state, shared, solver, false,
-                    part_tx, info,
+                    tid,
+                    task_id,
+                    fraction,
+                    timeout,
+                    stop,
+                    &scheduled,
+                    &mut part,
+                    state,
+                    shared,
+                    solver,
+                    false,
+                    &[],
+                    part_tx,
+                    info,
                 )
             })?;
             if !alive || !errors.tasks.get_mut().unwrap().is_empty() {

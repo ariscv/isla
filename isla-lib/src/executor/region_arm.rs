@@ -6,7 +6,9 @@ use super::{Fraction, Frame, PathTimeout, SourceLoc, TaskId, TaskState};
 use crate::bitvector::BV;
 use crate::error::ExecError;
 use crate::executor::frame::LocalFrame;
-use crate::smt::{ArmSuffixEvent, Checkpoint, DeferredArmAssertions, Event, Solver, Sym, SymRemap};
+use crate::smt::smtlib::Exp;
+use crate::smt::{Checkpoint, DeferredArmAssertions, Event, SliceSuffix, Solver, Sym, SymRemap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -53,12 +55,14 @@ pub(super) struct Scheduler<'a, 'ir, B: BV> {
 }
 
 pub(super) struct ArmJob<'ir, B: BV> {
+    /// 已选定的循环片使用预先分支的帧和实际消费者查询模式。
+    pub slice: Option<(usize, bool)>,
     pub cost: Option<Arc<super::arm_cost::ArmCost>>,
     pub checkpoint: Checkpoint<B>,
     pub options: (crate::smt::SolverOptions, bool),
     pub base: LocalFrame<'ir, B>,
     pub pc: usize,
-    pub guard: crate::smt::smtlib::Exp<Sym>,
+    pub guard: Exp<Sym>,
     pub task: TaskId,
     pub fraction: Fraction,
     pub timeout: PathTimeout,
@@ -277,8 +281,18 @@ impl ArmPath {
 ///
 /// 入口前缀符号不在输入列表中；它们必须保持原编号。每个逻辑臂内的符号按其
 /// 本地创建次序排序，臂之间按 `(RegionId, ArmPath)` 排序。
-pub(crate) fn remap_region_arm_symbols(first_target: Sym, arms: Vec<(RegionId, ArmPath, Vec<Sym>)>) -> SymRemap {
-    SymRemap::for_region_arms(first_target, arms)
+pub(crate) fn reserve_arm_symbols<B: BV>(
+    solver: &mut Solver<B>,
+    region: RegionId,
+    arm: ArmPath,
+    symbols: std::ops::Range<u32>,
+) -> Option<SymRemap> {
+    let start = solver.next_join_symbol();
+    let count = symbols.end.checked_sub(symbols.start).expect("远端臂符号范围无效");
+    solver.reserve_join_symbols(start, start.checked_add(count).expect("区域臂编号溢出"));
+    (count != 0 && start != symbols.start).then(|| {
+        SymRemap::for_region_arms(Sym::from_u32(start), vec![(region, arm, symbols.map(Sym::from_u32).collect())])
+    })
 }
 
 /// 冻结远端臂的重放入口。活动父臂使用带完整到达条件的快照。
@@ -304,29 +318,33 @@ pub(crate) struct RemoteArrival<'ir, B> {
     pub(crate) region: RegionId,
     pub(crate) arm: ArmPath,
     pub(crate) symbols: std::ops::Range<u32>,
-    pub(crate) suffix: Vec<ArmSuffixEvent<B>>,
+    pub(crate) suffix: SliceSuffix<B>,
+    /// 派发时的片入口条件。只引用公共入口符号，接收端用它投影义务前缀。
+    pub(super) slice_guard: Option<Exp<Sym>>,
     pub(crate) scalar_layouts: Vec<(Sym, crate::smt::ScalarLayout)>,
     pub(crate) deferred: Option<DeferredArmAssertions>,
     pub(super) filtered: Vec<(super::model_exception::FilteredModelException, bool)>,
-    pub(crate) frame: LocalFrame<'ir, B>,
+    pub(crate) frames: Vec<LocalFrame<'ir, B>>,
+    pub(super) timing: crate::timeout::PathTimeSnapshot,
 }
 
 impl<'ir, B: BV> RemoteArrival<'ir, B> {
-    pub(crate) fn remap_symbols(&mut self, remap: &SymRemap, history_prefix: usize) {
-        assert!(
-            self.suffix.iter().all(|item| !matches!(item.event, Event::WriteMem { .. })),
-            "首版远端臂不得移交已写入且不可重命名的 Memory"
-        );
+    pub(crate) fn remap_symbols(
+        &mut self,
+        remap: Option<&SymRemap>,
+        history_prefix: usize,
+        error_events: &HashMap<*const Event<B>, Arc<Event<B>>>,
+    ) {
+        self.suffix.remap_symbols(remap, error_events);
+        let Some(remap) = remap else { return };
         for (sym, _) in &mut self.scalar_layouts {
             *sym = remap.get(*sym);
-        }
-        for item in &mut self.suffix {
-            item.guard = item.guard.as_ref().map(|guard| remap.exp(guard));
-            item.event = remap.event(&item.event);
         }
         if let Some(deferred) = &mut self.deferred {
             deferred.remap_symbols(remap);
         }
-        self.frame.remap_symbols(remap, history_prefix);
+        for frame in &mut self.frames {
+            frame.remap_symbols(remap, history_prefix);
+        }
     }
 }

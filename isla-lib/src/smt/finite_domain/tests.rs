@@ -1573,7 +1573,7 @@ fn scalar_resolver_remapped_arrival_rebuilds_guarded_facts() {
         .into_iter()
         .map(|item| ArmSuffixEvent {
             guard: item.guard.as_ref().map(|g| remap.exp(g)),
-            event: remap.event(&item.event),
+            event: Arc::new(remap.event(&item.event)),
             ..item
         })
         .collect();
