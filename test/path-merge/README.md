@@ -246,6 +246,10 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 | [load-conditional](scenarios/memory/load-conditional.sail) | 内存 | 应合并 | 只在一个分支读取 |
 | [load-same](scenarios/memory/load-same.sail) | 内存 | 应合并 | 两臂从同地址读取 |
 | [memory-order](scenarios/memory/memory-order.sail) | 内存 | 应合并 | 两笔写的顺序相反 |
+| [misaligned-access-boundary](scenarios/memory/misaligned-access-boundary.sail) | 内存 | 按探针和形状 | 跨边界非对齐访存保留异常前的访问 |
+| [misaligned-access-policy](scenarios/memory/misaligned-access-policy.sail) | 内存 | 应合并 | PBMT 覆盖静态非对齐策略的补充对照 |
+| [misaligned-access-regions](scenarios/memory/misaligned-access-regions.sail) | 内存 | 应合并 | 非对齐访存的 PMA 和 PBMT 策略 |
+| [misaligned-access-split](scenarios/memory/misaligned-access-split.sail) | 内存 | 应合并 | DRAM 非对齐访存的字节与对齐块拆分 |
 | [overlapping-writes-readback](scenarios/memory/overlapping-writes-readback.sail) | 内存 | 按探针和形状 | 重叠写按字节保序后共用读回 |
 | [positive-width-common-tail](scenarios/memory/positive-width-common-tail.sail) | 内存 | 应合并 | 按正字节宽度读取后回到公共尾段 |
 | [ram-read-after-decided-guard](scenarios/memory/ram-read-after-decided-guard.sail) | 内存 | 应合并 | 按结果标签分支后，已定的成功／失败合并条件不再留在 RAM 里 |

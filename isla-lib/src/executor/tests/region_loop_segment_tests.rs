@@ -556,6 +556,27 @@ fn loop_iteration_frontiers_keep_constant_history_after_each_round_body() {
     assert_eq!(four.len(), 1);
     assert_eq!(sixteen.len(), 1);
     equivalent_scalar_paths(&off, &sixteen, 16);
+    // DefineConst 在原生翻译时内联。计算单轮未命中判定实际引用的不同叶子，
+    // 新声明的守卫算作一个叶子，检查轮数增加时输入数仍有固定上界。
+    let mut inputs = HashMap::<Sym, HashSet<Sym>>::new();
+    let mut sizes = Vec::new();
+    for event in &sixteen[0].events {
+        let Event::Smt(smtlib::Def::DefineConst(sym, exp), ..) = event else { continue };
+        let mut leaves = HashSet::new();
+        for operand in exp.variables() {
+            if let Some(previous) = inputs.get(&operand) {
+                leaves.extend(previous);
+            } else {
+                leaves.insert(operand);
+            }
+        }
+        if matches!(exp, smtlib::Exp::Not(inner) if matches!(inner.as_ref(), smtlib::Exp::And(..))) {
+            sizes.push(leaves.len());
+        }
+        inputs.insert(*sym, leaves);
+    }
+    assert!(sizes.len() >= 14, "应观察到连续的提前返回轮次：{sizes:?}");
+    assert!(sizes.iter().all(|n| *n <= 3), "原生继续条件重复展开历史输入：{sizes:?}");
     assert_eq!(
         four[0].records.len(),
         sixteen[0].records.len(),

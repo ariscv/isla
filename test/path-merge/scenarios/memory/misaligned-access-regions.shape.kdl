@@ -1,0 +1,462 @@
+shape misaligned-access-regions
+observe out_value
+
+mode off {
+    fork choose-value-store at="prop:70" {
+        arm "(= path_store #b0)" {
+            fork choose-width-b00 at="access_by_width:60" {
+                arm "(= path_width #b00)" {
+                    fork choose-region at="access_region:52" {
+                        arm "(= path_region #b00)" {
+                            leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                guard "(and (= path_region #b00) (and (= path_width #b00) (= path_store #b0)))"
+                                reg out_value "#x0000000000000000"
+                            }
+                        }
+                        arm "(or (= path_region #b01) (= path_region #b10) (= path_region #b11))" {
+                            fork choose-region-2 at="access_region:52" {
+                                arm "(= path_region #b01)" {
+                                    leaf done at="prop:end" kind="normal" {
+                                        guard "(and (= path_region #b01) (and (= path_width #b00) (= path_store #b0)))"
+                                        return "true"
+                                        reg out_value "#x0000000000002010"
+                                    }
+                                }
+                                arm "(or (= path_region #b10) (= path_region #b11))" {
+                                    fork choose-region-3 at="access_region:52" {
+                                        arm "(= path_region #b10)" {
+                                            leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                guard "(and (= path_region #b10) (and (= path_width #b00) (= path_store #b0)))"
+                                                reg out_value "#x0000000000000000"
+                                            }
+                                        }
+                                        arm "(= path_region #b11)" {
+                                            leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                guard "(and (= path_region #b11) (and (= path_width #b00) (= path_store #b0)))"
+                                                reg out_value "#x0000000000000000"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                arm "(or (= path_width #b01) (= path_width #b10))" {
+                    fork choose-width-b01 at="access_by_width:61" {
+                        arm "(= path_width #b01)" {
+                            fork choose-region at="access_region:52" {
+                                arm "(= path_region #b00)" {
+                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                        guard "(and (= path_region #b00) (and (= path_width #b01) (= path_store #b0)))"
+                                        reg out_value "#x0000000000000000"
+                                    }
+                                }
+                                arm "(or (= path_region #b01) (= path_region #b10) (= path_region #b11))" {
+                                    fork choose-region-2 at="access_region:52" {
+                                        arm "(= path_region #b01)" {
+                                            leaf done at="prop:end" kind="normal" {
+                                                guard "(and (= path_region #b01) (and (= path_width #b01) (= path_store #b0)))"
+                                                return "true"
+                                                reg out_value "#x0000000040302010"
+                                            }
+                                        }
+                                        arm "(or (= path_region #b10) (= path_region #b11))" {
+                                            fork choose-region-3 at="access_region:52" {
+                                                arm "(= path_region #b10)" {
+                                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                        guard "(and (= path_region #b10) (and (= path_width #b01) (= path_store #b0)))"
+                                                        reg out_value "#x0000000000000000"
+                                                    }
+                                                }
+                                                arm "(= path_region #b11)" {
+                                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                        guard "(and (= path_region #b11) (and (= path_width #b01) (= path_store #b0)))"
+                                                        reg out_value "#x0000000000000000"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        arm "(= path_width #b10)" {
+                            fork choose-region at="access_region:52" {
+                                arm "(= path_region #b00)" {
+                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                        guard "(and (= path_region #b00) (and (= path_width #b10) (= path_store #b0)))"
+                                        reg out_value "#x0000000000000000"
+                                    }
+                                }
+                                arm "(or (= path_region #b01) (= path_region #b10) (= path_region #b11))" {
+                                    fork choose-region-2 at="access_region:52" {
+                                        arm "(= path_region #b01)" {
+                                            leaf done at="prop:end" kind="normal" {
+                                                guard "(and (= path_region #b01) (and (= path_width #b10) (= path_store #b0)))"
+                                                return "true"
+                                                reg out_value "#x8070605040302010"
+                                            }
+                                        }
+                                        arm "(or (= path_region #b10) (= path_region #b11))" {
+                                            fork choose-region-3 at="access_region:52" {
+                                                arm "(= path_region #b10)" {
+                                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                        guard "(and (= path_region #b10) (and (= path_width #b10) (= path_store #b0)))"
+                                                        reg out_value "#x0000000000000000"
+                                                    }
+                                                }
+                                                arm "(= path_region #b11)" {
+                                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                        guard "(and (= path_region #b11) (and (= path_width #b10) (= path_store #b0)))"
+                                                        reg out_value "#x0000000000000000"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        arm "(= path_store #b1)" {
+            fork choose-width-b00 at="access_by_width:60" {
+                arm "(= path_width #b00)" {
+                    fork choose-region at="access_region:52" {
+                        arm "(= path_region #b00)" {
+                            leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                guard "(and (= path_region #b00) (and (= path_width #b00) (= path_store #b1)))"
+                                reg out_value "#x0000000000000000"
+                            }
+                        }
+                        arm "(or (= path_region #b01) (= path_region #b10) (= path_region #b11))" {
+                            fork choose-region-2 at="access_region:52" {
+                                arm "(= path_region #b01)" {
+                                    leaf done at="prop:end" kind="normal" {
+                                        guard "(and (= path_region #b01) (and (= path_width #b00) (= path_store #b1)))"
+                                        return "true"
+                                        reg out_value "#x0000000000000001"
+                                    }
+                                }
+                                arm "(or (= path_region #b10) (= path_region #b11))" {
+                                    fork choose-region-3 at="access_region:52" {
+                                        arm "(= path_region #b10)" {
+                                            leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                guard "(and (= path_region #b10) (and (= path_width #b00) (= path_store #b1)))"
+                                                reg out_value "#x0000000000000000"
+                                            }
+                                        }
+                                        arm "(= path_region #b11)" {
+                                            leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                guard "(and (= path_region #b11) (and (= path_width #b00) (= path_store #b1)))"
+                                                reg out_value "#x0000000000000000"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                arm "(or (= path_width #b01) (= path_width #b10))" {
+                    fork choose-width-b01 at="access_by_width:61" {
+                        arm "(= path_width #b01)" {
+                            fork choose-region at="access_region:52" {
+                                arm "(= path_region #b00)" {
+                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                        guard "(and (= path_region #b00) (and (= path_width #b01) (= path_store #b1)))"
+                                        reg out_value "#x0000000000000000"
+                                    }
+                                }
+                                arm "(or (= path_region #b01) (= path_region #b10) (= path_region #b11))" {
+                                    fork choose-region-2 at="access_region:52" {
+                                        arm "(= path_region #b01)" {
+                                            leaf done at="prop:end" kind="normal" {
+                                                guard "(and (= path_region #b01) (and (= path_width #b01) (= path_store #b1)))"
+                                                return "true"
+                                                reg out_value "#x0000000000000001"
+                                            }
+                                        }
+                                        arm "(or (= path_region #b10) (= path_region #b11))" {
+                                            fork choose-region-3 at="access_region:52" {
+                                                arm "(= path_region #b10)" {
+                                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                        guard "(and (= path_region #b10) (and (= path_width #b01) (= path_store #b1)))"
+                                                        reg out_value "#x0000000000000000"
+                                                    }
+                                                }
+                                                arm "(= path_region #b11)" {
+                                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                        guard "(and (= path_region #b11) (and (= path_width #b01) (= path_store #b1)))"
+                                                        reg out_value "#x0000000000000000"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        arm "(= path_width #b10)" {
+                            fork choose-region at="access_region:52" {
+                                arm "(= path_region #b00)" {
+                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                        guard "(and (= path_region #b00) (and (= path_width #b10) (= path_store #b1)))"
+                                        reg out_value "#x0000000000000000"
+                                    }
+                                }
+                                arm "(or (= path_region #b01) (= path_region #b10) (= path_region #b11))" {
+                                    fork choose-region-2 at="access_region:52" {
+                                        arm "(= path_region #b01)" {
+                                            leaf done at="prop:end" kind="normal" {
+                                                guard "(and (= path_region #b01) (and (= path_width #b10) (= path_store #b1)))"
+                                                return "true"
+                                                reg out_value "#x0000000000000001"
+                                            }
+                                        }
+                                        arm "(or (= path_region #b10) (= path_region #b11))" {
+                                            fork choose-region-3 at="access_region:52" {
+                                                arm "(= path_region #b10)" {
+                                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                        guard "(and (= path_region #b10) (and (= path_width #b10) (= path_store #b1)))"
+                                                        reg out_value "#x0000000000000000"
+                                                    }
+                                                }
+                                                arm "(= path_region #b11)" {
+                                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                        guard "(and (= path_region #b11) (and (= path_width #b10) (= path_store #b1)))"
+                                                        reg out_value "#x0000000000000000"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-value-store at="prop:70" {
+        arm "(= path_store #b0)" {
+            fork choose-width-b00 at="access_by_width:60" {
+                arm "(= path_width #b00)" {
+                    fork choose-region at="access_region:52" {
+                        arm "(= path_region #b00)" {
+                            leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                guard "(and (= path_region #b00) (and (= path_width #b00) (= path_store #b0)))"
+                                reg out_value "#x0000000000000000"
+                            }
+                        }
+                        arm "(or (= path_region #b01) (= path_region #b10) (= path_region #b11))" {
+                            fork choose-region-2 at="access_region:52" {
+                                arm "(= path_region #b01)"
+                                arm "(or (= path_region #b10) (= path_region #b11))" {
+                                    fork choose-region-3 at="access_region:52" {
+                                        arm "(= path_region #b10)" {
+                                            leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                guard "(and (= path_region #b10) (and (= path_width #b00) (= path_store #b0)))"
+                                                reg out_value "#x0000000000000000"
+                                            }
+                                        }
+                                        arm "(= path_region #b11)" {
+                                            leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                guard "(and (= path_region #b11) (and (= path_width #b00) (= path_store #b0)))"
+                                                reg out_value "#x0000000000000000"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                arm "(or (= path_width #b01) (= path_width #b10))" {
+                    fork choose-width-b01 at="access_by_width:61" {
+                        arm "(= path_width #b01)" {
+                            fork choose-region at="access_region:52" {
+                                arm "(= path_region #b00)" {
+                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                        guard "(and (= path_region #b00) (and (= path_width #b01) (= path_store #b0)))"
+                                        reg out_value "#x0000000000000000"
+                                    }
+                                }
+                                arm "(or (= path_region #b01) (= path_region #b10) (= path_region #b11))" {
+                                    fork choose-region-2 at="access_region:52" {
+                                        arm "(= path_region #b01)"
+                                        arm "(or (= path_region #b10) (= path_region #b11))" {
+                                            fork choose-region-3 at="access_region:52" {
+                                                arm "(= path_region #b10)" {
+                                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                        guard "(and (= path_region #b10) (and (= path_width #b01) (= path_store #b0)))"
+                                                        reg out_value "#x0000000000000000"
+                                                    }
+                                                }
+                                                arm "(= path_region #b11)" {
+                                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                        guard "(and (= path_region #b11) (and (= path_width #b01) (= path_store #b0)))"
+                                                        reg out_value "#x0000000000000000"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        arm "(= path_width #b10)" {
+                            fork choose-region at="access_region:52" {
+                                arm "(= path_region #b00)" {
+                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                        guard "(and (= path_region #b00) (and (= path_width #b10) (= path_store #b0)))"
+                                        reg out_value "#x0000000000000000"
+                                    }
+                                }
+                                arm "(or (= path_region #b01) (= path_region #b10) (= path_region #b11))" {
+                                    fork choose-region-2 at="access_region:52" {
+                                        arm "(= path_region #b01)"
+                                        arm "(or (= path_region #b10) (= path_region #b11))" {
+                                            fork choose-region-3 at="access_region:52" {
+                                                arm "(= path_region #b10)" {
+                                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                        guard "(and (= path_region #b10) (and (= path_width #b10) (= path_store #b0)))"
+                                                        reg out_value "#x0000000000000000"
+                                                    }
+                                                }
+                                                arm "(= path_region #b11)" {
+                                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                        guard "(and (= path_region #b11) (and (= path_width #b10) (= path_store #b0)))"
+                                                        reg out_value "#x0000000000000000"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        arm "(= path_store #b1)" {
+            fork choose-width-b00 at="access_by_width:60" {
+                arm "(= path_width #b00)" {
+                    fork choose-region at="access_region:52" {
+                        arm "(= path_region #b00)" {
+                            leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                guard "(and (= path_region #b00) (and (= path_width #b00) (= path_store #b1)))"
+                                reg out_value "#x0000000000000000"
+                            }
+                        }
+                        arm "(or (= path_region #b01) (= path_region #b10) (= path_region #b11))" {
+                            fork choose-region-2 at="access_region:52" {
+                                arm "(= path_region #b01)"
+                                arm "(or (= path_region #b10) (= path_region #b11))" {
+                                    fork choose-region-3 at="access_region:52" {
+                                        arm "(= path_region #b10)" {
+                                            leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                guard "(and (= path_region #b10) (and (= path_width #b00) (= path_store #b1)))"
+                                                reg out_value "#x0000000000000000"
+                                            }
+                                        }
+                                        arm "(= path_region #b11)" {
+                                            leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                guard "(and (= path_region #b11) (and (= path_width #b00) (= path_store #b1)))"
+                                                reg out_value "#x0000000000000000"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                arm "(or (= path_width #b01) (= path_width #b10))" {
+                    fork choose-width-b01 at="access_by_width:61" {
+                        arm "(= path_width #b01)" {
+                            fork choose-region at="access_region:52" {
+                                arm "(= path_region #b00)" {
+                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                        guard "(and (= path_region #b00) (and (= path_width #b01) (= path_store #b1)))"
+                                        reg out_value "#x0000000000000000"
+                                    }
+                                }
+                                arm "(or (= path_region #b01) (= path_region #b10) (= path_region #b11))" {
+                                    fork choose-region-2 at="access_region:52" {
+                                        arm "(= path_region #b01)"
+                                        arm "(or (= path_region #b10) (= path_region #b11))" {
+                                            fork choose-region-3 at="access_region:52" {
+                                                arm "(= path_region #b10)" {
+                                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                        guard "(and (= path_region #b10) (and (= path_width #b01) (= path_store #b1)))"
+                                                        reg out_value "#x0000000000000000"
+                                                    }
+                                                }
+                                                arm "(= path_region #b11)" {
+                                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                        guard "(and (= path_region #b11) (and (= path_width #b01) (= path_store #b1)))"
+                                                        reg out_value "#x0000000000000000"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        arm "(= path_width #b10)" {
+                            fork choose-region at="access_region:52" {
+                                arm "(= path_region #b00)" {
+                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                        guard "(and (= path_region #b00) (and (= path_width #b10) (= path_store #b1)))"
+                                        reg out_value "#x0000000000000000"
+                                    }
+                                }
+                                arm "(or (= path_region #b01) (= path_region #b10) (= path_region #b11))" {
+                                    fork choose-region-2 at="access_region:52" {
+                                        arm "(= path_region #b01)"
+                                        arm "(or (= path_region #b10) (= path_region #b11))" {
+                                            fork choose-region-3 at="access_region:52" {
+                                                arm "(= path_region #b10)" {
+                                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                        guard "(and (= path_region #b10) (and (= path_width #b10) (= path_store #b1)))"
+                                                        reg out_value "#x0000000000000000"
+                                                    }
+                                                }
+                                                arm "(= path_region #b11)" {
+                                                    leaf finish-raise-access-error-error at="raise_access_error:40" kind="exception" {
+                                                        guard "(and (= path_region #b11) (and (= path_width #b10) (= path_store #b1)))"
+                                                        reg out_value "#x0000000000000000"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    join access-by-width-join-end at="access_by_width:end" {
+        group "(and (= path_width #b00) (= path_store #b0))" "(and (= path_width #b01) (= path_store #b0))" "(and (= path_width #b10) (= path_store #b0))"
+        group "(and (= path_width #b00) (= path_store #b1))" "(and (= path_width #b01) (= path_store #b1))" "(and (= path_width #b10) (= path_store #b1))"
+    }
+    join resume-out-value-value at="prop:71"
+    leaf done at="prop:end" kind="normal" {
+        guard "(and (= path_region #b01) (or (= path_width #b00) (= path_width #b01) (= path_width #b10)))"
+        return "true"
+        reg out_value "(ite (and (= path_width #b00) (= path_store #b0)) #x0000000000002010 (ite (= path_store #b1) #x0000000000000001 (ite (and (= path_width #b01) (= path_store #b0)) #x0000000040302010 #x8070605040302010)))"
+    }
+}
