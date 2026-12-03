@@ -702,7 +702,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut scan = stats.measure_merge_scan(crate::executor::stats::merge_scan::Kind::GroupTrace);
         let mut events = Vec::new();
         let (cycles, inspected) =
-            self.visit_logical_arm(arm, |_, event, guard| events.push((guard.cloned(), event.clone())));
+            self.visit_logical_arm(arm, |_, event, guard, _| events.push((guard.cloned(), event.clone())));
         scan.items = inspected;
         RegionGroupEffects { events, cycles }
     }
@@ -711,7 +711,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     fn visit_logical_arm(
         &self,
         arm: LogicalArm,
-        mut visit: impl FnMut(usize, &Event<B>, Option<&Exp<Sym>>),
+        mut visit: impl FnMut(usize, &Event<B>, Option<&Exp<Sym>>, Option<usize>),
     ) -> (i128, usize) {
         assert_eq!(self.transaction_events.len(), self.transaction_event_guards.len());
         let mut cycles = self.savepoints.first().expect("投影必须处于区域事务中").cycles;
@@ -728,10 +728,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             cycles += i128::from(selected && cycle);
             if read.is_some() {
                 if let Some(condition) = reads.remove(&index) {
-                    visit(index, event, condition.as_ref());
+                    visit(index, event, condition.as_ref(), read.map(|n| n.get() - 1));
                 }
             } else if selected || matches!(event, Event::Smt(..)) {
-                visit(index, event, guard.as_deref());
+                visit(index, event, guard.as_deref(), None);
             }
         }
         (cycles, inspected)
@@ -746,16 +746,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     ///
     /// 后缀携带纯 SMTLIB 和执行迹数据，断言已应用远端臂的守卫。当前保存点提交时
     /// 再应用本地守卫，事件仍由它的父保存点管理。
+    #[cfg(test)]
     pub(crate) fn import_arm_suffix(&mut self, arm: LogicalArm, suffix: impl IntoIterator<Item = ArmSuffixEvent<B>>) {
         assert!(!self.savepoints.is_empty() && !self.transaction_invalid(), "远端臂需要有效的保存点");
         let mut next_var = self.next_var;
         self.with_logical_arm(arm, |solver| {
             for item in suffix {
-                let event = &item.event;
+                let event = item.event.as_ref();
                 assert_eq!(item.cycle, matches!(event, Event::Cycle), "周期标记必须与事件对齐");
-                assert_eq!(
-                    item.register_read_occurrence.is_some(),
-                    matches!(event, Event::ReadReg(..)),
+                assert!(
+                    item.register_read_occurrence.is_none() || matches!(event, Event::ReadReg(..)),
                     "读取投影必须与 ReadReg 对齐"
                 );
                 if item.cycle {
@@ -764,7 +764,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 if let Some(symbol) = event.defines() {
                     next_var = next_var.max(symbol.id.checked_add(1).expect("远端符号编号溢出"));
                 }
-                solver.add_event(item.event);
+                solver.add_buffered_event(item.event);
                 *solver.transaction_event_guards.last_mut().expect("导入事件必须进入事务缓冲") =
                     item.guard.map(Arc::new);
                 if let Some(occurrence) = item.register_read_occurrence {
@@ -779,6 +779,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 导出当前保存点内一个逻辑臂可见的纯数据后缀及读取投影元数据。
+    #[cfg(test)]
     pub(crate) fn export_arm_suffix(&self, arm: LogicalArm) -> Option<Vec<ArmSuffixEvent<B>>> {
         let start = self.savepoints.last().expect("远端臂导出必须位于保存点内").events_len;
         self.transaction_events[start..]
@@ -789,7 +790,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 // 死臂也可能定义存活义务引用的符号。未选中的非 SMT 事件需要原来的投影位置。
                 (selected || matches!(event.as_ref(), Event::Smt(..))).then(|| ArmSuffixEvent {
                     guard: guard.as_deref().cloned(),
-                    event: event.as_ref().clone(),
+                    event: event.clone(),
                     register_read_occurrence: read.map(|value| value.get() - 1),
                     cycle,
                 })
@@ -863,6 +864,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 在排除正常域之前，冻结当前臂的前缀和完整到达条件。
     pub(crate) fn arm_error_snapshot(&self, arm: LogicalArm) -> (Checkpoint<B>, Vec<(usize, Exp<Sym>)>) {
+        self.freeze_arm_error(arm, None)
+    }
+
+    pub(crate) fn freeze_arm_error(
+        &self,
+        arm: LogicalArm,
+        mut read_occurrences: Option<&mut Vec<Option<usize>>>,
+    ) -> (Checkpoint<B>, Vec<(usize, Exp<Sym>)>) {
         assert_eq!(self.current_logical_arm(), Some(arm));
         let root = self.savepoints.first().expect("错误叶必须处于根保存点内");
         let prefix = root.arm_error_prefix.get_or_init(|| {
@@ -881,7 +890,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut guards = Vec::new();
         let mut offset = 0;
         let mut memory_index = prefix.memory_events_before_arm;
-        let (cycles, _) = self.visit_logical_arm(arm, |index, event, guard| {
+        let (cycles, _) = self.visit_logical_arm(arm, |index, event, guard, occurrence| {
+            if matches!(event, Event::ReadReg(..)) {
+                if let Some(reads) = read_occurrences.as_deref_mut() {
+                    reads.push(occurrence);
+                }
+            }
             selected[index] = true;
             let memory = event.is_memory_read_or_write();
             if let Some(guard) = guard {

@@ -1593,7 +1593,7 @@ impl<'ir, 'task, 'collector, B: BV + Send + Sync, R: Send + Sync> MultiRuntime<'
             .state
             .execution_limits
             .as_ref()
-            .is_some_and(ExecutionLimits::can_schedule_region_arm)
+            .is_some_and(ExecutionLimits::uses_arm_workers)
             .then(|| Arc::new(region_arm::ArmQueue::new()));
         let fork_sink =
             MultiForkSink { runtime: Arc::clone(&self), scope, arms, state: task.state, stop: task.stop_conditions };
@@ -4450,7 +4450,7 @@ pub fn start_multi<'ir, 'collector, B: BV, R>(
         let use_pool = num_threads > 1
             && tasks
                 .iter()
-                .any(|task| task.state.execution_limits.as_ref().is_some_and(ExecutionLimits::can_schedule_region_arm));
+                .any(|task| task.state.execution_limits.as_ref().is_some_and(ExecutionLimits::uses_arm_workers));
         let runtime = Arc::new(MultiRuntime {
             limit: num_threads,
             timeout,

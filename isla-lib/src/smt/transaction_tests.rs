@@ -5,6 +5,28 @@ use smtlib::Def::*;
 use smtlib::Exp::*;
 
 #[test]
+fn replayed_atomic_value_keeps_serial_abbreviation_decision() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let worker_ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut serial = Solver::<B64>::new(&ctx);
+    let input = serial.declare_bitvector(64, info);
+    let copy = serial.define_bitvector(ZeroExtend(0, Box::new(Var(input))), info);
+    // 串行臂已消费过该值。片入口只传事件，重放的绑定尚未消费。
+    assert_eq!(serial.translate_exp(&Var(copy)).z3_ast, serial.translate_exp(&Var(input)).z3_ast);
+    let point = checkpoint(&mut serial);
+    let mut worker = Solver::from_arm_checkpoint(&worker_ctx, point.clone());
+    let mut replay = ArmReplay::new(&worker_ctx);
+    let (cached, _) = replay.restore(point);
+    for solver in [&mut serial, &mut worker, cached] {
+        assert_eq!(solver.abbreviate_value(copy, info), None, "循环边不得为重放的同宽位向量另建私有声明");
+        let local = solver.define_bitvector(ZeroExtend(0, Box::new(Var(input))), info);
+        assert!(solver.abbreviate_value(local, info).is_some(), "新建且尚未消费的片内定义必须保留串行缩写");
+    }
+}
+
+#[test]
 fn transaction_definition_footprint_matches_events_without_rescanning() {
     use crate::executor::stats::memory_stats::EXP_STATS_CALLS;
 
@@ -49,7 +71,12 @@ fn transaction_definition_footprint_matches_events_without_rescanning() {
         Event::Smt(DefineConst(imported, Or(Box::new(Var(base)), Box::new(Bool(false)))), DefAttrs::default(), info),
         Event::Smt(Assert(Var(imported)), DefAttrs::default(), info),
     ]
-    .map(|event| ArmSuffixEvent { event, guard: Some(Var(base)), register_read_occurrence: None, cycle: false });
+    .map(|event| ArmSuffixEvent {
+        event: Arc::new(event),
+        guard: Some(Var(base)),
+        register_read_occurrence: None,
+        cycle: false,
+    });
     solver.import_arm_suffix(arm, suffix);
     solver.abbreviate_guard(Var(input), info);
     solver.get_enum(Name::from_u32(100), 2);
@@ -154,7 +181,7 @@ fn 根事务可导入重命名后的远端臂后缀() {
         .iter()
         .map(|item| ArmSuffixEvent {
             guard: item.guard.as_ref().map(|guard| remap.exp(guard)),
-            event: remap.event(&item.event),
+            event: Arc::new(remap.event(&item.event)),
             register_read_occurrence: item.register_read_occurrence,
             cycle: item.cycle,
         })
@@ -232,7 +259,7 @@ fn nested_remote_suffix_is_relative_to_the_savepoint_and_rolls_back_with_the_par
         .into_iter()
         .map(|item| ArmSuffixEvent {
             guard: item.guard.as_ref().map(|guard| remap.exp(guard)),
-            event: remap.event(&item.event),
+            event: Arc::new(remap.event(&item.event)),
             ..item
         })
         .collect();
@@ -1508,7 +1535,7 @@ fn region_arm_deferred_input_fact_and_exit_marker() {
         );
         b.rollback_transaction(root_b);
         for item in &mut suffix {
-            item.event = remap.event(&item.event);
+            item.event = Arc::new(remap.event(&item.event));
             item.guard = item.guard.as_ref().map(|g| remap.exp(g));
         }
         deferred.remap_symbols(&remap);
@@ -1631,4 +1658,239 @@ fn root_commit_reuses_published_events_until_the_owned_view_is_requested() {
     assert!(events[1..]
         .iter()
         .all(|(guard, event)| guard.as_ref() == Some(&condition) && matches!(event, Event::Cycle)));
+}
+
+#[test]
+fn slice_parallel_probe_can_project_two_arrivals_with_interleaved_events() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let loc = SourceLoc::unknown();
+    let mut worker = Solver::<B64>::new(&ctx);
+    let choice = worker.declare_const(Ty::Bool, loc);
+    let entry = worker.arm_entry_checkpoint();
+    let root = worker.start_transaction();
+    let parent = worker.new_logical_arm(None);
+    let register = Name::from_u32(40);
+    worker.with_logical_arm(parent, |worker| {
+        worker.add_region_register_read(Event::ReadReg(register, vec![], Val::I64(0)), 0);
+    });
+    let arrivals = [worker.new_logical_arm(Some(parent)), worker.new_logical_arm(Some(parent))];
+    for (arrival, (datum, guard)) in arrivals.into_iter().zip([(11, Var(choice)), (22, Not(Box::new(Var(choice))))]) {
+        worker.start_transaction_with_guard(Some(guard.clone()));
+        worker.with_logical_arm(arrival, |worker| {
+            let success = worker.define_const(Bool(true), loc);
+            worker.add_event(Event::WriteMem {
+                value: success,
+                write_kind: Val::Unit,
+                address: Val::Bits(B64::from_u64(8)),
+                data: Val::Bits(B64::new(datum, 8)),
+                bytes: 1,
+                tag_value: None,
+                opts: WriteOpts::default(),
+                region: "RAM",
+            });
+            worker.cycle_count();
+            worker.add_region_register_read(Event::ReadReg(register, vec![], Val::I64(0)), 1);
+            worker.commit_transaction();
+        });
+    }
+
+    let joined = worker.new_logical_arm(None);
+    worker.join_logical_arm(joined, arrivals);
+    let packet = worker.export_slice_suffix();
+    worker.rollback_transaction(root);
+
+    let local_ctx = Context::new(Config::new());
+    let mut solver = Solver::from_checkpoint(&local_ctx, entry);
+    let root = solver.start_transaction();
+    let parent = solver.new_logical_arm(None);
+    let sibling = solver.new_logical_arm(None);
+    let inner = solver.start_transaction();
+    let mapped = solver.import_slice_suffix(parent, packet);
+    for (arm, expected) in [(arrivals[0], vec![11]), (arrivals[1], vec![22]), (joined, vec![11, 22])] {
+        let arm = mapped.get(arm);
+        let (snapshot, guards) = solver.with_logical_arm(arm, |s| s.arm_error_snapshot(arm));
+        assert_eq!(snapshot.cycles, expected.len() as i128);
+        let trace = snapshot.trace().as_ref().unwrap();
+        let mut writes: Vec<_> = trace
+            .events_rev()
+            .filter_map(|event| match event {
+                Event::WriteMem { data: Val::Bits(data), .. } => Some(data.lower_u64()),
+                _ => None,
+            })
+            .collect();
+        writes.reverse();
+        assert_eq!(writes, expected);
+        assert_eq!(trace.events_rev().filter(|e| matches!(e, Event::ReadReg(..))).count(), 2);
+        for (i, data) in expected.iter().enumerate() {
+            assert_eq!(guards[i], (i, if *data == 11 { Var(choice) } else { Not(Box::new(Var(choice))) }));
+        }
+    }
+    assert_eq!(solver.with_logical_arm(sibling, |s| s.arm_error_snapshot(sibling).0.cycles), 0);
+    solver.rollback_transaction(inner);
+    assert_eq!(solver.loop_arm_count(), 2);
+    assert_eq!(solver.get_cycle_count(), 0);
+    solver.rollback_transaction(root);
+}
+
+#[test]
+fn slice_parallel_isolates_worker_symbols_at_import() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let worker_ctx = Context::new(Config::new());
+    let mut receiver = Solver::<B64>::new(&ctx);
+    let entry = receiver.arm_entry_checkpoint();
+    let imported_start = receiver.next_join_symbol();
+    let root = receiver.start_transaction();
+    let parent = receiver.new_logical_arm(None);
+    let mut results = Vec::new();
+    for datum in [11, 22] {
+        let mut worker = Solver::from_checkpoint(&worker_ctx, entry.clone());
+        let tx = worker.start_transaction();
+        let arm = worker.new_logical_arm(None);
+        let data = worker
+            .with_logical_arm(arm, |worker| worker.define_bitvector(smtlib::bits64(datum, 8), SourceLoc::unknown()));
+        let end = worker.next_join_symbol();
+        let mut suffix = worker.export_slice_suffix();
+        worker.rollback_transaction(tx);
+        use crate::executor::region_arm::{reserve_arm_symbols, ArmPath, RegionId};
+        let remap = reserve_arm_symbols(
+            &mut receiver,
+            RegionId::new(vec![0]),
+            ArmPath::new(vec![results.len()]),
+            imported_start..end,
+        );
+        let imported = if let Some(remap) = remap {
+            suffix.remap_symbols(Some(&remap), &HashMap::new());
+            remap.get(data)
+        } else {
+            data
+        };
+        receiver.import_slice_suffix(parent, suffix);
+        results.push((imported, datum));
+    }
+    assert_ne!(results[0].0, results[1].0, "各片即使从同一编号开始，也须得到独立的本地定义");
+    for (symbol, datum) in results {
+        assert!(receiver.is_sail_bitvector(symbol));
+        let differs = Not(Box::new(Eq(Box::new(Var(symbol)), Box::new(smtlib::bits64(datum, 8)))));
+        assert_eq!(receiver.check_sat_with(&differs, SourceLoc::unknown()), Unsat);
+    }
+    receiver.rollback_transaction(root);
+}
+
+#[test]
+fn imported_error_snapshot_keeps_private_definitions_out_of_organizer() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let outer = solver.declare_const(Ty::Bool, loc);
+    let tx = solver.start_transaction_with_guard(Some(Var(outer)));
+    let owner = solver.new_logical_arm(None);
+    let start = solver.next_join_symbol();
+    let inner = Sym::from_u32(start);
+    solver.reserve_join_symbols(start, start + 1);
+    let before = REPLAY_SMT_EVENTS.get();
+    let item = ArmSuffixEvent {
+        event: Arc::new(Event::Smt(DefineConst(inner, Bool(false)), DefAttrs::default(), loc)),
+        guard: None,
+        cycle: false,
+        register_read_occurrence: None,
+    };
+    let (point, _) = solver.freeze_imported_error(owner, [item], [Not(Box::new(Var(inner)))], &mut Vec::new());
+    assert_eq!(REPLAY_SMT_EVENTS.get(), before, "冻结传入失败叶不应在组织者重建再销毁 Z3 定义");
+    assert_eq!(solver.transaction_depth(), 1);
+    solver.rollback_transaction(tx);
+    let mut leaf = Solver::from_checkpoint(&ctx, point);
+    assert_eq!(leaf.check_sat(loc), SmtResult::Sat);
+    assert_eq!(leaf.check_sat_with(&Var(inner), loc), SmtResult::Unsat);
+    assert_eq!(leaf.check_sat_with(&Not(Box::new(Var(outer))), loc), SmtResult::Unsat);
+}
+
+#[test]
+fn slice_suffix_replays_definition_chain_without_eager_native_simplification() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let loc = SourceLoc::unknown();
+    let mut receiver = Solver::<B64>::new(&ctx);
+    let input = receiver.declare_const(Ty::BitVec(16), loc);
+    let worker_ctx = Context::new(Config::new());
+    let mut worker = Solver::from_checkpoint(&worker_ctx, receiver.arm_entry_checkpoint());
+    let tx = worker.start_transaction();
+    let arm = worker.new_logical_arm(None);
+    let mut last = input;
+    worker.with_logical_arm(arm, |solver| {
+        for _ in 0..128 {
+            last = solver.define_const(Bvadd(Box::new(Var(last)), Box::new(smtlib::bits64(1, 16))), loc);
+        }
+        solver.assert(Eq(Box::new(Var(last)), Box::new(smtlib::bits64(135, 16))));
+    });
+    let suffix = worker.export_slice_suffix();
+    worker.rollback_transaction(tx);
+    let tx = receiver.start_transaction();
+    let owner = receiver.new_logical_arm(None);
+    let before = AST_SIMPLIFY_CALLS.get();
+    receiver.import_slice_suffix(owner, suffix);
+    let calls = AST_SIMPLIFY_CALLS.get() - before;
+    assert!(calls < 10, "导入 128 项连续定义时逐项原生化简了 {calls} 次");
+    let expected = Eq(Box::new(Var(input)), Box::new(smtlib::bits64(7, 16)));
+    assert_eq!(receiver.check_sat_with(&expected, loc), SmtResult::Sat);
+    assert_eq!(receiver.check_sat_with(&Not(Box::new(expected.clone())), loc), SmtResult::Unsat);
+    receiver.rollback_transaction(tx);
+    assert_eq!(receiver.check_sat_with(&Not(Box::new(expected)), loc), SmtResult::Sat);
+}
+
+#[test]
+fn imported_error_leaves_share_remapped_payload_with_separate_guards() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let choice = solver.declare_const(Ty::Bool, loc);
+    let root = solver.start_transaction();
+    let owner = solver.new_logical_arm(None);
+    let payload = Arc::new(Event::Branch { address: Val::I64(17) });
+    let leaves = [Var(choice), Not(Box::new(Var(choice)))].map(|guard| {
+        let item = ArmSuffixEvent {
+            event: payload.clone(),
+            guard: Some(guard.clone()),
+            cycle: false,
+            register_read_occurrence: None,
+        };
+        let mut reads = Vec::new();
+        let (point, _) = solver.freeze_imported_error(owner, [item], [guard.clone()], &mut reads);
+        assert!(reads.is_empty());
+        (point, guard)
+    });
+    solver.rollback_transaction(root);
+    for (point, guard) in leaves {
+        let trace = point.trace().as_ref().unwrap();
+        let (read, condition) =
+            trace.events_with_guards_rev().find(|(e, _)| matches!(e, Event::Branch { .. })).unwrap();
+        assert_eq!(condition, Some(&guard));
+        assert!(std::ptr::eq(read, payload.as_ref()), "同一远端事件经重命名后应由所有错误叶共享");
+    }
+}
+
+#[test]
+fn imported_slice_keeps_event_shared_with_frozen_error_leaf() {
+    configure_tastic(Tactic::Qfaufbv);
+    let worker_ctx = Context::new(Config::new());
+    let mut worker = Solver::<B64>::new(&worker_ctx);
+    let tx = worker.start_transaction();
+    let arm = worker.new_logical_arm(None);
+    worker.with_logical_arm(arm, |worker| worker.add_event(Event::Branch { address: Val::I64(42) }));
+    let leaf = worker.with_logical_arm(arm, |worker| worker.arm_error_snapshot(arm).0);
+    let suffix = worker.export_slice_suffix();
+    worker.rollback_transaction(tx);
+
+    let ctx = Context::new(Config::new());
+    let mut receiver = Solver::new(&ctx);
+    let root = receiver.start_transaction();
+    let owner = receiver.new_logical_arm(None);
+    receiver.import_slice_suffix(owner, suffix);
+    let source = leaf.trace().as_ref().as_ref().unwrap().local_events().next().unwrap();
+    assert!(std::ptr::eq(source, receiver.transaction_events[0].as_ref()), "主迹应复用错误叶已持有的事件");
+    receiver.rollback_transaction(root);
+    assert!(matches!(source, Event::Branch { address: Val::I64(42) }));
 }

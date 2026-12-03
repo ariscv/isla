@@ -123,7 +123,9 @@ fn buffer_error<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         if !defer_writes {
             publish_register_writes(&mut failed, shared, solver);
         }
-        let (checkpoint, memory_guards) = solver.arm_error_snapshot(owner);
+        let mut reads = Vec::new();
+        let remote = failed.region_execution.as_ref().is_some_and(|execution| execution.remote_cancel.is_some());
+        let (checkpoint, memory_guards) = solver.freeze_arm_error(owner, remote.then_some(&mut reads));
         failed.arm_error = Some((error.clone(), false));
         failed.arm_error_memory_guards = memory_guards.into();
         failed.speculation_mode = SpeculationMode::Off;
@@ -133,6 +135,7 @@ fn buffer_error<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         failed.capture_path_smt_stats();
         let mut frame = freeze_frame(&failed);
         frame.arm_error_slice = slice;
+        frame.arm_error_reads = reads;
         sink.submit_consumer_error(Task {
             id: task_id,
             fraction: fraction.clone(),

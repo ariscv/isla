@@ -109,7 +109,20 @@ pub(super) fn try_join_after_last_use<'ir, 'task, B: BV>(
     let tx = solver.start_transaction();
     let advance_tx = solver.start_transaction();
     let advanced = advance_region_arm(
-        tid, task_id, fraction, timeout, stop, &errors, &mut arm, state, shared, solver, true, advance_tx, info,
+        tid,
+        task_id,
+        fraction,
+        timeout,
+        stop,
+        &errors,
+        &mut arm,
+        state,
+        shared,
+        solver,
+        true,
+        &[],
+        advance_tx,
+        info,
     );
     let result = advanced.and_then(|alive| {
         let mut reached = if !alive {

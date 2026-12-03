@@ -210,6 +210,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         solver.trace.checkpoints = point.num;
         solver.trace.tail = point.trace;
         solver.next_var = point.next_var;
+        solver.arm_entry_end = point.next_var;
         solver.cycles = point.cycles;
         solver.arm_body_enums = Some(Vec::new());
         (solver, self.marks.len() - common)
@@ -218,6 +219,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
     pub(crate) fn finish(&mut self) {
         let solver = &mut self.solver;
         assert!(solver.savepoints.is_empty() && solver.declaration_undo.is_empty());
+        solver.arm_entry_end = 0;
         for name in solver.arm_body_enums.take().expect("必须先恢复入口") {
             solver.enums.enums.remove(&name).unwrap().dec_refs(solver.ctx.z3_ctx);
         }

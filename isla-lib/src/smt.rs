@@ -318,12 +318,13 @@ impl fmt::Debug for EnumMember {
 }
 mod dump;
 mod error_snapshot;
+pub(crate) use error_snapshot::event_allocation_bytes;
 mod logical_arm;
 mod proof_budget;
 mod transaction;
 mod witness;
 mod witness_shadow;
-pub(crate) use logical_arm::LogicalArm;
+pub(crate) use logical_arm::{LogicalArm, SliceSuffix};
 pub use transaction::SolverTransaction;
 use transaction::{DeclarationUndo, SolverSavepoint};
 pub use witness::{sample_witness_seed, WitnessRandomization};
@@ -726,7 +727,7 @@ pub enum Event<B> {
 #[derive(Clone, Debug)]
 pub(crate) struct ArmSuffixEvent<B> {
     pub(crate) guard: Option<Exp<Sym>>,
-    pub(crate) event: Event<B>,
+    pub(crate) event: Arc<Event<B>>,
     pub(crate) register_read_occurrence: Option<usize>,
     pub(crate) cycle: bool,
 }
@@ -1525,9 +1526,8 @@ static PUSH_ITE_BV: &[u8] = b"push_ite_bv\0";
 static BV_LE_EXTRA: &[u8] = b"bv_le_extra\0";
 static BV_SORT_AC: &[u8] = b"bv_sort_ac\0";
 
-#[cfg(test)]
 thread_local! {
-    static AST_SIMPLIFY_CALLS: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static AST_SIMPLIFY_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 impl<'ctx> Ast<'ctx> {
@@ -1546,7 +1546,6 @@ impl<'ctx> Ast<'ctx> {
 
     // false 表示当前探索已停止。只有完整结果才能替换输入。
     fn simplify_native(&mut self) -> bool {
-        #[cfg(test)]
         AST_SIMPLIFY_CALLS.set(AST_SIMPLIFY_CALLS.get() + 1);
         let cost_scope =
             crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Simplify);
@@ -2318,6 +2317,8 @@ pub struct Solver<'ctx, B> {
     replay_assertions: Option<Vec<Ast<'ctx>>>,
     // B 入口的可变断言后缀，在查询时与正文缓冲一起送入 Z3。
     arm_entry_assumptions: Vec<Ast<'ctx>>,
+    /// 臂入口重放的符号范围为 0..arm_entry_end。该范围之外的绑定保留片内的消费次序。
+    arm_entry_end: u32,
     replaying_arm_entry: bool,
     arm_body_enums: Option<Vec<Name>>,
     transaction_events: Vec<Arc<Event<B>>>,
@@ -3233,6 +3234,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 declaration_undo: Vec::new(),
                 replay_assertions: None,
                 arm_entry_assumptions: Vec::new(),
+                arm_entry_end: 0,
                 replaying_arm_entry: false,
                 arm_body_enums: None,
                 transaction_events: Vec::new(),
@@ -3739,7 +3741,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 冻结跨段携带的非原子标量。断言的右侧仍供投影和重放读取。
     pub(crate) fn abbreviate_value(&mut self, source: Sym, info: SourceLoc) -> Option<Sym> {
-        let ast = self.decls[&source].current_ast();
+        // 入口重放保存的是原始表达式；片内新建的绑定沿用串行边界处的当前 AST。
+        let binding = &self.decls[&source];
+        let ast = if source.id < self.arm_entry_end { binding.ast() } else { binding.current_ast() };
         let z3 = self.ctx.z3_ctx;
         if unsafe { !Z3_is_app(z3, ast.z3_ast) || Z3_get_app_num_args(z3, Z3_to_app(z3, ast.z3_ast)) == 0 } {
             return None;
@@ -3925,19 +3929,32 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             | Event::MarkReg { .. }
             | Event::Assume(_) => (),
         }
+        if !self.savepoints.is_empty() {
+            self.add_buffered_event(Arc::new(event));
+            return;
+        }
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
             crate::executor::stats::region_cost::Category::EventBuffer,
         );
         let _ = &cost_scope;
         self.add_event_internal(&event);
-        if self.savepoints.is_empty() {
-            if let Some(prefix) = &mut self.finite_prefix {
-                prefix.push(self.trace.checkpoints, self.trace.head.len(), &event, &self.trace, &[]);
-            }
-            self.trace.head.push(event);
-        } else if !matches!(&event, Event::Smt(..))
+        if let Some(prefix) = &mut self.finite_prefix {
+            prefix.push(self.trace.checkpoints, self.trace.head.len(), &event, &self.trace, &[]);
+        }
+        self.trace.head.push(event);
+    }
+
+    /// 在活动事务中重放并保存已经展开执行值的事件。片后缀和错误叶可共同持有它。
+    fn add_buffered_event(&mut self, event: Arc<Event<B>>) {
+        debug_assert!(!self.savepoints.is_empty());
+        let cost_scope = crate::executor::stats::region_cost::Scope::enter(
+            crate::executor::stats::region_cost::Category::EventBuffer,
+        );
+        let _ = &cost_scope;
+        self.add_event_internal(&event);
+        if !matches!(event.as_ref(), Event::Smt(..))
             || !self.transaction_invalid()
-            || matches!(&event, Event::Smt(Def::DefineEnum(..), ..))
+            || matches!(event.as_ref(), Event::Smt(Def::DefineEnum(..), ..))
         {
             if let Some(prefix) = &mut self.finite_prefix {
                 prefix.push(
@@ -3951,7 +3968,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if let Some(footprint) = &mut self.transaction_footprint {
                 footprint.push(&event);
             }
-            self.transaction_events.push(Arc::new(event));
+            self.transaction_events.push(event);
             self.transaction_event_guards.push(None);
             self.logical_arms.record_event();
         } else if let Some(prefix) = &mut self.finite_prefix {
@@ -4077,7 +4094,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub(crate) fn from_arm_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
-        Self::restore_checkpoint(ctx, point, true)
+        let mut solver = Self::restore_checkpoint(ctx, point, true);
+        solver.arm_entry_end = solver.next_var;
+        solver
     }
 
     fn restore_checkpoint(

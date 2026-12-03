@@ -244,7 +244,20 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     let pending = ArmErrorSink::new();
     let advance_tx = solver.start_transaction();
     let result = advance_region_arm(
-        tid, task_id, fraction, timeout, stop, &pending, &mut arm, state, shared, solver, true, advance_tx, info,
+        tid,
+        task_id,
+        fraction,
+        timeout,
+        stop,
+        &pending,
+        &mut arm,
+        state,
+        shared,
+        solver,
+        true,
+        &[],
+        advance_tx,
+        info,
     )
     .and_then(|alive| {
         let mut reached = if !alive {

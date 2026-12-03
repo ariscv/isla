@@ -126,7 +126,7 @@ fn run_b<'ir, B: BV>(
     if state.stopping() {
         return Err(ExecError::ProgramStopped);
     }
-    let ArmJob { cost, checkpoint, options, mut base, pc, guard, task, mut fraction, timeout, info } = job;
+    let ArmJob { slice, cost, checkpoint, options, mut base, pc, guard, task, mut fraction, timeout, info } = job;
     let memory_task = stats::memory_stats::enabled().then(|| stats::memory_stats::begin_task(task.as_usize()));
     let _ = &memory_task;
     base.path_timing.start_active();
@@ -134,7 +134,15 @@ fn run_b<'ir, B: BV>(
     region_arm::observe(state, "context")?;
     let setup = cost.as_ref().map(|_| ArmCpu::start());
     let prefix = Arc::clone(checkpoint.path_cache_parts().2);
+    let entry_address = Arc::as_ptr(&prefix);
     let (solver, visited) = replay.restore(checkpoint);
+    if let Some((index, _)) = slice.filter(|_| diagnostics::detail_enabled()) {
+        let memory = solver.memory_stats();
+        eprintln!(
+            "{}",
+            serde_json::json!({"kind":"loop_slice_replay","index":index,"events":visited,"prefix":format!("{entry_address:p}"),"solver_bytes":memory.bytes,"models":memory.model_caches})
+        );
+    }
     let setup = setup.map_or(Duration::ZERO, |timer| timer.elapsed());
     let body = cost.as_ref().map(|_| ArmCpu::start());
     #[cfg(test)]
@@ -160,9 +168,16 @@ fn run_b<'ir, B: BV>(
         let entry_depth = execution.entry_depth;
         let outer_region = execution.region.clone();
         let owner = solver.new_logical_arm(None);
+        let mut frame = if slice.is_some() {
+            let mut frame = base.clone();
+            frame.region_arm = Some(owner);
+            cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap().arm = Some(owner);
+            frame
+        } else {
+            branch_arm(&base, pc, guard.clone(), owner)
+        };
         let tx = solver.start_transaction_with_guard(Some(guard.clone()));
-        let mut frame = branch_arm(&base, pc, guard.clone(), owner);
-        if frame.execution_limit_state.has_staged_jump_fork() {
+        if slice.is_none() && frame.execution_limit_state.has_staged_jump_fork() {
             cost::make_mut(&mut frame.execution_limit_state).consume_jump_fork(false);
         }
         let result = solver.with_logical_arm(owner, |solver| {
@@ -177,11 +192,20 @@ fn run_b<'ir, B: BV>(
                 state,
                 shared,
                 solver,
-                false,
+                slice.is_some(),
+                &[],
                 tx,
                 info,
             )
         });
+        if let Some((index, _)) = slice.filter(|_| diagnostics::detail_enabled()) {
+            loop_control::observe_slice("advanced", index, tid, state)?;
+            let memory = solver.memory_stats();
+            eprintln!(
+                "{}",
+                serde_json::json!({"kind":"loop_slice_storage","index":index,"events":memory.buffered_event_count,"event_bytes":memory.buffered_events_bytes,"solver_bytes":memory.bytes,"errors":errors.tasks.lock().unwrap().len()})
+            );
+        }
         let dead = match result {
             Ok(live) => !live,
             Err(error @ ExecError::SpeculativeReject { .. }) => {
@@ -195,60 +219,56 @@ fn run_b<'ir, B: BV>(
             }
             Err(e) => return Err(e),
         };
-        if dead {
-            // 死臂没有继续帧，入口帧只携带公共计时和历史。失败点另有自己的冻结帧。
-            frame = base.clone();
-            frame.region_arm = Some(owner);
-        }
         if cancelled.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let Some(outer) = &frame.region_execution else { return Ok(None) };
-        let at_join = frame.backtrace.len() == entry_depth
-            && match outer_region.join {
-                RegionPoint::Instruction(join) => frame.pc == join,
-                RegionPoint::FunctionExit => matches!(frame.instrs.get(frame.pc), Some(Instr::End)),
+        frame.path_timing.pause_active();
+        let timing = frame.path_timing.snapshot();
+        let mut frames = if dead {
+            Vec::new()
+        } else if frame.region_arrivals.is_empty() {
+            vec![frame]
+        } else {
+            std::mem::take(&mut frame.region_arrivals)
+        };
+        for frame in &mut frames {
+            let Some(outer) = &frame.region_execution else { return Ok(None) };
+            let at_join = frame.backtrace.len() == entry_depth
+                && match outer_region.join {
+                    RegionPoint::Instruction(join) => frame.pc == join,
+                    RegionPoint::FunctionExit => matches!(frame.instrs.get(frame.pc), Some(Instr::End)),
+                };
+            let at_join = at_join
+                || (slice.is_some()
+                    && outer
+                        .continuation_pc
+                        .is_some_and(|pause| pause.at(frame.function_name, frame.backtrace.len(), frame.pc)));
+            let returned_to_caller = match (&base.stack_call, &frame.stack_call) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
             };
-        let returned_to_caller = match (&base.stack_call, &frame.stack_call) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if (!dead && !at_join)
-            || !returned_to_caller
-            || !Arc::ptr_eq(&outer.region, &outer_region)
-            || outer.pending_branch.is_some()
-            || !frame.region_arrivals.is_empty()
-            || frame.arm_error.is_some()
-            || frame.pending_retry_operand.is_some()
-            || frame.local_state.expression_retry_operands.is_some()
-        {
-            return Ok(None);
-        }
-        // 所有存活片段必须收束到这一条；其逻辑臂可以与最初分配的 owner 不同。
-        let Some(suffix) = solver.export_arm_suffix(frame.region_arm.expect("到达帧必须有逻辑臂")) else {
-            return Ok(None);
-        };
-        // 枚举 sort 在本 Context 首次声明时还会占用成员编号，应在 A 的命名空间中执行。
-        if suffix.iter().any(|item| matches!(item.event, Event::Smt(smtlib::Def::DefineEnum(..), ..))) {
-            return Ok(None);
-        }
-        if dead {
-            // 死臂可以交付用于认证义务的 SMT 后缀，末尾仍须是排除正常域的 ¬g。
-            if !suffix.split_last().is_some_and(|(closed, prefix)| {
-                prefix.iter().all(|item| matches!(item.event, Event::Smt(..)))
-                    && closed.guard.as_ref() == Some(&guard)
-                    && matches!(&closed.event, Event::Smt(smtlib::Def::Assert(smtlib::Exp::Not(inner)), ..) if **inner == guard)
-            })
+            if !at_join
+                || !returned_to_caller
+                || !Arc::ptr_eq(&outer.region, &outer_region)
+                || outer.pending_branch.is_some()
+                || !region_arm::transferable_entry(frame)
+                || prefix_commit::is_cut(frame)
             {
                 return Ok(None);
             }
+            frame.region_execution.as_mut().unwrap().remote_cancel = None;
+        }
+        let suffix = solver.export_slice_suffix();
+        if dead && !suffix.closes_dead_arm(&guard) {
+            return Ok(None);
+        }
+        if suffix.events.iter().any(|event| matches!(event.as_ref(), Event::Smt(smtlib::Def::DefineEnum(..), ..))) {
+            return Ok(None);
         }
         if !errors.tasks.get_mut().unwrap().iter().all(|task| transferable_error(task, &prefix, start)) {
             return Ok(None);
         }
-        frame.path_timing.pause_active();
-        frame.region_execution.as_mut().unwrap().remote_cancel = None;
         let errors = std::mem::take(errors.tasks.get_mut().unwrap())
             .into_iter()
             .map(|task| ErrorLeaf {
@@ -263,16 +283,19 @@ fn run_b<'ir, B: BV>(
             errors,
             dead,
             region,
-            arm: ArmPath::new(vec![1]),
+            arm: ArmPath::new(vec![slice.map_or(1, |(index, _)| index)]),
             symbols: start..solver.next_join_symbol(),
             scalar_layouts: solver.export_scalar_layouts(start),
             suffix,
+            slice_guard: slice.map(|_| guard.clone()),
             deferred: solver.take_arm_assertions(),
             filtered: solver.take_filtered_model_exceptions(),
-            frame,
+            frames,
+            timing,
         }))
     };
-    let result = if solver.defer_region_checks() { solver.with_deferred_region_queries(run) } else { run(solver) };
+    let deferred = slice.map_or_else(|| solver.defer_region_checks(), |(_, deferred)| deferred);
+    let result = if deferred { solver.with_deferred_region_queries(run) } else { run(solver) };
     let body = body.map(|timer| timer.elapsed());
     let teardown = cost.as_ref().map(|_| ArmCpu::start());
     solver.rollback_transaction(root);
@@ -300,9 +323,8 @@ fn guard_available(guard: &smtlib::Exp<Sym>, start: u32, defined: &HashSet<Sym>)
     available
 }
 
-/// 叶快照只交付入口检查点后的本段。没有读取序号的冻结叶仅接纳每个字段的一次读取。
+/// 叶快照只交付入口检查点后的本段。定义和守卫必须在失败边界以前可用。
 fn transferable_error<B: BV>(task: &Task<B>, prefix: &Arc<Option<crate::smt::Trace<B>>>, start: u32) -> bool {
-    let mut reads = HashSet::new();
     let trace = task.checkpoint.trace().as_ref().expect("错误叶必须有冻结前缀");
     if !Arc::ptr_eq(trace.path_cache_parts().2, prefix) {
         return false;
@@ -325,8 +347,7 @@ fn transferable_error<B: BV>(task: &Task<B>, prefix: &Arc<Option<crate::smt::Tra
             return false;
         }
         match event {
-            Event::ReadReg(reg, field, _) if !reads.insert((*reg, field)) => return false,
-            Event::Smt(smtlib::Def::DefineEnum(..), ..) | Event::WriteMem { .. } => return false,
+            Event::Smt(smtlib::Def::DefineEnum(..), ..) => return false,
             _ => (),
         }
         defined.extend(event.defines());
@@ -336,7 +357,8 @@ fn transferable_error<B: BV>(task: &Task<B>, prefix: &Arc<Option<crate::smt::Tra
 
 /// 在 A 的 B 入口重新投影错误叶。A 更早产生的定义和可复用读取位置必须进入冻结前缀。
 fn import_error<'ir, 'task, B: BV>(
-    leaf: ErrorLeaf<'ir, B>,
+    leaf: &ErrorLeaf<'ir, B>,
+    mapped_events: &mut HashMap<*const Event<B>, Arc<Event<B>>>,
     owner: crate::smt::LogicalArm,
     remap: &SymRemap,
     history_prefix: usize,
@@ -350,43 +372,36 @@ fn import_error<'ir, 'task, B: BV>(
     let condition_count =
         events.iter().take_while(|(e, _)| matches!(e, Event::Smt(smtlib::Def::Assert(_), ..))).count();
     let (conditions, body) = events.split_at(condition_count);
-    let tx = solver.start_transaction();
-    let (checkpoint, memory_guards) = solver.with_logical_arm(owner, |solver| {
-        solver.import_arm_suffix(
-            owner,
-            body.iter().rev().map(|&(event, guard)| ArmSuffixEvent {
-                guard: guard.map(|g| remap.exp(g)),
-                event: remap.event(event),
-                register_read_occurrence: matches!(event, Event::ReadReg(..)).then_some(0),
-                cycle: matches!(event, Event::Cycle),
-            }),
-        );
-        // 本层活动条件位于远端条件之前，均由同一快照入口按实际嵌套次序写出。
-        let scopes: Vec<_> = conditions
-            .iter()
-            .rev()
-            .map(|(event, _)| {
-                let Event::Smt(smtlib::Def::Assert(guard), ..) = event else { unreachable!() };
-                solver.start_transaction_with_guard(Some(remap.exp(guard)))
-            })
-            .collect();
-        let result = solver.arm_error_snapshot(owner);
-        for scope in scopes.into_iter().rev() {
-            solver.rollback_transaction(scope);
-        }
-        result
+    let mut reads = Vec::new();
+    let mut occurrences = leaf.frame.arm_error_reads.iter();
+    let events = body.iter().rev().map(|&(event, guard)| ArmSuffixEvent {
+        guard: guard.map(|g| remap.exp(g)),
+        event: mapped_events.entry(std::ptr::from_ref(event)).or_insert_with(|| Arc::new(remap.event(event))).clone(),
+        register_read_occurrence: if matches!(event, Event::ReadReg(..)) {
+            *occurrences.next().expect("失败前缀必须保存读取序号")
+        } else {
+            None
+        },
+        cycle: matches!(event, Event::Cycle),
     });
-    solver.rollback_transaction(tx);
+    let conditions = conditions.iter().rev().map(|(event, _)| {
+        let Event::Smt(smtlib::Def::Assert(guard), ..) = event else { unreachable!() };
+        remap.exp(guard)
+    });
+    let (checkpoint, memory_guards) = solver.freeze_imported_error(owner, events, conditions, &mut reads);
+    assert!(occurrences.next().is_none());
     let mut frame = unfreeze_frame(&leaf.frame);
     let (error, certified) = frame.arm_error.take().unwrap();
     frame.remap_symbols(remap, history_prefix);
     frame.arm_error = Some((error.remap_symbols(remap), certified));
     frame.arm_error_memory_guards = memory_guards.into();
     let mut frame = freeze_frame(&frame);
-    frame.path_account = leaf.frame.path_account;
+    frame.path_account = leaf.frame.path_account.clone();
+    frame.arm_error_reads = reads;
+    frame.arm_error_slice = leaf.frame.arm_error_slice;
     Task {
         id: leaf.task,
-        fraction: leaf.fraction,
+        fraction: leaf.fraction.clone(),
         state,
         stop_conditions: stop,
         checkpoint,
@@ -445,11 +460,18 @@ pub(in crate::executor) fn execute_job<'ir, B: BV>(
     }
     let prior_smt = RestoreSmt(crate::smt::path_smt_stats());
 
+    let slice = job.slice;
     let result = before_claim.and_then(|()| {
         #[cfg(test)]
         cell.observe_id(state, "claim")?;
         region_arm::observe(state, "worker_claimed")?;
+        if let Some((index, _)) = slice {
+            loop_control::observe_slice("claim", index, tid, state)?;
+        }
         let packet = run_b(job, replay, startup, tid, cell.cancelled.clone(), scheduler, stop, state, shared)?;
+        if let Some((index, _)) = slice {
+            loop_control::observe_slice("ready", index, tid, state)?;
+        }
         region_arm::observe(state, "before_delivery")?;
         Ok(packet)
     });
@@ -457,6 +479,10 @@ pub(in crate::executor) fn execute_job<'ir, B: BV>(
     drop(prior_smt);
     let failed = result.is_err();
     cell.deliver(result);
+    #[cfg(test)]
+    if let Some((index, _)) = slice {
+        loop_control::observe_slice("delivered", index, tid, state).expect("交付后观察点不可失败");
+    }
     cleanup.error = None;
     drop(cleanup);
     region_arm::observe(state, if failed { "failed" } else { "delivered" }).expect("交付后观察点不可失败");
@@ -472,38 +498,72 @@ pub(super) fn with_worker<'ir, B: BV, T>(
     job: ArmJob<'ir, B>,
     local: impl FnOnce(Option<&ArmCell<'ir, B>>) -> Result<T, ExecError>,
 ) -> Result<T, ExecError> {
-    let cell = Arc::new(JoinCell::new());
-    let work =
-        QueuedArm { job, cell: cell.clone(), failure: failure.clone(), parent_attempt: diagnostics::root_attempt() };
-    struct WaitForWorker<'a, T>(&'a JoinCell<T>);
-    impl<T> Drop for WaitForWorker<'_, T> {
+    with_slice_workers(vec![((), slot, job)], scheduler, state, stop, shared, Some(failure), |cells| {
+        local(Some(&cells[0].1))
+    })
+}
+
+pub(super) fn with_slice_workers<'ir, B: BV, T, K>(
+    jobs: Vec<(K, Option<ThreadSlot<'_>>, ArmJob<'ir, B>)>,
+    scheduler: Option<Scheduler<'_, 'ir, B>>,
+    state: &TaskState<B>,
+    stop: Option<&StopConditions>,
+    shared: &SharedState<'ir, B>,
+    failure: Option<ExecError>,
+    local: impl FnOnce(&[(K, Arc<ArmCell<'ir, B>>)]) -> Result<T, ExecError>,
+) -> Result<T, ExecError> {
+    if jobs.is_empty() {
+        return local(&[]);
+    }
+    let failure = failure.expect("派单需要撤回原因");
+    let scheduler = scheduler.expect("调度远端臂必须有任务队列");
+    struct Batch<'a, 'ir, B: BV, K> {
+        cells: Vec<(K, Arc<ArmCell<'ir, B>>)>,
+        scheduler: Scheduler<'a, 'ir, B>,
+        failure: ExecError,
+    }
+    impl<B: BV, K> Drop for Batch<'_, '_, B, K> {
         fn drop(&mut self) {
-            self.0.wait_for_worker();
+            for (_, cell) in &self.cells {
+                cell.cancel(self.failure.clone());
+            }
+            self.scheduler.queue.wake();
+            for (_, cell) in &self.cells {
+                self.scheduler.queue.retire(cell);
+            }
+            for (_, cell) in &self.cells {
+                cell.wait_for_worker();
+            }
         }
     }
     std::thread::scope(|scope| {
-        let _wait = WaitForWorker(&cell);
-        let cleanup = CancelOnDrop { cell: &cell, scheduler, error: Some(failure) };
-        let scheduler = scheduler.expect("调度远端臂必须有任务队列");
-        if let Some(mut slot) = slot {
-            if let Some(work) = scheduler.threads.enqueue_reserved(work, &mut slot) {
-                // 只供直接构造 ForkSink 的定向测试使用。
-                scope.spawn(move || {
-                    let startup = work.job.cost.as_ref().map(|_| ArmCpu::start());
-                    let ctx = arm_context(work.job.options);
-                    let mut replay = ArmReplay::new(&ctx);
-                    let startup = startup.map_or(Duration::ZERO, |timer| timer.elapsed());
-                    execute_job(work, &mut replay, startup, slot.tid, Some(scheduler), state, stop, shared);
-                    drop(slot);
-                });
+        let mut batch = Batch { cells: Vec::with_capacity(jobs.len()), scheduler, failure };
+        for (key, slot, job) in jobs {
+            let cell = Arc::new(JoinCell::new());
+            let work = QueuedArm {
+                job,
+                cell: cell.clone(),
+                failure: batch.failure.clone(),
+                parent_attempt: diagnostics::root_attempt(),
+            };
+            batch.cells.push((key, cell));
+            if let Some(mut slot) = slot {
+                if let Some(work) = scheduler.threads.enqueue_reserved(work, &mut slot) {
+                    // 定向测试直接提供名额，生产队列由既有线程池领取。
+                    scope.spawn(move || {
+                        let startup = work.job.cost.as_ref().map(|_| ArmCpu::start());
+                        let ctx = arm_context(work.job.options);
+                        let mut replay = ArmReplay::new(&ctx);
+                        let startup = startup.map_or(Duration::ZERO, |timer| timer.elapsed());
+                        execute_job(work, &mut replay, startup, slot.tid, Some(scheduler), state, stop, shared);
+                        drop(slot);
+                    });
+                }
+            } else {
+                scheduler.queue.enqueue(work);
             }
-        } else {
-            scheduler.queue.enqueue(work);
         }
-        let result = local(Some(cell.as_ref()));
-        drop(cleanup);
-        scheduler.queue.retire(&cell);
-        result
+        local(&batch.cells)
     })
 }
 
@@ -516,7 +576,50 @@ pub(in crate::executor) fn arm_context(options: (crate::smt::SolverOptions, bool
 pub(super) enum Received<'ir, B> {
     Retry,
     Dead,
-    Arrived(LocalFrame<'ir, B>),
+    Arrived(Vec<LocalFrame<'ir, B>>),
+}
+
+pub(super) fn receive_slice<'ir, 'task, B: BV>(
+    cells: loop_control::SliceCells<'_, 'ir, B>,
+    frame: &mut LocalFrame<'ir, B>,
+    state: &'task TaskState<B>,
+    solver: &mut Solver<B>,
+    sink: &(impl ForkSink<'ir, 'task, B> + ?Sized),
+    tid: usize,
+    stop: Option<&'task StopConditions>,
+    shared: &SharedState<'ir, B>,
+) -> Result<Received<'ir, B>, ExecError> {
+    let Some((entry, cell)) =
+        frame.loop_control_retry.as_ref().and_then(|retry| cells.iter().find(|(entry, _)| retry.same_singleton(entry)))
+    else {
+        return Ok(Received::Retry);
+    };
+    let initial = frame.local_state.clone();
+    let cost =
+        state.execution_limits.as_ref().filter(|limits| limits.parallel.arm_cost_ratio_percent != 0).map(|_| {
+            state.arm_costs.site(frame.function_name, frame.region_execution.as_ref().unwrap().region.branch_pc)
+        });
+    if diagnostics::detail_enabled() {
+        loop_control::observe_slice("join", entry.singleton_index(), tid, state)?;
+    }
+    let result = receive(
+        cell,
+        &initial,
+        &[],
+        frame,
+        state,
+        solver,
+        sink,
+        tid,
+        stop,
+        shared,
+        cost.as_deref(),
+        Some(entry.singleton_index()),
+    )?;
+    if !matches!(result, Received::Retry) {
+        loop_control::observe_slice("import", entry.singleton_index(), tid, state).expect("成功导入后的观察点不可失败");
+    }
+    Ok(result)
 }
 
 pub(super) fn receive<'ir, 'task, B: BV>(
@@ -531,6 +634,7 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     stop: Option<&'task StopConditions>,
     shared: &SharedState<'ir, B>,
     cost: Option<&ArmCost>,
+    slice: Option<usize>,
 ) -> Result<Received<'ir, B>, ExecError> {
     #[cfg(test)]
     cell.observe_id(state, "join")?;
@@ -574,45 +678,63 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     }
     let result = cell.take();
     if let Ok(Some(packet)) = &result {
-        base.path_timing.include_parallel(packet.frame.path_timing.snapshot());
+        base.path_timing.include_parallel(packet.timing);
     }
     base.path_timing.start_active();
     let Some(mut packet) = result? else {
         region_arm::observe(state, "serial_retry")?;
         return Ok(Received::Retry);
     };
-    let import = cost.map(|_| ArmCpu::start());
-    let start = solver.next_join_symbol();
-    let count = packet.symbols.end - packet.symbols.start;
-    let end = start.checked_add(count).expect("区域臂编号溢出");
-    let remap = if count != 0 && start != packet.symbols.start {
-        let remap = region_arm::remap_region_arm_symbols(
-            Sym::from_u32(start),
-            vec![(packet.region.clone(), packet.arm.clone(), packet.symbols.clone().map(Sym::from_u32).collect())],
-        );
-        packet.remap_symbols(&remap, base.region_merge_records.len());
-        remap
-    } else {
-        SymRemap::from_pairs([])
+    let phase = |label| {
+        if diagnostics::detail_enabled() {
+            if let Some(index) = slice {
+                loop_control::observe_slice(label, index, tid, state).expect("导入阶段观察点不可失败");
+            }
+        }
     };
+    phase("take");
+    let import = cost.map(|_| ArmCpu::start());
+    let remap =
+        region_arm::reserve_arm_symbols(solver, packet.region.clone(), packet.arm.clone(), packet.symbols.clone());
+    let identity = SymRemap::default();
     let parent = solver.current_logical_arm();
     let owner = solver.new_logical_arm(parent);
-    solver.reserve_join_symbols(start, end);
-    for leaf in packet.errors {
+    // 源检查点与主事件都存活到重命名结束，缓存中的地址只用于本包内的身份比较。
+    let mut mapped_events = HashMap::new();
+    for leaf in &packet.errors {
         region_arm::observe(state, "imported_error").expect("错误叶观察点不可失败");
         sink.submit_consumer_error(import_error(
             leaf,
+            &mut mapped_events,
             owner,
-            &remap,
+            remap.as_ref().unwrap_or(&identity),
             base.region_merge_records.len(),
             state,
             stop,
             solver,
         ));
     }
-    solver.import_arm_assertions(packet.deferred, &mut packet.suffix);
+    phase("errors");
+    packet.remap_symbols(remap.as_ref(), base.region_merge_records.len(), &mapped_events);
+    if let Some(index) = slice.filter(|_| diagnostics::detail_enabled()) {
+        let mut seen = HashSet::new();
+        let source_bytes: usize = packet.errors.iter().map(|leaf| leaf.checkpoint.estimated_bytes(&mut seen)).sum();
+        let event_bytes: usize = mapped_events.values().map(|event| crate::smt::event_allocation_bytes(event)).sum();
+        let main_shared = packet.suffix.events.iter().filter(|event| Arc::strong_count(event) > 1).count();
+        eprintln!(
+            "{}",
+            serde_json::json!({"kind":"loop_slice_projections","index":index,"source_checkpoint_bytes":source_bytes,
+            "mapped_events":mapped_events.len(),"mapped_event_bytes":event_bytes,"shared_main_events":main_shared})
+        );
+    }
+    drop(mapped_events);
+    drop(packet.errors);
+    phase("renamed");
+    solver.import_suffix_assertions(packet.deferred, packet.suffix.events.iter_mut(), packet.slice_guard);
     solver.import_filtered_model_exceptions(packet.filtered);
-    solver.import_arm_suffix(owner, packet.suffix);
+    phase("assertions");
+    let mapped = solver.import_slice_suffix(owner, packet.suffix);
+    phase("events");
     if packet.dead {
         solver.discard_logical_arm_effects(owner);
         if let (Some(cost), Some(timer)) = (cost, import) {
@@ -622,14 +744,22 @@ pub(super) fn receive<'ir, 'task, B: BV>(
         return Ok(Received::Dead);
     }
     solver.import_scalar_layouts(packet.scalar_layouts);
-    packet.frame.region_execution.as_mut().unwrap().remote_cancel =
-        base.region_execution.as_ref().unwrap().remote_cancel.clone();
-    packet.frame.region_arm = Some(owner);
-    packet.frame.path_timing = base.path_timing.clone();
-    promote_initials(base, &packet.frame, solver);
+    for frame in &mut packet.frames {
+        frame.region_execution.as_mut().unwrap().remote_cancel =
+            base.region_execution.as_ref().unwrap().remote_cancel.clone();
+        let arm = mapped.get(frame.region_arm.expect("到达帧必须有逻辑臂"));
+        frame.region_arm = Some(arm);
+        crate::executor::stats::region_cost::make_mut(&mut frame.local_state)
+            .speculative_access
+            .as_mut()
+            .unwrap()
+            .arm = Some(arm);
+        frame.path_timing = base.path_timing.clone();
+        promote_initials(base, frame, solver);
+    }
     if let (Some(cost), Some(timer)) = (cost, import) {
         ArmCost::sample(&cost.import, timer.elapsed());
     }
     region_arm::observe(state, "imported")?;
-    Ok(Received::Arrived(packet.frame))
+    Ok(Received::Arrived(packet.frames))
 }
