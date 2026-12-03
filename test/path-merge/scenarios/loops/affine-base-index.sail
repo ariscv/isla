@@ -4,8 +4,6 @@
 // inputs = { path_n = 1 }
 // observe = "C0"
 // registers = ["C1", "C2", "C3", "C4", "C5", "C6", "C7"]
-// expect_paths_unmerged = 1
-// expect_paths_merged = 1
 // must_merge = "两组槽号对应的执行路径在出口汇合。"
 // expected_outcomes = [
 //   { input = [0], values = { C0 = "#x00", C1 = "#x01", C2 = "#x02", C3 = "#x03", C4 = "#x14", C5 = "#x15", C6 = "#x16", C7 = "#x17" }, accesses = [] },

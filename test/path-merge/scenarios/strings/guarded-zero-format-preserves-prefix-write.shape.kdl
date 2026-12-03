@@ -2,9 +2,9 @@ shape guarded-zero-format-preserves-prefix-write
 observe out_value prefix_value
 
 mode off {
-    fork choose-a-b0 at="prop:38" {
+    fork choose-a-b0 at="prop:36" {
         arm "(= path_a #b0)" {
-            fork choose-b-b0 at="prop:39" {
+            fork choose-b-b0 at="prop:37" {
                 arm "(= path_b #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_a #b0) (= path_b #b0))"
@@ -35,17 +35,17 @@ mode off {
 }
 
 mode merged {
-    fork choose-a-b0 at="prop:38" {
+    fork choose-a-b0 at="prop:36" {
         arm "(= path_a #b0)" {
-            fork choose-b-b0 at="prop:39" {
+            fork choose-b-b0 at="prop:37" {
                 arm "(= path_b #b0)"
                 arm "(= path_b #b1)"
             }
-            join resume-probe-join-inner at="prop:40"
+            join resume-probe-join-inner at="prop:38"
         }
         arm "(= path_a #b1)"
     }
-    join resume-check-result-a at="prop:49"
+    join resume-check-result-a at="prop:47"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

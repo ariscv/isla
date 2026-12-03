@@ -3,8 +3,6 @@
 // # 推演进入不返回的调用前触发 RegionEscaped。合并区域应将 halt 的退出单独交付。
 // intent = "x=1 调用 halt 后退出，只有 x=0 正常到达公共尾段。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 1
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "RegionEscaped", count = 0 }, { reason = "Exit", count = 0 }]
 // expect_root_rejections = 0
 // expected_outcomes = [

@@ -2,8 +2,6 @@
 // title = "读回相同具体整数"
 // intent = "两臂均取整数 3，截取低三位均为 011。关闭合并时两臂各进入一次续接，汇合后只进入一次。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "两臂的整数均为 3。"
 // status = "ready"
 // expected_outcomes = [

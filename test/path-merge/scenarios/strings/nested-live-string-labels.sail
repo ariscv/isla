@@ -2,8 +2,6 @@
 // title = "四层分支的字符串汇合后共用续接"
 // intent = "四层分支产生 p 或 q 及对应的位向量，汇合后只调用一次 finish。"
 // inputs = { path_d = 1, path_a = 1, path_b = 1, path_c = 1 }
-// expect_paths_unmerged = 5
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0, 0, 0, 0], values = { out_value = "#b000" }, accesses = [] },
 //   { input = [0, 0, 0, 1], values = { out_value = "#b010" }, accesses = [] },

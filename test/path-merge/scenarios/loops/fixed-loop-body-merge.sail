@@ -2,8 +2,6 @@
 // title = "常量四轮循环，每轮内的分支照常汇合"
 // intent = "次数写死的循环等价于展开，每轮按输入位决定是否加一，轮内菱形逐轮汇合。"
 // inputs = { path_x = 4 }
-// expect_paths_unmerged = 16
-// expect_paths_merged = 1
 // symbolic_loop_decisions = 0
 // loop_entries = [{ function = "count_ones", arg = 0, values = ["symbolic"] }]
 // must_merge = "循环变量 i 始终为具体值；每轮的加一与不加汇合为数据差异，最终一条路径。"

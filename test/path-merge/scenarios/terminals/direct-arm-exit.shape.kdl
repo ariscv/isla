@@ -2,7 +2,7 @@ shape direct-arm-exit
 observe out_value
 
 mode off {
-    fork choose-x-b1 at="prop:33" {
+    fork choose-x-b1 at="prop:31" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(= path_x #b1)" {
-            leaf finish-x-b1 at="prop:33" kind="exit" {
+            leaf finish-x-b1 at="prop:31" kind="exit" {
                 guard "(= path_x #b1)"
                 reg out_value "#x00"
             }
@@ -20,7 +20,7 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b1 at="prop:33" {
+    fork choose-x-b1 at="prop:31" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -29,7 +29,7 @@ mode merged {
             }
         }
         arm "(= path_x #b1)" {
-            leaf finish-x-b1 at="prop:33" kind="exit" {
+            leaf finish-x-b1 at="prop:31" kind="exit" {
                 guard "(= path_x #b1)"
                 reg out_value "#x00"
             }
@@ -38,21 +38,21 @@ mode merged {
 }
 
 mode merged profile="long" {
-    fork choose-x-b1 at="prop:33" {
+    fork choose-x-b1 at="prop:31" {
         arm "(= path_x #b0)" {
-            fork choose-finish-x at="prop:34" {
+            fork choose-finish-x at="prop:32" {
                 arm "false"
                 arm "true"
             }
         }
         arm "(= path_x #b1)" {
-            leaf finish-x-b1 at="prop:33" kind="exit" {
+            leaf finish-x-b1 at="prop:31" kind="exit" {
                 guard "(= path_x #b1)"
                 reg out_value "#x00"
             }
         }
     }
-    join resume-finish-x at="prop:34"
+    join resume-finish-x at="prop:32"
     leaf done at="prop:end" kind="normal" {
         guard "(= path_x #b0)"
         return "true"

@@ -2,11 +2,11 @@ shape loop-early-exit-late-write
 observe out_value
 
 mode off {
-    fork choose-x-i at="walk:36" {
+    fork choose-x-i at="walk:34" {
         arm "(or (= path_x #b000) (= path_x #b010) (= path_x #b100) (= path_x #b110))" {
-            fork choose-x-i at="walk:36" {
+            fork choose-x-i at="walk:34" {
                 arm "(or (= path_x #b000) (= path_x #b100))" {
-                    fork choose-x-i at="walk:36" {
+                    fork choose-x-i at="walk:34" {
                         arm "(= path_x #b000)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(= path_x #b000)"
@@ -49,11 +49,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-i at="walk:36" {
+    fork choose-x-i at="walk:34" {
         arm "(or (= path_x #b000) (= path_x #b010) (= path_x #b100) (= path_x #b110))" {
-            fork choose-x-i at="walk:36" {
+            fork choose-x-i at="walk:34" {
                 arm "(or (= path_x #b000) (= path_x #b100))" {
-                    fork choose-x-i at="walk:36" {
+                    fork choose-x-i at="walk:34" {
                         arm "(= path_x #b000)"
                         arm "(= path_x #b100)" {
                             ret walk-ret-1 at="walk:#1"

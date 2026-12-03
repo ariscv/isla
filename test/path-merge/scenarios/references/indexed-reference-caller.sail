@@ -2,8 +2,6 @@
 // title = "按下标选择引用后只进入一次读者"
 // intent = "下标决定传给 read_selected 的寄存器引用。两个下标共用函数入口，每个输入只读取选中的寄存器。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // join_probes = [
 //   { probe = "read_selected", off = [[[1, 0]], [[1, 1]]], merged = [[[1, 0], [1, 1]]] },
 //   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },

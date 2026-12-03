@@ -3,11 +3,9 @@
 // title = "改变五片段到达次序后守卫分组一致"
 // intent = "正序与逆序都保留 x=0、1、2、3 和 4 至 7 的五种来源。合并后一次标签投影得到 0、1、0、1、2。"
 // inputs = { path_x = 3 }
-// expect_paths_unmerged = 5
-// expect_paths_merged = 1
 // must_merge = "五个叶子的 a、b、c 可按原输入选择。所有八个输入覆盖同一条路径，字符串比较仍能区分三个值。"
 // status = "ready"
-// reason = "固定树的全排列由 Rust 的 region_join_plan_d8_five_leaves_in_stack_and_fifo_order 覆盖。本例逐输入核对真实 Sail 路径。"
+// # Rust 测试 region_join_plan_d8_five_leaves_in_stack_and_fifo_order 覆盖固定树的全排列。
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b00" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b01" }, accesses = [] },

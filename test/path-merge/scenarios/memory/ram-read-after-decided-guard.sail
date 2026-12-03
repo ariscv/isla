@@ -4,8 +4,6 @@
 // intent = "输入低位独立选择成功或失败，高位选择成功时的写入数据。调用方按 Ok 标签进入成功臂后，读回同一地址并记录返回负载。读回值定义应收回已经确定的成功选择；高位仍能选择两种数据。两个成功出口与失败出口共用后态写回。"
 // inputs = { path_x = 2 }
 // registers = ["out_payload"]
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // decided_read_ite_refs = 0
 // read_data_ite = { input = "path_x", bit = 1, address = "0x3000", bytes = 1, zero = "#x11", one = "#x22" }
 // must_merge = "step 的三种出口在函数出口合并；调用方两臂再合并。"

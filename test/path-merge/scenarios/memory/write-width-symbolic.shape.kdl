@@ -2,7 +2,7 @@ shape write-width-symbolic
 observe out_value
 
 mode off {
-    fork choose-x-b1 at="prop:37" {
+    fork choose-x-b1 at="prop:35" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(= path_x #b1)" {
-            fork choose-width-y at="prop:38" {
+            fork choose-width-y at="prop:36" {
                 arm "(= path_y #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_x #b1) (= path_y #b0))"
@@ -32,27 +32,27 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b1 at="prop:37" {
+    fork choose-x-b1 at="prop:35" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)" {
-            fork choose-width-y at="prop:38" {
+            fork choose-width-y at="prop:36" {
                 arm "(= path_y #b0)"
                 arm "(= path_y #b1)"
             }
-            join resume-width-y at="prop:38"
-            fork choose-data-xb2a1 at="prop:39" {
+            join resume-width-y at="prop:36"
+            fork choose-data-xb2a1 at="prop:37" {
                 arm "(= path_y #b0)"
                 arm "(= path_y #b1)"
             }
-            join resume-data-xb2a1 at="prop:39"
-            fork choose-store-x0000000000001000 at="prop:40" {
+            join resume-data-xb2a1 at="prop:37"
+            fork choose-store-x0000000000001000 at="prop:38" {
                 arm "(= path_y #b0)"
                 arm "(= path_y #b1)"
             }
-            join resume-store-x0000000000001000 at="prop:40"
+            join resume-store-x0000000000001000 at="prop:38"
         }
     }
-    join resume-finish-sail-zero-extend at="prop:43"
+    join resume-finish-sail-zero-extend at="prop:41"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

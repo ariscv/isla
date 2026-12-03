@@ -2,9 +2,9 @@ shape nested-diamond
 observe out_value
 
 mode off {
-    fork choose-result-value-x at="prop:38" {
+    fork choose-result-value-x at="prop:36" {
         arm "(= path_x #b0)" {
-            fork choose-value-y at="prop:39" {
+            fork choose-value-y at="prop:37" {
                 arm "(= path_y #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_x #b0) (= path_y #b0))"
@@ -22,7 +22,7 @@ mode off {
             }
         }
         arm "(= path_x #b1)" {
-            fork choose-value-y-2 at="prop:43" {
+            fork choose-value-y-2 at="prop:41" {
                 arm "(= path_y #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_x #b1) (= path_y #b0))"
@@ -43,23 +43,23 @@ mode off {
 }
 
 mode merged {
-    fork choose-result-value-x at="prop:38" {
+    fork choose-result-value-x at="prop:36" {
         arm "(= path_x #b0)" {
-            fork choose-value-y at="prop:39" {
+            fork choose-value-y at="prop:37" {
                 arm "(= path_y #b0)"
                 arm "(= path_y #b1)"
             }
-            join resume-probe-join-left at="prop:40"
+            join resume-probe-join-left at="prop:38"
         }
         arm "(= path_x #b1)" {
-            fork choose-value-y-2 at="prop:43" {
+            fork choose-value-y-2 at="prop:41" {
                 arm "(= path_y #b0)"
                 arm "(= path_y #b1)"
             }
-            join resume-probe-join-right at="prop:44"
+            join resume-probe-join-right at="prop:42"
         }
     }
-    join resume-write-result-value-result-value at="prop:47"
+    join resume-write-result-value-result-value at="prop:45"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

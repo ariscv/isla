@@ -2,9 +2,9 @@ shape inner-join-format-literal-zero
 observe out_value
 
 mode off {
-    fork choose-value-x at="prop:34" {
+    fork choose-value-x at="prop:32" {
         arm "(= path_x #b0)" {
-            fork choose-r-y at="prop:35" {
+            fork choose-r-y at="prop:33" {
                 arm "(= path_y #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_x #b0) (= path_y #b0))"
@@ -32,17 +32,17 @@ mode off {
 }
 
 mode merged {
-    fork choose-value-x at="prop:34" {
+    fork choose-value-x at="prop:32" {
         arm "(= path_x #b0)" {
-            fork choose-r-y at="prop:35" {
+            fork choose-r-y at="prop:33" {
                 arm "(= path_y #b0)"
                 arm "(= path_y #b1)"
             }
-            join resume-text-bits-str at="prop:36"
+            join resume-text-bits-str at="prop:34"
         }
         arm "(= path_x #b1)"
     }
-    join resume-finish-value at="prop:39"
+    join resume-finish-value at="prop:37"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

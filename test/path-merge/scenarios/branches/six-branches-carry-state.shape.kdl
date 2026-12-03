@@ -2,17 +2,17 @@ shape six-branches-carry-state
 observe out_value R S
 
 mode off {
-    fork choose-x-acc at="prop:177" {
+    fork choose-x-acc at="prop:175" {
         arm "(or (= path_x #b000000) (= path_x #b000010) (= path_x #b000100) (= path_x #b000110) (= path_x #b001000) (= path_x #b001010) (= path_x #b001100) (= path_x #b001110) (= path_x #b010000) (= path_x #b010010) (= path_x #b010100) (= path_x #b010110) (= path_x #b011000) (= path_x #b011010) (= path_x #b011100) (= path_x #b011110) (= path_x #b100000) (= path_x #b100010) (= path_x #b100100) (= path_x #b100110) (= path_x #b101000) (= path_x #b101010) (= path_x #b101100) (= path_x #b101110) (= path_x #b110000) (= path_x #b110010) (= path_x #b110100) (= path_x #b110110) (= path_x #b111000) (= path_x #b111010) (= path_x #b111100) (= path_x #b111110))" {
-            fork choose-x-acc-2 at="prop:179" {
+            fork choose-x-acc-2 at="prop:177" {
                 arm "(or (= path_x #b000000) (= path_x #b000100) (= path_x #b001000) (= path_x #b001100) (= path_x #b010000) (= path_x #b010100) (= path_x #b011000) (= path_x #b011100) (= path_x #b100000) (= path_x #b100100) (= path_x #b101000) (= path_x #b101100) (= path_x #b110000) (= path_x #b110100) (= path_x #b111000) (= path_x #b111100))" {
-                    fork choose-x-acc-3 at="prop:181" {
+                    fork choose-x-acc-3 at="prop:179" {
                         arm "(or (= path_x #b000000) (= path_x #b001000) (= path_x #b010000) (= path_x #b011000) (= path_x #b100000) (= path_x #b101000) (= path_x #b110000) (= path_x #b111000))" {
-                            fork choose-x-r at="prop:183" {
+                            fork choose-x-r at="prop:181" {
                                 arm "(or (= path_x #b000000) (= path_x #b010000) (= path_x #b100000) (= path_x #b110000))" {
-                                    fork choose-x-acc-4 at="prop:185" {
+                                    fork choose-x-acc-4 at="prop:183" {
                                         arm "(or (= path_x #b000000) (= path_x #b100000))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b000000)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b000000)"
@@ -34,7 +34,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b010000) (= path_x #b110000))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b010000)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b010000)"
@@ -58,9 +58,9 @@ mode off {
                                     }
                                 }
                                 arm "(or (= path_x #b001000) (= path_x #b011000) (= path_x #b101000) (= path_x #b111000))" {
-                                    fork choose-x-acc-4 at="prop:185" {
+                                    fork choose-x-acc-4 at="prop:183" {
                                         arm "(or (= path_x #b001000) (= path_x #b101000))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b001000)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b001000)"
@@ -82,7 +82,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b011000) (= path_x #b111000))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b011000)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b011000)"
@@ -108,11 +108,11 @@ mode off {
                             }
                         }
                         arm "(or (= path_x #b000100) (= path_x #b001100) (= path_x #b010100) (= path_x #b011100) (= path_x #b100100) (= path_x #b101100) (= path_x #b110100) (= path_x #b111100))" {
-                            fork choose-x-r at="prop:183" {
+                            fork choose-x-r at="prop:181" {
                                 arm "(or (= path_x #b000100) (= path_x #b010100) (= path_x #b100100) (= path_x #b110100))" {
-                                    fork choose-x-acc-4 at="prop:185" {
+                                    fork choose-x-acc-4 at="prop:183" {
                                         arm "(or (= path_x #b000100) (= path_x #b100100))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b000100)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b000100)"
@@ -134,7 +134,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b010100) (= path_x #b110100))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b010100)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b010100)"
@@ -158,9 +158,9 @@ mode off {
                                     }
                                 }
                                 arm "(or (= path_x #b001100) (= path_x #b011100) (= path_x #b101100) (= path_x #b111100))" {
-                                    fork choose-x-acc-4 at="prop:185" {
+                                    fork choose-x-acc-4 at="prop:183" {
                                         arm "(or (= path_x #b001100) (= path_x #b101100))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b001100)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b001100)"
@@ -182,7 +182,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b011100) (= path_x #b111100))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b011100)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b011100)"
@@ -210,13 +210,13 @@ mode off {
                     }
                 }
                 arm "(or (= path_x #b000010) (= path_x #b000110) (= path_x #b001010) (= path_x #b001110) (= path_x #b010010) (= path_x #b010110) (= path_x #b011010) (= path_x #b011110) (= path_x #b100010) (= path_x #b100110) (= path_x #b101010) (= path_x #b101110) (= path_x #b110010) (= path_x #b110110) (= path_x #b111010) (= path_x #b111110))" {
-                    fork choose-x-acc-3 at="prop:181" {
+                    fork choose-x-acc-3 at="prop:179" {
                         arm "(or (= path_x #b000010) (= path_x #b001010) (= path_x #b010010) (= path_x #b011010) (= path_x #b100010) (= path_x #b101010) (= path_x #b110010) (= path_x #b111010))" {
-                            fork choose-x-r at="prop:183" {
+                            fork choose-x-r at="prop:181" {
                                 arm "(or (= path_x #b000010) (= path_x #b010010) (= path_x #b100010) (= path_x #b110010))" {
-                                    fork choose-x-acc-4 at="prop:185" {
+                                    fork choose-x-acc-4 at="prop:183" {
                                         arm "(or (= path_x #b000010) (= path_x #b100010))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b000010)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b000010)"
@@ -238,7 +238,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b010010) (= path_x #b110010))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b010010)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b010010)"
@@ -262,9 +262,9 @@ mode off {
                                     }
                                 }
                                 arm "(or (= path_x #b001010) (= path_x #b011010) (= path_x #b101010) (= path_x #b111010))" {
-                                    fork choose-x-acc-4 at="prop:185" {
+                                    fork choose-x-acc-4 at="prop:183" {
                                         arm "(or (= path_x #b001010) (= path_x #b101010))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b001010)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b001010)"
@@ -286,7 +286,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b011010) (= path_x #b111010))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b011010)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b011010)"
@@ -312,11 +312,11 @@ mode off {
                             }
                         }
                         arm "(or (= path_x #b000110) (= path_x #b001110) (= path_x #b010110) (= path_x #b011110) (= path_x #b100110) (= path_x #b101110) (= path_x #b110110) (= path_x #b111110))" {
-                            fork choose-x-r at="prop:183" {
+                            fork choose-x-r at="prop:181" {
                                 arm "(or (= path_x #b000110) (= path_x #b010110) (= path_x #b100110) (= path_x #b110110))" {
-                                    fork choose-x-acc-4 at="prop:185" {
+                                    fork choose-x-acc-4 at="prop:183" {
                                         arm "(or (= path_x #b000110) (= path_x #b100110))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b000110)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b000110)"
@@ -338,7 +338,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b010110) (= path_x #b110110))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b010110)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b010110)"
@@ -362,9 +362,9 @@ mode off {
                                     }
                                 }
                                 arm "(or (= path_x #b001110) (= path_x #b011110) (= path_x #b101110) (= path_x #b111110))" {
-                                    fork choose-x-acc-4 at="prop:185" {
+                                    fork choose-x-acc-4 at="prop:183" {
                                         arm "(or (= path_x #b001110) (= path_x #b101110))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b001110)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b001110)"
@@ -386,7 +386,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b011110) (= path_x #b111110))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b011110)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b011110)"
@@ -416,15 +416,15 @@ mode off {
             }
         }
         arm "(or (= path_x #b000001) (= path_x #b000011) (= path_x #b000101) (= path_x #b000111) (= path_x #b001001) (= path_x #b001011) (= path_x #b001101) (= path_x #b001111) (= path_x #b010001) (= path_x #b010011) (= path_x #b010101) (= path_x #b010111) (= path_x #b011001) (= path_x #b011011) (= path_x #b011101) (= path_x #b011111) (= path_x #b100001) (= path_x #b100011) (= path_x #b100101) (= path_x #b100111) (= path_x #b101001) (= path_x #b101011) (= path_x #b101101) (= path_x #b101111) (= path_x #b110001) (= path_x #b110011) (= path_x #b110101) (= path_x #b110111) (= path_x #b111001) (= path_x #b111011) (= path_x #b111101) (= path_x #b111111))" {
-            fork choose-x-acc-2 at="prop:179" {
+            fork choose-x-acc-2 at="prop:177" {
                 arm "(or (= path_x #b000001) (= path_x #b000101) (= path_x #b001001) (= path_x #b001101) (= path_x #b010001) (= path_x #b010101) (= path_x #b011001) (= path_x #b011101) (= path_x #b100001) (= path_x #b100101) (= path_x #b101001) (= path_x #b101101) (= path_x #b110001) (= path_x #b110101) (= path_x #b111001) (= path_x #b111101))" {
-                    fork choose-x-acc-3 at="prop:181" {
+                    fork choose-x-acc-3 at="prop:179" {
                         arm "(or (= path_x #b000001) (= path_x #b001001) (= path_x #b010001) (= path_x #b011001) (= path_x #b100001) (= path_x #b101001) (= path_x #b110001) (= path_x #b111001))" {
-                            fork choose-x-r at="prop:183" {
+                            fork choose-x-r at="prop:181" {
                                 arm "(or (= path_x #b000001) (= path_x #b010001) (= path_x #b100001) (= path_x #b110001))" {
-                                    fork choose-x-acc-4 at="prop:185" {
+                                    fork choose-x-acc-4 at="prop:183" {
                                         arm "(or (= path_x #b000001) (= path_x #b100001))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b000001)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b000001)"
@@ -446,7 +446,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b010001) (= path_x #b110001))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b010001)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b010001)"
@@ -470,9 +470,9 @@ mode off {
                                     }
                                 }
                                 arm "(or (= path_x #b001001) (= path_x #b011001) (= path_x #b101001) (= path_x #b111001))" {
-                                    fork choose-x-acc-4 at="prop:185" {
+                                    fork choose-x-acc-4 at="prop:183" {
                                         arm "(or (= path_x #b001001) (= path_x #b101001))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b001001)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b001001)"
@@ -494,7 +494,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b011001) (= path_x #b111001))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b011001)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b011001)"
@@ -520,11 +520,11 @@ mode off {
                             }
                         }
                         arm "(or (= path_x #b000101) (= path_x #b001101) (= path_x #b010101) (= path_x #b011101) (= path_x #b100101) (= path_x #b101101) (= path_x #b110101) (= path_x #b111101))" {
-                            fork choose-x-r at="prop:183" {
+                            fork choose-x-r at="prop:181" {
                                 arm "(or (= path_x #b000101) (= path_x #b010101) (= path_x #b100101) (= path_x #b110101))" {
-                                    fork choose-x-acc-4 at="prop:185" {
+                                    fork choose-x-acc-4 at="prop:183" {
                                         arm "(or (= path_x #b000101) (= path_x #b100101))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b000101)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b000101)"
@@ -546,7 +546,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b010101) (= path_x #b110101))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b010101)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b010101)"
@@ -570,9 +570,9 @@ mode off {
                                     }
                                 }
                                 arm "(or (= path_x #b001101) (= path_x #b011101) (= path_x #b101101) (= path_x #b111101))" {
-                                    fork choose-x-acc-4 at="prop:185" {
+                                    fork choose-x-acc-4 at="prop:183" {
                                         arm "(or (= path_x #b001101) (= path_x #b101101))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b001101)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b001101)"
@@ -594,7 +594,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b011101) (= path_x #b111101))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b011101)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b011101)"
@@ -622,13 +622,13 @@ mode off {
                     }
                 }
                 arm "(or (= path_x #b000011) (= path_x #b000111) (= path_x #b001011) (= path_x #b001111) (= path_x #b010011) (= path_x #b010111) (= path_x #b011011) (= path_x #b011111) (= path_x #b100011) (= path_x #b100111) (= path_x #b101011) (= path_x #b101111) (= path_x #b110011) (= path_x #b110111) (= path_x #b111011) (= path_x #b111111))" {
-                    fork choose-x-acc-3 at="prop:181" {
+                    fork choose-x-acc-3 at="prop:179" {
                         arm "(or (= path_x #b000011) (= path_x #b001011) (= path_x #b010011) (= path_x #b011011) (= path_x #b100011) (= path_x #b101011) (= path_x #b110011) (= path_x #b111011))" {
-                            fork choose-x-r at="prop:183" {
+                            fork choose-x-r at="prop:181" {
                                 arm "(or (= path_x #b000011) (= path_x #b010011) (= path_x #b100011) (= path_x #b110011))" {
-                                    fork choose-x-acc-4 at="prop:185" {
+                                    fork choose-x-acc-4 at="prop:183" {
                                         arm "(or (= path_x #b000011) (= path_x #b100011))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b000011)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b000011)"
@@ -650,7 +650,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b010011) (= path_x #b110011))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b010011)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b010011)"
@@ -674,9 +674,9 @@ mode off {
                                     }
                                 }
                                 arm "(or (= path_x #b001011) (= path_x #b011011) (= path_x #b101011) (= path_x #b111011))" {
-                                    fork choose-x-acc-4 at="prop:185" {
+                                    fork choose-x-acc-4 at="prop:183" {
                                         arm "(or (= path_x #b001011) (= path_x #b101011))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b001011)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b001011)"
@@ -698,7 +698,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b011011) (= path_x #b111011))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b011011)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b011011)"
@@ -724,11 +724,11 @@ mode off {
                             }
                         }
                         arm "(or (= path_x #b000111) (= path_x #b001111) (= path_x #b010111) (= path_x #b011111) (= path_x #b100111) (= path_x #b101111) (= path_x #b110111) (= path_x #b111111))" {
-                            fork choose-x-r at="prop:183" {
+                            fork choose-x-r at="prop:181" {
                                 arm "(or (= path_x #b000111) (= path_x #b010111) (= path_x #b100111) (= path_x #b110111))" {
-                                    fork choose-x-acc-4 at="prop:185" {
+                                    fork choose-x-acc-4 at="prop:183" {
                                         arm "(or (= path_x #b000111) (= path_x #b100111))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b000111)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b000111)"
@@ -750,7 +750,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b010111) (= path_x #b110111))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b010111)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b010111)"
@@ -774,9 +774,9 @@ mode off {
                                     }
                                 }
                                 arm "(or (= path_x #b001111) (= path_x #b011111) (= path_x #b101111) (= path_x #b111111))" {
-                                    fork choose-x-acc-4 at="prop:185" {
+                                    fork choose-x-acc-4 at="prop:183" {
                                         arm "(or (= path_x #b001111) (= path_x #b101111))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b001111)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b001111)"
@@ -798,7 +798,7 @@ mode off {
                                             }
                                         }
                                         arm "(or (= path_x #b011111) (= path_x #b111111))" {
-                                            fork choose-x-s at="prop:187" {
+                                            fork choose-x-s at="prop:185" {
                                                 arm "(= path_x #b011111)" {
                                                     leaf done at="prop:end" kind="normal" {
                                                         guard "(= path_x #b011111)"
@@ -831,36 +831,36 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-acc at="prop:177" {
+    fork choose-x-acc at="prop:175" {
         arm "(or (= path_x #b000000) (= path_x #b000010) (= path_x #b000100) (= path_x #b000110) (= path_x #b001000) (= path_x #b001010) (= path_x #b001100) (= path_x #b001110) (= path_x #b010000) (= path_x #b010010) (= path_x #b010100) (= path_x #b010110) (= path_x #b011000) (= path_x #b011010) (= path_x #b011100) (= path_x #b011110) (= path_x #b100000) (= path_x #b100010) (= path_x #b100100) (= path_x #b100110) (= path_x #b101000) (= path_x #b101010) (= path_x #b101100) (= path_x #b101110) (= path_x #b110000) (= path_x #b110010) (= path_x #b110100) (= path_x #b110110) (= path_x #b111000) (= path_x #b111010) (= path_x #b111100) (= path_x #b111110))"
         arm "(or (= path_x #b000001) (= path_x #b000011) (= path_x #b000101) (= path_x #b000111) (= path_x #b001001) (= path_x #b001011) (= path_x #b001101) (= path_x #b001111) (= path_x #b010001) (= path_x #b010011) (= path_x #b010101) (= path_x #b010111) (= path_x #b011001) (= path_x #b011011) (= path_x #b011101) (= path_x #b011111) (= path_x #b100001) (= path_x #b100011) (= path_x #b100101) (= path_x #b100111) (= path_x #b101001) (= path_x #b101011) (= path_x #b101101) (= path_x #b101111) (= path_x #b110001) (= path_x #b110011) (= path_x #b110101) (= path_x #b110111) (= path_x #b111001) (= path_x #b111011) (= path_x #b111101) (= path_x #b111111))"
     }
-    join resume-probe-join-after-bit-0 at="prop:178"
-    fork choose-x-acc-2 at="prop:179" {
+    join resume-probe-join-after-bit-0 at="prop:176"
+    fork choose-x-acc-2 at="prop:177" {
         arm "(or (= path_x #b000000) (= path_x #b000001) (= path_x #b000100) (= path_x #b000101) (= path_x #b001000) (= path_x #b001001) (= path_x #b001100) (= path_x #b001101) (= path_x #b010000) (= path_x #b010001) (= path_x #b010100) (= path_x #b010101) (= path_x #b011000) (= path_x #b011001) (= path_x #b011100) (= path_x #b011101) (= path_x #b100000) (= path_x #b100001) (= path_x #b100100) (= path_x #b100101) (= path_x #b101000) (= path_x #b101001) (= path_x #b101100) (= path_x #b101101) (= path_x #b110000) (= path_x #b110001) (= path_x #b110100) (= path_x #b110101) (= path_x #b111000) (= path_x #b111001) (= path_x #b111100) (= path_x #b111101))"
         arm "(or (= path_x #b000010) (= path_x #b000011) (= path_x #b000110) (= path_x #b000111) (= path_x #b001010) (= path_x #b001011) (= path_x #b001110) (= path_x #b001111) (= path_x #b010010) (= path_x #b010011) (= path_x #b010110) (= path_x #b010111) (= path_x #b011010) (= path_x #b011011) (= path_x #b011110) (= path_x #b011111) (= path_x #b100010) (= path_x #b100011) (= path_x #b100110) (= path_x #b100111) (= path_x #b101010) (= path_x #b101011) (= path_x #b101110) (= path_x #b101111) (= path_x #b110010) (= path_x #b110011) (= path_x #b110110) (= path_x #b110111) (= path_x #b111010) (= path_x #b111011) (= path_x #b111110) (= path_x #b111111))"
     }
-    join resume-probe-join-after-bit-1 at="prop:180"
-    fork choose-x-acc-3 at="prop:181" {
+    join resume-probe-join-after-bit-1 at="prop:178"
+    fork choose-x-acc-3 at="prop:179" {
         arm "(or (= path_x #b000000) (= path_x #b000001) (= path_x #b000010) (= path_x #b000011) (= path_x #b001000) (= path_x #b001001) (= path_x #b001010) (= path_x #b001011) (= path_x #b010000) (= path_x #b010001) (= path_x #b010010) (= path_x #b010011) (= path_x #b011000) (= path_x #b011001) (= path_x #b011010) (= path_x #b011011) (= path_x #b100000) (= path_x #b100001) (= path_x #b100010) (= path_x #b100011) (= path_x #b101000) (= path_x #b101001) (= path_x #b101010) (= path_x #b101011) (= path_x #b110000) (= path_x #b110001) (= path_x #b110010) (= path_x #b110011) (= path_x #b111000) (= path_x #b111001) (= path_x #b111010) (= path_x #b111011))"
         arm "(or (= path_x #b000100) (= path_x #b000101) (= path_x #b000110) (= path_x #b000111) (= path_x #b001100) (= path_x #b001101) (= path_x #b001110) (= path_x #b001111) (= path_x #b010100) (= path_x #b010101) (= path_x #b010110) (= path_x #b010111) (= path_x #b011100) (= path_x #b011101) (= path_x #b011110) (= path_x #b011111) (= path_x #b100100) (= path_x #b100101) (= path_x #b100110) (= path_x #b100111) (= path_x #b101100) (= path_x #b101101) (= path_x #b101110) (= path_x #b101111) (= path_x #b110100) (= path_x #b110101) (= path_x #b110110) (= path_x #b110111) (= path_x #b111100) (= path_x #b111101) (= path_x #b111110) (= path_x #b111111))"
     }
-    join resume-probe-join-after-bit-2 at="prop:182"
-    fork choose-x-r at="prop:183" {
+    join resume-probe-join-after-bit-2 at="prop:180"
+    fork choose-x-r at="prop:181" {
         arm "(or (= path_x #b000000) (= path_x #b000001) (= path_x #b000010) (= path_x #b000011) (= path_x #b000100) (= path_x #b000101) (= path_x #b000110) (= path_x #b000111) (= path_x #b010000) (= path_x #b010001) (= path_x #b010010) (= path_x #b010011) (= path_x #b010100) (= path_x #b010101) (= path_x #b010110) (= path_x #b010111) (= path_x #b100000) (= path_x #b100001) (= path_x #b100010) (= path_x #b100011) (= path_x #b100100) (= path_x #b100101) (= path_x #b100110) (= path_x #b100111) (= path_x #b110000) (= path_x #b110001) (= path_x #b110010) (= path_x #b110011) (= path_x #b110100) (= path_x #b110101) (= path_x #b110110) (= path_x #b110111))"
         arm "(or (= path_x #b001000) (= path_x #b001001) (= path_x #b001010) (= path_x #b001011) (= path_x #b001100) (= path_x #b001101) (= path_x #b001110) (= path_x #b001111) (= path_x #b011000) (= path_x #b011001) (= path_x #b011010) (= path_x #b011011) (= path_x #b011100) (= path_x #b011101) (= path_x #b011110) (= path_x #b011111) (= path_x #b101000) (= path_x #b101001) (= path_x #b101010) (= path_x #b101011) (= path_x #b101100) (= path_x #b101101) (= path_x #b101110) (= path_x #b101111) (= path_x #b111000) (= path_x #b111001) (= path_x #b111010) (= path_x #b111011) (= path_x #b111100) (= path_x #b111101) (= path_x #b111110) (= path_x #b111111))"
     }
-    join resume-probe-join-after-bit-3 at="prop:184"
-    fork choose-x-acc-4 at="prop:185" {
+    join resume-probe-join-after-bit-3 at="prop:182"
+    fork choose-x-acc-4 at="prop:183" {
         arm "(or (= path_x #b000000) (= path_x #b000001) (= path_x #b000010) (= path_x #b000011) (= path_x #b000100) (= path_x #b000101) (= path_x #b000110) (= path_x #b000111) (= path_x #b001000) (= path_x #b001001) (= path_x #b001010) (= path_x #b001011) (= path_x #b001100) (= path_x #b001101) (= path_x #b001110) (= path_x #b001111) (= path_x #b100000) (= path_x #b100001) (= path_x #b100010) (= path_x #b100011) (= path_x #b100100) (= path_x #b100101) (= path_x #b100110) (= path_x #b100111) (= path_x #b101000) (= path_x #b101001) (= path_x #b101010) (= path_x #b101011) (= path_x #b101100) (= path_x #b101101) (= path_x #b101110) (= path_x #b101111))"
         arm "(or (= path_x #b010000) (= path_x #b010001) (= path_x #b010010) (= path_x #b010011) (= path_x #b010100) (= path_x #b010101) (= path_x #b010110) (= path_x #b010111) (= path_x #b011000) (= path_x #b011001) (= path_x #b011010) (= path_x #b011011) (= path_x #b011100) (= path_x #b011101) (= path_x #b011110) (= path_x #b011111) (= path_x #b110000) (= path_x #b110001) (= path_x #b110010) (= path_x #b110011) (= path_x #b110100) (= path_x #b110101) (= path_x #b110110) (= path_x #b110111) (= path_x #b111000) (= path_x #b111001) (= path_x #b111010) (= path_x #b111011) (= path_x #b111100) (= path_x #b111101) (= path_x #b111110) (= path_x #b111111))"
     }
-    join resume-probe-join-after-bit-4 at="prop:186"
-    fork choose-x-s at="prop:187" {
+    join resume-probe-join-after-bit-4 at="prop:184"
+    fork choose-x-s at="prop:185" {
         arm "(or (= path_x #b000000) (= path_x #b000001) (= path_x #b000010) (= path_x #b000011) (= path_x #b000100) (= path_x #b000101) (= path_x #b000110) (= path_x #b000111) (= path_x #b001000) (= path_x #b001001) (= path_x #b001010) (= path_x #b001011) (= path_x #b001100) (= path_x #b001101) (= path_x #b001110) (= path_x #b001111) (= path_x #b010000) (= path_x #b010001) (= path_x #b010010) (= path_x #b010011) (= path_x #b010100) (= path_x #b010101) (= path_x #b010110) (= path_x #b010111) (= path_x #b011000) (= path_x #b011001) (= path_x #b011010) (= path_x #b011011) (= path_x #b011100) (= path_x #b011101) (= path_x #b011110) (= path_x #b011111))"
         arm "(or (= path_x #b100000) (= path_x #b100001) (= path_x #b100010) (= path_x #b100011) (= path_x #b100100) (= path_x #b100101) (= path_x #b100110) (= path_x #b100111) (= path_x #b101000) (= path_x #b101001) (= path_x #b101010) (= path_x #b101011) (= path_x #b101100) (= path_x #b101101) (= path_x #b101110) (= path_x #b101111) (= path_x #b110000) (= path_x #b110001) (= path_x #b110010) (= path_x #b110011) (= path_x #b110100) (= path_x #b110101) (= path_x #b110110) (= path_x #b110111) (= path_x #b111000) (= path_x #b111001) (= path_x #b111010) (= path_x #b111011) (= path_x #b111100) (= path_x #b111101) (= path_x #b111110) (= path_x #b111111))"
     }
-    join resume-finish-acc at="prop:188"
+    join resume-finish-acc at="prop:186"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

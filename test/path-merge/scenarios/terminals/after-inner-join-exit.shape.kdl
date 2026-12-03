@@ -2,7 +2,7 @@ shape after-inner-join-exit
 observe out_value
 
 mode off {
-    fork choose-value-x at="prop:40" {
+    fork choose-value-x at="prop:38" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -11,15 +11,15 @@ mode off {
             }
         }
         arm "(= path_x #b1)" {
-            fork choose-selected-y at="prop:41" {
+            fork choose-selected-y at="prop:39" {
                 arm "(= path_y #b0)" {
-                    leaf finish-exit at="prop:44" kind="exit" {
+                    leaf finish-exit at="prop:42" kind="exit" {
                         guard "(and (= path_x #b1) (= path_y #b0))"
                         reg out_value "#xb2"
                     }
                 }
                 arm "(= path_y #b1)" {
-                    leaf finish-exit at="prop:44" kind="exit" {
+                    leaf finish-exit at="prop:42" kind="exit" {
                         guard "(and (= path_x #b1) (= path_y #b1))"
                         reg out_value "#xc3"
                     }
@@ -30,7 +30,7 @@ mode off {
 }
 
 mode merged {
-    fork choose-value-x at="prop:40" {
+    fork choose-value-x at="prop:38" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -39,14 +39,14 @@ mode merged {
             }
         }
         arm "(= path_x #b1)" {
-            fork choose-selected-y at="prop:41" {
+            fork choose-selected-y at="prop:39" {
                 arm "(= path_y #b0)"
                 arm "(= path_y #b1)"
             }
         }
     }
-    join resume-probe-join-inner at="prop:42"
-    leaf finish-exit at="prop:44" kind="exit" {
+    join resume-probe-join-inner at="prop:40"
+    leaf finish-exit at="prop:42" kind="exit" {
         guard "(= path_x #b1)"
         reg out_value "(ite (= path_y #b0) #xb2 #xc3)"
     }

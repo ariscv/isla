@@ -2,8 +2,6 @@
 // title = "循环内显式终止"
 // intent = "x=1 且 y=1 时执行 exit。循环区域撤销推演，普通路径按原守卫交付终止结果。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 2
 // expect_rejections = [{ reason = "Exit", count = 2, function = "prop", pc = 35, stage = "arm_execution", handling = "rejected" }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x00" }, accesses = [] },

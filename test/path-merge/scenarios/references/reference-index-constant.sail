@@ -2,8 +2,6 @@
 // title = "符号下标选择不同的寄存器引用的合并对照"
 // intent = "把符号下标改成常量 0。x=1 总取 ref R，读回结果后进入一个公共尾段。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "RetryOperand", subreason = "Index", count = 0 }, { reason = "UnknownDeferredMode", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xc3" }, accesses = [{ register = "R", data = "#xa1", operation = "write" }, { register = "S", data = "#xb2", operation = "write" }] },

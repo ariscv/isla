@@ -2,9 +2,9 @@ shape loop-early-store-return
 observe out_value
 
 mode off {
-    fork choose-x-i at="write2:31" {
+    fork choose-x-i at="write2:29" {
         arm "(or (= path_x #b00) (= path_x #b10))" {
-            fork choose-x-i at="write2:31" {
+            fork choose-x-i at="write2:29" {
                 arm "(= path_x #b00)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b00)"
@@ -36,9 +36,9 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-i at="write2:31" {
+    fork choose-x-i at="write2:29" {
         arm "(or (= path_x #b00) (= path_x #b10))" {
-            fork choose-x-i at="write2:31" {
+            fork choose-x-i at="write2:29" {
                 arm "(= path_x #b00)"
                 arm "(= path_x #b10)" {
                     ret write2-ret-1 at="write2:#1"
@@ -50,16 +50,16 @@ mode merged {
         }
     }
     join write2-join-end at="write2:end"
-    fork choose-out-value-x at="prop:44" {
+    fork choose-out-value-x at="prop:42" {
         arm "(or (= path_x #b00) (= path_x #b10))" {
-            fork choose-out-value-x-2 at="prop:44" {
+            fork choose-out-value-x-2 at="prop:42" {
                 arm "(= path_x #b00)"
                 arm "(= path_x #b10)"
             }
         }
         arm "(or (= path_x #b01) (= path_x #b11))"
     }
-    join resume-out-value-x at="prop:44"
+    join resume-out-value-x at="prop:42"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

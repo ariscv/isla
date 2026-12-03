@@ -2,7 +2,7 @@ shape arm-reference-distinct
 observe out_value R S
 
 mode off {
-    fork choose-chosen-x at="prop:34" {
+    fork choose-chosen-x at="prop:32" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -25,11 +25,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-chosen-x at="prop:34" {
+    fork choose-chosen-x at="prop:32" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-finish-chosen at="prop:35"
+    join resume-finish-chosen at="prop:33"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

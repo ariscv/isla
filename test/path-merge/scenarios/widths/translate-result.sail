@@ -2,9 +2,7 @@
 // title = "从 Bare 提前返回到翻译结果"
 // intent = "最高位为 1 时 Bare 返回 Ok(0)。其余四个模式中，前两项非规范，后两项由 walk 的负载异或得到 Err(3)、Ok(1)。五个出口共用一次标签投影。"
 // inputs = { path_mode = 3 }
-// expect_paths_unmerged = 5
-// expect_paths_merged = 1
-// reason = "早期长跑配置在 translate 的位宽断言处返回 SymbolicAssertion，曾交付五条正常路径。当前场景继承两套配置，均要求译址出口合并。"
+//
 // must_merge = "断言在所有合法位宽上成立，Bare 与三个翻译出口最终均返回带标签和负载的正常结果。"
 // status = "ready"
 // expected_outcomes = [

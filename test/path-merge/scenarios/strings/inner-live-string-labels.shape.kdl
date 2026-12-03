@@ -2,9 +2,9 @@ shape inner-live-string-labels
 observe out_value
 
 mode off {
-    fork choose-a-b0 at="prop:35" {
+    fork choose-a-b0 at="prop:33" {
         arm "(= path_a #b0)" {
-            fork choose-z-b0 at="prop:36" {
+            fork choose-z-b0 at="prop:34" {
                 arm "(= path_z #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_a #b0) (= path_z #b0))"
@@ -32,32 +32,32 @@ mode off {
 }
 
 mode merged {
-    fork choose-a-b0 at="prop:35" {
+    fork choose-a-b0 at="prop:33" {
         arm "(= path_a #b0)" {
-            fork choose-z-b0 at="prop:36" {
+            fork choose-z-b0 at="prop:34" {
                 arm "(= path_z #b0)"
                 arm "(= path_z #b1)"
             }
-            join resume-probe-join-inner at="prop:37"
+            join resume-probe-join-inner at="prop:35"
         }
         arm "(= path_a #b1)"
     }
-    join resume-out-value-finish at="prop:42"
-    fork choose-r-label at="finish:26" {
+    join resume-out-value-finish at="prop:40"
+    fork choose-r-label at="finish:24" {
         arm "(and (= path_a #b0) (= path_z #b1))"
         arm "(or (and (= path_a #b0) (= path_z #b0)) (= path_a #b1))"
     }
-    join resume-r-label at="finish:26"
-    fork choose-expected-a at="prop:43" {
+    join resume-r-label at="finish:24"
+    fork choose-expected-a at="prop:41" {
         arm "(= path_a #b0)" {
-            fork choose-expected-a-2 at="prop:43" {
+            fork choose-expected-a-2 at="prop:41" {
                 arm "(= path_z #b0)"
                 arm "(= path_z #b1)"
             }
         }
         arm "(= path_a #b1)"
     }
-    join resume-out-value-expected at="prop:44"
+    join resume-out-value-expected at="prop:42"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

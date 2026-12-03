@@ -2,8 +2,6 @@
 // title = "读取定长向量的元素"
 // intent = "降序向量的第 1 位恒为 1，第 0 位等于 x，按此顺序拼接。关闭合并时两臂各进入一次续接，汇合后只进入一次。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "同长向量各位置可独立选择。"
 // status = "ready"
 // expected_outcomes = [

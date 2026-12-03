@@ -2,8 +2,6 @@
 // title = "内层局部引用解引用后汇合"
 // intent = "每条臂在自己的作用域内创建并读取引用，离开作用域时只把读出的值交给公共尾段。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // join_probes = [
 //   { probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] },
 // ]

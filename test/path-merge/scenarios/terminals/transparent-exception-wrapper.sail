@@ -4,8 +4,6 @@
 // inputs = { path_x = 2 }
 // registers = ["handled"]
 // sequential_ram = true
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // must_merge = "正常返回与捕获 E 的输入汇合，F 独立保留构造子、载荷和已发生的写。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x10", handled = "#xa5" }, accesses = [{ operation = "write", address = "0x6000", bytes = 1, data = "0x60" }] },

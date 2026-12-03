@@ -2,7 +2,7 @@ shape transparent-exception-wrapper
 observe out_value handled
 
 mode off {
-    fork choose-x-b01 at="dispatch:33" {
+    fork choose-x-b01 at="dispatch:31" {
         arm "(= path_x #b01)" {
             ret dispatch-ret-1 at="dispatch:#1" {
                 leaf done at="prop:end" kind="normal" {
@@ -14,9 +14,9 @@ mode off {
             }
         }
         arm "(or (= path_x #b00) (= path_x #b10) (= path_x #b11))" {
-            fork choose-x-b10 at="dispatch:34" {
+            fork choose-x-b10 at="dispatch:32" {
                 arm "(= path_x #b10)" {
-                    throw raise-x-b10 at="dispatch:34" {
+                    throw raise-x-b10 at="dispatch:32" {
                         leaf done at="prop:end" kind="normal" {
                             guard "(= path_x #b10)"
                             return "true"
@@ -26,7 +26,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_x #b00) (= path_x #b11))" {
-                    fork choose-x-b11 at="dispatch:35" {
+                    fork choose-x-b11 at="dispatch:33" {
                         arm "(= path_x #b00)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(= path_x #b00)"
@@ -36,8 +36,8 @@ mode off {
                             }
                         }
                         arm "(= path_x #b11)" {
-                            throw raise-x-b11 at="dispatch:35" {
-                                leaf finish-x-b11 at="dispatch:35" kind="exception" {
+                            throw raise-x-b11 at="dispatch:33" {
+                                leaf finish-x-b11 at="dispatch:33" kind="exception" {
                                     guard "(= path_x #b11)"
                                     reg out_value "#xb6"
                                     reg handled "#xa5"
@@ -52,21 +52,21 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b01 at="dispatch:33" {
+    fork choose-x-b01 at="dispatch:31" {
         arm "(= path_x #b01)" {
             ret dispatch-ret-1 at="dispatch:#1"
         }
         arm "(or (= path_x #b00) (= path_x #b10) (= path_x #b11))" {
-            fork choose-x-b10 at="dispatch:34" {
+            fork choose-x-b10 at="dispatch:32" {
                 arm "(= path_x #b10)" {
-                    throw raise-x-b10 at="dispatch:34"
+                    throw raise-x-b10 at="dispatch:32"
                 }
                 arm "(or (= path_x #b00) (= path_x #b11))" {
-                    fork choose-x-b11 at="dispatch:35" {
+                    fork choose-x-b11 at="dispatch:33" {
                         arm "(= path_x #b00)"
                         arm "(= path_x #b11)" {
-                            throw raise-x-b11 at="dispatch:35" {
-                                leaf finish-x-b11 at="dispatch:35" kind="exception" {
+                            throw raise-x-b11 at="dispatch:33" {
+                                leaf finish-x-b11 at="dispatch:33" kind="exception" {
                                     guard "(= path_x #b11)"
                                     reg out_value "#xb6"
                                     reg handled "#xa5"
@@ -79,17 +79,17 @@ mode merged {
         }
     }
     join dispatch-join-end at="dispatch:end"
-    join resume-try at="catch_e:46"
-    fork choose-value-x at="check_result:60" {
+    join resume-try at="catch_e:44"
+    fork choose-value-x at="check_result:58" {
         arm "(= path_x #b00)"
         arm "(or (= path_x #b01) (= path_x #b10))" {
-            fork choose-value-x-2 at="check_result:60" {
+            fork choose-value-x-2 at="check_result:58" {
                 arm "(= path_x #b01)"
                 arm "(= path_x #b10)"
             }
         }
     }
-    join resume-value-x at="check_result:60"
+    join resume-value-x at="check_result:58"
     leaf done at="prop:end" kind="normal" {
         guard "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))"
         return "true"

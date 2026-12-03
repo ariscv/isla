@@ -2,7 +2,7 @@ shape arm-assertion-symbolic-false
 observe out_value
 
 mode off {
-    fork choose-value-x at="prop:38" {
+    fork choose-value-x at="prop:36" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(= path_x #b1)" {
-            leaf finish-unsigned-y at="prop:39" kind="assert" {
+            leaf finish-unsigned-y at="prop:37" kind="assert" {
                 guard "(= path_x #b1)"
                 reg out_value "#x00"
             }
@@ -20,7 +20,7 @@ mode off {
 }
 
 mode merged {
-    fork choose-value-x at="prop:38" {
+    fork choose-value-x at="prop:36" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -29,7 +29,7 @@ mode merged {
             }
         }
         arm "(= path_x #b1)" {
-            leaf finish-unsigned-y at="prop:39" kind="assert" {
+            leaf finish-unsigned-y at="prop:37" kind="assert" {
                 guard "(= path_x #b1)"
                 reg out_value "#x00"
             }

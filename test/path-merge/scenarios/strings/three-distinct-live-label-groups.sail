@@ -3,9 +3,7 @@
 // intent = "显式关闭不同具体值合并。两个内层分支产生三种标签 p、q、s：(a=0,z=0)->p，(a=0,z=1) 与 (a=1,w=0)->q，(a=1,w=1)->s。当前配置按仍活跃的标签分成三组。四个内层出口按 p、q、s 分三组计算标签。"
 // inputs = { path_a = 1, path_z = 1, path_w = 1 }
 // merge_concrete_values = false # 非缺省配置
-// expect_local_rejections = [{ function = "prop", pc = 46, reason = "IncompatibleState" }, { function = "prop", pc = 27, reason = "IncompatibleState" }]
-// expect_paths_unmerged = 4
-// expect_paths_merged = 3
+// expect_local_rejections = [{ function = "prop", pc = 49, reason = "IncompatibleState" }, { function = "prop", pc = 28, reason = "IncompatibleState" }]
 // must_merge = "(a=0,z=1) 与 (a=1,w=0) 标签同为 q，并成一条。"
 // must_not_merge = "p 与 s 单独保留，不得为了少路径而合并不等价的状态。"
 // expected_outcomes = [

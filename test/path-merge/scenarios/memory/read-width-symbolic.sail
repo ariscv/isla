@@ -2,8 +2,6 @@
 // title = "活臂读取一或两字节"
 // intent = "读宽由 y 选择，按小端读取。扩宽为 16 位后取低八位，两种宽度的读取事件不同。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // sequential_ram = true
 // expect_rejections = [{ reason = "RetryOperand", subreason = "ReadWidth", count = 0 }, { reason = "UnknownDeferredMode", count = 0 }]
 // expected_outcomes = [

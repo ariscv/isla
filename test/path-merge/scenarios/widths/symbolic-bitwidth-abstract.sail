@@ -2,8 +2,6 @@
 // title = "抽象调用的变长实参随守卫交付"
 // intent = "层级 l 使 audit_observe 恰好收到一次 9l 位全 1，层级 0 的实参为空位向量。四种实参随守卫交付，调用后汇合为一条完成路径。"
 // inputs = { path_level = 2 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b111111111111111111111111111111111111111111111" }, accesses = [{ primitive = "audit_observe", args = ["#b"] }] },
 //   { input = [1], values = { out_value = "#b111111111111111111111111111111111111000000000" }, accesses = [{ primitive = "audit_observe", args = ["#b111111111"] }] },

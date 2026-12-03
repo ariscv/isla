@@ -2,9 +2,7 @@
 // title = "互斥假设使区域出口不可满足"
 // intent = "x=1 的两臂各加入与本臂守卫矛盾的假设。出口认证撤销候选，只有 x=0 的两种输入到达写回。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 1
 // excluded_inputs = [[1, 0], [1, 1]]
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xc3" }, accesses = [] },
 //   { input = [0, 1], values = { out_value = "#xc3" }, accesses = [] },

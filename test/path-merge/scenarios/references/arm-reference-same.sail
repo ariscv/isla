@@ -2,8 +2,6 @@
 // title = "两臂在汇合点保留不同的寄存器引用的合并对照"
 // intent = "让另一臂也选择 ref R。两臂共享寄存器引用，续接只读一次 R。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "IncompatibleState", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1" }, accesses = [{ register = "R", data = "#xa1", operation = "write" }, { register = "S", data = "#xb2", operation = "write" }, { register = "R", data = "#xa1" }] },

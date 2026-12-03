@@ -2,8 +2,6 @@
 // title = "读回不同布尔值"
 // intent = "x=0 选假，x=1 选真。关闭合并时两臂各进入一次续接，汇合后只进入一次。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "单个布尔表达式可以表示两臂的真值。"
 // status = "ready"
 // expected_outcomes = [

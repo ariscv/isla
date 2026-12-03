@@ -2,8 +2,6 @@
 // title = "臂内提前返回"
 // intent = "x=0 提前返回 0，另一臂正常返回 1。pick 的两个出口共享调用方的一次写回。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "返回调用点时两出口都交付一位结果。"
 // status = "ready"
 // expected_outcomes = [

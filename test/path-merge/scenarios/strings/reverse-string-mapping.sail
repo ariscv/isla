@@ -2,8 +2,6 @@
 // title = "符号名字作为反向映射输入"
 // intent = "先从四种位向量取得名字，再经反向映射取位向量。必要的局部拆分须在公共续接前合回。"
 // inputs = { path_x = 2 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x10" }, accesses = [] },
 //   { input = [1], values = { out_value = "#x20" }, accesses = [] },

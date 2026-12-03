@@ -2,8 +2,6 @@
 // title = "内层汇合后格式化符号位"
 // intent = "原先格式化取模型导致前缀提交，现在按源值比较文本。x=0 臂先合并 y，之后格式化该臂已经约束为零的 x。两套配置均只进入一次公共续接。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "UnknownDeferredMode", count = 0 }, { reason = "RetryOperand", subreason = "Scalar", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x11" }, accesses = [] },

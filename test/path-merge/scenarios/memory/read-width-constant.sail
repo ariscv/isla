@@ -2,8 +2,6 @@
 // title = "活臂读取一或两字节的合并对照"
 // intent = "将读宽实参改为 1，留下宽度选择分支供对照。x=1 恰读一字节 0xA1，x=0 只初始化 RAM。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // sequential_ram = true
 // expect_rejections = [{ reason = "RetryOperand", subreason = "ReadWidth", count = 0 }]
 // expected_outcomes = [

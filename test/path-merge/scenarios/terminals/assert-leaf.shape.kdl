@@ -2,9 +2,9 @@ shape assert-leaf
 observe out_value
 
 mode off {
-    fork choose-x-b0 at="prop:29" {
+    fork choose-x-b0 at="prop:27" {
         arm "(= path_x #b0)" {
-            leaf finish-x-b0 at="prop:29" kind="assert" {
+            leaf finish-x-b0 at="prop:27" kind="assert" {
                 guard "(= path_x #b0)"
             }
         }
@@ -19,9 +19,9 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b0 at="prop:29" {
+    fork choose-x-b0 at="prop:27" {
         arm "(= path_x #b0)" {
-            leaf finish-x-b0 at="prop:29" kind="assert" {
+            leaf finish-x-b0 at="prop:27" kind="assert" {
                 guard "(= path_x #b0)"
             }
         }

@@ -2,9 +2,9 @@ shape shifted-bounds-share-iterations
 observe out_value
 
 mode off {
-    fork choose-first-range at="prop:33" {
+    fork choose-first-range at="prop:31" {
         arm "(or (= path_x #b00) (= path_x #b10))" {
-            fork choose-last-range at="prop:34" {
+            fork choose-last-range at="prop:32" {
                 arm "(= path_x #b00)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b00)"
@@ -22,7 +22,7 @@ mode off {
             }
         }
         arm "(or (= path_x #b01) (= path_x #b11))" {
-            fork choose-last-range at="prop:34" {
+            fork choose-last-range at="prop:32" {
                 arm "(= path_x #b01)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b01)"
@@ -43,26 +43,26 @@ mode off {
 }
 
 mode merged {
-    fork choose-first-range at="prop:33" {
+    fork choose-first-range at="prop:31" {
         arm "(or (= path_x #b00) (= path_x #b10))"
         arm "(or (= path_x #b01) (= path_x #b11))"
     }
-    join resume-last-range at="prop:34"
-    fork choose-last-range at="prop:34" {
+    join resume-last-range at="prop:32"
+    fork choose-last-range at="prop:32" {
         arm "(or (= path_x #b00) (= path_x #b01))"
         arm "(or (= path_x #b10) (= path_x #b11))"
     }
-    join resume-total-x00 at="prop:35"
-    fork choose-foreach-i at="prop:36" {
+    join resume-total-x00 at="prop:33"
+    fork choose-foreach-i at="prop:34" {
         arm "(= path_x #b01)"
         arm "(or (= path_x #b00) (= path_x #b10) (= path_x #b11))" {
-            fork choose-foreach-i-2 at="prop:36" {
+            fork choose-foreach-i-2 at="prop:34" {
                 arm "(= path_x #b10)"
                 arm "(or (= path_x #b00) (= path_x #b11))"
             }
         }
     }
-    join resume-foreach-i at="prop:36"
+    join resume-foreach-i at="prop:34"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

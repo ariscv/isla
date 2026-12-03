@@ -3,8 +3,6 @@
 // title = "同一界限下，while 可零轮而 repeat 先执行一轮"
 // intent = "界限为 0 时 while 直接退出、repeat 写一次。界限为 2 时各写两次。用不同地址比较每个循环进入、继续和退出的位置。两种界限分别跑完两个循环，再共用拼接结果的写回。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // symbolic_loop_decisions = 0
 // loop_entries = [{ function = "while_steps", arg = 0, values = [0, 2] }, { function = "repeat_steps", arg = 0, values = [0, 2] }]
 // must_merge = "两个循环的正常出口分别汇合，写事件只在对应输入生效。"

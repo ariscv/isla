@@ -2,7 +2,7 @@ shape guarded-register-reference-write
 observe out_value R S
 
 mode off {
-    fork choose-chosen-x at="prop:38" {
+    fork choose-chosen-x at="prop:36" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -25,7 +25,7 @@ mode off {
 }
 
 mode merged {
-    fork choose-chosen-x at="prop:38" {
+    fork choose-chosen-x at="prop:36" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }

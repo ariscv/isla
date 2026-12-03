@@ -2,8 +2,6 @@
 // title = "汇合内层分支后退出的合并对照"
 // intent = "用 selected 返回值代替 exit，保留内层的三种输入分组及外部可见的值。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "Exit", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xa1" }, accesses = [] },

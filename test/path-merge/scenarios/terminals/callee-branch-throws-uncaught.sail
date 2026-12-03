@@ -3,8 +3,6 @@
 // # 调用内因携带异常的 Arbitrary 拒绝。合并区域应保留异常并传播到调用方。
 // intent = "x=1 将 E(0xE1) 交付为未捕获异常，公共尾段只接受 x=0 的正常返回。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 1
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "ExceptionCheck", count = 0 }, { reason = "Arbitrary", count = 0 }]
 // expect_root_rejections = 0
 // expected_outcomes = [

@@ -3,8 +3,6 @@
 // # 相同构造子的两个引用载荷以 UnionPayload 拒绝。汇合值现在在读取载荷后汇合。
 // intent = "x=0 的 P 携带 R，x=1 的 P 携带 S。解包后读取本输入选中的寄存器，再汇合到一次写回。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "UnionPayload", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1" }, accesses = [{ register = "R", data = "#xa1", operation = "write" }, { register = "S", data = "#xb2", operation = "write" }, { register = "R", data = "#xa1" }] },

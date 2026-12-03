@@ -2,8 +2,6 @@
 // title = "交换两个独立寄存器的写入次序"
 // intent = "两臂各写 R、S 一次。两个独立寄存器的写序可交换，各寄存器的一次写和两者终值 R=x、S=1−x 可以分别核对。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "忽略独立寄存器的写入次序，按 x 恢复两次写的效果，最终 R=x、S=1−x。"
 // status = "ready"
 // registers = ["R", "S"]

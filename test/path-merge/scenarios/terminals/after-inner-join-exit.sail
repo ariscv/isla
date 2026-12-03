@@ -3,8 +3,6 @@
 // # 内层前缀已汇合，随后仍因 Exit 拒绝。合并区域应保留前缀并直接交付退出叶。
 // intent = "x=1 保留内层按 y 选择的退出前写入。x=0 正常进入公共尾段。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 1
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "Exit", count = 0 }]
 // expect_root_rejections = 0
 // expected_outcomes = [

@@ -2,8 +2,6 @@
 // title = "复用同一个符号值"
 // intent = "只有 x 决定分叉，两臂都传递同一个 y。关闭合并时两臂各进入一次续接，汇合后只进入一次。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "两个分支指向同一个输入。"
 // status = "ready"
 // expected_outcomes = [

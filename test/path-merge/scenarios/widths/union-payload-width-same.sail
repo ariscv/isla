@@ -2,8 +2,6 @@
 // title = "同一 union 构造子的不同载荷位宽的合并对照"
 // intent = "将第二个 P 的载荷改为八位，低八位投影仍为 0x12／0x34，公共续接执行一次。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "UnionPayload", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x12" }, accesses = [] },

@@ -4,8 +4,6 @@
 // inputs = { path_x = 1 }
 // registers = ["X"]
 // must_merge = "分支内每个输入恰好写 X 一次，按 x 选择原写值 01 或 11，并从 X 读回该值。"
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b01", X = "#b01" }, initialized = { X = true }, accesses = [{ register = "X", operation = "write", data = "#b01" }, { register = "X", data = "#b01" }] },
 //   { input = [1], values = { out_value = "#b11", X = "#b11" }, initialized = { X = true }, accesses = [{ register = "X", operation = "write", data = "#b11" }, { register = "X", data = "#b11" }] },

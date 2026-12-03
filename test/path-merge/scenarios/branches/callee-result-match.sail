@@ -2,8 +2,6 @@
 // title = "调用方匹配被调函数汇合后的结果"
 // intent = "0、2 分别返回 Ok(0x30)、Ok(0x50)，1 和 3 共用 Err() 分支并映射为 0xEE。关闭合并时三条路径分别进入匹配后的续接，汇合后只进入一次。"
 // inputs = { path_x = 2 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // must_merge = "被调函数的返回标签及载荷汇合，调用方逐输入得到同样的结果。"
 // status = "ready"
 // expected_outcomes = [

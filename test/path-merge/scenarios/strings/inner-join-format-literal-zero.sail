@@ -2,8 +2,6 @@
 // title = "内层汇合后格式化符号位的合并对照"
 // intent = "用常量零代替格式化原语的符号实参。所有逐输入结果与原场景相同，长跑配置也只进入一次 finish。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "UnknownDeferredMode", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x11" }, accesses = [] },

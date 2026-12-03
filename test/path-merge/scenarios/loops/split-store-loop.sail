@@ -4,8 +4,6 @@
 // intent = "模仿 split_misaligned 与 vmem_write_addr 的 repeat 循环：次数与每次宽度都由同一个符号输入决定。三种段数各走 1、2、4 轮，再共用计数写回。"
 // loop_entries = [{ function = "begin_segments", arg = 0, values = [1, 2, 4] }, { function = "observe_segment", arg = 1, values = [1, 2, 2, 4, 4, 4, 4] }, { function = "observe_segment", arg = 0, values = [0, 0, 0, 1, 1, 2, 3] }]
 // inputs = { path_low = 2 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // must_merge = "迭代次数不同的循环出口汇合为一条路径；各次子写为带守卫的写事件，不按写宽在顶层分叉。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b001" }, accesses = [{ operation = "write", address = "0x2000", bytes = 4, data = "0xdeadbeef" }] },

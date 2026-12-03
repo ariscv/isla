@@ -3,8 +3,6 @@
 // title = "同一个段数控制两个循环，并在出口作为写入数据"
 // intent = "两个顺序循环分别按同一个 n 取值执行；每个循环出口都能汇合。第二个出口将 n 当作一般数据写入公共地址。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // symbolic_loop_decisions = 0
 // loop_entries = [{ function = "write_first", arg = 0, values = [1, 2] }, { function = "write_middle", arg = 0, values = ["symbolic"] }, { function = "write_second", arg = 0, values = [1, 2] }]
 // must_merge = "第一个循环完成后先汇合写一次公共地址，第二个循环在其入口按值区分；第二个出口只调用一次写公共地址的尾段。"

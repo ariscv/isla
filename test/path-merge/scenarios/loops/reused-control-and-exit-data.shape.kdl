@@ -2,7 +2,7 @@ shape reused-control-and-exit-data
 observe out_value
 
 mode off {
-    fork choose-n-range at="prop:52" {
+    fork choose-n-range at="prop:50" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,31 +21,31 @@ mode off {
 }
 
 mode merged {
-    fork choose-n-range at="prop:52" {
+    fork choose-n-range at="prop:50" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-write-first-n at="prop:53"
-    fork choose-write-first-n at="prop:53" {
+    join resume-write-first-n at="prop:51"
+    fork choose-write-first-n at="prop:51" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-write-middle-n at="prop:54"
-    fork choose-store-x00000000000094ff at="write_middle:35" {
+    join resume-write-middle-n at="prop:52"
+    fork choose-store-x00000000000094ff at="write_middle:33" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-store-x00000000000094ff at="write_middle:35"
-    fork choose-write-second-n at="prop:55" {
+    join resume-store-x00000000000094ff at="write_middle:33"
+    fork choose-write-second-n at="prop:53" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-out-value-write-final at="prop:56"
-    fork choose-out-value-write-final at="prop:56" {
+    join resume-out-value-write-final at="prop:54"
+    fork choose-out-value-write-final at="prop:54" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-out-value-write-final-2 at="prop:56"
+    join resume-out-value-write-final-2 at="prop:54"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

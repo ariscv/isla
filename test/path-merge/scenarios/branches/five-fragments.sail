@@ -5,8 +5,6 @@
 // intent = "三位输入走一棵深度为 2–3 的树，得到五个叶片段 {0}、{1}、{2,3}、{4,5}、{6,7}。叶片段的返回值各不相同，其中两片写 RAM、一片写寄存器。五片在同一汇合点合并后只推演一次尾段。正序和逆序就绪的结果完全一致。"
 // inputs = { path_x = 3 }
 // registers = ["R"]
-// expect_paths_unmerged = 5
-// expect_paths_merged = 1
 // must_merge = "五个片段到达同一续点，差异只有返回值和带守卫的效应，应在汇合点合成一条路径，尾段只执行一次。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x10", R = "#xa5" }, accesses = [{ operation = "write", register = "R", data = "#xa5" }, { operation = "write", address = "0x2002", bytes = 1, data = "0x10" }] },

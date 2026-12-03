@@ -2,8 +2,6 @@
 // title = "活臂按符号地址访存的合并对照"
 // intent = "将读地址改为固定的 0x1000。x=1 读回 0xA1，x=0 仍跳过读取。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // sequential_ram = true
 // expect_rejections = [{ reason = "RetryOperand", subreason = "Address", count = 0 }]
 // expected_outcomes = [

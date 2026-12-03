@@ -2,8 +2,6 @@
 // title = "辨别不同位宽"
 // intent = "x=0 取四位，x=1 取八位，仅后者的长度等于 8。关闭合并时两臂各进入一次续接，汇合后只进入一次。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "按 x 保留位宽和值。length 在 x=0 时读到 4，在 x=1 时读到 8。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "false" }, accesses = [] },

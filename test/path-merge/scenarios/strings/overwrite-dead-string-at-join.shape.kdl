@@ -2,7 +2,7 @@ shape overwrite-dead-string-at-join
 observe out_value
 
 mode off {
-    fork choose-a-b0 at="prop:30" {
+    fork choose-a-b0 at="prop:28" {
         arm "(= path_a #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_a #b0)"
@@ -21,11 +21,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-a-b0 at="prop:30" {
+    fork choose-a-b0 at="prop:28" {
         arm "(= path_a #b0)"
         arm "(= path_a #b1)"
     }
-    join resume-label-done at="prop:31"
+    join resume-label-done at="prop:29"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

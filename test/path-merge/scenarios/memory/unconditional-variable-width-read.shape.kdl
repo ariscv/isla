@@ -2,7 +2,7 @@ shape unconditional-variable-width-read
 observe out_value
 
 mode off {
-    fork choose-size-mode at="prop:540" {
+    fork choose-size-mode at="prop:538" {
         arm "(= path_mode #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_mode #b0)"
@@ -21,16 +21,16 @@ mode off {
 }
 
 mode merged {
-    fork choose-size-mode at="prop:540" {
+    fork choose-size-mode at="prop:538" {
         arm "(= path_mode #b0)"
         arm "(= path_mode #b1)"
     }
-    join resume-size-mode at="prop:540"
-    fork choose-data-load at="prop:541" {
+    join resume-size-mode at="prop:538"
+    fork choose-data-load at="prop:539" {
         arm "(= path_mode #b0)"
         arm "(= path_mode #b1)"
     }
-    join resume-out-value-finish-value at="prop:542"
+    join resume-out-value-finish-value at="prop:540"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

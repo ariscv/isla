@@ -2,9 +2,9 @@ shape sequential-live-string-groups
 observe out_value
 
 mode off {
-    fork choose-a-b0 at="prop:36" {
+    fork choose-a-b0 at="prop:34" {
         arm "(= path_a #b0)" {
-            fork choose-b-b0 at="prop:37" {
+            fork choose-b-b0 at="prop:35" {
                 arm "(= path_b #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_a #b0) (= path_b #b0))"
@@ -22,7 +22,7 @@ mode off {
             }
         }
         arm "(= path_a #b1)" {
-            fork choose-b-b0 at="prop:37" {
+            fork choose-b-b0 at="prop:35" {
                 arm "(= path_b #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_a #b1) (= path_b #b0))"
@@ -43,21 +43,21 @@ mode off {
 }
 
 mode merged {
-    fork choose-a-b0 at="prop:36" {
+    fork choose-a-b0 at="prop:34" {
         arm "(= path_a #b0)" {
-            fork choose-b-b0 at="prop:37" {
+            fork choose-b-b0 at="prop:35" {
                 arm "(= path_b #b0)"
                 arm "(= path_b #b1)"
             }
         }
         arm "(= path_a #b1)" {
-            fork choose-b-b0 at="prop:37" {
+            fork choose-b-b0 at="prop:35" {
                 arm "(= path_b #b0)"
                 arm "(= path_b #b1)"
             }
         }
     }
-    join resume-out-value-encode-label at="prop:39" {
+    join resume-out-value-encode-label at="prop:37" {
         group "(and (= path_a #b0) (= path_b #b0))" "(and (= path_a #b1) (= path_b #b1))" {
             leaf done at="prop:end" kind="normal" {
                 guard "(or (and (= path_a #b0) (= path_b #b0)) (and (= path_a #b1) (= path_b #b1)))"

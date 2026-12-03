@@ -2,7 +2,7 @@ shape union-reference-same
 observe out_value
 
 mode off {
-    fork choose-chosen-payload at="prop:37" {
+    fork choose-chosen-payload at="prop:35" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,11 +21,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-chosen-payload at="prop:37" {
+    fork choose-chosen-payload at="prop:35" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-finish-observe at="prop:38"
+    join resume-finish-observe at="prop:36"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

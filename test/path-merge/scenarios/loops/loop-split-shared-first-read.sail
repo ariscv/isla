@@ -3,8 +3,6 @@
 // title = "升序拆片共用首笔表读取"
 // intent = "段数与宽度来自同一返回元组，首段偏移为零。共享表读取后按各片宽度写入。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // loop_entries = [{ function = "read_table", arg = 0, values = [0, 1] }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x11" }, accesses = [{ operation = "write", address = "0x9000", bytes = 1, data = "0x11" }, { operation = "write", address = "0x9001", bytes = 1, data = "0x22" }, { operation = "read", address = "0x9000", bytes = 1, data = "0x11" }, { operation = "write", address = "0x9008", bytes = 2, data = "0x1111" }] },

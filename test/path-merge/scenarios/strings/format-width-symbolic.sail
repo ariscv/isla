@@ -2,8 +2,6 @@
 // title = "格式化需要完整的具体值候选"
 // intent = "原先宽度具体化缺候选，现在格式化保留长度和数据。x=1 时按 y 格式化 12 或 13 位零，并与 12 位零的字符串比较。两种长度产生不同的返回值。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "UnknownFiniteDomain", count = 0 }, { reason = "RetryOperand", subreason = "Scalar", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xa1" }, accesses = [] },

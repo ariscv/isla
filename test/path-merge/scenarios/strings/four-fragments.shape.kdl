@@ -2,9 +2,9 @@ shape four-fragments
 observe out_value
 
 mode off {
-    fork choose-high-x at="prop:32" {
+    fork choose-high-x at="prop:30" {
         arm "(= path_x #b0)" {
-            fork choose-label-y at="prop:33" {
+            fork choose-label-y at="prop:31" {
                 arm "(= path_y #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_x #b0) (= path_y #b0))"
@@ -22,7 +22,7 @@ mode off {
             }
         }
         arm "(= path_x #b1)" {
-            fork choose-label-y-2 at="prop:36" {
+            fork choose-label-y-2 at="prop:34" {
                 arm "(= path_y #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_x #b1) (= path_y #b0))"
@@ -43,28 +43,28 @@ mode off {
 }
 
 mode merged {
-    fork choose-high-x at="prop:32" {
+    fork choose-high-x at="prop:30" {
         arm "(= path_x #b0)" {
-            fork choose-label-y at="prop:33" {
+            fork choose-label-y at="prop:31" {
                 arm "(= path_y #b0)"
                 arm "(= path_y #b1)"
             }
-            join resume-label-y at="prop:33"
+            join resume-label-y at="prop:31"
         }
         arm "(= path_x #b1)" {
-            fork choose-label-y-2 at="prop:36" {
+            fork choose-label-y-2 at="prop:34" {
                 arm "(= path_y #b0)"
                 arm "(= path_y #b1)"
             }
-            join resume-label-y-2 at="prop:36"
+            join resume-label-y-2 at="prop:34"
         }
     }
-    join resume-out-value-project-label at="prop:39"
-    fork choose-high-label at="project_label:26" {
+    join resume-out-value-project-label at="prop:37"
+    fork choose-high-label at="project_label:24" {
         arm "(= path_y #b0)"
         arm "(= path_y #b1)"
     }
-    join resume-high-label at="project_label:26"
+    join resume-high-label at="project_label:24"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

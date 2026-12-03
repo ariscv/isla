@@ -2,8 +2,6 @@
 // title = "四个结果组各自读取 R"
 // intent = "x、y 选出 a 至 d 的四个叶子，各读 R 一次。同一读值写入 path_z 和 out_value，四个标签共用一次投影。"
 // inputs = { path_x = 1, path_y = 1, path_z = 1 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // register_reads = { R = 1 }
 // must_merge = "四个字符串按 x、y 选择，每个输入仍恰好产生原分支的一笔 ReadReg(R)，读值与 path_z 相同。"
 // expected_outcomes = [

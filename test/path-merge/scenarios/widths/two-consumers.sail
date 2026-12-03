@@ -3,8 +3,6 @@
 // intent = "四个切片的符号位依次为 1、0、1、0，宽度至少 48 的是后两种。扩展后的符号位投影只执行一次。"
 // inputs = { path_mode = 2 }
 // registers = ["wide"]
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "两个消费者共享一个模式，切片按带守卫的位宽只执行一次，四个互斥输入共用一条路径。"
 // status = "ready"
 // loop_entries = [{ function = "slice_address", arg = 0, values = ["symbolic"] }]

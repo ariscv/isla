@@ -4,8 +4,6 @@
 // inputs = { path_control = 3 }
 // observe = "out_flags"
 // registers = ["out_test"]
-// expect_paths_unmerged = 8
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0], values = { out_flags = "#b10", out_test = "#b1" }, accesses = [] },
 //   { input = [1], values = { out_flags = "#b10", out_test = "#b1" }, accesses = [] },

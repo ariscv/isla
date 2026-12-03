@@ -2,8 +2,6 @@
 // title = "调用方捕获臂内异常"
 // intent = "x=1 的 Stop 被捕获并给出 1，x=0 正常给出 0。try/catch 的两个出口在写回前汇合。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "异常被捕获后有共同的正常后继。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b0" }, accesses = [] },

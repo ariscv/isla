@@ -2,7 +2,7 @@ shape union-width-append
 observe out_value
 
 mode off {
-    fork choose-v-response at="prop:35" {
+    fork choose-v-response at="prop:33" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,16 +21,16 @@ mode off {
 }
 
 mode merged {
-    fork choose-v-response at="prop:35" {
+    fork choose-v-response at="prop:33" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-v at="prop:36"
-    fork choose-short-x at="check_payload:31" {
+    join resume-v at="prop:34"
+    fork choose-short-x at="check_payload:29" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-short-x at="check_payload:31"
+    join resume-short-x at="check_payload:29"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

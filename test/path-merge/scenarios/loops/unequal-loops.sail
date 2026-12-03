@@ -2,8 +2,6 @@
 // title = "两臂执行不同次数的有界循环"
 // intent = "从 0 开始，左臂用 0 翻转一次，右臂依次用 0、1 翻转两次。两臂结果为 1、0，退出循环后共用一次写回。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "循环结束后只保留最终一位，且没有外部效应。"
 // loop_entries = [{ function = "left_step", arg = 0, values = [0] }, { function = "right_step", arg = 0, values = [0, 1] }]
 // expected_outcomes = [

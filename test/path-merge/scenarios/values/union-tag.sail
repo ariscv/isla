@@ -2,8 +2,6 @@
 // title = "区分 union 的不同标签与单位负载"
 // intent = "x=0 取 Q() 并写 00，x=1 取 P(1) 并写 11。关闭合并时两臂各进入一次续接，汇合后只进入一次。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "标签与一位负载都可按输入确定。"
 // status = "ready"
 // expected_outcomes = [

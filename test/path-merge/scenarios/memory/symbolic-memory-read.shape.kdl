@@ -2,7 +2,7 @@ shape symbolic-memory-read
 observe out_value
 
 mode off {
-    fork choose-high-x at="prop:34" {
+    fork choose-high-x at="prop:32" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,11 +21,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-high-x at="prop:34" {
+    fork choose-high-x at="prop:32" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-probe-join-caller at="prop:35"
+    join resume-probe-join-caller at="prop:33"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

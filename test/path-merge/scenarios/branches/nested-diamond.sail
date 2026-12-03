@@ -2,9 +2,7 @@
 // title = "合并两层菱形分叉"
 // intent = "两次内层选择分别给出 00/01 和 10/11，因此结果是 x @ y。每个内层后继合并后各进入一次，外层公共写回从四次降到一次。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 4
 // must_merge = "四种结果都是两位位向量，且状态写入相同。"
-// expect_paths_merged = 1
 // loop_entries = [{ function = "inner_result", arg = 0, values = [0, 1] }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b00" }, accesses = [] },

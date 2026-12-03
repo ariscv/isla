@@ -3,8 +3,6 @@
 // title = "段数与写入数据同时不同：只按段数拆，数据仍合并"
 // intent = "path_low 决定段数（控制变量），path_v 决定写入数据（数据）。八个输入共享三种段数，循环入口应有 3 支，关闭合并时有 6 条完成路径。每支内写入数据是带守卫的值。三种段数各含两种数据，循环出口共用一次计数写回。"
 // inputs = { path_low = 2, path_v = 1 }
-// expect_paths_unmerged = 6
-// expect_paths_merged = 1
 // symbolic_loop_decisions = 0
 // loop_entries = [{ function = "write_segments", arg = 0, values = [1, 2, 4] }]
 // must_merge = "path_v 的两种取值只影响写入数据，在每个段数分支内合并；循环结束后三支再合并为一条。"

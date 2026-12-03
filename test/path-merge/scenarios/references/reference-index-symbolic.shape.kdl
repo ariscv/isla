@@ -2,7 +2,7 @@ shape reference-index-symbolic
 observe out_value
 
 mode off {
-    fork choose-value-x at="prop:42" {
+    fork choose-value-x at="prop:40" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(= path_x #b1)" {
-            fork choose-chosen-refs at="prop:43" {
+            fork choose-chosen-refs at="prop:41" {
                 arm "(= path_y #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_x #b1) (= path_y #b0))"
@@ -32,16 +32,16 @@ mode off {
 }
 
 mode merged {
-    fork choose-value-x at="prop:42" {
+    fork choose-value-x at="prop:40" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)" {
-            fork choose-chosen at="prop:45" {
+            fork choose-chosen at="prop:43" {
                 arm "(= path_y #b0)"
                 arm "(= path_y #b1)"
             }
         }
     }
-    join resume-finish-value at="prop:47"
+    join resume-finish-value at="prop:45"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

@@ -2,8 +2,6 @@
 // title = "只在一个分支读取"
 // intent = "仅 x=1 从 0x1000 读零扩展的 y 并返回其最低位；x=0 没有访问且返回 0。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "使用读守卫保留 x=1 的单笔读和 x=0 的空序列。"
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b0" }, accesses = [] },

@@ -2,8 +2,6 @@
 // title = "union 汇合同时保留标签和引用载荷"
 // intent = "x=0 和 x=1 选同一构造子内的不同引用，x=2 和 x=3 选空载荷。只有非空值读取选中寄存器。"
 // inputs = { path_x = 2 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "IncompatibleState", count = 0 }, { reason = "UnionPayload", count = 0 }]
 // registers = ["R", "S"]
 // expected_outcomes = [

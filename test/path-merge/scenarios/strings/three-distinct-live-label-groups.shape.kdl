@@ -2,9 +2,9 @@ shape three-distinct-live-label-groups
 observe out_value
 
 mode off {
-    fork choose-a-b0 at="prop:48" {
+    fork choose-a-b0 at="prop:46" {
         arm "(= path_a #b0)" {
-            fork choose-z-b0 at="prop:49" {
+            fork choose-z-b0 at="prop:47" {
                 arm "(= path_z #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_a #b0) (= path_z #b0))"
@@ -22,7 +22,7 @@ mode off {
             }
         }
         arm "(= path_a #b1)" {
-            fork choose-w-b0 at="prop:52" {
+            fork choose-w-b0 at="prop:50" {
                 arm "(= path_w #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_a #b1) (= path_w #b0))"
@@ -43,31 +43,31 @@ mode off {
 }
 
 mode merged {
-    fork choose-a-b0 at="prop:48" {
+    fork choose-a-b0 at="prop:46" {
         arm "(= path_a #b0)" {
-            fork choose-z-b0 at="prop:49" {
+            fork choose-z-b0 at="prop:47" {
                 arm "(= path_z #b0)"
                 arm "(= path_z #b1)"
             }
         }
         arm "(= path_a #b1)" {
-            fork choose-w-b0 at="prop:52" {
+            fork choose-w-b0 at="prop:50" {
                 arm "(= path_w #b0)"
                 arm "(= path_w #b1)"
             }
         }
     }
-    join resume-out-value-r at="prop:55" {
+    join resume-out-value-r at="prop:53" {
         group "(and (= path_a #b0) (= path_z #b0))"
         group "(and (= path_a #b0) (= path_z #b1))" "(and (= path_a #b1) (= path_w #b0))" {
-            fork choose-a-b0-2 at="prop:57" {
+            fork choose-a-b0-2 at="prop:55" {
                 arm "(= path_a #b0)"
                 arm "(= path_a #b1)"
             }
         }
         group "(and (= path_a #b1) (= path_w #b1))"
     }
-    join resume-out-value-expected at="prop:59" {
+    join resume-out-value-expected at="prop:57" {
         group "(and (= path_a #b0) (= path_z #b0))" {
             leaf done at="prop:end" kind="normal" {
                 guard "(and (= path_a #b0) (= path_z #b0))"
@@ -93,32 +93,32 @@ mode merged {
 }
 
 mode merged profile="long" {
-    fork choose-a-b0 at="prop:48" {
+    fork choose-a-b0 at="prop:46" {
         arm "(= path_a #b0)" {
-            fork choose-z-b0 at="prop:49" {
+            fork choose-z-b0 at="prop:47" {
                 arm "(= path_z #b0)"
                 arm "(= path_z #b1)"
             }
         }
         arm "(= path_a #b1)" {
-            fork choose-w-b0 at="prop:52" {
+            fork choose-w-b0 at="prop:50" {
                 arm "(= path_w #b0)"
                 arm "(= path_w #b1)"
             }
         }
     }
-    join resume-out-value-r at="prop:55" {
+    join resume-out-value-r at="prop:53" {
         group "(and (= path_a #b0) (= path_z #b0))"
         group "(and (= path_a #b0) (= path_z #b1))" "(and (= path_a #b1) (= path_w #b0))" {
-            fork choose-a-b0-2 at="prop:57" {
+            fork choose-a-b0-2 at="prop:55" {
                 arm "(= path_a #b0)" {
-                    fork choose-a-b0-3 at="prop:57" {
+                    fork choose-a-b0-3 at="prop:55" {
                         arm "false"
                         arm "true"
                     }
                 }
                 arm "(= path_a #b1)" {
-                    fork choose-w-b0-2 at="prop:58" {
+                    fork choose-w-b0-2 at="prop:56" {
                         arm "false"
                         arm "true"
                     }
@@ -127,7 +127,7 @@ mode merged profile="long" {
         }
         group "(and (= path_a #b1) (= path_w #b1))"
     }
-    join resume-out-value-expected at="prop:59" {
+    join resume-out-value-expected at="prop:57" {
         group "(and (= path_a #b0) (= path_z #b0))" {
             leaf done at="prop:end" kind="normal" {
                 guard "(and (= path_a #b0) (= path_z #b0))"

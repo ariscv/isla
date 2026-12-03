@@ -2,7 +2,7 @@ shape nonreturning-call-with-normal-join
 observe out_value A
 
 mode off {
-    fork choose-value-x at="prop:40" {
+    fork choose-value-x at="prop:38" {
         arm "(= path_x #b00)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b00)"
@@ -12,7 +12,7 @@ mode off {
             }
         }
         arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))" {
-            fork choose-value-x-2 at="prop:40" {
+            fork choose-value-x-2 at="prop:38" {
                 arm "(= path_x #b01)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b01)"
@@ -22,7 +22,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_x #b10) (= path_x #b11))" {
-                    fork choose-value-x-3 at="prop:40" {
+                    fork choose-value-x-3 at="prop:38" {
                         arm "(= path_x #b10)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(= path_x #b10)"
@@ -32,7 +32,7 @@ mode off {
                             }
                         }
                         arm "(= path_x #b11)" {
-                            leaf finish-halt-exit at="halt:33" kind="exit" {
+                            leaf finish-halt-exit at="halt:31" kind="exit" {
                                 guard "(= path_x #b11)"
                                 reg out_value "#x00"
                                 reg A "#xd4"
@@ -46,16 +46,16 @@ mode off {
 }
 
 mode merged {
-    fork choose-value-x at="prop:40" {
+    fork choose-value-x at="prop:38" {
         arm "(= path_x #b00)"
         arm "(or (= path_x #b01) (= path_x #b10) (= path_x #b11))" {
-            fork choose-value-x-2 at="prop:40" {
+            fork choose-value-x-2 at="prop:38" {
                 arm "(= path_x #b01)"
                 arm "(or (= path_x #b10) (= path_x #b11))" {
-                    fork choose-value-x-3 at="prop:40" {
+                    fork choose-value-x-3 at="prop:38" {
                         arm "(= path_x #b10)"
                         arm "(= path_x #b11)" {
-                            leaf finish-halt-exit at="halt:33" kind="exit" {
+                            leaf finish-halt-exit at="halt:31" kind="exit" {
                                 guard "(= path_x #b11)"
                                 reg out_value "#x00"
                                 reg A "#xd4"
@@ -66,7 +66,7 @@ mode merged {
             }
         }
     }
-    join resume-finish-value at="prop:44"
+    join resume-finish-value at="prop:42"
     leaf done at="prop:end" kind="normal" {
         guard "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))"
         return "true"

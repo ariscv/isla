@@ -2,9 +2,9 @@ shape control-and-data
 observe out_value
 
 mode off {
-    fork choose-data-v at="prop:58" {
+    fork choose-data-v at="prop:56" {
         arm "(= path_v #b0)" {
-            fork choose-low-b00 at="split:36" {
+            fork choose-low-b00 at="split:34" {
                 arm "(= path_low #b00)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_low #b00) (= path_v #b0))"
@@ -13,7 +13,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_low #b01) (= path_low #b10) (= path_low #b11))" {
-                    fork choose-low-b00-2 at="split:36" {
+                    fork choose-low-b00-2 at="split:34" {
                         arm "(= path_low #b10)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(and (= path_low #b10) (= path_v #b0))"
@@ -33,7 +33,7 @@ mode off {
             }
         }
         arm "(= path_v #b1)" {
-            fork choose-low-b00 at="split:36" {
+            fork choose-low-b00 at="split:34" {
                 arm "(= path_low #b00)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_low #b00) (= path_v #b1))"
@@ -42,7 +42,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_low #b01) (= path_low #b10) (= path_low #b11))" {
-                    fork choose-low-b00-2 at="split:36" {
+                    fork choose-low-b00-2 at="split:34" {
                         arm "(= path_low #b10)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(and (= path_low #b10) (= path_v #b1))"
@@ -65,41 +65,41 @@ mode off {
 }
 
 mode merged {
-    fork choose-data-v at="prop:58" {
+    fork choose-data-v at="prop:56" {
         arm "(= path_v #b0)"
         arm "(= path_v #b1)"
     }
-    join resume-n-bytes at="prop:59"
-    fork choose-low-b00 at="split:36" {
+    join resume-n-bytes at="prop:57"
+    fork choose-low-b00 at="split:34" {
         arm "(= path_low #b00)"
         arm "(or (= path_low #b01) (= path_low #b10) (= path_low #b11))" {
-            fork choose-low-b00-2 at="split:36" {
+            fork choose-low-b00-2 at="split:34" {
                 arm "(= path_low #b10)"
                 arm "(or (= path_low #b01) (= path_low #b11))"
             }
         }
     }
     join split-join-end at="split:end"
-    fork choose-count-write-segments at="prop:60" {
+    fork choose-count-write-segments at="prop:58" {
         arm "(= path_low #b00)"
         arm "(or (= path_low #b01) (= path_low #b10) (= path_low #b11))" {
-            fork choose-count-write-segments at="prop:60" {
+            fork choose-count-write-segments at="prop:58" {
                 arm "(= path_low #b10)"
                 arm "(or (= path_low #b01) (= path_low #b11))"
             }
         }
     }
-    join resume-out-value-finish-value at="prop:61"
-    fork choose-count-low at="prop:62" {
+    join resume-out-value-finish-value at="prop:59"
+    fork choose-count-low at="prop:60" {
         arm "(= path_low #b00)"
         arm "(or (= path_low #b01) (= path_low #b10) (= path_low #b11))" {
-            fork choose-count-low-2 at="prop:62" {
+            fork choose-count-low-2 at="prop:60" {
                 arm "(= path_low #b10)"
                 arm "(or (= path_low #b01) (= path_low #b11))"
             }
         }
     }
-    join resume-count-low at="prop:62"
+    join resume-count-low at="prop:60"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"
@@ -108,28 +108,28 @@ mode merged {
 }
 
 mode merged profile="long" {
-    fork choose-data-v at="prop:58" {
+    fork choose-data-v at="prop:56" {
         arm "(= path_v #b0)"
         arm "(= path_v #b1)"
     }
-    join resume-n-bytes at="prop:59"
-    fork choose-low-b00 at="split:36" {
+    join resume-n-bytes at="prop:57"
+    fork choose-low-b00 at="split:34" {
         arm "(= path_low #b00)"
         arm "(or (= path_low #b01) (= path_low #b10) (= path_low #b11))" {
-            fork choose-low-b00-2 at="split:36" {
+            fork choose-low-b00-2 at="split:34" {
                 arm "(= path_low #b10)"
                 arm "(or (= path_low #b01) (= path_low #b11))"
             }
         }
     }
     join split-join-end at="split:end"
-    fork choose-count-write-segments at="prop:60" {
+    fork choose-count-write-segments at="prop:58" {
         arm "(= path_low #b00)"
         arm "(or (= path_low #b01) (= path_low #b10) (= path_low #b11))" {
-            fork choose-count-write-segments at="prop:60" {
+            fork choose-count-write-segments at="prop:58" {
                 arm "(= path_low #b10)"
                 arm "(or (= path_low #b01) (= path_low #b11))" {
-                    fork choose-store-x0000000000002000 at="write_segments:45" {
+                    fork choose-store-x0000000000002000 at="write_segments:43" {
                         arm "false"
                         arm "true"
                     }
@@ -137,213 +137,213 @@ mode merged profile="long" {
             }
         }
     }
-    join resume-store-x0000000000002000 at="write_segments:45" {
+    join resume-store-x0000000000002000 at="write_segments:43" {
         group "(= path_low #b00)"
         group "(= path_low #b10)"
         group "(or (= path_low #b01) (= path_low #b11))" "false" {
-            fork choose-store-x0000000000002000-2 at="write_segments:45" {
+            fork choose-store-x0000000000002000-2 at="write_segments:43" {
                 arm "false"
                 arm "true"
             }
         }
     }
-    join resume-store-x0000000000002000-2 at="write_segments:45" {
+    join resume-store-x0000000000002000-2 at="write_segments:43" {
         group "(= path_low #b00)"
         group "(= path_low #b10)"
         group "(or (= path_low #b01) (= path_low #b11))" "false" {
-            fork choose-data-off at="write_segments:46" {
+            fork choose-data-off at="write_segments:44" {
                 arm "false"
                 arm "true"
             }
         }
     }
-    join resume-data-off at="write_segments:46" {
+    join resume-data-off at="write_segments:44" {
         group "(= path_low #b00)"
         group "(= path_low #b10)"
         group "(or (= path_low #b01) (= path_low #b11))" "false" {
-            fork choose-data-off-2 at="write_segments:46" {
+            fork choose-data-off-2 at="write_segments:44" {
                 arm "false"
                 arm "true"
             }
         }
     }
-    join resume-data-off-2 at="write_segments:46" {
+    join resume-data-off-2 at="write_segments:44" {
         group "(= path_low #b00)"
         group "(= path_low #b10)"
         group "(or (= path_low #b01) (= path_low #b11))" "false" {
-            fork choose-data-off-3 at="write_segments:46" {
+            fork choose-data-off-3 at="write_segments:44" {
                 arm "false"
                 arm "true"
             }
         }
     }
-    join resume-data-off-3 at="write_segments:46" {
+    join resume-data-off-3 at="write_segments:44" {
         group "(= path_low #b00)"
         group "(= path_low #b10)"
         group "(or (= path_low #b01) (= path_low #b11))" "false" {
-            fork choose-data-off-4 at="write_segments:46" {
+            fork choose-data-off-4 at="write_segments:44" {
                 arm "false"
                 arm "true"
             }
         }
     }
-    join resume-data-off-4 at="write_segments:46" {
+    join resume-data-off-4 at="write_segments:44" {
         group "(= path_low #b00)"
         group "(= path_low #b10)"
         group "(or (= path_low #b01) (= path_low #b11))" "false" {
-            fork choose-store-x0000000000002000-3 at="write_segments:45" {
+            fork choose-store-x0000000000002000-3 at="write_segments:43" {
                 arm "false"
                 arm "true"
             }
         }
     }
-    join resume-store-x0000000000002000-3 at="write_segments:45" {
+    join resume-store-x0000000000002000-3 at="write_segments:43" {
         group "(= path_low #b00)"
         group "(= path_low #b10)"
         group "(or (= path_low #b01) (= path_low #b11))" "false" {
-            fork choose-store-x0000000000002000-4 at="write_segments:45" {
+            fork choose-store-x0000000000002000-4 at="write_segments:43" {
                 arm "false"
                 arm "true"
             }
         }
     }
-    join resume-store-x0000000000002000-4 at="write_segments:45" {
+    join resume-store-x0000000000002000-4 at="write_segments:43" {
         group "(= path_low #b00)"
         group "(= path_low #b10)"
         group "(or (= path_low #b01) (= path_low #b11))" "false" {
-            fork choose-store-x0000000000002000 at="write_segments:45" {
+            fork choose-store-x0000000000002000 at="write_segments:43" {
                 arm "false"
                 arm "true"
             }
-            join resume-store-x0000000000002000 at="write_segments:45"
-            fork choose-store-x0000000000002000-2 at="write_segments:45" {
+            join resume-store-x0000000000002000 at="write_segments:43"
+            fork choose-store-x0000000000002000-2 at="write_segments:43" {
                 arm "false"
                 arm "true"
             }
-            join resume-store-x0000000000002000-2 at="write_segments:45"
-            fork choose-data-off at="write_segments:46" {
+            join resume-store-x0000000000002000-2 at="write_segments:43"
+            fork choose-data-off at="write_segments:44" {
                 arm "false"
                 arm "true"
             }
-            join resume-data-off at="write_segments:46"
-            fork choose-data-off-2 at="write_segments:46" {
+            join resume-data-off at="write_segments:44"
+            fork choose-data-off-2 at="write_segments:44" {
                 arm "false"
                 arm "true"
             }
-            join resume-data-off-2 at="write_segments:46"
-            fork choose-data-off-3 at="write_segments:46" {
+            join resume-data-off-2 at="write_segments:44"
+            fork choose-data-off-3 at="write_segments:44" {
                 arm "false"
                 arm "true"
             }
-            join resume-data-off-3 at="write_segments:46"
-            fork choose-data-off-4 at="write_segments:46" {
+            join resume-data-off-3 at="write_segments:44"
+            fork choose-data-off-4 at="write_segments:44" {
                 arm "false"
                 arm "true"
             }
-            join resume-data-off-4 at="write_segments:46"
-            fork choose-store-x0000000000002000-3 at="write_segments:45" {
+            join resume-data-off-4 at="write_segments:44"
+            fork choose-store-x0000000000002000-3 at="write_segments:43" {
                 arm "false"
                 arm "true"
             }
-            join resume-store-x0000000000002000-3 at="write_segments:45"
-            fork choose-store-x0000000000002000-4 at="write_segments:45" {
+            join resume-store-x0000000000002000-3 at="write_segments:43"
+            fork choose-store-x0000000000002000-4 at="write_segments:43" {
                 arm "false"
                 arm "true"
             }
-            join resume-store-x0000000000002000-4 at="write_segments:45"
-            fork choose-store-x0000000000002000 at="write_segments:45" {
+            join resume-store-x0000000000002000-4 at="write_segments:43"
+            fork choose-store-x0000000000002000 at="write_segments:43" {
                 arm "false"
                 arm "true"
             }
-            join resume-store-x0000000000002000 at="write_segments:45"
-            fork choose-store-x0000000000002000-2 at="write_segments:45" {
+            join resume-store-x0000000000002000 at="write_segments:43"
+            fork choose-store-x0000000000002000-2 at="write_segments:43" {
                 arm "false"
                 arm "true"
             }
-            join resume-store-x0000000000002000-2 at="write_segments:45"
-            fork choose-data-off at="write_segments:46" {
+            join resume-store-x0000000000002000-2 at="write_segments:43"
+            fork choose-data-off at="write_segments:44" {
                 arm "false"
                 arm "true"
             }
-            join resume-data-off at="write_segments:46"
-            fork choose-data-off-2 at="write_segments:46" {
+            join resume-data-off at="write_segments:44"
+            fork choose-data-off-2 at="write_segments:44" {
                 arm "false"
                 arm "true"
             }
-            join resume-data-off-2 at="write_segments:46"
-            fork choose-data-off-3 at="write_segments:46" {
+            join resume-data-off-2 at="write_segments:44"
+            fork choose-data-off-3 at="write_segments:44" {
                 arm "false"
                 arm "true"
             }
-            join resume-data-off-3 at="write_segments:46"
-            fork choose-data-off-4 at="write_segments:46" {
+            join resume-data-off-3 at="write_segments:44"
+            fork choose-data-off-4 at="write_segments:44" {
                 arm "false"
                 arm "true"
             }
-            join resume-data-off-4 at="write_segments:46"
-            fork choose-store-x0000000000002000-3 at="write_segments:45" {
+            join resume-data-off-4 at="write_segments:44"
+            fork choose-store-x0000000000002000-3 at="write_segments:43" {
                 arm "false"
                 arm "true"
             }
-            join resume-store-x0000000000002000-3 at="write_segments:45"
-            fork choose-store-x0000000000002000-4 at="write_segments:45" {
+            join resume-store-x0000000000002000-3 at="write_segments:43"
+            fork choose-store-x0000000000002000-4 at="write_segments:43" {
                 arm "false"
                 arm "true"
             }
-            join resume-store-x0000000000002000-4 at="write_segments:45"
-            fork choose-store-x0000000000002000 at="write_segments:45" {
+            join resume-store-x0000000000002000-4 at="write_segments:43"
+            fork choose-store-x0000000000002000 at="write_segments:43" {
                 arm "false"
                 arm "true"
             }
-            join resume-store-x0000000000002000 at="write_segments:45"
-            fork choose-store-x0000000000002000-2 at="write_segments:45" {
+            join resume-store-x0000000000002000 at="write_segments:43"
+            fork choose-store-x0000000000002000-2 at="write_segments:43" {
                 arm "false"
                 arm "true"
             }
-            join resume-store-x0000000000002000-2 at="write_segments:45"
-            fork choose-data-off at="write_segments:46" {
+            join resume-store-x0000000000002000-2 at="write_segments:43"
+            fork choose-data-off at="write_segments:44" {
                 arm "false"
                 arm "true"
             }
-            join resume-data-off at="write_segments:46"
-            fork choose-data-off-2 at="write_segments:46" {
+            join resume-data-off at="write_segments:44"
+            fork choose-data-off-2 at="write_segments:44" {
                 arm "false"
                 arm "true"
             }
-            join resume-data-off-2 at="write_segments:46"
-            fork choose-data-off-3 at="write_segments:46" {
+            join resume-data-off-2 at="write_segments:44"
+            fork choose-data-off-3 at="write_segments:44" {
                 arm "false"
                 arm "true"
             }
-            join resume-data-off-3 at="write_segments:46"
-            fork choose-data-off-4 at="write_segments:46" {
+            join resume-data-off-3 at="write_segments:44"
+            fork choose-data-off-4 at="write_segments:44" {
                 arm "false"
                 arm "true"
             }
-            join resume-data-off-4 at="write_segments:46"
-            fork choose-store-x0000000000002000-3 at="write_segments:45" {
+            join resume-data-off-4 at="write_segments:44"
+            fork choose-store-x0000000000002000-3 at="write_segments:43" {
                 arm "false"
                 arm "true"
             }
-            join resume-store-x0000000000002000-3 at="write_segments:45"
-            fork choose-store-x0000000000002000-4 at="write_segments:45" {
+            join resume-store-x0000000000002000-3 at="write_segments:43"
+            fork choose-store-x0000000000002000-4 at="write_segments:43" {
                 arm "false"
                 arm "true"
             }
-            join resume-store-x0000000000002000-4 at="write_segments:45"
+            join resume-store-x0000000000002000-4 at="write_segments:43"
         }
     }
-    join resume-out-value-finish-value at="prop:61"
-    fork choose-count-low at="prop:62" {
+    join resume-out-value-finish-value at="prop:59"
+    fork choose-count-low at="prop:60" {
         arm "(= path_low #b00)"
         arm "(or (= path_low #b01) (= path_low #b10) (= path_low #b11))" {
-            fork choose-count-low-2 at="prop:62" {
+            fork choose-count-low-2 at="prop:60" {
                 arm "(= path_low #b10)"
                 arm "(or (= path_low #b01) (= path_low #b11))"
             }
         }
     }
-    join resume-count-low at="prop:62"
+    join resume-count-low at="prop:60"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

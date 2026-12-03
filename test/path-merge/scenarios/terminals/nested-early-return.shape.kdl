@@ -2,7 +2,7 @@ shape nested-early-return
 observe out_value A
 
 mode off {
-    fork choose-x at="pick:40" {
+    fork choose-x at="pick:38" {
         arm "(or (= path_x #b00) (= path_x #b01))" {
             leaf done at="prop:end" kind="normal" {
                 guard "(or (= path_x #b00) (= path_x #b01))"
@@ -12,7 +12,7 @@ mode off {
             }
         }
         arm "(or (= path_x #b10) (= path_x #b11))" {
-            fork choose-x-x33 at="pick:41" {
+            fork choose-x-x33 at="pick:39" {
                 arm "(= path_x #b10)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b10)"
@@ -37,10 +37,10 @@ mode off {
 }
 
 mode merged {
-    fork choose-x at="pick:40" {
+    fork choose-x at="pick:38" {
         arm "(or (= path_x #b00) (= path_x #b01))"
         arm "(or (= path_x #b10) (= path_x #b11))" {
-            fork choose-x-x33 at="pick:41" {
+            fork choose-x-x33 at="pick:39" {
                 arm "(= path_x #b10)"
                 arm "(= path_x #b11)" {
                     ret pick-ret-1 at="pick:#1"
@@ -48,7 +48,7 @@ mode merged {
             }
         }
     }
-    join resume-probe-join-fallthrough at="pick:46"
+    join resume-probe-join-fallthrough at="pick:44"
     join pick-join-end at="pick:end"
     leaf done at="prop:end" kind="normal" {
         guard "true"

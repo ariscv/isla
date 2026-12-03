@@ -3,8 +3,6 @@
 // intent = "同一设备地址接受 4 或 8 字节，另一设备地址只接受 4 字节。逐输入核对补零、取位、局部写入和拒绝结果。"
 // inputs = { path_mode = 2 }
 // registers = ["device_state"]
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "不同读宽的结果扩展到共同位宽，设备写入由各自的地址和宽度守卫选择。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x0000000000000001", device_state = "#xabcdef0100000003" }, accesses = [] },

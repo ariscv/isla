@@ -2,7 +2,7 @@ shape positive-width-common-tail
 observe out_value
 
 mode off {
-    fork choose-width-mode at="prop:34" {
+    fork choose-width-mode at="prop:32" {
         arm "(= path_mode #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_mode #b0)"
@@ -21,21 +21,21 @@ mode off {
 }
 
 mode merged {
-    fork choose-width-mode at="prop:34" {
+    fork choose-width-mode at="prop:32" {
         arm "(= path_mode #b0)"
         arm "(= path_mode #b1)"
     }
-    join resume-width-mode at="prop:34"
-    fork choose-raw-load at="prop:35" {
+    join resume-width-mode at="prop:32"
+    fork choose-raw-load at="prop:33" {
         arm "(= path_mode #b0)"
         arm "(= path_mode #b1)"
     }
-    join resume-out-value-width-tail at="prop:36"
-    fork choose-out-value-mode at="prop:37" {
+    join resume-out-value-width-tail at="prop:34"
+    fork choose-out-value-mode at="prop:35" {
         arm "(= path_mode #b0)"
         arm "(= path_mode #b1)"
     }
-    join resume-out-value-mode at="prop:37"
+    join resume-out-value-mode at="prop:35"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

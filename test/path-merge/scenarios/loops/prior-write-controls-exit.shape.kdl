@@ -2,9 +2,9 @@ shape prior-write-controls-exit
 observe out_value
 
 mode off {
-    fork choose-byte-value at="walk_memory:39" {
+    fork choose-byte-value at="walk_memory:37" {
         arm "(or (= path_x #b00) (= path_x #b10))" {
-            fork choose-byte-value at="walk_memory:39" {
+            fork choose-byte-value at="walk_memory:37" {
                 arm "(= path_x #b00)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b00)"
@@ -36,14 +36,14 @@ mode off {
 }
 
 mode merged {
-    fork choose-byte-value at="walk_memory:39" {
+    fork choose-byte-value at="walk_memory:37" {
         arm "(or (= path_x #b00) (= path_x #b10))"
         arm "(or (= path_x #b01) (= path_x #b11))"
     }
-    join resume-store-base at="walk_memory:40"
-    fork choose-previous-x01 at="walk_memory:36" {
+    join resume-store-base at="walk_memory:38"
+    fork choose-previous-x01 at="walk_memory:34" {
         arm "(or (= path_x #b00) (= path_x #b10))" {
-            fork choose-byte-value at="walk_memory:39" {
+            fork choose-byte-value at="walk_memory:37" {
                 arm "(= path_x #b00)"
                 arm "(= path_x #b10)"
             }
@@ -52,8 +52,8 @@ mode merged {
             ret walk-memory-ret-1 at="walk_memory:#1"
         }
     }
-    join resume-store-base at="walk_memory:40"
-    fork choose-previous-x01 at="walk_memory:36" {
+    join resume-store-base at="walk_memory:38"
+    fork choose-previous-x01 at="walk_memory:34" {
         arm "(= path_x #b00)"
         arm "(= path_x #b10)" {
             ret walk-memory-ret-1 at="walk_memory:#1"

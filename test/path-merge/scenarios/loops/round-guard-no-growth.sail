@@ -3,8 +3,6 @@
 // title = "四轮“检查→写→读表”，任一轮检查失败即退出：每轮守卫精确包含前轮检查"
 // intent = "模仿 STORE 写根的逐段 PMP 检查、写入与后段页表读。每轮先在 step 中用四项符号配置检查地址，成功写一个字节，失败不写。调用方失败即返回，成功才读表，并用读值计算下一轮地址。每轮入口守卫只合取已经通过的 path_cfg 位检查。四次可能的失败和走满四轮的出口共用写回。"
 // inputs = { path_cfg = 4 }
-// expect_paths_unmerged = 5
-// expect_paths_merged = 1
 // symbolic_loop_decisions = 0
 // decided_read_ite_refs = 0
 // must_merge = "step 的成功和失败汇合。rounds 的四个失败出口与成功出口也汇合，写事件带守卫。"
@@ -37,7 +35,7 @@
 // arg = 0
 // input = "path_cfg"
 // rounds = [{ value = 0, bits = [] }, { value = 1, bits = [0] },
-//           { value = 2, bits = [0, 1] }, { value = 3, bits = [0, 1, 2] }]
+//           { value = 2, bits = [0, 1] }, { value = 3, bits = [0, 1, 2], shared_bits = [0, 1] }]
 // ---
 default Order dec
 $include <prelude.sail>

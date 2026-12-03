@@ -2,8 +2,6 @@
 // title = "直接返回 match 选出的整数"
 // intent = "match 依次返回 32、39、48、57，均能用六位表示。映射后只需一次六位切片及一次结果核对。"
 // inputs = { path_mode = 2 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "四个互斥输入抵达同一个返回点，一个带守卫的整数即可表示全部结果。"
 // status = "ready"
 // loop_entries = [{ function = "slice_width", arg = 0, values = [6] }]

@@ -3,8 +3,6 @@
 // intent = "两臂保留高位 1，低位为 x。关闭合并时两臂各进入一次续接，汇合后只进入一次。"
 // inputs = { path_x = 1 }
 // must_merge = "两个值的位宽相同，一条路径可按守卫选择值。"
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b10" }, accesses = [] },
 //   { input = [1], values = { out_value = "#b11" }, accesses = [] },

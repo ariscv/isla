@@ -2,7 +2,7 @@ shape arm-early-return
 observe out_value
 
 mode off {
-    fork choose-x-b0 at="pick:21" {
+    fork choose-x-b0 at="pick:19" {
         arm "(= path_x #b0)" {
             ret pick-ret-1 at="pick:#1" {
                 leaf done at="prop:end" kind="normal" {
@@ -23,7 +23,7 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b0 at="pick:21" {
+    fork choose-x-b0 at="pick:19" {
         arm "(= path_x #b0)" {
             ret pick-ret-1 at="pick:#1"
         }

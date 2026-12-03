@@ -2,7 +2,7 @@ shape loop-split-shared-first-read
 observe out_value
 
 mode off {
-    fork choose-x-b0 at="split:34" {
+    fork choose-x-b0 at="split:32" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,21 +21,21 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b0 at="split:34" {
+    fork choose-x-b0 at="split:32" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
     join split-join-end at="split:end"
-    fork choose-order-segment-order at="walk:43" {
+    fork choose-order-segment-order at="walk:41" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-order-segment-order at="walk:43"
+    join resume-order-segment-order at="walk:41"
     fork read-table-fork-1 at="read_table:#1" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }
-    join resume-repeat at="walk:47"
+    join resume-repeat at="walk:45"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

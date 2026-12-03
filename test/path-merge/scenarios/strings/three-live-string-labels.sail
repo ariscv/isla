@@ -2,8 +2,6 @@
 // title = "三种字符串标签汇合后共用续接"
 // intent = "两层分支产生 p、q、s 三种标签，汇合后只调用一次 finish 区分三种标签。"
 // inputs = { path_a = 1, path_z = 1, path_w = 1 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0, 0, 0], values = { out_value = "#b000" }, accesses = [] },
 //   { input = [0, 0, 1], values = { out_value = "#b000" }, accesses = [] },

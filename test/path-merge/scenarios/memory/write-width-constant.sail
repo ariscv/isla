@@ -2,8 +2,6 @@
 // title = "活臂写入一或两字节的合并对照"
 // intent = "将写宽改为 1，同时令原切片表达式取低八位。x=1 写入 0xA1，x=0 无写。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // sequential_ram = true
 // expect_rejections = [{ reason = "RetryOperand", subreason = "WriteWidth", count = 0 }]
 // expected_outcomes = [

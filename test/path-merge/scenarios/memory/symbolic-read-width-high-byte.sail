@@ -2,8 +2,6 @@
 // title = "读取不同位宽的高字节"
 // intent = "x=1 时读一或两字节。零扩展后高字节分别为 0x00 和 0xB2，两套配置都须汇合后进入一次续接。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // sequential_ram = true
 // expect_rejections = [{ reason = "RetryOperand", subreason = "ReadWidth", count = 0 }, { reason = "UnknownDeferredMode", count = 0 }]
 // expected_outcomes = [

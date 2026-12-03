@@ -2,8 +2,6 @@
 // title = "提前返回、寄存器引用和符号字符串组合"
 // intent = "x=3 直接返回。其余输入选择寄存器写入，用读回值格式化并决定结果的最高位，下标 y 决定其余位。"
 // inputs = { path_x = 2, path_y = 1, path_v = 1 }
-// expect_paths_unmerged = 9
-// expect_paths_merged = 1
 // registers = ["R", "S"]
 // expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "RegionEscaped", count = 0 }, { reason = "IncompatibleState", count = 0 }, { reason = "StateEffect", count = 0 }, { reason = "UnknownDeferredMode", count = 0 }, { reason = "UnknownFiniteDomain", count = 0 }, { reason = "RetryOperand", count = 0 }, { reason = "Exit", count = 0 }, { reason = "UnionPayload", count = 0 }, { reason = "CalleeStateWrite", count = 0 }]
 // expected_outcomes = [

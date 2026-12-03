@@ -2,9 +2,9 @@ shape symbolic-store-or-device
 observe out_value dev_reg
 
 mode off {
-    fork choose-m-b00 at="width_of:34" {
+    fork choose-m-b00 at="width_of:32" {
         arm "(= path_mode #b00)" {
-            fork choose-d-b1 at="prop:45" {
+            fork choose-d-b1 at="prop:43" {
                 arm "(= path_dev #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_mode #b00) (= path_dev #b0))"
@@ -24,9 +24,9 @@ mode off {
             }
         }
         arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-            fork choose-m-b00-2 at="width_of:34" {
+            fork choose-m-b00-2 at="width_of:32" {
                 arm "(= path_mode #b01)" {
-                    fork choose-d-b1 at="prop:45" {
+                    fork choose-d-b1 at="prop:43" {
                         arm "(= path_dev #b0)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(and (= path_mode #b01) (= path_dev #b0))"
@@ -46,7 +46,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_mode #b10) (= path_mode #b11))" {
-                    fork choose-d-b1 at="prop:45" {
+                    fork choose-d-b1 at="prop:43" {
                         arm "(= path_dev #b0)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(and (or (= path_mode #b10) (= path_mode #b11)) (= path_dev #b0))"
@@ -71,57 +71,57 @@ mode off {
 }
 
 mode merged {
-    fork choose-m-b00 at="width_of:34" {
+    fork choose-m-b00 at="width_of:32" {
         arm "(= path_mode #b00)"
         arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-            fork choose-m-b00-2 at="width_of:34" {
+            fork choose-m-b00-2 at="width_of:32" {
                 arm "(= path_mode #b01)"
                 arm "(or (= path_mode #b10) (= path_mode #b11))"
             }
         }
     }
     join width-of-join-end at="width_of:end"
-    fork choose-w-width-of at="prop:43" {
+    fork choose-w-width-of at="prop:41" {
         arm "(= path_mode #b00)"
         arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-            fork choose-w-width-of at="prop:43" {
+            fork choose-w-width-of at="prop:41" {
                 arm "(= path_mode #b01)"
                 arm "(or (= path_mode #b10) (= path_mode #b11))"
             }
         }
     }
-    join resume-w-width-of at="prop:43"
-    fork choose-data-x12345678 at="prop:44" {
+    join resume-w-width-of at="prop:41"
+    fork choose-data-x12345678 at="prop:42" {
         arm "(= path_mode #b00)"
         arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-            fork choose-data-x12345678 at="prop:44" {
+            fork choose-data-x12345678 at="prop:42" {
                 arm "(= path_mode #b01)"
                 arm "(or (= path_mode #b10) (= path_mode #b11))"
             }
         }
     }
-    join resume-data-x12345678 at="prop:44"
-    fork choose-d-b1 at="prop:45" {
+    join resume-data-x12345678 at="prop:42"
+    fork choose-d-b1 at="prop:43" {
         arm "(= path_dev #b0)" {
-            fork choose-store-x0000000000001000 at="prop:49" {
+            fork choose-store-x0000000000001000 at="prop:47" {
                 arm "(= path_mode #b00)"
                 arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-                    fork choose-store-x0000000000001000 at="prop:49" {
+                    fork choose-store-x0000000000001000 at="prop:47" {
                         arm "(= path_mode #b01)"
                         arm "(or (= path_mode #b10) (= path_mode #b11))"
                     }
                 }
             }
-            join resume-store-x0000000000001000 at="prop:49"
+            join resume-store-x0000000000001000 at="prop:47"
         }
         arm "(= path_dev #b1)"
     }
-    join resume-check-result-d at="prop:52"
-    fork choose-out-value-d at="check_result:37" {
+    join resume-check-result-d at="prop:50"
+    fork choose-out-value-d at="check_result:35" {
         arm "(= path_dev #b0)"
         arm "(= path_dev #b1)"
     }
-    join resume-out-value-d at="check_result:37"
+    join resume-out-value-d at="check_result:35"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

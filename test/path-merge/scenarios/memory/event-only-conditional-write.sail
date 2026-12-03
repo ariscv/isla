@@ -3,8 +3,6 @@
 // intent = "一臂写一个字节。没有 RAM 回调时按输入发布写事件。"
 // # 无内存回调时，原来会因缺少 RAM 版本拒绝；现在写事件带守卫交付。
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "StateEffect", subreason = "MissingRamVersion", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x00" }, accesses = [{ address = "0x1000", bytes = 1, data = "0xa1", operation = "write" }] },

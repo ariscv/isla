@@ -2,8 +2,6 @@
 // title = "分支调用无正常返回的函数的合并对照"
 // intent = "令 halt 正常返回 unit。两个输入到达同一个 finish。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "RegionEscaped", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1" }, accesses = [] },

@@ -4,8 +4,6 @@
 // inputs = { path_d = 1, path_a = 1, path_b = 1, path_c = 1 }
 // merge_concrete_values = false # 非缺省配置
 // expect_local_rejections = [{ function = "prop", pc = 49, reason = "IncompatibleState" }, { function = "prop", pc = 36, reason = "IncompatibleState" }]
-// expect_paths_unmerged = 5
-// expect_paths_merged = 2
 // must_merge = "最内层 c 的两种取值共用续接。外层使用 p 的片段合为一组，q 单独成组。"
 // must_not_merge = "d=0,a=0,b=1 的标签是 q，单独一条路径。"
 // expected_outcomes = [

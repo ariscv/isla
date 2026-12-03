@@ -2,7 +2,7 @@ shape read-width-symbolic
 observe out_value
 
 mode off {
-    fork choose-value-x at="prop:42" {
+    fork choose-value-x at="prop:40" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(= path_x #b1)" {
-            fork choose-width-y at="prop:43" {
+            fork choose-width-y at="prop:41" {
                 arm "(= path_y #b0)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(and (= path_x #b1) (= path_y #b0))"
@@ -32,22 +32,22 @@ mode off {
 }
 
 mode merged {
-    fork choose-value-x at="prop:42" {
+    fork choose-value-x at="prop:40" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)" {
-            fork choose-width-y at="prop:43" {
+            fork choose-width-y at="prop:41" {
                 arm "(= path_y #b0)"
                 arm "(= path_y #b1)"
             }
-            join resume-width-y at="prop:43"
-            fork choose-raw-load at="prop:44" {
+            join resume-width-y at="prop:41"
+            fork choose-raw-load at="prop:42" {
                 arm "(= path_y #b0)"
                 arm "(= path_y #b1)"
             }
-            join resume-probe-after-operand at="prop:45"
+            join resume-probe-after-operand at="prop:43"
         }
     }
-    join resume-finish-value at="prop:48"
+    join resume-finish-value at="prop:46"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

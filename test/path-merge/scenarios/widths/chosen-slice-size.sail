@@ -2,8 +2,6 @@
 // title = "独立选择层号与每级位数"
 // intent = "高位选择每层 4 位或 5 位，低两位只决定偏移。每种宽度各取一次，扩展成五位后共用一次结果核对。"
 // inputs = { path_mode = 3 }
-// expect_paths_unmerged = 8
-// expect_paths_merged = 1
 // must_merge = "切片宽度 4／5 带守卫，切片只执行一次（不按 size 或 8 个模式拆），扩展后共用一条路径。"
 // loop_entries = [{ function = "slice_level", arg = 0, values = ["symbolic"] }]
 // expected_outcomes = [

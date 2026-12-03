@@ -2,7 +2,7 @@ shape bounded-loop-common-tail
 observe out_value
 
 mode off {
-    fork choose-while-unsigned at="prop:35" {
+    fork choose-while-unsigned at="prop:33" {
         arm "(= path_n #b00)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_n #b00)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
-            fork choose-while-unsigned at="prop:35" {
+            fork choose-while-unsigned at="prop:33" {
                 arm "(= path_n #b01)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_n #b01)"
@@ -20,7 +20,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_n #b10) (= path_n #b11))" {
-                    fork choose-while-unsigned at="prop:35" {
+                    fork choose-while-unsigned at="prop:33" {
                         arm "(= path_n #b10)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(= path_n #b10)"
@@ -43,13 +43,13 @@ mode off {
 }
 
 mode merged {
-    fork choose-while-unsigned at="prop:35" {
+    fork choose-while-unsigned at="prop:33" {
         arm "(= path_n #b00)"
         arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
-            fork choose-while-unsigned at="prop:35" {
+            fork choose-while-unsigned at="prop:33" {
                 arm "(= path_n #b01)"
                 arm "(or (= path_n #b10) (= path_n #b11))" {
-                    fork choose-while-unsigned at="prop:35" {
+                    fork choose-while-unsigned at="prop:33" {
                         arm "(= path_n #b10)"
                         arm "(= path_n #b11)"
                     }
@@ -57,7 +57,7 @@ mode merged {
             }
         }
     }
-    join resume-while-unsigned at="prop:35"
+    join resume-while-unsigned at="prop:33"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

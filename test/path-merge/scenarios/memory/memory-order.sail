@@ -3,8 +3,6 @@
 // title = "两笔写的顺序相反"
 // intent = "两个地址各写一字节 A1，x=0 先写 0x1000，x=1 先写 0x1001。返回 x。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "两臂在写后共用续接。每个输入都在两个不同地址各写一次 0xA1。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b0" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0xa1" }, { operation = "write", address = "0x1001", bytes = 1, data = "0xa1" }] },

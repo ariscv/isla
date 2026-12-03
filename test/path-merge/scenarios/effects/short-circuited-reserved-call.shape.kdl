@@ -2,7 +2,7 @@ shape short-circuited-reserved-call
 observe out_value
 
 mode off {
-    fork choose-x-b0 at="do_write:25" {
+    fork choose-x-b0 at="do_write:23" {
         arm "(= path_x #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_x #b0)"
@@ -21,7 +21,7 @@ mode off {
 }
 
 mode merged {
-    fork choose-x-b0 at="do_write:25" {
+    fork choose-x-b0 at="do_write:23" {
         arm "(= path_x #b0)"
         arm "(= path_x #b1)"
     }

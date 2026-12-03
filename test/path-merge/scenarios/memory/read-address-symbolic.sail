@@ -2,8 +2,6 @@
 // title = "活臂按符号地址访存"
 // intent = "y 选择 0x1000 或 0x1001，读出初始写入的 0xA1 或 0xB2。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // sequential_ram = true
 // expect_rejections = [{ reason = "RetryOperand", subreason = "Address", count = 0 }]
 // expected_outcomes = [

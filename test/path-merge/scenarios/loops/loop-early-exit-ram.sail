@@ -3,8 +3,6 @@
 // title = "逐轮写 RAM 并按位提前退出"
 // intent = "最多三轮。每轮向本轮地址写入轮次值，再按输入的对应位决定是否退出。逐输入核对实际写入的字节和返回的轮次。"
 // inputs = { path_x = 3 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "提前返回和走满三轮的出口汇合，各输入仍只写实际到达的地址。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b11" }, accesses = [{ operation = "write", address = "0x4000", bytes = 1, data = "0x00" }, { operation = "write", address = "0x4001", bytes = 1, data = "0x01" }, { operation = "write", address = "0x4002", bytes = 1, data = "0x02" }] },

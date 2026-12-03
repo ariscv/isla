@@ -2,7 +2,7 @@ shape format-merged-symbolic-bits
 observe out_value formatted_match
 
 mode off {
-    fork choose-value-choose at="prop:42" {
+    fork choose-value-choose at="prop:40" {
         arm "(= path_choose #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_choose #b0)"
@@ -23,11 +23,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-value-choose at="prop:42" {
+    fork choose-value-choose at="prop:40" {
         arm "(= path_choose #b0)"
         arm "(= path_choose #b1)"
     }
-    join resume-probe-before-format at="prop:43"
+    join resume-probe-before-format at="prop:41"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

@@ -2,8 +2,6 @@
 // title = "辨别 Some 和 None"
 // intent = "x=0 取 None 并写 00，x=1 取 Some(1) 并写 11。关闭合并时两臂各进入一次续接，汇合后只进入一次。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "可选值的标签由 x 唯一决定，Some 的负载为一位。"
 // status = "ready"
 // expected_outcomes = [

@@ -2,8 +2,6 @@
 // title = "分支内出现零字节写的合并对照"
 // intent = "把零字节实参改为一字节 0xB2。两臂在同址各写一字节，共享写后续接。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // sequential_ram = true
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x00" }, accesses = [{ address = "0x1000", bytes = 1, data = "0xa1", operation = "write" }] },

@@ -4,8 +4,6 @@
 // # 原期望要求格式化触发 UnknownDeferredMode 并保留两条路径；按“全部能合并”原则（2026-12-01 用户确认），格式化支持符号值后不再拒绝，期望改为一条路径。逐输入结果不变。
 // inputs = { path_a = 1, path_b = 1 }
 // registers = ["prefix_value"]
-// expect_paths_unmerged = 3
-// expect_paths_merged = 1
 // must_merge = "四个输入共用一条完成路径，prefix_value 与 out_value 按输入带守卫保留。"
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b0", prefix_value = "#b0" }, accesses = [] },

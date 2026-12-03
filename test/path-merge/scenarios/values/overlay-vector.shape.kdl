@@ -2,7 +2,7 @@ shape overlay-vector
 observe out_value saved_bits
 
 mode off {
-    fork choose-arm-b0 at="prop:40" {
+    fork choose-arm-b0 at="prop:38" {
         arm "(= path_arm #b0)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_arm #b0)"
@@ -23,11 +23,11 @@ mode off {
 }
 
 mode merged {
-    fork choose-arm-b0 at="prop:40" {
+    fork choose-arm-b0 at="prop:38" {
         arm "(= path_arm #b0)"
         arm "(= path_arm #b1)"
     }
-    join resume-saved-slots at="prop:41"
+    join resume-saved-slots at="prop:39"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

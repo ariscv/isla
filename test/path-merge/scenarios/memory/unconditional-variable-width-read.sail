@@ -3,8 +3,6 @@
 // intent = "每个输入执行一次对应长度的读，扩展后的值与读事件的数据一致。两种宽度各读一次，假设把返回的 16 位值定为输入字节的零扩展；扩展后共用续接。"
 // inputs = { path_mode = 1, path_byte = 8 }
 // must_merge = "读事件各自保留长度和守卫，扩展成同宽的结果可以汇合。"
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x0000" }, accesses = [{ operation = "read", address = "0x1000", bytes = 1, data = "0x00" }] },
 //   { input = [0, 1], values = { out_value = "#x0001" }, accesses = [{ operation = "read", address = "0x1000", bytes = 1, data = "0x01" }] },

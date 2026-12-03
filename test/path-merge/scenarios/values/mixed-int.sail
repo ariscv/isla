@@ -2,8 +2,6 @@
 // title = "读回具体与符号整数"
 // intent = "只有 x 决定分叉。x=0 的三位结果是 3，x=1 把 y 按无符号数扩为三位。关闭合并时两臂各进入一次续接，汇合后只进入一次。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "符号整数与单个具体值可用相同整数位宽按守卫选择。"
 // status = "ready"
 // expected_outcomes = [

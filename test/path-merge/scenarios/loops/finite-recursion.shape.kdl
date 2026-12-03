@@ -2,7 +2,7 @@ shape finite-recursion
 observe out_value
 
 mode off {
-    fork choose-n-b00 at="descend:28" {
+    fork choose-n-b00 at="descend:26" {
         arm "(= path_n #b00)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_n #b00)"
@@ -11,7 +11,7 @@ mode off {
             }
         }
         arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
-            fork choose-n-b00 at="descend:28" {
+            fork choose-n-b00 at="descend:26" {
                 arm "(= path_n #b01)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_n #b01)"
@@ -20,7 +20,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_n #b10) (= path_n #b11))" {
-                    fork choose-n-b00 at="descend:28" {
+                    fork choose-n-b00 at="descend:26" {
                         arm "(= path_n #b10)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(= path_n #b10)"
@@ -43,19 +43,19 @@ mode off {
 }
 
 mode merged {
-    fork choose-n-b00 at="descend:28" {
+    fork choose-n-b00 at="descend:26" {
         arm "(= path_n #b00)"
         arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
-            fork choose-b01-descend at="descend:30" {
+            fork choose-b01-descend at="descend:28" {
                 arm "(= path_n #b11)"
                 arm "(or (= path_n #b01) (= path_n #b10))" {
-                    fork choose-b01-descend at="descend:30" {
+                    fork choose-b01-descend at="descend:28" {
                         arm "(= path_n #b01)"
                         arm "(= path_n #b10)"
                     }
                 }
             }
-            join resume-b01-descend at="descend:30"
+            join resume-b01-descend at="descend:28"
         }
     }
     join descend-join-end at="descend:end"
@@ -67,24 +67,24 @@ mode merged {
 }
 
 mode merged profile="long" {
-    fork choose-n-b00 at="descend:28" {
+    fork choose-n-b00 at="descend:26" {
         arm "(= path_n #b00)"
         arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
-            fork choose-b01-descend at="descend:30" {
+            fork choose-b01-descend at="descend:28" {
                 arm "(= path_n #b11)" {
-                    fork choose-b01-descend at="descend:30" {
+                    fork choose-b01-descend at="descend:28" {
                         arm "false"
                         arm "true"
                     }
                 }
                 arm "(or (= path_n #b01) (= path_n #b10))" {
-                    fork choose-b01-descend at="descend:30" {
+                    fork choose-b01-descend at="descend:28" {
                         arm "(= path_n #b01)"
                         arm "(= path_n #b10)"
                     }
                 }
             }
-            join resume-b01-descend at="descend:30"
+            join resume-b01-descend at="descend:28"
         }
     }
     join descend-join-end at="descend:end"

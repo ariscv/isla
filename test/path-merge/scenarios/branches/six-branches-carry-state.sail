@@ -2,8 +2,6 @@
 // title = "六个分支逐次更新同一组数据"
 // intent = "穷举六个独立分支。输入 v 选择 0x7C 或 0xFC 两个初值以覆盖溢出，R 在最后一次异或之前取样，S 在异或之后取样。"
 // inputs = { path_x = 6, path_v = 1 }
-// expect_paths_unmerged = 64
-// expect_paths_merged = 1
 // registers = ["R", "S"]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x7c", R = "#xa1", S = "#xb2" }, accesses = [{ register = "R", operation = "write", data = "#xa1" }, { register = "S", operation = "write", data = "#xb2" }] },

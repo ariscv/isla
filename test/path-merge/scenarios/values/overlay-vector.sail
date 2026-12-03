@@ -3,8 +3,6 @@
 // intent = "在共同写入后，一臂覆盖同一符号下标，另一臂保留原值。观察汇合后的寄存器写入和读回结果。arm=0 时四位全零，arm=1 时只有下标 i 处为一；两臂共用写回。"
 // registers = ["saved_bits"]
 // inputs = { path_index = 2, path_arm = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "两臂向量长度和元素类型相同，输出由分支和符号下标决定。"
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b0", saved_bits = "#b0000" }, accesses = [] },

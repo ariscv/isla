@@ -2,8 +2,6 @@
 // title = "调用方捕获异常后汇合"
 // intent = "低半域正常返回，高半域通过一层调用转发异常。处理器写入载荷后，两支都正常执行公共尾段。"
 // inputs = { path_x = 2 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "RegionEscaped", count = 0 }, { reason = "Arbitrary", count = 0 }, { reason = "ExceptionCheck", count = 0 }]
 // registers = ["A"]
 // expected_outcomes = [

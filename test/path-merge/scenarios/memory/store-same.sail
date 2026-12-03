@@ -3,8 +3,6 @@
 // title = "同地址写不同字节"
 // intent = "两臂都向 0x1000 写一字节，x=0 写 A1，x=1 写 B2，返回 x。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "按输入选择写请求的数据，每个输入恰好产生原地址、原字节的一笔写。"
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#b0" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0xa1" }] },

@@ -2,8 +2,6 @@
 // title = "单臂调用纯函数"
 // intent = "x=0 直接取 y，只有 x=1 的臂调用一次 flip(y)，结果是 x xor y。两个分支共享一次写回。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "调用没有额外效应且返回位宽相同。"
 // status = "ready"
 // loop_entries = [{ function = "flip", arg = 0, values = ["symbolic"] }]

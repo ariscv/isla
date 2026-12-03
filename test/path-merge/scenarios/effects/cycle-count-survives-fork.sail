@@ -2,8 +2,6 @@
 // title = "普通分叉保留入口周期数"
 // intent = "分叉前推进一次周期；两条恢复后的分支都应读到周期数 1。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x11" }, accesses = [{ primitive = "cycle_count", args = [] }] },
 //   { input = [1], values = { out_value = "#x21" }, accesses = [{ primitive = "cycle_count", args = [] }] },

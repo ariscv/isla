@@ -4,8 +4,6 @@
 // intent = "a=3 在物理检查处拒绝，a=2 且 w=0 在设备处拒绝；a=2 且 w=1 写设备，其余写 RAM。四条流完成 write 的匹配后共用一次写回。"
 // inputs = { path_a = 2, path_w = 1 }
 // registers = ["dev_time", "fault_address"]
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // must_merge = "两处 WErr(AF) 的后续完全相同；RAM 写为带守卫事件。"
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b00", dev_time = "#x00000000000000a5", fault_address = "#xffffffffffffffff" }, accesses = [{ operation = "write", address = "0x3000", bytes = 8, data = "0x42" }] },

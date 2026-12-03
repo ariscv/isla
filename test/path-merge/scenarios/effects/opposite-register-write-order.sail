@@ -2,8 +2,6 @@
 // title = "交换独立寄存器写序"
 // intent = "两臂写相同寄存器和值，写序相反；缺省按多重集合核对写入，后续只执行一次。"
 // inputs = { path_x = 1, path_a = 1, path_b = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // registers = ["R", "S"]
 // expect_rejections = [{ reason = "StateEffect", count = 0 }]
 // expected_outcomes = [

@@ -2,8 +2,6 @@
 // title = "臂内调用读寄存器函数"
 // intent = "R 初值为 y，两臂各读一次 R，x=1 时取反。结果 x xor y 在汇合后写回一次。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "两臂都读取 R 一次，最终值可条件选择。"
 // status = "ready"
 // register_reads = { R = 1 }

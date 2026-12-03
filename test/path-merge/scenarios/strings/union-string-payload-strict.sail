@@ -3,8 +3,6 @@
 // intent = "两臂写入同一构造子，载荷分别为 short 和 long。关闭具体值合并后，分别交付两个组并读取各自载荷。"
 // inputs = { path_x = 1 }
 // merge_concrete_values = false
-// expect_paths_unmerged = 2
-// expect_paths_merged = 2
 // expect_rejections = [{ reason = "UnionPayload", function = "prop", pc = 10, count = 1 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x10" }, accesses = [] },

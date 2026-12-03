@@ -62,13 +62,13 @@ mode merged {
         }
     }
     join mode-width-forwards-join-end at="mode_width_forwards:end"
-    fork choose-w-mode-width at="prop:38" {
+    fork choose-w-mode-width at="prop:36" {
         arm "(= path_mode #b00)"
         arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-            fork choose-w-mode-width at="prop:38" {
+            fork choose-w-mode-width at="prop:36" {
                 arm "(= path_mode #b01)"
                 arm "(or (= path_mode #b10) (= path_mode #b11))" {
-                    fork choose-w-mode-width at="prop:38" {
+                    fork choose-w-mode-width at="prop:36" {
                         arm "(= path_mode #b10)"
                         arm "(= path_mode #b11)"
                     }
@@ -76,14 +76,14 @@ mode merged {
             }
         }
     }
-    join resume-w-mode-width at="prop:38"
-    fork choose-slice-address-w at="slice_address:31" {
+    join resume-w-mode-width at="prop:36"
+    fork choose-slice-address-w at="slice_address:29" {
         arm "(= path_mode #b00)"
         arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-            fork choose-slice-address-w at="slice_address:31" {
+            fork choose-slice-address-w at="slice_address:29" {
                 arm "(= path_mode #b01)"
                 arm "(or (= path_mode #b10) (= path_mode #b11))" {
-                    fork choose-slice-address-w at="slice_address:31" {
+                    fork choose-slice-address-w at="slice_address:29" {
                         arm "(= path_mode #b10)"
                         arm "(= path_mode #b11)"
                     }
@@ -91,14 +91,14 @@ mode merged {
             }
         }
     }
-    join resume-slice-address-w at="slice_address:31"
-    fork choose-slice-address-w-2 at="slice_address:31" {
+    join resume-slice-address-w at="slice_address:29"
+    fork choose-slice-address-w-2 at="slice_address:29" {
         arm "(= path_mode #b00)"
         arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-            fork choose-slice-address-w-2 at="slice_address:31" {
+            fork choose-slice-address-w-2 at="slice_address:29" {
                 arm "(= path_mode #b01)"
                 arm "(or (= path_mode #b10) (= path_mode #b11))" {
-                    fork choose-slice-address-w-2 at="slice_address:31" {
+                    fork choose-slice-address-w-2 at="slice_address:29" {
                         arm "(= path_mode #b10)"
                         arm "(= path_mode #b11)"
                     }
@@ -106,14 +106,14 @@ mode merged {
             }
         }
     }
-    join resume-slice-address-w-2 at="slice_address:31"
-    fork choose-wide-w at="prop:42" {
+    join resume-slice-address-w-2 at="slice_address:29"
+    fork choose-wide-w at="prop:40" {
         arm "(= path_mode #b00)"
         arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-            fork choose-wide-w at="prop:42" {
+            fork choose-wide-w at="prop:40" {
                 arm "(= path_mode #b01)"
                 arm "(or (= path_mode #b10) (= path_mode #b11))" {
-                    fork choose-wide-w at="prop:42" {
+                    fork choose-wide-w at="prop:40" {
                         arm "(= path_mode #b10)"
                         arm "(= path_mode #b11)"
                     }
@@ -121,7 +121,7 @@ mode merged {
             }
         }
     }
-    join resume-wide-w at="prop:42"
+    join resume-wide-w at="prop:40"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

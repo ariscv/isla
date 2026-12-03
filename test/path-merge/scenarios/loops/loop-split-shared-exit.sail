@@ -3,8 +3,6 @@
 // title = "循环拆片后的提前退出与跨段 RAM 读写"
 // intent = "段数由输入低位决定，译址成败由另一位决定。失败提前返回，成功依次读取上段写入并写回。两种段数各有成功与提前失败出口，四个结果共用写回。"
 // inputs = { path_x = 2 }
-// expect_paths_unmerged = 4
-// expect_paths_merged = 1
 // loop_entries = [{ function = "segment_order", arg = 0, values = [1, 2] }]
 // must_merge = "两种具体段数与失败出口在共同返回点汇合，按输入保留返回值和 RAM 读写依赖。"
 // must_not_merge = "译址分支仍在循环内，成功臂继续读取在该分支前取得的字节，不可按出口活跃性裁剪。"

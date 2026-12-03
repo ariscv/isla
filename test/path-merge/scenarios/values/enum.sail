@@ -2,8 +2,6 @@
 // title = "比较不同枚举成员"
 // intent = "Red 映射为假，Blue 映射为真。关闭合并时两臂各进入一次续接，汇合后只进入一次。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "可用有限标签按输入选出枚举成员。"
 // status = "ready"
 // expected_outcomes = [

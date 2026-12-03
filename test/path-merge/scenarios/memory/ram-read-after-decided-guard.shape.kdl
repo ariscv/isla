@@ -2,7 +2,7 @@ shape ram-read-after-decided-guard
 observe out_value out_payload
 
 mode off {
-    fork choose-x at="step:35" {
+    fork choose-x at="step:33" {
         arm "(or (= path_x #b00) (= path_x #b10))" {
             leaf done at="prop:end" kind="normal" {
                 guard "(or (= path_x #b00) (= path_x #b10))"
@@ -12,7 +12,7 @@ mode off {
             }
         }
         arm "(or (= path_x #b01) (= path_x #b11))" {
-            fork choose-data-x at="step:36" {
+            fork choose-data-x at="step:34" {
                 arm "(= path_x #b01)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_x #b01)"
@@ -35,22 +35,22 @@ mode off {
 }
 
 mode merged {
-    fork choose-x at="step:35" {
+    fork choose-x at="step:33" {
         arm "(or (= path_x #b00) (= path_x #b10))"
         arm "(or (= path_x #b01) (= path_x #b11))" {
-            fork choose-data-x at="step:36" {
+            fork choose-data-x at="step:34" {
                 arm "(= path_x #b01)"
                 arm "(= path_x #b11)"
             }
-            join resume-store-x0000000000003000 at="step:37"
+            join resume-store-x0000000000003000 at="step:35"
         }
     }
     join step-join-end at="step:end"
-    fork choose-stepok-data at="prop:51" {
+    fork choose-stepok-data at="prop:49" {
         arm "(or (= path_x #b00) (= path_x #b10))"
         arm "(or (= path_x #b01) (= path_x #b11))"
     }
-    join resume-value-payload at="prop:50"
+    join resume-value-payload at="prop:48"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

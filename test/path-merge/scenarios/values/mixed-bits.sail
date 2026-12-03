@@ -2,8 +2,6 @@
 // title = "区分常量位和符号位"
 // intent = "只有 x 决定分叉。x=0 恒为 0，x=1 保留 y。关闭合并时两臂各进入一次续接，汇合后只进入一次。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "两臂的结果同为一位，汇合后可按 x 选取。"
 // status = "ready"
 // expected_outcomes = [

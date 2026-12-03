@@ -58,13 +58,13 @@ mode merged {
         }
     }
     join mode-width-forwards-join-end at="mode_width_forwards:end"
-    fork choose-out-value-slice-width at="prop:39" {
+    fork choose-out-value-slice-width at="prop:37" {
         arm "(= path_mode #b00)"
         arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-            fork choose-out-value-slice-width at="prop:39" {
+            fork choose-out-value-slice-width at="prop:37" {
                 arm "(= path_mode #b01)"
                 arm "(or (= path_mode #b10) (= path_mode #b11))" {
-                    fork choose-out-value-slice-width at="prop:39" {
+                    fork choose-out-value-slice-width at="prop:37" {
                         arm "(= path_mode #b10)"
                         arm "(= path_mode #b11)"
                     }
@@ -72,14 +72,14 @@ mode merged {
             }
         }
     }
-    join resume-out-value-slice-width at="prop:39"
-    fork choose-get-slice-int-count at="slice_width:29" {
+    join resume-out-value-slice-width at="prop:37"
+    fork choose-get-slice-int-count at="slice_width:27" {
         arm "(= path_mode #b00)"
         arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-            fork choose-get-slice-int-count at="slice_width:29" {
+            fork choose-get-slice-int-count at="slice_width:27" {
                 arm "(= path_mode #b01)"
                 arm "(or (= path_mode #b10) (= path_mode #b11))" {
-                    fork choose-get-slice-int-count at="slice_width:29" {
+                    fork choose-get-slice-int-count at="slice_width:27" {
                         arm "(= path_mode #b10)"
                         arm "(= path_mode #b11)"
                     }
@@ -87,14 +87,14 @@ mode merged {
             }
         }
     }
-    join resume-get-slice-int-count at="slice_width:29"
-    fork choose-get-slice-int-count-2 at="slice_width:29" {
+    join resume-get-slice-int-count at="slice_width:27"
+    fork choose-get-slice-int-count-2 at="slice_width:27" {
         arm "(= path_mode #b00)"
         arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
-            fork choose-get-slice-int-count-2 at="slice_width:29" {
+            fork choose-get-slice-int-count-2 at="slice_width:27" {
                 arm "(= path_mode #b01)"
                 arm "(or (= path_mode #b10) (= path_mode #b11))" {
-                    fork choose-get-slice-int-count-2 at="slice_width:29" {
+                    fork choose-get-slice-int-count-2 at="slice_width:27" {
                         arm "(= path_mode #b10)"
                         arm "(= path_mode #b11)"
                     }
@@ -102,7 +102,7 @@ mode merged {
             }
         }
     }
-    join resume-get-slice-int-count-2 at="slice_width:29"
+    join resume-get-slice-int-count-2 at="slice_width:27"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

@@ -2,7 +2,7 @@ shape slot-select-start-split
 observe V0 V1 V2 V3
 
 mode off {
-    fork choose-foreach-i-2 at="bump:34" {
+    fork choose-foreach-i-2 at="bump:32" {
         arm "(= path_vstart #b11)" {
             leaf done at="prop:end" kind="normal" {
                 guard "(= path_vstart #b11)"
@@ -14,7 +14,7 @@ mode off {
             }
         }
         arm "(or (= path_vstart #b00) (= path_vstart #b01) (= path_vstart #b10))" {
-            fork choose-foreach-i-2 at="bump:34" {
+            fork choose-foreach-i-2 at="bump:32" {
                 arm "(= path_vstart #b10)" {
                     leaf done at="prop:end" kind="normal" {
                         guard "(= path_vstart #b10)"
@@ -26,7 +26,7 @@ mode off {
                     }
                 }
                 arm "(or (= path_vstart #b00) (= path_vstart #b01))" {
-                    fork choose-foreach-i-2 at="bump:34" {
+                    fork choose-foreach-i-2 at="bump:32" {
                         arm "(= path_vstart #b00)" {
                             leaf done at="prop:end" kind="normal" {
                                 guard "(= path_vstart #b00)"
@@ -55,13 +55,13 @@ mode off {
 }
 
 mode merged {
-    fork choose-foreach-i at="bump:34" {
+    fork choose-foreach-i at="bump:32" {
         arm "(= path_vstart #b00)"
         arm "(or (= path_vstart #b01) (= path_vstart #b10) (= path_vstart #b11))" {
-            fork choose-foreach-i-2 at="bump:34" {
+            fork choose-foreach-i-2 at="bump:32" {
                 arm "(= path_vstart #b01)"
                 arm "(or (= path_vstart #b10) (= path_vstart #b11))" {
-                    fork choose-foreach-i-2 at="bump:34" {
+                    fork choose-foreach-i-2 at="bump:32" {
                         arm "(= path_vstart #b10)"
                         arm "(= path_vstart #b11)"
                     }
@@ -69,7 +69,7 @@ mode merged {
             }
         }
     }
-    join resume-foreach-i at="bump:34"
+    join resume-foreach-i at="bump:32"
     leaf done at="prop:end" kind="normal" {
         guard "true"
         return "true"

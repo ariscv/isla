@@ -2,8 +2,6 @@
 // title = "从两臂读取不同寄存器"
 // intent = "R 存 y，S 存 1−y。x=0 只读一次 R，x=1 只读一次 S。按寄存器选择得到 x xor y。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // must_merge = "读操作不改变后态，输出位宽相同。"
 // status = "ready"
 // expected_outcomes = [

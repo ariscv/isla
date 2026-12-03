@@ -3,8 +3,6 @@
 // title = "首轮改写剩余次数，后轮按新取值退出"
 // intent = "入口剩余次数固定为 3，首轮根据输入减 1 或 2。后续每轮减 1，出口分别完成 3 或 2 次写入。共同首轮只写一次；剩余次数分别为 2、1，两支写完共用写回。"
 // inputs = { path_x = 1 }
-// expect_paths_unmerged = 2
-// expect_paths_merged = 1
 // symbolic_loop_decisions = 0
 // loop_entries = [{ function = "count_rounds", arg = 0, values = ["symbolic"] }, { function = "round_address", arg = 0, values = [0, 1, 1, 2] }, { function = "round_address", arg = 1, values = [1, 1, 2, 3] }]
 // must_merge = "同一个控制初值执行共同的首轮，两种轮数的出口再汇合。"
