@@ -47,7 +47,7 @@ pub enum EmuHost {
 impl EmuHost {
     pub(super) fn max_workers(&self) -> usize {
         match self {
-            Self::Local => 4,
+            Self::Local => std::thread::available_parallelism().map_or(4, |parallelism| (parallelism.get() / 4).max(4)),
             // 每个调用拥有一个独立 controller；同一节点只能有一个 owner。
             Self::Scheduler { .. } => 1,
         }
@@ -297,6 +297,13 @@ impl Options {
 #[cfg(test)]
 mod cache_fuzz_tests {
     use super::*;
+
+    #[test]
+    fn local_emu_workers_follow_available_parallelism_with_four_worker_floor() {
+        let expected = std::thread::available_parallelism().map_or(4, |parallelism| parallelism.get() / 4).max(4);
+        assert_eq!(EmuHost::Local.max_workers(), expected);
+    }
+
     #[test]
     fn cache_fuzz_only_cache_can_omit_corpus() {
         let mut parser = getopts::Options::new();
