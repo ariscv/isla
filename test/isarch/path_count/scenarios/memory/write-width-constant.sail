@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/memory/write-width-constant.sail

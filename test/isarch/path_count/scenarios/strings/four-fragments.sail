@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/strings/four-fragments.sail

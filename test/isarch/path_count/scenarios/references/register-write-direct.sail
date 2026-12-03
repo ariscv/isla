@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/references/register-write-direct.sail

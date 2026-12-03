@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/terminals/early-return-with-state.sail

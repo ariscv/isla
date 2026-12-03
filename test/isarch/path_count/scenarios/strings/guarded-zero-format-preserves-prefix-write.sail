@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/strings/guarded-zero-format-preserves-prefix-write.sail

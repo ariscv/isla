@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/references/indexed-reference-caller.sail

@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/terminals/arm-call-returning.sail

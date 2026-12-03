@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""isarch 总路径数回归。
+
+scenarios/<组>/<名>.sail 多为指向 test/path-merge 场景的软链接；同名 .shape.kdl 只写
+`paths N`：合并执行后各合并块组合出的全部可能路径数。本脚本给场景套一个最小的指令
+入口，用 `isarch solve-state` 打开合并与守卫枚举计数，把各交付路径的 counted_classes
+求和后与 N 比较。
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+SCENARIOS = HERE / "scenarios"
+SOURCES = ROOT / "test/path-merge/scenarios"
+CLAUSE = "PATHCOUNT"
+PRESERVE = ("execute", "encdec_forwards", "encdec_compressed_forwards", "assembly_forwards",
+            "ext_decode", "ext_decode_compressed")
+BASE_CONFIG = """pc = "PC"
+
+[[toolchain]]
+name = "default"
+
+[mmu]
+page_table_base = "0"
+page_size = "4096"
+s2_page_table_base = "0"
+s2_page_size = "4096"
+
+[threads]
+base = "0"
+top = "4096"
+stride = "4096"
+
+[symbolic_addrs]
+base = "4096"
+top = "8192"
+stride = "16"
+
+[registers.defaults]
+cur_privilege = "Machine"
+"""
+
+
+class Unsupported(Exception):
+    """场景无法经 isarch 入口得到可比的路径数。"""
+
+
+def metadata(source):
+    header = re.match(r"\A// --- TOML\n((?://[^\n]*\n)*)// ---\n", source)
+    if not header:
+        raise Unsupported("缺少 TOML 元数据块")
+    return tomllib.loads("\n".join(line[2:].removeprefix(" ") for line in header[1].splitlines()))
+
+
+def wrapper(source):
+    """prop 的参数变成指令字段，由 isarch 按符号操作数给出。"""
+    signature = re.search(r"^function prop\((.*?)\)\s*->", source, re.M | re.S)
+    if not signature:
+        raise Unsupported("没有可识别的 prop 函数")
+    parameters = [p.strip() for p in signature[1].split(",") if p.strip() and p.strip() != "()"]
+    types = []
+    for parameter in parameters:
+        match = re.fullmatch(r"\w+\s*:\s*(bits\(\d+\))", parameter)
+        if not match:
+            raise Unsupported(f"不支持的 prop 参数：{parameter}")
+        types.append(match[1])
+    names = [f"a{i}" for i in range(len(types))]
+    payload = {0: "unit", 1: types[0] if types else ""}.get(len(types), f"({', '.join(types)})")
+    pattern = f"{CLAUSE}({', '.join(names) if names else '()'})"
+    zero = [f"sail_zeros({t[5:-1]})" for t in types]
+    value = f"{CLAUSE}({', '.join(zero) if zero else '()'})"
+    lines = ['$include "scenario.sail"', ""]
+    if not re.search(r"^register PC\b", source, re.M):
+        lines.append("register PC : bits(64)")
+    if not re.search(r"^(let|type) xlen\b", source, re.M):
+        lines.append("let xlen : int(64) = 64")
+    lines += [
+        f"union instruction = {{{CLAUSE} : {payload}}}",
+        "function encdec_forwards(_ : instruction) -> bits(32) = 0x0000000B",
+        "function encdec_compressed_forwards(_ : instruction) -> bits(16) = 0x0000",
+        'function assembly_forwards(_ : instruction) -> string = "pathcount"',
+        f"function ext_decode(_ : bits(32)) -> instruction = {value}",
+        f"function ext_decode_compressed(_ : bits(16)) -> instruction = {value}",
+        "val execute : instruction -> bool",
+        f"function execute({pattern}) = prop({', '.join(names)})",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def config(scene, merging):
+    text = BASE_CONFIG
+    if scene.get("const_primops"):
+        text += "\n[const_primops]\n" + "".join(
+            f"{json.dumps(k)} = {json.dumps(v)}\n" for k, v in scene["const_primops"].items())
+    if merging:
+        options = dict(scene.get("path_merge", {}))
+        if "merge_concrete_values" in scene:
+            options["merge_concrete_values"] = scene["merge_concrete_values"]
+        if "assertion_inputs" in scene:
+            options["arm_error_leaf"] = True
+        text += "\n[execution_limits.path_merge]\n" + "".join(
+            f"{k} = {json.dumps(v)}\n" for k, v in options.items())
+        text += '\n[execution_limits.path_merge.enumeration]\nenabled = true\nmode = "count"\n'
+    return text
+
+
+def command(argv, cwd, seconds, log, env=None):
+    with open(log, "w", encoding="utf-8") as out:
+        try:
+            return subprocess.run(argv, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
+                                  timeout=seconds, env=env).returncode
+        except subprocess.TimeoutExpired:
+            raise Unsupported(f"超过 {seconds} 秒限时，见 {log}")
+
+
+def build(scenario, directory, args):
+    source = scenario.read_text(encoding="utf-8")
+    directory.mkdir(parents=True, exist_ok=True)
+    # Sail 的 $include 只按相对路径查找，在构建目录里链接到场景。
+    link = directory / "scenario.sail"
+    link.unlink(missing_ok=True)
+    link.symlink_to(scenario.resolve())
+    (directory / "entry.sail").write_text(wrapper(source), encoding="utf-8")
+    argv = ["sail", "-plugin", str(args.plugin), "-isla"]
+    for name in PRESERVE:
+        argv += ["-isla-preserve", name]
+    argv += ["entry.sail", str(ROOT / "test/property/include/config.sail"), "-o", "model"]
+    if command(argv, directory, args.timeout, directory / "sail.log"):
+        raise Unsupported(f"Sail 编译失败，见 {directory / 'sail.log'}")
+    return metadata(source)
+
+
+def run(scene, directory, merging, args):
+    """返回路径总数。执行不完整时抛出异常，绝不把部分结果当总数。"""
+    work = directory / ("merged" if merging else "off")
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    (work / "config.toml").write_text(config(scene, merging), encoding="utf-8")
+    # 测试入口的编码是占位值，关闭按真实指令编码做的回环过滤。
+    env = {**os.environ, "ISLA_RISCV_ALLOW_RESERVED_ENCODINGS": "1"}
+    argv = [str(args.isarch), "-A", str(directory / "model.ir"), "-C", "config.toml", "-T", str(args.threads),
+            "--path-merging" if merging else "--no-path-merging", "solve-state", f"--clause={CLAUSE}"]
+    code = command(argv, work, args.timeout, work / "isarch.log", env)
+    result = work / "output" / f"rv64_z{CLAUSE}.json"
+    if code or not result.is_file():
+        raise Unsupported(f"isarch 退出码 {code}，见 {work / 'isarch.log'}")
+    data = json.loads(result.read_text(encoding="utf-8"))
+    summary = data["summary"]
+    bad = {key: summary[key] for key in (
+        "errors", "unfinished-paths", "model-exception-paths", "assertion-filtered-paths",
+        "filtered-model-exception-paths", "encoding-filtered-paths", "omitted-cases") if summary.get(key)}
+    if bad or summary["status"] != "finished":
+        raise Unsupported(f"存在非正常终态或未完成路径：{summary['status']} {bad}")
+    if not merging:
+        return len(data["gen"]), len(data["gen"])
+    total = 0
+    for item in data["gen"]:
+        count = item.get("merge_enumeration")
+        if count is None:
+            total += 1
+            continue
+        if count["path_truncated"] or count["truncated_classes"]:
+            raise Unsupported("守卫枚举被截断")
+        total += count["counted_classes"]
+    return total, len(data["gen"])
+
+
+def expected_paths(path):
+    values = [line.split() for line in path.read_text(encoding="utf-8").splitlines()
+              if line.strip() and not line.lstrip().startswith("//")]
+    if len(values) != 1 or len(values[0]) != 2 or values[0][0] != "paths" or not values[0][1].isdigit():
+        raise ValueError(f"{path} 只能包含一行 `paths N`")
+    return int(values[0][1])
+
+
+def check(scenario, args):
+    name = f"{scenario.parent.name}/{scenario.stem}"
+    directory = args.output / name
+    try:
+        want = expected_paths(scenario.with_suffix(".shape.kdl"))
+        scene = build(scenario, directory, args)
+        total, delivered = run(scene, directory, True, args)
+    except (Unsupported, ValueError, OSError) as error:
+        return name, "FAIL", str(error)
+    if total != want:
+        return name, "FAIL", f"期望总路径数 {want}，实测 {total}（交付 {delivered} 条）"
+    return name, "PASS", f"{total}（交付 {delivered} 条）"
+
+
+def bless(source, args):
+    """只登记不合并实跑与场景元数据一致的场景；期望值不取自合并结果。"""
+    name = f"{source.parent.name}/{source.stem}"
+    directory = args.output / name
+    try:
+        scene = build(source, directory, args)
+        total, _ = run(scene, directory, False, args)
+        registered = scene.get("expect_paths_unmerged")
+        if total != registered:
+            raise Unsupported(f"isarch 不合并路径数 {total} 与场景登记的 {registered} 不同")
+    except (Unsupported, OSError) as error:
+        return name, "SKIP", str(error)
+    link = SCENARIOS / name
+    link.parent.mkdir(parents=True, exist_ok=True)
+    target = link.with_suffix(".sail")
+    if not target.exists():
+        target.symlink_to(os.path.relpath(source, target.parent))
+    link.with_suffix(".shape.kdl").write_text(f"paths {total}\n", encoding="utf-8")
+    return name, "BLESS", str(total)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--isarch", type=Path, default=ROOT / "target/release/isarch")
+    parser.add_argument("--plugin", type=Path, default=ROOT / "isla-sail/plugin.cmxs")
+    parser.add_argument("--output", type=Path, default=ROOT / "target/isarch-path-count")
+    parser.add_argument("--filter", default="", help="只运行名称匹配该正则的场景")
+    parser.add_argument("--jobs", type=int, default=8)
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--bless", action="store_true", help="按不合并实跑结果登记 path-merge 场景")
+    args = parser.parse_args()
+    for key in ("isarch", "plugin", "output"):
+        setattr(args, key, getattr(args, key).resolve())
+    for key in ("isarch", "plugin"):
+        if not getattr(args, key).is_file():
+            parser.error(f"找不到 --{key}：{getattr(args, key)}")
+    root = SOURCES if args.bless else SCENARIOS
+    selected = [p for p in sorted(root.glob("*/*.sail"))
+                if re.search(args.filter, f"{p.parent.name}/{p.stem}")]
+    if not selected:
+        parser.error("没有匹配的场景")
+    worker = bless if args.bless else check
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        results = list(pool.map(lambda path: worker(path, args), selected))
+    for name, status, detail in results:
+        print(f"{status} {name}: {detail}")
+    counts = {status: sum(r[1] == status for r in results) for status in sorted({r[1] for r in results})}
+    print("汇总：" + "，".join(f"{k} {v}" for k, v in counts.items()))
+    return 1 if counts.get("FAIL") else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/strings/overwrite-dead-string-at-join.sail

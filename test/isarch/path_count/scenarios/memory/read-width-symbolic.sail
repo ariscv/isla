@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/memory/read-width-symbolic.sail

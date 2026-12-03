@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/effects/init-slot.sail

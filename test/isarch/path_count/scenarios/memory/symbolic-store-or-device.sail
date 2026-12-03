@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/memory/symbolic-store-or-device.sail
