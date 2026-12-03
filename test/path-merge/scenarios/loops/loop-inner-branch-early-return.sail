@@ -2,8 +2,8 @@
 // title = "固定三轮匹配，内层分支后提前返回"
 // intent = "每轮用独立的符号输入分出两种未匹配、部分匹配和完整匹配。只有未匹配才继续下一轮。"
 // inputs = { path_first = 2, path_second = 2, path_third = 2 }
-// expect_paths_unmerged = 22
-// expect_paths_merged = 1
+//
+//
 // must_merge = "匹配结果和不同轮次的提前返回能汇合，调用方只执行一次写回。"
 // expected_outcomes = [
 //   { input = [0, 0, 0], values = { out_value = "#x00" }, accesses = [] },

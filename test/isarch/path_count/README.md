@@ -1,75 +1,34 @@
 # isarch 路径数回归
 
-## 三个数
-
-| 名称 | 含义 |
-| --- | --- |
-| `unmerged` | 不开合并时的终态路径数 |
-| `merged` | 开合并后的终态路径数 |
-| `expanded` | 开合并后按守卫结构展开的路径数 |
-
-终态包括正常返回、`exit`、未捕获异常和断言失败。
-
-`expanded` 不逐条枚举：同一臂内先后发生的分叉相乘，一个分叉的两臂相加，各终态路径再求和
-（`isla-lib/src/executor/merge_path_count.rs`）。它不检查条件能否同时成立，所以条件相互关联、
-或某臂已经单独交付终态时，`expanded` 会大于 `unmerged`。
-
-isarch 在结果摘要的 `path-count` 中输出 `terminal-paths` 和 `expanded-paths`。读 DAG 缓存时同样输出
-（`[PATH_COUNT]` 日志行），只读守卫记录，不重放求解器：
-
-```bash
-isarch -A <ir> -C <toml> --path-cache-read <缓存目录> --path-cache-encoding bin solve-state --clause=<名>
-```
-
-缓存只保存交付路径，错误叶不在缓存里。本回归不测缓存读取。
-
-## 目录
-
-`scenarios/<组>/<名>.sail` 全部是指向 `test/path-merge/scenarios/` 的软链接，场景只在原处维护。
-同名 `<名>.shape.kdl`：
+每个 Sail 场景通过软链接复用 `test/path-merge/scenarios/` 的源码。同名期望表包含两个固定的守卫计数。
 
 ```kdl
-unmerged 22
-merged 1
-expanded 44
+expanded 304
+bound 22
 ```
 
-三个数是实测登记值；任一变化即失败。
+- `expanded` 对应 `path-count.expanded-paths`。按每条终态的守卫树展开，分支相加、串行相乘，再对各终态求和。结构展开保留互相矛盾的项。
+- `bound` 对应 `path-count.upper-paths`。测试场景以完整枚举的可行守卫类数作为固定期望，要求 `bound` 精确相等。比如当 `x < 10` 后接 `x < 5` 时，结构展开有 4 项，其中 3 项可行。
+
+Sail 场景沿用建立完整枚举期望时关闭前缀压缩的配置。下文 RISC-V 场景使用缺省前缀压缩。
+
+isarch 摘要还给出 `path-count.terminal-paths`。终态包括正常返回、`exit`、未捕获异常和断言失败。路径合并的叶子树由 `test-path-merge` 的形状判定。场景元数据和路径数期望表拒绝已删除的路径数字段。
+
+`bound` 由 `[execution_limits.path_merge.enumeration]` 的 `enabled = true` 和 `mode = "bound"` 启用。算法见 [BOUNDS.md](BOUNDS.md)。DAG 缓存读回时也输出 `[PATH_COUNT]`。结构展开直接读取守卫记录，`bound` 会重放每条已保存路径的检查点。缓存计数范围是缓存内保存的终态。
 
 ## 运行
-
-在 isla 根目录：
 
 ```bash
 make test-isarch-path-count
 ```
 
-只跑一部分：
+回归包含 M 态对齐 LOAD。在缺省前缀压缩下，`count` 放开一个 PMP 表项时展开出 254 个可行守卫类，放开两个时为 1,361。测试从上层仓库的 `output/frozen-v3-atomic-20261202/` 读取 `rv64d.ir` 和 `load.toml`。其他目录可通过 `--frozen` 指定。
+
+完成构建后，可只跑指定场景。结果写入 `target/isarch-path-count/`，也可用 `--output` 指定目录。
 
 ```bash
 python3 test/isarch/path_count/run.py --filter 'loops/'
+python3 test/isarch/path_count/run.py --filter '^riscv/' --frozen <冻结输入目录>
 ```
 
-运行结束时另列出 `expanded` 与 `unmerged` 不同的场景。输出在 `target/isarch-path-count/<组>/<名>/`。
-
-构建后可运行 `python3 test/isarch/path_count/run.py --compare-bound --output <目录>`。脚本关闭前缀压缩，
-按同一配置各运行一次 `bound` 和 `count`，逐场景核对 `upper-paths` 是否至少等于 `counted_classes` 之和。
-报告同时列出峰值类数、查询数和 `count` 覆盖的终态条数。`PARTIAL` 表示 `count` 只覆盖部分终态。
-
-`bound` 由 `[execution_limits.path_merge.enumeration]` 中的 `enabled = true` 和 `mode = "bound"` 启用。
-可选的 `bound_class_cap` 是正整数，缺省不限。超过上限后用公共字面量合并类，统计还会输出 `capped`。
-上界描述 DAG 已记录守卫的可行取值组合数。记录压缩或执行未完成会限制它的适用范围。算法见 [BOUNDS.md](BOUNDS.md)。
-12 并发本机全量约 2 分钟（含增量构建）。
-
-## 登记
-
-```bash
-python3 test/isarch/path_count/run.py --bless --filter '<正则>'
-```
-
-按实测写入三个数。执行超时或结果不完整的场景不登记。
-
-## 实现
-
-脚本给场景套一个最小指令入口：`prop` 的参数作为指令 `PATHCOUNT` 的字段，由 isarch 按符号操作数给出。
-操作数依次拼进 32 位指令字（低两位固定 `11`），译码按相同切片取回。参数总宽超过 30 位的场景不支持。
+脚本把 `prop` 参数放进 32 位指令 `PATHCOUNT` 的字段，低两位固定为 `11`。isarch 按符号操作数提供字段，译码按相同切片还原参数。

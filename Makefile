@@ -36,9 +36,10 @@ test-path-merge: isla-sail build-path-merge-property
 		--output-dir "$(PATH_MERGE_OUTPUT_DIR)" --markdown "$(PATH_MERGE_OUTPUT_DIR)/scenarios.md"
 
 .PHONY: test-isarch-path-count
+PATH_COUNT_ARGS ?=
 test-isarch-path-count: isla-sail build-isarch
 	@PATH="$(abspath $(Z3_PREFIX))/bin:$$PATH" LD_LIBRARY_PATH="$(abspath $(Z3_PREFIX))/lib" \
-		python3 -u test/isarch/path_count/run.py
+		python3 -u test/isarch/path_count/run.py $(PATH_COUNT_ARGS)
 
 isla-litmus:
 	$(MAKE) -C isla-litmus isla-litmus
