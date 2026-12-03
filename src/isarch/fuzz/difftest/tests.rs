@@ -9,7 +9,7 @@ fn historical_classification_and_three_way_match_frozen_results() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures");
     let manifest: Vec<Value> =
         serde_json::from_reader(std::fs::File::open(root.join("manifest.json")).unwrap()).unwrap();
-    assert!(manifest.len() >= 200);
+    assert_eq!(manifest.len(), 256, "冻结历史差分夹具总数");
     let mut failures = Vec::new();
     let mut known = 0;
     for row in &manifest {
@@ -60,7 +60,7 @@ fn historical_classification_and_three_way_match_frozen_results() {
         }
         known += usize::from(expected["mismatch"]["known_rule"] == "xs_leaf_ppn_af_over_permission_pf");
     }
-    assert!(known > 0, "必须包含 R-XS-001 历史样本");
+    assert_eq!(known, 55, "R-XS-001 历史夹具数");
     assert!(failures.is_empty(), "{} 处不一致：\n{}", failures.len(), failures.join("\n"));
     println!("历史金标准：{} 份一致，R-XS-001 {} 份", manifest.len(), known);
 }
@@ -124,7 +124,7 @@ fn mismatch_table_counts_exact_inputs_and_keeps_representatives() {
 fn cancellation_results_match_historical_worker_failures() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures/failures.json");
     let failures: Vec<Value> = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
-    assert!(!failures.is_empty());
+    assert_eq!(failures.len(), 8, "冻结历史取消结果总数");
     for row in failures {
         let expected = &row["result"];
         let actual = super::failure_result(
@@ -399,8 +399,13 @@ fn live_scheduler_local_and_4090_five_samples_match_original() {
     std::os::unix::fs::symlink(live["nemu"].as_str().unwrap(), bundle.join("riscv64-nemu-interpreter-so")).unwrap();
     let mut pairs = Vec::new();
     let original_pairs = original["pairs"].as_array().unwrap();
-    assert!(original_pairs.len() >= 5);
-    for (index, previous) in original_pairs.iter().take(5).enumerate() {
+    let replay = original_pairs.get(..5).expect("原实机结果必须包含五份重放输入");
+    assert_eq!(
+        replay.iter().map(|pair| pair["fixture"]["name"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["016.json", "030.json", "078.json", "067.json", "001.json"],
+        "历史实机重放使用的夹具及顺序"
+    );
+    for (index, previous) in replay.iter().enumerate() {
         let name = previous["fixture"]["name"].as_str().unwrap();
         let fixture: Value =
             serde_json::from_reader(std::fs::File::open(root.join("tests/difftest_fixtures").join(name)).unwrap())

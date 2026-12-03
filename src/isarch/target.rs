@@ -1013,6 +1013,30 @@ mod tests {
         assert_eq!(pa % rv64.page_size(), 0);
     }
 
+    fn expected_riscv_registers(with_pc: bool) -> Vec<String> {
+        let mut expected: Vec<_> = (1..32).map(|n| format!("x{n}")).collect();
+        expected.extend((0..32).map(|n| format!("f{n}")));
+        expected.extend((0..32).map(|n| format!("vr{n}")));
+        if with_pc {
+            expected.push("PC".into());
+        }
+        expected.extend(
+            [
+                "cur_privilege",
+                "mstatus",
+                "fcsr",
+                "vl",
+                "vstart",
+                "vtype",
+                "vcsr",
+                "reservation_valid",
+                "reservation_addr",
+            ]
+            .map(str::to_owned),
+        );
+        expected
+    }
+
     #[test]
     fn rv64_target_trait() {
         let target = rv64();
@@ -1035,31 +1059,13 @@ mod tests {
         // x0（恒零）与 PC（取指驱动）不符号化，排除逻辑在数据源完成
         assert_eq!(["vl", "vstart", "vtype", "vcsr"], ["vl", "vstart", "vtype", "vcsr"]);
         // reg_list 是主动符号化的状态清单；固定的 x0 与入口 PC 不在其中。
-        let regs = target.reg_list();
-        assert!(!regs.contains(&"x0".to_string()));
-        assert!(!regs.contains(&"PC".to_string()));
-        assert!(regs.contains(&"vr0".to_string()));
-        assert!(regs.contains(&"mstatus".to_string()));
-        assert!(regs.contains(&"vtype".to_string()));
-        assert!(regs.contains(&"vl".to_string()));
-        assert!(regs.contains(&"vstart".to_string()));
-        assert!(regs.contains(&"vcsr".to_string()));
-        // pre-state 仅由清单中实际存在的寄存器构成。
-        let pre_state: Vec<String> = regs.into_iter().filter(|r| r != "x0" && r != "PC").collect();
-        assert!(!pre_state.contains(&"x0".to_string()));
-        assert!(!pre_state.contains(&"PC".to_string()));
-        assert!(pre_state.contains(&"vr0".to_string()));
-        assert!(pre_state.contains(&"mstatus".to_string()));
-        assert!(pre_state.contains(&"vtype".to_string()));
-        assert!(pre_state.contains(&"vl".to_string()));
-        assert!(pre_state.contains(&"vstart".to_string()));
-        assert!(pre_state.contains(&"vcsr".to_string()));
+        assert_eq!(target.reg_list(), expected_riscv_registers(false), "RV64 前态所用的完整寄存器清单及顺序");
     }
 
     #[test]
     fn riscv_state_registers_include_fcsr() {
-        assert!(rv64().reg_list().contains(&"fcsr".to_string()));
-        assert!(rv32().reg_list().contains(&"fcsr".to_string()));
+        assert_eq!(rv64().reg_list().get(97).map(String::as_str), Some("fcsr"), "RV64 清单中的 fcsr 位置");
+        assert_eq!(rv32().reg_list().get(98).map(String::as_str), Some("fcsr"), "RV32 清单中的 fcsr 位置");
     }
 
     #[test]
@@ -1146,10 +1152,7 @@ mod tests {
         assert_eq!(target.xlen_name(), "rv32");
         assert!(!target.must_output_register("vl"));
         assert!(!target.must_output_register("f0"));
-        assert!(target.reg_list().contains(&"vtype".to_string()));
-        assert!(target.reg_list().contains(&"vl".to_string()));
-        assert!(target.reg_list().contains(&"vstart".to_string()));
-        assert!(target.reg_list().contains(&"vcsr".to_string()));
+        assert_eq!(target.reg_list(), expected_riscv_registers(true), "RV32 完整寄存器清单及顺序");
     }
 
     #[test]
@@ -2266,7 +2269,11 @@ mod symbolic_enum_tests {
         regs.insert(register, false, UVal::Uninit(shared.registers.get(&register).unwrap()));
         target.setup_pre_state(&mut regs, &Bindings::default(), &shared, &mut solver, &HashMap::new()).unwrap();
         target.apply_symbolic_csrs_to_registers(&mut regs, &shared, &mut solver).unwrap();
-        assert!(target.pre_state().get(&register).is_some());
+        assert_eq!(
+            target.pre_state().get(&register),
+            Some(&Val::Symbolic(Sym::from_u32(1))),
+            "额外枚举寄存器的前态符号值"
+        );
         assert_eq!(target.pre_state().get(&register), regs.get_last_if_initialized(register));
         assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
     }
