@@ -1418,7 +1418,13 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                     failure_phase = FailurePhase::ExitCertification;
                     log_phase("exit_check_start", None);
                     let _scope = stats::region_progress::QueryScope::enter("region_exit");
-                    let checked = solver.check_candidate_sat(info);
+                    let partitioned_errors = pending_errors
+                        .tasks
+                        .get_mut()
+                        .unwrap()
+                        .iter()
+                        .any(|task| task.frame.arm_error_slice.and_then(|slice| slice.key()).is_some());
+                    let checked = solver.check_region_exit(info, partitioned_errors);
                     log_phase("exit_check_end", checked.as_ref());
                     match checked {
                         None | Some(SmtResult::Sat) => result,

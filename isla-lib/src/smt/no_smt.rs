@@ -42,6 +42,10 @@ impl<B: BV> Solver<'_, B> {
         self.validates_candidates().then(|| self.check_sat(info))
     }
 
+    pub(crate) fn check_region_exit(&mut self, info: SourceLoc, partitioned_errors: bool) -> Option<SmtResult> {
+        self.validates_candidates().then(|| self.check_sat_for_exit(info, partitioned_errors))
+    }
+
     pub fn check_candidate_sat_with(&mut self, condition: &Exp<Sym>, info: SourceLoc) -> Option<SmtResult> {
         self.validates_candidates().then(|| self.check_sat_with(condition, info))
     }
