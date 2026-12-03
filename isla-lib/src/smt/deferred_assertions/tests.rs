@@ -2,6 +2,70 @@ use super::*;
 use crate::bitvector::b64::B64;
 
 #[test]
+fn obligation_slice_keeps_only_referenced_abbreviations() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let input = solver.declare_const(Ty::Bool, info);
+    solver.with_deferred_region_queries(|solver| {
+        let tx = solver.start_transaction();
+        for _ in 0..64 {
+            solver.abbreviate_guard(Exp::Not(Box::new(Exp::Var(input))), info);
+        }
+        let first = solver.abbreviate_guard(Exp::Not(Box::new(Exp::Var(input))), info);
+        let second = solver.abbreviate_guard(Exp::Not(Box::new(Exp::Var(first))), info);
+        // 独立的真实断言和两个传递依赖的等式缺一不可。
+        solver.assert(Exp::Var(input));
+        solver.defer_assertion(Exp::Var(second), info);
+        let bad = solver.deferred_assertions.as_ref().unwrap().arm.obligations[0].bad;
+        let (point, _) = solver.obligation_checkpoint(info);
+        let (slice, _, _) = point.obligation_slice(&Exp::Var(bad), 0);
+        let aliases: Vec<_> = slice
+            .trace
+            .as_ref()
+            .as_ref()
+            .unwrap()
+            .to_vec()
+            .into_iter()
+            .filter_map(|event| {
+                if let Event::Smt(Def::DeclareConst(sym, _), ..) = event {
+                    (*sym != input).then_some(*sym)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(aliases.len(), 2, "无关缩写不应进入义务重放");
+        assert!(aliases.contains(&first) && aliases.contains(&second));
+        let mut verifier = Solver::<B64>::from_arm_checkpoint(&ctx, slice);
+        assert_eq!(verifier.check_sat_with(&Exp::Var(bad), info), Unsat);
+        assert_eq!(verifier.check_sat_with(&Exp::Var(second), info), Sat);
+        solver.rollback_transaction(tx);
+    });
+}
+
+#[test]
+fn obligation_slice_follows_value_abbreviation_to_input_fact() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let input = solver.declare_bitvector(8, info);
+    solver.with_deferred_region_queries(|solver| {
+        let tx = solver.start_transaction();
+        let sum = solver.define_bitvector(Exp::Bvadd(Box::new(Exp::Var(input)), Box::new(smtlib::bits64(1, 8))), info);
+        let alias = solver.abbreviate_value(sum, info).unwrap();
+        solver.assert_region_input_fact(Exp::Eq(Box::new(Exp::Var(input)), Box::new(smtlib::bits64(8, 8))));
+        solver.defer_assertion(Exp::Eq(Box::new(Exp::Var(alias)), Box::new(smtlib::bits64(9, 8))), info);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+        solver.defer_assertion(Exp::Eq(Box::new(Exp::Var(alias)), Box::new(smtlib::bits64(10, 8))), info);
+        assert_eq!(solver.check_deferred_assertions(info), Some(Sat));
+        solver.rollback_transaction(tx);
+    });
+}
+
+#[test]
 fn filtered_model_exception_obligations_follow_savepoints() {
     configure_tastic(Tactic::Qfaufbv);
     for deferred in [false, true] {

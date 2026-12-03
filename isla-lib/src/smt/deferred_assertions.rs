@@ -537,7 +537,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         const ASSERTIONS_PER_BLOCK: usize = 64;
         let mut conjuncts = Vec::new();
         for index in prefix.scanned..end {
-            let Event::Smt(Def::Assert(exp), ..) = self.transaction_events[index].as_ref() else { continue };
+            let Event::Smt(Def::Assert(exp), attrs, _) = self.transaction_events[index].as_ref() else { continue };
+            // 缩写给新符号赋值，可跨臂共享。在认证检查点按引用重放它，
+            // 避免无关的定义等式成为每条反例的路径前提。
+            if attrs.is_abbreviation() {
+                continue;
+            }
             if slice.is_some() && self.assertion_excluded_by_loop_slice(exp) {
                 continue;
             }
@@ -743,7 +748,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let selected: Vec<_> = events
             .iter()
             .map(Arc::as_ref)
-            .map(|event| matches!(event, Event::Smt(def, ..) if !matches!(def, Def::Assert(_))))
+            .map(|event| matches!(event, Event::Smt(def, attrs, _) if !matches!(def, Def::Assert(_)) || attrs.is_abbreviation()))
             .collect();
         let projected = error_snapshot::SnapshotBlocks::default().project(events, &selected);
         let facts = state
