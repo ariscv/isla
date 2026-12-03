@@ -938,6 +938,45 @@ fn large_region_prefix_query_releases_native_solver_and_keeps_complete_model() {
 }
 
 #[test]
+fn large_prefix_search_waits_for_native_workspace_and_keeps_the_model() {
+    in_default_process("large_prefix_search_waits_for_native_workspace_and_keeps_the_model", || {
+        use std::sync::mpsc;
+        let mut held: Vec<_> =
+            (0..query::PrefixSearch::CAPACITY).map(|_| query::PrefixSearch::acquire().unwrap()).collect();
+        let (ready, started) = mpsc::channel();
+        let (done, checked) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let ctx = Context::new(Config::new());
+                let mut solver = Solver::<B64>::new(&ctx);
+                let info = SourceLoc::unknown();
+                let flag = solver.declare_const(Ty::Bool, info);
+                let sum = (0..160).fold(smtlib::bits64(0, 8), |sum, _| {
+                    let term = solver.declare_bitvector(8, info);
+                    Bvadd(Box::new(sum), Box::new(Var(term)))
+                });
+                let target = Eq(Box::new(sum), Box::new(smtlib::bits64(7, 8)));
+                solver.with_deferred_region_queries(|solver| {
+                    let tx = solver.start_transaction_with_guard(Some(Var(flag)));
+                    ready.send(()).unwrap();
+                    assert_eq!(solver.check_region_prefix_candidate(&target, info), Sat);
+                    assert_eq!(solver.cached_bool_value(&target).unwrap(), Some(true));
+                    assert_eq!(solver.cached_bool_value(&Var(flag)).unwrap(), Some(true));
+                    solver.rollback_transaction(tx);
+                });
+                assert_eq!(solver.check_sat_with(&Not(Box::new(Var(flag))), info), Sat);
+                done.send(()).unwrap();
+            });
+            started.recv().unwrap();
+            let blocked = checked.recv_timeout(Duration::from_millis(150));
+            drop(held.pop().unwrap());
+            assert_eq!(blocked, Err(mpsc::RecvTimeoutError::Timeout));
+            checked.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+    });
+}
+
+#[test]
 fn deferred_tag_obligation_uses_frozen_guard_and_keeps_assertion() {
     in_default_process("deferred_tag_obligation_uses_frozen_guard_and_keeps_assertion", || {
         crate::config::RegionOptions { lazy_z3_scope: true, ..Default::default() }.configure();
@@ -1095,6 +1134,130 @@ fn delivered_slice_model_is_rechecked_against_the_current_branch_prefix() {
             assert_eq!(z3_timeout::test_query_count() - before, if change_slice { 2 } else { 1 });
             assert_eq!(solver.cached_bool_value(&target).unwrap(), Some(true));
             assert_eq!(solver.cached_bool_value(&second).unwrap(), Some(change_slice));
+        }
+    });
+}
+
+#[test]
+fn repeated_field_constraints_supply_a_verified_reachability_witness() {
+    in_default_process("repeated_field_constraints_supply_a_verified_reachability_witness", || {
+        let context = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for purpose in [query::QueryPurpose::PrefixGroupFeasibility, query::QueryPurpose::EntryBranchFeasibility] {
+            let mut solver = Solver::<B64>::new(&context);
+            let words: Vec<_> = (0..16).map(|_| solver.declare_bitvector(12, info)).collect();
+            for &word in &words {
+                solver.assert(Neq(Box::new(Extract(6, 5, Box::new(Var(word)))), Box::new(smtlib::bits64(2, 2))));
+            }
+            let eq = |word, n| Eq(Box::new(Var(word)), Box::new(smtlib::bits64(n, 12)));
+            let guard = words.iter().map(|&word| eq(word, 1)).reduce(|a, b| Or(Box::new(a), Box::new(b))).unwrap();
+            let main = solver.z3_solver as usize;
+            assert_eq!(solver.check_sat_with_strategy(&guard, info, purpose), Sat);
+            assert_ne!(z3_timeout::last_solver_query().0, main, "在独立子问题中求见证");
+            assert_eq!(solver.cached_bool_value(&guard).unwrap(), Some(true));
+            let required = eq(words[7], 3);
+            let tx = solver.start_transaction_with_guard(Some(required.clone()));
+            assert_eq!(solver.check_region_prefix_candidate(&guard, info), Sat, "受限试值无解时仍须保留原组");
+            assert_eq!(solver.cached_bool_value(&required).unwrap(), Some(true));
+            assert_eq!(solver.check_region_prefix_candidate(&Not(Box::new(required.clone())), info), Unsat);
+            solver.rollback_transaction(tx);
+            assert_eq!(solver.check_sat_with(&Not(Box::new(required)), info), Sat, "试值不得写入路径前态");
+        }
+    });
+}
+
+#[test]
+fn prefix_range_refutation_requires_all_original_conditions_for_sat() {
+    in_default_process("prefix_range_refutation_requires_all_original_conditions_for_sat", || {
+        crate::config::RegionOptions { lazy_z3_scope: true, ..Default::default() }.configure();
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        // 在有符号边界多放入一个值。最后一组只靠事务条件排除这个值。
+        for (upper, restrict, expected) in [(4, false, Unsat), (6, false, Sat), (6, true, Unsat)] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let word = solver.declare_bitvector(8, info);
+            let lower_bound = |value| Bvsle(Box::new(smtlib::bits64(value, 8)), Box::new(Var(word)));
+            let upper_bound = |value| Bvsle(Box::new(Var(word)), Box::new(smtlib::bits64(value, 8)));
+            let within = And(Box::new(lower_bound(0xfd)), Box::new(upper_bound(upper)));
+            let excluded = And(Box::new(lower_bound(0xf8)), Box::new(upper_bound(5)));
+            let sum = (0..180).fold(smtlib::bits64(0, 8), |sum, _| {
+                let input = solver.declare_bitvector(8, info);
+                Bvadd(Box::new(sum), Box::new(Var(input)))
+            });
+            let data = Eq(Box::new(sum), Box::new(smtlib::bits64(7, 8)));
+            let guard = And(Box::new(within), Box::new(And(Box::new(data), Box::new(Not(Box::new(excluded))))));
+            solver.with_deferred_region_queries(|solver| {
+                let tx = solver.start_transaction_with_guard(restrict.then(|| upper_bound(4)));
+                let before = z3_timeout::test_query_count();
+                assert_eq!(solver.check_region_prefix_candidate(&guard, info), expected);
+                assert_eq!(
+                    z3_timeout::test_query_count() - before,
+                    if upper == 4 { 1 } else { 2 },
+                    "范围有交集时须继续核验完整的前缀、事务及数据条件"
+                );
+                if expected == Sat {
+                    assert_eq!(solver.cached_bool_value(&guard).unwrap(), Some(true));
+                }
+                solver.rollback_transaction(tx);
+            });
+            if restrict {
+                assert_eq!(solver.check_sat_with(&guard, info), Sat, "撤销入口条件后应能取到边界值");
+            }
+        }
+    });
+}
+
+#[test]
+fn prefix_divisibility_refutation_uses_the_current_divisor_domain() {
+    in_default_process("prefix_divisibility_refutation_uses_the_current_divisor_domain", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (signed, extra) in [(true, None), (false, None), (true, Some(3)), (false, Some(0)), (true, Some(1 << 31))] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let divisor = solver.declare_bitvector(32, info);
+            let low = solver.declare_bitvector(8, info);
+            let lhs = Concat(Box::new(Var(solver.declare_bitvector(24, info))), Box::new(Var(low)));
+            let rhs = Concat(Box::new(Var(solver.declare_bitvector(24, info))), Box::new(Var(low)));
+            let divisible = |value| {
+                let rem = if signed {
+                    Bvsrem(Box::new(value), Box::new(Var(divisor)))
+                } else {
+                    Bvurem(Box::new(value), Box::new(Var(divisor)))
+                };
+                Eq(Box::new(rem), Box::new(smtlib::bits64(0, 32)))
+            };
+            let domain = [2, 4, 8]
+                .into_iter()
+                .chain(extra)
+                .map(|value| Eq(Box::new(Var(divisor)), Box::new(smtlib::bits64(value, 32))))
+                .reduce(|a, b| Or(Box::new(a), Box::new(b)))
+                .unwrap();
+            let sum = (0..160).fold(smtlib::bits64(0, 8), |sum, _| {
+                let input = solver.declare_bitvector(8, info);
+                Bvadd(Box::new(sum), Box::new(Var(input)))
+            });
+            let other = Eq(Box::new(sum), Box::new(smtlib::bits64(7, 8)));
+            let target =
+                And(Box::new(other), Box::new(And(Box::new(divisible(lhs)), Box::new(Not(Box::new(divisible(rhs)))))));
+            solver.with_deferred_region_queries(|solver| {
+                let tx = solver.start_transaction();
+                solver.assert(domain);
+                let before = z3_timeout::test_query_count();
+                assert_eq!(
+                    solver.check_region_prefix_candidate(&target, info),
+                    if extra.is_some() { Sat } else { Unsat }
+                );
+                assert_eq!(
+                    z3_timeout::test_query_count() - before,
+                    if extra.is_some() { 2 } else { 1 },
+                    "可能有零或非二幂除数时须核验完整组及其见证"
+                );
+                if extra.is_some() {
+                    assert_eq!(solver.cached_bool_value(&target).unwrap(), Some(true));
+                }
+                solver.rollback_transaction(tx);
+            });
+            assert_eq!(solver.check_sat_with(&target, info), Sat, "回滚除数条件后存在反例");
         }
     });
 }
