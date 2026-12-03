@@ -29,4 +29,4 @@ sail_smt_cache
 output*/
 .*/
 .sisyphus/
-__pycache__/
+__pycache__/codex-out/
