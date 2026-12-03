@@ -1,0 +1,118 @@
+shape bounded-loop-writes-ram-prefix
+observe out_value
+
+mode off {
+    fork choose-i-unsigned at="write_prefix:35" {
+        arm "(= path_n #b00)" {
+            ret write-prefix-ret-1 at="write_prefix:#1" {
+                leaf done at="prop:end" kind="normal" {
+                    guard "(= path_n #b00)"
+                    return "true"
+                    reg out_value "#x332211"
+                }
+            }
+        }
+        arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
+            fork choose-i-unsigned at="write_prefix:35" {
+                arm "(= path_n #b01)" {
+                    ret write-prefix-ret-1 at="write_prefix:#1" {
+                        leaf done at="prop:end" kind="normal" {
+                            guard "(= path_n #b01)"
+                            return "true"
+                            reg out_value "(ite (= path_v #b0) #x3322a0 #x3322a1)"
+                        }
+                    }
+                }
+                arm "(or (= path_n #b10) (= path_n #b11))" {
+                    fork choose-i-unsigned at="write_prefix:35" {
+                        arm "(= path_n #b10)" {
+                            ret write-prefix-ret-1 at="write_prefix:#1" {
+                                leaf done at="prop:end" kind="normal" {
+                                    guard "(= path_n #b10)"
+                                    return "true"
+                                    reg out_value "(ite (= path_v #b0) #x33a0a0 #x33a1a1)"
+                                }
+                            }
+                        }
+                        arm "(= path_n #b11)" {
+                            ret write-prefix-ret-1 at="write_prefix:#1" {
+                                leaf done at="prop:end" kind="normal" {
+                                    guard "(= path_n #b11)"
+                                    return "true"
+                                    reg out_value "(ite (= path_v #b0) #xa0a0a0 #xa1a1a1)"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-i-unsigned at="write_prefix:35" {
+        arm "(= path_n #b00)" {
+            ret write-prefix-ret-1 at="write_prefix:#1"
+        }
+        arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
+            fork choose-i-unsigned at="write_prefix:35" {
+                arm "(= path_n #b01)" {
+                    ret write-prefix-ret-1 at="write_prefix:#1"
+                }
+                arm "(or (= path_n #b10) (= path_n #b11))" {
+                    fork choose-i-unsigned at="write_prefix:35" {
+                        arm "(= path_n #b10)" {
+                            ret write-prefix-ret-1 at="write_prefix:#1"
+                        }
+                        arm "(= path_n #b11)" {
+                            ret write-prefix-ret-1 at="write_prefix:#1"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    join write-prefix-join-end at="write_prefix:end"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_n #b00) #x332211 (ite (and (= path_n #b01) (= path_v #b0)) #x3322a0 (ite (and (= path_n #b01) (= path_v #b1)) #x3322a1 (ite (and (= path_n #b10) (= path_v #b0)) #x33a0a0 (ite (and (= path_n #b10) (= path_v #b1)) #x33a1a1 (ite (and (= path_n #b11) (= path_v #b0)) #xa0a0a0 #xa1a1a1))))))"
+    }
+}
+
+mode merged profile="long" {
+    fork choose-i-unsigned at="write_prefix:35" {
+        arm "(= path_n #b00)" {
+            ret write-prefix-ret-1 at="write_prefix:#1"
+        }
+        arm "(or (= path_n #b01) (= path_n #b10) (= path_n #b11))" {
+            fork choose-i-unsigned at="write_prefix:35" {
+                arm "(= path_n #b01)" {
+                    ret write-prefix-ret-1 at="write_prefix:#1"
+                }
+                arm "(or (= path_n #b10) (= path_n #b11))" {
+                    fork choose-i-unsigned at="write_prefix:35" {
+                        arm "(= path_n #b10)" {
+                            ret write-prefix-ret-1 at="write_prefix:#1"
+                        }
+                        arm "(= path_n #b11)" {
+                            fork choose-i-unsigned at="write_prefix:35" {
+                                arm "false"
+                                arm "true" {
+                                    ret write-prefix-ret-1 at="write_prefix:#1"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    join write-prefix-join-end at="write_prefix:end"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_n #b00) #x332211 (ite (and (= path_n #b01) (= path_v #b0)) #x3322a0 (ite (and (= path_n #b01) (= path_v #b1)) #x3322a1 (ite (and (= path_n #b10) (= path_v #b0)) #x33a0a0 (ite (and (= path_n #b10) (= path_v #b1)) #x33a1a1 (ite (and (= path_n #b11) (= path_v #b0)) #xa0a0a0 #xa1a1a1))))))"
+    }
+}

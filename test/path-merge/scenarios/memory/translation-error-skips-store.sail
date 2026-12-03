@@ -38,17 +38,17 @@ register path_mode : bits(2)
 register out_value : bits(2)
 
 function translate(x : bits(2)) -> translation =
-  if x == 0b11 then TErr(0b01) else TOk(0x0000000000001000 + sail_zero_extend(x, 64))
+  if x == 0b11 then TErr(0b01) else TOk(0x0000000000001000 + sail_zero_extend(x, 64)) // @fork choose-x-b11
 
 function width_of(m : bits(2)) -> {1, 2, 4} =
-  if m == 0b00 then 1 else if m == 0b01 then 2 else 4
+  if m == 0b00 then 1 else if m == 0b01 then 2 else 4 // @fork choose-m-b00 @fork choose-m-b00-2
 
 function write(x : bits(2), m : bits(2)) -> bits(2) = {
   match translate(x) {
-    TErr(e) => return e,
+    TErr(e) => return e, // @fork choose-terr-e
     TOk(pa) => {
-      let 'w = width_of(m);
-      let _ = store((), 64, pa, w, 0x89ABCDEF[8 * w - 1 .. 0]);
+      let 'w = width_of(m); // @fork choose-w-width-of @join resume-w-width-of
+      let _ = store((), 64, pa, w, 0x89ABCDEF[8 * w - 1 .. 0]); // @fork choose-store-pa @fork choose-store-pa-2 @join resume-store-pa @join resume-store-pa-2
       0b00
     }
   }
@@ -60,5 +60,5 @@ function prop(x : bits(2), m : bits(2)) -> bool = {
   path_x = x;
   path_mode = m;
   out_value = finish_value(write(x, m));
-  out_value == (if x == 0b11 then 0b01 else 0b00)
+  out_value == (if x == 0b11 then 0b01 else 0b00) // @fork choose-out-value-x @join resume-out-value-x
 }

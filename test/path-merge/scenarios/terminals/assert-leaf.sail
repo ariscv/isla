@@ -26,7 +26,7 @@ function write_result_value(value : bits(1)) -> unit = { out_value = value }
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  if x == 0b0 then assert(false);
+  if x == 0b0 then assert(false); // @fork choose-x-b0 @leaf finish-x-b0
   write_result_value(x);
   out_value == 0b1
 }

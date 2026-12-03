@@ -1,0 +1,41 @@
+shape caught-exception-at-caller
+observe out_value A
+
+mode off {
+    fork choose-x-e at="maybe:36" {
+        arm "(or (= path_x #b00) (= path_x #b01))" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(or (= path_x #b00) (= path_x #b01))"
+                return "true"
+                reg out_value "(ite (= path_x #b00) #x00 #x01)"
+                reg A "#x10"
+            }
+        }
+        arm "(or (= path_x #b10) (= path_x #b11))" {
+            throw raise-x-e at="maybe:36" {
+                leaf done at="prop:end" kind="normal" {
+                    guard "(or (= path_x #b10) (= path_x #b11))"
+                    return "true"
+                    reg out_value "(ite (= path_x #b10) #xe2 #xe3)"
+                    reg A "(ite (= path_x #b10) #xe2 #xe3)"
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-x-e at="maybe:36" {
+        arm "(or (= path_x #b00) (= path_x #b01))"
+        arm "(or (= path_x #b10) (= path_x #b11))" {
+            throw raise-x-e at="maybe:36"
+        }
+    }
+    join resume-result-try at="prop:46"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_x #b00) #x00 (ite (= path_x #b01) #x01 (ite (= path_x #b10) #xe2 #xe3)))"
+        reg A "(ite (or (= path_x #b00) (= path_x #b01)) #x10 (ite (= path_x #b10) #xe2 #xe3))"
+    }
+}

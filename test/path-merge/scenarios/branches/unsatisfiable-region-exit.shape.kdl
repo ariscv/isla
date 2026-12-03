@@ -1,0 +1,18 @@
+shape unsatisfiable-region-exit
+observe out_value
+
+mode off {
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "#xc3"
+    }
+}
+
+mode merged {
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "#xc3"
+    }
+}

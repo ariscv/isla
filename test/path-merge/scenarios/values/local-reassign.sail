@@ -29,7 +29,7 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
   var v = y;
-  if x == 0b0 then v = not_vec(v) else v = 0b0;
-  write_result_value(v);
+  if x == 0b0 then v = not_vec(v) else v = 0b0; // @fork choose-x-b0
+  write_result_value(v); // @join resume-write-result-value-v
   out_value == and_vec(not_vec(x), not_vec(y))
 }

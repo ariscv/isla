@@ -28,11 +28,11 @@ function finish(value : bits(8)) -> bool = {
 
 union exception = { E : bits(8) }
 
-function raise_e() -> unit = throw(E(0xE1))
+function raise_e() -> unit = throw(E(0xE1)) // @leaf finish-raise-e-e
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
   out_value = 0x00;
-  if x == 0b1 then raise_e();
-  finish(if x == 0b0 then 0xA1 else 0xB2)
+  if x == 0b1 then raise_e(); // @fork choose-x-b1
+  finish(if x == 0b0 then 0xA1 else 0xB2) // @fork choose-finish-x @join resume-finish-x
 }

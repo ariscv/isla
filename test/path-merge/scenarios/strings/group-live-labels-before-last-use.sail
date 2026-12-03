@@ -44,15 +44,15 @@ function prop(a : bits(1), z : bits(1), w : bits(1)) -> bool = {
   path_w = w;
   var label : string = "init";
   var r : bits(1) = 0b0;
-  if a == 0b0 then {
-    if z == 0b0 then { label = "p"; r = 0b0 } else { label = "q"; r = 0b1 };
+  if a == 0b0 then { // @fork choose-a-b0
+    if z == 0b0 then { label = "p"; r = 0b0 } else { label = "q"; r = 0b1 }; // @fork choose-z-b0
     probe_join_after_z()
   } else {
-    if w == 0b0 then { label = "p"; r = 0b1 } else { label = "q"; r = 0b0 };
+    if w == 0b0 then { label = "p"; r = 0b1 } else { label = "q"; r = 0b0 }; // @fork choose-w-b0
     probe_join_after_w()
   };
-  out_value = encode_label(r, label);
+  out_value = encode_label(r, label); // @join resume-out-value-encode-label @join resume-out-value-encode-label-2
   let expected : bits(2) =
-    if a == 0b0 then (if z == 0b0 then 0b00 else 0b11) else (if w == 0b0 then 0b10 else 0b01);
-  out_value == expected
+    if a == 0b0 then (if z == 0b0 then 0b00 else 0b11) else (if w == 0b0 then 0b10 else 0b01); // @fork choose-a-b0-2 @fork choose-a-b0-3 @fork choose-a-b0-4
+  out_value == expected // @join resume-out-value-expected
 }

@@ -28,12 +28,12 @@ val append_nibble : forall 'n, 'n in {4, 8}. (int('n), bits('n)) -> (bool, bits(
 function append_nibble(n, b) = (n == 4, b @ 0x5)
 
 function check_payload(short : bool, x : bits(1)) -> bool =
-  (short == (x == 0b0)) & (out_value == (if x == 0b0 then 0x0A5 else 0x3A5))
+  (short == (x == 0b0)) & (out_value == (if x == 0b0 then 0x0A5 else 0x3A5)) // @fork choose-short-x @join resume-short-x
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let v : response = if x == 0b0 then Ok(0xA) else Ok(0x3A);
-  match v {
+  let v : response = if x == 0b0 then Ok(0xA) else Ok(0x3A); // @fork choose-v-response
+  match v { // @join resume-v
     Ok(b) => {
       let (short, joined) = append_nibble(length(b), b);
       out_value = sail_zero_extend(joined, 12);

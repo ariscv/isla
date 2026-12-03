@@ -29,6 +29,6 @@ function write_and_check(v : Pair, x : bits(1)) -> bool = {
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let v : Pair = if x == 0b0 then struct { hi = 0b1, lo = 0b0 } else struct { hi = 0b1, lo = 0b1 };
-  write_and_check(v, x)
+  let v : Pair = if x == 0b0 then struct { hi = 0b1, lo = 0b0 } else struct { hi = 0b1, lo = 0b1 }; // @fork choose-v-pair
+  write_and_check(v, x) // @join resume-write-and-check-v
 }

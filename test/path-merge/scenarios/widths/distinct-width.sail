@@ -28,6 +28,6 @@ function write_and_check(v : packet, x : bits(1)) -> bool = {
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let v : packet = if x == 0b0 then 0xA else 0xAA;
-  write_and_check(v, x)
+  let v : packet = if x == 0b0 then 0xA else 0xAA; // @fork choose-v-packet
+  write_and_check(v, x) // @join resume-write-and-check-v
 }

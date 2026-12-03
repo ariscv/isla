@@ -1,0 +1,66 @@
+shape symbolic-bitwidth-abstract
+observe out_value
+
+mode off {
+    fork choose-audit-observe-levelmask at="level_mask_vpn:33" {
+        arm "(= path_level #b01)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_level #b01)"
+                return "true"
+                reg out_value "#b111111111111111111111111111111111111000000000"
+            }
+        }
+        arm "(or (= path_level #b00) (= path_level #b10) (= path_level #b11))" {
+            fork choose-audit-observe-levelmask at="level_mask_vpn:33" {
+                arm "(= path_level #b10)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_level #b10)"
+                        return "true"
+                        reg out_value "#b111111111111111111111111111000000000000000000"
+                    }
+                }
+                arm "(or (= path_level #b00) (= path_level #b11))" {
+                    fork choose-audit-observe-levelmask at="level_mask_vpn:33" {
+                        arm "(= path_level #b00)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_level #b00)"
+                                return "true"
+                                reg out_value "#b111111111111111111111111111111111111111111111"
+                            }
+                        }
+                        arm "(= path_level #b11)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_level #b11)"
+                                return "true"
+                                reg out_value "#b111111111111111111000000000000000000000000000"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-audit-observe-levelmask at="level_mask_vpn:33" {
+        arm "(= path_level #b01)"
+        arm "(or (= path_level #b00) (= path_level #b10) (= path_level #b11))" {
+            fork choose-audit-observe-levelmask at="level_mask_vpn:33" {
+                arm "(= path_level #b10)"
+                arm "(or (= path_level #b00) (= path_level #b11))" {
+                    fork choose-audit-observe-levelmask at="level_mask_vpn:33" {
+                        arm "(= path_level #b00)"
+                        arm "(= path_level #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-probe-join-after-abstract at="level_mask_vpn:34"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_level #b00) #b111111111111111111111111111111111111111111111 (ite (= path_level #b01) #b111111111111111111111111111111111111000000000 (ite (= path_level #b10) #b111111111111111111111111111000000000000000000 #b111111111111111111000000000000000000000000000)))"
+    }
+}

@@ -32,6 +32,6 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
   let data : vector(2, bits(8)) = [0xA1, 0xB2];
-  let value = if x == 0b0 then 0xC3 else data[0];
-  finish(value)
+  let value = if x == 0b0 then 0xC3 else data[0]; // @fork choose-value-x
+  finish(value) // @join resume-finish-value
 }

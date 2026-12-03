@@ -26,13 +26,13 @@ register path_x : bits(2)
 register out_value : bits(8)
 
 function access(x : bits(2)) -> Result =
-  if x == 0b00 then Ok(0x30)
-  else if x == 0b10 then Ok(0x50)
+  if x == 0b00 then Ok(0x30) // @fork choose-x-b00
+  else if x == 0b10 then Ok(0x50) // @fork choose-x-b10
   else Err()
 
 function write_and_check(value : bits(8), x : bits(2)) -> bool = {
   out_value = value;
-  out_value == (if x == 0b00 then 0x30 else if x == 0b10 then 0x50 else 0xEE)
+  out_value == (if x == 0b00 then 0x30 else if x == 0b10 then 0x50 else 0xEE) // @fork choose-out-value-x @fork choose-out-value-x-2 @join resume-out-value-x
 }
 
 function probe_join_callee_return() -> unit = ()
@@ -41,6 +41,6 @@ function prop(x : bits(2)) -> bool = {
   path_x = x;
   let result = access(x);
   probe_join_callee_return();
-  let value : bits(8) = match result { Ok(data) => data, Err() => 0xEE };
+  let value : bits(8) = match result { Ok(data) => data, Err() => 0xEE }; // @fork choose-value-result @join resume-value-result
   write_and_check(value, x)
 }

@@ -37,11 +37,11 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
   out_value = 0x00;
-  let value = if x == 0b0 then 0xA1 else {
-    let selected = if y == 0b0 then 0xB2 else 0xC3;
-    probe_join_inner();
+  let value = if x == 0b0 then 0xA1 else { // @fork choose-value-x
+    let selected = if y == 0b0 then 0xB2 else 0xC3; // @fork choose-selected-y
+    probe_join_inner(); // @join resume-probe-join-inner
     out_value = selected;
-    exit()
+    exit() // @leaf finish-exit
   };
   finish(value)
 }

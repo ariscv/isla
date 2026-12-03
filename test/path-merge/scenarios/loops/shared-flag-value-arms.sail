@@ -28,9 +28,9 @@ register out_flags : bits(2)
 register out_test : bits(1)
 
 function update(previous : bits(2), ctrl : bits(3)) -> bits(2) = {
-  let left = if ctrl[0] == bitone then previous else 0b01;
-  let right = if ctrl[1] == bitone then previous else 0b10;
-  if ctrl[2] == bitone then left else right
+  let left = if ctrl[0] == bitone then previous else 0b01; // @fork choose-left-ctrl
+  let right = if ctrl[1] == bitone then previous else 0b10; // @fork choose-right-ctrl @join resume-right-ctrl
+  if ctrl[2] == bitone then left else right // @fork choose-ctrl-left @join resume-ctrl-left
 }
 
 function probe_join_caller() -> unit = ()
@@ -41,6 +41,6 @@ function prop(ctrl : bits(3)) -> bool = {
   foreach (i from 0 to 5) { flags = update(flags, ctrl) };
   probe_join_caller();
   out_flags = flags;
-  out_test = if flags == 0b00 then 0b0 else 0b1;
+  out_test = if flags == 0b00 then 0b0 else 0b1; // @fork choose-out-test-flags @join resume-out-test-flags
   true
 }

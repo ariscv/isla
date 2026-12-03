@@ -32,9 +32,9 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
   let never = (unsigned(y) + unsigned(not_vec(y))) != 1;
-  let value = if x == 0b0 then 0xC3 else {
+  let value = if x == 0b0 then 0xC3 else { // @fork choose-value-x
     if never then while true do ();
-    if y == 0b0 then 0xB2 else 0xA1
+    if y == 0b0 then 0xB2 else 0xA1 // @fork choose-y-b0
   };
-  finish(value)
+  finish(value) // @join resume-finish-value
 }

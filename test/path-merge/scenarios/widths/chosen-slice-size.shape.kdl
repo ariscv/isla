@@ -1,0 +1,185 @@
+shape chosen-slice-size
+observe out_value
+
+mode off {
+    fork levels-forwards-fork-1 at="levels_forwards:#1" {
+        arm "(or (= path_mode #b000) (= path_mode #b100))" {
+            fork choose-size-m at="prop:44" {
+                arm "(= path_mode #b000)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_mode #b000)"
+                        return "true"
+                        reg out_value "#b01110"
+                    }
+                }
+                arm "(= path_mode #b100)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_mode #b100)"
+                        return "true"
+                        reg out_value "#b11110"
+                    }
+                }
+            }
+        }
+        arm "(or (= path_mode #b001) (= path_mode #b010) (= path_mode #b011) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))" {
+            fork levels-forwards-fork-2 at="levels_forwards:#2" {
+                arm "(or (= path_mode #b001) (= path_mode #b101))" {
+                    fork choose-size-m at="prop:44" {
+                        arm "(= path_mode #b001)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_mode #b001)"
+                                return "true"
+                                reg out_value "#b01101"
+                            }
+                        }
+                        arm "(= path_mode #b101)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_mode #b101)"
+                                return "true"
+                                reg out_value "#b00110"
+                            }
+                        }
+                    }
+                }
+                arm "(or (= path_mode #b010) (= path_mode #b011) (= path_mode #b110) (= path_mode #b111))" {
+                    fork levels-forwards-fork-3 at="levels_forwards:#3" {
+                        arm "(or (= path_mode #b010) (= path_mode #b110))" {
+                            fork choose-size-m at="prop:44" {
+                                arm "(= path_mode #b010)" {
+                                    leaf done at="prop:end" kind="normal" {
+                                        guard "(= path_mode #b010)"
+                                        return "true"
+                                        reg out_value "#b01100"
+                                    }
+                                }
+                                arm "(= path_mode #b110)" {
+                                    leaf done at="prop:end" kind="normal" {
+                                        guard "(= path_mode #b110)"
+                                        return "true"
+                                        reg out_value "#b01111"
+                                    }
+                                }
+                            }
+                        }
+                        arm "(or (= path_mode #b011) (= path_mode #b111))" {
+                            fork choose-size-m at="prop:44" {
+                                arm "(= path_mode #b011)" {
+                                    leaf done at="prop:end" kind="normal" {
+                                        guard "(= path_mode #b011)"
+                                        return "true"
+                                        reg out_value "#b01011"
+                                    }
+                                }
+                                arm "(= path_mode #b111)" {
+                                    leaf done at="prop:end" kind="normal" {
+                                        guard "(= path_mode #b111)"
+                                        return "true"
+                                        reg out_value "#b10101"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork levels-forwards-fork-1 at="levels_forwards:#1" {
+        arm "(or (= path_mode #b000) (= path_mode #b100))"
+        arm "(or (= path_mode #b001) (= path_mode #b010) (= path_mode #b011) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))" {
+            fork levels-forwards-fork-2 at="levels_forwards:#2" {
+                arm "(or (= path_mode #b001) (= path_mode #b101))"
+                arm "(or (= path_mode #b010) (= path_mode #b011) (= path_mode #b110) (= path_mode #b111))" {
+                    fork levels-forwards-fork-3 at="levels_forwards:#3" {
+                        arm "(or (= path_mode #b010) (= path_mode #b110))"
+                        arm "(or (= path_mode #b011) (= path_mode #b111))"
+                    }
+                }
+            }
+        }
+    }
+    join levels-forwards-join-end at="levels_forwards:end"
+    fork choose-level-levels at="prop:43" {
+        arm "(or (= path_mode #b000) (= path_mode #b100))"
+        arm "(or (= path_mode #b001) (= path_mode #b010) (= path_mode #b011) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))" {
+            fork choose-level-levels at="prop:43" {
+                arm "(or (= path_mode #b001) (= path_mode #b101))"
+                arm "(or (= path_mode #b010) (= path_mode #b011) (= path_mode #b110) (= path_mode #b111))" {
+                    fork choose-level-levels at="prop:43" {
+                        arm "(or (= path_mode #b010) (= path_mode #b110))"
+                        arm "(or (= path_mode #b011) (= path_mode #b111))"
+                    }
+                }
+            }
+        }
+    }
+    join resume-level-levels at="prop:43"
+    fork choose-size-m at="prop:44" {
+        arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))"
+        arm "(or (= path_mode #b100) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))"
+    }
+    join resume-size-m at="prop:44"
+    fork choose-slice-level-size at="slice_level:32" {
+        arm "(or (= path_mode #b000) (= path_mode #b100))"
+        arm "(or (= path_mode #b001) (= path_mode #b010) (= path_mode #b011) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))" {
+            fork choose-slice-level-size at="slice_level:32" {
+                arm "(or (= path_mode #b001) (= path_mode #b101))"
+                arm "(or (= path_mode #b010) (= path_mode #b011) (= path_mode #b110) (= path_mode #b111))" {
+                    fork choose-slice-level-size at="slice_level:32" {
+                        arm "(or (= path_mode #b010) (= path_mode #b110))"
+                        arm "(or (= path_mode #b011) (= path_mode #b111))"
+                    }
+                }
+            }
+        }
+    }
+    join resume-slice-level-size at="slice_level:32"
+    fork choose-slice-level-size-2 at="slice_level:32" {
+        arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))"
+        arm "(or (= path_mode #b100) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))"
+    }
+    join resume-slice-level-size-2 at="slice_level:32"
+    fork choose-slice-level-size-3 at="slice_level:32" {
+        arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))"
+        arm "(or (= path_mode #b100) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))"
+    }
+    join resume-slice-level-size-3 at="slice_level:32"
+    fork choose-slice-level-size-4 at="slice_level:32" {
+        arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))"
+        arm "(or (= path_mode #b100) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))"
+    }
+    join resume-slice-level-size-4 at="slice_level:32"
+    fork choose-slice-level-size-5 at="slice_level:32" {
+        arm "(or (= path_mode #b000) (= path_mode #b100))"
+        arm "(or (= path_mode #b001) (= path_mode #b010) (= path_mode #b011) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))" {
+            fork choose-slice-level-size-5 at="slice_level:32" {
+                arm "(or (= path_mode #b001) (= path_mode #b101))"
+                arm "(or (= path_mode #b010) (= path_mode #b011) (= path_mode #b110) (= path_mode #b111))" {
+                    fork choose-slice-level-size-5 at="slice_level:32" {
+                        arm "(or (= path_mode #b010) (= path_mode #b110))"
+                        arm "(or (= path_mode #b011) (= path_mode #b111))"
+                    }
+                }
+            }
+        }
+    }
+    join resume-slice-level-size-5 at="slice_level:32"
+    fork choose-slice-level-size-6 at="slice_level:32" {
+        arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))"
+        arm "(or (= path_mode #b100) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))"
+    }
+    join resume-slice-level-size-6 at="slice_level:32"
+    fork choose-expected-m at="check_index:37" {
+        arm "(or (= path_mode #b000) (= path_mode #b001) (= path_mode #b010) (= path_mode #b011))"
+        arm "(or (= path_mode #b100) (= path_mode #b101) (= path_mode #b110) (= path_mode #b111))"
+    }
+    join resume-out-value-expected at="check_index:38"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_mode #b000) #b01110 (ite (= path_mode #b001) #b01101 (ite (= path_mode #b010) #b01100 (ite (= path_mode #b011) #b01011 (ite (= path_mode #b100) #b11110 (ite (= path_mode #b101) #b00110 (ite (= path_mode #b110) #b01111 #b10101)))))))"
+    }
+}

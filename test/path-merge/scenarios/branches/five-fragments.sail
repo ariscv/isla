@@ -40,15 +40,15 @@ function prop(x : bits(3)) -> bool = {
   path_x = x;
   R = 0xA5;
   let v : bits(8) =
-    if x[2 .. 2] == 0b0 then {
-      if x[1 .. 1] == 0b0 then {
-        if x[0 .. 0] == 0b0 then 0x10 else 0x21
+    if x[2 .. 2] == 0b0 then { // @fork choose-x-b0
+      if x[1 .. 1] == 0b0 then { // @fork choose-x-b0-2
+        if x[0 .. 0] == 0b0 then 0x10 else 0x21 // @fork choose-x-b0-3
       } else {
         let _ = store((), 64, 0x0000000000002000, 1, 0x32);
         0x32
       }
     } else {
-      if x[1 .. 1] == 0b0 then {
+      if x[1 .. 1] == 0b0 then { // @fork choose-x-b0-4
         R = 0x43;
         0x43
       } else {
@@ -56,7 +56,7 @@ function prop(x : bits(3)) -> bool = {
         0x54
       }
     };
-  out_value = join_tail(v);
-  out_value == (if x[2 .. 2] == 0b0 then (if x[1 .. 1] == 0b0 then (if x[0 .. 0] == 0b0 then 0x10 else 0x21) else 0x32)
-                else (if x[1 .. 1] == 0b0 then 0x43 else 0x54))
+  out_value = join_tail(v); // @join resume-out-value-join-tail
+  out_value == (if x[2 .. 2] == 0b0 then (if x[1 .. 1] == 0b0 then (if x[0 .. 0] == 0b0 then 0x10 else 0x21) else 0x32) // @fork choose-out-value-x @fork choose-out-value-x-2 @fork choose-out-value-x-3 @join resume-out-value-x
+                else (if x[1 .. 1] == 0b0 then 0x43 else 0x54)) // @fork choose-x-b0-5
 }

@@ -1,0 +1,54 @@
+shape reused-control-and-exit-data
+observe out_value
+
+mode off {
+    fork choose-n-range at="prop:52" {
+        arm "(= path_x #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b0)"
+                return "true"
+                reg out_value "#x01"
+            }
+        }
+        arm "(= path_x #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b1)"
+                return "true"
+                reg out_value "#x02"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-n-range at="prop:52" {
+        arm "(= path_x #b0)"
+        arm "(= path_x #b1)"
+    }
+    join resume-write-first-n at="prop:53"
+    fork choose-write-first-n at="prop:53" {
+        arm "(= path_x #b0)"
+        arm "(= path_x #b1)"
+    }
+    join resume-write-middle-n at="prop:54"
+    fork choose-store-x00000000000094ff at="write_middle:35" {
+        arm "(= path_x #b0)"
+        arm "(= path_x #b1)"
+    }
+    join resume-store-x00000000000094ff at="write_middle:35"
+    fork choose-write-second-n at="prop:55" {
+        arm "(= path_x #b0)"
+        arm "(= path_x #b1)"
+    }
+    join resume-out-value-write-final at="prop:56"
+    fork choose-out-value-write-final at="prop:56" {
+        arm "(= path_x #b0)"
+        arm "(= path_x #b1)"
+    }
+    join resume-out-value-write-final-2 at="prop:56"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_x #b0) #x01 #x02)"
+    }
+}

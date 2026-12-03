@@ -25,9 +25,9 @@ function probe_slice_result() -> unit = ()
 
 function prop(wide : bits(1)) -> bool = {
   path_wide = wide;
-  let 'w = if wide == 0b0 then 4 else 8;
+  let 'w = if wide == 0b0 then 4 else 8; // @fork choose-w-wide @join resume-w-wide
   probe_slice_input();
-  out_value = sail_zero_extend(get_slice_int(w, -39, 2), 8);
+  out_value = sail_zero_extend(get_slice_int(w, -39, 2), 8); // @fork choose-out-value-sail-zero-extend @join resume-out-value-sail-zero-extend
   probe_slice_result();
   out_value == sail_shiftright(0xf606, 8 * unsigned(wide))[7 .. 0]
 }

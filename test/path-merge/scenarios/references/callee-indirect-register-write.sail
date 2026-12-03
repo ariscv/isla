@@ -35,6 +35,6 @@ function put(r : register(bits(8)), value : bits(8)) -> unit = {
 function prop(x : bits(1)) -> bool = {
   path_x = x;
   R = 0x00;
-  if x == 0b0 then R = 0xA1 else put(ref R, 0xB2);
-  finish(R)
+  if x == 0b0 then R = 0xA1 else put(ref R, 0xB2); // @fork choose-x-b0
+  finish(R) // @join resume-finish-r
 }

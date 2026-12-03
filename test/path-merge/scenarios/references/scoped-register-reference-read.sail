@@ -30,6 +30,6 @@ function prop(x : bits(1)) -> bool = {
   path_x = x;
   R = 0xA1;
   S = 0xB2;
-  let value = if x == 0b0 then { let r = ref R; *r } else { let s = ref S; *s };
-  finish(value)
+  let value = if x == 0b0 then { let r = ref R; *r } else { let s = ref S; *s }; // @fork choose-value-x
+  finish(value) // @join resume-finish-value
 }

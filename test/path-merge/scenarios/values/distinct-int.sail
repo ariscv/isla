@@ -21,12 +21,12 @@ register path_x : bits(1)
 register out_value : bits(3)
 
 function write_and_check(v : range(0, 7), x : bits(1)) -> bool = {
-  out_value = get_slice_int(3, v, 0);
+  out_value = get_slice_int(3, v, 0); // @fork choose-out-value-get-slice-int @join resume-out-value-get-slice-int
   out_value == (x @ 0b11)
 }
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let v : range(0, 7) = if x == 0b0 then 3 else 7;
-  write_and_check(v, x)
+  let v : range(0, 7) = if x == 0b0 then 3 else 7; // @fork choose-v-range
+  write_and_check(v, x) // @join resume-write-and-check-v
 }

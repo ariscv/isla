@@ -1,0 +1,41 @@
+shape early-return-or-call
+observe out_value A
+
+mode off {
+    fork choose-x-b0 at="pick:41" {
+        arm "(= path_x #b0)" {
+            ret pick-ret-1 at="pick:#1" {
+                leaf done at="prop:end" kind="normal" {
+                    guard "(= path_x #b0)"
+                    return "true"
+                    reg out_value "#x00"
+                    reg A "#x55"
+                }
+            }
+        }
+        arm "(= path_x #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b1)"
+                return "true"
+                reg out_value "(ite (= path_y #b0) #xff #xfe)"
+                reg A "(ite (= path_y #b0) #x00 #x01)"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-x-b0 at="pick:41" {
+        arm "(= path_x #b0)" {
+            ret pick-ret-1 at="pick:#1"
+        }
+        arm "(= path_x #b1)"
+    }
+    join pick-join-end at="pick:end"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_x #b0) #x00 (ite (and (= path_x #b1) (= path_y #b0)) #xff #xfe))"
+        reg A "(ite (= path_x #b0) #x55 (ite (and (= path_x #b1) (= path_y #b0)) #x00 #x01))"
+    }
+}

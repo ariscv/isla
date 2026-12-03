@@ -1,4 +1,0 @@
-(declare-const path_x (_ BitVec 1))
-(declare-const path_mem (_ BitVec 1))
-(= path_x #b0)
-(= path_x #b1)

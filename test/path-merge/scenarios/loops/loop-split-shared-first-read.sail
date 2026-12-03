@@ -31,7 +31,7 @@ function segment_order(n : int) -> segment_range =
   struct { first = 0, last = n - 1, step = 1 }
 
 function split(x : bits(1)) -> {'n 'b, 'n in {1, 2} & 'b in {1, 2}. (int('n), int('b))} =
-  if x == 0b0 then (1, 2) else (2, 1)
+  if x == 0b0 then (1, 2) else (2, 1) // @fork choose-x-b0
 
 function read_table(i : int) -> bits(8) =
   load((), 64, if i == 0 then 0x0000000000009000 else 0x0000000000009001, 1)
@@ -40,11 +40,11 @@ function probe_join_after_loop() -> unit = ()
 
 function walk(x : bits(1)) -> bits(8) = {
   let ('n, 'bytes) = split(x);
-  let order = segment_order('n);
+  let order = segment_order('n); // @fork choose-order-segment-order @join resume-order-segment-order
   var i : int = order.first;
   var finished : bool = false;
   var data : bits(8) = 0x00;
-  repeat {
+  repeat { // @join resume-repeat
     let translated = read_table(i);
     data = translated;
     let _ = store((), 64, 0x0000000000009008 + get_slice_int(64, i, 0), bytes, replicate_bits(translated, bytes));

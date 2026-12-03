@@ -29,7 +29,7 @@ function finish(v : bits(8)) -> bool = {
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let value = if x == 0b0 then 0x10 else {
+  let value = if x == 0b0 then 0x10 else { // @fork choose-value-x
     emit_line("reach-io");
     0x20
   };

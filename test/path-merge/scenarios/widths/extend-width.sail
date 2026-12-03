@@ -28,14 +28,14 @@ register path_mode : bits(2)
 register zero_match : bool
 register out_value : bool
 val slice_address : forall 'w, 'w in {32, 39, 48, 57}. (int('w), bits(64)) -> bits('w)
-function slice_address(w, addr) = addr[w - 1 .. 0]
+function slice_address(w, addr) = addr[w - 1 .. 0] // @fork choose-slice-address-w @fork choose-slice-address-w-2 @join resume-slice-address-w @join resume-slice-address-w-2
 
 function compare_extensions(z : bits(64), s : bits(64), addr : bits(64)) -> (bool, bool) =
   (z == addr, s == addr)
 
 function prop(m : bits(2)) -> bool = {
   path_mode = m;
-  let 'w = mode_width(m);
+  let 'w = mode_width(m); // @fork choose-w-mode-width @join resume-w-mode-width
   let addr = 0x0000800000000000;
   let low = slice_address(w, addr);
   let z : bits(64) = sail_zero_extend(low, 64);

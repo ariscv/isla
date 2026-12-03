@@ -33,10 +33,10 @@ function prop(a : bits(1), b : bits(1)) -> bool = {
   path_b = b;
   var s1 : string = "init";
   var s2 : string = "init";
-  if a == 0b0 then { s1 = "p" } else { s1 = "q" };
-  if b == 0b0 then { s2 = s1 } else { s2 = if s1 == "p" then "q" else "p" };
+  if a == 0b0 then { s1 = "p" } else { s1 = "q" }; // @fork choose-a-b0
+  if b == 0b0 then { s2 = s1 } else { s2 = if s1 == "p" then "q" else "p" }; // @fork choose-b-b0
   // 续点在比较 s2 之前，此时 s1 已死，s2 仍活跃。
-  out_value = encode_label(a, s2);
+  out_value = encode_label(a, s2); // @join resume-out-value-encode-label
   let expected : bits(2) = a @ xor_vec(a, b);
   out_value == expected
 }

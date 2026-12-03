@@ -14,8 +14,7 @@
 // ]
 // join_probes = [
 //   { probe = "probe_join_handler", off = [[[2], [3]]], merged = [[[2], [3]]] },
-//   { probe = "finish", off = [[[0], [1]], [[2], [3]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[0], [1]], [[2], [3]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -34,7 +33,7 @@ union exception = { E : bits(8) }
 
 function maybe(x : bits(2)) -> bits(8) = {
   let value : bits(8) = sail_zero_extend(x, 8);
-  if x[1] == bitone then throw(E(0xE0 + value)) else value
+  if x[1] == bitone then throw(E(0xE0 + value)) else value // @fork choose-x-e @throw raise-x-e
 }
 
 function wrapper(x : bits(2)) -> bits(8) = maybe(x)
@@ -44,7 +43,7 @@ function probe_join_handler() -> unit = ()
 function prop(x : bits(2)) -> bool = {
   path_x = x;
   A = 0x10;
-  let result : bits(8) = try {
+  let result : bits(8) = try { // @join resume-result-try
     wrapper(x)
   } catch {
     E(payload) => {

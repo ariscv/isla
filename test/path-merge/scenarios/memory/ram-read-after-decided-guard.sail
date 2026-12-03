@@ -32,9 +32,9 @@ register out_payload : bits(8)
 union step_result = { StepOk : bits(8), StepErr : unit }
 
 function step(x : bits(2)) -> step_result = {
-  if x[0] == bitone then {
-    let data : bits(8) = if x[1] == bitone then 0x22 else 0x11;
-    let _ = store((), 64, 0x0000000000003000, 1, data);
+  if x[0] == bitone then { // @fork choose-x
+    let data : bits(8) = if x[1] == bitone then 0x22 else 0x11; // @fork choose-data-x
+    let _ = store((), 64, 0x0000000000003000, 1, data); // @join resume-store-x0000000000003000
     StepOk(data)
   } else StepErr()
 }
@@ -47,8 +47,8 @@ function prop(x : bits(2)) -> bool = {
   path_x = x;
   let result = step(x);
   before_match();
-  let (value, payload) : (bits(8), bits(8)) = match result {
-    StepOk(data) => (load((), 64, 0x0000000000003000, 1), data),
+  let (value, payload) : (bits(8), bits(8)) = match result { // @join resume-value-payload
+    StepOk(data) => (load((), 64, 0x0000000000003000, 1), data), // @fork choose-stepok-data
     StepErr() => (0x00, 0x00)
   };
   out_value = finish_value(value);

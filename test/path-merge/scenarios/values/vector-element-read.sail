@@ -27,6 +27,6 @@ function write_and_check(v : vector(2, bits(1)), x : bits(1)) -> bool = {
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let v : vector(2, bits(1)) = if x == 0b0 then [0b1, 0b0] else [0b1, 0b1];
-  write_and_check(v, x)
+  let v : vector(2, bits(1)) = if x == 0b0 then [0b1, 0b0] else [0b1, 0b1]; // @fork choose-v-vector
+  write_and_check(v, x) // @join resume-write-and-check-v
 }

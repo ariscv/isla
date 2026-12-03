@@ -31,23 +31,23 @@ register dev_reg : bits(8)
 register out_value : bits(1)
 
 function width_of(m : bits(2)) -> {1, 2, 4} =
-  if m == 0b00 then 1 else if m == 0b01 then 2 else 4
+  if m == 0b00 then 1 else if m == 0b01 then 2 else 4 // @fork choose-m-b00 @fork choose-m-b00-2
 
 function check_result(d : bits(1)) -> bool =
-  out_value == d & (dev_reg == (if d == 0b1 then 0x78 else 0xA5))
+  out_value == d & (dev_reg == (if d == 0b1 then 0x78 else 0xA5)) // @fork choose-out-value-d @join resume-out-value-d
 
 function prop(m : bits(2), d : bits(1)) -> bool = {
   path_mode = m;
   path_dev = d;
   dev_reg = 0xA5;
-  let 'w = width_of(m);
-  let data = 0x12345678[8 * w - 1 .. 0];
-  if d == 0b1 then {
+  let 'w = width_of(m); // @fork choose-w-width-of @join resume-w-width-of
+  let data = 0x12345678[8 * w - 1 .. 0]; // @fork choose-data-x12345678 @join resume-data-x12345678
+  if d == 0b1 then { // @fork choose-d-b1
     dev_reg = data[7 .. 0];
     out_value = 0b1
   } else {
-    let _ = store((), 64, 0x0000000000001000, w, data);
+    let _ = store((), 64, 0x0000000000001000, w, data); // @fork choose-store-x0000000000001000 @join resume-store-x0000000000001000
     out_value = 0b0
   };
-  check_result(d)
+  check_result(d) // @join resume-check-result-d
 }

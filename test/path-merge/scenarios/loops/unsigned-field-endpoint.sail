@@ -32,11 +32,11 @@ function probe_join_loop_exit() -> unit = ()
 function prop(x : bits(3)) -> bool = {
   path_x = x;
   let last = endpoint(x);
-  var total : bits(8) = 0x00;
-  foreach (i from 0 to last) {
+  var total : bits(8) = 0x00; // @fork choose-total-x00
+  foreach (i from 0 to last) { // @fork choose-foreach-i @join resume-foreach-i
     total = total + 0x01
   };
   probe_join_loop_exit();
   out_value = total;
-  total == get_slice_int(8, last + 1, 0)
+  total == get_slice_int(8, last + 1, 0) // @fork choose-total-get-slice-int @join resume-total-get-slice-int
 }

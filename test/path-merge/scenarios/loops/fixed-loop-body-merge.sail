@@ -40,8 +40,8 @@ function round_join(count : bits(3)) -> bits(3) = count
 function count_ones(x : bits(4)) -> bits(3) = {
   var count : bits(3) = 0b000;
   foreach (i from 0 to 3) {
-    if x[i] == bitone then count = count + 0b001 else ();
-    count = round_join(count)
+    if x[i] == bitone then count = count + 0b001 else (); // @fork choose-x-i
+    count = round_join(count) // @join resume-count-round-join
   };
   count
 }

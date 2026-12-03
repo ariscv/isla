@@ -24,11 +24,11 @@ register path_x : bits(2)
 register out_value : bits(2)
 
 function project_union(v : U) -> bits(2) =
-  match v { Q() => 0b01, P(s) => if s == "a" then 0b00 else 0b10 }
+  match v { Q() => 0b01, P(s) => if s == "a" then 0b00 else 0b10 } // @fork choose-v-q @fork choose-v-q-2 @join resume-v-q
 
 function prop(x : bits(2)) -> bool = {
   path_x = x;
-  let v : U = if x == 0b00 then P("a") else if x == 0b01 then Q() else P("c");
-  out_value = project_union(v);
+  let v : U = if x == 0b00 then P("a") else if x == 0b01 then Q() else P("c"); // @fork choose-v-u @fork choose-v-u-2
+  out_value = project_union(v); // @join resume-out-value-project-union
   out_value == (x[1 .. 1] @ and_vec(not_vec(x[1 .. 1]), x[0 .. 0]))
 }

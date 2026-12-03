@@ -1,0 +1,161 @@
+shape register-index-rounds
+observe out_value R0 R1 R2 R3
+
+mode off {
+    fork choose-updated-data at="prop:103" {
+        arm "(= path_data #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_data #b0)"
+                return "true"
+                reg out_value "(ite (= path_index #b00) #x13 (ite (= path_index #b01) #x23 (ite (= path_index #b10) #x33 #x43)))"
+                reg R0 "(ite (= path_index #b00) #x13 #x10)"
+                reg R1 "(ite (or (= path_index #b00) (= path_index #b10) (= path_index #b11)) #x20 #x23)"
+                reg R2 "(ite (or (= path_index #b00) (= path_index #b01) (= path_index #b11)) #x30 #x33)"
+                reg R3 "(ite (or (= path_index #b00) (= path_index #b01) (= path_index #b10)) #x40 #x43)"
+            }
+        }
+        arm "(= path_data #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_data #b1)"
+                return "true"
+                reg out_value "(ite (= path_index #b00) #x16 (ite (= path_index #b01) #x26 (ite (= path_index #b10) #x36 #x46)))"
+                reg R0 "(ite (= path_index #b00) #x16 #x10)"
+                reg R1 "(ite (or (= path_index #b00) (= path_index #b10) (= path_index #b11)) #x20 #x26)"
+                reg R2 "(ite (or (= path_index #b00) (= path_index #b01) (= path_index #b11)) #x30 #x36)"
+                reg R3 "(ite (or (= path_index #b00) (= path_index #b01) (= path_index #b10)) #x40 #x46)"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-foreach-i at="prop:101" {
+        arm "(= path_index #b00)" {
+            fork choose-updated-data at="prop:103" {
+                arm "(= path_data #b0)"
+                arm "(= path_data #b1)"
+            }
+        }
+        arm "(or (= path_index #b01) (= path_index #b10) (= path_index #b11))" {
+            fork choose-foreach-i-2 at="prop:101" {
+                arm "(= path_index #b01)" {
+                    fork choose-updated-data at="prop:103" {
+                        arm "(= path_data #b0)"
+                        arm "(= path_data #b1)"
+                    }
+                }
+                arm "(or (= path_index #b10) (= path_index #b11))" {
+                    fork choose-foreach-i-2 at="prop:101" {
+                        arm "(= path_index #b10)" {
+                            fork choose-updated-data at="prop:103" {
+                                arm "(= path_data #b0)"
+                                arm "(= path_data #b1)"
+                            }
+                        }
+                        arm "(= path_index #b11)" {
+                            fork choose-updated-data at="prop:103" {
+                                arm "(= path_data #b0)"
+                                arm "(= path_data #b1)"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    join resume-bank-write-slot at="prop:104" {
+        group "(and (= path_index #b00) (= path_data #b0))" "(and (= path_index #b00) (= path_data #b1))"
+        group "(and (= path_index #b01) (= path_data #b0))" "(and (= path_index #b01) (= path_data #b1))"
+        group "(and (= path_index #b10) (= path_data #b0))" "(and (= path_index #b10) (= path_data #b1))"
+        group "(and (= path_index #b11) (= path_data #b0))" "(and (= path_index #b11) (= path_data #b1))" {
+            fork choose-updated-data at="prop:103" {
+                arm "(= path_data #b0)"
+                arm "(= path_data #b1)"
+            }
+        }
+    }
+    join resume-bank-write-slot at="prop:104" {
+        group "(= path_index #b00)" {
+            fork choose-updated-data at="prop:103" {
+                arm "(= path_data #b0)"
+                arm "(= path_data #b1)"
+            }
+        }
+        group "(= path_index #b01)" {
+            fork choose-updated-data at="prop:103" {
+                arm "(= path_data #b0)"
+                arm "(= path_data #b1)"
+            }
+        }
+        group "(= path_index #b10)" {
+            fork choose-updated-data at="prop:103" {
+                arm "(= path_data #b0)"
+                arm "(= path_data #b1)"
+            }
+        }
+        group "(and (= path_index #b11) (= path_data #b0))" "(and (= path_index #b11) (= path_data #b1))"
+    }
+    join resume-bank-write-slot at="prop:104" {
+        group "(= path_index #b11)" {
+            fork choose-updated-data at="prop:103" {
+                arm "(= path_data #b0)"
+                arm "(= path_data #b1)"
+            }
+        }
+        group "(and (= path_index #b00) (= path_data #b0))" "(and (= path_index #b00) (= path_data #b1))"
+        group "(and (= path_index #b01) (= path_data #b0))" "(and (= path_index #b01) (= path_data #b1))"
+        group "(and (= path_index #b10) (= path_data #b0))" "(and (= path_index #b10) (= path_data #b1))"
+    }
+    join resume-bank-write-slot at="prop:104" {
+        group "(= path_index #b00)" {
+            fork choose-updated-data at="prop:103" {
+                arm "(= path_data #b0)"
+                arm "(= path_data #b1)"
+            }
+        }
+        group "(= path_index #b01)" {
+            fork choose-updated-data at="prop:103" {
+                arm "(= path_data #b0)"
+                arm "(= path_data #b1)"
+            }
+        }
+        group "(= path_index #b10)" {
+            fork choose-updated-data at="prop:103" {
+                arm "(= path_data #b0)"
+                arm "(= path_data #b1)"
+            }
+        }
+        group "(and (= path_index #b11) (= path_data #b0))" "(and (= path_index #b11) (= path_data #b1))"
+    }
+    join resume-bank-write-slot at="prop:104" {
+        group "(= path_index #b11)"
+        group "(and (= path_index #b00) (= path_data #b0))" "(and (= path_index #b00) (= path_data #b1))"
+        group "(and (= path_index #b01) (= path_data #b0))" "(and (= path_index #b01) (= path_data #b1))"
+        group "(and (= path_index #b10) (= path_data #b0))" "(and (= path_index #b10) (= path_data #b1))"
+    }
+    join resume-foreach-i at="prop:101"
+    fork choose-out-value-bank-read at="prop:107" {
+        arm "(= path_index #b11)"
+        arm "(or (= path_index #b00) (= path_index #b01) (= path_index #b10))" {
+            fork choose-out-value-bank-read at="prop:107" {
+                arm "(= path_index #b10)"
+                arm "(or (= path_index #b00) (= path_index #b01))" {
+                    fork choose-out-value-bank-read at="prop:107" {
+                        arm "(= path_index #b00)"
+                        arm "(= path_index #b01)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-out-value-bank-read at="prop:107"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (and (= path_index #b00) (= path_data #b0)) #x13 (ite (and (= path_index #b00) (= path_data #b1)) #x16 (ite (and (= path_index #b01) (= path_data #b0)) #x23 (ite (and (= path_index #b01) (= path_data #b1)) #x26 (ite (and (= path_index #b10) (= path_data #b0)) #x33 (ite (and (= path_index #b10) (= path_data #b1)) #x36 (ite (and (= path_index #b11) (= path_data #b0)) #x43 #x46)))))))"
+        reg R0 "(ite (and (= path_index #b00) (= path_data #b0)) #x13 (ite (and (= path_index #b00) (= path_data #b1)) #x16 #x10))"
+        reg R1 "(ite (or (= path_index #b00) (= path_index #b10) (= path_index #b11)) #x20 (ite (and (= path_index #b01) (= path_data #b0)) #x23 #x26))"
+        reg R2 "(ite (or (= path_index #b00) (= path_index #b01) (= path_index #b11)) #x30 (ite (and (= path_index #b10) (= path_data #b0)) #x33 #x36))"
+        reg R3 "(ite (or (= path_index #b00) (= path_index #b01) (= path_index #b10)) #x40 (ite (and (= path_index #b11) (= path_data #b0)) #x43 #x46))"
+    }
+}

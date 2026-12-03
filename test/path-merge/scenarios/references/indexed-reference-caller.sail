@@ -30,7 +30,7 @@ function finish(value : bits(8)) -> bool = {
   true
 }
 
-function read_selected(r : register(bits(8))) -> bits(8) = *r
+function read_selected(r : register(bits(8))) -> bits(8) = *r // @fork choose-read-selected-r
 
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
@@ -38,9 +38,9 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   R = 0xA1;
   S = 0xB2;
   let refs : vector(2, register(bits(8))) = [ref S, ref R];
-  let value = if x == 0b0 then 0xC3 else {
-    let chosen = refs[unsigned(y)];
+  let value = if x == 0b0 then 0xC3 else { // @fork choose-value-x
+    let chosen = refs[unsigned(y)]; // @fork choose-chosen-refs
     read_selected(chosen)
   };
-  finish(value)
+  finish(value) // @join resume-finish-value
 }

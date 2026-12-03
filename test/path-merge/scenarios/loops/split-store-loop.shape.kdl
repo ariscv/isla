@@ -1,0 +1,209 @@
+shape split-store-loop
+observe out_value
+
+mode off {
+    fork choose-low-b00 at="split:28" {
+        arm "(= path_low #b00)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_low #b00)"
+                return "true"
+                reg out_value "#b001"
+            }
+        }
+        arm "(or (= path_low #b01) (= path_low #b10) (= path_low #b11))" {
+            fork choose-low-b00-2 at="split:28" {
+                arm "(= path_low #b10)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_low #b10)"
+                        return "true"
+                        reg out_value "#b010"
+                    }
+                }
+                arm "(or (= path_low #b01) (= path_low #b11))" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(or (= path_low #b01) (= path_low #b11))"
+                        return "true"
+                        reg out_value "#b100"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-low-b00 at="split:28" {
+        arm "(= path_low #b00)"
+        arm "(or (= path_low #b01) (= path_low #b10) (= path_low #b11))" {
+            fork choose-low-b00-2 at="split:28" {
+                arm "(= path_low #b10)"
+                arm "(or (= path_low #b01) (= path_low #b11))"
+            }
+        }
+    }
+    join split-join-end at="split:end"
+    fork split-fork-1 at="split:#1" {
+        arm "(= path_low #b00)"
+        arm "(or (= path_low #b01) (= path_low #b10) (= path_low #b11))" {
+            fork choose-n-bytes at="prop:39" {
+                arm "(= path_low #b10)"
+                arm "(or (= path_low #b01) (= path_low #b11))"
+            }
+        }
+    }
+    join resume-repeat at="prop:44"
+    fork choose-count-low at="prop:53" {
+        arm "(= path_low #b00)"
+        arm "(or (= path_low #b01) (= path_low #b10) (= path_low #b11))" {
+            fork choose-count-low-2 at="prop:53" {
+                arm "(= path_low #b10)"
+                arm "(or (= path_low #b01) (= path_low #b11))"
+            }
+        }
+    }
+    join resume-count-low at="prop:53"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_low #b00) #b001 (ite (or (= path_low #b01) (= path_low #b11)) #b100 #b010))"
+    }
+}
+
+mode merged profile="long" {
+    fork choose-low-b00 at="split:28" {
+        arm "(= path_low #b00)"
+        arm "(or (= path_low #b01) (= path_low #b10) (= path_low #b11))" {
+            fork choose-low-b00-2 at="split:28" {
+                arm "(= path_low #b10)"
+                arm "(or (= path_low #b01) (= path_low #b11))"
+            }
+        }
+    }
+    join split-join-end at="split:end"
+    fork split-fork-1 at="split:#1" {
+        arm "(= path_low #b00)"
+        arm "(or (= path_low #b01) (= path_low #b10) (= path_low #b11))" {
+            fork choose-n-bytes at="prop:39" {
+                arm "(= path_low #b10)"
+                arm "(or (= path_low #b01) (= path_low #b11))" {
+                    fork choose-store-x0000000000002000 at="prop:47" {
+                        arm "false"
+                        arm "true"
+                    }
+                }
+            }
+        }
+    }
+    join resume-store-x0000000000002000 at="prop:47" {
+        group "(= path_low #b00)"
+        group "(= path_low #b10)"
+        group "(or (= path_low #b01) (= path_low #b11))" "false" {
+            fork choose-data-off at="prop:48" {
+                arm "false"
+                arm "true"
+            }
+        }
+    }
+    join resume-data-off at="prop:48" {
+        group "(= path_low #b00)"
+        group "(= path_low #b10)"
+        group "(or (= path_low #b01) (= path_low #b11))" "false" {
+            fork choose-data-off-2 at="prop:48" {
+                arm "false"
+                arm "true"
+            }
+        }
+    }
+    join resume-data-off-2 at="prop:48" {
+        group "(= path_low #b00)"
+        group "(= path_low #b10)"
+        group "(or (= path_low #b01) (= path_low #b11))" "false" {
+            fork choose-store-x0000000000002000-2 at="prop:47" {
+                arm "false"
+                arm "true"
+            }
+        }
+    }
+    join resume-store-x0000000000002000-2 at="prop:47" {
+        group "(= path_low #b00)"
+        group "(= path_low #b10)"
+        group "(or (= path_low #b01) (= path_low #b11))" "false" {
+            fork choose-store-x0000000000002000 at="prop:47" {
+                arm "false"
+                arm "true"
+            }
+            join resume-store-x0000000000002000 at="prop:47"
+            fork choose-data-off at="prop:48" {
+                arm "false"
+                arm "true"
+            }
+            join resume-data-off at="prop:48"
+            fork choose-data-off-2 at="prop:48" {
+                arm "false"
+                arm "true"
+            }
+            join resume-data-off-2 at="prop:48"
+            fork choose-store-x0000000000002000-2 at="prop:47" {
+                arm "false"
+                arm "true"
+            }
+            join resume-store-x0000000000002000-2 at="prop:47"
+            fork choose-store-x0000000000002000 at="prop:47" {
+                arm "false"
+                arm "true"
+            }
+            join resume-store-x0000000000002000 at="prop:47"
+            fork choose-data-off at="prop:48" {
+                arm "false"
+                arm "true"
+            }
+            join resume-data-off at="prop:48"
+            fork choose-data-off-2 at="prop:48" {
+                arm "false"
+                arm "true"
+            }
+            join resume-data-off-2 at="prop:48"
+            fork choose-store-x0000000000002000-2 at="prop:47" {
+                arm "false"
+                arm "true"
+            }
+            join resume-store-x0000000000002000-2 at="prop:47"
+            fork choose-store-x0000000000002000 at="prop:47" {
+                arm "false"
+                arm "true"
+            }
+            join resume-store-x0000000000002000 at="prop:47"
+            fork choose-data-off at="prop:48" {
+                arm "false"
+                arm "true"
+            }
+            join resume-data-off at="prop:48"
+            fork choose-data-off-2 at="prop:48" {
+                arm "false"
+                arm "true"
+            }
+            join resume-data-off-2 at="prop:48"
+            fork choose-store-x0000000000002000-2 at="prop:47" {
+                arm "false"
+                arm "true"
+            }
+            join resume-store-x0000000000002000-2 at="prop:47"
+        }
+    }
+    join resume-repeat at="prop:44"
+    fork choose-count-low at="prop:53" {
+        arm "(= path_low #b00)"
+        arm "(or (= path_low #b01) (= path_low #b10) (= path_low #b11))" {
+            fork choose-count-low-2 at="prop:53" {
+                arm "(= path_low #b10)"
+                arm "(or (= path_low #b01) (= path_low #b11))"
+            }
+        }
+    }
+    join resume-count-low at="prop:53"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_low #b00) #b001 (ite (or (= path_low #b01) (= path_low #b11)) #b100 #b010))"
+    }
+}

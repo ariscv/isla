@@ -34,11 +34,11 @@ val store = {c: "platform_write_mem"} : forall 'n, 'n in {0, 1, 2}. (unit, int, 
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
-  if x == 0b1 then {
-    let 'width = if y == 0b0 then 1 else 2;
-    let data = 0xB2A1[8 * width - 1 .. 0];
-    let _ = store((), 64, 0x0000000000001000, width, data);
+  if x == 0b1 then { // @fork choose-x-b1
+    let 'width = if y == 0b0 then 1 else 2; // @fork choose-width-y @join resume-width-y
+    let data = 0xB2A1[8 * width - 1 .. 0]; // @fork choose-data-xb2a1 @join resume-data-xb2a1
+    let _ = store((), 64, 0x0000000000001000, width, data); // @fork choose-store-x0000000000001000 @join resume-store-x0000000000001000
     ()
   };
-  finish(sail_zero_extend(x, 8))
+  finish(sail_zero_extend(x, 8)) // @join resume-finish-sail-zero-extend
 }

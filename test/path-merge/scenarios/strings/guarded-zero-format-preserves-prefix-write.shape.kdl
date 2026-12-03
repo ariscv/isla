@@ -1,0 +1,55 @@
+shape guarded-zero-format-preserves-prefix-write
+observe out_value prefix_value
+
+mode off {
+    fork choose-a-b0 at="prop:38" {
+        arm "(= path_a #b0)" {
+            fork choose-b-b0 at="prop:39" {
+                arm "(= path_b #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_a #b0) (= path_b #b0))"
+                        return "true"
+                        reg out_value "#b0"
+                        reg prefix_value "#b0"
+                    }
+                }
+                arm "(= path_b #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_a #b0) (= path_b #b1))"
+                        return "true"
+                        reg out_value "#b1"
+                        reg prefix_value "#b1"
+                    }
+                }
+            }
+        }
+        arm "(= path_a #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_a #b1)"
+                return "true"
+                reg out_value "#b1"
+                reg prefix_value "#b1"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-a-b0 at="prop:38" {
+        arm "(= path_a #b0)" {
+            fork choose-b-b0 at="prop:39" {
+                arm "(= path_b #b0)"
+                arm "(= path_b #b1)"
+            }
+            join resume-probe-join-inner at="prop:40"
+        }
+        arm "(= path_a #b1)"
+    }
+    join resume-check-result-a at="prop:49"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (and (= path_a #b0) (= path_b #b0)) #b0 #b1)"
+        reg prefix_value "(ite (and (= path_a #b0) (= path_b #b0)) #b0 #b1)"
+    }
+}

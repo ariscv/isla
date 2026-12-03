@@ -10,8 +10,7 @@
 //   { input = [1], values = { out_value = "#x5e" }, accesses = [{ operation = "write", address = "0x1000", bytes = 1, data = "0x5e" }, { operation = "read", address = "0x1000", bytes = 1, data = "0x5e" }] },
 // ]
 // join_probes = [
-//   { probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -31,7 +30,7 @@ function finish(value : bits(8)) -> bool = {
 function prop(x : bits(1)) -> bool = {
   path_x = x;
   let _ = store((), 64, 0x0000000000001000, 1, 0x5E);
-  if x == 0b0 then { let _ = store((), 64, 0x0000000000001000, 1, 0xA1); () }
+  if x == 0b0 then { let _ = store((), 64, 0x0000000000001000, 1, 0xA1); () } // @fork choose-x-b0
   else { assert(store((), 64, 0x0000000000001000, 0, sail_zeros(0))); () };
-  finish(load((), 64, 0x0000000000001000, 1))
+  finish(load((), 64, 0x0000000000001000, 1)) // @join resume-finish-load
 }

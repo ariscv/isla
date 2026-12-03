@@ -35,15 +35,15 @@ function probe_join_right() -> unit = ()
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
-  let result_value = if x == 0b0 then {
-    let value = if y == 0b0 then 0b00 else 0b01;
-    probe_join_left();
+  let result_value = if x == 0b0 then { // @fork choose-result-value-x
+    let value = if y == 0b0 then 0b00 else 0b01; // @fork choose-value-y
+    probe_join_left(); // @join resume-probe-join-left
     inner_result(0b0, value)
   } else {
-    let value = if y == 0b0 then 0b10 else 0b11;
-    probe_join_right();
+    let value = if y == 0b0 then 0b10 else 0b11; // @fork choose-value-y-2
+    probe_join_right(); // @join resume-probe-join-right
     inner_result(0b1, value)
   };
-  write_result_value(result_value);
+  write_result_value(result_value); // @join resume-write-result-value-result-value
   out_value == (x @ y)
 }

@@ -30,7 +30,7 @@ function decode(x : payload) -> bits(8) =
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let value = if x == 0b0 then Text("short") else Text("long");
+  let value = if x == 0b0 then Text("short") else Text("long"); // @fork choose-value-x
   out_value = decode(value);
   true
 }

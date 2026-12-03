@@ -28,7 +28,7 @@ function probe_join_loop_fallthrough() -> unit = ()
 
 function write2(x : bits(2)) -> bits(2) = {
   foreach (i from 0 to 1) {
-    if x[i] == bitone then return get_slice_int(2, i + 1, 0);
+    if x[i] == bitone then return get_slice_int(2, i + 1, 0); // @fork choose-x-i
     let _ = store((), 64, 0x0000000000004000 + get_slice_int(64, i, 0), 1, 0xAA);
     ()
   };
@@ -41,5 +41,5 @@ function write_result_value(value : bits(2)) -> unit = { out_value = value }
 function prop(x : bits(2)) -> bool = {
   path_x = x;
   write_result_value(write2(x));
-  out_value == (if x[0] == bitone then 0b01 else if x[1] == bitone then 0b10 else 0b00)
+  out_value == (if x[0] == bitone then 0b01 else if x[1] == bitone then 0b10 else 0b00) // @fork choose-out-value-x @fork choose-out-value-x-2 @join resume-out-value-x
 }

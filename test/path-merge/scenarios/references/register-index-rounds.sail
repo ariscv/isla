@@ -98,12 +98,12 @@ function prop(idx : bits(2), data : bits(1)) -> bool = {
   R2 = 0x30;
   R3 = 0x40;
   let slot = unsigned(idx);
-  foreach (i from 0 to 2) {
+  foreach (i from 0 to 2) { // @fork choose-foreach-i @fork choose-foreach-i-2 @join resume-foreach-i
     let value = bank_read(slot, bank);
-    let updated = if data == 0b0 then value + 0x01 else value + 0x02;
-    bank_write(slot, updated, bank);
+    let updated = if data == 0b0 then value + 0x01 else value + 0x02; // @fork choose-updated-data
+    bank_write(slot, updated, bank); // @join resume-bank-write-slot
     round_written()
   };
-  out_value = bank_read(slot, bank);
+  out_value = bank_read(slot, bank); // @fork choose-out-value-bank-read @join resume-out-value-bank-read
   true
 }

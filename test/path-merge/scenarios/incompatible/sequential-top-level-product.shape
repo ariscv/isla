@@ -1,4 +1,0 @@
-(declare-const path_a (_ BitVec 1))
-(declare-const path_b (_ BitVec 1))
-(= path_a path_b)
-(distinct path_a path_b)

@@ -35,9 +35,9 @@ function prop(a : bits(1), b : bits(1)) -> bool = {
   path_a = a;
   path_b = b;
   var r : bits(1) = 0b0;
-  if a == 0b0 then {
-    if b == 0b0 then { r = 0b0 } else { r = 0b1 };
-    probe_join_inner();
+  if a == 0b0 then { // @fork choose-a-b0
+    if b == 0b0 then { r = 0b0 } else { r = 0b1 }; // @fork choose-b-b0
+    probe_join_inner(); // @join resume-probe-join-inner
     prefix_value = r;
     // 当前守卫已将 a 约束为 0；普通执行可证明格式化操作只有一个结果。
     let text = bits_str(a);
@@ -46,5 +46,5 @@ function prop(a : bits(1), b : bits(1)) -> bool = {
     prefix_value = 0b1;
     out_value = 0b1
   };
-  check_result(a, b)
+  check_result(a, b) // @join resume-check-result-a
 }

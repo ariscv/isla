@@ -28,6 +28,6 @@ function finish(value : bits(8)) -> bool = {
 function prop(x : bits(1)) -> bool = {
   path_x = x;
   out_value = 0x00;
-  if x == 0b1 then ();
-  finish(if x == 0b0 then 0xA1 else 0xB2)
+  if x == 0b1 then (); // @fork choose-x-b1
+  finish(if x == 0b0 then 0xA1 else 0xB2) // @fork choose-finish-x @join resume-finish-x @join resume-finish-x-2
 }

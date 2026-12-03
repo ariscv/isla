@@ -15,7 +15,7 @@ make -C isla test-path-merge PATH_MERGE_FILTER='^(load-same|load-address|load-co
   PATH_MERGE_OUTPUT_DIR="$PWD/isla/output/path-merge-event-guards"
 ```
 
-Make 用 `--bitvector both` 运行 B64 和 B129，将 `PATH_MERGE_FILTER` 透传给 `--path-merge-filter`，匹配不含后缀的场景文件名。从工作树用 `.tmp/venv/bin/python test/path-merge/run_scenarios.py` 直接运行 时缺省运行 B64，可用 `--bitvector 129` 单选 B129。`--scenarios-dir` 可指定包含功能分组子目录的独立场景目录，`--plugin` 可指定已构建的兼容插件。每次 property 执行固定 `-T 2`。`--timeout` 给每条外部命令设墙钟外限，缺省为 30 秒。
+Make 用 `--bitvector both` 运行 B64 和 B129，将 `PATH_MERGE_FILTER` 透传给 `--path-merge-filter`，匹配不含后缀的场景文件名。从工作树用 `.tmp/venv/bin/python test/path-merge/run_scenarios.py` 直接运行时缺省执行 B64，可用 `--bitvector 129` 单选 B129。`--scenarios-dir` 可指定包含功能分组子目录的独立场景目录，`--plugin` 可指定已构建的兼容插件。每次 property 执行固定 `-T 2`。`--timeout` 给每条外部命令设墙钟外限，缺省为 30 秒。
 
 每个场景编译一次 IR，再以通用缺省（`default`）和长跑配置（`long`）各运行 `off`、`recursive` 和 `flat`。长跑配置沿用 STORE 长跑的十项部分提交选项与 `arm_error_leaf`、`defer_exit_check`、`lazy_z3_scope`、`witness_eval`，四项策略在通用配置中缺省关闭。两套配置都继承代码缺省的 `width_closed_continuation=true`。场景的 `path_merge` 表逐项覆盖配置。译址结果场景显式选择即时认证，以复验位宽断言和译址出口的汇合。 [长跑配置](long.toml) · [通用缺省](../../isla-lib/src/config/path_merge.rs) · [译址结果](scenarios/widths/translate-result.sail)
 
@@ -137,7 +137,7 @@ checks = { "join_probes.probe_join_after_if" = { reason = "两臂各执行一次
 
 运行器使用 `--dump-paths <文件> --dump-paths-jsonl --scenario-observations` 导出观测。同一条路径中的新增字段与外层 `guard_smtlib` 共用 SMT-LIB 符号。
 
-- `control_events` 按控制节点编号排列，`parents` 指向来边。实际双臂汇合的 `choose_left` 引用同条 JSONL 路径的 SMT 布尔选择条件，用于重建选择左右来边的输入域。
+- `control_events` 按控制节点编号排列，`parents` 指向来边。`function` 与 `location` 标明指令所在位置，汇合的 `resume` 标明续接。实际双臂汇合的 `choose_left` 引用同条 JSONL 路径的 SMT 布尔选择条件。运行器用交付守卫和这些条件求出各来股的输入域。
 - `memory_event_guards[i]` 是 `memory_events[i]` 的生效条件，两数组等长，均按执行迹顺序记录。既有 `memory_events` 对象的字段保持原样。
 - `register_reads` 按执行迹顺序列出主迹的 `ReadReg`，每项有 `register`、`accessors`、`data` 和 `guard_smtlib`。寄存器读反映执行器发布的访问事件，默认合并策略可折叠重复访问。
 - 守卫为 `true` 时，该事件在这条路径的全部可达输入上生效。其余条件可以是由外层 SMT-LIB 声明并约束的布尔别名。条件访存并集中，每一笔读写都有自己对应的条件。

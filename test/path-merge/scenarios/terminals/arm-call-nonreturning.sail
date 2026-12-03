@@ -26,11 +26,11 @@ function finish(value : bits(8)) -> bool = {
   true
 }
 
-function halt() -> unit = exit()
+function halt() -> unit = exit() // @leaf finish-halt-exit
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
   out_value = 0x00;
-  if x == 0b1 then halt();
-  finish(if x == 0b0 then 0xA1 else 0xB2)
+  if x == 0b1 then halt(); // @fork choose-x-b1
+  finish(if x == 0b0 then 0xA1 else 0xB2) // @fork choose-finish-x @join resume-finish-x
 }

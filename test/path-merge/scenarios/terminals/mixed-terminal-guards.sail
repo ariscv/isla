@@ -15,8 +15,7 @@
 // ]
 // join_probes = [
 //   { probe = "enter_dispatch", off = [["*"]], merged = [["*"]] },
-//   { probe = "finish", off = [[[0]], [[1], [5], [6], [7]]], merged = [[[0], [1], [5], [6], [7]]] },
-// ]
+//   { probe = "finish", off = [[[0]], [[1], [5], [6], [7]]], merged = [[[0], [1], [5], [6], [7]]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -33,9 +32,9 @@ function prop(x : bits(3)) -> bool = {
   path_x = x;
   out_value = 0x55;
   enter_dispatch();
-  if x == 0b010 then exit();
-  if x == 0b011 then assert(false);
-  if x == 0b100 then throw(E(0xE4));
-  let value = if x == 0b000 then 0xA1 else 0xB2;
-  finish(value)
+  if x == 0b010 then exit(); // @fork choose-x-b010 @leaf finish-x-b010
+  if x == 0b011 then assert(false); // @fork choose-x-b011 @leaf finish-x-b011
+  if x == 0b100 then throw(E(0xE4)); // @fork choose-x-b100 @leaf finish-x-b100
+  let value = if x == 0b000 then 0xA1 else 0xB2; // @fork choose-value-x
+  finish(value) // @join resume-finish-value
 }

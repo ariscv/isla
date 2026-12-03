@@ -25,9 +25,9 @@ function finish_value(value : bits(1)) -> bits(1) = value
 
 function prop(mode : bits(1)) -> bool = {
   path_mode = mode;
-  let 'size = if mode == 0b0 then 1 else 2;
-  let data = 0xABCD[8 * size - 1 .. 0];
-  let _ = store((), 64, 0x0000000000001000, size, data);
+  let 'size = if mode == 0b0 then 1 else 2; // @fork choose-size-mode @join resume-size-mode
+  let data = 0xABCD[8 * size - 1 .. 0]; // @fork choose-data-xabcd @join resume-data-xabcd
+  let _ = store((), 64, 0x0000000000001000, size, data); // @fork choose-store-x0000000000001000 @join resume-store-x0000000000001000
   out_value = finish_value(mode);
   true
 }

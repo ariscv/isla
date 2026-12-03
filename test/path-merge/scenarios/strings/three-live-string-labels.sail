@@ -17,8 +17,7 @@
 // join_probes = [
 //   { probe = "probe_join_after_z", off = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]]], merged = [[[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1]]] },
 //   { probe = "probe_join_after_w", off = [[[1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]], merged = [[[1, 0, 0], [1, 0, 1], [1, 1, 0], [1, 1, 1]]] },
-//   { probe = "finish", off = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]], [[1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]], [[1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -30,7 +29,7 @@ register path_w : bits(1)
 register out_value : bits(3)
 
 function finish(k : string) -> bits(2) =
-  if k == "p" then 0b00 else if k == "q" then 0b01 else 0b10
+  if k == "p" then 0b00 else if k == "q" then 0b01 else 0b10 // @fork choose-k-p @fork choose-k-p-2
 
 function probe_join_after_z() -> unit = ()
 
@@ -42,16 +41,16 @@ function prop(a : bits(1), z : bits(1), w : bits(1)) -> bool = {
   path_w = w;
   var label : string = "init";
   var r : bits(1) = 0b0;
-  if a == 0b0 then {
-    if z == 0b0 then { label = "p"; r = 0b0 } else { label = "q"; r = 0b1 };
-    probe_join_after_z()
+  if a == 0b0 then { // @fork choose-a-b0
+    if z == 0b0 then { label = "p"; r = 0b0 } else { label = "q"; r = 0b1 }; // @fork choose-z-b0
+    probe_join_after_z() // @join resume-probe-join-after-z
   } else {
-    if w == 0b0 then { label = "q"; r = 0b0 } else { label = "s"; r = 0b1 };
-    probe_join_after_w()
+    if w == 0b0 then { label = "q"; r = 0b0 } else { label = "s"; r = 0b1 }; // @fork choose-w-b0
+    probe_join_after_w() // @join resume-probe-join-after-w
   };
-  out_value = r @ finish(label);
+  out_value = r @ finish(label); // @join resume-out-value-r
   let expected : bits(3) =
-    if a == 0b0 then (if z == 0b0 then 0b000 else 0b101)
-    else (if w == 0b0 then 0b001 else 0b110);
-  out_value == expected
+    if a == 0b0 then (if z == 0b0 then 0b000 else 0b101) // @fork choose-a-b0-2 @fork choose-a-b0-3
+    else (if w == 0b0 then 0b001 else 0b110); // @fork choose-w-b0-2
+  out_value == expected // @join resume-out-value-expected
 }

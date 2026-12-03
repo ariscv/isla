@@ -1,0 +1,134 @@
+shape early-return-reference-width-format
+observe out_value R S
+
+mode off {
+    fork choose-x-b11 at="choose:29" {
+        arm "(= path_x #b11)" {
+            ret choose-ret-1 at="choose:#1" {
+                leaf done at="prop:end" kind="normal" {
+                    guard "(= path_x #b11)"
+                    return "true"
+                    reg out_value "#xee"
+                    reg R "#x00"
+                    reg S "#x00"
+                }
+            }
+        }
+        arm "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))" {
+            fork choose-target-x at="choose:30" {
+                arm "(= path_x #b01)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_x #b01)"
+                        return "true"
+                        reg out_value "#x04"
+                        reg R "#x00"
+                        reg S "#xab"
+                    }
+                }
+                arm "(or (= path_x #b00) (= path_x #b10))" {
+                    fork choose-width-x at="choose:33" {
+                        arm "(= path_x #b00)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_x #b00)"
+                                return "true"
+                                reg out_value "#x04"
+                                reg R "#xab"
+                                reg S "#x00"
+                            }
+                        }
+                        arm "(= path_x #b10)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_x #b10)"
+                                return "true"
+                                reg out_value "#x08"
+                                reg R "#xab"
+                                reg S "#x00"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-x-b11 at="choose:29" {
+        arm "(= path_x #b11)" {
+            ret choose-ret-1 at="choose:#1"
+        }
+        arm "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))" {
+            fork choose-target-x at="choose:30" {
+                arm "(= path_x #b01)"
+                arm "(or (= path_x #b00) (= path_x #b10))"
+            }
+        }
+    }
+    join resume-width-x at="choose:33"
+    fork choose-width-x at="choose:33" {
+        arm "(= path_x #b10)"
+        arm "(or (= path_x #b00) (= path_x #b01))"
+    }
+    join resume-width-x-2 at="choose:33"
+    fork choose-text-bits-str at="choose:34" {
+        arm "(= path_x #b10)"
+        arm "(or (= path_x #b00) (= path_x #b01))"
+    }
+    join resume-text-bits-str at="choose:34"
+    fork choose-text-bits-str-2 at="choose:36" {
+        arm "(= path_x #b10)"
+        arm "(or (= path_x #b00) (= path_x #b01))"
+    }
+    join resume-width-x-3 at="choose:33"
+    join choose-join-end at="choose:end"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (or (= path_x #b00) (= path_x #b01)) #x04 (ite (= path_x #b10) #x08 #xee))"
+        reg R "(ite (or (= path_x #b00) (= path_x #b10)) #xab #x00)"
+        reg S "(ite (or (= path_x #b00) (= path_x #b10) (= path_x #b11)) #x00 #xab)"
+    }
+}
+
+mode merged profile="long" {
+    fork choose-x-b11 at="choose:29" {
+        arm "(= path_x #b11)" {
+            ret choose-ret-1 at="choose:#1"
+        }
+        arm "(or (= path_x #b00) (= path_x #b01) (= path_x #b10))" {
+            fork choose-target-x at="choose:30" {
+                arm "(= path_x #b01)"
+                arm "(or (= path_x #b00) (= path_x #b10))"
+            }
+        }
+    }
+    join resume-width-x at="choose:33"
+    fork choose-width-x at="choose:33" {
+        arm "(= path_x #b10)"
+        arm "(or (= path_x #b00) (= path_x #b01))"
+    }
+    join resume-width-x-2 at="choose:33"
+    fork choose-text-bits-str at="choose:34" {
+        arm "(= path_x #b10)"
+        arm "(or (= path_x #b00) (= path_x #b01))"
+    }
+    join resume-text-bits-str at="choose:34"
+    fork choose-text-bits-str-2 at="choose:36" {
+        arm "(= path_x #b10)" {
+            fork choose-text-bits-str-3 at="choose:36" {
+                arm "false"
+                arm "true"
+            }
+        }
+        arm "(or (= path_x #b00) (= path_x #b01))"
+    }
+    join resume-width-x-3 at="choose:33"
+    join choose-join-end at="choose:end"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (or (= path_x #b00) (= path_x #b01)) #x04 (ite (= path_x #b10) #x08 #xee))"
+        reg R "(ite (or (= path_x #b00) (= path_x #b10)) #xab #x00)"
+        reg S "(ite (or (= path_x #b00) (= path_x #b10) (= path_x #b11)) #x00 #xab)"
+    }
+}

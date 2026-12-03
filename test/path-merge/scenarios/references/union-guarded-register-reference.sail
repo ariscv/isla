@@ -13,8 +13,7 @@
 //   { input = [3], values = { out_value = "#x00", R = "#xa1", S = "#xb2" }, accesses = [{ register = "R", operation = "write", data = "#xa1" }, { register = "S", operation = "write", data = "#xb2" }] },
 // ]
 // join_probes = [
-//   { probe = "finish", off = [[[0]], [[1]], [[2], [3]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[0]], [[1]], [[2], [3]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -37,8 +36,8 @@ function prop(x : bits(2)) -> bool = {
   R = 0xA1;
   S = 0xB2;
   let chosen : payload =
-    if x == 0b00 then Present(ref R)
-    else if x == 0b01 then Present(ref S) else Absent();
-  let value : bits(8) = match chosen { Present(reference) => *reference, Absent() => 0x00 };
+    if x == 0b00 then Present(ref R) // @fork choose-x-b00
+    else if x == 0b01 then Present(ref S) else Absent(); // @fork choose-x-b01
+  let value : bits(8) = match chosen { Present(reference) => *reference, Absent() => 0x00 }; // @join resume-value-chosen
   finish(value)
 }

@@ -1,0 +1,18 @@
+shape symbolic-level-mask
+observe out_value
+
+mode off {
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_level #b00) #b111111111111111111111111111111111111111111111 (ite (= path_level #b01) #b111111111111111111111111111111111111000000000 (ite (= path_level #b10) #b111111111111111111111111111000000000000000000 #b111111111111111111000000000000000000000000000)))"
+    }
+}
+
+mode merged {
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_level #b00) #b111111111111111111111111111111111111111111111 (ite (= path_level #b01) #b111111111111111111111111111111111111000000000 (ite (= path_level #b10) #b111111111111111111111111111000000000000000000 #b111111111111111111000000000000000000000000000)))"
+    }
+}

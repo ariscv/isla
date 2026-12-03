@@ -27,11 +27,11 @@ function finish(value : bits(8)) -> bool = {
 union exception = { E : bits(8) }
 
 function maybe(x : bits(1)) -> unit =
-  if x == 0b1 then ()
+  if x == 0b1 then () // @fork choose-x-b1
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
   out_value = 0x00;
   maybe(x);
-  finish(if x == 0b0 then 0xA1 else 0xB2)
+  finish(if x == 0b0 then 0xA1 else 0xB2) // @fork choose-finish-x @join resume-finish-x
 }

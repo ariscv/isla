@@ -27,9 +27,9 @@ function probe_count_result() -> unit = ()
 
 function prop(wide : bits(1)) -> bool = {
   path_wide = wide;
-  let 'w = if wide == 0b0 then 1 else 8;
+  let 'w = if wide == 0b0 then 1 else 8; // @fork choose-w-wide @join resume-w-wide
   probe_count_input();
-  let counts = prefix_counts(0b0111, w);
+  let counts = prefix_counts(0b0111, w); // @fork choose-counts-prefix-counts @join resume-counts-prefix-counts
   out_value = sail_zero_extend(counts[3], 8);
   probe_count_result();
   out_value == sail_shiftright(0x0301, 8 * unsigned(wide))[7 .. 0]

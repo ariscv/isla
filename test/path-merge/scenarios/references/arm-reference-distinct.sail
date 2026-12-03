@@ -11,8 +11,7 @@
 //   { input = [1], values = { out_value = "#xb2", R = "#xa1", S = "#xb2" }, accesses = [{ register = "R", operation = "write", data = "#xa1" }, { register = "S", operation = "write", data = "#xb2" }, { register = "S", data = "#xb2" }] },
 // ]
 // join_probes = [
-//   { probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -32,6 +31,6 @@ function prop(x : bits(1)) -> bool = {
   path_x = x;
   R = 0xA1;
   S = 0xB2;
-  let chosen = if x == 0b0 then ref R else ref S;
-  finish(*chosen)
+  let chosen = if x == 0b0 then ref R else ref S; // @fork choose-chosen-x
+  finish(*chosen) // @join resume-finish-chosen
 }

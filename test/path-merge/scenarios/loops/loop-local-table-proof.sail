@@ -63,14 +63,14 @@ function finite_comparison(i : int, v : int) -> bool =
   9 * v <= 9 * v + 8
 
 function address_comparison(i : int, addr : bits(64), base : bits(64)) -> bool =
-  unsigned(base) <= unsigned(addr) & unsigned(addr) < unsigned(base) + 4
+  unsigned(base) <= unsigned(addr) & unsigned(addr) < unsigned(base) + 4 // @fork choose-unsigned-base @join resume-unsigned-base
 
 function table_round(n : int, i : int, base : bits(64)) -> bits(4) = {
   let addr = base + get_slice_int(64, i, 0);
   let byte = load((), 64, addr, 1);
-  let v : int = if byte[0] == bitzero then 1 else 3;
-  if finite_comparison(i, v) then {
-    if address_comparison(i, addr, base) then return get_slice_int(4, v, 0)
+  let v : int = if byte[0] == bitzero then 1 else 3; // @fork choose-v-int
+  if finite_comparison(i, v) then { // @join resume-finite-comparison-i
+    if address_comparison(i, addr, base) then return get_slice_int(4, v, 0) // @fork choose-address-comparison-i
   };
   0x0
 }
@@ -79,14 +79,14 @@ function probe_join_after_loop() -> unit = ()
 
 struct iteration_order = { first : int, last : int, step : int }
 function order_for(n : int) -> iteration_order = struct { first = 0, last = n - 1, step = 1 }
-function count_for(t : bits(1)) -> int = if t == 0b0 then 2 else 4
+function count_for(t : bits(1)) -> int = if t == 0b0 then 2 else 4 // @fork choose-count-for-t
 function walk_table(t : bits(1), base : bits(64)) -> bits(4) = {
   let n = count_for(t);
-  let order = order_for(n);
+  let order = order_for(n); // @fork choose-order-order-for
   var i : int = order.first;
   var acc : bits(4) = 0x0;
   var done : bool = false;
-  repeat {
+  repeat { // @join resume-repeat
     acc = acc + table_round(n, i, base);
     if i == order.last then done = true else i = i + order.step
   } until done;

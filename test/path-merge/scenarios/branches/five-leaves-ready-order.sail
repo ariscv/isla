@@ -29,15 +29,15 @@ register path_x : bits(3)
 register out_value : bits(2)
 
 function project_label(label : string) -> bits(2) =
-  if label == "a" then 0b00 else if label == "b" then 0b01 else 0b10
+  if label == "a" then 0b00 else if label == "b" then 0b01 else 0b10 // @fork choose-label-a @fork choose-label-a-2
 
 function prop(x : bits(3)) -> bool = {
   path_x = x;
-  let label = if x[2 .. 1] == 0b00 then {
-    if x[0 .. 0] == 0b0 then "a" else "b"
+  let label = if x[2 .. 1] == 0b00 then { // @fork choose-label-x
+    if x[0 .. 0] == 0b0 then "a" else "b" // @fork choose-x-b0
   } else {
-    if x[2 .. 2] == 0b1 then "c" else if x[0 .. 0] == 0b0 then "a" else "b"
+    if x[2 .. 2] == 0b1 then "c" else if x[0 .. 0] == 0b0 then "a" else "b" // @fork choose-x-b1 @fork choose-x-b1-2
   };
-  out_value = project_label(label);
+  out_value = project_label(label); // @join resume-out-value-project-label
   out_value == (x[2 .. 2] @ and_vec(not_vec(x[2 .. 2]), x[0 .. 0]))
 }

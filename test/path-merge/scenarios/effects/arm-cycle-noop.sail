@@ -29,6 +29,6 @@ val ticks = {c: "get_cycle_count"} : unit -> int
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  if x == 0b0 then () else ();
-  finish(if ticks(()) == 0 then 0x00 else 0x01)
+  if x == 0b0 then () else (); // @fork choose-x-b0
+  finish(if ticks(()) == 0 then 0x00 else 0x01) // @join resume-finish-ticks
 }

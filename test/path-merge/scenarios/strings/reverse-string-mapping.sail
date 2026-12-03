@@ -11,8 +11,7 @@
 //   { input = [3], values = { out_value = "#x40" }, accesses = [] },
 // ]
 // join_probes = [
-//   { probe = "finish", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[0]], [[1]], [[2]], [[3]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -37,7 +36,7 @@ function prop(x : bits(2)) -> bool = {
   path_x = x;
   let name : string = name_of(x);
   let code : bits(2) = name_of(name);
-  let value : bits(8) = match code {
+  let value : bits(8) = match code { // @fork choose-value-code @fork choose-value-code-2 @fork choose-value-code-3 @join resume-value-code
     0b00 => 0x10,
     0b01 => 0x20,
     0b10 => 0x30,

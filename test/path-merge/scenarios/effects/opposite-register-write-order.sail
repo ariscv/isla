@@ -17,8 +17,7 @@
 //   { input = [1, 1, 1], values = { out_value = "#b11", R = "#b1", S = "#b1" }, accesses = [{ register = "S", operation = "write", data = "#b1" }, { register = "R", operation = "write", data = "#b1" }] },
 // ]
 // join_probes = [
-//   { probe = "finish", off = [[[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1]], [[1, 0, 0], [1, 0, 1], [1, 1, 0], [1, 1, 1]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1]], [[1, 0, 0], [1, 0, 1], [1, 1, 0], [1, 1, 1]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -40,6 +39,6 @@ function prop(x : bits(1), a : bits(1), b : bits(1)) -> bool = {
   path_x = x;
   path_a = a;
   path_b = b;
-  if x == 0b0 then { R = a; S = b } else { S = b; R = a };
-  finish(R @ S)
+  if x == 0b0 then { R = a; S = b } else { S = b; R = a }; // @fork choose-x-b0
+  finish(R @ S) // @join resume-finish-r
 }

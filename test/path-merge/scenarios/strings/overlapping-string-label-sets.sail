@@ -24,16 +24,16 @@ register path_y : bits(1)
 register out_value : bits(2)
 
 function project_label(label : string) -> bits(2) =
-  if label == "b" then 0b00 else if label == "c" then 0b01 else 0b10
+  if label == "b" then 0b00 else if label == "c" then 0b01 else 0b10 // @fork choose-label-b @fork choose-label-b-2
 
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
-  let label = if x == 0b0 then {
-    if y == 0b0 then "b" else "c"
+  let label = if x == 0b0 then { // @fork choose-label-x
+    if y == 0b0 then "b" else "c" // @fork choose-y-b0
   } else {
-    if y == 0b0 then "c" else "d"
+    if y == 0b0 then "c" else "d" // @fork choose-y-b0-2
   };
-  out_value = project_label(label);
+  out_value = project_label(label); // @join resume-out-value-project-label
   out_value == (and_vec(x, y) @ xor_vec(x, y))
 }

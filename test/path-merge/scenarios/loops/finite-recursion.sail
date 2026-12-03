@@ -25,9 +25,9 @@ register out_value : bits(2)
 
 val descend : bits(2) -> bits(2)
 function descend(n) =
-  if n == 0b00 then 0b00 else {
+  if n == 0b00 then 0b00 else { // @fork choose-n-b00
     let _ = store((), 64, 0x0000000000009900 + sail_zero_extend(n, 64), 1, 0x65);
-    0b01 + descend(sub_bits(n, 0b01))
+    0b01 + descend(sub_bits(n, 0b01)) // @fork choose-b01-descend @join resume-b01-descend
   }
 
 function finish_value(value : bits(2)) -> bits(2) = value

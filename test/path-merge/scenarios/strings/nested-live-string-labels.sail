@@ -24,8 +24,7 @@
 // ]
 // join_probes = [
 //   { probe = "probe_join_after_c", off = [[[0, 0, 0, 0]], [[0, 0, 0, 1]]], merged = [[[0, 0, 0, 0], [0, 0, 0, 1]]] },
-//   { probe = "finish", off = [[[1, 0, 0, 0], [1, 0, 0, 1], [1, 0, 1, 0], [1, 0, 1, 1], [1, 1, 0, 0], [1, 1, 0, 1], [1, 1, 1, 0], [1, 1, 1, 1]], [[0, 1, 0, 0], [0, 1, 0, 1], [0, 1, 1, 0], [0, 1, 1, 1]], [[0, 0, 1, 0], [0, 0, 1, 1]], [[0, 0, 0, 0]], [[0, 0, 0, 1]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[1, 0, 0, 0], [1, 0, 0, 1], [1, 0, 1, 0], [1, 0, 1, 1], [1, 1, 0, 0], [1, 1, 0, 1], [1, 1, 1, 0], [1, 1, 1, 1]], [[0, 1, 0, 0], [0, 1, 0, 1], [0, 1, 1, 0], [0, 1, 1, 1]], [[0, 0, 1, 0], [0, 0, 1, 1]], [[0, 0, 0, 0]], [[0, 0, 0, 1]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -38,7 +37,7 @@ register path_c : bits(1)
 register out_value : bits(3)
 
 function finish(r : bits(2), label : string) -> bits(3) =
-  r @ (if label == "p" then 0b0 else 0b1)
+  r @ (if label == "p" then 0b0 else 0b1) // @fork choose-r-label @join resume-r-label
 
 function probe_join_after_c() -> unit = ()
 
@@ -49,11 +48,11 @@ function prop(d : bits(1), a : bits(1), b : bits(1), c : bits(1)) -> bool = {
   path_c = c;
   var label : string = "init";
   var r : bits(2) = 0b00;
-  if d == 0b0 then {
-    if a == 0b0 then {
-      if b == 0b0 then {
-        if c == 0b0 then { label = "p"; r = 0b00 } else { label = "p"; r = 0b01 };
-        probe_join_after_c()
+  if d == 0b0 then { // @fork choose-d-b0
+    if a == 0b0 then { // @fork choose-a-b0
+      if b == 0b0 then { // @fork choose-b-b0
+        if c == 0b0 then { label = "p"; r = 0b00 } else { label = "p"; r = 0b01 }; // @fork choose-c-b0
+        probe_join_after_c() // @join resume-probe-join-after-c
       } else {
         label = "q";
         r = 0b10
@@ -66,11 +65,11 @@ function prop(d : bits(1), a : bits(1), b : bits(1), c : bits(1)) -> bool = {
     label = "p";
     r = 0b11
   };
-  out_value = finish(r, label);
+  out_value = finish(r, label); // @join resume-out-value-finish
   let expected : bits(3) =
-    if d == 0b1 then 0b110
-    else if a == 0b1 then 0b110
-    else if b == 0b0 then (if c == 0b0 then 0b000 else 0b010)
+    if d == 0b1 then 0b110 // @fork choose-d-b1
+    else if a == 0b1 then 0b110 // @fork choose-a-b1
+    else if b == 0b0 then (if c == 0b0 then 0b000 else 0b010) // @fork choose-b-b0-2 @fork choose-b-b0-3
     else 0b101;
-  out_value == expected
+  out_value == expected // @join resume-out-value-expected
 }

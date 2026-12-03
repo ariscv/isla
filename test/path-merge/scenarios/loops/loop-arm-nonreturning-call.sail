@@ -27,15 +27,15 @@ function finish(value : bits(8)) -> bool = {
   true
 }
 
-function halt() -> unit = exit()
+function halt() -> unit = exit() // @leaf finish-halt-exit
 
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
   out_value = 0x00;
   var i : int = 0;
-  while i < unsigned(x) do {
-    if y == 0b1 then halt();
+  while i < unsigned(x) do { // @fork choose-while-i
+    if y == 0b1 then halt(); // @fork choose-y-b1
     i = i + 1
   };
   finish(get_slice_int(8, i, 0))

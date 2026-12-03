@@ -264,8 +264,7 @@
 //   { input = [255], values = { out_value = "#xff", formatted_match = "false" }, accesses = [] },
 // ]
 // join_probes = [
-//   { probe = "finish", off = [["*"]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [["*"]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec

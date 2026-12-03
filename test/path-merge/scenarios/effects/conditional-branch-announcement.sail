@@ -10,8 +10,7 @@
 //   { input = [1], values = { out_value = "#x80" }, accesses = [{ primitive = "branch_announce", args = ["#x00000000000000000000000000000040", "#x0000000000001080"] }] },
 // ]
 // join_probes = [
-//   { probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -34,6 +33,6 @@ function finish(value : bits(8)) -> bool = {
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let target : bits(64) = if x == 0b1 then announced_target(0x0000000000001080) else 0x0000000000001004;
-  finish(target[7 .. 0])
+  let target : bits(64) = if x == 0b1 then announced_target(0x0000000000001080) else 0x0000000000001004; // @fork choose-target-x
+  finish(target[7 .. 0]) // @join resume-finish-target
 }

@@ -27,20 +27,20 @@ mapping mode_width : bits(2) <-> {32, 39, 48, 57} = {
   0b00 <-> 32, 0b01 <-> 39, 0b10 <-> 48, 0b11 <-> 57,
 }
 union Walk = { Ok : bits(2), Err : bits(2) }
-function walk(w : {32, 39, 48, 57}) -> Walk = if w == 48 then Err(0b10) else Ok(0b11)
+function walk(w : {32, 39, 48, 57}) -> Walk = if w == 48 then Err(0b10) else Ok(0b11) // @fork choose-walk-w @fork choose-walk-w-2 @fork choose-walk-w-3 @join resume-walk-w @join resume-walk-w-2
 function translate(m : bits(3)) -> Walk = {
-  if m[2 .. 2] == 0b1 then return Ok(0b00);
-  let 'w = mode_width(m[1 .. 0]);
+  if m[2 .. 2] == 0b1 then return Ok(0b00); // @fork choose-m-b1
+  let 'w = mode_width(m[1 .. 0]); // @fork choose-w-mode-width @join resume-w-mode-width @join resume-w-mode-width-2
   let addr = 0x0000004000000000;
-  assert(w <= length(addr));
-  let low = addr[w - 1 .. 0];
-  if sail_sign_extend(low, 64) != addr then Err(0b01) else
-    match walk(w) { Ok(p) => Ok(xor_vec(p, 0b10)), Err(e) => Err(xor_vec(e, 0b01)) }
+  assert(w <= length(addr)); // @fork choose-w-length @join resume-w-length
+  let low = addr[w - 1 .. 0]; // @fork choose-low-addr @join resume-low-addr
+  if sail_sign_extend(low, 64) != addr then Err(0b01) else // @fork choose-sail-sign-extend-low
+    match walk(w) { Ok(p) => Ok(xor_vec(p, 0b10)), Err(e) => Err(xor_vec(e, 0b01)) } // @fork choose-walk-w-4 @join resume-walk-w-3
 }
 register path_mode : bits(3)
 register out_value : bits(3)
 function project_walk(result : Walk) -> bits(3) =
-  match result { Ok(p) => 0b0 @ p, Err(e) => 0b1 @ e }
+  match result { Ok(p) => 0b0 @ p, Err(e) => 0b1 @ e } // @fork choose-result-ok @join resume-result-ok
 
 function prop(m : bits(3)) -> bool = {
   path_mode = m;

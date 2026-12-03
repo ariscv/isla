@@ -14,8 +14,7 @@
 // ]
 // join_probes = [
 //   { probe = "probe_after_read", off = [[[1, 0]], [[1, 1]]], merged = [[[1, 0], [1, 1]]] },
-//   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0]], [[1, 1]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -39,11 +38,11 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
   let _ = store((), 64, 0x0000000000001000, 2, 0xB2A1);
-  let high = if x == 0b0 then 0xFF else {
-    let 'width = if y == 0b0 then 1 else 2;
-    let data = load((), 64, 0x0000000000001000, width);
-    probe_after_read();
+  let high = if x == 0b0 then 0xFF else { // @fork choose-high-x
+    let 'width = if y == 0b0 then 1 else 2; // @fork choose-width-y @join resume-width-y
+    let data = load((), 64, 0x0000000000001000, width); // @fork choose-data-load
+    probe_after_read(); // @join resume-probe-after-read
     sail_zero_extend(data, 16)[15 .. 8]
   };
-  finish(high)
+  finish(high) // @join resume-finish-high
 }

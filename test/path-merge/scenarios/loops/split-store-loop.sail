@@ -25,7 +25,7 @@ register path_low : bits(2)
 register out_value : bits(3)
 
 function split(low : bits(2)) -> {'n 'b, 'n * 'b == 4 & 'b in {1, 2, 4}. (int('n), int('b))} =
-  if low == 0b00 then (1, 4) else if low == 0b10 then (2, 2) else (4, 1)
+  if low == 0b00 then (1, 4) else if low == 0b10 then (2, 2) else (4, 1) // @fork choose-low-b00 @fork choose-low-b00-2
 
 function begin_segments(n : int) -> unit = ()
 
@@ -36,19 +36,19 @@ function finish_value(value : bits(3)) -> bits(3) = value
 function prop(low : bits(2)) -> bool = {
   path_low = low;
   let data : bits(32) = 0xDEADBEEF;
-  let ('n, 'bytes) = split(low);
+  let ('n, 'bytes) = split(low); // @fork choose-n-bytes
   var i : range(0, 'n - 1) = 0;
   var finished : bool = false;
   var count : bits(3) = 0b000;
   begin_segments('n);
-  repeat {
+  repeat { // @join resume-repeat
     let off = i;
     observe_segment(off, 'n);
-    let _ = store((), 64, 0x0000000000002000 + get_slice_int(64, off * bytes, 0), bytes,
-                  data[8 * (off + 1) * bytes - 1 .. 8 * off * bytes]);
+    let _ = store((), 64, 0x0000000000002000 + get_slice_int(64, off * bytes, 0), bytes, // @fork choose-store-x0000000000002000 @fork choose-store-x0000000000002000-2 @join resume-store-x0000000000002000 @join resume-store-x0000000000002000-2
+                  data[8 * (off + 1) * bytes - 1 .. 8 * off * bytes]); // @fork choose-data-off @fork choose-data-off-2 @join resume-data-off @join resume-data-off-2
     count = count + 0b001;
     if off == 'n - 1 then finished = true else i = off + 1
   } until finished;
   out_value = finish_value(count);
-  count == (if low == 0b00 then 0b001 else if low == 0b10 then 0b010 else 0b100)
+  count == (if low == 0b00 then 0b001 else if low == 0b10 then 0b010 else 0b100) // @fork choose-count-low @fork choose-count-low-2 @join resume-count-low
 }

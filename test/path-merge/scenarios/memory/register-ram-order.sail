@@ -32,7 +32,7 @@ function prop(x : bits(1)) -> bool = {
   path_x = x;
   R = 0xA7;
   let _ = store((), 64, 0x0000000000001000, 1, 0x35);
-  let joined = if x == 0b0 then {
+  let joined = if x == 0b0 then { // @fork choose-joined-x
     let r = R;
     let b = load((), 64, 0x0000000000001000, 1);
     let _ = store((), 64, 0x0000000000001001, 1, b);
@@ -43,7 +43,7 @@ function prop(x : bits(1)) -> bool = {
     let r = R;
     r @ b
   };
-  probe_join_caller();
+  probe_join_caller(); // @join resume-probe-join-caller
   out_value = joined;
   out_value == 0xA735
 }

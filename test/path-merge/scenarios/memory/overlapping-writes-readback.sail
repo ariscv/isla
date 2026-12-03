@@ -5,8 +5,7 @@
 // inputs = { path_x = 1 }
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x3311" }, accesses = [{ operation = "write", address = "0x1000", bytes = 2, data = "0x2211" }, { operation = "write", address = "0x1001", bytes = 1, data = "0x33" }, { operation = "read", address = "0x1000", bytes = 2, data = "0x3311" }] },
-//   { input = [1], values = { out_value = "#x2211" }, accesses = [{ operation = "write", address = "0x1001", bytes = 1, data = "0x33" }, { operation = "write", address = "0x1000", bytes = 2, data = "0x2211" }, { operation = "read", address = "0x1000", bytes = 2, data = "0x2211" }] },
-// ]
+//   { input = [1], values = { out_value = "#x2211" }, accesses = [{ operation = "write", address = "0x1001", bytes = 1, data = "0x33" }, { operation = "write", address = "0x1000", bytes = 2, data = "0x2211" }, { operation = "read", address = "0x1000", bytes = 2, data = "0x2211" }] }, ]
 // join_probes = [{ probe = "read_back", off = [[[0]], [[1]]], merged = [["*"]] }]
 // finite_merge = true
 // ---
@@ -23,7 +22,7 @@ function read_back() -> bits(16) = load((), 64, 0x0000000000001000, 2)
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  if x == 0b0 then {
+  if x == 0b0 then { // @fork choose-x-b0
     let _ = store((), 64, 0x0000000000001000, 2, 0x2211);
     let _ = store((), 64, 0x0000000000001001, 1, 0x33);
     ()
@@ -32,6 +31,6 @@ function prop(x : bits(1)) -> bool = {
     let _ = store((), 64, 0x0000000000001000, 2, 0x2211);
     ()
   };
-  out_value = read_back();
+  out_value = read_back(); // @join resume-out-value-read-back
   true
 }

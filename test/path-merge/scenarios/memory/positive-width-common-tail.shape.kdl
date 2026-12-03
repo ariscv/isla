@@ -1,0 +1,44 @@
+shape positive-width-common-tail
+observe out_value
+
+mode off {
+    fork choose-width-mode at="prop:34" {
+        arm "(= path_mode #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_mode #b0)"
+                return "true"
+                reg out_value "#x0034"
+            }
+        }
+        arm "(= path_mode #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_mode #b1)"
+                return "true"
+                reg out_value "#x1234"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-width-mode at="prop:34" {
+        arm "(= path_mode #b0)"
+        arm "(= path_mode #b1)"
+    }
+    join resume-width-mode at="prop:34"
+    fork choose-raw-load at="prop:35" {
+        arm "(= path_mode #b0)"
+        arm "(= path_mode #b1)"
+    }
+    join resume-out-value-width-tail at="prop:36"
+    fork choose-out-value-mode at="prop:37" {
+        arm "(= path_mode #b0)"
+        arm "(= path_mode #b1)"
+    }
+    join resume-out-value-mode at="prop:37"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_mode #b0) #x0034 #x1234)"
+    }
+}

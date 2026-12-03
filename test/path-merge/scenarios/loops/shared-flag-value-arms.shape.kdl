@@ -1,0 +1,199 @@
+shape shared-flag-value-arms
+observe out_flags out_test
+
+mode off {
+    fork choose-left-ctrl at="update:31" {
+        arm "(or (= path_control #b000) (= path_control #b010) (= path_control #b100) (= path_control #b110))" {
+            fork choose-right-ctrl at="update:32" {
+                arm "(or (= path_control #b000) (= path_control #b100))" {
+                    fork choose-ctrl-left at="update:33" {
+                        arm "(= path_control #b000)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_control #b000)"
+                                return "true"
+                                reg out_flags "#b10"
+                                reg out_test "#b1"
+                            }
+                        }
+                        arm "(= path_control #b100)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_control #b100)"
+                                return "true"
+                                reg out_flags "#b01"
+                                reg out_test "#b1"
+                            }
+                        }
+                    }
+                }
+                arm "(or (= path_control #b010) (= path_control #b110))" {
+                    fork choose-ctrl-left at="update:33" {
+                        arm "(= path_control #b010)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_control #b010)"
+                                return "true"
+                                reg out_flags "#b00"
+                                reg out_test "#b0"
+                            }
+                        }
+                        arm "(= path_control #b110)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_control #b110)"
+                                return "true"
+                                reg out_flags "#b01"
+                                reg out_test "#b1"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        arm "(or (= path_control #b001) (= path_control #b011) (= path_control #b101) (= path_control #b111))" {
+            fork choose-right-ctrl at="update:32" {
+                arm "(or (= path_control #b001) (= path_control #b101))" {
+                    fork choose-ctrl-left at="update:33" {
+                        arm "(= path_control #b001)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_control #b001)"
+                                return "true"
+                                reg out_flags "#b10"
+                                reg out_test "#b1"
+                            }
+                        }
+                        arm "(= path_control #b101)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_control #b101)"
+                                return "true"
+                                reg out_flags "#b00"
+                                reg out_test "#b0"
+                            }
+                        }
+                    }
+                }
+                arm "(or (= path_control #b011) (= path_control #b111))" {
+                    fork choose-ctrl-left at="update:33" {
+                        arm "(= path_control #b011)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_control #b011)"
+                                return "true"
+                                reg out_flags "#b00"
+                                reg out_test "#b0"
+                            }
+                        }
+                        arm "(= path_control #b111)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_control #b111)"
+                                return "true"
+                                reg out_flags "#b00"
+                                reg out_test "#b0"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-left-ctrl at="update:31" {
+        arm "(or (= path_control #b000) (= path_control #b010) (= path_control #b100) (= path_control #b110))"
+        arm "(or (= path_control #b001) (= path_control #b011) (= path_control #b101) (= path_control #b111))"
+    }
+    join resume-right-ctrl at="update:32"
+    fork choose-right-ctrl at="update:32" {
+        arm "(or (= path_control #b000) (= path_control #b001) (= path_control #b100) (= path_control #b101))"
+        arm "(or (= path_control #b010) (= path_control #b011) (= path_control #b110) (= path_control #b111))"
+    }
+    join resume-ctrl-left at="update:33"
+    fork choose-ctrl-left at="update:33" {
+        arm "(or (= path_control #b000) (= path_control #b001) (= path_control #b010) (= path_control #b011))"
+        arm "(or (= path_control #b100) (= path_control #b101) (= path_control #b110) (= path_control #b111))"
+    }
+    join update-join-end at="update:end"
+    fork choose-left-ctrl at="update:31" {
+        arm "(or (= path_control #b000) (= path_control #b010) (= path_control #b100) (= path_control #b110))"
+        arm "(or (= path_control #b001) (= path_control #b011) (= path_control #b101) (= path_control #b111))"
+    }
+    join resume-right-ctrl at="update:32"
+    fork choose-right-ctrl at="update:32" {
+        arm "(or (= path_control #b000) (= path_control #b001) (= path_control #b100) (= path_control #b101))"
+        arm "(or (= path_control #b010) (= path_control #b011) (= path_control #b110) (= path_control #b111))"
+    }
+    join resume-ctrl-left at="update:33"
+    fork choose-ctrl-left at="update:33" {
+        arm "(or (= path_control #b000) (= path_control #b001) (= path_control #b010) (= path_control #b011))"
+        arm "(or (= path_control #b100) (= path_control #b101) (= path_control #b110) (= path_control #b111))"
+    }
+    join update-join-end at="update:end"
+    fork choose-left-ctrl at="update:31" {
+        arm "(or (= path_control #b000) (= path_control #b010) (= path_control #b100) (= path_control #b110))"
+        arm "(or (= path_control #b001) (= path_control #b011) (= path_control #b101) (= path_control #b111))"
+    }
+    join resume-right-ctrl at="update:32"
+    fork choose-right-ctrl at="update:32" {
+        arm "(or (= path_control #b000) (= path_control #b001) (= path_control #b100) (= path_control #b101))"
+        arm "(or (= path_control #b010) (= path_control #b011) (= path_control #b110) (= path_control #b111))"
+    }
+    join resume-ctrl-left at="update:33"
+    fork choose-ctrl-left at="update:33" {
+        arm "(or (= path_control #b000) (= path_control #b001) (= path_control #b010) (= path_control #b011))"
+        arm "(or (= path_control #b100) (= path_control #b101) (= path_control #b110) (= path_control #b111))"
+    }
+    join update-join-end at="update:end"
+    fork choose-left-ctrl at="update:31" {
+        arm "(or (= path_control #b000) (= path_control #b010) (= path_control #b100) (= path_control #b110))"
+        arm "(or (= path_control #b001) (= path_control #b011) (= path_control #b101) (= path_control #b111))"
+    }
+    join resume-right-ctrl at="update:32"
+    fork choose-right-ctrl at="update:32" {
+        arm "(or (= path_control #b000) (= path_control #b001) (= path_control #b100) (= path_control #b101))"
+        arm "(or (= path_control #b010) (= path_control #b011) (= path_control #b110) (= path_control #b111))"
+    }
+    join resume-ctrl-left at="update:33"
+    fork choose-ctrl-left at="update:33" {
+        arm "(or (= path_control #b000) (= path_control #b001) (= path_control #b010) (= path_control #b011))"
+        arm "(or (= path_control #b100) (= path_control #b101) (= path_control #b110) (= path_control #b111))"
+    }
+    join update-join-end at="update:end"
+    fork choose-left-ctrl at="update:31" {
+        arm "(or (= path_control #b000) (= path_control #b010) (= path_control #b100) (= path_control #b110))"
+        arm "(or (= path_control #b001) (= path_control #b011) (= path_control #b101) (= path_control #b111))"
+    }
+    join resume-right-ctrl at="update:32"
+    fork choose-right-ctrl at="update:32" {
+        arm "(or (= path_control #b000) (= path_control #b001) (= path_control #b100) (= path_control #b101))"
+        arm "(or (= path_control #b010) (= path_control #b011) (= path_control #b110) (= path_control #b111))"
+    }
+    join resume-ctrl-left at="update:33"
+    fork choose-ctrl-left at="update:33" {
+        arm "(or (= path_control #b000) (= path_control #b001) (= path_control #b010) (= path_control #b011))"
+        arm "(or (= path_control #b100) (= path_control #b101) (= path_control #b110) (= path_control #b111))"
+    }
+    join update-join-end at="update:end"
+    fork choose-left-ctrl at="update:31" {
+        arm "(or (= path_control #b000) (= path_control #b010) (= path_control #b100) (= path_control #b110))"
+        arm "(or (= path_control #b001) (= path_control #b011) (= path_control #b101) (= path_control #b111))"
+    }
+    join resume-right-ctrl at="update:32"
+    fork choose-right-ctrl at="update:32" {
+        arm "(or (= path_control #b000) (= path_control #b001) (= path_control #b100) (= path_control #b101))"
+        arm "(or (= path_control #b010) (= path_control #b011) (= path_control #b110) (= path_control #b111))"
+    }
+    join resume-ctrl-left at="update:33"
+    fork choose-ctrl-left at="update:33" {
+        arm "(or (= path_control #b000) (= path_control #b001) (= path_control #b010) (= path_control #b011))"
+        arm "(or (= path_control #b100) (= path_control #b101) (= path_control #b110) (= path_control #b111))"
+    }
+    join update-join-end at="update:end"
+    fork choose-out-test-flags at="prop:44" {
+        arm "(or (= path_control #b000) (= path_control #b001) (= path_control #b100) (= path_control #b110))"
+        arm "(or (= path_control #b010) (= path_control #b011) (= path_control #b101) (= path_control #b111))"
+    }
+    join resume-out-test-flags at="prop:44"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_flags "(ite (or (= path_control #b000) (= path_control #b001)) #b10 (ite (or (= path_control #b010) (= path_control #b011) (= path_control #b101) (= path_control #b111)) #b00 #b01))"
+        reg out_test "(ite (or (= path_control #b000) (= path_control #b001) (= path_control #b100) (= path_control #b110)) #b1 #b0)"
+    }
+}

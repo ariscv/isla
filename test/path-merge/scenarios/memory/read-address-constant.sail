@@ -35,7 +35,7 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
   let _ = store((), 64, 0x0000000000001000, 2, 0xB2A1);
-  let value = if x == 0b0 then 0x00 else
+  let value = if x == 0b0 then 0x00 else // @fork choose-value-x
     load((), 64, 0x0000000000001000, 1);
-  finish(value)
+  finish(value) // @join resume-finish-value
 }

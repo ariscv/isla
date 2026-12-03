@@ -39,11 +39,11 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
   let _ = store((), 64, 0x0000000000001000, 2, 0xB2A1);
-  let value = if x == 0b0 then 0x00 else {
-    let 'width = if y == 0b0 then 1 else 2;
-    let raw = load((), 64, 0x0000000000001000, width);
-    probe_after_operand();
+  let value = if x == 0b0 then 0x00 else { // @fork choose-value-x
+    let 'width = if y == 0b0 then 1 else 2; // @fork choose-width-y @join resume-width-y
+    let raw = load((), 64, 0x0000000000001000, width); // @fork choose-raw-load
+    probe_after_operand(); // @join resume-probe-after-operand
     sail_zero_extend(raw, 16)[7 .. 0]
   };
-  finish(value)
+  finish(value) // @join resume-finish-value
 }

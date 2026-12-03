@@ -1,0 +1,118 @@
+shape shared-fault
+observe out_value dev_time fault_address
+
+mode off {
+    fork choose-check-a at="check:35" {
+        arm "(= path_a #b11)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_a #b11)"
+                return "true"
+                reg out_value "#b01"
+                reg dev_time "#x00000000000000a5"
+                reg fault_address "#x0000000000003000"
+            }
+        }
+        arm "(or (= path_a #b00) (= path_a #b01) (= path_a #b10))" {
+            fork choose-none-a at="write:43" {
+                arm "(= path_a #b10)" {
+                    fork choose-w-b1 at="device:38" {
+                        arm "(= path_w #b0)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(and (= path_a #b10) (= path_w #b0))"
+                                return "true"
+                                reg out_value "#b01"
+                                reg dev_time "#x00000000000000a5"
+                                reg fault_address "#x0000000000003000"
+                            }
+                        }
+                        arm "(= path_w #b1)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(and (= path_a #b10) (= path_w #b1))"
+                                return "true"
+                                reg out_value "#b00"
+                                reg dev_time "#x0000000000000042"
+                                reg fault_address "#xffffffffffffffff"
+                            }
+                        }
+                    }
+                }
+                arm "(or (= path_a #b00) (= path_a #b01))" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(or (= path_a #b00) (= path_a #b01))"
+                        return "true"
+                        reg out_value "#b00"
+                        reg dev_time "#x00000000000000a5"
+                        reg fault_address "#xffffffffffffffff"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-check-a at="check:35" {
+        arm "(= path_a #b11)"
+        arm "(or (= path_a #b00) (= path_a #b01) (= path_a #b10))"
+    }
+    join check-join-end at="check:end"
+    fork choose-some-e at="write:42" {
+        arm "(= path_a #b11)"
+        arm "(or (= path_a #b00) (= path_a #b01) (= path_a #b10))" {
+            fork choose-none-a at="write:43" {
+                arm "(= path_a #b10)" {
+                    fork choose-w-b1 at="device:38" {
+                        arm "(= path_w #b0)"
+                        arm "(= path_w #b1)"
+                    }
+                    join device-join-end at="device:end"
+                }
+                arm "(or (= path_a #b00) (= path_a #b01))"
+            }
+        }
+    }
+    join resume-check-a at="write:41"
+    fork choose-wok-b00 at="prop:55" {
+        arm "(or (and (= path_a #b10) (= path_w #b0)) (= path_a #b11))"
+        arm "(or (or (= path_a #b00) (= path_a #b01)) (and (= path_a #b10) (= path_w #b1)))"
+    }
+    join resume-result-value-write at="prop:54"
+    fork choose-fault-a at="prop:59" {
+        arm "(= path_a #b11)"
+        arm "(or (= path_a #b00) (= path_a #b01) (= path_a #b10))" {
+            fork choose-fault-a-2 at="prop:59" {
+                arm "(= path_a #b10)"
+                arm "(or (= path_a #b00) (= path_a #b01))"
+            }
+            join resume-fault-a at="prop:59"
+        }
+    }
+    join resume-fault-a-2 at="prop:59"
+    fork choose-out-value-fault at="prop:60" {
+        arm "(or (and (= path_a #b10) (= path_w #b0)) (= path_a #b11))"
+        arm "(or (or (= path_a #b00) (= path_a #b01)) (and (= path_a #b10) (= path_w #b1)))"
+    }
+    join resume-out-value-fault at="prop:60"
+    fork choose-fault-address-fault at="prop:61" {
+        arm "(or (and (= path_a #b10) (= path_w #b0)) (= path_a #b11))"
+        arm "(or (or (= path_a #b00) (= path_a #b01)) (and (= path_a #b10) (= path_w #b1)))"
+    }
+    join resume-fault-address-fault at="prop:61"
+    fork choose-dev-time-a at="prop:62" {
+        arm "(= path_a #b10)"
+        arm "(or (= path_a #b00) (= path_a #b01) (= path_a #b11))"
+    }
+    join resume-dev-time-a at="prop:62"
+    fork choose-dev-time-a-2 at="prop:62" {
+        arm "(and (= path_a #b10) (= path_w #b1))"
+        arm "(or (or (= path_a #b00) (= path_a #b01) (= path_a #b11)) (and (= path_a #b10) (= path_w #b0)))"
+    }
+    join resume-dev-time-a-2 at="prop:62"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (or (or (= path_a #b00) (= path_a #b01)) (and (= path_a #b10) (= path_w #b1))) #b00 #b01)"
+        reg dev_time "(ite (or (or (= path_a #b00) (= path_a #b01) (= path_a #b11)) (and (= path_a #b10) (= path_w #b0))) #x00000000000000a5 #x0000000000000042)"
+        reg fault_address "(ite (or (or (= path_a #b00) (= path_a #b01)) (and (= path_a #b10) (= path_w #b1))) #xffffffffffffffff #x0000000000003000)"
+    }
+}

@@ -31,6 +31,6 @@ function write_and_check(v : bits(1), x : bits(1), y : bits(1)) -> bool = {
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
-  let v : bits(1) = if x == 0b0 then y else not_vec(y);
-  write_and_check(v, x, y)
+  let v : bits(1) = if x == 0b0 then y else not_vec(y); // @fork choose-v-x
+  write_and_check(v, x, y) // @join resume-write-and-check-v
 }

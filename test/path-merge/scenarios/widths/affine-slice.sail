@@ -25,7 +25,7 @@ mapping levels : bits(2) <-> {0, 1, 2, 3} = {
 register path_level : bits(2)
 register out_value : bits(4)
 function slice_level(vpn : bits(16), level : range(0, 3)) -> bits(4) =
-  vpn[(level + 1) * 4 - 1 .. level * 4]
+  vpn[(level + 1) * 4 - 1 .. level * 4] // @fork choose-vpn-level @fork choose-vpn-level-2 @join resume-vpn-level @join resume-vpn-level-2
 
 function check_nibble(vpn : bits(16), x : bits(2)) -> bool = {
   let shifted = sail_shiftright(vpn, unsigned(x) * 4);
@@ -34,7 +34,7 @@ function check_nibble(vpn : bits(16), x : bits(2)) -> bool = {
 
 function prop(x : bits(2)) -> bool = {
   path_level = x;
-  let 'level = levels(x);
+  let 'level = levels(x); // @fork choose-level-levels @join resume-level-levels
   let vpn = 0xabcd;
   out_value = slice_level(vpn, level);
   check_nibble(vpn, x)

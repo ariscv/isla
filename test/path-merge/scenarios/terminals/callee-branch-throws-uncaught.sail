@@ -29,7 +29,7 @@ function finish(value : bits(8)) -> bool = {
 union exception = { E : bits(8) }
 
 function maybe(x : bits(1)) -> unit =
-  if x == 0b1 then throw(E(0xE1))
+  if x == 0b1 then throw(E(0xE1)) // @fork choose-x-b1 @leaf finish-x-b1
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;

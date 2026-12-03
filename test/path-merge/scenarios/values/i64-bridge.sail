@@ -33,8 +33,8 @@ function project_integer(v : range(0, 7)) -> bits(3) =
 function prop(x : bits(2), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
-  let v : range(0, 7) = if x == 0b01 then unsigned(y) else if x == 0b00 then 3 else 7;
-  out_value = project_integer(v);
+  let v : range(0, 7) = if x == 0b01 then unsigned(y) else if x == 0b00 then 3 else 7; // @fork choose-v-range @fork choose-v-range-2
+  out_value = project_integer(v); // @join resume-out-value-project-integer
   let hi = x[1 .. 1];
   let lo = x[0 .. 0];
   out_value == (hi @ or_vec(hi, not_vec(lo)) @ or_vec(or_vec(hi, not_vec(lo)), y))

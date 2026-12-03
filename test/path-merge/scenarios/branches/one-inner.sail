@@ -32,10 +32,10 @@ function inner_result(arm : bits(1), value : bits(1)) -> bits(1) = value
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
-  let result_value = if x == 0b0 then 0b0 else {
-    let value = if y == 0b0 then 0b0 else 0b1;
-    inner_result(0b1, value)
+  let result_value = if x == 0b0 then 0b0 else { // @fork choose-result-value-x
+    let value = if y == 0b0 then 0b0 else 0b1; // @fork choose-value-y
+    inner_result(0b1, value) // @join resume-inner-result-b1
   };
-  write_result_value(result_value);
+  write_result_value(result_value); // @join resume-write-result-value-result-value
   out_value == and_vec(x, y)
 }

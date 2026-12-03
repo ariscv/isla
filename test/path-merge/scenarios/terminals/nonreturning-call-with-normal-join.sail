@@ -15,8 +15,7 @@
 //   { input = [3], values = { out_value = "#x00", A = "#xd4" }, accesses = [{ register = "A", operation = "write", data = "#x55" }, { register = "A", operation = "write", data = "#xd4" }], terminal = "exit" },
 // ]
 // join_probes = [
-//   { probe = "finish", off = [[[0]], [[1]], [[2]]], merged = [[[0], [1], [2]]] },
-// ]
+//   { probe = "finish", off = [[[0]], [[1]], [[2]]], merged = [[[0], [1], [2]]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -31,16 +30,16 @@ function finish(value : bits(8)) -> bool = {
   true
 }
 
-function halt() -> bits(8) = exit()
+function halt() -> bits(8) = exit() // @leaf finish-halt-exit
 
 
 function prop(x : bits(2)) -> bool = {
   path_x = x;
   A = 0x55;
   out_value = 0x00;
-  let value : bits(8) = if x == 0b00 then 0xA1 else if x == 0b01 then 0xB2 else if x == 0b10 then 0xC3 else {
+  let value : bits(8) = if x == 0b00 then 0xA1 else if x == 0b01 then 0xB2 else if x == 0b10 then 0xC3 else { // @fork choose-value-x @fork choose-value-x-2 @fork choose-value-x-3
     A = 0xD4;
     halt()
   };
-  finish(value)
+  finish(value) // @join resume-finish-value
 }

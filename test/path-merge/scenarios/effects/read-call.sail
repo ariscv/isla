@@ -34,7 +34,7 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
   R = y;
-  let result_value = if x == 0b0 then getR() else not_vec(R);
-  write_result_value(result_value);
+  let result_value = if x == 0b0 then getR() else not_vec(R); // @fork choose-result-value-x
+  write_result_value(result_value); // @join resume-write-result-value-result-value
   out_value == xor_vec(x, y)
 }

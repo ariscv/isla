@@ -25,8 +25,7 @@
 //   { input = [3, 1, 1], values = { out_value = "#x01", R = "#x00", S = "#x00" }, accesses = [{ register = "R", data = "#x00", operation = "write" }, { register = "S", data = "#x00", operation = "write" }] },
 // ]
 // join_probes = [
-//   { probe = "finish", off = [[[3, 0, 0], [3, 0, 1], [3, 1, 0], [3, 1, 1]], [[0, 0, 0], [2, 0, 0]], [[0, 0, 1], [2, 0, 1]], [[0, 1, 0], [2, 1, 0]], [[0, 1, 1], [2, 1, 1]], [[1, 0, 0]], [[1, 0, 1]], [[1, 1, 0]], [[1, 1, 1]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[3, 0, 0], [3, 0, 1], [3, 1, 0], [3, 1, 1]], [[0, 0, 0], [2, 0, 0]], [[0, 0, 1], [2, 0, 1]], [[0, 1, 0], [2, 1, 0]], [[0, 1, 1], [2, 1, 1]], [[1, 0, 0]], [[1, 0, 1]], [[1, 1, 0]], [[1, 1, 1]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -45,13 +44,13 @@ function finish(value : bits(8)) -> bool = {
 }
 
 function step(x : bits(2), y : bits(1), value : bits(8)) -> bits(8) = {
-  if x == 0b11 then return value;
-  let chosen = if x[0] == bitone then ref R else ref S;
+  if x == 0b11 then return value; // @fork choose-x-b11
+  let chosen = if x[0] == bitone then ref R else ref S; // @fork choose-chosen-x
   (*chosen) = value;
-  let text = bits_str(*chosen);
+  let text = bits_str(*chosen); // @join resume-text-bits-str
   let refs : vector(2, register(bits(8))) = [ref S, ref R];
-  let indexed = *(refs[unsigned(y)]);
-  if text == bits_str(0x01) then xor_vec(indexed, 0x80) else indexed
+  let indexed = *(refs[unsigned(y)]); // @fork choose-indexed-refs @fork choose-indexed-refs-2
+  if text == bits_str(0x01) then xor_vec(indexed, 0x80) else indexed // @fork choose-text-bits-str @join resume-text-bits-str-2
 }
 
 function prop(x : bits(2), y : bits(1), v : bits(1)) -> bool = {

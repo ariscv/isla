@@ -32,9 +32,9 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
   out_value = 0x00;
-  let value = if x == 0b0 then 0xA1 else {
+  let value = if x == 0b0 then 0xA1 else { // @fork choose-value-x
     assert(true);
     0xB2
   };
-  finish(value)
+  finish(value) // @join resume-finish-value
 }

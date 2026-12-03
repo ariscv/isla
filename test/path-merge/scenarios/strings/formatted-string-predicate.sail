@@ -11,8 +11,7 @@
 //   { input = [3], values = { out_value = "#xb2" }, accesses = [] },
 // ]
 // join_probes = [
-//   { probe = "finish", off = [[[1]], [[0], [2], [3]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[1]], [[0], [2], [3]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -29,6 +28,6 @@ function finish(value : bits(8)) -> bool = {
 function prop(x : bits(2)) -> bool = {
   path_x = x;
   let text = bits_str(x);
-  let value = if text == "0b01" then 0xA1 else 0xB2;
-  finish(value)
+  let value = if text == "0b01" then 0xA1 else 0xB2; // @fork choose-value-text
+  finish(value) // @join resume-finish-value
 }

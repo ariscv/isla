@@ -10,8 +10,7 @@
 //   { input = [1], values = { out_value = "#x04" }, accesses = [{ primitive = "cycle_count", args = [] }, { primitive = "cycle_count", args = [] }, { primitive = "cycle_count", args = [] }, { primitive = "cycle_count", args = [] }] },
 // ]
 // join_probes = [
-//   { probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -31,7 +30,7 @@ val ticks = {c: "get_cycle_count"} : unit -> int
 function prop(x : bits(1)) -> bool = {
   path_x = x;
   tick(());
-  if x == 0b1 then { tick(()); tick(()) };
-  tick(());
+  if x == 0b1 then { tick(()); tick(()) }; // @fork choose-x-b1
+  tick(()); // @join resume-tick
   finish(get_slice_int(8, ticks(()), 0))
 }

@@ -18,7 +18,7 @@ default Order dec
 $include <prelude.sail>
 
 function pick(x : bits(1)) -> bits(1) = {
-  if x == 0b0 then return 0b0;
+  if x == 0b0 then return 0b0; // @fork choose-x-b0
   0b1
 }
 

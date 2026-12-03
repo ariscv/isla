@@ -281,12 +281,12 @@ function constrain_independent() -> bits(8) = {
   scratch
 }
 
-function check_result(x : bits(8)) -> bool = out_value == (if x == 0x12 then 0x01 else 0x02)
+function check_result(x : bits(8)) -> bool = out_value == (if x == 0x12 then 0x01 else 0x02) // @fork choose-check-result-x @join resume-check-result-x
 
 function prop(x : bits(8)) -> bool = {
   path_x = x;
   let scratch = constrain_independent();
   assume(x != 0xff);
-  out_value = if x == 0x12 then 0x01 else 0x02;
+  out_value = if x == 0x12 then 0x01 else 0x02; // @fork choose-out-value-x @join resume-out-value-x
   check_result(x) & (scratch != 0x00)
 }

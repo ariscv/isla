@@ -25,8 +25,8 @@ function probe_join_caller() -> unit = ()
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  if x == 0b0 then X = 0b01 else X = 0b11;
-  probe_join_caller();
+  if x == 0b0 then X = 0b01 else X = 0b11; // @fork choose-x-b0
+  probe_join_caller(); // @join resume-probe-join-caller
   out_value = X;
   out_value == (x @ 0b1)
 }

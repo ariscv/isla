@@ -26,7 +26,7 @@ function write_and_check(value : bits(1), x : bits(1)) -> bool = {
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let label = if x == 0b0 then "zero" else "one";
-  let value : bits(1) = if label == "zero" then 0b0 else 0b1;
-  write_and_check(value, x)
+  let label = if x == 0b0 then "zero" else "one"; // @fork choose-label-x
+  let value : bits(1) = if label == "zero" then 0b0 else 0b1; // @fork choose-value-label @join resume-value-label
+  write_and_check(value, x) // @join resume-write-and-check-value
 }

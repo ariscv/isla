@@ -35,11 +35,11 @@ function probe_after_operand() -> unit = ()
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
-  let value = if x == 0b0 then 0xA1 else {
-    let 'n = 12 + unsigned(y);
+  let value = if x == 0b0 then 0xA1 else { // @fork choose-value-x
+    let 'n = 12 + unsigned(y); // @join resume-n-unsigned
     let text = bits_str(sail_zeros(n));
     probe_after_operand();
-    if text == bits_str(0x000) then 0xB2 else 0xC3
+    if text == bits_str(0x000) then 0xB2 else 0xC3 // @fork choose-text-bits-str
   };
-  finish(value)
+  finish(value) // @join resume-finish-value
 }

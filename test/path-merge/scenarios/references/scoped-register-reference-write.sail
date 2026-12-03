@@ -13,8 +13,7 @@
 //   { input = [1, 1], values = { out_value = "#x01", R = "#x00", S = "#x01" }, accesses = [{ register = "R", operation = "write", data = "#x00" }, { register = "S", operation = "write", data = "#x00" }, { register = "S", operation = "write", data = "#x01" }] },
 // ]
 // join_probes = [
-//   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0], [1, 1]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0], [1, 1]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -37,12 +36,12 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   R = 0x00;
   S = 0x00;
   let value : bits(8) = sail_zero_extend(y, 8);
-  if x == 0b0 then {
+  if x == 0b0 then { // @fork choose-x-b0
     let reference = ref R;
     (*reference) = value
   } else {
     let reference = ref S;
     (*reference) = value
   };
-  finish(value)
+  finish(value) // @join resume-finish-value
 }

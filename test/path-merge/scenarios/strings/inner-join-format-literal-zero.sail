@@ -31,10 +31,10 @@ function finish(value : bits(8)) -> bool = {
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
-  let value = if x == 0b0 then {
-    let r = if y == 0b0 then 0x11 else 0x22;
-    let text = bits_str(0b0);
+  let value = if x == 0b0 then { // @fork choose-value-x
+    let r = if y == 0b0 then 0x11 else 0x22; // @fork choose-r-y
+    let text = bits_str(0b0); // @join resume-text-bits-str
     if text == bits_str(0b0) then r else 0xFF
   } else 0x33;
-  finish(value)
+  finish(value) // @join resume-finish-value
 }

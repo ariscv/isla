@@ -18,8 +18,7 @@
 // ]
 // join_probes = [
 //   { probe = "finish", off = [[[0, 0], [0, 1], [1, 0], [1, 1]], [[2, 0], [2, 1]], [[3, 0], [3, 1]]], merged = [["*"]] },
-//   { probe = "probe_join_fallthrough", off = [[[0, 1], [1, 0], [1, 1], [0, 0]], [[2, 0], [2, 1]]], merged = [[[0, 0], [0, 1], [1, 0], [1, 1], [2, 0], [2, 1]]] },
-// ]
+//   { probe = "probe_join_fallthrough", off = [[[0, 1], [1, 0], [1, 1], [0, 0]], [[2, 0], [2, 1]]], merged = [[[0, 0], [0, 1], [1, 0], [1, 1], [2, 0], [2, 1]]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -38,13 +37,13 @@ function finish(value : bits(8)) -> bool = {
 function probe_join_fallthrough() -> unit = ()
 
 function pick(x : bits(2), y : bits(1)) -> bits(8) = {
-  if x[1] == bitone then {
-    if x[0] == bitone then return 0x33;
+  if x[1] == bitone then { // @fork choose-x
+    if x[0] == bitone then return 0x33; // @fork choose-x-x33
     A = 0x22
   } else {
     A = 0x11
   };
-  probe_join_fallthrough();
+  probe_join_fallthrough(); // @join resume-probe-join-fallthrough
   sail_zero_extend(y, 8)
 }
 

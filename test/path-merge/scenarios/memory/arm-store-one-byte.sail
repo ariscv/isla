@@ -28,7 +28,7 @@ val store = {c: "platform_write_mem"} : forall 'n, 'n in {0, 1, 2}. (unit, int, 
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  if x == 0b0 then { let _ = store((), 64, 0x0000000000001000, 1, 0xA1); () }
+  if x == 0b0 then { let _ = store((), 64, 0x0000000000001000, 1, 0xA1); () } // @fork choose-x-b0
   else { let _ = store((), 64, 0x0000000000001000, 1, 0xB2); () };
-  finish(sail_zero_extend(x, 8))
+  finish(sail_zero_extend(x, 8)) // @join resume-finish-sail-zero-extend
 }

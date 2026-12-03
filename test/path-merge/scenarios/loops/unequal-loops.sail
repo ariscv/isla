@@ -31,11 +31,11 @@ function right_step(b : bits(1)) -> bits(1) = not_vec(b)
 function prop(x : bits(1)) -> bool = {
   path_x = x;
   var b = 0b0;
-  if x == 0b0 then {
+  if x == 0b0 then { // @fork choose-x-b0
     foreach (i from 0 to 0) { b = left_step(b) }
   } else {
     foreach (i from 0 to 1) { b = right_step(b) }
   };
-  write_result_value(b);
+  write_result_value(b); // @join resume-write-result-value-b
   out_value == not_vec(x)
 }

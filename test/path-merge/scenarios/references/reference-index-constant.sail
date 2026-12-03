@@ -35,9 +35,9 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   R = 0xA1;
   S = 0xB2;
   let refs : vector(2, register(bits(8))) = [ref S, ref R];
-  let value = if x == 0b0 then 0xC3 else {
+  let value = if x == 0b0 then 0xC3 else { // @fork choose-value-x
     let chosen = refs[0];
     *chosen
   };
-  finish(value)
+  finish(value) // @join resume-finish-value
 }

@@ -1,0 +1,59 @@
+shape nested-early-return
+observe out_value A
+
+mode off {
+    fork choose-x at="pick:40" {
+        arm "(or (= path_x #b00) (= path_x #b01))" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(or (= path_x #b00) (= path_x #b01))"
+                return "true"
+                reg out_value "(ite (= path_y #b0) #x00 #x01)"
+                reg A "#x11"
+            }
+        }
+        arm "(or (= path_x #b10) (= path_x #b11))" {
+            fork choose-x-x33 at="pick:41" {
+                arm "(= path_x #b10)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_x #b10)"
+                        return "true"
+                        reg out_value "(ite (= path_y #b0) #x00 #x01)"
+                        reg A "#x22"
+                    }
+                }
+                arm "(= path_x #b11)" {
+                    ret pick-ret-1 at="pick:#1" {
+                        leaf done at="prop:end" kind="normal" {
+                            guard "(= path_x #b11)"
+                            return "true"
+                            reg out_value "#x33"
+                            reg A "#x55"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-x at="pick:40" {
+        arm "(or (= path_x #b00) (= path_x #b01))"
+        arm "(or (= path_x #b10) (= path_x #b11))" {
+            fork choose-x-x33 at="pick:41" {
+                arm "(= path_x #b10)"
+                arm "(= path_x #b11)" {
+                    ret pick-ret-1 at="pick:#1"
+                }
+            }
+        }
+    }
+    join resume-probe-join-fallthrough at="pick:46"
+    join pick-join-end at="pick:end"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (and (or (= path_x #b00) (= path_x #b01) (= path_x #b10)) (= path_y #b0)) #x00 (ite (and (or (= path_x #b00) (= path_x #b01) (= path_x #b10)) (= path_y #b1)) #x01 #x33))"
+        reg A "(ite (or (= path_x #b00) (= path_x #b01)) #x11 (ite (= path_x #b10) #x22 #x55))"
+    }
+}

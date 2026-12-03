@@ -537,9 +537,9 @@ function finish_value(value : bits(16)) -> bits(16) = value
 function prop(mode : bits(1), byte : bits(8)) -> bool = {
   path_mode = mode;
   path_byte = byte;
-  let 'size = if mode == 0b0 then 1 else 2;
-  let data = load((), 64, 0x0000000000001000, size);
-  out_value = finish_value(sail_zero_extend(data, 16));
+  let 'size = if mode == 0b0 then 1 else 2; // @fork choose-size-mode @join resume-size-mode
+  let data = load((), 64, 0x0000000000001000, size); // @fork choose-data-load
+  out_value = finish_value(sail_zero_extend(data, 16)); // @join resume-out-value-finish-value
   assume(out_value == (0x00 @ byte));
   out_value == (0x00 @ byte)
 }

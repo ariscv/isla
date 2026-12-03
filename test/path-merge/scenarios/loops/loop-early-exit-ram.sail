@@ -31,7 +31,7 @@ register out_value : bits(2)
 function walk(x : bits(3)) -> bits(2) = {
   foreach (i from 0 to 2) {
     let _ = store((), 64, 0x0000000000004000 + get_slice_int(64, i, 0), 1, get_slice_int(8, i, 0));
-    if x[i] == bitone then return get_slice_int(2, i, 0)
+    if x[i] == bitone then return get_slice_int(2, i, 0) // @fork choose-x-i
   };
   0b11
 }

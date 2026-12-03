@@ -1,0 +1,131 @@
+shape symbolic-store-or-device
+observe out_value dev_reg
+
+mode off {
+    fork choose-m-b00 at="width_of:34" {
+        arm "(= path_mode #b00)" {
+            fork choose-d-b1 at="prop:45" {
+                arm "(= path_dev #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_mode #b00) (= path_dev #b0))"
+                        return "true"
+                        reg out_value "#b0"
+                        reg dev_reg "#xa5"
+                    }
+                }
+                arm "(= path_dev #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= path_mode #b00) (= path_dev #b1))"
+                        return "true"
+                        reg out_value "#b1"
+                        reg dev_reg "#x78"
+                    }
+                }
+            }
+        }
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
+            fork choose-m-b00-2 at="width_of:34" {
+                arm "(= path_mode #b01)" {
+                    fork choose-d-b1 at="prop:45" {
+                        arm "(= path_dev #b0)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(and (= path_mode #b01) (= path_dev #b0))"
+                                return "true"
+                                reg out_value "#b0"
+                                reg dev_reg "#xa5"
+                            }
+                        }
+                        arm "(= path_dev #b1)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(and (= path_mode #b01) (= path_dev #b1))"
+                                return "true"
+                                reg out_value "#b1"
+                                reg dev_reg "#x78"
+                            }
+                        }
+                    }
+                }
+                arm "(or (= path_mode #b10) (= path_mode #b11))" {
+                    fork choose-d-b1 at="prop:45" {
+                        arm "(= path_dev #b0)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(and (or (= path_mode #b10) (= path_mode #b11)) (= path_dev #b0))"
+                                return "true"
+                                reg out_value "#b0"
+                                reg dev_reg "#xa5"
+                            }
+                        }
+                        arm "(= path_dev #b1)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(and (or (= path_mode #b10) (= path_mode #b11)) (= path_dev #b1))"
+                                return "true"
+                                reg out_value "#b1"
+                                reg dev_reg "#x78"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-m-b00 at="width_of:34" {
+        arm "(= path_mode #b00)"
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
+            fork choose-m-b00-2 at="width_of:34" {
+                arm "(= path_mode #b01)"
+                arm "(or (= path_mode #b10) (= path_mode #b11))"
+            }
+        }
+    }
+    join width-of-join-end at="width_of:end"
+    fork choose-w-width-of at="prop:43" {
+        arm "(= path_mode #b00)"
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
+            fork choose-w-width-of at="prop:43" {
+                arm "(= path_mode #b01)"
+                arm "(or (= path_mode #b10) (= path_mode #b11))"
+            }
+        }
+    }
+    join resume-w-width-of at="prop:43"
+    fork choose-data-x12345678 at="prop:44" {
+        arm "(= path_mode #b00)"
+        arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
+            fork choose-data-x12345678 at="prop:44" {
+                arm "(= path_mode #b01)"
+                arm "(or (= path_mode #b10) (= path_mode #b11))"
+            }
+        }
+    }
+    join resume-data-x12345678 at="prop:44"
+    fork choose-d-b1 at="prop:45" {
+        arm "(= path_dev #b0)" {
+            fork choose-store-x0000000000001000 at="prop:49" {
+                arm "(= path_mode #b00)"
+                arm "(or (= path_mode #b01) (= path_mode #b10) (= path_mode #b11))" {
+                    fork choose-store-x0000000000001000 at="prop:49" {
+                        arm "(= path_mode #b01)"
+                        arm "(or (= path_mode #b10) (= path_mode #b11))"
+                    }
+                }
+            }
+            join resume-store-x0000000000001000 at="prop:49"
+        }
+        arm "(= path_dev #b1)"
+    }
+    join resume-check-result-d at="prop:52"
+    fork choose-out-value-d at="check_result:37" {
+        arm "(= path_dev #b0)"
+        arm "(= path_dev #b1)"
+    }
+    join resume-out-value-d at="check_result:37"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_dev #b0) #b0 #b1)"
+        reg dev_reg "(ite (= path_dev #b0) #xa5 #x78)"
+    }
+}

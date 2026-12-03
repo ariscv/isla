@@ -37,8 +37,8 @@ function prop(i : bits(2), arm : bits(1)) -> bool = {
   path_arm = arm;
   var slots : vector(4, bits(1)) = [0b0, 0b0, 0b0, 0b0];
   slots[unsigned(i)] = 0b1;
-  if arm == 0b0 then { slots[unsigned(i)] = 0b0 } else { () };
-  saved = slots;
+  if arm == 0b0 then { slots[unsigned(i)] = 0b0 } else { () }; // @fork choose-arm-b0
+  saved = slots; // @join resume-saved-slots
   saved_bits = pack_saved(saved);
   out_value = saved[unsigned(i)];
   out_value == arm

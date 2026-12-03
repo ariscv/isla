@@ -26,18 +26,18 @@ function check_result(m : bits(2)) -> bool = {
 }
 
 function round_level(i : range(0, 1), start : range(1, 2)) -> range(0, 2) =
-  start + i - 1
+  start + i - 1 // @fork choose-start-i @join resume-start-i
 
 function prop(m : bits(2)) -> bool = {
   path_mode = m;
-  let 'start = if m[0 .. 0] == 0b0 then 1 else 2;
-  let 'stride = if m[1 .. 1] == 0b0 then 2 else 3;
+  let 'start = if m[0 .. 0] == 0b0 then 1 else 2; // @fork choose-start-m @join resume-start-m
+  let 'stride = if m[1 .. 1] == 0b0 then 2 else 3; // @fork choose-stride-m @join resume-stride-m
   let data : vector(8, string) = ["clear", "set", "clear", "set", "clear", "set", "set", "clear"];
   out_value = 0b00;
   foreach (i from 1 downto 0) {
     let 'level = round_level(i, start);
-    let bit = if data[level * stride + 1] == "set" then 0b1 else 0b0;
-    out_value = out_value[0 .. 0] @ bit;
+    let bit = if data[level * stride + 1] == "set" then 0b1 else 0b0; // @fork choose-bit-data @fork choose-bit-data-2 @fork choose-bit-data-3 @join resume-bit-data @join resume-bit-data-2
+    out_value = out_value[0 .. 0] @ bit; // @join resume-out-value-out-value
   };
   check_result(m)
 }

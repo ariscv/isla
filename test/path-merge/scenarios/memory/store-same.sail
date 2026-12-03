@@ -26,14 +26,14 @@ function probe_join_caller() -> unit = ()
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  if x == 0b0 then {
+  if x == 0b0 then { // @fork choose-x-b0
     let _ = store((), 64, 0x0000000000001000, 1, 0xA1);
     ()
   } else {
     let _ = store((), 64, 0x0000000000001000, 1, 0xB2);
     ()
   };
-  probe_join_caller();
+  probe_join_caller(); // @join resume-probe-join-caller
   out_value = x;
   true
 }

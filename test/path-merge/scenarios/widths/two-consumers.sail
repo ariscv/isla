@@ -28,17 +28,17 @@ register path_mode : bits(2)
 register wide : bool
 register out_value : bits(1)
 val slice_address : forall 'w, 'w in {32, 39, 48, 57}. (int('w), bits(64)) -> bits('w)
-function slice_address(w, addr) = addr[w - 1 .. 0]
+function slice_address(w, addr) = addr[w - 1 .. 0] // @fork choose-slice-address-w @fork choose-slice-address-w-2 @join resume-slice-address-w @join resume-slice-address-w-2
 
 function sign_bit(s : bits(64)) -> bits(1) =
   s[63 .. 63]
 
 function prop(m : bits(2)) -> bool = {
   path_mode = m;
-  let 'w = mode_width(m);
+  let 'w = mode_width(m); // @fork choose-w-mode-width @join resume-w-mode-width
   let addr = 0x0000800080000000;
   let s : bits(64) = sail_sign_extend(slice_address(w, addr), 64);
   out_value = sign_bit(s);
-  wide = w >= 48;
+  wide = w >= 48; // @fork choose-wide-w @join resume-wide-w
   (out_value == not_vec(m[0 .. 0])) & (wide == (m[1 .. 1] == 0b1))
 }

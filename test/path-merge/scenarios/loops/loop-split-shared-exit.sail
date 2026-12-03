@@ -37,14 +37,14 @@ function probe_join_loop_exit() -> unit = ()
 function walk(x : bits(2)) -> bits(8) = {
   let addr = 0x0000000000009a00;
   let _ = store((), 64, addr, 1, 0x10);
-  let 'n = if x[0] == bitzero then 1 else 2;
-  let order = segment_order('n);
+  let 'n = if x[0] == bitzero then 1 else 2; // @fork choose-n-x @join resume-n-x
+  let order = segment_order('n); // @fork choose-order-segment-order @fork choose-order-segment-order-2 @join resume-order-segment-order
   var i : int = order.first;
   var done : bool = false;
   var data : bits(8) = 0x10;
-  repeat {
+  repeat { // @join resume-repeat
     let translated = load((), 64, addr, 1);
-    if x[1] == bitone then return 0xff;
+    if x[1] == bitone then return 0xff; // @fork choose-x-xff
     data = translated + 0x01;
     let _ = store((), 64, addr, 1, data);
     if i == order.last then done = true else i = i + order.step

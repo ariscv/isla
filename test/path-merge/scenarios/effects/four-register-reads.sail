@@ -31,18 +31,18 @@ register path_z : bits(1)
 register out_value : bits(1)
 
 function project_label(label : string) -> bits(2) =
-  if label == "a" then 0b00 else if label == "b" then 0b01 else if label == "c" then 0b10 else 0b11
+  if label == "a" then 0b00 else if label == "b" then 0b01 else if label == "c" then 0b10 else 0b11 // @fork choose-label-a @fork choose-label-a-2 @fork choose-label-a-3
 
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
   var label : string = "";
-  let data = if x == 0b0 then {
-    if y == 0b0 then { let b = R; label = "a"; b } else { let b = R; label = "b"; b }
+  let data = if x == 0b0 then { // @fork choose-data-x
+    if y == 0b0 then { let b = R; label = "a"; b } else { let b = R; label = "b"; b } // @fork choose-y-b0
   } else {
-    if y == 0b0 then { let b = R; label = "c"; b } else { let b = R; label = "d"; b }
+    if y == 0b0 then { let b = R; label = "c"; b } else { let b = R; label = "d"; b } // @fork choose-y-b0-2
   };
-  path_z = data;
+  path_z = data; // @join resume-path-z-data
   out_value = data;
   let tag = project_label(label);
   tag == (x @ y)

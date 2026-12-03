@@ -17,7 +17,7 @@ default Order dec
 $include <prelude.sail>
 
 union exception = { Stop : unit }
-function maybe(x : bits(1)) -> bits(1) = if x == 0b1 then throw(Stop()) else 0b0
+function maybe(x : bits(1)) -> bits(1) = if x == 0b1 then throw(Stop()) else 0b0 // @fork choose-maybe-x @throw raise-maybe-x
 
 register path_x : bits(1)
 register out_value : bits(1)
@@ -26,7 +26,7 @@ function write_result_value(value : bits(1)) -> unit = { out_value = value }
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let result_value : bits(1) = try { maybe(x) } catch { Stop() => 0b1 };
+  let result_value : bits(1) = try { maybe(x) } catch { Stop() => 0b1 }; // @join resume-result-value-try
   write_result_value(result_value);
   out_value == x
 }

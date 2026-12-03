@@ -1,0 +1,39 @@
+shape reassigned-loop-control
+observe out_value
+
+mode off {
+    fork choose-remaining-count at="count_rounds:36" {
+        arm "(= path_x #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b0)"
+                return "true"
+                reg out_value "#b11"
+            }
+        }
+        arm "(= path_x #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b1)"
+                return "true"
+                reg out_value "#b10"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-remaining-count at="count_rounds:36" {
+        arm "(= path_x #b0)"
+        arm "(= path_x #b1)"
+    }
+    join resume-remaining-count at="count_rounds:36"
+    fork count-rounds-fork-1 at="count_rounds:#1" {
+        arm "(= path_x #b0)"
+        arm "(= path_x #b1)"
+    }
+    join resume-while-remaining at="count_rounds:34"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_x #b0) #b11 #b10)"
+    }
+}

@@ -29,6 +29,6 @@ val ticks = {c: "get_cycle_count"} : unit -> int
 function prop(x : bits(1)) -> bool = {
   path_x = x;
   tick(());
-  let prefix : bits(8) = if x == 0b0 then 0x10 else 0x20;
-  finish(prefix | get_slice_int(8, ticks(()), 0))
+  let prefix : bits(8) = if x == 0b0 then 0x10 else 0x20; // @fork choose-prefix-x
+  finish(prefix | get_slice_int(8, ticks(()), 0)) // @join resume-finish-prefix
 }

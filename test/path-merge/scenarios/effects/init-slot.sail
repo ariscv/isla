@@ -29,6 +29,6 @@ function write_and_check(x : bits(1)) -> bool = {
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  if x == 0b0 then R = 0b1;
-  write_and_check(x)
+  if x == 0b0 then R = 0b1; // @fork choose-x-b0
+  write_and_check(x) // @join resume-write-and-check-x
 }

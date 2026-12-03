@@ -25,8 +25,7 @@
 // ]
 // join_probes = [
 //   { probe = "finish", off = [[[1], [3], [5], [7], [9], [11], [13], [15]], [[2], [6], [10], [14]], [[4], [12]], [[8]], [[0]]], merged = [["*"]] },
-//   { probe = "probe_join_loop_fallthrough", off = [[[0]]], merged = [[[0]]] },
-// ]
+//   { probe = "probe_join_loop_fallthrough", off = [[[0]]], merged = [[[0]]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -44,7 +43,7 @@ function probe_join_loop_fallthrough() -> unit = ()
 
 function find(v : bits(4)) -> bits(8) = {
   foreach (i from 0 to 3) {
-    if v[i] == bitone then return get_slice_int(8, i, 0)
+    if v[i] == bitone then return get_slice_int(8, i, 0) // @fork choose-v-i
   };
   probe_join_loop_fallthrough();
   0x07

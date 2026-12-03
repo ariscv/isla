@@ -32,8 +32,8 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   path_y = y;
   out_value = 0x00;
   var i : int = 0;
-  while i < unsigned(x) do {
-    if y == 0b1 then exit();
+  while i < unsigned(x) do { // @fork choose-while-i
+    if y == 0b1 then exit(); // @fork choose-y-b1 @leaf finish-y-b1
     i = i + 1
   };
   finish(get_slice_int(8, i, 0))

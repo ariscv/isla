@@ -30,9 +30,9 @@ register handled : bits(8)
 
 function dispatch(x : bits(2)) -> bits(8) = {
   let _ = store((), 64, 0x0000000000006000, 1, 0x60);
-  if x == 0b01 then return 0x11;
-  if x == 0b10 then throw(E(0xE2));
-  if x == 0b11 then throw(F(0xF3));
+  if x == 0b01 then return 0x11; // @fork choose-x-b01
+  if x == 0b10 then throw(E(0xE2)); // @fork choose-x-b10 @throw raise-x-b10
+  if x == 0b11 then throw(F(0xF3)); // @fork choose-x-b11 @leaf finish-x-b11 @throw raise-x-b11
   0x10
 }
 
@@ -43,7 +43,7 @@ function probe_join_dispatch_return() -> unit = ()
 function probe_join_handler() -> unit = ()
 
 function catch_e(x : bits(2)) -> unit =
-  try {
+  try { // @join resume-try
     let value = wrapper(x);
     probe_join_dispatch_return();
     out_value = value
@@ -57,7 +57,7 @@ function catch_e(x : bits(2)) -> unit =
   }
 
 function check_result(x : bits(2), value : bits(8)) -> bool =
-  value == (if x == 0b00 then 0x10 else if x == 0b01 then 0x11 else 0xE2)
+  value == (if x == 0b00 then 0x10 else if x == 0b01 then 0x11 else 0xE2) // @fork choose-value-x @fork choose-value-x-2 @join resume-value-x
 
 function prop(x : bits(2)) -> bool = {
   path_x = x;

@@ -31,8 +31,8 @@ function prop(x : bits(1), flags : bits(1)) -> bool = {
   path_flags = flags;
   let updated = or_vec(x, flags);
   let changed = x != updated;
-  let joined = if changed then 0x34 else 0x12;
-  probe_join_caller();
+  let joined = if changed then 0x34 else 0x12; // @fork choose-joined-changed
+  probe_join_caller(); // @join resume-probe-join-caller
   out_value = joined;
   true
 }

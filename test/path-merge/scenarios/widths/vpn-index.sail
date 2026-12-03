@@ -25,7 +25,7 @@ mapping mode_width : bits(2) <-> {32, 39, 48, 57} = {
 register path_mode : bits(2)
 register out_value : bits(10)
 val slice_vpn : forall 'n, 'n in {9, 10}. (int('n), bits(32)) -> bits('n)
-function slice_vpn(n, vpn) = vpn[2 * n - 1 .. n]
+function slice_vpn(n, vpn) = vpn[2 * n - 1 .. n] // @fork choose-slice-vpn-n @fork choose-slice-vpn-n-2 @fork choose-slice-vpn-n-3 @fork choose-slice-vpn-n-4 @join resume-slice-vpn-n @join resume-slice-vpn-n-2 @join resume-slice-vpn-n-3 @join resume-slice-vpn-n-4
 
 function check_result(m : bits(2)) -> bool = {
   let table = sail_shiftright(0x015e015e015e02af, 16 * unsigned(m));
@@ -35,7 +35,7 @@ function check_result(m : bits(2)) -> bool = {
 function prop(m : bits(2)) -> bool = {
   path_mode = m;
   let w = mode_width(m);
-  let 'n = if w == 32 then 10 else 9;
+  let 'n = if w == 32 then 10 else 9; // @fork choose-n-w @fork choose-n-w-2 @fork choose-n-w-3 @join resume-n-w @join resume-n-w-2 @join resume-n-w-3
   let vpn = 0x000abc00;
   out_value = sail_zero_extend(slice_vpn(n, vpn), 10);
   check_result(m)

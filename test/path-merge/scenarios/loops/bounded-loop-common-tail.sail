@@ -32,7 +32,7 @@ function prop(n : bits(2)) -> bool = {
   path_n = n;
   let 'count = unsigned(n);
   var i : bits(2) = 0b00;
-  while unsigned(i) < count do {
+  while unsigned(i) < count do { // @fork choose-while-unsigned @join resume-while-unsigned
     let _ = store((), 64, 0x0000000000005000 + sail_zero_extend(i, 64), 1, 0x51);
     i = i + 0b01
   };

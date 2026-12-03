@@ -1,0 +1,78 @@
+shape loop-early-exit-late-write
+observe out_value
+
+mode off {
+    fork choose-x-i at="walk:36" {
+        arm "(or (= path_x #b000) (= path_x #b010) (= path_x #b100) (= path_x #b110))" {
+            fork choose-x-i at="walk:36" {
+                arm "(or (= path_x #b000) (= path_x #b100))" {
+                    fork choose-x-i at="walk:36" {
+                        arm "(= path_x #b000)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_x #b000)"
+                                return "true"
+                                reg out_value "#b11"
+                            }
+                        }
+                        arm "(= path_x #b100)" {
+                            ret walk-ret-1 at="walk:#1" {
+                                leaf done at="prop:end" kind="normal" {
+                                    guard "(= path_x #b100)"
+                                    return "true"
+                                    reg out_value "#b10"
+                                }
+                            }
+                        }
+                    }
+                }
+                arm "(or (= path_x #b010) (= path_x #b110))" {
+                    ret walk-ret-1 at="walk:#1" {
+                        leaf done at="prop:end" kind="normal" {
+                            guard "(or (= path_x #b010) (= path_x #b110))"
+                            return "true"
+                            reg out_value "#b01"
+                        }
+                    }
+                }
+            }
+        }
+        arm "(or (= path_x #b001) (= path_x #b011) (= path_x #b101) (= path_x #b111))" {
+            ret walk-ret-1 at="walk:#1" {
+                leaf done at="prop:end" kind="normal" {
+                    guard "(or (= path_x #b001) (= path_x #b011) (= path_x #b101) (= path_x #b111))"
+                    return "true"
+                    reg out_value "#b00"
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-x-i at="walk:36" {
+        arm "(or (= path_x #b000) (= path_x #b010) (= path_x #b100) (= path_x #b110))" {
+            fork choose-x-i at="walk:36" {
+                arm "(or (= path_x #b000) (= path_x #b100))" {
+                    fork choose-x-i at="walk:36" {
+                        arm "(= path_x #b000)"
+                        arm "(= path_x #b100)" {
+                            ret walk-ret-1 at="walk:#1"
+                        }
+                    }
+                }
+                arm "(or (= path_x #b010) (= path_x #b110))" {
+                    ret walk-ret-1 at="walk:#1"
+                }
+            }
+        }
+        arm "(or (= path_x #b001) (= path_x #b011) (= path_x #b101) (= path_x #b111))" {
+            ret walk-ret-1 at="walk:#1"
+        }
+    }
+    join walk-join-end at="walk:end"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_x #b000) #b11 (ite (or (= path_x #b001) (= path_x #b011) (= path_x #b101) (= path_x #b111)) #b00 (ite (or (= path_x #b010) (= path_x #b110)) #b01 #b10)))"
+    }
+}

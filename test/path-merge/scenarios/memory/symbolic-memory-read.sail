@@ -31,8 +31,8 @@ function prop(x : bits(1)) -> bool = {
   assume(byte[7 .. 1] == 0b0000000);
   path_x = x;
   path_mem = byte[0 .. 0];
-  let high = if x == 0b0 then 0b0 else 0b1;
-  probe_join_caller();
+  let high = if x == 0b0 then 0b0 else 0b1; // @fork choose-high-x
+  probe_join_caller(); // @join resume-probe-join-caller
   out_value = high @ byte[0 .. 0];
   out_value == (x @ path_mem)
 }

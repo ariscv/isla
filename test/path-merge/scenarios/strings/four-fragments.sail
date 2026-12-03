@@ -23,19 +23,19 @@ register path_y : bits(1)
 register out_value : bits(2)
 
 function project_label(high : bits(1), label : string) -> bits(2) =
-  high @ (if label == "left" then 0b0 else 0b1)
+  high @ (if label == "left" then 0b0 else 0b1) // @fork choose-high-label @join resume-high-label
 
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
   var label : string = "init";
-  let high : bits(1) = if x == 0b0 then {
-    label = if y == 0b0 then "left" else "right";
+  let high : bits(1) = if x == 0b0 then { // @fork choose-high-x
+    label = if y == 0b0 then "left" else "right"; // @fork choose-label-y @join resume-label-y
     0b0
   } else {
-    label = if y == 0b0 then "left" else "right";
+    label = if y == 0b0 then "left" else "right"; // @fork choose-label-y-2 @join resume-label-y-2
     0b1
   };
-  out_value = project_label(high, label);
+  out_value = project_label(high, label); // @join resume-out-value-project-label
   out_value == (x @ y)
 }

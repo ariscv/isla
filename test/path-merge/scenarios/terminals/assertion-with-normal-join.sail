@@ -20,8 +20,7 @@
 //   { input = [3, 1], values = { out_value = "#x13", A = "#x55" }, accesses = [{ register = "A", operation = "write", data = "#x55" }] },
 // ]
 // join_probes = [
-//   { probe = "finish", off = [[[0, 1]], [[1, 0], [1, 1], [2, 0], [2, 1], [3, 0], [3, 1]]], merged = [[[0, 1], [1, 0], [1, 1], [2, 0], [2, 1], [3, 0], [3, 1]]] },
-// ]
+//   { probe = "finish", off = [[[0, 1]], [[1, 0], [1, 1], [2, 0], [2, 1], [3, 0], [3, 1]]], merged = [[[0, 1], [1, 0], [1, 1], [2, 0], [2, 1], [3, 0], [3, 1]]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -42,12 +41,12 @@ function prop(x : bits(2), y : bits(1)) -> bool = {
   path_y = y;
   A = 0x55;
   out_value = 0x00;
-  let value : bits(8) = if x == 0b00 then {
+  let value : bits(8) = if x == 0b00 then { // @fork choose-value-x
     A = 0xA1;
-    assert(y != 0b0);
+    assert(y != 0b0); // @fork choose-y-b0 @leaf finish-y-b0
     sail_zero_extend(y, 8)
   } else {
     0x10 + sail_zero_extend(x, 8)
   };
-  finish(value)
+  finish(value) // @join resume-finish-value
 }

@@ -33,6 +33,6 @@ function observe(p : payload) -> bits(8) =
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let value : payload = if x == 0b0 then P(0x12) else P(0x0034);
-  finish(observe(value))
+  let value : payload = if x == 0b0 then P(0x12) else P(0x0034); // @fork choose-value-payload
+  finish(observe(value)) // @join resume-finish-observe
 }

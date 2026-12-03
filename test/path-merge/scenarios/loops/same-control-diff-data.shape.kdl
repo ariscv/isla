@@ -1,0 +1,66 @@
+shape same-control-diff-data
+observe out_value
+
+mode off {
+    fork choose-v-sel at="prop:38" {
+        arm "(= path_sel #b00)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_sel #b00)"
+                return "true"
+                reg out_value "#x11"
+            }
+        }
+        arm "(or (= path_sel #b01) (= path_sel #b10) (= path_sel #b11))" {
+            fork choose-v-sel-2 at="prop:38" {
+                arm "(= path_sel #b01)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= path_sel #b01)"
+                        return "true"
+                        reg out_value "#x22"
+                    }
+                }
+                arm "(or (= path_sel #b10) (= path_sel #b11))" {
+                    fork choose-v-sel-3 at="prop:38" {
+                        arm "(= path_sel #b10)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_sel #b10)"
+                                return "true"
+                                reg out_value "#x44"
+                            }
+                        }
+                        arm "(= path_sel #b11)" {
+                            leaf done at="prop:end" kind="normal" {
+                                guard "(= path_sel #b11)"
+                                return "true"
+                                reg out_value "#x88"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-v-sel at="prop:38" {
+        arm "(= path_sel #b00)"
+        arm "(or (= path_sel #b01) (= path_sel #b10) (= path_sel #b11))" {
+            fork choose-v-sel-2 at="prop:38" {
+                arm "(= path_sel #b01)"
+                arm "(or (= path_sel #b10) (= path_sel #b11))" {
+                    fork choose-v-sel-3 at="prop:38" {
+                        arm "(= path_sel #b10)"
+                        arm "(= path_sel #b11)"
+                    }
+                }
+            }
+        }
+    }
+    join resume-v-sel at="prop:38"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_sel #b00) #x11 (ite (= path_sel #b01) #x22 (ite (= path_sel #b10) #x44 #x88)))"
+    }
+}

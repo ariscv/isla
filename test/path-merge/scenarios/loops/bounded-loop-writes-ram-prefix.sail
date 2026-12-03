@@ -17,8 +17,7 @@
 //   { input = [3, 1], values = { out_value = "#xa1a1a1" }, accesses = [{ operation = "write", address = "0x1000", bytes = 3, data = "0x332211" }, { operation = "write", address = "0x1000", bytes = 1, data = "0xa1" }, { operation = "write", address = "0x1001", bytes = 1, data = "0xa1" }, { operation = "write", address = "0x1002", bytes = 1, data = "0xa1" }, { operation = "read", address = "0x1000", bytes = 3, data = "0xa1a1a1" }] },
 // ]
 // join_probes = [
-//   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0], [1, 1]], [[2, 0], [2, 1]], [[3, 0], [3, 1]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0], [1, 1]], [[2, 0], [2, 1]], [[3, 0], [3, 1]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -33,7 +32,7 @@ val load = {c: "platform_read_mem"} : (unit, int, bits(64), int) -> bits(24)
 
 function write_prefix(n : bits(2), value : bits(8)) -> unit = {
   foreach (i from 0 to 3) {
-    if i == unsigned(n) then return ();
+    if i == unsigned(n) then return (); // @fork choose-i-unsigned
     let _ = store((), 64, 0x0000000000001000 + get_slice_int(64, i, 0), 1, value);
     ()
   }

@@ -22,15 +22,15 @@ type packet = { 'n, 'n in {32, 64}. bits('n) }
 union response = { Ok : packet, Err : unit }
 
 function respond(x : bits(2)) -> response =
-  if x == 0b11 then Err(())
-  else if x == 0b00 then Ok(0x00000005)
+  if x == 0b11 then Err(()) // @fork choose-x-b11
+  else if x == 0b00 then Ok(0x00000005) // @fork choose-x-b00
   else Ok(0x0000000000000007)
 
 register path_x : bits(2)
 register out_value : bool
 
 function is_ok(v : response) -> bool =
-  match v { Ok(_) => true, Err(_) => false }
+  match v { Ok(_) => true, Err(_) => false } // @fork choose-v-ok @join resume-v-ok
 
 function prop(x : bits(2)) -> bool = {
   path_x = x;

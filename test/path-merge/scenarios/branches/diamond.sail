@@ -27,7 +27,7 @@ function probe_join_taken_arm() -> unit = ()
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let v = if x == 0b0 then { probe_join_taken_arm(); 0b1 } else 0b0;
-  write_result_value(v);
+  let v = if x == 0b0 then { probe_join_taken_arm(); 0b1 } else 0b0; // @fork choose-v-x
+  write_result_value(v); // @join resume-write-result-value-v
   out_value == x
 }

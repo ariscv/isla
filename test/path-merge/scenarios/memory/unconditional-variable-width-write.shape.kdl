@@ -1,0 +1,44 @@
+shape unconditional-variable-width-write
+observe out_value
+
+mode off {
+    fork choose-size-mode at="prop:28" {
+        arm "(= path_mode #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_mode #b0)"
+                return "true"
+                reg out_value "#b0"
+            }
+        }
+        arm "(= path_mode #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_mode #b1)"
+                return "true"
+                reg out_value "#b1"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-size-mode at="prop:28" {
+        arm "(= path_mode #b0)"
+        arm "(= path_mode #b1)"
+    }
+    join resume-size-mode at="prop:28"
+    fork choose-data-xabcd at="prop:29" {
+        arm "(= path_mode #b0)"
+        arm "(= path_mode #b1)"
+    }
+    join resume-data-xabcd at="prop:29"
+    fork choose-store-x0000000000001000 at="prop:30" {
+        arm "(= path_mode #b0)"
+        arm "(= path_mode #b1)"
+    }
+    join resume-store-x0000000000001000 at="prop:30"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_mode #b0) #b0 #b1)"
+    }
+}

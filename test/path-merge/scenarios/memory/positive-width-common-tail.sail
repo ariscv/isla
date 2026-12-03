@@ -31,8 +31,8 @@ function width_tail(value : bits(16)) -> bits(16) = {
 function prop(mode : bits(1)) -> bool = {
   path_mode = mode;
   let _ = store_pair((), 64, 0x0000000000007000, 2, 0x1234);
-  let 'width = if mode == 0b0 then 1 else 2;
-  let raw = load((), 64, 0x0000000000007000, width);
-  out_value = width_tail(sail_zero_extend(raw, 16));
-  out_value == (if mode == 0b0 then 0x0034 else 0x1234)
+  let 'width = if mode == 0b0 then 1 else 2; // @fork choose-width-mode @join resume-width-mode
+  let raw = load((), 64, 0x0000000000007000, width); // @fork choose-raw-load
+  out_value = width_tail(sail_zero_extend(raw, 16)); // @join resume-out-value-width-tail
+  out_value == (if mode == 0b0 then 0x0034 else 0x1234) // @fork choose-out-value-mode @join resume-out-value-mode
 }

@@ -1,6 +1,0 @@
-(declare-const path_a (_ BitVec 2))
-(declare-const path_w (_ BitVec 1))
-(= ((_ extract 1 1) path_a) #b0)
-(and (= path_a #b10) (= path_w #b0))
-(and (= path_a #b10) (= path_w #b1))
-(= path_a #b11)

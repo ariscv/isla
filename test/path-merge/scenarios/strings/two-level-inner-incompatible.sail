@@ -33,14 +33,14 @@ function prop(a : bits(1), z : bits(1)) -> bool = {
   path_z = z;
   var label : string = "init";
   var r : bits(1) = 0b0;
-  if a == 0b0 then {
+  if a == 0b0 then { // @fork choose-a-b0
     // 内层区域：两臂写不同字符串，在汇合点不兼容。
-    if z == 0b0 then { label = "p"; r = 0b0 } else { label = "q"; r = 0b1 }
+    if z == 0b0 then { label = "p"; r = 0b0 } else { label = "q"; r = 0b1 } // @fork choose-z-b0
   } else {
     label = "p";
     r = 0b1
   };
-  out_value = encode_label(r, label);
-  let expected : bits(2) = if a == 0b0 then (if z == 0b0 then 0b00 else 0b11) else 0b10;
-  out_value == expected
+  out_value = encode_label(r, label); // @join resume-out-value-encode-label
+  let expected : bits(2) = if a == 0b0 then (if z == 0b0 then 0b00 else 0b11) else 0b10; // @fork choose-expected-a @fork choose-expected-a-2
+  out_value == expected // @join resume-out-value-expected
 }

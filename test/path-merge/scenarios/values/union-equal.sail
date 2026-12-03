@@ -29,6 +29,6 @@ function write_and_check(v : U) -> bool = {
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let v : U = if x == 0b0 then P(0b1) else P(0b1);
-  write_and_check(v)
+  let v : U = if x == 0b0 then P(0b1) else P(0b1); // @fork choose-v-u
+  write_and_check(v) // @join resume-write-and-check-v
 }

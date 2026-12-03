@@ -11,8 +11,7 @@
 // ]
 // join_probes = [
 //   { probe = "observe", off = [[[0]], [[1]]], merged = [["*"]] },
-//   { probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[0]], [[1]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -35,6 +34,6 @@ function finish(value : bits(16)) -> bool = {
 
 function prop(x : bits(1)) -> bool = {
   path_x = x;
-  let selected : payload = if x == 0b0 then P(0x12) else P(0x0034);
-  finish(observe(selected))
+  let selected : payload = if x == 0b0 then P(0x12) else P(0x0034); // @fork choose-selected-payload
+  finish(observe(selected)) // @join resume-finish-observe
 }

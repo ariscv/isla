@@ -14,8 +14,7 @@
 // ]
 // join_probes = [
 //   { probe = "finish", off = [[[0, 0], [0, 1]], [[1, 0], [1, 1]]], merged = [["*"]] },
-//   { probe = "probe_join_fallthrough", off = [[[1, 0], [1, 1]]], merged = [[[1, 0], [1, 1]]] },
-// ]
+//   { probe = "probe_join_fallthrough", off = [[[1, 0], [1, 1]]], merged = [[[1, 0], [1, 1]]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -35,7 +34,7 @@ function probe_join_fallthrough() -> unit = ()
 
 function pick(x : bits(1), y : bits(1)) -> bits(8) = {
   let value : bits(8) = sail_zero_extend(y, 8);
-  if x == 0b0 then {
+  if x == 0b0 then { // @fork choose-x-b0
     A = 0x11;
     return 0xA1
   } else {

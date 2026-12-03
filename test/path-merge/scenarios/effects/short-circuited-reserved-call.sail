@@ -22,7 +22,7 @@ register path_x : bits(1)
 register out_value : bits(1)
 
 function do_write(res : bool, x : bits(1)) -> bits(1) =
-  if x == 0b0 then {
+  if x == 0b0 then { // @fork choose-x-b0
     if res & not_bool(reserved(0x0000000000001000)) then 0b0 else 0b1
   } else 0b0
 

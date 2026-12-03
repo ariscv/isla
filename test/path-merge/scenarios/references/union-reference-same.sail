@@ -34,6 +34,6 @@ function prop(x : bits(1)) -> bool = {
   path_x = x;
   R = 0xA1;
   S = 0xB2;
-  let chosen : payload = if x == 0b0 then P(ref R) else P(ref R);
-  finish(observe(chosen))
+  let chosen : payload = if x == 0b0 then P(ref R) else P(ref R); // @fork choose-chosen-payload
+  finish(observe(chosen)) // @join resume-finish-observe
 }

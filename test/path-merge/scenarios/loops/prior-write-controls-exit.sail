@@ -33,11 +33,11 @@ function walk_memory(x : bits(2)) -> bits(2) = {
   foreach (i from 0 to 2) {
     if i > 0 then {
       let previous = load((), 64, base + get_slice_int(64, i - 1, 0), 1);
-      if previous == 0x01 then return get_slice_int(2, i, 0)
+      if previous == 0x01 then return get_slice_int(2, i, 0) // @fork choose-previous-x01
     };
     let value = if i == 0 then x[0] else if i == 1 then x[1] else bitzero;
-    let byte : bits(8) = if value == bitone then 0x01 else 0x00;
-    let _ = store((), 64, base + get_slice_int(64, i, 0), 1, byte);
+    let byte : bits(8) = if value == bitone then 0x01 else 0x00; // @fork choose-byte-value
+    let _ = store((), 64, base + get_slice_int(64, i, 0), 1, byte); // @join resume-store-base
     ()
   };
   probe_join_loop_exit();

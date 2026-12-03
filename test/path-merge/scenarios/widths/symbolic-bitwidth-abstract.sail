@@ -30,8 +30,8 @@ function probe_join_after_abstract() -> unit = ()
 function level_mask_vpn(level : bits(2)) -> bits(45) = {
   let shift = unsigned(level) * 9;
   let levelMask = sail_ones(shift);
-  audit_observe(levelMask);
-  probe_join_after_abstract();
+  audit_observe(levelMask); // @fork choose-audit-observe-levelmask
+  probe_join_after_abstract(); // @join resume-probe-join-after-abstract
   let vpn : bits(45) = sail_ones(45);
   vpn & not_vec(sail_zero_extend(levelMask, 45))
 }

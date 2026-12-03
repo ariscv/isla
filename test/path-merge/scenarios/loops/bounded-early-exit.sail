@@ -31,7 +31,7 @@ function probe_join_loop_fallthrough() -> unit = ()
 
 function walk(x : bits(3)) -> bits(2) = {
   foreach (level from 0 to 2) {
-    if x[level] == bitone then return get_slice_int(2, level, 0)
+    if x[level] == bitone then return get_slice_int(2, level, 0) // @fork choose-x-level
   };
   probe_join_loop_fallthrough();
   0b11

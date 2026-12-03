@@ -26,7 +26,7 @@ function write_result_value(value : bits(2)) -> unit = { out_value = value }
 
 function prop(x : bits(2)) -> bool = {
   path_x = x;
-  let result_value : bits(2) = match x { 0b00 => 0b11, 0b01 => 0b10, _ => x };
+  let result_value : bits(2) = match x { 0b00 => 0b11, 0b01 => 0b10, _ => x }; // @fork choose-result-value-x @fork choose-result-value-x-2 @join resume-result-value-x
   write_result_value(result_value);
   out_value == xor_vec(x, not_vec(x[1 .. 1]) @ not_vec(x[1 .. 1]))
 }

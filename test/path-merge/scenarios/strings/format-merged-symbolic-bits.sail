@@ -17,8 +17,7 @@
 // ]
 // join_probes = [
 //   { probe = "probe_before_format", off = [[[0, 0], [0, 1], [0, 2], [0, 3]], [[1, 0], [1, 1], [1, 2], [1, 3]]], merged = [["*"]] },
-//   { probe = "finish", off = [[[0, 0], [0, 1], [0, 2], [0, 3]], [[1, 0], [1, 1], [1, 2], [1, 3]]], merged = [["*"]] },
-// ]
+//   { probe = "finish", off = [[[0, 0], [0, 1], [0, 2], [0, 3]], [[1, 0], [1, 1], [1, 2], [1, 3]]], merged = [["*"]] }, ]
 // finite_merge = true
 // ---
 default Order dec
@@ -40,8 +39,8 @@ function probe_before_format() -> unit = ()
 function prop(choose : bits(1), x : bits(2)) -> bool = {
   path_choose = choose;
   path_x = x;
-  let value = if choose == 0b0 then 0b00 else x;
-  probe_before_format();
+  let value = if choose == 0b0 then 0b00 else x; // @fork choose-value-choose
+  probe_before_format(); // @join resume-probe-before-format
   let text = bits_str(value);
   finish(value, text == bits_str(0b01))
 }

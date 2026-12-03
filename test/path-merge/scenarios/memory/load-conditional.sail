@@ -30,14 +30,14 @@ function probe_join_caller() -> unit = ()
 function prop(x : bits(1), y : bits(1)) -> bool = {
   path_x = x;
   path_y = y;
-  let v = if x == 0b1 then {
+  let v = if x == 0b1 then { // @fork choose-v-x
     let b = load((), 64, 0x0000000000001000, 1);
     assume(b == (0b0000000 @ y));
     b
   } else {
     0x00
   };
-  probe_join_caller();
+  probe_join_caller(); // @join resume-probe-join-caller
   out_value = v[0 .. 0];
   out_value == and_vec(x, y)
 }

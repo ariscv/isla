@@ -1,0 +1,39 @@
+shape concrete-diff-string
+observe out_value
+
+mode off {
+    fork choose-label-x at="prop:29" {
+        arm "(= path_x #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b0)"
+                return "true"
+                reg out_value "#b0"
+            }
+        }
+        arm "(= path_x #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= path_x #b1)"
+                return "true"
+                reg out_value "#b1"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-label-x at="prop:29" {
+        arm "(= path_x #b0)"
+        arm "(= path_x #b1)"
+    }
+    join resume-value-label at="prop:30"
+    fork choose-value-label at="prop:30" {
+        arm "(= path_x #b0)"
+        arm "(= path_x #b1)"
+    }
+    join resume-write-and-check-value at="prop:31"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (= path_x #b0) #b0 #b1)"
+    }
+}

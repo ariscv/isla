@@ -45,15 +45,15 @@ function prop(index : bits(1), value : bits(2), check : bits(1)) -> bool = {
   path_value = value;
   path_check = check;
   slots = [0b00, 0b00];
-  if value != 0b10 then { slots[0] = value } else { () };
-  let other = xor_vec(value, 0b01);
-  if other != 0b10 then { slots[1] = other } else { () };
-  let chosen = slots[unsigned(index)];
+  if value != 0b10 then { slots[0] = value } else { () }; // @fork choose-value-b10
+  let other = xor_vec(value, 0b01); // @join resume-other-xor-vec
+  if other != 0b10 then { slots[1] = other } else { () }; // @fork choose-other-b10
+  let chosen = slots[unsigned(index)]; // @join resume-chosen-slots
   out_value = chosen;
-  if check == 0b1 then {
-    let invalid = (chosen[1] == bitone) & (chosen[0] == bitzero);
+  if check == 0b1 then { // @fork choose-check-b1
+    let invalid = (chosen[1] == bitone) & (chosen[0] == bitzero); // @fork choose-invalid-chosen @join resume-invalid-chosen
     if invalid then assert(false) else ()
   } else { () };
-  probe_join_caller();
+  probe_join_caller(); // @join resume-probe-join-caller
   true
 }

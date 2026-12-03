@@ -33,8 +33,8 @@ function prop(x : bits(1), y : bits(1)) -> bool = {
   path_y = y;
   R = y;
   S = not_vec(y);
-  let joined = if x == 0b0 then R else S;
-  probe_join_caller();
+  let joined = if x == 0b0 then R else S; // @fork choose-joined-x
+  probe_join_caller(); // @join resume-probe-join-caller
   out_value = joined;
   out_value == xor_vec(x, y)
 }
