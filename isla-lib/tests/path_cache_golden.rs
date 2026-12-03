@@ -116,6 +116,7 @@ fn fixture() -> (SharedState<'static, B64>, Vec<Path>) {
     let records = [(10, None, "root"), (20, Some(10), "then"), (30, Some(10), "else")]
         .into_iter()
         .map(|(id, parent, arm)| RegionMergeRecord {
+            control_node: None,
             record_id: id,
             parent_record: parent,
             arm,

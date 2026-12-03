@@ -60,6 +60,7 @@ use crate::timeout::PathTimeoutDiagnostic;
 use crate::zencode;
 
 pub(crate) mod concrete_values;
+mod control_observation;
 mod execution_limits;
 mod frame;
 mod merge_history;
@@ -81,6 +82,7 @@ mod symbolic_length;
 mod task;
 
 use crate::register::RegisterBindings;
+pub use control_observation::ControlNode;
 #[cfg(test)]
 use execution_limits::ExecutionLimitPathState;
 use execution_limits::{BranchSample, ExecutionLimitDecision, ExecutionLimitHandler, ExecutionLimitReason};
@@ -2682,6 +2684,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 return Ok(Run::Dead);
             }
         }
+        frame.observe_control_step();
         match &frame.instrs[frame.pc] {
             Instr::Decl(v, ty, _) => {
                 if let Some(access) = &mut cost::make_mut(&mut frame.local_state).speculative_access {

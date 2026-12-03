@@ -31,6 +31,7 @@ fn guarded_memory_write_roundtrips_in_both_cache_encodings_and_judge() {
     };
     solver.add_event(write.clone());
     let record = RegionMergeRecord {
+        control_node: None,
         record_id: 0,
         parent_record: None,
         arm: "root",

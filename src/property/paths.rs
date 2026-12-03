@@ -1,6 +1,7 @@
 //! property 的路径计数与诊断。性质判定沿用执行器的原收集器。
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,11 +20,15 @@ use isla_lib::source_loc::SourceLoc;
 use isla_lib::zencode;
 use serde::Serialize;
 
+#[path = "control_trace.rs"]
+mod control_trace;
+
 pub fn add_options(opts: &mut getopts::Options) {
     opts.optflag("", "path-merging", "启用区域路径合并，策略从 -C 读取");
     opts.optopt("", "expect-paths", "要求可满足的完成路径数恰好为指定值", "<N>");
     opts.optflag("", "print-paths", "打印完成路径数、守卫与返回值");
     opts.optopt("", "dump-paths", "将完成路径的守卫、返回值和合并记录数写入 JSON", "<文件>");
+    opts.optflag("", "dump-paths-jsonl", "以 JSONL 导出场景路径和控制边");
     opts.optopt("", "dump-assertions", "将失败断言的守卫和观测寄存器写入 JSON", "<文件>");
     opts.optflag("", "reverse-region-ready", "逆转同一分叉片段的就绪顺序");
     opts.optflag("", "observe-assertion-failures", "将可达断言失败导出为独立场景终态");
@@ -39,6 +44,7 @@ pub struct PathOptions {
     expected: Option<usize>,
     print: bool,
     dump: Option<PathBuf>,
+    dump_jsonl: bool,
     dump_assertions: Option<PathBuf>,
     scenario_observations: bool,
     sequential_ram: bool,
@@ -57,6 +63,10 @@ impl PathOptions {
         let dump = matches.opt_str("dump-paths").map(PathBuf::from);
         let dump_assertions = matches.opt_str("dump-assertions").map(PathBuf::from);
         let scenario_observations = matches.opt_present("scenario-observations");
+        let dump_jsonl = matches.opt_present("dump-paths-jsonl");
+        if dump_jsonl && !scenario_observations {
+            return Err("--dump-paths-jsonl 需要 --scenario-observations".into());
+        }
         let join_probes = matches.opt_strs("join-probe");
         if !join_probes.is_empty() && !scenario_observations {
             return Err("--join-probe 需要 --scenario-observations".into());
@@ -83,6 +93,7 @@ impl PathOptions {
                 .map_err(|error| format!("--expect-paths 需要非负整数：{error}"))?,
             print: matches.opt_present("print-paths"),
             dump,
+            dump_jsonl,
             dump_assertions,
             scenario_observations,
             sequential_ram: matches.opt_present("sequential-ram"),
@@ -103,6 +114,9 @@ impl PathOptions {
         frame: &mut LocalFrame<'ir, B>,
         state: &'task TaskState<B>,
     ) -> Task<'ir, 'task, B> {
+        if self.dump_jsonl {
+            frame.enable_control_observation();
+        }
         let id = TaskId::fresh();
         if self.sequential_ram {
             let context = Context::new(Config::new());
@@ -207,9 +221,18 @@ impl PathOptions {
             eprintln!("至少一条路径未完成或求解失败");
         }
         if let Some(file) = &self.dump {
-            let result = File::create(file)
-                .map_err(serde_json::Error::io)
-                .and_then(|file| serde_json::to_writer_pretty(file, &*paths));
+            let result = File::create(file).map_err(serde_json::Error::io).and_then(|file| {
+                let mut writer = BufWriter::new(file);
+                if self.dump_jsonl {
+                    for path in paths.iter() {
+                        serde_json::to_writer(&mut writer, path)?;
+                        writer.write_all(b"\n").map_err(serde_json::Error::io)?;
+                    }
+                } else {
+                    serde_json::to_writer_pretty(&mut writer, &*paths)?;
+                }
+                writer.flush().map_err(serde_json::Error::io)
+            });
             if let Err(error) = result {
                 eprintln!("无法写入路径 JSON {}：{error}", file.display());
                 return 3;
@@ -241,6 +264,8 @@ struct PathSummary {
     guard_smtlib: String,
     return_value: String,
     merge_records: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control_events: Option<Vec<control_trace::ControlEvent>>,
     register_writes: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     register_values: Option<BTreeMap<String, String>>,
@@ -392,6 +417,9 @@ fn path_summary<B: BV>(
             _ => None,
         })
         .collect();
+    let control_events = control_trace::collect(frame, shared, |selector| {
+        value_expression(&Val::Symbolic(selector), solver, shared, &mut observed)
+    });
     let mut memory_events = scenario_observations.then(Vec::new);
     let mut memory_event_guards = scenario_observations.then(Vec::new);
     let mut register_reads = scenario_observations.then(Vec::new);
@@ -571,6 +599,7 @@ fn path_summary<B: BV>(
         guard_smtlib: String::from_utf8(guard).unwrap(),
         return_value,
         merge_records: frame.region_merge_records().len(),
+        control_events,
         register_writes,
         register_values,
         register_initialized,
@@ -701,4 +730,106 @@ fn collect_path<'ir, B: BV>(
     }
     // 收集器求解返回值的否定式。保存原守卫后再交给它。
     executor::all_unsat_collector(tid, task_id, result, shared, solver, &collected.passed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isla_lib::bitvector::b64::B64;
+    use isla_lib::executor::ExecutionLimits;
+    use isla_lib::ir::{Def, Exp, IRTypeInfo, Instr, Loc, Symtab, Ty, RETURN};
+
+    fn check_diamond_path_events(enabled: bool) {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let mut symtab = Symtab::new();
+        symtab.set_files(vec!["diamond.sail"]);
+        let prop = symtab.intern("zprop");
+        let input = symtab.intern("zx");
+        let selected = symtab.intern("zselected");
+        let at = |line| SourceLoc::new(0, line, 1, line, 2);
+        let defs = [
+            Def::Val(prop, vec![Ty::Bool], Ty::Bool),
+            Def::Fn(
+                prop,
+                vec![input],
+                vec![
+                    Instr::Decl(selected, Ty::Bool, at(10)),
+                    Instr::Jump(Exp::Id(input), 4, at(11)),
+                    Instr::Copy(Loc::Id(selected), Exp::Bool(false), at(12)),
+                    Instr::Goto(5),
+                    Instr::Copy(Loc::Id(selected), Exp::Bool(true), at(13)),
+                    Instr::Copy(Loc::Id(RETURN), Exp::Id(selected), at(14)),
+                    Instr::End,
+                ],
+            ),
+        ];
+        let shared = SharedState::<B64>::new(
+            symtab,
+            &defs,
+            IRTypeInfo::new(&defs),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let (args, ret, instructions) = &shared.functions[&prop];
+        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+        let mut frame = LocalFrame::new(prop, args, ret, None, instructions);
+        frame.enable_control_observation();
+        let collected = PathResults {
+            passed: AtomicBool::new(true),
+            incomplete: AtomicBool::new(false),
+            paths: Mutex::new(Vec::new()),
+            assertions: None,
+            scenario_observations: true,
+            observe_assertion_failures: false,
+            observe_uncaught_exceptions: false,
+        };
+        executor::start_single(frame.task(TaskId::fresh(), &state), &shared, &collected, &collect_path);
+        let paths = collected.paths.into_inner().unwrap();
+        assert_eq!(paths.len(), if enabled { 1 } else { 2 });
+        let mut targets = Vec::new();
+        for path in paths {
+            let json = serde_json::to_value(&path).unwrap();
+            let native = json["control_events"].as_array().unwrap();
+            assert_eq!(native.first().unwrap()["kind"], "entry");
+            assert_eq!(native.last().unwrap()["kind"], "end");
+            let branches: Vec<_> = native.iter().filter(|event| event["kind"] == "jump").collect();
+            assert_eq!(branches.len(), 1);
+            assert_eq!(branches[0]["function"], "prop");
+            assert_eq!(branches[0]["location"]["line1"], 11);
+            let joins: Vec<_> = native.iter().filter(|event| event["kind"] == "join").collect();
+            if enabled {
+                assert_eq!(joins.len(), 1);
+                assert_eq!(joins[0]["pc"], 5);
+                assert_eq!(joins[0]["location"]["line1"], 14);
+                let parents = joins[0]["parents"].as_array().unwrap();
+                assert!(parents.iter().all(serde_json::Value::is_u64));
+                assert_ne!(parents[0], parents[1]);
+                let selector = joins[0]["choose_left"].as_str().unwrap();
+                assert!(path.guard_smtlib.contains(selector));
+            } else {
+                assert!(joins.is_empty());
+                targets.push(
+                    native.iter().find(|event| event["pc"] == 2 || event["pc"] == 4).unwrap()["pc"].as_u64().unwrap(),
+                );
+            }
+        }
+        if !enabled {
+            targets.sort_unstable();
+            assert_eq!(targets, vec![2, 4]);
+        }
+    }
+
+    #[test]
+    fn diamond_path_events_off() {
+        check_diamond_path_events(false);
+    }
+
+    #[test]
+    fn diamond_path_events_merged() {
+        check_diamond_path_events(true);
+    }
 }

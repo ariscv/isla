@@ -3072,6 +3072,7 @@ fn merge_enumeration_coupled_slices_caps_and_failure_result() {
     solver.add(Def::Assert(Not(Box::new(Var(condition)))));
     let mut frame = make_frame(vec![Instr::End]);
     frame.region_merge_records.push(RegionMergeRecord {
+        control_node: None,
         record_id: 0,
         parent_record: None,
         arm: "root",
@@ -3185,6 +3186,7 @@ fn merge_enumeration_extract_of_derived_symbol() {
     let guard = solver.define_const(Eq(Box::new(Var(slice)), Box::new(smtlib::bits64(0, 2))), info());
     let mut frame = make_frame(vec![Instr::End]);
     frame.region_merge_records.push(RegionMergeRecord {
+        control_node: None,
         record_id: 0,
         parent_record: None,
         arm: "root",
@@ -3234,6 +3236,7 @@ fn merge_enumeration_深守卫与记录倒序不依赖保存点栈深度() {
     let mut frame = make_frame(vec![Instr::End]);
     for id in (0..70).rev() {
         frame.region_merge_records.push(RegionMergeRecord {
+            control_node: None,
             record_id: id,
             parent_record: if id == 0 { None } else { Some(id - 1) },
             arm: if id == 0 { "root" } else { "then" },
@@ -3285,6 +3288,7 @@ fn merge_enumeration_单路径16384类且每类只消费一次模型() {
     for id in 0..14 {
         let condition = solver.declare_const(smtlib::Ty::Bool, info());
         frame.region_merge_records.push(RegionMergeRecord {
+            control_node: None,
             record_id: id,
             parent_record: None,
             arm: "root",
@@ -3342,6 +3346,7 @@ fn merge_enumeration_多分区耦合守卫规范编号与计数() {
     for id in 0..5 {
         let condition = solver.declare_const(smtlib::Ty::Bool, info());
         frame.region_merge_records.push(RegionMergeRecord {
+            control_node: None,
             record_id: id,
             parent_record: None,
             arm: "root",
@@ -4474,6 +4479,7 @@ fn merge_enumeration_class_cap_1_完整代表跨线程逐字节一致且取规�
                 solver.declare_const(smtlib::Ty::Bool, info())
             };
             frame.region_merge_records.push(RegionMergeRecord {
+                control_node: None,
                 record_id: id,
                 parent_record: None,
                 arm: "root",
@@ -4583,6 +4589,7 @@ fn merge_enumeration_stride_只消费dfs序号倍数且预算不变() {
             .define_const(Eq(Box::new(Extract(0, 0, Box::new(Var(input)))), Box::new(smtlib::bits64(0, 1))), info());
         let mut frame = make_frame(vec![Instr::End]);
         frame.region_merge_records.push(RegionMergeRecord {
+            control_node: None,
             record_id: 0,
             parent_record: None,
             arm: "root",
@@ -4775,6 +4782,7 @@ fn merge_enumeration_budget_256组合及多线程守卫规范编号() {
         solver.define_const(Eq(Box::new(Extract(7, 0, Box::new(Var(input)))), Box::new(smtlib::bits64(0, 8))), info());
     let mut frame = make_frame(vec![Instr::End]);
     frame.region_merge_records.push(RegionMergeRecord {
+        control_node: None,
         record_id: 0,
         parent_record: None,
         arm: "root",
@@ -4858,6 +4866,7 @@ fn merge_enumeration_budget_路径上限恰好落在类末仍标记后续类截�
     );
     let mut frame = make_frame(vec![Instr::End]);
     frame.region_merge_records.push(RegionMergeRecord {
+        control_node: None,
         record_id: 0,
         parent_record: None,
         arm: "root",

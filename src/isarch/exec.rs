@@ -3387,6 +3387,7 @@ mod tests {
             loc,
         );
         let records = vec![RegionMergeRecord {
+            control_node: None,
             record_id: 7,
             parent_record: None,
             arm: "root",

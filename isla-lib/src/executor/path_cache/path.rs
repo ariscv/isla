@@ -144,6 +144,7 @@ impl<B> From<Record<B>> for crate::executor::RegionMergeRecord<B> {
         };
         Self {
             record_id: value.record_id.try_into().expect("缓存记录编号越界"),
+            control_node: None,
             parent_record: value.parent_record.map(|i| i.try_into().expect("缓存父记录编号越界")),
             arm: match value.arm {
                 Arm::Root | Arm::ProjectedRoot => "root",

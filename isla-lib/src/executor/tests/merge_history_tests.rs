@@ -2,6 +2,7 @@
 use super::*;
 pub(super) fn record(id: usize) -> RegionMergeRecord<B64> {
     RegionMergeRecord {
+        control_node: None,
         record_id: id,
         parent_record: None,
         arm: "root",

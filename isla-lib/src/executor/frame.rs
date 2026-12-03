@@ -164,6 +164,7 @@ pub fn backtrace_string<'ir>(backtrace: &[(Name, usize)], symtab: &Symtab<'ir>) 
 /// is being symbolically executed.
 #[derive(Clone)]
 pub struct Frame<'ir, B> {
+    pub(super) control_observation: Option<super::control_observation::ControlObservation>,
     // ATTENTION git-block: 不要恢复旧字段 branch_conditions。
     // 分支约束已经作为 SMT Assert 保存在 solver 的 trace/checkpoint 中；Frame 只保存执行状态。
     // 若在 Frame 中再缓存一份条件，fork、事务回滚和 checkpoint 恢复时可能出现两份约束不一致。
@@ -216,6 +217,7 @@ pub struct Frame<'ir, B> {
 
 pub fn unfreeze_frame<'ir, B: BV>(frame: &Frame<'ir, B>) -> LocalFrame<'ir, B> {
     LocalFrame {
+        control_observation: frame.control_observation.clone(),
         path_timing: PathTiming::from_snapshot(frame.path_time_totals),
         path_account: frame.path_account.clone(),
         path_smt_stats: frame.path_smt_stats.clone(),
@@ -254,6 +256,7 @@ pub fn unfreeze_frame<'ir, B: BV>(frame: &Frame<'ir, B>) -> LocalFrame<'ir, B> {
 /// executing thread. It is turned into an immutable `Frame` when the
 /// control flow forks on a choice, which can be shared by threads.
 pub struct LocalFrame<'ir, B> {
+    pub(super) control_observation: Option<super::control_observation::ControlObservation>,
     pub(super) path_timing: PathTiming,
     pub(super) path_smt_stats: SmtCallStats,
     pub(super) path_account: Option<Arc<path_account::Totals>>,
@@ -317,6 +320,7 @@ impl<'ir, B: Clone> Clone for LocalFrame<'ir, B> {
         }
 
         Self {
+            control_observation: self.control_observation.clone(),
             path_timing: self.path_timing.clone(),
             path_account: self.path_account.clone(),
             path_smt_stats: self.path_smt_stats.clone(),
@@ -362,6 +366,7 @@ pub fn freeze_frame<'ir, B: BV>(frame: &LocalFrame<'ir, B>) -> Frame<'ir, B> {
         (frame.path_timing.fork_snapshot(), frame.path_account.clone())
     };
     Frame {
+        control_observation: frame.control_observation.clone(),
         path_time_totals,
         path_account,
         path_smt_stats: frame.path_smt_stats.clone(),
@@ -738,6 +743,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         let probes = LocalDebugProbes { probe_this_function };
 
         LocalFrame {
+            control_observation: None,
             path_timing: PathTiming::default(),
             path_account: None,
             path_smt_stats: SmtCallStats::empty(),

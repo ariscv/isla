@@ -1179,6 +1179,7 @@ mod tests {
 
     pub(super) fn judge_record(id: usize, condition: Sym) -> super::super::RegionMergeRecord<B64> {
         super::super::RegionMergeRecord {
+            control_node: None,
             record_id: id,
             parent_record: None,
             arm: "root",
