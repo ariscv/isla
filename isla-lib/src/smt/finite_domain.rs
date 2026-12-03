@@ -1149,7 +1149,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let mut cache = prefix.index.projection.borrow_mut();
         prefix.translate_projection_suffix(self, &mut cache);
-        let ProjectionCache { assertions, visible_assertions, guards, ordinary, active, .. } = &mut *cache;
+        let ProjectionCache {
+            assertions,
+            visible_assertions,
+            guards,
+            ordinary,
+            active,
+            projected: assertion_results,
+            ..
+        } = &mut *cache;
         let asts = &prefix.index.asts;
         let ordinary =
             &mut ordinary.anchors.entry(prefix.index.ordinary_asts.keep(anchor.clone())).or_default().projection;
@@ -1269,23 +1277,53 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     let related_assertions = related_assertions.get_or_insert_with(|| {
                         prefix
                             .assertions()
-                            .filter_map(|assertion| {
-                                let inputs: Vec<_> = assertion
+                            .enumerate()
+                            .filter_map(|(i, assertion)| {
+                                let index = prefix.ordinary_assertion_count().checked_sub(i + 1);
+                                let mut inputs: Vec<_> = assertion
                                     .variables()
                                     .into_iter()
                                     .filter(|sym| definition_dependencies.contains(sym))
                                     .collect();
-                                (!inputs.is_empty()).then_some((assertion, inputs))
+                                inputs.sort_unstable_by_key(|sym| sym.as_u32());
+                                (!inputs.is_empty()).then_some((index, assertion, inputs))
                             })
                             .collect::<Vec<_>>()
                     });
-                    for (assertion, inputs) in related_assertions.iter() {
+                    for (index, assertion, inputs) in related_assertions.iter() {
                         // 同锚点的兄弟定义可以随它变化，但本候选只给目标和活动守卫的依赖赋值。
                         if !inputs.iter().any(|sym| matches!(projected.get(sym), Some(Some(_)))) {
                             continue;
                         }
                         #[cfg(test)]
                         PROJECT_ASSERTION_VISITS.set(PROJECT_ASSERTION_VISITS.get() + 1);
+                        // 普通断言的位置随前缀截断。只按本式实际替换的符号和值复用，
+                        // 活动守卫和原始重放仍用当前表达式重新判定。
+                        let cache_index =
+                            index.filter(|_| self.ctx.has_unbounded_rewriting() && !self.replaying_arm_entry);
+                        let assignments = cache_index.map(|_| {
+                            inputs
+                                .iter()
+                                .filter_map(|sym| {
+                                    projected.get(sym).and_then(Option::as_ref).map(|v| (*sym, v.clone()))
+                                })
+                                .collect::<Vec<_>>()
+                        });
+                        if let (Some(index), Some(assigned)) = (cache_index, assignments.as_ref()) {
+                            if let Some(entry) = assertion_results.get(&index).and_then(|entries| {
+                                entries.iter().rev().find(|entry| {
+                                    entry.saw_floating_point == self.floating_point_seen.get()
+                                        && entry.assignments == *assigned
+                                })
+                            }) {
+                                if entry.excluded {
+                                    continue 'candidate;
+                                }
+                                continue;
+                            }
+                        }
+                        #[cfg(test)]
+                        PROJECT_ASSERTION_TRANSLATIONS.set(PROJECT_ASSERTION_TRANSLATIONS.get() + 1);
                         let substituted = assertion
                             .map_var(&mut |sym| {
                                 Ok::<_, std::convert::Infallible>(match projected.get(sym) {
@@ -1294,7 +1332,25 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                                 })
                             })
                             .unwrap();
-                        if self.translate_exp(&substituted).structural_bool() == Some(false) {
+                        let excluded = self.translate_exp(&substituted).structural_bool() == Some(false);
+                        if let (Some(index), Some(assignments)) = (cache_index, assignments) {
+                            if self.ctx.has_unbounded_rewriting() && !stopping() {
+                                // 每条普通断言只留最近八种赋值，长前缀至多保留 4096 个断言位置。
+                                if assertion_results.len() >= 4096 && !assertion_results.contains_key(&index) {
+                                    assertion_results.clear();
+                                }
+                                let entries = assertion_results.entry(index).or_default();
+                                if entries.len() == 8 {
+                                    entries.remove(0);
+                                }
+                                entries.push(prefix_index::ProjectedAssertion {
+                                    assignments,
+                                    saw_floating_point: self.floating_point_seen.get(),
+                                    excluded,
+                                });
+                            }
+                        }
+                        if excluded {
                             continue 'candidate;
                         }
                     }
@@ -1339,6 +1395,7 @@ thread_local! {
     static PROJECT_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_DEFINITION_REBUILDS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_DEFINITION_VISITS: Cell<usize> = const { Cell::new(0) };
+    static PROJECT_ASSERTION_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_ASSERTION_VISITS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_SUBSTITUTIONS: Cell<usize> = const { Cell::new(0) };
     pub(super) static STRUCTURAL_BOOLS: Cell<usize> = const { Cell::new(0) };

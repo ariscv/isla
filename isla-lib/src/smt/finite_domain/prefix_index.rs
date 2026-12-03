@@ -119,8 +119,15 @@ pub(in crate::smt) struct PrefixIndex<'ctx> {
     pub(super) branch: RefCell<Option<BranchCandidates>>,
 }
 
+pub(super) struct ProjectedAssertion {
+    pub(super) assignments: Vec<(Sym, Exp<Sym>)>,
+    pub(super) saw_floating_point: bool,
+    pub(super) excluded: bool,
+}
+
 #[derive(Default)]
 pub(super) struct ProjectionCache {
+    pub(super) projected: HashMap<usize, Vec<ProjectedAssertion>>,
     pub(super) assertions: Vec<Option<Z3_ast>>,
     complete_assertions: usize,
     loop_slice: Option<SolverTransaction>,
@@ -488,6 +495,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             }
         }
         if removed_binding {
+            self.projection.get_mut().projected.clear();
             self.definitions.get_mut().clear();
         }
         if has_suffix {
@@ -536,6 +544,7 @@ impl<'ctx> PrefixIndex<'ctx> {
     fn clear_candidate_caches(&mut self, preserve: usize) {
         self.bounds.get_mut().clear();
         let cache = self.projection.get_mut();
+        cache.projected.retain(|&index, _| index < preserve);
         let preserve = preserve.min(cache.assertions.len());
         cache.complete_assertions = cache.complete_assertions.min(preserve);
         cache.visible_assertions.truncate(cache.visible_assertions.partition_point(|&index| index < preserve));
@@ -621,7 +630,23 @@ impl<'ctx> PrefixIndex<'ctx> {
                             .sum::<usize>()
                 })
                 .sum::<usize>();
+        let projected_bytes = map_bytes::<usize, Vec<ProjectedAssertion>>(cache.projected.capacity())
+            + cache
+                .projected
+                .values()
+                .map(|entries| {
+                    entries.capacity() * size_of::<ProjectedAssertion>()
+                        + entries
+                            .iter()
+                            .map(|entry| {
+                                entry.assignments.capacity() * size_of::<(Sym, Exp<Sym>)>()
+                                    + entry.assignments.iter().map(|(_, value)| exp_heap_bytes(value)).sum::<usize>()
+                            })
+                            .sum::<usize>()
+                })
+                .sum::<usize>();
         definition_bytes
+            + projected_bytes
             + self.arm_facts.borrow().heap_bytes()
             + map_bytes::<Sym, ScalarLayout>(self.layouts.capacity())
             + map_bytes::<Z3_ast, usize>(self.asts.stable.borrow().capacity())
