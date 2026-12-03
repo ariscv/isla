@@ -2,7 +2,7 @@
 # 在 riscv64_difftest.toml 基础上启用内存符号化：
 #   - sym_ram：0x80000000 起 0x10000000 大小的 symbolic region
 #   - code：0x0 起 0x1000 大小的 concrete region
-# 供 test/isarch/cli/solve-state/test_isarch_cli_solve-state.sh 与 make solve-memory 抽查使用
+# 供 make solve-memory 使用。
 
 pc = "PC"
 

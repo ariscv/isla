@@ -4,9 +4,7 @@
 # 两区域均 4K 对齐且 size>0，可通过 config.rs 的 TOML 解析
 # （get_memory_regions 只查 4K 对齐与 size>0），目标是在
 # MemoryBuilder::build 中触发 "overlapping regions" 硬错误，
-# 而非解析期错误。供
-# test/isarch/cli/solve-state/test_isarch_cli_solve-state.sh 的
-# memory_config_error_hard_fails 用例使用。
+# 而非解析期错误。
 
 pc = "PC"
 
@@ -167,8 +165,6 @@ region_type = "concrete"
 # === W10（S1）：重叠的 [[pma_regions]] 应在配置解析期硬失败 ===
 # [0x80000000,0x90000000) 与 [0x8ffff000,0x90001000) 重叠，
 # get_pma_regions 按 base 降序排序后做相邻重叠检查并报错。
-# 供 test_isarch_cli_solve-state.sh 的 pma_regions_config_error_hard_fails
-# 用例使用（区别于 memory_regions 的 MemoryBuilder 期重叠报错）。
 [[pma_regions]]
 name = "ram_a"
 base = "0x80000000"
