@@ -55,7 +55,6 @@ fn fixture(duplicate: bool) -> (Vec<ResidentPath<B64>>, Vec<Sample>) {
         let guard = solver
             .define_const(Exp::Eq(Box::new(Exp::Var(x)), Box::new(Exp::Bits64(B64::new(0, 8)))), SourceLoc::unknown());
         let records = vec![RegionMergeRecord {
-            control_node: None,
             record_id: 7,
             parent_record: None,
             arm: "root",
