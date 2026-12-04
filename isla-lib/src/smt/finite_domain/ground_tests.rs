@@ -14,6 +14,38 @@ fn constant(width: u32, state: &mut u64) -> Exp<Sym> {
 }
 
 #[test]
+fn anchor_projection_visits_each_native_node_once() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_ground_eval = false;
+    let ctx = Context::new(config);
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let [anchor, other] = std::array::from_fn(|_| {
+        let sym = solver.declare_const(Ty::Bool, loc);
+        solver.translate_exp(&Var(sym))
+    });
+    let shared = anchor.mk_and(&other);
+    let root = shared.mk_or(&shared.mk_not());
+    let value = Ast::mk_bool(&ctx, false);
+    let asts = prefix_index::ProjectionAsts::new(&ctx);
+    let mut projection = AnchorProjection::default();
+    let mut independent = HashSet::new();
+
+    let before = projection::AST_CHILDREN_VISITS.get();
+    assert_eq!(projection.contains_anchor(root.z3_ast, &anchor, &value, &mut independent), Some(true));
+    assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, 4, "每个非锚点原生节点只读取一次子项");
+    assert_eq!(projection.contains_anchor(other.z3_ast, &anchor, &value, &mut independent), Some(false));
+
+    let fact = projection.project_assertion(&asts, root.z3_ast, &anchor, &value, &mut HashMap::new()).unwrap();
+    assert_eq!(fact.truth, Some(true));
+    assert!(!fact.unchanged);
+    let mut reference = root.substitute(&anchor, &value).unwrap();
+    reference.simplify_native();
+    assert_eq!(reference.get_bool_value(), Some(true));
+}
+
+#[test]
 fn ground_assertions_match_z3_for_thousands_of_assignments() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
