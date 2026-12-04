@@ -73,22 +73,25 @@ pub fn diagnostics() -> serde_json::Value {
 extern "C" {
     #[link_name = "Z3_get_decl_kind"]
     pub(super) fn decl_kind_raw(ctx: Z3_context, decl: Z3_func_decl) -> u32;
+    #[link_name = "Z3_get_sort_kind"]
+    pub(super) fn sort_kind_raw(ctx: Z3_context, sort: Z3_sort) -> u32;
 }
 
 pub(super) unsafe fn application(ctx: Z3_context, node: Z3_ast) -> Option<(Z3_app, u32)> {
-    (Z3_get_ast_kind(ctx, node) == AstKind::App).then(|| {
+    // Z3_is_app 也接纳数值。用原生声明种类识别运算符和字面量，避免查找数值排序时争用全局符号表。
+    Z3_is_app(ctx, node).then(|| {
         let app = Z3_to_app(ctx, node);
         (app, decl_kind_raw(ctx, Z3_get_app_decl(ctx, app)))
     })
 }
 
+pub(super) unsafe fn is_bitvector_numeral(ctx: Z3_context, node: Z3_ast) -> bool {
+    application(ctx, node).is_some_and(|(_, kind)| kind == DeclKind::BNUM as u32)
+}
+
 impl<'ctx> Ast<'ctx> {
     pub(super) fn rewrite_decl_kind(&self) -> Option<u32> {
-        unsafe {
-            let ctx = self.ctx.z3_ctx;
-            // 这些改写只匹配运算符。Z3_is_app 也接纳数值，随后的声明种类检查会排除它们。
-            Z3_is_app(ctx, self.z3_ast).then(|| decl_kind_raw(ctx, Z3_get_app_decl(ctx, Z3_to_app(ctx, self.z3_ast))))
-        }
+        unsafe { application(self.ctx.z3_ctx, self.z3_ast).map(|(_, kind)| kind) }
     }
 
     pub(super) fn rewrite_kind(&self, kind: DeclKind) -> bool {
@@ -189,7 +192,7 @@ pub(super) fn apply(ast: Ast<'_>, rules: BvRewrite) -> Ast<'_> {
         let args = ast.rewrite_args();
         let value = &args[0];
         let constant = &args[1];
-        if unsafe { Z3_is_numeral_ast(ast.ctx.z3_ctx, constant.z3_ast) } {
+        if unsafe { is_bitvector_numeral(ast.ctx.z3_ctx, constant.z3_ast) } {
             if let Some((base, sign)) = value.sign_extension_parts() {
                 let m = base.rewrite_width();
                 let n = value.rewrite_width();
@@ -259,9 +262,8 @@ fn data_equal<'ctx>(a: &Ast<'ctx>, b: &Ast<'ctx>, memo: &mut HashMap<(Z3_ast, Z3
 fn is_enum_member(ast: &Ast<'_>) -> bool {
     unsafe {
         let z3 = ast.ctx.z3_ctx;
-        Z3_get_ast_kind(z3, ast.z3_ast) == AstKind::App
-            && Z3_get_app_num_args(z3, Z3_to_app(z3, ast.z3_ast)) == 0
-            && ast.rewrite_kind(DeclKind::DT_CONSTRUCTOR)
+        application(z3, ast.z3_ast)
+            .is_some_and(|(app, kind)| kind == DeclKind::DT_CONSTRUCTOR as u32 && Z3_get_app_num_args(z3, app) == 0)
     }
 }
 
@@ -299,7 +301,7 @@ impl Ast<'_> {
     pub(super) fn is_open_branch_atom(&self) -> bool {
         let z3 = self.ctx.z3_ctx;
         unsafe {
-            let app = |term| (Z3_get_ast_kind(z3, term) == AstKind::App).then(|| Z3_to_app(z3, term));
+            let app = |term| Z3_is_app(z3, term).then(|| Z3_to_app(z3, term));
             let kind = |node| decl_kind_raw(z3, Z3_get_app_decl(z3, node));
             let Some(mut node) = app(self.z3_ast) else { return false };
             if kind(node) == DeclKind::NOT as u32 {
@@ -323,7 +325,7 @@ impl Ast<'_> {
             }
             let lhs_var = app(lhs).is_some_and(is_variable);
             let rhs_var = app(rhs).is_some_and(is_variable);
-            let literal = |term| Z3_is_numeral_ast(z3, term) || Z3_get_bool_value(z3, term) != Z3_L_UNDEF;
+            let literal = |term| is_bitvector_numeral(z3, term) || Z3_get_bool_value(z3, term) != Z3_L_UNDEF;
             // 非空自由位向量切片可取其位宽内的任何值。只对常量比较
             // 使用这个结论；同一变量的两个切片可能重叠。
             let free_slice = |term| {
@@ -389,7 +391,7 @@ impl Ast<'_> {
                 return None;
             }
             let args = selector.rewrite_args();
-            if !args.iter().any(|arg| unsafe { Z3_is_numeral_ast(z3, arg.z3_ast) })
+            if !args.iter().any(|arg| unsafe { is_bitvector_numeral(z3, arg.z3_ast) })
                 || !args.iter().all(|arg| {
                     arg.bv_width().is_some()
                         && (leaf(arg) || (arg.rewrite_kind(DeclKind::EXTRACT) && leaf(&arg.rewrite_args()[0])))
@@ -486,27 +488,22 @@ fn small_rewrite_input(z3: Z3_context, root: Z3_ast, uninterpreted_kind: u32) ->
         count -= 1;
         let term = pending[count];
         unsafe {
-            if Z3_get_ast_kind(z3, term) == AstKind::Numeral {
-                if Z3_get_sort_kind(z3, Z3_get_sort(z3, term)) != SortKind::BV {
-                    return false;
-                }
-                continue;
-            }
-            if Z3_get_ast_kind(z3, term) != AstKind::App {
+            let Some((app, kind)) = application(z3, term) else {
                 return false;
-            }
-            let app = Z3_to_app(z3, term);
+            };
             let arity = Z3_get_app_num_args(z3, app) as usize;
-            let kind = decl_kind_raw(z3, Z3_get_app_decl(z3, app));
-            let sort = Z3_get_sort_kind(z3, Z3_get_sort(z3, term));
             match kind {
+                k if k == BNUM as u32 => (),
                 k if k == DT_CONSTRUCTOR as u32 => {
                     if arity != 0 {
                         return false;
                     }
                 }
                 k if k == uninterpreted_kind => {
-                    if arity != 0 || !matches!(sort, SortKind::Bool | SortKind::BV | SortKind::Datatype) {
+                    let sort = sort_kind_raw(z3, Z3_get_sort(z3, term));
+                    if arity != 0
+                        || ![SortKind::Bool, SortKind::BV, SortKind::Datatype].map(|kind| kind as u32).contains(&sort)
+                    {
                         return false;
                     }
                 }

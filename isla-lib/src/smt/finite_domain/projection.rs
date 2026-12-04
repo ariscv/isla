@@ -2,6 +2,34 @@
 use super::*;
 use prefix_index::ProjectionAsts;
 
+pub(super) enum AstChildren {
+    Application(Z3_app, u32),
+    Leaf,
+    Opaque,
+}
+
+pub(super) unsafe fn ast_children(z3: Z3_context, node: Z3_ast) -> AstChildren {
+    if Z3_is_app(z3, node) {
+        let app = Z3_to_app(z3, node);
+        let arity = Z3_get_app_num_args(z3, app);
+        if arity == 0 {
+            return AstChildren::Leaf;
+        }
+        // 布尔及位向量应用的数值叶子均为零元。其他排序仍由 Z3 区分应用和数值，
+        // 例如原生浮点数值可以带三个具体位向量操作数。
+        let sort = rewrite::sort_kind_raw(z3, Z3_get_sort(z3, node));
+        if sort == SortKind::Bool as u32 || sort == SortKind::BV as u32 || Z3_get_ast_kind(z3, node) == AstKind::App {
+            AstChildren::Application(app, arity)
+        } else {
+            AstChildren::Leaf
+        }
+    } else if Z3_get_ast_kind(z3, node) == AstKind::Var {
+        AstChildren::Leaf
+    } else {
+        AstChildren::Opaque
+    }
+}
+
 /// 每个原生子项第一次出现在第几条可见普通断言中。已登记断言的根保活其子项。
 #[derive(Default)]
 pub(super) struct FirstOccurrence {
@@ -30,13 +58,12 @@ impl FirstOccurrence {
                 let std::collections::hash_map::Entry::Vacant(entry) = self.nodes.entry(node) else { continue };
                 entry.insert(position);
                 unsafe {
-                    match Z3_get_ast_kind(z3, node) {
-                        AstKind::Numeral | AstKind::Var => (),
-                        AstKind::App => {
-                            let app = Z3_to_app(z3, node);
-                            pending.extend((0..Z3_get_app_num_args(z3, app)).map(|i| Z3_get_app_arg(z3, app, i)));
+                    match ast_children(z3, node) {
+                        AstChildren::Leaf => (),
+                        AstChildren::Application(app, arity) => {
+                            pending.extend((0..arity).map(|i| Z3_get_app_arg(z3, app, i)));
                         }
-                        _ => {
+                        AstChildren::Opaque => {
                             // 绑定器内可能含锚点，由原有代入检查处理。
                             self.opaque.get_or_insert(position);
                         }
@@ -88,11 +115,10 @@ impl AnchorProjection {
                 true
             } else {
                 unsafe {
-                    match Z3_get_ast_kind(z3, node) {
-                        AstKind::Numeral | AstKind::Var => false,
-                        AstKind::App => {
-                            let app = Z3_to_app(z3, node);
-                            let mut children = (0..Z3_get_app_num_args(z3, app)).map(|i| Z3_get_app_arg(z3, app, i));
+                    match ast_children(z3, node) {
+                        AstChildren::Leaf => false,
+                        AstChildren::Application(app, arity) => {
+                            let mut children = (0..arity).map(|i| Z3_get_app_arg(z3, app, i));
                             if !expanded {
                                 pending.push((node, true));
                                 pending.extend(children.map(|child| (child, false)));
@@ -101,7 +127,7 @@ impl AnchorProjection {
                             children.any(|child| self.affected.contains(&child))
                         }
                         // 带绑定器的子树由 Z3 处理绑定深度及量词模式。
-                        _ => {
+                        AstChildren::Opaque => {
                             Z3_inc_ref(z3, node);
                             (Ast { ctx, z3_ast: node }).substitute(anchor, probe)?.z3_ast != node
                         }
@@ -136,11 +162,7 @@ impl AnchorProjection {
                 return false;
             }
             unsafe {
-                if Z3_get_ast_kind(z3, node) != AstKind::App {
-                    continue;
-                }
-                let app = Z3_to_app(z3, node);
-                let kind = rewrite::decl_kind_raw(z3, Z3_get_app_decl(z3, app));
+                let Some((app, kind)) = rewrite::application(z3, node) else { continue };
                 if kind == DeclKind::NOT as u32 {
                     pending.push_back((Z3_get_app_arg(z3, app, 0), !desired));
                 } else if kind == (if desired { DeclKind::OR } else { DeclKind::AND }) as u32 {
@@ -202,14 +224,13 @@ impl AnchorProjection {
                 continue;
             }
             unsafe {
-                if Z3_get_ast_kind(z3, node) != AstKind::App {
+                let AstChildren::Application(app, arity) = ast_children(z3, node) else {
                     Z3_inc_ref(z3, node);
                     let residual = (Ast { ctx, z3_ast: node }).substitute(anchor, value)?;
                     rebuilt.insert(node, (residual, None));
                     continue;
-                }
-                let app = Z3_to_app(z3, node);
-                let children = (0..Z3_get_app_num_args(z3, app)).map(|i| Z3_get_app_arg(z3, app, i));
+                };
+                let children = (0..arity).map(|i| Z3_get_app_arg(z3, app, i));
                 if !expanded {
                     pending.push((node, true));
                     pending.extend(children.filter(|k| self.affected.contains(k)).map(|k| (k, false)));
@@ -244,7 +265,7 @@ pub(super) fn is_literal_shape(ast: &Ast) -> bool {
         let z3 = ast.ctx.z3_ctx;
         let atom =
             if ast.rewrite_kind(DeclKind::NOT) { Z3_get_app_arg(z3, Z3_to_app(z3, ast.z3_ast), 0) } else { ast.z3_ast };
-        Z3_get_ast_kind(z3, atom) == AstKind::App && Z3_get_app_num_args(z3, Z3_to_app(z3, atom)) == 0
+        Z3_is_app(z3, atom) && Z3_get_app_num_args(z3, Z3_to_app(z3, atom)) == 0
     }
 }
 
@@ -268,10 +289,7 @@ pub(super) unsafe fn fold_bool(
         if arg(0) == arg(1) {
             return Some(true);
         }
-        if Z3_is_numeral_ast(z3, arg(0))
-            && Z3_is_numeral_ast(z3, arg(1))
-            && Z3_get_sort_kind(z3, Z3_get_sort(z3, arg(0))) == SortKind::BV
-        {
+        if rewrite::is_bitvector_numeral(z3, arg(0)) && rewrite::is_bitvector_numeral(z3, arg(1)) {
             return Some(false);
         }
     } else if kind == DeclKind::NOT as u32 {

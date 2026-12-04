@@ -108,6 +108,29 @@ fn joint_sparse_rebuild_preserves_simultaneous_pairs_and_binders() {
 }
 
 #[test]
+fn input_dependencies_preserve_float_literal_boundaries() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let symbol = solver.declare_bitvector(23, SourceLoc::unknown());
+    let input = solver.translate_exp(&Var(symbol));
+    let sign = Ast::mk_bv_u64(&ctx, 1, 0);
+    let exponent = Ast::mk_bv_u64(&ctx, 8, 127);
+    let fraction = Ast::mk_bv_u64(&ctx, 23, 1);
+    let z3 = ctx.z3_ctx;
+    let float = |fraction: &Ast<'_>| unsafe {
+        let z3_ast = Z3_mk_fpa_fp(z3, sign.z3_ast, exponent.z3_ast, fraction.z3_ast);
+        Z3_inc_ref(z3, z3_ast);
+        Ast { ctx: &ctx, z3_ast }
+    };
+    let literal = float(&fraction);
+    let application = float(&input);
+    let mut dependencies = rewrites::InputDependencies::new([(0, fraction.z3_ast), (1, input.z3_ast)].into_iter());
+    assert_eq!(dependencies.mask(fraction.z3_ast, z3), Some(1));
+    assert_eq!(dependencies.mask(literal.z3_ast, z3), Some(0));
+    assert_eq!(dependencies.mask(application.z3_ast, z3), Some(2));
+}
+
+#[test]
 fn exact_boolean_simplification_reuses_input_not_assumed_output() {
     let ctx = Context::new(native_config());
     let mut solver = Solver::<B64>::new(&ctx);
