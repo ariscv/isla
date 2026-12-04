@@ -112,6 +112,27 @@ fn lines(path: &Path) -> Vec<Value> {
     std::fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
 }
 
+#[test]
+fn root_cause_groups_merge_distinct_pte_keys() {
+    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/root-cause-groups");
+    std::fs::create_dir_all(&output).unwrap();
+    let key = json!({"isla_cause":5,"xs_cause":13,"nemu_cause":13,"isla_consistent_side":"nemu","known_rule":null,
+        "leaf_level":2,"leaf_rsw60t59b_nonzero":true,"leaf_pa_region":"hole"});
+    let mut results = DifftestResults::default();
+    for pte in ["0x0123456789abcdef", "0xfedcba9876543210"] {
+        let observed = json!({"mismatch":{"group_key":{"ptes":[{"value":pte}]},"root_cause_key":key}});
+        results.record_root_cause_group(&observed, 7, false);
+    }
+    assert_eq!(results.groups.len(), 0);
+    assert_eq!(results.root_cause_groups.len(), 1);
+    results.write_summary(&output);
+    let summary: Value =
+        serde_json::from_reader(std::fs::File::open(output.join("findings-summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["groups"].as_array().unwrap().len(), 0);
+    assert_eq!(summary["root_cause_groups"].as_array().unwrap().len(), 1);
+    assert_eq!(summary["root_cause_groups"][0]["count"], 2);
+}
+
 struct TestModel<'a> {
     rows: Vec<super::super::classifier::Outcome>,
     result: Value,
@@ -210,7 +231,10 @@ known=i!=1
 row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consistent_side='nemu',
          xs_cause=5,nemu_cause=13,phase='execute',returncode=7,command=[sys.argv[0]],log=str(log),
          elf_sha256='相同的测试程序',mismatch=dict(filtered=known,
-             known_rule='xs_leaf_ppn_af_over_permission_pf' if known else None))
+             known_rule='xs_leaf_ppn_af_over_permission_pf' if known else None,
+             root_cause_key=dict(isla_cause=13,xs_cause=5,nemu_cause=13,isla_consistent_side='nemu',
+                 known_rule='xs_leaf_ppn_af_over_permission_pf' if known else None,
+                 leaf_level=2,leaf_rsw60t59b_nonzero=True,leaf_pa_region='hole')))
 (d/'result.json').write_text(json.dumps(row))
 "#,
     )
@@ -261,6 +285,7 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
             lock: output.join("lock"),
             files,
             observer: output.join("observer"),
+            known_mismatches: None,
             output: output.join("difftest"),
             workers: 2,
             timeout: 5,

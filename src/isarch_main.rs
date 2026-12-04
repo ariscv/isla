@@ -531,6 +531,7 @@ fn isla_main() -> i32 {
     opts.optopt("", "testcase-compiler", "本机 RISC-V GCC，默认 riscv64-unknown-elf-gcc", "<path>");
     opts.optopt("", "testcase-entry-mode", "测试程序入口：mprv（默认）或 s", "<mode>");
     opts.optopt("", "difftest-timeout", "单例 emu 超时秒数，默认 120，上限 600", "<seconds>");
+    opts.optopt("", "difftest-known-mismatches", "外部已知分歧 JSON 数组（规则或精确 key）", "<path>");
     for (name, help) in [
         ("worker", "Python 薄入口"),
         ("profile", "平台描述"),

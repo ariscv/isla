@@ -275,6 +275,7 @@ impl Options {
                         lock: asset("difftest-lock", base.join("profile.lock.json"))?,
                         files,
                         observer: asset("difftest-observer", base.join("nemu_native_observer.so"))?,
+                        known_mismatches: matches.opt_str("difftest-known-mismatches").map(PathBuf::from),
                         output: PathBuf::from(required("fuzz-output")?).join("difftest"),
                         workers,
                         timeout,
@@ -364,6 +365,7 @@ mod cache_fuzz_tests {
             "difftest-profile",
             "difftest-lock",
             "difftest-observer",
+            "difftest-known-mismatches",
             "testcase-compiler",
             "testcase-entry-mode",
         ] {
@@ -416,6 +418,15 @@ mod cache_fuzz_tests {
     fn local_difftest_defaults_to_four_workers() {
         let options = parse_local_difftest(&[]).unwrap();
         assert_eq!(options.difftest.unwrap().workers, 4);
+    }
+
+    #[test]
+    fn local_difftest_parses_optional_known_mismatches() {
+        let options = parse_local_difftest(&[]).unwrap();
+        assert_eq!(options.difftest.unwrap().known_mismatches, None);
+
+        let options = parse_local_difftest(&["--difftest-known-mismatches", "known.json"]).unwrap();
+        assert_eq!(options.difftest.unwrap().known_mismatches, Some(PathBuf::from("known.json")));
     }
 
     #[test]

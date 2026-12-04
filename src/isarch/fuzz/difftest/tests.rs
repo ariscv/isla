@@ -52,11 +52,16 @@ fn historical_classification_and_three_way_match_frozen_results() {
         let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
         let generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
         let trace: Vec<Value> = serde_json::from_value(fixture["trace"].clone()).unwrap();
-        let actual = finish_result(&sample, &generated, &platform, &symbols, classified, &trace, log, "历史样本");
-        for key in ["bucket", "agree", "isla_cause", "xs_cause", "nemu_cause", "isla_consistent_side", "mismatch"] {
+        let actual = finish_result(&sample, &generated, &platform, &symbols, classified, &trace, log, "历史样本", None);
+        for key in ["bucket", "agree", "isla_cause", "xs_cause", "nemu_cause", "isla_consistent_side"] {
             if actual[key] != expected[key] {
                 failures.push(format!("{} 三方 {key}: {:?} != {:?}", row["source"], actual[key], expected[key]));
             }
+        }
+        let mut mismatch = actual["mismatch"].clone();
+        mismatch.as_object_mut().unwrap().remove("root_cause_key");
+        if mismatch != expected["mismatch"] {
+            failures.push(format!("{} 三方 mismatch: {:?} != {:?}", row["source"], mismatch, expected["mismatch"]));
         }
         known += usize::from(expected["mismatch"]["known_rule"] == "xs_leaf_ppn_af_over_permission_pf");
     }
@@ -118,6 +123,29 @@ fn mismatch_table_counts_exact_inputs_and_keeps_representatives() {
     let mut changed = fixture["result"].clone();
     changed["xs_cause"] = json!(13);
     assert_eq!(table.record(&sample, &generated, &platform, &changed, "不同 cause")["filtered"], false);
+}
+
+#[test]
+fn external_exact_key_is_filtered_without_a_rule_id() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures");
+    let fixture: Value = serde_json::from_reader(std::fs::File::open(root.join("000.json")).unwrap()).unwrap();
+    let sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
+    let generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/external-known-mismatches.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    super::super::io::write_json(
+        &path,
+        &json!([{
+            "key": super::observe::mismatch_key(&generated, &fixture["result"]),
+            "reason": "外部精确已知输入"
+        }]),
+    );
+    let known = super::observe::known_mismatch_entries(Some(&path));
+    let mut table = MismatchTable::new(&known);
+    let mismatch = table.record(&sample, &generated, &platform, &fixture["result"], "外部");
+    assert_eq!(mismatch["filtered"], true);
+    assert_eq!(mismatch["known_rule"], Value::Null);
 }
 
 #[test]
@@ -187,6 +215,7 @@ fn native_result_keeps_both_log_streams_and_process_evidence() {
         lock,
         files,
         observer,
+        known_mismatches: None,
         output: directory.clone(),
         workers: 1,
         timeout: 5,
@@ -352,7 +381,8 @@ fn fault_priority_requires_a_misaligned_payload_and_matching_trap_pc() {
     {
         generated.expected.tval = va;
         trace[1]["mepc"] = json!(pc);
-        let observed = finish_result(&sample, &generated, &platform, &symbols, result.clone(), &trace, log, "样本");
+        let observed =
+            finish_result(&sample, &generated, &platform, &symbols, result.clone(), &trace, log, "样本", None);
         assert_eq!(observed["mismatch"]["known_rule"], expected);
         assert_eq!(observed["agree"], false);
     }
@@ -494,6 +524,7 @@ with tarfile.open(p,'w:gz') as a:
         lock: root.join("lock"),
         files: root.join("files"),
         observer,
+        known_mismatches: None,
         output: root.clone(),
         workers: 1,
         timeout: 1,
@@ -606,6 +637,7 @@ fn live_scheduler_local_and_4090_five_samples_match_original() {
                 lock: lock.clone(),
                 files: case.join("unused-files.json"),
                 observer: PathBuf::from(live["observer"].as_str().unwrap()),
+                known_mismatches: None,
                 output: case.join(label),
                 workers: 1,
                 timeout: 30,
