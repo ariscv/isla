@@ -58,6 +58,20 @@ pub enum DifftestBackend {
     Python,
 }
 
+/// 已知硬件缺陷在差分 campaign 中的处置方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KnownBugPolicy {
+    Filter,
+    Guide,
+    Seed,
+}
+
+impl Default for KnownBugPolicy {
+    fn default() -> Self {
+        Self::Filter
+    }
+}
+
 /// 远端资源、节点连接与产物生命周期统一交给 scheduler。
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
@@ -114,6 +128,7 @@ pub struct Options {
     pub certify_all: bool,
     pub avoid_known_ppn_overflow: bool,
     pub feedback: bool,
+    pub known_bug_policy: KnownBugPolicy,
     pub difftest: Option<super::difftest::Config>,
 }
 impl Options {
@@ -134,6 +149,17 @@ impl Options {
             _ => return Err("--fuzz-mode 必须是 judge-only、replay-log 或 campaign".into()),
         };
         let required = |name: &str| matches.opt_str(name).ok_or_else(|| format!("fuzz 需要 --{name}"));
+        let known_bug_policy = match matches.opt_str("fuzz-known-bug-policy").as_deref() {
+            None | Some("filter") => KnownBugPolicy::Filter,
+            Some("guide") => KnownBugPolicy::Guide,
+            Some("seed") => KnownBugPolicy::Seed,
+            Some(_) => return Err("--fuzz-known-bug-policy 必须为 filter、guide 或 seed".into()),
+        };
+        let known_bugs = matches.opt_str("difftest-known-bugs").map(PathBuf::from);
+        let known_mismatches = matches.opt_str("difftest-known-mismatches").map(PathBuf::from);
+        if known_bugs.is_some() && known_mismatches.is_some() {
+            return Err("--difftest-known-bugs 与 --difftest-known-mismatches 不得同时使用".into());
+        }
         let options = Self {
             mode,
             scenario: required("fuzz-scenario")?,
@@ -167,6 +193,7 @@ impl Options {
                 Some("none") => false,
                 Some(_) => return Err("--fuzz-feedback 必须为 coverage 或 none".into()),
             },
+            known_bug_policy,
             difftest: match matches.opt_str("executor").as_deref() {
                 None | Some("model") => None,
                 Some("difftest") => {
@@ -275,7 +302,9 @@ impl Options {
                         lock: asset("difftest-lock", base.join("profile.lock.json"))?,
                         files,
                         observer: asset("difftest-observer", base.join("nemu_native_observer.so"))?,
-                        known_mismatches: matches.opt_str("difftest-known-mismatches").map(PathBuf::from),
+                        allowed_mismatches: matches.opt_str("difftest-allowed-mismatches").map(PathBuf::from),
+                        known_bugs: known_bugs.or(known_mismatches),
+                        known_bug_policy,
                         output: PathBuf::from(required("fuzz-output")?).join("difftest"),
                         workers,
                         timeout,
@@ -366,6 +395,9 @@ mod cache_fuzz_tests {
             "difftest-lock",
             "difftest-observer",
             "difftest-known-mismatches",
+            "difftest-allowed-mismatches",
+            "difftest-known-bugs",
+            "fuzz-known-bug-policy",
             "testcase-compiler",
             "testcase-entry-mode",
         ] {
@@ -421,12 +453,40 @@ mod cache_fuzz_tests {
     }
 
     #[test]
-    fn local_difftest_parses_optional_known_mismatches() {
+    fn local_difftest_parses_split_mismatch_tables_and_known_bug_policy() {
         let options = parse_local_difftest(&[]).unwrap();
-        assert_eq!(options.difftest.unwrap().known_mismatches, None);
+        assert_eq!(options.known_bug_policy, KnownBugPolicy::Filter);
+        assert_eq!(options.difftest.unwrap().known_bugs, None);
 
-        let options = parse_local_difftest(&["--difftest-known-mismatches", "known.json"]).unwrap();
-        assert_eq!(options.difftest.unwrap().known_mismatches, Some(PathBuf::from("known.json")));
+        let options = parse_local_difftest(&[
+            "--difftest-allowed-mismatches",
+            "allowed.json",
+            "--difftest-known-bugs",
+            "known.json",
+            "--fuzz-known-bug-policy",
+            "seed",
+        ])
+        .unwrap();
+        assert_eq!(options.known_bug_policy, KnownBugPolicy::Seed);
+        let difftest = options.difftest.unwrap();
+        assert_eq!(difftest.allowed_mismatches, Some(PathBuf::from("allowed.json")));
+        assert_eq!(difftest.known_bugs, Some(PathBuf::from("known.json")));
+        assert_eq!(difftest.known_bug_policy, KnownBugPolicy::Seed);
+
+        let options = parse_local_difftest(&["--difftest-known-mismatches", "legacy.json"]).unwrap();
+        assert_eq!(options.difftest.unwrap().known_bugs, Some(PathBuf::from("legacy.json")));
+    }
+
+    #[test]
+    fn local_difftest_rejects_conflicting_known_bug_aliases() {
+        let error = parse_local_difftest(&[
+            "--difftest-known-bugs",
+            "known.json",
+            "--difftest-known-mismatches",
+            "legacy.json",
+        ])
+        .unwrap_err();
+        assert!(error.contains("不得同时使用"), "{error}");
     }
 
     #[test]

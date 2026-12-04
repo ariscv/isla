@@ -117,7 +117,9 @@ pub(super) fn run(config: &Config, host: &EmuHost, index: usize, sample: &Sample
             &trace,
             &log,
             &id,
-            config.known_mismatches.as_deref(),
+            config.allowed_mismatches.as_deref(),
+            config.known_bugs.as_deref(),
+            config.known_bug_policy,
         );
         result["id"] = json!(id);
         Ok(result)

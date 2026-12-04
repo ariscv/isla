@@ -1,5 +1,6 @@
 //! 独立 NEMU 观察、三方判定和精确输入分组；仅恢复窄规则需要的页表信息。
 use super::super::testcase::{pte_ppn, Access, Generated, Platform};
+use crate::isarch::fuzz::options::KnownBugPolicy;
 use crate::isarch::target::RiscvPte;
 use isla_lib::executor::samples::Sample;
 use regex::Regex;
@@ -10,7 +11,7 @@ use std::path::Path;
 pub(super) const KNOWN_RULE: &str = "xs_leaf_ppn_af_over_permission_pf";
 pub(in crate::isarch::fuzz) const FAULT_PRIORITY_RULE: &str = "misaligned_access_fault_priority";
 
-pub(super) fn known_mismatch_rules() -> Vec<Value> {
+pub(super) fn known_bug_rules() -> Vec<Value> {
     vec![
         json!({"rule":KNOWN_RULE,"reason":"已上报的 XiangShan 真发现：规范按遍历顺序应报 PF；XiangShan TLB.scala 的 !af 掩码使第 6-9 步的权限/A/D PF 让位于叶 PPN 溢出 AF，已上报。"}),
     ]
@@ -65,14 +66,14 @@ pub(super) fn root_cause_key(
     })
 }
 
-pub(super) fn known_mismatch_entries(path: Option<&Path>) -> Vec<Value> {
-    let mut known = known_mismatch_rules();
+pub(super) fn mismatch_entries(mut built_in: Vec<Value>, path: Option<&Path>, name: &str) -> Vec<Value> {
     if let Some(path) = path {
-        let external: Value = serde_json::from_reader(std::fs::File::open(path).expect("无法读取外部已知分歧表"))
-            .expect("外部已知分歧表 JSON 损坏");
-        known.extend(external.as_array().expect("外部已知分歧表必须是 JSON 数组").iter().cloned());
+        let external: Value =
+            serde_json::from_reader(std::fs::File::open(path).unwrap_or_else(|_| panic!("无法读取外部{name}表")))
+                .unwrap_or_else(|_| panic!("外部{name}表 JSON 损坏"));
+        built_in.extend(external.as_array().unwrap_or_else(|| panic!("外部{name}表必须是 JSON 数组")).iter().cloned());
     }
-    known
+    built_in
 }
 
 fn reported_xs_ppn_fault(sample: &Sample, generated: &Generated, platform: &Platform, observation: &Value) -> bool {
@@ -122,26 +123,49 @@ fn reported_xs_ppn_fault(sample: &Sample, generated: &Generated, platform: &Plat
 }
 
 pub(super) struct MismatchTable {
-    known: BTreeMap<String, String>,
-    rules: BTreeMap<String, String>,
+    allowed: MismatchEntries,
+    known_bugs: MismatchEntries,
+    known_bug_policy: KnownBugPolicy,
     groups: BTreeMap<String, Value>,
     group_order: Vec<String>,
 }
 
+#[derive(Default)]
+struct MismatchEntries {
+    exact: BTreeMap<String, String>,
+    rules: BTreeMap<String, String>,
+}
+
 impl MismatchTable {
-    pub(super) fn new(known: &[Value]) -> Self {
-        let mut table =
-            Self { known: BTreeMap::new(), rules: BTreeMap::new(), groups: BTreeMap::new(), group_order: Vec::new() };
-        for item in known {
+    pub(super) fn new(allowed: &[Value], known_bugs: &[Value], known_bug_policy: KnownBugPolicy) -> Self {
+        let mut table = Self {
+            allowed: MismatchEntries::default(),
+            known_bugs: MismatchEntries::default(),
+            known_bug_policy,
+            groups: BTreeMap::new(),
+            group_order: Vec::new(),
+        };
+        Self::load_entries(&mut table.allowed, allowed, FAULT_PRIORITY_RULE, "规范允许差异");
+        Self::load_entries(&mut table.known_bugs, known_bugs, KNOWN_RULE, "已知硬件缺陷");
+        table
+    }
+
+    fn load_entries(entries: &mut MismatchEntries, items: &[Value], expected_rule: &str, name: &str) {
+        for item in items {
             let object = item.as_object().unwrap();
-            assert_eq!(object.len(), 2);
-            let reason = item["reason"].as_str().expect("已知问题缺少原因");
+            assert!(matches!(object.len(), 2 | 3));
+            assert!(object.contains_key("reason"));
+            assert_ne!(object.contains_key("rule"), object.contains_key("key"), "{name}条目必须恰有 rule 或 key");
+            assert!(object.keys().all(|key| key == "rule" || key == "key" || key == "reason" || key == "issue"));
+            assert!(object.get("issue").is_none_or(|issue| issue.as_str().is_some_and(|issue| !issue.is_empty())));
+            let reason = item["reason"].as_str().unwrap_or_else(|| panic!("{name}缺少原因"));
             assert!(!reason.is_empty());
             if let Some(rule) = object.get("rule") {
                 let rule = rule.as_str().unwrap();
-                assert_eq!(rule, KNOWN_RULE, "未登记的已知问题规则");
-                assert!(table.rules.insert(rule.into(), reason.into()).is_none());
+                assert_eq!(rule, expected_rule, "未登记的{name}规则");
+                assert!(entries.rules.insert(rule.into(), reason.into()).is_none());
             } else {
+                assert!(object.contains_key("key"));
                 let key = item["key"].as_object().unwrap();
                 assert_eq!(key.len(), 4);
                 assert!(["ptes", "xs_cause", "nemu_cause", "isla_consistent_side"]
@@ -163,10 +187,9 @@ impl MismatchTable {
                             && hex.is_match(pte["value"].as_str().unwrap())
                     );
                 }
-                assert!(table.known.insert(super::io::canonical_json(&item["key"]), reason.into()).is_none());
+                assert!(entries.exact.insert(super::io::canonical_json(&item["key"]), reason.into()).is_none());
             }
         }
-        table
     }
 
     pub(super) fn record(
@@ -179,26 +202,32 @@ impl MismatchTable {
     ) -> Value {
         let key = mismatch_key(generated, observation);
         let identity = super::io::canonical_json(&key);
-        let rule = if observation["suspected_fault_priority"] == true {
-            Some(FAULT_PRIORITY_RULE)
-        } else if self.rules.contains_key(KNOWN_RULE) && reported_xs_ppn_fault(sample, generated, platform, observation)
-        {
-            Some(KNOWN_RULE)
+        let allowed_rule = (observation["suspected_fault_priority"] == true)
+            .then_some(FAULT_PRIORITY_RULE)
+            .filter(|rule| self.allowed.rules.contains_key(*rule));
+        let known_rule = reported_xs_ppn_fault(sample, generated, platform, observation)
+            .then_some(KNOWN_RULE)
+            .filter(|rule| self.known_bugs.rules.contains_key(*rule));
+        let allowed_reason = allowed_rule
+            .and_then(|rule| self.allowed.rules.get(rule).map(String::as_str))
+            .or_else(|| self.allowed.exact.get(&identity).map(String::as_str));
+        let known_reason = known_rule
+            .and_then(|rule| self.known_bugs.rules.get(rule).map(String::as_str))
+            .or_else(|| self.known_bugs.exact.get(&identity).map(String::as_str));
+        let (category, rule, reason, filtered) = if let Some(reason) = allowed_reason {
+            ("allowed_mismatch", allowed_rule, Some(reason), true)
+        } else if let Some(reason) = known_reason {
+            ("known_bug", known_rule, Some(reason), matches!(self.known_bug_policy, KnownBugPolicy::Filter))
         } else {
-            None
+            ("unknown", None, None, false)
         };
-        let reason = match rule {
-            Some(FAULT_PRIORITY_RULE) => Some("疑似两侧对同一非对齐访存使用不同的异常优先级"),
-            Some(rule) => self.rules.get(rule).map(String::as_str),
-            None => self.known.get(&identity).map(String::as_str),
-        };
-        let filtered = reason.is_some();
         if !self.groups.contains_key(&identity) {
             self.group_order.push(identity.clone());
         }
         let group = self.groups.entry(identity).or_insert_with(|| {
             let mut group =
-                json!({"key":key,"count":0,"filtered_samples":0,"representative":sample_ref,"known_reason":reason});
+                json!({"key":key,"count":0,"filtered_samples":0,"representative":sample_ref,"known_reason":reason,
+                    "category":category});
             if let Some(rule) = rule {
                 group["known_rule"] = json!(rule);
             }
@@ -206,14 +235,24 @@ impl MismatchTable {
         });
         group["count"] = json!(group["count"].as_u64().unwrap() + 1);
         group["filtered_samples"] = json!(group["filtered_samples"].as_u64().unwrap() + u64::from(filtered));
-        json!({"filtered":filtered,"group_key":key,"known_rule":rule,
-            "root_cause_key":root_cause_key(generated, platform, observation, rule)})
+        let mut result = json!({"category":category,"filtered":filtered,"group_key":key,"known_rule":rule,
+            "root_cause_key":root_cause_key(generated, platform, observation, rule)});
+        if category == "known_bug" {
+            result["policy"] = json!(match self.known_bug_policy {
+                KnownBugPolicy::Filter => "filter",
+                KnownBugPolicy::Guide => "guide",
+                KnownBugPolicy::Seed => "seed",
+            });
+        }
+        result
     }
 
     pub(super) fn summary(&self) -> Value {
         let groups: Vec<_> = self.group_order.iter().map(|identity| &self.groups[identity]).collect();
         json!({"groups":groups,"mismatch_samples":groups.iter().map(|g|g["count"].as_u64().unwrap()).sum::<u64>(),
-            "filtered_samples":groups.iter().map(|g|g["filtered_samples"].as_u64().unwrap()).sum::<u64>(),"known_entries":self.known.len()+self.rules.len()})
+            "filtered_samples":groups.iter().map(|g|g["filtered_samples"].as_u64().unwrap()).sum::<u64>(),
+            "allowed_entries":self.allowed.exact.len()+self.allowed.rules.len(),
+            "known_bug_entries":self.known_bugs.exact.len()+self.known_bugs.rules.len()})
     }
 }
 
@@ -302,13 +341,15 @@ pub(super) fn finish_result(
     trace: &[Value],
     log: &str,
     id: &str,
-    external_known_mismatches: Option<&Path>,
+    external_allowed_mismatches: Option<&Path>,
+    external_known_bugs: Option<&Path>,
+    known_bug_policy: KnownBugPolicy,
 ) -> Value {
     let status =
         u64::from_str_radix(sample.pre_registers["mstatus"]["struct"]["bits"]["bits"].as_str().unwrap(), 2).unwrap();
     let privilege = &sample.pre_registers["cur_privilege"]["enum"];
     let fields = json!({"sample_id":sample.sample_id,"isla_cause":generated.expected.cause,"xs_cause":null,"nemu_cause":null,
-        "isla_consistent_side":"unobserved","mismatch":{"filtered":false,"known_rule":null,"group_key":null},
+        "isla_consistent_side":"unobserved","mismatch":{"category":"unknown","filtered":false,"known_rule":null,"group_key":null},
         "prestate_context":{"privilege":privilege,"effective_privilege":privilege,"sum":status&(1<<18)!=0,"mxr":status&(1<<19)!=0,"mprv":false,"mpp":(status>>11)&3}});
     result.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
     if !super::classify::requires_observation(&result) {
@@ -339,8 +380,13 @@ pub(super) fn finish_result(
         {
             observation["suspected_fault_priority"] = json!(true);
         }
-        let known = known_mismatch_entries(external_known_mismatches);
-        let mut table = MismatchTable::new(&known);
+        let allowed = mismatch_entries(
+            vec![json!({"rule":FAULT_PRIORITY_RULE,"reason":"疑似两侧对同一非对齐访存使用不同的异常优先级"})],
+            external_allowed_mismatches,
+            "规范允许差异",
+        );
+        let known_bugs = mismatch_entries(known_bug_rules(), external_known_bugs, "已知硬件缺陷");
+        let mut table = MismatchTable::new(&allowed, &known_bugs, known_bug_policy);
         result["mismatch"] = table.record(sample, generated, platform, &observation, id);
         result["mismatch_summary"] = table.summary();
     }

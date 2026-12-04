@@ -160,6 +160,8 @@ struct DifftestResults {
     infrastructure: usize,
     filtered: usize,
     duplicate_unknown: usize,
+    allowed_mismatches: usize,
+    known_bugs: usize,
 }
 
 impl DifftestResults {
@@ -169,7 +171,8 @@ impl DifftestResults {
             &output.join("findings-summary.json"),
             &json!({"executed":self.timing.len(),"agree":self.agree,"mismatch":mismatches,
                 "filtered":self.filtered,"duplicate_unknown":self.duplicate_unknown,
-                "new_disagreements":mismatches-self.filtered-self.duplicate_unknown,
+                "allowed_mismatches":self.allowed_mismatches,"known_bugs":self.known_bugs,
+                "new_disagreements":mismatches-self.allowed_mismatches-self.known_bugs-self.duplicate_unknown,
                 "infrastructure_failures":self.infrastructure,"rule_counts":self.rules,
                 "groups":self.groups.values().collect::<Vec<_>>(),
                 "root_cause_groups":self.root_cause_groups.values().collect::<Vec<_>>() }),
@@ -225,11 +228,26 @@ impl Results<'_> {
             self.mutant_buckets.extend(feature.buckets.iter().map(|bucket| (feature.identity.clone(), bucket.clone())));
             self.observations.push(json!({"sample_id":index,"feature":feature,"novel":novel}));
             schedule.coverage.observe(index as u64, &feature);
-            if !options.feedback || !novel {
+            let known_bug =
+                feature.mismatch.as_ref().is_some_and(|finding| finding["mismatch_category"] == "known_bug");
+            let seed =
+                known_bug && feature.mismatch.as_ref().is_some_and(|finding| finding["known_bug_policy"] == "seed");
+            if !seed && (!options.feedback || !novel || known_bug) {
                 return None;
             }
             assert_eq!(self.records[index]["actual_certified"], true, "新增语料必须先认证");
             let sample = &self.judged[index].as_ref().unwrap()["sample"];
+            let mut concrete_sample = sample.clone();
+            concrete_sample.as_object_mut().unwrap().remove("sample_id");
+            if seed
+                && schedule.entries.iter().flatten().any(|entry| {
+                    let mut existing = serde_json::to_value(&entry.sample).unwrap();
+                    existing.as_object_mut().unwrap().remove("sample_id");
+                    existing == concrete_sample
+                })
+            {
+                return None;
+            }
             let input_id = format!("mutant:{index}");
             let added = json!({"identity":feature.identity,"input_id":input_id,
                 "parent":self.records[index]["parent_corpus_entry"],"sample":sample});
@@ -302,10 +320,18 @@ impl Results<'_> {
                     }
                     observed["classification"] = finding["classification"].clone();
                     observed["duplicate_of"] = finding["duplicate_of"].clone();
+                    match finding["mismatch_category"].as_str().expect("三方判定缺少差分分类") {
+                        "allowed_mismatch" => result.allowed_mismatches += 1,
+                        "known_bug" => result.known_bugs += 1,
+                        "unknown" => (),
+                        category => panic!("未知差分分类：{category}"),
+                    }
                     if finding["filtered"] == true {
                         result.filtered += 1;
-                        *result.rules.entry(finding["rule_id"].as_str().unwrap().into()).or_default() += 1;
-                    } else if finding["duplicate"] == true {
+                        if let Some(rule_id) = finding["rule_id"].as_str() {
+                            *result.rules.entry(rule_id.into()).or_default() += 1;
+                        }
+                    } else if finding["mismatch_category"] == "unknown" && finding["duplicate"] == true {
                         result.duplicate_unknown += 1;
                     }
                     if finding["infrastructure"] == true {

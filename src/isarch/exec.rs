@@ -3602,6 +3602,7 @@ mod tests {
                 certify_all: true,
                 avoid_known_ppn_overflow: false,
                 feedback: true,
+                known_bug_policy: fuzz::KnownBugPolicy::Filter,
                 difftest: None,
             }),
             ..Default::default()

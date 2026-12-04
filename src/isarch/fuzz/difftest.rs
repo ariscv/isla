@@ -40,7 +40,9 @@ pub struct Config {
     pub lock: PathBuf,
     pub files: PathBuf,
     pub observer: PathBuf,
-    pub known_mismatches: Option<PathBuf>,
+    pub allowed_mismatches: Option<PathBuf>,
+    pub known_bugs: Option<PathBuf>,
+    pub known_bug_policy: super::options::KnownBugPolicy,
     pub output: PathBuf,
     pub workers: usize,
     pub timeout: u64,
@@ -262,7 +264,7 @@ fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool)
 }
 
 pub(super) fn failure_result(sample_id: u64, bucket: &str, reason: String) -> Value {
-    json!({"sample_id":sample_id,"bucket":bucket,"reason":reason,"agree":false,"isla_cause":Value::Null,"xs_cause":Value::Null,"nemu_cause":Value::Null,"isla_consistent_side":"unobserved","phase":"worker","mismatch":{"filtered":false,"known_rule":Value::Null,"group_key":Value::Null},"elf_sha256":Value::Null})
+    json!({"sample_id":sample_id,"bucket":bucket,"reason":reason,"agree":false,"isla_cause":Value::Null,"xs_cause":Value::Null,"nemu_cause":Value::Null,"isla_consistent_side":"unobserved","phase":"worker","mismatch":{"category":"unknown","filtered":false,"known_rule":Value::Null,"group_key":Value::Null},"elf_sha256":Value::Null})
 }
 
 pub(super) struct ProcessOutcome {
@@ -478,7 +480,9 @@ else:
             lock: root.join("lock"),
             files: root.join("files"),
             observer: root.join("observer"),
-            known_mismatches: None,
+            allowed_mismatches: None,
+            known_bugs: None,
+            known_bug_policy: crate::isarch::fuzz::KnownBugPolicy::Filter,
             output: root.clone(),
             workers: 2,
             timeout: 1,

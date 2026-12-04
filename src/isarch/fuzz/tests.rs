@@ -113,6 +113,24 @@ fn feedback_excludes_untrusted_buckets_and_preserves_the_next_valid_observation(
 }
 
 #[test]
+fn feedback_never_credits_allowed_mismatches() {
+    use super::feedback::{CoverageFeedback, Feature};
+    let mut feedback = CoverageFeedback::default();
+    let mut feature = Feature::example("0", "a");
+    feedback.observe(0, &feature);
+    feature.buckets.insert("b".into());
+    for policy in ["filter", "guide", "seed"] {
+        feature.mismatch = Some(json!({
+            "mismatch_category":"allowed_mismatch","filtered":true,"infrastructure":false,
+            "known_bug_policy":policy
+        }));
+        assert!(!feedback.is_novel(&feature), "{policy}");
+        feedback.observe(1, &feature);
+    }
+    assert_eq!(feedback.summary()["class_value_buckets"], 1);
+}
+
+#[test]
 fn campaign_scheduler_rotates_and_balances_class_attempts() {
     let mut scheduler = super::campaign::ClassScheduler::new(3, Some(8));
     assert_eq!(scheduler.next_batch(2), vec![0, 1]);
@@ -249,6 +267,7 @@ fn p1b_path_aliases_start_at_one() {
         certify_all: false,
         avoid_known_ppn_overflow: false,
         feedback: true,
+        known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
     let record = json!({"sample_id":0,"operator":"M1","parent_path_signature":123,"parent_class_id":0});
@@ -351,6 +370,7 @@ fn session_rejects_old_corpus_missing_isa_state() {
         certify_all: false,
         avoid_known_ppn_overflow: false,
         feedback: true,
+        known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
     let error = Session::new(&options).err().unwrap();
@@ -404,6 +424,7 @@ fn mutation_metadata_identifies_current_corpus_entry() {
         certify_all: false,
         avoid_known_ppn_overflow: false,
         feedback: true,
+        known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
     let mut record = record;
@@ -445,6 +466,7 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
         certify_all: false,
         avoid_known_ppn_overflow: false,
         feedback: true,
+        known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
     let row = json!({"path_signature":123,"guard_vector":"0","sample":{"result":{"ctor":"Retire_Success"}}});
@@ -490,15 +512,19 @@ fn generation_drains_in_number_order() {
 fn difftest_oracle_keeps_unknown_causes_and_counts_rule_identity() {
     let oracle = super::oracle::ThreeWayOracle;
     let expected = json!({"isla_cause":15});
-    let observed = json!({"agree":false,"bucket":"xs!=nemu","phase":"execute","isla_cause":15,"xs_cause":7,"nemu_cause":15,"isla_consistent_side":"nemu","mismatch":{"filtered":true,"known_rule":"xs_leaf_ppn_af_over_permission_pf","group_key":{"ptes":[]}}});
+    let observed = json!({"agree":false,"bucket":"xs!=nemu","phase":"execute","isla_cause":15,"xs_cause":7,"nemu_cause":15,"isla_consistent_side":"nemu","mismatch":{"category":"known_bug","policy":"filter","filtered":true,"known_rule":"xs_leaf_ppn_af_over_permission_pf","group_key":{"ptes":[]}}});
     let finding = oracle.compare(&expected, &observed).unwrap();
     assert_eq!(finding["fields"], json!(["cause"]));
     assert_eq!(finding["rule_id"], "R-XS-001");
     let mut unknown = observed.clone();
+    unknown["mismatch"]["category"] = json!("unknown");
+    unknown["mismatch"]["policy"] = Value::Null;
     unknown["mismatch"]["filtered"] = json!(false);
     unknown["mismatch"]["known_rule"] = Value::Null;
     assert_eq!(oracle.compare(&expected, &unknown).unwrap()["rule_id"], Value::Null);
     let mut exact_known = unknown.clone();
+    exact_known["mismatch"]["category"] = json!("known_bug");
+    exact_known["mismatch"]["policy"] = json!("filter");
     exact_known["mismatch"]["filtered"] = json!(true);
     let exact_finding = oracle.compare(&expected, &exact_known).unwrap();
     assert_eq!(exact_finding["classification"], "suspected-known");
