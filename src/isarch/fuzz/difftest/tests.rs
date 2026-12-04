@@ -611,8 +611,12 @@ fn live_scheduler_local_and_4090_five_samples_match_original() {
                 timeout: 30,
             };
             let mut executor = DifftestExecutor::new(config);
-            executor.submit(vec![(index, sample.clone())]);
-            let result = executor.drain().remove(0).1;
+            assert!(executor.submit_one(index, sample.clone()));
+            let result = loop {
+                if let Some((_, result)) = executor.recv_timeout(std::time::Duration::from_secs(30)) {
+                    break result;
+                }
+            };
             drop(executor);
             for key in ["bucket", "agree", "isla_cause", "xs_cause", "nemu_cause", "isla_consistent_side", "mismatch"] {
                 if result[key] != previous[label][key] {

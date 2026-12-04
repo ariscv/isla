@@ -511,7 +511,6 @@ fn isla_main() -> i32 {
     opts.optopt("", "fuzz-mutations", "Python 变异记录；读取父 corpus entry 并逐字节应用改动", "<mutations.json>");
     opts.optopt("", "fuzz-output", "新建输出目录（绝对路径），输出 samples v1 / judged v1", "<directory>");
     opts.optopt("", "fuzz-seed", "随机数初值，每个 mutant 按场景与编号派生独立随机流，默认 0", "<u64>");
-    opts.optopt("", "fuzz-batch-size", "批量大小，整批完成后更新调度，默认 256", "<number>");
     opts.optopt("", "fuzz-budget", "campaign 的变异体数量上限，缺省不限", "<number>");
     opts.optopt(
         "",

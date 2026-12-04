@@ -108,7 +108,6 @@ pub struct Options {
     pub mutations: Option<PathBuf>,
     pub output: PathBuf,
     pub random_seed: u64,
-    pub batch_size: usize,
     pub budget: Option<usize>,
     pub control_percent: usize,
     pub certify_all: bool,
@@ -146,11 +145,6 @@ impl Options {
                 .unwrap_or_else(|| "0".into())
                 .parse()
                 .map_err(|e| format!("随机数初值无效：{e}"))?,
-            batch_size: matches
-                .opt_str("fuzz-batch-size")
-                .unwrap_or_else(|| "256".into())
-                .parse()
-                .map_err(|e| format!("批量大小无效：{e}"))?,
             budget: matches
                 .opt_str("fuzz-budget")
                 .map(|value| value.parse::<usize>())
@@ -294,8 +288,8 @@ impl Options {
         if options.difftest.is_some() && !matches!(options.mode, Mode::Campaign) {
             return Err("--executor difftest 仅用于 campaign".into());
         }
-        if options.scenario.is_empty() || options.batch_size == 0 {
-            return Err("场景 id 不得为空，批量大小必须大于零".into());
+        if options.scenario.is_empty() {
+            return Err("场景 id 不得为空".into());
         }
         if options.budget == Some(0) || options.control_percent > 100 {
             return Err("预算必须大于零，对照百分比必须在 0 到 100 之间".into());
@@ -337,6 +331,14 @@ mod cache_fuzz_tests {
         assert_eq!(EmuHost::Local.max_workers(), expected);
     }
 
+    #[test]
+    fn removed_fuzz_batch_size_is_rejected() {
+        assert_eq!(
+            parser().parse(["--fuzz-batch-size", "2"]).unwrap_err(),
+            getopts::Fail::UnrecognizedOption("fuzz-batch-size".into())
+        );
+    }
+
     fn parser() -> getopts::Options {
         let mut parser = getopts::Options::new();
         for name in [
@@ -349,7 +351,6 @@ mod cache_fuzz_tests {
             "fuzz-inputs",
             "fuzz-mutations",
             "fuzz-seed",
-            "fuzz-batch-size",
             "fuzz-budget",
             "fuzz-feedback",
             "executor",
