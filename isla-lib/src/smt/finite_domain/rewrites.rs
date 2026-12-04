@@ -2,6 +2,7 @@
 use super::*;
 use crate::executor::stats::memory_stats::map_bytes;
 use prefix_index::ProjectionAsts;
+use projection::{ast_children, AstChildren};
 use std::mem::size_of;
 
 type Replacement = (Z3_ast, Z3_ast);
@@ -268,10 +269,9 @@ impl InputDependencies {
             }
             let mut mask = self.anchors.get(&node).copied().unwrap_or(0);
             unsafe {
-                match Z3_get_ast_kind(z3, node) {
-                    AstKind::App => {
-                        let app = Z3_to_app(z3, node);
-                        let children = (0..Z3_get_app_num_args(z3, app)).map(|i| Z3_get_app_arg(z3, app, i));
+                match ast_children(z3, node) {
+                    AstChildren::Application(app, arity) => {
+                        let children = (0..arity).map(|i| Z3_get_app_arg(z3, app, i));
                         if !expanded {
                             pending.push((node, true));
                             pending.extend(
@@ -283,9 +283,9 @@ impl InputDependencies {
                             mask |= self.nodes[&child];
                         }
                     }
-                    AstKind::Numeral | AstKind::Var => (),
+                    AstChildren::Leaf => (),
                     // Z3 按完整替换表处理量词的绑定深度和模式。
-                    _ => mask = u128::MAX,
+                    AstChildren::Opaque => mask = u128::MAX,
                 }
             }
             self.nodes.insert(node, mask);
@@ -356,9 +356,8 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                 continue;
             }
             let result = unsafe {
-                if Z3_get_ast_kind(z3, node) == AstKind::App {
-                    let app = Z3_to_app(z3, node);
-                    let count = Z3_get_app_num_args(z3, app);
+                let children = ast_children(z3, node);
+                if let AstChildren::Application(app, count) = children {
                     let children = (0..count).map(|i| Z3_get_app_arg(z3, app, i));
                     if !expanded {
                         pending.push((node, true));
@@ -394,7 +393,7 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                     };
                     let raw = if changed { Z3_update_term(z3, node, count, args.as_ptr()) } else { node };
                     Rebuilt { raw, truth }
-                } else if Z3_get_ast_kind(z3, node) == AstKind::Quantifier {
+                } else if matches!(children, AstChildren::Opaque) && Z3_get_ast_kind(z3, node) == AstKind::Quantifier {
                     let (from, to): (Vec<_>, Vec<_>) = replacements.iter().copied().unzip();
                     scratch.retain(node);
                     Rebuilt { raw: scratch.keep(scratch.get(node).substitute_many(&from, &to)?), truth: None }

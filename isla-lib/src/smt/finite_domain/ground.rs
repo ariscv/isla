@@ -312,15 +312,11 @@ pub(in crate::smt) fn fold_shallow<'ctx>(input: &Ast<'ctx>) -> Option<Ast<'ctx>>
         if evaluator.constant(input.z3_ast).is_some() {
             return Some(input.clone());
         }
-        if Z3_get_ast_kind(z3, input.z3_ast) != AstKind::App {
-            return None;
-        }
-        let app = Z3_to_app(z3, input.z3_ast);
+        let (app, kind) = rewrite::application(z3, input.z3_ast)?;
         let arity = Z3_get_app_num_args(z3, app) as usize;
         if !(1..=3).contains(&arity) {
             return None;
         }
-        let kind = rewrite::decl_kind_raw(z3, Z3_get_app_decl(z3, app));
         let arg = |i| Z3_get_app_arg(z3, app, i);
         if kind == DeclKind::EQ as u32 && arg(0) == arg(1) {
             return Some(Ast::mk_bool(input.ctx, true));
@@ -411,7 +407,7 @@ impl<'a> AstEvaluator<'a> {
                 Z3_L_FALSE => Some(Value::Bool(false)),
                 _ => None,
             },
-            SortKind::BV if Z3_is_numeral_ast(z3, node) => {
+            SortKind::BV if rewrite::is_bitvector_numeral(z3, node) => {
                 let width = Z3_get_bv_sort_size(z3, sort);
                 let bits = match width {
                     1..=64 => {
@@ -448,12 +444,10 @@ impl<'a> AstEvaluator<'a> {
 
     unsafe fn term(&self, node: Z3_ast) -> Option<Term<Z3_ast>> {
         let z3 = self.ctx.z3_ctx;
-        match Z3_get_ast_kind(z3, node) {
-            AstKind::Numeral => return self.constant(node).map(Term::Constant),
-            AstKind::App => (),
-            _ => return None,
+        let (app, kind) = rewrite::application(z3, node)?;
+        if kind == DeclKind::BNUM as u32 {
+            return self.constant(node).map(Term::Constant);
         }
-        let app = Z3_to_app(z3, node);
         let decl = Z3_get_app_decl(z3, app);
         let arg = |i| Z3_get_app_arg(z3, app, i);
         let parameter = |i| u32::try_from(Z3_get_decl_int_parameter(z3, decl, i)).expect("位宽参数应为非负数");
@@ -465,7 +459,6 @@ impl<'a> AstEvaluator<'a> {
                 }
             };
         }
-        let kind = rewrite::decl_kind_raw(z3, decl);
         if kind == DeclKind::TRUE as u32 || kind == DeclKind::FALSE as u32 {
             return Some(Term::Constant(Value::Bool(kind == DeclKind::TRUE as u32)));
         }

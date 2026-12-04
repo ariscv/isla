@@ -268,11 +268,7 @@ impl Ast<'_> {
         // 这些规则的原生残余必为 true/false。即使另一侧含符号值也可判定。
         unsafe {
             let z3 = self.ctx.z3_ctx;
-            if Z3_get_ast_kind(z3, self.z3_ast) != AstKind::App {
-                return None;
-            }
-            let app = Z3_to_app(z3, self.z3_ast);
-            let kind = rewrite::decl_kind_raw(z3, Z3_get_app_decl(z3, app));
+            let (app, kind) = rewrite::application(z3, self.z3_ast)?;
             let arg = |i| Z3_get_app_arg(z3, app, i);
             let truth = |i| match Z3_get_bool_value(z3, arg(i)) {
                 Z3_L_TRUE => Some(true),
@@ -295,13 +291,10 @@ impl Ast<'_> {
 }
 
 unsafe fn numeral(ctx: &Context, ast: Z3_ast) -> Option<u128> {
-    if !Z3_is_numeral_ast(ctx.z3_ctx, ast) {
+    if !rewrite::is_bitvector_numeral(ctx.z3_ctx, ast) {
         return None;
     }
     let sort = Z3_get_sort(ctx.z3_ctx, ast);
-    if Z3_get_sort_kind(ctx.z3_ctx, sort) != SortKind::BV {
-        return None;
-    }
     let width = Z3_get_bv_sort_size(ctx.z3_ctx, sort);
     if width > 128 {
         return None;
@@ -344,13 +337,6 @@ unsafe fn bv_width(z3: Z3_context, ast: Z3_ast) -> Option<u32> {
     (Z3_get_sort_kind(z3, sort) == SortKind::BV).then(|| Z3_get_bv_sort_size(z3, sort))
 }
 
-unsafe fn bv_application(z3: Z3_context, ast: Z3_ast) -> Option<(Z3_app, Z3_func_decl)> {
-    (Z3_get_ast_kind(z3, ast) == AstKind::App).then(|| {
-        let app = Z3_to_app(z3, ast);
-        (app, Z3_get_app_decl(z3, app))
-    })
-}
-
 unsafe fn bitvector_range(ctx: &Context, root: Z3_ast) -> Option<BitvectorRange> {
     enum Visit {
         Enter(Z3_ast),
@@ -389,11 +375,10 @@ unsafe fn bitvector_range(ctx: &Context, root: Z3_ast) -> Option<BitvectorRange>
             bounds.insert(ast, Some(with_signed((signed, signed))));
             continue;
         }
-        let Some((app, decl)) = bv_application(z3, ast) else {
+        let Some((app, kind)) = rewrite::application(z3, ast) else {
             bounds.insert(ast, Some(full));
             continue;
         };
-        let kind = rewrite::decl_kind_raw(z3, decl);
         let arg = |index| Z3_get_app_arg(z3, app, index);
         let arity = Z3_get_app_num_args(z3, app);
         if !children_ready && kind == DeclKind::CONCAT as u32 && numeral(ctx, arg(0)).is_none() {
@@ -456,6 +441,7 @@ unsafe fn bitvector_range(ctx: &Context, root: Z3_ast) -> Option<BitvectorRange>
                 }
                 k if k == DeclKind::ZERO_EXT as u32 => Some(from_upper(operand(0)?.unsigned_upper)),
                 k if k == DeclKind::EXTRACT as u32 => {
+                    let decl = Z3_get_app_decl(z3, app);
                     let low = u32::try_from(Z3_get_decl_int_parameter(z3, decl, 1)).unwrap();
                     Some(operand(0).map_or(full, |value| from_upper((value.unsigned_upper >> low).min(mask))))
                 }
@@ -532,8 +518,7 @@ unsafe fn structural_comparison(ctx: &Context, ast: Z3_ast) -> Option<bool> {
     let mut ast = ast;
     let mut negated = false;
     let (app, kind) = loop {
-        let (app, decl) = bv_application(z3, ast)?;
-        let kind = rewrite::decl_kind_raw(z3, decl);
+        let (app, kind) = rewrite::application(z3, ast)?;
         if kind != DeclKind::NOT as u32 {
             break (app, kind);
         }
@@ -553,7 +538,7 @@ unsafe fn structural_comparison(ctx: &Context, ast: Z3_ast) -> Option<bool> {
         }
         k if [DeclKind::SLT, DeclKind::SLEQ, DeclKind::SGT, DeclKind::SGEQ].map(|d| d as u32).contains(&k) => {
             // 常量阈值与有符号区间比较。区间跨过阈值或运算可能回绕时保留未决分支。
-            if !Z3_is_numeral_ast(z3, left) && !Z3_is_numeral_ast(z3, right) {
+            if !rewrite::is_bitvector_numeral(z3, left) && !rewrite::is_bitvector_numeral(z3, right) {
                 return None;
             }
             let (a, b) =
