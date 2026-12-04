@@ -45,9 +45,16 @@ pub enum EmuHost {
     Scheduler { entry: PathBuf, config: PathBuf, node: String, bundle: String, cores: usize },
 }
 impl EmuHost {
-    pub(super) fn max_workers(&self) -> usize {
+    pub(super) fn default_workers(&self) -> usize {
         match self {
             Self::Local => 4,
+            Self::Scheduler { .. } => 1,
+        }
+    }
+
+    pub(super) fn max_workers(&self) -> usize {
+        match self {
+            Self::Local => std::thread::available_parallelism().map_or(4, |parallelism| (parallelism.get() / 4).max(4)),
             // 每个调用拥有一个独立 controller；同一节点只能有一个 owner。
             Self::Scheduler { .. } => 1,
         }
@@ -205,7 +212,7 @@ impl Options {
                         .map(|value| value.parse::<usize>())
                         .transpose()
                         .map_err(|e| e.to_string())?
-                        .unwrap_or(max_workers);
+                        .unwrap_or_else(|| host.default_workers());
                     if !(1..=max_workers).contains(&workers) || !(1..=600).contains(&timeout) {
                         return Err(format!("当前宿主并发为 1..{max_workers}，单例超时为 1..600 秒"));
                     }
@@ -297,8 +304,14 @@ impl Options {
 #[cfg(test)]
 mod cache_fuzz_tests {
     use super::*;
+
     #[test]
-    fn cache_fuzz_only_cache_can_omit_corpus() {
+    fn local_emu_workers_follow_available_parallelism_with_four_worker_floor() {
+        let expected = std::thread::available_parallelism().map_or(4, |parallelism| parallelism.get() / 4).max(4);
+        assert_eq!(EmuHost::Local.max_workers(), expected);
+    }
+
+    fn parser() -> getopts::Options {
         let mut parser = getopts::Options::new();
         for name in [
             "fuzz-mode",
@@ -314,6 +327,17 @@ mod cache_fuzz_tests {
             "fuzz-budget",
             "fuzz-feedback",
             "executor",
+            "difftest-timeout",
+            "difftest-backend",
+            "difftest-host",
+            "difftest-workers",
+            "difftest-max-cycles",
+            "difftest-files",
+            "difftest-profile",
+            "difftest-lock",
+            "difftest-observer",
+            "testcase-compiler",
+            "testcase-entry-mode",
         ] {
             parser.optopt("", name, "", "VALUE");
         }
@@ -329,13 +353,61 @@ mod cache_fuzz_tests {
         ] {
             parser.optflag("", name, "");
         }
+        parser
+    }
+
+    fn parse_local_difftest(extra_args: &[&str]) -> Result<Options, String> {
+        let existing_file = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let mut args = vec![
+            "--fuzz-mode",
+            "campaign",
+            "--fuzz-scenario",
+            "example",
+            "--fuzz-output",
+            "unused",
+            "--fuzz-control-percent",
+            "0",
+            "--path-cache-read",
+            "cache",
+            "--executor",
+            "difftest",
+            "--difftest-files",
+            existing_file,
+            "--difftest-profile",
+            existing_file,
+            "--difftest-lock",
+            existing_file,
+            "--difftest-observer",
+            existing_file,
+        ];
+        args.extend_from_slice(extra_args);
+        Options::parse(&parser().parse(args).unwrap())
+    }
+
+    #[test]
+    fn local_difftest_defaults_to_four_workers() {
+        let options = parse_local_difftest(&[]).unwrap();
+        assert_eq!(options.difftest.unwrap().workers, 4);
+    }
+
+    #[test]
+    fn local_difftest_rejects_workers_above_host_limit() {
+        let max_workers = EmuHost::Local.max_workers();
+        let workers = (max_workers + 1).to_string();
+        let error = parse_local_difftest(&["--difftest-workers", &workers]).unwrap_err();
+        assert!(error.contains(&format!("1..{max_workers}")), "{error}");
+    }
+
+    #[test]
+    fn cache_fuzz_only_cache_can_omit_corpus() {
+        let parser = parser();
         let args = [
             "--fuzz-mode",
             "campaign",
             "--fuzz-scenario",
             "example",
             "--fuzz-output",
-            "/tmp/unused",
+            "unused",
             "--fuzz-control-percent",
             "0",
         ];
