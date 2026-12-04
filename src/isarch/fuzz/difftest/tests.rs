@@ -137,6 +137,120 @@ fn cancellation_results_match_historical_worker_failures() {
 }
 
 #[test]
+fn native_result_keeps_both_log_streams_and_process_evidence() {
+    let signal_lock = SIGNAL_TEST_LOCK.lock().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture: Value =
+        serde_json::from_reader(std::fs::File::open(root.join("tests/difftest_fixtures/000.json")).unwrap()).unwrap();
+    let sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let directory = root.join(format!("output/fuzz-unit/native-result-{nonce}"));
+    std::fs::create_dir_all(&directory).unwrap();
+    let profile = directory.join("profile.json");
+    let lock = directory.join("profile.lock.json");
+    let files = directory.join("files.json");
+    let emu = directory.join("emu");
+    let nemu = directory.join("nemu.so");
+    let observer = directory.join("native-observer.so");
+    io::write_json(&profile, &fixture["profile"]);
+    let mut generation = serde_json::Map::new();
+    for name in ["regions", "harness", "isa", "csr_init", "ir", "isla"] {
+        generation.insert(name.into(), fixture["profile"][name].clone());
+    }
+    use sha2::{Digest, Sha256};
+    let digest = |value: &Value| {
+        let mut hash = Sha256::new();
+        hash.input(io::canonical_json(value).as_bytes());
+        format!("{:x}", hash.result())
+    };
+    io::write_json(
+        &lock,
+        &json!({"schema_version":1,"platform_gen_sha256":digest(&json!(generation)),"platform_env_sha256":digest(&fixture["profile"]["env"])}),
+    );
+    let emu_link = directory.join("emu-link");
+    let nemu_link = directory.join("nemu-link");
+    std::os::unix::fs::symlink(&emu, &emu_link).unwrap();
+    std::os::unix::fs::symlink(&nemu, &nemu_link).unwrap();
+    io::write_json(&files, &json!({"emu":emu_link,"nemu":nemu_link}));
+    std::fs::write(&emu, "#!/bin/sh\nprintf '标准输出\\n'\nprintf '标准错误\\n' >&2\ncase $PWD in *000000) exit 7;; *) kill -TERM $$;; esac\n").unwrap();
+    std::fs::set_permissions(&emu, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(&nemu, "测试 NEMU").unwrap();
+    std::fs::write(&observer, "测试观察器").unwrap();
+    let config = Config {
+        backend: crate::isarch::fuzz::options::DifftestBackend::Rust,
+        host: crate::isarch::fuzz::options::EmuHost::Local,
+        testcase: crate::isarch::fuzz::TestcaseOptions::default(),
+        max_cycles: 100000,
+        worker: directory.join("unused"),
+        profile,
+        lock,
+        files,
+        observer,
+        output: directory.clone(),
+        workers: 1,
+        timeout: 5,
+    };
+    for (index, code, signal, terminated) in [(0, json!(7), Value::Null, false), (1, Value::Null, json!(15), true)] {
+        let result = super::native::run(&config, &config.host, index, &sample, &AtomicBool::new(false));
+        assert_eq!(result["bucket"], "other-failure", "{result}");
+        let observed = super::super::report::difftest_observation(&result);
+        assert_eq!(observed["exit_code"], code);
+        assert_eq!(observed["signal"], signal);
+        assert_eq!(observed["terminated"], terminated);
+        assert_eq!(observed["log_complete"], true);
+        assert_eq!(observed["emu_path"], json!(emu));
+        assert_eq!(observed["nemu_path"], json!(nemu));
+        assert_eq!(result["command"][2], json!(directory.join(format!("input-{index:06}/program.elf"))));
+        assert_eq!(
+            std::fs::read_to_string(directory.join(format!("input-{index:06}/difftest.log"))).unwrap(),
+            "标准输出\n标准错误\n"
+        );
+    }
+    drop(signal_lock);
+}
+
+#[test]
+fn scheduler_launcher_resolves_the_elf_and_records_the_bundle_binaries() {
+    use std::os::unix::fs::PermissionsExt;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("output/fuzz-unit/scheduler-launch-{nonce}"));
+    let bundle = root.join("bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let launcher = bundle.join("run-emu.sh");
+    let emu = bundle.join("emu");
+    let nemu = bundle.join("nemu.so");
+    std::fs::write(&launcher, "#!/bin/sh\nexec \"$(dirname \"$0\")/emu\" \"$@\"\n").unwrap();
+    std::fs::write(&emu, "#!/bin/sh\nprintf '%s\\n' \"$2\" \"$4\" \"$XIANGSHAN_DIFF_SO\"\nkill -TERM $$\n").unwrap();
+    for executable in [&launcher, &emu] {
+        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let script = root.join("launch-emu.py");
+    let elf = root.join("program.elf");
+    let observer = root.join("observer.so");
+    std::fs::write(&script, include_str!("launch_emu.py")).unwrap();
+    for path in [&elf, &observer, &nemu] {
+        std::fs::write(path, "fixture").unwrap();
+    }
+    let output = Command::new("python3")
+        .arg(&script)
+        .arg(&launcher)
+        .arg("10")
+        .current_dir(&root)
+        .env("XIANGSHAN_DIFF_SO", &nemu)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(143));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{}\n{}\n{}\n", elf.display(), observer.display(), nemu.display())
+    );
+    let evidence: Value =
+        serde_json::from_reader(std::fs::File::open(root.join("emu-execution.json")).unwrap()).unwrap();
+    assert_eq!(evidence, json!({"emu_path":emu,"nemu_path":nemu,"status":-15}));
+}
+
+#[test]
 fn canonical_json_sorts_nested_keys_independent_of_insertion_order() {
     let value: Value = serde_json::from_str(r#"{"z":{"y":1,"a":2},"a":[{"c":true,"b":null}]}"#).unwrap();
     assert_eq!(io::canonical_json(&value), r#"{"a":[{"b":null,"c":true}],"z":{"a":2,"y":1}}"#);
@@ -297,6 +411,7 @@ int main(int argc,char **argv){
 
 #[test]
 fn scheduler_host_uses_declared_task_and_fetches_retained_artifacts() {
+    let signal_lock = SIGNAL_TEST_LOCK.lock().unwrap();
     use crate::isarch::fuzz::options::{DifftestBackend, EmuHost};
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("output/testcase-l2l3/scheduler-unit-{nonce}"));
@@ -307,8 +422,9 @@ fn scheduler_host_uses_declared_task_and_fetches_retained_artifacts() {
 args=sys.argv[1:]
 get=lambda key:args[args.index(key)+1]
 task=json.loads(pathlib.Path(get('--command-task')).read_text())
-assert task['cores']==4 and task['argv'][0]=='~/emu-bundle/run-emu.sh'
-assert task['argv'][1:3]==['-i','./program.elf']
+assert task['cores']==4
+assert task['argv']==['/usr/bin/env','python3','./launch-emu.py','~/emu-bundle/run-emu.sh','100000']
+assert task['outputs']==['native-nemu-trace.jsonl','emu-execution.json']
 assert task['environment']['PAYLOAD_PC']=='0x50'
 assert task['links']['riscv64-nemu-interpreter-so']=='~/emu-bundle/riscv64-nemu-interpreter-so'
 assert get('--node')=='public-4090server'
@@ -323,7 +439,7 @@ if d.parent.name.startswith('case-cancel'):
 args=sys.argv[1:];p=pathlib.Path(args[args.index('--destination')+1])
 assert args[-1]=='fetch'
 with tarfile.open(p,'w:gz') as a:
- for name,data in [('stdout.log',b'HIT GOOD TRAP at pc = 0x64\n'),('root/native-nemu-trace.jsonl',b'{"event":"step"}\n')]:
+ for name,data in [('stdout.log',b'HIT GOOD TRAP at pc = 0x64\n'),('root/native-nemu-trace.jsonl',b'{"event":"step"}\n'),('root/emu-execution.json',b'{"emu_path":"/node/bundle/emu","nemu_path":"/node/bundle/nemu.so","status":0}\n')]:
   info=tarfile.TarInfo('a'*32+'/attempt-'+'b'*32+'/work/'+name);info.size=len(data);a.addfile(info,io.BytesIO(data))
 "#).unwrap();
     let directory = root.join("case");
@@ -363,8 +479,13 @@ with tarfile.open(p,'w:gz') as a:
         build_command: vec![],
     };
     let probe = super::host::run(&host, &config, &built, &json!({}), &directory, &AtomicBool::new(false)).unwrap();
-    assert_eq!(probe.outcome.code, Some(0));
-    assert!(directory.join("difftest.log").exists());
+    assert_eq!(probe.outcome.code(), Some(0));
+    assert_eq!(probe.elapsed, 1.2);
+    assert_eq!(
+        serde_json::to_value(probe.paths.unwrap()).unwrap(),
+        json!({"emu_path":"/node/bundle/emu","nemu_path":"/node/bundle/nemu.so"})
+    );
+    assert_eq!(std::fs::read_to_string(directory.join("difftest.log")).unwrap(), "HIT GOOD TRAP at pc = 0x64\n");
     assert!(directory.join("native-nemu-trace.jsonl").exists());
     assert!(directory.join("scheduler-run/ended.json").exists());
     assert!(directory.join("scheduler-artifacts.tar.gz").exists());
@@ -375,6 +496,7 @@ with tarfile.open(p,'w:gz') as a:
         assert!(probe.outcome.cancelled);
         assert!(!cancelled.join("scheduler-artifacts.tar.gz").exists());
     }
+    drop(signal_lock);
 }
 
 /// 通过同一个 scheduler 入口在本机和 4090 重放原实机验证的前五份输入。

@@ -6,6 +6,38 @@ use isla_lib::executor::samples::Sample;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) fn difftest_observation(raw: &Value) -> Value {
+    let mut observed = Value::Object(
+        [
+            "sample_id",
+            "agree",
+            "bucket",
+            "reason",
+            "isla_cause",
+            "xs_cause",
+            "nemu_cause",
+            "isla_consistent_side",
+            "phase",
+            "mismatch",
+            "elapsed",
+            "exit_code",
+            "signal",
+            "emu_path",
+            "nemu_path",
+            "elf_sha256",
+        ]
+        .into_iter()
+        .map(|field| (field.into(), raw[field].clone()))
+        .collect(),
+    );
+    observed["cancelled"] = json!(raw["cancelled"] == true || raw["bucket"] == "cancelled");
+    observed["timed_out"] = json!(raw["timed_out"] == true || raw["bucket"] == "timeout");
+    observed["terminated"] =
+        json!(raw["terminated"] == true || observed["cancelled"] == true || observed["timed_out"] == true);
+    observed["log_complete"] = json!(raw["log_complete"] == true);
+    observed
+}
+
 pub fn write(
     options: &Options,
     directory: &Directory,

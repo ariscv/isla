@@ -7,10 +7,10 @@ mod observe;
 use super::{io, Executor};
 use isla_lib::executor::samples::Sample;
 use serde_json::{json, Value};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::{
-    path::PathBuf,
-    process::Command,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -21,6 +21,8 @@ use std::{
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 extern "C" fn cancelled(signal: libc::c_int) {
     assert!(signal == libc::SIGINT || signal == libc::SIGTERM);
     CANCELLED.store(true, Ordering::SeqCst);
@@ -82,6 +84,7 @@ impl Drop for CampaignCancellation {
                 assert_eq!(libc::sigaction(*signal, action, std::ptr::null_mut()), 0);
             }
         }
+        CANCELLED.store(false, Ordering::SeqCst);
         ACTIVE.store(false, Ordering::SeqCst);
     }
 }
@@ -98,21 +101,28 @@ pub struct DifftestExecutor {
 
 // 子进程可能自行 setsid；只杀 worker 所在进程组不能覆盖 emu。
 fn descendants(pid: i32, out: &mut Vec<i32>) {
-    let path = format!("/proc/{pid}/task/{pid}/children");
-    match std::fs::read_to_string(path) {
-        Ok(children) => {
-            for child in children.split_whitespace() {
-                let child = child.parse::<i32>().unwrap();
-                descendants(child, out);
-                out.push(child);
+    let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
+        Ok(tasks) => tasks,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => panic!("读取所属进程的线程失败：{error}"),
+    };
+    for task in tasks {
+        let path = task.unwrap().path().join("children");
+        match std::fs::read_to_string(path) {
+            Ok(children) => {
+                for child in children.split_whitespace() {
+                    let child = child.parse::<i32>().unwrap();
+                    descendants(child, out);
+                    out.push(child);
+                }
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => panic!("读取所属进程树失败：{error}"),
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-        Err(error) => panic!("读取所属进程树失败：{error}"),
     }
 }
 
-fn stop_process(child: &mut std::process::Child) {
+fn stop_process(child: &mut std::process::Child) -> ExitStatus {
     let mut owned = Vec::new();
     descendants(child.id() as i32, &mut owned);
     unsafe {
@@ -133,7 +143,7 @@ fn stop_process(child: &mut std::process::Child) {
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
-    child.wait().expect("回收差分子进程失败");
+    let status = child.wait().expect("回收差分子进程失败");
     let started = Instant::now();
     for pid in owned {
         loop {
@@ -145,15 +155,37 @@ fn stop_process(child: &mut std::process::Child) {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    status
 }
 
 fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool) -> Value {
     let directory = config.output.join(format!("input-{index:06}"));
-    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::create_dir_all(&config.output).unwrap();
+    std::fs::create_dir(&directory).expect("差分输入目录必须全新，禁止覆盖既有证据");
+    let directory = directory.canonicalize().unwrap();
     let input = directory.join("certified.jsonl");
     io::write_lines(&input, &[sample]);
+    let failure = |bucket: &str, reason: String| failure_result(sample.sample_id, bucket, reason);
+    let files = directory.join("files.json");
+    let mut manifest: Value =
+        serde_json::from_reader(std::fs::File::open(&config.files).expect("无法打开差分工具清单"))
+            .expect("差分工具清单 JSON 损坏");
+    let paths = match host::local_executables(&manifest) {
+        Ok(paths) => paths,
+        Err(reason) => {
+            let result = failure("worker-error", reason);
+            io::write_json(&directory.join("result.json"), &result);
+            return result;
+        }
+    };
+    manifest["emu"] = json!(paths.emu_path);
+    manifest["nemu"] = json!(paths.nemu_path);
+    io::write_json(&files, &manifest);
     let log = std::fs::File::create(directory.join("worker.log")).unwrap();
     let mut command = Command::new("python3");
+    let difftest_dir = std::env::var_os("DIFFTEST_XIANGSHAN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| super::options::difftest_source_dir(Path::new(env!("CARGO_MANIFEST_DIR"))));
     command
         .arg(&config.worker)
         .args(["--input"])
@@ -163,7 +195,7 @@ fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool)
         .arg("--lock")
         .arg(&config.lock)
         .arg("--files")
-        .arg(&config.files)
+        .arg(&files)
         .arg("--observer")
         .arg(&config.observer)
         .arg("--output")
@@ -172,52 +204,46 @@ fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool)
         .arg(config.timeout.to_string())
         .arg("--compiler")
         .arg(&config.testcase.compiler)
+        .env("DIFFTEST_XIANGSHAN_DIR", difftest_dir)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("TMPDIR", &directory)
         .stdout(log.try_clone().unwrap())
-        .stderr(log)
-        .process_group(0);
-    let failure = |bucket: &str, reason: String| failure_result(sample.sample_id, bucket, reason);
-    if stop.load(Ordering::SeqCst) || cancelled_requested() {
-        return failure("cancelled", "批次已取消".into());
-    }
-    let parent_pid = std::process::id() as libc::pid_t;
-    unsafe {
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::getppid() != parent_pid {
-                libc::_exit(1);
-            }
-            Ok(())
-        });
-    }
-    let mut child = command.spawn().expect("无法启动 Python worker");
+        .stderr(log);
     let started = Instant::now();
-    let result = loop {
-        if stop.load(Ordering::SeqCst) || cancelled_requested() {
-            stop_process(&mut child);
-            break failure("cancelled", "批次已取消，已清理进程树".into());
-        }
-        if started.elapsed() > Duration::from_secs(config.timeout + 30) {
-            stop_process(&mut child);
-            break failure("timeout", "Python worker 超时，已清理进程树".into());
-        }
-        if let Some(status) = child.try_wait().unwrap() {
-            if status.success() {
-                let value: Value = serde_json::from_reader(
+    let result = match run_command(&mut command, Some(stop), Duration::from_secs(config.timeout + 30)) {
+        Ok(outcome) => {
+            if outcome.code() == Some(0) {
+                let mut value: Value = serde_json::from_reader(
                     std::fs::File::open(directory.join("result.json")).expect("worker 缺少 result.json"),
                 )
                 .expect("worker 结果 JSON 损坏");
                 assert_eq!(value["sample_id"], sample.sample_id);
-                break value;
+                if value["log"].is_string() {
+                    // Python 在读取整个合并日志并完成分类后才发布 result.json。
+                    assert_eq!(value["command"][0], json!(paths.emu_path));
+                    let status = value["returncode"].as_i64();
+                    let finished = ProcessOutcome { status, timed_out: value["bucket"] == "timeout", cancelled: false };
+                    value.as_object_mut().unwrap().extend(finished.evidence().as_object().unwrap().clone());
+                    value["log_complete"] = json!(true);
+                    value["emu_path"] = json!(paths.emu_path);
+                    value["nemu_path"] = json!(paths.nemu_path);
+                }
+                value
+            } else {
+                let mut result = if outcome.cancelled {
+                    failure("cancelled", "批次已取消，已清理进程树".into())
+                } else if outcome.timed_out {
+                    failure("timeout", "Python worker 超时，已清理进程树".into())
+                } else {
+                    failure("worker-error", format!("Python worker 退出 {:?}，见 worker.log", outcome.status))
+                };
+                result["elapsed"] = json!(started.elapsed().as_secs_f64());
+                result["terminated"] = outcome.evidence()["terminated"].clone();
+                result["worker_status"] = json!(outcome.status);
+                result
             }
-            // 外部构建／运行失败保留为执行结果，绝不记为一致或套用窄规则。
-            stop_process(&mut child);
-            break failure("worker-error", format!("Python worker 退出 {status}，见 worker.log"));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        Err(error) => failure("worker-error", error),
     };
     io::write_json(&directory.join("result.json"), &result);
     result
@@ -228,8 +254,25 @@ pub(super) fn failure_result(sample_id: u64, bucket: &str, reason: String) -> Va
 }
 
 pub(super) struct ProcessOutcome {
-    pub code: Option<i64>,
+    pub status: Option<i64>,
     pub cancelled: bool,
+    pub timed_out: bool,
+}
+
+impl ProcessOutcome {
+    fn signed_status(status: ExitStatus) -> i64 {
+        status.code().map(i64::from).unwrap_or_else(|| -i64::from(status.signal().unwrap()))
+    }
+
+    pub fn code(&self) -> Option<i64> {
+        self.status.filter(|_| !self.cancelled && !self.timed_out)
+    }
+
+    fn evidence(&self) -> Value {
+        let signal = self.status.filter(|code| *code < 0).map(i64::abs);
+        json!({"exit_code":self.status.filter(|code| *code >= 0),"signal":signal,
+            "terminated":self.cancelled || self.timed_out || signal.is_some(),"cancelled":self.cancelled,"timed_out":self.timed_out})
+    }
 }
 
 /// 本机子进程共用父进程死亡信号、进程组与取消回收；远端生命周期由 scheduler 监督。
@@ -252,24 +295,24 @@ pub(super) fn run_command(
         });
     }
     if stop.is_some_and(|stop| stop.load(Ordering::SeqCst) || cancelled_requested()) {
-        return Ok(ProcessOutcome { code: None, cancelled: true });
+        return Ok(ProcessOutcome { status: None, cancelled: true, timed_out: false });
     }
     let mut child = command.spawn().map_err(|e| format!("启动外部进程失败：{e}"))?;
     let started = Instant::now();
     loop {
         if stop.is_some_and(|stop| stop.load(Ordering::SeqCst) || cancelled_requested()) {
-            stop_process(&mut child);
-            return Ok(ProcessOutcome { code: None, cancelled: true });
+            let status = ProcessOutcome::signed_status(stop_process(&mut child));
+            return Ok(ProcessOutcome { status: Some(status), cancelled: true, timed_out: false });
         }
         if started.elapsed() > timeout {
-            stop_process(&mut child);
-            return Ok(ProcessOutcome { code: None, cancelled: false });
+            let status = ProcessOutcome::signed_status(stop_process(&mut child));
+            return Ok(ProcessOutcome { status: Some(status), cancelled: false, timed_out: true });
         }
         if let Some(status) = child.try_wait().unwrap() {
-            use std::os::unix::process::ExitStatusExt;
             return Ok(ProcessOutcome {
-                code: Some(status.code().map(i64::from).unwrap_or_else(|| -i64::from(status.signal().unwrap()))),
+                status: Some(ProcessOutcome::signed_status(status)),
                 cancelled: false,
+                timed_out: false,
             });
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -341,11 +384,11 @@ impl Executor for DifftestExecutor {
         }
     }
     fn drain(&mut self) -> Vec<Self::Output> {
-        let mut results =
-            (0..self.pending).map(|_| self.output.recv().expect("硬件 worker 异常退出")).collect::<Vec<_>>();
+        let mut results = (0..std::mem::take(&mut self.pending))
+            .map(|_| self.output.recv().expect("硬件 worker 异常退出"))
+            .collect::<Vec<_>>();
         assert!(!results.iter().any(|(_, row)| row["internal_error"] == true), "硬件 worker 内部不变量违反");
         results.sort_by_key(|r| r.0);
-        self.pending = 0;
         results
     }
 }
@@ -371,6 +414,7 @@ mod tests {
     use super::*;
     #[test]
     fn executor_orders_results_and_cancels_independent_process_groups() {
+        let signal_lock = SIGNAL_TEST_LOCK.lock().unwrap();
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(format!("output/fuzz-unit/process-{}-{nonce}", std::process::id()));
@@ -406,6 +450,7 @@ else:
             workers: 2,
             timeout: 1,
         };
+        io::write_json(&config.files, &json!({"emu":config.worker,"nemu":config.worker}));
         let mut executor = DifftestExecutor::new(config.clone());
         let sample = super::super::tests::example_sample();
         executor.submit(
@@ -480,7 +525,9 @@ else:
             let deadline = if cancel { Duration::from_secs(90) } else { Duration::from_secs(15) };
             let outcome = run_command(&mut command, Some(&stop), deadline).unwrap();
             assert_eq!(outcome.cancelled, cancel);
-            assert_eq!(outcome.code, None);
+            assert_eq!(outcome.code(), None);
+            assert_eq!(outcome.status, Some(-9));
+            assert_eq!(outcome.timed_out, !cancel);
             if let Some(thread) = cancelling {
                 thread.join().unwrap();
             }
@@ -490,5 +537,6 @@ else:
         unsafe {
             assert_eq!(libc::prctl(libc::PR_SET_CHILD_SUBREAPER, previous), 0);
         }
+        drop(signal_lock);
     }
 }

@@ -10,6 +10,7 @@ use isla_lib::{bitvector::BV, executor::samples::Sample, ir::SharedState};
 use rand::RngCore;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufWriter, Write};
 use std::time::Instant;
 
 pub struct ClassScheduler {
@@ -196,7 +197,10 @@ pub(super) fn run<B: BV>(
             (options.budget.is_none() && options.difftest.is_none()).then(super::difftest::CampaignCancellation::new);
         let mut hardware = options.difftest.clone().map(super::difftest::DifftestExecutor::new);
         let oracle = super::oracle::ThreeWayOracle;
-        let mut hardware_results = Vec::new();
+        let mut hardware_results = hardware
+            .as_ref()
+            .map(|_| BufWriter::new(std::fs::File::create(options.output.join("difftest-results.jsonl")).unwrap()));
+        let mut hardware_executed = 0;
         let mut hardware_timing = Vec::new();
         let mut findings = Vec::new();
         let mut groups = BTreeMap::<String, Value>::new();
@@ -410,25 +414,10 @@ pub(super) fn run<B: BV>(
                 );
                 let results = hardware.drain();
                 hardware_seconds += execution_started.elapsed().as_secs_f64();
+                hardware_executed += results.len();
+                let hardware_results = hardware_results.as_mut().unwrap();
                 for (index, raw_observed) in results {
-                    // 路径、ELF 来源和计时保留在逐例原始记录；确定性接口只保留三方语义字段。
-                    let observed = Value::Object(
-                        [
-                            "sample_id",
-                            "agree",
-                            "bucket",
-                            "reason",
-                            "isla_cause",
-                            "xs_cause",
-                            "nemu_cause",
-                            "isla_consistent_side",
-                            "phase",
-                            "mismatch",
-                        ]
-                        .into_iter()
-                        .map(|field| (field.into(), raw_observed[field].clone()))
-                        .collect(),
-                    );
+                    let mut observed = super::report::difftest_observation(&raw_observed);
                     hardware_timing.push(json!({"sample_id":index,"emu_seconds":raw_observed["elapsed"],"known_rule":raw_observed["mismatch"]["known_rule"]}));
                     let result = &rows[index - begin].as_ref().unwrap()["sample"]["result"];
                     let exception = result["value"]["struct"]
@@ -464,15 +453,17 @@ pub(super) fn run<B: BV>(
                     } else {
                         agree += 1;
                     }
-                    hardware_results.push(observed);
+                    observed["sample"] = rows[index - begin].as_ref().unwrap()["sample"].clone();
+                    serde_json::to_writer(&mut *hardware_results, &observed).unwrap();
+                    writeln!(hardware_results).unwrap();
                 }
                 // 所有状态只在整批结果收齐后落盘。
-                super::io::write_lines(&options.output.join("difftest-results.jsonl"), &hardware_results);
+                hardware_results.flush().unwrap();
                 super::io::write_lines(&options.output.join("hardware-timing.jsonl"), &hardware_timing);
                 super::io::write_lines(&options.output.join("findings.jsonl"), &findings);
                 super::io::write_json(
                     &options.output.join("findings-summary.json"),
-                    &json!({"executed":hardware_results.len(),"agree":agree,"mismatch":findings.len()-infrastructure,"filtered":filtered,"new_disagreements":findings.len()-infrastructure-filtered,"infrastructure_failures":infrastructure,"rule_counts":rules,"groups":groups.values().collect::<Vec<_>>() }),
+                    &json!({"executed":hardware_executed,"agree":agree,"mismatch":findings.len()-infrastructure,"filtered":filtered,"new_disagreements":findings.len()-infrastructure-filtered,"infrastructure_failures":infrastructure,"rule_counts":rules,"groups":groups.values().collect::<Vec<_>>() }),
                 );
             }
             // 本批全部结果已收齐；按编号接纳，批内同一新桶只接纳首个输入。
