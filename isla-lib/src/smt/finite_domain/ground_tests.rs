@@ -14,6 +14,92 @@ fn constant(width: u32, state: &mut u64) -> Exp<Sym> {
 }
 
 #[test]
+fn anchor_projection_visits_each_native_node_once() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_ground_eval = false;
+    let ctx = Context::new(config);
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let [anchor, other] = std::array::from_fn(|_| {
+        let sym = solver.declare_const(Ty::Bool, loc);
+        solver.translate_exp(&Var(sym))
+    });
+    let shared = anchor.mk_and(&other);
+    let root = shared.mk_or(&shared.mk_not());
+    let value = Ast::mk_bool(&ctx, false);
+    let asts = prefix_index::ProjectionAsts::new(&ctx);
+    let mut projection = AnchorProjection::default();
+    let mut independent = HashSet::new();
+
+    let before = projection::AST_CHILDREN_VISITS.get();
+    assert_eq!(projection.contains_anchor(root.z3_ast, &anchor, &value, &mut independent), Some(true));
+    assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, 4, "每个非锚点原生节点只读取一次子项");
+    assert_eq!(projection.contains_anchor(other.z3_ast, &anchor, &value, &mut independent), Some(false));
+
+    let fact = projection.project_assertion(&asts, root.z3_ast, &anchor, &value, &mut HashMap::new()).unwrap();
+    assert_eq!(fact.truth, Some(true));
+    assert!(!fact.unchanged);
+    let mut reference = root.substitute(&anchor, &value).unwrap();
+    reference.simplify_native();
+    assert_eq!(reference.get_bool_value(), Some(true));
+}
+
+#[test]
+fn anchor_projection_preserves_both_parents_of_a_shared_subgraph() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_ground_eval = false;
+    let ctx = Context::new(config);
+    let mut solver = Solver::<B64>::new(&ctx);
+    let [anchor, other, left_input, right_input] = std::array::from_fn(|_| {
+        let sym = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        solver.translate_exp(&Var(sym))
+    });
+    let shared = anchor.mk_and(&other);
+    let left = shared.mk_or(&left_input);
+    let right = shared.mk_or(&right_input);
+    let root = left.mk_and(&right);
+    let asts = prefix_index::ProjectionAsts::new(&ctx);
+
+    for concrete_anchor in [false, true] {
+        let value = Ast::mk_bool(&ctx, concrete_anchor);
+        let mut projection = AnchorProjection::default();
+        let mut independent = HashSet::new();
+        let before = projection::AST_CHILDREN_VISITS.get();
+        assert_eq!(projection.contains_anchor(root.z3_ast, &anchor, &value, &mut independent), Some(true));
+        // 根、两个父节点、共享子图和三个独立变量各读取一次，锚点无需读取。
+        assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, 7);
+        assert_eq!(
+            projection.contains_anchor(left.z3_ast, &anchor, &value, &mut independent),
+            Some(true),
+            "左父节点依赖锚点 {concrete_anchor}"
+        );
+        assert_eq!(
+            projection.contains_anchor(right.z3_ast, &anchor, &value, &mut independent),
+            Some(true),
+            "右父节点依赖锚点 {concrete_anchor}"
+        );
+        assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, 7, "查询父节点应命中依赖缓存");
+
+        let mut rebuilt = HashMap::new();
+        let fact = projection.project_assertion(&asts, root.z3_ast, &anchor, &value, &mut rebuilt).unwrap();
+        assert_eq!(fact.truth, None, "锚点取 {concrete_anchor} 时投影仍含符号值");
+        assert!(!fact.unchanged);
+        for (name, original) in [("左父节点", &left), ("右父节点", &right), ("根节点", &root)] {
+            let (residual, _) = &rebuilt[&original.z3_ast];
+            let reference = original.substitute(&anchor, &value).unwrap();
+            let difference = residual.mk_eq(&reference).mk_not();
+            assert_eq!(
+                unsafe { Z3_solver_check_assumptions(ctx.z3_ctx, solver.z3_solver, 1, &difference.z3_ast) },
+                Z3_L_FALSE,
+                "锚点取 {concrete_anchor} 时{name}的投影残余应与原生代入等价"
+            );
+        }
+    }
+}
+
+#[test]
 fn ground_assertions_match_z3_for_thousands_of_assignments() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());

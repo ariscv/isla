@@ -8,7 +8,14 @@ pub(super) enum AstChildren {
     Opaque,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static AST_CHILDREN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) unsafe fn ast_children(z3: Z3_context, node: Z3_ast) -> AstChildren {
+    #[cfg(test)]
+    AST_CHILDREN_VISITS.set(AST_CHILDREN_VISITS.get() + 1);
     if Z3_is_app(z3, node) {
         let app = Z3_to_app(z3, node);
         let arity = Z3_get_app_num_args(z3, app);
@@ -103,28 +110,35 @@ impl AnchorProjection {
         }
         let ctx = anchor.ctx;
         let z3 = ctx.z3_ctx;
-        let mut pending = vec![(root, false)];
-        while let Some((node, expanded)) = pending.pop() {
+        // 栈项的子项数为零时访问节点，非零时合并已完成的子项结果。
+        // 归并阶段消费布尔结果，无需重新分类原生节点或再次读取子项。
+        let mut pending = vec![(root, 0)];
+        let mut results = Vec::new();
+        while let Some((node, children)) = pending.pop() {
             if stopping() {
                 return None;
             }
-            if independent.contains(&node) || self.affected.contains(&node) {
+            let found = if children != 0 {
+                let start = results.len() - children;
+                let found = results[start..].contains(&true);
+                results.truncate(start);
+                found
+            } else if independent.contains(&node) {
+                results.push(false);
                 continue;
-            }
-            let found = if node == anchor.z3_ast {
+            } else if self.affected.contains(&node) {
+                results.push(true);
+                continue;
+            } else if node == anchor.z3_ast {
                 true
             } else {
                 unsafe {
                     match ast_children(z3, node) {
                         AstChildren::Leaf => false,
                         AstChildren::Application(app, arity) => {
-                            let mut children = (0..arity).map(|i| Z3_get_app_arg(z3, app, i));
-                            if !expanded {
-                                pending.push((node, true));
-                                pending.extend(children.map(|child| (child, false)));
-                                continue;
-                            }
-                            children.any(|child| self.affected.contains(&child))
+                            pending.push((node, arity as usize));
+                            pending.extend((0..arity).map(|i| (Z3_get_app_arg(z3, app, i), 0)));
+                            continue;
                         }
                         // 带绑定器的子树由 Z3 处理绑定深度及量词模式。
                         AstChildren::Opaque => {
@@ -139,8 +153,9 @@ impl AnchorProjection {
             } else {
                 independent.insert(node);
             }
+            results.push(found);
         }
-        let found = self.affected.contains(&root);
+        let found = results.pop().unwrap();
         self.dependencies.insert(root, found);
         Some(found)
     }

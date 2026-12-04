@@ -3559,10 +3559,30 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }).unwrap()
     }
 
-    /// 构造外层选择式或提取零扩展高位时，可直接引用尚未化简的绑定。
-    /// 只在正常执行中构造定义时使用。
+    /// 正常执行中，定义可持有操作数当前的 AST，将化简延后到结果首次被读取时。
     fn definition_ast(&self, exp: &Exp<Sym>) -> Ast<'ctx> {
         let rewrite_definition = || self.replay_mode == ReplayMode::None && self.ctx.has_unbounded_rewriting();
+        if matches!(exp, Exp::Not(_) | Exp::And(..) | Exp::Or(..)) && rewrite_definition() {
+            let operand = |exp: &Exp<Sym>| match exp {
+                Exp::Var(sym) => Some(self.decls[sym].current_ast()),
+                Exp::Bool(value) => Some(Ast::mk_bool(self.ctx, *value)),
+                _ => None,
+            };
+            // 布尔组合保留相同的操作数绑定。构造中间守卫时交给最终消费者统一化简。
+            match exp {
+                Exp::Not(inner) => {
+                    if let Some(value) = operand(inner) {
+                        return value.mk_not();
+                    }
+                }
+                Exp::And(lhs, rhs) | Exp::Or(lhs, rhs) => {
+                    if let (Some(lhs), Some(rhs)) = (operand(lhs), operand(rhs)) {
+                        return if matches!(exp, Exp::And(..)) { lhs.mk_and(&rhs) } else { lhs.mk_or(&rhs) };
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
         if let Exp::Ite(guard, left, right) = exp {
             if self.def_attrs.is_sail_bitvector() && rewrite_definition() {
                 // 外层只保存位向量分支。首次读取整个数据值时再一起化简嵌套选择链。
