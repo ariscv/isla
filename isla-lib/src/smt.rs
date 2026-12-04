@@ -4132,6 +4132,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         Self::restore_checkpoint(ctx, point, ReplayMode::History)
     }
 
+    /// 场景观测核对定义形状，按执行时的消费次序构造未求解的断言集。
+    pub fn from_observation_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
+        Self::restore_checkpoint(ctx, point, ReplayMode::None)
+    }
+
     pub(crate) fn from_arm_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
         let mut solver = Self::restore_checkpoint(ctx, point, ReplayMode::ArmEntry);
         solver.arm_entry_end = solver.next_var;

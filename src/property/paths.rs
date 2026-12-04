@@ -665,7 +665,7 @@ fn collect_path<'ir, B: BV>(
                     let summary = if collected.scenario_observations {
                         // 单独重放到未求解的 solver，避免把 Z3 的模型转换器写进守卫。
                         let context = Context::new(Config::new());
-                        let mut replay = Solver::from_checkpoint(&context, checkpoint(&mut solver));
+                        let mut replay = Solver::from_observation_checkpoint(&context, checkpoint(&mut solver));
                         path_summary(value, frame, shared, &mut replay, true)
                     } else {
                         path_summary(value, frame, shared, &mut solver, false)
@@ -685,7 +685,7 @@ fn collect_path<'ir, B: BV>(
         Ok((Run::Exit, frame)) if collected.scenario_observations => match solver.check_sat(SourceLoc::unknown()) {
             SmtResult::Sat => {
                 let context = Context::new(Config::new());
-                let mut replay = Solver::from_checkpoint(&context, checkpoint(&mut solver));
+                let mut replay = Solver::from_observation_checkpoint(&context, checkpoint(&mut solver));
                 let mut summary = path_summary(&Val::Unit, frame, shared, &mut replay, true);
                 summary.terminal = Some("exit");
                 collected.paths.lock().unwrap().push(summary);
@@ -704,7 +704,7 @@ fn collect_path<'ir, B: BV>(
             match solver.check_sat(SourceLoc::unknown()) {
                 SmtResult::Sat => {
                     let context = Context::new(Config::new());
-                    let mut replay = Solver::from_checkpoint(&context, checkpoint(&mut solver));
+                    let mut replay = Solver::from_observation_checkpoint(&context, checkpoint(&mut solver));
                     if let Some(assertions) = &collected.assertions {
                         let summary = path_summary(&Val::Unit, frame, shared, &mut replay, true);
                         assertions.lock().unwrap().push(summary);
