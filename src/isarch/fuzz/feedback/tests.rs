@@ -1,0 +1,146 @@
+use super::*;
+use isla_lib::executor::samples::MemoryCell;
+
+fn bits(value: u64, width: usize) -> Value {
+    json!({"bits":format!("{value:0width$b}")})
+}
+
+fn word(address: u64, value: u64) -> impl Iterator<Item = MemoryCell> {
+    value.to_le_bytes().into_iter().enumerate().map(move |(offset, byte)| MemoryCell {
+        address: address + offset as u64,
+        bytes: 1,
+        value: Some(byte),
+    })
+}
+
+fn sample(mode: u64, va: u64, ptes_and_data: &[(u64, u64)], exception: Option<&str>) -> Sample {
+    let attributes = json!({"struct":{
+        "atomic_support":{"enum":"AMOCASQ"}, "cacheable":{"bool":true},
+        "coherent":{"bool":true}, "executable":{"bool":true}, "misaligned_fault":{"enum":"NoFault"},
+        "read_idempotent":{"bool":true}, "readable":{"bool":true}, "reservability":{"enum":"RsrvEventual"},
+        "supports_cbo_zero":{"bool":true}, "writable":{"bool":true}, "write_idempotent":{"bool":true}
+    }});
+    let result = match exception {
+        Some(cause) => json!({"ctor":"Memory_Exception","value":{"struct":{
+            "tuple#%bv64_%union zExceptionType0":bits(va, 64),
+            "tuple#%bv64_%union zExceptionType1":{"ctor":cause,"value":{"unit":true}}
+        }}}),
+        None => json!({"ctor":"Retire_Success","value":{"unit":true}}),
+    };
+    Sample {
+        terminal: Default::default(),
+        schema_version: 1,
+        sample_id: 0,
+        mode: "merge".into(),
+        path_signature: 1,
+        class_id: Some(0),
+        truncated: false,
+        pre_registers: BTreeMap::from([
+            (
+                "$instruction".into(),
+                json!({"ctor":"LOAD","value":{"struct":{
+                    "tuple#%bv12_%bv5_%bv5_%bool_%i640":bits(0xff8, 12),
+                    "tuple#%bv12_%bv5_%bv5_%bool_%i641":bits(1, 5),
+                    "tuple#%bv12_%bv5_%bv5_%bool_%i642":bits(2, 5),
+                    "tuple#%bv12_%bv5_%bv5_%bool_%i643":{"bool":false},
+                    "tuple#%bv12_%bv5_%bv5_%bool_%i644":{"i64":"8"}
+                }}}),
+            ),
+            ("x1".into(), bits(va.wrapping_add(8), 64)),
+            ("satp".into(), bits((mode << 60) | 0x80200, 64)),
+            ("cur_privilege".into(), json!({"enum":"User"})),
+            ("mstatus".into(), json!({"struct":{"bits":bits(0, 64)}})),
+            (
+                "pma_regions".into(),
+                json!({"list":[{"struct":{
+                    "base":bits(0x80000000, 64), "size":bits((1 << 43) - 0x80000000, 64),
+                    "attributes":attributes, "include_in_device_tree":{"bool":true}
+                }}]}),
+            ),
+        ]),
+        post_registers: BTreeMap::new(),
+        isa_state: BTreeMap::new(),
+        pre_memory: ptes_and_data.iter().flat_map(|&(address, value)| word(address, value)).collect(),
+        post_memory: Vec::new(),
+        result,
+        ret_val: String::new(),
+    }
+}
+
+#[test]
+fn extract_sv39_sv48_with_eleven_pma_attributes() {
+    let sv39 = sample(8, 0x80000000, &[(0x80200010, 0x9)], Some("E_Load_Page_Fault"));
+    let va = 0xffffff8040000008;
+    let sv48 = sample(9, va, &[(0x80200ff8, 0x20080401), (0x80201008, 0x200000d3), (0x80000008, u64::MAX)], None);
+    let mut denied = sv48.clone();
+    denied.pre_registers.get_mut("pma_regions").unwrap()["list"][0]["struct"]["size"] = bits(0x201000, 64);
+    denied.pre_memory.truncate(8);
+    denied.result = sample(9, va, &[], Some("E_Load_Access_Fault")).result;
+    let mut access_fault = denied.clone();
+    access_fault.pre_registers.insert("pma_regions".into(), sv48.pre_registers["pma_regions"].clone());
+    let sv48_first_level = r#"
+        [3,"V",1] [3,"R",0] [3,"W",0] [3,"X",0] [3,"U",0] [3,"G",0] [3,"A",0] [3,"D",0]
+        [3,"N",0] [3,"RSW",0] [3,"RSW_60t59b",0] [3,"PBMT",0] [3,"reserved",0]
+    "#;
+    let stopped = format!(r#"{sv48_first_level} [3,"PPN","dram_low"]"#);
+    let expected = [
+        (
+            71,
+            r#"
+            [2,"V",1] [2,"R",0] [2,"W",0] [2,"X",1] [2,"U",0] [2,"G",0] [2,"A",0] [2,"D",0]
+            [2,"N",0] [2,"RSW",0] [2,"RSW_60t59b",0] [2,"PBMT",0] [2,"reserved",0] [2,"PPN","below_dram"]
+        "#
+            .into(),
+        ),
+        (
+            142,
+            format!(
+                r#"
+            {sv48_first_level} [3,"PPN","page_tables"]
+            [2,"V",1] [2,"R",1] [2,"W",0] [2,"X",0] [2,"U",1] [2,"G",0] [2,"A",1] [2,"D",1]
+            [2,"N",0] [2,"RSW",0] [2,"RSW_60t59b",0] [2,"PBMT",0] [2,"reserved",0] [2,"PPN","harness"]
+        "#
+            ),
+        ),
+        (71, stopped.clone()),
+        (71, stopped),
+    ];
+    let identities = ["0", "1", "2", "3"].map(|guards| Feature::example(guards, "").identity);
+    for ((sample, identity), (potential, buckets)) in
+        [sv39, sv48, denied, access_fault].into_iter().zip(identities).zip(expected)
+    {
+        let feature = extract(&sample, &identity);
+        assert_eq!(feature.identity, identity);
+        assert_eq!(feature.potential, potential);
+        assert_eq!(feature.buckets, buckets.split_whitespace().map(str::to_owned).collect());
+        assert!(feature.mismatch.is_none());
+    }
+}
+
+#[test]
+fn extract_ppn_boundaries_and_extended_bits() {
+    let identity = Feature::example("0", "").identity;
+    for (address, bucket) in [
+        (0x7ffff000, "below_dram"),
+        (0x80000000, "harness"),
+        (0x80100000, "dram_low"),
+        (0x80200000, "root_table"),
+        (1 << 32, "dram_middle"),
+        ((1 << 43) - (1 << 20) - 4096, "dram_middle"),
+        ((1 << 43) - (1 << 20), "dram_top"),
+        (1 << 43, "ge_2p43"),
+        (1 << 48, "ge_2p48"),
+    ] {
+        let value = 0xd980000000000200 | (address >> 2);
+        let sample = sample(8, 0x80000000, &[(0x80200010, value)], Some("E_Load_Page_Fault"));
+        let feature = extract(&sample, &identity);
+        assert_eq!(feature.potential, 71);
+        assert_eq!(feature.buckets.len(), 14);
+        assert!(feature.buckets.contains(&format!(r#"[2,"PPN","{bucket}"]"#)), "{address:#x}");
+        for field in
+            [r#"[2,"N",1]"#, r#"[2,"PBMT",2]"#, r#"[2,"RSW_60t59b",3]"#, r#"[2,"reserved",6]"#, r#"[2,"RSW",2]"#]
+        {
+            assert!(feature.buckets.contains(field), "{field}");
+        }
+    }
+}

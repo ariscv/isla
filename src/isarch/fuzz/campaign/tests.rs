@@ -206,10 +206,11 @@ if i==0:
  while '"sample_id":2' not in (root/'difftest-results.jsonl').read_text():time.sleep(.01)
 log=d/'emu.log'
 log.write_text('标准输出\n标准错误\n')
-row=dict(sample_id=i,agree=i!=1,bucket='mismatch' if i==1 else 'agree',
-         reason='cause',isla_consistent_side='nemu' if i==1 else 'both',
-         xs_cause=5 if i==1 else 13,nemu_cause=13,phase='execute',
-         returncode=7 if i==1 else 0,command=[sys.argv[0]],log=str(log))
+known=i!=1
+row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consistent_side='nemu',
+         xs_cause=5,nemu_cause=13,phase='execute',returncode=7,command=[sys.argv[0]],log=str(log),
+         elf_sha256='相同的测试程序',mismatch=dict(filtered=known,
+             known_rule='xs_leaf_ppn_af_over_permission_pf' if known else None))
 (d/'result.json').write_text(json.dumps(row))
 "#,
     )
@@ -221,6 +222,9 @@ row=dict(sample_id=i,agree=i!=1,bucket='mismatch' if i==1 else 'agree',
     io::write_json(&files, &json!({"emu":worker,"nemu":worker}));
     let fixture: Value = serde_json::from_str(include_str!("../../../../tests/difftest_fixtures/000.json")).unwrap();
     let mut parent: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    for region in parent.pre_registers.get_mut("pma_regions").unwrap()["list"].as_array_mut().unwrap() {
+        region["struct"]["attributes"]["struct"]["atomic_support"] = json!({"enum":"AMONone"});
+    }
     parent.path_signature = 123;
     parent.class_id = Some(0);
     let mut witness = parent.clone();
@@ -293,7 +297,11 @@ row=dict(sample_id=i,agree=i!=1,bucket='mismatch' if i==1 else 'agree',
     let read_summary =
         |name| -> Value { serde_json::from_reader(std::fs::File::open(output.join(name)).unwrap()).unwrap() };
     assert_eq!(read_summary("findings-summary.json")["executed"], executed);
-    assert_eq!(read_summary("feedback-summary.json")["final"]["corpus_added"], usize::from(cancel.is_none()));
+    let feedback = read_summary("feedback-summary.json");
+    assert_eq!(feedback["mode"], "coverage");
+    assert_eq!(feedback["initial"]["class_value_buckets"], 42);
+    assert_eq!(feedback["initial"]["classes"][0]["potential"], 213);
+    assert_eq!(feedback["final"]["corpus_added"], usize::from(cancel.is_none()));
     assert_eq!(std::fs::read_dir(output.join("difftest")).unwrap().count(), executed);
     for row in &rows {
         let id = row["sample_id"].as_u64().unwrap() as usize;
@@ -313,7 +321,7 @@ row=dict(sample_id=i,agree=i!=1,bucket='mismatch' if i==1 else 'agree',
                 .unwrap();
             assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         } else {
-            assert_eq!(row["exit_code"], if id == 1 { 7 } else { 0 });
+            assert_eq!(row["exit_code"], 7);
             assert_eq!(row["terminated"], false);
             assert_eq!(log, "标准输出\n标准错误\n");
         }
@@ -322,6 +330,13 @@ row=dict(sample_id=i,agree=i!=1,bucket='mismatch' if i==1 else 'agree',
         assert_eq!(ids.into_iter().collect::<BTreeSet<_>>(), BTreeSet::from([0, 1]));
     } else {
         assert_eq!(ids, vec![1, 2, 0]);
+        let observations = lines(&output.join("feedback-observations.jsonl"));
+        assert_eq!(observations[0]["novel"], true);
+        assert_eq!(observations[1]["feature"]["mismatch"]["rule_id"], "R-XS-001");
+        assert_eq!(observations[1]["novel"], false);
+        assert_eq!(observations[2]["feature"]["mismatch"]["duplicate_of"], 2);
+        assert_eq!(observations[2]["novel"], false);
+        assert_eq!(feedback["final"]["classes"][0]["known"], 1);
     }
     drop(control);
     drop(signal_lock);

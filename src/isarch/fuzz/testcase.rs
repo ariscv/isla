@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod layout;
-mod sample;
+pub(super) mod sample;
 pub use layout::check_exit_layout;
 pub(super) use sample::memory_cause;
 pub(super) use sample::pte_ppn;

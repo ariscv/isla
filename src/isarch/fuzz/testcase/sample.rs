@@ -88,7 +88,7 @@ impl Platform {
     }
 }
 
-pub(super) fn bits(value: &Value, width: usize) -> Result<u64, String> {
+pub(in crate::isarch::fuzz) fn bits(value: &Value, width: usize) -> Result<u64, String> {
     let text = value["bits"].as_str().ok_or("缺少具体位串")?;
     if text.len() != width || !text.bytes().all(|b| b == b'0' || b == b'1') {
         return Err(format!("要求 {width} 位具体位串"));
@@ -104,7 +104,7 @@ fn integer(value: &Value) -> Result<u64, String> {
     }
 }
 
-fn memory(cells: &[MemoryCell]) -> Result<BTreeMap<u64, Option<u8>>, String> {
+pub(in crate::isarch::fuzz) fn memory(cells: &[MemoryCell]) -> Result<BTreeMap<u64, Option<u8>>, String> {
     let mut memory = BTreeMap::new();
     for cell in cells {
         if cell.bytes != 1 || memory.insert(cell.address, cell.value).is_some() {
@@ -114,7 +114,7 @@ fn memory(cells: &[MemoryCell]) -> Result<BTreeMap<u64, Option<u8>>, String> {
     Ok(memory)
 }
 
-fn read_word(memory: &BTreeMap<u64, Option<u8>>, address: u64) -> Result<u64, String> {
+pub(in crate::isarch::fuzz) fn read_word(memory: &BTreeMap<u64, Option<u8>>, address: u64) -> Result<u64, String> {
     let mut bytes = [0; 8];
     for (offset, byte) in bytes.iter_mut().enumerate() {
         *byte = memory
@@ -126,7 +126,7 @@ fn read_word(memory: &BTreeMap<u64, Option<u8>>, address: u64) -> Result<u64, St
     Ok(u64::from_le_bytes(bytes))
 }
 
-fn instruction(sample: &Sample) -> Result<Instruction, String> {
+pub(in crate::isarch::fuzz) fn instruction(sample: &Sample) -> Result<Instruction, String> {
     let (access, offset, base, register) = if let Some(ctor) = sample.pre_registers.get("$instruction") {
         let access = match ctor["ctor"].as_str() {
             Some("LOAD") => Access::Load,
@@ -208,6 +208,28 @@ fn instruction(sample: &Sample) -> Result<Instruction, String> {
     })
 }
 
+fn register_value(values: &BTreeMap<String, Value>, index: u8) -> Result<u64, String> {
+    if index == 0 {
+        Ok(0)
+    } else {
+        bits(values.get(&format!("x{index}")).ok_or("缺少指令操作数寄存器")?, 64)
+    }
+}
+
+impl Instruction {
+    pub(in crate::isarch::fuzz) fn effective_address(&self, pre: &BTreeMap<String, Value>) -> Result<u64, String> {
+        Ok(register_value(pre, self.base)?.wrapping_add_signed(i64::from(self.offset)))
+    }
+}
+
+pub(in crate::isarch::fuzz) fn is_canonical(va: u64, va_bits: usize) -> bool {
+    va == (((va << (64 - va_bits)) as i64) >> (64 - va_bits)) as u64
+}
+
+pub(in crate::isarch::fuzz) fn pte_address(table: u64, va: u64, level: usize) -> u64 {
+    table + ((va >> (12 + 9 * level)) & 511) * 8
+}
+
 pub(in crate::isarch::fuzz) fn memory_cause(result: &Value) -> Option<u64> {
     match result["ctor"].as_str()? {
         "Retire_Success" if result["value"] == serde_json::json!({"unit":true}) => Some(0),
@@ -253,14 +275,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
             registers.insert(key, bits(value, 64)?);
         }
     }
-    let register_value = |values: &BTreeMap<String, Value>, index: u8| -> Result<u64, String> {
-        if index == 0 {
-            Ok(0)
-        } else {
-            bits(values.get(&format!("x{index}")).ok_or("缺少指令操作数寄存器")?, 64)
-        }
-    };
-    let va = register_value(pre, instruction.base)?.wrapping_add(instruction.offset as u64);
+    let va = instruction.effective_address(pre)?;
     if instruction.access == Access::Store {
         register_value(pre, instruction.register)?;
     }
@@ -432,12 +447,11 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     let mut expected_memory = post;
     let mut pte_addresses = Vec::new();
     let va_bits = 12 + 9 * levels;
-    let canonical = (((va << (64 - va_bits)) as i64) >> (64 - va_bits)) as u64;
     let root = (satp & ((1 << 44) - 1)) << 12;
-    if va == canonical && va & 7 == 0 {
+    if is_canonical(va, va_bits) && va & 7 == 0 {
         let mut table = root;
         for level in (0..levels).rev() {
-            let address = table + ((va >> (12 + 9 * level)) & 511) * 8;
+            let address = pte_address(table, va, level);
             if (0..8).all(|i| !memory.contains_key(&(address + i)))
                 && platform.contains("hole", address)
                 && matches!(cause, 5 | 7)
@@ -489,7 +503,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         }
         let mut table = root;
         for level in (2..levels).rev() {
-            let address = table + ((code_start >> (12 + 9 * level)) & 511) * 8;
+            let address = pte_address(table, code_start, level);
             if level == 2 {
                 if writes.iter().any(|word| word.address == address) {
                     return Err("S 态取指映射与样本或诱饵重叠".into());
