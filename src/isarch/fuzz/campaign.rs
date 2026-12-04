@@ -7,7 +7,7 @@ use super::{
     random_stream, Executor, Feedback, LogFeedback, Mode, Mutator, Options, Oracle, Scheduler,
 };
 use crate::isarch::{resident::ResidentPath, target::Target};
-use crossbeam::channel::{Receiver, Select, TryRecvError};
+use crossbeam::channel::{Receiver, Select, Sender, TryRecvError};
 use isla_lib::{
     bitvector::BV,
     executor::samples::{fast::FastFacts, Sample},
@@ -167,9 +167,11 @@ impl Prepared {
         self.sample.sample_id = sample_id;
         self.record["sample_id"] = json!(sample_id);
         if let Some(row) = &mut self.judged {
+            row["sample_id"] = json!(sample_id);
             row["sample"]["sample_id"] = json!(sample_id);
         }
         if let Some(row) = &mut self.certificate {
+            row["sample_id"] = json!(sample_id);
             row["sample"]["sample_id"] = json!(sample_id);
         }
     }
@@ -198,6 +200,51 @@ impl ProducerStop {
 
     fn reason(&self) -> Option<&'static str> {
         *self.reason.lock().unwrap()
+    }
+}
+
+struct ProducerStopGuard<'a> {
+    stop: &'a ProducerStop,
+    armed: bool,
+}
+
+impl<'a> ProducerStopGuard<'a> {
+    fn new(stop: &'a ProducerStop) -> Self {
+        Self { stop, armed: true }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProducerStopGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.stop.stop("producer-panic");
+        }
+    }
+}
+
+fn send_prepared(prepared_tx: &Sender<Prepared>, mut prepared: Prepared, stop: &ProducerStop) -> bool {
+    loop {
+        if difftest::cancelled_requested() || stop.requested.load(Ordering::SeqCst) {
+            return false;
+        }
+        match prepared_tx.send_timeout(prepared, Duration::from_millis(50)) {
+            Ok(()) => return true,
+            Err(crossbeam::channel::SendTimeoutError::Timeout(input)) => {
+                if difftest::cancelled_requested() || stop.requested.load(Ordering::SeqCst) {
+                    drop(input);
+                    return false;
+                }
+                prepared = input;
+            }
+            Err(crossbeam::channel::SendTimeoutError::Disconnected(_)) => {
+                stop.stop("prepared-disconnected");
+                return false;
+            }
+        }
     }
 }
 
@@ -537,6 +584,7 @@ pub(super) fn run<B: BV>(
             for _ in 0..producer_threads {
                 let prepared_tx = prepared_tx.clone();
                 producers.push(scope.spawn(move || {
+                    let guard = ProducerStopGuard::new(stop);
                     let mut preparation = Preparation::default();
                     let mut last_scores = Vec::new();
                     let mut config = Config::new();
@@ -547,7 +595,7 @@ pub(super) fn run<B: BV>(
                         .iter()
                         .map(|path| Solver::from_checkpoint(&context, path.checkpoint.clone()))
                         .collect::<Vec<_>>();
-                    loop {
+                    'produce: loop {
                         if difftest::cancelled_requested() || stop.requested.load(Ordering::SeqCst) {
                             break;
                         }
@@ -776,25 +824,12 @@ pub(super) fn run<B: BV>(
                             schedule.lock().unwrap().hits[class] += 1;
                             judged.as_mut().unwrap()["sample"]["class_id"] = json!(directory.classes[identity].0);
                         }
-                        let mut prepared = Prepared { sample, record, judged, certificate, feature };
-                        loop {
-                            if difftest::cancelled_requested() || stop.requested.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            match prepared_tx.send_timeout(prepared, Duration::from_millis(50)) {
-                                Ok(()) => break,
-                                Err(crossbeam::channel::SendTimeoutError::Timeout(input)) => {
-                                    if difftest::cancelled_requested() || stop.requested.load(Ordering::SeqCst) {
-                                        drop(input);
-                                        break;
-                                    }
-                                    prepared = input;
-                                    continue;
-                                }
-                                Err(crossbeam::channel::SendTimeoutError::Disconnected(_)) => break,
-                            }
+                        let prepared = Prepared { sample, record, judged, certificate, feature };
+                        if !send_prepared(&prepared_tx, prepared, stop) {
+                            break 'produce;
                         }
                     }
+                    guard.disarm();
                     preparation
                 }));
             }

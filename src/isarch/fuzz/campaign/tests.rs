@@ -5,7 +5,59 @@ use isla_lib::{
     ir::{Symtab, Val},
     smt::{checkpoint, Config, Context, Solver},
 };
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::atomic::Ordering, time::Duration};
+
+fn prepared_for_reassignment(sample_id: u64) -> Prepared {
+    let mut sample = super::super::tests::example_sample();
+    sample.sample_id = sample_id;
+    let row = json!({"sample_id":sample_id,"sample":sample});
+    Prepared {
+        sample: serde_json::from_value(row["sample"].clone()).unwrap(),
+        record: json!({"sample_id":sample_id}),
+        judged: Some(row.clone()),
+        certificate: Some(row),
+        feature: None,
+    }
+}
+
+#[test]
+fn campaign_reassigns_all_sample_ids_after_out_of_order_completion() {
+    let mut prepared = prepared_for_reassignment(9);
+
+    prepared.assign_sample_id(0);
+
+    assert_eq!(prepared.sample.sample_id, 0);
+    assert_eq!(prepared.record["sample_id"], 0);
+    for row in [prepared.judged.as_ref().unwrap(), prepared.certificate.as_ref().unwrap()] {
+        assert_eq!(row["sample_id"], 0);
+        assert_eq!(row["sample"]["sample_id"], 0);
+    }
+}
+
+#[test]
+fn campaign_disconnect_stops_all_producers_before_exiting_sender() {
+    let stop = ProducerStop::default();
+    let (sender, receiver) = crossbeam::channel::bounded(1);
+    drop(receiver);
+
+    assert!(!send_prepared(&sender, prepared_for_reassignment(9), &stop));
+    assert!(stop.requested.load(Ordering::SeqCst));
+    assert_eq!(stop.reason(), Some("prepared-disconnected"));
+}
+
+#[test]
+fn campaign_producer_panic_broadcasts_stop_before_join() {
+    let stop = ProducerStop::default();
+    std::thread::scope(|scope| {
+        let producer = scope.spawn(|| {
+            let _guard = ProducerStopGuard::new(&stop);
+            panic!("测试生产者异常");
+        });
+        wait_until(|| stop.requested.load(Ordering::SeqCst), "生产者异常后必须先广播停止，避免 join 等待其他生产者");
+        assert_eq!(stop.reason(), Some("producer-panic"));
+        assert!(producer.join().is_err());
+    });
+}
 
 #[test]
 fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
