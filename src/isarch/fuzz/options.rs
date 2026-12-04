@@ -9,7 +9,8 @@ pub(super) fn difftest_source_dir(manifest: &Path) -> PathBuf {
         .unwrap_or_else(|| manifest.join("difftest-xiangshan"))
 }
 
-pub(super) fn configure_paging_tools(command: &mut std::process::Command) {
+/// 为显式启用的 Python 差分后端定位旧分页工具。
+pub(super) fn configure_python_paging_tools(command: &mut std::process::Command) {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     for (name, default) in [
         ("DIFFTEST_XIANGSHAN_DIR", difftest_source_dir(manifest)),
