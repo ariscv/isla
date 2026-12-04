@@ -1,4 +1,4 @@
-//! RISC-V 有符号和无符号读共用访存，保留原编码域及各自的入口签名。
+//! RISC-V 编码入口规划，保留原编码域及各自的入口签名。
 use isla_lib::bitvector::BV;
 use isla_lib::error::ExecError;
 use isla_lib::executor::LocalFrame;
@@ -9,7 +9,48 @@ use isla_lib::smt::smtlib::{bits64, Exp};
 use isla_lib::smt::{checkpoint, Checkpoint, Config, Context, SmtResult, Solver, Sym};
 use isla_lib::source_loc::SourceLoc;
 
+mod independent;
+
+pub(super) enum Rv64Memory {
+    Load,
+    Store,
+    Amo,
+}
+
+pub(super) fn select(arch: &str, xlen: &str, name: &str) -> Option<Rv64Memory> {
+    if arch != "riscv" || xlen != "64" {
+        return None;
+    }
+    match name {
+        "zLOAD" => Some(Rv64Memory::Load),
+        "zSTORE" => Some(Rv64Memory::Store),
+        "zAMO" => Some(Rv64Memory::Amo),
+        _ => None,
+    }
+}
+
+impl Rv64Memory {
+    pub(super) fn sharing<B: BV>(&self, instruction: &Val<B>, shared: &SharedState<B>) -> Option<Sharing> {
+        match self {
+            Self::Load => shared_load(instruction, shared),
+            Self::Store => None,
+            Self::Amo => independent::shared_amo(instruction, shared),
+        }
+    }
+}
+
 type ResumePoint = (Name, usize);
+
+pub(super) enum Sharing {
+    Load(Sym, ResumePoint),
+    Independent { fields: Vec<Sym>, resume_at: ResumePoint },
+}
+
+struct IndependentGroup<B> {
+    members: Vec<usize>,
+    originals: Vec<Checkpoint<B>>,
+    resume_at: ResumePoint,
+}
 
 pub(super) struct EntryTwins {
     pub(super) unsigned_index: usize,
@@ -22,10 +63,20 @@ pub(super) struct Entry<B> {
     pub(super) encoding: Val<B>,
     pub(super) checkpoint: Checkpoint<B>,
     pub(super) twins: Option<EntryTwins>,
+    independent: Option<IndependentGroup<B>>,
 }
 
 impl<B: BV> Entry<B> {
     pub(super) fn with_frame<'ir>(&self, initial: LocalFrame<'ir, B>, roots: usize) -> LocalFrame<'ir, B> {
+        if let Some(group) = &self.independent {
+            return initial.with_independent_path_roots(
+                &group.members,
+                roots,
+                group.resume_at,
+                self.checkpoint.clone(),
+                group.originals.clone(),
+            );
+        }
         match &self.twins {
             Some(twins) => initial.with_shared_path_root(
                 self.index,
@@ -40,7 +91,7 @@ impl<B: BV> Entry<B> {
 }
 
 /// 仅在 RISC-V LOAD 的真实载荷和访存返回位置可确定时选择优化。
-pub(super) fn shared_load<B: BV>(instruction: &Val<B>, shared: &SharedState<B>) -> Option<(Sym, ResumePoint)> {
+fn shared_load<B: BV>(instruction: &Val<B>, shared: &SharedState<B>) -> Option<Sharing> {
     let load = shared.symtab.get("zLOAD")?;
     let Val::Ctor(ctor, payload) = instruction else { return None };
     if *ctor != load {
@@ -112,7 +163,7 @@ pub(super) fn shared_load<B: BV>(instruction: &Val<B>, shared: &SharedState<B>) 
                 || *resume != pc + 1
                 || *result == input
                 || required_fields.iter().any(|(_, slot)| result == slot)
-                || expression_uses_entry(condition, input, *sign_slot)
+                || expression_uses_names(condition, &[input, *sign_slot])
             {
                 return None;
             }
@@ -123,7 +174,7 @@ pub(super) fn shared_load<B: BV>(instruction: &Val<B>, shared: &SharedState<B>) 
         }
         let (arguments, destination, implicit) = instruction_operands(instruction);
         let reads_instruction_or_sign = |name: Name| name == input || name == *sign_slot;
-        if arguments.into_iter().any(|argument| expression_uses_entry(argument, input, *sign_slot))
+        if arguments.into_iter().any(|argument| expression_uses_names(argument, &[input, *sign_slot]))
             || implicit.is_some_and(reads_instruction_or_sign)
             || destination.is_some_and(|location| {
                 let name = location.id();
@@ -138,17 +189,17 @@ pub(super) fn shared_load<B: BV>(instruction: &Val<B>, shared: &SharedState<B>) 
     if extracted != 0b111 {
         return None;
     }
-    Some((*sign, (execute, read_pc + 1)))
+    Some(Sharing::Load(*sign, (execute, read_pc + 1)))
 }
 
-fn expression_uses_entry(expression: &IrExp<Name>, input: Name, sign: Name) -> bool {
+fn expression_uses_names(expression: &IrExp<Name>, names: &[Name]) -> bool {
     match expression {
-        IrExp::Id(name) | IrExp::Ref(name) => *name == input || *name == sign,
+        IrExp::Id(name) | IrExp::Ref(name) => names.contains(name),
         IrExp::Kind(_, expression) | IrExp::Unwrap(_, expression) | IrExp::Field(expression, _) => {
-            expression_uses_entry(expression, input, sign)
+            expression_uses_names(expression, names)
         }
-        IrExp::Call(_, args) => args.iter().any(|arg| expression_uses_entry(arg, input, sign)),
-        IrExp::Struct(_, fields) => fields.iter().any(|(_, value)| expression_uses_entry(value, input, sign)),
+        IrExp::Call(_, args) => args.iter().any(|arg| expression_uses_names(arg, names)),
+        IrExp::Struct(_, fields) => fields.iter().any(|(_, value)| expression_uses_names(value, names)),
         _ => false,
     }
 }
@@ -205,14 +256,23 @@ fn load_encoding<B: BV>(
 pub(super) fn plan<B: BV>(
     encodings: Vec<(Val<B>, Checkpoint<B>)>,
     base: &Checkpoint<B>,
-    share: Option<(Sym, ResumePoint)>,
+    share: Option<Sharing>,
+    solver: &Solver<B>,
 ) -> Result<Vec<Entry<B>>, ExecError> {
     let mut entries = encodings
         .into_iter()
         .enumerate()
-        .map(|(index, (encoding, checkpoint))| Some(Entry { index, encoding, checkpoint, twins: None }))
+        .map(|(index, (encoding, checkpoint))| {
+            Some(Entry { index, encoding, checkpoint, twins: None, independent: None })
+        })
         .collect::<Vec<_>>();
-    if let Some((sign, resume_at)) = share.filter(|_| entries.len() > 1) {
+    if let Some(Sharing::Independent { fields, resume_at }) = &share {
+        independent::group(&mut entries, base, fields, *resume_at);
+    }
+    if let Some(Sharing::Load(sign, resume_at)) = share {
+        if entries.len() < 2 || solver.no_smt() {
+            return Ok(entries.into_iter().flatten().collect());
+        }
         let ctx = Context::new(Config::new());
         let mut proof = Solver::from_checkpoint(&ctx, base.clone());
         let candidates = entries
@@ -300,7 +360,8 @@ mod tests {
                 encoding(0x0003_4383, true, 1, false),
             ],
             &base,
-            Some((signedness, (unsigned, 0))),
+            Some(Sharing::Load(signedness, (unsigned, 0))),
+            &solver,
         )
         .expect("编码域证明可完成");
         assert_eq!(entries.iter().map(|entry| entry.index).collect::<Vec<_>>(), vec![0, 1, 3, 4, 5]);
@@ -317,10 +378,50 @@ mod tests {
 
     #[test]
     fn one_fixed_instruction_keeps_its_entry() {
+        isla_lib::smt::configure_tastic(Tactic::Qfaufbv);
         let point = Checkpoint::new();
-        let entries = plan(vec![(Val::Bits(B64::new(0x0003_5383, 32)), point.clone())], &point, None)
+        let ctx = Context::new(Config::new());
+        let solver = Solver::new(&ctx);
+        let entries = plan(vec![(Val::Bits(B64::new(0x0003_5383, 32)), point.clone())], &point, None, &solver)
             .expect("固定指令无需做编码域证明");
         assert_eq!(entries.len(), 1);
         assert!(entries[0].twins.is_none());
+    }
+
+    #[test]
+    fn independent_encoding_fields_share_only_the_same_prefix_domain() {
+        isla_lib::smt::configure_tastic(Tactic::Qfaufbv);
+        let loc = SourceLoc::unknown();
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let admitted = solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, loc);
+        let aq = solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, loc);
+        let rl = solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, loc);
+        let base = checkpoint(&mut solver);
+        let encoding = |word, acquire, release, admission| {
+            let mut solver = Solver::from_checkpoint(&ctx, base.clone());
+            let guard = solver.define_const(eq(Exp::Var(aq), Exp::Bool(acquire)), loc);
+            solver.assert(Exp::Var(guard));
+            solver.assert(eq(Exp::Var(admitted), Exp::Bool(admission)));
+            solver.assert(eq(Exp::Var(rl), Exp::Bool(release)));
+            (Val::Bits(B64::new(word, 32)), checkpoint(&mut solver))
+        };
+        let encodings = vec![
+            encoding(0x0000_202f, false, false, true),
+            encoding(0x0200_202f, false, true, true),
+            encoding(0x0400_202f, true, false, true),
+            encoding(0x0600_202f, true, true, true),
+            encoding(0x0600_202f, true, true, false),
+        ];
+        let share = Sharing::Independent { fields: vec![aq, rl], resume_at: (Name::from_u32(0), 0) };
+        let entries = plan(encodings, &base, Some(share), &solver).unwrap();
+        assert_eq!(entries.iter().map(|entry| entry.index).collect::<Vec<_>>(), [0, 4]);
+        let mut prefix = Solver::from_checkpoint(&ctx, entries[0].checkpoint.clone());
+        assert_eq!(prefix.check_sat_with(&Exp::Not(Box::new(Exp::Var(admitted))), loc), SmtResult::Unsat);
+        for (a, r) in [(false, false), (false, true), (true, false), (true, true)] {
+            let selectors =
+                Exp::And(Box::new(eq(Exp::Var(aq), Exp::Bool(a))), Box::new(eq(Exp::Var(rl), Exp::Bool(r))));
+            assert_eq!(prefix.check_sat_with(&selectors, loc), SmtResult::Sat);
+        }
     }
 }

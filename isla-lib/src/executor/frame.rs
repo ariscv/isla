@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use crate::bitvector::BV;
 use crate::error::{ExecError, SmtError, Z3Timeout};
-use crate::executor::execution_limits::{ExecutionLimitPathState, SharedEntry};
+use crate::executor::execution_limits::{splitmix64, ExecutionLimitPathState, SharedEntry};
 use crate::executor::path_timing::{PathTimeTotals, PathTiming};
 use crate::executor::stats::path_account;
 use crate::executor::task::{Task, TaskId, TaskState, WriteSet};
@@ -51,6 +51,12 @@ use crate::smt::{smtlib, Checkpoint, Solver, Sym};
 use crate::timeout::{SmtCallStats, SmtDumpNames};
 #[cfg(feature = "tracetool")]
 use crate::tracetool::TracePerPath;
+
+pub(super) struct SharedEncodings<B> {
+    resume_at: (Name, usize),
+    prefix: Checkpoint<B>,
+    originals: Vec<Checkpoint<B>>,
+}
 
 #[derive(Clone)]
 pub struct LocalDebugProbes {
@@ -189,6 +195,7 @@ pub struct Frame<'ir, B> {
     pub(super) loop_control_retry: Option<super::region_merge::loop_control::Retry<B>>,
     pub(super) loop_control_sites: Option<Arc<[crate::ir::regions::loop_control::Site]>>,
     pub(super) execution_limit_state: Arc<ExecutionLimitPathState>,
+    pub(super) shared_encodings: Option<Arc<SharedEncodings<B>>>,
     pub(super) local_state: Arc<LocalState<'ir, B>>,
     pub(super) memory: Arc<Memory<B>>,
     pub(super) instrs: &'ir [Instr<Name, B>],
@@ -238,6 +245,7 @@ pub fn unfreeze_frame<'ir, B: BV>(frame: &Frame<'ir, B>) -> LocalFrame<'ir, B> {
         loop_control_retry: frame.loop_control_retry.clone(),
         loop_control_sites: frame.loop_control_sites.clone(),
         execution_limit_state: Arc::clone(&frame.execution_limit_state),
+        shared_encodings: frame.shared_encodings.clone(),
         local_state: Arc::clone(&frame.local_state),
         memory: Memory::fork_for_frame(&frame.memory),
         instrs: frame.instrs,
@@ -279,6 +287,7 @@ pub struct LocalFrame<'ir, B> {
     pub(super) loop_control_retry: Option<super::region_merge::loop_control::Retry<B>>,
     pub(super) loop_control_sites: Option<Arc<[crate::ir::regions::loop_control::Site]>>,
     pub(super) execution_limit_state: Arc<ExecutionLimitPathState>,
+    shared_encodings: Option<Arc<SharedEncodings<B>>>,
     pub(super) local_state: Arc<LocalState<'ir, B>>,
     pub(super) memory: Arc<Memory<B>>,
     pub(super) instrs: &'ir [Instr<Name, B>],
@@ -341,6 +350,7 @@ impl<'ir, B: Clone> Clone for LocalFrame<'ir, B> {
             loop_control_retry: self.loop_control_retry.clone(),
             loop_control_sites: self.loop_control_sites.clone(),
             execution_limit_state: self.execution_limit_state.clone(),
+            shared_encodings: self.shared_encodings.clone(),
             local_state: self.local_state.clone(),
             memory: Memory::fork_for_frame(&self.memory),
             instrs: self.instrs,
@@ -387,6 +397,7 @@ pub fn freeze_frame<'ir, B: BV>(frame: &LocalFrame<'ir, B>) -> Frame<'ir, B> {
         loop_control_retry: frame.loop_control_retry.clone(),
         loop_control_sites: frame.loop_control_sites.clone(),
         execution_limit_state: Arc::clone(&frame.execution_limit_state),
+        shared_encodings: frame.shared_encodings.clone(),
         local_state: Arc::clone(&frame.local_state),
         memory: Memory::fork_for_frame(&frame.memory),
         instrs: frame.instrs,
@@ -591,16 +602,18 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
     /// 为同次探索的多个入口添加等长前缀，防止不同入口的相同分叉序列重用签名。
     /// 单入口保留原签名；入口编号必须来自确定顺序，不能使用 worker 或 TaskId。
     pub fn with_path_root(mut self, index: usize, roots: usize) -> Self {
-        assert!(roots > 0 && index < roots, "路径入口编号越界");
         let state = cost::make_mut(&mut self.execution_limit_state);
         assert_eq!(state.total_forks(), 0, "只能给尚未分叉的初始帧设置入口");
         assert_eq!(state.control_flow_steps(), 0, "只能在执行开始前设置路径入口");
         assert_eq!(state.path_signature(), 0, "路径入口只能设置一次");
-        let width = usize::BITS - (roots - 1).leading_zeros();
-        for bit in (0..width).rev() {
-            state.advance_path_signature(index & (1 << bit) != 0);
-        }
+        state.set_path_signature(Self::root_path_signature(index, roots));
         self
+    }
+
+    fn root_path_signature(index: usize, roots: usize) -> u64 {
+        assert!(roots > 0 && index < roots, "路径入口编号越界");
+        let width = usize::BITS - (roots - 1).leading_zeros();
+        (0..width).rev().fold(0, |signature, bit| splitmix64((signature << 1) | ((index >> bit) & 1) as u64))
     }
 
     /// 共享访存期间按同一方向递推两套原编码入口签名。
@@ -613,7 +626,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         resume_at: (Name, usize),
     ) -> Self {
         assert_ne!(signed, unsigned, "共享入口的原编号必须不同");
-        let unsigned_signature = self.clone().with_path_root(unsigned, roots).path_signature();
+        let unsigned_signature = Self::root_path_signature(unsigned, roots);
         let mut frame = self.with_path_root(signed, roots);
         cost::make_mut(&mut frame.execution_limit_state).shared_entry =
             Some(SharedEntry { unsigned_signature, signedness, resume_at });
@@ -631,6 +644,48 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         let mut unsigned = self.clone();
         cost::make_mut(&mut unsigned.execution_limit_state).set_path_signature(entry.unsigned_signature);
         Some((unsigned, entry.signedness))
+    }
+
+    pub fn with_independent_path_roots(
+        self,
+        members: &[usize],
+        roots: usize,
+        resume_at: (Name, usize),
+        prefix: Checkpoint<B>,
+        originals: Vec<Checkpoint<B>>,
+    ) -> Self {
+        assert_eq!(members.len(), originals.len());
+        let signatures: Arc<[u64]> =
+            members[1..].iter().map(|&index| Self::root_path_signature(index, roots)).collect();
+        let mut frame = self.with_path_root(members[0], roots);
+        cost::make_mut(&mut frame.execution_limit_state).encoding_signatures = Some(signatures);
+        frame.shared_encodings = Some(Arc::new(SharedEncodings { resume_at, prefix, originals }));
+        frame
+    }
+
+    pub(super) fn at_independent_entry_boundary(&self) -> bool {
+        self.shared_encodings.as_ref().is_some_and(|group| group.resume_at == (self.function_name, self.pc))
+    }
+
+    /// 恢复原编码迹与路径签名。各编码的公共前缀定义域相同，无须逐编码重新求解。
+    pub fn restore_independent_entries(&mut self, solver: &mut Solver<B>) -> Option<Vec<(Self, Checkpoint<B>)>> {
+        let group = self.shared_encodings.take()?;
+        let signatures = cost::make_mut(&mut self.execution_limit_state).encoding_signatures.take().unwrap();
+        let executed = crate::smt::checkpoint(solver);
+        let mut originals = executed.append_suffix_to(&group.prefix, &group.originals);
+        let first = originals.next().unwrap();
+        *solver = Solver::from_checkpoint(solver.context(), first);
+        Some(
+            signatures
+                .iter()
+                .zip(originals)
+                .map(|(&signature, point)| {
+                    let mut frame = self.clone();
+                    cost::make_mut(&mut frame.execution_limit_state).set_path_signature(signature);
+                    (frame, point)
+                })
+                .collect(),
+        )
     }
 
     pub fn regs_mut(&mut self) -> &mut RegisterBindings<'ir, B> {
@@ -765,6 +820,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
             loop_control_retry: None,
             loop_control_sites: None,
             execution_limit_state: Arc::new(ExecutionLimitPathState::default()),
+            shared_encodings: None,
             local_state: Arc::new(LocalState {
                 call_instance: if super::stats::region_progress::enabled() {
                     super::stats::region_progress::fresh_invocation()
