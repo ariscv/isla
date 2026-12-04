@@ -76,7 +76,7 @@ pub(super) fn classify(
     rows
 }
 
-fn classify_input<B: BV>(
+pub(super) fn classify_input<B: BV>(
     input: &Sample,
     certified: bool,
     paths: &[ResidentPath<B>],
@@ -318,6 +318,7 @@ pub fn run<B: BV>(
                 corpus,
                 &directory,
                 &paths,
+                &facts,
                 shared,
                 target,
                 &mut executor,
