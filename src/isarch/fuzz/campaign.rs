@@ -3,18 +3,26 @@ use super::{
     corpus::{ClassIdentity, Directory},
     difftest::{self, DifftestExecutor},
     feedback::{CoverageFeedback, Feature},
-    generation::{GenerationPool, Job},
-    random_stream, Executor, Feedback, LogFeedback, Mode, Options, Oracle, Scheduler,
+    generation::Job,
+    random_stream, Executor, Feedback, LogFeedback, Mode, Mutator, Options, Oracle, Scheduler,
 };
 use crate::isarch::{resident::ResidentPath, target::Target};
-use crossbeam::channel::{Receiver, Select, TryRecvError};
-use isla_lib::{bitvector::BV, executor::samples::Sample, ir::SharedState};
+use crossbeam::channel::{Receiver, Select, Sender, TryRecvError};
+use isla_lib::{
+    bitvector::BV,
+    executor::samples::{fast::FastFacts, Sample},
+    ir::SharedState,
+    smt::{Config, Context, Solver},
+};
 use rand::RngCore;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Mutex,
+};
 use std::time::{Duration, Instant};
 
 pub struct ClassScheduler {
@@ -160,6 +168,97 @@ struct Prepared {
     judged: Option<Value>,
     certificate: Option<Value>,
     feature: Option<Feature>,
+}
+
+enum Scheduled {
+    Control(Sample, Value),
+    Mutation(Job),
+}
+
+impl Prepared {
+    fn assign_sample_id(&mut self, sample_id: u64) {
+        self.sample.sample_id = sample_id;
+        self.record["sample_id"] = json!(sample_id);
+        if let Some(row) = &mut self.judged {
+            row["sample_id"] = json!(sample_id);
+            row["sample"]["sample_id"] = json!(sample_id);
+        }
+        if let Some(row) = &mut self.certificate {
+            row["sample_id"] = json!(sample_id);
+            row["sample"]["sample_id"] = json!(sample_id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProducerStop {
+    requested: AtomicBool,
+    exhausted: AtomicUsize,
+    reason: Mutex<Option<&'static str>>,
+}
+
+impl ProducerStop {
+    fn finish(&self, reason: &'static str) {
+        let mut current = self.reason.lock().unwrap();
+        if current.is_none() {
+            *current = Some(reason);
+        }
+    }
+
+    fn stop(&self, reason: &'static str) {
+        if !self.requested.swap(true, Ordering::SeqCst) {
+            self.finish(reason);
+        }
+    }
+
+    fn reason(&self) -> Option<&'static str> {
+        *self.reason.lock().unwrap()
+    }
+}
+
+struct ProducerStopGuard<'a> {
+    stop: &'a ProducerStop,
+    armed: bool,
+}
+
+impl<'a> ProducerStopGuard<'a> {
+    fn new(stop: &'a ProducerStop) -> Self {
+        Self { stop, armed: true }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProducerStopGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.stop.stop("producer-panic");
+        }
+    }
+}
+
+fn send_prepared(prepared_tx: &Sender<Prepared>, mut prepared: Prepared, stop: &ProducerStop) -> bool {
+    loop {
+        if difftest::cancelled_requested() || stop.requested.load(Ordering::SeqCst) {
+            return false;
+        }
+        match prepared_tx.send_timeout(prepared, Duration::from_millis(50)) {
+            Ok(()) => return true,
+            Err(crossbeam::channel::SendTimeoutError::Timeout(input)) => {
+                if difftest::cancelled_requested() || stop.requested.load(Ordering::SeqCst) {
+                    drop(input);
+                    return false;
+                }
+                prepared = input;
+            }
+            Err(crossbeam::channel::SendTimeoutError::Disconnected(_)) => {
+                stop.stop("prepared-disconnected");
+                return false;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -370,8 +469,9 @@ impl Results<'_> {
 
             if let Some(queue) = prepared.as_ref().filter(|_| hardware.pending() < workers) {
                 match queue.try_recv() {
-                    Ok(input) if hardware.stop_reason().is_none() => {
-                        let index = input.sample.sample_id as usize;
+                    Ok(mut input) if hardware.stop_reason().is_none() => {
+                        let index = self.samples.len();
+                        input.assign_sample_id(index as u64);
                         if let Some(row) = &input.judged {
                             assert!(input.certificate.is_some(), "上硬件前必须认证");
                             let sample = serde_json::from_value(row["sample"].clone()).unwrap();
@@ -429,14 +529,15 @@ pub(super) fn run<B: BV>(
     corpus: &[Sample],
     directory: &Directory,
     paths: &[ResidentPath<B>],
+    facts: &[FastFacts],
     shared: &SharedState<B>,
     target: &dyn Target<B>,
-    executor: &mut impl Executor<Input = super::classifier::Job, Output = super::classifier::Outcome>,
+    _executor: &mut (impl Executor<Input = super::classifier::Job, Output = super::classifier::Outcome> + Send),
     feedback: &mut LogFeedback,
     threads: usize,
 ) -> (Vec<Sample>, Vec<Value>, Vec<Option<Value>>, Value) {
     let started = Instant::now();
-    GenerationPool::with(paths, shared, target, threads, |generator| {
+    {
         let classes = directory.classes.keys().cloned().collect::<Vec<_>>();
         let initial_identities = corpus
             .iter()
@@ -495,198 +596,10 @@ pub(super) fn run<B: BV>(
             options.budget.map(|budget| budget - ((budget as u128 * options.control_percent as u128) / 100) as usize);
         let model_cancellation = options.difftest.is_none().then(difftest::CampaignCancellation::new);
         let mut hardware = options.difftest.clone().map(DifftestExecutor::new);
-        let mut produce = |publish: &mut dyn FnMut(Prepared) -> bool| {
-            let mut preparation = Preparation::default();
-            let mut last_scores = Vec::new();
-            let mut consecutive_exhausted = 0;
-            let mut next_id = 0u64;
-            let stop = loop {
-                if difftest::cancelled_requested() {
-                    break "cancelled";
-                }
-                let mut state = schedule.lock().unwrap();
-                let (scheduler, id): (&mut dyn Scheduler, u64) = if options.feedback {
-                    let id = state.weighted.position as u64;
-                    (&mut state.weighted, id)
-                } else {
-                    let id = state.baseline.position as u64;
-                    (&mut state.baseline, id)
-                };
-                let Some(parent_index) = scheduler.next_batch(1).pop() else {
-                    break if next_id == 0 && preparation.exhausted > 0 {
-                        "candidates-exhausted"
-                    } else {
-                        "budget-exhausted"
-                    };
-                };
-                scheduler.on_batch_end(1);
-                if last_scores != state.weighted.scores {
-                    last_scores.clone_from(&state.weighted.scores);
-                    preparation.scores.push(json!({"begin":next_id,"scores":last_scores}));
-                }
-                let mut rng = random_stream(options.random_seed, &options.scenario, id);
-                let generate_start = Instant::now();
-                let is_control = guided_budget
-                    .map_or(id % 100 >= (100 - options.control_percent) as u64, |guided| id >= guided as u64);
-                let generated = if is_control {
-                    drop(state);
-                    (!controls.is_empty()).then(|| {
-                        let index = (rng.next_u64() % controls.len() as u64) as usize;
-                        let mut sample = controls[index].clone();
-                        sample.sample_id = id;
-                        let mut record = control_records[index].clone();
-                        record["sample_id"] = json!(id);
-                        record["control_source_sample_id"] = control_records[index]["sample_id"].clone();
-                        record["form"] = json!("recorded_control");
-                        let key = classes
-                            .iter()
-                            .find(|key| {
-                                key.path_signature == record["parent_path_signature"].as_u64().unwrap()
-                                    && directory.classes[*key].0 as u64 == record["parent_class_id"].as_u64().unwrap()
-                            })
-                            .unwrap();
-                        record["parent_corpus_entry"] =
-                            json!({"identity":key,"input_id":format!("initial:{}",directory.classes[key].1)});
-                        (sample, record)
-                    })
-                } else {
-                    let parent_identity = &classes[parent_index];
-                    let Schedule { entries, coverage, hits, weighted, .. } = &mut *state;
-                    let entries = &mut entries[parent_index];
-                    let entry_index = select_corpus_entry(entries, options.feedback.then_some(&*coverage));
-                    entries[entry_index].selections += 1;
-                    let entry = &entries[entry_index];
-                    let parent = &entry.sample;
-                    let candidates = neighbors(parent_identity, &classes, hits);
-                    let use_neighbor = rng.next_u64() & 1 != 0 && !candidates.is_empty();
-                    let targets = if use_neighbor {
-                        candidates
-                            .into_iter()
-                            .filter(|i| options.feedback || quota.is_none_or(|quota| hits[*i] < quota))
-                            .collect::<Vec<_>>()
-                    } else {
-                        vec![parent_index]
-                    };
-                    let target_index = if options.feedback && !targets.is_empty() {
-                        let distance = |index: usize| {
-                            parent_identity
-                                .guard_vector
-                                .bytes()
-                                .zip(classes[index].guard_vector.bytes())
-                                .filter(|(a, b)| a != b)
-                                .count()
-                        };
-                        *targets
-                            .iter()
-                            .min_by(|a, b| {
-                                distance(**a)
-                                    .cmp(&distance(**b))
-                                    .then_with(|| {
-                                        ((hits[**a] + 1) as f64 / weighted.scores[**a])
-                                            .total_cmp(&((hits[**b] + 1) as f64 / weighted.scores[**b]))
-                                    })
-                                    .then(a.cmp(b))
-                            })
-                            .unwrap()
-                    } else {
-                        targets.first().copied().unwrap_or(parent_index)
-                    };
-                    let identity = &classes[target_index];
-                    let neighbor = target_index != parent_index;
-                    let mut record = json!({"sample_id":id,"operator":if neighbor {"B"} else {"A"},"form":if neighbor {"neighbor"} else {"within_class"},"parent_sample_id":parent.sample_id,"parent_path_signature":parent.path_signature,"parent_class_id":parent.class_id,"target_identity":identity});
-                    record["avoid_known_ppn_overflow"] = json!(options.avoid_known_ppn_overflow);
-                    record["parent_corpus_entry"] = json!({"identity":parent_identity,"input_id":entry.input_id});
-                    if use_neighbor && !neighbor {
-                        record["schedule_reason"] = json!("邻类额度已用完");
-                    }
-                    let job = Job { target_index, parent: parent.clone(), record, rng };
-                    drop(state);
-                    preparation.attempts += 1;
-                    generator.submit(vec![job]);
-                    let (completed_id, result) = generator.drain().pop().unwrap();
-                    assert_eq!(completed_id, id);
-                    result
-                };
-                preparation.generate_seconds += generate_start.elapsed().as_secs_f64();
-                if difftest::cancelled_requested() {
-                    break "cancelled";
-                }
-                let Some((mut sample, mut record)) = generated else {
-                    preparation.exhausted += 1;
-                    consecutive_exhausted += 1;
-                    // 保留连续尝试的机会，避免单个类无法变异时提前结束整场。
-                    if consecutive_exhausted == 256 {
-                        break "candidates-exhausted";
-                    }
-                    continue;
-                };
-                consecutive_exhausted = 0;
-                sample.sample_id = next_id;
-                record["sample_id"] = json!(next_id);
-
-                let fast_start = Instant::now();
-                let mut judged =
-                    super::classifier::classify(executor, std::slice::from_ref(&sample), false, 1).pop().unwrap();
-                preparation.fast_seconds += fast_start.elapsed().as_secs_f64();
-                if difftest::cancelled_requested() {
-                    break "cancelled";
-                }
-                let actual = judged.as_ref().map(|row| directory.identity(&options.scenario, row));
-                record["actual_identity"] = json!(actual);
-                if !record["target_identity"].is_null() {
-                    assert_eq!(record["target_identity"], json!(actual), "求解器 mutant 未命中目标类");
-                }
-                let feature = actual.as_ref().map(|identity| {
-                    if options.feedback {
-                        let concrete_sample =
-                            serde_json::from_value(judged.as_ref().unwrap()["sample"].clone()).unwrap();
-                        super::feedback::extract(&concrete_sample, identity)
-                    } else {
-                        Feature { identity: identity.clone(), buckets: BTreeSet::new(), potential: 0, mismatch: None }
-                    }
-                });
-                if difftest::cancelled_requested() {
-                    break "cancelled";
-                }
-                let certificate = feature
-                    .as_ref()
-                    .filter(|feature| {
-                        options.certify_all
-                            || options.difftest.is_some()
-                            || (options.feedback && schedule.lock().unwrap().coverage.is_novel(feature))
-                    })
-                    .map(|_| {
-                        let cert_start = Instant::now();
-                        let certified = super::classifier::classify(executor, std::slice::from_ref(&sample), true, 1)
-                            .pop()
-                            .unwrap();
-                        preparation.certify_seconds += cert_start.elapsed().as_secs_f64();
-                        assert_eq!(judged, certified, "快档与认证档结果不同");
-                        record["actual_certified"] = json!(true);
-                        certified.unwrap()
-                    });
-                if difftest::cancelled_requested() {
-                    break "cancelled";
-                }
-                if let Some(identity) = &actual {
-                    let class = classes.iter().position(|key| key == identity).expect("完整类目录中缺少实际类");
-                    schedule.lock().unwrap().hits[class] += 1;
-                    judged.as_mut().unwrap()["sample"]["class_id"] = json!(directory.classes[identity].0);
-                }
-                if !publish(Prepared { sample, record, judged, certificate, feature }) {
-                    break "cancelled";
-                }
-                next_id += 1;
-                if next_id.is_multiple_of(256) {
-                    eprintln!(
-                        "[FUZZ_CAMPAIGN] {}",
-                        json!({"mutants":next_id,"budget":options.budget,
-                        "attempts":preparation.attempts,"exhausted":preparation.exhausted,"seconds":started.elapsed().as_secs_f64()})
-                    );
-                }
-            };
-            (preparation, stop)
-        };
+        let producer_threads = threads.max(1).min(options.budget.unwrap_or(threads.max(1)).max(1));
+        let prepared_capacity =
+            options.difftest.as_ref().map_or(producer_threads, |config| config.workers * 2).max(producer_threads);
+        let stop = ProducerStop::default();
 
         let mut results = Results {
             samples: Vec::new(),
@@ -699,24 +612,297 @@ pub(super) fn run<B: BV>(
             log_feedback: feedback,
             difftest: DifftestResults { rules: BTreeMap::from([("R-XS-001".into(), 0)]), ..Default::default() },
         };
-        let ((preparation, production_stop), hardware_seconds) = if let Some(hardware) = &mut hardware {
-            let workers = options.difftest.as_ref().unwrap().workers;
-            let (tx, rx) = crossbeam::channel::bounded(workers * 2);
-            std::thread::scope(|scope| {
-                let consumer =
-                    scope.spawn(|| results.receive_hardware(options, &classes, &schedule, hardware, rx, workers));
-                let production = produce(&mut |input| tx.send(input).is_ok());
-                drop(tx);
-                (production, consumer.join().unwrap())
-            })
+        let (prepared_tx, prepared_rx) = crossbeam::channel::bounded(prepared_capacity);
+        #[cfg(test)]
+        let test_executor = Mutex::new(_executor);
+        let (preparation, hardware_seconds) = std::thread::scope(|scope| {
+            let classes = &classes;
+            let schedule = &schedule;
+            let controls = &controls;
+            let control_records = &control_records;
+            let stop = &stop;
+            let results = &mut results;
+            #[cfg(test)]
+            let test_executor = &test_executor;
+            let consumer = if let Some(hardware) = &mut hardware {
+                let workers = options.difftest.as_ref().unwrap().workers;
+                Some(scope.spawn(move || {
+                    results.receive_hardware(options, &classes, &schedule, hardware, prepared_rx, workers)
+                }))
+            } else {
+                Some(scope.spawn(move || {
+                    for mut input in prepared_rx {
+                        let index = results.samples.len();
+                        input.assign_sample_id(index as u64);
+                        let feature = results.push(input);
+                        results.observe(options, &classes, &schedule, index, feature);
+                    }
+                    0.0
+                }))
+            };
+            let mut producers = Vec::with_capacity(producer_threads);
+            for _ in 0..producer_threads {
+                let prepared_tx = prepared_tx.clone();
+                producers.push(scope.spawn(move || {
+                    let guard = ProducerStopGuard::new(stop);
+                    let mut preparation = Preparation::default();
+                    let mut last_scores = Vec::new();
+                    let mut config = Config::new();
+                    config.set_param_value("model", "true");
+                    let context = Context::new(config);
+                    let mut mutators = BTreeMap::new();
+                    let mut solvers = paths
+                        .iter()
+                        .map(|path| Solver::from_checkpoint(&context, path.checkpoint.clone()))
+                        .collect::<Vec<_>>();
+                    'produce: loop {
+                        if difftest::cancelled_requested() || stop.requested.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let scheduled = {
+                            let mut state = schedule.lock().unwrap();
+                            let (scheduler, id): (&mut dyn Scheduler, u64) = if options.feedback {
+                                let id = state.weighted.position as u64;
+                                (&mut state.weighted, id)
+                            } else {
+                                let id = state.baseline.position as u64;
+                                (&mut state.baseline, id)
+                            };
+                            let Some(parent_index) = scheduler.next_batch(1).pop() else {
+                                stop.finish(if stop.exhausted.load(Ordering::SeqCst) > 0 {
+                                    "candidates-exhausted"
+                                } else {
+                                    "budget-exhausted"
+                                });
+                                break;
+                            };
+                            scheduler.on_batch_end(1);
+                            if last_scores != state.weighted.scores {
+                                last_scores.clone_from(&state.weighted.scores);
+                                preparation.scores.push(json!({"begin":id,"scores":last_scores}));
+                            }
+                            let mut rng = random_stream(options.random_seed, &options.scenario, id);
+                            let is_control = guided_budget.map_or(
+                                id % 100 >= (100 - options.control_percent) as u64,
+                                |guided| id >= guided as u64,
+                            );
+                            if is_control {
+                                (!controls.is_empty()).then(|| {
+                                    let index = (rng.next_u64() % controls.len() as u64) as usize;
+                                    let mut sample = controls[index].clone();
+                                    sample.sample_id = id;
+                                    let mut record = control_records[index].clone();
+                                    record["sample_id"] = json!(id);
+                                    record["control_source_sample_id"] = control_records[index]["sample_id"].clone();
+                                    record["form"] = json!("recorded_control");
+                                    let key = classes
+                                        .iter()
+                                        .find(|key| {
+                                            key.path_signature == record["parent_path_signature"].as_u64().unwrap()
+                                                && directory.classes[*key].0 as u64
+                                                    == record["parent_class_id"].as_u64().unwrap()
+                                        })
+                                        .unwrap();
+                                    record["parent_corpus_entry"] =
+                                        json!({"identity":key,"input_id":format!("initial:{}", directory.classes[key].1)});
+                                    Scheduled::Control(sample, record)
+                                })
+                            } else {
+                                let parent_identity = &classes[parent_index];
+                                let Schedule { entries, coverage, hits, weighted, .. } = &mut *state;
+                                let entries = &mut entries[parent_index];
+                                let entry_index = select_corpus_entry(entries, options.feedback.then_some(&*coverage));
+                                entries[entry_index].selections += 1;
+                                let entry = &entries[entry_index];
+                                let parent = &entry.sample;
+                                let candidates = neighbors(parent_identity, &classes, hits);
+                                let use_neighbor = rng.next_u64() & 1 != 0 && !candidates.is_empty();
+                                let targets = if use_neighbor {
+                                    candidates
+                                        .into_iter()
+                                        .filter(|index| options.feedback || quota.is_none_or(|quota| hits[*index] < quota))
+                                        .collect::<Vec<_>>()
+                                } else {
+                                    vec![parent_index]
+                                };
+                                let target_index = if options.feedback && !targets.is_empty() {
+                                    let distance = |index: usize| {
+                                        parent_identity
+                                            .guard_vector
+                                            .bytes()
+                                            .zip(classes[index].guard_vector.bytes())
+                                            .filter(|(a, b)| a != b)
+                                            .count()
+                                    };
+                                    *targets
+                                        .iter()
+                                        .min_by(|a, b| {
+                                            distance(**a)
+                                                .cmp(&distance(**b))
+                                                .then_with(|| {
+                                                    ((hits[**a] + 1) as f64 / weighted.scores[**a])
+                                                        .total_cmp(&((hits[**b] + 1) as f64 / weighted.scores[**b]))
+                                                })
+                                                .then(a.cmp(b))
+                                        })
+                                        .unwrap()
+                                } else {
+                                    targets.first().copied().unwrap_or(parent_index)
+                                };
+                                let identity = &classes[target_index];
+                                let neighbor = target_index != parent_index;
+                                let mut record = json!({"sample_id":id,"operator":if neighbor {"B"} else {"A"},"form":if neighbor {"neighbor"} else {"within_class"},"parent_sample_id":parent.sample_id,"parent_path_signature":parent.path_signature,"parent_class_id":parent.class_id,"target_identity":identity});
+                                record["avoid_known_ppn_overflow"] = json!(options.avoid_known_ppn_overflow);
+                                record["parent_corpus_entry"] = json!({"identity":parent_identity,"input_id":entry.input_id});
+                                if use_neighbor && !neighbor {
+                                    record["schedule_reason"] = json!("邻类额度已用完");
+                                }
+                                Some(Scheduled::Mutation(Job { parent: parent.clone(), record, rng }))
+                            }
+                        };
+                        let generate_started = Instant::now();
+                        let generated = match scheduled {
+                            Some(Scheduled::Control(sample, record)) => Some((sample, record)),
+                            Some(Scheduled::Mutation(mut job)) => {
+                                preparation.attempts += 1;
+                                let signature = job.parent.path_signature;
+                                let mutator = mutators.entry(signature).or_insert_with(|| {
+                                    super::mutator::SolverMutator::new(
+                                        paths.iter().find(|path| path.signature == signature).unwrap(),
+                                        &context,
+                                        shared,
+                                        target,
+                                    )
+                                });
+                                mutator.try_mutate(&job.parent, &job.record, &mut job.rng).map(|sample| {
+                                    job.record["ppn_overflow_retained_for_class"] =
+                                        json!(*mutator.ppn_overflow_retained_for_class.borrow());
+                                    job.record["changes"] = json!(*mutator.changes.borrow());
+                                    (sample, job.record)
+                                })
+                            }
+                            None => None,
+                        };
+                        preparation.generate_seconds += generate_started.elapsed().as_secs_f64();
+                        if difftest::cancelled_requested() {
+                            break;
+                        }
+                        let Some((sample, mut record)) = generated else {
+                            preparation.exhausted += 1;
+                            if stop.exhausted.fetch_add(1, Ordering::SeqCst) + 1 == 256 {
+                                stop.stop("candidates-exhausted");
+                            }
+                            continue;
+                        };
+                        stop.exhausted.store(0, Ordering::SeqCst);
+                        let fast_started = Instant::now();
+                        #[cfg(test)]
+                        let mut judged = if paths.is_empty() {
+                            super::classifier::classify(
+                                &mut **test_executor.lock().unwrap(),
+                                std::slice::from_ref(&sample),
+                                false,
+                                1,
+                            )
+                            .pop()
+                            .unwrap()
+                        } else {
+                            super::classifier::classify_input(
+                                &sample, false, paths, &mut solvers, facts, shared, target,
+                            )
+                            .expect("fuzz 快档判定失败")
+                        };
+                        #[cfg(not(test))]
+                        let mut judged = super::classifier::classify_input(
+                            &sample, false, paths, &mut solvers, facts, shared, target,
+                        )
+                        .expect("fuzz 快档判定失败");
+                        preparation.fast_seconds += fast_started.elapsed().as_secs_f64();
+                        if difftest::cancelled_requested() {
+                            break;
+                        }
+                        let actual = judged.as_ref().map(|row| directory.identity(&options.scenario, row));
+                        record["actual_identity"] = json!(actual);
+                        if !record["target_identity"].is_null() {
+                            assert_eq!(record["target_identity"], json!(actual), "求解器 mutant 未命中目标类");
+                        }
+                        let feature = actual.as_ref().map(|identity| {
+                            if options.feedback {
+                                let concrete_sample = serde_json::from_value(judged.as_ref().unwrap()["sample"].clone()).unwrap();
+                                super::feedback::extract(&concrete_sample, identity)
+                            } else {
+                                Feature { identity: identity.clone(), buckets: BTreeSet::new(), potential: 0, mismatch: None }
+                            }
+                        });
+                        let certificate = feature
+                            .as_ref()
+                            .filter(|feature| {
+                                options.certify_all
+                                    || options.difftest.is_some()
+                                    || (options.feedback && schedule.lock().unwrap().coverage.is_novel(feature))
+                            })
+                            .map(|_| {
+                                let certified_started = Instant::now();
+                                #[cfg(test)]
+                                let certified = if paths.is_empty() {
+                                    super::classifier::classify(
+                                        &mut **test_executor.lock().unwrap(),
+                                        std::slice::from_ref(&sample),
+                                        true,
+                                        1,
+                                    )
+                                    .pop()
+                                    .unwrap()
+                                } else {
+                                    super::classifier::classify_input(
+                                        &sample, true, paths, &mut solvers, facts, shared, target,
+                                    )
+                                    .expect("fuzz 认证判定失败")
+                                };
+                                #[cfg(not(test))]
+                                let certified = super::classifier::classify_input(
+                                    &sample, true, paths, &mut solvers, facts, shared, target,
+                                )
+                                .expect("fuzz 认证判定失败");
+                                preparation.certify_seconds += certified_started.elapsed().as_secs_f64();
+                                assert_eq!(judged, certified, "快档与认证档结果不同");
+                                record["actual_certified"] = json!(true);
+                                certified.unwrap()
+                            });
+                        if let Some(identity) = &actual {
+                            let class = classes.iter().position(|key| key == identity).expect("完整类目录中缺少实际类");
+                            schedule.lock().unwrap().hits[class] += 1;
+                            judged.as_mut().unwrap()["sample"]["class_id"] = json!(directory.classes[identity].0);
+                        }
+                        let prepared = Prepared { sample, record, judged, certificate, feature };
+                        if !send_prepared(&prepared_tx, prepared, stop) {
+                            break 'produce;
+                        }
+                    }
+                    guard.disarm();
+                    preparation
+                }));
+            }
+            drop(prepared_tx);
+            let mut preparation = Preparation::default();
+            for producer in producers {
+                let local = producer.join().unwrap();
+                preparation.attempts += local.attempts;
+                preparation.exhausted += local.exhausted;
+                preparation.generate_seconds += local.generate_seconds;
+                preparation.fast_seconds += local.fast_seconds;
+                preparation.certify_seconds += local.certify_seconds;
+                preparation.scores.extend(local.scores);
+            }
+            let hardware_seconds = consumer.unwrap().join().unwrap();
+            (preparation, hardware_seconds)
+        });
+        let production_stop = if difftest::cancelled_requested() {
+            "cancelled"
+        } else if results.samples.is_empty() && preparation.exhausted > 0 {
+            "candidates-exhausted"
         } else {
-            let production = produce(&mut |input| {
-                let index = input.sample.sample_id as usize;
-                let feature = results.push(input);
-                results.observe(options, &classes, &schedule, index, feature);
-                true
-            });
-            (production, 0.0)
+            stop.reason().unwrap_or("cancelled")
         };
         let cancellation = model_cancellation
             .as_ref()
@@ -762,7 +948,7 @@ pub(super) fn run<B: BV>(
                 "exhausted_requests":preparation.exhausted,"certified":results.certificates.len(),
                 "corpus_added":coverage.additions.len(),"cancelled":cancelled,"stop_reason":stop_reason,"stop_signal":stop_signal}),
         )
-    })
+    }
 }
 
 #[cfg(test)]

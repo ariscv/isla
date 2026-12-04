@@ -6,12 +6,86 @@ use isla_lib::{
     ir::{Symtab, Val},
     smt::{checkpoint, Config, Context, Solver},
 };
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::atomic::Ordering, time::Duration};
+
+fn prepared_for_reassignment(sample_id: u64) -> Prepared {
+    let mut sample = super::super::tests::example_sample();
+    sample.sample_id = sample_id;
+    let row = json!({"sample_id":sample_id,"sample":sample});
+    Prepared {
+        sample: serde_json::from_value(row["sample"].clone()).unwrap(),
+        record: json!({"sample_id":sample_id}),
+        judged: Some(row.clone()),
+        certificate: Some(row),
+        feature: None,
+    }
+}
+
+#[test]
+fn campaign_reassigns_all_sample_ids_after_out_of_order_completion() {
+    let mut prepared = prepared_for_reassignment(9);
+
+    prepared.assign_sample_id(0);
+
+    assert_eq!(prepared.sample.sample_id, 0);
+    assert_eq!(prepared.record["sample_id"], 0);
+    for row in [prepared.judged.as_ref().unwrap(), prepared.certificate.as_ref().unwrap()] {
+        assert_eq!(row["sample_id"], 0);
+        assert_eq!(row["sample"]["sample_id"], 0);
+    }
+}
+
+#[test]
+fn campaign_disconnect_stops_all_producers_before_exiting_sender() {
+    let stop = ProducerStop::default();
+    let (sender, receiver) = crossbeam::channel::bounded(1);
+    drop(receiver);
+
+    assert!(!send_prepared(&sender, prepared_for_reassignment(9), &stop));
+    assert!(stop.requested.load(Ordering::SeqCst));
+    assert_eq!(stop.reason(), Some("prepared-disconnected"));
+}
+
+#[test]
+fn campaign_producer_panic_broadcasts_stop_before_join() {
+    let stop = ProducerStop::default();
+    std::thread::scope(|scope| {
+        let producer = scope.spawn(|| {
+            let _guard = ProducerStopGuard::new(&stop);
+            panic!("测试生产者异常");
+        });
+        wait_until(|| stop.requested.load(Ordering::SeqCst), "生产者异常后必须先广播停止，避免 join 等待其他生产者");
+        assert_eq!(stop.reason(), Some("producer-panic"));
+        assert!(producer.join().is_err());
+    });
+}
+
+// 活动限时和信号是进程级状态，单独运行会安装活动控制的夹具。
+fn run_in_program_control_process(test_path: &str) -> bool {
+    let (_, name) = test_path.split_once("::").unwrap();
+    let args = ["--exact", name, "--nocapture", "--test-threads=1"];
+    if std::env::args().skip(1).eq(args) {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap()).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
 
 #[test]
 fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_records_candidate_exhaustion_before_hardware_or_model_judging"
+    )) {
+        return;
+    }
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-    let signal_lock = super::super::difftest::SIGNAL_TEST_LOCK.lock().unwrap();
     let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/candidates-exhausted");
     std::fs::create_dir_all(&output).unwrap();
     let options = Options {
@@ -68,6 +142,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
             std::slice::from_ref(&sample),
             &directory,
             std::slice::from_ref(&path),
+            &[],
             &shared,
             &crate::isarch::target::RV64::default(),
             &mut NoModel,
@@ -99,7 +174,6 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
     assert_eq!(timing["exhausted_requests"], 0);
     assert_eq!(timing["cancelled"], true);
     drop(control);
-    drop(signal_lock);
 }
 
 fn wait_until(mut ready: impl FnMut() -> bool, message: &str) {
@@ -171,6 +245,7 @@ struct TestModel<'a> {
     rows: Vec<super::super::classifier::Outcome>,
     result: Value,
     output: &'a Path,
+    streaming: bool,
     cancel: Option<(&'static str, &'a mut isla_lib::executor::program_control::ProgramControl)>,
 }
 
@@ -181,7 +256,7 @@ impl Executor for TestModel<'_> {
     fn submit(&mut self, batch: Vec<Self::Input>) {
         for (index, mut sample, certify) in batch {
             match (&mut self.cancel, sample.sample_id, certify) {
-                (None, 2, true) => {
+                (None, 2, true) if self.streaming => {
                     wait_until(
                         || {
                             ["difftest-results.jsonl", "corpus-added.jsonl"].iter().all(|name| {
@@ -218,29 +293,53 @@ impl Executor for TestModel<'_> {
 
 #[test]
 fn campaign_persists_fast_results_and_refills_before_the_slow_result() {
-    check_hardware_campaign(None, KnownBugPolicy::Filter);
+    if run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_persists_fast_results_and_refills_before_the_slow_result"
+    )) {
+        check_hardware_campaign(None, 1, true, KnownBugPolicy::Filter);
+    }
 }
 
 #[test]
 fn campaign_drains_only_dispatched_inputs_on_timeout_or_signal() {
-    check_hardware_campaign(Some("program-timeout"), KnownBugPolicy::Filter);
-    check_hardware_campaign(Some("signal"), KnownBugPolicy::Filter);
+    if run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_drains_only_dispatched_inputs_on_timeout_or_signal"
+    )) {
+        check_hardware_campaign(Some("program-timeout"), 1, true, KnownBugPolicy::Filter);
+        check_hardware_campaign(Some("signal"), 1, true, KnownBugPolicy::Filter);
+    }
+}
+
+#[test]
+fn campaign_multi_producer_budget_uses_continuous_sample_ids() {
+    check_hardware_campaign(None, 4, false, KnownBugPolicy::Filter);
 }
 
 #[test]
 fn campaign_known_bug_guide_preserves_feedback_and_seed_adds_one_entry() {
-    check_hardware_campaign(None, KnownBugPolicy::Guide);
-    check_hardware_campaign(None, KnownBugPolicy::Seed);
+    if run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_known_bug_guide_preserves_feedback_and_seed_adds_one_entry"
+    )) {
+        check_hardware_campaign(None, 1, false, KnownBugPolicy::Guide);
+        check_hardware_campaign(None, 1, false, KnownBugPolicy::Seed);
+    }
 }
 
-fn check_hardware_campaign(cancel: Option<&'static str>, known_bug_policy: KnownBugPolicy) {
+fn check_hardware_campaign(
+    cancel: Option<&'static str>,
+    threads: usize,
+    streaming: bool,
+    known_bug_policy: KnownBugPolicy,
+) {
     use super::super::{
-        difftest::{Config as DifftestConfig, SIGNAL_TEST_LOCK},
+        difftest::Config as DifftestConfig,
         io,
         options::{DifftestBackend, EmuHost},
         TestcaseOptions,
     };
-    let signal_lock = SIGNAL_TEST_LOCK.lock().unwrap();
     let mut control = isla_lib::executor::program_control::ProgramControl::install();
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let output = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("output/fuzz-unit/stream-{nonce}"));
@@ -349,6 +448,7 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         rows: Vec::new(),
         result: parent.result.clone(),
         output: &output,
+        streaming,
         cancel: cancel.map(|reason| (reason, &mut control)),
     };
     let shared = SharedState::<B64>::empty(Symtab::new());
@@ -357,11 +457,12 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         &[parent],
         &directory,
         &[],
+        &[],
         &shared,
         &crate::isarch::target::RV64::default(),
         &mut model,
         &mut LogFeedback::default(),
-        1,
+        threads,
     );
     let rows = lines(&output.join("difftest-results.jsonl"));
     let ids = rows.iter().map(|row| row["sample_id"].as_u64().unwrap()).collect::<Vec<_>>();
@@ -370,6 +471,10 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
     assert_eq!(timing["cancelled"], cancel.is_some());
     let executed = if cancel.is_some() { 2 } else { 3 };
     assert_eq!((samples.len(), records.len(), judged.len(), rows.len()), (executed, executed, executed, executed));
+    assert_eq!(
+        samples.iter().map(|sample| sample.sample_id).collect::<Vec<_>>(),
+        (0..executed as u64).collect::<Vec<_>>()
+    );
     let read_summary =
         |name| -> Value { serde_json::from_reader(std::fs::File::open(output.join(name)).unwrap()).unwrap() };
     assert_eq!(read_summary("findings-summary.json")["executed"], executed);
@@ -433,5 +538,4 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         }
     }
     drop(control);
-    drop(signal_lock);
 }

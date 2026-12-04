@@ -506,31 +506,6 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
 }
 
 #[test]
-fn generation_routes_each_target_in_number_order() {
-    use super::generation::owner;
-    for threads in [1, 2, 32] {
-        let mut queues = vec![Vec::new(); threads];
-        for id in 0..100 {
-            let target = (id * 7) % 11;
-            queues[owner(target, threads)].push((target, id));
-        }
-        for target in 0..11 {
-            let ids = queues[owner(target, threads)]
-                .iter()
-                .filter(|(t, _)| *t == target)
-                .map(|(_, id)| *id)
-                .collect::<Vec<_>>();
-            assert_eq!(ids, (0..100).filter(|id| (id * 7) % 11 == target).collect::<Vec<_>>());
-        }
-    }
-}
-
-#[test]
-fn generation_drains_in_number_order() {
-    super::generation::test_executor_order();
-}
-
-#[test]
 fn difftest_oracle_keeps_unknown_causes_and_counts_rule_identity() {
     let oracle = super::oracle::ThreeWayOracle;
     let expected = json!({"isla_cause":15});
