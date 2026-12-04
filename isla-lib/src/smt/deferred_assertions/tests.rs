@@ -827,3 +827,44 @@ fn preceding_proven_conjunct_removes_only_later_identical_violations() {
         });
     }
 }
+
+#[test]
+fn exit_obligations_refute_guarded_choice_and_keep_a_real_violation() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    for (entry_assertions, retained_safe, retained_unsafe) in [(0, 0, 1), (131_072, 1, 2)] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let selector = solver.declare_const(Ty::Bool, info);
+        let value = solver.declare_const(Ty::Bool, info);
+        let condition = Exp::Ite(Box::new(Exp::Var(selector)), Box::new(Exp::Var(value)), Box::new(Exp::Bool(false)));
+        solver.with_deferred_region_queries(|solver| {
+            if entry_assertions != 0 {
+                // 扩大重放切片，保留原有守卫和违例关系。
+                let entry = &mut solver.deferred_assertions.as_mut().unwrap().entry;
+                let assertions =
+                    vec![Event::Smt(Def::Assert(Exp::Bool(true)), DefAttrs::default(), info); entry_assertions];
+                entry.trace =
+                    Arc::new(Some(Trace::from_path_cache_parts(entry.num, assertions, None, entry.trace.clone())));
+                entry.num += 1;
+            }
+            let root = solver.start_transaction();
+            solver
+                .start_transaction_with_guard(Some(Exp::And(Box::new(Exp::Var(selector)), Box::new(Exp::Var(value)))));
+            solver.defer_assertion(condition.clone(), info);
+            assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+            assert_eq!(TEST_RETAINED_OBLIGATIONS.get(), retained_safe);
+            solver.commit_transaction();
+
+            let right = solver.start_transaction_with_guard(Some(Exp::And(
+                Box::new(Exp::Var(selector)),
+                Box::new(Exp::Not(Box::new(Exp::Var(value)))),
+            )));
+            solver.defer_assertion(condition, info);
+            assert_eq!(solver.check_deferred_assertions(info), Some(Sat));
+            assert_eq!(TEST_RETAINED_OBLIGATIONS.get(), retained_unsafe);
+            solver.rollback_transaction(right);
+            solver.rollback_transaction(root);
+        });
+    }
+}

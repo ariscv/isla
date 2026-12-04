@@ -144,6 +144,7 @@ pub(super) struct DeferredObligation {
 }
 
 const OBLIGATIONS_PER_QUERY: usize = 512;
+const OBLIGATION_PROOF_MAX_REPLAY_EVENTS: usize = 128 * 1024;
 
 impl DeferredArmAssertions {
     pub(crate) fn remap_symbols(&mut self, remap: &SymRemap) {
@@ -594,6 +595,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         &mut self,
         obligations: &[DeferredObligation],
         bad: &Exp<Sym>,
+        prove_local_reach: bool,
         info: SourceLoc,
     ) -> SmtResult {
         let roots: Vec<_> = obligations.iter().map(|item| self.decls[&item.bad].current_ast()).collect();
@@ -604,7 +606,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
         let mut args = Vec::with_capacity(roots.len());
         'obligation: for root in &roots {
-            let parts = and_pair(root).and_then(|[prior, reach]| {
+            let enclosing = and_pair(root);
+            // 单独反证“到达守卫 ∧ 违例”，省去长冻结前缀参与结构传播。
+            // 未证伪的根仍以完整的冻结前提参加认证。
+            if prove_local_reach
+                && enclosing.as_ref().is_some_and(|[_, reach]| arm_error_proof::proves_dead(reach, &[]))
+            {
+                continue;
+            }
+            let parts = enclosing.and_then(|[prior, reach]| {
                 let [guard, violation] = and_pair(&reach)?;
                 violation.rewrite_kind(DeclKind::NOT).then(|| (prior, guard, violation.rewrite_args().pop().unwrap()))
             });
@@ -744,6 +754,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let slice_started = Instant::now();
         let (slice, [head_events, tail_events], omitted_facts) =
             point.obligation_slice(&bad, state.arm.input_facts.len());
+        // 大切片的多个反例可能共享宽广的到达图，逐项构造结构反证的成本会重复。
+        let prove_local_reach = head_events + tail_events <= OBLIGATION_PROOF_MAX_REPLAY_EVENTS;
         let slice_seconds = slice_started.elapsed().as_secs_f64();
         let replay_started = Instant::now();
         // 臂入口重放延后化简定义，按需翻译的同时保持入口约束与定义的语义。
@@ -751,7 +763,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let mut verifier = Solver::<B>::from_arm_checkpoint(self.ctx, slice);
             let replay_seconds = replay_started.elapsed().as_secs_f64();
             let check_started = Instant::now();
-            let result = verifier.check_obligation_disjunction(obligations, &bad, info);
+            let result = verifier.check_obligation_disjunction(obligations, &bad, prove_local_reach, info);
             (result, replay_seconds, check_started.elapsed().as_secs_f64())
         };
         // 弱化后的公式不可满足已足以证伪。若可满足，还需确认被略去的类型域
@@ -762,7 +774,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let mut full = Solver::<B>::from_arm_checkpoint(self.ctx, point.clone());
             replay_seconds += replay_started.elapsed().as_secs_f64();
             let check_started = Instant::now();
-            result = full.check_obligation_disjunction(obligations, &bad, info);
+            result = full.check_obligation_disjunction(obligations, &bad, false, info);
             check_seconds += check_started.elapsed().as_secs_f64();
         }
         // 大型冻结求解器已销毁。此处归还空闲页不会阻塞程序限时的轮询线程。
