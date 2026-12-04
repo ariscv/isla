@@ -264,7 +264,7 @@ fn region_loop_exit_nested_budget_returns_both_frontiers_to_parent() {
                     })
             };
             let (root, all) = count_segments();
-            assert!(root == 0 && all > 0, "{depth} 层 {strategy:?}：必须发生父事务内的分段，实际为 {root}/{all}");
+            assert_eq!((root, all), (0, 1), "{depth} 层 {strategy:?} 的根级与包含内层的分段数");
             assert_eq!(
                 merged.len(),
                 1,
@@ -280,7 +280,7 @@ fn region_loop_exit_nested_budget_returns_both_frontiers_to_parent() {
             check_returns(&replayed);
             assert!(replayed.iter().flat_map(|path| &path.records).all(|record| record.function != TOP_LEVEL_LET));
             let (root, all) = count_segments();
-            assert!(all > root, "外层拒绝发生前必须完整经历一次内层分段");
+            assert_eq!((root, all), (0, 2), "{depth} 层 {strategy:?} 外层拒绝后的根级与包含内层的分段数");
 
             let ancestor_guards = ((1u32 << inputs.len()) - 1) << 4;
             for (mask, expected) in
@@ -369,7 +369,7 @@ fn region_loop_exit_skips_shared_binding_tables() {
         assert_eq!(merged.len(), 1);
         equivalent_scalar_paths(&ordinary, &merged, 16);
         assert!(matches!(merged[0].lets[&test_name(2511)], UVal::Init(Val::I128(511))));
-        assert!(visits < 512, "共有入口 let 槽不应参与逐槽扫描");
+        assert_eq!(visits, 320, "闭合循环退出时访问的绑定槽位数");
     });
 }
 
@@ -453,9 +453,13 @@ fn region_loop_exit_keeps_original_members_until_exact_partition() {
             region_merge::CLOSED_ARMS_REMOVED.set(0);
             region_merge::FOLD_SAMPLES.replace(Some(Vec::new()));
             let merged = run(true, strategy);
-            assert!(region_merge::CLOSED_ARMS_REMOVED.get() > 0, "闭合后只保留分组所需的逻辑臂");
+            assert_eq!(region_merge::CLOSED_ARMS_REMOVED.get(), 4, "{strategy:?} 闭合时移除的逻辑臂数");
             let samples = region_merge::FOLD_SAMPLES.take().unwrap();
-            assert!(samples.iter().any(|s| s[0] > 2 && s[7] > 0), "保留多个原始出口时也应缩短臂图：{samples:?}");
+            assert_eq!(
+                samples.iter().map(|sample| (sample[0], sample[7])).collect::<Vec<_>>(),
+                [(2, 0), (3, 1)],
+                "{strategy:?} 两轮压缩的逻辑臂规模与缩减量"
+            );
             equivalent_scalar_paths(&ordinary, &merged, 3);
             // 冲突边给出两组下界，{0,3}、{1,2} 是达到下界的划分。
             assert_eq!(merged.len(), 2, "第 0、1 轮预先折叠会挡住最佳划分");

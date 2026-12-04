@@ -113,7 +113,7 @@ fn branch_prefix_filters_and_reuses_candidate_checks() {
     let (answer, growth) = measured(|| s.finite_domain_bool(&eq(x, 34)));
     assert_eq!(answer, Some(false));
     assert_eq!(growth[0], 1);
-    assert!(growth[1] <= 17 && growth[2] == 16);
+    assert_eq!((growth[1], growth[2]), (16, 16), "增量前缀的代入与结构判定次数");
     // 后加相关约束仍须逐候选判断。x=1 被排除后，两侧都与参照一致。
     s.assert(not(eq(x, 1)));
     let point = checkpoint(&mut s);
@@ -224,7 +224,7 @@ fn finite_domain_bool_visits_each_shared_comparison_subject_once() {
     assert_eq!(old, new);
     eprintln!("共享比较的上界查询／代入／化简 {}/{}/{}", BOUND_SEARCHES.get(), counts[1], AST_SIMPLIFY_CALLS.get());
     assert_eq!(BOUND_SEARCHES.get(), 2);
-    assert!(counts[1] < 12 && AST_SIMPLIFY_CALLS.get() < 12);
+    assert_eq!((counts[1], AST_SIMPLIFY_CALLS.get()), (2, 1), "共享比较的代入与原生化简次数");
     assert_eq!(solver.finite_domain_bool(&not(p.clone())), reference.reference_branch_bool(&not(p)));
 }
 

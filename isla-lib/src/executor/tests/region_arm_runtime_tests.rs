@@ -630,7 +630,7 @@ fn region_arm_sequential_groups_preserve_parallel_delivery() {
             }
             output.lock().unwrap().push(inputs);
         });
-        assert!(!parallel || imports.load(Ordering::Relaxed) > 0, "并行对照必须实际导入 B 臂");
+        assert_eq!(imports.load(Ordering::Relaxed), if parallel { 3 } else { 0 }, "串行和并行各自导入的 B 臂数");
         let mut output = std::mem::take(&mut *output.lock().unwrap());
         output.sort();
         output
@@ -909,9 +909,15 @@ fn check_deferred_indices(nested: bool, name: &str) {
 }
 
 fn check_nested_b(body: Body, label: &'static str) {
+    let (expected_records, expected_tasks) = match body {
+        Body::Loop => (2, 1),
+        Body::Nested | Body::NestedAssert => (2, 2),
+        Body::ThreeLevels | Body::ThreeLevelsAssert => (3, 3),
+        _ => unreachable!("该夹具只覆盖循环和嵌套区域"),
+    };
     let (baseline, stats) = diamond_case(1, false, None, body, None);
     assert_eq!(baseline.len(), 1, "{stats}");
-    assert!(baseline[0].records.len() >= 2, "基准必须执行内层汇合");
+    assert_eq!(baseline[0].records.len(), expected_records, "串行基准的合并记录数：{label}");
     let mut expected =
         BTreeSet::from([(true, true, false), (true, false, true), (false, true, true), (false, false, false)]);
     if matches!(body, Body::ThreeLevels | Body::ThreeLevelsAssert) {
@@ -928,16 +934,11 @@ fn check_nested_b(body: Body, label: &'static str) {
         Ok(())
     });
     assert_eq!(diamond_case(1, true, Some(single), body, None).0, baseline);
-    assert!(exhausted.load(Ordering::Relaxed) > 0);
+    assert_eq!(exhausted.load(Ordering::Relaxed), expected_tasks, "单线程触及名额上限的次数：{label}");
     assert_eq!(diamond_case(2, true, None, body, None).0, baseline);
     let (observed, log, _) = ordered(4, "worker_claimed", "a_join", label);
     let imports = log.iter().filter(|(point, _)| point == "imported").count();
-    let minimum = match body {
-        Body::ThreeLevels | Body::ThreeLevelsAssert => 3,
-        Body::Nested | Body::NestedAssert => 2,
-        _ => 1,
-    };
-    assert!(imports >= minimum, "{imports} 次导入");
+    assert_eq!(imports, expected_tasks, "并行执行导入的 B 臂数：{label}");
     assert_eq!(observed, baseline);
 }
 
@@ -1198,7 +1199,7 @@ fn region_arm_nested_worker_panic_wakes_parent() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         diamond_case(4, true, Some(hook), Body::Nested, None)
     }));
-    assert!(count.load(Ordering::Relaxed) >= 2, "必须由内层 B 触发");
+    assert_eq!(count.load(Ordering::Relaxed), 3, "触发内层 B 的上下文创建次数");
     assert!(result.is_err(), "作用域必须把 worker panic 传播到运行入口");
 }
 
@@ -1422,7 +1423,7 @@ fn region_arm_error_certification_requires_explicit_threshold() {
     assert_eq!(serial.leaves.len(), 48);
     assert_eq!(serial.leaves, parallel.leaves);
     assert_eq!(serial.workers, 0, "省略门槛时，根错误叶应串行认证");
-    assert!(parallel.workers > 0, "显式降低门槛后应启动认证线程");
+    assert_eq!(parallel.workers, 3, "显式降低门槛后启动的认证线程数");
 }
 
 /// 用同一根的失败点交付，覆盖认证为真及被丢弃的叶，并保留实际发布次序。
@@ -1452,7 +1453,7 @@ fn region_arm_error_certification_preserves_leaf_order() {
     assert_eq!(parallel.leaves, serial.leaves);
     assert_eq!((serial.workers, serial.drops.count, parallel.drops.count), (0, 0, 0));
     assert_eq!((serial.panic, parallel.panic), (None, None));
-    assert!(parallel.workers > 0, "大根必须有远端认证线程");
+    assert_eq!(parallel.workers, 1, "大根启动的远端认证线程数");
     assert_eq!(run(12, 3, PathFailureAction::Dead, false, false).workers, 0);
 
     let serial = run(72, 0, PathFailureAction::Dead, true, false);

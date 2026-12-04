@@ -88,8 +88,8 @@ fn merge_diagnostics_off_sampling_and_summary_limits() {
     }
     let summary = detail.summary().unwrap();
     assert_eq!(summary["keys"].as_array().unwrap().len(), 4096);
-    assert!(summary["other"].as_u64().unwrap() > 0);
-    assert!(summary["details_emitted"].as_u64().unwrap() <= 1000);
+    assert_eq!(summary["other"].as_u64().unwrap(), 105, "超出键容量后归入其他的记录数");
+    assert_eq!(summary["details_emitted"].as_u64().unwrap(), 1000, "按键上限及全局上限累计发出的明细数");
 }
 
 // 子进程隔离进程级开关与信号，不干扰原有并行测试。
@@ -136,7 +136,7 @@ fn merge_diagnostics_periodic_output_and_off() {
         if mode == "off" {
             assert!(text.is_empty(), "关闭时不得输出诊断：{text}");
         } else {
-            assert!(!summaries.is_empty(), "周期快照未输出：{text}");
+            assert_eq!(summaries.iter().filter(|s| s["snapshot"] == 0).count(), 1, "首轮周期快照的条数：{text}");
             let rows: Vec<serde_json::Value> =
                 text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
             let depth = rows.iter().find(|row| row["kind"] == "region_depth_summary").unwrap();

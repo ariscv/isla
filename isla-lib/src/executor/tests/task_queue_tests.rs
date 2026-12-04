@@ -50,7 +50,7 @@ fn 深度优先调度保留全部布尔路径并限制驻留队列() {
         let peak = runtime["queued_tasks_peak"].as_u64().unwrap();
         eprintln!("调度驻留：workers={workers}，全部路径={}，队列峰值={peak}", actual.len());
         if workers == 1 {
-            assert!(peak <= DEPTH as u64, "单工作线程深度优先仅需保留各层兄弟任务：{peak}");
+            assert_eq!(peak, 6, "单工作线程深度优先的队列峰值");
         }
     }
 }

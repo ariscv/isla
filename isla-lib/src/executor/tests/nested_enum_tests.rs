@@ -108,7 +108,7 @@ fn check_nested_enum_merge(field: &str, replacement: &str) {
                 merge_region_for_test(condition, 3, &mut frame, &shared, &mut solver, info(), None, None).unwrap(),
                 Some(4)
             );
-            assert!(!frame.region_merge_records().is_empty());
+            assert_eq!(frame.region_merge_records().len(), 1, "嵌套枚举值的路径合并记录数");
             if rollback {
                 solver.rollback_transaction(tx);
                 frame = original.clone();

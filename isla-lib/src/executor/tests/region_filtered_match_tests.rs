@@ -94,7 +94,16 @@ fn check_merge(strategy: Strategy) {
     let merged = run(program, true);
     assert_eq!(equivalent_paths(&forked, &merged, 2, false), (2, 1));
     assert!(merged[0].records.iter().any(|record| record.branch_pc == 0));
-    assert!(merged[0].records.iter().any(|record| record.branch_pc == 3 && record.parent_record.is_some()));
+    assert_eq!(
+        merged[0]
+            .records
+            .iter()
+            .filter(|record| record.branch_pc == 3 && record.parent_record.is_some())
+            .map(|r| (r.branch_pc, r.depth, r.arm))
+            .collect::<Vec<_>>(),
+        [(3, 2, "then")],
+        "嵌套匹配分叉的 PC、深度和所属父臂"
+    );
     // 这个指令片段复用了测试入口名，清掉前一个程序的区域缓存。
     shared.function_regions.lock().unwrap().clear();
     let both = vec![Instr::Jump(input(0), 2, info()), failure(), failure()];

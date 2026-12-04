@@ -1215,7 +1215,13 @@ mod tests {
         let input = path.materialize(&mut model, &shared, "fork", 1, None).unwrap();
         drop(model);
         profile::reset();
-        assert!(path.judge(&mut solver, &shared, &input, &[], 1, |_, _| Ok(())).unwrap().is_some());
+        {
+            let judged = path
+                .judge(&mut solver, &shared, &input, &[], 1, |_, _| Ok(()))
+                .unwrap()
+                .expect("空前态必须通过 J1 判定");
+            assert_eq!(judged.sample.result, serde_json::json!({"bool": true}), "J1 输出的具体布尔返回值");
+        };
         let timings = profile::take();
         assert_eq!(timings["bind"].calls, 1);
         assert_eq!(timings["recheck_bind"].calls, 1);

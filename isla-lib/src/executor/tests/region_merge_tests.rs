@@ -274,8 +274,9 @@ fn differential(
     shared: &SharedState<'static, B64>,
     inputs: usize,
     complete: bool,
+    expected_records: usize,
 ) -> (usize, usize) {
-    differential_organizers(instrs, shared, inputs, complete, ExecutionLimits::default())
+    differential_organizers(instrs, shared, inputs, complete, ExecutionLimits::default(), expected_records)
 }
 
 fn differential_organizers(
@@ -284,6 +285,7 @@ fn differential_organizers(
     inputs: usize,
     complete: bool,
     limits: ExecutionLimits,
+    expected_records: usize,
 ) -> (usize, usize) {
     let memory = crate::memory::Memory::new();
     let forked = paths_with_state(
@@ -302,8 +304,8 @@ fn differential_organizers(
         |_| (),
         |merged| {
             equivalent_paths(&forked, merged, inputs, complete);
-            if merged.len() == 1 {
-                assert!(!merged[0].records.is_empty(), "单路径用例必须实际完成区域合并");
+            if let [path] = merged {
+                assert_eq!(path.records.len(), expected_records, "单条终态上的区域合并记录数");
             }
         },
     );
@@ -364,7 +366,7 @@ fn unordered_register_reads_observe_same_arm_writes() {
         Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), info()),
         Instr::End,
     ];
-    assert_eq!(differential_organizers(program, &shared, 1, true, ExecutionLimits::default()), (2, 1));
+    assert_eq!(differential_organizers(program, &shared, 1, true, ExecutionLimits::default(), 1), (2, 1));
 }
 
 /// 也供预期拒绝合并的用例复用等价判据，拒绝行为由用例另外检查。
@@ -491,7 +493,7 @@ fn region_merge_grouped_arrivals_keep_guards_and_register_traces() {
                                 _ => None,
                             })
                             .collect();
-                        assert!(!path.records.is_empty());
+                        assert_eq!(path.records.len(), 1, "分组到达后当前路径的合并记录数");
                         assert_eq!(writes.len(), 1, "每组只发布自身的寄存器写入");
                         writes[0]
                     })
@@ -691,7 +693,7 @@ fn region_merge_pure_call_and_short_circuit() {
         Instr::Call(Loc::Id(RETURN), false, function, vec![input(1)], info()),
         Instr::End,
     ];
-    assert_eq!(differential(program, &shared, 2, true), (2, 1));
+    assert_eq!(differential(program, &shared, 2, true, 1), (2, 1));
 }
 
 #[test]
@@ -743,7 +745,7 @@ fn region_merge_declared_union_constructors_are_pure() {
             program.push(Instr::End);
             // 每轮替换同名函数体，不能沿用上一轮的 CFG。
             shared.function_regions.lock().unwrap().clear();
-            assert_eq!(differential(program, &shared, 2, true), (2, 1), "{name}, helper={through_helper}");
+            assert_eq!(differential(program, &shared, 2, true, 1), (2, 1), "{name}, helper={through_helper}");
         }
     }
 }
@@ -828,7 +830,8 @@ fn region_merge_list_construction_and_pattern_matching() {
                 ],
                 &shared,
                 2,
-                true
+                true,
+                1
             ),
             (2, 1)
         );
@@ -848,7 +851,7 @@ fn region_merge_multiple_returns_common_virtual_exit() {
     }
     program.push(Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()));
     program.push(Instr::End);
-    assert_eq!(differential(program, &shared, 4, true), (5, 1));
+    assert_eq!(differential(program, &shared, 4, true, 4), (5, 1));
 }
 
 #[test]
@@ -865,7 +868,7 @@ fn region_merge_nested_same_join_and_single_feasible_jump() {
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
         Instr::End,
     ];
-    assert_eq!(differential(program, &shared, 2, true), (3, 1));
+    assert_eq!(differential(program, &shared, 2, true, 3), (3, 1));
 }
 
 #[test]
@@ -880,7 +883,7 @@ pub(super) fn region_merge_dead_arm_and_guarded_assume() {
         Instr::Copy(Loc::Id(RETURN), input(1), info()),
         Instr::End,
     ];
-    assert_eq!(differential(program, &shared, 2, false), (1, 1));
+    assert_eq!(differential(program, &shared, 2, false, 1), (1, 1));
 }
 
 #[test]
@@ -910,7 +913,7 @@ fn region_merge_four_item_or_chain_differential() {
     let joins: HashSet<_> = branches.iter().map(|pc| analysis.region(*pc).unwrap().join).collect();
     assert_eq!(joins.len(), 4, "四层 OR 必须有四个不同汇合点");
     let shared = empty_shared_state();
-    assert_eq!(differential(program, &shared, 4, true), (5, 1));
+    assert_eq!(differential(program, &shared, 4, true, 4), (5, 1));
 }
 
 #[test]
@@ -951,14 +954,16 @@ fn region_merge_seeded_random_pure_ir() {
         program[branch] = Instr::Jump(input(index), taken, info());
         program[goto] = Instr::Goto(join);
     }
-    for initial in [1, 7, 42, 123, 0x5eed, 0xcafe, 0xdeadbeef, u64::MAX] {
+    for (initial, records) in
+        [(1, 7), (7, 6), (42, 3), (123, 5), (0x5eed, 5), (0xcafe, 3), (0xdeadbeef, 4), (u64::MAX, 3)]
+    {
         let mut shared = empty_shared_state();
         let function = helper(&mut shared);
         let mut seed = initial;
         let mut program = Vec::new();
         emit(3, &mut seed, function, &mut program);
         program.push(Instr::End);
-        let counts = differential(program, &shared, 4, false);
+        let counts = differential(program, &shared, 4, false, records);
         assert_eq!(counts.1, 1, "种子 {initial} 必须合并成单路径");
     }
 }
@@ -991,10 +996,14 @@ fn region_merge_single_arm_register_read_union_and_guard() {
                 panic!("单臂读取必须成功");
             };
             *output.lock().unwrap() += 1;
-            assert!(frame.regs().get_last_if_initialized(register).is_some());
             let records = frame.region_merge_records();
             assert_eq!(records.len(), 1);
             assert_eq!(records[0].single_arm_reads.len(), 1);
+            assert_eq!(
+                frame.regs().get_last_if_initialized(register),
+                Some(&records[0].single_arm_reads[0].value),
+                "单臂读取发布的寄存器初值"
+            );
             assert_eq!(records[0].single_arm_reads[0].guard, smtlib::Exp::Var(condition));
             assert_eq!(
                 solver
@@ -1040,7 +1049,7 @@ fn region_merge_pow_int_fresh_equations_and_local_variable() {
         merged_paths[0].records.iter().all(|record| record.input_symbols.iter().all(|symbol| symbol.id < 2)),
         "纯原语的新鲜中间定义不是自由输入"
     );
-    assert_eq!(differential(program, &shared, 2, true), (2, 1));
+    assert_eq!(differential(program, &shared, 2, true, 1), (2, 1));
 }
 
 pub(super) fn check_direct_memory_effect_rejection() {
@@ -1438,7 +1447,8 @@ fn region_merge_non_returning_helper_exempts_unreached_effects_and_delivers_exce
             ],
             &shared,
             1,
-            true
+            true,
+            1
         ),
         (2, 1)
     );
@@ -1608,7 +1618,7 @@ fn region_merge_unique_monomorphize_and_retry_in_real_arms() {
         Instr::Copy(Loc::Id(RETURN), Exp::Call(Op::Eq, vec![Exp::Id(temporary), Exp::I128(3)]), info()),
         Instr::End,
     ];
-    assert_eq!(differential(program, &shared, 1, true), (2, 1));
+    assert_eq!(differential(program, &shared, 1, true, 1), (2, 1));
 }
 
 #[test]
@@ -1662,7 +1672,7 @@ fn region_merge_retry_joins_all_candidates() {
         Instr::Copy(Loc::Id(RETURN), Exp::Call(Op::Eq, vec![Exp::Id(result), Exp::I128(3)]), info()),
         Instr::End,
     ];
-    assert_eq!(differential(program, &shared, 2, true), (3, 1));
+    assert_eq!(differential(program, &shared, 2, true, 2), (3, 1));
 }
 
 #[test]
@@ -1893,7 +1903,7 @@ fn region_merge_repeated_pure_calls_keep_distinct_local_initial_values() {
             let Ok((Run::Finished(value), frame)) = result else {
                 panic!("两次纯调用必须完成");
             };
-            assert!(!frame.region_merge_records().is_empty());
+            assert_eq!(frame.region_merge_records().len(), 3, "重复纯调用的合并记录数");
             for selected in [true, false] {
                 let guard = smtlib::Exp::And(
                     Box::new(smtlib::Exp::Var(outer)),
@@ -1945,7 +1955,7 @@ fn region_merge_prior_fresh_definitions_remain_dependencies_after_next_merge() {
     ];
     let merged = paths(program, &shared, 2, true);
     assert_eq!(merged.len(), 1);
-    assert!(merged[0].records.len() >= 2);
+    assert_eq!(merged[0].records.len(), 2, "保留先前新定义的两次区域合并记录数");
     for record in merged[0].records.iter() {
         assert!(
             record.input_symbols.iter().all(|symbol| symbol.id < 2),
@@ -2401,7 +2411,7 @@ fn zcaller(zunit) {
                 Instr::End,
             ];
             if expected == primop::Effect::Pure {
-                assert_eq!(differential(program, &shared, 1, true), (2, 1));
+                assert_eq!(differential(program, &shared, 1, true, 1), (2, 1));
             } else {
                 let merged = paths(program, &shared, 1, true);
                 assert_eq!(merged.len(), 2, "每次生成新符号的配置闭包必须拒绝合并");
@@ -2495,7 +2505,11 @@ fn region_merge_union_initial_value_constraints() {
                                 "{binding}, merge={merge}: union 初值不得既非 A 又非 B"
                             );
                             if merge {
-                                assert!(!frame.region_merge_records().is_empty());
+                                assert_eq!(
+                                    frame.region_merge_records().len(),
+                                    if nested { 2 } else { 1 },
+                                    "联合类型初值约束的合并记录数"
+                                );
                             }
                             *count.lock().unwrap() += 1;
                         },
@@ -2557,7 +2571,7 @@ fn region_merge_nested_pessimistic_assert_success_domain() {
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
         Instr::End,
     ];
-    assert_eq!(differential(program.clone(), &shared, 2, false), (2, 1));
+    assert_eq!(differential(program.clone(), &shared, 2, false, 2), (2, 1));
     shared.function_regions.lock().unwrap().clear();
     let wrapper = shared.symtab.intern("zf2wrapper");
     shared.functions.insert(
@@ -2576,7 +2590,7 @@ fn region_merge_nested_pessimistic_assert_success_domain() {
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
         Instr::End,
     ];
-    assert_eq!(differential(resumed, &shared, 3, false), (4, 1), "成功域在函数返回后共用一条正常续接");
+    assert_eq!(differential(resumed, &shared, 3, false, 3), (4, 1), "成功域在函数返回后共用一条正常续接");
 }
 
 #[test]
@@ -2599,7 +2613,7 @@ fn region_merge_concrete_pessimistic_assert() {
             Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
             Instr::End,
         ];
-        let result = differential(program, &shared, 1, value);
+        let result = differential(program, &shared, 1, value, 1);
         assert_eq!(result, (if value { 2 } else { 1 }, 1));
     }
 }
@@ -2644,7 +2658,7 @@ fn region_merge_pow_before_region_inputs() {
         HashSet::from([Sym { id: 0 }, Sym { id: 1 }]).into(),
         "区域前纯计算也必须展开到原始输入"
     );
-    assert_eq!(differential(program, &shared, 2, true), (2, 1));
+    assert_eq!(differential(program, &shared, 2, true, 1), (2, 1));
     let shared = empty_shared_state();
     let program = vec![
         Instr::Decl(n, Ty::I128, info()),
@@ -3401,7 +3415,11 @@ fn merge_enumeration_多分区耦合守卫规范编号与计数() {
                     partitions.iter().all(|part| part["counted_classes"].as_u64().unwrap() > 0),
                     "完整计数不得把不可满足前缀当成工作任务"
                 );
-                assert!(partitions.len() > threads, "应生成多于工作线程的可行任务以均衡后续类负载");
+                assert_eq!(
+                    partitions.len(),
+                    if threads == 3 { 12 } else { 16 },
+                    "指定工作线程数下的可行分区数：{threads} 个线程"
+                );
             }
             let calls = calls.into_inner().unwrap();
             assert_eq!(calls.len(), classes.len());
@@ -3453,7 +3471,7 @@ fn merge_enumeration_多分区耦合守卫规范编号与计数() {
     assert_eq!(output["counted_paths"], 1);
     assert_eq!(output["path_truncated"], true);
     assert!(output["guard_classes"][0]["guard_assignment"].as_object().unwrap().values().all(|value| value == false));
-    assert!(output["partitions"].as_array().unwrap().len() <= 4, "全路径预算不超过单类上限时，不应四倍放大预计数任务");
+    assert_eq!(output["partitions"].as_array().unwrap().len(), 4, "全路径预算为一时的预计数分区数");
     // 原路径不可满足是合法的空域；不能误当成已证明前缀的内部错误。
     solver.assert(smtlib::Exp::Bool(false));
     let empty = frame
@@ -3469,6 +3487,7 @@ fn merge_enumeration_多分区耦合守卫规范编号与计数() {
 #[test]
 #[ignore = "需要 ISLA_REGIONS_IR 指向真实 rv64d.ir"]
 fn merge_enumeration_real_ir_pte_is_invalid() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let text = std::fs::read_to_string(std::env::var("ISLA_REGIONS_IR").unwrap()).unwrap();
     let mut symtab = Symtab::new();
     let mut definitions =
@@ -3570,6 +3589,7 @@ fn merge_enumeration_real_ir_pte_is_invalid() {
                                 enabled: true,
                                 mode: crate::config::MergeEnumerationMode::Predict,
                                 predict_probes: Some(256),
+                                predict_seed: 0,
                                 predict_domain_cap: Some(domain_cap),
                                 enumeration_threads: 4,
                                 ..Default::default()
@@ -3586,8 +3606,13 @@ fn merge_enumeration_real_ir_pte_is_invalid() {
                             if domain_cap == 256 {
                                 assert_eq!(prediction["total"]["exact"], "256");
                             }
-                            assert!(prediction["total"]["confidence_95"][0].as_f64().unwrap() <= 256.0);
-                            assert!(prediction["total"]["confidence_95"][1].as_f64().unwrap() >= 256.0);
+                            let expected =
+                                if domain_cap == 256 { [256.0, 256.0] } else { [243.3140336760731, 260.6859663239269] };
+                            assert_eq!(
+                                prediction["total"]["confidence_95"],
+                                serde_json::json!(expected),
+                                "固定种子下的 95% 置信区间，域上限={domain_cap}"
+                            );
                             assert_eq!(prediction["guard_classes"].as_array().unwrap().len(), 10);
                             if let Some(directory) = std::env::var_os("ISLA_ENUMERATION_TEST_OUTPUT") {
                                 std::fs::write(
@@ -3860,7 +3885,7 @@ fn region_merge_union_match_and_nested_tags() {
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
         Instr::End,
     ];
-    assert_eq!(differential(program, &shared, 3, true), (3, 1));
+    assert_eq!(differential(program, &shared, 3, true, 4), (3, 1));
 }
 
 #[test]
@@ -3889,7 +3914,7 @@ fn region_merge_union_success_domain_unwrap() {
         Instr::Copy(Loc::Id(RETURN), Exp::Unwrap(success, Box::new(Exp::Id(value))), info()),
         Instr::End,
     ];
-    assert_eq!(differential(program, &shared, 2, false), (1, 1));
+    assert_eq!(differential(program, &shared, 2, false, 1), (1, 1));
 }
 
 #[test]
@@ -4041,7 +4066,8 @@ fn region_merge_unreachable_unknown_extern() {
             ],
             &shared,
             1,
-            true
+            true,
+            1
         ),
         (2, 1)
     );
@@ -4391,10 +4417,26 @@ fn region_merge_real_get_xlpe_diagnosis() {
 #[test]
 fn region_merge_special_calls_still_rejected_statically() {
     let shared = empty_shared_state();
-    for name in [RESET_REGISTERS, INTERRUPT_PENDING, INSTR_ANNOUNCE, ABSTRACT_CALL, ABSTRACT_PRIMOP] {
+    for (name, expected_primitive) in [
+        (RESET_REGISTERS, "eset_registers"),
+        (INTERRUPT_PENDING, "nterrupt_pending"),
+        (INSTR_ANNOUNCE, "platform_instr_announce"),
+        (ABSTRACT_CALL, "|abstract|"),
+        (ABSTRACT_PRIMOP, "|primitive|"),
+    ] {
         let instr = Instr::Call(Loc::Id(RETURN), false, name, Vec::new(), info());
         let reject = region_summary::instruction_effect(TOP_LEVEL_LET, 0, &instr, &shared, &HashMap::new(), false);
-        assert!(reject.is_some(), "可执行特殊调用不能当成无实现 Unknown：{name:?}");
+        {
+            let reject = reject.expect("可执行特殊调用必须被静态拒绝");
+            let RejectionDetail::StaticPrimitive(primitive) = &reject.detail else {
+                panic!("特殊调用应给出原语拒绝详情：{reject:?}")
+            };
+            assert_eq!(
+                (reject.reason, primitive.as_ref()),
+                (SpeculativeRejectReason::StateEffect, expected_primitive),
+                "特殊调用的完整静态拒绝来源：{name:?}"
+            );
+        };
     }
 }
 
@@ -4759,7 +4801,11 @@ fn merge_enumeration_budget_边枚举边回调并正常截断回滚() {
     assert_eq!(output["path_truncated"], true);
     assert_eq!(output["counted_paths"], 0);
     assert_eq!(output["stop_reason"], "output_budget");
-    assert!(output["truncated_classes"].as_u64().unwrap() <= output["counted_classes"].as_u64().unwrap());
+    assert_eq!(
+        (&output["truncated_classes"], &output["counted_classes"]),
+        (&serde_json::json!(0), &serde_json::json!(0)),
+        "输出预算截断时已截断和已计数的类数"
+    );
     assert_eq!(solver.transaction_depth(), 0);
 }
 
@@ -5144,7 +5190,7 @@ fn region_merge_constant_liveness_dead_read_allows_missing_slot_merge() {
     let forked = execute(false);
     let merged = execute(true);
     assert_eq!(equivalent_paths(&forked, &merged, 1, true), (2, 1));
-    assert!(!merged[0].records.is_empty(), "必须实际提交区域合并");
+    assert_eq!(merged[0].records.len(), 1, "忽略死读取后的已提交区域数");
     assert!(!merged[0].variables.contains_key(&local));
 }
 
@@ -5167,7 +5213,7 @@ fn dedup_executor_guard_change_prunes_poison_before_execution() {
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
         Instr::End,
     ];
-    assert_eq!(differential(program, &shared, 1, true), (2, 1));
+    assert_eq!(differential(program, &shared, 1, true, 2), (2, 1));
 }
 
 #[test]
@@ -5193,8 +5239,8 @@ fn deferred_exit_merge_preserves_relation_and_dead_guard() {
         }
         return;
     }
-    crate::config::RegionOptions { defer_exit_check: std::env::var(CHILD).unwrap() == "1", ..Default::default() }
-        .configure();
+    let defer_exit_check = std::env::var(CHILD).unwrap() == "1";
+    crate::config::RegionOptions { defer_exit_check, ..Default::default() }.configure();
     let shared = empty_shared_state();
     // 内层否定条件与入口条件矛盾，其返回值必须永远不能被观察到。
     let program = vec![
@@ -5208,7 +5254,7 @@ fn deferred_exit_merge_preserves_relation_and_dead_guard() {
         Instr::Goto(8),
         Instr::End,
     ];
-    assert_eq!(differential(program, &shared, 2, true), (2, 1));
+    assert_eq!(differential(program, &shared, 2, true, if defer_exit_check { 2 } else { 1 }), (2, 1));
 }
 
 #[test]
@@ -5261,7 +5307,7 @@ fn deferred_pessimistic_assertion_certifies_symbolic_condition_at_exit() {
             false,
         );
         assert_eq!(paths.len(), 1, "{strategy:?} 拒绝记录：{rejects}");
-        assert!(!paths[0].records.is_empty());
+        assert_eq!(paths[0].records.len(), 1, "退出处验证延后断言的合并记录数");
     }
 }
 
@@ -5309,7 +5355,7 @@ fn deferred_assert_obligation_keeps_safe_and_rejects_failing_arms() {
         Instr::Goto(9),
         Instr::End,
     ];
-    assert_eq!(differential(safe, &shared, 2, true), (2, 1));
+    assert_eq!(differential(safe, &shared, 2, true, 2), (2, 1));
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let failing = vec![
@@ -5330,7 +5376,7 @@ fn deferred_assert_obligation_keeps_safe_and_rejects_failing_arms() {
     let forked = paths(failing.clone(), &shared, 2, false);
     let merged = paths(failing, &shared, 2, true);
     assert_eq!(equivalent_paths(&forked, &merged, 2, false), (2, 1));
-    assert!(!merged[0].records.is_empty(), "断言成功域可与另一个正常臂汇合");
+    assert_eq!(merged[0].records.len(), 1, "保留断言成功臂后的合并记录数");
 }
 
 #[test]
@@ -5516,7 +5562,7 @@ fn deferred_dead_arm_three_rounds_equivalent() {
     assert!(merged.iter().all(|p| matches!(p.value, Val::Bool(_) | Val::Symbolic(_))), "候选回退不得留下Unit返回");
     equivalent_paths(&forked, &merged, 6, false);
     assert_eq!(merged.len(), 1, "三轮必须实际合并，不能靠普通枚举掩盖回退");
-    assert!(!merged[0].records.is_empty(), "三轮的返回前沿必须包含已提交合并记录");
+    assert_eq!(merged[0].records.len(), 8, "三轮提前返回前沿的合并记录数");
     assert_eq!(
         shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::SymbolicAssertion"]
             .as_u64()
@@ -5678,7 +5724,7 @@ fn region_merge_configurable_budget_long_region_equivalence() {
         );
         assert_eq!(report["successes"].as_u64().unwrap(), if enough { 1 } else { 0 });
         if enough {
-            assert!(!merged[0].records.is_empty());
+            assert_eq!(merged[0].records.len(), 1, "长区域启用预算后的合并记录数");
         }
         equivalent_paths(&forked, &merged, 1, true);
     }
@@ -5991,7 +6037,7 @@ fn no_smt_candidate_merge_does_not_check_assertion_or_exit() {
     ));
     assert_eq!(crate::smt::path_smt_stats().calls, 0);
     assert!(queue.is_empty());
-    assert!(!frame.region_merge_records().is_empty());
+    assert_eq!(frame.region_merge_records().len(), 1, "无 SMT 候选的合并记录数");
     assert!(!solver.has_stashed_model());
 }
 
@@ -6117,7 +6163,7 @@ fn unify_characterization_region_exit_in_both_modes() {
             Ok(Run::Finished(_))
         ));
         assert!(queue.is_empty());
-        assert!(!frame.region_merge_records().is_empty());
+        assert_eq!(frame.region_merge_records().len(), 1, "两种求解方式的区域退出合并记录数");
         assert_eq!(crate::smt::path_smt_stats().calls == 0, no_smt);
         assert_eq!(solver.has_stashed_model(), !no_smt);
     }
@@ -6790,7 +6836,7 @@ fn pessimistic_assertion_after_standard_root_join_preserves_success_guard() {
     let ordinary = paths(program.clone(), &shared, 1, false);
     let merged = paths(program, &shared, 1, true);
     assert_eq!(equivalent_paths(&ordinary, &merged, 1, false), (1, 1));
-    assert!(!merged[0].records.is_empty(), "共同尾段中的断言可在汇合后按真假分流");
+    assert_eq!(merged[0].records.len(), 1, "共同尾段按断言结果分流前的合并记录数");
 }
 
 #[test]

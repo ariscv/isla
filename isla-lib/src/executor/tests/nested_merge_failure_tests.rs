@@ -45,7 +45,7 @@ impl Observation {
         self.records.iter().any(|&(name, pc, _)| name == function && pc == branch_pc)
     }
 
-    pub(super) fn assert_root(&self, forked_paths: usize) {
+    pub(super) fn assert_root(&self, forked_paths: usize, merge_records: usize) {
         let committed = self.records.contains(&(TOP_LEVEL_LET, 0, true));
         let rejected = self.rejections["top"]
             .as_array()
@@ -66,7 +66,7 @@ impl Observation {
             self.stats,
             self.rejections["top"]
         );
-        assert!(!self.records.is_empty(), "单条完成路径必须保留合并记录");
+        assert_eq!(self.records.len(), merge_records, "单条完成路径的合并记录数");
     }
 
     pub(super) fn assert_local_rejection(&self, function: &str, branch_pc: usize, reason: &str) {
@@ -202,7 +202,7 @@ fn load_shape(strategy: Strategy, different: bool) -> Observation {
 fn check_load_shape(different: bool) {
     for strategy in strategies() {
         let observed = load_shape(strategy, different);
-        observed.assert_root(16);
+        observed.assert_root(16, if different { 17 } else { 11 });
     }
 }
 
@@ -238,7 +238,7 @@ fn check_three_levels(different: bool) {
         if different {
             observed.assert_local_rejection(&observed.root_function, 10, "SpeculativeRejectReason::IncompatibleState");
         }
-        observed.assert_root(5);
+        observed.assert_root(5, if different { 5 } else { 4 });
         for pc in [3, 6] {
             assert!(observed.committed(TOP_LEVEL_LET, pc), "第 {pc} 条指令的汇合点必须提交：{observed:?}");
         }
@@ -271,7 +271,7 @@ fn check_callee(different: bool) {
         if different {
             observed.assert_local_rejection(ACCESS_NAME, 1, "SpeculativeRejectReason::IncompatibleState");
         }
-        observed.assert_root(5);
+        observed.assert_root(5, if different { 5 } else { 3 });
         assert!(observed.committed(callee, 6), "被调函数中后续的正常分支必须合并");
     }
 }
@@ -343,7 +343,7 @@ fn check_failure_reasons(different: bool) {
             eprintln!("{reason}：完成路径数={}，拒绝诊断={}", observed.paths.1, observed.rejections["top"]);
         }
         for (_, observed) in observations {
-            observed.assert_root(3);
+            observed.assert_root(3, if different { 3 } else { 2 });
         }
     }
 }
@@ -409,7 +409,7 @@ fn nested_failure_is_local_to_its_join() {
         let observed = observe_boundary(strategy, true, true);
         observed.assert_local_rejection(&observed.root_function, 4, "SpeculativeRejectReason::IncompatibleState");
         assert!(!observed.committed(TOP_LEVEL_LET, 4), "失败的汇合点不得提交");
-        observed.assert_root(4);
+        observed.assert_root(4, 4);
     }
 }
 
@@ -417,7 +417,7 @@ fn nested_failure_is_local_to_its_join() {
 fn nested_failure_is_local_to_its_join_control() {
     for strategy in strategies() {
         let observed = observe_boundary(strategy, true, false);
-        observed.assert_root(4);
+        observed.assert_root(4, 3);
         assert!(observed.committed(TOP_LEVEL_LET, 4), "等值对照必须提交中层汇合点");
         assert!(observed.committed(TOP_LEVEL_LET, 5), "等值对照必须提交最内层汇合点");
     }
@@ -716,7 +716,7 @@ fn partial_commit_nested_retry_operand_keeps_root() {
         let observation = observe(shared, program, 3, strategy);
         let reason = SpeculativeRejectReason::RetryOperand.to_string();
         if enabled {
-            observation.assert_root(4);
+            observation.assert_root(4, 3);
             observation.assert_local_rejection(&observation.root_function, 9, &reason);
         } else {
             assert_eq!(observation.paths, (4, 4));

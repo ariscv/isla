@@ -8539,7 +8539,7 @@ mod tests {
                     let outcomes = outcomes.into_inner().unwrap();
                     eprintln!("分段位向量：算子={name}，合并={enabled}，结果={outcomes:?}");
                     let expected = if name == "string_of_bits" { "0x0A0B" } else { "2571" };
-                    assert!(!outcomes.is_empty(), "字符串转换必须有可达结果");
+                    assert_eq!(outcomes.len(), if enabled { 1 } else { 2 }, "合并开关对应的字符串转换路径数");
                     assert!(
                         outcomes.iter().all(|r| *r == format!("完成 String(\"{expected}\")")),
                         "必须按完整位向量统一格式化"
@@ -8576,7 +8576,7 @@ mod tests {
                                     _ => None,
                                 })
                                 .collect();
-                            assert!(!assertions.is_empty(), "每条布尔结果轨迹必须携带对应断言");
+                            assert_eq!(assertions.len(), 1, "布尔结果轨迹的分支断言数");
                             crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
                             let ctx = Context::new(Config::new());
                             let mut replayed = Solver::<B64>::new(&ctx);
@@ -14476,7 +14476,18 @@ fn zcaller(za, zb) {
         impl<'ir, 'task> ForkSink<'ir, 'task, B64> for CountingSink {
             fn submit(&self, task: Task<'ir, 'task, B64>) {
                 self.0.fetch_add(1, Ordering::Relaxed);
-                assert!(task.checkpoint.trace().is_some(), "子任务必须携带检查点");
+                {
+                    let trace = task.checkpoint.trace().as_ref().expect("子任务必须携带检查点");
+                    let events = trace.to_vec();
+                    let [Event::Smt(smtlib::Def::DeclareConst(symbol, sort), ..)] = events.as_slice() else {
+                        panic!("子任务检查点必须只保留入口的布尔符号声明：{events:?}")
+                    };
+                    assert_eq!(
+                        (*symbol, sort),
+                        (Sym::from_u32(0), &smtlib::Ty::Bool),
+                        "检查点保留的入口条件符号及类型"
+                    );
+                };
                 self.1.lock().unwrap().push(task.fraction);
             }
         }
@@ -18011,7 +18022,7 @@ fn zmemreadfork(zu) {
             &output,
             &|_, _, result, _, mut solver, output| {
                 let Ok((Run::Finished(_), mut frame)) = result else { panic!("两臂必须完成") };
-                assert!(!frame.region_merge_records().is_empty(), "必须实际合并寄存器后态");
+                assert_eq!(frame.region_merge_records().len(), 1, "寄存器后态的合并记录数");
                 frame.regs_mut().forget_last_reads();
                 let value = frame.regs_mut().get(reg, &shared, &mut solver, info()).unwrap().unwrap().clone();
                 let value = smt_value(&value, info()).unwrap();
@@ -18398,8 +18409,13 @@ fn zmemreadfork(zu) {
             } else {
                 // 迁移：单臂惰性读取上提，不与未初始化值合并。
                 assert_eq!(merged, Some(4));
-                assert!(frame.regs().get_last_if_initialized(reg).is_some());
-                assert_eq!(frame.region_merge_records()[0].single_arm_reads.len(), 1);
+                let reads = &frame.region_merge_records()[0].single_arm_reads;
+                assert_eq!(reads.len(), 1);
+                assert_eq!(
+                    frame.regs().get_last_if_initialized(reg),
+                    Some(&reads[0].value),
+                    "单臂惰性读取产生的寄存器初值"
+                );
             }
         }
     }

@@ -53,7 +53,7 @@ fn branch_sparse_rebuild_shares_neighbouring_assertions() {
     assert_eq!(PROJECT_SUBSTITUTIONS.get(), 32);
     PROJECT_SUBSTITUTIONS.set(0);
     assert_eq!(prefix.excludes_branch_candidate(&solver, &anchor, &candidate), old);
-    assert!(PROJECT_SUBSTITUTIONS.get() < 4, "整式代入次数 {}", PROJECT_SUBSTITUTIONS.get());
+    assert_eq!(PROJECT_SUBSTITUTIONS.get(), 0, "共享相邻断言的整式代入次数");
 }
 
 #[test]
@@ -96,7 +96,7 @@ fn joint_sparse_rebuild_preserves_simultaneous_pairs_and_binders() {
         assert_eq!((unchanged, truth, actual.z3_ast), (old_unchanged, old_truth, expected.z3_ast));
     }
     assert_eq!(PROJECT_SUBSTITUTIONS.get(), 24);
-    assert!(calls < roots.len() / 2, "原生代入次数 {calls}");
+    assert_eq!(calls, 1, "联合稀疏重写的原生代入次数");
     // 整场控制启用时也必须尊重同时代入、共享节点及量词绑定。
     let from = [x.z3_ast, y.z3_ast];
     let to = [y.z3_ast, z.z3_ast];
@@ -404,7 +404,11 @@ fn program_timeout_discards_inflight_rewrite() {
     }
     eprintln!("{tactic}: rewrite {:?}, deadline 5ms", started.elapsed());
     assert_eq!(term.z3_ast, original, "到限的化简不得替换输入");
-    assert!(crate::executor::program_control::reason().is_some());
+    assert_eq!(
+        crate::executor::program_control::reason(),
+        Some("program-timeout"),
+        "{tactic} 中断进行中重写的停止原因"
+    );
 }
 
 #[test]
@@ -573,7 +577,10 @@ fn loop_slice_branch_projection_skips_incompatible_assertion_and_restores_it() {
         solver.mark_loop_slice();
         let prefix = PathConditions::new(solver).unwrap();
         prefix.excludes_branch_candidate(solver, &anchor, &value);
-        assert!(prefix.index.projection.borrow().assertions[0].is_some());
+        assert!(
+            matches!(prefix.index.projection.borrow().assertions.as_slice(), [Some(_)]),
+            "恢复分段后缓存中恰有一条已翻译的断言"
+        );
         solver.with_region_resume_queries(|solver| {
             assert_eq!(solver.check_sat_with(&eq(x, 2), info), Unsat);
         });

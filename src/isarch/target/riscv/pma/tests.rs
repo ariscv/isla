@@ -1,7 +1,7 @@
 use super::*;
 use isla_lib::bitvector::b64::B64;
 use isla_lib::ir::UVal;
-use isla_lib::smt::{Config, Context, Model, SmtResult};
+use isla_lib::smt::{Config, Context, SmtResult};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use toml::Value;
 /// [[pma_regions]] 未配置时必须返回 Ok(None)：不注入任何地图，
@@ -161,6 +161,7 @@ fn pma_regions_validation_hard_fails() {
                 attr = "ram"
                 "#,
             "size 为 0",
+            "pma_regions.pma0.size must be greater than 0",
         ),
         (
             r#"
@@ -170,6 +171,7 @@ fn pma_regions_validation_hard_fails() {
                 attr = "ram"
                 "#,
             "base+size 溢出",
+            "pma_regions.pma0.base + size overflows 64-bit address space",
         ),
         (
             r#"
@@ -184,6 +186,7 @@ fn pma_regions_validation_hard_fails() {
                 attr = "ram"
                 "#,
             "相邻区域重叠",
+            "pma_regions.pma1 [0x8ffff000,0x90000000) 与 pma_regions.pma0 [0x80000000,0x90000000) 重叠",
         ),
         (
             r#"
@@ -198,12 +201,13 @@ fn pma_regions_validation_hard_fails() {
                 attr = "ram"
                 "#,
             "乱序书写仍检出重叠",
+            "pma_regions.pma1 [0x1000,0x3000) 与 pma_regions.pma0 [0x0,0x2000) 重叠",
         ),
     ];
-    for (toml, why) in cases {
+    for (toml, why, expected) in cases {
         let value = toml.parse::<Value>().unwrap();
         let err = get_pma_regions(&value).unwrap_err();
-        assert!(!err.is_empty(), "{} 应报错", why);
+        assert_eq!(err, expected, "{why} 必须返回对应的错误");
     }
 
     // 合法乱序配置：输出按 base 降序（与 IR 固化 zpma_regions 的列表次序一致）
@@ -662,16 +666,23 @@ fn pma_regions_symbolic_injection_assigns_register_and_records_syms() {
         other => panic!("具体 region 的 zsizze 必须是 Bits，实际 {:?}", other),
     }
 
-    // 域约束已进入 solver：Sat 且模型值落在 [0x1000, 0x80000000000] 内
-    assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
-    let mut model = Model::new(&solver);
-    match model.get_var(records[0].1).unwrap() {
-        isla_lib::smt::ModelVal::Exp(isla_lib::smt::smtlib::Exp::Bits64(bv)) => {
-            let size = bv.lower_u64();
-            assert!(size >= 0x1000 && size <= 0x80000000000, "模型 size={:#x} 应在声明域内", size);
-        }
-        other => panic!("size 模型值必须是 64 位位向量，实际 {:?}", other),
-    }
+    use isla_lib::smt::smtlib::{bits64, Def, Exp::*};
+    use isla_lib::smt::Event;
+    let size = Var(records[0].1);
+    let domain = And(
+        Box::new(Bvule(Box::new(bits64(0x1000, 64)), Box::new(size.clone()))),
+        Box::new(Bvule(Box::new(size), Box::new(bits64(0x80000000000, 64)))),
+    );
+    let assertions: Vec<_> = solver
+        .trace()
+        .events_with_guards_rev()
+        .filter_map(|(event, _)| match event {
+            Event::Smt(Def::Assert(exp), ..) => Some(exp),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assertions, [&domain], "求解器收到的完整 PMA 大小声明域");
+    assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat, "声明域应可满足");
 }
 
 fn encoded(regions: &[PmaRegionConfig], symtab: &Symtab, types: &IRTypeInfo) -> Val<B64> {

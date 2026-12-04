@@ -36,15 +36,23 @@ fn feedback_downweights_only_known_stale_classes_and_rewards_missing_buckets() {
     feedback.observe(2, &known);
     feedback.end_batch();
     feedback.end_batch();
-    assert!(feedback.score(&known) < feedback.score(&normal));
+    assert_eq!(
+        (feedback.score(&known), feedback.score(&normal)),
+        (0.5694444444444444, 4.555555555555555),
+        "降权后的已知类与普通类反馈分数"
+    );
     known.buckets.insert("b".into());
     feedback.observe(3, &known);
-    assert!(feedback.score(&known) > 1.0);
+    assert_eq!(feedback.score(&known), 4.111111111111111, "已知类增加覆盖桶后的反馈分数");
     let previous = feedback.score(&normal);
     let mut more = normal.clone();
     more.buckets.insert("b".into());
     feedback.observe(4, &more);
-    assert!(feedback.score(&more) < previous);
+    assert_eq!(
+        (feedback.score(&more), previous),
+        (4.111111111111111, 4.555555555555555),
+        "最后一轮中更新后的分数与更新前分数"
+    );
 }
 
 #[test]
@@ -53,11 +61,11 @@ fn feedback_scheduler_scores_are_frozen_until_batch_commit() {
     let mut scheduler = FeedbackScheduler::new(vec![1.0, 4.0], Some(20));
     let batch = scheduler.next_batch(10);
     assert_eq!(batch, scheduler.next_batch(10));
-    assert!(batch.iter().filter(|i| **i == 1).count() > batch.iter().filter(|i| **i == 0).count());
+    assert_eq!(batch, [1, 1, 1, 0, 1, 1, 1, 1, 0, 1], "提交前按旧分数分配的调度批次");
     scheduler.on_batch_end(10);
     scheduler.set_scores(vec![8.0, 1.0]);
     let next = scheduler.next_batch(10);
-    assert!(next.iter().filter(|i| **i == 0).count() > next.iter().filter(|i| **i == 1).count());
+    assert_eq!(next, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "提交后按新分数分配的调度批次");
     scheduler.on_batch_end(10);
     assert!(scheduler.next_batch(1).is_empty());
 }

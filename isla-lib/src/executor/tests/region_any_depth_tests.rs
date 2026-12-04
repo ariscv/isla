@@ -398,7 +398,7 @@ fn deep_call_chain_failure_stays_local() {
             let mut shared = empty_shared_state();
             let (program, [first, second, third]) = call_chain(&mut shared, different);
             let observed = observe(shared, program, 9, strategy);
-            observed.assert_root(38);
+            observed.assert_root(38, if different { 11 } else { 8 });
             for caller in [first, second] {
                 assert!(observed.committed(caller, 0), "调用者的外层区域必须汇合");
                 assert!(observed.committed(caller, 3), "调用前的区域必须汇合");

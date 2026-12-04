@@ -172,7 +172,20 @@ fn compare(shape: Shape, compact: bool, expanded: bool) {
             assert_eq!(merged.len(), 1);
             if shape == Shape::Read {
                 check_read_guard(&merged[0], n, reg);
-                assert!(samples.iter().any(|s| s[2] > 0), "读载荷夹具必须实际产生受守卫保护的读取");
+                {
+                    let expected: &[usize] = match (n, compact) {
+                        (4, true) => &[1, 2, 2],
+                        (16, true) => &[1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+                        (4, false) => &[1, 3, 4],
+                        (16, false) => &[1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+                        _ => unreachable!("读取夹具只覆盖 4 轮和 16 轮"),
+                    };
+                    assert_eq!(
+                        samples.iter().map(|s| s[2]).collect::<Vec<_>>(),
+                        expected,
+                        "受守卫保护的逐轮读取数，N={n}、压缩={compact}"
+                    );
+                };
             }
             if compact && n == 16 {
                 // 比较稳定轮次，不用固定容量作为执行器准入条件。

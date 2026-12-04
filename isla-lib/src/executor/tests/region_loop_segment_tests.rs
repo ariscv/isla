@@ -220,7 +220,7 @@ fn loop_segment_sixty_four_rounds_keep_first_match_and_reduce_paths_body() {
     stats::merge_diagnostics::configure("summary").unwrap();
     let on = scan_paths(&shared, 64, 128, true, None);
     equivalent_scalar_paths(&off, &on, 64);
-    assert!(on.len() <= 16, "分段应在边界合流，而不是逐轮放出：{}", on.len());
+    assert_eq!(on.len(), 1, "64 轮首个命中扫描分段后的路径数");
     let stats = shared.execution_stats.merge_json();
     stats::merge_diagnostics::configure("off").unwrap();
     assert_eq!(
@@ -270,7 +270,7 @@ fn loop_segment_multiple_real_ends_use_virtual_exit_body() {
     let off = run(false);
     let on = run(true);
     equivalent_scalar_paths(&off, &on, n);
-    assert!(on.len() <= 16, "虚出口也必须真实分段：{}", on.len());
+    assert_eq!(on.len(), 1, "多实出口经虚出口分段后的路径数");
     assert!(on.iter().any(|p| p.records.iter().any(|r| r.join == crate::ir::regions::RegionPoint::FunctionExit)));
 }
 
@@ -488,7 +488,7 @@ fn loop_segment_discards_dead_preexisting_locals_at_function_exit_body() {
     let off = run(false);
     let on = run(true);
     equivalent_scalar_paths(&off, &on, n);
-    assert!(on.len() <= 16, "死局部槽位不能阻碍返回前沿合并：{}", on.len());
+    assert_eq!(on.len(), 1, "丢弃死局部槽位后的路径数");
 }
 
 #[test]
@@ -505,7 +505,7 @@ fn loop_iteration_frontiers_finish_sixty_four_rounds_in_one_region_body() {
     assert_eq!(on.len(), 1, "累计返回与继续前沿应逐轮收敛，完整函数只有一个合并状态");
     let records = &on[0].records;
     let visits = crate::executor::region_merge::FOLD_HISTORY_ID_VISITS.get();
-    assert!(visits <= records.len(), "累计侧 ID 只应登记一次：{visits} 次访问，{} 条记录", records.len());
+    assert_eq!((visits, records.len()), (0, 5), "历史 ID 访问次数与保留记录数");
     let ids: std::collections::HashSet<_> = records.iter().map(|r| r.record_id).collect();
     assert_eq!(ids.len(), records.len(), "共享前缀在不同条件下出现时必须保持记录ID唯一");
     assert!(records.iter().all(|r| r.parent_record.is_none_or(|id| ids.contains(&id))), "任何父记录都必须存在");
@@ -522,8 +522,9 @@ fn loop_iteration_frontiers_finish_sixty_four_rounds_in_one_region_body() {
             _ => None,
         })
         .collect();
-    assert!(!guard_nodes.is_empty(), "夹具必须经过带前序条件的迭代汇合");
-    assert!(guard_nodes.iter().all(|nodes| *nodes <= 6), "单轮到达条件不应复制前序各轮：{guard_nodes:?}");
+    let mut expected_guard_nodes = [5; 62];
+    expected_guard_nodes[0] = 6;
+    assert_eq!(guard_nodes, expected_guard_nodes, "逐轮到达条件的节点数");
 }
 
 #[test]
@@ -575,8 +576,7 @@ fn loop_iteration_frontiers_keep_constant_history_after_each_round_body() {
         }
         inputs.insert(*sym, leaves);
     }
-    assert!(sizes.len() >= 14, "应观察到连续的提前返回轮次：{sizes:?}");
-    assert!(sizes.iter().all(|n| *n <= 3), "原生继续条件重复展开历史输入：{sizes:?}");
+    assert_eq!(sizes, [2; 14], "14 个原生继续条件各自引用的自由输入数");
     assert_eq!(
         four[0].records.len(),
         sixteen[0].records.len(),
@@ -655,7 +655,13 @@ fn check_loop_history_behind_shared_prefix(compact: bool) {
         equivalent_scalar_paths(&off, &on, n);
         assert_eq!(on.len(), 1, "N={n} 应得到一个合并终态");
         let history = &on[0].records;
-        assert!(history.len() > prefix.len(), "必须完成循环合并");
+        let expected_history = match (compact, n) {
+            (true, 4 | 16) => 8,
+            (false, 4) => 14,
+            (false, 16) => 140,
+            _ => unreachable!("历史夹具只覆盖 4 轮和 16 轮"),
+        };
+        assert_eq!(history.len(), expected_history, "N={n}、压缩={compact} 时的终态记录数");
         for (actual, expected) in history.iter().zip(prefix.iter()) {
             assert!(std::ptr::eq(actual, expected), "循环必须共享入口记录及父臂元数据");
         }
@@ -670,7 +676,7 @@ fn check_loop_history_behind_shared_prefix(compact: bool) {
     if compact {
         assert_eq!(retained[0], retained[1], "循环轮数增加时，存活段数和保活槽位必须维持不变");
     } else {
-        assert!(retained[1].1 > retained[0].1, "关闭压缩时，历史存活槽位随轮数增长");
+        assert_eq!((retained[0].1, retained[1].1), (59, 387), "关闭压缩时四轮与十六轮的保活槽位数");
     }
 }
 

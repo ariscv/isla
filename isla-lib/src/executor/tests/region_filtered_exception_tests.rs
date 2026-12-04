@@ -148,7 +148,19 @@ fn region_filtered_exception_empty_and_unmatched_deliver_the_exception() {
         let paths = fixture.run(true, &names);
         assert_eq!(paths.len(), 2);
         assert!(paths.iter().all(|path| !path.records.is_empty()));
-        assert!(paths.iter().any(|path| path.exception.is_some() && fixture.after_throw_executed(path)));
+        {
+            let expected = Val::Ctor(
+                fixture.shared.symtab.get(&zencode::encode(ctor)).unwrap(),
+                Box::new(Val::String("fixture.sail:19: failed".into())),
+            );
+            let exceptions: Vec<_> = paths
+                .iter()
+                .filter_map(|path| {
+                    path.exception.as_ref().map(|exception| (exception, fixture.after_throw_executed(path)))
+                })
+                .collect();
+            assert_eq!(exceptions, [(&expected, true)], "唯一的异常路径保留异常载荷与 throw 后续写入");
+        };
         let rejections = fixture.shared.execution_stats.arm_unsupported_json(&fixture.shared.symtab);
         assert!(rejections["top"].as_array().unwrap().is_empty());
     }
@@ -190,7 +202,15 @@ fn check_region(strategy: Strategy) {
                 .iter()
                 .any(|record| record.branch_pc == 0 && record.outcome == RegionRecordOutcome::Merged));
             if nested {
-                assert!(path.records.iter().any(|record| record.branch_pc == 3 && record.parent_record.is_some()));
+                assert_eq!(
+                    path.records
+                        .iter()
+                        .filter(|record| record.branch_pc == 3 && record.parent_record.is_some())
+                        .map(|r| (r.branch_pc, r.depth, r.arm))
+                        .collect::<Vec<_>>(),
+                    [(3, 2, "then")],
+                    "嵌套异常分叉的 PC、深度和所属父臂"
+                );
             }
         }
         fixture.shared.execution_stats.print(&fixture.shared);

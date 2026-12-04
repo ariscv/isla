@@ -22,7 +22,8 @@ fn replayed_atomic_value_keeps_serial_abbreviation_decision() {
     for solver in [&mut serial, &mut worker, cached] {
         assert_eq!(solver.abbreviate_value(copy, info), None, "循环边不得为重放的同宽位向量另建私有声明");
         let local = solver.define_bitvector(ZeroExtend(0, Box::new(Var(input))), info);
-        assert!(solver.abbreviate_value(local, info).is_some(), "新建且尚未消费的片内定义必须保留串行缩写");
+        let expected_alias = Sym::from_u32(solver.next_join_symbol());
+        assert_eq!(solver.abbreviate_value(local, info), Some(expected_alias), "片内定义的缩写使用下一个新符号");
     }
 }
 
@@ -1609,7 +1610,13 @@ fn nested_event_guards_share_storage_and_publish_the_original_condition() {
         solver.commit_transaction();
     }
     let bytes = solver.memory_stats().event_guard_bytes;
-    assert!(bytes < 32 * 1024, "512 个相同的 16 层守卫占用了 {bytes} 字节");
+    {
+        // 512 个守卫引用共用一棵 31 节点的表达式树和一个 Arc 头。
+        let expected = 512 * std::mem::size_of::<Option<Arc<Exp<Sym>>>>()
+            + 31 * std::mem::size_of::<Exp<Sym>>()
+            + 2 * std::mem::size_of::<usize>();
+        assert_eq!(bytes, expected, "16 层共享事件守卫的估算字节数");
+    };
     solver.commit_transaction();
     let expected = guards.into_iter().rev().reduce(|inner, outer| And(Box::new(outer), Box::new(inner))).unwrap();
     let events = solver.committed_transaction_events();
@@ -1649,7 +1656,7 @@ fn root_commit_reuses_published_events_until_the_owned_view_is_requested() {
         cycles
     );
     let bytes = solver.memory_stats().bytes;
-    assert!(bytes < cycles * std::mem::size_of::<Event<B64>>() / 2, "根事务额外保留了 {bytes} 字节");
+    assert_eq!(bytes, 140_048, "根提交保留借用事件时的求解器估算字节数");
     let events = solver.committed_transaction_events();
     assert_eq!(events.len(), cycles + 1);
     assert!(
@@ -1832,7 +1839,7 @@ fn slice_suffix_replays_definition_chain_without_eager_native_simplification() {
     let before = AST_SIMPLIFY_CALLS.get();
     receiver.import_slice_suffix(owner, suffix);
     let calls = AST_SIMPLIFY_CALLS.get() - before;
-    assert!(calls < 10, "导入 128 项连续定义时逐项原生化简了 {calls} 次");
+    assert_eq!(calls, 0, "导入 128 项定义时的原生化简次数");
     let expected = Eq(Box::new(Var(input)), Box::new(smtlib::bits64(7, 16)));
     assert_eq!(receiver.check_sat_with(&expected, loc), SmtResult::Sat);
     assert_eq!(receiver.check_sat_with(&Not(Box::new(expected.clone())), loc), SmtResult::Unsat);

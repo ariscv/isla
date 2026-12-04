@@ -82,7 +82,7 @@ fn data_ite_nested_shared_dag_is_equivalent_and_linear() {
         b = c.ite(&b, &a);
         a = next_a;
     }
-    for original in [a.mk_eq(&first), first.mk_eq(&a), a.mk_eq(&b)] {
+    for (original, expected_nodes) in [(a.mk_eq(&first), 241), (first.mk_eq(&a), 241), (a.mk_eq(&b), 401)] {
         let result = apply(original.clone(), BvRewrite::parse("data-ite-eq").unwrap());
         assert_ne!(result.z3_ast, original.z3_ast);
         equivalent(&context, &original, &result);
@@ -101,7 +101,7 @@ fn data_ite_nested_shared_dag_is_equivalent_and_linear() {
                 }
             }
         }
-        assert!(seen.len() < 20000, "共享DAG不能按出现次数展开");
+        assert_eq!(seen.len(), expected_nodes, "共享数据选择 DAG 的原生节点数");
     }
 }
 
@@ -145,7 +145,7 @@ fn definitions_published_buffered_guards_goals_and_no_smt_share_rewrite() {
         let transaction = solver.start_transaction_with_guard(Some(goal.clone()));
         solver.assert(goal.clone());
         let buffered = solver.transaction_assertions();
-        assert!(!buffered.is_empty());
+        assert_eq!(buffered.len(), 1, "事务缓冲的重写断言数");
         assert!(buffered.iter().all(|a| a.rewrite_kind(DeclKind::EQ)));
         let queried = solver.with_transaction_condition(&goal, |s| s.translate_exp(&goal));
         assert!(queried.rewrite_kind(DeclKind::EQ));
@@ -295,7 +295,7 @@ fn data_choice_construction_defers_nested_native_simplification() {
     }
     let calls = AST_SIMPLIFY_CALLS.get() - before;
     equivalent(&ctx, &solver.translate_exp(&Exp::Var(tail)), &expected);
-    assert!(calls <= 1, "构建选择链触发了 {calls} 次原生化简");
+    assert_eq!(calls, 0, "构建数据选择链时的原生化简次数");
 }
 
 #[test]
