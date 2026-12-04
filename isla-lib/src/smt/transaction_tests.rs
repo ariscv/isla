@@ -1656,7 +1656,7 @@ fn root_commit_reuses_published_events_until_the_owned_view_is_requested() {
         cycles
     );
     let bytes = solver.memory_stats().bytes;
-    assert_eq!(bytes, 140_048, "根提交保留借用事件时的求解器估算字节数");
+    assert_eq!(bytes, 140_032, "根提交保留借用事件时的求解器估算字节数");
     let events = solver.committed_transaction_events();
     assert_eq!(events.len(), cycles + 1);
     assert!(

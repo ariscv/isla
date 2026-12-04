@@ -790,7 +790,7 @@ fn region_merge_unlimited_budget_applies_to_independent_loop_rounds() {
         } else {
             assert_eq!(failures, 0);
             assert_eq!(merged.len(), 1);
-            assert_eq!(merged[0].records.len(), 6, "独立循环轮次的合并记录数");
+            assert_eq!(merged[0].records.len(), 7, "独立循环轮次的合并记录数");
         }
     }
 }

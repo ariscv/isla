@@ -7,10 +7,32 @@ use isla_lib::{
 };
 use std::{path::Path, time::Duration};
 
+// 活动限时和信号是进程级状态，单独运行会安装活动控制的夹具。
+fn run_in_program_control_process(test_path: &str) -> bool {
+    let (_, name) = test_path.split_once("::").unwrap();
+    let args = ["--exact", name, "--nocapture", "--test-threads=1"];
+    if std::env::args().skip(1).eq(args) {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap()).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 #[test]
 fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
+    if !run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_records_candidate_exhaustion_before_hardware_or_model_judging"
+    )) {
+        return;
+    }
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-    let signal_lock = super::super::difftest::SIGNAL_TEST_LOCK.lock().unwrap();
     let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/candidates-exhausted");
     std::fs::create_dir_all(&output).unwrap();
     let options = Options {
@@ -97,7 +119,6 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
     assert_eq!(timing["exhausted_requests"], 0);
     assert_eq!(timing["cancelled"], true);
     drop(control);
-    drop(signal_lock);
 }
 
 fn wait_until(mut ready: impl FnMut() -> bool, message: &str) {
@@ -163,23 +184,32 @@ impl Executor for TestModel<'_> {
 
 #[test]
 fn campaign_persists_fast_results_and_refills_before_the_slow_result() {
-    check_hardware_campaign(None);
+    if run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_persists_fast_results_and_refills_before_the_slow_result"
+    )) {
+        check_hardware_campaign(None);
+    }
 }
 
 #[test]
 fn campaign_drains_only_dispatched_inputs_on_timeout_or_signal() {
-    check_hardware_campaign(Some("program-timeout"));
-    check_hardware_campaign(Some("signal"));
+    if run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_drains_only_dispatched_inputs_on_timeout_or_signal"
+    )) {
+        check_hardware_campaign(Some("program-timeout"));
+        check_hardware_campaign(Some("signal"));
+    }
 }
 
 fn check_hardware_campaign(cancel: Option<&'static str>) {
     use super::super::{
-        difftest::{Config as DifftestConfig, SIGNAL_TEST_LOCK},
+        difftest::Config as DifftestConfig,
         io,
         options::{DifftestBackend, EmuHost},
         TestcaseOptions,
     };
-    let signal_lock = SIGNAL_TEST_LOCK.lock().unwrap();
     let mut control = isla_lib::executor::program_control::ProgramControl::install();
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let output = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("output/fuzz-unit/stream-{nonce}"));
@@ -339,5 +369,4 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         assert_eq!(feedback["final"]["classes"][0]["known"], 1);
     }
     drop(control);
-    drop(signal_lock);
 }
