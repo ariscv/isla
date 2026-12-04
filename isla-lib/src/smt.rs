@@ -473,6 +473,27 @@ impl<B: BV> Checkpoint<B> {
         (is_projected(&guard) && is_projected(&output)).then_some((guard.eval(), output))
     }
 
+    /// 编码映射的内存事件会改变后续访存守卫的编号，不能替换此类前缀。
+    pub fn project_encoding_guard(&self, base: &Self) -> Option<Exp<Sym>> {
+        let mut cursor = &self.trace;
+        while !Arc::ptr_eq(cursor, &base.trace) {
+            let segment = cursor.as_ref().as_ref().expect("编码检查点缺少共同基点祖先");
+            if segment.head_events().any(Event::is_memory_read_or_write) {
+                return None;
+            }
+            cursor = &segment.tail;
+        }
+        self.project_smt_suffix(base, Exp::Bool(true)).map(|(guard, _)| guard)
+    }
+
+    /// 共用执行产生的符号必须排在每个原编码检查点的符号之后。
+    pub fn reserve_shared_suffix(&mut self, originals: &mut [Self]) {
+        self.next_var = originals.iter().map(|point| point.next_var).max().unwrap().max(self.next_var);
+        for point in originals {
+            point.next_var = self.next_var;
+        }
+    }
+
     /// 把一条已验证的入口约束加到共享检查点，保留公共迹与符号声明。
     pub fn with_assertion(&self, assertion: Exp<Sym>, info: SourceLoc) -> Self {
         let mut trace = Trace::new();

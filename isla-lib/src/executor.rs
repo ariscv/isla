@@ -2269,6 +2269,7 @@ fn loop_limit_target(reason: ExecutionLimitReason) -> Option<usize> {
     }
 }
 
+#[derive(Clone)]
 pub enum Run<B> {
     /// Returned when the model finishes executing
     Finished(Val<B>),
@@ -2611,6 +2612,25 @@ fn run_loop_inner<'ir, 'task, B: BV>(
         if timed_out {
             report_path_timeout(tid, timeout, frame, shared_state);
             return Err(ExecError::Timeout);
+        }
+        if frame.at_independent_entry_boundary() {
+            if let Some(execution) = &mut frame.region_execution {
+                execution.ordinary_effect = Some(region_merge::ordinary_effect::Frontier::SharedEntry);
+                return Ok(Run::Suspended);
+            }
+            frame.capture_path_smt_stats();
+            for (continuation, checkpoint) in frame.restore_independent_entries(solver).unwrap() {
+                task_fraction.halve();
+                fork_sink.submit_entry_continuation(Task {
+                    id: task_id,
+                    fraction: task_fraction.clone(),
+                    frame: freeze_frame(&continuation),
+                    checkpoint,
+                    fork_cond: None,
+                    state: task_state,
+                    stop_conditions,
+                });
+            }
         }
         if frame.at_shared_entry_boundary() {
             assert!(frame.region_execution.is_none(), "共用访存返回后应回到原执行入口");

@@ -598,6 +598,8 @@ pub(super) struct SharedEntry {
     pub resume_at: (Name, usize),
 }
 
+pub(super) type PathSignatures = (u64, Option<u64>, Option<Arc<[u64]>>);
+
 /// 每条执行路径的私有限制状态，存储在 `Frame` 中。
 ///
 /// 跟踪控制流步数、累计 fork 数、每个循环 scope 的回跳次数、每个分支 scope 的
@@ -616,6 +618,7 @@ pub(super) struct ExecutionLimitPathState {
     sampled_execution_domain: bool,
     path_signature: u64,
     pub(super) shared_entry: Option<SharedEntry>,
+    pub(super) encoding_signatures: Option<Arc<[u64]>>,
 }
 
 impl ExecutionLimitPathState {
@@ -631,17 +634,18 @@ impl ExecutionLimitPathState {
         self.path_signature = signature;
     }
 
-    pub(super) fn path_signatures(&self) -> (u64, Option<u64>) {
-        (self.path_signature, self.shared_entry.map(|entry| entry.unsigned_signature))
+    pub(super) fn path_signatures(&self) -> PathSignatures {
+        (self.path_signature, self.shared_entry.map(|entry| entry.unsigned_signature), self.encoding_signatures.clone())
     }
 
-    pub(super) fn set_path_signatures(&mut self, (signed, unsigned): (u64, Option<u64>)) {
+    pub(super) fn set_path_signatures(&mut self, (signed, unsigned, encodings): PathSignatures) {
         self.path_signature = signed;
         match (&mut self.shared_entry, unsigned) {
             (Some(entry), Some(signature)) => entry.unsigned_signature = signature,
             (None, None) => (),
             _ => panic!("同一区域的入口与交付须保有同一套编码入口"),
         }
+        self.encoding_signatures = encodings;
     }
 
     pub(super) fn has_sampled_branch(&self) -> bool {
@@ -659,6 +663,11 @@ impl ExecutionLimitPathState {
         self.path_signature = splitmix64((self.path_signature << 1) | direction as u64);
         if let Some(entry) = &mut self.shared_entry {
             entry.unsigned_signature = splitmix64((entry.unsigned_signature << 1) | direction as u64);
+        }
+        if let Some(signatures) = &mut self.encoding_signatures {
+            for signature in Arc::make_mut(signatures) {
+                *signature = splitmix64((*signature << 1) | direction as u64);
+            }
         }
     }
 

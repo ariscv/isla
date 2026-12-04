@@ -52,6 +52,12 @@ use crate::timeout::{SmtCallStats, SmtDumpNames};
 #[cfg(feature = "tracetool")]
 use crate::tracetool::TracePerPath;
 
+pub(super) struct SharedEncodings<B> {
+    resume_at: (Name, usize),
+    prefix: Checkpoint<B>,
+    originals: Vec<Checkpoint<B>>,
+}
+
 #[derive(Clone)]
 pub struct LocalDebugProbes {
     pub probe_this_function: bool,
@@ -189,6 +195,7 @@ pub struct Frame<'ir, B> {
     pub(super) loop_control_retry: Option<super::region_merge::loop_control::Retry<B>>,
     pub(super) loop_control_sites: Option<Arc<[crate::ir::regions::loop_control::Site]>>,
     pub(super) execution_limit_state: Arc<ExecutionLimitPathState>,
+    pub(super) shared_encodings: Option<Arc<SharedEncodings<B>>>,
     pub(super) local_state: Arc<LocalState<'ir, B>>,
     pub(super) memory: Arc<Memory<B>>,
     pub(super) instrs: &'ir [Instr<Name, B>],
@@ -238,6 +245,7 @@ pub fn unfreeze_frame<'ir, B: BV>(frame: &Frame<'ir, B>) -> LocalFrame<'ir, B> {
         loop_control_retry: frame.loop_control_retry.clone(),
         loop_control_sites: frame.loop_control_sites.clone(),
         execution_limit_state: Arc::clone(&frame.execution_limit_state),
+        shared_encodings: frame.shared_encodings.clone(),
         local_state: Arc::clone(&frame.local_state),
         memory: Memory::fork_for_frame(&frame.memory),
         instrs: frame.instrs,
@@ -279,6 +287,7 @@ pub struct LocalFrame<'ir, B> {
     pub(super) loop_control_retry: Option<super::region_merge::loop_control::Retry<B>>,
     pub(super) loop_control_sites: Option<Arc<[crate::ir::regions::loop_control::Site]>>,
     pub(super) execution_limit_state: Arc<ExecutionLimitPathState>,
+    shared_encodings: Option<Arc<SharedEncodings<B>>>,
     pub(super) local_state: Arc<LocalState<'ir, B>>,
     pub(super) memory: Arc<Memory<B>>,
     pub(super) instrs: &'ir [Instr<Name, B>],
@@ -341,6 +350,7 @@ impl<'ir, B: Clone> Clone for LocalFrame<'ir, B> {
             loop_control_retry: self.loop_control_retry.clone(),
             loop_control_sites: self.loop_control_sites.clone(),
             execution_limit_state: self.execution_limit_state.clone(),
+            shared_encodings: self.shared_encodings.clone(),
             local_state: self.local_state.clone(),
             memory: Memory::fork_for_frame(&self.memory),
             instrs: self.instrs,
@@ -387,6 +397,7 @@ pub fn freeze_frame<'ir, B: BV>(frame: &LocalFrame<'ir, B>) -> Frame<'ir, B> {
         loop_control_retry: frame.loop_control_retry.clone(),
         loop_control_sites: frame.loop_control_sites.clone(),
         execution_limit_state: Arc::clone(&frame.execution_limit_state),
+        shared_encodings: frame.shared_encodings.clone(),
         local_state: Arc::clone(&frame.local_state),
         memory: Memory::fork_for_frame(&frame.memory),
         instrs: frame.instrs,
@@ -633,6 +644,48 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         Some((unsigned, entry.signedness))
     }
 
+    pub fn with_independent_path_roots(
+        self,
+        members: &[usize],
+        roots: usize,
+        resume_at: (Name, usize),
+        prefix: Checkpoint<B>,
+        originals: Vec<Checkpoint<B>>,
+    ) -> Self {
+        assert_eq!(members.len(), originals.len());
+        let signatures: Arc<[u64]> =
+            members[1..].iter().map(|&index| self.clone().with_path_root(index, roots).path_signature()).collect();
+        let mut frame = self.with_path_root(members[0], roots);
+        cost::make_mut(&mut frame.execution_limit_state).encoding_signatures = Some(signatures);
+        frame.shared_encodings = Some(Arc::new(SharedEncodings { resume_at, prefix, originals }));
+        frame
+    }
+
+    pub(super) fn at_independent_entry_boundary(&self) -> bool {
+        self.shared_encodings.as_ref().is_some_and(|group| group.resume_at == (self.function_name, self.pc))
+    }
+
+    /// 恢复原编码迹与路径签名。各编码的公共前缀定义域相同，无须逐编码重新求解。
+    pub fn restore_independent_entries(&mut self, solver: &mut Solver<B>) -> Option<Vec<(Self, Checkpoint<B>)>> {
+        let group = self.shared_encodings.take()?;
+        let signatures = cost::make_mut(&mut self.execution_limit_state).encoding_signatures.take().unwrap();
+        let executed = crate::smt::checkpoint(solver);
+        let mut originals = group.originals.iter();
+        let first = originals.next().unwrap().with_suffix_from(&group.prefix, &executed);
+        *solver = Solver::from_checkpoint(solver.context(), first);
+        Some(
+            signatures
+                .iter()
+                .zip(originals)
+                .map(|(&signature, original)| {
+                    let mut frame = self.clone();
+                    cost::make_mut(&mut frame.execution_limit_state).set_path_signature(signature);
+                    (frame, original.with_suffix_from(&group.prefix, &executed))
+                })
+                .collect(),
+        )
+    }
+
     pub fn regs_mut(&mut self) -> &mut RegisterBindings<'ir, B> {
         &mut cost::make_mut(&mut self.local_state).regs
     }
@@ -765,6 +818,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
             loop_control_retry: None,
             loop_control_sites: None,
             execution_limit_state: Arc::new(ExecutionLimitPathState::default()),
+            shared_encodings: None,
             local_state: Arc::new(LocalState {
                 call_instance: if super::stats::region_progress::enabled() {
                     super::stats::region_progress::fresh_invocation()

@@ -1730,7 +1730,7 @@ struct BatchOutcome {
     encdec_guard_rejects: usize,
 }
 
-fn can_share_load_entries(limits: &ExecutionLimits, has_case_budget: bool) -> bool {
+fn can_share_entries(limits: &ExecutionLimits, has_case_budget: bool) -> bool {
     // 旧的有限配额按路径签名选样；各原路径也各自扣除控制流预算。
     !has_case_budget
         && !limits.has_control_flow_budget()
@@ -1986,19 +1986,23 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
     // 复用真实编码映射的载荷和守卫；执行入口只接受当前配置中可编码的指令域。
     let entry_encodings = encoding_paths(&fun_args[0], shared_state, &symbolic_regs, lets, cp.clone())?;
     let encoding_roots = entry_encodings.len();
-    let rv64_memory =
-        target.arch_name() == "riscv" && target.xlen() == "64" && matches!(instruction_name, "zLOAD" | "zSTORE");
-    let shared_load = if rv64_memory
-        && instruction_name == "zLOAD"
+    let rv64_memory = target.arch_name() == "riscv"
+        && target.xlen() == "64"
+        && matches!(instruction_name, "zLOAD" | "zSTORE" | "zAMO");
+    let sharing = if rv64_memory
         && fixed_inputs.instruction.is_none()
         && !solver.no_smt()
-        && can_share_load_entries(execution_limits, case_quota.is_some() || case_limit.is_some())
+        && can_share_entries(execution_limits, case_quota.is_some() || case_limit.is_some())
     {
-        entry::shared_load(&fun_args[0], shared_state)
+        match instruction_name {
+            "zLOAD" => entry::shared_load(&fun_args[0], shared_state),
+            "zAMO" => entry::shared_amo(&fun_args[0], shared_state),
+            _ => None,
+        }
     } else {
         None
     };
-    let entries = entry::plan(entry_encodings, &cp, shared_load)?;
+    let entries = entry::plan(entry_encodings, &cp, sharing)?;
     if entries.is_empty() {
         let mut summary = SolveSummary { inapplicable_batches: 1, ..SolveSummary::default() };
         if bound_enabled {
@@ -3137,6 +3141,26 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
 
     let collector: &ScopedCollector<'ir, '_, B, Mutex<SolveCollectorState>> =
         &|thread, task_id, mut outcome, shared_state, mut solver, collected| {
+            let siblings = match &mut outcome {
+                Ok((Run::Finished(_) | Run::Exit, frame)) => frame.restore_independent_entries(&mut solver),
+                Err((error, frame))
+                    if frame.arm_error().is_some()
+                        || matches!(error, ExecError::AssertionFailure(..) | ExecError::MatchFailure(_)) =>
+                {
+                    frame.restore_independent_entries(&mut solver)
+                }
+                _ => None,
+            };
+            if let Some(siblings) = siblings {
+                for (frame, checkpoint) in siblings {
+                    let sibling = match &outcome {
+                        Ok((run, _)) => Ok((run.clone(), frame)),
+                        Err((error, _)) => Err((error.clone(), frame)),
+                    };
+                    let solver = Solver::from_checkpoint(solver.context(), checkpoint);
+                    collect_path(thread, task_id, sibling, shared_state, solver, collected);
+                }
+            }
             // 在访存尚未返回时终结的已完成路径与错误叶也各有两个原编码身份。
             // 其他中断和超时继续走执行错误处理。
             let twin = match &mut outcome {
@@ -5986,10 +6010,10 @@ mod tests {
     #[test]
     fn finite_budgets_preserve_encoding_roots() {
         let limits = ExecutionLimits::default();
-        assert!(can_share_load_entries(&limits, false));
-        assert!(!can_share_load_entries(&limits, true));
-        assert!(!can_share_load_entries(&limits.clone().with_max_forks_per_path(1), false));
-        assert!(!can_share_load_entries(&limits.with_limit_behavior(LimitBehavior::Concretize), false));
+        assert!(can_share_entries(&limits, false));
+        assert!(!can_share_entries(&limits, true));
+        assert!(!can_share_entries(&limits.clone().with_max_forks_per_path(1), false));
+        assert!(!can_share_entries(&limits.with_limit_behavior(LimitBehavior::Concretize), false));
     }
 
     #[test]

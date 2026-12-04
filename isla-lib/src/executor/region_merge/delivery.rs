@@ -1,11 +1,12 @@
 //! 区域认证完成后的交付。子层结果属于父臂，普通执行才能生成任务检查点。
 use super::*;
+use crate::executor::execution_limits::PathSignatures;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finish<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     outcome: &RegionResult,
     frame: &mut LocalFrame<'ir, B>,
-    entry_signatures: (u64, Option<u64>),
+    entry_signatures: PathSignatures,
     record_start: usize,
     errors: &mut ArmErrorSink<'ir, 'task, B>,
     task_id: TaskId,
@@ -54,12 +55,12 @@ pub(super) fn finish<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     }
 }
 
-fn prepare_group_signatures<B: BV>(frame: &mut LocalFrame<B>, entry_signatures: (u64, Option<u64>)) {
+fn prepare_group_signatures<B: BV>(frame: &mut LocalFrame<B>, entry_signatures: PathSignatures) {
     // 推测臂在恢复局部指令时可能积累不同长度的分叉史。交付是真正的任务分叉，
     // 所有出口和失败叶须从同一入口追加编号，避免某个兄弟组成为另一个组的签名前缀。
-    cost::make_mut(&mut frame.execution_limit_state).set_path_signatures(entry_signatures);
+    cost::make_mut(&mut frame.execution_limit_state).set_path_signatures(entry_signatures.clone());
     for group in &mut frame.region_arrivals {
-        cost::make_mut(&mut group.execution_limit_state).set_path_signatures(entry_signatures);
+        cost::make_mut(&mut group.execution_limit_state).set_path_signatures(entry_signatures.clone());
     }
 }
 
