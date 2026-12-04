@@ -5,6 +5,7 @@ use isla_lib::{
     ir::{Symtab, Val},
     smt::{checkpoint, Config, Context, Solver},
 };
+use std::{path::Path, time::Duration};
 
 #[test]
 fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
@@ -77,7 +78,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
     };
     let timing = execute();
     assert_eq!(timing["stop_reason"], "candidates-exhausted");
-    assert_eq!(timing["exhausted_requests"], 2);
+    assert_eq!(timing["exhausted_requests"], 4);
     assert_eq!(timing["cancelled"], false);
 
     let mut control = isla_lib::executor::program_control::ProgramControl::install();
@@ -96,6 +97,234 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
     assert_eq!(timing["stop_signal"], "SIGINT");
     assert_eq!(timing["exhausted_requests"], 0);
     assert_eq!(timing["cancelled"], true);
+    drop(control);
+    drop(signal_lock);
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool, message: &str) {
+    let started = Instant::now();
+    while !ready() {
+        assert!(started.elapsed() < Duration::from_secs(8), "{message}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn lines(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+struct TestModel<'a> {
+    rows: Vec<super::super::classifier::Outcome>,
+    result: Value,
+    output: &'a Path,
+    cancel: Option<(&'static str, &'a mut isla_lib::executor::program_control::ProgramControl)>,
+}
+
+impl Executor for TestModel<'_> {
+    type Input = super::super::classifier::Job;
+    type Output = super::super::classifier::Outcome;
+
+    fn submit(&mut self, batch: Vec<Self::Input>) {
+        for (index, mut sample, certify) in batch {
+            match (&mut self.cancel, sample.sample_id, certify) {
+                (None, 2, true) => {
+                    wait_until(
+                        || {
+                            ["difftest-results.jsonl", "corpus-added.jsonl"].iter().all(|name| {
+                                std::fs::read_to_string(self.output.join(name)).is_ok_and(|text| text.ends_with('\n'))
+                            })
+                        },
+                        "第 2 号输入认证时，第 1 号硬件结果与语料接纳应已落盘",
+                    );
+                    assert_eq!(lines(&self.output.join("difftest-results.jsonl"))[0]["sample_id"], 1);
+                    assert_eq!(lines(&self.output.join("corpus-added.jsonl"))[0]["input_id"], "mutant:1");
+                }
+                (Some((reason, control)), 3, true) => {
+                    wait_until(
+                        || (0..2).all(|id| self.output.join(format!("difftest/input-{id:06}/child.pid")).exists()),
+                        "取消时应有两条已启动的硬件输入",
+                    );
+                    if *reason == "program-timeout" {
+                        control.set_timeout(Instant::now() - Duration::from_secs(2), Duration::from_secs(1));
+                    } else {
+                        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+                    }
+                }
+                _ => (),
+            }
+            sample.result = self.result.clone();
+            self.rows.push((index, Some(json!({"sample":sample,"path_signature":123,"guard_vector":""}))));
+        }
+    }
+
+    fn drain(&mut self) -> Vec<Self::Output> {
+        std::mem::take(&mut self.rows)
+    }
+}
+
+#[test]
+fn campaign_persists_fast_results_and_refills_before_the_slow_result() {
+    check_hardware_campaign(None);
+}
+
+#[test]
+fn campaign_drains_only_dispatched_inputs_on_timeout_or_signal() {
+    check_hardware_campaign(Some("program-timeout"));
+    check_hardware_campaign(Some("signal"));
+}
+
+fn check_hardware_campaign(cancel: Option<&'static str>) {
+    use super::super::{
+        difftest::{Config as DifftestConfig, SIGNAL_TEST_LOCK},
+        io,
+        options::{DifftestBackend, EmuHost},
+        TestcaseOptions,
+    };
+    let signal_lock = SIGNAL_TEST_LOCK.lock().unwrap();
+    let mut control = isla_lib::executor::program_control::ProgramControl::install();
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("output/fuzz-unit/stream-{nonce}"));
+    std::fs::create_dir_all(&output).unwrap();
+    let worker = output.join("fake.py");
+    std::fs::write(
+        &worker,
+        r#"import argparse,json,pathlib,signal,subprocess,sys,time
+p=argparse.ArgumentParser()
+for key in ['input','profile','lock','files','observer','output','timeout','compiler']:p.add_argument('--'+key)
+a=p.parse_args()
+d=pathlib.Path(a.output)
+root=d.parent.parent
+s=json.loads(pathlib.Path(a.input).read_text())
+i=s['sample_id']
+if (root/'stop').exists():
+ signal.signal(signal.SIGTERM,signal.SIG_IGN)
+ c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(300)'],start_new_session=True)
+ print('已启动\n标准错误',file=sys.stderr,flush=True)
+ (d/'child.tmp').write_text(str(c.pid))
+ (d/'child.tmp').rename(d/'child.pid')
+ time.sleep(300)
+if i==0:
+ while '"sample_id":2' not in (root/'difftest-results.jsonl').read_text():time.sleep(.01)
+log=d/'emu.log'
+log.write_text('标准输出\n标准错误\n')
+row=dict(sample_id=i,agree=i!=1,bucket='mismatch' if i==1 else 'agree',
+         reason='cause',isla_consistent_side='nemu' if i==1 else 'both',
+         xs_cause=5 if i==1 else 13,nemu_cause=13,phase='execute',
+         returncode=7 if i==1 else 0,command=[sys.argv[0]],log=str(log))
+(d/'result.json').write_text(json.dumps(row))
+"#,
+    )
+    .unwrap();
+    if cancel.is_some() {
+        std::fs::write(output.join("stop"), "").unwrap();
+    }
+    let files = output.join("files.json");
+    io::write_json(&files, &json!({"emu":worker,"nemu":worker}));
+    let fixture: Value = serde_json::from_str(include_str!("../../../../tests/difftest_fixtures/000.json")).unwrap();
+    let mut parent: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    parent.path_signature = 123;
+    parent.class_id = Some(0);
+    let mut witness = parent.clone();
+    witness.sample_id = 0;
+    witness.pre_memory[0].value = Some(1);
+    let inputs = output.join("control.jsonl");
+    let mutations = output.join("control.json");
+    io::write_lines(&inputs, &[witness]);
+    io::write_json(
+        &mutations,
+        &json!([{"sample_id":0,"operator":"M1","address":2149580800u64,"old_value":0x6cd8d05321u64,"new_value":0x6cd8d05301u64,"bits":[5],
+            "parent_path_signature":123,"parent_class_id":0}]),
+    );
+    let options = Options {
+        mode: Mode::Campaign,
+        scenario: "场景".into(),
+        corpus: None,
+        inputs: Some(inputs),
+        mutations: Some(mutations),
+        output: output.clone(),
+        random_seed: 0,
+        batch_size: 4,
+        budget: Some(if cancel.is_some() { 6 } else { 3 }),
+        control_percent: 100,
+        certify_all: false,
+        avoid_known_ppn_overflow: false,
+        feedback: true,
+        difftest: Some(DifftestConfig {
+            backend: DifftestBackend::Python,
+            host: EmuHost::Local,
+            testcase: TestcaseOptions::default(),
+            max_cycles: 100000,
+            worker,
+            profile: output.join("profile"),
+            lock: output.join("lock"),
+            files,
+            observer: output.join("observer"),
+            output: output.join("difftest"),
+            workers: 2,
+            timeout: 5,
+        }),
+    };
+    let identity =
+        ClassIdentity { scenario_config_id: "场景".into(), path_signature: 123, guard_vector: String::new() };
+    let directory = Directory { classes: BTreeMap::from([(identity, (0, parent.sample_id))]) };
+    let mut model = TestModel {
+        rows: Vec::new(),
+        result: parent.result.clone(),
+        output: &output,
+        cancel: cancel.map(|reason| (reason, &mut control)),
+    };
+    let shared = SharedState::<B64>::empty(Symtab::new());
+    let (samples, records, judged, timing) = run(
+        &options,
+        &[parent],
+        &directory,
+        &[],
+        &shared,
+        &crate::isarch::target::RV64::default(),
+        &mut model,
+        &mut LogFeedback::default(),
+        1,
+    );
+    let rows = lines(&output.join("difftest-results.jsonl"));
+    let ids = rows.iter().map(|row| row["sample_id"].as_u64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(timing["stop_reason"], cancel.unwrap_or("budget-exhausted"));
+    assert_eq!(timing["stop_signal"], if cancel == Some("signal") { json!("SIGINT") } else { Value::Null });
+    assert_eq!(timing["cancelled"], cancel.is_some());
+    let executed = if cancel.is_some() { 2 } else { 3 };
+    assert_eq!((samples.len(), records.len(), judged.len(), rows.len()), (executed, executed, executed, executed));
+    let read_summary =
+        |name| -> Value { serde_json::from_reader(std::fs::File::open(output.join(name)).unwrap()).unwrap() };
+    assert_eq!(read_summary("findings-summary.json")["executed"], executed);
+    assert_eq!(read_summary("feedback-summary.json")["final"]["corpus_added"], usize::from(cancel.is_none()));
+    assert_eq!(std::fs::read_dir(output.join("difftest")).unwrap().count(), executed);
+    for row in &rows {
+        let id = row["sample_id"].as_u64().unwrap() as usize;
+        assert_eq!(row["sample"], judged[id].as_ref().unwrap()["sample"]);
+        assert_eq!(records[id]["actual_certified"], true);
+        assert_eq!(row["log_complete"], true);
+        let log = std::fs::read_to_string(row["log"].as_str().unwrap()).unwrap();
+        if cancel.is_some() {
+            assert_eq!(row["bucket"], "cancelled");
+            assert_eq!(row["exit_code"], Value::Null);
+            assert_eq!(row["signal"], 9);
+            assert_eq!(row["terminated"], true);
+            assert_eq!(log, "已启动\n标准错误\n");
+            let pid = std::fs::read_to_string(output.join(format!("difftest/input-{id:06}/child.pid")))
+                .unwrap()
+                .parse::<i32>()
+                .unwrap();
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        } else {
+            assert_eq!(row["exit_code"], if id == 1 { 7 } else { 0 });
+            assert_eq!(row["terminated"], false);
+            assert_eq!(log, "标准输出\n标准错误\n");
+        }
+    }
+    if cancel.is_some() {
+        assert_eq!(ids.into_iter().collect::<BTreeSet<_>>(), BTreeSet::from([0, 1]));
+    } else {
+        assert_eq!(ids, vec![1, 2, 0]);
+    }
     drop(control);
     drop(signal_lock);
 }

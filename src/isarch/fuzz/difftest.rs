@@ -5,7 +5,8 @@ mod native;
 mod observe;
 pub(super) use observe::FAULT_PRIORITY_RULE;
 
-use super::{io, Executor};
+use super::io;
+use crossbeam::channel::{RecvTimeoutError, Select};
 use isla_lib::executor::samples::Sample;
 use serde_json::{json, Value};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -189,7 +190,8 @@ fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool)
     manifest["emu"] = json!(paths.emu_path);
     manifest["nemu"] = json!(paths.nemu_path);
     io::write_json(&files, &manifest);
-    let log = std::fs::File::create(directory.join("worker.log")).unwrap();
+    let worker_log = directory.join("worker.log");
+    let log = std::fs::File::create(&worker_log).unwrap();
     let mut command = Command::new("python3");
     super::options::configure_paging_tools(&mut command);
     command
@@ -215,7 +217,7 @@ fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool)
         .stdout(log.try_clone().unwrap())
         .stderr(log);
     let started = Instant::now();
-    let result = match run_command(&mut command, Some(stop), Duration::from_secs(config.timeout + 30)) {
+    let mut result = match run_command(&mut command, Some(stop), Duration::from_secs(config.timeout + 30)) {
         Ok(outcome) => {
             if outcome.code() == Some(0) {
                 let mut value: Value = serde_json::from_reader(
@@ -236,20 +238,24 @@ fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool)
                 value
             } else {
                 let mut result = if outcome.cancelled {
-                    failure("cancelled", "批次已取消，已清理进程树".into())
+                    failure("cancelled", "差分执行已取消，已清理进程树".into())
                 } else if outcome.timed_out {
                     failure("timeout", "Python worker 超时，已清理进程树".into())
                 } else {
                     failure("worker-error", format!("Python worker 退出 {:?}，见 worker.log", outcome.status))
                 };
                 result["elapsed"] = json!(started.elapsed().as_secs_f64());
-                result["terminated"] = outcome.evidence()["terminated"].clone();
+                result.as_object_mut().unwrap().extend(outcome.evidence().as_object().unwrap().clone());
                 result["worker_status"] = json!(outcome.status);
                 result
             }
         }
         Err(error) => failure("worker-error", error),
     };
+    if result["log"].is_null() {
+        result["log"] = json!(worker_log);
+        result["log_complete"] = json!(true);
+    }
     io::write_json(&directory.join("result.json"), &result);
     result
 }
@@ -379,35 +385,41 @@ impl DifftestExecutor {
             .collect();
         Self { input: Some(input_tx), output, pending: 0, stop, workers, cancellation, subreaper }
     }
-}
-impl Executor for DifftestExecutor {
-    type Input = (usize, Sample);
-    type Output = (usize, Value);
-    fn submit(&mut self, batch: Vec<Self::Input>) {
-        assert_eq!(self.pending, 0, "上一批硬件结果尚未收齐");
-        self.pending = batch.len();
-        for input in batch {
-            self.input.as_ref().unwrap().send(input).expect("硬件 worker 异常退出");
+
+    pub fn submit_one(&mut self, index: usize, sample: Sample) -> bool {
+        if self.stop_reason().is_some() {
+            return false;
         }
+        self.input.as_ref().unwrap().send((index, sample)).expect("硬件 worker 异常退出");
+        self.pending += 1;
+        true
     }
-    fn drain(&mut self) -> Vec<Self::Output> {
-        let pending = std::mem::take(&mut self.pending);
-        let mut results = Vec::with_capacity(pending);
-        while results.len() < pending {
-            match self.output.recv_timeout(Duration::from_secs(30)) {
-                Ok(result) => results.push(result),
-                Err(crossbeam::channel::RecvTimeoutError::Timeout) => {
-                    eprintln!(
-                        "[FUZZ_CAMPAIGN_HEARTBEAT] {}",
-                        json!({"phase":"difftest","completed":results.len(),"total":pending})
-                    );
-                }
-                Err(crossbeam::channel::RecvTimeoutError::Disconnected) => panic!("硬件 worker 异常退出"),
-            }
+
+    pub fn pending(&self) -> usize {
+        self.pending
+    }
+
+    pub(super) fn register_completion<'a>(&'a self, select: &mut Select<'a>) -> usize {
+        select.recv(&self.output)
+    }
+
+    pub fn try_recv(&mut self) -> Option<(usize, Value)> {
+        self.recv_timeout(Duration::ZERO)
+    }
+
+    pub fn recv_timeout(&mut self, timeout: Duration) -> Option<(usize, Value)> {
+        if self.pending == 0 {
+            return None;
         }
-        assert!(!results.iter().any(|(_, row)| row["internal_error"] == true), "硬件 worker 内部不变量违反");
-        results.sort_by_key(|r| r.0);
-        results
+        match self.output.recv_timeout(timeout) {
+            Ok(result) => {
+                self.pending -= 1;
+                assert_ne!(result.1["internal_error"], true, "硬件 worker 内部不变量违反");
+                Some(result)
+            }
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => panic!("硬件 worker 异常退出"),
+        }
     }
 }
 impl Drop for DifftestExecutor {
@@ -431,7 +443,7 @@ mod native_tests;
 mod tests {
     use super::*;
     #[test]
-    fn executor_orders_results_and_cancels_independent_process_groups() {
+    fn executor_delivers_completion_order_and_cleans_independent_process_groups() {
         let signal_lock = SIGNAL_TEST_LOCK.lock().unwrap();
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -449,7 +461,8 @@ if i==99:
  c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(300)'],start_new_session=True)
  (d/'child.tmp').write_text(str(c.pid));(d/'child.tmp').rename(d/'child.pid');time.sleep(300)
 else:
- time.sleep((3-i)*.02)
+ if i==0:
+  while not (d.parent/'release-slow').exists():time.sleep(.01)
  (d/'result.json').write_text(json.dumps(dict(sample_id=i,agree=True)))
 "#,
         )
@@ -471,19 +484,22 @@ else:
         io::write_json(&config.files, &json!({"emu":config.worker,"nemu":config.worker}));
         let mut executor = DifftestExecutor::new(config.clone());
         let sample = super::super::tests::example_sample();
-        executor.submit(
-            (0..3)
-                .map(|id| {
-                    let mut sample = sample.clone();
-                    sample.sample_id = id;
-                    (id as usize, sample)
-                })
-                .collect(),
-        );
-        assert_eq!(executor.drain().iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1, 2]);
+        for id in 0..3 {
+            let mut sample = sample.clone();
+            sample.sample_id = id;
+            assert!(executor.submit_one(id as usize, sample));
+        }
+        assert_eq!(executor.pending(), 3);
+        assert_eq!(executor.recv_timeout(Duration::from_secs(10)).unwrap().0, 1);
+        assert_eq!(executor.recv_timeout(Duration::from_secs(10)).unwrap().0, 2);
+        assert_eq!(executor.pending(), 1);
+        assert_eq!(executor.try_recv(), None);
+        std::fs::write(root.join("release-slow"), "").unwrap();
+        assert_eq!(executor.recv_timeout(Duration::from_secs(10)).unwrap().0, 0);
+        assert_eq!(executor.pending(), 0);
         let mut sleeping = sample.clone();
         sleeping.sample_id = 99;
-        executor.submit(vec![(99, sleeping)]);
+        assert!(executor.submit_one(99, sleeping));
         let pid_path = root.join("input-000099/child.pid");
         let started = Instant::now();
         while !pid_path.exists() {
@@ -495,7 +511,9 @@ else:
             libc::raise(libc::SIGTERM);
         }
         assert_eq!(executor.stop_reason(), Some("SIGTERM"));
-        assert_eq!(executor.drain()[0].1["bucket"], "cancelled");
+        assert!(!executor.submit_one(100, sample.clone()));
+        assert_eq!(executor.recv_timeout(Duration::from_secs(10)).unwrap().1["bucket"], "cancelled");
+        assert_eq!(executor.pending(), 0);
         drop(executor);
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "取消后不能遗留子进程或僵尸进程");
         let timeout_root = root.join("timeout");
@@ -504,8 +522,9 @@ else:
         let mut executor = DifftestExecutor::new(timeout_config);
         let mut sleeping = sample;
         sleeping.sample_id = 99;
-        executor.submit(vec![(99, sleeping)]);
-        assert_eq!(executor.drain()[0].1["bucket"], "timeout");
+        assert!(executor.submit_one(99, sleeping));
+        assert_eq!(executor.recv_timeout(Duration::from_secs(45)).unwrap().1["bucket"], "timeout");
+        assert_eq!(executor.pending(), 0);
         let pid = std::fs::read_to_string(timeout_root.join("input-000099/child.pid")).unwrap().parse::<i32>().unwrap();
         drop(executor);
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "超时后不能遗留独立进程组");
