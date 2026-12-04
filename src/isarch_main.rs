@@ -477,7 +477,7 @@ fn isla_main() -> i32 {
     opts.optopt("", "merge-diagnostics", "合并拒绝诊断，默认 off", "off|summary|detail");
     opts.optflag("", "init-isa-with-config", "使用配置默认值初始化ISA");
     opts.optflag("g", "graphviz", "输出 Graphviz 格式");
-    opts.optopt("", "program-timeout", "solve-state 整场墙钟限时，0 表示不限", "<duration>");
+    opts.optopt("", "program-timeout", "solve-state 或 fuzz campaign 整场墙钟限时，0 表示不限", "<duration>");
     opts.optopt("", "timeout", "超时时间，默认秒；支持 s/m/h 后缀", "<n[s|m|h]>");
     opts.optopt("", "slow-query-dump-dir", "返回慢查询的完整SMT及统计目录；默认关闭", "<path>");
     opts.optopt("", "slow-query-threshold", "返回慢查询的耗时阈值；默认20s", "<n[s|m|h]>");
@@ -651,9 +651,10 @@ fn isla_main() -> i32 {
     } else {
         None
     };
-    let mut control = matches!(subcommand, Subcommand::SolveState { .. }).then(ProgramControl::install);
+    let campaign = fuzz_options.as_ref().is_some_and(|options| matches!(options.mode, isarch::fuzz::Mode::Campaign));
+    let mut control = (matches!(subcommand, Subcommand::SolveState { .. }) || campaign).then(ProgramControl::install);
     if control.is_none() && matches.opt_present("program-timeout") {
-        eprintln!("--program-timeout 只适用于 solve-state");
+        eprintln!("--program-timeout 只适用于 solve-state 和 fuzz campaign");
         return 1;
     }
     let execution_limits_override = if let Some(path) = matches.opt_str("execution-limits-config") {
