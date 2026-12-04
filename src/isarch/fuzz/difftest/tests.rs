@@ -330,6 +330,35 @@ fn observer_separates_guided_dut_cause_from_independent_nemu() {
 }
 
 #[test]
+fn fault_priority_requires_a_misaligned_payload_and_matching_trap_pc() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures/000.json");
+    let fixture: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
+    let mut generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    let symbols =
+        BTreeMap::from([("payload_ins".into(), 80), ("good_trap_ins".into(), 100), ("fail_cause_trap".into(), 104)]);
+    let mut trace = vec![
+        json!({"event":"start","pc":80,"guided_exec":false}),
+        json!({"event":"step","pc":100,"mcause":4,"mepc":80}),
+    ];
+    let result =
+        json!({"agree":false,"bucket":"xs!=expected","reason":"cause","trap_symbol":"fail_cause_trap","abort":false});
+    let log = "ECFG3_NATIVE child_status=0\nECFG3_REF pc=0x90 mcause=5 mtval=0x1001 mepc=0x50\n";
+    generated.instruction.access = testcase::Access::Load;
+    generated.expected.cause = 4;
+    for (va, pc, expected) in
+        [(4097, 80, json!("misaligned_access_fault_priority")), (4096, 80, Value::Null), (4097, 84, Value::Null)]
+    {
+        generated.expected.tval = va;
+        trace[1]["mepc"] = json!(pc);
+        let observed = finish_result(&sample, &generated, &platform, &symbols, result.clone(), &trace, log, "样本");
+        assert_eq!(observed["mismatch"]["known_rule"], expected);
+        assert_eq!(observed["agree"], false);
+    }
+}
+
+#[test]
 fn native_observer_captures_payload_inside_nemu_execution_batch() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();

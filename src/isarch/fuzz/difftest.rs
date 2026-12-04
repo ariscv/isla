@@ -3,13 +3,14 @@ mod classify;
 mod host;
 mod native;
 mod observe;
+pub(super) use observe::FAULT_PRIORITY_RULE;
 
 use super::{io, Executor};
 use isla_lib::executor::samples::Sample;
 use serde_json::{json, Value};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, ExitStatus},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -22,7 +23,7 @@ use std::{
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
-static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(super) static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 extern "C" fn cancelled(signal: libc::c_int) {
     assert!(signal == libc::SIGINT || signal == libc::SIGTERM);
     CANCELLED.store(true, Ordering::SeqCst);
@@ -183,9 +184,7 @@ fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool)
     io::write_json(&files, &manifest);
     let log = std::fs::File::create(directory.join("worker.log")).unwrap();
     let mut command = Command::new("python3");
-    let difftest_dir = std::env::var_os("DIFFTEST_XIANGSHAN_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| super::options::difftest_source_dir(Path::new(env!("CARGO_MANIFEST_DIR"))));
+    super::options::configure_paging_tools(&mut command);
     command
         .arg(&config.worker)
         .args(["--input"])
@@ -204,7 +203,6 @@ fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool)
         .arg(config.timeout.to_string())
         .arg("--compiler")
         .arg(&config.testcase.compiler)
-        .env("DIFFTEST_XIANGSHAN_DIR", difftest_dir)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("TMPDIR", &directory)
         .stdout(log.try_clone().unwrap())

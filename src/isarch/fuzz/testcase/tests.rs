@@ -290,3 +290,17 @@ fn rejects_store_without_concrete_source_and_honors_platform_window() {
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
     assert!(generated.linker.contains("0x80080000"));
 }
+
+#[test]
+fn distinguishes_memory_outside_common_ram_from_other_invalid_samples() {
+    let (mut sample, platform, _) = load("sv39-store-1");
+    sample.pre_memory[0].address = 0x800_0000_0000;
+    assert!(matches!(
+        generate_for_difftest(&sample, &platform, EntryMode::Mprv),
+        Err(GenerateError::OutsideCommonRam(0x800_0000_0000))
+    ));
+    assert_eq!(
+        generate(&sample, &platform, EntryMode::Mprv).unwrap_err(),
+        "访存地址 0x80000000000 不在两侧共同 RAM 区域"
+    );
+}

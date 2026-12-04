@@ -12,6 +12,7 @@ use std::process::Command;
 mod layout;
 mod sample;
 pub use layout::check_exit_layout;
+pub(super) use sample::memory_cause;
 pub(super) use sample::pte_ppn;
 pub use sample::{Harness, PagingExtension, PagingIsa, Platform, Region};
 
@@ -77,7 +78,42 @@ pub struct Built {
     pub build_command: Vec<String>,
 }
 
+#[derive(Debug)]
+pub(super) enum GenerateError {
+    OutsideCommonRam(u64),
+    Invalid(String),
+}
+
+impl std::fmt::Display for GenerateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutsideCommonRam(address) => write!(f, "访存地址 {address:#x} 不在两侧共同 RAM 区域"),
+            Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<String> for GenerateError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+impl From<&str> for GenerateError {
+    fn from(message: &str) -> Self {
+        Self::Invalid(message.into())
+    }
+}
+
 pub fn generate(sample: &Sample, platform: &Platform, mode: EntryMode) -> Result<Generated, String> {
+    generate_for_difftest(sample, platform, mode).map_err(|error| error.to_string())
+}
+
+pub(super) fn generate_for_difftest(
+    sample: &Sample,
+    platform: &Platform,
+    mode: EntryMode,
+) -> Result<Generated, GenerateError> {
     let mut generated = sample::prepare(sample, platform, mode)?;
     let mut entry = format!(
         "    li t0, {:#x}\n    csrw 0x30a, t0\n    li t0, {:#x}\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, {:#x}\n    csrw mscratch, t0\n",

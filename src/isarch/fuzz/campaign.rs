@@ -208,6 +208,7 @@ pub(super) fn run<B: BV>(
         let mut agree = 0usize;
         let mut infrastructure = 0usize;
         let mut filtered = 0usize;
+        let mut duplicate_unknown = 0usize;
         let mut hardware_seconds = 0.0;
         let cancelled = |hardware: &Option<super::difftest::DifftestExecutor>| {
             isla_lib::executor::program_control::reason().is_some()
@@ -419,30 +420,23 @@ pub(super) fn run<B: BV>(
                 for (index, raw_observed) in results {
                     let mut observed = super::report::difftest_observation(&raw_observed);
                     hardware_timing.push(json!({"sample_id":index,"emu_seconds":raw_observed["elapsed"],"known_rule":raw_observed["mismatch"]["known_rule"]}));
-                    let result = &rows[index - begin].as_ref().unwrap()["sample"]["result"];
-                    let exception = result["value"]["struct"]
-                        .as_object()
-                        .and_then(|fields| fields.values().find_map(|v| v["ctor"].as_str()));
-                    let cause = match exception {
-                        None => 0,
-                        Some("E_Load_Access_Fault") => 5,
-                        Some("E_SAMO_Access_Fault") => 7,
-                        Some("E_Load_Page_Fault") => 13,
-                        Some("E_SAMO_Page_Fault") => 15,
-                        Some(other) => panic!("未登记的 Isla 异常：{other}"),
-                    };
+                    let sample = &rows[index - begin].as_ref().unwrap()["sample"];
+                    let cause = super::testcase::memory_cause(&sample["result"]);
                     if let Some(mut finding) = oracle.compare(&json!({"isla_cause":cause}), &observed) {
                         finding["sample_id"] = json!(index);
-                        let identity = records[index]["actual_identity"].clone();
-                        let key = json!({"target_class":identity,"fields":finding["fields"],"phase":finding["phase"]});
-                        finding["group_key"] = key.clone();
-                        let group = groups
-                            .entry(serde_json::to_string(&key).unwrap())
-                            .or_insert_with(|| json!({"key":key,"count":0,"representative":index}));
-                        group["count"] = json!(group["count"].as_u64().unwrap() + 1);
+                        super::report::group_finding(
+                            &mut groups,
+                            &mut finding,
+                            &records[index]["actual_identity"],
+                            index,
+                        );
+                        observed["classification"] = finding["classification"].clone();
+                        observed["duplicate_of"] = finding["duplicate_of"].clone();
                         if finding["filtered"] == true {
                             filtered += 1;
                             *rules.entry(finding["rule_id"].as_str().unwrap().into()).or_default() += 1;
+                        } else if finding["duplicate"] == true {
+                            duplicate_unknown += 1;
                         }
                         if finding["infrastructure"] == true {
                             infrastructure += 1;
@@ -453,7 +447,7 @@ pub(super) fn run<B: BV>(
                     } else {
                         agree += 1;
                     }
-                    observed["sample"] = rows[index - begin].as_ref().unwrap()["sample"].clone();
+                    observed["sample"] = sample.clone();
                     serde_json::to_writer(&mut *hardware_results, &observed).unwrap();
                     writeln!(hardware_results).unwrap();
                 }
@@ -463,7 +457,7 @@ pub(super) fn run<B: BV>(
                 super::io::write_lines(&options.output.join("findings.jsonl"), &findings);
                 super::io::write_json(
                     &options.output.join("findings-summary.json"),
-                    &json!({"executed":hardware_executed,"agree":agree,"mismatch":findings.len()-infrastructure,"filtered":filtered,"new_disagreements":findings.len()-infrastructure-filtered,"infrastructure_failures":infrastructure,"rule_counts":rules,"groups":groups.values().collect::<Vec<_>>() }),
+                    &json!({"executed":hardware_executed,"agree":agree,"mismatch":findings.len()-infrastructure,"filtered":filtered,"duplicate_unknown":duplicate_unknown,"new_disagreements":findings.len()-infrastructure-filtered-duplicate_unknown,"infrastructure_failures":infrastructure,"rule_counts":rules,"groups":groups.values().collect::<Vec<_>>() }),
                 );
             }
             // 本批全部结果已收齐；按编号接纳，批内同一新桶只接纳首个输入。

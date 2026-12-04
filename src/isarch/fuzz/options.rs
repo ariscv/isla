@@ -9,6 +9,18 @@ pub(super) fn difftest_source_dir(manifest: &Path) -> PathBuf {
         .unwrap_or_else(|| manifest.join("difftest-xiangshan"))
 }
 
+pub(super) fn configure_paging_tools(command: &mut std::process::Command) {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (name, default) in [
+        ("DIFFTEST_XIANGSHAN_DIR", difftest_source_dir(manifest)),
+        ("PT_DECODE_DIR", manifest.join("agents/path_merge_call_support/pt_decode")),
+    ] {
+        if std::env::var_os(name).is_none() {
+            command.env(name, default);
+        }
+    }
+}
+
 /// 差分执行器构建本机测试程序时使用的选项。
 #[derive(Clone, Debug)]
 pub struct TestcaseOptions {

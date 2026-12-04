@@ -30,6 +30,12 @@ pub struct CoverageFeedback {
     pub additions: Vec<u64>,
 }
 impl Feature {
+    fn can_credit_coverage(&self) -> bool {
+        self.mismatch.as_ref().is_none_or(|finding| {
+            finding["infrastructure"] != true && finding["filtered"] != true && finding["duplicate"] != true
+        })
+    }
+
     fn signature(&self) -> Option<String> {
         self.mismatch.as_ref().filter(|m| m["infrastructure"] == false).map(|m| {
             serde_json::to_string(&json!({"target_class":self.identity,"fields":m["fields"],"phase":m["phase"]}))
@@ -53,6 +59,9 @@ impl Feature {
 impl Feedback for CoverageFeedback {
     type Feature = Feature;
     fn is_novel(&self, feature: &Feature) -> bool {
+        if !feature.can_credit_coverage() {
+            return false;
+        }
         let new_bucket = !feature.buckets.is_empty()
             && self.classes.get(&feature.identity).is_none_or(|state| !feature.buckets.is_subset(&state.buckets));
         new_bucket
@@ -63,12 +72,14 @@ impl Feedback for CoverageFeedback {
     fn observe(&mut self, sample_id: u64, feature: &Feature) {
         let _ = sample_id;
         let state = self.classes.entry(feature.identity.clone()).or_default();
-        if !feature.buckets.is_subset(&state.buckets) {
-            state.last_new_batch = self.batch;
+        if feature.can_credit_coverage() {
+            if !feature.buckets.is_subset(&state.buckets) {
+                state.last_new_batch = self.batch;
+            }
+            state.buckets.extend(feature.buckets.iter().cloned());
+            state.potential = state.potential.max(feature.potential);
         }
-        state.buckets.extend(feature.buckets.iter().cloned());
-        state.potential = state.potential.max(feature.potential);
-        if let Some(key) = feature.signature() {
+        if let Some(key) = feature.signature().filter(|_| feature.mismatch.as_ref().unwrap()["duplicate"] != true) {
             self.signatures.insert(key.clone());
             if feature.mismatch.as_ref().unwrap()["filtered"] == true {
                 state.known += 1;
@@ -109,7 +120,9 @@ pub fn extract(samples: &[Sample], identities: &[ClassIdentity], output: &Path) 
     let input = output.join("feature-input.jsonl");
     let result = output.join("feature-output.json");
     io::write_lines(&input, samples);
-    let status = std::process::Command::new("python3")
+    let mut command = std::process::Command::new("python3");
+    super::options::configure_paging_tools(&mut command);
+    let status = command
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/fuzz/value_features.py"))
         .arg(&input)
         .arg(&result)

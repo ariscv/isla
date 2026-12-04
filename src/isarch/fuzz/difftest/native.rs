@@ -54,7 +54,13 @@ pub(super) fn run(config: &Config, host: &EmuHost, index: usize, sample: &Sample
         let files = if matches!(host, EmuHost::Local) { read_json(&config.files) } else { Value::Null };
         verify_profile(&profile, &lock);
         let platform: testcase::Platform = serde_json::from_value(profile.clone()).expect("平台描述协议错误");
-        let generated = testcase::generate(sample, &platform, config.testcase.entry_mode)?;
+        let generated = match testcase::generate_for_difftest(sample, &platform, config.testcase.entry_mode) {
+            Ok(generated) => generated,
+            Err(error @ testcase::GenerateError::OutsideCommonRam(_)) => {
+                return Ok(failure_result(sample.sample_id, "outside-common-ram", error.to_string()));
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         let built = testcase::build(&generated, &config.testcase, &directory)?;
         let expected_hash = digest(&std::fs::read(&built.elf).map_err(|e| e.to_string())?);
         let source = json!({"sample_id":sample.sample_id,"certification":"调用方已通过当前 Isla 认证档","lock_schema_version":lock["schema_version"]});

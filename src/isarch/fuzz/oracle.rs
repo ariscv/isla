@@ -12,7 +12,13 @@ impl Oracle for ThreeWayOracle {
         }
         let infrastructure = matches!(
             observed["bucket"].as_str().unwrap(),
-            "timeout" | "limit" | "framework-abort" | "other-failure" | "worker-error" | "cancelled"
+            "timeout"
+                | "limit"
+                | "framework-abort"
+                | "other-failure"
+                | "worker-error"
+                | "cancelled"
+                | "outside-common-ram"
         );
         let fields = if infrastructure {
             vec!["infrastructure"]
@@ -24,11 +30,20 @@ impl Oracle for ThreeWayOracle {
         let rule_id = match observed["mismatch"]["known_rule"].as_str() {
             None => None,
             Some("xs_leaf_ppn_af_over_permission_pf") => Some("R-XS-001"),
+            Some(super::difftest::FAULT_PRIORITY_RULE) => Some("R-DIFF-001"),
             Some(rule) => panic!("未登记编号的窄规则：{rule}"),
         };
         assert_eq!(observed["mismatch"]["filtered"] == true, rule_id.is_some(), "过滤结果必须对应登记的窄规则");
+        let classification = match (rule_id, observed["bucket"].as_str().unwrap()) {
+            (Some("R-DIFF-001"), _) => "suspected-fault-priority",
+            (Some(_), _) => "suspected-known",
+            (None, "outside-common-ram") => "outside-common-ram",
+            (None, _) if infrastructure => "infrastructure",
+            (None, _) => "disagreement",
+        };
         Some(
-            json!({"fields":fields,"phase":observed["phase"],"rule_id":rule_id,"filtered":rule_id.is_some(),"infrastructure":infrastructure,"isla_cause":expected["isla_cause"],"xs_cause":observed["xs_cause"],"nemu_cause":observed["nemu_cause"],"observation":observed}),
+            json!({"fields":fields,"phase":observed["phase"],"rule_id":rule_id,"filtered":rule_id.is_some(),"infrastructure":infrastructure,
+            "classification":classification,"isla_cause":expected["isla_cause"],"xs_cause":observed["xs_cause"],"nemu_cause":observed["nemu_cause"],"observation":observed}),
         )
     }
 }

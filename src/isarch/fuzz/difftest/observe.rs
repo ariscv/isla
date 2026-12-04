@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub(super) const KNOWN_RULE: &str = "xs_leaf_ppn_af_over_permission_pf";
+pub(in crate::isarch::fuzz) const FAULT_PRIORITY_RULE: &str = "misaligned_access_fault_priority";
 
 pub(super) fn known_mismatch_rules() -> Vec<Value> {
     vec![
@@ -131,15 +132,18 @@ impl MismatchTable {
     ) -> Value {
         let key = mismatch_key(generated, observation);
         let identity = super::io::canonical_json(&key);
-        let rule =
-            if self.rules.contains_key(KNOWN_RULE) && reported_xs_ppn_fault(sample, generated, platform, observation) {
-                Some(KNOWN_RULE)
-            } else {
-                None
-            };
+        let rule = if observation["suspected_fault_priority"] == true {
+            Some(FAULT_PRIORITY_RULE)
+        } else if self.rules.contains_key(KNOWN_RULE) && reported_xs_ppn_fault(sample, generated, platform, observation)
+        {
+            Some(KNOWN_RULE)
+        } else {
+            None
+        };
         let reason = match rule {
-            Some(rule) => self.rules.get(rule),
-            None => self.known.get(&identity),
+            Some(FAULT_PRIORITY_RULE) => Some("疑似两侧对同一非对齐访存使用不同的异常优先级"),
+            Some(rule) => self.rules.get(rule).map(String::as_str),
+            None => self.known.get(&identity).map(String::as_str),
         };
         let filtered = reason.is_some();
         if !self.groups.contains_key(&identity) {
@@ -261,12 +265,30 @@ pub(super) fn finish_result(
     if !super::classify::requires_observation(&result) {
         return result;
     }
-    let observation = observe_run(symbols, generated.expected.cause, &result, trace, log);
+    let mut observation = observe_run(symbols, generated.expected.cause, &result, trace, log);
     result.as_object_mut().unwrap().extend(observation.as_object().unwrap().clone());
     result["agree"] = json!(result["agree"] == true && observation["isla_consistent_side"] == "both");
     if result["agree"] != true {
         if result["bucket"] == "agree" {
             result["bucket"] = json!("three-way-mismatch");
+        }
+        let (misaligned, access_fault) = match generated.instruction.access {
+            Access::Load => (4, 5),
+            Access::Store => (6, 7),
+        };
+        let xs = observation["xs_cause"].as_u64();
+        let nemu = observation["nemu_cause"].as_u64();
+        // fail_cause 的入口已通过包装代码的 mepc 检查；仅对可定位到同一条被测指令的差异应用规则。
+        let payload_pc_verified = result["trap_symbol"] == "fail_cause_trap"
+            || (result["xs_result_observed"] == true && result["bucket"] == "three-way-mismatch");
+        if generated.expected.tval & 7 != 0
+            && (generated.expected.cause == misaligned || generated.expected.cause == access_fault)
+            && payload_pc_verified
+            && observation["native_result"]["mepc"] == symbols["payload_ins"]
+            && ((xs == Some(misaligned) && nemu == Some(access_fault))
+                || (xs == Some(access_fault) && nemu == Some(misaligned)))
+        {
+            observation["suspected_fault_priority"] = json!(true);
         }
         let mut table = MismatchTable::new(&known_mismatch_rules());
         result["mismatch"] = table.record(sample, generated, platform, &observation, id);

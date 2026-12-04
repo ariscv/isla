@@ -43,11 +43,14 @@ fn feedback_downweights_only_known_stale_classes_and_rewards_missing_buckets() {
     );
     known.buckets.insert("b".into());
     feedback.observe(3, &known);
-    assert_eq!(feedback.score(&known), 4.111111111111111, "已知类增加覆盖桶后的反馈分数");
+    assert_eq!(feedback.score(&known), 0.5694444444444444, "疑似已知差异不增加覆盖");
+    known.mismatch = None;
+    feedback.observe(4, &known);
+    assert_eq!(feedback.score(&known), 4.111111111111111, "可信观测新增覆盖后恢复调度分数");
     let previous = feedback.score(&normal);
     let mut more = normal.clone();
     more.buckets.insert("b".into());
-    feedback.observe(4, &more);
+    feedback.observe(5, &more);
     assert_eq!(
         (feedback.score(&more), previous),
         (4.111111111111111, 4.555555555555555),
@@ -80,6 +83,29 @@ fn feedback_infrastructure_without_buckets_is_not_coverage() {
         json!({"fields":["infrastructure"],"phase":"worker","filtered":false,"rule_id":null,"infrastructure":true}),
     );
     assert!(!feedback.is_novel(&feature));
+}
+
+#[test]
+fn feedback_excludes_untrusted_buckets_and_preserves_the_next_valid_observation() {
+    use super::feedback::{CoverageFeedback, Feature};
+    let mut coverage = CoverageFeedback::default();
+    let mut feature = Feature::example("0", "a");
+    coverage.observe(0, &feature);
+    feature.buckets.insert("b".into());
+    for (id, finding) in [
+        (1, json!({"fields":["cause"],"phase":"execute","filtered":true,"infrastructure":false})),
+        (2, json!({"fields":["infrastructure"],"phase":"worker","filtered":false,"infrastructure":true})),
+        (3, json!({"fields":["cause"],"phase":"execute","filtered":false,"infrastructure":false,"duplicate":true})),
+    ] {
+        feature.mismatch = Some(finding);
+        assert!(!coverage.is_novel(&feature), "{id}");
+        coverage.observe(id, &feature);
+    }
+    assert_eq!(coverage.summary()["class_value_buckets"], 1);
+    feature.mismatch = None;
+    assert!(coverage.is_novel(&feature));
+    coverage.observe(4, &feature);
+    assert_eq!(coverage.summary()["class_value_buckets"], 2);
 }
 
 #[test]
@@ -478,4 +504,25 @@ fn difftest_oracle_keeps_unknown_causes_and_counts_rule_identity() {
     agree["xs_cause"] = json!(15);
     agree["nemu_cause"] = json!(15);
     assert!(oracle.compare(&expected, &agree).is_none());
+}
+
+#[test]
+fn difftest_groups_identical_programs_without_hiding_distinct_elfs_or_causes() {
+    let oracle = super::oracle::ThreeWayOracle;
+    let expected = json!({"isla_cause":15});
+    let identity = json!({"scenario_config_id":"场景","path_signature":123,"guard_vector":"0"});
+    let mut groups = std::collections::BTreeMap::new();
+    for (id, elf, xs, repeated, category) in [
+        (10, "甲", 13, Value::Null, "disagreement"),
+        (11, "甲", 13, json!(10), "duplicate"),
+        (12, "乙", 13, Value::Null, "disagreement"),
+        (13, "甲", 5, Value::Null, "disagreement"),
+    ] {
+        let raw = json!({"agree":false,"bucket":"xs!=expected","phase":"execute","elf_sha256":elf,"xs_cause":xs,"nemu_cause":15});
+        let mut finding = oracle.compare(&expected, &raw).unwrap();
+        super::report::group_finding(&mut groups, &mut finding, &identity, id);
+        assert_eq!(finding["duplicate_of"], repeated);
+        assert_eq!(finding["classification"], category);
+    }
+    assert_eq!(groups.len(), 3);
 }
