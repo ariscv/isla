@@ -410,6 +410,39 @@ fn definition_and_branch_consume_only_the_bits_they_need() {
 }
 
 #[test]
+fn boolean_definitions_defer_operand_simplification_until_read() {
+    use Exp::*;
+
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let a = solver.declare_bitvector(8, loc);
+    let b = solver.declare_bitvector(8, loc);
+    let difference = Bvsub(Box::new(Var(a)), Box::new(Var(b)));
+    let low = solver.define_const(Eq(Box::new(difference.clone()), Box::new(smtlib::bits64(7, 8))), loc);
+    let high = solver.define_const(Eq(Box::new(difference), Box::new(smtlib::bits64(11, 8))), loc);
+    let low_raw = solver.decls[&low].current_ast();
+    let high_raw = solver.decls[&high].current_ast();
+
+    let before = AST_SIMPLIFY_CALLS.get();
+    let either = solver.define_const(Or(Box::new(Var(low)), Box::new(Var(high))), loc);
+    let neither = solver.define_const(Not(Box::new(Var(either))), loc);
+    let guard = solver.define_const(And(Box::new(Var(neither)), Box::new(Var(either))), loc);
+    assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0, "构造布尔守卫不应遍历操作数的原生 AST");
+
+    let raw_either = low_raw.mk_or(&high_raw);
+    let raw = raw_either.mk_not().mk_and(&raw_either);
+    let actual = solver.translate_exp(&Var(guard));
+    assert_eq!(actual.get_bool_value(), Some(false));
+    assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 1, "第一次消费时在完整表达式上化简一遍");
+    equivalent(&ctx, &raw, &actual);
+
+    let actual = solver.translate_exp(&Var(either));
+    equivalent(&ctx, &raw_either, &actual);
+}
+
+#[test]
 fn native_assert_consumes_boolean_binding_without_forcing_it() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
