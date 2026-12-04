@@ -100,9 +100,7 @@ pub(super) fn enumerate<B: BV>(
     // 只选择原路径和活动上下文中两种极性均可行的分裂守卫。
     let context = crate::smt::Context::new(crate::smt::Config::new());
     let mut partition_solver = Solver::new_seeded(&context, 0);
-    for event in &replay_events {
-        partition_solver.add_event(event.clone());
-    }
+    partition_solver.replay_events(&replay_events);
     let mut partitions = vec![Partition { id: 0, condition: Bool(true), depth: 0 }];
     let transaction = partition_solver.start_transaction();
     let split = partition_solver.with_incremental_checks(|solver| {
@@ -187,9 +185,7 @@ pub(super) fn enumerate<B: BV>(
                 // Event<B> 在编译期满足 Send + Sync；没有跨线程传递 Z3 AST/Context。
                 let context = crate::smt::Context::new(crate::smt::Config::new());
                 let mut solver = Solver::new_seeded(&context, 0);
-                for event in replay_events {
-                    solver.add_event(event.clone());
-                }
+                solver.replay_events(replay_events);
                 let mut probes = Vec::new();
                 loop {
                     let index = next_probe.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

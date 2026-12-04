@@ -128,8 +128,10 @@ impl<B: BV> Solver<'_, B> {
         }));
         // 片内定义已经求值。沿用检查点重放的原始操作数，后续消费时再化简。
         // 有界重写沿用原有预算和中断行为。
-        let replaying = self.replaying_arm_entry;
-        self.replaying_arm_entry |= self.ctx.has_unbounded_rewriting();
+        let replay_mode = self.replay_mode;
+        if self.ctx.has_unbounded_rewriting() {
+            self.replay_mode = ReplayMode::ArmEntry;
+        }
         for ((event, guard), mut owner) in suffix.events.into_iter().zip(suffix.guards).zip(suffix.owners) {
             if let Some(symbol) = event.defines() {
                 self.next_var = self.next_var.max(symbol.id.checked_add(1).expect("片内符号编号溢出"));
@@ -140,7 +142,7 @@ impl<B: BV> Solver<'_, B> {
             *self.logical_arms.owners.last_mut().unwrap() = owner;
             *self.transaction_event_guards.last_mut().unwrap() = guard;
         }
-        self.replaying_arm_entry = replaying;
+        self.replay_mode = replay_mode;
         mapped
     }
 }

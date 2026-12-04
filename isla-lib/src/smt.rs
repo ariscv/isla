@@ -2324,7 +2324,7 @@ pub struct Solver<'ctx, B> {
     arm_entry_assumptions: Vec<Ast<'ctx>>,
     /// 臂入口重放的符号范围为 0..arm_entry_end。该范围之外的绑定保留片内的消费次序。
     arm_entry_end: u32,
-    replaying_arm_entry: bool,
+    replay_mode: ReplayMode,
     arm_body_enums: Option<Vec<Name>>,
     transaction_events: Vec<Arc<Event<B>>>,
     transaction_footprint: Option<transaction::TransactionFootprint>,
@@ -2338,6 +2338,15 @@ pub struct Solver<'ctx, B> {
     // 与条件栈对齐：None 已创建 native scope；Some 持有创建时绑定的延迟 guard。
     transaction_condition_scopes: Vec<Option<Ast<'ctx>>>,
     transaction_choice_guards: Vec<Option<Ast<'ctx>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayMode {
+    None,
+    /// 历史轨迹用原始操作数恢复绑定，定义在恢复后按需化简。
+    History,
+    /// 臂入口沿用原始操作数，并按入口规则处理断言。
+    ArmEntry,
 }
 
 impl<B> Drop for Solver<'_, B> {
@@ -3240,7 +3249,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 replay_assertions: None,
                 arm_entry_assumptions: Vec::new(),
                 arm_entry_end: 0,
-                replaying_arm_entry: false,
+                replay_mode: ReplayMode::None,
                 arm_body_enums: None,
                 transaction_events: Vec::new(),
                 transaction_footprint: crate::executor::stats::region_progress::enabled()
@@ -3330,7 +3339,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let ast = match exp {
             Var(v) => match self.decls.get(v) {
                 None => panic!("Could not get Z3 func_decl {}", *v),
-                Some(binding) if self.replaying_arm_entry => return Ok(binding.raw_ast()),
+                Some(binding) if self.replay_mode != ReplayMode::None => return Ok(binding.raw_ast()),
                 Some(binding) => binding.ast(),
             },
             Bits(bv) => Ast::mk_bv(self.ctx, bv.len().try_into().unwrap(), bv),
@@ -3474,10 +3483,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 构造外层选择式或提取零扩展高位时，可直接引用尚未化简的绑定。
-    /// 只在构造定义时使用，公开的结构读取和臂重放仍保留原来的 AST。
+    /// 只在正常执行中构造定义时使用。
     fn definition_ast(&self, exp: &Exp<Sym>) -> Ast<'ctx> {
+        let rewrite_definition = || self.replay_mode == ReplayMode::None && self.ctx.has_unbounded_rewriting();
         if let Exp::Ite(guard, left, right) = exp {
-            if self.def_attrs.is_sail_bitvector() && !self.replaying_arm_entry && self.ctx.has_unbounded_rewriting() {
+            if self.def_attrs.is_sail_bitvector() && rewrite_definition() {
                 // 外层只保存位向量分支。首次读取整个数据值时再一起化简嵌套选择链。
                 let data = |exp: &Exp<Sym>| {
                     if let Exp::Var(sym) = exp {
@@ -3494,7 +3504,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         if let Exp::Extract(hi, lo, operand) = exp {
             if let Exp::Var(sym) = operand.as_ref() {
-                if !self.replaying_arm_entry && self.ctx.has_unbounded_rewriting() {
+                if rewrite_definition() {
                     let value = self.decls[sym].current_ast();
                     if let Some(zero) = value.zero_extension_slice(*hi, *lo) {
                         return zero;
@@ -3513,8 +3523,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         crate::executor::stats::region_cost::count(crate::executor::stats::region_cost::Category::ReplayAssert, 1, 0);
         // 只有直接交给原生求解器的断言只消费真值。缓冲断言还要供事务、
         // 结构查询和重放读取；有界上下文也保留原来的化简及失败行为。
-        let native =
-            self.replay_assertions.is_none() && !self.replaying_arm_entry && self.ctx.has_unbounded_rewriting();
+        let arm_entry = self.replay_mode == ReplayMode::ArmEntry;
+        let native = self.replay_assertions.is_none() && !arm_entry && self.ctx.has_unbounded_rewriting();
         let mut ast = match dedup::literal(exp).filter(|_| native) {
             Some((sym, positive)) => {
                 let value = self.decls[&sym].current_ast();
@@ -3526,7 +3536,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             None => self.translate_exp(exp),
         };
-        if !native && (!self.replaying_arm_entry || self.replay_assertions.is_none()) {
+        if !native && (!arm_entry || self.replay_assertions.is_none()) {
             ast.simplify();
         }
         if let Some(assertions) = &mut self.replay_assertions {
@@ -3630,7 +3640,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let join = self.def_attrs.attrs & 8 != 0;
                 let relation = self.choice_relation(exp, join);
                 let ast = self.definition_ast(exp);
-                let keep_replay = self.replaying_arm_entry && self.replay_assertions.is_some();
+                let keep_replay = self.replay_mode == ReplayMode::ArmEntry && self.replay_assertions.is_some();
                 let choice = (join && matches!(exp, Exp::Ite(..)))
                     .then(|| std::rc::Rc::new(join_selection::JoinChoice::new(self, exp, &ast)));
                 let guard =
@@ -3909,6 +3919,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
     }
 
+    pub(crate) fn replay_events(&mut self, events: &[Event<B>]) {
+        self.replay_mode = ReplayMode::History;
+        for event in events {
+            self.add_event(event.clone());
+        }
+        self.replay_mode = ReplayMode::None;
+    }
+
     /// 保存点内的全部事件共用缓冲出口；只有最外层提交才发布到迹。
     pub fn add_event(&mut self, mut event: Event<B>) {
         // 所有携带执行值的事件在入迹前展开向量，定义与事件落在同一事务。
@@ -4111,11 +4129,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub fn from_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
-        Self::restore_checkpoint(ctx, point, false)
+        Self::restore_checkpoint(ctx, point, ReplayMode::History)
+    }
+
+    /// 场景观测核对定义形状，按执行时的消费次序构造未求解的断言集。
+    pub fn from_observation_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
+        Self::restore_checkpoint(ctx, point, ReplayMode::None)
     }
 
     pub(crate) fn from_arm_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
-        let mut solver = Self::restore_checkpoint(ctx, point, true);
+        let mut solver = Self::restore_checkpoint(ctx, point, ReplayMode::ArmEntry);
         solver.arm_entry_end = solver.next_var;
         solver
     }
@@ -4123,13 +4146,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     fn restore_checkpoint(
         ctx: &'ctx Context,
         Checkpoint { num, next_var, trace, cycles }: Checkpoint<B>,
-        arm_entry: bool,
+        replay_mode: ReplayMode,
     ) -> Self {
         let mut solver = Solver::new(ctx);
-        // 入口重放只需恢复等价绑定与断言。臂开始后，仍在首次取值时化简定义。
-        solver.replaying_arm_entry = arm_entry;
+        solver.replay_mode = replay_mode;
         solver.replay(num, trace);
-        solver.replaying_arm_entry = false;
+        solver.replay_mode = ReplayMode::None;
         solver.next_var = next_var;
         solver.cycles = cycles;
         solver
@@ -5416,6 +5438,71 @@ mod tests {
         assert_eq!(AST_SIMPLIFY_CALLS.get(), before, "新定义的已知常量可直接求值");
         eprintln!("重放／原执行的化简次数：{replay_calls}／{original_calls}");
         assert!(replay_calls * 10 < original_calls, "重放／原执行的化简次数：{replay_calls}／{original_calls}");
+    }
+
+    #[test]
+    fn guarded_checkpoint_defers_definition_simplification_b64() {
+        guarded_checkpoint_defers_definition_simplification(B64::new(9, 64));
+    }
+
+    #[test]
+    fn guarded_checkpoint_defers_definition_simplification_b129() {
+        use crate::bitvector::b129::B129;
+        guarded_checkpoint_defers_definition_simplification(B129::new(9, 129));
+    }
+
+    fn guarded_checkpoint_defers_definition_simplification<B: BV>(concrete_output: B) {
+        configure_tastic(Tactic::Qfaufbv);
+        let direct_ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let width = concrete_output.len();
+        let bits = |value| smtlib::bits64(value, width);
+        let mut direct = Solver::<B>::new(&direct_ctx);
+        let guard = direct.declare_const(Ty::Bool, info);
+        let input = direct.declare_const(Ty::BitVec(width), info);
+        let incremented = direct.define_bitvector(Bvadd(Box::new(Var(input)), Box::new(bits(2))), info);
+        checkpoint(&mut direct);
+        let output =
+            direct.define_bitvector(Ite(Box::new(Var(guard)), Box::new(Var(incremented)), Box::new(bits(0))), info);
+        direct.assert(Var(guard));
+        direct.assert_eq(Var(output), bits(9));
+        let point = checkpoint(&mut direct);
+
+        let assert_model = |solver: &mut Solver<B>| {
+            assert_eq!(solver.check_sat_with(&Not(Box::new(Var(guard))), info), Unsat);
+            let different_input = Neq(Box::new(Var(input)), Box::new(bits(7)));
+            assert_eq!(solver.check_sat_with(&different_input, info), Unsat);
+            assert_eq!(solver.check_sat(info), Sat);
+            let mut model = Model::new(solver);
+            assert_eq!(model.get_exp(&Var(input)).unwrap().unwrap_exp(), bits(7));
+            let sample = Val::Guarded(guard, Box::new((Val::Symbolic(output), Val::Bits(B::new(0, width)))));
+            assert_eq!(model.get_val(&sample).unwrap(), Val::Bits(concrete_output));
+        };
+        assert_model(&mut direct);
+
+        let replay_ctx = Context::new(Config::new());
+        let before = AST_SIMPLIFY_CALLS.get();
+        let mut replayed = Solver::from_checkpoint(&replay_ctx, point.clone());
+        assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0, "检查点重放应延期定义的化简");
+        let before = AST_SIMPLIFY_CALLS.get();
+        replayed.define_bitvector(Bvadd(Box::new(Var(incremented)), Box::new(bits(1))), info);
+        assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 1, "重放结束后首次消费定义应恢复按需化简");
+        assert_model(&mut replayed);
+
+        let batch_ctx = Context::new(Config::new());
+        let mut batch = Solver::new_seeded(&batch_ctx, 0);
+        let events: Vec<_> = direct.trace().to_vec().into_iter().rev().cloned().collect();
+        let before = AST_SIMPLIFY_CALLS.get();
+        batch.replay_events(&events);
+        assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0, "批量重放应延期定义的化简");
+        assert_eq!(batch.trace().to_vec().len(), 6);
+        assert_model(&mut batch);
+
+        let mut bounded_config = Config::new();
+        bounded_config.set_param_value("rlimit", "1000000");
+        let bounded_ctx = Context::new(bounded_config);
+        let mut bounded = Solver::from_checkpoint(&bounded_ctx, point);
+        assert_model(&mut bounded);
     }
 
     #[test]

@@ -18,7 +18,7 @@ pub(crate) struct ArmErrorReplay<'ctx, B> {
 impl<'ctx, B: BV> ArmErrorReplay<'ctx, B> {
     pub(crate) fn new(ctx: &'ctx Context) -> Self {
         let mut verifier = Solver::new(ctx);
-        verifier.replaying_arm_entry = true;
+        verifier.replay_mode = ReplayMode::ArmEntry;
         verifier.replay_assertions = Some(Vec::new());
         Self { verifier, steps: Vec::new(), replay_next_var: 0 }
     }
@@ -247,7 +247,7 @@ mod tests {
             let restored = cached.translate_exp(&Var(guard));
             assert_eq!(AST_SIMPLIFY_CALLS.get(), 0, "错误叶重放应保留原始公式");
             let mut old = Solver::from_checkpoint(&ctx, point.clone());
-            assert!(cached.replaying_arm_entry);
+            assert!(cached.replay_mode == ReplayMode::ArmEntry);
             let equivalent = |actual: Z3_ast, expected: Z3_ast| unsafe {
                 Z3_inc_ref(ctx.z3_ctx, expected);
                 let expected = Ast { ctx: &ctx, z3_ast: expected };

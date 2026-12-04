@@ -152,7 +152,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         solver.floating_point_seen.set(mark.floating_point);
         solver.next_var = mark.enum_next;
         solver.knowledge = dedup::Knowledge::default();
-        solver.replaying_arm_entry = true;
+        solver.replay_mode = ReplayMode::ArmEntry;
         solver.replay_assertions = Some(std::mem::take(&mut self.assertions));
         for (index, trace) in new.iter().enumerate().skip(segment) {
             let start = if index == segment { offset } else { 0 };
@@ -169,7 +169,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
                 });
             }
         }
-        solver.replaying_arm_entry = false;
+        solver.replay_mode = ReplayMode::None;
         self.undo = std::mem::take(&mut solver.declaration_undo);
         self.assertions = solver.replay_assertions.take().unwrap();
 
