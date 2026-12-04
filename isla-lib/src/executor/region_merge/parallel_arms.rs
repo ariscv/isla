@@ -18,7 +18,6 @@ pub(super) fn transferable_instruction<B: BV>(
     frame: &LocalFrame<B>,
     shared: &SharedState<B>,
     variadic_effect: Option<primop::Effect>,
-    data_write: bool,
 ) -> bool {
     use primop::Effect;
     match &frame.instrs[frame.pc] {
@@ -38,8 +37,10 @@ pub(super) fn transferable_instruction<B: BV>(
         Instr::PrimopBinary(_, f, ..) => {
             primop::binary_effect(*f) == Some(Effect::Pure) || constraint_binary(*f) || primop::is_branch_announce(*f)
         }
-        // 多元内存读通过返回值和求解器约束交付符号效果。
-        Instr::PrimopVariadic(..) => data_write || matches!(variadic_effect, Some(Effect::Pure | Effect::ReadsMemory)),
+        // 数据访存通过返回值、求解器约束和 RAM 版本交付。
+        Instr::PrimopVariadic(..) => {
+            matches!(variadic_effect, Some(Effect::Pure | Effect::ReadsMemory | Effect::WritesMemory))
+        }
         Instr::Call(_, _, name, ..) => {
             shared.functions.contains_key(name)
                 || shared.type_info.union_ctors.contains(name)
