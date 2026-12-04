@@ -1014,7 +1014,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             .flatten();
                         direct.or_else(|| {
                             let unbounded = self.ctx.has_unbounded_rewriting();
-                            let cacheable = unbounded && !self.replaying_arm_entry;
+                            let cacheable = unbounded && self.replay_mode == ReplayMode::None;
                             if cacheable {
                                 let cache = prefix.index.definitions.borrow();
                                 if let Some((_, value)) = cache
@@ -1299,8 +1299,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                         PROJECT_ASSERTION_VISITS.set(PROJECT_ASSERTION_VISITS.get() + 1);
                         // 普通断言的位置随前缀截断。只按本式实际替换的符号和值复用，
                         // 活动守卫和原始重放仍用当前表达式重新判定。
-                        let cache_index =
-                            index.filter(|_| self.ctx.has_unbounded_rewriting() && !self.replaying_arm_entry);
+                        let cache_index = index
+                            .filter(|_| self.ctx.has_unbounded_rewriting() && self.replay_mode == ReplayMode::None);
                         let assignments = cache_index.map(|_| {
                             inputs
                                 .iter()

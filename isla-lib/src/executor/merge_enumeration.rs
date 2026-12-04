@@ -759,9 +759,7 @@ impl<B: BV> MergeEnumeration<'_, B> {
                             Some(seed) => Solver::new_for_randomized_witness(&context, seed),
                             None => Solver::new_seeded(&context, 0),
                         };
-                        for event in &replay_events {
-                            representative_solver.add_event(event.clone());
-                        }
+                        representative_solver.replay_events(&replay_events);
                         let condition = if config.class_cap == Some(1) {
                             // 代表只由活动守卫赋值决定，不钉选投影求解器任意发现的首个叶子。
                             order.iter().zip(&assignment).fold(Bool(true), |condition, (index, value)| {
@@ -954,9 +952,7 @@ impl<B: BV> MergeEnumeration<'_, B> {
         } else {
             let context = crate::smt::Context::new(crate::smt::Config::new());
             let mut projection_solver = Solver::new_seeded(&context, 0);
-            for event in &replay_events {
-                projection_solver.add_event(event.clone());
-            }
+            projection_solver.replay_events(&replay_events);
             let projection_tx = projection_solver.start_transaction();
             let output = projection_solver.with_incremental_checks(enumerate);
             projection_solver.rollback_transaction(projection_tx);

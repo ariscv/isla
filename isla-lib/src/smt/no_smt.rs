@@ -76,7 +76,7 @@ impl<B: BV> Solver<'_, B> {
     }
 
     pub(super) fn branch_structural_bool(&self, exp: &Exp<Sym>) -> Option<bool> {
-        if self.ctx.has_unbounded_rewriting() && !self.replaying_arm_entry {
+        if self.ctx.has_unbounded_rewriting() && self.replay_mode == ReplayMode::None {
             if let Some((sym, positive)) = dedup::literal(exp) {
                 let binding = &self.decls[&sym];
                 let current = binding.current_ast();
