@@ -3,6 +3,7 @@ use crate::config::MergeStrategy;
 use crate::smt::{smtlib::bits64, Model};
 
 const BASE: u64 = 0x1000;
+type Formula = smtlib::Exp<Sym>;
 
 fn store(dst: Name, address: Exp<Name>, bytes: u32, value: u64) -> Instr<Name, B64> {
     Instr::PrimopVariadic(
@@ -11,6 +12,73 @@ fn store(dst: Name, address: Exp<Name>, bytes: u32, value: u64) -> Instr<Name, B
         vec![Exp::Unit, Exp::I128(64), address, Exp::I128(i128::from(bytes)), Exp::Bits(B64::new(value, 8 * bytes))],
         info(),
     )
+}
+
+fn exclusive_store(primitive: &str, dst: Name, address: u64, data: Exp<Name>) -> Instr<Name, B64> {
+    Instr::PrimopVariadic(
+        Loc::Id(dst),
+        primop::variadic_primops()[primitive],
+        vec![Exp::Unit, Exp::I128(64), Exp::Bits(B64::new(address, 64)), Exp::I128(1), data],
+        info(),
+    )
+}
+
+fn read_byte(dst: Name, address: u64) -> Instr<Name, B64> {
+    Instr::PrimopVariadic(
+        Loc::Id(dst),
+        primop::variadic_primops()["read_mem"],
+        vec![Exp::Unit, Exp::I128(64), Exp::Bits(B64::new(address, 64)), Exp::I128(1)],
+        info(),
+    )
+}
+
+fn assert_equivalent(solver: &mut Solver<B64>, actual: Formula, expected: Formula) {
+    let differs = Formula::Neq(Box::new(actual), Box::new(expected));
+    assert_eq!(solver.check_sat_with(&differs, info()), SmtResult::Unsat, "找到等价关系的反例：{differs:?}");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+    Exclusive,
+}
+
+fn assert_memory_events(
+    solver: &mut Solver<B64>,
+    trace: &Trace<B64>,
+    expected: &[(Access, u64, u32, u64)],
+    returned: Option<&Formula>,
+) {
+    assert_eq!(solver.check_sat(info()), SmtResult::Sat, "逐输入事件断言必须覆盖可达域");
+    let mut expected = expected.iter();
+    let events: Vec<_> = trace.events_with_guards_rev().filter(|(event, _)| event.is_memory_read_or_write()).collect();
+    for (event, guard) in events.into_iter().rev() {
+        if let Some(guard) = guard {
+            match solver.check_sat_with(guard, info()) {
+                SmtResult::Unsat => continue,
+                SmtResult::Sat => assert_equivalent(solver, guard.clone(), Formula::Bool(true)),
+                result => panic!("访存事件守卫未判定：{result:?}"),
+            }
+        }
+        let (kind, address, bytes, data, commit) = match event {
+            Event::ReadMem { address, bytes, value, .. } => (Access::Read, address, bytes, value, None),
+            Event::WriteMem { address, bytes, data, value, opts, .. } if opts.is_exclusive() => {
+                (Access::Exclusive, address, bytes, data, Some(*value))
+            }
+            Event::WriteMem { address, bytes, data, .. } => (Access::Write, address, bytes, data, None),
+            _ => unreachable!(),
+        };
+        let (expected_kind, expected_address, expected_bytes, expected_data) =
+            expected.next().unwrap_or_else(|| panic!("多余的访存事件：{event:?}"));
+        assert_eq!((&kind, bytes), (expected_kind, expected_bytes));
+        assert_equivalent(solver, smt_value(address, info()).unwrap(), bits64(*expected_address, 64));
+        assert_equivalent(solver, smt_value(data, info()).unwrap(), bits64(*expected_data, bytes * 8));
+        if let Some(commit) = commit {
+            assert_equivalent(solver, Formula::Var(commit), returned.expect("独占写须保留原语返回值").clone());
+        }
+    }
+    assert_eq!(expected.next(), None, "缺少预期的访存事件");
 }
 
 #[test]
@@ -155,6 +223,292 @@ fn region_memory_write_projections_match_forks() {
     }
 }
 
+#[test]
+fn 独占数据写保留前缀和逐输入访存顺序() {
+    use smtlib::Exp::{Bool, Eq, Var};
+    use Access::{Exclusive, Read, Write};
+
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    for primitive in ["write_mem_exclusive", "platform_write_mem_exclusive"] {
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut shared = empty_shared_state();
+        let status = shared.symtab.intern("zwrite_status");
+        let callee = shared.symtab.intern("ztry_write");
+        shared.registers.insert(status, Ty::Bits(8));
+        let fault = solver.declare_const(smtlib::Ty::Bool, info());
+        let hit = solver.declare_const(smtlib::Ty::Bool, info());
+        let fault_id = test_name(2940);
+        let hit_id = test_name(2941);
+        let prefix = test_name(2942);
+        let success = test_name(2943);
+        let ignored = test_name(2944);
+        let data = test_name(2945);
+        let ordinary_success = test_name(2946);
+        let executions = Arc::new(AtomicUsize::new(0));
+        let count = executions.clone();
+        let address = |value| Exp::Bits(B64::new(value, 64));
+        let status_write = |value| Instr::Copy(Loc::Id(status), Exp::Bits(B64::new(value, 8)), info());
+        let body = vec![exclusive_store(primitive, RETURN, BASE, Exp::Id(data)), Instr::End];
+        shared.functions.insert(callee, (vec![(data, &Ty::Bits(8))], &Ty::Bool, Box::leak(body.into_boxed_slice())));
+        let mut frame = make_frame(vec![
+            Instr::Jump(Exp::Id(fault_id), 10, info()),
+            read_byte(prefix, BASE + 1),
+            Instr::PrimopReset(
+                Loc::Id(ignored),
+                Arc::new(move |_, _, _| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Ok(Val::Unit)
+                }),
+                primop::Effect::Pure,
+                None,
+                info(),
+            ),
+            status_write(3),
+            Instr::Jump(Exp::Id(hit_id), 6, info()),
+            Instr::Goto(11),
+            store(ordinary_success, address(BASE), 1, 0xA0),
+            Instr::Call(Loc::Id(success), false, callee, vec![Exp::Id(prefix)], info()),
+            status_write(1),
+            Instr::Goto(11),
+            status_write(7),
+            read_byte(RETURN, BASE),
+            Instr::End,
+        ]);
+        frame.vars_mut().extend([
+            (fault_id, UVal::Init(Val::Symbolic(fault))),
+            (hit_id, UVal::Init(Val::Symbolic(hit))),
+            (prefix, UVal::Init(Val::Bits(B64::zeros(8)))),
+            (success, UVal::Init(Val::Bool(false))),
+            (ignored, UVal::Init(Val::Unit)),
+            (ordinary_success, UVal::Init(Val::Bool(false))),
+        ]);
+        frame.regs_mut().insert(status, false, UVal::Init(Val::Bits(B64::zeros(8))));
+        frame.memory_mut().add_concrete_region(BASE..BASE + 2, HashMap::from([(BASE, 0x11), (BASE + 1, 0xB2)]));
+        crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
+        let state = TaskState::new()
+            .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_region_global_state(true));
+        let output = Mutex::new(Vec::new());
+        start_single(
+            frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
+            &shared,
+            &output,
+            &|_, _, result, _, mut solver, output| {
+                let Ok((Run::Finished(value), frame)) = result else {
+                    panic!("写入夹具的所有分支均须返回")
+                };
+                if solver.check_sat(info()).is_sat().unwrap() {
+                    output.lock().unwrap().push((value, frame, checkpoint(&mut solver)));
+                }
+            },
+        );
+        assert_eq!(executions.load(Ordering::Relaxed), 1, "{primitive} 的公共前缀只推进一次");
+        let paths = output.into_inner().unwrap();
+        assert_eq!(paths.len(), 1, "{primitive} 的命中、失配和访存异常应汇合");
+        let (value, frame, point) = &paths[0];
+        let mut joins: Vec<_> = frame.region_merge_records().iter().map(|record| record.branch_pc).collect();
+        joins.sort_unstable();
+        assert_eq!(joins, [0, 4]);
+        let UVal::Init(wrote) = &frame.vars()[&success] else { panic!("写入结果须已初始化") };
+        let wrote = smt_value(wrote, info()).unwrap();
+        let status_value = smt_value(frame.regs().get_last_if_initialized(status).unwrap(), info()).unwrap();
+        let final_value = smt_value(value, info()).unwrap();
+        let prefix_read = (Read, 0x1001, 1, 0xB2);
+        let initial_read = (Read, 0x1000, 1, 0x11);
+        let write = (Write, 0x1000, 1, 0xA0);
+        let exclusive = (Exclusive, 0x1000, 1, 0xB2);
+        for (faulted, matched, committed, status, ram, expected) in [
+            (true, false, false, 7, 0x11, vec![initial_read]),
+            (true, true, false, 7, 0x11, vec![initial_read]),
+            (false, false, false, 3, 0x11, vec![prefix_read, initial_read]),
+            (false, true, false, 1, 0xA0, vec![prefix_read, write, exclusive, (Read, 0x1000, 1, 0xA0)]),
+            (false, true, true, 1, 0xB2, vec![prefix_read, write, exclusive, (Read, 0x1000, 1, 0xB2)]),
+        ] {
+            let mut verify = Solver::from_checkpoint(&context, point.clone());
+            verify.assert(Eq(Box::new(Var(fault)), Box::new(Bool(faulted))));
+            verify.assert(Eq(Box::new(Var(hit)), Box::new(Bool(matched))));
+            if faulted || !matched {
+                assert_equivalent(&mut verify, wrote.clone(), Bool(false));
+            }
+            // 命中时分别证明提交与失效两个可达域，域内的其余符号始终由 Z3 自由取值。
+            verify.assert(Eq(Box::new(wrote.clone()), Box::new(Bool(committed))));
+            assert_memory_events(&mut verify, point.trace().as_ref().unwrap(), &expected, Some(&wrote));
+            assert_equivalent(&mut verify, status_value.clone(), bits64(status, 8));
+            assert_equivalent(&mut verify, final_value.clone(), bits64(ram, 8));
+        }
+    }
+}
+
+#[test]
+fn 独占数据写交付可达的访存错误叶() {
+    use Access::{Exclusive, Read, Write};
+
+    if !crate::run_in_test_process(concat!(module_path!(), "::独占数据写交付可达的访存错误叶")) {
+        return;
+    }
+    crate::config::RegionOptions { arm_error_leaf: true, ..Default::default() }.configure();
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let fault = solver.declare_const(smtlib::Ty::Bool, info());
+    let fault_id = test_name(2950);
+    let returned = test_name(2951);
+    let ordinary = test_name(2952);
+    let data = Exp::Bits(B64::new(0xB2, 8));
+    let mut frame = make_frame(vec![
+        Instr::Jump(Exp::Id(fault_id), 3, info()),
+        exclusive_store("write_mem_exclusive", returned, BASE, data.clone()),
+        Instr::Goto(5),
+        store(ordinary, Exp::Bits(B64::new(BASE, 64)), 1, 0xA0),
+        exclusive_store("write_mem_exclusive", returned, BASE + 8, data),
+        read_byte(RETURN, BASE),
+        Instr::End,
+    ]);
+    frame.vars_mut().extend([
+        (fault_id, UVal::Init(Val::Symbolic(fault))),
+        (returned, UVal::Init(Val::Bool(false))),
+        (ordinary, UVal::Init(Val::Bool(false))),
+    ]);
+    frame.memory_mut().add_concrete_region(BASE..BASE + 1, HashMap::from([(BASE, 0x11)]));
+    frame.memory_mut().add_excluded_region(BASE + 8..BASE + 9);
+    crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, true);
+    let state = TaskState::new()
+        .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_region_global_state(true));
+    let outcomes = Mutex::new(Vec::new());
+    start_single(
+        frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
+        &empty_shared_state(),
+        &outcomes,
+        &|_, _, result, _, mut solver, outcomes| {
+            let point = checkpoint(&mut solver);
+            let trace = point.trace().as_ref().unwrap();
+            match result {
+                Ok((Run::Finished(value), frame)) => {
+                    let UVal::Init(wrote) = &frame.vars()[&returned] else { panic!("须保留独占返回值") };
+                    let wrote = smt_value(wrote, info()).unwrap();
+                    assert_memory_events(
+                        &mut solver,
+                        trace,
+                        &[(Exclusive, 0x1000, 1, 0xB2), (Read, 0x1000, 1, 0xB2)],
+                        Some(&wrote),
+                    );
+                    assert_equivalent(&mut solver, Formula::Var(fault), Formula::Bool(false));
+                    assert_equivalent(&mut solver, wrote, Formula::Bool(true));
+                    assert_equivalent(&mut solver, smt_value(&value, info()).unwrap(), bits64(0xB2, 8));
+                    outcomes.lock().unwrap().push(false);
+                }
+                Err((ExecError::BadWrite("excluded memory region"), frame)) => {
+                    assert!(frame.arm_error_certified(), "可达错误须由区域交付为已认证的错误叶");
+                    assert_eq!(frame.pc, 4);
+                    assert_memory_events(&mut solver, trace, &[(Write, 0x1000, 1, 0xA0)], None);
+                    assert_equivalent(&mut solver, Formula::Var(fault), Formula::Bool(true));
+                    let UVal::Init(wrote) = &frame.vars()[&returned] else {
+                        panic!("错误叶须保留写前结果槽")
+                    };
+                    assert_equivalent(&mut solver, smt_value(wrote, info()).unwrap(), Formula::Bool(false));
+                    let version = Formula::Var(frame.memory().ram_version().unwrap());
+                    let byte = Formula::Select(Box::new(version), Box::new(bits64(0x1000, 64)));
+                    assert_equivalent(&mut solver, byte, bits64(0xA0, 8));
+                    outcomes.lock().unwrap().push(true);
+                }
+                _ => panic!("须分别交付正常访存和排除区域写入错误"),
+            }
+        },
+    );
+    let mut outcomes = outcomes.into_inner().unwrap();
+    outcomes.sort_unstable();
+    assert_eq!(outcomes, [false, true]);
+}
+
+#[test]
+fn 独占数据写由另一工作线程导入事件及数组版本() {
+    use Access::{Exclusive, Read, Write};
+
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let skip = solver.declare_const(smtlib::Ty::Bool, info());
+    let skip_id = test_name(2960);
+    let ordinary = test_name(2961);
+    let returned = test_name(2962);
+    let mut frame = make_frame(vec![
+        Instr::Jump(Exp::Id(skip_id), 4, info()),
+        store(ordinary, Exp::Bits(B64::new(BASE, 64)), 1, 0xA0),
+        exclusive_store("platform_write_mem_exclusive", returned, BASE, Exp::Bits(B64::new(0xB2, 8))),
+        Instr::Goto(5),
+        Instr::Copy(Loc::Id(returned), Exp::Bool(false), info()),
+        read_byte(RETURN, BASE),
+        Instr::End,
+    ]);
+    frame.vars_mut().extend([
+        (skip_id, UVal::Init(Val::Symbolic(skip))),
+        (ordinary, UVal::Init(Val::Bool(false))),
+        (returned, UVal::Init(Val::Bool(false))),
+    ]);
+    frame.memory_mut().add_concrete_region(BASE..BASE + 1, HashMap::from([(BASE, 0x11)]));
+    crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
+    let mut limits = ExecutionLimits::default().with_path_merging(true).with_region_global_state(true);
+    limits.arms_as_tasks = true;
+    limits.parallel.min_arm_instructions = 0;
+    limits.parallel.arm_cost_ratio_percent = 0;
+    let mut state = TaskState::new().with_execution_limits(limits);
+    let (claim, claimed) = std::sync::mpsc::channel();
+    let claimed = Mutex::new(claimed);
+    let imports = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&imports);
+    state.arm_test_hook = Some(Arc::new(move |point| {
+        match point {
+            "worker_claimed" => claim.send(std::thread::current().id()).unwrap(),
+            "a_join" => {
+                let worker = claimed.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+                assert_ne!(worker, std::thread::current().id(), "写入臂须由另一工作线程认领");
+            }
+            "imported" => {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => (),
+        }
+        Ok(())
+    }));
+    let shared = empty_shared_state();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    start_multi(
+        2,
+        None,
+        vec![frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver))],
+        &shared,
+        Arc::clone(&output),
+        &|_, _, result, _, mut solver, output| {
+            let Ok((Run::Finished(value), frame)) = result else { panic!("两臂须交付同一个正常终态") };
+            output.lock().unwrap().push((value, frame, checkpoint(&mut solver)));
+        },
+    );
+    assert_eq!(imports.load(Ordering::Relaxed), 1, "主线程须实际导入一个包含独占写的臂");
+    let output = output.lock().unwrap();
+    let [(value, frame, point)] = output.as_slice() else { panic!("只应交付一个合并终态") };
+    assert_eq!(frame.region_merge_records().iter().map(|record| record.branch_pc).collect::<Vec<_>>(), [0]);
+    let UVal::Init(wrote) = &frame.vars()[&returned] else { panic!("远端独占写须交付返回值") };
+    let wrote = smt_value(wrote, info()).unwrap();
+    let value = smt_value(value, info()).unwrap();
+    let version = Formula::Var(frame.memory().ram_version().unwrap());
+    let byte = Formula::Select(Box::new(version), Box::new(bits64(0x1000, 64)));
+    for (skipped, committed, ram, expected) in [
+        (true, false, 0x11, &[(Read, 0x1000, 1, 0x11)][..]),
+        (false, false, 0xA0, &[(Write, 0x1000, 1, 0xA0), (Exclusive, 0x1000, 1, 0xB2), (Read, 0x1000, 1, 0xA0)][..]),
+        (false, true, 0xB2, &[(Write, 0x1000, 1, 0xA0), (Exclusive, 0x1000, 1, 0xB2), (Read, 0x1000, 1, 0xB2)][..]),
+    ] {
+        let mut verify = Solver::from_checkpoint(&context, point.clone());
+        verify.assert(if skipped { Formula::Var(skip) } else { Formula::Not(Box::new(Formula::Var(skip))) });
+        if skipped {
+            assert_equivalent(&mut verify, wrote.clone(), Formula::Bool(false));
+        }
+        verify.assert(Formula::Eq(Box::new(wrote.clone()), Box::new(Formula::Bool(committed))));
+        assert_memory_events(&mut verify, point.trace().as_ref().unwrap(), expected, Some(&wrote));
+        assert_equivalent(&mut verify, byte.clone(), bits64(ram, 8));
+        assert_equivalent(&mut verify, value.clone(), bits64(ram, 8));
+    }
+}
+
 #[derive(Clone)]
 struct CountingDevice(Arc<AtomicUsize>);
 
@@ -189,7 +543,7 @@ impl crate::memory::CustomRegion<B64> for CountingDevice {
 }
 
 #[test]
-fn region_memory_write_barriers_roll_back_before_device_or_exclusive_attempt() {
+fn region_memory_write_barriers_roll_back_before_device_write() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
     let shared = empty_shared_state();
@@ -208,7 +562,7 @@ fn region_memory_write_barriers_roll_back_before_device_or_exclusive_attempt() {
             Instr::PrimopVariadic(
                 Loc::Id(dst),
                 primop::variadic_primops()["platform_write_mem_exclusive"],
-                vec![Exp::Unit, Exp::I128(64), concrete(BASE + 4), Exp::I128(1), Exp::Bits(B64::new(7, 8))],
+                vec![Exp::Unit, Exp::I128(64), concrete(BASE + 8), Exp::I128(1), Exp::Bits(B64::new(7, 8))],
                 info(),
             )
         } else {
@@ -274,29 +628,8 @@ fn region_memory_write_barriers_roll_back_before_device_or_exclusive_attempt() {
             &mut solver,
         )
         .unwrap();
-        let Run::Finished(result) = result else { panic!("屏障外的普通执行应完成") };
-        assert_eq!(attempts.load(Ordering::Relaxed), usize::from(!exclusive));
-        assert_eq!(
-            solver.trace().to_vec().iter().filter(|event| event.is_memory_write()).count(),
-            1 + usize::from(exclusive)
-        );
-        if exclusive {
-            let result = smt_value(&result, info()).unwrap();
-            solver.assert(smtlib::Exp::Not(Box::new(result)));
-            let value = frame
-                .memory()
-                .read(
-                    Val::Unit,
-                    Val::Bits(B64::new(BASE + 4, 64)),
-                    Val::I128(1),
-                    &mut solver,
-                    false,
-                    Default::default(),
-                )
-                .unwrap();
-            let differs = smtlib::Exp::Neq(Box::new(smt_value(&value, info()).unwrap()), Box::new(bits64(0x5A, 8)));
-            assert!(solver.check_sat(info()).is_sat().unwrap());
-            assert!(solver.check_sat_with(&differs, info()).is_unsat().unwrap());
-        }
+        assert!(matches!(result, Run::Finished(Val::Bool(false))));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(solver.trace().to_vec().iter().filter(|event| event.is_memory_write()).count(), 1);
     }
 }

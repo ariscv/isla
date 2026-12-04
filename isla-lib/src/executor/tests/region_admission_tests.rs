@@ -158,6 +158,7 @@ fn diagnostics_region_rejection_keeps_the_origin_across_attempts() {
                     Val::Bits(B64::new(DEFERRED_WRITE_BASE, 64)),
                     Val::Bits(B64::zeros(8)),
                     &mut solver,
+                    crate::smt::WriteOpts::default(),
                 )
                 .unwrap_err();
             child.finish_rejected(FailurePhase::ArmExecution, &error, &error, &shared.symtab);
@@ -320,7 +321,9 @@ fn zstate_effect_fixture(zu) {
         Arc::new(|_| panic!("重叠检查不得读取不透明区")),
     ));
     check(
-        writing.write_ram(Val::Unit, address, Val::Bits(B64::zeros(8)), &mut solver).unwrap_err(),
+        writing
+            .write_ram(Val::Unit, address, Val::Bits(B64::zeros(8)), &mut solver, crate::smt::WriteOpts::default())
+            .unwrap_err(),
         "opaque_range_overlap",
         2,
     );

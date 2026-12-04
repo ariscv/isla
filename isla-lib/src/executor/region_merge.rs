@@ -630,10 +630,8 @@ pub(super) fn preflight<B: BV>(
         Instr::PrimopVariadic(_, f, _, _) => primop::variadic_effect(*f),
         _ => None,
     };
-    let data_write = matches!(instruction, Instr::PrimopVariadic(_, f, _, _)
-        if std::ptr::fn_addr_eq(*f, primop::write_mem::<B> as primop::Variadic<B>));
     if frame.region_execution.as_ref().unwrap().remote_cancel.is_some()
-        && !parallel_arms::transferable_instruction(frame, shared, variadic_effect, data_write)
+        && !parallel_arms::transferable_instruction(frame, shared, variadic_effect)
     {
         return Err(reject_with_detail(
             frame,
@@ -668,14 +666,6 @@ pub(super) fn preflight<B: BV>(
         && state.filtered_terminal_calls.get().is_some_and(|calls| calls.contains(&frame.function_name))
     {
         cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap().writes_allowed = true;
-    }
-    // 数据写按实际字节数在 write_ram 检查，空写不会调用任何回调。
-    if variadic_effect == Some(primop::Effect::WritesMemory) && !data_write && frame.memory().ram_version().is_none() {
-        return Err(reject_with_detail(
-            frame,
-            SpeculativeRejectReason::StateEffect,
-            RejectionDetail::StateEffect(StateEffectReason::MissingRamVersion),
-        ));
     }
     let defer_call_effect_checks =
         state.execution_limits.as_ref().is_some_and(|limits| limits.defer_call_effect_checks);

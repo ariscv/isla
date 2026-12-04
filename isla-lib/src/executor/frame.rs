@@ -747,6 +747,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         address: Val<B>,
         data: Val<B>,
         solver: &mut Solver<B>,
+        opts: crate::smt::WriteOpts,
     ) -> Result<Val<B>, ExecError> {
         if self.local_state.speculative_access.is_some() {
             if let Some(reason) = self.memory.speculative_ram_write_rejection(&address, &data, solver)? {
@@ -757,7 +758,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
                 ));
             }
         }
-        self.memory_mut().write(kind, address, data, solver, None, crate::smt::WriteOpts::default())
+        self.memory_mut().write(kind, address, data, solver, None, opts)
     }
 
     pub fn set_memory(&mut self, memory: Memory<B>) -> &mut Self {

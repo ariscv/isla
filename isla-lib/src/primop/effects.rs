@@ -25,7 +25,7 @@ pub enum Effect {
     /// 读取内存并发布 ReadMem；与普通状态读分开，推演还需检查设备区域。
     /// 仅适用于本项目可审计的 RAM / 顺序数组内存回调；约束必须经 solver 带条件提交。
     ReadsMemory,
-    /// 普通 RAM 写，必须在设备分派前确认回调支持可回滚版本。
+    /// RAM 数据写。推演写在设备分派前确认回调可回滚。
     WritesMemory,
     /// 写寄存器、内存、约束、事件、IO，或无法证明安全的不透明实现。
     WritesState,
@@ -283,14 +283,13 @@ pub fn effect(name: &str) -> Option<Effect> {
         | "read_mem"
         | "read_mem_ifetch"
         | "read_mem_exclusive" => Some(Effect::ReadsMemory),
-        "platform_write_mem" | "write_mem" => Some(Effect::WritesMemory),
-        // 独占、标签和同步效应保留原执行边界。
-        "platform_write_mem_exclusive"
-        | "platform_write_memt"
-        | "platform_write_tag"
-        | "write_mem_exclusive"
-        | "platform_synchronize_registers"
-        | "synchronize_registers" => Some(Effect::WritesState),
+        "platform_write_mem" | "write_mem" | "platform_write_mem_exclusive" | "write_mem_exclusive" => {
+            Some(Effect::WritesMemory)
+        }
+        // 标签和同步效应保留原执行边界。
+        "platform_write_memt" | "platform_write_tag" | "platform_synchronize_registers" | "synchronize_registers" => {
+            Some(Effect::WritesState)
+        }
         // 当前部分 IO、睡眠、屏障和标签写是空桩；保守保留副作用契约，避免推演将其吞掉。
         "sail_putchar" | "print" | "prerr" | "print_endline" | "prerr_endline" | "print_string" | "prerr_string"
         | "print_int" | "prerr_int" | "print_bits" | "prerr_bits" | "sleep_request" | "wakeup_request"

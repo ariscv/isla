@@ -42,19 +42,19 @@ fn expected_effects() -> BTreeMap<&'static str, Effect> {
          read_mem_exclusive read_mem_ifetch",
         ),
         (Effect::ReadsState, "bad_read elf_entry get_cycle_count read_tag_bool sail_get_verbosity sleeping"),
-        (Effect::WritesMemory, "platform_write_mem write_mem"),
+        (Effect::WritesMemory, "platform_write_mem write_mem platform_write_mem_exclusive write_mem_exclusive"),
         (
             Effect::WritesState,
             "%string->%real abs_real add_real address_announce assume bad_write branch_announce cycle_count
          div_real eq_real fp128_undefined fp16_undefined fp32_undefined fp64_undefined gt_real gteq_real
          internal_pick isla_fixed_rounding_incr isla_mask_from_low_bits lt_real lteq_real mark_register
          mark_register_pair mult_real neg_real optimistic_assert pessimistic_assert platform_barrier
-         platform_branch_announce platform_synchronize_registers platform_write_mem_exclusive
+         platform_branch_announce platform_synchronize_registers
          platform_write_memt platform_write_tag prerr prerr_bits prerr_endline prerr_int prerr_real
          prerr_string print print_bits print_endline print_int print_real print_string real_power round_down
          round_up sail_putchar sleep_request sqrt_real sub_real synchronize_registers to_real undefined_bit
          undefined_bitvector undefined_bool undefined_int undefined_nat undefined_range undefined_real
-         wakeup_request write_mem_exclusive write_tag_bool",
+         wakeup_request write_tag_bool",
         ),
     ]
     .into_iter()

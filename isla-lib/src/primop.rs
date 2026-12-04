@@ -4961,16 +4961,16 @@ pub(crate) fn write_mem<B: BV>(
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.write_ram(args[0].clone(), args[2].clone(), args[4].clone(), solver)
+    frame.write_ram(args[0].clone(), args[2].clone(), args[4].clone(), solver, WriteOpts::default())
 }
 
-fn write_mem_exclusive<B: BV>(
+pub(crate) fn write_mem_exclusive<B: BV>(
     args: Vec<Val<B>>,
     solver: &mut Solver<B>,
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.memory_mut().write(args[0].clone(), args[2].clone(), args[4].clone(), solver, None, WriteOpts::exclusive())
+    frame.write_ram(args[0].clone(), args[2].clone(), args[4].clone(), solver, WriteOpts::exclusive())
 }
 
 fn write_memt<B: BV>(
