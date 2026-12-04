@@ -177,7 +177,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         let selected = slice.guard.mk_and(&goal);
-        let Some((focus, inputs)) = self.shadow_witnesses.compatible_inputs(&selected) else {
+        let Some((focus, inputs)) = self.shadow_witnesses.compatible_inputs(&selected, None) else {
             return Some(Error(SmtError::ProgramStopped));
         };
         if !inputs.is_empty() && focus.z3_ast != selected.z3_ast {
@@ -208,13 +208,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         let result = self.check_feasibility_query(&query, condition, info);
         let verified = if result == Sat {
-            let (current, _) = self.region_query_complete(assumptions, false);
-            let root = unsafe {
-                witness_shadow::owned_ast(
-                    self.ctx,
-                    Z3_mk_and(self.ctx.z3_ctx, current.len().try_into().unwrap(), current.as_ptr()),
-                )
-            };
+            let root = self.witness_formula(assumptions);
             match self.install_verified_query_model(query.z3_solver, &root) {
                 Ok(accepted) => accepted,
                 Err(error) => return Some(Error(error)),

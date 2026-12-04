@@ -1411,7 +1411,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                         .unwrap()
                         .iter()
                         .any(|task| task.frame.arm_error_slice.and_then(|slice| slice.key()).is_some());
-                    let checked = solver.check_region_exit(info, partitioned_errors);
+                    let checked = solver.check_region_exit(info, partitioned_errors, condition);
                     log_phase("exit_check_end", checked.as_ref());
                     match checked {
                         None | Some(SmtResult::Sat) => result,

@@ -4448,6 +4448,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.performance_info.assign_cost(exp);
             return Sat;
         }
+        if matches!(purpose, query::QueryPurpose::BooleanProof) && proof_limit.is_none() {
+            if let Some(result) = self.boolean_target_witness(&ast, &assumptions, info) {
+                if result == Sat {
+                    self.knowledge.literal = dedup::literal(exp);
+                }
+                self.performance_info.assign_cost(exp);
+                return result;
+            }
+        }
         let fresh_prefix_solver = purpose.uses_fresh_prefix_solver(self, &ast);
         if fresh_prefix_solver {
             if let Some(result) = self.refute_prefix_arithmetic(&ast, &assumptions[..pending.len()], info) {
@@ -4600,10 +4609,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub fn check_sat(&mut self, info: SourceLoc) -> SmtResult {
-        self.check_sat_for_exit(info, false)
+        self.check_sat_for_exit(info, false, None)
     }
 
-    fn check_sat_for_exit(&mut self, info: SourceLoc, partitioned_errors: bool) -> SmtResult {
+    fn check_sat_for_exit(&mut self, info: SourceLoc, partitioned_errors: bool, control: Option<Sym>) -> SmtResult {
         if self.no_smt() && !self.boolean_proof_active {
             return Error(self.no_smt_cannot_continue("model_or_general_query", info));
         }
@@ -4623,6 +4632,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let assumptions: Vec<_> = pending.iter().map(|ast| ast.z3_ast).collect();
         if self.witness_fast_sat(&assumptions, false, info, SmtOperation::CheckSat) {
             return Sat;
+        }
+        if let Some(control) = control {
+            if let Some(result) = self.region_exit_witness(control, &assumptions, info) {
+                return result;
+            }
         }
         if self.transaction_depth() == 0 {
             if let Some(result) = self.repeated_field_witness(None, &assumptions, info) {
