@@ -468,20 +468,28 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
                 }
             }
             let (invalid, nonleaf) = platform.isa.pte_kind(&pte, level, menvcfg);
+            let ppn = pte_ppn(&pte);
             if !platform.isa.standard_paging && nonleaf && pte.bits & 0xd0 != 0 {
                 return Err("旧平台不接受指针 U/A/D 非零".into());
             }
             if !platform.isa.standard_paging
                 && pte.is_valid()
-                && pte_ppn(&pte) >= 1 << xs_leaf_ppn_bits
+                && ppn >= 1 << xs_leaf_ppn_bits
                 && matches!(cause, 13 | 15)
             {
                 return Err("旧平台高 PPN 与页异常优先级尚未签收".into());
             }
+            if !invalid && !nonleaf && ppn & ((1 << (9 * level)) - 1) == 0 && matches!(cause, 0 | 4 | 5 | 6 | 7) {
+                let page_shift = 12 + 9 * level;
+                let pa = (ppn << 12) | (va & ((1u64 << page_shift) - 1));
+                if platform.contains("device", pa & !7) {
+                    return Err(GenerateError::OutsideCommonRam(pa));
+                }
+            }
             if invalid || !nonleaf || level == 0 {
                 break;
             }
-            table = pte_ppn(&pte) << 12;
+            table = ppn << 12;
         }
     }
     let addresses = filled.keys().map(|address| address & !7).collect::<BTreeSet<_>>();
