@@ -16,6 +16,8 @@ use std::time::Instant;
 
 pub(super) type Job = (usize, Sample, bool);
 pub(super) type Outcome = (usize, Option<Value>);
+const MODEL_BATCH_SIZE: usize = 256;
+
 struct ModelExecutor {
     input: crossbeam::channel::Sender<Job>,
     output: crossbeam::channel::Receiver<std::thread::Result<Outcome>>,
@@ -64,7 +66,12 @@ pub(super) fn classify(
             rows.push(row);
         }
         scheduler.on_batch_end(batch.len());
-        eprintln!("[FUZZ_PROGRESS] {}", json!({"certified":certified,"completed":rows.len(),"total":samples.len()}));
+        if batch_size > 1 {
+            eprintln!(
+                "[FUZZ_PROGRESS] {}",
+                json!({"certified":certified,"completed":rows.len(),"total":samples.len()})
+            );
+        }
     }
     rows
 }
@@ -230,7 +237,7 @@ pub fn run<B: BV>(
         let mut solvers =
             paths.iter().map(|p| Solver::from_checkpoint(&context, p.checkpoint.clone())).collect::<Vec<_>>();
         let mut rows = Vec::with_capacity(corpus.len());
-        for batch in corpus.chunks(options.batch_size) {
+        for batch in corpus.chunks(MODEL_BATCH_SIZE) {
             for input in batch {
                 rows.push(
                     classify_input(input, true, &paths, &mut solvers, &facts, shared, target)
@@ -320,7 +327,7 @@ pub fn run<B: BV>(
         } else {
             let (samples, records, audit) = super::replay::prepare(options, corpus);
             write_json(&output.join("input-audit.json"), &audit);
-            let judged = classify(&mut executor, &samples, options.certify_all, options.batch_size);
+            let judged = classify(&mut executor, &samples, options.certify_all, MODEL_BATCH_SIZE);
             (samples, records, judged, Value::Null)
         };
         let judge_seconds = started.elapsed().as_secs_f64();

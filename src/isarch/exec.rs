@@ -3597,7 +3597,6 @@ mod tests {
                 mutations: None,
                 output: output.clone(),
                 random_seed: 0,
-                batch_size: 2,
                 budget: Some(2),
                 control_percent: 0,
                 certify_all: true,
