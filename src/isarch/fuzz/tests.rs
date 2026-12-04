@@ -498,6 +498,12 @@ fn difftest_oracle_keeps_unknown_causes_and_counts_rule_identity() {
     unknown["mismatch"]["filtered"] = json!(false);
     unknown["mismatch"]["known_rule"] = Value::Null;
     assert_eq!(oracle.compare(&expected, &unknown).unwrap()["rule_id"], Value::Null);
+    let mut exact_known = unknown.clone();
+    exact_known["mismatch"]["filtered"] = json!(true);
+    let exact_finding = oracle.compare(&expected, &exact_known).unwrap();
+    assert_eq!(exact_finding["classification"], "suspected-known");
+    assert_eq!(exact_finding["filtered"], true);
+    assert_eq!(exact_finding["rule_id"], Value::Null);
     let mut agree = observed;
     agree["agree"] = json!(true);
     agree["isla_consistent_side"] = json!("both");

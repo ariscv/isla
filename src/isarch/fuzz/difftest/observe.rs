@@ -5,6 +5,7 @@ use isla_lib::executor::samples::Sample;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 pub(super) const KNOWN_RULE: &str = "xs_leaf_ppn_af_over_permission_pf";
 pub(in crate::isarch::fuzz) const FAULT_PRIORITY_RULE: &str = "misaligned_access_fault_priority";
@@ -15,7 +16,7 @@ pub(super) fn known_mismatch_rules() -> Vec<Value> {
     ]
 }
 
-fn mismatch_key(generated: &Generated, observation: &Value) -> Value {
+pub(super) fn mismatch_key(generated: &Generated, observation: &Value) -> Value {
     let ptes: Vec<_> = generated
         .pte_addresses
         .iter()
@@ -26,6 +27,52 @@ fn mismatch_key(generated: &Generated, observation: &Value) -> Value {
         })
         .collect();
     json!({"ptes":ptes,"xs_cause":observation["xs_cause"],"nemu_cause":observation["nemu_cause"],"isla_consistent_side":observation["isla_consistent_side"]})
+}
+
+pub(super) fn root_cause_key(
+    generated: &Generated,
+    platform: &Platform,
+    observation: &Value,
+    known_rule: Option<&str>,
+) -> Value {
+    let leaf = generated.pte_addresses.last().map(|address| {
+        let index = generated.pte_addresses.len() - 1;
+        let level = generated.levels - 1 - index;
+        let pte = RiscvPte {
+            bits: generated.writes.iter().find(|word| word.address == *address).expect("实际 PTE 不在初始化表").value,
+        };
+        let page_shift = 12 + 9 * level;
+        let physical_address = (pte_ppn(&pte) << 12) | (generated.expected.tval & ((1u64 << page_shift) - 1));
+        let region = platform
+            .regions
+            .iter()
+            .find(|region| {
+                region.base <= physical_address && physical_address < region.base.saturating_add(region.size)
+            })
+            .map(|region| {
+                assert!(matches!(region.kind.as_str(), "ram" | "device" | "hole"), "未知叶 PTE 物理区域种类");
+                region.kind.as_str()
+            })
+            .unwrap_or("hole");
+        json!({"leaf_level":level,"leaf_rsw60t59b_nonzero":pte.bits & (3 << 59) != 0,"leaf_pa_region":region})
+    });
+    json!({
+        "isla_cause":generated.expected.cause, "xs_cause":observation["xs_cause"], "nemu_cause":observation["nemu_cause"],
+        "isla_consistent_side":observation["isla_consistent_side"], "known_rule":known_rule,
+        "leaf_level":leaf.as_ref().map_or(Value::Null, |leaf| leaf["leaf_level"].clone()),
+        "leaf_rsw60t59b_nonzero":leaf.as_ref().map_or(Value::Null, |leaf| leaf["leaf_rsw60t59b_nonzero"].clone()),
+        "leaf_pa_region":leaf.as_ref().map_or(Value::Null, |leaf| leaf["leaf_pa_region"].clone()),
+    })
+}
+
+pub(super) fn known_mismatch_entries(path: Option<&Path>) -> Vec<Value> {
+    let mut known = known_mismatch_rules();
+    if let Some(path) = path {
+        let external: Value = serde_json::from_reader(std::fs::File::open(path).expect("无法读取外部已知分歧表"))
+            .expect("外部已知分歧表 JSON 损坏");
+        known.extend(external.as_array().expect("外部已知分歧表必须是 JSON 数组").iter().cloned());
+    }
+    known
 }
 
 fn reported_xs_ppn_fault(sample: &Sample, generated: &Generated, platform: &Platform, observation: &Value) -> bool {
@@ -159,7 +206,8 @@ impl MismatchTable {
         });
         group["count"] = json!(group["count"].as_u64().unwrap() + 1);
         group["filtered_samples"] = json!(group["filtered_samples"].as_u64().unwrap() + u64::from(filtered));
-        json!({"filtered":filtered,"group_key":key,"known_rule":rule})
+        json!({"filtered":filtered,"group_key":key,"known_rule":rule,
+            "root_cause_key":root_cause_key(generated, platform, observation, rule)})
     }
 
     pub(super) fn summary(&self) -> Value {
@@ -254,6 +302,7 @@ pub(super) fn finish_result(
     trace: &[Value],
     log: &str,
     id: &str,
+    external_known_mismatches: Option<&Path>,
 ) -> Value {
     let status =
         u64::from_str_radix(sample.pre_registers["mstatus"]["struct"]["bits"]["bits"].as_str().unwrap(), 2).unwrap();
@@ -290,7 +339,8 @@ pub(super) fn finish_result(
         {
             observation["suspected_fault_priority"] = json!(true);
         }
-        let mut table = MismatchTable::new(&known_mismatch_rules());
+        let known = known_mismatch_entries(external_known_mismatches);
+        let mut table = MismatchTable::new(&known);
         result["mismatch"] = table.record(sample, generated, platform, &observation, id);
         result["mismatch_summary"] = table.summary();
     }

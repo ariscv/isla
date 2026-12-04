@@ -108,7 +108,17 @@ pub(super) fn run(config: &Config, host: &EmuHost, index: usize, sample: &Sample
             vec![]
         };
         let id = format!("input-{index:06}");
-        let mut result = finish_result(sample, &generated, &platform, &built.symbols, classified, &trace, &log, &id);
+        let mut result = finish_result(
+            sample,
+            &generated,
+            &platform,
+            &built.symbols,
+            classified,
+            &trace,
+            &log,
+            &id,
+            config.known_mismatches.as_deref(),
+        );
         result["id"] = json!(id);
         Ok(result)
     };

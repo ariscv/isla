@@ -154,6 +154,7 @@ struct DifftestResults {
     timing: Vec<Value>,
     findings: Vec<Value>,
     groups: BTreeMap<String, Value>,
+    root_cause_groups: BTreeMap<String, Value>,
     rules: BTreeMap<String, usize>,
     agree: usize,
     infrastructure: usize,
@@ -170,8 +171,21 @@ impl DifftestResults {
                 "filtered":self.filtered,"duplicate_unknown":self.duplicate_unknown,
                 "new_disagreements":mismatches-self.filtered-self.duplicate_unknown,
                 "infrastructure_failures":self.infrastructure,"rule_counts":self.rules,
-                "groups":self.groups.values().collect::<Vec<_>>() }),
+                "groups":self.groups.values().collect::<Vec<_>>(),
+                "root_cause_groups":self.root_cause_groups.values().collect::<Vec<_>>() }),
         );
+    }
+
+    fn record_root_cause_group(&mut self, observed: &Value, index: usize, filtered: bool) {
+        let key = observed["mismatch"]["root_cause_key"].clone();
+        assert!(key.is_object(), "差分分歧必须带有语义根因键");
+        let identity = super::io::canonical_json(&key);
+        let group = self
+            .root_cause_groups
+            .entry(identity)
+            .or_insert_with(|| json!({"key":key,"count":0,"filtered_samples":0,"representative":index}));
+        group["count"] = json!(group["count"].as_u64().unwrap() + 1);
+        group["filtered_samples"] = json!(group["filtered_samples"].as_u64().unwrap() + u64::from(filtered));
     }
 }
 
@@ -283,6 +297,9 @@ impl Results<'_> {
                         &self.records[index]["actual_identity"],
                         index,
                     );
+                    if finding["infrastructure"] != true {
+                        result.record_root_cause_group(&observed, index, finding["filtered"] == true);
+                    }
                     observed["classification"] = finding["classification"].clone();
                     observed["duplicate_of"] = finding["duplicate_of"].clone();
                     if finding["filtered"] == true {
