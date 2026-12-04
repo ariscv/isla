@@ -234,7 +234,7 @@ mod tests {
         for encoding in [Encoding::Json, Encoding::Bin] {
             let loaded =
                 load::<B64>(&directory, encoding, true, &shared, "generic", &Stages::new(None, Instant::now()));
-            assert_eq!(loaded.manifest.schema_version, CACHE_SCHEMA_VERSION);
+            assert_eq!(loaded.manifest.schema_version, 10);
             assert_eq!(loaded.manifest.normal_paths, 0);
             assert_eq!(loaded.manifest.model_exception_paths, 1);
             let restored = &loaded.paths[0].path;
@@ -291,38 +291,19 @@ mod tests {
         fs::remove_dir_all(candidate_dir).unwrap();
         let mut manifest: Value =
             serde_json::from_reader(File::open(directory.join("manifest.json")).unwrap()).unwrap();
-        for version in 1..CACHE_SCHEMA_VERSION {
+        for version in 1..=9 {
             manifest["schema_version"] = json!(version);
             fs::write(directory.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
-            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load::<B64>(
-                &directory,
-                Encoding::Json,
-                false,
-                &shared,
-                "generic",
-                &Stages::new(None, Instant::now())
-            )))
-            .is_err());
-        }
-        manifest["schema_version"] = json!(CACHE_SCHEMA_VERSION);
-        for field in [
-            "filtered-model-exception-arms",
-            "filtered-model-exception-unproven-arms",
-            "filtered-model-exception-paths",
-            "filtered-model-exception-sites",
-        ] {
-            let mut manifest = manifest.clone();
-            manifest["errors"].as_object_mut().unwrap().remove(field).unwrap();
-            fs::write(directory.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
-            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load::<B64>(
-                &directory,
-                Encoding::Json,
-                false,
-                &shared,
-                "generic",
-                &Stages::new(None, Instant::now())
-            )))
-            .is_err());
+            let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                load::<B64>(&directory, Encoding::Json, false, &shared, "generic", &Stages::new(None, Instant::now()))
+            }))
+            .err()
+            .expect("旧 schema 必须被拒绝");
+            let message = error.downcast_ref::<String>().unwrap();
+            assert_eq!(
+                message.lines().next().unwrap(),
+                "assertion `left == right` failed: 缓存 schema 不兼容，请重新生成缓存"
+            );
         }
         fs::remove_dir_all(directory).unwrap();
     }
@@ -365,9 +346,9 @@ mod tests {
                 pure_definitions: vec![],
             })
             .collect();
-        let root =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("output/filter-old-cache-{}", std::process::id()));
-        let directory = root.join("old");
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("output/reapply-cache-filter-{}", std::process::id()));
+        let directory = root.join("source");
         let facts: Vec<Facts> = (0..4)
             .map(|index| Facts { guard_unique: index == 0, post_unique: index == 3, simple_pre: false })
             .collect();
@@ -393,15 +374,11 @@ mod tests {
             let mut loaded = load::<B64>(&directory, encoding, true, &shared, "generic", &stages);
             let summary = loaded.filter_model_exceptions(&[], &shared);
             assert_eq!(summary.model_exception_paths, 3);
-            assert_eq!(summary.filtered_model_exception_paths, 0);
             assert_eq!(loaded.paths.len(), 4);
             assert_eq!(loaded.facts, facts);
             let mut loaded = load::<B64>(&directory, encoding, true, &shared, "generic", &stages);
             let summary = loaded.filter_model_exceptions(&["Error_internal_error".into()], &shared);
             assert_eq!(summary.model_exception_paths, 1);
-            assert_eq!(summary.filtered_model_exception_paths, 2);
-            assert_eq!(summary.filtered_model_exception_sites.values().copied().collect::<Vec<_>>(), vec![2]);
-            assert!(summary.filtered_model_exception_sites.keys().next().unwrap().contains("site.sail:42: message"));
             assert_eq!(loaded.path_signatures, vec![0, 3]);
             assert_eq!(loaded.paths.iter().map(|path| path.signature).collect::<Vec<_>>(), vec![0, 3]);
             assert_eq!(loaded.facts, vec![facts[0].clone(), facts[3].clone()]);
@@ -424,9 +401,9 @@ mod tests {
                 &stages,
             );
             let mut roundtrip = load::<B64>(&new_directory, encoding, true, &shared, "generic", &stages);
-            assert_eq!(roundtrip.manifest.completeness, "filtered");
+            assert_eq!(roundtrip.manifest.completeness, "complete");
             let restored = roundtrip.filter_model_exceptions(&["Error_internal_error".into()], &shared);
-            assert_eq!(restored.json(), summary.json(), "重新读取不重复累计已过滤路径");
+            assert_eq!(restored.json(), summary.json(), "重新读取应保留同一份求解摘要");
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -598,8 +575,8 @@ impl Stages {
     }
 }
 
-// schema 9 记录经可行性判定的模型异常过滤和未证臂数，分片格式不变。
-const CACHE_SCHEMA_VERSION: u32 = 9;
+// schema 10 移除模型异常过滤统计，分片格式沿用既有布局。
+const CACHE_SCHEMA_VERSION: u32 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoding {
@@ -713,11 +690,6 @@ pub struct ExplorationSummary {
     pub smt_timeouts: u64,
     pub unfinished_paths: u64,
     pub model_exception_paths: u64,
-    pub filtered_model_exception_arms: u64,
-    pub filtered_model_exception_unproven_arms: u64,
-    pub filtered_model_exception_paths: u64,
-    pub filtered_model_exception_sites: std::collections::BTreeMap<String, u64>,
-    pub filtered_model_exception_scope: Option<String>,
     pub assertion_filtered_paths: u64,
     pub omitted_cases: u64,
     pub model_query_timeouts: u64,
@@ -729,21 +701,8 @@ pub struct ExplorationSummary {
 
 impl ExplorationSummary {
     fn completeness(&self) -> &'static str {
-        let filtered = self.filtered_model_exception_arms + self.filtered_model_exception_paths;
-        assert!(
-            self.filtered_model_exception_unproven_arms <= self.filtered_model_exception_arms,
-            "未证过滤臂超过过滤臂总数"
-        );
-        assert_eq!(self.filtered_model_exception_sites.values().sum::<u64>(), filtered, "缓存模型异常过滤计数不一致");
-        assert_eq!(
-            self.filtered_model_exception_scope.as_deref(),
-            (filtered != 0).then_some(super::solve_summary::MODEL_EXCEPTION_FILTER_SCOPE),
-            "缓存模型异常过滤范围与计数不一致"
-        );
         if self.status != "finished" || self.errors != 0 || self.unfinished_paths != 0 {
             "partial"
-        } else if filtered != 0 {
-            "filtered"
         } else {
             "complete"
         }
@@ -814,14 +773,12 @@ impl<B: BV> Loaded<B> {
         let mut facts = std::mem::take(&mut self.facts).into_iter();
         self.paths.retain(|path| {
             let fact = facts.next().expect("缓存路径缺少分析结果");
-            if matches!(path.path.terminal, isla_lib::executor::samples::Terminal::SailException { .. }) {
-                if let Some(site) = isla_lib::executor::model_exception::filtered_site(names, &path.path.result, shared)
-                {
-                    summary.model_exception_paths =
-                        summary.model_exception_paths.checked_sub(1).expect("缓存异常终态计数不足");
-                    summary.record_filtered_model_exception(site);
-                    return false;
-                }
+            if matches!(path.path.terminal, isla_lib::executor::samples::Terminal::SailException { .. })
+                && isla_lib::executor::model_exception::filtered_exception(names, &path.path.result, &shared.symtab)
+            {
+                summary.model_exception_paths =
+                    summary.model_exception_paths.checked_sub(1).expect("缓存异常终态计数不足");
+                return false;
             }
             self.facts.push(fact);
             true
@@ -1170,14 +1127,6 @@ pub(super) fn restored_summary(summary: &ExplorationSummary) -> super::solve_sum
         smt_timeouts: field(summary.smt_timeouts),
         unfinished_paths: field(summary.unfinished_paths),
         model_exception_paths: field(summary.model_exception_paths),
-        filtered_model_exception_arms: field(summary.filtered_model_exception_arms),
-        filtered_model_exception_unproven_arms: field(summary.filtered_model_exception_unproven_arms),
-        filtered_model_exception_paths: field(summary.filtered_model_exception_paths),
-        filtered_model_exception_sites: summary
-            .filtered_model_exception_sites
-            .iter()
-            .map(|(site, count)| (site.clone(), field(*count)))
-            .collect(),
         assertion_filtered_paths: field(summary.assertion_filtered_paths),
         omitted_cases: field(summary.omitted_cases),
         model_query_timeouts: field(summary.model_query_timeouts),

@@ -2309,7 +2309,6 @@ pub struct Solver<'ctx, B> {
     ordinary_region_resume_queries: bool,
     boolean_proof_active: bool,
     deferred_assertions: Option<deferred_assertions::DeferredAssertions<B>>,
-    filtered_model_exceptions: Vec<(crate::executor::model_exception::FilteredModelException, bool)>,
     /// 最近一次返回 Sat 的 check 所产生的模型（已 inc_ref）。断言集此后未变时
     /// 与当前状态一致，可直接取用而不必重解。注意 Z3 在后续 Unsat check 后会
     /// 丢弃自己的"最后模型"，所以必须由本侧缓存；`Def::Assert` 使其失效。
@@ -3240,7 +3239,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 ordinary_region_resume_queries: false,
                 boolean_proof_active: false,
                 deferred_assertions: None,
-                filtered_model_exceptions: Vec::new(),
                 stashed_model: None,
                 shadow_witnesses: witness_shadow::Bank::new(ctx),
                 loop_exit_witness: None,

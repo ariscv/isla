@@ -3128,13 +3128,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     if let Some(limits) =
                         task_state.execution_limits.as_ref().filter(|l| !l.filter_model_exceptions.is_empty())
                     {
-                        if model_exception::discard_throw(
-                            frame,
-                            &limits.filter_model_exceptions,
-                            shared_state,
-                            solver,
-                            *info,
-                        )? {
+                        if model_exception::discard_throw(frame, &limits.filter_model_exceptions, shared_state)? {
                             return Ok(Run::Dead);
                         }
                     }
@@ -4234,7 +4228,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 if matches!(cause, ExitCause::MatchFailure)
                     && task_state.execution_limits.as_ref().is_some_and(|limits| limits.filter_match_failures)
                 {
-                    return Ok(model_exception::discard_match_failure(frame, shared_state, *info));
+                    return Ok(Run::Dead);
                 }
                 if matches!(cause, ExitCause::Explicit | ExitCause::MatchFailure)
                     && frame.region_execution.as_ref().is_some_and(|execution| execution.terminal_exits)

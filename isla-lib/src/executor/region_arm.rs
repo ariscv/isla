@@ -323,7 +323,6 @@ pub(crate) struct RemoteArrival<'ir, B> {
     pub(super) slice_guard: Option<Exp<Sym>>,
     pub(crate) scalar_layouts: Vec<(Sym, crate::smt::ScalarLayout)>,
     pub(crate) deferred: Option<DeferredArmAssertions>,
-    pub(super) filtered: Vec<(super::model_exception::FilteredModelException, bool)>,
     pub(crate) frames: Vec<LocalFrame<'ir, B>>,
     pub(super) timing: crate::timeout::PathTimeSnapshot,
 }

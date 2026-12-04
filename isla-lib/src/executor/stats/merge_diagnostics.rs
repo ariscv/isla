@@ -1,7 +1,6 @@
 //! 显式开启的通用合并诊断；不发查询，不初始化值，不参与事务或缓存。
 use crate::bitvector::BV;
 use crate::error::{ExecError, IslaError};
-use crate::executor::model_exception::FilteredPath;
 use crate::executor::{RejectionDetail, RejectionStage};
 use crate::ir::{BitsSegment, Name, Symtab, Ty, UVal, Val};
 use crate::smt::smtlib;
@@ -835,46 +834,6 @@ pub(crate) fn record_depth(depth: usize, call_depth: usize, transaction_depth: u
     counts.max_transaction_depth = counts.max_transaction_depth.max(transaction_depth);
 }
 
-pub(in crate::executor) fn filtered_path<B: BV>(
-    frame: &super::super::LocalFrame<B>,
-    shared: &crate::ir::SharedState<B>,
-    location: SourceLoc,
-    reason: FilteredPath<'_, B>,
-) -> Option<serde_json::Value> {
-    if MODE.load(Ordering::Relaxed) != 2 {
-        return None;
-    }
-    let symtab = &shared.symtab;
-    let site = |function, pc, loc: SourceLoc| {
-        json!({
-            "function":name_string(function, symtab), "pc":pc,
-            "location":loc, "sail":loc.location_string(symtab.files())
-        })
-    };
-    let caller = frame.backtrace.last().map(|&(function, pc)| {
-        let loc =
-            shared.functions.get(&function).and_then(|(_, _, body)| body.get(pc)).and_then(super::instr_source_loc);
-        site(function, pc, loc.unwrap_or(SourceLoc::unknown()))
-    });
-    let attempt = ATTEMPTS.with(|stack| stack.borrow().last().map(|attempt| attempt.id));
-    let suffix = if frame.region_execution.is_some() { "arm" } else { "path" };
-    let mut record = json!({"schema":1, "caller":caller, "attempt":attempt});
-    let location = site(frame.function_name, frame.pc, location);
-    match reason {
-        FilteredPath::ModelException { constructor, payload } => {
-            record["kind"] = json!(format!("filtered_model_exception_{suffix}"));
-            record["constructor"] = json!(constructor);
-            record["payload"] = json!(payload.to_str(shared));
-            record["throw"] = location;
-        }
-        FilteredPath::MatchFailure => {
-            record["kind"] = json!(format!("filtered_match_failure_{suffix}"));
-            record["exit"] = location;
-        }
-    }
-    Some(record)
-}
-
 /// 仅在诊断打开时记录解释器刚执行到的 IR 位置，避免正常执行的额外 TLS 操作。
 pub(crate) fn record_current_site(function: Name, pc: usize, symtab: &Symtab) {
     if !enabled() {
@@ -1132,18 +1091,6 @@ fn print_with_trigger(trigger: &str, stats: &super::ExecutionStats) {
     .unwrap();
     if crate::config::RegionOptions::current().progress {
         writeln!(out, "{}", super::super::symbolic_length::finite_domain_diagnostics(trigger)).unwrap();
-    }
-    for (kind, filters) in [
-        ("filtered_model_exception_summary", stats.model_exception_filter_counts()),
-        ("filtered_match_failure_summary", stats.match_failure_filter_counts()),
-    ] {
-        if let Some(mut filters) = filters {
-            filters["schema"] = json!(1);
-            filters["kind"] = json!(kind);
-            filters["snapshot"] = json!(snapshot);
-            filters["trigger"] = json!(trigger);
-            writeln!(out, "{filters}").unwrap();
-        }
     }
     let mut totals = counts.totals();
     super::merge_timing::write_snapshot(&mut out, snapshot, trigger, stopped);

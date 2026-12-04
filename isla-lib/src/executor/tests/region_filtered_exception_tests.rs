@@ -96,8 +96,8 @@ impl Fixture {
         )
     }
 
-    fn after_throw_executed(&self, path: &Path) -> bool {
-        path.events.iter().any(|event| matches!(event, Event::WriteReg(reg, ..) if *reg == self.register))
+    fn writes_after_throw(&self, path: &Path) -> usize {
+        path.events.iter().filter(|event| matches!(event, Event::WriteReg(reg, ..) if *reg == self.register)).count()
     }
 }
 
@@ -107,12 +107,11 @@ fn region_filtered_exception_stops_plain_and_nested_calls_at_throw() {
     let forked = fixture.run(false, &[]);
     assert_eq!(forked.len(), 2);
     let exception = forked.iter().find(|path| path.exception.is_some()).unwrap();
-    assert!(fixture.after_throw_executed(exception));
+    assert_eq!(fixture.writes_after_throw(exception), 1);
     let filtered = fixture.run(false, &[FILTERED]);
     assert_eq!(filtered.len(), 1, "普通执行必须在 throw 处丢弃匹配异常");
     assert!(filtered[0].exception.is_none());
-    assert!(!fixture.after_throw_executed(&filtered[0]));
-    assert_eq!(fixture.shared.execution_stats.merge_json()["filtered_model_exception_paths_at_throw"], 1);
+    assert_eq!(fixture.writes_after_throw(&filtered[0]), 0);
 
     let context = Context::new(Config::new());
     let mut solver = Solver::new(&context);
@@ -130,11 +129,15 @@ fn region_filtered_exception_stops_plain_and_nested_calls_at_throw() {
             assert_eq!(frame.function_name, fixture.shared.symtab.lookup("zthrow_leaf"));
             assert_eq!(frame.pc, 3, "返回前应停在 have_exception 赋值");
             assert_eq!(frame.backtrace.len(), 2, "调用者尚未恢复");
-            assert!(!solver
-                .trace()
-                .to_vec()
-                .iter()
-                .any(|event| matches!(event, Event::WriteReg(reg, ..) if *reg == fixture.register)));
+            assert_eq!(
+                solver
+                    .trace()
+                    .to_vec()
+                    .iter()
+                    .filter(|event| matches!(event, Event::WriteReg(reg, ..) if *reg == fixture.register))
+                    .count(),
+                0
+            );
             *output.lock().unwrap() = Some(frame.pc);
         },
     );
@@ -148,22 +151,46 @@ fn region_filtered_exception_empty_and_unmatched_deliver_the_exception() {
         let paths = fixture.run(true, &names);
         assert_eq!(paths.len(), 2);
         assert!(paths.iter().all(|path| !path.records.is_empty()));
-        {
-            let expected = Val::Ctor(
-                fixture.shared.symtab.get(&zencode::encode(ctor)).unwrap(),
-                Box::new(Val::String("fixture.sail:19: failed".into())),
-            );
-            let exceptions: Vec<_> = paths
-                .iter()
-                .filter_map(|path| {
-                    path.exception.as_ref().map(|exception| (exception, fixture.after_throw_executed(path)))
-                })
-                .collect();
-            assert_eq!(exceptions, [(&expected, true)], "唯一的异常路径保留异常载荷与 throw 后续写入");
-        };
+        let exceptions =
+            paths.iter().filter_map(|path| path.exception.as_ref().map(|value| (path, value))).collect::<Vec<_>>();
+        let [(path, value)] = exceptions.as_slice() else { panic!("预期恰好一个异常终态") };
+        let Val::Ctor(name, payload) = value else { panic!("预期异常构造子") };
+        assert_eq!(zencode::decode(fixture.shared.symtab.to_str_demangled(*name)), ctor);
+        assert!(matches!(payload.as_ref(), Val::String(message) if message == "fixture.sail:19: failed"));
+        assert_eq!(fixture.writes_after_throw(path), 1);
         let rejections = fixture.shared.execution_stats.arm_unsupported_json(&fixture.shared.symtab);
         assert!(rejections["top"].as_array().unwrap().is_empty());
     }
+}
+
+fn check_query_counts(merge: bool) {
+    let run = |throws: bool| {
+        let mut fixture = Fixture::new(FILTERED, false, false);
+        if !throws {
+            let leaf = fixture.shared.symtab.lookup("zthrow_leaf");
+            let (_, _, body) = fixture.shared.functions.get_mut(&leaf).unwrap();
+            let mut replacement = body.to_vec();
+            replacement[3] = Instr::Exit(ExitCause::MatchFailure, info());
+            *body = Box::leak(replacement.into_boxed_slice());
+        }
+        let mut limits = fixture.limits(merge, &[FILTERED]);
+        limits.filter_match_failures = true;
+        let before = crate::smt::test_query_count();
+        let paths = paths_with_state(fixture.program.clone(), &fixture.shared, 1, limits, Memory::new(), |_| ());
+        let queries = crate::smt::test_query_count() - before;
+        assert_eq!(paths.len(), 1);
+        assert!(matches!(paths[0].value, Val::Bool(true)));
+        assert!(paths[0].exception.is_none());
+        assert_eq!(fixture.writes_after_throw(&paths[0]), 0);
+        assert_eq!(
+            paths[0].records.iter().filter(|record| record.outcome == RegionRecordOutcome::Merged).count(),
+            usize::from(merge)
+        );
+        fixture.shared.execution_stats.print(&fixture.shared);
+        queries
+    };
+    assert_eq!(run(false), 3, "同构 IR 的查询次数");
+    assert_eq!(run(true), 3, "过滤异常的查询次数应与同构 IR 完全一致");
 }
 
 fn check_region(strategy: Strategy) {
@@ -176,7 +203,7 @@ fn check_region(strategy: Strategy) {
         forked.retain(|path| {
             path.exception
                 .as_ref()
-                .is_none_or(|exception| model_exception::filtered_site(&names, exception, &fixture.shared).is_none())
+                .is_none_or(|exception| !model_exception::filtered_exception(&names, exception, &fixture.shared.symtab))
         });
         let merged = paths_with_state(
             fixture.program.clone(),
@@ -195,7 +222,7 @@ fn check_region(strategy: Strategy) {
                 _ => (1, 1),
             }
         );
-        assert!(merged.iter().all(|path| !fixture.after_throw_executed(path)));
+        assert_eq!(merged.iter().map(|path| fixture.writes_after_throw(path)).sum::<usize>(), 0);
         if let Some(path) = merged.first() {
             assert!(path
                 .records
@@ -214,14 +241,10 @@ fn check_region(strategy: Strategy) {
             }
         }
         fixture.shared.execution_stats.print(&fixture.shared);
-        assert_eq!(
-            fixture.shared.execution_stats.merge_json()["filtered_model_exception_arms"],
-            if both { 2 } else { 1 }
-        );
     }
 }
 
-fn check_filtered_arm_feasibility(strategy: Strategy) {
+fn check_nested_throw_with_impossible_arm(strategy: Strategy) {
     let mut fixture = Fixture::new(FILTERED, false, true);
     let throw = fixture.program[1].clone();
     let mut unreachable_throw = throw.clone();
@@ -268,9 +291,6 @@ fn check_filtered_arm_feasibility(strategy: Strategy) {
         .records
         .iter()
         .any(|record| record.branch_pc == 0 && record.outcome == RegionRecordOutcome::Merged));
-    let counts = fixture.shared.execution_stats.filtered_model_exception_sites();
-    assert_eq!(counts.len(), 1, "仅可达异常计入过滤位置：{:?}", counts.keys().collect::<Vec<_>>());
-    assert_eq!(counts["Error_internal_error: \"fixture.sail:19: failed\""].arms, 1);
 }
 
 #[test]
@@ -282,10 +302,12 @@ fn region_filtered_exception_deferred_and_immediate() {
         let deferred = actual.contains(&"--include-ignored".to_string());
         RegionOptions { defer_exit_check: deferred, ..Default::default() }.configure();
         stats::merge_diagnostics::configure("detail").unwrap();
+        check_query_counts(false);
+        check_query_counts(true);
         for strategy in strategies() {
             check_region(strategy);
             if deferred {
-                check_filtered_arm_feasibility(strategy);
+                check_nested_throw_with_impossible_arm(strategy);
             }
         }
         return;
@@ -299,8 +321,7 @@ fn region_filtered_exception_deferred_and_immediate() {
         let output = child.output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "defer={deferred}: {}\n{stderr}", String::from_utf8_lossy(&output.stdout));
-        assert!(stderr.contains("\"kind\":\"filtered_model_exception_arm\""));
-        assert!(stderr.contains("fixture.sail:19: failed"));
-        assert!(stderr.contains("\"kind\":\"filtered_model_exception_summary\""));
+        assert_eq!(stderr.matches("filtered_model_exception_").count(), 0, "{stderr}");
+        assert_eq!(stderr.matches("fixture.sail:19: failed").count(), 0, "{stderr}");
     }
 }
