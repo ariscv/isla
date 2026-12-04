@@ -11,13 +11,14 @@ use isla_lib::ir::SharedState;
 use isla_lib::smt::{Config, Context, Solver};
 use isla_lib::source_loc::SourceLoc;
 use serde_json::{json, Value};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
 pub(super) type Job = (usize, Sample, bool);
 pub(super) type Outcome = (usize, Option<Value>);
 struct ModelExecutor {
     input: crossbeam::channel::Sender<Job>,
-    output: crossbeam::channel::Receiver<Outcome>,
+    output: crossbeam::channel::Receiver<std::thread::Result<Outcome>>,
     pending: usize,
 }
 impl Executor for ModelExecutor {
@@ -31,9 +32,13 @@ impl Executor for ModelExecutor {
         }
     }
     fn drain(&mut self) -> Vec<Outcome> {
-        let mut rows = (0..self.pending).map(|_| self.output.recv().expect("判定线程异常退出")).collect::<Vec<_>>();
+        let mut rows = (0..std::mem::take(&mut self.pending))
+            .map(|_| match self.output.recv().expect("判定线程异常退出") {
+                Ok(row) => row,
+                Err(panic) => resume_unwind(panic),
+            })
+            .collect::<Vec<_>>();
         rows.sort_by_key(|(index, _)| *index);
-        self.pending = 0;
         rows
     }
 }
@@ -259,16 +264,25 @@ pub fn run<B: BV>(
             let paths = &paths;
             let facts = &facts;
             scope.spawn(move || {
-                let mut config = Config::new();
-                config.set_param_value("model", "true");
-                let context = Context::new(config);
-                let mut solvers =
-                    paths.iter().map(|p| Solver::from_checkpoint(&context, p.checkpoint.clone())).collect::<Vec<_>>();
-                ready_tx.send(()).unwrap();
-                for (index, input, certified) in input_rx {
-                    let accepted = classify_input(&input, certified, paths, &mut solvers, facts, shared, target)
-                        .expect("fuzz 判定失败");
-                    output_tx.send((index, accepted)).unwrap();
+                let work = catch_unwind(AssertUnwindSafe(|| {
+                    let mut config = Config::new();
+                    config.set_param_value("model", "true");
+                    let context = Context::new(config);
+                    let mut solvers = paths
+                        .iter()
+                        .map(|p| Solver::from_checkpoint(&context, p.checkpoint.clone()))
+                        .collect::<Vec<_>>();
+                    ready_tx.send(()).unwrap();
+                    for (index, input, certified) in input_rx {
+                        let accepted = classify_input(&input, certified, paths, &mut solvers, facts, shared, target)
+                            .expect("fuzz 判定失败");
+                        if output_tx.send(Ok((index, accepted))).is_err() {
+                            break;
+                        }
+                    }
+                }));
+                if let Err(panic) = work {
+                    let _ = output_tx.send(Err(panic));
                 }
             });
         }
@@ -276,7 +290,10 @@ pub fn run<B: BV>(
         drop(output_tx);
         drop(ready_tx);
         for _ in 0..threads {
-            ready_rx.recv().expect("恢复线程异常退出");
+            crossbeam::channel::select! {
+                recv(ready_rx) -> ready => ready.expect("恢复线程异常退出"),
+                recv(output_rx) -> result => resume_unwind(result.expect("恢复线程异常退出").expect_err("提交前不应产生模型判定结果")),
+            }
         }
         let restore_seconds = restore.elapsed().as_secs_f64();
         cache_timing.replay_seconds = restore_seconds;
@@ -345,10 +362,20 @@ pub(super) fn test_executor_order() {
     executor.submit(vec![(0, sample.clone(), false), (1, sample, false)]);
     assert_eq!(input_rx.recv().unwrap().0, 0);
     assert_eq!(input_rx.recv().unwrap().0, 1);
-    output_tx.send((1, Some(json!({"sample_id":1})))).unwrap();
-    output_tx.send((0, None)).unwrap();
+    output_tx.send(Ok((1, Some(json!({"sample_id":1}))))).unwrap();
+    output_tx.send(Ok((0, None))).unwrap();
     let rows = executor.drain();
     assert_eq!(rows[0].0, 0);
     assert_eq!(rows[1].0, 1);
     assert_eq!(executor.pending, 0);
+
+    // 另一个发送端仍存活时，主线程也必须先清空进行中计数，再报告原始异常。
+    let live_sender = output_tx.clone();
+    executor.submit(vec![(2, super::tests::example_sample(), false)]);
+    assert_eq!(input_rx.recv().unwrap().0, 2);
+    output_tx.send(Err(Box::new("判定夹具异常"))).unwrap();
+    let error = catch_unwind(AssertUnwindSafe(|| executor.drain())).unwrap_err();
+    assert_eq!(*error.downcast::<&str>().unwrap(), "判定夹具异常");
+    assert_eq!(executor.pending, 0);
+    drop(live_sender);
 }

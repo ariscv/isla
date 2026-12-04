@@ -13,20 +13,19 @@ use std::{
     path::PathBuf,
     process::{Command, ExitStatus},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
         Arc,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
-static CANCELLED: AtomicBool = AtomicBool::new(false);
+static CANCELLED: AtomicI32 = AtomicI32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 pub(super) static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 extern "C" fn cancelled(signal: libc::c_int) {
-    assert!(signal == libc::SIGINT || signal == libc::SIGTERM);
-    CANCELLED.store(true, Ordering::SeqCst);
+    let _ = CANCELLED.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
 }
 
 #[derive(Clone, Debug)]
@@ -46,19 +45,27 @@ pub struct Config {
 }
 
 pub(super) fn cancelled_requested() -> bool {
-    CANCELLED.load(Ordering::SeqCst) || isla_lib::executor::program_control::reason().is_some()
+    cancellation_reason().is_some()
+}
+
+fn cancellation_reason() -> Option<&'static str> {
+    isla_lib::executor::program_control::reason().or_else(|| match CANCELLED.load(Ordering::SeqCst) {
+        libc::SIGINT => Some("SIGINT"),
+        libc::SIGTERM => Some("SIGTERM"),
+        _ => None,
+    })
 }
 
 pub(super) struct CampaignCancellation(Vec<(i32, libc::sigaction)>);
 
 impl CampaignCancellation {
-    pub(super) fn is_requested(&self) -> bool {
-        cancelled_requested()
+    pub(super) fn reason(&self) -> Option<&'static str> {
+        cancellation_reason()
     }
 
     pub(super) fn new() -> Self {
         assert!(!ACTIVE.swap(true, Ordering::SeqCst), "一个进程只能管理一场 campaign 的取消信号");
-        CANCELLED.store(false, Ordering::SeqCst);
+        CANCELLED.store(0, Ordering::SeqCst);
         // solve-state 已持有进程信号；共用首次停止原因，不覆盖其处理器。
         if isla_lib::executor::program_control::active() {
             return Self(Vec::new());
@@ -85,7 +92,7 @@ impl Drop for CampaignCancellation {
                 assert_eq!(libc::sigaction(*signal, action, std::ptr::null_mut()), 0);
             }
         }
-        CANCELLED.store(false, Ordering::SeqCst);
+        CANCELLED.store(0, Ordering::SeqCst);
         ACTIVE.store(false, Ordering::SeqCst);
     }
 }
@@ -318,8 +325,8 @@ pub(super) fn run_command(
 }
 
 impl DifftestExecutor {
-    pub(super) fn is_cancelled(&self) -> bool {
-        self.cancellation.is_requested()
+    pub(super) fn stop_reason(&self) -> Option<&'static str> {
+        self.cancellation.reason()
     }
 
     pub fn new(config: Config) -> Self {
@@ -361,7 +368,9 @@ impl DifftestExecutor {
                             }
                             Err(_) => {
                                 stop.store(true, Ordering::SeqCst);
-                                output_tx.send((index, json!({"internal_error":true}))).unwrap();
+                                if output_tx.send((index, json!({"internal_error":true}))).is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -382,9 +391,20 @@ impl Executor for DifftestExecutor {
         }
     }
     fn drain(&mut self) -> Vec<Self::Output> {
-        let mut results = (0..std::mem::take(&mut self.pending))
-            .map(|_| self.output.recv().expect("硬件 worker 异常退出"))
-            .collect::<Vec<_>>();
+        let pending = std::mem::take(&mut self.pending);
+        let mut results = Vec::with_capacity(pending);
+        while results.len() < pending {
+            match self.output.recv_timeout(Duration::from_secs(30)) {
+                Ok(result) => results.push(result),
+                Err(crossbeam::channel::RecvTimeoutError::Timeout) => {
+                    eprintln!(
+                        "[FUZZ_CAMPAIGN_HEARTBEAT] {}",
+                        json!({"phase":"difftest","completed":results.len(),"total":pending})
+                    );
+                }
+                Err(crossbeam::channel::RecvTimeoutError::Disconnected) => panic!("硬件 worker 异常退出"),
+            }
+        }
         assert!(!results.iter().any(|(_, row)| row["internal_error"] == true), "硬件 worker 内部不变量违反");
         results.sort_by_key(|r| r.0);
         results
@@ -474,6 +494,7 @@ else:
         unsafe {
             libc::raise(libc::SIGTERM);
         }
+        assert_eq!(executor.stop_reason(), Some("SIGTERM"));
         assert_eq!(executor.drain()[0].1["bucket"], "cancelled");
         drop(executor);
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "取消后不能遗留子进程或僵尸进程");

@@ -25,6 +25,8 @@ pub(super) fn difftest_observation(raw: &Value) -> Value {
             "emu_path",
             "nemu_path",
             "elf_sha256",
+            "command",
+            "log",
         ]
         .into_iter()
         .map(|field| (field.into(), raw[field].clone()))

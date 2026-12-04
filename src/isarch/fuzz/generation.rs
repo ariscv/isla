@@ -10,6 +10,7 @@ use isla_lib::{
 use rand_chacha::ChaCha8Rng;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
 pub(super) struct Job {
     pub target_index: usize,
@@ -22,12 +23,13 @@ pub(super) fn owner(target: usize, threads: usize) -> usize {
 }
 pub(super) struct GenerationPool {
     inputs: Vec<crossbeam::channel::Sender<Job>>,
-    output: crossbeam::channel::Receiver<(u64, Sample, Value)>,
+    output: crossbeam::channel::Receiver<std::thread::Result<Generated>>,
     pending: usize,
 }
+type Generated = (u64, Option<(Sample, Value)>);
 impl Executor for GenerationPool {
     type Input = Job;
-    type Output = (u64, Sample, Value);
+    type Output = Generated;
     fn submit(&mut self, batch: Vec<Job>) {
         assert_eq!(self.pending, 0, "上一批生成尚未完成");
         self.pending = batch.len();
@@ -36,9 +38,13 @@ impl Executor for GenerationPool {
         }
     }
     fn drain(&mut self) -> Vec<Self::Output> {
-        let mut result = (0..self.pending).map(|_| self.output.recv().expect("生成线程退出")).collect::<Vec<_>>();
-        result.sort_by_key(|(id, _, _)| *id);
-        self.pending = 0;
+        let mut result = (0..std::mem::take(&mut self.pending))
+            .map(|_| match self.output.recv().expect("生成线程退出") {
+                Ok(result) => result,
+                Err(panic) => resume_unwind(panic),
+            })
+            .collect::<Vec<_>>();
+        result.sort_by_key(|(id, _)| *id);
         result
     }
 }
@@ -59,27 +65,35 @@ impl GenerationPool {
                 inputs.push(input_tx);
                 let output_tx = output_tx.clone();
                 scope.spawn(move || {
-                    let mut config = Config::new();
-                    config.set_param_value("model", "true");
-                    let context = Context::new(config);
-                    let mut mutators = BTreeMap::new();
-                    for mut job in input_rx {
-                        let signature = job.parent.path_signature;
-                        let mutator = mutators.entry(signature).or_insert_with(|| {
-                            SolverMutator::new(
-                                paths.iter().find(|p| p.signature == signature).unwrap(),
-                                &context,
-                                shared,
-                                target,
-                            )
-                        });
-                        let sample = mutator
-                            .try_mutate(&job.parent, &job.record, &mut job.rng)
-                            .expect("预约目标类的可变空间已耗尽");
-                        job.record["ppn_overflow_retained_for_class"] =
-                            json!(*mutator.ppn_overflow_retained_for_class.borrow());
-                        job.record["changes"] = json!(*mutator.changes.borrow());
-                        output_tx.send((sample.sample_id, sample, job.record)).unwrap();
+                    let work = catch_unwind(AssertUnwindSafe(|| {
+                        let mut config = Config::new();
+                        config.set_param_value("model", "true");
+                        let context = Context::new(config);
+                        let mut mutators = BTreeMap::new();
+                        for mut job in input_rx {
+                            let signature = job.parent.path_signature;
+                            let mutator = mutators.entry(signature).or_insert_with(|| {
+                                SolverMutator::new(
+                                    paths.iter().find(|p| p.signature == signature).unwrap(),
+                                    &context,
+                                    shared,
+                                    target,
+                                )
+                            });
+                            let id = job.record["sample_id"].as_u64().unwrap();
+                            let result = mutator.try_mutate(&job.parent, &job.record, &mut job.rng).map(|sample| {
+                                job.record["ppn_overflow_retained_for_class"] =
+                                    json!(*mutator.ppn_overflow_retained_for_class.borrow());
+                                job.record["changes"] = json!(*mutator.changes.borrow());
+                                (sample, job.record)
+                            });
+                            if output_tx.send(Ok((id, result))).is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                    if let Err(panic) = work {
+                        let _ = output_tx.send(Err(panic));
                     }
                 });
             }
@@ -103,11 +117,11 @@ pub(super) fn test_executor_order() {
         rng: super::random_stream(0, "测试", 0),
     }]);
     assert!(input_rx.recv().is_ok());
-    output_tx.send((3, sample.clone(), json!({}))).unwrap();
+    output_tx.send(Ok((3, Some((sample.clone(), json!({})))))).unwrap();
     assert_eq!(pool.drain()[0].0, 3);
     pool.pending = 2;
-    output_tx.send((9, sample.clone(), json!({}))).unwrap();
-    output_tx.send((1, sample, json!({}))).unwrap();
+    output_tx.send(Ok((9, Some((sample, json!({})))))).unwrap();
+    output_tx.send(Ok((1, None))).unwrap();
     assert_eq!(pool.drain().iter().map(|r| r.0).collect::<Vec<_>>(), vec![1, 9]);
     assert_eq!(pool.pending, 0);
 }

@@ -185,7 +185,7 @@ pub(super) fn run<B: BV>(
         let guided_budget =
             options.budget.map(|budget| budget - ((budget as u128 * options.control_percent as u128) / 100) as usize);
         let mut attempts = 0;
-        let exhausted = 0;
+        let mut exhausted = 0;
         let mut generate_seconds = 0.0;
         let mut fast_seconds = 0.0;
         let mut certify_seconds = 0.0;
@@ -193,8 +193,7 @@ pub(super) fn run<B: BV>(
         let mut observations = Vec::new();
         let mut batch_scores = Vec::new();
         let mut corpus_added = Vec::new();
-        let model_cancellation =
-            (options.budget.is_none() && options.difftest.is_none()).then(super::difftest::CampaignCancellation::new);
+        let model_cancellation = options.difftest.is_none().then(super::difftest::CampaignCancellation::new);
         let mut hardware = options.difftest.clone().map(super::difftest::DifftestExecutor::new);
         let oracle = super::oracle::ThreeWayOracle;
         let mut hardware_results = hardware
@@ -210,21 +209,30 @@ pub(super) fn run<B: BV>(
         let mut filtered = 0usize;
         let mut duplicate_unknown = 0usize;
         let mut hardware_seconds = 0.0;
-        let cancelled = |hardware: &Option<super::difftest::DifftestExecutor>| {
-            isla_lib::executor::program_control::reason().is_some()
-                || model_cancellation.as_ref().is_some_and(super::difftest::CampaignCancellation::is_requested)
-                || hardware.as_ref().is_some_and(super::difftest::DifftestExecutor::is_cancelled)
-        };
-        while !cancelled(&hardware) {
+        let mut candidates_exhausted = false;
+        let (stop_reason, stop_signal) = loop {
+            let cancellation = model_cancellation
+                .as_ref()
+                .and_then(super::difftest::CampaignCancellation::reason)
+                .or_else(|| hardware.as_ref().and_then(super::difftest::DifftestExecutor::stop_reason));
+            match cancellation {
+                Some("program-timeout") => break ("program-timeout", None),
+                Some(signal) => break ("signal", Some(signal)),
+                None => (),
+            }
+            if candidates_exhausted {
+                break ("candidates-exhausted", None);
+            }
             let batch = if options.feedback {
                 weighted.next_batch(options.batch_size)
             } else {
                 scheduler.next_batch(options.batch_size)
             };
             if batch.is_empty() {
-                break;
+                break ("budget-exhausted", None);
             }
             let begin = samples.len();
+            let scheduled_begin = if options.feedback { weighted.position } else { scheduler.position };
             let mut pending_hits = hits.clone();
             let mut pending_selections = entries
                 .iter()
@@ -235,11 +243,15 @@ pub(super) fn run<B: BV>(
             let mut jobs = Vec::new();
             let mut completed = Vec::new();
             for (offset, parent_index) in batch.iter().enumerate() {
-                let id = (begin + offset) as u64;
+                let id = (scheduled_begin + offset) as u64;
                 let mut rng = random_stream(options.random_seed, &options.scenario, id);
                 let is_control = guided_budget
                     .map_or(id % 100 >= (100 - options.control_percent) as u64, |guided| id >= guided as u64);
                 if is_control {
+                    if controls.is_empty() {
+                        exhausted += 1;
+                        continue;
+                    }
                     let index = (rng.next_u64() % controls.len() as u64) as usize;
                     let mut sample = controls[index].clone();
                     sample.sample_id = id;
@@ -325,14 +337,25 @@ pub(super) fn run<B: BV>(
                 jobs.push(Job { target_index, parent: parent.clone(), record, rng });
             }
             generator.submit(jobs);
-            completed.extend(generator.drain());
+            for (id, generated) in generator.drain() {
+                match generated {
+                    Some((sample, record)) => completed.push((id, sample, record)),
+                    None => exhausted += 1,
+                }
+            }
+            generate_seconds += generate_start.elapsed().as_secs_f64();
+            if completed.is_empty() {
+                candidates_exhausted = true;
+                continue;
+            }
             completed.sort_by_key(|(id, _, _)| *id);
-            for (offset, (id, sample, record)) in completed.into_iter().enumerate() {
-                assert_eq!(id as usize, begin + offset);
+            for (offset, (_, mut sample, mut record)) in completed.into_iter().enumerate() {
+                let id = (begin + offset) as u64;
+                sample.sample_id = id;
+                record["sample_id"] = json!(id);
                 samples.push(sample);
                 records.push(record);
             }
-            generate_seconds += generate_start.elapsed().as_secs_f64();
             let fast_start = Instant::now();
             let mut rows = super::classifier::classify(executor, &samples[begin..], false, options.batch_size);
             fast_seconds += fast_start.elapsed().as_secs_f64();
@@ -502,7 +525,13 @@ pub(super) fn run<B: BV>(
                 "[FUZZ_CAMPAIGN] {}",
                 json!({"mutants":samples.len(),"budget":options.budget,"attempts":attempts,"exhausted":exhausted,"seconds":started.elapsed().as_secs_f64()})
             );
-        }
+        };
+        let cancelled = stop_reason == "signal" || stop_reason == "program-timeout";
+        eprintln!(
+            "[FUZZ_CAMPAIGN_STOP] {}",
+            json!({"reason":stop_reason,"signal":stop_signal,"mutants":samples.len(),
+            "budget":options.budget,"attempts":attempts,"exhausted":exhausted,"seconds":started.elapsed().as_secs_f64()})
+        );
         super::io::write_json(
             &options.output.join("ppn-preference-summary.json"),
             &json!({"enabled":options.avoid_known_ppn_overflow,"guided_requests":attempts,"retained_for_class":records.iter().filter(|r| r["ppn_overflow_retained_for_class"] == true).count()}),
@@ -513,7 +542,11 @@ pub(super) fn run<B: BV>(
             samples,
             records,
             judged,
-            json!({"campaign_seconds":started.elapsed().as_secs_f64(),"generate_seconds":generate_seconds,"fast_seconds":fast_seconds,"hardware_seconds":hardware_seconds,"certify_seconds":certify_seconds,"solver_attempts":attempts,"exhausted_requests":exhausted,"certified":certifications.len(),"corpus_added":corpus_added.len(),"cancelled":cancelled(&hardware)}),
+            json!({"campaign_seconds":started.elapsed().as_secs_f64(),"generate_seconds":generate_seconds,"fast_seconds":fast_seconds,"hardware_seconds":hardware_seconds,"certify_seconds":certify_seconds,"solver_attempts":attempts,"exhausted_requests":exhausted,"certified":certifications.len(),"corpus_added":corpus_added.len(),"cancelled":cancelled,"stop_reason":stop_reason,"stop_signal":stop_signal}),
         )
     })
 }
+
+#[cfg(test)]
+#[path = "campaign/tests.rs"]
+mod tests;
