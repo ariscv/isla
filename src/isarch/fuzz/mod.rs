@@ -46,9 +46,19 @@ impl Session {
             .corpus
             .as_ref()
             .map(|path| -> Result<Vec<Sample>, String> {
-                let corpus = SampleChecker::load(path, None)?.samples;
+                let corpus = SampleChecker::load(path, None)
+                    .map_err(|error| corpus::incompatible(format!("{}：{error}", path.display())))?
+                    .samples;
                 if corpus.is_empty() {
-                    return Err("corpus 不得为空".into());
+                    return Err(corpus::incompatible(format!("{} 没有语料条目", path.display())));
+                }
+                for sample in &corpus {
+                    if sample.pre_memory.iter().chain(&sample.post_memory).any(|cell| cell.bytes != 1) {
+                        return Err(corpus::incompatible(format!(
+                            "样本 {} 的内存单元必须按字节记录",
+                            sample.sample_id
+                        )));
+                    }
                 }
                 Ok(corpus)
             })

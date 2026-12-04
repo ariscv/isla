@@ -237,8 +237,14 @@ fn reconfirm_rejects_changed_path_state_and_rank() {
     let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/reconfirm");
     std::fs::create_dir_all(&output).unwrap();
     let row = json!({"path_signature":123,"guard_vector":"0","guard_unique":true,"post_unique":true,"sample":sample});
-    super::corpus::Directory::reconfirm("场景", &[sample.clone()], &[Some(row.clone())], &output);
-    for field in ["path_signature", "result", "class_id", "terminal"] {
+    super::corpus::Directory::reconfirm("场景", &[sample.clone()], &[Some(row.clone())], &output).unwrap();
+    for (field, expected) in [
+        ("path_signature", "样本 10 的路径签名改变"),
+        ("result", "样本 10 的 result 改变"),
+        ("class_id", "样本 10 的类号为 1，当前规范守卫排序为 0"),
+        ("terminal", "样本 10 的 terminal 改变"),
+        ("unaccepted", "样本 10 未被任何路径接纳"),
+    ] {
         let mut changed = row.clone();
         let mut parent = sample.clone();
         match field {
@@ -246,16 +252,82 @@ fn reconfirm_rejects_changed_path_state_and_rank() {
             "result" => changed["sample"]["result"] = json!({"bool":false}),
             "class_id" => parent.class_id = Some(1),
             "terminal" => changed["sample"]["terminal"] = json!({"SailException":{"throw_location":"fixture:42"}}),
+            "unaccepted" => (),
             _ => unreachable!(),
         }
-        assert!(std::panic::catch_unwind(|| super::corpus::Directory::reconfirm(
+        let error = super::corpus::Directory::reconfirm(
             "场景",
             &[parent],
-            &[Some(changed)],
-            &output
-        ))
-        .is_err());
+            &[(field != "unaccepted").then_some(changed)],
+            &output,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error, format!("语料与当前 IR 不兼容，请使用当前 IR 重新导出 corpus：{expected}"));
     }
+}
+
+#[test]
+fn corpus_rejects_changed_pma_count_and_record_fields() {
+    use isla_lib::{
+        bitvector::b64::B64,
+        ir::{SharedState, Symtab, Val},
+    };
+    use std::collections::BTreeMap;
+    let mut symtab = Symtab::new();
+    let field_name = isla_lib::zencode::encode("readable");
+    let field = symtab.intern(&field_name);
+    let shared = SharedState::<B64>::empty(symtab);
+    let pre = BTreeMap::from([(
+        "pma_regions".into(),
+        Val::List(vec![Val::Struct([(field, Val::Bool(true))].into_iter().collect())]),
+    )]);
+    let mut sample = example_sample();
+    for (value, expected) in [
+        (None, "样本 10 的 pre_registers.pma_regions 应有 1 项，实际为 缺失或格式错误"),
+        (Some(json!({"list":[]})), "样本 10 的 pre_registers.pma_regions 应有 1 项，实际为 0"),
+        (
+            Some(json!({"list":[{"struct":{"old_name":{"bool":true}}}]})),
+            "样本 10 的 pre_registers.pma_regions 结构与当前 IR 不同",
+        ),
+    ] {
+        sample.pre_registers = value.map(|value| BTreeMap::from([("pma_regions".into(), value)])).unwrap_or_default();
+        assert_eq!(
+            super::corpus::validate_input(&sample, &pre, &shared),
+            Err(format!("语料与当前 IR 不兼容，请使用当前 IR 重新导出 corpus：{expected}"))
+        );
+    }
+    sample.pre_registers.insert("pma_regions".into(), json!({"list":[{"struct":{"readable":{"bool":true}}}]}));
+    assert_eq!(super::corpus::validate_input(&sample, &pre, &shared), Ok(()));
+}
+
+#[test]
+fn session_rejects_old_corpus_missing_isa_state() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/old-corpus");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("initial-corpus.jsonl");
+    let mut row = serde_json::to_value(example_sample()).unwrap();
+    row.as_object_mut().unwrap().remove("isa_state");
+    io::write_lines(&path, &[row]);
+    let options = Options {
+        mode: Mode::Campaign,
+        scenario: "场景".into(),
+        corpus: Some(path),
+        inputs: None,
+        mutations: None,
+        output: root.join("run"),
+        random_seed: 0,
+        batch_size: 1,
+        budget: Some(1),
+        control_percent: 0,
+        certify_all: false,
+        avoid_known_ppn_overflow: false,
+        feedback: true,
+        difftest: None,
+    };
+    let error = Session::new(&options).err().unwrap();
+    assert_eq!(error.split_once('：').unwrap().0, "语料与当前 IR 不兼容，请使用当前 IR 重新导出 corpus");
+    assert!(!options.output.exists());
 }
 
 #[test]

@@ -1809,7 +1809,8 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                 cache,
                 execution_limits,
                 samples.witness_randomization_seed,
-            );
+            )
+            .map_err(|error| ExecError::Type(error, SourceLoc::unknown()))?;
         } else if let Some(checker) = samples.resident.as_ref().filter(|_| proceed) {
             super::resident::run(
                 paths,
@@ -3258,7 +3259,8 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
             cache,
             execution_limits,
             samples.witness_randomization_seed,
-        );
+        )
+        .map_err(|error| ExecError::Type(error, SourceLoc::unknown()))?;
     } else if samples.path_cache.write.is_some() {
         let mut paths = resident_paths.into_inner().unwrap();
         paths.sort_by_key(|p| p.signature);
