@@ -227,6 +227,7 @@ fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool)
                     std::fs::File::open(directory.join("result.json")).expect("worker 缺少 result.json"),
                 )
                 .expect("worker 结果 JSON 损坏");
+                normalize_legacy_python_mismatch(&mut value);
                 assert_eq!(value["sample_id"], sample.sample_id);
                 if value["log"].is_string() {
                     // Python 在读取整个合并日志并完成分类后才发布 result.json。
@@ -261,6 +262,28 @@ fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool)
     }
     io::write_json(&directory.join("result.json"), &result);
     result
+}
+
+pub(super) fn normalize_legacy_python_mismatch(result: &mut Value) {
+    let Some(mismatch) = result.get_mut("mismatch") else {
+        return;
+    };
+    let mismatch = mismatch.as_object_mut().expect("Python 结果的 mismatch 必须是对象");
+    if mismatch.contains_key("category") {
+        return;
+    }
+    let rule =
+        mismatch.get("rule_id").and_then(Value::as_str).or_else(|| mismatch.get("known_rule").and_then(Value::as_str));
+    let (category, policy) = match rule {
+        None => ("unknown", None),
+        Some("R-XS-001" | "xs_leaf_ppn_af_over_permission_pf") => ("known_bug", Some("filter")),
+        Some("R-DIFF-001" | FAULT_PRIORITY_RULE) => ("allowed_mismatch", None),
+        Some(rule) => panic!("Python 备份后端返回未登记规则：{rule}"),
+    };
+    mismatch.insert("category".into(), json!(category));
+    if let Some(policy) = policy {
+        mismatch.insert("policy".into(), json!(policy));
+    }
 }
 
 pub(super) fn failure_result(sample_id: u64, bucket: &str, reason: String) -> Value {

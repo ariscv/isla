@@ -5,6 +5,22 @@ use crate::isarch::fuzz::testcase::{self, EntryMode, Platform};
 use std::collections::BTreeMap;
 
 #[test]
+fn python_legacy_rule_results_gain_current_mismatch_categories() {
+    for (known_rule, category, policy) in [
+        ("xs_leaf_ppn_af_over_permission_pf", "known_bug", Some("filter")),
+        (super::FAULT_PRIORITY_RULE, "allowed_mismatch", None),
+    ] {
+        let mut result = json!({"mismatch":{"filtered":true,"known_rule":known_rule}});
+        super::normalize_legacy_python_mismatch(&mut result);
+        assert_eq!(result["mismatch"]["category"], category);
+        assert_eq!(result["mismatch"]["policy"].as_str(), policy);
+    }
+    let mut agree = json!({"agree":true});
+    super::normalize_legacy_python_mismatch(&mut agree);
+    assert_eq!(agree, json!({"agree":true}));
+}
+
+#[test]
 fn historical_classification_and_three_way_match_frozen_results() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures");
     let manifest: Vec<Value> =

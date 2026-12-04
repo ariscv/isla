@@ -10,17 +10,39 @@ fn feedback_tracks_actual_class_buckets_and_only_unknown_signatures_are_novel() 
     assert!(feedback.is_novel(&feature));
     feedback.observe(0, &feature);
     assert!(!feedback.is_novel(&feature));
-    feature.mismatch =
-        Some(json!({"fields":["cause"],"phase":"execute","filtered":true,"rule_id":"R-XS-001","infrastructure":false}));
+    feature.mismatch = Some(
+        json!({"fields":["cause"],"phase":"execute","filtered":true,"rule_id":"R-XS-001","infrastructure":false,"mismatch_category":"known_bug"}),
+    );
     assert!(!feedback.is_novel(&feature));
     feedback.observe(1, &feature);
     feature.mismatch.as_mut().unwrap()["filtered"] = json!(false);
     feature.mismatch.as_mut().unwrap()["rule_id"] = Value::Null;
+    feature.mismatch.as_mut().unwrap()["mismatch_category"] = json!("unknown");
     assert!(feedback.is_novel(&feature));
     feedback.observe(2, &feature);
     assert!(!feedback.is_novel(&feature));
     feature.identity.guard_vector = "1".into();
     assert!(feedback.is_novel(&feature));
+}
+
+#[test]
+fn feedback_known_bug_guide_or_seed_does_not_occupy_unknown_signature() {
+    use super::feedback::{CoverageFeedback, Feature};
+    let mut feedback = CoverageFeedback::default();
+    let mut known = Feature::example("0", "");
+    known.mismatch = Some(json!({
+        "fields":["cause"],"phase":"execute","filtered":false,"duplicate":false,"infrastructure":false,
+        "mismatch_category":"known_bug","known_bug_policy":"guide"
+    }));
+    feedback.observe(0, &known);
+    assert_eq!(feedback.summary()["unknown_signatures"], 0);
+
+    let mut unknown = known;
+    unknown.mismatch.as_mut().unwrap()["mismatch_category"] = json!("unknown");
+    unknown.mismatch.as_mut().unwrap()["known_bug_policy"] = Value::Null;
+    assert!(feedback.is_novel(&unknown), "已知缺陷不能阻止同签名的未知分歧入池");
+    feedback.observe(1, &unknown);
+    assert_eq!(feedback.summary()["unknown_signatures"], 1);
 }
 
 #[test]

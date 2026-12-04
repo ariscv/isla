@@ -213,6 +213,17 @@ impl Options {
                         Some("python") => DifftestBackend::Python,
                         Some(_) => return Err("--difftest-backend 必须为 rust 或 python".into()),
                     };
+                    if backend == DifftestBackend::Python {
+                        if matches.opt_present("difftest-allowed-mismatches")
+                            || known_bugs.is_some()
+                            || known_mismatches.is_some()
+                        {
+                            return Err("Python 备份后端不支持外部差分表".into());
+                        }
+                        if known_bug_policy != KnownBugPolicy::Filter {
+                            return Err("Python 备份后端只支持 --fuzz-known-bug-policy filter".into());
+                        }
+                    }
                     let host = match matches.opt_str("difftest-host").as_deref() {
                         None | Some("local") => EmuHost::Local,
                         Some("scheduler") => {
@@ -487,6 +498,22 @@ mod cache_fuzz_tests {
         ])
         .unwrap_err();
         assert!(error.contains("不得同时使用"), "{error}");
+    }
+
+    #[test]
+    fn python_backend_rejects_external_tables_and_nondefault_known_bug_policy() {
+        for extra in [
+            vec!["--difftest-allowed-mismatches", "allowed.json"],
+            vec!["--difftest-known-bugs", "known.json"],
+            vec!["--difftest-known-mismatches", "legacy.json"],
+            vec!["--fuzz-known-bug-policy", "guide"],
+            vec!["--fuzz-known-bug-policy", "seed"],
+        ] {
+            let mut args = vec!["--difftest-backend", "python"];
+            args.extend(extra);
+            let error = parse_local_difftest(&args).unwrap_err();
+            assert!(error.contains("Python 备份后端"), "{error}");
+        }
     }
 
     #[test]

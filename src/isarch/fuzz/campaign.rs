@@ -108,6 +108,19 @@ struct CorpusEntry {
     selections: usize,
 }
 
+fn select_corpus_entry(entries: &[CorpusEntry], coverage: Option<&CoverageFeedback>) -> usize {
+    match coverage {
+        Some(coverage) => (0..entries.len())
+            .min_by(|a, b| {
+                ((entries[*a].selections + 1) as f64 / coverage.score(&entries[*a].feature))
+                    .total_cmp(&((entries[*b].selections + 1) as f64 / coverage.score(&entries[*b].feature)))
+                    .then(a.cmp(b))
+            })
+            .unwrap(),
+        None => (0..entries.len()).min_by_key(|index| entries[*index].selections).unwrap(),
+    }
+}
+
 pub fn neighbors(parent: &ClassIdentity, classes: &[ClassIdentity], hits: &[usize]) -> Vec<usize> {
     assert_eq!(classes.len(), hits.len());
     let mut candidates = classes
@@ -165,6 +178,26 @@ struct DifftestResults {
 }
 
 impl DifftestResults {
+    fn record_finding(&mut self, finding: &Value) {
+        match finding["mismatch_category"].as_str().expect("三方判定缺少差分分类") {
+            "allowed_mismatch" => self.allowed_mismatches += 1,
+            "known_bug" => self.known_bugs += 1,
+            "unknown" => (),
+            category => panic!("未知差分分类：{category}"),
+        }
+        if let Some(rule_id) = finding["rule_id"].as_str() {
+            *self.rules.entry(rule_id.into()).or_default() += 1;
+        }
+        if finding["filtered"] == true {
+            self.filtered += 1;
+        } else if finding["mismatch_category"] == "unknown" && finding["duplicate"] == true {
+            self.duplicate_unknown += 1;
+        }
+        if finding["infrastructure"] == true {
+            self.infrastructure += 1;
+        }
+    }
+
     fn write_summary(&self, output: &Path) {
         let mismatches = self.findings.len() - self.infrastructure;
         super::io::write_json(
@@ -320,23 +353,7 @@ impl Results<'_> {
                     }
                     observed["classification"] = finding["classification"].clone();
                     observed["duplicate_of"] = finding["duplicate_of"].clone();
-                    match finding["mismatch_category"].as_str().expect("三方判定缺少差分分类") {
-                        "allowed_mismatch" => result.allowed_mismatches += 1,
-                        "known_bug" => result.known_bugs += 1,
-                        "unknown" => (),
-                        category => panic!("未知差分分类：{category}"),
-                    }
-                    if finding["filtered"] == true {
-                        result.filtered += 1;
-                        if let Some(rule_id) = finding["rule_id"].as_str() {
-                            *result.rules.entry(rule_id.into()).or_default() += 1;
-                        }
-                    } else if finding["mismatch_category"] == "unknown" && finding["duplicate"] == true {
-                        result.duplicate_unknown += 1;
-                    }
-                    if finding["infrastructure"] == true {
-                        result.infrastructure += 1;
-                    }
+                    result.record_finding(&finding);
                     feature.mismatch = Some(finding.clone());
                     self.log_feedback.on_mismatch(index as u64, &finding);
                     result.findings.push(finding);
@@ -536,19 +553,7 @@ pub(super) fn run<B: BV>(
                     let parent_identity = &classes[parent_index];
                     let Schedule { entries, coverage, hits, weighted, .. } = &mut *state;
                     let entries = &mut entries[parent_index];
-                    let entry_index = if options.feedback {
-                        (0..entries.len())
-                            .min_by(|a, b| {
-                                ((entries[*a].selections + 1) as f64 / coverage.score(&entries[*a].feature))
-                                    .total_cmp(
-                                        &((entries[*b].selections + 1) as f64 / coverage.score(&entries[*b].feature)),
-                                    )
-                                    .then(a.cmp(b))
-                            })
-                            .unwrap()
-                    } else {
-                        0
-                    };
+                    let entry_index = select_corpus_entry(entries, options.feedback.then_some(&*coverage));
                     entries[entry_index].selections += 1;
                     let entry = &entries[entry_index];
                     let parent = &entry.sample;

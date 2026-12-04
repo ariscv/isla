@@ -72,7 +72,10 @@ impl Feedback for CoverageFeedback {
             && self.classes.get(&feature.identity).is_none_or(|state| !feature.buckets.is_subset(&state.buckets));
         new_bucket
             || feature.signature().is_some_and(|key| {
-                feature.mismatch.as_ref().unwrap()["filtered"] == false && !self.unknown_signatures.contains(&key)
+                let mismatch = feature.mismatch.as_ref().unwrap();
+                mismatch["filtered"] == false
+                    && mismatch["mismatch_category"] == "unknown"
+                    && !self.unknown_signatures.contains(&key)
             })
     }
     fn observe(&mut self, sample_id: u64, feature: &Feature) {
@@ -87,9 +90,10 @@ impl Feedback for CoverageFeedback {
         }
         if let Some(key) = feature.signature().filter(|_| feature.mismatch.as_ref().unwrap()["duplicate"] != true) {
             self.signatures.insert(key.clone());
-            if feature.mismatch.as_ref().unwrap()["filtered"] == true {
+            let mismatch = feature.mismatch.as_ref().unwrap();
+            if mismatch["filtered"] == true {
                 state.known += 1;
-            } else {
+            } else if mismatch["mismatch_category"] == "unknown" {
                 state.unknown += 1;
                 self.unknown_signatures.insert(key);
             }

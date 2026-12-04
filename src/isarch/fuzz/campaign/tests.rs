@@ -135,6 +135,38 @@ fn root_cause_groups_merge_distinct_pte_keys() {
     assert_eq!(summary["root_cause_groups"][0]["count"], 2);
 }
 
+#[test]
+fn no_feedback_rotates_among_entries_in_the_same_class() {
+    let sample = super::super::tests::example_sample();
+    let entries = [2, 0, 0]
+        .into_iter()
+        .enumerate()
+        .map(|(index, selections)| CorpusEntry {
+            sample: sample.clone(),
+            feature: Feature::example("0", ""),
+            input_id: format!("entry:{index}"),
+            selections,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(select_corpus_entry(&entries, None), 1);
+    let mut entries = entries;
+    entries[1].selections += 1;
+    assert_eq!(select_corpus_entry(&entries, None), 2);
+}
+
+#[test]
+fn rule_counts_include_known_bug_under_all_policies() {
+    let mut results = DifftestResults::default();
+    for (policy, filtered) in [("filter", true), ("guide", false), ("seed", false)] {
+        results.record_finding(&json!({
+            "mismatch_category":"known_bug","known_bug_policy":policy,"filtered":filtered,
+            "duplicate":false,"infrastructure":false,"rule_id":"R-XS-001"
+        }));
+    }
+    assert_eq!(results.rules["R-XS-001"], 3);
+    assert_eq!(results.filtered, 1);
+}
+
 struct TestModel<'a> {
     rows: Vec<super::super::classifier::Outcome>,
     result: Value,
@@ -345,7 +377,14 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
     assert_eq!(feedback["mode"], "coverage");
     assert_eq!(feedback["initial"]["class_value_buckets"], 42);
     assert_eq!(feedback["initial"]["classes"][0]["potential"], 213);
-    assert_eq!(feedback["final"]["corpus_added"], usize::from(cancel.is_none()));
+    let expected_corpus_added = if cancel.is_some() {
+        0
+    } else if known_bug_policy == KnownBugPolicy::Seed {
+        2
+    } else {
+        1
+    };
+    assert_eq!(feedback["final"]["corpus_added"], expected_corpus_added);
     assert_eq!(std::fs::read_dir(output.join("difftest")).unwrap().count(), executed);
     for row in &rows {
         let id = row["sample_id"].as_u64().unwrap() as usize;
@@ -387,9 +426,10 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         assert_eq!(summary["known_bugs"], 1);
         assert_eq!(summary["allowed_mismatches"], 0);
         assert_eq!(summary["new_disagreements"], 1);
-        assert_eq!(lines(&output.join("corpus-added.jsonl")).len(), 1);
+        assert_eq!(lines(&output.join("corpus-added.jsonl")).len(), expected_corpus_added);
         if known_bug_policy == KnownBugPolicy::Seed {
             assert_eq!(lines(&output.join("corpus-added.jsonl"))[0]["input_id"], "mutant:1");
+            assert_eq!(lines(&output.join("corpus-added.jsonl"))[1]["input_id"], "mutant:2");
         }
     }
     drop(control);
