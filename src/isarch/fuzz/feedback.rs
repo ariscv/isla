@@ -1,10 +1,16 @@
 //! 实际类的字段桶、不一致签名及批次评分；不把已知规则当成整类过滤器。
-use super::{corpus::ClassIdentity, io, Feedback};
+use super::corpus::ClassIdentity;
+use super::testcase::{
+    memory_cause, pte_ppn,
+    sample::{bits, instruction, is_canonical, memory, pte_address, read_word},
+    Access, PagingIsa,
+};
+use super::Feedback;
+use crate::isarch::target::RiscvPte;
 use isla_lib::executor::samples::Sample;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Feature {
@@ -115,34 +121,130 @@ impl CoverageFeedback {
     }
 }
 
-pub fn extract(samples: &[Sample], identities: &[ClassIdentity], output: &Path) -> Vec<Feature> {
-    assert_eq!(samples.len(), identities.len());
-    let input = output.join("feature-input.jsonl");
-    let result = output.join("feature-output.json");
-    io::write_lines(&input, samples);
-    let mut command = std::process::Command::new("python3");
-    super::options::configure_paging_tools(&mut command);
-    let status = command
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/fuzz/value_features.py"))
-        .arg(&input)
-        .arg(&result)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .status()
-        .expect("无法启动字段桶解码器");
-    assert!(status.success(), "字段桶提取失败");
-    let rows: Vec<Value> = serde_json::from_reader(std::fs::File::open(&result).unwrap()).unwrap();
-    assert_eq!(rows.len(), samples.len());
-    let features = rows
-        .into_iter()
-        .zip(identities)
-        .map(|(row, key)| Feature {
-            identity: key.clone(),
-            buckets: serde_json::from_value(row["buckets"].clone()).unwrap(),
-            potential: row["potential"].as_u64().unwrap() as usize,
-            mismatch: None,
-        })
-        .collect();
-    std::fs::remove_file(input).unwrap();
-    std::fs::remove_file(result).unwrap();
-    features
+pub fn extract(sample: &Sample, identity: &ClassIdentity) -> Feature {
+    // 沿用旧字段桶的标准分页配置，PBMTE 与 Svrsw60t59b 均关闭。
+    const ISA: PagingIsa = PagingIsa {
+        standard_paging: true,
+        svrsw60t59b: false,
+        nonleaf_reserved: None,
+        svnapot: None,
+        svpbmt: None,
+        svadu: false,
+    };
+    const FIELDS: [(&str, u32, u32); 13] = [
+        ("V", 0, 1),
+        ("R", 1, 1),
+        ("W", 2, 1),
+        ("X", 3, 1),
+        ("U", 4, 1),
+        ("G", 5, 1),
+        ("A", 6, 1),
+        ("D", 7, 1),
+        ("RSW", 8, 2),
+        ("reserved", 54, 5),
+        ("RSW_60t59b", 59, 2),
+        ("PBMT", 61, 2),
+        ("N", 63, 1),
+    ];
+    let mut feature = Feature { identity: identity.clone(), buckets: BTreeSet::new(), potential: 0, mismatch: None };
+    let pre = &sample.pre_registers;
+    let instruction = instruction(sample).unwrap();
+    let va = instruction.effective_address(pre).unwrap();
+    let satp = bits(&pre["satp"], 64).unwrap();
+    let levels = match satp >> 60 {
+        0 => 0,
+        8 => 3,
+        9 => 4,
+        10 => 5,
+        mode => panic!("不支持的 satp.MODE：{mode}"),
+    };
+    let status = bits(&pre["mstatus"]["struct"]["bits"], 64).unwrap();
+    let machine = if status & (1 << 17) != 0 {
+        match (status >> 11) & 3 {
+            0 | 1 => false,
+            3 => true,
+            _ => panic!("mstatus.MPP 为保留值"),
+        }
+    } else {
+        match pre["cur_privilege"]["enum"].as_str().unwrap() {
+            "User" | "Supervisor" => false,
+            "Machine" => true,
+            privilege => panic!("不支持的特权级：{privilege}"),
+        }
+    };
+    if levels == 0 || machine || va & 7 != 0 || !is_canonical(va, 12 + 9 * levels) {
+        return feature;
+    }
+
+    let root = (satp & ((1 << 44) - 1)) << 12;
+    let mut table = root;
+    let memory = memory(&sample.pre_memory).unwrap();
+    let regions = pre.get("pma_regions").map(|pma| pma["list"].as_array().expect("PMA 区域必须为列表"));
+    let access_fault = match instruction.access {
+        Access::Load => 5,
+        Access::Store => 7,
+    };
+    let mut entries = Vec::with_capacity(levels);
+    for level in (0..levels).rev() {
+        let address = pte_address(table, va, level);
+        let readable = regions.is_none_or(|regions| {
+            regions
+                .iter()
+                .find_map(|value| {
+                    let region = &value["struct"];
+                    let base = bits(&region["base"], 64).unwrap();
+                    let end = u128::from(base) + u128::from(bits(&region["size"], 64).unwrap());
+                    (base <= address && u128::from(address) + 8 <= end && end <= 1 << 64).then(|| {
+                        region["attributes"]["struct"]["readable"]["bool"].as_bool().expect("PMA readable 必须为布尔值")
+                    })
+                })
+                .unwrap_or(false)
+        });
+        let no_bytes = || (0..8).all(|offset| !memory.contains_key(&(address + offset)));
+        if !readable {
+            assert!(no_bytes(), "PMA 拒绝读取的 PTE 地址出现在 pre_memory：{address:#x}");
+            break;
+        }
+        let value = match read_word(&memory, address) {
+            Ok(value) => value,
+            // 访问异常可以在实际读取之前结束遍历，例如 PTE 位于不能用于页表的设备区域。
+            Err(_) if no_bytes() && memory_cause(&sample.result) == Some(access_fault) => break,
+            Err(error) => panic!("无法读取 {level} 级 PTE：{error}"),
+        };
+        let pte = RiscvPte { bits: value };
+        let (invalid, nonleaf) = ISA.pte_kind(&pte, level, 0);
+        let ppn = pte_ppn(&pte);
+        entries.push((level, table, value, ppn));
+        if invalid || !nonleaf {
+            break;
+        }
+        table = ppn << 12;
+    }
+
+    for &(level, _, value, ppn) in &entries {
+        for (field, shift, width) in FIELDS {
+            let bucket = (value >> shift) & ((1 << width) - 1);
+            feature.buckets.insert(format!(r#"[{level},"{field}",{bucket}]"#));
+            feature.potential += 1 << width;
+        }
+        let address = ppn << 12;
+        let bucket = match address {
+            a if a >= 1 << 48 => "ge_2p48",
+            a if a >= 1 << 43 => "ge_2p43",
+            a if a == root => "root_table",
+            a if entries.iter().any(|&(_, table, _, _)| table == a) => "page_tables",
+            0..0x80000000 => "below_dram",
+            0x80000000..0x80100000 => "harness",
+            a if a >= (1 << 43) - (1 << 20) => "dram_top",
+            a if a < 1 << 32 => "dram_low",
+            _ => "dram_middle",
+        };
+        feature.buckets.insert(format!(r#"[{level},"PPN","{bucket}"]"#));
+        feature.potential += 9;
+    }
+    feature
 }
+
+#[cfg(test)]
+#[path = "feedback/tests.rs"]
+mod tests;

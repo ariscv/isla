@@ -44,13 +44,17 @@ fn feedback_downweights_only_known_stale_classes_and_rewards_missing_buckets() {
     known.buckets.insert("b".into());
     feedback.observe(3, &known);
     assert_eq!(feedback.score(&known), 0.5694444444444444, "疑似已知差异不增加覆盖");
-    known.mismatch = None;
+    known.mismatch.as_mut().unwrap()["duplicate"] = json!(true);
+    assert!(!feedback.is_novel(&known));
     feedback.observe(4, &known);
+    assert_eq!(feedback.score(&known), 0.5694444444444444, "重复 R-XS-001 不增加覆盖分数");
+    known.mismatch = None;
+    feedback.observe(5, &known);
     assert_eq!(feedback.score(&known), 4.111111111111111, "可信观测新增覆盖后恢复调度分数");
     let previous = feedback.score(&normal);
     let mut more = normal.clone();
     more.buckets.insert("b".into());
-    feedback.observe(5, &more);
+    feedback.observe(6, &more);
     assert_eq!(
         (feedback.score(&more), previous),
         (4.111111111111111, 4.555555555555555),

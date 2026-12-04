@@ -193,7 +193,7 @@ fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool)
     let worker_log = directory.join("worker.log");
     let log = std::fs::File::create(&worker_log).unwrap();
     let mut command = Command::new("python3");
-    super::options::configure_paging_tools(&mut command);
+    super::options::configure_python_paging_tools(&mut command);
     command
         .arg(&config.worker)
         .args(["--input"])

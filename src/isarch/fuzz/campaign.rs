@@ -382,8 +382,12 @@ pub(super) fn run<B: BV>(
             .iter()
             .map(|sample| classes.iter().find(|key| directory.classes[*key].1 == sample.sample_id).unwrap().clone())
             .collect::<Vec<_>>();
-        let initial_features = if options.feedback {
-            super::feedback::extract(corpus, &initial_identities, &options.output)
+        let initial_features: Vec<_> = if options.feedback {
+            corpus
+                .iter()
+                .zip(&initial_identities)
+                .map(|(sample, identity)| super::feedback::extract(sample, identity))
+                .collect()
         } else {
             initial_identities
                 .iter()
@@ -588,9 +592,7 @@ pub(super) fn run<B: BV>(
                     if options.feedback {
                         let concrete_sample =
                             serde_json::from_value(judged.as_ref().unwrap()["sample"].clone()).unwrap();
-                        super::feedback::extract(&[concrete_sample], std::slice::from_ref(identity), &options.output)
-                            .pop()
-                            .unwrap()
+                        super::feedback::extract(&concrete_sample, identity)
                     } else {
                         Feature { identity: identity.clone(), buckets: BTreeSet::new(), potential: 0, mismatch: None }
                     }
