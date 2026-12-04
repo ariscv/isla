@@ -304,3 +304,81 @@ fn distinguishes_memory_outside_common_ram_from_other_invalid_samples() {
         "访存地址 0x80000000000 不在两侧共同 RAM 区域"
     );
 }
+
+fn load_with_leaf_mapping(pa: u64, level: usize, flags: u64, exception: Option<&str>) -> (Sample, Platform) {
+    use crate::isarch::target::RiscvPte;
+    use isla_lib::executor::samples::MemoryCell;
+
+    let (mut sample, mut platform, _) = load("sv39-load-1");
+    let page_mask = (1u64 << (12 + 9 * level)) - 1;
+    let va = 0x2000_0000 | (pa & page_mask);
+    let va_bits = json!({"bits": format!("{va:064b}")});
+    sample.pre_registers.insert("x1".into(), va_bits.clone());
+    sample.post_registers.insert("x1".into(), va_bits.clone());
+    platform.isla["scenario"]["va"] = json!(va);
+    if let Some(exception) = exception {
+        sample.result = json!({"ctor": "Memory_Exception", "value": {"struct": {
+            "tuple#%bv64_%union zExceptionType0": va_bits,
+            "tuple#%bv64_%union zExceptionType1": {"ctor": exception, "value": {"unit": true}},
+        }}});
+        sample.post_registers.insert("x2".into(), sample.pre_registers["x2"].clone());
+    }
+
+    let leaf = RiscvPte::new((pa & !page_mask) >> 12, flags).bits;
+    let middle_table = 0x8010_0000;
+    let bottom_table = 0x8010_1000;
+    let middle_address = sample::pte_address(middle_table, va, 1);
+    for memory in [&mut sample.pre_memory, &mut sample.post_memory] {
+        // 保留根页表项和 RAM 正常用例的数据字。设备和空洞地址只由页表译址得到。
+        memory.retain(|cell| cell.address & !7 == 0x8020_0000 || cell.address & !7 == pa);
+        let mut ptes = vec![(middle_address, leaf)];
+        if level == 0 {
+            ptes[0].1 = RiscvPte::new(bottom_table >> 12, 1).bits;
+            ptes.push((sample::pte_address(bottom_table, va, 0), leaf));
+        }
+        for (address, pte) in ptes {
+            for (offset, byte) in pte.to_le_bytes().into_iter().enumerate() {
+                memory.push(MemoryCell { address: address + offset as u64, value: Some(byte), bytes: 1 });
+            }
+        }
+    }
+    (sample, platform)
+}
+
+#[test]
+fn rejects_translated_device_addresses_without_memory_records() {
+    for (pa, level, exception) in
+        [(0x0200_0000, 0, None), (0x0200_1000, 0, Some("E_Load_Access_Fault")), (0x0200_4000, 1, None)]
+    {
+        let (sample, platform) = load_with_leaf_mapping(pa, level, 0x43, exception);
+        assert!(platform.contains("device", pa));
+        assert!(sample
+            .pre_memory
+            .iter()
+            .chain(&sample.post_memory)
+            .all(|cell| platform.contains("ram", cell.address & !7)));
+        let Err(error) = generate_for_difftest(&sample, &platform, EntryMode::Mprv) else {
+            panic!("设备地址 {pa:#x} 仍能生成用例");
+        };
+        assert!(matches!(error, GenerateError::OutsideCommonRam(address) if address == pa), "{pa:#x}: {error:?}");
+        assert_eq!(
+            generate(&sample, &platform, EntryMode::Mprv).unwrap_err(),
+            format!("访存地址 {pa:#x} 不在两侧共同 RAM 区域")
+        );
+    }
+}
+
+#[test]
+fn accepts_translated_ram_holes_and_device_permission_faults() {
+    for (pa, flags, exception, cause) in [
+        (0x8240_0000, 0x43, None, 0),
+        (0x3900_2000, 0x43, Some("E_Load_Access_Fault"), 5),
+        (0x800_0000_0000, 0x43, Some("E_Load_Access_Fault"), 5),
+        (0x0200_1000, 0x49, Some("E_Load_Page_Fault"), 13),
+    ] {
+        let (sample, platform) = load_with_leaf_mapping(pa, 0, flags, exception);
+        let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+        assert_eq!(generated.expected.cause, cause, "{pa:#x}");
+        assert_eq!(generated.pte_addresses.len(), 3, "{pa:#x}");
+    }
+}
