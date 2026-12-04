@@ -219,7 +219,8 @@ fn loop_back_edge_abbreviates_historical_register_read_guards() {
             assert_eq!(replay.check_sat_with(&choice(Var(alias)), info), SmtResult::Unsat);
         } else {
             solver.rollback_transaction(root);
-            assert_eq!(solver.next_join_symbol() - alias.as_u32(), 4, "继续帧的缩写与下一可分配符号间的距离");
+            // 按依赖重放缩写后，本义务只分配前缀锚点和违例定义。
+            assert_eq!(solver.next_join_symbol() - alias.as_u32(), 3, "继续帧的缩写与下一可分配符号间的距离");
             assert_eq!(solver.check_sat_with(&smtlib::Exp::Not(Box::new(history.clone())), info), SmtResult::Sat);
         }
     }

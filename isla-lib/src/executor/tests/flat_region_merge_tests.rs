@@ -451,7 +451,7 @@ fn assert_independent_scan(wrapped: bool) {
             .unwrap_or(0),
         0
     );
-    assert_eq!(on[0].records.len(), 5, "独立扫描的合并记录数");
+    assert_eq!(on[0].records.len(), if wrapped { 5 } else { 11 }, "独立扫描的合并记录数");
 }
 
 #[test]

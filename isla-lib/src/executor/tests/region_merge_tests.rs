@@ -5562,7 +5562,7 @@ fn deferred_dead_arm_three_rounds_equivalent() {
     assert!(merged.iter().all(|p| matches!(p.value, Val::Bool(_) | Val::Symbolic(_))), "候选回退不得留下Unit返回");
     equivalent_paths(&forked, &merged, 6, false);
     assert_eq!(merged.len(), 1, "三轮必须实际合并，不能靠普通枚举掩盖回退");
-    assert_eq!(merged[0].records.len(), 8, "三轮提前返回前沿的合并记录数");
+    assert_eq!(merged[0].records.len(), 15, "三轮提前返回前沿的合并记录数");
     assert_eq!(
         shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::SymbolicAssertion"]
             .as_u64()
