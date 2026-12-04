@@ -442,10 +442,20 @@ impl<B: BV> Checkpoint<B> {
     /// 将新增约束及输出投影到共同基点的符号，供不同编码分支比较。
     /// 编码若引入新的自由符号，则没有可直接在基点重放的公式。
     pub fn project_smt_suffix(&self, base: &Self, output: Exp<Sym>) -> Option<(Exp<Sym>, Exp<Sym>)> {
+        self.project_suffix(base, output, false)
+    }
+
+    /// 编码映射的内存事件会改变后续访存守卫的编号，不能替换此类前缀。
+    pub fn project_encoding_guard(&self, base: &Self) -> Option<Exp<Sym>> {
+        self.project_suffix(base, Exp::Bool(true), true).map(|(guard, _)| guard)
+    }
+
+    fn project_suffix(&self, base: &Self, output: Exp<Sym>, encoding: bool) -> Option<(Exp<Sym>, Exp<Sym>)> {
+        assert!(self.num >= base.num, "候选检查点早于投影基点");
         let mut definitions = std::collections::HashMap::new();
         let mut assertions = Vec::new();
         let mut cursor = &self.trace;
-        while !Arc::ptr_eq(cursor, &base.trace) {
+        for _ in base.num..self.num {
             let segment = cursor.as_ref().as_ref().expect("候选 checkpoint 缺少共同基点祖先");
             for event in segment.head_events() {
                 match event {
@@ -453,6 +463,7 @@ impl<B: BV> Checkpoint<B> {
                         definitions.insert(*sym, exp);
                     }
                     Event::Smt(Def::Assert(exp), ..) => assertions.push(exp),
+                    _ if encoding && event.is_memory_read_or_write() => return None,
                     _ => (),
                 }
             }
@@ -471,19 +482,6 @@ impl<B: BV> Checkpoint<B> {
             valid
         };
         (is_projected(&guard) && is_projected(&output)).then_some((guard.eval(), output))
-    }
-
-    /// 编码映射的内存事件会改变后续访存守卫的编号，不能替换此类前缀。
-    pub fn project_encoding_guard(&self, base: &Self) -> Option<Exp<Sym>> {
-        let mut cursor = &self.trace;
-        while !Arc::ptr_eq(cursor, &base.trace) {
-            let segment = cursor.as_ref().as_ref().expect("编码检查点缺少共同基点祖先");
-            if segment.head_events().any(Event::is_memory_read_or_write) {
-                return None;
-            }
-            cursor = &segment.tail;
-        }
-        self.project_smt_suffix(base, Exp::Bool(true)).map(|(guard, _)| guard)
     }
 
     /// 共用执行产生的符号必须排在每个原编码检查点的符号之后。
@@ -507,29 +505,55 @@ impl<B: BV> Checkpoint<B> {
 
     /// 将辅助 checkpoint 从 base 开始新增的事件接到完整执行 checkpoint。
     pub fn with_suffix_from(&self, base: &Self, candidate: &Self) -> Self {
-        assert_eq!(self.next_var, base.next_var, "执行与辅助基点的符号编号不一致");
-        assert!(candidate.next_var >= base.next_var, "候选符号编号回退");
-        assert!(candidate.num >= base.num, "候选 checkpoint 早于辅助基点");
-        let mut suffix = Vec::with_capacity(candidate.num - base.num);
-        let mut cursor = candidate.trace.clone();
-        while !Arc::ptr_eq(&cursor, &base.trace) {
+        candidate.append_suffix_to(base, std::slice::from_ref(self)).next().unwrap()
+    }
+
+    /// 从同一边界切出执行后缀，并将共享期间新增的位向量标记带回各原编码。
+    pub(crate) fn append_suffix_to<'a>(
+        &'a self,
+        base: &'a Self,
+        originals: &'a [Self],
+    ) -> impl Iterator<Item = Self> + 'a {
+        assert!(self.next_var >= base.next_var, "候选符号编号回退");
+        assert!(self.num >= base.num, "候选 checkpoint 早于辅助基点");
+        let mut suffix = Vec::with_capacity(self.num - base.num);
+        let mut cursor = &self.trace;
+        for _ in base.num..self.num {
             let segment = cursor.as_ref().as_ref().expect("候选 checkpoint 缺少辅助基点祖先");
-            suffix.push((
-                segment.head.clone(),
-                segment.event_guards.clone(),
-                segment.head_prefix.clone(),
-                segment.projected.clone(),
-            ));
-            cursor = segment.tail.clone();
+            suffix.push(segment);
+            cursor = &segment.tail;
         }
-        assert_eq!(suffix.len(), candidate.num - base.num, "候选 checkpoint 链长度不一致");
-        let mut trace = self.trace.clone();
-        let mut num = self.num;
-        for (head, event_guards, head_prefix, projected) in suffix.into_iter().rev() {
-            trace = Arc::new(Some(Trace { checkpoints: num, head, event_guards, head_prefix, projected, tail: trace }));
-            num += 1;
+        // 写时复制保留段编号和事件顺序。只检查确实被复制的前缀段。
+        let mut before = &base.trace;
+        let mut bitvector_marks = Vec::new();
+        while !Arc::ptr_eq(cursor, before) {
+            let old = before.as_ref().as_ref().expect("候选与辅助基点必须共享迹祖先");
+            let new = cursor.as_ref().as_ref().expect("候选与辅助基点必须具有相同前缀深度");
+            for (old_event, new_event) in old.head_events().zip(new.head_events()) {
+                if let (Event::Smt(_, old_attrs, _), Event::Smt(_, new_attrs, _)) = (old_event, new_event) {
+                    if !old_attrs.is_sail_bitvector() && new_attrs.is_sail_bitvector() {
+                        let symbol = new_event.defines().expect("位向量标记必须属于符号定义");
+                        assert_eq!(old_event.defines(), Some(symbol), "改写属性须保留原符号定义");
+                        bitvector_marks.push(symbol);
+                    }
+                }
+            }
+            before = &old.tail;
+            cursor = &new.tail;
         }
-        Checkpoint { num, next_var: candidate.next_var, trace, cycles: candidate.cycles }
+        originals.iter().map(move |original| {
+            assert_eq!(original.next_var, base.next_var, "执行与辅助基点的符号编号不一致");
+            let mut trace = original.trace.clone();
+            for &symbol in &bitvector_marks {
+                Arc::make_mut(&mut trace).as_mut().expect("原检查点缺少符号定义").mark_bitvector(symbol);
+            }
+            let mut num = original.num;
+            for segment in suffix.iter().rev() {
+                trace = Arc::new(Some(Trace { checkpoints: num, tail: trace, ..(*segment).clone() }));
+                num += 1;
+            }
+            Checkpoint { num, next_var: self.next_var, trace, cycles: self.cycles }
+        })
     }
 }
 
@@ -759,6 +783,10 @@ pub(crate) struct ArmSuffixEvent<B> {
 }
 
 impl<B: BV> Event<B> {
+    fn defines_const(&self, sym: Sym) -> bool {
+        matches!(self, Event::Smt(Def::DefineConst(v, _) | Def::DeclareConst(v, _), _, _) if *v == sym)
+    }
+
     pub fn defines(&self) -> Option<Sym> {
         match self {
             Event::Smt(Def::DeclareConst(v, _), _, _) => Some(*v),
@@ -992,6 +1020,36 @@ impl<B> Trace<B> {
 }
 
 impl<B: BV> Trace<B> {
+    fn mark_bitvector(&mut self, sym: Sym) {
+        let mut trace = self;
+        let defines_sym = |event: &Event<B>| event.defines_const(sym);
+        loop {
+            if let Some(Event::Smt(_, attrs, _)) = trace.head.iter_mut().rev().find(|event| defines_sym(event)) {
+                *attrs = attrs.sail_bitvector();
+                break;
+            }
+            if trace.projected.iter().flat_map(|s| s.iter()).any(defines_sym) {
+                // 回放后的属性改写只作用于这条迹；其余错误叶仍持有冻结段。
+                let mut head: Vec<_> = trace.projected.take().unwrap().iter().cloned().collect();
+                let Event::Smt(_, attrs, _) = head.iter_mut().rev().find(|e| defines_sym(e)).unwrap() else {
+                    unreachable!()
+                };
+                *attrs = attrs.sail_bitvector();
+                head.append(&mut trace.head);
+                trace.head = head;
+                break;
+            }
+            if let Some(prefix) = &mut trace.head_prefix {
+                if let Some(index) = prefix.events.iter().rposition(defines_sym) {
+                    let Event::Smt(_, attrs, _) = &mut Arc::make_mut(prefix).events[index] else { unreachable!() };
+                    *attrs = attrs.sail_bitvector();
+                    break;
+                }
+            }
+            trace = Arc::make_mut(&mut trace.tail).as_mut().expect("已定义符号必须存在于轨迹中");
+        }
+    }
+
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Trace {
@@ -3847,7 +3905,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if self.is_sail_bitvector(sym) {
             return;
         }
-        let defines_sym = |event: &Event<B>| matches!(event, Event::Smt(Def::DefineConst(v, _) | Def::DeclareConst(v, _), _, _) if *v == sym);
+        let defines_sym = |event: &Event<B>| event.defines_const(sym);
         if let Some(savepoint) = self.savepoints.last_mut() {
             if let Some(offset) =
                 self.transaction_events[savepoint.events_len..].iter().map(Arc::as_ref).rposition(defines_sym)
@@ -3873,32 +3931,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         {
             self.detach_committed_events();
         }
-        let mut trace = &mut self.trace;
-        loop {
-            if let Some(Event::Smt(_, attrs, _)) = trace.head.iter_mut().rev().find(|event| defines_sym(event)) {
-                *attrs = attrs.sail_bitvector();
-                break;
-            }
-            if trace.projected.iter().flat_map(|s| s.iter()).any(defines_sym) {
-                // 回放后的属性改写只作用于这条迹；其余错误叶仍持有冻结段。
-                let mut head: Vec<_> = trace.projected.take().unwrap().iter().cloned().collect();
-                let Event::Smt(_, attrs, _) = head.iter_mut().rev().find(|e| defines_sym(e)).unwrap() else {
-                    unreachable!()
-                };
-                *attrs = attrs.sail_bitvector();
-                head.append(&mut trace.head);
-                trace.head = head;
-                break;
-            }
-            if let Some(prefix) = &mut trace.head_prefix {
-                if let Some(index) = prefix.events.iter().rposition(defines_sym) {
-                    let Event::Smt(_, attrs, _) = &mut Arc::make_mut(prefix).events[index] else { unreachable!() };
-                    *attrs = attrs.sail_bitvector();
-                    break;
-                }
-            }
-            trace = Arc::make_mut(&mut trace.tail).as_mut().expect("已定义符号必须存在于轨迹中");
-        }
+        self.trace.mark_bitvector(sym);
         self.tag_bitvector(sym);
     }
 

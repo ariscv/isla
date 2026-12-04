@@ -10,7 +10,34 @@ use isla_lib::smt::{checkpoint, Checkpoint, Config, Context, SmtResult, Solver, 
 use isla_lib::source_loc::SourceLoc;
 
 mod independent;
-pub(super) use independent::shared_amo;
+
+pub(super) enum Rv64Memory {
+    Load,
+    Store,
+    Amo,
+}
+
+pub(super) fn select(arch: &str, xlen: &str, name: &str) -> Option<Rv64Memory> {
+    if arch != "riscv" || xlen != "64" {
+        return None;
+    }
+    match name {
+        "zLOAD" => Some(Rv64Memory::Load),
+        "zSTORE" => Some(Rv64Memory::Store),
+        "zAMO" => Some(Rv64Memory::Amo),
+        _ => None,
+    }
+}
+
+impl Rv64Memory {
+    pub(super) fn sharing<B: BV>(&self, instruction: &Val<B>, shared: &SharedState<B>) -> Option<Sharing> {
+        match self {
+            Self::Load => shared_load(instruction, shared),
+            Self::Store => None,
+            Self::Amo => independent::shared_amo(instruction, shared),
+        }
+    }
+}
 
 type ResumePoint = (Name, usize);
 
@@ -64,7 +91,7 @@ impl<B: BV> Entry<B> {
 }
 
 /// 仅在 RISC-V LOAD 的真实载荷和访存返回位置可确定时选择优化。
-pub(super) fn shared_load<B: BV>(instruction: &Val<B>, shared: &SharedState<B>) -> Option<Sharing> {
+fn shared_load<B: BV>(instruction: &Val<B>, shared: &SharedState<B>) -> Option<Sharing> {
     let load = shared.symtab.get("zLOAD")?;
     let Val::Ctor(ctor, payload) = instruction else { return None };
     if *ctor != load {
@@ -230,6 +257,7 @@ pub(super) fn plan<B: BV>(
     encodings: Vec<(Val<B>, Checkpoint<B>)>,
     base: &Checkpoint<B>,
     share: Option<Sharing>,
+    solver: &Solver<B>,
 ) -> Result<Vec<Entry<B>>, ExecError> {
     let mut entries = encodings
         .into_iter()
@@ -241,7 +269,10 @@ pub(super) fn plan<B: BV>(
     if let Some(Sharing::Independent { fields, resume_at }) = &share {
         independent::group(&mut entries, base, fields, *resume_at);
     }
-    if let Some(Sharing::Load(sign, resume_at)) = share.filter(|_| entries.len() > 1) {
+    if let Some(Sharing::Load(sign, resume_at)) = share {
+        if entries.len() < 2 || solver.no_smt() {
+            return Ok(entries.into_iter().flatten().collect());
+        }
         let ctx = Context::new(Config::new());
         let mut proof = Solver::from_checkpoint(&ctx, base.clone());
         let candidates = entries
@@ -330,6 +361,7 @@ mod tests {
             ],
             &base,
             Some(Sharing::Load(signedness, (unsigned, 0))),
+            &solver,
         )
         .expect("编码域证明可完成");
         assert_eq!(entries.iter().map(|entry| entry.index).collect::<Vec<_>>(), vec![0, 1, 3, 4, 5]);
@@ -346,8 +378,11 @@ mod tests {
 
     #[test]
     fn one_fixed_instruction_keeps_its_entry() {
+        isla_lib::smt::configure_tastic(Tactic::Qfaufbv);
         let point = Checkpoint::new();
-        let entries = plan(vec![(Val::Bits(B64::new(0x0003_5383, 32)), point.clone())], &point, None)
+        let ctx = Context::new(Config::new());
+        let solver = Solver::new(&ctx);
+        let entries = plan(vec![(Val::Bits(B64::new(0x0003_5383, 32)), point.clone())], &point, None, &solver)
             .expect("固定指令无需做编码域证明");
         assert_eq!(entries.len(), 1);
         assert!(entries[0].twins.is_none());
@@ -379,7 +414,7 @@ mod tests {
             encoding(0x0600_202f, true, true, false),
         ];
         let share = Sharing::Independent { fields: vec![aq, rl], resume_at: (Name::from_u32(0), 0) };
-        let entries = plan(encodings, &base, Some(share)).unwrap();
+        let entries = plan(encodings, &base, Some(share), &solver).unwrap();
         assert_eq!(entries.iter().map(|entry| entry.index).collect::<Vec<_>>(), [0, 4]);
         let mut prefix = Solver::from_checkpoint(&ctx, entries[0].checkpoint.clone());
         assert_eq!(prefix.check_sat_with(&Exp::Not(Box::new(Exp::Var(admitted))), loc), SmtResult::Unsat);

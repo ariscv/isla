@@ -1986,23 +1986,15 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
     // 复用真实编码映射的载荷和守卫；执行入口只接受当前配置中可编码的指令域。
     let entry_encodings = encoding_paths(&fun_args[0], shared_state, &symbolic_regs, lets, cp.clone())?;
     let encoding_roots = entry_encodings.len();
-    let rv64_memory = target.arch_name() == "riscv"
-        && target.xlen() == "64"
-        && matches!(instruction_name, "zLOAD" | "zSTORE" | "zAMO");
-    let sharing = if rv64_memory
-        && fixed_inputs.instruction.is_none()
-        && !solver.no_smt()
+    let rv64_memory = entry::select(target.arch_name(), target.xlen(), instruction_name);
+    let sharing = if fixed_inputs.instruction.is_none()
         && can_share_entries(execution_limits, case_quota.is_some() || case_limit.is_some())
     {
-        match instruction_name {
-            "zLOAD" => entry::shared_load(&fun_args[0], shared_state),
-            "zAMO" => entry::shared_amo(&fun_args[0], shared_state),
-            _ => None,
-        }
+        rv64_memory.as_ref().and_then(|memory| memory.sharing(&fun_args[0], shared_state))
     } else {
         None
     };
-    let entries = entry::plan(entry_encodings, &cp, sharing)?;
+    let entries = entry::plan(entry_encodings, &cp, sharing, &solver)?;
     if entries.is_empty() {
         let mut summary = SolveSummary { inapplicable_batches: 1, ..SolveSummary::default() };
         if bound_enabled {
@@ -3216,7 +3208,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         .into_iter()
         .map(|entry| {
             let id = TaskId::fresh();
-            if rv64_memory {
+            if rv64_memory.is_some() {
                 log!(
                     log::SYM_EXEC,
                     &format!(
