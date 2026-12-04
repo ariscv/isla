@@ -5,6 +5,22 @@ use crate::isarch::fuzz::testcase::{self, EntryMode, Platform};
 use std::collections::BTreeMap;
 
 #[test]
+fn python_legacy_rule_results_gain_current_mismatch_categories() {
+    for (known_rule, category, policy) in [
+        ("xs_leaf_ppn_af_over_permission_pf", "known_bug", Some("filter")),
+        (super::FAULT_PRIORITY_RULE, "allowed_mismatch", None),
+    ] {
+        let mut result = json!({"mismatch":{"filtered":true,"known_rule":known_rule}});
+        super::normalize_legacy_python_mismatch(&mut result);
+        assert_eq!(result["mismatch"]["category"], category);
+        assert_eq!(result["mismatch"]["policy"].as_str(), policy);
+    }
+    let mut agree = json!({"agree":true});
+    super::normalize_legacy_python_mismatch(&mut agree);
+    assert_eq!(agree, json!({"agree":true}));
+}
+
+#[test]
 fn historical_classification_and_three_way_match_frozen_results() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures");
     let manifest: Vec<Value> =
@@ -52,7 +68,19 @@ fn historical_classification_and_three_way_match_frozen_results() {
         let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
         let generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
         let trace: Vec<Value> = serde_json::from_value(fixture["trace"].clone()).unwrap();
-        let actual = finish_result(&sample, &generated, &platform, &symbols, classified, &trace, log, "历史样本", None);
+        let actual = finish_result(
+            &sample,
+            &generated,
+            &platform,
+            &symbols,
+            classified,
+            &trace,
+            log,
+            "历史样本",
+            None,
+            None,
+            crate::isarch::fuzz::KnownBugPolicy::Filter,
+        );
         for key in ["bucket", "agree", "isla_cause", "xs_cause", "nemu_cause", "isla_consistent_side"] {
             if actual[key] != expected[key] {
                 failures.push(format!("{} 三方 {key}: {:?} != {:?}", row["source"], actual[key], expected[key]));
@@ -60,6 +88,8 @@ fn historical_classification_and_three_way_match_frozen_results() {
         }
         let mut mismatch = actual["mismatch"].clone();
         mismatch.as_object_mut().unwrap().remove("root_cause_key");
+        mismatch.as_object_mut().unwrap().remove("category");
+        mismatch.as_object_mut().unwrap().remove("policy");
         if mismatch != expected["mismatch"] {
             failures.push(format!("{} 三方 mismatch: {:?} != {:?}", row["source"], mismatch, expected["mismatch"]));
         }
@@ -106,7 +136,8 @@ fn mismatch_table_counts_exact_inputs_and_keeps_representatives() {
     let sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     let generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
-    let mut table = MismatchTable::new(&super::observe::known_mismatch_rules());
+    let mut table =
+        MismatchTable::new(&[], &super::observe::known_bug_rules(), crate::isarch::fuzz::KnownBugPolicy::Filter);
     let observation = &fixture["result"];
     assert_eq!(
         table.record(&sample, &generated, &platform, observation, "第一份")["known_rule"],
@@ -118,7 +149,7 @@ fn mismatch_table_counts_exact_inputs_and_keeps_representatives() {
     assert_eq!(summary["filtered_samples"], 2);
     assert_eq!(summary["groups"][0]["representative"], "第一份");
     let exact = json!({"key": fixture["result"]["mismatch"]["group_key"], "reason": "精确历史输入"});
-    let mut exact_table = MismatchTable::new(&[exact]);
+    let mut exact_table = MismatchTable::new(&[], &[exact], crate::isarch::fuzz::KnownBugPolicy::Filter);
     assert_eq!(exact_table.record(&sample, &generated, &platform, observation, "第三份")["filtered"], true);
     let mut changed = fixture["result"].clone();
     changed["xs_cause"] = json!(13);
@@ -141,11 +172,48 @@ fn external_exact_key_is_filtered_without_a_rule_id() {
             "reason": "外部精确已知输入"
         }]),
     );
-    let known = super::observe::known_mismatch_entries(Some(&path));
-    let mut table = MismatchTable::new(&known);
+    let known = super::observe::mismatch_entries(vec![], Some(&path), "已知硬件缺陷");
+    let mut table = MismatchTable::new(&[], &known, crate::isarch::fuzz::KnownBugPolicy::Filter);
     let mismatch = table.record(&sample, &generated, &platform, &fixture["result"], "外部");
     assert_eq!(mismatch["filtered"], true);
     assert_eq!(mismatch["known_rule"], Value::Null);
+}
+
+#[test]
+fn split_mismatch_tables_apply_allowed_and_known_bug_policies() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures");
+    let manifest: Vec<Value> =
+        serde_json::from_reader(std::fs::File::open(root.join("manifest.json")).unwrap()).unwrap();
+    let row = manifest.iter().find(|row| row["rule"].is_string()).unwrap();
+    let fixture: Value =
+        serde_json::from_reader(std::fs::File::open(root.join(row["name"].as_str().unwrap())).unwrap()).unwrap();
+    let sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
+    let generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    let key = super::observe::mismatch_key(&generated, &fixture["result"]);
+    let allowed = vec![json!({"key":key,"reason":"规范允许的历史差异","issue":"RISC-V 规范"})];
+    for policy in [
+        crate::isarch::fuzz::KnownBugPolicy::Filter,
+        crate::isarch::fuzz::KnownBugPolicy::Guide,
+        crate::isarch::fuzz::KnownBugPolicy::Seed,
+    ] {
+        let mut table = MismatchTable::new(&allowed, &super::observe::known_bug_rules(), policy);
+        let mismatch = table.record(&sample, &generated, &platform, &fixture["result"], "允许");
+        assert_eq!(mismatch["category"], "allowed_mismatch");
+        assert_eq!(mismatch["filtered"], true);
+        assert!(mismatch["policy"].is_null());
+    }
+    for (policy, label, filtered) in [
+        (crate::isarch::fuzz::KnownBugPolicy::Filter, "filter", true),
+        (crate::isarch::fuzz::KnownBugPolicy::Guide, "guide", false),
+        (crate::isarch::fuzz::KnownBugPolicy::Seed, "seed", false),
+    ] {
+        let mut table = MismatchTable::new(&[], &super::observe::known_bug_rules(), policy);
+        let mismatch = table.record(&sample, &generated, &platform, &fixture["result"], label);
+        assert_eq!(mismatch["category"], "known_bug");
+        assert_eq!(mismatch["policy"], label);
+        assert_eq!(mismatch["filtered"], filtered);
+    }
 }
 
 #[test]
@@ -155,11 +223,12 @@ fn cancellation_results_match_historical_worker_failures() {
     assert_eq!(failures.len(), 8, "冻结历史取消结果总数");
     for row in failures {
         let expected = &row["result"];
-        let actual = super::failure_result(
+        let mut actual = super::failure_result(
             expected["sample_id"].as_u64().unwrap(),
             expected["bucket"].as_str().unwrap(),
             expected["reason"].as_str().unwrap().into(),
         );
+        actual["mismatch"].as_object_mut().unwrap().remove("category");
         assert_eq!(actual, *expected);
     }
 }
@@ -215,7 +284,9 @@ fn native_result_keeps_both_log_streams_and_process_evidence() {
         lock,
         files,
         observer,
-        known_mismatches: None,
+        allowed_mismatches: None,
+        known_bugs: None,
+        known_bug_policy: crate::isarch::fuzz::KnownBugPolicy::Filter,
         output: directory.clone(),
         workers: 1,
         timeout: 5,
@@ -310,7 +381,8 @@ fn known_rule_does_not_filter_structural_or_successful_leaf_cases() {
             }
             _ => unreachable!(),
         }
-        let mut table = MismatchTable::new(&super::observe::known_mismatch_rules());
+        let mut table =
+            MismatchTable::new(&[], &super::observe::known_bug_rules(), crate::isarch::fuzz::KnownBugPolicy::Filter);
         assert_eq!(
             table.record(&sample, &generated, &platform, &fixture["result"], mutation)["filtered"],
             false,
@@ -381,8 +453,19 @@ fn fault_priority_requires_a_misaligned_payload_and_matching_trap_pc() {
     {
         generated.expected.tval = va;
         trace[1]["mepc"] = json!(pc);
-        let observed =
-            finish_result(&sample, &generated, &platform, &symbols, result.clone(), &trace, log, "样本", None);
+        let observed = finish_result(
+            &sample,
+            &generated,
+            &platform,
+            &symbols,
+            result.clone(),
+            &trace,
+            log,
+            "样本",
+            None,
+            None,
+            crate::isarch::fuzz::KnownBugPolicy::Filter,
+        );
         assert_eq!(observed["mismatch"]["known_rule"], expected);
         assert_eq!(observed["agree"], false);
     }
@@ -524,7 +607,9 @@ with tarfile.open(p,'w:gz') as a:
         lock: root.join("lock"),
         files: root.join("files"),
         observer,
-        known_mismatches: None,
+        allowed_mismatches: None,
+        known_bugs: None,
+        known_bug_policy: crate::isarch::fuzz::KnownBugPolicy::Filter,
         output: root.clone(),
         workers: 1,
         timeout: 1,
@@ -637,7 +722,9 @@ fn live_scheduler_local_and_4090_five_samples_match_original() {
                 lock: lock.clone(),
                 files: case.join("unused-files.json"),
                 observer: PathBuf::from(live["observer"].as_str().unwrap()),
-                known_mismatches: None,
+                allowed_mismatches: None,
+                known_bugs: None,
+                known_bug_policy: crate::isarch::fuzz::KnownBugPolicy::Filter,
                 output: case.join(label),
                 workers: 1,
                 timeout: 30,

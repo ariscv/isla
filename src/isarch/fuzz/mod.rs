@@ -16,7 +16,7 @@ pub mod testcase;
 mod traits;
 
 use isla_lib::executor::samples::{Sample, SampleChecker};
-pub use options::{Mode, Options, TestcaseOptions};
+pub use options::{KnownBugPolicy, Mode, Options, TestcaseOptions};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use sha2::{Digest, Sha256};

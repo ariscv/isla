@@ -1,4 +1,5 @@
 use super::*;
+use crate::isarch::fuzz::KnownBugPolicy;
 use isla_lib::{
     bitvector::b64::B64,
     executor::samples::SamplePath,
@@ -100,6 +101,7 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         certify_all: false,
         avoid_known_ppn_overflow: false,
         feedback: false,
+        known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
     let sample = super::super::tests::example_sample();
@@ -207,6 +209,38 @@ fn root_cause_groups_merge_distinct_pte_keys() {
     assert_eq!(summary["root_cause_groups"][0]["count"], 2);
 }
 
+#[test]
+fn no_feedback_rotates_among_entries_in_the_same_class() {
+    let sample = super::super::tests::example_sample();
+    let entries = [2, 0, 0]
+        .into_iter()
+        .enumerate()
+        .map(|(index, selections)| CorpusEntry {
+            sample: sample.clone(),
+            feature: Feature::example("0", ""),
+            input_id: format!("entry:{index}"),
+            selections,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(select_corpus_entry(&entries, None), 1);
+    let mut entries = entries;
+    entries[1].selections += 1;
+    assert_eq!(select_corpus_entry(&entries, None), 2);
+}
+
+#[test]
+fn rule_counts_include_known_bug_under_all_policies() {
+    let mut results = DifftestResults::default();
+    for (policy, filtered) in [("filter", true), ("guide", false), ("seed", false)] {
+        results.record_finding(&json!({
+            "mismatch_category":"known_bug","known_bug_policy":policy,"filtered":filtered,
+            "duplicate":false,"infrastructure":false,"rule_id":"R-XS-001"
+        }));
+    }
+    assert_eq!(results.rules["R-XS-001"], 3);
+    assert_eq!(results.filtered, 1);
+}
+
 struct TestModel<'a> {
     rows: Vec<super::super::classifier::Outcome>,
     result: Value,
@@ -263,7 +297,7 @@ fn campaign_persists_fast_results_and_refills_before_the_slow_result() {
         module_path!(),
         "::campaign_persists_fast_results_and_refills_before_the_slow_result"
     )) {
-        check_hardware_campaign(None, 1, true);
+        check_hardware_campaign(None, 1, true, KnownBugPolicy::Filter);
     }
 }
 
@@ -273,17 +307,33 @@ fn campaign_drains_only_dispatched_inputs_on_timeout_or_signal() {
         module_path!(),
         "::campaign_drains_only_dispatched_inputs_on_timeout_or_signal"
     )) {
-        check_hardware_campaign(Some("program-timeout"), 1, true);
-        check_hardware_campaign(Some("signal"), 1, true);
+        check_hardware_campaign(Some("program-timeout"), 1, true, KnownBugPolicy::Filter);
+        check_hardware_campaign(Some("signal"), 1, true, KnownBugPolicy::Filter);
     }
 }
 
 #[test]
 fn campaign_multi_producer_budget_uses_continuous_sample_ids() {
-    check_hardware_campaign(None, 4, false);
+    check_hardware_campaign(None, 4, false, KnownBugPolicy::Filter);
 }
 
-fn check_hardware_campaign(cancel: Option<&'static str>, threads: usize, streaming: bool) {
+#[test]
+fn campaign_known_bug_guide_preserves_feedback_and_seed_adds_one_entry() {
+    if run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_known_bug_guide_preserves_feedback_and_seed_adds_one_entry"
+    )) {
+        check_hardware_campaign(None, 1, false, KnownBugPolicy::Guide);
+        check_hardware_campaign(None, 1, false, KnownBugPolicy::Seed);
+    }
+}
+
+fn check_hardware_campaign(
+    cancel: Option<&'static str>,
+    threads: usize,
+    streaming: bool,
+    known_bug_policy: KnownBugPolicy,
+) {
     use super::super::{
         difftest::Config as DifftestConfig,
         io,
@@ -305,6 +355,7 @@ d=pathlib.Path(a.output)
 root=d.parent.parent
 s=json.loads(pathlib.Path(a.input).read_text())
 i=s['sample_id']
+policy=(root/'policy').read_text()
 if (root/'stop').exists():
  signal.signal(signal.SIGTERM,signal.SIG_IGN)
  c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(300)'],start_new_session=True)
@@ -316,10 +367,11 @@ if i==0:
  while '"sample_id":2' not in (root/'difftest-results.jsonl').read_text():time.sleep(.01)
 log=d/'emu.log'
 log.write_text('标准输出\n标准错误\n')
-known=i!=1
+known=(i==1) if policy=='seed' else (i==2)
 row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consistent_side='nemu',
          xs_cause=5,nemu_cause=13,phase='execute',returncode=7,command=[sys.argv[0]],log=str(log),
-         elf_sha256='相同的测试程序',mismatch=dict(filtered=known,
+         elf_sha256='相同的测试程序',mismatch=dict(filtered=known and policy=='filter',
+             category='known_bug' if known else 'unknown', policy=policy if known else None,
              known_rule='xs_leaf_ppn_af_over_permission_pf' if known else None,
              root_cause_key=dict(isla_cause=13,xs_cause=5,nemu_cause=13,isla_consistent_side='nemu',
                  known_rule='xs_leaf_ppn_af_over_permission_pf' if known else None,
@@ -328,6 +380,12 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
 "#,
     )
     .unwrap();
+    let policy = match known_bug_policy {
+        KnownBugPolicy::Filter => "filter",
+        KnownBugPolicy::Guide => "guide",
+        KnownBugPolicy::Seed => "seed",
+    };
+    std::fs::write(output.join("policy"), policy).unwrap();
     if cancel.is_some() {
         std::fs::write(output.join("stop"), "").unwrap();
     }
@@ -364,6 +422,7 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         certify_all: false,
         avoid_known_ppn_overflow: false,
         feedback: true,
+        known_bug_policy,
         difftest: Some(DifftestConfig {
             backend: DifftestBackend::Python,
             host: EmuHost::Local,
@@ -374,7 +433,9 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
             lock: output.join("lock"),
             files,
             observer: output.join("observer"),
-            known_mismatches: None,
+            allowed_mismatches: None,
+            known_bugs: None,
+            known_bug_policy,
             output: output.join("difftest"),
             workers: 2,
             timeout: 5,
@@ -421,7 +482,14 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
     assert_eq!(feedback["mode"], "coverage");
     assert_eq!(feedback["initial"]["class_value_buckets"], 42);
     assert_eq!(feedback["initial"]["classes"][0]["potential"], 213);
-    assert_eq!(feedback["final"]["corpus_added"], usize::from(cancel.is_none()));
+    let expected_corpus_added = if cancel.is_some() {
+        0
+    } else if known_bug_policy == KnownBugPolicy::Seed {
+        2
+    } else {
+        1
+    };
+    assert_eq!(feedback["final"]["corpus_added"], expected_corpus_added);
     assert_eq!(std::fs::read_dir(output.join("difftest")).unwrap().count(), executed);
     for row in &rows {
         let id = row["sample_id"].as_u64().unwrap() as usize;
@@ -452,11 +520,22 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         assert_eq!(ids, vec![1, 2, 0]);
         let observations = lines(&output.join("feedback-observations.jsonl"));
         assert_eq!(observations[0]["novel"], true);
-        assert_eq!(observations[1]["feature"]["mismatch"]["rule_id"], "R-XS-001");
-        assert_eq!(observations[1]["novel"], false);
-        assert_eq!(observations[2]["feature"]["mismatch"]["duplicate_of"], 2);
-        assert_eq!(observations[2]["novel"], false);
-        assert_eq!(feedback["final"]["classes"][0]["known"], 1);
+        let known = observations
+            .iter()
+            .find(|observation| observation["feature"]["mismatch"]["mismatch_category"] == "known_bug")
+            .unwrap();
+        assert_eq!(known["feature"]["mismatch"]["rule_id"], "R-XS-001");
+        assert_eq!(known["feature"]["mismatch"]["known_bug_policy"], policy);
+        assert_eq!(feedback["final"]["classes"][0]["known"], usize::from(known_bug_policy == KnownBugPolicy::Filter));
+        let summary = read_summary("findings-summary.json");
+        assert_eq!(summary["known_bugs"], 1);
+        assert_eq!(summary["allowed_mismatches"], 0);
+        assert_eq!(summary["new_disagreements"], 1);
+        assert_eq!(lines(&output.join("corpus-added.jsonl")).len(), expected_corpus_added);
+        if known_bug_policy == KnownBugPolicy::Seed {
+            assert_eq!(lines(&output.join("corpus-added.jsonl"))[0]["input_id"], "mutant:1");
+            assert_eq!(lines(&output.join("corpus-added.jsonl"))[1]["input_id"], "mutant:2");
+        }
     }
     drop(control);
 }

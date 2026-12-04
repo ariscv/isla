@@ -40,7 +40,9 @@ pub struct Config {
     pub lock: PathBuf,
     pub files: PathBuf,
     pub observer: PathBuf,
-    pub known_mismatches: Option<PathBuf>,
+    pub allowed_mismatches: Option<PathBuf>,
+    pub known_bugs: Option<PathBuf>,
+    pub known_bug_policy: super::options::KnownBugPolicy,
     pub output: PathBuf,
     pub workers: usize,
     pub timeout: u64,
@@ -225,6 +227,7 @@ fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool)
                     std::fs::File::open(directory.join("result.json")).expect("worker 缺少 result.json"),
                 )
                 .expect("worker 结果 JSON 损坏");
+                normalize_legacy_python_mismatch(&mut value);
                 assert_eq!(value["sample_id"], sample.sample_id);
                 if value["log"].is_string() {
                     // Python 在读取整个合并日志并完成分类后才发布 result.json。
@@ -261,8 +264,30 @@ fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool)
     result
 }
 
+pub(super) fn normalize_legacy_python_mismatch(result: &mut Value) {
+    let Some(mismatch) = result.get_mut("mismatch") else {
+        return;
+    };
+    let mismatch = mismatch.as_object_mut().expect("Python 结果的 mismatch 必须是对象");
+    if mismatch.contains_key("category") {
+        return;
+    }
+    let rule =
+        mismatch.get("rule_id").and_then(Value::as_str).or_else(|| mismatch.get("known_rule").and_then(Value::as_str));
+    let (category, policy) = match rule {
+        None => ("unknown", None),
+        Some("R-XS-001" | "xs_leaf_ppn_af_over_permission_pf") => ("known_bug", Some("filter")),
+        Some("R-DIFF-001" | FAULT_PRIORITY_RULE) => ("allowed_mismatch", None),
+        Some(rule) => panic!("Python 备份后端返回未登记规则：{rule}"),
+    };
+    mismatch.insert("category".into(), json!(category));
+    if let Some(policy) = policy {
+        mismatch.insert("policy".into(), json!(policy));
+    }
+}
+
 pub(super) fn failure_result(sample_id: u64, bucket: &str, reason: String) -> Value {
-    json!({"sample_id":sample_id,"bucket":bucket,"reason":reason,"agree":false,"isla_cause":Value::Null,"xs_cause":Value::Null,"nemu_cause":Value::Null,"isla_consistent_side":"unobserved","phase":"worker","mismatch":{"filtered":false,"known_rule":Value::Null,"group_key":Value::Null},"elf_sha256":Value::Null})
+    json!({"sample_id":sample_id,"bucket":bucket,"reason":reason,"agree":false,"isla_cause":Value::Null,"xs_cause":Value::Null,"nemu_cause":Value::Null,"isla_consistent_side":"unobserved","phase":"worker","mismatch":{"category":"unknown","filtered":false,"known_rule":Value::Null,"group_key":Value::Null},"elf_sha256":Value::Null})
 }
 
 pub(super) struct ProcessOutcome {
@@ -478,7 +503,9 @@ else:
             lock: root.join("lock"),
             files: root.join("files"),
             observer: root.join("observer"),
-            known_mismatches: None,
+            allowed_mismatches: None,
+            known_bugs: None,
+            known_bug_policy: crate::isarch::fuzz::KnownBugPolicy::Filter,
             output: root.clone(),
             workers: 2,
             timeout: 1,

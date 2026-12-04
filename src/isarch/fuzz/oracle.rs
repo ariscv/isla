@@ -33,24 +33,27 @@ impl Oracle for ThreeWayOracle {
             Some(super::difftest::FAULT_PRIORITY_RULE) => Some("R-DIFF-001"),
             Some(rule) => panic!("未登记编号的窄规则：{rule}"),
         };
-        assert!(
-            observed["mismatch"]["filtered"] != true
-                || rule_id.is_some()
-                || observed["mismatch"]["known_rule"].is_null(),
-            "精确 key 过滤不得伪造规则编号"
+        let category = observed["mismatch"]["category"].as_str().unwrap_or("unknown");
+        assert!(matches!(category, "allowed_mismatch" | "known_bug" | "unknown"), "未知差分分类");
+        assert_eq!(
+            observed["mismatch"]["filtered"] == true,
+            category == "allowed_mismatch" || (category == "known_bug" && observed["mismatch"]["policy"] == "filter"),
+            "差分分类与过滤标记不一致"
         );
-        assert!(rule_id.is_none() || observed["mismatch"]["filtered"] == true, "登记规则必须过滤分歧");
-        let classification = match (rule_id, observed["bucket"].as_str().unwrap()) {
-            (Some("R-DIFF-001"), _) => "suspected-fault-priority",
-            (Some(_), _) => "suspected-known",
-            (None, _) if observed["mismatch"]["filtered"] == true => "suspected-known",
-            (None, "outside-common-ram") => "outside-common-ram",
-            (None, _) if infrastructure => "infrastructure",
-            (None, _) => "disagreement",
+        let classification = match (category, rule_id, observed["bucket"].as_str().unwrap()) {
+            ("allowed_mismatch", Some("R-DIFF-001"), _) => "suspected-fault-priority",
+            ("allowed_mismatch", _, _) => "allowed-mismatch",
+            ("known_bug", _, _) => "suspected-known",
+            ("unknown", _, "outside-common-ram") => "outside-common-ram",
+            ("unknown", _, _) if infrastructure => "infrastructure",
+            ("unknown", _, _) => "disagreement",
+            _ => panic!("未知差分分类"),
         };
-        Some(
-            json!({"fields":fields,"phase":observed["phase"],"rule_id":rule_id,"filtered":observed["mismatch"]["filtered"],"infrastructure":infrastructure,
-            "classification":classification,"isla_cause":expected["isla_cause"],"xs_cause":observed["xs_cause"],"nemu_cause":observed["nemu_cause"],"observation":observed}),
-        )
+        let mut finding = json!({"fields":fields,"phase":observed["phase"],"rule_id":rule_id,"filtered":observed["mismatch"]["filtered"],"infrastructure":infrastructure,
+            "classification":classification,"mismatch_category":category,"isla_cause":expected["isla_cause"],"xs_cause":observed["xs_cause"],"nemu_cause":observed["nemu_cause"],"observation":observed});
+        if category == "known_bug" {
+            finding["known_bug_policy"] = observed["mismatch"]["policy"].clone();
+        }
+        Some(finding)
     }
 }
