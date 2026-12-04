@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/effects/guarded-vector-read-assertion.sail

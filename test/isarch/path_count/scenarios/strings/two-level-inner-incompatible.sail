@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/strings/two-level-inner-incompatible.sail

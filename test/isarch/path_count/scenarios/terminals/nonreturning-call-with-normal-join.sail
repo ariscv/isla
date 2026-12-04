@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/terminals/nonreturning-call-with-normal-join.sail

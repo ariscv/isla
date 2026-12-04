@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/strings/format-merged-symbolic-bits.sail

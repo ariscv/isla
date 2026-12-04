@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/references/union-reference-same.sail

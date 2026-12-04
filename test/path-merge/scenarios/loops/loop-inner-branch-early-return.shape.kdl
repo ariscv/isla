@@ -1,0 +1,364 @@
+shape loop-inner-branch-early-return
+observe out_value
+
+mode off {
+    fork choose-entry at="match_entry:111" {
+        arm "(or (= path_first #b00) (= path_first #b01))" {
+            fork choose-entry-nomatch at="match_entry:112" {
+                arm "(= path_first #b00)" {
+                    fork choose-entry at="match_entry:111" {
+                        arm "(or (= path_second #b00) (= path_second #b01))" {
+                            fork choose-entry-nomatch at="match_entry:112" {
+                                arm "(= path_second #b00)" {
+                                    fork choose-entry at="match_entry:111" {
+                                        arm "(or (= path_third #b00) (= path_third #b01))" {
+                                            fork choose-entry-nomatch at="match_entry:112" {
+                                                arm "(= path_third #b00)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(and (= path_first #b00) (and (= path_second #b00) (= path_third #b00)))"
+                                                        return "true"
+                                                        reg out_value "#x00"
+                                                    }
+                                                }
+                                                arm "(= path_third #b01)" {
+                                                    ret scan-ret-1 at="scan:#1" {
+                                                        leaf done at="prop:end" kind="normal" {
+                                                            guard "(and (= path_first #b00) (and (= path_second #b00) (= path_third #b01)))"
+                                                            return "true"
+                                                            reg out_value "#x05"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_third #b10) (= path_third #b11))" {
+                                            fork choose-entry-nomatch-2 at="match_entry:114" {
+                                                arm "(= path_third #b10)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(and (= path_first #b00) (and (= path_second #b00) (= path_third #b10)))"
+                                                        return "true"
+                                                        reg out_value "#x00"
+                                                    }
+                                                }
+                                                arm "(= path_third #b11)" {
+                                                    ret scan-ret-2 at="scan:#2" {
+                                                        leaf done at="prop:end" kind="normal" {
+                                                            guard "(and (= path_first #b00) (and (= path_second #b00) (= path_third #b11)))"
+                                                            return "true"
+                                                            reg out_value "#x06"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                arm "(= path_second #b01)" {
+                                    ret scan-ret-1 at="scan:#1" {
+                                        leaf done at="prop:end" kind="normal" {
+                                            guard "(and (= path_first #b00) (= path_second #b01))"
+                                            return "true"
+                                            reg out_value "#x03"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        arm "(or (= path_second #b10) (= path_second #b11))" {
+                            fork choose-entry-nomatch-2 at="match_entry:114" {
+                                arm "(= path_second #b10)" {
+                                    fork choose-entry at="match_entry:111" {
+                                        arm "(or (= path_third #b00) (= path_third #b01))" {
+                                            fork choose-entry-nomatch at="match_entry:112" {
+                                                arm "(= path_third #b00)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(and (= path_first #b00) (and (= path_second #b10) (= path_third #b00)))"
+                                                        return "true"
+                                                        reg out_value "#x00"
+                                                    }
+                                                }
+                                                arm "(= path_third #b01)" {
+                                                    ret scan-ret-1 at="scan:#1" {
+                                                        leaf done at="prop:end" kind="normal" {
+                                                            guard "(and (= path_first #b00) (and (= path_second #b10) (= path_third #b01)))"
+                                                            return "true"
+                                                            reg out_value "#x05"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_third #b10) (= path_third #b11))" {
+                                            fork choose-entry-nomatch-2 at="match_entry:114" {
+                                                arm "(= path_third #b10)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(and (= path_first #b00) (and (= path_second #b10) (= path_third #b10)))"
+                                                        return "true"
+                                                        reg out_value "#x00"
+                                                    }
+                                                }
+                                                arm "(= path_third #b11)" {
+                                                    ret scan-ret-2 at="scan:#2" {
+                                                        leaf done at="prop:end" kind="normal" {
+                                                            guard "(and (= path_first #b00) (and (= path_second #b10) (= path_third #b11)))"
+                                                            return "true"
+                                                            reg out_value "#x06"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                arm "(= path_second #b11)" {
+                                    ret scan-ret-2 at="scan:#2" {
+                                        leaf done at="prop:end" kind="normal" {
+                                            guard "(and (= path_first #b00) (= path_second #b11))"
+                                            return "true"
+                                            reg out_value "#x04"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                arm "(= path_first #b01)" {
+                    ret scan-ret-1 at="scan:#1" {
+                        leaf done at="prop:end" kind="normal" {
+                            guard "(= path_first #b01)"
+                            return "true"
+                            reg out_value "#x01"
+                        }
+                    }
+                }
+            }
+        }
+        arm "(or (= path_first #b10) (= path_first #b11))" {
+            fork choose-entry-nomatch-2 at="match_entry:114" {
+                arm "(= path_first #b10)" {
+                    fork choose-entry at="match_entry:111" {
+                        arm "(or (= path_second #b00) (= path_second #b01))" {
+                            fork choose-entry-nomatch at="match_entry:112" {
+                                arm "(= path_second #b00)" {
+                                    fork choose-entry at="match_entry:111" {
+                                        arm "(or (= path_third #b00) (= path_third #b01))" {
+                                            fork choose-entry-nomatch at="match_entry:112" {
+                                                arm "(= path_third #b00)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(and (= path_first #b10) (and (= path_second #b00) (= path_third #b00)))"
+                                                        return "true"
+                                                        reg out_value "#x00"
+                                                    }
+                                                }
+                                                arm "(= path_third #b01)" {
+                                                    ret scan-ret-1 at="scan:#1" {
+                                                        leaf done at="prop:end" kind="normal" {
+                                                            guard "(and (= path_first #b10) (and (= path_second #b00) (= path_third #b01)))"
+                                                            return "true"
+                                                            reg out_value "#x05"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_third #b10) (= path_third #b11))" {
+                                            fork choose-entry-nomatch-2 at="match_entry:114" {
+                                                arm "(= path_third #b10)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(and (= path_first #b10) (and (= path_second #b00) (= path_third #b10)))"
+                                                        return "true"
+                                                        reg out_value "#x00"
+                                                    }
+                                                }
+                                                arm "(= path_third #b11)" {
+                                                    ret scan-ret-2 at="scan:#2" {
+                                                        leaf done at="prop:end" kind="normal" {
+                                                            guard "(and (= path_first #b10) (and (= path_second #b00) (= path_third #b11)))"
+                                                            return "true"
+                                                            reg out_value "#x06"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                arm "(= path_second #b01)" {
+                                    ret scan-ret-1 at="scan:#1" {
+                                        leaf done at="prop:end" kind="normal" {
+                                            guard "(and (= path_first #b10) (= path_second #b01))"
+                                            return "true"
+                                            reg out_value "#x03"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        arm "(or (= path_second #b10) (= path_second #b11))" {
+                            fork choose-entry-nomatch-2 at="match_entry:114" {
+                                arm "(= path_second #b10)" {
+                                    fork choose-entry at="match_entry:111" {
+                                        arm "(or (= path_third #b00) (= path_third #b01))" {
+                                            fork choose-entry-nomatch at="match_entry:112" {
+                                                arm "(= path_third #b00)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(and (= path_first #b10) (and (= path_second #b10) (= path_third #b00)))"
+                                                        return "true"
+                                                        reg out_value "#x00"
+                                                    }
+                                                }
+                                                arm "(= path_third #b01)" {
+                                                    ret scan-ret-1 at="scan:#1" {
+                                                        leaf done at="prop:end" kind="normal" {
+                                                            guard "(and (= path_first #b10) (and (= path_second #b10) (= path_third #b01)))"
+                                                            return "true"
+                                                            reg out_value "#x05"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        arm "(or (= path_third #b10) (= path_third #b11))" {
+                                            fork choose-entry-nomatch-2 at="match_entry:114" {
+                                                arm "(= path_third #b10)" {
+                                                    leaf done at="prop:end" kind="normal" {
+                                                        guard "(and (= path_first #b10) (and (= path_second #b10) (= path_third #b10)))"
+                                                        return "true"
+                                                        reg out_value "#x00"
+                                                    }
+                                                }
+                                                arm "(= path_third #b11)" {
+                                                    ret scan-ret-2 at="scan:#2" {
+                                                        leaf done at="prop:end" kind="normal" {
+                                                            guard "(and (= path_first #b10) (and (= path_second #b10) (= path_third #b11)))"
+                                                            return "true"
+                                                            reg out_value "#x06"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                arm "(= path_second #b11)" {
+                                    ret scan-ret-2 at="scan:#2" {
+                                        leaf done at="prop:end" kind="normal" {
+                                            guard "(and (= path_first #b10) (= path_second #b11))"
+                                            return "true"
+                                            reg out_value "#x04"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                arm "(= path_first #b11)" {
+                    ret scan-ret-2 at="scan:#2" {
+                        leaf done at="prop:end" kind="normal" {
+                            guard "(= path_first #b11)"
+                            return "true"
+                            reg out_value "#x02"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-entry at="match_entry:111" {
+        arm "(or (= path_first #b00) (= path_first #b01))" {
+            fork choose-entry-nomatch at="match_entry:112" {
+                arm "(= path_first #b00)"
+                arm "(= path_first #b01)"
+            }
+        }
+        arm "(or (= path_first #b10) (= path_first #b11))" {
+            fork choose-entry-nomatch-2 at="match_entry:114" {
+                arm "(= path_first #b10)"
+                arm "(= path_first #b11)"
+            }
+        }
+    }
+    join match-entry-join-end at="match_entry:end"
+    fork choose-nomatch at="scan:125" {
+        arm "(or (= path_first #b00) (= path_first #b10))" {
+            fork choose-entry at="match_entry:111" {
+                arm "(or (= path_second #b00) (= path_second #b01))" {
+                    fork choose-entry-nomatch at="match_entry:112" {
+                        arm "(= path_second #b00)"
+                        arm "(= path_second #b01)"
+                    }
+                }
+                arm "(or (= path_second #b10) (= path_second #b11))" {
+                    fork choose-entry-nomatch-2 at="match_entry:114" {
+                        arm "(= path_second #b10)"
+                        arm "(= path_second #b11)"
+                    }
+                }
+            }
+        }
+        arm "(or (= path_first #b01) (= path_first #b11))" {
+            fork choose-partialmatch-get-slice-int at="scan:126" {
+                arm "(= path_first #b01)" {
+                    ret scan-ret-1 at="scan:#1"
+                }
+                arm "(= path_first #b11)" {
+                    ret scan-ret-2 at="scan:#2"
+                }
+            }
+        }
+    }
+    join match-entry-join-end at="match_entry:end"
+    fork choose-nomatch at="scan:125" {
+        arm "(or (= path_second #b00) (= path_second #b10))" {
+            fork choose-entry at="match_entry:111" {
+                arm "(or (= path_third #b00) (= path_third #b01))" {
+                    fork choose-entry-nomatch at="match_entry:112" {
+                        arm "(= path_third #b00)"
+                        arm "(= path_third #b01)"
+                    }
+                }
+                arm "(or (= path_third #b10) (= path_third #b11))" {
+                    fork choose-entry-nomatch-2 at="match_entry:114" {
+                        arm "(= path_third #b10)"
+                        arm "(= path_third #b11)"
+                    }
+                }
+            }
+        }
+        arm "(or (= path_second #b01) (= path_second #b11))" {
+            fork choose-partialmatch-get-slice-int at="scan:126" {
+                arm "(= path_second #b01)" {
+                    ret scan-ret-1 at="scan:#1"
+                }
+                arm "(= path_second #b11)" {
+                    ret scan-ret-2 at="scan:#2"
+                }
+            }
+        }
+    }
+    join match-entry-join-end at="match_entry:end"
+    fork choose-nomatch at="scan:125" {
+        arm "(or (= path_third #b00) (= path_third #b10))"
+        arm "(or (= path_third #b01) (= path_third #b11))" {
+            fork choose-partialmatch-get-slice-int at="scan:126" {
+                arm "(= path_third #b01)" {
+                    ret scan-ret-1 at="scan:#1"
+                }
+                arm "(= path_third #b11)" {
+                    ret scan-ret-2 at="scan:#2"
+                }
+            }
+        }
+    }
+    join scan-join-end at="scan:end"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_value "(ite (and (or (= path_first #b00) (= path_first #b10)) (and (or (= path_second #b00) (= path_second #b10)) (or (= path_third #b00) (= path_third #b10)))) #x00 (ite (and (or (= path_first #b00) (= path_first #b10)) (and (or (= path_second #b00) (= path_second #b10)) (= path_third #b01))) #x05 (ite (and (or (= path_first #b00) (= path_first #b10)) (and (or (= path_second #b00) (= path_second #b10)) (= path_third #b11))) #x06 (ite (and (or (= path_first #b00) (= path_first #b10)) (= path_second #b01)) #x03 (ite (and (or (= path_first #b00) (= path_first #b10)) (= path_second #b11)) #x04 (ite (= path_first #b01) #x01 #x02))))))"
+    }
+}

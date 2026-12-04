@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/memory/read-address-constant.sail

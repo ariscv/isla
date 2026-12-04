@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/strings/reverse-string-mapping.sail

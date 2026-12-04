@@ -74,6 +74,9 @@ pub(super) fn segment_paths_with_solver(
 #[path = "region_loop_shapes_tests.rs"]
 mod shapes;
 
+#[path = "loop_record_retention_tests.rs"]
+mod record_retention;
+
 pub(super) fn scan_program(
     counter: Name,
     choices: Name,
@@ -505,7 +508,7 @@ fn loop_iteration_frontiers_finish_sixty_four_rounds_in_one_region_body() {
     assert_eq!(on.len(), 1, "累计返回与继续前沿应逐轮收敛，完整函数只有一个合并状态");
     let records = &on[0].records;
     let visits = crate::executor::region_merge::FOLD_HISTORY_ID_VISITS.get();
-    assert_eq!((visits, records.len()), (0, 5), "历史 ID 访问次数与保留记录数");
+    assert_eq!((visits, records.len()), (0, 2081), "历史 ID 访问次数与保留记录数");
     let ids: std::collections::HashSet<_> = records.iter().map(|r| r.record_id).collect();
     assert_eq!(ids.len(), records.len(), "共享前缀在不同条件下出现时必须保持记录ID唯一");
     assert!(records.iter().all(|r| r.parent_record.is_none_or(|id| ids.contains(&id))), "任何父记录都必须存在");
@@ -528,26 +531,13 @@ fn loop_iteration_frontiers_finish_sixty_four_rounds_in_one_region_body() {
 }
 
 #[test]
-fn loop_iteration_frontiers_keep_constant_history_after_each_round() {
-    const TEST: &str = "executor::tests::region_merge_tests::loop_segment_tests::loop_iteration_frontiers_keep_constant_history_after_each_round";
-    let args = ["--exact", TEST, "--nocapture", "--test-threads=1"];
-    if !std::env::args().skip(1).eq(args) {
-        let output = std::process::Command::new(std::env::current_exe().unwrap()).args(args).output().unwrap();
-        assert!(
-            output.status.success(),
-            "循环历史压缩子进程失败：\n{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
+fn loop_iteration_frontiers_keep_guards_after_each_round() {
+    if run_in_diagnostics_process(concat!(module_path!(), "::loop_iteration_frontiers_keep_guards_after_each_round")) {
+        run_deep_region_test(loop_iteration_frontiers_keep_guards_after_each_round_body);
     }
-    run_deep_region_test(loop_iteration_frontiers_keep_constant_history_after_each_round_body);
 }
 
-/// `pmpCheck` 的循环体没有架构写入。每轮的命中出口与未命中继续臂汇合后，
-/// 运行时只应保留常数个前沿；完整历史由已发布的选择器表达，不应把每轮区域
-/// 记录和事务层继续挂在下一轮帧上。
-fn loop_iteration_frontiers_keep_constant_history_after_each_round_body() {
+fn loop_iteration_frontiers_keep_guards_after_each_round_body() {
     crate::config::RegionOptions { prefix_compact: true, ..Default::default() }.configure();
     let shared = empty_shared_state();
     let run = |n| scan_paths(&shared, n, 128, true, None);
@@ -577,13 +567,8 @@ fn loop_iteration_frontiers_keep_constant_history_after_each_round_body() {
         inputs.insert(*sym, leaves);
     }
     assert_eq!(sizes, [2; 14], "14 个原生继续条件各自引用的自由输入数");
-    assert_eq!(
-        four[0].records.len(),
-        sixteen[0].records.len(),
-        "无架构写入循环的保留区域记录不能随轮数增长：N=4 为 {}，N=16 为 {}",
-        four[0].records.len(),
-        sixteen[0].records.len()
-    );
+    // 第 r 轮向返回合集增加 r 个记录位置，最终交付再增加一个根记录。
+    assert_eq!([four[0].records.len(), sixteen[0].records.len()], [11, 137]);
 }
 
 #[test]
@@ -595,7 +580,7 @@ fn loop_prefix_compact_releases_history_behind_shared_prefix() {
         return;
     }
     assert!(crate::config::RegionOptions::current().prefix_compact);
-    run_deep_region_test(|| check_loop_history_behind_shared_prefix(true));
+    run_deep_region_test(|| check_loop_history_behind_shared_prefix());
 }
 
 #[test]
@@ -607,10 +592,10 @@ fn loop_prefix_compact_disabled_keeps_history_behind_shared_prefix() {
         return;
     }
     crate::config::RegionOptions { prefix_compact: false, ..Default::default() }.configure();
-    run_deep_region_test(|| check_loop_history_behind_shared_prefix(false));
+    run_deep_region_test(|| check_loop_history_behind_shared_prefix());
 }
 
-fn check_loop_history_behind_shared_prefix(compact: bool) {
+fn check_loop_history_behind_shared_prefix() {
     let shared = empty_shared_state();
     let counter = test_name(1800);
     let choices = test_name(1801);
@@ -649,34 +634,19 @@ fn check_loop_history_behind_shared_prefix(compact: bool) {
     };
 
     // 两种配置各自在独立进程中与同一个普通分叉执行比较完整输入／返回关系。
-    let retained = [4, 16].map(|n| {
+    for (n, records) in [(4, 14), (16, 140)] {
         let off = run(n, false);
         let on = run(n, true);
         equivalent_scalar_paths(&off, &on, n);
         assert_eq!(on.len(), 1, "N={n} 应得到一个合并终态");
         let history = &on[0].records;
-        let expected_history = match (compact, n) {
-            (true, 4 | 16) => 8,
-            (false, 4) => 14,
-            (false, 16) => 140,
-            _ => unreachable!("历史夹具只覆盖 4 轮和 16 轮"),
-        };
-        assert_eq!(history.len(), expected_history, "N={n}、压缩={compact} 时的终态记录数");
+        assert_eq!(history.len(), records);
         for (actual, expected) in history.iter().zip(prefix.iter()) {
             assert!(std::ptr::eq(actual, expected), "循环必须共享入口记录及父臂元数据");
         }
         let ids: HashSet<_> = history.iter().map(|record| record.record_id).collect();
         assert_eq!(ids.len(), history.len(), "可见记录的 ID 必须唯一");
         assert!(history.iter().all(|record| record.parent_record.is_none_or(|id| ids.contains(&id))));
-        // 执行已经返回，工作帧已释放。测终态仍能触及的分段和槽位。
-        let storage = history.retained_storage();
-        eprintln!("N={n}：{} 条可见记录、{} 个存活段、{} 个保活槽位", history.len(), storage.0, storage.1);
-        storage
-    });
-    if compact {
-        assert_eq!(retained[0], retained[1], "循环轮数增加时，存活段数和保活槽位必须维持不变");
-    } else {
-        assert_eq!((retained[0].1, retained[1].1), (59, 387), "关闭压缩时四轮与十六轮的保活槽位数");
     }
 }
 

@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/loops/loop-register-readback.sail

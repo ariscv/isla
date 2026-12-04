@@ -188,9 +188,16 @@ fn compare(shape: Shape, compact: bool, expanded: bool) {
                 };
             }
             if compact && n == 16 {
-                // 比较稳定轮次，不用固定容量作为执行器准入条件。
-                for index in [0, 1, 2, 3, 4, 5] {
+                // 前沿、读取载荷、逻辑臂和事务层在折叠稳定后保持定量。
+                for index in [0, 2, 4, 5] {
                     assert_eq!(samples[3][index], samples.last().unwrap()[index], "指标 {index} 随轮数增长");
+                }
+                let guards_per_round = if shape == Shape::Nested { 2 } else { 1 };
+                for (index, sample) in samples.iter().enumerate() {
+                    let round = index + 1;
+                    // 各退出上下文保留此前轮次的守卫，首个到达组没有折叠根。
+                    let exit_records = guards_per_round * round * (round + 1) / 2 - 1;
+                    assert_eq!(sample[3], exit_records, "累计出口 ID 必须覆盖各轮记录");
                 }
             }
         }

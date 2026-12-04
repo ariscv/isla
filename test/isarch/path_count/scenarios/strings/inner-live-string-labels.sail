@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/strings/inner-live-string-labels.sail

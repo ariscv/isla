@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/strings/four-level-middle-incompatible.sail

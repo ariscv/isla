@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/references/scoped-register-reference-read.sail

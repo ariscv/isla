@@ -10,6 +10,8 @@ pub(super) const MODEL_EXCEPTION_FILTER_SCOPE: &str = "prestates-excluding-filte
 pub(super) struct SolveSummary {
     #[serde(skip)]
     pub solver_path_drops: SolverPathDrops,
+    #[serde(skip)]
+    pub path_count: isla_lib::executor::PathCount,
     #[serde(skip_serializing_if = "Option::is_none", rename = "stop_reason")]
     pub stop_reason: Option<String>,
     pub uncertified: bool,
@@ -70,6 +72,7 @@ impl SolveSummary {
             value["filtered-model-exception-scope"] = json!(MODEL_EXCEPTION_FILTER_SCOPE);
         }
         value["model-coverage"] = json!("not-measured");
+        value["path-count"] = self.path_count.json(self.stop_reason.is_some());
         if self.solver_path_drops.count > 0 {
             value["valid"] = json!(false);
             value["invalid_reasons"] = json!(["solver_timeout_dropped_paths"]);
@@ -111,6 +114,7 @@ impl SolveSummary {
 
     pub fn merge(&mut self, other: &Self) {
         self.solver_path_drops.merge(&other.solver_path_drops);
+        self.path_count.merge(&other.path_count);
         self.stop_reason = self.stop_reason.take().or_else(|| other.stop_reason.clone());
         self.uncertified |= other.uncertified;
         self.filtered_model_exception_arms += other.filtered_model_exception_arms;

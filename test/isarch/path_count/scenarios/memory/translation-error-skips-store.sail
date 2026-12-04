@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/memory/translation-error-skips-store.sail

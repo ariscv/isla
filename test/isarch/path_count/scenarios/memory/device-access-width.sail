@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/memory/device-access-width.sail

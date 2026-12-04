@@ -1,0 +1,1 @@
+../../../../path-merge/scenarios/values/vector-index-symbolic.sail
