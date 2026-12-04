@@ -1,5 +1,25 @@
 //! 公共命令选项与模式约束。
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub(super) fn difftest_source_dir(manifest: &Path) -> PathBuf {
+    manifest
+        .ancestors()
+        .map(|root| root.join("difftest-xiangshan"))
+        .find(|path| path.is_dir())
+        .unwrap_or_else(|| manifest.join("difftest-xiangshan"))
+}
+
+pub(super) fn configure_paging_tools(command: &mut std::process::Command) {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (name, default) in [
+        ("DIFFTEST_XIANGSHAN_DIR", difftest_source_dir(manifest)),
+        ("PT_DECODE_DIR", manifest.join("agents/path_merge_call_support/pt_decode")),
+    ] {
+        if std::env::var_os(name).is_none() {
+            command.env(name, default);
+        }
+    }
+}
 
 /// 差分执行器构建本机测试程序时使用的选项。
 #[derive(Clone, Debug)]
@@ -98,6 +118,15 @@ pub struct Options {
 }
 impl Options {
     pub fn parse(matches: &getopts::Matches) -> Result<Self, String> {
+        let source = std::env::var_os("DIFFTEST_XIANGSHAN_DIR").map(PathBuf::from);
+        Self::parse_with_workspace(matches, Path::new(env!("CARGO_MANIFEST_DIR")), source.as_deref())
+    }
+
+    fn parse_with_workspace(
+        matches: &getopts::Matches,
+        manifest: &Path,
+        source: Option<&Path>,
+    ) -> Result<Self, String> {
         let mode = match matches.opt_str("fuzz-mode").as_deref() {
             Some("judge-only") => Mode::JudgeOnly,
             Some("replay-log") => Mode::ReplayLog,
@@ -146,16 +175,8 @@ impl Options {
             difftest: match matches.opt_str("executor").as_deref() {
                 None | Some("model") => None,
                 Some("difftest") => {
-                    let base = std::env::var("DIFFTEST_XIANGSHAN_DIR")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|_| {
-                            PathBuf::from(
-                                "/data1/baiyifan/workplace/isla-runner/.worktree/replay-p0/difftest-xiangshan",
-                            )
-                        })
-                        .parent()
-                        .unwrap()
-                        .join("output/ecfg4b");
+                    let source = source.map_or_else(|| difftest_source_dir(manifest), Path::to_path_buf);
+                    let base = source.parent().unwrap_or(&source).join("output/ecfg4b");
                     let path = |name: &str, default: PathBuf| -> Result<PathBuf, String> {
                         let path = matches.opt_str(name).map(PathBuf::from).unwrap_or(default);
                         std::fs::canonicalize(&path).map_err(|error| format!("--{name}: {error}（{}）", path.display()))
@@ -238,21 +259,27 @@ impl Options {
                         worker_default
                     };
                     let files_default = base.join("files.json");
-                    let files = if matches!(host, EmuHost::Local) {
-                        path("difftest-files", files_default)?
-                    } else {
-                        files_default
+                    let local = matches!(host, EmuHost::Local);
+                    let asset = |name: &str, default: PathBuf| {
+                        if matches.opt_present(name) {
+                            return path(name, default);
+                        }
+                        std::fs::canonicalize(&default).map_err(|error| {
+                            let files = if local { "--difftest-files、" } else { "" };
+                            format!("缺少差分执行默认资产，请显式传递 {files}--difftest-profile、--difftest-lock、--difftest-observer（--{name}：{}：{error}）", default.display())
+                        })
                     };
+                    let files = if local { asset("difftest-files", files_default)? } else { files_default };
                     Some(super::difftest::Config {
                         backend,
                         host,
                         testcase,
                         max_cycles,
                         worker,
-                        profile: path("difftest-profile", base.join("profile.json"))?,
-                        lock: path("difftest-lock", base.join("profile.lock.json"))?,
+                        profile: asset("difftest-profile", base.join("profile.json"))?,
+                        lock: asset("difftest-lock", base.join("profile.lock.json"))?,
                         files,
-                        observer: path("difftest-observer", base.join("nemu_native_observer.so"))?,
+                        observer: asset("difftest-observer", base.join("nemu_native_observer.so"))?,
                         output: PathBuf::from(required("fuzz-output")?).join("difftest"),
                         workers,
                         timeout,
@@ -304,7 +331,6 @@ impl Options {
 #[cfg(test)]
 mod cache_fuzz_tests {
     use super::*;
-
     #[test]
     fn local_emu_workers_follow_available_parallelism_with_four_worker_floor() {
         let expected = std::thread::available_parallelism().map_or(4, |parallelism| parallelism.get() / 4).max(4);
@@ -396,6 +422,34 @@ mod cache_fuzz_tests {
         let workers = (max_workers + 1).to_string();
         let error = parse_local_difftest(&["--difftest-workers", &workers]).unwrap_err();
         assert!(error.contains(&format!("1..{max_workers}")), "{error}");
+    }
+
+    #[test]
+    fn difftest_reports_the_required_options_when_default_assets_are_missing() {
+        let matches = parser()
+            .parse([
+                "--fuzz-mode",
+                "campaign",
+                "--fuzz-scenario",
+                "example",
+                "--fuzz-output",
+                "unused",
+                "--fuzz-corpus",
+                "unused.jsonl",
+                "--fuzz-control-percent",
+                "0",
+                "--executor",
+                "difftest",
+            ])
+            .unwrap();
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/missing-assets/isla");
+        // 夹具中的仓库根隔离于真实部署目录。仅创建标记，不创建默认资产。
+        std::fs::create_dir_all(manifest.parent().unwrap().join("difftest-xiangshan")).unwrap();
+        let err = Options::parse_with_workspace(&matches, &manifest, None).unwrap_err();
+        assert_eq!(
+            err.split_once('（').unwrap().0,
+            "缺少差分执行默认资产，请显式传递 --difftest-files、--difftest-profile、--difftest-lock、--difftest-observer"
+        );
     }
 
     #[test]

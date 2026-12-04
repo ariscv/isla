@@ -208,7 +208,29 @@ fn instruction(sample: &Sample) -> Result<Instruction, String> {
     })
 }
 
-pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> Result<Generated, String> {
+pub(in crate::isarch::fuzz) fn memory_cause(result: &Value) -> Option<u64> {
+    match result["ctor"].as_str()? {
+        "Retire_Success" if result["value"] == serde_json::json!({"unit":true}) => Some(0),
+        "Memory_Exception" => {
+            let exception = &result["value"]["struct"]["tuple#%bv64_%union zExceptionType1"];
+            if exception["value"] != serde_json::json!({"unit":true}) {
+                return None;
+            }
+            match exception["ctor"].as_str()? {
+                "E_Load_Addr_Align" => Some(4),
+                "E_Load_Access_Fault" => Some(5),
+                "E_SAMO_Addr_Align" => Some(6),
+                "E_SAMO_Access_Fault" => Some(7),
+                "E_Load_Page_Fault" => Some(13),
+                "E_SAMO_Page_Fault" => Some(15),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> Result<Generated, GenerateError> {
     if sample.schema_version != 1 || sample.truncated || sample.terminal != Terminal::Normal {
         return Err("要求返回完整执行结果的 samples v1 样本".into());
     }
@@ -264,11 +286,11 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     }
     for csr in ["medeleg", "mideleg"] {
         if integer(&platform.csr_init[csr])? != 0 {
-            return Err(format!("机器态出口要求平台 {csr}=0"));
+            return Err(format!("机器态出口要求平台 {csr}=0").into());
         }
         if let Some(actual) = pre.get(csr) {
             if bits(actual, 64)? != 0 {
-                return Err(format!("样本 {csr} 与机器态出口冲突"));
+                return Err(format!("样本 {csr} 与机器态出口冲突").into());
             }
         }
     }
@@ -348,7 +370,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
                 .collect::<Result<Vec<_>, _>>()?
                 .contains(&value)
             {
-                return Err(format!("{key} 不满足场景约束"));
+                return Err(format!("{key} 不满足场景约束").into());
             }
         }
     }
@@ -357,29 +379,15 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
             return Err("指令不满足场景访问约束".into());
         }
     }
-    let cause = match sample.result["ctor"].as_str() {
-        Some("Retire_Success") if sample.result["value"] == serde_json::json!({"unit":true}) => 0,
-        Some("Memory_Exception") => {
-            let fields = &sample.result["value"]["struct"];
-            if bits(&fields["tuple#%bv64_%union zExceptionType0"], 64)? != va {
-                return Err("样本异常地址与有效地址不一致".into());
-            }
-            let exception = &fields["tuple#%bv64_%union zExceptionType1"];
-            if exception["value"] != serde_json::json!({"unit":true}) {
-                return Err("异常类型载荷必须为 unit".into());
-            }
-            match (instruction.access, exception["ctor"].as_str()) {
-                (Access::Load, Some("E_Load_Page_Fault")) => 13,
-                (Access::Load, Some("E_Load_Access_Fault")) => 5,
-                (Access::Load, Some("E_Load_Addr_Align")) => 4,
-                (Access::Store, Some("E_SAMO_Page_Fault")) => 15,
-                (Access::Store, Some("E_SAMO_Access_Fault")) => 7,
-                (Access::Store, Some("E_SAMO_Addr_Align")) => 6,
-                _ => return Err("不支持此访存异常类型".into()),
-            }
+    let cause = memory_cause(&sample.result).ok_or("不支持此样本结果")?;
+    if cause != 0 {
+        if !matches!((instruction.access, cause), (Access::Load, 4 | 5 | 13) | (Access::Store, 6 | 7 | 15)) {
+            return Err("不支持此访存异常类型".into());
         }
-        _ => return Err("不支持此样本结果".into()),
-    };
+        if bits(&sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"], 64)? != va {
+            return Err("样本异常地址与有效地址不一致".into());
+        }
+    }
     if va & 7 != 0 && !matches!(cause, 4 | 6) {
         return Err("测试程序暂不支持拆分未对齐访存".into());
     }
@@ -397,11 +405,14 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     };
     let memory = memory(&sample.pre_memory)?;
     let post = self::memory(&sample.post_memory)?;
+    if let Some(address) = memory.keys().chain(post.keys()).find(|address| !platform.contains("ram", *address & !7)) {
+        return Err(GenerateError::OutsideCommonRam(*address));
+    }
     if memory.keys().ne(post.keys())
         || post.values().any(Option::is_none)
         || memory.keys().any(|address| !platform.ram(address & !7))
     {
-        return Err("前后内存地址集合必须一致且全部位于可重放 DRAM，后态必须已知".into());
+        return Err("前后内存地址集合必须一致并避开代码窗口，后态必须已知".into());
     }
     if (instruction.access != Access::Store || cause != 0) && memory.values().any(Option::is_none) {
         return Err("只有成功 STORE 的写后字节可以省略前态值".into());

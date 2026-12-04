@@ -10,6 +10,7 @@ use isla_lib::{bitvector::BV, executor::samples::Sample, ir::SharedState};
 use rand::RngCore;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufWriter, Write};
 use std::time::Instant;
 
 pub struct ClassScheduler {
@@ -184,7 +185,7 @@ pub(super) fn run<B: BV>(
         let guided_budget =
             options.budget.map(|budget| budget - ((budget as u128 * options.control_percent as u128) / 100) as usize);
         let mut attempts = 0;
-        let exhausted = 0;
+        let mut exhausted = 0;
         let mut generate_seconds = 0.0;
         let mut fast_seconds = 0.0;
         let mut certify_seconds = 0.0;
@@ -192,11 +193,13 @@ pub(super) fn run<B: BV>(
         let mut observations = Vec::new();
         let mut batch_scores = Vec::new();
         let mut corpus_added = Vec::new();
-        let model_cancellation =
-            (options.budget.is_none() && options.difftest.is_none()).then(super::difftest::CampaignCancellation::new);
+        let model_cancellation = options.difftest.is_none().then(super::difftest::CampaignCancellation::new);
         let mut hardware = options.difftest.clone().map(super::difftest::DifftestExecutor::new);
         let oracle = super::oracle::ThreeWayOracle;
-        let mut hardware_results = Vec::new();
+        let mut hardware_results = hardware
+            .as_ref()
+            .map(|_| BufWriter::new(std::fs::File::create(options.output.join("difftest-results.jsonl")).unwrap()));
+        let mut hardware_executed = 0;
         let mut hardware_timing = Vec::new();
         let mut findings = Vec::new();
         let mut groups = BTreeMap::<String, Value>::new();
@@ -204,22 +207,32 @@ pub(super) fn run<B: BV>(
         let mut agree = 0usize;
         let mut infrastructure = 0usize;
         let mut filtered = 0usize;
+        let mut duplicate_unknown = 0usize;
         let mut hardware_seconds = 0.0;
-        let cancelled = |hardware: &Option<super::difftest::DifftestExecutor>| {
-            isla_lib::executor::program_control::reason().is_some()
-                || model_cancellation.as_ref().is_some_and(super::difftest::CampaignCancellation::is_requested)
-                || hardware.as_ref().is_some_and(super::difftest::DifftestExecutor::is_cancelled)
-        };
-        while !cancelled(&hardware) {
+        let mut candidates_exhausted = false;
+        let (stop_reason, stop_signal) = loop {
+            let cancellation = model_cancellation
+                .as_ref()
+                .and_then(super::difftest::CampaignCancellation::reason)
+                .or_else(|| hardware.as_ref().and_then(super::difftest::DifftestExecutor::stop_reason));
+            match cancellation {
+                Some("program-timeout") => break ("program-timeout", None),
+                Some(signal) => break ("signal", Some(signal)),
+                None => (),
+            }
+            if candidates_exhausted {
+                break ("candidates-exhausted", None);
+            }
             let batch = if options.feedback {
                 weighted.next_batch(options.batch_size)
             } else {
                 scheduler.next_batch(options.batch_size)
             };
             if batch.is_empty() {
-                break;
+                break ("budget-exhausted", None);
             }
             let begin = samples.len();
+            let scheduled_begin = if options.feedback { weighted.position } else { scheduler.position };
             let mut pending_hits = hits.clone();
             let mut pending_selections = entries
                 .iter()
@@ -230,11 +243,15 @@ pub(super) fn run<B: BV>(
             let mut jobs = Vec::new();
             let mut completed = Vec::new();
             for (offset, parent_index) in batch.iter().enumerate() {
-                let id = (begin + offset) as u64;
+                let id = (scheduled_begin + offset) as u64;
                 let mut rng = random_stream(options.random_seed, &options.scenario, id);
                 let is_control = guided_budget
                     .map_or(id % 100 >= (100 - options.control_percent) as u64, |guided| id >= guided as u64);
                 if is_control {
+                    if controls.is_empty() {
+                        exhausted += 1;
+                        continue;
+                    }
                     let index = (rng.next_u64() % controls.len() as u64) as usize;
                     let mut sample = controls[index].clone();
                     sample.sample_id = id;
@@ -320,14 +337,25 @@ pub(super) fn run<B: BV>(
                 jobs.push(Job { target_index, parent: parent.clone(), record, rng });
             }
             generator.submit(jobs);
-            completed.extend(generator.drain());
+            for (id, generated) in generator.drain() {
+                match generated {
+                    Some((sample, record)) => completed.push((id, sample, record)),
+                    None => exhausted += 1,
+                }
+            }
+            generate_seconds += generate_start.elapsed().as_secs_f64();
+            if completed.is_empty() {
+                candidates_exhausted = true;
+                continue;
+            }
             completed.sort_by_key(|(id, _, _)| *id);
-            for (offset, (id, sample, record)) in completed.into_iter().enumerate() {
-                assert_eq!(id as usize, begin + offset);
+            for (offset, (_, mut sample, mut record)) in completed.into_iter().enumerate() {
+                let id = (begin + offset) as u64;
+                sample.sample_id = id;
+                record["sample_id"] = json!(id);
                 samples.push(sample);
                 records.push(record);
             }
-            generate_seconds += generate_start.elapsed().as_secs_f64();
             let fast_start = Instant::now();
             let mut rows = super::classifier::classify(executor, &samples[begin..], false, options.batch_size);
             fast_seconds += fast_start.elapsed().as_secs_f64();
@@ -410,50 +438,28 @@ pub(super) fn run<B: BV>(
                 );
                 let results = hardware.drain();
                 hardware_seconds += execution_started.elapsed().as_secs_f64();
+                hardware_executed += results.len();
+                let hardware_results = hardware_results.as_mut().unwrap();
                 for (index, raw_observed) in results {
-                    // 路径、ELF 来源和计时保留在逐例原始记录；确定性接口只保留三方语义字段。
-                    let observed = Value::Object(
-                        [
-                            "sample_id",
-                            "agree",
-                            "bucket",
-                            "reason",
-                            "isla_cause",
-                            "xs_cause",
-                            "nemu_cause",
-                            "isla_consistent_side",
-                            "phase",
-                            "mismatch",
-                        ]
-                        .into_iter()
-                        .map(|field| (field.into(), raw_observed[field].clone()))
-                        .collect(),
-                    );
+                    let mut observed = super::report::difftest_observation(&raw_observed);
                     hardware_timing.push(json!({"sample_id":index,"emu_seconds":raw_observed["elapsed"],"known_rule":raw_observed["mismatch"]["known_rule"]}));
-                    let result = &rows[index - begin].as_ref().unwrap()["sample"]["result"];
-                    let exception = result["value"]["struct"]
-                        .as_object()
-                        .and_then(|fields| fields.values().find_map(|v| v["ctor"].as_str()));
-                    let cause = match exception {
-                        None => 0,
-                        Some("E_Load_Access_Fault") => 5,
-                        Some("E_SAMO_Access_Fault") => 7,
-                        Some("E_Load_Page_Fault") => 13,
-                        Some("E_SAMO_Page_Fault") => 15,
-                        Some(other) => panic!("未登记的 Isla 异常：{other}"),
-                    };
+                    let sample = &rows[index - begin].as_ref().unwrap()["sample"];
+                    let cause = super::testcase::memory_cause(&sample["result"]);
                     if let Some(mut finding) = oracle.compare(&json!({"isla_cause":cause}), &observed) {
                         finding["sample_id"] = json!(index);
-                        let identity = records[index]["actual_identity"].clone();
-                        let key = json!({"target_class":identity,"fields":finding["fields"],"phase":finding["phase"]});
-                        finding["group_key"] = key.clone();
-                        let group = groups
-                            .entry(serde_json::to_string(&key).unwrap())
-                            .or_insert_with(|| json!({"key":key,"count":0,"representative":index}));
-                        group["count"] = json!(group["count"].as_u64().unwrap() + 1);
+                        super::report::group_finding(
+                            &mut groups,
+                            &mut finding,
+                            &records[index]["actual_identity"],
+                            index,
+                        );
+                        observed["classification"] = finding["classification"].clone();
+                        observed["duplicate_of"] = finding["duplicate_of"].clone();
                         if finding["filtered"] == true {
                             filtered += 1;
                             *rules.entry(finding["rule_id"].as_str().unwrap().into()).or_default() += 1;
+                        } else if finding["duplicate"] == true {
+                            duplicate_unknown += 1;
                         }
                         if finding["infrastructure"] == true {
                             infrastructure += 1;
@@ -464,15 +470,17 @@ pub(super) fn run<B: BV>(
                     } else {
                         agree += 1;
                     }
-                    hardware_results.push(observed);
+                    observed["sample"] = sample.clone();
+                    serde_json::to_writer(&mut *hardware_results, &observed).unwrap();
+                    writeln!(hardware_results).unwrap();
                 }
                 // 所有状态只在整批结果收齐后落盘。
-                super::io::write_lines(&options.output.join("difftest-results.jsonl"), &hardware_results);
+                hardware_results.flush().unwrap();
                 super::io::write_lines(&options.output.join("hardware-timing.jsonl"), &hardware_timing);
                 super::io::write_lines(&options.output.join("findings.jsonl"), &findings);
                 super::io::write_json(
                     &options.output.join("findings-summary.json"),
-                    &json!({"executed":hardware_results.len(),"agree":agree,"mismatch":findings.len()-infrastructure,"filtered":filtered,"new_disagreements":findings.len()-infrastructure-filtered,"infrastructure_failures":infrastructure,"rule_counts":rules,"groups":groups.values().collect::<Vec<_>>() }),
+                    &json!({"executed":hardware_executed,"agree":agree,"mismatch":findings.len()-infrastructure,"filtered":filtered,"duplicate_unknown":duplicate_unknown,"new_disagreements":findings.len()-infrastructure-filtered-duplicate_unknown,"infrastructure_failures":infrastructure,"rule_counts":rules,"groups":groups.values().collect::<Vec<_>>() }),
                 );
             }
             // 本批全部结果已收齐；按编号接纳，批内同一新桶只接纳首个输入。
@@ -517,7 +525,13 @@ pub(super) fn run<B: BV>(
                 "[FUZZ_CAMPAIGN] {}",
                 json!({"mutants":samples.len(),"budget":options.budget,"attempts":attempts,"exhausted":exhausted,"seconds":started.elapsed().as_secs_f64()})
             );
-        }
+        };
+        let cancelled = stop_reason == "signal" || stop_reason == "program-timeout";
+        eprintln!(
+            "[FUZZ_CAMPAIGN_STOP] {}",
+            json!({"reason":stop_reason,"signal":stop_signal,"mutants":samples.len(),
+            "budget":options.budget,"attempts":attempts,"exhausted":exhausted,"seconds":started.elapsed().as_secs_f64()})
+        );
         super::io::write_json(
             &options.output.join("ppn-preference-summary.json"),
             &json!({"enabled":options.avoid_known_ppn_overflow,"guided_requests":attempts,"retained_for_class":records.iter().filter(|r| r["ppn_overflow_retained_for_class"] == true).count()}),
@@ -528,7 +542,11 @@ pub(super) fn run<B: BV>(
             samples,
             records,
             judged,
-            json!({"campaign_seconds":started.elapsed().as_secs_f64(),"generate_seconds":generate_seconds,"fast_seconds":fast_seconds,"hardware_seconds":hardware_seconds,"certify_seconds":certify_seconds,"solver_attempts":attempts,"exhausted_requests":exhausted,"certified":certifications.len(),"corpus_added":corpus_added.len(),"cancelled":cancelled(&hardware)}),
+            json!({"campaign_seconds":started.elapsed().as_secs_f64(),"generate_seconds":generate_seconds,"fast_seconds":fast_seconds,"hardware_seconds":hardware_seconds,"certify_seconds":certify_seconds,"solver_attempts":attempts,"exhausted_requests":exhausted,"certified":certifications.len(),"corpus_added":corpus_added.len(),"cancelled":cancelled,"stop_reason":stop_reason,"stop_signal":stop_signal}),
         )
     })
 }
+
+#[cfg(test)]
+#[path = "campaign/tests.rs"]
+mod tests;

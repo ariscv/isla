@@ -6,6 +6,71 @@ use isla_lib::executor::samples::Sample;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) fn difftest_observation(raw: &Value) -> Value {
+    let mut observed = Value::Object(
+        [
+            "sample_id",
+            "agree",
+            "bucket",
+            "reason",
+            "isla_cause",
+            "xs_cause",
+            "nemu_cause",
+            "isla_consistent_side",
+            "phase",
+            "mismatch",
+            "elapsed",
+            "exit_code",
+            "signal",
+            "emu_path",
+            "nemu_path",
+            "elf_sha256",
+            "command",
+            "log",
+        ]
+        .into_iter()
+        .map(|field| (field.into(), raw[field].clone()))
+        .collect(),
+    );
+    observed["cancelled"] = json!(raw["cancelled"] == true || raw["bucket"] == "cancelled");
+    observed["timed_out"] = json!(raw["timed_out"] == true || raw["bucket"] == "timeout");
+    observed["terminated"] =
+        json!(raw["terminated"] == true || observed["cancelled"] == true || observed["timed_out"] == true);
+    observed["log_complete"] = json!(raw["log_complete"] == true);
+    observed
+}
+
+pub(super) fn group_finding(groups: &mut BTreeMap<String, Value>, finding: &mut Value, identity: &Value, index: usize) {
+    let observed = &finding["observation"];
+    let mut key = json!({"target_class":identity,"fields":finding["fields"],"phase":finding["phase"]});
+    let comparable = finding["infrastructure"] == false && observed["elf_sha256"].is_string();
+    if comparable {
+        key["elf_sha256"] = observed["elf_sha256"].clone();
+        key["outcome"] = json!([
+            observed["bucket"],
+            observed["reason"],
+            finding["isla_cause"],
+            finding["xs_cause"],
+            finding["nemu_cause"],
+            finding["rule_id"]
+        ]);
+    }
+    let group = groups
+        .entry(serde_json::to_string(&key).unwrap())
+        .or_insert_with(|| json!({"key":key,"count":0,"representative":index}));
+    let count = group["count"].as_u64().unwrap();
+    let duplicate = comparable && count > 0;
+    finding["group_key"] = key;
+    finding["duplicate"] = json!(duplicate);
+    if duplicate {
+        finding["duplicate_of"] = group["representative"].clone();
+        if finding["classification"] == "disagreement" {
+            finding["classification"] = json!("duplicate");
+        }
+    }
+    group["count"] = json!(count + 1);
+}
+
 pub fn write(
     options: &Options,
     directory: &Directory,

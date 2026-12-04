@@ -44,7 +44,8 @@ pub(super) fn run(config: &Config, host: &EmuHost, index: usize, sample: &Sample
     std::fs::create_dir_all(&config.output).unwrap();
     std::fs::create_dir(&directory).expect("差分输入目录必须全新，禁止覆盖既有证据");
     let directory = std::fs::canonicalize(directory).unwrap();
-    let execute = || -> Result<Value, String> {
+    let mut evidence = serde_json::Map::new();
+    let mut execute = || -> Result<Value, String> {
         if stop.load(Ordering::SeqCst) || cancelled_requested() {
             return Ok(failure_result(sample.sample_id, "cancelled", "批次已取消".into()));
         }
@@ -53,7 +54,13 @@ pub(super) fn run(config: &Config, host: &EmuHost, index: usize, sample: &Sample
         let files = if matches!(host, EmuHost::Local) { read_json(&config.files) } else { Value::Null };
         verify_profile(&profile, &lock);
         let platform: testcase::Platform = serde_json::from_value(profile.clone()).expect("平台描述协议错误");
-        let generated = testcase::generate(sample, &platform, config.testcase.entry_mode)?;
+        let generated = match testcase::generate_for_difftest(sample, &platform, config.testcase.entry_mode) {
+            Ok(generated) => generated,
+            Err(error @ testcase::GenerateError::OutsideCommonRam(_)) => {
+                return Ok(failure_result(sample.sample_id, "outside-common-ram", error.to_string()));
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         let built = testcase::build(&generated, &config.testcase, &directory)?;
         let expected_hash = digest(&std::fs::read(&built.elf).map_err(|e| e.to_string())?);
         let source = json!({"sample_id":sample.sample_id,"certification":"调用方已通过当前 Isla 认证档","lock_schema_version":lock["schema_version"]});
@@ -64,14 +71,32 @@ pub(super) fn run(config: &Config, host: &EmuHost, index: usize, sample: &Sample
             "elf_sha256":expected_hash,"build_command":built.build_command,"source":source,"host":host,"entry_mode":match config.testcase.entry_mode{testcase::EntryMode::Mprv=>"mprv",testcase::EntryMode::S=>"s"}}),
         );
         let probe = host::run(host, config, &built, &files, &directory, stop)?;
+        evidence.extend(probe.outcome.evidence().as_object().unwrap().clone());
+        evidence.extend(json!({"command":probe.command,"returncode":probe.outcome.code(),"elapsed":(probe.elapsed*1000.0).round()/1000.0,
+            "log":directory.join("difftest.log"),"expected_elf_sha256":expected_hash,"source":source,
+            "phase":"execute","lock_schema_version":lock["schema_version"],"backend":"rust","host":host}).as_object().unwrap().clone());
+        if let Some(paths) = &probe.paths {
+            evidence.extend(serde_json::to_value(paths).unwrap().as_object().unwrap().clone());
+        }
+        if let Some(error) = probe.collection_error {
+            return Err(error);
+        }
+        let log_path = directory.join("difftest.log");
+        let log = if probe.outcome.cancelled && probe.paths.is_none() && probe.outcome.status.is_none() {
+            None
+        } else {
+            let bytes = std::fs::read(&log_path).map_err(|e| format!("读取完整差分日志失败：{e}"))?;
+            evidence.insert("log_complete".into(), json!(true));
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        };
         if probe.outcome.cancelled {
             return Ok(failure_result(sample.sample_id, "cancelled", "批次已取消，已清理进程树".into()));
         }
         let actual_hash = digest(&std::fs::read(&built.elf).map_err(|e| e.to_string())?);
-        let log = String::from_utf8_lossy(&std::fs::read(directory.join("difftest.log")).map_err(|e| e.to_string())?)
-            .into_owned();
+        evidence.insert("elf_sha256".into(), json!(actual_hash));
+        let log = log.expect("已执行差分必须有完整日志");
         let classified =
-            classify_log(&log, probe.outcome.code, &built.symbols, Some(&actual_hash), Some(&expected_hash));
+            classify_log(&log, probe.outcome.code(), &built.symbols, Some(&actual_hash), Some(&expected_hash));
         let trace_path = directory.join("native-nemu-trace.jsonl");
         let trace = if super::classify::requires_observation(&classified) {
             std::fs::read_to_string(&trace_path)
@@ -84,16 +109,14 @@ pub(super) fn run(config: &Config, host: &EmuHost, index: usize, sample: &Sample
         };
         let id = format!("input-{index:06}");
         let mut result = finish_result(sample, &generated, &platform, &built.symbols, classified, &trace, &log, &id);
-        let metadata = json!({"id":id,"command":probe.command,"returncode":probe.outcome.code,"elapsed":(probe.elapsed*1000.0).round()/1000.0,
-            "log":directory.join("difftest.log"),"elf_sha256":actual_hash,"expected_elf_sha256":expected_hash,"source":source,
-            "phase":"execute","lock_schema_version":lock["schema_version"],"backend":"rust","host":host});
-        result.as_object_mut().unwrap().extend(metadata.as_object().unwrap().clone());
+        result["id"] = json!(id);
         Ok(result)
     };
-    let result = match execute() {
+    let mut result = match execute() {
         Ok(result) => result,
         Err(reason) => failure_result(sample.sample_id, "worker-error", reason),
     };
+    result.as_object_mut().unwrap().extend(evidence);
     io::write_json(&directory.join("result.json"), &result);
     result
 }
