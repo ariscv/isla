@@ -131,6 +131,73 @@ fn input_dependencies_preserve_float_literal_boundaries() {
 }
 
 #[test]
+fn joint_substitution_stops_dependencies_at_a_shared_compound_anchor() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let [x, y] = std::array::from_fn(|_| {
+        let symbol = solver.declare_bitvector(8, info);
+        solver.translate_exp(&Var(symbol))
+    });
+    let shared = (0..128).fold(x.clone(), |term, _| term.mk_bvadd(&y));
+    let root = shared.mk_eq(&y);
+    let z3 = ctx.z3_ctx;
+    let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
+
+    for (concrete_value, expected_rebuilds) in [(1, 1), (2, 1), (1, 0)] {
+        let value = Ast::mk_bv_u64(&ctx, 8, concrete_value);
+        let pairs = [(shared.z3_ast, value.z3_ast)];
+        let mut dependencies = rewrites::InputDependencies::new([(0, shared.z3_ast)].into_iter());
+        projection::AST_CHILDREN_VISITS.set(0);
+        SUBGRAPH_REBUILDS.set(0);
+        assert_eq!(dependencies.mask(root.z3_ast, z3), Some(1));
+        let mask_reads = projection::AST_CHILDREN_VISITS.get();
+        let (actual, _) = subgraphs.substitute(&root, &pairs, &mut dependencies, false).unwrap();
+        assert_eq!(actual.z3_ast, value.mk_eq(&y).z3_ast);
+        let rebuilds = SUBGRAPH_REBUILDS.get();
+        let expected = root.substitute(&shared, &value).unwrap();
+        unsafe {
+            let checker = Z3_mk_solver(z3);
+            Z3_solver_inc_ref(z3, checker);
+            Z3_solver_assert(z3, checker, actual.mk_eq(&expected).mk_not().z3_ast);
+            let result = Z3_solver_check(z3, checker);
+            Z3_solver_dec_ref(z3, checker);
+            assert_eq!(result, Z3_L_FALSE);
+        }
+        assert_eq!(mask_reads, 2, "只读取根和根外侧的叶子");
+        assert_eq!(rebuilds, expected_rebuilds);
+    }
+}
+
+#[test]
+fn joint_substitution_keeps_descendants_of_optional_anchors() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let [x, y] = std::array::from_fn(|_| {
+        let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+        solver.translate_exp(&Var(symbol))
+    });
+    let parent = x.mk_bvadd(&y);
+    let root = parent.mk_eq(&y);
+    let one = Ast::mk_bv_u64(&ctx, 8, 1);
+    let two = Ast::mk_bv_u64(&ctx, 8, 2);
+    let both = [(x.z3_ast, one.z3_ast), (parent.z3_ast, two.z3_ast)];
+    let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
+
+    let mut required =
+        rewrites::InputDependencies::with_required([(0, x.z3_ast, true), (1, parent.z3_ast, true)].into_iter());
+    assert_eq!(required.mask(root.z3_ast, ctx.z3_ctx), Some(2));
+    let (actual, _) = subgraphs.substitute(&root, &both, &mut required, false).unwrap();
+    assert_eq!(actual.z3_ast, two.mk_eq(&y).z3_ast);
+
+    let mut optional =
+        rewrites::InputDependencies::with_required([(0, x.z3_ast, true), (1, parent.z3_ast, false)].into_iter());
+    assert_eq!(optional.mask(root.z3_ast, ctx.z3_ctx), Some(3));
+    let (actual, _) = subgraphs.substitute(&root, &both[..1], &mut optional, false).unwrap();
+    assert_eq!(actual.z3_ast, root.substitute(&x, &one).unwrap().z3_ast);
+}
+
+#[test]
 fn exact_boolean_simplification_reuses_input_not_assumed_output() {
     let ctx = Context::new(native_config());
     let mut solver = Solver::<B64>::new(&ctx);

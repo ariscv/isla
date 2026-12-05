@@ -575,24 +575,33 @@ enum EvaluationPending {
 
 impl Expression {
     fn reachable_inputs(&self) -> HashSet<usize> {
+        self.input_sets(false).0
+    }
+
+    fn input_sets(&self, collect_required: bool) -> (HashSet<usize>, HashSet<usize>) {
         let mut inputs = HashSet::new();
+        let mut required_inputs = HashSet::new();
         let mut seen = HashSet::new();
-        let mut pending = vec![self];
-        while let Some(node) = pending.pop() {
-            if !seen.insert(std::ptr::from_ref(node)) {
+        let mut pending = vec![(self, collect_required)];
+        while let Some((node, required)) = pending.pop() {
+            if !seen.insert((std::ptr::from_ref(node), required)) {
                 continue;
             }
             match &node.0 {
                 Kind::Input(index) => {
                     inputs.insert(*index);
+                    if required {
+                        required_inputs.insert(*index);
+                    }
                 }
                 Kind::Constant(_) => (),
-                Kind::Unary(_, value) => pending.push(value),
-                Kind::Binary(_, left, right) => pending.extend([left.as_ref(), right]),
-                Kind::Select(guard, yes, no) => pending.extend([guard.as_ref(), yes, no]),
+                Kind::Unary(_, value) => pending.push((value, required)),
+                Kind::Binary(_, left, right) => pending.extend([(left.as_ref(), required), (right, required)]),
+                // 两个值臂各按需访问。只有守卫能由这个节点保证求值。
+                Kind::Select(guard, yes, no) => pending.extend([(guard.as_ref(), required), (yes, false), (no, false)]),
             }
         }
-        inputs
+        (inputs, required_inputs)
     }
 
     // 返回本次求值所需的下一个输入。多个操作数引用同一输入时复用其赋值。
@@ -894,7 +903,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let excluded = graph.visit(&root, None, |mut value, _, _, _| value.structural_bool() == Some(false));
                 return (!stopping()).then_some(excluded);
             }
-            let reachable = root.reachable_inputs();
+            let (reachable, required) = root.input_sets(true);
             if reachable.is_empty() && graph.state.inputs.is_empty() {
                 return None;
             }
@@ -922,8 +931,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     serde_json::json!({"kind":"loop_refutation_roots", "window":start, "count":ordinary - start})
                 );
             }
-            let mut dependencies =
-                rewrites::InputDependencies::new(reachable.iter().map(|&i| (i, graph.state.inputs[i].anchor.z3_ast)));
+            let mut dependencies = rewrites::InputDependencies::with_required(
+                reachable.iter().map(|&i| (i, graph.state.inputs[i].anchor.z3_ast, required.contains(&i))),
+            );
             let mut source_dependencies = None;
             let mut prepare = |index: usize, dependencies: &mut rewrites::InputDependencies| {
                 let is_guard = index >= ordinary;
