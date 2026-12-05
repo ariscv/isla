@@ -4511,7 +4511,6 @@ mod tests {
                     &shared.symtab,
                 )
                 .with_path_merging(true)
-                .with_region_global_state(true)
                 .with_region_loop_analysis(true);
         }
         let cache_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
@@ -5382,17 +5381,14 @@ mod tests {
     }
 
     #[test]
-    fn solve_execution_limits_enables_global_state_only_with_path_merging() {
+    fn solve_execution_limits_enables_loop_analysis_only_with_path_merging() {
         let symtab = Symtab::new();
-        assert!(!ExecutionLimits::default().with_path_merging(true).region_global_state);
-        assert!(solve_execution_limits(&symtab, None).region_global_state);
         assert!(!ExecutionLimits::default().with_path_merging(true).region_loop_analysis);
         assert!(solve_execution_limits(&symtab, None).region_loop_analysis);
         for enabled in [false, true] {
             let config =
                 toml::from_str::<ExecutionLimitsConfig>(&format!("[path_merge]\nenabled = {enabled}")).unwrap();
             let limits = solve_execution_limits(&symtab, Some(&config));
-            assert_eq!(limits.region_global_state, enabled);
             assert_eq!(limits.region_loop_analysis, enabled);
             assert_eq!(limits.path_merging, enabled);
         }

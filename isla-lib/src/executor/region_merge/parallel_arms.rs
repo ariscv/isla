@@ -4,58 +4,12 @@ use crate::executor::arm_cost::{ArmCost, ArmCpu};
 use crate::executor::region_arm::{
     self, ArmJob, ArmPath, Delivery, ErrorLeaf, JoinCell, QueuedArm, RegionId, RemoteArrival, Scheduler, ThreadSlot,
 };
-use crate::executor::region_summary::{constraint_binary, constraint_unary};
 use crate::smt::{ArmReplay, ArmSuffixEvent, SymRemap};
 
 pub(super) use region_arm::ArmCell;
 pub(super) struct Entry<'a, B> {
     pub cost: Option<Arc<ArmCost>>,
     pub remote: Option<(Option<ThreadSlot<'a>>, Checkpoint<B>)>,
-}
-
-/// B 只执行能在私有帧和事务中隔离的指令。按实际路径检查，允许被调函数内的循环和递归。
-pub(super) fn transferable_instruction<B: BV>(
-    frame: &LocalFrame<B>,
-    shared: &SharedState<B>,
-    variadic_effect: Option<primop::Effect>,
-) -> bool {
-    use primop::Effect;
-    match &frame.instrs[frame.pc] {
-        Instr::Decl(..)
-        | Instr::Init(..)
-        | Instr::Copy(..)
-        | Instr::End
-        | Instr::Goto(_)
-        | Instr::Jump(..)
-        | Instr::Exit(..)
-        | Instr::Arbitrary => true,
-        Instr::PrimopUnary(_, f, ..) => {
-            primop::unary_effect(*f) == Some(Effect::Pure)
-                || constraint_unary(*f)
-                || primop::cycle_primitive(*f).is_some()
-        }
-        Instr::PrimopBinary(_, f, ..) => {
-            primop::binary_effect(*f) == Some(Effect::Pure) || constraint_binary(*f) || primop::is_branch_announce(*f)
-        }
-        // 数据访存通过返回值、求解器约束和 RAM 版本交付。
-        Instr::PrimopVariadic(..) => {
-            matches!(variadic_effect, Some(Effect::Pure | Effect::ReadsMemory | Effect::WritesMemory))
-        }
-        Instr::Call(_, _, name, ..) => {
-            shared.functions.contains_key(name)
-                || shared.type_info.union_ctors.contains(name)
-                || matches!(
-                    *name,
-                    REG_DEREF
-                        | READ_REGISTER_FROM_VECTOR
-                        | WRITE_REGISTER_FROM_VECTOR
-                        | INTERNAL_VECTOR_INIT
-                        | INTERNAL_VECTOR_UPDATE
-                        | ITE_PHI
-                )
-        }
-        _ => false,
-    }
 }
 
 pub(super) fn entry<'a, 'ir: 'a, 'task, B: BV>(
@@ -172,7 +126,6 @@ fn run_b<'ir, B: BV>(
         let mut frame = if slice.is_some() {
             let mut frame = base.clone();
             frame.region_arm = Some(owner);
-            cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap().arm = Some(owner);
             frame
         } else {
             branch_arm(&base, pc, guard.clone(), owner)
@@ -264,9 +217,6 @@ fn run_b<'ir, B: BV>(
         if dead && !suffix.closes_dead_arm(&guard) {
             return Ok(None);
         }
-        if suffix.events.iter().any(|event| matches!(event.as_ref(), Event::Smt(smtlib::Def::DefineEnum(..), ..))) {
-            return Ok(None);
-        }
         if !errors.tasks.get_mut().unwrap().iter().all(|task| transferable_error(task, &prefix, start)) {
             return Ok(None);
         }
@@ -345,10 +295,6 @@ fn transferable_error<B: BV>(task: &Task<B>, prefix: &Arc<Option<crate::smt::Tra
     for (event, guard) in events.into_iter().rev() {
         if guard.is_some_and(|g| !guard_available(g, start, &defined)) {
             return false;
-        }
-        match event {
-            Event::Smt(smtlib::Def::DefineEnum(..), ..) => return false,
-            _ => (),
         }
         defined.extend(event.defines());
     }
@@ -748,11 +694,6 @@ pub(super) fn receive<'ir, 'task, B: BV>(
             base.region_execution.as_ref().unwrap().remote_cancel.clone();
         let arm = mapped.get(frame.region_arm.expect("到达帧必须有逻辑臂"));
         frame.region_arm = Some(arm);
-        crate::executor::stats::region_cost::make_mut(&mut frame.local_state)
-            .speculative_access
-            .as_mut()
-            .unwrap()
-            .arm = Some(arm);
         frame.path_timing = base.path_timing.clone();
         promote_initials(base, frame, solver);
     }

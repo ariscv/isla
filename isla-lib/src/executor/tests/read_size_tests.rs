@@ -37,7 +37,6 @@ fn read_with_finite_size(no_smt: bool, strategy: Option<MergeStrategy>, constrai
     use Formula::{Bvule, Extract, Not, Or, SignExtend, Var, ZeroExtend};
 
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-    crate::smt::enable_trace_event_guards();
     let mut config = Config::new();
     config.solver_options.finite_domain_enumeration = true;
     config.solver_options.no_smt = no_smt;
@@ -87,8 +86,7 @@ fn read_with_finite_size(no_smt: bool, strategy: Option<MergeStrategy>, constrai
         memory.add_excluded_region(ADDRESS + 4..ADDRESS + 8);
         memory.add_concrete_region(ADDRESS..ADDRESS + 8, (0..8).map(|i| (ADDRESS + i, i as u8)).collect());
     }
-    let mut limits =
-        ExecutionLimits::default().with_path_merging(strategy.is_some()).with_region_global_state(strategy.is_some());
+    let mut limits = ExecutionLimits::default().with_path_merging(strategy.is_some());
     if let Some(strategy) = strategy {
         limits.merge_strategy = strategy;
     }

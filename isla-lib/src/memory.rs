@@ -44,7 +44,7 @@ use std::sync::Arc;
 
 use crate::bitvector::BV;
 use crate::error::ExecError;
-use crate::executor::StateEffectReason;
+use crate::executor::HostMemoryReason;
 use crate::ir;
 use crate::ir::Val;
 use crate::log;
@@ -352,18 +352,19 @@ impl<B: BV> Memory<B> {
         &self,
         address: &Val<B>,
         data: &Val<B>,
+        tag: Option<&Val<B>>,
         solver: &mut Solver<B>,
-    ) -> Result<Option<StateEffectReason>, ExecError> {
+    ) -> Result<Option<HostMemoryReason>, ExecError> {
         let bytes = data_bytes(data, solver)?;
+        if !self.has_mergeable_ram_writes() && (bytes != 0 || tag.is_some()) {
+            return Ok(Some(HostMemoryReason::MissingRamVersion));
+        }
         if bytes == 0 {
             return Ok(None);
         }
-        if !self.has_mergeable_ram_writes() {
-            return Ok(Some(StateEffectReason::MissingRamVersion));
-        }
-        // 推演写继续按访问范围保护自定义区域和带初值生成器的区域。
+        // 在设备分派前确认访问范围不触及任意宿主写回调。
         let opaque = self.regions.iter().filter_map(|region| match region {
-            Region::Custom(range, _) | Region::Constrained(range, _) => Some(range),
+            Region::Custom(range, _) => Some(range),
             _ => None,
         });
         if opaque.clone().next().is_none() {
@@ -391,7 +392,7 @@ impl<B: BV> Memory<B> {
                 }
             }
         };
-        Ok(overlaps.then_some(StateEffectReason::OpaqueRangeOverlap))
+        Ok(overlaps.then_some(HostMemoryReason::OpaqueRangeOverlap))
     }
 
     pub fn regions(&self) -> &[Region<B>] {
@@ -1031,7 +1032,12 @@ impl<B: BV> Memory<B> {
 
         match address {
             // 无字节可写时直接返回 Sail 的成功值，不记录访存事件。
-            Val::Bits(_) | Val::Symbolic(_) if bytes == 0 && tag.is_none() => Ok(Val::Bool(true)),
+            Val::Bits(_) | Val::Symbolic(_) if bytes == 0 => match tag {
+                None => Ok(Val::Bool(true)),
+                Some(_) => {
+                    self.write_symbolic(write_kind, address, data, bytes, solver, tag, opts, DEFAULT_REGION_NAME)
+                }
+            },
             Val::Bits(concrete_addr) => {
                 // 判死区域参与具体地址分派：访问与判死区域重叠直接
                 // BadWrite 判死该路径，不写数组、不发事件。
@@ -1104,9 +1110,7 @@ impl<B: BV> Memory<B> {
         tag: Val<B>,
         solver: &mut Solver<B>,
     ) -> Result<Val<B>, ExecError> {
-        log!(log::MEMORY, &format!("Write tag: {:?} {:?} {:?}", write_kind, address, tag));
-
-        self.write_symbolic_tag(write_kind, address, tag, solver)
+        self.write(write_kind, address, Val::Bits(B::zero_width()), solver, Some(tag), WriteOpts::default())
     }
 
     /// The simplest read is to symbolically read a memory location. In
@@ -1184,8 +1188,13 @@ impl<B: BV> Memory<B> {
         let value = solver.fresh();
         solver.add(Def::DeclareConst(value, Ty::Bool));
         let constrained = if let Some(c) = &mut self.client_info {
-            c.symbolic_write(&self.regions, solver, value, &write_kind, &address, &data, bytes, &tag, &opts)
-        } else if self.regions.iter().any(|region| matches!(region, Region::Excluded(_))) {
+            if bytes == 0 {
+                c.symbolic_write_tag(&self.regions, solver, value, &write_kind, &address, tag.as_ref().unwrap());
+                false
+            } else {
+                c.symbolic_write(&self.regions, solver, value, &write_kind, &address, &data, bytes, &tag, &opts)
+            }
+        } else if bytes != 0 && self.regions.iter().any(|region| matches!(region, Region::Excluded(_))) {
             let addr_exp = crate::primop_util::smt_value(&address, SourceLoc::unknown())?;
             let not_overlap = smt_excluded_constraint(&self.regions, &addr_exp, bytes, solver)
                 .expect("存在排除区域时必须生成排除约束");
@@ -1200,34 +1209,6 @@ impl<B: BV> Memory<B> {
             return Err(ExecError::BadWrite("symbolic address falls in excluded memory region"));
         }
         solver.add_event(Event::WriteMem { value, write_kind, address, data, bytes, tag_value: tag, opts, region });
-
-        Ok(Val::Symbolic(value))
-    }
-
-    fn write_symbolic_tag(
-        &mut self,
-        write_kind: Val<B>,
-        address: Val<B>,
-        tag: Val<B>,
-        solver: &mut Solver<B>,
-    ) -> Result<Val<B>, ExecError> {
-        use crate::smt::smtlib::*;
-
-        let value = solver.fresh();
-        solver.add(Def::DeclareConst(value, Ty::Bool));
-        if let Some(c) = &mut self.client_info {
-            c.symbolic_write_tag(&self.regions, solver, value, &write_kind, &address, &tag)
-        };
-        solver.add_event(Event::WriteMem {
-            value,
-            write_kind,
-            address,
-            data: Val::Bits(B::zero_width()),
-            bytes: 0,
-            tag_value: Some(tag),
-            opts: WriteOpts::default(),
-            region: DEFAULT_REGION_NAME,
-        });
 
         Ok(Val::Symbolic(value))
     }

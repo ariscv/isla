@@ -886,10 +886,6 @@ impl<B: BV> Event<B> {
         matches!(self, Event::Merge(_, _, _))
     }
 
-    fn is_register_write(&self) -> bool {
-        matches!(self, Event::WriteReg(..) | Event::Abstract { name: crate::ir::WRITE_REGISTER_FROM_VECTOR, .. })
-    }
-
     pub fn is_memory_read_or_write(&self) -> bool {
         matches!(self, Event::ReadMem { .. } | Event::WriteMem { .. })
     }
@@ -903,12 +899,7 @@ impl<B: BV> Event<B> {
     }
 
     fn has_trace_guard(&self) -> bool {
-        self.is_memory_read_or_write()
-            || matches!(self, Event::Branch { .. } | Event::ScenarioJoinProbe { .. })
-            || (matches!(self, Event::Abstract { .. }) && !self.is_register_write())
-            || (TRACE_EVENT_GUARDS.get().is_some() && matches!(self, Event::ReadReg(..)))
-            || (scenario_access_events_enabled()
-                && matches!(self, Event::ScenarioWriteReg { .. } | Event::Abstract { primitive: true, .. }))
+        !matches!(self, Event::Smt(..) | Event::Fork(..) | Event::Merge(..))
     }
 
     pub fn is_exclusive(&self) -> bool {
@@ -1091,7 +1082,7 @@ impl<B: BV> Trace<B> {
         B: 'a,
     {
         self.event_guards.extend(events.enumerate().filter_map(|(index, (guard, event))| {
-            if event.has_trace_guard() || event.is_cycle() {
+            if event.has_trace_guard() {
                 guard.cloned().map(|guard| (offset + index, guard))
             } else {
                 None
@@ -1140,13 +1131,6 @@ impl<B: BV> Trace<B> {
         counts.reverse();
         counts
     }
-}
-
-static TRACE_EVENT_GUARDS: OnceLock<()> = OnceLock::new();
-
-/// 在启动 worker 前开启寄存器读取条件的诊断记录。访存条件始终保存。
-pub fn enable_trace_event_guards() {
-    TRACE_EVENT_GUARDS.get_or_init(|| ());
 }
 
 static SCENARIO_ACCESS_EVENTS: OnceLock<()> = OnceLock::new();

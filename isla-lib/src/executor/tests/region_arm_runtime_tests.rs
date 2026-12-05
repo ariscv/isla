@@ -99,7 +99,6 @@ fn diamond_case_repeated(
         limits.parallel.min_arm_instructions = 0;
     }
     limits.region_loop_analysis = body == Body::Loop;
-    limits.region_global_state = matches!(body, Body::Loop | Body::WriteThenError);
     let mut state = TaskState::new().with_execution_limits(limits);
     state.arm_test_hook = hook;
     if body_sample.is_none() {
@@ -520,7 +519,6 @@ fn region_arm_sequential_groups_preserve_parallel_delivery() {
     {
         return;
     }
-    crate::smt::enable_trace_event_guards();
     fn execute(workers: usize, parallel: bool) -> Vec<Vec<(bool, bool, bool, usize)>> {
         let mut shared = empty_shared_state();
         let reg = shared.symtab.intern("zsequential_read");

@@ -133,8 +133,6 @@ pub struct ExecutionLimits {
     /// 普通区域共享，按轮折叠循环逐轮续配；None 表示关闭步数预算。
     pub region_step_budget: Option<usize>,
     pub merge_poison_slots: bool,
-    /// 区域内按前态足迹合并全局状态；需要精确寄存器事件顺序的调用方保持关闭。
-    pub region_global_state: bool,
     /// 启用断言死端过滤、重新声明槽位活跃性和预算内含回边区域推演。
     pub region_loop_analysis: bool,
     /// 延后拆分区域中的不同具体字符串和机器整数，缺省开启。
@@ -173,7 +171,6 @@ impl Default for ExecutionLimits {
             filter_match_failures: false,
             region_step_budget: super::region_merge::DEFAULT_REGION_STEP_BUDGET,
             merge_poison_slots: merge.merge_poison_slots,
-            region_global_state: false,
             region_loop_analysis: false,
             merge_concrete_values: merge.merge_concrete_values,
             defer_call_effect_checks: merge.defer_call_effect_checks,
@@ -209,7 +206,7 @@ impl ExecutionLimits {
             }
         }
         let enabled = limits.path_merging;
-        limits.with_region_global_state(enabled).with_region_loop_analysis(enabled)
+        limits.with_region_loop_analysis(enabled)
     }
 
     pub fn with_max_forks_per_branch(self, max_forks_per_branch: u32) -> Self {
@@ -235,11 +232,6 @@ impl ExecutionLimits {
 
     pub fn with_region_loop_analysis(mut self, enabled: bool) -> Self {
         self.region_loop_analysis = enabled;
-        self
-    }
-
-    pub fn with_region_global_state(mut self, enabled: bool) -> Self {
-        self.region_global_state = enabled;
         self
     }
 

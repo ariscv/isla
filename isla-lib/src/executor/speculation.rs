@@ -69,11 +69,9 @@ speculative_reject_reasons! {
     StepBudget => Limit,
     NestingLimit => Limit,
     FragmentLimit => Limit,
-    /// 平铺循环的继续/退出前沿不能在同一边界收敛。
-    StateEffect => StateIncompatible,
+    HostIo => Unsupported,
     UnknownExtern => Unsupported,
     RecursiveEffect => Unsupported,
-    CalleeStateWrite => StateIncompatible,
     IncompatibleState => StateIncompatible,
     UnionPayload => StateIncompatible,
     DepthMismatch => StateIncompatible,
@@ -104,11 +102,9 @@ speculative_reject_reasons! {
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum StateEffectReason {
+pub(crate) enum HostMemoryReason {
     OpaqueRangeOverlap,
     MissingRamVersion,
-    RemoteArmNotTransferable,
-    LoopMemoryWrite,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -128,7 +124,7 @@ pub(crate) enum RetryOperandKind {
 pub(crate) enum RejectionDetail {
     #[default]
     General,
-    StateEffect(StateEffectReason),
+    HostMemory(HostMemoryReason),
     StaticPrimitive(Arc<str>),
     StaticReset(Option<Arc<str>>),
     RetryOperand(RetryOperandKind),
@@ -247,11 +243,9 @@ impl SpeculativeRejectReason {
             | Self::SymbolicValueEnumeration
             | Self::RetryOperand => (options.partial_commit_retry_operand, Nested),
             // RegionEscaped 可在执行前检查被调函数时产生；已越界的帧没有指令保存点。
-            Self::NoJoin | Self::HasBackEdge | Self::ExceptionCheck | Self::NestingLimit | Self::RegionEscaped => {
+            Self::NoJoin | Self::HasBackEdge | Self::ExceptionCheck | Self::NestingLimit | Self::RegionEscaped
+            | Self::HostIo | Self::UnknownExtern => {
                 (options.partial_commit_structure, Ordinary)
-            }
-            Self::StateEffect | Self::UnknownExtern | Self::CalleeStateWrite => {
-                (options.partial_commit_state_effect, Ordinary)
             }
             Self::PolicyOff => (options.partial_commit_control, Nested),
             // 这些指令在普通根前沿重试，保留原有控制、事件和终态处理。
@@ -294,8 +288,7 @@ impl SpeculativeRejectReason {
             | Self::ExceptionCheck
             | Self::NestingLimit
             | Self::RegionEscaped
-            | Self::StateEffect
-            | Self::CalleeStateWrite => self.verified_prefix(options),
+            | Self::HostIo => self.verified_prefix(options),
             _ => false,
         }
     }
@@ -368,7 +361,7 @@ mod tests {
     fn verified_prefix_requires_master_and_the_specific_reason_category() {
         use SpeculativeRejectReason::*;
         type Enable = fn(&mut RegionOptions);
-        let categories: [(Enable, &[SpeculativeRejectReason]); 9] = [
+        let categories: [(Enable, &[SpeculativeRejectReason]); 8] = [
             (|options| options.partial_commit_finite_domain = true, &[UnknownFiniteDomain]),
             (|options| options.partial_commit_unknown_z3 = true, &[UnknownZ3]),
             (|options| options.partial_commit_z3_timeout = true, &[Z3Timeout]),
@@ -391,9 +384,8 @@ mod tests {
             ),
             (
                 |options| options.partial_commit_structure = true,
-                &[NoJoin, HasBackEdge, ExceptionCheck, NestingLimit, RegionEscaped],
+                &[NoJoin, HasBackEdge, ExceptionCheck, NestingLimit, RegionEscaped, HostIo, UnknownExtern],
             ),
-            (|options| options.partial_commit_state_effect = true, &[StateEffect, UnknownExtern, CalleeStateWrite]),
             (
                 |options| options.partial_commit_control = true,
                 &[PolicyOff, Interrupt, ZeroInstruction, Assume, Assert, Arbitrary, Exit],
@@ -429,7 +421,6 @@ mod tests {
             partial_commit_deferred_mode: false,
             partial_commit_retry_operand: false,
             partial_commit_structure: false,
-            partial_commit_state_effect: false,
             partial_commit_control: false,
             ..Default::default()
         };
@@ -469,10 +460,9 @@ mod tests {
                         ));
                 assert_eq!(reason.nested_verified_prefix(&options), nested, "{reason:?}");
                 let admission = match reason {
-                    NoJoin | HasBackEdge | ExceptionCheck | RegionEscaped | NestingLimit => {
+                    NoJoin | HasBackEdge | ExceptionCheck | RegionEscaped | NestingLimit | HostIo => {
                         options.partial_commit_structure
                     }
-                    StateEffect | CalleeStateWrite => options.partial_commit_state_effect,
                     _ => false,
                 };
                 assert_eq!(reason.split_admission(&options), admission, "{reason:?}");
@@ -516,18 +506,7 @@ mod tests {
                     AnnouncePc,
                 ],
             ),
-            (
-                StateIncompatible,
-                &[
-                    StateEffect,
-                    CalleeStateWrite,
-                    IncompatibleState,
-                    UnionPayload,
-                    DepthMismatch,
-                    LoopHistoryMismatch,
-                    SamplingState,
-                ],
-            ),
+            (StateIncompatible, &[IncompatibleState, UnionPayload, DepthMismatch, LoopHistoryMismatch, SamplingState]),
             (
                 Unsupported,
                 &[
@@ -536,6 +515,7 @@ mod tests {
                     ExceptionCheck,
                     RegionEscaped,
                     StackEscaped,
+                    HostIo,
                     UnknownExtern,
                     RecursiveEffect,
                     SymbolicJump,

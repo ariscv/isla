@@ -982,23 +982,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    /// 读取当前层可能随事务交付的内存写入。
-    pub(crate) fn transaction_has_memory_writes(&self) -> bool {
-        let start = self.savepoints.last().expect("检查事务效果需要活动保存点").events_len;
-        self.transaction_events[start..].iter().map(Arc::as_ref).any(Event::is_memory_write)
-    }
-
-    /// 延长顶层汇合范围前检查保存点内有无外部可见的事件。根替换会失去尚无统一守卫的事件投影。
-    pub(crate) fn transaction_has_observable_events(&self, allow_scenario_register_writes: bool) -> bool {
-        let start = self.savepoints.last().expect("检查事务效果需要活动保存点").events_len;
-        self.transaction_events[start..].iter().any(|event| {
-            !matches!(
-                event.as_ref(),
-                Event::Smt(..) | Event::Fork(..) | Event::Merge(..) | Event::ScenarioJoinProbe { .. }
-            ) && !(allow_scenario_register_writes && matches!(event.as_ref(), Event::ScenarioWriteReg { .. }))
-        })
-    }
-
     /// 最近一次最外层提交的带条件事件，用于收集合并记录。新根事务或普通检查点发布后清空。
     pub fn committed_transaction_events(&self) -> &[(Option<Exp<Sym>>, Event<B>)] {
         self.committed_transaction_events

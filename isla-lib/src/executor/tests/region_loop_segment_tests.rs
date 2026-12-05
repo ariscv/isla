@@ -146,7 +146,7 @@ pub(super) fn scan_paths_with_limits(
         scan_program(counter, choices, choice, n, reg),
         shared,
         n,
-        limits.with_region_loop_analysis(true).with_region_global_state(true),
+        limits.with_region_loop_analysis(true),
         budget,
         crate::memory::Memory::new(),
         |frame| {
@@ -252,10 +252,7 @@ fn loop_segment_multiple_real_ends_use_virtual_exit_body() {
             program.clone(),
             &shared,
             n,
-            ExecutionLimits::default()
-                .with_path_merging(merge)
-                .with_region_loop_analysis(true)
-                .with_region_global_state(true),
+            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
             128,
             crate::memory::Memory::new(),
             |frame| {
@@ -321,10 +318,7 @@ fn loop_segment_read_only_register_guard_survives_continue() {
             program.clone(),
             &shared,
             n + 1,
-            ExecutionLimits::default()
-                .with_path_merging(merge)
-                .with_region_loop_analysis(true)
-                .with_region_global_state(true),
+            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
             40,
             crate::memory::Memory::new(),
             |frame| {
@@ -373,10 +367,7 @@ fn loop_segment_failed_exit_merge_does_not_submit_a_continuation() {
             program.clone(),
             &shared,
             n,
-            ExecutionLimits::default()
-                .with_path_merging(merge)
-                .with_region_loop_analysis(true)
-                .with_region_global_state(true),
+            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
             32,
             crate::memory::Memory::new(),
             |frame| {
@@ -468,10 +459,7 @@ fn loop_segment_discards_dead_preexisting_locals_at_function_exit_body() {
             program.clone(),
             &shared,
             n,
-            ExecutionLimits::default()
-                .with_path_merging(merge)
-                .with_region_loop_analysis(true)
-                .with_region_global_state(true),
+            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
             128,
             crate::memory::Memory::new(),
             |frame| {
@@ -613,10 +601,7 @@ fn check_loop_history_behind_shared_prefix() {
             scan_program(counter, choices, choice, n, None),
             &shared,
             n,
-            ExecutionLimits::default()
-                .with_path_merging(merge)
-                .with_region_loop_analysis(true)
-                .with_region_global_state(true),
+            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
             128,
             crate::memory::Memory::new(),
             |frame| {
@@ -685,10 +670,7 @@ fn loop_iteration_frontiers_nested_call_preserves_complete_relation_body() {
             program.clone(),
             &shared,
             n + 1,
-            ExecutionLimits::default()
-                .with_path_merging(merge)
-                .with_region_loop_analysis(true)
-                .with_region_global_state(true),
+            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
             128,
             crate::memory::Memory::new(),
             |frame| {
@@ -720,10 +702,7 @@ fn loop_iteration_frontiers_concrete_tail_keeps_iteration_budget() {
             scan_program(counter, choices, choice, n, None),
             &shared,
             1,
-            ExecutionLimits::default()
-                .with_path_merging(merge)
-                .with_region_loop_analysis(true)
-                .with_region_global_state(true),
+            ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
             128,
             crate::memory::Memory::new(),
             |frame| {

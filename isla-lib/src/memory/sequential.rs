@@ -127,14 +127,9 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         _read_kind: &Val<B>,
         address: &Val<B>,
         bytes: u32,
-        tag: &Option<Val<B>>,
+        _: &Option<Val<B>>,
         _opts: &ReadOpts,
     ) -> (Val<B>, bool) {
-        // 此顺序内存只存放数据字节，不存放 capability tag
-        if let Some(tag_value) = tag {
-            panic!("顺序数组内存不支持带 capability tag 的符号读: {:?}", tag_value);
-        }
-
         let array_addr = self.array_address(address, solver);
 
         // 只约束本次查询涉及的初始字节；Store 链仍可覆盖初值，不能钉死当前数组。
@@ -266,13 +261,9 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         address: &Val<B>,
         data: &Val<B>,
         bytes: u32,
-        tag: &Option<Val<B>>,
+        _: &Option<Val<B>>,
         opts: &WriteOpts,
     ) -> bool {
-        // 此顺序内存只存放数据字节，不存放 capability tag
-        if let Some(tag_value) = tag {
-            panic!("顺序数组内存不支持带 capability tag 的符号写: {:?}", tag_value);
-        }
         let data_exp = smt_value(data, SourceLoc::unknown())
             .unwrap_or_else(|err| panic!("符号写数据不是位向量 {:?}: {}", data, err));
         let array_addr = self.array_address(address, solver);
@@ -314,6 +305,7 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         }
     }
 
+    // 标签由 Memory 作为带守卫的事件交付，顺序数组只保存数据字节。
     fn symbolic_write_tag(
         &mut self,
         _regions: &[Region<B>],
@@ -323,6 +315,5 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         _address: &Val<B>,
         _tag: &Val<B>,
     ) {
-        // RV64 无 capability tag，使用空实现；默认路径的事件语义保持不变
     }
 }

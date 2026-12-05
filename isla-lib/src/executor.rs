@@ -74,6 +74,7 @@ mod region_merge;
 mod region_summary;
 pub mod samples;
 pub use merge_history::MergeHistory;
+pub(crate) use speculation::HostMemoryReason;
 mod merge_path_count;
 pub use merge_path_count::{structural_path_count, PathCount};
 pub use merge_record::{GuardedRegisterRead, MergeEnumeration, RegionMergeRecord, RegionRecordOutcome};
@@ -94,7 +95,6 @@ use frame::{pop_call_stack, push_call_stack};
 use path_timing::PathTimeout;
 #[doc(hidden)]
 pub use speculation::RejectionProvenance;
-pub(crate) use speculation::StateEffectReason;
 use speculation::{RejectionDetail, RejectionStage, RetryOperandKind};
 pub use speculation::{SpeculationMode, SpeculationStats, SpeculativeRejectReason, FORCE_MERGE_EXIT_CODE};
 use stats::path_account;
@@ -615,7 +615,7 @@ fn write_register_from_vector<'ir, B: BV>(
     match index {
         ConcreteIndex(i) => {
             // This unwrap should be same as all register references must point to value registers
-            region_merge::record_write(local_state, regs[i], true)?;
+            region_merge::record_write(local_state, regs[i], true);
             if local_state.speculative_access.is_none() {
                 crate::primop_util::prepare_register_event(&mut value, solver, info)?;
                 solver.add_event(Event::WriteReg(regs[i], Vec::new(), value.clone()));
@@ -694,7 +694,7 @@ fn write_register_from_vector<'ir, B: BV>(
                 reg_values.push(current_value);
             }
             for (reg, updated) in updates {
-                region_merge::record_write(local_state, reg, true)?;
+                region_merge::record_write(local_state, reg, true);
                 local_state.regs.assign(reg, updated, shared_state);
             }
             for (register, selected) in observed {
@@ -1019,7 +1019,7 @@ fn assign_with_accessor<'ir, B: BV>(
                 primop::sym_bits::concretize(&mut v, solver, info)?;
                 local_state.expression_values.remove(&REGISTER_ASSIGNMENT_VALUE);
             }
-            region_merge::record_write(local_state, *id, register)?;
+            region_merge::record_write(local_state, *id, register);
             if local_state.vars.contains_key(id) {
                 local_state.vars.insert(*id, UVal::Init(v));
             } else if local_state.lets.contains_key(id) {
@@ -1783,7 +1783,7 @@ fn run_special_primop<'ir, B: BV>(
         frame.pc += 1
     } else if f == RESET_REGISTERS {
         reset_registers(tid, frame, task_state, shared_state, solver, info)?;
-        frame.regs_mut().synchronize();
+        frame.synchronize_registers();
         assign(tid, loc, Val::Unit, cost::make_mut(&mut frame.local_state), shared_state, solver, info)?;
         frame.pc += 1
     } else if f == INTERRUPT_PENDING {
@@ -2719,7 +2719,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             Instr::Init(var, _, exp, info) => {
                 let value =
                     eval_exp(exp, cost::make_mut(&mut frame.local_state), shared_state, solver, *info)?.into_owned();
-                region_merge::record_write(cost::make_mut(&mut frame.local_state), *var, false)?;
+                region_merge::record_write(cost::make_mut(&mut frame.local_state), *var, false);
                 frame.vars_mut().insert(*var, UVal::Init(value));
                 frame.pc += 1;
             }
@@ -3250,7 +3250,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             }
 
             Instr::PrimopBinary(loc, f, arg1, arg2, info) => {
-                let is_assertion = region_summary::constraint_binary(*f);
+                let is_assertion = primop::is_assertion(*f);
                 if is_assertion && frame.speculation_mode == SpeculationMode::On && frame.region_execution.is_none() {
                     branch_decision(frame, task_state, SpeculativeRejectReason::Assert)?;
                 }
@@ -3892,9 +3892,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                     cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap();
                                 access.call_scope =
                                     caller_scope.or(execution.catch_return).expect("推演返回必须恢复调用作用域");
-                                access.writes_allowed = frame.backtrace.len() == execution.write_depth;
                                 access.function = frame.function_name;
-                                access.pc = caller_pc;
                                 access.location = *info;
                             }
                             assign(
@@ -10756,6 +10754,7 @@ mod tests {
 
         #[test]
         fn mask_width_after_merge() {
+            crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
             for enabled in [false, true] {
                 let branch = test_name(310);
                 let data = test_name(311);
@@ -10763,48 +10762,70 @@ mod tests {
                 let mask = test_name(313);
                 let unary = primop::unary_primops::<B64>();
                 let variadic = primop::variadic_primops::<B64>();
-                let results = run_all_with_bindings(
-                    vec![
-                        Instr::Decl(branch, Ty::Bool, info()),
-                        Instr::Decl(data, Ty::Bits(8), info()),
-                        Instr::Decl(length, Ty::I128, info()),
-                        Instr::Decl(mask, Ty::AnyBits, info()),
-                        Instr::Jump(Exp::Id(branch), 7, info()),
-                        Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(1, 8)), info()),
-                        Instr::Goto(8),
-                        Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(2, 8)), info()),
-                        Instr::PrimopUnary(Loc::Id(length), unary["sail_unsigned"], Exp::Id(data), info()),
-                        Instr::PrimopVariadic(
-                            Loc::Id(mask),
-                            variadic["isla_mask_from_low_bits"],
-                            vec![
-                                Exp::Id(length),
-                                Exp::Bits(B64::BIT_ZERO),
-                                Exp::Bits(B64::BIT_ZERO),
-                                Exp::Bits(B64::new(3, 8)),
-                            ],
-                            info(),
-                        ),
-                        Instr::PrimopUnary(Loc::Id(RETURN), unary["length"], Exp::Id(mask), info()),
-                        Instr::End,
-                    ],
-                    ExecutionLimits::default().with_path_merging(enabled),
-                    empty_shared_state(),
-                    RegisterBindings::new(),
-                    HashMap::default(),
+                let source = info();
+                let instructions = [
+                    Instr::Goto(1),
+                    Instr::Decl(data, Ty::Bits(8), info()),
+                    Instr::Decl(length, Ty::I128, info()),
+                    Instr::Decl(mask, Ty::AnyBits, info()),
+                    Instr::Jump(Exp::Id(branch), 7, info()),
+                    Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(1, 8)), info()),
+                    Instr::Goto(8),
+                    Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(2, 8)), info()),
+                    Instr::PrimopUnary(Loc::Id(length), unary["sail_unsigned"], Exp::Id(data), info()),
+                    Instr::PrimopVariadic(
+                        Loc::Id(mask),
+                        variadic["isla_mask_from_low_bits"],
+                        vec![
+                            Exp::Id(length),
+                            Exp::Bits(B64::BIT_ZERO),
+                            Exp::Bits(B64::BIT_ZERO),
+                            Exp::Bits(B64::new(3, 8)),
+                        ],
+                        source,
+                    ),
+                    Instr::PrimopUnary(Loc::Id(RETURN), unary["length"], Exp::Id(mask), source),
+                    Instr::End,
+                ];
+                let context = Context::new(Config::new());
+                let mut solver = Solver::new(&context);
+                let condition = solver.declare_const(smtlib::Ty::Bool, source);
+                let mut frame = LocalFrame::new(TOP_LEVEL_LET, &[], &Ty::I128, None, &instructions);
+                // 使用同一个布尔输入核对返回位宽的完整关系。
+                frame.vars_mut().insert(branch, UVal::Init(Val::Symbolic(condition)));
+                let state =
+                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
+                let coverage = Mutex::new(Vec::new());
+                start_single(
+                    frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
+                    &empty_shared_state(),
+                    &coverage,
+                    &move |_, _, result, _, mut solver, coverage| {
+                        let Ok((Run::Finished(value), _)) = result else { panic!("夹具须正常返回") };
+                        let actual = smt_value(&value, source).unwrap();
+                        let expected = smtlib::Exp::Ite(
+                            Box::new(smtlib::Exp::Var(condition)),
+                            Box::new(crate::primop_util::smt_i128(2)),
+                            Box::new(crate::primop_util::smt_i128(1)),
+                        );
+                        assert_eq!(
+                            solver.check_sat_with(&smtlib::Exp::Neq(Box::new(actual), Box::new(expected)), source),
+                            SmtResult::Unsat,
+                        );
+                        for direction in [false, true] {
+                            let guard = smtlib::Exp::Eq(
+                                Box::new(smtlib::Exp::Var(condition)),
+                                Box::new(smtlib::Exp::Bool(direction)),
+                            );
+                            if solver.check_sat_with(&guard, source).is_sat().unwrap() {
+                                coverage.lock().unwrap().push(direction);
+                            }
+                        }
+                    },
                 );
-                let mut lengths = Vec::new();
-                for result in results {
-                    match result {
-                        Ok(Run::Finished(Val::I128(n))) => lengths.push(n),
-                        Err(error) => panic!("执行失败：{error:?}"),
-                        _ => panic!("执行结果异常"),
-                    }
-                }
-                lengths.sort_unstable();
-                assert_eq!(lengths, vec![1, 2], "必须保留两种结果位宽");
-                eprintln!("合并={enabled}，掩码长度={lengths:?}");
-                assert!(lengths.iter().all(|n| [1, 2].contains(n)), "不能把动态结果位宽替换为源位宽");
+                let mut coverage = coverage.into_inner().unwrap();
+                coverage.sort_unstable();
+                assert_eq!(coverage, [false, true]);
             }
         }
 
@@ -18208,8 +18229,8 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn diamond_simulation_rejects_memory_and_assertion_primops_before_execution() {
-        // 迁移：内存继续预拒绝；assume/乐观断言按条件提交。
+    fn diamond_simulation_delivers_assertions_and_keeps_host_memory_out() {
+        // 设备写须在普通任务执行，assume/乐观断言随守卫提交。
         // 具体悲观断言与嵌套符号悲观断言的成功域见 region_merge_* 对照测试。
         region_merge_tests::check_direct_memory_effect_rejection();
         region_merge_tests::region_merge_dead_arm_and_guarded_assume();

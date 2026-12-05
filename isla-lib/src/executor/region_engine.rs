@@ -220,7 +220,7 @@ pub(super) fn split_assertion<'ir, 'task, B: BV>(
 
 fn is_assertion_instruction<B: BV>(instruction: &Instr<Name, B>) -> bool {
     matches!(instruction, Instr::Exit(ExitCause::AssertionFailure, _))
-        || matches!(instruction, Instr::PrimopBinary(_, f, _, _, _) if region_summary::constraint_binary(*f))
+        || matches!(instruction, Instr::PrimopBinary(_, f, _, _, _) if primop::is_assertion(*f))
 }
 
 /// 只接纳执行值或原语错误；控制信号、求解失败与不变量走既有出口。
@@ -392,8 +392,7 @@ pub(super) fn append_loop_exit<'ir, B: BV>(
         }
         Err(error) => {
             solver.rollback_transaction(tx);
-            if !matches!(&error, ExecError::SpeculativeReject { reason, .. } if is_join_rejection(*reason) || matches!(reason, SpeculativeRejectReason::StateEffect))
-            {
+            if !matches!(&error, ExecError::SpeculativeReject { reason, .. } if is_join_rejection(*reason)) {
                 return Err(error);
             }
             diagnostics::emit_rejection(
@@ -1330,11 +1329,7 @@ fn prepare_state<'ir, B: BV>(
         initial_lets: lhs.initial_lets.clone(),
         call_scope: lhs.call_scope,
         function: lhs.function,
-        pc: lhs.pc,
         location: lhs.location,
-        arm: base.region_arm,
-        writes_allowed: lhs.writes_allowed,
-        global_state: lhs.global_state,
     };
     access.initial_registers.extend(rhs.initial_registers.clone());
     // 外层另一臂必须复用同一入口初值，不能为嵌套保留状态再次创建自由变量。
@@ -1343,8 +1338,9 @@ fn prepare_state<'ir, B: BV>(
     access.writes.modified_vars.extend(&rhs.writes.modified_vars);
     access.writes.read_regs.extend(&rhs.writes.read_regs);
     access.writes.modified_regs.extend(&rhs.writes.modified_regs);
-    access.writes.register_write_order = registers.into_iter().collect();
+    access.writes.register_write_order.extend(&rhs.writes.register_write_order);
     access.writes.register_write_order.sort_unstable();
+    access.writes.register_write_order.dedup();
     local.speculative_access = Some(access);
     merged.pc = left.pc;
     if let Some(reason) = policy_mismatch {

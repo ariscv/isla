@@ -534,18 +534,7 @@ fn region_exit_fold_drops_locals_across_successive_folds() {
             &shared.symtab,
             &mut solver,
             |previous, next, ids, solver| {
-                region_merge::fold_loop_exit(
-                    previous,
-                    next,
-                    ids,
-                    &base,
-                    &region,
-                    false,
-                    &state,
-                    &shared,
-                    solver,
-                    info(),
-                )
+                region_merge::fold_loop_exit(previous, next, ids, &base, &region, &state, &shared, solver, info())
             },
         )
         .unwrap();
