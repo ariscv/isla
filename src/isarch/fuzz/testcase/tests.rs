@@ -247,6 +247,80 @@ fn encodes_signed_immediates_and_preserves_scratch_destination_registers() {
 }
 
 #[test]
+fn omitted_or_null_instruction_domain_accepts_all_scalar_memory_encodings() {
+    let cases = [
+        (Access::Load, 1, false, -2048i16, 5u8, 5u8),
+        (Access::Load, 1, true, -1, 31, 0),
+        (Access::Load, 2, false, 0, 30, 31),
+        (Access::Load, 2, true, 1, 5, 30),
+        (Access::Load, 4, false, 7, 31, 5),
+        (Access::Load, 4, true, 1023, 30, 30),
+        (Access::Load, 8, false, 2047, 5, 31),
+        (Access::Store, 1, false, -2048, 5, 0),
+        (Access::Store, 2, false, -1, 31, 5),
+        (Access::Store, 4, false, 1, 30, 31),
+        (Access::Store, 8, false, 2047, 5, 5),
+    ];
+
+    for instructions in [None, Some(Value::Null)] {
+        for (access, width, unsigned, offset, base, register) in cases {
+            let name = if access == Access::Load { "sv39-load-1" } else { "sv39-store-1" };
+            let (mut sample, mut platform, _) = load(name);
+            let prefix =
+                if access == Access::Load { "tuple#%bv12_%bv5_%bv5_%bool_%i64" } else { "tuple#%bv12_%bv5_%bv5_%i64" };
+            let fields = &mut sample.pre_registers.get_mut("$instruction").unwrap()["value"]["struct"];
+            fields[format!("{prefix}0")] = json!({"bits":format!("{:012b}", offset as u16 & 4095)});
+            fields[format!("{prefix}1")] =
+                json!({"bits":format!("{:05b}", if access == Access::Load { base } else { register })});
+            fields[format!("{prefix}2")] =
+                json!({"bits":format!("{:05b}", if access == Access::Load { register } else { base })});
+            if access == Access::Load {
+                fields[format!("{prefix}3")] = json!({"bool":unsigned});
+            }
+            let width_index = if access == Access::Load { 4 } else { 3 };
+            fields[format!("{prefix}{width_index}")] = json!({"i64":width.to_string()});
+            sample.pre_registers.insert(
+                format!("x{base}"),
+                json!({"bits":format!("{:064b}", 0x2000_0000u64.wrapping_sub(offset as u64))}),
+            );
+            if access == Access::Load {
+                let expected = sample.post_registers["x2"].clone();
+                sample.post_registers.insert(format!("x{register}"), expected);
+            } else if register != base {
+                let source = sample.pre_registers["x2"].clone();
+                sample.pre_registers.insert(format!("x{register}"), source);
+            }
+            match &instructions {
+                Some(value) => platform.isla["scenario"]["instructions"] = value.clone(),
+                None => {
+                    platform.isla["scenario"].as_object_mut().unwrap().remove("instructions");
+                }
+            }
+
+            let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+            assert_eq!(generated.instruction.access, access);
+            assert_eq!(generated.instruction.width, width);
+            assert_eq!(generated.instruction.unsigned, unsigned);
+            assert_eq!(generated.instruction.offset, offset);
+            assert_eq!(generated.instruction.base, base);
+            assert_eq!(generated.instruction.register, register);
+        }
+    }
+}
+
+#[test]
+fn explicit_instruction_domain_and_invalid_scalar_encoding_remain_rejected() {
+    let (mut sample, mut platform, _) = load("sv39-load-1");
+    platform.isla["scenario"]["instructions"] = json!([0x0000_a103]);
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("instructions 不满足场景约束"));
+
+    platform.isla["scenario"].as_object_mut().unwrap().remove("instructions");
+    sample.pre_registers.get_mut("$instruction").unwrap()["value"]["struct"]["tuple#%bv12_%bv5_%bv5_%bool_%i644"] =
+        json!({"i64":"16"});
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("LOAD 仅支持"));
+}
+
+#[test]
 fn compiler_and_entry_mode_options_can_be_overridden() {
     let mut options = getopts::Options::new();
     options.optopt("", "testcase-compiler", "编译器", "路径");
