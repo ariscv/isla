@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_TRANSACTION_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
-pub(super) enum RegisterReadProjection {
-    Local,
-    ImportedError,
+enum RegisterReadProjection {
+    PublishedTrace,
+    ErrorLeaf,
 }
 
 enum EventFootprint {
@@ -615,7 +615,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 prefix.remove_suffix(BUFFERED, &self.transaction_events, 0);
             }
             if self.logical_arms.has_register_reads() {
-                let (mut reads, _) = self.project_register_reads(None, RegisterReadProjection::Local);
+                let (mut reads, _) = self.project_register_reads(None, RegisterReadProjection::PublishedTrace);
                 let mut owners = self.logical_arms.group_events(None).enumerate();
                 self.transaction_events.retain(|_| {
                     let (index, (_, _, read)) = owners.next().unwrap();
@@ -705,9 +705,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     ) -> RegionGroupEffects<B> {
         let mut scan = stats.measure_merge_scan(crate::executor::stats::merge_scan::Kind::GroupTrace);
         let mut events = Vec::new();
-        let (cycles, inspected) = self.visit_logical_arm(arm, RegisterReadProjection::Local, |_, event, guard, _| {
-            events.push((guard.cloned(), event.clone()))
-        });
+        let (cycles, inspected) =
+            self.visit_logical_arm(arm, RegisterReadProjection::PublishedTrace, |_, event, guard, _| {
+                events.push((guard.cloned(), event.clone()))
+            });
         scan.items = inspected;
         RegionGroupEffects { events, cycles }
     }
@@ -805,6 +806,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 同值同序号的读取可共用位置，前提是移动时经过的事件在该来源的守卫下不可见。
+    /// 错误叶的读取保留与所有已选非 SMT 事件的相对顺序。
     fn project_register_reads(
         &self,
         arm: Option<LogicalArm>,
@@ -823,8 +825,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         {
             let Some(occurrence) = occurrence else {
                 let barrier = match projection {
-                    RegisterReadProjection::Local => event.has_trace_guard(),
-                    RegisterReadProjection::ImportedError => !matches!(event, Event::Smt(..)),
+                    RegisterReadProjection::PublishedTrace => event.has_trace_guard(),
+                    RegisterReadProjection::ErrorLeaf => !event.is_smt(),
                 };
                 if selected && barrier {
                     timeline.insert(index);
@@ -847,19 +849,21 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let earlier = entry.selected.unwrap_or(entry.first);
             let guard = guard.as_deref();
             let can_share = match projection {
-                RegisterReadProjection::Local => timeline.range((Excluded(earlier), Unbounded)).rev().all(|previous| {
-                    let other = projected
-                        .get(previous)
-                        .map_or_else(|| self.transaction_event_guards[*previous].as_deref(), Option::as_ref);
-                    match (guard, other) {
-                        (Some(guard), Some(other)) => {
-                            self.structural_bool(&Exp::And(Box::new(guard.clone()), Box::new(other.clone())))
-                                == Some(false)
+                RegisterReadProjection::PublishedTrace => {
+                    timeline.range((Excluded(earlier), Unbounded)).rev().all(|previous| {
+                        let other = projected
+                            .get(previous)
+                            .map_or_else(|| self.transaction_event_guards[*previous].as_deref(), Option::as_ref);
+                        match (guard, other) {
+                            (Some(guard), Some(other)) => {
+                                self.structural_bool(&Exp::And(Box::new(guard.clone()), Box::new(other.clone())))
+                                    == Some(false)
+                            }
+                            _ => false,
                         }
-                        _ => false,
-                    }
-                }),
-                RegisterReadProjection::ImportedError => {
+                    })
+                }
+                RegisterReadProjection::ErrorLeaf => {
                     // 同值保证读取的数据符号已可用。守卫为空或与较早位置相同，
                     // 也就不需要晚于该位置的定义。
                     timeline.last().is_none_or(|last| *last < earlier)
@@ -892,16 +896,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(crate) fn freeze_arm_error(
         &self,
         arm: LogicalArm,
-        read_occurrences: Option<&mut Vec<Option<usize>>>,
-    ) -> (Checkpoint<B>, Vec<(usize, Exp<Sym>)>) {
-        self.freeze_arm_error_with_projection(arm, read_occurrences, RegisterReadProjection::Local)
-    }
-
-    pub(super) fn freeze_arm_error_with_projection(
-        &self,
-        arm: LogicalArm,
         mut read_occurrences: Option<&mut Vec<Option<usize>>>,
-        projection: RegisterReadProjection,
     ) -> (Checkpoint<B>, Vec<(usize, Exp<Sym>)>) {
         assert_eq!(self.current_logical_arm(), Some(arm));
         let root = self.savepoints.first().expect("错误叶必须处于根保存点内");
@@ -921,25 +916,26 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut guards = Vec::new();
         let mut offset = 0;
         let mut memory_index = prefix.memory_events_before_arm;
-        let (cycles, _) = self.visit_logical_arm(arm, projection, |index, event, guard, occurrence| {
-            if matches!(event, Event::ReadReg(..)) {
-                if let Some(reads) = read_occurrences.as_deref_mut() {
-                    reads.push(occurrence);
+        let (cycles, _) =
+            self.visit_logical_arm(arm, RegisterReadProjection::ErrorLeaf, |index, event, guard, occurrence| {
+                if matches!(event, Event::ReadReg(..)) {
+                    if let Some(reads) = read_occurrences.as_deref_mut() {
+                        reads.push(occurrence);
+                    }
                 }
-            }
-            selected[index] = true;
-            let memory = event.is_memory_read_or_write();
-            if let Some(guard) = guard {
-                if event.has_trace_guard() {
-                    event_guards.push((offset, guard.clone()));
+                selected[index] = true;
+                let memory = event.is_memory_read_or_write();
+                if let Some(guard) = guard {
+                    if event.has_trace_guard() {
+                        event_guards.push((offset, guard.clone()));
+                    }
+                    if memory {
+                        guards.push((memory_index, guard.clone()));
+                    }
                 }
-                if memory {
-                    guards.push((memory_index, guard.clone()));
-                }
-            }
-            memory_index += usize::from(memory);
-            offset += 1;
-        });
+                memory_index += usize::from(memory);
+                offset += 1;
+            });
         let projected = root.arm_error_blocks.borrow_mut().project(&self.transaction_events, &selected);
         let mut trace = Trace {
             checkpoints: self.trace.checkpoints,

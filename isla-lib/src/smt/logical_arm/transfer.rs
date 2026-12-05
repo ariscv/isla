@@ -1,6 +1,5 @@
 //! 一片内的前沿共用事务事件和逻辑臂图。编号只在所属求解器内有效。
 use super::*;
-use crate::smt::transaction::RegisterReadProjection;
 
 pub(crate) struct SliceSuffix<B> {
     arms: Vec<Arm>,
@@ -108,8 +107,7 @@ impl<B: BV> Solver<'_, B> {
                 }
             }
             solver.transaction_conditions.extend(conditions);
-            let snapshot =
-                solver.freeze_arm_error_with_projection(owner, Some(reads), RegisterReadProjection::ImportedError);
+            let snapshot = solver.freeze_arm_error(owner, Some(reads));
             solver.invalidate_error_snapshot(start);
             solver.transaction_conditions.truncate(depth);
             solver.logical_arms.owners.truncate(start);

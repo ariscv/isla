@@ -1929,6 +1929,92 @@ fn imported_error_keeps_read_positions_and_private_guards_across_branch_and_memo
 }
 
 #[test]
+fn error_leaf_freezes_keep_reads_after_each_ordering_barrier() {
+    configure_tastic(Tactic::Qfaufbv);
+    let loc = SourceLoc::unknown();
+    for no_smt in [false, true] {
+        let mut config = Config::new();
+        config.solver_options.no_smt = no_smt;
+        let ctx = Context::new(config);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let choice = solver.declare_const(Ty::Bool, loc);
+        let register = Name::from_u32(40);
+        let read = Event::ReadReg(register, vec![], Val::I64(7));
+        let memory = Event::ReadMem {
+            value: Val::Bits(B64::new(19, 8)),
+            read_kind: Val::Unit,
+            address: Val::Bits(B64::from_u64(8)),
+            bytes: 1,
+            tag_value: None,
+            opts: ReadOpts::default(),
+            region: "RAM",
+        };
+        for (barriers, expected) in [
+            (vec![Event::Fork(0, choice, 0, loc), Event::Merge(0, 2, loc)], &["Fork", "Merge", "ReadReg"][..]),
+            (vec![Event::Branch { address: Val::I64(17) }], &["Branch", "ReadReg"][..]),
+            (vec![memory], &["ReadMem", "ReadReg"][..]),
+            (vec![Event::Cycle], &["Cycle", "ReadReg"][..]),
+        ] {
+            let root = solver.start_transaction();
+            let sibling = solver.new_logical_arm(None);
+            let owner = solver.new_logical_arm(None);
+            // 两个读取同值、同序号且均无守卫。只有中间的事件能阻止位置复用。
+            solver.with_logical_arm(sibling, |solver| solver.add_region_register_read(read.clone(), 0));
+            for barrier in barriers {
+                if matches!(barrier, Event::Cycle) {
+                    solver.cycle_count();
+                } else {
+                    solver.add_event(barrier);
+                }
+            }
+            let item = ArmSuffixEvent {
+                event: Arc::new(read.clone()),
+                guard: None,
+                register_read_occurrence: Some(0),
+                cycle: false,
+            };
+            let mut imported_reads = Vec::new();
+            let (imported, _) = solver.freeze_imported_error(owner, [item], [], &mut imported_reads);
+            let mut worker_reads = Vec::new();
+            let (local, worker) = solver.with_logical_arm(owner, |solver| {
+                solver.add_region_register_read(read.clone(), 0);
+                (solver.arm_error_snapshot(owner).0, solver.freeze_arm_error(owner, Some(&mut worker_reads)).0)
+            });
+            assert_eq!(worker_reads, [Some(0)]);
+            assert_eq!(imported_reads, [Some(0)]);
+            for (source, point) in [("导入", imported), ("本地", local), ("工作线程", worker)] {
+                let trace = point.trace().as_ref().unwrap();
+                let mut events: Vec<_> = trace
+                    .events_with_guards_rev()
+                    .filter_map(|(event, guard)| {
+                        assert!(guard.is_none());
+                        match event {
+                            Event::Fork(0, symbol, 0, _) if *symbol == choice => Some("Fork"),
+                            Event::Merge(0, 2, _) => Some("Merge"),
+                            Event::Branch { address: Val::I64(17) } => Some("Branch"),
+                            Event::ReadMem { value: Val::Bits(value), bytes: 1, .. } if value.lower_u64() == 19 => {
+                                Some("ReadMem")
+                            }
+                            Event::Cycle => Some("Cycle"),
+                            Event::ReadReg(name, accessors, Val::I64(7))
+                                if *name == register && accessors.is_empty() =>
+                            {
+                                Some("ReadReg")
+                            }
+                            Event::Smt(..) => None,
+                            _ => panic!("错误叶含有意外事件 {event:?}"),
+                        }
+                    })
+                    .collect();
+                events.reverse();
+                assert_eq!(events, expected, "{source}错误叶的事件顺序，no_smt={no_smt}");
+            }
+            solver.rollback_transaction(root);
+        }
+    }
+}
+
+#[test]
 fn imported_error_only_reuses_unselected_read_positions_with_the_same_guard() {
     configure_tastic(Tactic::Qfaufbv);
     for no_smt in [false, true] {
