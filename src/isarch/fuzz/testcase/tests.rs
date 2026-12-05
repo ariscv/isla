@@ -25,6 +25,126 @@ fn names() -> Vec<String> {
     rows.iter().map(|row| row["name"].as_str().unwrap().to_owned()).collect()
 }
 
+fn set_menvcfg(sample: &mut Sample, value: u64) {
+    sample.pre_registers.get_mut("menvcfg").unwrap()["struct"]["bits"] = json!({"bits": format!("{value:064b}")});
+}
+
+#[test]
+fn menvcfg_allows_absent_or_null_symbolic_prestate_and_emits_it_to_assembly() {
+    const PBMTE: u64 = 1 << 62;
+    for initial_value in [None, Some(Value::Null)] {
+        let (mut sample, mut platform, _) = load("sv39-load-0");
+        set_menvcfg(&mut sample, PBMTE);
+        let csr_init = platform.csr_init.as_object_mut().unwrap();
+        csr_init.remove("menvcfg");
+        if let Some(initial_value) = initial_value {
+            csr_init.insert("menvcfg".into(), initial_value);
+        }
+
+        let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+        assert_eq!(generated.menvcfg, PBMTE);
+        assert!(generated.assembly.contains("    li t0, 0x4000000000000000\n    csrw 0x30a, t0\n"));
+    }
+}
+
+#[test]
+fn menvcfg_mask_allows_symbolic_prestate_and_preserves_fixed_bits() {
+    const PBMTE: u64 = 1 << 62;
+    let (mut sample, mut platform, _) = load("sv39-load-0");
+    set_menvcfg(&mut sample, PBMTE);
+    let csr_init = platform.csr_init.as_object_mut().unwrap();
+    csr_init.remove("menvcfg");
+    csr_init.insert("menvcfg_mask".into(), json!(PBMTE));
+    csr_init.insert("menvcfg_value".into(), json!(PBMTE));
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.menvcfg, PBMTE);
+    assert!(generated.assembly.contains("    li t0, 0x4000000000000000\n    csrw 0x30a, t0\n"));
+}
+
+#[test]
+fn menvcfg_mask_rejects_fixed_bit_mismatch() {
+    const PBMTE: u64 = 1 << 62;
+    let (mut sample, mut platform, _) = load("sv39-load-0");
+    set_menvcfg(&mut sample, PBMTE);
+    let csr_init = platform.csr_init.as_object_mut().unwrap();
+    csr_init.remove("menvcfg");
+    csr_init.insert("menvcfg_mask".into(), json!(PBMTE));
+    csr_init.insert("menvcfg_value".into(), json!(0));
+
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("menvcfg 不满足配置约束"));
+}
+
+#[test]
+fn menvcfg_mask_allows_writable_bits_outside_the_mask() {
+    const PBMTE: u64 = 1 << 62;
+    let (mut sample, mut platform, _) = load("sv39-load-0");
+    set_menvcfg(&mut sample, PBMTE);
+    let csr_init = platform.csr_init.as_object_mut().unwrap();
+    csr_init.remove("menvcfg");
+    csr_init.insert("menvcfg_mask".into(), json!(1));
+    csr_init.insert("menvcfg_value".into(), json!(0));
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.menvcfg, PBMTE);
+    assert!(generated.assembly.contains("    li t0, 0x4000000000000000\n    csrw 0x30a, t0\n"));
+}
+
+#[test]
+fn menvcfg_mask_and_value_must_be_paired() {
+    for (mask, value) in [
+        (Some(json!(1)), None),
+        (None, Some(json!(0))),
+        (Some(Value::Null), Some(json!(0))),
+        (Some(json!(1)), Some(Value::Null)),
+    ] {
+        let (sample, mut platform, _) = load("sv39-load-0");
+        let csr_init = platform.csr_init.as_object_mut().unwrap();
+        csr_init.remove("menvcfg");
+        if let Some(mask) = mask {
+            csr_init.insert("menvcfg_mask".into(), mask);
+        }
+        if let Some(value) = value {
+            csr_init.insert("menvcfg_value".into(), value);
+        }
+
+        assert!(generate(&sample, &platform, EntryMode::Mprv)
+            .unwrap_err()
+            .contains("menvcfg_mask 与 menvcfg_value 必须成对"));
+    }
+}
+
+#[test]
+fn menvcfg_rejects_bits_not_writable_by_model_and_platform() {
+    const ADUE: u64 = 1 << 61;
+    const PBMTE: u64 = 1 << 62;
+
+    let (mut sample, mut platform, _) = load("sv39-load-0");
+    set_menvcfg(&mut sample, PBMTE);
+    platform.csr_init.as_object_mut().unwrap().remove("menvcfg");
+    platform.isa.svpbmt = None;
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("PBMTE"));
+
+    let (mut sample, mut platform, _) = load("sv39-load-0");
+    set_menvcfg(&mut sample, ADUE);
+    platform.csr_init.as_object_mut().unwrap().remove("menvcfg");
+    platform.isa.svadu = true;
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("ADUE"));
+
+    let (mut sample, mut platform, _) = load("sv39-load-0");
+    set_menvcfg(&mut sample, 0x2);
+    platform.csr_init.as_object_mut().unwrap().remove("menvcfg");
+    assert!(generate(&sample, &platform, EntryMode::Mprv).is_err());
+}
+
+#[test]
+fn menvcfg_exact_value_remains_backward_compatible() {
+    const PBMTE: u64 = 1 << 62;
+    let (mut sample, platform, _) = load("sv39-load-0");
+    set_menvcfg(&mut sample, PBMTE);
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("menvcfg 与平台配置"));
+}
+
 #[test]
 fn golden_semantics_for_twenty_real_samples() {
     let mut counts = BTreeMap::new();

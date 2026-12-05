@@ -332,8 +332,45 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         return Err("真 S 态入口要求 Supervisor 前态".into());
     }
     let menvcfg = bits(&pre.get("menvcfg").ok_or("缺少 menvcfg")?["struct"]["bits"], 64)?;
-    if status & (1 << 17) != 0 || menvcfg != integer(&platform.csr_init["menvcfg"])? {
-        return Err("入口要求 MPRV=0 且 menvcfg 与平台配置一致".into());
+    if status & (1 << 17) != 0 {
+        return Err("入口要求 MPRV=0".into());
+    }
+    const PBMTE: u64 = 1 << 62;
+    const ADUE: u64 = 1 << 61;
+    // 当前平台描述仅为 Svpbmt 提供了与 Sail 模型对应的共同启用状态；
+    // Sail 未实现 ADUE 写入，因此即使平台启用 Svadu 也不能将它写入前态。
+    let writable_menvcfg_mask =
+        if platform.isa.svpbmt.as_ref().is_some_and(|ext| ext.model && ext.platform) { PBMTE } else { 0 };
+    if menvcfg & !writable_menvcfg_mask != 0 {
+        if menvcfg & PBMTE != 0 {
+            return Err("模型与平台未共同启用 Svpbmt 时 PBMTE 必须为 0".into());
+        }
+        if menvcfg & ADUE != 0 {
+            return Err("当前 Sail 模型未实现 ADUE 写入，ADUE 必须为 0".into());
+        }
+        return Err("menvcfg 包含模型与平台不共同可写的位".into());
+    }
+    match (platform.csr_init.get("menvcfg_mask"), platform.csr_init.get("menvcfg_value")) {
+        (Some(mask), Some(value)) if !mask.is_null() && !value.is_null() => {
+            if menvcfg & integer(mask)? != integer(value)? {
+                return Err("menvcfg 不满足配置约束".into());
+            }
+        }
+        (None, None) => {
+            if let Some(value) = platform.csr_init.get("menvcfg").filter(|value| !value.is_null()) {
+                if menvcfg != integer(value)? {
+                    return Err("menvcfg 与平台配置不一致".into());
+                }
+            }
+        }
+        (Some(mask), Some(value)) if mask.is_null() && value.is_null() => {
+            if let Some(value) = platform.csr_init.get("menvcfg").filter(|value| !value.is_null()) {
+                if menvcfg != integer(value)? {
+                    return Err("menvcfg 与平台配置不一致".into());
+                }
+            }
+        }
+        _ => return Err("menvcfg_mask 与 menvcfg_value 必须成对且均为非空值".into()),
     }
     for csr in ["medeleg", "mideleg"] {
         if integer(&platform.csr_init[csr])? != 0 {
