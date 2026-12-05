@@ -127,6 +127,23 @@ pub(crate) fn expression_reads_values(exp: &Exp<Name>, readable: &HashSet<Name>)
     }
 }
 
+fn assertion_condition<B: BV>(instr: &Instr<Name, B>) -> Option<&Exp<Name>> {
+    match instr {
+        Instr::Call(_, _, name, args, _) if *name == SAIL_ASSERT => {
+            assert_eq!(args.len(), 2, "断言必须有条件和消息两个参数");
+            Some(&args[0])
+        }
+        Instr::PrimopBinary(_, f, condition, _, _)
+            if [primop::optimistic_assert::<B> as primop::Binary<B>, primop::pessimistic_assert::<B>]
+                .into_iter()
+                .any(|assertion| std::ptr::fn_addr_eq(assertion, *f)) =>
+        {
+            Some(condition)
+        }
+        _ => None,
+    }
+}
+
 impl RegionCfg {
     /// 只剔除完整CFG上已证明恒定的分支边；原始指令和pc保持不变。
     pub(crate) fn retain_constant_branches(&mut self, branches: &HashMap<usize, bool>) {
@@ -146,15 +163,13 @@ impl RegionCfg {
         let len = instrs.len();
         // 每条指令带标签：复用 SSA 的基本块切分、跳转目标解析和后继构造，
         // 同时使每个块对应一个原始 pc。尾部补 End，保留空函数和尾部非终止指令。
-        let binary_primops = primop::binary_primops::<B>();
-        let assertions = [binary_primops["optimistic_assert"], binary_primops["pessimistic_assert"]];
         let mut failure_pcs = HashSet::new();
         let mut assertion_dead_ends = HashSet::new();
         let mut jump_pcs = HashSet::new();
         let mut exception_pcs = HashSet::new();
         let mut normalized = Vec::with_capacity(len + 1);
         for (pc, instr) in instrs.iter().enumerate() {
-            let mut assertion = None;
+            let assertion = assertion_condition(instr);
             match instr {
                 Instr::Goto(target) | Instr::Jump(_, target, _) => {
                     assert!(*target <= len, "跳转目标超出函数：{} → {}", pc, target)
@@ -162,15 +177,6 @@ impl RegionCfg {
                 _ => (),
             }
             match instr {
-                Instr::Call(_, _, name, args, _) if *name == SAIL_ASSERT => {
-                    assert_eq!(args.len(), 2, "断言必须有条件和消息两个参数");
-                    assertion = Some(&args[0]);
-                }
-                Instr::PrimopBinary(_, f, condition, _, _)
-                    if assertions.iter().any(|assertion| std::ptr::fn_addr_eq(*assertion, *f)) =>
-                {
-                    assertion = Some(condition);
-                }
                 Instr::Jump(condition, _, _) => {
                     jump_pcs.insert(pc);
                     if options.have_exception.and_then(|name| exception_polarity(condition, name)).is_some() {
@@ -795,26 +801,10 @@ impl<B: BV> FunctionRegions<B> {
                     exp.collect_ids(&mut reads[pc]);
                     // collect_ids 正确排除类型名/字段名，但不枚举 Ref。
                     // 只要地址可能逃逸，就保留整个函数中对应的局部名字。
-                    let mut pending = vec![exp];
-                    while let Some(exp) = pending.pop() {
-                        match exp {
-                            Exp::Ref(name) => {
-                                address_taken.insert(*name);
-                                reads[pc].insert(*name);
-                            }
-                            Exp::Kind(_, exp) | Exp::Unwrap(_, exp) | Exp::Field(exp, _) => pending.push(exp),
-                            Exp::Call(_, args) => pending.extend(args),
-                            Exp::Struct(_, fields) => pending.extend(fields.iter().map(|(_, exp)| exp)),
-                            Exp::Id(_)
-                            | Exp::Bool(_)
-                            | Exp::Bits(_)
-                            | Exp::String(_)
-                            | Exp::Unit
-                            | Exp::I64(_)
-                            | Exp::I128(_)
-                            | Exp::Undefined(_) => (),
-                        }
-                    }
+                    exp.visit_references(&mut |name| {
+                        address_taken.insert(*name);
+                        reads[pc].insert(*name);
+                    });
                 }
                 for name in &reads[pc] {
                     if single_jump_reads.get(name).is_some_and(|jump| *jump != pc) {

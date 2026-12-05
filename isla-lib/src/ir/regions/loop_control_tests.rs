@@ -9,10 +9,55 @@ fn op(op: Op, args: Vec<Exp<Name>>) -> Exp<Name> {
 }
 
 #[test]
+fn constant_arithmetic_respects_ir_widths_and_conversions() {
+    let [wide, narrow, overflow, sum] = [100, 101, 102, 103].map(name);
+    let loc = SourceLoc::unknown();
+    let primitives = Primitives::<B64>::new();
+    let unary = |out, fun, exp| Instr::PrimopUnary(Loc::Id(out), primitives.unary[fun], exp, loc);
+    let body = [
+        unary(wide, "%i64->%i", Exp::Bits(B64::new(u64::MAX, 64))),
+        unary(narrow, "%i->%i64", Exp::I128(-7)),
+        unary(overflow, "%i->%i64", Exp::I128(i128::from(i64::MAX) + 1)),
+        Instr::PrimopBinary(Loc::Id(sum), primitives.binary["add_int"], Exp::I128(i128::MAX), Exp::I128(1), loc),
+        Instr::End,
+    ];
+    let cfg = RegionCfg::new(&body, RegionOptions::default());
+    let addresses = HashSet::new();
+    let mut slice = Slice::new(&body, &cfg, &primitives, &addresses);
+    assert_eq!(slice.exp(4, &op(Op::Add, vec![Exp::I64(i64::MAX), Exp::I64(1)]), &[]), Some(Term::I64(i64::MIN)));
+    assert_eq!(
+        slice.exp(4, &op(Op::Bvadd, vec![Exp::Bits(B64::new(3, 2)), Exp::Bits(B64::new(1, 2))]), &[]),
+        Some(Term::Bits(0, 2))
+    );
+    assert_eq!(slice.exp(4, &op(Op::Signed(64), vec![Exp::Bits(B64::new(7, 3))]), &[]), Some(Term::I64(-1)));
+    assert_eq!(slice.exp(4, &op(Op::Unsigned(64), vec![Exp::Bits(B64::new(u64::MAX, 64))]), &[]), Some(Term::I64(-1)));
+    assert_eq!(slice.variable(4, wide, &[]), Some(Term::Int(-1)));
+    assert_eq!(slice.variable(4, narrow, &[]), Some(Term::I64(-7)));
+    assert_eq!(slice.variable(4, overflow, &[]), None);
+    assert_eq!(slice.variable(4, sum, &[]), Some(Term::Int(i128::MIN)));
+}
+
+#[test]
+fn latch_search_keeps_pending_instructions_after_virtual_exit() {
+    let body: [Instr<Name, B64>; 2] = [Instr::Goto(1), Instr::End];
+    let mut cfg = RegionCfg::new(&body, RegionOptions::default());
+    // 虚拟出口先从待查栈弹出，真实后继仍然可达。
+    let first = cfg.graph.find_edge(cfg.pcs[0], cfg.pcs[1]).unwrap();
+    cfg.graph.remove_edge(first).unwrap();
+    cfg.graph.add_edge(cfg.pcs[0], cfg.exit, EdgeKind::AssertionFailure);
+    cfg.graph.add_edge(cfg.pcs[0], cfg.pcs[1], EdgeKind::Goto);
+    let primitives = Primitives::new();
+    let members = BTreeSet::from([0, 1]);
+    let addresses = HashSet::new();
+    let slice = Slice { members: &members, ..Slice::new(&body, &cfg, &primitives, &addresses) };
+    assert!(reaches_latch(&slice, RegionPoint::Instruction(0), &[1], &BTreeSet::new()));
+}
+
+#[test]
 fn register_index_crosses_offset_helper_without_selecting_written_data_or_counter() {
     use crate::ir::{SharedState, Symtab, WRITE_REGISTER_FROM_VECTOR};
-    let [outer, writer, offset, index, data, counter, bank, tmp, bound] =
-        [100, 101, 102, 103, 104, 105, 106, 107, 108].map(name);
+    let [outer, writer, offset, index, data, counter, bank, tmp, bound, selector, staged] =
+        [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110].map(name);
     let bank_ty = Ty::FixedVector(4, Box::new(Ty::Ref(Box::new(Ty::Bits(2)))));
     let bits = Ty::Bits(2);
     let loc = SourceLoc::unknown();
@@ -26,8 +71,13 @@ fn register_index_crosses_offset_helper_without_selecting_written_data_or_counte
     ];
     let outer_body = vec![
         Instr::Init(counter, bits.clone(), Exp::Bits(B64::new(0, 2)), loc),
-        Instr::Jump(op(Op::Eq, vec![Exp::Id(counter), Exp::Id(bound)]), 5, loc),
-        call(tmp, writer, vec![Exp::Id(index), Exp::Id(data), Exp::Id(counter), Exp::Id(bank)]),
+        Instr::Jump(op(Op::Eq, vec![Exp::Id(counter), Exp::Id(bound)]), 10, loc),
+        Instr::Jump(Exp::Id(selector), 5, loc),
+        copy(staged, Exp::Id(index)),
+        Instr::Goto(6),
+        copy(staged, op(Op::Bvxor, vec![Exp::Id(index), Exp::Bits(B64::new(1, 2))])),
+        call(tmp, writer, vec![Exp::Id(staged), Exp::Id(data), Exp::Id(counter), Exp::Id(bank)]),
+        copy(staged, Exp::Id(data)),
         copy(counter, op(Op::Bvadd, vec![Exp::Id(counter), Exp::Bits(B64::new(1, 2))])),
         Instr::Goto(1),
         Instr::End,
@@ -43,6 +93,74 @@ fn register_index_crosses_offset_helper_without_selecting_written_data_or_counte
     let index_sites: Vec<_> = sites.iter().filter(|s| s.ty.as_ref() == Some(&bits)).collect();
     assert_eq!(index_sites.len(), 1);
     assert_eq!(index_sites[0].source, Source::RegisterIndex { pc: 1, slot: index, registers: 4 });
+}
+
+#[test]
+fn first_iteration_shares_a_call_with_no_order_record() {
+    let [count, derived, consume, result] = [100, 101, 102, 103].map(name);
+    let loc = SourceLoc::unknown();
+    let body: Vec<Instr<Name, B64>> = vec![
+        Instr::Init(count, Ty::I64, Exp::I64(3), loc),
+        Instr::Init(derived, Ty::I64, op(Op::Add, vec![Exp::Id(count), Exp::I64(2)]), loc),
+        Instr::Decl(result, Ty::I64, loc),
+        Instr::Call(Loc::Id(result), false, consume, vec![Exp::I64(7)], loc),
+        Instr::Jump(op(Op::Eq, vec![Exp::Id(count), Exp::I64(0)]), 7, loc),
+        copy(count, op(Op::Sub, vec![Exp::Id(count), Exp::I64(1)])),
+        Instr::Goto(3),
+        copy(RETURN, Exp::Id(derived)),
+        Instr::End,
+    ];
+    let regions = FunctionRegions::new(&body, HAVE_EXCEPTION);
+    let sites = regions.loop_controls(None);
+    assert_eq!(sites[0].source, Source::Local { pc: 3, slot: count });
+    let prefix = regions
+        .find_shared_prefix(&sites[0], &HashMap::new(), |_| Some(primop::Effect::ReadsState))
+        .expect("共同调用无需顺序记录");
+    assert_eq!(prefix.region.join, RegionPoint::Instruction(4));
+    assert_eq!(prefix.recovery.iter().map(|slot| slot.name).collect::<Vec<_>>(), vec![count]);
+}
+
+#[test]
+fn aliased_general_stride_retains_an_iteration_plan() {
+    let [index, end, start, limit, test, next] = [100, 101, 102, 103, 104, 105].map(name);
+    let loc = SourceLoc::unknown();
+    let body: Vec<Instr<Name, B64>> = vec![
+        Instr::Init(index, Ty::I64, Exp::Id(start), loc),
+        Instr::Init(end, Ty::I64, Exp::Id(limit), loc),
+        copy(test, op(Op::Lteq, vec![Exp::Id(end), Exp::Id(index)])),
+        Instr::Jump(Exp::Id(test), 5, loc),
+        Instr::Goto(9),
+        copy(next, op(Op::Sub, vec![Exp::Id(index), Exp::I64(2)])),
+        copy(index, Exp::Id(next)),
+        Instr::Goto(2),
+        Instr::Exit(crate::ir::ExitCause::Explicit, loc),
+        Instr::End,
+    ];
+    let sites = FunctionRegions::new(&body, HAVE_EXCEPTION).loop_controls(None);
+    let Source::Entry { iterations: Some(plan), .. } = &sites[0].source else {
+        panic!("别名与非单位步长应保留轮数计划");
+    };
+    assert_eq!((plan.increment, plan.inclusive, plan.ascending, plan.exit_when), (-2, true, false, false));
+    assert_eq!(plan.count(5, 0, 1), Some(3));
+    assert_eq!(plan.count(0, 1, 1), Some(0));
+    assert_eq!(plan.count(i64::MIN + 1, i64::MIN, 1), None);
+}
+
+#[test]
+fn recursive_scalar_rank_follows_aliases_and_nonunit_decrement() {
+    let [function, input, alias, test, next] = [100, 101, 102, 103, 104].map(name);
+    let loc = SourceLoc::unknown();
+    let body: Vec<Instr<Name, B64>> = vec![
+        copy(alias, Exp::Id(input)),
+        copy(test, op(Op::Gt, vec![Exp::Id(alias), Exp::I64(2)])),
+        Instr::Jump(Exp::Id(test), 5, loc),
+        copy(RETURN, Exp::Id(alias)),
+        Instr::End,
+        copy(next, op(Op::Add, vec![Exp::Id(alias), Exp::I64(-3)])),
+        Instr::Call(Loc::Id(RETURN), false, function, vec![Exp::Id(next)], loc),
+        Instr::End,
+    ];
+    assert!(matches!(recursive_control(function, &[(input, &Ty::I64)], &body), Some(RecursiveControl::Decreasing(0))));
 }
 
 #[test]
@@ -168,7 +286,16 @@ fn loop_control_uses_live_entry_values_for_start_end_and_step() {
         Source::Entry {
             pc: 3,
             slots: Arc::from([(index, Ty::I64), (end, Ty::I64), (step, Ty::I64)]),
-            iterations: Some(EntryIterations { index, end, step: Some(step), indexed: false }),
+            iterations: Some(EntryIterations {
+                index,
+                end,
+                step: Some(step),
+                indexed: false,
+                increment: 1,
+                inclusive: true,
+                ascending: true,
+                exit_when: true
+            }),
         }
     );
 }
@@ -230,11 +357,21 @@ fn keep_loop_entry_positions_when_the_counter_selects_a_register() {
 
 #[test]
 fn inclusive_loop_count_respects_signed_order_and_wrapping() {
-    assert_eq!(EntryIterations::count(4, 3), Some(0));
-    assert_eq!(EntryIterations::count(-2, -2), Some(1));
-    assert_eq!(EntryIterations::count(-2, 2), Some(5));
-    assert_eq!(EntryIterations::count(i64::MIN, i64::MAX - 1), Some(i128::from(u64::MAX)));
-    assert_eq!(EntryIterations::count(i64::MAX, i64::MAX), None);
+    let plan = EntryIterations {
+        index: name(1),
+        end: name(2),
+        step: None,
+        indexed: false,
+        increment: 1,
+        inclusive: true,
+        ascending: true,
+        exit_when: true,
+    };
+    assert_eq!(plan.count(4, 3, 1), Some(0));
+    assert_eq!(plan.count(-2, -2, 1), Some(1));
+    assert_eq!(plan.count(-2, 2, 1), Some(5));
+    assert_eq!(plan.count(i64::MIN, i64::MAX - 1, 1), Some(i128::from(u64::MAX)));
+    assert_eq!(plan.count(i64::MAX, i64::MAX, 1), None);
 }
 
 #[test]
@@ -264,22 +401,29 @@ fn loop_control_uses_current_countdown_after_both_updates() {
 fn loop_control_proves_both_orders_for_the_same_parameter() {
     let parameter = name(1);
     let direction = name(2);
-    let fields = [name(3), name(4), name(5)];
-    let ty = name(6);
-    let other = name(7);
+    let [first, last, stride, ty, other, nested_ty, nested, label] = [3, 4, 5, 6, 7, 8, 9, 10].map(name);
     let loc = SourceLoc::unknown();
     let end = || op(Op::Sub, vec![Exp::Id(parameter), Exp::I128(1)]);
-    let tuple =
-        |first, last, step| Exp::Struct(ty, Vec::from_iter(fields.into_iter().zip([first, last, Exp::I64(step)])));
+    let record = |start, end, step| {
+        Exp::Struct(
+            ty,
+            vec![
+                (nested, Exp::Struct(nested_ty, vec![(stride, Exp::I64(step)), (last, end)])),
+                (label, Exp::Bool(true)),
+                (first, start),
+            ],
+        )
+    };
     let mut helper: Vec<Instr<Name, B64>> = vec![
         Instr::Jump(Exp::Id(direction), 3, loc),
-        copy(RETURN, tuple(Exp::I128(0), end(), 1)),
+        copy(RETURN, record(Exp::I128(0), end(), 1)),
         Instr::Goto(4),
-        copy(RETURN, tuple(end(), Exp::I128(0), -1)),
+        copy(RETURN, record(end(), Exp::I128(0), -1)),
         Instr::End,
     ];
-    assert!(proves_order(&helper, parameter, fields, &HashMap::new()));
-    assert!(!proves_order(&helper, parameter, fields, &HashMap::from([(direction, Ty::Bool)])));
-    helper[3] = copy(RETURN, tuple(Exp::Id(other), Exp::I128(0), -1));
-    assert!(!proves_order(&helper, parameter, fields, &HashMap::new()));
+    let projections = [vec![first], vec![nested, last], vec![nested, stride]];
+    assert!(proves_order(&helper, parameter, &projections, &HashMap::new()));
+    assert!(!proves_order(&helper, parameter, &projections, &HashMap::from([(direction, Ty::Bool)])));
+    helper[3] = copy(RETURN, record(Exp::Id(other), Exp::I128(0), -1));
+    assert!(!proves_order(&helper, parameter, &projections, &HashMap::new()));
 }

@@ -78,6 +78,7 @@ pub type Binary<B> = fn(Val<B>, Val<B>, solver: &mut Solver<B>, info: SourceLoc)
 pub use effects::{binary_effect, const_primop_effect, effect, reset_effect, unary_effect, variadic_effect, Effect};
 pub(crate) use effects::{binary_effect_name, unary_effect_name, variadic_effect_name};
 mod effects;
+pub(crate) use effects::intrinsic_effect;
 
 /// 保留执行器使用的函数指针接口；纯度只由副作用分类表决定。
 pub fn is_pure_unary<B: BV>(f: Unary<B>) -> bool {
