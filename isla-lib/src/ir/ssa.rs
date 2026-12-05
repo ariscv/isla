@@ -297,14 +297,13 @@ impl<B: BV> BlockInstr<B> {
     }
 
     fn is_pure(&self, types: &HashMap<Name, Ty<Name>>) -> bool {
-        let local = |id: &SSAName| types.get(&id.base_name()).is_some_and(scalar_type);
-        let expression = |exp| closed_scalar_expression(exp, &local);
+        let local_type = |id: &SSAName| types.get(&id.base_name());
+        let expression = |exp| closed_scalar_expression(exp, &local_type);
         match self {
             BlockInstr::Decl(_, ty, _) => scalar_type(ty),
             BlockInstr::Init(_, ty, exp, _) => scalar_type(ty) && expression(exp),
-            BlockInstr::Copy(BlockLoc::Id(id), exp, _) => local(id) && expression(exp),
-            // 只有线性化自身生成的合流原语有资格随局部标量计算一起上提。
-            BlockInstr::Call(BlockLoc::Id(id), false, ITE_PHI, args, _) => local(id) && args.iter().all(expression),
+            BlockInstr::Copy(BlockLoc::Id(id), exp, _) => local_type(id).is_some_and(scalar_type) && expression(exp),
+            // 已生成的合流原语仍依赖所在块的到达条件，留在该块中。
             _ => false,
         }
     }
@@ -628,8 +627,9 @@ impl<B: BV> Block<B> {
         }
     }
 
-    pub(super) fn is_pure(&self, types: &HashMap<Name, Ty<Name>>) -> bool {
-        self.instrs.iter().all(|instr| instr.is_pure(types))
+    pub(super) fn is_pure(&self, types: &HashMap<Name, Ty<Name>>, phi_inputs_cover_parent: bool) -> bool {
+        (phi_inputs_cover_parent || self.phis.iter().all(|(_, args)| args.is_empty()))
+            && self.instrs.iter().all(|instr| instr.is_pure(types))
     }
 }
 
@@ -1232,7 +1232,7 @@ impl<B: BV> CFG<B> {
                 output,
                 "  n{} [shape=box;style=filled;color={};label=\"",
                 ix.index(),
-                if node.is_pure(types) { "green" } else { "red" }
+                if node.is_pure(types, false) { "green" } else { "red" }
             )?;
             if let Some(label) = node.label {
                 write!(output, "{}:\\n", label)?

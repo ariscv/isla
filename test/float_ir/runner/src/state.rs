@@ -62,11 +62,9 @@ fn empty_config() -> ISAConfig<B64> {
         zero_announce_exit: false,
         memory_regions: None,
         page_table_config: None,
-        pmp: None,
         symbolic_registers: Vec::new(),
         value_hints: Vec::new(),
         encoding_slices: Vec::new(),
-        clint_enabled: None,
         execution_limits: None,
         initial_state: Vec::new(),
     }

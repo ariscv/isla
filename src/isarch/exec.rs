@@ -2453,6 +2453,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                             return;
                         }
                         let ret_val_str = ret_val.to_str(shared_state).to_string();
+                        let illegal_instruction = target.is_illegal_instruction(ret_val, &shared_state.symtab);
                         log!(
                             log::PATH_RESULT,
                             &format!(
@@ -2462,7 +2463,6 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                                 ret_val_str
                             )
                         );
-                        // Illegal_Instruction is a valid Sail ExecutionResult; JSON keeps every finished ret_val.
                         match solver.check_sat(SourceLoc::unknown()) {
                             isla_lib::smt::SmtResult::Sat => (),
                             isla_lib::smt::SmtResult::Unsat => {
@@ -2495,10 +2495,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                                 return;
                             }
                         };
-                        if encodings.is_empty()
-                            && !matches!(ret_val, Val::Ctor(ctor, _) if
-                            zencode::decode(shared_state.symtab.to_str_demangled(*ctor)) == "Illegal_Instruction")
-                        {
+                        if encodings.is_empty() && !illegal_instruction {
                             let error = ExecError::Unreachable("当前执行路径不存在合法机器编码".to_string());
                             trace_diagnostics = error_recorder.record_error_diagnostic(&error, frame, shared_state);
                             log!(log::PATH_RESULT, &format!("clause{} {}", instruction_name, error));
@@ -2537,12 +2534,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                             let mut test_ins = String::new();
                             let mut test_ins_encdec = String::new();
                             let mut isa_state: BTreeMap<String, String> = BTreeMap::new();
-                            if matches!(
-                                ret_val,
-                                Val::Ctor(ctor, _)
-                                    if zencode::decode(shared_state.symtab.to_str_demangled(*ctor))
-                                        == "Illegal_Instruction"
-                            ) {
+                            if illegal_instruction {
                                 // 未被这条非法路径约束的有限域字段（典型是提前返回 Illegal 的路径上的
                                 // funct6）先按路径签名挑一个代表值钉住，否则所有这类用例都会被标注
                                 // 成同一条子指令，寄存器号等位向量字段也会反复取 Z3 默认值。
@@ -2841,12 +2833,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                                             match asm_encdec_opt {
                                                 Some(encdec) => test_ins_encdec = encdec,
                                                 None => {
-                                                    if matches!(
-                                                        ret_val,
-                                                        Val::Ctor(ctor, _)
-                                                            if zencode::decode(shared_state.symtab.to_str_demangled(*ctor))
-                                                                == "Illegal_Instruction"
-                                                    ) {
+                                                    if illegal_instruction {
                                                         submit_trace(frame, &mut trace_diagnostics);
                                                     } else {
                                                         let error = ExecError::Unreachable(

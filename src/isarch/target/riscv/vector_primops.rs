@@ -2,7 +2,7 @@
 use isla_lib::bitvector::{b64::B64, BV};
 use isla_lib::error::ExecError;
 use isla_lib::executor::LocalFrame;
-use isla_lib::ir::Val;
+use isla_lib::ir::{Def as IrDef, Name, Val};
 use isla_lib::primop::{
     concrete_bit, concrete_i128_arg, concretize_proven_i128, expect_bits_arg, expect_concrete_len, expect_i128_arg,
     expect_vector_arg, int_exp_128, mask_bit_condition, select_value, smt_zeros, symbolic_bit, Condition, Effect,
@@ -14,9 +14,19 @@ use isla_lib::smt::{
     Solver, Sym,
 };
 use isla_lib::source_loc::SourceLoc;
+use std::collections::HashMap;
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) fn legacy_vector_primops<B: BV>(defs: &[IrDef<Name, B>]) -> HashMap<String, ModelPrimop<B>> {
+    let provider: HashMap<_, _> = vector_primops().collect();
+    if defs.iter().any(|def| matches!(def, IrDef::Extern(_, false, binding, ..) if provider.contains_key(binding))) {
+        provider
+    } else {
+        HashMap::new()
+    }
+}
 
 pub fn vector_primops<B: BV>() -> impl Iterator<Item = (String, ModelPrimop<B>)> {
     [

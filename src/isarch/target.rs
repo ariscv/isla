@@ -4,7 +4,7 @@ pub use riscv::{RISCV, RV32, RV64};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use isla_lib::bitvector::BV;
-use isla_lib::config::{InitialRegisterConfig, PmpConfig, PmpMode, SymbolicRegisterConfig};
+use isla_lib::config::{InitialRegisterConfig, SymbolicRegisterConfig};
 use isla_lib::error::ExecError;
 use isla_lib::fmtval::FmtVal;
 use isla_lib::ir::{Bindings, IRTypeInfo, Name, SharedState, Symtab, Ty, UVal, Val};
@@ -16,6 +16,7 @@ use isla_lib::smt::Model;
 use isla_lib::smt::{smtlib, EnumMember, Solver, Sym};
 use isla_lib::source_loc::SourceLoc;
 use isla_lib::zencode;
+use riscv::PmpMode;
 
 #[derive(Debug, Clone)]
 pub struct PreStateCtx<B: BV> {
@@ -87,13 +88,18 @@ where
         None
     }
 
+    fn is_illegal_instruction(&self, result: &Val<B>, symtab: &Symtab) -> bool {
+        let _ = (result, symtab);
+        false
+    }
+
     /// 仅在仍满足原路径约束时采用的终态见证偏好。
     fn witness_preference(&self, instruction: &str, symtab: &Symtab) -> Result<Option<smtlib::Exp<Sym>>, ExecError> {
         let _ = (instruction, symtab);
         Ok(None)
     }
 
-    /// 解析已选 target 的配置并准备模型默认值；默认拒绝 RISC-V 配置。
+    /// 解析已选 target 的配置并准备模型默认值。
     fn configure_model(
         &mut self,
         merged: &toml::Value,
@@ -786,6 +792,12 @@ pub struct ARM<B: BV> {
     pub pre_state: PreStateCtx<B>,
 }
 
+impl<B: BV> ARM<B> {
+    pub(crate) fn legacy_system_register_write(symtab: &Symtab) -> Option<Name> {
+        symtab.get("zsail_system_register_write")
+    }
+}
+
 impl<B: BV> Target<B> for ARM<B> {
     fn arch_name(&self) -> &'static str {
         "aarch64"
@@ -861,7 +873,6 @@ fn encode_pmpcfg_byte(mode: PmpMode, permissions: &str, locked: bool) -> u8 {
         PmpMode::Tor => 0b01,
         PmpMode::Na4 => 0b10,
         PmpMode::Napot => 0b11,
-        _ => 0,
     };
 
     let mut cfg = 0u8;

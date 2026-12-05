@@ -30,4 +30,5 @@
 extern crate self as isla;
 
 pub mod isarch;
+pub mod model_config;
 pub mod opts;

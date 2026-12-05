@@ -19,13 +19,39 @@ pub(super) fn scalar_type<A>(ty: &Ty<A>) -> bool {
     matches!(ty, Ty::Bool | Ty::Bits(_))
 }
 
-pub(super) fn closed_scalar_expression<A>(exp: &Exp<A>, is_local: &impl Fn(&A) -> bool) -> bool {
+fn fixed_bit_width<'ty, A>(exp: &Exp<A>, local_type: &impl Fn(&A) -> Option<&'ty Ty<Name>>) -> Option<u32> {
     match exp {
-        Exp::Id(id) => is_local(id),
+        Exp::Id(id) => match local_type(id)? {
+            Ty::Bits(width) => Some(*width),
+            _ => None,
+        },
+        Exp::Bits(bits) => Some(bits.len()),
+        Exp::Call(Op::Concat, args) => {
+            let [left, right] = args.as_slice() else { return None };
+            fixed_bit_width(left, local_type)?.checked_add(fixed_bit_width(right, local_type)?)
+        }
+        Exp::Call(Op::ZeroExtend(width), args) => {
+            let [operand] = args.as_slice() else { return None };
+            (1..=*width).contains(&fixed_bit_width(operand, local_type)?).then_some(*width)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn closed_scalar_expression<'ty, A>(
+    exp: &Exp<A>,
+    local_type: &impl Fn(&A) -> Option<&'ty Ty<Name>>,
+) -> bool {
+    match exp {
+        Exp::Id(id) => local_type(id).is_some_and(scalar_type),
         Exp::Bool(_) | Exp::Bits(_) | Exp::I64(_) | Exp::I128(_) => true,
         // 这些操作依赖动态下标或数据形状，移出原守卫后可能失败。
         Exp::Call(Op::Head | Op::Tail | Op::IsEmpty | Op::Bvaccess | Op::Slice(_) | Op::SetSlice, _) => false,
-        Exp::Call(_, exps) => exps.iter().all(|exp| closed_scalar_expression(exp, is_local)),
+        Exp::Call(Op::Unsigned(64) | Op::Signed(64), args) => matches!(args.as_slice(), [operand]
+            if fixed_bit_width(operand, local_type).is_some_and(|width| (1..=64).contains(&width))),
+        Exp::Call(Op::Unsigned(_) | Op::Signed(_), _) => false,
+        Exp::Call(Op::ZeroExtend(_), _) => fixed_bit_width(exp, local_type).is_some(),
+        Exp::Call(_, exps) => exps.iter().all(|exp| closed_scalar_expression(exp, local_type)),
         _ => false,
     }
 }
@@ -166,7 +192,7 @@ pub fn verify_closed_scalar_safety<B: BV>(
                 _ => return Err("不接受全局寄存器、内存或复合位置写入".into()),
             }
         }
-        if !expressions.into_iter().all(|exp| closed_scalar_expression(exp, &|id| types.contains_key(id))) {
+        if !expressions.into_iter().all(|exp| closed_scalar_expression(exp, &|id| types.get(id))) {
             return Err("表达式不是封闭纯标量表达式".into());
         }
     }

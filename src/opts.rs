@@ -286,6 +286,16 @@ pub fn parse_with_arch<'ir, B: BV>(
     matches: &Matches,
     arch: &'ir Architecture<B>,
 ) -> CommonOpts<'ir, B> {
+    parse_with_arch_config(hasher, opts, matches, arch, matches.opt_str("config").as_deref())
+}
+
+pub fn parse_with_arch_config<'ir, B: BV>(
+    hasher: &mut Sha256,
+    opts: &Options,
+    matches: &Matches,
+    arch: &'ir Architecture<B>,
+    config: Option<&str>,
+) -> CommonOpts<'ir, B> {
     let num_threads = match matches.opt_get_default("threads", default_parallelism()) {
         Ok(t) => t,
         Err(f) => {
@@ -322,13 +332,14 @@ pub fn parse_with_arch<'ir, B: BV>(
         }
     });
 
-    let loaded = if let Some(file) = matches.opt_str("config") {
-        match ISAConfig::from_file_with_merged(
+    let loaded = if let Some(file) = config {
+        match isla::model_config::load(
             hasher,
             file,
             matches.opt_str("toolchain").as_deref(),
             &symtab,
             &type_info,
+            &arch,
         ) {
             Ok(isa_config) => isa_config,
             Err(e) => {
@@ -343,23 +354,6 @@ pub fn parse_with_arch<'ir, B: BV>(
 
     let mut isa_config = loaded.isa;
     let merged_config = loaded.merged;
-    if let Some(providers) = merged_config.get("model_primops") {
-        let Some(providers) = providers.as_array() else {
-            eprintln!("model_primops 必须是模型原语提供方名称数组");
-            exit(1);
-        };
-        for provider in providers {
-            match provider.as_str() {
-                Some("riscv_vector") => {
-                    isa_config.model_primops.extend(isla::isarch::target::riscv::vector_primops::vector_primops::<B>())
-                }
-                _ => {
-                    eprintln!("未知的模型原语提供方 {provider}");
-                    exit(1);
-                }
-            }
-        }
-    }
 
     matches.opt_strs("probe").iter().for_each(|arg| {
         if let Some(id) = symtab.get(&zencode::encode(arg)) {

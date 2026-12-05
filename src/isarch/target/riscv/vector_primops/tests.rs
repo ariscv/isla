@@ -79,7 +79,9 @@ fn isla_read_vreg_splits_symbolic_registers() -> Result<(), ExecError> {
 fn read_vreg_deferred_keeps_count_width_and_register_data() -> Result<(), ExecError> {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let info = SourceLoc::unknown();
-    let ctx = Context::new(Config::new());
+    let mut config = Config::new();
+    config.solver_options = isla_lib::smt::SolverOptions { no_smt: false, ..Default::default() };
+    let ctx = Context::new(config);
     let mut solver = Solver::<B64>::new(&ctx);
     let count = solver.declare_const(Ty::BitVec(128), info);
     let wide = solver.declare_const(Ty::Bool, info);
@@ -92,7 +94,7 @@ fn read_vreg_deferred_keeps_count_width_and_register_data() -> Result<(), ExecEr
     solver.start_transaction();
     let result = solver.with_deferred_region_queries(|solver| {
         let result = isla_read_vreg_internal(args, solver, info)?;
-        assert!(matches!(solver.check_deferred_assertions(info), None | Some(SmtResult::Unsat)));
+        assert_eq!(solver.check_deferred_assertions(info), Some(SmtResult::Unsat));
         Ok::<_, ExecError>(result)
     })?;
     solver.commit_transaction();
@@ -143,7 +145,9 @@ fn read_vreg_deferred_keeps_count_width_and_register_data() -> Result<(), ExecEr
 fn read_vreg_deferred_invalid_layout_has_an_exit_counterexample() -> Result<(), ExecError> {
     isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
     let info = SourceLoc::unknown();
-    let ctx = Context::new(Config::new());
+    let mut config = Config::new();
+    config.solver_options = isla_lib::smt::SolverOptions { no_smt: false, ..Default::default() };
+    let ctx = Context::new(config);
     for control in 0..3 {
         let mut solver = Solver::<B64>::new(&ctx);
         let invalid = solver.declare_const(Ty::Bool, info);
@@ -561,13 +565,14 @@ fn model_primitives() -> HashMap<String, Variadic<B64>> {
 
 fn run_all_with_bindings(
     body: Vec<Instr<Name, B64>>,
+    ret_ty: IrTy<Name>,
     limits: ExecutionLimits,
     lets: Bindings<B64>,
-) -> Vec<Result<Run<B64>, ExecError>> {
+) -> Vec<Val<B64>> {
     let mut symtab = Symtab::new();
     symtab.intern("zpc");
     let entry = symtab.intern("zentry");
-    let mut defs = vec![IrDef::Val(entry, vec![], IrTy::Unit), IrDef::Fn(entry, vec![], body)];
+    let mut defs = vec![IrDef::Val(entry, vec![], ret_ty), IrDef::Fn(entry, vec![], body)];
     let type_info = IRTypeInfo::new(&defs);
     let mut config =
         ISAConfig::parse(include_str!("../../../../../test/linearize/base.toml"), None, &symtab, &type_info).unwrap();
@@ -589,8 +594,10 @@ fn run_all_with_bindings(
         &arch.regs,
         &lets,
         &collected,
-        &|_, _, result, _, _, collected| {
-            collected.lock().unwrap().push(result.map(|(run, _)| run).map_err(|(error, _)| error));
+        &|_, _, result, _, _, collected| match result {
+            Ok((Run::Finished(value), _)) => collected.lock().unwrap().push(value),
+            Err((error, _)) => panic!("原语重试失败：{error}"),
+            _ => panic!("原语重试路径没有正常返回"),
         },
         TaskState::new().with_execution_limits(limits),
     );
@@ -624,7 +631,8 @@ fn read_vreg_retries_merged_vrid() {
         let data = test_name(401);
         let vrid = test_name(402);
         let mut args = vec![IrExp::I128(1), IrExp::I128(8), IrExp::Id(vrid)];
-        args.extend((0..8).map(|_| IrExp::Bits(B64::zeros(64))));
+        args.push(IrExp::Bits(B64::new(0x1234, 64)));
+        args.extend((1..8).map(|_| IrExp::Bits(B64::zeros(64))));
         let results = run_all_with_bindings(
             vec![
                 Instr::Decl(branch, IrTy::Bool, info()),
@@ -638,17 +646,11 @@ fn read_vreg_retries_merged_vrid() {
                 Instr::PrimopVariadic(Loc::Id(RETURN), model_primitives()["isla_read_vreg"], args, info()),
                 Instr::End,
             ],
+            IrTy::Vector(Box::new(IrTy::Bits(8))),
             retry_test_limits(enabled),
             HashMap::default(),
         );
-        for result in &results {
-            match result {
-                Ok(Run::Finished(value)) => eprintln!("向量寄存器编号：合并={enabled}，完成={value:?}"),
-                Err(error) => eprintln!("向量寄存器编号：合并={enabled}，错误={error:?}"),
-                _ => panic!("异常结果"),
-            }
-        }
-        assert_eq!(results.iter().filter(|r| matches!(r, Ok(Run::Finished(_)))).count(), 2);
+        assert_eq!(results, vec![Val::Vector(vec![Val::Bits(B64::new(0x34, 8))]); 2]);
     }
 }
 
@@ -672,19 +674,18 @@ fn pack_vreg_symbolic_sew_preserves_legal_paths() {
                 Instr::Copy(Loc::Id(data), IrExp::Bits(B64::new(16, 8)), info()),
                 Instr::PrimopUnary(Loc::Id(sew), primop::unary_primops()["sail_unsigned"], IrExp::Id(data), info()),
                 Instr::PrimopVariadic(
-                    Loc::Id(data),
+                    Loc::Id(RETURN),
                     model_primitives()["isla_pack_vreg"],
                     vec![IrExp::Id(sew), IrExp::I128(64), IrExp::Id(vector)],
                     info(),
                 ),
-                Instr::Copy(Loc::Id(RETURN), IrExp::Unit, info()),
                 Instr::End,
             ],
+            IrTy::Vector(Box::new(IrTy::Bits(64))),
             retry_test_limits(enabled),
             lets,
         );
-        assert_eq!(results.len(), 2);
-        assert!(results.iter().all(|r| matches!(r, Ok(Run::Finished(Val::Unit)))));
+        assert_eq!(results, vec![Val::Vector(vec![Val::Bits(B64::zeros(64)); 8]); 2]);
     }
 }
 
@@ -696,7 +697,8 @@ fn read_vreg_symbolic_sew_preserves_legal_paths() {
         let sew = test_name(322);
         let vector = test_name(323);
         let mut args = vec![IrExp::I128(1), IrExp::Id(sew), IrExp::I128(0)];
-        args.extend((0..8).map(|_| IrExp::Bits(B64::zeros(64))));
+        args.push(IrExp::Bits(B64::new(0xab34, 64)));
+        args.extend((1..8).map(|_| IrExp::Bits(B64::zeros(64))));
         let results = run_all_with_bindings(
             vec![
                 Instr::Decl(branch, IrTy::Bool, info()),
@@ -709,20 +711,16 @@ fn read_vreg_symbolic_sew_preserves_legal_paths() {
                 Instr::Copy(Loc::Id(data), IrExp::Bits(B64::new(16, 8)), info()),
                 Instr::PrimopUnary(Loc::Id(sew), primop::unary_primops()["sail_unsigned"], IrExp::Id(data), info()),
                 Instr::PrimopVariadic(Loc::Id(vector), model_primitives()["isla_read_vreg"], args, info()),
-                Instr::Copy(Loc::Id(RETURN), IrExp::Unit, info()),
+                Instr::Copy(Loc::Id(RETURN), IrExp::Id(vector), info()),
                 Instr::End,
             ],
+            IrTy::Vector(Box::new(IrTy::AnyBits)),
             retry_test_limits(enabled),
             HashMap::default(),
         );
-        for r in &results {
-            match r {
-                Ok(Run::Finished(v)) => eprintln!("符号SEW：合并={enabled}，返回={v:?}"),
-                Err(e) => eprintln!("符号SEW：合并={enabled}，错误={e:?}"),
-                _ => panic!("异常结果"),
-            }
-        }
-        assert_eq!(results.iter().filter(|r| matches!(r, Ok(Run::Finished(_)))).count(), 2);
+        assert_eq!(results.len(), 2);
+        assert!(results.contains(&Val::Vector(vec![Val::Bits(B64::new(0x34, 8))])));
+        assert!(results.contains(&Val::Vector(vec![Val::Bits(B64::new(0xab34, 16))])));
     }
 }
 
@@ -752,21 +750,19 @@ fn read_vreg_length_after_merge() {
                 Instr::PrimopUnary(Loc::Id(RETURN), unary["length"], IrExp::Id(vector), info()),
                 Instr::End,
             ],
+            IrTy::I128,
             ExecutionLimits::default().with_path_merging(enabled),
             HashMap::default(),
         );
         let mut lengths = Vec::new();
         for result in results {
             match result {
-                Ok(Run::Finished(Val::I128(n))) => lengths.push(n),
-                Err(error) => panic!("执行失败：{error:?}"),
+                Val::I128(n) => lengths.push(n),
                 _ => panic!("执行结果异常"),
             }
         }
         lengths.sort_unstable();
         assert_eq!(lengths, vec![1, 2], "必须保留两个真实的候选长度");
-        eprintln!("合并={enabled}，读取的向量长度={lengths:?}");
-        assert!(lengths.iter().all(|n| [1, 2].contains(n)), "不能把动态长度替换为物理容量");
     }
 }
 
@@ -801,24 +797,16 @@ fn mask_width_after_merge() {
                     ],
                     info(),
                 ),
-                Instr::PrimopUnary(Loc::Id(RETURN), unary["length"], IrExp::Id(mask), info()),
+                Instr::Copy(Loc::Id(RETURN), IrExp::Id(mask), info()),
                 Instr::End,
             ],
+            IrTy::AnyBits,
             ExecutionLimits::default().with_path_merging(enabled),
             HashMap::default(),
         );
-        let mut lengths = Vec::new();
-        for result in results {
-            match result {
-                Ok(Run::Finished(Val::I128(n))) => lengths.push(n),
-                Err(error) => panic!("执行失败：{error:?}"),
-                _ => panic!("执行结果异常"),
-            }
-        }
-        lengths.sort_unstable();
-        assert_eq!(lengths, vec![1, 2], "必须保留两种结果位宽");
-        eprintln!("合并={enabled}，掩码长度={lengths:?}");
-        assert!(lengths.iter().all(|n| [1, 2].contains(n)), "不能把动态结果位宽替换为源位宽");
+        assert_eq!(results.len(), 2);
+        assert!(results.contains(&Val::Bits(B64::new(1, 1))));
+        assert!(results.contains(&Val::Bits(B64::new(3, 2))));
     }
 }
 

@@ -49,7 +49,6 @@ use isla_axiomatic::run_litmus;
 use isla_axiomatic::run_litmus::{PCLimitMode, LitmusRunOpts};
 use isla_axiomatic::sandbox::SandboxedCommand;
 use isla_lib::bitvector::{b64::B64, BV};
-use isla_lib::config::ISAConfig;
 use isla_lib::error::IslaError;
 use isla_lib::init::{initialize_architecture, InitArchWithConfig};
 use isla_lib::ir::serialize::{read_serialized_architecture, DeserializedArchitecture};
@@ -57,6 +56,7 @@ use isla_lib::ir::*;
 use isla_lib::source_loc::SourceLoc;
 use isla_mml::memory_model;
 use isla_mml::smt::{compile_memory_model, SexpArena};
+use sha2::{Digest, Sha256};
 
 use getopts::Options;
 mod request;
@@ -243,8 +243,12 @@ fn handle_request() -> Result<Response, Box<dyn Error>> {
 
     let type_info = IRTypeInfo::new(&ir);
 
-    let isa_config: ISAConfig<B64> = ISAConfig::parse(&fs::read_to_string(&config_file)?, matches.opt_str("toolchain").as_deref(), &symtab, &type_info)?;
-    let footprint_config: ISAConfig<B64> = ISAConfig::parse(&fs::read_to_string(&footprint_config_file)?, matches.opt_str("toolchain").as_deref(), &symtab, &type_info)?;
+    let toolchain = matches.opt_str("toolchain");
+    let mut hasher = Sha256::new();
+    let isa_config =
+        isla::model_config::load(&mut hasher, &config_file, toolchain.as_deref(), &symtab, &type_info, &ir)?.isa;
+    let footprint_config =
+        isla::model_config::load(&mut hasher, &footprint_config_file, toolchain.as_deref(), &symtab, &type_info, &ir)?.isa;
 
     eprintln!("Loaded architecture in: {}ms", now.elapsed().as_millis());
 

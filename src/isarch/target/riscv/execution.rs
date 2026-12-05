@@ -15,6 +15,10 @@ pub(in crate::isarch) fn continuation<'a, B: BV>(result: &'a Val<B>, symtab: &Sy
     Some((entry(symtab).expect("ExecuteAs 续接缺少执行入口"), payload))
 }
 
+pub(super) fn is_illegal_instruction<B: BV>(result: &Val<B>, symtab: &Symtab) -> bool {
+    matches!(result, Val::Ctor(ctor, _) if zencode::decode(symtab.to_str_demangled(*ctor)) == "Illegal_Instruction")
+}
+
 pub(in crate::isarch) fn witness_preference<B: BV>(
     pre_state: &PreStateCtx<B>,
     instruction: &str,
@@ -76,5 +80,16 @@ mod tests {
         let mut symtab = Symtab::new();
         let resume = symtab.intern("zExecuteAs");
         RV64::<B64>::default().execution_continuation(&Val::Ctor(resume, Box::new(Val::Unit)), &symtab);
+    }
+
+    #[test]
+    fn only_riscv_classifies_its_illegal_instruction_result() {
+        let mut symtab = Symtab::new();
+        let illegal = Val::Ctor(symtab.intern("zIllegal_Instruction"), Box::new(Val::Unit));
+        let retired = Val::Ctor(symtab.intern("zRetire_Success"), Box::new(Val::Unit));
+        assert!(RV32::<B64>::default().is_illegal_instruction(&illegal, &symtab));
+        assert!(RV64::<B64>::default().is_illegal_instruction(&illegal, &symtab));
+        assert!(!RV64::<B64>::default().is_illegal_instruction(&retired, &symtab));
+        assert!(!ARM::<B64> { pre_state: PreStateCtx::new() }.is_illegal_instruction(&illegal, &symtab));
     }
 }

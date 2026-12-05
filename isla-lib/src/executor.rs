@@ -1830,7 +1830,8 @@ fn run_special_primop<'ir, B: BV>(
             for (_, value) in &mut symbolics {
                 concrete_values::resolve(value, &frame.local_state.concrete_choices, solver, info)?;
             }
-            let result = ite_phi(&symbolics[0], &symbolics[1..], solver, info)?;
+            let (first, rest) = symbolics.split_first().expect("执行 φ 节点时必须有到达当前块的入边");
+            let result = ite_phi(first, rest, solver, info)?;
             assign(tid, loc, result, cost::make_mut(&mut frame.local_state), shared_state, solver, info)?
         }
         frame.pc += 1
@@ -13403,8 +13404,6 @@ fn zcaller(za, zb) {
             zero_announce_exit: false,
             memory_regions: None,
             page_table_config: None,
-            pmp: None,
-            clint_enabled: None,
             execution_limits: None,
             initial_state: Vec::new(),
         }

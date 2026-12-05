@@ -54,7 +54,6 @@ use isla_axiomatic::page_table::{name_initial_walk_bitvectors, VirtualAddress};
 use isla_axiomatic::run_litmus;
 use isla_axiomatic::run_litmus::{LitmusRunOpts, PCLimitMode};
 use isla_lib::bitvector::{b129::B129, BV};
-use isla_lib::config::ISAConfig;
 use isla_lib::error::IslaError;
 use isla_lib::init::{initialize_architecture, InitArchWithConfig};
 use isla_lib::ir::*;
@@ -252,15 +251,26 @@ fn isla_main() -> i32 {
     let use_model_reg_init = !matches.opt_present("no-model-reg-init");
 
     // Huge hack, just load an entirely separate copy of the architecture for footprint analysis
+    let footprint_file = matches.opt_str("footprint-config");
+    let config_file = matches.opt_str("config");
+    if footprint_file.is_some() {
+        log!(log::VERBOSE, "Using separate footprint config".to_string());
+    }
     let CommonOpts {
         num_threads: _,
         arch: mut farch,
         symtab: fsymtab,
         type_info: ftype_info,
-        isa_config: _,
+        isa_config: footprint_config,
         source_path: _,
         ..
-    } = opts::parse_with_arch(&mut hasher, &opts, &matches, &orig_arch);
+    } = opts::parse_with_arch_config(
+        &mut hasher,
+        &opts,
+        &matches,
+        &orig_arch,
+        footprint_file.as_deref().or(config_file.as_deref()),
+    );
 
     let iarch = initialize_architecture(
         &mut arch,
@@ -272,33 +282,15 @@ fn isla_main() -> i32 {
     );
     let iarch_config = InitArchWithConfig::from_initialized(&iarch, &isa_config);
 
-    let footprint_config = if let Some(file) = matches.opt_str("footprint-config") {
-        match ISAConfig::from_file(&mut hasher, file, matches.opt_str("toolchain").as_deref(), &fsymtab, &ftype_info) {
-            Ok(isa_config) => Some(isa_config),
-            Err(e) => {
-                eprintln!("{}", e);
-                return 1;
-            }
-        }
-    } else {
-        None
-    };
-    let footprint_config = if footprint_config.is_some() {
-        log!(log::VERBOSE, "Using separate footprint config".to_string());
-        footprint_config.as_ref().unwrap()
-    } else {
-        &isa_config
-    };
-
     let fiarch = initialize_architecture(
         &mut farch,
         fsymtab,
         ftype_info,
-        footprint_config,
+        &footprint_config,
         AssertionMode::Optimistic,
         use_model_reg_init,
     );
-    let fiarch_config = InitArchWithConfig::from_initialized(&fiarch, footprint_config);
+    let fiarch_config = InitArchWithConfig::from_initialized(&fiarch, &footprint_config);
 
     let arch_hash = hasher.result();
     log!(log::VERBOSE, &format!("Architecture + config hash: {:x}", arch_hash));

@@ -220,43 +220,6 @@ pub struct PageTableConfig {
     pub protected_ranges: Option<Vec<ProtectedRange>>,
 }
 
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PmpMode {
-    Tor,
-    Na4,
-    Napot,
-}
-
-impl FromStr for PmpMode {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "tor" => Ok(PmpMode::Tor),
-            "na4" => Ok(PmpMode::Na4),
-            "napot" => Ok(PmpMode::Napot),
-            _ => Err(format!("Unknown PMP mode {}", s)),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct PmpRule {
-    pub index: u32,
-    pub mode: PmpMode,
-    pub base: u64,
-    pub size: Option<u64>,
-    pub permissions: String,
-    pub locked: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct PmpConfig {
-    pub rules: Vec<PmpRule>,
-    pub symbolic: bool,
-}
-
 /// `derive_bit` 派生位约束。声明"target 位 ⇔ OR(每组组内全 1)"的
 /// **双向等价**（不是单向蕴含）：任一组全 1 则 target 位必为 1；target 位为 1
 /// 则必有某组全 1。用于架构只读镜像位——如 mstatus.SD ⇔ FS=Dirty(11) ∨
@@ -742,121 +705,6 @@ fn get_page_table_config(config: &Value) -> Result<Option<PageTableConfig>, Stri
     Ok(Some(PageTableConfig { mode, preset, base, page_size, offset, protected_ranges }))
 }
 
-// The current RISC-V IR snapshots expose PMP register families as `zpmpcfg_n` and `zpmpaddr_n`
-// in the IR, with concrete architectural names `pmpcfg0`..`pmpcfg15` and `pmpaddr0`..`pmpaddr63`.
-// Use the concrete names when looking up symbols, and note the family form for the generated IR.
-fn get_pmp_config(config: &Value) -> Result<Option<PmpConfig>, String> {
-    let Some(pmp_config) = config.get("pmp") else { return Ok(None) };
-    let Some(pmp_config) = pmp_config.as_table() else {
-        return Err("pmp should be a table".to_string());
-    };
-
-    allowed_table_keys(pmp_config, "[pmp]", &["symbolic", "rules"])?;
-
-    let symbolic = match pmp_config.get("symbolic") {
-        Some(Value::Boolean(b)) => *b,
-        Some(_) => return Err("pmp.symbolic should be a boolean".to_string()),
-        None => false,
-    };
-
-    let rules = match pmp_config.get("rules") {
-        None => Vec::new(),
-        Some(value) => {
-            let Some(rules) = value.as_array() else {
-                return Err("pmp.rules should be an array of tables".to_string());
-            };
-
-            rules
-                .iter()
-                .map(|rule| {
-                    let Some(rule) = rule.as_table() else {
-                        return Err("pmp.rules should be an array of tables".to_string());
-                    };
-
-                    allowed_table_keys(
-                        rule,
-                        "[[pmp.rules]]",
-                        &["index", "mode", "base", "size", "permissions", "locked"],
-                    )?;
-
-                    let index = rule
-                        .get("index")
-                        .and_then(Value::as_integer)
-                        .ok_or_else(|| "pmp.rules.index should be an integer".to_string())
-                        .and_then(|i| {
-                            u32::try_from(i).map_err(|e| format!("failed to parse integer in pmp.rules.index: {}", e))
-                        })?;
-                    if index >= 64 {
-                        return Err(format!("pmp.rules.index must be < 64, got {}", index));
-                    }
-                    let mode = rule
-                        .get("mode")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| "pmp.rules.mode should be a string".to_string())?
-                        .parse::<PmpMode>()?;
-                    let base = rule
-                        .get("base")
-                        .ok_or_else(|| format!("No pmp.rules.base found for index {}", index))
-                        .and_then(|value| parse_u64_value(value, &format!("pmp.rules[{}].base", index)))?;
-                    let size = match rule.get("size") {
-                        Some(value) => Some(parse_u64_value(value, &format!("pmp.rules[{}].size", index))?),
-                        None => None,
-                    };
-                    if matches!(mode, PmpMode::Napot) && size.is_none() {
-                        return Err(format!("pmp.rules[{}].size is required for napot mode", index));
-                    }
-                    if matches!(mode, PmpMode::Napot) {
-                        if let Some(size) = size {
-                            if size < 8 {
-                                return Err(format!("pmp.rules[{}].size must be >= 8 for NAPOT, got {}", index, size));
-                            }
-                            if !size.is_power_of_two() {
-                                return Err(format!(
-                                    "pmp.rules[{}].size must be a power of 2 for NAPOT, got {}",
-                                    index, size
-                                ));
-                            }
-                            if base % size != 0 {
-                                return Err(format!(
-                                    "pmp.rules[{}].base 0x{:x} must be aligned to size 0x{:x}",
-                                    index, base, size
-                                ));
-                            }
-                        }
-                    }
-                    let permissions = rule
-                        .get("permissions")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| "pmp.rules.permissions should be a string".to_string())?
-                        .to_string();
-                    if permissions.contains('w') && !permissions.contains('r') {
-                        return Err(format!(
-                            "pmp.rules[{}].permissions 'w' requires 'r' (W=1,R=0 is reserved in RISC-V)",
-                            index
-                        ));
-                    }
-                    let locked = match rule.get("locked") {
-                        Some(Value::Boolean(b)) => *b,
-                        Some(_) => return Err("pmp.rules.locked should be a boolean".to_string()),
-                        None => false,
-                    };
-
-                    Ok(PmpRule { index, mode, base, size, permissions, locked })
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        }
-    };
-
-    Ok(Some(PmpConfig { rules, symbolic }))
-}
-
-fn get_clint_enabled(config: &Value) -> Result<Option<bool>, String> {
-    match config.get("clint_enabled") {
-        Some(value) => value.as_bool().map(Some).ok_or_else(|| "clint_enabled should be a boolean".to_string()),
-        None => Ok(None),
-    }
-}
-
 /// 解析 `[symbolic_registers]`。每个键是寄存器名（须存在于 symtab，
 /// 否则硬失败——静默跳过会让用户误以为已符号化）；值二选一：
 ///
@@ -872,9 +720,8 @@ fn get_clint_enabled(config: &Value) -> Result<Option<bool>, String> {
 /// derive_bit = { bit = 63, groups = [[14, 13], [10, 9], [16, 15]] }  # SD 派生
 /// ```
 ///
-/// 与 `[registers.defaults]` 同名冲突（含 PMP 规则注入的 pmpcfg/pmpaddr，
-/// 那部分由 isarch_main 在注入后复查）在本函数按解析期已知的 defaults
-/// 硬失败；PMP 注入晚于解析，其冲突由调用方兜底。
+/// 与解析期已知的 `[registers.defaults]` 同名时拒绝配置。
+/// 调用方在注入目标专属默认值后再检查其引入的冲突。
 fn get_symbolic_registers<B: BV>(
     config: &Value,
     symtab: &Symtab,
@@ -2253,16 +2100,12 @@ pub struct ISAConfig<B> {
     pub memory_regions: Option<Vec<MemoryRegionConfig>>,
     /// Optional page table configuration
     pub page_table_config: Option<PageTableConfig>,
-    /// Optional PMP configuration
-    pub pmp: Option<PmpConfig>,
     /// `[symbolic_registers]` 声明的 CSR 符号化条目（solver 期注入）
     pub symbolic_registers: Vec<SymbolicRegisterConfig>,
     /// P1：`[[value_hints]]` 声明的值域 signposting 条目（solve-state 批调度）
     pub value_hints: Vec<ValueHintConfig>,
     /// P2 编码维度预分片：`[[encoding_slices]]` 声明（见 EncodingSliceConfig）
     pub encoding_slices: Vec<EncodingSliceConfig>,
-    /// Optional CLINT enable flag
-    pub clint_enabled: Option<bool>,
     /// solve-state 的 execution-limit TOML 覆盖；未配置时由调用方使用代码默认值。
     pub execution_limits: Option<ExecutionLimitsConfig>,
     pub initial_state: Vec<InitialRegisterConfig>,
@@ -2303,7 +2146,6 @@ impl<B: BV> ISAConfig<B> {
         let symbolic_registers = get_symbolic_registers(&config, symtab, &default_registers)?;
         let value_hints = get_value_hints(&config)?.unwrap_or_default();
         let encoding_slices = get_encoding_slices(&config)?.unwrap_or_default();
-        let pmp = get_pmp_config(&config)?;
         let pc = get_program_counter(&config, symtab)?;
         let initial_state = get_initial_state(&config)?;
         if let Some(entry) = initial_state.iter().find(|entry| symtab.get(&zencode::encode(&entry.name)) == Some(pc)) {
@@ -2351,11 +2193,9 @@ impl<B: BV> ISAConfig<B> {
             zero_announce_exit: get_zero_announce_exit(&config)?,
             memory_regions: get_memory_regions(&config)?,
             page_table_config: get_page_table_config(&config)?,
-            pmp,
             symbolic_registers,
             value_hints,
             encoding_slices,
-            clint_enabled: get_clint_enabled(&config)?,
             execution_limits: get_execution_limits_config(&config)?,
             initial_state,
         })
