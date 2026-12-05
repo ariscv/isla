@@ -4334,7 +4334,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    fn check_sat_with_strategy(&mut self, exp: &Exp<Sym>, info: SourceLoc, purpose: query::QueryPurpose) -> SmtResult {
+    fn check_sat_with_strategy(
+        &mut self,
+        exp: &Exp<Sym>,
+        info: SourceLoc,
+        purpose: query::QueryPurpose<'_>,
+    ) -> SmtResult {
         self.check_sat_with_target(exp, info, purpose, None)
     }
 
@@ -4342,12 +4347,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         &mut self,
         exp: &Exp<Sym>,
         info: SourceLoc,
-        purpose: query::QueryPurpose,
+        purpose: query::QueryPurpose<'_>,
         target: Option<Ast<'ctx>>,
     ) -> SmtResult {
         let label = match purpose {
             query::QueryPurpose::General
-            | query::QueryPurpose::EntryBranchFeasibility
+            | query::QueryPurpose::EntryBranchFeasibility(_)
             | query::QueryPurpose::PrefixGroupFeasibility => "general",
             query::QueryPurpose::ExitObligationGroup => "exit_obligations",
             query::QueryPurpose::RangeProof => "range_proof",
@@ -4464,7 +4469,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             &assumptions,
             matches!(
                 purpose,
-                query::QueryPurpose::EntryBranchFeasibility | query::QueryPurpose::PrefixGroupFeasibility
+                query::QueryPurpose::EntryBranchFeasibility(_) | query::QueryPurpose::PrefixGroupFeasibility
             ),
             info,
             SmtOperation::CheckSatAssuming,
@@ -4490,7 +4495,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return result;
             }
         }
-        if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility) {
+        if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility(_)) {
             if let Some(result) = self.check_delivered_branch(&ast, &assumptions, exp, info) {
                 if result == Sat {
                     self.knowledge.literal = dedup::literal(exp);
@@ -4499,9 +4504,20 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return result;
             }
         }
-        if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility | query::QueryPurpose::PrefixGroupFeasibility)
-        {
+        if matches!(
+            purpose,
+            query::QueryPurpose::EntryBranchFeasibility(_) | query::QueryPurpose::PrefixGroupFeasibility
+        ) {
             if let Some(result) = self.repeated_field_witness(Some(&ast), &assumptions, info) {
+                if result == Sat {
+                    self.knowledge.literal = dedup::literal(exp);
+                }
+                self.performance_info.assign_cost(exp);
+                return result;
+            }
+        }
+        if let query::QueryPurpose::EntryBranchFeasibility(original) = purpose {
+            if let Some(result) = self.entry_branch_witness(&ast, &assumptions[..pending.len()], original, info) {
                 if result == Sat {
                     self.knowledge.literal = dedup::literal(exp);
                 }

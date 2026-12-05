@@ -249,6 +249,41 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.decls.get(&symbol)?.join_guard.as_ref()?.direction(selection)
     }
 
+    /// 沿分支目标的布尔及标签结构查找已登记的汇合控制守卫。
+    pub(super) fn entry_join_guard(&self, target: &Ast<'ctx>) -> Option<Ast<'ctx>> {
+        let selectors = self.ctx.join_selectors.borrow();
+        if selectors.is_empty() {
+            return None;
+        }
+        let mut pending = vec![target.clone()];
+        let mut seen = HashSet::new();
+        let mut first = None;
+        while let Some(term) = pending.pop() {
+            if !seen.insert(term.z3_ast) {
+                continue;
+            }
+            if selectors.contains_key(&term.z3_ast) {
+                first.get_or_insert_with(|| term.clone());
+            }
+            if term.rewrite_kind(DeclKind::ITE) {
+                let [guard, yes, no] = term.rewrite_args().try_into().ok().unwrap();
+                let (key, _) = without_not(guard.clone(), true);
+                if selectors.contains_key(&key.z3_ast) {
+                    return Some(guard);
+                }
+                pending.extend([no, yes]);
+                continue;
+            }
+            if [DeclKind::NOT, DeclKind::AND, DeclKind::OR, DeclKind::EQ]
+                .into_iter()
+                .any(|kind| term.rewrite_kind(kind))
+            {
+                pending.extend(term.rewrite_args().into_iter().rev());
+            }
+        }
+        first
+    }
+
     /// 读等式只引用本次可证明的当前数组。历史等式继续引用当时的版本。
     pub(crate) fn select_ram_for_read(&mut self, version: Sym) -> Sym {
         if !self.decls.get(&version).is_some_and(|binding| binding.join_choice.is_some()) {
