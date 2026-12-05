@@ -961,7 +961,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     self.translate_exp(reduced.as_ref())
                 };
                 let (reachable, dependencies) = dependencies.get_or_insert_with(|| {
-                    let (reachable, required) = root.input_sets(true);
+                    let (reachable, required) = root.input_sets(batch_refutation);
                     let dependencies = rewrites::InputDependencies::with_required(
                         reachable.iter().map(|&i| (i, graph.state.inputs[i].anchor.z3_ast, required.contains(&i))),
                     );
