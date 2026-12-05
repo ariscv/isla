@@ -10,7 +10,12 @@ fn fixtures() -> PathBuf {
 
 fn load(name: &str) -> (Sample, Platform, Value) {
     let root = fixtures();
-    let sample = serde_json::from_slice(&std::fs::read(root.join(name).join("sample.json")).unwrap()).unwrap();
+    let mut sample: Sample =
+        serde_json::from_slice(&std::fs::read(root.join(name).join("sample.json")).unwrap()).unwrap();
+    // 冻结夹具的 64 项全 1 PMP 是旧生成器未读取的 Sail 默认寄存器；
+    // 以缺失字段覆盖历史前导行为，并让新解析器对实际给出的 PMP 严格校验。
+    sample.pre_registers.remove("pmpcfg_n");
+    sample.pre_registers.remove("pmpaddr_n");
     let fields: Vec<_> = name.split('-').collect();
     let platform =
         serde_json::from_slice(&std::fs::read(root.join(format!("{}-{}-profile.json", fields[0], fields[1]))).unwrap())
@@ -27,6 +32,92 @@ fn names() -> Vec<String> {
 
 fn set_menvcfg(sample: &mut Sample, value: u64) {
     sample.pre_registers.get_mut("menvcfg").unwrap()["struct"]["bits"] = json!({"bits": format!("{value:064b}")});
+}
+
+fn set_pmp_entry(sample: &mut Sample, index: usize, cfg: u8, address: u64) {
+    if !sample.pre_registers.contains_key("pmpcfg_n") {
+        sample
+            .pre_registers
+            .insert("pmpcfg_n".into(), json!({"vector": vec![json!({"struct": {"bits": {"bits": "00000000"}}}); 64]}));
+        sample.pre_registers.insert(
+            "pmpaddr_n".into(),
+            json!({"vector": vec![json!({"bits": "0000000000000000000000000000000000000000000000000000000000000000"}); 64]}),
+        );
+    }
+    sample.pre_registers.get_mut("pmpcfg_n").unwrap()["vector"][index]["struct"]["bits"] =
+        json!({"bits": format!("{cfg:08b}")});
+    sample.pre_registers.get_mut("pmpaddr_n").unwrap()["vector"][index] = json!({"bits": format!("{address:064b}")});
+}
+
+fn clear_pmp(sample: &mut Sample) {
+    for index in 0..64 {
+        set_pmp_entry(sample, index, 0, 0);
+    }
+}
+
+#[test]
+fn replays_nontrivial_pmp_entries_with_rv64_packing() {
+    let (mut sample, platform, _) = load("sv39-load-0");
+    clear_pmp(&mut sample);
+    set_pmp_entry(&mut sample, 0, 0x18, 0x2000_0000);
+    set_pmp_entry(&mut sample, 1, 0x1f, 0x3fff_ffff);
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    let clear = "    li t0, 0x0\n    csrw pmpcfg0, t0\n";
+    let address0 = "    li t0, 0x20000000\n    csrw pmpaddr0, t0\n";
+    let address1 = "    li t0, 0x3fffffff\n    csrw pmpaddr1, t0\n";
+    let packed = "    li t0, 0x1f18\n    csrw pmpcfg0, t0\n";
+    assert!(generated.assembly.contains(clear));
+    assert!(generated.assembly.contains(address0));
+    assert!(generated.assembly.contains(address1));
+    assert!(generated.assembly.contains(packed));
+    assert!(generated.assembly.find(clear).unwrap() < generated.assembly.find(address0).unwrap());
+    assert!(generated.assembly.find(address1).unwrap() < generated.assembly.rfind(packed).unwrap());
+    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/testcase-pmp/nontrivial");
+    let built = build(&generated, &TestcaseOptions::default(), &output).unwrap();
+    assert!(built.elf.is_file());
+}
+
+#[test]
+fn pmp_rejects_locked_entries() {
+    let (mut sample, platform, _) = load("sv39-load-0");
+    clear_pmp(&mut sample);
+    set_pmp_entry(&mut sample, 0, 0x9f, 0);
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("暂不支持锁定(L=1)的 PMP 条目"));
+}
+
+#[test]
+fn pmp_rejects_write_only_reserved_encoding() {
+    let (mut sample, platform, _) = load("sv39-load-0");
+    clear_pmp(&mut sample);
+    set_pmp_entry(&mut sample, 0, 0x1a, 0);
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("R=0,W=1"));
+}
+
+#[test]
+fn pmp_rejects_nonzero_entries_beyond_hardware_limit() {
+    let (mut sample, platform, _) = load("sv39-load-0");
+    clear_pmp(&mut sample);
+    set_pmp_entry(&mut sample, 16, 0x1f, 0);
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("超出平台支持的 16 条 PMP"));
+}
+
+#[test]
+fn pmp_rejects_address_bits_hardware_would_clear() {
+    let (mut sample, platform, _) = load("sv39-load-0");
+    clear_pmp(&mut sample);
+    set_pmp_entry(&mut sample, 0, 0x1f, 1 << 54);
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("PMP 地址超出 54 位可写范围"));
+}
+
+#[test]
+fn legacy_sample_without_pmp_uses_open_first_entry() {
+    let (mut sample, platform, _) = load("sv39-load-0");
+    sample.pre_registers.remove("pmpcfg_n");
+    sample.pre_registers.remove("pmpaddr_n");
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert!(generated.assembly.contains("    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n"));
+    assert!(generated.assembly.contains("    li t0, 0x1f\n    csrw pmpcfg0, t0\n"));
 }
 
 #[test]

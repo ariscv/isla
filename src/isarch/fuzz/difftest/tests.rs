@@ -4,6 +4,15 @@ use super::*;
 use crate::isarch::fuzz::testcase::{self, EntryMode, Platform};
 use std::collections::BTreeMap;
 
+fn legacy_sample(fixture: &Value) -> Sample {
+    let mut sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    // 历史差分夹具固化了旧生成器不会读取的 Sail 默认 PMP 族；
+    // 删除它们以覆盖当时固定的全地址 RWX 前导，并保留新路径的严格校验。
+    sample.pre_registers.remove("pmpcfg_n");
+    sample.pre_registers.remove("pmpaddr_n");
+    sample
+}
+
 #[test]
 fn python_legacy_rule_results_gain_current_mismatch_categories() {
     for (known_rule, category, policy) in [
@@ -64,7 +73,7 @@ fn historical_classification_and_three_way_match_frozen_results() {
                 failures.push(format!("{} 分类 {key}: {:?} != {:?}", row["source"], classified[key], expected[key]));
             }
         }
-        let sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+        let sample = legacy_sample(&fixture);
         let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
         let generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
         let trace: Vec<Value> = serde_json::from_value(fixture["trace"].clone()).unwrap();
@@ -133,7 +142,7 @@ fn mismatch_table_counts_exact_inputs_and_keeps_representatives() {
     let row = manifest.iter().find(|r| r["rule"].is_string()).unwrap();
     let fixture: Value =
         serde_json::from_reader(std::fs::File::open(root.join(row["name"].as_str().unwrap())).unwrap()).unwrap();
-    let sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    let sample = legacy_sample(&fixture);
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     let generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
     let mut table =
@@ -160,7 +169,7 @@ fn mismatch_table_counts_exact_inputs_and_keeps_representatives() {
 fn external_exact_key_is_filtered_without_a_rule_id() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures");
     let fixture: Value = serde_json::from_reader(std::fs::File::open(root.join("000.json")).unwrap()).unwrap();
-    let sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    let sample = legacy_sample(&fixture);
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     let generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/external-known-mismatches.json");
@@ -187,7 +196,7 @@ fn split_mismatch_tables_apply_allowed_and_known_bug_policies() {
     let row = manifest.iter().find(|row| row["rule"].is_string()).unwrap();
     let fixture: Value =
         serde_json::from_reader(std::fs::File::open(root.join(row["name"].as_str().unwrap())).unwrap()).unwrap();
-    let sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    let sample = legacy_sample(&fixture);
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     let generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
     let key = super::observe::mismatch_key(&generated, &fixture["result"]);
@@ -274,7 +283,7 @@ fn native_result_keeps_both_log_streams_and_process_evidence() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fixture: Value =
         serde_json::from_reader(std::fs::File::open(root.join("tests/difftest_fixtures/000.json")).unwrap()).unwrap();
-    let sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    let sample = legacy_sample(&fixture);
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let directory = root.join(format!("output/fuzz-unit/native-result-{nonce}"));
     std::fs::create_dir_all(&directory).unwrap();
@@ -402,7 +411,7 @@ fn known_rule_does_not_filter_structural_or_successful_leaf_cases() {
     let row = manifest.iter().find(|r| r["rule"].is_string()).unwrap();
     let fixture: Value =
         serde_json::from_reader(std::fs::File::open(root.join(row["name"].as_str().unwrap())).unwrap()).unwrap();
-    let sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    let sample = legacy_sample(&fixture);
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     for mutation in ["invalid", "reserved", "no_overflow", "permission_success"] {
         let mut generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
@@ -437,7 +446,7 @@ fn known_rule_finds_the_second_cross_page_leaf() {
     let row = manifest.iter().find(|row| row["rule"].is_string()).unwrap();
     let fixture: Value =
         serde_json::from_reader(std::fs::File::open(root.join(row["name"].as_str().unwrap())).unwrap()).unwrap();
-    let sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    let sample = legacy_sample(&fixture);
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     let mut generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
     let tail = generated.pte_addresses.len() - 1;
@@ -499,7 +508,7 @@ fn observer_separates_guided_dut_cause_from_independent_nemu() {
 fn fault_priority_requires_a_misaligned_payload_and_matching_trap_pc() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures/000.json");
     let fixture: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
-    let sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    let sample = legacy_sample(&fixture);
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     let mut generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
     let symbols =
@@ -742,7 +751,7 @@ fn live_scheduler_local_and_4090_five_samples_match_original() {
         let fixture: Value =
             serde_json::from_reader(std::fs::File::open(root.join("tests/difftest_fixtures").join(name)).unwrap())
                 .unwrap();
-        let sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+        let sample = legacy_sample(&fixture);
         let case = output.join(format!("case-{index:02}"));
         std::fs::create_dir(&case).unwrap();
         let profile = case.join("profile.json");

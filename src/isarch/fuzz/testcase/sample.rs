@@ -7,9 +7,31 @@ use isla_lib::executor::samples::{MemoryCell, Terminal};
 pub struct Platform {
     pub regions: Vec<Region>,
     pub harness: Harness,
+    #[serde(default)]
+    pub pmp: Pmp,
     pub isa: PagingIsa,
     pub csr_init: Value,
     pub isla: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct Pmp {
+    pub entries: usize,
+    pub address_bits: u8,
+    pub grain: u8,
+}
+
+impl Default for Pmp {
+    fn default() -> Self {
+        Self { entries: 16, address_bits: 54, grain: 0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PmpEntry {
+    pub address: u64,
+    pub cfg: u8,
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,6 +108,116 @@ impl Platform {
         (address.saturating_add(8) <= self.harness.reserved[0] || address >= self.harness.reserved[1])
             && self.contains("ram", address)
     }
+}
+
+fn pmp_entries(pre: &BTreeMap<String, Value>, platform: &Platform) -> Result<Vec<PmpEntry>, String> {
+    if platform.pmp.entries == 0 || platform.pmp.entries > 64 {
+        return Err("平台 PMP 条目数必须在 1..=64".into());
+    }
+    if platform.pmp.address_bits == 0 || platform.pmp.address_bits > 54 {
+        return Err("平台 PMP 地址可写位宽必须在 1..=54".into());
+    }
+    if platform.pmp.grain > 53 {
+        return Err("平台 PMP 粒度必须在 0..=53".into());
+    }
+    match (pre.get("pmpcfg_n"), pre.get("pmpaddr_n")) {
+        (None, None) => {
+            let mut entries = vec![PmpEntry { address: 0, cfg: 0 }; platform.pmp.entries];
+            // 历史夹具没有 PMP 前态；保留原有全地址 RWX 前导写入。
+            entries[0] = PmpEntry { address: u64::MAX, cfg: 0x1f };
+            Ok(entries)
+        }
+        (Some(_), None) | (None, Some(_)) => Err("样本 PMP 配置必须同时包含 pmpcfg_n 与 pmpaddr_n".into()),
+        (Some(cfg), Some(address)) => {
+            let cfg = cfg["vector"].as_array().ok_or("样本 PMP 配置必须为向量")?;
+            let address = address["vector"].as_array().ok_or("样本 PMP 地址必须为向量")?;
+            if cfg.len() != address.len() {
+                return Err("样本 PMP 配置与地址向量长度不一致".into());
+            }
+            let mut entries = vec![PmpEntry { address: 0, cfg: 0 }; platform.pmp.entries];
+            for index in 0..cfg.len() {
+                let cfg = bits(&cfg[index]["struct"]["bits"], 8)? as u8;
+                let address = bits(&address[index], 64)?;
+                if cfg & 0x80 != 0 {
+                    return Err("暂不支持锁定(L=1)的 PMP 条目".into());
+                }
+                if cfg & 0x60 != 0 {
+                    return Err("PMP 配置保留位 bits 6:5 必须为 0".into());
+                }
+                if cfg & 3 == 2 {
+                    return Err("PMP 配置保留编码 R=0,W=1".into());
+                }
+                if ((cfg >> 3) & 3) == 2 && platform.pmp.grain != 0 {
+                    return Err("PMP 粒度非零时不支持 NA4 模式".into());
+                }
+                if address >> platform.pmp.address_bits != 0 {
+                    return Err(format!("PMP 地址超出 {} 位可写范围", platform.pmp.address_bits));
+                }
+                if index >= platform.pmp.entries {
+                    if cfg != 0 || address != 0 {
+                        return Err(format!("样本含超出平台支持的 {} 条 PMP 的非零项", platform.pmp.entries));
+                    }
+                } else {
+                    entries[index] = PmpEntry { address, cfg };
+                }
+            }
+            Ok(entries)
+        }
+    }
+}
+
+fn pmp_read_address(entry: PmpEntry, grain: u8) -> u64 {
+    if entry.cfg & 0x10 != 0 && grain >= 2 {
+        entry.address | u64::MAX >> (64 - (grain - 1))
+    } else if entry.cfg & 0x10 == 0 && grain >= 1 {
+        entry.address & !(u64::MAX >> (64 - grain))
+    } else {
+        entry.address
+    }
+}
+
+fn pmp_range(entries: &[PmpEntry], index: usize, grain: u8) -> Option<(u128, u128)> {
+    let entry = entries[index];
+    let address = pmp_read_address(entry, grain);
+    match (entry.cfg >> 3) & 3 {
+        0 => None,
+        1 => {
+            let previous = if index == 0 { 0 } else { pmp_read_address(entries[index - 1], grain) };
+            let begin = u128::from(previous) * 4;
+            let end = u128::from(address) * 4;
+            (begin < end).then_some((begin, end))
+        }
+        2 => Some((u128::from(address) * 4, u128::from(address) * 4 + 4)),
+        3 => {
+            let mask = address ^ address.wrapping_add(1);
+            let begin = u128::from(address & !mask) * 4;
+            Some((begin, begin + (u128::from(mask) + 1) * 4))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn pmp_allows_s_instruction_fetch(entries: &[PmpEntry], grain: u8, start: u64, end: u64) -> bool {
+    let active = entries.iter().any(|entry| entry.cfg & 0x18 != 0);
+    for address in (start..end).step_by(4) {
+        let address = u128::from(address);
+        let mut matched = false;
+        for index in 0..entries.len() {
+            if let Some((begin, end)) = pmp_range(entries, index, grain) {
+                if address < end && address + 4 > begin {
+                    if address < begin || address + 4 > end || entries[index].cfg & 4 == 0 {
+                        return false;
+                    }
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched && active {
+            return false;
+        }
+    }
+    true
 }
 
 pub(in crate::isarch::fuzz) fn bits(value: &Value, width: usize) -> Result<u64, String> {
@@ -304,6 +436,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     let xs_leaf_ppn_bits = platform.harness.xs_leaf_ppn_bits();
     let instruction = instruction(sample)?;
     let pre = &sample.pre_registers;
+    let pmp_entries = pmp_entries(pre, platform)?;
     let mut registers = BTreeMap::new();
     for index in 1..32 {
         let key = format!("x{index}");
@@ -380,13 +513,6 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
             if bits(actual, 64)? != 0 {
                 return Err(format!("样本 {csr} 与机器态出口冲突").into());
             }
-        }
-    }
-    if pre.contains_key("pmpcfg_n") || pre.contains_key("pmpaddr_n") {
-        let first = pre.get("pmpcfg_n").and_then(|value| value["vector"].get(0)).ok_or("样本 PMP 配置缺少第一项")?;
-        let address = pre.get("pmpaddr_n").and_then(|value| value["vector"].get(0)).ok_or("样本缺少首项 PMP 地址")?;
-        if bits(&first["struct"]["bits"], 8)? != 0x1f || bits(address, 64)? != u64::MAX {
-            return Err("测试程序只支持首项覆盖全部地址且允许读写执行的 PMP 前态".into());
         }
     }
     let tlb = pre.get("tlb").ok_or("缺少 TLB")?["vector"].as_array().ok_or("TLB 必须为向量")?;
@@ -678,6 +804,9 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     if writes.is_empty() {
         return Err("样本没有可检查的内存".into());
     }
+    if mode == EntryMode::S && !pmp_allows_s_instruction_fetch(&pmp_entries, platform.pmp.grain, code_start, code_end) {
+        return Err("S 态取指代码窗口未被 PMP 允许执行".into());
+    }
     let status = (status & !((3 << 11) | (1 << 3) | (1 << 17)))
         | (privilege_bits << 11)
         | if mode == EntryMode::Mprv { 1 << 17 } else { 0 };
@@ -686,6 +815,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         satp,
         status,
         menvcfg,
+        pmp_entries,
         instruction,
         expected,
         writes,

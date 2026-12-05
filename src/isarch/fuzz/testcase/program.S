@@ -14,10 +14,7 @@ _start:
     csrw mepc, zero
     la t0, trap_handler
     csrw mtvec, t0
-    li t0, -1
-    csrw pmpaddr0, t0
-    li t0, 0x1f
-    csrw pmpcfg0, t0
+{{pmp_setup}}
     la t0, initial_memory
     la t3, initial_memory_end
 initial_memory_loop:
