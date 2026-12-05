@@ -31,12 +31,12 @@ thread_local! {
 }
 
 /// 探索可以中断。已交付的终态、收集器及缓存读回继续使用完整结果。
-pub(crate) struct CheckScope {
+pub struct CheckScope {
     checks: bool,
     interrupted: bool,
 }
 impl CheckScope {
-    pub(crate) fn enter(enabled: bool) -> Self {
+    pub fn enter(enabled: bool) -> Self {
         Self { checks: CHECKS.replace(enabled), interrupted: INTERRUPTED.replace(false) }
     }
 }
@@ -50,7 +50,7 @@ pub(crate) fn checks_enabled() -> bool {
     CHECKS.get()
 }
 
-pub(crate) fn stopping() -> bool {
+pub fn stopping() -> bool {
     let stop = checks_enabled() && reason().is_some();
     if stop {
         INTERRUPTED.set(true);

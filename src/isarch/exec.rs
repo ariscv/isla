@@ -3615,6 +3615,7 @@ mod tests {
                 random_seed: 0,
                 budget: Some(2),
                 fuzz_producers: None,
+                class_limit: None,
                 control_percent: 0,
                 certify_all: true,
                 avoid_known_ppn_overflow: false,
