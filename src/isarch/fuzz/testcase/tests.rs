@@ -305,6 +305,27 @@ fn distinguishes_memory_outside_common_ram_from_other_invalid_samples() {
     );
 }
 
+#[test]
+fn rejects_nonleaf_pte_that_points_to_device_memory() {
+    use crate::isarch::target::RiscvPte;
+
+    let (mut sample, platform, _) = load("sv39-load-1");
+    let root = sample::bits(&sample.pre_registers["satp"], 64).unwrap() & ((1 << 44) - 1);
+    let root = root << 12;
+    let nonleaf = RiscvPte::new(0x0200_0000 >> 12, 1).bits;
+    for memory in [&mut sample.pre_memory, &mut sample.post_memory] {
+        for (offset, byte) in nonleaf.to_le_bytes().into_iter().enumerate() {
+            let cell = memory.iter_mut().find(|cell| cell.address == root + offset as u64).unwrap();
+            cell.value = Some(byte);
+        }
+    }
+
+    let Err(error) = generate_for_difftest(&sample, &platform, EntryMode::Mprv) else {
+        panic!("非叶 PTE 指向 device 区仍能生成用例");
+    };
+    assert!(matches!(error, GenerateError::OutsideCommonRam(0x0200_0800)));
+}
+
 fn load_with_leaf_mapping(pa: u64, level: usize, flags: u64, exception: Option<&str>) -> (Sample, Platform) {
     use crate::isarch::target::RiscvPte;
     use isla_lib::executor::samples::MemoryCell;
