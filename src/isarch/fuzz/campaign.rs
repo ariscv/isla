@@ -678,9 +678,9 @@ pub(super) fn run<B: BV>(
             options.budget.map(|budget| budget - ((budget as u128 * options.control_percent as u128) / 100) as usize);
         let model_cancellation = options.difftest.is_none().then(difftest::CampaignCancellation::new);
         let mut hardware = options.difftest.clone().map(DifftestExecutor::new);
-        let producer_threads = threads.max(1).min(options.budget.unwrap_or(threads.max(1)).max(1));
-        let prepared_capacity =
-            options.difftest.as_ref().map_or(producer_threads, |config| config.workers * 2).max(producer_threads);
+        let producer_threads = options.fuzz_producers.unwrap_or(threads);
+        let workers = options.difftest.as_ref().map_or(threads, |config| config.workers);
+        let prepared_capacity = workers.checked_mul(4).expect("预备队列容量溢出").max(producer_threads).max(16);
         let stop = ProducerStop::default();
 
         let mut results = Results {
@@ -1039,7 +1039,7 @@ pub(super) fn run<B: BV>(
             results.samples,
             results.records,
             results.judged,
-            json!({"campaign_seconds":started.elapsed().as_secs_f64(),"generate_seconds":preparation.generate_seconds,
+            json!({"campaign_seconds":started.elapsed().as_secs_f64(),"producers":producer_threads,"prepared_capacity":prepared_capacity,"generate_seconds":preparation.generate_seconds,
                 "fast_seconds":preparation.fast_seconds,"hardware_seconds":hardware_seconds,
                 "certify_seconds":preparation.certify_seconds,"solver_attempts":preparation.attempts,
                 "exhausted_requests":preparation.exhausted,"certified":results.certificates.len(),
