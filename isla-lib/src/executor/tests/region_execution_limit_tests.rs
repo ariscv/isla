@@ -164,6 +164,116 @@ fn region_nested_limit_uses_each_members_prefix_and_sampling_signature() {
 }
 
 #[test]
+fn continuation_contract_sequential_delivers_register_write() {
+    let mut shared = empty_shared_state();
+    let reg = shared.symtab.intern("zsequential_output");
+    shared.registers.insert(reg, Ty::Bool);
+    let [value, compared] = [910, 911].map(test_name);
+    let copy = |slot, exp| Instr::Copy(Loc::Id(slot), exp, info());
+    let program = vec![
+        Instr::Jump(input(0), 4, info()),
+        copy(value, Exp::String("left".into())),
+        copy(reg, Exp::Bool(true)),
+        Instr::Goto(6),
+        copy(value, Exp::String("right".into())),
+        copy(reg, Exp::Bool(true)),
+        Instr::Jump(input(1), 9, info()),
+        Instr::PrimopBinary(Loc::Id(compared), primop::eq_string, Exp::Id(value), Exp::String("left".into()), info()),
+        Instr::Goto(10),
+        copy(compared, Exp::Bool(false)),
+        copy(RETURN, Exp::Call(crate::ir::Op::And, vec![Exp::Id(compared), Exp::Id(reg)])),
+        Instr::End,
+    ];
+    let run = |merge| {
+        let mut limits = ExecutionLimits::default().with_path_merging(merge);
+        limits.merge_concrete_values = false;
+        paths_with_state(program.clone(), &shared, 2, limits, crate::memory::Memory::new(), |frame| {
+            frame
+                .vars_mut()
+                .extend([(value, UVal::Init(Val::String("".into()))), (compared, UVal::Init(Val::Bool(false)))]);
+        })
+    };
+    let plain = run(false);
+    let merged = run(true);
+    assert_eq!(equivalent_paths(&plain, &merged, 2, true), (4, 1));
+    assert!(merged[0]
+        .records
+        .iter()
+        .any(|r| r.branch_pc == 0 && r.join == crate::ir::regions::RegionPoint::Instruction(10)));
+    let access: Vec<_> =
+        merged[0].events.iter().filter(|e| matches!(e, Event::WriteReg(..) | Event::ReadReg(..))).collect();
+    assert!(
+        matches!(access.as_slice(), [Event::WriteReg(w, _, Val::Bool(true)), Event::ReadReg(r, _, Val::Bool(true))] if *w == reg && *r == reg)
+    );
+}
+
+#[test]
+fn continuation_contract_sequential_keeps_visible_writes_in_order() {
+    check_sequential_events(false);
+}
+
+#[test]
+fn continuation_contract_sequential_keeps_call_and_return_together() {
+    check_sequential_events(true);
+}
+
+fn check_sequential_events(trace_call: bool) {
+    let mut shared = empty_shared_state();
+    let reg = shared.symtab.intern("zsequential_register");
+    let callee = shared.symtab.intern("zsequential_callee");
+    let [label, result, unused] = [910, 911, 912].map(test_name);
+    let copy = |slot, exp| Instr::Copy(Loc::Id(slot), exp, info());
+    let suffix = if trace_call {
+        shared.trace_functions.insert(callee);
+        let body = Box::leak(Box::new([copy(RETURN, Exp::Unit), Instr::End]));
+        shared.functions.insert(callee, (vec![], &Ty::Unit, body));
+        [Instr::Call(Loc::Id(unused), false, callee, vec![], info()), copy(unused, Exp::Unit)]
+    } else {
+        shared.registers.insert(reg, Ty::Bool);
+        [copy(reg, Exp::Bool(false)), copy(reg, Exp::Bool(true))]
+    };
+    let [first, second] = suffix;
+    let program = vec![
+        Instr::Decl(label, Ty::String, info()),
+        Instr::Jump(input(0), 4, info()),
+        copy(label, Exp::String("left".into())),
+        Instr::Goto(5),
+        copy(label, Exp::String("right".into())),
+        first,
+        second,
+        Instr::Jump(input(1), 10, info()),
+        Instr::PrimopBinary(Loc::Id(result), primop::eq_string, Exp::Id(label), Exp::String("left".into()), info()),
+        Instr::Goto(11),
+        copy(result, Exp::Bool(false)),
+        copy(RETURN, Exp::Id(result)),
+        Instr::End,
+    ];
+    let mut limits = ExecutionLimits::default().with_path_merging(true);
+    limits.merge_concrete_values = false;
+    let paths = paths_with_state(program, &shared, 2, limits, crate::memory::Memory::new(), |frame| {
+        frame.vars_mut().extend([(result, UVal::Init(Val::Bool(false))), (unused, UVal::Init(Val::Unit))]);
+        if !trace_call {
+            frame.regs_mut().insert(reg, false, UVal::Init(Val::Bool(true)));
+        }
+    });
+    assert!(!paths.is_empty());
+    for path in paths {
+        let events: Vec<_> = path.events.iter().filter(|event| event.is_function() || event.is_write_reg()).collect();
+        if trace_call {
+            assert!(
+                matches!(events.as_slice(), [Event::Function { name: enter, call: true }, Event::Function { name: exit, call: false }] if *enter == callee && *exit == callee),
+                "{events:?}"
+            );
+        } else {
+            assert!(
+                matches!(events.as_slice(), [Event::WriteReg(first, a, Val::Bool(false)), Event::WriteReg(second, b, Val::Bool(true))] if *first == reg && *second == reg && a.is_empty() && b.is_empty()),
+                "{events:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn unreachable_limits_preserve_sequential_branch_groups() {
     let shared = empty_shared_state();
     let location = SourceLoc::new(0, 1, 1, 1, 3);

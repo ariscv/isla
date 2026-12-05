@@ -1,27 +1,27 @@
 //! 在完整函数CFG上计算布尔常量；未知调用与间接写入不保留旧知识。
 use super::*;
 
-fn boolean(exp: &Exp<Name>, facts: &HashMap<Name, bool>) -> Option<bool> {
+pub(crate) fn known_boolean(exp: &Exp<Name>, facts: &HashMap<Name, bool>) -> Option<bool> {
     match exp {
         Exp::Bool(value) => Some(*value),
         Exp::Id(name) => facts.get(name).copied(),
         Exp::Call(Op::Not, args) => match args.as_slice() {
-            [value] => boolean(value, facts).map(|value| !value),
+            [value] => known_boolean(value, facts).map(|value| !value),
             _ => None,
         },
         Exp::Call(op, args) => match (op, args.as_slice()) {
-            (Op::And, [left, right]) => match (boolean(left, facts), boolean(right, facts)) {
+            (Op::And, [left, right]) => match (known_boolean(left, facts), known_boolean(right, facts)) {
                 (Some(false), _) | (_, Some(false)) => Some(false),
                 (Some(true), Some(true)) => Some(true),
                 _ => None,
             },
-            (Op::Or, [left, right]) => match (boolean(left, facts), boolean(right, facts)) {
+            (Op::Or, [left, right]) => match (known_boolean(left, facts), known_boolean(right, facts)) {
                 (Some(true), _) | (_, Some(true)) => Some(true),
                 (Some(false), Some(false)) => Some(false),
                 _ => None,
             },
-            (Op::Eq, [left, right]) => Some(boolean(left, facts)? == boolean(right, facts)?),
-            (Op::Neq, [left, right]) => Some(boolean(left, facts)? != boolean(right, facts)?),
+            (Op::Eq, [left, right]) => Some(known_boolean(left, facts)? == known_boolean(right, facts)?),
+            (Op::Neq, [left, right]) => Some(known_boolean(left, facts)? != known_boolean(right, facts)?),
             _ => None,
         },
         _ => None,
@@ -29,7 +29,7 @@ fn boolean(exp: &Exp<Name>, facts: &HashMap<Name, bool>) -> Option<bool> {
 }
 
 /// 间接赋值的真正目标由运行帧中的引用决定，引用可以来自调用者。
-fn indirect_destination(mut loc: &Loc<Name>) -> bool {
+pub(crate) fn indirect_destination(mut loc: &Loc<Name>) -> bool {
     loop {
         match loc {
             Loc::Id(_) => return false,
@@ -70,7 +70,7 @@ impl<B: BV> FunctionRegions<B> {
         let mut pending = vec![region.branch_pc];
         while let Some(pc) = pending.pop() {
             let condition = match &self.instrs[pc] {
-                Instr::Jump(test, ..) => boolean(test, &facts),
+                Instr::Jump(test, ..) => known_boolean(test, &facts),
                 _ => None,
             };
             for (next, edge) in analysis.full_cfg.successors(pc) {
@@ -118,14 +118,14 @@ impl RegionCfg {
             queued[pc] = false;
             let input = states[pc].as_ref().unwrap();
             let condition = match &instrs[pc] {
-                Instr::Jump(exp, ..) => boolean(exp, input),
+                Instr::Jump(exp, ..) => known_boolean(exp, input),
                 _ => None,
             };
             let mut output = input.clone();
             let assignment = match &instrs[pc] {
                 Instr::Decl(name, ..) | Instr::Monomorphize(name, ..) => Some((Loc::Id(*name), None)),
-                Instr::Init(name, _, exp, _) => Some((Loc::Id(*name), boolean(exp, input))),
-                Instr::Copy(loc, exp, _) => Some((loc.clone(), boolean(exp, input))),
+                Instr::Init(name, _, exp, _) => Some((Loc::Id(*name), known_boolean(exp, input))),
+                Instr::Copy(loc, exp, _) => Some((loc.clone(), known_boolean(exp, input))),
                 Instr::Call(loc, _, callee, _, _) => {
                     let value = constant_returns.get(callee).copied();
                     if value.is_none() {
@@ -136,7 +136,7 @@ impl RegionCfg {
                 Instr::PrimopUnary(loc, f, exp, _)
                     if std::ptr::fn_addr_eq(*f, primop::not_bool::<B> as primop::Unary<B>) =>
                 {
-                    Some((loc.clone(), boolean(exp, input).map(|value| !value)))
+                    Some((loc.clone(), known_boolean(exp, input).map(|value| !value)))
                 }
                 Instr::PrimopUnary(loc, ..)
                 | Instr::PrimopBinary(loc, ..)
@@ -185,7 +185,7 @@ impl RegionCfg {
             .iter()
             .enumerate()
             .filter_map(|(pc, instr)| match instr {
-                Instr::Jump(exp, ..) => boolean(exp, states[pc].as_ref()?).map(|value| (pc, value)),
+                Instr::Jump(exp, ..) => known_boolean(exp, states[pc].as_ref()?).map(|value| (pc, value)),
                 _ => None,
             })
             .collect()

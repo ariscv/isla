@@ -482,6 +482,112 @@ fn region_consumer_closes_widths_through_wrappers() {
 }
 
 #[test]
+fn continuation_contract_closes_widths_at_control_flow_join() {
+    let shared = empty_shared_state();
+    let [source, bits, length] = [1800, 1801, 1802].map(test_name);
+    let program = vec![
+        Instr::Decl(bits, Ty::AnyBits, info()),
+        Instr::Decl(length, Ty::I128, info()),
+        Instr::PrimopBinary(
+            Loc::Id(bits),
+            primop::binary_primops()["vector_access"],
+            Exp::Id(source),
+            Exp::I128(0),
+            info(),
+        ),
+        Instr::Jump(input(1), 6, info()),
+        Instr::PrimopUnary(Loc::Id(length), primop::length, Exp::Id(bits), info()),
+        Instr::Goto(7),
+        Instr::Copy(Loc::Id(length), Exp::I128(4), info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Call(Op::Eq, vec![Exp::Id(length), Exp::I128(4)]), info()),
+        Instr::End,
+    ];
+    for strategy in strategies() {
+        let merged = paths_with_solver_state(
+            program.clone(),
+            &shared,
+            2,
+            limits(strategy),
+            crate::memory::Memory::new(),
+            |frame, _| {
+                let UVal::Init(Val::Symbolic(guard)) = frame.vars()[&test_name(900)] else { unreachable!() };
+                let vector = |width| Val::Vector(vec![Val::Bits(B64::new(0, width))]);
+                frame.vars_mut().insert(source, UVal::Init(Val::Guarded(guard, Box::new((vector(4), vector(8))))));
+            },
+            false,
+        )
+        .0;
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0]
+            .records
+            .iter()
+            .any(|r| r.branch_pc == 2 && r.join == crate::ir::regions::RegionPoint::Instruction(7)));
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::new(&ctx);
+        let inputs = [0, 1].map(|_| solver.declare_const(smtlib::Ty::Bool, info()));
+        let (coverage, actual) = import(&merged[0], &inputs, &mut solver);
+        let [narrow, skip] = inputs.map(smtlib::Exp::Var);
+        let expected = smtlib::Exp::Or(Box::new(narrow), Box::new(skip));
+        assert!(solver.check_sat_with(&smtlib::Exp::Not(Box::new(coverage)), info()).is_unsat().unwrap());
+        assert!(solver
+            .check_sat_with(&smtlib::Exp::Neq(Box::new(actual), Box::new(expected)), info())
+            .is_unsat()
+            .unwrap());
+    }
+}
+
+#[test]
+fn continuation_contract_remembers_width_in_scalar_branch_inputs() {
+    let shared = empty_shared_state();
+    let [source, bits, length, narrow, selected] = [1800, 1801, 1802, 1803, 1804].map(test_name);
+    let at_four = || Exp::Call(Op::Eq, vec![Exp::Id(length), Exp::I128(4)]);
+    let measure = |slot| Instr::PrimopUnary(Loc::Id(length), primop::length, Exp::Id(slot), info());
+    let program = vec![
+        Instr::Decl(bits, Ty::AnyBits, info()),
+        Instr::Decl(length, Ty::I128, info()),
+        Instr::Decl(narrow, Ty::Bool, info()),
+        Instr::Decl(selected, Ty::AnyBits, info()),
+        Instr::PrimopBinary(
+            Loc::Id(bits),
+            primop::binary_primops()["vector_access"],
+            Exp::Id(source),
+            Exp::I128(0),
+            info(),
+        ),
+        measure(bits),
+        Instr::Copy(Loc::Id(narrow), at_four(), info()),
+        Instr::Jump(Exp::Id(narrow), 11, info()),
+        measure(bits),
+        Instr::Copy(Loc::Id(selected), Exp::Bits(B64::new(0, 8)), info()),
+        Instr::Goto(12),
+        Instr::Copy(Loc::Id(selected), Exp::Bits(B64::new(0, 4)), info()),
+        measure(selected),
+        Instr::Copy(Loc::Id(RETURN), at_four(), info()),
+        Instr::End,
+    ];
+    for strategy in strategies() {
+        let merged =
+            paths_with_state(program.clone(), &shared, 1, limits(strategy), crate::memory::Memory::new(), |frame| {
+                let UVal::Init(Val::Symbolic(guard)) = frame.vars()[&test_name(900)] else { unreachable!() };
+                let vector = |width| Val::Vector(vec![Val::Bits(B64::new(0, width))]);
+                frame.vars_mut().insert(source, UVal::Init(Val::Guarded(guard, Box::new((vector(4), vector(8))))));
+            });
+        let [path] = merged.as_slice() else { panic!("两种位宽应在定宽消费后汇合") };
+        assert!(path
+            .records
+            .iter()
+            .any(|r| r.branch_pc == 4 && r.join == crate::ir::regions::RegionPoint::Instruction(13)));
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::new(&ctx);
+        use smtlib::Exp::{Neq, Not, Var};
+        let input = solver.declare_const(smtlib::Ty::Bool, info());
+        let (coverage, actual) = import(path, &[input], &mut solver);
+        assert!(solver.check_sat_with(&Not(Box::new(coverage)), info()).is_unsat().unwrap());
+        assert!(solver.check_sat_with(&Neq(Box::new(actual), Box::new(Var(input))), info()).is_unsat().unwrap());
+    }
+}
+
+#[test]
 fn region_consumer_carries_four_widths_across_return() {
     if !run_in_diagnostics_process(concat!(module_path!(), "::region_consumer_carries_four_widths_across_return")) {
         return;

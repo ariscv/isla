@@ -478,6 +478,33 @@ mod tests {
     }
 
     #[test]
+    fn bypassed_branch_never_evaluates_overflowing_condition() {
+        let mut symtab = Symtab::new();
+        let guard = symtab.intern("zguard");
+        let wide = symtab.intern("zwide");
+        let source = SourceLoc::unknown();
+        let converted = Exp::Call(Op::Unsigned(64), vec![Exp::Id(wide)]);
+        let condition = Exp::Call(Op::Eq, vec![converted, Exp::I64(0)]);
+        check_result(
+            symtab,
+            vec![guard, wide],
+            vec![Ty::Bool, Ty::Bits(128)],
+            vec![
+                Instr::Jump(Exp::Id(guard), 3, source),
+                Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), source),
+                Instr::End,
+                Instr::Jump(condition, 6, source),
+                Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), source),
+                Instr::End,
+                Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), source),
+                Instr::End,
+            ],
+            &[Val::Bool(false), Val::Bits(B129::zeros(128).set_slice(96, B129::BIT_ONE))],
+            Val::Bool(true),
+        );
+    }
+
+    #[test]
     fn bypassed_outer_branch_never_evaluates_an_inner_phi() {
         for (outer, inner, expected) in [(false, false, true), (true, false, false), (true, true, true)] {
             let mut symtab = Symtab::new();

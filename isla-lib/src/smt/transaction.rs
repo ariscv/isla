@@ -982,6 +982,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
+    /// 检查当前保存点新增的可见事件。事件分类与执行迹使用同一契约。
+    pub(crate) fn transaction_has_visible_events(&self) -> bool {
+        let start = self.savepoints.last().expect("检查事件需要活动保存点").events_len;
+        self.transaction_events[start..].iter().any(|event| event.has_trace_guard())
+    }
+
     /// 最近一次最外层提交的带条件事件，用于收集合并记录。新根事务或普通检查点发布后清空。
     pub fn committed_transaction_events(&self) -> &[(Option<Exp<Sym>>, Event<B>)] {
         self.committed_transaction_events

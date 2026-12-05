@@ -1,8 +1,8 @@
-//! 变长值在通过纯包装时保留各臂的具体位宽，直到该调用链恢复定长。
+//! 沿控制流和调用栈追踪各臂的变长值，直到活跃值恢复定宽。
 use super::*;
-use crate::ir::regions::instruction_operands;
+use crate::ir::regions::{expression_reads_values, instruction_operands, RegionCfg, RegionOptions};
 use crate::primop::Effect;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 struct Join<'ir, B> {
     function: Name,
@@ -10,18 +10,6 @@ struct Join<'ir, B> {
     depth: usize,
     region: Arc<Region>,
     dead: HashSet<Name>,
-}
-
-/// 已初始化的局部值可以参与构造或解包；地址和未定义值不能用来证明纯包装。
-fn is_local_value(exp: &Exp<Name>, initialized: &HashSet<Name>) -> bool {
-    match exp {
-        Exp::Id(name) => initialized.contains(name),
-        Exp::Ref(_) | Exp::Undefined(_) => false,
-        Exp::Field(exp, _) | Exp::Kind(_, exp) | Exp::Unwrap(_, exp) => is_local_value(exp, initialized),
-        Exp::Call(_, args) => args.iter().all(|arg| is_local_value(arg, initialized)),
-        Exp::Struct(_, fields) => fields.iter().all(|(_, exp)| is_local_value(exp, initialized)),
-        _ => true,
-    }
 }
 
 fn fixed_width(ty: &Ty<Name>, types: &crate::ir::IRTypeInfo, visiting: &mut HashSet<Name>) -> bool {
@@ -38,6 +26,32 @@ fn fixed_width(ty: &Ty<Name>, types: &crate::ir::IRTypeInfo, visiting: &mut Hash
         }
         _ => false,
     }
+}
+
+#[derive(Clone, Default)]
+struct WidthValues {
+    locals: HashSet<Name>,
+    initialized: HashSet<Name>,
+    fixed: HashSet<Name>,
+    depends_on_width: HashSet<Name>,
+    tainted: HashSet<Name>,
+    dirty: HashSet<Name>,
+    width_dependent_control: bool,
+}
+
+fn propagate(states: &mut HashMap<usize, WidthValues>, target: usize, values: &WidthValues) {
+    states
+        .entry(target)
+        .and_modify(|old| {
+            old.locals.retain(|name| values.locals.contains(name));
+            old.initialized.retain(|name| values.initialized.contains(name));
+            old.fixed.retain(|name| values.fixed.contains(name));
+            old.depends_on_width.extend(&values.depends_on_width);
+            old.tainted.extend(&values.tainted);
+            old.dirty.extend(&values.dirty);
+            old.width_dependent_control |= values.width_dependent_control;
+        })
+        .or_insert_with(|| values.clone());
 }
 
 struct Scan<'a, 'ir, B> {
@@ -65,32 +79,29 @@ impl<'ir, B: BV> Scan<'_, 'ir, B> {
         let mut locals = HashSet::from([RETURN]);
         let initialized: HashSet<_> = params.iter().map(|(name, _)| *name).collect();
         locals.extend(initialized.iter().copied());
-        // 前向边按指令位置处理。多条边汇合时只保留每条边都定义的槽。
-        let mut pending = BTreeMap::from([(0, (locals, initialized))]);
-        let mut pure = true;
-        while let Some((pc, (mut locals, mut initialized))) = pending.pop_first() {
-            let targets = match body.get(pc) {
-                Some(Instr::End) if initialized.contains(&RETURN) => continue,
-                Some(Instr::Goto(target)) if *target > pc => [Some(*target), None],
-                Some(Instr::Jump(exp, target, _)) if *target > pc && is_local_value(exp, &initialized) => {
-                    [Some(pc + 1), Some(*target)]
+        let cfg = RegionCfg::new(body, RegionOptions::default());
+        let pure = cfg.topological_order(&cfg.reachable_instructions()).is_some_and(|order| {
+            let mut states = HashMap::from([(0, WidthValues { locals, initialized, ..Default::default() })]);
+            let mut returned = false;
+            for pc in order {
+                let mut values = states.remove(&pc).expect("拓扑节点必须有到达状态");
+                if matches!(body[pc], Instr::End) {
+                    if !values.initialized.contains(&RETURN) {
+                        return false;
+                    }
+                    returned = true;
+                    continue;
                 }
-                Some(instr) if self.step(instr, &mut locals, &mut initialized).is_some() => [Some(pc + 1), None],
-                _ => {
-                    pure = false;
-                    break;
+                if self.update(&body[pc], &mut values).is_none() {
+                    return false;
                 }
-            };
-            for target in targets.into_iter().flatten() {
-                pending
-                    .entry(target)
-                    .and_modify(|(old_locals, old_initialized)| {
-                        old_locals.retain(|name| locals.contains(name));
-                        old_initialized.retain(|name| initialized.contains(name));
-                    })
-                    .or_insert_with(|| (locals.clone(), initialized.clone()));
+                for (target, _) in cfg.successors(pc) {
+                    let RegionPoint::Instruction(target) = target else { return false };
+                    propagate(&mut states, target, &values);
+                }
             }
-        }
+            returned
+        });
         self.wrappers.insert(name, pure);
         pure
     }
@@ -104,7 +115,7 @@ impl<'ir, B: BV> Scan<'_, 'ir, B> {
         initialized: &mut HashSet<Name>,
     ) -> Option<(Name, HashSet<Name>)> {
         let (expressions, dest, _) = instruction_operands(instr);
-        if !expressions.iter().all(|exp| is_local_value(exp, initialized)) {
+        if !expressions.iter().all(|exp| expression_reads_values(exp, initialized)) {
             return None;
         }
         let name = match instr {
@@ -148,6 +159,47 @@ impl<'ir, B: BV> Scan<'_, 'ir, B> {
         Some((name, inputs))
     }
 
+    fn update(&mut self, instr: &Instr<Name, B>, values: &mut WidthValues) -> Option<()> {
+        match instr {
+            Instr::Jump(exp, ..) => {
+                if !expression_reads_values(exp, &values.initialized) {
+                    return None;
+                }
+                if !values.depends_on_width.is_empty() {
+                    let mut inputs = HashSet::new();
+                    exp.collect_ids(&mut inputs);
+                    values.width_dependent_control |= !values.depends_on_width.is_disjoint(&inputs);
+                }
+                return Some(());
+            }
+            Instr::Goto(_) => return Some(()),
+            _ => (),
+        }
+        let (name, inputs) = self.step(instr, &mut values.locals, &mut values.initialized)?;
+        if let Instr::Decl(_, ty, _) | Instr::Init(_, ty, ..) = instr {
+            if fixed_width(ty, &self.shared.type_info, &mut HashSet::new()) {
+                values.fixed.insert(name);
+            } else {
+                values.fixed.remove(&name);
+            }
+        }
+        // 定宽结果也可将位宽差异带入控制流。只有可能变宽的值阻止出口汇合。
+        let depends = values.initialized.contains(&name)
+            && (values.width_dependent_control || !values.depends_on_width.is_disjoint(&inputs));
+        if depends {
+            values.depends_on_width.insert(name);
+        } else {
+            values.depends_on_width.remove(&name);
+        }
+        if depends && !values.fixed.contains(&name) {
+            values.tainted.insert(name);
+            values.dirty.insert(name);
+        } else {
+            values.tainted.remove(&name);
+        }
+        Some(())
+    }
+
     fn find_join(
         &mut self,
         frame: &LocalFrame<'ir, B>,
@@ -160,60 +212,100 @@ impl<'ir, B: BV> Scan<'_, 'ir, B> {
         loop {
             let depth = site.backtrace.len();
             let parent = frame.region_execution.as_ref().filter(|parent| parent.entry_depth == depth);
-            let mut locals: HashSet<_> = site.vars().keys().copied().collect();
-            let mut initialized: HashSet<_> =
-                site.vars().iter().filter_map(|(name, val)| matches!(val, UVal::Init(_)).then_some(*name)).collect();
+            let locals = site.vars().keys().copied().collect();
+            let initialized: HashSet<_> = site
+                .vars()
+                .iter()
+                .filter_map(|(name, val)| matches!(val, UVal::Init(_)).then_some(*name))
+                .chain(tainted.iter().copied())
+                .collect();
             // 返回目的槽在快照里仍是调用前的内容；实际返回会初始化它。
-            initialized.extend(tainted.iter().copied());
-            let mut types: HashMap<_, _> =
-                self.shared.functions.get(&site.function_name).map_or_else(HashMap::new, |(params, ret_ty, _)| {
-                    params.iter().copied().chain([(RETURN, *ret_ty)]).collect()
-                });
-            let mut nodes = BTreeSet::new();
-            let mut dirty = tainted.clone();
+            let types = self
+                .shared
+                .functions
+                .get(&site.function_name)
+                .into_iter()
+                .flat_map(|(params, ret_ty, _)| params.iter().copied().chain([(RETURN, *ret_ty)]));
             let mut pc = start + 1;
-            for instr in &site.instrs[..pc] {
-                if let Instr::Decl(name, ty, _) | Instr::Init(name, ty, ..) = instr {
-                    types.insert(*name, ty);
-                }
-            }
-            let next = with_function_regions(&site, self.shared, self.summaries, true, |analysis| loop {
-                let instr = site.instrs.get(pc)?;
-                tainted.retain(|name| !analysis.slot_unused_at(pc, *name));
-                if tainted.is_empty() {
-                    let dead = dirty.into_iter().filter(|name| analysis.slot_unused_at(pc, *name)).collect();
-                    return Some(Ok((pc, nodes, dead)));
-                }
-                // 只能在父区域自己的范围内执行。可以停在父出口，不能执行出口指令。
-                if parent.is_some_and(|parent| {
-                    !parent.region.nodes.contains(&pc)
-                        || parent.region.join == RegionPoint::Instruction(pc)
-                        || (parent.region.join == RegionPoint::FunctionExit && matches!(instr, Instr::End))
-                }) {
-                    return None;
-                }
-                nodes.insert(pc);
-                match instr {
-                    Instr::End if tainted.contains(&RETURN) => return Some(Err(())),
-                    Instr::Goto(target) if *target > pc => {
-                        pc = *target;
+            let fixed = types
+                .chain(site.instrs[..pc].iter().filter_map(|instr| match instr {
+                    Instr::Decl(name, ty, _) | Instr::Init(name, ty, ..) => Some((*name, ty)),
+                    _ => None,
+                }))
+                .collect::<HashMap<_, _>>()
+                .into_iter()
+                .filter_map(|(name, ty)| fixed_width(ty, &self.shared.type_info, &mut HashSet::new()).then_some(name))
+                .collect();
+            let mut values = WidthValues { locals, initialized, fixed, tainted, ..Default::default() };
+            values.dirty.clone_from(&values.tainted);
+            values.depends_on_width.clone_from(&values.tainted);
+            let mut nodes = BTreeSet::new();
+            let next = with_function_regions(&site, self.shared, self.summaries, true, |analysis| {
+                let inside_parent = |pc| {
+                    parent.is_none_or(|parent| {
+                        parent.region.nodes.contains(&pc)
+                            && parent.region.join != RegionPoint::Instruction(pc)
+                            && !(parent.region.join == RegionPoint::FunctionExit
+                                && matches!(site.instrs[pc], Instr::End))
+                    })
+                };
+                loop {
+                    let instr = site.instrs.get(pc)?;
+                    values.depends_on_width.retain(|name| !analysis.slot_unused_at(pc, *name));
+                    values.tainted.retain(|name| !analysis.slot_unused_at(pc, *name));
+                    if values.tainted.is_empty() {
+                        let dead = values.dirty.into_iter().filter(|name| analysis.slot_unused_at(pc, *name)).collect();
+                        return Some(Ok((pc, nodes, dead)));
+                    }
+                    if !inside_parent(pc) || !nodes.insert(pc) {
+                        return None;
+                    }
+                    if matches!(instr, Instr::End) && values.tainted.contains(&RETURN) {
+                        return Some(Err(()));
+                    }
+                    let (first, multiple) = {
+                        let mut edges = analysis.cfg().successors(pc);
+                        (edges.next()?.0, edges.next().is_some())
+                    };
+                    if !multiple {
+                        let RegionPoint::Instruction(target) = first else { return None };
+                        let control = values.width_dependent_control;
+                        self.update(instr, &mut values)?;
+                        values.width_dependent_control = control;
+                        pc = target;
                         continue;
                     }
-                    _ => (),
+
+                    let branch = analysis.region(pc).ok()?;
+                    let RegionPoint::Instruction(join) = branch.join else { return None };
+                    if branch.has_back_edge
+                        || nodes.contains(&join)
+                        || !nodes.is_disjoint(&branch.nodes)
+                        || !branch.nodes.iter().all(|&pc| inside_parent(pc))
+                    {
+                        return None;
+                    }
+                    let cfg = analysis.cfg();
+                    let mut states = HashMap::new();
+                    let control = values.width_dependent_control;
+                    self.update(instr, &mut values)?;
+                    for (target, _) in cfg.successors(pc) {
+                        let RegionPoint::Instruction(target) = target else { return None };
+                        propagate(&mut states, target, &values);
+                    }
+                    for pc in cfg.topological_order(&branch.nodes)? {
+                        let mut input = states.remove(&pc)?;
+                        self.update(&site.instrs[pc], &mut input)?;
+                        for (target, _) in cfg.successors(pc) {
+                            let RegionPoint::Instruction(target) = target else { return None };
+                            propagate(&mut states, target, &input);
+                        }
+                    }
+                    nodes.extend(&branch.nodes);
+                    values = states.remove(&join)?;
+                    values.width_dependent_control = control;
+                    pc = join;
                 }
-                let (name, inputs) = self.step(instr, &mut locals, &mut initialized)?;
-                if let Instr::Decl(_, ty, _) | Instr::Init(_, ty, ..) = instr {
-                    types.insert(name, ty);
-                }
-                if !tainted.is_disjoint(&inputs)
-                    && !types.get(&name).is_some_and(|ty| fixed_width(ty, &self.shared.type_info, &mut HashSet::new()))
-                {
-                    dirty.insert(name);
-                    tainted.insert(name);
-                } else {
-                    tainted.remove(&name);
-                }
-                pc += 1;
             })?;
             if let Ok((join, nodes, dead)) = next {
                 return Some(Join {
@@ -280,17 +372,12 @@ pub(in crate::executor::region_merge) fn try_join<'ir, 'task, B: BV, S: ForkSink
         .region_execution
         .as_ref()
         .is_some_and(|parent| parent.entry_depth == frame.backtrace.len() && parent.region.branch_pc == pc);
-    let dest = match &frame.instrs[pc] {
-        Instr::PrimopUnary(Loc::Id(dest), ..)
-        | Instr::PrimopBinary(Loc::Id(dest), ..)
-        | Instr::PrimopVariadic(Loc::Id(dest), ..)
-        | Instr::Copy(Loc::Id(dest), ..)
-            if frame.vars().contains_key(dest) =>
-        {
-            *dest
-        }
-        _ => return Ok(None),
-    };
+    let (_, dest, _) = instruction_operands(&frame.instrs[pc]);
+    let Some(Loc::Id(dest)) = dest else { return Ok(None) };
+    let dest = *dest;
+    if !frame.vars().contains_key(&dest) {
+        return Ok(None);
+    }
     let Some(first) = arms.iter().flatten().next() else { return Ok(None) };
     let width = |part: &LocalFrame<'ir, B>| match part.vars().get(&dest) {
         Some(UVal::Init(value)) => crate::primop_util::merge_bit_width(value, solver, info).ok().flatten(),
@@ -309,16 +396,17 @@ pub(in crate::executor::region_merge) fn try_join<'ir, 'task, B: BV, S: ForkSink
         return Ok(None);
     }
 
-    // 可携带的读取结果在读指令之后立即汇合，保留各次访问的宽度和守卫。
-    if matches!(&frame.instrs[pc], Instr::PrimopVariadic(_, f, ..)
-        if shared.variadic_effect(*f) == Some(Effect::ReadsMemory))
+    // 发布可见事件的生产者优先在实际发生点交付可用守卫承载的值。
+    // 这样后继对宽度的消费不会延长这些事件所属的区域。
+    if solver.transaction_has_visible_events()
         && arms.iter().flatten().all(|part| {
             matches!(part.vars().get(&dest),
-            Some(UVal::Init(value)) if crate::primop_util::guarded_bits::is_bits(value, solver))
+                Some(UVal::Init(value)) if crate::primop_util::guarded_bits::is_bits(value, solver))
         })
     {
         return Ok(None);
     }
+
     let summaries = state.effect_summaries(shared);
     let mut scan = Scan { shared, summaries, assumptions: &frame.function_assumptions, wrappers: HashMap::new() };
     let mut scan_origin = frame.clone();
