@@ -18,6 +18,7 @@ fn prepared_for_reassignment(sample_id: u64) -> Prepared {
         judged: Some(row.clone()),
         certificate: Some(row),
         feature: None,
+        parent_entry: None,
     }
 }
 
@@ -219,13 +220,124 @@ fn no_feedback_rotates_among_entries_in_the_same_class() {
             sample: sample.clone(),
             feature: Feature::example("0", ""),
             input_id: format!("entry:{index}"),
+            origin: "initial",
             selections,
+            children_executed: 0,
+            children_novel_buckets: 0,
+            children_known_bugs: 0,
+            children_new_disagreements: 0,
         })
         .collect::<Vec<_>>();
     assert_eq!(select_corpus_entry(&entries, None), 1);
     let mut entries = entries;
     entries[1].selections += 1;
     assert_eq!(select_corpus_entry(&entries, None), 2);
+}
+
+#[test]
+fn corpus_lineage_groups_known_bug_seed_entry_and_children() {
+    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/corpus-lineage");
+    std::fs::create_dir_all(&output).unwrap();
+    let identity = ClassIdentity { scenario_config_id: "场景".into(), path_signature: 7, guard_vector: "0".into() };
+    let entry = CorpusEntry {
+        sample: super::super::tests::example_sample(),
+        feature: Feature::example("0", ""),
+        input_id: "mutant:7".into(),
+        origin: "known_bug_seed",
+        selections: 2,
+        children_executed: 0,
+        children_novel_buckets: 0,
+        children_known_bugs: 0,
+        children_new_disagreements: 0,
+    };
+    let mut schedule = Schedule {
+        entries: vec![vec![entry]],
+        coverage: CoverageFeedback::default(),
+        hits: vec![0],
+        weighted: FeedbackScheduler::new(vec![1.0], None),
+        baseline: ClassScheduler::new(1, None),
+    };
+    let known_bug = Feature {
+        identity: identity.clone(),
+        buckets: ["known".into()].into_iter().collect(),
+        potential: 2,
+        mismatch: Some(json!({"mismatch_category":"known_bug","infrastructure":false,"duplicate":false})),
+    };
+    record_child_lineage(&mut schedule, Some((0, 0)), Some(&known_bug));
+    schedule.coverage.observe(0, &known_bug);
+    let new_disagreement = Feature {
+        identity: identity.clone(),
+        buckets: ["unknown".into()].into_iter().collect(),
+        potential: 2,
+        mismatch: Some(json!({"mismatch_category":"unknown","infrastructure":false,"duplicate":false})),
+    };
+    record_child_lineage(&mut schedule, Some((0, 0)), Some(&new_disagreement));
+    schedule.coverage.observe(1, &new_disagreement);
+
+    write_corpus_lineage(&output, &schedule.entries);
+
+    let summary: Value =
+        serde_json::from_reader(std::fs::File::open(output.join("corpus-lineage.json")).unwrap()).unwrap();
+    let seed = summary["origins"].as_array().unwrap().iter().find(|group| group["origin"] == "known_bug_seed").unwrap();
+    assert_eq!(seed["entries"], 1);
+    assert_eq!(seed["entries_selected"], 1);
+    assert_eq!(seed["total_selections"], 2);
+    assert_eq!(seed["children_executed"], 2);
+    assert_eq!(seed["children_novel_buckets"], 2);
+    assert_eq!(seed["children_known_bugs"], 1);
+    assert_eq!(seed["children_new_disagreements"], 1);
+}
+
+#[test]
+fn corpus_lineage_does_not_count_fast_path_miss() {
+    let mut schedule = Schedule {
+        entries: vec![vec![CorpusEntry {
+            sample: super::super::tests::example_sample(),
+            feature: Feature::example("0", ""),
+            input_id: "initial:0".into(),
+            origin: "initial",
+            selections: 1,
+            children_executed: 0,
+            children_novel_buckets: 0,
+            children_known_bugs: 0,
+            children_new_disagreements: 0,
+        }]],
+        coverage: CoverageFeedback::default(),
+        hits: vec![0],
+        weighted: FeedbackScheduler::new(vec![1.0], None),
+        baseline: ClassScheduler::new(1, None),
+    };
+
+    record_child_lineage(&mut schedule, Some((0, 0)), None);
+
+    assert_eq!(schedule.entries[0][0].children_executed, 0);
+}
+
+#[test]
+fn corpus_lineage_does_not_count_recorded_control() {
+    let identity = ClassIdentity { scenario_config_id: "场景".into(), path_signature: 7, guard_vector: "0".into() };
+    let mut schedule = Schedule {
+        entries: vec![vec![CorpusEntry {
+            sample: super::super::tests::example_sample(),
+            feature: Feature::example("0", ""),
+            input_id: "initial:0".into(),
+            origin: "initial",
+            selections: 0,
+            children_executed: 0,
+            children_novel_buckets: 0,
+            children_known_bugs: 0,
+            children_new_disagreements: 0,
+        }]],
+        coverage: CoverageFeedback::default(),
+        hits: vec![0],
+        weighted: FeedbackScheduler::new(vec![1.0], None),
+        baseline: ClassScheduler::new(1, None),
+    };
+    let feature = Feature { identity, buckets: ["bucket".into()].into_iter().collect(), potential: 1, mismatch: None };
+
+    record_child_lineage(&mut schedule, None, Some(&feature));
+
+    assert_eq!(schedule.entries[0][0].children_executed, 0);
 }
 
 #[test]
@@ -535,6 +647,17 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         if known_bug_policy == KnownBugPolicy::Seed {
             assert_eq!(lines(&output.join("corpus-added.jsonl"))[0]["input_id"], "mutant:1");
             assert_eq!(lines(&output.join("corpus-added.jsonl"))[1]["input_id"], "mutant:2");
+            assert_eq!(lines(&output.join("corpus-added.jsonl"))[0]["origin"], "known_bug_seed");
+            let lineage = read_summary("corpus-lineage.json");
+            let seed = lineage["origins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|group| group["origin"] == "known_bug_seed")
+                .unwrap();
+            assert_eq!(seed["entries"], 1);
+            assert_eq!(seed["total_selections"], 0);
+            assert_eq!(seed["children_executed"], 0);
         }
     }
     drop(control);

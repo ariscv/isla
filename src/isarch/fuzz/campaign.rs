@@ -113,7 +113,69 @@ struct CorpusEntry {
     sample: Sample,
     feature: Feature,
     input_id: String,
+    origin: &'static str,
     selections: usize,
+    children_executed: usize,
+    children_novel_buckets: usize,
+    children_known_bugs: usize,
+    children_new_disagreements: usize,
+}
+
+#[derive(Default)]
+struct CorpusLineage {
+    entries: usize,
+    entries_selected: usize,
+    total_selections: usize,
+    children_executed: usize,
+    children_novel_buckets: usize,
+    children_known_bugs: usize,
+    children_new_disagreements: usize,
+}
+
+fn write_corpus_lineage(output: &Path, entries: &[Vec<CorpusEntry>]) {
+    let mut origins = BTreeMap::<&str, CorpusLineage>::new();
+    for entry in entries.iter().flatten() {
+        let lineage = origins.entry(entry.origin).or_default();
+        lineage.entries += 1;
+        lineage.entries_selected += usize::from(entry.selections > 0);
+        lineage.total_selections += entry.selections;
+        lineage.children_executed += entry.children_executed;
+        lineage.children_novel_buckets += entry.children_novel_buckets;
+        lineage.children_known_bugs += entry.children_known_bugs;
+        lineage.children_new_disagreements += entry.children_new_disagreements;
+    }
+    super::io::write_json(
+        &output.join("corpus-lineage.json"),
+        &json!({"origins":origins.into_iter().map(|(origin, lineage)| json!({
+            "origin":origin,
+            "entries":lineage.entries,
+            "entries_selected":lineage.entries_selected,
+            "total_selections":lineage.total_selections,
+            "children_executed":lineage.children_executed,
+            "children_novel_buckets":lineage.children_novel_buckets,
+            "children_known_bugs":lineage.children_known_bugs,
+            "children_new_disagreements":lineage.children_new_disagreements,
+        })).collect::<Vec<_>>() }),
+    );
+}
+
+fn record_child_lineage(schedule: &mut Schedule, parent_entry: Option<(usize, usize)>, feature: Option<&Feature>) {
+    let Some(feature) = feature else {
+        return;
+    };
+    let Some((parent_index, entry_index)) = parent_entry else {
+        return;
+    };
+    let novel_buckets = schedule.coverage.new_bucket_count(feature);
+    let known_bug = feature.mismatch.as_ref().is_some_and(|finding| finding["mismatch_category"] == "known_bug");
+    let new_disagreement = feature.mismatch.as_ref().is_some_and(|finding| {
+        finding["mismatch_category"] == "unknown" && finding["infrastructure"] != true && finding["duplicate"] != true
+    });
+    let entry = &mut schedule.entries[parent_index][entry_index];
+    entry.children_executed += 1;
+    entry.children_novel_buckets += novel_buckets;
+    entry.children_known_bugs += usize::from(known_bug);
+    entry.children_new_disagreements += usize::from(new_disagreement);
 }
 
 fn select_corpus_entry(entries: &[CorpusEntry], coverage: Option<&CoverageFeedback>) -> usize {
@@ -168,11 +230,12 @@ struct Prepared {
     judged: Option<Value>,
     certificate: Option<Value>,
     feature: Option<Feature>,
+    parent_entry: Option<(usize, usize)>,
 }
 
 enum Scheduled {
     Control(Sample, Value),
-    Mutation(Job),
+    Mutation(Job, (usize, usize)),
 }
 
 impl Prepared {
@@ -329,6 +392,7 @@ struct Results<'a> {
     records: Vec<Value>,
     judged: Vec<Option<Value>>,
     certificates: Vec<Value>,
+    parent_entries: Vec<Option<(usize, usize)>>,
     mutant_buckets: BTreeSet<(ClassIdentity, String)>,
     observations: Vec<Value>,
     corpus_log: BufWriter<std::fs::File>,
@@ -343,6 +407,7 @@ impl Results<'_> {
         self.records.push(input.record);
         self.judged.push(input.judged);
         self.certificates.extend(input.certificate);
+        self.parent_entries.push(input.parent_entry);
         input.feature
     }
 
@@ -355,6 +420,7 @@ impl Results<'_> {
         feature: Option<Feature>,
     ) {
         let mut schedule = schedule.lock().unwrap();
+        record_child_lineage(&mut schedule, self.parent_entries[index], feature.as_ref());
         let added = feature.and_then(|feature| {
             let novel = schedule.coverage.is_novel(&feature);
             self.mutant_buckets.extend(feature.buckets.iter().map(|bucket| (feature.identity.clone(), bucket.clone())));
@@ -381,13 +447,24 @@ impl Results<'_> {
                 return None;
             }
             let input_id = format!("mutant:{index}");
+            let origin = if seed { "known_bug_seed" } else { "novel" };
             let added = json!({"identity":feature.identity,"input_id":input_id,
-                "parent":self.records[index]["parent_corpus_entry"],"sample":sample});
+                "origin":origin,"parent":self.records[index]["parent_corpus_entry"],"sample":sample});
             schedule.coverage.on_corpus_add(index as u64);
             self.log_feedback.on_corpus_add(index as u64);
             let class_index = classes.iter().position(|key| key == &feature.identity).unwrap();
             let sample = serde_json::from_value(sample.clone()).unwrap();
-            schedule.entries[class_index].push(CorpusEntry { sample, feature, input_id, selections: 0 });
+            schedule.entries[class_index].push(CorpusEntry {
+                sample,
+                feature,
+                input_id,
+                origin,
+                selections: 0,
+                children_executed: 0,
+                children_novel_buckets: 0,
+                children_known_bugs: 0,
+                children_new_disagreements: 0,
+            });
             Some(added)
         });
         schedule.coverage.end_batch();
@@ -569,7 +646,12 @@ pub(super) fn run<B: BV>(
                 sample: sample.clone(),
                 feature,
                 input_id: format!("initial:{}", sample.sample_id),
+                origin: "initial",
                 selections: 0,
+                children_executed: 0,
+                children_novel_buckets: 0,
+                children_known_bugs: 0,
+                children_new_disagreements: 0,
             });
         }
         let initial_coverage = coverage.summary();
@@ -606,6 +688,7 @@ pub(super) fn run<B: BV>(
             records: Vec::new(),
             judged: Vec::new(),
             certificates: Vec::new(),
+            parent_entries: Vec::new(),
             mutant_buckets: BTreeSet::new(),
             observations: Vec::new(),
             corpus_log: BufWriter::new(std::fs::File::create(options.output.join("corpus-added.jsonl")).unwrap()),
@@ -757,13 +840,13 @@ pub(super) fn run<B: BV>(
                                 if use_neighbor && !neighbor {
                                     record["schedule_reason"] = json!("邻类额度已用完");
                                 }
-                                Some(Scheduled::Mutation(Job { parent: parent.clone(), record, rng }))
+                                Some(Scheduled::Mutation(Job { parent: parent.clone(), record, rng }, (parent_index, entry_index)))
                             }
                         };
                         let generate_started = Instant::now();
                         let generated = match scheduled {
-                            Some(Scheduled::Control(sample, record)) => Some((sample, record)),
-                            Some(Scheduled::Mutation(mut job)) => {
+                            Some(Scheduled::Control(sample, record)) => Some((sample, record, None)),
+                            Some(Scheduled::Mutation(mut job, parent_entry)) => {
                                 preparation.attempts += 1;
                                 let signature = job.parent.path_signature;
                                 let mutator = mutators.entry(signature).or_insert_with(|| {
@@ -778,7 +861,7 @@ pub(super) fn run<B: BV>(
                                     job.record["ppn_overflow_retained_for_class"] =
                                         json!(*mutator.ppn_overflow_retained_for_class.borrow());
                                     job.record["changes"] = json!(*mutator.changes.borrow());
-                                    (sample, job.record)
+                                    (sample, job.record, Some(parent_entry))
                                 })
                             }
                             None => None,
@@ -787,7 +870,7 @@ pub(super) fn run<B: BV>(
                         if difftest::cancelled_requested() {
                             break;
                         }
-                        let Some((sample, mut record)) = generated else {
+                        let Some((sample, mut record, parent_entry)) = generated else {
                             preparation.exhausted += 1;
                             if stop.exhausted.fetch_add(1, Ordering::SeqCst) + 1 == 256 {
                                 stop.stop("candidates-exhausted");
@@ -874,7 +957,7 @@ pub(super) fn run<B: BV>(
                             schedule.lock().unwrap().hits[class] += 1;
                             judged.as_mut().unwrap()["sample"]["class_id"] = json!(directory.classes[identity].0);
                         }
-                        let prepared = Prepared { sample, record, judged, certificate, feature };
+                        let prepared = Prepared { sample, record, judged, certificate, feature, parent_entry };
                         if !send_prepared(&prepared_tx, prepared, stop) {
                             break 'produce;
                         }
@@ -917,7 +1000,9 @@ pub(super) fn run<B: BV>(
                 (production_stop, None)
             }
         };
-        let coverage = schedule.into_inner().unwrap().coverage;
+        let schedule = schedule.into_inner().unwrap();
+        write_corpus_lineage(&options.output, &schedule.entries);
+        let coverage = schedule.coverage;
         let cancelled = cancellation.is_some();
         eprintln!(
             "[FUZZ_CAMPAIGN_STOP] {}",

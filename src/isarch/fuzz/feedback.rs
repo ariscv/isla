@@ -114,6 +114,15 @@ impl Feedback for CoverageFeedback {
     }
 }
 impl CoverageFeedback {
+    pub fn new_bucket_count(&self, feature: &Feature) -> usize {
+        if !feature.can_credit_coverage() {
+            return 0;
+        }
+        self.classes
+            .get(&feature.identity)
+            .map_or_else(|| feature.buckets.len(), |state| feature.buckets.difference(&state.buckets).count())
+    }
+
     pub fn end_batch(&mut self) {
         self.batch += 1;
     }
