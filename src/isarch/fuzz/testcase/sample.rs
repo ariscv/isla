@@ -24,7 +24,9 @@ pub struct Pmp {
 
 impl Default for Pmp {
     fn default() -> Self {
-        Self { entries: 16, address_bits: 54, grain: 0 }
+        // 未声明 profile 时采用 XiangShan 与 Sail 都能表达的最小共同集：
+        // Sail 的 16 项配置、香山可用的低 46 位地址编码以及 4 KiB 粒度。
+        Self { entries: 16, address_bits: 46, grain: 10 }
     }
 }
 
@@ -134,10 +136,30 @@ fn pmp_entries(pre: &BTreeMap<String, Value>, platform: &Platform) -> Result<Vec
             if cfg.len() != address.len() {
                 return Err("样本 PMP 配置与地址向量长度不一致".into());
             }
+            if cfg.is_empty() {
+                return Err("样本 PMP 配置向量不能为空".into());
+            }
+            // E2 曾把 Sail 默认的 64 项全地址 RWX 寄存器整体写入样本。
+            // 它等价于旧生成器注入的首项全地址 RWX，而不是显式 PMP 前态。
+            if cfg.len() == 64
+                && cfg.iter().zip(address).all(|(cfg, address)| {
+                    bits(&cfg["struct"]["bits"], 8) == Ok(0x1f) && bits(address, 64) == Ok(u64::MAX)
+                })
+            {
+                let mut entries = vec![PmpEntry { address: 0, cfg: 0 }; platform.pmp.entries];
+                entries[0] = PmpEntry { address: u64::MAX, cfg: 0x1f };
+                return Ok(entries);
+            }
             let mut entries = vec![PmpEntry { address: 0, cfg: 0 }; platform.pmp.entries];
             for index in 0..cfg.len() {
                 let cfg = bits(&cfg[index]["struct"]["bits"], 8)? as u8;
                 let address = bits(&address[index], 64)?;
+                if index >= platform.pmp.entries {
+                    if cfg != 0 || address != 0 {
+                        return Err(format!("样本含超出平台支持的 {} 条 PMP 的非零项", platform.pmp.entries));
+                    }
+                    continue;
+                }
                 if cfg & 0x80 != 0 {
                     return Err("暂不支持锁定(L=1)的 PMP 条目".into());
                 }
@@ -153,13 +175,10 @@ fn pmp_entries(pre: &BTreeMap<String, Value>, platform: &Platform) -> Result<Vec
                 if address >> platform.pmp.address_bits != 0 {
                     return Err(format!("PMP 地址超出 {} 位可写范围", platform.pmp.address_bits));
                 }
-                if index >= platform.pmp.entries {
-                    if cfg != 0 || address != 0 {
-                        return Err(format!("样本含超出平台支持的 {} 条 PMP 的非零项", platform.pmp.entries));
-                    }
-                } else {
-                    entries[index] = PmpEntry { address, cfg };
+                if address != pmp_read_address(PmpEntry { address, cfg }, platform.pmp.grain) {
+                    return Err("PMP 地址的粒度掩码位与硬件读回值不一致".into());
                 }
+                entries[index] = PmpEntry { address, cfg };
             }
             Ok(entries)
         }
@@ -197,27 +216,28 @@ fn pmp_range(entries: &[PmpEntry], index: usize, grain: u8) -> Option<(u128, u12
     }
 }
 
-fn pmp_allows_s_instruction_fetch(entries: &[PmpEntry], grain: u8, start: u64, end: u64) -> bool {
-    let active = entries.iter().any(|entry| entry.cfg & 0x18 != 0);
-    for address in (start..end).step_by(4) {
+fn pmp_allows_s_access(entries: &[PmpEntry], grain: u8, start: u64, bytes: u64, permission: u8) -> bool {
+    for address in (start..start.saturating_add(bytes)).step_by(bytes as usize) {
         let address = u128::from(address);
-        let mut matched = false;
         for index in 0..entries.len() {
             if let Some((begin, end)) = pmp_range(entries, index, grain) {
-                if address < end && address + 4 > begin {
-                    if address < begin || address + 4 > end || entries[index].cfg & 4 == 0 {
+                if address < end && address + u128::from(bytes) > begin {
+                    if address < begin || address + u128::from(bytes) > end || entries[index].cfg & permission == 0 {
                         return false;
                     }
-                    matched = true;
                     break;
                 }
             }
-        }
-        if !matched && active {
-            return false;
+            if index + 1 == entries.len() {
+                return false;
+            }
         }
     }
     true
+}
+
+fn pmp_allows_s_instruction_fetch(entries: &[PmpEntry], grain: u8, start: u64, end: u64) -> bool {
+    pmp_allows_s_access(entries, grain, start, end - start, 4)
 }
 
 pub(in crate::isarch::fuzz) fn bits(value: &Value, width: usize) -> Result<u64, String> {
@@ -683,6 +703,9 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
             {
                 break;
             }
+            if !pmp_allows_s_access(&pmp_entries, platform.pmp.grain, address, 8, 1) && matches!(cause, 5 | 7) {
+                break;
+            }
             let pte = RiscvPte { bits: read_word(&memory, address)? };
             if !pte_addresses.contains(&address) {
                 pte_addresses.push(address);
@@ -759,6 +782,9 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         let mut table = root;
         for level in (2..levels).rev() {
             let address = pte_address(table, code_start, level);
+            if !pmp_allows_s_access(&pmp_entries, platform.pmp.grain, address, 8, 1) {
+                return Err("S 态取指页表未被 PMP 允许读取".into());
+            }
             if level == 2 {
                 if writes.iter().any(|word| word.address == address) {
                     return Err("S 态取指映射与样本或诱饵重叠".into());

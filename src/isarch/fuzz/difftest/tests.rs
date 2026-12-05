@@ -5,12 +5,7 @@ use crate::isarch::fuzz::testcase::{self, EntryMode, Platform};
 use std::collections::BTreeMap;
 
 fn legacy_sample(fixture: &Value) -> Sample {
-    let mut sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
-    // 历史差分夹具固化了旧生成器不会读取的 Sail 默认 PMP 族；
-    // 删除它们以覆盖当时固定的全地址 RWX 前导，并保留新路径的严格校验。
-    sample.pre_registers.remove("pmpcfg_n");
-    sample.pre_registers.remove("pmpaddr_n");
-    sample
+    serde_json::from_value(fixture["sample"].clone()).unwrap()
 }
 
 #[test]
