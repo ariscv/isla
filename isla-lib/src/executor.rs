@@ -2381,6 +2381,16 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
             Err(error) => error,
         };
+        if matches!(error, ExecError::EntryPrefixBoundary) {
+            if let Some(saved) = instruction.take() {
+                saved.restore(frame, solver);
+            }
+            if frame.region_execution.is_some() {
+                return Err(error);
+            }
+            restore_entry_tasks(frame, solver, fork_sink, task_id, task_fraction, task_state, stop_conditions);
+            continue;
+        }
         if region_merge::prefix_commit::reclaim_unreachable_retry(
             &error,
             frame,
@@ -2466,6 +2476,16 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 shared_state,
             )
         };
+        if matches!(retry, Err(ExecError::EntryPrefixBoundary)) {
+            if let Some(saved) = instruction.take() {
+                saved.restore(frame, solver);
+            }
+            if frame.region_execution.is_some() {
+                return Err(ExecError::EntryPrefixBoundary);
+            }
+            restore_entry_tasks(frame, solver, fork_sink, task_id, task_fraction, task_state, stop_conditions);
+            continue;
+        }
         if retry.as_ref().is_err_and(|error| {
             region_merge::prefix_commit::reclaim_unreachable_retry(
                 error,
@@ -2509,6 +2529,31 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// 续配原编码不产生额外的 Sail 分支，也不重新求值已保存的分支条件。
+fn restore_entry_tasks<'ir, 'task, B: BV>(
+    frame: &mut LocalFrame<'ir, B>,
+    solver: &mut Solver<B>,
+    sink: &dyn ForkSink<'ir, 'task, B>,
+    task_id: TaskId,
+    fraction: &mut Fraction,
+    state: &'task TaskState<B>,
+    stop: Option<&'task StopConditions>,
+) {
+    frame.capture_path_smt_stats();
+    for (continuation, checkpoint) in frame.restore_entries(solver).expect("恢复点必须保有原编码") {
+        fraction.halve();
+        sink.submit_entry_continuation(Task {
+            id: task_id,
+            fraction: fraction.clone(),
+            frame: freeze_frame(&continuation),
+            checkpoint,
+            fork_cond: None,
+            state,
+            stop_conditions: stop,
+        });
     }
 }
 
@@ -2563,9 +2608,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             }
             stats::region_progress::step(frame, &shared_state.symtab, solver);
             if frame.region_execution.is_some() && frame.at_shared_entry_boundary() {
-                frame.region_execution.as_mut().unwrap().ordinary_effect =
-                    Some(region_merge::ordinary_effect::Frontier::SharedEntry);
-                return Ok(Run::Suspended);
+                return Err(ExecError::EntryPrefixBoundary);
             }
             if frame.region_execution.as_ref().is_some_and(|execution| execution.ordinary_effect_exits)
                 && !timeout.timed_out_with(|| frame.path_timing.snapshot())
@@ -2622,20 +2665,21 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             report_path_timeout(tid, timeout, frame, shared_state);
             return Err(ExecError::Timeout);
         }
-        if frame.at_shared_entry_boundary() {
-            frame.capture_path_smt_stats();
-            for (continuation, checkpoint) in frame.restore_entries(solver).unwrap() {
-                task_fraction.halve();
-                fork_sink.submit_entry_continuation(Task {
-                    id: task_id,
-                    fraction: task_fraction.clone(),
-                    frame: freeze_frame(&continuation),
-                    checkpoint,
-                    fork_cond: None,
-                    state: task_state,
-                    stop_conditions,
-                });
+        // 被调函数的循环参数拆分可能从当前调用进入更深的恢复点。
+        let call_region = frame.has_shared_entries()
+            && matches!(&frame.instrs[frame.pc], Instr::Call(_, _, _, args, _) if !args.is_empty())
+            && task_state
+                .execution_limits
+                .as_ref()
+                .is_some_and(|limits| limits.merge_concrete_values && limits.region_loop_analysis)
+            && region_merge::policy(frame, task_state, stats::instr_source_loc(&frame.instrs[frame.pc]).unwrap())
+                != crate::config::MergeMode::Off
+            && frame.contains_entry_boundary(|pc| pc == frame.pc);
+        if frame.at_shared_entry_boundary() || call_region {
+            if frame.region_execution.is_some() {
+                return Err(ExecError::EntryPrefixBoundary);
             }
+            restore_entry_tasks(frame, solver, fork_sink, task_id, task_fraction, task_state, stop_conditions);
         }
         path_account::step(frame.function_name, frame.pc);
 

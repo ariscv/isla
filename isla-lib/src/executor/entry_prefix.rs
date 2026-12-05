@@ -341,6 +341,8 @@ impl<B: BV> Analysis<'_, '_, B> {
                 let value = state.value(&RETURN).clone();
                 return Ok(Next::Return(if return_alias { value } else { value.independent()? }));
             }
+            // 被调函数的 Poison 走普通返回边，调用者仍可处理异常并继续读取形参。
+            Instr::Arbitrary if !self.callers.is_empty() => return Ok(Next::Return(Value::Independent)),
             Instr::Exit(..) | Instr::Arbitrary => return Ok(Next::Stop),
             Instr::Call(location, _, callee, expressions, _) => {
                 let args = expressions.iter().map(|exp| state.expression(exp)).collect::<Result<Vec<_>, _>>()?;

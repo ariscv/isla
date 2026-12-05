@@ -301,6 +301,10 @@ pub(super) fn close_arm<B: BV>(
             solver.commit_dead_transaction();
             Ok(false)
         }
+        Err(ExecError::EntryPrefixBoundary) => {
+            solver.rollback_transaction(tx);
+            Err(ExecError::EntryPrefixBoundary)
+        }
         Err(error) => {
             diagnostics::execute_arm_error(arm.function_name, arm.pc, &error, &shared.symtab);
             solver.rollback_transaction(tx);

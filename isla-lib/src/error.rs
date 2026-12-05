@@ -325,6 +325,8 @@ pub enum ExecError {
         pc: usize,
         location: SourceLoc,
     },
+    /// 在区域入口恢复原编码后重试。只能在执行器内部传播。
+    EntryPrefixBoundary,
     Type(String, SourceLoc),
     VariableNotFound(String, SourceLoc),
     Unimplemented,
@@ -406,7 +408,8 @@ impl IslaError for ExecError {
             | MatchFailure(info) => *info,
             Smt(error) | Unproven(error) => error.source_loc(),
             BranchLimitReached(_, _) | LoopLimitReached(_, _) | DepthLimitReached => SourceLoc::unknown(),
-            Unimplemented
+            EntryPrefixBoundary
+            | Unimplemented
             | Overflow
             | NoSymbolicType
             | Unreachable(_)
@@ -481,7 +484,7 @@ impl ExecError {
 
     /// 普通调度和路径收尾不能接收推演控制信号；必须在任何日志、求模或收集之前调用。
     pub fn assert_normal_execution(&self) {
-        if let Self::SpeculativeReject { .. } = self {
+        if matches!(self, Self::SpeculativeReject { .. } | Self::EntryPrefixBoundary) {
             panic!("推演拒绝泄漏到普通执行边界：{self:?}");
         }
     }
@@ -494,6 +497,7 @@ impl fmt::Display for ExecError {
             Type(msg, _) => write!(f, "Type error: {}", msg),
             VariableNotFound(v, _) => write!(f, "Variable {} not found", v),
             Unimplemented => write!(f, "Unimplemented"),
+            EntryPrefixBoundary => write!(f, "区域跨越编码入口恢复点"),
             SpeculativeReject { reason, function, pc, location, cause, .. } => {
                 write!(f, "拒绝推演: {}，函数 {:?}，pc {}，位置 {:?}", reason, function, pc, location)?;
                 if let Some(cause) = cause {

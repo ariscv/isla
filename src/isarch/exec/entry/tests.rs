@@ -109,138 +109,141 @@ fn independent_entries_restore_guards_signatures_exceptions_and_effects() {
         ([true, true, true], 9, 4, 0x20a1_c6ea_7ed9_2da1),
     ];
 
-    for merge in [false, true] {
-        let encodings =
-            [(false, false, 0x19, 1), (false, true, 0x5c, 2), (true, false, 0xa4, 3), (true, true, 0xe2, 4)]
-                .into_iter()
-                .map(|(a, r, word, value)| {
-                    let mut solver = Solver::from_checkpoint(&ctx, base.clone());
-                    solver.assert(Exp::Var(admitted));
-                    // 编码分支在等式外保留一层或两层否定。
-                    for (symbol, value) in [(left_var, a), (right_var, r)] {
-                        let condition = Exp::Eq(Box::new(Exp::Var(symbol)), Box::new(Exp::Bool(true)));
-                        let rejected = Exp::Not(Box::new(condition));
-                        solver.assert(if value { Exp::Not(Box::new(rejected)) } else { rejected });
-                    }
-                    let symbol = solver.define_bitvector(bits64(value, 8), loc);
-                    solver.add_event(Event::ReadReg(encoder_reg, vec![], Val::Symbolic(symbol)));
-                    (Val::Bits(B64::new(word, 32)), checkpoint(&mut solver))
-                })
-                .collect();
-        let task = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(merge));
-        let entries = plan(encodings, &base, execute, &[instruction.clone()], &shared, &task);
-        assert_eq!(
-            entries[0].group.as_ref().unwrap().resume_at.as_ref(),
-            [EntryResume { function: execute, pc: 6, callers: vec![] }]
-        );
-        assert_eq!(entries.len(), 1);
-        let entry = &entries[0];
-        let frame = entry.with_frame(initial.clone(), 4);
-        let observations = Arc::new(Mutex::new([false; 8]));
-        start_multi(
-            2,
-            None,
-            vec![frame.task_with_checkpoint(TaskId::fresh(), &task, entry.checkpoint.clone())],
-            &shared,
-            observations.clone(),
-            &|_, _, outcome, _, mut solver, out| {
-                let Ok((Run::Finished(Val::Ctor(ctor, value)), mut frame)) = outcome else {
-                    panic!("预期正常返回或 Sail 访存异常");
+    let encodings = [(false, false, 0x19, 1), (false, true, 0x5c, 2), (true, false, 0xa4, 3), (true, true, 0xe2, 4)]
+        .into_iter()
+        .map(|(a, r, word, value)| {
+            let mut solver = Solver::from_checkpoint(&ctx, base.clone());
+            solver.assert(Exp::Var(admitted));
+            // 编码分支在等式外保留一层或两层否定。
+            for (symbol, value) in [(left_var, a), (right_var, r)] {
+                let condition = Exp::Eq(Box::new(Exp::Var(symbol)), Box::new(Exp::Bool(true)));
+                let rejected = Exp::Not(Box::new(condition));
+                solver.assert(if value { Exp::Not(Box::new(rejected)) } else { rejected });
+            }
+            let symbol = solver.define_bitvector(bits64(value, 8), loc);
+            solver.add_event(Event::ReadReg(encoder_reg, vec![], Val::Symbolic(symbol)));
+            (Val::Bits(B64::new(word, 32)), checkpoint(&mut solver))
+        })
+        .collect();
+    // 未合并的叶子分别保留访存事件和异常构造子。双恢复点测试另与直接区域合并对照。
+    let task = TaskState::new();
+    let entries = plan(encodings, &base, execute, &[instruction.clone()], &shared, &task);
+    assert_eq!(
+        entries[0].group.as_ref().unwrap().resume_at.as_ref(),
+        [EntryResume { function: execute, pc: 6, callers: vec![] }]
+    );
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    let frame = entry.with_frame(initial.clone(), 4);
+    let observations = Arc::new(Mutex::new([false; 8]));
+    start_multi(
+        2,
+        None,
+        vec![frame.task_with_checkpoint(TaskId::fresh(), &task, entry.checkpoint.clone())],
+        &shared,
+        observations.clone(),
+        &|_, _, outcome, _, mut solver, out| {
+            let (ctor, value, mut frame) = match outcome {
+                Ok((Run::Finished(Val::Ctor(ctor, value)), frame)) => (ctor, value, frame),
+                Ok((run, frame)) => {
+                    panic!("预期正常返回或 Sail 访存异常，PC={}，实际={:?}", frame.pc(), std::mem::discriminant(&run))
+                }
+                Err((error, frame)) => {
+                    panic!("预期正常返回或 Sail 访存异常，PC={}，错误={error:?}", frame.pc())
+                }
+            };
+            let siblings = frame.restore_entries(&mut solver).unwrap_or_default();
+            let record = |frame: LocalFrame<B64>, mut solver: Solver<B64>| {
+                let point = checkpoint(&mut solver);
+                let (guard, _) =
+                    point.project_smt_suffix(&base, Exp::Bool(true)).expect("完整守卫应能投影到初态自由符号");
+                let mut proof = Solver::from_checkpoint(solver.context(), base.clone());
+                let mut matches = expected.iter().enumerate().filter(|(_, (flags, ..))| {
+                    let expected_guard = [left_var, right_var, fault_var]
+                        .into_iter()
+                        .zip(flags)
+                        .fold(Exp::Var(admitted), |guard, (symbol, &value)| {
+                            Exp::And(Box::new(guard), Box::new(literal(symbol, value)))
+                        });
+                    proof.check_sat_with(&Exp::Neq(Box::new(guard.clone()), Box::new(expected_guard)), loc)
+                        == SmtResult::Unsat
+                });
+                let (index, &([a, r, failed], expected_post, expected_read, signature)) =
+                    matches.next().expect("完整守卫必须等价于一个固定期望");
+                assert!(matches.next().is_none());
+                assert_eq!(frame.path_signature(), signature, "样本={index}");
+                let Some(Val::Bits(post_value)) = frame.regs().get_last_if_initialized(post) else {
+                    panic!("预期后态值");
                 };
-                let siblings = frame.restore_entries(&mut solver).unwrap_or_default();
-                let record = |frame: LocalFrame<B64>, mut solver: Solver<B64>| {
-                    let point = checkpoint(&mut solver);
-                    let (guard, _) =
-                        point.project_smt_suffix(&base, Exp::Bool(true)).expect("完整守卫应能投影到初态自由符号");
-                    let mut proof = Solver::from_checkpoint(solver.context(), base.clone());
-                    let mut matches = expected.iter().enumerate().filter(|(_, (flags, ..))| {
-                        let expected_guard = [left_var, right_var, fault_var]
-                            .into_iter()
-                            .zip(flags)
-                            .fold(Exp::Var(admitted), |guard, (symbol, &value)| {
-                                Exp::And(Box::new(guard), Box::new(literal(symbol, value)))
-                            });
-                        proof.check_sat_with(&Exp::Neq(Box::new(guard.clone()), Box::new(expected_guard)), loc)
-                            == SmtResult::Unsat
-                    });
-                    let (index, &([a, r, failed], expected_post, expected_read, signature)) =
-                        matches.next().expect("完整守卫必须等价于一个固定期望");
-                    assert!(matches.next().is_none());
-                    assert_eq!(frame.path_signature(), signature, "路径合并={merge}，样本={index}");
-                    let Some(Val::Bits(post_value)) = frame.regs().get_last_if_initialized(post) else {
-                        panic!("预期后态值");
-                    };
-                    assert_eq!(post_value.lower_u64(), expected_post);
-                    if failed {
-                        assert_eq!((ctor, value.as_ref()), (read_fault, &Val::Unit));
-                    } else {
-                        assert_eq!((ctor, value.as_ref()), (done, &Val::Bits(*post_value)));
-                    }
+                assert_eq!(post_value.lower_u64(), expected_post);
+                if failed {
+                    assert_eq!((ctor, value.as_ref()), (read_fault, &Val::Unit));
+                } else {
+                    assert_eq!((ctor, value.as_ref()), (done, &Val::Bits(*post_value)));
+                }
 
-                    let events = solver.trace().to_vec();
-                    let writes: Vec<_> = events
-                        .iter()
-                        .rev()
-                        .filter_map(|event| match event {
-                            Event::WriteReg(name, _, Val::Bits(bits)) if *name == post => Some(bits.lower_u64()),
-                            _ => None,
-                        })
-                        .collect();
-                    assert_eq!(writes, if failed { vec![9] } else { vec![9, expected_post] });
-                    let encoder_reads: Vec<_> = events
-                        .iter()
-                        .filter_map(|event| match event {
-                            Event::ReadReg(name, _, Val::Symbolic(symbol)) if *name == encoder_reg => Some(*symbol),
-                            _ => None,
-                        })
-                        .collect();
-                    let &[encoder_value] = encoder_reads.as_slice() else {
-                        panic!("预期仅保留当前编码的读寄存器事件")
-                    };
-                    let access_kinds: Vec<_> = events
-                        .iter()
-                        .rev()
-                        .filter_map(|event| match event {
-                            Event::ReadMem { read_kind, .. } => Some((false, (*read_kind).clone())),
-                            Event::WriteMem { write_kind, .. } => Some((true, (*write_kind).clone())),
-                            _ => None,
-                        })
-                        .collect();
-                    assert_eq!(
-                        access_kinds.iter().map(|(write, _)| *write).collect::<Vec<_>>(),
-                        if failed { vec![] } else { vec![false, true] }
-                    );
-                    assert_eq!(
-                        solver.check_sat_with(
-                            &Exp::Neq(Box::new(Exp::Var(encoder_value)), Box::new(bits64(expected_read, 8))),
-                            loc,
-                        ),
-                        SmtResult::Unsat
-                    );
-                    for (_, kind) in access_kinds {
-                        let Val::Struct(fields) = kind else { panic!("预期访存事件携带 left 与 right") };
-                        for (field, expected) in [(left_field, a), (right_field, r)] {
-                            match fields[&field] {
-                                Val::Bool(actual) => assert_eq!(actual, expected),
-                                Val::Symbolic(symbol) => assert_eq!(
-                                    solver.check_sat_with(&literal(symbol, !expected), loc),
-                                    SmtResult::Unsat
-                                ),
-                                _ => panic!("预期布尔访存属性"),
+                let events = solver.trace().to_vec();
+                let writes: Vec<_> = events
+                    .iter()
+                    .rev()
+                    .filter_map(|event| match event {
+                        Event::WriteReg(name, _, Val::Bits(bits)) if *name == post => Some(bits.lower_u64()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(writes, if failed { vec![9] } else { vec![9, expected_post] });
+                let encoder_reads: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        Event::ReadReg(name, _, Val::Symbolic(symbol)) if *name == encoder_reg => Some(*symbol),
+                        _ => None,
+                    })
+                    .collect();
+                let &[encoder_value] = encoder_reads.as_slice() else {
+                    panic!("预期仅保留当前编码的读寄存器事件")
+                };
+                let access_kinds: Vec<_> = events
+                    .iter()
+                    .rev()
+                    .filter_map(|event| match event {
+                        Event::ReadMem { read_kind, .. } => Some((false, (*read_kind).clone())),
+                        Event::WriteMem { write_kind, .. } => Some((true, (*write_kind).clone())),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    access_kinds.iter().map(|(write, _)| *write).collect::<Vec<_>>(),
+                    if failed { vec![] } else { vec![false, true] }
+                );
+                assert_eq!(
+                    solver.check_sat_with(
+                        &Exp::Neq(Box::new(Exp::Var(encoder_value)), Box::new(bits64(expected_read, 8))),
+                        loc,
+                    ),
+                    SmtResult::Unsat
+                );
+                for (_, kind) in access_kinds {
+                    let Val::Struct(fields) = kind else { panic!("预期访存事件携带 left 与 right") };
+                    for (field, expected) in [(left_field, a), (right_field, r)] {
+                        match fields[&field] {
+                            Val::Bool(actual) => assert_eq!(actual, expected),
+                            Val::Symbolic(symbol) => {
+                                assert_eq!(solver.check_sat_with(&literal(symbol, !expected), loc), SmtResult::Unsat)
                             }
+                            _ => panic!("预期布尔访存属性"),
                         }
                     }
-                    assert!(!std::mem::replace(&mut out.lock().unwrap()[index], true));
-                };
-                for (frame, point) in siblings {
-                    let sibling_solver = Solver::from_checkpoint(solver.context(), point);
-                    record(frame, sibling_solver);
                 }
-                record(frame, solver);
-            },
-        );
-        assert_eq!(*observations.lock().unwrap(), [true; 8]);
-    }
+                assert!(!std::mem::replace(&mut out.lock().unwrap()[index], true));
+            };
+            for (frame, point) in siblings {
+                let sibling_solver = Solver::from_checkpoint(solver.context(), point);
+                record(frame, sibling_solver);
+            }
+            record(frame, solver);
+        },
+    );
+    assert_eq!(*observations.lock().unwrap(), [true; 8]);
 }
 
 fn fixture_names(symtab: &mut Symtab) -> [Name; 6] {
@@ -330,45 +333,83 @@ fn unpack_must_restore_before_a_possible_global_register_write() {
 
 #[test]
 fn no_smt_keeps_structural_entry_sharing() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "isarch::exec::entry::tests::no_smt_entry_process", "--ignored"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+}
+
+#[test]
+#[ignore = "由 no_smt_keeps_structural_entry_sharing 启动隔离进程"]
+fn no_smt_entry_process() {
+    isla_lib::smt::configure_solver_options(isla_lib::smt::SolverOptions { no_smt: true, ..Default::default() });
     isla_lib::smt::configure_tastic(Tactic::Qfaufbv);
     let loc = SourceLoc::unknown();
     let mut symtab = Symtab::new();
-    let [execute, input, tag, left, right, _] = fixture_names(&mut symtab);
+    let [execute, input, temporary] = ["zentry", "zinput", "ztemporary"].map(|name| symtab.intern(name));
     let defs = [
-        Def::Val(execute, vec![Ty::Unit], Ty::Unit),
+        Def::Val(execute, vec![Ty::Bool], Ty::Bool),
         Def::Fn(
             execute,
             vec![input],
             vec![
-                Instr::Init(execute, Ty::Bits(8), IrExp::Call(Op::Bvnot, vec![IrExp::Bits(B64::new(0, 8))]), loc),
+                Instr::Init(temporary, Ty::Bool, IrExp::Call(Op::Not, vec![IrExp::Bool(true)]), loc),
                 Instr::Copy(Loc::Id(RETURN), IrExp::Id(input), loc),
                 Instr::End,
             ],
         ),
     ];
     let shared = state(symtab, &defs);
-    let mut config = Config::new();
-    config.solver_options.no_smt = true;
-    let ctx = Context::new(config);
+    let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
-    assert!(solver.no_smt());
-    let [left_var, right_var] = [(); 2].map(|()| solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, loc));
+    let selector = solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, loc);
+    let args = [Val::Symbolic(selector)];
     let base = checkpoint(&mut solver);
-    let instruction = fixture_value(tag, [(left, left_var), (right, right_var)]);
-    let encodings = [(false, 0x19), (true, 0xa4)]
+    let encodings = [false, true]
         .into_iter()
-        .map(|(a, word)| {
+        .map(|side| {
             let mut solver = Solver::from_checkpoint(&ctx, base.clone());
-            solver.assert(literal(left_var, a));
-            solver.assert(literal(right_var, false));
-            (Val::Bits(B64::new(word, 32)), checkpoint(&mut solver))
+            solver.assert(literal(selector, side));
+            (Val::Bits(B64::new(u64::from(side), 1)), checkpoint(&mut solver))
         })
         .collect();
-    let entries = plan(encodings, &base, execute, &[instruction], &shared, &TaskState::new());
-    assert_eq!(entries.len(), 1);
-    let group = entries[0].group.as_ref().unwrap();
-    assert_eq!(group.resume_at.as_ref(), [EntryResume { function: execute, pc: 2, callers: vec![] }]);
-    assert_eq!(group.members, [0, 1]);
+    let task = TaskState::new();
+    let planned = plan(encodings, &base, execute, &args, &shared, &task);
+    assert_eq!(planned.len(), 1);
+    let entry = &planned[0];
+    assert_eq!(entry.members(), [0, 1]);
+    assert_eq!(
+        entry.group.as_ref().unwrap().resume_at.as_ref(),
+        [EntryResume { function: execute, pc: 2, callers: vec![] }]
+    );
+    let (params, ty, body) = &shared.functions[&execute];
+    let frame = entry.with_frame(LocalFrame::new(execute, params, ty, Some(&args), body), 2);
+    let seen = Arc::new(Mutex::new(HashSet::new()));
+    start_multi(
+        1,
+        None,
+        vec![frame.task_with_checkpoint(TaskId::fresh(), &task, entry.checkpoint.clone())],
+        &shared,
+        Arc::clone(&seen),
+        &|_, _, result, _, mut solver, seen| {
+            let Ok((Run::Finished(value), frame)) = result else { panic!("预期 no_smt 返回布尔值") };
+            let signature = frame.path_signature();
+            let expected = match signature {
+                0xe220_a839_7b1d_cdaf => false,
+                0x910a_2dec_8902_5cc1 => true,
+                _ => panic!("未保留原编码路径签名"),
+            };
+            assert!(solver.no_smt());
+            let value = isla_lib::primop_util::smt_value(&value, loc).unwrap();
+            let (guard, value) = checkpoint(&mut solver).project_smt_suffix(&base, value).unwrap();
+            assert_eq!(guard, literal(selector, expected));
+            assert_eq!(value, Exp::Var(selector));
+            assert!(seen.lock().unwrap().insert(signature));
+        },
+    );
+    assert_eq!(*seen.lock().unwrap(), HashSet::from([0xe220_a839_7b1d_cdaf, 0x910a_2dec_8902_5cc1]));
 }
 
 #[test]
@@ -645,4 +686,294 @@ fn enum_fields_are_forwarded_through_local_call_results() {
         entries[0].group.as_ref().unwrap().resume_at.as_ref(),
         [EntryResume { function: root, pc: 3, callers: vec![] }]
     );
+}
+
+#[test]
+fn arbitrary_return_can_reach_a_deferred_consumer() {
+    use isla_lib::ir::{CURRENT_EXCEPTION, HAVE_EXCEPTION, THROW_LOCATION};
+
+    isla_lib::smt::configure_tastic(Tactic::Qfaufbv);
+    let loc = SourceLoc::unknown();
+    let mut symtab = Symtab::new();
+    let [root, input, helper, unused, outcome, register] =
+        ["zroot", "zinput", "zraise", "zunused", "zoutcome", "zregister"].map(|name| symtab.intern(name));
+    let defs = [
+        Def::Register(register, Ty::Bool, vec![]),
+        Def::Val(root, vec![Ty::Bool], Ty::Bool),
+        Def::Fn(
+            root,
+            vec![input],
+            vec![
+                Instr::Decl(outcome, Ty::Unit, loc),
+                Instr::Call(Loc::Id(outcome), false, helper, vec![IrExp::Id(input)], loc),
+                Instr::Jump(IrExp::Id(HAVE_EXCEPTION), 4, loc),
+                Instr::Exit(isla_lib::ir::ExitCause::MatchFailure, loc),
+                Instr::Copy(Loc::Id(HAVE_EXCEPTION), IrExp::Bool(false), loc),
+                Instr::Jump(IrExp::Id(input), 8, loc),
+                Instr::Copy(Loc::Id(register), IrExp::Bool(false), loc),
+                Instr::Goto(9),
+                Instr::Copy(Loc::Id(register), IrExp::Bool(true), loc),
+                Instr::Copy(Loc::Id(RETURN), IrExp::Id(register), loc),
+                Instr::End,
+            ],
+        ),
+        Def::Val(helper, vec![Ty::Bool], Ty::Unit),
+        Def::Fn(
+            helper,
+            vec![unused],
+            vec![
+                Instr::Copy(Loc::Id(CURRENT_EXCEPTION), IrExp::String("异常".into()), loc),
+                Instr::Copy(Loc::Id(THROW_LOCATION), IrExp::String("fixture.sail:1".into()), loc),
+                Instr::Copy(Loc::Id(HAVE_EXCEPTION), IrExp::Bool(true), loc),
+                Instr::Arbitrary,
+            ],
+        ),
+    ];
+    let shared = state(symtab, &defs);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let selector = solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, loc);
+    let base = checkpoint(&mut solver);
+    let encodings = [false, true]
+        .into_iter()
+        .map(|side| {
+            let mut solver = Solver::from_checkpoint(&ctx, base.clone());
+            solver.assert(literal(selector, side));
+            (Val::Bits(B64::new(u64::from(side), 1)), checkpoint(&mut solver))
+        })
+        .collect();
+    let task = TaskState::new();
+    let args = [Val::Symbolic(selector)];
+    let planned = plan(encodings, &base, root, &args, &shared, &task);
+    assert_eq!(planned.len(), 1);
+    let entry = &planned[0];
+    assert_eq!(entry.members(), [0, 1]);
+    assert_eq!(
+        entry.group.as_ref().unwrap().resume_at.as_ref(),
+        [EntryResume { function: root, pc: 5, callers: vec![] }]
+    );
+    let (params, ty, body) = &shared.functions[&root];
+    let mut initial = LocalFrame::new(root, params, ty, Some(&args), body);
+    initial.regs_mut().insert(register, false, UVal::Init(Val::Bool(false)));
+    let lets = [
+        (HAVE_EXCEPTION, UVal::Init(Val::Bool(false))),
+        (CURRENT_EXCEPTION, UVal::Init(Val::String(String::new()))),
+        (THROW_LOCATION, UVal::Init(Val::String(String::new()))),
+    ]
+    .into_iter()
+    .collect();
+    initial.add_lets(&lets);
+    let work = entry.with_frame(initial, 2).task_with_checkpoint(TaskId::fresh(), &task, entry.checkpoint.clone());
+    let seen = Arc::new(Mutex::new(HashSet::new()));
+    start_multi(1, None, vec![work], &shared, Arc::clone(&seen), &|_, _, result, _, mut solver, seen| {
+        let Ok((Run::Finished(Val::Bool(value)), frame)) = result else { panic!("预期异常处理后的布尔值") };
+        assert!(frame.get_exception().is_none());
+        assert_eq!(frame.path_signature(), if value { 0x910a_2dec_8902_5cc1 } else { 0xe220_a839_7b1d_cdaf });
+        assert_eq!(frame.regs().get_last_if_initialized(register), Some(&Val::Bool(value)));
+        let events = solver.trace().to_vec();
+        assert_eq!(
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::WriteReg(reg, _, Val::Bool(written)) if *reg == register => Some(*written),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [value]
+        );
+        let (guard, _) = checkpoint(&mut solver).project_smt_suffix(&base, Exp::Bool(true)).unwrap();
+        assert_eq!(
+            solver.check_sat_with(&Exp::Neq(Box::new(guard), Box::new(literal(selector, value))), loc),
+            SmtResult::Unsat
+        );
+        assert!(seen.lock().unwrap().insert(value));
+    });
+    assert_eq!(*seen.lock().unwrap(), HashSet::from([false, true]));
+}
+
+#[test]
+fn guard_projection_rejects_aliases_and_suffix_enum_sorts() {
+    isla_lib::smt::configure_tastic(Tactic::Qfaufbv);
+    use isla_lib::smt::{smtlib::Ty as SmtTy, EnumMember};
+    let loc = SourceLoc::unknown();
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let selector = solver.declare_const(SmtTy::Bool, loc);
+    let independent = solver.declare_const(SmtTy::Bool, loc);
+    let plain = checkpoint(&mut solver);
+    let first = solver.define_const(literal(selector, false), loc);
+    solver.define_const(literal(first, false), loc);
+    let aliased = checkpoint(&mut solver);
+    assert_eq!(
+        aliased.unconstrained_encoding_symbols(HashSet::from([selector, independent])),
+        HashSet::from([independent]),
+    );
+    for base_has_enum in [false, true] {
+        let mut solver = Solver::from_checkpoint(&ctx, plain.clone());
+        let enum_name = Name::from_u32(200);
+        if base_has_enum {
+            solver.get_enum(enum_name, 2);
+        }
+        let base = checkpoint(&mut solver);
+        let id = solver.get_enum(enum_name, 2);
+        let enum_a = Exp::Enum(id.first_member());
+        let enum_b = Exp::Enum(EnumMember { enum_id: id, member: 1 });
+        let choice = Exp::Ite(Box::new(Exp::Var(independent)), Box::new(enum_a.clone()), Box::new(enum_b));
+        solver.assert(Exp::Eq(Box::new(choice), Box::new(enum_a)));
+        let suffix = checkpoint(&mut solver);
+        assert_eq!(suffix.project_encoding_guard(&base).is_some(), base_has_enum);
+        assert_eq!(solver.check_sat_with(&literal(independent, false), loc), SmtResult::Unsat);
+    }
+}
+
+#[test]
+fn a_region_with_two_entry_boundaries_keeps_the_original_joins_and_signatures() {
+    isla_lib::smt::configure_tastic(Tactic::Qfaufbv);
+    let loc = SourceLoc::unknown();
+    let mut symtab = Symtab::new();
+    let [root, select, branch, register] = ["zroot", "zselect", "zbranch", "zregister"].map(|name| symtab.intern(name));
+    let defs = [
+        Def::Register(register, Ty::Bool, vec![]),
+        Def::Val(root, vec![Ty::Bool, Ty::Bool], Ty::Bool),
+        Def::Fn(
+            root,
+            vec![select, branch],
+            vec![
+                Instr::Copy(Loc::Id(register), IrExp::Bool(true), loc),
+                Instr::Jump(IrExp::Id(branch), 4, loc),
+                Instr::Copy(Loc::Id(RETURN), IrExp::Call(Op::Not, vec![IrExp::Id(select)]), loc),
+                Instr::Goto(5),
+                Instr::Copy(Loc::Id(RETURN), IrExp::Call(Op::Or, vec![IrExp::Id(select), IrExp::Bool(false)]), loc),
+                Instr::End,
+            ],
+        ),
+    ];
+    let shared = state(symtab, &defs);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let [selector, branch_flag] = [(); 2].map(|()| solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, loc));
+    let base = checkpoint(&mut solver);
+    let args = [Val::Symbolic(selector), Val::Symbolic(branch_flag)];
+    let encodings: Vec<_> = [false, true]
+        .into_iter()
+        .map(|side| {
+            let mut solver = Solver::from_checkpoint(&ctx, base.clone());
+            solver.assert(literal(selector, side));
+            (Val::Bits(B64::new(u64::from(side), 1)), checkpoint(&mut solver))
+        })
+        .collect();
+    let task = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let planned = plan(encodings.clone(), &base, root, &args, &shared, &task);
+    assert_eq!(planned.len(), 1);
+    assert_eq!(planned[0].group.as_ref().unwrap().resume_at.iter().map(|point| point.pc).collect::<Vec<_>>(), [2, 4]);
+    let run = |roots: Vec<Entry<B64>>| {
+        let (params, ret, body) = &shared.functions[&root];
+        let mut initial = LocalFrame::new(root, params, ret, Some(&args), body);
+        initial.regs_mut().insert(register, false, UVal::Init(Val::Bool(false)));
+        let tasks = roots
+            .into_iter()
+            .map(|entry| {
+                entry.with_frame(initial.clone(), 2).task_with_checkpoint(TaskId::fresh(), &task, entry.checkpoint)
+            })
+            .collect();
+        let collected = Arc::new(Mutex::new(HashMap::new()));
+        start_multi(1, None, tasks, &shared, Arc::clone(&collected), &|_, _, result, _, mut solver, out| {
+            let Ok((Run::Finished(value), frame)) = result else { panic!("预期布尔终态") };
+            assert_eq!(frame.regs().get_last_if_initialized(register), Some(&Val::Bool(true)));
+            assert_eq!(
+                solver
+                    .trace()
+                    .to_vec()
+                    .iter()
+                    .filter(|event| { matches!(event, Event::WriteReg(reg, _, Val::Bool(true)) if *reg == register) })
+                    .count(),
+                1
+            );
+            let (guard, result) = checkpoint(&mut solver)
+                .project_smt_suffix(&base, isla_lib::primop_util::smt_value(&value, loc).unwrap())
+                .unwrap();
+            assert!(out.lock().unwrap().insert(frame.path_signature(), (guard, result)).is_none());
+        });
+        Arc::try_unwrap(collected).unwrap().into_inner().unwrap()
+    };
+    let direct = run(entries(encodings));
+    let shared = run(planned);
+    assert_eq!(direct.len(), 2);
+    assert_eq!(direct.len(), shared.len());
+    for (signature, (guard, value)) in shared {
+        let (expected_guard, expected_value) = &direct[&signature];
+        let counterexample = Exp::Or(
+            Box::new(Exp::Neq(Box::new(guard.clone()), Box::new(expected_guard.clone()))),
+            Box::new(Exp::And(Box::new(guard), Box::new(Exp::Neq(Box::new(value), Box::new(expected_value.clone()))))),
+        );
+        assert_eq!(solver.check_sat_with(&counterexample, loc), SmtResult::Unsat);
+    }
+}
+
+#[test]
+#[ignore = "需要上层仓库的冻结 RV64 IR 与配置"]
+fn frozen_rv64_entry_groups() {
+    use crate::isarch::target::{Target, RV64};
+    use isla_lib::bitvector::b129::B129;
+    use isla_lib::config::ISAConfig;
+    use isla_lib::init::{initialize_architecture, Initialized};
+    use isla_lib::ir::AssertionMode;
+    use sha2::{Digest, Sha256};
+
+    isla_lib::smt::configure_tastic(Tactic::Qfaufbv);
+    let frozen = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../output/frozen-v3-atomic-20261202");
+    let ir = std::fs::read_to_string(frozen.join("rv64d.ir")).unwrap();
+    let mut symtab = Symtab::new();
+    let mut arch =
+        isla_lib::ir_parser::IrParser::new().parse(&mut symtab, isla_lib::ir_lexer::new_ir_lexer(&ir)).unwrap();
+    let types = IRTypeInfo::new(&arch);
+    let loaded =
+        ISAConfig::<B129>::from_file_with_merged(&mut Sha256::new(), frozen.join("load.toml"), None, &symtab, &types)
+            .unwrap();
+    let mut config = loaded.isa;
+    let mut target = RV64::default();
+    target.configure_model(&loaded.merged, &symtab, &types, &mut config.default_registers).unwrap();
+    target.initial_state = config.initial_state.clone();
+    target.pmp_symbolic = config.pmp.as_ref().is_some_and(|pmp| pmp.symbolic);
+    target.symbolic_csrs = config.symbolic_registers.clone();
+    isla_lib::ir::assertions_to_jumps(&mut arch);
+    let Initialized { regs, lets, shared_state } =
+        initialize_architecture(&mut arch, symtab, types, &config, AssertionMode::Optimistic, true);
+    let execute = shared_state.symtab.lookup("zexecute");
+    let task = TaskState::new().with_execution_limits(ExecutionLimits::for_symbolic_dag(
+        config.execution_limits.as_ref(),
+        &shared_state.symtab,
+    ));
+    for (name, raw, expected) in
+        [("zAMO", 164, 41), ("zLOAD", 7, 4), ("zLOADRES", 8, 2), ("zSTORECON", 8, 2), ("zSTORE", 4, 4)]
+    {
+        target.pre_state = crate::isarch::target::PreStateCtx::new();
+        target.model_bindings.clear();
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::new(&ctx);
+        let mut initial_regs = regs.clone();
+        target.setup_pre_state(&mut initial_regs, &lets, &shared_state, &mut solver, &HashMap::new()).unwrap();
+        target.apply_symbolic_csrs_to_registers(&mut initial_regs, &shared_state, &mut solver).unwrap();
+        target.initialize_execution(&mut initial_regs, &shared_state, &mut solver).unwrap();
+        initial_regs
+            .apply_constraints(
+                &shared_state.initial_constraints,
+                &lets,
+                &shared_state,
+                &mut solver,
+                SourceLoc::unknown(),
+            )
+            .unwrap();
+        let payload = super::super::symbolic_args_from_types(name, &shared_state, &mut solver).unwrap();
+        let args = [Val::Ctor(shared_state.symtab.lookup(name), Box::new(payload))];
+        let base = checkpoint(&mut solver);
+        let encodings =
+            super::super::encoding_paths(&args[0], &shared_state, &initial_regs, &lets, base.clone()).unwrap();
+        assert_eq!(encodings.len(), raw, "{name}");
+        let planned = plan(encodings, &base, execute, &args, &shared_state, &task);
+        assert_eq!(planned.len(), expected, "{name}");
+        let mut indices = planned.iter().flat_map(|entry| entry.members().iter().copied()).collect::<Vec<_>>();
+        indices.sort_unstable();
+        assert_eq!(indices, (0..raw).collect::<Vec<_>>(), "{name}");
+    }
 }

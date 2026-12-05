@@ -19,13 +19,14 @@ struct SharedGroup<B> {
 }
 
 pub(super) struct Entry<B> {
-    pub(super) index: usize,
+    index: usize,
     pub(super) checkpoint: Checkpoint<B>,
     group: Option<SharedGroup<B>>,
 }
 
 impl<B: BV> Entry<B> {
-    pub(super) fn members(&self) -> &[usize] {
+    #[cfg(test)]
+    fn members(&self) -> &[usize] {
         self.group.as_ref().map_or(std::slice::from_ref(&self.index), |group| &group.members)
     }
 

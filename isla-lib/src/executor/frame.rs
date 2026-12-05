@@ -641,10 +641,28 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         frame
     }
 
+    pub(super) fn has_shared_entries(&self) -> bool {
+        self.shared_encodings.is_some()
+    }
+
     pub(super) fn at_shared_entry_boundary(&self) -> bool {
         self.shared_encodings.as_ref().is_some_and(|group| {
             group.resume_at.iter().any(|point| {
                 point.function == self.function_name && point.pc == self.pc && point.callers == *self.backtrace
+            })
+        })
+    }
+
+    /// 对同层恢复点使用其指令位置，对更深的恢复点使用本层调用位置。
+    pub(super) fn contains_entry_boundary(&self, mut contains: impl FnMut(usize) -> bool) -> bool {
+        let depth = self.backtrace.len();
+        self.shared_encodings.as_ref().is_some_and(|group| {
+            group.resume_at.iter().any(|point| {
+                if !point.callers.starts_with(&self.backtrace) {
+                    return false;
+                }
+                let (function, pc) = point.callers.get(depth).copied().unwrap_or((point.function, point.pc));
+                function == self.function_name && contains(pc)
             })
         })
     }

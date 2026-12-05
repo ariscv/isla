@@ -3137,7 +3137,26 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                 Ok((Run::Finished(_) | Run::Exit, frame)) => frame.restore_entries(&mut solver),
                 Err((error, frame))
                     if frame.arm_error().is_some()
-                        || matches!(error, ExecError::AssertionFailure(..) | ExecError::MatchFailure(_)) =>
+                        || matches!(
+                            error,
+                            ExecError::Type(..)
+                                | ExecError::VariableNotFound(..)
+                                | ExecError::Unimplemented
+                                | ExecError::AssertionFailure(..)
+                                | ExecError::ReachableExecutionError { .. }
+                                | ExecError::NoFunction(..)
+                                | ExecError::Overflow
+                                | ExecError::NoSymbolicType
+                                | ExecError::Unreachable(_)
+                                | ExecError::Unmapped
+                                | ExecError::BadRead(_)
+                                | ExecError::BadWrite(_)
+                                | ExecError::NoElfEntry
+                                | ExecError::OutOfBounds(_)
+                                | ExecError::MatchFailure(_)
+                                | ExecError::InconsistentRegisterReset
+                                | ExecError::BadInterrupt(_)
+                        ) =>
                 {
                     frame.restore_entries(&mut solver)
                 }
@@ -3168,15 +3187,6 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         .into_iter()
         .map(|entry| {
             let id = TaskId::fresh();
-            log!(
-                log::SYM_EXEC,
-                &format!(
-                    "solve_state: {instruction_name} ENTRY_TASK task={} encoding={} members={:?}",
-                    id.as_usize(),
-                    entry.index,
-                    entry.members(),
-                )
-            );
             entry.with_frame(initial_frame.clone(), encoding_roots).task_with_checkpoint(
                 id,
                 &task_state,
@@ -4078,6 +4088,7 @@ mod tests {
         UnexplainedPoison,
         MixedModelExceptions,
         FilteredModelExceptionArm,
+        EntryError,
     }
 
     /// 内联 collector 夹具的译码器：原夹具只检查编码路径，这里补回环所需的
@@ -4210,6 +4221,16 @@ mod tests {
         normal_body.push(Instr::End);
         if matches!(mode, EncodingFixture::Assertion) {
             normal_body = vec![Instr::Exit(ExitCause::AssertionFailure, source)];
+        }
+        if matches!(mode, EncodingFixture::EntryError) {
+            use isla_lib::ir::Exp;
+            normal_body = vec![
+                Instr::Jump(Exp::Unwrap(requested, Box::new(Exp::Id(argument))), 3, source),
+                Instr::Copy(Loc::Id(RETURN), Exp::Bits(B64::new(0x13, 32)), source),
+                Instr::End,
+                Instr::Copy(Loc::Id(RETURN), Exp::Bits(B64::new(0x93, 32)), source),
+                Instr::End,
+            ];
         }
         let mut compressed_body = Vec::new();
         if matches!(mode, EncodingFixture::Compressed) {
@@ -4408,13 +4429,32 @@ mod tests {
                 Instr::Arbitrary,
             ]);
         }
+        let requested_payload = if matches!(mode, EncodingFixture::EntryError) {
+            use isla_lib::ir::Exp;
+            execute_body = vec![
+                execute_body[0].clone(),
+                Instr::Decl(bit, Ty::Bits(1), source),
+                Instr::PrimopBinary(
+                    Loc::Id(bit),
+                    isla_lib::primop::binary_primops::<B64>()["vector_access"],
+                    Exp::Bits(B64::new(0, 8)),
+                    Exp::I128(8),
+                    source,
+                ),
+                Instr::Call(Loc::Id(RETURN), false, retire, vec![Exp::Id(mstatus)], source),
+                Instr::End,
+            ];
+            Ty::Bool
+        } else {
+            Ty::Unit
+        };
         let mut defs = vec![
             Def::Register(mstatus, Ty::Bits(64), vec![]),
             Def::Union(
                 model_error,
                 vec![(internal, Ty::String), (reserved, Ty::String), (not_implemented, Ty::String)],
             ),
-            Def::Union(instruction, vec![(requested, Ty::Unit), (payload, Ty::Unit)]),
+            Def::Union(instruction, vec![(requested, requested_payload), (payload, Ty::Unit)]),
             Def::Union(result_type, vec![(retire, Ty::Bits(64)), (execute_as, Ty::Union(instruction))]),
             Def::Val(execute, vec![Ty::Union(instruction)], Ty::Union(result_type)),
             Def::Fn(execute, vec![argument], execute_body),
@@ -4524,6 +4564,14 @@ mod tests {
             return;
         }
         let execution = execution.unwrap();
+        if matches!(mode, EncodingFixture::EntryError) {
+            assert!(matches!(execution.error, Some(ExecError::OutOfBounds("vector_access"))));
+            assert_eq!(execution.summary.errors, 2);
+            let signatures: HashSet<_> =
+                execution.diagnostics.iter().map(|diagnostic| diagnostic["path-signature"].as_u64().unwrap()).collect();
+            assert_eq!(signatures, HashSet::from([0xe220_a839_7b1d_cdaf, 0x910a_2dec_8902_5cc1]));
+            return;
+        }
         let data = batch_json(&execution);
         if matches!(mode, EncodingFixture::FilteredModelExceptionArm) {
             assert!(execution.error.is_none());
@@ -4667,6 +4715,11 @@ mod tests {
             let signatures = cases.iter().map(|case| case["path-signature"].as_u64().unwrap()).collect::<HashSet<_>>();
             assert_eq!(signatures.len(), cases.len(), "独立编码入口必须拥有不同路径签名");
         }
+    }
+
+    #[test]
+    fn shared_entry_counts_every_deterministic_execution_error() {
+        check_encoding_fixture(EncodingFixture::EntryError);
     }
 
     #[test]

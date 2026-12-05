@@ -451,6 +451,7 @@ impl<B: BV> Checkpoint<B> {
         mut inputs: std::collections::HashSet<Sym>,
     ) -> std::collections::HashSet<Sym> {
         let mut needed = HashSet::default();
+        let mut aliased = HashSet::default();
         let mut free = std::collections::HashSet::new();
         if let Some(trace) = self.trace() {
             for (event, guard) in trace.events_with_guards_rev() {
@@ -461,12 +462,14 @@ impl<B: BV> Checkpoint<B> {
                     Event::Smt(Def::Assert(exp), ..) => exp.collect_variables(&mut needed),
                     Event::Smt(Def::DefineConst(symbol, exp), ..) => {
                         inputs.remove(symbol);
+                        // 入口可从其他绑定读取定义值。其依赖字段不能单独推迟，传递别名也必经过这里。
+                        exp.collect_variables(&mut aliased);
                         if needed.remove(symbol) {
                             exp.collect_variables(&mut needed);
                         }
                     }
                     Event::Smt(Def::DeclareConst(symbol, Ty::Bool | Ty::Enum(_) | Ty::BitVec(_)), ..) => {
-                        if inputs.remove(symbol) && !needed.contains(symbol) {
+                        if inputs.remove(symbol) && !needed.contains(symbol) && !aliased.contains(symbol) {
                             free.insert(*symbol);
                         }
                     }
@@ -485,7 +488,28 @@ impl<B: BV> Checkpoint<B> {
         if self.cycles != base.cycles {
             return None;
         }
-        self.project_suffix(base, Exp::Bool(true), true).map(|(guard, _)| guard)
+        let (guard, _) = self.project_suffix(base, Exp::Bool(true), true)?;
+        let mut required: std::collections::HashMap<_, usize> = std::collections::HashMap::new();
+        for part in guard.subexpressions() {
+            if let Exp::Enum(member) = part {
+                let max = required.entry(member.enum_id.to_name()).or_default();
+                *max = (*max).max(member.member);
+            }
+        }
+        if !required.is_empty() {
+            let trace = base.trace().as_ref()?;
+            for event in trace.events_rev() {
+                if let Event::Smt(Def::DefineEnum(name, size), ..) = event {
+                    if required.get(name).is_some_and(|member| member < size) {
+                        required.remove(name);
+                    }
+                    if required.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        required.is_empty().then_some(guard)
     }
 
     fn project_suffix(&self, base: &Self, output: Exp<Sym>, encoding: bool) -> Option<(Exp<Sym>, Exp<Sym>)> {
