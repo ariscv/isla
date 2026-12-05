@@ -126,7 +126,7 @@ impl<'ir, B: BV> Scan<'_, 'ir, B> {
                     Instr::Copy(..) => (),
                     Instr::PrimopUnary(_, f, ..) if primop::unary_effect(*f) == Some(Effect::Pure) => (),
                     Instr::PrimopBinary(_, f, ..) if primop::binary_effect(*f) == Some(Effect::Pure) => (),
-                    Instr::PrimopVariadic(_, f, ..) if primop::variadic_effect(*f) == Some(Effect::Pure) => (),
+                    Instr::PrimopVariadic(_, f, ..) if self.shared.variadic_effect(*f) == Some(Effect::Pure) => (),
                     Instr::Call(_, _, callee, args, ..)
                         if !self.shared.functions.contains_key(callee)
                             && self.shared.type_info.union_ctors.contains(callee)
@@ -311,7 +311,7 @@ pub(in crate::executor::region_merge) fn try_join<'ir, 'task, B: BV, S: ForkSink
 
     // 可携带的读取结果在读指令之后立即汇合，保留各次访问的宽度和守卫。
     if matches!(&frame.instrs[pc], Instr::PrimopVariadic(_, f, ..)
-        if primop::variadic_effect(*f) == Some(Effect::ReadsMemory))
+        if shared.variadic_effect(*f) == Some(Effect::ReadsMemory))
         && arms.iter().flatten().all(|part| {
             matches!(part.vars().get(&dest),
             Some(UVal::Init(value)) if crate::primop_util::guarded_bits::is_bits(value, solver))
@@ -354,7 +354,6 @@ pub(in crate::executor::region_merge) fn try_join<'ir, 'task, B: BV, S: ForkSink
     execution.verified_prefix = None;
     if join.depth < source_depth && frame.region_execution.is_none() {
         execution.catch_return = Some(fresh_call_scope());
-        execution.write_depth = join.depth;
     }
 
     let tx = solver.start_transaction();

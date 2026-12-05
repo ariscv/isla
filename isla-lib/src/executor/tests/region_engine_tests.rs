@@ -187,7 +187,7 @@ pub(super) fn check_symmetric_top_merge(mut limits: ExecutionLimits) {
 }
 
 #[test]
-fn incompatible_root_two_arrivals_keep_the_completed_child() {
+fn continued_root_keeps_the_completed_child_and_its_events() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
@@ -237,8 +237,8 @@ fn incompatible_root_two_arrivals_keep_the_completed_child() {
         limits.merge_concrete_values = false;
         limits.merge_strategy = strategy;
         let merged = paths_with_state(program, &shared, 2, limits, crate::memory::Memory::new(), |_| ());
-        assert_eq!(equivalent_paths(&plain, &merged, 2, true), (3, 2));
-        assert_eq!(calls.load(Ordering::Relaxed), 1, "两个不兼容组应保留已完成子区域的状态");
+        assert_eq!(equivalent_paths(&plain, &merged, 2, true), (3, 1));
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "续行汇合应保留已完成子区域的状态");
         let child = merged
             .iter()
             .find(|path| path.records.iter().any(|record| record.branch_pc == 8))

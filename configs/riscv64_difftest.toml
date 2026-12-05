@@ -1,6 +1,7 @@
 # This is a config for Sail RISC-V in 64-bit mode
 
 pc = "PC"
+model_primops = ["riscv_vector"]
 
 zero_announce_exit = true
 

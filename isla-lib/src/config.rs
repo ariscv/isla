@@ -220,43 +220,6 @@ pub struct PageTableConfig {
     pub protected_ranges: Option<Vec<ProtectedRange>>,
 }
 
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PmpMode {
-    Tor,
-    Na4,
-    Napot,
-}
-
-impl FromStr for PmpMode {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "tor" => Ok(PmpMode::Tor),
-            "na4" => Ok(PmpMode::Na4),
-            "napot" => Ok(PmpMode::Napot),
-            _ => Err(format!("Unknown PMP mode {}", s)),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct PmpRule {
-    pub index: u32,
-    pub mode: PmpMode,
-    pub base: u64,
-    pub size: Option<u64>,
-    pub permissions: String,
-    pub locked: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct PmpConfig {
-    pub rules: Vec<PmpRule>,
-    pub symbolic: bool,
-}
-
 /// `derive_bit` 派生位约束。声明"target 位 ⇔ OR(每组组内全 1)"的
 /// **双向等价**（不是单向蕴含）：任一组全 1 则 target 位必为 1；target 位为 1
 /// 则必有某组全 1。用于架构只读镜像位——如 mstatus.SD ⇔ FS=Dirty(11) ∨
@@ -742,121 +705,6 @@ fn get_page_table_config(config: &Value) -> Result<Option<PageTableConfig>, Stri
     Ok(Some(PageTableConfig { mode, preset, base, page_size, offset, protected_ranges }))
 }
 
-// The current RISC-V IR snapshots expose PMP register families as `zpmpcfg_n` and `zpmpaddr_n`
-// in the IR, with concrete architectural names `pmpcfg0`..`pmpcfg15` and `pmpaddr0`..`pmpaddr63`.
-// Use the concrete names when looking up symbols, and note the family form for the generated IR.
-fn get_pmp_config(config: &Value) -> Result<Option<PmpConfig>, String> {
-    let Some(pmp_config) = config.get("pmp") else { return Ok(None) };
-    let Some(pmp_config) = pmp_config.as_table() else {
-        return Err("pmp should be a table".to_string());
-    };
-
-    allowed_table_keys(pmp_config, "[pmp]", &["symbolic", "rules"])?;
-
-    let symbolic = match pmp_config.get("symbolic") {
-        Some(Value::Boolean(b)) => *b,
-        Some(_) => return Err("pmp.symbolic should be a boolean".to_string()),
-        None => false,
-    };
-
-    let rules = match pmp_config.get("rules") {
-        None => Vec::new(),
-        Some(value) => {
-            let Some(rules) = value.as_array() else {
-                return Err("pmp.rules should be an array of tables".to_string());
-            };
-
-            rules
-                .iter()
-                .map(|rule| {
-                    let Some(rule) = rule.as_table() else {
-                        return Err("pmp.rules should be an array of tables".to_string());
-                    };
-
-                    allowed_table_keys(
-                        rule,
-                        "[[pmp.rules]]",
-                        &["index", "mode", "base", "size", "permissions", "locked"],
-                    )?;
-
-                    let index = rule
-                        .get("index")
-                        .and_then(Value::as_integer)
-                        .ok_or_else(|| "pmp.rules.index should be an integer".to_string())
-                        .and_then(|i| {
-                            u32::try_from(i).map_err(|e| format!("failed to parse integer in pmp.rules.index: {}", e))
-                        })?;
-                    if index >= 64 {
-                        return Err(format!("pmp.rules.index must be < 64, got {}", index));
-                    }
-                    let mode = rule
-                        .get("mode")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| "pmp.rules.mode should be a string".to_string())?
-                        .parse::<PmpMode>()?;
-                    let base = rule
-                        .get("base")
-                        .ok_or_else(|| format!("No pmp.rules.base found for index {}", index))
-                        .and_then(|value| parse_u64_value(value, &format!("pmp.rules[{}].base", index)))?;
-                    let size = match rule.get("size") {
-                        Some(value) => Some(parse_u64_value(value, &format!("pmp.rules[{}].size", index))?),
-                        None => None,
-                    };
-                    if matches!(mode, PmpMode::Napot) && size.is_none() {
-                        return Err(format!("pmp.rules[{}].size is required for napot mode", index));
-                    }
-                    if matches!(mode, PmpMode::Napot) {
-                        if let Some(size) = size {
-                            if size < 8 {
-                                return Err(format!("pmp.rules[{}].size must be >= 8 for NAPOT, got {}", index, size));
-                            }
-                            if !size.is_power_of_two() {
-                                return Err(format!(
-                                    "pmp.rules[{}].size must be a power of 2 for NAPOT, got {}",
-                                    index, size
-                                ));
-                            }
-                            if base % size != 0 {
-                                return Err(format!(
-                                    "pmp.rules[{}].base 0x{:x} must be aligned to size 0x{:x}",
-                                    index, base, size
-                                ));
-                            }
-                        }
-                    }
-                    let permissions = rule
-                        .get("permissions")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| "pmp.rules.permissions should be a string".to_string())?
-                        .to_string();
-                    if permissions.contains('w') && !permissions.contains('r') {
-                        return Err(format!(
-                            "pmp.rules[{}].permissions 'w' requires 'r' (W=1,R=0 is reserved in RISC-V)",
-                            index
-                        ));
-                    }
-                    let locked = match rule.get("locked") {
-                        Some(Value::Boolean(b)) => *b,
-                        Some(_) => return Err("pmp.rules.locked should be a boolean".to_string()),
-                        None => false,
-                    };
-
-                    Ok(PmpRule { index, mode, base, size, permissions, locked })
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        }
-    };
-
-    Ok(Some(PmpConfig { rules, symbolic }))
-}
-
-fn get_clint_enabled(config: &Value) -> Result<Option<bool>, String> {
-    match config.get("clint_enabled") {
-        Some(value) => value.as_bool().map(Some).ok_or_else(|| "clint_enabled should be a boolean".to_string()),
-        None => Ok(None),
-    }
-}
-
 /// 解析 `[symbolic_registers]`。每个键是寄存器名（须存在于 symtab，
 /// 否则硬失败——静默跳过会让用户误以为已符号化）；值二选一：
 ///
@@ -872,9 +720,8 @@ fn get_clint_enabled(config: &Value) -> Result<Option<bool>, String> {
 /// derive_bit = { bit = 63, groups = [[14, 13], [10, 9], [16, 15]] }  # SD 派生
 /// ```
 ///
-/// 与 `[registers.defaults]` 同名冲突（含 PMP 规则注入的 pmpcfg/pmpaddr，
-/// 那部分由 isarch_main 在注入后复查）在本函数按解析期已知的 defaults
-/// 硬失败；PMP 注入晚于解析，其冲突由调用方兜底。
+/// 与解析期已知的 `[registers.defaults]` 同名时拒绝配置。
+/// 调用方在注入目标专属默认值后再检查其引入的冲突。
 fn get_symbolic_registers<B: BV>(
     config: &Value,
     symtab: &Symtab,
@@ -1564,22 +1411,22 @@ where
     }
 }
 
-fn get_in_program_order(config: &Value, symtab: &Symtab) -> Result<HashSet<Name>, String> {
+fn configured_event_names(config: &Value, symtab: &Symtab, kind: &str) -> Result<HashSet<Name>, String> {
     let mut events = HashSet::new();
 
-    let Some(in_po) = config.get("in_program_order") else { return Ok(events) };
+    let Some(configured) = config.get(kind) else { return Ok(events) };
 
-    let Some(event_names) = in_po.as_array() else {
-        return Err("in_program_order should be an array in configuration".to_string());
+    let Some(event_names) = configured.as_array() else {
+        return Err(format!("{kind} 必须是事件名称数组"));
     };
 
     for event_name in event_names {
         let Some(s) = event_name.as_str() else {
-            return Err("in_program_order should contain strings in configuration".to_string());
+            return Err(format!("{kind} 的事件名称必须是字符串"));
         };
 
         let Some(name) = symtab.get(&zencode::encode(s)) else {
-            return Err(format!("{} is not a known event name for in_program_order in configuration", s));
+            return Err(format!("{kind} 引用了模型中不存在的事件 {s}"));
         };
 
         events.insert(name);
@@ -1658,6 +1505,10 @@ pub struct ExecutionLimitsConfig {
 pub struct MergeEnumerationConfig {
     pub enabled: bool,
     pub mode: MergeEnumerationMode,
+    /// 初始 corpus 入口专用：使用按规范前缀提前停止的有界 DFS。
+    ///
+    /// 通用枚举始终保留并行分区路径；不能从其他额度字段隐式推断此选项。
+    pub bounded_class_dfs: bool,
     pub class_cap: Option<usize>,
     pub path_cap: Option<usize>,
     pub sample_stride: usize,
@@ -1696,6 +1547,7 @@ impl Default for MergeEnumerationConfig {
         Self {
             enabled: false,
             mode: MergeEnumerationMode::Samples,
+            bounded_class_dfs: false,
             class_cap: None,
             path_cap: None,
             sample_stride: 1,
@@ -2145,9 +1997,6 @@ fn get_initial_state(config: &Value) -> Result<Vec<InitialRegisterConfig>, Strin
     let table = section.as_table().ok_or("initial_state 必须是表")?;
     let mut entries = Vec::new();
     for (name, entry) in table {
-        if name == "x0" || name == "PC" {
-            return Err(format!("initial_state.{} 不支持覆盖恒零寄存器或执行入口 PC", name));
-        }
         let mut parsed = Vec::new();
         if let Some(pattern) = entry.as_str().and_then(|text| text.strip_prefix("0b")) {
             // 位模式从右向左对应 bit 0、bit 1……；未写出的高位继续符号化。
@@ -2244,6 +2093,10 @@ pub struct ISAConfig<B> {
     pub translation_function: Option<Name>,
     /// The abstract events that should be included in program order
     pub in_program_order: HashSet<Name>,
+    /// 由模型配置声明的系统寄存器写入抽象事件。
+    pub system_register_write_events: HashSet<Name>,
+    /// 由调用方显式提供的模型原语实现。
+    pub model_primops: HashMap<String, crate::primop::ModelPrimop<B>>,
     /// The default size (in bytes) for memory accesses in litmus tests
     pub default_sizeof: u32,
     /// Exit if sail_instr_announce is called with a zero bitvector
@@ -2252,16 +2105,12 @@ pub struct ISAConfig<B> {
     pub memory_regions: Option<Vec<MemoryRegionConfig>>,
     /// Optional page table configuration
     pub page_table_config: Option<PageTableConfig>,
-    /// Optional PMP configuration
-    pub pmp: Option<PmpConfig>,
     /// `[symbolic_registers]` 声明的 CSR 符号化条目（solver 期注入）
     pub symbolic_registers: Vec<SymbolicRegisterConfig>,
     /// P1：`[[value_hints]]` 声明的值域 signposting 条目（solve-state 批调度）
     pub value_hints: Vec<ValueHintConfig>,
     /// P2 编码维度预分片：`[[encoding_slices]]` 声明（见 EncodingSliceConfig）
     pub encoding_slices: Vec<EncodingSliceConfig>,
-    /// Optional CLINT enable flag
-    pub clint_enabled: Option<bool>,
     /// solve-state 的 execution-limit TOML 覆盖；未配置时由调用方使用代码默认值。
     pub execution_limits: Option<ExecutionLimitsConfig>,
     pub initial_state: Vec<InitialRegisterConfig>,
@@ -2302,10 +2151,14 @@ impl<B: BV> ISAConfig<B> {
         let symbolic_registers = get_symbolic_registers(&config, symtab, &default_registers)?;
         let value_hints = get_value_hints(&config)?.unwrap_or_default();
         let encoding_slices = get_encoding_slices(&config)?.unwrap_or_default();
-        let pmp = get_pmp_config(&config)?;
+        let pc = get_program_counter(&config, symtab)?;
+        let initial_state = get_initial_state(&config)?;
+        if let Some(entry) = initial_state.iter().find(|entry| symtab.get(&zencode::encode(&entry.name)) == Some(pc)) {
+            return Err(format!("initial_state.{} 不支持覆盖执行入口程序计数器", entry.name));
+        }
 
         Ok(ISAConfig {
-            pc: get_program_counter(&config, symtab)?,
+            pc,
             register_event_sets: get_register_event_sets(&config, symtab)?,
             assembler: toolchain.assembler,
             objdump: toolchain.objdump,
@@ -2338,18 +2191,18 @@ impl<B: BV> ISAConfig<B> {
             probe_functions: HashSet::new(),
             trace_functions,
             translation_function,
-            in_program_order: get_in_program_order(&config, symtab)?,
+            in_program_order: configured_event_names(&config, symtab, "in_program_order")?,
+            system_register_write_events: configured_event_names(&config, symtab, "system_register_write_events")?,
+            model_primops: HashMap::new(),
             default_sizeof: get_default_sizeof(&config)?,
             zero_announce_exit: get_zero_announce_exit(&config)?,
             memory_regions: get_memory_regions(&config)?,
             page_table_config: get_page_table_config(&config)?,
-            pmp,
             symbolic_registers,
             value_hints,
             encoding_slices,
-            clint_enabled: get_clint_enabled(&config)?,
             execution_limits: get_execution_limits_config(&config)?,
-            initial_state: get_initial_state(&config)?,
+            initial_state,
         })
     }
 
@@ -2592,7 +2445,7 @@ r0 = "0x0000000000000000"
         assert!(region.prune_constant_branches && region.prefix_compact && region.loop_fold_shapes);
         assert!(region.width_closed_continuation);
         assert!(region.partial_commit_prefix && region.partial_commit_retry_operand && region.partial_commit_control);
-        assert!(region.partial_commit_structure && region.partial_commit_state_effect);
+        assert!(region.partial_commit_structure);
         assert!(region.partial_commit_finite_domain && region.partial_commit_deferred_mode);
         assert!(region.partial_commit_unknown_z3 && region.partial_commit_z3_timeout);
         assert!(region.partial_commit_z3_resource_exhausted);
@@ -2922,7 +2775,6 @@ end_column = 0
         assert!(RegionOptions::default().partial_commit_retry_operand);
         assert!(RegionOptions::default().partial_commit_prefix);
         assert!(RegionOptions::default().partial_commit_structure);
-        assert!(RegionOptions::default().partial_commit_state_effect);
         assert!(RegionOptions::default().partial_commit_control);
         let retry = merge_config("[execution_limits.path_merge]\npartial_commit_retry_operand=false").unwrap();
         assert!(!RegionOptions::from_config(&retry).partial_commit_retry_operand);
@@ -3066,7 +2918,6 @@ obligation_dump_dir = "obligations"
                 partial_commit_retry_operand: true,
                 partial_commit_prefix: true,
                 partial_commit_structure: true,
-                partial_commit_state_effect: true,
                 partial_commit_control: true,
                 lazy_z3_scope: true,
                 witness_eval: true,
@@ -4355,11 +4206,29 @@ mod initial_state_tests {
     use super::*;
 
     #[test]
+    fn classifies_abstract_events_by_declared_kind() {
+        type B = crate::bitvector::b64::B64;
+        let mut symtab = Symtab::new();
+        let write = symtab.intern("zrenamed_state_write");
+        let other = symtab.intern("zother_effect");
+        let value = "system_register_write_events = ['renamed_state_write']".parse().unwrap();
+        let names = configured_event_names(&value, &symtab, "system_register_write_events").unwrap();
+        let event =
+            |name| crate::smt::Event::<B>::Abstract { name, primitive: true, args: vec![], return_value: Val::Unit };
+        assert_eq!(names, HashSet::from([write]));
+        assert!(event(write).is_named_abstract_event(&names));
+        assert!(!event(other).is_named_abstract_event(&names));
+        assert!(!event(write).is_named_abstract_event(&HashSet::new()));
+    }
+
+    #[test]
     fn initial_constraints_default_empty_and_independent_from_reset() {
         let mut symtab = Symtab::new();
+        let pc = symtab.intern("zcontrol_pointer");
         symtab.intern("zPC");
+        symtab.intern("zx0");
         let types = IRTypeInfo::new::<crate::bitvector::b64::B64>(&[]);
-        let base = r#"pc = "PC"
+        let base = r#"pc = "control_pointer"
 assembler = "as"
 objdump = "objdump"
 nm = "nm"
@@ -4380,6 +4249,24 @@ stride = "16"
 "#;
         let empty = ISAConfig::<crate::bitvector::b64::B64>::parse(base, None, &symtab, &types).unwrap();
         assert!(empty.initial_constraints.is_empty());
+        assert_eq!(empty.pc, pc);
+        let parse = |initial| {
+            ISAConfig::<crate::bitvector::b64::B64>::parse(
+                &format!("{base}\n[initial_state]\n{initial}"),
+                None,
+                &symtab,
+                &types,
+            )
+        };
+        let entries = parse("PC = 7\nx0 = 11").unwrap().initial_state;
+        assert_eq!(entries[0].name, "PC");
+        assert_eq!(entries[0].fields, vec![(None, Some(7))]);
+        assert_eq!(entries[1].name, "x0");
+        assert_eq!(entries[1].fields, vec![(None, Some(11))]);
+        assert_eq!(
+            parse("control_pointer = 9").err().unwrap(),
+            "initial_state.control_pointer 不支持覆盖执行入口程序计数器"
+        );
         let config = ISAConfig::<crate::bitvector::b64::B64>::parse(
             &format!("{base}\n[constraints]\ninitial = [\"false\"]\nreset = [\"true\"]"),
             None,

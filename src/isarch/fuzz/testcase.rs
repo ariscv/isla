@@ -73,6 +73,7 @@ pub struct Generated {
     pub registers: BTreeMap<String, u64>,
     pub satp: u64,
     pub(super) menvcfg: u64,
+    pmp_entries: Vec<sample::PmpEntry>,
     pub status: u64,
     pub instruction: Instruction,
     pub expected: Expected,
@@ -81,6 +82,34 @@ pub struct Generated {
     pub(super) pte_levels: Vec<usize>,
     pub assembly: String,
     pub linker: String,
+}
+
+fn pmp_setup(entries: &[sample::PmpEntry]) -> String {
+    let mut setup = String::new();
+    for group in 0..(entries.len() + 7) / 8 {
+        writeln!(setup, "    li t0, 0x0\n    csrw pmpcfg{}, t0", group * 2).unwrap();
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        writeln!(setup, "    li t0, {:#x}\n    csrw pmpaddr{index}, t0", entry.address).unwrap();
+    }
+    for (group, entries) in entries.chunks(8).enumerate() {
+        let value = entries
+            .iter()
+            .enumerate()
+            .fold(0u64, |value, (index, entry)| value | (u64::from(entry.cfg) << (index * 8)));
+        if value != 0 {
+            writeln!(setup, "    li t0, {value:#x}\n    csrw pmpcfg{}, t0", group * 2).unwrap();
+        }
+    }
+    setup
+}
+
+fn pmp_clear(entries: &[sample::PmpEntry]) -> String {
+    let mut clear = String::new();
+    for group in 0..entries.len().div_ceil(8) {
+        writeln!(clear, "    li t0, 0x0\n    csrw pmpcfg{}, t0", group * 2).unwrap();
+    }
+    clear
 }
 
 #[derive(Debug, Serialize)]
@@ -127,6 +156,8 @@ pub(super) fn generate_for_difftest(
     mode: EntryMode,
 ) -> Result<Generated, GenerateError> {
     let mut generated = sample::prepare(sample, platform, mode)?;
+    let pmp_setup = pmp_setup(&generated.pmp_entries);
+    let pmp_clear = pmp_clear(&generated.pmp_entries);
     let mut entry = format!(
         "    li t0, {:#x}\n    csrw 0x30a, t0\n    li t0, {:#x}\n    csrw satp, t0\n    sfence.vma x0, x0\n    li t0, {:#x}\n    csrw mscratch, t0\n",
         generated.menvcfg, generated.satp, generated.status
@@ -198,6 +229,8 @@ pub(super) fn generate_for_difftest(
     data.push_str("initial_memory_end:\n");
     let mut assembly = include_str!("testcase/program.S").to_owned();
     for (name, value) in [
+        ("pmp_setup", pmp_setup),
+        ("pmp_clear", pmp_clear),
         ("entry_setup", entry),
         ("register_setup", register_setup),
         ("payload", payload),
@@ -208,7 +241,8 @@ pub(super) fn generate_for_difftest(
     ] {
         // 空的 result_check 不额外占行，保证固定检查及出口与旧汇编一致。
         let placeholder = format!("{{{{{name}}}}}\n");
-        assert_eq!(assembly.matches(&placeholder).count(), 1, "汇编骨架占位符必须唯一");
+        let expected_count = usize::from(name == "pmp_clear") + 1;
+        assert_eq!(assembly.matches(&placeholder).count(), expected_count, "汇编骨架占位符数量不正确");
         assembly = assembly.replace(&placeholder, &value);
     }
     assert!(!assembly.contains("{{"), "汇编骨架仍有未替换占位符");

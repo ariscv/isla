@@ -1,5 +1,6 @@
-//! RISC-V 平台配置及 PMA 的模型生命周期；不在通用层解释 Sail 字段。
+//! RISC-V 平台配置及 PMA 的模型生命周期。
 use super::pma::{self, PmaRegionConfig, PmaSize};
+use super::{pmp, PmpConfig, RISCV};
 use isla_lib::bitvector::BV;
 use isla_lib::ir::{IRTypeInfo, Name, SharedState, Symtab, Val};
 use isla_lib::register::RegisterBindings;
@@ -9,6 +10,8 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Default)]
 pub struct RiscvPlatformConfig {
     pub pma_regions: Option<Vec<PmaRegionConfig>>,
+    pub(super) pmp: Option<PmpConfig>,
+    pub(super) clint_enabled: Option<bool>,
 }
 
 impl RiscvPlatformConfig {
@@ -23,15 +26,23 @@ impl RiscvPlatformConfig {
                 .ok_or("sys_reservation_set_size 须为 1..4096 的二次幂，写作 '<大小> : %i64'")?;
             assert!(size > 0, "二次幂集合大小必须非零");
         }
-        Ok(Self { pma_regions: pma::get_pma_regions(merged)? })
+        Ok(Self {
+            pma_regions: pma::get_pma_regions(merged)?,
+            pmp: pmp::get_pmp_config(merged)?,
+            clint_enabled: pmp::get_clint_enabled(merged)?,
+        })
     }
 
     pub(super) fn configure_model<B: BV>(
         &self,
+        target: &dyn RISCV<B>,
         symtab: &Symtab,
         type_info: &IRTypeInfo,
         defaults: &mut HashMap<Name, Val<B>>,
     ) -> Result<(), String> {
+        if let Some(pmp) = self.pmp.as_ref().filter(|pmp| !pmp.symbolic) {
+            target.apply_pmp_rules_to_config(pmp, symtab, defaults)?;
+        }
         if let Some(regions) = &self.pma_regions {
             if !regions.iter().any(|region| matches!(region.size, PmaSize::Symbolic { .. })) {
                 pma::apply_pma_regions_to_config(regions, symtab, type_info, defaults)?;

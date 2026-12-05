@@ -76,10 +76,7 @@ fn loop_record_retention_counts_nested_early_returns() {
                 program.clone(),
                 &shared,
                 6,
-                ExecutionLimits::default()
-                    .with_path_merging(merge)
-                    .with_region_loop_analysis(true)
-                    .with_region_global_state(true),
+                ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
                 128,
                 crate::memory::Memory::new(),
                 |frame| {

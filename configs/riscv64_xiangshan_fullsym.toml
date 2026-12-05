@@ -2,6 +2,7 @@
 # 扩展相关字段保持符号；单条 clause 可通过 includes 加载本文件后覆盖。
 # PMP/PMA 参数使用当前 IR 的真实入口名，详见 fullsym-base-config.md。
 pc = "PC"
+model_primops = ["riscv_vector"]
 zero_announce_exit = true
 default_sizeof = 4
 in_program_order = ["sail_barrier"]

@@ -41,6 +41,9 @@ impl Target<B64> for TestTarget {
             &[InstructionCodec { width: 32, encoder: "zEncodePacket", decoder: "zDecodePacket" }];
         CODECS
     }
+    fn execution_function(&self, symtab: &Symtab) -> Option<Name> {
+        symtab.get("zRunPacket")
+    }
     fn encoding_slice_layout(&self, clause: &str) -> Option<EncodingLayout> {
         const FIELDS: &[EncodingField] = &[
             EncodingField { name: "lane", kind: EncodingFieldKind::Bits(2), values: Some(&[1, 3]), default: None },
@@ -80,7 +83,7 @@ fn 共享规划只使用目标声明的字段和寄存器() {
     let mode_b = symtab.intern("zModeB");
     let encoder = symtab.intern("zEncodePacket");
     let decoder = symtab.intern("zDecodePacket");
-    let execute = symtab.intern("zexecute");
+    let execute = symtab.intern("zRunPacket");
     let assembly = symtab.intern("zassembly_forwards");
     let result = symtab.intern("zExecutionResult");
     let retire = symtab.intern("zRetire_Success");

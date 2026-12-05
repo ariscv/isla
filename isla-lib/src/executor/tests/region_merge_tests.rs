@@ -605,6 +605,7 @@ fn check_group_register_reads(repeated: bool, omit_one: bool) {
         limits.merge_strategy = strategy;
         // 本夹具要把四个不同字符串保持成四组，逐组检查读事件；缺省的具体值合并会把它们并成一条。
         limits.merge_concrete_values = false;
+        limits.max_region_fragments = Some(8);
         let grouped = run(limits);
         assert_eq!(equivalent_paths(&ordinary, &grouped, 2, true), (4, 4), "{strategy:?}");
         assert!(grouped.iter().all(|path| !path.records.is_empty()), "{strategy:?}");
@@ -735,7 +736,7 @@ fn region_merge_declared_union_constructors_are_pure() {
                 }
                 body.push(Instr::End);
                 shared.functions.get_mut(&function).unwrap().2 = Box::leak(body.into_boxed_slice());
-                let summaries = region_summary::function_effect_summaries(&shared, false);
+                let summaries = region_summary::function_effect_summaries(&shared);
                 assert_eq!(summaries[&function].effect, primop::Effect::Pure);
                 assert!(summaries[&function].rejection.is_none());
                 program.push(Instr::Call(Loc::Id(RETURN), false, function, vec![input(1)], info()));
@@ -757,7 +758,7 @@ fn region_merge_undeclared_call_rejected_only_when_reached() {
     let function = helper(&mut shared);
     let call = Instr::Call(Loc::Id(RETURN), false, unknown, vec![Exp::Unit], info());
     shared.functions.get_mut(&function).unwrap().2 = Box::leak(vec![call.clone(), Instr::End].into_boxed_slice());
-    let summaries = region_summary::function_effect_summaries(&shared, false);
+    let summaries = region_summary::function_effect_summaries(&shared);
     assert_eq!(summaries[&function].effect, primop::Effect::Unknown);
     for instr in [call, Instr::Call(Loc::Id(RETURN), false, function, vec![Exp::Bool(true)], info())] {
         assert!(region_summary::instruction_effect(TOP_LEVEL_LET, 0, &instr, &shared, &summaries, false).is_none());
@@ -815,7 +816,7 @@ fn region_merge_list_construction_and_pattern_matching() {
             Instr::End,
         ]);
         shared.functions.get_mut(&function).unwrap().2 = Box::leak(body.into_boxed_slice());
-        let summaries = region_summary::function_effect_summaries(&shared, false);
+        let summaries = region_summary::function_effect_summaries(&shared);
         assert_eq!(summaries[&function].effect, primop::Effect::Pure);
         assert!(summaries[&function].rejection.is_none());
         shared.function_regions.lock().unwrap().clear();
@@ -1072,9 +1073,10 @@ pub(super) fn check_direct_memory_effect_rejection() {
     let context = Context::new(Config::new());
     let mut solver = Solver::new(&context);
     let condition = solver.declare_const(smtlib::Ty::Bool, info());
-    frame
-        .memory_mut()
-        .add_region(crate::memory::Region::Constrained(0..1, Arc::new(|_| panic!("重叠检查不得读取不透明区"))));
+    frame.memory_mut().add_region(crate::memory::Region::Custom(
+        0..1,
+        Box::new(super::region_memory_write_tests::CountingDevice(Arc::new(AtomicUsize::new(0)))),
+    ));
     let limits = ExecutionLimits::default().with_path_merging(true);
     let state = TaskState::new().with_execution_limits(limits);
     let queue = Worker::new_lifo();
@@ -1106,7 +1108,7 @@ pub(super) fn check_direct_memory_effect_rejection() {
     assert_eq!(report["negative_cache_hits"], 0, "直接效应必须在每次执行到该指令时检查");
     assert!(state.region_negative_cache.lock().unwrap().is_empty());
     let detail = shared.execution_stats.arm_unsupported_json(&shared.symtab);
-    assert_eq!(detail["top"][0]["reason"], "SpeculativeRejectReason::StateEffect");
+    assert_eq!(detail["top"][0]["reason"], "SpeculativeRejectReason::HostIo");
     assert_eq!(detail["top"][0]["target_pc"], 3);
     assert_eq!(detail["top"][0]["location"], "region.sail 17:1 - 17:8");
 }
@@ -1216,10 +1218,10 @@ fn region_merge_force_process_failure_and_off_conflict() {
                 Instr::Jump(input(0), 3, info()),
                 Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
                 Instr::Goto(4),
-                Instr::PrimopVariadic(
+                Instr::PrimopUnary(
                     Loc::Id(RETURN),
-                    primop::variadic_primops()["platform_write_mem"],
-                    Vec::new(),
+                    primop::unary_primops()["print"],
+                    Exp::String("宿主打印边界".into()),
                     info(),
                 ),
                 Instr::End,
@@ -1368,7 +1370,7 @@ fn region_merge_policy_inheritance_and_global_off() {
 }
 
 #[test]
-fn region_merge_callee_have_exception_write_rejects() {
+fn region_merge_callee_have_exception_write_delivers() {
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let function = helper(&mut shared);
@@ -1395,8 +1397,8 @@ fn region_merge_callee_have_exception_write_rejects() {
     frame.vars_mut().insert(test_name(901), UVal::Init(Val::Bool(true)));
     assert!(merge_region_for_test(condition, 3, &mut frame, &shared, &mut solver, info(), None, None)
         .unwrap()
-        .is_none());
-    assert_eq!(shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::CalleeStateWrite"], 1);
+        .is_some());
+    assert!(matches!(frame.lets()[&HAVE_EXCEPTION], UVal::Init(Val::Bool(false))));
 }
 
 #[test]
@@ -1432,7 +1434,7 @@ fn region_merge_non_returning_helper_exempts_unreached_effects_and_delivers_exce
         ]
         .into_boxed_slice(),
     );
-    let summaries = region_summary::function_effect_summaries(&shared, false);
+    let summaries = region_summary::function_effect_summaries(&shared);
     assert!(summaries[&throwing].non_returning);
     assert!(!summaries[&wrapper].non_returning);
     assert_eq!(summaries[&wrapper].effect, primop::Effect::Pure);
@@ -1495,7 +1497,7 @@ fn region_merge_non_returning_requires_all_paths_and_preserves_normal_writes() {
         ]
         .into_boxed_slice(),
     );
-    let summaries = region_summary::function_effect_summaries(&shared, false);
+    let summaries = region_summary::function_effect_summaries(&shared);
     assert!(!summaries[&function].non_returning);
     assert_eq!(summaries[&function].effect, primop::Effect::WritesState);
     let mut frame = make_frame(vec![
@@ -1509,9 +1511,13 @@ fn region_merge_non_returning_requires_all_paths_and_preserves_normal_writes() {
     let context = Context::new(Config::new());
     let mut solver = Solver::new(&context);
     let condition = solver.declare_const(smtlib::Ty::Bool, info());
+    frame.regs_mut().insert(register, false, UVal::Init(Val::Bool(false)));
     assert!(merge_region_for_test(condition, 3, &mut frame, &shared, &mut solver, info(), None, None)
         .unwrap()
-        .is_none());
+        .is_some());
+    let written = frame.regs().get_last_if_initialized(register).unwrap();
+    let different = Formula::Neq(Box::new(smt_value(written, info()).unwrap()), Box::new(Formula::Var(condition)));
+    assert_eq!(solver.check_sat_with(&different, info()), SmtResult::Unsat);
 }
 
 #[test]
@@ -1573,7 +1579,7 @@ fn region_merge_non_returning_fixed_point_is_conservative_for_recursion_and_exce
     ] {
         shared.functions.insert(a, (Vec::new(), &Ty::Bool, Box::leak(body_a.into_boxed_slice())));
         shared.functions.insert(b, (Vec::new(), &Ty::Bool, Box::leak(body_b.into_boxed_slice())));
-        let summaries = region_summary::function_effect_summaries(&shared, false);
+        let summaries = region_summary::function_effect_summaries(&shared);
         assert_eq!(summaries[&a].non_returning, expected_a);
         assert_eq!(summaries[&b].non_returning, expected_b);
     }
@@ -1692,7 +1698,6 @@ fn region_merge_unique_retry_gate_preserves_guard_checkpoint_and_fraction() {
         }),
         entry_depth: 0,
         catch_return: None,
-        write_depth: 0,
         depth: 1,
         remaining: Some(Arc::new(AtomicUsize::new(10))),
         iteration_budget: None,
@@ -2099,7 +2104,7 @@ fn region_merge_recursive_effect_least_fixed_point() {
     ] {
         shared.functions.insert(a, (Vec::new(), &Ty::Bool, Box::leak(body_a.into_boxed_slice())));
         shared.functions.insert(b, (Vec::new(), &Ty::Bool, Box::leak(body_b.into_boxed_slice())));
-        let summaries = region_summary::function_effect_summaries(&shared, false);
+        let summaries = region_summary::function_effect_summaries(&shared);
         assert_eq!(summaries[&a].effect, expected);
         if expected != Effect::Pure {
             assert_eq!(summaries[&b].effect, expected);
@@ -2151,7 +2156,7 @@ fn region_merge_real_ir_effects() {
             Vec::new(),
             Vec::new(),
         );
-        let summaries = region_summary::function_effect_summaries(&shared, false);
+        let summaries = region_summary::function_effect_summaries(&shared);
         for function in [
             "zinternal_errorzIozK",
             "zget_xLPE",
@@ -2331,7 +2336,7 @@ fn region_merge_records_json_lines_and_parallel_writes() {
 }
 
 #[test]
-fn region_merge_effects_use_external_binding_and_reject_callee_vector_writes() {
+fn region_merge_effects_use_external_binding_and_accept_callee_vector_writes() {
     let mut shared = empty_shared_state();
     let caller = helper(&mut shared);
     // IR 名称碰巧叫 not，但外部绑定未知时不能借用同名原语的 Pure 分类。
@@ -2339,25 +2344,14 @@ fn region_merge_effects_use_external_binding_and_reject_callee_vector_writes() {
     shared.externs.insert(alias, (&[], &Ty::Bool, "unregistered_effect"));
     shared.functions.get_mut(&caller).unwrap().2 =
         Box::leak(vec![Instr::Call(Loc::Id(RETURN), false, alias, Vec::new(), info()), Instr::End].into_boxed_slice());
-    assert_eq!(region_summary::function_effect_summaries(&shared, false)[&caller].effect, primop::Effect::Unknown);
+    assert_eq!(region_summary::function_effect_summaries(&shared)[&caller].effect, primop::Effect::Unknown);
     shared.functions.get_mut(&caller).unwrap().2 = Box::leak(
         vec![Instr::Call(Loc::Id(RETURN), false, WRITE_REGISTER_FROM_VECTOR, Vec::new(), info()), Instr::End]
             .into_boxed_slice(),
     );
-    shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
-    let mut frame = make_frame(vec![
-        Instr::Jump(input(0), 3, info()),
-        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
-        Instr::Goto(4),
-        Instr::Call(Loc::Id(RETURN), false, caller, vec![Exp::Bool(true)], info()),
-        Instr::End,
-    ]);
-    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-    let context = Context::new(Config::new());
-    let mut solver = Solver::new(&context);
-    let symbol = solver.declare_const(smtlib::Ty::Bool, info());
-    assert!(merge_region_for_test(symbol, 3, &mut frame, &shared, &mut solver, info(), None, None).unwrap().is_none());
-    assert_eq!(shared.execution_stats.merge_json()["candidate_attempts"], 0, "被调函数写状态应在推演前拒绝");
+    let summaries = region_summary::function_effect_summaries(&shared);
+    assert_eq!(summaries[&caller].effect, primop::Effect::WritesState);
+    assert!(summaries[&caller].rejection.is_none());
 }
 
 #[test]
@@ -2400,7 +2394,7 @@ fn zcaller(zunit) {
             Vec::new(),
             Vec::new(),
         );
-        let summaries = region_summary::function_effect_summaries(&shared, false);
+        let summaries = region_summary::function_effect_summaries(&shared);
         assert_eq!(summaries[&shared.symtab.lookup("zcaller")].effect, expected, "配置条目：{entry}");
         if expected != primop::Effect::Unknown {
             let program = vec![
@@ -2414,8 +2408,8 @@ fn zcaller(zunit) {
                 assert_eq!(differential(program, &shared, 1, true, 1), (2, 1));
             } else {
                 let merged = paths(program, &shared, 1, true);
-                assert_eq!(merged.len(), 2, "每次生成新符号的配置闭包必须拒绝合并");
-                assert!(merged.iter().all(|path| path.records.is_empty()));
+                assert_eq!(merged.len(), 1, "配置值生成的新符号须随区域交付");
+                assert_eq!(merged[0].records.len(), 1);
             }
         }
     }
@@ -4339,7 +4333,7 @@ fn region_merge_real_get_xlpe_diagnosis() {
     let shared = &initialized.shared_state;
     let function = shared.symtab.lookup("zget_xLPE");
     let (params, ret, body) = &shared.functions[&function];
-    let summaries = region_summary::function_effect_summaries(shared, false);
+    let summaries = region_summary::function_effect_summaries(shared);
     let terminals =
         summaries.iter().filter_map(|(name, summary)| summary.non_returning.then_some(*name)).collect::<Vec<_>>();
     let mut regions = crate::ir::regions::FunctionRegions::with_options(
@@ -4415,28 +4409,12 @@ fn region_merge_real_get_xlpe_diagnosis() {
 }
 
 #[test]
-fn region_merge_special_calls_still_rejected_statically() {
+fn region_merge_special_calls_share_symbolic_state_contract() {
     let shared = empty_shared_state();
-    for (name, expected_primitive) in [
-        (RESET_REGISTERS, "eset_registers"),
-        (INTERRUPT_PENDING, "nterrupt_pending"),
-        (INSTR_ANNOUNCE, "platform_instr_announce"),
-        (ABSTRACT_CALL, "|abstract|"),
-        (ABSTRACT_PRIMOP, "|primitive|"),
-    ] {
+    for name in [RESET_REGISTERS, INTERRUPT_PENDING, INSTR_ANNOUNCE, ABSTRACT_CALL, ABSTRACT_PRIMOP] {
         let instr = Instr::Call(Loc::Id(RETURN), false, name, Vec::new(), info());
-        let reject = region_summary::instruction_effect(TOP_LEVEL_LET, 0, &instr, &shared, &HashMap::new(), false);
-        {
-            let reject = reject.expect("可执行特殊调用必须被静态拒绝");
-            let RejectionDetail::StaticPrimitive(primitive) = &reject.detail else {
-                panic!("特殊调用应给出原语拒绝详情：{reject:?}")
-            };
-            assert_eq!(
-                (reject.reason, primitive.as_ref()),
-                (SpeculativeRejectReason::StateEffect, expected_primitive),
-                "特殊调用的完整静态拒绝来源：{name:?}"
-            );
-        };
+        assert_eq!(region_summary::direct_effect(&instr, &shared), primop::Effect::WritesState);
+        assert!(region_summary::instruction_effect(TOP_LEVEL_LET, 0, &instr, &shared, &HashMap::new(), false).is_none());
     }
 }
 
@@ -5148,14 +5126,7 @@ fn merge_diagnostics_execution_is_observational() {
     diag::configure("detail").unwrap();
     shared.function_regions.lock().unwrap().clear();
     shared.registers.insert(slot, Ty::I64);
-    let result = paths_with_state(
-        program,
-        &shared,
-        1,
-        limits.clone().with_region_global_state(true),
-        crate::memory::Memory::new(),
-        |_| (),
-    );
+    let result = paths_with_state(program, &shared, 1, limits.clone(), crate::memory::Memory::new(), |_| ());
     assert_eq!(result.len(), 2);
     let measured = diag::summary_for_test();
     assert!(measured["keys"].as_array().unwrap().iter().any(|entry| entry["key"]["slot"]["space"] == "registers"));
@@ -5608,9 +5579,10 @@ fn deferred_dead_arm_write_after_assertion_still_rejected() {
         frame.vars_mut().insert(test_name(901), UVal::Init(Val::Symbolic(asserted)));
         frame.vars_mut().insert(unit, UVal::Init(Val::Unit));
         let before = solver.trace().to_vec().len();
-        frame
-            .memory_mut()
-            .add_region(crate::memory::Region::Constrained(0..1, Arc::new(|_| panic!("重叠检查不得读取不透明区"))));
+        frame.memory_mut().add_region(crate::memory::Region::Custom(
+            0..1,
+            Box::new(super::region_memory_write_tests::CountingDevice(Arc::new(AtomicUsize::new(0)))),
+        ));
         let limits = ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(true);
         let state = TaskState::new().with_execution_limits(limits);
         let queue = Worker::new_lifo();
@@ -5637,9 +5609,7 @@ fn deferred_dead_arm_write_after_assertion_still_rejected() {
         assert_eq!(solver.trace().to_vec().len(), before, "拒绝必须回滚，不能发布写出");
     }
     assert!(
-        shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::StateEffect"]
-            .as_u64()
-            .unwrap_or(0)
+        shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::HostIo"].as_u64().unwrap_or(0)
             > 0
     );
 }
@@ -6596,7 +6566,7 @@ fn overlay_error_snapshot_only_publishes_reachable_writes() {
         frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(branch)));
         frame.vars_mut().insert(values, UVal::Init(updated));
         frame.regs_mut().insert(reg, false, UVal::Init(base));
-        let limits = ExecutionLimits::default().with_path_merging(true).with_region_global_state(true);
+        let limits = ExecutionLimits::default().with_path_merging(true);
         let state = TaskState::new().with_execution_limits(limits);
         let queue = Worker::new_lifo();
         crate::register::EXPANDED_REGISTER_WRITES.set(0);

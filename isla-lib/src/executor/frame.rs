@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use crate::bitvector::BV;
 use crate::error::{ExecError, SmtError, Z3Timeout};
-use crate::executor::execution_limits::{splitmix64, ExecutionLimitPathState, SharedEntry};
+use crate::executor::execution_limits::{splitmix64, ExecutionLimitPathState};
 use crate::executor::path_timing::{PathTimeTotals, PathTiming};
 use crate::executor::stats::path_account;
 use crate::executor::task::{Task, TaskId, TaskState, WriteSet};
@@ -52,8 +52,16 @@ use crate::timeout::{SmtCallStats, SmtDumpNames};
 #[cfg(feature = "tracetool")]
 use crate::tracetool::TracePerPath;
 
+/// 入口前缀执行到此调用位置时，恢复各自的编码检查点。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EntryResume {
+    pub function: Name,
+    pub pc: usize,
+    pub callers: Backtrace,
+}
+
 pub(super) struct SharedEncodings<B> {
-    resume_at: (Name, usize),
+    resume_at: Arc<[EntryResume]>,
     prefix: Checkpoint<B>,
     originals: Vec<Checkpoint<B>>,
 }
@@ -616,41 +624,11 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         (0..width).rev().fold(0, |signature, bit| splitmix64((signature << 1) | ((index >> bit) & 1) as u64))
     }
 
-    /// 共享访存期间按同一方向递推两套原编码入口签名。
-    pub fn with_shared_path_root(
-        self,
-        signed: usize,
-        unsigned: usize,
-        roots: usize,
-        signedness: Sym,
-        resume_at: (Name, usize),
-    ) -> Self {
-        assert_ne!(signed, unsigned, "共享入口的原编号必须不同");
-        let unsigned_signature = Self::root_path_signature(unsigned, roots);
-        let mut frame = self.with_path_root(signed, roots);
-        cost::make_mut(&mut frame.execution_limit_state).shared_entry =
-            Some(SharedEntry { unsigned_signature, signedness, resume_at });
-        frame
-    }
-
-    pub(super) fn at_shared_entry_boundary(&self) -> bool {
-        self.execution_limit_state.shared_entry.is_some_and(|entry| entry.resume_at == (self.function_name, self.pc))
-    }
-
-    /// 恢复两条原路径身份，沿用共同前缀的所有守卫、寄存器与内存状态。
-    pub fn detach_unsigned_entry(&mut self) -> Option<(Self, Sym)> {
-        self.execution_limit_state.shared_entry?;
-        let entry = cost::make_mut(&mut self.execution_limit_state).shared_entry.take().unwrap();
-        let mut unsigned = self.clone();
-        cost::make_mut(&mut unsigned.execution_limit_state).set_path_signature(entry.unsigned_signature);
-        Some((unsigned, entry.signedness))
-    }
-
-    pub fn with_independent_path_roots(
+    pub fn with_shared_path_roots(
         self,
         members: &[usize],
         roots: usize,
-        resume_at: (Name, usize),
+        resume_at: Arc<[EntryResume]>,
         prefix: Checkpoint<B>,
         originals: Vec<Checkpoint<B>>,
     ) -> Self {
@@ -663,12 +641,34 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         frame
     }
 
-    pub(super) fn at_independent_entry_boundary(&self) -> bool {
-        self.shared_encodings.as_ref().is_some_and(|group| group.resume_at == (self.function_name, self.pc))
+    pub(super) fn has_shared_entries(&self) -> bool {
+        self.shared_encodings.is_some()
+    }
+
+    pub(super) fn at_shared_entry_boundary(&self) -> bool {
+        self.shared_encodings.as_ref().is_some_and(|group| {
+            group.resume_at.iter().any(|point| {
+                point.function == self.function_name && point.pc == self.pc && point.callers == *self.backtrace
+            })
+        })
+    }
+
+    /// 对同层恢复点使用其指令位置，对更深的恢复点使用本层调用位置。
+    pub(super) fn contains_entry_boundary(&self, mut contains: impl FnMut(usize) -> bool) -> bool {
+        let depth = self.backtrace.len();
+        self.shared_encodings.as_ref().is_some_and(|group| {
+            group.resume_at.iter().any(|point| {
+                if !point.callers.starts_with(&self.backtrace) {
+                    return false;
+                }
+                let (function, pc) = point.callers.get(depth).copied().unwrap_or((point.function, point.pc));
+                function == self.function_name && contains(pc)
+            })
+        })
     }
 
     /// 恢复原编码迹与路径签名。各编码的公共前缀定义域相同，无须逐编码重新求解。
-    pub fn restore_independent_entries(&mut self, solver: &mut Solver<B>) -> Option<Vec<(Self, Checkpoint<B>)>> {
+    pub fn restore_entries(&mut self, solver: &mut Solver<B>) -> Option<Vec<(Self, Checkpoint<B>)>> {
         let group = self.shared_encodings.take()?;
         let signatures = cost::make_mut(&mut self.execution_limit_state).encoding_signatures.take().unwrap();
         let executed = crate::smt::checkpoint(solver);
@@ -733,6 +733,14 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         }
     }
 
+    pub(crate) fn synchronize_registers(&mut self) {
+        let local = cost::make_mut(&mut self.local_state);
+        let synchronized = local.regs.synchronize();
+        if let Some(access) = &mut local.speculative_access {
+            access.writes.modified_regs.extend(synchronized);
+        }
+    }
+
     pub fn memory(&self) -> &Memory<B> {
         &self.memory
     }
@@ -741,24 +749,27 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         cost::make_mut(&mut self.memory)
     }
 
-    pub(crate) fn write_ram(
+    pub(crate) fn write_memory(
         &mut self,
         kind: Val<B>,
         address: Val<B>,
-        data: Val<B>,
+        data: Option<Val<B>>,
+        tag: Option<Val<B>>,
         solver: &mut Solver<B>,
         opts: crate::smt::WriteOpts,
     ) -> Result<Val<B>, ExecError> {
         if self.local_state.speculative_access.is_some() {
-            if let Some(reason) = self.memory.speculative_ram_write_rejection(&address, &data, solver)? {
+            if let Some(reason) =
+                self.memory.speculative_ram_write_rejection(&address, data.as_ref(), tag.as_ref(), solver)?
+            {
                 return Err(super::region_merge::reject_with_detail(
                     self,
-                    super::SpeculativeRejectReason::StateEffect,
-                    super::RejectionDetail::StateEffect(reason),
+                    super::SpeculativeRejectReason::HostIo,
+                    super::RejectionDetail::HostMemory(reason),
                 ));
             }
         }
-        self.memory_mut().write(kind, address, data, solver, None, opts)
+        self.memory_mut().write_request(kind, address, data, solver, tag, opts)
     }
 
     pub fn set_memory(&mut self, memory: Memory<B>) -> &mut Self {
@@ -1299,31 +1310,6 @@ pub(super) mod tests {
             assert_counting_read(&parent, 2);
             assert_counting_read(&unfreeze_frame(&frozen.clone()), 1);
         }
-    }
-
-    #[test]
-    fn shared_entry_restores_both_root_signatures_after_forks_and_resume() {
-        let instrs: &[Instr<Name, B64>] = &[];
-        let name = Name::from_u32(0);
-        let sign = Sym::from_u32(7);
-        let initial = LocalFrame::new(name, &[], &Ty::Unit, None, instrs);
-        let mut shared = initial.clone().with_shared_path_root(0, 4, 7, sign, (name, 0));
-        let mut signed = initial.clone().with_path_root(0, 7);
-        let mut unsigned = initial.with_path_root(4, 7);
-        for frame in [&mut shared, &mut signed, &mut unsigned] {
-            for direction in [true, true, false, true] {
-                cost::make_mut(&mut frame.execution_limit_state).advance_path_signature(direction);
-            }
-        }
-        let mut resumed = unfreeze_frame(&freeze_frame(&shared));
-        assert!(resumed.at_shared_entry_boundary());
-        let (right, unsigned_sign) = resumed.detach_unsigned_entry().expect("访存后须恢复无符号入口");
-        assert_eq!(unsigned_sign, sign);
-        assert_eq!(resumed.path_signature(), signed.path_signature());
-        assert_eq!(right.path_signature(), unsigned.path_signature());
-        assert_eq!(resumed.forks(), signed.forks());
-        assert_eq!(right.forks(), unsigned.forks());
-        assert!(!resumed.at_shared_entry_boundary() && !right.at_shared_entry_boundary());
     }
 
     #[test]

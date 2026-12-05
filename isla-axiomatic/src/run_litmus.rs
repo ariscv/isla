@@ -651,7 +651,6 @@ where
                     candidate.memory,
                     &candidate.page_table_setup.initial_physical_addrs,
                     candidate.final_assertion,
-                    arch.shared_state,
                     arch.isa_config,
                 )
                 .map_err(internal_err_boxed)?;

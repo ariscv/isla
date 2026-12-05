@@ -40,6 +40,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Write;
 
+use super::linearize_policy::{closed_scalar_expression, scalar_type};
 use super::*;
 
 use crate::primop::{Binary, Unary, Variadic};
@@ -295,16 +296,15 @@ impl<B: BV> BlockInstr<B> {
         Variables::from_vec(vec)
     }
 
-    pub fn is_pure(&self, symtab: &Symtab) -> bool {
+    fn is_pure(&self, types: &HashMap<Name, Ty<Name>>) -> bool {
+        let local_type = |id: &SSAName| types.get(&id.base_name());
+        let expression = |exp| closed_scalar_expression(exp, &local_type);
         match self {
-            BlockInstr::Call(_, _, f, _, _) => {
-                if let Some(u) = symtab.get("zUnreachable") {
-                    *f != u
-                } else {
-                    false
-                }
-            }
-            _ => true,
+            BlockInstr::Decl(_, ty, _) => scalar_type(ty),
+            BlockInstr::Init(_, ty, exp, _) => scalar_type(ty) && expression(exp),
+            BlockInstr::Copy(BlockLoc::Id(id), exp, _) => local_type(id).is_some_and(scalar_type) && expression(exp),
+            // 已生成的合流原语仍依赖所在块的到达条件，留在该块中。
+            _ => false,
         }
     }
 
@@ -340,6 +340,35 @@ impl<B: fmt::Debug> fmt::Debug for BlockInstr<B> {
             Call(loc, ext, id, args, _) => write!(f, "{:?} = {:?}<{:?}>({:?})", loc, id, ext, args),
             _ => write!(f, "primop"),
         }
+    }
+}
+
+#[cfg(test)]
+mod purity_tests {
+    use super::*;
+    use crate::bitvector::b64::B64;
+
+    #[test]
+    fn only_hoists_local_scalar_operations() {
+        let mut symtab = Symtab::new();
+        let register = SSAName::new(symtab.intern("zdevice_state"));
+        let result = BlockLoc::Id(SSAName::new(RETURN));
+        let source = SourceLoc::unknown();
+        let local: BlockInstr<B64> = BlockInstr::Copy(result.clone(), Exp::Bool(true), source);
+        let read: BlockInstr<B64> = BlockInstr::Copy(result.clone(), Exp::Id(register), source);
+        let write: BlockInstr<B64> = BlockInstr::Copy(BlockLoc::Id(register), Exp::Bool(false), source);
+        let call: BlockInstr<B64> = BlockInstr::Call(result, false, symtab.intern("zupdate_device"), vec![], source);
+        let slice: BlockInstr<B64> = BlockInstr::Copy(
+            BlockLoc::Id(SSAName::new(RETURN)),
+            Exp::Call(Op::Slice(3), vec![Exp::Bits(B64::new(3, 8)), Exp::I64(7)]),
+            source,
+        );
+        let types = HashMap::from([(RETURN, Ty::Bool)]);
+        assert!(local.is_pure(&types));
+        assert!(!read.is_pure(&types));
+        assert!(!write.is_pure(&types));
+        assert!(!call.is_pure(&types));
+        assert!(!slice.is_pure(&types));
     }
 }
 
@@ -598,8 +627,9 @@ impl<B: BV> Block<B> {
         }
     }
 
-    pub fn is_pure(&self, symtab: &Symtab) -> bool {
-        !self.instrs.iter().any(|instr| !instr.is_pure(symtab))
+    pub(super) fn is_pure(&self, types: &HashMap<Name, Ty<Name>>, phi_inputs_cover_parent: bool) -> bool {
+        (phi_inputs_cover_parent || self.phis.iter().all(|(_, args)| args.is_empty()))
+            && self.instrs.iter().all(|instr| instr.is_pure(types))
     }
 }
 
@@ -1193,7 +1223,7 @@ impl<B: BV> CFG<B> {
     }
 
     /// Generate a dot file of the CFG. For debugging.
-    pub fn dot(&self, output: &mut dyn Write, symtab: &Symtab) -> std::io::Result<()> {
+    pub fn dot(&self, output: &mut dyn Write, symtab: &Symtab, types: &HashMap<Name, Ty<Name>>) -> std::io::Result<()> {
         writeln!(output, "digraph CFG {{")?;
 
         for ix in self.graph.node_indices() {
@@ -1202,7 +1232,7 @@ impl<B: BV> CFG<B> {
                 output,
                 "  n{} [shape=box;style=filled;color={};label=\"",
                 ix.index(),
-                if node.is_pure(symtab) { "green" } else { "red" }
+                if node.is_pure(types, false) { "green" } else { "red" }
             )?;
             if let Some(label) = node.label {
                 write!(output, "{}:\\n", label)?

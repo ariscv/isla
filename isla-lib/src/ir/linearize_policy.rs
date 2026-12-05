@@ -15,6 +15,47 @@ pub enum LinearizeStrategy {
 /// 参数名、参数类型和函数体；参数类型来自对应的 Val 定义。
 pub type FunctionDefinition<B> = (Vec<Name>, Vec<Ty<Name>>, Vec<Instr<Name, B>>);
 
+pub(super) fn scalar_type<A>(ty: &Ty<A>) -> bool {
+    matches!(ty, Ty::Bool | Ty::Bits(_))
+}
+
+fn fixed_bit_width<'ty, A>(exp: &Exp<A>, local_type: &impl Fn(&A) -> Option<&'ty Ty<Name>>) -> Option<u32> {
+    match exp {
+        Exp::Id(id) => match local_type(id)? {
+            Ty::Bits(width) => Some(*width),
+            _ => None,
+        },
+        Exp::Bits(bits) => Some(bits.len()),
+        Exp::Call(Op::Concat, args) => {
+            let [left, right] = args.as_slice() else { return None };
+            fixed_bit_width(left, local_type)?.checked_add(fixed_bit_width(right, local_type)?)
+        }
+        Exp::Call(Op::ZeroExtend(width), args) => {
+            let [operand] = args.as_slice() else { return None };
+            (1..=*width).contains(&fixed_bit_width(operand, local_type)?).then_some(*width)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn closed_scalar_expression<'ty, A>(
+    exp: &Exp<A>,
+    local_type: &impl Fn(&A) -> Option<&'ty Ty<Name>>,
+) -> bool {
+    match exp {
+        Exp::Id(id) => local_type(id).is_some_and(scalar_type),
+        Exp::Bool(_) | Exp::Bits(_) | Exp::I64(_) | Exp::I128(_) => true,
+        // 这些操作依赖动态下标或数据形状，移出原守卫后可能失败。
+        Exp::Call(Op::Head | Op::Tail | Op::IsEmpty | Op::Bvaccess | Op::Slice(_) | Op::SetSlice, _) => false,
+        Exp::Call(Op::Unsigned(64) | Op::Signed(64), args) => matches!(args.as_slice(), [operand]
+            if fixed_bit_width(operand, local_type).is_some_and(|width| (1..=64).contains(&width))),
+        Exp::Call(Op::Unsigned(_) | Op::Signed(_), _) => false,
+        Exp::Call(Op::ZeroExtend(_), _) => fixed_bit_width(exp, local_type).is_some(),
+        Exp::Call(_, exps) => exps.iter().all(|exp| closed_scalar_expression(exp, local_type)),
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinearizeCost {
     pub branches: usize,
@@ -46,8 +87,7 @@ pub fn verify_closed_scalar_safety<B: BV>(
 ) -> Result<(), String> {
     let (args, arg_tys, body) = fn_def;
     assert_eq!(args.len(), arg_tys.len(), "函数参数与类型数量不一致");
-    let scalar = |ty: &Ty<Name>| matches!(ty, Ty::Bool | Ty::Bits(_));
-    if !scalar(ret_ty) || arg_tys.iter().any(|ty| !scalar(ty)) {
+    if !scalar_type(ret_ty) || arg_tys.iter().any(|ty| !scalar_type(ty)) {
         return Err("入参和返回值必须仅为 Bool 或 Bits".into());
     }
     let cfg = CFG::new(&prune_labels(label_instrs(body.to_vec())));
@@ -56,7 +96,7 @@ pub fn verify_closed_scalar_safety<B: BV>(
     }
     let mut types = cfg.all_vars_typed(ret_ty);
     types.extend(args.iter().copied().zip(arg_tys.iter().cloned()));
-    if types.values().any(|ty| !scalar(ty)) {
+    if types.values().any(|ty| !scalar_type(ty)) {
         return Err("CFG 变量必须仅为 Bool 或 Bits".into());
     }
     // 仅接受已审核的纯标量 primop；不能将整个 primop 注册表当成纯函数表。
@@ -98,12 +138,12 @@ pub fn verify_closed_scalar_safety<B: BV>(
         match instr {
             Instr::Monomorphize(..) => return Err("封闭纯标量安全门拒绝包含 Monomorphize 的函数".into()),
             Instr::Decl(_, ty, _) => {
-                if !scalar(ty) {
+                if !scalar_type(ty) {
                     return Err("局部变量必须仅为 Bool 或 Bits".into());
                 }
             }
             Instr::Init(_, ty, exp, _) => {
-                if !scalar(ty) {
+                if !scalar_type(ty) {
                     return Err("局部变量必须仅为 Bool 或 Bits".into());
                 }
                 expressions.push(exp);
@@ -152,14 +192,8 @@ pub fn verify_closed_scalar_safety<B: BV>(
                 _ => return Err("不接受全局寄存器、内存或复合位置写入".into()),
             }
         }
-        while let Some(exp) = expressions.pop() {
-            match exp {
-                Exp::Id(id) if types.contains_key(id) => (),
-                Exp::Bool(_) | Exp::Bits(_) | Exp::I64(_) | Exp::I128(_) => (),
-                Exp::Call(Op::Head | Op::Tail | Op::IsEmpty, _) => return Err("不接受复合类型运算".into()),
-                Exp::Call(_, exps) => expressions.extend(exps),
-                _ => return Err("表达式不是封闭纯标量表达式".into()),
-            }
+        if !expressions.into_iter().all(|exp| closed_scalar_expression(exp, &|id| types.get(id))) {
+            return Err("表达式不是封闭纯标量表达式".into());
         }
     }
     Ok(())
@@ -328,7 +362,8 @@ pub fn rewrite_configured<B: BV>(
             continue;
         }
         let Def::Fn(_, _, original) = &arch[slot] else { unreachable!() };
-        let rewritten = partial_linearize::partial_linearize(original.clone(), &ret_ty, symtab);
+        let rewritten =
+            partial_linearize::partial_linearize(original.clone(), &definition.0, &definition.1, &ret_ty, symtab);
         if (config.verify || verify_all)
             && !linearize::self_test(
                 num_threads,

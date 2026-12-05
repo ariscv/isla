@@ -6,6 +6,7 @@
 # riscv64_difftest.toml，供 make solve-memory 抽查使用
 
 pc = "PC"
+model_primops = ["riscv_vector"]
 
 zero_announce_exit = true
 

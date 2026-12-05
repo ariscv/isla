@@ -674,9 +674,7 @@ where
                             evrefs.collect_taints(*v, events, &mut footprint.branch_addr_taints)
                         }
                     }
-                    Event::Abstract { name, .. }
-                        if arch.shared_state.symtab.to_str(*name) == "zsail_system_register_write" =>
-                    {
+                    event if event.is_named_abstract_event(&arch.isa_config.system_register_write_events) => {
                         footprint.is_system_register_write = true
                     }
                     _ => (),

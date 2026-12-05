@@ -350,8 +350,6 @@ define_path_merge_fields! {
                 => boolean("partial-commit-prefix");
             partial_commit_structure: bool = true, "在区域结构屏障处保存前缀。缺省开启"
                 => boolean("partial-commit-structure");
-            partial_commit_state_effect: bool = true, "在状态效应执行前保存前缀。缺省开启"
-                => boolean("partial-commit-state-effect");
             partial_commit_control: bool = true, "在可恢复的控制指令前保存前缀。缺省开启"
                 => boolean("partial-commit-control");
             prune_constant_branches: bool = true, "分支入口识别布尔恒值。缺省开启"

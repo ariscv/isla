@@ -4,7 +4,7 @@
 // intent = "写宽取自有限域 {1,2,4}；RAM 臂发带守卫的写事件，设备臂只写寄存器，两臂之后的继续相同。三种写宽各遇到 RAM 或设备臂，六个出口在核对结果前汇合。"
 // inputs = { path_mode = 2, path_dev = 1 }
 // registers = ["dev_reg"]
-// must_merge = "写宽是有限域符号值，不得因 RetryOperand 或 StateEffect 拆开区域；写事件由守卫区分宽度和是否发生。"
+// must_merge = "写宽是有限域符号值，不得因 RetryOperand 或 HostIo 拆开区域；写事件由守卫区分宽度和是否发生。"
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#b0", dev_reg = "#xa5" }, accesses = [{ register = "dev_reg", operation = "write", data = "#xa5" }, { operation = "write", address = "0x1000", bytes = 1, data = "0x78" }, { register = "out_value", operation = "write", data = "#b0" }] },
 //   { input = [0, 1], values = { out_value = "#b1", dev_reg = "#x78" }, accesses = [{ register = "dev_reg", operation = "write", data = "#xa5" }, { register = "dev_reg", operation = "write", data = "#x78" }, { register = "out_value", operation = "write", data = "#b1" }] },

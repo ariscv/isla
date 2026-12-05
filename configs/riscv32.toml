@@ -1,6 +1,7 @@
 # This is a config for Sail RISC-V in 32-bit mode
 
 pc = "PC"
+model_primops = ["riscv_vector"]
 
 # No ifetch semantics for RISC-V
 ifetch = "Read_ifetch"

@@ -14,10 +14,6 @@ _start:
     csrw mepc, zero
     la t0, trap_handler
     csrw mtvec, t0
-    li t0, -1
-    csrw pmpaddr0, t0
-    li t0, 0x1f
-    csrw pmpcfg0, t0
     la t0, initial_memory
     la t3, initial_memory_end
 initial_memory_loop:
@@ -27,14 +23,17 @@ initial_memory_loop:
     addi t0, t0, 16
     bne t0, t3, initial_memory_loop
     fence rw, rw
+{{pmp_setup}}
 {{entry_setup}}
 {{register_setup}}
 payload_ins:
 {{payload}}
 .balign 4
 trap_handler:
+{{pmp_clear}}
 {{trap_check}}
 check_result:
+{{pmp_clear}}
 {{result_check}}
 check_memory:
 {{memory_check}}

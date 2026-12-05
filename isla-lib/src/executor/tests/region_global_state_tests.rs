@@ -1,6 +1,120 @@
 //! 全局状态差分与事件检查。寄存器名称和结构均不依赖具体架构。
 use super::*;
 
+#[test]
+fn nested_callees_deliver_guarded_global_let_writes() {
+    let mut shared = empty_shared_state();
+    let global = shared.symtab.intern("zglobal_fixture");
+    let outer = shared.symtab.intern("zouter_fixture");
+    let inner = shared.symtab.intern("zinner_fixture");
+    let written = test_name(2980);
+    shared.functions.insert(
+        inner,
+        (
+            vec![(written, &Ty::Bool)],
+            &Ty::Bool,
+            Box::leak(
+                vec![
+                    Instr::Copy(Loc::Id(global), Exp::Id(written), info()),
+                    Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+                    Instr::End,
+                ]
+                .into_boxed_slice(),
+            ),
+        ),
+    );
+    shared.functions.insert(
+        outer,
+        (
+            vec![(written, &Ty::Bool)],
+            &Ty::Bool,
+            Box::leak(
+                vec![Instr::Call(Loc::Id(RETURN), false, inner, vec![Exp::Id(written)], info()), Instr::End]
+                    .into_boxed_slice(),
+            ),
+        ),
+    );
+    let mut frame = make_frame(diamond(
+        vec![Instr::Call(Loc::Id(RETURN), false, outer, vec![Exp::Bool(true)], info())],
+        vec![Instr::Call(Loc::Id(RETURN), false, outer, vec![Exp::Bool(false)], info())],
+        vec![Instr::Copy(Loc::Id(RETURN), Exp::Id(global), info()), Instr::End],
+    ));
+    frame.lets_mut().insert(global, UVal::Init(Val::Bool(false)));
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let branch = solver.declare_const(smtlib::Ty::Bool, info());
+    frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(branch)));
+    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let output = Mutex::new(Vec::new());
+    start_single(
+        frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
+        &shared,
+        &output,
+        &move |_, _, result, _, mut solver, output| {
+            let Ok((Run::Finished(value), frame)) = result else { panic!("须交付正常出口") };
+            let UVal::Init(global_value) = &frame.lets()[&global] else { panic!("须保留全局槽") };
+            for direction in [false, true] {
+                let input = smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(branch)), Box::new(smtlib::Exp::Bool(direction)));
+                assert_eq!(solver.check_sat_with(&input, info()), SmtResult::Sat);
+            }
+            for value in [&value, global_value] {
+                let differs =
+                    smtlib::Exp::Neq(Box::new(smt_value(value, info()).unwrap()), Box::new(smtlib::Exp::Var(branch)));
+                assert_eq!(solver.check_sat_with(&differs, info()), SmtResult::Unsat);
+            }
+            output.lock().unwrap().push(frame.region_merge_records().len());
+        },
+    );
+    assert_eq!(output.into_inner().unwrap(), [1]);
+}
+
+#[test]
+fn register_synchronization_delivers_guarded_history() {
+    let mut shared = empty_shared_state();
+    let reg = shared.symtab.intern("zsynchronized_fixture");
+    shared.registers.insert(reg, Ty::Bool);
+    let unit = test_name(2986);
+    let mut frame = make_frame(diamond(
+        vec![Instr::PrimopVariadic(Loc::Id(unit), primop::variadic_primops()["synchronize_registers"], vec![], info())],
+        vec![],
+        vec![Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), info()), Instr::End],
+    ));
+    frame.vars_mut().insert(unit, UVal::Init(Val::Unit));
+    frame.regs_mut().insert(reg, true, UVal::Init(Val::Bool(false)));
+    frame.regs_mut().assign(reg, Val::Bool(true), &shared);
+    frame.regs_mut().forget_last_reads();
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let condition = solver.declare_const(smtlib::Ty::Bool, info());
+    frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
+    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let exits = Mutex::new(Vec::new());
+    start_single(
+        frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
+        &shared,
+        &exits,
+        &move |_, _, result, _, mut solver, exits| {
+            use smtlib::Exp::{And, Bool, Eq, Var};
+            let Ok((Run::Finished(value), _)) = result else { panic!("须交付同步后的寄存器") };
+            for (synchronized, returned, expected) in [
+                (true, false, SmtResult::Unsat),
+                (true, true, SmtResult::Sat),
+                (false, false, SmtResult::Sat),
+                (false, true, SmtResult::Sat),
+            ] {
+                let domain = Eq(Box::new(Var(condition)), Box::new(Bool(synchronized)));
+                let result = Eq(Box::new(smt_value(&value, info()).unwrap()), Box::new(Bool(returned)));
+                assert_eq!(solver.check_sat_with(&And(Box::new(domain), Box::new(result)), info()), expected);
+            }
+            assert!(!solver.trace().events_with_guards_rev().any(|(event, _)| matches!(event, Event::WriteReg(..))));
+            exits.lock().unwrap().push(());
+        },
+    );
+    assert_eq!(exits.into_inner().unwrap(), [()]);
+}
+
 fn diamond(
     then_arm: Vec<Instr<Name, B64>>,
     else_arm: Vec<Instr<Name, B64>>,
@@ -27,7 +141,7 @@ fn run(
         program,
         shared,
         inputs,
-        ExecutionLimits::default().with_path_merging(merge).with_region_global_state(true),
+        ExecutionLimits::default().with_path_merging(merge),
         crate::memory::Memory::new(),
         |frame| {
             frame.vars_mut().insert(RETURN, UVal::Init(Val::Bool(false)));
@@ -75,7 +189,7 @@ fn global_state_nested_unread_preservation_shares_one_initial() {
         diamond(arm.clone(), arm, finish()),
         &shared,
         2,
-        ExecutionLimits::default().with_path_merging(true).with_region_global_state(true),
+        ExecutionLimits::default().with_path_merging(true),
         crate::memory::Memory::new(),
         |_| (),
     );
@@ -105,7 +219,7 @@ fn global_state_retained_unread_initial_is_published_without_read_event() {
         program,
         &shared,
         1,
-        ExecutionLimits::default().with_path_merging(true).with_region_global_state(true),
+        ExecutionLimits::default().with_path_merging(true),
         crate::memory::Memory::new(),
         |_| (),
     );
@@ -180,7 +294,7 @@ fn global_state_vector_update_preflight_and_merge() {
         ]
     };
     let program = diamond(update(0), update(1), vec![Instr::End]);
-    let summaries = region_summary::function_effect_summaries(&shared, true);
+    let summaries = region_summary::function_effect_summaries(&shared);
     for (pc, instruction) in program.iter().enumerate() {
         assert!(
             region_summary::instruction_effect(TOP_LEVEL_LET, pc, instruction, &shared, &summaries, false).is_none()
@@ -292,8 +406,7 @@ fn check_vector_update_error_rollback(symbolic_index: bool) {
         assert!(matches!(error, ExecError::OutOfBounds("vector_update")));
     }
     let before = solver.trace().to_vec().len();
-    let state = TaskState::new()
-        .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_region_global_state(true));
+    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
     let queue = Worker::new_lifo();
     let mut fraction = Fraction::one();
     let outcome = region_merge::try_region(
@@ -472,7 +585,7 @@ fn global_state_repeated_write_and_internal_read() {
         vec![Instr::End],
     );
     let paths = check(program, &shared, 2);
-    assert!(!paths[0].events.iter().any(|event| matches!(event, Event::ReadReg(..))));
+    assert_eq!(paths[0].events.iter().filter(|event| matches!(event, Event::ReadReg(..))).count(), 1);
     assert_eq!(paths[0].events.iter().filter(|event| matches!(event, Event::WriteReg(..))).count(), 1);
 }
 
@@ -498,7 +611,7 @@ fn global_state_unrelated_read_after_write_and_first_write_order() {
     );
     assert_eq!(
         paths[0].events.iter().filter(|event| matches!(event, Event::ReadReg(reg, _, _) if *reg == c)).count(),
-        1
+        2
     );
     let writes: Vec<_> = paths[0]
         .events
@@ -537,7 +650,7 @@ fn global_state_callee_indirect_write_matches_forked_state() {
 }
 
 #[test]
-fn global_state_callee_indirect_writes_are_admitted_and_other_effects_reject() {
+fn global_state_callee_register_and_memory_writes_are_admitted() {
     let mut shared = empty_shared_state();
     let callee = helper(&mut shared);
     let argument = shared.functions[&callee].0[0].0;
@@ -550,11 +663,11 @@ fn global_state_callee_indirect_writes_are_admitted_and_other_effects_reject() {
         (
             Instr::PrimopVariadic(Loc::Id(RETURN), primop::variadic_primops()["platform_write_mem"], vec![], info()),
             primop::Effect::WritesMemory,
-            Some(SpeculativeRejectReason::StateEffect),
+            None,
         ),
     ] {
         shared.functions.get_mut(&callee).unwrap().2 = Box::leak(vec![instruction, Instr::End].into_boxed_slice());
-        let summaries = region_summary::function_effect_summaries(&shared, true);
+        let summaries = region_summary::function_effect_summaries(&shared);
         let summary = &summaries[&callee];
         assert_eq!(summary.effect, effect);
         assert_eq!(summary.rejection.as_ref().map(|rejection| rejection.reason), reason);
@@ -581,7 +694,7 @@ fn global_state_read_write_read_and_repeated_pre_state_read() {
         }
     }
     let paths = check(program, &shared, 3);
-    assert_eq!(paths[0].events.iter().filter(|event| matches!(event, Event::ReadReg(..))).count(), 1);
+    assert_eq!(paths[0].events.iter().filter(|event| matches!(event, Event::ReadReg(..))).count(), 3);
 }
 
 #[test]
@@ -608,7 +721,7 @@ fn global_state_read_footprint_topology_and_write_cycle() {
             }
         };
         let forked = run(program.clone(), &shared, 1, false, configure);
-        let limits = ExecutionLimits::default().with_region_global_state(true);
+        let limits = ExecutionLimits::default();
         check_organizers(program.clone(), &shared, 1, limits, configure, |merged| {
             assert_eq!(equivalent_paths(&forked, merged, 1, true), (2, 1));
             equivalent_register_paths(&forked, merged, 1);
@@ -638,7 +751,7 @@ fn global_state_nested_conditional_write_then_outer_read() {
     assert_eq!(equivalent_paths(&forked, &merged, 2, true), (3, 1), "{}", shared.execution_stats.merge_json());
     equivalent_register_paths(&forked, &merged, 2);
     assert_eq!(merged[0].records.len(), 2);
-    assert!(!merged[0].events.iter().any(|event| matches!(event, Event::ReadReg(..))));
+    assert_eq!(merged[0].events.iter().filter(|event| matches!(event, Event::ReadReg(..))).count(), 1);
     assert_eq!(merged[0].events.iter().filter(|event| matches!(event, Event::WriteReg(..))).count(), 1);
     // 缺少内部读取足迹时，缓存和导出仍必须直接保留最终帧里的条件值。
     use crate::executor::path_cache::{CachedPath, TraceReader, TraceWriter};
@@ -722,7 +835,7 @@ fn global_state_merges_indirect_and_relaxed_writes() {
             frame.regs_mut().insert(reg, !address, UVal::Init(Val::Bool(false)));
         };
         let forked = run(program.clone(), &shared, 1, false, configure);
-        let limits = ExecutionLimits::default().with_region_global_state(true);
+        let limits = ExecutionLimits::default();
         check_organizers(program.clone(), &shared, 1, limits, configure, |merged| {
             assert_eq!(equivalent_paths(&forked, merged, 1, true), (2, 1));
             equivalent_register_paths(&forked, merged, 1);
@@ -907,7 +1020,7 @@ fn global_state_status_callback_with_conditional_and_repeated_struct_writes() {
     assert_eq!(equivalent_paths(&forked, &merged, 2, true), (3, 1), "{}", shared.execution_stats.merge_json());
     equivalent_register_paths(&forked, &merged, 2);
     assert_eq!(merged[0].records.len(), 2);
-    assert_eq!(merged[0].events.iter().filter(|event| matches!(event, Event::ReadReg(..))).count(), 1);
+    assert_eq!(merged[0].events.iter().filter(|event| matches!(event, Event::ReadReg(..))).count(), 2);
     let writes: Vec<_> = merged[0]
         .events
         .iter()
@@ -984,7 +1097,7 @@ fn global_state_second_arm_pre_state_read_after_first_arm_internal_read() {
             _ => None,
         })
         .collect();
-    assert_eq!(reads, vec![&Val::Bool(false)], "第二臂必须发布自己的前态，不能复用第一臂内部读");
+    assert_eq!(reads, vec![&Val::Bool(true), &Val::Bool(false)], "第二臂必须发布自己的前态，不能复用第一臂内部读");
     let reads = &paths[0].records.last().unwrap().single_arm_reads;
     assert_eq!(reads.len(), 1);
     assert_eq!(reads[0].value, Val::Bool(false));

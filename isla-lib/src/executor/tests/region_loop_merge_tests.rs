@@ -445,12 +445,9 @@ fn region_crossing_loop_nontermination_rolls_back_inner_commits() {
     frame.regs_mut().insert(reg, false, UVal::Init(Val::Bool(false)));
     let before_vars = format!("{:?}", frame.vars());
     let before_events = solver.trace().to_vec().len();
-    let state = TaskState::new().with_region_step_budget(80).with_execution_limits(
-        ExecutionLimits::default()
-            .with_path_merging(true)
-            .with_region_loop_analysis(true)
-            .with_region_global_state(true),
-    );
+    let state = TaskState::new()
+        .with_region_step_budget(80)
+        .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(true));
     let queue = Worker::new_lifo();
     let mut fraction = Fraction::one();
     let result = region_merge::try_region(
@@ -776,10 +773,7 @@ fn region_merge_unlimited_budget_applies_to_independent_loop_rounds() {
             },
             ..Default::default()
         };
-        let limits = ExecutionLimits::default()
-            .with_config(&config, &shared.symtab)
-            .with_region_loop_analysis(true)
-            .with_region_global_state(true);
+        let limits = ExecutionLimits::default().with_config(&config, &shared.symtab).with_region_loop_analysis(true);
         let merged = paths_with_state(code.clone(), &shared, 3, limits, crate::memory::Memory::new(), |_| ());
         equivalent_paths(&forked, &merged, 3, true);
         let failures = shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::StepBudget"]

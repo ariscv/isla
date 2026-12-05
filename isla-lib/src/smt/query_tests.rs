@@ -1178,7 +1178,8 @@ fn repeated_field_constraints_supply_a_verified_reachability_witness() {
     in_default_process("repeated_field_constraints_supply_a_verified_reachability_witness", || {
         let context = Context::new(Config::new());
         let info = SourceLoc::unknown();
-        for purpose in [query::QueryPurpose::PrefixGroupFeasibility, query::QueryPurpose::EntryBranchFeasibility] {
+        for purpose in [query::QueryPurpose::PrefixGroupFeasibility, query::QueryPurpose::EntryBranchFeasibility(None)]
+        {
             let mut solver = Solver::<B64>::new(&context);
             let words: Vec<_> = (0..16).map(|_| solver.declare_bitvector(12, info)).collect();
             for &word in &words {
@@ -1519,6 +1520,121 @@ fn exit_witness_repairs_control_partition_and_checks_the_original_formula() {
             assert_eq!(unseeded.cached_bool_value(condition).unwrap(), Some(true));
         }
         unseeded.rollback_transaction(tx);
+    });
+}
+
+#[test]
+fn entry_branch_witness_verifies_the_full_prefix_and_constructor_polarity() {
+    in_default_process("entry_branch_witness_verifies_the_full_prefix_and_constructor_polarity", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (native_enum, blocked, seed_conflict, injected, checks, main_checked, expected) in [
+            (false, false, false, &[][..], 2, false, Sat),
+            (false, true, false, &[], 1, true, Unsat),
+            (true, false, false, &[], 2, false, Sat),
+            (true, true, false, &[], 1, true, Unsat),
+            (true, false, true, &[], 2, false, Sat),
+            (false, false, false, &[Some(Z3_L_UNDEF)], 2, true, Sat),
+            (false, false, false, &[None, Some(Z3_L_UNDEF)], 3, true, Sat),
+        ] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let mode = solver.declare_bitvector(8, info);
+            let payload = solver.declare_bitvector(8, info);
+            let mode_is = |n| Eq(Box::new(Var(mode)), Box::new(smtlib::bits64(n, 8)));
+            let matched = mode_is(2);
+            let partial = mode_is(3);
+            let match_guard = solver.define_const(matched.clone(), info);
+            let partial_guard = solver.define_const(partial.clone(), info);
+            let absent = Name::from_u32(1);
+            let enum_id = native_enum.then(|| solver.get_enum(Name::from_u32(4), 3));
+            let label = |member| match enum_id {
+                Some(enum_id) => Enum(EnumMember { enum_id, member }),
+                None => Name::from_u32(member as u32 + 1).to_smt(),
+            };
+            let tag = solver.with_def_attrs(DefAttrs::default().join_choice(), |solver| {
+                let inner =
+                    solver.define_const(Ite(Box::new(Var(match_guard)), Box::new(label(1)), Box::new(label(0))), info);
+                solver.define_const(Ite(Box::new(Var(partial_guard)), Box::new(label(2)), Box::new(Var(inner))), info)
+            });
+            let mismatch = Var(if native_enum {
+                solver.define_const(Neq(Box::new(label(0)), Box::new(Var(tag))), info)
+            } else {
+                solver.define_ctor_mismatch(tag, absent, info)
+            });
+            let sum = (0..160).fold(Var(payload), |sum, _| {
+                let input = solver.declare_bitvector(8, info);
+                Bvadd(Box::new(sum), Box::new(Var(input)))
+            });
+            let wide = Eq(Box::new(sum), Box::new(smtlib::bits64(42, 8)));
+            let data = Eq(Box::new(Var(payload)), Box::new(smtlib::bits64(11, 8)));
+            solver.assert(wide.clone());
+            solver.assert(data.clone());
+            let mut validate = vec![wide.clone(), data.clone(), mismatch.clone()];
+            if seed_conflict {
+                let input = solver.declare_bitvector(8, info);
+                let low_bit = Eq(Box::new(Extract(0, 0, Box::new(Var(input)))), Box::new(smtlib::bits64(1, 1)));
+                let input_is = |n| Box::new(Eq(Box::new(Var(input)), Box::new(smtlib::bits64(n, 8))));
+                let long = Or(
+                    Box::new(And(Box::new(wide.clone()), input_is(129))),
+                    Box::new(And(Box::new(Not(Box::new(wide.clone()))), input_is(131))),
+                );
+                solver.assert(low_bit.clone());
+                solver.assert(long.clone());
+                validate.extend([low_bit, long]);
+            }
+            if blocked {
+                solver.assert(Not(Box::new(matched)));
+            }
+            if blocked || !injected.is_empty() {
+                // 固定一侧不可达，使注入未决后只能交给主求解器。
+                let excluded = Not(Box::new(partial));
+                solver.assert(excluded.clone());
+                validate.push(excluded);
+            }
+
+            let main = solver.z3_solver as usize;
+            let before = z3_timeout::test_query_count();
+            let result = test_queries::with_results(injected.iter().copied(), || {
+                solver.check_sat_with_for_branch(&mismatch, info, false)
+            });
+            assert_eq!(result.as_ref(), Some(&expected));
+            assert_eq!(z3_timeout::test_query_count() - before, checks);
+            if main_checked {
+                assert_eq!(z3_timeout::last_solver_query(), (main, 1), "由主求解器检查完整分支");
+            } else {
+                let (queried, assumptions) = z3_timeout::last_solver_query();
+                assert_ne!(queried, main, "试值及补全各查询一次");
+                assert_eq!(assumptions, 0);
+            }
+            if expected == Sat {
+                for condition in validate {
+                    assert_eq!(solver.cached_bool_value(&condition).unwrap(), Some(true));
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn entry_branch_witness_prefers_a_selector_inside_the_target() {
+    in_default_process("entry_branch_witness_prefers_a_selector_inside_the_target", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let mode = solver.declare_bitvector(8, info);
+        let mode_is = |n| Eq(Box::new(Var(mode)), Box::new(smtlib::bits64(n, 8)));
+        let off = solver.define_const(mode_is(0), info);
+        let select = solver.define_const(mode_is(1), info);
+        let left = solver.declare_const(Ty::Bool, info);
+        let right = solver.declare_const(Ty::Bool, info);
+        let merged = solver.with_def_attrs(DefAttrs::default().join_choice(), |solver| {
+            solver.define_const(Var(off), info);
+            solver.define_const(Ite(Box::new(Var(select)), Box::new(Var(left)), Box::new(Var(right))), info)
+        });
+        let target = Not(Box::new(Or(Box::new(Var(off)), Box::new(Var(merged)))));
+        let target = solver.translate_exp(&target);
+        let chosen = solver.entry_join_guard(&target).unwrap();
+        assert_eq!(chosen.z3_ast, solver.translate_exp(&Var(select)).z3_ast);
     });
 }
 

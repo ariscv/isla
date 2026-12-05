@@ -1,10 +1,21 @@
 //! RISC-V target 的配置、模型初始化与已有 RV32／RV64 实现。
 use super::*;
+pub(in crate::isarch) mod execution;
 mod input_plan;
 mod platform;
 pub mod pma;
+mod pmp;
+pub mod vector_primops;
 pub(crate) use input_plan::{instruction_width_matches, INSTRUCTION_CODECS};
 pub use platform::RiscvPlatformConfig;
+pub use pmp::{PmpConfig, PmpMode};
+
+fn validate_initial_state(entries: &[InitialRegisterConfig]) -> Result<(), String> {
+    if entries.iter().any(|entry| entry.name == "x0") {
+        return Err("initial_state.x0 不支持覆盖恒零寄存器".into());
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod encoding_slice_tests;
@@ -13,6 +24,9 @@ mod value_hint_tests;
 
 pub trait RISCV<B: BV>: Target<B> {
     fn pmp_symbolic(&self) -> bool;
+    fn clint_enabled(&self) -> bool {
+        true
+    }
     fn ppn_from_pa(&self, pa: u64) -> u64 {
         pa >> 12
     }
@@ -72,7 +86,6 @@ pub trait RISCV<B: BV>: Target<B> {
         &self,
         pmp_config: &PmpConfig,
         symtab: &Symtab,
-        _type_info: &IRTypeInfo,
         default_registers: &mut HashMap<Name, Val<B>>,
     ) -> Result<(), String> {
         let mut pmpcfg_values = HashMap::<u32, u64>::new();
@@ -81,7 +94,6 @@ pub trait RISCV<B: BV>: Target<B> {
             let pmpaddr_value = match rule.mode {
                 PmpMode::Tor | PmpMode::Na4 => rule.base >> 2,
                 PmpMode::Napot => encode_napot(rule.base, rule.size.expect("NAPOT PMP rules require size")),
-                _ => rule.base >> 2,
             };
             insert_register(
                 symtab,
@@ -184,6 +196,27 @@ impl<B: BV> Target<B> for RV32<B> {
     fn value_hint_regions(&self) -> Vec<(u64, u64)> {
         input_plan::pma_hint_regions(self.platform.pma_regions.as_deref())
     }
+
+    fn execution_function(&self, symtab: &Symtab) -> Option<Name> {
+        execution::entry(symtab)
+    }
+
+    fn execution_continuation<'a>(&self, result: &'a Val<B>, symtab: &Symtab) -> Option<(Name, &'a Val<B>)> {
+        execution::continuation(result, symtab)
+    }
+
+    fn witness_preference(&self, instruction: &str, symtab: &Symtab) -> Result<Option<smtlib::Exp<Sym>>, ExecError> {
+        execution::witness_preference(&self.pre_state, instruction, symtab)
+    }
+
+    fn is_illegal_instruction(&self, result: &Val<B>, symtab: &Symtab) -> bool {
+        execution::is_illegal_instruction(result, symtab)
+    }
+
+    fn validate_initial_state(&self, entries: &[InitialRegisterConfig]) -> Result<(), String> {
+        validate_initial_state(entries)
+    }
+
     fn arch_name(&self) -> &'static str {
         "riscv"
     }
@@ -201,8 +234,9 @@ impl<B: BV> Target<B> for RV32<B> {
         defaults: &mut HashMap<Name, Val<B>>,
     ) -> Result<(), String> {
         self.platform = RiscvPlatformConfig::from_merged_toml(merged)?;
+        self.pmp_symbolic = self.platform.pmp.as_ref().is_some_and(|pmp| pmp.symbolic);
         self.model_bindings.clear();
-        self.platform.configure_model(symtab, type_info, defaults)
+        self.platform.configure_model(self, symtab, type_info, defaults)
     }
     fn initialize_execution<'ir>(
         &mut self,
@@ -257,6 +291,9 @@ impl<B: BV> Target<B> for RV32<B> {
 }
 
 impl<B: BV> RISCV<B> for RV32<B> {
+    fn clint_enabled(&self) -> bool {
+        self.platform.clint_enabled.unwrap_or(true)
+    }
     fn pmp_symbolic(&self) -> bool {
         self.pmp_symbolic
     }
@@ -301,6 +338,27 @@ impl<B: BV> Target<B> for RV64<B> {
     fn value_hint_regions(&self) -> Vec<(u64, u64)> {
         input_plan::pma_hint_regions(self.platform.pma_regions.as_deref())
     }
+
+    fn execution_function(&self, symtab: &Symtab) -> Option<Name> {
+        execution::entry(symtab)
+    }
+
+    fn execution_continuation<'a>(&self, result: &'a Val<B>, symtab: &Symtab) -> Option<(Name, &'a Val<B>)> {
+        execution::continuation(result, symtab)
+    }
+
+    fn witness_preference(&self, instruction: &str, symtab: &Symtab) -> Result<Option<smtlib::Exp<Sym>>, ExecError> {
+        execution::witness_preference(&self.pre_state, instruction, symtab)
+    }
+
+    fn is_illegal_instruction(&self, result: &Val<B>, symtab: &Symtab) -> bool {
+        execution::is_illegal_instruction(result, symtab)
+    }
+
+    fn validate_initial_state(&self, entries: &[InitialRegisterConfig]) -> Result<(), String> {
+        validate_initial_state(entries)
+    }
+
     fn initial_state(&self) -> &[InitialRegisterConfig] {
         &self.initial_state
     }
@@ -322,8 +380,9 @@ impl<B: BV> Target<B> for RV64<B> {
         defaults: &mut HashMap<Name, Val<B>>,
     ) -> Result<(), String> {
         self.platform = RiscvPlatformConfig::from_merged_toml(merged)?;
+        self.pmp_symbolic = self.platform.pmp.as_ref().is_some_and(|pmp| pmp.symbolic);
         self.model_bindings.clear();
-        self.platform.configure_model(symtab, type_info, defaults)
+        self.platform.configure_model(self, symtab, type_info, defaults)
     }
     fn initialize_execution<'ir>(
         &mut self,
@@ -387,6 +446,9 @@ impl<B: BV> Target<B> for RV64<B> {
 }
 
 impl<B: BV> RISCV<B> for RV64<B> {
+    fn clint_enabled(&self) -> bool {
+        self.platform.clint_enabled.unwrap_or(true)
+    }
     fn pmp_symbolic(&self) -> bool {
         self.pmp_symbolic
     }

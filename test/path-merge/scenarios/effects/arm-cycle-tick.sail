@@ -3,7 +3,7 @@
 // intent = "原先周期原语被分类为静态效应；合并后按 x 保留推进，尾段依周期数返回 0 或 1。"
 // # 周期原语原先按外部效应拒绝；周期数在汇合点按各臂守卫选择。
 // inputs = { path_x = 1 }
-// expect_rejections = [{ reason = "StateEffect", subreason = "static_primitive", count = 0 }]
+// expect_rejections = [{ reason = "HostIo", subreason = "static_primitive", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x00" }, accesses = [] },
 //   { input = [1], values = { out_value = "#x01" }, accesses = [{ primitive = "cycle_count", args = [] }] },

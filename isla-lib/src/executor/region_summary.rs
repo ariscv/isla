@@ -6,17 +6,7 @@ use crate::primop::{self as effects, Effect};
 #[cfg(test)]
 mod tests;
 
-pub(super) fn constraint_unary<B: BV>(f: primop::Unary<B>) -> bool {
-    std::ptr::fn_addr_eq(f, primop::assume::<B> as primop::Unary<B>)
-}
-pub(super) fn constraint_binary<B: BV>(f: primop::Binary<B>) -> bool {
-    [primop::optimistic_assert::<B> as primop::Binary<B>, primop::pessimistic_assert::<B> as primop::Binary<B>]
-        .iter()
-        .any(|assertion| std::ptr::fn_addr_eq(f, *assertion))
-}
-
-/// 效应等级与静态拒绝证据分别保存：寄存器读可以推演，带条件约束也可重放。
-/// 因此 标为 WritesState 的原语（例如 assume）也可能缺少静态拒绝证据。
+/// 状态访问类型与宿主执行边界各自传播。
 #[derive(Clone, Debug)]
 pub(super) struct FunctionEffect {
     pub effect: Effect,
@@ -36,14 +26,15 @@ impl FunctionEffect {
 }
 
 /// 已加载的原语调用通常已改写为 Primop；特殊内建仍保留 Call 形态。
-fn direct_effect<B: BV>(instr: &Instr<Name, B>, shared: &SharedState<B>) -> Effect {
+pub(super) fn direct_effect<B: BV>(instr: &Instr<Name, B>, shared: &SharedState<B>) -> Effect {
     match instr {
-        Instr::PrimopUnary(_, f, _, _) => effects::unary_effect(*f).expect("一元原语必须分类"),
-        Instr::PrimopBinary(_, f, _, _, _) => effects::binary_effect(*f).expect("二元原语必须分类"),
-        Instr::PrimopVariadic(_, f, _, _) => effects::variadic_effect(*f).expect("多元原语必须分类"),
+        Instr::PrimopUnary(_, f, _, _) => effects::unary_effect(*f).unwrap_or(Effect::HostIo),
+        Instr::PrimopBinary(_, f, _, _, _) => effects::binary_effect(*f).unwrap_or(Effect::HostIo),
+        Instr::PrimopVariadic(_, f, _, _) => shared.variadic_effect(*f).unwrap_or(Effect::HostIo),
         Instr::PrimopReset(_, _, effect, ..) => *effect,
         Instr::Call(_, _, function, _, _) if !shared.functions.contains_key(function) => match *function {
             REG_DEREF | READ_REGISTER_FROM_VECTOR => Effect::ReadsState,
+            RESET_REGISTERS if !shared.reset_registers.is_empty() => Effect::HostIo,
             WRITE_REGISTER_FROM_VECTOR
             | RESET_REGISTERS
             | INTERRUPT_PENDING
@@ -64,19 +55,13 @@ fn direct_effect<B: BV>(instr: &Instr<Name, B>, shared: &SharedState<B>) -> Effe
 
 impl<B: BV> TaskState<B> {
     pub(super) fn effect_summaries(&self, shared: &SharedState<B>) -> &HashMap<Name, FunctionEffect> {
-        self.region_effect_summaries.get_or_init(|| {
-            let limits = self.execution_limits.as_ref();
-            function_effect_summaries(shared, limits.is_some_and(|limits| limits.region_global_state))
-        })
+        self.region_effect_summaries.get_or_init(|| function_effect_summaries(shared))
     }
 }
 
 /// 从格底 Pure 开始，按调用图的 SCC 逆拓扑序处理；分量内迭代到最小不动点。
 /// 递归边只传播已知效应，不凭空增加效应；实际递归仍受共享推演步数预算约束。
-pub(super) fn function_effect_summaries<B: BV>(
-    shared: &SharedState<B>,
-    global_state: bool,
-) -> HashMap<Name, FunctionEffect> {
+pub(super) fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashMap<Name, FunctionEffect> {
     // 函数假设可以跳过实际函数体，原字面量返回不能代表这些调用的结果。
     let assumed: HashSet<_> =
         shared.function_assumptions.iter().map(|(function, _, _)| shared.symtab.lookup(function)).collect();
@@ -195,7 +180,7 @@ pub(super) fn function_effect_summaries<B: BV>(
                 continue;
             }
             let mut effect = direct_effect(instr, shared);
-            let mut rejection = if matches!(instr, Instr::Call(_, _, callee, _, _) if shared.functions.contains_key(callee))
+            let rejection = if matches!(instr, Instr::Call(_, _, callee, _, _) if shared.functions.contains_key(callee))
             {
                 None
             } else {
@@ -237,22 +222,6 @@ pub(super) fn function_effect_summaries<B: BV>(
                 || destination.map_or(false, |loc| !locals.contains(&loc.id()) || matches!(loc, Loc::Addr(_)))
             {
                 effect = effect.max(Effect::WritesState);
-                // 无序的寄存器写（含间接写）共用调用者的访问日志。
-                let mut root = destination;
-                while let Some(Loc::Field(loc, _)) = root {
-                    root = Some(loc);
-                }
-                let register_write = root.is_some_and(|loc| shared.registers.contains_key(&loc.id()));
-                let indirect = matches!(root, Some(Loc::Addr(_)));
-                if !indirect && !global_state && !register_write {
-                    rejection = Some(CachedReject {
-                        reason: SpeculativeRejectReason::CalleeStateWrite,
-                        detail: RejectionDetail::General,
-                        function: *function,
-                        pc,
-                        location: stats::instr_source_loc(instr).unwrap_or(SourceLoc::unknown()),
-                    });
-                }
             }
             summary.join(FunctionEffect { effect, non_returning: false, rejection, constant_return: None });
             if let Instr::Call(_, _, callee, _, _) = instr {
@@ -291,45 +260,21 @@ pub(super) fn instruction_effect<B: BV>(
     defer_call_effect_checks: bool,
 ) -> Option<CachedReject> {
     match instr {
-        Instr::PrimopUnary(_, f, _, _) if primop::cycle_primitive(*f).is_some() => return None,
-        Instr::PrimopBinary(_, f, _, _, _) if primop::is_branch_announce(*f) => return None,
-        Instr::PrimopUnary(_, f, _, _) if constraint_unary(*f) => return None,
-        Instr::PrimopBinary(_, f, _, _, _) if constraint_binary(*f) => return None,
-        Instr::PrimopVariadic(_, f, args, _)
-            if args.len() == 5 && effects::variadic_effect(*f) == Some(Effect::WritesMemory) =>
-        {
-            return None
-        }
         Instr::Call(_, _, function, _, _) if shared.functions.contains_key(function) => {
             let summary = summaries.get(function).expect("IR 函数必须有收敛的效应摘要");
-            // 调用方按现有策略决定是否延后普通函数的传递效应。
+            // 调用方可把被调函数中的宿主调用检查延后到实际执行位置。
             return summary
                 .rejection
                 .as_ref()
                 .filter(|rejection| {
                     !summary.non_returning
-                        && !(defer_call_effect_checks && rejection.reason == SpeculativeRejectReason::StateEffect)
+                        && !(defer_call_effect_checks && rejection.reason == SpeculativeRejectReason::HostIo)
                 })
                 .cloned();
         }
-        // 抽象调用只生成返回值和带守卫的事件，不调用外部实现。
-        Instr::Call(_, _, ABSTRACT_CALL | ABSTRACT_PRIMOP, args, _) if !args.is_empty() => return None,
-        Instr::Call(
-            _,
-            _,
-            REG_DEREF
-            | READ_REGISTER_FROM_VECTOR
-            | WRITE_REGISTER_FROM_VECTOR
-            | INTERNAL_VECTOR_INIT
-            | INTERNAL_VECTOR_UPDATE
-            | ITE_PHI,
-            _,
-            _,
-        ) => return None,
         _ => (),
     }
-    // Unknown 没有可执行实现；保留摘要等级，只有实际到达时才拒绝推演。
-    (!matches!(direct_effect(instr, shared), Effect::Pure | Effect::Unknown | Effect::ReadsMemory)).then(|| {
+    (direct_effect(instr, shared) == Effect::HostIo).then(|| {
         let detail = match instr {
             Instr::PrimopUnary(..) | Instr::PrimopBinary(..) | Instr::PrimopVariadic(..) => {
                 let name = shared.primop_names.get(&std::ptr::from_ref(instr).addr()).cloned().unwrap_or_else(|| {
@@ -337,10 +282,14 @@ pub(super) fn instruction_effect<B: BV>(
                     let name = match instr {
                         Instr::PrimopUnary(_, f, ..) => effects::unary_effect_name(*f),
                         Instr::PrimopBinary(_, f, ..) => effects::binary_effect_name(*f),
-                        Instr::PrimopVariadic(_, f, ..) => effects::variadic_effect_name(*f),
+                        Instr::PrimopVariadic(_, f, ..) => shared
+                            .model_primops
+                            .get(&(*f as usize))
+                            .map(|(name, _)| name.to_string())
+                            .or_else(|| effects::variadic_effect_name(*f)),
                         _ => unreachable!(),
                     };
-                    Arc::from(name.expect("原语必须有注册名"))
+                    name.map_or_else(|| Arc::from("未注册原语"), Arc::from)
                 });
                 RejectionDetail::StaticPrimitive(name)
             }
@@ -358,7 +307,7 @@ pub(super) fn instruction_effect<B: BV>(
             _ => unreachable!("只有原语或特殊调用具有直接拒绝效应"),
         };
         CachedReject {
-            reason: SpeculativeRejectReason::StateEffect,
+            reason: SpeculativeRejectReason::HostIo,
             detail,
             function: function_name,
             pc,
