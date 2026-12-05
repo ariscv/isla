@@ -104,6 +104,7 @@ fn narrow_address_mode_keeps_all_four_decode_values() {
 
 #[test]
 fn finite_bitwise_operands_keep_shared_choices_and_exact_values() {
+    configure_tastic(Tactic::Qfaufbv);
     let config = Config::new();
     let context = Context::new(config);
     let mut solver = Solver::<B64>::new(&context);
@@ -479,6 +480,58 @@ fn boolean_refutation_checks_active_guard_before_old_assertions() {
         solver.rollback_transaction(root);
     });
     assert_eq!(test_query_count(), start);
+}
+
+#[test]
+fn boolean_refutation_skips_projection_setup_for_false_candidates() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let loc = SourceLoc::unknown();
+    let input = solver.declare_bitvector(128, loc);
+    let flag = solver.declare_const(Ty::Bool, loc);
+    solver.assert(Or(Box::new(eq(input, 1)), Box::new(eq(input, 2))));
+    let increment = Bvadd(Box::new(Var(input)), Box::new(integer(1)));
+    let impossible = Eq(Box::new(increment), Box::new(integer(4)));
+    let arm = solver.start_transaction_with_guard(Some(Var(flag)));
+    PROJECT_TRANSLATIONS.set(0);
+    JOINT_ORDINARY_VISITS.set(0);
+    assert!(solver.finite_domain_predicate_impossible(&impossible));
+    assert_eq!(PROJECT_TRANSLATIONS.get(), 0, "目标恒假时无需翻译活动守卫");
+    assert_eq!(JOINT_ORDINARY_VISITS.get(), 0);
+    solver.rollback_transaction(arm);
+}
+
+#[test]
+fn joint_refutation_uses_the_current_compound_guard_after_rebinding() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let loc = SourceLoc::unknown();
+    let memory = Var(solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), loc));
+    let address = Var(solver.declare_bitvector(8, loc));
+    let read = Select(Box::new(memory), Box::new(address));
+    let compare = |n| Eq(Box::new(read.clone()), Box::new(bits64(n, 8)));
+    let fixed = compare(1);
+    solver.assert(fixed.clone());
+
+    let arm = solver.start_transaction();
+    let flag = solver.define_const(fixed, loc);
+    let target =
+        Eq(Box::new(Ite(Box::new(Var(flag)), Box::new(integer(7)), Box::new(integer(9)))), Box::new(integer(9)));
+    for _ in 0..4 {
+        assert!(solver.finite_domain_predicate_impossible(&target));
+    }
+    assert_eq!(solver.check_sat_with(&target, loc), SmtResult::Unsat);
+    solver.rollback_transaction(arm);
+
+    let arm = solver.start_transaction();
+    solver.add(Def::DefineConst(flag, compare(2)));
+    for _ in 0..4 {
+        assert!(!solver.finite_domain_predicate_impossible(&target));
+    }
+    assert_eq!(solver.check_sat_with(&target, loc), SmtResult::Sat);
+    solver.rollback_transaction(arm);
 }
 
 #[test]

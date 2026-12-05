@@ -575,24 +575,33 @@ enum EvaluationPending {
 
 impl Expression {
     fn reachable_inputs(&self) -> HashSet<usize> {
+        self.input_sets(false).0
+    }
+
+    fn input_sets(&self, collect_required: bool) -> (HashSet<usize>, HashSet<usize>) {
         let mut inputs = HashSet::new();
+        let mut required_inputs = HashSet::new();
         let mut seen = HashSet::new();
-        let mut pending = vec![self];
-        while let Some(node) = pending.pop() {
-            if !seen.insert(std::ptr::from_ref(node)) {
+        let mut pending = vec![(self, collect_required)];
+        while let Some((node, required)) = pending.pop() {
+            if !seen.insert((std::ptr::from_ref(node), required)) {
                 continue;
             }
             match &node.0 {
                 Kind::Input(index) => {
                     inputs.insert(*index);
+                    if required {
+                        required_inputs.insert(*index);
+                    }
                 }
                 Kind::Constant(_) => (),
-                Kind::Unary(_, value) => pending.push(value),
-                Kind::Binary(_, left, right) => pending.extend([left.as_ref(), right]),
-                Kind::Select(guard, yes, no) => pending.extend([guard.as_ref(), yes, no]),
+                Kind::Unary(_, value) => pending.push((value, required)),
+                Kind::Binary(_, left, right) => pending.extend([(left.as_ref(), required), (right, required)]),
+                // 两个值臂各按需访问。只有守卫能由这个节点保证求值。
+                Kind::Select(guard, yes, no) => pending.extend([(guard.as_ref(), required), (yes, false), (no, false)]),
             }
         }
-        inputs
+        (inputs, required_inputs)
     }
 
     // 返回本次求值所需的下一个输入。多个操作数引用同一输入时复用其赋值。
@@ -894,21 +903,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let excluded = graph.visit(&root, None, |mut value, _, _, _| value.structural_bool() == Some(false));
                 return (!stopping()).then_some(excluded);
             }
-            let reachable = root.reachable_inputs();
-            if reachable.is_empty() && graph.state.inputs.is_empty() {
+            if graph.state.inputs.is_empty() {
                 return None;
             }
             let batch_refutation = skip_false && self.ctx.has_unbounded_rewriting();
             let stage1 = super::scalar::enabled();
-            // 先化简前件，互斥臂留下的整条断言无需翻译。兼容其它投影入口的原式缓存。
             let ordinary = prefix.ordinary_assertion_count();
-            if stage1 {
-                prefix.translate_projection_guards(self, &mut prefix.index.projection.borrow_mut());
-            }
             let has_arm_guards = self.region_queries_deferred() && !self.transaction_conditions.is_empty();
-            if has_arm_guards {
-                prefix.index.arm_facts.borrow_mut().update_guards(self, prefix);
-            }
             // 此入口仅以 Unsat 排除候选，局部前提仍有解时返回未证成。
             // 精确枚举继续使用完整前缀。保留原下标以复用同一断言的翻译缓存。
             let start = if skip_false {
@@ -922,10 +923,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     serde_json::json!({"kind":"loop_refutation_roots", "window":start, "count":ordinary - start})
                 );
             }
-            let mut dependencies =
-                rewrites::InputDependencies::new(reachable.iter().map(|&i| (i, graph.state.inputs[i].anchor.z3_ast)));
+            let mut dependencies: Option<(HashSet<usize>, rewrites::InputDependencies)> = None;
+            let guard_projection = std::cell::OnceCell::new();
             let mut source_dependencies = None;
-            let mut prepare = |index: usize, dependencies: &mut rewrites::InputDependencies| {
+            let mut prepare = |index: usize, dependencies: &mut Option<_>| {
+                guard_projection.get_or_init(|| {
+                    if stage1 {
+                        prefix.translate_projection_guards(self, &mut prefix.index.projection.borrow_mut());
+                    }
+                    // 化简普通断言的前件，整条消去时无需翻译断言本身。
+                    if has_arm_guards {
+                        prefix.index.arm_facts.borrow_mut().update_guards(self, prefix);
+                    }
+                });
                 let is_guard = index >= ordinary;
                 let exp = if is_guard {
                     &self.transaction_conditions[index - ordinary]
@@ -950,6 +960,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 } else {
                     self.translate_exp(reduced.as_ref())
                 };
+                let (reachable, dependencies) = dependencies.get_or_insert_with(|| {
+                    let (reachable, required) = root.input_sets(batch_refutation);
+                    let dependencies = rewrites::InputDependencies::with_required(
+                        reachable.iter().map(|&i| (i, graph.state.inputs[i].anchor.z3_ast, required.contains(&i))),
+                    );
+                    (reachable, dependencies)
+                });
                 let mask = dependencies.mask(ast.z3_ast, ast.ctx.z3_ctx)?;
                 let inputs = direct_inputs(reduced.as_ref());
                 // 原生化简可能消去了输入，原始定义的依赖也参与判定。
@@ -966,11 +983,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     });
                 Some((reduced, inputs, ast, mask, depends))
             };
-            let mut facts = Vec::new();
+            let mut facts = None;
             let guard_count = self.transaction_conditions.len();
-            for index in (0..ordinary - start).chain(ordinary..ordinary + guard_count) {
-                let entry = std::cell::OnceCell::new();
-                if !batch_refutation {
+            let mut negative_atoms = Vec::new();
+            let mut literals = HashMap::new();
+            if !batch_refutation {
+                let mut prepared = Vec::new();
+                for index in (0..ordinary - start).chain(ordinary..ordinary + guard_count) {
                     let Some((exp, inputs, ast, mask, depends)) = prepare(index, &mut dependencies) else {
                         if stopping() {
                             return None;
@@ -984,22 +1003,16 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                             None => (),
                         }
                     }
-                    entry.get_or_init(|| Some((exp, inputs, ast, mask, depends)));
+                    prepared.push((index, std::cell::OnceCell::from(Some((exp, inputs, ast, mask, depends)))));
                 }
-                facts.push((index, entry));
-            }
-            // 反证先读活动守卫。每条普通断言只在有候选抵达时才翻译并计算依赖。
-            if batch_refutation {
-                facts.rotate_right(guard_count);
-            }
-            let mut negative_atoms = Vec::new();
-            let mut literals = HashMap::new();
-            for sym in prefix.bool_symbols().filter(|_| !batch_refutation) {
-                let atom = self.decls[&sym].ast();
-                let negative = atom.mk_not();
-                literals.insert(atom.z3_ast, (sym, true));
-                literals.insert(negative.z3_ast, (sym, false));
-                negative_atoms.push(negative);
+                facts = Some(prepared);
+                for sym in prefix.bool_symbols() {
+                    let atom = self.decls[&sym].ast();
+                    let negative = atom.mk_not();
+                    literals.insert(atom.z3_ast, (sym, true));
+                    literals.insert(negative.z3_ast, (sym, false));
+                    negative_atoms.push(negative);
+                }
             }
             // 同一组已赋值符号的依赖只取决于原定义，与具体值无关。只在当前证明内
             // 复用最近一组符号的判定，定义版本或活动前缀变化后会重新初始化。
@@ -1062,6 +1075,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let mut reuse_witness = self.has_stashed_model() && bindings.is_empty();
                 let mut possible = true;
                 let mut guard_and_binding_residuals = Vec::new();
+                // 有候选需要反证时才准备断言槽，先访问活动守卫。
+                let facts = facts.get_or_insert_with(|| {
+                    (ordinary..ordinary + guard_count)
+                        .chain(0..ordinary - start)
+                        .map(|index| (index, std::cell::OnceCell::new()))
+                        .collect()
+                });
                 for pos in 0..facts.len() + bindings.len() {
                     let (source, original, is_guard) = if let Some((index, entry)) = facts.get(pos) {
                         let Some((exp, inputs, ast, mask, depends)) =
@@ -1110,7 +1130,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     } else {
                         &free_replacements
                     };
-                    let inputs = if source.is_some() { &mut dependencies } else { &mut binding_dependencies };
+                    let inputs = if source.is_some() {
+                        &mut dependencies.as_mut().expect("已准备的断言必须已有依赖掩码").1
+                    } else {
+                        &mut binding_dependencies
+                    };
                     let narrowed = if batch_refutation {
                         let substituted = if relevant.is_empty() {
                             Some((original.clone(), None))

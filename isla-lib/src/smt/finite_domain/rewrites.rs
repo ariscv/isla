@@ -242,15 +242,26 @@ impl<'ctx> Rewrites<'ctx> {
 
 // 根由本次联合查询持有。取模碰撞只多标记依赖，不漏掉实际的替换。
 pub(super) struct InputDependencies {
-    anchors: HashMap<Z3_ast, u128>,
+    anchors: HashMap<Z3_ast, (u128, bool)>,
     nodes: ahash::AHashMap<Z3_ast, u128>,
 }
 
 impl InputDependencies {
+    #[cfg(test)]
+    pub(super) fn cached_mask_count(&self) -> usize {
+        self.nodes.len()
+    }
+
     pub(super) fn new(inputs: impl Iterator<Item = (usize, Z3_ast)>) -> Self {
+        Self::with_required(inputs.map(|(index, anchor)| (index, anchor, false)))
+    }
+
+    pub(super) fn with_required(inputs: impl Iterator<Item = (usize, Z3_ast, bool)>) -> Self {
         let mut anchors = HashMap::new();
-        for (index, anchor) in inputs {
-            *anchors.entry(anchor).or_insert(0) |= arithmetic::input_bit(index);
+        for (index, anchor, required) in inputs {
+            let (mask, always_replaced) = anchors.entry(anchor).or_insert((0, false));
+            *mask |= arithmetic::input_bit(index);
+            *always_replaced |= required;
         }
         Self { anchors, nodes: Default::default() }
     }
@@ -259,38 +270,44 @@ impl InputDependencies {
         if let Some(&mask) = self.nodes.get(&root) {
             return Some(mask);
         }
-        let mut pending = vec![(root, false)];
-        while let Some((node, expanded)) = pending.pop() {
+        let single_anchor = self.anchors.len() == 1;
+        let mut pending = vec![(root, 0)];
+        let mut masks = Vec::new();
+        while let Some((node, children)) = pending.pop() {
             if stopping() {
                 return None;
             }
-            if self.nodes.contains_key(&node) {
-                continue;
+            if children == 0 {
+                if let Some(&cached) = self.nodes.get(&node) {
+                    masks.push(cached);
+                    continue;
+                }
             }
-            let mut mask = self.anchors.get(&node).copied().unwrap_or(0);
-            unsafe {
-                match ast_children(z3, node) {
-                    AstChildren::Application(app, arity) => {
-                        let children = (0..arity).map(|i| Z3_get_app_arg(z3, app, i));
-                        if !expanded {
-                            pending.push((node, true));
-                            pending.extend(
-                                children.filter(|child| !self.nodes.contains_key(child)).map(|child| (child, false)),
-                            );
+            let (mut mask, required) = self.anchors.get(&node).copied().unwrap_or_default();
+            if children != 0 {
+                let first = masks.len() - children as usize;
+                for child in masks.drain(first..) {
+                    mask |= child;
+                }
+            } else if mask == 0 || !(required || single_anchor) {
+                // 同时代入在命中的节点处结束。该锚点生效时，无需记录它后代的依赖。
+                unsafe {
+                    match ast_children(z3, node) {
+                        AstChildren::Application(app, arity) => {
+                            pending.push((node, arity));
+                            pending.extend((0..arity).map(|i| (Z3_get_app_arg(z3, app, i), 0)));
                             continue;
                         }
-                        for child in children {
-                            mask |= self.nodes[&child];
-                        }
+                        AstChildren::Leaf => (),
+                        // 量词的绑定深度和模式交给 Z3 按替换表处理。
+                        AstChildren::Opaque => mask = u128::MAX,
                     }
-                    AstChildren::Leaf => (),
-                    // Z3 按完整替换表处理量词的绑定深度和模式。
-                    AstChildren::Opaque => mask = u128::MAX,
                 }
             }
             self.nodes.insert(node, mask);
+            masks.push(mask);
         }
-        Some(self.nodes[&root])
+        Some(masks.pop().expect("根节点必须已有依赖掩码"))
     }
 }
 
@@ -317,7 +334,7 @@ impl<'ctx> SubgraphRewrites<'ctx> {
     ) -> Option<(Ast<'ctx>, Option<bool>)> {
         let z3 = original.ctx.z3_ctx;
         let root = original.z3_ast;
-        let active = replacements.iter().fold(0, |mask, (from, _)| mask | dependencies.anchors[from]);
+        let active = replacements.iter().fold(0, |mask, (from, _)| mask | dependencies.anchors[from].0);
         if dependencies.mask(root, z3)? & active == 0 {
             return (!stopping()).then(|| (original.clone(), None));
         }
@@ -347,7 +364,7 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                 replacements
                     .iter()
                     .copied()
-                    .filter(|(from, _)| dependencies.anchors[from] & mask != 0)
+                    .filter(|(from, _)| dependencies.anchors[from].0 & mask != 0)
                     .collect::<Vec<_>>()
             });
             let table = tables.get_mut(local.as_slice());
