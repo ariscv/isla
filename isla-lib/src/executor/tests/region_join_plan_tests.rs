@@ -156,6 +156,51 @@ struct PlanCase<'ctx> {
     condition: Sym,
 }
 
+#[test]
+fn effects155_join_preserves_assumptions_and_pc_counts() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let function = test_name(9011);
+    let pc = B64::new(0x1000, 64);
+    for (right_assumption, right_count, groups) in [(true, 2, 1), (false, 2, 2), (true, 3, 2)] {
+        let mut case = PlanCase::new(&ctx, |_, _, _| vec![Val::Bool(false); 2]);
+        case.leaves[0].function_assumptions = Arc::new(HashMap::from([(function, vec![(vec![], Val::Bool(true))])]));
+        case.leaves[0].pc_counts = Arc::new(HashMap::from([(pc, 2)]));
+        case.leaves[1].function_assumptions =
+            Arc::new(HashMap::from([(function, vec![(vec![], Val::Bool(right_assumption))])]));
+        case.leaves[1].pc_counts = Arc::new(HashMap::from([(pc, right_count)]));
+        let plan = case.prepare(case.arrivals(&[0, 1]));
+        assert_eq!(plan.groups().len(), groups);
+        let joined =
+            plan.construct(&case.base, &case.region, &case.state, &case.shared, &mut case.solver, info()).unwrap();
+        if let join_groups::Joined::Complete { arms, pair } = joined {
+            let mut merged = case.base.clone();
+            region_engine::finish_prepared_region(
+                region_merge::next_region_record(),
+                case.condition,
+                &case.region,
+                &case.base,
+                arms,
+                &mut merged,
+                &case.state,
+                &case.shared,
+                &mut case.solver,
+                info(),
+                pair,
+            )
+            .unwrap();
+            assert_eq!(merged.function_assumptions[&function], [(vec![], Val::Bool(true))]);
+            assert_eq!(merged.pc_counts[&pc], 2);
+        } else {
+            let join_groups::Joined::Groups { frames, .. } = joined else { panic!("须交付完整的汇合计划") };
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0].0.pc_counts[&pc], 2);
+            assert_eq!(frames[1].0.pc_counts[&pc], right_count);
+            assert_eq!(frames[1].0.function_assumptions[&function], [(vec![], Val::Bool(right_assumption))]);
+        }
+    }
+}
+
 impl<'ctx> PlanCase<'ctx> {
     fn new(ctx: &'ctx Context, values: impl FnOnce(Sym, Name, Name) -> Vec<Val<B64>>) -> Self {
         let mut shared = empty_shared_state();

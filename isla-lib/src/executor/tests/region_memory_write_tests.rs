@@ -807,6 +807,121 @@ fn local_and_remote_arms_deliver_fresh_symbols_and_ordered_events() {
 #[derive(Clone)]
 pub(super) struct CountingDevice(pub(super) Arc<AtomicUsize>);
 
+#[test]
+fn effects155_empty_tagged_data_dispatches_to_device() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let writes = Arc::new(AtomicUsize::new(0));
+    let mut frame = make_frame(vec![Instr::End]);
+    frame
+        .memory_mut()
+        .add_region(crate::memory::Region::Custom(BASE..BASE + 1, Box::new(CountingDevice(writes.clone()))));
+    let address = Val::Bits(B64::new(BASE, 64));
+    let tag = Val::Bits(B64::new(1, 1));
+    let primitives = primop::variadic_primops();
+    let data_args = vec![Val::Unit, address.clone(), Val::I128(0), Val::Bits(B64::zero_width()), tag.clone()];
+    let region = Arc::new(crate::ir::regions::Region {
+        branch_pc: 0,
+        has_back_edge: false,
+        join: crate::ir::regions::RegionPoint::FunctionExit,
+        nodes: Default::default(),
+        kind: crate::ir::regions::RegionKind::Reconvergent,
+        local_variables: Default::default(),
+    });
+    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let mut speculative =
+        region_merge::prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, &state, info());
+    assert!(matches!(
+        primitives["platform_write_memt"](data_args.clone(), &mut solver, &mut speculative, info()),
+        Err(ExecError::SpeculativeReject { reason: SpeculativeRejectReason::HostIo, .. })
+    ));
+    assert_eq!(writes.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        primitives["platform_write_memt"](data_args, &mut solver, &mut frame, info()).unwrap(),
+        Val::Bool(false)
+    );
+    assert!(matches!(
+        primitives["platform_write_tag"](vec![Val::Unit, address, tag], &mut solver, &mut frame, info()).unwrap(),
+        Val::Symbolic(_)
+    ));
+    assert_eq!(writes.load(Ordering::Relaxed), 1);
+    let writes: Vec<_> = solver.trace().events_with_guards_rev().filter(|(event, _)| event.is_memory_write()).collect();
+    assert!(matches!(writes.as_slice(), [(Event::WriteMem { bytes: 0, tag_value: Some(_), .. }, None)]));
+}
+
+#[test]
+fn effects155_no_smt_excluded_writes_deliver_ordered_error_and_normal_leaves() {
+    if !crate::run_in_test_process(concat!(
+        module_path!(),
+        "::effects155_no_smt_excluded_writes_deliver_ordered_error_and_normal_leaves"
+    )) {
+        return;
+    }
+    crate::config::RegionOptions { arm_error_leaf: true, ..Default::default() }.configure();
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    for sequential in [false, true] {
+        let mut config = Config::new();
+        config.solver_options.no_smt = true;
+        let context = Context::new(config);
+        let mut solver = Solver::<B64>::new(&context);
+        let fault = solver.declare_const(smtlib::Ty::Bool, info());
+        let good_address = solver.define_bitvector(bits64(BASE, 64), info());
+        let bad_address = solver.define_bitvector(bits64(BASE + 8, 64), info());
+        let [input, good, bad, dst] = [9044, 9045, 9046, 9047].map(test_name);
+        let mut frame = make_frame(vec![
+            Instr::Jump(Exp::Id(input), 4, info()),
+            store(dst, Exp::Id(good), 1, 0xA0),
+            store(dst, Exp::Id(good), 1, 0xB0),
+            Instr::Goto(7),
+            store(dst, Exp::Id(good), 1, 0xC0),
+            store(dst, Exp::Id(bad), 1, 0xD0),
+            Instr::Goto(7),
+            Instr::End,
+        ]);
+        frame.vars_mut().extend([
+            (input, UVal::Init(Val::Symbolic(fault))),
+            (good, UVal::Init(Val::Symbolic(good_address))),
+            (bad, UVal::Init(Val::Symbolic(bad_address))),
+            (dst, UVal::Init(Val::Bool(false))),
+            (RETURN, UVal::Init(Val::Bool(true))),
+        ]);
+        frame.memory_mut().add_excluded_region(BASE + 8..BASE + 9);
+        if sequential {
+            crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
+        }
+        let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+        let outcomes = Mutex::new(Vec::new());
+        start_single(
+            frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
+            &empty_shared_state(),
+            &outcomes,
+            &|_, _, result, _, mut solver, outcomes| {
+                let (failed, expected): (_, &[_]) = match result {
+                    Ok((Run::Finished(Val::Bool(true)), _)) => {
+                        (false, &[(Access::Write, BASE, 1, 0xA0), (Access::Write, BASE, 1, 0xB0)])
+                    }
+                    Err((ExecError::BadWrite(_), frame)) => {
+                        assert!(frame.arm_error.is_some(), "须交付区域错误叶");
+                        assert_eq!(frame.pc, 5);
+                        (true, &[(Access::Write, BASE, 1, 0xC0)])
+                    }
+                    other => panic!("需交付正常写入或排除区域错误：{:?}", other.err().map(|(e, _)| e)),
+                };
+                let point = checkpoint(&mut solver);
+                let verify_context = Context::new(Config::new());
+                let mut verify = Solver::from_checkpoint(&verify_context, point.clone());
+                assert_memory_events(&mut verify, point.trace().as_ref().unwrap(), expected, None);
+                assert_equivalent(&mut verify, Formula::Var(fault), Formula::Bool(failed));
+                outcomes.lock().unwrap().push(failed);
+            },
+        );
+        let mut outcomes = outcomes.into_inner().unwrap();
+        outcomes.sort_unstable();
+        assert_eq!(outcomes, [false, true]);
+    }
+}
+
 impl crate::memory::CustomRegion<B64> for CountingDevice {
     fn read(&self, _: Val<B64>, _: u64, _: u32, _: &mut Solver<B64>, _: bool) -> Result<Val<B64>, ExecError> {
         panic!("此夹具只检查设备写入")

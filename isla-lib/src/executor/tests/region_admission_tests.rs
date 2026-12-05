@@ -157,7 +157,7 @@ fn diagnostics_region_rejection_keeps_the_origin_across_attempts() {
                 .write_memory(
                     Val::Unit,
                     Val::Bits(B64::new(DEFERRED_WRITE_BASE, 64)),
-                    Val::Bits(B64::zeros(8)),
+                    Some(Val::Bits(B64::zeros(8))),
                     None,
                     &mut solver,
                     crate::smt::WriteOpts::default(),
@@ -319,7 +319,7 @@ fn zhost_io_fixture(zu) {
             .write_memory(
                 Val::Unit,
                 address,
-                Val::Bits(B64::zeros(8)),
+                Some(Val::Bits(B64::zeros(8))),
                 None,
                 &mut solver,
                 crate::smt::WriteOpts::default(),

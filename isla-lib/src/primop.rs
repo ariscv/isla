@@ -4967,7 +4967,7 @@ pub(crate) fn write_mem<B: BV>(
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.write_memory(args[0].clone(), args[2].clone(), args[4].clone(), None, solver, WriteOpts::default())
+    frame.write_memory(args[0].clone(), args[2].clone(), Some(args[4].clone()), None, solver, WriteOpts::default())
 }
 
 pub(crate) fn write_mem_exclusive<B: BV>(
@@ -4976,7 +4976,7 @@ pub(crate) fn write_mem_exclusive<B: BV>(
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.write_memory(args[0].clone(), args[2].clone(), args[4].clone(), None, solver, WriteOpts::exclusive())
+    frame.write_memory(args[0].clone(), args[2].clone(), Some(args[4].clone()), None, solver, WriteOpts::exclusive())
 }
 
 fn write_memt<B: BV>(
@@ -4988,7 +4988,7 @@ fn write_memt<B: BV>(
     frame.write_memory(
         args[0].clone(),
         args[1].clone(),
-        args[3].clone(),
+        Some(args[3].clone()),
         Some(args[4].clone()),
         solver,
         WriteOpts::default(),
@@ -5001,14 +5001,7 @@ fn write_tag<B: BV>(
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.write_memory(
-        args[0].clone(),
-        args[1].clone(),
-        Val::Bits(B::zero_width()),
-        Some(args[2].clone()),
-        solver,
-        WriteOpts::default(),
-    )
+    frame.write_memory(args[0].clone(), args[1].clone(), None, Some(args[2].clone()), solver, WriteOpts::default())
 }
 
 fn bad_write<B: BV>(_: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {

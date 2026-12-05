@@ -875,6 +875,8 @@ fn prepare_state<'ir, B: BV>(
         || !at_join(left)
         || !at_join(right)
         || !std::ptr::eq(left.instrs, right.instrs)
+        || left.function_assumptions != right.function_assumptions
+        || left.pc_counts != right.pc_counts
         || !match (&left.stack_call, &right.stack_call) {
             (None, None) => true,
             (Some(left), Some(right)) => Arc::ptr_eq(left, right),
@@ -897,6 +899,8 @@ fn prepare_state<'ir, B: BV>(
         return Err(incompatible());
     }
     let mut merged = base.clone();
+    merged.function_assumptions = left.function_assumptions.clone();
+    merged.pc_counts = left.pc_counts.clone();
     if left.local_state.cycles != right.local_state.cycles {
         let left = left.local_state.cycles.as_ref().unwrap_or(&Val::I128(0));
         let right = right.local_state.cycles.as_ref().unwrap_or(&Val::I128(0));

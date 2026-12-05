@@ -753,13 +753,15 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         &mut self,
         kind: Val<B>,
         address: Val<B>,
-        data: Val<B>,
+        data: Option<Val<B>>,
         tag: Option<Val<B>>,
         solver: &mut Solver<B>,
         opts: crate::smt::WriteOpts,
     ) -> Result<Val<B>, ExecError> {
         if self.local_state.speculative_access.is_some() {
-            if let Some(reason) = self.memory.speculative_ram_write_rejection(&address, &data, tag.as_ref(), solver)? {
+            if let Some(reason) =
+                self.memory.speculative_ram_write_rejection(&address, data.as_ref(), tag.as_ref(), solver)?
+            {
                 return Err(super::region_merge::reject_with_detail(
                     self,
                     super::SpeculativeRejectReason::HostIo,
@@ -767,7 +769,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
                 ));
             }
         }
-        self.memory_mut().write(kind, address, data, solver, tag, opts)
+        self.memory_mut().write_request(kind, address, data, solver, tag, opts)
     }
 
     pub fn set_memory(&mut self, memory: Memory<B>) -> &mut Self {

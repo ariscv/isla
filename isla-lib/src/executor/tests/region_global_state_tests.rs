@@ -54,6 +54,10 @@ fn nested_callees_deliver_guarded_global_let_writes() {
         &move |_, _, result, _, mut solver, output| {
             let Ok((Run::Finished(value), frame)) = result else { panic!("须交付正常出口") };
             let UVal::Init(global_value) = &frame.lets()[&global] else { panic!("须保留全局槽") };
+            for direction in [false, true] {
+                let input = smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(branch)), Box::new(smtlib::Exp::Bool(direction)));
+                assert_eq!(solver.check_sat_with(&input, info()), SmtResult::Sat);
+            }
             for value in [&value, global_value] {
                 let differs =
                     smtlib::Exp::Neq(Box::new(smt_value(value, info()).unwrap()), Box::new(smtlib::Exp::Var(branch)));
