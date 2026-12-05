@@ -483,6 +483,26 @@ fn boolean_refutation_checks_active_guard_before_old_assertions() {
 }
 
 #[test]
+fn boolean_refutation_skips_projection_setup_for_false_candidates() {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let loc = SourceLoc::unknown();
+    let input = solver.declare_bitvector(128, loc);
+    let flag = solver.declare_const(Ty::Bool, loc);
+    solver.assert(Or(Box::new(eq(input, 1)), Box::new(eq(input, 2))));
+    let increment = Bvadd(Box::new(Var(input)), Box::new(integer(1)));
+    let impossible = Eq(Box::new(increment), Box::new(integer(4)));
+    let arm = solver.start_transaction_with_guard(Some(Var(flag)));
+    PROJECT_TRANSLATIONS.set(0);
+    JOINT_ORDINARY_VISITS.set(0);
+    assert!(solver.finite_domain_predicate_impossible(&impossible));
+    assert_eq!(PROJECT_TRANSLATIONS.get(), 0, "目标恒假时无需翻译活动守卫");
+    assert_eq!(JOINT_ORDINARY_VISITS.get(), 0);
+    solver.rollback_transaction(arm);
+}
+
+#[test]
 fn joint_refutation_uses_the_current_compound_guard_after_rebinding() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());
