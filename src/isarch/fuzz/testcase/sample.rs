@@ -450,6 +450,11 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     }
     for (key, value) in [("satp_modes", satp >> 60), ("instructions", u64::from(instruction.word))] {
         if let Some(values) = scenario.get(key) {
+            // `instructions` 未提供时，指令已由 `instruction()` 限定为受支持的标量访存编码。
+            // `null` 与省略等价；其他显式值仍必须是包含具体编码的白名单。
+            if key == "instructions" && values.is_null() {
+                continue;
+            }
             if !values
                 .as_array()
                 .ok_or("场景列表必须为数组")?
