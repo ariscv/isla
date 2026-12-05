@@ -2597,6 +2597,17 @@ fn run_loop_inner<'ir, 'task, B: BV>(
         if region_step? {
             return Ok(Run::Suspended);
         }
+        let entry_boundary = frame.shared_entry_boundary();
+        if let (Some(boundary), Some(execution)) = (entry_boundary, &mut frame.region_execution) {
+            if execution.entry_boundary_exit != Some(boundary) {
+                return Err(ExecError::EntryPrefixBoundary);
+            }
+            if timeout.timed_out_with(|| frame.path_timing.snapshot()) {
+                return Err(ExecError::Timeout);
+            }
+            execution.ordinary_effect = Some(region_merge::ordinary_effect::Frontier::EntryBoundary(boundary));
+            return Ok(Run::Suspended);
+        }
         *instruction = region_merge::prefix_commit::Instruction::start(frame, solver);
         let scheduled_errors = instruction
             .as_ref()
@@ -2608,9 +2619,6 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 stats::merge_diagnostics::record_current_site(frame.function_name, frame.pc, &shared_state.symtab);
             }
             stats::region_progress::step(frame, &shared_state.symtab, solver);
-            if frame.region_execution.is_some() && frame.at_shared_entry_boundary() {
-                return Err(ExecError::EntryPrefixBoundary);
-            }
             if frame.region_execution.as_ref().is_some_and(|execution| execution.ordinary_effect_exits)
                 && !timeout.timed_out_with(|| frame.path_timing.snapshot())
             {
@@ -2675,8 +2683,8 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 .is_some_and(|limits| limits.merge_concrete_values && limits.region_loop_analysis)
             && region_merge::policy(frame, task_state, stats::instr_source_loc(&frame.instrs[frame.pc]).unwrap())
                 != crate::config::MergeMode::Off
-            && frame.contains_entry_boundary(|pc| pc == frame.pc);
-        if frame.at_shared_entry_boundary() || call_region {
+            && frame.entry_boundaries().any(|(_, pc)| pc == frame.pc);
+        if entry_boundary.is_some() || call_region {
             if frame.region_execution.is_some() {
                 return Err(ExecError::EntryPrefixBoundary);
             }

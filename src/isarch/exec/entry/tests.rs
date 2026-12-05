@@ -827,6 +827,118 @@ fn guard_projection_rejects_aliases_and_suffix_enum_sorts() {
 }
 
 #[test]
+fn a_single_entry_boundary_reuses_the_merged_prefix() {
+    use isla_lib::executor::RegionRecordOutcome;
+
+    isla_lib::smt::configure_tastic(Tactic::Qfaufbv);
+    let loc = SourceLoc::unknown();
+    let mut symtab = Symtab::new();
+    let [root, select, branch, fault, accum] =
+        ["zroot", "zselect", "zbranch", "zfault", "zaccum"].map(|name| symtab.intern(name));
+    let mut body = vec![Instr::Init(accum, Ty::Bool, IrExp::Bool(false), loc)];
+    let entry = body.len();
+    body.push(Instr::Jump(IrExp::Id(fault), 0, loc));
+    let prefix: Vec<_> = (0..5)
+        .map(|_| {
+            let pc = body.len();
+            body.extend([
+                Instr::Jump(IrExp::Id(branch), pc + 2, loc),
+                Instr::Goto(pc + 3),
+                Instr::Copy(Loc::Id(accum), IrExp::Call(Op::Not, vec![IrExp::Id(accum)]), loc),
+            ]);
+            pc
+        })
+        .collect();
+    let resume = body.len();
+    body.extend([
+        Instr::Copy(Loc::Id(RETURN), IrExp::Call(Op::Or, vec![IrExp::Id(select), IrExp::Id(accum)]), loc),
+        Instr::End,
+    ]);
+    body[entry] = Instr::Jump(IrExp::Id(fault), body.len(), loc);
+    body.extend([Instr::Copy(Loc::Id(RETURN), IrExp::Bool(false), loc), Instr::End]);
+    let defs = [Def::Val(root, vec![Ty::Bool; 3], Ty::Bool), Def::Fn(root, vec![select, branch, fault], body)];
+    let shared = state(symtab, &defs);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let [selector, branch_flag, fault_flag] =
+        [(); 3].map(|()| solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, loc));
+    let base = checkpoint(&mut solver);
+    let args = [Val::Symbolic(selector), Val::Symbolic(branch_flag), Val::Symbolic(fault_flag)];
+    let encodings: Vec<_> = [false, true]
+        .into_iter()
+        .map(|side| {
+            let mut solver = Solver::from_checkpoint(&ctx, base.clone());
+            solver.assert(literal(selector, side));
+            (Val::Bits(B64::new(u64::from(side), 1)), checkpoint(&mut solver))
+        })
+        .collect();
+    let task = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+    let planned = plan(encodings.clone(), &base, root, &args, &shared, &task);
+    assert_eq!(planned.len(), 1);
+    assert_eq!(
+        planned[0].group.as_ref().unwrap().resume_at.as_ref(),
+        [EntryResume { function: root, pc: resume, callers: vec![] }]
+    );
+
+    let run = |roots: Vec<Entry<B64>>| {
+        let (params, ret, body) = &shared.functions[&root];
+        let initial = LocalFrame::new(root, params, ret, Some(&args), body);
+        let tasks = roots
+            .into_iter()
+            .map(|entry| {
+                entry.with_frame(initial.clone(), 2).task_with_checkpoint(TaskId::fresh(), &task, entry.checkpoint)
+            })
+            .collect();
+        let out = Arc::new(Mutex::new((0, Vec::new(), Vec::new())));
+        start_multi(2, None, tasks, &shared, Arc::clone(&out), &|_, _, result, _, mut solver, out| {
+            let Ok((Run::Finished(value), mut frame)) = result else { panic!("预期正常终态") };
+            let prefix_ids: Vec<_> = frame
+                .region_merge_records()
+                .iter()
+                .filter(|record| prefix.contains(&record.branch_pc) && record.outcome == RegionRecordOutcome::Merged)
+                .map(|record| record.record_id)
+                .collect();
+            let consumer = solver.check_sat_with(&literal(fault_flag, true), loc) == SmtResult::Unsat;
+            let siblings = frame.restore_entries(&mut solver);
+            assert!(!consumer || siblings.is_none(), "消费差异字段前必须恢复编码");
+            let record = |solver: &mut Solver<B64>| {
+                let (guard, value) = checkpoint(solver)
+                    .project_smt_suffix(&base, isla_lib::primop_util::smt_value(&value, loc).unwrap())
+                    .unwrap();
+                out.lock().unwrap().2.push((guard, value));
+            };
+            record(&mut solver);
+            if consumer {
+                out.lock().unwrap().1.push(prefix_ids);
+            }
+            if let Some(siblings) = siblings {
+                out.lock().unwrap().0 += 1;
+                for (_, point) in siblings {
+                    record(&mut Solver::from_checkpoint(solver.context(), point));
+                }
+            }
+        });
+        Arc::try_unwrap(out).unwrap().into_inner().unwrap()
+    };
+    let (shared_early, common, actual) = run(planned);
+    assert_eq!(common.len(), 2);
+    assert_eq!(common[0].len(), prefix.len());
+    assert_eq!(common[0], common[1], "各编码必须继承同一次公共前缀执行的汇合记录");
+    assert_eq!(shared_early, 1, "提前返回的臂应保留共享编码");
+    let (_, _, expected) = run(entries(encodings));
+    let defined = |paths: &[(Exp<Sym>, Exp<Sym>)], value: bool| {
+        paths.iter().fold(Exp::Bool(false), |domain, (guard, result)| {
+            let result = Exp::Eq(Box::new(result.clone()), Box::new(Exp::Bool(value)));
+            Exp::Or(Box::new(domain), Box::new(Exp::And(Box::new(guard.clone()), Box::new(result))))
+        })
+    };
+    for value in [false, true] {
+        let diff = Exp::Neq(Box::new(defined(&actual, value)), Box::new(defined(&expected, value)));
+        assert_eq!(solver.check_sat_with(&diff, loc), SmtResult::Unsat);
+    }
+}
+
+#[test]
 fn a_region_with_two_entry_boundaries_keeps_the_original_joins_and_signatures() {
     isla_lib::smt::configure_tastic(Tactic::Qfaufbv);
     let loc = SourceLoc::unknown();
