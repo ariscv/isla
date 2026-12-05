@@ -332,8 +332,23 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         return Err("真 S 态入口要求 Supervisor 前态".into());
     }
     let menvcfg = bits(&pre.get("menvcfg").ok_or("缺少 menvcfg")?["struct"]["bits"], 64)?;
-    if status & (1 << 17) != 0 || menvcfg != integer(&platform.csr_init["menvcfg"])? {
-        return Err("入口要求 MPRV=0 且 menvcfg 与平台配置一致".into());
+    if status & (1 << 17) != 0 {
+        return Err("入口要求 MPRV=0".into());
+    }
+    if menvcfg & (1 << 62) != 0 && !platform.isa.svpbmt.as_ref().is_some_and(|ext| ext.model && ext.platform) {
+        return Err("平台未启用 Svpbmt 时 PBMTE 必须为 0".into());
+    }
+    if menvcfg & (1 << 61) != 0 && !platform.isa.svadu {
+        return Err("平台未启用 Svadu 时 ADUE 必须为 0".into());
+    }
+    if let Some(mask) = platform.csr_init.get("menvcfg_mask") {
+        if menvcfg & integer(mask)? != integer(&platform.csr_init["menvcfg_value"])? {
+            return Err("menvcfg 不满足配置约束".into());
+        }
+    } else if let Some(value) = platform.csr_init.get("menvcfg").filter(|value| !value.is_null()) {
+        if menvcfg != integer(value)? {
+            return Err("menvcfg 与平台配置不一致".into());
+        }
     }
     for csr in ["medeleg", "mideleg"] {
         if integer(&platform.csr_init[csr])? != 0 {
