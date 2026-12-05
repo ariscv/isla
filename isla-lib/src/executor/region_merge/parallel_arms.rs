@@ -301,7 +301,7 @@ fn transferable_error<B: BV>(task: &Task<B>, prefix: &Arc<Option<crate::smt::Tra
     true
 }
 
-/// 在 A 的 B 入口重新投影错误叶。A 更早产生的定义和可复用读取位置必须进入冻结前缀。
+/// 将工作线程已投影的错误叶接到 A 的 B 入口，共用组织者的前缀。
 fn import_error<'ir, 'task, B: BV>(
     leaf: &ErrorLeaf<'ir, B>,
     mapped_events: &mut HashMap<*const Event<B>, Arc<Event<B>>>,

@@ -1,5 +1,6 @@
 //! 一片内的前沿共用事务事件和逻辑臂图。编号只在所属求解器内有效。
 use super::*;
+use crate::smt::transaction::RegisterReadProjection;
 
 pub(crate) struct SliceSuffix<B> {
     arms: Vec<Arm>,
@@ -78,7 +79,7 @@ impl<B: BV> Solver<'_, B> {
         }
     }
 
-    /// 错误叶单独重放。这里只借用组织者的逻辑臂投影，以保留共同前缀和读取位置。
+    /// 错误叶沿用工作线程交付的守卫和读取次序，并接入组织者的共同前缀。
     pub(crate) fn freeze_imported_error(
         &mut self,
         owner: LogicalArm,
@@ -90,30 +91,10 @@ impl<B: BV> Solver<'_, B> {
         self.with_logical_arm(owner, |solver| {
             let start = solver.transaction_events.len();
             let depth = solver.transaction_conditions.len();
-            let events: Vec<_> = events.into_iter().collect();
-            let projection = events
-                .iter()
-                .any(|item| item.register_read_occurrence.is_some() && item.guard.is_some())
-                .then(|| solver.start_transaction());
-            let replay_mode = solver.replay_mode;
-            let arm_body_enums = if projection.is_some() {
-                // 读取投影要翻译守卫。按迹顺序临时重放定义，错误叶的断言仍只随快照交付。
-                if solver.ctx.has_unbounded_rewriting() {
-                    solver.replay_mode = ReplayMode::ArmEntry;
-                }
-                solver.arm_body_enums.replace(Vec::new())
-            } else {
-                None
-            };
             for item in events {
                 assert_eq!(item.cycle, matches!(item.event.as_ref(), Event::Cycle));
                 if let Some(sym) = item.event.defines() {
                     solver.next_var = solver.next_var.max(sym.id.checked_add(1).expect("错误叶符号编号溢出"));
-                }
-                if projection.is_some()
-                    && matches!(item.event.as_ref(), Event::Smt(def, ..) if !matches!(def, Def::Assert(_)))
-                {
-                    solver.add_event_internal(&item.event);
                 }
                 solver.logical_arms.record_event();
                 if let Some(n) = item.register_read_occurrence {
@@ -126,19 +107,14 @@ impl<B: BV> Solver<'_, B> {
                     solver.logical_arms.mark_cycle(solver.transaction_events.len());
                 }
             }
-            solver.replay_mode = replay_mode;
             solver.transaction_conditions.extend(conditions);
-            let snapshot = solver.freeze_arm_error(owner, Some(reads));
+            let snapshot =
+                solver.freeze_arm_error_with_projection(owner, Some(reads), RegisterReadProjection::ImportedError);
             solver.invalidate_error_snapshot(start);
             solver.transaction_conditions.truncate(depth);
             solver.logical_arms.owners.truncate(start);
             solver.transaction_events.truncate(start);
             solver.transaction_event_guards.truncate(start);
-            if let Some(projection) = projection {
-                let enums = std::mem::replace(&mut solver.arm_body_enums, arm_body_enums).unwrap();
-                solver.declaration_undo.extend(enums.into_iter().map(DeclarationUndo::ReplayEnum));
-                solver.rollback_transaction(projection);
-            }
             snapshot
         })
     }

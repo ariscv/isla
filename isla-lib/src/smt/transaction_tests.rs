@@ -1837,7 +1837,7 @@ fn imported_error_snapshot_keeps_private_definitions_out_of_organizer() {
 }
 
 #[test]
-fn imported_error_read_projection_uses_private_guard_definition() {
+fn imported_error_keeps_read_positions_and_private_guards_across_branch_and_memory() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let loc = SourceLoc::unknown();
@@ -1847,9 +1847,21 @@ fn imported_error_read_projection_uses_private_guard_definition() {
     let sibling = solver.new_logical_arm(None);
     let owner = solver.new_logical_arm(None);
     let read = Event::ReadReg(Name::from_u32(40), vec![], Val::I64(7));
+    solver.add_event(Event::ReadReg(Name::from_u32(40), vec![], Val::I64(5)));
     solver.with_logical_arm(sibling, |solver| solver.add_region_register_read(read.clone(), 0));
     solver.start_transaction_with_guard(Some(Var(choice)));
     solver.add_event(Event::Branch { address: Val::I64(17) });
+    let success = solver.define_const(Bool(true), loc);
+    solver.add_event(Event::WriteMem {
+        value: success,
+        write_kind: Val::Unit,
+        address: Val::Bits(B64::from_u64(8)),
+        data: Val::Bits(B64::new(19, 8)),
+        bytes: 1,
+        tag_value: None,
+        opts: WriteOpts::default(),
+        region: "RAM",
+    });
     solver.commit_transaction();
 
     let guard = Sym::from_u32(9);
@@ -1861,26 +1873,50 @@ fn imported_error_read_projection_uses_private_guard_definition() {
             cycle: false,
         },
         ArmSuffixEvent {
-            event: Arc::new(read),
+            event: Arc::new(read.clone()),
             guard: Some(Var(guard)),
+            register_read_occurrence: Some(0),
+            cycle: false,
+        },
+        ArmSuffixEvent {
+            event: Arc::new(read),
+            guard: Some(Var(choice)),
             register_read_occurrence: Some(0),
             cycle: false,
         },
     ];
     let mut reads = Vec::new();
-    let (point, _) = solver.freeze_imported_error(owner, items, [Var(guard)], &mut reads);
-    assert_eq!(reads, [Some(0)]);
+    let before = finite_domain::BOOL_PROOF_CALLS.get();
+    let (point, memory_guards) = solver.freeze_imported_error(owner, items, [], &mut reads);
+    let proofs = finite_domain::BOOL_PROOF_CALLS.get() - before;
+    assert_eq!(reads, [None, Some(0), Some(0)]);
+    assert_eq!(memory_guards, [(0, Var(choice))]);
     let trace = point.trace().as_ref().unwrap();
     let effects: Vec<_> = trace
         .events_with_guards_rev()
         .filter_map(|(event, guard)| match event {
             Event::ReadReg(_, _, Val::I64(7)) => Some(("读", guard.cloned())),
+            Event::ReadReg(_, _, Val::I64(5)) => Some(("前缀读", guard.cloned())),
             Event::Branch { address: Val::I64(17) } => Some(("分支", guard.cloned())),
+            Event::WriteMem { data: Val::Bits(bits), .. } if bits.lower_u64() == 19 => Some(("写内存", guard.cloned())),
             Event::Smt(..) => None,
             _ => panic!("错误叶含有意外事件"),
         })
         .collect();
-    assert_eq!(effects, [("分支", Some(Var(choice))), ("读", Some(Var(guard)))]);
+    assert_eq!(
+        (effects.as_slice(), proofs),
+        (
+            &[
+                ("读", Some(Var(choice))),
+                ("读", Some(Var(guard))),
+                ("写内存", Some(Var(choice))),
+                ("分支", Some(Var(choice))),
+                ("前缀读", None),
+            ][..],
+            0,
+        ),
+        "逆序执行迹及有限域证明调用次数"
+    );
     assert!(!solver.decls.contains_key(&guard));
     assert_eq!(solver.transaction_depth(), 1);
     assert_eq!(solver.check_sat_with(&Var(choice), loc), Sat);
@@ -1888,7 +1924,46 @@ fn imported_error_read_projection_uses_private_guard_definition() {
     solver.rollback_transaction(root);
     let mut leaf = Solver::from_checkpoint(&ctx, point);
     assert_eq!(leaf.check_sat(loc), Sat);
-    assert_eq!(leaf.check_sat_with(&Var(choice), loc), Unsat);
+    let both = And(Box::new(Var(choice)), Box::new(Var(guard)));
+    assert_eq!(leaf.check_sat_with(&both, loc), Unsat);
+}
+
+#[test]
+fn imported_error_only_reuses_unselected_read_positions_with_the_same_guard() {
+    configure_tastic(Tactic::Qfaufbv);
+    for no_smt in [false, true] {
+        let mut config = Config::new();
+        config.solver_options.no_smt = no_smt;
+        let ctx = Context::new(config);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let guard = Var(solver.declare_const(Ty::Bool, SourceLoc::unknown()));
+        let root = solver.start_transaction();
+        let sibling = solver.new_logical_arm(None);
+        let owner = solver.new_logical_arm(None);
+        let read = Event::ReadReg(Name::from_u32(40), vec![], Val::I64(7));
+        solver.start_transaction_with_guard(Some(guard.clone()));
+        solver.with_logical_arm(sibling, |solver| solver.add_region_register_read(read.clone(), 0));
+        solver.commit_transaction();
+        let earlier = solver.transaction_events.last().unwrap().clone();
+        let reads = [Arc::new(read.clone()), Arc::new(read)];
+        let items = reads.iter().map(|read| ArmSuffixEvent {
+            event: read.clone(),
+            guard: Some(guard.clone()),
+            register_read_occurrence: Some(0),
+            cycle: false,
+        });
+        let mut occurrences = Vec::new();
+        let (point, _) = solver.freeze_imported_error(owner, items, [], &mut occurrences);
+        assert_eq!(occurrences, [Some(0), Some(0)], "同一具体路径的两次读取都必须保留");
+        let trace = point.trace().as_ref().unwrap();
+        let effects: Vec<_> =
+            trace.events_with_guards_rev().filter(|(event, _)| matches!(event, Event::ReadReg(..))).collect();
+        assert_eq!(effects.len(), 2);
+        assert!(std::ptr::eq(effects[1].0, earlier.as_ref()));
+        assert!(std::ptr::eq(effects[0].0, reads[1].as_ref()));
+        assert!(effects.iter().all(|(_, condition)| *condition == Some(&guard)));
+        solver.rollback_transaction(root);
+    }
 }
 
 #[test]

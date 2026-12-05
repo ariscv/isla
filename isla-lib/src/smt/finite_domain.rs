@@ -662,6 +662,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 条件在所有剩余候选中同值时才折叠。只证明蕴含，完整前缀仍由原入口认证。
     pub(crate) fn finite_domain_bool(&self, exp: &Exp<Sym>) -> Option<bool> {
+        #[cfg(test)]
+        BOOL_PROOF_CALLS.set(BOOL_PROOF_CALLS.get() + 1);
         let prefix = PathConditions::new(self)?;
         if let Some(truth) = prefix.excluded_slice_comparison(exp) {
             return Some(truth);
@@ -1391,6 +1393,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static BOOL_PROOF_CALLS: Cell<usize> = const { Cell::new(0) };
     static PREFIX_EVENT_VISITS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
     static PROJECT_DEFINITION_REBUILDS: Cell<usize> = const { Cell::new(0) };
