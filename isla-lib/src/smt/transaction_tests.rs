@@ -1318,6 +1318,58 @@ fn arm_error_snapshots_share_growing_transaction_prefix() {
 }
 
 #[test]
+fn nested_transactions_share_event_guard_layers() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let loc = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let mut common = Vec::new();
+    for _ in 0..3 {
+        let mut layer = Var(solver.declare_const(Ty::Bool, loc));
+        for _ in 1..64 {
+            let flag = solver.declare_const(Ty::Bool, loc);
+            layer = And(Box::new(layer), Box::new(Var(flag)));
+        }
+        common.push(layer);
+    }
+    let branches = (0..16).map(|_| solver.declare_const(Ty::Bool, loc)).collect::<Vec<_>>();
+
+    solver.start_transaction();
+    for layer in &common {
+        solver.start_transaction_with_guard(Some(layer.clone()));
+    }
+    for (i, &flag) in branches.iter().enumerate() {
+        solver.start_transaction_with_guard(Some(Var(flag)));
+        for j in 0..32 {
+            solver.add_event(Event::Instr(Val::I64((i * 32 + j) as i64)));
+        }
+        solver.commit_transaction();
+    }
+    for _ in &common {
+        solver.commit_transaction();
+    }
+    let guard_bytes = solver.memory_stats().event_guard_bytes;
+    solver.commit_transaction();
+
+    let committed = solver.committed_transaction_events().to_vec();
+    assert_eq!(committed.len(), 512);
+    for (i, (actual, event)) in committed.iter().enumerate() {
+        assert!(matches!(event, Event::Instr(Val::I64(label)) if *label == i as i64));
+        let expected = common
+            .iter()
+            .rev()
+            .fold(Var(branches[i / 32]), |guard, layer| And(Box::new(layer.clone()), Box::new(guard)));
+        let differs = Not(Box::new(Eq(Box::new(actual.clone().unwrap()), Box::new(expected))));
+        assert_eq!(solver.check_sat_with(&differs, loc), Unsat, "第 {i} 条事件的守卫必须对所有输入等价");
+    }
+    // 19 个表达式节点、48 个合取节点、三棵外层表达式各有 126 个堆子节点。
+    let expected_bytes = 512 * std::mem::size_of::<Option<Arc<EventGuard>>>()
+        + 67 * (2 * std::mem::size_of::<usize>() + std::mem::size_of::<EventGuard>())
+        + 378 * std::mem::size_of::<Exp<Sym>>();
+    assert_eq!(guard_bytes, expected_bytes);
+}
+
+#[test]
 fn nested_transactions_share_frozen_event_payloads_and_rewind() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
@@ -1337,7 +1389,8 @@ fn nested_transactions_share_frozen_event_payloads_and_rewind() {
             solver.start_transaction_with_guard(Some(Var(flag)));
             solver.add_event(event(i));
             solver.commit_transaction();
-            assert_eq!(solver.transaction_event_guards[i as usize].as_deref(), Some(&Var(flag)));
+            let guard = solver.transaction_event_guards[i as usize].as_deref().unwrap();
+            assert_eq!(guard.expression().as_ref(), &Var(flag));
             snapshots.push(solver.arm_error_snapshot(arm).0);
         }
 
@@ -1611,10 +1664,9 @@ fn nested_event_guards_share_storage_and_publish_the_original_condition() {
     }
     let bytes = solver.memory_stats().event_guard_bytes;
     {
-        // 512 个守卫引用共用一棵 31 节点的表达式树和一个 Arc 头。
-        let expected = 512 * std::mem::size_of::<Option<Arc<Exp<Sym>>>>()
-            + 31 * std::mem::size_of::<Exp<Sym>>()
-            + 2 * std::mem::size_of::<usize>();
+        // 512 个守卫引用共用 16 个表达式节点和 15 个合取节点。
+        let expected = 512 * std::mem::size_of::<Option<Arc<EventGuard>>>()
+            + 31 * (std::mem::size_of::<EventGuard>() + 2 * std::mem::size_of::<usize>());
         assert_eq!(bytes, expected, "16 层共享事件守卫的估算字节数");
     };
     solver.commit_transaction();
@@ -1656,7 +1708,7 @@ fn root_commit_reuses_published_events_until_the_owned_view_is_requested() {
         cycles
     );
     let bytes = solver.memory_stats().bytes;
-    assert_eq!(bytes, 140_032, "根提交保留借用事件时的求解器估算字节数");
+    assert_eq!(bytes, 140_064, "根提交保留借用事件时的求解器估算字节数");
     let events = solver.committed_transaction_events();
     assert_eq!(events.len(), cycles + 1);
     assert!(

@@ -327,7 +327,7 @@ mod witness;
 mod witness_shadow;
 pub(crate) use logical_arm::{LogicalArm, SliceSuffix};
 pub use transaction::SolverTransaction;
-use transaction::{DeclarationUndo, SolverSavepoint};
+use transaction::{DeclarationUndo, EventGuard, SolverSavepoint};
 pub use witness::{sample_witness_seed, WitnessRandomization};
 mod dependencies;
 pub mod smtlib;
@@ -1150,13 +1150,13 @@ impl<B: BV> Trace<B> {
     fn record_event_guards<'a>(
         &mut self,
         offset: usize,
-        events: impl Iterator<Item = (Option<&'a Exp<Sym>>, &'a Event<B>)>,
+        events: impl Iterator<Item = (Option<&'a EventGuard>, &'a Event<B>)>,
     ) where
         B: 'a,
     {
         self.event_guards.extend(events.enumerate().filter_map(|(index, (guard, event))| {
             if event.has_trace_guard() {
-                guard.cloned().map(|guard| (offset + index, guard))
+                guard.map(|guard| (offset + index, guard.expression().into_owned()))
             } else {
                 None
             }
@@ -2466,7 +2466,7 @@ pub struct Solver<'ctx, B> {
     finite_prefix: Option<finite_domain::PrefixIndex<'ctx>>,
     logical_arms: logical_arm::LogicalArms,
     // 与缓冲事件一一对应；不改变 Event，避免波及全部迹消费方。
-    transaction_event_guards: Vec<Option<Arc<Exp<Sym>>>>,
+    transaction_event_guards: Vec<Option<Arc<EventGuard>>>,
     committed_transaction_events: transaction::CommittedEvents<B>,
     last_committed_transaction: Option<(SolverTransaction, usize)>,
     transaction_conditions: Vec<Exp<Sym>>,
