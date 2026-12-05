@@ -159,26 +159,19 @@ fn write_corpus_lineage(output: &Path, entries: &[Vec<CorpusEntry>]) {
     );
 }
 
-fn record_child_lineage(schedule: &mut Schedule, classes: &[ClassIdentity], record: &Value, feature: Option<&Feature>) {
-    let parent = record["parent_corpus_entry"].clone();
-    let identity = serde_json::from_value(parent["identity"].clone()).expect("子代记录缺少父本类标识");
-    let input_id = parent["input_id"].as_str().expect("子代记录缺少父本输入标识");
-    let novel_buckets = feature.map_or(0, |feature| schedule.coverage.new_bucket_count(feature));
-    let known_bug = feature.is_some_and(|feature| {
-        feature.mismatch.as_ref().is_some_and(|finding| finding["mismatch_category"] == "known_bug")
+fn record_child_lineage(schedule: &mut Schedule, parent_entry: Option<(usize, usize)>, feature: Option<&Feature>) {
+    let Some(feature) = feature else {
+        return;
+    };
+    let Some((parent_index, entry_index)) = parent_entry else {
+        return;
+    };
+    let novel_buckets = schedule.coverage.new_bucket_count(feature);
+    let known_bug = feature.mismatch.as_ref().is_some_and(|finding| finding["mismatch_category"] == "known_bug");
+    let new_disagreement = feature.mismatch.as_ref().is_some_and(|finding| {
+        finding["mismatch_category"] == "unknown" && finding["infrastructure"] != true && finding["duplicate"] != true
     });
-    let new_disagreement = feature.is_some_and(|feature| {
-        feature.mismatch.as_ref().is_some_and(|finding| {
-            finding["mismatch_category"] == "unknown"
-                && finding["infrastructure"] != true
-                && finding["duplicate"] != true
-        })
-    });
-    let class_index = classes.iter().position(|class| class == &identity).expect("父本类不在完整类目录中");
-    let entry = schedule.entries[class_index]
-        .iter_mut()
-        .find(|entry| entry.input_id == input_id)
-        .expect("子代记录引用了不在语料池中的父本");
+    let entry = &mut schedule.entries[parent_index][entry_index];
     entry.children_executed += 1;
     entry.children_novel_buckets += novel_buckets;
     entry.children_known_bugs += usize::from(known_bug);
@@ -237,11 +230,12 @@ struct Prepared {
     judged: Option<Value>,
     certificate: Option<Value>,
     feature: Option<Feature>,
+    parent_entry: Option<(usize, usize)>,
 }
 
 enum Scheduled {
     Control(Sample, Value),
-    Mutation(Job),
+    Mutation(Job, (usize, usize)),
 }
 
 impl Prepared {
@@ -398,6 +392,7 @@ struct Results<'a> {
     records: Vec<Value>,
     judged: Vec<Option<Value>>,
     certificates: Vec<Value>,
+    parent_entries: Vec<Option<(usize, usize)>>,
     mutant_buckets: BTreeSet<(ClassIdentity, String)>,
     observations: Vec<Value>,
     corpus_log: BufWriter<std::fs::File>,
@@ -412,6 +407,7 @@ impl Results<'_> {
         self.records.push(input.record);
         self.judged.push(input.judged);
         self.certificates.extend(input.certificate);
+        self.parent_entries.push(input.parent_entry);
         input.feature
     }
 
@@ -424,7 +420,7 @@ impl Results<'_> {
         feature: Option<Feature>,
     ) {
         let mut schedule = schedule.lock().unwrap();
-        record_child_lineage(&mut schedule, classes, &self.records[index], feature.as_ref());
+        record_child_lineage(&mut schedule, self.parent_entries[index], feature.as_ref());
         let added = feature.and_then(|feature| {
             let novel = schedule.coverage.is_novel(&feature);
             self.mutant_buckets.extend(feature.buckets.iter().map(|bucket| (feature.identity.clone(), bucket.clone())));
@@ -692,6 +688,7 @@ pub(super) fn run<B: BV>(
             records: Vec::new(),
             judged: Vec::new(),
             certificates: Vec::new(),
+            parent_entries: Vec::new(),
             mutant_buckets: BTreeSet::new(),
             observations: Vec::new(),
             corpus_log: BufWriter::new(std::fs::File::create(options.output.join("corpus-added.jsonl")).unwrap()),
@@ -843,13 +840,13 @@ pub(super) fn run<B: BV>(
                                 if use_neighbor && !neighbor {
                                     record["schedule_reason"] = json!("邻类额度已用完");
                                 }
-                                Some(Scheduled::Mutation(Job { parent: parent.clone(), record, rng }))
+                                Some(Scheduled::Mutation(Job { parent: parent.clone(), record, rng }, (parent_index, entry_index)))
                             }
                         };
                         let generate_started = Instant::now();
                         let generated = match scheduled {
-                            Some(Scheduled::Control(sample, record)) => Some((sample, record)),
-                            Some(Scheduled::Mutation(mut job)) => {
+                            Some(Scheduled::Control(sample, record)) => Some((sample, record, None)),
+                            Some(Scheduled::Mutation(mut job, parent_entry)) => {
                                 preparation.attempts += 1;
                                 let signature = job.parent.path_signature;
                                 let mutator = mutators.entry(signature).or_insert_with(|| {
@@ -864,7 +861,7 @@ pub(super) fn run<B: BV>(
                                     job.record["ppn_overflow_retained_for_class"] =
                                         json!(*mutator.ppn_overflow_retained_for_class.borrow());
                                     job.record["changes"] = json!(*mutator.changes.borrow());
-                                    (sample, job.record)
+                                    (sample, job.record, Some(parent_entry))
                                 })
                             }
                             None => None,
@@ -873,7 +870,7 @@ pub(super) fn run<B: BV>(
                         if difftest::cancelled_requested() {
                             break;
                         }
-                        let Some((sample, mut record)) = generated else {
+                        let Some((sample, mut record, parent_entry)) = generated else {
                             preparation.exhausted += 1;
                             if stop.exhausted.fetch_add(1, Ordering::SeqCst) + 1 == 256 {
                                 stop.stop("candidates-exhausted");
@@ -960,7 +957,7 @@ pub(super) fn run<B: BV>(
                             schedule.lock().unwrap().hits[class] += 1;
                             judged.as_mut().unwrap()["sample"]["class_id"] = json!(directory.classes[identity].0);
                         }
-                        let prepared = Prepared { sample, record, judged, certificate, feature };
+                        let prepared = Prepared { sample, record, judged, certificate, feature, parent_entry };
                         if !send_prepared(&prepared_tx, prepared, stop) {
                             break 'produce;
                         }

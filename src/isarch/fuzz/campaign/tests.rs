@@ -18,6 +18,7 @@ fn prepared_for_reassignment(sample_id: u64) -> Prepared {
         judged: Some(row.clone()),
         certificate: Some(row),
         feature: None,
+        parent_entry: None,
     }
 }
 
@@ -256,14 +257,13 @@ fn corpus_lineage_groups_known_bug_seed_entry_and_children() {
         weighted: FeedbackScheduler::new(vec![1.0], None),
         baseline: ClassScheduler::new(1, None),
     };
-    let parent = json!({"parent_corpus_entry":{"identity":identity,"input_id":"mutant:7"}});
     let known_bug = Feature {
         identity: identity.clone(),
         buckets: ["known".into()].into_iter().collect(),
         potential: 2,
         mismatch: Some(json!({"mismatch_category":"known_bug","infrastructure":false,"duplicate":false})),
     };
-    record_child_lineage(&mut schedule, std::slice::from_ref(&identity), &parent, Some(&known_bug));
+    record_child_lineage(&mut schedule, Some((0, 0)), Some(&known_bug));
     schedule.coverage.observe(0, &known_bug);
     let new_disagreement = Feature {
         identity: identity.clone(),
@@ -271,7 +271,7 @@ fn corpus_lineage_groups_known_bug_seed_entry_and_children() {
         potential: 2,
         mismatch: Some(json!({"mismatch_category":"unknown","infrastructure":false,"duplicate":false})),
     };
-    record_child_lineage(&mut schedule, std::slice::from_ref(&identity), &parent, Some(&new_disagreement));
+    record_child_lineage(&mut schedule, Some((0, 0)), Some(&new_disagreement));
     schedule.coverage.observe(1, &new_disagreement);
 
     write_corpus_lineage(&output, &schedule.entries);
@@ -286,6 +286,58 @@ fn corpus_lineage_groups_known_bug_seed_entry_and_children() {
     assert_eq!(seed["children_novel_buckets"], 2);
     assert_eq!(seed["children_known_bugs"], 1);
     assert_eq!(seed["children_new_disagreements"], 1);
+}
+
+#[test]
+fn corpus_lineage_does_not_count_fast_path_miss() {
+    let mut schedule = Schedule {
+        entries: vec![vec![CorpusEntry {
+            sample: super::super::tests::example_sample(),
+            feature: Feature::example("0", ""),
+            input_id: "initial:0".into(),
+            origin: "initial",
+            selections: 1,
+            children_executed: 0,
+            children_novel_buckets: 0,
+            children_known_bugs: 0,
+            children_new_disagreements: 0,
+        }]],
+        coverage: CoverageFeedback::default(),
+        hits: vec![0],
+        weighted: FeedbackScheduler::new(vec![1.0], None),
+        baseline: ClassScheduler::new(1, None),
+    };
+
+    record_child_lineage(&mut schedule, Some((0, 0)), None);
+
+    assert_eq!(schedule.entries[0][0].children_executed, 0);
+}
+
+#[test]
+fn corpus_lineage_does_not_count_recorded_control() {
+    let identity = ClassIdentity { scenario_config_id: "场景".into(), path_signature: 7, guard_vector: "0".into() };
+    let mut schedule = Schedule {
+        entries: vec![vec![CorpusEntry {
+            sample: super::super::tests::example_sample(),
+            feature: Feature::example("0", ""),
+            input_id: "initial:0".into(),
+            origin: "initial",
+            selections: 0,
+            children_executed: 0,
+            children_novel_buckets: 0,
+            children_known_bugs: 0,
+            children_new_disagreements: 0,
+        }]],
+        coverage: CoverageFeedback::default(),
+        hits: vec![0],
+        weighted: FeedbackScheduler::new(vec![1.0], None),
+        baseline: ClassScheduler::new(1, None),
+    };
+    let feature = Feature { identity, buckets: ["bucket".into()].into_iter().collect(), potential: 1, mismatch: None };
+
+    record_child_lineage(&mut schedule, None, Some(&feature));
+
+    assert_eq!(schedule.entries[0][0].children_executed, 0);
 }
 
 #[test]
