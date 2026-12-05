@@ -357,6 +357,7 @@ struct TestModel<'a> {
     rows: Vec<super::super::classifier::Outcome>,
     calls: Vec<(u64, bool)>,
     result: Value,
+    fast_result: Option<Value>,
     output: &'a Path,
     streaming: bool,
     cancel: Option<(&'static str, &'a mut isla_lib::executor::program_control::ProgramControl)>,
@@ -395,7 +396,11 @@ impl Executor for TestModel<'_> {
                 }
                 _ => (),
             }
-            sample.result = self.result.clone();
+            sample.result = if certify {
+                self.result.clone()
+            } else {
+                self.fast_result.clone().unwrap_or_else(|| self.result.clone())
+            };
             self.rows.push((index, Some(json!({"sample":sample,"path_signature":123,"guard_vector":""}))));
         }
     }
@@ -411,7 +416,7 @@ fn campaign_persists_fast_results_and_refills_before_the_slow_result() {
         module_path!(),
         "::campaign_persists_fast_results_and_refills_before_the_slow_result"
     )) {
-        check_hardware_campaign(None, 1, true, KnownBugPolicy::Filter);
+        check_hardware_campaign(None, 1, true, KnownBugPolicy::Filter, false, false);
     }
 }
 
@@ -421,14 +426,19 @@ fn campaign_drains_only_dispatched_inputs_on_timeout_or_signal() {
         module_path!(),
         "::campaign_drains_only_dispatched_inputs_on_timeout_or_signal"
     )) {
-        check_hardware_campaign(Some("program-timeout"), 1, true, KnownBugPolicy::Filter);
-        check_hardware_campaign(Some("signal"), 1, true, KnownBugPolicy::Filter);
+        check_hardware_campaign(Some("program-timeout"), 1, true, KnownBugPolicy::Filter, false, false);
+        check_hardware_campaign(Some("signal"), 1, true, KnownBugPolicy::Filter, false, false);
     }
 }
 
 #[test]
 fn campaign_multi_producer_budget_uses_continuous_sample_ids() {
-    check_hardware_campaign(None, 4, false, KnownBugPolicy::Filter);
+    if run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_multi_producer_budget_uses_continuous_sample_ids"
+    )) {
+        check_hardware_campaign(None, 4, false, KnownBugPolicy::Filter, false, false);
+    }
 }
 
 #[test]
@@ -437,9 +447,15 @@ fn campaign_known_bug_guide_preserves_feedback_and_seed_adds_one_entry() {
         module_path!(),
         "::campaign_known_bug_guide_preserves_feedback_and_seed_adds_one_entry"
     )) {
-        check_hardware_campaign(None, 1, false, KnownBugPolicy::Guide);
-        check_hardware_campaign(None, 1, false, KnownBugPolicy::Seed);
+        check_hardware_campaign(None, 1, false, KnownBugPolicy::Guide, false, false);
+        check_hardware_campaign(None, 1, false, KnownBugPolicy::Seed, false, false);
     }
+}
+
+#[test]
+#[should_panic(expected = "快档与认证档结果不同")]
+fn campaign_certify_all_compares_fast_and_certified_results() {
+    check_hardware_campaign(None, 1, false, KnownBugPolicy::Filter, true, true);
 }
 
 fn check_hardware_campaign(
@@ -447,6 +463,8 @@ fn check_hardware_campaign(
     threads: usize,
     streaming: bool,
     known_bug_policy: KnownBugPolicy,
+    certify_all: bool,
+    disagree_between_fast_and_certified: bool,
 ) {
     use super::super::{
         difftest::Config as DifftestConfig,
@@ -533,7 +551,7 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         random_seed: 0,
         budget: Some(if cancel.is_some() { 6 } else { 3 }),
         control_percent: 100,
-        certify_all: false,
+        certify_all,
         avoid_known_ppn_overflow: false,
         feedback: true,
         known_bug_policy,
@@ -562,6 +580,7 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         rows: Vec::new(),
         calls: Vec::new(),
         result: parent.result.clone(),
+        fast_result: disagree_between_fast_and_certified.then(|| Value::String("快档结果".into())),
         output: &output,
         streaming,
         cancel: cancel.map(|reason| (reason, &mut control)),
@@ -581,8 +600,7 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
     );
     let rows = lines(&output.join("difftest-results.jsonl"));
     if cancel.is_none() && threads == 1 && streaming {
-        assert_eq!(model.calls.len(), 3, "差分模式每条输入只能分类一次");
-        assert!(model.calls.iter().all(|(_, certified)| *certified), "差分模式必须直接使用认证档分类");
+        assert_eq!(model.calls, vec![(0, true), (1, true), (2, true)]);
     }
     let ids = rows.iter().map(|row| row["sample_id"].as_u64().unwrap()).collect::<Vec<_>>();
     assert_eq!(timing["stop_reason"], cancel.unwrap_or("budget-exhausted"));
