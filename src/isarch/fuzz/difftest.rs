@@ -370,6 +370,8 @@ impl DifftestExecutor {
             assert_eq!(config.testcase.entry_mode, super::testcase::EntryMode::Mprv);
         }
         assert!((1..=600).contains(&config.timeout));
+        let cached_profile = (config.backend == super::options::DifftestBackend::Rust)
+            .then(|| Arc::new(native::load_cached_profile(&config, &config.host)));
         let cancellation = CampaignCancellation::new();
         let mut subreaper = 0;
         unsafe {
@@ -386,10 +388,18 @@ impl DifftestExecutor {
                 let output_tx = output_tx.clone();
                 let stop = stop.clone();
                 let config = config.clone();
+                let cached_profile = cached_profile.clone();
                 std::thread::spawn(move || {
                     for (index, sample) in input_rx {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match config.backend {
-                            super::options::DifftestBackend::Rust => native::run(&config, &host, index, &sample, &stop),
+                            super::options::DifftestBackend::Rust => native::run(
+                                &config,
+                                &host,
+                                cached_profile.as_deref().expect("Rust 后端必须有已验证的平台缓存"),
+                                index,
+                                &sample,
+                                &stop,
+                            ),
                             super::options::DifftestBackend::Python => run_python(&config, index, &sample, &stop),
                         }));
                         match result {

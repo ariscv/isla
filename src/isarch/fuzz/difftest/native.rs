@@ -9,6 +9,12 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+pub(super) struct CachedProfile {
+    pub platform: testcase::Platform,
+    pub lock_schema_version: u64,
+    pub files: Value,
+}
+
 fn digest(bytes: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.input(bytes);
@@ -17,7 +23,7 @@ fn digest(bytes: &[u8]) -> String {
 fn read_json(path: &Path) -> Value {
     serde_json::from_reader(std::fs::File::open(path).expect("无法读取差分配置")).expect("差分配置 JSON 损坏")
 }
-fn verify_profile(profile: &Value, lock: &Value) {
+fn verify_profile(profile: &Value, lock: &Value) -> u64 {
     let version = lock["schema_version"].as_u64().expect("平台锁缺少版本");
     assert!(matches!(version, 1 | 2), "不支持的平台锁版本");
     let mut generation = serde_json::Map::new();
@@ -37,9 +43,26 @@ fn verify_profile(profile: &Value, lock: &Value) {
         lock["platform_env_sha256"],
         "平台描述与环境锁不符"
     );
+    version
 }
 
-pub(super) fn run(config: &Config, host: &EmuHost, index: usize, sample: &Sample, stop: &AtomicBool) -> Value {
+pub(super) fn load_cached_profile(config: &Config, host: &EmuHost) -> CachedProfile {
+    let profile = read_json(&config.profile);
+    let lock = read_json(&config.lock);
+    let files = if matches!(host, EmuHost::Local) { read_json(&config.files) } else { Value::Null };
+    let lock_schema_version = verify_profile(&profile, &lock);
+    let platform = serde_json::from_value(profile).expect("平台描述协议错误");
+    CachedProfile { platform, lock_schema_version, files }
+}
+
+pub(super) fn run(
+    config: &Config,
+    host: &EmuHost,
+    cached: &CachedProfile,
+    index: usize,
+    sample: &Sample,
+    stop: &AtomicBool,
+) -> Value {
     let directory = config.output.join(format!("input-{index:06}"));
     std::fs::create_dir_all(&config.output).unwrap();
     std::fs::create_dir(&directory).expect("差分输入目录必须全新，禁止覆盖既有证据");
@@ -49,12 +72,7 @@ pub(super) fn run(config: &Config, host: &EmuHost, index: usize, sample: &Sample
         if stop.load(Ordering::SeqCst) || cancelled_requested() {
             return Ok(failure_result(sample.sample_id, "cancelled", "批次已取消".into()));
         }
-        let profile = read_json(&config.profile);
-        let lock = read_json(&config.lock);
-        let files = if matches!(host, EmuHost::Local) { read_json(&config.files) } else { Value::Null };
-        verify_profile(&profile, &lock);
-        let platform: testcase::Platform = serde_json::from_value(profile.clone()).expect("平台描述协议错误");
-        let generated = match testcase::generate_for_difftest(sample, &platform, config.testcase.entry_mode) {
+        let generated = match testcase::generate_for_difftest(sample, &cached.platform, config.testcase.entry_mode) {
             Ok(generated) => generated,
             Err(error @ testcase::GenerateError::OutsideCommonRam(_)) => {
                 return Ok(failure_result(sample.sample_id, "outside-common-ram", error.to_string()));
@@ -63,18 +81,18 @@ pub(super) fn run(config: &Config, host: &EmuHost, index: usize, sample: &Sample
         };
         let built = testcase::build(&generated, &config.testcase, &directory)?;
         let expected_hash = digest(&std::fs::read(&built.elf).map_err(|e| e.to_string())?);
-        let source = json!({"sample_id":sample.sample_id,"certification":"调用方已通过当前 Isla 认证档","lock_schema_version":lock["schema_version"]});
+        let source = json!({"sample_id":sample.sample_id,"certification":"调用方已通过当前 Isla 认证档","lock_schema_version":cached.lock_schema_version});
         io::write_json(
             &directory.join("case.json"),
             &json!({"sample":sample,"expected":generated.expected,"instruction":generated.instruction,
             "writes":generated.writes,"pte_addresses":generated.pte_addresses,"symbols":built.symbols,"elf":built.elf,
             "elf_sha256":expected_hash,"build_command":built.build_command,"source":source,"host":host,"entry_mode":match config.testcase.entry_mode{testcase::EntryMode::Mprv=>"mprv",testcase::EntryMode::S=>"s"}}),
         );
-        let probe = host::run(host, config, &built, &files, &directory, stop)?;
+        let probe = host::run(host, config, &built, &cached.files, &directory, stop)?;
         evidence.extend(probe.outcome.evidence().as_object().unwrap().clone());
         evidence.extend(json!({"command":probe.command,"returncode":probe.outcome.code(),"elapsed":(probe.elapsed*1000.0).round()/1000.0,
             "log":directory.join("difftest.log"),"expected_elf_sha256":expected_hash,"source":source,
-            "phase":"execute","lock_schema_version":lock["schema_version"],"backend":"rust","host":host}).as_object().unwrap().clone());
+            "phase":"execute","lock_schema_version":cached.lock_schema_version,"backend":"rust","host":host}).as_object().unwrap().clone());
         if let Some(paths) = &probe.paths {
             evidence.extend(serde_json::to_value(paths).unwrap().as_object().unwrap().clone());
         }
@@ -111,7 +129,7 @@ pub(super) fn run(config: &Config, host: &EmuHost, index: usize, sample: &Sample
         let mut result = finish_result(
             sample,
             &generated,
-            &platform,
+            &cached.platform,
             &built.symbols,
             classified,
             &trace,

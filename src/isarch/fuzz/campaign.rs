@@ -878,29 +878,34 @@ pub(super) fn run<B: BV>(
                             continue;
                         };
                         stop.exhausted.store(0, Ordering::SeqCst);
-                        let fast_started = Instant::now();
+                        let direct_certified = options.difftest.is_some() && !options.certify_all;
+                        let classification_started = Instant::now();
                         #[cfg(test)]
                         let mut judged = if paths.is_empty() {
                             super::classifier::classify(
                                 &mut **test_executor.lock().unwrap(),
                                 std::slice::from_ref(&sample),
-                                false,
+                                direct_certified,
                                 1,
                             )
                             .pop()
                             .unwrap()
                         } else {
                             super::classifier::classify_input(
-                                &sample, false, paths, &mut solvers, facts, shared, target,
+                                &sample, direct_certified, paths, &mut solvers, facts, shared, target,
                             )
-                            .expect("fuzz 快档判定失败")
+                            .expect("fuzz 判定失败")
                         };
                         #[cfg(not(test))]
                         let mut judged = super::classifier::classify_input(
-                            &sample, false, paths, &mut solvers, facts, shared, target,
+                            &sample, direct_certified, paths, &mut solvers, facts, shared, target,
                         )
-                        .expect("fuzz 快档判定失败");
-                        preparation.fast_seconds += fast_started.elapsed().as_secs_f64();
+                        .expect("fuzz 判定失败");
+                        if direct_certified {
+                            preparation.certify_seconds += classification_started.elapsed().as_secs_f64();
+                        } else {
+                            preparation.fast_seconds += classification_started.elapsed().as_secs_f64();
+                        }
                         if difftest::cancelled_requested() {
                             break;
                         }
@@ -925,6 +930,10 @@ pub(super) fn run<B: BV>(
                                     || (options.feedback && schedule.lock().unwrap().coverage.is_novel(feature))
                             })
                             .map(|_| {
+                                if direct_certified {
+                                    record["actual_certified"] = json!(true);
+                                    return judged.clone().unwrap();
+                                }
                                 let certified_started = Instant::now();
                                 #[cfg(test)]
                                 let certified = if paths.is_empty() {
@@ -969,7 +978,10 @@ pub(super) fn run<B: BV>(
             drop(prepared_tx);
             let mut preparation = Preparation::default();
             for producer in producers {
-                let local = producer.join().unwrap();
+                let local = match producer.join() {
+                    Ok(local) => local,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                };
                 preparation.attempts += local.attempts;
                 preparation.exhausted += local.exhausted;
                 preparation.generate_seconds += local.generate_seconds;
