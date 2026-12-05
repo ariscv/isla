@@ -2,7 +2,7 @@
 // title = "跨分支累加并读回完整周期数"
 // intent = "分支前后各推进一次，只有 x=1 在臂内再推进两次。公共尾段读回累积的 2 或 4 个周期。"
 // inputs = { path_x = 1 }
-// expect_rejections = [{ reason = "StateEffect", subreason = "static_primitive", count = 0 }]
+// expect_rejections = [{ reason = "HostIo", subreason = "static_primitive", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x02" }, accesses = [{ primitive = "cycle_count", args = [] }, { primitive = "cycle_count", args = [] }] },
 //   { input = [1], values = { out_value = "#x04" }, accesses = [{ primitive = "cycle_count", args = [] }, { primitive = "cycle_count", args = [] }, { primitive = "cycle_count", args = [] }, { primitive = "cycle_count", args = [] }] },

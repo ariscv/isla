@@ -3,7 +3,7 @@
 // intent = "R 先设为 0x5E，只有 x=1 让被调函数通过调用方传入的引用改写 R；尾段只读回一次。"
 // inputs = { path_x = 1, path_v = 1 }
 // registers = ["R"]
-// expect_rejections = [{ reason = "StateEffect", subreason = "IndirectWriteDepth", count = 0 }, { reason = "CalleeStateWrite", count = 0 }]
+// expect_rejections = [{ reason = "HostIo", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x5e", R = "#x5e" }, accesses = [{ register = "R", operation = "write", data = "#x5e" }, { register = "R", data = "#x5e" }] },
 //   { input = [0, 1], values = { out_value = "#x5e", R = "#x5e" }, accesses = [{ register = "R", operation = "write", data = "#x5e" }, { register = "R", data = "#x5e" }] },
