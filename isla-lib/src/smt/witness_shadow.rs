@@ -737,7 +737,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     &original,
                     (250, 1_000),
                     ("region_exit", "region_exit"),
-                    false,
                     info,
                 ) {
                     return Some(result);
@@ -822,12 +821,32 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let Some(reduced) = reduced else {
                 return Some(Error(SmtError::ProgramStopped));
             };
-            if reduced.get_bool_value() != Some(false) {
-                if let Some(result) =
-                    self.short_control_witness(&guard, &reduced, &original, (250, 1_000), (label, label), true, info)
-                {
-                    return Some(result);
+            if reduced.get_bool_value() == Some(false) {
+                continue;
+            }
+            let inputs = match self.short_control_seed(&guard, &reduced, 250, label, info) {
+                Ok(Some(inputs)) => inputs,
+                Ok(None) => continue,
+                Err(error) => return Some(Error(error)),
+            };
+            let candidate = guard.mk_and(&reduced);
+            let Some(focus) = candidate.substitute_and_simplify(&inputs) else {
+                return Some(Error(SmtError::ProgramStopped));
+            };
+            let (focus, inputs) = if focus.get_bool_value() == Some(false) {
+                // 短前提只决定一部分输入。将与完整候选冲突的解释留给补全。
+                let Some((focus, inputs)) = compatible_bindings(&candidate, inputs) else {
+                    return Some(Error(SmtError::ProgramStopped));
+                };
+                if inputs.is_empty() {
+                    continue;
                 }
+                (focus, inputs)
+            } else {
+                (focus, inputs)
+            };
+            if let Some(result) = self.check_field_witness(&inputs, &focus, &original, 1_000, label, info) {
+                return Some(result);
             }
         }
         None
@@ -926,7 +945,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             reached,
             (4_000, 4_000),
             ("loop_exit_witness_seed", "loop_exit_witness_completion"),
-            false,
             info,
         )
     }
@@ -937,53 +955,51 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         reduced: &Ast<'ctx>,
         reached: &Ast<'ctx>,
         (seed_timeout_ms, completion_timeout_ms): (u32, u32),
-        purposes: (&'static str, &'static str),
-        release_conflicting_inputs: bool,
+        (seed_purpose, completion_purpose): (&'static str, &'static str),
         info: SourceLoc,
     ) -> Option<SmtResult> {
-        let mut small = match self.small_witness_premises(reduced) {
-            Ok(small) if small.is_empty() => return None,
-            Ok(small) => small,
-            Err(e) => return Some(Error(e)),
+        let inputs = match self.short_control_seed(guard, reduced, seed_timeout_ms, seed_purpose, info) {
+            Ok(inputs) => inputs?,
+            Err(error) => return Some(Error(error)),
         };
+        let Some(focus) = guard.mk_and(reduced).substitute_and_simplify(&inputs) else {
+            return Some(Error(SmtError::ProgramStopped));
+        };
+        self.check_field_witness(&inputs, &focus, reached, completion_timeout_ms, completion_purpose, info)
+    }
+
+    fn short_control_seed(
+        &self,
+        guard: &Ast<'ctx>,
+        reduced: &Ast<'ctx>,
+        timeout_ms: u32,
+        purpose: &'static str,
+        info: SourceLoc,
+    ) -> Result<Option<Vec<(Ast<'ctx>, Ast<'ctx>)>>, SmtError> {
+        let mut small = self.small_witness_premises(reduced)?;
+        if small.is_empty() {
+            return Ok(None);
+        }
         // 遍历合取用栈，反转后先提交守卫，再按原顺序提交这些前提。
         small.push(guard.z3_ast);
         small.reverse();
         let query = self.query_from_assertions(&small);
-        query.set_timeout_ms(seed_timeout_ms);
+        query.set_timeout_ms(timeout_ms);
         let result = {
-            let _scope = crate::executor::stats::region_progress::QueryScope::enter(purposes.0);
+            let _scope = crate::executor::stats::region_progress::QueryScope::enter(purpose);
             timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, &[], info)
         };
         if crate::executor::program_control::stopping() {
-            return Some(Error(SmtError::ProgramStopped));
+            return Err(SmtError::ProgramStopped);
         }
         if !matches!(result, Ok(Z3_L_TRUE)) {
-            return None;
+            return Ok(None);
         }
         let inputs = unsafe {
             let model = query_model(self.ctx, query.z3_solver);
             model_bindings(self.ctx, model.model)
         };
-        drop(query);
-        if inputs.is_empty() {
-            return None;
-        }
-        let candidate = guard.mk_and(reduced);
-        let Some(focus) = candidate.substitute_and_simplify(&inputs) else {
-            return Some(Error(SmtError::ProgramStopped));
-        };
-        if release_conflicting_inputs && focus.get_bool_value() == Some(false) {
-            // 短前提只决定一部分输入。将与完整候选冲突的解释留给补全。
-            let Some((focus, inputs)) = compatible_bindings(&candidate, inputs) else {
-                return Some(Error(SmtError::ProgramStopped));
-            };
-            if inputs.is_empty() {
-                return None;
-            }
-            return self.check_field_witness(&inputs, &focus, reached, completion_timeout_ms, purposes.1, info);
-        }
-        self.check_field_witness(&inputs, &focus, reached, completion_timeout_ms, purposes.1, info)
+        Ok((!inputs.is_empty()).then_some(inputs))
     }
 
     /// 小前提的模型只提供试值，完整字段约束和原始前提仍在交付前逐项核实。

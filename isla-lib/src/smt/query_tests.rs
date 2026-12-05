@@ -1528,12 +1528,14 @@ fn entry_branch_witness_verifies_the_full_prefix_and_constructor_polarity() {
     in_default_process("entry_branch_witness_verifies_the_full_prefix_and_constructor_polarity", || {
         let ctx = Context::new(Config::new());
         let info = SourceLoc::unknown();
-        for (native_enum, blocked, seed_conflict) in [
-            (false, false, false),
-            (false, true, false),
-            (true, false, false),
-            (true, true, false),
-            (true, false, true),
+        for (native_enum, blocked, seed_conflict, injected, checks, main_checked, expected) in [
+            (false, false, false, &[][..], 2, false, Sat),
+            (false, true, false, &[], 1, true, Unsat),
+            (true, false, false, &[], 2, false, Sat),
+            (true, true, false, &[], 1, true, Unsat),
+            (true, false, true, &[], 2, false, Sat),
+            (false, false, false, &[Some(Z3_L_UNDEF)], 2, true, Sat),
+            (false, false, false, &[None, Some(Z3_L_UNDEF)], 3, true, Sat),
         ] {
             let mut solver = Solver::<B64>::new(&ctx);
             let mode = solver.declare_bitvector(8, info);
@@ -1582,20 +1584,29 @@ fn entry_branch_witness_verifies_the_full_prefix_and_constructor_polarity() {
             }
             if blocked {
                 solver.assert(Not(Box::new(matched)));
-                solver.assert(Not(Box::new(partial)));
+            }
+            if blocked || !injected.is_empty() {
+                // 固定一侧不可达，使注入未决后只能交给主求解器。
+                let excluded = Not(Box::new(partial));
+                solver.assert(excluded.clone());
+                validate.push(excluded);
             }
 
             let main = solver.z3_solver as usize;
             let before = z3_timeout::test_query_count();
-            let result = solver.check_sat_with_for_branch(&mismatch, info, false);
-            if blocked {
-                assert_eq!(result, Some(Unsat));
-                assert_eq!(z3_timeout::test_query_count() - before, 1);
-                assert_eq!(z3_timeout::last_solver_query(), (main, 1), "试值冲突后必须查询原求解器");
+            let result = test_queries::with_results(injected.iter().copied(), || {
+                solver.check_sat_with_for_branch(&mismatch, info, false)
+            });
+            assert_eq!(result.as_ref(), Some(&expected));
+            assert_eq!(z3_timeout::test_query_count() - before, checks);
+            if main_checked {
+                assert_eq!(z3_timeout::last_solver_query(), (main, 1), "由主求解器检查完整分支");
             } else {
-                assert_eq!(result, Some(Sat));
-                assert_ne!(z3_timeout::last_solver_query().0, main, "原求解器查询次数应为零");
-                assert_eq!(z3_timeout::test_query_count() - before, 2, "独立的试值及补全各查询一次");
+                let (queried, assumptions) = z3_timeout::last_solver_query();
+                assert_ne!(queried, main, "试值及补全各查询一次");
+                assert_eq!(assumptions, 0);
+            }
+            if expected == Sat {
                 for condition in validate {
                     assert_eq!(solver.cached_bool_value(&condition).unwrap(), Some(true));
                 }
