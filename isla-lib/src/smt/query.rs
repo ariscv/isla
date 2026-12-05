@@ -42,22 +42,23 @@ impl Drop for PrefixSearch {
     }
 }
 
-pub(super) enum QueryPurpose {
+pub(super) enum QueryPurpose<'a> {
     General,
     ExitObligationGroup,
     RangeProof,
     BooleanProof,
     BranchFeasibility,
-    EntryBranchFeasibility,
+    EntryBranchFeasibility(Option<&'a Exp<Sym>>),
     PrefixGroupFeasibility,
 }
 
-impl QueryPurpose {
+impl QueryPurpose<'_> {
     pub(super) fn requests_snapshot<B: BV>(&self, solver: &Solver<B>, ast: &Ast) -> bool {
         match self {
-            Self::General | Self::ExitObligationGroup | Self::EntryBranchFeasibility | Self::PrefixGroupFeasibility => {
-                false
-            }
+            Self::General
+            | Self::ExitObligationGroup
+            | Self::EntryBranchFeasibility(_)
+            | Self::PrefixGroupFeasibility => false,
             Self::RangeProof => true,
             Self::BooleanProof | Self::BranchFeasibility => large_default_query(solver, ast),
         }

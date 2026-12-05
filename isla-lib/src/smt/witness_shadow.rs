@@ -33,7 +33,7 @@ impl<'ctx> Bank<'ctx> {
         preferred: Option<Z3_model>,
     ) -> Option<(Ast<'ctx>, Vec<(Ast<'ctx>, Ast<'ctx>)>)> {
         let z3 = self.ctx.z3_ctx;
-        let mut inputs = unsafe {
+        let inputs = unsafe {
             let Some(model) = preferred
                 .or_else(|| self.models.iter().copied().min_by_key(|&model| Z3_model_get_num_consts(z3, model)))
             else {
@@ -41,26 +41,7 @@ impl<'ctx> Bank<'ctx> {
             };
             model_bindings(self.ctx, model)
         };
-        inputs.sort_by_key(|(input, _)| unsafe { Z3_get_ast_id(z3, input.z3_ast) });
-        let mut residual = target.clone();
-        let mut kept = Vec::new();
-        let mut batches = vec![inputs.as_slice()];
-        while let Some(batch) = batches.pop() {
-            if batch.is_empty() {
-                continue;
-            }
-            let candidate = residual.substitute_and_simplify(batch)?;
-            if candidate.get_bool_value() == Some(false) {
-                if batch.len() > 1 {
-                    let (first, second) = batch.split_at(batch.len() / 2);
-                    batches.extend([second, first]);
-                }
-            } else {
-                kept.extend_from_slice(batch);
-                residual = candidate;
-            }
-        }
-        Some((residual, kept))
+        compatible_bindings(target, inputs)
     }
 
     /// 固定见证已有的全部常量解释，只有未解释的变量可由独立solver补全。
@@ -756,6 +737,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     &original,
                     (250, 1_000),
                     ("region_exit", "region_exit"),
+                    false,
                     info,
                 ) {
                     return Some(result);
@@ -797,6 +779,58 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return Some(Error(SmtError::ProgramStopped));
         };
         self.check_field_witness(&inputs, &reduced, &original, 250, "boolean_proof", info)
+    }
+
+    /// 标签投影及汇合守卫只提供试值。交付的模型必须满足原始分支极性和完整前提。
+    pub(super) fn entry_branch_witness(
+        &mut self,
+        target: &Ast<'ctx>,
+        pending: &[Z3_ast],
+        original_condition: Option<&Exp<Sym>>,
+        info: SourceLoc,
+    ) -> Option<SmtResult> {
+        if !self.allows_witness_search() {
+            return None;
+        }
+        let join_guard = if original_condition.is_none() { Some(self.entry_join_guard(target)?) } else { None };
+        let premises = self.witness_formula(pending);
+        if !query::large_default_query(self, &premises) {
+            return None;
+        }
+        let original = if let Some(condition) = original_condition {
+            premises.mk_and(&self.translate_exp(condition))
+        } else {
+            premises.mk_and(target)
+        };
+        let projected = premises.mk_and(target);
+        let mut alternatives = repair_targets(self.ctx, target.z3_ast, true);
+        if let Some(guard) = join_guard.filter(|_| alternatives.len() == 1) {
+            alternatives = vec![guard.clone(), guard.mk_not()];
+        }
+
+        let yes = Ast::mk_bool(self.ctx, true);
+        let no = Ast::mk_bool(self.ctx, false);
+        let label = crate::executor::stats::region_progress::query_label();
+        let mut excluded = Vec::<(Ast<'ctx>, Ast<'ctx>)>::new();
+        let mut remaining = Ast::mk_bool(self.ctx, true);
+        for alternative in alternatives.into_iter().take(4) {
+            let guard = remaining.mk_and(&alternative);
+            excluded.push((alternative.clone(), yes.clone()));
+            let reduced = projected.substitute_and_simplify(&excluded);
+            *excluded.last_mut().unwrap() = (alternative.clone(), no.clone());
+            remaining = remaining.mk_and(&alternative.mk_not());
+            let Some(reduced) = reduced else {
+                return Some(Error(SmtError::ProgramStopped));
+            };
+            if reduced.get_bool_value() != Some(false) {
+                if let Some(result) =
+                    self.short_control_witness(&guard, &reduced, &original, (250, 1_000), (label, label), true, info)
+                {
+                    return Some(result);
+                }
+            }
+        }
+        None
     }
 
     pub(super) fn install_verified_query_model(
@@ -892,6 +926,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             reached,
             (4_000, 4_000),
             ("loop_exit_witness_seed", "loop_exit_witness_completion"),
+            false,
             info,
         )
     }
@@ -903,6 +938,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         reached: &Ast<'ctx>,
         (seed_timeout_ms, completion_timeout_ms): (u32, u32),
         purposes: (&'static str, &'static str),
+        release_conflicting_inputs: bool,
         info: SourceLoc,
     ) -> Option<SmtResult> {
         let mut small = match self.small_witness_premises(reduced) {
@@ -933,9 +969,20 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if inputs.is_empty() {
             return None;
         }
-        let Some(focus) = guard.mk_and(reduced).substitute_and_simplify(&inputs) else {
+        let candidate = guard.mk_and(reduced);
+        let Some(focus) = candidate.substitute_and_simplify(&inputs) else {
             return Some(Error(SmtError::ProgramStopped));
         };
+        if release_conflicting_inputs && focus.get_bool_value() == Some(false) {
+            // 短前提只决定一部分输入。将与完整候选冲突的解释留给补全。
+            let Some((focus, inputs)) = compatible_bindings(&candidate, inputs) else {
+                return Some(Error(SmtError::ProgramStopped));
+            };
+            if inputs.is_empty() {
+                return None;
+            }
+            return self.check_field_witness(&inputs, &focus, reached, completion_timeout_ms, purposes.1, info);
+        }
         self.check_field_witness(&inputs, &focus, reached, completion_timeout_ms, purposes.1, info)
     }
 
@@ -1166,6 +1213,32 @@ unsafe fn model_bindings(ctx: &Context, model: Z3_model) -> Vec<(Ast<'_>, Ast<'_
             (input, owned_ast(ctx, interpretation))
         })
         .collect()
+}
+
+fn compatible_bindings<'ctx>(
+    target: &Ast<'ctx>,
+    mut inputs: Vec<(Ast<'ctx>, Ast<'ctx>)>,
+) -> Option<(Ast<'ctx>, Vec<(Ast<'ctx>, Ast<'ctx>)>)> {
+    inputs.sort_by_key(|(input, _)| unsafe { Z3_get_ast_id(target.ctx.z3_ctx, input.z3_ast) });
+    let mut residual = target.clone();
+    let mut kept = Vec::new();
+    let mut batches = vec![inputs.as_slice()];
+    while let Some(batch) = batches.pop() {
+        if batch.is_empty() {
+            continue;
+        }
+        let candidate = residual.substitute_and_simplify(batch)?;
+        if candidate.get_bool_value() == Some(false) {
+            if batch.len() > 1 {
+                let (first, second) = batch.split_at(batch.len() / 2);
+                batches.extend([second, first]);
+            }
+        } else {
+            kept.extend_from_slice(batch);
+            residual = candidate;
+        }
+    }
+    Some((residual, kept))
 }
 
 fn repair_targets(ctx: &Context, target: Z3_ast, try_disjuncts: bool) -> Vec<Ast<'_>> {
