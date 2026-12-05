@@ -452,6 +452,9 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         let mut table = root;
         for level in (0..levels).rev() {
             let address = pte_address(table, va, level);
+            if platform.contains("device", address & !7) {
+                return Err(GenerateError::OutsideCommonRam(address));
+            }
             if (0..8).all(|i| !memory.contains_key(&(address + i)))
                 && platform.contains("hole", address)
                 && matches!(cause, 5 | 7)
