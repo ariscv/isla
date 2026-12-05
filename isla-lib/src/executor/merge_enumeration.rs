@@ -212,6 +212,9 @@ fn bits_text(value: &Formula<Sym>) -> String {
 
 /// 假设只在本次查询生效；不增加路径断言或逐解阻断子句。
 fn satisfiable<B: BV>(solver: &mut Solver<B>, condition: &Formula<Sym>) -> Result<bool, ExecError> {
+    if crate::executor::program_control::reason().is_some() {
+        return Err(ExecError::ProgramStopped);
+    }
     match solver.check_sat_with(condition, SourceLoc::unknown()) {
         SmtResult::Sat => Ok(true),
         SmtResult::Unsat => Ok(false),
@@ -344,6 +347,23 @@ impl<B: BV> MergeEnumeration<'_, B> {
                 && (std::env::var("ISLA_ENUM_COMPONENTS").as_deref() == Ok("1")
                     || std::env::var_os("ISLA_ENUM_GLUE").is_some()))
         {
+            return self.enumerate_merges_partition(
+                solver,
+                state,
+                shared,
+                result,
+                consume,
+                complete,
+                retain_solutions,
+                witness_seed,
+                None,
+                None,
+                false,
+            );
+        }
+        // 初始 corpus 的每类单代表带路径上限时，预先为所有类建并行目录会重新落入
+        // 指数级完整枚举。串行 DFS 已按规范顺序检查剩余叶子，能在上限处立即停止。
+        if config.class_cap == Some(1) && config.path_cap.is_some() {
             return self.enumerate_merges_partition(
                 solver,
                 state,

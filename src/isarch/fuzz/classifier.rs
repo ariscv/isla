@@ -5,7 +5,7 @@ use super::{Executor, LogFeedback, Mode, ReplayScheduler, Scheduler, Session};
 use crate::isarch::resident::ResidentPath;
 use crate::isarch::target::Target;
 use isla_lib::bitvector::BV;
-use isla_lib::error::ExecError;
+use isla_lib::error::{ExecError, SmtError};
 use isla_lib::executor::samples::{fast::FastFacts, Sample};
 use isla_lib::ir::SharedState;
 use isla_lib::smt::{Config, Context, Solver};
@@ -17,6 +17,40 @@ use std::time::Instant;
 pub(super) type Job = (usize, Sample, bool);
 pub(super) type Outcome = (usize, Option<Value>);
 const MODEL_BATCH_SIZE: usize = 256;
+
+fn remaining_class_limit(class_limit: Option<usize>, exported: usize) -> Option<usize> {
+    class_limit.map(|limit| limit.checked_sub(exported).expect("初始 corpus 守卫类数不得超过上限"))
+}
+
+fn canonicalize_generated_class_ids(samples: &mut [Sample], rows: &[Option<Value>], scenario: &str) {
+    let mut identities = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let row = row.as_ref().expect("初始 corpus 的全部样本必须经认证接纳");
+            (
+                index,
+                super::corpus::ClassIdentity {
+                    scenario_config_id: scenario.into(),
+                    path_signature: row["path_signature"].as_u64().expect("认证结果必须包含路径签名"),
+                    guard_vector: row["guard_vector"].as_str().expect("认证结果必须包含守卫向量").into(),
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    identities.sort_by(|(_, left), (_, right)| left.cmp(right));
+    assert!(identities.windows(2).all(|pair| pair[0].1 != pair[1].1), "初始 corpus 守卫类不得重复");
+    let mut previous_path = None;
+    let mut rank = 0;
+    for (index, identity) in identities {
+        if previous_path != Some(identity.path_signature) {
+            previous_path = Some(identity.path_signature);
+            rank = 0;
+        }
+        samples[index].class_id = Some(rank);
+        rank += 1;
+    }
+}
 
 struct ModelExecutor {
     input: crossbeam::channel::Sender<Job>,
@@ -124,9 +158,9 @@ pub fn run<B: BV>(
     paths.sort_by_key(|p| p.signature);
     let options = &session.options;
     let output = &options.output;
-    let generated;
-    let corpus = if options.corpus.is_some() {
-        &session.corpus
+    let mut generated_initial_corpus = false;
+    let mut corpus = if options.corpus.is_some() {
+        session.corpus.clone()
     } else {
         assert!(cache.loaded.is_some(), "初始 corpus 只从缓存生成");
         let started = Instant::now();
@@ -145,9 +179,18 @@ pub fn run<B: BV>(
         limits.merge_enumeration.max_output_bytes = None;
         let context = Context::new(Config::new());
         let mut enumerations = Vec::new();
-        for resident in &paths {
+        let mut exported = 0;
+        let mut stopped_by_class_limit = false;
+        for (path_index, resident) in paths.iter().enumerate() {
+            if let Some(remaining) = remaining_class_limit(options.class_limit, exported) {
+                if remaining == 0 {
+                    stopped_by_class_limit = true;
+                    break;
+                }
+                limits.merge_enumeration.path_cap = Some(remaining);
+            }
             let mut solver = Solver::from_checkpoint(&context, resident.checkpoint.clone());
-            let enumeration = crate::isarch::samples::export_cached_path(
+            let enumeration = match crate::isarch::samples::export_cached_path(
                 resident,
                 &mut solver,
                 shared,
@@ -156,22 +199,62 @@ pub fn run<B: BV>(
                 Some(&writer),
                 None,
                 witness_seed,
-            )
-            .expect("缓存初始 corpus 枚举失败")
-            .expect("初始 corpus 必须开启枚举");
+            ) {
+                Ok(Some(enumeration)) => enumeration,
+                Ok(None) => panic!("初始 corpus 必须开启枚举"),
+                Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
+                    writer.finish();
+                    return Err(format!(
+                        "初始 corpus 枚举因 {} 停止，未将未认证输出作为 corpus",
+                        isla_lib::executor::program_control::reason().unwrap_or("程序停止")
+                    ));
+                }
+                Err(error) => panic!("缓存初始 corpus 枚举失败：{error}"),
+            };
+            let exported_by_path =
+                enumeration["exported_samples"].as_u64().expect("初始 corpus 枚举必须记录导出样本数") as usize;
+            exported = exported.checked_add(exported_by_path).expect("初始 corpus 守卫类数溢出");
+            if let Some(limit) = options.class_limit {
+                assert!(exported <= limit, "初始 corpus 守卫类数不得超过上限");
+                if exported == limit {
+                    stopped_by_class_limit =
+                        enumeration["path_truncated"].as_bool().expect("初始 corpus 枚举必须记录路径截断状态")
+                            || path_index + 1 < paths.len();
+                }
+            }
             enumerations.push(json!({"path_signature":resident.signature,"enumeration":enumeration}));
+            if exported == options.class_limit.unwrap_or(usize::MAX) {
+                break;
+            }
         }
         writer.finish();
-        generated =
+        let generated =
             isla_lib::executor::samples::SampleChecker::load(&path, None).expect("读取生成的初始 corpus 失败").samples;
         assert!(!generated.is_empty(), "缓存未生成任何 corpus entry");
-        write_json(&output.join("initial-corpus-enumeration.json"), &enumerations);
-        cache.stages.record(
-            "initial_corpus_enumeration",
-            started.elapsed().as_secs_f64(),
-            json!({"entries":generated.len(),"class_cap":1,"sample_stride":1}),
-        );
-        &generated
+        assert_eq!(generated.len(), exported, "初始 corpus 条目数必须与枚举导出数一致");
+        assert!(generated.iter().all(|sample| !sample.truncated), "初始 corpus 不得含截断样本");
+        if let Some(class_limit) = options.class_limit {
+            write_json(
+                &output.join("initial-corpus-enumeration.json"),
+                &json!({"schema_version":1,"class_limit":class_limit,"stopped_by_class_limit":stopped_by_class_limit,
+                    "entries":generated.len(),"paths":enumerations}),
+            );
+            cache.stages.record(
+                "initial_corpus_enumeration",
+                started.elapsed().as_secs_f64(),
+                json!({"entries":generated.len(),"class_cap":1,"sample_stride":1,"class_limit":class_limit,
+                    "stopped_by_class_limit":stopped_by_class_limit}),
+            );
+        } else {
+            write_json(&output.join("initial-corpus-enumeration.json"), &enumerations);
+            cache.stages.record(
+                "initial_corpus_enumeration",
+                started.elapsed().as_secs_f64(),
+                json!({"entries":generated.len(),"class_cap":1,"sample_stride":1}),
+            );
+        }
+        generated_initial_corpus = true;
+        generated
     };
     let index_start = Instant::now();
     let mut cache_timing = cache.loaded.as_mut().map(|loaded| std::mem::take(&mut loaded.timing)).unwrap_or_default();
@@ -226,7 +309,7 @@ pub fn run<B: BV>(
     let started = Instant::now();
     let mut corpus_rows = {
         // 外部语料的兼容性及认证错误在主线程返回；变异工作线程接收的父本均已认证。
-        for sample in corpus {
+        for sample in &corpus {
             for path in &paths {
                 validate_input(sample, &path.path.pre, shared)?;
             }
@@ -248,7 +331,11 @@ pub fn run<B: BV>(
         }
         rows
     };
-    let directory = Directory::reconfirm(&options.scenario, corpus, &corpus_rows, output)?;
+    if generated_initial_corpus {
+        canonicalize_generated_class_ids(&mut corpus, &corpus_rows, &options.scenario);
+        write_lines(&output.join("initial-corpus.jsonl"), &corpus);
+    }
+    let directory = Directory::reconfirm(&options.scenario, &corpus, &corpus_rows, output)?;
     for row in corpus_rows.iter_mut().flatten() {
         let identity = directory.identity(&options.scenario, row);
         row["sample"]["class_id"] = json!(directory.classes[&identity].0);
@@ -315,7 +402,7 @@ pub fn run<B: BV>(
         let (samples, records, mut judged, campaign_timing) = if matches!(options.mode, Mode::Campaign) {
             super::campaign::run(
                 options,
-                corpus,
+                &corpus,
                 &directory,
                 &paths,
                 &facts,
@@ -326,7 +413,7 @@ pub fn run<B: BV>(
                 threads,
             )
         } else {
-            let (samples, records, audit) = super::replay::prepare(options, corpus);
+            let (samples, records, audit) = super::replay::prepare(options, &corpus);
             write_json(&output.join("input-audit.json"), &audit);
             let judged = classify(&mut executor, &samples, options.certify_all, MODEL_BATCH_SIZE);
             (samples, records, judged, Value::Null)
@@ -386,4 +473,13 @@ pub(super) fn test_executor_order() {
     assert_eq!(*error.downcast::<&str>().unwrap(), "判定夹具异常");
     assert_eq!(executor.pending, 0);
     drop(live_sender);
+}
+
+#[cfg(test)]
+#[test]
+fn 初始_corpus_类数上限按剩余额度精确分配() {
+    assert_eq!(remaining_class_limit(None, 7), None);
+    assert_eq!(remaining_class_limit(Some(3), 0), Some(3));
+    assert_eq!(remaining_class_limit(Some(3), 2), Some(1));
+    assert_eq!(remaining_class_limit(Some(3), 3), Some(0));
 }

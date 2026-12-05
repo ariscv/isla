@@ -512,6 +512,7 @@ fn isla_main() -> i32 {
     opts.optopt("", "fuzz-output", "新建输出目录（绝对路径），输出 samples v1 / judged v1", "<directory>");
     opts.optopt("", "fuzz-seed", "随机数初值，每个 mutant 按场景与编号派生独立随机流，默认 0", "<u64>");
     opts.optopt("", "fuzz-budget", "campaign 的变异体数量上限，缺省不限", "<number>");
+    opts.optopt("", "fuzz-class-limit", "初始 corpus 导出的守卫类上限，缺省全量枚举", "<number>");
     opts.optopt(
         "",
         "fuzz-control-percent",

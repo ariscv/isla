@@ -124,6 +124,7 @@ pub struct Options {
     pub output: PathBuf,
     pub random_seed: u64,
     pub budget: Option<usize>,
+    pub class_limit: Option<usize>,
     pub control_percent: usize,
     pub certify_all: bool,
     pub avoid_known_ppn_overflow: bool,
@@ -177,6 +178,16 @@ impl Options {
                 .map(|value| value.parse::<usize>())
                 .transpose()
                 .map_err(|e| format!("预算无效：{e}"))?,
+            class_limit: match matches.opt_str("fuzz-class-limit") {
+                None => None,
+                Some(value) => {
+                    let limit = value.parse::<usize>().map_err(|e| format!("初始 corpus 守卫类上限无效：{e}"))?;
+                    if limit == 0 {
+                        return Err("--fuzz-class-limit 必须大于零".into());
+                    }
+                    Some(limit)
+                }
+            },
             control_percent: matches
                 .opt_str("fuzz-control-percent")
                 .unwrap_or_else(|| "5".into())
@@ -394,6 +405,7 @@ mod cache_fuzz_tests {
             "fuzz-mutations",
             "fuzz-seed",
             "fuzz-budget",
+            "fuzz-class-limit",
             "fuzz-feedback",
             "executor",
             "difftest-timeout",
@@ -577,5 +589,28 @@ mod cache_fuzz_tests {
         assert_eq!(options.budget, Some(20));
         *finite_args.last_mut().unwrap() = "0";
         assert!(Options::parse(&parser.parse(&finite_args).unwrap()).is_err());
+    }
+
+    #[test]
+    fn fuzz_class_limit_缺省保留全量枚举且零被拒绝() {
+        let args = [
+            "--fuzz-mode",
+            "campaign",
+            "--fuzz-scenario",
+            "example",
+            "--fuzz-output",
+            "unused",
+            "--fuzz-control-percent",
+            "0",
+            "--path-cache-read",
+            "cache",
+        ];
+        let parser = parser();
+        assert_eq!(Options::parse(&parser.parse(args).unwrap()).unwrap().class_limit, None);
+        let mut limited = args.to_vec();
+        limited.extend(["--fuzz-class-limit", "3"]);
+        assert_eq!(Options::parse(&parser.parse(&limited).unwrap()).unwrap().class_limit, Some(3));
+        *limited.last_mut().unwrap() = "0";
+        assert_eq!(Options::parse(&parser.parse(&limited).unwrap()).unwrap_err(), "--fuzz-class-limit 必须大于零");
     }
 }
