@@ -355,6 +355,7 @@ fn rule_counts_include_known_bug_under_all_policies() {
 
 struct TestModel<'a> {
     rows: Vec<super::super::classifier::Outcome>,
+    calls: Vec<(u64, bool)>,
     result: Value,
     output: &'a Path,
     streaming: bool,
@@ -367,6 +368,7 @@ impl Executor for TestModel<'_> {
 
     fn submit(&mut self, batch: Vec<Self::Input>) {
         for (index, mut sample, certify) in batch {
+            self.calls.push((sample.sample_id, certify));
             match (&mut self.cancel, sample.sample_id, certify) {
                 (None, 2, true) if self.streaming => {
                     wait_until(
@@ -558,6 +560,7 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
     let directory = Directory { classes: BTreeMap::from([(identity, (0, parent.sample_id))]) };
     let mut model = TestModel {
         rows: Vec::new(),
+        calls: Vec::new(),
         result: parent.result.clone(),
         output: &output,
         streaming,
@@ -577,6 +580,10 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         threads,
     );
     let rows = lines(&output.join("difftest-results.jsonl"));
+    if cancel.is_none() && threads == 1 && streaming {
+        assert_eq!(model.calls.len(), 3, "差分模式每条输入只能分类一次");
+        assert!(model.calls.iter().all(|(_, certified)| *certified), "差分模式必须直接使用认证档分类");
+    }
     let ids = rows.iter().map(|row| row["sample_id"].as_u64().unwrap()).collect::<Vec<_>>();
     assert_eq!(timing["stop_reason"], cancel.unwrap_or("budget-exhausted"));
     assert_eq!(timing["stop_signal"], if cancel == Some("signal") { json!("SIGINT") } else { Value::Null });

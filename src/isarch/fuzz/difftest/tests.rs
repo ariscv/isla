@@ -234,6 +234,40 @@ fn cancellation_results_match_historical_worker_failures() {
 }
 
 #[test]
+#[should_panic(expected = "平台锁缺少版本")]
+fn native_profile_verification_fails_when_executor_is_created() {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("output/fuzz-unit/invalid-profile-{nonce}"));
+    std::fs::create_dir_all(&root).unwrap();
+    let profile = root.join("profile.json");
+    let lock = root.join("profile.lock.json");
+    let files = root.join("files.json");
+    io::write_json(&profile, &json!({}));
+    io::write_json(&lock, &json!({}));
+    io::write_json(&files, &json!({}));
+
+    let config = Config {
+        backend: crate::isarch::fuzz::options::DifftestBackend::Rust,
+        host: crate::isarch::fuzz::options::EmuHost::Local,
+        testcase: crate::isarch::fuzz::TestcaseOptions::default(),
+        max_cycles: 100000,
+        worker: root.join("unused"),
+        profile,
+        lock,
+        files,
+        observer: root.join("unused-observer"),
+        allowed_mismatches: None,
+        known_bugs: None,
+        known_bug_policy: crate::isarch::fuzz::KnownBugPolicy::Filter,
+        output: root.join("output"),
+        workers: 1,
+        timeout: 5,
+    };
+
+    let _executor = DifftestExecutor::new(config);
+}
+
+#[test]
 fn native_result_keeps_both_log_streams_and_process_evidence() {
     let signal_lock = SIGNAL_TEST_LOCK.lock().unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -291,8 +325,12 @@ fn native_result_keeps_both_log_streams_and_process_evidence() {
         workers: 1,
         timeout: 5,
     };
+    let cached = super::native::load_cached_profile(&config, &config.host);
+    io::write_json(&config.profile, &json!({}));
+    io::write_json(&config.lock, &json!({}));
+    io::write_json(&config.files, &json!({}));
     for (index, code, signal, terminated) in [(0, json!(7), Value::Null, false), (1, Value::Null, json!(15), true)] {
-        let result = super::native::run(&config, &config.host, index, &sample, &AtomicBool::new(false));
+        let result = super::native::run(&config, &config.host, &cached, index, &sample, &AtomicBool::new(false));
         assert_eq!(result["bucket"], "other-failure", "{result}");
         let observed = super::super::report::difftest_observation(&result);
         assert_eq!(observed["exit_code"], code);
