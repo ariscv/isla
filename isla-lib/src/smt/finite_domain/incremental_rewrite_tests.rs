@@ -149,13 +149,18 @@ fn joint_substitution_stops_dependencies_at_a_shared_compound_anchor() {
         let pairs = [(shared.z3_ast, value.z3_ast)];
         let mut dependencies = rewrites::InputDependencies::new([(0, shared.z3_ast)].into_iter());
         projection::AST_CHILDREN_VISITS.set(0);
+        PROJECT_SUBSTITUTIONS.set(0);
         SUBGRAPH_REBUILDS.set(0);
         assert_eq!(dependencies.mask(root.z3_ast, z3), Some(1));
         let mask_reads = projection::AST_CHILDREN_VISITS.get();
+        assert_eq!(dependencies.cached_mask_count(), 3, "只为根、锚点和根外侧的叶子构建掩码");
         let (actual, _) = subgraphs.substitute(&root, &pairs, &mut dependencies, false).unwrap();
+        assert_eq!(dependencies.cached_mask_count(), 3, "重写复用已构建的掩码");
         assert_eq!(actual.z3_ast, value.mk_eq(&y).z3_ast);
         let rebuilds = SUBGRAPH_REBUILDS.get();
+        assert_eq!(PROJECT_SUBSTITUTIONS.get(), 0, "稀疏改写不做原生整式代入");
         let expected = root.substitute(&shared, &value).unwrap();
+        assert_eq!(PROJECT_SUBSTITUTIONS.get(), 1);
         unsafe {
             let checker = Z3_mk_solver(z3);
             Z3_solver_inc_ref(z3, checker);

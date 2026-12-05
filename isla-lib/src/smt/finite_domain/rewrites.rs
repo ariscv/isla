@@ -247,6 +247,11 @@ pub(super) struct InputDependencies {
 }
 
 impl InputDependencies {
+    #[cfg(test)]
+    pub(super) fn cached_mask_count(&self) -> usize {
+        self.nodes.len()
+    }
+
     pub(super) fn new(inputs: impl Iterator<Item = (usize, Z3_ast)>) -> Self {
         Self::with_required(inputs.map(|(index, anchor)| (index, anchor, false)))
     }
