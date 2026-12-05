@@ -33,6 +33,7 @@ struct WidthValues {
     locals: HashSet<Name>,
     initialized: HashSet<Name>,
     fixed: HashSet<Name>,
+    depends_on_width: HashSet<Name>,
     tainted: HashSet<Name>,
     dirty: HashSet<Name>,
     width_dependent_control: bool,
@@ -45,6 +46,7 @@ fn propagate(states: &mut HashMap<usize, WidthValues>, target: usize, values: &W
             old.locals.retain(|name| values.locals.contains(name));
             old.initialized.retain(|name| values.initialized.contains(name));
             old.fixed.retain(|name| values.fixed.contains(name));
+            old.depends_on_width.extend(&values.depends_on_width);
             old.tainted.extend(&values.tainted);
             old.dirty.extend(&values.dirty);
             old.width_dependent_control |= values.width_dependent_control;
@@ -163,10 +165,10 @@ impl<'ir, B: BV> Scan<'_, 'ir, B> {
                 if !expression_reads_values(exp, &values.initialized) {
                     return None;
                 }
-                if !values.tainted.is_empty() {
+                if !values.depends_on_width.is_empty() {
                     let mut inputs = HashSet::new();
                     exp.collect_ids(&mut inputs);
-                    values.width_dependent_control |= !values.tainted.is_disjoint(&inputs);
+                    values.width_dependent_control |= !values.depends_on_width.is_disjoint(&inputs);
                 }
                 return Some(());
             }
@@ -181,10 +183,15 @@ impl<'ir, B: BV> Scan<'_, 'ir, B> {
                 values.fixed.remove(&name);
             }
         }
-        if values.initialized.contains(&name)
-            && !values.fixed.contains(&name)
-            && (values.width_dependent_control || !values.tainted.is_disjoint(&inputs))
-        {
+        // 定宽结果也可将位宽差异带入控制流。只有可能变宽的值阻止出口汇合。
+        let depends = values.initialized.contains(&name)
+            && (values.width_dependent_control || !values.depends_on_width.is_disjoint(&inputs));
+        if depends {
+            values.depends_on_width.insert(name);
+        } else {
+            values.depends_on_width.remove(&name);
+        }
+        if depends && !values.fixed.contains(&name) {
             values.tainted.insert(name);
             values.dirty.insert(name);
         } else {
@@ -231,6 +238,7 @@ impl<'ir, B: BV> Scan<'_, 'ir, B> {
                 .collect();
             let mut values = WidthValues { locals, initialized, fixed, tainted, ..Default::default() };
             values.dirty.clone_from(&values.tainted);
+            values.depends_on_width.clone_from(&values.tainted);
             let mut nodes = BTreeSet::new();
             let next = with_function_regions(&site, self.shared, self.summaries, true, |analysis| {
                 let inside_parent = |pc| {
@@ -243,6 +251,7 @@ impl<'ir, B: BV> Scan<'_, 'ir, B> {
                 };
                 loop {
                     let instr = site.instrs.get(pc)?;
+                    values.depends_on_width.retain(|name| !analysis.slot_unused_at(pc, *name));
                     values.tainted.retain(|name| !analysis.slot_unused_at(pc, *name));
                     if values.tainted.is_empty() {
                         let dead = values.dirty.into_iter().filter(|name| analysis.slot_unused_at(pc, *name)).collect();

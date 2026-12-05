@@ -2429,10 +2429,13 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     if consumer.is_none()
         && matches!(result, RegionResult::Separate { reason: SpeculativeRejectReason::IncompatibleState, .. })
     {
-        if let Some(continued) = sequential_continuation::try_join(
+        if let Some(outcome) = sequential_continuation::try_join(
             condition, &base, tid, task_id, fraction, timeout, stop, sink, frame, state, shared, solver, info,
         )? {
-            return Ok(continued);
+            return Ok(match outcome {
+                sequential_continuation::Outcome::PreserveGroups => result,
+                sequential_continuation::Outcome::Continued(continued) => continued,
+            });
         }
         if let Some(continued) = top_level_continuation::try_join(
             &region, condition, tid, task_id, fraction, timeout, stop, sink, frame, state, shared, solver, info,

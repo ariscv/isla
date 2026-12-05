@@ -27,6 +27,10 @@ pub(super) fn find_catcher<'ir, B: BV>(
     let mut callee = frame.function_name;
     let mut forwarders = Vec::new();
     for (caller_depth, &(function, caller_pc)) in frame.backtrace.iter().enumerate().rev() {
+        // 逐臂返回会重复记录同一次调用的返回事件。
+        if shared.trace_functions.contains(&callee) {
+            return None;
+        }
         let &(_, _, instrs) = shared.functions.get(&function)?;
         let Some(Instr::Call(dest, _, name, ..)) = instrs.get(caller_pc) else { return None };
         if *name != callee {
@@ -48,7 +52,7 @@ pub(super) fn find_catcher<'ir, B: BV>(
             if let Loc::Id(slot) = dest {
                 let caller_vars = frame.stack_vars[caller_depth].as_ref();
                 if caller_vars.contains_key(slot) {
-                    if let Some(region) = forwarding_region(instrs, start, *slot, caller_vars) {
+                    if let Some(region) = forwarding_region(instrs, start, *slot, caller_vars, shared) {
                         forwarders.push(Arc::new(region));
                         callee = function;
                         continue;
@@ -98,6 +102,7 @@ fn forwarding_region<B: BV>(
     start: usize,
     slot: Name,
     caller_vars: &Bindings<B>,
+    shared: &SharedState<B>,
 ) -> Option<Region> {
     let cfg = RegionCfg::new(instrs, RegionOptions::default());
     let order = cfg.topological_order(&cfg.reachable_from(start))?;
@@ -170,7 +175,7 @@ fn forwarding_region<B: BV>(
                             (*name, None)
                         }
                         Instr::PrimopVariadic(Loc::Id(name), op, ..)
-                            if primop::variadic_effect(*op) == Some(Effect::Pure) =>
+                            if shared.variadic_effect(*op) == Some(Effect::Pure) =>
                         {
                             (*name, None)
                         }

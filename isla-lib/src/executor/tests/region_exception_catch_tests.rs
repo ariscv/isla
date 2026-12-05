@@ -104,9 +104,24 @@ fn continuation_contract_forwards_exception_through_local_dataflow() {
     ]);
     shared.functions.insert(TOP_LEVEL_LET, (Vec::new(), &Ty::Bool, Box::leak(program.clone().into_boxed_slice())));
     let plain = paths(program.clone(), &shared, 1, false);
-    let merged = paths(program, &shared, 1, true);
+    let merged = paths(program.clone(), &shared, 1, true);
     assert_eq!(equivalent_paths(&plain, &merged, 1, true), (2, 1));
     assert!(merged[0].exception.is_none());
+
+    shared.trace_functions.insert(wrapper);
+    let traced = paths(program, &shared, 1, true);
+    assert_eq!(equivalent_paths(&plain, &traced, 1, true), (2, 2));
+    for path in traced {
+        let calls: Vec<_> = path
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Function { name, call } if *name == wrapper => Some(*call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, [true, false]);
+    }
 }
 
 #[test]

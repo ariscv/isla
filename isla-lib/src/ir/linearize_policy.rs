@@ -375,8 +375,15 @@ mod tests {
 
     #[test]
     fn continuation_contract_preserves_guard_of_a_partial_primitive() {
+        use crate::error::ExecError;
+        use crate::executor::{execute_ir_function_with_limits, Run, TaskState};
+        use crate::register::RegisterBindings;
+        use std::sync::Mutex;
+
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let mut symtab = Symtab::new();
         let arg = symtab.intern("zguard");
+        let entry = symtab.intern("zentry");
         let s = SourceLoc::unknown();
         let bits = Ty::Bits(1);
         let slice = primop::variadic_primops::<B64>()["slice"];
@@ -387,7 +394,7 @@ mod tests {
             Instr::PrimopVariadic(
                 Loc::Id(RETURN),
                 slice,
-                vec![Exp::Bits(B64::new(1, 1)), Exp::I128(1), Exp::I128(1)],
+                vec![Exp::Bits(B64::new(1, 1)), Exp::I128(0), Exp::I128(i128::from(u32::MAX) + 1)],
                 s,
             ),
             Instr::End,
@@ -395,19 +402,47 @@ mod tests {
         let definition = (vec![arg], vec![Ty::Bool], body.clone());
         assert_eq!(verify_closed_scalar_safety(&definition, &bits, &symtab), Ok(()));
         let rewritten = partial_linearize::partial_linearize(body, &[arg], &[Ty::Bool], &bits, &mut symtab);
-        let cfg = crate::ir::regions::RegionCfg::new(&rewritten, Default::default());
-        let branch =
-            rewritten.iter().position(|instr| matches!(instr, Instr::Jump(..))).expect("部分原语所在的分支必须保留");
-        let operation = rewritten.iter().position(|instr| matches!(instr, Instr::PrimopVariadic(..))).unwrap();
-        assert!(cfg.reachable_instructions().contains(&operation));
-        let reaches = cfg
-            .successors(branch)
-            .filter(|(target, _)| {
-                matches!(target, crate::ir::regions::RegionPoint::Instruction(pc)
-                if cfg.reachable_from(*pc).contains(&operation))
-            })
-            .count();
-        assert_eq!(reaches, 1, "纯原语的失败必须留在原控制守卫之下");
+        let defs = [Def::Val(entry, vec![Ty::Bool], bits), Def::Fn(entry, vec![arg], rewritten)];
+        let shared = SharedState::new(
+            symtab,
+            &defs,
+            IRTypeInfo::new(&defs),
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        for guard in [false, true] {
+            let output = Mutex::new(Vec::new());
+            execute_ir_function_with_limits(
+                "zentry",
+                &[Val::Bool(guard)],
+                &shared,
+                &RegisterBindings::new(),
+                &Bindings::default(),
+                &output,
+                &|_, _, result, _, _, output| {
+                    let result = match result {
+                        Ok((Run::Finished(value), _)) => Ok(value),
+                        Err((error, _)) => Err(error),
+                        _ => panic!("具体执行必须返回结果或错误"),
+                    };
+                    output.lock().unwrap().push(result);
+                },
+                TaskState::new(),
+            );
+            let results = output.into_inner().unwrap();
+            if guard {
+                assert!(matches!(results.as_slice(), [Err(ExecError::Overflow)]), "{results:?}");
+            } else {
+                assert!(
+                    matches!(results.as_slice(), [Ok(Val::Bits(value))] if *value == B64::new(0, 1)),
+                    "{results:?}"
+                );
+            }
+        }
     }
 
     #[test]
