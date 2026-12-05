@@ -890,6 +890,10 @@ impl<B: BV> Event<B> {
         matches!(self, Event::WriteReg(..) | Event::Abstract { name: crate::ir::WRITE_REGISTER_FROM_VECTOR, .. })
     }
 
+    pub fn is_named_abstract_event(&self, names: &HashSet<Name>) -> bool {
+        matches!(self, Event::Abstract { name, .. } if names.contains(name))
+    }
+
     pub fn is_memory_read_or_write(&self) -> bool {
         matches!(self, Event::ReadMem { .. } | Event::WriteMem { .. })
     }

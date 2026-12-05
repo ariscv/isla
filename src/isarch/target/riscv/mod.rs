@@ -1,8 +1,17 @@
 //! RISC-V target 的配置、模型初始化与已有 RV32／RV64 实现。
 use super::*;
+pub(in crate::isarch) mod execution;
 mod platform;
 pub mod pma;
+pub mod vector_primops;
 pub use platform::RiscvPlatformConfig;
+
+fn validate_initial_state(entries: &[InitialRegisterConfig]) -> Result<(), String> {
+    if entries.iter().any(|entry| entry.name == "x0") {
+        return Err("initial_state.x0 不支持覆盖恒零寄存器".into());
+    }
+    Ok(())
+}
 
 pub trait RISCV<B: BV>: Target<B> {
     fn pmp_symbolic(&self) -> bool;
@@ -161,6 +170,22 @@ impl<B: BV> Default for RV32<B> {
 }
 
 impl<B: BV> Target<B> for RV32<B> {
+    fn execution_function(&self, symtab: &Symtab) -> Option<Name> {
+        execution::entry(symtab)
+    }
+
+    fn execution_continuation<'a>(&self, result: &'a Val<B>, symtab: &Symtab) -> Option<(Name, &'a Val<B>)> {
+        execution::continuation(result, symtab)
+    }
+
+    fn witness_preference(&self, instruction: &str, symtab: &Symtab) -> Result<Option<smtlib::Exp<Sym>>, ExecError> {
+        execution::witness_preference(&self.pre_state, instruction, symtab)
+    }
+
+    fn validate_initial_state(&self, entries: &[InitialRegisterConfig]) -> Result<(), String> {
+        validate_initial_state(entries)
+    }
+
     fn arch_name(&self) -> &'static str {
         "riscv"
     }
@@ -262,6 +287,22 @@ impl<B: BV> Default for RV64<B> {
 }
 
 impl<B: BV> Target<B> for RV64<B> {
+    fn execution_function(&self, symtab: &Symtab) -> Option<Name> {
+        execution::entry(symtab)
+    }
+
+    fn execution_continuation<'a>(&self, result: &'a Val<B>, symtab: &Symtab) -> Option<(Name, &'a Val<B>)> {
+        execution::continuation(result, symtab)
+    }
+
+    fn witness_preference(&self, instruction: &str, symtab: &Symtab) -> Result<Option<smtlib::Exp<Sym>>, ExecError> {
+        execution::witness_preference(&self.pre_state, instruction, symtab)
+    }
+
+    fn validate_initial_state(&self, entries: &[InitialRegisterConfig]) -> Result<(), String> {
+        validate_initial_state(entries)
+    }
+
     fn initial_state(&self) -> &[InitialRegisterConfig] {
         &self.initial_state
     }

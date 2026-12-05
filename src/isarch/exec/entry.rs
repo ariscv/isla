@@ -30,11 +30,16 @@ pub(super) fn select(arch: &str, xlen: &str, name: &str) -> Option<Rv64Memory> {
 }
 
 impl Rv64Memory {
-    pub(super) fn sharing<B: BV>(&self, instruction: &Val<B>, shared: &SharedState<B>) -> Option<Sharing> {
+    pub(super) fn sharing<B: BV>(
+        &self,
+        instruction: &Val<B>,
+        shared: &SharedState<B>,
+        execute: Name,
+    ) -> Option<Sharing> {
         match self {
-            Self::Load => shared_load(instruction, shared),
+            Self::Load => shared_load(instruction, shared, execute),
             Self::Store => None,
-            Self::Amo => independent::shared_amo(instruction, shared),
+            Self::Amo => independent::shared_amo(instruction, shared, execute),
         }
     }
 }
@@ -91,7 +96,7 @@ impl<B: BV> Entry<B> {
 }
 
 /// 仅在 RISC-V LOAD 的真实载荷和访存返回位置可确定时选择优化。
-fn shared_load<B: BV>(instruction: &Val<B>, shared: &SharedState<B>) -> Option<Sharing> {
+fn shared_load<B: BV>(instruction: &Val<B>, shared: &SharedState<B>, execute: Name) -> Option<Sharing> {
     let load = shared.symtab.get("zLOAD")?;
     let Val::Ctor(ctor, payload) = instruction else { return None };
     if *ctor != load {
@@ -102,7 +107,6 @@ fn shared_load<B: BV>(instruction: &Val<B>, shared: &SharedState<B>) -> Option<S
     let sign_field = shared.symtab.get("ztuplez3z5bv12_z5bv5_z5bv5_z5bool_z5i643")?;
     let width_field = shared.symtab.get("ztuplez3z5bv12_z5bv5_z5bv5_z5bool_z5i644")?;
     let Some(Val::Symbolic(sign)) = fields.get(&sign_field) else { return None };
-    let execute = shared.symtab.get("zexecute")?;
     let read = shared.symtab.get("zvmem_read")?;
     let extend = shared.symtab.get("zextend_value")?;
     let (_, _, instructions) = shared.functions.get(&execute)?;

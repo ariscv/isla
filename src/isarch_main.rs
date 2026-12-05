@@ -701,6 +701,7 @@ fn isla_main() -> i32 {
     let arch = opts::architecture::<B129>(&mut hasher, &matches);
     let CommonOpts { num_threads, mut arch, symtab, type_info, mut isa_config, merged_config, source_path } =
         opts::parse_with_arch(&mut hasher, &opts, &matches, &arch);
+    isa_config.model_primops.extend(isarch::target::riscv::vector_primops::vector_primops::<B129>());
 
     if let Some(control) = &mut control {
         match program_timeout(matches.opt_str("program-timeout"), merged_config.get("run_control")) {
@@ -777,6 +778,10 @@ fn isla_main() -> i32 {
 
     // RISC-V target 解释平台配置并准备具体默认值，CLI 不解释 PMA 字段。
     let mut model_target = RV64::default();
+    if let Err(error) = model_target.validate_initial_state(&isa_config.initial_state) {
+        eprintln!("{error}");
+        return 1;
+    }
     if let Err(error) =
         model_target.configure_model(&merged_config, &symtab, &type_info, &mut isa_config.default_registers)
     {

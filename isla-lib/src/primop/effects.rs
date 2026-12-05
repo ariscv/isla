@@ -37,7 +37,7 @@ pub enum Effect {
 /// 配置条目须按解析值使用 [`const_primop_effect`]；任意动态闭包使用 [`reset_effect`]。
 pub fn effect(name: &str) -> Option<Effect> {
     match name {
-        // 整数、位向量、字符串、列表和向量：只计算实参；isla_read_vreg 也从实参取寄存器值。
+        // 整数、位向量、字符串、列表和向量：只计算实参。
         "%i64->%i"
         | "%i->%i64"
         | "%string->%i"
@@ -160,15 +160,10 @@ pub fn effect(name: &str) -> Option<Effect> {
         | "get_slice_int"
         | "set_slice_int"
         | "ite"
-        | "isla_read_vreg"
-        | "isla_init_mask"
         | "isla_select_int"
         | "isla_vector_access_or_default"
         | "isla_vector_select"
-        | "isla_mux2"
-        | "isla_masktypei_result"
-        | "isla_masktypev_result"
-        | "isla_pack_vreg" => Some(Effect::Pure),
+        | "isla_mux2" => Some(Effect::Pure),
         // 浮点运算、舍入模式和常量：只生成返回值的 SMT 定义，不读硬件浮点状态。
         "round_nearest_ties_to_even"
         | "round_nearest_ties_to_away"
@@ -273,8 +268,6 @@ pub fn effect(name: &str) -> Option<Effect> {
         | "fp16_undefined"
         | "fp32_undefined"
         | "fp64_undefined" => Some(Effect::WritesState),
-        // 这两个向量辅助原语会直接对既有实参加范围断言，可能删除路径。
-        "isla_fixed_rounding_incr" | "isla_mask_from_low_bits" => Some(Effect::WritesState),
         // RAM 访存按实际发生的臂保存，设备与不可回滚回调在执行前拦截。
         "platform_read_mem"
         | "platform_read_mem_ifetch"

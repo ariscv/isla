@@ -9,6 +9,7 @@
 # currentlyEnabled(Ext_Zcd)，FS≠0 路径可物化 C_FLD/C_FSD/C_FLDSP/C_FSDSP。
 
 pc = "PC"
+model_primops = ["riscv_vector"]
 
 zero_announce_exit = true
 

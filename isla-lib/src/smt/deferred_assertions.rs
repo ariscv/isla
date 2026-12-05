@@ -373,7 +373,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 嵌套区域复用同一义务集合；作用域退出或panic时清理，不能泄漏到普通执行。
-    pub(crate) fn with_deferred_region_queries<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+    pub fn with_deferred_region_queries<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let previous = self.deferred_region_queries;
         if !previous {
             assert!(self.deferred_assertions.is_none(), "上次区域的断言义务必须已清理");
@@ -443,7 +443,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 范围与标签共用原到达域下的出口义务，未验证时不登记求解知识。
-    pub(crate) fn defer_safety_check(
+    pub fn defer_safety_check(
         &mut self,
         condition: &Exp<Sym>,
         enabled: bool,
@@ -764,7 +764,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         unresolved.unwrap_or(Unsat)
     }
 
-    pub(crate) fn check_deferred_assertions(&mut self, info: SourceLoc) -> Option<SmtResult> {
+    pub fn check_deferred_assertions(&mut self, info: SourceLoc) -> Option<SmtResult> {
         self.check_deferred_assertions_from(0, info)
     }
 

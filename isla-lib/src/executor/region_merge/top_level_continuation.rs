@@ -122,7 +122,7 @@ fn continuation<'ir, B: BV>(
                     locals.contains(name) && primop::binary_effect(*primop) == Some(primop::Effect::Pure)
                 }
                 Instr::PrimopVariadic(Loc::Id(name), primop, ..) => {
-                    locals.contains(name) && primop::variadic_effect(*primop) == Some(primop::Effect::Pure)
+                    locals.contains(name) && shared.variadic_effect(*primop) == Some(primop::Effect::Pure)
                 }
                 Instr::Call(Loc::Id(name), _, callee, ..)
                     if frame.function_assumptions.is_empty()

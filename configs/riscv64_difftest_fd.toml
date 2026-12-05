@@ -1,6 +1,7 @@
 # Sail RISC-V 64 位差分测试配置，专用于需要 F/D 扩展的 clause。
 
 pc = "PC"
+model_primops = ["riscv_vector"]
 
 zero_announce_exit = true
 

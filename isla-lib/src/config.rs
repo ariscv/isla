@@ -1564,22 +1564,22 @@ where
     }
 }
 
-fn get_in_program_order(config: &Value, symtab: &Symtab) -> Result<HashSet<Name>, String> {
+fn configured_event_names(config: &Value, symtab: &Symtab, kind: &str) -> Result<HashSet<Name>, String> {
     let mut events = HashSet::new();
 
-    let Some(in_po) = config.get("in_program_order") else { return Ok(events) };
+    let Some(configured) = config.get(kind) else { return Ok(events) };
 
-    let Some(event_names) = in_po.as_array() else {
-        return Err("in_program_order should be an array in configuration".to_string());
+    let Some(event_names) = configured.as_array() else {
+        return Err(format!("{kind} 必须是事件名称数组"));
     };
 
     for event_name in event_names {
         let Some(s) = event_name.as_str() else {
-            return Err("in_program_order should contain strings in configuration".to_string());
+            return Err(format!("{kind} 的事件名称必须是字符串"));
         };
 
         let Some(name) = symtab.get(&zencode::encode(s)) else {
-            return Err(format!("{} is not a known event name for in_program_order in configuration", s));
+            return Err(format!("{kind} 引用了模型中不存在的事件 {s}"));
         };
 
         events.insert(name);
@@ -2145,9 +2145,6 @@ fn get_initial_state(config: &Value) -> Result<Vec<InitialRegisterConfig>, Strin
     let table = section.as_table().ok_or("initial_state 必须是表")?;
     let mut entries = Vec::new();
     for (name, entry) in table {
-        if name == "x0" || name == "PC" {
-            return Err(format!("initial_state.{} 不支持覆盖恒零寄存器或执行入口 PC", name));
-        }
         let mut parsed = Vec::new();
         if let Some(pattern) = entry.as_str().and_then(|text| text.strip_prefix("0b")) {
             // 位模式从右向左对应 bit 0、bit 1……；未写出的高位继续符号化。
@@ -2244,6 +2241,10 @@ pub struct ISAConfig<B> {
     pub translation_function: Option<Name>,
     /// The abstract events that should be included in program order
     pub in_program_order: HashSet<Name>,
+    /// 由模型配置声明的系统寄存器写入抽象事件。
+    pub system_register_write_events: HashSet<Name>,
+    /// 由调用方显式提供的模型原语实现。
+    pub model_primops: HashMap<String, crate::primop::ModelPrimop<B>>,
     /// The default size (in bytes) for memory accesses in litmus tests
     pub default_sizeof: u32,
     /// Exit if sail_instr_announce is called with a zero bitvector
@@ -2303,9 +2304,14 @@ impl<B: BV> ISAConfig<B> {
         let value_hints = get_value_hints(&config)?.unwrap_or_default();
         let encoding_slices = get_encoding_slices(&config)?.unwrap_or_default();
         let pmp = get_pmp_config(&config)?;
+        let pc = get_program_counter(&config, symtab)?;
+        let initial_state = get_initial_state(&config)?;
+        if let Some(entry) = initial_state.iter().find(|entry| symtab.get(&zencode::encode(&entry.name)) == Some(pc)) {
+            return Err(format!("initial_state.{} 不支持覆盖执行入口程序计数器", entry.name));
+        }
 
         Ok(ISAConfig {
-            pc: get_program_counter(&config, symtab)?,
+            pc,
             register_event_sets: get_register_event_sets(&config, symtab)?,
             assembler: toolchain.assembler,
             objdump: toolchain.objdump,
@@ -2338,7 +2344,9 @@ impl<B: BV> ISAConfig<B> {
             probe_functions: HashSet::new(),
             trace_functions,
             translation_function,
-            in_program_order: get_in_program_order(&config, symtab)?,
+            in_program_order: configured_event_names(&config, symtab, "in_program_order")?,
+            system_register_write_events: configured_event_names(&config, symtab, "system_register_write_events")?,
+            model_primops: HashMap::new(),
             default_sizeof: get_default_sizeof(&config)?,
             zero_announce_exit: get_zero_announce_exit(&config)?,
             memory_regions: get_memory_regions(&config)?,
@@ -2349,7 +2357,7 @@ impl<B: BV> ISAConfig<B> {
             encoding_slices,
             clint_enabled: get_clint_enabled(&config)?,
             execution_limits: get_execution_limits_config(&config)?,
-            initial_state: get_initial_state(&config)?,
+            initial_state,
         })
     }
 
@@ -4355,11 +4363,29 @@ mod initial_state_tests {
     use super::*;
 
     #[test]
+    fn classifies_abstract_events_by_declared_kind() {
+        type B = crate::bitvector::b64::B64;
+        let mut symtab = Symtab::new();
+        let write = symtab.intern("zrenamed_state_write");
+        let other = symtab.intern("zother_effect");
+        let value = "system_register_write_events = ['renamed_state_write']".parse().unwrap();
+        let names = configured_event_names(&value, &symtab, "system_register_write_events").unwrap();
+        let event =
+            |name| crate::smt::Event::<B>::Abstract { name, primitive: true, args: vec![], return_value: Val::Unit };
+        assert_eq!(names, HashSet::from([write]));
+        assert!(event(write).is_named_abstract_event(&names));
+        assert!(!event(other).is_named_abstract_event(&names));
+        assert!(!event(write).is_named_abstract_event(&HashSet::new()));
+    }
+
+    #[test]
     fn initial_constraints_default_empty_and_independent_from_reset() {
         let mut symtab = Symtab::new();
+        let pc = symtab.intern("zcontrol_pointer");
         symtab.intern("zPC");
+        symtab.intern("zx0");
         let types = IRTypeInfo::new::<crate::bitvector::b64::B64>(&[]);
-        let base = r#"pc = "PC"
+        let base = r#"pc = "control_pointer"
 assembler = "as"
 objdump = "objdump"
 nm = "nm"
@@ -4380,6 +4406,24 @@ stride = "16"
 "#;
         let empty = ISAConfig::<crate::bitvector::b64::B64>::parse(base, None, &symtab, &types).unwrap();
         assert!(empty.initial_constraints.is_empty());
+        assert_eq!(empty.pc, pc);
+        let parse = |initial| {
+            ISAConfig::<crate::bitvector::b64::B64>::parse(
+                &format!("{base}\n[initial_state]\n{initial}"),
+                None,
+                &symtab,
+                &types,
+            )
+        };
+        let entries = parse("PC = 7\nx0 = 11").unwrap().initial_state;
+        assert_eq!(entries[0].name, "PC");
+        assert_eq!(entries[0].fields, vec![(None, Some(7))]);
+        assert_eq!(entries[1].name, "x0");
+        assert_eq!(entries[1].fields, vec![(None, Some(11))]);
+        assert_eq!(
+            parse("control_pointer = 9").err().unwrap(),
+            "initial_state.control_pointer 不支持覆盖执行入口程序计数器"
+        );
         let config = ISAConfig::<crate::bitvector::b64::B64>::parse(
             &format!("{base}\n[constraints]\ninitial = [\"false\"]\nreset = [\"true\"]"),
             None,

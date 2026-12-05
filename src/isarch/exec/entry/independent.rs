@@ -6,7 +6,11 @@ use std::sync::Arc;
 #[cfg(test)]
 mod tests;
 
-pub(in crate::isarch::exec) fn shared_amo<B: BV>(instruction: &Val<B>, shared: &SharedState<B>) -> Option<Sharing> {
+pub(in crate::isarch::exec) fn shared_amo<B: BV>(
+    instruction: &Val<B>,
+    shared: &SharedState<B>,
+    execute: Name,
+) -> Option<Sharing> {
     let amo = shared.symtab.get("zAMO")?;
     let aq = shared.symtab.get("ztuplez3z5enumz0zzamoop_z5bool_z5bool_z5bv5_z5bv5_z5i64_z5bv51")?;
     let rl = shared.symtab.get("ztuplez3z5enumz0zzamoop_z5bool_z5bool_z5bv5_z5bv5_z5i64_z5bv52")?;
@@ -18,7 +22,6 @@ pub(in crate::isarch::exec) fn shared_amo<B: BV>(instruction: &Val<B>, shared: &
     let (Some(Val::Symbolic(aq_symbol)), Some(Val::Symbolic(rl_symbol))) = (payload.get(&aq), payload.get(&rl)) else {
         return None;
     };
-    let execute = shared.symtab.get("zexecute")?;
     let (args, _, instructions) = shared.functions.get(&execute)?;
     let [(input, _)] = args.as_slice() else { return None };
     let resume = first_field_use(instructions, *input, amo, &[aq, rl])?;

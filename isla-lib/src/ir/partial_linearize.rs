@@ -35,6 +35,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use super::linearize::*;
+use super::linearize_policy::{closed_scalar_expression, scalar_type};
 use super::ssa::*;
 use super::*;
 
@@ -87,14 +88,13 @@ fn insert_block_markers<B: BV>(cfg: &mut CFG<B>, symtab: &mut Symtab) -> HashMap
 // Propagate code from pure blocks upwards into parent blocks.
 //
 // Assumes the graph is in SSA form
-fn propagate_upwards<B: BV>(cfg: &mut CFG<B>, types: &HashMap<Name, Ty<Name>>, symtab: &Symtab) {
+fn propagate_upwards<B: BV>(cfg: &mut CFG<B>, types: &HashMap<Name, Ty<Name>>) {
     let mut upward_moves = 1;
 
     while upward_moves > 0 {
         upward_moves = 0;
         'each_node: for node in cfg.graph.node_indices() {
-            if !cfg.graph[node].is_pure(symtab)
-                || (cfg.graph[node].instrs.is_empty() && cfg.graph[node].phis.is_empty())
+            if !cfg.graph[node].is_pure(types) || (cfg.graph[node].instrs.is_empty() && cfg.graph[node].phis.is_empty())
             {
                 continue;
             };
@@ -332,20 +332,37 @@ fn partial_linearize_block<B: BV>(
 
 pub fn partial_linearize<B: BV>(
     instrs: Vec<Instr<Name, B>>,
+    args: &[Name],
+    arg_tys: &[Ty<Name>],
     ret_ty: &Ty<Name>,
     symtab: &mut Symtab,
 ) -> Vec<Instr<Name, B>> {
     use LabeledInstr::*;
 
-    let labeled = prune_labels(label_instrs(instrs));
+    assert_eq!(args.len(), arg_tys.len(), "函数参数与类型数量不一致");
+    let labeled = prune_labels(label_instrs(instrs.clone()));
     let mut cfg = CFG::new(&labeled);
+    let mut types = cfg.all_vars_typed(ret_ty);
+    types.extend(args.iter().copied().zip(arg_tys.iter().cloned()));
+    // SSA 只改写局部目的槽。合成分支条件时也会提前计算内层条件。
+    if petgraph::algo::toposort(&cfg.graph, None).is_err()
+        || instrs.iter().any(|instr| match instr {
+            Instr::Jump(exp, ..) => !closed_scalar_expression(exp, &|id| types.get(id).is_some_and(scalar_type)),
+            _ => match regions::instruction_operands(instr).1 {
+                Some(Loc::Id(id)) => args.contains(id) || !types.contains_key(id),
+                Some(_) => true,
+                None => false,
+            },
+        })
+    {
+        return instrs;
+    }
     cfg.ssa();
     cfg.label_every_block();
     cfg.to_multi_jump();
 
     loop {
-        let types = cfg.all_vars_typed(ret_ty);
-        propagate_upwards(&mut cfg, &types, symtab);
+        propagate_upwards(&mut cfg, &types);
         let merges = cfg.merge_multi_jumps();
         if merges == 0 {
             break;
@@ -358,10 +375,10 @@ pub fn partial_linearize<B: BV>(
     // {
     //     let stdout = std::io::stdout();
     //     let mut handle = stdout.lock();
-    //     cfg.dot(&mut handle, symtab);
+    //     cfg.dot(&mut handle, symtab, &types);
     // }
 
-    let types = cfg.all_vars_typed(ret_ty);
+    types.extend(cfg.all_vars_typed(ret_ty));
 
     let mut linearized = Vec::new();
     let mut names = HashMap::new();
@@ -373,4 +390,32 @@ pub fn partial_linearize<B: BV>(
     }
 
     unlabel_instrs(linearized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitvector::b64::B64;
+
+    #[test]
+    fn leaves_a_branch_that_reads_model_state_guarded() {
+        let mut symtab = Symtab::new();
+        let condition = symtab.intern("zcondition");
+        let register = symtab.intern("zdevice_state");
+        let source = SourceLoc::unknown();
+        let instrs: Vec<Instr<Name, B64>> = vec![
+            Instr::Jump(Exp::Id(condition), 3, source),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), source),
+            Instr::End,
+            Instr::Jump(Exp::Id(register), 6, source),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), source),
+            Instr::End,
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), source),
+            Instr::End,
+        ];
+        let rewritten = partial_linearize(instrs, &[condition], &[Ty::Bool], &Ty::Bool, &mut symtab);
+        assert_eq!(rewritten.len(), 8);
+        assert!(matches!(rewritten[0], Instr::Jump(Exp::Id(id), 3, _) if id == condition));
+        assert!(matches!(rewritten[3], Instr::Jump(Exp::Id(id), 6, _) if id == register));
+    }
 }

@@ -343,6 +343,23 @@ pub fn parse_with_arch<'ir, B: BV>(
 
     let mut isa_config = loaded.isa;
     let merged_config = loaded.merged;
+    if let Some(providers) = merged_config.get("model_primops") {
+        let Some(providers) = providers.as_array() else {
+            eprintln!("model_primops 必须是模型原语提供方名称数组");
+            exit(1);
+        };
+        for provider in providers {
+            match provider.as_str() {
+                Some("riscv_vector") => {
+                    isa_config.model_primops.extend(isla::isarch::target::riscv::vector_primops::vector_primops::<B>())
+                }
+                _ => {
+                    eprintln!("未知的模型原语提供方 {provider}");
+                    exit(1);
+                }
+            }
+        }
+    }
 
     matches.opt_strs("probe").iter().for_each(|arg| {
         if let Some(id) = symtab.get(&zencode::encode(arg)) {
@@ -470,7 +487,7 @@ pub fn parse_with_arch<'ir, B: BV>(
 
                     Def::Fn(f, args, body) if *f == target => {
                         if let (Some(arg_tys), Some(ret_ty)) = (arg_tys, ret_ty) {
-                            let rewritten_body = partial_linearize::partial_linearize(body.to_vec(), ret_ty, &mut symtab);
+                            let rewritten_body = partial_linearize::partial_linearize(body.to_vec(), args, arg_tys, ret_ty, &mut symtab);
 
                             if matches.opt_present("test-linearize") {
                                 let success = linearize::self_test(

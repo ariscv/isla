@@ -54,6 +54,8 @@ fn empty_config() -> ISAConfig<B64> {
         trace_functions: HashSet::new(),
         translation_function: None,
         in_program_order: HashSet::new(),
+        system_register_write_events: HashSet::new(),
+        model_primops: HashMap::new(),
         default_sizeof: 0,
         zero_announce_exit: false,
         memory_regions: None,

@@ -70,6 +70,29 @@ where
 
     fn reg_list(&self) -> Vec<String>;
 
+    fn validate_initial_state(&self, entries: &[InitialRegisterConfig]) -> Result<(), String> {
+        let _ = entries;
+        Ok(())
+    }
+
+    /// 模型用于执行一条指令的入口函数。
+    fn execution_function(&self, symtab: &Symtab) -> Option<Name> {
+        let _ = symtab;
+        None
+    }
+
+    /// 返回续接调用及其指令参数。缺少续接表示当前返回值已经终结。
+    fn execution_continuation<'a>(&self, result: &'a Val<B>, symtab: &Symtab) -> Option<(Name, &'a Val<B>)> {
+        let _ = (result, symtab);
+        None
+    }
+
+    /// 仅在仍满足原路径约束时采用的终态见证偏好。
+    fn witness_preference(&self, instruction: &str, symtab: &Symtab) -> Result<Option<smtlib::Exp<Sym>>, ExecError> {
+        let _ = (instruction, symtab);
+        Ok(None)
+    }
+
     /// 解析已选 target 的配置并准备模型默认值；默认拒绝 RISC-V 配置。
     fn configure_model(
         &mut self,
@@ -1987,6 +2010,21 @@ mod initial_state_tests {
     use super::*;
     use isla_lib::bitvector::b64::B64;
     use isla_lib::smt::{Config, Context, SmtResult};
+
+    #[test]
+    fn only_riscv_rejects_the_zero_register_in_initial_state() {
+        let entries = [InitialRegisterConfig { name: "x0".into(), fields: vec![(None, Some(11))] }];
+        assert_eq!(
+            RV32::<B64>::default().validate_initial_state(&entries),
+            Err("initial_state.x0 不支持覆盖恒零寄存器".into())
+        );
+        assert_eq!(
+            RV64::<B64>::default().validate_initial_state(&entries),
+            Err("initial_state.x0 不支持覆盖恒零寄存器".into())
+        );
+        let arm = ARM::<B64> { pre_state: PreStateCtx::new() };
+        assert_eq!(arm.validate_initial_state(&entries), Ok(()));
+    }
 
     #[test]
     fn initial_state_and_symbolic_csr_share_the_same_fcsr_value() {

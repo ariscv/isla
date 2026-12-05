@@ -40,7 +40,7 @@ fn direct_effect<B: BV>(instr: &Instr<Name, B>, shared: &SharedState<B>) -> Effe
     match instr {
         Instr::PrimopUnary(_, f, _, _) => effects::unary_effect(*f).expect("一元原语必须分类"),
         Instr::PrimopBinary(_, f, _, _, _) => effects::binary_effect(*f).expect("二元原语必须分类"),
-        Instr::PrimopVariadic(_, f, _, _) => effects::variadic_effect(*f).expect("多元原语必须分类"),
+        Instr::PrimopVariadic(_, f, _, _) => shared.variadic_effect(*f).expect("多元原语必须分类"),
         Instr::PrimopReset(_, _, effect, ..) => *effect,
         Instr::Call(_, _, function, _, _) if !shared.functions.contains_key(function) => match *function {
             REG_DEREF | READ_REGISTER_FROM_VECTOR => Effect::ReadsState,
@@ -296,7 +296,7 @@ pub(super) fn instruction_effect<B: BV>(
         Instr::PrimopUnary(_, f, _, _) if constraint_unary(*f) => return None,
         Instr::PrimopBinary(_, f, _, _, _) if constraint_binary(*f) => return None,
         Instr::PrimopVariadic(_, f, args, _)
-            if args.len() == 5 && effects::variadic_effect(*f) == Some(Effect::WritesMemory) =>
+            if args.len() == 5 && shared.variadic_effect(*f) == Some(Effect::WritesMemory) =>
         {
             return None
         }
@@ -337,7 +337,11 @@ pub(super) fn instruction_effect<B: BV>(
                     let name = match instr {
                         Instr::PrimopUnary(_, f, ..) => effects::unary_effect_name(*f),
                         Instr::PrimopBinary(_, f, ..) => effects::binary_effect_name(*f),
-                        Instr::PrimopVariadic(_, f, ..) => effects::variadic_effect_name(*f),
+                        Instr::PrimopVariadic(_, f, ..) => shared
+                            .model_primops
+                            .get(&(*f as usize))
+                            .map(|(name, _)| name.to_string())
+                            .or_else(|| effects::variadic_effect_name(*f)),
                         _ => unreachable!(),
                     };
                     Arc::from(name.expect("原语必须有注册名"))

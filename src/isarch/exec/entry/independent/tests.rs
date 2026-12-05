@@ -124,7 +124,7 @@ fn independent_entries_restore_guards_signatures_exceptions_and_effects() {
             (Val::Bits(B64::new(word, 32)), checkpoint(&mut solver))
         })
         .collect();
-        let sharing = shared_amo(&instruction, &shared);
+        let sharing = shared_amo(&instruction, &shared, execute);
         assert!(matches!(sharing, Some(Sharing::Independent { resume_at, .. }) if resume_at == (execute, 6)));
         let entries = plan(encodings, &base, sharing, &solver).unwrap();
         assert_eq!(entries.len(), 1);
@@ -319,7 +319,7 @@ fn unpack_must_restore_before_a_possible_global_register_write() {
     let mut solver = Solver::<B64>::new(&ctx);
     let [a, r] = [(); 2].map(|()| solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, loc));
     let instruction = amo_value(amo, [(aq, a), (rl, r)]);
-    let Some(Sharing::Independent { resume_at, .. }) = shared_amo(&instruction, &shared) else {
+    let Some(Sharing::Independent { resume_at, .. }) = shared_amo(&instruction, &shared, execute) else {
         panic!("预期在可能写入全局寄存器前恢复");
     };
     assert_eq!(resume_at, (execute, 2));
@@ -353,7 +353,7 @@ fn no_smt_keeps_structural_amo_sharing() {
             (Val::Bits(B64::new(word, 32)), checkpoint(&mut solver))
         })
         .collect();
-    let sharing = super::super::select("riscv", "64", "zAMO").unwrap().sharing(&instruction, &shared);
+    let sharing = super::super::select("riscv", "64", "zAMO").unwrap().sharing(&instruction, &shared, execute);
     let entries = plan(encodings, &base, sharing, &solver).unwrap();
     assert_eq!(entries.len(), 1);
     let group = entries[0].independent.as_ref().unwrap();
@@ -391,7 +391,7 @@ fn independent_entries_keep_bitvector_marks_from_shared_execution() {
     let defs = [Def::Val(execute, vec![Ty::Unit], Ty::Unit), Def::Fn(execute, vec![input], body.clone())];
     let shared = state(symtab, &defs);
     let instruction = amo_value(amo, [(aq_field, aq), (rl_field, rl)]);
-    let entries = plan(encodings, &base, shared_amo(&instruction, &shared), &solver).unwrap();
+    let entries = plan(encodings, &base, shared_amo(&instruction, &shared, execute), &solver).unwrap();
     assert_eq!(entries.len(), 1);
     let entry = &entries[0];
     let mut frame = entry.with_frame(LocalFrame::new(execute, &[(input, &Ty::Unit)], &Ty::Unit, None, &body), 2);
