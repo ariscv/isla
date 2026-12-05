@@ -431,20 +431,26 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         }
     }
     let cause = memory_cause(&sample.result).ok_or("不支持此样本结果")?;
-    if cause != 0 {
+    let crosses_page = va % instruction.width != 0 && (va & 0xfff) + instruction.width > 4096;
+    let second_page_va = va.wrapping_add(4096 - (va & 0xfff));
+    let exception_tval = if cause == 0 {
+        0
+    } else {
+        let tval = bits(&sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"], 64)?;
         if !matches!((instruction.access, cause), (Access::Load, 4 | 5 | 13) | (Access::Store, 6 | 7 | 15)) {
             return Err("不支持此访存异常类型".into());
         }
-        if bits(&sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"], 64)? != va {
+        if tval != va && (!crosses_page || tval != second_page_va) {
             return Err("样本异常地址与有效地址不一致".into());
         }
-    }
+        tval
+    };
     if instruction.access == Access::Load && cause != 0 {
         register_value(pre, instruction.register)?;
     }
     let expected = Expected {
         cause,
-        tval: if cause == 0 { 0 } else { va },
+        tval: exception_tval,
         rd: if instruction.access == Access::Load {
             Some(register_value(&sample.post_registers, instruction.register)?)
         } else {
@@ -482,10 +488,12 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     let mut pte_levels = Vec::new();
     let va_bits = 12 + 9 * levels;
     let root = (satp & ((1 << 44) - 1)) << 12;
-    let crosses_page = va % instruction.width != 0 && (va & 0xfff) + instruction.width > 4096;
-    let page_vas = if crosses_page { vec![va, va.wrapping_add(4096 - (va & 0xfff))] } else { vec![va] };
+    let page_vas = if crosses_page { vec![va, second_page_va] } else { vec![va] };
     for (page_index, path_va) in page_vas.into_iter().enumerate() {
         if !is_canonical(path_va, va_bits) {
+            if cause != 0 && expected.tval == path_va {
+                break;
+            }
             continue;
         }
         let access_bytes = if crosses_page && page_index == 0 {
@@ -508,8 +516,10 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
                 break;
             }
             let pte = RiscvPte { bits: read_word(&memory, address)? };
-            pte_addresses.push(address);
-            pte_levels.push(level);
+            if !pte_addresses.contains(&address) {
+                pte_addresses.push(address);
+                pte_levels.push(level);
+            }
             let decoy = (address & !0xfff) | ((address + 8) & 0xfff);
             if platform.ram(decoy) && (0..8).all(|i| !memory.contains_key(&(decoy + i))) {
                 for (i, byte) in 0xa55aa55aa55aa55au64.to_le_bytes().iter().enumerate() {
@@ -556,6 +566,9 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
                 break;
             }
             table = ppn << 12;
+        }
+        if cause != 0 && expected.tval == path_va {
+            break;
         }
     }
     let addresses = filled.keys().map(|address| address & !7).collect::<BTreeSet<_>>();

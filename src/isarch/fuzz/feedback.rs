@@ -221,7 +221,12 @@ pub fn extract(sample: &Sample, identity: &ClassIdentity) -> Feature {
         let value = match read_word(&memory, address) {
             Ok(value) => value,
             // 访问异常可以在实际读取之前结束遍历，例如 PTE 位于不能用于页表的设备区域。
-            Err(_) if no_bytes() && memory_cause(&sample.result) == Some(access_fault) => break,
+            Err(_)
+                if no_bytes()
+                    && matches!(memory_cause(&sample.result), Some(cause) if cause == access_fault || cause == 4 || cause == 6) =>
+            {
+                break
+            }
             Err(error) => panic!("无法读取 {level} 级 PTE：{error}"),
         };
         let pte = RiscvPte { bits: value };

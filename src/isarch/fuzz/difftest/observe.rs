@@ -100,8 +100,12 @@ fn reported_xs_ppn_fault(sample: &Sample, generated: &Generated, platform: &Plat
             continue;
         }
         let ppn = pte_ppn(&pte);
-        if index + 1 != generated.pte_addresses.len() || ppn & ((1 << (9 * level)) - 1) != 0 {
+        if ppn & ((1 << (9 * level)) - 1) != 0 {
             return false;
+        }
+        // 跨页访问的首叶已通过时，故障可能发生在尾叶；只在实际故障路径的末叶应用 R-XS-001 规则。
+        if index + 1 != generated.pte_addresses.len() {
+            continue;
         }
         let user = pte.bits & (1 << 4) != 0;
         let privilege_failure =

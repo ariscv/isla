@@ -392,6 +392,33 @@ fn known_rule_does_not_filter_structural_or_successful_leaf_cases() {
 }
 
 #[test]
+fn known_rule_finds_the_second_cross_page_leaf() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures");
+    let manifest: Vec<Value> =
+        serde_json::from_reader(std::fs::File::open(root.join("manifest.json")).unwrap()).unwrap();
+    let row = manifest.iter().find(|row| row["rule"].is_string()).unwrap();
+    let fixture: Value =
+        serde_json::from_reader(std::fs::File::open(root.join(row["name"].as_str().unwrap())).unwrap()).unwrap();
+    let sample: Sample = serde_json::from_value(fixture["sample"].clone()).unwrap();
+    let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
+    let mut generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    let tail = generated.pte_addresses.len() - 1;
+    let first_leaf = 0x8010_1ff8;
+    generated.pte_addresses.insert(tail, first_leaf);
+    generated.pte_levels.insert(tail, 0);
+    generated.writes.push(testcase::Word {
+        address: first_leaf,
+        value: crate::isarch::target::RiscvPte::new(0x80200, 0x53).bits,
+        expected_value: crate::isarch::target::RiscvPte::new(0x80200, 0x53).bits,
+    });
+    let mut table =
+        MismatchTable::new(&[], &super::observe::known_bug_rules(), crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let mismatch = table.record(&sample, &generated, &platform, &fixture["result"], "跨页尾叶");
+    assert_eq!(mismatch["known_rule"], "xs_leaf_ppn_af_over_permission_pf");
+    assert_eq!(mismatch["filtered"], true);
+}
+
+#[test]
 fn observer_separates_guided_dut_cause_from_independent_nemu() {
     let symbols =
         BTreeMap::from([("payload_ins".into(), 80), ("good_trap_ins".into(), 100), ("fail_cause_trap".into(), 104)]);

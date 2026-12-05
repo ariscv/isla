@@ -704,3 +704,59 @@ fn unaligned_cross_page_access_recovers_both_page_table_paths_and_rejects_device
         Err(GenerateError::OutsideCommonRam(0x0200_1000))
     ));
 }
+
+#[test]
+fn cross_page_faults_stop_at_the_faulting_segment_and_deduplicate_shared_ptes() {
+    use crate::isarch::target::RiscvPte;
+
+    const VA: u64 = 0x2000_0ffc;
+    const FIRST_PA: u64 = 0x8240_0ffc;
+    const BOTTOM_TABLE: u64 = 0x8010_1000;
+    let set_pte = |memory: &mut Vec<isla_lib::executor::samples::MemoryCell>, address: u64, value: u64| {
+        for (offset, byte) in value.to_le_bytes().into_iter().enumerate() {
+            memory.iter_mut().find(|cell| cell.address == address + offset as u64).unwrap().value = Some(byte);
+        }
+    };
+    let add_leaf = |memory: &mut Vec<isla_lib::executor::samples::MemoryCell>, va: u64, pa: u64| {
+        let value = RiscvPte::new((pa & !0xfff) >> 12, 0x43).bits;
+        memory.extend(value.to_le_bytes().into_iter().enumerate().map(|(offset, byte)| {
+            isla_lib::executor::samples::MemoryCell {
+                address: sample::pte_address(BOTTOM_TABLE, va, 0) + offset as u64,
+                value: Some(byte),
+                bytes: 1,
+            }
+        }));
+    };
+    let page_fault = |tval| {
+        json!({"ctor":"Memory_Exception","value":{"struct":{
+            "tuple#%bv64_%union zExceptionType0":{"bits":format!("{tval:064b}")},
+            "tuple#%bv64_%union zExceptionType1":{"ctor":"E_Load_Page_Fault","value":{"unit":true}}
+        }}})
+    };
+
+    // 首叶无效时，尾页恰好映射到 device 也不应影响样本接受。
+    let (mut first_fault, first_platform) = load_with_leaf_mapping(FIRST_PA, 0, 0x43, Some("E_Load_Page_Fault"));
+    set_scalar_instruction(&mut first_fault, Access::Load, 8, false);
+    first_fault.result = page_fault(VA);
+    for memory in [&mut first_fault.pre_memory, &mut first_fault.post_memory] {
+        add_leaf(memory, VA + 4, 0x0200_1000);
+        set_pte(memory, sample::pte_address(BOTTOM_TABLE, VA, 0), 0);
+    }
+    let generated = generate(&first_fault, &first_platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.expected.tval, VA);
+    assert!(!generated.pte_addresses.contains(&sample::pte_address(BOTTOM_TABLE, VA + 4, 0)));
+
+    // 尾页故障的 tval 是尾页起始地址，且两页共用的上层 PTE 只保留一次。
+    let (mut second_fault, second_platform) = load_with_leaf_mapping(FIRST_PA, 0, 0x43, Some("E_Load_Page_Fault"));
+    set_scalar_instruction(&mut second_fault, Access::Load, 8, false);
+    second_fault.result = page_fault(VA + 4);
+    for memory in [&mut second_fault.pre_memory, &mut second_fault.post_memory] {
+        add_leaf(memory, VA + 4, 0x8240_1000);
+        set_pte(memory, sample::pte_address(BOTTOM_TABLE, VA + 4, 0), 0);
+    }
+    let generated = generate(&second_fault, &second_platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.expected.tval, VA + 4);
+    assert_eq!(generated.pte_addresses.len(), 4);
+    assert_eq!(generated.pte_addresses.iter().filter(|&&address| address == generated.pte_addresses[0]).count(), 1);
+    assert_eq!(generated.pte_addresses.iter().filter(|&&address| address == generated.pte_addresses[1]).count(), 1);
+}
