@@ -249,21 +249,21 @@ fn encodes_signed_immediates_and_preserves_scratch_destination_registers() {
 #[test]
 fn omitted_or_null_instruction_domain_accepts_all_scalar_memory_encodings() {
     let cases = [
-        (Access::Load, 1, false, -2048i16, 5u8, 5u8),
-        (Access::Load, 1, true, -1, 31, 0),
-        (Access::Load, 2, false, 0, 30, 31),
-        (Access::Load, 2, true, 1, 5, 30),
-        (Access::Load, 4, false, 7, 31, 5),
-        (Access::Load, 4, true, 1023, 30, 30),
-        (Access::Load, 8, false, 2047, 5, 31),
-        (Access::Store, 1, false, -2048, 5, 0),
-        (Access::Store, 2, false, -1, 31, 5),
-        (Access::Store, 4, false, 1, 30, 31),
-        (Access::Store, 8, false, 2047, 5, 5),
+        (Access::Load, 1, false, -2048i16, 5u8, 5u8, 1u64),
+        (Access::Load, 1, true, -1, 31, 0, 0),
+        (Access::Load, 2, false, 0, 30, 31, 1),
+        (Access::Load, 2, true, 1, 5, 30, 1),
+        (Access::Load, 4, false, 7, 31, 5, 0x2004_0001),
+        (Access::Load, 4, true, 1023, 30, 30, 0x2004_0001),
+        (Access::Load, 8, false, 2047, 5, 31, 0x2004_0001),
+        (Access::Store, 1, false, -2048, 5, 0, 0),
+        (Access::Store, 2, false, -1, 31, 5, 0),
+        (Access::Store, 4, false, 1, 30, 31, 0),
+        (Access::Store, 8, false, 2047, 5, 5, 0x1fff_f801),
     ];
 
     for instructions in [None, Some(Value::Null)] {
-        for (access, width, unsigned, offset, base, register) in cases {
+        for (access, width, unsigned, offset, base, register, expected_value) in cases {
             let name = if access == Access::Load { "sv39-load-1" } else { "sv39-store-1" };
             let (mut sample, mut platform, _) = load(name);
             let prefix =
@@ -284,12 +284,26 @@ fn omitted_or_null_instruction_domain_accepts_all_scalar_memory_encodings() {
                 json!({"bits":format!("{:064b}", 0x2000_0000u64.wrapping_sub(offset as u64))}),
             );
             if access == Access::Load {
-                let expected = sample.post_registers["x2"].clone();
-                sample.post_registers.insert(format!("x{register}"), expected);
+                sample.post_registers.insert(format!("x{register}"), json!({"bits":format!("{expected_value:064b}")}));
             } else if register != base {
                 let source = sample.pre_registers["x2"].clone();
                 sample.pre_registers.insert(format!("x{register}"), source);
             }
+            let target_address = if access == Access::Store {
+                let target_address = sample.pre_memory.iter().find(|cell| cell.value.is_none()).unwrap().address & !7;
+                for (pre, post) in sample.pre_memory.iter_mut().zip(&mut sample.post_memory) {
+                    assert_eq!(pre.address, post.address);
+                    if pre.value.is_none() {
+                        assert_eq!(pre.address & !7, target_address);
+                        let byte = (pre.address & 7) as usize;
+                        pre.value = Some(0);
+                        post.value = Some(if byte < width as usize { expected_value.to_le_bytes()[byte] } else { 0 });
+                    }
+                }
+                Some(target_address)
+            } else {
+                None
+            };
             match &instructions {
                 Some(value) => platform.isla["scenario"]["instructions"] = value.clone(),
                 None => {
@@ -304,6 +318,34 @@ fn omitted_or_null_instruction_domain_accepts_all_scalar_memory_encodings() {
             assert_eq!(generated.instruction.offset, offset);
             assert_eq!(generated.instruction.base, base);
             assert_eq!(generated.instruction.register, register);
+            let funct3 = match (width, unsigned) {
+                (1, false) => 0,
+                (1, true) => 4,
+                (2, false) => 1,
+                (2, true) => 5,
+                (4, false) => 2,
+                (4, true) => 6,
+                (8, false) => 3,
+                _ => panic!("测试用例含有不支持的标量访存宽度"),
+            };
+            let immediate = u32::from(offset as u16) & 4095;
+            let word = if access == Access::Load {
+                (immediate << 20) | (u32::from(base) << 15) | (funct3 << 12) | (u32::from(register) << 7) | 3
+            } else {
+                ((immediate >> 5) << 25)
+                    | (u32::from(register) << 20)
+                    | (u32::from(base) << 15)
+                    | (funct3 << 12)
+                    | ((immediate & 31) << 7)
+                    | 0x23
+            };
+            assert_eq!(generated.instruction.word, word);
+            if access == Access::Load {
+                assert_eq!(generated.expected.rd, Some(expected_value));
+            } else {
+                let target = generated.writes.iter().find(|word| word.address == target_address.unwrap()).unwrap();
+                assert_eq!(target.expected_value, expected_value);
+            }
         }
     }
 }
@@ -314,10 +356,30 @@ fn explicit_instruction_domain_and_invalid_scalar_encoding_remain_rejected() {
     platform.isla["scenario"]["instructions"] = json!([0x0000_a103]);
     assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("instructions 不满足场景约束"));
 
+    for instructions in [json!([]), json!(123), json!([0x0000_a103, "bad"])] {
+        platform.isla["scenario"]["instructions"] = instructions;
+        assert!(generate(&sample, &platform, EntryMode::Mprv).is_err());
+    }
+
     platform.isla["scenario"].as_object_mut().unwrap().remove("instructions");
     sample.pre_registers.get_mut("$instruction").unwrap()["value"]["struct"]["tuple#%bv12_%bv5_%bv5_%bool_%i644"] =
         json!({"i64":"16"});
     assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("LOAD 仅支持"));
+}
+
+#[test]
+fn x0_base_register_has_zero_effective_address() {
+    let (mut sample, _, _) = load("sv39-load-1");
+    let fields = &mut sample.pre_registers.get_mut("$instruction").unwrap()["value"]["struct"];
+    fields["tuple#%bv12_%bv5_%bv5_%bool_%i640"] = json!({"bits":"000000000000"});
+    fields["tuple#%bv12_%bv5_%bv5_%bool_%i641"] = json!({"bits":"00000"});
+    fields["tuple#%bv12_%bv5_%bv5_%bool_%i642"] = json!({"bits":"00101"});
+    fields["tuple#%bv12_%bv5_%bv5_%bool_%i643"] = json!({"bool":false});
+    fields["tuple#%bv12_%bv5_%bv5_%bool_%i644"] = json!({"i64":"1"});
+    let instruction = sample::instruction(&sample).unwrap();
+    assert_eq!(instruction.word, 0x0000_0283);
+    assert_eq!(instruction.base, 0);
+    assert_eq!(instruction.effective_address(&BTreeMap::new()).unwrap(), 0);
 }
 
 #[test]
