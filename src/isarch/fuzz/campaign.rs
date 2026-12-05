@@ -113,7 +113,76 @@ struct CorpusEntry {
     sample: Sample,
     feature: Feature,
     input_id: String,
+    origin: &'static str,
     selections: usize,
+    children_executed: usize,
+    children_novel_buckets: usize,
+    children_known_bugs: usize,
+    children_new_disagreements: usize,
+}
+
+#[derive(Default)]
+struct CorpusLineage {
+    entries: usize,
+    entries_selected: usize,
+    total_selections: usize,
+    children_executed: usize,
+    children_novel_buckets: usize,
+    children_known_bugs: usize,
+    children_new_disagreements: usize,
+}
+
+fn write_corpus_lineage(output: &Path, entries: &[Vec<CorpusEntry>]) {
+    let mut origins = BTreeMap::<&str, CorpusLineage>::new();
+    for entry in entries.iter().flatten() {
+        let lineage = origins.entry(entry.origin).or_default();
+        lineage.entries += 1;
+        lineage.entries_selected += usize::from(entry.selections > 0);
+        lineage.total_selections += entry.selections;
+        lineage.children_executed += entry.children_executed;
+        lineage.children_novel_buckets += entry.children_novel_buckets;
+        lineage.children_known_bugs += entry.children_known_bugs;
+        lineage.children_new_disagreements += entry.children_new_disagreements;
+    }
+    super::io::write_json(
+        &output.join("corpus-lineage.json"),
+        &json!({"origins":origins.into_iter().map(|(origin, lineage)| json!({
+            "origin":origin,
+            "entries":lineage.entries,
+            "entries_selected":lineage.entries_selected,
+            "total_selections":lineage.total_selections,
+            "children_executed":lineage.children_executed,
+            "children_novel_buckets":lineage.children_novel_buckets,
+            "children_known_bugs":lineage.children_known_bugs,
+            "children_new_disagreements":lineage.children_new_disagreements,
+        })).collect::<Vec<_>>() }),
+    );
+}
+
+fn record_child_lineage(schedule: &mut Schedule, classes: &[ClassIdentity], record: &Value, feature: Option<&Feature>) {
+    let parent = record["parent_corpus_entry"].clone();
+    let identity = serde_json::from_value(parent["identity"].clone()).expect("子代记录缺少父本类标识");
+    let input_id = parent["input_id"].as_str().expect("子代记录缺少父本输入标识");
+    let novel_buckets = feature.map_or(0, |feature| schedule.coverage.new_bucket_count(feature));
+    let known_bug = feature.is_some_and(|feature| {
+        feature.mismatch.as_ref().is_some_and(|finding| finding["mismatch_category"] == "known_bug")
+    });
+    let new_disagreement = feature.is_some_and(|feature| {
+        feature.mismatch.as_ref().is_some_and(|finding| {
+            finding["mismatch_category"] == "unknown"
+                && finding["infrastructure"] != true
+                && finding["duplicate"] != true
+        })
+    });
+    let class_index = classes.iter().position(|class| class == &identity).expect("父本类不在完整类目录中");
+    let entry = schedule.entries[class_index]
+        .iter_mut()
+        .find(|entry| entry.input_id == input_id)
+        .expect("子代记录引用了不在语料池中的父本");
+    entry.children_executed += 1;
+    entry.children_novel_buckets += novel_buckets;
+    entry.children_known_bugs += usize::from(known_bug);
+    entry.children_new_disagreements += usize::from(new_disagreement);
 }
 
 fn select_corpus_entry(entries: &[CorpusEntry], coverage: Option<&CoverageFeedback>) -> usize {
@@ -355,6 +424,7 @@ impl Results<'_> {
         feature: Option<Feature>,
     ) {
         let mut schedule = schedule.lock().unwrap();
+        record_child_lineage(&mut schedule, classes, &self.records[index], feature.as_ref());
         let added = feature.and_then(|feature| {
             let novel = schedule.coverage.is_novel(&feature);
             self.mutant_buckets.extend(feature.buckets.iter().map(|bucket| (feature.identity.clone(), bucket.clone())));
@@ -381,13 +451,24 @@ impl Results<'_> {
                 return None;
             }
             let input_id = format!("mutant:{index}");
+            let origin = if seed { "known_bug_seed" } else { "novel" };
             let added = json!({"identity":feature.identity,"input_id":input_id,
-                "parent":self.records[index]["parent_corpus_entry"],"sample":sample});
+                "origin":origin,"parent":self.records[index]["parent_corpus_entry"],"sample":sample});
             schedule.coverage.on_corpus_add(index as u64);
             self.log_feedback.on_corpus_add(index as u64);
             let class_index = classes.iter().position(|key| key == &feature.identity).unwrap();
             let sample = serde_json::from_value(sample.clone()).unwrap();
-            schedule.entries[class_index].push(CorpusEntry { sample, feature, input_id, selections: 0 });
+            schedule.entries[class_index].push(CorpusEntry {
+                sample,
+                feature,
+                input_id,
+                origin,
+                selections: 0,
+                children_executed: 0,
+                children_novel_buckets: 0,
+                children_known_bugs: 0,
+                children_new_disagreements: 0,
+            });
             Some(added)
         });
         schedule.coverage.end_batch();
@@ -569,7 +650,12 @@ pub(super) fn run<B: BV>(
                 sample: sample.clone(),
                 feature,
                 input_id: format!("initial:{}", sample.sample_id),
+                origin: "initial",
                 selections: 0,
+                children_executed: 0,
+                children_novel_buckets: 0,
+                children_known_bugs: 0,
+                children_new_disagreements: 0,
             });
         }
         let initial_coverage = coverage.summary();
@@ -917,7 +1003,9 @@ pub(super) fn run<B: BV>(
                 (production_stop, None)
             }
         };
-        let coverage = schedule.into_inner().unwrap().coverage;
+        let schedule = schedule.into_inner().unwrap();
+        write_corpus_lineage(&options.output, &schedule.entries);
+        let coverage = schedule.coverage;
         let cancelled = cancellation.is_some();
         eprintln!(
             "[FUZZ_CAMPAIGN_STOP] {}",
