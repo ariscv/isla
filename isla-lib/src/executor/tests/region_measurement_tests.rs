@@ -43,8 +43,7 @@ fn regions_loop_merge_real_ir_measurement() {
         );
     }
     eprintln!("已核对 FVFTYPE 的 pc28821、pc29115；开始静态效应摘要");
-    let global_state = std::env::var_os("ISLA_REGION_MEASUREMENT_GLOBAL_STATE").is_some();
-    let summaries = region_summary::function_effect_summaries(&shared, global_state);
+    let summaries = region_summary::function_effect_summaries(&shared);
     let terminals: Vec<_> =
         summaries.iter().filter_map(|(name, effect)| effect.non_returning.then_some(*name)).collect();
     eprintln!("静态效应摘要已完成");
@@ -152,23 +151,6 @@ fn regions_loop_merge_real_ir_measurement() {
                             _ => "赋值".to_owned(),
                         };
                         evidence["operation"] = json!(operation);
-                        if rejection.reason == SpeculativeRejectReason::CalleeStateWrite {
-                            let destination = match writer {
-                                Instr::Copy(loc, ..)
-                                | Instr::PrimopUnary(loc, ..)
-                                | Instr::PrimopBinary(loc, ..)
-                                | Instr::PrimopVariadic(loc, ..)
-                                | Instr::PrimopReset(loc, ..)
-                                | Instr::Call(loc, ..) => loc,
-                                _ => panic!("callee_state_write 的证据必须指向写入指令"),
-                            };
-                            evidence["written_global"] =
-                                json!(crate::zencode::decode(shared.symtab.to_str(destination.id())));
-                            evidence["indirect_write"] = json!(
-                                matches!(destination, Loc::Addr(_))
-                                    || matches!(writer, Instr::Call(_, _, WRITE_REGISTER_FROM_VECTOR, _, _))
-                            );
-                        }
                         rejections.push(evidence);
                     }
                 }

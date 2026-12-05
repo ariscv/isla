@@ -187,12 +187,9 @@ pub(super) fn exits_always_compatible<B: BV>(
                 let sort = values.first().and_then(value_sort);
                 (*slot, sort.filter(|sort| values.iter().all(|value| value_sort(value).as_ref() == Some(sort))))
             }
-            Instr::PrimopVariadic(Loc::Id(slot), f, args, _)
-                if base.memory.ram_version().is_some()
-                    && fn_addr_eq(*f, primop::variadic_primops::<B>()["platform_write_mem"])
-                    && args.len() == 5
-                    && matches!(args[0], Exp::Unit)
-                    && args[1..].iter().all(|arg| expression_sort(arg).is_some()) =>
+            Instr::PrimopVariadic(Loc::Id(slot), f, ..)
+                if base.memory.has_mergeable_ram_writes()
+                    && primop::variadic_effect(*f) == Some(primop::Effect::WritesMemory) =>
             {
                 (*slot, Some((Sort::Bool, false)))
             }

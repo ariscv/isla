@@ -9,6 +9,7 @@ translation_function = "AArch64_TranslateAddress"
 interrupt_status_bit = "ISR_EL1.I"
 
 in_program_order = ["sail_barrier", "sail_cache_op", "sail_take_exception", "sail_return_exception", "sail_tlbi", "sail_system_register_write"]
+system_register_write_events = ["sail_system_register_write"]
 
 # litmus variables have type uint32_t by default
 default_sizeof = 4

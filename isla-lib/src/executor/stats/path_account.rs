@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::ir::{Name, Symtab};
 use crate::source_loc::SourceLoc;
 use crate::timeout::{PathTimeSnapshot, SmtOperation};
 
@@ -53,7 +52,6 @@ struct Check {
     ns: u64,
     ordinal: u64,
     at_ns: u64,
-    pmp_rounds: u64,
     assertions_and_assumptions: Option<(u32, usize)>,
 }
 
@@ -67,11 +65,6 @@ pub(crate) struct Totals {
     steps: u64,
     rolled_steps: u64,
     rollbacks: u64,
-    pmp_calls: u64,
-    pmp_rounds: u64,
-    pmp_last_rounds: u64,
-    pmp_peak_rounds: u64,
-    phys_pcs: [u64; 32],
     max_check: Option<Check>,
     last_check: Option<Check>,
     slow_checks: std::collections::VecDeque<Check>,
@@ -120,7 +113,6 @@ impl Totals {
             ns,
             ordinal: self.performed.checks,
             at_ns: self.wall_ns.iter().sum(),
-            pmp_rounds: self.pmp_rounds,
             assertions_and_assumptions,
         };
         self.last_check = Some(check);
@@ -141,13 +133,11 @@ struct State {
     current: Category,
     since: Instant,
     segment: u64,
-    pmp: Option<Name>,
-    phys: Option<Name>,
 }
 
 impl State {
     fn new(totals: Totals, at: Instant) -> Self {
-        Self { totals, current: Category::Interpreter, since: at, segment: 0, pmp: None, phys: None }
+        Self { totals, current: Category::Interpreter, since: at, segment: 0 }
     }
 
     fn switch(&mut self, next: Category, at: Instant) {
@@ -176,12 +166,10 @@ pub(crate) fn active() -> bool {
 pub(in crate::executor) struct TaskScope;
 
 impl TaskScope {
-    pub(in crate::executor) fn start(prefix: Option<&Totals>, at: Instant, symtab: &Symtab) -> Self {
+    pub(in crate::executor) fn start(prefix: Option<&Totals>, at: Instant) -> Self {
         static NEXT_SEGMENT: AtomicU64 = AtomicU64::new(1);
         let mut state = State::new(prefix.cloned().unwrap_or_default(), at);
         state.segment = NEXT_SEGMENT.fetch_add(1, Ordering::Relaxed);
-        state.pmp = symtab.get("zpmpCheck");
-        state.phys = symtab.get("zphys_access_check");
         ACTIVE.with(|active| assert!(active.replace(Some(state)).is_none(), "路径分账不能嵌套启动"));
         Self
     }
@@ -273,31 +261,10 @@ pub(in crate::executor) fn snapshot(at: Instant) -> Option<Arc<Totals>> {
     ACTIVE.with(|active| active.borrow_mut().as_mut().map(|state| Arc::new(state.snapshot(at))))
 }
 
-pub(in crate::executor) fn step(function: Name, pc: usize) {
+pub(in crate::executor) fn step() {
     ACTIVE.with(|active| {
         if let Some(state) = active.borrow_mut().as_mut() {
-            let totals = &mut state.totals;
-            totals.steps += 1;
-            if Some(function) == state.pmp && pc == 0 {
-                totals.pmp_calls += 1;
-                totals.pmp_last_rounds = 0;
-            }
-            if Some(function) == state.phys {
-                if let Some(count) = totals.phys_pcs.get_mut(pc) {
-                    *count += 1;
-                }
-            }
-        }
-    });
-}
-
-pub(in crate::executor) fn back_edge(function: Name) {
-    ACTIVE.with(|active| {
-        if let Some(state) = active.borrow_mut().as_mut().filter(|state| Some(function) == state.pmp) {
-            let totals = &mut state.totals;
-            totals.pmp_rounds += 1;
-            totals.pmp_last_rounds += 1;
-            totals.pmp_peak_rounds = totals.pmp_peak_rounds.max(totals.pmp_last_rounds);
+            state.totals.steps += 1;
         }
     });
 }
@@ -354,6 +321,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn task_accounts_for_steps_and_queries_without_model_specific_fields() {
+        let at = Instant::now();
+        let _task = TaskScope::start(None, at);
+        step();
+        step();
+        ACTIVE.with(|active| {
+            active.borrow_mut().as_mut().unwrap().totals.record_query(
+                SmtOperation::CheckSat,
+                SourceLoc::unknown(),
+                17,
+                None,
+            );
+        });
+        let output = serde_json::to_value(&*snapshot(at).unwrap()).unwrap();
+        assert_eq!(output["steps"], 2);
+        assert_eq!(output["performed"], serde_json::json!({"calls":1,"checks":1,"ns":17}));
+        assert_eq!(output.as_object().unwrap().len(), 11);
+        assert_eq!(output["last_check"].as_object().unwrap().len(), 6);
+    }
+
+    #[test]
     fn nested_rollbacks_keep_all_actual_smt_work_and_the_maximum_check() {
         let mut totals = Totals::default();
         let loc = crate::source_loc::SourceLoc::unknown();
@@ -386,8 +374,7 @@ mod tests {
         use crate::smt::{self, Config, Context, SmtResult, Solver, Tactic};
 
         smt::configure_tastic(Tactic::Qfaufbv);
-        let symtab = Symtab::new();
-        let _task = TaskScope::start(None, Instant::now(), &symtab);
+        let _task = TaskScope::start(None, Instant::now());
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);
         let tx = solver.start_transaction();

@@ -217,7 +217,12 @@ fn dag_export_keeps_definition_order_guards_and_state_references() {
 }
 
 #[test]
-fn mutation_ppn_preference_is_soft_and_only_changes_active_leaves() {
+fn mutation_read_preference_is_soft_and_preserves_other_inputs() {
+    fn prefer_read(read: &Exp<Sym>, width: u32) -> Option<mutation::ReadPreference> {
+        assert_eq!(width, 16);
+        let when = Exp::Eq(Box::new(Exp::Extract(1, 1, Box::new(read.clone()))), Box::new(bits64(1, 1)));
+        Some(mutation::ReadPreference { when, bits: 9..12, value: bits64(5, 3) })
+    }
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     for neighbor in [false, true] {
         for required in [false, true] {
@@ -225,17 +230,17 @@ fn mutation_ppn_preference_is_soft_and_only_changes_active_leaves() {
                 let run = || {
                     let context = Context::new(Config::new());
                     let mut solver = Solver::<B64>::new(&context);
-                    let pte = solver.declare_bitvector(64, SourceLoc::unknown());
-                    let data = solver.declare_bitvector(64, SourceLoc::unknown());
-                    let inactive = solver.declare_bitvector(64, SourceLoc::unknown());
-                    let pointer = solver.declare_bitvector(64, SourceLoc::unknown());
-                    // 叶、非叶和未活动读取都依赖守卫；数据读取不依赖守卫。
-                    let leaf = solver.define_const(
-                        Exp::Eq(Box::new(Exp::Extract(3, 0, Box::new(Exp::Var(pte)))), Box::new(bits64(3, 4))),
+                    let input = solver.declare_bitvector(16, SourceLoc::unknown());
+                    let data = solver.declare_bitvector(16, SourceLoc::unknown());
+                    let inactive = solver.declare_bitvector(16, SourceLoc::unknown());
+                    let other = solver.declare_bitvector(16, SourceLoc::unknown());
+                    // 三个读取参与守卫，但偏好只适用于其中一个活动读取。
+                    let selected = solver.define_const(
+                        Exp::Eq(Box::new(Exp::Extract(3, 0, Box::new(Exp::Var(input)))), Box::new(bits64(3, 4))),
                         SourceLoc::unknown(),
                     );
-                    let nonleaf = solver.define_const(
-                        Exp::Eq(Box::new(Exp::Extract(3, 0, Box::new(Exp::Var(pointer)))), Box::new(bits64(1, 4))),
+                    let other_guard = solver.define_const(
+                        Exp::Eq(Box::new(Exp::Extract(3, 0, Box::new(Exp::Var(other)))), Box::new(bits64(1, 4))),
                         SourceLoc::unknown(),
                     );
                     let unused = solver.define_const(
@@ -243,12 +248,12 @@ fn mutation_ppn_preference_is_soft_and_only_changes_active_leaves() {
                         SourceLoc::unknown(),
                     );
                     let overflow = solver.define_const(
-                        Exp::Neq(Box::new(Exp::Extract(53, 46, Box::new(Exp::Var(pte)))), Box::new(bits64(0, 8))),
+                        Exp::Neq(Box::new(Exp::Extract(11, 9, Box::new(Exp::Var(input)))), Box::new(bits64(5, 3))),
                         SourceLoc::unknown(),
                     );
                     let mut records = vec![
-                        super::tests::judge_record(0, leaf),
-                        super::tests::judge_record(1, nonleaf),
+                        super::tests::judge_record(0, selected),
+                        super::tests::judge_record(1, other_guard),
                         super::tests::judge_record(2, unused),
                     ];
                     if required {
@@ -258,7 +263,7 @@ fn mutation_ppn_preference_is_soft_and_only_changes_active_leaves() {
                         value: Val::Symbolic(value),
                         read_kind: Val::Unit,
                         address: Val::Bits(B64::new(address, 64)),
-                        bytes: 8,
+                        bytes: 2,
                         tag_value: None,
                         opts: Default::default(),
                         region: "mem",
@@ -268,22 +273,23 @@ fn mutation_ppn_preference_is_soft_and_only_changes_active_leaves() {
                         pre: BTreeMap::new(),
                         post: BTreeMap::new(),
                         result: Val::Unit,
-                        memory: vec![read(pte, 4096), read(data, 8192), read(inactive, 12288), read(pointer, 16384)],
+                        memory: vec![read(input, 4096), read(data, 8192), read(inactive, 12288), read(other, 16384)],
                         memory_guards: BTreeMap::from([(2, Exp::Bool(false))]),
                     };
                     let shared = SharedState::empty(crate::ir::Symtab::new());
-                    let parent_leaf = if neighbor { 9 } else { 3 };
-                    solver.assert(Exp::Eq(Box::new(Exp::Var(data)), Box::new(bits64(0xffffffffffffff03, 64))));
-                    solver.assert(Exp::Eq(Box::new(Exp::Var(pointer)), Box::new(bits64(0xffffffffffffff01, 64))));
-                    solver.assert(Exp::Eq(Box::new(Exp::Var(inactive)), Box::new(bits64((1u64 << 50) | 3, 64))));
+                    let parent_flags = if neighbor { 1 } else { 3 };
+                    solver.assert(Exp::Eq(Box::new(Exp::Var(data)), Box::new(bits64(0xf003, 16))));
+                    solver.assert(Exp::Eq(Box::new(Exp::Var(other)), Box::new(bits64(0xf001, 16))));
+                    solver.assert(Exp::Eq(Box::new(Exp::Var(inactive)), Box::new(bits64((1u64 << 11) | 3, 16))));
                     let tx = solver.start_transaction_with_guard(Some(Exp::Bool(true)));
-                    solver.assert(Exp::Eq(Box::new(Exp::Var(pte)), Box::new(bits64((1u64 << 50) | parent_leaf, 64))));
+                    solver
+                        .assert(Exp::Eq(Box::new(Exp::Var(input)), Box::new(bits64((1u64 << 11) | parent_flags, 16))));
                     // 用事务生成父输入，再恢复原路径。
                     assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
                     let parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
                     solver.rollback_transaction(tx);
                     let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
-                    mutator.avoid_known_ppn_overflow = enabled;
+                    mutator.read_preference = enabled.then_some(prefer_read);
                     let target = if required { "1111" } else { "111" };
                     let changed = mutator
                         .generate(&path, &mut solver, &shared, &parent, target, neighbor, &mut || u64::MAX)
@@ -294,13 +300,13 @@ fn mutation_ppn_preference_is_soft_and_only_changes_active_leaves() {
                             .sample
                             .pre_memory
                             .iter()
-                            .filter(|c| (address..address + 8).contains(&c.address))
+                            .filter(|c| (address..address + 2).contains(&c.address))
                             .fold(0u64, |v, c| v | (c.value.unwrap() as u64) << (8 * (c.address - address)))
                     };
-                    assert_eq!((value(4096) >> 46) & 255 == 0, enabled && !required);
-                    assert_eq!(mutator.ppn_overflow_retained_for_class, enabled && required);
-                    assert_eq!(value(8192), 0xffffffffffffff03, "数据读取不能被当作 PTE");
-                    assert_eq!(value(16384), 0xffffffffffffff01, "非叶 PTE 的高位保持父值");
+                    assert_eq!((value(4096) >> 9) & 7 == 5, enabled && !required);
+                    assert_eq!(mutator.read_preference_conflicts_with_class, enabled && required);
+                    assert_eq!(value(8192), 0xf003, "不参与守卫的读取保持父值");
+                    assert_eq!(value(16384), 0xf001, "条件不成立的读取保持父值");
                     let judged =
                         path.judge(&mut solver, &shared, &changed.sample, &records, 1, |_, _| Ok(())).unwrap().unwrap();
                     assert_eq!(judged.guard_vector, target);

@@ -139,7 +139,7 @@ fn region_exception_catch_in_descendant_call_returns_to_the_parent_region() {
     let plain = paths(program.clone(), &shared, 2, false);
     assert_eq!(plain.len(), 3);
     for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
-        let mut limits = ExecutionLimits::default().with_path_merging(true).with_region_global_state(true);
+        let mut limits = ExecutionLimits::default().with_path_merging(true);
         limits.merge_strategy = strategy;
         let merged = paths_with_state(program.clone(), &shared, 2, limits, crate::memory::Memory::new(), |_| ());
         assert_eq!(equivalent_paths(&plain, &merged, 2, true), (3, 1));
@@ -172,7 +172,7 @@ fn region_exception_catch_does_not_execute_nodes_outside_the_parent_region() {
     let plain = paths(program.clone(), &shared, 2, false);
     assert_eq!(plain.len(), 3);
     for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
-        let mut limits = ExecutionLimits::default().with_path_merging(true).with_region_global_state(true);
+        let mut limits = ExecutionLimits::default().with_path_merging(true);
         limits.merge_strategy = strategy;
         let merged = paths_with_state(program.clone(), &shared, 2, limits, crate::memory::Memory::new(), |_| ());
         equivalent_paths(&plain, &merged, 2, true);

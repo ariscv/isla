@@ -91,6 +91,14 @@ pub fn is_pure_binary<B: BV>(f: Binary<B>) -> bool {
 pub type Variadic<B> =
     fn(Vec<Val<B>>, solver: &mut Solver<B>, frame: &mut LocalFrame<B>, info: SourceLoc) -> Result<Val<B>, ExecError>;
 
+#[derive(Clone, Copy)]
+pub struct ModelPrimop<B> {
+    pub implementation: Variadic<B>,
+    pub effect: Effect,
+    /// 返回 SymbolicLength 时需要具体化的操作数位置。
+    pub retry_operands: &'static [usize],
+}
+
 #[allow(clippy::needless_range_loop)]
 fn smt_mask_lower<V>(len: usize, mask_width: usize) -> Exp<V> {
     if len <= 64 {
@@ -184,7 +192,7 @@ fn try_concretize_bool_exp<B: BV>(exp: Exp<Sym>, solver: &mut Solver<B>, info: S
     Ok(Val::Symbolic(value))
 }
 
-pub(crate) fn concretize_proven_i128<B: BV>(
+pub fn concretize_proven_i128<B: BV>(
     value: Val<B>,
     solver: &mut Solver<B>,
     info: SourceLoc,
@@ -334,6 +342,12 @@ pub(crate) fn assume<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) 
 }
 
 // If the assertion can succeed, it will
+pub(crate) fn is_assertion<B: BV>(f: Binary<B>) -> bool {
+    [optimistic_assert::<B> as Binary<B>, pessimistic_assert::<B> as Binary<B>]
+        .iter()
+        .any(|assertion| std::ptr::fn_addr_eq(f, *assertion))
+}
+
 pub(crate) fn optimistic_assert<B: BV>(
     x: Val<B>,
     message: Val<B>,
@@ -1107,7 +1121,7 @@ fn sub_nat<B: BV>(x: Val<B>, y: Val<B>, solver: &mut Solver<B>, info: SourceLoc)
 
 // Bitvector operations
 
-pub(crate) fn length<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
+pub fn length<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
     match x {
         Val::SymBits { len, .. } | Val::VectorPrefix { len, .. } => Ok(Val::Symbolic(len)),
         Val::Guarded(guard, values) => {
@@ -2647,7 +2661,7 @@ fn segment_for_bit<B: BV>(
     Err(ExecError::OutOfBounds("vector_access"))
 }
 
-pub(crate) fn vector_access<B: BV>(
+pub fn vector_access<B: BV>(
     vec: Val<B>,
     n: Val<B>,
     solver: &mut Solver<B>,
@@ -3802,7 +3816,7 @@ fn vector_init<B: BV>(len: Val<B>, init: Val<B>, solver: &mut Solver<B>, info: S
     }
 }
 
-fn expect_i128_arg<B: BV>(
+pub fn expect_i128_arg<B: BV>(
     value: &Val<B>,
     name: &str,
     solver: &mut Solver<B>,
@@ -3817,7 +3831,7 @@ fn expect_i128_arg<B: BV>(
     }
 }
 
-fn expect_bits_arg<B: BV>(
+pub fn expect_bits_arg<B: BV>(
     value: Val<B>,
     name: &str,
     solver: &mut Solver<B>,
@@ -3829,96 +3843,7 @@ fn expect_bits_arg<B: BV>(
     }
 }
 
-fn vreg_element<B: BV>(
-    reg: Val<B>,
-    offset: u32,
-    sew: u32,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    match reg {
-        Val::Bits(bits) => match bits.slice(offset, sew) {
-            Some(element) => Ok(Val::Bits(element)),
-            None => Err(ExecError::Type(format!("isla_read_vreg concrete slice {} {}", offset, sew), info)),
-        },
-        Val::Symbolic(reg) => {
-            solver.define_bitvector(Exp::Extract(offset + sew - 1, offset, Box::new(Exp::Var(reg))), info).into()
-        }
-        value => Err(ExecError::Type(format!("isla_read_vreg element {:?}", value), info)),
-    }
-}
-
-fn isla_read_vreg_internal<B: BV>(
-    args: Vec<Val<B>>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    if args.len() != 11 {
-        return Err(ExecError::Type(format!("isla_read_vreg expected 11 arguments, got {}", args.len()), info));
-    }
-
-    let [num_elem_arg, sew_arg, vrid_arg] = std::array::from_fn(|i| args[i].clone());
-    let regs = args
-        .into_iter()
-        .skip(3)
-        .map(|arg| expect_bits_arg(arg, "isla_read_vreg register", solver, info))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let vlen = length_bits(&regs[0], solver, info)?;
-    for reg in &regs[1..] {
-        if length_bits(reg, solver, info)? != vlen {
-            return Err(ExecError::Type("isla_read_vreg register width mismatch".to_string(), info));
-        }
-    }
-
-    if solver.region_queries_deferred()
-        && [&num_elem_arg, &sew_arg, &vrid_arg].iter().any(|v| matches!(v, Val::Symbolic(_)))
-    {
-        return vector_bits::read_symbolic_layout(num_elem_arg, sew_arg, vrid_arg, &regs, vlen, solver, info);
-    }
-    let sew = expect_concrete_len(sew_arg, "isla_read_vreg", solver, info)?;
-    let sew = u32::try_from(sew).map_err(|_| ExecError::Overflow)?;
-    let vrid = concretize_proven_i128(vrid_arg, solver, info)?;
-    if matches!(vrid, Val::Symbolic(_)) {
-        return Err(ExecError::SymbolicLength("isla_read_vreg", info));
-    }
-    let vrid = usize::try_from(expect_i128_arg(&vrid, "isla_read_vreg vrid", solver, info)?)
-        .map_err(|_| ExecError::Overflow)?;
-
-    if !matches!(sew, 8 | 16 | 32 | 64) {
-        return Err(ExecError::Type(format!("isla_read_vreg invalid SEW {}", sew), info));
-    }
-
-    if vlen == 0 || vlen % sew != 0 {
-        return Err(ExecError::Type(format!("isla_read_vreg invalid VLEN {} for SEW {}", vlen, sew), info));
-    }
-    let elem_per_reg = (vlen / sew) as usize;
-    let max_num_elem = elem_per_reg * regs.len();
-    let num_elem = expect_concrete_len(num_elem_arg, "isla_read_vreg", solver, info)?;
-    if num_elem > max_num_elem || vrid >= 32 {
-        return Err(ExecError::Type(format!("isla_read_vreg out of range num_elem={} vrid={}", num_elem, vrid), info));
-    }
-
-    let mut result = Vec::with_capacity(num_elem);
-    for i in 0..num_elem {
-        let reg_index = i / elem_per_reg;
-        let elem_index = i % elem_per_reg;
-        result.push(vreg_element(regs[reg_index].clone(), (elem_index as u32) * sew, sew, solver, info)?);
-    }
-
-    Ok(Val::Vector(result))
-}
-
-fn isla_read_vreg<B: BV>(
-    args: Vec<Val<B>>,
-    solver: &mut Solver<B>,
-    _: &mut LocalFrame<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    isla_read_vreg_internal(args, solver, info)
-}
-
-fn int_exp_128<B: BV>(
+pub fn int_exp_128<B: BV>(
     value: &Val<B>,
     solver: &mut Solver<B>,
     name: &str,
@@ -3937,7 +3862,7 @@ fn int_exp_128<B: BV>(
     }
 }
 
-fn concrete_i128_arg<B: BV>(value: &Val<B>) -> Option<i128> {
+pub fn concrete_i128_arg<B: BV>(value: &Val<B>) -> Option<i128> {
     match value {
         Val::I128(value) => Some(*value),
         Val::I64(value) => Some(i128::from(*value)),
@@ -3981,362 +3906,24 @@ fn isla_select_int<B: BV>(
     isla_select_int_internal(args, solver, info)
 }
 
-fn concrete_bit<B: BV>(bits: B, bit: u32) -> Result<bool, ExecError> {
+pub fn concrete_bit<B: BV>(bits: B, bit: u32) -> Result<bool, ExecError> {
     bits.slice(bit, 1).map(|bit| bit == B::BIT_ONE).ok_or(ExecError::Overflow)
 }
 
-fn symbolic_bit<B: BV>(bits: &Val<B>, bit: u32, info: SourceLoc) -> Result<Exp<Sym>, ExecError> {
+pub fn symbolic_bit<B: BV>(bits: &Val<B>, bit: u32, info: SourceLoc) -> Result<Exp<Sym>, ExecError> {
     match bits {
         Val::Bits(bits) => Ok(Exp::Bits64(if concrete_bit(*bits, bit)? { B64::BIT_ONE } else { B64::BIT_ZERO })),
         Val::Symbolic(sym) => Ok(Exp::Extract(bit, bit, Box::new(Exp::Var(*sym)))),
-        value => Err(ExecError::Type(format!("isla_init_mask vm bit {:?}", value), info)),
+        value => Err(ExecError::Type(format!("掩码位 {:?}", value), info)),
     }
 }
 
-fn bool_bit_exp(cond: Exp<Sym>) -> Exp<Sym> {
-    Exp::Ite(Box::new(cond), Box::new(Exp::Bits64(B64::BIT_ONE)), Box::new(Exp::Bits64(B64::BIT_ZERO)))
-}
-
-fn bits_nonzero_exp<B: BV>(bits: &Val<B>, high: u32, low: u32, info: SourceLoc) -> Result<Exp<Sym>, ExecError> {
-    if high < low {
-        return Ok(Exp::Bool(false));
-    }
-    let width = high - low + 1;
-    let slice = if high == low {
-        symbolic_bit(bits, low, info)?
-    } else {
-        Exp::Extract(high, low, Box::new(smt_value(bits, info)?))
-    };
-    Ok(Exp::Neq(Box::new(slice), Box::new(smt_zeros(i128::from(width)))))
-}
-
-fn bits_eq_u64<B: BV>(
-    bits: &Val<B>,
-    expected: u64,
-    width: u32,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Exp<Sym>, ExecError> {
-    let actual_width = length_bits(bits, solver, info)?;
-    if actual_width != width {
-        return Err(ExecError::Type(format!("bits_eq_u64 width {} != {}", actual_width, width), info));
-    }
-    Ok(Exp::Eq(Box::new(smt_value(bits, info)?), Box::new(bits64(expected, width))))
-}
-
-fn fixed_rounding_incr_for_shift<B: BV>(
-    vec_elem: &Val<B>,
-    shift: u32,
-    rounding_mode: &Val<B>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Exp<Sym>, ExecError> {
-    if shift == 0 {
-        return Ok(Exp::Bits64(B64::BIT_ZERO));
-    }
-
-    let round_bit = symbolic_bit(vec_elem, shift - 1, info)?;
-    let sticky_before_round = if shift == 1 {
-        Exp::Bits64(B64::BIT_ZERO)
-    } else {
-        bool_bit_exp(bits_nonzero_exp(vec_elem, shift - 2, 0, info)?)
-    };
-    let sticky_through_round = bool_bit_exp(bits_nonzero_exp(vec_elem, shift - 1, 0, info)?);
-    let next_bit = symbolic_bit(vec_elem, shift, info)?;
-
-    let rnu = round_bit.clone();
-    let rne =
-        Exp::Bvand(Box::new(round_bit), Box::new(Exp::Bvor(Box::new(sticky_before_round), Box::new(next_bit.clone()))));
-    let rtz = Exp::Bits64(B64::BIT_ZERO);
-    let rod = Exp::Bvand(Box::new(Exp::Bvnot(Box::new(next_bit))), Box::new(sticky_through_round));
-
-    Ok(Exp::Ite(
-        Box::new(bits_eq_u64(rounding_mode, 0, 2, solver, info)?),
-        Box::new(rnu),
-        Box::new(Exp::Ite(
-            Box::new(bits_eq_u64(rounding_mode, 1, 2, solver, info)?),
-            Box::new(rne),
-            Box::new(Exp::Ite(Box::new(bits_eq_u64(rounding_mode, 2, 2, solver, info)?), Box::new(rtz), Box::new(rod))),
-        )),
-    ))
-}
-
-fn concrete_low_nonzero<B: BV>(bits: B, high: u32) -> Result<bool, ExecError> {
-    for bit in 0..=high {
-        if concrete_bit(bits, bit)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn fixed_rounding_incr_concrete<B: BV>(vec_elem: B, shift: i128, rounding_mode: B) -> Result<Val<B>, ExecError> {
-    if shift < 0 || shift >= i128::from(vec_elem.len()) {
-        return Err(ExecError::Overflow);
-    }
-    if shift == 0 {
-        return Ok(Val::Bits(B::BIT_ZERO));
-    }
-
-    let shift = u32::try_from(shift).map_err(|_| ExecError::Overflow)?;
-    let increment = match rounding_mode.unsigned() {
-        0 => concrete_bit(vec_elem, shift - 1)?,
-        1 => {
-            concrete_bit(vec_elem, shift - 1)?
-                && ((shift != 1 && concrete_low_nonzero(vec_elem, shift - 2)?) || concrete_bit(vec_elem, shift)?)
-        }
-        2 => false,
-        3 => !concrete_bit(vec_elem, shift)? && concrete_low_nonzero(vec_elem, shift - 1)?,
-        _ => return Err(ExecError::Overflow),
-    };
-
-    Ok(Val::Bits(if increment { B::BIT_ONE } else { B::BIT_ZERO }))
-}
-
-fn isla_fixed_rounding_incr_internal<B: BV>(
-    args: Vec<Val<B>>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    if args.len() != 3 {
-        return Err(ExecError::Type(
-            format!("isla_fixed_rounding_incr expected 3 arguments, got {}", args.len()),
-            info,
-        ));
-    }
-
-    let vec_elem = expect_bits_arg(args[0].clone(), "isla_fixed_rounding_incr vec_elem", solver, info)?;
-    let shift_amount = concretize_proven_i128(args[1].clone(), solver, info)?;
-    let rounding_mode = expect_bits_arg(args[2].clone(), "isla_fixed_rounding_incr rounding_mode", solver, info)?;
-    let len = length_bits(&vec_elem, solver, info)?;
-    if len == 0 {
-        return Err(ExecError::Type("isla_fixed_rounding_incr empty vec_elem".to_string(), info));
-    }
-
-    if let (Val::Bits(vec_elem_bits), Some(shift), Val::Bits(rounding_mode_bits)) =
-        (&vec_elem, concrete_i128_arg(&shift_amount), &rounding_mode)
-    {
-        return fixed_rounding_incr_concrete(*vec_elem_bits, shift, *rounding_mode_bits);
-    }
-
-    let shift_exp = int_exp_128(&shift_amount, solver, "isla_fixed_rounding_incr shift_amount", info)?;
-    solver.add(Def::Assert(Exp::Bvsge(Box::new(shift_exp.clone()), Box::new(smt_i128(0)))));
-    solver.add(Def::Assert(Exp::Bvslt(Box::new(shift_exp.clone()), Box::new(smt_i128(i128::from(len))))));
-
-    let mut exp = Exp::Bits64(B64::BIT_ZERO);
-    for shift in (0..len).rev() {
-        exp = Exp::Ite(
-            Box::new(Exp::Eq(Box::new(shift_exp.clone()), Box::new(smt_i128(i128::from(shift))))),
-            Box::new(fixed_rounding_incr_for_shift(&vec_elem, shift, &rounding_mode, solver, info)?),
-            Box::new(exp),
-        );
-    }
-
-    solver.define_bitvector(exp, info).into()
-}
-
-fn isla_fixed_rounding_incr<B: BV>(
-    args: Vec<Val<B>>,
-    solver: &mut Solver<B>,
-    _: &mut LocalFrame<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    isla_fixed_rounding_incr_internal(args, solver, info)
-}
-
-fn isla_init_mask_internal<B: BV>(
-    args: Vec<Val<B>>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    if args.len() != 5 {
-        return Err(ExecError::Type(format!("isla_init_mask expected 5 arguments, got {}", args.len()), info));
-    }
-
-    let num_elem = concrete_i128_arg(&args[0]);
-    let start_element = concrete_i128_arg(&args[1]);
-    let end_element = concrete_i128_arg(&args[2]);
-    let real_num_elem = concrete_i128_arg(&args[3]);
-    let vm_val = expect_bits_arg(args[4].clone(), "isla_init_mask vm", solver, info)?;
-    let len = length_bits(&vm_val, solver, info)?;
-
-    if let Some(num_elem) = num_elem {
-        if num_elem < 0 || num_elem as u32 != len {
-            return Err(ExecError::Type(format!("isla_init_mask num_elem {} != mask length {}", num_elem, len), info));
-        }
-    }
-
-    if len == 0 {
-        return Ok(Val::Bits(B::zeros(0)));
-    }
-
-    if let (Some(start_element), Some(end_element), Some(real_num_elem), Val::Bits(vm_bits)) =
-        (start_element, end_element, real_num_elem, &vm_val)
-    {
-        let mut bits = vec![false; len as usize];
-        for i in 0..len {
-            let index = i128::from(i);
-            bits[i as usize] =
-                start_element <= index && index <= end_element && index < real_num_elem && concrete_bit(*vm_bits, i)?;
-        }
-
-        if len <= B::MAX_WIDTH {
-            let mut value = B::zeros(len);
-            for (i, bit) in bits.iter().enumerate() {
-                if *bit {
-                    value = value.set_slice(i as u32, B::BIT_ONE);
-                }
-            }
-            return Ok(Val::Bits(value));
-        }
-
-        return solver.define_bitvector(Exp::Bits(bits), info).into();
-    }
-
-    let start_element = int_exp_128(&args[1], solver, "isla_init_mask start", info)?;
-    let end_element = int_exp_128(&args[2], solver, "isla_init_mask end", info)?;
-    let real_num_elem = int_exp_128(&args[3], solver, "isla_init_mask real_num_elem", info)?;
-
-    let mut exp = None;
-    for i in (0..len).rev() {
-        let index = smt_i128(i128::from(i));
-        let active = Exp::And(
-            Box::new(Exp::And(
-                Box::new(Exp::Bvsle(Box::new(start_element.clone()), Box::new(index.clone()))),
-                Box::new(Exp::Bvsle(Box::new(index.clone()), Box::new(end_element.clone()))),
-            )),
-            Box::new(Exp::And(
-                Box::new(Exp::Bvslt(Box::new(index), Box::new(real_num_elem.clone()))),
-                Box::new(Exp::Eq(Box::new(symbolic_bit(&vm_val, i, info)?), Box::new(Exp::Bits64(B64::BIT_ONE)))),
-            )),
-        );
-        let bit = Exp::Ite(Box::new(active), Box::new(Exp::Bits64(B64::BIT_ONE)), Box::new(Exp::Bits64(B64::BIT_ZERO)));
-        exp = Some(match exp {
-            Some(acc) => Exp::Concat(Box::new(acc), Box::new(bit)),
-            None => bit,
-        });
-    }
-
-    solver.define_bitvector(exp.expect("non-empty mask expression"), info).into()
-}
-
-fn isla_init_mask<B: BV>(
-    args: Vec<Val<B>>,
-    solver: &mut Solver<B>,
-    _: &mut LocalFrame<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    isla_init_mask_internal(args, solver, info)
-}
-
-fn isla_mask_from_low_bits_internal<B: BV>(
-    args: Vec<Val<B>>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    if args.len() != 4 && args.len() != 5 {
-        return Err(ExecError::Type(
-            format!("isla_mask_from_low_bits expected 4 or 5 arguments, got {}", args.len()),
-            info,
-        ));
-    }
-
-    let num_elem_arg = concretize_proven_i128(args[0].clone(), solver, info)?;
-    let num_elem_concrete = concrete_i128_arg(&num_elem_arg);
-    let num_elem = int_exp_128(&num_elem_arg, solver, "isla_mask_from_low_bits num_elem", info)?;
-    let vm = expect_bits_arg(args[1].clone(), "isla_mask_from_low_bits vm", solver, info)?;
-    let fill = expect_bits_arg(args[2].clone(), "isla_mask_from_low_bits fill", solver, info)?;
-    let source = expect_bits_arg(args[3].clone(), "isla_mask_from_low_bits source", solver, info)?;
-    let source_len = length_bits(&source, solver, info)?;
-    let len = if args.len() == 5 {
-        let width_template = expect_bits_arg(args[4].clone(), "isla_mask_from_low_bits width_template", solver, info)?;
-        length_bits(&width_template, solver, info)?
-    } else if let Some(num_elem) = num_elem_concrete {
-        if num_elem < 0 {
-            return Err(ExecError::Type(
-                format!("isla_mask_from_low_bits num_elem {} out of width {}", num_elem, source_len),
-                info,
-            ));
-        }
-        u32::try_from(num_elem).map_err(|_| ExecError::Overflow)?
-    } else {
-        return Err(ExecError::SymbolicLength("isla_mask_from_low_bits", info));
-    };
-
-    if length_bits(&vm, solver, info)? != 1 {
-        return Err(ExecError::Type("isla_mask_from_low_bits vm must be one bit".to_string(), info));
-    }
-    if length_bits(&fill, solver, info)? != 1 {
-        return Err(ExecError::Type("isla_mask_from_low_bits fill must be one bit".to_string(), info));
-    }
-    if len == 0 {
-        return Ok(Val::Bits(B::zeros(0)));
-    }
-
-    if source_len < len {
-        return Err(ExecError::Type(
-            format!("isla_mask_from_low_bits source width {} < result width {}", source_len, len),
-            info,
-        ));
-    }
-
-    if let (Some(num_elem), Val::Bits(vm_bits), Val::Bits(fill_bits), Val::Bits(source_bits)) =
-        (num_elem_concrete, &vm, &fill, &source)
-    {
-        if num_elem < 0 || num_elem > i128::from(len) {
-            return Err(ExecError::Type(
-                format!("isla_mask_from_low_bits num_elem {} out of width {}", num_elem, len),
-                info,
-            ));
-        }
-        let fill_is_one = concrete_bit(*fill_bits, 0)?;
-        let vm_enabled = concrete_bit(*vm_bits, 0)?;
-        let mut bits = B::zeros(len);
-        for i in 0..len {
-            let use_fill = vm_enabled || i128::from(i) >= num_elem;
-            let bit_is_one = if use_fill { fill_is_one } else { concrete_bit(*source_bits, i)? };
-            if bit_is_one {
-                bits = bits.set_slice(i, B::BIT_ONE);
-            }
-        }
-        return Ok(Val::Bits(bits));
-    }
-
-    solver.add(Def::Assert(Exp::Bvsge(Box::new(num_elem.clone()), Box::new(smt_i128(0)))));
-    solver.add(Def::Assert(Exp::Bvsle(Box::new(num_elem.clone()), Box::new(smt_i128(i128::from(len))))));
-
-    let vm_enabled = Exp::Eq(Box::new(symbolic_bit(&vm, 0, info)?), Box::new(Exp::Bits64(B64::BIT_ONE)));
-    let fill_bit = symbolic_bit(&fill, 0, info)?;
-
-    let mut exp = None;
-    for i in (0..len).rev() {
-        let outside_low_bits = Exp::Bvsle(Box::new(num_elem.clone()), Box::new(smt_i128(i128::from(i))));
-        let use_fill = Exp::Or(Box::new(vm_enabled.clone()), Box::new(outside_low_bits));
-        let bit = Exp::Ite(Box::new(use_fill), Box::new(fill_bit.clone()), Box::new(symbolic_bit(&source, i, info)?));
-        exp = Some(match exp {
-            Some(acc) => Exp::Concat(Box::new(acc), Box::new(bit)),
-            None => bit,
-        });
-    }
-
-    solver.define_bitvector(exp.expect("non-empty mask expression"), info).into()
-}
-
-fn isla_mask_from_low_bits<B: BV>(
-    args: Vec<Val<B>>,
-    solver: &mut Solver<B>,
-    _: &mut LocalFrame<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    isla_mask_from_low_bits_internal(args, solver, info)
-}
-
-enum Condition {
+pub enum Condition {
     Concrete(bool),
     Symbolic(Exp<Sym>),
 }
 
-fn mask_bit_condition<B: BV>(
+pub fn mask_bit_condition<B: BV>(
     mask: &Val<B>,
     bit: u32,
     solver: &mut Solver<B>,
@@ -4356,7 +3943,7 @@ fn mask_bit_condition<B: BV>(
     }
 }
 
-fn select_value<B: BV>(
+pub fn select_value<B: BV>(
     condition: Condition,
     true_value: &Val<B>,
     false_value: &Val<B>,
@@ -4373,7 +3960,7 @@ fn select_value<B: BV>(
     }
 }
 
-fn expect_vector_arg<B: BV>(
+pub fn expect_vector_arg<B: BV>(
     value: Val<B>,
     name: &str,
     solver: &mut Solver<B>,
@@ -4386,7 +3973,7 @@ fn expect_vector_arg<B: BV>(
     }
 }
 
-fn expect_concrete_len<B: BV>(
+pub fn expect_concrete_len<B: BV>(
     value: Val<B>,
     name: &'static str,
     solver: &mut Solver<B>,
@@ -4622,259 +4209,6 @@ fn isla_mux2<B: BV>(
     isla_mux2_internal(args[0].clone(), args[1].clone(), args[2].clone(), solver, info)
 }
 
-fn active_body_condition<B: BV>(
-    index: u32,
-    start_element: &Val<B>,
-    end_element: &Val<B>,
-    real_num_elem: &Val<B>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Condition, ExecError> {
-    if let (Some(start_element), Some(end_element), Some(real_num_elem)) =
-        (concrete_i128_arg(start_element), concrete_i128_arg(end_element), concrete_i128_arg(real_num_elem))
-    {
-        let index = i128::from(index);
-        return Ok(Condition::Concrete(start_element <= index && index <= end_element && index < real_num_elem));
-    }
-
-    let index = smt_i128(i128::from(index));
-    Ok(Condition::Symbolic(Exp::And(
-        Box::new(Exp::And(
-            Box::new(Exp::Bvsle(
-                Box::new(int_exp_128(start_element, solver, "isla_masktypei_result start", info)?),
-                Box::new(index.clone()),
-            )),
-            Box::new(Exp::Bvsle(
-                Box::new(index.clone()),
-                Box::new(int_exp_128(end_element, solver, "isla_masktypei_result end", info)?),
-            )),
-        )),
-        Box::new(Exp::Bvslt(
-            Box::new(index),
-            Box::new(int_exp_128(real_num_elem, solver, "isla_masktypei_result real_num_elem", info)?),
-        )),
-    )))
-}
-
-fn isla_masktypei_result_internal<B: BV>(
-    args: Vec<Val<B>>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    if args.len() != 8 {
-        return Err(ExecError::Type(format!("isla_masktypei_result expected 8 arguments, got {}", args.len()), info));
-    }
-
-    let num_elem = concrete_i128_arg(&args[0]);
-    let vm_val = expect_bits_arg(args[4].clone(), "isla_masktypei_result vm", solver, info)?;
-    let imm_val = expect_bits_arg(args[5].clone(), "isla_masktypei_result imm", solver, info)?;
-    let vs2_val = expect_vector_arg(args[6].clone(), "isla_masktypei_result vs2", solver, info)?;
-    let vd_val = expect_vector_arg(args[7].clone(), "isla_masktypei_result vd", solver, info)?;
-    let len = length_bits(&vm_val, solver, info)? as usize;
-
-    if let Some(num_elem) = num_elem {
-        if num_elem < 0 || num_elem as usize != len {
-            return Err(ExecError::Type(
-                format!("isla_masktypei_result num_elem {} != mask length {}", num_elem, len),
-                info,
-            ));
-        }
-    }
-    if vs2_val.len() != len || vd_val.len() != len {
-        return Err(ExecError::Type(
-            format!("isla_masktypei_result length mismatch mask={} vs2={} vd={}", len, vs2_val.len(), vd_val.len()),
-            info,
-        ));
-    }
-
-    let mut result = Vec::with_capacity(len);
-    for i in 0..len {
-        let body = active_body_condition(i as u32, &args[1], &args[2], &args[3], solver, info)?;
-        let body_value = match body {
-            Condition::Concrete(false) => vd_val[i].clone(),
-            Condition::Concrete(true) => {
-                select_value(mask_bit_condition(&vm_val, i as u32, solver, info)?, &imm_val, &vs2_val[i], solver, info)?
-            }
-            condition @ Condition::Symbolic(_) => {
-                let merged = select_value(
-                    mask_bit_condition(&vm_val, i as u32, solver, info)?,
-                    &imm_val,
-                    &vs2_val[i],
-                    solver,
-                    info,
-                )?;
-                select_value(condition, &merged, &vd_val[i], solver, info)?
-            }
-        };
-        result.push(body_value);
-    }
-
-    Ok(Val::Vector(result))
-}
-
-fn isla_masktypei_result<B: BV>(
-    args: Vec<Val<B>>,
-    solver: &mut Solver<B>,
-    _: &mut LocalFrame<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    isla_masktypei_result_internal(args, solver, info)
-}
-
-fn isla_masktypev_result_internal<B: BV>(
-    args: Vec<Val<B>>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    if args.len() != 8 {
-        return Err(ExecError::Type(format!("isla_masktypev_result expected 8 arguments, got {}", args.len()), info));
-    }
-
-    let num_elem = concrete_i128_arg(&args[0]);
-    let vm_val = expect_bits_arg(args[4].clone(), "isla_masktypev_result vm", solver, info)?;
-    let vs1_val = expect_vector_arg(args[5].clone(), "isla_masktypev_result vs1", solver, info)?;
-    let vs2_val = expect_vector_arg(args[6].clone(), "isla_masktypev_result vs2", solver, info)?;
-    let vd_val = expect_vector_arg(args[7].clone(), "isla_masktypev_result vd", solver, info)?;
-    let len = length_bits(&vm_val, solver, info)? as usize;
-
-    if let Some(num_elem) = num_elem {
-        if num_elem < 0 || num_elem as usize != len {
-            return Err(ExecError::Type(
-                format!("isla_masktypev_result num_elem {} != mask length {}", num_elem, len),
-                info,
-            ));
-        }
-    }
-    if vs1_val.len() != len || vs2_val.len() != len || vd_val.len() != len {
-        return Err(ExecError::Type(
-            format!(
-                "isla_masktypev_result length mismatch mask={} vs1={} vs2={} vd={}",
-                len,
-                vs1_val.len(),
-                vs2_val.len(),
-                vd_val.len()
-            ),
-            info,
-        ));
-    }
-
-    let mut result = Vec::with_capacity(len);
-    for i in 0..len {
-        let body = active_body_condition(i as u32, &args[1], &args[2], &args[3], solver, info)?;
-        let body_value = match body {
-            Condition::Concrete(false) => vd_val[i].clone(),
-            Condition::Concrete(true) => select_value(
-                mask_bit_condition(&vm_val, i as u32, solver, info)?,
-                &vs1_val[i],
-                &vs2_val[i],
-                solver,
-                info,
-            )?,
-            condition @ Condition::Symbolic(_) => {
-                let merged = select_value(
-                    mask_bit_condition(&vm_val, i as u32, solver, info)?,
-                    &vs1_val[i],
-                    &vs2_val[i],
-                    solver,
-                    info,
-                )?;
-                select_value(condition, &merged, &vd_val[i], solver, info)?
-            }
-        };
-        result.push(body_value);
-    }
-
-    Ok(Val::Vector(result))
-}
-
-fn isla_masktypev_result<B: BV>(
-    args: Vec<Val<B>>,
-    solver: &mut Solver<B>,
-    _: &mut LocalFrame<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    isla_masktypev_result_internal(args, solver, info)
-}
-
-fn pack_vreg_bits<B: BV>(elements: &[Val<B>], solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
-    let mut concrete = Some(B::zeros(0));
-    let mut exp = None;
-
-    for element in elements.iter().rev() {
-        let element_bits = expect_bits_arg(element.clone(), "isla_pack_vreg element", solver, info)?;
-        if let (Some(acc), Val::Bits(bits)) = (concrete, &element_bits) {
-            concrete = acc.append(*bits);
-        } else {
-            concrete = None;
-        }
-
-        let element_exp = smt_value(&element_bits, info)?;
-        exp = Some(match exp {
-            Some(acc) => Exp::Concat(Box::new(acc), Box::new(element_exp)),
-            None => element_exp,
-        });
-    }
-
-    match concrete {
-        Some(bits) => Ok(Val::Bits(bits)),
-        None => solver.define_bitvector(exp.expect("packed vreg has at least one element"), info).into(),
-    }
-}
-
-fn pack_vreg_values<B: BV>(
-    sew: u32,
-    vlen: u32,
-    values: Vec<Val<B>>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    if !matches!(sew, 8 | 16 | 32 | 64) || vlen == 0 || vlen % sew != 0 {
-        return Err(ExecError::Type(format!("isla_pack_vreg invalid SEW/VLEN {}/{}", sew, vlen), info));
-    }
-
-    let elem_per_reg = (vlen / sew) as usize;
-    let zero = Val::Bits(B::zeros(sew));
-    let mut registers = Vec::with_capacity(8);
-
-    for reg in 0..8 {
-        let mut elements = Vec::with_capacity(elem_per_reg);
-        for i in 0..elem_per_reg {
-            let index = reg * elem_per_reg + i;
-            elements.push(values.get(index).cloned().unwrap_or_else(|| zero.clone()));
-        }
-        registers.push(pack_vreg_bits(&elements, solver, info)?);
-    }
-
-    Ok(Val::Vector(registers))
-}
-
-fn isla_pack_vreg_internal<B: BV>(
-    args: Vec<Val<B>>,
-    solver: &mut Solver<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    if args.len() != 3 {
-        return Err(ExecError::Type(format!("isla_pack_vreg expected 3 arguments, got {}", args.len()), info));
-    }
-
-    let sew = expect_concrete_len(args[0].clone(), "isla_pack_vreg", solver, info)?;
-    let sew = u32::try_from(sew).map_err(|_| ExecError::Overflow)?;
-    let vlen = expect_concrete_len(args[1].clone(), "isla_pack_vreg", solver, info)?;
-    let vlen = u32::try_from(vlen).map_err(|_| ExecError::Overflow)?;
-    let values = expect_vector_arg(args[2].clone(), "isla_pack_vreg vector", solver, info)?;
-
-    pack_vreg_values(sew, vlen, values, solver, info)
-}
-
-fn isla_pack_vreg<B: BV>(
-    args: Vec<Val<B>>,
-    solver: &mut Solver<B>,
-    _: &mut LocalFrame<B>,
-    info: SourceLoc,
-) -> Result<Val<B>, ExecError> {
-    isla_pack_vreg_internal(args, solver, info)
-}
-
 fn choice<B: BV>(xs: Val<B>, solver: &mut Solver<B>, info: SourceLoc) -> Result<Val<B>, ExecError> {
     match xs {
         Val::List(mut xs) if !xs.is_empty() => {
@@ -4961,7 +4295,7 @@ pub(crate) fn write_mem<B: BV>(
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.write_ram(args[0].clone(), args[2].clone(), args[4].clone(), solver, WriteOpts::default())
+    frame.write_memory(args[0].clone(), args[2].clone(), Some(args[4].clone()), None, solver, WriteOpts::default())
 }
 
 pub(crate) fn write_mem_exclusive<B: BV>(
@@ -4970,7 +4304,7 @@ pub(crate) fn write_mem_exclusive<B: BV>(
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.write_ram(args[0].clone(), args[2].clone(), args[4].clone(), solver, WriteOpts::exclusive())
+    frame.write_memory(args[0].clone(), args[2].clone(), Some(args[4].clone()), None, solver, WriteOpts::exclusive())
 }
 
 fn write_memt<B: BV>(
@@ -4979,12 +4313,12 @@ fn write_memt<B: BV>(
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.memory_mut().write(
+    frame.write_memory(
         args[0].clone(),
         args[1].clone(),
-        args[3].clone(),
-        solver,
+        Some(args[3].clone()),
         Some(args[4].clone()),
+        solver,
         WriteOpts::default(),
     )
 }
@@ -4995,7 +4329,7 @@ fn write_tag<B: BV>(
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.memory_mut().write_tag(args[0].clone(), args[1].clone(), args[2].clone(), solver)
+    frame.write_memory(args[0].clone(), args[1].clone(), None, Some(args[2].clone()), solver, WriteOpts::default())
 }
 
 fn bad_write<B: BV>(_: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {
@@ -5047,10 +4381,6 @@ fn sleep_request<B: BV>(_: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Va
     Ok(Val::Unit)
 }
 
-pub(crate) fn is_branch_announce<B: BV>(f: Binary<B>) -> bool {
-    std::ptr::fn_addr_eq(f, branch_announce::<B> as Binary<B>)
-}
-
 fn branch_announce<B: BV>(
     _: Val<B>,
     target: Val<B>,
@@ -5077,7 +4407,7 @@ fn synchronize_registers<B: BV>(
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.regs_mut().synchronize();
+    frame.synchronize_registers();
     Ok(Val::Unit)
 }
 
@@ -5991,19 +5321,12 @@ pub fn variadic_primops<B: BV>() -> HashMap<String, Variadic<B>> {
     primops.insert("elf_entry".to_string(), elf_entry as Variadic<B>);
     primops.insert("ite".to_string(), primop_ite as Variadic<B>);
     primops.insert("mark_register_pair".to_string(), mark_register_pair as Variadic<B>);
-    primops.insert("isla_read_vreg".to_string(), isla_read_vreg as Variadic<B>);
-    primops.insert("isla_init_mask".to_string(), isla_init_mask as Variadic<B>);
     primops.insert("isla_select_int".to_string(), isla_select_int as Variadic<B>);
-    primops.insert("isla_fixed_rounding_incr".to_string(), isla_fixed_rounding_incr as Variadic<B>);
-    primops.insert("isla_mask_from_low_bits".to_string(), isla_mask_from_low_bits as Variadic<B>);
     primops.insert("isla_vector_access_or_default".to_string(), isla_vector_access_or_default as Variadic<B>);
     primops.insert("isla_vector_select".to_string(), isla_vector_select as Variadic<B>);
     primops.insert("isla_mux2".to_string(), isla_mux2 as Variadic<B>);
     primops.insert("gf2_poly_mul_mod".to_string(), gf2_poly_mul_mod as Variadic<B>);
     primops.insert("stable_pack".to_string(), stable_pack::stable_pack as Variadic<B>);
-    primops.insert("isla_masktypei_result".to_string(), isla_masktypei_result as Variadic<B>);
-    primops.insert("isla_masktypev_result".to_string(), isla_masktypev_result as Variadic<B>);
-    primops.insert("isla_pack_vreg".to_string(), isla_pack_vreg as Variadic<B>);
     // We explicitly don't handle anything real number related right now
     primops.insert("%string->%real".to_string(), unimplemented as Variadic<B>);
     primops.insert("neg_real".to_string(), unimplemented as Variadic<B>);
@@ -7569,266 +6892,6 @@ mod tests {
     }
 
     #[test]
-    fn isla_read_vreg_splits_concrete_registers() -> Result<(), ExecError> {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let cfg = Config::new();
-        let ctx = Context::new(cfg);
-        let mut solver = Solver::<B64>::new(&ctx);
-        let zero = Val::Bits(B64::zeros(64));
-        let args = vec![
-            Val::I128(4),
-            Val::I128(16),
-            Val::I128(0),
-            Val::Bits(B64::new(0x1122_3344_5566_7788, 64)),
-            zero.clone(),
-            zero.clone(),
-            zero.clone(),
-            zero.clone(),
-            zero.clone(),
-            zero.clone(),
-            zero,
-        ];
-
-        match isla_read_vreg_internal(args, &mut solver, SourceLoc::unknown())? {
-            Val::Vector(values) => {
-                assert_eq!(values[0], Val::Bits(B64::new(0x7788, 16)));
-                assert_eq!(values[1], Val::Bits(B64::new(0x5566, 16)));
-                assert_eq!(values[2], Val::Bits(B64::new(0x3344, 16)));
-                assert_eq!(values[3], Val::Bits(B64::new(0x1122, 16)));
-            }
-            value => panic!("expected vector result, got {:?}", value),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn isla_read_vreg_splits_symbolic_registers() -> Result<(), ExecError> {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let cfg = Config::new();
-        let ctx = Context::new(cfg);
-        let mut solver = Solver::<B64>::new(&ctx);
-        let vreg = solver.declare_const(Ty::BitVec(64), SourceLoc::unknown());
-        let zero = Val::Bits(B64::zeros(64));
-        let args = vec![
-            Val::I128(8),
-            Val::I128(8),
-            Val::I128(0),
-            Val::Symbolic(vreg),
-            zero.clone(),
-            zero.clone(),
-            zero.clone(),
-            zero.clone(),
-            zero.clone(),
-            zero.clone(),
-            zero,
-        ];
-
-        match isla_read_vreg_internal(args, &mut solver, SourceLoc::unknown())? {
-            Val::Vector(values) => {
-                assert_eq!(values.len(), 8);
-                for value in values {
-                    match value {
-                        Val::Symbolic(sym) => assert_eq!(solver.length(sym), Some(8)),
-                        value => panic!("expected symbolic 8-bit element, got {:?}", value),
-                    }
-                }
-            }
-            value => panic!("expected vector result, got {:?}", value),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn read_vreg_deferred_keeps_count_width_and_register_data() -> Result<(), ExecError> {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let info = SourceLoc::unknown();
-        let ctx = Context::new(Config::new());
-        let mut solver = Solver::<B64>::new(&ctx);
-        let count = solver.declare_const(Ty::BitVec(128), info);
-        let wide = solver.declare_const(Ty::Bool, info);
-        let sew = solver
-            .define_const(Exp::Ite(Box::new(Exp::Var(wide)), Box::new(smt_i128(16)), Box::new(smt_i128(8))), info);
-        let reg = solver.declare_bitvector(32, info);
-        solver.assert(Exp::Bvule(Box::new(Exp::Var(count)), Box::new(smt_i128(3))));
-        let mut args = vec![Val::Symbolic(count), Val::Symbolic(sew), Val::I128(0), Val::Symbolic(reg)];
-        args.extend((1..8).map(|_| Val::Bits(B64::new(0x12345678, 32))));
-        solver.start_transaction();
-        let result = solver.with_deferred_region_queries(|solver| {
-            let result = isla_read_vreg_internal(args, solver, info)?;
-            assert!(matches!(solver.check_deferred_assertions(info), None | Some(SmtResult::Unsat)));
-            Ok::<_, ExecError>(result)
-        })?;
-        solver.commit_transaction();
-        for (wide_value, n, expected) in
-            [(false, 0, vec![]), (false, 3, vec![0x44, 0x33, 0x22]), (true, 3, vec![0x3344, 0x1122, 0x5678])]
-        {
-            let arm = solver.start_transaction();
-            solver.assert_eq(Exp::Var(reg), bits64(0x11223344, 32));
-            solver.assert_eq(Exp::Var(wide), Exp::Bool(wide_value));
-            solver.assert_eq(Exp::Var(count), smt_i128(n));
-            assert_eq!(solver.check_sat(info), SmtResult::Sat);
-            let width = if wide_value { 16 } else { 8 };
-            let expected: Vec<_> = expected.into_iter().map(|v| Val::Bits(B64::new(v, width))).collect();
-            assert_eq!(Model::new(&solver).get_val(&result)?, Val::Vector(expected.clone()));
-            assert_eq!(length(result.clone(), &mut solver, info)?, Val::Symbolic(count));
-            if n == 0 {
-                assert!(matches!(
-                    vector_access(result.clone(), Val::I128(0), &mut solver, info),
-                    Err(ExecError::OutOfBounds("vector_access"))
-                ));
-            } else {
-                let idx = solver.declare_const(Ty::BitVec(1), info);
-                let lane = vector_access(result.clone(), Val::Symbolic(idx), &mut solver, info)?;
-                let mut frame = LocalFrame::new(crate::ir::RETURN, &[], &crate::ir::Ty::Unit, None, &[]);
-                let updated = vector_update(
-                    vec![result.clone(), Val::Symbolic(idx), Val::Bits(B64::zeros(width))],
-                    &mut solver,
-                    &mut frame,
-                    info,
-                )?;
-                for selected in 0..2 {
-                    let branch = solver.start_transaction();
-                    solver.assert_eq(Exp::Var(idx), bits64(selected, 1));
-                    assert_eq!(solver.check_sat(info), SmtResult::Sat);
-                    assert_eq!(Model::new(&solver).get_val(&lane)?, expected[selected as usize]);
-                    let mut after = expected.clone();
-                    after[selected as usize] = Val::Bits(B64::zeros(width));
-                    assert_eq!(Model::new(&solver).get_val(&updated)?, Val::Vector(after));
-                    solver.rollback_transaction(branch);
-                }
-            }
-            solver.rollback_transaction(arm);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn read_vreg_deferred_invalid_layout_has_an_exit_counterexample() -> Result<(), ExecError> {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let info = SourceLoc::unknown();
-        let ctx = Context::new(Config::new());
-        for control in 0..3 {
-            let mut solver = Solver::<B64>::new(&ctx);
-            let invalid = solver.declare_const(Ty::Bool, info);
-            let mut controls = vec![Val::I128(1), Val::I128(16), Val::I128(31)];
-            let bad = [17, 9, 32][control];
-            let good = concrete_i128_arg(&controls[control]).unwrap();
-            controls[control] = Val::Symbolic(solver.define_const(
-                Exp::Ite(Box::new(Exp::Var(invalid)), Box::new(smt_i128(bad)), Box::new(smt_i128(good))),
-                info,
-            ));
-            controls.extend((0..8).map(|_| Val::Bits(B64::zeros(32))));
-            let arm = solver.start_transaction();
-            solver.with_deferred_region_queries(|solver| -> Result<(), ExecError> {
-                isla_read_vreg_internal(controls, solver, info)?;
-                assert_eq!(solver.check_deferred_assertions(info), Some(SmtResult::Sat));
-                Ok(())
-            })?;
-            solver.rollback_transaction(arm);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn isla_read_vreg_requires_unique_symbolic_num_elem() -> Result<(), ExecError> {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let cfg = Config::new();
-        let ctx = Context::new(cfg);
-        let mut solver = Solver::<B64>::new(&ctx);
-        let num_elem = solver.declare_const(Ty::BitVec(128), SourceLoc::unknown());
-        let zero = Val::Bits(B64::zeros(64));
-        let args = vec![
-            Val::Symbolic(num_elem),
-            Val::I128(32),
-            Val::I128(0),
-            Val::Bits(B64::new(0x1122_3344_5566_7788, 64)),
-            zero.clone(),
-            zero.clone(),
-            zero.clone(),
-            zero.clone(),
-            zero.clone(),
-            zero.clone(),
-            zero,
-        ];
-
-        assert!(matches!(
-            isla_read_vreg_internal(args.clone(), &mut solver, SourceLoc::unknown()),
-            Err(ExecError::SymbolicLength("isla_read_vreg", _))
-        ));
-        solver.assert_eq(Exp::Var(num_elem), smt_i128(2));
-        match isla_read_vreg_internal(args, &mut solver, SourceLoc::unknown())? {
-            Val::Vector(values) => {
-                assert_eq!(values.len(), 2);
-                assert_eq!(values[0], Val::Bits(B64::new(0x5566_7788, 32)));
-                assert_eq!(values[1], Val::Bits(B64::new(0x1122_3344, 32)));
-            }
-            value => panic!("expected vector result, got {:?}", value),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn isla_init_mask_builds_concrete_active_mask() -> Result<(), ExecError> {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let cfg = Config::new();
-        let ctx = Context::new(cfg);
-        let mut solver = Solver::<B64>::new(&ctx);
-        let args = vec![Val::I128(8), Val::I128(2), Val::I128(5), Val::I128(6), Val::Bits(B64::new(0b1111_0001, 8))];
-
-        match isla_init_mask_internal(args, &mut solver, SourceLoc::unknown())? {
-            Val::Bits(bits) => assert_eq!(bits, B64::new(0b0011_0000, 8)),
-            value => panic!("expected concrete mask bits, got {:?}", value),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn isla_init_mask_builds_concrete_b129_high_mask() -> Result<(), ExecError> {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let cfg = Config::new();
-        let ctx = Context::new(cfg);
-        let mut solver = Solver::<B129>::new(&ctx);
-        let vm = B129::zeros(128).set_slice(127, B129::BIT_ONE);
-        let args = vec![Val::I128(128), Val::I128(127), Val::I128(127), Val::I128(128), Val::Bits(vm)];
-
-        match isla_init_mask_internal(args, &mut solver, SourceLoc::unknown())? {
-            Val::Bits(bits) => assert_eq!(bits, vm),
-            value => panic!("expected concrete mask bits, got {:?}", value),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn isla_init_mask_builds_symbolic_mask_with_fixed_width() -> Result<(), ExecError> {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let cfg = Config::new();
-        let ctx = Context::new(cfg);
-        let mut solver = Solver::<B64>::new(&ctx);
-        let start = solver.declare_const(Ty::BitVec(128), SourceLoc::unknown());
-        let end = solver.declare_const(Ty::BitVec(128), SourceLoc::unknown());
-        let real_num_elem = solver.declare_const(Ty::BitVec(128), SourceLoc::unknown());
-        let args = vec![
-            Val::I128(4),
-            Val::Symbolic(start),
-            Val::Symbolic(end),
-            Val::Symbolic(real_num_elem),
-            Val::Bits(B64::new(0b1111, 4)),
-        ];
-
-        match isla_init_mask_internal(args, &mut solver, SourceLoc::unknown())? {
-            Val::Symbolic(mask) => assert_eq!(solver.length(mask), Some(4)),
-            value => panic!("expected symbolic mask, got {:?}", value),
-        }
-
-        Ok(())
-    }
-
-    #[test]
     fn bool_to_bit_builds_one_bit_result() -> Result<(), ExecError> {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let cfg = Config::new();
@@ -7842,71 +6905,6 @@ mod tests {
         match bool_to_bit(Val::Symbolic(condition), &mut solver, SourceLoc::unknown())? {
             Val::Symbolic(result) => assert_eq!(solver.length(result), Some(1)),
             value => panic!("expected symbolic bit result, got {:?}", value),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn isla_fixed_rounding_incr_handles_concrete_modes() -> Result<(), ExecError> {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let cfg = Config::new();
-        let ctx = Context::new(cfg);
-        let mut solver = Solver::<B64>::new(&ctx);
-        let elem = Val::Bits(B64::new(0b10110, 5));
-
-        assert_eq!(
-            isla_fixed_rounding_incr_internal(
-                vec![elem.clone(), Val::I128(2), Val::Bits(B64::new(0b00, 2))],
-                &mut solver,
-                SourceLoc::unknown(),
-            )?,
-            Val::Bits(B64::BIT_ONE)
-        );
-        assert_eq!(
-            isla_fixed_rounding_incr_internal(
-                vec![elem.clone(), Val::I128(2), Val::Bits(B64::new(0b01, 2))],
-                &mut solver,
-                SourceLoc::unknown(),
-            )?,
-            Val::Bits(B64::BIT_ONE)
-        );
-        assert_eq!(
-            isla_fixed_rounding_incr_internal(
-                vec![elem.clone(), Val::I128(2), Val::Bits(B64::new(0b10, 2))],
-                &mut solver,
-                SourceLoc::unknown(),
-            )?,
-            Val::Bits(B64::BIT_ZERO)
-        );
-        assert_eq!(
-            isla_fixed_rounding_incr_internal(
-                vec![elem, Val::I128(2), Val::Bits(B64::new(0b11, 2))],
-                &mut solver,
-                SourceLoc::unknown(),
-            )?,
-            Val::Bits(B64::BIT_ZERO)
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn isla_fixed_rounding_incr_builds_symbolic_bit() -> Result<(), ExecError> {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let cfg = Config::new();
-        let ctx = Context::new(cfg);
-        let mut solver = Solver::<B64>::new(&ctx);
-        let shift = solver.declare_const(Ty::BitVec(128), SourceLoc::unknown());
-        let mode = solver.declare_const(Ty::BitVec(2), SourceLoc::unknown());
-
-        match isla_fixed_rounding_incr_internal(
-            vec![Val::Bits(B64::new(0b10110, 5)), Val::Symbolic(shift), Val::Symbolic(mode)],
-            &mut solver,
-            SourceLoc::unknown(),
-        )? {
-            Val::Symbolic(result) => assert_eq!(solver.length(result), Some(1)),
-            value => panic!("expected symbolic rounding increment, got {:?}", value),
         }
 
         Ok(())
@@ -7944,93 +6942,6 @@ mod tests {
         )? {
             Val::Symbolic(result) => assert_eq!(solver.length(result), Some(128)),
             value => panic!("expected symbolic integer select result, got {:?}", value),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn isla_mask_from_low_bits_handles_concrete_fill_and_source() -> Result<(), ExecError> {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let cfg = Config::new();
-        let ctx = Context::new(cfg);
-        let mut solver = Solver::<B64>::new(&ctx);
-
-        let masked = isla_mask_from_low_bits_internal(
-            vec![
-                Val::I128(3),
-                Val::Bits(B64::BIT_ZERO),
-                Val::Bits(B64::BIT_ONE),
-                Val::Bits(B64::new(0b10101, 8)),
-                Val::Bits(B64::new(0, 5)),
-            ],
-            &mut solver,
-            SourceLoc::unknown(),
-        )?;
-        assert_eq!(masked, Val::Bits(B64::new(0b11101, 5)));
-
-        let unmasked = isla_mask_from_low_bits_internal(
-            vec![
-                Val::I128(3),
-                Val::Bits(B64::BIT_ONE),
-                Val::Bits(B64::BIT_ZERO),
-                Val::Bits(B64::new(0b10101, 8)),
-                Val::Bits(B64::new(0, 5)),
-            ],
-            &mut solver,
-            SourceLoc::unknown(),
-        )?;
-        assert_eq!(unmasked, Val::Bits(B64::new(0, 5)));
-
-        Ok(())
-    }
-
-    #[test]
-    fn isla_mask_from_low_bits_requires_unique_len_without_template() -> Result<(), ExecError> {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let cfg = Config::new();
-        let ctx = Context::new(cfg);
-        let mut solver = Solver::<B64>::new(&ctx);
-        let num_elem = solver.declare_const(Ty::BitVec(128), SourceLoc::unknown());
-        let vm = solver.declare_const(Ty::BitVec(1), SourceLoc::unknown());
-
-        let args =
-            vec![Val::Symbolic(num_elem), Val::Symbolic(vm), Val::Bits(B64::BIT_ONE), Val::Bits(B64::new(0b10101, 8))];
-        assert!(matches!(
-            isla_mask_from_low_bits_internal(args.clone(), &mut solver, SourceLoc::unknown()),
-            Err(ExecError::SymbolicLength("isla_mask_from_low_bits", _))
-        ));
-        solver.assert_eq(Exp::Var(num_elem), smt_i128(3));
-        match isla_mask_from_low_bits_internal(args, &mut solver, SourceLoc::unknown())? {
-            Val::Symbolic(mask) => assert_eq!(solver.length(mask), Some(3)),
-            value => panic!("预期三位符号掩码，实际为 {value:?}"),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn isla_mask_from_low_bits_builds_symbolic_width_preserving_mask() -> Result<(), ExecError> {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let cfg = Config::new();
-        let ctx = Context::new(cfg);
-        let mut solver = Solver::<B64>::new(&ctx);
-        let num_elem = solver.declare_const(Ty::BitVec(128), SourceLoc::unknown());
-        let vm = solver.declare_const(Ty::BitVec(1), SourceLoc::unknown());
-
-        match isla_mask_from_low_bits_internal(
-            vec![
-                Val::Symbolic(num_elem),
-                Val::Symbolic(vm),
-                Val::Bits(B64::BIT_ONE),
-                Val::Bits(B64::new(0b10101, 8)),
-                Val::Bits(B64::new(0, 5)),
-            ],
-            &mut solver,
-            SourceLoc::unknown(),
-        )? {
-            Val::Symbolic(mask) => assert_eq!(solver.length(mask), Some(5)),
-            value => panic!("expected symbolic mask, got {:?}", value),
         }
 
         Ok(())
@@ -8143,131 +7054,6 @@ mod tests {
                 );
             }
             value => panic!("expected symbolic vector access result, got {:?}", value),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn isla_masktypei_result_merges_body_elements() -> Result<(), ExecError> {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let cfg = Config::new();
-        let ctx = Context::new(cfg);
-        let mut solver = Solver::<B64>::new(&ctx);
-        let vs2 = Val::Vector(vec![
-            Val::Bits(B64::new(0x10, 8)),
-            Val::Bits(B64::new(0x11, 8)),
-            Val::Bits(B64::new(0x12, 8)),
-            Val::Bits(B64::new(0x13, 8)),
-            Val::Bits(B64::new(0x14, 8)),
-            Val::Bits(B64::new(0x15, 8)),
-        ]);
-        let vd = Val::Vector(vec![
-            Val::Bits(B64::new(0x30, 8)),
-            Val::Bits(B64::new(0x31, 8)),
-            Val::Bits(B64::new(0x32, 8)),
-            Val::Bits(B64::new(0x33, 8)),
-            Val::Bits(B64::new(0x34, 8)),
-            Val::Bits(B64::new(0x35, 8)),
-        ]);
-        let args = vec![
-            Val::I128(6),
-            Val::I128(1),
-            Val::I128(4),
-            Val::I128(5),
-            Val::Bits(B64::new(0b010100, 6)),
-            Val::Bits(B64::new(0xaa, 8)),
-            vs2,
-            vd,
-        ];
-
-        match isla_masktypei_result_internal(args, &mut solver, SourceLoc::unknown())? {
-            Val::Vector(values) => {
-                assert_eq!(values[0], Val::Bits(B64::new(0x30, 8)));
-                assert_eq!(values[1], Val::Bits(B64::new(0x11, 8)));
-                assert_eq!(values[2], Val::Bits(B64::new(0xaa, 8)));
-                assert_eq!(values[3], Val::Bits(B64::new(0x13, 8)));
-                assert_eq!(values[4], Val::Bits(B64::new(0xaa, 8)));
-                assert_eq!(values[5], Val::Bits(B64::new(0x35, 8)));
-            }
-            value => panic!("expected vector result, got {:?}", value),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn isla_masktypev_result_merges_body_elements() -> Result<(), ExecError> {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let cfg = Config::new();
-        let ctx = Context::new(cfg);
-        let mut solver = Solver::<B64>::new(&ctx);
-        let vs1 = Val::Vector(vec![
-            Val::Bits(B64::new(0x20, 8)),
-            Val::Bits(B64::new(0x21, 8)),
-            Val::Bits(B64::new(0x22, 8)),
-            Val::Bits(B64::new(0x23, 8)),
-            Val::Bits(B64::new(0x24, 8)),
-            Val::Bits(B64::new(0x25, 8)),
-        ]);
-        let vs2 = Val::Vector(vec![
-            Val::Bits(B64::new(0x10, 8)),
-            Val::Bits(B64::new(0x11, 8)),
-            Val::Bits(B64::new(0x12, 8)),
-            Val::Bits(B64::new(0x13, 8)),
-            Val::Bits(B64::new(0x14, 8)),
-            Val::Bits(B64::new(0x15, 8)),
-        ]);
-        let vd = Val::Vector(vec![
-            Val::Bits(B64::new(0x30, 8)),
-            Val::Bits(B64::new(0x31, 8)),
-            Val::Bits(B64::new(0x32, 8)),
-            Val::Bits(B64::new(0x33, 8)),
-            Val::Bits(B64::new(0x34, 8)),
-            Val::Bits(B64::new(0x35, 8)),
-        ]);
-        let args = vec![
-            Val::I128(6),
-            Val::I128(1),
-            Val::I128(4),
-            Val::I128(5),
-            Val::Bits(B64::new(0b010100, 6)),
-            vs1,
-            vs2,
-            vd,
-        ];
-
-        match isla_masktypev_result_internal(args, &mut solver, SourceLoc::unknown())? {
-            Val::Vector(values) => {
-                assert_eq!(values[0], Val::Bits(B64::new(0x30, 8)));
-                assert_eq!(values[1], Val::Bits(B64::new(0x11, 8)));
-                assert_eq!(values[2], Val::Bits(B64::new(0x22, 8)));
-                assert_eq!(values[3], Val::Bits(B64::new(0x13, 8)));
-                assert_eq!(values[4], Val::Bits(B64::new(0x24, 8)));
-                assert_eq!(values[5], Val::Bits(B64::new(0x35, 8)));
-            }
-            value => panic!("expected vector result, got {:?}", value),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn isla_pack_vreg_packs_elements_little_endian_per_register() -> Result<(), ExecError> {
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let cfg = Config::new();
-        let ctx = Context::new(cfg);
-        let mut solver = Solver::<B64>::new(&ctx);
-        let values = (0x11u64..=0x18).map(|value| Val::Bits(B64::new(value, 8))).collect::<Vec<_>>();
-        let args = vec![Val::I128(8), Val::I128(32), Val::Vector(values)];
-
-        match isla_pack_vreg_internal(args, &mut solver, SourceLoc::unknown())? {
-            Val::Vector(registers) => {
-                assert_eq!(registers[0], Val::Bits(B64::new(0x1413_1211, 32)));
-                assert_eq!(registers[1], Val::Bits(B64::new(0x1817_1615, 32)));
-                assert_eq!(registers[2], Val::Bits(B64::new(0, 32)));
-            }
-            value => panic!("expected packed register vector, got {:?}", value),
         }
 
         Ok(())

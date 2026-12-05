@@ -4,7 +4,7 @@
 // inputs = { path_x = 1 }
 // registers = ["R"]
 // # 跨调用的间接写原先被效应摘要拒绝；被调函数现在记入调用者的守卫写日志。
-// expect_rejections = [{ reason = "StateEffect", subreason = "IndirectWriteDepth", count = 0 }]
+// expect_rejections = [{ reason = "HostIo", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1", R = "#xa1" }, accesses = [{ register = "R", data = "#x00", operation = "write" }, { register = "R", data = "#xa1", operation = "write" }, { register = "R", data = "#xa1" }] },
 //   { input = [1], values = { out_value = "#xb2", R = "#xb2" }, accesses = [{ register = "R", data = "#x00", operation = "write" }, { register = "R", data = "#xb2", operation = "write" }, { register = "R", data = "#xb2" }] },

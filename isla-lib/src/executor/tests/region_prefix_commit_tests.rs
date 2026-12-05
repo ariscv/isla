@@ -119,7 +119,7 @@ fn verified_prefix_rolls_back_only_the_rejected_instruction() {
                 program.clone(),
                 &shared,
                 2,
-                ExecutionLimits::default().with_path_merging(merge).with_region_global_state(true),
+                ExecutionLimits::default().with_path_merging(merge),
                 crate::memory::Memory::new(),
                 |frame, solver| {
                     frame.regs_mut().insert(register, false, UVal::Init(Val::Bool(false)));
@@ -357,7 +357,7 @@ fn prefix_routes_all_rejection_reasons_at_a_safe_instruction_boundary() {
     use SpeculativeRejectReason::*;
     // 在同一可撤销原语上注入标签，含目前无生产发射点的标签。
     // 这里只验证安全边界的路由。真实求解器策略、准入、到限、外部效应与汇合分别由专测覆盖。
-    const ROUTES: [(SpeculativeRejectReason, bool); 46] = [
+    const ROUTES: [(SpeculativeRejectReason, bool); 45] = [
         (UnknownFiniteDomain, true),
         (UnknownZ3, true),
         (Z3Timeout, true),
@@ -374,10 +374,9 @@ fn prefix_routes_all_rejection_reasons_at_a_safe_instruction_boundary() {
         (StepBudget, false),
         (NestingLimit, true),
         (FragmentLimit, false),
-        (StateEffect, true),
+        (HostIo, true),
         (UnknownExtern, true),
         (RecursiveEffect, false),
-        (CalleeStateWrite, true),
         (IncompatibleState, false),
         (UnionPayload, false),
         (DepthMismatch, false),
@@ -443,7 +442,6 @@ fn prefix_routes_all_rejection_reasons_at_a_safe_instruction_boundary() {
         partial_commit_deferred_mode: true,
         partial_commit_retry_operand: true,
         partial_commit_structure: true,
-        partial_commit_state_effect: true,
         partial_commit_control: true,
         ..Default::default()
     }

@@ -308,7 +308,7 @@ fn region_merge_poison_slots_ptwalk_nested_ppn() {
     let (reference, 0, 0) = run(&dead, plain.clone()) else { panic!("未合并的覆盖夹具必须完整执行") };
     let (_, 1, 0) = run(&live, plain) else { panic!("可观察的未初始化 ppn 必须保留错误路径") };
     for strategy in strategies() {
-        let limits = strategy.limits().with_region_global_state(true);
+        let limits = strategy.limits();
         let (merged, errors, rejections) = run(&dead, limits.clone());
         assert_eq!((errors, rejections), (0, 0), "{strategy:?}");
         assert_eq!(equivalent_paths(&reference, &merged, 1, true), (2, 1), "{strategy:?}");

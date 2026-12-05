@@ -286,6 +286,16 @@ pub fn parse_with_arch<'ir, B: BV>(
     matches: &Matches,
     arch: &'ir Architecture<B>,
 ) -> CommonOpts<'ir, B> {
+    parse_with_arch_config(hasher, opts, matches, arch, matches.opt_str("config").as_deref())
+}
+
+pub fn parse_with_arch_config<'ir, B: BV>(
+    hasher: &mut Sha256,
+    opts: &Options,
+    matches: &Matches,
+    arch: &'ir Architecture<B>,
+    config: Option<&str>,
+) -> CommonOpts<'ir, B> {
     let num_threads = match matches.opt_get_default("threads", default_parallelism()) {
         Ok(t) => t,
         Err(f) => {
@@ -322,13 +332,14 @@ pub fn parse_with_arch<'ir, B: BV>(
         }
     });
 
-    let loaded = if let Some(file) = matches.opt_str("config") {
-        match ISAConfig::from_file_with_merged(
+    let loaded = if let Some(file) = config {
+        match isla::model_config::load(
             hasher,
             file,
             matches.opt_str("toolchain").as_deref(),
             &symtab,
             &type_info,
+            &arch,
         ) {
             Ok(isa_config) => isa_config,
             Err(e) => {
@@ -470,7 +481,7 @@ pub fn parse_with_arch<'ir, B: BV>(
 
                     Def::Fn(f, args, body) if *f == target => {
                         if let (Some(arg_tys), Some(ret_ty)) = (arg_tys, ret_ty) {
-                            let rewritten_body = partial_linearize::partial_linearize(body.to_vec(), ret_ty, &mut symtab);
+                            let rewritten_body = partial_linearize::partial_linearize(body.to_vec(), args, arg_tys, ret_ty, &mut symtab);
 
                             if matches.opt_present("test-linearize") {
                                 let success = linearize::self_test(

@@ -135,7 +135,7 @@ impl<'ir, B: BV> Scan<'_, 'ir, B> {
                     Instr::Copy(..) => (),
                     Instr::PrimopUnary(_, f, ..) if primop::unary_effect(*f) == Some(Effect::Pure) => (),
                     Instr::PrimopBinary(_, f, ..) if primop::binary_effect(*f) == Some(Effect::Pure) => (),
-                    Instr::PrimopVariadic(_, f, ..) if primop::variadic_effect(*f) == Some(Effect::Pure) => (),
+                    Instr::PrimopVariadic(_, f, ..) if self.shared.variadic_effect(*f) == Some(Effect::Pure) => (),
                     Instr::Call(_, _, callee, args, ..)
                         if !self.shared.functions.contains_key(callee)
                             && self.shared.type_info.union_ctors.contains(callee)
@@ -389,7 +389,7 @@ pub(in crate::executor::region_merge) fn try_join<'ir, 'task, B: BV, S: ForkSink
 
     // 发布可见事件的生产者优先在实际发生点交付可用守卫承载的值。
     // 这样后继对宽度的消费不会延长这些事件所属的区域。
-    if solver.transaction_has_observable_events(false)
+    if solver.transaction_has_visible_events()
         && arms.iter().flatten().all(|part| {
             matches!(part.vars().get(&dest),
                 Some(UVal::Init(value)) if crate::primop_util::guarded_bits::is_bits(value, solver))
@@ -433,7 +433,6 @@ pub(in crate::executor::region_merge) fn try_join<'ir, 'task, B: BV, S: ForkSink
     execution.verified_prefix = None;
     if join.depth < source_depth && frame.region_execution.is_none() {
         execution.catch_return = Some(fresh_call_scope());
-        execution.write_depth = join.depth;
     }
 
     let tx = solver.start_transaction();

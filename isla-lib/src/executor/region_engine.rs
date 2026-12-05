@@ -220,7 +220,7 @@ pub(super) fn split_assertion<'ir, 'task, B: BV>(
 
 fn is_assertion_instruction<B: BV>(instruction: &Instr<Name, B>) -> bool {
     matches!(instruction, Instr::Exit(ExitCause::AssertionFailure, _))
-        || matches!(instruction, Instr::PrimopBinary(_, f, _, _, _) if region_summary::constraint_binary(*f))
+        || matches!(instruction, Instr::PrimopBinary(_, f, _, _, _) if primop::is_assertion(*f))
 }
 
 /// 只接纳执行值或原语错误；控制信号、求解失败与不变量走既有出口。
@@ -300,6 +300,10 @@ pub(super) fn close_arm<B: BV>(
             // 符号断言已在原语处记录义务，不会从这里静默丢弃。
             solver.commit_dead_transaction();
             Ok(false)
+        }
+        Err(ExecError::EntryPrefixBoundary) => {
+            solver.rollback_transaction(tx);
+            Err(ExecError::EntryPrefixBoundary)
         }
         Err(error) => {
             diagnostics::execute_arm_error(arm.function_name, arm.pc, &error, &shared.symtab);
@@ -392,8 +396,7 @@ pub(super) fn append_loop_exit<'ir, B: BV>(
         }
         Err(error) => {
             solver.rollback_transaction(tx);
-            if !matches!(&error, ExecError::SpeculativeReject { reason, .. } if is_join_rejection(*reason) || matches!(reason, SpeculativeRejectReason::StateEffect))
-            {
+            if !matches!(&error, ExecError::SpeculativeReject { reason, .. } if is_join_rejection(*reason)) {
                 return Err(error);
             }
             diagnostics::emit_rejection(
@@ -876,6 +879,8 @@ fn prepare_state<'ir, B: BV>(
         || !at_join(left)
         || !at_join(right)
         || !std::ptr::eq(left.instrs, right.instrs)
+        || left.function_assumptions != right.function_assumptions
+        || left.pc_counts != right.pc_counts
         || !match (&left.stack_call, &right.stack_call) {
             (None, None) => true,
             (Some(left), Some(right)) => Arc::ptr_eq(left, right),
@@ -898,6 +903,8 @@ fn prepare_state<'ir, B: BV>(
         return Err(incompatible());
     }
     let mut merged = base.clone();
+    merged.function_assumptions = left.function_assumptions.clone();
+    merged.pc_counts = left.pc_counts.clone();
     if left.local_state.cycles != right.local_state.cycles {
         let left = left.local_state.cycles.as_ref().unwrap_or(&Val::I128(0));
         let right = right.local_state.cycles.as_ref().unwrap_or(&Val::I128(0));
@@ -1330,11 +1337,7 @@ fn prepare_state<'ir, B: BV>(
         initial_lets: lhs.initial_lets.clone(),
         call_scope: lhs.call_scope,
         function: lhs.function,
-        pc: lhs.pc,
         location: lhs.location,
-        arm: base.region_arm,
-        writes_allowed: lhs.writes_allowed,
-        global_state: lhs.global_state,
     };
     access.initial_registers.extend(rhs.initial_registers.clone());
     // 外层另一臂必须复用同一入口初值，不能为嵌套保留状态再次创建自由变量。
@@ -1343,8 +1346,9 @@ fn prepare_state<'ir, B: BV>(
     access.writes.modified_vars.extend(&rhs.writes.modified_vars);
     access.writes.read_regs.extend(&rhs.writes.read_regs);
     access.writes.modified_regs.extend(&rhs.writes.modified_regs);
-    access.writes.register_write_order = registers.into_iter().collect();
+    access.writes.register_write_order.extend(&rhs.writes.register_write_order);
     access.writes.register_write_order.sort_unstable();
+    access.writes.register_write_order.dedup();
     local.speculative_access = Some(access);
     merged.pc = left.pc;
     if let Some(reason) = policy_mismatch {

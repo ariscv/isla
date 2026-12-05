@@ -2,10 +2,7 @@
 use super::*;
 
 fn limits(merge: bool) -> ExecutionLimits {
-    let mut limits = ExecutionLimits::default()
-        .with_path_merging(merge)
-        .with_region_global_state(true)
-        .with_region_loop_analysis(true);
+    let mut limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true);
     limits.merge_strategy = crate::config::MergeStrategy::Flat;
     limits
 }

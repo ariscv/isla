@@ -212,7 +212,7 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         if !order.is_sorted()
             || reached[1..].iter().any(|part| traced_writes(part) != order)
             || frame.region_arrivals.iter().any(|part| !order.starts_with(&traced_writes(part)))
-            || (!order.is_empty() && solver.transaction_has_observable_events(true))
+            || (!order.is_empty() && solver.transaction_has_visible_events())
         {
             return Ok(None);
         }

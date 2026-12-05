@@ -272,10 +272,16 @@ impl<'ir, B: BV> Register<'ir, B> {
         }
     }
 
-    pub fn synchronize(&mut self) {
+    pub fn synchronize(&mut self) -> bool {
         if self.relaxed {
-            self.value.synchronize()
+            if let RelaxedVal::Init { old_writes, last_read, .. } = &self.value {
+                if !old_writes.is_empty() || last_read.is_some() {
+                    self.value.synchronize();
+                    return true;
+                }
+            }
         }
+        false
     }
 
     pub fn forget_last_read(&mut self) {
@@ -628,15 +634,17 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         }
     }
 
-    pub fn synchronize(&mut self) {
-        for reg in cost::make_mut(&mut self.map).values_mut() {
-            reg.synchronize()
-        }
+    /// 返回发生历史更新的寄存器，供区域在汇合时交付。
+    pub fn synchronize(&mut self) -> Vec<Name> {
+        cost::make_mut(&mut self.map)
+            .iter_mut()
+            .filter_map(|(&name, register)| register.synchronize().then_some(name))
+            .collect()
     }
 
     pub fn synchronize_register(&mut self, id: Name) {
         if let Some(reg) = cost::make_mut(&mut self.map).get_mut(&id) {
-            reg.synchronize()
+            reg.synchronize();
         }
     }
 
