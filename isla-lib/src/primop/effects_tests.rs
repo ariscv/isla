@@ -23,8 +23,7 @@ fn expected_effects() -> BTreeMap<&'static str, Effect> {
          fp_to_unsigned16 fp_to_unsigned32 fp_to_unsigned64 get_slice_int gf2_poly_mul_mod gt gt_bits_s
          gt_bits_u gteq gteq_bits_s gteq_bits_u hex_str isla_bool_to_bit isla_brev8 isla_carryless_mul
          isla_carryless_mulr isla_clmul isla_clmulh isla_clmulr isla_count_ones isla_cpop isla_cpopw
-         isla_init_mask isla_masktypei_result isla_masktypev_result isla_mux2 isla_pack_vreg isla_read_vreg
-         isla_rev8 isla_reverse_bits isla_select_int isla_vector_access_or_default isla_vector_rev8
+         isla_mux2 isla_rev8 isla_reverse_bits isla_select_int isla_vector_access_or_default isla_vector_rev8
          isla_vector_select isla_xperm4 isla_xperm8 ite length lookup_bits lt lt_bits_s lt_bits_u lteq
          lteq_bits_s lteq_bits_u max_int min_int monomorphize mult_int neg_int neq_bits not not_bits one_if
          ones or_bits or_bool pow2 pow_int prefix_popcount replicate_bits round_nearest_ties_to_away
@@ -54,7 +53,7 @@ fn expected_effects() -> BTreeMap<&'static str, Effect> {
         (
             Effect::WritesState,
             "address_announce assume branch_announce cycle_count fp128_undefined fp16_undefined fp32_undefined
-         fp64_undefined internal_pick isla_fixed_rounding_incr isla_mask_from_low_bits mark_register mark_register_pair
+         fp64_undefined internal_pick mark_register mark_register_pair
          optimistic_assert pessimistic_assert platform_branch_announce platform_synchronize_registers
          synchronize_registers undefined_bit undefined_bitvector undefined_bool undefined_int undefined_nat
          undefined_range",
@@ -99,7 +98,6 @@ fn effect_representatives_and_conservative_cases() {
         ("zeros", Effect::Pure),
         ("ones", Effect::Pure),
         ("vector_subrange", Effect::Pure),
-        ("isla_read_vreg", Effect::Pure), // 寄存器值来自实参，不访问 frame。
         ("get_cycle_count", Effect::ReadsState),
         ("elf_entry", Effect::ReadsState),
         ("assume", Effect::WritesState),
@@ -108,8 +106,6 @@ fn effect_representatives_and_conservative_cases() {
         ("read_mem", Effect::ReadsMemory),
         ("undefined_nat", Effect::WritesState),
         ("internal_pick", Effect::WritesState),
-        ("isla_fixed_rounding_incr", Effect::WritesState),
-        ("isla_mask_from_low_bits", Effect::WritesState),
         ("print_real", Effect::Pure),
         ("print", Effect::HostIo),
     ] {
@@ -297,15 +293,10 @@ fn effect_newly_pure_primops_have_positive_cases() {
         "get_slice_int",
         "set_slice_int",
         "ite",
-        "isla_read_vreg",
-        "isla_init_mask",
         "isla_select_int",
         "isla_vector_access_or_default",
         "isla_vector_select",
         "isla_mux2",
-        "isla_masktypei_result",
-        "isla_masktypev_result",
-        "isla_pack_vreg",
         "fp_add",
         "fp_sub",
         "fp_mul",

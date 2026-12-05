@@ -34,13 +34,12 @@ use std::io::Write;
 
 use isla_lib::bitvector::BV;
 use isla_lib::config::ISAConfig;
-use isla_lib::ir::{Name, SharedState, Val};
+use isla_lib::ir::{Name, Val};
 use isla_lib::log;
 use isla_lib::memory::Memory;
 use isla_lib::smt::{Event, Sym};
 
 use isla_cat::smt::Sexp;
-use isla_mml::accessor::ModelEvent;
 
 use crate::axiomatic::relations::*;
 use crate::axiomatic::{AxEvent, ExecutionInfo};
@@ -374,21 +373,48 @@ fn translate_read_invalid<B: BV>(ev: &AxEvent<B>) -> Sexp {
     }
 }
 
-fn dep_rel_target<B: BV>(ev: &AxEvent<B>, shared_state: &SharedState<B>) -> Sexp {
+fn dep_rel_target<B: BV>(ev: &AxEvent<B>, system_register_writes: &HashSet<Name>) -> Sexp {
     if is_read(ev) || is_write(ev) {
         return Sexp::True;
     }
 
-    if let [base_event] = ev.base_events() {
-        match base_event {
-            Event::Abstract { name, .. } if shared_state.symtab.to_str(*name) == "zsail_system_register_write" => {
-                return Sexp::True
-            }
-            _ => (),
-        }
+    if ev.base().is_some_and(|event| event.is_named_abstract_event(system_register_writes)) {
+        return Sexp::True;
     }
 
     translate_read_invalid(ev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isla_lib::bitvector::b64::B64;
+
+    #[test]
+    fn dependency_target_is_selected_by_abstract_event_declaration() {
+        let write = Name::from_u32(700);
+        let other = Name::from_u32(701);
+        let event = |name| Event::<B64>::Abstract { name, primitive: true, args: vec![], return_value: Val::Unit };
+        let (write_event, other_event) = (event(write), event(other));
+        let mut candidate = AxEvent {
+            opcode: Some(B64::new(13, 8)),
+            instruction_index: 0,
+            intra_instruction_index: 0,
+            in_program_order: true,
+            thread_id: 0,
+            name: "event".into(),
+            mm_name: isla_mml::memory_model::Name::from_u32(0),
+            base: vec![&write_event],
+            index_set: None,
+            extra: Vec::new(),
+            is_ifetch: false,
+            translate: None,
+        };
+        assert!(matches!(dep_rel_target(&candidate, &HashSet::from([write])), Sexp::True));
+        assert!(matches!(dep_rel_target(&candidate, &HashSet::new()), Sexp::False));
+        candidate.base = vec![&other_event];
+        assert!(matches!(dep_rel_target(&candidate, &HashSet::from([write])), Sexp::False));
+    }
 }
 
 fn smt_empty() -> Sexp {
@@ -438,7 +464,7 @@ fn smt_dep_rel2<B: BV>(
     events: &[AxEvent<B>],
     thread_opcodes: &[Vec<Option<B>>],
     footprints: &HashMap<B, Footprint>,
-    shared_state: &SharedState<B>,
+    system_register_writes: &HashSet<Name>,
 ) -> Sexp {
     use Sexp::*;
     let mut deps = Vec::new();
@@ -446,7 +472,7 @@ fn smt_dep_rel2<B: BV>(
         deps.push(And(vec![
             Eq(Box::new(Var(1)), Box::new(Literal(ev1.name.to_string()))),
             Eq(Box::new(Var(2)), Box::new(Literal(ev2.name.to_string()))),
-            dep_rel_target(ev2, shared_state),
+            dep_rel_target(ev2, system_register_writes),
         ]))
     }
     let mut sexp = Or(deps);
@@ -582,7 +608,6 @@ pub fn smt_of_candidate<B: BV>(
     memory: &Memory<B>,
     initial_physical_addrs: &HashMap<u64, u64>,
     final_assertion: &Exp<u64>,
-    shared_state: &SharedState<B>,
     isa_config: &ISAConfig<B>,
 ) -> Result<(), Box<dyn Error>> {
     let events = &exec.smt_events;
@@ -926,8 +951,9 @@ pub fn smt_of_candidate<B: BV>(
     smt_condition_rel(disjoint, events, overlap_location).write_rel(output, "overlap-loc")?;
     smt_condition_rel(po, events, same_location).write_rel(output, "po-loc")?;
     smt_condition_rel(univ, events, read_write_pair).write_rel(output, "rw-pair")?;
-    smt_dep_rel2(addr, events, &exec.thread_opcodes, footprints, shared_state).write_rel(output, "addr")?;
-    smt_dep_rel2(data, events, &exec.thread_opcodes, footprints, shared_state).write_rel(output, "data")?;
+    let system_register_writes = &isa_config.system_register_write_events;
+    smt_dep_rel2(addr, events, &exec.thread_opcodes, footprints, system_register_writes).write_rel(output, "addr")?;
+    smt_dep_rel2(data, events, &exec.thread_opcodes, footprints, system_register_writes).write_rel(output, "data")?;
     smt_dep_rel(ctrl, events, &exec.thread_opcodes, footprints).write_rel(output, "ctrl")?;
     smt_dep_rel(rmw, events, &exec.thread_opcodes, footprints).write_rel(output, "rmw")?;
     smt_basic_rel(|ev1, ev2| same_va_page(ev1, ev2, &translations), events)

@@ -30,7 +30,7 @@ pub(super) fn direct_effect<B: BV>(instr: &Instr<Name, B>, shared: &SharedState<
     match instr {
         Instr::PrimopUnary(_, f, _, _) => effects::unary_effect(*f).unwrap_or(Effect::HostIo),
         Instr::PrimopBinary(_, f, _, _, _) => effects::binary_effect(*f).unwrap_or(Effect::HostIo),
-        Instr::PrimopVariadic(_, f, _, _) => effects::variadic_effect(*f).unwrap_or(Effect::HostIo),
+        Instr::PrimopVariadic(_, f, _, _) => shared.variadic_effect(*f).unwrap_or(Effect::HostIo),
         Instr::PrimopReset(_, _, effect, ..) => *effect,
         Instr::Call(_, _, function, _, _) if !shared.functions.contains_key(function) => match *function {
             REG_DEREF | READ_REGISTER_FROM_VECTOR => Effect::ReadsState,
@@ -282,7 +282,11 @@ pub(super) fn instruction_effect<B: BV>(
                     let name = match instr {
                         Instr::PrimopUnary(_, f, ..) => effects::unary_effect_name(*f),
                         Instr::PrimopBinary(_, f, ..) => effects::binary_effect_name(*f),
-                        Instr::PrimopVariadic(_, f, ..) => effects::variadic_effect_name(*f),
+                        Instr::PrimopVariadic(_, f, ..) => shared
+                            .model_primops
+                            .get(&(*f as usize))
+                            .map(|(name, _)| name.to_string())
+                            .or_else(|| effects::variadic_effect_name(*f)),
                         _ => unreachable!(),
                     };
                     name.map_or_else(|| Arc::from("未注册原语"), Arc::from)

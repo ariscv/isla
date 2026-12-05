@@ -2767,8 +2767,6 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     } else {
         HashSet::new()
     };
-    let mut first_pmp_fold =
-        super::stats::region_progress::enabled() && shared.symtab.to_str(frame.function_name) == "zpmpCheck";
     let mut exit_prefix = Vec::new();
     let mut exit_ids = None;
     let mut compact_exits = None;
@@ -3208,9 +3206,8 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                         .expect("合并记录编号溢出");
                     if super::stats::region_progress::enabled()
-                        && (LOGGED_ITERATION_FOLDS.fetch_add(1, Ordering::Relaxed) < 2048 || first_pmp_fold)
+                        && LOGGED_ITERATION_FOLDS.fetch_add(1, Ordering::Relaxed) < 2048
                     {
-                        first_pmp_fold = false;
                         let _log = crate::executor::stats::path_account::Scope::enter(
                             crate::executor::stats::path_account::Category::Log,
                         );

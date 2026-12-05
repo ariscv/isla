@@ -692,23 +692,6 @@ fn materialize_memory_witness<B: BV>(
     Ok((memory_events, memory_spans_json(&replay.pre, shared_state), memory_spans_json(&replay.post, shared_state)))
 }
 
-/// 若 `zexecute` 的返回值是 `ExecuteAs(转换后的指令)`，返回转换后的指令。
-///
-/// 参照 sail 模型外层模式（sail-riscv `postlude/step.sail`：
-/// `ExecuteAs(other_inst) => execute(other_inst)`），solve-state 收集到该返回值
-/// 时应继续执行转换后的指令。载荷不是指令构造子属于模型不变量违反，直接 panic。
-fn execute_as_instruction<'a, B: BV>(ret_val: &'a Val<B>, shared_state: &SharedState<B>) -> Option<&'a Val<B>> {
-    match ret_val {
-        Val::Ctor(ctor, payload) if zencode::decode(shared_state.symtab.to_str_demangled(*ctor)) == "ExecuteAs" => {
-            match &**payload {
-                Val::Ctor(..) => Some(payload),
-                other => panic!("ExecuteAs 载荷应是指令构造子，实际 {:?}", other),
-            }
-        }
-        _ => None,
-    }
-}
-
 #[allow(non_camel_case_types)]
 #[derive(Serialize, Deserialize, Clone)]
 struct AssemGenJsonItem {
@@ -2000,7 +1983,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         });
     }
 
-    let function = shared_state.symtab.lookup("zexecute");
+    let function = target.execution_function(&shared_state.symtab).expect("目标模型缺少执行入口");
     let mut path_limits = execution_limits.clone();
     path_limits.collect_merge_definitions |= samples.path_cache.write.is_some();
     let task_state = TaskState::new().with_execution_limits(path_limits).with_program_control();
@@ -2024,7 +2007,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         }
     }
 
-    // ExecuteAs 是同一机器指令的中间返回。new_call 保留该路径的寄存器、内存、
+    // 续接仍属于同一条机器指令。new_call 保留该路径的寄存器、内存、
     // 路径身份、累计执行时间及分支预算；checkpoint 保留前段约束。
     let profile_paths = std::env::var("ISLA_PROFILE_PATHS").as_deref() == Ok("1");
     isla_lib::executor::stats::memory_stats::reset_resident();
@@ -2093,18 +2076,20 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
             } else {
                 false
             };
-            if let Ok((Run::Finished(Val::Ctor(ctor, payload)), frame)) = &exec_result {
-                if !sail_exception && zencode::decode(shared_state.symtab.to_str_demangled(*ctor)) == "ExecuteAs" {
-                    assert!(matches!(payload.as_ref(), Val::Ctor(_, _)), "ExecuteAs 载荷必须是指令构造子");
-                    let function = shared_state.symtab.lookup("zexecute");
-                    let (args, ret_ty, instrs) = shared_state.functions.get(&function).unwrap();
-                    let next_frame = frame.new_call(function, args, ret_ty, Some(&[payload.as_ref().clone()]), instrs);
-                    queued_continuations.lock().expect("ExecuteAs 续执行队列 mutex poisoned").push((
-                        task_id,
-                        next_frame,
-                        checkpoint(&mut solver),
-                    ));
-                    return;
+            if !sail_exception {
+                if let Ok((Run::Finished(result), frame)) = &exec_result {
+                    if let Some((function, argument)) = target.execution_continuation(result, &shared_state.symtab) {
+                        let (args, ret_ty, instrs) =
+                            shared_state.functions.get(&function).expect("目标模型缺少续接函数");
+                        let next_frame =
+                            frame.new_call(function, args, ret_ty, Some(std::slice::from_ref(argument)), instrs);
+                        queued_continuations.lock().expect("续执行队列锁已损坏").push((
+                            task_id,
+                            next_frame,
+                            checkpoint(&mut solver),
+                        ));
+                        return;
+                    }
                 }
             }
             // 每个终态路径计一次，含 exit、异常与断言失败；死路径和挂起路径不是终态。
@@ -2467,6 +2452,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                             return;
                         }
                         let ret_val_str = ret_val.to_str(shared_state).to_string();
+                        let illegal_instruction = target.is_illegal_instruction(ret_val, &shared_state.symtab);
                         log!(
                             log::PATH_RESULT,
                             &format!(
@@ -2476,30 +2462,6 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                                 ret_val_str
                             )
                         );
-                        // Illegal_Instruction is a valid Sail ExecutionResult; JSON keeps every finished ret_val.
-                        /* let assembly = {
-                            // 获取 zexecute 函数的参数信息
-                            let execute_fn_id = shared_state.symtab.lookup("zexecute");
-                            let (fn_args, _, _) = shared_state.functions.get(&execute_fn_id).unwrap();
-
-                            // 提取第一个参数（指令）的值
-                            match fn_args.first() {
-                                Some((arg_name, _)) => {
-                                    match frame.vars().get(arg_name) {
-                                        // arg_val 就是指令的参数值
-                                        Some(UVal::Init(arg_val)) => {
-                                            println!("{:#?}", arg_val);
-                                            get_assembly_name(arg_val.clone(), &shared_state, regs, lets)
-                                        }
-                                        _ => panic!(""),
-                                    }
-                                }
-                                _ => panic!(""),
-                            }
-                        };
-                        println!("assembly:{:#?}", assembly); */
-                        // isarch::get_assembly_name(Val::Unit /* ??? */, &shared_state, regs, lets);
-
                         match solver.check_sat(SourceLoc::unknown()) {
                             isla_lib::smt::SmtResult::Sat => (),
                             isla_lib::smt::SmtResult::Unsat => {
@@ -2532,10 +2494,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                                 return;
                             }
                         };
-                        if encodings.is_empty()
-                            && !matches!(ret_val, Val::Ctor(ctor, _) if
-                            zencode::decode(shared_state.symtab.to_str_demangled(*ctor)) == "Illegal_Instruction")
-                        {
+                        if encodings.is_empty() && !illegal_instruction {
                             let error = ExecError::Unreachable("当前执行路径不存在合法机器编码".to_string());
                             trace_diagnostics = error_recorder.record_error_diagnostic(&error, frame, shared_state);
                             log!(log::PATH_RESULT, &format!("clause{} {}", instruction_name, error));
@@ -2547,49 +2506,25 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                             // 复用当前执行的AST管理器，避免每个终态再次复制完整数学表达式。
                             // 新Solver仍独立保存全部编码／执行约束，不沿用其他分支的断言。
                             let mut solver = Solver::from_checkpoint(solver.context(), encoding_checkpoint);
-                            if instruction_name.strip_prefix('z').is_some_and(|name| {
-                                include_str!("official_float77.txt").lines().any(|entry| entry == name)
-                            }) {
-                                use isla_lib::smt::smtlib::{self, Exp};
-
-                                // 执行结束后优先选择可编码见证；若路径要求 FS/VS 关闭，保留原可满足路径。
-                                let mut bits = target
-                                    .pre_state()
-                                    .get_from_str("mstatus", &shared_state.symtab)
-                                    .expect("浮点求解必须记录 mstatus 初态");
-                                while let Val::Struct(fields) = bits {
-                                    assert_eq!(fields.len(), 1, "mstatus 必须是单字段 bitfield");
-                                    bits = fields.values().next().unwrap();
-                                }
-                                let mstatus_exp = match isla_lib::primop_util::smt_value(bits, SourceLoc::unknown()) {
-                                    Ok(value) => value,
-                                    Err(error) => {
-                                        trace_diagnostics =
-                                            error_recorder.record_error_diagnostic(&error, frame, shared_state);
-                                        submit_trace(frame, &mut trace_diagnostics);
-                                        return;
+                            let preference =
+                                target.witness_preference(instruction_name, &shared_state.symtab).and_then(|p| {
+                                    if let Some(preferred) = p {
+                                        match solver.check_sat_with(&preferred, SourceLoc::unknown()) {
+                                            isla_lib::smt::SmtResult::Sat => solver.assert(preferred),
+                                            isla_lib::smt::SmtResult::Unsat | isla_lib::smt::SmtResult::Unproven(_) => {
+                                                ()
+                                            }
+                                            isla_lib::smt::SmtResult::Error(error) => {
+                                                return Err(ExecError::Smt(error))
+                                            }
+                                        }
                                     }
-                                };
-                                let fs_enabled = Exp::Eq(
-                                    Box::new(Exp::Extract(14, 13, Box::new(mstatus_exp.clone()))),
-                                    Box::new(smtlib::bits64(3, 2)),
-                                );
-                                let vs_enabled = Exp::Eq(
-                                    Box::new(Exp::Extract(10, 9, Box::new(mstatus_exp))),
-                                    Box::new(smtlib::bits64(3, 2)),
-                                );
-                                let preferred = Exp::And(Box::new(fs_enabled), Box::new(vs_enabled));
-                                match solver.check_sat_with(&preferred, SourceLoc::unknown()) {
-                                    isla_lib::smt::SmtResult::Sat => solver.assert(preferred),
-                                    isla_lib::smt::SmtResult::Unsat | isla_lib::smt::SmtResult::Unproven(_) => (),
-                                    isla_lib::smt::SmtResult::Error(error) => {
-                                        let error = ExecError::Smt(error);
-                                        trace_diagnostics =
-                                            error_recorder.record_error_diagnostic(&error, frame, shared_state);
-                                        submit_trace(frame, &mut trace_diagnostics);
-                                        return;
-                                    }
-                                }
+                                    Ok(())
+                                });
+                            if let Err(error) = preference {
+                                trace_diagnostics = error_recorder.record_error_diagnostic(&error, frame, shared_state);
+                                submit_trace(frame, &mut trace_diagnostics);
+                                return;
                             }
                             let concrete_ret_val_str;
                             let mut requested_instruction = String::new();
@@ -2598,12 +2533,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                             let mut test_ins = String::new();
                             let mut test_ins_encdec = String::new();
                             let mut isa_state: BTreeMap<String, String> = BTreeMap::new();
-                            if matches!(
-                                ret_val,
-                                Val::Ctor(ctor, _)
-                                    if zencode::decode(shared_state.symtab.to_str_demangled(*ctor))
-                                        == "Illegal_Instruction"
-                            ) {
+                            if illegal_instruction {
                                 // 未被这条非法路径约束的有限域字段（典型是提前返回 Illegal 的路径上的
                                 // funct6）先按路径签名挑一个代表值钉住，否则所有这类用例都会被标注
                                 // 成同一条子指令，寄存器号等位向量字段也会反复取 Z3 默认值。
@@ -2902,12 +2832,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                                             match asm_encdec_opt {
                                                 Some(encdec) => test_ins_encdec = encdec,
                                                 None => {
-                                                    if matches!(
-                                                        ret_val,
-                                                        Val::Ctor(ctor, _)
-                                                            if zencode::decode(shared_state.symtab.to_str_demangled(*ctor))
-                                                                == "Illegal_Instruction"
-                                                    ) {
+                                                    if illegal_instruction {
                                                         submit_trace(frame, &mut trace_diagnostics);
                                                     } else {
                                                         let error = ExecError::Unreachable(
@@ -3196,7 +3121,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         .collect();
     loop {
         isla_lib::executor::start_multi(num_threads, timeout, tasks, shared_state, result.clone(), collector);
-        let next = std::mem::take(&mut *continuations.lock().expect("ExecuteAs 续执行队列 mutex poisoned"));
+        let next = std::mem::take(&mut *continuations.lock().expect("续执行队列锁已损坏"));
         if next.is_empty() {
             break;
         }
@@ -4083,6 +4008,7 @@ mod tests {
         Assertion,
         PartialAssembly,
         ExecuteAs,
+        RenamedContinuation,
         MergeExecuteAs,
         EntryGuard,
         ContradictoryPrestate,
@@ -4128,10 +4054,34 @@ mod tests {
         use super::super::target::PreStateCtx;
         struct EncodingTarget {
             pre_state: PreStateCtx<B64>,
+            renamed: Option<(Name, Name)>,
         }
         impl Target<B64> for EncodingTarget {
             fn arch_name(&self) -> &'static str {
-                "riscv"
+                if self.renamed.is_some() {
+                    "fixture"
+                } else {
+                    "riscv"
+                }
+            }
+            fn execution_function(&self, symtab: &Symtab) -> Option<Name> {
+                match self.renamed {
+                    Some((entry, _)) => Some(entry),
+                    None => super::super::target::riscv::execution::entry(symtab),
+                }
+            }
+            fn execution_continuation<'a>(
+                &self,
+                result: &'a Val<B64>,
+                symtab: &Symtab,
+            ) -> Option<(Name, &'a Val<B64>)> {
+                let Some((entry, resume)) = self.renamed else {
+                    return super::super::target::riscv::execution::continuation(result, symtab);
+                };
+                match result {
+                    Val::Ctor(ctor, payload) if *ctor == resume => Some((entry, payload)),
+                    _ => None,
+                }
             }
             fn xlen_name(&self) -> &'static str {
                 "rv64"
@@ -4140,7 +4090,20 @@ mod tests {
                 "64"
             }
             fn reg_list(&self) -> Vec<String> {
-                vec!["mstatus".to_string()]
+                vec![if self.renamed.is_some() { "device_status" } else { "mstatus" }.to_string()]
+            }
+            fn witness_preference(&self, instruction: &str, symtab: &Symtab) -> Result<Option<Exp<Sym>>, ExecError> {
+                if self.renamed.is_none() {
+                    return Ok(None);
+                }
+                assert!(instruction.starts_with("zENCODING_GUARD_"));
+                let Some(Val::Symbolic(status)) = self.pre_state.get_from_str("device_status", symtab) else {
+                    panic!("测试寄存器必须有符号初态");
+                };
+                Ok(Some(Exp::Eq(
+                    Box::new(Exp::Extract(3, 0, Box::new(Exp::Var(*status)))),
+                    Box::new(smtlib::bits64(5, 4)),
+                )))
             }
             fn pre_state(&self) -> &PreStateCtx<B64> {
                 &self.pre_state
@@ -4162,14 +4125,17 @@ mod tests {
             if store { "zSTORE".to_string() } else { format!("zENCODING_GUARD_{}_{}", std::process::id(), mode as u8) };
         let requested = symtab.intern(&clause);
         let retire = symtab.intern("zRetire_Success");
-        let execute_as = symtab.intern("zExecuteAs");
+        let renamed = matches!(mode, EncodingFixture::RenamedContinuation);
+        let execute_as = symtab.intern(if renamed { "zResumeWith" } else { "zExecuteAs" });
         let payload = symtab.intern("zENCODING_PAYLOAD");
-        let execute = symtab.intern("zexecute");
+        let execute = symtab.intern(if renamed { "zdispatch_instruction" } else { "zexecute" });
         let assembly = symtab.intern("zassembly_forwards");
         let normal = symtab.intern("zencdec_forwards");
         let compressed = symtab.intern("zencdec_compressed_forwards");
         let argument = symtab.intern("zargument");
-        let mstatus = symtab.intern("zmstatus");
+        let register = if renamed { "device_status" } else { "mstatus" };
+        let model_register = zencode::encode(register);
+        let mstatus = symtab.intern(&model_register);
         let bit = symtab.intern("zbit");
         let condition = symtab.intern("zcondition");
         let model_error = symtab.intern("zModelError");
@@ -4291,7 +4257,10 @@ mod tests {
             Instr::Call(Loc::Id(RETURN), false, retire, vec![isla_lib::ir::Exp::Id(mstatus)], source),
             Instr::End,
         ];
-        if matches!(mode, EncodingFixture::ExecuteAs | EncodingFixture::MergeExecuteAs) {
+        if matches!(
+            mode,
+            EncodingFixture::ExecuteAs | EncodingFixture::RenamedContinuation | EncodingFixture::MergeExecuteAs
+        ) {
             // 原请求先写 bit63，再交给载荷写 bit62。若从初态重启，第一笔写会丢失。
             execute_body = vec![
                 Instr::Jump(isla_lib::ir::Exp::Kind(requested, Box::new(isla_lib::ir::Exp::Id(argument))), 6, source),
@@ -4490,7 +4459,8 @@ mod tests {
         if let Some(expression) = expression {
             shared.initial_constraints.push(isla_lib::smt_parser::ExpParser::new().parse(expression).unwrap());
         }
-        let mut target = EncodingTarget { pre_state: PreStateCtx::new() };
+        let mut target =
+            EncodingTarget { pre_state: PreStateCtx::new(), renamed: renamed.then_some((execute, execute_as)) };
         let reporter = TimeoutReporter::new(TimeoutReportConfig {
             output: TimeoutSmtOutput::new(false, false, true),
             directory: PathBuf::new(),
@@ -4671,6 +4641,7 @@ mod tests {
                     | EncodingFixture::EntryGuard
                     | EncodingFixture::PartialAssembly
                     | EncodingFixture::ExecuteAs
+                    | EncodingFixture::RenamedContinuation
                     | EncodingFixture::MergeExecuteAs
             ) {
                 1
@@ -4689,13 +4660,19 @@ mod tests {
                 );
             }
             let bits = |field| {
-                let text = case[field]["mstatus"].as_str().unwrap();
+                let text = case[field][register].as_str().unwrap();
                 u64::from_str_radix(&text.split_once("'h").unwrap().1.replace('_', ""), 16).unwrap()
             };
             let pre = bits("isa-state-complete");
             let post = bits("isa-state-post");
+            if renamed {
+                assert_eq!(pre & 0xf, 5);
+            }
             let written_bits = (1 << 63)
-                | if matches!(mode, EncodingFixture::ExecuteAs | EncodingFixture::MergeExecuteAs) {
+                | if matches!(
+                    mode,
+                    EncodingFixture::ExecuteAs | EncodingFixture::RenamedContinuation | EncodingFixture::MergeExecuteAs
+                ) {
                     1 << 62
                 } else {
                     0
@@ -4786,6 +4763,11 @@ mod tests {
     }
 
     #[test]
+    fn collector_executes_renamed_continuation_without_resetting_state() {
+        check_encoding_fixture(EncodingFixture::RenamedContinuation);
+    }
+
+    #[test]
     fn collector_finds_encodable_alternative_pre_state() {
         check_encoding_fixture(EncodingFixture::Guard);
     }
@@ -4820,6 +4802,9 @@ mod tests {
             pre_state: PreStateCtx<B129>,
         }
         impl Target<B129> for VectorTarget {
+            fn execution_function(&self, symtab: &Symtab) -> Option<Name> {
+                super::super::target::riscv::execution::entry(symtab)
+            }
             fn arch_name(&self) -> &'static str {
                 "riscv"
             }
@@ -4950,13 +4935,6 @@ mod tests {
     }
 
     #[test]
-    fn official_float_list_has_77_unique_clauses() {
-        let entries: Vec<_> = include_str!("official_float77.txt").lines().collect();
-        assert_eq!(entries.len(), 77);
-        assert_eq!(entries.iter().collect::<HashSet<_>>().len(), 77);
-    }
-
-    #[test]
     fn collector_preserves_constrained_fs_vs_and_encoding_output() {
         use super::super::target::{PreStateCtx, Target};
 
@@ -4966,6 +4944,12 @@ mod tests {
             expected: Option<B64>,
         }
         impl Target<B64> for ConstrainedTarget {
+            fn witness_preference(&self, instruction: &str, symtab: &Symtab) -> Result<Option<Exp<Sym>>, ExecError> {
+                super::super::target::riscv::execution::witness_preference(&self.pre_state, instruction, symtab)
+            }
+            fn execution_function(&self, symtab: &Symtab) -> Option<Name> {
+                super::super::target::riscv::execution::entry(symtab)
+            }
             fn arch_name(&self) -> &'static str {
                 "riscv"
             }
@@ -5605,7 +5589,7 @@ mod tests {
         assert!(should_collect_unfinished_path::<B64>(&Run::Suspended));
     }
 
-    // ===== memory-events 执行顺序、pre/post 内存物化、ExecuteAs 识别 =====
+    // ===== 访存事件执行顺序及前后态内存具体化 =====
 
     fn read_mem_event(address: u64, bytes: u32, value: u64) -> Event<B64> {
         Event::ReadMem {
@@ -5905,36 +5889,6 @@ mod tests {
         let mut model = Model::new(&solver);
         let value = Val::MixedBits(vec![BitsSegment::Concrete(B129::ones(80))]);
         assert_eq!(materialize_le_bytes(&value, &mut model).unwrap(), vec![0xff; 10]);
-    }
-
-    #[test]
-    fn execute_as_instruction_识别转换指令() {
-        let execute_as_text = zencode::encode("ExecuteAs");
-        let load_text = zencode::encode("LOAD");
-        let illegal_text = zencode::encode("Illegal_Instruction");
-        let mut symtab = Symtab::new();
-        let execute_as = symtab.intern(&execute_as_text);
-        let load = symtab.intern(&load_text);
-        let illegal = symtab.intern(&illegal_text);
-        let shared_state: SharedState<B64> = SharedState::empty(symtab);
-
-        let ret = Val::Ctor(execute_as, Box::new(Val::Ctor(load, Box::new(Val::Unit))));
-        assert!(matches!(execute_as_instruction(&ret, &shared_state), Some(Val::Ctor(name, _)) if *name == load));
-
-        let illegal_ret = Val::Ctor(illegal, Box::new(Val::Unit));
-        assert!(execute_as_instruction(&illegal_ret, &shared_state).is_none(), "其它 ExecutionResult 不触发续执行");
-        assert!(execute_as_instruction(&Val::Unit, &shared_state).is_none(), "非构造子返回值不触发续执行");
-    }
-
-    #[test]
-    #[should_panic(expected = "ExecuteAs 载荷")]
-    fn execute_as_instruction_载荷不是指令构造子时panic() {
-        let execute_as_text = zencode::encode("ExecuteAs");
-        let mut symtab = Symtab::new();
-        let execute_as = symtab.intern(&execute_as_text);
-        let shared_state: SharedState<B64> = SharedState::empty(symtab);
-
-        let _ = execute_as_instruction(&Val::Ctor(execute_as, Box::new(Val::Unit)), &shared_state);
     }
 
     #[test]

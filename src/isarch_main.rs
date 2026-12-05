@@ -767,18 +767,12 @@ fn isla_main() -> i32 {
     let assertion_mode = AssertionMode::Optimistic;
     let use_model_reg_init = !matches.opt_present("no-model-reg-init");
 
-    let pmp_symbolic = isa_config.pmp.as_ref().map(|pmp| pmp.symbolic).unwrap_or(false);
-
-    if let Some(pmp_config) = &isa_config.pmp {
-        if !pmp_config.symbolic {
-            RV64::default()
-                .apply_pmp_rules_to_config(pmp_config, &symtab, &type_info, &mut isa_config.default_registers)
-                .unwrap();
-        }
-    }
-
     // RISC-V target 解释平台配置并准备具体默认值，CLI 不解释 PMA 字段。
     let mut model_target = RV64::default();
+    if let Err(error) = model_target.validate_initial_state(&isa_config.initial_state) {
+        eprintln!("{error}");
+        return 1;
+    }
     if let Err(error) =
         model_target.configure_model(&merged_config, &symtab, &type_info, &mut isa_config.default_registers)
     {
@@ -953,7 +947,8 @@ fn isla_main() -> i32 {
                 32 => {
                     panic!("RV32 solve-state 暂不支持");
                     let mut target = RV32::default();
-                    target.pmp_symbolic = pmp_symbolic;
+                    target.pmp_symbolic = model_target.pmp_symbolic;
+                    target.platform = model_target.platform;
                     target.symbolic_csrs = isa_config.symbolic_registers.clone();
                     let initial_memory = Some(
                         isla::isarch::memory_builder::MemoryBuilder::from_config(&target, &isa_config)
@@ -986,7 +981,6 @@ fn isla_main() -> i32 {
                 64 => {
                     let mut target = model_target;
                     target.initial_state = isa_config.initial_state.clone();
-                    target.pmp_symbolic = pmp_symbolic;
                     target.symbolic_csrs = isa_config.symbolic_registers.clone();
                     let initial_memory = Some(
                         isla::isarch::memory_builder::MemoryBuilder::from_config(&target, &isa_config)

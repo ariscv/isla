@@ -108,7 +108,7 @@ impl<B: BV> Solver<'_, B> {
     }
 
     /// 沿零扩展及表达式定义计算无符号上界，不发出求解查询。
-    pub(crate) fn structural_unsigned_upper(&self, sym: Sym) -> Option<u128> {
+    pub fn structural_unsigned_upper(&self, sym: Sym) -> Option<u128> {
         let value = self.translate_exp(&Exp::Var(sym));
         unsafe { bitvector_range(self.ctx, value.z3_ast) }.map(|range| range.unsigned_upper)
     }

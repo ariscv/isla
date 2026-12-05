@@ -264,6 +264,11 @@ pub fn initialize_architecture<'ir, B: BV>(
     );
 
     shared_state.primop_names = primop_names;
+    for (name, definition) in &isa_config.model_primops {
+        let prior =
+            shared_state.model_primops.insert(definition.implementation as usize, (name.as_str().into(), *definition));
+        assert!(prior.is_none(), "模型原语 {name} 重复注册了同一个实现");
+    }
     shared_state.initial_constraints = isa_config.initial_constraints.clone();
     shared_state.untraced_registers = isa_config.untraced_registers.clone();
 
@@ -430,41 +435,6 @@ fn zmultiply(zlow, za, zb) {
             run_configured_bits(model, replacement, "zmultiply", &[Val::Bool(false), bits(255), bits(2)]),
             bits(15)
         );
-    }
-
-    #[test]
-    fn configured_function_replacement_builds_source_mask() {
-        let model = r#"
-            register zPC : %i64
-            val zmask = "isla_init_mask" : (%i, %i, %i, %i, %bv) -> %bv
-            val zsource : (%i, %i, %i, %i, %bv) -> %bv
-            fn zsource(zn, zstart, zend, zreal, zvm) {
-                return = 0x00;
-                end;
-            }
-        "#;
-        let replacement = r#"
-[function_replacements]
-source = """
-fn zsource(zn, zstart, zend, zreal, zvm) {
-    return = zmask(zn, zstart, zend, zreal, zvm);
-    end;
-}
-"""
-"#;
-        for (start, end, real, mask, expected) in
-            [(1, 4, 4, 0xff, 0x0e), (0, 3, 8, 0x55, 0x05), (3, 7, 8, 0x55, 0x50), (0, -1, 8, 0xff, 0x00)]
-        {
-            assert_eq!(
-                run_configured_bits(
-                    model,
-                    replacement,
-                    "zsource",
-                    &[Val::I128(8), Val::I128(start), Val::I128(end), Val::I128(real), bits(mask)],
-                ),
-                bits(expected)
-            );
-        }
     }
 
     fn bits(value: u64) -> Val<B64> {

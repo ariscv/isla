@@ -6,6 +6,7 @@
 # 并关闭 CLINT（被 mmio_hole 包住，区域不允许重叠）
 
 pc = "PC"
+model_primops = ["riscv_vector"]
 
 zero_announce_exit = true
 

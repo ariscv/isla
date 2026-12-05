@@ -32,7 +32,7 @@ pub(super) fn literal(exp: &Exp<Sym>) -> Option<(Sym, bool)> {
     }
 }
 impl<B: BV> Solver<'_, B> {
-    pub(crate) fn region_queries_deferred(&self) -> bool {
+    pub fn region_queries_deferred(&self) -> bool {
         self.deferred_region_queries
     }
 

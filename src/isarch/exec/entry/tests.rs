@@ -915,7 +915,6 @@ fn a_region_with_two_entry_boundaries_keeps_the_original_joins_and_signatures() 
 fn frozen_rv64_entry_groups() {
     use crate::isarch::target::{Target, RV64};
     use isla_lib::bitvector::b129::B129;
-    use isla_lib::config::ISAConfig;
     use isla_lib::init::{initialize_architecture, Initialized};
     use isla_lib::ir::AssertionMode;
     use sha2::{Digest, Sha256};
@@ -927,19 +926,23 @@ fn frozen_rv64_entry_groups() {
     let mut arch =
         isla_lib::ir_parser::IrParser::new().parse(&mut symtab, isla_lib::ir_lexer::new_ir_lexer(&ir)).unwrap();
     let types = IRTypeInfo::new(&arch);
-    let loaded =
-        ISAConfig::<B129>::from_file_with_merged(&mut Sha256::new(), frozen.join("load.toml"), None, &symtab, &types)
-            .unwrap();
+    let mut frozen_config: toml::Value = std::fs::read_to_string(frozen.join("load.toml")).unwrap().parse().unwrap();
+    // 冻结配置早于统一区域事务，测试副本移除已废止的局部提交选项。
+    frozen_config["execution_limits"]["path_merge"].as_table_mut().unwrap().remove("partial_commit_state_effect");
+    let file = std::env::temp_dir().join(format!("isla-frozen-rv64-entry-{}.toml", std::process::id()));
+    std::fs::write(&file, frozen_config.to_string()).unwrap();
+    let loaded = crate::model_config::load::<B129>(&mut Sha256::new(), &file, None, &symtab, &types, &arch);
+    std::fs::remove_file(file).unwrap();
+    let loaded = loaded.unwrap();
     let mut config = loaded.isa;
     let mut target = RV64::default();
     target.configure_model(&loaded.merged, &symtab, &types, &mut config.default_registers).unwrap();
     target.initial_state = config.initial_state.clone();
-    target.pmp_symbolic = config.pmp.as_ref().is_some_and(|pmp| pmp.symbolic);
     target.symbolic_csrs = config.symbolic_registers.clone();
     isla_lib::ir::assertions_to_jumps(&mut arch);
     let Initialized { regs, lets, shared_state } =
         initialize_architecture(&mut arch, symtab, types, &config, AssertionMode::Optimistic, true);
-    let execute = shared_state.symtab.lookup("zexecute");
+    let execute = target.execution_function(&shared_state.symtab).expect("目标模型缺少执行入口");
     let task = TaskState::new().with_execution_limits(ExecutionLimits::for_symbolic_dag(
         config.execution_limits.as_ref(),
         &shared_state.symtab,

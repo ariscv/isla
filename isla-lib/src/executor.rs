@@ -1340,7 +1340,7 @@ fn run<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     let account = if path_account::enabled() {
         let at = Instant::now();
         frame.path_timing.start_active_at(at, crate::timing::thread_cpu_time());
-        Some(path_account::TaskScope::start(frame.path_account.as_deref(), at, &shared_state.symtab))
+        Some(path_account::TaskScope::start(frame.path_account.as_deref(), at))
     } else {
         frame.path_timing.start_active();
         None
@@ -1834,7 +1834,8 @@ fn run_special_primop<'ir, B: BV>(
             for (_, value) in &mut symbolics {
                 concrete_values::resolve(value, &frame.local_state.concrete_choices, solver, info)?;
             }
-            let result = ite_phi(&symbolics[0], &symbolics[1..], solver, info)?;
+            let (first, rest) = symbolics.split_first().expect("执行 φ 节点时必须有到达当前块的入边");
+            let result = ite_phi(first, rest, solver, info)?;
             assign(tid, loc, result, cost::make_mut(&mut frame.local_state), shared_state, solver, info)?
         }
         frame.pc += 1
@@ -2681,7 +2682,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             }
             restore_entry_tasks(frame, solver, fork_sink, task_id, task_fraction, task_state, stop_conditions);
         }
-        path_account::step(frame.function_name, frame.pc);
+        path_account::step();
 
         if last_z3_reset.elapsed() > Duration::from_millis(500) {
             //let mut vars = HashSet::default();
@@ -3144,9 +3145,6 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     }
                 }
                 let source = frame.pc;
-                if *target < source {
-                    path_account::back_edge(frame.function_name);
-                }
                 frame.pc = *target;
                 if *target < source && region_merge::loop_control::abbreviate_back_edge(frame, solver) {
                     return Ok(Run::Suspended);
@@ -3425,7 +3423,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 let value = match merge_record::evaluate_primop(
                     frame,
                     solver,
-                    if merge_record::enabled() { primop::variadic_effect(*f) } else { None },
+                    if merge_record::enabled() { shared_state.variadic_effect(*f) } else { None },
                     |solver, frame| f(args.clone(), solver, frame, *info),
                 ) {
                     Ok(value) => value,
@@ -9705,53 +9703,6 @@ mod tests {
         }
 
         #[test]
-        fn read_vreg_retries_merged_vrid() {
-            for enabled in [false, true] {
-                let branch = test_name(400);
-                let data = test_name(401);
-                let vrid = test_name(402);
-                let mut args = vec![Exp::I128(1), Exp::I128(8), Exp::Id(vrid)];
-                args.extend((0..8).map(|_| Exp::Bits(B64::zeros(64))));
-                let results = run_all_with_bindings(
-                    vec![
-                        Instr::Decl(branch, Ty::Bool, info()),
-                        Instr::Decl(data, Ty::Bits(8), info()),
-                        Instr::Decl(vrid, Ty::I128, info()),
-                        Instr::Jump(Exp::Id(branch), 6, info()),
-                        Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(0, 8)), info()),
-                        Instr::Goto(7),
-                        Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(1, 8)), info()),
-                        Instr::PrimopUnary(
-                            Loc::Id(vrid),
-                            primop::unary_primops()["sail_unsigned"],
-                            Exp::Id(data),
-                            info(),
-                        ),
-                        Instr::PrimopVariadic(
-                            Loc::Id(RETURN),
-                            primop::variadic_primops()["isla_read_vreg"],
-                            args,
-                            info(),
-                        ),
-                        Instr::End,
-                    ],
-                    retry_test_limits(enabled),
-                    empty_shared_state(),
-                    RegisterBindings::new(),
-                    HashMap::default(),
-                );
-                for result in &results {
-                    match result {
-                        Ok(Run::Finished(value)) => eprintln!("向量寄存器编号：合并={enabled}，完成={value:?}"),
-                        Err(error) => eprintln!("向量寄存器编号：合并={enabled}，错误={error:?}"),
-                        _ => panic!("异常结果"),
-                    }
-                }
-                assert_eq!(results.iter().filter(|r| matches!(r, Ok(Run::Finished(_)))).count(), 2);
-            }
-        }
-
-        #[test]
         fn string_of_bits_keeps_129_bit_candidates() {
             use crate::bitvector::b129::B129;
             let branch = test_name(400);
@@ -10000,49 +9951,6 @@ mod tests {
             }
         }
 
-        #[test]
-        fn pack_vreg_symbolic_sew_preserves_legal_paths() {
-            for enabled in [false, true] {
-                let branch = test_name(330);
-                let data = test_name(331);
-                let sew = test_name(332);
-                let vector = test_name(333);
-                let mut lets = HashMap::default();
-                lets.insert(vector, UVal::Init(Val::Vector(vec![])));
-                let results = run_all_with_bindings(
-                    vec![
-                        Instr::Decl(branch, Ty::Bool, info()),
-                        Instr::Decl(data, Ty::Bits(8), info()),
-                        Instr::Decl(sew, Ty::I128, info()),
-                        Instr::Jump(Exp::Id(branch), 6, info()),
-                        Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(8, 8)), info()),
-                        Instr::Goto(7),
-                        Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(16, 8)), info()),
-                        Instr::PrimopUnary(
-                            Loc::Id(sew),
-                            primop::unary_primops()["sail_unsigned"],
-                            Exp::Id(data),
-                            info(),
-                        ),
-                        Instr::PrimopVariadic(
-                            Loc::Id(data),
-                            primop::variadic_primops()["isla_pack_vreg"],
-                            vec![Exp::Id(sew), Exp::I128(64), Exp::Id(vector)],
-                            info(),
-                        ),
-                        Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
-                        Instr::End,
-                    ],
-                    retry_test_limits(enabled),
-                    empty_shared_state(),
-                    RegisterBindings::new(),
-                    lets,
-                );
-                assert_eq!(results.len(), 2);
-                assert!(results.iter().all(|r| matches!(r, Ok(Run::Finished(Val::Unit)))));
-            }
-        }
-
         fn check_concrete_register_observer(observer: &str) {
             for enabled in [false, true] {
                 let mut shared = empty_shared_state();
@@ -10193,56 +10101,6 @@ mod tests {
                     results.iter().all(|r| matches!(r, Ok(Run::Finished(Val::Bool(true))))),
                     "负整数超出最高位的切片必须符号扩展"
                 );
-            }
-        }
-
-        #[test]
-        fn read_vreg_symbolic_sew_preserves_legal_paths() {
-            for enabled in [false, true] {
-                let branch = test_name(320);
-                let data = test_name(321);
-                let sew = test_name(322);
-                let vector = test_name(323);
-                let mut args = vec![Exp::I128(1), Exp::Id(sew), Exp::I128(0)];
-                args.extend((0..8).map(|_| Exp::Bits(B64::zeros(64))));
-                let results = run_all_with_bindings(
-                    vec![
-                        Instr::Decl(branch, Ty::Bool, info()),
-                        Instr::Decl(data, Ty::Bits(8), info()),
-                        Instr::Decl(sew, Ty::I128, info()),
-                        Instr::Decl(vector, Ty::Vector(Box::new(Ty::AnyBits)), info()),
-                        Instr::Jump(Exp::Id(branch), 7, info()),
-                        Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(8, 8)), info()),
-                        Instr::Goto(8),
-                        Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(16, 8)), info()),
-                        Instr::PrimopUnary(
-                            Loc::Id(sew),
-                            primop::unary_primops()["sail_unsigned"],
-                            Exp::Id(data),
-                            info(),
-                        ),
-                        Instr::PrimopVariadic(
-                            Loc::Id(vector),
-                            primop::variadic_primops()["isla_read_vreg"],
-                            args,
-                            info(),
-                        ),
-                        Instr::Copy(Loc::Id(RETURN), Exp::Unit, info()),
-                        Instr::End,
-                    ],
-                    retry_test_limits(enabled),
-                    empty_shared_state(),
-                    RegisterBindings::new(),
-                    HashMap::default(),
-                );
-                for r in &results {
-                    match r {
-                        Ok(Run::Finished(v)) => eprintln!("符号SEW：合并={enabled}，返回={v:?}"),
-                        Err(e) => eprintln!("符号SEW：合并={enabled}，错误={e:?}"),
-                        _ => panic!("异常结果"),
-                    }
-                }
-                assert_eq!(results.iter().filter(|r| matches!(r, Ok(Run::Finished(_)))).count(), 2);
             }
         }
 
@@ -10720,129 +10578,6 @@ mod tests {
                 eprintln!("合并={enabled}，正常路径={finished}");
                 assert_eq!(finished, 2, "必须保留两条合法的向量长度路径");
                 assert_eq!(results.len(), 2);
-            }
-        }
-
-        #[test]
-        fn read_vreg_length_after_merge() {
-            for enabled in [false, true] {
-                let branch = test_name(310);
-                let data = test_name(311);
-                let length = test_name(312);
-                let vector = test_name(313);
-                let unary = primop::unary_primops::<B64>();
-                let variadic = primop::variadic_primops::<B64>();
-                let mut args = vec![Exp::Id(length), Exp::I128(32), Exp::I128(0)];
-                args.extend((0..8).map(|_| Exp::Bits(B64::new(0, 64))));
-                let results = run_all_with_bindings(
-                    vec![
-                        Instr::Decl(branch, Ty::Bool, info()),
-                        Instr::Decl(data, Ty::Bits(8), info()),
-                        Instr::Decl(length, Ty::I128, info()),
-                        Instr::Decl(vector, Ty::Vector(Box::new(Ty::Bits(32))), info()),
-                        Instr::Jump(Exp::Id(branch), 7, info()),
-                        Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(1, 8)), info()),
-                        Instr::Goto(8),
-                        Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(2, 8)), info()),
-                        Instr::PrimopUnary(Loc::Id(length), unary["sail_unsigned"], Exp::Id(data), info()),
-                        Instr::PrimopVariadic(Loc::Id(vector), variadic["isla_read_vreg"], args, info()),
-                        Instr::PrimopUnary(Loc::Id(RETURN), unary["length"], Exp::Id(vector), info()),
-                        Instr::End,
-                    ],
-                    ExecutionLimits::default().with_path_merging(enabled),
-                    empty_shared_state(),
-                    RegisterBindings::new(),
-                    HashMap::default(),
-                );
-                let mut lengths = Vec::new();
-                for result in results {
-                    match result {
-                        Ok(Run::Finished(Val::I128(n))) => lengths.push(n),
-                        Err(error) => panic!("执行失败：{error:?}"),
-                        _ => panic!("执行结果异常"),
-                    }
-                }
-                lengths.sort_unstable();
-                assert_eq!(lengths, vec![1, 2], "必须保留两个真实的候选长度");
-                eprintln!("合并={enabled}，读取的向量长度={lengths:?}");
-                assert!(lengths.iter().all(|n| [1, 2].contains(n)), "不能把动态长度替换为物理容量");
-            }
-        }
-
-        #[test]
-        fn mask_width_after_merge() {
-            crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-            for enabled in [false, true] {
-                let branch = test_name(310);
-                let data = test_name(311);
-                let length = test_name(312);
-                let mask = test_name(313);
-                let unary = primop::unary_primops::<B64>();
-                let variadic = primop::variadic_primops::<B64>();
-                let source = info();
-                let instructions = [
-                    Instr::Goto(1),
-                    Instr::Decl(data, Ty::Bits(8), info()),
-                    Instr::Decl(length, Ty::I128, info()),
-                    Instr::Decl(mask, Ty::AnyBits, info()),
-                    Instr::Jump(Exp::Id(branch), 7, info()),
-                    Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(1, 8)), info()),
-                    Instr::Goto(8),
-                    Instr::Copy(Loc::Id(data), Exp::Bits(B64::new(2, 8)), info()),
-                    Instr::PrimopUnary(Loc::Id(length), unary["sail_unsigned"], Exp::Id(data), info()),
-                    Instr::PrimopVariadic(
-                        Loc::Id(mask),
-                        variadic["isla_mask_from_low_bits"],
-                        vec![
-                            Exp::Id(length),
-                            Exp::Bits(B64::BIT_ZERO),
-                            Exp::Bits(B64::BIT_ZERO),
-                            Exp::Bits(B64::new(3, 8)),
-                        ],
-                        source,
-                    ),
-                    Instr::PrimopUnary(Loc::Id(RETURN), unary["length"], Exp::Id(mask), source),
-                    Instr::End,
-                ];
-                let context = Context::new(Config::new());
-                let mut solver = Solver::new(&context);
-                let condition = solver.declare_const(smtlib::Ty::Bool, source);
-                let mut frame = LocalFrame::new(TOP_LEVEL_LET, &[], &Ty::I128, None, &instructions);
-                // 使用同一个布尔输入核对返回位宽的完整关系。
-                frame.vars_mut().insert(branch, UVal::Init(Val::Symbolic(condition)));
-                let state =
-                    TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled));
-                let coverage = Mutex::new(Vec::new());
-                start_single(
-                    frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
-                    &empty_shared_state(),
-                    &coverage,
-                    &move |_, _, result, _, mut solver, coverage| {
-                        let Ok((Run::Finished(value), _)) = result else { panic!("夹具须正常返回") };
-                        let actual = smt_value(&value, source).unwrap();
-                        let expected = smtlib::Exp::Ite(
-                            Box::new(smtlib::Exp::Var(condition)),
-                            Box::new(crate::primop_util::smt_i128(2)),
-                            Box::new(crate::primop_util::smt_i128(1)),
-                        );
-                        assert_eq!(
-                            solver.check_sat_with(&smtlib::Exp::Neq(Box::new(actual), Box::new(expected)), source),
-                            SmtResult::Unsat,
-                        );
-                        for direction in [false, true] {
-                            let guard = smtlib::Exp::Eq(
-                                Box::new(smtlib::Exp::Var(condition)),
-                                Box::new(smtlib::Exp::Bool(direction)),
-                            );
-                            if solver.check_sat_with(&guard, source).is_sat().unwrap() {
-                                coverage.lock().unwrap().push(direction);
-                            }
-                        }
-                    },
-                );
-                let mut coverage = coverage.into_inner().unwrap();
-                coverage.sort_unstable();
-                assert_eq!(coverage, [false, true]);
             }
         }
 
@@ -13563,6 +13298,83 @@ fn zcaller(za, zb) {
         Tool { executable: None, options: Vec::new() }
     }
 
+    #[test]
+    fn initialized_model_primop_uses_declared_name_effect_and_retry_operands() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        fn choose(
+            args: Vec<Val<B64>>,
+            solver: &mut Solver<B64>,
+            frame: &mut LocalFrame<B64>,
+            info: SourceLoc,
+        ) -> Result<Val<B64>, ExecError> {
+            let _ = frame;
+            match primop::concretize_proven_i128(args[1].clone(), solver, info)? {
+                Val::I128(8) => Ok(Val::Bits(B64::new(0x35, 8))),
+                Val::I128(16) => Ok(Val::Bits(B64::new(0x2a, 8))),
+                Val::Symbolic(_) => Err(ExecError::SymbolicLength("custom_choice", info)),
+                value => panic!("意外的选择值 {value:?}"),
+            }
+        }
+        let mut symtab = Symtab::new();
+        let entry = symtab.intern("zentry");
+        let ext = symtab.intern("zchoose");
+        let branch = symtab.intern("zbranch");
+        let value = symtab.intern("zvalue");
+        let mut defs = vec![
+            crate::ir::Def::Extern(ext, false, "custom_choice".into(), vec![Ty::Bool, Ty::I128], Ty::Bits(8)),
+            crate::ir::Def::Val(entry, vec![], Ty::Bits(8)),
+            crate::ir::Def::Fn(
+                entry,
+                vec![],
+                vec![
+                    Instr::Decl(branch, Ty::Bool, info()),
+                    Instr::Decl(value, Ty::I128, info()),
+                    Instr::Jump(Exp::Id(branch), 5, info()),
+                    Instr::Copy(Loc::Id(value), Exp::I128(8), info()),
+                    Instr::Goto(6),
+                    Instr::Copy(Loc::Id(value), Exp::I128(16), info()),
+                    Instr::Call(Loc::Id(RETURN), false, ext, vec![Exp::Bool(true), Exp::Id(value)], info()),
+                    Instr::End,
+                ],
+            ),
+        ];
+        assert!(!primop::variadic_primops::<B64>().contains_key("custom_choice"));
+        let mut config = empty_isa_config();
+        config.model_primops.insert(
+            "custom_choice".into(),
+            primop::ModelPrimop { implementation: choose, effect: primop::Effect::Pure, retry_operands: &[1] },
+        );
+        let type_info = IRTypeInfo::new(&defs);
+        let arch = crate::init::initialize_architecture(
+            &mut defs,
+            symtab,
+            type_info,
+            &config,
+            crate::ir::AssertionMode::Optimistic,
+            false,
+        );
+        assert_eq!(arch.shared_state.variadic_effect(choose), Some(primop::Effect::Pure));
+        let (_, _, body) = &arch.shared_state.functions[&entry];
+        assert!(matches!(body[6], Instr::PrimopVariadic(..)));
+        for merge in [false, true] {
+            let mut results = run_all_with_shared_bindings(
+                body.to_vec(),
+                retry_test_limits(merge),
+                &arch.shared_state,
+                arch.regs.clone(),
+                arch.lets.clone(),
+            )
+            .into_iter()
+            .map(|outcome| match outcome.unwrap() {
+                Run::Finished(Val::Bits(bits)) => bits.lower_u64(),
+                _ => panic!("模型原语必须返回一字节结果"),
+            })
+            .collect::<Vec<_>>();
+            results.sort_unstable();
+            assert_eq!(results, [0x2a, 0x35]);
+        }
+    }
+
     fn empty_isa_config() -> ISAConfig<B64> {
         ISAConfig {
             pc: Name::from_u32(u32::MAX),
@@ -13601,12 +13413,12 @@ fn zcaller(za, zb) {
             trace_functions: HashSet::new(),
             translation_function: None,
             in_program_order: HashSet::new(),
+            system_register_write_events: HashSet::new(),
+            model_primops: HashMap::new(),
             default_sizeof: 0,
             zero_announce_exit: false,
             memory_regions: None,
             page_table_config: None,
-            pmp: None,
-            clint_enabled: None,
             execution_limits: None,
             initial_state: Vec::new(),
         }
