@@ -114,6 +114,15 @@ enum DomainUse {
     RegisterIndex(usize),
 }
 
+fn candidate_status<B: BV>(solver: &mut Solver<B>, guard: &smtlib::Exp<Sym>, info: SourceLoc) -> Option<SmtResult> {
+    match solver.structural_bool(guard) {
+        Some(true) => Some(SmtResult::Sat),
+        Some(false) => Some(SmtResult::Unsat),
+        None if solver.region_queries_deferred() => None,
+        None => solver.check_candidate_sat_with(guard, info),
+    }
+}
+
 fn domain<B: BV>(
     value: &Val<B>,
     ty: &Ty<Name>,
@@ -188,21 +197,13 @@ fn domain<B: BV>(
     let mut ordered: Vec<_> = candidates.into_iter().collect();
     ordered.sort_unstable_by(|(a, _), (b, _)| a.iter().rev().cmp(b.iter().rev()));
     for (_, candidate) in ordered {
-        let status = if known {
-            SmtResult::Sat
-        } else if solver.structural_bool(&candidate.guard) == Some(false) {
-            SmtResult::Unsat
-        } else if solver.region_queries_deferred() {
-            // 这些守卫穷尽当前域。保留未决候选，由外层区域出口认证各片的到达性。
-            SmtResult::Sat
-        } else {
-            solver.check_sat_with(&candidate.guard, info)
-        };
+        let status = if known { Some(SmtResult::Sat) } else { candidate_status(solver, &candidate.guard, info) };
+        // 未查询的候选保留原守卫，由区域的出口策略决定是否认证。
         match status {
-            SmtResult::Sat => feasible.push(candidate),
-            SmtResult::Unsat => (),
-            SmtResult::Error(SmtError::ProgramStopped) => return Err(ExecError::ProgramStopped),
-            SmtResult::Error(_) | SmtResult::Unproven(_) => return Ok(None),
+            None | Some(SmtResult::Sat) => feasible.push(candidate),
+            Some(SmtResult::Unsat) => (),
+            Some(SmtResult::Error(SmtError::ProgramStopped)) => return Err(ExecError::ProgramStopped),
+            Some(SmtResult::Error(_) | SmtResult::Unproven(_)) => return Ok(None),
         }
     }
     Ok((!feasible.is_empty()).then_some(feasible))
@@ -1156,16 +1157,10 @@ fn entry_domain<B: BV>(
                 }
                 let guard = and(prefix.guard.clone(), candidate.guard.clone());
                 if !values.is_empty() {
-                    let status = match solver.structural_bool(&guard) {
-                        Some(true) => SmtResult::Sat,
-                        Some(false) => SmtResult::Unsat,
-                        None if solver.region_queries_deferred() => SmtResult::Sat,
-                        None => solver.check_sat_with(&guard, info),
-                    };
-                    match status {
-                        SmtResult::Sat => (),
-                        SmtResult::Unsat => continue,
-                        SmtResult::Error(SmtError::ProgramStopped) => return Err(ExecError::ProgramStopped),
+                    match candidate_status(solver, &guard, info) {
+                        None | Some(SmtResult::Sat) => (),
+                        Some(SmtResult::Unsat) => continue,
+                        Some(SmtResult::Error(SmtError::ProgramStopped)) => return Err(ExecError::ProgramStopped),
                         _ => return Ok(None),
                     }
                 }

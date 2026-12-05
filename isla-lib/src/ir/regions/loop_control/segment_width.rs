@@ -27,9 +27,10 @@ impl<B: BV> FunctionRegions<B> {
         let analysis = self.analysis();
         let cfg = &analysis.full_cfg;
         let primitives = Primitives::new();
+        let excluded = analysis.address_taken.iter().chain(shared.registers.keys()).copied().collect();
         let mut slice = Slice {
             segment_arithmetic: Some(SegmentArithmetic::Caller),
-            ..Slice::new(&self.instrs, cfg, &primitives, &analysis.address_taken)
+            ..Slice::new(&self.instrs, cfg, &primitives, &excluded)
         };
         let Some(count) = slice.variable(entry, count_slot, &[]) else { return Vec::new() };
         let count_call = match &count {
@@ -44,8 +45,8 @@ impl<B: BV> FunctionRegions<B> {
         };
         let live = &analysis.future_reads[cfg.pcs[entry].index()];
         let width_input = |slice: &mut Slice<'_, B>, term: &Term, operand: Option<&Exp<Name>>| {
-            if let Term::Int(width) = term {
-                return Some(WidthInput::Constant(*width));
+            if let Some(width) = term.integer() {
+                return Some(WidthInput::Constant(width));
             }
             let name = match (term, operand) {
                 (Term::Input(name) | Term::Reaching(name, _, _), _) | (_, Some(Exp::Id(name))) => *name,
@@ -126,7 +127,7 @@ fn proves_segment_product<B: BV>(
         ) else {
             return false;
         };
-        if (n == Term::Int(1) && bytes == width) || (n == width && bytes == Term::Int(1)) {
+        if (n.integer() == Some(1) && bytes == width) || (n == width && bytes.integer() == Some(1)) {
             return true;
         }
         let divides = |q: &Term, d: &Term| {
@@ -158,6 +159,66 @@ fn proves_segment_product<B: BV>(
 mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
+
+    #[test]
+    fn segment_width_requires_the_same_captured_register_read() {
+        use crate::ir::Symtab;
+        let [reg, captured, count, width, producer, mutator, arg, result, structure, count_field, width_field] =
+            std::array::from_fn(|i| Name::from_u32(120 + i as u32));
+        let info = SourceLoc::unknown();
+        let ty = Ty::Struct(structure);
+        let producer_body = [
+            Instr::Copy(
+                Loc::Id(RETURN),
+                Exp::Struct(structure, vec![(count_field, Exp::I128(1)), (width_field, Exp::Id(arg))]),
+                info,
+            ),
+            Instr::End,
+        ];
+        let call = |out, function, args| Instr::Call(Loc::Id(out), false, function, args, info);
+        let project = |slot, field| Instr::Init(slot, Ty::I128, Exp::Field(Box::new(Exp::Id(result)), field), info);
+        let write_body = [Instr::Copy(Loc::Id(reg), Exp::I128(64), info), Instr::End];
+        let mut shared = SharedState::<B64>::empty(Symtab::new());
+        shared.registers.insert(reg, Ty::I128);
+        shared.functions.insert(producer, (vec![(arg, &Ty::I128)], &ty, &producer_body));
+        shared.functions.insert(mutator, (vec![], &Ty::Unit, &write_body));
+        let mut body = vec![
+            Instr::Init(captured, Ty::I128, Exp::Id(reg), info),
+            Instr::Decl(result, ty.clone(), info),
+            call(result, producer, vec![Exp::Id(captured)]),
+            project(count, count_field),
+            project(width, width_field),
+            Instr::Decl(arg, Ty::Unit, info),
+            call(arg, mutator, vec![]),
+            Instr::Copy(Loc::Id(captured), Exp::Id(reg), info),
+            Instr::Copy(Loc::Id(RETURN), Exp::Id(width), info),
+            Instr::End,
+        ];
+        let site = Site {
+            normal_exit: None,
+            head: 8,
+            comparison: 8,
+            latches: vec![],
+            source: Source::Local { pc: 8, slot: count },
+            info,
+            join: RegionPoint::FunctionExit,
+            entry_pure: false,
+            order_fields: None,
+            region: None,
+            ty: None,
+            reported: Default::default(),
+            order_supported: OnceLock::new(),
+            shared_prefix: OnceLock::new(),
+            segment_widths: OnceLock::new(),
+        };
+        let widths = |body: &[Instr<Name, B64>]| {
+            FunctionRegions::new(body, crate::ir::HAVE_EXCEPTION).find_segment_widths(&site, &shared)
+        };
+        assert!(widths(&body).is_empty(), "调用前后的寄存器读取不是同一次捕获");
+        body[7] = Instr::Goto(8);
+        assert!(matches!(widths(&body).as_slice(), [SegmentWidth { slot, input: WidthInput::Local(name), .. }]
+            if *slot == width && *name == captured));
+    }
 
     #[test]
     fn traces_quotient_with_count_from_two_branches() {

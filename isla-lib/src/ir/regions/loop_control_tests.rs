@@ -9,6 +9,51 @@ fn op(op: Op, args: Vec<Exp<Name>>) -> Exp<Name> {
 }
 
 #[test]
+fn constant_arithmetic_respects_ir_widths_and_conversions() {
+    let [wide, narrow, overflow, sum] = [100, 101, 102, 103].map(name);
+    let loc = SourceLoc::unknown();
+    let primitives = Primitives::<B64>::new();
+    let unary = |out, fun, exp| Instr::PrimopUnary(Loc::Id(out), primitives.unary[fun], exp, loc);
+    let body = [
+        unary(wide, "%i64->%i", Exp::Bits(B64::new(u64::MAX, 64))),
+        unary(narrow, "%i->%i64", Exp::I128(-7)),
+        unary(overflow, "%i->%i64", Exp::I128(i128::from(i64::MAX) + 1)),
+        Instr::PrimopBinary(Loc::Id(sum), primitives.binary["add_int"], Exp::I128(i128::MAX), Exp::I128(1), loc),
+        Instr::End,
+    ];
+    let cfg = RegionCfg::new(&body, RegionOptions::default());
+    let addresses = HashSet::new();
+    let mut slice = Slice::new(&body, &cfg, &primitives, &addresses);
+    assert_eq!(slice.exp(4, &op(Op::Add, vec![Exp::I64(i64::MAX), Exp::I64(1)]), &[]), Some(Term::I64(i64::MIN)));
+    assert_eq!(
+        slice.exp(4, &op(Op::Bvadd, vec![Exp::Bits(B64::new(3, 2)), Exp::Bits(B64::new(1, 2))]), &[]),
+        Some(Term::Bits(0, 2))
+    );
+    assert_eq!(slice.exp(4, &op(Op::Signed(64), vec![Exp::Bits(B64::new(7, 3))]), &[]), Some(Term::I64(-1)));
+    assert_eq!(slice.exp(4, &op(Op::Unsigned(64), vec![Exp::Bits(B64::new(u64::MAX, 64))]), &[]), Some(Term::I64(-1)));
+    assert_eq!(slice.variable(4, wide, &[]), Some(Term::Int(-1)));
+    assert_eq!(slice.variable(4, narrow, &[]), Some(Term::I64(-7)));
+    assert_eq!(slice.variable(4, overflow, &[]), None);
+    assert_eq!(slice.variable(4, sum, &[]), Some(Term::Int(i128::MIN)));
+}
+
+#[test]
+fn latch_search_keeps_pending_instructions_after_virtual_exit() {
+    let body: [Instr<Name, B64>; 2] = [Instr::Goto(1), Instr::End];
+    let mut cfg = RegionCfg::new(&body, RegionOptions::default());
+    // 虚拟出口先从待查栈弹出，真实后继仍然可达。
+    let first = cfg.graph.find_edge(cfg.pcs[0], cfg.pcs[1]).unwrap();
+    cfg.graph.remove_edge(first).unwrap();
+    cfg.graph.add_edge(cfg.pcs[0], cfg.exit, EdgeKind::AssertionFailure);
+    cfg.graph.add_edge(cfg.pcs[0], cfg.pcs[1], EdgeKind::Goto);
+    let primitives = Primitives::new();
+    let members = BTreeSet::from([0, 1]);
+    let addresses = HashSet::new();
+    let slice = Slice { members: &members, ..Slice::new(&body, &cfg, &primitives, &addresses) };
+    assert!(reaches_latch(&slice, RegionPoint::Instruction(0), &[1], &BTreeSet::new()));
+}
+
+#[test]
 fn register_index_crosses_offset_helper_without_selecting_written_data_or_counter() {
     use crate::ir::{SharedState, Symtab, WRITE_REGISTER_FROM_VECTOR};
     let [outer, writer, offset, index, data, counter, bank, tmp, bound, selector, staged] =

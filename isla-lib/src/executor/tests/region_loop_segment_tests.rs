@@ -10,7 +10,16 @@ pub(super) fn segment_paths(
     memory: crate::memory::Memory<B64>,
     configure: impl FnOnce(&mut LocalFrame<'static, B64>),
 ) -> Vec<Path> {
-    segment_paths_with_solver(instrs, shared, inputs, limits, budget, memory, |frame, _| configure(frame), |_, _| {})
+    segment_paths_with_solver(
+        instrs,
+        shared,
+        inputs,
+        limits,
+        Some(budget),
+        memory,
+        |frame, _| configure(frame),
+        |_, _| {},
+    )
 }
 
 pub(super) fn segment_paths_with_solver(
@@ -18,7 +27,7 @@ pub(super) fn segment_paths_with_solver(
     shared: &SharedState<'static, B64>,
     inputs: usize,
     limits: ExecutionLimits,
-    budget: usize,
+    budget: Option<usize>,
     memory: crate::memory::Memory<B64>,
     configure: impl FnOnce(&mut LocalFrame<'static, B64>, &mut Solver<B64>),
     observe: impl Fn(&LocalFrame<'static, B64>, &mut Path) + Sync + 'static,
@@ -37,7 +46,11 @@ pub(super) fn segment_paths_with_solver(
         frame.vars_mut().insert(test_name(900 + index as u32), UVal::Init(Val::Symbolic(symbol)));
     }
     configure(&mut frame, &mut solver);
-    let state = TaskState::new().with_execution_limits(limits).with_region_step_budget(budget);
+    let state = TaskState::new().with_execution_limits(limits);
+    let state = match budget {
+        Some(budget) => state.with_region_step_budget(budget),
+        None => state,
+    };
     let output = Mutex::new(Vec::new());
     start_single(
         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -204,8 +217,156 @@ pub(super) fn equivalent_scalar_paths_for_inputs(
     assert!(solver.check_sat_with(&Not(Box::new(a)), info()).is_unsat().unwrap());
 }
 
+fn run_with_loop_diagnostics(test_path: &str, check: impl FnOnce(&[serde_json::Value])) -> bool {
+    let (_, test) = test_path.split_once("::").unwrap();
+    let args = ["--exact", test, "--nocapture", "--include-ignored"];
+    if std::env::args_os().skip(1).eq(args.map(std::ffi::OsStr::new)) {
+        stats::merge_diagnostics::configure("summary").unwrap();
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap()).args(args).output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success() && stdout.contains("test result: ok. 1 passed;"), "{stdout}\n{stderr}");
+    let rows = stderr.lines().filter_map(|line| serde_json::from_str(line).ok()).collect::<Vec<_>>();
+    check(&rows);
+    false
+}
+
+/// 按全部固定输入重放事件守卫，并证明每次读取的数据在对应输入下唯一。
+fn check_register_reads(paths: &[Path], inputs: &[bool], expected: &[(Name, i128)]) {
+    use crate::primop_util::smt_i128;
+    use smtlib::Exp::*;
+    let context = Context::new(Config::new());
+    let mut covered = false;
+    for path in paths {
+        let mut solver = Solver::from_checkpoint(&context, path.checkpoint.clone());
+        for (index, value) in inputs.iter().enumerate() {
+            solver.assert(Eq(Box::new(Var(Sym::from_u32(index as u32))), Box::new(Bool(*value))));
+        }
+        if solver.check_sat(info()).is_unsat().unwrap() {
+            continue;
+        }
+        covered = true;
+        let mut reads = Vec::new();
+        for (event, guard) in path.checkpoint.trace().as_ref().unwrap().events_with_guards_rev() {
+            let mut record = |register, value: &Val<B64>, condition: Formula| {
+                if solver.check_sat_with(&condition, info()).is_sat().unwrap() {
+                    assert!(solver.check_sat_with(&Not(Box::new(condition)), info()).is_unsat().unwrap());
+                    reads.push((register, crate::primop_util::smt_value(value, info()).unwrap()));
+                }
+            };
+            let guard = guard.cloned().unwrap_or(Bool(true));
+            match event {
+                Event::ReadReg(register, accessors, value) => {
+                    assert!(accessors.is_empty());
+                    record(*register, value, guard);
+                }
+                Event::Abstract { name: READ_REGISTER_FROM_VECTOR, primitive: true, args, return_value } => {
+                    let [index, Val::Vector(refs), _] = args.as_slice() else { unreachable!() };
+                    let index = crate::primop_util::smt_value(index, info()).unwrap();
+                    for (slot, reference) in refs.iter().enumerate() {
+                        let Val::Ref(register) = reference else { unreachable!() };
+                        let selected = Eq(Box::new(index.clone()), Box::new(smtlib::bits64(slot as u64, 1)));
+                        record(*register, return_value, And(Box::new(guard.clone()), Box::new(selected)));
+                    }
+                }
+                _ => (),
+            }
+        }
+        assert_eq!(reads.len(), expected.len(), "输入 {inputs:?} 的寄存器读次数");
+        for ((register, value), &(expected_register, expected_value)) in reads.into_iter().rev().zip(expected) {
+            assert_eq!(register, expected_register, "输入 {inputs:?} 的寄存器读顺序");
+            let different = Neq(Box::new(value), Box::new(smt_i128(expected_value)));
+            assert!(solver.check_sat_with(&different, info()).is_unsat().unwrap(), "输入 {inputs:?} 的寄存器读值");
+        }
+    }
+    assert!(covered, "必须覆盖输入 {inputs:?}");
+}
+
+#[test]
+fn loop_can_skip_the_update_and_still_exit_normally() {
+    let shared = empty_shared_state();
+    let [counter, bound, first, visits, initial, limit, dead] = std::array::from_fn(|i| test_name(2650 + i as u32));
+    let copy = |slot, value| Instr::Copy(Loc::Id(slot), value, info());
+    let program = vec![
+        Instr::Init(counter, Ty::I64, Exp::Id(initial), info()),
+        Instr::Init(bound, Ty::I64, Exp::Id(limit), info()),
+        Instr::Init(first, Ty::Bool, Exp::Bool(true), info()),
+        Instr::Init(visits, Ty::I128, Exp::I128(0), info()),
+        Instr::Jump(Exp::Call(Op::Gt, vec![Exp::Id(counter), Exp::Id(bound)]), 12, info()),
+        Instr::PrimopBinary(
+            Loc::Id(visits),
+            primop::binary_primops()["add_int"],
+            Exp::Id(visits),
+            Exp::I128(1),
+            info(),
+        ),
+        Instr::Jump(Exp::Id(first), 9, info()),
+        copy(counter, Exp::Call(Op::Add, vec![Exp::Id(counter), Exp::I64(1)])),
+        Instr::Goto(11),
+        copy(first, Exp::Bool(false)),
+        Instr::Jump(Exp::Id(dead), 14, info()),
+        Instr::Goto(4),
+        copy(RETURN, Exp::Id(visits)),
+        Instr::End,
+    ];
+    let execute = |merge| {
+        let mut limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(merge);
+        limits.merge_concrete_values = merge;
+        segment_paths_with_solver(
+            program.clone(),
+            &shared,
+            2,
+            limits,
+            Some(100),
+            crate::memory::Memory::new(),
+            |frame, solver| {
+                for (index, slot) in [initial, limit].into_iter().enumerate() {
+                    use smtlib::Exp::*;
+                    let value = Ite(
+                        Box::new(Var(Sym::from_u32(index as u32))),
+                        Box::new(crate::primop_util::smt_i64(1)),
+                        Box::new(crate::primop_util::smt_i64(0)),
+                    );
+                    let value = solver.define_const(value, info());
+                    frame.vars_mut().insert(slot, UVal::Init(Val::Symbolic(value)));
+                }
+                frame.vars_mut().insert(dead, UVal::Init(Val::Bool(false)));
+            },
+            |_, _| {},
+        )
+    };
+    equivalent_scalar_paths(&execute(false), &execute(true), 2);
+}
+
 #[test]
 fn finite_controls_match_unfolding_through_aliases_and_register_selection() {
+    if !run_with_loop_diagnostics(
+        concat!(module_path!(), "::finite_controls_match_unfolding_through_aliases_and_register_selection"),
+        |rows| {
+            assert!(
+                rows.iter().any(|row| row["kind"] == "loop_control_partition"
+                    && row["pc"] == 8
+                    && row["values"]
+                        .as_array()
+                        .is_some_and(|values| values.len() == 2
+                            && values.iter().all(|v| v.as_str().unwrap().starts_with("Bits(")))),
+                "必须按有限寄存器组下标实际拆片"
+            );
+            assert!(
+                rows.iter().any(|row| row["kind"] == "loop_control_partition"
+                    && row["pc"] == 8
+                    && row["values"].as_array().is_some_and(|values| values
+                        .iter()
+                        .map(|value| value.as_str().unwrap())
+                        .eq(["I128(2)", "I128(3)", "I128(4)"]))),
+                "必须将入口组合实际归为二、三、四轮"
+            );
+        },
+    ) {
+        return;
+    }
     use crate::primop_util::smt_i64;
     let mut shared = empty_shared_state();
     let [counter, bound, base, staged, condition, next, sum, value, bank, start, end, selector] =
@@ -243,17 +404,14 @@ fn finite_controls_match_unfolding_through_aliases_and_register_selection() {
     // 寄存器组由初始化器通过已有全局引用向量提供。
     shared.register_banks.insert(bank, 2);
     let execute = |merge| {
-        let mut limits = ExecutionLimits::default()
-            .with_path_merging(merge)
-            .with_region_loop_analysis(merge)
-            .with_region_global_state(true);
+        let mut limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(merge);
         limits.merge_concrete_values = merge;
         segment_paths_with_solver(
             program.clone(),
             &shared,
             2,
             limits,
-            100,
+            Some(100),
             crate::memory::Memory::new(),
             |frame, solver| {
                 use smtlib::Exp::*;
@@ -274,11 +432,41 @@ fn finite_controls_match_unfolding_through_aliases_and_register_selection() {
             |_, _| {},
         )
     };
-    equivalent_scalar_paths(&execute(false), &execute(true), 2);
+    let (off, on) = (execute(false), execute(true));
+    equivalent_scalar_paths(&off, &on, 2);
+    for (inputs, register, value, count) in [
+        ([true, true], registers[1], 11, 3),
+        ([true, false], registers[0], 7, 2),
+        ([false, true], registers[0], 7, 4),
+        ([false, false], registers[1], 11, 3),
+    ] {
+        for paths in [&off, &on] {
+            check_register_reads(paths, &inputs, &vec![(register, value); count]);
+        }
+    }
 }
 
 #[test]
 fn scalar_produced_loop_and_strided_recursion_match_unfolding() {
+    if !run_with_loop_diagnostics(
+        concat!(module_path!(), "::scalar_produced_loop_and_strided_recursion_match_unfolding"),
+        |rows| {
+            assert!(
+                rows.iter().any(|row| row["kind"] == "loop_control_shared_prefix"
+                    && row["entry"] == 6
+                    && row["boundary"] == 7),
+                "必须执行并提交标量循环的共用前缀"
+            );
+            assert!(
+                rows.iter().any(|row| row["kind"] == "loop_control_partition"
+                    && row["function"] == "recur_stride"
+                    && row["pc"] == 9),
+                "必须在非单位递减的自调用点实际拆片"
+            );
+        },
+    ) {
+        return;
+    }
     use crate::primop_util::smt_i64;
     let mut shared = empty_shared_state();
     let [argument, seed, count, accum, value, alias, next, gate, result, wide_result] =
@@ -347,17 +535,14 @@ fn scalar_produced_loop_and_strided_recursion_match_unfolding() {
         Instr::End,
     ];
     let execute = |merge| {
-        let mut limits = ExecutionLimits::default()
-            .with_path_merging(merge)
-            .with_region_loop_analysis(merge)
-            .with_region_global_state(true);
+        let mut limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(merge);
         limits.merge_concrete_values = merge;
         segment_paths_with_solver(
             program.clone(),
             &shared,
             1,
             limits,
-            100,
+            None,
             crate::memory::Memory::new(),
             |frame, solver| {
                 use smtlib::Exp::*;
@@ -370,7 +555,13 @@ fn scalar_produced_loop_and_strided_recursion_match_unfolding() {
             |_, _| {},
         )
     };
-    equivalent_scalar_paths(&execute(false), &execute(true), 1);
+    let (off, on) = (execute(false), execute(true));
+    equivalent_scalar_paths(&off, &on, 1);
+    for (input, count) in [(true, 6), (false, 8)] {
+        for paths in [&off, &on] {
+            check_register_reads(paths, &[input], &vec![(register, 3); count]);
+        }
+    }
 }
 #[test]
 fn loop_segment_sixty_four_rounds_keep_first_match_and_reduce_paths() {

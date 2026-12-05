@@ -1,5 +1,6 @@
 //! 循环头和函数入口的到达定义，以及沿定义和调用摘要回溯的投影依赖。
 use super::*;
+use crate::bitvector::b64::B64;
 
 pub(super) fn address_taken<B>(body: &[Instr<Name, B>]) -> HashSet<Name> {
     let mut refs = HashSet::new();
@@ -14,6 +15,8 @@ pub(super) fn address_taken<B>(body: &[Instr<Name, B>]) -> HashSet<Name> {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Term {
     Int(i128),
+    I64(i64),
+    Bits(u64, u32),
     Bool(bool),
     Input(Name),
     Current(Name),
@@ -29,8 +32,22 @@ pub(super) enum Term {
     Not(Box<Term>),
     Empty(Box<Term>),
     Tail(Box<Term>),
-    Widen(Box<Term>),
-    Narrow(Box<Term>),
+    Convert(Conversion, Box<Term>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Conversion {
+    Widen,
+    Narrow,
+    BitsToI64 { signed: bool },
+    BitsToInt { signed: bool },
+}
+
+#[derive(Clone, Copy)]
+enum Arithmetic {
+    I64,
+    Int,
+    Bits,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -75,48 +92,94 @@ impl Term {
         }
     }
 
-    fn add(a: Term, b: Term, subtract: bool) -> Option<Self> {
-        match (&a, &b) {
-            (Self::Int(a), Self::Int(b)) if subtract => a.checked_sub(*b).map(Self::Int),
-            (Self::Int(a), Self::Int(b)) => a.checked_add(*b).map(Self::Int),
+    pub(super) fn integer(&self) -> Option<i128> {
+        match self {
+            Self::Int(value) => Some(*value),
+            Self::I64(value) => Some(i128::from(*value)),
+            Self::Bits(bits, _) => Some(i128::from(*bits)),
+            _ => None,
+        }
+    }
+
+    fn add(a: Term, b: Term, subtract: bool, arithmetic: Arithmetic) -> Option<Self> {
+        match (arithmetic, &a, &b) {
+            (Arithmetic::I64, Self::I64(a), Self::I64(b)) => {
+                Some(Self::I64(if subtract { a.wrapping_sub(*b) } else { a.wrapping_add(*b) }))
+            }
+            (Arithmetic::Int, Self::Int(a), Self::Int(b)) => {
+                Some(Self::Int(if subtract { a.wrapping_sub(*b) } else { a.wrapping_add(*b) }))
+            }
+            (Arithmetic::Bits, Self::Bits(a, width), Self::Bits(b, other)) if width == other => {
+                let a = B64::new(*a, *width);
+                let b = B64::new(*b, *width);
+                let bits = if subtract { a - b } else { a + b };
+                Some(Self::Bits(bits.lower_u64(), *width))
+            }
+            _ if a.integer().is_some() && b.integer().is_some() => None,
             _ if subtract => Some(Self::Sub(Box::new(a), Box::new(b))),
             _ => Some(Self::Add(Box::new(a), Box::new(b))),
         }
     }
 
-    pub(super) fn source(&self) -> Option<Source> {
+    fn convert(self, op: Conversion) -> Option<Self> {
+        match (op, self) {
+            (Conversion::Widen, Self::I64(value)) => Some(Self::Int(i128::from(value))),
+            (Conversion::Widen, Self::Bits(bits, 64)) => Some(Self::Int(i128::from(bits as i64))),
+            (Conversion::Narrow, Self::Int(value)) => i64::try_from(value).ok().map(Self::I64),
+            (Conversion::BitsToI64 { signed }, Self::Bits(bits, width)) => {
+                let bits = B64::new(bits, width);
+                Some(Self::I64(if signed { bits.signed() as i64 } else { bits.lower_u64() as i64 }))
+            }
+            (Conversion::BitsToInt { signed }, Self::Bits(bits, width)) => {
+                Some(Self::Int(if signed { B64::new(bits, width).signed() } else { i128::from(bits) }))
+            }
+            (_, value) if value.integer().is_some() => None,
+            (op, value) => Some(Self::Convert(op, Box::new(value))),
+        }
+    }
+
+    /// 溯源可跨越转换，证明值相等及更新量时仍使用保留转换的项。
+    pub(super) fn origin(&self) -> &Self {
         match self {
+            Self::Convert(_, value) => value.origin(),
+            _ => self,
+        }
+    }
+
+    pub(super) fn source(&self) -> Option<Source> {
+        match self.origin() {
             Self::Input(name) => Some(Source::Parameter(*name)),
-            Self::Add(a, b) | Self::Sub(a, b) if matches!(**b, Self::Int(_)) => a.source(),
-            Self::Add(a, b) if matches!(**a, Self::Int(_)) => b.source(),
+            Self::Add(a, b) | Self::Sub(a, b) if b.integer().is_some() => a.source(),
+            Self::Add(a, b) if a.integer().is_some() => b.source(),
             _ => None,
         }
     }
 
     pub(super) fn call_result(&self, forwarded_by: &mut Vec<Name>) -> Option<(usize, &[Name])> {
-        match self {
+        match self.origin() {
             Self::Call(pc, fields) => Some((*pc, fields)),
             Self::Forwarded(term, function) => {
                 forwarded_by.push(*function);
                 term.call_result(forwarded_by)
             }
-            Self::Add(a, b) | Self::Sub(a, b) if matches!(**b, Self::Int(_)) => a.call_result(forwarded_by),
-            Self::Add(a, b) | Self::Sub(a, b) if matches!(**a, Self::Int(_)) => b.call_result(forwarded_by),
+            Self::Add(a, b) | Self::Sub(a, b) if b.integer().is_some() => a.call_result(forwarded_by),
+            Self::Add(a, b) | Self::Sub(a, b) if a.integer().is_some() => b.call_result(forwarded_by),
             _ => None,
         }
     }
 
     pub(super) fn counter(&self) -> Option<Name> {
-        match self {
+        match self.origin() {
             Self::Current(name) => Some(*name),
-            Self::Add(a, b) | Self::Sub(a, b) if matches!(**b, Self::Int(_)) => a.counter(),
+            Self::Add(a, b) | Self::Sub(a, b) if b.integer().is_some() => a.counter(),
             _ => None,
         }
     }
 
     pub(super) fn entry_slots(&self, slots: &mut BTreeSet<Name>) -> Option<()> {
         match self {
-            Self::Int(_) => (),
+            Self::Int(_) | Self::I64(_) | Self::Bits(..) => (),
+            Self::Convert(_, value) => value.entry_slots(slots)?,
             Self::EntryLocal(name) => {
                 slots.insert(*name);
             }
@@ -130,11 +193,17 @@ impl Term {
     }
 
     pub(super) fn step_from(&self, previous: &Term) -> Option<Term> {
-        match self {
-            Self::Add(a, b) if a.as_ref() == previous => Some((**b).clone()),
-            Self::Add(a, b) if b.as_ref() == previous => Some((**a).clone()),
-            Self::Sub(a, b) if a.as_ref() == previous => Self::add(Self::Int(0), (**b).clone(), true),
-            _ => None,
+        let (operand, subtract) = match self {
+            Self::Add(a, b) if a.as_ref() == previous => (b.as_ref(), false),
+            Self::Add(a, b) if b.as_ref() == previous => (a.as_ref(), false),
+            Self::Sub(a, b) if a.as_ref() == previous => (b.as_ref(), true),
+            _ => return None,
+        };
+        match (operand.integer(), subtract) {
+            (Some(value), true) => value.checked_neg().map(Self::Int),
+            (Some(value), false) => Some(Self::Int(value)),
+            (None, true) => Some(Self::Sub(Box::new(Self::Int(0)), Box::new(operand.clone()))),
+            (None, false) => Some(operand.clone()),
         }
     }
 }
@@ -460,24 +529,20 @@ impl<'a, B: BV> Slice<'a, B> {
             Instr::Init(_, _, val, _) => self.exp(pc, val, fields),
             Instr::Copy(loc, val, _) if local_projection(loc).is_some() => self.exp(pc, val, fields),
             Instr::PrimopUnary(_, f, arg, _) if fields.is_empty() => {
-                let identity = ["%i64->%i", "%i->%i64", "sail_unsigned"]
-                    .iter()
-                    .filter(|id| self.segment_arithmetic.is_none() || **id != "sail_unsigned")
-                    .any(|id| self.primitives.unary.get(*id).is_some_and(|p| std::ptr::fn_addr_eq(*p, *f)));
-                if self.preserve_casts && std::ptr::fn_addr_eq(self.primitives.unary["%i64->%i"], *f) {
-                    let value = self.exp(pc, arg, &[])?;
-                    if matches!(value, Term::Int(_)) {
-                        Some(value)
-                    } else {
-                        Some(Term::Widen(Box::new(value)))
-                    }
-                } else if self.preserve_casts && std::ptr::fn_addr_eq(self.primitives.unary["%i->%i64"], *f) {
-                    Some(Term::Narrow(Box::new(self.exp(pc, arg, &[])?)))
-                } else if identity && !self.preserve_casts {
-                    self.exp(pc, arg, &[])
-                } else if !self.preserve_casts && std::ptr::fn_addr_eq(self.primitives.unary["neg_int"], *f) {
-                    Term::add(Term::Int(0), self.exp(pc, arg, &[])?, true)
-                } else if std::ptr::fn_addr_eq(self.primitives.unary["not"], *f) {
+                let has = |id| self.primitives.unary.get(id).is_some_and(|p| std::ptr::fn_addr_eq(*p, *f));
+                let conversion = [
+                    ("%i64->%i", Conversion::Widen),
+                    ("%i->%i64", Conversion::Narrow),
+                    ("sail_unsigned", Conversion::BitsToInt { signed: false }),
+                    ("sail_signed", Conversion::BitsToInt { signed: true }),
+                ]
+                .into_iter()
+                .find_map(|(name, conversion)| has(name).then_some(conversion));
+                if let Some(conversion) = conversion {
+                    self.exp(pc, arg, &[])?.convert(conversion)
+                } else if has("neg_int") {
+                    Term::add(Term::Int(0), self.exp(pc, arg, &[])?, true, Arithmetic::Int)
+                } else if has("not") {
                     Some(Term::Not(Box::new(self.exp(pc, arg, &[])?)))
                 } else if self.segment_arithmetic.is_some() {
                     Some(Term::Call(pc, Vec::new()))
@@ -496,10 +561,11 @@ impl<'a, B: BV> Slice<'a, B> {
                         Term::Divide(left, right)
                     });
                 }
+                if has("add_int") || has("sub_int") {
+                    return Term::add(self.exp(pc, a, &[])?, self.exp(pc, b, &[])?, has("sub_int"), Arithmetic::Int);
+                }
                 let op = [
-                    ("add_int", Op::Add),
                     ("add_bits", Op::Bvadd),
-                    ("sub_int", Op::Sub),
                     ("sub_bits", Op::Bvsub),
                     ("eq_int", Op::Eq),
                     ("eq_bits", Op::Eq),
@@ -536,8 +602,8 @@ impl<'a, B: BV> Slice<'a, B> {
         let a = self.exp(pc, a, &[])?;
         let b = self.exp(pc, b, &[])?;
         let relation = match op {
-            Op::Add | Op::Bvadd => return Term::add(a, b, false),
-            Op::Sub | Op::Bvsub => return Term::add(a, b, true),
+            Op::Add | Op::Sub => return Term::add(a, b, matches!(op, Op::Sub), Arithmetic::I64),
+            Op::Bvadd | Op::Bvsub => return Term::add(a, b, matches!(op, Op::Bvsub), Arithmetic::Bits),
             Op::Eq => Relation::Eq,
             Op::Neq => Relation::Ne,
             Op::Lt => Relation::Lt,
@@ -562,20 +628,17 @@ impl<'a, B: BV> Slice<'a, B> {
                 self.exp(pc, &value.1, &fields[1..])
             }
             _ if !fields.is_empty() => None,
-            Exp::I64(i) => Some(Term::Int((*i).into())),
+            Exp::I64(i) => Some(Term::I64(*i)),
             Exp::I128(i) => Some(Term::Int(*i)),
-            Exp::Bits(bits) if bits.len() <= 64 => Some(Term::Int(bits.lower_u64().into())),
+            Exp::Bits(bits) => Some(Term::Bits(bits.lower_u64(), bits.len())),
             Exp::Bool(b) => Some(Term::Bool(*b)),
             Exp::Call(op, args) => match args.as_slice() {
                 [a, b] => self.binary(pc, *op, a, b),
                 [a] if matches!(op, Op::Not) => Some(Term::Not(Box::new(self.exp(pc, a, &[])?))),
                 [a] if matches!(op, Op::IsEmpty) => Some(Term::Empty(Box::new(self.exp(pc, a, &[])?))),
                 [a] if matches!(op, Op::Tail) => Some(Term::Tail(Box::new(self.exp(pc, a, &[])?))),
-                [a] if !self.preserve_casts
-                    && self.segment_arithmetic.is_none()
-                    && matches!(op, Op::Unsigned(_) | Op::Signed(_)) =>
-                {
-                    self.exp(pc, a, &[])
+                [a] if matches!(op, Op::Unsigned(64) | Op::Signed(64)) => {
+                    self.exp(pc, a, &[])?.convert(Conversion::BitsToI64 { signed: matches!(op, Op::Signed(_)) })
                 }
                 _ => None,
             },
@@ -604,7 +667,14 @@ impl<'a, B: BV> Slice<'a, B> {
                 match def {
                     Def::Header => continue,
                     Def::Write(pc) if self.members.contains(&pc) => {
-                        let step = self.value(def, name, &[])?.step_from(&Term::Current(name))?;
+                        let previous = Term::Current(name);
+                        let value = self.value(def, name, &[])?;
+                        let step = match &value {
+                            Term::Convert(Conversion::Narrow, wide) if !self.preserve_casts => {
+                                wide.step_from(&Term::Convert(Conversion::Widen, Box::new(previous)))?
+                            }
+                            _ => value.step_from(&previous)?,
+                        };
                         if step == Term::Int(0) {
                             return None;
                         }

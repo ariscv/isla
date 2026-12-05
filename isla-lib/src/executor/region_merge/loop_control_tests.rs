@@ -111,12 +111,16 @@ fn boolean_and_enum_dispatch_share_structural_domains() {
                 [0, 1, 2].map(|member| Val::Enum(crate::smt::EnumMember { enum_id: enumeration, member })).to_vec(),
             ),
         ] {
-            let candidates = solver.with_deferred_region_queries(|solver| {
-                domain(&Val::Symbolic(symbol), &ty, solver, info, DomainUse::Operand).unwrap().unwrap()
-            });
-            assert_eq!(candidates.iter().map(|candidate| candidate.value.clone()).collect::<Vec<_>>(), expected);
-            for (candidate, value) in candidates.iter().zip(expected) {
-                assert_eq!(candidate.guard, Eq(Box::new(Var(symbol)), Box::new(smt_value(&value, info).unwrap())));
+            for deferred in [false, true] {
+                let candidates = |solver: &mut Solver<B64>| {
+                    domain(&Val::Symbolic(symbol), &ty, solver, info, DomainUse::Operand).unwrap().unwrap()
+                };
+                let candidates =
+                    if deferred { solver.with_deferred_region_queries(candidates) } else { candidates(&mut solver) };
+                assert_eq!(candidates.iter().map(|candidate| candidate.value.clone()).collect::<Vec<_>>(), expected);
+                for (candidate, value) in candidates.iter().zip(&expected) {
+                    assert_eq!(candidate.guard, Eq(Box::new(Var(symbol)), Box::new(smt_value(value, info).unwrap())));
+                }
             }
         }
     }

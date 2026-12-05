@@ -1,6 +1,7 @@
 use super::*;
 use crate::ir::Ty;
 use crate::source_loc::SourceLoc;
+use dataflow::Conversion;
 
 mod dataflow;
 mod register_index;
@@ -108,7 +109,8 @@ fn reaches_latch<B: BV>(
     }
     let mut visited = HashSet::new();
     let mut pending = vec![(start, BTreeMap::<Name, bool>::new())];
-    while let Some((RegionPoint::Instruction(pc), mut flags)) = pending.pop() {
+    while let Some((point, mut flags)) = pending.pop() {
+        let RegionPoint::Instruction(pc) = point else { continue };
         if !slice.members.contains(&pc) || blocked.contains(&pc) || !visited.insert((pc, flags.clone())) {
             continue;
         }
@@ -161,9 +163,12 @@ fn source_for<B: BV>(
         return None;
     }
     let initial = slice.initial(name)?;
-    match (&initial, bound, steps.first()?) {
-        (Term::Int(_), Term::Int(0), _)
-            if *counter == Term::Current(name) && steps.iter().all(|step| matches!(step, Term::Int(n) if *n < 0)) =>
+    match (initial.origin(), bound.origin(), steps.first()?.origin()) {
+        (_, _, _)
+            if initial.integer().is_some()
+                && bound.integer() == Some(0)
+                && *counter == Term::Current(name)
+                && steps.iter().all(|step| matches!(step, Term::Int(n) if *n < 0)) =>
         {
             Some((Source::Local { pc: slice.head, slot: name }, None))
         }
@@ -196,10 +201,10 @@ fn source_for<B: BV>(
             }
             Some((source, Some([a.clone(), b.clone(), c.clone()])))
         }
-        (Term::Int(_), _, Term::Int(1 | -1)) if steps.len() == 1 => {
+        (_, _, Term::Int(1 | -1)) if steps.len() == 1 && initial.integer().is_some() => {
             bound.source().or_else(|| call_result_source(slice, bound)).map(|source| (source, None))
         }
-        (_, Term::Int(_), Term::Int(1 | -1)) if steps.len() == 1 => {
+        (_, _, Term::Int(1 | -1)) if steps.len() == 1 && bound.integer().is_some() => {
             call_result_source(slice, &initial).map(|source| (source, None))
         }
         _ => None,
@@ -359,12 +364,12 @@ pub(crate) fn recursive_control<B: BV>(
                     updates.iter().all(|update| matches!(update, Some(Term::Tail(list)) if **list == input))
                 }
                 Term::Comparison(mut relation, mut a, mut b) => {
-                    if matches!(*a, Term::Int(_)) {
+                    if a.integer().is_some() {
                         std::mem::swap(&mut a, &mut b);
                         relation = relation.reversed();
                     }
-                    let Term::Int(bound) = *b else { continue };
-                    let widened = matches!(&*a, Term::Widen(inner) if **inner == input);
+                    let Some(bound) = b.integer() else { continue };
+                    let widened = matches!(&*a, Term::Convert(Conversion::Widen, inner) if **inner == input);
                     if *a != input && !(widened && matches!(ty, Ty::I64)) {
                         continue;
                     }
@@ -373,13 +378,13 @@ pub(crate) fn recursive_control<B: BV>(
                             continuing = !continuing;
                             updates.iter().all(|update| {
                                 matches!(update,
-                                Some(Term::Sub(a, b)) if **a == input && **b == Term::Int(1))
+                                Some(Term::Sub(a, b)) if **a == input && b.integer() == Some(1))
                             })
                         }
                         Ty::Bits(width) if *width > 0 && relation == Relation::Ne && bound == 0 => {
                             updates.iter().all(|update| {
                                 matches!(update,
-                                Some(Term::Sub(a, b)) if **a == input && **b == Term::Int(1))
+                                Some(Term::Sub(a, b)) if **a == input && b.integer() == Some(1))
                             })
                         }
                         Ty::I64 | Ty::I128 => {
@@ -395,8 +400,8 @@ pub(crate) fn recursive_control<B: BV>(
                             updates.iter().all(|update| {
                                 let Some(update) = update else { return false };
                                 let (value, before) = match (update, ty) {
-                                    (Term::Narrow(inner), Ty::I64) => {
-                                        (inner.as_ref(), Term::Widen(Box::new(input.clone())))
+                                    (Term::Convert(Conversion::Narrow, inner), Ty::I64) => {
+                                        (inner.as_ref(), Term::Convert(Conversion::Widen, Box::new(input.clone())))
                                     }
                                     _ => (update, input.clone()),
                                 };
@@ -782,12 +787,21 @@ pub(crate) fn proves_order<B: BV>(
     }
     let cfg = RegionCfg::new(body, RegionOptions::default());
     let primitives = Primitives::new();
-    let endpoint = Term::Sub(Box::new(Term::Input(parameter)), Box::new(Term::Int(1)));
+    let endpoint = |term: &Term| {
+        matches!(term, Term::Sub(input, one)
+        if **input == Term::Input(parameter) && one.integer() == Some(1))
+    };
     let slice = Slice::new(body, &cfg, &primitives, &address_taken);
-    slice.all_returns(|slice, _, end| match fields.each_ref().map(|field| slice.variable(end, RETURN, field)) {
-        [Some(Term::Int(0)), Some(last), Some(Term::Int(1))] => last == endpoint,
-        [Some(first), Some(Term::Int(0)), Some(Term::Int(-1))] => first == endpoint,
-        _ => false,
+    slice.all_returns(|slice, _, end| {
+        let [Some(first), Some(last), Some(step)] = fields.each_ref().map(|field| slice.variable(end, RETURN, field))
+        else {
+            return false;
+        };
+        match step.integer() {
+            Some(1) => first.integer() == Some(0) && endpoint(&last),
+            Some(-1) => last.integer() == Some(0) && endpoint(&first),
+            _ => false,
+        }
     })
 }
 

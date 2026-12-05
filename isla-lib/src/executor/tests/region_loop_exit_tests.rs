@@ -217,7 +217,7 @@ fn region_loop_exit_nested_budget_returns_both_frontiers_to_parent() {
                 &shared,
                 4 + inputs.len(),
                 limits,
-                44,
+                Some(44),
                 memory.clone(),
                 |frame, solver| {
                     crate::memory::install_seq_memory(frame.memory_mut(), 64, solver, false);
