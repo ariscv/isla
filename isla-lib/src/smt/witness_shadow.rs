@@ -27,10 +27,16 @@ impl<'ctx> Bank<'ctx> {
     }
     /// 优先使用解释项少的模型，避免固定区域执行期间引入的大量临时量。
     /// 批量代入会令目标恒假时拆开该批，留下仍可改变目标的输入。
-    pub(super) fn compatible_inputs(&self, target: &Ast<'ctx>) -> Option<(Ast<'ctx>, Vec<(Ast<'ctx>, Ast<'ctx>)>)> {
+    pub(super) fn compatible_inputs(
+        &self,
+        target: &Ast<'ctx>,
+        preferred: Option<Z3_model>,
+    ) -> Option<(Ast<'ctx>, Vec<(Ast<'ctx>, Ast<'ctx>)>)> {
         let z3 = self.ctx.z3_ctx;
         let mut inputs = unsafe {
-            let Some(&model) = self.models.iter().min_by_key(|&&model| Z3_model_get_num_consts(z3, model)) else {
+            let Some(model) = preferred
+                .or_else(|| self.models.iter().copied().min_by_key(|&model| Z3_model_get_num_consts(z3, model)))
+            else {
                 return Some((target.clone(), Vec::new()));
             };
             model_bindings(self.ctx, model)
@@ -675,6 +681,124 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.asserts_since_check = 0;
     }
 
+    pub(super) fn witness_formula(&self, assumptions: &[Z3_ast]) -> Ast<'ctx> {
+        self.with_witness_terms(self.z3_solver, assumptions, |terms| unsafe {
+            owned_ast(self.ctx, Z3_mk_and(self.ctx.z3_ctx, terms.len().try_into().unwrap(), terms.as_ptr()))
+        })
+    }
+
+    fn repair_target_witness(&mut self, original: &Ast<'ctx>, target: &Ast<'ctx>) -> bool {
+        let current = self.stashed_model;
+        let previous = self.shadow_witnesses.models.iter().rev().copied().filter(|&model| Some(model) != current);
+        let mut candidates = current.into_iter().chain(previous);
+        let model = candidates.find_map(|source| unsafe {
+            if Z3_model_get_num_funcs(self.ctx.z3_ctx, source) != 0 {
+                return None;
+            }
+            repair_equality(self.ctx, source, target.z3_ast)
+                .filter(|model| evaluate_bool(self.ctx, model.model, original.z3_ast, true) == Some(true))
+                .or_else(|| repair_compound(original, source, target.z3_ast))
+        });
+        if let Some(model) = model {
+            self.install_witness(model);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn allows_witness_search(&self) -> bool {
+        !self.incremental_checks
+            && z3_timeout::configured_operation_timeout().is_none()
+            && self.ctx.has_unbounded_rewriting()
+            && SMT_CONFIG.get().unwrap().tactic == Tactic::Default
+    }
+
+    /// 控制守卫及其否定覆盖原前提。各分片都恒假才能判不可满足。
+    pub(super) fn region_exit_witness(
+        &mut self,
+        control: Sym,
+        assumptions: &[Z3_ast],
+        info: SourceLoc,
+    ) -> Option<SmtResult> {
+        if !self.allows_witness_search() {
+            return None;
+        }
+        let original = self.witness_formula(assumptions);
+        let control = self.translate_exp(&Exp::Var(control));
+        let yes = Ast::mk_bool(self.ctx, true);
+        let no = Ast::mk_bool(self.ctx, false);
+        // 正侧沿原控制量的析取拆片；负侧保留整个控制量的否定。
+        let shards = repair_targets(self.ctx, control.z3_ast, true)
+            .into_iter()
+            .map(|guard| (guard, true))
+            .chain(std::iter::once((control.mk_not(), false)));
+        let mut unresolved = false;
+        for (guard, positive) in shards {
+            if self.repair_target_witness(&original, &guard) {
+                return Some(Sat);
+            }
+            let mut bindings = vec![(control.clone(), if positive { yes.clone() } else { no.clone() })];
+            if positive && guard.z3_ast != control.z3_ast {
+                bindings.push((guard.clone(), yes.clone()));
+            }
+            let Some(reduced) = original.substitute_and_simplify(&bindings) else {
+                return Some(Error(SmtError::ProgramStopped));
+            };
+            if reduced.get_bool_value() == Some(false) {
+                continue;
+            }
+            unresolved = true;
+            if query::large_default_query(self, &reduced) {
+                if let Some(result) = self.short_control_witness(
+                    &guard,
+                    &reduced,
+                    &original,
+                    (250, 1_000),
+                    ("region_exit", "region_exit"),
+                    info,
+                ) {
+                    return Some(result);
+                }
+            }
+        }
+        if unresolved {
+            None
+        } else {
+            self.record_check_result(&Unsat, self.z3_solver);
+            Some(Unsat)
+        }
+    }
+
+    /// 尽量沿用上游见证。固定与目标兼容的解释后，只给剩余输入重新选值。
+    pub(super) fn boolean_target_witness(
+        &mut self,
+        target: &Ast<'ctx>,
+        assumptions: &[Z3_ast],
+        info: SourceLoc,
+    ) -> Option<SmtResult> {
+        if !self.allows_witness_search() || (self.stashed_model.is_none() && self.shadow_witnesses.models.is_empty()) {
+            return None;
+        }
+        let original = self.witness_formula(assumptions);
+        if self.repair_target_witness(&original, target) {
+            return Some(Sat);
+        }
+        if !query::large_default_query(self, &original) {
+            return None;
+        }
+        let Some((_, inputs)) = self.shadow_witnesses.compatible_inputs(target, self.stashed_model) else {
+            return Some(Error(SmtError::ProgramStopped));
+        };
+        if inputs.is_empty() {
+            return None;
+        }
+        let Some(reduced) = original.substitute_and_simplify(&inputs) else {
+            return Some(Error(SmtError::ProgramStopped));
+        };
+        self.check_field_witness(&inputs, &reduced, &original, 250, "boolean_proof", info)
+    }
+
     pub(super) fn install_verified_query_model(
         &mut self,
         query: Z3_solver,
@@ -759,13 +883,28 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         reached: &Ast<'ctx>,
         info: SourceLoc,
     ) -> Option<SmtResult> {
-        if self.incremental_checks
-            || z3_timeout::configured_operation_timeout().is_some()
-            || !self.ctx.has_unbounded_rewriting()
-            || SMT_CONFIG.get().unwrap().tactic != Tactic::Default
-        {
+        if !self.allows_witness_search() {
             return None;
         }
+        self.short_control_witness(
+            guard,
+            reduced,
+            reached,
+            (4_000, 4_000),
+            ("loop_exit_witness_seed", "loop_exit_witness_completion"),
+            info,
+        )
+    }
+
+    fn short_control_witness(
+        &mut self,
+        guard: &Ast<'ctx>,
+        reduced: &Ast<'ctx>,
+        reached: &Ast<'ctx>,
+        (seed_timeout_ms, completion_timeout_ms): (u32, u32),
+        purposes: (&'static str, &'static str),
+        info: SourceLoc,
+    ) -> Option<SmtResult> {
         let mut small = match self.small_witness_premises(reduced) {
             Ok(small) if small.is_empty() => return None,
             Ok(small) => small,
@@ -775,9 +914,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         small.push(guard.z3_ast);
         small.reverse();
         let query = self.query_from_assertions(&small);
-        query.set_timeout_ms(4_000);
+        query.set_timeout_ms(seed_timeout_ms);
         let result = {
-            let _scope = crate::executor::stats::region_progress::QueryScope::enter("loop_exit_witness_seed");
+            let _scope = crate::executor::stats::region_progress::QueryScope::enter(purposes.0);
             timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, &[], info)
         };
         if crate::executor::program_control::stopping() {
@@ -797,7 +936,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let Some(focus) = guard.mk_and(reduced).substitute_and_simplify(&inputs) else {
             return Some(Error(SmtError::ProgramStopped));
         };
-        self.check_field_witness(&inputs, &focus, reached, 4_000, "loop_exit_witness_completion", info)
+        self.check_field_witness(&inputs, &focus, reached, completion_timeout_ms, purposes.1, info)
     }
 
     /// 小前提的模型只提供试值，完整字段约束和原始前提仍在交付前逐项核实。
@@ -875,11 +1014,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assumptions: &[Z3_ast],
         info: SourceLoc,
     ) -> Option<SmtResult> {
-        if self.incremental_checks
-            || z3_timeout::configured_operation_timeout().is_some()
-            || !self.ctx.has_unbounded_rewriting()
-            || SMT_CONFIG.get().unwrap().tactic != Tactic::Default
-        {
+        if !self.allows_witness_search() {
             return None;
         }
         let inputs = self.finite_prefix.as_ref()?.repeated_field_inputs();
@@ -894,16 +1029,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 (word, zero)
             })
             .collect();
-        let complete_premises = |solver: &Self| {
-            let (terms, _) = solver.region_query_complete(assumptions, false);
-            unsafe {
-                owned_ast(solver.ctx, Z3_mk_and(solver.ctx.z3_ctx, terms.len().try_into().unwrap(), terms.as_ptr()))
-            }
-        };
         let Some(goal) = goal else {
             // 普通路径没有额外目标。只有存在大型前提时才尝试整组取零，
             // 由与分支查询相同的模型核验确认整条路径的可满足性。
-            let original = complete_premises(self);
+            let original = self.witness_formula(assumptions);
             if !original.rewrite_args().iter().any(|term| query::large_default_query(self, term)) {
                 return None;
             }
@@ -936,7 +1065,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if goal.z3_ast == reduced_goal.z3_ast || reduced_goal.get_bool_value() == Some(false) {
                 continue;
             }
-            let original = original.get_or_insert_with(|| complete_premises(self));
+            let original = original.get_or_insert_with(|| self.witness_formula(assumptions));
             let Some(reduced) = original.substitute_and_simplify(trial) else {
                 return Some(Error(SmtError::ProgramStopped));
             };

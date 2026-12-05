@@ -1447,7 +1447,7 @@ fn partitioned_exit_uses_complete_first_check_only_for_fragment_errors() {
             solver.assert_eq(Var(input), smtlib::bits64(7, 8));
             let scope = solver.start_transaction_with_guard(Some(Var(select)));
             solver.assert_eq(Var(actual), Bvadd(Box::new(Var(input)), Box::new(smtlib::bits64(2, 8))));
-            assert_eq!(solver.check_region_exit(loc, partitioned), Some(Sat));
+            assert_eq!(solver.check_region_exit(loc, partitioned, select), Some(Sat));
             let (used, assumptions) = z3_timeout::last_solver_query();
             assert_eq!(used != solver.z3_solver as usize, partitioned, "仅认证已拆片的失败出口时使用完整公式首查");
             if partitioned {
@@ -1458,11 +1458,97 @@ fn partitioned_exit_uses_complete_first_check_only_for_fragment_errors() {
             assert_eq!(model.get_var(select).unwrap().unwrap_exp(), Bool(true));
             drop(model);
             let arm = solver.start_transaction_with_guard(Some(Not(Box::new(Var(select)))));
-            assert_eq!(solver.check_region_exit(loc, partitioned), Some(Unsat));
+            assert_eq!(solver.check_region_exit(loc, partitioned, select), Some(Unsat));
             solver.rollback_transaction(arm);
             solver.rollback_transaction(scope);
             solver.assert(Not(Box::new(Var(select))));
             assert_eq!(solver.check_sat(loc), Sat);
         }
+    });
+}
+
+#[test]
+fn exit_witness_repairs_control_partition_and_checks_the_original_formula() {
+    in_default_process("exit_witness_repairs_control_partition_and_checks_the_original_formula", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let control = solver.declare_bitvector(8, info);
+        let payload = solver.declare_bitvector(8, info);
+        let choice = |n| Eq(Box::new(Var(control)), Box::new(smtlib::bits64(n, 8)));
+        let data = Eq(Box::new(Var(payload)), Box::new(smtlib::bits64(42, 8)));
+        let first = choice(3);
+        let second = choice(7);
+        let domain = Or(Box::new(first.clone()), Box::new(second.clone()));
+        let blocked = Not(Box::new(first.clone()));
+        let control_guard = solver.define_const(domain.clone(), info);
+        let sum = (0..160).fold(Var(payload), |sum, _| {
+            let input = solver.declare_bitvector(8, info);
+            Bvadd(Box::new(sum), Box::new(Var(input)))
+        });
+        let wide = Eq(Box::new(sum), Box::new(smtlib::bits64(42, 8)));
+        solver.assert(wide.clone());
+        solver.assert(data.clone());
+        assert_eq!(solver.check_sat_with(&choice(1), info), Sat);
+
+        let tx = solver.start_transaction();
+        solver.assert(blocked.clone());
+        solver.assert(domain.clone());
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_region_exit(info, false, control_guard), Some(Sat));
+        assert_eq!(z3_timeout::test_query_count() - before, 0, "存量见证只需修补控制量");
+        for condition in [&wide, &data, &domain, &blocked, &second] {
+            assert_eq!(solver.cached_bool_value(condition).unwrap(), Some(true));
+        }
+
+        solver.assert(Not(Box::new(second.clone())));
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_region_exit(info, false, control_guard), Some(Unsat), "全部控制片都不可达");
+        assert_eq!(z3_timeout::test_query_count() - before, 0, "各片的矛盾可直接由控制守卫消去");
+        solver.rollback_transaction(tx);
+        assert_eq!(solver.check_sat_with(&first, info), Sat);
+
+        let mut unseeded = Solver::<B64>::from_checkpoint(&ctx, checkpoint(&mut solver));
+        let tx = unseeded.start_transaction();
+        unseeded.assert(domain.clone());
+        unseeded.assert(blocked.clone());
+        let before = z3_timeout::test_query_count();
+        assert_eq!(unseeded.check_region_exit(info, false, control_guard), Some(Sat));
+        assert_eq!(z3_timeout::test_query_count() - before, 2, "短前提选值后只查询固定输入的剩余公式");
+        for condition in [&wide, &data, &domain, &blocked, &second] {
+            assert_eq!(unseeded.cached_bool_value(condition).unwrap(), Some(true));
+        }
+        unseeded.rollback_transaction(tx);
+    });
+}
+
+#[test]
+fn boolean_target_witness_repairs_local_dependencies_and_rejects_conflicts() {
+    in_default_process("boolean_target_witness_repairs_local_dependencies_and_rejects_conflicts", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let fields: Vec<_> = (0..3).map(|_| solver.declare_bitvector(8, info)).collect();
+        let eq = |i: usize, value| Eq(Box::new(Var(fields[i])), Box::new(smtlib::bits64(value, 8)));
+        let prefix = eq(2, 42);
+        solver.assert(prefix.clone());
+        let zero = And(Box::new(eq(0, 0)), Box::new(eq(1, 0)));
+        assert_eq!(solver.check_sat_with(&zero, info), Sat);
+
+        let tx = solver.start_transaction();
+        let goal = And(Box::new(eq(0, 7)), Box::new(eq(1, 9)));
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_for_bool(&goal, info), Sat);
+        assert_eq!(z3_timeout::test_query_count() - before, 0, "后继目标只需局部修补");
+        for condition in [&prefix, &goal] {
+            assert_eq!(solver.cached_bool_value(condition).unwrap(), Some(true));
+        }
+
+        let impossible = And(Box::new(goal), Box::new(eq(2, 43)));
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_for_bool(&impossible, info), Unsat);
+        assert_eq!(z3_timeout::test_query_count() - before, 1, "修补违反原断言时仍需完整认证");
+        assert_eq!(solver.cached_bool_value(&prefix).unwrap(), Some(true));
+        solver.rollback_transaction(tx);
     });
 }
