@@ -1,10 +1,12 @@
 //! RISC-V target 的配置、模型初始化与已有 RV32／RV64 实现。
 use super::*;
 pub(in crate::isarch) mod execution;
+mod input_plan;
 mod platform;
 pub mod pma;
 mod pmp;
 pub mod vector_primops;
+pub(crate) use input_plan::{instruction_width_matches, INSTRUCTION_CODECS};
 pub use platform::RiscvPlatformConfig;
 pub use pmp::{PmpConfig, PmpMode};
 
@@ -14,6 +16,11 @@ fn validate_initial_state(entries: &[InitialRegisterConfig]) -> Result<(), Strin
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod encoding_slice_tests;
+#[cfg(test)]
+mod value_hint_tests;
 
 pub trait RISCV<B: BV>: Target<B> {
     fn pmp_symbolic(&self) -> bool;
@@ -173,6 +180,23 @@ impl<B: BV> Default for RV32<B> {
 }
 
 impl<B: BV> Target<B> for RV32<B> {
+    fn instruction_codecs(&self) -> &'static [InstructionCodec] {
+        INSTRUCTION_CODECS
+    }
+
+    fn encoding_slice_layout(&self, clause: &str) -> Option<EncodingLayout> {
+        input_plan::clause_layout(clause)
+    }
+    fn validate_slice_encoding(&self, instruction: FixedInstruction) -> Result<(), String> {
+        input_plan::validate_slice_encoding(instruction)
+    }
+    fn value_hint_registers(&self, dimension: ValueHintTarget) -> Option<ValueHintRegisters> {
+        Some(input_plan::value_hint_registers(dimension))
+    }
+    fn value_hint_regions(&self) -> Vec<(u64, u64)> {
+        input_plan::pma_hint_regions(self.platform.pma_regions.as_deref())
+    }
+
     fn execution_function(&self, symtab: &Symtab) -> Option<Name> {
         execution::entry(symtab)
     }
@@ -298,6 +322,23 @@ impl<B: BV> Default for RV64<B> {
 }
 
 impl<B: BV> Target<B> for RV64<B> {
+    fn instruction_codecs(&self) -> &'static [InstructionCodec] {
+        INSTRUCTION_CODECS
+    }
+
+    fn encoding_slice_layout(&self, clause: &str) -> Option<EncodingLayout> {
+        input_plan::clause_layout(clause)
+    }
+    fn validate_slice_encoding(&self, instruction: FixedInstruction) -> Result<(), String> {
+        input_plan::validate_slice_encoding(instruction)
+    }
+    fn value_hint_registers(&self, dimension: ValueHintTarget) -> Option<ValueHintRegisters> {
+        Some(input_plan::value_hint_registers(dimension))
+    }
+    fn value_hint_regions(&self) -> Vec<(u64, u64)> {
+        input_plan::pma_hint_regions(self.platform.pma_regions.as_deref())
+    }
+
     fn execution_function(&self, symtab: &Symtab) -> Option<Name> {
         execution::entry(symtab)
     }

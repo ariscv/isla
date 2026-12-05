@@ -1,10 +1,13 @@
 pub mod riscv;
 pub use riscv::{RISCV, RV32, RV64};
 
+use super::encoding_slices::EncodingLayout;
+use super::exec::FixedInstruction;
+use super::value_hints::ValueHintRegisters;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use isla_lib::bitvector::BV;
-use isla_lib::config::{InitialRegisterConfig, SymbolicRegisterConfig};
+use isla_lib::config::{InitialRegisterConfig, SymbolicRegisterConfig, ValueHintTarget};
 use isla_lib::error::ExecError;
 use isla_lib::fmtval::FmtVal;
 use isla_lib::ir::{Bindings, IRTypeInfo, Name, SharedState, Symtab, Ty, UVal, Val};
@@ -57,6 +60,14 @@ impl<B: BV> PreStateCtx<B> {
     }
 }
 
+/// 同一指令宽度下配对的 IR 编码与译码入口。
+#[derive(Clone, Copy)]
+pub struct InstructionCodec {
+    pub width: u32,
+    pub encoder: &'static str,
+    pub decoder: &'static str,
+}
+
 pub trait Target<B: BV>
 where
     Self: Sync,
@@ -70,6 +81,29 @@ where
     }
 
     fn reg_list(&self) -> Vec<String>;
+
+    /// 按编码优先级列出目标的入口。
+    fn instruction_codecs(&self) -> &'static [InstructionCodec] {
+        &[]
+    }
+
+    /// 按归一化的 clause 名查询编码分片布局。
+    fn encoding_slice_layout(&self, _: &str) -> Option<EncodingLayout> {
+        None
+    }
+
+    fn validate_slice_encoding(&self, _: FixedInstruction) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn value_hint_registers(&self, _: ValueHintTarget) -> Option<ValueHintRegisters> {
+        None
+    }
+
+    /// 目标平台提供的具体区域边界，作为值域提示的优先锚点。
+    fn value_hint_regions(&self) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
 
     fn validate_initial_state(&self, entries: &[InitialRegisterConfig]) -> Result<(), String> {
         let _ = entries;

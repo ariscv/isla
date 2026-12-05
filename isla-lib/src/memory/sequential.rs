@@ -2,7 +2,7 @@
 //! 建模符号内存，使同一条执行路径内同地址读写保持一致：
 //!
 //! - 读：读值 == 逐字节 `Select` 后按小端 `Concat` 拼接（低地址在低位，与
-//!   sail-riscv RV64 小端一致）；
+//!   小端字节序一致）；
 //! - 写：对写数据逐字节 `Extract` 构造 `Store` 链；普通写发出事件即提交，
 //!   独占写按返回 Bool 条件提交，之后同一路径的读写都基于新数组；
 //! - Concrete／Constrained 区域：按需将具体内容或生成器约束接入初始数组；
@@ -15,19 +15,21 @@
 //!   access fault，**fault 路径是合法输出、不许被内存层抹掉**；
 //! - **判死区域（`region_type = "excluded"`）**：声明"这一段
 //!   不关心，遇到了是 unsat"。符号读写地址追加 NOT(与判死区域并集重叠)
-//!   约束（`smt_excluded_constraint`），并沿用“回调追加约束后立即
-//!   check_sat”机制——与路径既有断言（如模型侧 PMA 分支）联立 Unsat 时
-//!   立即以 BadRead/BadWrite 判死、不发出访存事件；具体地址与判死区域
+//!   约束（`smt_excluded_constraint`）。读在取初值前检查，写在添加约束后检查。
+//!   与路径既有断言联立 Unsat 时立即以 BadRead/BadWrite 判死且不发出访存事件。
+//!   具体地址与判死区域
 //!   重叠时由 `Memory` 的具体地址分派直接 BadRead/BadWrite。判死对读和
 //!   写一视同仁；零判死区域 = 零约束零开销，与默认一致。
 //!
 //! 范式来源：上游 isla-testgen 的 `SeqMemory`（esop22 谱系，与本仓 f06371f
 //! 的 API 有差异，按本仓源码改写）。
 //!
+use super::{
+    project_region_address, smt_excluded_constraint, symbolic_region_matches, Memory, MemoryCallbacks, Region,
+};
 use crate::bitvector::BV;
 use crate::ir::Val;
 use crate::log;
-use crate::memory::{smt_excluded_constraint, Memory, MemoryCallbacks, Region};
 use crate::primop_util::{length_bits, smt_value};
 use crate::smt::smtlib::{bits64, Def, Exp, Ty};
 use crate::smt::{ReadOpts, Solver, Sym, WriteOpts};
@@ -130,6 +132,20 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         true
     }
 
+    fn symbolic_read_address_constraint(
+        &self,
+        regions: &[Region<B>],
+        solver: &mut Solver<B>,
+        address: &Val<B>,
+        bytes: u32,
+    ) -> Option<Exp<Sym>> {
+        if regions.iter().any(|region| matches!(region, Region::Excluded(_))) {
+            smt_excluded_constraint(regions, &self.array_address(address, solver), bytes, solver)
+        } else {
+            None
+        }
+    }
+
     fn symbolic_read(
         &self,
         regions: &[Region<B>],
@@ -153,24 +169,8 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
                     Exp::Bvadd(Box::new(array_addr.clone()), Box::new(bits64(u64::from(i), self.addr_size))),
                     SourceLoc::unknown(),
                 );
-                let region_addr = if self.addr_size > 64 {
-                    Exp::Extract(63, 0, Box::new(Exp::Var(byte_addr)))
-                } else if self.addr_size < 64 {
-                    Exp::ZeroExtend(64 - self.addr_size, Box::new(Exp::Var(byte_addr)))
-                } else {
-                    Exp::Var(byte_addr)
-                };
-                let mut unmatched = Exp::Bool(true);
-                for (region_index, region) in regions.iter().enumerate() {
-                    if matches!(region, Region::Excluded(_)) {
-                        continue;
-                    }
-                    let range = region.region_range();
-                    let in_region = Exp::And(
-                        Box::new(Exp::Bvule(Box::new(bits64(range.start, 64)), Box::new(region_addr.clone()))),
-                        Box::new(Exp::Bvult(Box::new(region_addr.clone()), Box::new(bits64(range.end, 64)))),
-                    );
-                    let selected = Exp::And(Box::new(unmatched.clone()), Box::new(in_region.clone()));
+                let region_addr = project_region_address(Exp::Var(byte_addr), self.addr_size);
+                for (region_index, region, selected) in symbolic_region_matches(regions, &region_addr) {
                     let initial_byte = if let Region::Concrete(_, contents) = region {
                         let mut initial_byte = bits64(0, 8);
                         let mut entries: Vec<_> = contents.iter().collect();
@@ -233,20 +233,14 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
                             Box::new(Exp::Eq(Box::new(initial), Box::new(initial_byte))),
                         ));
                     }
-                    unmatched = Exp::And(Box::new(unmatched), Box::new(Exp::Not(Box::new(in_region))));
                 }
             }
         }
 
         let version = solver.select_ram_for_read(self.memory_var);
-        let not_overlap = smt_excluded_constraint(regions, &array_addr, bytes, solver);
-        let constrained = not_overlap.is_some();
         if matches!(address, Val::Bits(_)) {
             if let Some(data) = solver.concrete_ram_read(version, &array_addr, self.addr_size, bytes) {
-                if let Some(not_overlap) = not_overlap {
-                    solver.assert(not_overlap);
-                }
-                return (Val::Bits(data), constrained);
+                return (Val::Bits(data), false);
             }
         }
 
@@ -255,12 +249,8 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
             Box::new(Exp::Var(value)),
             Box::new(smt_read_exp(version, &array_addr, self.addr_size, u64::from(bytes))),
         );
-        // 保留读地址约束与读等式的断言顺序。Memory 在存在排除区域时仍立即判死。
-        solver.assert(match not_overlap {
-            Some(not_overlap) => Exp::And(Box::new(not_overlap), Box::new(read_prop)),
-            None => read_prop,
-        });
-        (Val::Symbolic(value), constrained)
+        solver.assert(read_prop);
+        (Val::Symbolic(value), false)
     }
 
     fn symbolic_write(

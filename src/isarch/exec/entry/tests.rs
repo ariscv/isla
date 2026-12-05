@@ -967,11 +967,18 @@ fn frozen_rv64_entry_groups() {
                 SourceLoc::unknown(),
             )
             .unwrap();
-        let payload = super::super::symbolic_args_from_types(name, &shared_state, &mut solver).unwrap();
+        let payload = super::super::symbolic_args_from_types(execute, name, &shared_state, &mut solver).unwrap();
         let args = [Val::Ctor(shared_state.symtab.lookup(name), Box::new(payload))];
         let base = checkpoint(&mut solver);
-        let encodings =
-            super::super::encoding_paths(&args[0], &shared_state, &initial_regs, &lets, base.clone()).unwrap();
+        let encodings = super::super::encoding_paths(
+            target.instruction_codecs(),
+            &args[0],
+            &shared_state,
+            &initial_regs,
+            &lets,
+            base.clone(),
+        )
+        .unwrap();
         assert_eq!(encodings.len(), raw, "{name}");
         let planned = plan(encodings, &base, execute, &args, &shared_state, &task);
         assert_eq!(planned.len(), expected, "{name}");

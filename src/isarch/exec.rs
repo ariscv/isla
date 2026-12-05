@@ -3,10 +3,12 @@ use super::encoding::encoding_paths;
 use super::memory_builder;
 use super::memory_model;
 use super::solve_summary::SolveSummary;
-use super::target::{validate_fixed_prestate_value, Target, RISCV};
+#[cfg(test)]
+use super::target::riscv::INSTRUCTION_CODECS;
+use super::target::{validate_fixed_prestate_value, InstructionCodec, Target};
 use super::timeout_report::TimeoutReporter;
 pub use super::timeout_report::{TimeoutReportConfig, TimeoutSmtOutput};
-use super::{get_all_clause_names, list_instructions, try_get_assembly_encdec, try_get_assembly_name};
+use super::{get_all_clause_names, list_instructions, try_encode_instruction, try_get_assembly_name};
 use isla_lib::bitvector::BV;
 use isla_lib::config::{ExecutionLimitsConfig, MergeEnumerationMode};
 use isla_lib::error::IslaError;
@@ -65,7 +67,7 @@ pub fn parse_fixed_instruction_bits(text: &str) -> Result<FixedInstruction, Stri
         return Err("--instruction-bits 含非十六进制字符".to_string());
     }
     let bits = u64::from_str_radix(digits, 16).expect("已验证的十六进制编码应可解析");
-    if (width == 16 && bits & 3 == 3) || (width == 32 && bits & 3 != 3) {
+    if !super::target::riscv::instruction_width_matches(FixedInstruction { bits, width }) {
         return Err("--instruction-bits 的编码长度与低两位不符".to_string());
     }
     Ok(FixedInstruction { bits, width })
@@ -165,7 +167,7 @@ pub(crate) fn concrete_function_result<'ir, B: BV + Send + Sync>(
     Ok(values.remove(0))
 }
 
-/// `--instruction-bits` 译码（concrete_function_result → zext_decode）使用的
+/// 固定指令译码使用的
 /// 寄存器环境：初始具体寄存器表 + `--prestate`/分片钉值覆盖。
 ///
 /// 根因修复（G6/E/P1 三次撞到的 smt.rs:2168 "Could not get Z3 func_decl" 启动期
@@ -205,20 +207,19 @@ pub(crate) fn decode_register_bindings<'ir, B: BV>(
 }
 
 fn decode_fixed_instruction<'ir, B: BV + Send + Sync>(
+    codecs: &[InstructionCodec],
     fixed: FixedInstruction,
     instruction_name: &str,
     shared_state: &'ir SharedState<'ir, B>,
     regs: &RegisterBindings<'ir, B>,
     lets: &Bindings<'ir, B>,
 ) -> Result<Val<B>, String> {
-    let compressed = fixed.width == 16;
-    let decoded = concrete_function_result(
-        if compressed { "zext_decode_compressed" } else { "zext_decode" },
-        Val::Bits(B::new(fixed.bits, fixed.width)),
-        shared_state,
-        regs,
-        lets,
-    )?;
+    let codec = codecs
+        .iter()
+        .find(|codec| codec.width == fixed.width)
+        .ok_or_else(|| format!("目标没有 {} 位固定编码的译码入口", fixed.width))?;
+    let decoded =
+        concrete_function_result(codec.decoder, Val::Bits(B::new(fixed.bits, fixed.width)), shared_state, regs, lets)?;
     let Val::Ctor(ctor, _) = &decoded else {
         return Err("固定编码没有译码为指令构造子".to_string());
     };
@@ -230,36 +231,20 @@ fn decode_fixed_instruction<'ir, B: BV + Send + Sync>(
             zencode::decode(shared_state.symtab.to_str_demangled(expected))
         ));
     }
-    let encoded = concrete_function_result(
-        if compressed { "zencdec_compressed_forwards" } else { "zencdec_forwards" },
-        decoded.clone(),
-        shared_state,
-        regs,
-        lets,
-    )?;
+    let encoded = concrete_function_result(codec.encoder, decoded.clone(), shared_state, regs, lets)?;
     if encoded != Val::Bits(B::new(fixed.bits, fixed.width)) {
         return Err(format!("固定编码译码后重新编码不一致: {:?}", encoded));
     }
     Ok(decoded)
 }
 
-/// encdec 守卫过滤：`zencdec_forwards` 产出的编码用
-/// `zext_decode`（encdec 映射的 backwards 方向——`when` 守卫在译码侧
-/// 生效）译回，构造子与原指令一致才放行。
-///
-/// 以未定义的 ldu 编码为例，solve-state 对 union 载荷的自由求解选中了
-/// execute 域内合法但 encdec 域外的参数组合（`LOAD(is_unsigned=true,
-/// width=8)`，RV64 无 ldu，`valid_load_encdec` 对其返回 false）。物化门
-/// 信任的 `zencdec_forwards` 在真实物化环境（载荷的 %i64 字段以 64 位
-/// Bits 形态从 model 取回，实跑观察值为 0x8000_0000_0000_0009 一类的
-/// 未约束垃圾值）下越过 when 守卫产出了 funct3=111 的编码；而
-/// `zencdec_backwards` 对同一编码正确译出 ILLEGAL。encdec 守卫一致性
-/// 因此以"译码回环"为准——这也是 DUT 侧的真实接受度。
+/// 用目标的译码入口回环检查编码守卫，确认译码所得构造子与原指令一致。
 ///
 /// 返回 `Ok(false)` 表示编码被守卫拒绝（调用方丢弃该路径并计数
 /// `encdec-guard-reject`）；`Err` 表示译码器本身执行出错（内部错误按
 /// "查不到不编造"丢弃路径并记诊断，不静默放行）。
 pub(crate) fn encdec_guard_roundtrip_ok<B: BV>(
+    codecs: &[InstructionCodec],
     instruction_ctor: Name,
     encdec_bits: &Val<B>,
     shared_state: &SharedState<B>,
@@ -269,18 +254,13 @@ pub(crate) fn encdec_guard_roundtrip_ok<B: BV>(
 ) -> Result<bool, ExecError> {
     let bits_len = match encdec_bits {
         Val::Bits(bits) => bits.len(),
-        other => return Err(ExecError::Unreachable(format!("zencdec_forwards 返回非位向量编码: {:?}", other))),
+        other => return Err(ExecError::Unreachable(format!("编码函数返回非位向量: {:?}", other))),
     };
-    let function = match bits_len {
-        16 => "zext_decode_compressed",
-        32 => "zext_decode",
-        other => {
-            return Err(ExecError::Unreachable(format!(
-                "zencdec_forwards 产出 {} 位编码，只支持 16/32 位译码回环",
-                other
-            )))
-        }
-    };
+    let function = codecs
+        .iter()
+        .find(|codec| codec.width == bits_len)
+        .ok_or_else(|| ExecError::Unreachable(format!("目标没有 {} 位编码的译码入口", bits_len)))?
+        .decoder;
     let collected: Arc<Mutex<Vec<Result<Option<Val<B>>, ExecError>>>> = Arc::new(Mutex::new(Vec::new()));
     {
         let sink = Arc::clone(&collected);
@@ -1318,7 +1298,7 @@ pub fn solve_state_main<'ir, B: BV>(
     regs: &'ir RegisterBindings<'ir, B>,
     lets: &'ir Bindings<'ir, B>,
     initial_memory: Option<isla_lib::memory::Memory<B>>,
-    target: &mut dyn RISCV<B>,
+    target: &mut dyn Target<B>,
     clauses: &[String],
     extensions: &[String],
     instruction_names: &[String],
@@ -1331,7 +1311,7 @@ pub fn solve_state_main<'ir, B: BV>(
     timeout_report_config: TimeoutReportConfig,
     fixed_inputs: &FixedSolveInputs<B>,
     value_hints: &[isla_lib::config::ValueHintConfig],
-    region_configs: super::value_hints::RegionConfigInput<'_>,
+    memory_regions: Option<&[isla_lib::config::MemoryRegionConfig]>,
     encoding_slices: &[isla_lib::config::EncodingSliceConfig],
     sample_options: &super::samples::SampleOptions,
 ) -> bool {
@@ -1451,6 +1431,7 @@ pub fn solve_state_main<'ir, B: BV>(
         // hint）组合是配置级爆炸面，分片激活时该 clause 的 value_hints 批
         // 让位并记日志；无分片声明时维持 P1 的 hint 批计划。
         let slice_batches = match super::encoding_slices::plan_slice_batches(
+            target,
             encoding_slices,
             &clause,
             shared_state,
@@ -1505,9 +1486,10 @@ pub fn solve_state_main<'ir, B: BV>(
         let batches = match slice_batches {
             Some(batches) => batches,
             None => match super::value_hints::plan_solve_batches(
+                target,
                 value_hints,
                 &clause,
-                region_configs,
+                memory_regions,
                 shared_state,
                 regs,
                 lets,
@@ -1678,26 +1660,20 @@ pub fn solve_state_main<'ir, B: BV>(
 
 #[allow(non_snake_case)]
 fn symbolic_args_from_types<B: BV>(
+    execution_function: Name,
     instruction_name: &str,
     shared_state: &SharedState<B>,
     solver: &mut Solver<B>,
 ) -> Result<Val<B>, ExecError> {
-    // 查找指令的构造函数名称
     let ctor_name = shared_state.symtab.lookup(instruction_name);
-
-    // 从 union 类型信息中获取构造函数的参数类型
-    let instruction_union = shared_state.type_info.unions.get(&shared_state.symtab.lookup("zinstruction"));
-
-    let Some(union_members) = instruction_union else {
-        // zinstruction union 不存在
-        panic!("run_symbolic_execute: 在symtab中没找到符号'zinstruction'");
+    let (args, _, _) = shared_state.functions.get(&execution_function).expect("指令执行入口必须存在");
+    let [(_, Ty::Union(instruction_union))] = args.as_slice() else {
+        panic!("指令执行入口必须接收一个指令联合类型参数");
     };
-
-    // 查找当前构造函数的类型
+    let union_members = shared_state.type_info.unions.get(instruction_union).expect("指令联合类型必须存在");
     let Some((_, ctor_ty)) = union_members.iter().find(|(n, _ty)| *n == ctor_name) else {
-        // 指令不在 zinstruction union 中（可能是其他架构的指令）
         return Err(ExecError::Type(
-            format!("指令 '{}' 不在 zinstruction union 中", instruction_name),
+            format!("指令 '{}' 不在 {} 联合类型中", instruction_name, shared_state.symtab.to_str(*instruction_union)),
             SourceLoc::unknown(),
         ));
     };
@@ -1705,12 +1681,19 @@ fn symbolic_args_from_types<B: BV>(
     symbolic(ctor_ty, shared_state, solver, SourceLoc::unknown())
 }
 
-struct BatchOutcome {
+pub(super) struct BatchOutcome {
     items: Vec<AssemGenJsonItem>,
     summary: SolveSummary,
     diagnostics: Vec<serde_json::Value>,
     error: Option<ExecError>,
     encdec_guard_rejects: usize,
+}
+
+#[cfg(test)]
+impl BatchOutcome {
+    pub(super) fn json_items(&self) -> serde_json::Value {
+        serde_json::to_value(&self.items).unwrap()
+    }
 }
 
 fn can_share_entries(limits: &ExecutionLimits, has_case_budget: bool) -> bool {
@@ -1721,8 +1704,8 @@ fn can_share_entries(limits: &ExecutionLimits, has_case_budget: bool) -> bool {
         && limits.on_limit_reached != Some(isla_lib::executor::LimitBehavior::Concretize)
 }
 
-fn run_symbolic_execute_with_target<'ir, B: BV>(
-    target: &mut dyn RISCV<B>,
+pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
+    target: &mut dyn Target<B>,
     instruction_name: &str,
     shared_state: &SharedState<'ir, B>,
     regs: &'ir RegisterBindings<'ir, B>,
@@ -1941,8 +1924,11 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         Some(isla_lib::smt::SmtResult::Error(error)) => return Err(ExecError::Smt(error)),
     }
 
+    let codecs = target.instruction_codecs();
+    let execution_function = target.execution_function(&shared_state.symtab);
     let instruction = if let Some(fixed) = fixed_inputs.instruction {
         decode_fixed_instruction(
+            codecs,
             fixed,
             instruction_name,
             shared_state,
@@ -1954,7 +1940,15 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         .map_err(|error| ExecError::Type(error, SourceLoc::command_line()))?
     } else {
         let ctor_name = shared_state.symtab.lookup(instruction_name);
-        Val::<B>::Ctor(ctor_name, Box::new(symbolic_args_from_types(instruction_name, shared_state, &mut solver)?))
+        Val::<B>::Ctor(
+            ctor_name,
+            Box::new(symbolic_args_from_types(
+                execution_function.expect("目标模型缺少执行入口"),
+                instruction_name,
+                shared_state,
+                &mut solver,
+            )?),
+        )
     };
     let fun_args = vec![instruction];
     log!(log::SYM_EXEC, &format!("fun_args:{:?}", fun_args));
@@ -1967,7 +1961,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
     // 创建checkpoint，包含符号化变量
     let cp = checkpoint(&mut solver);
     // 复用真实编码映射的载荷和守卫；执行入口只接受当前配置中可编码的指令域。
-    let entry_encodings = encoding_paths(&fun_args[0], shared_state, &symbolic_regs, lets, cp.clone())?;
+    let entry_encodings = encoding_paths(codecs, &fun_args[0], shared_state, &symbolic_regs, lets, cp.clone())?;
     let encoding_roots = entry_encodings.len();
     if encoding_roots == 0 {
         let mut summary = SolveSummary { inapplicable_batches: 1, ..SolveSummary::default() };
@@ -1983,7 +1977,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         });
     }
 
-    let function = target.execution_function(&shared_state.symtab).expect("目标模型缺少执行入口");
+    let function = execution_function.expect("目标模型缺少执行入口");
     let mut path_limits = execution_limits.clone();
     path_limits.collect_merge_definitions |= samples.path_cache.write.is_some();
     let task_state = TaskState::new().with_execution_limits(path_limits).with_program_control();
@@ -2480,6 +2474,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                             }
                         }
                         let encodings = match encoding_paths(
+                            codecs,
                             &fun_args[0],
                             shared_state,
                             &symbolic_regs,
@@ -2727,7 +2722,8 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                                                 Some(asm) => test_ins = asm,
                                                 None => continue,
                                             }
-                                            let asm_encdec_opt = match try_get_assembly_encdec(
+                                            let asm_encdec_opt = match try_encode_instruction(
+                                                codecs,
                                                 arg_val.clone(),
                                                 shared_state,
                                                 &concrete_regs,
@@ -2745,6 +2741,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                                                                     }
                                                                 };
                                                                 match encdec_guard_roundtrip_ok(
+                                                                    codecs,
                                                                     expected_ctor,
                                                                     &val,
                                                                     shared_state,
@@ -4057,6 +4054,9 @@ mod tests {
             renamed: Option<(Name, Name)>,
         }
         impl Target<B64> for EncodingTarget {
+            fn instruction_codecs(&self) -> &'static [InstructionCodec] {
+                INSTRUCTION_CODECS
+            }
             fn arch_name(&self) -> &'static str {
                 if self.renamed.is_some() {
                     "fixture"
@@ -4110,11 +4110,6 @@ mod tests {
             }
             fn pre_state_mut(&mut self) -> &mut PreStateCtx<B64> {
                 &mut self.pre_state
-            }
-        }
-        impl RISCV<B64> for EncodingTarget {
-            fn pmp_symbolic(&self) -> bool {
-                false
             }
         }
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
@@ -4802,6 +4797,9 @@ mod tests {
             pre_state: PreStateCtx<B129>,
         }
         impl Target<B129> for VectorTarget {
+            fn instruction_codecs(&self) -> &'static [InstructionCodec] {
+                INSTRUCTION_CODECS
+            }
             fn execution_function(&self, symtab: &Symtab) -> Option<Name> {
                 super::super::target::riscv::execution::entry(symtab)
             }
@@ -4822,11 +4820,6 @@ mod tests {
             }
             fn pre_state_mut(&mut self) -> &mut PreStateCtx<B129> {
                 &mut self.pre_state
-            }
-        }
-        impl RISCV<B129> for VectorTarget {
-            fn pmp_symbolic(&self) -> bool {
-                false
             }
         }
 
@@ -4944,6 +4937,9 @@ mod tests {
             expected: Option<B64>,
         }
         impl Target<B64> for ConstrainedTarget {
+            fn instruction_codecs(&self) -> &'static [InstructionCodec] {
+                INSTRUCTION_CODECS
+            }
             fn witness_preference(&self, instruction: &str, symtab: &Symtab) -> Result<Option<Exp<Sym>>, ExecError> {
                 super::super::target::riscv::execution::witness_preference(&self.pre_state, instruction, symtab)
             }
@@ -4982,11 +4978,6 @@ mod tests {
                     solver.assert_eq(smtlib::Exp::Var(*bits), smtlib::Exp::Bits64(expected));
                 }
                 Ok(())
-            }
-        }
-        impl RISCV<B64> for ConstrainedTarget {
-            fn pmp_symbolic(&self) -> bool {
-                false
             }
         }
 
@@ -6083,7 +6074,8 @@ mod tests {
         let bits = Val::Bits(B129::new(0x0000b103, 32));
         for merge in [false, true] {
             let limits = ExecutionLimits::default().with_path_merging(merge);
-            assert!(encdec_guard_roundtrip_ok(load, &bits, &shared, &decode_regs, &lets, &limits).unwrap());
+            assert!(encdec_guard_roundtrip_ok(INSTRUCTION_CODECS, load, &bits, &shared, &decode_regs, &lets, &limits)
+                .unwrap());
         }
         // 用夹具构造子及最小译码体单独检验策略传递；未初始化 Bool 是
         // 新 solver 自己声明的值，不携带主 solver 的符号。
@@ -6110,7 +6102,8 @@ mod tests {
         for merge in [false, true] {
             shared.execution_stats.reset();
             let limits = ExecutionLimits::default().with_path_merging(merge);
-            assert!(encdec_guard_roundtrip_ok(illegal, &bits, &shared, &gate_regs, &lets, &limits).unwrap());
+            assert!(encdec_guard_roundtrip_ok(INSTRUCTION_CODECS, illegal, &bits, &shared, &gate_regs, &lets, &limits)
+                .unwrap());
             assert_eq!(shared.execution_stats.fork_json(&shared.symtab)["total"], usize::from(!merge));
             assert_eq!(shared.execution_stats.merge_json()["successes"], usize::from(merge));
         }
@@ -6126,8 +6119,16 @@ mod tests {
         // 32'h7e8e_7003：imm=0x7e8, rs1=x28, funct3=111, rd=x0, opcode=0000011
         let ldu_bits = Val::Bits(B129::new(0x7e8e_7003, 32));
         assert!(
-            !encdec_guard_roundtrip_ok(load_ctor, &ldu_bits, &shared_state, &regs, &lets, &ExecutionLimits::default())
-                .unwrap(),
+            !encdec_guard_roundtrip_ok(
+                INSTRUCTION_CODECS,
+                load_ctor,
+                &ldu_bits,
+                &shared_state,
+                &regs,
+                &lets,
+                &ExecutionLimits::default()
+            )
+            .unwrap(),
             "ldu 编码（funct3=111）应被 encdec 守卫回环拒绝"
         );
     }
@@ -6141,15 +6142,31 @@ mod tests {
         // 32'h0900_402f：funct5=amoswap, funct3=100（16 字节 q），实跑产物形态
         let swap_q = Val::Bits(B129::new(0x0900_402f, 32));
         assert!(
-            !encdec_guard_roundtrip_ok(amo_ctor, &swap_q, &shared_state, &regs, &lets, &ExecutionLimits::default())
-                .unwrap(),
+            !encdec_guard_roundtrip_ok(
+                INSTRUCTION_CODECS,
+                amo_ctor,
+                &swap_q,
+                &shared_state,
+                &regs,
+                &lets,
+                &ExecutionLimits::default()
+            )
+            .unwrap(),
             "amoswap.q 编码（无 16 字节 swap）应被回环拒绝"
         );
         // amoswap.h（Zabha）译回 zAMO，放行
         let swap_h = Val::Bits(B129::new(0x09ff_902f, 32));
         assert!(
-            encdec_guard_roundtrip_ok(amo_ctor, &swap_h, &shared_state, &regs, &lets, &ExecutionLimits::default())
-                .unwrap(),
+            encdec_guard_roundtrip_ok(
+                INSTRUCTION_CODECS,
+                amo_ctor,
+                &swap_h,
+                &shared_state,
+                &regs,
+                &lets,
+                &ExecutionLimits::default()
+            )
+            .unwrap(),
             "Zabha amoswap.h 编码应译回 zAMO 并通过回环"
         );
     }
@@ -6164,14 +6181,30 @@ mod tests {
         let vsseg_ctor = shared_state.symtab.lookup("zVSSEGTYPE");
         let vse8 = Val::Bits(B129::new(0x0000_0027, 32));
         assert!(
-            encdec_guard_roundtrip_ok(vsseg_ctor, &vse8, &shared_state, &regs, &lets, &ExecutionLimits::default())
-                .unwrap(),
+            encdec_guard_roundtrip_ok(
+                INSTRUCTION_CODECS,
+                vsseg_ctor,
+                &vse8,
+                &shared_state,
+                &regs,
+                &lets,
+                &ExecutionLimits::default()
+            )
+            .unwrap(),
             "vse8.v 编码应译回 zVSSEGTYPE 并通过回环"
         );
         let load_ctor = shared_state.symtab.lookup("zLOAD");
         assert!(
-            !encdec_guard_roundtrip_ok(load_ctor, &vse8, &shared_state, &regs, &lets, &ExecutionLimits::default())
-                .unwrap(),
+            !encdec_guard_roundtrip_ok(
+                INSTRUCTION_CODECS,
+                load_ctor,
+                &vse8,
+                &shared_state,
+                &regs,
+                &lets,
+                &ExecutionLimits::default()
+            )
+            .unwrap(),
             "向量 store 编码对 zLOAD 构造子应拒绝"
         );
     }
@@ -6184,8 +6217,16 @@ mod tests {
         // 32'h4000_0003：imm=0x400, rs1=x0, funct3=000, rd=x0, opcode=0000011（lb）
         let lb_bits = Val::Bits(B129::new(0x4000_0003, 32));
         assert!(
-            encdec_guard_roundtrip_ok(load_ctor, &lb_bits, &shared_state, &regs, &lets, &ExecutionLimits::default())
-                .unwrap(),
+            encdec_guard_roundtrip_ok(
+                INSTRUCTION_CODECS,
+                load_ctor,
+                &lb_bits,
+                &shared_state,
+                &regs,
+                &lets,
+                &ExecutionLimits::default()
+            )
+            .unwrap(),
             "合法 lb 编码应通过 encdec 守卫回环"
         );
     }
@@ -6198,14 +6239,30 @@ mod tests {
         let nop_bits = Val::Bits(B129::new(0x0001, 16));
         let c_nop_ctor = shared_state.symtab.lookup("zC_NOP");
         assert!(
-            encdec_guard_roundtrip_ok(c_nop_ctor, &nop_bits, &shared_state, &regs, &lets, &ExecutionLimits::default())
-                .unwrap(),
+            encdec_guard_roundtrip_ok(
+                INSTRUCTION_CODECS,
+                c_nop_ctor,
+                &nop_bits,
+                &shared_state,
+                &regs,
+                &lets,
+                &ExecutionLimits::default()
+            )
+            .unwrap(),
             "c.nop 编码应译回 zC_NOP 并通过回环"
         );
         let load_ctor = shared_state.symtab.lookup("zLOAD");
         assert!(
-            !encdec_guard_roundtrip_ok(load_ctor, &nop_bits, &shared_state, &regs, &lets, &ExecutionLimits::default())
-                .unwrap(),
+            !encdec_guard_roundtrip_ok(
+                INSTRUCTION_CODECS,
+                load_ctor,
+                &nop_bits,
+                &shared_state,
+                &regs,
+                &lets,
+                &ExecutionLimits::default()
+            )
+            .unwrap(),
             "编码译回的构造子与原指令不一致时应拒绝"
         );
     }
@@ -6216,6 +6273,7 @@ mod tests {
         let (shared_state, regs, lets) = encdec_guard_env();
         let load_ctor = shared_state.symtab.lookup("zLOAD");
         let err = encdec_guard_roundtrip_ok(
+            INSTRUCTION_CODECS,
             load_ctor,
             &Val::Bool(true),
             &shared_state,

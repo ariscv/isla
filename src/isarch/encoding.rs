@@ -1,4 +1,5 @@
 use super::is_mapping_rejection;
+use super::target::InstructionCodec;
 use isla_lib::bitvector::BV;
 use isla_lib::error::ExecError;
 use isla_lib::executor::stats::solver_failures::is_solver_failure;
@@ -123,6 +124,7 @@ fn mapping_paths<B: BV>(
 }
 
 pub(super) fn encoding_paths<B: BV>(
+    codecs: &[InstructionCodec],
     instruction: &Val<B>,
     shared_state: &SharedState<B>,
     pre_regs: &RegisterBindings<B>,
@@ -147,30 +149,19 @@ pub(super) fn encoding_paths<B: BV>(
             serde_json::json!({"phase":"encoding", "full_events":execution.trace().as_ref().map(|t|t.to_vec().len()).unwrap_or(0),"retained_events":isolated.trace().as_ref().map(|t|t.to_vec().len()).unwrap_or(0),"normal_simplification":true,"final_context_reused":true})
         )
     );
-    let normal = mapping_paths(
-        "zencdec_forwards",
-        instruction,
-        shared_state,
-        pre_regs,
-        lets,
-        isolated.clone(),
-        &execution,
-        &isolated,
-    )?;
-    let mut encoded = normal.encoded;
-    // 普通编码成功域保持优先；只有正常拒绝域才进入压缩编码。
-    for rejected in normal.rejected {
-        let compressed = mapping_paths(
-            "zencdec_compressed_forwards",
-            instruction,
-            shared_state,
-            pre_regs,
-            lets,
-            rejected,
-            &execution,
-            &isolated,
-        )?;
-        encoded.extend(compressed.encoded);
+    assert!(!codecs.is_empty(), "目标必须提供编码入口");
+    let mut encoded = Vec::new();
+    let mut pending = vec![isolated.clone()];
+    // 编码按目标声明的顺序尝试，只有正常拒绝域继续到下一入口。
+    for codec in codecs {
+        let mut rejected = Vec::new();
+        for start in pending {
+            let paths =
+                mapping_paths(codec.encoder, instruction, shared_state, pre_regs, lets, start, &execution, &isolated)?;
+            encoded.extend(paths.encoded);
+            rejected.extend(paths.rejected);
+        }
+        pending = rejected;
     }
     Ok(encoded)
 }
@@ -178,6 +169,7 @@ pub(super) fn encoding_paths<B: BV>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::isarch::target::riscv::INSTRUCTION_CODECS;
     use isla_lib::bitvector::b64::B64;
     use isla_lib::ir::ExitCause;
     use isla_lib::ir::{Def, Exp, IRTypeInfo, Instr, Loc, Name, SharedState, Symtab, Ty, UVal, RETURN};
@@ -222,10 +214,11 @@ mod tests {
             (CURRENT_EXCEPTION, UVal::Init(Val::String(String::new()))),
             (THROW_LOCATION, UVal::Init(Val::String(String::new()))),
         ]);
-        let error = encoding_paths(&Val::Unit, &shared, &RegisterBindings::new(), &lets, Checkpoint::new())
-            .err()
-            .unwrap()
-            .to_string();
+        let error =
+            encoding_paths(INSTRUCTION_CODECS, &Val::Unit, &shared, &RegisterBindings::new(), &lets, Checkpoint::new())
+                .err()
+                .unwrap()
+                .to_string();
         assert!(error.contains("current_exception"), "{error}");
         assert!(error.contains("core/types.sail:61"), "{error}");
         assert!(error.contains("非法架构"), "{error}");
@@ -335,6 +328,7 @@ mod tests {
             let mut solver = Solver::<B64>::new(&ctx);
             let input = solver.declare_bitvector(2, loc);
             let result = encoding_paths(
+                INSTRUCTION_CODECS,
                 &Val::Symbolic(input),
                 &shared,
                 &RegisterBindings::new(),
@@ -450,8 +444,15 @@ mod tests {
                 assert_eq!(all_normal.rejected.len(), if rejected { 1 } else { 0 });
             }
 
-            let result =
-                encoding_paths(&input, &shared, &RegisterBindings::new(), &Bindings::default(), execution).unwrap();
+            let result = encoding_paths(
+                INSTRUCTION_CODECS,
+                &input,
+                &shared,
+                &RegisterBindings::new(),
+                &Bindings::default(),
+                execution,
+            )
+            .unwrap();
             assert_eq!(result.len(), 1);
             let expected = if rejected {
                 B64::new(1, 16)
@@ -556,7 +557,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(candidates.encoded.len(), 2);
-            let result = encoding_paths(&instruction, &shared, &regs, &lets, full).unwrap();
+            let result = encoding_paths(INSTRUCTION_CODECS, &instruction, &shared, &regs, &lets, full).unwrap();
             assert_eq!(result.len(), 2);
             let values: HashSet<_> = result
                 .into_iter()
