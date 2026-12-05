@@ -404,6 +404,57 @@ fn accepts_translated_ram_holes_and_device_permission_faults() {
     }
 }
 
+#[test]
+fn svnapot_64k_lw_uses_the_virtual_subpage_offset() {
+    use crate::isarch::target::RiscvPte;
+    use isla_lib::executor::samples::MemoryCell;
+
+    const VA: u64 = 0x2000_3004;
+    const PA_BASE: u64 = 0x8020_0000;
+    const PA_SLOT: u64 = PA_BASE + 0x3000;
+    const VALUE: u32 = 0x1122_3344;
+
+    let (mut sample, mut platform, _) = load("sv39-load-1");
+    set_scalar_instruction(&mut sample, Access::Load, 4, false);
+    let va_bits = json!({"bits": format!("{VA:064b}")});
+    sample.pre_registers.insert("x1".into(), va_bits.clone());
+    sample.post_registers.insert("x1".into(), va_bits);
+    sample.post_registers.insert("x2".into(), json!({"bits": format!("{:064b}", u64::from(VALUE))}));
+    platform.isla["scenario"]["va"] = json!(VA);
+    platform.isla["scenario"]["instructions"] = json!([0x0000_a103]);
+
+    let middle_table = 0x8010_0000;
+    let bottom_table = 0x8010_1000;
+    let middle = RiscvPte::new(bottom_table >> 12, 1).bits;
+    let leaf = RiscvPte::new((PA_BASE >> 12) + 8, 0x43).bits | (1 << 63);
+    for memory in [&mut sample.pre_memory, &mut sample.post_memory] {
+        memory.retain(|cell| cell.address & !7 == 0x8020_0000);
+        for (address, pte) in
+            [(sample::pte_address(middle_table, VA, 1), middle), (sample::pte_address(bottom_table, VA, 0), leaf)]
+        {
+            memory.extend(pte.to_le_bytes().into_iter().enumerate().map(|(offset, value)| MemoryCell {
+                address: address + offset as u64,
+                value: Some(value),
+                bytes: 1,
+            }));
+        }
+        memory.extend(VALUE.to_le_bytes().into_iter().enumerate().map(|(offset, value)| MemoryCell {
+            address: PA_SLOT + 4 + offset as u64,
+            value: Some(value),
+            bytes: 1,
+        }));
+    }
+
+    let word = generate(&sample, &platform, EntryMode::Mprv)
+        .unwrap()
+        .writes
+        .into_iter()
+        .find(|word| word.address == PA_SLOT)
+        .unwrap();
+    assert_eq!(word.value, 0x1122_3344_5a5a_5a5a);
+    assert_eq!(word.expected_value, 0x1122_3344_5a5a_5a5a);
+}
+
 fn set_scalar_instruction(sample: &mut Sample, access: Access, width: u64, unsigned: bool) {
     let (ctor, fields) = match access {
         Access::Load => (

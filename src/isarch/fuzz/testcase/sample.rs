@@ -520,7 +520,11 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
             }
             if !invalid && !nonleaf && ppn & ((1 << (9 * level)) - 1) == 0 && matches!(cause, 0 | 4 | 5 | 6 | 7) {
                 let page_shift = 12 + 9 * level;
-                let pa = (ppn << 12) | (va & ((1u64 << page_shift) - 1));
+                let pa = if pte.bits >> 63 != 0 && level == 0 && ppn & 0xf == 8 {
+                    ((ppn & !0xf) << 12) | (va & 0xffff)
+                } else {
+                    (ppn << 12) | (va & ((1u64 << page_shift) - 1))
+                };
                 if platform.contains("device", pa & !7) {
                     return Err(GenerateError::OutsideCommonRam(pa));
                 }
