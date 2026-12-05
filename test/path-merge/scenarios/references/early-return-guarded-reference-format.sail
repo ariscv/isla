@@ -3,7 +3,7 @@
 // intent = "x=3 直接返回。其余输入选择寄存器写入，用读回值格式化并决定结果的最高位，下标 y 决定其余位。"
 // inputs = { path_x = 2, path_y = 1, path_v = 1 }
 // registers = ["R", "S"]
-// expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "RegionEscaped", count = 0 }, { reason = "IncompatibleState", count = 0 }, { reason = "StateEffect", count = 0 }, { reason = "UnknownDeferredMode", count = 0 }, { reason = "UnknownFiniteDomain", count = 0 }, { reason = "RetryOperand", count = 0 }, { reason = "Exit", count = 0 }, { reason = "UnionPayload", count = 0 }, { reason = "CalleeStateWrite", count = 0 }]
+// expect_rejections = [{ reason = "NoJoin", count = 0 }, { reason = "RegionEscaped", count = 0 }, { reason = "IncompatibleState", count = 0 }, { reason = "HostIo", count = 0 }, { reason = "UnknownDeferredMode", count = 0 }, { reason = "UnknownFiniteDomain", count = 0 }, { reason = "RetryOperand", count = 0 }, { reason = "Exit", count = 0 }, { reason = "UnionPayload", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0, 0], values = { out_value = "#x00", R = "#x00", S = "#x00" }, accesses = [{ register = "R", data = "#x00", operation = "write" }, { register = "S", data = "#x00", operation = "write" }, { register = "S", data = "#x00", operation = "write" }, { register = "S", data = "#x00" }, { register = "R", data = "#x00" }] },
 //   { input = [0, 0, 1], values = { out_value = "#x80", R = "#x00", S = "#x01" }, accesses = [{ register = "R", data = "#x00", operation = "write" }, { register = "S", data = "#x00", operation = "write" }, { register = "S", data = "#x01", operation = "write" }, { register = "S", data = "#x01" }, { register = "R", data = "#x00" }] },

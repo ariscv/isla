@@ -12,13 +12,13 @@ fn local_exp(exp: &Exp<Name>, local: &impl Fn(Name) -> bool) -> bool {
     }
 }
 
-fn local_step<B: BV>(instr: &Instr<Name, B>, local: &impl Fn(Name) -> bool) -> bool {
+fn local_step<B: BV>(instr: &Instr<Name, B>, local: &impl Fn(Name) -> bool, shared: &SharedState<B>) -> bool {
     match instr {
         Instr::Decl(name, ..) | Instr::Init(name, ..) if !local(*name) => return false,
         Instr::Decl(..) | Instr::Init(..) | Instr::Copy(..) | Instr::Jump(..) | Instr::Goto(..) => (),
         Instr::PrimopUnary(_, f, ..) if primop::unary_effect(*f) == Some(Effect::Pure) => (),
         Instr::PrimopBinary(_, f, ..) if primop::binary_effect(*f) == Some(Effect::Pure) => (),
-        Instr::PrimopVariadic(_, f, ..) if primop::variadic_effect(*f) == Some(Effect::Pure) => (),
+        Instr::PrimopVariadic(_, f, ..) if shared.variadic_effect(*f) == Some(Effect::Pure) => (),
         _ => return false,
     }
     let (operands, dest, _) = instruction_operands(instr);
@@ -90,12 +90,14 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     let independent = |name| local(name) && !different_strings.contains(&name);
     let Some(branch) = (start..frame.instrs.len()).find(|&pc| {
         let instr = &frame.instrs[pc];
-        matches!(instr, Instr::Jump(..) | Instr::Goto(..)) || !local_step(instr, &independent)
+        matches!(instr, Instr::Jump(..) | Instr::Goto(..)) || !local_step(instr, &independent, shared)
     }) else {
         return Ok(None);
     };
     let Instr::Jump(_, _, branch_info) = &frame.instrs[branch] else { return Ok(None) };
-    if !local_step(&frame.instrs[branch], &independent) || policy(frame, state, *branch_info) != MergeMode::Adaptive {
+    if !local_step(&frame.instrs[branch], &independent, shared)
+        || policy(frame, state, *branch_info) != MergeMode::Adaptive
+    {
         return Ok(None);
     }
     let summaries = state.effect_summaries(shared);
@@ -113,7 +115,7 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     }) else {
         return Ok(None);
     };
-    if !next.nodes.iter().all(|&pc| pc > branch && local_step(&frame.instrs[pc], &local)) {
+    if !next.nodes.iter().all(|&pc| pc > branch && local_step(&frame.instrs[pc], &local, shared)) {
         return Ok(None);
     }
 

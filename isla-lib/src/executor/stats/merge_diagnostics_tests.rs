@@ -204,7 +204,7 @@ fn merge_diagnostics_root_preserves_nested_rejection() {
         let rejection = ExecError::SpeculativeReject {
             cause: None,
             provenance: Default::default(),
-            reason: SpeculativeRejectReason::StateEffect,
+            reason: SpeculativeRejectReason::HostIo,
             function,
             pc: 20,
             location: info,
@@ -228,7 +228,7 @@ fn merge_diagnostics_root_preserves_nested_rejection() {
     assert_eq!(started["callers"][0]["pc"], 8);
     assert_eq!(ended["outcome"], "rejected");
     assert_eq!(ended["failure"]["origin"]["pc"], 20);
-    assert_eq!(ended["failure"]["reason"], "SpeculativeRejectReason::StateEffect");
+    assert_eq!(ended["failure"]["reason"], "SpeculativeRejectReason::HostIo");
 }
 
 #[test]
@@ -292,7 +292,7 @@ fn stop_skips_deferred_exit_and_prefix_details() {
         let rejection = crate::error::ExecError::SpeculativeReject {
             cause: None,
             provenance: Default::default(),
-            reason: SpeculativeRejectReason::StateEffect,
+            reason: SpeculativeRejectReason::HostIo,
             function: symtab.intern("zcaller"),
             pc: 1,
             location: info,

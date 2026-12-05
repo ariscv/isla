@@ -39,22 +39,22 @@ fn logging_program(value: Option<bool>) -> (SharedState<'static, B64>, Name) {
 #[test]
 fn constant_false_call_does_not_make_unreachable_io_a_static_rejection() {
     let (shared, caller) = logging_program(Some(false));
-    let summaries = function_effect_summaries(&shared, true);
+    let summaries = function_effect_summaries(&shared);
     let summary = &summaries[&caller];
     assert!(summary.rejection.is_none(), "已证明不可能到达的打印不能阻止区域合并");
     assert_eq!(summary.effect, Effect::Pure);
     let actual_io =
         instruction_effect(caller, 6, &shared.functions[&caller].2[6], &shared, &HashMap::new(), false).unwrap();
-    assert_eq!(actual_io.reason, SpeculativeRejectReason::StateEffect, "实际到达打印时仍须在执行前拒绝");
+    assert_eq!(actual_io.reason, SpeculativeRejectReason::HostIo, "实际到达打印时仍须在执行前拒绝");
 }
 
 #[test]
 fn constant_true_and_unknown_calls_keep_real_io_rejection() {
     for value in [Some(true), None] {
         let (shared, caller) = logging_program(value);
-        let summaries = function_effect_summaries(&shared, true);
+        let summaries = function_effect_summaries(&shared);
         let summary = &summaries[&caller];
-        assert_eq!(summary.rejection.as_ref().unwrap().reason, SpeculativeRejectReason::StateEffect);
+        assert_eq!(summary.rejection.as_ref().unwrap().reason, SpeculativeRejectReason::HostIo);
     }
 }
 
@@ -62,17 +62,17 @@ fn constant_true_and_unknown_calls_keep_real_io_rejection() {
 fn constant_function_assumption_does_not_reuse_the_original_literal_return() {
     let (mut shared, caller) = logging_program(Some(false));
     shared.function_assumptions.push(("zconstant_candidate".into(), vec![None], crate::smt::smtlib::Exp::Bool(true)));
-    let summaries = function_effect_summaries(&shared, true);
+    let summaries = function_effect_summaries(&shared);
     let getter = shared.symtab.lookup("zconstant_candidate");
     assert_eq!(summaries[&getter].constant_return, None, "函数假设可以替代原函数体的返回值");
-    assert_eq!(summaries[&caller].rejection.as_ref().unwrap().reason, SpeculativeRejectReason::StateEffect);
+    assert_eq!(summaries[&caller].rejection.as_ref().unwrap().reason, SpeculativeRejectReason::HostIo);
 }
 
 #[test]
 fn constant_function_regions_exclude_dead_io_from_static_scan() {
     use crate::ir::regions::{FunctionRegions, RegionPoint};
     let (shared, caller) = logging_program(Some(false));
-    let summaries = function_effect_summaries(&shared, true);
+    let summaries = function_effect_summaries(&shared);
     let constants =
         summaries.iter().filter_map(|(name, summary)| summary.constant_return.map(|value| (*name, value))).collect();
     let mut analysis = FunctionRegions::with_options(shared.functions[&caller].2, RegionOptions::default())

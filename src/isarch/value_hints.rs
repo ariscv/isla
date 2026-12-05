@@ -1,25 +1,18 @@
-//! `[[value_hints]]` 的候选值展开与钉值
-//! 物化。
-//!
-//! solve-state 自由求解的取值系统性退化（成功路径
-//! 地址恒对齐、基址退化 x0/低位、源数据初值全零/任意），使错位/边界类 bug
-//! （#1574 错位 SC、#6486 发错数据）在生成层不可见。本模块把配置声明的
-//! "候选值集"展开为具体钉值批（机制 (b)：复用 fixed_prestate 通道注入，
-//! E 线已证定向钉值有效），批调度见 exec.rs 的 solve_state_main。
+//! 展开值域提示候选，并通过固定前态通道为每个候选安排求解批。
 
 use isla_lib::bitvector::BV;
-use isla_lib::config::{MemoryRegionConfig, ValueHintConfig, ValueHintTarget, ValuePattern};
+use isla_lib::config::{MemoryRegionConfig, ValueHintConfig, ValuePattern};
 use isla_lib::ir::*;
 use isla_lib::register::RegisterBindings;
 use isla_lib::zencode;
 use std::collections::HashMap;
 
 use super::clause::normalize_clause_name;
-use super::target::riscv::pma::{PmaRegionConfig, PmaSize};
+use super::target::Target;
 
 /// 候选值的宽度语义：`Exact` 不允许超出寄存器宽度（显式数值，超宽即配置
 /// 错误）；`RepeatToFill` 按低 64 位模式重复填充寄存器宽度（nonzero_pattern
-/// 一类模式值，64 位寄存器取原样、128 位 vreg 取双份重复）。
+/// 一类模式值，64 位寄存器取原样、128 位寄存器取双份重复）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinWidth {
     Exact,
@@ -35,29 +28,24 @@ pub struct PinSet {
     pub pins: Vec<(String, u128, PinWidth)>,
 }
 
-/// 候选值展开的区域锚点：具体 (base, top) 边界表，按 base 升序。
-/// 优先 concrete [[pma_regions]]；无具体 PMA 区域时退回 [[memory_regions]]
-/// 的非 excluded 区域（excluded 是判死段，锚在那里只会全批 Unsat）。
+/// 目标提供的寄存器集合与钉值方式。
+pub enum ValueHintRegisters {
+    Uniform(Vec<String>),
+    Distinct(Vec<String>),
+    Context { explicit: &'static str, bounds: &'static [(&'static str, &'static [u64])] },
+}
+
+/// 候选值展开的具体区域边界，按起点升序。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegionAnchors {
     pub regions: Vec<(u64, u64)>,
 }
 
-/// 从配置推导区域锚点。没有任何可用具体区域时报错（需要锚点的模式无法展开）。
+/// 目标区域优先，其次取通用内存配置中的非判死区域。
 pub fn region_anchors(
-    pma_regions: Option<&[PmaRegionConfig]>,
+    mut regions: Vec<(u64, u64)>,
     memory_regions: Option<&[MemoryRegionConfig]>,
 ) -> Result<RegionAnchors, String> {
-    let mut regions = Vec::new();
-    if let Some(pma) = pma_regions {
-        for region in pma {
-            if let PmaSize::Concrete(size) = region.size {
-                // base+size 不溢出已在配置解析校验
-                regions.push((region.base, region.base + size));
-            }
-            // 符号边界的 top 不是常量，不能作常量候选的锚点，跳过
-        }
-    }
     if regions.is_empty() {
         if let Some(memory) = memory_regions {
             for region in memory {
@@ -68,37 +56,14 @@ pub fn region_anchors(
         }
     }
     if regions.is_empty() {
-        return Err("值域 hint 需要 [[pma_regions]] 或 [[memory_regions]] 提供具体区域锚点".to_string());
+        return Err("值域 hint 需要目标平台或 [[memory_regions]] 提供具体区域锚点".to_string());
     }
     regions.sort();
     Ok(RegionAnchors { regions })
 }
 
-/// 目标维度的默认寄存器集合：
-/// - base → x1..x31（x0 恒零寄存器不可钉）；
-/// - data → vr0..vr31 + f0..f31（向量/浮点源数据；标量源数据与基址同属 GPR，
-///   机制 (b) 无法把二者分开钉，钉 base 已顺带给标量源数据非零非恒等值）；
-/// - vector_ctx → vl、vstart。
-pub fn dimension_registers(target: ValueHintTarget) -> Vec<String> {
-    match target {
-        ValueHintTarget::Base => (1..32).map(|r| format!("x{}", r)).collect(),
-        ValueHintTarget::Data => {
-            let mut regs = (0..32).map(|r| format!("vr{}", r)).collect::<Vec<_>>();
-            regs.extend((0..32).map(|r| format!("f{}", r)));
-            regs
-        }
-        ValueHintTarget::VectorCtx => vec!["vl".to_string(), "vstart".to_string()],
-    }
-}
-
-/// 单个内置模式展开为候选值列表（u128，宽度语义见 PinWidth）。
-/// 锚点依赖：pma_boundary_pm1/misaligned/low_hole/aligned 需要区域锚点；
-/// vector_bounds 只允许 vector_ctx 维度（界值语义只对 vl/vstart 成立）。
-pub fn expand_pattern(
-    pattern: ValuePattern,
-    target: ValueHintTarget,
-    anchors: &RegionAnchors,
-) -> Result<Vec<(u128, PinWidth)>, String> {
+/// 根据区域边界或固定模式展开候选数值。
+pub(super) fn expand_pattern(pattern: ValuePattern, anchors: &RegionAnchors) -> Result<Vec<(u128, PinWidth)>, String> {
     match pattern {
         ValuePattern::PmaBoundaryPm1 => {
             let mut candidates = Vec::new();
@@ -148,20 +113,7 @@ pub fn expand_pattern(
             let candidates = [0xA5A5_A5A5_A5A5_A5A5_u64, 0x00FF_00FF_00FF_00FF, 0xFFFF_FFFF_FFFF_FFFF];
             Ok(candidates.into_iter().map(|value| (u128::from(value), PinWidth::RepeatToFill)).collect())
         }
-        ValuePattern::VectorBounds => {
-            if target != ValueHintTarget::VectorCtx {
-                return Err("vector_bounds 模式只支持 vector_ctx 维度".to_string());
-            }
-            // vl 界值（VLMAX 相对值依赖 vtype，钉值机制只能钉常量，取典型
-            // VLMAX 锚点 8/16/128 与边界 0/1；vstart 界值 0/1 由调用侧逐寄存器生成）
-            Ok(vec![
-                (0, PinWidth::Exact),
-                (1, PinWidth::Exact),
-                (8, PinWidth::Exact),
-                (16, PinWidth::Exact),
-                (128, PinWidth::Exact),
-            ])
-        }
+        ValuePattern::VectorBounds => unreachable!("上下文边界由目标按寄存器提供"),
     }
 }
 
@@ -173,72 +125,65 @@ pub fn hint_matches_clause(hint: &ValueHintConfig, clause: &str) -> bool {
     }
 }
 
-/// 把单条 hint 展开为候选批集合。data 维度按寄存器序号 XOR 步进生成各寄存器
-/// 的区分值；base 维度整组同值；vector_ctx 每个界值候选只钉单个寄存器
-/// （vl 优先，vstart 取 0/1）。
-pub fn hint_pin_sets(hint: &ValueHintConfig, clause: &str, anchors: &RegionAnchors) -> Result<Vec<PinSet>, String> {
+/// 按目标声明的寄存器集合展开单条提示。
+pub fn hint_pin_sets<B: BV>(
+    target: &dyn Target<B>,
+    hint: &ValueHintConfig,
+    clause: &str,
+    anchors: &RegionAnchors,
+) -> Result<Vec<PinSet>, String> {
     if !hint_matches_clause(hint, clause) {
         return Ok(Vec::new());
     }
-
+    let dimension = target
+        .value_hint_registers(hint.target)
+        .ok_or_else(|| format!("{} 不支持值域 hint 维度 {:?}", target.arch_pretty_name(), hint.target))?;
     let mut sets = Vec::new();
-    let dimension = dimension_registers(hint.target);
-
-    // vector_ctx 维度只接受 vector_bounds 模式（界值语义只对 vl/vstart 成立，
-    // 地址模式钉进 vl 只会产生非法向量上下文）
-    if hint.target == ValueHintTarget::VectorCtx {
-        for &pattern in &hint.patterns {
-            if pattern != ValuePattern::VectorBounds {
+    for &pattern in &hint.patterns {
+        match (&dimension, pattern) {
+            (ValueHintRegisters::Context { bounds, .. }, ValuePattern::VectorBounds) => {
+                for &(register, values) in *bounds {
+                    for &value in values {
+                        sets.push(PinSet {
+                            label: format!("vector_ctx/vector_bounds:{}={:#x}", register, value),
+                            pins: vec![(register.to_string(), u128::from(value), PinWidth::Exact)],
+                        });
+                    }
+                }
+            }
+            (ValueHintRegisters::Context { .. }, _) => {
                 return Err(format!("vector_ctx 维度不支持模式 {:?}（只支持 vector_bounds）", pattern));
             }
-        }
-    }
-
-    // 模式候选
-    for &pattern in &hint.patterns {
-        let candidates = expand_pattern(pattern, hint.target, anchors)?;
-        match hint.target {
-            ValueHintTarget::VectorCtx if pattern == ValuePattern::VectorBounds => {
-                // vl 取全部界值候选；vstart 补 0/1 界值
-                for (value, width) in candidates {
-                    sets.push(PinSet {
-                        label: format!("vector_ctx/vector_bounds:vl={:#x}", value),
-                        pins: vec![("vl".to_string(), value, width)],
-                    });
-                }
-                for value in [0_u128, 1] {
-                    sets.push(PinSet {
-                        label: format!("vector_ctx/vector_bounds:vstart={:#x}", value),
-                        pins: vec![("vstart".to_string(), value, PinWidth::Exact)],
-                    });
+            (_, ValuePattern::VectorBounds) => {
+                return Err("vector_bounds 模式只支持 vector_ctx 维度".to_string());
+            }
+            (ValueHintRegisters::Uniform(regs), _) => {
+                for (value, width) in expand_pattern(pattern, anchors)? {
+                    let pins = regs.iter().map(|reg| (reg.clone(), value, width)).collect();
+                    sets.push(PinSet { label: format!("{:?}/{:?}:{:#x}", hint.target, pattern, value), pins });
                 }
             }
-            ValueHintTarget::Data => {
-                for (value, width) in candidates {
-                    // XOR 步进：第 i 个寄存器取 value ^ i，跨寄存器可区分且无进位回绕
-                    let pins = dimension
+            (ValueHintRegisters::Distinct(regs), _) => {
+                for (value, width) in expand_pattern(pattern, anchors)? {
+                    let pins = regs
                         .iter()
                         .enumerate()
-                        .map(|(index, reg)| (reg.clone(), value ^ (index as u128), width))
+                        .map(|(index, reg)| (reg.clone(), value ^ index as u128, width))
                         .collect();
                     sets.push(PinSet { label: format!("data/{:?}:{:#x}", pattern, value), pins });
                 }
             }
-            _ => {
-                for (value, width) in candidates {
-                    let pins = dimension.iter().map(|reg| (reg.clone(), value, width)).collect();
-                    sets.push(PinSet { label: format!("{:?}/{:?}:{:#x}", hint.target, pattern, value), pins });
-                }
-            }
         }
     }
 
-    // 显式数值候选：整组同值（vector_ctx 维度钉 vl）
     for &value in &hint.values {
-        let pins = if hint.target == ValueHintTarget::VectorCtx {
-            vec![("vl".to_string(), u128::from(value), PinWidth::Exact)]
-        } else {
-            dimension.iter().map(|reg| (reg.clone(), u128::from(value), PinWidth::Exact)).collect()
+        let pins = match &dimension {
+            ValueHintRegisters::Context { explicit, .. } => {
+                vec![(explicit.to_string(), u128::from(value), PinWidth::Exact)]
+            }
+            ValueHintRegisters::Uniform(regs) | ValueHintRegisters::Distinct(regs) => {
+                regs.iter().map(|reg| (reg.clone(), u128::from(value), PinWidth::Exact)).collect()
+            }
         };
         sets.push(PinSet { label: format!("{:?}/explicit:{:#x}", hint.target, value), pins });
     }
@@ -277,20 +222,14 @@ pub struct SolveBatch<B: BV> {
     pub timeout: Option<u64>,
 }
 
-/// 区域配置输入（isarch_main 从 ISAConfig 装配传入，避免 exec 依赖整个 ISAConfig）。
-#[derive(Clone, Copy)]
-pub struct RegionConfigInput<'a> {
-    pub pma_regions: Option<&'a [PmaRegionConfig]>,
-    pub memory_regions: Option<&'a [MemoryRegionConfig]>,
-}
-
 /// 计算一个 clause 的求解批序列：首批恒为自由批（保留无提示档做对照，
 /// signposting 不压缩纯符号路径），其后为作用域内全部 hint 候选批（按
-/// PinSet label 去重）。
+/// 维度和标签去重）。
 pub fn plan_solve_batches<'ir, B: BV>(
+    target: &dyn Target<B>,
     value_hints: &[ValueHintConfig],
     clause: &str,
-    region_configs: RegionConfigInput<'_>,
+    memory_regions: Option<&[MemoryRegionConfig]>,
     shared_state: &SharedState<'ir, B>,
     regs: &RegisterBindings<'ir, B>,
     lets: &Bindings<'ir, B>,
@@ -309,12 +248,12 @@ pub fn plan_solve_batches<'ir, B: BV>(
         return Ok(batches);
     }
 
-    let anchors = region_anchors(region_configs.pma_regions, region_configs.memory_regions)?;
+    let anchors = region_anchors(target.value_hint_regions(), memory_regions)?;
 
-    let mut seen_labels = std::collections::HashSet::new();
+    let mut seen_hints = std::collections::HashSet::new();
     for hint in matching {
-        for pin_set in hint_pin_sets(hint, clause, &anchors)? {
-            if !seen_labels.insert(pin_set.label.clone()) {
+        for pin_set in hint_pin_sets(target, hint, clause, &anchors)? {
+            if !seen_hints.insert((hint.target, pin_set.label.clone())) {
                 continue;
             }
             detect_prestate_conflicts(&pin_set.pins, cli_prestate, &shared_state.symtab)?;
@@ -332,7 +271,7 @@ pub fn plan_solve_batches<'ir, B: BV>(
     Ok(batches)
 }
 
-/// 物化候选批为 fixed_prestate 通道的固定值表：按寄存器 IR 类型构造具体
+/// 为候选批构造 fixed_prestate 通道的固定值表：按寄存器 IR 类型构造具体
 /// Val::Bits 并复用 validate_fixed_prestate_value 做严格类型校验。
 pub fn materialize_pins<B: BV>(
     pins: &[(String, u128, PinWidth)],
@@ -359,7 +298,7 @@ pub fn materialize_pins<B: BV>(
 }
 
 /// 候选值 → 指定宽度位向量。Exact 超宽即配置错误；RepeatToFill 用低 64 位
-/// 模式重复填充（64 位寄存器取原样，128 位 vreg 双份重复后截断）。
+/// 模式重复填充（64 位寄存器取原样，128 位寄存器 双份重复后截断）。
 fn bits_from_candidate<B: BV>(value: u128, width_kind: PinWidth, width: u32) -> Result<B, String> {
     if width > B::MAX_WIDTH {
         return Err(format!("寄存器宽度 {} 超出位向量后端上限 {}", width, B::MAX_WIDTH));
@@ -393,7 +332,7 @@ fn mask_u64(width: u32) -> u64 {
     }
 }
 
-/// u128 → B（按位分片装配，支持超过 64 位的宽度如 128 位 vreg）。
+/// u128 → B（按位分片装配，支持超过 64 位的宽度如 128 位寄存器）。
 fn bits_from_u128<B: BV>(value: u128, width: u32) -> B {
     if width <= 64 {
         B::new((value as u64) & mask_u64(width), width)
@@ -402,363 +341,5 @@ fn bits_from_u128<B: BV>(value: u128, width: u32) -> B {
         let high_width = width - 64;
         let high = B::new((value >> 64) as u64 & mask_u64(high_width), high_width);
         B::zeros(width).set_slice(0, low).set_slice(64, high)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use isla_lib::bitvector::b129::B129;
-    use isla_lib::bitvector::b64::B64;
-    use isla_lib::config::MemoryRegionType;
-
-    fn anchors_fixture() -> RegionAnchors {
-        RegionAnchors { regions: vec![(0x8000_0000, 0x9000_0000)] }
-    }
-
-    fn hint(
-        target: ValueHintTarget,
-        patterns: &[ValuePattern],
-        values: &[u64],
-        clauses: Option<&[&str]>,
-    ) -> ValueHintConfig {
-        ValueHintConfig {
-            target,
-            patterns: patterns.to_vec(),
-            values: values.to_vec(),
-            clauses: clauses.map(|names| names.iter().map(|name| name.to_string()).collect()),
-        }
-    }
-
-    /// 属性字段内容对锚点展开无关，构造一个合法的基线即可。
-    fn baseline_pma_attributes() -> super::super::target::riscv::pma::PmaAttributes {
-        use super::super::target::riscv::pma::{PmaAttributes, PmaMisalignedFault, PmaReservability};
-        PmaAttributes {
-            readable: true,
-            writable: true,
-            executable: true,
-            cacheable: true,
-            coherent: true,
-            read_idempotent: true,
-            write_idempotent: true,
-            supports_cbo_zzero: true,
-            misaligned_fault: PmaMisalignedFault::NoFault,
-            reservability: PmaReservability::Eventual,
-            atomic_support: super::super::target::riscv::pma::PmaAtomicSupport::CasQ,
-            include_in_device_tree: true,
-        }
-    }
-
-    #[test]
-    fn region_anchors_prefers_concrete_pma_and_skips_symbolic() {
-        let ram_attrs = baseline_pma_attributes();
-        let pma = vec![
-            PmaRegionConfig {
-                name: "ram".to_string(),
-                base: 0x8000_0000,
-                size: PmaSize::Concrete(0x1000_0000),
-                attributes: ram_attrs.clone(),
-                atomic: None,
-                backing: None,
-            },
-            PmaRegionConfig {
-                name: "sym".to_string(),
-                base: 0x9000_0000,
-                size: PmaSize::Symbolic { min: 0x1000, max: 0x2000 },
-                attributes: ram_attrs,
-                atomic: None,
-                backing: None,
-            },
-        ];
-        let anchors = region_anchors(Some(&pma), None).unwrap();
-        // 符号 size 区域不能提供常量锚点
-        assert_eq!(anchors.regions, vec![(0x8000_0000, 0x9000_0000)]);
-
-        // 无具体 PMA 时退回 memory_regions 非 excluded 区域
-        let memory = vec![
-            MemoryRegionConfig {
-                name: "code".to_string(),
-                base: 0x0,
-                size: 0x1000,
-                region_type: MemoryRegionType::Concrete,
-            },
-            MemoryRegionConfig {
-                name: "hole".to_string(),
-                base: 0x0200_0000,
-                size: 0x2000_0000,
-                region_type: MemoryRegionType::Excluded,
-            },
-        ];
-        let anchors = region_anchors(None, Some(&memory)).unwrap();
-        assert_eq!(anchors.regions, vec![(0x0, 0x1000)]);
-
-        assert!(region_anchors(None, None).is_err());
-    }
-
-    #[test]
-    fn pattern_expansion_boundaries_and_offsets() {
-        let anchors = anchors_fixture();
-        // pma_boundary_pm1：base/top 各 ±1
-        let candidates = expand_pattern(ValuePattern::PmaBoundaryPm1, ValueHintTarget::Base, &anchors).unwrap();
-        let values: Vec<u128> = candidates.into_iter().map(|(value, _)| value).collect();
-        assert_eq!(values, vec![0x7fff_ffff, 0x8000_0001, 0x8fff_ffff, 0x9000_0001]);
-
-        // misaligned：锚定最低区域基址的奇偏移（对 2/4/8/16B 全部错位）
-        let candidates = expand_pattern(ValuePattern::Misaligned, ValueHintTarget::Base, &anchors).unwrap();
-        let values: Vec<u128> = candidates.into_iter().map(|(value, _)| value).collect();
-        assert_eq!(values, vec![0x8000_0001, 0x8000_0003, 0x8000_0007, 0x8000_000f]);
-
-        // aligned：基址及对齐锚点
-        let candidates = expand_pattern(ValuePattern::Aligned, ValueHintTarget::Base, &anchors).unwrap();
-        let values: Vec<u128> = candidates.into_iter().map(|(value, _)| value).collect();
-        assert_eq!(values, vec![0x8000_0000, 0x8000_0008, 0x8000_0010, 0x8000_1000]);
-
-        // low_hole：最低基址之下的低位地址
-        let candidates = expand_pattern(ValuePattern::LowHole, ValueHintTarget::Base, &anchors).unwrap();
-        let values: Vec<u128> = candidates.into_iter().map(|(value, _)| value).collect();
-        assert_eq!(values, vec![0x0, 0x1, 0xf, 0xfff]);
-
-        // 地图覆盖全部低位时 low_hole 报错
-        let covering = RegionAnchors { regions: vec![(0x0, 0x1000)] };
-        assert!(expand_pattern(ValuePattern::LowHole, ValueHintTarget::Base, &covering).is_err());
-
-        // vector_bounds 只允许 vector_ctx
-        assert!(expand_pattern(ValuePattern::VectorBounds, ValueHintTarget::Base, &anchors).is_err());
-    }
-
-    #[test]
-    fn hint_pin_sets_scope_and_dimensions() {
-        let anchors = anchors_fixture();
-        // 作用域：clauses 内归一匹配，不在作用域返回空
-        let scoped = hint(ValueHintTarget::Base, &[ValuePattern::Misaligned], &[], Some(&["STORE", "zLOAD"]));
-        assert_eq!(hint_pin_sets(&scoped, "zSTORE", &anchors).unwrap().len(), 4);
-        assert!(hint_pin_sets(&scoped, "zVSSEGTYPE", &anchors).unwrap().is_empty());
-
-        // base 维度：整组 GPR 同值（x0 不在集合）
-        let global = hint(ValueHintTarget::Base, &[ValuePattern::Misaligned], &[], None);
-        let sets = hint_pin_sets(&global, "zSTORE", &anchors).unwrap();
-        assert_eq!(sets.len(), 4);
-        assert_eq!(sets[0].pins.len(), 31);
-        assert!(sets[0].pins.iter().all(|(reg, _, _)| reg != "x0"));
-        assert!(sets[0].pins.iter().all(|(_, value, _)| *value == 0x8000_0001));
-
-        // data 维度：XOR 步进，寄存器间可区分且均非零
-        let data = hint(ValueHintTarget::Data, &[ValuePattern::NonzeroPattern], &[], None);
-        let sets = hint_pin_sets(&data, "zVSSEGTYPE", &anchors).unwrap();
-        assert_eq!(sets.len(), 3, "nonzero_pattern 三选（步进/掩码/极值）");
-        assert_eq!(sets[0].pins.len(), 64, "vr0..vr31 + f0..f31");
-        let vr0 = sets[0].pins.iter().find(|(reg, _, _)| reg == "vr0").unwrap();
-        let vr1 = sets[0].pins.iter().find(|(reg, _, _)| reg == "vr1").unwrap();
-        assert_eq!(vr0.1, 0xA5A5_A5A5_A5A5_A5A5);
-        assert_eq!(vr1.1, 0xA5A5_A5A5_A5A5_A5A4, "第 i 个寄存器取 value ^ i");
-        assert!(sets[0].pins.iter().all(|(_, value, _)| *value != 0));
-
-        // vector_ctx 维度：vl 界值批 + vstart 0/1 批，每批单寄存器
-        let ctx = hint(ValueHintTarget::VectorCtx, &[ValuePattern::VectorBounds], &[], None);
-        let sets = hint_pin_sets(&ctx, "zVSSEGTYPE", &anchors).unwrap();
-        assert_eq!(sets.len(), 7, "vl 界值 5 批 + vstart 2 批");
-        assert!(sets.iter().all(|set| set.pins.len() == 1));
-
-        // 显式数值：base 整组同值 / vector_ctx 钉 vl
-        let explicit = hint(ValueHintTarget::Base, &[], &[0x8000_1000], None);
-        let sets = hint_pin_sets(&explicit, "zSTORE", &anchors).unwrap();
-        assert_eq!(sets.len(), 1);
-        assert!(sets[0].pins.iter().all(|(_, value, _)| *value == 0x8000_1000));
-        let explicit_ctx = hint(ValueHintTarget::VectorCtx, &[], &[7], None);
-        let sets = hint_pin_sets(&explicit_ctx, "zVSSEGTYPE", &anchors).unwrap();
-        assert_eq!(sets[0].pins, vec![("vl".to_string(), 7, PinWidth::Exact)]);
-    }
-
-    /// 物化：64 位 GPR 取原样；128 位 vreg 模式双份重复；Exact 超宽硬失败；
-    /// 物化结果通过 validate_fixed_prestate_value 的严格类型校验。
-    #[test]
-    fn materialize_pins_widths_and_validation() {
-        let mut symtab = Symtab::new();
-        let x5_text = zencode::encode("x5");
-        let vr0_text = zencode::encode("vr0");
-        let vr1_text = zencode::encode("vr1");
-        let x5_name = symtab.intern(&x5_text);
-        let vr0_name = symtab.intern(&vr0_text);
-        let vr1_name = symtab.intern(&vr1_text);
-        let mut shared_state = SharedState::empty(symtab);
-        shared_state.registers.insert(x5_name, Ty::Bits(64));
-        shared_state.registers.insert(vr0_name, Ty::Bits(128));
-        shared_state.registers.insert(vr1_name, Ty::Bits(128));
-        let mut reg_bindings = RegisterBindings::new();
-        let x5_ty = Ty::Bits(64);
-        let vr0_ty = Ty::Bits(128);
-        let vr1_ty = Ty::Bits(128);
-        reg_bindings.insert(x5_name, false, UVal::Uninit(&x5_ty));
-        reg_bindings.insert(vr0_name, false, UVal::Uninit(&vr0_ty));
-        reg_bindings.insert(vr1_name, false, UVal::Uninit(&vr1_ty));
-        let lets = Bindings::default();
-
-        let pins = vec![
-            ("x5".to_string(), 0x8000_0001, PinWidth::Exact),
-            ("vr0".to_string(), 0xA5A5_A5A5_A5A5_A5A5, PinWidth::RepeatToFill),
-            ("vr1".to_string(), 0xA5A5_A5A5_A5A5_A5A4, PinWidth::RepeatToFill),
-        ];
-        let fixed = materialize_pins::<B129>(&pins, &shared_state, &lets, &reg_bindings).unwrap();
-
-        assert_eq!(fixed.get(&x5_name), Some(&Val::Bits(B129::new(0x8000_0001, 64))));
-        let vr0 = match fixed.get(&vr0_name) {
-            Some(Val::Bits(bits)) => *bits,
-            other => panic!("vr0 未物化为位向量: {:?}", other),
-        };
-        assert_eq!(vr0.len(), 128);
-        assert_eq!((vr0 >> B129::new(64, 7)).lower_u64(), 0xA5A5_A5A5_A5A5_A5A5, "高 64 位为低 64 位模式重复");
-        assert_eq!(vr0.lower_u64(), 0xA5A5_A5A5_A5A5_A5A5);
-        // vr1 步进值只落在低 64 位模式上
-        let vr1 = match fixed.get(&vr1_name) {
-            Some(Val::Bits(bits)) => *bits,
-            other => panic!("vr1 未物化为位向量: {:?}", other),
-        };
-        assert_eq!(vr1.lower_u64(), 0xA5A5_A5A5_A5A5_A5A4);
-
-        // Exact 超宽：128 位候选值钉 64 位寄存器必须报错
-        let overflow = vec![("x5".to_string(), 0x1_0000_0000_0000_0000, PinWidth::Exact)];
-        assert!(materialize_pins::<B129>(&overflow, &shared_state, &lets, &reg_bindings).is_err());
-
-        // 未知寄存器报错
-        let unknown = vec![("x99".to_string(), 1, PinWidth::Exact)];
-        assert!(materialize_pins::<B129>(&unknown, &shared_state, &lets, &reg_bindings).is_err());
-
-        // 64 位后端对 128 位寄存器报错（宽度超后端上限）
-        let mut symtab64 = Symtab::new();
-        let vr0_text64 = zencode::encode("vr0");
-        let vr0_name64 = symtab64.intern(&vr0_text64);
-        let mut shared_state64 = SharedState::empty(symtab64);
-        shared_state64.registers.insert(vr0_name64, Ty::Bits(128));
-        let reg_bindings64 = RegisterBindings::new();
-        let pins64 = vec![("vr0".to_string(), 0xA5A5_A5A5_A5A5_A5A5, PinWidth::RepeatToFill)];
-        assert!(materialize_pins::<B64>(&pins64, &shared_state64, &Bindings::default(), &reg_bindings64).is_err());
-    }
-
-    /// 批计划：首批恒为自由批；hint 批按候选展开并物化钉值；CLI --prestate
-    /// 与 hint 钉值冲突硬失败；无匹配 hint 时只有自由批。
-    #[test]
-    fn plan_solve_batches_free_first_and_materialized() {
-        let mut symtab = Symtab::new();
-        let reg_names: Vec<String> = (1..32)
-            .map(|r| format!("x{}", r))
-            .chain((0..32).map(|r| format!("vr{}", r)))
-            .chain((0..32).map(|r| format!("f{}", r)))
-            .chain(["vl".to_string(), "vstart".to_string()])
-            .collect();
-        let texts: Vec<String> = reg_names.iter().map(|reg| zencode::encode(reg)).collect();
-        let names: Vec<(Name, &String)> = texts.iter().map(|text| (symtab.intern(text), text)).collect();
-        let mut shared_state = SharedState::<B129>::empty(symtab);
-        for &(name, _) in &names {
-            shared_state.registers.insert(name, Ty::Bits(128));
-        }
-        let reg_bindings = RegisterBindings::new();
-        let lets = Bindings::default();
-        let region_configs = RegionConfigInput {
-            pma_regions: Some(&[PmaRegionConfig {
-                name: "ram".to_string(),
-                base: 0x8000_0000,
-                size: PmaSize::Concrete(0x1000_0000),
-                attributes: baseline_pma_attributes(),
-                atomic: None,
-                backing: None,
-            }]),
-            memory_regions: None,
-        };
-
-        // 无匹配 hint：只有自由批
-        let no_hints: Vec<ValueHintConfig> = Vec::new();
-        let batches = plan_solve_batches(
-            &no_hints,
-            "zSTORE",
-            region_configs,
-            &shared_state,
-            &reg_bindings,
-            &lets,
-            &HashMap::new(),
-        )
-        .unwrap();
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].label, None);
-
-        // base:misaligned 4 候选 + 自由批
-        let hints = vec![hint(ValueHintTarget::Base, &[ValuePattern::Misaligned], &[], Some(&["zSTORE"]))];
-        let batches =
-            plan_solve_batches(&hints, "zSTORE", region_configs, &shared_state, &reg_bindings, &lets, &HashMap::new())
-                .unwrap();
-        assert_eq!(batches.len(), 5, "自由批 + 4 个错位候选批");
-        assert_eq!(batches[0].label, None);
-        assert_eq!(batches[1].label.as_deref(), Some("Base/Misaligned:0x80000001"));
-        // 钉值物化：x5 = 0x80000001（128 位寄存器宽度下 Exact 值高位为零）
-        let x5_index = reg_names.iter().position(|reg| reg == "x5").unwrap();
-        let x5_name = names[x5_index].0;
-        let _ = &texts;
-        match batches[1].prestate.get(&x5_name) {
-            Some(Val::Bits(bits)) => assert_eq!(bits.lower_u64(), 0x8000_0001),
-            other => panic!("x5 未被钉值: {:?}", other),
-        }
-        // 批间不共享假设：每批 prestate 独立，自由批不含钉值
-        assert!(batches[0].prestate.is_empty());
-
-        // CLI --prestate 冲突硬失败
-        let mut cli_prestate = HashMap::new();
-        cli_prestate.insert(x5_name, Val::Bits(B129::new(0, 128)));
-        assert!(plan_solve_batches(
-            &hints,
-            "zSTORE",
-            region_configs,
-            &shared_state,
-            &reg_bindings,
-            &lets,
-            &cli_prestate
-        )
-        .is_err());
-
-        // 作用域外 clause：只有自由批（且不要求锚点）
-        let batches = plan_solve_batches(
-            &hints,
-            "zVSSEGTYPE",
-            region_configs,
-            &shared_state,
-            &reg_bindings,
-            &lets,
-            &HashMap::new(),
-        )
-        .unwrap();
-        assert_eq!(batches.len(), 1);
-
-        // 两条 hint 同候选（同 label）去重
-        let duplicated = vec![
-            hint(ValueHintTarget::Base, &[ValuePattern::Misaligned], &[], None),
-            hint(ValueHintTarget::Base, &[ValuePattern::Misaligned], &[], None),
-        ];
-        let batches = plan_solve_batches(
-            &duplicated,
-            "zSTORE",
-            region_configs,
-            &shared_state,
-            &reg_bindings,
-            &lets,
-            &HashMap::new(),
-        )
-        .unwrap();
-        assert_eq!(batches.len(), 5, "重复候选按 label 去重");
-    }
-
-    /// 钉值批与 CLI --prestate 的寄存器冲突必须被检出（歧义配置硬失败）。
-    #[test]
-    fn detect_prestate_conflicts_reports_overlap() {
-        let mut symtab = Symtab::new();
-        let x5_text = zencode::encode("x5");
-        let x6_text = zencode::encode("x6");
-        let x5_name = symtab.intern(&x5_text);
-        symtab.intern(&x6_text);
-        let prestate = HashMap::from([(x5_name, Val::Bits(B64::new(1, 64)))]);
-
-        let pins = vec![("x5".to_string(), 0x8000_0001, PinWidth::Exact)];
-        let error = detect_prestate_conflicts::<B64>(&pins, &prestate, &symtab).unwrap_err();
-        assert!(error.contains("x5"), "{}", error);
-
-        let pins = vec![("x6".to_string(), 0x8000_0001, PinWidth::Exact)];
-        assert!(detect_prestate_conflicts::<B64>(&pins, &prestate, &symtab).is_ok());
     }
 }

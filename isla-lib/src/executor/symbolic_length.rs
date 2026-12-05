@@ -229,7 +229,7 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
             RetryOperandKind::Index
         }
         primop::sym_bits::LENGTH_BOUNDARY => match &frame.instrs[frame.pc] {
-            Instr::PrimopVariadic(_, f, ..) if primop::variadic_effect(*f) == Some(primop::Effect::WritesMemory) => {
+            Instr::PrimopVariadic(_, f, ..) if shared.variadic_effect(*f) == Some(primop::Effect::WritesMemory) => {
                 RetryOperandKind::WriteWidth
             }
             _ => RetryOperandKind::Scalar,
@@ -318,7 +318,6 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
         | "vector_init"
         | "get_slice_int"
         | "internal_vector_init"
-        | "isla_mask_from_low_bits"
         | "isla_vector_access_or_default"
         | "string_of_bits"
         | "string_of_int"
@@ -327,15 +326,21 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
         | "decimal_string_of_bits"
         | "read_register_from_vector"
         | "write_register_from_vector" => &[0],
-        "isla_pack_vreg" => &[0, 1],
-        "isla_read_vreg" => &[0, 1, 2],
         "extension" | "replicate_bits" | "sail_truncate" | "sail_truncateLSB" | "pow_int" | "vector_access"
         | "vector_update" | "string_take" | "string_drop" | "prefix_popcount" => &[1],
         "slice_internal" | "read_mem_address" | "write_mem_address" => &[2],
         "read_memt_address" | "write_memt_address" => &[1],
         "subrange_internal" | "vector_subrange" => &[1, 2],
         "eq_anything" => &[0, 1],
-        _ => return Err(error),
+        _ => match frame.instrs.get(frame.pc) {
+            Some(Instr::PrimopVariadic(_, implementation, ..)) => {
+                match shared.model_primops.get(&(*implementation as usize)) {
+                    Some((_, definition)) if !definition.retry_operands.is_empty() => definition.retry_operands,
+                    _ => return Err(error),
+                }
+            }
+            _ => return Err(error),
+        },
     };
     if !finite_enabled && solver.check_sat(info).is_unsat()? {
         return Ok(false);
@@ -951,6 +956,7 @@ fn retry_partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             retry, info, tid, task_id, fraction, timeout, stop, sink, frame, state, shared, solver,
         ) {
             Ok(Some(alive)) => return Ok(alive),
+            Err(ExecError::EntryPrefixBoundary) => return Err(ExecError::EntryPrefixBoundary),
             result => {
                 frame.pending_retry_operand = previous;
                 result?;

@@ -179,9 +179,6 @@ pub(super) fn finish_catch<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Size
         if hop > 0 {
             execution.catch_return = Some(fresh_call_scope());
         }
-        if frame.region_execution.is_none() {
-            execution.write_depth = execution.entry_depth;
-        }
 
         let mut reached = [Vec::new(), Vec::new()];
         for (side, arrivals) in arms.into_iter().enumerate() {

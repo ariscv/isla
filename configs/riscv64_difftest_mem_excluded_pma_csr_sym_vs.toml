@@ -17,6 +17,7 @@
 # 剥离规避的根因消除）。
 
 pc = "PC"
+model_primops = ["riscv_vector"]
 
 zero_announce_exit = true
 

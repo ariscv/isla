@@ -276,7 +276,6 @@ pub(super) fn segment_boundary_frame(flag: Sym) -> LocalFrame<'static, B64> {
         }),
         entry_depth: 0,
         catch_return: None,
-        write_depth: 0,
         depth: 1,
         remaining: None,
         iteration_budget: None,
@@ -314,11 +313,7 @@ pub(super) fn segment_boundary_frame(flag: Sym) -> LocalFrame<'static, B64> {
         initial_lets: HashMap::new(),
         call_scope: 0,
         function,
-        pc: 0,
         location: info,
-        arm: None,
-        writes_allowed: true,
-        global_state: true,
     });
 
     frame
@@ -661,7 +656,7 @@ fn loop_slices_use_available_workers_and_preserve_all_four_results() {
         let mut solver = Solver::new(&ctx);
         let bits = if width == 2 { 1 } else { 2 };
         let input = solver.declare_bitvector(bits, loc);
-        let mut limits = ExecutionLimits::default().with_path_merging(true).with_region_global_state(true);
+        let mut limits = ExecutionLimits::default().with_path_merging(true);
         limits.merge_concrete_values = true;
         limits.parallel.arm_cost_ratio_percent = 0;
         let mut state = TaskState::new().with_execution_limits(limits);

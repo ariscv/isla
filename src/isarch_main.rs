@@ -513,6 +513,7 @@ fn isla_main() -> i32 {
     opts.optopt("", "fuzz-seed", "随机数初值，每个 mutant 按场景与编号派生独立随机流，默认 0", "<u64>");
     opts.optopt("", "fuzz-budget", "campaign 的变异体数量上限，缺省不限", "<number>");
     opts.optopt("", "fuzz-producers", "SMT 变异生产者并发数，缺省沿用 -T/--threads", "<number>");
+    opts.optopt("", "fuzz-class-limit", "初始 corpus 导出的守卫类上限，缺省全量枚举", "<number>");
     opts.optopt(
         "",
         "fuzz-control-percent",
@@ -766,25 +767,18 @@ fn isla_main() -> i32 {
     let assertion_mode = AssertionMode::Optimistic;
     let use_model_reg_init = !matches.opt_present("no-model-reg-init");
 
-    let pmp_symbolic = isa_config.pmp.as_ref().map(|pmp| pmp.symbolic).unwrap_or(false);
-
-    if let Some(pmp_config) = &isa_config.pmp {
-        if !pmp_config.symbolic {
-            RV64::default()
-                .apply_pmp_rules_to_config(pmp_config, &symtab, &type_info, &mut isa_config.default_registers)
-                .unwrap();
-        }
-    }
-
     // RISC-V target 解释平台配置并准备具体默认值，CLI 不解释 PMA 字段。
     let mut model_target = RV64::default();
+    if let Err(error) = model_target.validate_initial_state(&isa_config.initial_state) {
+        eprintln!("{error}");
+        return 1;
+    }
     if let Err(error) =
         model_target.configure_model(&merged_config, &symtab, &type_info, &mut isa_config.default_registers)
     {
         eprintln!("{}", error);
         return 1;
     }
-    let pma_regions = model_target.platform.pma_regions.clone();
 
     // 符号化 CSR 与具体默认值的冲突兜底。[registers.defaults] 的同名
     // 冲突在配置解析期已硬失败；PMP 规则在上面才注入 default_registers，
@@ -938,13 +932,7 @@ fn isla_main() -> i32 {
                 return 1;
             }
 
-            // P1 值域 signposting：[[value_hints]] 批调度输入（区域锚点从
-            // [[pma_regions]]/[[memory_regions]] 推导）
             let value_hints = isa_config.value_hints.clone();
-            let region_configs = isla::isarch::value_hints::RegionConfigInput {
-                pma_regions: pma_regions.as_deref(),
-                memory_regions: isa_config.memory_regions.as_deref(),
-            };
             let timeout_report_config =
                 isarch::exec::TimeoutReportConfig { output: timeout_smt_output, directory: timeout_smt_dir };
             let xlen = detect_xlen(*shared_state, lets);
@@ -952,7 +940,8 @@ fn isla_main() -> i32 {
                 32 => {
                     panic!("RV32 solve-state 暂不支持");
                     let mut target = RV32::default();
-                    target.pmp_symbolic = pmp_symbolic;
+                    target.pmp_symbolic = model_target.pmp_symbolic;
+                    target.platform = model_target.platform;
                     target.symbolic_csrs = isa_config.symbolic_registers.clone();
                     let initial_memory = Some(
                         isla::isarch::memory_builder::MemoryBuilder::from_config(&target, &isa_config)
@@ -977,7 +966,7 @@ fn isla_main() -> i32 {
                         timeout_report_config.clone(),
                         &fixed_inputs,
                         &value_hints,
-                        region_configs,
+                        isa_config.memory_regions.as_deref(),
                         &encoding_slices,
                         &sample_options,
                     )
@@ -985,7 +974,6 @@ fn isla_main() -> i32 {
                 64 => {
                     let mut target = model_target;
                     target.initial_state = isa_config.initial_state.clone();
-                    target.pmp_symbolic = pmp_symbolic;
                     target.symbolic_csrs = isa_config.symbolic_registers.clone();
                     let initial_memory = Some(
                         isla::isarch::memory_builder::MemoryBuilder::from_config(&target, &isa_config)
@@ -1010,7 +998,7 @@ fn isla_main() -> i32 {
                         timeout_report_config.clone(),
                         &fixed_inputs,
                         &value_hints,
-                        region_configs,
+                        isa_config.memory_regions.as_deref(),
                         &encoding_slices,
                         &sample_options,
                     )

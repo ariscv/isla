@@ -212,6 +212,9 @@ fn bits_text(value: &Formula<Sym>) -> String {
 
 /// 假设只在本次查询生效；不增加路径断言或逐解阻断子句。
 fn satisfiable<B: BV>(solver: &mut Solver<B>, condition: &Formula<Sym>) -> Result<bool, ExecError> {
+    if crate::executor::program_control::reason().is_some() {
+        return Err(ExecError::ProgramStopped);
+    }
     match solver.check_sat_with(condition, SourceLoc::unknown()) {
         SmtResult::Sat => Ok(true),
         SmtResult::Unsat => Ok(false),
@@ -344,6 +347,23 @@ impl<B: BV> MergeEnumeration<'_, B> {
                 && (std::env::var("ISLA_ENUM_COMPONENTS").as_deref() == Ok("1")
                     || std::env::var_os("ISLA_ENUM_GLUE").is_some()))
         {
+            return self.enumerate_merges_partition(
+                solver,
+                state,
+                shared,
+                result,
+                consume,
+                complete,
+                retain_solutions,
+                witness_seed,
+                None,
+                None,
+                false,
+            );
+        }
+        // 只有初始 corpus 入口显式选择有界 DFS。通用枚举即使恰好使用单代表和路径上限，
+        // 也必须保留并行分区与完整分区报告语义。
+        if config.bounded_class_dfs {
             return self.enumerate_merges_partition(
                 solver,
                 state,
@@ -863,7 +883,14 @@ impl<B: BV> MergeEnumeration<'_, B> {
                     if measuring && total % 4096 == 0 {
                         measure("progress", class_count, total);
                     }
-                    // 模型见证直接选择后续位分支；前沿仍通过 SAT 检查剪枝。
+                    // 有界初始 corpus 在导出第 N 个守卫类后立即停止：不探测本类
+                    // 剩余投影，也不再探测 DFS 前缀。path_cap 在该入口只限类总数。
+                    if config.bounded_class_dfs && Some(total) == path_cap {
+                        path_truncated = true;
+                        break;
+                    }
+                    // 类内投影上限需要区分处理：它只决定本类是否截断，仍须探测
+                    // 剩余投影来得到准确的类截断标记。
                     if Some(solution_count) == class_cap || Some(total) == path_cap {
                         let leaf =
                             selected.iter().fold(Bool(true), |leaf, bit| And(Box::new(leaf), Box::new(bit.clone())));

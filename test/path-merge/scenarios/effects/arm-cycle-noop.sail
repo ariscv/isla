@@ -2,7 +2,7 @@
 // title = "分支内推进外部周期的合并对照"
 // intent = "分支的周期原语换成纯操作，周期保持为 0。"
 // inputs = { path_x = 1 }
-// expect_rejections = [{ reason = "StateEffect", count = 0 }]
+// expect_rejections = [{ reason = "HostIo", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x00" }, accesses = [] },
 //   { input = [1], values = { out_value = "#x00" }, accesses = [] },

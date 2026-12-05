@@ -3,7 +3,7 @@
 // intent = "间接写以调用深度区分准入；本场景的引用在区域所在函数内解引用，汇合后统一读回 R。"
 // inputs = { path_x = 1 }
 // registers = ["R"]
-// expect_rejections = [{ reason = "StateEffect", subreason = "IndirectWriteDepth", count = 0 }]
+// expect_rejections = [{ reason = "HostIo", count = 0 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#xa1", R = "#xa1" }, accesses = [{ register = "R", data = "#x00", operation = "write" }, { register = "R", data = "#xa1", operation = "write" }, { register = "R", data = "#xa1" }] },
 //   { input = [1], values = { out_value = "#xb2", R = "#xb2" }, accesses = [{ register = "R", data = "#x00", operation = "write" }, { register = "R", data = "#xb2", operation = "write" }, { register = "R", data = "#xb2" }] },

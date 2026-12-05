@@ -35,6 +35,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use super::linearize::*;
+use super::linearize_policy::closed_scalar_expression;
 use super::ssa::*;
 use super::*;
 
@@ -87,15 +88,13 @@ fn insert_block_markers<B: BV>(cfg: &mut CFG<B>, symtab: &mut Symtab) -> HashMap
 // Propagate code from pure blocks upwards into parent blocks.
 //
 // Assumes the graph is in SSA form
-fn propagate_upwards<B: BV>(cfg: &mut CFG<B>, types: &HashMap<Name, Ty<Name>>, symtab: &Symtab) {
+fn propagate_upwards<B: BV>(cfg: &mut CFG<B>, types: &HashMap<Name, Ty<Name>>) {
     let mut upward_moves = 1;
 
     while upward_moves > 0 {
         upward_moves = 0;
         'each_node: for node in cfg.graph.node_indices() {
-            if !cfg.graph[node].is_pure(symtab)
-                || (cfg.graph[node].instrs.is_empty() && cfg.graph[node].phis.is_empty())
-            {
+            if cfg.graph[node].instrs.is_empty() && cfg.graph[node].phis.is_empty() {
                 continue;
             };
 
@@ -107,6 +106,13 @@ fn propagate_upwards<B: BV>(cfg: &mut CFG<B>, types: &HashMap<Name, Ty<Name>>, s
                     if parent != other_parent {
                         continue 'each_node;
                     };
+                }
+
+                // 单一前驱仍可能沿另一条出边绕过本块，只有全部出边到达本块才覆盖父块的到达域。
+                let covers_parent =
+                    cfg.graph.neighbors_directed(parent, Direction::Outgoing).all(|child| child == node);
+                if !cfg.graph[node].is_pure(types, covers_parent) {
+                    continue;
                 }
 
                 let mut phis = Vec::new();
@@ -332,20 +338,37 @@ fn partial_linearize_block<B: BV>(
 
 pub fn partial_linearize<B: BV>(
     instrs: Vec<Instr<Name, B>>,
+    args: &[Name],
+    arg_tys: &[Ty<Name>],
     ret_ty: &Ty<Name>,
     symtab: &mut Symtab,
 ) -> Vec<Instr<Name, B>> {
     use LabeledInstr::*;
 
-    let labeled = prune_labels(label_instrs(instrs));
+    assert_eq!(args.len(), arg_tys.len(), "函数参数与类型数量不一致");
+    let labeled = prune_labels(label_instrs(instrs.clone()));
     let mut cfg = CFG::new(&labeled);
+    let mut types = cfg.all_vars_typed(ret_ty);
+    types.extend(args.iter().copied().zip(arg_tys.iter().cloned()));
+    // SSA 只改写局部目的槽。合成分支条件时也会提前计算内层条件。
+    if petgraph::algo::toposort(&cfg.graph, None).is_err()
+        || instrs.iter().any(|instr| match instr {
+            Instr::Jump(exp, ..) => !closed_scalar_expression(exp, &|id| types.get(id)),
+            _ => match regions::instruction_operands(instr).1 {
+                Some(Loc::Id(id)) => args.contains(id) || !types.contains_key(id),
+                Some(_) => true,
+                None => false,
+            },
+        })
+    {
+        return instrs;
+    }
     cfg.ssa();
     cfg.label_every_block();
     cfg.to_multi_jump();
 
     loop {
-        let types = cfg.all_vars_typed(ret_ty);
-        propagate_upwards(&mut cfg, &types, symtab);
+        propagate_upwards(&mut cfg, &types);
         let merges = cfg.merge_multi_jumps();
         if merges == 0 {
             break;
@@ -358,10 +381,10 @@ pub fn partial_linearize<B: BV>(
     // {
     //     let stdout = std::io::stdout();
     //     let mut handle = stdout.lock();
-    //     cfg.dot(&mut handle, symtab);
+    //     cfg.dot(&mut handle, symtab, &types);
     // }
 
-    let types = cfg.all_vars_typed(ret_ty);
+    types.extend(cfg.all_vars_typed(ret_ty));
 
     let mut linearized = Vec::new();
     let mut names = HashMap::new();
@@ -373,4 +396,133 @@ pub fn partial_linearize<B: BV>(
     }
 
     unlabel_instrs(linearized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bitvector::b129::B129;
+    use crate::bitvector::b64::B64;
+    use crate::executor::{execute_ir_function_with_limits, Run, TaskState};
+    use crate::register::RegisterBindings;
+    use std::sync::Mutex;
+
+    fn check_result<B: BV>(
+        mut symtab: Symtab,
+        params: Vec<Name>,
+        types: Vec<Ty<Name>>,
+        body: Vec<Instr<Name, B>>,
+        inputs: &[Val<B>],
+        expected: Val<B>,
+    ) {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let entry = symtab.intern("zentry");
+        let body = partial_linearize(body, &params, &types, &Ty::Bool, &mut symtab);
+        let defs = [Def::Val(entry, types, Ty::Bool), Def::Fn(entry, params, body)];
+        let shared = SharedState::new(
+            symtab,
+            &defs,
+            IRTypeInfo::new(&defs),
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let output = Mutex::new(Vec::new());
+        execute_ir_function_with_limits(
+            "zentry",
+            inputs,
+            &shared,
+            &RegisterBindings::new(),
+            &Bindings::default(),
+            &output,
+            &|_, _, result, _, _, output| match result {
+                Ok((Run::Finished(value), _)) => output.lock().unwrap().push(value),
+                Err((error, _)) => panic!("线性化后的具体路径失败：{error}"),
+                _ => panic!("线性化后的具体路径没有正常返回"),
+            },
+            TaskState::new(),
+        );
+        assert_eq!(output.into_inner().unwrap(), [expected]);
+    }
+
+    #[test]
+    fn bypassed_branch_never_evaluates_overflowing_conversion() {
+        for (op, zero) in [
+            (Op::Unsigned(64), Exp::I64(0)),
+            (Op::Signed(64), Exp::I64(0)),
+            (Op::ZeroExtend(65), Exp::Call(Op::ZeroExtend(65), vec![Exp::Bits(B64::zeros(8))])),
+        ] {
+            let mut symtab = Symtab::new();
+            let guard = symtab.intern("zguard");
+            let wide = symtab.intern("zwide");
+            let source = SourceLoc::unknown();
+            let expr = Exp::Call(Op::Eq, vec![Exp::Call(op, vec![Exp::Id(wide)]), zero]);
+            check_result(
+                symtab,
+                vec![guard, wide],
+                vec![Ty::Bool, Ty::Bits(128)],
+                vec![
+                    Instr::Jump(Exp::Id(guard), 3, source),
+                    Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), source),
+                    Instr::End,
+                    Instr::Copy(Loc::Id(RETURN), expr, source),
+                    Instr::End,
+                ],
+                &[Val::Bool(false), Val::Bits(B129::zeros(128).set_slice(96, B129::BIT_ONE))],
+                Val::Bool(true),
+            );
+        }
+    }
+
+    #[test]
+    fn bypassed_outer_branch_never_evaluates_an_inner_phi() {
+        for (outer, inner, expected) in [(false, false, true), (true, false, false), (true, true, true)] {
+            let mut symtab = Symtab::new();
+            let a = symtab.intern("za");
+            let b = symtab.intern("zb");
+            let source = SourceLoc::unknown();
+            check_result::<B64>(
+                symtab,
+                vec![a, b],
+                vec![Ty::Bool, Ty::Bool],
+                vec![
+                    Instr::Jump(Exp::Id(a), 3, source),
+                    Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), source),
+                    Instr::End,
+                    Instr::Jump(Exp::Id(b), 6, source),
+                    Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), source),
+                    Instr::Goto(7),
+                    Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), source),
+                    Instr::End,
+                ],
+                &[Val::Bool(outer), Val::Bool(inner)],
+                Val::Bool(expected),
+            );
+        }
+    }
+
+    #[test]
+    fn leaves_a_branch_that_reads_model_state_guarded() {
+        let mut symtab = Symtab::new();
+        let condition = symtab.intern("zcondition");
+        let register = symtab.intern("zdevice_state");
+        let source = SourceLoc::unknown();
+        let instrs: Vec<Instr<Name, B64>> = vec![
+            Instr::Jump(Exp::Id(condition), 3, source),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), source),
+            Instr::End,
+            Instr::Jump(Exp::Id(register), 6, source),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), source),
+            Instr::End,
+            Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), source),
+            Instr::End,
+        ];
+        let rewritten = partial_linearize(instrs, &[condition], &[Ty::Bool], &Ty::Bool, &mut symtab);
+        assert_eq!(rewritten.len(), 8);
+        assert!(matches!(rewritten[0], Instr::Jump(Exp::Id(id), 3, _) if id == condition));
+        assert!(matches!(rewritten[3], Instr::Jump(Exp::Id(id), 6, _) if id == register));
+    }
 }

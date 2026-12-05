@@ -16,6 +16,9 @@ pub mod target;
 mod timeout_report;
 pub mod value_hints;
 
+#[cfg(test)]
+mod input_plan_tests;
+
 use crate::isarch::args::{ArgStruct, InstructionMap};
 use isla_lib::bitvector::BV;
 use isla_lib::dprint::colors;
@@ -270,10 +273,23 @@ pub fn try_get_assembly_encdec<B: BV>(
     regs: &RegisterBindings<B>,
     lets: &Bindings<B>,
 ) -> Result<Option<Val<B>>, ExecError> {
-    match run_mapping("zencdec_forwards", arg.clone(), shared_state, regs, lets)? {
-        Some(value) => Ok(Some(value)),
-        None => run_mapping("zencdec_compressed_forwards", arg, shared_state, regs, lets),
+    try_encode_instruction(target::riscv::INSTRUCTION_CODECS, arg, shared_state, regs, lets)
+}
+
+fn try_encode_instruction<B: BV>(
+    codecs: &[target::InstructionCodec],
+    arg: Val<B>,
+    shared_state: &SharedState<B>,
+    regs: &RegisterBindings<B>,
+    lets: &Bindings<B>,
+) -> Result<Option<Val<B>>, ExecError> {
+    let Some((last, preferred)) = codecs.split_last() else { return Ok(None) };
+    for codec in preferred {
+        if let Some(value) = run_mapping(codec.encoder, arg.clone(), shared_state, regs, lets)? {
+            return Ok(Some(value));
+        }
     }
+    run_mapping(last.encoder, arg, shared_state, regs, lets)
 }
 
 /// 根据类型生成默认值

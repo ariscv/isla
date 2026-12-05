@@ -1728,9 +1728,31 @@ fn slice_parallel_probe_can_project_two_arrivals_with_interleaved_events() {
             .collect();
         writes.reverse();
         assert_eq!(writes, expected);
-        assert_eq!(trace.events_rev().filter(|e| matches!(e, Event::ReadReg(..))).count(), 2);
+        assert_eq!(trace.events_rev().filter(|e| matches!(e, Event::ReadReg(..))).count(), 1 + expected.len());
         for (i, data) in expected.iter().enumerate() {
-            assert_eq!(guards[i], (i, if *data == 11 { Var(choice) } else { Not(Box::new(Var(choice))) }));
+            let input = if *data == 11 { Var(choice) } else { Not(Box::new(Var(choice))) };
+            assert_eq!(guards[i], (i, input.clone()));
+            let mut verify = Solver::from_checkpoint(&local_ctx, snapshot.clone());
+            verify.assert(input);
+            assert_eq!(verify.check_sat(loc), Sat);
+            let mut order = Vec::new();
+            for (event, guard) in trace.events_with_guards_rev() {
+                let action = match event {
+                    Event::ReadReg(..) => "读",
+                    Event::WriteMem { .. } => "写",
+                    Event::Cycle => "周期",
+                    _ => continue,
+                };
+                if let Some(guard) = guard {
+                    if verify.check_sat_with(guard, loc) == Unsat {
+                        continue;
+                    }
+                    assert_eq!(verify.check_sat_with(&Not(Box::new(guard.clone())), loc), Unsat);
+                }
+                order.push(action);
+            }
+            order.reverse();
+            assert_eq!(order, ["读", "写", "周期", "读"]);
         }
     }
     assert_eq!(solver.with_logical_arm(sibling, |s| s.arm_error_snapshot(sibling).0.cycles), 0);
@@ -1812,6 +1834,61 @@ fn imported_error_snapshot_keeps_private_definitions_out_of_organizer() {
     assert_eq!(leaf.check_sat(loc), SmtResult::Sat);
     assert_eq!(leaf.check_sat_with(&Var(inner), loc), SmtResult::Unsat);
     assert_eq!(leaf.check_sat_with(&Not(Box::new(Var(outer))), loc), SmtResult::Unsat);
+}
+
+#[test]
+fn imported_error_read_projection_uses_private_guard_definition() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let loc = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let choice = solver.declare_const(Ty::Bool, loc);
+    let root = solver.start_transaction();
+    let sibling = solver.new_logical_arm(None);
+    let owner = solver.new_logical_arm(None);
+    let read = Event::ReadReg(Name::from_u32(40), vec![], Val::I64(7));
+    solver.with_logical_arm(sibling, |solver| solver.add_region_register_read(read.clone(), 0));
+    solver.start_transaction_with_guard(Some(Var(choice)));
+    solver.add_event(Event::Branch { address: Val::I64(17) });
+    solver.commit_transaction();
+
+    let guard = Sym::from_u32(9);
+    let items = [
+        ArmSuffixEvent {
+            event: Arc::new(Event::Smt(DefineConst(guard, Not(Box::new(Var(choice)))), DefAttrs::default(), loc)),
+            guard: None,
+            register_read_occurrence: None,
+            cycle: false,
+        },
+        ArmSuffixEvent {
+            event: Arc::new(read),
+            guard: Some(Var(guard)),
+            register_read_occurrence: Some(0),
+            cycle: false,
+        },
+    ];
+    let mut reads = Vec::new();
+    let (point, _) = solver.freeze_imported_error(owner, items, [Var(guard)], &mut reads);
+    assert_eq!(reads, [Some(0)]);
+    let trace = point.trace().as_ref().unwrap();
+    let effects: Vec<_> = trace
+        .events_with_guards_rev()
+        .filter_map(|(event, guard)| match event {
+            Event::ReadReg(_, _, Val::I64(7)) => Some(("读", guard.cloned())),
+            Event::Branch { address: Val::I64(17) } => Some(("分支", guard.cloned())),
+            Event::Smt(..) => None,
+            _ => panic!("错误叶含有意外事件"),
+        })
+        .collect();
+    assert_eq!(effects, [("分支", Some(Var(choice))), ("读", Some(Var(guard)))]);
+    assert!(!solver.decls.contains_key(&guard));
+    assert_eq!(solver.transaction_depth(), 1);
+    assert_eq!(solver.check_sat_with(&Var(choice), loc), Sat);
+    assert_eq!(solver.check_sat_with(&Not(Box::new(Var(choice))), loc), Sat);
+    solver.rollback_transaction(root);
+    let mut leaf = Solver::from_checkpoint(&ctx, point);
+    assert_eq!(leaf.check_sat(loc), Sat);
+    assert_eq!(leaf.check_sat_with(&Var(choice), loc), Unsat);
 }
 
 #[test]

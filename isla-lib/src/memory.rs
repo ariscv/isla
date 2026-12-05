@@ -44,7 +44,7 @@ use std::sync::Arc;
 
 use crate::bitvector::BV;
 use crate::error::ExecError;
-use crate::executor::StateEffectReason;
+use crate::executor::HostMemoryReason;
 use crate::ir;
 use crate::ir::Val;
 use crate::log;
@@ -209,6 +209,11 @@ pub trait MemoryCallbacks<B>: fmt::Debug + MemoryCallbacksClone<B> + Send + Sync
         false
     }
 
+    /// 使用回调实际的地址表示生成写入排除约束，由 Memory 检查并提交。
+    fn symbolic_write_exclusion(&self, _: &[Region<B>], _: &Val<B>, _: u32, _: &mut Solver<B>) -> Option<Exp<Sym>> {
+        None
+    }
+
     /// 回调能自行处理符号读地址约束时，可直接处理尚未收窄的符号地址。
     /// 回调须保留已知初值；Custom 始终经专属分派，Constrained 保留整区域读取检查。
     /// 需要接管普通具体读时另启用 handles_concrete_reads。
@@ -220,6 +225,17 @@ pub trait MemoryCallbacks<B>: fmt::Debug + MemoryCallbacksClone<B> + Send + Sync
     /// 回调维护 Concrete／Constrained 初值和更新时，普通具体读也经过同一份内存状态。
     fn handles_concrete_reads(&self) -> bool {
         false
+    }
+
+    /// 提供必须在读取内容前检查的地址约束。
+    fn symbolic_read_address_constraint(
+        &self,
+        _: &[Region<B>],
+        _: &mut Solver<B>,
+        _: &Val<B>,
+        _: u32,
+    ) -> Option<Exp<Sym>> {
+        None
     }
 
     /// 读回调返回已知数据或为本次读取分配的符号。布尔值表示是否向 solver 追加了**读地址约束**
@@ -327,6 +343,13 @@ impl<B: Clone> Memory<B> {
     }
 }
 
+enum ReadSource<'a, B> {
+    Backend(&'static str),
+    Concrete(Address, &'a HashMap<Address, u8>),
+    Constrained(&'a dyn Fn(&mut Solver<B>) -> Sym),
+    Custom(Address, &'a dyn CustomRegion<B>),
+}
+
 mod sequential;
 pub use sequential::{install_seq_memory, SeqMemory};
 
@@ -351,19 +374,22 @@ impl<B: BV> Memory<B> {
     pub(crate) fn speculative_ram_write_rejection(
         &self,
         address: &Val<B>,
-        data: &Val<B>,
+        data: Option<&Val<B>>,
+        tag: Option<&Val<B>>,
         solver: &mut Solver<B>,
-    ) -> Result<Option<StateEffectReason>, ExecError> {
-        let bytes = data_bytes(data, solver)?;
-        if bytes == 0 {
+    ) -> Result<Option<HostMemoryReason>, ExecError> {
+        let bytes = data.map(|data| data_bytes(data, solver)).transpose()?.unwrap_or(0);
+        if !self.has_mergeable_ram_writes() && (bytes != 0 || tag.is_some()) {
+            return Ok(Some(HostMemoryReason::MissingRamVersion));
+        }
+        if data.is_none() || (bytes == 0 && tag.is_none()) {
             return Ok(None);
         }
-        if !self.has_mergeable_ram_writes() {
-            return Ok(Some(StateEffectReason::MissingRamVersion));
-        }
-        // 推演写继续按访问范围保护自定义区域和带初值生成器的区域。
+        // 零字节的带标签数据写仍按起点向设备分派。
+        let bytes = bytes.max(1);
+        // 在设备分派前确认访问范围不触及任意宿主写回调。
         let opaque = self.regions.iter().filter_map(|region| match region {
-            Region::Custom(range, _) | Region::Constrained(range, _) => Some(range),
+            Region::Custom(range, _) => Some(range),
             _ => None,
         });
         if opaque.clone().next().is_none() {
@@ -391,7 +417,7 @@ impl<B: BV> Memory<B> {
                 }
             }
         };
-        Ok(overlaps.then_some(StateEffectReason::OpaqueRangeOverlap))
+        Ok(overlaps.then_some(HostMemoryReason::OpaqueRangeOverlap))
     }
 
     pub fn regions(&self) -> &[Region<B>] {
@@ -536,48 +562,44 @@ impl<B: BV> Memory<B> {
         include_region: impl Fn(&Region<B>) -> bool,
         solver: &mut Solver<B>,
     ) -> Result<Overlap, ExecError> {
+        let addr_exp = project_region_address(Exp::Var(address), solver.length(address).expect("地址必须是位向量"));
+        let regions = symbolic_region_matches(&self.regions, &addr_exp)
+            .filter(|(_, region, _)| include_region(region))
+            .map(|(_, _, selected)| selected)
+            .collect();
+        let check_excluded =
+            self.regions.iter().any(|region| matches!(region, Region::Excluded(_)) && include_region(region));
+        self.check_region_overlap(address, addr_exp, bytes, error, regions, check_excluded, solver)
+    }
+
+    fn check_region_overlap(
+        &self,
+        address: Sym,
+        addr_exp: Exp<Sym>,
+        bytes: u32,
+        error: ExecError,
+        mut region_constraints: Vec<Exp<Sym>>,
+        check_excluded: bool,
+        solver: &mut Solver<B>,
+    ) -> Result<Overlap, ExecError> {
         use Exp::*;
         use SmtResult::*;
 
-        let mut region_constraints = Vec::new();
-
-        let addr_size = solver.length(address).unwrap_or_else(|| panic!("address is not a bitvector"));
-        let cmp_size = 64;
-        // 与具体地址的 lower_u64() 一致，区域始终在 u64 地址空间中分派。
-        let addr_exp = if addr_size > cmp_size {
-            Extract(63, 0, Box::new(Var(address)))
-        } else if addr_size < cmp_size {
-            ZeroExtend(cmp_size - addr_size, Box::new(Var(address)))
-        } else {
-            Var(address)
-        };
-
-        let mut unmatched = Bool(true);
-        for region in &self.regions {
-            if matches!(region, Region::Excluded(_)) {
-                continue;
-            }
-            let Range { start, end } = region.region_range();
-            let in_region = And(
-                Box::new(Bvule(Box::new(bits64(*start, cmp_size)), Box::new(addr_exp.clone()))),
-                Box::new(Bvult(Box::new(addr_exp.clone()), Box::new(bits64(*end, cmp_size)))),
-            );
-            if include_region(region) {
-                region_constraints.push(And(Box::new(unmatched.clone()), Box::new(in_region.clone())));
-            }
-            // 所有前序区域都参与遮蔽，不能只累计需要专属分派的区域。
-            unmatched = And(Box::new(unmatched), Box::new(Not(Box::new(in_region))));
-        }
-
         // 自约束回调负责排除区域时不请求拆分；其余调用方检查全部实际访问字节。
-        if self.regions.iter().any(|region| matches!(region, Region::Excluded(_)) && include_region(region)) {
+        if check_excluded {
             let allowed = smt_excluded_constraint(&self.regions, &Var(address), bytes, solver)
                 .expect("已选中的排除区域必须生成约束");
             // 无合法候选时无需拆分地址，交给符号读写追加排除约束并返回访问错误。
-            if self.client_info.is_none() && solver.check_sat_with(&allowed, SourceLoc::unknown()).is_unsat()? {
-                return Ok(Overlap::NoOverlap);
+            match solver.structural_bool(&allowed) {
+                Some(true) => (),
+                Some(false) if self.client_info.is_none() => return Ok(Overlap::NoOverlap),
+                _ => {
+                    if self.client_info.is_none() && solver.check_sat_with(&allowed, SourceLoc::unknown()).is_unsat()? {
+                        return Ok(Overlap::NoOverlap);
+                    }
+                    region_constraints.push(Not(Box::new(allowed)));
+                }
             }
-            region_constraints.push(Not(Box::new(allowed)));
         }
 
         if let Some(r) = region_constraints.pop() {
@@ -596,7 +618,7 @@ impl<B: BV> Memory<B> {
                     // concrete region is actually unique, in which
                     // case the caller could choose to treat it as a
                     // concrete value.
-                    let uniqueness_constraint = Neq(Box::new(addr_exp), Box::new(bits64(sat_address, cmp_size)));
+                    let uniqueness_constraint = Neq(Box::new(addr_exp), Box::new(bits64(sat_address, 64)));
                     match solver.check_sat_with(&uniqueness_constraint, SourceLoc::unknown()) {
                         Unsat => Ok(Overlap::Unique(sat_address)),
                         Unproven(error) => Err(ExecError::Unproven(error)),
@@ -618,13 +640,138 @@ impl<B: BV> Memory<B> {
         }
     }
 
+    fn resolve_read(
+        &self,
+        address: &Val<B>,
+        bytes: u32,
+        solver: &mut Solver<B>,
+        tag: bool,
+        opts: &ReadOpts,
+    ) -> Result<ReadSource<'_, B>, ExecError> {
+        let array_reads =
+            !opts.is_ifetch && self.client_info.as_ref().is_some_and(|client| client.handles_concrete_reads());
+        let callback_constrains =
+            !opts.is_ifetch && self.client_info.as_ref().is_some_and(|client| client.constrains_symbolic_reads());
+        let concrete_addr = match address {
+            Val::Bits(address) => address.lower_u64(),
+            Val::Symbolic(address) => {
+                let info = SourceLoc::unknown();
+                // 只用低 64 位解析区域，后端和读事件仍收到原始地址。
+                let addr_exp =
+                    project_region_address(Exp::Var(*address), solver.length(*address).expect("读地址必须是位向量"));
+                let selected: Vec<_> = symbolic_region_matches(&self.regions, &addr_exp).collect();
+                let split =
+                    || ExecError::SymbolicLength(if tag { "read_memt_address" } else { "read_mem_address" }, info);
+                let needs_address = |region: &Region<B>| match region {
+                    Region::Custom(..) => true,
+                    Region::Constrained(..) => !callback_constrains || !array_reads,
+                    Region::Concrete(..) => !callback_constrains,
+                    Region::Symbolic(_) | Region::SymbolicCode(_) => false,
+                    Region::Excluded(_) => unreachable!("判死区域按整个访问范围处理"),
+                };
+                let addressed_regions = selected
+                    .iter()
+                    .filter(|(_, region, _)| needs_address(region))
+                    .map(|(_, _, choice)| choice.clone())
+                    .collect();
+                let check_excluded =
+                    !callback_constrains && self.regions.iter().any(|region| matches!(region, Region::Excluded(_)));
+                match self.check_region_overlap(
+                    *address,
+                    addr_exp.clone(),
+                    bytes,
+                    split(),
+                    addressed_regions,
+                    check_excluded,
+                    solver,
+                )? {
+                    Overlap::Unique(address) => address,
+                    Overlap::NoOverlap => {
+                        // 首轮无重叠，后续只考虑未纳入首轮查询的区域。
+                        for (_, region, choice) in selected.iter().filter(|(_, region, _)| !needs_address(region)) {
+                            if let Region::Constrained(range, _) = region {
+                                let valid = Exp::And(
+                                    Box::new(Exp::Bool(u64::from(bytes) == range.end - range.start)),
+                                    Box::new(Exp::Eq(Box::new(addr_exp.clone()), Box::new(bits64(range.start, 64)))),
+                                );
+                                let invalid = Exp::And(Box::new(choice.clone()), Box::new(Exp::Not(Box::new(valid))));
+                                if solver.check_sat_with(&invalid, info).is_sat()? {
+                                    if solver.check_sat_with(&Exp::Not(Box::new(invalid)), info).is_unsat()? {
+                                        return Err(ExecError::BadRead(
+                                            "Constrained read address is not within bounds",
+                                        ));
+                                    }
+                                    return Err(split());
+                                }
+                            }
+                            if read_uses_backend(region, array_reads)
+                                && solver.check_sat_with(&Exp::Not(Box::new(choice.clone())), info).is_unsat()?
+                            {
+                                return Ok(ReadSource::Backend(region.region_name()));
+                            }
+                        }
+                        if callback_constrains {
+                            return Ok(ReadSource::Backend(DEFAULT_REGION_NAME));
+                        }
+                        // 同一区域的候选已处理，跨区域的候选沿用地址拆分。
+                        let regions = selected
+                            .into_iter()
+                            .filter(|(_, region, _)| !needs_address(region))
+                            .map(|(_, _, choice)| choice)
+                            .collect();
+                        match self.check_region_overlap(
+                            *address,
+                            addr_exp,
+                            bytes,
+                            split(),
+                            regions,
+                            check_excluded,
+                            solver,
+                        )? {
+                            Overlap::Unique(address) => address,
+                            Overlap::NoOverlap => return default_read_source(opts),
+                        }
+                    }
+                }
+            }
+            _ => return Err(ExecError::Type("Non bitvector address in read".to_string(), SourceLoc::unknown())),
+        };
+
+        if excluded_concrete_hit(&self.regions, concrete_addr, bytes) {
+            return Err(ExecError::BadRead("excluded memory region"));
+        }
+        let Some(region) = self
+            .regions
+            .iter()
+            .find(|region| !matches!(region, Region::Excluded(_)) && region.region_range().contains(&concrete_addr))
+        else {
+            return default_read_source(opts);
+        };
+        if let Region::Constrained(range, _) = region {
+            if concrete_addr != range.start || u64::from(bytes) != range.end - range.start {
+                return Err(ExecError::BadRead("Constrained read address is not within bounds"));
+            }
+        }
+        // 具体区域只有在回调同时接管符号地址时，才把原始符号地址交给回调。
+        let array_reads = array_reads
+            && (!matches!(region, Region::Concrete(..)) || callback_constrains || matches!(address, Val::Bits(_)));
+        if read_uses_backend(region, array_reads) {
+            return Ok(ReadSource::Backend(region.region_name()));
+        }
+        Ok(match region {
+            Region::Concrete(_, contents) => ReadSource::Concrete(concrete_addr, contents),
+            Region::Constrained(_, generator) => ReadSource::Constrained(generator.as_ref()),
+            Region::Custom(_, device) => ReadSource::Custom(concrete_addr, device.as_ref()),
+            _ => unreachable!("专属后端必须提供区域内容"),
+        })
+    }
+
     /// 按地址分派读取。无标签的数据读取在字节数为零时直接返回空位向量。
     /// 字节数必须是具体值，否则返回 `SymbolicLength`。
     ///
     /// # Panics
     ///
-    /// Panics if the number of bytes to read is concrete but does not fit
-    /// in a u32, which should never be the case.
+    /// 具体字节数必须能用 `u32` 表示。
     pub fn read(
         &self,
         read_kind: Val<B>,
@@ -636,383 +783,23 @@ impl<B: BV> Memory<B> {
     ) -> Result<Val<B>, ExecError> {
         log!(log::MEMORY, &format!("Read: {:?} {:?} {:?} {:?}", read_kind, address, bytes, tag));
         let address = replace_mixed_bits(address, solver, SourceLoc::unknown())?;
+        let Val::I128(bytes) = bytes.widen_int() else {
+            return Err(ExecError::SymbolicLength("read_symbolic", SourceLoc::unknown()));
+        };
+        let bytes = u32::try_from(bytes).expect("Bytes did not fit in u32 in memory read");
+        if matches!(address, Val::Bits(_) | Val::Symbolic(_)) && bytes == 0 && !tag && !opts.is_ifetch {
+            return Ok(Val::Bits(B::zero_width()));
+        }
 
-        if let Val::I128(bytes) = bytes.widen_int() {
-            let bytes = u32::try_from(bytes).expect("Bytes did not fit in u32 in memory read");
-
-            match address {
-                Val::Bits(_) | Val::Symbolic(_) if bytes == 0 && !tag && !opts.is_ifetch => {
-                    Ok(Val::Bits(B::zero_width()))
-                }
-                Val::Bits(concrete_addr) => {
-                    // 判死区域参与具体地址分派：访问与判死区域重叠直接
-                    // BadRead 判死该路径，不查内容、不发事件。
-                    if excluded_concrete_hit(&self.regions, concrete_addr.lower_u64(), bytes) {
-                        return Err(ExecError::BadRead("excluded memory region"));
-                    }
-                    for region in &self.regions {
-                        match region {
-                            Region::Constrained(range, generator) if range.contains(&concrete_addr.lower_u64()) => {
-                                if !opts.is_ifetch
-                                    && self.client_info.as_ref().is_some_and(|client| client.handles_concrete_reads())
-                                {
-                                    if concrete_addr.lower_u64() != range.start
-                                        || u64::from(bytes) != range.end - range.start
-                                    {
-                                        return Err(ExecError::BadRead(
-                                            "Constrained read address is not within bounds",
-                                        ));
-                                    }
-                                    return self.read_symbolic(
-                                        read_kind,
-                                        address,
-                                        bytes,
-                                        solver,
-                                        tag,
-                                        opts,
-                                        region.region_name(),
-                                    );
-                                }
-                                return read_constrained(
-                                    range,
-                                    generator.as_ref(),
-                                    read_kind,
-                                    concrete_addr.lower_u64(),
-                                    address,
-                                    bytes,
-                                    solver,
-                                    tag,
-                                    opts,
-                                    region.region_name(),
-                                );
-                            }
-
-                            Region::Symbolic(range) if range.contains(&concrete_addr.lower_u64()) => {
-                                return self.read_symbolic(
-                                    read_kind,
-                                    address,
-                                    bytes,
-                                    solver,
-                                    tag,
-                                    opts,
-                                    region.region_name(),
-                                )
-                            }
-
-                            Region::SymbolicCode(range) if range.contains(&concrete_addr.lower_u64()) => {
-                                return self.read_symbolic(
-                                    read_kind,
-                                    address,
-                                    bytes,
-                                    solver,
-                                    tag,
-                                    opts,
-                                    region.region_name(),
-                                )
-                            }
-
-                            Region::Concrete(range, contents) if range.contains(&concrete_addr.lower_u64()) => {
-                                if !opts.is_ifetch
-                                    && self.client_info.as_ref().is_some_and(|client| client.handles_concrete_reads())
-                                {
-                                    return self.read_symbolic(
-                                        read_kind,
-                                        address,
-                                        bytes,
-                                        solver,
-                                        tag,
-                                        opts,
-                                        region.region_name(),
-                                    );
-                                }
-                                return read_concrete(
-                                    contents,
-                                    read_kind,
-                                    concrete_addr.lower_u64(),
-                                    address,
-                                    bytes,
-                                    solver,
-                                    tag,
-                                    opts,
-                                    region.region_name(),
-                                );
-                            }
-
-                            Region::Custom(range, contents) if range.contains(&concrete_addr.lower_u64()) => {
-                                return contents.read(read_kind, concrete_addr.lower_u64(), bytes, solver, tag)
-                            }
-
-                            _ => continue,
-                        }
-                    }
-
-                    if opts.is_ifetch {
-                        Err(ExecError::BadRead("Attempted to fetch instruction from default memory"))
-                    } else {
-                        self.read_symbolic(read_kind, address, bytes, solver, tag, opts, DEFAULT_REGION_NAME)
-                    }
-                }
-
-                Val::Symbolic(symbolic_addr) => {
-                    // 自约束回调接管普通读；设备独立分派，Constrained 保留整区域读取合同。
-                    let callback_reads = !opts.is_ifetch
-                        && self.client_info.as_ref().is_some_and(|client| client.constrains_symbolic_reads());
-                    // 低 64 位投影只用于区域分派，符号读事件保留完整的原始地址。
-                    match self.check_concrete_overlap(
-                        symbolic_addr,
-                        bytes,
-                        ExecError::SymbolicLength(
-                            if tag { "read_memt_address" } else { "read_mem_address" },
-                            SourceLoc::unknown(),
-                        ),
-                        |region| {
-                            if callback_reads {
-                                matches!(region, Region::Custom(..))
-                                    || matches!(region, Region::Constrained(..))
-                                        && !self.client_info.as_ref().unwrap().handles_concrete_reads()
-                            } else {
-                                !matches!(region, Region::Symbolic(_) | Region::SymbolicCode(_))
-                            }
-                        },
-                        solver,
-                    )? {
-                        Overlap::Unique(concrete_addr) => {
-                            if excluded_concrete_hit(&self.regions, concrete_addr, bytes) {
-                                return Err(ExecError::BadRead("excluded memory region"));
-                            }
-                            for region in &self.regions {
-                                match region {
-                                    Region::Constrained(range, generator) if range.contains(&concrete_addr) => {
-                                        if !opts.is_ifetch
-                                            && self
-                                                .client_info
-                                                .as_ref()
-                                                .is_some_and(|client| client.handles_concrete_reads())
-                                        {
-                                            if concrete_addr != range.start
-                                                || u64::from(bytes) != range.end - range.start
-                                            {
-                                                return Err(ExecError::BadRead(
-                                                    "Constrained read address is not within bounds",
-                                                ));
-                                            }
-                                            return self.read_symbolic(
-                                                read_kind,
-                                                address,
-                                                bytes,
-                                                solver,
-                                                tag,
-                                                opts,
-                                                region.region_name(),
-                                            );
-                                        }
-                                        return read_constrained(
-                                            range,
-                                            generator.as_ref(),
-                                            read_kind,
-                                            concrete_addr,
-                                            address,
-                                            bytes,
-                                            solver,
-                                            tag,
-                                            opts,
-                                            region.region_name(),
-                                        );
-                                    }
-                                    Region::Symbolic(range) | Region::SymbolicCode(range)
-                                        if range.contains(&concrete_addr) =>
-                                    {
-                                        return self.read_symbolic(
-                                            read_kind,
-                                            address,
-                                            bytes,
-                                            solver,
-                                            tag,
-                                            opts,
-                                            region.region_name(),
-                                        )
-                                    }
-                                    Region::Concrete(range, contents) if range.contains(&concrete_addr) => {
-                                        if callback_reads
-                                            && self
-                                                .client_info
-                                                .as_ref()
-                                                .is_some_and(|client| client.handles_concrete_reads())
-                                        {
-                                            return self.read_symbolic(
-                                                read_kind,
-                                                address,
-                                                bytes,
-                                                solver,
-                                                tag,
-                                                opts,
-                                                region.region_name(),
-                                            );
-                                        }
-                                        return read_concrete(
-                                            contents,
-                                            read_kind,
-                                            concrete_addr,
-                                            address,
-                                            bytes,
-                                            solver,
-                                            tag,
-                                            opts,
-                                            region.region_name(),
-                                        );
-                                    }
-                                    Region::Custom(range, contents) if range.contains(&concrete_addr) => {
-                                        return contents.read(read_kind, concrete_addr, bytes, solver, tag)
-                                    }
-                                    _ => continue,
-                                }
-                            }
-                            panic!("唯一重叠地址必须属于已定义区域");
-                        }
-                        Overlap::NoOverlap => {}
-                    }
-                    let info = SourceLoc::unknown();
-                    let width = solver.length(symbolic_addr).expect("读地址必须是位向量");
-                    let cmp_width = 64;
-                    let addr_exp = if width > cmp_width {
-                        Exp::Extract(63, 0, Box::new(Exp::Var(symbolic_addr)))
-                    } else if width < cmp_width {
-                        Exp::ZeroExtend(cmp_width - width, Box::new(Exp::Var(symbolic_addr)))
-                    } else {
-                        Exp::Var(symbolic_addr)
-                    };
-                    let mut unmatched = Exp::Bool(true);
-                    for region in &self.regions {
-                        if matches!(region, Region::Excluded(_)) {
-                            continue;
-                        }
-                        let range = region.region_range();
-                        let in_region = Exp::And(
-                            Box::new(Exp::Bvule(Box::new(bits64(range.start, cmp_width)), Box::new(addr_exp.clone()))),
-                            Box::new(Exp::Bvult(Box::new(addr_exp.clone()), Box::new(bits64(range.end, cmp_width)))),
-                        );
-                        // 沿用具体地址的区域优先级，证明所有候选都由同一区域处理。
-                        let selected = Exp::And(Box::new(unmatched.clone()), Box::new(in_region.clone()));
-                        let array_constrained = matches!(region, Region::Constrained(..))
-                            && callback_reads
-                            && self.client_info.as_ref().unwrap().handles_concrete_reads();
-                        if array_constrained {
-                            let valid = Exp::And(
-                                Box::new(Exp::Bool(u64::from(bytes) == range.end - range.start)),
-                                Box::new(Exp::Eq(Box::new(addr_exp.clone()), Box::new(bits64(range.start, 64)))),
-                            );
-                            let invalid = Exp::And(Box::new(selected.clone()), Box::new(Exp::Not(Box::new(valid))));
-                            if solver.check_sat_with(&invalid, info).is_sat()? {
-                                if solver.check_sat_with(&Exp::Not(Box::new(invalid)), info).is_unsat()? {
-                                    return Err(ExecError::BadRead("Constrained read address is not within bounds"));
-                                }
-                                return Err(ExecError::SymbolicLength(
-                                    if tag { "read_memt_address" } else { "read_mem_address" },
-                                    info,
-                                ));
-                            }
-                        }
-                        if (array_constrained
-                            || matches!(region, Region::Symbolic(_) | Region::SymbolicCode(_))
-                            || matches!(region, Region::Concrete(..))
-                                && !opts.is_ifetch
-                                && self.client_info.as_ref().is_some_and(|client| client.handles_concrete_reads()))
-                            && solver.check_sat_with(&Exp::Not(Box::new(selected)), info).is_unsat()?
-                        {
-                            return self.read_symbolic(
-                                read_kind,
-                                address,
-                                bytes,
-                                solver,
-                                tag,
-                                opts,
-                                region.region_name(),
-                            );
-                        }
-                        unmatched = Exp::And(Box::new(unmatched), Box::new(Exp::Not(Box::new(in_region))));
-                    }
-                    if !opts.is_ifetch
-                        && self.client_info.as_ref().is_some_and(|client| client.constrains_symbolic_reads())
-                    {
-                        // 普通读的地址与内容由自约束回调处理，具体区域不能截获符号写后读。
-                        return self.read_symbolic(read_kind, address, bytes, solver, tag, opts, DEFAULT_REGION_NAME);
-                    }
-                    // 跨区域候选复用地址拆分重试；唯一低位投影用于区域分派。
-                    // 取指仍须经过区域检查，不能把合法代码区当成默认内存。
-                    match self.check_concrete_overlap(
-                        symbolic_addr,
-                        bytes,
-                        ExecError::SymbolicLength(if tag { "read_memt_address" } else { "read_mem_address" }, info),
-                        |_| true,
-                        solver,
-                    )? {
-                        Overlap::Unique(concrete_addr) => {
-                            if excluded_concrete_hit(&self.regions, concrete_addr, bytes) {
-                                return Err(ExecError::BadRead("excluded memory region"));
-                            }
-                            for region in &self.regions {
-                                match region {
-                                    Region::Constrained(range, generator) if range.contains(&concrete_addr) => {
-                                        return read_constrained(
-                                            range,
-                                            generator.as_ref(),
-                                            read_kind,
-                                            concrete_addr,
-                                            address,
-                                            bytes,
-                                            solver,
-                                            tag,
-                                            opts,
-                                            region.region_name(),
-                                        )
-                                    }
-                                    Region::Symbolic(range) | Region::SymbolicCode(range)
-                                        if range.contains(&concrete_addr) =>
-                                    {
-                                        return self.read_symbolic(
-                                            read_kind,
-                                            address,
-                                            bytes,
-                                            solver,
-                                            tag,
-                                            opts,
-                                            region.region_name(),
-                                        )
-                                    }
-                                    Region::Concrete(range, contents) if range.contains(&concrete_addr) => {
-                                        return read_concrete(
-                                            contents,
-                                            read_kind,
-                                            concrete_addr,
-                                            address,
-                                            bytes,
-                                            solver,
-                                            tag,
-                                            opts,
-                                            region.region_name(),
-                                        )
-                                    }
-                                    Region::Custom(range, contents) if range.contains(&concrete_addr) => {
-                                        return contents.read(read_kind, concrete_addr, bytes, solver, tag)
-                                    }
-                                    _ => continue,
-                                }
-                            }
-                            panic!("唯一重叠地址必须属于已定义区域");
-                        }
-                        Overlap::NoOverlap if opts.is_ifetch => {
-                            Err(ExecError::BadRead("Attempted to fetch instruction from default memory"))
-                        }
-                        Overlap::NoOverlap => {
-                            self.read_symbolic(read_kind, address, bytes, solver, tag, opts, DEFAULT_REGION_NAME)
-                        }
-                    }
-                }
-
-                _ => Err(ExecError::Type("Non bitvector address in read".to_string(), SourceLoc::unknown())),
+        match self.resolve_read(&address, bytes, solver, tag, &opts)? {
+            ReadSource::Backend(region) => self.read_symbolic(read_kind, address, bytes, solver, tag, opts, region),
+            ReadSource::Concrete(start, contents) => {
+                read_concrete(contents, read_kind, start, address, bytes, solver, tag, opts, "concrete")
             }
-        } else {
-            Err(ExecError::SymbolicLength("read_symbolic", SourceLoc::unknown()))
+            ReadSource::Constrained(generator) => {
+                Ok(read_constrained(generator, read_kind, address, bytes, solver, tag, opts))
+            }
+            ReadSource::Custom(start, device) => device.read(read_kind, start, bytes, solver, tag),
         }
     }
 
@@ -1025,8 +812,28 @@ impl<B: BV> Memory<B> {
         tag: Option<Val<B>>,
         opts: WriteOpts,
     ) -> Result<Val<B>, ExecError> {
+        self.write_request(write_kind, address, Some(data), solver, tag, opts)
+    }
+
+    /// 有数据操作数的请求按地址向设备分派。纯标签写直接交给标签回调。
+    pub(crate) fn write_request(
+        &mut self,
+        write_kind: Val<B>,
+        address: Val<B>,
+        data: Option<Val<B>>,
+        solver: &mut Solver<B>,
+        tag: Option<Val<B>>,
+        opts: WriteOpts,
+    ) -> Result<Val<B>, ExecError> {
         log!(log::MEMORY, &format!("Write: {:?} {:?} {:?} {:?}", write_kind, address, data, tag));
         let address = replace_mixed_bits(address, solver, SourceLoc::unknown())?;
+        let Some(data) = data else {
+            assert!(tag.is_some(), "纯标签写必须提供标签");
+            if !matches!(address, Val::Bits(_) | Val::Symbolic(_)) {
+                return Err(ExecError::Type("Non bitvector address in write".to_string(), SourceLoc::unknown()));
+            }
+            return self.write_symbolic(write_kind, address, None, 0, solver, tag, opts, DEFAULT_REGION_NAME);
+        };
         let bytes = data_bytes(&data, solver)?;
 
         match address {
@@ -1050,7 +857,7 @@ impl<B: BV> Memory<B> {
                     }
                 }
 
-                self.write_symbolic(write_kind, address, data, bytes, solver, tag, opts, DEFAULT_REGION_NAME)
+                self.write_symbolic(write_kind, address, Some(data), bytes, solver, tag, opts, DEFAULT_REGION_NAME)
             }
 
             Val::Symbolic(symbolic_addr) => {
@@ -1090,7 +897,7 @@ impl<B: BV> Memory<B> {
                     }
                     Overlap::NoOverlap => {}
                 }
-                self.write_symbolic(write_kind, address, data, bytes, solver, tag, opts, DEFAULT_REGION_NAME)
+                self.write_symbolic(write_kind, address, Some(data), bytes, solver, tag, opts, DEFAULT_REGION_NAME)
             }
 
             _ => Err(ExecError::Type("Non bitvector address in write".to_string(), SourceLoc::unknown())),
@@ -1104,9 +911,7 @@ impl<B: BV> Memory<B> {
         tag: Val<B>,
         solver: &mut Solver<B>,
     ) -> Result<Val<B>, ExecError> {
-        log!(log::MEMORY, &format!("Write tag: {:?} {:?} {:?}", write_kind, address, tag));
-
-        self.write_symbolic_tag(write_kind, address, tag, solver)
+        self.write_request(write_kind, address, None, solver, Some(tag), WriteOpts::default())
     }
 
     /// The simplest read is to symbolically read a memory location. In
@@ -1126,6 +931,12 @@ impl<B: BV> Memory<B> {
         let tag_value = if tag { Some(solver.declare_bitvector(1, SourceLoc::unknown())) } else { None };
         let tag_ir_value = tag_value.map(Val::Symbolic);
         let (value, constrained) = if let Some(c) = &self.client_info {
+            if let Some(allowed) = c.symbolic_read_address_constraint(&self.regions, solver, &address, bytes) {
+                solver.assert(allowed);
+                if solver.check_sat(SourceLoc::unknown()).is_unsat()? {
+                    return Err(ExecError::BadRead("symbolic address falls in excluded memory region"));
+                }
+            }
             c.symbolic_read(&self.regions, solver, &read_kind, &address, bytes, &tag_ir_value, &opts)
         } else {
             let value = Val::Symbolic(solver.declare_bitvector(8 * bytes, SourceLoc::unknown()));
@@ -1172,7 +983,7 @@ impl<B: BV> Memory<B> {
         &mut self,
         write_kind: Val<B>,
         address: Val<B>,
-        data: Val<B>,
+        data: Option<Val<B>>,
         bytes: u32,
         solver: &mut Solver<B>,
         tag: Option<Val<B>>,
@@ -1181,53 +992,47 @@ impl<B: BV> Memory<B> {
     ) -> Result<Val<B>, ExecError> {
         use crate::smt::smtlib::*;
 
-        let value = solver.fresh();
-        solver.add(Def::DeclareConst(value, Ty::Bool));
-        let constrained = if let Some(c) = &mut self.client_info {
-            c.symbolic_write(&self.regions, solver, value, &write_kind, &address, &data, bytes, &tag, &opts)
-        } else if self.regions.iter().any(|region| matches!(region, Region::Excluded(_))) {
-            let addr_exp = crate::primop_util::smt_value(&address, SourceLoc::unknown())?;
-            let not_overlap = smt_excluded_constraint(&self.regions, &addr_exp, bytes, solver)
-                .expect("存在排除区域时必须生成排除约束");
-            solver.add(Def::Assert(not_overlap));
-            true
+        let info = SourceLoc::unknown();
+        let mut constrained = false;
+        let exclusion = if bytes == 0 || !self.regions.iter().any(|region| matches!(region, Region::Excluded(_))) {
+            None
+        } else if let Some(c) = &self.client_info {
+            c.symbolic_write_exclusion(&self.regions, &address, bytes, solver)
         } else {
-            false
+            let addr_exp = crate::primop_util::smt_value(&address, SourceLoc::unknown())?;
+            smt_excluded_constraint(&self.regions, &addr_exp, bytes, solver)
         };
-        // 与读侧对称——回调追加了写地址约束（例如判死区域的 NOT 链）
-        // 时立即判死矛盾路径（见 `read_symbolic` 对可满足性的检查）。
-        if constrained && solver.check_sat(SourceLoc::unknown()).is_unsat()? {
-            return Err(ExecError::BadWrite("symbolic address falls in excluded memory region"));
+        if let Some(allowed) = exclusion {
+            match solver.structural_bool(&allowed) {
+                Some(false) => return Err(ExecError::BadWrite("symbolic address falls in excluded memory region")),
+                Some(true) => (),
+                None => {
+                    solver.add(Def::Assert(allowed));
+                    constrained = true;
+                }
+            }
         }
-        solver.add_event(Event::WriteMem { value, write_kind, address, data, bytes, tag_value: tag, opts, region });
-
-        Ok(Val::Symbolic(value))
-    }
-
-    fn write_symbolic_tag(
-        &mut self,
-        write_kind: Val<B>,
-        address: Val<B>,
-        tag: Val<B>,
-        solver: &mut Solver<B>,
-    ) -> Result<Val<B>, ExecError> {
-        use crate::smt::smtlib::*;
 
         let value = solver.fresh();
         solver.add(Def::DeclareConst(value, Ty::Bool));
         if let Some(c) = &mut self.client_info {
-            c.symbolic_write_tag(&self.regions, solver, value, &write_kind, &address, &tag)
-        };
-        solver.add_event(Event::WriteMem {
-            value,
-            write_kind,
-            address,
-            data: Val::Bits(B::zero_width()),
-            bytes: 0,
-            tag_value: Some(tag),
-            opts: WriteOpts::default(),
-            region: DEFAULT_REGION_NAME,
-        });
+            match &data {
+                None => {
+                    c.symbolic_write_tag(&self.regions, solver, value, &write_kind, &address, tag.as_ref().unwrap())
+                }
+                Some(data) => {
+                    constrained |=
+                        c.symbolic_write(&self.regions, solver, value, &write_kind, &address, data, bytes, &tag, &opts);
+                }
+            }
+        }
+        // 与读侧对称——回调追加了写地址约束（例如判死区域的 NOT 链）
+        // 时立即判死矛盾路径（见 `read_symbolic` 对可满足性的检查）。
+        if constrained && solver.check_sat(info).is_unsat()? {
+            return Err(ExecError::BadWrite("symbolic address falls in excluded memory region"));
+        }
+        let data = data.unwrap_or_else(|| Val::Bits(B::zero_width()));
+        solver.add_event(Event::WriteMem { value, write_kind, address, data, bytes, tag_value: tag, opts, region });
 
         Ok(Val::Symbolic(value))
     }
@@ -1247,6 +1052,53 @@ impl<B: BV> Memory<B> {
     pub fn access_check(&self, address: Address, bytes: u32, kind: SmtKind) -> bool {
         access_check(&self.regions, address, bytes, kind)
     }
+}
+
+fn default_read_source<'a, B>(opts: &ReadOpts) -> Result<ReadSource<'a, B>, ExecError> {
+    if opts.is_ifetch {
+        Err(ExecError::BadRead("Attempted to fetch instruction from default memory"))
+    } else {
+        Ok(ReadSource::Backend(DEFAULT_REGION_NAME))
+    }
+}
+
+fn read_uses_backend<B>(region: &Region<B>, array_reads: bool) -> bool {
+    match region {
+        Region::Symbolic(_) | Region::SymbolicCode(_) => true,
+        Region::Concrete(..) | Region::Constrained(..) => array_reads,
+        Region::Custom(..) | Region::Excluded(_) => false,
+    }
+}
+
+fn project_region_address(address: Exp<Sym>, width: u32) -> Exp<Sym> {
+    if width > 64 {
+        Exp::Extract(63, 0, Box::new(address))
+    } else if width < 64 {
+        Exp::ZeroExtend(64 - width, Box::new(address))
+    } else {
+        address
+    }
+}
+
+/// 访问起点的首个命中区域。判死区域按整个访问范围独立判断。
+fn symbolic_region_matches<'a, B>(
+    regions: &'a [Region<B>],
+    address: &'a Exp<Sym>,
+) -> impl Iterator<Item = (usize, &'a Region<B>, Exp<Sym>)> + 'a {
+    let mut unmatched = Exp::Bool(true);
+    regions.iter().enumerate().filter(|(_, region)| !matches!(region, Region::Excluded(_))).map(
+        move |(index, region)| {
+            let range = region.region_range();
+            let in_region = Exp::And(
+                Box::new(Exp::Bvule(Box::new(bits64(range.start, 64)), Box::new(address.clone()))),
+                Box::new(Exp::Bvult(Box::new(address.clone()), Box::new(bits64(range.end, 64)))),
+            );
+            let previous = std::mem::replace(&mut unmatched, Exp::Bool(true));
+            let selected = Exp::And(Box::new(previous.clone()), Box::new(in_region.clone()));
+            unmatched = Exp::And(Box::new(previous), Box::new(Exp::Not(Box::new(in_region))));
+            (index, region, selected)
+        },
+    )
 }
 
 /// 访问起点已在区域内，或沿模地址空间到区域起点的距离小于访问长度，即触碰区域。
@@ -1411,36 +1263,30 @@ fn reverse_endianness(bytes: &mut [u8]) {
 
 #[allow(clippy::too_many_arguments)]
 fn read_constrained<B: BV>(
-    range: &Range<Address>,
     generator: &dyn Fn(&mut Solver<B>) -> Sym,
     read_kind: Val<B>,
-    address: Address,
     event_address: Val<B>,
     bytes: u32,
     solver: &mut Solver<B>,
     tag: bool,
     opts: ReadOpts,
-    region: &'static str,
-) -> Result<Val<B>, ExecError> {
+) -> Val<B> {
     let constrained = generator(solver);
     solver.mark_bitvector(constrained);
-    if address == range.start && address + bytes as u64 == range.end {
-        solver.add_memory_read_event(Event::ReadMem {
-            value: Val::Symbolic(constrained),
-            read_kind,
-            address: event_address,
-            bytes,
-            tag_value: None,
-            opts,
-            region,
-        });
-        if tag {
-            Ok(make_bv_bit_pair(Val::Symbolic(constrained), Val::Bits(B::zeros(1))))
-        } else {
-            Ok(Val::Symbolic(constrained))
-        }
+    let value = Val::Symbolic(constrained);
+    solver.add_memory_read_event(Event::ReadMem {
+        value: value.clone(),
+        read_kind,
+        address: event_address,
+        bytes,
+        tag_value: None,
+        opts,
+        region: "constrained",
+    });
+    if tag {
+        make_bv_bit_pair(value, Val::Bits(B::zeros(1)))
     } else {
-        Err(ExecError::BadRead("Constrained read address is not within bounds"))
+        value
     }
 }
 
@@ -1493,6 +1339,131 @@ mod tests {
     use crate::error::ExecError;
     use crate::smt::smtlib::{bits64, Def, Exp, Ty};
     use crate::smt::{Config, Context, Solver, Sym};
+
+    #[derive(Clone)]
+    struct TestDevice(B64);
+
+    impl CustomRegion<B64> for TestDevice {
+        fn read(
+            &self,
+            _: Val<B64>,
+            address: Address,
+            bytes: u32,
+            _: &mut Solver<B64>,
+            tag: bool,
+        ) -> Result<Val<B64>, ExecError> {
+            assert_eq!((address, bytes, tag), (0x1002, 2, false));
+            Ok(Val::Bits(self.0))
+        }
+
+        fn write(
+            &mut self,
+            _: Val<B64>,
+            address: Address,
+            data: Val<B64>,
+            _: &mut Solver<B64>,
+            tag: Option<Val<B64>>,
+        ) -> Result<Val<B64>, ExecError> {
+            assert_eq!(address, 0x1002);
+            assert!(tag.is_none());
+            let Val::Bits(bits) = data else { panic!("设备写入必须是具体值") };
+            self.0 = bits;
+            Ok(Val::Bool(true))
+        }
+
+        fn initial_value(&self, _: Address, _: u32) -> Option<B64> {
+            Some(B64::new(0x45, 8))
+        }
+
+        fn region_name(&self) -> &'static str {
+            "test device"
+        }
+
+        fn clone_dyn(&self) -> Box<dyn Send + Sync + CustomRegion<B64>> {
+            Box::new(self.clone())
+        }
+    }
+
+    #[test]
+    fn 读和取指使用同一区域优先级并选择相应后端() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let loc = SourceLoc::unknown();
+        let mut memory = Memory::new();
+        memory.add_region(Region::Constrained(
+            0x1000..0x1002,
+            Arc::new(|solver| solver.define_const(bits64(0x1234, 16), SourceLoc::unknown())),
+        ));
+        memory.add_region(Region::Custom(0x1000..0x1004, Box::new(TestDevice(B64::new(0x4545, 16)))));
+        memory.add_concrete_region(0x1000..0x1006, HashMap::from([(0x1004, 0x67), (0x1005, 0x89)]));
+        memory.add_symbolic_code_region(0x1000..0x1008);
+        memory.add_excluded_region(0x1007..0x1008);
+        install_seq_memory(&mut memory, 64, &mut solver, false);
+
+        for (address, data, initial, region) in [
+            (0x1000, 0xabcd, 0x1234, Some("constrained")),
+            (0x1002, 0xcdef, 0xcdef, None),
+            (0x1004, 0xef01, 0x8967, Some("concrete")),
+        ] {
+            let concrete = Val::Bits(B64::new(address, 64));
+            let symbol = solver.declare_bitvector(64, loc);
+            solver.assert_eq(Exp::Var(symbol), bits64(address, 64));
+            memory
+                .write(
+                    Val::Unit,
+                    concrete.clone(),
+                    Val::Bits(B64::new(data, 16)),
+                    &mut solver,
+                    None,
+                    WriteOpts::default(),
+                )
+                .unwrap();
+            for address_value in [concrete, Val::Symbolic(symbol)] {
+                for (opts, expected) in [(ReadOpts::default(), data), (ReadOpts::ifetch(), initial)] {
+                    let before = solver.trace().to_vec().len();
+                    let result =
+                        memory.read(Val::Unit, address_value.clone(), Val::I128(2), &mut solver, false, opts).unwrap();
+                    let actual = crate::primop_util::smt_value(&result, loc).unwrap();
+                    assert!(solver
+                        .check_sat_with(&Exp::Neq(Box::new(actual), Box::new(bits64(expected, 16))), loc)
+                        .is_unsat()
+                        .unwrap());
+                    let events = solver.trace().to_vec();
+                    let last = events.iter().take(events.len() - before).find_map(|event| match event {
+                        Event::ReadMem { address, region, .. } => Some((address, *region)),
+                        _ => None,
+                    });
+                    assert_eq!(last, region.map(|region| (&address_value, region)));
+                }
+            }
+        }
+
+        for opts in [ReadOpts::default(), ReadOpts::ifetch()] {
+            let before = solver.trace().to_vec().len();
+            let result =
+                memory.read(Val::Unit, Val::Bits(B64::new(0x1006, 64)), Val::I128(2), &mut solver, false, opts);
+            assert!(matches!(result, Err(ExecError::BadRead("excluded memory region"))));
+            assert_eq!(solver.trace().to_vec().len(), before);
+        }
+    }
+
+    #[test]
+    fn 受约束区域拒绝无效读后才可取得初值() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut memory = Memory::new();
+        memory.add_region(Region::Constrained(0x1000..0x1002, Arc::new(|_| panic!("无效读取不得调用初值生成器"))));
+        let symbol = solver.declare_bitvector(64, SourceLoc::unknown());
+        solver.assert_eq(Exp::Var(symbol), bits64(0x1001, 64));
+        for address in [Val::Bits(B64::new(0x1001, 64)), Val::Symbolic(symbol)] {
+            for opts in [ReadOpts::default(), ReadOpts::ifetch()] {
+                let result = memory.read(Val::Unit, address.clone(), Val::I128(1), &mut solver, false, opts);
+                assert!(matches!(result, Err(ExecError::BadRead("Constrained read address is not within bounds"))));
+            }
+        }
+    }
 
     #[test]
     fn 纯读内存写入只分离目标具体区域() {
@@ -1567,6 +1538,19 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "顺序数组内存不支持带 capability tag 的符号读")]
+    fn effects155_sequential_ram_rejects_tagged_read_after_tag_write() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut memory = Memory::new();
+        install_seq_memory(&mut memory, 64, &mut solver, false);
+        let address = Val::Bits(B64::new(0x1000, 64));
+        memory.write_tag(Val::Unit, address.clone(), Val::Bits(B64::new(1, 1)), &mut solver).unwrap();
+        memory.read(Val::Unit, address, Val::I128(1), &mut solver, true, ReadOpts::default()).unwrap();
+    }
+
+    #[test]
     fn sequential_ram_returns_concrete_bytes_until_a_write_may_overlap() {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
@@ -1610,11 +1594,18 @@ mod tests {
     }
 
     #[derive(Clone, Debug)]
-    struct ConstrainingReads;
+    struct TestReadCallback {
+        concrete: bool,
+        symbolic: bool,
+    }
 
-    impl MemoryCallbacks<B64> for ConstrainingReads {
+    impl MemoryCallbacks<B64> for TestReadCallback {
+        fn handles_concrete_reads(&self) -> bool {
+            self.concrete
+        }
+
         fn constrains_symbolic_reads(&self) -> bool {
-            true
+            self.symbolic
         }
 
         fn symbolic_read(
@@ -1671,7 +1662,7 @@ mod tests {
                 let mut mem = Memory::<B64>::new();
                 mem.add_region(Region::SymbolicCode(0x1000..0x2000));
                 if callback {
-                    mem.set_client_info(Box::new(ConstrainingReads));
+                    mem.set_client_info(Box::new(TestReadCallback { concrete: false, symbolic: true }));
                 }
                 if excluded {
                     mem.add_region(Region::Excluded(0x1000..0x1004));
@@ -1784,7 +1775,7 @@ mod tests {
                     mem.write_symbolic(
                         Val::Unit,
                         Val::Symbolic(addr),
-                        Val::Bits(B64::new(42, 8)),
+                        Some(Val::Bits(B64::new(42, 8))),
                         1,
                         &mut solver,
                         None,
@@ -1827,11 +1818,65 @@ mod tests {
         let mut solver = Solver::<B64>::new(&ctx);
         let mut mem = Memory::<B64>::new();
         mem.add_zero_region(0x2000000..0x20c0000);
-        mem.set_client_info(Box::new(ConstrainingReads));
+        mem.set_client_info(Box::new(TestReadCallback { concrete: false, symbolic: true }));
         let address = solver.declare_bitvector(64, SourceLoc::unknown());
         let result = mem.read(Val::Unit, Val::Symbolic(address), Val::I128(8), &mut solver, false, ReadOpts::default());
         assert!(result.is_ok(), "自约束普通读不能在回调前被区域预检查拒绝：{result:?}");
         assert!(solver.trace().to_vec().iter().any(|event| matches!(event, Event::ReadMem { bytes: 8, .. })));
+    }
+
+    #[test]
+    fn 仅接管具体读的回调保持已收窄符号读的区域行为() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let address = solver.declare_bitvector(64, loc);
+        solver.assert_eq(Exp::Var(address), bits64(0x1000, 64));
+        let mut memory = Memory::new();
+        memory.add_concrete_region(0x1000..0x1001, HashMap::from([(0x1000, 0x5a)]));
+        memory.add_region(Region::Constrained(0x2000..0x2001, Arc::new(|_| panic!("此地址不命中受约束区域"))));
+        memory.set_client_info(Box::new(TestReadCallback { concrete: true, symbolic: false }));
+
+        let concrete = memory
+            .read(Val::Unit, Val::Bits(B64::new(0x1000, 64)), Val::I128(1), &mut solver, false, ReadOpts::default())
+            .unwrap();
+        assert!(matches!(concrete, Val::Symbolic(_)));
+        let symbolic = memory
+            .read(Val::Unit, Val::Symbolic(address), Val::I128(1), &mut solver, false, ReadOpts::default())
+            .unwrap();
+        assert_eq!(symbolic, Val::Bits(B64::new(0x5a, 8)));
+    }
+
+    #[test]
+    fn 顺序内存先判死再读取受约束初值() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let address = solver.declare_bitvector(64, loc);
+        solver.assert_eq(Exp::Var(address), bits64(0x1000, 64));
+        let mut memory = Memory::new();
+        memory.add_symbolic_region(0x1000..0x1001);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let generator_calls = Arc::clone(&calls);
+        memory.add_region(Region::Constrained(
+            0x1001..0x1002,
+            Arc::new(move |solver| {
+                generator_calls.fetch_add(1, Ordering::Relaxed);
+                solver.define_const(bits64(0x5a, 8), loc)
+            }),
+        ));
+        memory.add_excluded_region(0x1001..0x1002);
+        install_seq_memory(&mut memory, 64, &mut solver, false);
+
+        let result =
+            memory.read(Val::Unit, Val::Symbolic(address), Val::I128(2), &mut solver, false, ReadOpts::default());
+        assert!(matches!(result, Err(ExecError::BadRead("symbolic address falls in excluded memory region"))));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(!solver.trace().to_vec().iter().any(|event| matches!(event, Event::ReadMem { .. })));
     }
 
     #[test]

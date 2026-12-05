@@ -1401,6 +1401,7 @@ pub struct SharedState<'ir, B> {
     pub externs: HashMap<Name, ExternDecl<'ir>>,
     /// 原语改写前的注册名，按冻结 IR 中的指令位置保存。
     pub(crate) primop_names: HashMap<usize, Arc<str>>,
+    pub(crate) model_primops: HashMap<usize, (Arc<str>, primop::ModelPrimop<B>)>,
     /// The symbol table for the IR
     pub symtab: Symtab<'ir>,
     /// A struct containing all the type information for user-defined types in the IR
@@ -1511,6 +1512,7 @@ impl<'ir, B: BV> SharedState<'ir, B> {
             functions: HashMap::default(),
             externs: HashMap::default(),
             primop_names: HashMap::new(),
+            model_primops: HashMap::new(),
             symtab,
             type_info: IRTypeInfo {
                 structs: HashMap::default(),
@@ -1594,6 +1596,7 @@ impl<'ir, B: BV> SharedState<'ir, B> {
             functions,
             externs,
             primop_names: HashMap::new(),
+            model_primops: HashMap::new(),
             symtab,
             type_info,
             registers,
@@ -1617,6 +1620,13 @@ impl<'ir, B: BV> SharedState<'ir, B> {
             unions: &self.type_info.unions,
             symtab: &self.symtab,
         }
+    }
+
+    pub(crate) fn variadic_effect(&self, implementation: primop::Variadic<B>) -> Option<primop::Effect> {
+        self.model_primops
+            .get(&(implementation as usize))
+            .map(|(_, definition)| definition.effect)
+            .or_else(|| primop::variadic_effect(implementation))
     }
 
     pub fn enum_member_from_str(&self, member: &str) -> Option<usize> {
@@ -1726,6 +1736,15 @@ pub(crate) fn insert_primops<B: BV>(
     isa_config: &ISAConfig<B>,
 ) -> HashMap<usize, Arc<str>> {
     let mut primops = Primops::default();
+    for (name, definition) in &isa_config.model_primops {
+        assert!(
+            !primops.unary.contains_key(name)
+                && !primops.binary.contains_key(name)
+                && !isa_config.const_primops.contains_key(name)
+                && primops.variadic.insert(name.clone(), definition.implementation).is_none(),
+            "模型原语 {name} 与已有原语重名"
+        );
+    }
     let mut externs: HashMap<Name, (Arc<str>, bool)> = HashMap::new();
     let mut sail_functions = HashSet::new();
     for def in defs.iter() {

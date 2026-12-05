@@ -28,7 +28,7 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
             target,
             regions: Vec::new(),
             page_table_config: None,
-            clint_enabled: true,
+            clint_enabled: target.clint_enabled(),
             clint_base: 0x2000000,
             clint_size: 0xc0000,
         }
@@ -49,9 +49,6 @@ impl<'a, B: BV> MemoryBuilder<'a, B> {
             }
         }
         builder.page_table_config = config.page_table_config.clone();
-        if config.clint_enabled == Some(false) {
-            builder = builder.set_clint_enabled(false);
-        }
         Ok(builder)
     }
 

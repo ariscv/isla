@@ -12,7 +12,7 @@ use isla_lib::executor::{self, LocalFrame, Run, Task, TaskId, TaskState};
 use isla_lib::ir::{SharedState, Val, READ_REGISTER_FROM_VECTOR, WRITE_REGISTER_FROM_VECTOR};
 use isla_lib::primop_util::{guarded_integer_expr, length_bits, replace_mixed_bits, smt_value};
 use isla_lib::smt::{
-    checkpoint, enable_scenario_access_events, enable_scenario_join_probes, enable_trace_event_guards,
+    checkpoint, enable_scenario_access_events, enable_scenario_join_probes,
     smtlib::{Def, Exp, Ty},
     Config, Context, Event, SmtResult, Solver, Sym,
 };
@@ -154,7 +154,6 @@ impl PathOptions {
             (result.load(Ordering::Acquire), 0)
         } else {
             if self.scenario_observations {
-                enable_trace_event_guards();
                 enable_scenario_access_events();
             }
             let collected = Arc::new(PathResults {
