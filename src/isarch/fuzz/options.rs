@@ -124,6 +124,8 @@ pub struct Options {
     pub output: PathBuf,
     pub random_seed: u64,
     pub budget: Option<usize>,
+    pub fuzz_producers: Option<usize>,
+    pub class_limit: Option<usize>,
     pub control_percent: usize,
     pub certify_all: bool,
     pub avoid_known_ppn_overflow: bool,
@@ -177,6 +179,21 @@ impl Options {
                 .map(|value| value.parse::<usize>())
                 .transpose()
                 .map_err(|e| format!("预算无效：{e}"))?,
+            fuzz_producers: matches
+                .opt_str("fuzz-producers")
+                .map(|value| value.parse::<usize>())
+                .transpose()
+                .map_err(|e| format!("--fuzz-producers 无效：{e}"))?,
+            class_limit: match matches.opt_str("fuzz-class-limit") {
+                None => None,
+                Some(value) => {
+                    let limit = value.parse::<usize>().map_err(|e| format!("初始 corpus 守卫类上限无效：{e}"))?;
+                    if limit == 0 {
+                        return Err("--fuzz-class-limit 必须大于零".into());
+                    }
+                    Some(limit)
+                }
+            },
             control_percent: matches
                 .opt_str("fuzz-control-percent")
                 .unwrap_or_else(|| "5".into())
@@ -336,6 +353,9 @@ impl Options {
         if options.budget == Some(0) || options.control_percent > 100 {
             return Err("预算必须大于零，对照百分比必须在 0 到 100 之间".into());
         }
+        if options.fuzz_producers == Some(0) {
+            return Err("--fuzz-producers 必须大于零".into());
+        }
         if matches!(options.mode, Mode::Campaign) && options.control_percent > 0 && options.mutations.is_none() {
             return Err(
                 "campaign 的对照使用 replay-log 记录池，需要 --fuzz-mutations；纯路径引导可设 --fuzz-control-percent 0"
@@ -394,6 +414,8 @@ mod cache_fuzz_tests {
             "fuzz-mutations",
             "fuzz-seed",
             "fuzz-budget",
+            "fuzz-producers",
+            "fuzz-class-limit",
             "fuzz-feedback",
             "executor",
             "difftest-timeout",
@@ -461,6 +483,14 @@ mod cache_fuzz_tests {
     fn local_difftest_defaults_to_four_workers() {
         let options = parse_local_difftest(&[]).unwrap();
         assert_eq!(options.difftest.unwrap().workers, 4);
+    }
+
+    #[test]
+    fn fuzz_producers_parses_and_rejects_zero() {
+        assert_eq!(parse_local_difftest(&[]).unwrap().fuzz_producers, None);
+        assert_eq!(parse_local_difftest(&["--fuzz-producers", "64"]).unwrap().fuzz_producers, Some(64));
+        let error = parse_local_difftest(&["--fuzz-producers", "0"]).unwrap_err();
+        assert!(error.contains("--fuzz-producers 必须大于零"), "{error}");
     }
 
     #[test]
@@ -577,5 +607,28 @@ mod cache_fuzz_tests {
         assert_eq!(options.budget, Some(20));
         *finite_args.last_mut().unwrap() = "0";
         assert!(Options::parse(&parser.parse(&finite_args).unwrap()).is_err());
+    }
+
+    #[test]
+    fn fuzz_class_limit_缺省保留全量枚举且零被拒绝() {
+        let args = [
+            "--fuzz-mode",
+            "campaign",
+            "--fuzz-scenario",
+            "example",
+            "--fuzz-output",
+            "unused",
+            "--fuzz-control-percent",
+            "0",
+            "--path-cache-read",
+            "cache",
+        ];
+        let parser = parser();
+        assert_eq!(Options::parse(&parser.parse(args).unwrap()).unwrap().class_limit, None);
+        let mut limited = args.to_vec();
+        limited.extend(["--fuzz-class-limit", "3"]);
+        assert_eq!(Options::parse(&parser.parse(&limited).unwrap()).unwrap().class_limit, Some(3));
+        *limited.last_mut().unwrap() = "0";
+        assert_eq!(Options::parse(&parser.parse(&limited).unwrap()).unwrap_err(), "--fuzz-class-limit 必须大于零");
     }
 }

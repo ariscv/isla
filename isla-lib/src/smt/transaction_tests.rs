@@ -1728,9 +1728,31 @@ fn slice_parallel_probe_can_project_two_arrivals_with_interleaved_events() {
             .collect();
         writes.reverse();
         assert_eq!(writes, expected);
-        assert_eq!(trace.events_rev().filter(|e| matches!(e, Event::ReadReg(..))).count(), 2);
+        assert_eq!(trace.events_rev().filter(|e| matches!(e, Event::ReadReg(..))).count(), 1 + expected.len());
         for (i, data) in expected.iter().enumerate() {
-            assert_eq!(guards[i], (i, if *data == 11 { Var(choice) } else { Not(Box::new(Var(choice))) }));
+            let input = if *data == 11 { Var(choice) } else { Not(Box::new(Var(choice))) };
+            assert_eq!(guards[i], (i, input.clone()));
+            let mut verify = Solver::from_checkpoint(&local_ctx, snapshot.clone());
+            verify.assert(input);
+            assert_eq!(verify.check_sat(loc), Sat);
+            let mut order = Vec::new();
+            for (event, guard) in trace.events_with_guards_rev() {
+                let action = match event {
+                    Event::ReadReg(..) => "读",
+                    Event::WriteMem { .. } => "写",
+                    Event::Cycle => "周期",
+                    _ => continue,
+                };
+                if let Some(guard) = guard {
+                    if verify.check_sat_with(guard, loc) == Unsat {
+                        continue;
+                    }
+                    assert_eq!(verify.check_sat_with(&Not(Box::new(guard.clone())), loc), Unsat);
+                }
+                order.push(action);
+            }
+            order.reverse();
+            assert_eq!(order, ["读", "写", "周期", "读"]);
         }
     }
     assert_eq!(solver.with_logical_arm(sibling, |s| s.arm_error_snapshot(sibling).0.cycles), 0);

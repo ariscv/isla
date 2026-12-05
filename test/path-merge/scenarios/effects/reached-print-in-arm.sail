@@ -3,7 +3,7 @@
 // intent = "x=1 执行 Sail 保留的宿主打印。该效应使区域拒绝，两个输入分别到达共同尾段，写回各自的值。"
 // inputs = { path_x = 1 }
 // path_merge = { partial_commit_prefix = false }
-// expect_rejections = [{ reason = "StateEffect", subreason = "static_primitive", function = "prop", pc = 12, count = 1 }]
+// expect_rejections = [{ reason = "HostIo", subreason = "static_primitive", function = "prop", pc = 12, count = 1 }]
 // expected_outcomes = [
 //   { input = [0], values = { out_value = "#x10" }, accesses = [] },
 //   { input = [1], values = { out_value = "#x20" }, accesses = [] },

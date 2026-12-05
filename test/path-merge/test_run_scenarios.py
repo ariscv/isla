@@ -437,8 +437,8 @@ class ExactRejections(unittest.TestCase):
             verify_rejections(rows, [{**spec, "count": 0}], "default")
 
     def test_profile_and_global_absence(self):
-        specs = [{"reason": "StateEffect", "profile": "long", "count": 1},
-                 {"reason": "StateEffect", "profile": "default", "count": 0}]
+        specs = [{"reason": "HostIo", "profile": "long", "count": 1},
+                 {"reason": "HostIo", "profile": "default", "count": 0}]
         self.assertEqual(verify_rejections([], specs, "default"), [0])
         with self.assertRaisesRegex(CheckError, "诊断被截断"):
             verify_rejections([{"kind": "merge_value_summary", "details_suppressed": 1}], specs, "default")
@@ -461,7 +461,7 @@ class ExactRejections(unittest.TestCase):
             ([rejected, other, {**summary, "rejection_counts": {"read_width": True, "NoJoin": 1}}], specs),
             ([rejected, other, {**summary, "rejection_counts": {"write_width": 1, "NoJoin": 1}}], specs),
             ([rejected, other, {**summary, "trigger": "periodic"}], specs),
-            ([rejected, {**rejected, "reason": "StateEffect"}, other, summary], specs),
+            ([rejected, {**rejected, "reason": "HostIo"}, other, summary], specs),
             (rows, [{**specs[0], "subreason": "ReadWidth"}]),
         ):
             with self.subTest(rows=incomplete, spec=spec), self.assertRaisesRegex(CheckError, "诊断被截断"):

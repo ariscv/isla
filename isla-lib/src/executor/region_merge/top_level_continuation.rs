@@ -1,5 +1,6 @@
 //! 将已分组的顶层片段留在同一保存点，直到不兼容的局部槽停止可达读取。
 use super::*;
+use crate::executor::region_summary::direct_effect;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod suffix;
@@ -8,11 +9,9 @@ pub(in crate::executor) use suffix::limits_unreachable;
 struct Continuation {
     region: Arc<Region>,
     dead_strings: Vec<Name>,
-    written_register: Option<Name>,
 }
 
-/// 续行只经过无环的局部计算。遇到其它写入、外部调用或终止指令时，
-/// 各组仍在原出口交付。
+/// 只延长到各前沿共用的无环续行。续行与原区域共享符号状态及事件交付契约。
 fn continuation<'ir, B: BV>(
     frame: &LocalFrame<'ir, B>,
     branch: &Region,
@@ -89,66 +88,27 @@ fn continuation<'ir, B: BV>(
             return None;
         }
 
-        // PC 向前推进，因此每个指令只分析一次。合流只保留每个前驱都已建立的局部槽。
-        let live_locals = arrivals[0]
-            .vars()
-            .keys()
-            .filter(|name| arrivals[1..].iter().all(|part| part.vars().contains_key(name)))
-            .copied()
-            .collect::<HashSet<_>>();
         let mut nodes = BTreeSet::new();
-        let mut written_register = None;
-        let mut pending = BTreeMap::from([(start, live_locals)]);
-        while let Some((pc, mut locals)) = pending.pop_first() {
+        let mut pending = BTreeSet::from([start]);
+        while let Some(pc) = pending.pop_first() {
             if pc == join {
                 continue;
             }
             nodes.insert(pc);
-            let safe = match &frame.instrs[pc] {
-                Instr::Decl(name, ..) | Instr::Init(name, ..) => {
-                    locals.insert(*name);
-                    true
-                }
-                Instr::Goto(_) => true,
+            let instruction = &frame.instrs[pc];
+            let safe = match instruction {
                 Instr::Jump(exp, _, info) => {
                     crate::ir::regions::exception_polarity(exp, HAVE_EXCEPTION).is_none()
                         && limits.merge_mode(frame.function_name, *info, None) == MergeMode::Adaptive
                 }
-                Instr::Copy(Loc::Id(name), _, _) => locals.contains(name),
-                Instr::PrimopUnary(Loc::Id(name), primop, ..) => {
-                    locals.contains(name) && primop::unary_effect(*primop) == Some(primop::Effect::Pure)
+                Instr::Call(_, _, callee, ..) if summaries.contains_key(callee) => {
+                    !summaries[callee].non_returning && summaries[callee].rejection.is_none()
                 }
-                Instr::PrimopBinary(Loc::Id(name), primop, ..) => {
-                    locals.contains(name) && primop::binary_effect(*primop) == Some(primop::Effect::Pure)
+                Instr::Call(..) => {
+                    !matches!(direct_effect(instruction, shared), primop::Effect::HostIo | primop::Effect::Unknown)
                 }
-                Instr::PrimopVariadic(Loc::Id(name), primop, ..) => {
-                    locals.contains(name) && shared.variadic_effect(*primop) == Some(primop::Effect::Pure)
-                }
-                Instr::Call(Loc::Id(name), _, callee, ..)
-                    if frame.function_assumptions.is_empty()
-                        && summaries.get(callee).is_some_and(|summary| {
-                            summary.effect == primop::Effect::Pure
-                                && !summary.non_returning
-                                && summary.rejection.is_none()
-                        }) =>
-                {
-                    if locals.contains(name) {
-                        true
-                    } else if written_register.is_none()
-                        && !first_writes.contains(name)
-                        && !frame.lets().contains_key(name)
-                        && frame.regs().contains_key(*name)
-                        && !frame.regs().is_relaxed(*name)
-                        && matches!(shared.registers.get(name), Some(Ty::Bool | Ty::Bits(_)))
-                    {
-                        // 调用体只读实参。唯一的外部写入来自它的返回目的槽。
-                        written_register = Some(*name);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
+                Instr::Exit(..) | Instr::End | Instr::Arbitrary | Instr::Monomorphize(..) => false,
+                _ => instruction_effect(frame.function_name, pc, instruction, shared, summaries, false).is_none(),
             };
             if !safe {
                 return None;
@@ -156,10 +116,7 @@ fn continuation<'ir, B: BV>(
             for (point, _) in cfg.successors(pc) {
                 match point {
                     RegionPoint::Instruction(next) if pc < next && next <= join => {
-                        pending
-                            .entry(next)
-                            .and_modify(|names| names.retain(|name| locals.contains(name)))
-                            .or_insert_with(|| locals.clone());
+                        pending.insert(next);
                     }
                     _ => return None,
                 }
@@ -184,7 +141,7 @@ fn continuation<'ir, B: BV>(
             kind: crate::ir::regions::RegionKind::Reconvergent,
             local_variables,
         });
-        Some(Continuation { region, dead_strings: different_strings, written_register })
+        Some(Continuation { region, dead_strings: different_strings })
     })
 }
 
@@ -214,12 +171,10 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         || stop.is_some()
         || !shared.probes.is_empty()
         || !shared.probe_functions.is_empty()
-        || solver.transaction_has_observable_events(false)
     {
         return Ok(None);
     }
-    let Some(Continuation { region, dead_strings, written_register }) = continuation(frame, branch, state, shared)
-    else {
+    let Some(Continuation { region, dead_strings }) = continuation(frame, branch, state, shared) else {
         return Ok(None);
     };
     if !unrestricted_adaptive(state, mode)
@@ -267,9 +222,6 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         } else {
             std::mem::take(&mut arm.region_arrivals)
         };
-        if solver.transaction_has_observable_events(written_register.is_some()) {
-            return Err(reject(frame, SpeculativeRejectReason::StateEffect));
-        }
         if reached.iter().any(|part| region.join != RegionPoint::Instruction(part.pc) || prefix_commit::is_cut(part)) {
             return Err(reject(frame, SpeculativeRejectReason::RegionEscaped));
         }
@@ -278,16 +230,31 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         if suffix::certified(&reached, solver, shared, limits, timeout).is_none() {
             return Err(reject(frame, SpeculativeRejectReason::IncompatibleState));
         }
-        if let Some(reg) = written_register {
-            for part in &mut reached {
-                if !part.local_state.speculative_access.as_ref().unwrap().writes.modified_regs.contains(&reg) {
-                    return Err(reject(frame, SpeculativeRejectReason::IncompatibleState));
-                }
-                // 拼接结果与定长位向量等价。统一表示后仍按原守卫选择返回值。
-                if let Some(value @ Val::MixedBits(_)) = part.regs().get_last_if_initialized(reg) {
-                    let value = crate::primop_util::replace_mixed_bits(value.clone(), solver, info)?;
-                    part.regs_mut().assign(reg, value, shared);
-                }
+        for part in &mut reached {
+            let writes = &part.local_state.speculative_access.as_ref().unwrap().writes.modified_regs;
+            let mut mixed: Vec<_> = writes
+                .iter()
+                .filter_map(|&reg| match part.regs().get_last_if_initialized(reg) {
+                    Some(value @ Val::MixedBits(_)) => Some((reg, value.clone())),
+                    _ => None,
+                })
+                .collect();
+            mixed.sort_unstable_by_key(|(reg, _)| *reg);
+            if !mixed.is_empty() {
+                let replacements = mixed
+                    .into_iter()
+                    .map(|(reg, value)| {
+                        let replacement = crate::primop_util::replace_mixed_bits(value.clone(), solver, info)?;
+                        Ok((reg, (value, replacement)))
+                    })
+                    .collect::<Result<HashMap<_, _>, ExecError>>()?;
+                part.regs_mut().update_values(|reg, value| {
+                    if let Some((previous, replacement)) = replacements.get(&reg) {
+                        if value == previous {
+                            value.clone_from(replacement);
+                        }
+                    }
+                });
             }
         }
         // 活跃性只用于选择汇合表示。collector 仍能根据完整守卫读取旧字符串。
@@ -381,13 +348,31 @@ mod tests {
         let function = shared.symtab.intern("zlate_join");
         let input = shared.symtab.intern("zinput");
         let label = shared.symtab.intern("zlabel");
+        let unit = shared.symtab.intern("zunit");
         let write = |text: &str| Instr::Copy(Loc::Id(label), Exp::String(text.into()), info);
+        let observe_events = max_forks.is_none();
+        let announce = |address| {
+            if !observe_events {
+                return Instr::Copy(Loc::Id(unit), Exp::Unit, info);
+            }
+            Instr::PrimopBinary(
+                Loc::Id(unit),
+                primop::binary_primops()["address_announce"],
+                Exp::Unit,
+                Exp::Bits(B64::new(address, 64)),
+                info,
+            )
+        };
         let body = [
             Instr::Decl(label, Ty::String, info),
-            Instr::Jump(Exp::Id(input), 4, info),
+            Instr::Decl(unit, Ty::Unit, info),
+            Instr::Jump(Exp::Id(input), 6, info),
+            announce(11),
             write("p"),
-            Instr::Goto(5),
+            Instr::Goto(8),
+            announce(22),
             write("q"),
+            announce(33),
             Instr::PrimopBinary(
                 Loc::Id(RETURN),
                 primop::binary_primops()["eq_string"],
@@ -426,6 +411,31 @@ mod tests {
                     let mut model_solver = Solver::from_checkpoint(&context, point.clone());
                     model_solver.assert(Eq(Box::new(Var(selector)), Box::new(Bool(input))));
                     if model_solver.check_sat(info) == SmtResult::Sat {
+                        let events: Vec<_> = point
+                            .trace()
+                            .as_ref()
+                            .unwrap()
+                            .events_with_guards_rev()
+                            .filter_map(|(event, guard)| match event {
+                                Event::AddressAnnounce { address: Val::Bits(address) } => {
+                                    if let Some(guard) = guard {
+                                        match model_solver.check_sat_with(guard, info) {
+                                            SmtResult::Unsat => return None,
+                                            SmtResult::Sat => assert_eq!(
+                                                model_solver
+                                                    .check_sat_with(&smtlib::Exp::Not(Box::new(guard.clone())), info),
+                                                SmtResult::Unsat,
+                                            ),
+                                            result => panic!("事件守卫无法判定：{result:?}"),
+                                        }
+                                    }
+                                    Some(address.lower_u64())
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        let expected = if observe_events { vec![if input { 22 } else { 11 }, 33] } else { vec![] };
+                        assert_eq!(events.into_iter().rev().collect::<Vec<_>>(), expected);
                         let mut model = Model::new(&model_solver);
                         rows.push((input, model.get_val(value).unwrap(), model.get_val(&result).unwrap()));
                     }

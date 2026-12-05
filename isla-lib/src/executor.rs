@@ -61,6 +61,7 @@ use crate::zencode;
 
 pub(crate) mod concrete_values;
 mod control_observation;
+mod entry_prefix;
 mod execution_limits;
 mod frame;
 mod merge_history;
@@ -74,6 +75,7 @@ mod region_merge;
 mod region_summary;
 pub mod samples;
 pub use merge_history::MergeHistory;
+pub(crate) use speculation::HostMemoryReason;
 mod merge_path_count;
 pub use merge_path_count::{structural_path_count, PathCount};
 pub use merge_record::{GuardedRegisterRead, MergeEnumeration, RegionMergeRecord, RegionRecordOutcome};
@@ -85,16 +87,18 @@ mod task;
 
 use crate::register::RegisterBindings;
 pub use control_observation::ControlNode;
+pub use entry_prefix::entry_prefix;
 #[cfg(test)]
 use execution_limits::ExecutionLimitPathState;
 use execution_limits::{BranchSample, ExecutionLimitDecision, ExecutionLimitHandler, ExecutionLimitReason};
 pub use execution_limits::{ExecutionLimits, LimitBehavior, SampleBias};
-pub use frame::{backtrace_string, freeze_frame, unfreeze_frame, Backtrace, Frame, LocalFrame, LocalState};
+pub use frame::{
+    backtrace_string, freeze_frame, unfreeze_frame, Backtrace, EntryResume, Frame, LocalFrame, LocalState,
+};
 use frame::{pop_call_stack, push_call_stack};
 use path_timing::PathTimeout;
 #[doc(hidden)]
 pub use speculation::RejectionProvenance;
-pub(crate) use speculation::StateEffectReason;
 use speculation::{RejectionDetail, RejectionStage, RetryOperandKind};
 pub use speculation::{SpeculationMode, SpeculationStats, SpeculativeRejectReason, FORCE_MERGE_EXIT_CODE};
 use stats::path_account;
@@ -615,7 +619,7 @@ fn write_register_from_vector<'ir, B: BV>(
     match index {
         ConcreteIndex(i) => {
             // This unwrap should be same as all register references must point to value registers
-            region_merge::record_write(local_state, regs[i], true)?;
+            region_merge::record_write(local_state, regs[i], true);
             if local_state.speculative_access.is_none() {
                 crate::primop_util::prepare_register_event(&mut value, solver, info)?;
                 solver.add_event(Event::WriteReg(regs[i], Vec::new(), value.clone()));
@@ -694,7 +698,7 @@ fn write_register_from_vector<'ir, B: BV>(
                 reg_values.push(current_value);
             }
             for (reg, updated) in updates {
-                region_merge::record_write(local_state, reg, true)?;
+                region_merge::record_write(local_state, reg, true);
                 local_state.regs.assign(reg, updated, shared_state);
             }
             for (register, selected) in observed {
@@ -1019,7 +1023,7 @@ fn assign_with_accessor<'ir, B: BV>(
                 primop::sym_bits::concretize(&mut v, solver, info)?;
                 local_state.expression_values.remove(&REGISTER_ASSIGNMENT_VALUE);
             }
-            region_merge::record_write(local_state, *id, register)?;
+            region_merge::record_write(local_state, *id, register);
             if local_state.vars.contains_key(id) {
                 local_state.vars.insert(*id, UVal::Init(v));
             } else if local_state.lets.contains_key(id) {
@@ -1783,7 +1787,7 @@ fn run_special_primop<'ir, B: BV>(
         frame.pc += 1
     } else if f == RESET_REGISTERS {
         reset_registers(tid, frame, task_state, shared_state, solver, info)?;
-        frame.regs_mut().synchronize();
+        frame.synchronize_registers();
         assign(tid, loc, Val::Unit, cost::make_mut(&mut frame.local_state), shared_state, solver, info)?;
         frame.pc += 1
     } else if f == INTERRUPT_PENDING {
@@ -2378,6 +2382,16 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
             Err(error) => error,
         };
+        if matches!(error, ExecError::EntryPrefixBoundary) {
+            if let Some(saved) = instruction.take() {
+                saved.restore(frame, solver);
+            }
+            if frame.region_execution.is_some() {
+                return Err(error);
+            }
+            restore_entry_tasks(frame, solver, fork_sink, task_id, task_fraction, task_state, stop_conditions);
+            continue;
+        }
         if region_merge::prefix_commit::reclaim_unreachable_retry(
             &error,
             frame,
@@ -2463,6 +2477,16 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 shared_state,
             )
         };
+        if matches!(retry, Err(ExecError::EntryPrefixBoundary)) {
+            if let Some(saved) = instruction.take() {
+                saved.restore(frame, solver);
+            }
+            if frame.region_execution.is_some() {
+                return Err(ExecError::EntryPrefixBoundary);
+            }
+            restore_entry_tasks(frame, solver, fork_sink, task_id, task_fraction, task_state, stop_conditions);
+            continue;
+        }
         if retry.as_ref().is_err_and(|error| {
             region_merge::prefix_commit::reclaim_unreachable_retry(
                 error,
@@ -2506,6 +2530,31 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// 续配原编码不产生额外的 Sail 分支，也不重新求值已保存的分支条件。
+fn restore_entry_tasks<'ir, 'task, B: BV>(
+    frame: &mut LocalFrame<'ir, B>,
+    solver: &mut Solver<B>,
+    sink: &dyn ForkSink<'ir, 'task, B>,
+    task_id: TaskId,
+    fraction: &mut Fraction,
+    state: &'task TaskState<B>,
+    stop: Option<&'task StopConditions>,
+) {
+    frame.capture_path_smt_stats();
+    for (continuation, checkpoint) in frame.restore_entries(solver).expect("恢复点必须保有原编码") {
+        fraction.halve();
+        sink.submit_entry_continuation(Task {
+            id: task_id,
+            fraction: fraction.clone(),
+            frame: freeze_frame(&continuation),
+            checkpoint,
+            fork_cond: None,
+            state,
+            stop_conditions: stop,
+        });
     }
 }
 
@@ -2559,6 +2608,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 stats::merge_diagnostics::record_current_site(frame.function_name, frame.pc, &shared_state.symtab);
             }
             stats::region_progress::step(frame, &shared_state.symtab, solver);
+            if frame.region_execution.is_some() && frame.at_shared_entry_boundary() {
+                return Err(ExecError::EntryPrefixBoundary);
+            }
             if frame.region_execution.as_ref().is_some_and(|execution| execution.ordinary_effect_exits)
                 && !timeout.timed_out_with(|| frame.path_timing.snapshot())
             {
@@ -2614,56 +2666,21 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             report_path_timeout(tid, timeout, frame, shared_state);
             return Err(ExecError::Timeout);
         }
-        if frame.at_independent_entry_boundary() {
-            if let Some(execution) = &mut frame.region_execution {
-                execution.ordinary_effect = Some(region_merge::ordinary_effect::Frontier::SharedEntry);
-                return Ok(Run::Suspended);
+        // 被调函数的循环参数拆分可能从当前调用进入更深的恢复点。
+        let call_region = frame.has_shared_entries()
+            && matches!(&frame.instrs[frame.pc], Instr::Call(_, _, _, args, _) if !args.is_empty())
+            && task_state
+                .execution_limits
+                .as_ref()
+                .is_some_and(|limits| limits.merge_concrete_values && limits.region_loop_analysis)
+            && region_merge::policy(frame, task_state, stats::instr_source_loc(&frame.instrs[frame.pc]).unwrap())
+                != crate::config::MergeMode::Off
+            && frame.contains_entry_boundary(|pc| pc == frame.pc);
+        if frame.at_shared_entry_boundary() || call_region {
+            if frame.region_execution.is_some() {
+                return Err(ExecError::EntryPrefixBoundary);
             }
-            frame.capture_path_smt_stats();
-            for (continuation, checkpoint) in frame.restore_independent_entries(solver).unwrap() {
-                task_fraction.halve();
-                fork_sink.submit_entry_continuation(Task {
-                    id: task_id,
-                    fraction: task_fraction.clone(),
-                    frame: freeze_frame(&continuation),
-                    checkpoint,
-                    fork_cond: None,
-                    state: task_state,
-                    stop_conditions,
-                });
-            }
-        }
-        if frame.at_shared_entry_boundary() {
-            assert!(frame.region_execution.is_none(), "共用访存返回后应回到原执行入口");
-            // 原符号在共用访存结束前未参与执行。恢复入口身份和约束后继续正常执行，
-            // 这次调度不产生 Sail 分支或 guard，也不消耗分支额度。
-            let (mut unsigned, signedness) = frame.detach_unsigned_entry().unwrap();
-            let (signed_sat, unsigned_sat) = solver.shared_entry_feasibility(signedness);
-            let predicate = smtlib::Exp::Var(signedness);
-            match (signed_sat.is_sat()?, unsigned_sat.is_sat()?) {
-                (false, false) => return Ok(Run::Dead),
-                (true, false) => solver.assert(smtlib::Exp::Not(Box::new(predicate))),
-                (false, true) => {
-                    *frame = unsigned;
-                    solver.assert(predicate);
-                }
-                (true, true) => {
-                    let info = SourceLoc::unknown();
-                    unsigned.capture_path_smt_stats();
-                    let unsigned_checkpoint = checkpoint(solver).with_assertion(predicate.clone(), info);
-                    solver.assert(smtlib::Exp::Not(Box::new(predicate)));
-                    task_fraction.halve();
-                    fork_sink.submit_entry_continuation(Task {
-                        id: task_id,
-                        fraction: task_fraction.clone(),
-                        frame: freeze_frame(&unsigned),
-                        checkpoint: unsigned_checkpoint,
-                        fork_cond: None,
-                        state: task_state,
-                        stop_conditions,
-                    });
-                }
-            }
+            restore_entry_tasks(frame, solver, fork_sink, task_id, task_fraction, task_state, stop_conditions);
         }
         path_account::step();
 
@@ -2720,7 +2737,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             Instr::Init(var, _, exp, info) => {
                 let value =
                     eval_exp(exp, cost::make_mut(&mut frame.local_state), shared_state, solver, *info)?.into_owned();
-                region_merge::record_write(cost::make_mut(&mut frame.local_state), *var, false)?;
+                region_merge::record_write(cost::make_mut(&mut frame.local_state), *var, false);
                 frame.vars_mut().insert(*var, UVal::Init(value));
                 frame.pc += 1;
             }
@@ -3248,7 +3265,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             }
 
             Instr::PrimopBinary(loc, f, arg1, arg2, info) => {
-                let is_assertion = region_summary::constraint_binary(*f);
+                let is_assertion = primop::is_assertion(*f);
                 if is_assertion && frame.speculation_mode == SpeculationMode::On && frame.region_execution.is_none() {
                     branch_decision(frame, task_state, SpeculativeRejectReason::Assert)?;
                 }
@@ -3890,9 +3907,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                     cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap();
                                 access.call_scope =
                                     caller_scope.or(execution.catch_return).expect("推演返回必须恢复调用作用域");
-                                access.writes_allowed = frame.backtrace.len() == execution.write_depth;
                                 access.function = frame.function_name;
-                                access.pc = caller_pc;
                                 access.location = *info;
                             }
                             assign(
@@ -18043,8 +18058,8 @@ fn zmemreadfork(zu) {
     }
 
     #[test]
-    fn diamond_simulation_rejects_memory_and_assertion_primops_before_execution() {
-        // 迁移：内存继续预拒绝；assume/乐观断言按条件提交。
+    fn diamond_simulation_delivers_assertions_and_keeps_host_memory_out() {
+        // 设备写须在普通任务执行，assume/乐观断言随守卫提交。
         // 具体悲观断言与嵌套符号悲观断言的成功域见 region_merge_* 对照测试。
         region_merge_tests::check_direct_memory_effect_rejection();
         region_merge_tests::region_merge_dead_arm_and_guarded_assume();

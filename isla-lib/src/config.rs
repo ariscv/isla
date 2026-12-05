@@ -1505,6 +1505,10 @@ pub struct ExecutionLimitsConfig {
 pub struct MergeEnumerationConfig {
     pub enabled: bool,
     pub mode: MergeEnumerationMode,
+    /// 初始 corpus 入口专用：使用按规范前缀提前停止的有界 DFS。
+    ///
+    /// 通用枚举始终保留并行分区路径；不能从其他额度字段隐式推断此选项。
+    pub bounded_class_dfs: bool,
     pub class_cap: Option<usize>,
     pub path_cap: Option<usize>,
     pub sample_stride: usize,
@@ -1543,6 +1547,7 @@ impl Default for MergeEnumerationConfig {
         Self {
             enabled: false,
             mode: MergeEnumerationMode::Samples,
+            bounded_class_dfs: false,
             class_cap: None,
             path_cap: None,
             sample_stride: 1,
@@ -2440,7 +2445,7 @@ r0 = "0x0000000000000000"
         assert!(region.prune_constant_branches && region.prefix_compact && region.loop_fold_shapes);
         assert!(region.width_closed_continuation);
         assert!(region.partial_commit_prefix && region.partial_commit_retry_operand && region.partial_commit_control);
-        assert!(region.partial_commit_structure && region.partial_commit_state_effect);
+        assert!(region.partial_commit_structure);
         assert!(region.partial_commit_finite_domain && region.partial_commit_deferred_mode);
         assert!(region.partial_commit_unknown_z3 && region.partial_commit_z3_timeout);
         assert!(region.partial_commit_z3_resource_exhausted);
@@ -2770,7 +2775,6 @@ end_column = 0
         assert!(RegionOptions::default().partial_commit_retry_operand);
         assert!(RegionOptions::default().partial_commit_prefix);
         assert!(RegionOptions::default().partial_commit_structure);
-        assert!(RegionOptions::default().partial_commit_state_effect);
         assert!(RegionOptions::default().partial_commit_control);
         let retry = merge_config("[execution_limits.path_merge]\npartial_commit_retry_operand=false").unwrap();
         assert!(!RegionOptions::from_config(&retry).partial_commit_retry_operand);
@@ -2914,7 +2918,6 @@ obligation_dump_dir = "obligations"
                 partial_commit_retry_operand: true,
                 partial_commit_prefix: true,
                 partial_commit_structure: true,
-                partial_commit_state_effect: true,
                 partial_commit_control: true,
                 lazy_z3_scope: true,
                 witness_eval: true,

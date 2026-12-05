@@ -1,14 +1,14 @@
-//! 原语副作用的唯一分类表。名字须逐项列出，禁止按前缀或默认类别放行。
+//! 原语的符号状态访问与宿主调用契约。
 //! 注册表保持现有 API，完整性由测试遍历检查（包括浮点、内存扩展和加载期重写）。
 
 use super::{binary_primops, unary_primops, variadic_primops, Binary, Reset, Unary, Variadic};
 use crate::bitvector::BV;
 
-/// 原语的可观察副作用；同一原语有多种作用时选择更保守的类别。
+/// 原语的状态访问分类。区域事务可交付所有符号状态与事件。
 ///
 /// `Pure` 只依赖输入。符号值的类型/宽度、路径条件查询，以及为返回值生成 SMT
 /// 定义或仅约束新鲜辅助变量的等式，属于输入的符号求值，不算外部状态访问。
-/// 对既有输入追加限制、生成独立的不确定选择、写事件和 IO 则不能归纯。
+/// 对既有输入追加限制、生成独立的不确定选择及写事件属于符号状态更新。
 ///
 /// `zeros`、`ones`、`vector_subrange` 归 `Pure`：符号长度返回 `SymbolicLength`，
 /// 由执行器重试路径分叉，区域推演统一在分支决策处拦截。
@@ -25,12 +25,14 @@ pub enum Effect {
     /// 读取内存并发布 ReadMem；与普通状态读分开，推演还需检查设备区域。
     /// 仅适用于本项目可审计的 RAM / 顺序数组内存回调；约束必须经 solver 带条件提交。
     ReadsMemory,
-    /// RAM 数据写。推演写在设备分派前确认回调可回滚。
+    /// 内存写；返回提交状态，数据、标签和事件交由内存后端处理。
     WritesMemory,
-    /// 写寄存器、内存、约束、事件、IO，或无法证明安全的不透明实现。
+    /// 更新寄存器、求解器或轨迹。
     WritesState,
     /// 仅用于原语内部直接分叉/建检查点，且不经过执行器操作数重试路径的实现。
     MayFork,
+    /// 可能调用不可重放的宿主实现，必须在事务外执行。
+    HostIo,
 }
 
 /// 按注册名查询；未知名字返回 `None`，调用方必须拒绝执行或明确处理缺失分类。
@@ -247,7 +249,7 @@ pub fn effect(name: &str) -> Option<Effect> {
         "get_cycle_count" | "elf_entry" => Some(Effect::ReadsState),
         // 当前是常量/错误桩；保守保留配置、睡眠、标签和读失败的状态访问契约。
         "sail_get_verbosity" | "sleeping" | "read_tag_bool" | "bad_read" => Some(Effect::ReadsState),
-        // assume/乐观断言修改路径条件；推演按条件提交。悲观断言仅放行具体布尔参数。
+        // 约束和断言由求解器管理。
         "assume" | "optimistic_assert" | "pessimistic_assert" => Some(Effect::WritesState),
         // 递增周期数或发布迹事件。
         "cycle_count"
@@ -256,7 +258,7 @@ pub fn effect(name: &str) -> Option<Effect> {
         | "platform_branch_announce"
         | "branch_announce"
         | "address_announce" => Some(Effect::WritesState),
-        // 新鲜的未定义值/选择不由输入决定；nat/range 还追加范围约束，保守拒绝。
+        // 生成独立符号；nat/range 还追加范围约束。
         "undefined_bitvector"
         | "undefined_bit"
         | "undefined_bool"
@@ -276,27 +278,27 @@ pub fn effect(name: &str) -> Option<Effect> {
         | "read_mem"
         | "read_mem_ifetch"
         | "read_mem_exclusive" => Some(Effect::ReadsMemory),
-        "platform_write_mem" | "write_mem" | "platform_write_mem_exclusive" | "write_mem_exclusive" => {
-            Some(Effect::WritesMemory)
-        }
-        // 标签和同步效应保留原执行边界。
-        "platform_write_memt" | "platform_write_tag" | "platform_synchronize_registers" | "synchronize_registers" => {
-            Some(Effect::WritesState)
-        }
-        // 当前部分 IO、睡眠、屏障和标签写是空桩；保守保留副作用契约，避免推演将其吞掉。
-        "sail_putchar" | "print" | "prerr" | "print_endline" | "prerr_endline" | "print_string" | "prerr_string"
-        | "print_int" | "prerr_int" | "print_bits" | "prerr_bits" | "sleep_request" | "wakeup_request"
-        | "platform_barrier" | "write_tag_bool" | "bad_write" => Some(Effect::WritesState),
-        // 实数原语全部返回 Unimplemented；没有可审计的成功实现，保守拒绝（包含 print_real）。
+        "platform_write_mem"
+        | "write_mem"
+        | "platform_write_mem_exclusive"
+        | "write_mem_exclusive"
+        | "platform_write_memt"
+        | "platform_write_tag" => Some(Effect::WritesMemory),
+        "platform_synchronize_registers" | "synchronize_registers" => Some(Effect::WritesState),
+        "print" | "prerr" | "print_endline" | "prerr_endline" | "print_string" | "prerr_string" => Some(Effect::HostIo),
+        // 这些实现只返回固定值或执行错误。
+        "sail_putchar" | "print_int" | "prerr_int" | "print_bits" | "prerr_bits" | "sleep_request"
+        | "wakeup_request" | "platform_barrier" | "write_tag_bool" | "bad_write" => Some(Effect::Pure),
+        // 实数原语直接返回 Unimplemented。
         "%string->%real" | "neg_real" | "mult_real" | "sub_real" | "add_real" | "div_real" | "sqrt_real"
         | "abs_real" | "round_down" | "round_up" | "to_real" | "eq_real" | "lt_real" | "gt_real" | "lteq_real"
-        | "gteq_real" | "real_power" | "print_real" | "prerr_real" | "undefined_real" => Some(Effect::WritesState),
+        | "gteq_real" | "real_power" | "print_real" | "prerr_real" | "undefined_real" => Some(Effect::Pure),
         _ => None,
     }
 }
 
 // 三种函数指针接口复用同一分类表。优化器可能合并契约不同的相同函数体，
-// 故同地址取 Pure < Unknown < ReadsState < ReadsMemory < WritesMemory < WritesState < MayFork 的最大值，与遍历顺序无关。
+// 同地址取最大分类，宿主调用优先，与遍历顺序无关。
 macro_rules! pointer_effect {
     ($query:ident, $name:ident, $lookup:ident, $kind:ident, $registry:ident) => {
         fn $lookup<B: BV, R>(f: $kind<B>, read: impl FnOnce(Option<&(Effect, String)>) -> R) -> R {
@@ -353,7 +355,7 @@ fn binary_effect_registry<B: BV>() -> impl Iterator<Item = (String, Binary<B>)> 
 pointer_effect!(binary_effect, binary_effect_name, binary_effect_entry, Binary, binary_effect_registry);
 pointer_effect!(variadic_effect, variadic_effect_name, variadic_effect_entry, Variadic, variadic_primops);
 
-/// 配置值已经初始化时，调用只复制固定值；Uninit 每次生成独立符号，必须保守拒绝。
+/// 配置值已经初始化时只复制固定值；Uninit 每次生成独立符号。
 pub fn const_primop_effect<B>(value: &crate::ir::URVal<B>) -> Effect {
     match value {
         crate::ir::URVal::Init(_) => Effect::Pure,
@@ -362,11 +364,9 @@ pub fn const_primop_effect<B>(value: &crate::ir::URVal<B>) -> Effect {
 }
 
 /// Reset 是配置注入的任意闭包，可读内存并通过 solver 写事件/约束，甚至捕获
-/// 可变外部状态。当前类型未提供更细的契约，统一保守归 WritesState，不能只按
-/// 名字或只读的 Memory 参数推断为纯。固定配置值另由 [`const_primop_effect`] 分类。
-pub fn reset_effect<B>(reset: &Reset<B>) -> Effect {
-    let _ = reset;
-    Effect::WritesState
+/// 可变外部状态。固定配置值另由 [`const_primop_effect`] 分类。
+pub fn reset_effect<B>(_: &Reset<B>) -> Effect {
+    Effect::HostIo
 }
 
 #[cfg(test)]
@@ -390,7 +390,7 @@ mod collision_tests {
         let implementation = unary_primops::<B64>()["undefined_unit"];
         // 重复查询复用注册表，并保留同地址冲突的保守分类和稳定名称。
         for iteration in 0..64 {
-            assert_eq!(collision_effect(implementation), Some(Effect::WritesState), "第 {iteration} 次地址冲突分类");
+            assert_eq!(collision_effect(implementation), Some(Effect::HostIo), "第 {iteration} 次地址冲突分类");
             assert_eq!(collision_effect_name(implementation).as_deref(), Some("print"));
             assert_eq!(collision_effect(unary_primops::<B64>()["not"]), None);
             assert_eq!(REGISTRY_BUILDS.get(), 1);

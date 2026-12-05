@@ -354,7 +354,6 @@ pub(in crate::executor::region_merge) fn try_join<'ir, 'task, B: BV, S: ForkSink
     execution.verified_prefix = None;
     if join.depth < source_depth && frame.region_execution.is_none() {
         execution.catch_return = Some(fresh_call_scope());
-        execution.write_depth = join.depth;
     }
 
     let tx = solver.start_transaction();

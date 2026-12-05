@@ -67,7 +67,7 @@ fn synchronize_registers<B: BV>(
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.regs_mut().synchronize();
+    frame.synchronize_registers();
     Ok(Val::Unit)
 }
 

@@ -302,6 +302,10 @@ impl Drop for ProducerStopGuard<'_> {
     }
 }
 
+fn prepared_capacity(workers: usize, producers: usize) -> usize {
+    workers.checked_mul(4).expect("预备队列容量溢出").max(producers).max(16)
+}
+
 fn send_prepared(prepared_tx: &Sender<Prepared>, mut prepared: Prepared, stop: &ProducerStop) -> bool {
     loop {
         if difftest::cancelled_requested() || stop.requested.load(Ordering::SeqCst) {
@@ -678,9 +682,11 @@ pub(super) fn run<B: BV>(
             options.budget.map(|budget| budget - ((budget as u128 * options.control_percent as u128) / 100) as usize);
         let model_cancellation = options.difftest.is_none().then(difftest::CampaignCancellation::new);
         let mut hardware = options.difftest.clone().map(DifftestExecutor::new);
-        let producer_threads = threads.max(1).min(options.budget.unwrap_or(threads.max(1)).max(1));
-        let prepared_capacity =
-            options.difftest.as_ref().map_or(producer_threads, |config| config.workers * 2).max(producer_threads);
+        let producer_threads = options
+            .fuzz_producers
+            .unwrap_or_else(|| threads.max(1).min(options.budget.unwrap_or(threads.max(1)).max(1)));
+        let workers = options.difftest.as_ref().map_or(threads, |config| config.workers);
+        let prepared_capacity = prepared_capacity(workers, producer_threads);
         let stop = ProducerStop::default();
 
         let mut results = Results {
@@ -724,6 +730,7 @@ pub(super) fn run<B: BV>(
                 }))
             };
             let mut producers = Vec::with_capacity(producer_threads);
+            let producer_stop_guard = ProducerStopGuard::new(stop);
             for _ in 0..producer_threads {
                 let prepared_tx = prepared_tx.clone();
                 producers.push(scope.spawn(move || {
@@ -878,29 +885,34 @@ pub(super) fn run<B: BV>(
                             continue;
                         };
                         stop.exhausted.store(0, Ordering::SeqCst);
-                        let fast_started = Instant::now();
+                        let direct_certified = options.difftest.is_some() && !options.certify_all;
+                        let classification_started = Instant::now();
                         #[cfg(test)]
                         let mut judged = if paths.is_empty() {
                             super::classifier::classify(
                                 &mut **test_executor.lock().unwrap(),
                                 std::slice::from_ref(&sample),
-                                false,
+                                direct_certified,
                                 1,
                             )
                             .pop()
                             .unwrap()
                         } else {
                             super::classifier::classify_input(
-                                &sample, false, paths, &mut solvers, facts, shared, target,
+                                &sample, direct_certified, paths, &mut solvers, facts, shared, target,
                             )
-                            .expect("fuzz 快档判定失败")
+                            .expect("fuzz 判定失败")
                         };
                         #[cfg(not(test))]
                         let mut judged = super::classifier::classify_input(
-                            &sample, false, paths, &mut solvers, facts, shared, target,
+                            &sample, direct_certified, paths, &mut solvers, facts, shared, target,
                         )
-                        .expect("fuzz 快档判定失败");
-                        preparation.fast_seconds += fast_started.elapsed().as_secs_f64();
+                        .expect("fuzz 判定失败");
+                        if direct_certified {
+                            preparation.certify_seconds += classification_started.elapsed().as_secs_f64();
+                        } else {
+                            preparation.fast_seconds += classification_started.elapsed().as_secs_f64();
+                        }
                         if difftest::cancelled_requested() {
                             break;
                         }
@@ -925,6 +937,10 @@ pub(super) fn run<B: BV>(
                                     || (options.feedback && schedule.lock().unwrap().coverage.is_novel(feature))
                             })
                             .map(|_| {
+                                if direct_certified {
+                                    record["actual_certified"] = json!(true);
+                                    return judged.clone().unwrap();
+                                }
                                 let certified_started = Instant::now();
                                 #[cfg(test)]
                                 let certified = if paths.is_empty() {
@@ -966,10 +982,14 @@ pub(super) fn run<B: BV>(
                     preparation
                 }));
             }
+            producer_stop_guard.disarm();
             drop(prepared_tx);
             let mut preparation = Preparation::default();
             for producer in producers {
-                let local = producer.join().unwrap();
+                let local = match producer.join() {
+                    Ok(local) => local,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                };
                 preparation.attempts += local.attempts;
                 preparation.exhausted += local.exhausted;
                 preparation.generate_seconds += local.generate_seconds;
@@ -1027,7 +1047,7 @@ pub(super) fn run<B: BV>(
             results.samples,
             results.records,
             results.judged,
-            json!({"campaign_seconds":started.elapsed().as_secs_f64(),"generate_seconds":preparation.generate_seconds,
+            json!({"campaign_seconds":started.elapsed().as_secs_f64(),"producers":producer_threads,"prepared_capacity":prepared_capacity,"generate_seconds":preparation.generate_seconds,
                 "fast_seconds":preparation.fast_seconds,"hardware_seconds":hardware_seconds,
                 "certify_seconds":preparation.certify_seconds,"solver_attempts":preparation.attempts,
                 "exhausted_requests":preparation.exhausted,"certified":results.certificates.len(),

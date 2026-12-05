@@ -61,6 +61,13 @@ fn campaign_producer_panic_broadcasts_stop_before_join() {
     });
 }
 
+#[test]
+fn campaign_prepared_capacity_covers_workers_and_producers() {
+    assert_eq!(prepared_capacity(5, 2), 20);
+    assert_eq!(prepared_capacity(2, 17), 17);
+    assert_eq!(prepared_capacity(1, 4), 16);
+}
+
 // 活动限时和信号是进程级状态，单独运行会安装活动控制的夹具。
 fn run_in_program_control_process(test_path: &str) -> bool {
     let (_, name) = test_path.split_once("::").unwrap();
@@ -98,6 +105,8 @@ fn campaign_records_candidate_exhaustion_before_hardware_or_model_judging() {
         output: output.clone(),
         random_seed: 0,
         budget: Some(4),
+        fuzz_producers: None,
+        class_limit: None,
         control_percent: 0,
         certify_all: false,
         avoid_known_ppn_overflow: false,
@@ -355,7 +364,9 @@ fn rule_counts_include_known_bug_under_all_policies() {
 
 struct TestModel<'a> {
     rows: Vec<super::super::classifier::Outcome>,
+    calls: Vec<(u64, bool)>,
     result: Value,
+    fast_result: Option<Value>,
     output: &'a Path,
     streaming: bool,
     cancel: Option<(&'static str, &'a mut isla_lib::executor::program_control::ProgramControl)>,
@@ -367,6 +378,7 @@ impl Executor for TestModel<'_> {
 
     fn submit(&mut self, batch: Vec<Self::Input>) {
         for (index, mut sample, certify) in batch {
+            self.calls.push((sample.sample_id, certify));
             match (&mut self.cancel, sample.sample_id, certify) {
                 (None, 2, true) if self.streaming => {
                     wait_until(
@@ -393,7 +405,11 @@ impl Executor for TestModel<'_> {
                 }
                 _ => (),
             }
-            sample.result = self.result.clone();
+            sample.result = if certify {
+                self.result.clone()
+            } else {
+                self.fast_result.clone().unwrap_or_else(|| self.result.clone())
+            };
             self.rows.push((index, Some(json!({"sample":sample,"path_signature":123,"guard_vector":""}))));
         }
     }
@@ -409,7 +425,7 @@ fn campaign_persists_fast_results_and_refills_before_the_slow_result() {
         module_path!(),
         "::campaign_persists_fast_results_and_refills_before_the_slow_result"
     )) {
-        check_hardware_campaign(None, 1, true, KnownBugPolicy::Filter);
+        check_hardware_campaign(None, 1, None, 1, true, KnownBugPolicy::Filter, false, false);
     }
 }
 
@@ -419,14 +435,19 @@ fn campaign_drains_only_dispatched_inputs_on_timeout_or_signal() {
         module_path!(),
         "::campaign_drains_only_dispatched_inputs_on_timeout_or_signal"
     )) {
-        check_hardware_campaign(Some("program-timeout"), 1, true, KnownBugPolicy::Filter);
-        check_hardware_campaign(Some("signal"), 1, true, KnownBugPolicy::Filter);
+        check_hardware_campaign(Some("program-timeout"), 1, None, 1, true, KnownBugPolicy::Filter, false, false);
+        check_hardware_campaign(Some("signal"), 1, None, 1, true, KnownBugPolicy::Filter, false, false);
     }
 }
 
 #[test]
 fn campaign_multi_producer_budget_uses_continuous_sample_ids() {
-    check_hardware_campaign(None, 4, false, KnownBugPolicy::Filter);
+    if run_in_program_control_process(concat!(
+        module_path!(),
+        "::campaign_multi_producer_budget_uses_continuous_sample_ids"
+    )) {
+        check_hardware_campaign(None, 2, Some(4), 4, false, KnownBugPolicy::Filter, false, false);
+    }
 }
 
 #[test]
@@ -435,16 +456,26 @@ fn campaign_known_bug_guide_preserves_feedback_and_seed_adds_one_entry() {
         module_path!(),
         "::campaign_known_bug_guide_preserves_feedback_and_seed_adds_one_entry"
     )) {
-        check_hardware_campaign(None, 1, false, KnownBugPolicy::Guide);
-        check_hardware_campaign(None, 1, false, KnownBugPolicy::Seed);
+        check_hardware_campaign(None, 1, None, 1, false, KnownBugPolicy::Guide, false, false);
+        check_hardware_campaign(None, 1, None, 1, false, KnownBugPolicy::Seed, false, false);
     }
+}
+
+#[test]
+#[should_panic(expected = "快档与认证档结果不同")]
+fn campaign_certify_all_compares_fast_and_certified_results() {
+    check_hardware_campaign(None, 1, None, 1, false, KnownBugPolicy::Filter, true, true);
 }
 
 fn check_hardware_campaign(
     cancel: Option<&'static str>,
     threads: usize,
+    fuzz_producers: Option<usize>,
+    expected_producers: usize,
     streaming: bool,
     known_bug_policy: KnownBugPolicy,
+    certify_all: bool,
+    disagree_between_fast_and_certified: bool,
 ) {
     use super::super::{
         difftest::Config as DifftestConfig,
@@ -530,8 +561,10 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         output: output.clone(),
         random_seed: 0,
         budget: Some(if cancel.is_some() { 6 } else { 3 }),
+        fuzz_producers,
+        class_limit: None,
         control_percent: 100,
-        certify_all: false,
+        certify_all,
         avoid_known_ppn_overflow: false,
         feedback: true,
         known_bug_policy,
@@ -558,7 +591,9 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
     let directory = Directory { classes: BTreeMap::from([(identity, (0, parent.sample_id))]) };
     let mut model = TestModel {
         rows: Vec::new(),
+        calls: Vec::new(),
         result: parent.result.clone(),
+        fast_result: disagree_between_fast_and_certified.then(|| Value::String("快档结果".into())),
         output: &output,
         streaming,
         cancel: cancel.map(|reason| (reason, &mut control)),
@@ -577,10 +612,15 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         threads,
     );
     let rows = lines(&output.join("difftest-results.jsonl"));
+    if cancel.is_none() && threads == 1 && streaming {
+        assert_eq!(model.calls, vec![(0, true), (1, true), (2, true)]);
+    }
     let ids = rows.iter().map(|row| row["sample_id"].as_u64().unwrap()).collect::<Vec<_>>();
     assert_eq!(timing["stop_reason"], cancel.unwrap_or("budget-exhausted"));
     assert_eq!(timing["stop_signal"], if cancel == Some("signal") { json!("SIGINT") } else { Value::Null });
     assert_eq!(timing["cancelled"], cancel.is_some());
+    assert_eq!(timing["producers"], expected_producers);
+    assert_eq!(timing["prepared_capacity"], 16);
     let executed = if cancel.is_some() { 2 } else { 3 };
     assert_eq!((samples.len(), records.len(), judged.len(), rows.len()), (executed, executed, executed, executed));
     assert_eq!(

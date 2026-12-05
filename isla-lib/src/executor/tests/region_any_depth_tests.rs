@@ -544,7 +544,6 @@ fn guarded_recursion_shares_table_reads() {
 
     let options = RegionOptions { defer_exit_check: true, ..Default::default() };
     run_in_partial_commit_process(concat!(module_path!(), "::guarded_recursion_shares_table_reads"), options, || {
-        crate::smt::enable_trace_event_guards();
         let mut shared = empty_shared_state();
         let [walk, level, address, read, count] =
             ["zwalk", "zlevel", "zaddress", "zread", "zcount"].map(|name| shared.symtab.intern(name));

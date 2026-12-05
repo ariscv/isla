@@ -1,3 +1,4 @@
+use super::super::region_memory_write_tests::CountingDevice;
 use super::*;
 use crate::config::MergeMode;
 use crate::ir::regions::{Region, RegionKind, RegionPoint};
@@ -129,9 +130,9 @@ fn diagnostics_region_rejection_keeps_the_origin_across_attempts() {
         let function = shared.symtab.intern("zreject_origin");
         let mut frame = make_frame(deferred_write_program());
         frame.function_name = function;
-        frame.memory_mut().add_region(crate::memory::Region::Constrained(
+        frame.memory_mut().add_region(crate::memory::Region::Custom(
             DEFERRED_WRITE_BASE..DEFERRED_WRITE_BASE + 1,
-            Arc::new(|_| panic!("重叠检查不得读取不透明区")),
+            Box::new(CountingDevice(Arc::new(AtomicUsize::new(0)))),
         ));
         let limits = ExecutionLimits::default().with_path_merging(true);
         let state = TaskState::new().with_execution_limits(limits);
@@ -153,10 +154,11 @@ fn diagnostics_region_rejection_keeps_the_origin_across_attempts() {
         let error = {
             let mut child = AttemptGuard::start(1, function, 1, &shared.symtab, info(), &[]);
             let error = arm
-                .write_ram(
+                .write_memory(
                     Val::Unit,
                     Val::Bits(B64::new(DEFERRED_WRITE_BASE, 64)),
-                    Val::Bits(B64::zeros(8)),
+                    Some(Val::Bits(B64::zeros(8))),
+                    None,
                     &mut solver,
                     crate::smt::WriteOpts::default(),
                 )
@@ -220,7 +222,7 @@ fn zreset_caller(zu) {
     let mut config = empty_isa_config();
     config
         .const_primops
-        .insert("test_config_primop".into(), (Arc::new(|_, _, _| Ok(Val::Bool(false))), primop::Effect::WritesState));
+        .insert("test_config_primop".into(), (Arc::new(|_, _, _| Ok(Val::Bool(false))), primop::Effect::HostIo));
     crate::ir::insert_primops(&mut definitions, &symtab, crate::ir::AssertionMode::Optimistic, &config);
     let function = symtab.lookup("zreset_caller");
     let definitions = Box::leak(definitions.into_boxed_slice());
@@ -236,18 +238,15 @@ fn zreset_caller(zu) {
         vec![],
     );
     let frame = make_frame(vec![Instr::End]);
-    let summaries = region_summary::function_effect_summaries(&shared, true);
+    let summaries = region_summary::function_effect_summaries(&shared);
     let error = summaries[&function].rejection.clone().unwrap().error(&frame, RejectionStage::StaticAdmission);
     let record = assert_rejection_origin(&error, &shared, "static_reset", "reset_caller", 0, "static_admission");
     assert_eq!(record["primitive"], "test_config_primop");
 }
 
 #[test]
-fn diagnostics_state_effect_rejections_name_the_instruction() {
-    if !run_in_diagnostics_process(concat!(
-        module_path!(),
-        "::diagnostics_state_effect_rejections_name_the_instruction"
-    )) {
+fn diagnostics_host_io_rejections_name_the_instruction() {
+    if !run_in_diagnostics_process(concat!(module_path!(), "::diagnostics_host_io_rejections_name_the_instruction")) {
         return;
     }
     diagnostics::configure("summary").unwrap();
@@ -255,15 +254,15 @@ fn diagnostics_state_effect_rejections_name_the_instruction() {
         r#"
 val zprint_alias = "print" : (%string) -> %unit
 val zprerr_alias = "prerr_endline" : (%string) -> %unit
-val zstate_effect_fixture : (%unit) -> %unit
-fn zstate_effect_fixture(zu) {
+val zhost_io_fixture : (%unit) -> %unit
+fn zhost_io_fixture(zu) {
     return = zprint_alias("diag");
     return = zprerr_alias("diag");
     end;
 }
 "#,
     );
-    let function = symtab.lookup("zstate_effect_fixture");
+    let function = symtab.lookup("zhost_io_fixture");
     let type_info = crate::ir::IRTypeInfo::new(&definitions);
     let shared = crate::init::initialize_architecture(
         &mut definitions,
@@ -293,36 +292,38 @@ fn zstate_effect_fixture(zu) {
     let owner = solver.new_logical_arm(None);
     let arm = region_engine::branch_arm(&base, 2, Formula::Bool(true), owner);
     let check = |error, subreason, pc| {
-        let record = assert_rejection_origin(&error, &shared, subreason, "state_effect_fixture", pc, "arm_execution");
-        assert_eq!(record["reason"], "SpeculativeRejectReason::StateEffect");
+        let record = assert_rejection_origin(&error, &shared, subreason, "host_io_fixture", pc, "arm_execution");
+        assert_eq!(record["reason"], "SpeculativeRejectReason::HostIo");
         assert_eq!(record["fragment"], 1);
     };
 
-    let reset = Instr::PrimopReset(
-        Loc::Id(RETURN),
-        Arc::new(|_, _, _| Ok(Val::Unit)),
-        primop::Effect::WritesState,
-        None,
-        info(),
-    );
+    let reset =
+        Instr::PrimopReset(Loc::Id(RETURN), Arc::new(|_, _, _| Ok(Val::Unit)), primop::Effect::HostIo, None, info());
     let mut remote = arm.clone();
     let mut remote_body = deferred_write_program();
     remote_body[remote.pc] = reset.clone();
     remote.instrs = Box::leak(remote_body.into_boxed_slice());
     remote.region_execution.as_mut().unwrap().remote_cancel =
         Some(region_arm::Cancellation::new(Arc::new(AtomicBool::new(false)), None));
-    check(region_merge::preflight(&mut remote, &state, &shared).unwrap_err(), "remote_arm_not_transferable", 2);
+    check(region_merge::preflight(&mut remote, &state, &shared).unwrap_err(), "static_reset", 2);
 
     let mut writing = arm.clone();
     crate::memory::install_seq_memory(writing.memory_mut(), 64, &mut solver, true);
     let address = Val::Bits(B64::new(DEFERRED_WRITE_BASE, 64));
-    writing.memory_mut().add_region(crate::memory::Region::Constrained(
+    writing.memory_mut().add_region(crate::memory::Region::Custom(
         DEFERRED_WRITE_BASE..DEFERRED_WRITE_BASE + 1,
-        Arc::new(|_| panic!("重叠检查不得读取不透明区")),
+        Box::new(CountingDevice(Arc::new(AtomicUsize::new(0)))),
     ));
     check(
         writing
-            .write_ram(Val::Unit, address, Val::Bits(B64::zeros(8)), &mut solver, crate::smt::WriteOpts::default())
+            .write_memory(
+                Val::Unit,
+                address,
+                Some(Val::Bits(B64::zeros(8))),
+                None,
+                &mut solver,
+                crate::smt::WriteOpts::default(),
+            )
             .unwrap_err(),
         "opaque_range_overlap",
         2,
@@ -339,8 +340,7 @@ fn zstate_effect_fixture(zu) {
         let rejection = region_summary::instruction_effect(function, pc, instruction, &shared, &HashMap::new(), false)
             .expect("直接效应必须在区域准入时拒绝")
             .error(&base, RejectionStage::StaticAdmission);
-        let record =
-            assert_rejection_origin(&rejection, &shared, subreason, "state_effect_fixture", pc, "static_admission");
+        let record = assert_rejection_origin(&rejection, &shared, subreason, "host_io_fixture", pc, "static_admission");
         assert_eq!(record["primitive"].as_str(), primitive);
     }
 }
@@ -470,7 +470,7 @@ fn deferred_recursion_requires_a_parent_that_can_split() {
     ]);
     caller.function_name = function;
     shared.functions.insert(function, (vec![], &Ty::Unit, caller.instrs));
-    let summaries = region_summary::function_effect_summaries(&shared, false);
+    let summaries = region_summary::function_effect_summaries(&shared);
     let region = region_merge::region(&caller, &shared, &summaries, false).unwrap();
     let context = Context::new(Config::new());
 
@@ -608,7 +608,7 @@ fn deferred_rejected_width_arm_is_reclaimed() {
                     deferred_write_program(),
                     &shared,
                     3,
-                    ExecutionLimits::default().with_path_merging(merge).with_region_global_state(true),
+                    ExecutionLimits::default().with_path_merging(merge),
                     crate::memory::Memory::new(),
                     |frame, solver| deferred_write_inputs(frame, solver, widths),
                     false,
@@ -617,7 +617,7 @@ fn deferred_rejected_width_arm_is_reclaimed() {
             let (ordinary, _, _) = run(false);
             let (merged, _, rejections) = run(true);
             assert_eq!((ordinary.len(), merged.len()), (3, 1));
-            assert!(rejections.get(SpeculativeRejectReason::StateEffect.to_string()).is_none(), "{rejections:?}");
+            assert!(rejections.get(SpeculativeRejectReason::HostIo.to_string()).is_none(), "{rejections:?}");
             let mut writes: Vec<_> = merged[0]
                 .checkpoint
                 .trace()
@@ -849,7 +849,7 @@ fn direct_reset_preflight_rechecks_shared_branch_on_each_path() {
         Instr::PrimopReset(
             Loc::Id(RETURN),
             Arc::new(|_, _, _| panic!("不可回滚的原语在推演中不得执行")),
-            primop::Effect::WritesState,
+            primop::Effect::HostIo,
             None,
             info(),
         ),
@@ -898,7 +898,7 @@ fn direct_reset_preflight_rechecks_shared_branch_on_each_path() {
     assert_eq!(rejected["total"], 2);
     assert_eq!(rejected["top"][0]["rejected_function"], "direct_reset_preflight");
     assert_eq!(rejected["top"][0]["target_pc"], 6);
-    assert_eq!(rejected["top"][0]["reason"], serde_json::json!(SpeculativeRejectReason::StateEffect));
+    assert_eq!(rejected["top"][0]["reason"], serde_json::json!(SpeculativeRejectReason::HostIo));
 }
 
 fn assert_guarded_read_values(paths: &[Path], expected: [B64; 2]) {
@@ -1143,7 +1143,7 @@ fn region_admission_rejects_reachable_nonrollback_callback() {
                         observed.fetch_add(1, Ordering::Relaxed);
                         Ok(Val::Bool(true))
                     }),
-                    primop::Effect::WritesState,
+                    primop::Effect::HostIo,
                     None,
                     info(),
                 ),
@@ -1160,7 +1160,7 @@ fn region_admission_rejects_reachable_nonrollback_callback() {
             let rejected = shared.execution_stats.arm_unsupported_json(&shared.symtab);
             assert_eq!(rejected["top"][0]["branch_pc"], 0);
             assert_eq!(rejected["top"][0]["target_pc"], 3);
-            assert_eq!(rejected["top"][0]["reason"], serde_json::json!(SpeculativeRejectReason::StateEffect));
+            assert_eq!(rejected["top"][0]["reason"], serde_json::json!(SpeculativeRejectReason::HostIo));
         }
     });
 }
@@ -1199,7 +1199,7 @@ fn admit_forced_region(
     let (args, result, body) = &shared.functions[&candidate];
     let mut frame = LocalFrame::new(candidate, args, result, None, body);
     frame.pc = 2;
-    let summaries = region_summary::function_effect_summaries(shared, false);
+    let summaries = region_summary::function_effect_summaries(shared);
     let region = region_merge::region(&frame, shared, &summaries, false)?;
     let cache = shared.function_regions.lock().unwrap();
     let successors = cache[&(candidate, false)].cfg().successors(5).map(|(target, _)| target).collect();

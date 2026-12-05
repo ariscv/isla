@@ -268,7 +268,7 @@ pub(in crate::executor::region_merge) fn try_shared_prefix<'ir, 'task, B: BV>(
         return Ok(Some(boundary));
     }
     solver.rollback_transaction(save);
-    if let Err(error @ (ExecError::ProgramStopped | ExecError::Timeout)) = result {
+    if let Err(error @ (ExecError::ProgramStopped | ExecError::Timeout | ExecError::EntryPrefixBoundary)) = result {
         return Err(error);
     }
     if diagnostics::enabled() {

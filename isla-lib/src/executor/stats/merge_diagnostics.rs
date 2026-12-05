@@ -513,7 +513,6 @@ pub(crate) enum FailurePhase {
     Admission,
     ArmExecution,
     StateMerge,
-    LoopFold,
     ExitObligation,
     ExitCertification,
     BudgetOrDepth,
@@ -780,7 +779,7 @@ pub(crate) fn attach_rejection(record: &mut Value, error: &ExecError, symtab: &S
     record["reason"] = json!(reason);
     record["subreason"] = match &provenance.detail {
         RejectionDetail::General => json!(reason),
-        RejectionDetail::StateEffect(cause) => json!(cause),
+        RejectionDetail::HostMemory(cause) => json!(cause),
         RejectionDetail::RetryOperand(operand) => json!(operand),
         RejectionDetail::StaticPrimitive(primitive) => {
             record["primitive"] = json!(primitive.as_ref());

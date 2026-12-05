@@ -98,7 +98,6 @@ pub(super) struct RegionExecution {
     pub remote_cancel: Option<Arc<region_arm::Cancellation>>,
     pub region: Arc<Region>,
     pub entry_depth: usize,
-    pub write_depth: usize,
     pub catch_return: Option<usize>,
     pub depth: usize,
     pub remaining: Option<Arc<AtomicUsize>>,
@@ -176,11 +175,7 @@ pub(super) struct AccessLog<B> {
     pub initial_lets: HashMap<Name, Val<B>>,
     pub call_scope: usize,
     pub function: Name,
-    pub pc: usize,
     pub location: SourceLoc,
-    pub arm: Option<crate::smt::LogicalArm>,
-    pub writes_allowed: bool,
-    pub global_state: bool,
 }
 
 /// 保留同一读取足迹的完整到达域，只在确实增加析取时登记新定义。
@@ -240,11 +235,7 @@ impl<B: BV> AccessLog<B> {
             initial_lets: self.initial_lets.iter().map(|(name, value)| (*name, value.remap_symbols(remap))).collect(),
             call_scope: self.call_scope,
             function: self.function,
-            pc: self.pc,
             location: self.location,
-            arm: self.arm,
-            writes_allowed: self.writes_allowed,
-            global_state: self.global_state,
         }
     }
 
@@ -288,19 +279,14 @@ impl<B: BV> AccessLog<B> {
         } else {
             true
         };
-        let trace_occurrences = !self.global_state;
-        if !footprint && !(traced && trace_occurrences) {
+        if !footprint && !traced {
             return Ok(());
         }
 
         let mut observed = value.clone();
         if traced {
             crate::primop_util::materialize_overlays(&mut observed, solver, self.location)?;
-            let occurrence = if trace_occurrences {
-                self.read_occurrences.next(reg, &accessor)
-            } else {
-                self.reads.iter().filter(|(name, path, _)| *name == reg && *path == accessor).count()
-            };
+            let occurrence = self.read_occurrences.next(reg, &accessor);
             solver.add_region_register_read(Event::ReadReg(reg, accessor.clone(), observed.clone()), occurrence);
         }
         if footprint {
@@ -310,21 +296,6 @@ impl<B: BV> AccessLog<B> {
             Arc::make_mut(&mut self.reads).push((reg, accessor, observed));
         }
         Ok(())
-    }
-
-    pub fn reject(&self, reason: SpeculativeRejectReason) -> ExecError {
-        self.reject_with_detail(reason, RejectionDetail::General)
-    }
-
-    pub fn reject_with_detail(&self, reason: SpeculativeRejectReason, detail: RejectionDetail) -> ExecError {
-        ExecError::SpeculativeReject {
-            cause: None,
-            reason,
-            provenance: RejectionProvenance::new(detail, RejectionStage::ArmExecution, self.arm),
-            function: self.function,
-            pc: self.pc,
-            location: self.location,
-        }
     }
 }
 
@@ -508,23 +479,19 @@ pub(super) fn record_read<B: BV>(
     }
 }
 
-pub(super) fn record_write<B: BV>(state: &mut LocalState<B>, id: Name, register: bool) -> Result<(), ExecError> {
+pub(super) fn record_write<B: BV>(state: &mut LocalState<B>, id: Name, register: bool) {
     let cost_scope = cost::Scope::enter(cost::Category::StateMerge);
     let _ = &cost_scope;
     if let Some(log) = &mut state.speculative_access {
-        if !register && state.lets.contains_key(&id) && !log.global_state && !log.writes_allowed {
-            return Err(log.reject(SpeculativeRejectReason::CalleeStateWrite));
-        }
         if register {
             let first = log.writes.modified_regs.insert(id);
-            if first {
+            if first || !log.writes.register_write_order.contains(&id) {
                 log.writes.register_write_order.push(id);
             }
         } else {
             log.writes.modified_vars.insert(id);
         }
     }
-    Ok(())
 }
 
 pub(super) fn policy<B: BV>(frame: &LocalFrame<B>, state: &TaskState<B>, info: SourceLoc) -> MergeMode {
@@ -540,7 +507,7 @@ pub(super) fn policy<B: BV>(frame: &LocalFrame<B>, state: &TaskState<B>, info: S
     }
 }
 
-/// 本地校验每一步的真实栈深度，并跟踪全局 let 的写许可。
+/// 校验当前执行位置仍在区域内，更新本步的访问来源。
 pub(super) fn step<B: BV>(frame: &mut LocalFrame<B>) -> Result<bool, ExecError> {
     if let Some((depth, join)) = frame.region_replay {
         if frame.backtrace.len() < depth
@@ -594,10 +561,7 @@ pub(super) fn step<B: BV>(frame: &mut LocalFrame<B>) -> Result<bool, ExecError> 
     let location = frame.instrs.get(frame.pc).and_then(stats::instr_source_loc).unwrap_or(SourceLoc::unknown());
     let log = cost::make_mut(&mut frame.local_state).speculative_access.as_mut().expect("区域推演必须启用访问记录");
     log.function = frame.function_name;
-    log.pc = frame.pc;
     log.location = location;
-    log.arm = frame.region_arm;
-    log.writes_allowed = depth == execution.write_depth;
     // 回边这一步仍须先成功扣费；只有当前轮确已完成，才授予下一轮预算。
     // 即使后续条件已具体化、不再产生pending_branch，也不能丢掉轮次边界。
     if let Some(budget) = execution.iteration_budget {
@@ -626,20 +590,14 @@ pub(super) fn preflight<B: BV>(
         return Ok(false);
     }
     let instruction = &frame.instrs[frame.pc];
-    let variadic_effect = match instruction {
-        Instr::PrimopVariadic(_, f, _, _) => shared.variadic_effect(*f),
-        _ => None,
-    };
-    if frame.region_execution.as_ref().unwrap().remote_cancel.is_some()
-        && !parallel_arms::transferable_instruction(frame, shared, variadic_effect)
-    {
-        return Err(reject_with_detail(
-            frame,
-            SpeculativeRejectReason::StateEffect,
-            RejectionDetail::StateEffect(StateEffectReason::RemoteArmNotTransferable),
-        ));
+    if ordinary_effect::is_interrupt(instruction, state, shared) {
+        return Err(reject(frame, SpeculativeRejectReason::Interrupt));
     }
-    let global_state = state.execution_limits.as_ref().is_some_and(|limits| limits.region_global_state);
+    if matches!(instruction, Instr::Call(_, _, RESET_REGISTERS, ..) if !shared.functions.contains_key(&RESET_REGISTERS))
+        && !state.reset_registers.is_empty()
+    {
+        return Err(reject(frame, SpeculativeRejectReason::HostIo));
+    }
     let summaries = state.effect_summaries(shared);
     if let Instr::Call(_, _, callee, _, _) = &frame.instrs[frame.pc] {
         if summaries.get(callee).is_some_and(|summary| summary.non_returning) {
@@ -659,13 +617,6 @@ pub(super) fn preflight<B: BV>(
                 return Err(reject(frame, SpeculativeRejectReason::RegionEscaped));
             }
         }
-    }
-    // 已证明直接结束的异常写入属于死臂保存点，可以在严格的被调函数作用域内记账。
-    if !global_state
-        && matches!(&frame.instrs[frame.pc], Instr::Copy(Loc::Id(CURRENT_EXCEPTION | HAVE_EXCEPTION), ..))
-        && state.filtered_terminal_calls.get().is_some_and(|calls| calls.contains(&frame.function_name))
-    {
-        cost::make_mut(&mut frame.local_state).speculative_access.as_mut().unwrap().writes_allowed = true;
     }
     let defer_call_effect_checks =
         state.execution_limits.as_ref().is_some_and(|limits| limits.defer_call_effect_checks);
@@ -1185,10 +1136,13 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
         )
     };
     let mut cacheable = true;
-    let cached = state.region_negative_cache.lock().unwrap().get(&key).cloned().filter(|cached| {
-        !matches!(cached.reason, SpeculativeRejectReason::StateEffect | SpeculativeRejectReason::CalleeStateWrite)
-            || arguments().next().is_none()
-    });
+    let cached = state
+        .region_negative_cache
+        .lock()
+        .unwrap()
+        .get(&key)
+        .cloned()
+        .filter(|cached| cached.reason != SpeculativeRejectReason::HostIo || arguments().next().is_none());
     let candidate = if frame.region_replay.is_some() {
         Err(reject(frame, SpeculativeRejectReason::SymbolicAssertion))
     } else if frame.execution_limit_state.has_sampled_branch() {
@@ -1239,6 +1193,10 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
             }
         }
     };
+    if candidate.as_ref().is_ok_and(|region| frame.contains_entry_boundary(|pc| region.nodes.contains(&pc))) {
+        frame.pending_retry_operand = Some((frame.pc, Val::Symbolic(condition)));
+        return Err(ExecError::EntryPrefixBoundary);
+    }
     let replay_join = candidate.as_ref().ok().map(|region| region.join);
     let mut pending_errors = ArmErrorSink::new();
     let mut segmented = false;
@@ -1292,7 +1250,8 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
             } else {
                 let record_start = frame.region_merge_records.len();
                 failure_phase = FailurePhase::ArmExecution;
-                let mut candidate_frame = solver.validates_candidates().then(|| frame.clone());
+                let mut candidate_frame =
+                    (solver.validates_candidates() || frame.has_shared_entries()).then(|| frame.clone());
                 let arm_task_entry = parallel_arms::entry(sink, frame, state, &region, shared, solver);
                 let tx = solver.start_transaction();
                 let defer = solver.defer_region_checks();
@@ -1464,6 +1423,11 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
             }
         }
     };
+    // 延长的区域可能发现初始范围之外的恢复点。保存点已回滚，保留入口分支条件重试。
+    if matches!(result, Err(ExecError::EntryPrefixBoundary)) {
+        frame.pending_retry_operand = Some((frame.pc, Val::Symbolic(condition)));
+        return Err(ExecError::EntryPrefixBoundary);
+    }
     let result = match result {
         Err(error)
             if nested
@@ -1691,7 +1655,6 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
         ordinary_effect: None,
         entry_depth: frame.backtrace.len(),
         catch_return: None,
-        write_depth: parent.as_ref().map_or(frame.backtrace.len(), |execution| execution.write_depth),
         // 可按轮收敛的子循环独立核算单轮预算；非循环仍共享调用者预算。
         // 总路径限时仍生效，未完成的一轮仍会正常拒绝，不据此猜测循环会终止。
         remaining: if iterative {
@@ -1739,11 +1702,7 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
             initial_lets: HashMap::new(),
             call_scope: fresh_call_scope(),
             function: frame.function_name,
-            pc: frame.pc,
             location: info,
-            arm: frame.region_arm,
-            writes_allowed: true,
-            global_state: state.execution_limits.as_ref().is_some_and(|limits| limits.region_global_state),
         });
     }
     base
@@ -2496,8 +2455,7 @@ pub fn validate_force_regions<B: BV>(shared: &SharedState<B>, limits: &Execution
                 if limits.merge_mode(*function, *info, None) == MergeMode::Force {
                     let mut cache = shared.function_regions.lock().unwrap();
                     let regions = cache.entry((*function, limits.region_loop_analysis)).or_insert_with(|| {
-                        let summaries =
-                            summaries.get_or_init(|| function_effect_summaries(shared, limits.region_global_state));
+                        let summaries = summaries.get_or_init(|| function_effect_summaries(shared));
                         function_regions(body, shared, summaries, limits.region_loop_analysis)
                     });
                     match regions.region(pc) {
@@ -2625,7 +2583,6 @@ pub(super) fn fold_loop_exit<'ir, B: BV>(
     history_ids: &mut Option<HashSet<usize>>,
     base: &LocalFrame<'ir, B>,
     region: &Region,
-    loop_writes_memory: bool,
     state: &TaskState<B>,
     shared: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
@@ -2638,16 +2595,6 @@ pub(super) fn fold_loop_exit<'ir, B: BV>(
             matches!(exit.instrs.get(exit.pc), Some(Instr::End)) || region.join == RegionPoint::Instruction(exit.pc),
             "循环折叠的前沿必须抵达出口",
         );
-        if !loop_writes_memory || exit.memory.has_mergeable_ram_writes() {
-            continue;
-        }
-        let error = reject_with_detail(
-            exit,
-            SpeculativeRejectReason::StateEffect,
-            RejectionDetail::StateEffect(StateEffectReason::LoopMemoryWrite),
-        );
-        diagnostics::note_failure_phase(diagnostics::FailurePhase::LoopFold, &error);
-        return Err(error);
     }
     fold_exit_frontiers(previous, next, history_ids, base, region, state, shared, solver, info)
 }
@@ -3023,8 +2970,6 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     return Ok(result);
                 }
                 if !exit_prefix.is_empty() {
-                    // 折叠另开计划保存点，须在此前读取本循环层已提交的写入。
-                    let loop_writes_memory = solver.transaction_has_memory_writes();
                     match result {
                         RegionResult::Merged => append_loop_exit(
                             &mut exit_prefix,
@@ -3039,7 +2984,6 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                     ids,
                                     &original_base,
                                     &root_region,
-                                    loop_writes_memory,
                                     state,
                                     shared,
                                     solver,
@@ -3150,13 +3094,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         last_boundary = used;
                     }
                 }
-                let loop_writes_memory = exit_spine && solver.transaction_has_memory_writes();
-                if iterative
-                    && (single_work || expanded)
-                    && exit_spine
-                    && region.branch_pc == root_branch
-                    && (!loop_writes_memory || arm.memory.has_mergeable_ram_writes())
-                {
+                if iterative && (single_work || expanded) && exit_spine && region.branch_pc == root_branch {
                     let children = pending.drain_spine(&mut frontier);
                     let work = pending.work_mut(frontier);
                     let exits = std::iter::once(work.arms[0].pop().expect("根退出前沿必须存活")).chain(
@@ -3186,7 +3124,6 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                                         ids,
                                         &original_base,
                                         &root_region,
-                                        loop_writes_memory,
                                         state,
                                         shared,
                                         solver,
@@ -3314,7 +3251,6 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 if exit_prefix.is_empty()
                     && exit_spine
                     && region.branch_pc == root_branch
-                    && !loop_writes_memory
                     && largest_round > 0
                     && remaining
                         .as_ref()
@@ -3458,6 +3394,9 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
             }),
         }
     };
+    if frame.contains_entry_boundary(|pc| region.nodes.contains(&pc)) {
+        return Err(ExecError::EntryPrefixBoundary);
+    }
     let record_start = frame.region_merge_records.len();
     let mut pending_errors = ArmErrorSink::new();
     let tx = solver.start_transaction();

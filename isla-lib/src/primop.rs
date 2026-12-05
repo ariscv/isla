@@ -342,6 +342,12 @@ pub(crate) fn assume<B: BV>(x: Val<B>, solver: &mut Solver<B>, info: SourceLoc) 
 }
 
 // If the assertion can succeed, it will
+pub(crate) fn is_assertion<B: BV>(f: Binary<B>) -> bool {
+    [optimistic_assert::<B> as Binary<B>, pessimistic_assert::<B> as Binary<B>]
+        .iter()
+        .any(|assertion| std::ptr::fn_addr_eq(f, *assertion))
+}
+
 pub(crate) fn optimistic_assert<B: BV>(
     x: Val<B>,
     message: Val<B>,
@@ -4289,7 +4295,7 @@ pub(crate) fn write_mem<B: BV>(
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.write_ram(args[0].clone(), args[2].clone(), args[4].clone(), solver, WriteOpts::default())
+    frame.write_memory(args[0].clone(), args[2].clone(), Some(args[4].clone()), None, solver, WriteOpts::default())
 }
 
 pub(crate) fn write_mem_exclusive<B: BV>(
@@ -4298,7 +4304,7 @@ pub(crate) fn write_mem_exclusive<B: BV>(
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.write_ram(args[0].clone(), args[2].clone(), args[4].clone(), solver, WriteOpts::exclusive())
+    frame.write_memory(args[0].clone(), args[2].clone(), Some(args[4].clone()), None, solver, WriteOpts::exclusive())
 }
 
 fn write_memt<B: BV>(
@@ -4307,12 +4313,12 @@ fn write_memt<B: BV>(
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.memory_mut().write(
+    frame.write_memory(
         args[0].clone(),
         args[1].clone(),
-        args[3].clone(),
-        solver,
+        Some(args[3].clone()),
         Some(args[4].clone()),
+        solver,
         WriteOpts::default(),
     )
 }
@@ -4323,7 +4329,7 @@ fn write_tag<B: BV>(
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.memory_mut().write_tag(args[0].clone(), args[1].clone(), args[2].clone(), solver)
+    frame.write_memory(args[0].clone(), args[1].clone(), None, Some(args[2].clone()), solver, WriteOpts::default())
 }
 
 fn bad_write<B: BV>(_: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Val<B>, ExecError> {
@@ -4375,10 +4381,6 @@ fn sleep_request<B: BV>(_: Val<B>, _: &mut Solver<B>, _: SourceLoc) -> Result<Va
     Ok(Val::Unit)
 }
 
-pub(crate) fn is_branch_announce<B: BV>(f: Binary<B>) -> bool {
-    std::ptr::fn_addr_eq(f, branch_announce::<B> as Binary<B>)
-}
-
 fn branch_announce<B: BV>(
     _: Val<B>,
     target: Val<B>,
@@ -4405,7 +4407,7 @@ fn synchronize_registers<B: BV>(
     frame: &mut LocalFrame<B>,
     _: SourceLoc,
 ) -> Result<Val<B>, ExecError> {
-    frame.regs_mut().synchronize();
+    frame.synchronize_registers();
     Ok(Val::Unit)
 }
 

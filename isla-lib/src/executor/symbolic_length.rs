@@ -956,6 +956,7 @@ fn retry_partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             retry, info, tid, task_id, fraction, timeout, stop, sink, frame, state, shared, solver,
         ) {
             Ok(Some(alive)) => return Ok(alive),
+            Err(ExecError::EntryPrefixBoundary) => return Err(ExecError::EntryPrefixBoundary),
             result => {
                 frame.pending_retry_operand = previous;
                 result?;

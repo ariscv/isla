@@ -2,7 +2,7 @@
 // title = "分支内引用失活后汇合"
 // intent = "两臂各在局部使用寄存器引用，引用离开作用域后只需保留每个输入实际发生的间接写。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_rejections = [{ reason = "IncompatibleState", count = 0 }, { reason = "StateEffect", subreason = "IndirectWriteDepth", count = 0 }]
+// expect_rejections = [{ reason = "IncompatibleState", count = 0 }]
 // registers = ["R", "S"]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x00", R = "#x00", S = "#x00" }, accesses = [{ register = "R", operation = "write", data = "#x00" }, { register = "S", operation = "write", data = "#x00" }, { register = "R", operation = "write", data = "#x00" }] },

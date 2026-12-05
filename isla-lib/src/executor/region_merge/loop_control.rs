@@ -873,7 +873,6 @@ pub(in crate::executor) fn abbreviate_back_edge<B: BV>(frame: &mut LocalFrame<B>
     let access = cost::make_mut(&mut continued.local_state).speculative_access.as_mut().unwrap();
     access.guard = Some(Var(symbol));
     access.abbreviate_read_guards(solver, slice.info);
-    access.arm = Some(owner);
     abbreviate_written_registers(&mut continued, solver, slice.info);
     frame.region_arrivals.push(continued);
     true
@@ -886,7 +885,7 @@ fn enabled<B: BV>(frame: &LocalFrame<B>, state: &TaskState<B>, info: SourceLoc) 
         && !super::super::region_engine::prefix_resume::active(frame)
 }
 
-fn controls<B: BV>(
+pub(in crate::executor) fn controls<B: BV>(
     function: Name,
     body: &[Instr<Name, B>],
     state: &TaskState<B>,

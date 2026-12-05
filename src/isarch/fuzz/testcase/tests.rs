@@ -10,7 +10,7 @@ fn fixtures() -> PathBuf {
 
 fn load(name: &str) -> (Sample, Platform, Value) {
     let root = fixtures();
-    let sample = serde_json::from_slice(&std::fs::read(root.join(name).join("sample.json")).unwrap()).unwrap();
+    let sample: Sample = serde_json::from_slice(&std::fs::read(root.join(name).join("sample.json")).unwrap()).unwrap();
     let fields: Vec<_> = name.split('-').collect();
     let platform =
         serde_json::from_slice(&std::fs::read(root.join(format!("{}-{}-profile.json", fields[0], fields[1]))).unwrap())
@@ -23,6 +23,265 @@ fn names() -> Vec<String> {
     let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(fixtures().join("manifest.json")).unwrap()).unwrap();
     assert_eq!(rows.len(), 20);
     rows.iter().map(|row| row["name"].as_str().unwrap().to_owned()).collect()
+}
+
+fn set_menvcfg(sample: &mut Sample, value: u64) {
+    sample.pre_registers.get_mut("menvcfg").unwrap()["struct"]["bits"] = json!({"bits": format!("{value:064b}")});
+}
+
+fn set_pmp_entry(sample: &mut Sample, index: usize, cfg: u8, address: u64) {
+    if !sample.pre_registers.contains_key("pmpcfg_n") {
+        sample
+            .pre_registers
+            .insert("pmpcfg_n".into(), json!({"vector": vec![json!({"struct": {"bits": {"bits": "00000000"}}}); 64]}));
+        sample.pre_registers.insert(
+            "pmpaddr_n".into(),
+            json!({"vector": vec![json!({"bits": "0000000000000000000000000000000000000000000000000000000000000000"}); 64]}),
+        );
+    }
+    sample.pre_registers.get_mut("pmpcfg_n").unwrap()["vector"][index]["struct"]["bits"] =
+        json!({"bits": format!("{cfg:08b}")});
+    sample.pre_registers.get_mut("pmpaddr_n").unwrap()["vector"][index] = json!({"bits": format!("{address:064b}")});
+}
+
+fn clear_pmp(sample: &mut Sample) {
+    sample
+        .pre_registers
+        .insert("pmpcfg_n".into(), json!({"vector": vec![json!({"struct": {"bits": {"bits": "00000000"}}}); 64]}));
+    sample.pre_registers.insert(
+        "pmpaddr_n".into(),
+        json!({"vector": vec![json!({"bits": "0000000000000000000000000000000000000000000000000000000000000000"}); 64]}),
+    );
+}
+
+#[test]
+fn replays_nontrivial_pmp_entries_with_rv64_packing() {
+    let (mut sample, mut platform, _) = load("sv39-load-0");
+    platform.pmp.grain = 0;
+    clear_pmp(&mut sample);
+    set_pmp_entry(&mut sample, 0, 0x18, 0x2000_0000);
+    set_pmp_entry(&mut sample, 1, 0x1f, 0x3fff_ffff);
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    let clear = "    li t0, 0x0\n    csrw pmpcfg0, t0\n";
+    let address0 = "    li t0, 0x20000000\n    csrw pmpaddr0, t0\n";
+    let address1 = "    li t0, 0x3fffffff\n    csrw pmpaddr1, t0\n";
+    let packed = "    li t0, 0x1f18\n    csrw pmpcfg0, t0\n";
+    assert!(generated.assembly.contains(clear));
+    assert!(generated.assembly.contains(address0));
+    assert!(generated.assembly.contains(address1));
+    assert!(generated.assembly.contains(packed));
+    assert!(generated.assembly.find(clear).unwrap() < generated.assembly.find(address0).unwrap());
+    assert!(generated.assembly.find(address1).unwrap() < generated.assembly.rfind(packed).unwrap());
+    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/testcase-pmp/nontrivial");
+    let built = build(&generated, &TestcaseOptions::default(), &output).unwrap();
+    assert!(built.elf.is_file());
+}
+
+#[test]
+fn pmp_rejects_locked_entries() {
+    let (mut sample, platform, _) = load("sv39-load-0");
+    clear_pmp(&mut sample);
+    set_pmp_entry(&mut sample, 0, 0x9f, 0);
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("暂不支持锁定(L=1)的 PMP 条目"));
+}
+
+#[test]
+fn pmp_rejects_write_only_reserved_encoding() {
+    let (mut sample, platform, _) = load("sv39-load-0");
+    clear_pmp(&mut sample);
+    set_pmp_entry(&mut sample, 0, 0x1a, 0);
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("R=0,W=1"));
+}
+
+#[test]
+fn pmp_rejects_nonzero_entries_beyond_hardware_limit() {
+    let (mut sample, platform, _) = load("sv39-load-0");
+    clear_pmp(&mut sample);
+    set_pmp_entry(&mut sample, 16, 0x1f, 0);
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("超出平台支持的 16 条 PMP"));
+}
+
+#[test]
+fn pmp_rejects_address_bits_hardware_would_clear() {
+    let (mut sample, platform, _) = load("sv39-load-0");
+    clear_pmp(&mut sample);
+    set_pmp_entry(&mut sample, 0, 0x1f, 1 << 46);
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("PMP 地址超出 46 位可写范围"));
+}
+
+#[test]
+fn legacy_e2_full_pmp_vector_uses_open_first_entry() {
+    let (sample, platform, _) = load("sv39-load-0");
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert!(generated.assembly.contains("    li t0, 0xffffffffffffffff\n    csrw pmpaddr0, t0\n"));
+    assert!(generated.assembly.contains("    li t0, 0x1f\n    csrw pmpcfg0, t0\n"));
+}
+
+#[test]
+fn pmp_rejects_empty_vectors_and_grain_rewrites() {
+    let (mut sample, platform, _) = load("sv39-load-0");
+    sample.pre_registers.insert("pmpcfg_n".into(), json!({"vector": []}));
+    sample.pre_registers.insert("pmpaddr_n".into(), json!({"vector": []}));
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("不能为空"));
+
+    let (mut sample, mut platform, _) = load("sv39-load-0");
+    clear_pmp(&mut sample);
+    set_pmp_entry(&mut sample, 0, 0x13, 0);
+    platform.pmp.grain = 0;
+    assert!(generate(&sample, &platform, EntryMode::Mprv).is_ok());
+    platform.pmp.grain = 10;
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("NA4"));
+}
+
+#[test]
+fn pmp_setup_is_after_initialization_and_clears_both_cfg_groups_before_checks() {
+    let (mut sample, platform, _) = load("sv39-load-0");
+    clear_pmp(&mut sample);
+    set_pmp_entry(&mut sample, 0, 0x1f, (1 << 46) - 1);
+    set_pmp_entry(&mut sample, 8, 0x1f, (1 << 46) - 1);
+    let assembly = generate(&sample, &platform, EntryMode::Mprv).unwrap().assembly;
+    let initialized = assembly.find("    fence rw, rw\n").unwrap();
+    let payload = assembly.find("payload_ins:").unwrap();
+    let enabled = initialized + assembly[initialized..payload].rfind("    csrw pmpcfg2, t0\n").unwrap();
+    let checks = assembly.find("check_result:\n").unwrap();
+    assert!(initialized < enabled && enabled < payload);
+    let after_checks = &assembly[checks..];
+    assert!(after_checks
+        .starts_with("check_result:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n"));
+    let trap = &assembly[assembly.find("trap_handler:\n").unwrap()..checks];
+    assert!(
+        trap.starts_with("trap_handler:\n    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n")
+    );
+}
+
+#[test]
+fn s_fetch_rejects_unmatched_and_page_table_read_without_pmp_permissions() {
+    let (mut sample, platform, _) = load("sv39-load-1");
+    clear_pmp(&mut sample);
+    set_pmp_entry(&mut sample, 0, 0x19, (1 << 46) - 1);
+    assert!(generate(&sample, &platform, EntryMode::S).unwrap_err().contains("代码窗口未被 PMP 允许执行"));
+
+    let (mut sample, platform, _) = load("sv39-load-1");
+    clear_pmp(&mut sample);
+    set_pmp_entry(&mut sample, 0, 0x1c, (1 << 46) - 1);
+    assert!(generate(&sample, &platform, EntryMode::S).unwrap_err().contains("页表未被 PMP 允许读取"));
+}
+
+#[test]
+fn menvcfg_allows_absent_or_null_symbolic_prestate_and_emits_it_to_assembly() {
+    const PBMTE: u64 = 1 << 62;
+    for initial_value in [None, Some(Value::Null)] {
+        let (mut sample, mut platform, _) = load("sv39-load-0");
+        set_menvcfg(&mut sample, PBMTE);
+        let csr_init = platform.csr_init.as_object_mut().unwrap();
+        csr_init.remove("menvcfg");
+        if let Some(initial_value) = initial_value {
+            csr_init.insert("menvcfg".into(), initial_value);
+        }
+
+        let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+        assert_eq!(generated.menvcfg, PBMTE);
+        assert!(generated.assembly.contains("    li t0, 0x4000000000000000\n    csrw 0x30a, t0\n"));
+    }
+}
+
+#[test]
+fn menvcfg_mask_allows_symbolic_prestate_and_preserves_fixed_bits() {
+    const PBMTE: u64 = 1 << 62;
+    let (mut sample, mut platform, _) = load("sv39-load-0");
+    set_menvcfg(&mut sample, PBMTE);
+    let csr_init = platform.csr_init.as_object_mut().unwrap();
+    csr_init.remove("menvcfg");
+    csr_init.insert("menvcfg_mask".into(), json!(PBMTE));
+    csr_init.insert("menvcfg_value".into(), json!(PBMTE));
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.menvcfg, PBMTE);
+    assert!(generated.assembly.contains("    li t0, 0x4000000000000000\n    csrw 0x30a, t0\n"));
+}
+
+#[test]
+fn menvcfg_mask_rejects_fixed_bit_mismatch() {
+    const PBMTE: u64 = 1 << 62;
+    let (mut sample, mut platform, _) = load("sv39-load-0");
+    set_menvcfg(&mut sample, PBMTE);
+    let csr_init = platform.csr_init.as_object_mut().unwrap();
+    csr_init.remove("menvcfg");
+    csr_init.insert("menvcfg_mask".into(), json!(PBMTE));
+    csr_init.insert("menvcfg_value".into(), json!(0));
+
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("menvcfg 不满足配置约束"));
+}
+
+#[test]
+fn menvcfg_mask_allows_writable_bits_outside_the_mask() {
+    const PBMTE: u64 = 1 << 62;
+    let (mut sample, mut platform, _) = load("sv39-load-0");
+    set_menvcfg(&mut sample, PBMTE);
+    let csr_init = platform.csr_init.as_object_mut().unwrap();
+    csr_init.remove("menvcfg");
+    csr_init.insert("menvcfg_mask".into(), json!(1));
+    csr_init.insert("menvcfg_value".into(), json!(0));
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.menvcfg, PBMTE);
+    assert!(generated.assembly.contains("    li t0, 0x4000000000000000\n    csrw 0x30a, t0\n"));
+}
+
+#[test]
+fn menvcfg_mask_and_value_must_be_paired() {
+    for (mask, value) in [
+        (Some(json!(1)), None),
+        (None, Some(json!(0))),
+        (Some(Value::Null), Some(json!(0))),
+        (Some(json!(1)), Some(Value::Null)),
+    ] {
+        let (sample, mut platform, _) = load("sv39-load-0");
+        let csr_init = platform.csr_init.as_object_mut().unwrap();
+        csr_init.remove("menvcfg");
+        if let Some(mask) = mask {
+            csr_init.insert("menvcfg_mask".into(), mask);
+        }
+        if let Some(value) = value {
+            csr_init.insert("menvcfg_value".into(), value);
+        }
+
+        assert!(generate(&sample, &platform, EntryMode::Mprv)
+            .unwrap_err()
+            .contains("menvcfg_mask 与 menvcfg_value 必须成对"));
+    }
+}
+
+#[test]
+fn menvcfg_rejects_bits_not_writable_by_model_and_platform() {
+    const ADUE: u64 = 1 << 61;
+    const PBMTE: u64 = 1 << 62;
+
+    let (mut sample, mut platform, _) = load("sv39-load-0");
+    set_menvcfg(&mut sample, PBMTE);
+    platform.csr_init.as_object_mut().unwrap().remove("menvcfg");
+    platform.isa.svpbmt = None;
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("PBMTE"));
+
+    let (mut sample, mut platform, _) = load("sv39-load-0");
+    set_menvcfg(&mut sample, ADUE);
+    platform.csr_init.as_object_mut().unwrap().remove("menvcfg");
+    platform.isa.svadu = true;
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("ADUE"));
+
+    let (mut sample, mut platform, _) = load("sv39-load-0");
+    set_menvcfg(&mut sample, 0x2);
+    platform.csr_init.as_object_mut().unwrap().remove("menvcfg");
+    assert!(generate(&sample, &platform, EntryMode::Mprv).is_err());
+}
+
+#[test]
+fn menvcfg_exact_value_remains_backward_compatible() {
+    const PBMTE: u64 = 1 << 62;
+    let (mut sample, platform, _) = load("sv39-load-0");
+    set_menvcfg(&mut sample, PBMTE);
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("menvcfg 与平台配置"));
 }
 
 #[test]
@@ -84,8 +343,16 @@ fn golden_semantics_for_twenty_real_samples() {
         }
         // 除内存初始化、寄存器表装载和原始编码外，检查及出口骨架须与旧版逐行相同。
         let old_tail = old.split("check_result:\n").nth(1).unwrap();
-        let new_tail =
-            generated.assembly.split("check_result:\n").nth(1).unwrap().split(".section .rodata").next().unwrap();
+        let new_tail = generated
+            .assembly
+            .split("check_result:\n")
+            .nth(1)
+            .unwrap()
+            .strip_prefix("    li t0, 0x0\n    csrw pmpcfg0, t0\n    li t0, 0x0\n    csrw pmpcfg2, t0\n")
+            .unwrap()
+            .split(".section .rodata")
+            .next()
+            .unwrap();
         assert_eq!(new_tail, old_tail, "{name}");
         *counts
             .entry((generated.instruction.access, generated.satp >> 60, generated.expected.cause == 0))
@@ -247,6 +514,142 @@ fn encodes_signed_immediates_and_preserves_scratch_destination_registers() {
 }
 
 #[test]
+fn omitted_or_null_instruction_domain_accepts_all_scalar_memory_encodings() {
+    let cases = [
+        (Access::Load, 1, false, -2048i16, 5u8, 5u8, 1u64),
+        (Access::Load, 1, true, -1, 31, 0, 0),
+        (Access::Load, 2, false, 0, 30, 31, 1),
+        (Access::Load, 2, true, 1, 5, 30, 1),
+        (Access::Load, 4, false, 7, 31, 5, 0x2004_0001),
+        (Access::Load, 4, true, 1023, 30, 30, 0x2004_0001),
+        (Access::Load, 8, false, 2047, 5, 31, 0x2004_0001),
+        (Access::Store, 1, false, -2048, 5, 0, 0),
+        (Access::Store, 2, false, -1, 31, 5, 0),
+        (Access::Store, 4, false, 1, 30, 31, 0),
+        (Access::Store, 8, false, 2047, 5, 5, 0x1fff_f801),
+    ];
+
+    for instructions in [None, Some(Value::Null)] {
+        for (access, width, unsigned, offset, base, register, expected_value) in cases {
+            let name = if access == Access::Load { "sv39-load-1" } else { "sv39-store-1" };
+            let (mut sample, mut platform, _) = load(name);
+            let prefix =
+                if access == Access::Load { "tuple#%bv12_%bv5_%bv5_%bool_%i64" } else { "tuple#%bv12_%bv5_%bv5_%i64" };
+            let fields = &mut sample.pre_registers.get_mut("$instruction").unwrap()["value"]["struct"];
+            fields[format!("{prefix}0")] = json!({"bits":format!("{:012b}", offset as u16 & 4095)});
+            fields[format!("{prefix}1")] =
+                json!({"bits":format!("{:05b}", if access == Access::Load { base } else { register })});
+            fields[format!("{prefix}2")] =
+                json!({"bits":format!("{:05b}", if access == Access::Load { register } else { base })});
+            if access == Access::Load {
+                fields[format!("{prefix}3")] = json!({"bool":unsigned});
+            }
+            let width_index = if access == Access::Load { 4 } else { 3 };
+            fields[format!("{prefix}{width_index}")] = json!({"i64":width.to_string()});
+            sample.pre_registers.insert(
+                format!("x{base}"),
+                json!({"bits":format!("{:064b}", 0x2000_0000u64.wrapping_sub(offset as u64))}),
+            );
+            if access == Access::Load {
+                sample.post_registers.insert(format!("x{register}"), json!({"bits":format!("{expected_value:064b}")}));
+            } else if register != base {
+                let source = sample.pre_registers["x2"].clone();
+                sample.pre_registers.insert(format!("x{register}"), source);
+            }
+            let target_address = if access == Access::Store {
+                let target_address = sample.pre_memory.iter().find(|cell| cell.value.is_none()).unwrap().address & !7;
+                for (pre, post) in sample.pre_memory.iter_mut().zip(&mut sample.post_memory) {
+                    assert_eq!(pre.address, post.address);
+                    if pre.value.is_none() {
+                        assert_eq!(pre.address & !7, target_address);
+                        let byte = (pre.address & 7) as usize;
+                        pre.value = Some(0);
+                        post.value = Some(if byte < width as usize { expected_value.to_le_bytes()[byte] } else { 0 });
+                    }
+                }
+                Some(target_address)
+            } else {
+                None
+            };
+            match &instructions {
+                Some(value) => platform.isla["scenario"]["instructions"] = value.clone(),
+                None => {
+                    platform.isla["scenario"].as_object_mut().unwrap().remove("instructions");
+                }
+            }
+
+            let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+            assert_eq!(generated.instruction.access, access);
+            assert_eq!(generated.instruction.width, width);
+            assert_eq!(generated.instruction.unsigned, unsigned);
+            assert_eq!(generated.instruction.offset, offset);
+            assert_eq!(generated.instruction.base, base);
+            assert_eq!(generated.instruction.register, register);
+            let funct3 = match (width, unsigned) {
+                (1, false) => 0,
+                (1, true) => 4,
+                (2, false) => 1,
+                (2, true) => 5,
+                (4, false) => 2,
+                (4, true) => 6,
+                (8, false) => 3,
+                _ => panic!("测试用例含有不支持的标量访存宽度"),
+            };
+            let immediate = u32::from(offset as u16) & 4095;
+            let word = if access == Access::Load {
+                (immediate << 20) | (u32::from(base) << 15) | (funct3 << 12) | (u32::from(register) << 7) | 3
+            } else {
+                ((immediate >> 5) << 25)
+                    | (u32::from(register) << 20)
+                    | (u32::from(base) << 15)
+                    | (funct3 << 12)
+                    | ((immediate & 31) << 7)
+                    | 0x23
+            };
+            assert_eq!(generated.instruction.word, word);
+            if access == Access::Load {
+                assert_eq!(generated.expected.rd, Some(expected_value));
+            } else {
+                let target = generated.writes.iter().find(|word| word.address == target_address.unwrap()).unwrap();
+                assert_eq!(target.expected_value, expected_value);
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_instruction_domain_and_invalid_scalar_encoding_remain_rejected() {
+    let (mut sample, mut platform, _) = load("sv39-load-1");
+    platform.isla["scenario"]["instructions"] = json!([0x0000_a103]);
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("instructions 不满足场景约束"));
+
+    for instructions in [json!([]), json!(123), json!([0x0000_a103, "bad"])] {
+        platform.isla["scenario"]["instructions"] = instructions;
+        assert!(generate(&sample, &platform, EntryMode::Mprv).is_err());
+    }
+
+    platform.isla["scenario"].as_object_mut().unwrap().remove("instructions");
+    sample.pre_registers.get_mut("$instruction").unwrap()["value"]["struct"]["tuple#%bv12_%bv5_%bv5_%bool_%i644"] =
+        json!({"i64":"16"});
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("LOAD 仅支持"));
+}
+
+#[test]
+fn x0_base_register_has_zero_effective_address() {
+    let (mut sample, _, _) = load("sv39-load-1");
+    let fields = &mut sample.pre_registers.get_mut("$instruction").unwrap()["value"]["struct"];
+    fields["tuple#%bv12_%bv5_%bv5_%bool_%i640"] = json!({"bits":"000000000000"});
+    fields["tuple#%bv12_%bv5_%bv5_%bool_%i641"] = json!({"bits":"00000"});
+    fields["tuple#%bv12_%bv5_%bv5_%bool_%i642"] = json!({"bits":"00101"});
+    fields["tuple#%bv12_%bv5_%bv5_%bool_%i643"] = json!({"bool":false});
+    fields["tuple#%bv12_%bv5_%bv5_%bool_%i644"] = json!({"i64":"1"});
+    let instruction = sample::instruction(&sample).unwrap();
+    assert_eq!(instruction.word, 0x0000_0283);
+    assert_eq!(instruction.base, 0);
+    assert_eq!(instruction.effective_address(&BTreeMap::new()).unwrap(), 0);
+}
+
+#[test]
 fn compiler_and_entry_mode_options_can_be_overridden() {
     let mut options = getopts::Options::new();
     options.optopt("", "testcase-compiler", "编译器", "路径");
@@ -364,6 +767,21 @@ fn load_with_leaf_mapping(pa: u64, level: usize, flags: u64, exception: Option<&
         }
     }
     (sample, platform)
+}
+
+#[test]
+fn pmp_denied_first_page_table_entry_accepts_access_fault_without_pte_bytes() {
+    let (mut sample, platform) = load_with_leaf_mapping(0x8240_0000, 0, 0x43, Some("E_Load_Access_Fault"));
+    clear_pmp(&mut sample);
+    let root = sample::bits(&sample.pre_registers["satp"], 64).unwrap() & ((1 << 44) - 1);
+    let root = root << 12;
+    for memory in [&mut sample.pre_memory, &mut sample.post_memory] {
+        memory.retain(|cell| !(root..root + 8).contains(&cell.address));
+    }
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.expected.cause, 5);
+    assert!(generated.pte_addresses.is_empty());
 }
 
 #[test]

@@ -23,8 +23,7 @@ fn expected_effects() -> BTreeMap<&'static str, Effect> {
          fp_to_unsigned16 fp_to_unsigned32 fp_to_unsigned64 get_slice_int gf2_poly_mul_mod gt gt_bits_s
          gt_bits_u gteq gteq_bits_s gteq_bits_u hex_str isla_bool_to_bit isla_brev8 isla_carryless_mul
          isla_carryless_mulr isla_clmul isla_clmulh isla_clmulr isla_count_ones isla_cpop isla_cpopw
-         isla_mux2
-         isla_rev8 isla_reverse_bits isla_select_int isla_vector_access_or_default isla_vector_rev8
+         isla_mux2 isla_rev8 isla_reverse_bits isla_select_int isla_vector_access_or_default isla_vector_rev8
          isla_vector_select isla_xperm4 isla_xperm8 ite length lookup_bits lt lt_bits_s lt_bits_u lteq
          lteq_bits_s lteq_bits_u max_int min_int monomorphize mult_int neg_int neq_bits not not_bits one_if
          ones or_bits or_bool pow2 pow_int prefix_popcount replicate_bits round_nearest_ties_to_away
@@ -34,7 +33,11 @@ fn expected_effects() -> BTreeMap<&'static str, Effect> {
          strict_or_bool string_drop string_length string_of_bits string_of_int string_startswith string_take
          sub_bits sub_bits_int sub_int sub_nat tdiv_int tmod_int undefined_string undefined_unit
          undefined_vector vector_access vector_init vector_subrange vector_update vector_update_subrange
-         xor_bits zero_extend zero_if zeros",
+         xor_bits zero_extend zero_if zeros
+         %string->%real abs_real add_real bad_write div_real eq_real gt_real gteq_real lt_real lteq_real
+         mult_real neg_real platform_barrier prerr_bits prerr_int prerr_real print_bits print_int print_real
+         real_power round_down round_up sail_putchar sleep_request sqrt_real sub_real to_real undefined_real
+         wakeup_request write_tag_bool",
         ),
         (
             Effect::ReadsMemory,
@@ -42,20 +45,20 @@ fn expected_effects() -> BTreeMap<&'static str, Effect> {
          read_mem_exclusive read_mem_ifetch",
         ),
         (Effect::ReadsState, "bad_read elf_entry get_cycle_count read_tag_bool sail_get_verbosity sleeping"),
-        (Effect::WritesMemory, "platform_write_mem write_mem platform_write_mem_exclusive write_mem_exclusive"),
+        (
+            Effect::WritesMemory,
+            "platform_write_mem write_mem platform_write_mem_exclusive write_mem_exclusive platform_write_memt
+         platform_write_tag",
+        ),
         (
             Effect::WritesState,
-            "%string->%real abs_real add_real address_announce assume bad_write branch_announce cycle_count
-         div_real eq_real fp128_undefined fp16_undefined fp32_undefined fp64_undefined gt_real gteq_real
-         internal_pick lt_real lteq_real mark_register
-         mark_register_pair mult_real neg_real optimistic_assert pessimistic_assert platform_barrier
-         platform_branch_announce platform_synchronize_registers
-         platform_write_memt platform_write_tag prerr prerr_bits prerr_endline prerr_int prerr_real
-         prerr_string print print_bits print_endline print_int print_real print_string real_power round_down
-         round_up sail_putchar sleep_request sqrt_real sub_real synchronize_registers to_real undefined_bit
-         undefined_bitvector undefined_bool undefined_int undefined_nat undefined_range undefined_real
-         wakeup_request write_tag_bool",
+            "address_announce assume branch_announce cycle_count fp128_undefined fp16_undefined fp32_undefined
+         fp64_undefined internal_pick mark_register mark_register_pair
+         optimistic_assert pessimistic_assert platform_branch_announce platform_synchronize_registers
+         synchronize_registers undefined_bit undefined_bitvector undefined_bool undefined_int undefined_nat
+         undefined_range",
         ),
+        (Effect::HostIo, "prerr prerr_endline prerr_string print print_endline print_string"),
     ]
     .into_iter()
     .flat_map(|(effect, names)| names.split_ascii_whitespace().map(move |name| (name, effect)))
@@ -79,12 +82,12 @@ fn effect_classification_covers_all_registries() {
                 let _ = (memory, types, solver);
                 Ok(Val::Unit)
             }),
-            Effect::WritesState,
+            Effect::HostIo,
         ),
     );
     for (reset, declared) in primops.consts.values() {
-        assert_eq!(reset_effect(reset), Effect::WritesState);
-        assert_eq!(*declared, Effect::WritesState);
+        assert_eq!(reset_effect(reset), Effect::HostIo);
+        assert_eq!(*declared, Effect::HostIo);
     }
     assert_eq!(effect("不存在的原语"), None);
 }
@@ -103,7 +106,8 @@ fn effect_representatives_and_conservative_cases() {
         ("read_mem", Effect::ReadsMemory),
         ("undefined_nat", Effect::WritesState),
         ("internal_pick", Effect::WritesState),
-        ("print_real", Effect::WritesState),
+        ("print_real", Effect::Pure),
+        ("print", Effect::HostIo),
     ] {
         assert_eq!(effect(name), Some(expected), "分类错误：{name}");
     }
@@ -118,22 +122,10 @@ fn effect_representatives_and_conservative_cases() {
 fn effect_pointer_queries_and_purity_agree() {
     let expected = expected_effects();
     let unary = unary_primops::<B129>();
-    // 这些一元空桩与 undefined_unit 的函数体相同，优化器可以让它们共享地址。
-    let unit_aliases = ["sail_putchar", "sleep_request", "wakeup_request"].map(|name| unary[name]);
     for (name, f) in unary {
         let by_pointer = unary_effect(f).expect("已注册地址必须有分类");
         let declared = expected[name.as_str()];
-        let pointer_effect =
-            if name == "undefined_unit" && unit_aliases.iter().any(|&stub| std::ptr::fn_addr_eq(f, stub)) {
-                Effect::WritesState
-            } else {
-                declared
-            };
-        assert_eq!(
-            (effect(&name), Some(by_pointer)),
-            (Some(declared), Some(pointer_effect)),
-            "一元原语按名及按地址的副作用分类：{name}"
-        );
+        assert_eq!((effect(&name), by_pointer), (Some(declared), declared), "一元原语契约：{name}");
         assert_eq!(is_pure_unary(f), by_pointer == Effect::Pure, "一元纯度不一致：{name}");
     }
     for (name, f) in binary_primops::<B129>() {

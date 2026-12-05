@@ -1969,17 +1969,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
     // 复用真实编码映射的载荷和守卫；执行入口只接受当前配置中可编码的指令域。
     let entry_encodings = encoding_paths(&fun_args[0], shared_state, &symbolic_regs, lets, cp.clone())?;
     let encoding_roots = entry_encodings.len();
-    let function = target.execution_function(&shared_state.symtab).expect("目标模型缺少执行入口");
-    let rv64_memory = entry::select(target.arch_name(), target.xlen(), instruction_name);
-    let sharing = if fixed_inputs.instruction.is_none()
-        && can_share_entries(execution_limits, case_quota.is_some() || case_limit.is_some())
-    {
-        rv64_memory.as_ref().and_then(|memory| memory.sharing(&fun_args[0], shared_state, function))
-    } else {
-        None
-    };
-    let entries = entry::plan(entry_encodings, &cp, sharing, &solver)?;
-    if entries.is_empty() {
+    if encoding_roots == 0 {
         let mut summary = SolveSummary { inapplicable_batches: 1, ..SolveSummary::default() };
         if bound_enabled {
             summary.path_count.enable_bound();
@@ -1993,6 +1983,19 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         });
     }
 
+    let function = target.execution_function(&shared_state.symtab).expect("目标模型缺少执行入口");
+    let mut path_limits = execution_limits.clone();
+    path_limits.collect_merge_definitions |= samples.path_cache.write.is_some();
+    let task_state = TaskState::new().with_execution_limits(path_limits).with_program_control();
+
+    let entries = if fixed_inputs.instruction.is_none()
+        && can_share_entries(execution_limits, case_quota.is_some() || case_limit.is_some())
+    {
+        entry::plan(entry_encodings, &cp, function, &fun_args, shared_state, &task_state)
+    } else {
+        entry::entries(entry_encodings)
+    };
+
     // 使用checkpoint执行函数，支持错误传播
     let result: Arc<Mutex<SolveCollectorState>> =
         Arc::new(Mutex::new(SolveCollectorState::with_case_quota(case_quota)));
@@ -2003,10 +2006,6 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
             state.summary.path_count.enable_bound();
         }
     }
-
-    let mut path_limits = execution_limits.clone();
-    path_limits.collect_merge_definitions |= samples.path_cache.write.is_some();
-    let task_state = TaskState::new().with_execution_limits(path_limits).with_program_control();
 
     // 续接仍属于同一条机器指令。new_call 保留该路径的寄存器、内存、
     // 路径身份、累计执行时间及分支预算；checkpoint 保留前段约束。
@@ -3060,12 +3059,31 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
     let collector: &ScopedCollector<'ir, '_, B, Mutex<SolveCollectorState>> =
         &|thread, task_id, mut outcome, shared_state, mut solver, collected| {
             let siblings = match &mut outcome {
-                Ok((Run::Finished(_) | Run::Exit, frame)) => frame.restore_independent_entries(&mut solver),
+                Ok((Run::Finished(_) | Run::Exit, frame)) => frame.restore_entries(&mut solver),
                 Err((error, frame))
                     if frame.arm_error().is_some()
-                        || matches!(error, ExecError::AssertionFailure(..) | ExecError::MatchFailure(_)) =>
+                        || matches!(
+                            error,
+                            ExecError::Type(..)
+                                | ExecError::VariableNotFound(..)
+                                | ExecError::Unimplemented
+                                | ExecError::AssertionFailure(..)
+                                | ExecError::ReachableExecutionError { .. }
+                                | ExecError::NoFunction(..)
+                                | ExecError::Overflow
+                                | ExecError::NoSymbolicType
+                                | ExecError::Unreachable(_)
+                                | ExecError::Unmapped
+                                | ExecError::BadRead(_)
+                                | ExecError::BadWrite(_)
+                                | ExecError::NoElfEntry
+                                | ExecError::OutOfBounds(_)
+                                | ExecError::MatchFailure(_)
+                                | ExecError::InconsistentRegisterReset
+                                | ExecError::BadInterrupt(_)
+                        ) =>
                 {
-                    frame.restore_independent_entries(&mut solver)
+                    frame.restore_entries(&mut solver)
                 }
                 _ => None,
             };
@@ -3078,45 +3096,6 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                     let solver = Solver::from_checkpoint(solver.context(), checkpoint);
                     collect_path(thread, task_id, sibling, shared_state, solver, collected);
                 }
-            }
-            // 在访存尚未返回时终结的已完成路径与错误叶也各有两个原编码身份。
-            // 其他中断和超时继续走执行错误处理。
-            let twin = match &mut outcome {
-                Ok((Run::Finished(value), frame)) => frame
-                    .detach_unsigned_entry()
-                    .map(|(unsigned, sign)| (Ok((Run::Finished(value.clone()), unsigned)), sign)),
-                Err((error, frame)) if frame.arm_error().is_some() => {
-                    frame.detach_unsigned_entry().map(|(unsigned, sign)| (Err((error.clone(), unsigned)), sign))
-                }
-                _ => None,
-            };
-            if let Some((unsigned, sign)) = twin {
-                let (signed_sat, unsigned_sat) = solver.shared_entry_feasibility(sign);
-                let signed_frame = match &outcome {
-                    Ok((_, frame)) | Err((_, frame)) => frame,
-                };
-                let unsigned_frame = match &unsigned {
-                    Ok((_, frame)) | Err((_, frame)) => frame,
-                };
-                let recorder = ErrorRecorder {
-                    collected,
-                    reporter: timeout_reporter,
-                    clause: instruction_name,
-                    on_unknown: solver.exploration_on_unknown(),
-                };
-                let keep_unsigned = recorder.terminal_path_is_sat(unsigned_sat, unsigned_frame, shared_state);
-                let keep_signed = recorder.terminal_path_is_sat(signed_sat, signed_frame, shared_state);
-                let predicate = Exp::Var(sign);
-                if keep_unsigned {
-                    let unsigned_checkpoint =
-                        checkpoint(&mut solver).with_assertion(predicate.clone(), SourceLoc::unknown());
-                    let unsigned_solver = Solver::from_checkpoint(solver.context(), unsigned_checkpoint);
-                    collect_path(thread, task_id, unsigned, shared_state, unsigned_solver, collected);
-                }
-                if !keep_signed {
-                    return;
-                }
-                solver.assert(Exp::Not(Box::new(predicate)));
             }
             collect_path(thread, task_id, outcome, shared_state, solver, collected);
         };
@@ -3133,17 +3112,6 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         .into_iter()
         .map(|entry| {
             let id = TaskId::fresh();
-            if rv64_memory.is_some() {
-                log!(
-                    log::SYM_EXEC,
-                    &format!(
-                        "solve_state: {instruction_name} ENTRY_TASK task={} encoding={} twin={:?}",
-                        id.as_usize(),
-                        entry.index,
-                        entry.twins.as_ref().map(|twin| twin.unsigned_index),
-                    )
-                );
-            }
             entry.with_frame(initial_frame.clone(), encoding_roots).task_with_checkpoint(
                 id,
                 &task_state,
@@ -3539,6 +3507,8 @@ mod tests {
                 output: output.clone(),
                 random_seed: 0,
                 budget: Some(2),
+                fuzz_producers: None,
+                class_limit: None,
                 control_percent: 0,
                 certify_all: true,
                 avoid_known_ppn_overflow: false,
@@ -4046,6 +4016,7 @@ mod tests {
         UnexplainedPoison,
         MixedModelExceptions,
         FilteredModelExceptionArm,
+        EntryError,
     }
 
     /// 内联 collector 夹具的译码器：原夹具只检查编码路径，这里补回环所需的
@@ -4218,6 +4189,16 @@ mod tests {
         normal_body.push(Instr::End);
         if matches!(mode, EncodingFixture::Assertion) {
             normal_body = vec![Instr::Exit(ExitCause::AssertionFailure, source)];
+        }
+        if matches!(mode, EncodingFixture::EntryError) {
+            use isla_lib::ir::Exp;
+            normal_body = vec![
+                Instr::Jump(Exp::Unwrap(requested, Box::new(Exp::Id(argument))), 3, source),
+                Instr::Copy(Loc::Id(RETURN), Exp::Bits(B64::new(0x13, 32)), source),
+                Instr::End,
+                Instr::Copy(Loc::Id(RETURN), Exp::Bits(B64::new(0x93, 32)), source),
+                Instr::End,
+            ];
         }
         let mut compressed_body = Vec::new();
         if matches!(mode, EncodingFixture::Compressed) {
@@ -4419,13 +4400,32 @@ mod tests {
                 Instr::Arbitrary,
             ]);
         }
+        let requested_payload = if matches!(mode, EncodingFixture::EntryError) {
+            use isla_lib::ir::Exp;
+            execute_body = vec![
+                execute_body[0].clone(),
+                Instr::Decl(bit, Ty::Bits(1), source),
+                Instr::PrimopBinary(
+                    Loc::Id(bit),
+                    isla_lib::primop::binary_primops::<B64>()["vector_access"],
+                    Exp::Bits(B64::new(0, 8)),
+                    Exp::I128(8),
+                    source,
+                ),
+                Instr::Call(Loc::Id(RETURN), false, retire, vec![Exp::Id(mstatus)], source),
+                Instr::End,
+            ];
+            Ty::Bool
+        } else {
+            Ty::Unit
+        };
         let mut defs = vec![
             Def::Register(mstatus, Ty::Bits(64), vec![]),
             Def::Union(
                 model_error,
                 vec![(internal, Ty::String), (reserved, Ty::String), (not_implemented, Ty::String)],
             ),
-            Def::Union(instruction, vec![(requested, Ty::Unit), (payload, Ty::Unit)]),
+            Def::Union(instruction, vec![(requested, requested_payload), (payload, Ty::Unit)]),
             Def::Union(result_type, vec![(retire, Ty::Bits(64)), (execute_as, Ty::Union(instruction))]),
             Def::Val(execute, vec![Ty::Union(instruction)], Ty::Union(result_type)),
             Def::Fn(execute, vec![argument], execute_body),
@@ -4481,7 +4481,6 @@ mod tests {
                     &shared.symtab,
                 )
                 .with_path_merging(true)
-                .with_region_global_state(true)
                 .with_region_loop_analysis(true);
         }
         let cache_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
@@ -4536,6 +4535,14 @@ mod tests {
             return;
         }
         let execution = execution.unwrap();
+        if matches!(mode, EncodingFixture::EntryError) {
+            assert!(matches!(execution.error, Some(ExecError::OutOfBounds("vector_access"))));
+            assert_eq!(execution.summary.errors, 2);
+            let signatures: HashSet<_> =
+                execution.diagnostics.iter().map(|diagnostic| diagnostic["path-signature"].as_u64().unwrap()).collect();
+            assert_eq!(signatures, HashSet::from([0xe220_a839_7b1d_cdaf, 0x910a_2dec_8902_5cc1]));
+            return;
+        }
         let data = batch_json(&execution);
         if matches!(mode, EncodingFixture::FilteredModelExceptionArm) {
             assert!(execution.error.is_none());
@@ -4686,6 +4693,11 @@ mod tests {
             let signatures = cases.iter().map(|case| case["path-signature"].as_u64().unwrap()).collect::<HashSet<_>>();
             assert_eq!(signatures.len(), cases.len(), "独立编码入口必须拥有不同路径签名");
         }
+    }
+
+    #[test]
+    fn shared_entry_counts_every_deterministic_execution_error() {
+        check_encoding_fixture(EncodingFixture::EntryError);
     }
 
     #[test]
@@ -5366,17 +5378,14 @@ mod tests {
     }
 
     #[test]
-    fn solve_execution_limits_enables_global_state_only_with_path_merging() {
+    fn solve_execution_limits_enables_loop_analysis_only_with_path_merging() {
         let symtab = Symtab::new();
-        assert!(!ExecutionLimits::default().with_path_merging(true).region_global_state);
-        assert!(solve_execution_limits(&symtab, None).region_global_state);
         assert!(!ExecutionLimits::default().with_path_merging(true).region_loop_analysis);
         assert!(solve_execution_limits(&symtab, None).region_loop_analysis);
         for enabled in [false, true] {
             let config =
                 toml::from_str::<ExecutionLimitsConfig>(&format!("[path_merge]\nenabled = {enabled}")).unwrap();
             let limits = solve_execution_limits(&symtab, Some(&config));
-            assert_eq!(limits.region_global_state, enabled);
             assert_eq!(limits.region_loop_analysis, enabled);
             assert_eq!(limits.path_merging, enabled);
         }

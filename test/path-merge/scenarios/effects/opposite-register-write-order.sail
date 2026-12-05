@@ -3,7 +3,7 @@
 // intent = "两臂写相同寄存器和值，写序相反；缺省按多重集合核对写入，后续只执行一次。"
 // inputs = { path_x = 1, path_a = 1, path_b = 1 }
 // registers = ["R", "S"]
-// expect_rejections = [{ reason = "StateEffect", count = 0 }]
+// expect_rejections = [{ reason = "HostIo", count = 0 }]
 // expected_outcomes = [
 //   { input = [0, 0, 0], values = { out_value = "#b00", R = "#b0", S = "#b0" }, accesses = [{ register = "R", operation = "write", data = "#b0" }, { register = "S", operation = "write", data = "#b0" }] },
 //   { input = [0, 0, 1], values = { out_value = "#b01", R = "#b0", S = "#b1" }, accesses = [{ register = "R", operation = "write", data = "#b0" }, { register = "S", operation = "write", data = "#b1" }] },

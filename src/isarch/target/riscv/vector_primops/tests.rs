@@ -537,7 +537,9 @@ fn isla_pack_vreg_packs_elements_little_endian_per_register() -> Result<(), Exec
 }
 
 use isla_lib::config::ISAConfig;
-use isla_lib::executor::{execute_ir_function_with_limits, ExecutionLimits, Run, TaskState};
+use isla_lib::executor::{
+    execute_ir_function_with_checkpoint_and_limits, execute_ir_function_with_limits, ExecutionLimits, Run, TaskState,
+};
 use isla_lib::ir::{
     Bindings, Def as IrDef, Exp as IrExp, IRTypeInfo, Instr, Loc, Name, Symtab, Ty as IrTy, UVal, RETURN,
 };
@@ -563,6 +565,13 @@ fn model_primitives() -> HashMap<String, Variadic<B64>> {
     vector_primops().map(|(name, definition)| (name, definition.implementation)).collect()
 }
 
+fn retry_test_config(symtab: &Symtab, type_info: &IRTypeInfo) -> ISAConfig<B64> {
+    let mut config =
+        ISAConfig::parse(include_str!("../../../../../test/linearize/base.toml"), None, symtab, type_info).unwrap();
+    config.model_primops.extend(vector_primops());
+    config
+}
+
 fn run_all_with_bindings(
     body: Vec<Instr<Name, B64>>,
     ret_ty: IrTy<Name>,
@@ -574,9 +583,7 @@ fn run_all_with_bindings(
     let entry = symtab.intern("zentry");
     let mut defs = vec![IrDef::Val(entry, vec![], ret_ty), IrDef::Fn(entry, vec![], body)];
     let type_info = IRTypeInfo::new(&defs);
-    let mut config =
-        ISAConfig::parse(include_str!("../../../../../test/linearize/base.toml"), None, &symtab, &type_info).unwrap();
-    config.model_primops.extend(vector_primops());
+    let config = retry_test_config(&symtab, &type_info);
     let arch = isla_lib::init::initialize_architecture(
         &mut defs,
         symtab,
@@ -768,45 +775,92 @@ fn read_vreg_length_after_merge() {
 
 #[test]
 fn mask_width_after_merge() {
-    for enabled in [false, true] {
-        let branch = test_name(310);
-        let data = test_name(311);
-        let length = test_name(312);
-        let mask = test_name(313);
-        let unary = primop::unary_primops::<B64>();
-        let variadic = model_primitives();
-        let results = run_all_with_bindings(
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let source = info();
+    let context = Context::new(Config::new());
+    let mut solver = Solver::new(&context);
+    let condition = solver.declare_const(Ty::Bool, source);
+    let checkpoint = isla_lib::smt::checkpoint(&mut solver);
+    let mut symtab = Symtab::new();
+    symtab.intern("zpc");
+    let entry = symtab.intern("zentry");
+    let branch = test_name(310);
+    let data = test_name(311);
+    let length = test_name(312);
+    let mask = test_name(313);
+    let unary = primop::unary_primops::<B64>();
+    let mut defs = vec![
+        IrDef::Val(entry, vec![IrTy::Bool], IrTy::AnyBits),
+        IrDef::Fn(
+            entry,
+            vec![branch],
             vec![
-                Instr::Decl(branch, IrTy::Bool, info()),
-                Instr::Decl(data, IrTy::Bits(8), info()),
-                Instr::Decl(length, IrTy::I128, info()),
-                Instr::Decl(mask, IrTy::AnyBits, info()),
-                Instr::Jump(IrExp::Id(branch), 7, info()),
-                Instr::Copy(Loc::Id(data), IrExp::Bits(B64::new(1, 8)), info()),
-                Instr::Goto(8),
-                Instr::Copy(Loc::Id(data), IrExp::Bits(B64::new(2, 8)), info()),
-                Instr::PrimopUnary(Loc::Id(length), unary["sail_unsigned"], IrExp::Id(data), info()),
+                Instr::Decl(data, IrTy::Bits(8), source),
+                Instr::Decl(length, IrTy::I128, source),
+                Instr::Decl(mask, IrTy::AnyBits, source),
+                Instr::Jump(IrExp::Id(branch), 6, source),
+                Instr::Copy(Loc::Id(data), IrExp::Bits(B64::new(1, 8)), source),
+                Instr::Goto(7),
+                Instr::Copy(Loc::Id(data), IrExp::Bits(B64::new(2, 8)), source),
+                Instr::PrimopUnary(Loc::Id(length), unary["sail_unsigned"], IrExp::Id(data), source),
                 Instr::PrimopVariadic(
                     Loc::Id(mask),
-                    variadic["isla_mask_from_low_bits"],
+                    model_primitives()["isla_mask_from_low_bits"],
                     vec![
                         IrExp::Id(length),
                         IrExp::Bits(B64::BIT_ZERO),
                         IrExp::Bits(B64::BIT_ZERO),
                         IrExp::Bits(B64::new(3, 8)),
                     ],
-                    info(),
+                    source,
                 ),
-                Instr::Copy(Loc::Id(RETURN), IrExp::Id(mask), info()),
+                Instr::Copy(Loc::Id(RETURN), IrExp::Id(mask), source),
                 Instr::End,
             ],
-            IrTy::AnyBits,
-            ExecutionLimits::default().with_path_merging(enabled),
-            HashMap::default(),
+        ),
+    ];
+    let type_info = IRTypeInfo::new(&defs);
+    let config = retry_test_config(&symtab, &type_info);
+    let arch = isla_lib::init::initialize_architecture(
+        &mut defs,
+        symtab,
+        type_info,
+        &config,
+        isla_lib::ir::AssertionMode::Optimistic,
+        false,
+    );
+    for enabled in [false, true] {
+        let coverage = Mutex::new(Vec::new());
+        execute_ir_function_with_checkpoint_and_limits(
+            "zentry",
+            &[Val::Symbolic(condition)],
+            &arch.shared_state,
+            &arch.regs,
+            &arch.lets,
+            &coverage,
+            &|_, _, result, _, mut solver, coverage| {
+                let Ok((Run::Finished(value), _)) = result else { panic!("掩码夹具须正常返回") };
+                let (direction, expected) = match primop::length(value.clone(), &mut solver, source).unwrap() {
+                    Val::I128(1) => (false, bits64(1, 1)),
+                    Val::I128(2) => (true, bits64(3, 2)),
+                    width => panic!("掩码位宽异常：{width:?}"),
+                };
+                // 证明返回值和位宽只对应预期的分支，并确认该分支可达。
+                assert_eq!(solver.check_sat(source), SmtResult::Sat);
+                let wrong_branch = Exp::Eq(Box::new(Exp::Var(condition)), Box::new(Exp::Bool(!direction)));
+                let actual = smt_value(&value, source).unwrap();
+                let wrong_mask = Exp::Neq(Box::new(actual), Box::new(expected));
+                let counterexample = Exp::Or(Box::new(wrong_branch), Box::new(wrong_mask));
+                assert_eq!(solver.check_sat_with(&counterexample, source), SmtResult::Unsat);
+                coverage.lock().unwrap().push(direction);
+            },
+            checkpoint.clone(),
+            None,
+            TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(enabled)),
         );
-        assert_eq!(results.len(), 2);
-        assert!(results.contains(&Val::Bits(B64::new(1, 1))));
-        assert!(results.contains(&Val::Bits(B64::new(3, 2))));
+        let mut coverage = coverage.into_inner().unwrap();
+        coverage.sort_unstable();
+        assert_eq!(coverage, [false, true]);
     }
 }
 
