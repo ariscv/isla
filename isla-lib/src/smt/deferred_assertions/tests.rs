@@ -727,7 +727,7 @@ fn exit_obligations_simplify_one_shared_disjunction() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let info = SourceLoc::unknown();
-    for counterexample in [false, true] {
+    for (counterexample, simplifications) in [(false, 0), (true, 1)] {
         let mut solver = Solver::<B64>::new(&ctx);
         let inputs: Vec<_> = (0..160).map(|_| solver.declare_const(Ty::Bool, info)).collect();
         let common = inputs.iter().map(|sym| Exp::Var(*sym)).reduce(|a, b| Exp::And(Box::new(a), Box::new(b))).unwrap();
@@ -750,18 +750,18 @@ fn exit_obligations_simplify_one_shared_disjunction() {
             assert_eq!(expected, if counterexample { Sat } else { Unsat });
             let before = AST_SIMPLIFY_CALLS.get();
             assert_eq!(solver.check_deferred_assertions(info), Some(expected));
-            assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 1);
+            assert_eq!(AST_SIMPLIFY_CALLS.get() - before, simplifications);
             solver.rollback_transaction(tx);
         });
     }
 }
 
 #[test]
-fn large_exit_obligations_use_bounded_disjunctions_and_check_the_last_batch() {
+fn large_exit_obligations_check_the_last_batch() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let info = SourceLoc::unknown();
-    for counterexample in [false, true] {
+    for (counterexample, queries) in [(false, 0), (true, 1)] {
         let mut solver = Solver::<B64>::new(&ctx);
         let input = solver.declare_const(Ty::Bool, info);
         solver.with_deferred_region_queries(|solver| {
@@ -771,9 +771,9 @@ fn large_exit_obligations_use_bounded_disjunctions_and_check_the_last_batch() {
                 solver.defer_assertion(Exp::Var(input), info);
             }
             solver.defer_assertion(Exp::Bool(!counterexample), info);
-            let before = AST_SIMPLIFY_CALLS.get();
+            let before = z3_timeout::test_query_count();
             assert_eq!(solver.check_deferred_assertions(info), Some(if counterexample { Sat } else { Unsat }));
-            assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 3, "应逐批认证并覆盖末尾义务");
+            assert_eq!(z3_timeout::test_query_count() - before, queries, "末批的真实反例必须进入认证");
             solver.rollback_transaction(root);
         });
     }
@@ -833,7 +833,9 @@ fn exit_obligations_refute_guarded_choice_and_keep_a_real_violation() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let info = SourceLoc::unknown();
-    for (entry_assertions, retained_safe, retained_unsafe) in [(0, 0, 1), (131_072, 1, 2)] {
+    for (entry_assertions, retained_safe, retained_unsafe, proofs_safe, proofs_unsafe, native_safe) in
+        [(0, 0, 1, 1, 3, 0), (131_068, 0, 2, 1, 0, 0), (131_072, 1, 2, 0, 0, 1)]
+    {
         let mut solver = Solver::<B64>::new(&ctx);
         let selector = solver.declare_const(Ty::Bool, info);
         let value = solver.declare_const(Ty::Bool, info);
@@ -852,8 +854,12 @@ fn exit_obligations_refute_guarded_choice_and_keep_a_real_violation() {
             solver
                 .start_transaction_with_guard(Some(Exp::And(Box::new(Exp::Var(selector)), Box::new(Exp::Var(value)))));
             solver.defer_assertion(condition.clone(), info);
+            TEST_OBLIGATION_PROOFS.set(0);
+            let native = z3_timeout::test_query_count();
             assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
             assert_eq!(TEST_RETAINED_OBLIGATIONS.get(), retained_safe);
+            assert_eq!(TEST_OBLIGATION_PROOFS.get(), proofs_safe);
+            assert_eq!(z3_timeout::test_query_count() - native, native_safe);
             solver.commit_transaction();
 
             let right = solver.start_transaction_with_guard(Some(Exp::And(
@@ -861,10 +867,127 @@ fn exit_obligations_refute_guarded_choice_and_keep_a_real_violation() {
                 Box::new(Exp::Not(Box::new(Exp::Var(value)))),
             )));
             solver.defer_assertion(condition, info);
+            TEST_OBLIGATION_PROOFS.set(0);
+            let native = z3_timeout::test_query_count();
             assert_eq!(solver.check_deferred_assertions(info), Some(Sat));
             assert_eq!(TEST_RETAINED_OBLIGATIONS.get(), retained_unsafe);
+            assert_eq!(TEST_OBLIGATION_PROOFS.get(), proofs_unsafe);
+            assert_eq!(z3_timeout::test_query_count() - native, 1);
             solver.rollback_transaction(right);
             solver.rollback_transaction(root);
         });
     }
+}
+
+#[test]
+fn exit_obligation_group_retains_each_suffix_under_the_shared_prefix() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let terms: Vec<_> = (0..7)
+        .map(|_| {
+            let sym = solver.declare_const(Ty::Bool, info);
+            solver.translate_exp(&Exp::Var(sym))
+        })
+        .collect();
+    let [first, second, left, right, reach_a, reach_b, reach_c] = terms.as_slice() else { unreachable!() };
+    let common = first.mk_and(second);
+    let roots = [common.mk_and(reach_a), common.mk_and(left).mk_and(reach_b), common.mk_and(right).mk_and(reach_c)];
+    let target = obligation_target(&ctx, &roots, &[0, 1, 2]);
+    assert!(target.rewrite_kind(DeclKind::AND));
+    let [prefix, choices]: [Ast; 2] = target.rewrite_args().try_into().ok().unwrap();
+    assert_eq!(prefix.z3_ast, common.z3_ast);
+    assert!(choices.rewrite_kind(DeclKind::OR));
+    let actual: Vec<_> = choices.rewrite_args().iter().map(|term| term.z3_ast).collect();
+    assert_eq!(actual, [reach_a.z3_ast, reach_b.mk_and(left).z3_ast, reach_c.mk_and(right).z3_ast]);
+}
+
+#[test]
+fn exit_obligations_check_groups_until_an_earlier_violation_is_sat() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    for (tail_obligations, retained, proofs, queries) in [(30, 47, 78, 1), (31, 48, 80, 2)] {
+        let mut solver = Solver::<B64>::new(&ctx);
+        let first: Vec<_> = (0..16)
+            .map(|_| {
+                let guard = solver.declare_const(Ty::Bool, info);
+                let required = solver.declare_const(Ty::Bool, info);
+                solver.assert(Exp::Var(required));
+                (guard, required)
+            })
+            .collect();
+        let last: Vec<_> = (0..tail_obligations)
+            .map(|_| {
+                let required = solver.declare_const(Ty::Bool, info);
+                solver.assert(Exp::Var(required));
+                required
+            })
+            .collect();
+        let select = solver.declare_const(Ty::Bool, info);
+        let value = solver.declare_const(Ty::Bool, info);
+        let earlier = solver.declare_const(Ty::Bool, info);
+        let last_guard = solver.declare_const(Ty::Bool, info);
+        let alternatives: Vec<_> = (0..2).map(|_| solver.declare_const(Ty::Bool, info)).collect();
+        solver.with_deferred_region_queries(|solver| {
+            let root = solver.start_transaction();
+            for (guard, required) in first {
+                solver.start_transaction_with_guard(Some(Exp::Var(guard)));
+                solver.defer_assertion(Exp::Var(required), info);
+                solver.commit_transaction();
+            }
+
+            solver.start_transaction_with_guard(Some(Exp::And(Box::new(Exp::Var(select)), Box::new(Exp::Var(value)))));
+            solver.defer_assertion(Exp::Var(earlier), info);
+            for alternative in alternatives {
+                solver.defer_assertion(
+                    Exp::Ite(Box::new(Exp::Var(select)), Box::new(Exp::Var(value)), Box::new(Exp::Var(alternative))),
+                    info,
+                );
+            }
+            solver.commit_transaction();
+            solver.start_transaction_with_guard(Some(Exp::Var(last_guard)));
+            for required in last {
+                solver.defer_assertion(Exp::Var(required), info);
+            }
+            solver.commit_transaction();
+
+            TEST_OBLIGATION_PROOFS.set(0);
+            let before = z3_timeout::test_query_count();
+            assert_eq!(solver.check_deferred_assertions(info), Some(Sat));
+            assert_eq!(z3_timeout::test_query_count() - before, queries);
+            assert_eq!(TEST_RETAINED_OBLIGATIONS.get(), retained);
+            assert_eq!(TEST_OBLIGATION_PROOFS.get(), proofs);
+            solver.rollback_transaction(root);
+        });
+    }
+}
+
+#[test]
+fn exit_obligations_refute_same_guard_in_one_proof() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let select = solver.declare_const(Ty::Bool, info);
+    let value = solver.declare_const(Ty::Bool, info);
+    let alternatives: Vec<_> = (0..3).map(|_| solver.declare_const(Ty::Bool, info)).collect();
+    solver.with_deferred_region_queries(|solver| {
+        let root =
+            solver.start_transaction_with_guard(Some(Exp::And(Box::new(Exp::Var(select)), Box::new(Exp::Var(value)))));
+        for alternative in alternatives {
+            solver.defer_assertion(
+                Exp::Ite(Box::new(Exp::Var(select)), Box::new(Exp::Var(value)), Box::new(Exp::Var(alternative))),
+                info,
+            );
+        }
+        TEST_OBLIGATION_PROOFS.set(0);
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
+        assert_eq!(z3_timeout::test_query_count() - before, 0);
+        assert_eq!(TEST_RETAINED_OBLIGATIONS.get(), 0);
+        assert_eq!(TEST_OBLIGATION_PROOFS.get(), 1);
+        solver.rollback_transaction(root);
+    });
 }

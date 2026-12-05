@@ -6,7 +6,13 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 thread_local! {
     static TEST_RETAINED_OBLIGATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_OBLIGATION_PROOFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_MANDATORY_QUERY_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn count_test_obligation_proof() {
+    TEST_OBLIGATION_PROOFS.set(TEST_OBLIGATION_PROOFS.get() + 1);
 }
 
 #[cfg(test)]
@@ -145,6 +151,55 @@ pub(super) struct DeferredObligation {
 
 const OBLIGATIONS_PER_QUERY: usize = 512;
 const OBLIGATION_PROOF_MAX_REPLAY_EVENTS: usize = 128 * 1024;
+const NATIVE_GROUP_WIDTH: usize = 16;
+
+fn obligation_and_pair<'ctx>(term: &Ast<'ctx>) -> Option<[Ast<'ctx>; 2]> {
+    term.rewrite_kind(DeclKind::AND).then(|| term.rewrite_args())?.try_into().ok()
+}
+
+// 前提从锚点向左折叠。仅提取组内每项共同引用的合取子链，
+// 将每项自己的后缀仍与本项的到达守卫和违例相合取。
+fn shared_obligation_prefix<'ctx>(roots: &[Ast<'ctx>], indices: &[usize]) -> Option<(Ast<'ctx>, Vec<Ast<'ctx>>)> {
+    let mut uses = HashMap::<_, usize>::new();
+    let mut histories = Vec::with_capacity(indices.len());
+    for &index in indices {
+        let [mut prefix, reach] = obligation_and_pair(&roots[index])?;
+        let mut history = Vec::new();
+        while let Some([earlier, fact]) = obligation_and_pair(&prefix) {
+            *uses.entry(prefix.z3_ast).or_default() += 1;
+            history.push((prefix, fact));
+            prefix = earlier;
+        }
+        histories.push((history, reach));
+    }
+    let (common, _) = histories[0].0.iter().find(|(prefix, _)| uses[&prefix.z3_ast] == histories.len())?;
+    let common = common.clone();
+    let alternatives = histories
+        .into_iter()
+        .map(|(history, reach)| {
+            history
+                .into_iter()
+                .take_while(|(prefix, _)| prefix.z3_ast != common.z3_ast)
+                .fold(reach, |remaining, (_, fact)| remaining.mk_and(&fact))
+        })
+        .collect();
+    Some((common, alternatives))
+}
+
+fn obligation_target<'ctx>(ctx: &'ctx Context, roots: &[Ast<'ctx>], indices: &[usize]) -> Ast<'ctx> {
+    let factored =
+        (2..=NATIVE_GROUP_WIDTH).contains(&indices.len()).then(|| shared_obligation_prefix(roots, indices)).flatten();
+    let args: Vec<_> = match &factored {
+        Some((_, alternatives)) => alternatives.iter().map(|alternative| alternative.z3_ast).collect(),
+        None => indices.iter().map(|&index| roots[index].z3_ast).collect(),
+    };
+    let disjunction =
+        unsafe { witness_shadow::owned_ast(ctx, Z3_mk_or(ctx.z3_ctx, args.len().try_into().unwrap(), args.as_ptr())) };
+    match factored {
+        Some((common, _)) => common.mk_and(&disjunction),
+        None => disjunction,
+    }
+}
 
 impl DeferredArmAssertions {
     pub(crate) fn remap_symbols(&mut self, remap: &SymRemap) {
@@ -589,65 +644,117 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
     }
 
-    // 各根由同一 verifier 的绑定保活。读取当前 AST 保留共享子图，
-    // 只在公共查询入口化简整个析取；原表达式仍用于切片与诊断。
-    fn check_obligation_disjunction(
+    // 同一切片重放一次。只用局部到达条件分组和反证，原生组始终使用
+    // 各自完整的冻结根。一个组的约束不能成为另一个组的前提。
+    fn check_obligation_groups(
         &mut self,
         obligations: &[DeferredObligation],
-        bad: &Exp<Sym>,
         prove_local_reach: bool,
         info: SourceLoc,
     ) -> SmtResult {
         let roots: Vec<_> = obligations.iter().map(|item| self.decls[&item.bad].current_ast()).collect();
-        // 冻结根为“此前前提 ∧ (到达守卫 ∧ 违例)”。若前提或守卫已经合取
-        // 违例的否定，整项恒假。只沿 AND 展开，不能越过析取、选择式或其它守卫。
-        let and_pair = |term: &Ast<'ctx>| -> Option<[Ast<'ctx>; 2]> {
-            term.rewrite_kind(DeclKind::AND).then(|| term.rewrite_args())?.try_into().ok()
-        };
-        let mut args = Vec::with_capacity(roots.len());
-        'obligation: for root in &roots {
-            let enclosing = and_pair(root);
-            // 单独反证“到达守卫 ∧ 违例”，省去长冻结前缀参与结构传播。
-            // 未证伪的根仍以完整的冻结前提参加认证。
-            if prove_local_reach
-                && enclosing.as_ref().is_some_and(|[_, reach]| arm_error_proof::proves_dead(reach, &[]))
-            {
-                continue;
+        let mut groups = Vec::<(Option<Ast<'ctx>>, Vec<usize>)>::new();
+        if prove_local_reach {
+            let local_reach: Vec<_> =
+                roots.iter().map(|root| obligation_and_pair(root).map(|[_, reach]| reach)).collect();
+            let mut frequencies = HashMap::<_, usize>::new();
+            let dependencies: Vec<_> = local_reach
+                .iter()
+                .map(|reach| {
+                    let [guard, violation] = obligation_and_pair(reach.as_ref()?)?;
+                    *frequencies.entry((false, guard.z3_ast)).or_default() += 1;
+                    *frequencies.entry((true, violation.z3_ast)).or_default() += 1;
+                    Some([guard, violation])
+                })
+                .collect();
+            let mut group_indices = HashMap::new();
+            let mut reach_terms = Vec::with_capacity(roots.len());
+            for (index, (pair, reach)) in dependencies.into_iter().zip(local_reach).enumerate() {
+                // 优先共享出现较多的守卫或违例，同频时按守卫分组。
+                let (key, common, term) = if let Some([guard, violation]) = pair {
+                    let guard_key = (false, guard.z3_ast);
+                    let violation_key = (true, violation.z3_ast);
+                    if frequencies[&guard_key] >= frequencies[&violation_key] {
+                        (Some(guard_key), Some(guard), Some(violation))
+                    } else {
+                        (Some(violation_key), Some(violation), Some(guard))
+                    }
+                } else {
+                    (None, None, reach)
+                };
+                reach_terms.push(term);
+                let group = *group_indices.entry(key).or_insert_with(|| {
+                    groups.push((common, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[group].1.push(index);
             }
-            let parts = enclosing.and_then(|[prior, reach]| {
-                let [guard, violation] = and_pair(&reach)?;
-                violation.rewrite_kind(DeclKind::NOT).then(|| (prior, guard, violation.rewrite_args().pop().unwrap()))
-            });
-            if let Some((prior, guard, wanted)) = parts {
-                let mut pending = vec![prior, guard];
-                let mut seen = HashSet::new();
-                while let Some(term) = pending.pop() {
-                    if term.z3_ast == wanted.z3_ast {
-                        continue 'obligation;
-                    }
-                    if crate::executor::program_control::stopping() {
-                        return Error(SmtError::ProgramStopped);
-                    }
-                    if seen.insert(term.z3_ast) && term.rewrite_kind(DeclKind::AND) {
-                        pending.extend(term.rewrite_args());
+            arm_error_proof::retain_reachable(self.ctx, &reach_terms, &mut groups);
+        } else {
+            groups.push((None, (0..roots.len()).collect()));
+        }
+
+        for (_, group) in &mut groups {
+            let mut retained = 0;
+            'obligation: for offset in 0..group.len() {
+                let index = group[offset];
+                let parts = obligation_and_pair(&roots[index]).and_then(|[prior, reach]| {
+                    let [guard, violation] = obligation_and_pair(&reach)?;
+                    violation
+                        .rewrite_kind(DeclKind::NOT)
+                        .then(|| (prior, guard, violation.rewrite_args().pop().unwrap()))
+                });
+                // 只沿 AND 展开。前提或守卫本身要求 wanted，才可删除 not(wanted)。
+                if let Some((prior, guard, wanted)) = parts {
+                    let mut pending = vec![prior, guard];
+                    let mut seen = HashSet::new();
+                    while let Some(term) = pending.pop() {
+                        if term.z3_ast == wanted.z3_ast {
+                            continue 'obligation;
+                        }
+                        if crate::executor::program_control::stopping() {
+                            return Error(SmtError::ProgramStopped);
+                        }
+                        if seen.insert(term.z3_ast) && term.rewrite_kind(DeclKind::AND) {
+                            pending.extend(term.rewrite_args());
+                        }
                     }
                 }
+                group[retained] = index;
+                retained += 1;
             }
-            args.push(root.z3_ast);
+            group.truncate(retained);
         }
         #[cfg(test)]
-        TEST_RETAINED_OBLIGATIONS.set(args.len());
-        let target = if args.is_empty() {
-            Ast::mk_bool(self.ctx, false)
+        TEST_RETAINED_OBLIGATIONS.set(groups.iter().map(|(_, group)| group.len()).sum());
+
+        let mut order: Vec<_> = groups.into_iter().flat_map(|(_, group)| group).collect();
+        // 相邻冻结点更可能沿用同一条前序合取子链。
+        order.sort_unstable();
+        // 短批次共用一次原生检查。至少能填满三组时才分摊宽前提的求解开销。
+        // 大切片和含省略事实的完整重放沿用既有批次边界。
+        let width = if prove_local_reach && order.len() >= 3 * NATIVE_GROUP_WIDTH {
+            NATIVE_GROUP_WIDTH
         } else {
-            unsafe {
-                witness_shadow::owned_ast(
-                    self.ctx,
-                    Z3_mk_or(self.ctx.z3_ctx, args.len().try_into().expect("出口义务过多"), args.as_ptr()),
-                )
-            }
+            OBLIGATIONS_PER_QUERY
         };
-        self.check_sat_with_target(bad, info, query::QueryPurpose::General, Some(target))
+        for chunk in order.chunks(width) {
+            let target = obligation_target(self.ctx, &roots, chunk);
+            let bad = chunk
+                .iter()
+                .map(|&index| Exp::Var(obligations[index].bad))
+                .fold(Exp::Bool(false), |a, b| Exp::Or(Box::new(a), Box::new(b)));
+            let purpose = if order.len() > width {
+                query::QueryPurpose::ExitObligationGroup
+            } else {
+                query::QueryPurpose::General
+            };
+            let result = self.check_sat_with_target(&bad, info, purpose, Some(target));
+            if result != Unsat {
+                return result;
+            }
+        }
+        Unsat
     }
 
     pub(crate) fn check_deferred_assertions(&mut self, info: SourceLoc) -> Option<SmtResult> {
@@ -763,7 +870,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let mut verifier = Solver::<B>::from_arm_checkpoint(self.ctx, slice);
             let replay_seconds = replay_started.elapsed().as_secs_f64();
             let check_started = Instant::now();
-            let result = verifier.check_obligation_disjunction(obligations, &bad, prove_local_reach, info);
+            let result = verifier.check_obligation_groups(obligations, prove_local_reach, info);
             (result, replay_seconds, check_started.elapsed().as_secs_f64())
         };
         // 弱化后的公式不可满足已足以证伪。若可满足，还需确认被略去的类型域
@@ -774,7 +881,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let mut full = Solver::<B>::from_arm_checkpoint(self.ctx, point.clone());
             replay_seconds += replay_started.elapsed().as_secs_f64();
             let check_started = Instant::now();
-            result = full.check_obligation_disjunction(obligations, &bad, false, info);
+            result = full.check_obligation_groups(obligations, false, info);
             check_seconds += check_started.elapsed().as_secs_f64();
         }
         // 大型冻结求解器已销毁。此处归还空闲页不会阻塞程序限时的轮询线程。

@@ -4327,6 +4327,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             query::QueryPurpose::General
             | query::QueryPurpose::EntryBranchFeasibility
             | query::QueryPurpose::PrefixGroupFeasibility => "general",
+            query::QueryPurpose::ExitObligationGroup => "exit_obligations",
             query::QueryPurpose::RangeProof => "range_proof",
             query::QueryPurpose::BooleanProof => "boolean_proof",
             query::QueryPurpose::BranchFeasibility => "branch_feasibility",
@@ -4376,6 +4377,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 先做无上下文的等价化简，恒假目标不必反复求解整个路径。
         // 恒真目标仍检查当前断言集，不能把不可满足的路径当作 Sat。
         let translation = WorkTimer::start(WorkKind::TargetTranslate);
+        let group_target =
+            matches!(purpose, query::QueryPurpose::ExitObligationGroup).then(|| target.as_ref().unwrap().clone());
         let mut ast = target.unwrap_or_else(|| self.translate_exp(exp));
         if !ast.simplify() {
             return SmtResult::Error(SmtError::ProgramStopped);
@@ -4507,6 +4510,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let slow_query = self.slow_query_begin(query.z3_solver);
         let resource_budget = query.resource_budget(proof_limit);
         let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSatAssuming);
+        let selection = group_target
+            .as_ref()
+            .filter(|_| !query.assumptions(&assumptions).is_empty())
+            .map(|group| query.select_obligation_group(group));
+        if let Some(selection) = &selection {
+            assumptions.pop().unwrap();
+            assumptions.extend(selection.iter().map(|term| term.z3_ast));
+        }
         let check_started = Instant::now();
         let native = timeout_Z3_solver_check_assumptions(
             self.ctx.z3_ctx,
