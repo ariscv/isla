@@ -20,136 +20,43 @@ fn scalar(ty: &Ty<Name>) -> bool {
     matches!(ty, Ty::I64 | Ty::I128 | Ty::Bits(_) | Ty::AnyBits)
 }
 
-struct Flow<'a, B> {
-    definitions: HashMap<Name, Option<&'a Instr<Name, B>>>,
-    indices: Vec<(&'a Exp<Name>, usize)>,
+fn returned_inputs(summaries: &HashMap<Name, IndexParameters>, callee: Name) -> &[usize] {
+    summaries.get(&callee).map_or(&[], |summary| summary.returned.as_slice())
 }
 
-impl<'a, B: BV> Flow<'a, B> {
-    fn new(
-        instrs: impl Iterator<Item = &'a Instr<Name, B>>,
-        summaries: &HashMap<Name, IndexParameters>,
-        banks: &HashMap<Name, usize>,
-        shared: &SharedState<B>,
-    ) -> Self {
-        let mut flow = Self { definitions: HashMap::new(), indices: Vec::new() };
-        for instr in instrs {
-            if let Instr::Call(_, false, callee, args, _) = instr {
-                if matches!(*callee, READ_REGISTER_FROM_VECTOR | WRITE_REGISTER_FROM_VECTOR) {
-                    if let Some(Exp::Id(bank)) = args.last() {
-                        if let Some(&count) = banks.get(bank).or_else(|| shared.register_banks.get(bank)) {
-                            flow.indices.push((&args[0], count));
-                        }
-                    }
-                } else if let Some(summary) = summaries.get(callee) {
-                    flow.indices.extend(summary.indices.iter().map(|&(position, count)| (&args[position], count)));
-                }
-            }
-            // 多次赋值的槽可能在不同轮或不同分支中含有不同值，不能作为透明的转发。
-            if !matches!(instr, Instr::Decl(..)) {
-                if let Some((name, _)) = destination(instr) {
-                    if shared.registers.contains_key(&name) {
-                        continue;
-                    }
-                    flow.definitions.entry(name).and_modify(|source| *source = None).or_insert(Some(instr));
-                }
-            }
-        }
-        flow
-    }
-
-    fn inputs(
-        &self,
-        root: &Exp<Name>,
-        summaries: &HashMap<Name, IndexParameters>,
-        primitives: &Primitives<B>,
-    ) -> BTreeSet<Name> {
-        let mut result = BTreeSet::new();
-        let mut seen = HashSet::new();
-        let mut pending = vec![root];
-        while let Some(exp) = pending.pop() {
-            match exp {
-                Exp::Call(op, args)
-                    if matches!(
-                        op,
-                        Op::Add
-                            | Op::Sub
-                            | Op::Bvadd
-                            | Op::Bvsub
-                            | Op::Bvmul
-                            | Op::Unsigned(_)
-                            | Op::Signed(_)
-                            | Op::ZeroExtend(_)
-                            | Op::Bvand
-                            | Op::Bvor
-                            | Op::Concat
-                    ) =>
-                {
-                    pending.extend(args);
-                }
-                Exp::Id(name) if seen.insert(*name) => match self.definitions.get(name) {
-                    None => {
-                        result.insert(*name);
-                    }
-                    Some(Some(Instr::Copy(Loc::Id(_), exp @ Exp::Call(Op::Add, args), _)))
-                        if args.iter().any(|arg| matches!(arg, Exp::Id(input) if input == name)) =>
-                    {
-                        // 逐轮自增的槽也依赖入口值。加数仍参与下标来源分析。
-                        result.insert(*name);
-                        pending.push(exp);
-                    }
-                    Some(Some(Instr::Init(_, _, exp, _) | Instr::Copy(Loc::Id(_), exp, _))) => pending.push(exp),
-                    Some(Some(Instr::PrimopUnary(Loc::Id(_), f, arg, _)))
-                        if ["%i64->%i", "%i->%i64", "sail_unsigned", "sail_signed", "neg_int"]
-                            .iter()
-                            .any(|key| std::ptr::fn_addr_eq(*f, primitives.unary[*key])) =>
-                    {
-                        pending.push(arg)
-                    }
-                    Some(Some(Instr::PrimopBinary(Loc::Id(_), f, a, b, _)))
-                        if [
-                            "add_int",
-                            "sub_int",
-                            "mult_int",
-                            "tdiv_int",
-                            "tmod_int",
-                            "add_bits",
-                            "sub_bits",
-                            "add_bits_int",
-                            "sub_bits_int",
-                            "and_bits",
-                        ]
-                        .iter()
-                        .any(|key| std::ptr::fn_addr_eq(*f, primitives.binary[*key])) =>
-                    {
-                        pending.extend([a, b])
-                    }
-                    Some(Some(Instr::Call(Loc::Id(_), false, callee, args, _))) => {
-                        if let Some(summary) = summaries.get(callee) {
-                            pending.extend(summary.returned.iter().map(|position| &args[*position]));
-                        }
-                    }
-                    _ => (),
-                },
-                _ => (),
+fn index_inputs<B: BV>(
+    slice: &Slice<B>,
+    sites: impl Iterator<Item = usize>,
+    summaries: &HashMap<Name, IndexParameters>,
+    banks: &HashMap<Name, usize>,
+    shared: &SharedState<B>,
+) -> BTreeMap<Name, usize> {
+    let mut inputs = BTreeMap::<Name, usize>::new();
+    for pc in sites {
+        let Instr::Call(_, false, callee, args, _) = &slice.ir[pc] else { continue };
+        let direct;
+        let positions = if matches!(*callee, READ_REGISTER_FROM_VECTOR | WRITE_REGISTER_FROM_VECTOR) {
+            let Some(Exp::Id(bank)) = args.last() else { continue };
+            let Some(&count) = banks.get(bank).or_else(|| shared.register_banks.get(bank)) else { continue };
+            direct = [(0, count)];
+            &direct[..]
+        } else if let Some(summary) = summaries.get(callee) {
+            &summary.indices
+        } else {
+            continue;
+        };
+        for &(position, count) in positions {
+            for input in slice.inputs(
+                pc,
+                &args[position],
+                |callee| returned_inputs(summaries, callee),
+                |name| shared.registers.contains_key(&name),
+            ) {
+                inputs.entry(input).and_modify(|size| *size = (*size).max(count)).or_insert(count);
             }
         }
-        result
     }
-
-    fn index_inputs(
-        &self,
-        summaries: &HashMap<Name, IndexParameters>,
-        primitives: &Primitives<B>,
-    ) -> BTreeMap<Name, usize> {
-        let mut inputs = BTreeMap::<Name, usize>::new();
-        for (arg, count) in &self.indices {
-            for input in self.inputs(arg, summaries, primitives) {
-                inputs.entry(input).and_modify(|size| *size = (*size).max(*count)).or_insert(*count);
-            }
-        }
-        inputs
-    }
+    inputs
 }
 
 fn local_banks<B>(params: &[(Name, &Ty<Name>)], body: &[Instr<Name, B>]) -> HashMap<Name, usize> {
@@ -192,10 +99,26 @@ fn parameters<B: BV>(shared: &SharedState<B>, primitives: &Primitives<B>) -> Has
                 continue;
             }
             let banks = local_banks(params, body);
-            let flow = Flow::new(body.iter(), &summaries, &banks, shared);
-            let returns =
-                if scalar(ret) { flow.inputs(&Exp::Id(RETURN), &summaries, primitives) } else { BTreeSet::new() };
-            let inputs = flow.index_inputs(&summaries, primitives);
+            // 回溯此函数的定义只需要控制流图及通过地址逃逸的槽。
+            let cfg = RegionCfg::new(body, RegionOptions::default());
+            let address_taken = address_taken(body);
+            let mut returns = BTreeSet::new();
+            let slice = Slice::new(body, &cfg, primitives, &address_taken);
+            let reachable = cfg.reachable_instructions();
+            if scalar(ret) {
+                for &pc in &reachable {
+                    if matches!(body.get(pc), Some(Instr::End)) {
+                        returns.extend(slice.inputs(
+                            pc,
+                            &Exp::Id(RETURN),
+                            |callee| returned_inputs(&summaries, callee),
+                            |name| shared.registers.contains_key(&name),
+                        ));
+                    }
+                }
+            }
+            let inputs =
+                index_inputs(&slice, reachable.into_iter().filter(|&pc| pc < body.len()), &summaries, &banks, shared);
             let mut summary = IndexParameters::default();
             for (position, (name, _)) in params.iter().enumerate().filter(|(_, (_, ty))| scalar(ty)) {
                 if returns.contains(name) {
@@ -233,8 +156,7 @@ impl<B: BV> FunctionRegions<B> {
         // 顶层 let 和寄存器初始化器没有函数签名，局部类型仍由 Decl / Init 提供。
         let params = shared.functions.get(&function).map_or(&[][..], |(params, _, _)| params.as_slice());
         let banks = local_banks(params, &self.instrs);
-        let flow = Flow::new(instrs, summaries, &banks, shared);
-        flow.index_inputs(summaries, slice.primitives)
+        index_inputs(slice, slice.members.iter().copied(), summaries, &banks, shared)
             .into_iter()
             .filter_map(|(name, count)| {
                 if slice.address_taken.contains(&name) || shared.registers.contains_key(&name) {

@@ -203,6 +203,175 @@ pub(super) fn equivalent_scalar_paths_for_inputs(
     );
     assert!(solver.check_sat_with(&Not(Box::new(a)), info()).is_unsat().unwrap());
 }
+
+#[test]
+fn finite_controls_match_unfolding_through_aliases_and_register_selection() {
+    use crate::primop_util::smt_i64;
+    let mut shared = empty_shared_state();
+    let [counter, bound, base, staged, condition, next, sum, value, bank, start, end, selector] =
+        std::array::from_fn(|i| test_name(2600 + i as u32));
+    let registers = [shared.symtab.intern("zbank_first"), shared.symtab.intern("zbank_second")];
+    for register in registers {
+        shared.registers.insert(register, Ty::I128);
+    }
+    let op = |op, a, b| Exp::Call(op, vec![a, b]);
+    let copy = |name, exp| Instr::Copy(Loc::Id(name), exp, info());
+    let program = vec![
+        Instr::Decl(staged, Ty::Bits(1), info()),
+        Instr::Decl(condition, Ty::Bool, info()),
+        Instr::Decl(next, Ty::I64, info()),
+        Instr::Decl(value, Ty::I128, info()),
+        Instr::Init(counter, Ty::I64, Exp::Id(start), info()),
+        Instr::Init(bound, Ty::I64, Exp::Id(end), info()),
+        Instr::Init(base, Ty::Bits(1), Exp::Id(selector), info()),
+        Instr::Init(sum, Ty::I128, Exp::I128(0), info()),
+        copy(condition, op(Op::Lteq, Exp::Id(bound), Exp::Id(counter))),
+        Instr::Jump(Exp::Id(condition), 11, info()),
+        Instr::Goto(20),
+        Instr::Jump(input(1), 14, info()),
+        copy(staged, Exp::Id(base)),
+        Instr::Goto(15),
+        copy(staged, op(Op::Bvxor, Exp::Id(base), Exp::Bits(B64::new(1, 1)))),
+        Instr::Call(Loc::Id(value), false, READ_REGISTER_FROM_VECTOR, vec![Exp::Id(staged), Exp::Id(bank)], info()),
+        Instr::PrimopBinary(Loc::Id(sum), primop::binary_primops()["add_int"], Exp::Id(sum), Exp::Id(value), info()),
+        copy(next, op(Op::Sub, Exp::Id(counter), Exp::I64(2))),
+        copy(counter, Exp::Id(next)),
+        Instr::Goto(8),
+        copy(RETURN, Exp::Id(sum)),
+        Instr::End,
+    ];
+    // 寄存器组由初始化器通过已有全局引用向量提供。
+    shared.register_banks.insert(bank, 2);
+    let execute = |merge| {
+        let mut limits = ExecutionLimits::default()
+            .with_path_merging(merge)
+            .with_region_loop_analysis(merge)
+            .with_region_global_state(true);
+        limits.merge_concrete_values = merge;
+        segment_paths_with_solver(
+            program.clone(),
+            &shared,
+            2,
+            limits,
+            100,
+            crate::memory::Memory::new(),
+            |frame, solver| {
+                use smtlib::Exp::*;
+                for (slot, input, a, b) in [
+                    (start, 0, smt_i64(5), smt_i64(7)),
+                    (end, 1, smt_i64(0), smt_i64(2)),
+                    (selector, 0, Bits64(B64::new(0, 1)), Bits64(B64::new(1, 1))),
+                ] {
+                    let UVal::Init(Val::Symbolic(flag)) = frame.vars()[&test_name(900 + input)] else { unreachable!() };
+                    let value = solver.define_const(Ite(Box::new(Var(flag)), Box::new(a), Box::new(b)), info());
+                    frame.vars_mut().insert(slot, UVal::Init(Val::Symbolic(value)));
+                }
+                frame.lets_mut().insert(bank, UVal::Init(Val::Vector(registers.into_iter().map(Val::Ref).collect())));
+                for (register, value) in registers.into_iter().zip([7, 11]) {
+                    frame.regs_mut().assign(register, Val::I128(value), &shared);
+                }
+            },
+            |_, _| {},
+        )
+    };
+    equivalent_scalar_paths(&execute(false), &execute(true), 2);
+}
+
+#[test]
+fn scalar_produced_loop_and_strided_recursion_match_unfolding() {
+    use crate::primop_util::smt_i64;
+    let mut shared = empty_shared_state();
+    let [argument, seed, count, accum, value, alias, next, gate, result, wide_result] =
+        std::array::from_fn(|i| test_name(2700 + i as u32));
+    let [producer, observe, recursive] =
+        ["zproduce_scalar", "zobserve_common", "zrecur_stride"].map(|name| shared.symtab.intern(name));
+    let register = shared.symtab.intern("zcommon_value");
+    shared.registers.insert(register, Ty::I128);
+    let copy = |name, exp| Instr::Copy(Loc::Id(name), exp, info());
+    let call = |name, function, args| Instr::Call(Loc::Id(name), false, function, args, info());
+    let op = |op, a, b| Exp::Call(op, vec![a, b]);
+    shared.functions.insert(
+        producer,
+        (vec![(argument, &Ty::I64)], &Ty::I64, Box::leak(Box::new([copy(RETURN, Exp::Id(argument)), Instr::End]))),
+    );
+    shared
+        .functions
+        .insert(observe, (vec![], &Ty::I128, Box::leak(Box::new([copy(RETURN, Exp::Id(register)), Instr::End]))));
+    shared.functions.insert(
+        recursive,
+        (
+            vec![(argument, &Ty::I64)],
+            &Ty::I64,
+            Box::leak(Box::new([
+                Instr::Decl(alias, Ty::I64, info()),
+                Instr::Decl(gate, Ty::Bool, info()),
+                Instr::Decl(next, Ty::I64, info()),
+                copy(alias, Exp::Id(argument)),
+                copy(gate, op(Op::Gt, Exp::Id(alias), Exp::I64(2))),
+                Instr::Jump(Exp::Id(gate), 8, info()),
+                copy(RETURN, Exp::Id(alias)),
+                Instr::End,
+                copy(next, op(Op::Add, Exp::Id(alias), Exp::I64(-3))),
+                call(RETURN, recursive, vec![Exp::Id(next)]),
+                Instr::End,
+            ])),
+        ),
+    );
+    let program = vec![
+        Instr::Decl(count, Ty::I64, info()),
+        Instr::Decl(value, Ty::I128, info()),
+        Instr::Decl(result, Ty::I64, info()),
+        Instr::Decl(wide_result, Ty::I128, info()),
+        Instr::Init(accum, Ty::I128, Exp::I128(0), info()),
+        call(count, producer, vec![Exp::Id(seed)]),
+        call(value, observe, vec![]),
+        Instr::Jump(op(Op::Eq, Exp::Id(count), Exp::I64(0)), 11, info()),
+        Instr::PrimopBinary(
+            Loc::Id(accum),
+            primop::binary_primops()["add_int"],
+            Exp::Id(accum),
+            Exp::Id(value),
+            info(),
+        ),
+        copy(count, op(Op::Sub, Exp::Id(count), Exp::I64(1))),
+        Instr::Goto(6),
+        call(result, recursive, vec![Exp::Id(seed)]),
+        Instr::PrimopUnary(Loc::Id(wide_result), primop::unary_primops()["%i64->%i"], Exp::Id(result), info()),
+        Instr::PrimopBinary(
+            Loc::Id(RETURN),
+            primop::binary_primops()["add_int"],
+            Exp::Id(accum),
+            Exp::Id(wide_result),
+            info(),
+        ),
+        Instr::End,
+    ];
+    let execute = |merge| {
+        let mut limits = ExecutionLimits::default()
+            .with_path_merging(merge)
+            .with_region_loop_analysis(merge)
+            .with_region_global_state(true);
+        limits.merge_concrete_values = merge;
+        segment_paths_with_solver(
+            program.clone(),
+            &shared,
+            1,
+            limits,
+            100,
+            crate::memory::Memory::new(),
+            |frame, solver| {
+                use smtlib::Exp::*;
+                let UVal::Init(Val::Symbolic(flag)) = frame.vars()[&test_name(900)] else { unreachable!() };
+                let value =
+                    solver.define_const(Ite(Box::new(Var(flag)), Box::new(smt_i64(5)), Box::new(smt_i64(7))), info());
+                frame.vars_mut().insert(seed, UVal::Init(Val::Symbolic(value)));
+                frame.regs_mut().assign(register, Val::I128(3), &shared);
+            },
+            |_, _| {},
+        )
+    };
+    equivalent_scalar_paths(&execute(false), &execute(true), 1);
+}
 #[test]
 fn loop_segment_sixty_four_rounds_keep_first_match_and_reduce_paths() {
     if !run_in_diagnostics_process(concat!(

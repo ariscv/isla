@@ -28,19 +28,8 @@ impl<B: BV> FunctionRegions<B> {
         let cfg = &analysis.full_cfg;
         let primitives = Primitives::new();
         let mut slice = Slice {
-            ir: &self.instrs,
-            cfg,
-            primitives: &primitives,
-            recursion: false,
             segment_arithmetic: Some(SegmentArithmetic::Caller),
-            identities: &HashSet::new(),
-            capture_entry: false,
-            head: entry,
-            members: &BTreeSet::new(),
-            writes: HashSet::new(),
-            address_taken: &analysis.address_taken,
-            values: HashMap::new(),
-            visiting: HashSet::new(),
+            ..Slice::new(&self.instrs, cfg, &primitives, &analysis.address_taken)
         };
         let Some(count) = slice.variable(entry, count_slot, &[]) else { return Vec::new() };
         let count_call = match &count {
@@ -79,7 +68,14 @@ impl<B: BV> FunctionRegions<B> {
                     }
                     let input = params.iter().zip(args).find_map(|((param, ty), arg)| {
                         if !matches!(ty, Ty::I64 | Ty::I128)
-                            || !proves_segment_product(body, *param, count_fields, &fields, &primitives)
+                            || !proves_segment_product(
+                                body,
+                                *param,
+                                count_fields,
+                                &fields,
+                                &primitives,
+                                &shared.registers,
+                            )
                         {
                             return None;
                         }
@@ -107,50 +103,27 @@ fn proves_segment_product<B: BV>(
     count_fields: &[Name],
     width_fields: &[Name],
     primitives: &Primitives<B>,
+    registers: &HashMap<Name, Ty<Name>>,
 ) -> bool {
     if body.is_empty() {
         return false;
     }
-    let regions = FunctionRegions::new(body, crate::ir::HAVE_EXCEPTION);
-    let analysis = regions.analysis();
     // 间接写入可能改变调用参数或返回字段的来源。
-    if !analysis.address_taken.is_empty() {
+    if !address_taken(body).is_empty() {
         return false;
     }
-    let cfg = &analysis.full_cfg;
-    if petgraph::algo::is_cyclic_directed(&cfg.graph) {
-        return false;
-    }
-    let forward = simple_fast(&cfg.graph, cfg.pcs[0]);
-    let mut slice = Slice {
-        ir: body,
-        cfg,
-        primitives,
-        recursion: false,
+    let external = registers.keys().copied().collect();
+    let cfg = RegionCfg::new(body, RegionOptions::default());
+    let slice = Slice {
         segment_arithmetic: Some(SegmentArithmetic::Producer),
-        identities: &HashSet::new(),
-        capture_entry: false,
-        head: 0,
-        members: &BTreeSet::new(),
-        writes: HashSet::new(),
-        address_taken: &analysis.address_taken,
-        values: HashMap::new(),
-        visiting: HashSet::new(),
+        ..Slice::new(body, &cfg, primitives, &external)
     };
-    let mut returns = BTreeSet::new();
-    for pc in cfg.reachable_instructions() {
-        match body.get(pc) {
-            Some(Instr::End) => returns.extend(slice.definitions(pc, RETURN, &[])),
-            Some(Instr::Arbitrary) => return false,
-            _ => (),
-        }
-    }
     let width = Term::Input(parameter);
-    !returns.is_empty() && returns.into_iter().all(|def| {
-        let Def::Write(pc) = def else { return false };
-        let (Some(n), Some(bytes)) =
-            (slice.value(def, RETURN, count_fields), slice.value(def, RETURN, width_fields))
-        else {
+    slice.all_returns(|slice, path, end| {
+        let (Some(n), Some(bytes)) = (
+            slice.variable(end, RETURN, count_fields),
+            slice.variable(end, RETURN, width_fields),
+        ) else {
             return false;
         };
         if (n == Term::Int(1) && bytes == width) || (n == width && bytes == Term::Int(1)) {
@@ -165,25 +138,19 @@ fn proves_segment_product<B: BV>(
         let product = |term: &Term| {
             matches!(term, Term::Multiply(a, b) if (**a == n && **b == bytes) || (**a == bytes && **b == n))
         };
-        forward.dominators(cfg.pcs[pc]).is_some_and(|mut chain| chain.any(|node| {
-            let RegionPoint::Instruction(assertion) = cfg.graph[node] else { return false };
-            let condition = match &body[assertion] {
-                Instr::Call(_, _, name, args, _) if *name == crate::ir::SAIL_ASSERT => &args[0],
-                Instr::Jump(condition, target, _)
-                    if *target != assertion + 1
-                        && matches!(body.get(assertion + 1), Some(Instr::Exit(crate::ir::ExitCause::AssertionFailure, _))) =>
-                {
-                    condition
+        path.iter().enumerate().any(|(index, &pc)| {
+            let (condition, polarity) = match &body[pc] {
+                Instr::Jump(condition, target, _) if *target != pc + 1 => {
+                    (condition, path.get(index + 1) == Some(target))
                 }
-                Instr::PrimopBinary(_, f, condition, _, _)
-                    if ["optimistic_assert", "pessimistic_assert"]
-                        .iter()
-                        .any(|name| std::ptr::fn_addr_eq(primitives.binary[*name], *f)) => condition,
-                _ => return false,
+                instr => {
+                    let Some(condition) = assertion_condition(instr) else { return false };
+                    (condition, true)
+                }
             };
-            matches!(slice.exp(assertion, condition, &[]), Some(Term::Equal(a, b))
-                if (*a == width && product(&b)) || (*b == width && product(&a)))
-        }))
+            matches!(slice.exp(pc, condition, &[]).and_then(|term| term.predicate(polarity)),
+                Some((Relation::Eq, a, b)) if (a == width && product(&b)) || (b == width && product(&a)))
+        })
     })
 }
 
@@ -264,8 +231,18 @@ mod tests {
             ret(Exp::I128(1), Exp::Id(width)),
             Instr::End,
         ];
-        let proves = |body: &[Instr<_, _>]| proves_segment_product(body, width, &[first], &[second], &primitives);
+        let proves = |body: &[Instr<_, _>]| {
+            proves_segment_product(body, width, &[first], &[second], &primitives, &HashMap::new())
+        };
         assert!(proves(&body));
+        let mut fields_written_separately = body.clone();
+        fields_written_separately[5] = ret(Exp::Id(count), Exp::I128(0));
+        fields_written_separately[6] = Instr::Goto(9);
+        fields_written_separately.extend([
+            Instr::Copy(Loc::Field(Box::new(Loc::Id(RETURN)), second), Exp::Id(divisor), info),
+            Instr::Goto(8),
+        ]);
+        assert!(proves(&fields_written_separately));
         let assertion = body[4].clone();
         body[4] = Instr::Goto(5);
         assert!(!proves(&body));

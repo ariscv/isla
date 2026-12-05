@@ -1,4 +1,4 @@
-//! 首轮沿一条无回边的路径追踪控制量和返回元组字段。
+//! 沿首轮可共享路径传播控制量依赖，并为边界处的活跃投影安排恢复。
 use super::*;
 
 #[derive(Debug)]
@@ -12,8 +12,16 @@ pub(crate) struct RecoverySlot {
 #[derive(Debug)]
 pub(crate) struct SharedPrefix {
     pub region: Arc<Region>,
-    pub order: (usize, Name, [Name; 3]),
+    pub order: Option<OrderCheck>,
     pub recovery: Vec<RecoverySlot>,
+}
+
+#[derive(Debug)]
+pub(crate) struct OrderCheck {
+    pub pc: usize,
+    pub slot: Name,
+    pub first: Vec<Name>,
+    pub step: Vec<Name>,
 }
 
 #[derive(Clone)]
@@ -51,10 +59,12 @@ impl Value {
                 fields.iter().map(|(field, exp)| Some((*field, Self::read(exp, values)?))).collect::<Option<_>>()?,
             ),
             Exp::Call(_, args) => {
-                if !args.iter().all(|arg| Self::read(arg, values).is_some_and(|v| v.common())) {
-                    return None;
+                let args = args.iter().map(|arg| Self::read(arg, values)).collect::<Option<Vec<_>>>()?;
+                if args.iter().all(Self::common) {
+                    Self::Common
+                } else {
+                    Self::Varying
                 }
-                Self::Common
             }
             Exp::Ref(_) | Exp::Undefined(_) => return None,
             Exp::Kind(_, exp) | Exp::Unwrap(_, exp) if Self::read(exp, values)?.common() => Self::Common,
@@ -85,7 +95,10 @@ impl Value {
         slots: &mut Vec<RecoverySlot>,
     ) -> Option<()> {
         match (self, ty) {
-            (Self::Varying | Self::SegmentWidth(_), Ty::I64 | Ty::I128) => {
+            (
+                Self::Varying | Self::SegmentWidth(_),
+                Ty::I64 | Ty::I128 | Ty::Bool | Ty::Bits(_) | Ty::AnyBits | Ty::Enum(_),
+            ) => {
                 let segment_width = if let Self::SegmentWidth(slot) = self { Some(*slot) } else { None };
                 slots.push(RecoverySlot { name, fields: path.clone(), ty: ty.clone(), segment_width });
             }
@@ -104,14 +117,6 @@ impl Value {
     }
 }
 
-fn local_slot(loc: &Loc<Name>) -> Option<(Name, Vec<Name>)> {
-    let mut root = loc;
-    while let Loc::Field(parent, _) = root {
-        root = parent;
-    }
-    matches!(root, Loc::Id(_)).then(|| projection(loc)).flatten()
-}
-
 impl<B: BV> FunctionRegions<B> {
     pub(crate) fn find_shared_prefix(
         &self,
@@ -119,27 +124,20 @@ impl<B: BV> FunctionRegions<B> {
         structs: &HashMap<Name, BTreeMap<Name, Ty<Name>>>,
         effect: impl Fn(Name) -> Option<primop::Effect>,
     ) -> Option<Arc<SharedPrefix>> {
-        let Source::Order { pc: entry, function: order_function, slot } = site.source else { return None };
-        let fields @ [first, last, step] = site.order_fields?;
+        let (entry, seeds, direction) = match &site.source {
+            Source::Order { pc, slot, function } => {
+                (*pc, vec![(*slot, &[][..])], Some((*function, site.order_fields.as_ref().unwrap())))
+            }
+            Source::Local { pc, slot } => (*pc, vec![(*slot, &[][..])], None),
+            Source::CallResult { pc, slot, fields, .. } => (*pc, vec![(*slot, fields.as_ref())], None),
+            Source::Entry { pc, slots, .. } => (*pc, slots.iter().map(|(slot, _)| (*slot, &[][..])).collect(), None),
+            _ => return None,
+        };
         let analysis = self.analysis();
         let cfg = &analysis.full_cfg;
         let primitives = Primitives::new();
-        let mut slice = Slice {
-            ir: &self.instrs,
-            cfg,
-            primitives: &primitives,
-            recursion: false,
-            segment_arithmetic: None,
-            identities: &HashSet::new(),
-            capture_entry: false,
-            head: entry,
-            members: &BTreeSet::new(),
-            writes: HashSet::new(),
-            address_taken: &analysis.address_taken,
-            values: HashMap::new(),
-            visiting: HashSet::new(),
-        };
-        let types: HashMap<_, _> = self
+        let mut slice = Slice::new(&self.instrs, cfg, &primitives, &analysis.address_taken);
+        let mut types: HashMap<_, _> = self
             .instrs
             .iter()
             .filter_map(|instr| match instr {
@@ -147,10 +145,19 @@ impl<B: BV> FunctionRegions<B> {
                 _ => None,
             })
             .collect();
-        let mut values = BTreeMap::from([(slot, Value::Varying)]);
+        if let Source::Entry { slots, .. } = &site.source {
+            types.extend(slots.iter().map(|(name, ty)| (*name, ty)));
+        }
+        let mut values = BTreeMap::new();
+        for &(name, fields) in &seeds {
+            values.entry(name).or_insert(Value::Common).write(fields, Value::Varying)?;
+        }
         // 段宽可来自同一次调用的另一个字段，不能只跟踪段数的直接使用。
-        if let Some(Term::Call(origin, field)) = slice.variable(entry, slot, &[]) {
-            if !field.is_empty() {
+        if let (Some(_), [(slot, fields)]) = (direction, seeds.as_slice()) {
+            if let Some(Term::Call(origin, field)) = slice
+                .variable(entry, *slot, fields)
+                .filter(|term| matches!(term, Term::Call(_, path) if !path.is_empty()))
+            {
                 let mut used = HashSet::new();
                 for instr in self.instrs[entry..].iter() {
                     for arg in instruction_operands(instr).0 {
@@ -158,7 +165,7 @@ impl<B: BV> FunctionRegions<B> {
                     }
                 }
                 for name in used {
-                    if name != slot
+                    if name != *slot
                         && matches!(types.get(&name), Some(Ty::I64 | Ty::I128))
                         && matches!(slice.variable(entry, name, &[]), Some(Term::Call(pc, other)) if pc == origin && other != field)
                     {
@@ -185,10 +192,13 @@ impl<B: BV> FunctionRegions<B> {
             entered_head |= pc == site.head;
             let instr = self.instrs.get(pc)?;
             let unary = |f, id| primitives.unary.get(id).is_some_and(|p| std::ptr::fn_addr_eq(*p, f));
-            let binary = |f, id| primitives.binary.get(id).is_some_and(|p| std::ptr::fn_addr_eq(*p, f));
             let (args, loc, _) = instruction_operands(instr);
             let operands: Vec<_> = args.iter().map(|arg| Value::read(arg, &values)).collect::<Option<_>>()?;
             let common = operands.iter().all(Value::common);
+            let effect = match instr {
+                Instr::Call(_, _, function, ..) => effect(*function),
+                _ => primop::intrinsic_effect(instr),
+            };
             let result = match instr {
                 Instr::Decl(..) => Value::Common,
                 Instr::Init(..) | Instr::Copy(..) => operands.into_iter().next()?,
@@ -214,16 +224,13 @@ impl<B: BV> FunctionRegions<B> {
                         value => value,
                     }
                 }
-                Instr::PrimopUnary(_, f, ..) if common && primop::unary_effect(*f) == Some(primop::Effect::Pure) => {
-                    Value::Common
-                }
                 Instr::PrimopBinary(_, f, ..)
-                    if binary(*f, "mult_int") && operands.iter().any(|v| matches!(v, Value::Integer(0))) =>
+                    if primitives.is_product(*f) && operands.iter().any(|v| matches!(v, Value::Integer(0))) =>
                 {
                     Value::Integer(0)
                 }
-                Instr::PrimopBinary(_, f, ..)
-                    if binary(*f, "add_int") || binary(*f, "sub_int") || binary(*f, "mult_int") =>
+                Instr::PrimopUnary(..) | Instr::PrimopBinary(..) | Instr::PrimopVariadic(..)
+                    if effect == Some(primop::Effect::Pure) =>
                 {
                     if common {
                         Value::Common
@@ -231,30 +238,24 @@ impl<B: BV> FunctionRegions<B> {
                         Value::Varying
                     }
                 }
-                Instr::PrimopBinary(_, f, ..) if common && primop::binary_effect(*f) == Some(primop::Effect::Pure) => {
-                    Value::Common
-                }
                 Instr::Call(Loc::Id(dest), _, function, ..)
-                    if *function == order_function
+                    if direction.is_some_and(|(order_function, _)| order_function == *function)
                         && order.is_none()
                         && matches!(operands.as_slice(), [Value::Varying]) =>
                 {
-                    order = Some((pc + 1, *dest, fields));
-                    Value::Fields(BTreeMap::from([
-                        (first, Value::Integer(0)),
-                        (last, Value::Varying),
-                        (step, Value::Integer(1)),
-                    ]))
+                    let (_, [first, last, step]) = direction.unwrap();
+                    order = Some(OrderCheck { pc: pc + 1, slot: *dest, first: first.clone(), step: step.clone() });
+                    let mut result = Value::Common;
+                    result.write(first, Value::Integer(0))?;
+                    result.write(last, Value::Varying)?;
+                    result.write(step, Value::Integer(1))?;
+                    result
                 }
-                Instr::Call(_, _, function, ..) if common && effect(*function) == Some(primop::Effect::Pure) => {
-                    Value::Common
-                }
-                Instr::Call(_, _, function, ..)
-                    if common
-                        && entered_head
-                        && effect(*function).is_some_and(|effect| effect >= primop::Effect::ReadsState) =>
+                Instr::Call(..) if common && effect == Some(primop::Effect::Pure) => Value::Common,
+                Instr::Call(..)
+                    if common && entered_head && effect.is_some_and(|effect| effect >= primop::Effect::ReadsState) =>
                 {
-                    let (dest, _) = local_slot(loc?)?;
+                    let (dest, _) = local_projection(loc?)?;
                     if !types.contains_key(&dest)
                         || analysis.address_taken.contains(&dest)
                         || values.get(&dest).is_some_and(|value| !value.common())
@@ -285,7 +286,7 @@ impl<B: BV> FunctionRegions<B> {
                             kind: RegionKind::Reconvergent,
                             local_variables: Default::default(),
                         }),
-                        order: order?,
+                        order,
                         recovery,
                     }));
                 }
@@ -293,7 +294,7 @@ impl<B: BV> FunctionRegions<B> {
             };
             let (name, path) = match instr {
                 Instr::Decl(name, ..) | Instr::Init(name, ..) => (*name, Vec::new()),
-                _ => local_slot(loc?)?,
+                _ => local_projection(loc?)?,
             };
             if !types.contains_key(&name) || analysis.address_taken.contains(&name) {
                 return None;

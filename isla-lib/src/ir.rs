@@ -839,6 +839,16 @@ impl<A: Hash + Eq + Clone> Exp<A> {
         }
     }
 
+    pub(crate) fn visit_references(&self, visit: &mut impl FnMut(&A)) {
+        match self {
+            Exp::Ref(name) => visit(name),
+            Exp::Kind(_, exp) | Exp::Unwrap(_, exp) | Exp::Field(exp, _) => exp.visit_references(visit),
+            Exp::Call(_, args) => args.iter().for_each(|exp| exp.visit_references(visit)),
+            Exp::Struct(_, fields) => fields.iter().for_each(|(_, exp)| exp.visit_references(visit)),
+            _ => (),
+        }
+    }
+
     pub(crate) fn collect_variables<'a>(&'a mut self, vars: &mut Vec<Variable<'a, A>>) {
         use Exp::*;
         match self {

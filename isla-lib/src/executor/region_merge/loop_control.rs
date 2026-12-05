@@ -5,7 +5,7 @@ use crate::ir::regions::loop_control::{
 };
 
 mod shared_prefix;
-use crate::ir::regions::{instruction_operands, RegionKind};
+use crate::ir::regions::RegionKind;
 use crate::primop_util::{guarded_integer_expr, smt_value};
 use crate::smt::FiniteDomain;
 pub(super) use shared_prefix::try_shared_prefix;
@@ -30,6 +30,13 @@ fn candidate_bits(value: &smtlib::Exp<Sym>) -> Option<Vec<bool>> {
 }
 
 fn typed<B: BV>(value: &smtlib::Exp<Sym>, ty: &Ty<Name>) -> Option<Val<B>> {
+    match (value, ty) {
+        (Bool(value), Ty::Bool) => return Some(Val::Bool(*value)),
+        (smtlib::Exp::Enum(member), Ty::Enum(name)) if member.enum_id.to_name() == *name => {
+            return Some(Val::Enum(*member));
+        }
+        _ => (),
+    }
     let bits = candidate_bits(value)?;
     let width = bits.len() as u32;
     let integer = || bits.iter().rev().fold(0u128, |value, bit| (value << 1) | u128::from(*bit));
@@ -43,6 +50,14 @@ fn typed<B: BV>(value: &smtlib::Exp<Sym>, ty: &Ty<Name>) -> Option<Val<B>> {
             B::from_str(&literal).map(Val::Bits)
         }
         _ => None,
+    }
+}
+
+fn candidate_key(value: &smtlib::Exp<Sym>) -> Option<Vec<bool>> {
+    match value {
+        Bool(value) => Some(vec![*value]),
+        smtlib::Exp::Enum(member) => Some((0..usize::BITS).map(|bit| member.member & (1 << bit) != 0).collect()),
+        _ => candidate_bits(value),
     }
 }
 
@@ -78,7 +93,7 @@ fn guarded<B: BV>(
             }
         } else {
             let literal = smt_value(value, info).ok()?;
-            let bits = candidate_bits(&literal)?;
+            let bits = candidate_key(&literal)?;
             let value = typed(&literal, ty)?;
             found
                 .entry(bits)
@@ -143,11 +158,16 @@ fn domain<B: BV>(
             let (known, values) = match resolved {
                 FiniteDomain::Known(values) => (true, values),
                 FiniteDomain::Bounded(values) => (false, values),
+                FiniteDomain::Unknown if matches!(ty, Ty::Bool) => (false, vec![Bool(false), Bool(true)]),
+                FiniteDomain::Unknown if matches!(ty, Ty::Enum(_)) => {
+                    let Some(values) = solver.enum_domain(*sym) else { return Ok(None) };
+                    (false, values)
+                }
                 FiniteDomain::Unknown => return Ok(None),
             };
             let mut candidates = BTreeMap::new();
             for literal in values {
-                let (Some(bits), Some(value)) = (candidate_bits(&literal), typed(&literal, ty)) else {
+                let (Some(bits), Some(value)) = (candidate_key(&literal), typed(&literal, ty)) else {
                     return Ok(None);
                 };
                 candidates.insert(
@@ -195,7 +215,7 @@ enum Target {
     RegisterIndex(Name),
     Field(Name, Arc<[Name]>),
     Locals(Arc<[Name]>),
-    Iterations { slots: Arc<[Name]>, prefixes: Arc<[Vec<IterationPrefix>]> },
+    Iterations { slots: Arc<[Name]>, prefixes: Arc<[Vec<IterationPrefix>]>, exit_when: bool },
 }
 
 /// 同轮数的所有入口组合中，控制量保持不变的高位。
@@ -716,7 +736,7 @@ pub(in crate::executor) fn resume<B: BV>(
                 slice.index = Some(range.start);
             }
         }
-        if let Target::Iterations { slots, prefixes } = &retry.target {
+        if let Target::Iterations { slots, prefixes, exit_when } = &retry.target {
             let (count, optional) = match &selected.value {
                 Val::I128(count) => (*count, 0),
                 Val::Vector(bounds) => match bounds.as_slice() {
@@ -730,6 +750,7 @@ pub(in crate::executor) fn resume<B: BV>(
             {
                 if (slice.function, slice.depth, slice.head) == (retry.function, retry.depth, retry.pc) {
                     slice.iterations = Some(count);
+                    slice.exit_when = *exit_when;
                     slice.optional = optional;
                     let Candidates::Finite { range, .. } = &retry.candidates else { unreachable!() };
                     for (name, prefix) in slots.iter().zip(&prefixes[range.start]) {
@@ -787,6 +808,7 @@ pub(in crate::executor) struct ControlSlice {
     info: SourceLoc,
     comparison: usize,
     iterations: Option<i128>,
+    exit_when: bool,
     optional: i128,
     pub(super) index: Option<usize>,
 }
@@ -826,6 +848,7 @@ impl ControlSlice {
             info: site.info,
             comparison: site.comparison,
             iterations: None,
+            exit_when: true,
             optional: 0,
             index: None,
         }
@@ -844,10 +867,10 @@ pub(in crate::executor) fn iteration_jump<B: BV>(frame: &mut LocalFrame<B>) -> O
         slice.optional -= 1;
         None
     } else if *remaining == 0 {
-        Some(true)
+        Some(slice.exit_when)
     } else {
         *remaining -= 1;
-        Some(false)
+        Some(!slice.exit_when)
     }
 }
 
@@ -909,10 +932,7 @@ fn controls<B: BV>(
 fn recursion<B: BV>(function: Name, shared: &SharedState<B>) -> Option<RecursiveControl> {
     let (params, _, body) = shared.functions.get(&function)?;
     let mut controls = shared.recursive_controls.lock().unwrap();
-    controls
-        .entry(function)
-        .or_insert_with(|| (recursive_control(function, params, body, &shared.type_info.enum_members), false))
-        .0
+    controls.entry(function).or_insert_with(|| (recursive_control(function, params, body), false)).0
 }
 
 fn concrete_recursive_control<B: BV>(value: &Val<B>, solver: &Solver<B>) -> bool {
@@ -945,12 +965,11 @@ pub(super) fn recursive_queries<B: BV>(frame: &LocalFrame<B>, solver: &Solver<B>
             !frame.backtrace.last().is_some_and(|(caller, _)| *caller == function)
                 || !concrete_recursive_control(value, solver)
         }
-        (RecursiveControl::EnumDispatch(_), Some(UVal::Init(Val::Enum(value)))) => {
-            // 枚举分派在当前调用链上尚未重访同一值时，展开次数至多是枚举成员数。
-            // 重访或祖先为符号值时恢复查询，保留可能由外部状态控制的递归。
+        (RecursiveControl::Finite(_), Some(UVal::Init(value @ (Val::Enum(_) | Val::Bool(_) | Val::Bits(_))))) => {
+            // 只有调用链尚未重访同一具体值，才可用有限类型给当前调用链定界。
             !ancestors.all(|(depth, _)| {
                 matches!(frame.stack_vars.get(depth).and_then(|vars| vars.get(&name)),
-                Some(UVal::Init(Val::Enum(previous))) if previous != value)
+                    Some(UVal::Init(previous @ (Val::Enum(_) | Val::Bool(_) | Val::Bits(_)))) if previous != value)
             })
         }
         _ => true,
@@ -1012,10 +1031,11 @@ fn group_entry_iterations<B: BV>(
     let mut groups = BTreeMap::new();
     for candidate in combinations {
         let Val::Vector(values) = &candidate.value else { unreachable!("循环入口需要组合值") };
-        if step.as_ref().is_some_and(|step| step(values) != Some(1)) {
-            return None;
-        }
-        let count = EntryIterations::count(start(values)?, end(values)?)?;
+        let step = match &step {
+            Some(step) => step(values)?,
+            None => 1,
+        };
+        let count = shape.count(start(values)?, end(values)?, step)?;
         let position = if shape.indexed && count > 0 { Some(start(values)?) } else { None };
         let key = (if shape.indexed { 0 } else { count }, position);
         let (guards, choices, prefixes, min, max) = groups.entry(key).or_insert_with(|| {
@@ -1047,9 +1067,14 @@ fn group_entry_iterations<B: BV>(
                     Some(UVal::Init(Val::Symbolic(sym))) if names.contains(&slot) => Some(*sym),
                     _ => None,
                 };
-                let endpoints = endpoint(shape.index)
-                    .zip(endpoint(shape.end))
-                    .filter(|_| shape.indexed && names.len() == 2 && combinations.iter().all(|c| c.choices.is_empty()));
+                let endpoints = endpoint(shape.index).zip(endpoint(shape.end)).filter(|_| {
+                    shape.indexed
+                        && shape.inclusive
+                        && shape.ascending
+                        && shape.step.is_none()
+                        && names.len() == 2
+                        && combinations.iter().all(|c| c.choices.is_empty())
+                });
                 let guard = match (endpoints, position) {
                     (Some((a, b)), None) => smtlib::Exp::Bvsgt(Box::new(Var(a)), Box::new(Var(b))),
                     (Some((a, b)), Some(start)) => and(
@@ -1061,7 +1086,7 @@ fn group_entry_iterations<B: BV>(
                 (Candidate { value, guard, choices }, prefixes)
             })
             .unzip();
-        (Target::Iterations { slots: names, prefixes: prefixes.into() }, groups)
+        (Target::Iterations { slots: names, prefixes: prefixes.into(), exit_when: shape.exit_when }, groups)
     })
 }
 
@@ -1186,14 +1211,14 @@ pub(in crate::executor) fn call<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
     }
     let (params, _, body) = &shared.functions[&function];
     let sites;
-    let recursive = match (function == frame.function_name).then(|| recursion(function, shared)).flatten() {
-        Some(RecursiveControl::Decreasing(index)) => Some(index),
-        _ => None,
-    };
-    let (site, index, ty) = if let Some(index) = recursive {
+    let recursive = (function == frame.function_name).then(|| recursion(function, shared)).flatten();
+    let (site, index, ty) = if let Some(control) = recursive {
+        let index = control.parameter();
         let value = &args[index];
         if !matches!(value, Val::Symbolic(_) | Val::Guarded(..))
-            || (solver.region_queries_deferred() && concrete_recursive_control(value, solver))
+            || (matches!(control, RecursiveControl::Decreasing(_))
+                && solver.region_queries_deferred()
+                && concrete_recursive_control(value, solver))
         {
             return Ok(None);
         }
@@ -1202,17 +1227,7 @@ pub(in crate::executor) fn call<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         sites = controls(function, body, state, shared);
         let Some((site, index, ty)) = sites.iter().find_map(|site| {
             let Source::Parameter(name) = site.source else { return None };
-            if !site.entry_pure
-                || body[..site.head].iter().any(|instr| {
-                    let (args, dest, _) = instruction_operands(instr);
-                    let mut reads = HashSet::new();
-                    for arg in args {
-                        arg.collect_ids(&mut reads);
-                    }
-                    reads.iter().any(|name| shared.registers.contains_key(name))
-                        || dest.is_some_and(|loc| shared.registers.contains_key(&loc.id()))
-                })
-            {
+            if !site.entry_pure {
                 return None;
             }
             params
@@ -1230,7 +1245,9 @@ pub(in crate::executor) fn call<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
     let mut candidates = match domain(&args[index], ty, solver, info, DomainUse::Operand)? {
         Some(candidates) => candidates.into(),
         None => match (&args[index], ty) {
-            (Val::Symbolic(symbol), Ty::Bits(width)) if recursive.is_some() && *width <= B::MAX_WIDTH => {
+            (Val::Symbolic(symbol), Ty::Bits(width))
+                if matches!(recursive, Some(RecursiveControl::Decreasing(_))) && *width <= B::MAX_WIDTH =>
+            {
                 Candidates::Bits { symbol: *symbol, value: B::zeros(*width), remaining: *width }
             }
             _ => {
@@ -1374,7 +1391,7 @@ pub(in crate::executor) fn local<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
                 (*slot, (!fields.is_empty()).then_some(fields))
             }
             Source::Order { pc, function, slot } if *pc == frame.pc => {
-                let Some(fields) = site.order_fields else { unreachable!() };
+                let Some(fields) = &site.order_fields else { unreachable!() };
                 if stop.and_then(|stops| stops.should_stop(*function, frame.function_name, &frame.backtrace)).is_some()
                     || frame.function_assumptions.contains_key(function)
                 {

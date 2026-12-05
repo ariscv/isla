@@ -90,7 +90,7 @@ pub(super) fn concrete_value<B: BV>(
     info: SourceLoc,
 ) -> Option<Val<B>> {
     match value {
-        Val::I64(_) | Val::I128(_) => Some(value.clone()),
+        Val::I64(_) | Val::I128(_) | Val::Bits(_) | Val::Bool(_) | Val::Enum(_) => Some(value.clone()),
         Val::Symbolic(sym) => {
             let domain = if solver.finite_domain_enabled() {
                 solver.resolve_scalar(*sym, info)
@@ -118,12 +118,11 @@ pub(in crate::executor) fn check_shared_prefix<B: BV>(
     if !pending.owns(frame) {
         return Ok(());
     }
-    let (order_pc, slot, [first, _, step]) = pending.plan.order;
     let rejected = || reject(frame, SpeculativeRejectReason::IncompatibleState);
-    if frame.pc == order_pc {
-        let Some(UVal::Init(Val::Struct(fields))) = frame.vars().get(&slot) else { return Err(rejected()) };
-        if !matches!(fields.get(&first), Some(Val::I64(0) | Val::I128(0)))
-            || !matches!(fields.get(&step), Some(Val::I64(1) | Val::I128(1)))
+    if let Some(order) = pending.plan.order.as_ref().filter(|order| order.pc == frame.pc) {
+        let Some(UVal::Init(value)) = frame.vars().get(&order.slot) else { return Err(rejected()) };
+        if !matches!(field(value, &order.first), Some(Val::I64(0) | Val::I128(0)))
+            || !matches!(field(value, &order.step), Some(Val::I64(1) | Val::I128(1)))
         {
             return Err(rejected());
         }
@@ -173,17 +172,16 @@ pub(in crate::executor::region_merge) fn try_shared_prefix<'ir, 'task, B: BV>(
     solver: &mut Solver<B>,
 ) -> Result<Option<usize>, ExecError> {
     let Candidates::Finite { values, range } = &retry.candidates else { return Ok(None) };
-    let Target::Local(slot) = &retry.target else { return Ok(None) };
+    let slots = match &retry.target {
+        Target::Local(slot) | Target::Field(slot, _) => std::slice::from_ref(slot),
+        Target::Locals(slots) => slots,
+        _ => return Ok(None),
+    };
     let execution = base.region_execution.as_ref().unwrap();
     if base.pending_loop_split.is_some()
         || execution.remote_cancel.is_some()
         || execution.remaining.is_some()
         || execution.additional_fragments.is_some()
-        || !values[range.clone()].iter().all(|candidate| match candidate.value {
-            Val::I64(n) => n > 0,
-            Val::I128(n) => n > 0 && n <= i128::from(i64::MAX),
-            _ => false,
-        })
     {
         return Ok(None);
     }
@@ -202,7 +200,24 @@ pub(in crate::executor::region_merge) fn try_shared_prefix<'ir, 'task, B: BV>(
         )
     });
     let Some(plan) = plan.clone() else { return Ok(None) };
-    let Some(UVal::Init(binding)) = base.vars().get(slot) else { unreachable!() };
+    if plan.order.is_some()
+        && !values[range.clone()].iter().all(|candidate| match candidate.value {
+            Val::I64(n) => n > 0,
+            Val::I128(n) => n > 0 && n <= i128::from(i64::MAX),
+            _ => false,
+        })
+    {
+        return Ok(None);
+    }
+    let binding = Val::Vector(
+        slots
+            .iter()
+            .map(|slot| match base.vars().get(slot) {
+                Some(UVal::Init(value)) => value.clone(),
+                _ => unreachable!("共用前缀的控制量必须已经初始化"),
+            })
+            .collect(),
+    );
     let RegionPoint::Instruction(boundary) = plan.region.join else { unreachable!() };
     let parent = base.region_arm.or_else(|| solver.current_logical_arm());
     let guard = retry.candidates.union(0);
@@ -216,7 +231,7 @@ pub(in crate::executor::region_merge) fn try_shared_prefix<'ir, 'task, B: BV>(
         scope: trial.local_state.speculative_access.as_ref().unwrap().call_scope,
         plan: plan.clone(),
         entry: retry.clone(),
-        binding: binding.clone(),
+        binding,
         recovered: None,
     });
     let errors = ArmErrorSink::new();
@@ -343,7 +358,7 @@ mod tests {
         region.join = RegionPoint::Instruction(original.pc + 1);
         let plan = Arc::new(SharedPrefix {
             region: Arc::new(region),
-            order: (usize::MAX, RETURN, [RETURN; 3]),
+            order: None,
             recovery: vec![RecoverySlot {
                 name: width_slot,
                 fields: vec![],

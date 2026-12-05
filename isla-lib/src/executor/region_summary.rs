@@ -36,12 +36,11 @@ impl FunctionEffect {
 }
 
 /// 已加载的原语调用通常已改写为 Primop；特殊内建仍保留 Call 形态。
-fn direct_effect<B: BV>(instr: &Instr<Name, B>, shared: &SharedState<B>) -> Effect {
+pub(super) fn direct_effect<B: BV>(instr: &Instr<Name, B>, shared: &SharedState<B>) -> Effect {
+    if let Some(effect) = effects::intrinsic_effect(instr) {
+        return effect;
+    }
     match instr {
-        Instr::PrimopUnary(_, f, _, _) => effects::unary_effect(*f).expect("一元原语必须分类"),
-        Instr::PrimopBinary(_, f, _, _, _) => effects::binary_effect(*f).expect("二元原语必须分类"),
-        Instr::PrimopVariadic(_, f, _, _) => effects::variadic_effect(*f).expect("多元原语必须分类"),
-        Instr::PrimopReset(_, _, effect, ..) => *effect,
         Instr::Call(_, _, function, _, _) if !shared.functions.contains_key(function) => match *function {
             REG_DEREF | READ_REGISTER_FROM_VECTOR => Effect::ReadsState,
             WRITE_REGISTER_FROM_VECTOR
@@ -58,7 +57,8 @@ fn direct_effect<B: BV>(instr: &Instr<Name, B>, shared: &SharedState<B>) -> Effe
                 None => effects::effect(&zencode::decode(shared.symtab.to_str(*function))).unwrap_or(Effect::Unknown),
             },
         },
-        _ => Effect::Pure,
+        Instr::Call(..) => Effect::Pure,
+        _ => unreachable!("非调用指令已经过原语效应分类"),
     }
 }
 

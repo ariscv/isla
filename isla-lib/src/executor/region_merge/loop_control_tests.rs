@@ -91,6 +91,38 @@ fn register_index_domain_preserves_out_of_bank_values_and_wide_sources() {
 }
 
 #[test]
+fn boolean_and_enum_dispatch_share_structural_domains() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    for no_smt in [false, true] {
+        let mut config = Config::new();
+        config.solver_options.no_smt = no_smt;
+        let ctx = Context::new(config);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let flag = solver.declare_const(smtlib::Ty::Bool, info);
+        let name = Name::from_u32(105);
+        let enumeration = solver.get_enum(name, 3);
+        let symbol = solver.declare_const(smtlib::Ty::Enum(enumeration), info);
+        for (symbol, ty, expected) in [
+            (flag, Ty::Bool, vec![Val::Bool(false), Val::Bool(true)]),
+            (
+                symbol,
+                Ty::Enum(name),
+                [0, 1, 2].map(|member| Val::Enum(crate::smt::EnumMember { enum_id: enumeration, member })).to_vec(),
+            ),
+        ] {
+            let candidates = solver.with_deferred_region_queries(|solver| {
+                domain(&Val::Symbolic(symbol), &ty, solver, info, DomainUse::Operand).unwrap().unwrap()
+            });
+            assert_eq!(candidates.iter().map(|candidate| candidate.value.clone()).collect::<Vec<_>>(), expected);
+            for (candidate, value) in candidates.iter().zip(expected) {
+                assert_eq!(candidate.guard, Eq(Box::new(Var(symbol)), Box::new(smt_value(&value, info).unwrap())));
+            }
+        }
+    }
+}
+
+#[test]
 fn loop_control_retry_keeps_the_last_value_after_symbol_rename() {
     let a = Sym::from_u32(9);
     let b = Sym::from_u32(10);
@@ -259,6 +291,7 @@ pub(super) fn segment_boundary_frame(flag: Sym) -> LocalFrame<'static, B64> {
             info,
             comparison: 0,
             iterations: None,
+            exit_when: true,
             optional: 0,
             index: None,
         }),
@@ -453,7 +486,16 @@ fn iteration_groups_keep_only_varying_control_bits() {
             choices: HashMap::from([(selector, false)]),
         },
     ];
-    let shape = EntryIterations { index, end, step: None, indexed: false };
+    let shape = EntryIterations {
+        index,
+        end,
+        step: None,
+        indexed: false,
+        increment: 1,
+        inclusive: true,
+        ascending: true,
+        exit_when: true,
+    };
     let (target, groups) = group_entry_iterations(&shape, &frame, names, &combinations).unwrap();
     assert_eq!(groups.len(), 1);
     let shared = SharedState::empty(crate::ir::Symtab::new());
@@ -515,7 +557,16 @@ fn equal_iteration_group_preserves_every_guard_at_logarithmic_depth() {
             choices: HashMap::new(),
         })
         .collect();
-    let shape = EntryIterations { index, end, step: None, indexed: false };
+    let shape = EntryIterations {
+        index,
+        end,
+        step: None,
+        indexed: false,
+        increment: 1,
+        inclusive: true,
+        ascending: true,
+        exit_when: true,
+    };
     let (_, groups) = group_entry_iterations(&shape, &frame, [index, end].into(), &combinations).unwrap();
     assert_eq!(groups.len(), 1);
     let mut leaves = Vec::new();
@@ -828,7 +879,16 @@ fn indexed_iterations_share_prefix_for_each_concrete_start() {
             });
         }
     }
-    let shape = EntryIterations { index, end, step: None, indexed: true };
+    let shape = EntryIterations {
+        index,
+        end,
+        step: None,
+        indexed: true,
+        increment: 1,
+        inclusive: true,
+        ascending: true,
+        exit_when: true,
+    };
     let (target, groups) = group_entry_iterations(&shape, &frame, [index, end].into(), &combinations).unwrap();
     assert_eq!(groups.len(), 4, "全部零轮和三个起点各执行一次");
     let shared = SharedState::empty(crate::ir::Symtab::new());

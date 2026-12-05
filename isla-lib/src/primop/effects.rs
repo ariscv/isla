@@ -360,6 +360,19 @@ fn binary_effect_registry<B: BV>() -> impl Iterator<Item = (String, Binary<B>)> 
 pointer_effect!(binary_effect, binary_effect_name, binary_effect_entry, Binary, binary_effect_registry);
 pointer_effect!(variadic_effect, variadic_effect_name, variadic_effect_entry, Variadic, variadic_primops);
 
+/// 指令自身的效应。调用的效应由共享的函数和外部原语摘要补足。
+pub(crate) fn intrinsic_effect<B: BV>(instr: &crate::ir::Instr<crate::ir::Name, B>) -> Option<Effect> {
+    use crate::ir::Instr;
+    match instr {
+        Instr::PrimopUnary(_, f, ..) => Some(unary_effect(*f).expect("一元原语必须分类")),
+        Instr::PrimopBinary(_, f, ..) => Some(binary_effect(*f).expect("二元原语必须分类")),
+        Instr::PrimopVariadic(_, f, ..) => Some(variadic_effect(*f).expect("多元原语必须分类")),
+        Instr::PrimopReset(_, _, effect, ..) => Some(*effect),
+        Instr::Call(..) => None,
+        _ => Some(Effect::Pure),
+    }
+}
+
 /// 配置值已经初始化时，调用只复制固定值；Uninit 每次生成独立符号，必须保守拒绝。
 pub fn const_primop_effect<B>(value: &crate::ir::URVal<B>) -> Effect {
     match value {

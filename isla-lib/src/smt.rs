@@ -3785,6 +3785,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         unsafe { Z3_get_sort_kind(self.ctx.z3_ctx, sort) == SortKind::Bool }
     }
 
+    pub(crate) fn enum_domain(&self, symbol: Sym) -> Option<Vec<Exp<Sym>>> {
+        let Ty::Enum(enum_id) = self.scalar_sort(symbol)? else { return None };
+        let count = self.enums.enums[&enum_id.to_name()].consts.len();
+        Some((0..count).map(|member| Exp::Enum(EnumMember { enum_id, member })).collect())
+    }
+
     /// 只读查询标量 sort，供原语准入和复合值结构检查复用。
     pub(crate) fn scalar_sort(&self, v: Sym) -> Option<Ty> {
         let sort = self.decls.get(&v)?.sort();
