@@ -61,6 +61,7 @@ use crate::zencode;
 
 pub(crate) mod concrete_values;
 mod control_observation;
+mod entry_prefix;
 mod execution_limits;
 mod frame;
 mod merge_history;
@@ -85,11 +86,14 @@ mod task;
 
 use crate::register::RegisterBindings;
 pub use control_observation::ControlNode;
+pub use entry_prefix::entry_prefix;
 #[cfg(test)]
 use execution_limits::ExecutionLimitPathState;
 use execution_limits::{BranchSample, ExecutionLimitDecision, ExecutionLimitHandler, ExecutionLimitReason};
 pub use execution_limits::{ExecutionLimits, LimitBehavior, SampleBias};
-pub use frame::{backtrace_string, freeze_frame, unfreeze_frame, Backtrace, Frame, LocalFrame, LocalState};
+pub use frame::{
+    backtrace_string, freeze_frame, unfreeze_frame, Backtrace, EntryResume, Frame, LocalFrame, LocalState,
+};
 use frame::{pop_call_stack, push_call_stack};
 use path_timing::PathTimeout;
 #[doc(hidden)]
@@ -2558,6 +2562,11 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 stats::merge_diagnostics::record_current_site(frame.function_name, frame.pc, &shared_state.symtab);
             }
             stats::region_progress::step(frame, &shared_state.symtab, solver);
+            if frame.region_execution.is_some() && frame.at_shared_entry_boundary() {
+                frame.region_execution.as_mut().unwrap().ordinary_effect =
+                    Some(region_merge::ordinary_effect::Frontier::SharedEntry);
+                return Ok(Run::Suspended);
+            }
             if frame.region_execution.as_ref().is_some_and(|execution| execution.ordinary_effect_exits)
                 && !timeout.timed_out_with(|| frame.path_timing.snapshot())
             {
@@ -2613,13 +2622,9 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             report_path_timeout(tid, timeout, frame, shared_state);
             return Err(ExecError::Timeout);
         }
-        if frame.at_independent_entry_boundary() {
-            if let Some(execution) = &mut frame.region_execution {
-                execution.ordinary_effect = Some(region_merge::ordinary_effect::Frontier::SharedEntry);
-                return Ok(Run::Suspended);
-            }
+        if frame.at_shared_entry_boundary() {
             frame.capture_path_smt_stats();
-            for (continuation, checkpoint) in frame.restore_independent_entries(solver).unwrap() {
+            for (continuation, checkpoint) in frame.restore_entries(solver).unwrap() {
                 task_fraction.halve();
                 fork_sink.submit_entry_continuation(Task {
                     id: task_id,
@@ -2630,38 +2635,6 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     state: task_state,
                     stop_conditions,
                 });
-            }
-        }
-        if frame.at_shared_entry_boundary() {
-            assert!(frame.region_execution.is_none(), "共用访存返回后应回到原执行入口");
-            // 原符号在共用访存结束前未参与执行。恢复入口身份和约束后继续正常执行，
-            // 这次调度不产生 Sail 分支或 guard，也不消耗分支额度。
-            let (mut unsigned, signedness) = frame.detach_unsigned_entry().unwrap();
-            let (signed_sat, unsigned_sat) = solver.shared_entry_feasibility(signedness);
-            let predicate = smtlib::Exp::Var(signedness);
-            match (signed_sat.is_sat()?, unsigned_sat.is_sat()?) {
-                (false, false) => return Ok(Run::Dead),
-                (true, false) => solver.assert(smtlib::Exp::Not(Box::new(predicate))),
-                (false, true) => {
-                    *frame = unsigned;
-                    solver.assert(predicate);
-                }
-                (true, true) => {
-                    let info = SourceLoc::unknown();
-                    unsigned.capture_path_smt_stats();
-                    let unsigned_checkpoint = checkpoint(solver).with_assertion(predicate.clone(), info);
-                    solver.assert(smtlib::Exp::Not(Box::new(predicate)));
-                    task_fraction.halve();
-                    fork_sink.submit_entry_continuation(Task {
-                        id: task_id,
-                        fraction: task_fraction.clone(),
-                        frame: freeze_frame(&unsigned),
-                        checkpoint: unsigned_checkpoint,
-                        fork_cond: None,
-                        state: task_state,
-                        stop_conditions,
-                    });
-                }
             }
         }
         path_account::step(frame.function_name, frame.pc);

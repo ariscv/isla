@@ -1,427 +1,237 @@
-//! RISC-V 编码入口规划，保留原编码域及各自的入口签名。
+//! 依据编码守卫和执行入口的 IR 规划公共执行前缀。
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
 use isla_lib::bitvector::BV;
-use isla_lib::error::ExecError;
-use isla_lib::executor::LocalFrame;
-use isla_lib::ir::regions::instruction_operands;
-use isla_lib::ir::{ExitCause, Exp as IrExp, Instr, Loc, Name, SharedState, Val};
-use isla_lib::primop_util::{length_bits, smt_value};
-use isla_lib::smt::smtlib::{bits64, Exp};
-use isla_lib::smt::{checkpoint, Checkpoint, Config, Context, SmtResult, Solver, Sym};
+use isla_lib::executor::{entry_prefix, EntryResume, LocalFrame, TaskState};
+use isla_lib::ir::{Name, SharedState, Val};
+use isla_lib::smt::smtlib::Exp;
+use isla_lib::smt::{Checkpoint, Sym};
 use isla_lib::source_loc::SourceLoc;
 
-mod independent;
+#[cfg(test)]
+mod tests;
 
-pub(super) enum Rv64Memory {
-    Load,
-    Store,
-    Amo,
-}
-
-pub(super) fn select(arch: &str, xlen: &str, name: &str) -> Option<Rv64Memory> {
-    if arch != "riscv" || xlen != "64" {
-        return None;
-    }
-    match name {
-        "zLOAD" => Some(Rv64Memory::Load),
-        "zSTORE" => Some(Rv64Memory::Store),
-        "zAMO" => Some(Rv64Memory::Amo),
-        _ => None,
-    }
-}
-
-impl Rv64Memory {
-    pub(super) fn sharing<B: BV>(&self, instruction: &Val<B>, shared: &SharedState<B>) -> Option<Sharing> {
-        match self {
-            Self::Load => shared_load(instruction, shared),
-            Self::Store => None,
-            Self::Amo => independent::shared_amo(instruction, shared),
-        }
-    }
-}
-
-type ResumePoint = (Name, usize);
-
-pub(super) enum Sharing {
-    Load(Sym, ResumePoint),
-    Independent { fields: Vec<Sym>, resume_at: ResumePoint },
-}
-
-struct IndependentGroup<B> {
+struct SharedGroup<B> {
     members: Vec<usize>,
     originals: Vec<Checkpoint<B>>,
-    resume_at: ResumePoint,
-}
-
-pub(super) struct EntryTwins {
-    pub(super) unsigned_index: usize,
-    signedness: Sym,
-    resume_at: ResumePoint,
+    resume_at: Arc<[EntryResume]>,
 }
 
 pub(super) struct Entry<B> {
     pub(super) index: usize,
-    pub(super) encoding: Val<B>,
     pub(super) checkpoint: Checkpoint<B>,
-    pub(super) twins: Option<EntryTwins>,
-    independent: Option<IndependentGroup<B>>,
+    group: Option<SharedGroup<B>>,
 }
 
 impl<B: BV> Entry<B> {
+    pub(super) fn members(&self) -> &[usize] {
+        self.group.as_ref().map_or(std::slice::from_ref(&self.index), |group| &group.members)
+    }
+
     pub(super) fn with_frame<'ir>(&self, initial: LocalFrame<'ir, B>, roots: usize) -> LocalFrame<'ir, B> {
-        if let Some(group) = &self.independent {
-            return initial.with_independent_path_roots(
+        match &self.group {
+            Some(group) => initial.with_shared_path_roots(
                 &group.members,
                 roots,
-                group.resume_at,
+                group.resume_at.clone(),
                 self.checkpoint.clone(),
                 group.originals.clone(),
-            );
-        }
-        match &self.twins {
-            Some(twins) => initial.with_shared_path_root(
-                self.index,
-                twins.unsigned_index,
-                roots,
-                twins.signedness,
-                twins.resume_at,
             ),
             None => initial.with_path_root(self.index, roots),
         }
     }
 }
 
-/// 仅在 RISC-V LOAD 的真实载荷和访存返回位置可确定时选择优化。
-fn shared_load<B: BV>(instruction: &Val<B>, shared: &SharedState<B>) -> Option<Sharing> {
-    let load = shared.symtab.get("zLOAD")?;
-    let Val::Ctor(ctor, payload) = instruction else { return None };
-    if *ctor != load {
-        return None;
-    }
-    let Val::Struct(fields) = payload.as_ref() else { return None };
-    let rs1_field = shared.symtab.get("ztuplez3z5bv12_z5bv5_z5bv5_z5bool_z5i641")?;
-    let sign_field = shared.symtab.get("ztuplez3z5bv12_z5bv5_z5bv5_z5bool_z5i643")?;
-    let width_field = shared.symtab.get("ztuplez3z5bv12_z5bv5_z5bv5_z5bool_z5i644")?;
-    let Some(Val::Symbolic(sign)) = fields.get(&sign_field) else { return None };
-    let execute = shared.symtab.get("zexecute")?;
-    let read = shared.symtab.get("zvmem_read")?;
-    let extend = shared.symtab.get("zextend_value")?;
-    let (_, _, instructions) = shared.functions.get(&execute)?;
-    let mut extensions = instructions.iter().enumerate().filter_map(|(pc, instruction)| match instruction {
-        Instr::Call(_, false, name, args, _) if *name == extend => Some((pc, args.as_slice())),
-        _ => None,
-    });
-    let (extend_pc, [IrExp::Id(sign_slot), _]) = extensions.next()? else { return None };
-    if extensions.next().is_some() {
-        return None;
-    }
-    let before_extend = &instructions[..extend_pc];
-    let read_pc = before_extend
-        .iter()
-        .rposition(|instruction| matches!(instruction, Instr::Call(_, false, name, _, _) if *name == read))?;
-    let Instr::Call(_, false, _, read_args, _) = &instructions[read_pc] else { unreachable!() };
-    let [IrExp::Id(base_slot), _, IrExp::Id(width_slot), ..] = read_args.as_slice() else { return None };
-
-    let (clause, input) =
-        instructions[..read_pc].iter().enumerate().rev().find_map(|(pc, instruction)| match instruction {
-            Instr::Jump(IrExp::Kind(ctor, value), target, _) if *ctor == load && *target > extend_pc => {
-                match value.as_ref() {
-                    IrExp::Id(input) => Some((pc, *input)),
-                    _ => None,
-                }
-            }
-            _ => None,
-        })?;
-    let required_fields = [(rs1_field, *base_slot), (sign_field, *sign_slot), (width_field, *width_slot)];
-    let mut extracted = 0u8;
-    for (pc, instruction) in instructions.iter().enumerate().take(read_pc + 1).skip(clause + 1) {
-        if let Instr::Copy(Loc::Id(slot), IrExp::Field(record, field), _) = instruction {
-            if matches!(record.as_ref(), IrExp::Unwrap(ctor, value)
-                if *ctor == load && matches!(value.as_ref(), IrExp::Id(value) if *value == input))
-            {
-                // 只认这条 LOAD 的原字段，其他字段也不能写入这三个槽。
-                if let Some(index) = required_fields.iter().position(|(required, _)| required == field) {
-                    let (_, expected) = required_fields[index];
-                    if *slot != expected || extracted & (1 << index) != 0 {
-                        return None;
-                    }
-                    extracted |= 1 << index;
-                } else if required_fields.iter().any(|(_, required)| required == slot) {
-                    return None;
-                }
-                continue;
-            }
+fn conjuncts(exp: &Exp<Sym>) -> Vec<&Exp<Sym>> {
+    let mut terms = Vec::new();
+    let mut pending = vec![exp];
+    while let Some(term) = pending.pop() {
+        match term {
+            Exp::And(lhs, rhs) => pending.extend([rhs.as_ref(), lhs.as_ref()]),
+            Exp::Bool(true) => (),
+            _ => terms.push(term),
         }
-        if let Instr::Goto(handler) = instruction {
-            // solve-state 默认把 Sail 断言移到四条指令的尾部处理块。
-            let [Instr::Jump(condition, pass, _), Instr::Exit(ExitCause::AssertionFailure, _), Instr::Copy(Loc::Id(result), IrExp::Unit, _), Instr::Goto(resume)] =
-                instructions.get(*handler..handler.checked_add(4)?)?
-            else {
-                return None;
+    }
+    terms
+}
+
+fn literal(exp: &Exp<Sym>) -> bool {
+    matches!(exp, Exp::Bool(_) | Exp::Enum(_) | Exp::Bits64(_) | Exp::Bits(_))
+}
+
+fn pinned(mut term: &Exp<Sym>) -> Option<(Sym, Exp<Sym>)> {
+    use Exp::*;
+    let mut negated = false;
+    while let Not(inner) = term {
+        negated = !negated;
+        term = inner;
+    }
+    match term {
+        Var(sym) => Some((*sym, Bool(!negated))),
+        Eq(lhs, rhs) | Neq(lhs, rhs) => {
+            let (sym, value) = match (lhs.as_ref(), rhs.as_ref()) {
+                (Var(sym), value) | (value, Var(sym)) => (*sym, value),
+                _ => return None,
             };
-            if *handler <= extend_pc
-                || *pass != *handler + 2
-                || *resume != pc + 1
-                || *result == input
-                || required_fields.iter().any(|(_, slot)| result == slot)
-                || expression_uses_names(condition, &[input, *sign_slot])
-            {
-                return None;
+            let equality = matches!(term, Eq(..)) != negated;
+            match value {
+                value if equality && literal(value) => Some((sym, value.clone())),
+                Bool(b) => Some((sym, Bool(!b))),
+                _ => None,
             }
-            continue;
         }
-        if matches!(instruction, Instr::Jump(..) | Instr::Goto(..) | Instr::Exit(..) | Instr::Arbitrary | Instr::End) {
-            return None;
-        }
-        let (arguments, destination, implicit) = instruction_operands(instruction);
-        let reads_instruction_or_sign = |name: Name| name == input || name == *sign_slot;
-        if arguments.into_iter().any(|argument| expression_uses_names(argument, &[input, *sign_slot]))
-            || implicit.is_some_and(reads_instruction_or_sign)
-            || destination.is_some_and(|location| {
-                let name = location.id();
-                reads_instruction_or_sign(name)
-                    || (extracted & 1 != 0 && name == *base_slot)
-                    || (extracted & 4 != 0 && name == *width_slot)
-            })
-        {
-            return None;
-        }
-    }
-    if extracted != 0b111 {
-        return None;
-    }
-    Some(Sharing::Load(*sign, (execute, read_pc + 1)))
-}
-
-fn expression_uses_names(expression: &IrExp<Name>, names: &[Name]) -> bool {
-    match expression {
-        IrExp::Id(name) | IrExp::Ref(name) => names.contains(name),
-        IrExp::Kind(_, expression) | IrExp::Unwrap(_, expression) | IrExp::Field(expression, _) => {
-            expression_uses_names(expression, names)
-        }
-        IrExp::Call(_, args) => args.iter().any(|arg| expression_uses_names(arg, names)),
-        IrExp::Struct(_, fields) => fields.iter().any(|(_, value)| expression_uses_names(value, names)),
-        _ => false,
+        _ => None,
     }
 }
 
-struct LoadEncoding {
-    code: u64,
+struct EncodingGuard {
     guard: Exp<Sym>,
-    word: Exp<Sym>,
+    fixed: HashMap<Sym, Exp<Sym>>,
 }
 
-fn proven<B: BV>(solver: &mut Solver<B>, counterexample: Exp<Sym>) -> bool {
-    // 入口合并是可选优化。没有证明时，两份编码检查点继续各自执行。
-    solver.check_sat_with(&counterexample, SourceLoc::unknown()) == SmtResult::Unsat
-}
-
-fn specialize(exp: &Exp<Sym>, sign: Sym, unsigned: bool) -> Exp<Sym> {
-    exp.map_var(&mut |symbol| Ok::<_, ()>(if *symbol == sign { Exp::Bool(unsigned) } else { Exp::Var(*symbol) }))
-        .unwrap()
-        .eval()
-}
-
-fn load_encoding<B: BV>(
-    entry: &Entry<B>,
-    base: &Checkpoint<B>,
-    ctx: &Context,
-    solver: &mut Solver<B>,
-    sign: Sym,
-) -> Result<Option<LoadEncoding>, ExecError> {
-    let loc = SourceLoc::unknown();
-    let mut encoded = Solver::from_checkpoint(ctx, entry.checkpoint.clone());
-    if length_bits(&entry.encoding, &mut encoded, loc)? != 32 {
-        return Ok(None);
+impl EncodingGuard {
+    fn project<B: BV>(point: &Checkpoint<B>, base: &Checkpoint<B>, fields: &HashSet<Sym>) -> Option<Self> {
+        let guard = point.project_encoding_guard(base)?;
+        let fixed =
+            conjuncts(&guard).into_iter().filter_map(pinned).filter(|(field, _)| fields.contains(field)).collect();
+        Some(Self { guard, fixed })
     }
-    let Some((guard, word)) = entry.checkpoint.project_smt_suffix(base, smt_value(&entry.encoding, loc)?) else {
-        return Ok(None);
-    };
-    let opcode_and_funct3 = Exp::Bvand(Box::new(word.clone()), Box::new(bits64(0x707f, 32)));
-    for code in [1, 5, 2, 6] {
-        let word_matches = Exp::Eq(Box::new(opcode_and_funct3.clone()), Box::new(bits64((code << 12) | 3, 32)));
-        let unsigned = code & 4 != 0;
-        let sign_matches = Exp::Eq(Box::new(Exp::Var(sign)), Box::new(Exp::Bool(unsigned)));
-        let bad = Exp::Not(Box::new(Exp::And(Box::new(word_matches), Box::new(sign_matches))));
-        if proven(solver, Exp::And(Box::new(guard.clone()), Box::new(bad))) {
-            return Ok(Some(LoadEncoding {
-                code,
-                guard: specialize(&guard, sign, unsigned),
-                word: specialize(&word, sign, unsigned),
-            }));
+
+    fn residual(&self, deferred: &[u32]) -> Option<Exp<Sym>> {
+        let mut bindings = HashMap::with_capacity(deferred.len());
+        for &field in deferred {
+            let symbol = Sym::from_u32(field);
+            bindings.insert(symbol, self.fixed.get(&symbol)?);
         }
+        // 原守卫蕴含这些取值。在取值下专门化剩余守卫，保留涉及其他操作数的关系。
+        let mut guard = self
+            .guard
+            .map_var(&mut |sym| Ok::<_, ()>(bindings.get(sym).map_or(Exp::Var(*sym), |value| (*value).clone())))
+            .unwrap()
+            .eval();
+        guard.modify(&mut |term| match term {
+            Exp::Eq(a, b) | Exp::Neq(a, b) if literal(a) && literal(b) => {
+                let equal = match (a.as_ref(), b.as_ref()) {
+                    (Exp::Bits64(word), Exp::Bits(bits)) | (Exp::Bits(bits), Exp::Bits64(word)) => {
+                        word.to_vec() == *bits
+                    }
+                    _ => a == b,
+                };
+                *term = Exp::Bool(equal == matches!(term, Exp::Eq(..)));
+            }
+            _ => (),
+        });
+        let guard = guard.eval();
+        (guard != Exp::Bool(false)).then_some(guard)
     }
-    Ok(None)
+}
+
+fn same_domain(a: &Exp<Sym>, b: &Exp<Sym>) -> bool {
+    if a == b {
+        return true;
+    }
+    let a = conjuncts(a);
+    let b = conjuncts(b);
+    a.iter().all(|term| b.contains(term)) && b.iter().all(|term| a.contains(term))
+}
+
+struct Candidate {
+    guard: Exp<Sym>,
+    members: Vec<usize>,
+    resume_at: Arc<[EntryResume]>,
+    work: usize,
+}
+
+impl Candidate {
+    fn work_saved_per_entry(&self) -> f64 {
+        self.work as f64 * (1.0 - 1.0 / self.members.len() as f64)
+    }
+}
+
+pub(super) fn entries<B: BV>(encodings: Vec<(Val<B>, Checkpoint<B>)>) -> Vec<Entry<B>> {
+    encodings.into_iter().enumerate().map(|(index, (_, checkpoint))| Entry { index, checkpoint, group: None }).collect()
 }
 
 pub(super) fn plan<B: BV>(
     encodings: Vec<(Val<B>, Checkpoint<B>)>,
     base: &Checkpoint<B>,
-    share: Option<Sharing>,
-    solver: &Solver<B>,
-) -> Result<Vec<Entry<B>>, ExecError> {
-    let mut entries = encodings
-        .into_iter()
-        .enumerate()
-        .map(|(index, (encoding, checkpoint))| {
-            Some(Entry { index, encoding, checkpoint, twins: None, independent: None })
-        })
-        .collect::<Vec<_>>();
-    if let Some(Sharing::Independent { fields, resume_at }) = &share {
-        independent::group(&mut entries, base, fields, *resume_at);
+    function: Name,
+    arguments: &[Val<B>],
+    shared: &SharedState<B>,
+    task: &TaskState<B>,
+) -> Vec<Entry<B>> {
+    let entries = entries(encodings);
+    if entries.len() < 2 {
+        return entries;
     }
-    if let Some(Sharing::Load(sign, resume_at)) = share {
-        if entries.len() < 2 || solver.no_smt() {
-            return Ok(entries.into_iter().flatten().collect());
-        }
-        let ctx = Context::new(Config::new());
-        let mut proof = Solver::from_checkpoint(&ctx, base.clone());
-        let candidates = entries
-            .iter()
-            .map(|entry| load_encoding(entry.as_ref().unwrap(), base, &ctx, &mut proof, sign))
-            .collect::<Result<Vec<_>, _>>()?;
-        for code in [1, 2] {
-            let matching = |code| {
-                candidates.iter().enumerate().filter_map(move |(index, entry)| {
-                    entry.as_ref().filter(|entry| entry.code == code).map(|entry| (index, entry))
+    let inputs = arguments.iter().flat_map(Val::symbolic_variables).collect();
+    let fields = base.unconstrained_encoding_symbols(inputs);
+    let guards: Vec<_> = entries.iter().map(|entry| EncodingGuard::project(&entry.checkpoint, base, &fields)).collect();
+
+    // 每组候选字段来自实际编码分支之间的差异，无需枚举字段的全部取值。
+    let mut differences = BTreeSet::new();
+    for (index, lhs) in guards.iter().enumerate() {
+        let Some(lhs) = lhs else { continue };
+        for rhs in guards[..index].iter().flatten() {
+            let mut differing: Vec<_> = lhs
+                .fixed
+                .iter()
+                .filter_map(|(field, value)| {
+                    rhs.fixed.get(field).filter(|&other| value != other).map(|_| field.as_u32())
                 })
-            };
-            let signed = matching(code).collect::<Vec<_>>();
-            let unsigned = matching(code | 4).collect::<Vec<_>>();
-            let ([(signed_index, signed)], [(unsigned_index, unsigned)]) = (signed.as_slice(), unsigned.as_slice())
-            else {
-                continue;
-            };
-            let different_domains = Exp::Neq(Box::new(signed.guard.clone()), Box::new(unsigned.guard.clone()));
-            let code_difference = Exp::Bvxor(Box::new(signed.word.clone()), Box::new(unsigned.word.clone()));
-            let different_operands = Exp::And(
-                Box::new(signed.guard.clone()),
-                Box::new(Exp::Neq(Box::new(code_difference), Box::new(bits64(1 << 14, 32)))),
-            );
-            if !proven(&mut proof, Exp::Or(Box::new(different_domains), Box::new(different_operands))) {
-                continue;
+                .collect();
+            differing.sort_unstable();
+            differences.insert(differing);
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for deferred in differences {
+        let mut groups: Vec<(Exp<Sym>, Vec<usize>)> = Vec::new();
+        for (index, guard) in guards.iter().enumerate() {
+            let Some(residual) = guard.as_ref().and_then(|guard| guard.residual(&deferred)) else { continue };
+            if let Some((_, members)) = groups.iter_mut().find(|(guard, _)| same_domain(guard, &residual)) {
+                members.push(index);
+            } else {
+                groups.push((residual, vec![index]));
             }
-
-            // 两支的原编码约束恰好等于公共守卫与各自符号位的合取。
-            let loc = SourceLoc::unknown();
-            let mut merged = Solver::from_checkpoint(&ctx, base.with_assertion(signed.guard.clone(), loc));
-            let word =
-                Exp::Ite(Box::new(Exp::Var(sign)), Box::new(unsigned.word.clone()), Box::new(signed.word.clone()));
-            let entry = entries[*signed_index].as_mut().unwrap();
-            entry.encoding = Val::Symbolic(merged.define_bitvector(word, loc));
-            entry.checkpoint = checkpoint(&mut merged);
-            entry.twins = Some(EntryTwins { unsigned_index: *unsigned_index, signedness: sign, resume_at });
-            entries[*unsigned_index] = None;
         }
-    }
-    Ok(entries.into_iter().flatten().collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use isla_lib::bitvector::b64::B64;
-    use isla_lib::smt::smtlib::{bits64, Exp};
-    use isla_lib::smt::{checkpoint, Checkpoint, Config, Context, SmtResult, Solver, Tactic};
-    use isla_lib::source_loc::SourceLoc;
-
-    fn eq(lhs: Exp<Sym>, rhs: Exp<Sym>) -> Exp<Sym> {
-        Exp::Eq(Box::new(lhs), Box::new(rhs))
-    }
-
-    #[test]
-    fn paired_load_entries_keep_the_exact_encoder_domain() {
-        isla_lib::smt::configure_tastic(Tactic::Qfaufbv);
-        let loc = SourceLoc::unknown();
-        let ctx = Context::new(Config::new());
-        let mut solver = Solver::<B64>::new(&ctx);
-        let signedness = solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, loc);
-        let width = solver.declare_const(isla_lib::smt::smtlib::Ty::BitVec(64), loc);
-        let admitted = solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, loc);
-        let base = checkpoint(&mut solver);
-        let encoding = |word, sign, bytes, extra: bool| {
-            let mut solver = Solver::from_checkpoint(&ctx, base.clone());
-            // 各编码检查点的局部符号编号相同，定义各自独立。
-            let guard = solver.define_const(eq(Exp::Var(signedness), Exp::Bool(sign)), loc);
-            solver.assert(Exp::Var(guard));
-            solver.assert(eq(Exp::Var(width), bits64(bytes, 64)));
-            if extra {
-                solver.assert(Exp::Var(admitted));
-            }
-            (Val::Bits(B64::new(word, 32)), checkpoint(&mut solver))
-        };
-        let unsigned = Name::from_u32(0);
-        let entries = plan(
-            vec![
-                encoding(0x0003_1383, false, 2, true),
-                encoding(0x0003_2383, false, 4, false),
-                encoding(0x0003_5383, true, 2, true),
-                encoding(0x0003_6383, true, 4, true),
-                encoding(0x0003_0383, false, 1, false),
-                encoding(0x0003_4383, true, 1, false),
-            ],
-            &base,
-            Some(Sharing::Load(signedness, (unsigned, 0))),
-            &solver,
-        )
-        .expect("编码域证明可完成");
-        assert_eq!(entries.iter().map(|entry| entry.index).collect::<Vec<_>>(), vec![0, 1, 3, 4, 5]);
-        let mut paired = Solver::from_checkpoint(&ctx, entries[0].checkpoint.clone());
-        for sign in [false, true] {
-            assert_eq!(paired.check_sat_with(&eq(Exp::Var(signedness), Exp::Bool(sign)), loc), SmtResult::Sat);
+        if groups.iter().all(|(_, members)| members.len() < 2) {
+            continue;
         }
-        assert_eq!(
-            paired.check_sat_with(&Exp::Not(Box::new(eq(Exp::Var(width), bits64(2, 64)))), loc),
-            SmtResult::Unsat
-        );
-        assert_eq!(paired.check_sat_with(&Exp::Not(Box::new(Exp::Var(admitted))), loc), SmtResult::Unsat);
-    }
-
-    #[test]
-    fn one_fixed_instruction_keeps_its_entry() {
-        isla_lib::smt::configure_tastic(Tactic::Qfaufbv);
-        let point = Checkpoint::new();
-        let ctx = Context::new(Config::new());
-        let solver = Solver::new(&ctx);
-        let entries = plan(vec![(Val::Bits(B64::new(0x0003_5383, 32)), point.clone())], &point, None, &solver)
-            .expect("固定指令无需做编码域证明");
-        assert_eq!(entries.len(), 1);
-        assert!(entries[0].twins.is_none());
-    }
-
-    #[test]
-    fn independent_encoding_fields_share_only_the_same_prefix_domain() {
-        isla_lib::smt::configure_tastic(Tactic::Qfaufbv);
-        let loc = SourceLoc::unknown();
-        let ctx = Context::new(Config::new());
-        let mut solver = Solver::<B64>::new(&ctx);
-        let admitted = solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, loc);
-        let aq = solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, loc);
-        let rl = solver.declare_const(isla_lib::smt::smtlib::Ty::Bool, loc);
-        let base = checkpoint(&mut solver);
-        let encoding = |word, acquire, release, admission| {
-            let mut solver = Solver::from_checkpoint(&ctx, base.clone());
-            let guard = solver.define_const(eq(Exp::Var(aq), Exp::Bool(acquire)), loc);
-            solver.assert(Exp::Var(guard));
-            solver.assert(eq(Exp::Var(admitted), Exp::Bool(admission)));
-            solver.assert(eq(Exp::Var(rl), Exp::Bool(release)));
-            (Val::Bits(B64::new(word, 32)), checkpoint(&mut solver))
-        };
-        let encodings = vec![
-            encoding(0x0000_202f, false, false, true),
-            encoding(0x0200_202f, false, true, true),
-            encoding(0x0400_202f, true, false, true),
-            encoding(0x0600_202f, true, true, true),
-            encoding(0x0600_202f, true, true, false),
-        ];
-        let share = Sharing::Independent { fields: vec![aq, rl], resume_at: (Name::from_u32(0), 0) };
-        let entries = plan(encodings, &base, Some(share), &solver).unwrap();
-        assert_eq!(entries.iter().map(|entry| entry.index).collect::<Vec<_>>(), [0, 4]);
-        let mut prefix = Solver::from_checkpoint(&ctx, entries[0].checkpoint.clone());
-        assert_eq!(prefix.check_sat_with(&Exp::Not(Box::new(Exp::Var(admitted))), loc), SmtResult::Unsat);
-        for (a, r) in [(false, false), (false, true), (true, false), (true, true)] {
-            let selectors =
-                Exp::And(Box::new(eq(Exp::Var(aq), Exp::Bool(a))), Box::new(eq(Exp::Var(rl), Exp::Bool(r))));
-            assert_eq!(prefix.check_sat_with(&selectors, loc), SmtResult::Sat);
+        let deferred = deferred.into_iter().map(Sym::from_u32).collect();
+        let (resume_at, work) = entry_prefix(function, arguments, &deferred, shared, task);
+        if work == 0 {
+            continue;
         }
+        let resume_at = Arc::from(resume_at);
+        candidates.extend(groups.into_iter().filter_map(|(guard, members)| {
+            (members.len() > 1).then(|| Candidate { guard, members, resume_at: Arc::clone(&resume_at), work })
+        }));
     }
+
+    // 先选择每个原入口平均能省下最多前缀工作的候选。其余候选可继续使用未分配入口。
+    candidates.sort_by(|a, b| b.work_saved_per_entry().total_cmp(&a.work_saved_per_entry()));
+    let mut entries = entries.into_iter().map(Some).collect::<Vec<_>>();
+    let mut used = vec![false; entries.len()];
+    for Candidate { guard, mut members, resume_at, .. } in candidates {
+        members.retain(|&member| !used[member]);
+        if members.len() < 2 {
+            continue;
+        }
+        let mut prefix = base.with_assertion(guard, SourceLoc::unknown());
+        let mut originals = members
+            .iter()
+            .map(|&index| {
+                used[index] = true;
+                entries[index].take().unwrap().checkpoint
+            })
+            .collect::<Vec<_>>();
+        prefix.reserve_shared_suffix(&mut originals);
+        let index = members[0];
+        let group = Some(SharedGroup { members, originals, resume_at });
+        entries[index] = Some(Entry { index, checkpoint: prefix, group });
+    }
+    entries.into_iter().flatten().collect()
 }

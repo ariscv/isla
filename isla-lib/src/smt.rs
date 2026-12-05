@@ -445,8 +445,46 @@ impl<B: BV> Checkpoint<B> {
         self.project_suffix(base, output, false)
     }
 
-    /// 编码映射的内存事件会改变后续访存守卫的编号，不能替换此类前缀。
+    /// 被前缀延后读取的字段必须来自可独立取值的基点符号。
+    pub fn unconstrained_encoding_symbols(
+        &self,
+        mut inputs: std::collections::HashSet<Sym>,
+    ) -> std::collections::HashSet<Sym> {
+        let mut needed = HashSet::default();
+        let mut free = std::collections::HashSet::new();
+        if let Some(trace) = self.trace() {
+            for (event, guard) in trace.events_with_guards_rev() {
+                if let Some(guard) = guard {
+                    guard.collect_variables(&mut needed);
+                }
+                match event {
+                    Event::Smt(Def::Assert(exp), ..) => exp.collect_variables(&mut needed),
+                    Event::Smt(Def::DefineConst(symbol, exp), ..) => {
+                        inputs.remove(symbol);
+                        if needed.remove(symbol) {
+                            exp.collect_variables(&mut needed);
+                        }
+                    }
+                    Event::Smt(Def::DeclareConst(symbol, Ty::Bool | Ty::Enum(_) | Ty::BitVec(_)), ..) => {
+                        if inputs.remove(symbol) && !needed.contains(symbol) {
+                            free.insert(*symbol);
+                        }
+                    }
+                    _ => (),
+                }
+                if inputs.is_empty() {
+                    break;
+                }
+            }
+        }
+        free
+    }
+
+    /// 访存及周期事件影响后续事件编号与计时，编码前缀包含这类事件时不能投影。
     pub fn project_encoding_guard(&self, base: &Self) -> Option<Exp<Sym>> {
+        if self.cycles != base.cycles {
+            return None;
+        }
         self.project_suffix(base, Exp::Bool(true), true).map(|(guard, _)| guard)
     }
 
@@ -454,16 +492,23 @@ impl<B: BV> Checkpoint<B> {
         assert!(self.num >= base.num, "候选检查点早于投影基点");
         let mut definitions = std::collections::HashMap::new();
         let mut assertions = Vec::new();
+        let mut assigned = HashSet::<Sym, ahash::RandomState>::default();
         let mut cursor = &self.trace;
         for _ in base.num..self.num {
             let segment = cursor.as_ref().as_ref().expect("候选 checkpoint 缺少共同基点祖先");
             for event in segment.head_events() {
+                // 投影不能改写基点符号，也不能跨越编码内的同编号重绑。
+                if encoding
+                    && event.defines().is_some_and(|symbol| symbol.as_u32() < base.next_var || !assigned.insert(symbol))
+                {
+                    return None;
+                }
                 match event {
                     Event::Smt(Def::DefineConst(sym, exp), ..) => {
                         definitions.insert(*sym, exp);
                     }
                     Event::Smt(Def::Assert(exp), ..) => assertions.push(exp),
-                    _ if encoding && event.is_memory_read_or_write() => return None,
+                    _ if encoding && (event.is_memory_read_or_write() || event.is_cycle()) => return None,
                     _ => (),
                 }
             }
@@ -4233,37 +4278,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         (!self.ctx.validation).then_some(self.ctx.solver_options.on_unknown)
     }
 
-    /// 恢复两个原编码时，只额外检查依赖符号位的路径。其余路径的两支与公共前缀
-    /// 等可满足，沿用正常终态或错误叶的可行性检查。
-    pub fn shared_entry_feasibility(&mut self, sign: Sym) -> (SmtResult, SmtResult) {
-        assert!(self.savepoints.is_empty(), "共享入口必须在区域事务提交后恢复");
-        let unsigned = Exp::Var(sign);
-        if let Some(value) = self.structural_bool(&unsigned) {
-            return if value { (Unsat, Sat) } else { (Sat, Unsat) };
-        }
-        let mut needed = HashSet::default();
-        let mut depends_on_sign = false;
-        for event in self.trace.events_rev() {
-            match event {
-                Event::Smt(Def::Assert(assertion), ..) => assertion.collect_variables(&mut needed),
-                Event::Smt(Def::DefineConst(sym, exp), ..) if needed.remove(sym) => exp.collect_variables(&mut needed),
-                Event::Smt(Def::DeclareConst(sym, _), ..) if *sym == sign => break,
-                _ => (),
-            }
-            if needed.contains(&sign) {
-                depends_on_sign = true;
-                break;
-            }
-        }
-        if !depends_on_sign {
-            return (Sat, Sat);
-        }
-
-        let info = SourceLoc::unknown();
-        let signed = Exp::Not(Box::new(unsigned.clone()));
-        (self.check_sat_with(&signed, info), self.check_sat_with(&unsigned, info))
-    }
-
     pub fn branch_checks_skipped(&self) -> bool {
         self.ctx.solver_options.skip_branch_checks || self.no_smt()
     }
@@ -5364,27 +5378,6 @@ mod tests {
     use super::Def::*;
     use super::Exp::*;
     use super::*;
-
-    #[test]
-    fn shared_entry_restores_only_satisfiable_signedness_sides() {
-        configure_tastic(Tactic::Qfaufbv);
-        let loc = SourceLoc::unknown();
-        let ctx = Context::new(Config::new());
-        let mut solver = Solver::<B64>::new(&ctx);
-        let sign = solver.declare_const(Ty::Bool, loc);
-        let other = solver.declare_const(Ty::Bool, loc);
-        let alias = solver.define_const(Exp::Not(Box::new(Exp::Var(sign))), loc);
-
-        // 引用符号位的定义尚未进入任何路径断言，两个编码保持可行。
-        solver.assert(Exp::Var(other));
-        let independent = checkpoint(&mut solver);
-        assert_eq!(solver.shared_entry_feasibility(sign), (Sat, Sat));
-
-        // 约束通过定义间接限制符号位，不能恢复已经不可达的无符号编码。
-        let mut pinned = Solver::from_checkpoint(&ctx, independent);
-        pinned.assert(Exp::Var(alias));
-        assert_eq!(pinned.shared_entry_feasibility(sign), (Sat, Unsat));
-    }
 
     #[cfg(not(feature = "smtperf"))]
     #[test]

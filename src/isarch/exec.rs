@@ -1986,16 +1986,7 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
     // 复用真实编码映射的载荷和守卫；执行入口只接受当前配置中可编码的指令域。
     let entry_encodings = encoding_paths(&fun_args[0], shared_state, &symbolic_regs, lets, cp.clone())?;
     let encoding_roots = entry_encodings.len();
-    let rv64_memory = entry::select(target.arch_name(), target.xlen(), instruction_name);
-    let sharing = if fixed_inputs.instruction.is_none()
-        && can_share_entries(execution_limits, case_quota.is_some() || case_limit.is_some())
-    {
-        rv64_memory.as_ref().and_then(|memory| memory.sharing(&fun_args[0], shared_state))
-    } else {
-        None
-    };
-    let entries = entry::plan(entry_encodings, &cp, sharing, &solver)?;
-    if entries.is_empty() {
+    if encoding_roots == 0 {
         let mut summary = SolveSummary { inapplicable_batches: 1, ..SolveSummary::default() };
         if bound_enabled {
             summary.path_count.enable_bound();
@@ -2009,6 +2000,19 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         });
     }
 
+    let function = shared_state.symtab.lookup("zexecute");
+    let mut path_limits = execution_limits.clone();
+    path_limits.collect_merge_definitions |= samples.path_cache.write.is_some();
+    let task_state = TaskState::new().with_execution_limits(path_limits).with_program_control();
+
+    let entries = if fixed_inputs.instruction.is_none()
+        && can_share_entries(execution_limits, case_quota.is_some() || case_limit.is_some())
+    {
+        entry::plan(entry_encodings, &cp, function, &fun_args, shared_state, &task_state)
+    } else {
+        entry::entries(entry_encodings)
+    };
+
     // 使用checkpoint执行函数，支持错误传播
     let result: Arc<Mutex<SolveCollectorState>> =
         Arc::new(Mutex::new(SolveCollectorState::with_case_quota(case_quota)));
@@ -2019,10 +2023,6 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
             state.summary.path_count.enable_bound();
         }
     }
-
-    let mut path_limits = execution_limits.clone();
-    path_limits.collect_merge_definitions |= samples.path_cache.write.is_some();
-    let task_state = TaskState::new().with_execution_limits(path_limits).with_program_control();
 
     // ExecuteAs 是同一机器指令的中间返回。new_call 保留该路径的寄存器、内存、
     // 路径身份、累计执行时间及分支预算；checkpoint 保留前段约束。
@@ -3134,12 +3134,12 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
     let collector: &ScopedCollector<'ir, '_, B, Mutex<SolveCollectorState>> =
         &|thread, task_id, mut outcome, shared_state, mut solver, collected| {
             let siblings = match &mut outcome {
-                Ok((Run::Finished(_) | Run::Exit, frame)) => frame.restore_independent_entries(&mut solver),
+                Ok((Run::Finished(_) | Run::Exit, frame)) => frame.restore_entries(&mut solver),
                 Err((error, frame))
                     if frame.arm_error().is_some()
                         || matches!(error, ExecError::AssertionFailure(..) | ExecError::MatchFailure(_)) =>
                 {
-                    frame.restore_independent_entries(&mut solver)
+                    frame.restore_entries(&mut solver)
                 }
                 _ => None,
             };
@@ -3153,49 +3153,9 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
                     collect_path(thread, task_id, sibling, shared_state, solver, collected);
                 }
             }
-            // 在访存尚未返回时终结的已完成路径与错误叶也各有两个原编码身份。
-            // 其他中断和超时继续走执行错误处理。
-            let twin = match &mut outcome {
-                Ok((Run::Finished(value), frame)) => frame
-                    .detach_unsigned_entry()
-                    .map(|(unsigned, sign)| (Ok((Run::Finished(value.clone()), unsigned)), sign)),
-                Err((error, frame)) if frame.arm_error().is_some() => {
-                    frame.detach_unsigned_entry().map(|(unsigned, sign)| (Err((error.clone(), unsigned)), sign))
-                }
-                _ => None,
-            };
-            if let Some((unsigned, sign)) = twin {
-                let (signed_sat, unsigned_sat) = solver.shared_entry_feasibility(sign);
-                let signed_frame = match &outcome {
-                    Ok((_, frame)) | Err((_, frame)) => frame,
-                };
-                let unsigned_frame = match &unsigned {
-                    Ok((_, frame)) | Err((_, frame)) => frame,
-                };
-                let recorder = ErrorRecorder {
-                    collected,
-                    reporter: timeout_reporter,
-                    clause: instruction_name,
-                    on_unknown: solver.exploration_on_unknown(),
-                };
-                let keep_unsigned = recorder.terminal_path_is_sat(unsigned_sat, unsigned_frame, shared_state);
-                let keep_signed = recorder.terminal_path_is_sat(signed_sat, signed_frame, shared_state);
-                let predicate = Exp::Var(sign);
-                if keep_unsigned {
-                    let unsigned_checkpoint =
-                        checkpoint(&mut solver).with_assertion(predicate.clone(), SourceLoc::unknown());
-                    let unsigned_solver = Solver::from_checkpoint(solver.context(), unsigned_checkpoint);
-                    collect_path(thread, task_id, unsigned, shared_state, unsigned_solver, collected);
-                }
-                if !keep_signed {
-                    return;
-                }
-                solver.assert(Exp::Not(Box::new(predicate)));
-            }
             collect_path(thread, task_id, outcome, shared_state, solver, collected);
         };
 
-    let function = shared_state.symtab.lookup("zexecute");
     let (args, ret_ty, instrs) = shared_state.functions.get(&function).unwrap();
     let mut initial_frame = LocalFrame::new(function, args, ret_ty, Some(&fun_args), instrs);
     initial_frame.add_regs(&symbolic_regs);
@@ -3208,17 +3168,15 @@ fn run_symbolic_execute_with_target<'ir, B: BV>(
         .into_iter()
         .map(|entry| {
             let id = TaskId::fresh();
-            if rv64_memory.is_some() {
-                log!(
-                    log::SYM_EXEC,
-                    &format!(
-                        "solve_state: {instruction_name} ENTRY_TASK task={} encoding={} twin={:?}",
-                        id.as_usize(),
-                        entry.index,
-                        entry.twins.as_ref().map(|twin| twin.unsigned_index),
-                    )
-                );
-            }
+            log!(
+                log::SYM_EXEC,
+                &format!(
+                    "solve_state: {instruction_name} ENTRY_TASK task={} encoding={} members={:?}",
+                    id.as_usize(),
+                    entry.index,
+                    entry.members(),
+                )
+            );
             entry.with_frame(initial_frame.clone(), encoding_roots).task_with_checkpoint(
                 id,
                 &task_state,
