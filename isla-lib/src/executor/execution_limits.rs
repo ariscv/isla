@@ -582,15 +582,7 @@ impl ControlFlowScope {
     }
 }
 
-/// 同一个访存前缀下无符号读入口的身份与恢复位置。
-#[derive(Clone, Copy, Debug)]
-pub(super) struct SharedEntry {
-    pub unsigned_signature: u64,
-    pub signedness: crate::smt::Sym,
-    pub resume_at: (Name, usize),
-}
-
-pub(super) type PathSignatures = (u64, Option<u64>, Option<Arc<[u64]>>);
+pub(super) type PathSignatures = (u64, Option<Arc<[u64]>>);
 
 /// 每条执行路径的私有限制状态，存储在 `Frame` 中。
 ///
@@ -609,7 +601,6 @@ pub(super) struct ExecutionLimitPathState {
     sample_ordinals: HashMap<ControlFlowScope, u64>,
     sampled_execution_domain: bool,
     path_signature: u64,
-    pub(super) shared_entry: Option<SharedEntry>,
     pub(super) encoding_signatures: Option<Arc<[u64]>>,
 }
 
@@ -627,16 +618,11 @@ impl ExecutionLimitPathState {
     }
 
     pub(super) fn path_signatures(&self) -> PathSignatures {
-        (self.path_signature, self.shared_entry.map(|entry| entry.unsigned_signature), self.encoding_signatures.clone())
+        (self.path_signature, self.encoding_signatures.clone())
     }
 
-    pub(super) fn set_path_signatures(&mut self, (signed, unsigned, encodings): PathSignatures) {
-        self.path_signature = signed;
-        match (&mut self.shared_entry, unsigned) {
-            (Some(entry), Some(signature)) => entry.unsigned_signature = signature,
-            (None, None) => (),
-            _ => panic!("同一区域的入口与交付须保有同一套编码入口"),
-        }
+    pub(super) fn set_path_signatures(&mut self, (signature, encodings): PathSignatures) {
+        self.path_signature = signature;
         self.encoding_signatures = encodings;
     }
 
@@ -653,9 +639,6 @@ impl ExecutionLimitPathState {
     /// 具体化抽样仍然可复现。
     pub(super) fn advance_path_signature(&mut self, direction: bool) {
         self.path_signature = splitmix64((self.path_signature << 1) | direction as u64);
-        if let Some(entry) = &mut self.shared_entry {
-            entry.unsigned_signature = splitmix64((entry.unsigned_signature << 1) | direction as u64);
-        }
         if let Some(signatures) = &mut self.encoding_signatures {
             for signature in Arc::make_mut(signatures) {
                 *signature = splitmix64((*signature << 1) | direction as u64);

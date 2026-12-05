@@ -885,7 +885,7 @@ fn enabled<B: BV>(frame: &LocalFrame<B>, state: &TaskState<B>, info: SourceLoc) 
         && !super::super::region_engine::prefix_resume::active(frame)
 }
 
-fn controls<B: BV>(
+pub(in crate::executor) fn controls<B: BV>(
     function: Name,
     body: &[Instr<Name, B>],
     state: &TaskState<B>,

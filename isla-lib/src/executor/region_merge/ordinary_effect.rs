@@ -6,7 +6,6 @@ use smtlib::Exp::{Eq, Not, Var};
 pub(in crate::executor) enum Frontier {
     Callback(ExecError),
     Terminal,
-    SharedEntry,
 }
 
 pub(in crate::executor) fn is_interrupt<B: BV>(
@@ -99,7 +98,7 @@ pub(super) fn finish<'ir, B: BV>(
     let first_reason =
         effects.iter().find_map(|arm| match arm.region_execution.as_ref()?.ordinary_effect.as_ref()? {
             Frontier::Callback(reason) => Some(reason.clone()),
-            Frontier::Terminal | Frontier::SharedEntry => None,
+            Frontier::Terminal => None,
         });
     if frame.region_execution.is_none() && first_reason.is_none() {
         for arm in &mut effects {
@@ -145,7 +144,7 @@ pub(super) fn finish<'ir, B: BV>(
             debug_assert!(match &effect {
                 Some(Frontier::Callback(_)) => parent.ordinary_effect_exits,
                 Some(Frontier::Terminal) => parent.terminal_exits,
-                Some(Frontier::SharedEntry) | None => true,
+                None => true,
             });
             parent.ordinary_effect = effect;
         }

@@ -1193,6 +1193,10 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
             }
         }
     };
+    if candidate.as_ref().is_ok_and(|region| frame.contains_entry_boundary(|pc| region.nodes.contains(&pc))) {
+        frame.pending_retry_operand = Some((frame.pc, Val::Symbolic(condition)));
+        return Err(ExecError::EntryPrefixBoundary);
+    }
     let replay_join = candidate.as_ref().ok().map(|region| region.join);
     let mut pending_errors = ArmErrorSink::new();
     let mut segmented = false;
@@ -1246,7 +1250,8 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
             } else {
                 let record_start = frame.region_merge_records.len();
                 failure_phase = FailurePhase::ArmExecution;
-                let mut candidate_frame = solver.validates_candidates().then(|| frame.clone());
+                let mut candidate_frame =
+                    (solver.validates_candidates() || frame.has_shared_entries()).then(|| frame.clone());
                 let arm_task_entry = parallel_arms::entry(sink, frame, state, &region, shared, solver);
                 let tx = solver.start_transaction();
                 let defer = solver.defer_region_checks();
@@ -1418,6 +1423,11 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
             }
         }
     };
+    // 延长的区域可能发现初始范围之外的恢复点。保存点已回滚，保留入口分支条件重试。
+    if matches!(result, Err(ExecError::EntryPrefixBoundary)) {
+        frame.pending_retry_operand = Some((frame.pc, Val::Symbolic(condition)));
+        return Err(ExecError::EntryPrefixBoundary);
+    }
     let result = match result {
         Err(error)
             if nested
@@ -3387,6 +3397,9 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
             }),
         }
     };
+    if frame.contains_entry_boundary(|pc| region.nodes.contains(&pc)) {
+        return Err(ExecError::EntryPrefixBoundary);
+    }
     let record_start = frame.region_merge_records.len();
     let mut pending_errors = ArmErrorSink::new();
     let tx = solver.start_transaction();
