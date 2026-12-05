@@ -361,9 +361,9 @@ impl<B: BV> MergeEnumeration<'_, B> {
                 false,
             );
         }
-        // 初始 corpus 的每类单代表带路径上限时，预先为所有类建并行目录会重新落入
-        // 指数级完整枚举。串行 DFS 已按规范顺序检查剩余叶子，能在上限处立即停止。
-        if config.class_cap == Some(1) && config.path_cap.is_some() {
+        // 只有初始 corpus 入口显式选择有界 DFS。通用枚举即使恰好使用单代表和路径上限，
+        // 也必须保留并行分区与完整分区报告语义。
+        if config.bounded_class_dfs {
             return self.enumerate_merges_partition(
                 solver,
                 state,
@@ -883,7 +883,14 @@ impl<B: BV> MergeEnumeration<'_, B> {
                     if measuring && total % 4096 == 0 {
                         measure("progress", class_count, total);
                     }
-                    // 模型见证直接选择后续位分支；前沿仍通过 SAT 检查剪枝。
+                    // 有界初始 corpus 在导出第 N 个守卫类后立即停止：不探测本类
+                    // 剩余投影，也不再探测 DFS 前缀。path_cap 在该入口只限类总数。
+                    if config.bounded_class_dfs && Some(total) == path_cap {
+                        path_truncated = true;
+                        break;
+                    }
+                    // 类内投影上限需要区分处理：它只决定本类是否截断，仍须探测
+                    // 剩余投影来得到准确的类截断标记。
                     if Some(solution_count) == class_cap || Some(total) == path_cap {
                         let leaf =
                             selected.iter().fold(Bool(true), |leaf, bit| And(Box::new(leaf), Box::new(bit.clone())));

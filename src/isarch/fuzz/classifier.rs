@@ -11,6 +11,7 @@ use isla_lib::ir::SharedState;
 use isla_lib::smt::{Config, Context, Solver};
 use isla_lib::source_loc::SourceLoc;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
@@ -22,7 +23,11 @@ fn remaining_class_limit(class_limit: Option<usize>, exported: usize) -> Option<
     class_limit.map(|limit| limit.checked_sub(exported).expect("初始 corpus 守卫类数不得超过上限"))
 }
 
-fn canonicalize_generated_class_ids(samples: &mut [Sample], rows: &[Option<Value>], scenario: &str) {
+fn canonicalize_generated_class_ids(
+    samples: &mut [Sample],
+    rows: &[Option<Value>],
+    scenario: &str,
+) -> BTreeMap<(u64, usize), usize> {
     let mut identities = rows
         .iter()
         .enumerate()
@@ -42,13 +47,31 @@ fn canonicalize_generated_class_ids(samples: &mut [Sample], rows: &[Option<Value
     assert!(identities.windows(2).all(|pair| pair[0].1 != pair[1].1), "初始 corpus 守卫类不得重复");
     let mut previous_path = None;
     let mut rank = 0;
+    let mut class_ids = BTreeMap::new();
     for (index, identity) in identities {
         if previous_path != Some(identity.path_signature) {
             previous_path = Some(identity.path_signature);
             rank = 0;
         }
+        let previous = samples[index].class_id.expect("初始 corpus 枚举样本必须携带类号");
+        assert!(
+            class_ids.insert((samples[index].path_signature, previous), rank).is_none(),
+            "初始 corpus 枚举类号不得重复"
+        );
         samples[index].class_id = Some(rank);
         rank += 1;
+    }
+    class_ids
+}
+
+fn canonicalize_enumeration_class_ids(enumerations: &mut [Value], class_ids: &BTreeMap<(u64, usize), usize>) {
+    for entry in enumerations {
+        let signature = entry["path_signature"].as_u64().expect("初始 corpus 枚举必须记录路径签名");
+        for class in entry["enumeration"]["guard_classes"].as_array_mut().expect("初始 corpus 枚举必须记录守卫类")
+        {
+            let previous = class["class_id"].as_u64().expect("初始 corpus 枚举守卫类必须有类号") as usize;
+            class["class_id"] = json!(class_ids[&(signature, previous)]);
+        }
     }
 }
 
@@ -158,22 +181,30 @@ pub fn run<B: BV>(
     paths.sort_by_key(|p| p.signature);
     let options = &session.options;
     let output = &options.output;
-    let mut generated_initial_corpus = false;
+    let mut generated_initial_corpus = None;
     let mut corpus = if options.corpus.is_some() {
         session.corpus.clone()
     } else {
         assert!(cache.loaded.is_some(), "初始 corpus 只从缓存生成");
         let started = Instant::now();
         let path = output.join("initial-corpus.jsonl");
+        let temporary_path = output.join("initial-corpus.jsonl.tmp");
+        for stale in [&path, &temporary_path] {
+            if stale.exists() {
+                std::fs::remove_file(stale).expect("删除遗留的初始 corpus 文件失败");
+            }
+        }
         let writer =
             isla_lib::executor::samples::outputs::SampleOutputs::open(&[isla_lib::config::SampleOutputConfig {
                 format: isla_lib::config::SampleOutputFormat::V1Jsonl,
-                path: path.clone(),
+                path: temporary_path.clone(),
             }]);
         let mut limits = execution_limits.clone();
         limits.merge_enumeration.enabled = true;
         limits.merge_enumeration.mode = isla_lib::config::MergeEnumerationMode::Samples;
         limits.merge_enumeration.class_cap = Some(1);
+        limits.merge_enumeration.bounded_class_dfs = options.class_limit.is_some();
+        limits.merge_enumeration.path_cap = None;
         limits.merge_enumeration.sample_stride = 1;
         limits.merge_enumeration.enumeration_threads = limits.merge_enumeration.enumeration_threads.min(threads);
         limits.merge_enumeration.max_output_bytes = None;
@@ -181,7 +212,8 @@ pub fn run<B: BV>(
         let mut enumerations = Vec::new();
         let mut exported = 0;
         let mut stopped_by_class_limit = false;
-        for (path_index, resident) in paths.iter().enumerate() {
+        let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
+        for resident in &paths {
             if let Some(remaining) = remaining_class_limit(options.class_limit, exported) {
                 if remaining == 0 {
                     stopped_by_class_limit = true;
@@ -203,7 +235,8 @@ pub fn run<B: BV>(
                 Ok(Some(enumeration)) => enumeration,
                 Ok(None) => panic!("初始 corpus 必须开启枚举"),
                 Err(ExecError::ProgramStopped | ExecError::Smt(SmtError::ProgramStopped)) => {
-                    writer.finish();
+                    drop(writer);
+                    std::fs::remove_file(&temporary_path).expect("删除已取消的初始 corpus 临时文件失败");
                     return Err(format!(
                         "初始 corpus 枚举因 {} 停止，未将未认证输出作为 corpus",
                         isla_lib::executor::program_control::reason().unwrap_or("程序停止")
@@ -217,9 +250,7 @@ pub fn run<B: BV>(
             if let Some(limit) = options.class_limit {
                 assert!(exported <= limit, "初始 corpus 守卫类数不得超过上限");
                 if exported == limit {
-                    stopped_by_class_limit =
-                        enumeration["path_truncated"].as_bool().expect("初始 corpus 枚举必须记录路径截断状态")
-                            || path_index + 1 < paths.len();
+                    stopped_by_class_limit = true;
                 }
             }
             enumerations.push(json!({"path_signature":resident.signature,"enumeration":enumeration}));
@@ -228,32 +259,12 @@ pub fn run<B: BV>(
             }
         }
         writer.finish();
-        let generated =
-            isla_lib::executor::samples::SampleChecker::load(&path, None).expect("读取生成的初始 corpus 失败").samples;
+        let generated = isla_lib::executor::samples::SampleChecker::load(&temporary_path, None)
+            .expect("读取生成的初始 corpus 失败")
+            .samples;
         assert!(!generated.is_empty(), "缓存未生成任何 corpus entry");
         assert_eq!(generated.len(), exported, "初始 corpus 条目数必须与枚举导出数一致");
-        assert!(generated.iter().all(|sample| !sample.truncated), "初始 corpus 不得含截断样本");
-        if let Some(class_limit) = options.class_limit {
-            write_json(
-                &output.join("initial-corpus-enumeration.json"),
-                &json!({"schema_version":1,"class_limit":class_limit,"stopped_by_class_limit":stopped_by_class_limit,
-                    "entries":generated.len(),"paths":enumerations}),
-            );
-            cache.stages.record(
-                "initial_corpus_enumeration",
-                started.elapsed().as_secs_f64(),
-                json!({"entries":generated.len(),"class_cap":1,"sample_stride":1,"class_limit":class_limit,
-                    "stopped_by_class_limit":stopped_by_class_limit}),
-            );
-        } else {
-            write_json(&output.join("initial-corpus-enumeration.json"), &enumerations);
-            cache.stages.record(
-                "initial_corpus_enumeration",
-                started.elapsed().as_secs_f64(),
-                json!({"entries":generated.len(),"class_cap":1,"sample_stride":1}),
-            );
-        }
-        generated_initial_corpus = true;
+        generated_initial_corpus = Some((temporary_path, path, enumerations, stopped_by_class_limit, started));
         generated
     };
     let index_start = Instant::now();
@@ -307,7 +318,7 @@ pub fn run<B: BV>(
     );
     let index_seconds = index_start.elapsed().as_secs_f64();
     let started = Instant::now();
-    let mut corpus_rows = {
+    let mut corpus_rows = match (|| -> Result<Vec<Option<Value>>, String> {
         // 外部语料的兼容性及认证错误在主线程返回；变异工作线程接收的父本均已认证。
         for sample in &corpus {
             for path in &paths {
@@ -320,8 +331,15 @@ pub fn run<B: BV>(
         let mut solvers =
             paths.iter().map(|p| Solver::from_checkpoint(&context, p.checkpoint.clone())).collect::<Vec<_>>();
         let mut rows = Vec::with_capacity(corpus.len());
+        let _checks = isla_lib::executor::program_control::CheckScope::enter(true);
         for batch in corpus.chunks(MODEL_BATCH_SIZE) {
             for input in batch {
+                if isla_lib::executor::program_control::stopping() {
+                    return Err(format!(
+                        "初始 corpus 认证因 {} 停止，未发布正式文件",
+                        isla_lib::executor::program_control::reason().unwrap_or("程序停止")
+                    ));
+                }
                 rows.push(
                     classify_input(input, true, &paths, &mut solvers, &facts, shared, target)
                         .map_err(|error| incompatible(format!("样本 {} 认证失败：{error}", input.sample_id)))?,
@@ -329,13 +347,54 @@ pub fn run<B: BV>(
             }
             eprintln!("[FUZZ_PROGRESS] {}", json!({"certified":true,"completed":rows.len(),"total":corpus.len()}));
         }
-        rows
+        Ok(rows)
+    })() {
+        Ok(rows) => rows,
+        Err(error) => {
+            if let Some((temporary_path, ..)) = &generated_initial_corpus {
+                std::fs::remove_file(temporary_path).expect("删除认证失败的初始 corpus 临时文件失败");
+            }
+            return Err(error);
+        }
     };
-    if generated_initial_corpus {
-        canonicalize_generated_class_ids(&mut corpus, &corpus_rows, &options.scenario);
-        write_lines(&output.join("initial-corpus.jsonl"), &corpus);
+    if let Some((temporary_path, _, enumerations, _, _)) = &mut generated_initial_corpus {
+        let class_ids = canonicalize_generated_class_ids(&mut corpus, &corpus_rows, &options.scenario);
+        write_lines(temporary_path, &corpus);
+        canonicalize_enumeration_class_ids(enumerations, &class_ids);
     }
-    let directory = Directory::reconfirm(&options.scenario, &corpus, &corpus_rows, output)?;
+    let directory = match Directory::reconfirm(&options.scenario, &corpus, &corpus_rows, output) {
+        Ok(directory) => directory,
+        Err(error) => {
+            if let Some((temporary_path, ..)) = &generated_initial_corpus {
+                std::fs::remove_file(temporary_path).expect("删除认证失败的初始 corpus 临时文件失败");
+            }
+            return Err(error);
+        }
+    };
+    if let Some((temporary_path, path, enumerations, stopped_by_class_limit, started)) = generated_initial_corpus.take()
+    {
+        std::fs::rename(&temporary_path, &path).expect("原子发布初始 corpus 失败");
+        if let Some(class_limit) = options.class_limit {
+            write_json(
+                &output.join("initial-corpus-enumeration.json"),
+                &json!({"schema_version":1,"class_limit":class_limit,"stopped_by_class_limit":stopped_by_class_limit,
+                    "entries":corpus.len(),"paths":enumerations}),
+            );
+            cache.stages.record(
+                "initial_corpus_enumeration",
+                started.elapsed().as_secs_f64(),
+                json!({"entries":corpus.len(),"class_cap":1,"sample_stride":1,"class_limit":class_limit,
+                    "stopped_by_class_limit":stopped_by_class_limit}),
+            );
+        } else {
+            write_json(&output.join("initial-corpus-enumeration.json"), &enumerations);
+            cache.stages.record(
+                "initial_corpus_enumeration",
+                started.elapsed().as_secs_f64(),
+                json!({"entries":corpus.len(),"class_cap":1,"sample_stride":1}),
+            );
+        }
+    }
     for row in corpus_rows.iter_mut().flatten() {
         let identity = directory.identity(&options.scenario, row);
         row["sample"]["class_id"] = json!(directory.classes[&identity].0);
@@ -482,4 +541,36 @@ fn 初始_corpus_类数上限按剩余额度精确分配() {
     assert_eq!(remaining_class_limit(Some(3), 0), Some(3));
     assert_eq!(remaining_class_limit(Some(3), 2), Some(1));
     assert_eq!(remaining_class_limit(Some(3), 3), Some(0));
+    assert!(!isla_lib::config::MergeEnumerationConfig::default().bounded_class_dfs);
+}
+
+#[cfg(test)]
+#[test]
+fn 初始_corpus_报告与正式语料共用规范类号() {
+    let mut samples =
+        vec![super::tests::example_sample(), super::tests::example_sample(), super::tests::example_sample()];
+    for (sample, (path_signature, class_id)) in samples.iter_mut().zip([(20, 0), (10, 4), (10, 8)]) {
+        sample.path_signature = path_signature;
+        sample.class_id = Some(class_id);
+    }
+    let rows = vec![
+        Some(json!({"path_signature":20,"guard_vector":"b"})),
+        Some(json!({"path_signature":10,"guard_vector":"z"})),
+        Some(json!({"path_signature":10,"guard_vector":"a"})),
+    ];
+    let class_ids = canonicalize_generated_class_ids(&mut samples, &rows, "固定夹具");
+    assert_eq!(samples.iter().map(|sample| sample.class_id).collect::<Vec<_>>(), [Some(0), Some(1), Some(0)]);
+
+    let mut enumerations = vec![
+        json!({"path_signature":20,"enumeration":{"guard_classes":[{"class_id":0}]}}),
+        json!({"path_signature":10,"enumeration":{"guard_classes":[{"class_id":4},{"class_id":8}]}}),
+    ];
+    canonicalize_enumeration_class_ids(&mut enumerations, &class_ids);
+    assert_eq!(
+        enumerations,
+        vec![
+            json!({"path_signature":20,"enumeration":{"guard_classes":[{"class_id":0}]}}),
+            json!({"path_signature":10,"enumeration":{"guard_classes":[{"class_id":1},{"class_id":0}]}}),
+        ]
+    );
 }

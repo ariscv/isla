@@ -1658,6 +1658,10 @@ pub struct ExecutionLimitsConfig {
 pub struct MergeEnumerationConfig {
     pub enabled: bool,
     pub mode: MergeEnumerationMode,
+    /// 初始 corpus 入口专用：使用按规范前缀提前停止的有界 DFS。
+    ///
+    /// 通用枚举始终保留并行分区路径；不能从其他额度字段隐式推断此选项。
+    pub bounded_class_dfs: bool,
     pub class_cap: Option<usize>,
     pub path_cap: Option<usize>,
     pub sample_stride: usize,
@@ -1696,6 +1700,7 @@ impl Default for MergeEnumerationConfig {
         Self {
             enabled: false,
             mode: MergeEnumerationMode::Samples,
+            bounded_class_dfs: false,
             class_cap: None,
             path_cap: None,
             sample_stride: 1,
