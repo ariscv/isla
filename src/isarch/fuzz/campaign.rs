@@ -302,6 +302,10 @@ impl Drop for ProducerStopGuard<'_> {
     }
 }
 
+fn prepared_capacity(workers: usize, producers: usize) -> usize {
+    workers.checked_mul(4).expect("预备队列容量溢出").max(producers).max(16)
+}
+
 fn send_prepared(prepared_tx: &Sender<Prepared>, mut prepared: Prepared, stop: &ProducerStop) -> bool {
     loop {
         if difftest::cancelled_requested() || stop.requested.load(Ordering::SeqCst) {
@@ -678,9 +682,11 @@ pub(super) fn run<B: BV>(
             options.budget.map(|budget| budget - ((budget as u128 * options.control_percent as u128) / 100) as usize);
         let model_cancellation = options.difftest.is_none().then(difftest::CampaignCancellation::new);
         let mut hardware = options.difftest.clone().map(DifftestExecutor::new);
-        let producer_threads = threads.max(1).min(options.budget.unwrap_or(threads.max(1)).max(1));
-        let prepared_capacity =
-            options.difftest.as_ref().map_or(producer_threads, |config| config.workers * 2).max(producer_threads);
+        let producer_threads = options
+            .fuzz_producers
+            .unwrap_or_else(|| threads.max(1).min(options.budget.unwrap_or(threads.max(1)).max(1)));
+        let workers = options.difftest.as_ref().map_or(threads, |config| config.workers);
+        let prepared_capacity = prepared_capacity(workers, producer_threads);
         let stop = ProducerStop::default();
 
         let mut results = Results {
@@ -724,6 +730,7 @@ pub(super) fn run<B: BV>(
                 }))
             };
             let mut producers = Vec::with_capacity(producer_threads);
+            let producer_stop_guard = ProducerStopGuard::new(stop);
             for _ in 0..producer_threads {
                 let prepared_tx = prepared_tx.clone();
                 producers.push(scope.spawn(move || {
@@ -975,6 +982,7 @@ pub(super) fn run<B: BV>(
                     preparation
                 }));
             }
+            producer_stop_guard.disarm();
             drop(prepared_tx);
             let mut preparation = Preparation::default();
             for producer in producers {
@@ -1039,7 +1047,7 @@ pub(super) fn run<B: BV>(
             results.samples,
             results.records,
             results.judged,
-            json!({"campaign_seconds":started.elapsed().as_secs_f64(),"generate_seconds":preparation.generate_seconds,
+            json!({"campaign_seconds":started.elapsed().as_secs_f64(),"producers":producer_threads,"prepared_capacity":prepared_capacity,"generate_seconds":preparation.generate_seconds,
                 "fast_seconds":preparation.fast_seconds,"hardware_seconds":hardware_seconds,
                 "certify_seconds":preparation.certify_seconds,"solver_attempts":preparation.attempts,
                 "exhausted_requests":preparation.exhausted,"certified":results.certificates.len(),
