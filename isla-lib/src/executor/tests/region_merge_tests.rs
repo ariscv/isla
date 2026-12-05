@@ -1710,6 +1710,7 @@ fn region_merge_unique_retry_gate_preserves_guard_checkpoint_and_fraction() {
         verified_prefix: None,
         wave_stop: None,
         continuation_pc: None,
+        entry_boundary_exit: None,
         ordinary_effect_exits: false,
         terminal_exits: false,
         ordinary_effect: None,

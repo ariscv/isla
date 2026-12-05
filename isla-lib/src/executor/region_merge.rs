@@ -112,6 +112,7 @@ pub(super) struct RegionExecution {
     pub verified_prefix: Option<prefix_commit::Cut>,
     pub(super) wave_stop: Option<WaveStop>,
     pub(super) continuation_pc: Option<normal_continuation::Pause>,
+    pub(super) entry_boundary_exit: Option<usize>,
     pub(super) ordinary_effect_exits: bool,
     pub(super) ordinary_effect: Option<ordinary_effect::Frontier>,
     pub(super) terminal_exits: bool,
@@ -1193,10 +1194,6 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
             }
         }
     };
-    if candidate.as_ref().is_ok_and(|region| frame.contains_entry_boundary(|pc| region.nodes.contains(&pc))) {
-        frame.pending_retry_operand = Some((frame.pc, Val::Symbolic(condition)));
-        return Err(ExecError::EntryPrefixBoundary);
-    }
     let replay_join = candidate.as_ref().ok().map(|region| region.join);
     let mut pending_errors = ArmErrorSink::new();
     let mut segmented = false;
@@ -1650,6 +1647,7 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
         verified_prefix: None,
         wave_stop: None,
         continuation_pc: None,
+        entry_boundary_exit: None,
         ordinary_effect_exits: false,
         terminal_exits: false,
         ordinary_effect: None,
@@ -2051,6 +2049,21 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     info: SourceLoc,
 ) -> Result<RegionResult, ExecError> {
     use smtlib::Exp::{Not, Var};
+    let entry_boundary_exit = {
+        let mut boundaries = frame.entry_boundaries().filter(|(_, pc)| region.nodes.contains(pc));
+        let boundary = boundaries.next().map(|(index, _)| index);
+        // 多个消费点可能在恢复各编码后汇合。保留原区域的逐编码汇合次序与路径签名。
+        if boundary.is_some()
+            && (boundaries.next().is_some()
+                || region.has_back_edge
+                || consumer.is_some()
+                || mode != MergeMode::Adaptive
+                || frame.region_execution.as_ref().is_some_and(|parent| parent.entry_boundary_exit != boundary))
+        {
+            return Err(ExecError::EntryPrefixBoundary);
+        }
+        boundary
+    };
     let record_id = next_region_record();
     let mut base = prepare_region_base(frame, &region, depth, mode, state, info);
     let mut control_retry = if matches!(consumer, Some(ConsumerRetry::LoopControl { .. })) {
@@ -2095,6 +2108,10 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         .then_some(parent.catch_return)
         .flatten()
     });
+    if entry_boundary_exit.is_some() && catch_return.is_some() {
+        return Err(ExecError::EntryPrefixBoundary);
+    }
+    base.region_execution.as_mut().unwrap().entry_boundary_exit = entry_boundary_exit;
     base.region_execution.as_mut().unwrap().catch_return = catch_return;
     let continuation = if consumer.is_none() && catch_return.is_none() {
         normal_continuation::pause_pc(frame, state, shared, &region, mode).map(|pc| normal_continuation::Pause {
@@ -2171,7 +2188,9 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     );
     let live_forks = stats::merge_timing::LiveForks::start();
     let (cost, remote) = arm_task_entry
-        .filter(|_| catcher.is_none() && continuation.is_none() && !ordinary_effect_exits)
+        .filter(|_| {
+            catcher.is_none() && continuation.is_none() && !ordinary_effect_exits && entry_boundary_exit.is_none()
+        })
         .map_or((None, None), |entry| (entry.cost, entry.remote));
     let initial_state = remote.as_ref().map(|_| base.local_state.clone());
     let scheduler = sink.arm_scheduler();
@@ -3397,7 +3416,7 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
             }),
         }
     };
-    if frame.contains_entry_boundary(|pc| region.nodes.contains(&pc)) {
+    if frame.entry_boundaries().any(|(_, pc)| region.nodes.contains(&pc)) {
         return Err(ExecError::EntryPrefixBoundary);
     }
     let record_start = frame.region_merge_records.len();
