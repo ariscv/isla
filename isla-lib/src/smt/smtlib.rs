@@ -573,7 +573,10 @@ impl<V: PartialEq> Exp<V> {
     }
 
     #[allow(clippy::type_complexity)]
-    fn binary_commute_extract(mut self) -> Result<(fn(Box<Self>, Box<Self>) -> Self, Box<Self>, Box<Self>), Self> {
+    fn binary_commute_extract(
+        mut self,
+        lo: u32,
+    ) -> Result<(fn(Box<Self>, Box<Self>) -> Self, Box<Self>, Box<Self>), Self> {
         use Exp::*;
         match &mut self {
             Bvand(lhs, rhs) => Ok((Bvand, Box::new(lhs.take()), Box::new(rhs.take()))),
@@ -582,8 +585,9 @@ impl<V: PartialEq> Exp<V> {
             Bvnand(lhs, rhs) => Ok((Bvnand, Box::new(lhs.take()), Box::new(rhs.take()))),
             Bvnor(lhs, rhs) => Ok((Bvnor, Box::new(lhs.take()), Box::new(rhs.take()))),
             Bvxnor(lhs, rhs) => Ok((Bvxnor, Box::new(lhs.take()), Box::new(rhs.take()))),
-            Bvadd(lhs, rhs) => Ok((Bvadd, Box::new(lhs.take()), Box::new(rhs.take()))),
-            Bvsub(lhs, rhs) => Ok((Bvsub, Box::new(lhs.take()), Box::new(rhs.take()))),
+            // 下推高位切片会丢掉低位产生的进位或借位。
+            Bvadd(lhs, rhs) if lo == 0 => Ok((Bvadd, Box::new(lhs.take()), Box::new(rhs.take()))),
+            Bvsub(lhs, rhs) if lo == 0 => Ok((Bvsub, Box::new(lhs.take()), Box::new(rhs.take()))),
             _ => Err(self),
         }
     }
@@ -591,7 +595,7 @@ impl<V: PartialEq> Exp<V> {
     pub fn commute_extract(&mut self) {
         use Exp::*;
         if let Extract(hi, lo, exp) = self {
-            match std::mem::replace(&mut **exp, Bool(false)).binary_commute_extract() {
+            match std::mem::replace(&mut **exp, Bool(false)).binary_commute_extract(*lo) {
                 Ok((op, lhs, rhs)) => *self = op(Box::new(Extract(*hi, *lo, lhs)), Box::new(Extract(*hi, *lo, rhs))),
                 Err(mut orig_exp) => {
                     std::mem::swap(&mut **exp, &mut orig_exp);
@@ -1088,6 +1092,37 @@ mod tests {
     use super::*;
     use crate::smt::{Config, Context, Solver, Unsat};
     use crate::source_loc::SourceLoc;
+
+    #[test]
+    fn commute_extract_preserves_add_sub_semantics() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let lhs = Box::new(Var(solver.declare_const(Ty::BitVec(16), loc)));
+        let rhs = Box::new(Var(solver.declare_const(Ty::BitVec(16), loc)));
+
+        for (op, hi, lo, expected_to_commute) in [
+            (Bvadd as fn(_, _) -> _, 8, 1, false),
+            (Bvsub, 8, 8, false),
+            (Bvadd, 3, 0, true),
+            (Bvsub, 3, 0, true),
+            (Bvxor, 8, 1, true),
+        ] {
+            let original = Extract(hi, lo, Box::new(op(lhs.clone(), rhs.clone())));
+            let mut rewritten = original.clone();
+            rewritten.commute_extract();
+            let different = Neq(Box::new(original.clone()), Box::new(rewritten.clone()));
+            assert_eq!(solver.check_sat_with(&different, loc), Unsat, "切片下推改变了语义：{original:?}");
+
+            let expected = if expected_to_commute {
+                op(Box::new(Extract(hi, lo, lhs.clone())), Box::new(Extract(hi, lo, rhs.clone())))
+            } else {
+                original
+            };
+            assert_eq!(rewritten, expected);
+        }
+    }
 
     #[test]
     fn map_var_preserves_deep_ite_arms_and_variable_order() {

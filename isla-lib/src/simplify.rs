@@ -1550,8 +1550,7 @@ pub fn write_events_in_context<B: BV>(
         write!(buf, "{}(trace", indent).unwrap();
     }
     for event in events.iter().filter(|ev| !opts.just_smt || ev.is_smt()) {
-        require_newline = false;
-        (match event {
+        match event {
             Fork(n, _, _, loc) => {
                 write!(buf, "\n{}  (branch {} \"{}\")", indent, n, loc.location_string(symtab.files()))
             }
@@ -1631,7 +1630,10 @@ pub fn write_events_in_context<B: BV>(
                 write!(buf, ")")
             }
 
-            Smt(def, attrs, loc) if !(opts.hide_uninteresting && attrs.is_uninteresting()) => {
+            Smt(def, attrs, loc) => {
+                if opts.hide_uninteresting && attrs.is_uninteresting() {
+                    continue;
+                }
                 if opts.just_smt {
                     write!(buf, "\n{}", indent)?
                 } else {
@@ -1642,7 +1644,6 @@ pub fn write_events_in_context<B: BV>(
                         tcx.to_mut().insert(*v, ty.clone());
                         write!(buf, "(declare-const {}{} ", opts.variable_prefix, v)?;
                         write_ty(buf, ty, symtab)?;
-                        require_newline = true;
                         write!(buf, ")")?
                     }
                     Def::DeclareFun(v, arg_tys, result_ty) => {
@@ -1712,10 +1713,9 @@ pub fn write_events_in_context<B: BV>(
                 if opts.locations {
                     write!(buf, " ; {}", loc.location_string(symtab.files()))?;
                 }
-                Ok(())
+                require_newline = opts.locations;
+                continue;
             }
-
-            Smt(..) => Ok(()),
 
             ReadMem { value, read_kind, address, bytes, tag_value, opts: _, region: _ } => {
                 write!(buf, "\n{}  (read-mem ", indent)?;
@@ -1774,23 +1774,21 @@ pub fn write_events_in_context<B: BV>(
                 write!(buf, ")")
             }
 
-            ScenarioWriteReg { .. } | ScenarioJoinProbe { .. } => Ok(()),
+            ScenarioWriteReg { .. } | ScenarioJoinProbe { .. } => continue,
+            ReadReg(n, ..) if *n == HAVE_EXCEPTION => continue,
             ReadReg(n, acc, v) => {
-                if *n == HAVE_EXCEPTION {
-                    Ok(())
-                } else {
-                    write!(
-                        buf,
-                        "\n{}  (read-reg |{}| {} ",
-                        indent,
-                        zencode::decode(symtab.to_str(*n)),
-                        accessor_to_string(acc, symtab)
-                    )?;
-                    v.write(buf, shared_state)?;
-                    write!(buf, ")")
-                }
+                write!(
+                    buf,
+                    "\n{}  (read-reg |{}| {} ",
+                    indent,
+                    zencode::decode(symtab.to_str(*n)),
+                    accessor_to_string(acc, symtab)
+                )?;
+                v.write(buf, shared_state)?;
+                write!(buf, ")")
             }
 
+            MarkReg { regs, .. } if regs.is_empty() => continue,
             MarkReg { regs, mark } => {
                 for reg in regs {
                     write!(buf, "\n{}  (mark-reg |{}| \"{}\")", indent, zencode::decode(symtab.to_str(*reg)), mark)?
@@ -1819,7 +1817,8 @@ pub fn write_events_in_context<B: BV>(
                     v.to_string(shared_state)
                 )
             }
-        })?
+        }?;
+        require_newline = false;
     }
     if require_newline {
         write!(buf, "\n{}", indent)?;
@@ -1903,6 +1902,45 @@ mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
     use crate::source_loc::SourceLoc;
+
+    #[test]
+    fn trace_ends_after_assert_location_comment() {
+        use crate::smt::DefAttrs;
+        use std::ffi::{CStr, CString};
+        use z3_sys::*;
+
+        let mut symtab = Symtab::new();
+        symtab.set_files(vec!["trace.sail"]);
+        let shared = SharedState::<B64>::empty(symtab);
+        let loc = SourceLoc::new(0, 12, 3, 12, 9);
+        let events = [
+            Smt(Def::Assert(Exp::Bool(true)), DefAttrs::default(), loc),
+            Smt(Def::Assert(Exp::Bool(false)), DefAttrs::uninteresting(), loc),
+        ];
+        let opts = WriteOpts { hide_uninteresting: true, ..WriteOpts::default() };
+
+        for events in [&events[..1], &events[..]] {
+            let mut bytes = Vec::new();
+            write_events_with_opts(&mut bytes, events, &shared, &opts).unwrap();
+            let trace = String::from_utf8(bytes).unwrap();
+            assert_eq!(trace, "(trace\n  (assert true) ; trace.sail 12:3 - 12:9\n)\n");
+
+            // 将整个执行迹作为 SMT-LIB 项解析，保留注释及外层括号。
+            let input = CString::new(format!(
+                "(declare-fun trace (Bool) Bool)\n(declare-fun assert (Bool) Bool)\n(assert {trace})\n(check-sat)"
+            ))
+            .unwrap();
+            let result = unsafe {
+                let config = Z3_mk_config();
+                let ctx = Z3_mk_context(config);
+                Z3_del_config(config);
+                let result = CStr::from_ptr(Z3_eval_smtlib2_string(ctx, input.as_ptr())).to_owned();
+                Z3_del_context(ctx);
+                result
+            };
+            assert_eq!(result.to_str().unwrap().trim(), "sat");
+        }
+    }
 
     #[test]
     fn deep_smtlib_output_preserves_operand_order_and_delimiters() {
