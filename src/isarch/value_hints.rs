@@ -224,7 +224,7 @@ pub struct SolveBatch<B: BV> {
 
 /// 计算一个 clause 的求解批序列：首批恒为自由批（保留无提示档做对照，
 /// signposting 不压缩纯符号路径），其后为作用域内全部 hint 候选批（按
-/// PinSet label 去重）。
+/// 维度和标签去重）。
 pub fn plan_solve_batches<'ir, B: BV>(
     target: &dyn Target<B>,
     value_hints: &[ValueHintConfig],
@@ -250,10 +250,10 @@ pub fn plan_solve_batches<'ir, B: BV>(
 
     let anchors = region_anchors(target.value_hint_regions(), memory_regions)?;
 
-    let mut seen_labels = std::collections::HashSet::new();
+    let mut seen_hints = std::collections::HashSet::new();
     for hint in matching {
         for pin_set in hint_pin_sets(target, hint, clause, &anchors)? {
-            if !seen_labels.insert(pin_set.label.clone()) {
+            if !seen_hints.insert((hint.target, pin_set.label.clone())) {
                 continue;
             }
             detect_prestate_conflicts(&pin_set.pins, cli_prestate, &shared_state.symtab)?;

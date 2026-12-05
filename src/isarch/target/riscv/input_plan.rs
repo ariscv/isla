@@ -1,10 +1,16 @@
 //! RISC-V 编码分片的载荷布局和前态值域提示。
 
 use super::pma::{PmaRegionConfig, PmaSize};
+use super::InstructionCodec;
 use crate::isarch::encoding_slices::{EncodingField, EncodingFieldKind, EncodingLayout};
 use crate::isarch::exec::FixedInstruction;
 use crate::isarch::value_hints::ValueHintRegisters;
 use isla_lib::config::ValueHintTarget;
+
+pub(crate) const INSTRUCTION_CODECS: &[InstructionCodec] = &[
+    InstructionCodec { width: 32, encoder: "zencdec_forwards", decoder: "zext_decode" },
+    InstructionCodec { width: 16, encoder: "zencdec_compressed_forwards", decoder: "zext_decode_compressed" },
+];
 
 const NF: EncodingField =
     EncodingField { name: "nf", kind: EncodingFieldKind::I64, values: Some(&[2, 3, 4, 5, 6, 7, 8]), default: None };
@@ -35,7 +41,7 @@ pub(super) fn clause_layout(clause: &str) -> Option<EncodingLayout> {
         "zVLXSEGTYPE" | "zVSXSEGTYPE" => INDEXED_SEGMENT,
         _ => return None,
     };
-    Some(EncodingLayout { instruction_union: "zinstruction", encoder: "zencdec_forwards", fields })
+    Some(EncodingLayout { instruction_union: "zinstruction", width: 32, fields })
 }
 
 pub(crate) fn instruction_width_matches(FixedInstruction { bits, width }: FixedInstruction) -> bool {

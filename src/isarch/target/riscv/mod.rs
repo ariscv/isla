@@ -3,7 +3,7 @@ use super::*;
 mod input_plan;
 mod platform;
 pub mod pma;
-pub(crate) use input_plan::instruction_width_matches;
+pub(crate) use input_plan::{instruction_width_matches, INSTRUCTION_CODECS};
 pub use platform::RiscvPlatformConfig;
 
 #[cfg(test)]
@@ -168,6 +168,10 @@ impl<B: BV> Default for RV32<B> {
 }
 
 impl<B: BV> Target<B> for RV32<B> {
+    fn instruction_codecs(&self) -> &'static [InstructionCodec] {
+        INSTRUCTION_CODECS
+    }
+
     fn encoding_slice_layout(&self, clause: &str) -> Option<EncodingLayout> {
         input_plan::clause_layout(clause)
     }
@@ -281,6 +285,10 @@ impl<B: BV> Default for RV64<B> {
 }
 
 impl<B: BV> Target<B> for RV64<B> {
+    fn instruction_codecs(&self) -> &'static [InstructionCodec] {
+        INSTRUCTION_CODECS
+    }
+
     fn encoding_slice_layout(&self, clause: &str) -> Option<EncodingLayout> {
         input_plan::clause_layout(clause)
     }

@@ -222,6 +222,17 @@ pub trait MemoryCallbacks<B>: fmt::Debug + MemoryCallbacksClone<B> + Send + Sync
         false
     }
 
+    /// 提供必须在读取内容前检查的地址约束。
+    fn symbolic_read_address_constraint(
+        &self,
+        _: &[Region<B>],
+        _: &mut Solver<B>,
+        _: &Val<B>,
+        _: u32,
+    ) -> Option<Exp<Sym>> {
+        None
+    }
+
     /// 读回调返回已知数据或为本次读取分配的符号。布尔值表示是否向 solver 追加了**读地址约束**
     /// （例如数组内存模型的判死区域 NOT 链）：为真时 `read_symbolic` 会在
     /// 回调返回后立即检查可满足性，约束与路径上更早的断言矛盾（例如模型侧
@@ -625,11 +636,11 @@ impl<B: BV> Memory<B> {
     ) -> Result<ReadSource<'_, B>, ExecError> {
         let array_reads =
             !opts.is_ifetch && self.client_info.as_ref().is_some_and(|client| client.handles_concrete_reads());
+        let callback_constrains =
+            !opts.is_ifetch && self.client_info.as_ref().is_some_and(|client| client.constrains_symbolic_reads());
         let concrete_addr = match address {
             Val::Bits(address) => address.lower_u64(),
             Val::Symbolic(address) => {
-                let callback_constrains = !opts.is_ifetch
-                    && self.client_info.as_ref().is_some_and(|client| client.constrains_symbolic_reads());
                 let info = SourceLoc::unknown();
                 // 只用低 64 位解析区域，后端和读事件仍收到原始地址。
                 let addr_exp =
@@ -662,26 +673,21 @@ impl<B: BV> Memory<B> {
                 )? {
                     Overlap::Unique(address) => address,
                     Overlap::NoOverlap => {
-                        for (_, region, choice) in &selected {
+                        // 首轮无重叠，后续只考虑未纳入首轮查询的区域。
+                        for (_, region, choice) in selected.iter().filter(|(_, region, _)| !needs_address(region)) {
                             if let Region::Constrained(range, _) = region {
-                                if !needs_address(region) {
-                                    let valid = Exp::And(
-                                        Box::new(Exp::Bool(u64::from(bytes) == range.end - range.start)),
-                                        Box::new(Exp::Eq(
-                                            Box::new(addr_exp.clone()),
-                                            Box::new(bits64(range.start, 64)),
-                                        )),
-                                    );
-                                    let invalid =
-                                        Exp::And(Box::new(choice.clone()), Box::new(Exp::Not(Box::new(valid))));
-                                    if solver.check_sat_with(&invalid, info).is_sat()? {
-                                        if solver.check_sat_with(&Exp::Not(Box::new(invalid)), info).is_unsat()? {
-                                            return Err(ExecError::BadRead(
-                                                "Constrained read address is not within bounds",
-                                            ));
-                                        }
-                                        return Err(split());
+                                let valid = Exp::And(
+                                    Box::new(Exp::Bool(u64::from(bytes) == range.end - range.start)),
+                                    Box::new(Exp::Eq(Box::new(addr_exp.clone()), Box::new(bits64(range.start, 64)))),
+                                );
+                                let invalid = Exp::And(Box::new(choice.clone()), Box::new(Exp::Not(Box::new(valid))));
+                                if solver.check_sat_with(&invalid, info).is_sat()? {
+                                    if solver.check_sat_with(&Exp::Not(Box::new(invalid)), info).is_unsat()? {
+                                        return Err(ExecError::BadRead(
+                                            "Constrained read address is not within bounds",
+                                        ));
                                     }
+                                    return Err(split());
                                 }
                             }
                             if read_uses_backend(region, array_reads)
@@ -732,6 +738,9 @@ impl<B: BV> Memory<B> {
                 return Err(ExecError::BadRead("Constrained read address is not within bounds"));
             }
         }
+        // 具体区域只有在回调同时接管符号地址时，才把原始符号地址交给回调。
+        let array_reads = array_reads
+            && (!matches!(region, Region::Concrete(..)) || callback_constrains || matches!(address, Val::Bits(_)));
         if read_uses_backend(region, array_reads) {
             return Ok(ReadSource::Backend(region.region_name()));
         }
@@ -890,6 +899,12 @@ impl<B: BV> Memory<B> {
         let tag_value = if tag { Some(solver.declare_bitvector(1, SourceLoc::unknown())) } else { None };
         let tag_ir_value = tag_value.map(Val::Symbolic);
         let (value, constrained) = if let Some(c) = &self.client_info {
+            if let Some(allowed) = c.symbolic_read_address_constraint(&self.regions, solver, &address, bytes) {
+                solver.assert(allowed);
+                if solver.check_sat(SourceLoc::unknown()).is_unsat()? {
+                    return Err(ExecError::BadRead("symbolic address falls in excluded memory region"));
+                }
+            }
             c.symbolic_read(&self.regions, solver, &read_kind, &address, bytes, &tag_ir_value, &opts)
         } else {
             let value = Val::Symbolic(solver.declare_bitvector(8 * bytes, SourceLoc::unknown()));
@@ -1540,11 +1555,18 @@ mod tests {
     }
 
     #[derive(Clone, Debug)]
-    struct ConstrainingReads;
+    struct TestReadCallback {
+        concrete: bool,
+        symbolic: bool,
+    }
 
-    impl MemoryCallbacks<B64> for ConstrainingReads {
+    impl MemoryCallbacks<B64> for TestReadCallback {
+        fn handles_concrete_reads(&self) -> bool {
+            self.concrete
+        }
+
         fn constrains_symbolic_reads(&self) -> bool {
-            true
+            self.symbolic
         }
 
         fn symbolic_read(
@@ -1601,7 +1623,7 @@ mod tests {
                 let mut mem = Memory::<B64>::new();
                 mem.add_region(Region::SymbolicCode(0x1000..0x2000));
                 if callback {
-                    mem.set_client_info(Box::new(ConstrainingReads));
+                    mem.set_client_info(Box::new(TestReadCallback { concrete: false, symbolic: true }));
                 }
                 if excluded {
                     mem.add_region(Region::Excluded(0x1000..0x1004));
@@ -1757,11 +1779,65 @@ mod tests {
         let mut solver = Solver::<B64>::new(&ctx);
         let mut mem = Memory::<B64>::new();
         mem.add_zero_region(0x2000000..0x20c0000);
-        mem.set_client_info(Box::new(ConstrainingReads));
+        mem.set_client_info(Box::new(TestReadCallback { concrete: false, symbolic: true }));
         let address = solver.declare_bitvector(64, SourceLoc::unknown());
         let result = mem.read(Val::Unit, Val::Symbolic(address), Val::I128(8), &mut solver, false, ReadOpts::default());
         assert!(result.is_ok(), "自约束普通读不能在回调前被区域预检查拒绝：{result:?}");
         assert!(solver.trace().to_vec().iter().any(|event| matches!(event, Event::ReadMem { bytes: 8, .. })));
+    }
+
+    #[test]
+    fn 仅接管具体读的回调保持已收窄符号读的区域行为() {
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let address = solver.declare_bitvector(64, loc);
+        solver.assert_eq(Exp::Var(address), bits64(0x1000, 64));
+        let mut memory = Memory::new();
+        memory.add_concrete_region(0x1000..0x1001, HashMap::from([(0x1000, 0x5a)]));
+        memory.add_region(Region::Constrained(0x2000..0x2001, Arc::new(|_| panic!("此地址不命中受约束区域"))));
+        memory.set_client_info(Box::new(TestReadCallback { concrete: true, symbolic: false }));
+
+        let concrete = memory
+            .read(Val::Unit, Val::Bits(B64::new(0x1000, 64)), Val::I128(1), &mut solver, false, ReadOpts::default())
+            .unwrap();
+        assert!(matches!(concrete, Val::Symbolic(_)));
+        let symbolic = memory
+            .read(Val::Unit, Val::Symbolic(address), Val::I128(1), &mut solver, false, ReadOpts::default())
+            .unwrap();
+        assert_eq!(symbolic, Val::Bits(B64::new(0x5a, 8)));
+    }
+
+    #[test]
+    fn 顺序内存先判死再读取受约束初值() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let loc = SourceLoc::unknown();
+        let address = solver.declare_bitvector(64, loc);
+        solver.assert_eq(Exp::Var(address), bits64(0x1000, 64));
+        let mut memory = Memory::new();
+        memory.add_symbolic_region(0x1000..0x1001);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let generator_calls = Arc::clone(&calls);
+        memory.add_region(Region::Constrained(
+            0x1001..0x1002,
+            Arc::new(move |solver| {
+                generator_calls.fetch_add(1, Ordering::Relaxed);
+                solver.define_const(bits64(0x5a, 8), loc)
+            }),
+        ));
+        memory.add_excluded_region(0x1001..0x1002);
+        install_seq_memory(&mut memory, 64, &mut solver, false);
+
+        let result =
+            memory.read(Val::Unit, Val::Symbolic(address), Val::I128(2), &mut solver, false, ReadOpts::default());
+        assert!(matches!(result, Err(ExecError::BadRead("symbolic address falls in excluded memory region"))));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(!solver.trace().to_vec().iter().any(|event| matches!(event, Event::ReadMem { .. })));
     }
 
     #[test]

@@ -59,6 +59,14 @@ impl<B: BV> PreStateCtx<B> {
     }
 }
 
+/// 同一指令宽度下配对的 IR 编码与译码入口。
+#[derive(Clone, Copy)]
+pub struct InstructionCodec {
+    pub width: u32,
+    pub encoder: &'static str,
+    pub decoder: &'static str,
+}
+
 pub trait Target<B: BV>
 where
     Self: Sync,
@@ -72,6 +80,11 @@ where
     }
 
     fn reg_list(&self) -> Vec<String>;
+
+    /// 按编码优先级列出目标的入口。
+    fn instruction_codecs(&self) -> &'static [InstructionCodec] {
+        &[]
+    }
 
     /// 按归一化的 clause 名查询编码分片布局。
     fn encoding_slice_layout(&self, _: &str) -> Option<EncodingLayout> {

@@ -232,6 +232,9 @@ fn 分片批计划_装配与冲突() {
     slice.prestate = BTreeMap::from([("vtype".to_string(), "0x0000000000000010".to_string())]);
     slice.case_limit = Some(2);
     slice.timebox_s = Some(30);
+    let x6_name = shared_state.symtab.get(&zencode::encode("x6")).unwrap();
+    let vtype_name = shared_state.symtab.get(&zencode::encode("vtype")).unwrap();
+    let cli_prestate = HashMap::from([(x6_name, Val::Bits(B64::new(0x8000_0000, 64)))]);
     let batches = plan_slice_batches(
         &RV64::<B64>::default(),
         &[slice.clone()],
@@ -239,7 +242,7 @@ fn 分片批计划_装配与冲突() {
         &shared_state,
         &regs,
         &lets,
-        &HashMap::new(),
+        &cli_prestate,
         None,
     )
     .unwrap()
@@ -247,12 +250,16 @@ fn 分片批计划_装配与冲突() {
     assert_eq!(batches.len(), 8, "自由批 + nf(2..=8)×eew(32) 共 7 片");
     assert_eq!(batches[0].label, None);
     assert!(batches[0].instruction.is_none());
+    assert_eq!(batches[0].prestate, cli_prestate);
     let third = &batches[2];
     assert_eq!(third.label.as_deref(), Some("enc-slice:eew=32,nf=3,rs1=6,vm=1,vs3=8"));
     assert_eq!(third.instruction, Some(FixedInstruction { bits: 0x4203_6327, width: 32 }));
     assert_eq!(third.case_limit, Some(2));
     assert_eq!(third.timeout, Some(30));
-    assert!(third.prestate.contains_key(&shared_state.symtab.get(&zencode::encode("vtype")).unwrap()));
+    assert_eq!(
+        third.prestate,
+        HashMap::from([(x6_name, Val::Bits(B64::new(0x8000_0000, 64))), (vtype_name, Val::Bits(B64::new(0x10, 64))),])
+    );
 
     // CLI --instruction-bits 与分片声明冲突
     assert!(plan_slice_batches(
@@ -268,8 +275,6 @@ fn 分片批计划_装配与冲突() {
     .is_err());
 
     // CLI --prestate 与分片 prestate 同寄存器重复
-    let x6_name = shared_state.symtab.get(&zencode::encode("x6")).unwrap();
-    let cli_prestate = HashMap::from([(x6_name, Val::Bits(B64::new(0x8000_0000, 64)))]);
     let mut conflicting = slice.clone();
     conflicting.prestate.insert("x6".to_string(), "0x0000000080010000".to_string());
     assert!(plan_slice_batches(

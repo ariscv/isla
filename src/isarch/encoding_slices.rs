@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::clause::normalize_clause_name;
 use super::exec::{concrete_function_result, decode_register_bindings, FixedInstruction};
-use super::target::Target;
+use super::target::{InstructionCodec, Target};
 use super::value_hints::SolveBatch;
 
 /// 载荷字段的 IR 类型。
@@ -32,11 +32,11 @@ pub struct EncodingField {
     pub default: Option<u64>,
 }
 
-/// 目标指定编码函数和指令联合类型的 IR 符号及字段布局。
+/// 目标指定指令宽度、联合类型的 IR 符号及字段布局。
 #[derive(Clone, Copy)]
 pub struct EncodingLayout {
     pub instruction_union: &'static str,
-    pub encoder: &'static str,
+    pub width: u32,
     pub fields: &'static [EncodingField],
 }
 
@@ -56,11 +56,9 @@ fn clause_payload_ty<'a, B: BV>(
         .get(layout.instruction_union)
         .ok_or_else(|| format!("编码分片：IR 缺少指令联合类型 {}", layout.instruction_union))?;
     let members = shared_state.type_info.unions.get(&instruction_union).expect("指令联合类型必须存在于 IR 类型表");
-    members
-        .iter()
-        .find(|(name, _)| *name == ctor_name)
-        .map(|(_, ty)| ty)
-        .ok_or_else(|| format!("编码分片：{} 不在 zinstruction union 载荷中", zencode::decode(&normalized)))
+    members.iter().find(|(name, _)| *name == ctor_name).map(|(_, ty)| ty).ok_or_else(|| {
+        format!("编码分片：{} 不在 {} 联合类型载荷中", zencode::decode(&normalized), layout.instruction_union)
+    })
 }
 
 /// 逐位置核对目标布局与 IR 载荷类型。
@@ -259,6 +257,7 @@ pub fn build_clause_ctor<B: BV>(
 fn slice_instruction_bits<B: BV + Send + Sync>(
     clause: &str,
     layout: EncodingLayout,
+    codec: &InstructionCodec,
     assignment: &BTreeMap<&'static str, u64>,
     prestate: &HashMap<Name, Val<B>>,
     shared_state: &SharedState<B>,
@@ -267,11 +266,19 @@ fn slice_instruction_bits<B: BV + Send + Sync>(
 ) -> Result<FixedInstruction, String> {
     let ctor = build_clause_ctor(clause, layout, assignment, shared_state)?;
     let decode_regs = decode_register_bindings(regs, prestate, shared_state, &[]);
-    let encoded = concrete_function_result(layout.encoder, ctor, shared_state, &decode_regs, lets)?;
+    let encoded = concrete_function_result(codec.encoder, ctor, shared_state, &decode_regs, lets)?;
     let Val::Bits(bits) = encoded else {
         return Err(format!("编码分片 {} 重新编码未得到位向量", format_assignment_label(assignment)));
     };
     let width = u32::try_from(bits.len()).expect("编码宽度超过 u32");
+    if width != codec.width {
+        return Err(format!(
+            "编码分片 {} 产出 {} 位编码，布局要求 {} 位",
+            format_assignment_label(assignment),
+            width,
+            codec.width
+        ));
+    }
     Ok(FixedInstruction { bits: bits.lower_u64(), width })
 }
 
@@ -302,6 +309,11 @@ pub fn plan_slice_batches<'ir, B: BV + Send + Sync>(
         .encoding_slice_layout(clause)
         .ok_or_else(|| format!("编码分片：{} 的 clause {} 无内置维度表", target.arch_pretty_name(), clause))?;
     validate_layout_against_ir(clause, layout, shared_state)?;
+    let codec = target
+        .instruction_codecs()
+        .iter()
+        .find(|codec| codec.width == layout.width)
+        .expect("目标的分片布局必须具有对应宽度的编码与译码入口");
 
     let mut batches = vec![SolveBatch {
         label: None,
@@ -332,7 +344,7 @@ pub fn plan_slice_batches<'ir, B: BV + Send + Sync>(
             let mut prestate = cli_prestate.clone();
             prestate.extend(slice_prestate.clone());
             let instruction =
-                slice_instruction_bits(clause, layout, &assignment.values, &prestate, shared_state, regs, lets)?;
+                slice_instruction_bits(clause, layout, codec, &assignment.values, &prestate, shared_state, regs, lets)?;
             target
                 .validate_slice_encoding(instruction)
                 .map_err(|error| format!("编码分片 {} {}", assignment.label, error))?;

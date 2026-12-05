@@ -156,8 +156,11 @@ fn hint_pin_sets_scope_and_dimensions() {
     // vector_ctx 维度：vl 界值批 + vstart 0/1 批，每批单寄存器
     let ctx = hint(ValueHintTarget::VectorCtx, &[ValuePattern::VectorBounds], &[], None);
     let sets = hint_pin_sets(&RV64::<B129>::default(), &ctx, "zVSSEGTYPE", &anchors).unwrap();
-    assert_eq!(sets.len(), 7, "vl 界值 5 批 + vstart 2 批");
-    assert!(sets.iter().all(|set| set.pins.len() == 1));
+    assert_eq!(
+        sets.into_iter().map(|set| set.pins).collect::<Vec<_>>(),
+        [("vl", 0), ("vl", 1), ("vl", 8), ("vl", 16), ("vl", 128), ("vstart", 0), ("vstart", 1)]
+            .map(|(register, value)| vec![(register.to_string(), value, PinWidth::Exact)])
+    );
 
     // 显式数值：base 整组同值 / vector_ctx 钉 vl
     let explicit = hint(ValueHintTarget::Base, &[], &[0x8000_1000], None);

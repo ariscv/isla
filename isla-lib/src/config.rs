@@ -300,7 +300,7 @@ pub struct SymbolicRegisterConfig {
 /// solve-state 自由求解存在系统性取值退化（成功路径地址恒对齐、基址退化 x0/
 /// 低位、源数据初值全零/任意），错位/边界类 bug
 /// 在生成层不可见。维度类别把"哪一类寄存器的取值域需要定向探索"声明为配置。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueHintTarget {
     /// 访存基址寄存器（GPR：x1..x31）——错位、边界±1、低位洞、对齐锚点。
     Base,
