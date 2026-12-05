@@ -738,6 +738,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         } else {
             OBLIGATIONS_PER_QUERY
         };
+        let mut unresolved = None;
         for chunk in order.chunks(width) {
             let target = obligation_target(self.ctx, &roots, chunk);
             let bad = chunk
@@ -750,11 +751,17 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 query::QueryPurpose::General
             };
             let result = self.check_sat_with_target(&bad, info, purpose, Some(target));
-            if result != Unsat {
-                return result;
+            match &result {
+                Unsat => continue,
+                Unproven(SmtError::ProgramStopped | SmtError::Z3Timeout(Z3Timeout::Interrupted(_))) => return result,
+                Unproven(_) => (),
+                Error(cause) if cause.z3_query_failure().is_some() && self.exploration_on_unknown().is_some() => (),
+                Sat | Error(_) => return result,
             }
+            // 后续组仍可能有真实反例。保留首个未决结果供整批返回。
+            unresolved.get_or_insert(result);
         }
-        Unsat
+        unresolved.unwrap_or(Unsat)
     }
 
     pub(crate) fn check_deferred_assertions(&mut self, info: SourceLoc) -> Option<SmtResult> {

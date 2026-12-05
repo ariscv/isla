@@ -860,6 +860,7 @@ fn exit_obligations_refute_guarded_choice_and_keep_a_real_violation() {
             assert_eq!(TEST_RETAINED_OBLIGATIONS.get(), retained_safe);
             assert_eq!(TEST_OBLIGATION_PROOFS.get(), proofs_safe);
             assert_eq!(z3_timeout::test_query_count() - native, native_safe);
+            assert_eq!(query::take_test_obligation_selectors().len(), 0);
             solver.commit_transaction();
 
             let right = solver.start_transaction_with_guard(Some(Exp::And(
@@ -873,6 +874,7 @@ fn exit_obligations_refute_guarded_choice_and_keep_a_real_violation() {
             assert_eq!(TEST_RETAINED_OBLIGATIONS.get(), retained_unsafe);
             assert_eq!(TEST_OBLIGATION_PROOFS.get(), proofs_unsafe);
             assert_eq!(z3_timeout::test_query_count() - native, 1);
+            assert_eq!(query::take_test_obligation_selectors().len(), 0);
             solver.rollback_transaction(right);
             solver.rollback_transaction(root);
         });
@@ -908,7 +910,9 @@ fn exit_obligations_check_groups_until_an_earlier_violation_is_sat() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let info = SourceLoc::unknown();
-    for (tail_obligations, retained, proofs, queries) in [(30, 47, 78, 1), (31, 48, 80, 2)] {
+    for (tail_obligations, retained, proofs, queries, selectors) in
+        [(30, 47, 78, 1, &[][..]), (31, 48, 80, 2, &[16, 16][..])]
+    {
         let mut solver = Solver::<B64>::new(&ctx);
         let first: Vec<_> = (0..16)
             .map(|_| {
@@ -957,8 +961,52 @@ fn exit_obligations_check_groups_until_an_earlier_violation_is_sat() {
             let before = z3_timeout::test_query_count();
             assert_eq!(solver.check_deferred_assertions(info), Some(Sat));
             assert_eq!(z3_timeout::test_query_count() - before, queries);
+            assert_eq!(query::take_test_obligation_selectors(), selectors);
             assert_eq!(TEST_RETAINED_OBLIGATIONS.get(), retained);
             assert_eq!(TEST_OBLIGATION_PROOFS.get(), proofs);
+            solver.rollback_transaction(root);
+        });
+    }
+}
+
+#[test]
+fn exit_obligations_continue_after_recoverable_unknown() {
+    configure_tastic(Tactic::Qfaufbv);
+    let info = SourceLoc::unknown();
+    for (validation, counterexample, queries, selectors) in
+        [(false, true, 2, &[16, 16][..]), (false, false, 3, &[16, 16, 16][..]), (true, true, 1, &[16][..])]
+    {
+        let mut config = Config::new();
+        config.validation = validation;
+        let ctx = Context::new(config);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let conditions: Vec<_> = (0..48)
+            .map(|index| {
+                let condition = Exp::Var(solver.declare_const(Ty::Bool, info));
+                if index != 16 || !counterexample {
+                    solver.assert(condition.clone());
+                }
+                condition
+            })
+            .collect();
+        solver.with_deferred_region_queries(|solver| {
+            let root = solver.start_transaction();
+            for condition in conditions {
+                solver.defer_assertion(condition, info);
+            }
+
+            let before = z3_timeout::test_query_count();
+            // 第一组在选择子启用后注入 UNDEF，其余组执行真实查询。
+            let result =
+                test_queries::with_results([Some(Z3_L_UNDEF)], || solver.check_deferred_assertions(info)).unwrap();
+            if counterexample && !validation {
+                assert_eq!(result, Sat);
+            } else {
+                assert!(matches!(result, Error(SmtError::Z3Unknown(_))), "{result:?}");
+            }
+            assert_eq!(TEST_RETAINED_OBLIGATIONS.get(), 48);
+            assert_eq!(z3_timeout::test_query_count() - before, queries);
+            assert_eq!(query::take_test_obligation_selectors(), selectors);
             solver.rollback_transaction(root);
         });
     }
@@ -986,6 +1034,7 @@ fn exit_obligations_refute_same_guard_in_one_proof() {
         let before = z3_timeout::test_query_count();
         assert_eq!(solver.check_deferred_assertions(info), Some(Unsat));
         assert_eq!(z3_timeout::test_query_count() - before, 0);
+        assert_eq!(query::take_test_obligation_selectors().len(), 0);
         assert_eq!(TEST_RETAINED_OBLIGATIONS.get(), 0);
         assert_eq!(TEST_OBLIGATION_PROOFS.get(), 1);
         solver.rollback_transaction(root);

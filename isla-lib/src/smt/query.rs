@@ -1,6 +1,16 @@
 //! 查询资源边界：事务内复用完整约束前缀，事务外保留既有策略及显式增量范围。
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_OBLIGATION_SELECTORS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(super) fn take_test_obligation_selectors() -> Vec<usize> {
+    TEST_OBLIGATION_SELECTORS.take()
+}
+
 // 大型前缀的位向量搜索会同时构造大量子句。把其原生工作空间分批使用，
 // 其余执行线程仍可重写、查模型、寻找见证和进行普通查询。
 static PREFIX_SEARCHES: (std::sync::Mutex<usize>, std::sync::Condvar) =
@@ -311,7 +321,10 @@ impl<'ctx> QuerySolver<'ctx> {
             .iter()
             .map(|formula| self.assert_selector(formula, c"isla_exit_obligation"))
             .collect();
-        prefix.into_iter().chain(std::iter::once(self.selector_disjunction(&selectors))).collect()
+        let selected = self.selector_disjunction(&selectors);
+        #[cfg(test)]
+        TEST_OBLIGATION_SELECTORS.with_borrow_mut(|groups| groups.push(selected.rewrite_args().len()));
+        prefix.into_iter().chain(std::iter::once(selected)).collect()
     }
 
     fn check_arm_error<B: BV>(&self, verifier: &Solver<B>, target: &Exp<Sym>, info: SourceLoc) -> SmtResult {
