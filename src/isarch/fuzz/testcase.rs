@@ -35,11 +35,23 @@ pub enum Access {
 #[derive(Debug, Serialize)]
 pub struct Instruction {
     pub access: Access,
+    #[serde(skip_serializing_if = "is_eight")]
+    pub width: u64,
+    #[serde(skip_serializing_if = "is_false")]
+    pub unsigned: bool,
     pub offset: i16,
     pub base: u8,
     pub register: u8,
     pub word: u32,
     pub assembly: String,
+}
+
+fn is_eight(width: &u64) -> bool {
+    *width == 8
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Serialize)]

@@ -144,3 +144,40 @@ fn extract_ppn_boundaries_and_extended_bits() {
         }
     }
 }
+
+fn set_scalar_instruction(sample: &mut Sample, access: Access, width: u64) {
+    let (ctor, fields) = match access {
+        Access::Load => (
+            "LOAD",
+            json!({
+                "tuple#%bv12_%bv5_%bv5_%bool_%i640":bits(0xff8, 12),
+                "tuple#%bv12_%bv5_%bv5_%bool_%i641":bits(1, 5),
+                "tuple#%bv12_%bv5_%bv5_%bool_%i642":bits(2, 5),
+                "tuple#%bv12_%bv5_%bv5_%bool_%i643":{"bool":false},
+                "tuple#%bv12_%bv5_%bv5_%bool_%i644":{"i64":width.to_string()},
+            }),
+        ),
+        Access::Store => (
+            "STORE",
+            json!({
+                "tuple#%bv12_%bv5_%bv5_%i640":bits(0xff8, 12),
+                "tuple#%bv12_%bv5_%bv5_%i641":bits(2, 5),
+                "tuple#%bv12_%bv5_%bv5_%i642":bits(1, 5),
+                "tuple#%bv12_%bv5_%bv5_%i643":{"i64":width.to_string()},
+            }),
+        ),
+    };
+    sample.pre_registers.insert("$instruction".into(), json!({"ctor":ctor,"value":{"struct":fields}}));
+}
+
+#[test]
+fn extract_keeps_pte_buckets_for_naturally_aligned_lw_and_sw() {
+    let identity = Feature::example("natural", "").identity;
+    for access in [Access::Load, Access::Store] {
+        let mut sample = sample(8, 0x8000_0004, &[(0x8020_0010, 0x9)], Some("E_Load_Page_Fault"));
+        set_scalar_instruction(&mut sample, access, 4);
+        let feature = extract(&sample, &identity);
+        assert_eq!(feature.potential, 71, "{access:?}");
+        assert!(feature.buckets.contains(r#"[2,"V",1]"#), "{access:?}");
+    }
+}

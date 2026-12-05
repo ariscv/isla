@@ -403,3 +403,179 @@ fn accepts_translated_ram_holes_and_device_permission_faults() {
         assert_eq!(generated.pte_addresses.len(), 3, "{pa:#x}");
     }
 }
+
+#[test]
+fn svnapot_64k_lw_uses_the_virtual_subpage_offset() {
+    use crate::isarch::target::RiscvPte;
+    use isla_lib::executor::samples::MemoryCell;
+
+    const VA: u64 = 0x2000_3004;
+    const PA_BASE: u64 = 0x8020_0000;
+    const PA_SLOT: u64 = PA_BASE + 0x3000;
+    const VALUE: u32 = 0x1122_3344;
+
+    let (mut sample, mut platform, _) = load("sv39-load-1");
+    set_scalar_instruction(&mut sample, Access::Load, 4, false);
+    let va_bits = json!({"bits": format!("{VA:064b}")});
+    sample.pre_registers.insert("x1".into(), va_bits.clone());
+    sample.post_registers.insert("x1".into(), va_bits);
+    sample.post_registers.insert("x2".into(), json!({"bits": format!("{:064b}", u64::from(VALUE))}));
+    platform.isla["scenario"]["va"] = json!(VA);
+    platform.isla["scenario"]["instructions"] = json!([0x0000_a103]);
+
+    let middle_table = 0x8010_0000;
+    let bottom_table = 0x8010_1000;
+    let middle = RiscvPte::new(bottom_table >> 12, 1).bits;
+    let leaf = RiscvPte::new((PA_BASE >> 12) + 8, 0x43).bits | (1 << 63);
+    for memory in [&mut sample.pre_memory, &mut sample.post_memory] {
+        memory.retain(|cell| cell.address & !7 == 0x8020_0000);
+        for (address, pte) in
+            [(sample::pte_address(middle_table, VA, 1), middle), (sample::pte_address(bottom_table, VA, 0), leaf)]
+        {
+            memory.extend(pte.to_le_bytes().into_iter().enumerate().map(|(offset, value)| MemoryCell {
+                address: address + offset as u64,
+                value: Some(value),
+                bytes: 1,
+            }));
+        }
+        memory.extend(VALUE.to_le_bytes().into_iter().enumerate().map(|(offset, value)| MemoryCell {
+            address: PA_SLOT + 4 + offset as u64,
+            value: Some(value),
+            bytes: 1,
+        }));
+    }
+
+    let word = generate(&sample, &platform, EntryMode::Mprv)
+        .unwrap()
+        .writes
+        .into_iter()
+        .find(|word| word.address == PA_SLOT)
+        .unwrap();
+    assert_eq!(word.value, 0x1122_3344_5a5a_5a5a);
+    assert_eq!(word.expected_value, 0x1122_3344_5a5a_5a5a);
+}
+
+fn set_scalar_instruction(sample: &mut Sample, access: Access, width: u64, unsigned: bool) {
+    let (ctor, fields) = match access {
+        Access::Load => (
+            "LOAD",
+            json!({
+                "tuple#%bv12_%bv5_%bv5_%bool_%i640": {"bits":"000000000000"},
+                "tuple#%bv12_%bv5_%bv5_%bool_%i641": {"bits":"00001"},
+                "tuple#%bv12_%bv5_%bv5_%bool_%i642": {"bits":"00010"},
+                "tuple#%bv12_%bv5_%bv5_%bool_%i643": {"bool":unsigned},
+                "tuple#%bv12_%bv5_%bv5_%bool_%i644": {"i64":width.to_string()},
+            }),
+        ),
+        Access::Store => (
+            "STORE",
+            json!({
+                "tuple#%bv12_%bv5_%bv5_%i640": {"bits":"000000000000"},
+                "tuple#%bv12_%bv5_%bv5_%i641": {"bits":"00010"},
+                "tuple#%bv12_%bv5_%bv5_%i642": {"bits":"00001"},
+                "tuple#%bv12_%bv5_%bv5_%i643": {"i64":width.to_string()},
+            }),
+        ),
+    };
+    sample.pre_registers.insert("$instruction".into(), json!({"ctor":ctor,"value":{"struct":fields}}));
+}
+
+#[test]
+fn parses_and_encodes_all_natural_scalar_memory_instructions() {
+    for (mnemonic, access, width, unsigned, funct3) in [
+        ("lb", Access::Load, 1, false, 0),
+        ("lbu", Access::Load, 1, true, 4),
+        ("lh", Access::Load, 2, false, 1),
+        ("lhu", Access::Load, 2, true, 5),
+        ("lw", Access::Load, 4, false, 2),
+        ("lwu", Access::Load, 4, true, 6),
+        ("ld", Access::Load, 8, false, 3),
+        ("sb", Access::Store, 1, false, 0),
+        ("sh", Access::Store, 2, false, 1),
+        ("sw", Access::Store, 4, false, 2),
+        ("sd", Access::Store, 8, false, 3),
+    ] {
+        let (mut sample, _, _) = load("sv39-load-1");
+        set_scalar_instruction(&mut sample, access, width, unsigned);
+        let instruction = sample::instruction(&sample).unwrap();
+        assert_eq!(instruction.access, access, "{mnemonic}");
+        assert_eq!(instruction.width, width, "{mnemonic}");
+        assert_eq!(instruction.unsigned, unsigned, "{mnemonic}");
+        assert_eq!(
+            instruction.word,
+            if access == Access::Load {
+                ((funct3 as u32) << 12) | (1 << 15) | (2 << 7) | 3
+            } else {
+                ((funct3 as u32) << 12) | (1 << 15) | (2 << 20) | 0x23
+            }
+        );
+        assert_eq!(instruction.assembly, format!("{mnemonic} x2, 0(x1)"));
+
+        sample.pre_registers.remove("$instruction");
+        sample.isa_state.insert("$instruction".into(), format!("{mnemonic} x2, 0(x1)"));
+        let display = sample::instruction(&sample).unwrap();
+        assert_eq!(display.word, instruction.word, "{mnemonic}");
+        assert_eq!(display.width, width, "{mnemonic}");
+        assert_eq!(display.unsigned, unsigned, "{mnemonic}");
+    }
+}
+
+#[test]
+fn natural_lw_and_sw_fill_the_rest_of_their_eight_byte_slots() {
+    use isla_lib::executor::samples::MemoryCell;
+
+    const VA: u64 = 0x2000_0004;
+    const LOAD_PA_SLOT: u64 = 0x8240_0000;
+    const STORE_PA_SLOT: u64 = 0x4671_2e00_000;
+    let bytes = |slot: u64, value: u32| {
+        value.to_le_bytes().into_iter().enumerate().map(move |(offset, value)| MemoryCell {
+            address: slot + 4 + offset as u64,
+            value: Some(value),
+            bytes: 1,
+        })
+    };
+
+    let (mut load_sample, mut load_platform, _) = load("sv39-load-1");
+    set_scalar_instruction(&mut load_sample, Access::Load, 4, false);
+    load_sample.pre_registers.insert("x1".into(), json!({"bits":format!("{VA:064b}")}));
+    load_sample.post_registers.insert("x1".into(), json!({"bits":format!("{VA:064b}")}));
+    load_sample.post_registers.insert("x2".into(), json!({"bits":format!("{:064b}", 0x1122_3344u64)}));
+    load_platform.isla["scenario"]["va"] = json!(VA);
+    load_platform.isla["scenario"]["instructions"] = json!([0x0000_a103]);
+    for memory in [&mut load_sample.pre_memory, &mut load_sample.post_memory] {
+        memory.retain(|cell| cell.address & !7 != LOAD_PA_SLOT);
+        memory.extend(bytes(LOAD_PA_SLOT, 0x1122_3344));
+    }
+    let load_word = generate(&load_sample, &load_platform, EntryMode::Mprv)
+        .unwrap()
+        .writes
+        .into_iter()
+        .find(|word| word.address == LOAD_PA_SLOT)
+        .unwrap();
+    assert_eq!(load_word.value, 0x1122_3344_5a5a_5a5a);
+    assert_eq!(load_word.expected_value, 0x1122_3344_5a5a_5a5a);
+
+    let (mut store_sample, mut store_platform, _) = load("sv39-store-1");
+    set_scalar_instruction(&mut store_sample, Access::Store, 4, false);
+    store_sample.pre_registers.insert("x1".into(), json!({"bits":format!("{VA:064b}")}));
+    store_sample.post_registers.insert("x1".into(), json!({"bits":format!("{VA:064b}")}));
+    store_sample.pre_registers.insert("x2".into(), json!({"bits":format!("{:064b}", 0xdead_beefu64)}));
+    store_platform.isla["scenario"]["va"] = json!(VA);
+    store_platform.isla["scenario"]["instructions"] = json!([0x0020_a023]);
+    for memory in [&mut store_sample.pre_memory, &mut store_sample.post_memory] {
+        memory.retain(|cell| cell.address & !7 != STORE_PA_SLOT);
+    }
+    store_sample.pre_memory.extend(bytes(STORE_PA_SLOT, 0xdead_beef).map(|mut cell| {
+        cell.value = None;
+        cell
+    }));
+    store_sample.post_memory.extend(bytes(STORE_PA_SLOT, 0xdead_beef));
+    let store_word = generate(&store_sample, &store_platform, EntryMode::Mprv)
+        .unwrap()
+        .writes
+        .into_iter()
+        .find(|word| word.address == STORE_PA_SLOT)
+        .unwrap();
+    assert_eq!(store_word.value, 0x2152_4110_5a5a_5a5a);
+    assert_eq!(store_word.expected_value, 0xdead_beef_5a5a_5a5a);
+}

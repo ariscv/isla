@@ -126,12 +126,31 @@ pub(in crate::isarch::fuzz) fn read_word(memory: &BTreeMap<u64, Option<u8>>, add
     Ok(u64::from_le_bytes(bytes))
 }
 
+fn access_details(access: Access, width: u64, unsigned: bool) -> Result<(u32, &'static str), String> {
+    match (access, width, unsigned) {
+        (Access::Load, 1, false) => Ok((0, "lb")),
+        (Access::Load, 1, true) => Ok((4, "lbu")),
+        (Access::Load, 2, false) => Ok((1, "lh")),
+        (Access::Load, 2, true) => Ok((5, "lhu")),
+        (Access::Load, 4, false) => Ok((2, "lw")),
+        (Access::Load, 4, true) => Ok((6, "lwu")),
+        (Access::Load, 8, false) => Ok((3, "ld")),
+        (Access::Store, 1, false) => Ok((0, "sb")),
+        (Access::Store, 2, false) => Ok((1, "sh")),
+        (Access::Store, 4, false) => Ok((2, "sw")),
+        (Access::Store, 8, false) => Ok((3, "sd")),
+        (Access::Load, _, _) => Err("LOAD 仅支持 lb/lbu/lh/lhu/lw/lwu/ld".into()),
+        (Access::Store, _, _) => Err("STORE 仅支持 sb/sh/sw/sd，且不允许无符号标记".into()),
+    }
+}
+
 pub(in crate::isarch::fuzz) fn instruction(sample: &Sample) -> Result<Instruction, String> {
-    let (access, offset, base, register) = if let Some(ctor) = sample.pre_registers.get("$instruction") {
+    let (access, width, unsigned, offset, base, register) = if let Some(ctor) = sample.pre_registers.get("$instruction")
+    {
         let access = match ctor["ctor"].as_str() {
             Some("LOAD") => Access::Load,
             Some("STORE") => Access::Store,
-            _ => return Err("仅支持 LOAD(ld)/STORE(sd) 构造子".into()),
+            _ => return Err("仅支持 LOAD/STORE 构造子".into()),
         };
         let prefix = match access {
             Access::Load => "tuple#%bv12_%bv5_%bv5_%bool_%i64",
@@ -140,17 +159,23 @@ pub(in crate::isarch::fuzz) fn instruction(sample: &Sample) -> Result<Instructio
         let fields = ctor["value"]["struct"].as_object().ok_or("指令构造子必须含结构体")?;
         let field = |index| fields.get(&format!("{prefix}{index}")).ok_or("指令构造子缺少字段");
         let width_index = if access == Access::Load { 4 } else { 3 };
-        if fields.len() != width_index + 1 || field(width_index)?["i64"] != "8" {
-            return Err("ld/sd 必须使用 8 字节宽度".into());
+        if fields.len() != width_index + 1 {
+            return Err("指令构造子字段数不正确".into());
         }
-        if access == Access::Load && field(3)?["bool"] != false {
-            return Err("ld 要求 is_unsigned=false".into());
-        }
+        let width = integer(&field(width_index)?["i64"])?;
+        let unsigned = if access == Access::Load {
+            field(3)?["bool"].as_bool().ok_or("LOAD 的 is_unsigned 必须为布尔值")?
+        } else {
+            false
+        };
+        access_details(access, width, unsigned)?;
         let immediate = bits(field(0)?, 12)? as i16;
         let first = bits(field(1)?, 5)? as u8;
         let second = bits(field(2)?, 5)? as u8;
         (
             access,
+            width,
+            unsigned,
             (immediate << 4) >> 4,
             if access == Access::Load { first } else { second },
             if access == Access::Load { second } else { first },
@@ -160,10 +185,19 @@ pub(in crate::isarch::fuzz) fn instruction(sample: &Sample) -> Result<Instructio
         let text = sample.isa_state.get("$instruction").ok_or("缺少被测指令")?;
         let (mnemonic, operands) = text.split_once(char::is_whitespace).ok_or("缺少指令操作数")?;
         let (register, address) = operands.trim_start().split_once(',').ok_or("缺少操作数分隔符")?;
-        let access = match mnemonic {
-            "ld" => Access::Load,
-            "sd" => Access::Store,
-            _ => return Err("仅支持 ld/sd 指令".into()),
+        let (access, width, unsigned) = match mnemonic {
+            "lb" => (Access::Load, 1, false),
+            "lbu" => (Access::Load, 1, true),
+            "lh" => (Access::Load, 2, false),
+            "lhu" => (Access::Load, 2, true),
+            "lw" => (Access::Load, 4, false),
+            "lwu" => (Access::Load, 4, true),
+            "ld" => (Access::Load, 8, false),
+            "sb" => (Access::Store, 1, false),
+            "sh" => (Access::Store, 2, false),
+            "sw" => (Access::Store, 4, false),
+            "sd" => (Access::Store, 8, false),
+            _ => return Err("仅支持 lb/lbu/lh/lhu/lw/lwu/ld/sb/sh/sw/sd 指令".into()),
         };
         let parse_register = |text: &str| -> Result<u8, String> {
             let number: u8 = text
@@ -186,20 +220,22 @@ pub(in crate::isarch::fuzz) fn instruction(sample: &Sample) -> Result<Instructio
         let magnitude = integer(&Value::String(magnitude.into()))?;
         let offset = if negative { -i128::from(magnitude) } else { i128::from(magnitude) };
         if !(-2048..=2047).contains(&offset) {
-            return Err("ld/sd 立即数超界".into());
+            return Err("标量访存立即数超界".into());
         }
-        (access, offset as i16, base, register)
+        (access, width, unsigned, offset as i16, base, register)
     };
+    let (funct3, mnemonic) = access_details(access, width, unsigned)?;
     let imm = u32::from(offset as u16) & 4095;
     let word = (u32::from(base) << 15)
-        | (3 << 12)
+        | (funct3 << 12)
         | match access {
             Access::Load => (imm << 20) | (u32::from(register) << 7) | 3,
             Access::Store => ((imm >> 5) << 25) | (u32::from(register) << 20) | ((imm & 31) << 7) | 0x23,
         };
-    let mnemonic = if access == Access::Load { "ld" } else { "sd" };
     Ok(Instruction {
         access,
+        width,
+        unsigned,
         offset,
         base,
         register,
@@ -403,7 +439,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
             return Err("样本异常地址与有效地址不一致".into());
         }
     }
-    if va & 7 != 0 && !matches!(cause, 4 | 6) {
+    if va % instruction.width != 0 && !matches!(cause, 4 | 6) {
         return Err("测试程序暂不支持拆分未对齐访存".into());
     }
     if instruction.access == Access::Load && cause != 0 {
@@ -448,7 +484,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     let mut pte_addresses = Vec::new();
     let va_bits = 12 + 9 * levels;
     let root = (satp & ((1 << 44) - 1)) << 12;
-    if is_canonical(va, va_bits) && va & 7 == 0 {
+    if is_canonical(va, va_bits) && va % instruction.width == 0 {
         let mut table = root;
         for level in (0..levels).rev() {
             let address = pte_address(table, va, level);
@@ -484,9 +520,24 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
             }
             if !invalid && !nonleaf && ppn & ((1 << (9 * level)) - 1) == 0 && matches!(cause, 0 | 4 | 5 | 6 | 7) {
                 let page_shift = 12 + 9 * level;
-                let pa = (ppn << 12) | (va & ((1u64 << page_shift) - 1));
+                let pa = if pte.bits >> 63 != 0 && level == 0 && ppn & 0xf == 8 {
+                    ((ppn & !0xf) << 12) | (va & 0xffff)
+                } else {
+                    (ppn << 12) | (va & ((1u64 << page_shift) - 1))
+                };
                 if platform.contains("device", pa & !7) {
                     return Err(GenerateError::OutsideCommonRam(pa));
+                }
+                if cause == 0 && instruction.width < 8 {
+                    let access_end = pa + instruction.width;
+                    let slot = pa & !7;
+                    for offset in 0..8 {
+                        let byte_address = slot + offset;
+                        if !(pa..access_end).contains(&byte_address) {
+                            filled.entry(byte_address).or_insert(Some(0x5a));
+                            expected_memory.entry(byte_address).or_insert(Some(0x5a));
+                        }
+                    }
                 }
             }
             if invalid || !nonleaf || level == 0 {
