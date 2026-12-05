@@ -354,7 +354,7 @@ gcc -shared -fPIC -O2 -o observer.so src/isarch/fuzz/difftest/nemu_observer.c \
 | TOML 字段 | CLI 参数 | 默认值 | 用途 |
 | --- | --- | --- | --- |
 | `path_merge.prune_constant_branches` | `--prune-constant-branches=true/false` | `true` | Jump 在分支限制决策前识别布尔恒值；不查询 SMT |
-| `path_merge.defer_call_effect_checks` | `--defer-call-effect-checks=true/false` | `true` | 延后普通被调函数的传递 `SpeculativeRejectReason::StateEffect` 检查 |
+| `path_merge.defer_call_effect_checks` | `--defer-call-effect-checks=true/false` | `true` | 延后检查普通被调函数中的宿主调用 |
 | `path_merge.finite_domain_enumeration` | `--finite-domain-enumeration=true/false` | `true` | 从路径条件识别有限域，具体值消费者按需枚举 |
 | `path_merge.finite_domain_ground_eval` | 无 | `true` | 使用 Isla 判定可由有限域候选赋值求出的布尔常量 |
 | `path_merge.merge_poison_slots` | `--merge-poison-slots=true/false` | `true` | 只消除已证明不可观察的局部槽位或联合载荷 |
@@ -450,17 +450,16 @@ partial_commit_deferred_mode = false
 partial_commit_retry_operand = false
 partial_commit_prefix = false
 partial_commit_structure = false
-partial_commit_state_effect = false
 partial_commit_control = false
 ```
 
 对应的 CLI 为 `--partial-commit-finite-domain`、`--partial-commit-unknown-z3`、`--partial-commit-z3-timeout`、`--partial-commit-z3-resource-exhausted`、`--partial-commit-deferred-mode` 和 `--partial-commit-retry-operand`，各自接受 `=true|false`。旧字段 `partial_commit_solver` 和 `partial_commit_solver_unknown` 及其 CLI 拼写均报错。路径到限使用独立的 `on_path_timeout` 处置。
 
-固化当前区域已经完成的子合并需要 `partial_commit_prefix` 和对应的原因类别均开启。结构、状态效应和控制指令分别使用 `--partial-commit-structure`、`--partial-commit-state-effect`、`--partial-commit-control`。十项部分提交开关均缺省开启，CLI 接受 `=true|false`。切点须先通过安全义务验证。路径到限仍按原预算处理。
+固化当前区域已经完成的子合并需要 `partial_commit_prefix` 和对应的原因类别均开启。结构与宿主调用边界共用 `--partial-commit-structure`，控制指令使用 `--partial-commit-control`。部分提交开关缺省开启，CLI 接受 `=true|false`。切点须先通过安全义务验证。路径到限仍按原预算处理。
 
 使用线程中断功能构建时，`--smt-timeout` 设置单次 Z3 调用的软中断限时，省略时不限。终态查询的专用限时独立生效。直接调用构建没有这两种单次限时。
 
-递归与平铺合并都在实际到达指令时检查普通被调函数的传递 `SpeculativeRejectReason::StateEffect`。普通被调函数的寄存器写入沿用调用者区域的访问记录，各汇合组发布自己的最终写入。区域准入仍检查直接不可撤销效应，到达未实现的 extern 时仍拒绝推演。
+递归与平铺合并共用区域事务。被调函数的寄存器、全局 `let` 及内存版本随各臂状态交付，轨迹事件保留守卫。实际到达不可重放的宿主操作或未实现的 extern 时退出推演。
 
 ### 臂内执行错误叶子
 

@@ -112,6 +112,16 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         true
     }
 
+    fn symbolic_write_exclusion(
+        &self,
+        regions: &[Region<B>],
+        address: &Val<B>,
+        bytes: u32,
+        solver: &mut Solver<B>,
+    ) -> Option<Exp<Sym>> {
+        smt_excluded_constraint(regions, &self.array_address(address, solver), bytes, solver)
+    }
+
     fn constrains_symbolic_reads(&self) -> bool {
         true
     }
@@ -130,11 +140,7 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         tag: &Option<Val<B>>,
         _opts: &ReadOpts,
     ) -> (Val<B>, bool) {
-        // 此顺序内存只存放数据字节，不存放 capability tag
-        if let Some(tag_value) = tag {
-            panic!("顺序数组内存不支持带 capability tag 的符号读: {:?}", tag_value);
-        }
-
+        assert!(tag.is_none(), "顺序数组内存不支持带 capability tag 的符号读");
         let array_addr = self.array_address(address, solver);
 
         // 只约束本次查询涉及的初始字节；Store 链仍可覆盖初值，不能钉死当前数组。
@@ -259,19 +265,18 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
 
     fn symbolic_write(
         &mut self,
-        regions: &[Region<B>],
+        _: &[Region<B>],
         solver: &mut Solver<B>,
         value: Sym,
         _write_kind: &Val<B>,
         address: &Val<B>,
         data: &Val<B>,
         bytes: u32,
-        tag: &Option<Val<B>>,
+        _: &Option<Val<B>>,
         opts: &WriteOpts,
     ) -> bool {
-        // 此顺序内存只存放数据字节，不存放 capability tag
-        if let Some(tag_value) = tag {
-            panic!("顺序数组内存不支持带 capability tag 的符号写: {:?}", tag_value);
+        if bytes == 0 {
+            return false;
         }
         let data_exp = smt_value(data, SourceLoc::unknown())
             .unwrap_or_else(|err| panic!("符号写数据不是位向量 {:?}: {}", data, err));
@@ -302,18 +307,10 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         self.memory_var = solver.fresh();
         solver.add(Def::DefineConst(self.memory_var, next_exp));
 
-        // 判死区域：与读侧对称，追加 NOT(与判死区域并集重叠) 约束，
-        // 返回 true 触发 write_symbolic 的立即可满足性检查；零判死区域不加
-        // 任何约束。
-        match smt_excluded_constraint(regions, &array_addr, bytes, solver) {
-            Some(not_overlap) => {
-                solver.add(Def::Assert(not_overlap));
-                true
-            }
-            None => false,
-        }
+        false
     }
 
+    // 标签由 Memory 作为带守卫的事件交付，顺序数组只保存数据字节。
     fn symbolic_write_tag(
         &mut self,
         _regions: &[Region<B>],
@@ -323,6 +320,5 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         _address: &Val<B>,
         _tag: &Val<B>,
     ) {
-        // RV64 无 capability tag，使用空实现；默认路径的事件语义保持不变
     }
 }

@@ -148,7 +148,7 @@ fn store_admission_uses_current_readonly_boolean_argument() {
             Instr::PrimopReset(
                 Loc::Id(RETURN),
                 Arc::new(|_, _, _| Ok(Val::Bool(false))),
-                primop::Effect::WritesState,
+                primop::Effect::HostIo,
                 None,
                 info(),
             ),

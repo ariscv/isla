@@ -99,7 +99,6 @@ fn diamond_case_repeated(
         limits.parallel.min_arm_instructions = 0;
     }
     limits.region_loop_analysis = body == Body::Loop;
-    limits.region_global_state = matches!(body, Body::Loop | Body::WriteThenError);
     let mut state = TaskState::new().with_execution_limits(limits);
     state.arm_test_hook = hook;
     if body_sample.is_none() {
@@ -400,6 +399,120 @@ fn wait_for_arm_claim() -> impl Fn(&str) {
     }
 }
 
+#[test]
+fn effects155_visible_read_order_in_local_and_remote_continuation() {
+    use smtlib::Exp::{Bool, Eq, Not, Var};
+
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    for (parallel, then_reads_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut shared = empty_shared_state();
+        let reg = shared.symtab.intern("zcontinuation_order_register");
+        shared.registers.insert(reg, Ty::Bool);
+        let [input, label, read_slot, unit] = [9040, 9041, 9042, 9043].map(test_name);
+        let copy = |slot, exp| Instr::Copy(Loc::Id(slot), exp, info());
+        let announce = Instr::PrimopBinary(
+            Loc::Id(unit),
+            primop::binary_primops()["address_announce"],
+            Exp::Unit,
+            Exp::Bits(B64::new(0x1000, 64)),
+            info(),
+        );
+        let read = copy(read_slot, Exp::Id(reg));
+        let (first, second) = if then_reads_first { (announce, read) } else { (read, announce) };
+        let mut frame = make_frame(vec![
+            Instr::Decl(label, Ty::String, info()),
+            Instr::Jump(Exp::Id(input), 6, info()),
+            first.clone(),
+            second.clone(),
+            copy(label, Exp::String("p".into())),
+            Instr::Goto(9),
+            second,
+            first,
+            copy(label, Exp::String("q".into())),
+            Instr::PrimopBinary(
+                Loc::Id(RETURN),
+                primop::eq_string::<B64>,
+                Exp::Id(label),
+                Exp::String("q".into()),
+                info(),
+            ),
+            Instr::End,
+        ]);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::new(&ctx);
+        let condition = solver.declare_const(smtlib::Ty::Bool, info());
+        frame.vars_mut().extend([
+            (input, UVal::Init(Val::Symbolic(condition))),
+            (read_slot, UVal::Init(Val::Bool(false))),
+            (unit, UVal::Init(Val::Unit)),
+        ]);
+        frame.regs_mut().insert(reg, false, UVal::Init(Val::Bool(true)));
+        let mut limits = ExecutionLimits::default().with_path_merging(true);
+        limits.merge_concrete_values = false;
+        limits.arms_as_tasks = parallel;
+        limits.parallel.min_arm_instructions = 0;
+        limits.parallel.arm_cost_ratio_percent = 0;
+        let mut state = TaskState::new().with_execution_limits(limits);
+        let imports = Arc::new(AtomicUsize::new(0));
+        if parallel {
+            let observe = wait_for_arm_claim();
+            let imports = imports.clone();
+            state.arm_test_hook = Some(Arc::new(move |point| {
+                observe(point);
+                if point == "imported" {
+                    imports.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }));
+        }
+        let exits = Arc::new(Mutex::new(0));
+        start_multi(
+            2,
+            None,
+            vec![frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver))],
+            &shared,
+            exits.clone(),
+            &|_, _, result, _, mut solver, exits| {
+                let Ok((Run::Finished(value), _)) = result else { panic!("须交付续行终态") };
+                let ctx = Context::new(Config::new());
+                let point = checkpoint(&mut solver);
+                for direction in [false, true] {
+                    let mut verify = Solver::from_checkpoint(&ctx, point.clone());
+                    verify.assert(Eq(Box::new(Var(condition)), Box::new(Bool(direction))));
+                    assert_eq!(verify.check_sat(info()), SmtResult::Sat);
+                    assert_eq!(
+                        verify.check_sat_with(
+                            &Eq(Box::new(smt_value(&value, info()).unwrap()), Box::new(Bool(!direction))),
+                            info()
+                        ),
+                        SmtResult::Unsat
+                    );
+                    let mut events = Vec::new();
+                    for (event, guard) in point.trace().as_ref().unwrap().events_with_guards_rev() {
+                        let action = match event {
+                            Event::ReadReg(name, _, Val::Bool(true)) if *name == reg => "读",
+                            Event::AddressAnnounce { .. } => "公告",
+                            _ => continue,
+                        };
+                        if let Some(guard) = guard {
+                            if verify.check_sat_with(guard, info()) == SmtResult::Unsat {
+                                continue;
+                            }
+                            assert_eq!(verify.check_sat_with(&Not(Box::new(guard.clone())), info()), SmtResult::Unsat);
+                        }
+                        events.push(action);
+                    }
+                    events.reverse();
+                    assert_eq!(events, if direction == then_reads_first { ["读", "公告"] } else { ["公告", "读"] });
+                }
+                *exits.lock().unwrap() += 1;
+            },
+        );
+        assert_eq!(*exits.lock().unwrap(), 1);
+        assert_eq!(imports.load(Ordering::Relaxed), usize::from(parallel));
+    }
+}
+
 // 用通道指定先后关系，超时即测试失败。
 fn ordered(
     workers: usize,
@@ -520,7 +633,6 @@ fn region_arm_sequential_groups_preserve_parallel_delivery() {
     {
         return;
     }
-    crate::smt::enable_trace_event_guards();
     fn execute(workers: usize, parallel: bool) -> Vec<Vec<(bool, bool, bool, usize)>> {
         let mut shared = empty_shared_state();
         let reg = shared.symtab.intern("zsequential_read");

@@ -81,7 +81,6 @@ impl Fixture {
         ExecutionLimits::default()
             .with_config(&config, &self.shared.symtab)
             .with_path_merging(merge)
-            .with_region_global_state(true)
             .with_region_loop_analysis(true)
     }
 
@@ -194,9 +193,7 @@ fn check_query_counts(merge: bool) {
 }
 
 fn check_region(strategy: Strategy) {
-    for (nested, both, global) in
-        [(false, false, true), (true, false, true), (false, true, true), (false, false, false)]
-    {
+    for (nested, both) in [(false, false), (true, false), (false, true)] {
         let fixture = Fixture::new(FILTERED, nested, both);
         let mut forked = fixture.run(false, &[]);
         let names = [FILTERED.to_owned()];
@@ -209,7 +206,7 @@ fn check_region(strategy: Strategy) {
             fixture.program.clone(),
             &fixture.shared,
             fixture.inputs,
-            strategy.apply(fixture.limits(true, &[FILTERED]).with_region_global_state(global)),
+            strategy.apply(fixture.limits(true, &[FILTERED])),
             Memory::new(),
             |_| (),
         );

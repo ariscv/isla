@@ -458,7 +458,7 @@ mod tests {
         crate::error::ExecError::SpeculativeReject {
             cause: None,
             provenance: Default::default(),
-            reason: SpeculativeRejectReason::StateEffect,
+            reason: SpeculativeRejectReason::HostIo,
             function,
             pc,
             location: SourceLoc::unknown(),
@@ -495,7 +495,7 @@ mod tests {
         });
         assert_eq!(stats.merge_json()["attempts"], 40);
         assert_eq!(stats.merge_json()["negative_cache_hits"], 40);
-        assert_eq!(stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::StateEffect"], 40);
+        assert_eq!(stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::HostIo"], 40);
         assert_eq!(stats.arm_unsupported_json(&symtab)["top"][0]["target_pc"], 2);
         stats.reset();
         assert_eq!(stats.merge_json()["attempts"], 0);
@@ -557,7 +557,7 @@ mod tests {
             let rejection = crate::error::ExecError::SpeculativeReject {
                 cause: None,
                 provenance: Default::default(),
-                reason: SpeculativeRejectReason::StateEffect,
+                reason: SpeculativeRejectReason::HostIo,
                 function: name,
                 pc: 2,
                 location,
@@ -567,7 +567,7 @@ mod tests {
         }
         let snapshot = std::thread::spawn(move || stats.snapshot_json()).join().unwrap();
         assert_eq!(snapshot.1["top"][0]["function"], "function");
-        assert_eq!(snapshot.2["top"][0]["reason"], "SpeculativeRejectReason::StateEffect");
+        assert_eq!(snapshot.2["top"][0]["reason"], "SpeculativeRejectReason::HostIo");
         assert_eq!(snapshot.1["top"][0]["location"], "区域.sail 12:1 - 12:8");
         assert_eq!(snapshot.2["top"][0]["rejected_function"], "function");
     }

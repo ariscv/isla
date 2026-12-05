@@ -7,7 +7,6 @@ partial_commit_unknown_z3 = true
 partial_commit_z3_resource_exhausted = true
 partial_commit_z3_timeout = true
 partial_commit_structure = true
-partial_commit_state_effect = true
 partial_commit_control = true
 partial_commit_retry_operand = true
 arm_error_leaf = true

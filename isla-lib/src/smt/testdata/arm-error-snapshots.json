@@ -188,7 +188,7 @@
     [
       "Smt(Assert(Var(Sym { id: 0 })), DefAttrs { attrs: 0 }, SourceLoc { file: -1, line1: 0, char1: 0, line2: 0, char2: 0 }) @ None",
       "ReadMem { value: Bool(true), read_kind: Unit, address: Bits(B64 { len: 64, bits: 64 }), bytes: 1, tag_value: None, opts: ReadOpts { is_exclusive: false, is_ifetch: false }, region: \"left\" } @ Some(Var(Sym { id: 0 }))",
-      "Cycle @ None",
+      "Cycle @ Some(Var(Sym { id: 0 }))",
       "Cycle @ None",
       "ReadMem { value: Bool(true), read_kind: Unit, address: Bits(B64 { len: 64, bits: 64 }), bytes: 1, tag_value: None, opts: ReadOpts { is_exclusive: false, is_ifetch: false }, region: \"prefix\" } @ Some(Var(Sym { id: 0 }))",
       "Smt(DeclareConst(Sym { id: 0 }, Bool), DefAttrs { attrs: 0 }, SourceLoc { file: -1, line1: 0, char1: 0, line2: 0, char2: 0 }) @ None"

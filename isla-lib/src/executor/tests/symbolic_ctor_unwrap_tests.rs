@@ -101,7 +101,6 @@ fn region_util_defer_ctor_obligation_checks_original_guard() {
         // 设置推演访问日志；测试直接覆盖表达式解包和出口证明。
         frame.local_state = Arc::new(LocalState {
             speculative_access: Some(region_merge::AccessLog {
-                arm: None,
                 writes: WriteSet::default(),
                 reads: Default::default(),
                 read_occurrences: Default::default(),
@@ -112,10 +111,7 @@ fn region_util_defer_ctor_obligation_checks_original_guard() {
                 initial_lets: HashMap::new(),
                 call_scope: 0,
                 function: frame.function_name,
-                pc: 0,
                 location: info(),
-                writes_allowed: true,
-                global_state: true,
             }),
             ..(*frame.local_state).clone()
         });

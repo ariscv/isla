@@ -107,10 +107,7 @@ fn compare(shape: Shape, compact: bool, expanded: bool) {
                 program.clone(),
                 &shared,
                 inputs,
-                ExecutionLimits::default()
-                    .with_path_merging(merge)
-                    .with_region_loop_analysis(true)
-                    .with_region_global_state(true),
+                ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
                 512,
                 crate::memory::Memory::new(),
                 |frame, solver| {

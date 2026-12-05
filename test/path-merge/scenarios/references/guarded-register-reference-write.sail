@@ -2,7 +2,7 @@
 // title = "活跃寄存器引用汇合后写入"
 // intent = "先合并所持的引用，再按守卫更新选中寄存器。R 与 S 的后态及实际写入对象都应正确。"
 // inputs = { path_x = 1, path_y = 1 }
-// expect_rejections = [{ reason = "IncompatibleState", count = 0 }, { reason = "StateEffect", subreason = "IndirectWriteDepth", count = 0 }]
+// expect_rejections = [{ reason = "IncompatibleState", count = 0 }]
 // registers = ["R", "S"]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#x00", R = "#x00", S = "#x00" }, accesses = [{ register = "R", operation = "write", data = "#x00" }, { register = "S", operation = "write", data = "#x00" }, { register = "R", operation = "write", data = "#x00" }, { register = "R", data = "#x00" }, { register = "S", data = "#x00" }] },

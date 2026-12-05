@@ -89,7 +89,7 @@ mod tests {
             report(&options),
             json!({
                 "Indeterminate": true, "Limit": true, "NeedsConcretization": true,
-                "StateIncompatible": true, "Unsupported": true, "SemanticPolicy": true, "ProgramStop": false
+                "StateIncompatible": false, "Unsupported": true, "SemanticPolicy": true, "ProgramStop": false
             })
         );
         options.partial_commit_prefix = false;

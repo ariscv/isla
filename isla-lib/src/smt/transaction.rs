@@ -3,6 +3,8 @@ use super::*;
 use finite_domain::BUFFERED;
 use std::borrow::Borrow;
 use std::cell::OnceCell;
+use std::collections::BTreeSet;
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TRANSACTION_ID: AtomicU64 = AtomicU64::new(0);
@@ -116,8 +118,7 @@ impl<B> CommittedEvents<B> {
 struct RegisterReadSelection<'events, B> {
     value: &'events Val<B>,
     first: usize,
-    // 该组第一次读取的位置，以及组内所有等价读取的条件。
-    selected: Option<(usize, Option<Exp<Sym>>)>,
+    selected: Option<usize>,
 }
 
 // 独立持有保存点的模型引用，提交、回滚以及带活动保存点销毁 Solver 都会正确释放。
@@ -795,11 +796,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .collect()
     }
 
-    /// 只合并组内实际读取的同值同序号事件。跨组复用较早的位置时，
-    /// 保持读取在引用其值的定义前，并遵守组内非 SMT 事件的顺序。
+    /// 同值同序号的读取可共用位置，前提是移动时经过的事件在该来源的守卫下不可见。
     fn project_register_reads(&self, arm: Option<LogicalArm>) -> (HashMap<usize, Option<Exp<Sym>>>, usize) {
         let mut reads: HashMap<_, Vec<RegisterReadSelection<'_, B>>> = HashMap::new();
-        let mut inspected = self.transaction_events.len();
+        let mut projected = HashMap::<usize, Option<Exp<Sym>>>::new();
+        let mut timeline = BTreeSet::new();
         for (index, ((event, guard), (selected, _, occurrence))) in self
             .transaction_events
             .iter()
@@ -808,7 +809,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .zip(self.logical_arms.group_events(arm))
             .enumerate()
         {
-            let Some(occurrence) = occurrence else { continue };
+            let Some(occurrence) = occurrence else {
+                if selected && event.has_trace_guard() {
+                    timeline.insert(index);
+                }
+                continue;
+            };
             let Event::ReadReg(register, accessor, value) = event else {
                 unreachable!("只有寄存器读取拥有读取序号")
             };
@@ -819,37 +825,31 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 candidates.push(RegisterReadSelection { value, first: index, selected: None });
                 candidates.last_mut().unwrap()
             };
-            if selected {
-                match &mut entry.selected {
-                    None => entry.selected = Some((index, guard.as_deref().cloned())),
-                    Some((_, condition)) => union_event_guard(condition, guard.as_deref()),
+            if !selected {
+                continue;
+            }
+            let earlier = entry.selected.unwrap_or(entry.first);
+            let guard = guard.as_deref();
+            let can_share = timeline.range((Excluded(earlier), Unbounded)).rev().all(|previous| {
+                let other = projected
+                    .get(previous)
+                    .map_or_else(|| self.transaction_event_guards[*previous].as_deref(), Option::as_ref);
+                match (guard, other) {
+                    (Some(guard), Some(other)) => {
+                        self.structural_bool(&Exp::And(Box::new(guard.clone()), Box::new(other.clone()))) == Some(false)
+                    }
+                    _ => false,
                 }
-            }
+            });
+            let position = if can_share { earlier } else { index };
+            projected
+                .entry(position)
+                .and_modify(|condition| union_event_guard(condition, guard))
+                .or_insert_with(|| guard.cloned());
+            timeline.insert(position);
+            entry.selected = Some(position);
         }
-        let mut selected: HashMap<_, _> = reads
-            .into_values()
-            .flatten()
-            .filter_map(|entry| entry.selected.map(|(index, guard)| (index, (entry.first, guard))))
-            .collect();
-
-        if selected.is_empty() {
-            return (HashMap::new(), inspected);
-        }
-        inspected += self.transaction_events.len();
-        let mut projected = HashMap::with_capacity(selected.len());
-        let mut next = 0;
-        for (index, (event, (visible, _, read))) in
-            self.transaction_events.iter().map(Arc::as_ref).zip(self.logical_arms.group_events(arm)).enumerate()
-        {
-            if let Some((first, guard)) = selected.remove(&index) {
-                let position = if first >= next { first } else { index };
-                projected.insert(position, guard);
-                next = position + 1;
-            } else if visible && read.is_none() && !matches!(event, Event::Smt(..)) {
-                next = index + 1;
-            }
-        }
-        (projected, inspected)
+        (projected, self.transaction_events.len())
     }
 
     /// 在排除正常域之前，冻结当前臂的前缀和完整到达条件。
@@ -980,23 +980,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         } else {
             *self.transaction_event_guards.last_mut().unwrap() = guard.map(Arc::new);
         }
-    }
-
-    /// 读取当前层可能随事务交付的内存写入。
-    pub(crate) fn transaction_has_memory_writes(&self) -> bool {
-        let start = self.savepoints.last().expect("检查事务效果需要活动保存点").events_len;
-        self.transaction_events[start..].iter().map(Arc::as_ref).any(Event::is_memory_write)
-    }
-
-    /// 延长顶层汇合范围前检查保存点内有无外部可见的事件。根替换会失去尚无统一守卫的事件投影。
-    pub(crate) fn transaction_has_observable_events(&self, allow_scenario_register_writes: bool) -> bool {
-        let start = self.savepoints.last().expect("检查事务效果需要活动保存点").events_len;
-        self.transaction_events[start..].iter().any(|event| {
-            !matches!(
-                event.as_ref(),
-                Event::Smt(..) | Event::Fork(..) | Event::Merge(..) | Event::ScenarioJoinProbe { .. }
-            ) && !(allow_scenario_register_writes && matches!(event.as_ref(), Event::ScenarioWriteReg { .. }))
-        })
     }
 
     /// 最近一次最外层提交的带条件事件，用于收集合并记录。新根事务或普通检查点发布后清空。
