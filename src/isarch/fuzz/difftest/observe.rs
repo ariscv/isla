@@ -21,10 +21,10 @@ pub(super) fn mismatch_key(generated: &Generated, observation: &Value) -> Value 
     let ptes: Vec<_> = generated
         .pte_addresses
         .iter()
-        .enumerate()
-        .map(|(index, address)| {
+        .zip(&generated.pte_levels)
+        .map(|(address, level)| {
             let word = generated.writes.iter().find(|word| word.address == *address).expect("实际 PTE 不在初始化表");
-            json!({"level":generated.levels - 1 - index,"address":address,"value":format!("0x{:016x}",word.value)})
+            json!({"level":level,"address":address,"value":format!("0x{:016x}",word.value)})
         })
         .collect();
     json!({"ptes":ptes,"xs_cause":observation["xs_cause"],"nemu_cause":observation["nemu_cause"],"isla_consistent_side":observation["isla_consistent_side"]})
@@ -37,8 +37,7 @@ pub(super) fn root_cause_key(
     known_rule: Option<&str>,
 ) -> Value {
     let leaf = generated.pte_addresses.last().map(|address| {
-        let index = generated.pte_addresses.len() - 1;
-        let level = generated.levels - 1 - index;
+        let level = *generated.pte_levels.last().expect("PTE 地址与层级数不一致");
         let pte = RiscvPte {
             bits: generated.writes.iter().find(|word| word.address == *address).expect("实际 PTE 不在初始化表").value,
         };
@@ -91,11 +90,10 @@ fn reported_xs_ppn_fault(sample: &Sample, generated: &Generated, platform: &Plat
     let status = &sample.pre_registers["mstatus"]["struct"]["bits"]["bits"];
     let status = u64::from_str_radix(status.as_str().expect("mstatus 位串缺失"), 2).unwrap();
     let privilege = sample.pre_registers["cur_privilege"]["enum"].as_str().unwrap();
-    for (index, address) in generated.pte_addresses.iter().enumerate() {
-        let level = generated.levels - 1 - index;
+    for (index, (address, level)) in generated.pte_addresses.iter().zip(&generated.pte_levels).enumerate() {
         let pte = RiscvPte { bits: generated.writes.iter().find(|word| word.address == *address).unwrap().value };
-        let (invalid, nonleaf) = platform.isa.pte_kind(&pte, level, generated.menvcfg);
-        if invalid || (nonleaf && level == 0) {
+        let (invalid, nonleaf) = platform.isa.pte_kind(&pte, *level, generated.menvcfg);
+        if invalid || (nonleaf && *level == 0) {
             return false;
         }
         if nonleaf {

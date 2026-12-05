@@ -181,3 +181,13 @@ fn extract_keeps_pte_buckets_for_naturally_aligned_lw_and_sw() {
         assert!(feature.buckets.contains(r#"[2,"V",1]"#), "{access:?}");
     }
 }
+
+#[test]
+fn extract_keeps_pte_buckets_for_unaligned_lw() {
+    let identity = Feature::example("unaligned", "").identity;
+    let mut sample = sample(8, 0x8000_0006, &[(0x8020_0010, 0x9)], Some("E_Load_Page_Fault"));
+    set_scalar_instruction(&mut sample, Access::Load, 4);
+    let feature = extract(&sample, &identity);
+    assert_eq!(feature.potential, 71);
+    assert!(feature.buckets.contains(r#"[2,"V",1]"#));
+}

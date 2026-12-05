@@ -185,7 +185,7 @@ pub fn extract(sample: &Sample, identity: &ClassIdentity) -> Feature {
             privilege => panic!("不支持的特权级：{privilege}"),
         }
     };
-    if levels == 0 || machine || va % instruction.width != 0 || !is_canonical(va, 12 + 9 * levels) {
+    if levels == 0 || machine || !is_canonical(va, 12 + 9 * levels) {
         return feature;
     }
 
