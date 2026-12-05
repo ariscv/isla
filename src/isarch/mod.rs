@@ -16,6 +16,9 @@ pub mod target;
 mod timeout_report;
 pub mod value_hints;
 
+#[cfg(test)]
+mod input_plan_tests;
+
 use crate::isarch::args::{ArgStruct, InstructionMap};
 use isla_lib::bitvector::BV;
 use isla_lib::dprint::colors;

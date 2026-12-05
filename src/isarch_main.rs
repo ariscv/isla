@@ -784,7 +784,6 @@ fn isla_main() -> i32 {
         eprintln!("{}", error);
         return 1;
     }
-    let pma_regions = model_target.platform.pma_regions.clone();
 
     // 符号化 CSR 与具体默认值的冲突兜底。[registers.defaults] 的同名
     // 冲突在配置解析期已硬失败；PMP 规则在上面才注入 default_registers，
@@ -938,13 +937,7 @@ fn isla_main() -> i32 {
                 return 1;
             }
 
-            // P1 值域 signposting：[[value_hints]] 批调度输入（区域锚点从
-            // [[pma_regions]]/[[memory_regions]] 推导）
             let value_hints = isa_config.value_hints.clone();
-            let region_configs = isla::isarch::value_hints::RegionConfigInput {
-                pma_regions: pma_regions.as_deref(),
-                memory_regions: isa_config.memory_regions.as_deref(),
-            };
             let timeout_report_config =
                 isarch::exec::TimeoutReportConfig { output: timeout_smt_output, directory: timeout_smt_dir };
             let xlen = detect_xlen(*shared_state, lets);
@@ -977,7 +970,7 @@ fn isla_main() -> i32 {
                         timeout_report_config.clone(),
                         &fixed_inputs,
                         &value_hints,
-                        region_configs,
+                        isa_config.memory_regions.as_deref(),
                         &encoding_slices,
                         &sample_options,
                     )
@@ -1010,7 +1003,7 @@ fn isla_main() -> i32 {
                         timeout_report_config.clone(),
                         &fixed_inputs,
                         &value_hints,
-                        region_configs,
+                        isa_config.memory_regions.as_deref(),
                         &encoding_slices,
                         &sample_options,
                     )

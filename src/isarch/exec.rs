@@ -65,7 +65,7 @@ pub fn parse_fixed_instruction_bits(text: &str) -> Result<FixedInstruction, Stri
         return Err("--instruction-bits 含非十六进制字符".to_string());
     }
     let bits = u64::from_str_radix(digits, 16).expect("已验证的十六进制编码应可解析");
-    if (width == 16 && bits & 3 == 3) || (width == 32 && bits & 3 != 3) {
+    if !super::target::riscv::instruction_width_matches(FixedInstruction { bits, width }) {
         return Err("--instruction-bits 的编码长度与低两位不符".to_string());
     }
     Ok(FixedInstruction { bits, width })
@@ -1348,7 +1348,7 @@ pub fn solve_state_main<'ir, B: BV>(
     timeout_report_config: TimeoutReportConfig,
     fixed_inputs: &FixedSolveInputs<B>,
     value_hints: &[isla_lib::config::ValueHintConfig],
-    region_configs: super::value_hints::RegionConfigInput<'_>,
+    memory_regions: Option<&[isla_lib::config::MemoryRegionConfig]>,
     encoding_slices: &[isla_lib::config::EncodingSliceConfig],
     sample_options: &super::samples::SampleOptions,
 ) -> bool {
@@ -1468,6 +1468,7 @@ pub fn solve_state_main<'ir, B: BV>(
         // hint）组合是配置级爆炸面，分片激活时该 clause 的 value_hints 批
         // 让位并记日志；无分片声明时维持 P1 的 hint 批计划。
         let slice_batches = match super::encoding_slices::plan_slice_batches(
+            target,
             encoding_slices,
             &clause,
             shared_state,
@@ -1522,9 +1523,10 @@ pub fn solve_state_main<'ir, B: BV>(
         let batches = match slice_batches {
             Some(batches) => batches,
             None => match super::value_hints::plan_solve_batches(
+                target,
                 value_hints,
                 &clause,
-                region_configs,
+                memory_regions,
                 shared_state,
                 regs,
                 lets,

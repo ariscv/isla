@@ -24,10 +24,12 @@
 //! 范式来源：上游 isla-testgen 的 `SeqMemory`（esop22 谱系，与本仓 f06371f
 //! 的 API 有差异，按本仓源码改写）。
 //!
+use super::{
+    project_region_address, smt_excluded_constraint, symbolic_region_matches, Memory, MemoryCallbacks, Region,
+};
 use crate::bitvector::BV;
 use crate::ir::Val;
 use crate::log;
-use crate::memory::{smt_excluded_constraint, Memory, MemoryCallbacks, Region};
 use crate::primop_util::{length_bits, smt_value};
 use crate::smt::smtlib::{bits64, Def, Exp, Ty};
 use crate::smt::{ReadOpts, Solver, Sym, WriteOpts};
@@ -147,24 +149,8 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
                     Exp::Bvadd(Box::new(array_addr.clone()), Box::new(bits64(u64::from(i), self.addr_size))),
                     SourceLoc::unknown(),
                 );
-                let region_addr = if self.addr_size > 64 {
-                    Exp::Extract(63, 0, Box::new(Exp::Var(byte_addr)))
-                } else if self.addr_size < 64 {
-                    Exp::ZeroExtend(64 - self.addr_size, Box::new(Exp::Var(byte_addr)))
-                } else {
-                    Exp::Var(byte_addr)
-                };
-                let mut unmatched = Exp::Bool(true);
-                for (region_index, region) in regions.iter().enumerate() {
-                    if matches!(region, Region::Excluded(_)) {
-                        continue;
-                    }
-                    let range = region.region_range();
-                    let in_region = Exp::And(
-                        Box::new(Exp::Bvule(Box::new(bits64(range.start, 64)), Box::new(region_addr.clone()))),
-                        Box::new(Exp::Bvult(Box::new(region_addr.clone()), Box::new(bits64(range.end, 64)))),
-                    );
-                    let selected = Exp::And(Box::new(unmatched.clone()), Box::new(in_region.clone()));
+                let region_addr = project_region_address(Exp::Var(byte_addr), self.addr_size);
+                for (region_index, region, selected) in symbolic_region_matches(regions, &region_addr) {
                     let initial_byte = if let Region::Concrete(_, contents) = region {
                         let mut initial_byte = bits64(0, 8);
                         let mut entries: Vec<_> = contents.iter().collect();
@@ -227,7 +213,6 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
                             Box::new(Exp::Eq(Box::new(initial), Box::new(initial_byte))),
                         ));
                     }
-                    unmatched = Exp::And(Box::new(unmatched), Box::new(Exp::Not(Box::new(in_region))));
                 }
             }
         }

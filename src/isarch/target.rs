@@ -1,10 +1,13 @@
 pub mod riscv;
 pub use riscv::{RISCV, RV32, RV64};
 
+use super::encoding_slices::EncodingLayout;
+use super::exec::FixedInstruction;
+use super::value_hints::ValueHintRegisters;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use isla_lib::bitvector::BV;
-use isla_lib::config::{InitialRegisterConfig, PmpConfig, PmpMode, SymbolicRegisterConfig};
+use isla_lib::config::{InitialRegisterConfig, PmpConfig, PmpMode, SymbolicRegisterConfig, ValueHintTarget};
 use isla_lib::error::ExecError;
 use isla_lib::fmtval::FmtVal;
 use isla_lib::ir::{Bindings, IRTypeInfo, Name, SharedState, Symtab, Ty, UVal, Val};
@@ -69,6 +72,24 @@ where
     }
 
     fn reg_list(&self) -> Vec<String>;
+
+    /// 按归一化的 clause 名查询编码分片布局。
+    fn encoding_slice_layout(&self, _: &str) -> Option<EncodingLayout> {
+        None
+    }
+
+    fn validate_slice_encoding(&self, _: FixedInstruction) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn value_hint_registers(&self, _: ValueHintTarget) -> Option<ValueHintRegisters> {
+        None
+    }
+
+    /// 目标平台提供的具体区域边界，作为值域提示的优先锚点。
+    fn value_hint_regions(&self) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
 
     /// 解析已选 target 的配置并准备模型默认值；默认拒绝 RISC-V 配置。
     fn configure_model(
