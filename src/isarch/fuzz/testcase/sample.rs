@@ -431,23 +431,26 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         }
     }
     let cause = memory_cause(&sample.result).ok_or("不支持此样本结果")?;
-    if cause != 0 {
+    let crosses_page = va % instruction.width != 0 && (va & 0xfff) + instruction.width > 4096;
+    let second_page_va = va.wrapping_add(4096 - (va & 0xfff));
+    let exception_tval = if cause == 0 {
+        0
+    } else {
+        let tval = bits(&sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"], 64)?;
         if !matches!((instruction.access, cause), (Access::Load, 4 | 5 | 13) | (Access::Store, 6 | 7 | 15)) {
             return Err("不支持此访存异常类型".into());
         }
-        if bits(&sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"], 64)? != va {
+        if tval != va && (!crosses_page || tval != second_page_va) {
             return Err("样本异常地址与有效地址不一致".into());
         }
-    }
-    if va % instruction.width != 0 && !matches!(cause, 4 | 6) {
-        return Err("测试程序暂不支持拆分未对齐访存".into());
-    }
+        tval
+    };
     if instruction.access == Access::Load && cause != 0 {
         register_value(pre, instruction.register)?;
     }
     let expected = Expected {
         cause,
-        tval: if cause == 0 { 0 } else { va },
+        tval: exception_tval,
         rd: if instruction.access == Access::Load {
             Some(register_value(&sample.post_registers, instruction.register)?)
         } else {
@@ -482,12 +485,27 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         .collect::<BTreeMap<_, _>>();
     let mut expected_memory = post;
     let mut pte_addresses = Vec::new();
+    let mut pte_levels = Vec::new();
     let va_bits = 12 + 9 * levels;
     let root = (satp & ((1 << 44) - 1)) << 12;
-    if is_canonical(va, va_bits) && va % instruction.width == 0 {
+    let page_vas = if crosses_page { vec![va, second_page_va] } else { vec![va] };
+    for (page_index, path_va) in page_vas.into_iter().enumerate() {
+        if !is_canonical(path_va, va_bits) {
+            if cause != 0 && expected.tval == path_va {
+                break;
+            }
+            continue;
+        }
+        let access_bytes = if crosses_page && page_index == 0 {
+            4096 - (va & 0xfff)
+        } else if crosses_page {
+            instruction.width - (4096 - (va & 0xfff))
+        } else {
+            instruction.width
+        };
         let mut table = root;
         for level in (0..levels).rev() {
-            let address = pte_address(table, va, level);
+            let address = pte_address(table, path_va, level);
             if platform.contains("device", address & !7) {
                 return Err(GenerateError::OutsideCommonRam(address));
             }
@@ -498,7 +516,10 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
                 break;
             }
             let pte = RiscvPte { bits: read_word(&memory, address)? };
-            pte_addresses.push(address);
+            if !pte_addresses.contains(&address) {
+                pte_addresses.push(address);
+                pte_levels.push(level);
+            }
             let decoy = (address & !0xfff) | ((address + 8) & 0xfff);
             if platform.ram(decoy) && (0..8).all(|i| !memory.contains_key(&(decoy + i))) {
                 for (i, byte) in 0xa55aa55aa55aa55au64.to_le_bytes().iter().enumerate() {
@@ -521,21 +542,22 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
             if !invalid && !nonleaf && ppn & ((1 << (9 * level)) - 1) == 0 && matches!(cause, 0 | 4 | 5 | 6 | 7) {
                 let page_shift = 12 + 9 * level;
                 let pa = if pte.bits >> 63 != 0 && level == 0 && ppn & 0xf == 8 {
-                    ((ppn & !0xf) << 12) | (va & 0xffff)
+                    ((ppn & !0xf) << 12) | (path_va & 0xffff)
                 } else {
-                    (ppn << 12) | (va & ((1u64 << page_shift) - 1))
+                    (ppn << 12) | (path_va & ((1u64 << page_shift) - 1))
                 };
                 if platform.contains("device", pa & !7) {
                     return Err(GenerateError::OutsideCommonRam(pa));
                 }
-                if cause == 0 && instruction.width < 8 {
-                    let access_end = pa + instruction.width;
-                    let slot = pa & !7;
-                    for offset in 0..8 {
-                        let byte_address = slot + offset;
-                        if !(pa..access_end).contains(&byte_address) {
-                            filled.entry(byte_address).or_insert(Some(0x5a));
-                            expected_memory.entry(byte_address).or_insert(Some(0x5a));
+                if cause == 0 {
+                    let access_end = pa + access_bytes;
+                    for slot in ((pa & !7)..access_end).step_by(8) {
+                        for offset in 0..8 {
+                            let byte_address = slot + offset;
+                            if !(pa..access_end).contains(&byte_address) {
+                                filled.entry(byte_address).or_insert(Some(0x5a));
+                                expected_memory.entry(byte_address).or_insert(Some(0x5a));
+                            }
                         }
                     }
                 }
@@ -544,6 +566,9 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
                 break;
             }
             table = ppn << 12;
+        }
+        if cause != 0 && expected.tval == path_va {
+            break;
         }
     }
     let addresses = filled.keys().map(|address| address & !7).collect::<BTreeSet<_>>();
@@ -617,13 +642,13 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     Ok(Generated {
         registers,
         satp,
-        levels,
         status,
         menvcfg,
         instruction,
         expected,
         writes,
         pte_addresses,
+        pte_levels,
         assembly: String::new(),
         linker: String::new(),
     })

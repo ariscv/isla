@@ -579,3 +579,184 @@ fn natural_lw_and_sw_fill_the_rest_of_their_eight_byte_slots() {
     assert_eq!(store_word.value, 0x2152_4110_5a5a_5a5a);
     assert_eq!(store_word.expected_value, 0xdead_beef_5a5a_5a5a);
 }
+
+#[test]
+fn unaligned_lw_and_sw_fill_every_crossed_eight_byte_slot() {
+    use isla_lib::executor::samples::MemoryCell;
+
+    const PA: u64 = 0x8240_0006;
+    let memory_cell = |address, value| MemoryCell { address, value: Some(value), bytes: 1 };
+
+    let (mut load_sample, mut load_platform) = load_with_leaf_mapping(PA, 0, 0x43, None);
+    set_scalar_instruction(&mut load_sample, Access::Load, 4, false);
+    load_sample.post_registers.insert("x2".into(), json!({"bits":format!("{:064b}", 0x4433_2211u64)}));
+    load_platform.isla["scenario"]["instructions"] = json!([0x0000_a103]);
+    for memory in [&mut load_sample.pre_memory, &mut load_sample.post_memory] {
+        memory.extend(
+            [0x11, 0x22, 0x33, 0x44]
+                .into_iter()
+                .enumerate()
+                .map(|(offset, value)| memory_cell(PA + offset as u64, value)),
+        );
+    }
+    let load = generate(&load_sample, &load_platform, EntryMode::Mprv).unwrap();
+    assert_eq!(load.expected.cause, 0);
+    assert!(load.writes.contains(&Word {
+        address: PA & !7,
+        value: 0x2211_5a5a_5a5a_5a5a,
+        expected_value: 0x2211_5a5a_5a5a_5a5a,
+    }));
+    assert!(load.writes.contains(&Word {
+        address: (PA & !7) + 8,
+        value: 0x5a5a_5a5a_5a5a_4433,
+        expected_value: 0x5a5a_5a5a_5a5a_4433,
+    }));
+
+    let (mut store_sample, mut store_platform) = load_with_leaf_mapping(PA, 0, 0x43, None);
+    set_scalar_instruction(&mut store_sample, Access::Store, 4, false);
+    store_sample.pre_registers.insert("x2".into(), json!({"bits":format!("{:064b}", 0xdead_beefu64)}));
+    store_platform.isla["scenario"]["instructions"] = json!([0x0020_a023]);
+    for (memory, known) in [(&mut store_sample.pre_memory, false), (&mut store_sample.post_memory, true)] {
+        memory.extend(0xdead_beefu32.to_le_bytes().into_iter().enumerate().map(|(offset, value)| MemoryCell {
+            address: PA + offset as u64,
+            value: known.then_some(value),
+            bytes: 1,
+        }));
+    }
+    let store = generate(&store_sample, &store_platform, EntryMode::Mprv).unwrap();
+    assert_eq!(store.expected.cause, 0);
+    assert!(store.writes.contains(&Word {
+        address: PA & !7,
+        value: 0x4110_5a5a_5a5a_5a5a,
+        expected_value: 0xbeef_5a5a_5a5a_5a5a,
+    }));
+    assert!(store.writes.contains(&Word {
+        address: (PA & !7) + 8,
+        value: 0x5a5a_5a5a_5a5a_2152,
+        expected_value: 0x5a5a_5a5a_5a5a_dead,
+    }));
+}
+
+#[test]
+fn unaligned_lw_accepts_address_access_and_page_fault_samples() {
+    const PA: u64 = 0x8240_0006;
+    for (exception, cause) in [("E_Load_Addr_Align", 4), ("E_Load_Access_Fault", 5), ("E_Load_Page_Fault", 13)] {
+        let (mut sample, mut platform) = load_with_leaf_mapping(PA, 0, 0x43, Some(exception));
+        set_scalar_instruction(&mut sample, Access::Load, 4, false);
+        platform.isla["scenario"]["instructions"] = json!([0x0000_a103]);
+        let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+        assert_eq!(generated.expected.cause, cause, "{exception}");
+    }
+}
+
+#[test]
+fn unaligned_cross_page_access_recovers_both_page_table_paths_and_rejects_device_page() {
+    use crate::isarch::target::RiscvPte;
+    use isla_lib::executor::samples::MemoryCell;
+
+    const VA: u64 = 0x2000_0ffc;
+    const FIRST_PA: u64 = 0x8240_0ffc;
+    const SECOND_PA: u64 = 0x8240_1000;
+    const BOTTOM_TABLE: u64 = 0x8010_1000;
+    let memory_cell = |address, value| MemoryCell { address, value: Some(value), bytes: 1 };
+    let add_leaf = |memory: &mut Vec<MemoryCell>, va: u64, pa: u64| {
+        let leaf = RiscvPte::new((pa & !0xfff) >> 12, 0x43).bits;
+        memory.extend(leaf.to_le_bytes().into_iter().enumerate().map(|(offset, value)| MemoryCell {
+            address: sample::pte_address(BOTTOM_TABLE, va, 0) + offset as u64,
+            value: Some(value),
+            bytes: 1,
+        }));
+    };
+
+    let (mut load_sample, mut load_platform) = load_with_leaf_mapping(FIRST_PA, 0, 0x43, None);
+    set_scalar_instruction(&mut load_sample, Access::Load, 8, false);
+    load_sample.post_registers.insert("x2".into(), json!({"bits":format!("{:064b}", 0x8877_6655_4433_2211u64)}));
+    load_platform.isla["scenario"]["instructions"] = json!([0x0000_b103]);
+    for memory in [&mut load_sample.pre_memory, &mut load_sample.post_memory] {
+        add_leaf(memory, VA + 4, SECOND_PA);
+        memory.extend(
+            [0x11, 0x22, 0x33, 0x44]
+                .into_iter()
+                .enumerate()
+                .map(|(offset, value)| memory_cell(FIRST_PA + offset as u64, value)),
+        );
+        memory.extend(
+            [0x55, 0x66, 0x77, 0x88]
+                .into_iter()
+                .enumerate()
+                .map(|(offset, value)| memory_cell(SECOND_PA + offset as u64, value)),
+        );
+    }
+    let load = generate(&load_sample, &load_platform, EntryMode::Mprv).unwrap();
+    assert_eq!(load.expected.cause, 0);
+    assert!(load.pte_addresses.contains(&sample::pte_address(BOTTOM_TABLE, VA, 0)));
+    assert!(load.pte_addresses.contains(&sample::pte_address(BOTTOM_TABLE, VA + 4, 0)));
+
+    let (mut store_sample, mut store_platform) = load_with_leaf_mapping(FIRST_PA, 0, 0x43, None);
+    set_scalar_instruction(&mut store_sample, Access::Store, 8, false);
+    store_sample.pre_registers.insert("x2".into(), json!({"bits":format!("{:064b}", 0x8877_6655_4433_2211u64)}));
+    store_platform.isla["scenario"]["instructions"] = json!([0x0020_b023]);
+    for memory in [&mut store_sample.pre_memory, &mut store_sample.post_memory] {
+        add_leaf(memory, VA + 4, 0x0200_1000);
+    }
+    assert!(matches!(
+        generate_for_difftest(&store_sample, &store_platform, EntryMode::Mprv),
+        Err(GenerateError::OutsideCommonRam(0x0200_1000))
+    ));
+}
+
+#[test]
+fn cross_page_faults_stop_at_the_faulting_segment_and_deduplicate_shared_ptes() {
+    use crate::isarch::target::RiscvPte;
+
+    const VA: u64 = 0x2000_0ffc;
+    const FIRST_PA: u64 = 0x8240_0ffc;
+    const BOTTOM_TABLE: u64 = 0x8010_1000;
+    let set_pte = |memory: &mut Vec<isla_lib::executor::samples::MemoryCell>, address: u64, value: u64| {
+        for (offset, byte) in value.to_le_bytes().into_iter().enumerate() {
+            memory.iter_mut().find(|cell| cell.address == address + offset as u64).unwrap().value = Some(byte);
+        }
+    };
+    let add_leaf = |memory: &mut Vec<isla_lib::executor::samples::MemoryCell>, va: u64, pa: u64| {
+        let value = RiscvPte::new((pa & !0xfff) >> 12, 0x43).bits;
+        memory.extend(value.to_le_bytes().into_iter().enumerate().map(|(offset, byte)| {
+            isla_lib::executor::samples::MemoryCell {
+                address: sample::pte_address(BOTTOM_TABLE, va, 0) + offset as u64,
+                value: Some(byte),
+                bytes: 1,
+            }
+        }));
+    };
+    let page_fault = |tval| {
+        json!({"ctor":"Memory_Exception","value":{"struct":{
+            "tuple#%bv64_%union zExceptionType0":{"bits":format!("{tval:064b}")},
+            "tuple#%bv64_%union zExceptionType1":{"ctor":"E_Load_Page_Fault","value":{"unit":true}}
+        }}})
+    };
+
+    // 首叶无效时，尾页恰好映射到 device 也不应影响样本接受。
+    let (mut first_fault, first_platform) = load_with_leaf_mapping(FIRST_PA, 0, 0x43, Some("E_Load_Page_Fault"));
+    set_scalar_instruction(&mut first_fault, Access::Load, 8, false);
+    first_fault.result = page_fault(VA);
+    for memory in [&mut first_fault.pre_memory, &mut first_fault.post_memory] {
+        add_leaf(memory, VA + 4, 0x0200_1000);
+        set_pte(memory, sample::pte_address(BOTTOM_TABLE, VA, 0), 0);
+    }
+    let generated = generate(&first_fault, &first_platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.expected.tval, VA);
+    assert!(!generated.pte_addresses.contains(&sample::pte_address(BOTTOM_TABLE, VA + 4, 0)));
+
+    // 尾页故障的 tval 是尾页起始地址，且两页共用的上层 PTE 只保留一次。
+    let (mut second_fault, second_platform) = load_with_leaf_mapping(FIRST_PA, 0, 0x43, Some("E_Load_Page_Fault"));
+    set_scalar_instruction(&mut second_fault, Access::Load, 8, false);
+    second_fault.result = page_fault(VA + 4);
+    for memory in [&mut second_fault.pre_memory, &mut second_fault.post_memory] {
+        add_leaf(memory, VA + 4, 0x8240_1000);
+        set_pte(memory, sample::pte_address(BOTTOM_TABLE, VA + 4, 0), 0);
+    }
+    let generated = generate(&second_fault, &second_platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.expected.tval, VA + 4);
+    assert_eq!(generated.pte_addresses.len(), 4);
+    assert_eq!(generated.pte_addresses.iter().filter(|&&address| address == generated.pte_addresses[0]).count(), 1);
+    assert_eq!(generated.pte_addresses.iter().filter(|&&address| address == generated.pte_addresses[1]).count(), 1);
+}

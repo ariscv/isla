@@ -72,13 +72,13 @@ pub struct Word {
 pub struct Generated {
     pub registers: BTreeMap<String, u64>,
     pub satp: u64,
-    pub(super) levels: usize,
     pub(super) menvcfg: u64,
     pub status: u64,
     pub instruction: Instruction,
     pub expected: Expected,
     pub writes: Vec<Word>,
     pub pte_addresses: Vec<u64>,
+    pub(super) pte_levels: Vec<usize>,
     pub assembly: String,
     pub linker: String,
 }
