@@ -109,6 +109,20 @@ fn propagate_upwards<B: BV>(cfg: &mut CFG<B>, types: &HashMap<Name, Ty<Name>>, s
                     };
                 }
 
+                // 纯计算也可能因宽度或下标而失败。只有无条件边可以把这类求值提前。
+                if !matches!(cfg.graph[parent].terminator, Terminator::MultiJump(JumpTree::Goto(_)))
+                    && cfg.graph[node].instrs.iter().any(|instr| match instr {
+                        BlockInstr::Decl(..) => false,
+                        BlockInstr::Init(_, _, exp, _) | BlockInstr::Copy(BlockLoc::Id(_), exp, _) => !matches!(
+                            exp,
+                            Exp::Id(_) | Exp::Bool(_) | Exp::Bits(_) | Exp::I64(_) | Exp::I128(_) | Exp::Unit
+                        ),
+                        _ => true,
+                    })
+                {
+                    continue;
+                }
+
                 let mut phis = Vec::new();
                 for (id, args) in std::mem::take(&mut cfg.graph[node].phis) {
                     let ty = &types[&id.base_name()];

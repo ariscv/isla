@@ -2,7 +2,7 @@
 
 use super::super::TaskState;
 use crate::config::MergeStrategy;
-use crate::ir::regions::{Region, RegionCfg, RegionPoint};
+use crate::ir::regions::{Region, RegionCfg};
 use std::collections::{BTreeMap, VecDeque};
 
 /// 无环区域的逆后序。只有同一调用帧的区域内指令有顺序编号。
@@ -12,19 +12,8 @@ pub(in crate::executor) struct WaveOrder {
 
 impl WaveOrder {
     pub(in crate::executor) fn new(region: &Region, cfg: &RegionCfg) -> Option<Self> {
-        let mut graph = petgraph::graph::DiGraph::new();
-        let nodes: BTreeMap<_, _> = region.nodes.iter().map(|&pc| (pc, graph.add_node(pc))).collect();
-        for (&pc, &node) in &nodes {
-            for (point, _) in cfg.successors(pc) {
-                if let RegionPoint::Instruction(target) = point {
-                    if let Some(&successor) = nodes.get(&target) {
-                        graph.add_edge(node, successor, ());
-                    }
-                }
-            }
-        }
-        let order = petgraph::algo::toposort(&graph, None).ok()?;
-        let ranks = order.into_iter().enumerate().map(|(index, node)| (graph[node], index + 1)).collect();
+        let ranks =
+            cfg.topological_order(&region.nodes)?.into_iter().enumerate().map(|(index, pc)| (pc, index + 1)).collect();
         Some(Self { ranks })
     }
 

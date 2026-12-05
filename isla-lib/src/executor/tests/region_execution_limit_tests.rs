@@ -164,6 +164,50 @@ fn region_nested_limit_uses_each_members_prefix_and_sampling_signature() {
 }
 
 #[test]
+fn continuation_contract_sequential_delivers_register_write() {
+    let mut shared = empty_shared_state();
+    let reg = shared.symtab.intern("zsequential_output");
+    shared.registers.insert(reg, Ty::Bool);
+    let [value, compared] = [910, 911].map(test_name);
+    let copy = |slot, exp| Instr::Copy(Loc::Id(slot), exp, info());
+    let program = vec![
+        Instr::Jump(input(0), 4, info()),
+        copy(value, Exp::String("left".into())),
+        copy(reg, Exp::Bool(true)),
+        Instr::Goto(6),
+        copy(value, Exp::String("right".into())),
+        copy(reg, Exp::Bool(true)),
+        Instr::Jump(input(1), 9, info()),
+        Instr::PrimopBinary(Loc::Id(compared), primop::eq_string, Exp::Id(value), Exp::String("left".into()), info()),
+        Instr::Goto(10),
+        copy(compared, Exp::Bool(false)),
+        copy(RETURN, Exp::Call(crate::ir::Op::And, vec![Exp::Id(compared), Exp::Id(reg)])),
+        Instr::End,
+    ];
+    let run = |merge| {
+        let mut limits = ExecutionLimits::default().with_path_merging(merge);
+        limits.merge_concrete_values = false;
+        paths_with_state(program.clone(), &shared, 2, limits, crate::memory::Memory::new(), |frame| {
+            frame
+                .vars_mut()
+                .extend([(value, UVal::Init(Val::String("".into()))), (compared, UVal::Init(Val::Bool(false)))]);
+        })
+    };
+    let plain = run(false);
+    let merged = run(true);
+    assert_eq!(equivalent_paths(&plain, &merged, 2, true), (4, 1));
+    assert!(merged[0]
+        .records
+        .iter()
+        .any(|r| r.branch_pc == 0 && r.join == crate::ir::regions::RegionPoint::Instruction(10)));
+    let access: Vec<_> =
+        merged[0].events.iter().filter(|e| matches!(e, Event::WriteReg(..) | Event::ReadReg(..))).collect();
+    assert!(
+        matches!(access.as_slice(), [Event::WriteReg(w, _, Val::Bool(true)), Event::ReadReg(r, _, Val::Bool(true))] if *w == reg && *r == reg)
+    );
+}
+
+#[test]
 fn unreachable_limits_preserve_sequential_branch_groups() {
     let shared = empty_shared_state();
     let location = SourceLoc::new(0, 1, 1, 1, 3);

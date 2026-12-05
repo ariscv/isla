@@ -21,6 +21,7 @@ use crate::bitvector::BV;
 use crate::primop;
 
 mod constants;
+pub(crate) use constants::{indirect_destination, known_boolean};
 pub(crate) mod loop_control;
 mod poison_slots;
 pub(crate) use poison_slots::SlotProjection;
@@ -111,6 +112,18 @@ pub(crate) fn exception_polarity(exp: &Exp<Name>, name: Name) -> Option<bool> {
         Exp::Id(id) if *id == name => Some(true),
         Exp::Call(Op::Not, args) if matches!(args.as_slice(), [Exp::Id(id)] if *id == name) => Some(false),
         _ => None,
+    }
+}
+
+/// 只接受调用者已经证明可读取的值，排除引用逃逸和新建的任意值。
+pub(crate) fn expression_reads_values(exp: &Exp<Name>, readable: &HashSet<Name>) -> bool {
+    match exp {
+        Exp::Id(name) => readable.contains(name),
+        Exp::Ref(_) | Exp::Undefined(_) => false,
+        Exp::Field(exp, _) | Exp::Kind(_, exp) | Exp::Unwrap(_, exp) => expression_reads_values(exp, readable),
+        Exp::Call(_, args) => args.iter().all(|arg| expression_reads_values(arg, readable)),
+        Exp::Struct(_, fields) => fields.iter().all(|(_, exp)| expression_reads_values(exp, readable)),
+        _ => true,
     }
 }
 
@@ -436,8 +449,12 @@ impl RegionCfg {
 
     /// 从函数入口可达的真实指令；终止调用后的指令不会进入传递效应上界。
     pub fn reachable_instructions(&self) -> BTreeSet<usize> {
+        self.reachable_from(0)
+    }
+
+    pub(crate) fn reachable_from(&self, start: usize) -> BTreeSet<usize> {
         let mut reachable = BTreeSet::new();
-        let mut pending = vec![RegionPoint::Instruction(0)];
+        let mut pending = vec![RegionPoint::Instruction(start)];
         while let Some(RegionPoint::Instruction(pc)) = pending.pop() {
             if pc < self.pcs.len() && reachable.insert(pc) {
                 pending.extend(self.successors(pc).filter_map(|(point, _)| match point {
@@ -447,6 +464,21 @@ impl RegionCfg {
             }
         }
         reachable
+    }
+
+    pub(crate) fn topological_order(&self, pcs: &BTreeSet<usize>) -> Option<Vec<usize>> {
+        let mut graph = petgraph::graph::DiGraph::new();
+        let nodes: BTreeMap<_, _> = pcs.iter().map(|&pc| (pc, graph.add_node(pc))).collect();
+        for (&pc, &node) in &nodes {
+            for (point, _) in self.successors(pc) {
+                if let RegionPoint::Instruction(target) = point {
+                    if let Some(&successor) = nodes.get(&target) {
+                        graph.add_edge(node, successor, ());
+                    }
+                }
+            }
+        }
+        Some(petgraph::algo::toposort(&graph, None).ok()?.into_iter().map(|node| graph[node]).collect())
     }
 
     pub fn immediate_postdominator(&self, pc: usize) -> Result<RegionPoint, RegionRejection> {

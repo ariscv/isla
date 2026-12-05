@@ -2,7 +2,7 @@
 use super::ssa::{Terminator, CFG};
 use super::*;
 use crate::config::allowed_table_keys;
-use crate::primop::{binary_primops, unary_primops, variadic_primops};
+use crate::primop::{self, Effect};
 use toml::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,39 +59,6 @@ pub fn verify_closed_scalar_safety<B: BV>(
     if types.values().any(|ty| !scalar(ty)) {
         return Err("CFG 变量必须仅为 Bool 或 Bits".into());
     }
-    // 仅接受已审核的纯标量 primop；不能将整个 primop 注册表当成纯函数表。
-    let unary = unary_primops::<B>();
-    let binary = binary_primops::<B>();
-    let variadic = variadic_primops::<B>();
-    let pure_unary = ["not", "not_bits", "length", "zeros", "ones", "bit_to_bool"];
-    let pure_binary = [
-        "and_bool",
-        "strict_and_bool",
-        "or_bool",
-        "strict_or_bool",
-        "eq_bool",
-        "eq_bits",
-        "neq_bits",
-        "xor_bits",
-        "or_bits",
-        "and_bits",
-        "add_bits",
-        "sub_bits",
-        "zero_extend",
-        "sign_extend",
-        "sail_truncate",
-        "sail_truncateLSB",
-        "replicate_bits",
-        "shiftr",
-        "shiftl",
-        "arith_shiftr",
-        "shift_bits_right",
-        "shift_bits_left",
-        "append",
-        "append_64",
-        "eq_anything",
-    ];
-    let pure_variadic = ["slice", "bitvector_update", "set_slice", "ite"];
     for instr in body {
         let mut destination = None;
         let mut expressions = Vec::new();
@@ -114,22 +81,22 @@ pub fn verify_closed_scalar_safety<B: BV>(
             }
             Instr::Jump(exp, _, _) => expressions.push(exp),
             Instr::PrimopUnary(loc, op, exp, _) => {
-                if !pure_unary.iter().any(|name| unary.get(*name).map(|f| *f as usize) == Some(*op as usize)) {
-                    return Err("未获准的 unary primop（可能含副作用或断言）".into());
+                if primop::unary_effect(*op) != Some(Effect::Pure) {
+                    return Err("unary 原语缺少纯计算契约".into());
                 }
                 destination = Some(loc);
                 expressions.push(exp);
             }
             Instr::PrimopBinary(loc, op, lhs, rhs, _) => {
-                if !pure_binary.iter().any(|name| binary.get(*name).map(|f| *f as usize) == Some(*op as usize)) {
-                    return Err("未获准的 binary primop（可能含副作用或断言）".into());
+                if primop::binary_effect(*op) != Some(Effect::Pure) {
+                    return Err("binary 原语缺少纯计算契约".into());
                 }
                 destination = Some(loc);
                 expressions.extend([lhs, rhs]);
             }
             Instr::PrimopVariadic(loc, op, exps, _) => {
-                if !pure_variadic.iter().any(|name| variadic.get(*name).map(|f| *f as usize) == Some(*op as usize)) {
-                    return Err("未获准的 variadic primop（可能访问内存）".into());
+                if primop::variadic_effect(*op) != Some(Effect::Pure) {
+                    return Err("variadic 原语缺少纯计算契约".into());
                 }
                 destination = Some(loc);
                 expressions.extend(exps);
@@ -362,6 +329,53 @@ mod tests {
     }
 
     #[test]
+    fn continuation_contract_linearizes_registered_pure_primitive() {
+        let s = SourceLoc::unknown();
+        let bits = Ty::Bits(1);
+        let op = crate::primop::unary_primops::<B64>()["isla_bool_to_bit"];
+        let f = (vec![], vec![], vec![Instr::PrimopUnary(Loc::Id(RETURN), op, Exp::Bool(true), s), Instr::End]);
+        assert_eq!(crate::primop::unary_effect(op), Some(crate::primop::Effect::Pure));
+        assert_eq!(verify_closed_scalar_safety(&f, &bits, &Symtab::new()), Ok(()));
+    }
+
+    #[test]
+    fn continuation_contract_preserves_guard_of_a_partial_primitive() {
+        let mut symtab = Symtab::new();
+        let arg = symtab.intern("zguard");
+        let s = SourceLoc::unknown();
+        let bits = Ty::Bits(1);
+        let slice = primop::variadic_primops::<B64>()["slice"];
+        let body = vec![
+            Instr::Jump(Exp::Id(arg), 3, s),
+            Instr::Copy(Loc::Id(RETURN), Exp::Bits(B64::new(0, 1)), s),
+            Instr::Goto(4),
+            Instr::PrimopVariadic(
+                Loc::Id(RETURN),
+                slice,
+                vec![Exp::Bits(B64::new(1, 1)), Exp::I128(1), Exp::I128(1)],
+                s,
+            ),
+            Instr::End,
+        ];
+        let definition = (vec![arg], vec![Ty::Bool], body.clone());
+        assert_eq!(verify_closed_scalar_safety(&definition, &bits, &symtab), Ok(()));
+        let rewritten = partial_linearize::partial_linearize(body, &bits, &mut symtab);
+        let cfg = crate::ir::regions::RegionCfg::new(&rewritten, Default::default());
+        let branch =
+            rewritten.iter().position(|instr| matches!(instr, Instr::Jump(..))).expect("部分原语所在的分支必须保留");
+        let operation = rewritten.iter().position(|instr| matches!(instr, Instr::PrimopVariadic(..))).unwrap();
+        assert!(cfg.reachable_instructions().contains(&operation));
+        let reaches = cfg
+            .successors(branch)
+            .filter(|(target, _)| {
+                matches!(target, crate::ir::regions::RegionPoint::Instruction(pc)
+                if cfg.reachable_from(*pc).contains(&operation))
+            })
+            .count();
+        assert_eq!(reaches, 1, "纯原语的失败必须留在原控制守卫之下");
+    }
+
+    #[test]
     fn scalar_cost_and_strategies() {
         let symtab = Symtab::new();
         let f = (Vec::new(), Vec::new(), body());
@@ -422,7 +436,7 @@ mod tests {
             ),
             Ok(false)
         );
-        let primops = variadic_primops::<B64>();
+        let primops = primop::variadic_primops::<B64>();
         let write = (
             vec![],
             vec![],

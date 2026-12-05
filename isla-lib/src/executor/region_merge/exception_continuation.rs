@@ -1,6 +1,10 @@
 //! 在实际捕获点汇合普通返回与异常返回，两侧独立执行相同的调用者延续。
 use super::*;
-use crate::ir::regions::exception_polarity;
+use crate::ir::regions::{
+    exception_polarity, expression_reads_values, instruction_operands, known_boolean, EdgeKind, RegionCfg,
+};
+use crate::primop::Effect;
+use std::collections::BTreeSet;
 
 pub(super) struct Catcher<'ir, B> {
     function: Name,
@@ -40,46 +44,16 @@ pub(super) fn find_catcher<'ir, B: BV>(
             }
         }
         let start = caller_pc + 1;
-        let Some(Instr::Jump(exp, target, _)) = instrs.get(start) else { return None };
-        let positive = exception_polarity(exp, HAVE_EXCEPTION)?;
-        if *target > start
-            && matches!(dest, Loc::Id(RETURN))
-            && parent.is_none_or(|parent| caller_depth > parent.entry_depth)
-        {
-            let mut nodes = std::collections::BTreeSet::from([start]);
-            let (exceptional, normal) = if positive { (*target, start + 1) } else { (start + 1, *target) };
-            // 两侧只执行前向跳转，异常原样到达 Arbitrary，普通值原样到达 End。
-            let mut follows = |mut pc, exceptional| {
-                while let Some(Instr::Goto(target)) = instrs.get(pc) {
-                    if *target <= pc {
-                        return false;
+        if parent.is_none_or(|parent| caller_depth > parent.entry_depth) {
+            if let Loc::Id(slot) = dest {
+                let caller_vars = frame.stack_vars[caller_depth].as_ref();
+                if caller_vars.contains_key(slot) {
+                    if let Some(region) = forwarding_region(instrs, start, *slot, caller_vars) {
+                        forwarders.push(Arc::new(region));
+                        callee = function;
+                        continue;
                     }
-                    nodes.insert(pc);
-                    pc = *target;
                 }
-                match instrs.get(pc) {
-                    Some(Instr::Arbitrary) if exceptional => {
-                        nodes.insert(pc);
-                        true
-                    }
-                    Some(Instr::End) if !exceptional => {
-                        nodes.insert(pc);
-                        true
-                    }
-                    _ => false,
-                }
-            };
-            if follows(exceptional, true) && follows(normal, false) {
-                forwarders.push(Arc::new(Region {
-                    branch_pc: start,
-                    join: RegionPoint::FunctionExit,
-                    has_back_edge: false,
-                    nodes,
-                    kind: crate::ir::regions::RegionKind::FunctionReturn,
-                    local_variables: Default::default(),
-                }));
-                callee = function;
-                continue;
             }
         }
         let (region, dead_return_slot) = catcher_region(instrs, start, dest)?;
@@ -102,9 +76,154 @@ pub(super) fn find_catcher<'ir, B: BV>(
     None
 }
 
+#[derive(Clone)]
+struct ForwardValues {
+    locals: HashSet<Name>,
+    initialized: HashSet<Name>,
+    forwarded: HashSet<Name>,
+    booleans: HashMap<Name, bool>,
+}
+
+impl ForwardValues {
+    fn intersect(&mut self, other: &Self) {
+        self.locals.retain(|name| other.locals.contains(name));
+        self.initialized.retain(|name| other.initialized.contains(name));
+        self.forwarded.retain(|name| other.forwarded.contains(name));
+        self.booleans.retain(|name, value| other.booleans.get(name) == Some(value));
+    }
+}
+
+fn forwarding_region<B: BV>(
+    instrs: &[Instr<Name, B>],
+    start: usize,
+    slot: Name,
+    caller_vars: &Bindings<B>,
+) -> Option<Region> {
+    let cfg = RegionCfg::new(instrs, RegionOptions::default());
+    let order = cfg.topological_order(&cfg.reachable_from(start))?;
+    let mut nodes = BTreeSet::new();
+    // 两种返回独立传播。未知的分支必须在两条边上都保留转发语义。
+    for exceptional in [false, true] {
+        let mut initial = ForwardValues {
+            locals: caller_vars.keys().copied().collect(),
+            initialized: caller_vars
+                .iter()
+                .filter_map(|(&name, value)| {
+                    matches!(value, UVal::Init(value) if !matches!(value, Val::Poison)).then_some(name)
+                })
+                .chain([HAVE_EXCEPTION])
+                .collect(),
+            forwarded: HashSet::new(),
+            booleans: HashMap::from([(HAVE_EXCEPTION, exceptional)]),
+        };
+        if exceptional {
+            initial.initialized.remove(&slot);
+        } else {
+            initial.initialized.insert(slot);
+            initial.forwarded.insert(slot);
+        }
+        let mut inputs = HashMap::from([(start, initial)]);
+        let mut exits = false;
+        for &pc in &order {
+            let Some(mut values) = inputs.remove(&pc) else { continue };
+            nodes.insert(pc);
+            let instr = &instrs[pc];
+            let (operands, _, implicit) = instruction_operands(instr);
+            if !operands.iter().all(|exp| expression_reads_values(exp, &values.initialized))
+                || implicit.is_some_and(|name| !values.initialized.contains(&name))
+            {
+                return None;
+            }
+            let condition = match instr {
+                Instr::End if !exceptional && values.forwarded.contains(&RETURN) => {
+                    exits = true;
+                    continue;
+                }
+                Instr::Arbitrary if exceptional => {
+                    exits = true;
+                    continue;
+                }
+                Instr::Jump(exp, ..) => known_boolean(exp, &values.booleans),
+                Instr::Goto(_) => None,
+                Instr::Decl(name, ..) => {
+                    values.locals.insert(*name);
+                    values.initialized.remove(name);
+                    values.forwarded.remove(name);
+                    values.booleans.remove(name);
+                    None
+                }
+                _ => {
+                    let (name, value) = match instr {
+                        Instr::Init(name, _, exp, _) => {
+                            values.locals.insert(*name);
+                            (*name, Some(exp))
+                        }
+                        Instr::Copy(Loc::Id(name), exp, _) => (*name, Some(exp)),
+                        Instr::PrimopUnary(Loc::Id(name), op, ..)
+                            if primop::unary_effect(*op) == Some(Effect::Pure) =>
+                        {
+                            (*name, None)
+                        }
+                        Instr::PrimopBinary(Loc::Id(name), op, ..)
+                            if primop::binary_effect(*op) == Some(Effect::Pure) =>
+                        {
+                            (*name, None)
+                        }
+                        Instr::PrimopVariadic(Loc::Id(name), op, ..)
+                            if primop::variadic_effect(*op) == Some(Effect::Pure) =>
+                        {
+                            (*name, None)
+                        }
+                        _ => return None,
+                    };
+                    if !values.locals.contains(&name) || name == HAVE_EXCEPTION {
+                        return None;
+                    }
+                    if matches!(value, Some(Exp::Id(source)) if values.forwarded.contains(source)) {
+                        values.forwarded.insert(name);
+                    } else {
+                        values.forwarded.remove(&name);
+                    }
+                    match value.and_then(|exp| known_boolean(exp, &values.booleans)) {
+                        Some(value) => {
+                            values.booleans.insert(name, value);
+                        }
+                        None => {
+                            values.booleans.remove(&name);
+                        }
+                    }
+                    values.initialized.insert(name);
+                    None
+                }
+            };
+            for (target, kind) in cfg.successors(pc) {
+                if matches!(kind, EdgeKind::Jump(side) if condition.is_some_and(|value| side != value)) {
+                    continue;
+                }
+                let RegionPoint::Instruction(target) = target else { return None };
+                inputs.entry(target).and_modify(|old| old.intersect(&values)).or_insert_with(|| values.clone());
+            }
+        }
+        if !exits {
+            return None;
+        }
+    }
+    Some(Region {
+        branch_pc: start,
+        join: RegionPoint::FunctionExit,
+        has_back_edge: false,
+        nodes,
+        kind: crate::ir::regions::RegionKind::FunctionReturn,
+        local_variables: Default::default(),
+    })
+}
+
 fn catcher_region<B: BV>(instrs: &[Instr<Name, B>], start: usize, dest: &Loc<Name>) -> Option<(Region, Option<Name>)> {
     let is_exception_check =
         |pc| matches!(instrs.get(pc), Some(Instr::Jump(exp, ..)) if exception_polarity(exp, HAVE_EXCEPTION).is_some());
+    if !is_exception_check(start) {
+        return None;
+    }
     let mut analysis = FunctionRegions::with_options(
         instrs,
         RegionOptions {
