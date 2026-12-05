@@ -97,23 +97,7 @@ pub(super) fn relevant_assertions(goal: &Ast, assertions: &[Ast]) -> Option<Vec<
 }
 
 pub(super) fn proves_dead(target: &Ast<'_>, assertions: &[Ast<'_>]) -> bool {
-    let mut proof = Proof {
-        ctx: target.ctx,
-        terms: HashMap::new(),
-        bits: HashMap::new(),
-        equalities: HashMap::new(),
-        aliases: HashMap::new(),
-        wide_equalities: HashMap::new(),
-        bit_requests: Vec::new(),
-        bit_links: HashMap::new(),
-        literal_tests: HashMap::new(),
-        inputs: vec![Inputs::Atom],
-        clauses: Vec::new(),
-        occurrences: vec![Vec::new()],
-        values: vec![None],
-        trail: Vec::new(),
-        choices_left: MAX_CHOICES,
-    };
+    let mut proof = Proof::new(target.ctx);
     proof.collect_aliases(assertions);
     let Some(goal) = proof.boolean(target.z3_ast, MAX_DEPTH) else { return false };
     if goal == FALSE {
@@ -130,21 +114,96 @@ pub(super) fn proves_dead(target: &Ast<'_>, assertions: &[Ast<'_>]) -> bool {
         }
     }
     proof.project_equalities();
-    let traced = proof.next_choice(goal).is_some();
-    if proof.propagate(facts.clone()) {
-        return true;
+    proof.refutes(goal, facts, true)
+}
+
+/// 每个目标只含到达守卫和违例。所有组共用编码，传播赋值只在本次反证内有效。
+pub(super) fn retain_reachable<'ctx>(
+    ctx: &'ctx Context,
+    reach_terms: &[Option<Ast<'ctx>>],
+    groups: &mut [(Option<Ast<'ctx>>, Vec<usize>)],
+) {
+    let mut proof = Proof::new(ctx);
+    let goals: Vec<_> = reach_terms
+        .iter()
+        .map(|reach| reach.as_ref().and_then(|reach| proof.boolean(reach.z3_ast, MAX_DEPTH)))
+        .collect();
+    let common: Vec<_> = groups
+        .iter()
+        .map(|(factor, _)| match factor {
+            Some(term) => proof.boolean(term.z3_ast, MAX_DEPTH),
+            None => Some(TRUE),
+        })
+        .collect();
+    proof.project_equalities();
+    let mut refuted = vec![false; goals.len()];
+    for ((_, group), shared) in groups.iter_mut().zip(common) {
+        let encoded: Vec<_> = group.iter().filter_map(|&index| Some((index, goals[index]?))).collect();
+        if let Some(shared) = shared.filter(|_| !encoded.is_empty()) {
+            // 允许大组分摊一次布尔求解的构表成本。二分只用共享的传播及来源选择，
+            // 避免窄组或混合组反复将整个检查点编码交给布尔求解器。
+            proof.refute_group(shared, &encoded, &mut refuted, goals.len() <= 8 || encoded.len() >= 4);
+        }
+        group.retain(|&index| !refuted[index]);
     }
-    if !traced && proof.next_choice(goal).is_none() {
-        return false;
-    }
-    proof.all_sources_conflict(goal, MAX_DEPTH) || proof.boolean_source_conflict(&facts)
 }
 
 fn slot(literal: Literal) -> usize {
     literal.unsigned_abs() as usize - 1
 }
 
-impl Proof<'_> {
+impl<'ctx> Proof<'ctx> {
+    fn new(ctx: &'ctx Context) -> Self {
+        Self {
+            ctx,
+            terms: HashMap::new(),
+            bits: HashMap::new(),
+            equalities: HashMap::new(),
+            aliases: HashMap::new(),
+            wide_equalities: HashMap::new(),
+            bit_requests: Vec::new(),
+            bit_links: HashMap::new(),
+            literal_tests: HashMap::new(),
+            inputs: vec![Inputs::Atom],
+            clauses: Vec::new(),
+            occurrences: vec![Vec::new()],
+            values: vec![None],
+            trail: Vec::new(),
+            choices_left: MAX_CHOICES,
+        }
+    }
+
+    fn refutes(&mut self, goal: Literal, facts: Vec<Literal>, solve: bool) -> bool {
+        let traced = self.next_choice(goal).is_some();
+        self.propagate(facts.clone())
+            || ((traced || self.next_choice(goal).is_some())
+                && (self.all_sources_conflict(goal, MAX_DEPTH) || (solve && self.boolean_source_conflict(&facts))))
+    }
+
+    fn refute_group(&mut self, shared: Literal, group: &[(usize, Literal)], refuted: &mut [bool], solve: bool) {
+        if crate::executor::program_control::stopping() {
+            return;
+        }
+        #[cfg(test)]
+        super::deferred_assertions::count_test_obligation_proof();
+        let alternatives = -self.all(group.iter().map(|&(_, goal)| -goal).collect());
+        let goal = self.all(vec![shared, alternatives]);
+        self.choices_left = MAX_CHOICES;
+        let conflict = self.refutes(goal, vec![TRUE, goal], solve);
+        for literal in self.trail.drain(..) {
+            self.values[slot(literal)] = None;
+        }
+        if conflict {
+            for &(index, _) in group {
+                refuted[index] = true;
+            }
+        } else if group.len() > 1 {
+            let (left, right) = group.split_at(group.len() / 2);
+            self.refute_group(shared, left, refuted, false);
+            self.refute_group(shared, right, refuted, false);
+        }
+    }
+
     fn fresh(&mut self, inputs: Inputs) -> Literal {
         self.inputs.push(inputs);
         self.values.push(None);

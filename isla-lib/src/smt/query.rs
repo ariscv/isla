@@ -1,6 +1,16 @@
 //! 查询资源边界：事务内复用完整约束前缀，事务外保留既有策略及显式增量范围。
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_OBLIGATION_SELECTORS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(super) fn take_test_obligation_selectors() -> Vec<usize> {
+    TEST_OBLIGATION_SELECTORS.take()
+}
+
 // 大型前缀的位向量搜索会同时构造大量子句。把其原生工作空间分批使用，
 // 其余执行线程仍可重写、查模型、寻找见证和进行普通查询。
 static PREFIX_SEARCHES: (std::sync::Mutex<usize>, std::sync::Condvar) =
@@ -34,6 +44,7 @@ impl Drop for PrefixSearch {
 
 pub(super) enum QueryPurpose {
     General,
+    ExitObligationGroup,
     RangeProof,
     BooleanProof,
     BranchFeasibility,
@@ -44,7 +55,9 @@ pub(super) enum QueryPurpose {
 impl QueryPurpose {
     pub(super) fn requests_snapshot<B: BV>(&self, solver: &Solver<B>, ast: &Ast) -> bool {
         match self {
-            Self::General | Self::EntryBranchFeasibility | Self::PrefixGroupFeasibility => false,
+            Self::General | Self::ExitObligationGroup | Self::EntryBranchFeasibility | Self::PrefixGroupFeasibility => {
+                false
+            }
             Self::RangeProof => true,
             Self::BooleanProof | Self::BranchFeasibility => large_default_query(solver, ast),
         }
@@ -190,10 +203,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             selectors.push(selector);
             formulas.push(formula);
         }
-        let goal = unsafe {
-            let terms: Vec<_> = selectors.iter().map(|selector| selector.z3_ast).collect();
-            witness_shadow::owned_ast(ctx, Z3_mk_or(ctx.z3_ctx, terms.len().try_into().unwrap(), terms.as_ptr()))
-        };
+        let goal = query.selector_disjunction(&selectors);
         let _scope = crate::executor::stats::region_progress::QueryScope::enter("arm_error_batch");
         let info = leaves[0].2;
         let result = match timeout_Z3_solver_check_assumptions(ctx.z3_ctx, z3_solver, &[goal.z3_ast], info) {
@@ -235,7 +245,7 @@ pub(super) struct ResourceBudget {
     before: u64,
 }
 
-impl QuerySolver<'_> {
+impl<'ctx> QuerySolver<'ctx> {
     pub(super) fn set_timeout_ms(&self, milliseconds: u32) {
         assert!(self.independent, "局部预算只能设置在独立求解器上");
         unsafe {
@@ -275,15 +285,46 @@ impl QuerySolver<'_> {
         unsafe {
             let mut terms: Vec<_> = verifier.replay_assertions.as_ref().unwrap().iter().map(|a| a.z3_ast).collect();
             terms.push(goal.z3_ast);
-            let formula = Z3_mk_and(ctx.z3_ctx, terms.len().try_into().unwrap(), terms.as_ptr());
-            Z3_inc_ref(ctx.z3_ctx, formula);
-            let formula = Ast { ctx, z3_ast: formula };
-            let flag = Z3_mk_fresh_const(ctx.z3_ctx, c"isla_arm_error".as_ptr(), Z3_mk_bool_sort(ctx.z3_ctx));
-            Z3_inc_ref(ctx.z3_ctx, flag);
-            let selector = Ast { ctx, z3_ast: flag };
-            Z3_solver_assert(ctx.z3_ctx, self.z3_solver, Z3_mk_implies(ctx.z3_ctx, flag, formula.z3_ast));
-            (selector, formula)
+            let formula =
+                witness_shadow::owned_ast(ctx, Z3_mk_and(ctx.z3_ctx, terms.len().try_into().unwrap(), terms.as_ptr()));
+            (self.assert_selector(&formula, c"isla_arm_error"), formula)
         }
+    }
+
+    /// 选择子为新鲜常量，只在本次检查的假设中启用其公式。
+    fn assert_selector(&self, formula: &Ast<'ctx>, name: &CStr) -> Ast<'ctx> {
+        let ctx = self.ctx;
+        unsafe {
+            let flag = Z3_mk_fresh_const(ctx.z3_ctx, name.as_ptr(), Z3_mk_bool_sort(ctx.z3_ctx));
+            let selector = witness_shadow::owned_ast(ctx, flag);
+            Z3_solver_assert(ctx.z3_ctx, self.z3_solver, Z3_mk_implies(ctx.z3_ctx, flag, formula.z3_ast));
+            selector
+        }
+    }
+
+    fn selector_disjunction(&self, selectors: &[Ast<'_>]) -> Ast<'ctx> {
+        let ctx = self.ctx;
+        let terms: Vec<_> = selectors.iter().map(|selector| selector.z3_ast).collect();
+        unsafe { witness_shadow::owned_ast(ctx, Z3_mk_or(ctx.z3_ctx, terms.len().try_into().unwrap(), terms.as_ptr())) }
+    }
+
+    /// 每项通过独立的选择子单向启用。组内公共前提与选择子的析取共同作为假设。
+    pub(super) fn select_obligation_group(&self, target: &Ast<'ctx>) -> Vec<Ast<'ctx>> {
+        let (prefix, alternatives) = if target.rewrite_kind(DeclKind::AND) {
+            let [prefix, alternatives]: [Ast; 2] = target.rewrite_args().try_into().ok().unwrap();
+            (Some(prefix), alternatives)
+        } else {
+            (None, target.clone())
+        };
+        let selectors: Vec<_> = alternatives
+            .rewrite_args()
+            .iter()
+            .map(|formula| self.assert_selector(formula, c"isla_exit_obligation"))
+            .collect();
+        let selected = self.selector_disjunction(&selectors);
+        #[cfg(test)]
+        TEST_OBLIGATION_SELECTORS.with_borrow_mut(|groups| groups.push(selected.rewrite_args().len()));
+        prefix.into_iter().chain(std::iter::once(selected)).collect()
     }
 
     fn check_arm_error<B: BV>(&self, verifier: &Solver<B>, target: &Exp<Sym>, info: SourceLoc) -> SmtResult {
