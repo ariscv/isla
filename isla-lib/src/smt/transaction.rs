@@ -950,6 +950,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             checkpoints: self.trace.checkpoints,
             head: Vec::with_capacity(self.transaction_conditions.len()),
             event_guards,
+            sealed_head: None,
             head_prefix: Some(prefix.clone()),
             projected,
             tail: self.trace.tail.clone(),
@@ -1353,7 +1354,11 @@ impl<B: BV> Checkpoint<B> {
     pub(crate) fn finish_error_writes(&mut self, context: &Context, write: impl FnOnce(&mut Solver<B>)) {
         let mut prefix = std::mem::replace(self, Checkpoint::new());
         let trace = Arc::make_mut(&mut prefix.trace).as_mut().expect("错误叶必须有检查点");
-        let conditions = std::mem::take(&mut trace.head);
+        assert!(trace.head.is_empty(), "错误叶的局部事件必须封存");
+        let conditions = match &mut trace.sealed_head {
+            Some(head) if !head.events.is_empty() => std::mem::take(&mut Arc::make_mut(head).events),
+            _ => Vec::new(),
+        };
         assert!(conditions.iter().all(|event| matches!(event, Event::Smt(Def::Assert(_), ..))));
         let mut solver = Solver::from_checkpoint(context, prefix);
         write(&mut solver);

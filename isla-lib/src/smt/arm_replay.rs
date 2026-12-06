@@ -47,9 +47,14 @@ impl<B> Trace<B> {
             _ => false,
         };
         if shared_projection {
-            return prefix
-                + self.projected.as_ref().map_or(0, |s| s.len)
-                + self.head.iter().zip(&other.head).take_while(|(a, b)| std::ptr::eq(*a, *b)).count();
+            // 封存后重接的段仍可按事件身份重用回放前缀。
+            let (left, right) = (self.head_slice(), other.head_slice());
+            let shared = if std::ptr::eq(left, right) {
+                left.len()
+            } else {
+                left.iter().zip(right).take_while(|(a, b)| std::ptr::eq(*a, *b)).count()
+            };
+            return prefix + self.projected.as_ref().map_or(0, |s| s.len) + shared;
         }
         prefix + self.local_events().zip(other.local_events()).take_while(|(a, b)| std::ptr::eq(*a, *b)).count()
     }

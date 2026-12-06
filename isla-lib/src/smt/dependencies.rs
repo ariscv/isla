@@ -39,14 +39,18 @@ impl<B: BV> Checkpoint<B> {
         Checkpoint {
             num: 1,
             next_var: self.next_var,
-            trace: Arc::new(Some(Trace {
-                checkpoints: 0,
-                head,
-                event_guards: Vec::new(),
-                head_prefix: None,
-                projected: None,
-                tail: Arc::new(None),
-            })),
+            trace: Arc::new(Some(
+                Trace {
+                    checkpoints: 0,
+                    head,
+                    event_guards: Vec::new(),
+                    sealed_head: None,
+                    head_prefix: None,
+                    projected: None,
+                    tail: Arc::new(None),
+                }
+                .seal(),
+            )),
             cycles: 0,
         }
     }
@@ -54,7 +58,8 @@ impl<B: BV> Checkpoint<B> {
     /// 保留入口约束和反例所用的定义。额外输入事实位于区域后缀的末尾。
     pub(super) fn obligation_slice(&self, bad: &Exp<Sym>, fact_count: usize) -> (Self, [usize; 2], usize) {
         let trace = self.trace.as_ref().as_ref().expect("义务检查点必须有区域后缀");
-        let (body, facts) = trace.head.split_at(trace.head.len() - fact_count);
+        let head = trace.head_slice();
+        let (body, facts) = head.split_at(head.len() - fact_count);
         let entry_events = || {
             trace
                 .head_prefix
@@ -185,12 +190,12 @@ mod tests {
         let unused = source.define_const(Exp::Not(Box::new(Exp::Var(input))), info);
         let events = &source.transaction_events;
         let projected = error_snapshot::SnapshotBlocks::default().project(events, &[true, true]);
-        let point = Checkpoint {
-            num: entry.num + 1,
-            next_var: source.next_var,
-            trace: Arc::new(Some(Trace { checkpoints: entry.num, projected, tail: entry.trace, ..Trace::new() })),
-            cycles: 0,
-        };
+        let mut trace = Trace::new();
+        trace.checkpoints = entry.num;
+        trace.projected = projected;
+        trace.tail = entry.trace;
+        let point =
+            Checkpoint { num: entry.num + 1, next_var: source.next_var, trace: Arc::new(Some(trace)), cycles: 0 };
         let (slice, [body, _], omitted) = point.obligation_slice(&Exp::Var(target), 0);
         assert_eq!(omitted, 0);
         assert_eq!(body, 1, "出口片应只保留依赖的定义");

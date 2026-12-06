@@ -2206,6 +2206,78 @@ fn imported_error_keeps_read_positions_and_private_guards_across_branch_and_memo
 }
 
 #[test]
+fn error_leaf_replays_writes_before_active_arm_assertions() {
+    check_error_leaf_write_order(false);
+}
+
+#[test]
+fn error_leaf_replays_writes_before_active_arm_assertions_no_smt() {
+    check_error_leaf_write_order(true);
+}
+
+fn check_error_leaf_write_order(no_smt: bool) {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.no_smt = no_smt;
+    let context = Context::new(config);
+    let loc = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&context);
+    let outer = solver.declare_const(Ty::Bool, loc);
+    let inner = solver.declare_const(Ty::Bool, loc);
+    checkpoint(&mut solver);
+    solver.cycle_count();
+
+    let root = solver.start_transaction();
+    let owner = solver.new_logical_arm(None);
+    let register = Name::from_u32(40);
+    let snapshot = solver.with_logical_arm(owner, |solver| {
+        solver.add_event(Event::Branch { address: Val::I64(17) });
+        solver.start_transaction_with_guard(Some(Var(outer)));
+        solver.add_event(Event::ReadReg(register, vec![], Val::I64(7)));
+        solver.commit_transaction();
+        solver.with_transaction_condition(&Var(outer), |solver| {
+            solver.with_transaction_condition(&Var(inner), |solver| solver.arm_error_snapshot(owner).0)
+        })
+    });
+    solver.rollback_transaction(root);
+
+    let mut finished = snapshot.clone();
+    finished.finish_error_writes(&context, |solver| {
+        solver.add_event(Event::WriteReg(register, vec![], Val::I64(9)));
+    });
+
+    let attrs = DefAttrs::default();
+    let expected: [(Event<B64>, Option<Exp<Sym>>); 8] = [
+        (Event::Smt(Assert(Var(inner)), attrs, loc), None),
+        (Event::Smt(Assert(Var(outer)), attrs, loc), None),
+        (Event::WriteReg(register, vec![], Val::I64(9)), None),
+        (Event::ReadReg(register, vec![], Val::I64(7)), Some(Var(outer))),
+        (Event::Branch { address: Val::I64(17) }, None),
+        (Event::Cycle, None),
+        (Event::Smt(DeclareConst(inner, Ty::Bool), attrs, loc), None),
+        (Event::Smt(DeclareConst(outer, Ty::Bool), attrs, loc), None),
+    ];
+    let trace = finished.trace().as_ref().unwrap();
+    let events: Vec<_> = trace.events_with_guards_rev().collect();
+    assert_eq!(events.len(), expected.len());
+    for ((event, guard), (expected_event, expected_guard)) in events.into_iter().zip(&expected) {
+        assert_eq!(format!("{event:?}"), format!("{expected_event:?}"));
+        assert_eq!(guard, expected_guard.as_ref());
+    }
+
+    let original = snapshot.trace().as_ref().unwrap();
+    let prefix = trace.tail.as_ref().as_ref().unwrap();
+    assert!(Arc::ptr_eq(original.projected.as_ref().unwrap(), prefix.projected.as_ref().unwrap()));
+    assert!(Arc::ptr_eq(original.head_prefix.as_ref().unwrap(), prefix.head_prefix.as_ref().unwrap()));
+    let mut original_events = original.events_with_guards_rev();
+    for (event, _) in &expected[..2] {
+        let (original_event, guard) = original_events.next().unwrap();
+        assert_eq!(format!("{original_event:?}"), format!("{event:?}"));
+        assert!(guard.is_none());
+    }
+}
+
+#[test]
 fn error_leaf_freezes_keep_reads_after_each_ordering_barrier() {
     configure_tastic(Tactic::Qfaufbv);
     let loc = SourceLoc::unknown();
