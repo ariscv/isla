@@ -1,0 +1,37 @@
+shape memory-and-register-effects
+observe out_r out_post
+
+mode off {
+    fork choose-a-b0 at="prop:47" {
+        arm "(= in_a #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= in_a #b0)"
+                return "true"
+                reg out_r "#xa1"
+                reg out_post "#xa1"
+            }
+        }
+        arm "(= in_a #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= in_a #b1)"
+                return "true"
+                reg out_r "#xb2"
+                reg out_post "#xb2"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-a-b0 at="prop:47" {
+        arm "(= in_a #b0)"
+        arm "(= in_a #b1)"
+    }
+    join resume-probe-post-read at="prop:48"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_r "(ite (= in_a #b0) #xa1 #xb2)"
+        reg out_post "(ite (= in_a #b0) #xa1 #xb2)"
+    }
+}

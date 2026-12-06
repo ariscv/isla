@@ -1,0 +1,75 @@
+shape speculative-reject-task-arm-mix
+observe out_r
+
+mode off {
+    fork choose-a-b0 at="prop:38" {
+        arm "(= in_a #b0)" {
+            fork choose-v-b at="inner:31" {
+                arm "(= in_b #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= in_a #b0) (= in_b #b0))"
+                        return "true"
+                        reg out_r "#x11"
+                    }
+                }
+                arm "(= in_b #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= in_a #b0) (= in_b #b1))"
+                        return "true"
+                        reg out_r "#x12"
+                    }
+                }
+            }
+        }
+        arm "(= in_a #b1)" {
+            fork choose-v-b at="inner:31" {
+                arm "(= in_b #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= in_a #b1) (= in_b #b0))"
+                        return "true"
+                        reg out_r "#x21"
+                    }
+                }
+                arm "(= in_b #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= in_a #b1) (= in_b #b1))"
+                        return "true"
+                        reg out_r "#x22"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-a-b0 at="prop:38" {
+        arm "(= in_a #b0)" {
+            fork choose-v-b at="inner:31" {
+                arm "(= in_b #b0)"
+                arm "(= in_b #b1)"
+            }
+        }
+        arm "(= in_a #b1)" {
+            fork choose-v-b at="inner:31" {
+                arm "(= in_b #b0)"
+                arm "(= in_b #b1)"
+            }
+        }
+    }
+    join resume-probe-inner-done-v at="inner:32" {
+        group "(and (= in_a #b0) (= in_b #b0))" "(and (= in_a #b0) (= in_b #b1))"
+        group "(and (= in_a #b1) (= in_b #b0))" "(and (= in_a #b1) (= in_b #b1))" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= in_a #b1)"
+                return "true"
+                reg out_r "(ite (= in_b #b0) #x21 #x22)"
+            }
+        }
+    }
+    leaf done at="prop:end" kind="normal" {
+        guard "(= in_a #b0)"
+        return "true"
+        reg out_r "(ite (= in_b #b0) #x11 #x12)"
+    }
+}

@@ -79,9 +79,19 @@ def edge_label(edge):
 
 
 class Reconstructor:
-    def __init__(self, graph):
+    def __init__(self, graph, edge_inputs):
         self.graph = graph
         self.incomplete = []
+        # 来股按控制位置和可达输入排序，同位置的死股再比较其来源和续接。
+        # 编号只用于反向遍历 DAG，确保续接的排序键已经算好。
+        edge_keys = {}
+        for identifier in sorted(graph.nodes, reverse=True):
+            node = graph.nodes[identifier]
+            continuation = tuple(sorted(edge_keys[edge] for edge in graph.outgoing(identifier)))
+            for edge, parent in zip(graph.inputs[identifier], node.parents, strict=True):
+                edge_keys[edge] = (node.site, tuple(sorted(edge_inputs[edge])), node.kind,
+                                   graph.nodes[parent].site, node.target or "", continuation)
+        self.edge_key = edge_keys.__getitem__
 
     def run(self):
         starts = self.graph.outgoing(self.graph.entry)
@@ -116,6 +126,7 @@ class Reconstructor:
             elif node.kind == "arrival":
                 yield from self.blocks(onward, parked)
             elif node.kind == "fork":
+                onward = sorted(onward, key=self.edge_key)
                 arms = [self.blocks((edge,), ()) for edge in onward]
                 for arm_blocks in product(*arms):
                     next_edges, suspensions = combine(arm_blocks)
@@ -154,7 +165,7 @@ class Reconstructor:
             if not stocks:
                 continue
             groups = defaultdict(list)
-            for edge in stocks:
+            for edge in sorted(stocks, key=self.edge_key):
                 groups[edge.node].append(edge)
             if not any(graph.nodes[node].kind == "join" for node in groups):
                 continue
@@ -165,7 +176,7 @@ class Reconstructor:
                 continue
             if len(groups) == 1:
                 takeaway, = groups
-                joined = event(graph.nodes[takeaway], inputs=[edge_label(edge) for edge in stocks])
+                joined = event(graph.nodes[takeaway], inputs=[edge_label(edge) for edge in groups[takeaway]])
                 for more in self.blocks(graph.outgoing(takeaway), remaining):
                     yield Block((joined, *more.tree), more.fronts, more.parked)
             else:
@@ -206,4 +217,4 @@ class Reconstructor:
 
 
 def reconstruct(graph):
-    return Reconstructor(graph).run()
+    return Reconstructor(graph, {edge: () for edges in graph.inputs.values() for edge in edges}).run()

@@ -17,7 +17,112 @@ from run_scenarios import (CheckError, DEFAULTS, ModeResult, config_text, count_
                            verify_loop_observations, verify_rejections, comparable_events, summary)
 
 
+class ShapeReconstruction(unittest.TestCase):
+    def test_independent_groups_use_input_order_instead_of_control_ids(self):
+        from shape_flow import Edge, Graph, Node, Reconstructor
+
+        for order in ((0, 1), (1, 0)):
+            with self.subTest(order=order):
+                nodes = [Node(0, "entry", "入口", ()), Node(1, "fork", "prop:1", (0,))]
+                edge_inputs = {Edge(1, 0): {(value,) for value in range(6)}}
+                returns = []
+                for arm in order:
+                    start = len(nodes)
+                    low, middle, high = ((3 * arm + offset,) for offset in range(3))
+                    nodes.extend((
+                        Node(start, "join", "prop:2", (1, 1)),
+                        Node(start + 1, "arrival", "prop:2", (start,)),
+                        Node(start + 2, "fork", "prop:3", (start + 1,)),
+                        Node(start + 3, "ret", "prop:4", (start + 2,), "prop:end"),
+                        Node(start + 4, "join", "prop:2", (start + 2, start + 2)),
+                        Node(start + 5, "ret", "prop:5", (start + 4,), "prop:end"),
+                    ))
+                    first = [{low}, {middle, high}]
+                    second = [{middle}, {high}]
+                    if arm == order[1]:
+                        first.reverse()
+                        second.reverse()
+                    for offset, inputs in enumerate((first, [{low, middle, high}], [{low, middle, high}],
+                                                     [{low}], second, [{middle, high}])):
+                        edge_inputs.update((Edge(start + offset, slot), values) for slot, values in enumerate(inputs))
+                    returns.extend(((start + 3, {low}), (start + 5, {middle, high})))
+                end = len(nodes)
+                nodes.extend((Node(end, "join", "prop:end", tuple(node for node, _ in returns)),
+                              Node(end + 1, "leaf", "prop:end", (end,))))
+                edge_inputs.update((Edge(end, slot), values) for slot, (_, values) in enumerate(returns))
+                edge_inputs[Edge(end + 1, 0)] = edge_inputs[Edge(1, 0)]
+
+                tree = Reconstructor(Graph(nodes), edge_inputs).run()
+                self.assertEqual([(node["kind"], node["site"]) for node in tree],
+                                 [("fork", "prop:1"), ("join", "prop:2"), ("join", "prop:2"),
+                                  ("join", "prop:end"), ("leaf", "prop:end")])
+                groups = [
+                    [(tuple(tuple(value for value, in sorted(edge_inputs[Edge(*edge)])) for edge in group["inputs"]),
+                      tuple(node["kind"] for node in group["nodes"])) for group in join["groups"]]
+                    for join in tree[1:3]
+                ]
+                self.assertEqual(groups, [
+                    [(((0,), (1, 2)), ()), (((3,), (4, 5)), ("fork",))],
+                    [(((0, 1, 2),), ("fork", "join", "ret")), (((4,), (5,)), ("ret",))],
+                ])
+
+
 class ShapeExpectations(unittest.TestCase):
+    def test_multiple_throws_resume_at_one_ungrouped_join(self):
+        from shape_expectations import ShapeError, parse
+
+        contents = """shape caught
+mode merged {
+    fork choose at="callee:1" {
+        arm "(= x #b00)" { throw first at="callee:2"; }
+        arm "(= x #b01)" { throw second at="callee:3"; }
+        arm "(bvuge x #b10)"
+    }
+    join caught at="prop:5"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+    }
+}
+"""
+        modes, _ = parse(contents, "caught")
+        fork, join, leaf = modes["default", "merged"]
+        self.assertEqual([tuple(node.args[0] for node in arm.children) for arm in fork.children],
+                         [("first",), ("second",), ()])
+        self.assertEqual((join.kind, join.args, join.children), ("join", ("caught",), ()))
+        self.assertEqual(leaf.kind, "leaf")
+        with self.assertRaisesRegex(ShapeError, "没有至少两股可以汇合"):
+            parse(contents.replace('join caught at="prop:5"', 'join caught at="prop:end"'), "caught")
+
+    def test_throw_stays_parked_across_normal_arm_join(self):
+        from shape_expectations import ShapeError, parse
+
+        contents = """shape caught
+mode merged {
+    fork choose at="callee:1" {
+        arm "a" { throw fail at="callee:2"; }
+        arm "(not a)" {
+            fork choose-normal at="callee:3" {
+                arm "b"
+                arm "(not b)"
+            }
+        }
+    }
+    join normal at="callee:4"
+    join caught at="prop:5"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+    }
+}
+"""
+        modes, _ = parse(contents, "caught")
+        fork, normal, caught, leaf = modes["default", "merged"]
+        self.assertEqual([node.args[0] for node in (fork, normal, caught, leaf)], ["choose", "normal", "caught", "done"])
+        self.assertEqual([arm.children[0].kind for arm in fork.children], ["throw", "fork"])
+        with self.assertRaisesRegex(ShapeError, "join caught 没有至少两股可以汇合"):
+            parse(contents.replace('join caught at="prop:5"', 'join caught at="prop:end"'), "caught")
+
     @staticmethod
     def symbolic_leaves(nodes, smtlib, reachable):
         from shape_expectations import LeafEvidence
@@ -920,6 +1025,80 @@ class SceneConfiguration(unittest.TestCase):
                     'finite_merge = true\nexpected_outcomes = [{input = [], values = {out_value = "true"}, accesses = []}]',
                     path)))
                 self.assertTrue(has_loop_checks(parse_scene("symbolic_loop_decisions = 0", path)))
+
+
+class ThreadMatrix(unittest.TestCase):
+    def exercise(self, claimed="", *, scenario="parallel/diamond", header="", different=False):
+        scene = parse_scene(header, scenario)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            calls = []
+
+            def run_property(command, seconds, *, cwd, **kwargs):
+                if command[0] == "sail":
+                    (cwd / "model.ir").touch()
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                threads = int(command[command.index("-T") + 1])
+                model = Path(command[command.index("-A") + 1])
+                config = Path(command[command.index("-C") + 1])
+                paths = Path(command[command.index("--dump-paths") + 1])
+                stats = Path(command[command.index("--scenario-stats") + 1])
+                self.assertEqual(model, root / "model.ir")
+                for output in (config, paths, stats):
+                    self.assertEqual(output.parent, cwd)
+                    self.assertNotIn(output, [item for call in calls for item in call[2]])
+                self.assertFalse(config.with_suffix(".log").is_file())
+                options = tomllib.loads(config.read_text())["execution_limits"]["path_merge"]
+                self.assertEqual(options.pop("diagnostics", {}), {"progress": True} if threads == 1 else {})
+                self.assertEqual(set(options), {"enabled", "strategy"})
+                calls.append((threads, cwd.relative_to(root).parts, (config, paths, stats)))
+                paths.write_text(json.dumps([{"value": different and threads == 4}]))
+                stats.write_text(json.dumps({"region_attempts": threads, "native_z3_checks": threads}))
+                return SimpleNamespace(returncode=0, stdout="ok\n",
+                                       stderr=claimed if threads in (1, 2) else "")
+
+            def observations(paths, *args, **kwargs):
+                return {(0,): paths[0]["value"]}, [((0,),)]
+
+            with patch("run_scenarios.run", side_effect=run_property), patch(
+                    "run_scenarios.summarize_paths", side_effect=observations):
+                records = list(run_scene(scene, Path("diamond.sail"), {"64": Path("property")},
+                                         Path("plugin"), root, 1))
+            for _, _, (config, paths, stats) in calls:
+                self.assertTrue(all(output.is_file() for output in (config, paths, stats, config.with_suffix(".log"))))
+            return calls, [result for _, _, _, modes in records for result in modes.values()]
+
+    def test_matrix_keeps_artifacts_in_per_thread_directories(self):
+        calls, results = self.exercise()
+        self.assertEqual([(threads, path) for threads, path, _ in calls],
+                         [(threads, (f"B64-{profile}", f"T{threads}"))
+                          for profile in ("default", "long") for threads in (1, 2, 4) for _ in range(3)])
+        self.assertEqual([result.status for result in results], ["PASS"] * 18)
+        self.assertEqual([result.diagnostics.get("worker_claimed") for result in results],
+                         ([0] * 3 + [None] * 6) * 2)
+
+    def test_matrix_is_opt_in_outside_parallel_directory(self):
+        calls, results = self.exercise(scenario="branches/diamond")
+        self.assertEqual([(threads, path) for threads, path, _ in calls],
+                         [(2, (f"B64-{profile}",)) for profile in ("default", "long") for _ in range(3)])
+        self.assertEqual([result.status for result in results], ["PASS"] * 6)
+        calls, _ = self.exercise(scenario="branches/diamond", header="thread_matrix = true")
+        self.assertEqual([threads for threads, _, _ in calls], ([1] * 3 + [2] * 3 + [4] * 3) * 2)
+
+    def test_one_thread_rejects_any_claim(self):
+        _, results = self.exercise("[REGION_ARM] worker_claimed\n")
+        serial = [result for result in results if result.threads == 1]
+        self.assertEqual([result.status for result in serial], ["FAIL"] * 6)
+        for result in serial:
+            self.assertEqual(result.diagnostics["worker_claimed"], 1)
+            self.assertIn("worker_claimed 期望 0 次，实际 1 次", result.errors)
+
+    def test_matrix_rejects_cross_thread_semantic_difference(self):
+        _, results = self.exercise(different=True)
+        four = [result for result in results if result.threads == 4]
+        self.assertEqual([result.status for result in four], ["FAIL"] * 6)
+        for result in four:
+            self.assertIn("逐输入观测不同", "\n".join(result.errors))
 
 
 class ExpectedShapeFailure(unittest.TestCase):

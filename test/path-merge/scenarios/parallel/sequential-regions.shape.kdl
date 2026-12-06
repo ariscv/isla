@@ -1,0 +1,55 @@
+shape sequential-regions
+observe out_r
+
+mode off {
+    fork choose-v1-a at="prop:32" {
+        arm "(= in_a #b0)" {
+            fork choose-v2-v1-2 at="prop:34" {
+                arm "(= in_b #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= in_a #b0) (= in_b #b0))"
+                        return "true"
+                        reg out_r "#x05"
+                    }
+                }
+                arm "(= in_b #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= in_a #b0) (= in_b #b1))"
+                        return "true"
+                        reg out_r "#x07"
+                    }
+                }
+            }
+        }
+        arm "(= in_a #b1)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= in_a #b1)"
+                return "true"
+                reg out_r "#x0b"
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-v1-a at="prop:32" {
+        arm "(= in_a #b0)"
+        arm "(= in_a #b1)"
+    }
+    join resume-probe-mid-v1 at="prop:33"
+    fork choose-v2-v1 at="prop:34" {
+        arm "(= in_a #b0)"
+        arm "(= in_a #b1)"
+    }
+    join resume-v2-v1 at="prop:34"
+    fork choose-v2-v1-2 at="prop:34" {
+        arm "(and (= in_a #b0) (= in_b #b0))"
+        arm "(or (and (= in_a #b0) (= in_b #b1)) (= in_a #b1))"
+    }
+    join resume-probe-end-v2 at="prop:35"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_r "(ite (and (= in_a #b0) (= in_b #b0)) #x05 (ite (and (= in_a #b0) (= in_b #b1)) #x07 #x0b))"
+    }
+}

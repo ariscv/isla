@@ -343,6 +343,48 @@ mode merged {
                     ret table-round-ret-1 at="table_round:#1"
                 }
             }
+            join table-round-join-end at="table_round:end"
+            fork choose-v-int at="table_round:68" {
+                arm "(or (= path_x #b0000) (= path_x #b0001) (= path_x #b0100) (= path_x #b0101) (= path_x #b1000) (= path_x #b1001) (= path_x #b1100) (= path_x #b1101))"
+                arm "(or (= path_x #b0010) (= path_x #b0011) (= path_x #b0110) (= path_x #b0111) (= path_x #b1010) (= path_x #b1011) (= path_x #b1110) (= path_x #b1111))"
+            }
+            join resume-finite-comparison-i at="table_round:69"
+            fork choose-unsigned-base at="address_comparison:63" {
+                arm "false"
+                arm "true"
+            }
+        }
+        group "(= path_t #b1)" "false"
+    }
+    join resume-unsigned-base at="address_comparison:63" {
+        group "(= path_t #b0)" "false"
+        group "(= path_t #b1)" {
+            fork choose-address-comparison-i at="table_round:70" {
+                arm "false"
+                arm "true" {
+                    ret table-round-ret-1 at="table_round:#1"
+                }
+            }
+            join table-round-join-end at="table_round:end"
+            fork choose-v-int at="table_round:68" {
+                arm "(or (= path_x #b0000) (= path_x #b0001) (= path_x #b0010) (= path_x #b0011) (= path_x #b1000) (= path_x #b1001) (= path_x #b1010) (= path_x #b1011))"
+                arm "(or (= path_x #b0100) (= path_x #b0101) (= path_x #b0110) (= path_x #b0111) (= path_x #b1100) (= path_x #b1101) (= path_x #b1110) (= path_x #b1111))"
+            }
+            join resume-finite-comparison-i at="table_round:69"
+            fork choose-unsigned-base at="address_comparison:63" {
+                arm "false"
+                arm "true"
+            }
+        }
+    }
+    join resume-unsigned-base at="address_comparison:63" {
+        group "(= path_t #b0)" {
+            fork choose-address-comparison-i at="table_round:70" {
+                arm "false"
+                arm "true" {
+                    ret table-round-ret-1 at="table_round:#1"
+                }
+            }
         }
         group "(= path_t #b1)" "false" {
             fork choose-address-comparison-i at="table_round:70" {
@@ -357,8 +399,8 @@ mode merged {
         group "(= path_t #b0)" "false"
         group "(= path_t #b1)" "false" {
             fork choose-v-int at="table_round:68" {
-                arm "(or (= path_x #b0000) (= path_x #b0001) (= path_x #b0010) (= path_x #b0011) (= path_x #b1000) (= path_x #b1001) (= path_x #b1010) (= path_x #b1011))"
-                arm "(or (= path_x #b0100) (= path_x #b0101) (= path_x #b0110) (= path_x #b0111) (= path_x #b1100) (= path_x #b1101) (= path_x #b1110) (= path_x #b1111))"
+                arm "(or (= path_x #b0000) (= path_x #b0001) (= path_x #b0010) (= path_x #b0011) (= path_x #b0100) (= path_x #b0101) (= path_x #b0110) (= path_x #b0111))"
+                arm "(or (= path_x #b1000) (= path_x #b1001) (= path_x #b1010) (= path_x #b1011) (= path_x #b1100) (= path_x #b1101) (= path_x #b1110) (= path_x #b1111))"
             }
             join resume-finite-comparison-i at="table_round:69"
             fork choose-unsigned-base at="address_comparison:63" {
@@ -375,53 +417,7 @@ mode merged {
         }
     }
     join table-round-join-end at="table_round:end" {
-        group "(= path_t #b0)" {
-            fork choose-v-int at="table_round:68" {
-                arm "(or (= path_x #b0000) (= path_x #b0001) (= path_x #b0100) (= path_x #b0101) (= path_x #b1000) (= path_x #b1001) (= path_x #b1100) (= path_x #b1101))"
-                arm "(or (= path_x #b0010) (= path_x #b0011) (= path_x #b0110) (= path_x #b0111) (= path_x #b1010) (= path_x #b1011) (= path_x #b1110) (= path_x #b1111))"
-            }
-        }
-        group "(= path_t #b1)" "false" {
-            fork choose-v-int at="table_round:68" {
-                arm "(or (= path_x #b0000) (= path_x #b0001) (= path_x #b0010) (= path_x #b0011) (= path_x #b0100) (= path_x #b0101) (= path_x #b0110) (= path_x #b0111))"
-                arm "(or (= path_x #b1000) (= path_x #b1001) (= path_x #b1010) (= path_x #b1011) (= path_x #b1100) (= path_x #b1101) (= path_x #b1110) (= path_x #b1111))"
-            }
-        }
-    }
-    join resume-finite-comparison-i at="table_round:69" {
-        group "(and (= path_t #b0) (or (= path_x #b0000) (= path_x #b0001) (= path_x #b0100) (= path_x #b0101) (= path_x #b1000) (= path_x #b1001) (= path_x #b1100) (= path_x #b1101)))" "(and (= path_t #b0) (or (= path_x #b0010) (= path_x #b0011) (= path_x #b0110) (= path_x #b0111) (= path_x #b1010) (= path_x #b1011) (= path_x #b1110) (= path_x #b1111)))" {
-            fork choose-unsigned-base at="address_comparison:63" {
-                arm "false"
-                arm "true"
-            }
-        }
-        group "(and (= path_t #b1) (or (= path_x #b0000) (= path_x #b0001) (= path_x #b0010) (= path_x #b0011) (= path_x #b0100) (= path_x #b0101) (= path_x #b0110) (= path_x #b0111)))" "(and (= path_t #b1) (or (= path_x #b1000) (= path_x #b1001) (= path_x #b1010) (= path_x #b1011) (= path_x #b1100) (= path_x #b1101) (= path_x #b1110) (= path_x #b1111)))" {
-            fork choose-unsigned-base at="address_comparison:63" {
-                arm "false"
-                arm "true"
-            }
-        }
-    }
-    join resume-unsigned-base at="address_comparison:63" {
-        group "(= path_t #b0)" "false" {
-            fork choose-address-comparison-i at="table_round:70" {
-                arm "false"
-                arm "true" {
-                    ret table-round-ret-1 at="table_round:#1"
-                }
-            }
-        }
-        group "(= path_t #b1)" "false" {
-            fork choose-address-comparison-i at="table_round:70" {
-                arm "false"
-                arm "true" {
-                    ret table-round-ret-1 at="table_round:#1"
-                }
-            }
-        }
-    }
-    join table-round-join-end at="table_round:end" {
-        group "(= path_t #b0)" "false"
+        group "(= path_t #b0)"
         group "(= path_t #b1)" "false"
     }
     join resume-repeat at="walk_table:86"

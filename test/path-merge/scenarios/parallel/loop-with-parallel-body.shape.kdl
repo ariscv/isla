@@ -1,0 +1,61 @@
+shape loop-with-parallel-body
+observe out_sum
+
+mode off {
+    fork choose-delta-m at="prop:32" {
+        arm "(or (= in_mask #b00) (= in_mask #b10))" {
+            fork choose-delta-m at="prop:32" {
+                arm "(= in_mask #b00)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= in_mask #b00)"
+                        return "true"
+                        reg out_sum "#x00"
+                    }
+                }
+                arm "(= in_mask #b10)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= in_mask #b10)"
+                        return "true"
+                        reg out_sum "#x02"
+                    }
+                }
+            }
+        }
+        arm "(or (= in_mask #b01) (= in_mask #b11))" {
+            fork choose-delta-m at="prop:32" {
+                arm "(= in_mask #b01)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= in_mask #b01)"
+                        return "true"
+                        reg out_sum "#x01"
+                    }
+                }
+                arm "(= in_mask #b11)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(= in_mask #b11)"
+                        return "true"
+                        reg out_sum "#x03"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-delta-m at="prop:32" {
+        arm "(or (= in_mask #b00) (= in_mask #b10))"
+        arm "(or (= in_mask #b01) (= in_mask #b11))"
+    }
+    join resume-acc-acc at="prop:33"
+    fork choose-delta-m at="prop:32" {
+        arm "(or (= in_mask #b00) (= in_mask #b01))"
+        arm "(or (= in_mask #b10) (= in_mask #b11))"
+    }
+    join resume-acc-acc at="prop:33"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_sum "(ite (= in_mask #b00) #x00 (ite (= in_mask #b01) #x01 (ite (= in_mask #b10) #x02 #x03)))"
+    }
+}

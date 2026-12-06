@@ -1,0 +1,397 @@
+shape loop-early-return-prev-entry-dep
+observe out_r
+
+mode off {
+    fork choose-v-outer at="prop:92" {
+        arm "(= in_outer #b0)" {
+            fork choose-first-b1 at="scan_loop:71" {
+                arm "(= in_first #b0)" {
+                    fork choose-second-b1 at="scan_loop:68" {
+                        arm "(= in_second #b0)" {
+                            fork choose-mode-b1 at="scan_loop:74" {
+                                arm "(= in_third #b0)" {
+                                    fork choose-perm-b1 at="scan_loop:83" {
+                                        arm "(= in_perm #b0)" {
+                                            leaf done at="prop:end" kind="normal" {
+                                                guard "(and (= in_outer #b0) (and (= in_first #b0) (and (= in_second #b0) (and (= in_third #b0) (= in_perm #b0)))))"
+                                                return "true"
+                                                reg out_r "#xff"
+                                            }
+                                        }
+                                        arm "(= in_perm #b1)" {
+                                            leaf done at="prop:end" kind="normal" {
+                                                guard "(and (= in_outer #b0) (and (= in_first #b0) (and (= in_second #b0) (and (= in_third #b0) (= in_perm #b1)))))"
+                                                return "true"
+                                                reg out_r "#x01"
+                                            }
+                                        }
+                                    }
+                                }
+                                arm "(= in_third #b1)" {
+                                    ret scan-loop-ret-1 at="scan_loop:#1" {
+                                        leaf done at="prop:end" kind="normal" {
+                                            guard "(and (= in_outer #b0) (and (= in_first #b0) (and (= in_second #b0) (= in_third #b1))))"
+                                            return "true"
+                                            reg out_r "#xe2"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        arm "(= in_second #b1)" {
+                            fork choose-mode-b1 at="scan_loop:74" {
+                                arm "(= in_third #b0)" {
+                                    fork choose-perm-b1 at="scan_loop:83" {
+                                        arm "(= in_perm #b0)" {
+                                            leaf done at="prop:end" kind="normal" {
+                                                guard "(and (= in_outer #b0) (and (= in_first #b0) (and (= in_second #b1) (and (= in_third #b0) (= in_perm #b0)))))"
+                                                return "true"
+                                                reg out_r "#xff"
+                                            }
+                                        }
+                                        arm "(= in_perm #b1)" {
+                                            leaf done at="prop:end" kind="normal" {
+                                                guard "(and (= in_outer #b0) (and (= in_first #b0) (and (= in_second #b1) (and (= in_third #b0) (= in_perm #b1)))))"
+                                                return "true"
+                                                reg out_r "#x01"
+                                            }
+                                        }
+                                    }
+                                }
+                                arm "(= in_third #b1)" {
+                                    fork choose-scanmatch-perm at="scan_loop:79" {
+                                        arm "(= in_perm #b0)" {
+                                            ret scan-loop-ret-2 at="scan_loop:#2" {
+                                                leaf done at="prop:end" kind="normal" {
+                                                    guard "(and (= in_outer #b0) (and (= in_first #b0) (and (= in_second #b1) (and (= in_third #b1) (= in_perm #b0)))))"
+                                                    return "true"
+                                                    reg out_r "#xf0"
+                                                }
+                                            }
+                                        }
+                                        arm "(= in_perm #b1)" {
+                                            ret scan-loop-ret-2 at="scan_loop:#2" {
+                                                leaf done at="prop:end" kind="normal" {
+                                                    guard "(and (= in_outer #b0) (and (= in_first #b0) (and (= in_second #b1) (and (= in_third #b1) (= in_perm #b1)))))"
+                                                    return "true"
+                                                    reg out_r "#x12"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                arm "(= in_first #b1)" {
+                    fork choose-scanmatch-perm at="scan_loop:79" {
+                        arm "(= in_perm #b0)" {
+                            ret scan-loop-ret-2 at="scan_loop:#2" {
+                                leaf done at="prop:end" kind="normal" {
+                                    guard "(and (= in_outer #b0) (and (= in_first #b1) (= in_perm #b0)))"
+                                    return "true"
+                                    reg out_r "#xf0"
+                                }
+                            }
+                        }
+                        arm "(= in_perm #b1)" {
+                            ret scan-loop-ret-2 at="scan_loop:#2" {
+                                leaf done at="prop:end" kind="normal" {
+                                    guard "(and (= in_outer #b0) (and (= in_first #b1) (= in_perm #b1)))"
+                                    return "true"
+                                    reg out_r "#x10"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        arm "(= in_outer #b1)" {
+            fork choose-first-b1 at="scan_loop:71" {
+                arm "(= in_first #b0)" {
+                    fork choose-second-b1 at="scan_loop:68" {
+                        arm "(= in_second #b0)" {
+                            fork choose-mode-b1 at="scan_loop:74" {
+                                arm "(= in_third #b0)" {
+                                    fork choose-perm-b1 at="scan_loop:83" {
+                                        arm "(= in_perm #b0)" {
+                                            leaf done at="prop:end" kind="normal" {
+                                                guard "(and (= in_outer #b1) (and (= in_first #b0) (and (= in_second #b0) (and (= in_third #b0) (= in_perm #b0)))))"
+                                                return "true"
+                                                reg out_r "#xff"
+                                            }
+                                        }
+                                        arm "(= in_perm #b1)" {
+                                            leaf done at="prop:end" kind="normal" {
+                                                guard "(and (= in_outer #b1) (and (= in_first #b0) (and (= in_second #b0) (and (= in_third #b0) (= in_perm #b1)))))"
+                                                return "true"
+                                                reg out_r "#x01"
+                                            }
+                                        }
+                                    }
+                                }
+                                arm "(= in_third #b1)" {
+                                    fork choose-perm-b1 at="scan_loop:83" {
+                                        arm "(= in_perm #b0)" {
+                                            leaf done at="prop:end" kind="normal" {
+                                                guard "(and (= in_outer #b1) (and (= in_first #b0) (and (= in_second #b0) (and (= in_third #b1) (= in_perm #b0)))))"
+                                                return "true"
+                                                reg out_r "#xff"
+                                            }
+                                        }
+                                        arm "(= in_perm #b1)" {
+                                            leaf done at="prop:end" kind="normal" {
+                                                guard "(and (= in_outer #b1) (and (= in_first #b0) (and (= in_second #b0) (and (= in_third #b1) (= in_perm #b1)))))"
+                                                return "true"
+                                                reg out_r "#x01"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        arm "(= in_second #b1)" {
+                            fork choose-mode-b1 at="scan_loop:74" {
+                                arm "(= in_third #b0)" {
+                                    fork choose-perm-b1 at="scan_loop:83" {
+                                        arm "(= in_perm #b0)" {
+                                            leaf done at="prop:end" kind="normal" {
+                                                guard "(and (= in_outer #b1) (and (= in_first #b0) (and (= in_second #b1) (and (= in_third #b0) (= in_perm #b0)))))"
+                                                return "true"
+                                                reg out_r "#xff"
+                                            }
+                                        }
+                                        arm "(= in_perm #b1)" {
+                                            leaf done at="prop:end" kind="normal" {
+                                                guard "(and (= in_outer #b1) (and (= in_first #b0) (and (= in_second #b1) (and (= in_third #b0) (= in_perm #b1)))))"
+                                                return "true"
+                                                reg out_r "#x01"
+                                            }
+                                        }
+                                    }
+                                }
+                                arm "(= in_third #b1)" {
+                                    fork choose-scanmatch-perm at="scan_loop:79" {
+                                        arm "(= in_perm #b0)" {
+                                            ret scan-loop-ret-2 at="scan_loop:#2" {
+                                                leaf done at="prop:end" kind="normal" {
+                                                    guard "(and (= in_outer #b1) (and (= in_first #b0) (and (= in_second #b1) (and (= in_third #b1) (= in_perm #b0)))))"
+                                                    return "true"
+                                                    reg out_r "#xf0"
+                                                }
+                                            }
+                                        }
+                                        arm "(= in_perm #b1)" {
+                                            ret scan-loop-ret-2 at="scan_loop:#2" {
+                                                leaf done at="prop:end" kind="normal" {
+                                                    guard "(and (= in_outer #b1) (and (= in_first #b0) (and (= in_second #b1) (and (= in_third #b1) (= in_perm #b1)))))"
+                                                    return "true"
+                                                    reg out_r "#x12"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                arm "(= in_first #b1)" {
+                    fork choose-scanmatch-perm at="scan_loop:79" {
+                        arm "(= in_perm #b0)" {
+                            ret scan-loop-ret-2 at="scan_loop:#2" {
+                                leaf done at="prop:end" kind="normal" {
+                                    guard "(and (= in_outer #b1) (and (= in_first #b1) (= in_perm #b0)))"
+                                    return "true"
+                                    reg out_r "#xf0"
+                                }
+                            }
+                        }
+                        arm "(= in_perm #b1)" {
+                            ret scan-loop-ret-2 at="scan_loop:#2" {
+                                leaf done at="prop:end" kind="normal" {
+                                    guard "(and (= in_outer #b1) (and (= in_first #b1) (= in_perm #b1)))"
+                                    return "true"
+                                    reg out_r "#x10"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-v-outer at="prop:92" {
+        arm "(= in_outer #b0)"
+        arm "(= in_outer #b1)" {
+            fork choose-first-b1 at="scan_loop:71" {
+                arm "(= in_first #b0)"
+                arm "(= in_first #b1)"
+            }
+            join resume-result at="scan_loop:76"
+            fork choose-scannomatch-prev-addr at="scan_loop:77" {
+                arm "(= in_first #b0)"
+                arm "(= in_first #b1)" {
+                    fork choose-scanmatch-perm at="scan_loop:79" {
+                        arm "(= in_perm #b0)"
+                        arm "(= in_perm #b1)"
+                    }
+                    join scan-loop-join-end at="scan_loop:end"
+                    ret scan-loop-ret-2 at="scan_loop:#2"
+                }
+            }
+            fork choose-second-b1 at="scan_loop:68" {
+                arm "(= in_second #b0)"
+                arm "(= in_second #b1)"
+            }
+        }
+    }
+    join resume-result-i at="scan_loop:70" {
+        group "(= in_outer #b0)" {
+            fork choose-first-b1 at="scan_loop:71" {
+                arm "(= in_first #b0)"
+                arm "(= in_first #b1)"
+            }
+        }
+        group "(and (= in_outer #b1) (= in_second #b0))" "(and (= in_outer #b1) (= in_second #b1))" {
+            fork choose-mode-b1 at="scan_loop:74" {
+                arm "(= in_second #b0)"
+                arm "(= in_second #b1)"
+            }
+        }
+    }
+    join resume-result at="scan_loop:76" {
+        group "(and (= in_outer #b0) (= in_first #b0))" "(and (= in_outer #b0) (= in_first #b1))"
+        group "(and (= in_outer #b1) (= in_second #b0))" "(and (= in_outer #b1) (= in_second #b1))" {
+            fork choose-scannomatch-prev-addr-2 at="scan_loop:77" {
+                arm "(= in_second #b0)"
+                arm "(= in_second #b1)"
+            }
+            join resume-scannomatch-prev-addr at="scan_loop:77"
+            fork choose-mode-b1 at="scan_loop:74" {
+                arm "(= in_third #b0)"
+                arm "(= in_third #b1)" {
+                    fork choose-prev-addr-addr at="match_tor:60" {
+                        arm "(= in_second #b0)"
+                        arm "(= in_second #b1)"
+                    }
+                    join resume-prev-addr-addr at="match_tor:60"
+                    fork choose-prev-addr-addr-2 at="match_tor:60" {
+                        arm "(= in_second #b0)"
+                        arm "(= in_second #b1)"
+                    }
+                    join match-tor-join-end at="match_tor:end"
+                }
+            }
+        }
+    }
+    join resume-result at="scan_loop:76" {
+        group "(= in_outer #b0)" {
+            fork choose-scannomatch-prev-addr at="scan_loop:77" {
+                arm "(= in_first #b0)"
+                arm "(= in_first #b1)" {
+                    fork choose-scanmatch-perm at="scan_loop:79" {
+                        arm "(= in_perm #b0)"
+                        arm "(= in_perm #b1)"
+                    }
+                    join scan-loop-join-end at="scan_loop:end"
+                    ret scan-loop-ret-2 at="scan_loop:#2"
+                }
+            }
+            fork choose-second-b1 at="scan_loop:68" {
+                arm "(= in_second #b0)"
+                arm "(= in_second #b1)"
+            }
+            join resume-result-i at="scan_loop:70"
+            fork choose-mode-b1 at="scan_loop:74" {
+                arm "(= in_second #b0)"
+                arm "(= in_second #b1)"
+            }
+        }
+        group "(and (= in_outer #b1) (= in_third #b0))" "(and (= in_outer #b1) (= in_third #b1))"
+    }
+    join resume-result at="scan_loop:76" {
+        group "(= in_outer #b1)" {
+            fork choose-scannomatch-prev-addr at="scan_loop:77" {
+                arm "(and (= in_second #b1) (= in_third #b1))" {
+                    fork choose-scanmatch-perm at="scan_loop:79" {
+                        arm "(= in_perm #b0)"
+                        arm "(= in_perm #b1)"
+                    }
+                    join scan-loop-join-end at="scan_loop:end"
+                    ret scan-loop-ret-2 at="scan_loop:#2"
+                }
+                arm "(or (= in_second #b0) (and (= in_second #b1) (= in_third #b0)))"
+            }
+        }
+        group "(and (= in_outer #b0) (= in_second #b0))" "(and (= in_outer #b0) (= in_second #b1))" {
+            fork choose-scannomatch-prev-addr-2 at="scan_loop:77" {
+                arm "(= in_second #b0)"
+                arm "(= in_second #b1)"
+            }
+        }
+    }
+    join resume-scannomatch-prev-addr at="scan_loop:77" {
+        group "(= in_outer #b1)" {
+            fork choose-perm-b1 at="scan_loop:83" {
+                arm "(= in_perm #b0)"
+                arm "(= in_perm #b1)"
+            }
+        }
+        group "(and (= in_outer #b0) (= in_second #b0))" "(and (= in_outer #b0) (= in_second #b1))" {
+            fork choose-mode-b1 at="scan_loop:74" {
+                arm "(= in_third #b0)"
+                arm "(= in_third #b1)" {
+                    fork choose-prev-addr-addr-3 at="match_tor:61" {
+                        arm "(= in_second #b0)"
+                        arm "(= in_second #b1)"
+                    }
+                    join resume-prev-addr-addr-2 at="match_tor:61"
+                    fork choose-prev-addr-addr-4 at="match_tor:61" {
+                        arm "(= in_second #b0)"
+                        arm "(= in_second #b1)"
+                    }
+                    join match-tor-join-end at="match_tor:end"
+                }
+            }
+            join resume-result at="scan_loop:76"
+            fork choose-scannomatch-prev-addr at="scan_loop:77" {
+                arm "(= in_third #b0)"
+                arm "(= in_third #b1)" {
+                    fork choose-scanpartial-xe2 at="scan_loop:78" {
+                        arm "(= in_second #b0)" {
+                            ret scan-loop-ret-1 at="scan_loop:#1"
+                        }
+                        arm "(= in_second #b1)" {
+                            fork choose-scanmatch-perm at="scan_loop:79" {
+                                arm "(= in_perm #b0)"
+                                arm "(= in_perm #b1)"
+                            }
+                            join scan-loop-join-end at="scan_loop:end"
+                            ret scan-loop-ret-2 at="scan_loop:#2"
+                        }
+                    }
+                }
+            }
+            fork choose-perm-b1 at="scan_loop:83" {
+                arm "(= in_perm #b0)"
+                arm "(= in_perm #b1)"
+            }
+        }
+    }
+    join scan-loop-join-end at="scan_loop:end" {
+        group "(and (= in_outer #b0) (= in_first #b1))" "(and (= in_outer #b0) (and (= in_first #b0) (and (= in_second #b0) (= in_third #b1))))" "(and (= in_outer #b0) (and (= in_first #b0) (and (= in_second #b1) (= in_third #b1))))" "(and (= in_outer #b0) (and (= in_first #b0) (and (= in_third #b0) (= in_perm #b0))))" "(and (= in_outer #b0) (and (= in_first #b0) (and (= in_third #b0) (= in_perm #b1))))"
+        group "(and (= in_outer #b1) (= in_first #b1))" "(and (= in_outer #b1) (and (= in_first #b0) (and (= in_second #b1) (= in_third #b1))))" "(and (= in_outer #b1) (and (= in_first #b0) (or (and (= in_second #b0) (= in_perm #b0)) (and (= in_second #b1) (and (= in_third #b0) (= in_perm #b0))))))" "(and (= in_outer #b1) (and (= in_first #b0) (or (and (= in_second #b0) (= in_perm #b1)) (and (= in_second #b1) (and (= in_third #b0) (= in_perm #b1))))))"
+    }
+    join resume-probe-after-scan-v at="prop:94"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_r "(ite (or (and (= in_outer #b0) (and (= in_first #b0) (and (= in_third #b0) (= in_perm #b0)))) (and (= in_outer #b1) (and (= in_first #b0) (or (and (= in_second #b0) (= in_perm #b0)) (and (= in_second #b1) (and (= in_third #b0) (= in_perm #b0))))))) #xff (ite (or (and (= in_outer #b0) (and (= in_first #b0) (and (= in_third #b0) (= in_perm #b1)))) (and (= in_outer #b1) (and (= in_first #b0) (or (and (= in_second #b0) (= in_perm #b1)) (and (= in_second #b1) (and (= in_third #b0) (= in_perm #b1))))))) #x01 (ite (and (= in_outer #b0) (and (= in_first #b0) (and (= in_second #b0) (= in_third #b1)))) #xe2 (ite (or (and (= in_first #b0) (and (= in_second #b1) (and (= in_third #b1) (= in_perm #b0)))) (and (= in_first #b1) (= in_perm #b0))) #xf0 (ite (and (= in_first #b0) (and (= in_second #b1) (and (= in_third #b1) (= in_perm #b1)))) #x12 #x10)))))"
+    }
+}

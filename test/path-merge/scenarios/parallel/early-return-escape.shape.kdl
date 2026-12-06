@@ -1,0 +1,55 @@
+shape early-return-escape
+observe out_r
+
+mode off {
+    fork choose-a-b0 at="helper:28" {
+        arm "(= in_a #b0)" {
+            ret helper-ret-1 at="helper:#1" {
+                leaf done at="prop:end" kind="normal" {
+                    guard "(= in_a #b0)"
+                    return "true"
+                    reg out_r "#xff"
+                }
+            }
+        }
+        arm "(= in_a #b1)" {
+            fork choose-v-b at="helper:32" {
+                arm "(= in_b #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= in_a #b1) (= in_b #b0))"
+                        return "true"
+                        reg out_r "#x10"
+                    }
+                }
+                arm "(= in_b #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= in_a #b1) (= in_b #b1))"
+                        return "true"
+                        reg out_r "#x20"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-a-b0 at="helper:28" {
+        arm "(= in_a #b0)" {
+            ret helper-ret-1 at="helper:#1"
+        }
+        arm "(= in_a #b1)" {
+            fork choose-v-b at="helper:32" {
+                arm "(= in_b #b0)"
+                arm "(= in_b #b1)"
+            }
+        }
+    }
+    join resume-probe-normal-tail-v at="helper:33"
+    join helper-join-end at="helper:end"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_r "(ite (= in_a #b0) #xff (ite (and (= in_a #b1) (= in_b #b0)) #x10 #x20))"
+    }
+}

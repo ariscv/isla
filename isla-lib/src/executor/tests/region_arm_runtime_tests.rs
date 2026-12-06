@@ -342,6 +342,377 @@ fn wait_for_arm_claim() -> impl Fn(&str) {
     }
 }
 
+const EFFECT_REG: u32 = 9300;
+const EFFECT_TMP: u32 = 9301;
+const RETRY_LEN: u32 = 9302;
+const UNINITIALIZED_REG: u32 = 9303;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum VisibleWrite {
+    Register(bool),
+    Memory(u64, u64),
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ArmReturn {
+    Bool(bool),
+    Text(String),
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ArmEffects {
+    input: (bool, bool),
+    returned: Option<ArmReturn>,
+    register: bool,
+    writes: Vec<VisibleWrite>,
+}
+
+fn write_test_register(value: bool) -> Instr<Name, B64> {
+    Instr::Copy(Loc::Id(test_name(EFFECT_REG)), Exp::Bool(value), info())
+}
+
+fn write_test_memory(value: u64) -> Instr<Name, B64> {
+    Instr::PrimopVariadic(
+        Loc::Id(test_name(EFFECT_TMP)),
+        primop::variadic_primops()["platform_write_mem"],
+        vec![Exp::Unit, Exp::I128(64), Exp::Bits(B64::new(0x1000, 64)), Exp::I128(1), Exp::Bits(B64::new(value, 8))],
+        info(),
+    )
+}
+
+fn run_arm_effects(
+    code: Vec<Instr<Name, B64>>,
+    workers: usize,
+    merge_concrete_values: bool,
+    hook: Option<Hook>,
+) -> (Vec<ArmEffects>, serde_json::Value) {
+    use smtlib::Exp::{And, Bool, Eq, Ite, Not, Var};
+    configure_tastic(Tactic::Qfaufbv);
+    let mut shared = empty_shared_state();
+    shared.registers.insert(test_name(EFFECT_REG), Ty::Bool);
+    shared.registers.insert(test_name(UNINITIALIZED_REG), Ty::Bool);
+    shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
+    let mut limits = ExecutionLimits::default().with_path_merging(true);
+    limits.arms_as_tasks = true;
+    limits.merge_concrete_values = merge_concrete_values;
+    let mut state = TaskState::new().with_execution_limits(limits);
+    state.arm_test_hook = hook;
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::new(&ctx);
+    let branch = solver.declare_const(smtlib::Ty::Bool, info());
+    let choice = solver.declare_const(smtlib::Ty::Bool, info());
+    let len = solver.define_const(
+        Ite(Box::new(Var(choice)), Box::new(primop::smt_u64_width(2, 128)), Box::new(primop::smt_u64_width(1, 128))),
+        info(),
+    );
+    let mut frame = make_frame(code);
+    frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(branch)));
+    frame.vars_mut().insert(test_name(901), UVal::Init(Val::Symbolic(choice)));
+    frame.vars_mut().insert(test_name(EFFECT_TMP), UVal::Init(Val::Unit));
+    frame.vars_mut().insert(test_name(RETRY_LEN), UVal::Init(Val::Symbolic(len)));
+    frame.regs_mut().insert(test_name(EFFECT_REG), false, UVal::Init(Val::Bool(false)));
+    frame.regs_mut().insert(test_name(UNINITIALIZED_REG), false, UVal::Uninit(&Ty::Bool));
+    frame.memory_mut().add_concrete_region(0x1000..0x1001, HashMap::new());
+    crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
+    let task = frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver));
+    let output = Arc::new(Mutex::new(Vec::new()));
+    start_multi(workers, None, vec![task], &shared, output.clone(), &|_, _, result, _, mut solver, output| {
+        let (returned, frame) = match result {
+            Ok((Run::Finished(value), frame)) => (Some(value), frame),
+            Err((ExecError::AssertionFailure(..), frame)) => {
+                assert!(frame.arm_error_certified());
+                (None, frame)
+            }
+            Ok((Run::Dead, _)) => return,
+            Err((error, _)) => panic!("意外的执行错误：{error:?}"),
+            Ok(_) => panic!("意外的终态"),
+        };
+        let register = smt_value(frame.regs().get_last_if_initialized(test_name(EFFECT_REG)).unwrap(), info()).unwrap();
+        let mut events: Vec<_> = solver
+            .trace()
+            .events_with_guards_rev()
+            .filter_map(|(event, guard)| {
+                let write = match event {
+                    Event::WriteReg(name, _, Val::Bool(value)) if *name == test_name(EFFECT_REG) => {
+                        VisibleWrite::Register(*value)
+                    }
+                    Event::WriteMem { address: Val::Bits(address), data: Val::Bits(data), bytes: 1, .. } => {
+                        VisibleWrite::Memory(address.lower_u64(), data.lower_u64())
+                    }
+                    Event::WriteReg(..) | Event::WriteMem { .. } | Event::ReadMem { .. } => {
+                        panic!("意外的可见事件：{event:?}")
+                    }
+                    _ => return None,
+                };
+                Some((write, guard.cloned()))
+            })
+            .collect();
+        events.reverse();
+        let equals = |term, value| Eq(Box::new(term), Box::new(Bool(value)));
+        let and = |a, b| And(Box::new(a), Box::new(b));
+        let mut covered = 0;
+        for a in [false, true] {
+            for b in [false, true] {
+                let input = and(equals(Var(branch), a), equals(Var(choice), b));
+                let sat = |solver: &mut Solver<B64>, test| {
+                    solver.check_sat_with(&and(input.clone(), test), info()).is_sat().unwrap()
+                };
+                if !sat(&mut solver, Bool(true)) {
+                    continue;
+                }
+                covered += 1;
+                let mut concrete_bool = |term: smtlib::Exp<Sym>| {
+                    let value = sat(&mut solver, term.clone());
+                    assert_ne!(value, sat(&mut solver, Not(Box::new(term))));
+                    value
+                };
+                let returned = returned.as_ref().map(|value| match value {
+                    Val::String(text) => ArmReturn::Text(text.clone()),
+                    value => ArmReturn::Bool(concrete_bool(smt_value(value, info()).unwrap())),
+                });
+                let register = concrete_bool(register.clone());
+                let writes = events
+                    .iter()
+                    .filter(|(_, guard)| guard.clone().is_none_or(&mut concrete_bool))
+                    .map(|(write, _)| *write)
+                    .collect();
+                output.lock().unwrap().push(ArmEffects { input: (a, b), returned, register, writes });
+            }
+        }
+        if returned.is_none() {
+            assert_eq!(covered, 1, "每个交付的错误叶恰好覆盖一个输入");
+        }
+    });
+    let mut output = std::mem::take(&mut *output.lock().unwrap());
+    output.sort();
+    (output, shared.execution_stats.merge_json())
+}
+
+#[test]
+fn claimed_arm_cancelled_when_a_rejects_before_receive() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::claimed_arm_cancelled_when_a_rejects_before_receive")) {
+        return;
+    }
+    crate::config::RegionOptions { partial_commit_prefix: false, ..Default::default() }.configure();
+    let (first_ready, ready) = std::sync::mpsc::channel();
+    let (next_join, joined) = std::sync::mpsc::channel();
+    let (ready, joined) = (Mutex::new(ready), Mutex::new(joined));
+    let observe_claim = wait_for_arm_claim();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let entries = log.clone();
+    let first_delivery = AtomicBool::new(true);
+    let hook = Arc::new(move |point: &str| {
+        observe_claim(point);
+        entries.lock().unwrap().push(point.to_owned());
+        if point == "before_delivery" && first_delivery.swap(false, Ordering::Relaxed) {
+            first_ready.send(()).unwrap();
+        }
+        if point == "a_join" {
+            next_join.send(()).unwrap();
+        }
+        Ok(())
+    });
+    let first_a = AtomicBool::new(true);
+    let code = vec![
+        Instr::Jump(region_merge_tests::input(0), 4, info()),
+        write_test_register(false),
+        write_test_memory(0xb1),
+        Instr::Goto(9),
+        write_test_register(true),
+        write_test_memory(0xa1),
+        Instr::PrimopReset(
+            Loc::Id(test_name(EFFECT_TMP)),
+            Arc::new(move |_, _, _| {
+                if first_a.swap(false, Ordering::Relaxed) {
+                    ready.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                Ok(Val::Unit)
+            }),
+            primop::Effect::Pure,
+            None,
+            info(),
+        ),
+        Instr::PrimopReset(
+            Loc::Id(test_name(EFFECT_TMP)),
+            Arc::new(move |_, _, _| {
+                // 普通 A 占用自己的名额，直到普通 B 的后续区域使用第三个名额。
+                joined.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(Val::Unit)
+            }),
+            primop::Effect::HostIo,
+            None,
+            info(),
+        ),
+        Instr::Goto(9),
+        Instr::Jump(region_merge_tests::input(0), 13, info()),
+        Instr::Jump(region_merge_tests::input(1), 13, info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(14),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(true), info()),
+        Instr::End,
+    ];
+    let (observed, stats) = run_arm_effects(code, 3, true, Some(hook));
+    assert_eq!(stats["failure_reasons"]["SpeculativeRejectReason::HostIo"], 1);
+    assert_eq!(stats["runtime"]["submitted_tasks"], 2, "根任务拒绝后须提交一个普通分叉任务");
+    let log = log.lock().unwrap();
+    assert_eq!(log.iter().filter(|point| point.starts_with("claim/")).count(), 2, "{log:?}");
+    assert_eq!(log.iter().filter(|point| point.starts_with("join/")).count(), 1, "{log:?}");
+    assert_eq!(log.iter().filter(|point| *point == "imported").count(), 1, "{log:?}");
+    assert_eq!(
+        observed,
+        [(false, false), (false, true), (true, false), (true, true)].map(|(a, b)| ArmEffects {
+            input: (a, b),
+            returned: Some(ArmReturn::Bool(a || b)),
+            register: a,
+            writes: vec![VisibleWrite::Register(a), VisibleWrite::Memory(0x1000, if a { 0xa1 } else { 0xb1 })],
+        })
+    );
+}
+
+#[test]
+fn serial_retry_paths_zero_duplicate_effects() {
+    if !crate::run_in_test_process(concat!(module_path!(), "::serial_retry_paths_zero_duplicate_effects")) {
+        return;
+    }
+    crate::config::RegionOptions {
+        arm_error_leaf: true,
+        defer_exit_check: true,
+        partial_commit_prefix: false,
+        ..Default::default()
+    }
+    .configure();
+    use region_merge_tests::input;
+    let set_ret = |value| Instr::Copy(Loc::Id(RETURN), Exp::Bool(value), info());
+    for (case, a, remote_retry, merge_concrete_values) in [
+        (
+            "提升未初始化寄存器",
+            vec![
+                Instr::Copy(Loc::Id(test_name(EFFECT_TMP)), Exp::Id(test_name(UNINITIALIZED_REG)), info()),
+                set_ret(true),
+            ],
+            false,
+            true,
+        ),
+        (
+            "A 交付多片",
+            vec![
+                // 两个字符串一直承担返回值，抵达外层汇合时仍须保留两个片段。
+                Instr::Jump(input(1), 10, info()),
+                Instr::Copy(Loc::Id(RETURN), Exp::String("false".into()), info()),
+                Instr::Goto(11),
+                Instr::Copy(Loc::Id(RETURN), Exp::String("true".into()), info()),
+            ],
+            false,
+            false,
+        ),
+        ("B 主动要求重试", vec![set_ret(true)], true, true),
+    ] {
+        let b_op = if remote_retry {
+            Instr::PrimopBinary(
+                Loc::Id(test_name(EFFECT_TMP)),
+                primop::binary_primops()["string_take"],
+                Exp::String("ab".into()),
+                Exp::Id(test_name(RETRY_LEN)),
+                info(),
+            )
+        } else {
+            Instr::Copy(Loc::Id(test_name(EFFECT_TMP)), Exp::Unit, info())
+        };
+        let b_result = if merge_concrete_values {
+            set_ret(false)
+        } else {
+            Instr::Copy(Loc::Id(RETURN), Exp::String("false".into()), info())
+        };
+        let mut code = vec![
+            Instr::Jump(input(0), 6, info()),
+            write_test_memory(0xb2),
+            b_op,
+            Instr::PrimopBinary(
+                Loc::Id(test_name(EFFECT_TMP)),
+                primop::optimistic_assert::<B64>,
+                Exp::Call(Op::Not, vec![input(1)]),
+                Exp::String("B 的失败输入".into()),
+                info(),
+            ),
+            b_result,
+            Instr::Goto(7 + a.len()),
+            write_test_memory(0xa2),
+        ];
+        code.extend(a);
+        code.extend([Instr::Copy(Loc::Id(test_name(EFFECT_TMP)), Exp::Unit, info()), Instr::End]);
+        let observe_claim = wait_for_arm_claim();
+        let points = Arc::new(Mutex::new(Vec::new()));
+        let log = points.clone();
+        let hook = Arc::new(move |point: &str| {
+            observe_claim(point);
+            log.lock().unwrap().push(point.to_owned());
+            Ok(())
+        });
+        let (observed, stats) = run_arm_effects(code, 2, merge_concrete_values, Some(hook));
+        let points = points.lock().unwrap();
+        for (point, count) in
+            [("worker_claimed", 1), ("serial_retry", 1), ("waiting", usize::from(remote_retry)), ("imported", 0)]
+        {
+            assert_eq!(points.iter().filter(|p| *p == point).count(), count, "{case}：{points:?}；{stats}");
+        }
+        assert_eq!(
+            observed,
+            [(false, false), (false, true), (true, false), (true, true)].map(|(a, b)| ArmEffects {
+                input: (a, b),
+                returned: (a || !b).then(|| {
+                    if merge_concrete_values {
+                        ArmReturn::Bool(a)
+                    } else {
+                        ArmReturn::Text((a && b).to_string())
+                    }
+                }),
+                register: false,
+                writes: vec![VisibleWrite::Memory(0x1000, if a { 0xa2 } else { 0xb2 })],
+            }),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn remote_dead_arm_discards_effects_without_leak() {
+    let code = vec![
+        Instr::Jump(region_merge_tests::input(0), 6, info()),
+        write_test_register(true),
+        write_test_memory(0xd3),
+        Instr::PrimopUnary(Loc::Id(test_name(EFFECT_TMP)), primop::assume::<B64>, Exp::Bool(false), info()),
+        Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
+        Instr::Goto(8),
+        write_test_memory(0xa3),
+        Instr::Copy(Loc::Id(RETURN), region_merge_tests::input(1), info()),
+        Instr::End,
+    ];
+    let baseline = run_arm_effects(code.clone(), 1, true, None).0;
+    let observe_claim = wait_for_arm_claim();
+    let points = Arc::new(Mutex::new(Vec::new()));
+    let log = points.clone();
+    let hook = Arc::new(move |point: &str| {
+        observe_claim(point);
+        log.lock().unwrap().push(point.to_owned());
+        Ok(())
+    });
+    let (observed, _) = run_arm_effects(code, 2, true, Some(hook));
+    let points = points.lock().unwrap();
+    for (point, count) in [("worker_claimed", 1), ("imported", 1), ("serial_retry", 0)] {
+        assert_eq!(points.iter().filter(|p| *p == point).count(), count, "{points:?}");
+    }
+    assert_eq!(observed, baseline);
+    assert_eq!(
+        observed,
+        [false, true].map(|b| ArmEffects {
+            input: (true, b),
+            returned: Some(ArmReturn::Bool(b)),
+            register: false,
+            writes: vec![VisibleWrite::Memory(0x1000, 0xa3)],
+        })
+    );
+}
+
 #[test]
 fn region_arm_first_small_diamond_respects_thread_limit() {
     let serial = diamond(1, false, None).0;

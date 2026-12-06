@@ -1,0 +1,54 @@
+shape partial-failure-after-write
+observe out_r
+
+mode off {
+    fork choose-a-b1 at="prop:32" {
+        arm "(= in_a #b0)" {
+            leaf done at="prop:end" kind="normal" {
+                guard "(= in_a #b0)"
+                return "true"
+                reg out_r "#x55"
+            }
+        }
+        arm "(= in_a #b1)" {
+            fork choose-b-b0 at="prop:34" {
+                arm "(= in_b #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= in_a #b1) (= in_b #b0))"
+                        return "true"
+                        reg out_r "#x55"
+                    }
+                }
+                arm "(= in_b #b1)" {
+                    leaf finish-b-b0 at="prop:34" kind="assert" {
+                        guard "(and (= in_a #b1) (= in_b #b1))"
+                        reg out_r "#xa1"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-a-b1 at="prop:32" {
+        arm "(= in_a #b0)"
+        arm "(= in_a #b1)" {
+            fork choose-b-b0 at="prop:34" {
+                arm "(= in_b #b0)"
+                arm "(= in_b #b1)" {
+                    leaf finish-b-b0 at="prop:34" kind="assert" {
+                        guard "(and (= in_a #b1) (= in_b #b1))"
+                        reg out_r "#xa1"
+                    }
+                }
+            }
+        }
+    }
+    join resume-probe-tail at="prop:36"
+    leaf done at="prop:end" kind="normal" {
+        guard "(or (= in_a #b0) (and (= in_a #b1) (= in_b #b0)))"
+        return "true"
+        reg out_r "#x55"
+    }
+}
