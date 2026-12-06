@@ -330,6 +330,10 @@ fn native_result_keeps_both_log_streams_and_process_evidence() {
         timeout: 5,
     };
     let cached = super::native::load_cached_profile(&config, &config.host);
+    let mut changed_profile = fixture["profile"].clone();
+    changed_profile["pmp"] = json!({"entries": 8, "address_bits": 46, "grain": 10});
+    io::write_json(&config.profile, &changed_profile);
+    assert_eq!(super::native::load_cached_profile(&config, &config.host).lock_schema_version, 1);
     io::write_json(&config.profile, &json!({}));
     io::write_json(&config.lock, &json!({}));
     io::write_json(&config.files, &json!({}));
@@ -503,7 +507,7 @@ fn observer_separates_guided_dut_cause_from_independent_nemu() {
 fn fault_priority_requires_a_misaligned_payload_and_matching_trap_pc() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures/000.json");
     let fixture: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
-    let sample = legacy_sample(&fixture);
+    let mut sample = legacy_sample(&fixture);
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     let mut generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
     let symbols =
@@ -517,10 +521,20 @@ fn fault_priority_requires_a_misaligned_payload_and_matching_trap_pc() {
     let log = "ECFG3_NATIVE child_status=0\nECFG3_REF pc=0x90 mcause=5 mtval=0x1001 mepc=0x50\n";
     generated.instruction.access = testcase::Access::Load;
     generated.expected.cause = 4;
-    for (va, pc, expected) in
-        [(4097, 80, json!("misaligned_access_fault_priority")), (4096, 80, Value::Null), (4097, 84, Value::Null)]
-    {
+    for (width, va, pc, expected) in [
+        (4, 0x2000_0004, 80, Value::Null),
+        (4, 0x2000_0006, 80, json!("misaligned_access_fault_priority")),
+        (2, 0x2000_0002, 80, Value::Null),
+        (2, 0x2000_0003, 80, json!("misaligned_access_fault_priority")),
+        (1, 0x2000_0001, 80, Value::Null),
+        (4, 0x2000_0006, 84, Value::Null),
+    ] {
+        generated.instruction.width = width;
         generated.expected.tval = va;
+        sample.pre_registers.insert(
+            format!("x{}", generated.instruction.base),
+            json!({"bits":format!("{:064b}", va.wrapping_sub_signed(i64::from(generated.instruction.offset)))}),
+        );
         trace[1]["mepc"] = json!(pc);
         let observed = finish_result(
             &sample,
@@ -538,6 +552,28 @@ fn fault_priority_requires_a_misaligned_payload_and_matching_trap_pc() {
         assert_eq!(observed["mismatch"]["known_rule"], expected);
         assert_eq!(observed["agree"], false);
     }
+
+    generated.instruction.width = 4;
+    generated.expected.tval = 0x2000;
+    sample.pre_registers.insert(
+        format!("x{}", generated.instruction.base),
+        json!({"bits":format!("{:064b}", 0x1ffeu64.wrapping_sub_signed(i64::from(generated.instruction.offset)))}),
+    );
+    trace[1]["mepc"] = json!(80);
+    let observed = finish_result(
+        &sample,
+        &generated,
+        &platform,
+        &symbols,
+        result,
+        &trace,
+        log,
+        "跨页未对齐样本",
+        None,
+        None,
+        crate::isarch::fuzz::KnownBugPolicy::Filter,
+    );
+    assert_eq!(observed["mismatch"]["known_rule"], "misaligned_access_fault_priority");
 }
 
 #[test]

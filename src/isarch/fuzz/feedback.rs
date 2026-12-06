@@ -3,7 +3,7 @@ use super::corpus::ClassIdentity;
 use super::testcase::{
     memory_cause, pte_ppn,
     sample::{bits, instruction, is_canonical, memory, pte_address, read_word},
-    Access, PagingIsa,
+    Access, PagingExtension, PagingIsa,
 };
 use super::Feedback;
 use crate::isarch::target::RiscvPte;
@@ -135,13 +135,13 @@ impl CoverageFeedback {
 }
 
 pub fn extract(sample: &Sample, identity: &ClassIdentity) -> Feature {
-    // 沿用旧字段桶的标准分页配置，PBMTE 与 Svrsw60t59b 均关闭。
+    // 字段桶采用标准分页配置；PBMTE 是否生效由样本实际 menvcfg 决定。
     const ISA: PagingIsa = PagingIsa {
         standard_paging: true,
         svrsw60t59b: false,
         nonleaf_reserved: None,
         svnapot: None,
-        svpbmt: None,
+        svpbmt: Some(PagingExtension { platform: true, model: true }),
         svadu: false,
     };
     const FIELDS: [(&str, u32, u32); 13] = [
@@ -161,6 +161,10 @@ pub fn extract(sample: &Sample, identity: &ClassIdentity) -> Feature {
     ];
     let mut feature = Feature { identity: identity.clone(), buckets: BTreeSet::new(), potential: 0, mismatch: None };
     let pre = &sample.pre_registers;
+    let menvcfg = match pre.get("menvcfg") {
+        Some(menvcfg) => bits(&menvcfg["struct"]["bits"], 64).expect("menvcfg 必须为具体 64 位值"),
+        None => 0,
+    };
     let instruction = instruction(sample).unwrap();
     let va = instruction.effective_address(pre).unwrap();
     let satp = bits(&pre["satp"], 64).unwrap();
@@ -230,7 +234,7 @@ pub fn extract(sample: &Sample, identity: &ClassIdentity) -> Feature {
             Err(error) => panic!("无法读取 {level} 级 PTE：{error}"),
         };
         let pte = RiscvPte { bits: value };
-        let (invalid, nonleaf) = ISA.pte_kind(&pte, level, 0);
+        let (invalid, nonleaf) = ISA.pte_kind(&pte, level, menvcfg);
         let ppn = pte_ppn(&pte);
         entries.push((level, table, value, ppn));
         if invalid || !nonleaf {

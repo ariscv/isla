@@ -156,6 +156,133 @@ fn pmp_setup_is_after_initialization_and_clears_both_cfg_groups_before_checks() 
 }
 
 #[test]
+fn trap_handler_only_saves_load_rd_for_expected_load_exceptions() {
+    let (mut sample, mut platform, _) = load("sv39-load-1");
+    let fields = &mut sample.pre_registers.get_mut("$instruction").unwrap()["value"]["struct"];
+    fields["tuple#%bv12_%bv5_%bv5_%bool_%i642"] = json!({"bits":"00101"});
+    sample.post_registers.insert("x5".into(), sample.post_registers["x2"].clone());
+    platform.isla["scenario"].as_object_mut().unwrap().remove("instructions");
+
+    let successful = generate(&sample, &platform, EntryMode::S).unwrap();
+    let successful_trap = &successful.assembly[successful.assembly.find("trap_handler:\n").unwrap()..];
+    assert!(!successful_trap.starts_with("trap_handler:\n    mv x31, x5\n"));
+    assert!(successful.assembly.contains(&format!(
+        "payload_ins:\n    .4byte {:#010x}\n    mv x31, x5\ns_return:\n    ecall",
+        successful.instruction.word
+    )));
+
+    sample.result = json!({"ctor":"Memory_Exception","value":{"struct":{
+        "tuple#%bv64_%union zExceptionType0":json!({"bits":format!("{:064b}", successful.instruction.effective_address(&sample.pre_registers).unwrap())}),
+        "tuple#%bv64_%union zExceptionType1":{"ctor":"E_Load_Page_Fault","value":{"unit":true}}
+    }}});
+    sample.post_registers.insert("x5".into(), sample.pre_registers["x5"].clone());
+    let exceptional = generate(&sample, &platform, EntryMode::S).unwrap();
+    let exceptional_trap = &exceptional.assembly[exceptional.assembly.find("trap_handler:\n").unwrap()..];
+    assert!(exceptional_trap.starts_with("trap_handler:\n    mv x31, x5\n    li t0, 0x0\n"));
+}
+
+#[test]
+fn machine_mode_sv39_load_uses_physical_address_without_ptes() {
+    use isla_lib::executor::samples::MemoryCell;
+
+    const PA: u64 = 0x8240_0000;
+    const VALUE: u64 = 0x8877_6655_4433_2211;
+    let (mut sample, mut platform) = load_with_leaf_mapping(PA, 0, 0x43, None);
+    sample.pre_registers.insert("cur_privilege".into(), json!({"enum":"Machine"}));
+    sample.pre_registers.insert("x1".into(), json!({"bits":format!("{:064b}", PA)}));
+    sample.post_registers.insert("x1".into(), json!({"bits":format!("{:064b}", PA)}));
+    sample.post_registers.insert("x2".into(), json!({"bits":format!("{:064b}", VALUE)}));
+    platform.isla["scenario"].as_object_mut().unwrap().remove("privilege_domain");
+    platform.isla["scenario"]["va"] = json!(PA);
+    platform.isla["scenario"]["satp_modes"] = json!([8]);
+    for memory in [&mut sample.pre_memory, &mut sample.post_memory] {
+        memory.clear();
+        memory.extend(VALUE.to_le_bytes().into_iter().enumerate().map(|(offset, value)| MemoryCell {
+            address: PA + offset as u64,
+            value: Some(value),
+            bytes: 1,
+        }));
+    }
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert!(generated.pte_addresses.is_empty());
+    assert_eq!(generated.expected.rd, Some(VALUE));
+}
+
+#[test]
+fn bare_narrow_load_fills_its_word_and_empty_successful_store_is_rejected() {
+    use isla_lib::executor::samples::MemoryCell;
+
+    const PA: u64 = 0x8240_0000;
+    let (mut load, mut platform) = load_with_leaf_mapping(PA, 0, 0x43, None);
+    load.pre_registers.insert("satp".into(), json!({"bits":format!("{:064b}", 0)}));
+    load.pre_registers.insert("x1".into(), json!({"bits":format!("{:064b}", PA)}));
+    load.post_registers.insert("x1".into(), json!({"bits":format!("{:064b}", PA)}));
+    load.post_registers.insert("x2".into(), json!({"bits":format!("{:064b}", 0x44u64)}));
+    platform.isla["scenario"].as_object_mut().unwrap().remove("satp_modes");
+    platform.isla["scenario"]["va"] = json!(PA);
+    set_scalar_instruction(&mut load, Access::Load, 1, false);
+    platform.isla["scenario"]["instructions"] = json!([sample::instruction(&load).unwrap().word]);
+    for memory in [&mut load.pre_memory, &mut load.post_memory] {
+        memory.clear();
+        memory.push(MemoryCell { address: PA, value: Some(0x44), bytes: 1 });
+    }
+    let generated = generate(&load, &platform, EntryMode::Mprv).unwrap();
+    assert!(generated.pte_addresses.is_empty());
+    assert!(generated.writes.iter().any(|word| word.address == PA && word.value & 0xff == 0x44));
+
+    let mut store = load;
+    set_scalar_instruction(&mut store, Access::Store, 8, false);
+    store.pre_memory.clear();
+    store.post_memory.clear();
+    store.pre_registers.insert("x2".into(), json!({"bits":format!("{:064b}", 0xdead_beefu64)}));
+    platform.isla["scenario"]["instructions"] = json!([sample::instruction(&store).unwrap().word]);
+    assert!(generate(&store, &platform, EntryMode::Mprv).unwrap_err().contains("目标访存字节足迹不完整"));
+}
+
+#[test]
+fn bare_machine_and_unconstrained_scenarios_generate_replayable_loads() {
+    let (mut bare, mut bare_platform) = load_with_leaf_mapping(0x8240_0000, 0, 0x43, None);
+    bare.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 0x8240_0000u64)}));
+    bare.post_registers.insert("x1".into(), json!({"bits": format!("{:064b}", 0x8240_0000u64)}));
+    bare.pre_registers.insert("satp".into(), json!({"bits": format!("{:064b}", 0)}));
+    bare_platform.isla["scenario"].as_object_mut().unwrap().remove("va");
+    bare_platform.isla["scenario"].as_object_mut().unwrap().remove("satp_modes");
+    let generated = generate(&bare, &bare_platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.satp >> 60, 0);
+    assert!(generated.pte_addresses.is_empty());
+
+    let (mut machine, mut machine_platform, _) = load("sv39-load-0");
+    machine.pre_registers.insert("cur_privilege".into(), json!({"enum":"Machine"}));
+    machine_platform.isla["scenario"].as_object_mut().unwrap().remove("privilege_domain");
+    assert!(generate(&machine, &machine_platform, EntryMode::Mprv).unwrap_err().contains("不在两侧共同 RAM 区域"));
+
+    let (sample, mut unconstrained_platform, _) = load("sv39-load-0");
+    unconstrained_platform.isla.as_object_mut().unwrap().remove("scenario");
+    assert!(generate(&sample, &unconstrained_platform, EntryMode::Mprv).is_ok());
+}
+
+#[test]
+fn access_fault_without_memory_writes_generates_an_empty_initialization_table() {
+    let (mut sample, platform, _) = load("sv39-load-2");
+    clear_pmp(&mut sample);
+    sample.pre_memory.clear();
+    sample.post_memory.clear();
+    let va = sample::instruction(&sample).unwrap().effective_address(&sample.pre_registers).unwrap();
+    sample.result = json!({"ctor":"Memory_Exception","value":{"struct":{
+        "tuple#%bv64_%union zExceptionType0":{"bits":format!("{va:064b}")},
+        "tuple#%bv64_%union zExceptionType1":{"ctor":"E_Load_Access_Fault","value":{"unit":true}}
+    }}});
+    sample.post_registers.insert("x2".into(), sample.pre_registers["x2"].clone());
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert!(generated.writes.is_empty());
+    assert!(generated
+        .assembly
+        .contains("initial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n"));
+}
+
+#[test]
 fn s_fetch_rejects_unmatched_and_page_table_read_without_pmp_permissions() {
     let (mut sample, platform, _) = load("sv39-load-1");
     clear_pmp(&mut sample);
@@ -367,7 +494,9 @@ fn memory_initialization_uses_one_table_loop_for_high_and_low_addresses() {
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
     assert!(generated.writes.iter().any(|word| word.address == 0x501e4000000));
     assert!(!generated.linker.contains(".sample"));
-    assert!(generated.assembly.contains("initial_memory_loop:\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\n"));
+    assert!(generated.assembly.contains(
+        "initial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n"
+    ));
     let table =
         generated.assembly.split("initial_memory:\n").nth(1).unwrap().split("initial_memory_end:").next().unwrap();
     let table: Vec<u64> = table

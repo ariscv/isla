@@ -110,6 +110,18 @@ impl Platform {
         (address.saturating_add(8) <= self.harness.reserved[0] || address >= self.harness.reserved[1])
             && self.contains("ram", address)
     }
+
+    fn ram_range(&self, address: u64, bytes: u64) -> bool {
+        let Some(end) = address.checked_add(bytes) else {
+            return false;
+        };
+        (end <= self.harness.reserved[0] || address >= self.harness.reserved[1])
+            && self.regions.iter().any(|region| {
+                region.kind == "ram"
+                    && region.base <= address
+                    && u128::from(end) <= u128::from(region.base) + u128::from(region.size)
+            })
+    }
 }
 
 fn pmp_entries(pre: &BTreeMap<String, Value>, platform: &Platform) -> Result<Vec<PmpEntry>, String> {
@@ -276,6 +288,25 @@ pub(in crate::isarch::fuzz) fn read_word(memory: &BTreeMap<u64, Option<u8>>, add
             .ok_or_else(|| format!("缺少已知的内存字节：{:#x}", address + offset as u64))?;
     }
     Ok(u64::from_le_bytes(bytes))
+}
+
+fn fill_access_slots(
+    filled: &mut BTreeMap<u64, Option<u8>>,
+    expected_memory: &mut BTreeMap<u64, Option<u8>>,
+    address: u64,
+    width: u64,
+) -> Result<(), String> {
+    let end = address.checked_add(width).ok_or("目标访存地址范围溢出")?;
+    for slot in ((address & !7)..end).step_by(8) {
+        for offset in 0..8 {
+            let byte_address = slot + offset;
+            if !(address..end).contains(&byte_address) {
+                filled.entry(byte_address).or_insert(Some(0x5a));
+                expected_memory.entry(byte_address).or_insert(Some(0x5a));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn access_details(access: Access, width: u64, unsigned: bool) -> Result<(u32, &'static str), String> {
@@ -470,19 +501,24 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     }
     let satp = bits(pre.get("satp").ok_or("缺少 satp")?, 64)?;
     let levels = match satp >> 60 {
+        0 => 0,
         8 => 3,
         9 => 4,
-        _ => return Err("仅支持 Sv39/Sv48".into()),
+        _ => return Err("仅支持 Bare/Sv39/Sv48".into()),
     };
     let status = bits(&pre.get("mstatus").ok_or("缺少 mstatus")?["struct"]["bits"], 64)?;
     let privilege = pre.get("cur_privilege").ok_or("缺少当前特权级")?["enum"].as_str().ok_or("特权级必须为枚举")?;
     let privilege_bits = match privilege {
         "User" => 0,
         "Supervisor" => 1,
-        _ => return Err("仅支持 U/S 前态".into()),
+        "Machine" => 3,
+        _ => return Err("仅支持 U/S/M 前态".into()),
     };
     if mode == EntryMode::S && privilege != "Supervisor" {
         return Err("真 S 态入口要求 Supervisor 前态".into());
+    }
+    if mode == EntryMode::S && levels == 0 {
+        return Err("真 S 态入口不支持 Bare 分页模式".into());
     }
     let menvcfg = bits(&pre.get("menvcfg").ok_or("缺少 menvcfg")?["struct"]["bits"], 64)?;
     if status & (1 << 17) != 0 {
@@ -539,15 +575,19 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     if tlb.iter().any(|entry| *entry != serde_json::json!({"ctor":"None<RTLB_Entry>","value":{"unit":true}})) {
         return Err("要求空 TLB".into());
     }
-    let scenario = platform.isla.get("scenario").ok_or("平台缺少场景约束")?;
+    let scenario = match platform.isla.get("scenario") {
+        Some(scenario) if scenario.is_object() => scenario,
+        Some(_) => return Err("平台场景约束必须为对象".into()),
+        None => &Value::Null,
+    };
     if let Some(allowed) = scenario.get("privilege_domain") {
         if !allowed.as_array().ok_or("privilege_domain 必须为数组")?.contains(&Value::String(privilege.into())) {
             return Err("特权级不满足场景约束".into());
         }
-    } else if privilege
-        != scenario.get("privilege").map_or("Supervisor", |v| v.as_str().expect("平台特权级必须为字符串"))
-    {
-        return Err("特权级不满足场景约束".into());
+    } else if let Some(required) = scenario.get("privilege") {
+        if privilege != required.as_str().expect("平台特权级必须为字符串") {
+            return Err("特权级不满足场景约束".into());
+        }
     }
     for constraints in [&platform.csr_init, scenario] {
         if let Some(mask) = constraints.get("mstatus_mask") {
@@ -674,9 +714,35 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     let mut expected_memory = post;
     let mut pte_addresses = Vec::new();
     let mut pte_levels = Vec::new();
+    let physical_access = levels == 0 || privilege == "Machine";
+    if physical_access && cause == 0 {
+        let permission = match instruction.access {
+            Access::Load => 1,
+            Access::Store => 2,
+        };
+        if privilege != "Machine"
+            && !pmp_allows_s_access(&pmp_entries, platform.pmp.grain, va, instruction.width, permission)
+        {
+            return Err("Bare 模式目标访存不被 PMP 允许".into());
+        }
+        let access_end = va.checked_add(instruction.width).ok_or("目标访存地址范围溢出")?;
+        if !platform.ram_range(va, instruction.width) {
+            return Err(GenerateError::OutsideCommonRam(va));
+        }
+        if (va..access_end).any(|address| !memory.contains_key(&address)) {
+            return Err("成功物理访存的目标访存字节足迹不完整".into());
+        }
+        fill_access_slots(&mut filled, &mut expected_memory, va, instruction.width)?;
+    }
     let va_bits = 12 + 9 * levels;
     let root = (satp & ((1 << 44) - 1)) << 12;
-    let page_vas = if crosses_page { vec![va, second_page_va] } else { vec![va] };
+    let page_vas = if physical_access {
+        vec![]
+    } else if crosses_page {
+        vec![va, second_page_va]
+    } else {
+        vec![va]
+    };
     for (page_index, path_va) in page_vas.into_iter().enumerate() {
         if !is_canonical(path_va, va_bits) {
             if cause != 0 && expected.tval == path_va {
@@ -741,16 +807,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
                     return Err(GenerateError::OutsideCommonRam(pa));
                 }
                 if cause == 0 {
-                    let access_end = pa + access_bytes;
-                    for slot in ((pa & !7)..access_end).step_by(8) {
-                        for offset in 0..8 {
-                            let byte_address = slot + offset;
-                            if !(pa..access_end).contains(&byte_address) {
-                                filled.entry(byte_address).or_insert(Some(0x5a));
-                                expected_memory.entry(byte_address).or_insert(Some(0x5a));
-                            }
-                        }
-                    }
+                    fill_access_slots(&mut filled, &mut expected_memory, pa, access_bytes)?;
                 }
             }
             if invalid || !nonleaf || level == 0 {
@@ -827,15 +884,12 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         }
         writes.sort_by_key(|word| word.address);
     }
-    if writes.is_empty() {
-        return Err("样本没有可检查的内存".into());
-    }
     if mode == EntryMode::S && !pmp_allows_s_instruction_fetch(&pmp_entries, platform.pmp.grain, code_start, code_end) {
         return Err("S 态取指代码窗口未被 PMP 允许执行".into());
     }
     let status = (status & !((3 << 11) | (1 << 3) | (1 << 17)))
         | (privilege_bits << 11)
-        | if mode == EntryMode::Mprv { 1 << 17 } else { 0 };
+        | if mode == EntryMode::Mprv && privilege != "Machine" { 1 << 17 } else { 0 };
     Ok(Generated {
         registers,
         satp,
