@@ -332,6 +332,7 @@ mod tactic;
 pub use tactic::Tactic;
 mod dedup;
 mod deferred_assertions;
+pub(crate) mod memory_reclaim;
 pub(crate) use deferred_assertions::DeferredArmAssertions;
 #[cfg(test)]
 pub(crate) use deferred_assertions::{reset_test_mandatory_query_count, test_mandatory_query_count};
@@ -1275,6 +1276,15 @@ pub use crate::config::path_merge::SolverOptions;
 
 static SOLVER_OPTIONS: OnceLock<SolverOptions> = OnceLock::new();
 
+impl SolverOptions {
+    pub(crate) fn current() -> Self {
+        let options = SOLVER_OPTIONS.get().copied().unwrap_or_default();
+        #[cfg(test)]
+        let options = test_queries::solver_options().unwrap_or(options);
+        options
+    }
+}
+
 /// CLI 在启动 worker 前设置；单测通过 Config 独立设置，避免全局交叉影响。
 pub fn configure_solver_options(options: SolverOptions) {
     assert_eq!(*SOLVER_OPTIONS.get_or_init(|| options), options, "求解选项不能在运行中改变");
@@ -1304,9 +1314,7 @@ unsafe fn z3_global_bool(name: &CStr) -> bool {
 
 impl Config {
     pub fn new() -> Self {
-        let solver_options = SOLVER_OPTIONS.get().copied().unwrap_or_default();
-        #[cfg(test)]
-        let solver_options = test_queries::solver_options().unwrap_or(solver_options);
+        let solver_options = SolverOptions::current();
         let _lock = Z3_GLOBAL_CONFIG_LOCK.lock().unwrap();
         unsafe {
             Config {
@@ -1394,7 +1402,7 @@ pub struct Context {
 
 #[cfg(test)]
 thread_local! {
-    static TEST_CONTEXT_LIFETIMES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    pub(crate) static TEST_CONTEXT_LIFETIMES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 fn z3_version_supported(version: (c_uint, c_uint, c_uint, c_uint)) -> bool {
@@ -1461,12 +1469,14 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
+        let native_bytes = memory_reclaim::estimated_bytes();
         for (_, enumeration) in self.enum_cache.get_mut().drain() {
             enumeration.dec_refs(self.z3_ctx);
         }
         self.structural_bools.get_mut().clear(self.z3_ctx);
         self.small_simplifications.get_mut().clear(self.z3_ctx);
         unsafe { Z3_del_context(self.z3_ctx) }
+        memory_reclaim::trim_process_heap(self.config.solver_options.memory, native_bytes);
         #[cfg(test)]
         TEST_CONTEXT_LIFETIMES.set((TEST_CONTEXT_LIFETIMES.get().0, TEST_CONTEXT_LIFETIMES.get().1 + 1));
     }
@@ -3439,6 +3449,37 @@ impl SolverSeed {
 }
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
+    pub(crate) fn memory_config(&self) -> crate::config::PathMergeMemoryConfig {
+        self.ctx.config.solver_options.memory
+    }
+
+    pub(crate) fn reclaim_transient_caches_for_sleep(&mut self) {
+        self.region_query = None;
+        self.shadow_witnesses = witness_shadow::Bank::new(self.ctx);
+        self.loop_exit_witness = None;
+        self.range_refutations.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn populate_transient_caches_for_test(&mut self) {
+        self.region_query = Some(query::RegionQuery::empty_for_test(self.ctx));
+        self.shadow_witnesses = witness_shadow::Bank::new(self.ctx);
+        self.shadow_witnesses.remember(self.stashed_model.expect("测试需要已认证的模型"));
+        self.loop_exit_witness = Some(loop_exit::LoopExitWitness::empty_for_test(self.ctx));
+        let ast = Ast::mk_bool(self.ctx, false);
+        self.range_refutations.insert(ast.z3_ast, ast);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transient_caches_for_test(&self) -> (bool, usize, bool, usize) {
+        (
+            self.region_query.is_some(),
+            self.shadow_witnesses.len_for_test(),
+            self.loop_exit_witness.is_some(),
+            self.range_refutations.len(),
+        )
+    }
+
     /// 同线程辅助求解可共享AST管理器；各Solver的断言仍相互独立。
     pub fn context(&self) -> &'ctx Context {
         self.ctx

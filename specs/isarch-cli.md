@@ -17,6 +17,10 @@ isarch [全局选项] <子命令> [子命令参数]
 | `-A/--arch <file>` | 架构 IR 文件路径（必需） |
 | `-C/--config <file>` | ISA 配置文件路径 |
 | `--execution-limits-config <file>` | 显式加载只有 `[execution_limits]` 的独立 TOML，整体替换 `-C` 的同名表。缺省使用主 ISA 配置。 |
+| `--z3-memory-budget <size>` | Z3 进程级内存回收水位，缺省 `0`。 |
+| `--z3-cache-idle-ms <ms>` | 远端臂缓存空闲回收延迟，缺省 `1000` 毫秒。 |
+| `--z3-cache-jobs <n>` | 达到回收条件时，远端臂缓存轮换前处理的臂数，缺省 `128`。 |
+| `--z3-trim-interval-secs <s>` | 进程堆回收的最小间隔，缺省 `60` 秒。 |
 | `-T/--threads <n>` | 工作线程数 |
 | `-R/--register <name>=<value>` | 寄存器初始化 |
 | `-I/--initial <name>=<value>` | 初始状态寄存器 |
@@ -120,6 +124,20 @@ isarch -A <ir> -C <config> solve-state --clause=STORE
 当符号下标引起算子重试拆分时，默认沿用求解模型的候选顺序。跨进程由完整语义判定对齐。
 
 在 `[execution_limits.path_merge]` 中，`arms_as_tasks` 缺省为 `true`。区域 B 臂可使用空闲线程或等候子臂的协助线程；当求解配置支持时，根错误叶认证按空闲名额分摊并按原序交付。设为 `false` 可关闭这两项派发。循环切片沿用独立的调度条件。所有区域执行线程共用 `-T` 上限，`region_progress` 继续统计实际步数和回边。
+
+`-T` 限制同时使用的活跃名额。等待子臂的线程阻塞后会让出名额，恢复请求优先于新普通任务。待办优先由空闲常驻线程接手，常驻线程全在执行栈内时用短命替补线程推进。替补在待办清空或达到 Z3 内存水位时退出。`-T 1` 在本线程推进区域臂。
+
+Z3 内存参数按 CLI、`--execution-limits-config`、`-C`、缺省值的次序生效：
+
+```toml
+[execution_limits.path_merge.memory]
+budget_mb = 0
+cache_idle_ms = 1000
+cache_jobs = 128
+trim_interval_secs = 60
+```
+
+`--z3-memory-budget` 接受单位为 MiB 的整数，或带二进制单位 `K/M/G/T` 后缀的整数。后缀不区分大小写，KiB 向上取整到 MiB。`32G` 等于 `32768M`。低于正水位时，常驻线程保留远端臂回放缓存。达到水位时，空闲线程可丢弃缓存，热缓存按臂数轮换，等待中的父线程可丢弃可重建的求解缓存。`cache_idle_ms=0` 表示立即回收空闲缓存，`cache_jobs=0` 表示达到回收条件时每臂轮换。水位为零时，按空闲时长和臂数回收远端臂缓存，进程堆回收门槛为 8 GiB。Linux glibc 上进程堆回收共用同一节流间隔，`trim_interval_secs=0` 表示不限制间隔。
 
 ## 慢 SMT 查询导出
 

@@ -1,18 +1,25 @@
-//! 普通任务与远端臂共用固定执行线程及原有的全局名额。
+//! 普通任务与远端臂共用全局名额，常驻线程按需由短命线程补位。
 use super::*;
-use crate::smt::ArmReplay;
+use crate::config::PathMergeMemoryConfig;
+use crate::smt::{memory_reclaim, ArmReplay};
 use region_merge::parallel_arms::{arm_context, execute_job};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-
-// 退还名额后只短暂保留入口。繁忙的线程也定期重建 Context，释放 Z3 的原生表和作用域。
-const CACHE_IDLE: Duration = Duration::from_secs(1);
-const CACHE_JOBS: usize = 128;
 
 pub(super) struct WorkerArm<'ir, 'task, B: BV> {
     pub work: region_arm::QueuedArm<'ir, B>,
     pub state: &'task TaskState<B>,
     pub stop: Option<&'task StopConditions>,
     pub queue: Arc<region_arm::ArmQueue<'ir, B>>,
+}
+
+struct FinishGuard<'ir, B: BV> {
+    cell: Arc<region_arm::ArmCell<'ir, B>>,
+}
+
+impl<B: BV> Drop for FinishGuard<'_, B> {
+    fn drop(&mut self) {
+        self.cell.worker_finished();
+    }
 }
 
 pub(super) enum WorkerJob<'ir, 'task, B: BV> {
@@ -56,6 +63,10 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
     pub(super) fn push(&self, job: WorkerJob<'ir, 'task, B>) {
         let mut state = self.inner.lock().unwrap();
         assert!(!state.closed, "执行线程池关闭后不得派发任务");
+        if matches!(job, WorkerJob::Task(_)) && !state.pending_arms.is_empty() {
+            state.pending_tasks.push_back(job);
+            return;
+        }
         let chosen = state
             .places
             .iter()
@@ -86,7 +97,24 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
         }
     }
 
-    fn advertise(&self, tid: usize, affinity: Option<(TaskId, Checkpoint<B>)>) {
+    pub(super) fn take_pending_for_spare(&self) -> Option<WorkerJob<'ir, 'task, B>> {
+        let mut state = self.inner.lock().unwrap();
+        assert!(!state.closed, "执行线程池关闭后不得派发替补线程");
+        if state.places.iter().any(|place| place.idle) {
+            return None;
+        }
+        state.pending_arms.pop_front().or_else(|| state.pending_tasks.pop_front())
+    }
+
+    pub(super) fn cancel_failed_starts(failed: Vec<WorkerArm<'ir, 'task, B>>) {
+        for arm in failed {
+            let finish = FinishGuard { cell: arm.work.cell };
+            finish.cell.cancel(arm.work.failure);
+            arm.queue.wake();
+        }
+    }
+
+    pub(super) fn advertise(&self, tid: usize, affinity: Option<(TaskId, Checkpoint<B>)>) {
         let mut state = self.inner.lock().unwrap();
         let worker = &mut state.places[tid];
         assert!(!worker.idle && worker.assigned.is_none());
@@ -94,7 +122,25 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
         worker.idle = true;
     }
 
+    pub(super) fn wake_idle_caches(&self) {
+        let state = self.inner.lock().unwrap();
+        for (index, worker) in state.places.iter().enumerate() {
+            if worker.idle && worker.affinity.is_some() {
+                self.ready[index].notify_one();
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn take(&self, tid: usize, cached: bool) -> Option<WorkerJob<'ir, 'task, B>> {
+        self.take_with_cache(tid, cached.then(PathMergeMemoryConfig::default))
+    }
+
+    pub(super) fn take_with_cache(
+        &self,
+        tid: usize,
+        cache: Option<PathMergeMemoryConfig>,
+    ) -> Option<WorkerJob<'ir, 'task, B>> {
         let ready = &self.ready[tid];
         let no_work = |state: &mut WorkerSlots<'ir, 'task, B>| {
             !state.closed
@@ -102,17 +148,33 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
                 && state.pending_tasks.is_empty()
                 && state.places[tid].assigned.is_none()
         };
-        let state = self.inner.lock().unwrap();
-        let mut state = if cached {
-            let (mut state, wait) = ready.wait_timeout_while(state, CACHE_IDLE, no_work).unwrap();
-            if wait.timed_out() && no_work(&mut state) {
-                state.places[tid].affinity = None;
-                return None;
+        let mut state = self.inner.lock().unwrap();
+        if let Some(cache) = cache.filter(|_| no_work(&mut state)) {
+            if let Some(timeout) = cache.idle_cache_timeout(memory_reclaim::estimated_bytes()) {
+                let wait;
+                (state, wait) = ready.wait_timeout_while(state, timeout, no_work).unwrap();
+                if wait.timed_out()
+                    && no_work(&mut state)
+                    && (cache.budget_mb == 0 || cache.under_pressure(memory_reclaim::estimated_bytes()))
+                {
+                    state.places[tid].affinity = None;
+                    return None;
+                }
             }
-            state
-        } else {
-            ready.wait_while(state, no_work).unwrap()
-        };
+            if no_work(&mut state) {
+                state = ready
+                    .wait_while(state, |state| {
+                        no_work(state) && !cache.under_pressure(memory_reclaim::estimated_bytes())
+                    })
+                    .unwrap();
+                if !state.closed && (no_work(&mut state) || cache.under_pressure(memory_reclaim::estimated_bytes())) {
+                    state.places[tid].affinity = None;
+                    return None;
+                }
+            }
+        } else if cache.is_none() {
+            state = ready.wait_while(state, no_work).unwrap();
+        }
         let worker = &mut state.places[tid];
         let affinity = worker.affinity.take();
         let assigned = worker.assigned.take();
@@ -163,71 +225,153 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
 }
 
 impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'collector, B, R> {
+    pub(super) fn spawn_spare<'scope, 'env>(
+        self: &Arc<Self>,
+        scope: &'scope thread::Scope<'scope, 'env>,
+        job: WorkerJob<'ir, 'task, B>,
+    ) -> Result<(), WorkerJob<'ir, 'task, B>>
+    where
+        'ir: 'scope,
+        'task: 'scope,
+        'collector: 'scope,
+    {
+        let handoff = Arc::new(Mutex::new(Some(job)));
+        let initial = Arc::clone(&handoff);
+        let runtime = Arc::clone(self);
+        let tid = self.next_tid.fetch_add(1, Ordering::Relaxed);
+        match thread::Builder::new().spawn_scoped(scope, move || {
+            let job = initial.lock().unwrap().take().expect("替补线程必须取得已经预留名额的工作");
+            runtime.run_jobs(scope, tid, false, Some(job));
+        }) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.workers.as_ref().unwrap().record_panic(Err(Box::new(format!("无法启动替补执行线程：{error}"))));
+                Err(handoff.lock().unwrap().take().unwrap())
+            }
+        }
+    }
+
     pub(super) fn worker_loop<'scope, 'env>(self: &Arc<Self>, scope: &'scope thread::Scope<'scope, 'env>, tid: usize)
     where
         'ir: 'scope,
         'task: 'scope,
         'collector: 'scope,
     {
+        let first = self.workers.as_ref().unwrap().take_with_cache(tid, None);
+        self.run_jobs(scope, tid, true, first);
+    }
+
+    fn run_jobs<'scope, 'env>(
+        self: &Arc<Self>,
+        scope: &'scope thread::Scope<'scope, 'env>,
+        tid: usize,
+        resident: bool,
+        mut next: Option<WorkerJob<'ir, 'task, B>>,
+    ) where
+        'ir: 'scope,
+        'task: 'scope,
+        'collector: 'scope,
+    {
         let queue = self.workers.as_ref().unwrap();
-        let mut next = queue.take(tid, false);
-        while let Some(job) = next {
-            let mut arm = match job {
-                WorkerJob::Arm(arm) => arm,
+        while let Some(job) = next.take() {
+            match job {
                 WorkerJob::Task(task) => {
                     let result = catch_unwind(AssertUnwindSafe(|| Arc::clone(self).execute_task(scope, tid, task)));
-                    queue.record_panic(result);
-                    queue.advertise(tid, None);
-                    self.on_task_finished(scope);
-                    next = queue.take(tid, false);
-                    continue;
-                }
-            };
-            next = {
-                let options = arm.work.job.options;
-                let ctx = arm_context(options);
-                let mut replay = ArmReplay::new(&ctx);
-                let mut leased_jobs = 0;
-                loop {
-                    let task = arm.work.job.task;
-                    let checkpoint = arm.work.job.checkpoint.clone();
-                    let cell = Arc::clone(&arm.work.cell);
-                    let sink = MultiForkSink {
-                        runtime: Arc::clone(self),
-                        arms: Some(arm.queue),
-                        state: arm.state,
-                        stop: arm.stop,
-                        scope,
-                    };
-                    let result = catch_unwind(AssertUnwindSafe(|| {
-                        execute_job(
-                            arm.work,
-                            &mut replay,
-                            tid,
-                            sink.arm_scheduler(),
-                            arm.state,
-                            arm.stop,
-                            self.shared_state,
-                        );
-                    }));
                     let failed = queue.record_panic(result);
-                    leased_jobs += 1;
-                    let recycle = leased_jobs == CACHE_JOBS;
-                    queue.advertise(tid, (!failed && !recycle).then_some((task, checkpoint)));
-                    self.active_threads.fetch_sub(1, Ordering::AcqRel);
-                    self.try_refill_threads(scope);
-                    cell.worker_finished();
-                    if failed || recycle {
-                        break None;
+                    if resident {
+                        queue.advertise(tid, None);
                     }
-                    match queue.take(tid, true) {
-                        Some(WorkerJob::Arm(job)) if job.work.job.options == options => arm = job,
-                        other => break other,
+                    let memory = crate::smt::SolverOptions::current().memory;
+                    let pressure = memory.budget_mb != 0 && memory.under_pressure(memory_reclaim::estimated_bytes());
+                    if pressure {
+                        queue.wake_idle_caches();
+                    }
+                    let reuse = !resident && !failed && !pressure;
+                    next = self.finish_job(scope, true, reuse);
+                }
+                WorkerJob::Arm(arm) => {
+                    let options = arm.work.job.options;
+                    let memory = options.0.memory;
+                    // 保留未开工的工作，原生上下文创建失败时也能撤销登记。
+                    next = Some(WorkerJob::Arm(arm));
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        let ctx = arm_context(options);
+                        let mut replay = ArmReplay::new(&ctx);
+                        let mut leased_jobs = 0;
+                        loop {
+                            let Some(WorkerJob::Arm(arm)) = next.take() else { unreachable!() };
+                            let finish = FinishGuard { cell: Arc::clone(&arm.work.cell) };
+                            let failure = arm.work.failure.clone();
+                            let task = arm.work.job.task;
+                            let checkpoint = arm.work.job.checkpoint.clone();
+                            let sink = MultiForkSink {
+                                runtime: Arc::clone(self),
+                                arms: Some(arm.queue),
+                                state: arm.state,
+                                stop: arm.stop,
+                                scope,
+                            };
+                            let result = catch_unwind(AssertUnwindSafe(|| {
+                                execute_job(
+                                    arm.work,
+                                    &mut replay,
+                                    tid,
+                                    sink.arm_scheduler(),
+                                    arm.state,
+                                    arm.stop,
+                                    self.shared_state,
+                                );
+                            }));
+                            let failed = queue.record_panic(result);
+                            if failed {
+                                finish.cell.cancel(failure);
+                                sink.arms.as_ref().unwrap().wake();
+                            }
+                            leased_jobs += 1;
+                            let bytes = memory_reclaim::estimated_bytes();
+                            let pressure = memory.under_pressure(bytes);
+                            let recycle = memory.recycle_worker(bytes, leased_jobs);
+                            if pressure {
+                                queue.wake_idle_caches();
+                            }
+                            if resident {
+                                queue.advertise(tid, (!failed && !recycle).then_some((task, checkpoint)));
+                            }
+                            let reuse = !resident && !failed && !pressure && !recycle;
+                            next = self.finish_job(scope, false, reuse);
+                            #[cfg(test)]
+                            region_arm::observe(arm.state, "before_worker_finished").expect("收尾观察点不可失败");
+                            drop(finish);
+                            if resident && !failed && !recycle {
+                                next = queue.take_with_cache(tid, Some(memory));
+                            }
+                            if !matches!(&next, Some(WorkerJob::Arm(arm)) if arm.work.job.options == options) {
+                                break;
+                            }
+                        }
+                    }));
+                    if queue.record_panic(result) {
+                        match next.take() {
+                            Some(WorkerJob::Arm(arm)) => {
+                                WorkerQueue::cancel_failed_starts(vec![arm]);
+                                if resident {
+                                    queue.advertise(tid, None);
+                                }
+                                self.release_thread(scope);
+                            }
+                            Some(WorkerJob::Task(_)) => {
+                                if resident {
+                                    queue.advertise(tid, None);
+                                }
+                                self.finish_job(scope, true, false);
+                            }
+                            None => (),
+                        }
                     }
                 }
-            };
-            if next.is_none() {
-                next = queue.take(tid, false);
+            }
+            if resident && next.is_none() {
+                next = queue.take_with_cache(tid, None);
             }
         }
     }

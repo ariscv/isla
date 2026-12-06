@@ -196,6 +196,31 @@ fn cli_sites(_: &str, text: &str) -> Result<Vec<String>, String> {
     Ok(if text.is_empty() { Vec::new() } else { text.split(',').map(str::to_owned).collect() })
 }
 
+fn cli_nonnegative<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, String> {
+    if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        if let Ok(value) = text.parse() {
+            return Ok(value);
+        }
+    }
+    Err(format!("--{flag} 必须是范围内的非负整数"))
+}
+
+fn cli_memory_budget(flag: &str, text: &str) -> Result<u64, String> {
+    let error = || format!("--{flag} 必须是范围内的非负整数，可带 K/M/G/T 后缀（如 32G）");
+    let (digits, unit) = match text.as_bytes().last().map(u8::to_ascii_uppercase) {
+        Some(unit @ (b'K' | b'M' | b'G' | b'T')) => (&text[..text.len() - 1], unit),
+        _ => (text, b'M'),
+    };
+    let magnitude: u64 = cli_nonnegative(flag, digits).map_err(|_| error())?;
+    match unit {
+        b'K' => Ok(magnitude.div_ceil(1024)),
+        b'M' => Ok(magnitude),
+        b'G' => magnitude.checked_mul(1024).ok_or_else(error),
+        b'T' => magnitude.checked_mul(1024 * 1024).ok_or_else(error),
+        _ => unreachable!(),
+    }
+}
+
 define_path_merge_fields! {
     SolverConfig at (solver) {
         config {
@@ -277,6 +302,23 @@ define_path_merge_fields! {
         shared {}
     }
 
+    #[derive(Copy)]
+    PathMergeMemoryConfig at (path_merge.memory) {
+        config {
+            budget_mb: u64 = 0, "主动回收的 Z3 内存目标，单位 MiB，0 关闭主动压降"
+                => value("z3-memory-budget", "size", None, cli_memory_budget);
+            cache_idle_ms: u64 = 1000, "远端臂缓存的空闲回收阈值，单位毫秒"
+                => value("z3-cache-idle-ms", "ms", None, cli_nonnegative);
+            cache_jobs: usize = 128, "远端臂缓存的回收轮换阈值，单位为臂数，0 表示每臂轮换"
+                => value("z3-cache-jobs", "n", None, cli_nonnegative);
+            trim_interval_secs: u64 = 60, "进程堆回收最小间隔，单位秒"
+                => value("z3-trim-interval-secs", "s", None, cli_nonnegative);
+        }
+        region {}
+        solver {}
+        shared {}
+    }
+
     PathMergeConfig at (path_merge) {
         config {
             solver: PathMergeSolverConfig = Default::default(), "路径合并求解参数。";
@@ -339,6 +381,7 @@ define_path_merge_fields! {
                 => boolean("width-closed-continuation", "true");
         }
         solver {
+            memory: PathMergeMemoryConfig = Default::default(), "Z3 内存水位和回收参数。";
             finite_domain_enumeration: bool = true, "需要具体值时按精确有限域枚举。缺省开启"
                 => boolean("finite-domain-enumeration");
             finite_domain_ground_eval: bool = true, "使用 Isla 求值检查全为具体值的有限域候选。缺省开启。";

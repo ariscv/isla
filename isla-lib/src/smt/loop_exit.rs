@@ -15,6 +15,13 @@ pub(super) struct LoopExitWitness<'ctx> {
     bindings: Vec<(Ast<'ctx>, Ast<'ctx>)>,
 }
 
+#[cfg(test)]
+impl<'ctx> LoopExitWitness<'ctx> {
+    pub(super) fn empty_for_test(ctx: &'ctx Context) -> Self {
+        Self { guard: Ast::mk_bool(ctx, true), reduced: Ast::mk_bool(ctx, true), bindings: Vec::new() }
+    }
+}
+
 impl<'ctx, B: BV> Solver<'ctx, B> {
     pub(super) fn check_feasibility_query(
         &self,
