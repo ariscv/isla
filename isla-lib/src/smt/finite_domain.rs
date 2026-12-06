@@ -713,10 +713,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 if *candidate.excluded.get_or_insert_with(|| prefix.excludes_branch_candidate(self, &anchor, &value)) {
                     continue;
                 }
-                let truth = if *independent.get_or_insert_with(|| {
-                    let mut dependencies = rewrites::InputDependencies::new(std::iter::once((0, anchor.z3_ast)));
-                    dependencies.mask(predicate.z3_ast, self.ctx.z3_ctx) == Some(0)
-                }) {
+                let truth = if *independent
+                    .get_or_insert_with(|| projection::may_contain_anchor(&predicate, &anchor) == Some(false))
+                {
                     *independent_truth.get_or_insert_with(|| predicate.clone().structural_bool())
                 } else {
                     predicate.substitute(&anchor, &value)?.structural_bool()
