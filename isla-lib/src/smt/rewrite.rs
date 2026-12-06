@@ -75,6 +75,7 @@ extern "C" {
     pub(super) fn decl_kind_raw(ctx: Z3_context, decl: Z3_func_decl) -> u32;
     #[link_name = "Z3_get_sort_kind"]
     pub(super) fn sort_kind_raw(ctx: Z3_context, sort: Z3_sort) -> u32;
+    fn Z3_get_numeral_binary_string(ctx: Z3_context, node: Z3_ast) -> *const std::ffi::c_char;
 }
 
 pub(super) unsafe fn application(ctx: Z3_context, node: Z3_ast) -> Option<(Z3_app, u32)> {
@@ -101,49 +102,100 @@ impl<'ctx> Ast<'ctx> {
     pub(super) fn rewrite_args(&self) -> Vec<Self> {
         unsafe {
             let app = Z3_to_app(self.ctx.z3_ctx, self.z3_ast);
-            (0..Z3_get_app_num_args(self.ctx.z3_ctx, app))
-                .map(|i| {
-                    let node = Z3_get_app_arg(self.ctx.z3_ctx, app, i);
-                    Z3_inc_ref(self.ctx.z3_ctx, node);
-                    Ast { ctx: self.ctx, z3_ast: node }
-                })
-                .collect()
+            (0..Z3_get_app_num_args(self.ctx.z3_ctx, app)).map(|i| self.rewrite_child(app, i)).collect()
         }
     }
-    fn rewrite_width(&self) -> u32 {
-        unsafe { Z3_get_bv_sort_size(self.ctx.z3_ctx, Z3_get_sort(self.ctx.z3_ctx, self.z3_ast)) }
+
+    unsafe fn rewrite_child(&self, app: Z3_app, i: u32) -> Self {
+        let z3_ast = Z3_get_app_arg(self.ctx.z3_ctx, app, i);
+        Z3_inc_ref(self.ctx.z3_ctx, z3_ast);
+        Ast { ctx: self.ctx, z3_ast }
     }
 
     /// 返回扩展前的值和符号位，也识别 Z3 化简生成的重复位拼接。
     pub(super) fn sign_extension_parts(&self) -> Option<(Self, Self)> {
-        if self.rewrite_kind(DeclKind::SIGN_EXT) {
-            let base = self.rewrite_args().remove(0);
-            if self.rewrite_width() == base.rewrite_width() {
+        unsafe {
+            let z3 = self.ctx.z3_ctx;
+            let (base, repeated) = sign_extension_base(z3, self.z3_ast)?;
+            let width = bitvector_width(z3, base);
+            if bitvector_width(z3, self.z3_ast) == width {
                 return None;
             }
-            let top = base.rewrite_width() - 1;
-            let mut sign = base.extract(top, top);
-            sign.simplify();
-            return Some((base, sign));
+            let (base, sign) = sign_bit(self.ctx, base, width);
+            repeated.is_none_or(|node| node == sign.z3_ast).then_some((base, sign))
         }
-        if !self.rewrite_kind(DeclKind::CONCAT) {
-            return None;
-        }
-        let mut pending = self.rewrite_args();
-        let mut parts = Vec::new();
-        while let Some(part) = pending.pop() {
-            if part.rewrite_kind(DeclKind::CONCAT) {
-                pending.extend(part.rewrite_args());
-            } else {
-                parts.push(part);
+    }
+}
+
+unsafe fn bitvector_width(z3: Z3_context, node: Z3_ast) -> u32 {
+    Z3_get_bv_sort_size(z3, Z3_get_sort(z3, node))
+}
+
+unsafe fn sign_bit(ctx: &Context, base: Z3_ast, width: u32) -> (Ast<'_>, Ast<'_>) {
+    Z3_inc_ref(ctx.z3_ctx, base);
+    let base = Ast { ctx, z3_ast: base };
+    let mut sign = base.extract(width - 1, width - 1);
+    sign.simplify();
+    (base, sign)
+}
+
+unsafe fn concat_application(z3: Z3_context, node: Z3_ast) -> Option<Z3_app> {
+    let (app, kind) = application(z3, node)?;
+    (kind == DeclKind::CONCAT as u32).then_some(app)
+}
+
+// 把最宽的子树留到循环末尾，递归处理的子树至多为当前位宽的一半。
+unsafe fn repeated_concat_bit(z3: Z3_context, mut node: Z3_ast, bit: Z3_ast) -> bool {
+    while node != bit {
+        let Some(app) = concat_application(z3, node) else { return false };
+        let count = Z3_get_app_num_args(z3, app);
+        let mut largest = Z3_get_app_arg(z3, app, 0);
+        let mut width = bitvector_width(z3, largest);
+        for i in 1..count {
+            let mut next = Z3_get_app_arg(z3, app, i);
+            let next_width = bitvector_width(z3, next);
+            if next_width > width {
+                std::mem::swap(&mut largest, &mut next);
+                width = next_width;
+            }
+            if !repeated_concat_bit(z3, next, bit) {
+                return false;
             }
         }
-        let mut parts = parts.into_iter();
-        let base = parts.next().expect("拼接应有操作数");
-        let top = base.rewrite_width() - 1;
-        let mut sign = base.extract(top, top);
-        sign.simplify();
-        parts.all(|part| part.z3_ast == sign.z3_ast).then_some((base, sign))
+        node = largest;
+    }
+    true
+}
+
+unsafe fn sign_extension_base(z3: Z3_context, node: Z3_ast) -> Option<(Z3_ast, Option<Z3_ast>)> {
+    let (mut app, kind) = application(z3, node)?;
+    if kind == DeclKind::SIGN_EXT as u32 {
+        return Some((Z3_get_app_arg(z3, app, 0), None));
+    }
+    if kind != DeclKind::CONCAT as u32 {
+        return None;
+    }
+
+    // 拼接最左侧的叶子必须是一位，其余高位叶子必须与它相同。
+    let mut prefix = Z3_get_app_arg(z3, app, 0);
+    while let Some(inner) = concat_application(z3, prefix) {
+        prefix = Z3_get_app_arg(z3, inner, 0);
+    }
+    if bitvector_width(z3, prefix) != 1 {
+        return None;
+    }
+    loop {
+        let last = Z3_get_app_num_args(z3, app) - 1;
+        for i in 0..last {
+            if !repeated_concat_bit(z3, Z3_get_app_arg(z3, app, i), prefix) {
+                return None;
+            }
+        }
+        let base = Z3_get_app_arg(z3, app, last);
+        match concat_application(z3, base) {
+            Some(inner) => app = inner,
+            None => return Some((base, Some(prefix))),
+        }
     }
 }
 
@@ -154,62 +206,146 @@ pub(super) fn apply(ast: Ast<'_>, rules: BvRewrite) -> Ast<'_> {
     if !rules.enabled() {
         return ast;
     }
-    let kind = ast.rewrite_decl_kind();
-    if rules.0 & 1 != 0 && kind == Some(DeclKind::EQ as u32) {
-        let args = ast.rewrite_args();
-        let sort = unsafe { Z3_get_sort_kind(ast.ctx.z3_ctx, Z3_get_sort(ast.ctx.z3_ctx, args[0].z3_ast)) };
-        // 只分配有限数据相等判断，避免任意位向量 ITE 比较的交叉乘积。
-        if sort == SortKind::Datatype && (args[0].rewrite_kind(DeclKind::ITE) || args[1].rewrite_kind(DeclKind::ITE)) {
-            let mut memo = HashMap::new();
-            let result = data_equal(&args[0], &args[1], &mut memo);
-            hit(0);
-            return result;
-        }
-    }
-    if rules.0 & 2 != 0 && kind == Some(DeclKind::BNOT as u32) {
-        let inner = ast.rewrite_args().remove(0);
-        if inner.rewrite_kind(DeclKind::BOR) {
-            let terms = inner.rewrite_args();
-            if terms.len() == 2 {
-                for (not, xor) in [(&terms[0], &terms[1]), (&terms[1], &terms[0])] {
-                    if not.rewrite_kind(DeclKind::BNOT) && xor.rewrite_kind(DeclKind::BXOR) {
-                        let a = not.rewrite_args().remove(0);
-                        let xs = xor.rewrite_args();
-                        if xs.len() == 2 {
-                            for i in 0..2 {
-                                if xs[i].z3_ast == a.z3_ast {
-                                    hit(1);
-                                    return a.mk_bvand(&xs[1 - i]);
-                                }
-                            }
-                        }
-                    }
+    let z3 = ast.ctx.z3_ctx;
+    unsafe {
+        let Some((app, kind)) = application(z3, ast.z3_ast) else { return ast };
+        let arg = |i| Z3_get_app_arg(z3, app, i);
+        match kind {
+            k if k == DeclKind::EQ as u32 && rules.0 & 1 != 0 => {
+                let is_ite = |node| application(z3, node).is_some_and(|(_, kind)| kind == DeclKind::ITE as u32);
+                let (left, right) = (arg(0), arg(1));
+                // 只分配有限数据相等判断，避免任意位向量 ITE 比较的交叉乘积。
+                if (is_ite(left) || is_ite(right))
+                    && sort_kind_raw(z3, Z3_get_sort(z3, left)) == SortKind::Datatype as u32
+                {
+                    let a = ast.rewrite_child(app, 0);
+                    let b = ast.rewrite_child(app, 1);
+                    let result = data_equal(&a, &b, &mut HashMap::new());
+                    hit(0);
+                    return result;
                 }
             }
-        }
-    }
-    if rules.0 & 4 != 0 && kind == Some(DeclKind::ULEQ as u32) {
-        let args = ast.rewrite_args();
-        let value = &args[0];
-        let constant = &args[1];
-        if unsafe { is_bitvector_numeral(ast.ctx.z3_ctx, constant.z3_ast) } {
-            if let Some((base, sign)) = value.sign_extension_parts() {
-                let m = base.rewrite_width();
-                let n = value.rewrite_width();
-                // 用任意精度整数核对常量，不引入额外 SMT 查询。
-                let c = unsafe { CStr::from_ptr(Z3_get_numeral_string(ast.ctx.z3_ctx, constant.z3_ast)) };
-                let c = num_bigint::BigUint::parse_bytes(c.to_bytes(), 10).expect("位向量常量应为十进制整数");
-                let one = num_bigint::BigUint::from(1u8);
-                let lower = (&one << (m - 1)) - &one;
-                let top = &one << (n - 1);
-                if lower <= c && c < top {
+            k if k == DeclKind::BNOT as u32 && rules.0 & 2 != 0 => {
+                if let Some((a, b)) = mask_and_operands(z3, arg(0)) {
+                    let z3_ast = Z3_mk_bvand(z3, a, b);
+                    Z3_inc_ref(z3, z3_ast);
+                    hit(1);
+                    return Ast { ctx: ast.ctx, z3_ast };
+                }
+            }
+            k if k == DeclKind::ULEQ as u32 && rules.0 & 4 != 0 => {
+                let (value, constant) = (arg(0), arg(1));
+                if let Some(sign) = sign_bound(ast.ctx, value, constant) {
                     hit(2);
                     return sign.mk_eq(&Ast::mk_bv_u64(ast.ctx, 1, 0));
                 }
             }
+            _ => (),
         }
     }
     ast
+}
+
+unsafe fn mask_and_operands(z3: Z3_context, inner: Z3_ast) -> Option<(Z3_ast, Z3_ast)> {
+    let (app, kind) = application(z3, inner)?;
+    if kind != DeclKind::BOR as u32 || Z3_get_app_num_args(z3, app) != 2 {
+        return None;
+    }
+    let (lhs, rhs) = (Z3_get_app_arg(z3, app, 0), Z3_get_app_arg(z3, app, 1));
+    let ((lhs, lhs_kind), (rhs, rhs_kind)) = (application(z3, lhs)?, application(z3, rhs)?);
+    let (not, xor) = match (lhs_kind, rhs_kind) {
+        (a, b) if a == DeclKind::BNOT as u32 && b == DeclKind::BXOR as u32 => (lhs, rhs),
+        (a, b) if a == DeclKind::BXOR as u32 && b == DeclKind::BNOT as u32 => (rhs, lhs),
+        _ => return None,
+    };
+    if Z3_get_app_num_args(z3, xor) != 2 {
+        return None;
+    }
+    let a = Z3_get_app_arg(z3, not, 0);
+    let (x, y) = (Z3_get_app_arg(z3, xor, 0), Z3_get_app_arg(z3, xor, 1));
+    if x == a {
+        Some((a, y))
+    } else {
+        (y == a).then_some((a, x))
+    }
+}
+
+unsafe fn sign_bound(ctx: &Context, value: Z3_ast, constant: Z3_ast) -> Option<Ast<'_>> {
+    let z3 = ctx.z3_ctx;
+    if !is_bitvector_numeral(z3, constant) {
+        return None;
+    }
+    let (base, repeated) = sign_extension_base(z3, value)?;
+    let (m, n) = (bitvector_width(z3, base), bitvector_width(z3, value));
+    if m == n {
+        return None;
+    }
+    // 区间为 [2^(m-1)-1, 2^(n-1))。宽常量直接比较二进制位，避免分配大整数。
+    let in_range = if n <= 64 {
+        let mut c = 0;
+        assert!(Z3_get_numeral_uint64(z3, constant, &mut c));
+        ((1u64 << (m - 1)) - 1..1u64 << (n - 1)).contains(&c)
+    } else {
+        let bits = CStr::from_ptr(Z3_get_numeral_binary_string(z3, constant)).to_bytes();
+        let len = bits.len() as u32;
+        len < n && (m == 1 || len >= m || (len == m - 1 && bits.iter().all(|&bit| bit == b'1')))
+    };
+    if !in_range {
+        return None;
+    }
+    if let Some(prefix) = repeated {
+        if !matches_concat_sign(ctx, base, m - 1, prefix) {
+            return None;
+        }
+        Z3_inc_ref(z3, prefix);
+        Some(Ast { ctx, z3_ast: prefix })
+    } else {
+        Some(sign_bit(ctx, base, m).1)
+    }
+}
+
+// 原生化简仍决定哪种符号位形态能命中。两次原生调用各自的返回值由 Z3
+// 临时保活，在下次构造节点前完成比较。base 和 prefix 由输入拼接保活。
+unsafe fn matches_concat_sign(ctx: &Context, base: Z3_ast, top: u32, prefix: Z3_ast) -> bool {
+    let z3 = ctx.z3_ctx;
+    let default = SMT_CONFIG.get().is_some_and(|config| config.tactic == Tactic::Default);
+    let params = if default {
+        None
+    } else {
+        // 与 Ast::simplify_native 使用同一组 Z3 参数。
+        let params = Z3_mk_params(z3);
+        Z3_params_inc_ref(z3, params);
+        for name in [PUSH_ITE_BV, BV_LE_EXTRA, BV_SORT_AC] {
+            let symbol = Z3_mk_string_symbol(z3, name.as_ptr().cast());
+            Z3_params_set_bool(z3, params, symbol, true);
+        }
+        Some(params)
+    };
+    let raw = Z3_mk_extract(z3, top, top, base);
+    let raw_matches = raw == prefix;
+    let verified =
+        ctx.has_unbounded_rewriting() && ctx.small_simplifications.borrow().outputs.get(&(raw, default)) == Some(&true);
+    let matches = if verified {
+        raw_matches
+    } else {
+        AST_SIMPLIFY_CALLS.set(AST_SIMPLIFY_CALLS.get() + 1);
+        let _cost_scope =
+            crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Simplify);
+        match z3_timeout::program_call(z3, || match params {
+            Some(params) => Z3_simplify_ex(z3, raw, params),
+            None => Z3_simplify(z3, raw),
+        }) {
+            Some(sign) => {
+                assert!(!sign.is_null(), "Z3 化简未完成：{:?}", ctx.error());
+                sign == prefix
+            }
+            None => raw_matches,
+        }
+    };
+    if let Some(params) = params {
+        Z3_params_dec_ref(z3, params);
+    }
+    matches
 }
 
 fn data_equal<'ctx>(a: &Ast<'ctx>, b: &Ast<'ctx>, memo: &mut HashMap<(Z3_ast, Z3_ast), Ast<'ctx>>) -> Ast<'ctx> {
@@ -231,11 +367,15 @@ fn data_equal<'ctx>(a: &Ast<'ctx>, b: &Ast<'ctx>, memo: &mut HashMap<(Z3_ast, Z3
                 if memo.contains_key(&key) {
                     continue;
                 }
-                let (guard, yes, no) = if left.rewrite_kind(DeclKind::ITE) {
-                    let [guard, yes, no]: [_; 3] = left.rewrite_args().try_into().ok().unwrap();
+                let z3 = left.ctx.z3_ctx;
+                let ite = |node| unsafe {
+                    application(z3, node).and_then(|(app, kind)| (kind == DeclKind::ITE as u32).then_some(app))
+                };
+                let (guard, yes, no) = if let Some(app) = ite(left.z3_ast) {
+                    let [guard, yes, no] = std::array::from_fn(|i| unsafe { left.rewrite_child(app, i as u32) });
                     (guard, (yes, right.clone()), (no, right))
-                } else if right.rewrite_kind(DeclKind::ITE) {
-                    let [guard, yes, no]: [_; 3] = right.rewrite_args().try_into().ok().unwrap();
+                } else if let Some(app) = ite(right.z3_ast) {
+                    let [guard, yes, no] = std::array::from_fn(|i| unsafe { right.rewrite_child(app, i as u32) });
                     (guard, (left.clone(), yes), (left, no))
                 } else {
                     let value = if left.ctx.has_unbounded_rewriting() && is_enum_member(&left) && is_enum_member(&right)

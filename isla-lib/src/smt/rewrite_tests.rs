@@ -127,6 +127,87 @@ fn sign_bound_wide_and_non_sign_extension_inputs() {
 }
 
 #[test]
+fn rewrite_misses_preserve_ast_identity() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let [a, b, c] = std::array::from_fn(|_| variable(&mut solver, 8));
+    let guard = a.mk_eq(&b);
+    let id = solver.get_enum(Name::from_u32(902), 2);
+    let first = Ast::mk_enum_member(&solver.enums, id, 0);
+    let second = Ast::mk_enum_member(&solver.enums, id, 1);
+    let extended = a.sign_extend(4);
+    let limit = Ast::mk_bv_u64(&ctx, 12, 127);
+    for input in [
+        first.mk_eq(&second),
+        guard.ite(&a, &b).mk_eq(&c),
+        a.mk_bvnot().mk_bvor(&b).mk_bvnot(),
+        a.mk_bvnot().mk_bvor(&b.mk_bvxor(&c)).mk_bvnot(),
+        a.mk_bvnot().mk_bvand(&a.mk_bvxor(&b)).mk_bvnot(),
+        extended.mk_bvult(&limit),
+        extended.mk_bvsle(&limit),
+        extended.mk_bvslt(&limit),
+        limit.mk_bvule(&extended),
+        a.sign_extend(0).mk_bvule(&Ast::mk_bv_u64(&ctx, 8, 127)),
+    ] {
+        assert_eq!(apply(input.clone(), BvRewrite::default()).z3_ast, input.z3_ast);
+    }
+}
+
+#[test]
+fn sign_bound_preserves_concat_leaf_order_and_exact_bounds() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let base = variable(&mut solver, 8);
+    let sign = base.extract(7, 7);
+    let other = variable(&mut solver, 1);
+    let expected = sign.mk_eq(&Ast::mk_bv_u64(&ctx, 1, 0));
+    for input in [base.sign_extend(3), sign.mk_concat(&sign).mk_concat(&sign.mk_concat(&base))] {
+        for (bound, matches) in [(126, false), (127, true), (1023, true), (1024, false)] {
+            let source = input.mk_bvule(&Ast::mk_bv_u64(&ctx, 11, bound));
+            let result = apply(source.clone(), BvRewrite::default());
+            assert_eq!(result.z3_ast, if matches { expected.z3_ast } else { source.z3_ast });
+        }
+    }
+    let inverted = base.mk_bvnot();
+    let inverted_sign = sign.mk_bvnot();
+    let source = inverted_sign.mk_concat(&inverted).mk_bvule(&Ast::mk_bv_u64(&ctx, 9, 127));
+    let expected = inverted_sign.mk_eq(&Ast::mk_bv_u64(&ctx, 1, 0));
+    assert_eq!(apply(source, BvRewrite::default()).z3_ast, expected.z3_ast);
+    for input in [
+        other.mk_concat(&sign).mk_concat(&sign.mk_concat(&base)),
+        sign.mk_concat(&base).mk_concat(&other),
+        inverted.extract(7, 7).mk_concat(&inverted),
+    ] {
+        let source = input.mk_bvule(&Ast::mk_bv_u64(&ctx, input.bv_width().unwrap(), 127));
+        assert_eq!(apply(source.clone(), BvRewrite::default()).z3_ast, source.z3_ast);
+    }
+}
+
+#[test]
+fn sign_bound_wide_exact_bounds_keep_the_same_sign_ast() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let base = variable(&mut solver, 130);
+    let limit = |set: &dyn Fn(u32) -> bool| Ast::mk_bv(&ctx, 132, &(0..132).map(set).collect::<Vec<_>>());
+    let expected = base.extract(129, 129).mk_eq(&Ast::mk_bv_u64(&ctx, 1, 0));
+    for (constant, matches) in [
+        (limit(&|i| (1..129).contains(&i)), false),
+        (limit(&|i| i < 129), true),
+        (limit(&|i| i < 131), true),
+        (limit(&|i| i == 131), false),
+    ] {
+        let input = base.sign_extend(2).mk_bvule(&constant);
+        assert_eq!(
+            apply(input.clone(), BvRewrite::default()).z3_ast,
+            if matches { expected.z3_ast } else { input.z3_ast }
+        );
+    }
+}
+
+#[test]
 fn definitions_published_buffered_guards_goals_and_no_smt_share_rewrite() {
     configure_tastic(Tactic::Qfaufbv);
     for no_smt in [false, true] {

@@ -222,6 +222,47 @@ impl Op {
             Self::And | Self::Or | Self::Bvand | Self::Bvor | Self::Bvxor | Self::Bvadd | Self::Bvmul | Self::Concat
         )
     }
+
+    unsafe fn from_application(z3: Z3_context, app: Z3_app, kind: u32) -> Option<Self> {
+        let parameter = |decl, i| u32::try_from(Z3_get_decl_int_parameter(z3, decl, i)).expect("位宽参数应为非负数");
+        macro_rules! operations {
+            ($( $decl:ident => $op:expr ),+ $(,)?) => {
+                match kind {
+                    $(kind if kind == DeclKind::$decl as u32 => Some($op),)+
+                    _ => None,
+                }
+            };
+        }
+        operations!(
+            NOT => Op::Not, AND => Op::And, OR => Op::Or, EQ => Op::Eq, IFF => Op::Eq, ITE => Op::Ite,
+            BNOT => Op::Bvnot, BNEG => Op::Bvneg, BAND => Op::Bvand, BOR => Op::Bvor,
+            BXOR => Op::Bvxor, BNAND => Op::Bvnand, BNOR => Op::Bvnor, BXNOR => Op::Bvxnor,
+            BADD => Op::Bvadd, BSUB => Op::Bvsub, BMUL => Op::Bvmul,
+            BSHL => Op::Bvshl, BLSHR => Op::Bvlshr, BASHR => Op::Bvashr,
+            ULT => Op::Bvult, ULEQ => Op::Bvule, UGT => Op::Bvugt, UGEQ => Op::Bvuge,
+            SLT => Op::Bvslt, SLEQ => Op::Bvsle, SGT => Op::Bvsgt, SGEQ => Op::Bvsge,
+            EXTRACT => {
+                let decl = Z3_get_app_decl(z3, app);
+                Op::Extract(parameter(decl, 0), parameter(decl, 1))
+            },
+            ZERO_EXT => Op::ZeroExtend(parameter(Z3_get_app_decl(z3, app), 0)),
+            SIGN_EXT => Op::SignExtend(parameter(Z3_get_app_decl(z3, app), 0)),
+            CONCAT => Op::Concat,
+        )
+    }
+
+    fn accepts_arity(self, arity: u32) -> bool {
+        match arity {
+            0 => false,
+            1 => matches!(
+                self,
+                Self::Not | Self::Bvnot | Self::Bvneg | Self::Extract(..) | Self::ZeroExtend(_) | Self::SignExtend(_)
+            ),
+            2 => true,
+            3 if matches!(self, Self::Ite) => true,
+            _ => self.accepts_many(),
+        }
+    }
 }
 
 /// 使用本候选的符号赋值及已有定义。缺少具体输入时不产生判定。
@@ -307,16 +348,22 @@ fn eval_value<'a>(
 // 读绑定时，其直接操作数已经翻译。只读取已存在的常量，不遍历长定义 DAG。
 pub(in crate::smt) fn fold_shallow<'ctx>(input: &Ast<'ctx>) -> Option<Ast<'ctx>> {
     let z3 = input.ctx.z3_ctx;
-    let evaluator = AstEvaluator::new(input.ctx);
     let value = unsafe {
-        if evaluator.constant(input.z3_ast).is_some() {
-            return Some(input.clone());
-        }
         let (app, kind) = rewrite::application(z3, input.z3_ast)?;
-        let arity = Z3_get_app_num_args(z3, app) as usize;
-        if !(1..=3).contains(&arity) {
+        match kind {
+            k if k == DeclKind::TRUE as u32 || k == DeclKind::FALSE as u32 => return Some(input.clone()),
+            k if k == DeclKind::BNUM as u32 => {
+                let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, input.z3_ast));
+                return (width <= B129::MAX_WIDTH).then(|| input.clone());
+            }
+            _ => (),
+        }
+        let op = Op::from_application(z3, app, kind)?;
+        let arity = Z3_get_app_num_args(z3, app);
+        if arity > 3 || !op.accepts_arity(arity) {
             return None;
         }
+        let evaluator = AstEvaluator::new(input.ctx);
         let arg = |i| Z3_get_app_arg(z3, app, i);
         if kind == DeclKind::EQ as u32 && arg(0) == arg(1) {
             return Some(Ast::mk_bool(input.ctx, true));
@@ -337,14 +384,11 @@ pub(in crate::smt) fn fold_shallow<'ctx>(input: &Ast<'ctx>) -> Option<Ast<'ctx>>
             return Some(Ast { ctx: input.ctx, z3_ast: chosen });
         }
         let mut values = [Value::Bool(false); 3];
-        for (i, value) in values[..arity].iter_mut().enumerate() {
-            *value = evaluator.constant(Z3_get_app_arg(z3, app, i as u32))?;
+        let values = &mut values[..arity as usize];
+        for (i, value) in values.iter_mut().enumerate() {
+            *value = evaluator.constant(arg(i as u32))?;
         }
-        let op = match evaluator.term(input.z3_ast)? {
-            Term::Unary(op, _) | Term::Binary(op, _, _) | Term::Ternary(op, _, _, _) | Term::Many(op, _) => op,
-            Term::Alias(_) | Term::Constant(_) => unreachable!("复合式必须有运算符"),
-        };
-        op.apply(&values[..arity])?
+        op.apply(values)?
     };
     match value {
         Value::Bool(truth) => Some(Ast::mk_bool(input.ctx, truth)),
@@ -397,15 +441,17 @@ impl<'a> AstEvaluator<'a> {
 
     unsafe fn constant(&self, node: Z3_ast) -> Option<Value> {
         let z3 = self.ctx.z3_ctx;
-        let sort = Z3_get_sort(z3, node);
-        match Z3_get_sort_kind(z3, sort) {
-            SortKind::Bool => match Z3_get_bool_value(z3, node) {
-                Z3_L_TRUE => Some(Value::Bool(true)),
-                Z3_L_FALSE => Some(Value::Bool(false)),
-                _ => None,
-            },
-            SortKind::BV if rewrite::is_bitvector_numeral(z3, node) => {
-                let width = Z3_get_bv_sort_size(z3, sort);
+        let (_, kind) = rewrite::application(z3, node)?;
+        self.constant_with_kind(node, kind)
+    }
+
+    unsafe fn constant_with_kind(&self, node: Z3_ast, kind: u32) -> Option<Value> {
+        let z3 = self.ctx.z3_ctx;
+        match kind {
+            k if k == DeclKind::TRUE as u32 => Some(Value::Bool(true)),
+            k if k == DeclKind::FALSE as u32 => Some(Value::Bool(false)),
+            k if k == DeclKind::BNUM as u32 => {
+                let width = Z3_get_bv_sort_size(z3, Z3_get_sort(z3, node));
                 let bits = match width {
                     1..=64 => {
                         let mut bits = 0;
@@ -442,47 +488,20 @@ impl<'a> AstEvaluator<'a> {
     unsafe fn term(&self, node: Z3_ast) -> Option<Term<Z3_ast>> {
         let z3 = self.ctx.z3_ctx;
         let (app, kind) = rewrite::application(z3, node)?;
-        if kind == DeclKind::BNUM as u32 {
-            return self.constant(node).map(Term::Constant);
+        if kind == DeclKind::BNUM as u32 || kind == DeclKind::TRUE as u32 || kind == DeclKind::FALSE as u32 {
+            return self.constant_with_kind(node, kind).map(Term::Constant);
         }
-        let decl = Z3_get_app_decl(z3, app);
+        let op = Op::from_application(z3, app, kind)?;
+        let arity = Z3_get_app_num_args(z3, app);
+        if !op.accepts_arity(arity) {
+            return None;
+        }
         let arg = |i| Z3_get_app_arg(z3, app, i);
-        let parameter = |i| u32::try_from(Z3_get_decl_int_parameter(z3, decl, i)).expect("位宽参数应为非负数");
-        macro_rules! operations {
-            ($kind:expr, $( $decl:ident => $op:expr ),+ $(,)?) => {
-                match $kind {
-                    $(kind if kind == DeclKind::$decl as u32 => $op,)+
-                    _ => return None,
-                }
-            };
-        }
-        if kind == DeclKind::TRUE as u32 || kind == DeclKind::FALSE as u32 {
-            return Some(Term::Constant(Value::Bool(kind == DeclKind::TRUE as u32)));
-        }
-        let op = operations!(kind,
-            NOT => Op::Not, AND => Op::And, OR => Op::Or, EQ => Op::Eq, IFF => Op::Eq, ITE => Op::Ite,
-            BNOT => Op::Bvnot, BNEG => Op::Bvneg, BAND => Op::Bvand, BOR => Op::Bvor,
-            BXOR => Op::Bvxor, BNAND => Op::Bvnand, BNOR => Op::Bvnor, BXNOR => Op::Bvxnor,
-            BADD => Op::Bvadd, BSUB => Op::Bvsub, BMUL => Op::Bvmul,
-            BSHL => Op::Bvshl, BLSHR => Op::Bvlshr, BASHR => Op::Bvashr,
-            ULT => Op::Bvult, ULEQ => Op::Bvule, UGT => Op::Bvugt, UGEQ => Op::Bvuge,
-            SLT => Op::Bvslt, SLEQ => Op::Bvsle, SGT => Op::Bvsgt, SGEQ => Op::Bvsge,
-            EXTRACT => Op::Extract(parameter(0), parameter(1)),
-            ZERO_EXT => Op::ZeroExtend(parameter(0)), SIGN_EXT => Op::SignExtend(parameter(0)),
-            CONCAT => Op::Concat,
-        );
-        Some(match Z3_get_app_num_args(z3, app) {
-            1 if matches!(
-                op,
-                Op::Not | Op::Bvnot | Op::Bvneg | Op::Extract(..) | Op::ZeroExtend(_) | Op::SignExtend(_)
-            ) =>
-            {
-                Term::Unary(op, arg(0))
-            }
+        Some(match arity {
+            1 => Term::Unary(op, arg(0)),
             2 => Term::Binary(op, arg(0), arg(1)),
             3 if matches!(op, Op::Ite) => Term::Ternary(op, arg(0), arg(1), arg(2)),
-            n if n >= 3 && op.accepts_many() => Term::Many(op, (0..n).map(arg).collect()),
-            _ => return None,
+            n => Term::Many(op, (0..n).map(arg).collect()),
         })
     }
 }
