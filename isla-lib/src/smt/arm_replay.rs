@@ -9,6 +9,7 @@ const RETAINED_ASSUMPTIONS: usize = 16;
 struct Mark {
     declarations: usize,
     assertions: usize,
+    join_selectors: usize,
     enum_next: u32,
     floating_point: bool,
 }
@@ -22,6 +23,8 @@ pub(crate) struct ArmReplay<'ctx, B> {
 #[derive(Default)]
 pub(super) struct ArmEntryZ3Sync<'ctx> {
     desired: Vec<EntryAssertion<'ctx>>,
+    pub(super) join_selectors: Vec<std::rc::Weak<join_selection::Selector<'ctx>>>,
+    pub(super) registered_selectors: Cell<usize>,
     pub(super) replaying: bool,
     /// 每个原生作用域的起始断言偏移。回滚最多重装一个保留片段的 AST。
     scopes: RefCell<Vec<usize>>,
@@ -118,6 +121,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 self.translate_deferred_bindings(sym);
             }
         }
+        self.freeze_join_metadata(symbol, references, !function);
         let needs_binding = |entry: &EntryAssertion<'ctx>| {
             entry.ast.get().is_null()
                 && !entry.rebindings.iter().any(|binding| match binding {
@@ -308,10 +312,17 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         }
         self.marks.truncate(common);
         solver.arm_entry_z3.desired.truncate(mark.assertions);
+        solver.arm_entry_z3.join_selectors.truncate(mark.join_selectors);
+        solver
+            .arm_entry_z3
+            .registered_selectors
+            .set(solver.arm_entry_z3.registered_selectors.get().min(mark.join_selectors));
         solver.asserts_since_check = mark.assertions;
         solver.floating_point_seen.set(mark.floating_point);
         solver.next_var = mark.enum_next;
         solver.knowledge = dedup::Knowledge::default();
+        let generation = &solver.ctx.arm_entry_generation;
+        generation.set(generation.get().checked_add(1).expect("臂入口重放代次溢出"));
         solver.replay_mode = ReplayMode::ArmEntry;
         solver.arm_entry_z3.replaying = true;
         let trace_events = new.last().copied().map(finite_domain::TraceEvents::new);
@@ -325,6 +336,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
                 self.marks.push(Mark {
                     declarations: solver.declaration_undo.len(),
                     assertions: solver.arm_entry_z3.desired.len(),
+                    join_selectors: solver.arm_entry_z3.join_selectors.len(),
                     enum_next: solver.next_var,
                     floating_point: solver.floating_point_seen.get(),
                 });

@@ -1,4 +1,5 @@
 //! 常量绑定保存定义时的表达式，首次取值时化简并保留结果。
+use super::{arm_replay::EntryRebinding, join_selection::JoinMetadata};
 use super::{
     finite_domain::ground, Ast, Context, Exp, Name, Solver, Sym, Z3_ast, Z3_dec_ref, Z3_get_sort, Z3_inc_ref, Z3_sort,
 };
@@ -12,38 +13,41 @@ pub(super) struct ConstBinding<'ctx> {
     value: Cell<Z3_ast>,
     pending: Cell<bool>,
     replay_ast: Cell<Z3_ast>,
-    deferred_exp: RefCell<Option<Box<Exp<Sym>>>>,
+    first_read_generation: Cell<usize>,
+    deferred_exp: RefCell<Option<Rc<Exp<Sym>>>>,
+    replay_rebinding: Option<Box<EntryRebinding<'ctx>>>,
     identity: OnceCell<Rc<()>>,
-    pub(super) choice_relation: Option<Ast<'ctx>>,
-    pub(super) join_guard: Option<Rc<super::join_selection::JoinSelector<'ctx>>>,
-    pub(super) join_choice: Option<Rc<super::join_selection::JoinChoice<'ctx>>>,
+    pub(super) join: JoinMetadata<'ctx>,
     pub(super) ctor_test: Option<Box<(Sym, Name, Rc<()>)>>,
 }
 
 impl<'ctx> ConstBinding<'ctx> {
-    fn empty(ctx: &'ctx Context, deferred_exp: Option<Box<Exp<Sym>>>) -> Self {
+    fn empty(ctx: &'ctx Context) -> Self {
         Self {
             ctx,
             value: Cell::new(std::ptr::null_mut()),
             pending: Cell::new(false),
             replay_ast: Cell::new(std::ptr::null_mut()),
-            deferred_exp: RefCell::new(deferred_exp),
+            first_read_generation: Cell::new(0),
+            deferred_exp: RefCell::new(None),
+            replay_rebinding: None,
             identity: OnceCell::new(),
-            choice_relation: None,
-            join_guard: None,
-            join_choice: None,
+            join: JoinMetadata::default(),
             ctor_test: None,
         }
     }
 
     pub(super) fn new(value: Ast<'ctx>, pending: bool, keep_replay: bool) -> Self {
-        let binding = Self::empty(value.ctx, None);
+        let binding = Self::empty(value.ctx);
         binding.initialize(value, pending, keep_replay);
         binding
     }
 
-    pub(super) fn deferred(ctx: &'ctx Context, exp: &Exp<Sym>) -> Self {
-        Self::empty(ctx, Some(Box::new(exp.clone())))
+    pub(super) fn deferred(ctx: &'ctx Context, exp: Rc<Exp<Sym>>, rebinding: Option<EntryRebinding<'ctx>>) -> Self {
+        let mut binding = Self::empty(ctx);
+        *binding.deferred_exp.get_mut() = Some(exp);
+        binding.replay_rebinding = rebinding.map(Box::new);
+        binding
     }
 
     pub(super) fn is_deferred(&self) -> bool {
@@ -95,6 +99,15 @@ impl<'ctx> ConstBinding<'ctx> {
         Ast { ctx: self.ctx, z3_ast }
     }
 
+    pub(super) fn entry_choice_ast(&self, generation: usize) -> Ast<'ctx> {
+        // 同一入口恢复期间原生定义只读原始 AST，首次化简发生在随后的臂正文。
+        // 共用前缀已在更早的臂中化简时，后续入口按当时的当前 AST 构造选择关系。
+        if self.first_read_generation.get() >= generation {
+            return self.raw_ast();
+        }
+        self.current_ast()
+    }
+
     // 只写回已证明与原生首次化简同形的布尔字面量。取反属于调用者，
     // 原始重放表达式和已消费过的复杂残余各自保留原来的结构。
     pub(super) fn known_boolean(&self, current: &Ast<'ctx>) -> Option<bool> {
@@ -115,7 +128,12 @@ impl<'ctx> ConstBinding<'ctx> {
     fn store_first_read(&self, ast: &Ast<'ctx>) {
         unsafe {
             Z3_inc_ref(self.ctx.z3_ctx, ast.z3_ast);
-            Z3_dec_ref(self.ctx.z3_ctx, self.value.replace(ast.z3_ast));
+            let previous = self.value.replace(ast.z3_ast);
+            if !self.replay_ast.get().is_null() {
+                debug_assert_eq!(previous, self.replay_ast.get());
+                self.first_read_generation.set(self.ctx.arm_entry_generation.get());
+            }
+            Z3_dec_ref(self.ctx.z3_ctx, previous);
         }
         self.pending.set(false);
     }
@@ -178,14 +196,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 continue;
             }
             if ready {
-                let ast = self.translate_exp_with_replay(&binding.deferred_exp(), true);
+                let rebindings = binding.replay_rebinding.as_deref().map_or(&[][..], std::slice::from_ref);
+                let ast = self.translate_exp_with_rebindings(&binding.deferred_exp(), true, rebindings);
                 binding.initialize(ast, true, true);
                 #[cfg(test)]
                 super::ARM_ENTRY_CONST_TRANSLATIONS.set(super::ARM_ENTRY_CONST_TRANSLATIONS.get() + 1);
             } else {
                 pending.push((sym, true));
                 pending.extend(binding.deferred_exp().subexpressions().filter_map(|exp| match exp {
-                    Exp::Var(dep) if self.decls[dep].is_deferred() => Some((*dep, false)),
+                    Exp::Var(dep) if *dep != sym && self.decls[dep].is_deferred() => Some((*dep, false)),
                     _ => None,
                 }));
             }

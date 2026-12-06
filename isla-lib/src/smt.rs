@@ -1396,6 +1396,7 @@ pub struct Context {
     z3_ctx: Z3_context,
     enum_cache: RefCell<HashMap<EnumSortKey, Enum>>,
     join_selectors: RefCell<HashMap<Z3_ast, usize>>,
+    arm_entry_generation: Cell<usize>,
     structural_bools: RefCell<no_smt::StructuralBoolCache>,
     small_simplifications: RefCell<rewrite::SmallSimplifications>,
 }
@@ -1445,6 +1446,7 @@ impl Context {
                 z3_ctx,
                 enum_cache: RefCell::new(HashMap::new()),
                 join_selectors: RefCell::default(),
+                arm_entry_generation: Cell::new(0),
                 structural_bools: RefCell::default(),
                 small_simplifications: RefCell::default(),
             }
@@ -2460,6 +2462,7 @@ thread_local! {
     pub(crate) static REPLAY_SMT_EVENTS: Cell<usize> = const { Cell::new(0) };
     static ARM_ENTRY_ASSERT_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
     static ARM_ENTRY_CONST_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
+    static ARM_ENTRY_EXP_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
     static ARM_ENTRY_UNTRANSLATED_DROPS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -3632,6 +3635,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         rebindings: &[arm_replay::EntryRebinding<'ctx>],
     ) -> Ast<'ctx> {
         use arm_replay::EntryRebinding;
+        #[cfg(test)]
+        if self.arm_entry_z3.replaying {
+            ARM_ENTRY_EXP_TRANSLATIONS.set(ARM_ENTRY_EXP_TRANSLATIONS.get() + 1);
+        }
         let cost_scope =
             crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Translate);
         let _ = &cost_scope;
@@ -3904,21 +3911,25 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let _ = &cost_scope;
         match &def {
             Def::Assert(exp) => {
+                let arm_entry = self.arm_entry_z3.replaying && !cfg!(feature = "smtperf");
                 if self.def_attrs.is_guard_abbreviation() {
                     let (symbol, guard) = abbreviation_parts(exp);
                     // 只沿原守卫选 RAM 和汇合值，原生绑定仍为独立常量。
-                    let relation = self.choice_guard(guard);
-                    self.decls.get_mut(&symbol).expect("守卫缩写必须已声明").choice_relation = relation;
+                    let mut metadata = self.decls[&symbol].join.clone();
+                    if arm_entry {
+                        let frozen = guard
+                            .subexpressions()
+                            .any(|term| matches!(term, Exp::Var(dep) if *dep == symbol))
+                            .then(|| self.frozen_choice_operand(symbol));
+                        metadata.defer_guard_relation(self.ctx, guard, frozen);
+                    } else {
+                        metadata.set_guard_relation(self.choice_guard(guard));
+                    }
+                    self.bind_join_metadata(symbol, metadata);
                 } else if self.def_attrs.is_value_abbreviation() {
                     let (symbol, old) = abbreviation_parts(exp);
                     let Exp::Var(old) = old else { unreachable!("值缩写必须保留原定义符号") };
-                    let source = &self.decls[old];
-                    let (relation, guard, choice) =
-                        (source.choice_relation.clone(), source.join_guard.clone(), source.join_choice.clone());
-                    let binding = self.decls.get_mut(&symbol).expect("值缩写必须已声明");
-                    binding.choice_relation = relation;
-                    binding.join_guard = guard;
-                    binding.join_choice = choice;
+                    self.bind_join_metadata(symbol, self.decls[old].join.clone());
                 }
                 self.knowledge.constrain();
                 self.asserts_since_check += 1;
@@ -3983,31 +3994,29 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 // 翻译时冻结操作数的绑定，重放保留未折叠的原始表达式。
                 let join = self.def_attrs.attrs & 8 != 0;
-                let relation = self.choice_relation(exp, join);
-                let arm_entry = self.arm_entry_z3.replaying;
-                let mut binding = if arm_entry && !join && !self.decls.contains_key(v) {
+                let arm_entry = self.arm_entry_z3.replaying && !cfg!(feature = "smtperf");
+                let binding = if arm_entry {
                     self.note_arm_entry_expression(exp);
-                    ConstBinding::deferred(self.ctx, exp)
+                    let previous = self.decls.contains_key(v)
+                        && exp.subexpressions().any(|term| matches!(term, Exp::Var(dep) if dep == v));
+                    let frozen = previous.then(|| self.frozen_choice_operand(*v));
+                    let rebinding = previous.then(|| arm_replay::EntryRebinding::Constant(*v, self.decls[v].raw_ast()));
+                    let exp = std::rc::Rc::new(exp.clone());
+                    let mut binding = ConstBinding::deferred(self.ctx, std::rc::Rc::clone(&exp), rebinding);
+                    binding.join = self.defer_join_metadata(*v, &exp, join, frozen);
+                    binding
                 } else {
-                    #[cfg(test)]
-                    if arm_entry {
-                        ARM_ENTRY_CONST_TRANSLATIONS.set(ARM_ENTRY_CONST_TRANSLATIONS.get() + 1);
-                    }
+                    let relation = self.choice_relation(exp, join);
                     let ast = self.definition_ast(exp);
-                    let keep_replay =
-                        arm_entry || (self.replay_mode == ReplayMode::ArmEntry && self.replay_assertions.is_some());
-                    let choice = (join && matches!(exp, Exp::Ite(..)))
-                        .then(|| std::rc::Rc::new(join_selection::JoinChoice::new(self, exp, &ast)));
-                    let guard = (join && matches!(exp, Exp::Var(_)))
-                        .then(|| std::rc::Rc::new(self.register_join_guard(exp, &ast)));
+                    let keep_replay = self.replay_mode == ReplayMode::ArmEntry && self.replay_assertions.is_some();
+                    let mut metadata = self.eager_join_metadata(exp, join, &ast);
+                    metadata.set_guard_relation(relation);
                     // 活动事务的义务前缀共享上一锚点的原生合取。重放沿用普通定义绑定。
                     let raw_prefix = !self.savepoints.is_empty() && self.def_attrs.is_deferred_prefix();
                     let mut binding = ConstBinding::new(ast, !raw_prefix, keep_replay);
-                    binding.join_choice = choice;
-                    binding.join_guard = guard;
+                    binding.join = metadata;
                     binding
                 };
-                binding.choice_relation = relation;
                 self.bind_constant(*v, binding);
                 if self.def_attrs.is_sail_bitvector() {
                     self.tag_bitvector(*v);
@@ -4192,6 +4201,24 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         if self.tracks_declarations() {
             self.declaration_undo.push(DeclarationUndo::Constant(sym, previous));
+        }
+    }
+
+    fn bind_join_metadata(&mut self, symbol: Sym, metadata: join_selection::JoinMetadata<'ctx>) {
+        let arm = !cfg!(feature = "smtperf") && (self.arm_entry_z3.replaying || self.arm_body_enums.is_some());
+        let fresh = self
+            .declaration_undo
+            .iter()
+            .rev()
+            .find(|entry| !matches!(entry, DeclarationUndo::Bitvector(sym) if *sym == symbol));
+        if arm && !matches!(fresh, Some(DeclarationUndo::Constant(sym, None)) if *sym == symbol) {
+            let references = |exp: &Exp<Sym>| matches!(exp, Exp::Var(sym) if *sym == symbol);
+            self.freeze_join_metadata(symbol, references, false);
+            self.freeze_own_join_metadata(symbol);
+        }
+        let previous = std::mem::replace(&mut self.decls.get_mut(&symbol).unwrap().join, metadata);
+        if arm && self.tracks_declarations() {
+            self.declaration_undo.push(DeclarationUndo::JoinMetadata(symbol, previous));
         }
     }
 
