@@ -444,14 +444,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 范围与标签共用原到达域下的出口义务，未验证时不登记求解知识。
-    pub fn defer_safety_check(
-        &mut self,
-        condition: &Exp<Sym>,
-        enabled: bool,
-        purpose: &'static str,
-        info: SourceLoc,
-    ) -> bool {
-        if !self.deferred_region_queries || !enabled {
+    pub fn defer_safety_check(&mut self, condition: &Exp<Sym>, purpose: &'static str, info: SourceLoc) -> bool {
+        if !self.deferred_region_queries {
             return false;
         }
         self.note_deferred_mandatory_query(purpose, info, false);

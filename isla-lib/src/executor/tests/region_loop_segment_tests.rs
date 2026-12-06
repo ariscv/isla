@@ -289,8 +289,7 @@ fn loop_can_skip_the_update_and_still_exit_normally() {
         Instr::End,
     ];
     let execute = |merge| {
-        let mut limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(merge);
-        limits.merge_concrete_values = merge;
+        let limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(merge);
         segment_paths_with_solver(
             program.clone(),
             &shared,
@@ -375,8 +374,7 @@ fn finite_controls_match_unfolding_through_aliases_and_register_selection() {
     // 寄存器组由初始化器通过已有全局引用向量提供。
     shared.register_banks.insert(bank, 2);
     let execute = |merge| {
-        let mut limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(merge);
-        limits.merge_concrete_values = merge;
+        let limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(merge);
         segment_paths_with_solver(
             program.clone(),
             &shared,
@@ -505,8 +503,7 @@ fn scalar_produced_loop_and_strided_recursion_match_unfolding() {
         Instr::End,
     ];
     let execute = |merge| {
-        let mut limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(merge);
-        limits.merge_concrete_values = merge;
+        let limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(merge);
         segment_paths_with_solver(
             program.clone(),
             &shared,
@@ -836,7 +833,6 @@ fn loop_iteration_frontiers_keep_guards_after_each_round() {
 }
 
 fn loop_iteration_frontiers_keep_guards_after_each_round_body() {
-    crate::config::RegionOptions { prefix_compact: true, ..Default::default() }.configure();
     let shared = empty_shared_state();
     let run = |n| scan_paths(&shared, n, true, None);
     let off = scan_paths(&shared, 16, false, None);
@@ -877,19 +873,6 @@ fn loop_prefix_compact_releases_history_behind_shared_prefix() {
     )) {
         return;
     }
-    assert!(crate::config::RegionOptions::current().prefix_compact);
-    run_deep_region_test(|| check_loop_history_behind_shared_prefix());
-}
-
-#[test]
-fn loop_prefix_compact_disabled_keeps_history_behind_shared_prefix() {
-    if !run_in_diagnostics_process(concat!(
-        module_path!(),
-        "::loop_prefix_compact_disabled_keeps_history_behind_shared_prefix"
-    )) {
-        return;
-    }
-    crate::config::RegionOptions { prefix_compact: false, ..Default::default() }.configure();
     run_deep_region_test(|| check_loop_history_behind_shared_prefix());
 }
 

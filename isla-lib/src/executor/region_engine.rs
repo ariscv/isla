@@ -67,13 +67,10 @@ pub(super) fn advance_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized
     }
     let resuming = prefix_resume::active(arm);
     let mut advance = |solver: &mut Solver<B>| {
-        let mut run = || run_loop(tid, task_id, fraction, timeout, stop, sink, arm, state, shared, solver);
         // 标量消费者可递归进入下一区域，为原语和求解器调用预留栈空间。
-        if crate::config::RegionOptions::current().symbolic_scalar_resolver {
-            stacker::maybe_grow(1024 * 1024, 8 * 1024 * 1024, run)
-        } else {
-            run()
-        }
+        stacker::maybe_grow(1024 * 1024, 8 * 1024 * 1024, || {
+            run_loop(tid, task_id, fraction, timeout, stop, sink, arm, state, shared, solver)
+        })
     };
     let result = if resuming { solver.with_region_resume_queries(advance) } else { advance(solver) };
     if let Err(error) = &result {
@@ -822,12 +819,6 @@ fn merge_states<'ir, B: BV>(
     Ok(assemble_state(prepared, record_id, condition, base, left, right, region, info))
 }
 
-/// 下一条完整赋值直接覆盖局部字符串。保留两个旧值供帧的可见消费者读取。
-fn overwrites_string<B>(region: &Region, frame: &LocalFrame<B>, slot: Name) -> bool {
-    region.join == RegionPoint::Instruction(frame.pc)
-        && matches!(frame.instrs.get(frame.pc), Some(Instr::Copy(Loc::Id(dst), Exp::String(_), _)) if *dst == slot)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn prepare_state<'ir, B: BV>(
     condition: Sym,
@@ -928,7 +919,7 @@ fn prepare_state<'ir, B: BV>(
         } else {
             right.execution_limit_state.clone()
         };
-    let poison_limits = state.execution_limits.as_ref().filter(|limits| limits.merge_poison_slots);
+    let poison_limits = state.execution_limits.as_ref();
     let same_value = |a: Option<&UVal<'ir, B>>, b: Option<&UVal<'ir, B>>| match (a, b) {
         (Some(UVal::Init(a)), Some(UVal::Init(b))) => a == b,
         (Some(UVal::Uninit(a)), Some(UVal::Uninit(b))) => std::ptr::eq(*a, *b),
@@ -1104,14 +1095,8 @@ fn prepare_state<'ir, B: BV>(
                     let guard = solver.define_join(smtlib::Exp::Var(condition), false, info);
                     Ok(Val::Guarded(guard, Box::new((a.clone(), b.clone()))))
                 }
-                (Val::String(_), Val::String(_)) if !lets && overwrites_string(region, left, name) => {
-                    merge_val_mode::<B, true>(condition, a, b, solver, info)
-                }
                 (Val::I128(_), Val::I128(_)) => build_join_ite(condition, a, b, solver, info),
-                _ if state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values) => {
-                    merge_val_mode::<B, true>(condition, a, b, solver, info)
-                }
-                _ => merge_val_mode::<B, false>(condition, a, b, solver, info),
+                _ => merge_val_mode::<B, true>(condition, a, b, solver, info),
             }
             .map_err(|error| {
                 if diagnostics::enabled() && !matches!(error, ExecError::Smt(_) | ExecError::Timeout) {
@@ -1190,9 +1175,7 @@ fn prepare_state<'ir, B: BV>(
             let mut value_trace = diagnostics::enabled().then(diagnostics::ValueTrace::start);
             let merge = if region.has_back_edge && matches!((a, b), (Val::I128(_), Val::I128(_))) && a != b {
                 build_join_ite
-            } else if state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values)
-                && (matches!(a, Val::MixedBits(_)) || matches!(b, Val::MixedBits(_)))
-            {
+            } else if matches!(a, Val::MixedBits(_)) || matches!(b, Val::MixedBits(_)) {
                 merge_val_mode::<B, true>
             } else {
                 merge_val_mode::<B, false>

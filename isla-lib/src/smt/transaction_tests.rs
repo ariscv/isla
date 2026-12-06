@@ -286,8 +286,7 @@ fn nested_remote_suffix_is_relative_to_the_savepoint_and_rolls_back_with_the_par
     let child_guard = receiver.declare_const(Ty::Bool, loc);
     let value = receiver.declare_const(Ty::Bool, loc);
     let entry = receiver.arm_entry_checkpoint();
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
+    let config = Config::new();
     let remote_ctx = Context::new(config);
     let mut remote = Solver::from_checkpoint(&remote_ctx, entry.clone());
     let root = remote.start_transaction();

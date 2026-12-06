@@ -26,8 +26,8 @@ mod parallel_errors;
 pub(super) mod prefix_commit;
 mod sequential_continuation;
 pub(super) mod specialize;
-mod top_level_continuation;
-pub(super) use top_level_continuation::limits_unreachable;
+mod suffix_limits;
+pub(super) use suffix_limits::limits_unreachable;
 
 /// 任一祖先区域拒绝时，随该次推演撤销失败任务的发布。
 pub(super) struct ArmErrorSink<'ir, 'task, B: BV> {
@@ -382,7 +382,7 @@ pub(super) fn feasible<B: BV>(
         Some(SmtResult::Error(cause))
             if speculative
                 && !matches!(&cause, SmtError::Z3Timeout(Z3Timeout::Interrupted(_)))
-                && cause.reject_reason().partial_commit(crate::config::RegionOptions::current()) =>
+                && cause.reject_reason().partial_commit() =>
         {
             Err(reject_query(frame, cause))
         }
@@ -416,7 +416,7 @@ pub(super) fn branch_feasibility<B: BV>(
             Err(error @ ExecError::SpeculativeReject { reason, .. })
                 if !tracks_policy_forks
                     && frame.region_execution.is_some()
-                    && reason.partial_commit(crate::config::RegionOptions::current())
+                    && reason.partial_commit()
                     && !prefix_commit::can_capture(frame, reason) =>
             {
                 // 子事务尚未创建，父臂保留此前的推演和两个续接片段。
@@ -587,16 +587,9 @@ pub(super) fn preflight<B: BV>(
             }
         }
     }
-    let defer_call_effect_checks =
-        state.execution_limits.as_ref().is_some_and(|limits| limits.defer_call_effect_checks);
-    if let Some(rejection) = instruction_effect(
-        frame.function_name,
-        frame.pc,
-        &frame.instrs[frame.pc],
-        shared,
-        summaries,
-        defer_call_effect_checks,
-    ) {
+    if let Some(rejection) =
+        instruction_effect(frame.function_name, frame.pc, &frame.instrs[frame.pc], shared, summaries)
+    {
         return Err(rejection.error(frame, RejectionStage::ArmExecution));
     }
     Ok(false)
@@ -776,9 +769,7 @@ pub(super) fn comparison_jump<'ir, B: BV>(
         return None;
     }
     let mut nodes = region.nodes.iter().copied();
-    static_call_rejection(&mut nodes, frame, shared, summaries, limits.defer_call_effect_checks)
-        .is_none()
-        .then_some(jump)
+    static_call_rejection(&mut nodes, frame, shared, summaries).is_none().then_some(jump)
 }
 
 fn static_call_rejection<B: BV>(
@@ -786,7 +777,6 @@ fn static_call_rejection<B: BV>(
     frame: &LocalFrame<B>,
     shared: &SharedState<B>,
     summaries: &HashMap<Name, FunctionEffect>,
-    defer_call_effect_checks: bool,
 ) -> Option<(usize, CachedReject)> {
     nodes.find_map(|pc| {
         let instr = &frame.instrs[pc];
@@ -794,8 +784,7 @@ fn static_call_rejection<B: BV>(
         if !matches!(instr, Instr::Call(_, _, callee, _, _) if shared.functions.contains_key(callee)) {
             return None;
         }
-        instruction_effect(frame.function_name, pc, instr, shared, summaries, defer_call_effect_checks)
-            .map(|rejection| (pc, rejection))
+        instruction_effect(frame.function_name, pc, instr, shared, summaries).map(|rejection| (pc, rejection))
     })
 }
 
@@ -827,14 +816,7 @@ pub(super) fn defer_joined_ctor_branch<'ir, B: BV>(
     region(frame, shared, summaries, limits.region_loop_analysis).is_ok_and(|region| {
         !region.has_back_edge
             && region.kind == RegionKind::Reconvergent
-            && static_call_rejection(
-                &mut region.nodes.iter().copied(),
-                frame,
-                shared,
-                summaries,
-                limits.defer_call_effect_checks,
-            )
-            .is_none()
+            && static_call_rejection(&mut region.nodes.iter().copied(), frame, shared, summaries).is_none()
     })
 }
 
@@ -1027,8 +1009,6 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
         }
         return Err(reject(frame, SpeculativeRejectReason::RecursiveEffect));
     }
-    let defer_call_effect_checks =
-        state.execution_limits.as_ref().is_some_and(|limits| limits.defer_call_effect_checks);
     assert_ne!(mode, MergeMode::Off, "Off 不能进入区域合并");
     let nested = frame.region_execution.is_some();
     let entry_signatures = frame.execution_limit_state.path_signatures();
@@ -1129,9 +1109,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                     let mut scan = shared.execution_stats.measure_merge_scan(kind);
                     let mut nodes = region.nodes.iter().copied().inspect(|_| scan.items += 1);
                     let mut specialized = None;
-                    while let Some((pc, rejection)) =
-                        static_call_rejection(&mut nodes, frame, shared, summaries, defer_call_effect_checks)
-                    {
+                    while let Some((pc, rejection)) = static_call_rejection(&mut nodes, frame, shared, summaries) {
                         let reachable = specialized.get_or_insert_with(|| {
                             let facts: HashMap<_, _> = arguments().collect();
                             if facts.is_empty() {
@@ -1373,14 +1351,11 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                     if !stats::solver_failures::is_solver_failure(&error) && prefix_commit::can_capture(frame, reason) {
                         return false;
                     }
-                    let options = crate::config::RegionOptions::current();
                     if arm_execution_rolled_back {
                         !matches!(&error, ExecError::Smt(SmtError::Z3Timeout(Z3Timeout::Interrupted(_))))
-                            && reason.partial_commit(options)
+                            && reason.partial_commit()
                     } else {
-                        mode == MergeMode::Adaptive
-                            && can_split_nested_branch(frame, state)
-                            && reason.split_admission(options)
+                        mode == MergeMode::Adaptive && can_split_nested_branch(frame, state) && reason.split_admission()
                     }
                 }) =>
         {
@@ -2035,8 +2010,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         && catcher.is_none()
         && !region.has_back_edge
         && frame.region_execution.as_ref().is_none_or(|parent| parent.terminal_exits);
-    if crate::config::RegionOptions::current().partial_commit_prefix
-        && (frame.speculation_mode == SpeculationMode::Off || frame.region_execution.is_some())
+    if (frame.speculation_mode == SpeculationMode::Off || frame.region_execution.is_some())
         && unrestricted_adaptive(state, mode)
         && catcher.is_none()
         && solver.validates_candidates()
@@ -2272,10 +2246,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             );
         }
     }
-    if consumer.is_some()
-        && control_retry.is_none()
-        && crate::config::RegionOptions::current().width_closed_continuation
-    {
+    if consumer.is_some() && control_retry.is_none() {
         if let Some(result) = consumer_continuation::try_width_closed_join(
             record_id, condition, &base, &arms, tid, task_id, fraction, timeout, stop, sink, frame, state, shared,
             solver, info,
@@ -2320,11 +2291,6 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     {
         if let Some(continued) = sequential_continuation::try_join(
             condition, &base, tid, task_id, fraction, timeout, stop, sink, frame, state, shared, solver, info,
-        )? {
-            return Ok(continued);
-        }
-        if let Some(continued) = top_level_continuation::try_join(
-            &region, condition, tid, task_id, fraction, timeout, stop, sink, frame, state, shared, solver, info,
         )? {
             return Ok(continued);
         }
@@ -2647,8 +2613,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             RegionPoint::FunctionExit => true,
             RegionPoint::Instruction(pc) => matches!(frame.instrs.get(pc), Some(Instr::End)),
         };
-    let expanded = iterative && crate::config::RegionOptions::current().loop_fold_shapes;
-    let back_edges = if expanded {
+    let back_edges = if iterative {
         let summaries = state.region_effect_summaries.get().expect("循环分析必须已具有函数摘要");
         with_function_regions(frame, shared, summaries, true, |analysis| {
             loop_fold::back_edge_predecessors(analysis.cfg(), &region)
@@ -2716,21 +2681,19 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     solver,
                     info,
                 )?;
-                if crate::config::RegionOptions::current().prefix_compact {
-                    // 已闭合的原始成员不再单独到达。保护交回父层的分组以及所有跨入口引用。
-                    let mut live: Vec<_> = frame
-                        .region_arrivals
-                        .iter()
-                        .map(|arrival| arrival.region_arm.expect("独立交付的循环分组必须拥有逻辑臂"))
-                        .collect();
-                    #[cfg(test)]
-                    let before = solver.loop_arm_count();
-                    solver.compact_loop_arms(arm_start, &mut live);
-                    #[cfg(test)]
-                    CLOSED_ARMS_REMOVED.set(before - solver.loop_arm_count());
-                    for (arrival, id) in frame.region_arrivals.iter_mut().zip(live) {
-                        arrival.region_arm = Some(id);
-                    }
+                // 已闭合的原始成员不再单独到达。保护交回父层的分组以及所有跨入口引用。
+                let mut live: Vec<_> = frame
+                    .region_arrivals
+                    .iter()
+                    .map(|arrival| arrival.region_arm.expect("独立交付的循环分组必须拥有逻辑臂"))
+                    .collect();
+                #[cfg(test)]
+                let before = solver.loop_arm_count();
+                solver.compact_loop_arms(arm_start, &mut live);
+                #[cfg(test)]
+                CLOSED_ARMS_REMOVED.set(before - solver.loop_arm_count());
+                for (arrival, id) in frame.region_arrivals.iter_mut().zip(live) {
+                    arrival.region_arm = Some(id);
                 }
                 return Ok(result);
             }
@@ -2861,7 +2824,6 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
             continue;
         }
-        let single_work = pending.ancestors(frontier).nth(1).is_none();
         let exit_spine = iterative
             && pending.ancestors(frontier).all(|work| {
                 work.completed == 1
@@ -2923,19 +2885,14 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
             let branch = arm.region_execution.as_mut().unwrap().pending_branch.take();
             if let Some((condition, target, region, info)) = branch {
-                if iterative && (single_work || expanded) && exit_spine && region.branch_pc == root_branch {
+                if exit_spine && region.branch_pc == root_branch {
                     let children = pending.drain_spine(&mut frontier);
                     let work = pending.work_mut(frontier);
                     let exits = std::iter::once(work.arms[0].pop().expect("根退出前沿必须存活")).chain(
                         children.into_iter().map(|mut child| child.arms[0].pop().expect("退出脊柱必须已有存活前沿")),
                     );
                     let compact = *compact_exits.get_or_insert_with(|| {
-                        loop_fold::exits_always_compatible(
-                            &original_base,
-                            &root_region,
-                            solver,
-                            state.execution_limits.as_ref().unwrap().merge_concrete_values,
-                        )
+                        loop_fold::exits_always_compatible(&original_base, &root_region, solver)
                     });
                     let before = exit_prefix.len();
                     if compact {
@@ -3007,25 +2964,22 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     assert!(matches!(result, RegionResult::Merged));
                     #[cfg(test)]
                     let arms_before = solver.loop_arm_count();
-                    let compact_prefix = crate::config::RegionOptions::current().prefix_compact;
-                    if compact_prefix {
-                        // 只有最后一组旧出口可能被折叠；压缩载荷保留原有 ID 索引。
-                        let first_changed = if compact { before.saturating_sub(1) } else { before };
-                        loop_fold::compact_history(
-                            &mut exit_prefix[first_changed..],
-                            &mut next,
-                            &original_base,
-                            solver,
-                            info,
-                        );
-                        loop_fold::compact_arms(&mut exit_prefix, &mut next, arm_start, solver);
-                    }
+                    // 只有最后一组旧出口可能被折叠；压缩载荷保留原有 ID 索引。
+                    let first_changed = if compact { before.saturating_sub(1) } else { before };
+                    loop_fold::compact_history(
+                        &mut exit_prefix[first_changed..],
+                        &mut next,
+                        &original_base,
+                        solver,
+                        info,
+                    );
+                    loop_fold::compact_arms(&mut exit_prefix, &mut next, arm_start, solver);
                     #[cfg(test)]
                     loop_fold::sample_frontiers(&exit_prefix, &next, &exit_ids, solver, arms_before);
                     solver.compact_region_query_prefix();
                     // DefineConst 的名字会在原生 AST 中内联。用事务内的等式保存
                     // 非原子的继续条件，下一轮只需将这个布尔量与本轮条件合取。
-                    let next_guard = if compact_prefix && solver.guard_needs_abbreviation(&Var(returned)) {
+                    let next_guard = if solver.guard_needs_abbreviation(&Var(returned)) {
                         Var(solver.abbreviate_guard(guard, info))
                     } else {
                         Not(Box::new(Var(returned)))
@@ -3126,10 +3080,7 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
     solver: &mut Solver<B>,
 ) -> Result<Option<bool>, ExecError> {
     let mode = policy(frame, state, info);
-    if mode == MergeMode::Off
-        || !state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values)
-        || frame.execution_limit_state.has_sampled_branch()
-    {
+    if mode == MergeMode::Off || frame.execution_limit_state.has_sampled_branch() {
         return Ok(None);
     }
     if solver.region_queries_deferred()
@@ -3145,7 +3096,6 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
     let entry_signatures = frame.execution_limit_state.path_signatures();
     let local_retry = mode == MergeMode::Adaptive
         && can_split_nested_branch(frame, state)
-        && crate::config::RegionOptions::current().partial_commit_retry_operand
         && !matches!(&retry, ConsumerRetry::Operand { split: Some(_), .. });
     let depth = frame.region_execution.as_ref().map_or(1, |parent| parent.depth + 1);
     let region = if let ConsumerRetry::LoopControl { region, .. } = &retry {
@@ -3195,9 +3145,7 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         ConsumerRetry::Operand { guards: [selected, _], .. } => solver.define_const(selected.clone(), info),
         ConsumerRetry::LoopControl { guard, .. } => solver.define_const(guard.clone(), info),
     };
-    let can_split_locally = nested
-        && crate::config::RegionOptions::current().partial_commit_retry_operand
-        && !matches!(&retry, ConsumerRetry::Operand { split: Some(_), .. });
+    let can_split_locally = nested && !matches!(&retry, ConsumerRetry::Operand { split: Some(_), .. });
     let deferred = control && solver.defer_region_checks() && !solver.region_queries_deferred();
     let mut slices = candidate
         .loop_control_retry

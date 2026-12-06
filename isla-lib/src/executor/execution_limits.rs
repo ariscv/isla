@@ -122,18 +122,12 @@ pub struct ExecutionLimits {
     /// 受限分支具体化时使用的可复现抽样 seed。
     pub branch_sampling_seed: u64,
     pub path_merging: bool,
-    /// 区域臂与根错误叶认证可使用空闲线程。
-    pub arms_as_tasks: bool,
     pub merge_strategy: crate::config::MergeStrategy,
     /// 已选定的 Sail 异常构造子，在设置 have_exception 时过滤。
     pub filter_model_exceptions: Arc<[String]>,
     pub filter_match_failures: bool,
-    pub merge_poison_slots: bool,
     /// 启用断言死端过滤、重新声明槽位活跃性和含回边区域推演。
     pub region_loop_analysis: bool,
-    /// 延后拆分区域中的不同具体字符串和机器整数，缺省开启。
-    pub merge_concrete_values: bool,
-    pub(super) defer_call_effect_checks: bool,
     pub merge_enumeration: crate::config::MergeEnumerationConfig,
     /// 缓存即使暂不枚举，也必须保存纯计算定义来源。
     pub collect_merge_definitions: bool,
@@ -144,7 +138,6 @@ pub struct ExecutionLimits {
 
 impl Default for ExecutionLimits {
     fn default() -> Self {
-        let merge = crate::config::PathMergeConfig::default();
         ExecutionLimits {
             on_path_timeout: Default::default(),
             max_forks_per_branch: None,
@@ -159,14 +152,10 @@ impl Default for ExecutionLimits {
             call_context_depth: None,
             branch_sampling_seed: 0x4953_4c41_5f4c_494d,
             path_merging: false,
-            arms_as_tasks: merge.arms_as_tasks,
             merge_strategy: Default::default(),
             filter_model_exceptions: Arc::from([]),
             filter_match_failures: false,
-            merge_poison_slots: merge.merge_poison_slots,
             region_loop_analysis: false,
-            merge_concrete_values: merge.merge_concrete_values,
-            defer_call_effect_checks: merge.defer_call_effect_checks,
             merge_enumeration: Default::default(),
             collect_merge_definitions: false,
             merge_policy: Vec::new(),
@@ -178,12 +167,7 @@ impl Default for ExecutionLimits {
 impl ExecutionLimits {
     pub(super) fn uses_arm_workers(&self) -> bool {
         (self.path_merging || self.merge_policy.iter().any(|rule| rule.mode == MergeMode::Adaptive))
-            && (self.arms_as_tasks || (self.merge_concrete_values && self.region_loop_analysis))
             && self.can_schedule_slices()
-    }
-
-    pub(super) fn can_schedule_region_arm(&self) -> bool {
-        self.arms_as_tasks && self.can_schedule_slices()
     }
 
     pub(super) fn can_schedule_slices(&self) -> bool {
@@ -294,9 +278,6 @@ impl ExecutionLimits {
 
         self.filter_model_exceptions = config.filter_model_exceptions.clone().into();
         self.filter_match_failures = config.filter_match_failures;
-        self.merge_concrete_values = config.path_merge.merge_concrete_values;
-        self.arms_as_tasks = config.path_merge.arms_as_tasks;
-        self.defer_call_effect_checks = config.path_merge.defer_call_effect_checks;
         if let Some(value) = config.max_forks_per_branch {
             self = self.with_max_forks_per_branch(value);
         }
@@ -321,7 +302,6 @@ impl ExecutionLimits {
         if let Some(value) = config.branch_sampling_seed {
             self = self.with_branch_sampling_seed(value);
         }
-        self.merge_poison_slots = config.path_merge.merge_poison_slots;
         if let Some(value) = config.path_merge.strategy {
             self.merge_strategy = value;
         }

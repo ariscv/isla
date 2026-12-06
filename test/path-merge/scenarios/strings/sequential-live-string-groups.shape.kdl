@@ -44,32 +44,29 @@ mode off {
 
 mode merged {
     fork choose-a-b0 at="prop:34" {
-        arm "(= path_a #b0)" {
-            fork choose-b-b0 at="prop:35" {
-                arm "(= path_b #b0)"
-                arm "(= path_b #b1)"
+        arm "(= path_a #b0)"
+        arm "(= path_a #b1)"
+    }
+    join resume-b-b0 at="prop:35"
+    fork choose-b-b0 at="prop:35" {
+        arm "(= path_b #b0)"
+        arm "(= path_b #b1)" {
+            fork choose-b-b0-2 at="prop:35" {
+                arm "(= path_a #b0)"
+                arm "(= path_a #b1)"
             }
-        }
-        arm "(= path_a #b1)" {
-            fork choose-b-b0 at="prop:35" {
-                arm "(= path_b #b0)"
-                arm "(= path_b #b1)"
-            }
+            join resume-b-b0-2 at="prop:35"
         }
     }
-    join resume-out-value-encode-label at="prop:37" {
-        group "(and (= path_a #b0) (= path_b #b0))" "(and (= path_a #b1) (= path_b #b1))"
-        group "(and (= path_a #b0) (= path_b #b1))" "(and (= path_a #b1) (= path_b #b0))" {
-            leaf done at="prop:end" kind="normal" {
-                guard "(or (and (= path_a #b0) (= path_b #b1)) (and (= path_a #b1) (= path_b #b0)))"
-                return "true"
-                reg out_value "(ite (= path_a #b0) #b01 #b11)"
-            }
-        }
+    join resume-out-value-encode-label at="prop:37"
+    fork choose-a-s2 at="encode_label:27" {
+        arm "(or (and (= path_a #b0) (= path_b #b0)) (and (= path_a #b1) (= path_b #b1)))"
+        arm "(or (and (= path_a #b0) (= path_b #b1)) (and (= path_a #b1) (= path_b #b0)))"
     }
+    join resume-a-s2 at="encode_label:27"
     leaf done at="prop:end" kind="normal" {
-        guard "(or (and (= path_a #b0) (= path_b #b0)) (and (= path_a #b1) (= path_b #b1)))"
+        guard "true"
         return "true"
-        reg out_value "(ite (= path_a #b0) #b00 #b10)"
+        reg out_value "(ite (and (= path_a #b0) (= path_b #b0)) #b00 (ite (and (= path_a #b0) (= path_b #b1)) #b01 (ite (and (= path_a #b1) (= path_b #b0)) #b11 #b10)))"
     }
 }

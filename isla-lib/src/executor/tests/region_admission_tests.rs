@@ -335,124 +335,12 @@ fn zhost_io_fixture(zu) {
         (1, &body[1], "static_primitive", Some("prerr_endline")),
         (7, &reset, "static_reset", None),
     ] {
-        let rejection = region_summary::instruction_effect(function, pc, instruction, &shared, &HashMap::new(), false)
+        let rejection = region_summary::instruction_effect(function, pc, instruction, &shared, &HashMap::new())
             .expect("直接效应必须在区域准入时拒绝")
             .error(&base, RejectionStage::StaticAdmission);
         let record = assert_rejection_origin(&rejection, &shared, subreason, "host_io_fixture", pc, "static_admission");
         assert_eq!(record["primitive"].as_str(), primitive);
     }
-}
-
-#[test]
-fn diagnostics_retry_rejections_name_the_operand_and_instruction() {
-    if !run_in_diagnostics_process(concat!(
-        module_path!(),
-        "::diagnostics_retry_rejections_name_the_operand_and_instruction"
-    )) {
-        return;
-    }
-    diagnostics::configure("summary").unwrap();
-    crate::config::RegionOptions { partial_commit_retry_operand: false, ..Default::default() }.configure();
-    let mut shared = empty_shared_state();
-    let function = shared.symtab.intern("zretry_fixture");
-    let mut limits = ExecutionLimits::default().with_path_merging(true);
-    limits.merge_concrete_values = false;
-    let state = TaskState::new().with_execution_limits(limits);
-    let region = Arc::new(Region {
-        branch_pc: 0,
-        join: RegionPoint::Instruction(3),
-        has_back_edge: false,
-        nodes: [1, 2].into_iter().collect(),
-        kind: RegionKind::Reconvergent,
-        local_variables: Default::default(),
-    });
-    let context = Context::new(Config::new());
-    let mut solver = Solver::<B64>::new(&context);
-    let guard = solver.declare_const(smtlib::Ty::Bool, info());
-    let address = solver.declare_bitvector(64, info());
-    let scalar = solver.declare_bitvector(2, info());
-    let mut frame = make_frame(deferred_write_program());
-    frame.function_name = function;
-    frame.memory_mut().add_symbolic_region(0..2);
-    let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, info());
-    let tx = solver.start_transaction();
-    let owner = solver.new_logical_arm(None);
-    let mut arm = region_engine::branch_arm(&base, 2, Formula::Bool(true), owner);
-    let queue = Worker::new_lifo();
-    let sink = SingleForkSink { queue: &queue };
-    for (error, operands, subreason) in [
-        (ExecError::RetryCondition(Formula::Var(guard), info()), vec![], "condition"),
-        (ExecError::IntegerConversion(Formula::Var(guard), info()), vec![], "integer_conversion"),
-        (ExecError::SymbolicLength("zeros", info()), vec![Val::Symbolic(scalar)], "scalar"),
-        (
-            ExecError::SymbolicLength("vector_access", info()),
-            vec![Val::Vector(vec![Val::Bool(false); 2]), Val::Symbolic(scalar)],
-            "index",
-        ),
-        (
-            ExecError::SymbolicLength("write_mem_address", info()),
-            vec![Val::Unit, Val::I128(64), Val::Symbolic(address), Val::I128(1)],
-            "address",
-        ),
-        (
-            ExecError::SymbolicLength("read_mem_address", info()),
-            vec![Val::Unit, Val::I128(64), Val::Symbolic(address), Val::Symbolic(scalar)],
-            "read_width",
-        ),
-        (
-            ExecError::SymbolicNatural {
-                symbol: scalar,
-                minimum: 0,
-                maximum: 3,
-                operation: primop::sym_bits::LENGTH_BOUNDARY,
-                location: info(),
-            },
-            vec![],
-            "write_width",
-        ),
-    ] {
-        let result = solver
-            .with_logical_arm(owner, |solver| {
-                symbolic_length::retry_symbolic_length(
-                    error,
-                    &operands,
-                    None,
-                    TaskId::fresh(),
-                    &mut Fraction::one(),
-                    None,
-                    &sink,
-                    &mut arm,
-                    &state,
-                    solver,
-                    &shared,
-                )
-            })
-            .unwrap_err();
-        let record = assert_rejection_origin(&result, &shared, subreason, "retry_fixture", 2, "candidate_retry");
-        assert_eq!(record["reason"], "SpeculativeRejectReason::RetryOperand");
-        assert_eq!(record["fragment"], 1);
-    }
-    let error = solver
-        .with_logical_arm(owner, |solver| {
-            concrete_values::retry(
-                guard,
-                info(),
-                0,
-                TaskId::fresh(),
-                &mut Fraction::one(),
-                PathTimeout::unlimited(),
-                None,
-                &sink,
-                &mut arm,
-                &state,
-                &shared,
-                solver,
-            )
-        })
-        .unwrap_err();
-    assert_rejection_origin(&error, &shared, "guarded_value", "retry_fixture", 2, "candidate_retry");
-    assert!(queue.is_empty());
-    solver.rollback_transaction(tx);
 }
 
 #[test]
@@ -686,8 +574,7 @@ fn deferred_rejected_width_arm_is_reclaimed() {
 }
 
 fn admit_structure() {
-    crate::config::RegionOptions { partial_commit_prefix: true, partial_commit_structure: true, ..Default::default() }
-        .configure();
+    crate::config::RegionOptions::default().configure();
 }
 
 #[test]
@@ -787,8 +674,7 @@ fn explicit_off_splits_without_attempting_to_merge_the_child() {
     )) {
         return;
     }
-    crate::config::RegionOptions { partial_commit_prefix: true, partial_commit_control: true, ..Default::default() }
-        .configure();
+    crate::config::RegionOptions::default().configure();
     run_deep_region_test(|| {
         let mut shared = empty_shared_state();
         shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
@@ -1031,14 +917,7 @@ fn explicit_exit_and_unfiltered_nonreturning_call_keep_their_terminal_frontier()
     )) {
         return;
     }
-    crate::config::RegionOptions {
-        defer_exit_check: true,
-        partial_commit_prefix: true,
-        partial_commit_structure: true,
-        partial_commit_control: true,
-        ..Default::default()
-    }
-    .configure();
+    crate::config::RegionOptions { defer_exit_check: true, ..Default::default() }.configure();
     run_deep_region_test(|| {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         for call_terminal in [false, true] {

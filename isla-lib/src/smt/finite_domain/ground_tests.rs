@@ -63,8 +63,7 @@ fn constant(width: u32, state: &mut u64) -> Exp<Sym> {
 #[test]
 fn anchor_projection_visits_each_native_node_once() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_ground_eval = false;
+    let config = Config::new();
     let ctx = Context::new(config);
     let mut solver = Solver::<B64>::new(&ctx);
     let loc = SourceLoc::unknown();
@@ -99,8 +98,7 @@ fn anchor_projection_visits_each_native_node_once() {
 #[test]
 fn anchor_projection_preserves_both_parents_of_a_shared_subgraph() {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_ground_eval = false;
+    let config = Config::new();
     let ctx = Context::new(config);
     let mut solver = Solver::<B64>::new(&ctx);
     let [anchor, other, left_input, right_input] = std::array::from_fn(|_| {
@@ -275,10 +273,9 @@ fn ground_assertions_follow_deep_definition_chains() {
     assert_eq!(eval_assertion(&assertion, |sym| assignments.get(&sym), |sym| definitions.get(&sym)), Some(true));
 }
 
-fn candidate_fixture<T>(direct: bool, check: impl FnOnce(&mut Solver<'_, B64>, Sym, Sym, Sym) -> T) -> T {
+fn candidate_fixture<T>(check: impl FnOnce(&mut Solver<'_, B64>, Sym, Sym, Sym) -> T) -> T {
     configure_tastic(Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_ground_eval = direct;
+    let config = Config::new();
     let ctx = Context::new(config);
     let mut solver = Solver::<B64>::new(&ctx);
     let info = SourceLoc::unknown();
@@ -297,44 +294,33 @@ fn candidate_fixture<T>(direct: bool, check: impl FnOnce(&mut Solver<'_, B64>, S
 
 #[test]
 fn ground_branch_exclusions_preserve_candidate_order() {
-    let run = |direct| {
-        candidate_fixture(direct, |solver, x, _, _| {
-            let prefix = PathConditions::new(solver).unwrap();
-            let anchor = solver.translate_exp(&Var(x));
-            let before = STRUCTURAL_BOOLS.get();
-            let excluded = [1, 2].map(|n| {
-                let value = Ast::mk_bv_u64(solver.ctx, 8, n);
-                prefix.excludes_branch_candidate(solver, &anchor, &value)
-            });
-            (excluded, STRUCTURAL_BOOLS.get() - before)
-        })
-    };
-    let (direct, direct_checks) = run(true);
-    let (sparse_only, sparse_checks) = run(false);
-    assert_eq!(direct, [false, true]);
-    assert_eq!(direct, sparse_only);
-    assert_eq!((direct_checks, sparse_checks), (0, 1), "直接求值与稀疏重写各自的结构判定次数");
+    let result = candidate_fixture(|solver, x, _, _| {
+        let prefix = PathConditions::new(solver).unwrap();
+        let anchor = solver.translate_exp(&Var(x));
+        let before = STRUCTURAL_BOOLS.get();
+        let excluded = [1, 2].map(|n| {
+            let value = Ast::mk_bv_u64(solver.ctx, 8, n);
+            prefix.excludes_branch_candidate(solver, &anchor, &value)
+        });
+        (excluded, STRUCTURAL_BOOLS.get() - before)
+    });
+    assert_eq!(result, ([false, true], 0));
 }
 
 #[test]
 fn ground_single_projection_preserves_candidates_and_certification() {
-    let run = |direct| {
-        candidate_fixture(direct, |solver, x, target, _| {
-            let prefix = PathConditions::new(solver).unwrap();
-            solver.project_finite_values(&prefix, target, x, vec![bits64(1, 8), bits64(2, 8)])
-        })
-    };
-    let direct = run(true);
-    assert_eq!(direct, FiniteDomain::Bounded(vec![bits64(2, 8)]));
-    assert_eq!(direct, run(false));
+    let result = candidate_fixture(|solver, x, target, _| {
+        let prefix = PathConditions::new(solver).unwrap();
+        solver.project_finite_values(&prefix, target, x, vec![bits64(1, 8), bits64(2, 8)])
+    });
+    assert_eq!(result, FiniteDomain::Bounded(vec![bits64(2, 8)]));
 }
 
 #[test]
 fn ground_joint_narrowing_preserves_candidates_and_certification() {
     let base = vec![(bits64(2, 8), true), (bits64(3, 8), true)];
     let guarded = vec![(bits64(3, 8), true)];
-    let run = |direct| {
-        candidate_fixture(direct, |solver, x, _, joint| {
+    let result = candidate_fixture(|solver, x, _, joint| {
             let collect = |solver: &Solver<'_, B64>| {
                 let prefix = PathConditions::new(solver).unwrap();
                 let mut combined = Vec::new();
@@ -358,129 +344,10 @@ fn ground_joint_narrowing_preserves_candidates_and_certification() {
             let independent = solver.declare_const(Ty::Bool, loc);
             solver.assert(Var(independent));
             let impossible = Eq(Box::new(Var(x)), Box::new(bits64(2, 8)));
-            (results, solver.check_sat_with(&impossible, loc))
-        })
-    };
+        (results, solver.check_sat_with(&impossible, loc))
+    });
     let expected = (vec![base.clone(), base.clone(), guarded.clone(), guarded, base], Unsat);
-    let direct = run(true);
-    assert_eq!(direct, expected);
-    assert_eq!(direct, run(false));
-}
-
-#[test]
-#[ignore = "手动对照四处候选检查的耗时"]
-fn ground_call_site_timings() {
-    use std::hint::black_box;
-
-    configure_tastic(Tactic::Qfaufbv);
-    let run = |enabled| {
-        let mut config = Config::new();
-        config.solver_options.finite_domain_ground_eval = enabled;
-        let ctx = Context::new(config);
-        let mut solver = Solver::<B64>::new(&ctx);
-        let x = solver.declare_bitvector(64, SourceLoc::unknown());
-        let formula = |x, n| {
-            let a = Bvadd(Box::new(x), Box::new(bits64(n, 64)));
-            let b = Bvmul(Box::new(a), Box::new(bits64(3, 64)));
-            Bvult(Box::new(b), Box::new(bits64(100_000, 64)))
-        };
-        let exp = (0..32).map(|n| formula(Var(x), n)).collect::<Vec<_>>();
-        for term in &exp {
-            solver.assert(term.clone());
-        }
-        let prefix = PathConditions::new(&solver).unwrap();
-        let asts = &prefix.index.asts;
-        let anchor = solver.translate_exp(&Var(x));
-        let values = (0..32).map(|n| Ast::mk_bv_u64(&ctx, 64, n)).collect::<Vec<_>>();
-        let roots = exp.iter().map(|exp| asts.keep(solver.translate_exp(exp))).collect::<Vec<_>>();
-        let folded = (0..1024).map(|n| solver.translate_exp(&formula(bits64(n, 64), 3 * n + 1))).collect::<Vec<_>>();
-        let graph = Rc::new(RefCell::new(projection::FirstOccurrence::default()));
-        graph.borrow_mut().add_roots(roots.iter().copied());
-        let mut projection = AnchorProjection::new(graph);
-        projection.index_dependencies(&anchor, &values[0]).unwrap();
-        for &root in &roots {
-            assert!(projection.contains_indexed_anchor(root));
-        }
-        let timed = |operation: &str, mut call: std::boxed::Box<dyn FnMut() -> usize + '_>| {
-            let now = Instant::now();
-            let result = black_box(call());
-            let elapsed = now.elapsed().as_micros();
-            eprintln!("ground_call_site {enabled} {operation} {elapsed} {result}");
-            result
-        };
-        let branch = timed(
-            "excludes_branch_candidate",
-            Box::new(|| values.iter().filter(|v| !prefix.excludes_branch_candidate(&solver, &anchor, v)).count()),
-        );
-        let joint = timed(
-            "narrow",
-            Box::new(|| {
-                let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
-                values
-                    .iter()
-                    .map(|v| {
-                        let replacements = [(anchor.z3_ast, v.z3_ast)];
-                        roots
-                            .iter()
-                            .filter(|&&r| {
-                                prefix
-                                    .index
-                                    .rewrites
-                                    .for_assertion(false)
-                                    .narrow(
-                                        &replacements,
-                                        &asts.get(r),
-                                        &mut rewrites::InputDependencies::new(
-                                            replacements.iter().map(|&(from, _)| from).enumerate(),
-                                        ),
-                                        &mut subgraphs,
-                                    )
-                                    .unwrap()
-                                    .1
-                                    == Some(true)
-                            })
-                            .count()
-                    })
-                    .sum()
-            }),
-        );
-        let single = timed(
-            "project_assertion",
-            Box::new(|| {
-                values
-                    .iter()
-                    .map(|v| {
-                        let mut rebuilt = HashMap::new();
-                        roots
-                            .iter()
-                            .filter(|&&r| {
-                                projection
-                                    .project_assertion(asts, r, &anchor, v, &mut rebuilt, ProjectionPurpose::Exact)
-                                    .unwrap()
-                                    .truth
-                                    == Some(true)
-                            })
-                            .count()
-                    })
-                    .sum()
-            }),
-        );
-        let simplified = timed(
-            "simplified",
-            Box::new(|| {
-                folded
-                    .iter()
-                    .filter(|ast| prefix.index.rewrites.for_assertion(false).simplified((*ast).clone()).0 == Some(true))
-                    .count()
-            }),
-        );
-        [branch, joint, single, simplified]
-    };
-    for sample in 0..7 {
-        let first = sample % 2 == 0;
-        assert_eq!(run(first), [32, 1024, 1024, 1024]);
-        assert_eq!(run(!first), [32, 1024, 1024, 1024]);
-    }
+    assert_eq!(result, expected);
 }
 
 #[test]

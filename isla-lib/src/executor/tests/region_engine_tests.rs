@@ -102,16 +102,17 @@ fn region_four_way_top_merge_survives_incompatible_inner_joins_deferred() {
     check_symmetric_top_merge(ExecutionLimits::default().with_path_merging(true));
 }
 
-pub(super) fn check_symmetric_top_merge(mut limits: ExecutionLimits) {
-    // 让内层活跃字符串阻止局部合并，检查外层可以继续合并。
-    limits.merge_concrete_values = false;
+pub(super) fn check_symmetric_top_merge(limits: ExecutionLimits) {
+    // 让内层长度不同的向量阻止局部合并，检查外层可以继续合并。
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let text = test_name(1900);
     let observed = test_name(1901);
+    use super::super::nested_merge_failure_tests::vector_arm;
+    let vector = Ty::FixedVector(1, Box::new(Ty::Bool));
     let mut program = vec![
-        Instr::Init(text, Ty::String, Exp::String("初态".into()), info()),
-        Instr::Init(observed, Ty::String, Exp::String("初态".into()), info()),
+        Instr::Init(text, vector.clone(), Exp::Undefined(vector.clone()), info()),
+        Instr::Init(observed, vector.clone(), Exp::Undefined(vector), info()),
     ];
     let top = program.len();
     let mut inner_pcs = Vec::new();
@@ -130,16 +131,16 @@ pub(super) fn check_symmetric_top_merge(mut limits: ExecutionLimits) {
         program.push(Instr::Jump(condition.clone(), 0, info()));
         if level == 2 {
             inner_pcs.push(branch);
-            program.push(Instr::Copy(Loc::Id(text), Exp::String("左".into()), info()));
+            program.push(vector_arm(text, 1, true));
             let skip = program.len();
             program.push(Instr::Goto(0));
             let right = program.len();
             program[branch] = Instr::Jump(condition, right, info());
-            program.push(Instr::Copy(Loc::Id(text), Exp::String("右".into()), info()));
+            program.push(vector_arm(text, 2, false));
             program[skip] = Instr::Goto(program.len());
             program.push(Instr::Copy(Loc::Id(observed), Exp::Id(text), info()));
-            program.push(Instr::Copy(Loc::Id(text), Exp::String("清理".into()), info()));
-            program.push(Instr::Copy(Loc::Id(observed), Exp::String("清理".into()), info()));
+            program.push(vector_arm(text, 1, true));
+            program.push(vector_arm(observed, 1, true));
             program.push(Instr::Copy(Loc::Id(RETURN), Exp::I128(i128::from(value)), info()));
             exits.push(program.len());
             program.push(Instr::Goto(0));
@@ -158,7 +159,7 @@ pub(super) fn check_symmetric_top_merge(mut limits: ExecutionLimits) {
     let plain = paths(program.clone(), &shared, 3, false);
     let merged = paths_with_state(program, &shared, 3, limits, crate::memory::Memory::new(), |_| ());
     super::loop_segment_tests::equivalent_scalar_paths(&plain, &merged, 3);
-    assert_eq!(plain.len(), 8, "四路中的字符串分支都须可达");
+    assert_eq!(plain.len(), 8, "四路中的向量分支都须可达");
     assert_eq!(merged.len(), 1, "顶层应在自己的出口合并八个片段：{}", shared.execution_stats.merge_json());
     let records = &merged[0].records;
     assert!(
@@ -216,7 +217,6 @@ fn continued_root_keeps_the_completed_child_and_its_events() {
         let plain = paths(program.clone(), &shared, 2, false);
         calls.store(0, Ordering::Relaxed);
         let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.merge_concrete_values = false;
         limits.merge_strategy = strategy;
         let merged = paths_with_state(program, &shared, 2, limits, crate::memory::Memory::new(), |_| ());
         assert_eq!(equivalent_paths(&plain, &merged, 2, true), (3, 1));

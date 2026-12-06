@@ -467,9 +467,6 @@ pub(crate) fn integer_conversion_in_range<B: BV>(
     }
     let range = if narrow {
         assert_eq!(width, 128, "整数窄化的输入必须是 128 位");
-        if !crate::config::RegionOptions::current().symbolic_scalar_resolver && solver.structural_fits_i64(sym) {
-            return Ok(None);
-        }
         Exp::Eq(
             Box::new(Exp::Var(sym)),
             Box::new(Exp::SignExtend(64, Box::new(Exp::Extract(63, 0, Box::new(Exp::Var(sym)))))),
@@ -1551,10 +1548,7 @@ fn proven_symbolic_i128_in_scope<B: BV>(
     if solver.no_smt() {
         return Ok(solver.structural_i128(sym));
     }
-    if solver.region_queries_deferred()
-        && (crate::config::RegionOptions::current().symbolic_scalar_resolver
-            || matches!(domain, FiniteDomain::Bounded(_)))
-    {
+    if solver.region_queries_deferred() {
         // 多值上界不能证明唯一，延后区域也无法取模型。把原符号交给消费者按守卫重试。
         return Ok(None);
     }
@@ -4241,9 +4235,7 @@ fn read_mem_byte_count<B: BV>(
         return Err(ExecError::SymbolicNatural { symbol, minimum, maximum: u32::MAX / 8, operation, location: info });
     }
     let bytes = i128::try_from(concrete_len(value, operation, info)?).unwrap();
-    if crate::config::RegionOptions::current().symbolic_scalar_resolver
-        && !(i128::from(minimum)..=i128::from(u32::MAX / 8)).contains(&bytes)
-    {
+    if !(i128::from(minimum)..=i128::from(u32::MAX / 8)).contains(&bytes) {
         return Err(ExecError::Overflow);
     }
     Ok(bytes)
@@ -5390,8 +5382,7 @@ mod tests {
     #[test]
     fn deferred_boolean_proof_uses_finite_widths_without_a_solver_query() {
         configure_tastic(Tactic::Qfaufbv);
-        let mut config = Config::new();
-        config.solver_options.finite_domain_enumeration = true;
+        let config = Config::new();
         let context = Context::new(config);
         let mut solver = Solver::<B64>::new(&context);
         let info = SourceLoc::unknown();
@@ -6149,8 +6140,7 @@ mod tests {
     #[test]
     fn subrange_uses_correlated_bounded_endpoints_in_deferred_region() -> Result<(), ExecError> {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let mut config = Config::new();
-        config.solver_options.finite_domain_enumeration = true;
+        let config = Config::new();
         let context = Context::new(config);
         let mut solver = Solver::<B64>::new(&context);
         let info = SourceLoc::unknown();
@@ -6546,36 +6536,31 @@ mod tests {
     fn i128_to_i64_keeps_previous_range_decisions() -> Result<(), ExecError> {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
         let info = SourceLoc::unknown();
-        for finite in [false, true] {
-            let mut config = Config::new();
-            config.solver_options.finite_domain_enumeration = finite;
-            let ctx = Context::new(config);
-            for values in [
-                vec![],
-                vec![i64::MIN as i128, i64::MAX as i128],
-                vec![8, i64::MAX as i128 + 1],
-                vec![i64::MIN as i128 - 1],
-                vec![i128::MAX, i128::MIN],
-            ] {
-                let mut solver = Solver::<B64>::new(&ctx);
-                let sym = solver.declare_bitvector(128, info);
-                if let Some(domain) = values
-                    .iter()
-                    .map(|value| Exp::Eq(Box::new(Exp::Var(sym)), Box::new(smt_i128(*value))))
-                    .reduce(|a, b| Exp::Or(Box::new(a), Box::new(b)))
-                {
-                    solver.assert(domain);
-                }
-                // 当前输入是自由的 128 位声明，位宽本身不能排除溢出。
-                // 原判定仅在精确有限域已证明全体可表示时省去守卫。
-                let expected_guard =
-                    !(finite && !values.is_empty() && values.iter().all(|v| i64::try_from(*v).is_ok()));
-                let guard = integer_conversion_in_range(i128_to_i64::<B64>, &Val::Symbolic(sym), &mut solver, info)?;
-                assert_eq!(guard.is_some(), expected_guard, "finite={finite}, values={values:?}");
-                if let Some(guard) = guard {
-                    let signed_roundtrip = Exp::SignExtend(64, Box::new(Exp::Extract(63, 0, Box::new(Exp::Var(sym)))));
-                    assert_eq!(guard, Exp::Eq(Box::new(Exp::Var(sym)), Box::new(signed_roundtrip)));
-                }
+        let ctx = Context::new(Config::new());
+        for values in [
+            vec![],
+            vec![i64::MIN as i128, i64::MAX as i128],
+            vec![8, i64::MAX as i128 + 1],
+            vec![i64::MIN as i128 - 1],
+            vec![i128::MAX, i128::MIN],
+        ] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let sym = solver.declare_bitvector(128, info);
+            if let Some(domain) = values
+                .iter()
+                .map(|value| Exp::Eq(Box::new(Exp::Var(sym)), Box::new(smt_i128(*value))))
+                .reduce(|a, b| Exp::Or(Box::new(a), Box::new(b)))
+            {
+                solver.assert(domain);
+            }
+            // 当前输入是自由的 128 位声明，位宽本身不能排除溢出。
+            // 原判定仅在精确有限域已证明全体可表示时省去守卫。
+            let expected_guard = !(!values.is_empty() && values.iter().all(|v| i64::try_from(*v).is_ok()));
+            let guard = integer_conversion_in_range(i128_to_i64::<B64>, &Val::Symbolic(sym), &mut solver, info)?;
+            assert_eq!(guard.is_some(), expected_guard, "values={values:?}");
+            if let Some(guard) = guard {
+                let signed_roundtrip = Exp::SignExtend(64, Box::new(Exp::Extract(63, 0, Box::new(Exp::Var(sym)))));
+                assert_eq!(guard, Exp::Eq(Box::new(Exp::Var(sym)), Box::new(signed_roundtrip)));
             }
         }
         Ok(())
@@ -6584,8 +6569,7 @@ mod tests {
     #[test]
     fn i128_to_i64_uses_known_arithmetic_domain_without_a_solver_check() -> Result<(), ExecError> {
         crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let mut config = Config::new();
-        config.solver_options.finite_domain_enumeration = true;
+        let config = Config::new();
         let context = Context::new(config);
         let mut solver = Solver::<B64>::new(&context);
         let info = SourceLoc::unknown();
@@ -7423,17 +7407,17 @@ mod tests {
 mod effects_tests;
 
 #[cfg(test)]
-mod no_smt_stage1_tests {
+mod no_smt_tests {
     use super::*;
     use crate::bitvector::b64::B64;
     use crate::smt::{configure_tastic, path_smt_stats, reset_path_smt_stats, Config, Context, Tactic};
 
     #[test]
-    fn no_smt_stage1_bool_skip_preserves_symbolic_expression() {
+    fn no_smt_preserves_symbolic_boolean_expression() {
         configure_tastic(Tactic::Qfaufbv);
         let info = SourceLoc::unknown();
         let mut cfg = Config::new();
-        cfg.solver_options.skip_bool_proofs = true;
+        cfg.solver_options.no_smt = true;
         let context = Context::new(cfg);
         let mut solver = Solver::<B64>::new(&context);
         let bit = solver.declare_const(smtlib::Ty::Bool, info);
@@ -7442,8 +7426,10 @@ mod no_smt_stage1_tests {
         let value = try_concretize_bool_exp(Exp::Var(bit), &mut solver, info).unwrap();
         assert!(matches!(value, Val::Symbolic(_)));
         assert_eq!(path_smt_stats().calls, 0);
+        let verification = Context::new(Config::new());
+        let mut verified = Solver::from_checkpoint(&verification, crate::smt::checkpoint(&mut solver));
         assert_eq!(
-            solver.check_sat_with(&Exp::Not(Box::new(smt_value(&value, info).unwrap())), info),
+            verified.check_sat_with(&Exp::Not(Box::new(smt_value(&value, info).unwrap())), info),
             SmtResult::Unsat
         );
     }

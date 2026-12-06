@@ -2,7 +2,7 @@
 // title = "不可达的无出口循环挡住静态汇合"
 // intent = "外层分支的一臂在结构上能进入无出口循环。求解器排除该循环后，y 的两种取值在臂内重新汇合。"
 // inputs = { path_x = 1, path_y = 1 }
-// path_merge = { prune_constant_branches = false }
+//
 // expect_rejections = [{ reason = "NoJoin", count = 1, function = "prop", pc = 45, stage = "admission", handling = "rejected" }]
 // expected_outcomes = [
 //   { input = [0, 0], values = { out_value = "#xc3" }, accesses = [] },

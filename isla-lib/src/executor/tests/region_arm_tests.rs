@@ -58,15 +58,6 @@ fn 区域臂重命名覆盖定义事件和值且不与串行定义重叠() {
 }
 
 #[test]
-fn 区域臂任务缺省开启且可显式关闭() {
-    use crate::config::PathMergeConfig;
-
-    assert!(PathMergeConfig::default().arms_as_tasks);
-    assert!(toml::from_str::<PathMergeConfig>("").unwrap().arms_as_tasks);
-    assert!(!toml::from_str::<PathMergeConfig>("arms_as_tasks = false").unwrap().arms_as_tasks);
-}
-
-#[test]
 fn 空闲_worker_能认领_b_臂且_a_只能观察到交付() {
     use crate::executor::region_arm::{ArmJobState, JoinCell};
     use std::sync::Arc;

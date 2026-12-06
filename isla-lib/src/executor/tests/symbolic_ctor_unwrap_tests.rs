@@ -56,7 +56,7 @@ fn 符号构造子的直接与字段解包必须检查标签可满足性() {
 fn region_util_defer_ctor_obligation_checks_original_guard() {
     const CHILD: &str = "REGION_UTIL_CTOR_TEST_CHILD";
     let Ok(mode) = std::env::var(CHILD) else {
-        for mode in ["disabled", "smt", "no_smt"] {
+        for mode in ["smt", "no_smt"] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "executor::tests::symbolic_ctor_unwrap_tests::region_util_defer_ctor_obligation_checks_original_guard", "--nocapture"])
                 .env(CHILD, mode).output().unwrap();
@@ -69,11 +69,7 @@ fn region_util_defer_ctor_obligation_checks_original_guard() {
         }
         return;
     };
-    let enabled = mode != "disabled";
     let no_smt = mode == "no_smt";
-    if !enabled {
-        crate::config::RegionOptions { defer_ctor_checks: false, ..Default::default() }.configure();
-    }
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     for safe in [false, true] {
         let shared = empty_shared_state();
@@ -125,19 +121,15 @@ fn region_util_defer_ctor_obligation_checks_original_guard() {
                 info(),
             )
             .map(Cow::into_owned);
-            if enabled {
-                assert_eq!(result.unwrap(), Val::Bits(B64::new(11, 8)));
-                // 当前路径已固定正确标签时，可直接交付载荷；错误标签仍必须由出口查出。
-                assert_eq!(solver.region_definition_footprint()["obligations"], usize::from(!safe));
-                assert_eq!(crate::smt::test_query_count(), before);
-                solver.assert_region_exit(smtlib::Exp::Bool(false));
-                assert_eq!(
-                    solver.check_deferred_assertions(info()),
-                    if no_smt { None } else { Some(if safe { SmtResult::Unsat } else { SmtResult::Sat }) }
-                );
-            } else {
-                assert!(matches!(result, Err(ExecError::Unproven(crate::error::SmtError::DeferredQuery { .. }))));
-            }
+            assert_eq!(result.unwrap(), Val::Bits(B64::new(11, 8)));
+            // 当前路径已固定正确标签时，可直接交付载荷；错误标签仍必须由出口查出。
+            assert_eq!(solver.region_definition_footprint()["obligations"], usize::from(!safe));
+            assert_eq!(crate::smt::test_query_count(), before);
+            solver.assert_region_exit(smtlib::Exp::Bool(false));
+            assert_eq!(
+                solver.check_deferred_assertions(info()),
+                if no_smt { None } else { Some(if safe { SmtResult::Unsat } else { SmtResult::Sat }) }
+            );
         });
         solver.rollback_transaction(root);
         if !no_smt {

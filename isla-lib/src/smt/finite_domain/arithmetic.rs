@@ -921,7 +921,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let mut subjects = Vec::new();
             // retain_guarded 已检查全部活动守卫。若剩余越界值可交给出口证明，
             // 保留原重试臂的比较剪枝，避免为外层其它操作数展开第二组联合枚举。
-            if expand_outer_operands && super::scalar::enabled() {
+            if expand_outer_operands {
                 for guard in self.transaction_conditions.iter().rev() {
                     prefix.comparison_subjects(guard, &mut subjects);
                 }
@@ -992,7 +992,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return None;
         }
         let batch_refutation = skip_false && self.ctx.has_unbounded_rewriting();
-        let stage1 = super::scalar::enabled();
         let ordinary = prefix.ordinary_assertion_count();
         let has_arm_guards = self.region_queries_deferred() && !self.transaction_conditions.is_empty();
         // 此入口仅以 Unsat 排除候选，局部前提仍有解时返回未证成。
@@ -1017,9 +1016,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut source_dependencies = None;
         let mut prepare = |index: usize, dependencies: &mut Option<_>| {
             guard_projection.get_or_init(|| {
-                if stage1 {
-                    prefix.translate_projection_guards(self, &mut prefix.index.projection.borrow_mut());
-                }
+                prefix.translate_projection_guards(self, &mut prefix.index.projection.borrow_mut());
                 // 化简普通断言的前件，整条消去时无需翻译断言本身。
                 if has_arm_guards {
                     prefix.index.arm_facts.borrow_mut().update_guards(self, prefix);
@@ -1039,7 +1036,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             if matches!(reduced.as_ref(), Exp::Bool(true)) {
                 return None;
             }
-            let ast = if stage1 && matches!(reduced, Cow::Borrowed(_)) {
+            let ast = if matches!(reduced, Cow::Borrowed(_)) {
                 let mut cache = prefix.index.projection.borrow_mut();
                 if is_guard {
                     prefix.index.asts.get(cache.guards[index - ordinary])
@@ -1059,8 +1056,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let mask = dependencies.mask(ast.z3_ast, ast.ctx.z3_ctx)?;
             let inputs = direct_inputs(reduced.as_ref());
             // 原生化简可能消去了输入，原始定义的依赖也参与判定。
-            let depends = !stage1
-                || mask != 0
+            let depends = mask != 0
                 || inputs.iter().any(|sym| {
                     source_dependencies
                         .get_or_insert_with(|| {

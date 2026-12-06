@@ -17,13 +17,13 @@ make -C isla test-path-merge PATH_MERGE_FILTER='^(load-same|load-address|load-co
 
 Make 用 `--bitvector both` 运行 B64 和 B129，将 `PATH_MERGE_FILTER` 透传给 `--path-merge-filter`，匹配不含后缀的场景文件名。从工作树用 `.tmp/venv/bin/python test/path-merge/run_scenarios.py` 直接运行时缺省执行 B64，可用 `--bitvector 129` 单选 B129。`--scenarios-dir` 可指定包含功能分组子目录的独立场景目录，`--plugin` 可指定已构建的兼容插件。每次 property 执行固定 `-T 2`。`--timeout` 给每条外部命令设墙钟外限，缺省为 30 秒。
 
-每个场景编译一次 IR，再以通用缺省（`default`）和长跑配置（`long`）各运行 `off`、`recursive` 和 `flat`。长跑配置沿用 STORE 长跑的部分提交选项与 `arm_error_leaf`、`defer_exit_check`、`lazy_z3_scope`、`witness_eval`，四项策略在通用配置中缺省关闭。两套配置都继承代码缺省的 `width_closed_continuation=true`。场景的 `path_merge` 表逐项覆盖配置。译址结果场景显式选择即时认证，以复验位宽断言和译址出口的汇合。 [长跑配置](long.toml) · [通用缺省](../../isla-lib/src/config/path_merge.rs) · [译址结果](scenarios/widths/translate-result.sail)
+每个场景编译一次 IR，再以通用缺省（`default`）和长跑配置（`long`）各运行 `off`、`recursive` 和 `flat`。长跑配置开启 `arm_error_leaf`、`defer_exit_check`、`lazy_z3_scope`、`witness_eval`，四项策略在通用配置中缺省关闭。场景的 `path_merge` 表逐项覆盖配置。译址结果场景显式选择即时认证，以复验位宽断言和译址出口的汇合。 [长跑配置](long.toml) · [通用缺省](../../isla-lib/src/config/path_merge.rs) · [译址结果](scenarios/widths/translate-result.sail)
 
 | 有效选项 | property B64 | property B129 | isarch `solve-state` 符号 DAG |
 | --- | --- | --- | --- |
 | 路径合并的启用来源 | 运行器逐模式写入 `enabled`，入口也接受 `--path-merging` | 同 B64 | 缺省开启，可由配置、命令行和局部规则控制 |
 | `region_loop_analysis` | 跟随合并开关 | 同 B64 | 跟随合并开关 |
-| 求解器选项 | 采用求解器缺省 | 同 B64 | 应用完整的求解配置，含未知结果策略、无 SMT、有限域和位向量改写 |
+| 求解器选项 | 采用求解器缺省 | 同 B64 | 应用完整的求解配置，含未知结果策略、终值重解时限和无 SMT |
 | 断言与过滤 | 缺省悲观断言；夹具采用 plain 配置，按场景导出失败断言或未捕获异常 | 同 B64 | 乐观断言；按配置过滤模式匹配失败和指定模型异常，可应用函数或源码范围规则 |
 | 顺序 RAM | 由场景 `sequential_ram` 启用 64 位地址的顺序数组；安装参数中的独占写选项为 `false` | 同 B64 | 在构造出的初始内存上缺省安装顺序数组，独占写选项为 `true`；`ISLA_RISCV_MEMORY_MODEL=fresh` 关闭数组 |
 
@@ -63,7 +63,6 @@ Make 用 `--bitvector both` 运行 B64 和 B129，将 `PATH_MERGE_FILTER` 透传
 | `initialized_registers` | 比较所列寄存器的逐输入初始化位。也可在 `expected_outcomes` 的每个输入行写 `initialized = { R = false }`，运行器会自动观测该寄存器，无需读取其值。 |
 | `assertion_failures` | 断言失败对应的完整输入列表，顺序与 `inputs` 相同。失败叶独立导出并按形状核对。 |
 | `reverse_region_ready` | 另用同一份 IR 逆序选择每次同时就绪的片段，两种就绪顺序均与写死的探针分组和逐输入结果比较。缺省关闭。 |
-| `merge_concrete_values` | 省略时使用执行器缺省值。内层不兼容和最少路径场景显式关闭，保留不同字符串造成的状态不兼容。 |
 | `report_native_checks` | 精确核对 recursive 和 flat 中指定源码行的原生 Z3 查询次数。填写从 1 开始的 `line` 和期望次数 `count`。次数不符或缺少完整诊断即 FAIL。 |
 | `path_merge` | 逐项覆盖两套配置的标量选项。`enabled` 和 `strategy` 由运行模式指定。 |
 | `const_primops` | 原语名到 Isla 值字符串的表，写入顶层 `[const_primops]`。 |

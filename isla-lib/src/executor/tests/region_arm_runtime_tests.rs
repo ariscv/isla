@@ -34,8 +34,8 @@ fn observable_trace<'a>(
     (remap, events)
 }
 
-fn diamond(workers: usize, enabled: bool, hook: Option<Hook>) -> (Vec<Observation>, serde_json::Value) {
-    diamond_case(workers, enabled, hook, Body::Inline, None)
+fn diamond(workers: usize, hook: Option<Hook>) -> (Vec<Observation>, serde_json::Value) {
+    diamond_case(workers, hook, Body::Inline, None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,7 +57,6 @@ enum Body {
 
 fn diamond_case(
     workers: usize,
-    enabled: bool,
     hook: Option<Hook>,
     body: Body,
     timeout: Option<u64>,
@@ -65,10 +64,6 @@ fn diamond_case(
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let mut limits = ExecutionLimits::default().with_path_merging(true);
-    limits.arms_as_tasks = enabled;
-    if body == Body::OverwrittenDiamond {
-        limits.merge_concrete_values = false;
-    }
     limits.region_loop_analysis = body == Body::Loop;
     let mut state = TaskState::new().with_execution_limits(limits);
     state.arm_test_hook = hook;
@@ -392,9 +387,8 @@ fn run_arm_effects(
     shared.registers.insert(test_name(EFFECT_REG), Ty::Bool);
     shared.registers.insert(test_name(UNINITIALIZED_REG), Ty::Bool);
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
-    let mut limits = ExecutionLimits::default().with_path_merging(true);
-    limits.arms_as_tasks = true;
-    limits.merge_concrete_values = merge_concrete_values;
+    let limits = ExecutionLimits::default().with_path_merging(true);
+    let _ = merge_concrete_values;
     let mut state = TaskState::new().with_execution_limits(limits);
     state.arm_test_hook = hook;
     let ctx = Context::new(Config::new());
@@ -493,7 +487,7 @@ fn claimed_arm_cancelled_when_a_rejects_before_receive() {
     if !crate::run_in_test_process(concat!(module_path!(), "::claimed_arm_cancelled_when_a_rejects_before_receive")) {
         return;
     }
-    crate::config::RegionOptions { partial_commit_prefix: false, ..Default::default() }.configure();
+    crate::config::RegionOptions::default().configure();
     let (first_ready, ready) = std::sync::mpsc::channel();
     let (next_join, joined) = std::sync::mpsc::channel();
     let (ready, joined) = (Mutex::new(ready), Mutex::new(joined));
@@ -577,7 +571,6 @@ fn serial_retry_paths_zero_duplicate_effects() {
     crate::config::RegionOptions {
         arm_error_leaf: true,
         defer_exit_check: true,
-        partial_commit_prefix: false,
         ..Default::default()
     }
     .configure();
@@ -596,9 +589,9 @@ fn serial_retry_paths_zero_duplicate_effects() {
         (
             "A 交付多片",
             vec![
-                // 两个字符串一直承担返回值，抵达外层汇合时仍须保留两个片段。
+                // 两个不兼容返回值类型无法合并，抵达外层汇合时仍须保留两个片段。
                 Instr::Jump(input(1), 10, info()),
-                Instr::Copy(Loc::Id(RETURN), Exp::String("false".into()), info()),
+                set_ret(false),
                 Instr::Goto(11),
                 Instr::Copy(Loc::Id(RETURN), Exp::String("true".into()), info()),
             ],
@@ -618,11 +611,7 @@ fn serial_retry_paths_zero_duplicate_effects() {
         } else {
             Instr::Copy(Loc::Id(test_name(EFFECT_TMP)), Exp::Unit, info())
         };
-        let b_result = if merge_concrete_values {
-            set_ret(false)
-        } else {
-            Instr::Copy(Loc::Id(RETURN), Exp::String("false".into()), info())
-        };
+        let b_result = set_ret(false);
         let mut code = vec![
             Instr::Jump(input(0), 6, info()),
             write_test_memory(0xb2),
@@ -662,8 +651,10 @@ fn serial_retry_paths_zero_duplicate_effects() {
                 returned: (a || !b).then(|| {
                     if merge_concrete_values {
                         ArmReturn::Bool(a)
+                    } else if a && b {
+                        ArmReturn::Text("true".to_owned())
                     } else {
-                        ArmReturn::Text((a && b).to_string())
+                        ArmReturn::Bool(false)
                     }
                 }),
                 register: false,
@@ -715,9 +706,8 @@ fn remote_dead_arm_discards_effects_without_leak() {
 
 #[test]
 fn region_arm_first_small_diamond_respects_thread_limit() {
-    let serial = diamond(1, false, None).0;
-    let enabled = ExecutionLimits::default().arms_as_tasks;
-    for (threads, enabled, expected) in [(1, enabled, (0, 0)), (2, enabled, (1, 1)), (2, false, (0, 0))] {
+    let serial = diamond(1, None).0;
+    for (threads, expected) in [(1, (0, 0)), (2, (1, 1))] {
         let points = Arc::new(Mutex::new((0, 0)));
         let counts = Arc::clone(&points);
         let observe_claim = wait_for_arm_claim();
@@ -730,7 +720,7 @@ fn region_arm_first_small_diamond_respects_thread_limit() {
             }
             Ok(())
         });
-        let observed = diamond(threads, enabled, Some(hook)).0;
+        let observed = diamond(threads, Some(hook)).0;
         assert_eq!(*points.lock().unwrap(), expected);
         assert_eq!(observed, serial);
     }
@@ -867,9 +857,7 @@ fn effects155_visible_read_order_in_local_and_remote_continuation() {
             (unit, UVal::Init(Val::Unit)),
         ]);
         frame.regs_mut().insert(reg, false, UVal::Init(Val::Bool(true)));
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.merge_concrete_values = false;
-        limits.arms_as_tasks = parallel;
+        let limits = ExecutionLimits::default().with_path_merging(true);
         let mut state = TaskState::new().with_execution_limits(limits);
         let imports = Arc::new(AtomicUsize::new(0));
         if parallel {
@@ -885,7 +873,7 @@ fn effects155_visible_read_order_in_local_and_remote_continuation() {
         }
         let exits = Arc::new(Mutex::new(0));
         start_multi(
-            2,
+            if parallel { 2 } else { 1 },
             None,
             vec![frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver))],
             &shared,
@@ -974,7 +962,6 @@ fn ordered(
     });
     let (data, stats) = diamond_case(
         workers,
-        true,
         Some(hook),
         match fail {
             "call" => Body::Call,
@@ -997,7 +984,7 @@ fn ordered(
 
 #[test]
 fn region_arm_normal_arrivals() {
-    let (base, _) = diamond(1, false, None);
+    let (base, _) = diamond(1, None);
     let (out, _, _) = ordered(2, "worker_claimed", "a_join", "");
     assert_eq!(base, out);
     assert_eq!(out.len(), 1);
@@ -1011,13 +998,13 @@ fn region_arm_normal_arrivals() {
 
 #[test]
 fn remote_diamond_shares_the_suffix_after_overwrite() {
-    let baseline = diamond_case(1, false, None, Body::OverwrittenDiamond, None).0;
+    let baseline = diamond_case(1, None, Body::OverwrittenDiamond, None).0;
     let claimed = wait_for_arm_claim();
     let hook = Arc::new(move |point: &str| {
         claimed(point);
         Ok(())
     });
-    let parallel = diamond_case(2, true, Some(hook), Body::OverwrittenDiamond, None).0;
+    let parallel = diamond_case(2, Some(hook), Body::OverwrittenDiamond, None).0;
     assert_eq!(baseline.len(), 1);
     assert_eq!(parallel.len(), 1);
     assert_eq!(parallel[0].results, baseline[0].results);
@@ -1029,7 +1016,7 @@ fn remote_diamond_shares_the_suffix_after_overwrite() {
 #[test]
 fn region_arm_queued_reclaimed() {
     let (out, log, _) = ordered(2, "reclaimed", "before_claim", "");
-    assert_eq!(out, diamond(1, false, None).0);
+    assert_eq!(out, diamond(1, None).0);
     assert!(log.iter().any(|(s, _)| s == "reclaimed"));
     assert!(log.iter().all(|(s, _)| !matches!(s.as_str(), "worker_claimed" | "context" | "imported")));
 }
@@ -1051,27 +1038,26 @@ fn region_arm_sequential_groups_preserve_parallel_delivery() {
     {
         return;
     }
-    fn execute(workers: usize, parallel: bool) -> Vec<Vec<(bool, bool, bool, usize)>> {
+    fn execute(workers: usize) -> Vec<Vec<(bool, bool, bool, usize)>> {
         let mut shared = empty_shared_state();
         let reg = shared.symtab.intern("zsequential_read");
         shared.registers.insert(reg, Ty::Bool);
         let [a, b, first, second, scratch] = [9010, 9011, 9012, 9013, 9014].map(test_name);
         let copy = |slot, exp| Instr::Copy(Loc::Id(slot), exp, info());
-        let string = |label: &str| Exp::String(label.into());
-        let is_p =
-            |slot| Instr::PrimopBinary(Loc::Id(scratch), primop::eq_string::<B64>, Exp::Id(slot), string("p"), info());
+        use super::nested_merge_failure_tests::{vector_arm, vector_head};
+        let is_p = |slot| vector_head(scratch, slot);
         let mut frame = make_frame(vec![
             Instr::Jump(Exp::Id(a), 4, info()),
-            copy(first, string("p")),
+            vector_arm(first, 1, true),
             copy(scratch, Exp::Id(reg)),
             Instr::Goto(5),
-            copy(first, string("q")),
+            vector_arm(first, 2, false),
             Instr::Jump(Exp::Call(Op::Not, vec![Exp::Id(b)]), 12, info()),
             is_p(first),
             Instr::Jump(Exp::Id(scratch), 10, info()),
-            copy(second, string("p")),
+            vector_arm(second, 1, true),
             Instr::Goto(13),
-            copy(second, string("q")),
+            vector_arm(second, 2, false),
             Instr::Goto(13),
             copy(second, Exp::Id(first)),
             is_p(second),
@@ -1085,19 +1071,17 @@ fn region_arm_sequential_groups_preserve_parallel_delivery() {
         for (slot, val) in [
             (a, Val::Symbolic(a_sym)),
             (b, Val::Symbolic(b_sym)),
-            (first, Val::String("init".into())),
-            (second, Val::String("init".into())),
+            (first, Val::Vector(vec![Val::Bool(true)])),
+            (second, Val::Vector(vec![Val::Bool(true)])),
             (scratch, Val::Bool(false)),
         ] {
             frame.vars_mut().insert(slot, UVal::Init(val));
         }
         frame.regs_mut().insert(reg, false, UVal::Init(Val::Bool(true)));
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.merge_concrete_values = false;
-        limits.arms_as_tasks = parallel;
+        let limits = ExecutionLimits::default().with_path_merging(true);
         let mut state = TaskState::new().with_execution_limits(limits);
         let imports = Arc::new(AtomicUsize::new(0));
-        if parallel {
+        if workers > 1 {
             let observe_claim = wait_for_arm_claim();
             let imports = imports.clone();
             state.arm_test_hook = Some(Arc::new(move |point| {
@@ -1158,7 +1142,7 @@ fn region_arm_sequential_groups_preserve_parallel_delivery() {
             }
             output.lock().unwrap().push(inputs);
         });
-        assert_eq!(imports.load(Ordering::Relaxed), if parallel { 3 } else { 0 }, "串行和并行各自导入的 B 臂数");
+        assert_eq!(imports.load(Ordering::Relaxed), if workers > 1 { 3 } else { 0 }, "串行和并行各自导入的 B 臂数");
         let mut output = std::mem::take(&mut *output.lock().unwrap());
         output.sort();
         output
@@ -1167,8 +1151,8 @@ fn region_arm_sequential_groups_preserve_parallel_delivery() {
         vec![(false, false, true, 1), (true, true, true, 0)],
         vec![(false, true, false, 1), (true, false, true, 0)],
     ];
-    assert_eq!(execute(1, false), expected);
-    assert_eq!(execute(4, true), expected);
+    assert_eq!(execute(1), expected);
+    assert_eq!(execute(4), expected);
 }
 
 #[test]
@@ -1181,7 +1165,7 @@ fn region_arm_arrival_orders() {
 
 #[test]
 fn region_arm_fresh_symbols() {
-    let (base, _) = diamond(1, false, None);
+    let (base, _) = diamond(1, None);
     let (out, log, _) = ordered(2, "worker_claimed", "a_join", "");
     assert!(log.iter().any(|(s, _)| s == "imported"));
     assert_eq!(out, base);
@@ -1190,10 +1174,10 @@ fn region_arm_fresh_symbols() {
 
 #[test]
 fn region_arm_worker_counts() {
-    let (base, _) = diamond(1, false, None);
+    let (base, _) = diamond(1, None);
     for workers in [1, 2, 4] {
         for _ in 0..3 {
-            assert_eq!(diamond(workers, true, None).0, base);
+            assert_eq!(diamond(workers, None).0, base);
         }
     }
 }
@@ -1209,10 +1193,7 @@ fn region_arm_worker_failures() {
             assert_eq!(stats["failure_reasons"]["SpeculativeRejectReason::PathTimeout"], 1);
         }
         assert_eq!(out.len(), 2);
-        assert_eq!(
-            out.into_iter().flat_map(|o| o.results).collect::<BTreeSet<_>>(),
-            diamond(1, false, None).0[0].results
-        );
+        assert_eq!(out.into_iter().flat_map(|o| o.results).collect::<BTreeSet<_>>(), diamond(1, None).0[0].results);
     }
 }
 
@@ -1225,8 +1206,7 @@ fn region_arm_rejects_suspended_frame_before_clone() {
     let ctx = Context::new(Config::new());
     let mut solver = Solver::new(&ctx);
     let flag = solver.declare_const(smtlib::Ty::Bool, info());
-    let mut limits = ExecutionLimits::default().with_path_merging(true);
-    limits.arms_as_tasks = true;
+    let limits = ExecutionLimits::default().with_path_merging(true);
     let state = TaskState::new().with_execution_limits(limits);
     let queue = Worker::new_lifo();
     let result = region_merge::try_region(
@@ -1273,7 +1253,7 @@ fn region_arm_function_application_remaps_function_and_argument() {
 
 #[test]
 fn region_arm_imports_straight_line_call_and_register_read() {
-    let base = diamond_case(1, false, None, Body::Call, None).0;
+    let base = diamond_case(1, None, Body::Call, None).0;
     let (out, log, _) = ordered(2, "worker_claimed", "a_join", "call");
     assert!(log.iter().any(|(s, _)| s == "imported"));
     assert_eq!(out, base);
@@ -1326,7 +1306,10 @@ fn check_deferred_indices(nested: bool, name: &str) {
         return;
     }
     crate::config::RegionOptions { defer_exit_check: true, ..Default::default() }.configure();
-    struct TestSink<'ir>(region_arm::ArmQueue<'ir, B64>);
+    struct TestSink<'ir> {
+        queue: region_arm::ArmQueue<'ir, B64>,
+        parallel: bool,
+    }
     impl<'ir> region_arm::ArmThreads<'ir, B64> for TestSink<'ir> {
         fn reserve(&self) -> Option<region_arm::ThreadSlot<'_>> {
             Some(region_arm::ThreadSlot { tid: 1, release: Some(Box::new(|| ())) })
@@ -1337,7 +1320,7 @@ fn check_deferred_indices(nested: bool, name: &str) {
             panic!("本区域只有一个汇合点");
         }
         fn arm_scheduler(&self) -> Option<region_arm::Scheduler<'_, 'ir, B64>> {
-            Some(region_arm::Scheduler { threads: self, queue: &self.0 })
+            self.parallel.then(|| region_arm::Scheduler { threads: self, queue: &self.queue })
         }
     }
     let execute = |parallel, safe| {
@@ -1380,8 +1363,7 @@ fn check_deferred_indices(nested: bool, name: &str) {
             frame.regs_mut().insert(reg, false, UVal::Init(Val::Bits(B64::new(n as u64, 8))));
         }
         frame.lets_mut().insert(refs, UVal::Init(Val::Vector(regs.into_iter().map(Val::Ref).collect())));
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.arms_as_tasks = parallel;
+        let limits = ExecutionLimits::default().with_path_merging(true);
         let mut state = TaskState::new().with_execution_limits(limits);
         let (tx, rx) = std::sync::mpsc::channel();
         let rx = Mutex::new(rx);
@@ -1407,7 +1389,7 @@ fn check_deferred_indices(nested: bool, name: &str) {
             &mut Fraction::one(),
             PathTimeout::unlimited(),
             None,
-            &TestSink(region_arm::ArmQueue::new()),
+            &TestSink { queue: region_arm::ArmQueue::new(), parallel },
             &mut frame,
             &state,
             &shared,
@@ -1441,7 +1423,7 @@ fn check_nested_b(body: Body, label: &'static str) {
         Body::ThreeLevels | Body::ThreeLevelsAssert => (3, 3),
         _ => unreachable!("该夹具只覆盖循环和嵌套区域"),
     };
-    let (baseline, stats) = diamond_case(1, false, None, body, None);
+    let (baseline, stats) = diamond_case(1, None, body, None);
     assert_eq!(baseline.len(), 1, "{stats}");
     assert_eq!(baseline[0].records.len(), expected_records, "串行基准的合并记录数：{label}");
     let mut expected =
@@ -1459,9 +1441,9 @@ fn check_nested_b(body: Body, label: &'static str) {
         assert_ne!(point, "context", "没有线程名额时必须留在当前 Solver");
         Ok(())
     });
-    assert_eq!(diamond_case(1, true, Some(single), body, None).0, baseline);
+    assert_eq!(diamond_case(1, Some(single), body, None).0, baseline);
     assert_eq!(exhausted.load(Ordering::Relaxed), expected_tasks, "单线程触及名额上限的次数：{label}");
-    assert_eq!(diamond_case(2, true, None, body, None).0, baseline);
+    assert_eq!(diamond_case(2, None, body, None).0, baseline);
     let (observed, log, _) = ordered(4, "worker_claimed", "a_join", label);
     let imports = log.iter().filter(|(point, _)| point == "imported").count();
     assert_eq!(imports, expected_tasks, "并行执行导入的 B 臂数：{label}");
@@ -1500,7 +1482,7 @@ fn region_arm_nested_imports_guarded_assertions() {
 
 #[test]
 fn region_arm_nested_preserves_repeated_register_reads() {
-    let mut baseline = diamond_case(4, false, None, Body::OrderedReads, None).0;
+    let mut baseline = diamond_case(1, None, Body::OrderedReads, None).0;
     let (mut out, log, _) = ordered(4, "worker_claimed", "a_join", "ordered_reads");
     // 多个 worker 可按任意顺序交付终态。按可达输入输出对齐路径，保留每条路径内的事件顺序。
     baseline.sort_by(|a, b| a.results.cmp(&b.results));
@@ -1533,7 +1515,7 @@ fn region_arm_nested_error_leaf_delivered_once() {
         return;
     }
     crate::config::RegionOptions { arm_error_leaf: true, defer_exit_check: true, ..Default::default() }.configure();
-    let mut baseline = diamond_case(1, false, None, Body::ErrorLeaf, None).0;
+    let mut baseline = diamond_case(1, None, Body::ErrorLeaf, None).0;
     let (mut output, log, _) = ordered(2, "worker_claimed", "a_join", "error_leaf");
     assert_eq!(log.iter().filter(|(p, _)| p == "imported_error").count(), 1, "{log:?}");
     assert!(log.iter().any(|(point, _)| point == "imported"));
@@ -1542,7 +1524,7 @@ fn region_arm_nested_error_leaf_delivered_once() {
     output.sort_by_key(|o| o.results.len());
     assert_eq!(output[0].results, BTreeSet::from([(false, true, true)]));
     assert_eq!(baseline, output);
-    let mut expected = diamond_case(1, false, None, Body::WriteThenError, None).0;
+    let mut expected = diamond_case(1, None, Body::WriteThenError, None).0;
     let (mut actual, hooks, _) = ordered(2, "worker_claimed", "a_join", "write_error");
     assert!(hooks.iter().any(|(point, _)| point == "imported_error"), "{hooks:?}");
     actual.sort_by_key(|o| o.results.len());
@@ -1550,7 +1532,7 @@ fn region_arm_nested_error_leaf_delivered_once() {
     assert_eq!(actual.len(), 2);
     assert_eq!(actual[0].results, BTreeSet::from([(false, false, true)]));
     assert_eq!(actual, expected);
-    let mut expected = diamond_case(4, false, None, Body::ErrorInB, None).0;
+    let mut expected = diamond_case(1, None, Body::ErrorInB, None).0;
     let (mut output, log, _) = ordered(4, "worker_claimed", "a_join", "error_in_b");
     assert_eq!(log.iter().filter(|(p, _)| p == "imported_error").count(), 2, "错误叶须穿过内外两个出口");
     expected.sort_by_key(|o| o.results.len());
@@ -1629,8 +1611,8 @@ fn region_arm_waiter_runs_nested_b_without_another_thread() {
         }
         Ok(())
     });
-    let observed = diamond_case(2, true, Some(hook), Body::Nested, None).0;
-    assert_eq!(observed, diamond_case(2, false, None, Body::Nested, None).0);
+    let observed = diamond_case(2, Some(hook), Body::Nested, None).0;
+    assert_eq!(observed, diamond_case(1, None, Body::Nested, None).0);
     let log = threads.lock().unwrap();
     let root = log.iter().find(|(p, _)| p == "a_join").unwrap().1;
     let helpers: Vec<_> = log.iter().filter(|(p, _)| p == "helping").map(|(_, id)| *id).collect();
@@ -1665,8 +1647,8 @@ fn check_sequential_siblings_reuse() {
         }
         Ok(())
     });
-    let result = diamond_case(2, true, Some(hook), Body::SiblingReuse, None).0;
-    assert_eq!(result, diamond_case(2, false, None, Body::SiblingReuse, None).0);
+    let result = diamond_case(2, Some(hook), Body::SiblingReuse, None).0;
+    assert_eq!(result, diamond_case(1, None, Body::SiblingReuse, None).0);
     let workers = workers.lock().unwrap();
     assert_eq!(imports.load(Ordering::Relaxed), 2, "两个 B 后缀都应导入");
     assert_eq!(workers.len(), 2);
@@ -1685,9 +1667,8 @@ fn region_arm_nested_worker_panic_wakes_parent() {
         }
         Ok(())
     });
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        diamond_case(4, true, Some(hook), Body::Nested, None)
-    }));
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| diamond_case(4, Some(hook), Body::Nested, None)));
     assert_eq!(count.load(Ordering::Relaxed), 3, "触发内层 B 的上下文创建次数");
     assert!(result.is_err(), "作用域必须把 worker panic 传播到运行入口");
 }
@@ -1696,7 +1677,7 @@ fn region_arm_nested_worker_panic_wakes_parent() {
 #[ignore = "比较同线程数的真实菱形程序墙钟"]
 fn region_arm_nested_wall_time() {
     for (name, body) in [("two", Body::Nested), ("three", Body::ThreeLevels)] {
-        let baseline = diamond_case(4, false, None, body, None).0;
+        let baseline = diamond_case(1, None, body, None).0;
         assert_eq!(baseline.len(), 1);
         eprintln!(
             "fixture {name} records={} events={} reads={}",
@@ -1716,7 +1697,7 @@ fn region_arm_nested_wall_time() {
                     Ok(())
                 });
                 let now = Instant::now();
-                let observed = diamond_case(4, parallel, Some(hook), body, None).0;
+                let observed = diamond_case(if parallel { 4 } else { 1 }, Some(hook), body, None).0;
                 let elapsed = now.elapsed().as_micros();
                 assert_eq!(observed, baseline);
                 eprintln!("diamond {name} {round} {parallel} {elapsed} {}", imported.load(Ordering::Relaxed));
@@ -1896,15 +1877,12 @@ fn region_arm_error_certification_balances_contiguous_chunks() {
     };
     let parallel = run(5, 3, "");
     let serial = run(5, 0, "");
-    let disabled = run(5, 3, "[path_merge]\narms_as_tasks = false");
     let one = run(1, 3, "");
     assert_eq!(parallel.chunks, [vec![0, 1], vec![2], vec![3], vec![4]]);
     assert_eq!(serial.chunks, [vec![0, 1, 2, 3, 4]]);
-    assert_eq!(disabled.chunks, serial.chunks);
-    assert_eq!((parallel.workers, serial.workers, disabled.workers, one.workers), (3, 0, 0, 0));
+    assert_eq!((parallel.workers, serial.workers, one.workers), (3, 0, 0));
     assert_eq!(parallel.leaves.iter().map(|(_, index, _, _)| *index).collect::<Vec<_>>(), [0, 2, 3]);
     assert_eq!(parallel.leaves, serial.leaves);
-    assert_eq!(disabled.leaves, serial.leaves);
     assert_eq!(one.chunks, [vec![0]]);
     assert_eq!(one.leaves.iter().map(|(_, index, _, _)| *index).collect::<Vec<_>>(), [0]);
 }

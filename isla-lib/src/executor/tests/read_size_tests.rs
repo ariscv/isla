@@ -15,7 +15,6 @@ fn zero_byte_read_is_allowed_when_resolving_memory_width() {
         return;
     }
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-    crate::config::RegionOptions { symbolic_scalar_resolver: true, ..Default::default() }.configure();
     let context = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&context);
     let mut frame = make_frame(vec![Instr::End]);
@@ -38,7 +37,6 @@ fn read_with_finite_size(no_smt: bool, strategy: Option<MergeStrategy>, constrai
 
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = true;
     config.solver_options.no_smt = no_smt;
     let context = Context::new(config);
     let verification = Context::new(Config::new());
@@ -213,7 +211,7 @@ fn finite_domain_shifted_memory_width_reaches_slice() {
     use super::symbolic_finite_domain_tests::run_length_consumer;
     use Formula::{Bvmul, Bvsub, Extract, Not, Var};
 
-    let (results, queries) = run_length_consumer(true, true, B64::ones, |solver, address, variable| {
+    let (results, queries) = run_length_consumer(true, B64::ones, |solver, address, variable| {
         let low = solver.define_bitvector(Extract(2, 0, Box::new(Var(address))), info());
         solver.assert(Not(Box::new(equal(low, 0, 3))));
         let unary = primop::unary_primops();

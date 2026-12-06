@@ -186,7 +186,7 @@ pub(super) fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashM
             {
                 None
             } else {
-                instruction_effect(*function, pc, instr, shared, &HashMap::new(), false)
+                instruction_effect(*function, pc, instr, shared, &HashMap::new())
             };
             let mut reads = HashSet::new();
             let mut destination = None;
@@ -259,19 +259,15 @@ pub(super) fn instruction_effect<B: BV>(
     instr: &Instr<Name, B>,
     shared: &SharedState<B>,
     summaries: &HashMap<Name, FunctionEffect>,
-    defer_call_effect_checks: bool,
 ) -> Option<CachedReject> {
     match instr {
         Instr::Call(_, _, function, _, _) if shared.functions.contains_key(function) => {
             let summary = summaries.get(function).expect("IR 函数必须有收敛的效应摘要");
-            // 调用方可把被调函数中的宿主调用检查延后到实际执行位置。
+            // 被调函数中的宿主调用检查延后到实际执行位置。
             return summary
                 .rejection
                 .as_ref()
-                .filter(|rejection| {
-                    !summary.non_returning
-                        && !(defer_call_effect_checks && rejection.reason == SpeculativeRejectReason::HostIo)
-                })
+                .filter(|rejection| !summary.non_returning && rejection.reason != SpeculativeRejectReason::HostIo)
                 .cloned();
         }
         _ => (),

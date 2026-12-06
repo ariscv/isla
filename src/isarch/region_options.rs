@@ -93,14 +93,9 @@ mod tests {
 [solver]
 on_unknown = "dead"
 no_smt = true
-no_smt_keep_bool_proofs = true
-bool_proof_rlimit = 11
-bv_rewrite = false
 
 [path_merge]
 strategy = "flat"
-merge_concrete_values = false
-finite_domain_enumeration = false
 
 [path_merge.diagnostics]
 query_dump_sites = ["f@1", "g@2"]
@@ -112,12 +107,7 @@ query_dump_dir = "queries"
         let args = [
             "--solver-on-unknown=dead",
             "--no-smt",
-            "--no-smt-keep-bool-proofs",
-            "--region-bool-proof-rlimit=11",
-            "--bv-rewrite=false",
             "--merge-strategy=flat",
-            "--merge-concrete-values=false",
-            "--finite-domain-enumeration=false",
             "--query-dump-sites=f@1,g@2",
             "--query-dump-dir=queries",
         ];
@@ -128,8 +118,49 @@ query_dump_dir = "queries"
         let solver = isla_lib::smt::SolverOptions::from_config(&actual);
         assert_eq!(solver, isla_lib::smt::SolverOptions::from_config(&expected));
         assert_eq!(solver.on_unknown, isla_lib::config::PathFailureAction::Dead);
-        assert!(solver.no_smt && solver.keep_bool_proofs);
-        assert!(!solver.bv_rewrite.enabled() && !solver.finite_domain_enumeration && solver.finite_domain_ground_eval);
+        assert!(solver.no_smt);
+    }
+
+    #[test]
+    fn region_options_cli_rejects_retired_toggles() {
+        let mut accepted = Vec::new();
+        for (flag, value) in [
+            ("region-bool-proof-rlimit", "=1"),
+            ("partial-commit-finite-domain", "=true"),
+            ("partial-commit-unknown-z3", "=true"),
+            ("partial-commit-z3-timeout", "=true"),
+            ("partial-commit-z3-resource-exhausted", "=true"),
+            ("partial-commit-deferred-mode", "=true"),
+            ("partial-commit-retry-operand", "=true"),
+            ("partial-commit-prefix", "=true"),
+            ("partial-commit-structure", "=true"),
+            ("partial-commit-control", "=true"),
+            ("merge-poison-slots", "=true"),
+            ("merge-concrete-values", "=true"),
+            ("defer-call-effect-checks", "=true"),
+            ("symbolic-scalar-resolver", "=true"),
+            ("region-defer-range-proofs", "=true"),
+            ("region-defer-ctor-checks", "=true"),
+            ("prune-constant-branches", "=true"),
+            ("region-prefix-compact", "=true"),
+            ("region-loop-fold-shapes", "=true"),
+            ("width-closed-continuation", "=true"),
+            ("finite-domain-enumeration", "=true"),
+            ("bv-rewrite", ""),
+            ("skip-branch-checks", ""),
+            ("skip-bool-proofs", ""),
+            ("no-smt-keep-bool-proofs", ""),
+        ] {
+            let mut limits = ExecutionLimitsConfig::default();
+            match cli(&mut limits, &["--no-smt", &format!("--{flag}{value}")]) {
+                Ok(()) => accepted.push(flag),
+                Err(error) => {
+                    assert_eq!(error, format!("Unrecognized option: '{flag}'"));
+                    assert_eq!(limits, ExecutionLimitsConfig::default());
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
     }
 
     #[test]
@@ -143,47 +174,6 @@ query_dump_dir = "queries"
     }
 
     #[test]
-    fn bv_rewrite_cli_overrides_toml_and_rejects_unknown_rules() {
-        let mut config = ExecutionLimitsConfig::default();
-        let all = isla_lib::smt::rewrite::BvRewrite::parse("true").unwrap();
-        cli(&mut config, &[]).unwrap();
-        assert_eq!(config.solver.bv_rewrite, all);
-        let mut config: ExecutionLimitsConfig = toml::from_str("[solver]\nbv_rewrite=false").unwrap();
-        cli(&mut config, &[]).unwrap();
-        assert!(!config.solver.bv_rewrite.enabled());
-        cli(&mut config, &["--bv-rewrite"]).unwrap();
-        assert_eq!(config.solver.bv_rewrite, all);
-        cli(&mut config, &["--bv-rewrite=false"]).unwrap();
-        assert!(!config.solver.bv_rewrite.enabled());
-        cli(&mut config, &["--bv-rewrite=mask-and,sign-bound"]).unwrap();
-        assert_eq!(isla_lib::config::RegionOptions::from_config(&config).bv_rewrite, config.solver.bv_rewrite);
-        let prior = config.clone();
-        assert!(cli(&mut config, &["--bv-rewrite=unknown"]).is_err());
-        assert_eq!(config, prior);
-    }
-
-    #[test]
-    fn region_options_cli_disables_default_scalar_and_loop_options() {
-        let mut limits = ExecutionLimitsConfig::default();
-        cli(&mut limits, &[]).unwrap();
-        assert!(limits.path_merge.symbolic_scalar_resolver);
-        assert!(limits.path_merge.loop_fold_shapes);
-        assert!(limits.path_merge.prefix_compact);
-        assert!(limits.path_merge.partial_commit_prefix);
-        assert!(limits.path_merge.arms_as_tasks);
-
-        cli(
-            &mut limits,
-            &["--symbolic-scalar-resolver=false", "--region-loop-fold-shapes=false", "--region-prefix-compact=false"],
-        )
-        .unwrap();
-        let options = RegionOptions::from_config(&limits);
-        assert!(!options.symbolic_scalar_resolver);
-        assert!(!options.loop_fold_shapes);
-        assert!(!options.prefix_compact);
-    }
-
-    #[test]
     fn removed_scalar_domain_persist_switch_rejects_toml_and_cli() {
         let error = toml::from_str::<ExecutionLimitsConfig>("[path_merge]\nscalar_domain_persist=false").unwrap_err();
         assert!(error.to_string().contains("unknown field `scalar_domain_persist`"));
@@ -193,27 +183,10 @@ query_dump_dir = "queries"
     }
 
     #[test]
-    fn width_closed_continuation_defaults_on_and_accepts_overrides() {
-        let mut limits = ExecutionLimitsConfig::default();
-        cli(&mut limits, &[]).unwrap();
-        assert!(RegionOptions::from_config(&limits).width_closed_continuation);
-        let table: toml::Value = "[execution_limits.path_merge]\nwidth_closed_continuation=false".parse().unwrap();
-        limits = table["execution_limits"].clone().try_into().unwrap();
-        assert!(!RegionOptions::from_config(&limits).width_closed_continuation);
-        cli(&mut limits, &["--width-closed-continuation"]).unwrap();
-        assert!(RegionOptions::from_config(&limits).width_closed_continuation);
-        cli(&mut limits, &["--width-closed-continuation=false"]).unwrap();
-        assert!(!RegionOptions::from_config(&limits).width_closed_continuation);
-    }
-
-    #[test]
     fn region_options_cli_defaults_and_boolean_overrides() {
         let mut limits = ExecutionLimitsConfig::default();
         cli(&mut limits, &[]).unwrap();
         assert_eq!(limits, ExecutionLimitsConfig::default());
-        assert!(limits.path_merge.merge_concrete_values);
-        assert!(limits.path_merge.defer_call_effect_checks);
-        assert!(limits.path_merge.defer_range_proofs && limits.path_merge.defer_ctor_checks);
         for option in PATH_MERGE_CLI {
             let PathMergeCli::Value { flag, hint: "true|false", implicit_value: None, toml_key, .. } = option else {
                 continue;
@@ -236,17 +209,6 @@ query_dump_dir = "queries"
         for flag in ["--partial-commit-solver=true", "--partial-commit-solver-unknown=true"] {
             assert!(opts.parse([flag]).is_err(), "{flag}");
         }
-    }
-
-    #[test]
-    fn region_options_poison_slots_require_path_merge_section_and_boolean() {
-        for section in ["execution_limits", "execution_limits.solver", "execution_limits.path_merge.diagnostics"] {
-            let value: toml::Value = format!("[{section}]\nmerge_poison_slots=true").parse().unwrap();
-            assert!(value["execution_limits"].clone().try_into::<ExecutionLimitsConfig>().is_err());
-        }
-        let mut limits = ExecutionLimitsConfig::default();
-        assert!(cli(&mut limits, &["--merge-poison-slots=yes"]).is_err());
-        assert!(limits.path_merge.merge_poison_slots);
     }
 
     #[test]
@@ -274,7 +236,6 @@ query_dump_dir = "queries"
         cli(
             &mut limits,
             &[
-                "--region-bool-proof-rlimit=17",
                 "--query-dump-sites=f@1,g@2",
                 "--query-dump-dir=queries",
                 "--same-context-sites=f@1",
@@ -282,19 +243,15 @@ query_dump_dir = "queries"
             ],
         )
         .unwrap();
-        assert_eq!(limits.solver.bool_proof_rlimit, 17);
         let options = RegionOptions::from_config(&limits);
         assert_eq!(options.query_dump_sites, ["f@1", "g@2"]);
         assert_eq!(options.same_context_sites, ["f@1"]);
         assert_eq!(options.query_dump_dir.as_deref(), Some(std::path::Path::new("queries")));
         assert_eq!(options.obligation_dump_dir.as_deref(), Some(std::path::Path::new("obligations")));
-        cli(&mut limits, &["--region-bool-proof-rlimit=0", "--query-dump-sites=", "--same-context-sites="]).unwrap();
-        assert_eq!(limits.solver.bool_proof_rlimit, 0);
+        cli(&mut limits, &["--query-dump-sites=", "--same-context-sites="]).unwrap();
         assert!(limits.path_merge.diagnostics.query_dump_sites.is_empty());
         for value in [
             "--region-defer-exit-check=1",
-            "--region-bool-proof-rlimit=-1",
-            "--region-bool-proof-rlimit=4294967296",
             "--query-dump-dir=",
             "--obligation-dump-dir=",
             "--query-dump-sites=a",
@@ -348,52 +305,19 @@ mod no_smt_port_tests {
 
     #[test]
     fn no_smt_cli_preserves_toml_and_supports_bare_and_false() {
-        for (field, flag) in [
-            ("skip_branch_checks", "skip-branch-checks"),
-            ("skip_bool_proofs", "skip-bool-proofs"),
-            ("no_smt", "no-smt"),
-            ("no_smt_keep_bool_proofs", "no-smt-keep-bool-proofs"),
-        ] {
-            let text = if field == "no_smt_keep_bool_proofs" {
-                format!("no_smt=true\n{field}=true")
-            } else {
-                format!("{field}=true")
-            };
-            let value: toml::Value = format!("[execution_limits.solver]\n{text}").parse().unwrap();
-            let toml: ExecutionLimitsConfig = value["execution_limits"].clone().try_into().unwrap();
-            let mut limits = toml.clone();
-            apply_cli(&parse(&[]), &mut limits).unwrap();
-            assert_eq!(limits, toml);
-            apply_cli(&parse(&[&format!("--{flag}=false")]), &mut limits).unwrap();
-            let expected = if field == "no_smt_keep_bool_proofs" {
-                RegionOptions { no_smt: true, ..Default::default() }
-            } else {
-                RegionOptions::default()
-            };
-            assert_eq!(RegionOptions::from_config(&limits), expected);
-            let args = if field == "no_smt_keep_bool_proofs" {
-                vec!["--no-smt", "--no-smt-keep-bool-proofs"]
-            } else {
-                vec![flag]
-            };
-            let args: Vec<String> = args
-                .into_iter()
-                .map(|arg| if arg.starts_with("--") { arg.into() } else { format!("--{arg}") })
-                .collect();
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            apply_cli(&parse(&args), &mut limits).unwrap();
-            assert_eq!(limits, toml, "裸 flag 应恢复 TOML 的开关");
-            assert!(apply_cli(&parse(&[&format!("--{flag}=1")]), &mut limits).is_err());
-        }
+        let toml = toml::from_str::<ExecutionLimitsConfig>("[solver]\nno_smt=true").unwrap();
+        let mut limits = toml.clone();
+        apply_cli(&parse(&[]), &mut limits).unwrap();
+        assert_eq!(limits, toml);
+        apply_cli(&parse(&["--no-smt=false"]), &mut limits).unwrap();
+        assert_eq!(RegionOptions::from_config(&limits), RegionOptions::default());
+        apply_cli(&parse(&["--no-smt"]), &mut limits).unwrap();
+        assert_eq!(limits, toml);
+        assert!(apply_cli(&parse(&["--no-smt=1"]), &mut limits).is_err());
     }
 
     #[test]
-    fn no_smt_cli_rejects_conflicting_proofs_and_unsafe_modes() {
-        for args in
-            [vec!["--no-smt-keep-bool-proofs"], vec!["--no-smt", "--no-smt-keep-bool-proofs", "--skip-bool-proofs"]]
-        {
-            assert!(apply_cli(&parse(&args), &mut ExecutionLimitsConfig::default()).is_err());
-        }
+    fn no_smt_cli_rejects_unsafe_modes() {
         let options = RegionOptions { no_smt: true, ..Default::default() };
         for args in [
             vec!["solve-state"],

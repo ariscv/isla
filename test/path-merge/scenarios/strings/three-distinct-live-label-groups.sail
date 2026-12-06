@@ -1,11 +1,11 @@
 // --- TOML
-// title = "标签两两不同的片段不得过度合并"
-// intent = "显式关闭不同具体值合并。两个内层分支产生三种标签 p、q、s：(a=0,z=0)->p，(a=0,z=1) 与 (a=1,w=0)->q，(a=1,w=1)->s。当前配置按仍活跃的标签分成三组。四个内层出口按 p、q、s 分三组计算标签。"
+// title = "一次汇合保留三种字符串标签"
+// intent = "两个子区域产生 p、q、s 三种标签。label_bits 按输入守卫读取标签，保留三种字符串对应的输出。"
 // inputs = { path_a = 1, path_z = 1, path_w = 1 }
-// merge_concrete_values = false # 非缺省配置
-// expect_local_rejections = [{ function = "prop", pc = 49, reason = "IncompatibleState" }, { function = "prop", pc = 28, reason = "IncompatibleState" }]
-// must_merge = "(a=0,z=1) 与 (a=1,w=0) 标签同为 q，并成一条。"
-// must_not_merge = "p 与 s 单独保留，不得为了少路径而合并不等价的状态。"
+// must_merge = "四个内层出口合并后共用 label_bits。"
+// expect_local_rejections = []
+//
+//
 // expected_outcomes = [
 //   { input = [0, 0, 0], values = { out_value = "#b000" }, accesses = [] },
 //   { input = [0, 0, 1], values = { out_value = "#b000" }, accesses = [] },
@@ -17,9 +17,9 @@
 //   { input = [1, 1, 1], values = { out_value = "#b110" }, accesses = [] },
 // ]
 // join_probes = [
-//   { probe = "probe_join_after_z", off = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]]], merged = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]]] },
-//   { probe = "probe_join_after_w", off = [[[1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]], merged = [[[1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]] },
-//   { probe = "label_bits", off = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]], [[1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]], merged = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1], [1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]] },
+//   { probe = "probe_join_after_z", off = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]]], merged = [[[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1]]] },
+//   { probe = "probe_join_after_w", off = [[[1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]], merged = [[[1, 0, 0], [1, 0, 1], [1, 1, 0], [1, 1, 1]]] },
+//   { probe = "label_bits", off = [[[0, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 1, 1]], [[1, 0, 0], [1, 1, 0]], [[1, 0, 1], [1, 1, 1]]], merged = [[[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1], [1, 0, 0], [1, 0, 1], [1, 1, 0], [1, 1, 1]]] },
 // ]
 // ---
 default Order dec
@@ -31,7 +31,7 @@ register path_w : bits(1)
 register out_value : bits(3)
 
 function label_bits(k : string) -> bits(2) =
-  if k == "p" then 0b00 else if k == "q" then 0b01 else 0b10
+  if k == "p" then 0b00 else if k == "q" then 0b01 else 0b10 // @fork choose-k-p @fork choose-k-p-2
 
 function probe_join_after_z() -> unit = ()
 
@@ -45,10 +45,10 @@ function prop(a : bits(1), z : bits(1), w : bits(1)) -> bool = {
   var r : bits(1) = 0b0;
   if a == 0b0 then { // @fork choose-a-b0
     if z == 0b0 then { label = "p"; r = 0b0 } else { label = "q"; r = 0b1 }; // @fork choose-z-b0
-    probe_join_after_z()
+    probe_join_after_z() // @join resume-probe-join-after-z
   } else {
     if w == 0b0 then { label = "q"; r = 0b0 } else { label = "s"; r = 0b1 }; // @fork choose-w-b0
-    probe_join_after_w()
+    probe_join_after_w() // @join resume-probe-join-after-w
   };
   out_value = r @ label_bits(label); // @join resume-out-value-r
   let expected : bits(3) =

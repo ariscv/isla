@@ -92,11 +92,7 @@ pub(super) fn concrete_value<B: BV>(
     match value {
         Val::I64(_) | Val::I128(_) | Val::Bits(_) | Val::Bool(_) | Val::Enum(_) => Some(value.clone()),
         Val::Symbolic(sym) => {
-            let domain = if solver.finite_domain_enabled() {
-                solver.resolve_scalar(*sym, info)
-            } else {
-                solver.with_finite_domain(|solver| solver.resolve_scalar(*sym, info))
-            };
+            let domain = solver.resolve_scalar(*sym, info);
             let (FiniteDomain::Known(values) | FiniteDomain::Bounded(values)) = domain else { return None };
             let [literal] = values.as_slice() else { return None };
             typed(literal, ty)

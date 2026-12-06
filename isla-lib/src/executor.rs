@@ -326,7 +326,7 @@ fn check_register_index<B: BV>(
     }
     let limit = smtlib::bits64(count as u64, width);
     let in_bounds = Bvult(Box::new(Var(index)), Box::new(limit.clone()));
-    if solver.defer_safety_check(&in_bounds, true, "register_index_obligation", info) {
+    if solver.defer_safety_check(&in_bounds, "register_index_obligation", info) {
         return Ok(());
     }
     let in_bounds_sat =
@@ -846,13 +846,11 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                 Val::Ctor(ctor_b, v) if *ctor_a == ctor_b => Owned(*v),
                 Val::SymbolicCtor(tag, mut possibilities) => match possibilities.remove(ctor_a) {
                     Some(v) => {
-                        let defer_ctor_checks = crate::config::RegionOptions::current().defer_ctor_checks;
                         let matches_tag = smtlib::Exp::Eq(Box::new(smtlib::Exp::Var(tag)), Box::new(ctor_a.to_smt()));
-                        if (defer_ctor_checks || !speculative || !solver.region_queries_deferred())
-                            && (solver.path_implies_tag(tag, *ctor_a)
-                                || (solver.validates_candidates()
-                                    && !solver.region_queries_deferred()
-                                    && solver.latest_guard_matches(&matches_tag)))
+                        if solver.path_implies_tag(tag, *ctor_a)
+                            || (solver.validates_candidates()
+                                && !solver.region_queries_deferred()
+                                && solver.latest_guard_matches(&matches_tag))
                         {
                             // 标签来自当前到达域；延迟模式继续由原出口认证整条路径。
                             if let Some(result) = solver.check_sat_for_arm(info) {
@@ -868,9 +866,7 @@ fn eval_exp_with_accessor<'state, 'ir, B: BV>(
                             );
                             return Ok(Owned(v));
                         }
-                        if speculative
-                            && solver.defer_safety_check(&matches_tag, defer_ctor_checks, "ctor_obligation", info)
-                        {
+                        if speculative && solver.defer_safety_check(&matches_tag, "ctor_obligation", info) {
                             return Ok(Owned(v));
                         }
                         let mismatch = smtlib::Exp::Not(Box::new(matches_tag.clone()));
@@ -2411,9 +2407,7 @@ fn run_loop<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     if let Some(guard) = frame.pending_join_branch.take() {
         region_merge::specialize::branch(frame, solver, &guard, true);
     }
-    if frame.local_state.concrete_choices.is_none()
-        && task_state.execution_limits.as_ref().is_some_and(|limits| limits.merge_concrete_values)
-    {
+    if frame.local_state.concrete_choices.is_none() && task_state.execution_limits.is_some() {
         cost::make_mut(&mut frame.local_state).concrete_choices = Some(HashMap::new());
     }
     let cost_scope = cost::Scope::enter(cost::Category::Interpreter);
@@ -2747,10 +2741,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
         // 被调函数的循环参数拆分可能从当前调用进入更深的恢复点。
         let call_region = frame.has_shared_entries()
             && matches!(&frame.instrs[frame.pc], Instr::Call(_, _, _, args, _) if !args.is_empty())
-            && task_state
-                .execution_limits
-                .as_ref()
-                .is_some_and(|limits| limits.merge_concrete_values && limits.region_loop_analysis)
+            && task_state.execution_limits.as_ref().is_some_and(|limits| limits.region_loop_analysis)
             && region_merge::policy(frame, task_state, stats::instr_source_loc(&frame.instrs[frame.pc]).unwrap())
                 != crate::config::MergeMode::Off
             && frame.entry_boundaries().any(|(_, pc)| pc == frame.pc);
@@ -2839,7 +2830,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                 // 只对本次条件做结构判定，可读取有限域前缀。不查询 SMT，也不重复求值 IR。
                 let value = if let Some(jump) = region_merge::loop_control::iteration_jump(frame) {
                     Val::Bool(jump)
-                } else if crate::config::RegionOptions::current().prune_constant_branches {
+                } else {
                     match value {
                         Val::Symbolic(v) => match solver.structural_bool(&smtlib::Exp::Var(v)) {
                             Some(value) => {
@@ -2850,8 +2841,6 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                         },
                         value => value,
                     }
-                } else {
-                    value
                 };
                 frame.pending_retry_operand = None;
                 if !frame.local_state.expression_values.is_empty() {
@@ -3025,7 +3014,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                     }
                                     if region_merge::can_split_nested_branch(frame, task_state)
                                         && (policy_decision.is_some()
-                                            || (reason.verified_prefix(crate::config::RegionOptions::current())
+                                            || (reason.verified_prefix()
                                                 && !region_merge::prefix_commit::can_capture(frame, reason)))
                                     {
                                         region_merge::separate_nested_branch(v, *target, frame, solver);
@@ -5196,6 +5185,7 @@ mod tests {
     mod boundary_regression_tests;
     mod cow_tests;
     mod ctor_and_address_split_tests;
+    mod guarded_string_consumer_tests;
     mod merge_history_tests;
     mod merged_read_and_ifetch_tests;
     mod nested_enum_tests;
@@ -9904,7 +9894,7 @@ mod tests {
                     RegisterBindings::new(),
                     lets,
                 );
-                assert_eq!(results.len(), 2);
+                assert_eq!(results.len(), if enabled { 1 } else { 2 });
                 assert!(results.iter().all(|r| matches!(r, Ok(Run::Finished(Val::I128(3))))));
             }
         }
@@ -12192,23 +12182,17 @@ mod tests {
                     Instr::PrimopBinary(Loc::Id(RETURN), pow, Exp::I128(2), Exp::Id(exponent), info()),
                     Instr::End,
                 ];
-                let results = run_all_with_bindings(
+                let mut values: Vec<_> = run_all_observed(
                     instrs,
                     retry_test_limits(enabled),
-                    empty_shared_state(),
+                    &empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
-                );
-                let errors: Vec<_> = results.iter().filter_map(|r| r.as_ref().err().map(ToString::to_string)).collect();
-                eprintln!("位向量转整数后乘方：合流={enabled}，错误={errors:?}");
-                assert!(errors.is_empty(), "指数为 1/2 的两条分支都应完成");
-                let mut values: Vec<_> = results
-                    .into_iter()
-                    .map(|result| match result.unwrap() {
-                        Run::Finished(Val::I128(value)) => value,
-                        _ => panic!("乘方必须返回具体整数"),
-                    })
-                    .collect();
+                    |result, solver| observe_integer_outcomes(result, solver, &[2, 4]),
+                )
+                .into_iter()
+                .flatten()
+                .collect();
                 values.sort_unstable();
                 assert_eq!(values, vec![2, 4]);
             }
@@ -13413,14 +13397,16 @@ fn zcaller(za, zb) {
         let (_, _, body) = &arch.shared_state.functions[&entry];
         assert!(matches!(body[6], Instr::PrimopVariadic(..)));
         for merge in [false, true] {
-            let mut results = run_all_with_shared_bindings(
+            let mut results = run_all_observed(
                 body.to_vec(),
                 retry_test_limits(merge),
                 &arch.shared_state,
                 arch.regs.clone(),
                 arch.lets.clone(),
+                observe_finished,
             )
             .into_iter()
+            .flatten()
             .map(|outcome| match outcome.unwrap() {
                 Run::Finished(Val::Bits(bits)) => bits.lower_u64(),
                 _ => panic!("模型原语必须返回一字节结果"),
@@ -14009,10 +13995,7 @@ fn zcaller(za, zb) {
     }
 
     fn retry_test_limits(path_merging: bool) -> ExecutionLimits {
-        // 这些旧重试夹具逐个检查具体候选。指令级汇合另由 region_consumer_tests 验证。
-        let mut limits = ExecutionLimits::default().with_path_merging(path_merging);
-        limits.merge_concrete_values = false;
-        limits
+        ExecutionLimits::default().with_path_merging(path_merging)
     }
 
     fn make_frame_with_bindings<'ir>(
@@ -14055,7 +14038,8 @@ fn zcaller(za, zb) {
             let equal = match &concrete {
                 Val::String(_) => primop::eq_string(value.clone(), concrete.clone(), solver, info()).unwrap(),
                 Val::Bool(_) => primop::eq_anything(value.clone(), concrete.clone(), solver, info()).unwrap(),
-                _ => panic!("预期字符串或布尔观测"),
+                Val::Bits(_) => primop::eq_bits(value.clone(), concrete.clone(), solver, info()).unwrap(),
+                _ => panic!("预期字符串、布尔值或位向量观测"),
             };
             values.push(concrete);
             match equal {
@@ -14096,6 +14080,37 @@ fn zcaller(za, zb) {
             }
             other => other,
         }
+    }
+
+    fn observe_integer_outcomes(
+        result: Result<Run<B64>, ExecError>,
+        solver: &mut Solver<B64>,
+        expected: &[i128],
+    ) -> Vec<i128> {
+        let Run::Finished(value) = result.unwrap() else { panic!("整数消费者未正常完成") };
+        let value = crate::primop_util::smt_value(&value, info()).unwrap();
+        let equals =
+            |candidate| smtlib::Exp::Eq(Box::new(value.clone()), Box::new(crate::primop_util::smt_i128(candidate)));
+        let allowed =
+            expected.iter().copied().map(equals).reduce(|a, b| smtlib::Exp::Or(Box::new(a), Box::new(b))).unwrap();
+        assert_eq!(solver.check_sat_with(&smtlib::Exp::Not(Box::new(allowed)), info()), SmtResult::Unsat);
+        expected
+            .iter()
+            .copied()
+            .filter(|&value| solver.check_sat_with(&equals(value), info()).is_sat().unwrap())
+            .collect()
+    }
+
+    fn observe_widths(result: Result<Run<B64>, ExecError>, solver: &mut Solver<B64>) -> Vec<u32> {
+        let Run::Finished(value) = result.unwrap() else { panic!("位宽消费者未正常完成") };
+        let width = match &value {
+            Val::Vector(values) => Val::I128(values.len() as i128),
+            _ => primop::length(value, solver, info()).unwrap(),
+        };
+        observe_integer_outcomes(Ok(Run::Finished(width)), solver, &[8, 16])
+            .into_iter()
+            .map(|width| u32::try_from(width).unwrap())
+            .collect()
     }
 
     fn run_all_observed<'ir, T>(
@@ -16750,7 +16765,7 @@ fn zmemreadfork(zu) {
             assert_eq!(solver.check_sat_with(&wrong, info()), crate::smt::SmtResult::Unsat);
             let cond = test_name(180);
             let exponent = test_name(181);
-            let results = run_all_with_bindings(
+            let results = run_all_observed(
                 vec![
                     Instr::Decl(cond, Ty::Bool, info()),
                     Instr::Decl(exponent, Ty::I128, info()),
@@ -16762,12 +16777,14 @@ fn zmemreadfork(zu) {
                     Instr::End,
                 ],
                 retry_test_limits(true),
-                empty_shared_state(),
+                &empty_shared_state(),
                 RegisterBindings::new(),
                 HashMap::default(),
+                |result, solver| observe_integer_outcomes(result, solver, &[9, 27]),
             );
-            assert_eq!(results.len(), 2);
-            assert!(results.iter().all(Result::is_ok));
+            let mut values: Vec<_> = results.into_iter().flatten().collect();
+            values.sort_unstable();
+            assert_eq!(values, [9, 27]);
         }
 
         #[test]
@@ -17390,27 +17407,17 @@ fn zmemreadfork(zu) {
                     Instr::Copy(Loc::Id(RETURN), Exp::Id(buffer), info()),
                     Instr::End,
                 ];
-                let results = run_all_with_bindings(
+                let mut widths: Vec<_> = run_all_observed(
                     instrs,
                     retry_test_limits(enabled),
-                    empty_shared_state(),
+                    &empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
-                );
-                let finished = results.iter().filter(|r| matches!(r, Ok(Run::Finished(_)))).count();
-                let errors: Vec<_> = results.iter().filter_map(|r| r.as_ref().err().map(ToString::to_string)).collect();
-                eprintln!(
-                    "第七轮未覆盖的长度消费者：算子={consumer}，合并={enabled}，完成={finished}，错误={errors:?}"
-                );
-                assert!(errors.is_empty(), "合法动态长度路径不应在合并后失败");
-                let mut widths: Vec<_> = results
-                    .iter()
-                    .filter_map(|result| match result {
-                        Ok(Run::Finished(Val::Bits(bits))) => Some(bits.len()),
-                        Ok(Run::Finished(Val::Vector(values))) => Some(values.len() as u32),
-                        _ => None,
-                    })
-                    .collect();
+                    observe_widths,
+                )
+                .into_iter()
+                .flatten()
+                .collect();
                 widths.sort_unstable();
                 assert_eq!(widths, vec![8, 16], "必须完成两个不同长度候选");
             }
@@ -17479,26 +17486,17 @@ fn zmemreadfork(zu) {
                     Instr::Copy(Loc::Id(RETURN), Exp::Id(buffer), info()),
                     Instr::End,
                 ];
-                let results = run_all_with_bindings(
+                let mut values: Vec<_> = run_all_observed(
                     instrs,
                     retry_test_limits(enabled),
-                    empty_shared_state(),
+                    &empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
-                );
-                let finished = results.iter().filter(|r| matches!(r, Ok(Run::Finished(_)))).count();
-                let errors: Vec<_> = results.iter().filter_map(|r| r.as_ref().err().map(ToString::to_string)).collect();
-                eprintln!(
-                    "第七轮未覆盖的长度消费者：算子={consumer}，合并={enabled}，完成={finished}，错误={errors:?}"
-                );
-                assert!(errors.is_empty(), "两个具体整数幂应在合并后仍能执行");
-                let mut values: Vec<_> = results
-                    .iter()
-                    .filter_map(|r| match r {
-                        Ok(Run::Finished(Val::I128(v))) => Some(*v),
-                        _ => None,
-                    })
-                    .collect();
+                    |result, solver| observe_integer_outcomes(result, solver, &[256, 65536]),
+                )
+                .into_iter()
+                .flatten()
+                .collect();
                 values.sort_unstable();
                 assert_eq!(values, vec![256, 65536]);
             }
@@ -17567,27 +17565,17 @@ fn zmemreadfork(zu) {
                     Instr::Copy(Loc::Id(RETURN), Exp::Id(buffer), info()),
                     Instr::End,
                 ];
-                let results = run_all_with_bindings(
+                let mut widths: Vec<_> = run_all_observed(
                     instrs,
                     retry_test_limits(enabled),
-                    empty_shared_state(),
+                    &empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
-                );
-                let finished = results.iter().filter(|r| matches!(r, Ok(Run::Finished(_)))).count();
-                let errors: Vec<_> = results.iter().filter_map(|r| r.as_ref().err().map(ToString::to_string)).collect();
-                eprintln!(
-                    "第七轮未覆盖的长度消费者：算子={consumer}，合并={enabled}，完成={finished}，错误={errors:?}"
-                );
-                assert!(errors.is_empty(), "合法动态长度路径不应在合并后失败");
-                let mut widths: Vec<_> = results
-                    .iter()
-                    .filter_map(|result| match result {
-                        Ok(Run::Finished(Val::Bits(bits))) => Some(bits.len()),
-                        Ok(Run::Finished(Val::Vector(values))) => Some(values.len() as u32),
-                        _ => None,
-                    })
-                    .collect();
+                    observe_widths,
+                )
+                .into_iter()
+                .flatten()
+                .collect();
                 widths.sort_unstable();
                 assert_eq!(widths, vec![8, 16], "必须完成两个不同长度候选");
             }
@@ -17668,25 +17656,17 @@ fn zmemreadfork(zu) {
                     Instr::Copy(Loc::Id(RETURN), Exp::Id(buffer), info()),
                     Instr::End,
                 ];
-                let results = run_all_with_bindings(
+                let mut widths: Vec<_> = run_all_observed(
                     instrs,
                     retry_test_limits(enabled),
-                    empty_shared_state(),
+                    &empty_shared_state(),
                     RegisterBindings::new(),
                     HashMap::default(),
-                );
-                let finished = results.iter().filter(|r| matches!(r, Ok(Run::Finished(_)))).count();
-                let errors: Vec<_> = results.iter().filter_map(|r| r.as_ref().err().map(ToString::to_string)).collect();
-                eprintln!("第六轮 I64 动态长度：算子={consumer}，合并={enabled}，完成={finished}，错误={errors:?}");
-                assert!(errors.is_empty(), "合法动态长度路径不应在合并后失败");
-                let mut widths: Vec<_> = results
-                    .iter()
-                    .filter_map(|result| match result {
-                        Ok(Run::Finished(Val::Bits(bits))) => Some(bits.len()),
-                        Ok(Run::Finished(Val::Vector(values))) => Some(values.len() as u32),
-                        _ => None,
-                    })
-                    .collect();
+                    observe_widths,
+                )
+                .into_iter()
+                .flatten()
+                .collect();
                 widths.sort_unstable();
                 assert_eq!(widths, vec![8, 16], "必须完成两个不同长度候选");
             }

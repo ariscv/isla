@@ -15,7 +15,7 @@
 //   { probe = "check_result", off = [[[0, 0]], [[0, 1]], [[1, 0], [1, 1]]], merged = [["*"]] },
 //   { probe = "probe_join_inner", off = [[[0, 0]], [[0, 1]]], merged = [[[0, 0], [0, 1]]] },
 // ]
-// path_merge = { defer_exit_check = true, partial_commit_deferred_mode = true, partial_commit_prefix = true }
+// path_merge = { defer_exit_check = true }
 // ---
 default Order dec
 $include <prelude.sail>

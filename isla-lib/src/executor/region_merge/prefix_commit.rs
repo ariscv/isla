@@ -27,16 +27,15 @@ pub(in crate::executor) struct Instruction<'ir, 'task, B: BV> {
 }
 
 fn reason_enabled<B>(frame: &LocalFrame<B>, reason: SpeculativeRejectReason) -> bool {
-    let options = crate::config::RegionOptions::current();
     if frame
         .region_execution
         .as_ref()
         .and_then(|execution| execution.verified_prefix.as_ref())
         .is_some_and(|cut| cut.resume_in_parent && !cut.can_resume_normally)
     {
-        reason.nested_verified_prefix(options)
+        reason.nested_verified_prefix()
     } else {
-        reason.verified_prefix(options)
+        reason.verified_prefix()
     }
 }
 
@@ -192,9 +191,7 @@ pub(super) fn prepare_frontiers<'ir, B: BV>(
             arm.region_execution = frame.region_execution.clone();
             if let Some(error) = cut {
                 let reason = error.rejection_reason().unwrap();
-                if arm.region_execution.is_some()
-                    && !reason.nested_verified_prefix(crate::config::RegionOptions::current())
-                {
+                if arm.region_execution.is_some() && !reason.nested_verified_prefix() {
                     // 该指令需要普通执行。由父组织者携带互补前沿继续向外固化。
                     let parent = arm.region_execution.as_mut().unwrap().verified_prefix.as_mut().unwrap();
                     assert!(parent.can_resume_normally, "父组织者必须能继续交付切点");

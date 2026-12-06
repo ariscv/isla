@@ -100,12 +100,7 @@ fn expr_sort(exp: &Exp<Name>, id_sort: &impl Fn(Name) -> Option<ScalarSort>) -> 
 
 /// 只有证明所有可到达循环出口的状态可以无条件汇合，才可丢弃早期成员。
 /// 这是对少量类型保持原语的归纳证明。未识别的赋值、调用及顺序约束交给闭合后的规划。
-pub(super) fn exits_always_compatible<B: BV>(
-    base: &LocalFrame<B>,
-    region: &Region,
-    solver: &Solver<B>,
-    merge_concrete_values: bool,
-) -> bool {
+pub(super) fn exits_always_compatible<B: BV>(base: &LocalFrame<B>, region: &Region, solver: &Solver<B>) -> bool {
     use std::ptr::fn_addr_eq;
     type Sort = smtlib::Ty;
 
@@ -195,10 +190,6 @@ pub(super) fn exits_always_compatible<B: BV>(
             _ => return false,
         };
         let Some(sort) = sort else { return false };
-        if !merge_concrete_values && sort == (Sort::BitVec(128), false) {
-            // 具体整数、符号整数的可合关系在严格模式下不具传递性。
-            return false;
-        }
         written.insert(slot);
         if slot == RETURN {
             if return_sort.as_ref().is_some_and(|previous| previous != &sort) {

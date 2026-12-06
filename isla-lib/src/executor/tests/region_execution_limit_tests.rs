@@ -165,6 +165,7 @@ fn region_nested_limit_uses_each_members_prefix_and_sampling_signature() {
 
 #[test]
 fn continuation_contract_sequential_delivers_register_write() {
+    use super::super::nested_merge_failure_tests::{vector_arm, vector_head};
     let mut shared = empty_shared_state();
     let reg = shared.symtab.intern("zsequential_output");
     shared.registers.insert(reg, Ty::Bool);
@@ -172,25 +173,25 @@ fn continuation_contract_sequential_delivers_register_write() {
     let copy = |slot, exp| Instr::Copy(Loc::Id(slot), exp, info());
     let program = vec![
         Instr::Jump(input(0), 4, info()),
-        copy(value, Exp::String("left".into())),
+        vector_arm(value, 1, true),
         copy(reg, Exp::Bool(true)),
         Instr::Goto(6),
-        copy(value, Exp::String("right".into())),
+        vector_arm(value, 2, false),
         copy(reg, Exp::Bool(true)),
         Instr::Jump(input(1), 9, info()),
-        Instr::PrimopBinary(Loc::Id(compared), primop::eq_string, Exp::Id(value), Exp::String("left".into()), info()),
+        vector_head(compared, value),
         Instr::Goto(10),
         copy(compared, Exp::Bool(false)),
         copy(RETURN, Exp::Call(crate::ir::Op::And, vec![Exp::Id(compared), Exp::Id(reg)])),
         Instr::End,
     ];
     let run = |merge| {
-        let mut limits = ExecutionLimits::default().with_path_merging(merge);
-        limits.merge_concrete_values = false;
+        let limits = ExecutionLimits::default().with_path_merging(merge);
         paths_with_state(program.clone(), &shared, 2, limits, crate::memory::Memory::new(), |frame| {
-            frame
-                .vars_mut()
-                .extend([(value, UVal::Init(Val::String("".into()))), (compared, UVal::Init(Val::Bool(false)))]);
+            frame.vars_mut().extend([
+                (value, UVal::Init(Val::Vector(vec![Val::Bool(true)]))),
+                (compared, UVal::Init(Val::Bool(false))),
+            ]);
         })
     };
     let plain = run(false);
@@ -209,6 +210,7 @@ fn continuation_contract_sequential_delivers_register_write() {
 
 #[test]
 fn continuation_contract_sequential_keeps_visible_writes_in_order() {
+    use super::super::nested_merge_failure_tests::{vector_arm, vector_head};
     use smtlib::Exp::{Bool, Not, Var};
     let mut shared = empty_shared_state();
     let a = shared.symtab.intern("zsequential_a");
@@ -217,18 +219,18 @@ fn continuation_contract_sequential_keeps_visible_writes_in_order() {
     let [label, result] = [910, 911].map(test_name);
     let copy = |slot, exp| Instr::Copy(Loc::Id(slot), exp, info());
     let program = vec![
-        Instr::Decl(label, Ty::String, info()),
+        Instr::Decl(label, Ty::Vector(Box::new(Ty::Bool)), info()),
         Instr::Jump(input(0), 6, info()),
-        copy(label, Exp::String("left".into())),
+        vector_arm(label, 1, true),
         copy(a, Exp::Bool(true)),
         copy(b, Exp::Bool(true)),
         Instr::Goto(9),
-        copy(label, Exp::String("right".into())),
+        vector_arm(label, 2, false),
         copy(b, Exp::Bool(false)),
         copy(a, Exp::Bool(false)),
         copy(a, Exp::Bool(false)),
         Instr::Jump(input(1), 13, info()),
-        Instr::PrimopBinary(Loc::Id(result), primop::eq_string, Exp::Id(label), Exp::String("left".into()), info()),
+        vector_head(result, label),
         Instr::Goto(14),
         copy(result, Exp::Bool(false)),
         copy(RETURN, Exp::Id(result)),
@@ -236,7 +238,6 @@ fn continuation_contract_sequential_keeps_visible_writes_in_order() {
     ];
     let run = |merge, strategy| {
         let mut limits = ExecutionLimits::default().with_path_merging(merge);
-        limits.merge_concrete_values = false;
         limits.merge_strategy = strategy;
         paths_with_state(program.clone(), &shared, 2, limits, crate::memory::Memory::new(), |frame| {
             frame.vars_mut().insert(result, UVal::Init(Val::Bool(false)));
@@ -280,6 +281,7 @@ fn continuation_contract_sequential_keeps_visible_writes_in_order() {
 
 #[test]
 fn continuation_contract_sequential_keeps_call_and_return_together() {
+    use super::super::nested_merge_failure_tests::{vector_arm, vector_head};
     use crate::smt::{test_queries::with_solver_options, SolverOptions};
     use smtlib::Exp::{Bool, Not, Var};
     let mut shared = empty_shared_state();
@@ -290,22 +292,21 @@ fn continuation_contract_sequential_keeps_call_and_return_together() {
     let body = Box::leak(Box::new([copy(RETURN, Exp::Unit), Instr::End]));
     shared.functions.insert(callee, (vec![], &Ty::Unit, body));
     let program = vec![
-        Instr::Decl(label, Ty::String, info()),
+        Instr::Decl(label, Ty::Vector(Box::new(Ty::Bool)), info()),
         Instr::Jump(input(0), 4, info()),
-        copy(label, Exp::String("left".into())),
+        vector_arm(label, 1, true),
         Instr::Goto(5),
-        copy(label, Exp::String("right".into())),
+        vector_arm(label, 2, false),
         Instr::Call(Loc::Id(unused), false, callee, vec![], info()),
         copy(unused, Exp::Unit),
         Instr::Jump(input(1), 10, info()),
-        Instr::PrimopBinary(Loc::Id(result), primop::eq_string, Exp::Id(label), Exp::String("left".into()), info()),
+        vector_head(result, label),
         Instr::Goto(11),
         copy(result, Exp::Bool(false)),
         copy(RETURN, Exp::Id(result)),
         Instr::End,
     ];
-    let mut limits = ExecutionLimits::default().with_path_merging(true);
-    limits.merge_concrete_values = false;
+    let limits = ExecutionLimits::default().with_path_merging(true);
     for no_smt in [false, true] {
         let paths = with_solver_options(SolverOptions { no_smt, ..Default::default() }, || {
             paths_with_state(program.clone(), &shared, 2, limits.clone(), crate::memory::Memory::new(), |frame| {

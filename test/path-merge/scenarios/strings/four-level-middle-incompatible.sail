@@ -1,11 +1,11 @@
 // --- TOML
-// title = "四层嵌套，中间层失败，内外两侧都有已合并内容"
-// intent = "显式关闭不同具体值合并。d（最外）、a、b、c（最内）四层。c 层两臂标签相同，先合并成功；b 层两臂标签 p/q 不同，在 b 的汇合点失败；a、d 层仍合并。没有“最外层/最内层”特殊层。五个分支出口按 p、q 分两组拼接结果。"
+// title = "四层嵌套汇合保留不同字符串"
+// intent = "d、a、b、c 四层分支先后汇合。c 的局部结果与 p、q 两种标签都经各自的守卫传给外层。"
 // inputs = { path_d = 1, path_a = 1, path_b = 1, path_c = 1 }
-// merge_concrete_values = false # 非缺省配置
-// expect_local_rejections = [{ function = "prop", pc = 49, reason = "IncompatibleState" }, { function = "prop", pc = 36, reason = "IncompatibleState" }]
-// must_merge = "最内层 c 的两种取值共用续接。外层使用 p 的片段合为一组，q 单独成组。"
-// must_not_merge = "d=0,a=0,b=1 的标签是 q，单独一条路径。"
+// must_merge = "c 的两种取值共用内层续接，所有输入共用 encode_label 调用。"
+// expect_local_rejections = []
+//
+//
 // expected_outcomes = [
 //   { input = [0, 0, 0, 0], values = { out_value = "#b000" }, accesses = [] },
 //   { input = [0, 0, 0, 1], values = { out_value = "#b010" }, accesses = [] },
@@ -26,7 +26,7 @@
 // ]
 // join_probes = [
 //   { probe = "probe_join_after_c", off = [[[0, 0, 0, 0]], [[0, 0, 0, 1]]], merged = [[[0, 0, 0, 0], [0, 0, 0, 1]]] },
-//   { probe = "encode_label", off = [[[1, 0, 0, 0], [1, 0, 0, 1], [1, 0, 1, 0], [1, 0, 1, 1], [1, 1, 0, 0], [1, 1, 0, 1], [1, 1, 1, 0], [1, 1, 1, 1]], [[0, 1, 0, 0], [0, 1, 0, 1], [0, 1, 1, 0], [0, 1, 1, 1]], [[0, 0, 1, 0], [0, 0, 1, 1]], [[0, 0, 0, 0]], [[0, 0, 0, 1]]], merged = [[[0, 0, 0, 0], [0, 0, 0, 1], [0, 1, 0, 0], [0, 1, 0, 1], [0, 1, 1, 0], [0, 1, 1, 1], [1, 0, 0, 0], [1, 0, 0, 1], [1, 0, 1, 0], [1, 0, 1, 1], [1, 1, 0, 0], [1, 1, 0, 1], [1, 1, 1, 0], [1, 1, 1, 1]], [[0, 0, 1, 0], [0, 0, 1, 1]]] },
+//   { probe = "encode_label", off = [[[1, 0, 0, 0], [1, 0, 0, 1], [1, 0, 1, 0], [1, 0, 1, 1], [1, 1, 0, 0], [1, 1, 0, 1], [1, 1, 1, 0], [1, 1, 1, 1]], [[0, 1, 0, 0], [0, 1, 0, 1], [0, 1, 1, 0], [0, 1, 1, 1]], [[0, 0, 1, 0], [0, 0, 1, 1]], [[0, 0, 0, 0]], [[0, 0, 0, 1]]], merged = [[[0, 0, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0], [0, 0, 1, 1], [0, 1, 0, 0], [0, 1, 0, 1], [0, 1, 1, 0], [0, 1, 1, 1], [1, 0, 0, 0], [1, 0, 0, 1], [1, 0, 1, 0], [1, 0, 1, 1], [1, 1, 0, 0], [1, 1, 0, 1], [1, 1, 1, 0], [1, 1, 1, 1]]] },
 // ]
 // ---
 default Order dec
@@ -39,7 +39,7 @@ register path_c : bits(1)
 register out_value : bits(3)
 
 function encode_label(r : bits(2), label : string) -> bits(3) =
-  r @ (if label == "p" then 0b0 else 0b1)
+  r @ (if label == "p" then 0b0 else 0b1) // @fork choose-r-label @join resume-r-label
 
 function probe_join_after_c() -> unit = ()
 
@@ -57,7 +57,7 @@ function prop(d : bits(1), a : bits(1), b : bits(1), c : bits(1)) -> bool = {
         if c == 0b0 then { label = "p"; r = 0b00 } else { label = "p"; r = 0b01 }; // @fork choose-c-b0
         probe_join_after_c() // @join resume-probe-join-after-c
       } else {
-        // 中间层：到这里标签与上面的 p 不同（q），b 区域在汇合点不兼容。
+        // 在 b 层写入 q，汇合后用 b 的守卫保留 p 与 q。
         label = "q";
         r = 0b10
       }

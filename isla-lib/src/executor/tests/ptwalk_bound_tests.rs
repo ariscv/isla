@@ -250,8 +250,7 @@ fn finite_domain_ptwalk_zeros_projects_signed_arm_through_narrowing() {
     use smtlib::bits64;
     use smtlib::Exp::*;
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-    let mut cfg = Config::new();
-    cfg.solver_options.finite_domain_enumeration = true;
+    let cfg = Config::new();
     let ctx = Context::new(cfg);
     let mut solver = Solver::<B64>::new(&ctx);
     let (_, _, level) = superpage_level(&mut solver, 3);
@@ -350,8 +349,7 @@ fn merged_length(solver: &mut Solver<B64>) -> ((Sym, Sym, Sym), Sym, Sym) {
 fn ones_shift_guard_projection_matches_eager_solver() {
     use smtlib::Exp::*;
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-    let mut cfg = Config::new();
-    cfg.solver_options.finite_domain_enumeration = true;
+    let cfg = Config::new();
     let ctx = Context::new(cfg);
     let mut solver = Solver::<B64>::new(&ctx);
     let (_, ok, width) = merged_length(&mut solver);

@@ -2,8 +2,9 @@
 use super::*;
 use std::borrow::Cow;
 
-pub(super) fn enabled() -> bool {
-    crate::config::RegionOptions::current().symbolic_scalar_resolver
+// 前缀索引沿用这一入口。标量解析始终启用。
+pub(super) const fn enabled() -> bool {
+    true
 }
 
 enum PriorFact {
@@ -422,9 +423,7 @@ impl ArmFacts {
                 | SignExtend(..) | ZeroExtend(..) | Extract(..) | Concat(..) | Bvult(..) | Bvule(..) | Bvugt(..)
                 | Bvuge(..) | Bvslt(..) | Bvsle(..) | Bvsgt(..) | Bvsge(..) => {
                     let value = current.map_var(&mut |s| known(s))?;
-                    let concrete = if solver.ctx.has_unbounded_rewriting()
-                        && solver.ctx.config.solver_options.finite_domain_ground_eval
-                    {
+                    let concrete = if solver.ctx.has_unbounded_rewriting() {
                         ground::eval_projected(&value, |_| None)
                     } else {
                         None
@@ -454,16 +453,12 @@ pub(crate) struct ScalarChoice {
     pub(crate) values: Vec<Exp<Sym>>,
     pub(crate) bounded: bool,
     pub(crate) restricted: bool,
-    pub(crate) pass_bound: bool,
     pub(crate) requires_checked_replay: bool,
 }
 
 impl<B: BV> Solver<'_, B> {
     /// 只移交导入后仍成立的定义级范围；带守卫的事实经已重命名的断言后缀进入接收端。
     pub(crate) fn export_scalar_layouts(&self, start: u32) -> Vec<(Sym, ScalarLayout)> {
-        if !enabled() {
-            return Vec::new();
-        }
         PathConditions::new(self).map_or_else(Vec::new, |p| {
             p.index.layouts.iter().filter(|(sym, _)| sym.as_u32() >= start).map(|(&sym, &r)| (sym, r)).collect()
         })
@@ -568,7 +563,6 @@ impl<B: BV> Solver<'_, B> {
             }),
         };
         let width = self.length(sym).expect("具体化输入必须是位向量");
-        let mut pass_bound = enabled() || self.operand_bound(sym, site).is_some();
         let persist = consumer && matches!(&bounds, Some(OperandBounds::RequireWithin(_)));
         let domain = self.resolve_scalar_in_scope(sym, site, persist);
         let bounded = matches!(domain, FiniteDomain::Bounded(_));
@@ -590,11 +584,9 @@ impl<B: BV> Solver<'_, B> {
                 if established {
                     values.retain(fits);
                 } else if !values.iter().all(fits) {
-                    let can_defer = enabled()
-                        && consumer
+                    let can_defer = consumer
                         && !self.no_smt()
                         && self.region_queries_deferred()
-                        && crate::config::RegionOptions::current().defer_range_proofs
                         && (1..=128).contains(&width)
                         && values.iter().any(fits);
                     let diagnostics = can_defer && crate::executor::stats::merge_diagnostics::enabled();
@@ -617,7 +609,6 @@ impl<B: BV> Solver<'_, B> {
                     if !use_input {
                         self.refine_guarded_values(sym, &mut values, fits, !can_defer);
                     }
-                    pass_bound |= original != values.len();
                     if !values.iter().all(fits) {
                         if !can_defer || !values.iter().any(fits) {
                             return Err(missing(Some(values), width));
@@ -646,7 +637,7 @@ impl<B: BV> Solver<'_, B> {
                 values
             }
         };
-        Ok(ScalarChoice { values, bounded, restricted, pass_bound, requires_checked_replay })
+        Ok(ScalarChoice { values, bounded, restricted, requires_checked_replay })
     }
 
     pub(crate) fn defer_scalar_range(
@@ -707,48 +698,34 @@ impl<B: BV> Solver<'_, B> {
             std::fs::write(&temporary, text.as_bytes()).expect("写出标量范围反例失败");
             std::fs::rename(temporary, path).expect("发布标量范围反例失败");
         }
-        self.defer_safety_check(
-            &condition,
-            crate::config::RegionOptions::current().defer_range_proofs,
-            "range_obligation",
-            site,
-        )
+        self.defer_safety_check(&condition, "range_obligation", site)
     }
 
     pub(crate) fn scalar_fits_i64(&self, sym: Sym) -> bool {
-        if enabled() {
-            if PathConditions::new(self)
-                .and_then(|p| p.index.layouts.get(&sym).copied())
-                .is_some_and(|r| r.signed_bits <= 64)
-            {
-                return true;
-            }
-            self.structural_fits_i64(sym)
-        } else {
-            self.is_widened_i64(sym)
+        if PathConditions::new(self)
+            .and_then(|p| p.index.layouts.get(&sym).copied())
+            .is_some_and(|r| r.signed_bits <= 64)
+        {
+            return true;
         }
+        self.structural_fits_i64(sym)
     }
 
     pub(crate) fn scalar_domain_within_i64(&self, sym: Sym, site: SourceLoc) -> bool {
         let fits = |value: &Exp<Sym>| signed(value).is_some_and(|n| i64::try_from(n).is_ok());
-        if enabled() && self.ctx.has_unbounded_rewriting() {
+        if self.ctx.has_unbounded_rewriting() {
             if let Some(prefix) = PathConditions::new(self) {
                 if self.choice_values_within(&prefix, sym, fits) {
                     return true;
                 }
                 // 此处只需可表示性。出口可检查原到达域中的溢出，生成条件后再加入正常路径。
-                if prefix.definition(sym).is_some()
-                    && self.region_queries_deferred()
-                    && !self.no_smt()
-                    && crate::config::RegionOptions::current().defer_range_proofs
-                {
+                if prefix.definition(sym).is_some() && self.region_queries_deferred() && !self.no_smt() {
                     return false;
                 }
             }
         }
         match self.resolve_scalar(sym, site) {
-            FiniteDomain::Known(values) => values.iter().all(fits),
-            FiniteDomain::Bounded(values) if enabled() => values.iter().all(fits),
+            FiniteDomain::Known(values) | FiniteDomain::Bounded(values) => values.iter().all(fits),
             _ => false,
         }
     }
@@ -774,9 +751,6 @@ impl<B: BV> Solver<'_, B> {
     }
 
     fn resolve_scalar_domain(&self, sym: Sym, site: SourceLoc, persist: bool, unique: bool) -> FiniteDomain {
-        if !enabled() {
-            return self.operand_bound(sym, site).unwrap_or_else(|| self.finite_domain(sym));
-        }
         let Some(prefix) = PathConditions::new(self) else { return FiniteDomain::Unknown };
         let mut facts = prefix.index.arm_facts.borrow_mut();
         facts.update(self, &prefix);
@@ -788,7 +762,7 @@ impl<B: BV> Solver<'_, B> {
         let range = facts.signed_range(sym);
         drop(facts);
         let domain = || self.finite_domain_for(&prefix, sym, unique.then_some(&range));
-        let inherited = self.operand_bound(sym, site);
+        let inherited = self.operand_bound(sym);
         // 同条重试的子域由互补守卫保证穷尽；其它位置还需与当前前缀取交。
         let own = self
             .savepoints

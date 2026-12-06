@@ -11,7 +11,7 @@
 //   { probe = "finish", off = [[[0, 0], [0, 1]]], merged = [["*"]] },
 // ]
 // expect_rejections = [{ reason = "ExitUnsat", count = 1, function = "prop", pc = 63, stage = "exit_certification", handling = "rejected" }]
-// path_merge = { defer_exit_check = true, prune_constant_branches = false }
+// path_merge = { defer_exit_check = true }
 // ---
 default Order dec
 $include <prelude.sail>

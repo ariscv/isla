@@ -123,7 +123,7 @@ isarch -A <ir> -C <config> solve-state --clause=STORE
 通用探索省略分支、路径、回跳、比例及局部额度即不限。只有在有限预算的对照实验中才需要 `branch_limit` 或 `fork_limit`。加载 workaround 时，其中显式设置的额度仍可生效。有限额度触发时，省略 `on_limit_reached` 沿用截断，显式 `concretize` 会保留一个可行方向或当前模型。报告里应记录截断与具体化导致的覆盖收缩。
 当符号下标引起算子重试拆分时，默认沿用求解模型的候选顺序。跨进程由完整语义判定对齐。
 
-在 `[execution_limits.path_merge]` 中，`arms_as_tasks` 缺省为 `true`。区域 B 臂可使用空闲线程或等候子臂的协助线程；当求解配置支持时，根错误叶认证按空闲名额分摊并按原序交付。设为 `false` 可关闭这两项派发。循环切片沿用独立的调度条件。所有区域执行线程共用 `-T` 上限，`region_progress` 继续统计实际步数和回边。
+区域 B 臂优先使用空闲线程或等候子臂的协助线程。独立循环切片按可用线程派发。求解配置支持时，根错误叶认证按空闲名额分摊并按原序交付。认证求解器每检查 64 叶即释放。所有区域执行线程共用 `-T` 上限，区域进度诊断继续统计实际步数和回边。
 
 `-T` 限制同时使用的活跃名额。等待子臂的线程阻塞后会让出名额，恢复请求优先于新普通任务。待办优先由空闲常驻线程接手，常驻线程全在执行栈内时用短命替补线程推进。替补在待办清空或达到 Z3 内存水位时退出。`-T 1` 在本线程推进区域臂。
 
@@ -361,30 +361,22 @@ gcc -shared -fPIC -O2 -o observer.so src/isarch/fuzz/platform/runners/nemu_obser
 
 ## 分段合并候选与诊断配置
 
-这些选项放在主配置或 `--execution-limits-config` 文件中：功能字段放 `[execution_limits.path_merge]`，只读诊断放 `[execution_limits.path_merge.diagnostics]`，`bool_proof_rlimit` 放 `[execution_limits.solver]`。CLI 在加载配置后覆盖对应字段；表中布尔参数接受显式 `true` 或 `false`。`--width-closed-continuation` 省略取值等同于 `true`。未指定的 CLI 参数保留 TOML 值。缺省值见表，不再读取先前新增的 `ISLA_REGION_*` 等功能／诊断环境变量；本节表格给出完整范围，其他既有环境变量不受影响。
+主配置及 `--execution-limits-config` 文件均接受下列选项。功能字段放在 `[execution_limits.path_merge]`，只读诊断放在 `[execution_limits.path_merge.diagnostics]`。CLI 在加载配置后覆盖指定字段，布尔参数接受显式 `true` 或 `false`。
 
 | TOML 字段 | CLI 参数 | 默认值 | 用途 |
 | --- | --- | --- | --- |
-| `path_merge.prune_constant_branches` | `--prune-constant-branches=true/false` | `true` | Jump 在分支限制决策前识别布尔恒值；不查询 SMT |
-| `path_merge.defer_call_effect_checks` | `--defer-call-effect-checks=true/false` | `true` | 延后检查普通被调函数中的宿主调用 |
-| `path_merge.finite_domain_enumeration` | `--finite-domain-enumeration=true/false` | `true` | 从路径条件识别有限域，具体值消费者按需枚举 |
-| `path_merge.finite_domain_ground_eval` | 无 | `true` | 使用 Isla 判定可由有限域候选赋值求出的布尔常量 |
-| `path_merge.merge_poison_slots` | `--merge-poison-slots=true/false` | `true` | 只消除已证明不可观察的局部槽位或联合载荷 |
+| `path_merge.arm_error_leaf` | `--arm-error-leaf=true/false` | `false` | 交付经认证且保留到达条件的臂内错误叶 |
 | `path_merge.defer_exit_check` | `--region-defer-exit-check=true/false` | `false` | 延迟区域出口检查 |
 | `path_merge.lazy_z3_scope` | `--region-lazy-z3-scope=true/false` | `false` | 延迟 Z3 条件作用域，仅在 defer 推演内生效，可能增加内存占用 |
 | `path_merge.witness_eval` | `--region-witness-eval=true/false` | `false` | 完整前提见证求值 |
 | `path_merge.diagnostics.witness_shadow` | `--region-witness-shadow=true/false` | `false` | 见证影子诊断 |
 | `path_merge.diagnostics.witness_local_shadow` | `--region-witness-local-shadow=true/false` | `false` | 局部见证补全影子诊断 |
-| `path_merge.loop_fold_shapes` | `--region-loop-fold-shapes=true/false` | `true` | 扩展循环逐轮折叠形状 |
-| `path_merge.width_closed_continuation` | `--width-closed-continuation[=true/false]` | `true` | 穿过纯包装调用，在变长值用完后恢复定长汇合 |
-| `path_merge.prefix_compact` | `--region-prefix-compact=true/false` | `true` | 迭代边界前缀固化与已完成轮次的历史释放 |
 | `path_merge.diagnostics.bool_proof_profile` | `--region-bool-proof-profile=true/false` | `false` | 可选布尔证明资源统计 |
 | `path_merge.diagnostics.progress` | `--region-progress=true/false` | `false` | 区域步数和查询进度诊断 |
 | `path_merge.diagnostics.native_snapshot` | `--region-native-snapshot=true/false` | `false` | 原生查询快照 |
 | `path_merge.diagnostics.call_census` | `--call-census=true/false` | `false` | 有界函数调用统计 |
 | `path_merge.diagnostics.probe_round_cost` | `--probe-round-cost=true/false` | `false` | 逐轮成本分账 |
 | `path_merge.diagnostics.probe_query_timings` | `--probe-query-timings=true/false` | `false` | 有界逐查询计时 |
-| `solver.bool_proof_rlimit` | `--region-bool-proof-rlimit=<u32>` | `0` | 可选布尔证明资源上限；0 不限，路径可达性判定不受此上限影响 |
 | `path_merge.diagnostics.query_dump_sites` | `--query-dump-sites=f@1,g@2` | `[]` | 按已有位置字符串选取有界查询导出点 |
 | `path_merge.diagnostics.same_context_sites` | `--same-context-sites=f@1,g@2` | `[]` | 最多两个同 Context 配对位置 |
 | `path_merge.diagnostics.query_dump_dir` | `--query-dump-dir=<path>` | 未配置 | 查询 SMT2 导出目录；配置 query_dump_sites 时必填 |
@@ -404,7 +396,7 @@ isarch -A model.ir -C scenario.toml -T 32 --path-merging \
   solve-state --clause=CLAUSE
 ```
 
-位置数组通过 CLI 以逗号分隔，传空串可清空，例如 `--query-dump-sites=`。非布尔开关值、负数／超范围 u32、空导出目录、未知 TOML 字段、超过两个配对位置或缺少必需导出目录均报错。位置名称沿用诊断原有格式，不增加模型或函数特判。
+位置数组通过 CLI 以逗号分隔，传空串可清空，例如 `--query-dump-sites=`。非布尔开关值、空导出目录、未知 TOML 字段、超过两个配对位置或缺少必需导出目录均报错。位置名称沿用诊断原有格式，不增加模型或函数特判。
 
 配置在架构初始化前确定，执行期间按进程冻结；同一进程再次初始化架构时只能传入相同选项。诊断仍遵循已有条数／轮次限制。延迟 Z3 作用域也默认关闭，不再读取 `ISLA_REGION_LAZY_Z3_SCOPE`。仅设置 `lazy_z3_scope=true` 而未开启 `defer_exit_check` 时静默无效；只有在 defer 推演内省去临时 push/pop，离开 defer 后的实际查询仍包含完整活动条件。
 
@@ -413,22 +405,11 @@ isarch -A model.ir -C scenario.toml -T 32 --path-merging \
 
 ## 无 SMT 候选配置
 
-四个开关统一放在 `[execution_limits.solver]`，默认均为 `false`：
-
-| TOML 字段 | CLI（名称不变） | 行为 |
-| --- | --- | --- |
-| `skip_branch_checks` | `--skip-branch-checks` | 跳过分支可行性检查，保留两臂完整守卫 |
-| `skip_bool_proofs` | `--skip-bool-proofs` | 跳过可选布尔恒值证明 |
-| `no_smt` | `--no-smt` | 停止所有真实 check，仅构造未认证候选 |
-| `no_smt_keep_bool_proofs` | `--no-smt-keep-bool-proofs` | 全局无 SMT 模式下恢复可选布尔恒值证明，包括 defer 内的查询 |
-
-CLI 裸 flag 等于 `true`，显式 `=false` 可覆盖 TOML。`no_smt_keep_bool_proofs` 要求 `no_smt=true` 且 `skip_bool_proofs=false`。不读取这些选项的环境变量。
+在 `[execution_limits.solver]` 中设置 `no_smt`，缺省为 `false`。CLI 裸参数等同于 `--no-smt=true`，`--no-smt=false` 可覆盖 TOML。
 
 ```toml
 [execution_limits.solver]
-bool_proof_rlimit = 0
 no_smt = true
-# 可选第三种：no_smt_keep_bool_proofs = true
 [execution_limits.path_merge]
 defer_exit_check = true
 lazy_z3_scope = true
@@ -437,7 +418,7 @@ witness_eval = true
 progress = true
 ```
 
-全局无 SMT 模式只支持 `solve-state --path-cache-only --path-cache-write <新目录>`，不能同时认证样本或读回缓存。产物标 `uncertified`，探索保持 partial；候选计数不能作为已认证覆盖。`--memory-stats` 输出 `no_smt_summary`；全关应为零真实 check，第三种仍会运行可选布尔恒值证明。旧 `[execution_limits.path_merge]`（包括其中的 `no_smt`）报错；四个开关也不能放在 `path_merge` 或其 `diagnostics` 表中。
+无 SMT 模式只支持 `solve-state --path-cache-only --path-cache-write <新目录>`，真实 SMT 检查次数为零。产物标记为 `uncertified`，探索状态为 partial。样本认证与缓存读回需要关闭此模式。`--memory-stats` 输出 `no_smt_summary`。
 
 
 ### 探索路径的限时与求解失败
@@ -450,24 +431,9 @@ progress = true
 
 区域统计的 `failure_reasons`、运行摘要的 `failure-reasons` 及诊断的 `reason` 使用 `SpeculativeRejectReason::变体名`。详细区域诊断在 `first_indeterminate` 字段和 `region_first_indeterminate_summary` 中报告首次未完成判定的位置及原因。错误详情使用相应的 `SmtError` 变体名，例如 `SmtError::Z3Unknown`，结构化错误详情也在 `cause.reason` 写入这个完整名称，Z3 原始原因仍在 `reason_unknown`。已保存的缓存摘要读回时保留原字符串。
 
-嵌套区域的五个开关各对应一类失败，控制是否保留外层区域，并把内层分叉交回外层继续。五项均缺省开启。以下示例只启用有限域一类。
+嵌套区域遇到有限域不足、延后模式限制、Z3 未判定、Z3 超时或资源耗尽时，可以保留外层区域，把内层分叉交回外层继续。
 
-```toml
-[execution_limits.path_merge]
-partial_commit_finite_domain = true
-partial_commit_unknown_z3 = false
-partial_commit_z3_timeout = false
-partial_commit_z3_resource_exhausted = false
-partial_commit_deferred_mode = false
-partial_commit_retry_operand = false
-partial_commit_prefix = false
-partial_commit_structure = false
-partial_commit_control = false
-```
-
-对应的 CLI 为 `--partial-commit-finite-domain`、`--partial-commit-unknown-z3`、`--partial-commit-z3-timeout`、`--partial-commit-z3-resource-exhausted`、`--partial-commit-deferred-mode` 和 `--partial-commit-retry-operand`，各自接受 `=true|false`。旧字段 `partial_commit_solver` 和 `partial_commit_solver_unknown` 及其 CLI 拼写均报错。路径到限使用独立的 `on_path_timeout` 处置。
-
-固化当前区域已经完成的子合并需要 `partial_commit_prefix` 和对应的原因类别均开启。结构与宿主调用边界共用 `--partial-commit-structure`，控制指令使用 `--partial-commit-control`。部分提交开关缺省开启，CLI 接受 `=true|false`。切点须先通过安全义务验证。路径到限仍按原预算处理。
+可恢复的求解拒绝、操作数重试、结构与宿主调用边界或控制指令可触发前缀固化。切点须先通过安全义务验证，程序与逐路径时限继续约束执行。
 
 使用线程中断功能构建时，`--smt-timeout` 设置单次 Z3 调用的软中断限时，省略时不限。终态查询的专用限时独立生效。直接调用构建没有这两种单次限时。
 
@@ -480,13 +446,13 @@ partial_commit_control = false
 
 ### 区域合并具体值
 
-符号长度、位宽和索引的统一具体化默认开启。在 `[execution_limits.path_merge]` 设置 `symbolic_scalar_resolver = false`，或传入 `--symbolic-scalar-resolver=false`，可关闭此功能。读长的可表示范围是 `1..=u32::MAX/8` 字节。开启后，延后区域可以把读长范围登记为出口需要验证的安全义务，出口认证仍需排除越界反例。设置 `--obligation-dump-dir` 后，目录中的 `scalar-range-*.smt2` 保存登记义务之前的原始前缀和反例条件，可独立用 Z3 检查。若 ITE 的一个值臂直接来自有显式有限域的输入，解析器可按这些值拆分，并要求出口同时排除越界值和该集合之外的合法值。若反例可达，区域撤销推演并从原前缀重试。
+符号长度、位宽和索引共用同一具体化入口。读长的可表示范围是 `1..=u32::MAX/8` 字节。延后区域可以把读长范围登记为出口需要验证的安全义务，出口认证仍需排除越界反例。设置 `--obligation-dump-dir` 后，目录中的 `scalar-range-*.smt2` 保存登记义务之前的原始前缀和反例条件，可独立用 Z3 检查。若 ITE 的一个值臂直接来自有显式有限域的输入，解析器可按这些值拆分，并要求出口同时排除越界值和该集合之外的合法值。若反例可达，区域撤销推演并从原前缀重试。
 
 延后推演的读长与范围消费者可在后续内层合并中复用目标定义前的候选上界。回退会恢复仅因被撤销断言而排除的候选。
 
-`[execution_limits.path_merge].merge_concrete_values` 默认开启，`--merge-concrete-values=true|false` 可覆盖。区域出口用守卫保留两臂不同的具体字符串或 I64。字符串相等比较直接计算对应的符号布尔值。需要具体操作数的指令沿原守卫重试，区域内重试通过共用汇合入口交回正常前沿。
+区域出口用守卫保留两臂不同的具体字符串或 I64。字符串相等比较直接计算对应的符号布尔值。需要具体操作数的指令沿原守卫重试，区域内重试通过共用汇合入口交回正常前沿。
 
-有限域识别与枚举默认开启。零扩展和符号扩展可按已知的有限目标位宽拆分。每个候选至少与源位向量等宽，并且必须能用原语的 `u32` 表示。分支保留完整路径约束。无 SMT 时，尚未确认可达的候选仍带守卫并等待认证。
+零扩展和符号扩展可按已知的有限目标位宽拆分。每个候选至少与源位向量等宽，并且必须能用原语的 `u32` 表示。分支保留完整路径约束。无 SMT 时，尚未确认可达的候选仍带守卫并等待认证。
 
 
 ## 投影枚举与样本输出
@@ -503,9 +469,7 @@ partial_commit_control = false
 
 ### 通用 SMT 等价改写
 
-`[execution_limits.solver] bv_rewrite` 缺省为 `true`，启用全部规则。可用列表选择 `data-ite-eq`（数据 ITE 相等展开）、`mask-and`（位掩码恒等式）、`sign-bound`（符号扩展与常量比较）。`false` 或空列表关闭。
-
-CLI `--bv-rewrite` 等价于 `--bv-rewrite=true`。`--bv-rewrite=false` 关闭，`--bv-rewrite=data-ite-eq,sign-bound` 独立选择规则；CLI 整体覆盖 TOML。没有开启新的 SMT 查询，同一改写也用于 `--no-smt`。`--memory-stats` 输出 `bv_rewrite_hits`，统计本进程各规则累计改写次数。
+求解器使用 `data-ite-eq`（数据 ITE 相等展开）、`mask-and`（位掩码恒等式）和 `sign-bound`（符号扩展与常量比较）。这些改写也用于 `--no-smt`，`--memory-stats` 输出 `bv_rewrite_hits`，统计本进程各规则累计改写次数。
 
 ## resident judge 分批恢复
 
@@ -513,7 +477,7 @@ CLI `--bv-rewrite` 等价于 `--bv-rewrite=true`。`--bv-rewrite=false` 关闭�
 
 `--judge-resident-batch-size N` 可覆盖 `[execution_limits].judge_resident_batch_size=N`，要求正整数。此选项只用于普通 resident judge，不能与 `--judge-resident-fast` 或 fuzz 同用。新选项不读取环境变量。逐批 `JUDGE_RESIDENT_BATCH_RESTORED` / `JUDGE_RESIDENT_BATCH_MEASUREMENTS` 记录恢复和判定；最终 `JUDGE_RESIDENT_MEASUREMENTS` 汇总批数、累计恢复/判定墙钟和峰值在驻 solver 数，`JUDGE_RESIDENT_REPORT` 保持原报告字段。多输入的接纳行按批完成顺序写出，使用方按 sample_id/path_signature 对齐。
 
-`[execution_limits.path_merge]` 的 `defer_range_proofs` 和 `defer_ctor_checks` 均默认 `true`，分别由 `--region-defer-range-proofs=true|false` 和 `--region-defer-ctor-checks=true|false` 覆盖。进入延后推演时，可由结构范围直接证明的整数窄化不产生义务。其余范围及构造子标签义务在有 SMT 时由根区域出口检查，只有反例为 UNSAT 才能提交区域。无 SMT 模式沿用义务登记，生成未认证候选。
+进入延后推演时，可由结构范围直接证明的整数窄化不产生义务。其余范围及构造子标签义务在有 SMT 时由根区域出口检查，只有反例为 UNSAT 才能提交区域。无 SMT 模式沿用义务登记，生成未认证候选。
 ## 配置布局与迁移
 
 `execution_limits` 只保留非合并的全局限制、输出过滤、配额和 judge 参数。路径合并全局参数放 `execution_limits.path_merge`，枚举配置放其 `enumeration` 子表，省略类、路径及字节上限即不限。局部规则统一放 `regions` 数组。
@@ -532,8 +496,6 @@ CLI `--bv-rewrite` 等价于 `--bv-rewrite=true`。`--bv-rewrite=false` 关闭�
 源码坐标是 `file`、`start_line`、`start_column`、`end_line`、`end_column`。旧筛选范围会先清除预置的两类局部预算，然后应用同一配置里的局部覆盖；未知文件仍匹配不到位置。规则数组不能为空。
 
 ```toml
-[execution_limits.solver]
-bool_proof_rlimit = 0
 [execution_limits.path_merge]
 enabled = true
 [execution_limits.path_merge.diagnostics]

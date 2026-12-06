@@ -622,8 +622,7 @@ fn 独占数据写由另一工作线程导入事件及数组版本() {
             WriteOpts::default(),
         )
         .unwrap();
-    let mut limits = ExecutionLimits::default().with_path_merging(true);
-    limits.arms_as_tasks = true;
+    let limits = ExecutionLimits::default().with_path_merging(true);
     let mut state = TaskState::new().with_execution_limits(limits);
     let imports = require_remote_write_import(&mut state);
     let shared = empty_shared_state();
@@ -761,8 +760,7 @@ fn local_and_remote_arms_deliver_fresh_symbols_and_ordered_events() {
             (result, UVal::Init(Val::Bool(false))),
             (unit, UVal::Init(Val::Unit)),
         ]);
-        let mut limits = ExecutionLimits::default().with_path_merging(true);
-        limits.arms_as_tasks = parallel;
+        let limits = ExecutionLimits::default().with_path_merging(true);
         let mut state = TaskState::new().with_execution_limits(limits);
         let (claim, claimed) = std::sync::mpsc::channel();
         let claimed = Mutex::new(claimed);
@@ -786,7 +784,7 @@ fn local_and_remote_arms_deliver_fresh_symbols_and_ordered_events() {
         }
         let results = Arc::new(Mutex::new(Vec::new()));
         start_multi(
-            2,
+            if parallel { 2 } else { 1 },
             None,
             vec![frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver))],
             &shared,
@@ -936,8 +934,7 @@ fn 自定义设备的两个槽位随远端写入臂导入() {
         (exclusive, UVal::Init(Val::Bool(false))),
     ]);
     add_symbolic_device(&mut frame, &mut solver);
-    let mut limits = ExecutionLimits::default().with_path_merging(true);
-    limits.arms_as_tasks = true;
+    let limits = ExecutionLimits::default().with_path_merging(true);
     let mut state = TaskState::new().with_execution_limits(limits);
     let imports = require_remote_write_import(&mut state);
     let output = Arc::new(Mutex::new(Vec::new()));

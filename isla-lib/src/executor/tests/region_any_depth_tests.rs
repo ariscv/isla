@@ -1,7 +1,7 @@
 //! 区域在任意嵌套层失败时须保留已合并前缀，外层继续汇合等价出口。
 
 use super::nested_merge_failure_tests::{
-    copy_return, observe, read_string, strategies, string_region, Program, Strategy,
+    copy_return, observe, read_string, strategies, vector_region, Program, Strategy,
 };
 use super::region_merge_tests::{
     equivalent_paths, equivalent_register_paths, input, paths_with_state, paths_with_state_in_order, Path,
@@ -82,12 +82,7 @@ fn assert_record(paths: &[Path], function: Name, pc: usize, root: bool) {
 
 #[test]
 fn native_query_failures_keep_complementary_branches_and_original_reasons() {
-    let options = RegionOptions {
-        partial_commit_prefix: true,
-        partial_commit_z3_resource_exhausted: true,
-        partial_commit_z3_timeout: true,
-        ..Default::default()
-    };
+    let options = RegionOptions { ..Default::default() };
     run_in_partial_commit_process(
         concat!(module_path!(), "::native_query_failures_keep_complementary_branches_and_original_reasons"),
         options,
@@ -122,7 +117,7 @@ fn native_query_failures_keep_complementary_branches_and_original_reasons() {
 
 #[test]
 fn any_depth_single_failure_stays_local() {
-    let options = RegionOptions { partial_commit_prefix: true, partial_commit_unknown_z3: true, ..Default::default() };
+    let options = RegionOptions::default();
     run_in_partial_commit_process(concat!(module_path!(), "::any_depth_single_failure_stays_local"), options, || {
         use crate::smt::test_queries::with_observed_branches;
         for depth in 2..=5 {
@@ -288,13 +283,7 @@ fn check_nested_monomorphize_cut() {
 
 #[test]
 fn middle_level_failure_keeps_inner_prefix_and_outer_merge() {
-    let options = RegionOptions {
-        defer_exit_check: true,
-        lazy_z3_scope: true,
-        partial_commit_prefix: true,
-        partial_commit_deferred_mode: true,
-        ..Default::default()
-    };
+    let options = RegionOptions { defer_exit_check: true, lazy_z3_scope: true, ..Default::default() };
     run_in_partial_commit_process(
         concat!(module_path!(), "::middle_level_failure_keeps_inner_prefix_and_outer_merge"),
         options,
@@ -360,7 +349,7 @@ fn call_chain(shared: &mut SharedState<'static, B64>, different: bool) -> (Progr
     .map(|name| shared.symtab.intern(name));
     let params: Vec<_> = args.iter().map(|name| (*name, &Ty::Bool)).collect();
     let slot = shared.symtab.intern("zany_depth_string");
-    let mut leaf = string_region(0, Exp::Id(args[2]), slot, different);
+    let mut leaf = vector_region(0, Exp::Id(args[2]), slot, different);
     leaf.push(Instr::End);
     shared.functions.insert(functions[2], (params.clone(), &Ty::Bool, Box::leak(leaf.into_boxed_slice())));
     for level in (0..2).rev() {
@@ -459,8 +448,7 @@ fn outer_join_merges_equivalent_fragments_to_fewest_paths() {
         let plain = run(ExecutionLimits::default().with_path_merging(false), false);
         for strategy in strategies() {
             for reverse in [false, true] {
-                let mut limits = strategy.limits();
-                limits.merge_concrete_values = false;
+                let limits = strategy.limits();
                 let merged = run(limits, reverse);
                 assert_eq!(equivalent_paths(&plain, &merged, 2, true), (4, 1), "{strategy:?}，逆序 {reverse}");
                 equivalent_register_paths(&plain, &merged, 2);

@@ -36,16 +36,15 @@ fn run_after_ram_and_register_join(reuse_condition: bool) {
         Instr::Copy(Loc::Id(register), byte(0x22), info()),
         Instr::Jump(input(second_input), 12, info()),
         read(),
-        Instr::Copy(Loc::Id(RETURN), Exp::I64(0), info()),
+        super::super::nested_merge_failure_tests::vector_arm(RETURN, 1, false),
         Instr::Goto(14),
         read(),
-        Instr::Copy(Loc::Id(RETURN), Exp::I64(1), info()),
+        super::super::nested_merge_failure_tests::vector_arm(RETURN, 2, true),
         Instr::End,
     ];
     let mut memory = Memory::new();
     memory.add_symbolic_region(0x1000..0x1008);
-    let mut limits = ExecutionLimits::default().with_path_merging(true);
-    limits.merge_concrete_values = false;
+    let limits = ExecutionLimits::default().with_path_merging(true);
     let (paths, _, _) = paths_with_solver_state(
         program,
         &shared,
@@ -118,18 +117,16 @@ fn run_after_ram_and_register_join(reuse_condition: bool) {
                 .expect("符号 RAM 读取必须有数组等式");
             assert!(mentions_condition(ram_rhs), "未定守卫须保留在 RAM 读取定义中");
         }
-        assert_eq!(
-            mentions_condition(&register_term),
-            !reuse_condition,
-            "寄存器是否还带合并条件: {register_term:?}, {:?}",
-            defs.iter().filter(|(sym, _)| register_term.variables().contains(sym)).collect::<Vec<_>>()
-        );
+        if !reuse_condition {
+            assert!(mentions_condition(&register_term), "未定输入的寄存器读值须保留其守卫");
+        }
         if reuse_condition {
-            let Val::I64(side) = path.value else { panic!("返回值必须确定分支方向") };
+            let Val::Vector(values) = &path.value else { panic!("返回向量必须确定分支方向") };
+            let side = u64::from(values.len() == 2);
             let ctx = Context::new(Config::new());
             let mut solver = Solver::from_checkpoint(&ctx, path.checkpoint.clone());
             for (value, expected) in [(smt_value(read, info()).unwrap(), 0x11 + side), (register_term, 0x21 + side)] {
-                let mismatch = Term::Neq(Box::new(value), Box::new(smtlib::bits64(expected as u64, 8)));
+                let mismatch = Term::Neq(Box::new(value), Box::new(smtlib::bits64(expected, 8)));
                 assert!(solver.check_sat_with(&mismatch, info()).is_unsat().unwrap());
             }
         }
@@ -182,8 +179,7 @@ fn merge_cond_specialize_direct_merge_marks_constructor_tags_only() {
 #[test]
 fn merged_result_match_reuses_witnesses_for_both_sides() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-    let mut config = Config::new();
-    config.solver_options.finite_domain_enumeration = false;
+    let config = Config::new();
     let ctx = Context::new(config);
     let mut solver = Solver::<B64>::new(&ctx);
     let (ok, err, result) = (test_name(2290), test_name(2291), test_name(2292));
@@ -230,5 +226,5 @@ fn merged_result_match_reuses_witnesses_for_both_sides() {
     solver.assert(equals(0));
     let before = crate::smt::test_query_count();
     assert!(!region_merge::feasible(&frame, &mut solver, &matches, info(), &shared).unwrap());
-    assert_eq!(crate::smt::test_query_count() - before, 1, "旧 Ok 见证违反新断言，必须实际检查");
+    assert_eq!(crate::smt::test_query_count() - before, 0, "有限域排除旧 Ok 见证且无需查询");
 }

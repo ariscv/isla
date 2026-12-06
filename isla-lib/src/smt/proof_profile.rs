@@ -1,13 +1,6 @@
-//! 可选布尔常量证明的确定性资源上限；Unknown沿用原符号定义，不限制路径判定。
+//! 布尔恒值证明的原生资源统计。
 use super::*;
 
-pub(super) fn limit() -> Option<u32> {
-    let value = crate::config::RegionOptions::current().bool_proof_rlimit;
-    (value != 0).then_some(value)
-}
-fn profiling() -> bool {
-    crate::config::RegionOptions::current().bool_proof_profile
-}
 pub(super) unsafe fn resource_count(ctx: &Context, solver: Z3_solver) -> Option<u64> {
     let stats = Z3_solver_get_statistics(ctx.z3_ctx, solver);
     Z3_stats_inc_ref(ctx.z3_ctx, stats);
@@ -32,17 +25,16 @@ pub(super) struct Token<'ctx> {
     solver: Z3_solver,
     before: u64,
     metadata: serde_json::Value,
-    limit: Option<u32>,
     started: Instant,
 }
 impl<'ctx> Token<'ctx> {
-    pub fn begin(ctx: &'ctx Context, solver: Z3_solver, limit: Option<u32>) -> Option<Self> {
-        if !profiling() {
+    pub fn begin(ctx: &'ctx Context, solver: Z3_solver) -> Option<Self> {
+        if !crate::config::RegionOptions::current().bool_proof_profile {
             return None;
         }
         let metadata = crate::executor::stats::region_progress::query_metadata()?;
         let before = unsafe { resource_count(ctx, solver).unwrap_or(0) };
-        Some(Self { ctx, solver, before, metadata, limit, started: Instant::now() })
+        Some(Self { ctx, solver, before, metadata, started: Instant::now() })
     }
     pub fn finish(self, result: Z3_lbool) {
         let milliseconds = self.started.elapsed().as_secs_f64() * 1000.0;
@@ -55,7 +47,7 @@ impl<'ctx> Token<'ctx> {
             });
             eprintln!(
                 "{}",
-                serde_json::json!({"kind":"region_boolean_proof","query":self.metadata,"limit":self.limit,"result":if result==Z3_L_TRUE{"sat"}else if result==Z3_L_FALSE{"unsat"}else{"unknown"},"reason_unknown":reason,"resource_units":after.map(|n|n.checked_sub(self.before).expect("同Context资源计数不得倒退")),"milliseconds":milliseconds})
+                serde_json::json!({"kind":"region_boolean_proof","query":self.metadata,"limit":serde_json::Value::Null,"result":if result==Z3_L_TRUE{"sat"}else if result==Z3_L_FALSE{"unsat"}else{"unknown"},"reason_unknown":reason,"resource_units":after.map(|n|n.checked_sub(self.before).expect("同Context资源计数不得倒退")),"milliseconds":milliseconds})
             );
         }
     }
