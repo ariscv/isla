@@ -24,9 +24,16 @@ struct Field {
     name: String,
     expression: Exp<Sym>,
     active: Exp<Sym>,
+    deduplicate: bool,
     width: Option<u32>,
     atoms: Vec<Atoms>,
     mutable: bool,
+}
+
+#[derive(Clone)]
+struct History {
+    values: Vec<Exp<Sym>>,
+    active: Vec<bool>,
 }
 
 pub struct Mutation {
@@ -40,8 +47,8 @@ pub struct PathMutator<B: BV> {
     guards: Vec<Exp<Sym>>,
     guard_atoms: Vec<Atoms>,
     constraints: Vec<Atoms>,
-    // 每类保留所有输入字段的具体取值，用于整解阻断及字段排重。
-    history: BTreeMap<String, Vec<Vec<Exp<Sym>>>>,
+    // 每类保留所有输入字段的具体取值，用于整解阻断及字段值优先级。
+    history: BTreeMap<String, Vec<History>>,
     records: Vec<super::super::RegionMergeRecord<B>>,
     order: Vec<usize>,
 }
@@ -137,7 +144,9 @@ impl<B: BV> PathMutator<B> {
         fn leaves<B: BV>(
             name: String,
             value: &Val<B>,
-            out: &mut Vec<(String, Exp<Sym>, Exp<Sym>)>,
+            active: Exp<Sym>,
+            deduplicate: bool,
+            out: &mut Vec<(String, Exp<Sym>, Exp<Sym>, bool)>,
             shared_name: impl Fn(crate::ir::Name) -> String + Copy,
         ) {
             match value {
@@ -145,26 +154,70 @@ impl<B: BV> PathMutator<B> {
                     let mut fields = fields.iter().collect::<Vec<_>>();
                     fields.sort_by_key(|(n, _)| **n);
                     for (field, value) in fields {
-                        leaves(format!("{name}.{}", shared_name(*field)), value, out, shared_name);
+                        leaves(
+                            format!("{name}.{}", shared_name(*field)),
+                            value,
+                            active.clone(),
+                            deduplicate,
+                            out,
+                            shared_name,
+                        );
                     }
                 }
-                Val::Ctor(n, value) => leaves(format!("{name}.{}", shared_name(*n)), value, out, shared_name),
+                Val::Ctor(n, value) => {
+                    leaves(format!("{name}.{}", shared_name(*n)), value, active, deduplicate, out, shared_name)
+                }
+                Val::SymbolicCtor(tag, possibilities) => {
+                    out.push((format!("{name}.tag"), Exp::Var(*tag), active.clone(), deduplicate));
+                    let mut possibilities = possibilities.iter().collect::<Vec<_>>();
+                    possibilities.sort_by_key(|(n, _)| **n);
+                    for (ctor, payload) in possibilities {
+                        leaves(
+                            format!("{name}.{}", shared_name(*ctor)),
+                            payload,
+                            conjunction([active.clone(), Exp::Eq(Box::new(Exp::Var(*tag)), Box::new(ctor.to_smt()))]),
+                            deduplicate,
+                            out,
+                            shared_name,
+                        );
+                    }
+                }
                 Val::Vector(values) | Val::List(values) => {
                     for (i, value) in values.iter().enumerate() {
-                        leaves(format!("{name}[{i}]"), value, out, shared_name);
+                        leaves(format!("{name}[{i}]"), value, active.clone(), deduplicate, out, shared_name);
                     }
+                }
+                Val::Guarded(guard, values) => {
+                    out.push((format!("{name}.guard"), Exp::Var(*guard), active.clone(), false));
+                    leaves(
+                        name.clone(),
+                        &values.0,
+                        conjunction([active.clone(), Exp::Var(*guard)]),
+                        true,
+                        out,
+                        shared_name,
+                    );
+                    leaves(
+                        name,
+                        &values.1,
+                        conjunction([active, Exp::Not(Box::new(Exp::Var(*guard)))]),
+                        true,
+                        out,
+                        shared_name,
+                    );
                 }
                 _ if !value.symbolic_variables().is_empty() => out.push((
                     name,
                     smt_value(value, SourceLoc::unknown()).expect("变异前态必须支持 SMT 等式"),
-                    Exp::Bool(true),
+                    active,
+                    deduplicate,
                 )),
                 _ => (),
             }
         }
         // 结构字段使用 IR 名字编号；路径内稳定，JSON 同时保留完整寄存器字段。
         for (name, value) in &path.pre {
-            leaves(format!("pre.{name}"), value, &mut values, |n| n.to_string());
+            leaves(format!("pre.{name}"), value, Exp::Bool(true), true, &mut values, |n| n.to_string());
         }
         for (i, event) in path.memory.iter().enumerate() {
             if let Event::ReadMem { value, .. } = event {
@@ -173,6 +226,7 @@ impl<B: BV> PathMutator<B> {
                         format!("read.{i}"),
                         smt_value(value, SourceLoc::unknown()).unwrap(),
                         path.memory_guards.get(&i).cloned().unwrap_or(Exp::Bool(true)),
+                        true,
                     ));
                 }
             }
@@ -180,7 +234,7 @@ impl<B: BV> PathMutator<B> {
         let type_context = solver_type_context(solver);
         let fields = values
             .into_iter()
-            .map(|(name, expression, active)| {
+            .map(|(name, expression, active, deduplicate)| {
                 let width = match expression.infer(&type_context, &HashMap::new()) {
                     Some(Ty::BitVec(w)) => Some(w),
                     _ => None,
@@ -190,7 +244,7 @@ impl<B: BV> PathMutator<B> {
                     None => vec![support.collect(&expression, None)],
                 };
                 let mutable = name.starts_with("read.") || atoms.iter().any(|a| !a.is_disjoint(&relevant));
-                Field { name, expression, active, width, atoms, mutable }
+                Field { name, expression, active, deduplicate, width, atoms, mutable }
             })
             .collect();
         Self {
@@ -268,12 +322,39 @@ impl<B: BV> PathMutator<B> {
         let previous = self.history.get(target).cloned().unwrap_or_default();
         let mut common = vec![class.clone()];
         // 整解排重只计活动字段；未活动读取不是输入。
+        let mut fields_by_name = BTreeMap::<&str, Vec<usize>>::new();
+        for (i, field) in self.fields.iter().enumerate().filter(|(_, field)| field.deduplicate) {
+            fields_by_name.entry(&field.name).or_default().push(i);
+        }
         for solution in &previous {
-            let same = conjunction(self.fields.iter().zip(solution).filter(|(f, _)| f.mutable).map(|(f, value)| {
-                Exp::Or(
-                    Box::new(Exp::Not(Box::new(f.active.clone()))),
-                    Box::new(Exp::Eq(Box::new(f.expression.clone()), Box::new(value.clone()))),
-                )
+            let same = conjunction(fields_by_name.values().filter_map(|fields| {
+                if fields.len() == 1 {
+                    let field = &self.fields[fields[0]];
+                    return field.mutable.then(|| {
+                        Exp::Or(
+                            Box::new(Exp::Not(Box::new(field.active.clone()))),
+                            Box::new(Exp::Eq(
+                                Box::new(field.expression.clone()),
+                                Box::new(solution.values[fields[0]].clone()),
+                            )),
+                        )
+                    });
+                }
+                let selected = fields.iter().copied().filter(|i| solution.active[*i]).collect::<Vec<_>>();
+                (!selected.is_empty()).then(|| {
+                    conjunction(selected.into_iter().map(|selected| {
+                        conjunction(fields.iter().map(|current| {
+                            let field = &self.fields[*current];
+                            Exp::Or(
+                                Box::new(Exp::Not(Box::new(field.active.clone()))),
+                                Box::new(Exp::Eq(
+                                    Box::new(field.expression.clone()),
+                                    Box::new(solution.values[selected].clone()),
+                                )),
+                            )
+                        }))
+                    }))
+                })
             }));
             common.push(Exp::Not(Box::new(same)));
         }
@@ -360,31 +441,48 @@ impl<B: BV> PathMutator<B> {
         }
         for (selected, masks) in candidates {
             let mut conditions = common.clone();
+            let mut unseen = None;
             if let Some(i) = selected {
                 conditions.push(different(self.fields[i].expression.clone(), baseline[i].clone()));
-                for solution in &previous {
-                    conditions.push(different(self.fields[i].expression.clone(), solution[i].clone()));
-                }
+                unseen = (!previous.is_empty()).then(|| {
+                    conjunction(
+                        previous
+                            .iter()
+                            .map(|solution| different(self.fields[i].expression.clone(), solution.values[i].clone())),
+                    )
+                });
             }
             for (i, field) in self.fields.iter().enumerate() {
-                if !active[i] {
-                    continue;
-                }
                 if let Some(width) = field.width {
                     let mask = &masks[i];
                     if mask.iter().all(|v| !*v) {
-                        conditions.push(Exp::Eq(Box::new(field.expression.clone()), Box::new(baseline[i].clone())));
+                        conditions.push(Exp::Or(
+                            Box::new(Exp::Not(Box::new(field.active.clone()))),
+                            Box::new(Exp::Eq(Box::new(field.expression.clone()), Box::new(baseline[i].clone()))),
+                        ));
                     } else {
                         let parent_bits = bits(&baseline[i]);
                         let fixed_mask = Exp::Bits((0..width as usize).map(|b| !mask[b]).collect());
                         let fixed_value = Exp::Bits((0..width as usize).map(|b| !mask[b] && parent_bits[b]).collect());
-                        conditions.push(Exp::Eq(
-                            Box::new(Exp::Bvand(Box::new(field.expression.clone()), Box::new(fixed_mask))),
-                            Box::new(fixed_value),
+                        conditions.push(Exp::Or(
+                            Box::new(Exp::Not(Box::new(field.active.clone()))),
+                            Box::new(Exp::Eq(
+                                Box::new(Exp::Bvand(Box::new(field.expression.clone()), Box::new(fixed_mask))),
+                                Box::new(fixed_value),
+                            )),
                         ));
                     }
                 } else if !masks[i][0] {
-                    conditions.push(Exp::Eq(Box::new(field.expression.clone()), Box::new(baseline[i].clone())));
+                    conditions.push(Exp::Or(
+                        Box::new(Exp::Not(Box::new(field.active.clone()))),
+                        Box::new(Exp::Eq(Box::new(field.expression.clone()), Box::new(baseline[i].clone()))),
+                    ));
+                }
+            }
+            if let Some(unseen) = unseen {
+                conditions.push(unseen);
+                if !query(solver, &conjunction(conditions.iter().cloned()))? {
+                    conditions.pop();
                 }
             }
             let mut condition = Exp::Var(solver.define_const(conjunction(conditions), SourceLoc::unknown()));
@@ -514,6 +612,11 @@ impl<B: BV> PathMutator<B> {
                 .iter()
                 .map(|f| model.get_exp(&f.expression).map(|v| v.unwrap_exp()))
                 .collect::<Result<Vec<_>, _>>()?;
+            let active = self
+                .fields
+                .iter()
+                .map(|field| model.get_exp(&field.active).map(|value| matches!(value.unwrap_exp(), Exp::Bool(true))))
+                .collect::<Result<Vec<_>, _>>()?;
             let mut changes = Vec::new();
             for (i, field) in self.fields.iter().enumerate() {
                 if matches!(model.get_exp(&field.active)?.unwrap_exp(), Exp::Bool(true)) && values[i] != baseline[i] {
@@ -521,7 +624,7 @@ impl<B: BV> PathMutator<B> {
                 }
             }
             let sample = path.materialize(&mut model, shared, "merge", parent.path_signature, None)?;
-            self.history.entry(target.into()).or_default().push(values);
+            self.history.entry(target.into()).or_default().push(History { values, active });
             QUERY_PROFILE.with(|p| p.borrow_mut().materialize_seconds = materialize_started.elapsed().as_secs_f64());
             return Ok(Some(Mutation { sample, changes }));
         }
