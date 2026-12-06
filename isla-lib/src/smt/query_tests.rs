@@ -946,7 +946,7 @@ fn large_prefix_search_waits_for_native_workspace_and_keeps_the_model() {
     in_default_process("large_prefix_search_waits_for_native_workspace_and_keeps_the_model", || {
         use std::sync::mpsc;
         let mut held: Vec<_> =
-            (0..query::PrefixSearch::CAPACITY).map(|_| query::PrefixSearch::acquire().unwrap()).collect();
+            (0..query::HEAVY_QUERY_CAPACITY).map(|_| query::HEAVY_QUERIES.acquire().unwrap()).collect();
         let (ready, started) = mpsc::channel();
         let (done, checked) = mpsc::channel();
         std::thread::scope(|scope| {
@@ -2320,5 +2320,147 @@ fn boolean_target_witness_repairs_local_dependencies_and_rejects_conflicts() {
         assert_eq!(z3_timeout::test_query_count() - before, 1, "修补违反原断言时仍需完整认证");
         assert_eq!(solver.cached_bool_value(&prefix).unwrap(), Some(true));
         solver.rollback_transaction(tx);
+    });
+}
+
+#[test]
+fn certification_admission_releases_running_and_waiting_queries() {
+    in_default_process("certification_admission_releases_running_and_waiting_queries", || {
+        use crate::executor::program_control::{self, CheckScope, ProgramControl};
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        use std::sync::{mpsc, Barrier};
+
+        let gate = query::QueryAdmission::new(2);
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let resident_bytes = AtomicUsize::new(0);
+        let peak_bytes = AtomicUsize::new(0);
+        let entered = AtomicUsize::new(0);
+        let complete = Barrier::new(2);
+        let release = Barrier::new(3);
+        let wait = Duration::from_secs(10);
+        let mut control = ProgramControl::install();
+        control.set_timeout(Instant::now(), Duration::ZERO);
+        let (running, observed_running) = mpsc::channel();
+        let (queued, observed_queued) = mpsc::channel();
+        let (finished, observed_finished) = mpsc::channel();
+        let mut outcomes = [const { None }; 16];
+        let outcome = std::thread::scope(|scope| {
+            let launch = |id| {
+                let running = running.clone();
+                let queued = queued.clone();
+                let finished = finished.clone();
+                let (gate, active, peak, entered, complete, release) =
+                    (&gate, &active, &peak, &entered, &complete, &release);
+                let (resident_bytes, peak_bytes) = (&resident_bytes, &peak_bytes);
+                scope.spawn(move || {
+                    let _checks = CheckScope::enter(true);
+                    let source = Context::new(Config::new());
+                    let before = TEST_CONTEXT_LIFETIMES.get();
+                    if id >= 6 {
+                        queued.send(id).unwrap();
+                    }
+                    let result = gate
+                        .with_certification_context(&source, usize::MAX, |ctx| {
+                            let concurrent = active.fetch_add(1, Relaxed) + 1;
+                            peak.fetch_max(concurrent, Relaxed);
+                            let payload = std::hint::black_box(vec![0u8; 64 * 1024]);
+                            let bytes = resident_bytes.fetch_add(payload.len(), Relaxed) + payload.len();
+                            peak_bytes.fetch_max(bytes, Relaxed);
+                            entered.fetch_add(1, Relaxed);
+                            let result = match id {
+                                0..=3 => {
+                                    // 每对同时驻留，其中一项返回失败。
+                                    complete.wait();
+                                    let mut solver = Solver::<B64>::new(ctx);
+                                    if id == 1 {
+                                        test_queries::with_results([Some(Z3_L_UNDEF)], || {
+                                            solver.check_sat(SourceLoc::unknown())
+                                        })
+                                    } else {
+                                        solver.check_sat(SourceLoc::unknown())
+                                    }
+                                }
+                                4 | 5 => {
+                                    // 用现有的原生中断登记包住可控工作，同步后始终仍在运行。
+                                    let call = z3_timeout::program_call(ctx.z3_ctx, || {
+                                        running.send(id).unwrap();
+                                        release.wait();
+                                    });
+                                    assert!(call.is_none());
+                                    Error(SmtError::ProgramStopped)
+                                }
+                                _ => panic!("等待任务在取消后仍开始构造求解器"),
+                            };
+                            let bytes = payload.len();
+                            drop(payload);
+                            resident_bytes.fetch_sub(bytes, Relaxed);
+                            active.fetch_sub(1, Relaxed);
+                            result
+                        })
+                        .unwrap_or_else(Error);
+                    let after = TEST_CONTEXT_LIFETIMES.get();
+                    let expected = if id < 6 { (1, 1) } else { (0, 0) };
+                    assert_eq!((after.0 - before.0, after.1 - before.1), expected);
+                    assert_eq!(program_control::interrupted(), id >= 4);
+                    finished.send((id, result)).unwrap();
+                });
+            };
+            let mut record = |(id, result): (usize, SmtResult)| {
+                assert!(outcomes[id].replace(result).is_none(), "每个任务只能交付一次");
+            };
+            for id in 0..4 {
+                launch(id);
+            }
+            for _ in 0..4 {
+                record(observed_finished.recv_timeout(wait).unwrap());
+            }
+            launch(4);
+            launch(5);
+            let mut running_ids =
+                [observed_running.recv_timeout(wait).unwrap(), observed_running.recv_timeout(wait).unwrap()];
+            running_ids.sort_unstable();
+            for id in 6..16 {
+                launch(id);
+            }
+            let mut queued_ids: Vec<_> = (6..16).map(|_| observed_queued.recv_timeout(wait).unwrap()).collect();
+            queued_ids.sort_unstable();
+            let source = Context::new(Config::new());
+            let ordinary = gate
+                .with_certification_context(&source, 0, |ctx| Solver::<B64>::new(ctx).check_sat(SourceLoc::unknown()));
+            let early = observed_finished.recv_timeout(Duration::from_millis(50));
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            z3_timeout::interrupt_program_checks();
+            // 运行中的两个 Context 仍持有额度时，十个排队任务都必须响应取消。
+            let waiting: Vec<_> = (6..16).map(|_| observed_finished.recv_timeout(wait)).collect();
+            release.wait();
+            for result in waiting {
+                record(result.unwrap());
+            }
+            for _ in 4..6 {
+                record(observed_finished.recv_timeout(wait).unwrap());
+            }
+            (running_ids, queued_ids, ordinary, early)
+        });
+        assert_eq!(outcome, ([4, 5], (6..16).collect::<Vec<_>>(), Ok(Sat), Err(mpsc::RecvTimeoutError::Timeout)));
+        assert_eq!(peak.load(Relaxed), 2);
+        assert_eq!(peak_bytes.load(Relaxed), 131_072);
+        assert_eq!(resident_bytes.load(Relaxed), 0);
+        assert_eq!(entered.load(Relaxed), 6);
+        assert_eq!(active.load(Relaxed), 0);
+        assert_eq!(gate.active(), 0);
+        for (id, result) in outcomes.into_iter().enumerate() {
+            match id {
+                0 | 2 | 3 => assert_eq!(result, Some(Sat)),
+                1 => assert!(matches!(result, Some(Error(SmtError::Z3Unknown(_))))),
+                _ => assert_eq!(result, Some(Error(SmtError::ProgramStopped))),
+            }
+        }
+        drop(control);
+        let first = gate.acquire().unwrap();
+        let second = gate.acquire().unwrap();
+        assert_eq!(gate.active(), 2);
+        drop((first, second));
+        assert_eq!(gate.active(), 0);
     });
 }

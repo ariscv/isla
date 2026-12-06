@@ -572,6 +572,82 @@ fn obligation_replay_preserves_a_disjoint_contradictory_fact() {
 }
 
 #[test]
+fn frozen_nested_obligations_release_certification_contexts() {
+    configure_tastic(Tactic::Qfaufbv);
+    let info = SourceLoc::unknown();
+    for no_smt in [false, true] {
+        for (disjoint_contradiction, unknown, expected_contexts) in
+            [(false, false, 1), (true, false, 2), (false, true, 1)]
+        {
+            let mut config = Config::new();
+            config.solver_options.no_smt = no_smt;
+            let ctx = Context::new(config);
+            let mut solver = Solver::<B64>::new(&ctx);
+            let required = solver.declare_const(Ty::Bool, info);
+            let unrelated = solver.declare_const(Ty::Bool, info);
+            solver.with_deferred_region_queries(|solver| {
+                let root = solver.start_transaction();
+                solver.start_transaction();
+                solver.defer_assertion(Exp::Var(required), info);
+                solver.commit_transaction();
+                solver.assert(Exp::Var(required));
+                solver.assert_region_exit(Exp::Bool(false));
+                if disjoint_contradiction {
+                    solver.assert_region_input_fact(Exp::Var(unrelated));
+                    solver.assert_region_input_fact(Exp::Not(Box::new(Exp::Var(unrelated))));
+                }
+
+                let state = solver.deferred_assertions.as_ref().unwrap();
+                assert_eq!(state.arm.obligations.len(), 1);
+                let bad = Exp::Var(state.arm.obligations[0].bad);
+                let (point, _) = solver.obligation_checkpoint(info);
+                let (slice, _, omitted) = point.obligation_slice(&bad, state.arm.input_facts.len());
+                assert_eq!(omitted, if disjoint_contradiction { 2 } else { 0 });
+                // 参考认证始终从冻结点完整重放，省略事实的切片需单独看到反例。
+                let sliced = Solver::<B64>::from_arm_checkpoint(&ctx, slice).check_candidate_sat_with(&bad, info);
+                assert_eq!(sliced, if no_smt { None } else { Some(Sat) });
+                let with_result = |verify: &mut dyn FnMut() -> Option<SmtResult>| {
+                    if unknown && !no_smt {
+                        test_queries::with_results([Some(Z3_L_UNDEF)], verify)
+                    } else {
+                        verify()
+                    }
+                };
+                let reference =
+                    with_result(&mut || solver.validates_candidates().then(|| full_obligation_replay(solver, info)));
+                let before = TEST_CONTEXT_LIFETIMES.get();
+                let checks = z3_timeout::test_query_count();
+                let actual = with_result(&mut || solver.check_deferred_assertions(info));
+                if no_smt {
+                    assert_eq!((reference, actual), (None, None));
+                    assert_eq!(z3_timeout::test_query_count() - checks, 0);
+                    assert_eq!(solver.deferred_assertions.as_ref().unwrap().verification_result, None);
+                } else if unknown {
+                    for result in [reference, actual] {
+                        let Some(Error(SmtError::Z3Unknown(failure))) = result else {
+                            panic!("应保留原未知状态：{result:?}");
+                        };
+                        assert_eq!(
+                            (failure.reason.as_str(), failure.source_loc, failure.limit),
+                            ("unknown", info, None)
+                        );
+                    }
+                } else {
+                    let expected = Some(if disjoint_contradiction { Unsat } else { Sat });
+                    assert_eq!(reference, expected);
+                    assert_eq!(actual, expected);
+                }
+                let after = TEST_CONTEXT_LIFETIMES.get();
+                let expected_contexts = if no_smt { 0 } else { expected_contexts };
+                assert_eq!((after.0 - before.0, after.1 - before.1), (expected_contexts, expected_contexts));
+                assert_eq!(solver.deferred_assertions.as_ref().unwrap().arm.obligations.len(), 1);
+                solver.rollback_transaction(root);
+            });
+        }
+    }
+}
+
+#[test]
 fn deferred_assertion_is_certified_after_its_arm_has_no_normal_exit() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());

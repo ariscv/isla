@@ -1299,6 +1299,7 @@ pub struct Config {
     pub solver_options: SolverOptions,
     pub(crate) validation: bool,
     z3_cfg: Z3_config,
+    native_params: Vec<(String, String)>,
     rlimit: Option<u32>,
     native_timeout: Option<Duration>,
     proof: bool,
@@ -1324,6 +1325,7 @@ impl Config {
         unsafe {
             Config {
                 z3_cfg: Z3_mk_config(),
+                native_params: Vec::new(),
                 solver_options,
                 validation: false,
                 rlimit: None,
@@ -1369,6 +1371,7 @@ impl Config {
             }
             _ => (),
         }
+        self.native_params.push((id.to_owned(), value.to_owned()));
         let id = CString::new(id).unwrap();
         let value = CString::new(value).unwrap();
         unsafe { Z3_set_param_value(self.z3_cfg, id.as_ptr(), value.as_ptr()) }
@@ -1398,6 +1401,7 @@ pub struct Context {
     solver_options: SolverOptions,
     validation: bool,
     z3_ctx: Z3_context,
+    native_params: Vec<(String, String)>,
     rlimit: Option<u32>,
     native_timeout: Option<Duration>,
     proof: bool,
@@ -1406,6 +1410,11 @@ pub struct Context {
     join_selectors: RefCell<HashMap<Z3_ast, usize>>,
     structural_bools: RefCell<no_smt::StructuralBoolCache>,
     small_simplifications: RefCell<rewrite::SmallSimplifications>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CONTEXT_LIFETIMES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 fn z3_version_supported(version: (c_uint, c_uint, c_uint, c_uint)) -> bool {
@@ -1424,7 +1433,9 @@ unsafe extern "C" fn z3_error_handler(ctx: Z3_context, code: ErrorCode) {
 }
 
 impl Context {
-    pub fn new(cfg: Config) -> Self {
+    pub fn new(mut cfg: Config) -> Self {
+        #[cfg(test)]
+        TEST_CONTEXT_LIFETIMES.set((TEST_CONTEXT_LIFETIMES.get().0 + 1, TEST_CONTEXT_LIFETIMES.get().1));
         static VERSION_CHECK: std::sync::Once = std::sync::Once::new();
         VERSION_CHECK.call_once(|| {
             let (mut major, mut minor, mut build, mut revision) = (0, 0, 0, 0);
@@ -1440,6 +1451,7 @@ impl Context {
                 solver_options: cfg.solver_options,
                 validation: cfg.validation,
                 z3_ctx,
+                native_params: std::mem::take(&mut cfg.native_params),
                 rlimit: cfg.rlimit,
                 native_timeout: cfg.native_timeout,
                 proof: cfg.proof,
@@ -1476,6 +1488,8 @@ impl Drop for Context {
         self.structural_bools.get_mut().clear(self.z3_ctx);
         self.small_simplifications.get_mut().clear(self.z3_ctx);
         unsafe { Z3_del_context(self.z3_ctx) }
+        #[cfg(test)]
+        TEST_CONTEXT_LIFETIMES.set((TEST_CONTEXT_LIFETIMES.get().0, TEST_CONTEXT_LIFETIMES.get().1 + 1));
     }
 }
 
@@ -4336,7 +4350,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     //     log!(log::VERBOSE, format!("Spent {:?} resetting {} {}", self.reset_duration, removed as f32 / total as f32, removedv as f32 / totalv as f32));
     // }
 
-    fn replay(&mut self, num: usize, trace: Arc<Option<Trace<B>>>) {
+    fn replay(&mut self, num: usize, trace: Arc<Option<Trace<B>>>, interruptible: bool) -> Result<(), SmtError> {
         // Some extra work would be required to replay on top of
         // another trace, so until we need to do that we'll check it's
         // empty:
@@ -4356,6 +4370,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let trace_events = trace.as_ref().as_ref().map(finite_domain::TraceEvents::new);
         for (segment, trace) in checkpoints.into_iter().rev().enumerate() {
             for (offset, event) in trace.head_events().enumerate() {
+                if interruptible && crate::executor::program_control::stopping() {
+                    return Err(SmtError::ProgramStopped);
+                }
                 self.add_event_internal(event);
                 if let Some(prefix) = &mut self.finite_prefix {
                     prefix.push(segment, offset, event, trace_events.as_ref().unwrap(), &[]);
@@ -4363,36 +4380,42 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         self.trace.checkpoints = num;
-        self.trace.tail = trace
+        self.trace.tail = trace;
+        Ok(())
     }
 
     pub fn from_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
-        Self::restore_checkpoint(ctx, point, ReplayMode::History)
+        Self::restore_checkpoint(ctx, point, ReplayMode::History, false).unwrap()
     }
 
     /// 场景观测核对定义形状，按执行时的消费次序构造未求解的断言集。
     pub fn from_observation_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
-        Self::restore_checkpoint(ctx, point, ReplayMode::None)
+        Self::restore_checkpoint(ctx, point, ReplayMode::None, false).unwrap()
     }
 
     pub(crate) fn from_arm_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>) -> Self {
-        let mut solver = Self::restore_checkpoint(ctx, point, ReplayMode::ArmEntry);
+        Self::restore_arm_checkpoint(ctx, point, false).unwrap()
+    }
+
+    fn restore_arm_checkpoint(ctx: &'ctx Context, point: Checkpoint<B>, interruptible: bool) -> Result<Self, SmtError> {
+        let mut solver = Self::restore_checkpoint(ctx, point, ReplayMode::ArmEntry, interruptible)?;
         solver.arm_entry_end = solver.next_var;
-        solver
+        Ok(solver)
     }
 
     fn restore_checkpoint(
         ctx: &'ctx Context,
         Checkpoint { num, next_var, trace, cycles }: Checkpoint<B>,
         replay_mode: ReplayMode,
-    ) -> Self {
+        interruptible: bool,
+    ) -> Result<Self, SmtError> {
         let mut solver = Solver::new(ctx);
         solver.replay_mode = replay_mode;
-        solver.replay(num, trace);
+        solver.replay(num, trace, interruptible)?;
         solver.replay_mode = ReplayMode::None;
         solver.next_var = next_var;
         solver.cycles = cycles;
-        solver
+        Ok(solver)
     }
 
     pub fn exploration_on_unknown(&self) -> Option<crate::config::PathFailureAction> {
@@ -4640,7 +4663,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
 
         let prefix_search = if fresh_prefix_solver {
-            match query::PrefixSearch::acquire() {
+            match query::HEAVY_QUERIES.acquire() {
                 Ok(search) => Some(search),
                 Err(error) => return Error(error),
             }
@@ -6406,7 +6429,10 @@ mod tests {
                     events.insert(event as *const Event<B64>);
                     guards.extend(guard.map(std::ptr::from_ref));
                 }
-                let Event::Smt(Def::DefineConst(symbol, exp), attrs, _) = second.head_event(0) else { unreachable!() };
+                let blocks = std::cell::OnceCell::new();
+                let Event::Smt(Def::DefineConst(symbol, exp), attrs, _) = second.head_event(0, &blocks) else {
+                    unreachable!()
+                };
                 assert_eq!((*symbol, exp, attrs.attrs), (Sym::from_u32(2), &bits64(42, 8), 3));
 
                 let old = Checkpoint { trace: Arc::new(Some(old)), ..restored.clone() };

@@ -125,10 +125,14 @@ fn finite_domain_reads_frozen_definitions_across_sparse_blocks() {
         let symbols: Vec<_> = (0..=256).map(|value| source.define_bitvector(bits64(value, 16), location)).collect();
         let selected: Vec<_> = (0..=256).map(|i| i % 64 == 0 || i == 193).collect();
         let projected = error_snapshot::SnapshotBlocks::default().project(&source.transaction_events, &selected);
+        let mut projected_trace = Trace::new();
+        projected_trace.checkpoints = entry.num;
+        projected_trace.projected = projected;
+        projected_trace.tail = entry.trace;
         let point = Checkpoint {
             num: entry.num + 1,
             next_var: source.next_var,
-            trace: Arc::new(Some(Trace { checkpoints: entry.num, projected, tail: entry.trace, ..Trace::new() })),
+            trace: Arc::new(Some(projected_trace)),
             cycles: 0,
         };
         let mut replayed = Solver::<B64>::from_checkpoint(&context, point);
@@ -172,12 +176,14 @@ fn finite_domain_checkpoint_replay_indexes_frozen_blocks_once() {
     let selected: Vec<_> = (0..=256).map(|i| i % 64 == 0).collect();
     let projected = error_snapshot::SnapshotBlocks::default().project(&source.transaction_events, &selected);
     // 首条断言在第五个冻结块，其余三条在后续检查点，均引用最旧块中的定义。
-    let mut trace = Trace {
-        checkpoints: entry.num + 1,
-        head: vec![Event::Smt(Def::Assert(equality), DefAttrs::default(), location); 3],
-        tail: Arc::new(Some(Trace { checkpoints: entry.num, projected, tail: entry.trace, ..Trace::new() })),
-        ..Trace::new()
-    };
+    let mut projected_trace = Trace::new();
+    projected_trace.checkpoints = entry.num;
+    projected_trace.projected = projected;
+    projected_trace.tail = entry.trace;
+    let mut trace = Trace::new();
+    trace.checkpoints = entry.num + 1;
+    trace.head = vec![Event::Smt(Def::Assert(equality), DefAttrs::default(), location); 3];
+    trace.tail = Arc::new(Some(projected_trace));
 
     error_snapshot::PROJECTED_BLOCK_VISITS.set(0);
     let replayed = Solver::<B64>::from_checkpoint(&context, trace.checkpoint(source.next_var));

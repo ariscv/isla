@@ -92,7 +92,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         names: SmtDumpNames,
     ) -> Self {
         let mut solver = Self::new_with_symbol_namer(ctx, Z3SymbolNamer::Smtlib2(names), None, false);
-        solver.replay(num, trace);
+        solver.replay(num, trace, false).unwrap();
         solver.next_var = next_var;
         solver
     }
