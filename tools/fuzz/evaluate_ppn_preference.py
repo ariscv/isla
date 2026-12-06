@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+from evaluate_feedback import difference_causes
 from validate_corpus_feedback import canonical, lines, validate
 from evaluate_symbolic_prestate import SCENARIOS, read, run_one, write
 
@@ -106,7 +107,7 @@ def audit(directory, budget, decoder, replay):
             input=str(output/'mutants.jsonl'), prestate=case['prestate_context'],
             pte_chain=[e for e in case['decoded']['entries'] if e['role'] != 'data'],
             target_class=all_records[i].get('target_identity'), actual_class=all_records[i]['actual_identity'],
-            isla_cause=finding['isla_cause'], xs_cause=finding['xs_cause'], nemu_cause=finding['nemu_cause']))
+            **difference_causes(finding)))
     emu = sum(t['emu_seconds'] for t in timing)
     # hardware-timing 保留的 known_rule 是规则的内部名字；与逐例 finding 对齐。
     known_ids = {f['sample_id'] for f in findings if f['rule_id'] == 'R-XS-001'}

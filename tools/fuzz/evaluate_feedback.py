@@ -18,6 +18,16 @@ def lines(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+def difference_causes(row):
+    return dict(
+        isla_cause=row['isla_cause'],
+        dut_name=row.get('dut_name'),
+        ref_name=row.get('ref_name'),
+        dut_cause=row['dut_cause'] if 'dut_cause' in row else row['xs_cause'],
+        ref_cause=row['ref_cause'] if 'ref_cause' in row else row['nemu_cause'],
+    )
+
+
 def compress_logs(directory):
     for result in directory.glob('fuzz/difftest/input-*/result.json'):
         path = result.parent / 'difftest.log'
@@ -101,8 +111,7 @@ def report(args):
             if not row['filtered'] and not row['infrastructure']:
                 disagreements.append(dict(setting=directory.name, sample_id=row['sample_id'],
                     input=str((output/'mutants.jsonl').relative_to(Path.cwd())),
-                    isla_cause=row['isla_cause'], xs_cause=row['xs_cause'], nemu_cause=row['nemu_cause'],
-                    signature=row['group_key']))
+                    signature=row['group_key'], **difference_causes(row)))
     (args.output/'comparison.json').write_text(json.dumps(rows, ensure_ascii=False, indent=2)+'\n')
     (args.output/'new-disagreements.json').write_text(json.dumps(disagreements, ensure_ascii=False, indent=2)+'\n')
 
