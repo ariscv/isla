@@ -858,6 +858,81 @@ fn joint_rewrites_keep_shared_descendants_across_the_old_cache_limit() {
 }
 
 #[test]
+fn ordinary_anchor_queries_reuse_the_shared_dag_across_anchors_and_appends() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    let shared = Or(Box::new(eq(x, 1)), Box::new(eq(y, 1)));
+    solver.assert(shared.clone());
+    let check = |solver: &Solver<'_, B64>, sym, value| {
+        let prefix = PathConditions::new(solver).unwrap();
+        prefix.excludes_branch_candidate(solver, &solver.translate_exp(&Var(sym)), &Ast::mk_bv_u64(&ctx, 8, value))
+    };
+    assert!(!check(&solver, x, 2));
+    let before = projection::AST_CHILDREN_VISITS.get();
+    assert!(!check(&solver, y, 2));
+    let shared_reads = projection::AST_CHILDREN_VISITS.get() - before;
+    let transaction = solver.start_transaction();
+    solver.assert(Exp::Not(Box::new(shared)));
+    let before = projection::AST_CHILDREN_VISITS.get();
+    assert!(check(&solver, x, 1));
+    let new_reads = projection::AST_CHILDREN_VISITS.get() - before;
+    solver.rollback_transaction(transaction);
+    assert!(!check(&solver, x, 1));
+    assert_eq!(shared_reads, 4, "第二个锚点只读取重建析取和等式的子项");
+    assert_eq!(new_reads, 7, "依赖索引只读取新增的一元应用，其余六次用于重建残余");
+}
+
+#[test]
+fn subgraph_substitution_reads_each_rebuilt_parent_argument_once() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
+    let anchor = solver.translate_exp(&Var(symbol));
+    let value = Ast::mk_bv_u64(&ctx, 8, 7);
+    let shared = anchor.mk_bvadd(&Ast::mk_bv_u64(&ctx, 8, 1));
+    let roots = [shared.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 8)), shared.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 9))];
+    let replacements = [(anchor.z3_ast, value.z3_ast)];
+    let mut dependencies = rewrites::InputDependencies::new([(0, anchor.z3_ast)].into_iter());
+    let mut rewrites = rewrites::SubgraphRewrites::new(&ctx);
+    rewrites::SUBGRAPH_ARGUMENT_READS.set(0);
+    for root in roots {
+        let expected = root.substitute(&anchor, &value).unwrap();
+        let (actual, folded) = rewrites.substitute(&root, &replacements, &mut dependencies, false).unwrap();
+        assert_eq!(actual.z3_ast, expected.z3_ast);
+        assert_eq!(folded, None);
+    }
+    assert_eq!(rewrites::SUBGRAPH_ARGUMENT_READS.get(), 6, "共享加法与两个等式各读两个子项");
+}
+
+#[test]
+fn affected_definitions_reuse_the_walk_until_the_definition_graph_changes() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    let y = solver.declare_bitvector(8, info);
+    let shared = solver.define_const(Exp::Bvadd(Box::new(Var(x)), Box::new(Var(y))), info);
+    let lhs = solver.define_const(Exp::Bvadd(Box::new(Var(shared)), Box::new(Var(x))), info);
+    let rhs = solver.define_const(Exp::Bvadd(Box::new(Var(shared)), Box::new(Var(y))), info);
+    let expected: ahash::AHashSet<_> = [x, y, shared, lhs, rhs].into_iter().collect();
+    let affected = |solver: &Solver<'_, B64>, inputs| PathConditions::new(solver).unwrap().affected_definitions(inputs);
+    assert_eq!(affected(&solver, [x, y]).as_ref(), &expected);
+    solver.assert(eq(x, 0));
+    let before = prefix_index::DEFINITION_DEPENDENCY_VISITS.get();
+    assert_eq!(affected(&solver, [y, x]).as_ref(), &expected);
+    let repeated = prefix_index::DEFINITION_DEPENDENCY_VISITS.get() - before;
+    let transaction = solver.start_transaction();
+    let new = solver.define_const(Exp::Bvadd(Box::new(Var(lhs)), Box::new(Var(rhs))), info);
+    assert!(affected(&solver, [x, y]).contains(&new));
+    solver.rollback_transaction(transaction);
+    assert_eq!(affected(&solver, [x, y]).as_ref(), &expected);
+    assert_eq!(repeated, 0, "相同输入集合应复用受影响定义，普通断言不会改变定义图");
+}
+
+#[test]
 fn new_anchor_skips_the_independent_ordinary_prefix() {
     let ctx = Context::new(native_config());
     let mut solver = Solver::<B64>::new(&ctx);
