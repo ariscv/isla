@@ -1,11 +1,14 @@
 //! 求解器保存点及事务交付。日志共用一个缓冲，各层保存自己的起始偏移。
 use super::*;
 use finite_domain::BUFFERED;
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+mod event_guard;
+pub(super) use event_guard::EventGuard;
 
 static NEXT_TRANSACTION_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -98,14 +101,14 @@ pub struct SolverTransaction {
 
 /// 同一最外层汇合组的已提交条件事件和周期。
 pub(crate) struct RegionGroupEffects<B> {
-    events: Vec<(Option<Exp<Sym>>, Event<B>)>,
+    events: Vec<(Option<Arc<EventGuard>>, Event<B>)>,
     cycles: i128,
 }
 
 /// 根事务交付后，守卫槽与主迹的后缀对齐。旧的拥有所有权的视图按需冻结。
 pub(super) struct CommittedEvents<B> {
     start: usize,
-    guards: Vec<Option<Arc<Exp<Sym>>>>,
+    guards: Vec<Option<Arc<EventGuard>>>,
     owned: OnceCell<Vec<(Option<Exp<Sym>>, Event<B>)>>,
 }
 
@@ -557,7 +560,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         self.transaction_conditions.pop().unwrap();
         self.transaction_choice_guards.pop().unwrap();
-        self.guard_transaction_events(events_len, condition);
+        self.guard_transaction_events(events_len, Cow::Borrowed(condition));
         self.clear_stashed_model();
         self.last_check_sat = false;
         if unchanged && balanced && result.is_ok() {
@@ -590,7 +593,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let unchanged = self.knowledge.constraints == savepoint.knowledge.constraints;
         self.knowledge.sat = unchanged && (self.knowledge.sat || savepoint.knowledge.sat);
         self.knowledge.change();
-        if let Some(guard) = &savepoint.guard {
+        if let Some(guard) = savepoint.guard {
             if self.transaction_condition_scopes.pop().expect("条件作用域必须对齐").is_none() {
                 unsafe {
                     let native_scope = crate::executor::stats::region_cost::Scope::enter(
@@ -602,7 +605,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             self.transaction_conditions.pop().unwrap();
             self.transaction_choice_guards.pop().unwrap();
-            self.guard_transaction_events(savepoint.events_len, guard);
+            self.guard_transaction_events(savepoint.events_len, Cow::Owned(guard));
             // 已缓存的模型满足全部前提、活动臂条件与缓冲断言。
             // 撤去 g 并把 c 改为 g→c 只会弱化约束，同一见证仍然有效。
         }
@@ -625,7 +628,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 self.transaction_event_guards.retain_mut(|guard| {
                     let (index, (_, _, read)) = owners.next().unwrap();
                     if let Some(condition) = reads.remove(&index) {
-                        *guard = condition.map(Arc::new);
+                        *guard = condition;
                         true
                     } else {
                         read.is_none()
@@ -687,7 +690,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let owned: Vec<_> = committed
             .guards
             .drain(..)
-            .map(|guard| guard.map(Arc::unwrap_or_clone))
+            .map(|guard| guard.map(|guard| guard.expression().into_owned()))
             .zip(self.trace.head.drain(prefix..))
             .collect();
         *committed = CommittedEvents { owned: OnceCell::from(owned), ..CommittedEvents::default() };
@@ -718,7 +721,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         &self,
         arm: LogicalArm,
         projection: RegisterReadProjection,
-        mut visit: impl FnMut(usize, &Event<B>, Option<&Exp<Sym>>, Option<usize>),
+        mut visit: impl FnMut(usize, &Event<B>, Option<&Arc<EventGuard>>, Option<usize>),
     ) -> (i128, usize) {
         assert_eq!(self.transaction_events.len(), self.transaction_event_guards.len());
         let mut cycles = self.savepoints.first().expect("投影必须处于区域事务中").cycles;
@@ -738,7 +741,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     visit(index, event, condition.as_ref(), read.map(|n| n.get() - 1));
                 }
             } else if selected || matches!(event, Event::Smt(..)) {
-                visit(index, event, guard.as_deref(), None);
+                visit(index, event, guard.as_ref(), None);
             }
         }
         (cycles, inspected)
@@ -773,7 +776,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 solver.add_buffered_event(item.event);
                 *solver.transaction_event_guards.last_mut().expect("导入事件必须进入事务缓冲") =
-                    item.guard.map(Arc::new);
+                    item.guard.map(EventGuard::new);
                 if let Some(occurrence) = item.register_read_occurrence {
                     solver.logical_arms.mark_register_read(occurrence);
                 }
@@ -796,7 +799,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .map(|((event, guard), (selected, cycle, read))| {
                 // 死臂也可能定义存活义务引用的符号。未选中的非 SMT 事件需要原来的投影位置。
                 (selected || matches!(event.as_ref(), Event::Smt(..))).then(|| ArmSuffixEvent {
-                    guard: guard.as_deref().cloned(),
+                    guard: guard.as_deref().map(|guard| guard.expression().into_owned()),
                     event: event.clone(),
                     register_read_occurrence: read.map(|value| value.get() - 1),
                     cycle,
@@ -811,9 +814,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         &self,
         arm: Option<LogicalArm>,
         projection: RegisterReadProjection,
-    ) -> (HashMap<usize, Option<Exp<Sym>>>, usize) {
+    ) -> (HashMap<usize, Option<Arc<EventGuard>>>, usize) {
         let mut reads: HashMap<_, Vec<RegisterReadSelection<'_, B>>> = HashMap::new();
-        let mut projected = HashMap::<usize, Option<Exp<Sym>>>::new();
+        let mut projected = HashMap::<usize, Option<Arc<EventGuard>>>::new();
         let mut timeline = BTreeSet::new();
         for (index, ((event, guard), (selected, _, occurrence))) in self
             .transaction_events
@@ -847,17 +850,20 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 continue;
             }
             let earlier = entry.selected.unwrap_or(entry.first);
-            let guard = guard.as_deref();
+            let guard = guard.as_ref();
             let can_share = match projection {
                 RegisterReadProjection::PublishedTrace => {
+                    let mut expression = None;
                     timeline.range((Excluded(earlier), Unbounded)).rev().all(|previous| {
-                        let other = projected
-                            .get(previous)
-                            .map_or_else(|| self.transaction_event_guards[*previous].as_deref(), Option::as_ref);
+                        let other =
+                            projected.get(previous).unwrap_or(&self.transaction_event_guards[*previous]).as_ref();
                         match (guard, other) {
                             (Some(guard), Some(other)) => {
-                                self.structural_bool(&Exp::And(Box::new(guard.clone()), Box::new(other.clone())))
-                                    == Some(false)
+                                let guard = expression.get_or_insert_with(|| guard.expression());
+                                self.structural_bool(&Exp::And(
+                                    Box::new(guard.as_ref().clone()),
+                                    Box::new(other.expression().into_owned()),
+                                )) == Some(false)
                             }
                             _ => false,
                         }
@@ -867,7 +873,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     // 同值保证读取的数据符号已可用。守卫为空或与较早位置相同，
                     // 也就不需要晚于该位置的定义。
                     timeline.last().is_none_or(|last| *last < earlier)
-                        && (guard.is_none() || self.transaction_event_guards[earlier].as_deref() == guard)
+                        && guard.is_none_or(|guard| {
+                            self.transaction_event_guards[earlier].as_ref().is_some_and(|other| {
+                                Arc::ptr_eq(guard, other) || guard.expression() == other.expression()
+                            })
+                        })
                 }
             };
             let position = if can_share { earlier } else { index };
@@ -925,13 +935,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 selected[index] = true;
                 let memory = event.is_memory_read_or_write();
-                if let Some(guard) = guard {
-                    if event.has_trace_guard() {
-                        event_guards.push((offset, guard.clone()));
-                    }
+                if let Some(guard) = guard.filter(|_| event.has_trace_guard()) {
+                    let guard = guard.expression().into_owned();
                     if memory {
                         guards.push((memory_index, guard.clone()));
                     }
+                    event_guards.push((offset, guard));
                 }
                 memory_index += usize::from(memory);
                 offset += 1;
@@ -961,8 +970,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         assert!(self.savepoints.is_empty(), "切换已发布的组迹需要关闭全部保存点");
         self.remove_published_suffix(0);
         self.trace.event_guards.clear();
-        self.trace.record_event_guards(0, effects.events.iter().map(|(guard, event)| (guard.as_ref(), event)));
-        let (guards, head) = effects.events.into_iter().map(|(guard, event)| (guard.map(Arc::new), event)).unzip();
+        self.trace.record_event_guards(0, effects.events.iter().map(|(guard, event)| (guard.as_deref(), event)));
+        let (guards, head) = effects.events.into_iter().unzip();
         self.trace.head = head;
         self.index_published_suffix(0);
         self.committed_transaction_events = CommittedEvents { start: 0, guards, owned: OnceCell::new() };
@@ -1004,11 +1013,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if self.savepoints.is_empty() {
             let start = token.head_len;
             let mut guards = vec![None; self.trace.head.len() - start];
-            *guards.last_mut().unwrap() = guard.map(Arc::new);
+            *guards.last_mut().unwrap() = guard.map(EventGuard::new);
             self.committed_transaction_events = CommittedEvents { start, guards, owned: OnceCell::new() };
             self.last_committed_transaction = Some((token, self.trace.head.len()));
         } else {
-            *self.transaction_event_guards.last_mut().unwrap() = guard.map(Arc::new);
+            *self.transaction_event_guards.last_mut().unwrap() = guard.map(EventGuard::new);
         }
     }
 
@@ -1020,12 +1029,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 最近一次最外层提交的带条件事件，用于收集合并记录。新根事务或普通检查点发布后清空。
     pub fn committed_transaction_events(&self) -> &[(Option<Exp<Sym>>, Event<B>)] {
-        self.committed_transaction_events
-            .owned
-            .get_or_init(|| self.committed_events().map(|(guard, event)| (guard.cloned(), event.clone())).collect())
+        self.committed_transaction_events.owned.get_or_init(|| {
+            self.committed_events(|_| true).map(|(guard, event)| (guard.map(Cow::into_owned), event.clone())).collect()
+        })
     }
 
-    pub(crate) fn committed_events(&self) -> impl Iterator<Item = (Option<&Exp<Sym>>, &Event<B>)> {
+    pub(crate) fn committed_events(
+        &self,
+        select: impl Fn(&Event<B>) -> bool + Copy,
+    ) -> impl Iterator<Item = (Option<Cow<'_, Exp<Sym>>>, &Event<B>)> {
         let committed = &self.committed_transaction_events;
         let owned = committed.owned.get();
         let head = owned.is_none().then(|| &self.trace.head[committed.range()]);
@@ -1034,7 +1046,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .iter()
             .map(Option::as_deref)
             .zip(head.into_iter().flatten())
-            .chain(owned.into_iter().flatten().map(|(guard, event)| (guard.as_ref(), event)))
+            .filter(move |(_, event)| select(event))
+            .map(|(guard, event)| (guard.map(EventGuard::expression), event))
+            .chain(
+                owned
+                    .into_iter()
+                    .flatten()
+                    .filter(move |(_, event)| select(event))
+                    .map(|(guard, event)| (guard.as_ref().map(Cow::Borrowed), event)),
+            )
     }
 
     /// 轨迹需要原地改写时，保留提交时的记录供已有消费者读取。
@@ -1046,7 +1066,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.committed_transaction_events.start = 0;
     }
 
-    fn guard_transaction_events(&mut self, start: usize, guard: &Exp<Sym>) {
+    fn guard_transaction_events(&mut self, start: usize, guard: Cow<'_, Exp<Sym>>) {
         self.invalidate_error_snapshot(start);
         self.rewind_deferred_prefix(start, false);
         if let Some(prefix) = &mut self.finite_prefix {
@@ -1059,7 +1079,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let diagnostic = crate::executor::stats::region_cost::Scope::enter(
                 crate::executor::stats::region_cost::Category::Diagnostics,
             );
-            let g = crate::executor::stats::memory_stats::exp_stats(guard).0;
+            let g = crate::executor::stats::memory_stats::exp_stats(&guard).0;
             let mut nodes = g * (self.transaction_events.len() - start);
             for event in &self.transaction_events[start..] {
                 if let Event::Smt(Def::Assert(exp), ..) = event.as_ref() {
@@ -1078,31 +1098,34 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // Or 和 Not 各增加一个节点，旧断言的节点数已记录。
         let wrapper_nodes = self.transaction_footprint.as_ref().map_or(0, |_| guard.subexpressions().count() + 2);
         // 相邻事件若原来共享守卫，新的一层合取也只构造一次。
-        let mut previous: Option<(Option<Arc<Exp<Sym>>>, Arc<Exp<Sym>>)> = None;
+        let mut previous: Option<(Arc<EventGuard>, Arc<EventGuard>)> = None;
+        let layer = (start < self.transaction_events.len()).then(|| EventGuard::new(guard.into_owned()));
         for (offset, (event, condition)) in
             self.transaction_events[start..].iter_mut().zip(&mut self.transaction_event_guards[start..]).enumerate()
         {
+            let layer = layer.as_ref().unwrap();
             // 新符号的定义可跨臂共享，且它的输入已先发布为声明或定义。
             if matches!(event.as_ref(), Event::Smt(Def::Assert(_), attrs, _) if !attrs.is_abbreviation()) {
                 let Event::Smt(Def::Assert(exp), ..) = Arc::make_mut(event) else { unreachable!() };
                 let inner = std::mem::replace(exp, Exp::Bool(false));
-                *exp = Exp::Or(Box::new(Exp::Not(Box::new(guard.clone()))), Box::new(inner));
+                *exp = Exp::Or(Box::new(Exp::Not(Box::new(layer.layer().clone()))), Box::new(inner));
                 if let Some(footprint) = &mut self.transaction_footprint {
                     footprint.wrap_assertion(start + offset, wrapper_nodes);
                 }
             }
+            let Some(inner) = condition.take() else {
+                previous = None;
+                *condition = Some(layer.clone());
+                continue;
+            };
             if let Some((last, combined)) = &previous {
-                if last.as_ref().map(Arc::as_ptr) == condition.as_ref().map(Arc::as_ptr) {
-                    *condition = Some(Arc::clone(combined));
+                if Arc::ptr_eq(last, &inner) {
+                    *condition = Some(combined.clone());
                     continue;
                 }
             }
-            let inner = condition.take();
-            let combined = Arc::new(match inner.as_deref() {
-                Some(exp) => Exp::And(Box::new(guard.clone()), Box::new(exp.clone())),
-                None => guard.clone(),
-            });
-            *condition = Some(Arc::clone(&combined));
+            let combined = EventGuard::and(layer.clone(), inner.clone());
+            *condition = Some(combined.clone());
             previous = Some((inner, combined));
         }
         if let Some(prefix) = &mut self.finite_prefix {
@@ -1208,17 +1231,25 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 }
 
-fn union_event_guard(condition: &mut Option<Exp<Sym>>, guard: Option<&Exp<Sym>>) {
+fn union_event_guard(condition: &mut Option<Arc<EventGuard>>, guard: Option<&Arc<EventGuard>>) {
     *condition = match (condition.take(), guard) {
-        (Some(left), Some(right)) if &left != right => Some(Exp::Or(Box::new(left), Box::new(right.clone()))),
-        (Some(left), Some(_)) => Some(left),
+        (Some(left), Some(right)) if Arc::ptr_eq(&left, right) => Some(left),
+        (Some(left), Some(right)) => {
+            let left_exp = left.expression();
+            let right_exp = right.expression();
+            if left_exp == right_exp {
+                Some(left)
+            } else {
+                Some(EventGuard::new(Exp::Or(Box::new(left_exp.into_owned()), Box::new(right_exp.into_owned()))))
+            }
+        }
         _ => None,
     };
 }
 
 fn order_register_reads<B: BV>(
     events: &mut Vec<impl Borrow<Event<B>>>,
-    guards: &mut Vec<Option<Arc<Exp<Sym>>>>,
+    guards: &mut Vec<Option<Arc<EventGuard>>>,
     start: usize,
 ) {
     // 非 SMT 事件是顺序屏障。读取只能越过 SMT 定义，并且必须位于所用符号定义之后。
@@ -1228,7 +1259,7 @@ fn order_register_reads<B: BV>(
             let mut symbols = value.symbolic_variables();
             if let Some(guard) = &guards[index] {
                 // 带条件读取也使用 guard 的符号，不能越过其声明或定义。
-                symbols.extend(guard.variables());
+                guard.collect_variables(&mut symbols);
             }
             let base = position;
             for (offset, definition) in events[base..index].iter().enumerate() {
@@ -1274,26 +1305,24 @@ impl<B: BV> Solver<'_, B> {
         let buffered_events_bytes = self.transaction_events.capacity() * size_of::<Arc<Event<B>>>()
             + self.transaction_events.iter().map(|event| error_snapshot::event_allocation_bytes(event)).sum::<usize>();
         let mut seen_guards = HashSet::new();
-        let event_guard_bytes = self.transaction_event_guards.capacity() * size_of::<Option<Arc<Exp<Sym>>>>()
+        let event_guard_bytes = self.transaction_event_guards.capacity() * size_of::<Option<Arc<EventGuard>>>()
             + self
                 .transaction_event_guards
                 .iter()
                 .flatten()
-                .filter(|guard| seen_guards.insert(Arc::as_ptr(guard)))
-                .map(|guard| 2 * size_of::<usize>() + size_of::<Exp<Sym>>() + exp_heap_bytes(guard))
+                .map(|guard| guard.heap_bytes(&mut seen_guards))
                 .sum::<usize>();
         bytes += buffered_events_bytes
             + event_guard_bytes
             + self.logical_arms.heap_bytes()
             + self.finite_prefix.as_ref().map_or(0, finite_domain::PrefixIndex::heap_bytes)
-            + self.committed_transaction_events.guards.capacity() * size_of::<Option<Arc<Exp<Sym>>>>()
+            + self.committed_transaction_events.guards.capacity() * size_of::<Option<Arc<EventGuard>>>()
             + self
                 .committed_transaction_events
                 .guards
                 .iter()
                 .flatten()
-                .filter(|guard| seen_guards.insert(Arc::as_ptr(guard)))
-                .map(|guard| 2 * size_of::<usize>() + size_of::<Exp<Sym>>() + exp_heap_bytes(guard))
+                .map(|guard| guard.heap_bytes(&mut seen_guards))
                 .sum::<usize>()
             + self.committed_transaction_events.owned.get().map_or(0, |events| {
                 events.capacity() * size_of::<(Option<Exp<Sym>>, Event<B>)>()

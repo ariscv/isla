@@ -332,7 +332,14 @@ pub(super) fn publish_committed_records<B: BV>(
     shared: &SharedState<B>,
     solver: &mut Solver<B>,
 ) {
-    let count = solver.committed_events().filter(|(_, event)| event.is_memory_read_or_write()).count();
+    let mut count = 0;
+    let mut reads = Vec::new();
+    for (guard, event) in solver.committed_events(Event::is_memory_read_or_write) {
+        if let Some(guard) = guard {
+            reads.push((count, guard.into_owned(), event.clone()));
+        }
+        count += 1;
+    }
     if count != 0 {
         let offset = solver
             .trace()
@@ -344,12 +351,10 @@ pub(super) fn publish_committed_records<B: BV>(
             .expect("提交事件必须属于主迹后缀");
         let root = frame.region_merge_records.last_mut().expect("提交必须有根记录");
         assert!(root.parent_record.is_none());
-        root.memory_reads = solver
-            .committed_events()
-            .filter(|(_, event)| event.is_memory_read_or_write())
-            .enumerate()
-            .filter_map(|(i, (guard, event))| guard.map(|guard| (offset + i, guard.clone(), event.clone())))
-            .collect();
+        for (index, _, _) in &mut reads {
+            *index += offset;
+        }
+        root.memory_reads = reads.into();
     }
     publish_region_records(frame, start, task, shared, solver);
 }

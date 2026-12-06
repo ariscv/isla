@@ -890,11 +890,16 @@ impl Exp<Sym> {
     }
 
     pub fn collect_variables(&self, vars: &mut HashSet<Sym, ahash::RandomState>) {
-        let cost_scope =
-            crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Traverse);
+        use crate::executor::stats::region_cost::{Category, Scope};
+        let cost_scope = Scope::enter(Category::Traverse);
         let _ = &cost_scope;
+        self.collect_variables_in_scope(vars);
+    }
+
+    pub(super) fn collect_variables_in_scope(&self, vars: &mut HashSet<Sym, ahash::RandomState>) {
+        use crate::executor::stats::region_cost::{self, Category};
         for exp in self.subexpressions() {
-            crate::executor::stats::region_cost::count(crate::executor::stats::region_cost::Category::Traverse, 1, 0);
+            region_cost::count(Category::Traverse, 1, 0);
             if let Exp::Var(var) = exp {
                 vars.insert(*var);
             }

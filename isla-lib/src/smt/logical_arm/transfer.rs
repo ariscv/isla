@@ -5,7 +5,7 @@ pub(crate) struct SliceSuffix<B> {
     arms: Vec<Arm>,
     owners: Vec<EffectOwner>,
     pub(crate) events: Vec<Arc<Event<B>>>,
-    guards: Vec<Option<Arc<Exp<Sym>>>>,
+    guards: Vec<Option<Arc<EventGuard>>>,
 }
 
 /// 所有局部节点按原顺序分配。循环压缩后的父边、来源边可以指向后面的节点。
@@ -29,7 +29,11 @@ impl<B: BV> SliceSuffix<B> {
                 .iter()
                 .zip(&self.owners)
                 .all(|(event, owner)| owner.discarded || matches!(event.as_ref(), Event::Smt(..)))
-                && self.guards.last().and_then(Option::as_deref) == Some(guard)
+                && self
+                    .guards
+                    .last()
+                    .and_then(Option::as_deref)
+                    .is_some_and(|saved| saved.expression().as_ref() == guard)
                 && matches!(last.as_ref(), Event::Smt(Def::Assert(Exp::Not(inner)), ..) if inner.as_ref() == guard)
         })
     }
@@ -50,16 +54,9 @@ impl<B: BV> SliceSuffix<B> {
             }
         }
         let Some(remap) = remap else { return };
-        let mut previous: Option<(Arc<Exp<Sym>>, Arc<Exp<Sym>>)> = None;
+        let mut mapped = HashMap::new();
         for guard in self.guards.iter_mut().flatten() {
-            if let Some((original, mapped)) = &previous {
-                if Arc::ptr_eq(original, guard) {
-                    *guard = mapped.clone();
-                    continue;
-                }
-            }
-            let mapped = Arc::new(remap.exp(guard));
-            previous = Some((std::mem::replace(guard, mapped.clone()), mapped));
+            *guard = guard.remap(remap, &mut mapped);
         }
     }
 }
@@ -101,7 +98,7 @@ impl<B: BV> Solver<'_, B> {
                     solver.logical_arms.mark_register_read(n);
                 }
                 solver.transaction_events.push(item.event);
-                solver.transaction_event_guards.push(item.guard.map(Arc::new));
+                solver.transaction_event_guards.push(item.guard.map(EventGuard::new));
                 if item.cycle {
                     solver.logical_arms.mark_cycle(solver.transaction_events.len());
                 }

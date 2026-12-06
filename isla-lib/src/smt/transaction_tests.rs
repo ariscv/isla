@@ -1318,6 +1318,102 @@ fn arm_error_snapshots_share_growing_transaction_prefix() {
 }
 
 #[test]
+fn nested_transactions_share_event_guard_layers() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let loc = SourceLoc::unknown();
+    let mut solver = Solver::<B64>::new(&ctx);
+    let mut common = Vec::new();
+    for _ in 0..3 {
+        let mut layer = Var(solver.declare_const(Ty::Bool, loc));
+        for _ in 1..64 {
+            let flag = solver.declare_const(Ty::Bool, loc);
+            layer = And(Box::new(layer), Box::new(Var(flag)));
+        }
+        common.push(layer);
+    }
+    let branches = (0..16).map(|_| solver.declare_const(Ty::Bool, loc)).collect::<Vec<_>>();
+
+    solver.start_transaction();
+    for layer in &common {
+        solver.start_transaction_with_guard(Some(layer.clone()));
+    }
+    for (i, &flag) in branches.iter().enumerate() {
+        solver.start_transaction_with_guard(Some(Var(flag)));
+        for j in 0..32 {
+            solver.add_event(Event::Instr(Val::I64((i * 32 + j) as i64)));
+        }
+        solver.commit_transaction();
+    }
+    for _ in &common {
+        solver.commit_transaction();
+    }
+    let guard_bytes = solver.memory_stats().event_guard_bytes;
+    solver.commit_transaction();
+
+    let committed = solver.committed_transaction_events().to_vec();
+    assert_eq!(committed.len(), 512);
+    for (i, (actual, event)) in committed.iter().enumerate() {
+        assert!(matches!(event, Event::Instr(Val::I64(label)) if *label == i as i64));
+        let expected = common
+            .iter()
+            .rev()
+            .fold(Var(branches[i / 32]), |guard, layer| And(Box::new(layer.clone()), Box::new(guard)));
+        let differs = Not(Box::new(Eq(Box::new(actual.clone().unwrap()), Box::new(expected))));
+        assert_eq!(solver.check_sat_with(&differs, loc), Unsat, "第 {i} 条事件的守卫必须对所有输入等价");
+    }
+    // 19 个表达式节点、48 个合取节点、三棵外层表达式各有 126 个堆子节点。
+    let expected_bytes = 512 * std::mem::size_of::<Option<Arc<EventGuard>>>()
+        + 67 * (2 * std::mem::size_of::<usize>() + std::mem::size_of::<EventGuard>())
+        + 378 * std::mem::size_of::<Exp<Sym>>();
+    assert_eq!(guard_bytes, expected_bytes);
+}
+
+#[test]
+fn deep_event_guards_are_released_on_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            configure_tastic(Tactic::Qfaufbv);
+            let ctx = Context::new(Config::new());
+            let mut solver = Solver::<B64>::new(&ctx);
+            let flag = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+            for export in [false, true] {
+                let root = solver.start_transaction();
+                let arm = solver.new_logical_arm(None);
+                for _ in 0..8192 {
+                    solver.start_transaction_with_guard(Some(Var(flag)));
+                }
+                solver.with_logical_arm(arm, Solver::cycle_count);
+                solver.commit_transaction();
+                let leaf = solver.transaction_event_guards[0].as_ref().unwrap();
+                let innermost = Arc::downgrade(leaf);
+                let shared_leaf = export.then(|| leaf.clone());
+                for _ in 1..8192 {
+                    solver.commit_transaction();
+                }
+                let outermost = Arc::downgrade(solver.transaction_event_guards[0].as_ref().unwrap());
+                let suffix = export.then(|| solver.export_slice_suffix());
+
+                solver.rollback_transaction(root);
+                assert_eq!(solver.transaction_depth(), 0);
+                assert!(solver.transaction_events.is_empty());
+                assert!(solver.transaction_event_guards.is_empty());
+                assert_eq!(outermost.strong_count(), usize::from(export));
+                assert_eq!(innermost.strong_count(), 2 * usize::from(export));
+                drop(suffix);
+                assert_eq!(outermost.strong_count(), 0);
+                assert_eq!(innermost.strong_count(), usize::from(export));
+                drop(shared_leaf);
+                assert_eq!(innermost.strong_count(), 0);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn nested_transactions_share_frozen_event_payloads_and_rewind() {
     configure_tastic(Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
@@ -1337,7 +1433,8 @@ fn nested_transactions_share_frozen_event_payloads_and_rewind() {
             solver.start_transaction_with_guard(Some(Var(flag)));
             solver.add_event(event(i));
             solver.commit_transaction();
-            assert_eq!(solver.transaction_event_guards[i as usize].as_deref(), Some(&Var(flag)));
+            let guard = solver.transaction_event_guards[i as usize].as_deref().unwrap();
+            assert_eq!(guard.expression().as_ref(), &Var(flag));
             snapshots.push(solver.arm_error_snapshot(arm).0);
         }
 
@@ -1611,10 +1708,9 @@ fn nested_event_guards_share_storage_and_publish_the_original_condition() {
     }
     let bytes = solver.memory_stats().event_guard_bytes;
     {
-        // 512 个守卫引用共用一棵 31 节点的表达式树和一个 Arc 头。
-        let expected = 512 * std::mem::size_of::<Option<Arc<Exp<Sym>>>>()
-            + 31 * std::mem::size_of::<Exp<Sym>>()
-            + 2 * std::mem::size_of::<usize>();
+        // 512 个守卫引用共用 16 个表达式节点和 15 个合取节点。
+        let expected = 512 * std::mem::size_of::<Option<Arc<EventGuard>>>()
+            + 31 * (std::mem::size_of::<EventGuard>() + 2 * std::mem::size_of::<usize>());
         assert_eq!(bytes, expected, "16 层共享事件守卫的估算字节数");
     };
     solver.commit_transaction();
@@ -1656,7 +1752,7 @@ fn root_commit_reuses_published_events_until_the_owned_view_is_requested() {
         cycles
     );
     let bytes = solver.memory_stats().bytes;
-    assert_eq!(bytes, 140_032, "根提交保留借用事件时的求解器估算字节数");
+    assert_eq!(bytes, 140_064, "根提交保留借用事件时的求解器估算字节数");
     let events = solver.committed_transaction_events();
     assert_eq!(events.len(), cycles + 1);
     assert!(
@@ -1805,6 +1901,187 @@ fn slice_parallel_isolates_worker_symbols_at_import() {
         assert_eq!(receiver.check_sat_with(&differs, SourceLoc::unknown()), Unsat);
     }
     receiver.rollback_transaction(root);
+}
+
+#[test]
+fn slice_parallel_remaps_shared_guard_layers_and_error_leaves() {
+    configure_tastic(Tactic::Qfaufbv);
+    let worker_ctx = Context::new(Config::new());
+    let ctx = Context::new(Config::new());
+    let loc = SourceLoc::unknown();
+    let branch = |address| Event::Branch { address: Val::I64(address) };
+    let register = Name::from_u32(40);
+    let read = || Event::ReadReg(register, vec![], Val::I64(7));
+    let effect = |event: &Event<B64>| match event {
+        Event::Branch { address: Val::I64(address) } => Some(("分支", *address)),
+        Event::ReadReg(name, accessors, Val::I64(value)) if *name == register && accessors.is_empty() => {
+            Some(("读", *value))
+        }
+        Event::Smt(..) => None,
+        _ => panic!("执行迹含有意外事件"),
+    };
+    let and = |outer, inner| And(Box::new(outer), Box::new(inner));
+    let not = |exp| Not(Box::new(exp));
+    let assert_same_guard = |solver: &mut Solver<B64>, actual, expected: &Exp<Sym>| {
+        let probe = solver.start_transaction();
+        solver.assert(Neq(Box::new(actual), Box::new(expected.clone())));
+        assert_eq!(solver.check_sat(loc), Unsat);
+        solver.rollback_transaction(probe);
+    };
+    let expected_effects = [("分支", 10), ("读", 7), ("分支", 30), ("读", 7), ("分支", 40), ("分支", 50)];
+
+    let mut worker = Solver::<B64>::new(&worker_ctx);
+    let worker_root = worker.start_transaction();
+    let source = [(); 4].map(|()| worker.declare_const(Ty::Bool, loc));
+    let [outer, middle, inner, error] = source.map(Var);
+    let arm = worker.new_logical_arm(None);
+    worker.with_logical_arm(arm, |worker| {
+        worker.start_transaction_with_guard(Some(outer));
+        worker.add_event(branch(10));
+        worker.start_transaction_with_guard(Some(not(middle)));
+        worker.add_region_register_read(read(), 0);
+        worker.start_transaction_with_guard(Some(inner));
+        worker.add_event(branch(30));
+        worker.add_region_register_read(read(), 0);
+        worker.commit_transaction();
+        worker.add_event(branch(40));
+        worker.commit_transaction();
+        worker.add_event(branch(50));
+        worker.commit_transaction();
+    });
+    let mut source_reads = Vec::new();
+    let (source_leaf, _) = worker.with_logical_arm(arm, |worker| {
+        worker.with_transaction_condition(&error, |worker| worker.freeze_arm_error(arm, Some(&mut source_reads)))
+    });
+    assert_eq!(source_reads, [Some(0), Some(0)]);
+    let source_trace = source_leaf.trace().as_ref().unwrap();
+    let mut source_events: Vec<_> = source_trace.events_with_guards_rev().collect();
+    source_events.reverse();
+    let ((Event::Smt(Assert(source_condition), ..), None), body) = source_events.split_last().unwrap() else {
+        panic!("错误叶必须以到达条件结束");
+    };
+    assert_eq!(source_condition, &error);
+    let suffixes = [worker.export_slice_suffix(), worker.export_slice_suffix()];
+    worker.rollback_transaction(worker_root);
+
+    let mut receiver = Solver::<B64>::new(&ctx);
+    receiver.add_event(branch(-2));
+    receiver.start_transaction();
+    receiver.add_event(branch(-1));
+    let parent = receiver.start_transaction();
+    let mut leaves = Vec::new();
+    for (mut suffix, targets) in suffixes.into_iter().zip([[101, 102, 103, 104], [201, 202, 203, 204]]) {
+        let targets = targets.map(Sym::from_u32);
+        let remap = SymRemap::from_pairs(source.into_iter().zip(targets));
+        let [outer, middle, inner, error] = targets.map(Var);
+        let outer_middle = and(outer.clone(), not(middle.clone()));
+        let full = and(outer.clone(), and(not(middle), inner));
+        let expected_guards = [outer.clone(), outer_middle.clone(), full.clone(), full, outer_middle, outer];
+        let owner = receiver.new_logical_arm(None);
+        let mut mapped_events = HashMap::new();
+        let mut occurrences = source_reads.iter().copied();
+        let events = body.iter().map(|&(event, guard)| ArmSuffixEvent {
+            event: mapped_events
+                .entry(std::ptr::from_ref(event))
+                .or_insert_with(|| Arc::new(remap.event(event)))
+                .clone(),
+            guard: guard.map(|guard| remap.exp(guard)),
+            register_read_occurrence: if matches!(event, Event::ReadReg(..)) {
+                occurrences.next().unwrap()
+            } else {
+                None
+            },
+            cycle: false,
+        });
+        let mut reads = Vec::new();
+        let (leaf, _) = receiver.freeze_imported_error(owner, events, [remap.exp(source_condition)], &mut reads);
+        assert!(occurrences.next().is_none());
+        assert_eq!(reads, [Some(0), Some(0)]);
+
+        suffix.remap_symbols(Some(&remap), &mapped_events);
+        let start = receiver.transaction_events.len();
+        let imported_arm = receiver.import_slice_suffix(owner, suffix).get(arm);
+        let events = &receiver.transaction_events[start..];
+        assert_eq!(events.len(), 10);
+        for (event, target) in events[..4].iter().zip(targets) {
+            assert!(matches!(event.as_ref(), Event::Smt(DeclareConst(sym, Ty::Bool), ..) if *sym == target));
+        }
+        assert_eq!(events[4..].iter().filter_map(|event| effect(event)).collect::<Vec<_>>(), expected_effects);
+        for (event, (original, _)) in events.iter().zip(body) {
+            assert!(Arc::ptr_eq(event, &mapped_events[&std::ptr::from_ref(*original)]));
+        }
+        assert_eq!(
+            receiver
+                .logical_arms
+                .group_events(Some(imported_arm))
+                .skip(start + 4)
+                .map(|(selected, _, read)| (selected, read.map(|n| n.get() - 1)))
+                .collect::<Vec<_>>(),
+            [(true, None), (true, Some(0)), (true, None), (true, Some(0)), (true, None), (true, None)]
+        );
+
+        let guards = &receiver.transaction_event_guards[start..];
+        assert!(guards[..4].iter().all(Option::is_none));
+        let [Some(first), Some(second), Some(third), Some(fourth), Some(fifth), Some(sixth)] = &guards[4..] else {
+            panic!("导入的六条事件必须各有一个守卫");
+        };
+        assert!(Arc::ptr_eq(first, sixth), "非相邻事件必须复用外层表达式节点");
+        assert!(Arc::ptr_eq(third, fourth), "同段的事件必须复用完整合取节点");
+        let EventGuard::And(second_outer, Some(second_inner)) = second.as_ref() else { panic!("缺少中层守卫") };
+        let EventGuard::And(third_outer, Some(third_inner)) = third.as_ref() else { panic!("缺少内层守卫") };
+        let EventGuard::And(fifth_outer, Some(fifth_inner)) = fifth.as_ref() else { panic!("缺少中层守卫") };
+        let EventGuard::And(middle, _) = third_inner.as_ref() else { panic!("缺少内层合取") };
+        assert!(Arc::ptr_eq(first, second_outer) && Arc::ptr_eq(first, third_outer) && Arc::ptr_eq(first, fifth_outer));
+        assert!(Arc::ptr_eq(second_inner, fifth_inner) && Arc::ptr_eq(second_inner, middle));
+        let expanded = [first, second, third, fourth, fifth, sixth].map(|guard| guard.expression().into_owned());
+        for (actual, expected) in expanded.into_iter().zip(&expected_guards) {
+            assert_same_guard(&mut receiver, actual, expected);
+        }
+        let trace = leaf.trace().as_ref().unwrap();
+        let leaf_guards: Vec<_> = trace
+            .events_with_guards_rev()
+            .filter_map(|(event, guard)| effect(event).map(|action| (action, guard)))
+            .take(6)
+            .collect();
+        assert_eq!(leaf_guards.len(), 6);
+        for ((action, actual), (expected_action, expected)) in
+            leaf_guards.into_iter().rev().zip(expected_effects.into_iter().zip(expected_guards))
+        {
+            assert_eq!(action, expected_action);
+            assert_same_guard(&mut receiver, actual.unwrap().clone(), &expected);
+        }
+        leaves.push((leaf, error));
+    }
+    assert!(!Arc::ptr_eq(
+        receiver.transaction_event_guards[5].as_ref().unwrap(),
+        receiver.transaction_event_guards[15].as_ref().unwrap(),
+    ));
+
+    receiver.rollback_transaction(parent);
+    assert_eq!(receiver.transaction_events.len(), 1);
+    assert_eq!(
+        receiver.transaction_events.iter().filter_map(|event| effect(event)).collect::<Vec<_>>(),
+        [("分支", -1)]
+    );
+    assert_eq!(receiver.transaction_event_guards.len(), 1);
+    assert!(receiver.transaction_event_guards[0].is_none());
+    receiver.commit_transaction();
+    assert_eq!(receiver.trace.head_events().count(), 2);
+    assert_eq!(receiver.trace.head_events().filter_map(effect).collect::<Vec<_>>(), [("分支", -2), ("分支", -1)]);
+    for (leaf, error) in leaves {
+        let trace = leaf.trace().as_ref().unwrap();
+        assert!(matches!(trace.local_events().next_back(), Some(Event::Smt(Assert(actual), ..)) if actual == &error));
+        let mut effects: Vec<_> = trace
+            .events_with_guards_rev()
+            .filter_map(|(event, guard)| effect(event).map(|event| (event, guard)))
+            .collect();
+        effects.reverse();
+        assert_eq!(effects[..2], [(("分支", -2), None), (("分支", -1), None)]);
+        assert_eq!(effects[2..].iter().map(|(event, _)| *event).collect::<Vec<_>>(), expected_effects);
+        let mut replay = Solver::from_checkpoint(&ctx, leaf);
+        assert_eq!(replay.check_sat(loc), Sat);
+        assert_eq!(replay.check_sat_with(&not(error), loc), Unsat);
+    }
 }
 
 #[test]
