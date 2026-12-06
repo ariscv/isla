@@ -3307,6 +3307,11 @@ unsafe fn new_z3_solver(ctx: Z3_context, tactic: &CStr, seed: Option<(&CStr, u32
         Z3_tactic_dec_ref(ctx, solver_tactic);
         solver
     };
+    set_z3_solver_seed(ctx, solver, seed);
+    solver
+}
+
+unsafe fn set_z3_solver_seed(ctx: Z3_context, solver: Z3_solver, seed: Option<(&CStr, u32)>) {
     if let Some((parameter, value)) = seed {
         let params = Z3_mk_params(ctx);
         Z3_params_inc_ref(ctx, params);
@@ -3314,7 +3319,6 @@ unsafe fn new_z3_solver(ctx: Z3_context, tactic: &CStr, seed: Option<(&CStr, u32
         Z3_solver_set_params(ctx, solver, params);
         Z3_params_dec_ref(ctx, params);
     }
-    solver
 }
 
 impl<'ctx, B: BV> Solver<'ctx, B> {
@@ -4544,7 +4548,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         } else {
             None
         };
-        let query = if proof_limit.is_some() || fresh_prefix_solver {
+        let sat_query = if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility(_)) {
+            self.entry_sat_query(&ast, &assumptions)
+        } else {
+            None
+        };
+        let lowered = sat_query.is_some();
+        let query = if let Some(query) = sat_query {
+            query
+        } else if proof_limit.is_some() || fresh_prefix_solver {
             if fresh_prefix_solver && crate::executor::stats::region_progress::needs_footprint() {
                 self.profile_query_footprint(&assumptions);
             }
@@ -4555,9 +4567,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             self.query_solver(&assumptions, purpose.requests_snapshot(self, &ast))
         };
         let diagnostic_dump = self.diagnostic_query_dump(exp);
-        let diagnostic_pair = diagnostic_dump.as_ref().is_some_and(dump::wants_same_context_pair);
+        // 已降低的完整查询只运行一次，诊断也不再补做同上下文对照或局部求解。
+        let diagnostic_pair = !lowered && diagnostic_dump.as_ref().is_some_and(dump::wants_same_context_pair);
         let diagnostic_before = diagnostic_pair.then(|| self.diagnostic_solver_stats(query.z3_solver));
-        let shadow = self.shadow_probe(query.z3_solver, query.assumptions(&assumptions));
+        let shadow = if lowered { None } else { self.shadow_probe(query.z3_solver, query.assumptions(&assumptions)) };
         let budget_profile = if matches!(&purpose, query::QueryPurpose::BooleanProof) && self.transaction_depth() > 0 {
             proof_budget::Token::begin(self.ctx, query.z3_solver, proof_limit)
         } else {

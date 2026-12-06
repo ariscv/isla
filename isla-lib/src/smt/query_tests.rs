@@ -2,7 +2,7 @@
 use super::*;
 use smtlib::Exp::*;
 
-fn in_default_process(name: &str, test: impl FnOnce()) {
+fn in_tactic_process(name: &str, tactic: Tactic, test: impl FnOnce()) {
     const CHILD: &str = "ISLA_SINGLE_QUERY_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -18,8 +18,12 @@ fn in_default_process(name: &str, test: impl FnOnce()) {
         );
         return;
     }
-    configure_tastic(Tactic::Default);
+    configure_tastic(tactic);
     test();
+}
+
+fn in_default_process(name: &str, test: impl FnOnce()) {
+    in_tactic_process(name, Tactic::Default, test);
 }
 
 fn floating_prefix(solver: &mut Solver<B64>) {
@@ -1635,6 +1639,432 @@ fn entry_branch_witness_prefers_a_selector_inside_the_target() {
         let target = solver.translate_exp(&target);
         let chosen = solver.entry_join_guard(&target).unwrap();
         assert_eq!(chosen.z3_ast, solver.translate_exp(&Var(select)).z3_ast);
+    });
+}
+
+fn entry_xor(solver: &mut Solver<B64>, info: SourceLoc) -> Exp<Sym> {
+    let first = solver.declare_bitvector(8, info);
+    (0..136).fold(Var(first), |xor, _| {
+        let input = solver.declare_bitvector(8, info);
+        let next = solver.define_const(Bvxor(Box::new(xor), Box::new(Var(input))), info);
+        Var(next)
+    })
+}
+
+fn entry_eq(left: Exp<Sym>, right: Exp<Sym>) -> Exp<Sym> {
+    Eq(Box::new(left), Box::new(right))
+}
+
+fn entry_and(left: Exp<Sym>, right: Exp<Sym>) -> Exp<Sym> {
+    And(Box::new(left), Box::new(right))
+}
+
+fn entry_check(solver: &mut Solver<B64>, target: &Exp<Sym>, info: SourceLoc) -> SmtResult {
+    let before = z3_timeout::test_query_count();
+    let result = solver.check_sat_with_strategy(target, info, query::QueryPurpose::EntryBranchFeasibility(None));
+    assert_eq!(z3_timeout::test_query_count() - before, 1);
+    let (checked, assumptions) = z3_timeout::last_solver_query();
+    assert_ne!(checked, solver.z3_solver as usize, "大型入口查询应在独立求解器中运行");
+    assert_eq!(assumptions, 0);
+    result
+}
+
+#[test]
+fn entry_sat_lowering_restores_both_polarities_and_enum_model() {
+    in_default_process("entry_sat_lowering_restores_both_polarities_and_enum_model", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new_seeded(&ctx, 117);
+        let info = SourceLoc::unknown();
+        let choose = solver.declare_const(Ty::Bool, info);
+        let xor = entry_xor(&mut solver, info);
+        let enum_id = solver.get_enum(Name::from_u32(4), 3);
+        let label = |member| Enum(EnumMember { enum_id, member });
+        let tag = solver.declare_const(Ty::Enum(enum_id), info);
+        let byte = |value| smtlib::bits64(value, 8);
+        let tagged = entry_eq(Var(tag), Ite(Box::new(Var(choose)), Box::new(label(1)), Box::new(label(2))));
+        let xor_matches = entry_eq(xor.clone(), Ite(Box::new(Var(choose)), Box::new(byte(129)), Box::new(byte(131))));
+        solver.assert(tagged.clone());
+        solver.assert(xor_matches.clone());
+        let target = Ite(
+            Box::new(entry_eq(Var(tag), label(1))),
+            Box::new(entry_eq(xor.clone(), byte(129))),
+            Box::new(entry_eq(xor.clone(), byte(133))),
+        );
+        let before = solver.z3_solver as usize;
+        for (condition, choice, member, total) in
+            [(target.clone(), true, 1, 129), (Not(Box::new(target.clone())), false, 2, 131)]
+        {
+            let count = z3_timeout::test_query_count();
+            assert_eq!(solver.check_sat_with_for_branch(&condition, info, false), Some(Sat));
+            assert_eq!(z3_timeout::test_query_count() - count, 1);
+            let (checked, assumptions) = z3_timeout::last_solver_query();
+            assert_ne!(checked, before);
+            assert_eq!(assumptions, 0);
+            for formula in [&condition, &tagged, &xor_matches] {
+                assert_eq!(solver.cached_bool_value(formula).unwrap(), Some(true));
+            }
+            let mut model = Model::new(&solver);
+            assert_eq!(model.get_var(choose).unwrap().unwrap_exp(), Bool(choice));
+            assert_eq!(model.get_var(tag).unwrap().unwrap_exp(), label(member));
+            assert_eq!(model.get_exp(&xor).unwrap().unwrap_exp(), byte(total));
+        }
+    });
+}
+
+#[test]
+fn entry_sat_lowering_preserves_array_aliases_and_restores_reads() {
+    in_default_process("entry_sat_lowering_preserves_array_aliases_and_restores_reads", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for (right_address, expected) in [(1, Unsat), (2, Sat)] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let array = solver.declare_const(Ty::Array(Box::new(Ty::BitVec(8)), Box::new(Ty::BitVec(8))), info);
+            let left = solver.declare_bitvector(8, info);
+            let right = solver.declare_bitvector(8, info);
+            let byte = |value| smtlib::bits64(value, 8);
+            if expected == Unsat {
+                solver.assert(entry_eq(Var(left), Var(right)));
+            } else {
+                solver.assert(entry_eq(Var(left), byte(1)));
+                solver.assert(entry_eq(Var(right), byte(right_address)));
+            }
+            let read = |index| Select(Box::new(Var(array)), Box::new(Var(index)));
+            let returned = solver.define_const(read(right), info);
+            let xor = entry_xor(&mut solver, info);
+            let target = entry_and(
+                entry_eq(xor, byte(129)),
+                entry_and(entry_eq(read(left), byte(7)), entry_eq(read(right), byte(9))),
+            );
+            assert_eq!(entry_check(&mut solver, &target, info), expected);
+            if expected == Sat {
+                let mut model = Model::new(&solver);
+                assert_eq!(model.get_exp(&target).unwrap().unwrap_exp(), Bool(true));
+                assert_eq!(model.get_exp(&read(left)).unwrap().unwrap_exp(), byte(7));
+                assert_eq!(model.get_exp(&read(right)).unwrap().unwrap_exp(), byte(9));
+                assert_eq!(model.get_val(&Val::Symbolic(returned)).unwrap(), Val::Bits(B64::new(9, 8)));
+            }
+        }
+    });
+}
+
+#[test]
+fn entry_sat_lowering_keeps_independent_contradictions() {
+    in_default_process("entry_sat_lowering_keeps_independent_contradictions", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for constant_false in [false, true] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            if constant_false {
+                solver.assert(Bool(false));
+            } else {
+                let independent = solver.declare_const(Ty::Bool, info);
+                solver.assert(Var(independent));
+                solver.assert(Not(Box::new(Var(independent))));
+            }
+            let xor = entry_xor(&mut solver, info);
+            let target = entry_eq(xor, smtlib::bits64(129, 8));
+            assert_eq!(entry_check(&mut solver, &target, info), Unsat);
+            assert!(!solver.has_stashed_model());
+        }
+    });
+}
+
+#[test]
+fn entry_sat_lowering_preserves_published_buffered_and_active_constraints() {
+    in_default_process("entry_sat_lowering_preserves_published_buffered_and_active_constraints", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for source in ["已发布", "缓冲", "活动臂"] {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let branch = solver.declare_const(Ty::Bool, info);
+            let published = solver.declare_const(Ty::Bool, info);
+            solver.assert(Var(published));
+            let xor = entry_xor(&mut solver, info);
+            let target = entry_and(Var(branch), entry_eq(xor, smtlib::bits64(129, 8)));
+            let excluded = Not(Box::new(Var(branch)));
+            if source == "已发布" {
+                solver.assert(excluded.clone());
+            } else {
+                assert_eq!(solver.check_sat_with(&excluded, info), Sat);
+            }
+            let ctx = ctx.z3_ctx;
+            let main = solver.z3_solver;
+            let native_prefix = |solver| unsafe { CStr::from_ptr(Z3_solver_to_string(ctx, solver)).to_owned() };
+            let published_prefix = native_prefix(main);
+            let published_model = solver.stashed_model;
+            let tx = solver.start_transaction_with_guard((source == "活动臂").then(|| excluded.clone()));
+            if source == "缓冲" {
+                solver.assert(excluded);
+            }
+
+            let prefix = native_prefix(main);
+            let buffered = solver.transaction_assertions();
+            let model = solver.stashed_model;
+            let version = solver.knowledge.version;
+            let trace_len = solver.trace().to_vec().len();
+            assert_eq!(entry_check(&mut solver, &target, info), Unsat);
+            assert_eq!(solver.z3_solver, main);
+            assert_eq!(solver.transaction_depth(), 1);
+            assert_eq!(unsafe { Z3_solver_get_num_scopes(ctx, main) }, if source == "活动臂" { 1 } else { 0 });
+            assert_eq!(native_prefix(main), prefix);
+            assert_eq!(solver.knowledge.version, version);
+            assert_eq!(solver.trace().to_vec().len(), trace_len);
+            assert!(solver
+                .transaction_assertions()
+                .iter()
+                .map(|ast| ast.z3_ast)
+                .eq(buffered.iter().map(|ast| ast.z3_ast)));
+            assert_eq!(solver.stashed_model, model);
+
+            solver.rollback_transaction(tx);
+            assert_eq!(solver.transaction_depth(), 0);
+            assert_eq!(unsafe { Z3_solver_get_num_scopes(ctx, main) }, 0);
+            assert_eq!(native_prefix(main), published_prefix);
+            assert_eq!(solver.stashed_model, published_model);
+            assert!(solver.transaction_assertions().is_empty());
+            let live = if source == "已发布" { Not(Box::new(target)) } else { target };
+            assert_eq!(entry_check(&mut solver, &live, info), Sat);
+            assert_eq!(solver.cached_bool_value(&live).unwrap(), Some(true));
+            assert_eq!(solver.cached_bool_value(&Var(published)).unwrap(), Some(true));
+        }
+    });
+}
+
+#[test]
+fn entry_sat_lowering_uses_current_binding_and_polarity() {
+    in_default_process("entry_sat_lowering_uses_current_binding_and_polarity", || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let old = solver.declare_const(Ty::Bool, info);
+        let new = solver.declare_const(Ty::Bool, info);
+        solver.assert(Var(old));
+        solver.assert(Not(Box::new(Var(new))));
+        let binding = solver.define_const(Var(old), info);
+        let xor = entry_xor(&mut solver, info);
+        solver.assert(entry_eq(xor.clone(), smtlib::bits64(129, 8)));
+        let target =
+            Ite(Box::new(Var(binding)), Box::new(entry_eq(xor, smtlib::bits64(129, 8))), Box::new(Bool(false)));
+        assert_eq!(entry_check(&mut solver, &target, info), Sat);
+        assert_eq!(solver.cached_bool_value(&target).unwrap(), Some(true));
+        solver.add_with_location(Def::DefineConst(binding, Var(new)), info);
+        assert_eq!(entry_check(&mut solver, &target, info), Unsat);
+        let opposite = Not(Box::new(target));
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&opposite, info, false), Some(Sat));
+        assert_eq!(z3_timeout::test_query_count() - before, 0, "用当前绑定求值后可复用缓存模型");
+        assert_eq!(solver.cached_bool_value(&opposite).unwrap(), Some(true));
+        assert_eq!(Model::new(&solver).get_var(binding).unwrap().unwrap_exp(), Bool(false));
+    });
+}
+
+#[test]
+fn entry_sat_lowering_keeps_small_incremental_and_outside_fragment_queries() {
+    in_default_process("entry_sat_lowering_keeps_small_incremental_and_outside_fragment_queries", || {
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        for premise in ["小目标", "显式增量", "浮点", "写数组", "数组等式", "带字段构造器", "量词", "带参数自由函数"]
+        {
+            let mut solver = Solver::<B64>::new(&ctx);
+            let bit = solver.declare_const(Ty::Bool, info);
+            let target = if premise == "小目标" {
+                Var(bit)
+            } else {
+                let xor = entry_xor(&mut solver, info);
+                entry_and(Var(bit), entry_eq(xor, smtlib::bits64(129, 8)))
+            };
+            let extra = match premise {
+                "写数组" => Some(c"(declare-const a (Array (_ BitVec 8) (_ BitVec 8))) (declare-const i (_ BitVec 8)) (declare-const j (_ BitVec 8)) (assert (= (select (store a i #x07) j) #x09))"),
+                "数组等式" => Some(c"(declare-const a (Array (_ BitVec 8) (_ BitVec 8))) (declare-const b (Array (_ BitVec 8) (_ BitVec 8))) (assert (= a b))"),
+                "带字段构造器" => Some(c"(declare-datatype D ((empty) (cell (field (_ BitVec 8))))) (declare-const d D) (assert (not (= d empty)))"),
+                "量词" => Some(c"(declare-fun f ((_ BitVec 8)) Bool) (assert (forall ((x (_ BitVec 8))) (f x)))"),
+                "带参数自由函数" => Some(c"(declare-fun f ((_ BitVec 8)) Bool) (assert (f #x01))"),
+                _ => None,
+            };
+            if let Some(extra) = extra {
+                unsafe {
+                    let ctx = ctx.z3_ctx;
+                    use std::ptr::null;
+                    // z3-sys 0.5 将该函数的返回类型声明成了 Z3_ast。
+                    let terms =
+                        Z3_parse_smtlib2_string(ctx, extra.as_ptr(), 0, null(), null(), 0, null(), null()).cast();
+                    Z3_ast_vector_inc_ref(ctx, terms);
+                    assert_eq!(Z3_ast_vector_size(ctx, terms), 1);
+                    Z3_solver_assert(ctx, solver.z3_solver, Z3_ast_vector_get(ctx, terms, 0));
+                    Z3_ast_vector_dec_ref(ctx, terms);
+                }
+            }
+            if premise == "浮点" {
+                floating_prefix(&mut solver);
+            }
+            let check = |solver: &mut Solver<B64>| {
+                let before = z3_timeout::test_query_count();
+                let main = solver.z3_solver as usize;
+                assert_eq!(
+                    solver.check_sat_with_strategy(&target, info, query::QueryPurpose::EntryBranchFeasibility(None)),
+                    Sat,
+                    "{premise}"
+                );
+                assert_eq!(z3_timeout::test_query_count() - before, 1);
+                let (checked, assumptions) = z3_timeout::last_solver_query();
+                if premise == "浮点" {
+                    assert_ne!(checked, main);
+                    assert_eq!(assumptions, 0);
+                } else {
+                    assert_eq!((checked, assumptions), (main, 1), "{premise}");
+                }
+            };
+            if premise == "显式增量" {
+                let tx = solver.start_transaction();
+                solver.with_incremental_checks(check);
+                solver.rollback_transaction(tx);
+            } else {
+                check(&mut solver);
+            }
+        }
+    });
+}
+
+#[test]
+fn entry_sat_lowering_keeps_explicit_tactic() {
+    in_tactic_process("entry_sat_lowering_keeps_explicit_tactic", Tactic::Qfaufbv, || {
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let xor = entry_xor(&mut solver, info);
+        let target = entry_eq(xor, smtlib::bits64(129, 8));
+        let before = z3_timeout::test_query_count();
+        assert_eq!(solver.check_sat_with_for_branch(&target, info, false), Some(Sat));
+        assert_eq!(z3_timeout::test_query_count() - before, 1);
+        assert_eq!(z3_timeout::last_solver_query(), (solver.z3_solver as usize, 1));
+    });
+}
+
+#[test]
+fn entry_sat_lowering_keeps_no_smt_and_deferred_guards() {
+    in_default_process("entry_sat_lowering_keeps_no_smt_and_deferred_guards", || {
+        let info = SourceLoc::unknown();
+        for no_smt in [true, false] {
+            let mut config = Config::new();
+            config.solver_options.no_smt = no_smt;
+            let ctx = Context::new(config);
+            let mut solver = Solver::<B64>::new(&ctx);
+            let xor = entry_xor(&mut solver, info);
+            let guard = entry_eq(xor, smtlib::bits64(129, 8));
+            let check = |solver: &mut Solver<B64>| {
+                let before = z3_timeout::test_query_count();
+                assert_eq!(solver.check_sat_with_for_branch(&guard, info, false), None);
+                let tx = solver.start_transaction_with_guard(Some(guard.clone()));
+                assert_eq!(solver.transaction_conditions, vec![guard.clone()]);
+                assert!(!solver.knowledge.sat);
+                assert!(!solver.has_stashed_model());
+                solver.rollback_transaction(tx);
+                assert_eq!(z3_timeout::test_query_count() - before, 0);
+            };
+            if no_smt {
+                check(&mut solver);
+            } else {
+                solver.with_deferred_region_queries(check);
+            }
+        }
+    });
+}
+
+#[test]
+fn entry_sat_lowering_keeps_unknown_and_resource_limit() {
+    in_default_process("entry_sat_lowering_keeps_unknown_and_resource_limit", || {
+        let info = SourceLoc::unknown();
+        for rlimit in [None, Some("1")] {
+            let mut config = Config::new();
+            if let Some(limit) = rlimit {
+                config.set_param_value("rlimit", limit);
+            }
+            let ctx = Context::new(config);
+            let mut solver = Solver::<B64>::new(&ctx);
+            let xor = entry_xor(&mut solver, info);
+            let target = entry_eq(xor, smtlib::bits64(129, 8));
+            let result = if rlimit.is_none() {
+                test_queries::with_results([Some(Z3_L_UNDEF)], || entry_check(&mut solver, &target, info))
+            } else {
+                entry_check(&mut solver, &target, info)
+            };
+            if rlimit.is_none() {
+                assert!(matches!(result, Error(SmtError::Z3Unknown(_))), "{result:?}");
+            } else {
+                assert!(matches!(result, Error(SmtError::Z3ResourceExhausted(_))), "{result:?}");
+            }
+            assert!(!solver.last_check_sat);
+            assert!(!solver.has_stashed_model());
+        }
+    });
+}
+
+fn entry_hard_target(solver: &mut Solver<B64>, info: SourceLoc) -> Exp<Sym> {
+    let left = solver.declare_bitvector(256, info);
+    let right = solver.declare_bitvector(256, info);
+    let xor = entry_xor(solver, info);
+    entry_and(
+        entry_eq(xor, smtlib::bits64(129, 8)),
+        entry_eq(Bvmul(Box::new(Var(left)), Box::new(Var(right))), Bits(vec![true; 256])),
+    )
+}
+
+#[test]
+fn entry_sat_lowering_keeps_program_interrupt() {
+    in_default_process("entry_sat_lowering_keeps_program_interrupt", || {
+        use crate::executor::program_control::{CheckScope, ProgramControl};
+        let ctx = Context::new(Config::new());
+        let info = SourceLoc::unknown();
+        let mut solver = Solver::<B64>::new(&ctx);
+        let target = entry_hard_target(&mut solver, info);
+        enable_native_check_count();
+        let mut control = ProgramControl::install();
+        let started = Instant::now();
+        control.set_timeout(started, Duration::from_secs(10));
+        let checks = CheckScope::enter(true);
+        std::thread::scope(|scope| {
+            let (finished, done) = std::sync::mpsc::channel();
+            let waiter = scope.spawn(move || {
+                while native_check_count() == 0 {
+                    if done.recv_timeout(Duration::from_millis(1)) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                        return;
+                    }
+                }
+                assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            });
+            let result = solver.check_sat_with_for_branch(&target, info, false);
+            finished.send(()).ok();
+            waiter.join().unwrap();
+            assert_eq!(result, Some(Error(SmtError::ProgramStopped)));
+        });
+        assert_eq!(native_check_count(), 1);
+        let (checked, assumptions) = z3_timeout::last_solver_query();
+        assert_ne!(checked, solver.z3_solver as usize);
+        assert_eq!(assumptions, 0);
+        assert!(!solver.has_stashed_model());
+        drop(checks);
+        drop(control);
+        assert_eq!(solver.check_sat(info), Sat);
+    });
+}
+
+#[cfg(feature = "smt-thread-interrupt")]
+#[test]
+fn entry_sat_lowering_keeps_single_check_timeout_and_dump() {
+    in_default_process("entry_sat_lowering_keeps_single_check_timeout_and_dump", || {
+        let limit = Duration::from_millis(10);
+        configure_z3_timeout(Some(limit));
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let target = entry_hard_target(&mut solver, info);
+        let Error(SmtError::Z3Timeout(Z3Timeout::Interrupted(error))) = entry_check(&mut solver, &target, info) else {
+            panic!("应返回既有单次检查超时错误");
+        };
+        assert_eq!(error.limit, limit);
+        assert_eq!(error.operation, SmtOperation::CheckSatAssuming);
+        assert!(error.dump.materialize().unwrap().contains("bvmul"));
+        assert!(!solver.has_stashed_model());
     });
 }
 

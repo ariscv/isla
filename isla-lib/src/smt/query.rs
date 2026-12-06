@@ -103,6 +103,93 @@ pub(super) fn large_default_query<B: BV>(solver: &Solver<B>, ast: &Ast) -> bool 
     false
 }
 
+unsafe fn sat_lowering_fragment(context: &Context, assertions: &[Z3_ast]) -> bool {
+    let ctx = context.z3_ctx;
+    let free = context.small_simplifications.borrow_mut().uninterpreted_kind(ctx);
+    let boolean_ops = DeclKind::TRUE as u32..=DeclKind::IMPLIES as u32;
+    let bitvector_ops = DeclKind::BNUM as u32..DeclKind::PR_UNDEF as u32;
+    let enum_ops = DeclKind::DT_CONSTRUCTOR as u32..=DeclKind::DT_IS as u32;
+    let mut pending = assertions.to_vec();
+    let mut visited = HashSet::new();
+    let mut enums = HashSet::new();
+    while let Some(node) = pending.pop() {
+        if !visited.insert(node) {
+            continue;
+        }
+        let Some((app, kind)) = rewrite::application(ctx, node) else {
+            return false;
+        };
+        let sort = Z3_get_sort(ctx, node);
+        match rewrite::sort_kind_raw(ctx, sort) {
+            kind if kind == SortKind::Bool as u32 || kind == SortKind::BV as u32 => (),
+            kind if kind == SortKind::Datatype as u32 => {
+                if enums.insert(sort)
+                    && !(0..Z3_get_datatype_sort_num_constructors(ctx, sort))
+                        .all(|i| Z3_get_domain_size(ctx, Z3_get_datatype_sort_constructor(ctx, sort, i)) == 0)
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        let arity = Z3_get_app_num_args(ctx, app);
+        match kind {
+            kind if kind == DeclKind::SELECT as u32 && arity == 2 => {
+                // bvarray2uf 可直接转换对自由位向量数组的读取。其它位置的数组类型由常规遍历排除。
+                let array = Z3_get_app_arg(ctx, app, 0);
+                let Some((array_app, array_kind)) = rewrite::application(ctx, array) else {
+                    return false;
+                };
+                let array_sort = Z3_get_sort(ctx, array);
+                if array_kind != free
+                    || Z3_get_app_num_args(ctx, array_app) != 0
+                    || rewrite::sort_kind_raw(ctx, Z3_get_array_sort_domain(ctx, array_sort)) != SortKind::BV as u32
+                    || rewrite::sort_kind_raw(ctx, Z3_get_array_sort_range(ctx, array_sort)) != SortKind::BV as u32
+                {
+                    return false;
+                }
+                pending.push(Z3_get_app_arg(ctx, app, 1));
+            }
+            kind if kind == free && arity == 0 => (),
+            kind if boolean_ops.contains(&kind) || bitvector_ops.contains(&kind) || enum_ops.contains(&kind) => {
+                pending.extend((0..arity).map(|i| Z3_get_app_arg(ctx, app, i)));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+unsafe fn new_sat_lowering_solver(ctx: Z3_context) -> Z3_solver {
+    let mut pipeline = Z3_mk_tactic(ctx, c"simplify".as_ptr());
+    Z3_tactic_inc_ref(ctx, pipeline);
+    for name in [
+        c"propagate-values",
+        c"solve-eqs",
+        c"dt2bv",
+        c"bvarray2uf",
+        c"ackermannize_bv",
+        c"simplify",
+        c"solve-eqs",
+        c"bit-blast",
+        c"aig",
+        c"sat",
+    ] {
+        let step = Z3_mk_tactic(ctx, name.as_ptr());
+        Z3_tactic_inc_ref(ctx, step);
+        let combined = Z3_tactic_and_then(ctx, pipeline, step);
+        Z3_tactic_inc_ref(ctx, combined);
+        Z3_tactic_dec_ref(ctx, step);
+        Z3_tactic_dec_ref(ctx, pipeline);
+        pipeline = combined;
+    }
+    // tactic 求解器保留整条流水线的模型转换器，get_model 时恢复原始声明的解释。
+    let solver = Z3_mk_solver_from_tactic(ctx, pipeline);
+    Z3_solver_inc_ref(ctx, solver);
+    Z3_tactic_dec_ref(ctx, pipeline);
+    solver
+}
+
 pub(super) fn floating_type(ty: &smtlib::Ty) -> bool {
     match ty {
         smtlib::Ty::Float(..) | smtlib::Ty::RoundingMode => true,
@@ -247,6 +334,14 @@ pub(super) struct ResourceBudget {
 }
 
 impl<'ctx> QuerySolver<'ctx> {
+    unsafe fn with_assertions(ctx: &'ctx Context, z3_solver: Z3_solver, assertions: &[Z3_ast]) -> Self {
+        let query = Self { ctx, z3_solver, independent: true };
+        for &assertion in assertions {
+            Z3_solver_assert(ctx.z3_ctx, z3_solver, assertion);
+        }
+        query
+    }
+
     pub(super) fn set_timeout_ms(&self, milliseconds: u32) {
         assert!(self.independent, "局部预算只能设置在独立求解器上");
         unsafe {
@@ -479,33 +574,40 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 config.tactic.as_c_str(),
                 self.seed.map(|seed| (config.seed_param, seed)),
             );
-            for &assertion in assertions {
-                Z3_solver_assert(self.ctx.z3_ctx, z3_solver, assertion);
-            }
-            QuerySolver { ctx: self.ctx, z3_solver, independent: true }
+            QuerySolver::with_assertions(self.ctx, z3_solver, assertions)
         }
+    }
+
+    pub(super) fn entry_sat_query(&self, target: &Ast, assumptions: &[Z3_ast]) -> Option<QuerySolver<'ctx>> {
+        if !large_default_query(self, target) {
+            return None;
+        }
+        let _setup = WorkTimer::start(WorkKind::QuerySetup);
+        let ctx = self.ctx.z3_ctx;
+        self.with_witness_terms(self.z3_solver, assumptions, |assertions| unsafe {
+            if !sat_lowering_fragment(self.ctx, assertions) {
+                return None;
+            }
+            if crate::executor::stats::region_progress::needs_footprint() {
+                self.profile_query_footprint(assumptions);
+            }
+            let z3_solver = new_sat_lowering_solver(ctx);
+            let config = SMT_CONFIG.get().unwrap();
+            set_z3_solver_seed(ctx, z3_solver, self.seed.map(|seed| (config.seed_param, seed)));
+            Some(QuerySolver::with_assertions(self.ctx, z3_solver, assertions))
+        })
     }
 
     /// 同Context、同配置／种子，复制完整逻辑式。资源上限只存在此独立查询中。
     pub(super) fn independent_query(&self, assumptions: &[Z3_ast], limit: Option<u32>) -> QuerySolver<'ctx> {
         let config = SMT_CONFIG.get().expect("查询前必须初始化SMT");
-        unsafe {
+        self.with_witness_terms(self.z3_solver, assumptions, |assertions| unsafe {
             let z3_solver = new_z3_solver(
                 self.ctx.z3_ctx,
                 config.tactic.as_c_str(),
                 self.seed.map(|seed| (config.seed_param, seed)),
             );
-            let query = QuerySolver { ctx: self.ctx, z3_solver, independent: true };
-            // 当前solver包括活动臂条件；缓冲断言与本次条件由调用方补齐。
-            let assertions = Z3_solver_get_assertions(self.ctx.z3_ctx, self.z3_solver);
-            Z3_ast_vector_inc_ref(self.ctx.z3_ctx, assertions);
-            for index in 0..Z3_ast_vector_size(self.ctx.z3_ctx, assertions) {
-                Z3_solver_assert(self.ctx.z3_ctx, z3_solver, Z3_ast_vector_get(self.ctx.z3_ctx, assertions, index));
-            }
-            Z3_ast_vector_dec_ref(self.ctx.z3_ctx, assertions);
-            for assumption in assumptions {
-                Z3_solver_assert(self.ctx.z3_ctx, z3_solver, *assumption);
-            }
+            let query = QuerySolver::with_assertions(self.ctx, z3_solver, assertions);
             if let Some(limit) = limit {
                 let params = Z3_mk_params(self.ctx.z3_ctx);
                 Z3_params_inc_ref(self.ctx.z3_ctx, params);
@@ -519,7 +621,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 Z3_params_dec_ref(self.ctx.z3_ctx, params);
             }
             query
-        }
+        })
     }
 
     /// 每条回边之间只采第一条真实查询；复用已经翻译的断言，不额外translate或check。
