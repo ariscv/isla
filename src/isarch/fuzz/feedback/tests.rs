@@ -148,6 +148,14 @@ fn extract_ppn_boundaries_and_extended_bits() {
 #[test]
 fn extract_uses_the_sample_menvcfg_when_classifying_pbmt_pte() {
     const PBMTE: u64 = 1 << 62;
+    const ISA: PagingIsa = PagingIsa {
+        standard_paging: true,
+        svrsw60t59b: false,
+        nonleaf_reserved: None,
+        svnapot: None,
+        svpbmt: Some(PagingExtension { platform: true, model: true }),
+        svadu: false,
+    };
     let identity = Feature::example("pbmte", "").identity;
     let va = 0xffffff8040000008;
     let mut sample =
@@ -155,11 +163,16 @@ fn extract_uses_the_sample_menvcfg_when_classifying_pbmt_pte() {
     sample.pre_registers.insert("menvcfg".into(), json!({"struct":{"bits":bits(PBMTE, 64)}}));
     let enabled = extract(&sample, &identity);
     assert_eq!(enabled.potential, 142);
+    assert!(enabled.buckets.contains(r#"[2,"PBMT",1]"#));
 
     sample.pre_registers.remove("menvcfg");
     let disabled = extract(&sample, &identity);
-    // 已遇到的叶 PTE 均应计入字段桶；差别仅在其有效性判定，不能让缺省 menvcfg 丢掉观察证据。
+    // 已遇到的叶 PTE 均应计入字段桶；PBMTE 只改变该叶的有效性，不能让缺省 menvcfg 丢掉观察证据。
     assert_eq!(disabled.potential, 142);
+    assert!(disabled.buckets.contains(r#"[2,"PBMT",1]"#));
+    let leaf = RiscvPte { bits: 0x200000d3 | (1 << 61) };
+    assert_eq!(ISA.pte_kind(&leaf, 2, PBMTE), (false, false));
+    assert_eq!(ISA.pte_kind(&leaf, 2, 0), (true, false));
 }
 
 fn set_scalar_instruction(sample: &mut Sample, access: Access, width: u64) {

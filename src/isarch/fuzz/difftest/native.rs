@@ -25,13 +25,15 @@ fn read_json(path: &Path) -> Value {
 }
 fn verify_profile(profile: &Value, lock: &Value) -> u64 {
     let version = lock["schema_version"].as_u64().expect("平台锁缺少版本");
-    assert!(matches!(version, 1 | 2), "不支持的平台锁版本");
+    assert!(matches!(version, 1..=3), "不支持的平台锁版本");
     let mut generation = serde_json::Map::new();
     for name in ["regions", "harness", "isa", "csr_init", "ir", "isla"] {
         generation.insert(name.into(), profile.get(name).expect("平台缺少生成配置").clone());
     }
-    generation.insert("pmp".into(), profile.get("pmp").cloned().unwrap_or(Value::Null));
-    if version == 2 {
+    if version >= 3 {
+        generation.insert("pmp".into(), profile.get("pmp").cloned().unwrap_or(Value::Null));
+    }
+    if version >= 2 {
         generation["isla"].as_object_mut().unwrap().remove("isarch_sha256");
     }
     assert_eq!(
@@ -45,6 +47,32 @@ fn verify_profile(profile: &Value, lock: &Value) -> u64 {
         "平台描述与环境锁不符"
     );
     version
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(pmp_grain: u64) -> Value {
+        json!({
+            "regions": [], "harness": {"a": 1}, "pmp": {"grain": pmp_grain}, "isa": {"a": 1},
+            "csr_init": {"a": 1}, "ir": {"a": 1}, "isla": {"isarch_sha256": "old", "x": 1},
+            "env": {"name": "test"}
+        })
+    }
+
+    #[test]
+    fn profile_lock_v1_v2_exclude_pmp_but_v3_binds_it() {
+        const ENV: &str = "7d9fd2051fc32b32feab10946fab6bb91426ab7e39aa5439289ed892864aa91d";
+        let v1 = json!({"schema_version": 1, "platform_gen_sha256": "b48b5c11c0d58a3a1ce6e65654189c05c19197f6e50f29849c081d954232c667", "platform_env_sha256": ENV});
+        let v2 = json!({"schema_version": 2, "platform_gen_sha256": "1fbb06424ea18b285274e5aa95ae4758c954205ec7516ab36020f51bcdc7a20b", "platform_env_sha256": ENV});
+        let v3 = json!({"schema_version": 3, "platform_gen_sha256": "e97326e534e5e22b40bc038cbb62190558c6187c1b9d664823af0e43d1fc879d", "platform_env_sha256": ENV});
+
+        assert_eq!(verify_profile(&profile(99), &v1), 1);
+        assert_eq!(verify_profile(&profile(99), &v2), 2);
+        assert_eq!(verify_profile(&profile(4), &v3), 3);
+        assert!(std::panic::catch_unwind(|| verify_profile(&profile(99), &v3)).is_err());
+    }
 }
 
 pub(super) fn load_cached_profile(config: &Config, host: &EmuHost) -> CachedProfile {
