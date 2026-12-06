@@ -345,7 +345,13 @@ pub(in crate::isarch::fuzz) fn instruction(sample: &Sample) -> Result<Instructio
         if fields.len() != width_index + 1 {
             return Err("指令构造子字段数不正确".into());
         }
-        let width = integer(&field(width_index)?["i64"])?;
+        let width_field = field(width_index)?;
+        // Sail 的 i64 值在历史样本中序列化为 {"i64":...}，全符号路径的
+        // 具体化样本则保留为同宽位向量；两者都是指令构造子的规范表示。
+        let width = match width_field.get("i64") {
+            Some(value) if !value.is_null() => integer(value)?,
+            _ => bits(width_field, 64)?,
+        };
         let unsigned = if access == Access::Load {
             field(3)?["bool"].as_bool().ok_or("LOAD 的 is_unsigned 必须为布尔值")?
         } else {
