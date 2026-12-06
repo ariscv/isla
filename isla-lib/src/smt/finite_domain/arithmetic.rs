@@ -997,15 +997,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let has_arm_guards = self.region_queries_deferred() && !self.transaction_conditions.is_empty();
         // 此入口仅以 Unsat 排除候选，局部前提仍有解时返回未证成。
         // 精确枚举继续使用完整前缀。保留原下标以复用同一断言的翻译缓存。
-        let start = if skip_false {
-            self.savepoints.iter().rev().find_map(|point| point.refutation_start).unwrap_or(0)
-        } else {
-            0
-        };
+        let window = skip_false
+            .then(|| {
+                self.savepoints
+                    .iter()
+                    .rev()
+                    .find_map(|point| point.refutation_start.map(|start| (point.token.id, start)))
+            })
+            .flatten();
+        let (window, start) = window.unwrap_or_default();
         if skip_false && start > 0 && crate::executor::stats::loop_observations::enabled() {
             eprintln!(
                 "{}",
-                serde_json::json!({"kind":"loop_refutation_roots", "window":start, "count":ordinary - start})
+                serde_json::json!({"kind":"loop_refutation_roots", "window":window, "start":start, "count":ordinary - start})
             );
         }
         let mut dependencies: Option<(HashSet<usize>, rewrites::InputDependencies)> = None;

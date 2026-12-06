@@ -108,7 +108,6 @@ fn compare(shape: Shape, compact: bool, expanded: bool) {
                 &shared,
                 inputs,
                 ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
-                Some(512),
                 crate::memory::Memory::new(),
                 |frame, solver| {
                     let values = (0..n)
@@ -284,7 +283,7 @@ case!(register_independent, Register, true, false);
 fn incompatible_exits_preserve_disjoint_groups() {
     if run_in_diagnostics_process(concat!(module_path!(), "::incompatible_exits_preserve_disjoint_groups")) {
         crate::config::RegionOptions { prefix_compact: true, loop_fold_shapes: true, ..Default::default() }.configure();
-        run_deep_region_test(super::loop_segment_failed_exit_merge_does_not_submit_a_continuation);
+        run_deep_region_test(super::loop_incompatible_exits_preserve_disjoint_guards);
     }
 }
 

@@ -1670,7 +1670,6 @@ fn can_share_entries(limits: &ExecutionLimits, has_case_budget: bool) -> bool {
     // 旧的有限配额按路径签名选样；各原路径也各自扣除控制流预算。
     !has_case_budget
         && !limits.has_control_flow_budget()
-        && limits.max_region_fragments.is_none()
         && limits.on_limit_reached != Some(isla_lib::executor::LimitBehavior::Concretize)
 }
 

@@ -515,7 +515,6 @@ pub(crate) enum FailurePhase {
     StateMerge,
     ExitObligation,
     ExitCertification,
-    BudgetOrDepth,
 }
 
 struct Attempt {
@@ -633,12 +632,6 @@ impl AttemptGuard {
             return;
         }
         let location = if error.source_loc().is_unknown() { rejection.source_loc() } else { error.source_loc() };
-        let phase = match reason {
-            super::SpeculativeRejectReason::StepBudget | super::SpeculativeRejectReason::NestingLimit => {
-                FailurePhase::BudgetOrDepth
-            }
-            _ => phase,
-        };
         let site = json!({"function":name_string(*function,symtab),"pc":pc,"location":location});
         let failure = ATTEMPTS.with(|stack| {
             let mut stack = stack.borrow_mut();

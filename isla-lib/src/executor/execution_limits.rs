@@ -122,18 +122,14 @@ pub struct ExecutionLimits {
     /// 受限分支具体化时使用的可复现抽样 seed。
     pub branch_sampling_seed: u64,
     pub path_merging: bool,
-    /// 仅供最外层两臂区域任务化使用；默认关闭，不改变原有串行路径。
+    /// 区域臂与根错误叶认证可使用空闲线程。
     pub arms_as_tasks: bool,
-    pub parallel: crate::config::PathMergeParallelConfig,
     pub merge_strategy: crate::config::MergeStrategy,
-    pub max_region_fragments: Option<usize>,
     /// 已选定的 Sail 异常构造子，在设置 have_exception 时过滤。
     pub filter_model_exceptions: Arc<[String]>,
     pub filter_match_failures: bool,
-    /// 普通区域共享，按轮折叠循环逐轮续配；None 表示关闭步数预算。
-    pub region_step_budget: Option<usize>,
     pub merge_poison_slots: bool,
-    /// 启用断言死端过滤、重新声明槽位活跃性和预算内含回边区域推演。
+    /// 启用断言死端过滤、重新声明槽位活跃性和含回边区域推演。
     pub region_loop_analysis: bool,
     /// 延后拆分区域中的不同具体字符串和机器整数，缺省开启。
     pub merge_concrete_values: bool,
@@ -164,12 +160,9 @@ impl Default for ExecutionLimits {
             branch_sampling_seed: 0x4953_4c41_5f4c_494d,
             path_merging: false,
             arms_as_tasks: merge.arms_as_tasks,
-            parallel: merge.parallel,
             merge_strategy: Default::default(),
-            max_region_fragments: None,
             filter_model_exceptions: Arc::from([]),
             filter_match_failures: false,
-            region_step_budget: super::region_merge::DEFAULT_REGION_STEP_BUDGET,
             merge_poison_slots: merge.merge_poison_slots,
             region_loop_analysis: false,
             merge_concrete_values: merge.merge_concrete_values,
@@ -184,16 +177,18 @@ impl Default for ExecutionLimits {
 
 impl ExecutionLimits {
     pub(super) fn uses_arm_workers(&self) -> bool {
-        (self.arms_as_tasks || (self.merge_concrete_values && self.region_loop_analysis)) && self.can_schedule_slices()
+        (self.path_merging || self.merge_policy.iter().any(|rule| rule.mode == MergeMode::Adaptive))
+            && (self.arms_as_tasks || (self.merge_concrete_values && self.region_loop_analysis))
+            && self.can_schedule_slices()
     }
 
     pub(super) fn can_schedule_region_arm(&self) -> bool {
-        // 有限片段预算由两臂按串行顺序扣除。Force 的失败也必须基于 A 提升初值后的真实前态。
         self.arms_as_tasks && self.can_schedule_slices()
     }
 
     pub(super) fn can_schedule_slices(&self) -> bool {
-        self.max_region_fragments.is_none() && !self.merge_policy.iter().any(|rule| rule.mode == MergeMode::Force)
+        // Force 的失败必须基于 A 提升初值后的真实前态。
+        !self.has_force_merge_policy()
     }
 
     /// 完整符号探索默认尝试区域合并；库的通用入口仍可独立选择。
@@ -301,7 +296,6 @@ impl ExecutionLimits {
         self.filter_match_failures = config.filter_match_failures;
         self.merge_concrete_values = config.path_merge.merge_concrete_values;
         self.arms_as_tasks = config.path_merge.arms_as_tasks;
-        self.parallel = config.path_merge.parallel;
         self.defer_call_effect_checks = config.path_merge.defer_call_effect_checks;
         if let Some(value) = config.max_forks_per_branch {
             self = self.with_max_forks_per_branch(value);
@@ -327,11 +321,7 @@ impl ExecutionLimits {
         if let Some(value) = config.branch_sampling_seed {
             self = self.with_branch_sampling_seed(value);
         }
-        if let Some(value) = config.path_merge.step_budget {
-            self.region_step_budget = crate::config::parse_region_step_budget(value).expect("区域预算配置必须已校验");
-        }
         self.merge_poison_slots = config.path_merge.merge_poison_slots;
-        self.max_region_fragments = config.path_merge.fragment_limit().expect("区域片段上限必须已校验");
         if let Some(value) = config.path_merge.strategy {
             self.merge_strategy = value;
         }
@@ -1142,6 +1132,7 @@ mod tests {
             };
             let limits = ExecutionLimits::default().with_config(&config, &symtab);
             assert!(!limits.path_merging);
+            assert_eq!(limits.uses_arm_workers(), mode == MergeMode::Adaptive);
             let state = TaskState::<B64>::new().with_execution_limits(limits);
             let limits = state.execution_limits.expect("全局 off 时也必须保留局部 merge_policy");
             assert_eq!(limits.merge_mode(function, SourceLoc::unknown(), None), mode);
@@ -1180,6 +1171,15 @@ mod tests {
         };
         let limits = ExecutionLimits::default().with_config(&config, &symtab);
         assert_eq!(limits.merge_rule(function, SourceLoc::unknown()), Some((1, MergeMode::Force)));
+    }
+
+    #[test]
+    fn filter_and_control_flow_limits_do_not_enable_arm_workers() {
+        let mut limits = ExecutionLimits::default().with_max_forks_per_path(5);
+        limits.filter_match_failures = true;
+        assert!(limits.is_active());
+        assert!(!limits.uses_arm_workers());
+        assert!(limits.with_path_merging(true).uses_arm_workers());
     }
 
     #[test]

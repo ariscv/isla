@@ -36,9 +36,6 @@ pub fn apply_cli(matches: &getopts::Matches, limits: &mut ExecutionLimitsConfig)
             }
         }
     }
-    if updated.enabled == Some(false) && updated.path_merge.step_budget.is_some() {
-        return Err("execution_limits.enabled=false 时不能指定 --region-step-budget".into());
-    }
     RegionOptions::from_config(&updated).validate()?;
     *limits = updated;
     Ok(())
@@ -102,7 +99,6 @@ bv_rewrite = false
 
 [path_merge]
 strategy = "flat"
-max_merge_depth = 7
 merge_concrete_values = false
 finite_domain_enumeration = false
 
@@ -120,7 +116,6 @@ query_dump_dir = "queries"
             "--region-bool-proof-rlimit=11",
             "--bv-rewrite=false",
             "--merge-strategy=flat",
-            "--region-max-merge-depth=7",
             "--merge-concrete-values=false",
             "--finite-domain-enumeration=false",
             "--query-dump-sites=f@1,g@2",
@@ -138,19 +133,13 @@ query_dump_dir = "queries"
     }
 
     #[test]
-    fn region_step_budget_cli_overrides_toml_and_respects_execution_limit_disable() {
-        let mut limits: ExecutionLimitsConfig = toml::from_str("[path_merge]\nstep_budget = 7").unwrap();
-        cli(&mut limits, &[]).unwrap();
-        assert_eq!(limits.path_merge.step_budget, Some(7));
-        cli(&mut limits, &["--region-step-budget=-1"]).unwrap();
-        assert_eq!(limits.path_merge.step_budget, Some(-1));
-        for value in ["0", "-2", "true"] {
-            assert!(cli(&mut limits, &[&format!("--region-step-budget={value}")]).is_err());
-            assert_eq!(limits.path_merge.step_budget, Some(-1));
+    fn region_options_cli_rejects_removed_region_limits() {
+        let mut limits = ExecutionLimitsConfig::default();
+        for flag in ["region-step-budget", "region-max-merge-depth"] {
+            let error = cli(&mut limits, &[&format!("--{flag}=7")]).unwrap_err();
+            assert_eq!(error, format!("Unrecognized option: '{flag}'"));
+            assert_eq!(limits, ExecutionLimitsConfig::default());
         }
-        let mut disabled = ExecutionLimitsConfig { enabled: Some(false), ..Default::default() };
-        assert!(cli(&mut disabled, &["--region-step-budget=-1"]).is_err());
-        assert!(disabled.path_merge.step_budget.is_none());
     }
 
     #[test]
@@ -181,7 +170,7 @@ query_dump_dir = "queries"
         assert!(limits.path_merge.loop_fold_shapes);
         assert!(limits.path_merge.prefix_compact);
         assert!(limits.path_merge.partial_commit_prefix);
-        assert!(!limits.path_merge.arms_as_tasks);
+        assert!(limits.path_merge.arms_as_tasks);
 
         cli(
             &mut limits,
@@ -313,26 +302,6 @@ query_dump_dir = "queries"
             "--same-context-sites=a,b,c",
         ] {
             assert!(cli(&mut ExecutionLimitsConfig::default(), &[value]).is_err(), "{value}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod region_depth_tests {
-    use super::*;
-    #[test]
-    fn region_depth_cli_overrides_toml_and_rejects_invalid() {
-        let mut opts = getopts::Options::new();
-        add_cli(&mut opts);
-        let mut limits = ExecutionLimitsConfig::default();
-        for (text, expected) in [("32", Some(32)), ("64", Some(64)), ("-1", None)] {
-            apply_cli(&opts.parse(&[format!("--region-max-merge-depth={text}")]).unwrap(), &mut limits).unwrap();
-            assert_eq!(isla_lib::config::RegionOptions::from_config(&limits).merge_depth_limit(), expected);
-        }
-        for text in ["0", "-2", "true", ""] {
-            assert!(
-                apply_cli(&opts.parse(&[format!("--region-max-merge-depth={text}")]).unwrap(), &mut limits).is_err()
-            );
         }
     }
 }

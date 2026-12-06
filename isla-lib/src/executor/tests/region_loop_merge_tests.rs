@@ -415,21 +415,36 @@ fn region_crossing_loop_finite_nested_head_and_dead_arm() {
 }
 
 #[test]
-fn region_crossing_loop_nontermination_rolls_back_inner_commits() {
+fn region_crossing_loop_path_timeout_rolls_back_inner_commits() {
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let reg = shared.symtab.intern("zbounded_loop_register");
     shared.registers.insert(reg, Ty::Bool);
+    let backedges = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&backedges);
     let program = vec![
         Instr::Jump(input(0), 3, info()),
         Instr::Copy(Loc::Id(RETURN), Exp::Bool(false), info()),
-        Instr::Goto(10),
+        Instr::Goto(11),
         Instr::Jump(input(1), 6, info()),
         Instr::Copy(Loc::Id(reg), Exp::Bool(false), info()),
         Instr::Goto(7),
         Instr::Copy(Loc::Id(reg), Exp::Bool(true), info()),
         Instr::Copy(Loc::Id(RETURN), Exp::Id(reg), info()),
-        Instr::Jump(input(2), 10, info()),
+        Instr::Jump(input(2), 11, info()),
+        Instr::PrimopReset(
+            Loc::Id(RETURN),
+            Arc::new(move |_, _, _| {
+                if observed.fetch_add(1, Ordering::Relaxed) == 2 {
+                    Err(ExecError::Timeout)
+                } else {
+                    Ok(Val::Bool(false))
+                }
+            }),
+            primop::Effect::Pure,
+            None,
+            info(),
+        ),
         Instr::Goto(3),
         Instr::End,
     ];
@@ -446,7 +461,6 @@ fn region_crossing_loop_nontermination_rolls_back_inner_commits() {
     let before_vars = format!("{:?}", frame.vars());
     let before_events = solver.trace().to_vec().len();
     let state = TaskState::new()
-        .with_region_step_budget(80)
         .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(true));
     let queue = Worker::new_lifo();
     let mut fraction = Fraction::one();
@@ -467,11 +481,10 @@ fn region_crossing_loop_nontermination_rolls_back_inner_commits() {
     )
     .unwrap();
     assert!(matches!(result, region_merge::RegionResult::Rejected));
-    assert!(
-        shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::StepBudget"].as_u64().unwrap()
-            > 0
-    );
-    assert_eq!(shared.execution_stats.merge_json()["successes"].as_u64().unwrap(), 11, "外层未终止前成功提交的区域数");
+    let stats = shared.execution_stats.merge_json();
+    assert_eq!(backedges.load(Ordering::Relaxed), 3);
+    assert_eq!(stats["failure_reasons"]["SpeculativeRejectReason::PathTimeout"], 1);
+    assert_eq!(stats["successes"], 3, "区域到限前的内层合并次数");
     assert_eq!(frame.pc, 0);
     assert_eq!(format!("{:?}", frame.vars()), before_vars);
     assert_eq!(frame.regs().get_last_if_initialized(reg), Some(&Val::Bool(false)));
@@ -487,80 +500,6 @@ fn region_crossing_loop_nontermination_rolls_back_inner_commits() {
         .check_sat_with(&smtlib::Exp::Not(Box::new(smtlib::Exp::Var(Sym { id: 0 }))), info())
         .is_sat()
         .unwrap());
-}
-
-#[test]
-fn region_crossing_loop_budget_rejection_preserves_complete_execution() {
-    let mut shared = empty_shared_state();
-    shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
-    let program = crossing_loop_program(false);
-    let forked = paths(program.clone(), &shared, 3, false);
-    for budget in [0, 12] {
-        let successes_before = shared.execution_stats.merge_json()["successes"].as_u64().unwrap();
-        let rejected_before = shared.execution_stats.merge_json()["failure_reasons"]
-            ["SpeculativeRejectReason::StepBudget"]
-            .as_u64()
-            .unwrap_or(0);
-        crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-        let context = Context::new(Config::new());
-        let mut solver = Solver::new(&context);
-        let mut frame = make_frame(program.clone());
-        frame.function_name = TOP_LEVEL_LET;
-        for index in 0..3 {
-            let symbol = solver.declare_const(smtlib::Ty::Bool, info());
-            frame.vars_mut().insert(test_name(900 + index), UVal::Init(Val::Symbolic(symbol)));
-        }
-        let state = TaskState::new()
-            .with_region_step_budget(budget)
-            .with_execution_limits(ExecutionLimits::default().with_path_merging(true).with_region_loop_analysis(true));
-        let output = Mutex::new(Vec::new());
-        start_single(
-            frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
-            &shared,
-            &output,
-            &|_, _, result, _, mut solver, output| {
-                let Ok((Run::Finished(value), frame)) = result else {
-                    panic!("合并预算耗尽后普通执行必须完整完成");
-                };
-                assert_eq!(solver.transaction_depth(), 0);
-                assert!(frame.region_execution.is_none());
-                if solver.check_sat(info()).is_sat().unwrap() {
-                    output.lock().unwrap().push(Path {
-                        exception: frame.get_exception().map(|(value, _)| value.clone()),
-                        records: frame.region_merge_records().clone(),
-                        value,
-                        events: solver.trace().to_vec().into_iter().rev().cloned().collect(),
-                        variables: frame.vars().clone(),
-                        registers: frame.regs().clone(),
-                        lets: frame.lets().clone(),
-                        checkpoint: checkpoint(&mut solver),
-                    });
-                }
-            },
-        );
-        equivalent_paths(&forked, &output.into_inner().unwrap(), 3, true);
-        if budget == 0 {
-            assert!(
-                shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::StepBudget"]
-                    .as_u64()
-                    .unwrap()
-                    > rejected_before
-            );
-        } else {
-            // 预算按完整轮续配；12足以容纳本夹具一轮，不能再要求累计预算失败。
-            assert_eq!(
-                shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::StepBudget"]
-                    .as_u64()
-                    .unwrap(),
-                rejected_before
-            );
-            assert_eq!(
-                shared.execution_stats.merge_json()["successes"].as_u64().unwrap() - successes_before,
-                4,
-                "每轮补足预算时新提交的合并次数"
-            );
-        }
-    }
 }
 
 #[test]
@@ -751,7 +690,7 @@ fn region_loop_rounds_nested_loops_keep_distinct_levels() {
 }
 
 #[test]
-fn region_merge_unlimited_budget_applies_to_independent_loop_rounds() {
+fn region_merge_long_independent_loop_rounds_keep_records() {
     let mut code = crossing_loop_program(false);
     let extra = 10_000;
     for instr in &mut code {
@@ -762,29 +701,9 @@ fn region_merge_unlimited_budget_applies_to_independent_loop_rounds() {
     }
     code.splice(8..8, (0..extra).map(|_| Instr::Copy(Loc::Id(RETURN), input(0), info())));
     let forked = paths(code.clone(), &empty_shared_state(), 3, false);
-    for budget in [None, Some(8192), Some(-1)] {
-        let mut shared = empty_shared_state();
-        shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
-        let config = crate::config::ExecutionLimitsConfig {
-            path_merge: crate::config::PathMergeConfig {
-                enabled: Some(true),
-                step_budget: budget,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let limits = ExecutionLimits::default().with_config(&config, &shared.symtab).with_region_loop_analysis(true);
-        let merged = paths_with_state(code.clone(), &shared, 3, limits, crate::memory::Memory::new(), |_| ());
-        equivalent_paths(&forked, &merged, 3, true);
-        let failures = shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::StepBudget"]
-            .as_u64()
-            .unwrap_or(0);
-        if budget == Some(8192) {
-            assert_eq!(failures, 2, "独立循环轮次的区域拒绝次数");
-        } else {
-            assert_eq!(failures, 0);
-            assert_eq!(merged.len(), 1);
-            assert_eq!(merged[0].records.len(), 7, "独立循环轮次的合并记录数");
-        }
-    }
+    let shared = empty_shared_state();
+    let merged = paths(code, &shared, 3, true);
+    equivalent_paths(&forked, &merged, 3, true);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].records.len(), 7, "独立循环轮次的合并记录数");
 }

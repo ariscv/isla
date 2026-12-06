@@ -585,13 +585,6 @@ impl<'ir, B: BV> JoinPlan<'ir, B> {
         }
     }
 
-    pub(super) fn separate_groups(&self) -> Option<usize> {
-        match &self.output {
-            Output::Groups { nodes, .. } => Some(nodes.len()),
-            Output::Complete { .. } => None,
-        }
-    }
-
     #[cfg(test)]
     pub(in crate::executor) fn groups(&self) -> Vec<Vec<(usize, usize)>> {
         let mut members: Vec<Vec<_>> = self.arrivals.iter().map(|arrival| vec![arrival.source]).collect();

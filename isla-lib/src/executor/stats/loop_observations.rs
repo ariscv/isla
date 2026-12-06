@@ -7,6 +7,7 @@ use crate::smt::{Solver, Sym};
 use crate::source_loc::SourceLoc;
 use crate::zencode;
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -92,8 +93,7 @@ pub(crate) struct ReadChoices {
 struct LoopObservations {
     layouts: HashMap<(Name, usize, usize), LoopLayout>,
     decisions: BTreeMap<(String, usize, bool), (SourceLoc, usize, usize)>,
-    calls: Vec<Value>,
-    calls_truncated: bool,
+    calls: Calls,
     decided_read_ite_refs: usize,
     read_ite_samples: usize,
     read_ite_symbolic_samples: usize,
@@ -132,10 +132,59 @@ impl LoopObservations {
             "read_ite_explicit_conditions": self.read_ite_explicit_conditions,
             "read_ite_eligible_samples": self.read_ite_eligible_samples,
             "read_ite_incomplete_samples": self.read_ite_incomplete_samples,
-            "calls": self.calls,
-            "calls_truncated": self.calls_truncated,
+            "calls": self.calls.entries,
+            "calls_truncated": self.calls.truncated,
         })
     }
+}
+
+const CALL_LIMIT: usize = 100_000;
+
+/// 远端执行先记录候选调用，导入时才计入逐片调用观测。
+#[derive(Default)]
+pub(in crate::executor) struct Calls {
+    entries: Vec<Value>,
+    truncated: bool,
+}
+
+thread_local! {
+    static ARM_CALLS: RefCell<Option<Calls>> = const { RefCell::new(None) };
+}
+
+impl Calls {
+    fn can_record(&mut self) -> bool {
+        if self.entries.len() == CALL_LIMIT {
+            self.truncated = true;
+        }
+        self.entries.len() < CALL_LIMIT
+    }
+
+    pub(in crate::executor) fn publish(self) {
+        let append = |calls: &mut Calls| {
+            let remaining = CALL_LIMIT - calls.entries.len();
+            calls.truncated |= self.truncated || self.entries.len() > remaining;
+            calls.entries.extend(self.entries.into_iter().take(remaining));
+        };
+        ARM_CALLS.with_borrow_mut(|current| match current {
+            Some(calls) => append(calls),
+            None => append(&mut observations().lock().unwrap().calls),
+        });
+    }
+}
+
+pub(in crate::executor) fn capture_calls<T>(run: impl FnOnce() -> T) -> (T, Option<Calls>) {
+    if !enabled() {
+        return (run(), None);
+    }
+    struct Restore(Option<Calls>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ARM_CALLS.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(ARM_CALLS.replace(Some(Calls::default())));
+    let result = run();
+    (result, ARM_CALLS.take())
 }
 
 fn observations() -> &'static Mutex<LoopObservations> {
@@ -208,8 +257,7 @@ pub(crate) fn record_call<B: BV>(
     }
 
     let mut observations = observations().lock().unwrap();
-    if observations.calls.len() == 100_000 {
-        observations.calls_truncated = true;
+    if !ARM_CALLS.with_borrow_mut(|current| current.as_mut().unwrap_or(&mut observations.calls).can_record()) {
         return;
     }
     let path_assertions = if observations.layout(frame).body.contains(&frame.pc) {
@@ -221,7 +269,7 @@ pub(crate) fn record_call<B: BV>(
     } else {
         None
     };
-    observations.calls.push(json!({
+    let call = json!({
         "function":zencode::decode(symtab.to_str(function)),
         "caller_function":zencode::decode(symtab.to_str(frame.function_name)),
         "caller_pc":frame.pc,
@@ -229,7 +277,8 @@ pub(crate) fn record_call<B: BV>(
         "in_region":frame.speculation_mode == SpeculationMode::On,
         "args":args.iter().map(argument).collect::<Vec<_>>(),
         "path_assertions":path_assertions,
-    }));
+    });
+    ARM_CALLS.with_borrow_mut(|current| current.as_mut().unwrap_or(&mut observations.calls).entries.push(call));
 }
 
 #[cfg(test)]

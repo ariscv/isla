@@ -134,8 +134,6 @@ fn diagnostics_region_rejection_keeps_the_origin_across_attempts() {
             DEFERRED_WRITE_BASE..DEFERRED_WRITE_BASE + 1,
             Box::new(CountingDevice(Arc::new(AtomicUsize::new(0)))),
         ));
-        let limits = ExecutionLimits::default().with_path_merging(true);
-        let state = TaskState::new().with_execution_limits(limits);
         let region = Arc::new(Region {
             branch_pc: 0,
             join: RegionPoint::Instruction(3),
@@ -144,7 +142,7 @@ fn diagnostics_region_rejection_keeps_the_origin_across_attempts() {
             kind: RegionKind::Reconvergent,
             local_variables: Default::default(),
         });
-        let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, &state, info());
+        let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, info());
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);
         let transaction = solver.start_transaction();
@@ -287,7 +285,7 @@ fn zhost_io_fixture(zu) {
     let mut solver = Solver::<B64>::new(&context);
     let mut frame = make_frame(deferred_write_program());
     frame.function_name = function;
-    let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, &state, info());
+    let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, info());
     let tx = solver.start_transaction();
     let owner = solver.new_logical_arm(None);
     let arm = region_engine::branch_arm(&base, 2, Formula::Bool(true), owner);
@@ -376,7 +374,7 @@ fn diagnostics_retry_rejections_name_the_operand_and_instruction() {
     let mut frame = make_frame(deferred_write_program());
     frame.function_name = function;
     frame.memory_mut().add_symbolic_region(0..2);
-    let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, &state, info());
+    let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, info());
     let tx = solver.start_transaction();
     let owner = solver.new_logical_arm(None);
     let mut arm = region_engine::branch_arm(&base, 2, Formula::Bool(true), owner);
@@ -484,7 +482,7 @@ fn deferred_recursion_requires_a_parent_that_can_split() {
         let condition = solver.declare_const(smtlib::Ty::Bool, info());
         let tx = solver.start_transaction();
         let owner = solver.new_logical_arm(None);
-        let base = region_merge::prepare_region_base(&caller, &region, 1, MergeMode::Adaptive, &state, info());
+        let base = region_merge::prepare_region_base(&caller, &region, 1, MergeMode::Adaptive, info());
         let parent = region_engine::branch_arm(&base, 1, Formula::Bool(true), owner);
         let mut callee = parent.new_call(function, &[], &Ty::Unit, None, caller.instrs);
         Arc::make_mut(&mut callee.backtrace).push((function, 1));
@@ -687,25 +685,17 @@ fn deferred_rejected_width_arm_is_reclaimed() {
     });
 }
 
-fn admit_structure(max_merge_depth: Option<i64>) {
-    crate::config::RegionOptions {
-        partial_commit_prefix: true,
-        partial_commit_structure: true,
-        max_merge_depth,
-        ..Default::default()
-    }
-    .configure();
+fn admit_structure() {
+    crate::config::RegionOptions { partial_commit_prefix: true, partial_commit_structure: true, ..Default::default() }
+        .configure();
 }
 
 #[test]
-fn nesting_limit_splits_the_inner_branch_before_a_child_savepoint() {
-    if !run_in_diagnostics_process(concat!(
-        module_path!(),
-        "::nesting_limit_splits_the_inner_branch_before_a_child_savepoint"
-    )) {
+fn nested_region_merges_without_repeating_parent_effects() {
+    if !run_in_diagnostics_process(concat!(module_path!(), "::nested_region_merges_without_repeating_parent_effects")) {
         return;
     }
-    admit_structure(Some(1));
+    admit_structure();
     run_deep_region_test(|| {
         let mut shared = empty_shared_state();
         shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
@@ -736,15 +726,13 @@ fn nesting_limit_splits_the_inner_branch_before_a_child_savepoint() {
         assert_eq!(touched.swap(0, Ordering::Relaxed), 1);
         let resumed = paths(program, &shared, 2, true);
         assert_eq!(equivalent_paths(&ordinary, &resumed, 2, true), (3, 1));
-        assert_eq!(touched.load(Ordering::Relaxed), 1, "内层准入拒绝不能重跑父臂");
+        assert_eq!(touched.load(Ordering::Relaxed), 1, "内层合并只执行一次父臂");
         assert_eq!(resumed[0].events.iter().filter(|event| event.is_cycle()).count(), 1);
-        assert_eq!(resumed[0].records.len(), 3, "内层分叉拆开后的合并记录数");
-        assert!(resumed[0].records.iter().all(|record| record.branch_pc == 0));
-        let rejected = shared.execution_stats.arm_unsupported_json(&shared.symtab);
-        let rows = rejected["top"].as_array().unwrap();
-        assert_eq!(rows.len(), 1, "{rejected}");
-        assert_eq!(rows[0]["branch_pc"], 4);
-        assert_eq!(rows[0]["reason"], serde_json::json!(SpeculativeRejectReason::NestingLimit));
+        assert_eq!(resumed[0].records.len(), 2);
+        assert_eq!(
+            resumed[0].records.iter().map(|record| (record.branch_pc, record.depth)).collect::<Vec<_>>(),
+            [(4, 2), (0, 1)]
+        );
     });
 }
 
@@ -756,7 +744,7 @@ fn structural_rejection_and_its_negative_cache_hit_keep_both_parent_branches() {
     )) {
         return;
     }
-    admit_structure(None);
+    admit_structure();
     run_deep_region_test(|| {
         let mut shared = empty_shared_state();
         shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));

@@ -1472,10 +1472,7 @@ pub mod region_options;
 pub use region_options::RegionOptions;
 pub mod path_merge;
 pub use path_merge::PathFailureAction as SolverOnUnknown;
-pub use path_merge::{
-    PathFailureAction, PathMergeConfig, PathMergeDiagnostics, PathMergeParallelConfig, PathMergeRegionConfig,
-    SolverConfig,
-};
+pub use path_merge::{PathFailureAction, PathMergeConfig, PathMergeDiagnostics, PathMergeRegionConfig, SolverConfig};
 
 /// 路径合并执行策略；递归是兼容默认值。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -1810,15 +1807,6 @@ fn validate_merge_policy_conflicts(rules: &[MergePolicyConfig]) -> Result<(), St
 }
 
 /// TOML 与 CLI 共用的校验；None 表示不设步数上限。
-pub fn parse_region_step_budget(value: i64) -> Result<Option<usize>, String> {
-    match value {
-        -1 => Ok(None),
-        1.. => usize::try_from(value)
-            .map(Some)
-            .map_err(|_| "execution_limits.path_merge.step_budget 超出 usize 范围".to_string()),
-        _ => Err("execution_limits.path_merge.step_budget 必须为正整数或 -1（关闭预算）".to_string()),
-    }
-}
 
 fn get_execution_limits_config(config: &Value) -> Result<Option<ExecutionLimitsConfig>, String> {
     let Some(value) = config.get("execution_limits") else { return Ok(None) };
@@ -1834,7 +1822,6 @@ fn get_execution_limits_config(config: &Value) -> Result<Option<ExecutionLimitsC
     // 只给迁移指引，不读取旧值，也不建立兼容别名。
     for (old, new) in [
         ("path_merging", "execution_limits.path_merge.enabled"),
-        ("region_step_budget", "execution_limits.path_merge.step_budget"),
         (
             "region_options",
             "execution_limits.path_merge / execution_limits.path_merge.diagnostics / execution_limits.solver",
@@ -2481,11 +2468,8 @@ r0 = "0x0000000000000000"
             path_merge.merge_poison_slots && path_merge.merge_concrete_values && path_merge.defer_call_effect_checks
         );
         assert!(!region.arm_error_leaf && !region.defer_exit_check && !region.lazy_z3_scope && !region.witness_eval);
-        assert!(!path_merge.arms_as_tasks);
+        assert!(path_merge.arms_as_tasks);
         assert_eq!(region.arm_error_batch_size.get(), 64);
-        assert!(
-            region.max_merge_depth.is_none() && path_merge.max_fragments.is_none() && path_merge.step_budget.is_none()
-        );
         let solver = crate::smt::SolverOptions::default();
         assert!(solver.finite_domain_enumeration && solver.finite_domain_ground_eval);
     }
@@ -2582,12 +2566,10 @@ r0 = "0x0000000000000000"
         assert_eq!(defaults, ExecutionLimitsConfig::default());
         let limits = ExecutionLimits::default().with_config(&defaults, &symtab);
         assert!(!limits.path_merging);
-        assert_eq!(limits.region_step_budget, None);
         let config = merge_config(
             r#"
 [execution_limits.path_merge]
 enabled = true
-step_budget = -1
 defer_exit_check = true
 [execution_limits.solver]
 bool_proof_rlimit = 7
@@ -2613,7 +2595,6 @@ end_column = 0
         .unwrap();
         let limits = ExecutionLimits::default().with_config(&config, &symtab);
         assert!(limits.path_merging);
-        assert_eq!(limits.region_step_budget, None);
         assert_eq!(limits.regions.as_ref().unwrap().len(), 1);
         assert_eq!(limits.branch_region_limits[0].1, 3);
     }
@@ -2622,7 +2603,6 @@ end_column = 0
     fn config_layout_removed_fields_report_new_locations() {
         for (old, new) in [
             ("path_merging=true", "execution_limits.path_merge.enabled"),
-            ("region_step_budget=1", "execution_limits.path_merge.step_budget"),
             ("region_options={}", "execution_limits.path_merge"),
             ("regions=[]", "execution_limits.path_merge.regions"),
             ("branch_region_limits=[]", "execution_limits.path_merge.regions"),
@@ -2747,21 +2727,13 @@ end_column = 0
             merge_config("[execution_limits.path_merge]\ndefer_range_proofs=false\ndefer_ctor_checks=false").unwrap();
         let disabled = RegionOptions::from_config(&disabled);
         assert!(!disabled.defer_range_proofs && !disabled.defer_ctor_checks);
-        let limits = merge_config("[execution_limits.path_merge]\nmax_merge_depth=32\ndefer_range_proofs=true\ndefer_ctor_checks=true\nstep_budget=-1\n[execution_limits.solver]\nno_smt=true").unwrap();
+        let limits = merge_config("[execution_limits.path_merge]\ndefer_range_proofs=true\ndefer_ctor_checks=true\n[execution_limits.solver]\nno_smt=true").unwrap();
         let options = RegionOptions::from_config(&limits);
-        assert_eq!(options.merge_depth_limit(), Some(32));
         assert!(options.defer_range_proofs && options.defer_ctor_checks && options.no_smt);
-        assert_eq!(crate::executor::ExecutionLimits::default().region_step_budget, None);
-        for field in [
-            "max_merge_depth=0",
-            "max_merge_depth=-2",
-            "max_merge_depth=true",
-            "defer_range_proofs=1",
-            "defer_ctor_checks=1",
-        ] {
+        for field in ["defer_range_proofs=1", "defer_ctor_checks=1"] {
             assert!(merge_config(&format!("[execution_limits.path_merge]\n{field}")).is_err(), "{field}");
         }
-        for field in ["max_merge_depth=32", "defer_range_proofs=true", "defer_ctor_checks=true"] {
+        for field in ["defer_range_proofs=true", "defer_ctor_checks=true"] {
             assert!(merge_config(&format!("[execution_limits]\n{field}")).is_err());
             assert!(merge_config(&format!("[execution_limits.region_options]\n{field}")).is_err());
         }
@@ -2821,7 +2793,7 @@ end_column = 0
         assert!(config.path_merge.loop_fold_shapes);
         assert!(config.path_merge.prefix_compact);
         assert!(config.path_merge.partial_commit_prefix);
-        assert!(!config.path_merge.arms_as_tasks);
+        assert!(config.path_merge.arms_as_tasks);
 
         let options = RegionOptions::from_config(&config);
         assert!(options.symbolic_scalar_resolver);
@@ -2925,7 +2897,6 @@ obligation_dump_dir = "obligations"
             options,
             RegionOptions {
                 bv_rewrite: Default::default(),
-                max_merge_depth: None,
                 symbolic_scalar_resolver: true,
                 width_closed_continuation: true,
                 defer_range_proofs: true,
@@ -3015,20 +2986,6 @@ obligation_dump_dir = "obligations"
     }
 
     #[test]
-    fn execution_limits_region_fragment_limit_values() {
-        for (limit, expected) in [("", None), ("max_fragments = -1", None), ("max_fragments = 8", Some(8))] {
-            let config = merge_config(&format!("[execution_limits.path_merge]\n{limit}")).unwrap();
-            assert_eq!(
-                crate::executor::ExecutionLimits::default().with_config(&config, &Symtab::new()).max_region_fragments,
-                expected
-            );
-        }
-        for limit in ["0", "-2", "true"] {
-            assert!(merge_config(&format!("[execution_limits.path_merge]\nmax_fragments = {limit}")).is_err());
-        }
-    }
-
-    #[test]
     fn match_failure_filter_defaults_off_and_requires_a_boolean() {
         assert!(!merge_config("[execution_limits]").unwrap().filter_match_failures);
         assert!(!merge_config("[execution_limits]\nfilter_match_failures=false").unwrap().filter_match_failures);
@@ -3037,20 +2994,16 @@ obligation_dump_dir = "obligations"
     }
 
     #[test]
-    fn execution_limits_region_step_budget_values() {
-        for value in ["8192", "1", "32768", "-1"] {
-            assert!(
-                merge_config(&format!("[execution_limits]\n\n[execution_limits.path_merge]\nstep_budget = {value}"))
-                    .is_ok(),
-                "{value}"
-            );
+    fn execution_limits_reject_removed_region_limits() {
+        for key in ["max_fragments", "step_budget", "max_merge_depth"] {
+            for value in [-1, 8] {
+                let error = merge_config(&format!("[execution_limits.path_merge]\n{key} = {value}")).unwrap_err();
+                assert!(error.contains(&format!("unknown field `{key}`")), "{error}");
+            }
         }
-        for value in ["0", "-2", "-9223372036854775808", "true", "1.5", "\"8192\""] {
-            assert!(
-                merge_config(&format!("[execution_limits]\n\n[execution_limits.path_merge]\nstep_budget = {value}"))
-                    .is_err(),
-                "{value}"
-            );
+        for key in ["min_arm_instructions", "arm_cost_ratio_percent", "min_error_leaves"] {
+            let error = merge_config(&format!("[execution_limits.path_merge.parallel]\n{key} = 1")).unwrap_err();
+            assert!(error.contains("unknown field `parallel`"), "{error}");
         }
     }
 

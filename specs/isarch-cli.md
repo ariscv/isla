@@ -116,22 +116,10 @@ isarch -A <ir> -C <config> solve-state --clause=STORE
 无需额外声明某个通用寄存器，也不传固定通用寄存器的 `--prestate` 或附加地址掩码。
 `--instruction-bits` 仍供用户明确要求固定机器码时使用，通用探索脚本不依赖它。
 完整 DAG 入口 `solve-state` 缺省尝试自适应区域合并，并启用循环区域分析。`isla-execute-function` 同样采用该缺省。可用 `[execution_limits.path_merge] enabled = false` 或 `--no-path-merging` 关闭。CLI 显式选项覆盖 TOML，局部 `off` 和 `force` 在启用合并时继续生效。库的 `ExecutionLimits::default()` 关闭区域合并，显式启用时沿用本节各项合并缺省。
-通用探索省略分支、路径、回跳、比例及区域额度即不限。只有在有限预算的对照实验中才需要 `branch_limit` 或 `fork_limit`。加载 workaround 时，其中显式设置的额度仍可生效。有限额度触发时，省略 `on_limit_reached` 沿用截断，显式 `concretize` 会保留一个可行方向或当前模型。报告里应记录截断与具体化导致的覆盖收缩。
+通用探索省略分支、路径、回跳、比例及局部额度即不限。只有在有限预算的对照实验中才需要 `branch_limit` 或 `fork_limit`。加载 workaround 时，其中显式设置的额度仍可生效。有限额度触发时，省略 `on_limit_reached` 沿用截断，显式 `concretize` 会保留一个可行方向或当前模型。报告里应记录截断与具体化导致的覆盖收缩。
 当符号下标引起算子重试拆分时，默认沿用求解模型的候选顺序。跨进程由完整语义判定对齐。
 
-区域合并默认不设步数预算（-1）。配置正整数后，两臂、调用和普通嵌套区域共同扣步，可按轮折叠的循环独立逐轮续配。
-步数用尽只拒绝本次合并尝试，不截断普通执行路径。设置 `-1` 时，以上区域一律不扣步、不会因步数耗尽拒绝；路径限时仍有效。
-
-```toml
-[execution_limits]
-
-[execution_limits.path_merge]
-enabled = true
-step_budget = -1
-```
-
-也可使用 `--region-step-budget=-1`，它覆盖 TOML 的 `execution_limits.path_merge.step_budget`。合法值为正整数或 `-1`；`0`、其他负数、非整数均报错。
-关闭预算时，`region_progress` 继续统计实际步数，预算耗尽位置 `exhausted` 为 `null`；循环日志中 `steps_since_budget_renewal` 为 `null`，`step_budget_unlimited=true`。
+在 `[execution_limits.path_merge]` 中，`arms_as_tasks` 缺省为 `true`。区域 B 臂可使用空闲线程或等候子臂的协助线程；当求解配置支持时，根错误叶认证按空闲名额分摊并按原序交付。设为 `false` 可关闭这两项派发。循环切片沿用独立的调度条件。所有区域执行线程共用 `-T` 上限，`region_progress` 继续统计实际步数和回边。
 
 ## 慢 SMT 查询导出
 
@@ -510,9 +498,9 @@ CLI `--bv-rewrite` 等价于 `--bv-rewrite=true`。`--bv-rewrite=false` 关闭�
 `[execution_limits.path_merge]` 的 `defer_range_proofs` 和 `defer_ctor_checks` 均默认 `true`，分别由 `--region-defer-range-proofs=true|false` 和 `--region-defer-ctor-checks=true|false` 覆盖。进入延后推演时，可由结构范围直接证明的整数窄化不产生义务。其余范围及构造子标签义务在有 SMT 时由根区域出口检查，只有反例为 UNSAT 才能提交区域。无 SMT 模式沿用义务登记，生成未认证候选。
 ## 配置布局与迁移
 
-`execution_limits` 只保留非合并的全局限制、输出过滤、配额和 judge 参数。路径合并全局参数放 `execution_limits.path_merge`，枚举配置放其 `enumeration` 子表，省略类、路径及字节上限即不限。局部规则统一放 `regions` 数组。`step_budget` 缺省关闭（-1），`-1`关闭；CLI名字和优先级不变。
+`execution_limits` 只保留非合并的全局限制、输出过滤、配额和 judge 参数。路径合并全局参数放 `execution_limits.path_merge`，枚举配置放其 `enumeration` 子表，省略类、路径及字节上限即不限。局部规则统一放 `regions` 数组。
 
-步数、嵌套深度及片段数缺省不限，显式 `-1` 与省略等价。正整数 `max_merge_depth` 可由 `--region-max-merge-depth` 覆盖。保存点深度不限，诊断记录实际区域深度分布和最大值，调用深度另计。正整数 `max_fragments` 允许每次根区域尝试额外保留至多 `max_fragments - 1` 个局部汇合失败片段，超限计 `SpeculativeRejectReason::FragmentLimit` 并保留普通分叉。
+区域诊断记录实际区域深度分布和最大值，调用深度另计。
 
 每条局部规则必须显式指定 `kind`，不得靠缺失字段猜类别：
 
@@ -539,12 +527,9 @@ progress = false
 ```toml
 [execution_limits]
 max_forks_per_branch = 7
-[execution_limits.path_merge]
-max_merge_depth = 16
-step_budget = 8192
 ```
 
-旧 `path_merging`、`region_step_budget`、`region_options`、`regions`、`branch_region_limits`、`region_fork_limits`、`merge_policy`、`merge_enumeration` 顶层字段已删除，出现即报错并提示新位置。没有兼容别名。历史归档配置仅适用于其原二进制；复用时先迁移配置，再按语义重新验证输入。
+旧 `path_merging`、`region_options`、`regions`、`branch_region_limits`、`region_fork_limits`、`merge_policy`、`merge_enumeration` 顶层字段已删除，出现即报错并提示新位置。没有兼容别名。历史归档配置仅适用于其原二进制；复用时先迁移配置，再按语义重新验证输入。
 
 
 ### 平铺合并实验策略
@@ -553,4 +538,4 @@ step_budget = 8192
 
 区域臂读取本臂最新的寄存器和变量值。两种策略均按寄存器与字段合并前态读足迹。
 
-区域步数、嵌套深度与片段数缺省不限。循环的可配置步数预算及切段规则由两个组织者共用。旧 `[execution_limits]` 下的策略字段和旧 `region_options` 配置位置报错。
+旧 `[execution_limits]` 下的策略字段和旧 `region_options` 配置位置报错。

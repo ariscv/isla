@@ -458,8 +458,15 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
                 }
             }
         }
-        for alternatives in Arc::make_mut(&mut self.function_assumptions).values_mut() {
-            for (args, result) in alternatives {
+        // 汇合用共享的函数假设识别同一入口。只在其中确有编号变化时复制。
+        let mut symbols = HashSet::default();
+        for (args, result) in self.function_assumptions.values().flatten() {
+            for value in args.iter().chain(std::iter::once(result)) {
+                value.collect_symbolic_variables(&mut symbols);
+            }
+        }
+        if symbols.into_iter().any(|symbol| remap.get(symbol) != symbol) {
+            for (args, result) in Arc::make_mut(&mut self.function_assumptions).values_mut().flatten() {
                 for argument in args {
                     *argument = argument.remap_symbols(remap);
                 }

@@ -66,9 +66,6 @@ speculative_reject_reasons! {
     ExceptionCheck => Unsupported,
     RegionEscaped => Unsupported,
     StackEscaped => Unsupported,
-    StepBudget => Limit,
-    NestingLimit => Limit,
-    FragmentLimit => Limit,
     HostIo => Unsupported,
     UnknownExtern => Unsupported,
     RecursiveEffect => Unsupported,
@@ -236,7 +233,7 @@ impl SpeculativeRejectReason {
             | Self::SymbolicValueEnumeration
             | Self::RetryOperand => (options.partial_commit_retry_operand, Nested),
             // RegionEscaped 可在执行前检查被调函数时产生；已越界的帧没有指令保存点。
-            Self::NoJoin | Self::HasBackEdge | Self::ExceptionCheck | Self::NestingLimit | Self::RegionEscaped
+            Self::NoJoin | Self::HasBackEdge | Self::ExceptionCheck | Self::RegionEscaped
             | Self::HostIo | Self::UnknownExtern => {
                 (options.partial_commit_structure, Ordinary)
             }
@@ -250,8 +247,6 @@ impl SpeculativeRejectReason {
             | Self::SymbolicAssertion
             | Self::PathTimeout
             | Self::ProgramStopped
-            | Self::StepBudget
-            | Self::FragmentLimit
             | Self::StackEscaped
             | Self::IncompatibleState
             | Self::UnionPayload
@@ -276,12 +271,9 @@ impl SpeculativeRejectReason {
     pub(super) fn split_admission(self, options: &crate::config::RegionOptions) -> bool {
         match self {
             // 同一标签也用于执行中越过区域边界。只有准入检查可直接拆分。
-            Self::NoJoin
-            | Self::HasBackEdge
-            | Self::ExceptionCheck
-            | Self::NestingLimit
-            | Self::RegionEscaped
-            | Self::HostIo => self.verified_prefix(options),
+            Self::NoJoin | Self::HasBackEdge | Self::ExceptionCheck | Self::RegionEscaped | Self::HostIo => {
+                self.verified_prefix(options)
+            }
             _ => false,
         }
     }
@@ -377,7 +369,7 @@ mod tests {
             ),
             (
                 |options| options.partial_commit_structure = true,
-                &[NoJoin, HasBackEdge, ExceptionCheck, NestingLimit, RegionEscaped, HostIo, UnknownExtern],
+                &[NoJoin, HasBackEdge, ExceptionCheck, RegionEscaped, HostIo, UnknownExtern],
             ),
             (
                 |options| options.partial_commit_control = true,
@@ -390,8 +382,6 @@ mod tests {
             PathTimeout,
             ProgramStopped,
             StackEscaped,
-            StepBudget,
-            FragmentLimit,
             RecursiveEffect,
             IncompatibleState,
             UnionPayload,
@@ -453,9 +443,7 @@ mod tests {
                         ));
                 assert_eq!(reason.nested_verified_prefix(&options), nested, "{reason:?}");
                 let admission = match reason {
-                    NoJoin | HasBackEdge | ExceptionCheck | RegionEscaped | NestingLimit | HostIo => {
-                        options.partial_commit_structure
-                    }
+                    NoJoin | HasBackEdge | ExceptionCheck | RegionEscaped | HostIo => options.partial_commit_structure,
                     _ => false,
                 };
                 assert_eq!(reason.split_admission(&options), admission, "{reason:?}");
@@ -470,19 +458,7 @@ mod tests {
         let expected: &[(ReasonCategory, &[SpeculativeRejectReason])] = &[
             (ProgramStop, &[ProgramStopped]),
             (Indeterminate, &[UnknownFiniteDomain, UnknownZ3, UnknownDeferredMode]),
-            (
-                Limit,
-                &[
-                    Z3Timeout,
-                    Z3ResourceExhausted,
-                    PathTimeout,
-                    StepBudget,
-                    NestingLimit,
-                    FragmentLimit,
-                    LimitSampling,
-                    LimitTruncation,
-                ],
-            ),
+            (Limit, &[Z3Timeout, Z3ResourceExhausted, PathTimeout, LimitSampling, LimitTruncation]),
             (
                 NeedsConcretization,
                 &[

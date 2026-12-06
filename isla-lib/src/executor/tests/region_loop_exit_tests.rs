@@ -2,17 +2,17 @@ use super::loop_segment_tests::{equivalent_scalar_paths, scan_paths_with_limits}
 use super::*;
 
 #[test]
-fn region_loop_exit_keeps_register_writes_across_rounds_with_small_budget() {
+fn region_loop_exit_keeps_register_writes_across_rounds() {
     let mut shared = empty_shared_state();
     let register = shared.symtab.intern("zloop_exit_state");
     shared.registers.insert(register, Ty::I128);
     let limits = ExecutionLimits::default();
-    let off = scan_paths_with_limits(&shared, 8, 40, Some(register), limits.clone());
+    let off = scan_paths_with_limits(&shared, 8, Some(register), limits.clone());
     assert_eq!(off.len(), 9);
     for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
         let mut on_limits = limits.clone().with_path_merging(true);
         on_limits.merge_strategy = strategy;
-        let on = scan_paths_with_limits(&shared, 8, 40, Some(register), on_limits);
+        let on = scan_paths_with_limits(&shared, 8, Some(register), on_limits);
         assert_eq!(on.len(), 1, "同一循环的各轮返回必须到达同一出口");
         equivalent_scalar_paths(&off, &on, 8);
         equivalent_register_paths(&off, &on, 8);
@@ -20,26 +20,23 @@ fn region_loop_exit_keeps_register_writes_across_rounds_with_small_budget() {
 }
 
 #[test]
-fn region_loop_exit_budget_publishes_one_task_per_guarded_continuation() {
-    if !run_in_diagnostics_process(concat!(
-        module_path!(),
-        "::region_loop_exit_budget_publishes_one_task_per_guarded_continuation"
-    )) {
+fn region_loop_exit_merges_early_returns_and_memory_reads() {
+    if !run_in_diagnostics_process(concat!(module_path!(), "::region_loop_exit_merges_early_returns_and_memory_reads"))
+    {
         return;
     }
     crate::config::RegionOptions { loop_fold_shapes: false, ..Default::default() }.configure();
     use super::loop_segment_tests::segment_paths;
-    use smtlib::Exp::{And, Var};
 
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let [a, b, pick_a, pick_b] = [1881, 1882, 1883, 1884].map(test_name);
-    let program = budget_segment_program(a, b, pick_a, pick_b);
-    let memory = budget_segment_memory();
+    let program = early_return_program(a, b, pick_a, pick_b);
+    let memory = early_return_memory();
     let run = |merge, strategy| {
         let mut limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true);
         limits.merge_strategy = strategy;
-        segment_paths(program.clone(), &shared, 4, limits, 32, memory.clone(), |frame| {
+        segment_paths(program.clone(), &shared, 4, limits, memory.clone(), |frame| {
             let input_value = |index: u32| match frame.vars()[&test_name(900 + index)] {
                 UVal::Init(ref value) => value.clone(),
                 _ => panic!("输入须初始化"),
@@ -58,23 +55,16 @@ fn region_loop_exit_budget_publishes_one_task_per_guarded_continuation() {
     for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
         shared.execution_stats.reset();
         let on = run(true, strategy);
-        assert_eq!(on.len(), 2);
+        assert_eq!(on.len(), 1);
         equivalent_scalar_paths(&off, &on, 4);
         assert!(on.iter().any(|path| path.records.iter().any(|record| {
-            record.join == crate::ir::regions::RegionPoint::Instruction(15) && !record.memory_reads.is_empty()
+            record.join == crate::ir::regions::RegionPoint::Instruction(28) && !record.memory_reads.is_empty()
         })));
-        let context = Context::new(Config::new());
-        let mut solver = Solver::<B64>::new(&context);
-        let inputs: Vec<_> = (0..4).map(|_| solver.declare_const(smtlib::Ty::Bool, info())).collect();
-        let (left, _) = import(&on[0], &inputs, &mut solver);
-        let (right, _) = import(&on[1], &inputs, &mut solver);
-        let overlap = solver.define_const(And(Box::new(left), Box::new(right)), info());
-        assert!(solver.check_sat_with(&Var(overlap), info()).is_unsat().unwrap());
     }
 }
 
 // 同轮两个仍能提前退出的分支，使循环不得在第一次回边直接折叠。
-fn budget_segment_program(a: Name, b: Name, pick_a: Name, pick_b: Name) -> Vec<Instr<Name, B64>> {
+fn early_return_program(a: Name, b: Name, pick_a: Name, pick_b: Name) -> Vec<Instr<Name, B64>> {
     let counter = test_name(1880);
     let var = |name| Exp::Id(name);
     let copy = |id, value| Instr::Copy(Loc::Id(id), value, info());
@@ -122,17 +112,17 @@ fn budget_segment_program(a: Name, b: Name, pick_a: Name, pick_b: Name) -> Vec<I
     program
 }
 
-fn budget_segment_memory() -> crate::memory::Memory<B64> {
+fn early_return_memory() -> crate::memory::Memory<B64> {
     let mut memory = crate::memory::Memory::new();
     memory.add_concrete_region(0x1000..0x1002, HashMap::from([(0x1000, 7), (0x1001, 0)]));
     memory
 }
 
 #[test]
-fn region_loop_exit_nested_budget_returns_both_frontiers_to_parent() {
+fn region_loop_exit_nested_merges_returns_and_preserves_memory_events() {
     if !run_in_diagnostics_process(concat!(
         module_path!(),
-        "::region_loop_exit_nested_budget_returns_both_frontiers_to_parent"
+        "::region_loop_exit_nested_merges_returns_and_preserves_memory_events"
     )) {
         return;
     }
@@ -141,9 +131,9 @@ fn region_loop_exit_nested_budget_returns_both_frontiers_to_parent() {
     let [a, b, pick_a, pick_b, ignored, wrote] = [1881, 1882, 1883, 1884, 1885, 1887].map(test_name);
     for depth in [3, 4] {
         let mut shared = empty_shared_state();
-        let loop_code = budget_segment_program(a, b, pick_a, pick_b);
+        let loop_code = early_return_program(a, b, pick_a, pick_b);
         let memory = crate::memory::Memory::new();
-        let loop_fn = shared.symtab.intern("znested_budget_segment_loop");
+        let loop_fn = shared.symtab.intern("znested_early_return_loop");
         let vector_ty: &'static Ty<Name> = Box::leak(Box::new(Ty::FixedVector(2, Box::new(Ty::Bool))));
         let inputs = (0..depth - 1).map(|index| test_name(1890 + index as u32)).collect::<Vec<_>>();
         let args = [a, b].into_iter().map(Exp::Id).chain(inputs.iter().copied().map(Exp::Id)).collect::<Vec<_>>();
@@ -159,7 +149,7 @@ fn region_loop_exit_nested_budget_returns_both_frontiers_to_parent() {
                 Instr::Goto(0),
             ];
             if index == 0 {
-                // 父层已做 RAM 写入，本循环层只有读取，仍然可以分段。
+                // 父层写入 RAM，内层逐轮读取。
                 code.extend([
                     Instr::Decl(wrote, Ty::Bool, info()),
                     Instr::PrimopVariadic(
@@ -202,7 +192,7 @@ fn region_loop_exit_nested_budget_returns_both_frontiers_to_parent() {
         let mut inner = loop_fn;
         for (index, &input) in inputs.iter().enumerate().skip(1).rev() {
             let name = shared.symtab.intern(
-                ["znested_budget_segment_root", "znested_budget_segment_first", "znested_budget_segment_second"][index],
+                ["znested_early_return_root", "znested_early_return_first", "znested_early_return_second"][index],
             );
             let code = wrapper(inner, Exp::Id(input), index, false);
             shared.functions.insert(name, (params.clone(), &Ty::I128, Box::leak(code.into_boxed_slice())));
@@ -217,7 +207,6 @@ fn region_loop_exit_nested_budget_returns_both_frontiers_to_parent() {
                 &shared,
                 4 + inputs.len(),
                 limits,
-                Some(44),
                 memory.clone(),
                 |frame, solver| {
                     crate::memory::install_seq_memory(frame.memory_mut(), 64, solver, false);
@@ -252,23 +241,10 @@ fn region_loop_exit_nested_budget_returns_both_frontiers_to_parent() {
             stats::merge_diagnostics::configure("summary").unwrap();
             let merged = run(true, strategy, false);
             check_returns(&merged);
-            let count_segments = || {
-                let timing = stats::merge_timing::summary_for_test();
-                timing["outcomes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|row| row["outcome"] == "segmented")
-                    .map_or((0, 0), |row| {
-                        (row["root"]["count"].as_u64().unwrap(), row["inclusive"]["count"].as_u64().unwrap())
-                    })
-            };
-            let (root, all) = count_segments();
-            assert_eq!((root, all), (0, 1), "{depth} 层 {strategy:?} 的根级与包含内层的分段数");
             assert_eq!(
                 merged.len(),
                 1,
-                "{depth} 层 {strategy:?}：父层必须继续汇合退出与继续片段，实际 {}",
+                "{depth} 层 {strategy:?}：父层必须汇合各轮真实出口，实际 {}",
                 stats::merge_timing::summary_for_test()["outcomes"],
             );
             assert!(merged[0]
@@ -279,8 +255,6 @@ fn region_loop_exit_nested_budget_returns_both_frontiers_to_parent() {
             let replayed = run(true, strategy, true);
             check_returns(&replayed);
             assert!(replayed.iter().flat_map(|path| &path.records).all(|record| record.function != TOP_LEVEL_LET));
-            let (root, all) = count_segments();
-            assert_eq!((root, all), (0, 2), "{depth} 层 {strategy:?} 外层拒绝后的根级与包含内层的分段数");
 
             let ancestor_guards = ((1u32 << inputs.len()) - 1) << 4;
             for (mask, expected) in
@@ -344,7 +318,6 @@ fn region_loop_exit_skips_shared_binding_tables() {
                 &shared,
                 16,
                 ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
-                10_000,
                 crate::memory::Memory::new(),
                 |frame| {
                     let values = (0..16)
@@ -418,7 +391,7 @@ fn region_loop_exit_keeps_original_members_until_exact_partition() {
             let mut limits = ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true);
             limits.merge_strategy = strategy;
             limits.merge_concrete_values = false;
-            segment_paths(program.clone(), &shared, 3, limits, 10_000, crate::memory::Memory::new(), |frame| {
+            segment_paths(program.clone(), &shared, 3, limits, crate::memory::Memory::new(), |frame| {
                 let inputs = (0..3)
                     .map(|i| match &frame.vars()[&test_name(900 + i)] {
                         UVal::Init(value) => value.clone(),

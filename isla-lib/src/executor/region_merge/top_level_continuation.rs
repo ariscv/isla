@@ -165,9 +165,6 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     let mode = policy(frame, state, info);
     if mode != MergeMode::Adaptive
         || state.pc_limit.is_some()
-        || state.region_step_budget().is_some()
-        || crate::config::RegionOptions::current().merge_depth_limit().is_some()
-        || limits.max_region_fragments.is_some()
         || stop.is_some()
         || !shared.probes.is_empty()
         || !shared.probe_functions.is_empty()
@@ -187,7 +184,7 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     let mut arms = original.clone();
     frame.region_arrivals = original;
     let tx = solver.start_transaction();
-    let mut base = prepare_region_base(&candidate, &region, 1, MergeMode::Adaptive, state, info);
+    let mut base = prepare_region_base(&candidate, &region, 1, MergeMode::Adaptive, info);
     for arm in &mut arms {
         arm.region_execution = base.region_execution.clone();
         arm.speculation_mode = base.speculation_mode;

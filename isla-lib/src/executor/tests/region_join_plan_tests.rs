@@ -63,7 +63,7 @@ fn check_arrival_permutations(shape: ValueShape, strategy: crate::config::MergeS
     limits.merge_concrete_values = strings;
     limits.merge_strategy = strategy;
     let state = TaskState::new().with_execution_limits(limits);
-    let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, &state, info());
+    let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, info());
     let context = Context::new(Config::new());
     for count in (if strings { 5 } else { 3 })..=5 {
         let mut order: Vec<_> = (0..count).collect();
@@ -219,7 +219,7 @@ impl<'ctx> PlanCase<'ctx> {
         let mut limits = ExecutionLimits::default().with_path_merging(true);
         limits.merge_concrete_values = false;
         let state = TaskState::new().with_execution_limits(limits);
-        let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, &state, info());
+        let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, info());
         let mut solver = Solver::new(ctx);
         let selector = solver.declare_const(smtlib::Ty::BitVec(64), info());
         let input = solver.declare_const(smtlib::Ty::BitVec(64), info());
@@ -555,7 +555,7 @@ fn region_exit_fold_drops_locals_across_successive_folds() {
         local_variables: Default::default(),
     });
     let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
-    let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, &state, info());
+    let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, info());
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
     let select = solver.declare_const(smtlib::Ty::BitVec(64), info());
@@ -610,7 +610,7 @@ fn region_exit_fold_keeps_missing_guarded_check_before_end() {
         local_variables: Default::default(),
     });
     let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
-    let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, &state, info());
+    let base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, info());
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
     let choice = solver.declare_const(smtlib::Ty::Bool, info());
@@ -645,7 +645,7 @@ fn fold_guard_factor_bounds_value_and_keeps_full_reachability() {
         local_variables: Default::default(),
     });
     let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
-    let mut base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, &state, info());
+    let mut base = prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, info());
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);

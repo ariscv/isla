@@ -403,7 +403,6 @@ pub(super) fn append_loop_exit<'ir, B: BV>(
                 symtab,
                 RejectionStage::FinalDelivery,
             );
-            charge_fragment_growth(&next, 1)?;
             exits.extend([previous, next]);
             *history_ids = None;
             Ok(())
@@ -429,18 +428,6 @@ fn is_join_rejection(reason: SpeculativeRejectReason) -> bool {
             | SpeculativeRejectReason::DepthMismatch
             | SpeculativeRejectReason::SamplingState
     )
-}
-
-/// 所有区域内片段拆分共用同一个配额；缺省不设上限。
-pub(super) fn charge_fragment_growth<B: BV>(frame: &LocalFrame<B>, additional: usize) -> Result<(), ExecError> {
-    if let Some(remaining) =
-        frame.region_execution.as_ref().and_then(|execution| execution.additional_fragments.as_ref())
-    {
-        if remaining.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(additional)).is_err() {
-            return Err(reject(frame, SpeculativeRejectReason::FragmentLimit));
-        }
-    }
-    Ok(())
 }
 
 /// 所有成员先形成纯计划，再发布已批准的汇合。
@@ -484,9 +471,6 @@ pub(super) fn finish_arrivals<'ir, B: BV>(
         .collect();
     let plan =
         join_groups::JoinPlan::prepare(arrivals, condition, keep_separate, base, region, state, shared, solver, info)?;
-    if let Some(groups) = plan.separate_groups() {
-        charge_fragment_growth(base, groups - 1)?;
-    }
     match plan.construct(base, region, state, shared, solver, info)? {
         join_groups::Joined::Complete { arms, pair } => {
             finish_prepared_region(record_id, condition, region, base, arms, frame, state, shared, solver, info, pair)

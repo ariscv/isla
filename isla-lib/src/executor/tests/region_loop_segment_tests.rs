@@ -1,4 +1,4 @@
-//! 有限逐项搜索带提前返回：切段必须保存全部输入/结果关系及完整状态。
+//! 验证有限循环提前退出的输入、返回值与状态。
 use super::*;
 
 pub(super) fn segment_paths(
@@ -6,20 +6,10 @@ pub(super) fn segment_paths(
     shared: &SharedState<'static, B64>,
     inputs: usize,
     limits: ExecutionLimits,
-    budget: usize,
     memory: crate::memory::Memory<B64>,
     configure: impl FnOnce(&mut LocalFrame<'static, B64>),
 ) -> Vec<Path> {
-    segment_paths_with_solver(
-        instrs,
-        shared,
-        inputs,
-        limits,
-        Some(budget),
-        memory,
-        |frame, _| configure(frame),
-        |_, _| {},
-    )
+    segment_paths_with_solver(instrs, shared, inputs, limits, memory, |frame, _| configure(frame), |_, _| {})
 }
 
 pub(super) fn segment_paths_with_solver(
@@ -27,7 +17,6 @@ pub(super) fn segment_paths_with_solver(
     shared: &SharedState<'static, B64>,
     inputs: usize,
     limits: ExecutionLimits,
-    budget: Option<usize>,
     memory: crate::memory::Memory<B64>,
     configure: impl FnOnce(&mut LocalFrame<'static, B64>, &mut Solver<B64>),
     observe: impl Fn(&LocalFrame<'static, B64>, &mut Path) + Sync + 'static,
@@ -47,10 +36,6 @@ pub(super) fn segment_paths_with_solver(
     }
     configure(&mut frame, &mut solver);
     let state = TaskState::new().with_execution_limits(limits);
-    let state = match budget {
-        Some(budget) => state.with_region_step_budget(budget),
-        None => state,
-    };
     let output = Mutex::new(Vec::new());
     start_single(
         frame.task_with_checkpoint(TaskId::fresh(), &state, checkpoint(&mut solver)),
@@ -135,20 +120,13 @@ pub(super) fn scan_program(
     }
     code
 }
-fn scan_paths(
-    shared: &SharedState<'static, B64>,
-    n: usize,
-    budget: usize,
-    merge: bool,
-    reg: Option<Name>,
-) -> Vec<Path> {
-    scan_paths_with_limits(shared, n, budget, reg, ExecutionLimits::default().with_path_merging(merge))
+fn scan_paths(shared: &SharedState<'static, B64>, n: usize, merge: bool, reg: Option<Name>) -> Vec<Path> {
+    scan_paths_with_limits(shared, n, reg, ExecutionLimits::default().with_path_merging(merge))
 }
 
 pub(super) fn scan_paths_with_limits(
     shared: &SharedState<'static, B64>,
     n: usize,
-    budget: usize,
     reg: Option<Name>,
     limits: ExecutionLimits,
 ) -> Vec<Path> {
@@ -160,7 +138,6 @@ pub(super) fn scan_paths_with_limits(
         shared,
         n,
         limits.with_region_loop_analysis(true),
-        budget,
         crate::memory::Memory::new(),
         |frame| {
             let values = (0..n)
@@ -319,7 +296,6 @@ fn loop_can_skip_the_update_and_still_exit_normally() {
             &shared,
             2,
             limits,
-            Some(100),
             crate::memory::Memory::new(),
             |frame, solver| {
                 for (index, slot) in [initial, limit].into_iter().enumerate() {
@@ -345,23 +321,18 @@ fn finite_controls_match_unfolding_through_aliases_and_register_selection() {
     if !run_with_loop_diagnostics(
         concat!(module_path!(), "::finite_controls_match_unfolding_through_aliases_and_register_selection"),
         |rows| {
-            assert!(
-                rows.iter().any(|row| row["kind"] == "loop_control_partition"
-                    && row["pc"] == 8
-                    && row["values"]
-                        .as_array()
-                        .is_some_and(|values| values.len() == 2
-                            && values.iter().all(|v| v.as_str().unwrap().starts_with("Bits(")))),
-                "必须按有限寄存器组下标实际拆片"
-            );
-            assert!(
-                rows.iter().any(|row| row["kind"] == "loop_control_partition"
-                    && row["pc"] == 8
-                    && row["values"].as_array().is_some_and(|values| values
-                        .iter()
-                        .map(|value| value.as_str().unwrap())
-                        .eq(["I128(2)", "I128(3)", "I128(4)"]))),
-                "必须将入口组合实际归为二、三、四轮"
+            let partitions: Vec<_> = rows
+                .iter()
+                .filter(|row| row["kind"] == "loop_control_partition" && row["pc"] == 8)
+                .map(|row| &row["values"])
+                .collect();
+            assert_eq!(
+                partitions,
+                [
+                    &serde_json::json!(["Bits(B64 { len: 1, bits: 0 })", "Bits(B64 { len: 1, bits: 1 })"]),
+                    &serde_json::json!(["Vector([I64(5), I64(0)])", "Vector([I64(5), I64(2)])"]),
+                    &serde_json::json!(["Vector([I64(7), I64(0)])", "Vector([I64(7), I64(2)])"]),
+                ]
             );
         },
     ) {
@@ -411,7 +382,6 @@ fn finite_controls_match_unfolding_through_aliases_and_register_selection() {
             &shared,
             2,
             limits,
-            Some(100),
             crate::memory::Memory::new(),
             |frame, solver| {
                 use smtlib::Exp::*;
@@ -542,7 +512,6 @@ fn scalar_produced_loop_and_strided_recursion_match_unfolding() {
             &shared,
             1,
             limits,
-            None,
             crate::memory::Memory::new(),
             |frame, solver| {
                 use smtlib::Exp::*;
@@ -577,20 +546,16 @@ fn loop_segment_sixty_four_rounds_keep_first_match_and_reduce_paths() {
 fn loop_segment_sixty_four_rounds_keep_first_match_and_reduce_paths_body() {
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
-    let off = scan_paths(&shared, 64, 128, false, None);
+    let off = scan_paths(&shared, 64, false, None);
     assert_eq!(off.len(), 65);
     shared.execution_stats.reset();
     stats::merge_diagnostics::configure("summary").unwrap();
-    let on = scan_paths(&shared, 64, 128, true, None);
+    let on = scan_paths(&shared, 64, true, None);
     equivalent_scalar_paths(&off, &on, 64);
-    assert_eq!(on.len(), 1, "64 轮首个命中扫描分段后的路径数");
+    assert_eq!(on.len(), 1, "64 轮首个命中扫描合并后的路径数");
     let stats = shared.execution_stats.merge_json();
     stats::merge_diagnostics::configure("off").unwrap();
-    assert_eq!(
-        stats["failure_reasons"]["SpeculativeRejectReason::StepBudget"].as_u64().unwrap_or(0),
-        0,
-        "已完成的段不能整体作废"
-    );
+    assert_eq!(stats["failures"], 0, "各轮均应正常完成区域合并");
 }
 #[test]
 fn loop_segment_multiple_real_ends_use_virtual_exit() {
@@ -613,7 +578,6 @@ fn loop_segment_multiple_real_ends_use_virtual_exit_body() {
             &shared,
             n,
             ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
-            128,
             crate::memory::Memory::new(),
             |frame| {
                 let values = (0..n)
@@ -630,7 +594,7 @@ fn loop_segment_multiple_real_ends_use_virtual_exit_body() {
     let off = run(false);
     let on = run(true);
     equivalent_scalar_paths(&off, &on, n);
-    assert_eq!(on.len(), 1, "多实出口经虚出口分段后的路径数");
+    assert_eq!(on.len(), 1, "多实出口经虚出口合并后的路径数");
     assert!(on.iter().any(|p| p.records.iter().any(|r| r.join == crate::ir::regions::RegionPoint::FunctionExit)));
 }
 
@@ -639,30 +603,21 @@ fn loop_segment_register_state_and_continue_guard_are_exact() {
     let mut shared = empty_shared_state();
     let reg = shared.symtab.intern("ziteration_state");
     shared.registers.insert(reg, Ty::I128);
-    let off = scan_paths(&shared, 8, 40, false, Some(reg));
+    let off = scan_paths(&shared, 8, false, Some(reg));
     let counts = [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat].map(|strategy| {
         let mut limits = ExecutionLimits::default().with_path_merging(true);
         limits.merge_strategy = strategy;
-        let on = scan_paths_with_limits(&shared, 8, 40, Some(reg), limits);
+        let on = scan_paths_with_limits(&shared, 8, Some(reg), limits);
         equivalent_scalar_paths(&off, &on, 8);
         equivalent_register_paths(&off, &on, 8);
         let mut counts: Vec<_> = on.iter().map(|path| path.records.len()).collect();
         counts.sort_unstable();
         counts
     });
-    assert_eq!(counts[0], counts[1], "有限预算下，两组织者必须留下相同数量的前沿和记录");
+    assert_eq!(counts[0], counts[1], "两种区域组织方式应保留相同数量的前沿和记录");
 }
 #[test]
-fn loop_segment_zero_budget_keeps_ordinary_fallback() {
-    let shared = empty_shared_state();
-    let off = scan_paths(&shared, 4, 0, false, None);
-    let on = scan_paths(&shared, 4, 0, true, None);
-    equivalent_scalar_paths(&off, &on, 4);
-    assert!(on.iter().all(|p| p.records.is_empty()));
-}
-
-#[test]
-fn loop_segment_read_only_register_guard_survives_continue() {
+fn loop_early_return_keeps_read_only_register_guard() {
     let mut shared = empty_shared_state();
     let reg = shared.symtab.intern("zguarded_input");
     shared.registers.insert(reg, Ty::Bool);
@@ -679,7 +634,6 @@ fn loop_segment_read_only_register_guard_survives_continue() {
             &shared,
             n + 1,
             ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
-            40,
             crate::memory::Memory::new(),
             |frame| {
                 let values = (0..n)
@@ -699,14 +653,12 @@ fn loop_segment_read_only_register_guard_survives_continue() {
     let on = run(true);
     equivalent_paths(&off, &on, n + 1, true);
     equivalent_register_paths(&off, &on, n + 1);
-    assert!(
-        on.iter().any(|p| p.records.iter().any(|r| r.join == crate::ir::regions::RegionPoint::Instruction(3))),
-        "必须真实经过继续前沿"
-    );
+    assert_eq!(on.len(), 1);
+    assert_eq!(on[0].records.last().unwrap().join, crate::ir::regions::RegionPoint::Instruction(11));
 }
 
 #[test]
-fn loop_segment_failed_exit_merge_does_not_submit_a_continuation() {
+fn loop_incompatible_exits_preserve_disjoint_guards() {
     let shared = empty_shared_state();
     let n = 16;
     let counter = test_name(1800);
@@ -728,7 +680,6 @@ fn loop_segment_failed_exit_merge_does_not_submit_a_continuation() {
             &shared,
             n,
             ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
-            32,
             crate::memory::Memory::new(),
             |frame| {
                 let values = (0..n)
@@ -776,7 +727,7 @@ fn loop_segment_failed_exit_merge_does_not_submit_a_continuation() {
         for y in guards.iter().skip(i + 1) {
             assert!(
                 solver.check_sat_with(&And(Box::new(x.clone()), Box::new(y.clone())), info()).is_unsat().unwrap(),
-                "失败段不得泄漏重复继续任务"
+                "交付的路径守卫必须互斥"
             );
         }
     }
@@ -820,7 +771,6 @@ fn loop_segment_discards_dead_preexisting_locals_at_function_exit_body() {
             &shared,
             n,
             ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
-            128,
             crate::memory::Memory::new(),
             |frame| {
                 let values = (0..n)
@@ -849,9 +799,9 @@ fn loop_iteration_frontiers_finish_sixty_four_rounds_in_one_region() {
 
 fn loop_iteration_frontiers_finish_sixty_four_rounds_in_one_region_body() {
     let shared = empty_shared_state();
-    let off = scan_paths(&shared, 64, 128, false, None);
+    let off = scan_paths(&shared, 64, false, None);
     crate::executor::region_merge::FOLD_HISTORY_ID_VISITS.set(0);
-    let on = scan_paths(&shared, 64, 128, true, None);
+    let on = scan_paths(&shared, 64, true, None);
     equivalent_scalar_paths(&off, &on, 64);
     assert_eq!(on.len(), 1, "累计返回与继续前沿应逐轮收敛，完整函数只有一个合并状态");
     let records = &on[0].records;
@@ -888,8 +838,8 @@ fn loop_iteration_frontiers_keep_guards_after_each_round() {
 fn loop_iteration_frontiers_keep_guards_after_each_round_body() {
     crate::config::RegionOptions { prefix_compact: true, ..Default::default() }.configure();
     let shared = empty_shared_state();
-    let run = |n| scan_paths(&shared, n, 128, true, None);
-    let off = scan_paths(&shared, 16, 128, false, None);
+    let run = |n| scan_paths(&shared, n, true, None);
+    let off = scan_paths(&shared, 16, false, None);
     let four = run(4);
     let sixteen = run(16);
     assert_eq!(four.len(), 1);
@@ -962,7 +912,6 @@ fn check_loop_history_behind_shared_prefix() {
             &shared,
             n,
             ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
-            128,
             crate::memory::Memory::new(),
             |frame| {
                 let values = (0..n)
@@ -1031,7 +980,6 @@ fn loop_iteration_frontiers_nested_call_preserves_complete_relation_body() {
             &shared,
             n + 1,
             ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
-            128,
             crate::memory::Memory::new(),
             |frame| {
                 let values = (0..n)
@@ -1047,11 +995,11 @@ fn loop_iteration_frontiers_nested_call_preserves_complete_relation_body() {
     let off = run(false);
     let on = run(true);
     equivalent_scalar_paths(&off, &on, n + 1);
-    assert_eq!(on.len(), 1, "子循环必须收敛后交还调用者，不能耗尽父区域总预算");
+    assert_eq!(on.len(), 1, "子循环在真实出口汇合后交回调用者");
 }
 
 #[test]
-fn loop_iteration_frontiers_concrete_tail_keeps_iteration_budget() {
+fn loop_iteration_frontiers_merge_concrete_tail() {
     let shared = empty_shared_state();
     let n = 64;
     let counter = test_name(1800);
@@ -1063,7 +1011,6 @@ fn loop_iteration_frontiers_concrete_tail_keeps_iteration_budget() {
             &shared,
             1,
             ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
-            128,
             crate::memory::Memory::new(),
             |frame| {
                 let UVal::Init(value) = frame.vars()[&test_name(900)].clone() else { unreachable!() };
@@ -1076,5 +1023,5 @@ fn loop_iteration_frontiers_concrete_tail_keeps_iteration_budget() {
     let off = run(false);
     let on = run(true);
     equivalent_scalar_paths(&off, &on, 1);
-    assert_eq!(on.len(), 1, "没有新符号分叉的后续轮次仍应按迭代预算收敛");
+    assert_eq!(on.len(), 1, "没有新符号分叉的后续轮次仍应到达共同出口");
 }

@@ -130,7 +130,6 @@ struct Progress {
     back_edges: Vec<Value>,
     initial: Option<Value>,
     call_instance: Option<usize>,
-    exhausted: Option<Value>,
     probe: Option<RoundProbe>,
 }
 pub(crate) struct AttemptGuard {
@@ -166,7 +165,6 @@ impl AttemptGuard {
                     back_edges: Vec::new(),
                     initial: None,
                     call_instance: None,
-                    exhausted: None,
                     probe: crate::smt::probe_query_timings_enabled().then(|| {
                         static NEXT_PROBE: AtomicUsize = AtomicUsize::new(1);
                         RoundProbe {
@@ -221,7 +219,7 @@ impl Drop for AttemptGuard {
                     );
                     crate::log::json_detail(
                         "",
-                        || json!({"kind":"region_progress","origin":p.origin,"outcome":p.outcome,"counts":p.counts,"work_seconds":p.work,"query_footprint":p.footprint,"sites":p.sites,"query_phases":p.phases,"branch_results":p.branches,"back_edges":p.back_edges,"initial":p.initial,"call_instance":p.call_instance,"exhausted":p.exhausted,"note":"每个根尝试；真实Z3查询不含模型求值；步数含嵌套区域；回边仅记录实际执行前的无条件后跳"}),
+                        || json!({"kind":"region_progress","origin":p.origin,"outcome":p.outcome,"counts":p.counts,"work_seconds":p.work,"query_footprint":p.footprint,"sites":p.sites,"query_phases":p.phases,"branch_results":p.branches,"back_edges":p.back_edges,"initial":p.initial,"call_instance":p.call_instance,"note":"每个根尝试；真实Z3查询不含模型求值；步数含嵌套区域；回边仅记录实际执行前的无条件后跳"}),
                     );
                 }
             }
@@ -290,12 +288,6 @@ pub(crate) fn step<B: BV>(frame: &LocalFrame<B>, symtab: &Symtab, solver: &crate
             }
         }
     });
-}
-pub(crate) fn exhausted<B: BV>(frame: &LocalFrame<B>, symtab: &Symtab) {
-    if !enabled() {
-        return;
-    }
-    ROOT.with(|r|if let Some(p)=r.borrow_mut().as_mut(){p.exhausted=Some(json!({"function":crate::zencode::decode(symtab.to_str(frame.function_name)),"pc":frame.pc,"integers":integers(frame,symtab)}));});
 }
 pub(crate) fn smt(operation: SmtOperation, wall: Duration) {
     if !enabled() || matches!(operation, SmtOperation::ModelEval) {

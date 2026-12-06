@@ -417,9 +417,6 @@ pub(in crate::executor::region_merge) fn try_join<'ir, 'task, B: BV, S: ForkSink
     }
     let Some(join) = scan.find_join(&scan_origin, first, dest) else { return Ok(None) };
     if same_producer {
-        if charge_fragment_growth(base, arms.iter().map(Vec::len).sum::<usize>() - 1).is_err() {
-            return Ok(None);
-        }
         frame.region_arrivals = arms
             .iter()
             .flatten()

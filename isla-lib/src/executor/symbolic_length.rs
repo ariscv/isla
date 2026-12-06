@@ -180,7 +180,6 @@ pub(super) fn retry_symbolic_length<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B
                 ));
             }
             let parent = frame.region_arm.expect("区域内的值拆分必须有逻辑臂");
-            super::region_engine::charge_fragment_growth(frame, choices.len().saturating_sub(1))?;
             assert!(frame.region_arrivals.is_empty());
             frame.region_arrivals = choices
                 .into_iter()
@@ -995,7 +994,7 @@ pub(super) fn fork_retry_operand<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
         if selected && other {
             if super::region_engine::prefix_resume::active(frame) {
                 cache_retry_operand(frame, operands);
-                super::region_engine::prefix_resume::split_operand([equal, remainder], frame, solver)?;
+                super::region_engine::prefix_resume::split_operand([equal, remainder], frame, solver);
                 return Ok(true);
             }
             if !crate::config::RegionOptions::current().partial_commit_retry_operand {
@@ -1006,7 +1005,7 @@ pub(super) fn fork_retry_operand<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
                 ));
             }
             cache_retry_operand(frame, operands);
-            super::region_merge::separate_nested_retry(operand, [equal, remainder], frame, task_state, shared, solver)?;
+            super::region_merge::separate_nested_retry(operand, [equal, remainder], frame, task_state, shared, solver);
             return Ok(true);
         }
         if !selected && !other {

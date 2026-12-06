@@ -1,25 +1,18 @@
 //! A 独占主求解器。领取者只提交从入口重放所得的 B 臂数据。
 use super::*;
-use crate::executor::arm_cost::{ArmCost, ArmCpu};
 use crate::executor::region_arm::{
     self, ArmJob, ArmPath, Delivery, ErrorLeaf, JoinCell, QueuedArm, RegionId, RemoteArrival, Scheduler, ThreadSlot,
 };
 use crate::smt::{ArmReplay, ArmSuffixEvent, SymRemap};
 
 pub(super) use region_arm::ArmCell;
-pub(super) struct Entry<'a, B> {
-    pub cost: Option<Arc<ArmCost>>,
-    pub remote: Option<(Option<ThreadSlot<'a>>, Checkpoint<B>)>,
-}
-
 pub(super) fn entry<'a, 'ir: 'a, 'task, B: BV>(
     sink: &'a (impl ForkSink<'ir, 'task, B> + ?Sized),
     frame: &LocalFrame<'ir, B>,
     state: &TaskState<B>,
     region: &Region,
-    shared: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
-) -> Option<Entry<'a, B>> {
+) -> Option<(Option<ThreadSlot<'a>>, Checkpoint<B>)> {
     let limits = state.execution_limits.as_ref()?;
     if !limits.can_schedule_region_arm()
         || !region_arm::transferable_entry(frame)
@@ -28,48 +21,22 @@ pub(super) fn entry<'a, 'ir: 'a, 'task, B: BV>(
             && (solver.current_logical_arm().is_none() || solver.current_logical_arm() != frame.region_arm))
         || region.has_back_edge
         || state.reverse_region_ready
-        || state.region_step_budget().is_some()
     {
         return None;
     }
     let scheduler = sink.arm_scheduler()?;
-    let minimum = limits.parallel.min_arm_instructions;
-    let mut estimated = region.nodes.len();
-    if estimated < minimum
-        && !region.nodes.iter().any(|pc| {
-            if let Instr::Call(_, _, name, ..) = &frame.instrs[*pc] {
-                if let Some((_, _, body)) = shared.functions.get(name) {
-                    estimated = estimated.saturating_add(body.len());
-                }
-            }
-            estimated >= minimum
-        })
-    {
-        return None;
-    }
-    let percent = limits.parallel.arm_cost_ratio_percent;
-    let cost = (percent != 0).then(|| state.arm_costs.site(frame.function_name, region.branch_pc));
-    if cost.as_ref().is_some_and(|cost| !cost.admits(percent)) {
-        return Some(Entry { cost, remote: None });
-    }
-    let dispatch = cost.as_ref().map(|_| ArmCpu::start());
     let slot = scheduler.threads.reserve();
     if slot.is_none() && !scheduler.queue.has_helper() {
         region_arm::observe(state, "no_slot").expect("名额观察点不可失败");
-        return Some(Entry { cost, remote: None });
+        return None;
     }
-    let checkpoint = region_arm::capture_arm_entry_checkpoint(solver);
-    if let (Some(cost), Some(timer)) = (&cost, dispatch) {
-        ArmCost::sample(&cost.dispatch, timer.elapsed());
-    }
-    Some(Entry { cost, remote: Some((slot, checkpoint)) })
+    Some((slot, region_arm::capture_arm_entry_checkpoint(solver)))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_b<'ir, B: BV>(
     job: ArmJob<'ir, B>,
     replay: &mut ArmReplay<B>,
-    startup: Duration,
     tid: usize,
     cancelled: Arc<AtomicBool>,
     scheduler: Option<Scheduler<'_, 'ir, B>>,
@@ -81,13 +48,12 @@ fn run_b<'ir, B: BV>(
     if state.stopping() {
         return Err(ExecError::ProgramStopped);
     }
-    let ArmJob { slice, cost, checkpoint, options, mut base, pc, guard, task, mut fraction, timeout, info } = job;
+    let ArmJob { slice, checkpoint, options, mut base, pc, guard, task, mut fraction, timeout, info } = job;
     let memory_task = stats::memory_stats::enabled().then(|| stats::memory_stats::begin_task(task.as_usize()));
     let _ = &memory_task;
     base.path_timing.start_active();
     assert_eq!(replay.options(), options);
     region_arm::observe(state, "context")?;
-    let setup = cost.as_ref().map(|_| ArmCpu::start());
     let prefix = Arc::clone(checkpoint.path_cache_parts().2);
     let entry_address = Arc::as_ptr(&prefix);
     let (solver, visited) = replay.restore(checkpoint);
@@ -98,8 +64,6 @@ fn run_b<'ir, B: BV>(
             serde_json::json!({"kind":"loop_slice_replay","index":index,"events":visited,"prefix":format!("{entry_address:p}"),"solver_bytes":memory.bytes,"models":memory.model_caches})
         );
     }
-    let setup = setup.map_or(Duration::ZERO, |timer| timer.elapsed());
-    let body = cost.as_ref().map(|_| ArmCpu::start());
     #[cfg(test)]
     if let Some(hook) = &state.arm_test_hook {
         hook(&format!("replayed/{visited}"))?;
@@ -244,20 +208,14 @@ fn run_b<'ir, B: BV>(
             deferred: solver.take_arm_assertions(),
             frames,
             timing,
+            calls: None,
+            control_entry: if slice.is_some() { base.control_observation.clone() } else { None },
         }))
     };
     let deferred = slice.map_or_else(|| solver.defer_region_checks(), |(_, deferred)| deferred);
     let result = if deferred { solver.with_deferred_region_queries(run) } else { run(solver) };
-    let body = body.map(|timer| timer.elapsed());
-    let teardown = cost.as_ref().map(|_| ArmCpu::start());
     solver.rollback_transaction(root);
     replay.finish();
-    if let (Some(cost), Some(teardown)) = (cost, teardown) {
-        ArmCost::sample(&cost.restore, startup + setup + teardown.elapsed());
-        if matches!(&result, Ok(Some(_))) {
-            ArmCost::sample(&cost.body, body.unwrap());
-        }
-    }
     if program_control::interrupted() {
         Err(ExecError::ProgramStopped)
     } else {
@@ -379,7 +337,6 @@ impl<B: BV> Drop for CancelOnDrop<'_, '_, B> {
 pub(in crate::executor) fn execute_job<'ir, B: BV>(
     work: QueuedArm<'ir, B>,
     replay: &mut ArmReplay<B>,
-    startup: Duration,
     tid: usize,
     scheduler: Option<Scheduler<'_, 'ir, B>>,
     state: &TaskState<B>,
@@ -416,7 +373,13 @@ pub(in crate::executor) fn execute_job<'ir, B: BV>(
         if let Some((index, _)) = slice {
             loop_control::observe_slice("claim", index, tid, state)?;
         }
-        let packet = run_b(job, replay, startup, tid, cell.cancelled.clone(), scheduler, stop, state, shared)?;
+        let (result, calls) = stats::loop_observations::capture_calls(|| {
+            run_b(job, replay, tid, cell.cancelled.clone(), scheduler, stop, state, shared)
+        });
+        let mut packet = result?;
+        if let Some(packet) = &mut packet {
+            packet.calls = calls;
+        }
         if let Some((index, _)) = slice {
             loop_control::observe_slice("ready", index, tid, state)?;
         }
@@ -499,11 +462,9 @@ pub(super) fn with_slice_workers<'ir, B: BV, T, K>(
                 if let Some(work) = scheduler.threads.enqueue_reserved(work, &mut slot) {
                     // 定向测试直接提供名额，生产队列由既有线程池领取。
                     scope.spawn(move || {
-                        let startup = work.job.cost.as_ref().map(|_| ArmCpu::start());
                         let ctx = arm_context(work.job.options);
                         let mut replay = ArmReplay::new(&ctx);
-                        let startup = startup.map_or(Duration::ZERO, |timer| timer.elapsed());
-                        execute_job(work, &mut replay, startup, slot.tid, Some(scheduler), state, stop, shared);
+                        execute_job(work, &mut replay, slot.tid, Some(scheduler), state, stop, shared);
                         drop(slot);
                     });
                 }
@@ -543,27 +504,11 @@ pub(super) fn receive_slice<'ir, 'task, B: BV>(
         return Ok(Received::Retry);
     };
     let initial = frame.local_state.clone();
-    let cost =
-        state.execution_limits.as_ref().filter(|limits| limits.parallel.arm_cost_ratio_percent != 0).map(|_| {
-            state.arm_costs.site(frame.function_name, frame.region_execution.as_ref().unwrap().region.branch_pc)
-        });
     if diagnostics::detail_enabled() {
         loop_control::observe_slice("join", entry.singleton_index(), tid, state)?;
     }
-    let result = receive(
-        cell,
-        &initial,
-        &[],
-        frame,
-        state,
-        solver,
-        sink,
-        tid,
-        stop,
-        shared,
-        cost.as_deref(),
-        Some(entry.singleton_index()),
-    )?;
+    let result =
+        receive(cell, &initial, &[], frame, state, solver, sink, tid, stop, shared, Some(entry.singleton_index()))?;
     if !matches!(result, Received::Retry) {
         loop_control::observe_slice("import", entry.singleton_index(), tid, state).expect("成功导入后的观察点不可失败");
     }
@@ -581,7 +526,6 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     tid: usize,
     stop: Option<&'task StopConditions>,
     shared: &SharedState<'ir, B>,
-    cost: Option<&ArmCost>,
     slice: Option<usize>,
 ) -> Result<Received<'ir, B>, ExecError> {
     #[cfg(test)]
@@ -607,19 +551,9 @@ pub(super) fn receive<'ir, 'task, B: BV>(
             cell,
             |work| {
                 region_arm::observe(state, "helping").expect("帮助执行观察点不可失败");
-                let helper = state
-                    .execution_limits
-                    .as_ref()
-                    .filter(|limits| limits.parallel.arm_cost_ratio_percent != 0)
-                    .map(|_| ArmCpu::start());
-                let startup = (context.get().is_none() && work.job.cost.is_some()).then(ArmCpu::start);
                 let context = context.get_or_init(|| arm_context(work.job.options));
                 let replay = replay.get_or_insert_with(|| ArmReplay::new(context));
-                let startup = startup.map_or(Duration::ZERO, |timer| timer.elapsed());
-                execute_job(work, replay, startup, tid, Some(scheduler), state, stop, shared);
-                if let Some(helper) = helper {
-                    helper.finish_help();
-                }
+                execute_job(work, replay, tid, Some(scheduler), state, stop, shared);
             },
             state,
         );
@@ -648,7 +582,6 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     for leaf in &packet.errors {
         base.memory.assert_symbolic_layout_matches(&leaf.frame.memory);
     }
-    let import = cost.map(|_| ArmCpu::start());
     let remap =
         region_arm::reserve_arm_symbols(solver, packet.region.clone(), packet.arm.clone(), packet.symbols.clone());
     let identity = SymRemap::default();
@@ -656,9 +589,18 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     let owner = solver.new_logical_arm(parent);
     // 源检查点与主事件都存活到重命名结束，缓存中的地址只用于本包内的身份比较。
     let mut mapped_events = HashMap::new();
+    let control_entry = packet.control_entry.take();
+    let mut control_nodes = HashMap::new();
+    let rebase_slice = |observation: &mut Option<crate::executor::control_observation::ControlObservation>,
+                        control_nodes: &mut HashMap<usize, usize>| {
+        if let Some(entry) = &control_entry {
+            let local = base.control_observation.as_ref().expect("循环片接收方必须继承控制观测");
+            observation.as_mut().expect("循环片交付必须保留控制观测").rebase_slice(entry, local, control_nodes);
+        }
+    };
     for leaf in &packet.errors {
         region_arm::observe(state, "imported_error").expect("错误叶观察点不可失败");
-        sink.submit_consumer_error(import_error(
+        let mut task = import_error(
             leaf,
             &mut mapped_events,
             owner,
@@ -667,10 +609,15 @@ pub(super) fn receive<'ir, 'task, B: BV>(
             state,
             stop,
             solver,
-        ));
+        );
+        rebase_slice(&mut task.frame.control_observation, &mut control_nodes);
+        sink.submit_consumer_error(task);
     }
     phase("errors");
     packet.remap_symbols(remap.as_ref(), base.region_merge_records.len(), &mapped_events);
+    for frame in &mut packet.frames {
+        rebase_slice(&mut frame.control_observation, &mut control_nodes);
+    }
     if let Some(index) = slice.filter(|_| diagnostics::detail_enabled()) {
         let mut seen = HashSet::new();
         let source_bytes: usize = packet.errors.iter().map(|leaf| leaf.checkpoint.estimated_bytes(&mut seen)).sum();
@@ -689,11 +636,11 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     phase("assertions");
     let mapped = solver.import_slice_suffix(owner, packet.suffix);
     phase("events");
+    if let Some(calls) = packet.calls {
+        calls.publish();
+    }
     if packet.dead {
         solver.discard_logical_arm_effects(owner);
-        if let (Some(cost), Some(timer)) = (cost, import) {
-            ArmCost::sample(&cost.import, timer.elapsed());
-        }
         region_arm::observe(state, "imported")?;
         return Ok(Received::Dead);
     }
@@ -706,9 +653,6 @@ pub(super) fn receive<'ir, 'task, B: BV>(
         frame.region_arm = Some(arm);
         frame.path_timing = base.path_timing.clone();
         promote_initials(base, frame, solver);
-    }
-    if let (Some(cost), Some(timer)) = (cost, import) {
-        ArmCost::sample(&cost.import, timer.elapsed());
     }
     region_arm::observe(state, "imported")?;
     Ok(Received::Arrived(packet.frames))

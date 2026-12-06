@@ -102,13 +102,6 @@ fn region_four_way_top_merge_survives_incompatible_inner_joins_deferred() {
     check_symmetric_top_merge(ExecutionLimits::default().with_path_merging(true));
 }
 
-#[test]
-fn region_four_way_top_merge_honors_explicit_fragment_limit() {
-    let mut limits = ExecutionLimits::default().with_path_merging(true);
-    limits.max_region_fragments = Some(1);
-    check_symmetric_top_merge(limits);
-}
-
 pub(super) fn check_symmetric_top_merge(mut limits: ExecutionLimits) {
     // 让内层活跃字符串阻止局部合并，检查外层可以继续合并。
     limits.merge_concrete_values = false;
@@ -163,20 +156,9 @@ pub(super) fn check_symmetric_top_merge(mut limits: ExecutionLimits) {
     }
     program.push(Instr::End);
     let plain = paths(program.clone(), &shared, 3, false);
-    let limited = limits.max_region_fragments == Some(1);
     let merged = paths_with_state(program, &shared, 3, limits, crate::memory::Memory::new(), |_| ());
     super::loop_segment_tests::equivalent_scalar_paths(&plain, &merged, 3);
     assert_eq!(plain.len(), 8, "四路中的字符串分支都须可达");
-    if limited {
-        assert!(
-            shared.execution_stats.merge_json()["failure_reasons"]["SpeculativeRejectReason::FragmentLimit"]
-                .as_u64()
-                .unwrap_or(0)
-                > 0
-        );
-        assert_eq!(merged.len(), 8, "超限区域恢复普通分叉后的路径数");
-        return;
-    }
     assert_eq!(merged.len(), 1, "顶层应在自己的出口合并八个片段：{}", shared.execution_stats.merge_json());
     let records = &merged[0].records;
     assert!(

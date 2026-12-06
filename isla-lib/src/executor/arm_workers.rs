@@ -1,5 +1,4 @@
 //! 普通任务与远端臂共用固定执行线程及原有的全局名额。
-use super::arm_cost::ArmCpu;
 use super::*;
 use crate::smt::ArmReplay;
 use region_merge::parallel_arms::{arm_context, execute_job};
@@ -29,7 +28,8 @@ struct WorkerPlace<'ir, 'task, B: BV> {
 
 struct WorkerSlots<'ir, 'task, B: BV> {
     closed: bool,
-    pending: VecDeque<WorkerJob<'ir, 'task, B>>,
+    pending_arms: VecDeque<WorkerJob<'ir, 'task, B>>,
+    pending_tasks: VecDeque<WorkerJob<'ir, 'task, B>>,
     places: Vec<WorkerPlace<'ir, 'task, B>>,
 }
 
@@ -44,7 +44,8 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
         Self {
             inner: Mutex::new(WorkerSlots {
                 closed: false,
-                pending: VecDeque::new(),
+                pending_arms: VecDeque::new(),
+                pending_tasks: VecDeque::new(),
                 places: (0..count).map(|_| WorkerPlace { idle: true, affinity: None, assigned: None }).collect(),
             }),
             ready: (0..count).map(|_| Condvar::new()).collect(),
@@ -78,7 +79,10 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
             worker.idle = false;
             self.ready[index].notify_one();
         } else {
-            state.pending.push_back(job);
+            match job {
+                WorkerJob::Arm(_) => state.pending_arms.push_back(job),
+                WorkerJob::Task(_) => state.pending_tasks.push_back(job),
+            }
         }
     }
 
@@ -90,10 +94,13 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
         worker.idle = true;
     }
 
-    fn take(&self, tid: usize, cached: bool) -> Option<WorkerJob<'ir, 'task, B>> {
+    pub(super) fn take(&self, tid: usize, cached: bool) -> Option<WorkerJob<'ir, 'task, B>> {
         let ready = &self.ready[tid];
         let no_work = |state: &mut WorkerSlots<'ir, 'task, B>| {
-            !state.closed && state.pending.is_empty() && state.places[tid].assigned.is_none()
+            !state.closed
+                && state.pending_arms.is_empty()
+                && state.pending_tasks.is_empty()
+                && state.places[tid].assigned.is_none()
         };
         let state = self.inner.lock().unwrap();
         let mut state = if cached {
@@ -107,15 +114,15 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
             ready.wait_while(state, no_work).unwrap()
         };
         let worker = &mut state.places[tid];
-        let assigned = worker.assigned.take();
         let affinity = worker.affinity.take();
+        let assigned = worker.assigned.take();
         worker.idle = false;
         if let Some(job) = assigned {
             return Some(job);
         }
         if let Some((task, checkpoint)) = affinity {
             let best = state
-                .pending
+                .pending_arms
                 .iter()
                 .enumerate()
                 .filter_map(|(index, job)| {
@@ -125,15 +132,20 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
                 })
                 .max();
             if let Some((_, std::cmp::Reverse(index))) = best {
-                return state.pending.remove(index);
+                return state.pending_arms.remove(index);
             }
         }
-        state.pending.pop_front()
+        // 先推进可能阻塞区域汇合的臂。
+        state.pending_arms.pop_front().or_else(|| state.pending_tasks.pop_front())
     }
 
     pub(super) fn close(&self) {
         let mut state = self.inner.lock().unwrap();
-        assert!(state.pending.is_empty() && state.places.iter().all(|worker| worker.assigned.is_none()));
+        assert!(
+            state.pending_arms.is_empty()
+                && state.pending_tasks.is_empty()
+                && state.places.iter().all(|worker| worker.assigned.is_none())
+        );
         state.closed = true;
         for ready in &self.ready {
             ready.notify_all();
@@ -173,10 +185,8 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
             };
             next = {
                 let options = arm.work.job.options;
-                let startup = arm.work.job.cost.as_ref().map(|_| ArmCpu::start());
                 let ctx = arm_context(options);
                 let mut replay = ArmReplay::new(&ctx);
-                let mut startup = startup.map(|timer| timer.elapsed());
                 let mut leased_jobs = 0;
                 loop {
                     let task = arm.work.job.task;
@@ -193,7 +203,6 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                         execute_job(
                             arm.work,
                             &mut replay,
-                            startup.take().unwrap_or_default(),
                             tid,
                             sink.arm_scheduler(),
                             arm.state,
@@ -221,5 +230,56 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                 next = queue.take(tid, false);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn region_arm_worker_queue_prefers_the_longest_cached_prefix() {
+        let queue = WorkerQueue::new(1);
+        let state = TaskState::new();
+        let arms = Arc::new(region_arm::ArmQueue::new());
+        let frame = LocalFrame::<B64>::new(Name::from_u32(25), &[], &Ty::Unit, None, &[Instr::End]);
+        let task = TaskId::fresh();
+        let info = SourceLoc::unknown();
+        let mut trace = Trace::new();
+        let shallow = trace.checkpoint(0);
+        let deep = trace.checkpoint(0);
+
+        for (pc, checkpoint) in [(0, deep.clone()), (1, shallow), (2, deep.clone())] {
+            queue.push(WorkerJob::Arm(WorkerArm {
+                work: region_arm::QueuedArm {
+                    job: region_arm::ArmJob {
+                        slice: None,
+                        checkpoint,
+                        options: (Default::default(), false),
+                        base: frame.clone(),
+                        pc,
+                        guard: smtlib::Exp::Bool(true),
+                        task,
+                        fraction: Fraction::one(),
+                        timeout: PathTimeout::unlimited(),
+                        info,
+                    },
+                    cell: Arc::new(region_arm::ArmCell::new()),
+                    failure: ExecError::Type("测试区域臂".into(), info),
+                    parent_attempt: None,
+                },
+                state: &state,
+                stop: None,
+                queue: Arc::clone(&arms),
+            }));
+        }
+        let take_pc = |cached| match queue.take(0, cached).unwrap() {
+            WorkerJob::Arm(arm) => arm.work.job.pc,
+            WorkerJob::Task(_) => unreachable!(),
+        };
+        assert_eq!(take_pc(false), 0);
+        queue.advertise(0, Some((task, deep)));
+        assert_eq!([take_pc(true), take_pc(false)], [2, 1]);
+        queue.close();
     }
 }

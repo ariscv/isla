@@ -34,12 +34,11 @@ pub(in crate::executor) fn split_operand<B: BV>(
     guards: [smtlib::Exp<Sym>; 2],
     frame: &mut LocalFrame<B>,
     solver: &mut Solver<B>,
-) -> Result<(), ExecError> {
+) {
     let pc = frame.pc;
     cost::make_mut(&mut frame.execution_limit_state).record_fork();
-    region_merge::separate_nested_fragments(frame, solver, guards.map(|guard| (pc, guard)))?;
+    region_merge::separate_nested_fragments(frame, solver, guards.map(|guard| (pc, guard)));
     for (side, part) in frame.region_arrivals.iter_mut().enumerate() {
         cost::make_mut(&mut part.execution_limit_state).advance_path_signature(side == 0);
     }
-    Ok(())
 }

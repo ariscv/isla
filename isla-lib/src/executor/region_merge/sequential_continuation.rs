@@ -31,8 +31,6 @@ pub(super) fn try_join<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     if frame.region_execution.is_some()
         || !unrestricted_adaptive(state, execution.mode)
         || state.pc_limit.is_some()
-        || execution.remaining.is_some()
-        || execution.additional_fragments.is_some()
         || stop.is_some()
         || !shared.probes.is_empty()
         || !shared.probe_functions.is_empty()
