@@ -2,7 +2,7 @@
 use super::*;
 use crate::executor::stats::memory_stats::map_bytes;
 use prefix_index::ProjectionAsts;
-use projection::{ast_children, AstChildren, RebuildStack};
+use projection::{ast_children, AstChildren};
 use std::mem::size_of;
 
 type Replacement = (Z3_ast, Z3_ast);
@@ -308,7 +308,7 @@ impl InputDependencies {
                         }
                         AstChildren::Leaf => (),
                         // 量词的绑定深度和模式交给 Z3 按替换表处理。
-                        AstChildren::Opaque(_) => mask = u128::MAX,
+                        AstChildren::Opaque => mask = u128::MAX,
                     }
                 }
             }
@@ -362,8 +362,8 @@ impl<'ctx> SubgraphRewrites<'ctx> {
         let scratch = ProjectionAsts::new(original.ctx);
         let mut vectors = ahash::AHashMap::new();
         let mut done = ahash::AHashMap::new();
-        let mut stack = RebuildStack::new(root);
-        while let Some((node, application)) = stack.pending.pop() {
+        let mut pending = vec![(root, false)];
+        while let Some((node, expanded)) = pending.pop() {
             if stopping() {
                 return None;
             }
@@ -392,24 +392,49 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                 continue;
             }
             let result = unsafe {
-                if let Some(application) = application {
-                    let (raw, truth) = stack.finish(z3, node, application, fold, |child| {
-                        done.get(&child).map_or((child, None), |known| (known.raw, known.truth))
-                    });
-                    Rebuilt { raw, truth }
-                } else {
-                    match ast_children(z3, node) {
-                        AstChildren::Application(app, count) => {
-                            stack.expand(z3, node, app, count, |child| dependencies.nodes[child] & active != 0);
-                            continue;
-                        }
-                        AstChildren::Opaque(AstKind::Quantifier) => {
-                            let (from, to): (Vec<_>, Vec<_>) = replacements.iter().copied().unzip();
-                            scratch.retain(node);
-                            Rebuilt { raw: scratch.keep(scratch.get(node).substitute_many(&from, &to)?), truth: None }
-                        }
-                        AstChildren::Leaf | AstChildren::Opaque(_) => Rebuilt { raw: node, truth: None },
+                let children = ast_children(z3, node);
+                if let AstChildren::Application(app, count) = children {
+                    let children = (0..count).map(|i| Z3_get_app_arg(z3, app, i));
+                    if !expanded {
+                        pending.push((node, true));
+                        pending.extend(
+                            children
+                                .filter(|child| dependencies.nodes[child] & active != 0)
+                                .map(|child| (child, false)),
+                        );
+                        continue;
                     }
+                    let mut changed = false;
+                    let args: Vec<_> = children
+                        .map(|child| {
+                            let value = done.get(&child).map_or(child, |known| known.raw);
+                            changed |= value != child;
+                            value
+                        })
+                        .collect();
+                    let truth = if fold {
+                        projection::fold_bool(
+                            z3,
+                            app,
+                            |i| args[i],
+                            |i| {
+                                let child = Z3_get_app_arg(z3, app, i as u32);
+                                done.get(&child)
+                                    .and_then(|known| known.truth)
+                                    .or_else(|| projection::literal_bool(z3, args[i]))
+                            },
+                        )
+                    } else {
+                        None
+                    };
+                    let raw = if changed { Z3_update_term(z3, node, count, args.as_ptr()) } else { node };
+                    Rebuilt { raw, truth }
+                } else if matches!(children, AstChildren::Opaque) && Z3_get_ast_kind(z3, node) == AstKind::Quantifier {
+                    let (from, to): (Vec<_>, Vec<_>) = replacements.iter().copied().unzip();
+                    scratch.retain(node);
+                    Rebuilt { raw: scratch.keep(scratch.get(node).substitute_many(&from, &to)?), truth: None }
+                } else {
+                    Rebuilt { raw: node, truth: None }
                 }
             };
             let table = match table {

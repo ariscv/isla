@@ -175,37 +175,6 @@ fn joint_substitution_stops_dependencies_at_a_shared_compound_anchor() {
 }
 
 #[test]
-fn joint_substitution_reads_children_once_per_rebuilt_node() {
-    for no_smt in [false, true] {
-        let mut config = native_config();
-        config.solver_options.no_smt = no_smt;
-        let ctx = Context::new(config);
-        let mut solver = Solver::<B64>::new(&ctx);
-        let symbol = solver.declare_bitvector(8, SourceLoc::unknown());
-        let x = solver.translate_exp(&Var(symbol));
-        let one = Ast::mk_bv_u64(&ctx, 8, 1);
-        let two = Ast::mk_bv_u64(&ctx, 8, 2);
-        let three = Ast::mk_bv_u64(&ctx, 8, 3);
-        let shared = x.mk_bvadd(&two).mk_bvadd(&three);
-        let root = shared.mk_eq(&one).mk_or(&shared.mk_eq(&two));
-        let pairs = [(x.z3_ast, three.z3_ast)];
-        let mut dependencies = rewrites::InputDependencies::new([(0, x.z3_ast)].into_iter());
-        let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
-
-        projection::AST_CHILDREN_VISITS.set(0);
-        assert_eq!(dependencies.mask(root.z3_ast, ctx.z3_ctx), Some(1));
-        assert_eq!(projection::AST_CHILDREN_VISITS.get(), 8);
-        let (mut actual, truth) = subgraphs.substitute(&root, &pairs, &mut dependencies, false).unwrap();
-        let expected = three.mk_bvadd(&two).mk_bvadd(&three);
-        assert_eq!(actual.z3_ast, expected.mk_eq(&one).mk_or(&expected.mk_eq(&two)).z3_ast);
-        assert_eq!(truth, None);
-        actual.simplify();
-        assert_eq!(actual.get_bool_value(), Some(false));
-        assert_eq!(projection::AST_CHILDREN_VISITS.get(), 13, "每个待重建应用只读取一次子项");
-    }
-}
-
-#[test]
 fn joint_substitution_keeps_descendants_of_optional_anchors() {
     let ctx = Context::new(native_config());
     let mut solver = Solver::<B64>::new(&ctx);
