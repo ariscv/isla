@@ -216,6 +216,13 @@ def check_pmp(case, args):
         if frozen is None:
             raise Unsupported("缺少冻结的 RISC-V 输入，请通过 --frozen 指定目录")
         base = (frozen / "load.toml").read_text(encoding="utf-8")
+        if args.frozen is None:
+            # 内置冻结输入中的合并表属于历史版本。模型和诊断继续使用原配置。
+            model_config, region_config = base.split("\n[execution_limits.path_merge]\n", 1)
+            diagnostics = "[execution_limits.path_merge.diagnostics]"
+            _, diagnostic_config = region_config.split(diagnostics, 1)
+            long_profile = (ROOT / "test/path-merge/long.toml").read_text(encoding="utf-8")
+            base = f"{model_config}\n\n{long_profile}{diagnostics}{diagnostic_config}"
         constraints = ["= ((_ extract 17 17) mstatus.bits) #b0", "= ((_ extract 2 0) x1) #b000"]
         constraints.extend(f"= ((_ extract 4 3) pmpcfg_n[{index}].bits) #b00" for index in range(entries, 16))
         text = base.replace('sys_pmp_count = "64 : %i64"', 'sys_pmp_count = "16 : %i64"')
