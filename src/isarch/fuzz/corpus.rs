@@ -130,7 +130,7 @@ impl Directory {
         output: &Path,
     ) -> Result<Self, String> {
         assert_eq!(corpus.len(), judged.len());
-        let mut classes = BTreeMap::new();
+        let mut imported_classes = BTreeMap::new();
         let mut rows = Vec::new();
         for (input, row) in corpus.iter().zip(judged) {
             let invalid = |reason: &str| incompatible(format!("样本 {} {reason}", input.sample_id));
@@ -171,35 +171,48 @@ impl Directory {
                 path_signature: input.path_signature,
                 guard_vector: row["guard_vector"].as_str().unwrap().into(),
             };
-            let class_id = input.class_id.ok_or_else(|| invalid("缺少类号"))?;
-            if classes.insert(identity, (class_id, input.sample_id)).is_some() {
+            let source_class_id = input.class_id.ok_or_else(|| invalid("缺少类号"))?;
+            if imported_classes.insert(identity.clone(), (source_class_id, input.sample_id)).is_some() {
                 return Err(invalid("的类重复"));
             }
-            rows.push(json!({"sample_id": input.sample_id,"accepted_paths":1,"path_same":true,"state_same":true,
-                "guard_unique":true,"post_unique":true,"class_rank_same":true}));
+            rows.push((
+                identity,
+                json!({"sample_id": input.sample_id,"accepted_paths":1,"path_same":true,"state_same":true,
+                    "guard_unique":true,"post_unique":true}),
+            ));
         }
+        let mut classes = BTreeMap::new();
         let mut path = None;
         let mut rank = 0;
-        for (identity, (class_id, sample_id)) in &classes {
+        for (identity, (source_class_id, sample_id)) in &imported_classes {
             if path != Some(identity.path_signature) {
                 path = Some(identity.path_signature);
                 rank = 0;
             }
-            if *class_id != rank {
-                return Err(incompatible(format!("样本 {sample_id} 的类号为 {class_id}，当前规范守卫排序为 {rank}")));
-            }
+            classes.insert(identity.clone(), (rank, *sample_id));
+            rows.iter_mut()
+                .find(|(row_identity, _)| row_identity == identity)
+                .expect("已认证样本必须存在复核记录")
+                .1
+                .as_object_mut()
+                .unwrap()
+                .extend([
+                    ("class_rank_same".into(), json!(*source_class_id == rank)),
+                    ("source_class_id".into(), json!(*source_class_id)),
+                ]);
             rank += 1;
         }
         write_json(
             &output.join("reconfirm.json"),
-            &json!({"certified":true,"corpus_entries":rows.len(),"entries":rows}),
+            &json!({"certified":true,"corpus_entries":rows.len(),"entries":rows.iter().map(|(_, row)| row).collect::<Vec<_>>() }),
         );
         let catalog: Vec<_> = classes
             .iter()
             .map(|(identity, (class_id, sample_id))| {
                 json!({
                     "scene":scenario,"identity":identity,"path_signature":identity.path_signature,
-                    "guard_vector":identity.guard_vector,"class_id":class_id,"corpus_sample_id":sample_id
+                    "guard_vector":identity.guard_vector,"class_id":class_id,
+                    "source_class_id":imported_classes[identity].0,"corpus_sample_id":sample_id
                 })
             })
             .collect();

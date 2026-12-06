@@ -304,7 +304,7 @@ fn p1b_path_aliases_start_at_one() {
 }
 
 #[test]
-fn reconfirm_rejects_changed_path_state_and_rank() {
+fn reconfirm_rejects_changed_path_and_state() {
     let sample = example_sample();
     let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/reconfirm");
     std::fs::create_dir_all(&output).unwrap();
@@ -313,16 +313,14 @@ fn reconfirm_rejects_changed_path_state_and_rank() {
     for (field, expected) in [
         ("path_signature", "样本 10 的路径签名改变"),
         ("result", "样本 10 的 result 改变"),
-        ("class_id", "样本 10 的类号为 1，当前规范守卫排序为 0"),
         ("terminal", "样本 10 的 terminal 改变"),
         ("unaccepted", "样本 10 未被任何路径接纳"),
     ] {
         let mut changed = row.clone();
-        let mut parent = sample.clone();
+        let parent = sample.clone();
         match field {
             "path_signature" => changed["path_signature"] = json!(124),
             "result" => changed["sample"]["result"] = json!({"bool":false}),
-            "class_id" => parent.class_id = Some(1),
             "terminal" => changed["sample"]["terminal"] = json!({"SailException":{"throw_location":"fixture:42"}}),
             "unaccepted" => (),
             _ => unreachable!(),
@@ -337,6 +335,23 @@ fn reconfirm_rejects_changed_path_state_and_rank() {
         .unwrap();
         assert_eq!(error, format!("语料与当前 IR 不兼容，请使用当前 IR 重新导出 corpus：{expected}"));
     }
+}
+
+#[test]
+fn reconfirm_导入子集时重排原始类号() {
+    let mut sample = example_sample();
+    sample.class_id = Some(3);
+    let output = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/reconfirm-subset");
+    std::fs::create_dir_all(&output).unwrap();
+    let row = json!({"path_signature":123,"guard_vector":"0","guard_unique":true,"post_unique":true,"sample":sample});
+
+    let directory = super::corpus::Directory::reconfirm("场景", &[sample], &[Some(row)], &output).unwrap();
+    assert_eq!(directory.classes.values().collect::<Vec<_>>(), vec![&(0, 10)]);
+    let seed_map: Value = serde_json::from_reader(std::fs::File::open(output.join("seed-map.json")).unwrap()).unwrap();
+    assert_eq!(
+        seed_map,
+        json!([{"scene":"场景","identity":{"scenario_config_id":"场景","path_signature":123,"guard_vector":"0"},"path_signature":123,"guard_vector":"0","class_id":0,"source_class_id":3,"corpus_sample_id":10}])
+    );
 }
 
 #[test]

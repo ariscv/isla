@@ -184,6 +184,24 @@ fn external_exact_key_is_filtered_without_a_rule_id() {
 }
 
 #[test]
+fn external_exact_key_accepts_bare_or_machine_mode_empty_ptes() {
+    let key = json!({
+        "ptes": [],
+        "instruction": "0x00002003",
+        "effective_address": "0x0000000080001000",
+        "xs_cause": 5,
+        "nemu_cause": 5,
+        "isla_consistent_side": "both"
+    });
+    let table = MismatchTable::new(
+        &[],
+        &[json!({"key":key,"reason":"Bare/M 态精确规则"})],
+        crate::isarch::fuzz::KnownBugPolicy::Filter,
+    );
+    assert_eq!(table.summary()["known_bug_entries"], 1);
+}
+
+#[test]
 fn split_mismatch_tables_apply_allowed_and_known_bug_policies() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures");
     let manifest: Vec<Value> =
