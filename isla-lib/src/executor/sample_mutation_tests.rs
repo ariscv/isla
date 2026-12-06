@@ -113,6 +113,50 @@ fn mutation_a_blocks_previous_values_and_keeps_the_class() {
 }
 
 #[test]
+fn mutation_a_mutates_an_active_boolean_field() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let flag = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+    let x = solver.declare_bitvector(1, SourceLoc::unknown());
+    let guard = solver.define_const(
+        Exp::Or(Box::new(Exp::Eq(Box::new(Exp::Var(x)), Box::new(bits64(1, 1)))), Box::new(Exp::Var(flag))),
+        SourceLoc::unknown(),
+    );
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("flag".into(), Val::Symbolic(flag)), ("x".into(), Val::Symbolic(x))]),
+        post: BTreeMap::new(),
+        result: Val::Unit,
+        memory: Vec::new(),
+        memory_guards: BTreeMap::new(),
+    };
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let records = vec![super::tests::judge_record(4, guard)];
+    let transaction = solver.start_transaction_with_guard(Some(Exp::Bool(true)));
+    solver.assert(Exp::Eq(Box::new(Exp::Var(x)), Box::new(bits64(1, 1))));
+    solver.assert(Exp::Var(flag));
+    assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
+    let parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
+    solver.rollback_transaction(transaction);
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
+    let mut calls = 0;
+
+    let changed = mutator
+        .generate(&path, &mut solver, &shared, &parent, "1", false, &mut || {
+            calls += 1;
+            (calls == 1).then_some(u64::MAX).unwrap_or(0)
+        })
+        .unwrap()
+        .expect("活动布尔字段的类内候选必须可生成");
+
+    assert_eq!(changed.sample.pre_registers["flag"], json!({"bool":false}));
+    assert_eq!(changed.changes[0]["field"], "pre.flag");
+    let judged = path.judge(&mut solver, &shared, &changed.sample, &records, 1, |_, _| Ok(())).unwrap().unwrap();
+    assert_eq!(judged.guard_vector, "1");
+}
+
+#[test]
 fn mutation_b_opens_only_bits_related_to_different_guards() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());
@@ -214,106 +258,4 @@ fn dag_export_keeps_definition_order_guards_and_state_references() {
     );
     assert_eq!(reread["state"]["pre"]["flag"]["symbol"], format!("v{x}"));
     assert_eq!(reread["state"]["post"]["flag"]["symbol"], format!("v{y}"));
-}
-
-#[test]
-fn mutation_read_preference_is_soft_and_preserves_other_inputs() {
-    fn prefer_read(read: &Exp<Sym>, width: u32) -> Option<mutation::ReadPreference> {
-        assert_eq!(width, 16);
-        let when = Exp::Eq(Box::new(Exp::Extract(1, 1, Box::new(read.clone()))), Box::new(bits64(1, 1)));
-        Some(mutation::ReadPreference { when, bits: 9..12, value: bits64(5, 3) })
-    }
-    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
-    for neighbor in [false, true] {
-        for required in [false, true] {
-            for enabled in [false, true] {
-                let run = || {
-                    let context = Context::new(Config::new());
-                    let mut solver = Solver::<B64>::new(&context);
-                    let input = solver.declare_bitvector(16, SourceLoc::unknown());
-                    let data = solver.declare_bitvector(16, SourceLoc::unknown());
-                    let inactive = solver.declare_bitvector(16, SourceLoc::unknown());
-                    let other = solver.declare_bitvector(16, SourceLoc::unknown());
-                    // 三个读取参与守卫，但偏好只适用于其中一个活动读取。
-                    let selected = solver.define_const(
-                        Exp::Eq(Box::new(Exp::Extract(3, 0, Box::new(Exp::Var(input)))), Box::new(bits64(3, 4))),
-                        SourceLoc::unknown(),
-                    );
-                    let other_guard = solver.define_const(
-                        Exp::Eq(Box::new(Exp::Extract(3, 0, Box::new(Exp::Var(other)))), Box::new(bits64(1, 4))),
-                        SourceLoc::unknown(),
-                    );
-                    let unused = solver.define_const(
-                        Exp::Eq(Box::new(Exp::Extract(0, 0, Box::new(Exp::Var(inactive)))), Box::new(bits64(1, 1))),
-                        SourceLoc::unknown(),
-                    );
-                    let overflow = solver.define_const(
-                        Exp::Neq(Box::new(Exp::Extract(11, 9, Box::new(Exp::Var(input)))), Box::new(bits64(5, 3))),
-                        SourceLoc::unknown(),
-                    );
-                    let mut records = vec![
-                        super::tests::judge_record(0, selected),
-                        super::tests::judge_record(1, other_guard),
-                        super::tests::judge_record(2, unused),
-                    ];
-                    if required {
-                        records.push(super::tests::judge_record(3, overflow));
-                    }
-                    let read = |value, address| Event::ReadMem {
-                        value: Val::Symbolic(value),
-                        read_kind: Val::Unit,
-                        address: Val::Bits(B64::new(address, 64)),
-                        bytes: 2,
-                        tag_value: None,
-                        opts: Default::default(),
-                        region: "mem",
-                    };
-                    let path = SamplePath {
-                        terminal: Default::default(),
-                        pre: BTreeMap::new(),
-                        post: BTreeMap::new(),
-                        result: Val::Unit,
-                        memory: vec![read(input, 4096), read(data, 8192), read(inactive, 12288), read(other, 16384)],
-                        memory_guards: BTreeMap::from([(2, Exp::Bool(false))]),
-                    };
-                    let shared = SharedState::empty(crate::ir::Symtab::new());
-                    let parent_flags = if neighbor { 1 } else { 3 };
-                    solver.assert(Exp::Eq(Box::new(Exp::Var(data)), Box::new(bits64(0xf003, 16))));
-                    solver.assert(Exp::Eq(Box::new(Exp::Var(other)), Box::new(bits64(0xf001, 16))));
-                    solver.assert(Exp::Eq(Box::new(Exp::Var(inactive)), Box::new(bits64((1u64 << 11) | 3, 16))));
-                    let tx = solver.start_transaction_with_guard(Some(Exp::Bool(true)));
-                    solver
-                        .assert(Exp::Eq(Box::new(Exp::Var(input)), Box::new(bits64((1u64 << 11) | parent_flags, 16))));
-                    // 用事务生成父输入，再恢复原路径。
-                    assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
-                    let parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
-                    solver.rollback_transaction(tx);
-                    let mut mutator = mutation::PathMutator::new(&path, &solver, &records);
-                    mutator.read_preference = enabled.then_some(prefer_read);
-                    let target = if required { "1111" } else { "111" };
-                    let changed = mutator
-                        .generate(&path, &mut solver, &shared, &parent, target, neighbor, &mut || u64::MAX)
-                        .unwrap()
-                        .unwrap();
-                    let value = |address| {
-                        changed
-                            .sample
-                            .pre_memory
-                            .iter()
-                            .filter(|c| (address..address + 2).contains(&c.address))
-                            .fold(0u64, |v, c| v | (c.value.unwrap() as u64) << (8 * (c.address - address)))
-                    };
-                    assert_eq!((value(4096) >> 9) & 7 == 5, enabled && !required);
-                    assert_eq!(mutator.read_preference_conflicts_with_class, enabled && required);
-                    assert_eq!(value(8192), 0xf003, "不参与守卫的读取保持父值");
-                    assert_eq!(value(16384), 0xf001, "条件不成立的读取保持父值");
-                    let judged =
-                        path.judge(&mut solver, &shared, &changed.sample, &records, 1, |_, _| Ok(())).unwrap().unwrap();
-                    assert_eq!(judged.guard_vector, target);
-                    serde_json::to_value(changed.sample).unwrap()
-                };
-                assert_eq!(run(), run());
-            }
-        }
-    }
 }

@@ -128,7 +128,6 @@ pub struct Options {
     pub class_limit: Option<usize>,
     pub control_percent: usize,
     pub certify_all: bool,
-    pub avoid_known_ppn_overflow: bool,
     pub feedback: bool,
     pub known_bug_policy: KnownBugPolicy,
     pub difftest: Option<super::difftest::Config>,
@@ -161,6 +160,9 @@ impl Options {
         let known_mismatches = matches.opt_str("difftest-known-mismatches").map(PathBuf::from);
         if known_bugs.is_some() && known_mismatches.is_some() {
             return Err("--difftest-known-bugs 与 --difftest-known-mismatches 不得同时使用".into());
+        }
+        if matches.opt_present("fuzz-avoid-known-ppn-overflow") {
+            return Err("选项 --fuzz-avoid-known-ppn-overflow 已被废弃与严厉禁止：SMT 求解必须保持无偏，不为单个硬件 bug 定制求解偏好".into());
         }
         let options = Self {
             mode,
@@ -200,11 +202,6 @@ impl Options {
                 .parse()
                 .map_err(|e| format!("对照比例无效：{e}"))?,
             certify_all: matches.opt_present("fuzz-certify-all"),
-            avoid_known_ppn_overflow: if matches.opt_present("fuzz-avoid-known-ppn-overflow") {
-                return Err("选项 --fuzz-avoid-known-ppn-overflow 已被废弃与严厉禁止：SMT 求解必须保持无偏，不为单个硬件 bug 定制求解偏好".into());
-            } else {
-                false
-            },
             feedback: match matches.opt_str("fuzz-feedback").as_deref() {
                 None | Some("coverage") => true,
                 Some("none") => false,
@@ -491,6 +488,15 @@ mod cache_fuzz_tests {
         assert_eq!(parse_local_difftest(&["--fuzz-producers", "64"]).unwrap().fuzz_producers, Some(64));
         let error = parse_local_difftest(&["--fuzz-producers", "0"]).unwrap_err();
         assert!(error.contains("--fuzz-producers 必须大于零"), "{error}");
+    }
+
+    #[test]
+    fn legacy_ppn_preference_option_is_rejected() {
+        let error = parse_local_difftest(&["--fuzz-avoid-known-ppn-overflow"]).unwrap_err();
+        assert_eq!(
+            error,
+            "选项 --fuzz-avoid-known-ppn-overflow 已被废弃与严厉禁止：SMT 求解必须保持无偏，不为单个硬件 bug 定制求解偏好"
+        );
     }
 
     #[test]
