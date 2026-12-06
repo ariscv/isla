@@ -172,26 +172,34 @@ impl<'ctx> Rewrites<'ctx> {
             g.entries.borrow().get(replacements).and_then(|m| m.get(&original.z3_ast)).copied()
         };
         let present = find(&self.joint.current);
-        let fact = present.or_else(|| find(&self.joint.previous)).map(Some).unwrap_or_else(|| {
-            if let Some((truth, changed)) =
+        let cached = present.or_else(|| find(&self.joint.previous));
+        let fact = if let Some(fact) = cached {
+            fact
+        } else {
+            if original.ctx.has_unbounded_rewriting() && !dependencies.affected(original, replacements)? {
+                let (truth, residual) = self.simplified(original.clone());
+                return (!stopping()).then_some((true, truth, residual));
+            }
+            let (unchanged, truth, residual) = if let Some((truth, changed)) =
                 ground::AstEvaluator::new(original.ctx).evaluate(original.z3_ast, replacements)
             {
-                return (!stopping()).then(|| Narrowed {
-                    unchanged: !changed,
-                    truth: Some(truth),
-                    residual: self.joint.current.asts.keep(Ast::mk_bool(original.ctx, truth)),
-                });
-            }
-            let (mut residual, folded) = subgraphs.substitute(original, replacements, dependencies, true)?;
-            let unchanged = residual.z3_ast == original.z3_ast;
-            let truth = if let Some(truth) = folded.filter(|_| residual.rewrite_kind(DeclKind::OR)) {
-                residual = Ast::mk_bool(original.ctx, truth);
-                Some(truth)
+                (!changed, Some(truth), Ast::mk_bool(original.ctx, truth))
             } else {
-                residual.structural_bool()
+                let (mut residual, folded) = subgraphs.substitute(original, replacements, dependencies, true)?;
+                let unchanged = residual.z3_ast == original.z3_ast;
+                let truth = if let Some(truth) = folded {
+                    residual = Ast::mk_bool(original.ctx, truth);
+                    Some(truth)
+                } else {
+                    residual.structural_bool()
+                };
+                (unchanged, truth, residual)
             };
-            (!stopping()).then(|| Narrowed { unchanged, truth, residual: self.joint.current.asts.keep(residual) })
-        })?;
+            if stopping() {
+                return None;
+            }
+            Narrowed { unchanged, truth, residual: self.joint.current.asts.keep(residual) }
+        };
         if present.is_none() {
             let mut tables = self.joint.current.entries.borrow_mut();
             if !tables.contains_key(replacements) {
@@ -309,6 +317,15 @@ impl InputDependencies {
         }
         Some(masks.pop().expect("根节点必须已有依赖掩码"))
     }
+
+    fn replacement_mask(&self, replacements: &[Replacement]) -> u128 {
+        replacements.iter().fold(0, |mask, (from, _)| mask | self.anchors[from].0)
+    }
+
+    fn affected(&mut self, original: &Ast, replacements: &[Replacement]) -> Option<bool> {
+        let active = self.replacement_mask(replacements);
+        Some(self.mask(original.z3_ast, original.ctx.z3_ctx)? & active != 0)
+    }
 }
 
 /// 同一证明内共享原生改写。预算花完后，当前根仍用原有的逐根工作表。
@@ -332,9 +349,11 @@ impl<'ctx> SubgraphRewrites<'ctx> {
         dependencies: &mut InputDependencies,
         fold_booleans: bool,
     ) -> Option<(Ast<'ctx>, Option<bool>)> {
+        #[cfg(test)]
+        SUBGRAPH_SUBSTITUTIONS.set(SUBGRAPH_SUBSTITUTIONS.get() + 1);
         let z3 = original.ctx.z3_ctx;
         let root = original.z3_ast;
-        let active = replacements.iter().fold(0, |mask, (from, _)| mask | dependencies.anchors[from].0);
+        let active = dependencies.replacement_mask(replacements);
         if dependencies.mask(root, z3)? & active == 0 {
             return (!stopping()).then(|| (original.clone(), None));
         }

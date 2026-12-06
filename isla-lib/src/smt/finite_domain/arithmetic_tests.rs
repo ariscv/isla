@@ -483,6 +483,40 @@ fn boolean_refutation_checks_active_guard_before_old_assertions() {
 }
 
 #[test]
+fn joint_enumeration_checks_active_guard_before_old_assertions() {
+    configure_tastic(Tactic::Qfaufbv);
+    for no_smt in [false, true] {
+        let mut config = Config::new();
+        config.solver_options.no_smt = no_smt;
+        let ctx = Context::new(config);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let input = solver.declare_bitvector(128, info);
+        let parity = solver.define_const(Bvand(Box::new(Var(input)), Box::new(integer(1))), info);
+        solver.assert(Or(Box::new(eq(input, 1)), Box::new(eq(input, 2))));
+        for n in 0..16 {
+            let prior = solver.declare_bitvector(128, info);
+            solver.assert(eq(prior, n));
+        }
+        solver.with_deferred_region_queries(|solver| {
+            let arm = solver.start_transaction_with_guard(Some(Not(Box::new(eq(parity, 0)))));
+            let prefix = PathConditions::new(solver).unwrap();
+            let mut results = Vec::new();
+            JOINT_ORDINARY_VISITS.set(0);
+            solver
+                .combined_values(&prefix, &Var(input), |mut value, exact| {
+                    results.push((value.finite_bits().unwrap(), exact));
+                    true
+                })
+                .unwrap();
+            assert_eq!(results, vec![(integer(1), false)]);
+            assert_eq!(JOINT_ORDINARY_VISITS.get(), 17, "只有通过守卫的候选需要访问普通断言");
+            solver.rollback_transaction(arm);
+        });
+    }
+}
+
+#[test]
 fn boolean_refutation_skips_projection_setup_for_false_candidates() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());

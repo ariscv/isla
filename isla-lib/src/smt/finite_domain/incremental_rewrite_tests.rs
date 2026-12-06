@@ -578,6 +578,55 @@ fn narrow_reuses_decided_boolean_subgraphs_below_nested_guards() {
 }
 
 #[test]
+fn narrow_reuses_unaffected_residual_and_folds_nested_boolean_truth() {
+    for no_smt in [false, true] {
+        let mut config = native_config();
+        config.solver_options.no_smt = no_smt;
+        let ctx = Context::new(config);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let x = solver.declare_bitvector(8, SourceLoc::unknown());
+        let y = solver.declare_bitvector(8, SourceLoc::unknown());
+        let anchor = solver.translate_exp(&Var(x));
+        let independent = solver.translate_exp(&eq(y, 7)).mk_not();
+        let nine = Ast::mk_bv_u64(&ctx, 8, 9);
+        let nested = independent.mk_or(&anchor.mk_eq(&nine)).mk_not();
+        let rewrites = rewrites::Rewrites::new(&ctx);
+        let mut deps = rewrites::InputDependencies::new([(0, anchor.z3_ast)].into_iter());
+        let mut subgraphs = rewrites::SubgraphRewrites::new(&ctx);
+        let mut cases = Vec::new();
+
+        AST_SIMPLIFY_CALLS.set(0);
+        SUBGRAPH_SUBSTITUTIONS.set(0);
+        for n in 0..16 {
+            let value = Ast::mk_bv_u64(&ctx, 8, n);
+            let (unchanged, truth, residual) =
+                rewrites.narrow(&[(anchor.z3_ast, value.z3_ast)], &independent, &mut deps, &mut subgraphs).unwrap();
+            assert_eq!((unchanged, truth), (true, None));
+            cases.push((independent.clone(), residual));
+        }
+        let pairs = [(anchor.z3_ast, nine.z3_ast)];
+        let (unchanged, truth, residual) = rewrites.narrow(&pairs, &nested, &mut deps, &mut subgraphs).unwrap();
+        assert_eq!((unchanged, truth, residual.get_bool_value()), (false, Some(false), Some(false)));
+        assert_eq!((AST_SIMPLIFY_CALLS.get(), SUBGRAPH_SUBSTITUTIONS.get()), (1, 1));
+        cases.push((nested.substitute(&anchor, &nine).unwrap(), residual));
+
+        // 将残余移入独立的 Z3 求解器，反证所有自由输入上的差异。
+        unsafe {
+            let z3 = ctx.z3_ctx;
+            let check = Z3_mk_solver(z3);
+            Z3_solver_inc_ref(z3, check);
+            for (expected, actual) in cases {
+                Z3_solver_push(z3, check);
+                Z3_solver_assert(z3, check, expected.mk_eq(&actual).mk_not().z3_ast);
+                assert_eq!(Z3_solver_check(z3, check), Z3_L_FALSE);
+                Z3_solver_pop(z3, check, 1);
+            }
+            Z3_solver_dec_ref(z3, check);
+        }
+    }
+}
+
+#[test]
 fn definition_projection_across_queries_retains_alternating_assignments() {
     let ctx = Context::new(native_config());
     let mut solver = Solver::<B64>::new(&ctx);
