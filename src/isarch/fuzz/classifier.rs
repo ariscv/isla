@@ -489,7 +489,7 @@ pub fn run<B: BV>(
             let identity = directory.identity(&options.scenario, row);
             row["sample"]["class_id"] = json!(directory.classes.get(&identity).map(|(class_id, _)| class_id));
         }
-        super::report::write(options, &directory, &samples, &records, &judged, &mut feedback);
+        super::report::write(options, target.sample_isa(), &directory, &samples, &records, &judged, &mut feedback);
         write_lines(&output.join("judged.jsonl"), &judged.iter().flatten().collect::<Vec<_>>());
         write_lines(
             &output.join("classified.jsonl"),

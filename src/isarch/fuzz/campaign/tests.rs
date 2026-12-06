@@ -256,16 +256,9 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
     }
     drop(sender);
 
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
     let (mut hardware, submissions) = DifftestExecutor::with_mock_observations(observations);
-    results.receive_hardware(
-        &options,
-        &[identity],
-        &schedule,
-        &mut hardware,
-        &crate::isarch::isa::riscv::Riscv64Isa::new(),
-        prepared,
-        1,
-    );
+    results.receive_hardware(&options, &[identity], &schedule, &mut hardware, &isa, prepared, 1);
     drop(hardware);
     assert_eq!(
         submissions.into_iter().map(|(index, sample)| (index, sample.sample_id)).collect::<Vec<_>>(),
@@ -274,6 +267,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
     results.difftest.write_summary(output);
     super::super::report::write(
         &options,
+        Some(&isa),
         &directory,
         &results.samples,
         &results.records,

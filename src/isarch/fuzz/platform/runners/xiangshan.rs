@@ -7,7 +7,7 @@ use crate::isarch::fuzz::{
     io,
     options::{DifftestBackend, EmuHost},
     testcase::Generated,
-    KnownBugPolicy, TestcaseOptions,
+    TestcaseOptions,
 };
 use crate::isarch::isa::{
     riscv::{Access, EntryMode, PmpEntry, Riscv64Isa, RiscvReplayConfig},
@@ -52,9 +52,7 @@ pub struct XiangShanRunner {
     entry_mode: EntryMode,
     lock_schema_version: Option<u64>,
     files: Value,
-    allowed: Vec<Value>,
-    known_bugs: Vec<Value>,
-    known_bug_policy: KnownBugPolicy,
+    mismatch_rules: observe::MismatchRules,
     dut_name: String,
     ref_name: String,
 }
@@ -77,18 +75,15 @@ impl XiangShanRunner {
             max_cycles: overrides.max_cycles.unwrap_or(100_000),
             timeout: overrides.timeout.unwrap_or(120),
         };
+        let mut allowed = observe::allowed_rules();
+        allowed.extend(config.rules.allowed_mismatches.iter().cloned());
         Ok(Self {
             host: EmuHost::Local,
             settings,
             entry_mode,
             lock_schema_version: None,
             files: json!({"emu": config.dut.executable, "nemu": config.reference.executable}),
-            allowed: observe::allowed_rules()
-                .into_iter()
-                .chain(config.rules.allowed_mismatches.iter().cloned())
-                .collect(),
-            known_bugs: config.rules.known_bugs.clone(),
-            known_bug_policy: overrides.known_bug_policy,
+            mismatch_rules: observe::MismatchRules::new(&allowed, &config.rules.known_bugs, overrides.known_bug_policy),
             dut_name: config.dut.name.clone(),
             ref_name: config.reference.name.clone(),
         })
@@ -191,9 +186,7 @@ impl PlatformRunner for XiangShanRunner {
                 &trace,
                 &log,
                 id,
-                &self.allowed,
-                &self.known_bugs,
-                self.known_bug_policy,
+                &self.mismatch_rules,
             );
             result["id"] = json!(id);
             Ok(result)
@@ -404,23 +397,16 @@ pub(in crate::isarch::fuzz) mod legacy {
 
     pub(super) fn native_platform(config: &Config, cached: native::CachedProfile) -> Platform {
         let isa = Arc::new(Riscv64Isa::with_replay(cached.platform, config.testcase.entry_mode));
+        let allowed =
+            observe::mismatch_entries(observe::allowed_rules(), config.allowed_mismatches.as_deref(), "规范允许差异");
+        let known = observe::mismatch_entries(observe::known_bug_rules(), config.known_bugs.as_deref(), "已知硬件缺陷");
         let runner = XiangShanRunner {
             host: config.host.clone(),
             settings: HostSettings::from(config),
             entry_mode: config.testcase.entry_mode,
             lock_schema_version: Some(cached.lock_schema_version),
             files: cached.files,
-            allowed: observe::mismatch_entries(
-                observe::allowed_rules(),
-                config.allowed_mismatches.as_deref(),
-                "规范允许差异",
-            ),
-            known_bugs: observe::mismatch_entries(
-                observe::known_bug_rules(),
-                config.known_bugs.as_deref(),
-                "已知硬件缺陷",
-            ),
-            known_bug_policy: config.known_bug_policy,
+            mismatch_rules: observe::MismatchRules::new(&allowed, &known, config.known_bug_policy),
             dut_name: DUT_NAME.into(),
             ref_name: REF_NAME.into(),
         };
@@ -1228,51 +1214,44 @@ pub(in crate::isarch::fuzz) mod observe {
         false
     }
 
-    pub(in crate::isarch::fuzz) struct MismatchTable {
+    pub(in crate::isarch::fuzz) struct MismatchRules {
         allowed: MismatchEntries,
         known_bugs: MismatchEntries,
         known_bug_policy: KnownBugPolicy,
-        groups: BTreeMap<String, Value>,
-        group_order: Vec<String>,
     }
 
     #[derive(Default)]
     struct MismatchEntries {
-        exact: BTreeMap<String, String>,
+        exact: BTreeMap<String, Rule>,
         rules: BTreeMap<String, Rule>,
     }
 
     #[derive(serde::Deserialize)]
     struct Rule {
-        rule: String,
-        rule_id: String,
+        rule: Option<String>,
+        rule_id: Option<String>,
         reason: String,
         predicate: Option<String>,
         classification: Option<String>,
     }
 
-    impl MismatchTable {
+    impl MismatchRules {
         pub(in crate::isarch::fuzz) fn new(
             allowed: &[Value],
             known_bugs: &[Value],
             known_bug_policy: KnownBugPolicy,
         ) -> Self {
-            let mut table = Self {
-                allowed: MismatchEntries::default(),
-                known_bugs: MismatchEntries::default(),
-                known_bug_policy,
-                groups: BTreeMap::new(),
-                group_order: Vec::new(),
-            };
-            Self::load_entries(&mut table.allowed, allowed, &allowed_rules(), FAULT_PRIORITY_RULE, "规范允许差异");
+            let mut rules =
+                Self { allowed: MismatchEntries::default(), known_bugs: MismatchEntries::default(), known_bug_policy };
+            Self::load_entries(&mut rules.allowed, allowed, &allowed_rules(), FAULT_PRIORITY_RULE, "规范允许差异");
             Self::load_entries(
-                &mut table.known_bugs,
+                &mut rules.known_bugs,
                 known_bugs,
                 &known_bug_rules(),
                 LEAF_PPN_PRIORITY,
                 "已知硬件缺陷",
             );
-            table
+            rules
         }
 
         fn load_entries(entries: &mut MismatchEntries, items: &[Value], legacy: &[Value], predicate: &str, name: &str) {
@@ -1304,7 +1283,7 @@ pub(in crate::isarch::fuzz) mod observe {
                         }
                     }
                     let rule: Rule = serde_json::from_value(definition).expect("窄规则定义损坏");
-                    let matcher = rule.predicate.as_deref().unwrap_or(&rule.rule);
+                    let matcher = rule.predicate.as_deref().unwrap_or(rule_name);
                     assert_eq!(matcher, predicate, "未登记的{name}判定");
                     assert!(entries.rules.insert(matcher.to_owned(), rule).is_none());
                 } else {
@@ -1337,9 +1316,29 @@ pub(in crate::isarch::fuzz) mod observe {
                                 && hex.is_match(pte["value"].as_str().unwrap())
                         );
                     }
-                    assert!(entries.exact.insert(super::io::canonical_json(&exact_key), reason.into()).is_none());
+                    let rule = Rule {
+                        rule: None,
+                        rule_id: serde_json::from_value(item["rule_id"].clone())
+                            .expect("精确规则的 rule_id 必须是字符串"),
+                        reason: reason.into(),
+                        predicate: None,
+                        classification: None,
+                    };
+                    assert!(entries.exact.insert(super::io::canonical_json(&exact_key), rule).is_none());
                 }
             }
+        }
+    }
+
+    pub(in crate::isarch::fuzz) struct MismatchTable<'a> {
+        rules: &'a MismatchRules,
+        groups: BTreeMap<String, Value>,
+        group_order: Vec<String>,
+    }
+
+    impl<'a> MismatchTable<'a> {
+        pub(in crate::isarch::fuzz) fn new(rules: &'a MismatchRules) -> Self {
+            Self { rules, groups: BTreeMap::new(), group_order: Vec::new() }
         }
 
         pub(in crate::isarch::fuzz) fn record(
@@ -1352,27 +1351,29 @@ pub(in crate::isarch::fuzz) mod observe {
         ) -> Value {
             let key = mismatch_key(sample, generated, observation);
             let identity = super::io::canonical_json(&key);
-            let allowed_rule =
-                self.allowed.rules.get(FAULT_PRIORITY_RULE).filter(|_| observation["suspected_fault_priority"] == true);
-            let known_rule = self
+            let allowed = self
+                .rules
+                .allowed
+                .rules
+                .get(FAULT_PRIORITY_RULE)
+                .filter(|_| observation["suspected_fault_priority"] == true)
+                .or_else(|| self.rules.allowed.exact.get(&identity));
+            let known = self
+                .rules
                 .known_bugs
                 .rules
                 .get(LEAF_PPN_PRIORITY)
-                .filter(|_| leaf_ppn_access_fault_before_permission(sample, generated, platform, observation));
-            let allowed_reason = allowed_rule
-                .map(|rule| rule.reason.as_str())
-                .or_else(|| self.allowed.exact.get(&identity).map(String::as_str));
-            let known_reason = known_rule
-                .map(|rule| rule.reason.as_str())
-                .or_else(|| self.known_bugs.exact.get(&identity).map(String::as_str));
-            let (category, definition, reason, filtered) = if let Some(reason) = allowed_reason {
-                ("allowed_mismatch", allowed_rule, Some(reason), true)
-            } else if let Some(reason) = known_reason {
-                ("known_bug", known_rule, Some(reason), matches!(self.known_bug_policy, KnownBugPolicy::Filter))
+                .filter(|_| leaf_ppn_access_fault_before_permission(sample, generated, platform, observation))
+                .or_else(|| self.rules.known_bugs.exact.get(&identity));
+            let (category, definition, filtered) = if allowed.is_some() {
+                ("allowed_mismatch", allowed, true)
+            } else if known.is_some() {
+                ("known_bug", known, matches!(self.rules.known_bug_policy, KnownBugPolicy::Filter))
             } else {
-                ("unknown", None, None, false)
+                ("unknown", None, false)
             };
-            let rule = definition.map(|rule| rule.rule.as_str());
+            let rule = definition.and_then(|rule| rule.rule.as_deref());
+            let reason = definition.map(|rule| rule.reason.as_str());
             if !self.groups.contains_key(&identity) {
                 self.group_order.push(identity.clone());
             }
@@ -1388,13 +1389,13 @@ pub(in crate::isarch::fuzz) mod observe {
             group["count"] = json!(group["count"].as_u64().unwrap() + 1);
             group["filtered_samples"] = json!(group["filtered_samples"].as_u64().unwrap() + u64::from(filtered));
             let mut result = json!({"category":category,"filtered":filtered,"group_key":key,"known_rule":rule,
-                "rule_id":definition.map(|rule| &rule.rule_id),
+                "rule_id":definition.and_then(|rule| rule.rule_id.as_deref()),
                 "root_cause_key":root_cause_key(generated, platform, observation, rule)});
             if let Some(classification) = definition.and_then(|rule| rule.classification.as_deref()) {
                 result["classification"] = json!(classification);
             }
             if category == "known_bug" {
-                result["policy"] = json!(match self.known_bug_policy {
+                result["policy"] = json!(match self.rules.known_bug_policy {
                     KnownBugPolicy::Filter => "filter",
                     KnownBugPolicy::Guide => "guide",
                     KnownBugPolicy::Seed => "seed",
@@ -1407,8 +1408,8 @@ pub(in crate::isarch::fuzz) mod observe {
             let groups: Vec<_> = self.group_order.iter().map(|identity| &self.groups[identity]).collect();
             json!({"groups":groups,"mismatch_samples":groups.iter().map(|g|g["count"].as_u64().unwrap()).sum::<u64>(),
                 "filtered_samples":groups.iter().map(|g|g["filtered_samples"].as_u64().unwrap()).sum::<u64>(),
-                "allowed_entries":self.allowed.exact.len()+self.allowed.rules.len(),
-                "known_bug_entries":self.known_bugs.exact.len()+self.known_bugs.rules.len()})
+                "allowed_entries":self.rules.allowed.exact.len()+self.rules.allowed.rules.len(),
+                "known_bug_entries":self.rules.known_bugs.exact.len()+self.rules.known_bugs.rules.len()})
         }
     }
 
@@ -1496,9 +1497,7 @@ pub(in crate::isarch::fuzz) mod observe {
         trace: &[Value],
         log: &str,
         id: &str,
-        allowed: &[Value],
-        known_bugs: &[Value],
-        known_bug_policy: KnownBugPolicy,
+        rules: &MismatchRules,
     ) -> Value {
         let status =
             u64::from_str_radix(sample.pre_registers["mstatus"]["struct"]["bits"]["bits"].as_str().unwrap(), 2)
@@ -1542,7 +1541,7 @@ pub(in crate::isarch::fuzz) mod observe {
             {
                 observation["suspected_fault_priority"] = json!(true);
             }
-            let mut table = MismatchTable::new(allowed, known_bugs, known_bug_policy);
+            let mut table = MismatchTable::new(rules);
             result["mismatch"] = table.record(sample, generated, platform, &observation, id);
             result["mismatch_summary"] = table.summary();
         }
@@ -1566,19 +1565,8 @@ pub(in crate::isarch::fuzz) mod observe {
     ) -> Value {
         let allowed = mismatch_entries(allowed_rules(), external_allowed_mismatches, "规范允许差异");
         let known = mismatch_entries(known_bug_rules(), external_known_bugs, "已知硬件缺陷");
-        finish_with_rules(
-            sample,
-            generated,
-            platform,
-            symbols,
-            result,
-            trace,
-            log,
-            id,
-            &allowed,
-            &known,
-            known_bug_policy,
-        )
+        let rules = MismatchRules::new(&allowed, &known, known_bug_policy);
+        finish_with_rules(sample, generated, platform, symbols, result, trace, log, id, &rules)
     }
 }
 

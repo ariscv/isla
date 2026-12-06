@@ -1,4 +1,5 @@
 use super::*;
+use crate::isarch::isa::riscv::Riscv64Isa;
 use rand::RngCore;
 use serde_json::{json, Value};
 
@@ -294,12 +295,21 @@ fn p1b_path_aliases_start_at_one() {
         difftest: None,
     };
     let record = json!({"sample_id":0,"operator":"M1","parent_path_signature":123,"parent_class_id":0});
-    let judged = json!({"path_signature":123,"guard_vector":"0","sample":{"result":{"ctor":"Retire_Success"}}});
-    super::report::write(&options, &directory, &[sample], &[record], &[Some(judged)], &mut LogFeedback::default());
+    let judged = json!({"path_signature":123,"guard_vector":"0","sample":{"result":{"ctor":"Retire_Success","value":{"unit":true}}}});
+    super::report::write(
+        &options,
+        Some(&Riscv64Isa::new()),
+        &directory,
+        &[sample],
+        &[record],
+        &[Some(judged)],
+        &mut LogFeedback::default(),
+    );
     let ledger: serde_json::Value =
         serde_json::from_reader(std::fs::File::open(output.join("ledger.json")).unwrap()).unwrap();
     assert_eq!(ledger[0]["parent_path_alias"], "P01");
     assert_eq!(ledger[0]["actual_path_alias"], "P01");
+    assert_eq!(ledger[0]["judge_cause"], 0);
 }
 
 #[test]
@@ -537,6 +547,7 @@ fn mutation_metadata_identifies_current_corpus_entry() {
     let judged = json!({"path_signature":123,"guard_vector":"01","sample":{"result":{"ctor":"Retire_Success"}}});
     super::report::write(
         &options,
+        Some(&Riscv64Isa::new()),
         &directory,
         &[example_sample()],
         &[record],
@@ -575,11 +586,13 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
         known_bug_policy: KnownBugPolicy::Filter,
         difftest: None,
     };
-    let row = json!({"path_signature":123,"guard_vector":"0","sample":{"result":{"ctor":"Retire_Success"}}});
+    let sample = example_sample();
+    let row = json!({"path_signature":123,"guard_vector":"0","sample":{"result":sample.result}});
     super::report::write(
         &options,
+        Some(&Riscv64Isa::new()),
         &directory,
-        &[example_sample()],
+        &[sample],
         &[json!({"operator":"given"})],
         &[Some(row)],
         &mut LogFeedback::default(),
@@ -587,6 +600,7 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
     let ledger: serde_json::Value =
         serde_json::from_reader(std::fs::File::open(output.join("ledger.json")).unwrap()).unwrap();
     assert_eq!(ledger[0]["status"], "accepted");
+    assert_eq!(ledger[0]["judge_cause"], Value::Null);
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use super::classify::classify_log;
-use super::observe::{finish_result, MismatchTable};
+use super::observe::{finish_result, MismatchRules, MismatchTable};
 use super::*;
 use crate::isarch::fuzz::testcase::{self, EntryMode, Platform};
 use std::collections::BTreeMap;
@@ -170,8 +170,9 @@ fn mismatch_table_counts_exact_inputs_and_keeps_representatives() {
     let sample = legacy_sample(&fixture);
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     let generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
-    let mut table =
-        MismatchTable::new(&[], &super::observe::known_bug_rules(), crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let rules =
+        MismatchRules::new(&[], &super::observe::known_bug_rules(), crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let mut table = MismatchTable::new(&rules);
     let observation = &fixture["result"];
     assert_eq!(
         table.record(&sample, &generated, &platform, observation, "第一份")["known_rule"],
@@ -183,7 +184,8 @@ fn mismatch_table_counts_exact_inputs_and_keeps_representatives() {
     assert_eq!(summary["filtered_samples"], 2);
     assert_eq!(summary["groups"][0]["representative"], "第一份");
     let exact = json!({"key": fixture["result"]["mismatch"]["group_key"], "reason": "精确历史输入"});
-    let mut exact_table = MismatchTable::new(&[], &[exact], crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let exact_rules = MismatchRules::new(&[], &[exact], crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let mut exact_table = MismatchTable::new(&exact_rules);
     assert_eq!(exact_table.record(&sample, &generated, &platform, observation, "第三份")["filtered"], true);
     let mut changed = fixture["result"].clone();
     changed["dut_cause"] = json!(13);
@@ -208,10 +210,35 @@ fn external_exact_key_is_filtered_without_a_rule_id() {
         }]),
     );
     let known = super::observe::mismatch_entries(vec![], Some(&path), "已知硬件缺陷");
-    let mut table = MismatchTable::new(&[], &known, crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let rules = MismatchRules::new(&[], &known, crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let mut table = MismatchTable::new(&rules);
     let mismatch = table.record(&sample, &generated, &platform, &fixture["result"], "外部");
     assert_eq!(mismatch["filtered"], true);
     assert_eq!(mismatch["known_rule"], Value::Null);
+    assert_eq!(mismatch["rule_id"], Value::Null);
+}
+
+#[test]
+fn exact_key_keeps_rule_id_and_counts_matches() {
+    let mut fixture: Value =
+        serde_json::from_str(include_str!("../../../../tests/difftest_fixtures/008.json")).unwrap();
+    normalize_legacy_observation(&mut fixture);
+    let sample = legacy_sample(&fixture);
+    let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
+    let generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    let observation = &fixture["result"];
+    let exact = json!({"key":observation["mismatch"]["group_key"],"reason":"精确历史输入","rule_id":"R-EXACT-001"});
+    let rules = MismatchRules::new(&[], &[exact], crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let mut table = MismatchTable::new(&rules);
+    for sample_ref in ["第一份", "第二份"] {
+        let mismatch = table.record(&sample, &generated, &platform, observation, sample_ref);
+        assert_eq!(mismatch["category"], "known_bug");
+        assert_eq!(mismatch["rule_id"], "R-EXACT-001");
+    }
+    let summary = table.summary();
+    assert_eq!(summary["known_bug_entries"], 1);
+    assert_eq!(summary["mismatch_samples"], 2);
+    assert_eq!(summary["filtered_samples"], 2);
 }
 
 #[test]
@@ -224,11 +251,12 @@ fn external_exact_key_accepts_bare_or_machine_mode_empty_ptes() {
         "ref_cause": 5,
         "isla_consistent_side": "both"
     });
-    let table = MismatchTable::new(
+    let rules = MismatchRules::new(
         &[],
         &[json!({"key":key,"reason":"Bare/M 态精确规则"})],
         crate::isarch::fuzz::KnownBugPolicy::Filter,
     );
+    let table = MismatchTable::new(&rules);
     assert_eq!(table.summary()["known_bug_entries"], 1);
 }
 
@@ -243,11 +271,12 @@ fn empty_pte_exact_key_uses_instruction_effective_address() {
     generated.riscv_mut().pte_addresses.clear();
     let observation = json!({"dut_cause":5,"ref_cause":5,"isla_consistent_side":"both"});
     let key = super::observe::mismatch_key(&sample, &generated, &observation);
-    let mut table = MismatchTable::new(
+    let rules = MismatchRules::new(
         &[],
         &[json!({"key":key,"reason":"按有效地址匹配的空 PTE 精确规则"})],
         crate::isarch::fuzz::KnownBugPolicy::Filter,
     );
+    let mut table = MismatchTable::new(&rules);
 
     let mut changed_sample = sample.clone();
     changed_sample
@@ -279,7 +308,8 @@ fn split_mismatch_tables_apply_allowed_and_known_bug_policies() {
         crate::isarch::fuzz::KnownBugPolicy::Guide,
         crate::isarch::fuzz::KnownBugPolicy::Seed,
     ] {
-        let mut table = MismatchTable::new(&allowed, &super::observe::known_bug_rules(), policy);
+        let rules = MismatchRules::new(&allowed, &super::observe::known_bug_rules(), policy);
+        let mut table = MismatchTable::new(&rules);
         let mismatch = table.record(&sample, &generated, &platform, &fixture["result"], "允许");
         assert_eq!(mismatch["category"], "allowed_mismatch");
         assert_eq!(mismatch["filtered"], true);
@@ -290,7 +320,8 @@ fn split_mismatch_tables_apply_allowed_and_known_bug_policies() {
         (crate::isarch::fuzz::KnownBugPolicy::Guide, "guide", false),
         (crate::isarch::fuzz::KnownBugPolicy::Seed, "seed", false),
     ] {
-        let mut table = MismatchTable::new(&[], &super::observe::known_bug_rules(), policy);
+        let rules = MismatchRules::new(&[], &super::observe::known_bug_rules(), policy);
+        let mut table = MismatchTable::new(&rules);
         let mismatch = table.record(&sample, &generated, &platform, &fixture["result"], label);
         assert_eq!(mismatch["category"], "known_bug");
         assert_eq!(mismatch["policy"], label);
@@ -508,8 +539,9 @@ fn known_rule_does_not_filter_structural_or_successful_leaf_cases() {
             }
             _ => unreachable!(),
         }
-        let mut table =
-            MismatchTable::new(&[], &super::observe::known_bug_rules(), crate::isarch::fuzz::KnownBugPolicy::Filter);
+        let rules =
+            MismatchRules::new(&[], &super::observe::known_bug_rules(), crate::isarch::fuzz::KnownBugPolicy::Filter);
+        let mut table = MismatchTable::new(&rules);
         assert_eq!(
             table.record(&sample, &generated, &platform, &fixture["result"], mutation)["filtered"],
             false,
@@ -539,8 +571,9 @@ fn known_rule_finds_the_second_cross_page_leaf() {
         value: crate::isarch::target::RiscvPte::new(0x80200, 0x53).bits,
         expected_value: crate::isarch::target::RiscvPte::new(0x80200, 0x53).bits,
     });
-    let mut table =
-        MismatchTable::new(&[], &super::observe::known_bug_rules(), crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let rules =
+        MismatchRules::new(&[], &super::observe::known_bug_rules(), crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let mut table = MismatchTable::new(&rules);
     let mismatch = table.record(&sample, &generated, &platform, &fixture["result"], "跨页尾叶");
     assert_eq!(mismatch["known_rule"], "xs_leaf_ppn_af_over_permission_pf");
     assert_eq!(mismatch["filtered"], true);
@@ -852,8 +885,9 @@ fn live_scheduler_local_and_4090_five_samples_match_original() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let evidence = root.join("output/testcase-review-port");
     let live: Value = serde_json::from_reader(std::fs::File::open(evidence.join("live-config.json")).unwrap()).unwrap();
-    let original: Value =
+    let mut original: Value =
         serde_json::from_reader(std::fs::File::open(live["original_results"].as_str().unwrap()).unwrap()).unwrap();
+    normalize_legacy_observation(&mut original);
     let requested_node = live["node"].as_str();
     assert!(matches!(requested_node, None | Some("public-Super-Server" | "public-4090server")));
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();

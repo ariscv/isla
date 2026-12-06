@@ -2,6 +2,7 @@
 use super::corpus::{ClassIdentity, Directory};
 use super::io::{write_json, write_lines};
 use super::{Feedback, Options};
+use crate::isarch::isa::Isa;
 use isla_lib::executor::samples::Sample;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,6 +76,7 @@ pub(super) fn group_finding(groups: &mut BTreeMap<String, Value>, finding: &mut 
 
 pub fn write(
     options: &Options,
+    isa: Option<&dyn Isa>,
     directory: &Directory,
     samples: &[Sample],
     records: &[Value],
@@ -139,26 +141,13 @@ pub fn write(
         let exception = result
             .and_then(|r| r["value"]["struct"].as_object())
             .and_then(|fields| fields.values().find_map(|v| v["ctor"].as_str()));
-        let cause = exception.map(|e| match e {
-            "E_Fetch_Addr_Align" => 0,
-            "E_Fetch_Access_Fault" => 1,
-            "E_Illegal_Instr" => 2,
-            "E_Breakpoint" => 3,
-            "E_Load_Addr_Align" => 4,
-            "E_Load_Access_Fault" => 5,
-            "E_SAMO_Addr_Align" => 6,
-            "E_SAMO_Access_Fault" => 7,
-            "E_Fetch_Page_Fault" => 12,
-            "E_Load_Page_Fault" => 13,
-            "E_SAMO_Page_Fault" => 15,
-            _ => 0,
-        });
+        let cause = isa.zip(result).and_then(|(isa, result)| isa.expected_cause(result));
         ledger.push(json!({"scene":scene,"sample_id":sample.sample_id,"mutant":format!("mutant-{:04}",sample.sample_id),"operator":operator,
             "parent_sample_id":record["parent_sample_id"],"parent_path":parent.as_ref().map(|k|k.path_signature),
             "parent_path_alias":parent.as_ref().map(|k|&aliases[&k.path_signature]),"parent_class_id":record["parent_class_id"],
             "actual_path":actual.as_ref().map(|k|k.path_signature),"actual_path_alias":actual.as_ref().and_then(|k|aliases.get(&k.path_signature)),
             "actual_class_id":actual.as_ref().and_then(|k|directory.classes.get(k).map(|(c,_)|c)),"guard_vector":actual.as_ref().map(|k|&k.guard_vector),
-            "status":status,"result":result.map(|r|&r["ctor"]),"exception_type":exception,"judge_cause":cause.unwrap_or(0),
+            "status":status,"result":result.map(|r|&r["ctor"]),"exception_type":exception,"judge_cause":cause,
             "parent_identity":parent,"actual_identity":actual}));
         let features = json!({"class":actual,"result":result,"value_buckets": sample.pre_memory.iter().filter_map(|c|c.value).map(|b|b>>4).collect::<BTreeSet<_>>()});
         feedback.observe(sample.sample_id, &features);

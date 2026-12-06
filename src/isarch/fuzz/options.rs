@@ -1,6 +1,7 @@
 //! 公共命令选项与模式约束。
 use super::difftest::{Config, Selection};
 use super::platform::{CliOverrides, Platform, PlatformConfig};
+use isla_lib::config::read_merged_config;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -173,12 +174,19 @@ impl Options {
         let option = |name: &str| matches.opt_defined(name).then(|| matches.opt_str(name)).flatten();
         let platform_dir = option("platform-dir").map(PathBuf::from);
         let executor = option("executor");
-        let unified = if matches!(mode, Mode::Campaign)
-            && executor.as_deref() != Some("model")
-            && option("difftest-profile").is_none()
-        {
-            option("config")
-                .map(|path| PlatformConfig::load(Path::new(&path), platform_dir.as_deref()))
+        let config_path = option("config");
+        let legacy_profile = option("difftest-profile").is_some();
+        if let Some(path) = config_path.as_deref().filter(|_| executor.is_none() && legacy_profile) {
+            if read_merged_config(Path::new(path))?.get("platform").is_some() {
+                return Err(
+                    "带 [platform] 的 -C 配置与 --difftest-profile 同用时，必须显式指定 --executor difftest".into()
+                );
+            }
+        }
+        let unified = if matches!(mode, Mode::Campaign) && executor.as_deref() != Some("model") && !legacy_profile {
+            config_path
+                .as_deref()
+                .map(|path| PlatformConfig::load(Path::new(path), platform_dir.as_deref()))
                 .transpose()?
                 .flatten()
         } else {
@@ -469,8 +477,35 @@ mod cache_fuzz_tests {
         );
     }
 
+    #[test]
+    fn platform_config_with_legacy_profile_requires_explicit_difftest() {
+        let matches = parser()
+            .parse([
+                "--fuzz-mode",
+                "campaign",
+                "--fuzz-scenario",
+                "example",
+                "--fuzz-output",
+                "unused",
+                "--fuzz-control-percent",
+                "0",
+                "--path-cache-read",
+                "cache",
+                "-C",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/configs/riscv64_xiangshan.toml"),
+                "--difftest-profile",
+                "profile.json",
+            ])
+            .unwrap();
+        assert_eq!(
+            Options::parse(&matches).unwrap_err(),
+            "带 [platform] 的 -C 配置与 --difftest-profile 同用时，必须显式指定 --executor difftest"
+        );
+    }
+
     fn parser() -> getopts::Options {
         let mut parser = getopts::Options::new();
+        parser.optopt("C", "config", "", "FILE");
         for name in [
             "fuzz-mode",
             "fuzz-scenario",
