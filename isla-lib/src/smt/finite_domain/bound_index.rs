@@ -100,8 +100,17 @@ impl Shape {
     }
 }
 
-pub(super) fn classify<B: BV>(exp: &Exp<Sym>, prefix: &PathConditions<'_, B>, negated: bool) -> Shape {
-    fn walk<B: BV>(exp: &Exp<Sym>, prefix: &PathConditions<'_, B>, negated: bool, budget: &mut usize) -> Shape {
+pub(super) fn classify<'a, B: BV>(
+    exp: &Exp<Sym>,
+    prefix: &PathConditions<'a, B, impl TraceEventLookup<'a, B>>,
+    negated: bool,
+) -> Shape {
+    fn walk<'a, B: BV>(
+        exp: &Exp<Sym>,
+        prefix: &PathConditions<'a, B, impl TraceEventLookup<'a, B>>,
+        negated: bool,
+        budget: &mut usize,
+    ) -> Shape {
         use Exp::*;
         if *budget == 0 {
             return Shape::Check;

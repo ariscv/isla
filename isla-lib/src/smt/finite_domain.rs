@@ -11,8 +11,8 @@ mod prefix_index;
 mod projection;
 mod rewrites;
 mod scalar;
-use prefix_index::{BranchCandidates, Candidate, PathConditions, ProjectionCache};
-pub(super) use prefix_index::{PrefixIndex, BUFFERED};
+use prefix_index::{BranchCandidates, Candidate, PathConditions, ProjectionCache, TraceEventLookup};
+pub(super) use prefix_index::{PrefixIndex, TraceEvents, BUFFERED};
 use projection::{AnchorProjection, ProjectedFact};
 pub(crate) use scalar::{OperandBounds, ScalarChoice, ScalarLayout};
 
@@ -65,7 +65,10 @@ fn union(lhs: Bound, rhs: Bound) -> Bound {
     Some(lhs)
 }
 
-fn resolve<'a, 'prefix: 'a, B: BV>(mut exp: &'a Exp<Sym>, prefix: &PathConditions<'prefix, B>) -> &'a Exp<Sym> {
+fn resolve<'a, 'prefix: 'a, B: BV>(
+    mut exp: &'a Exp<Sym>,
+    prefix: &PathConditions<'prefix, B, impl TraceEventLookup<'prefix, B>>,
+) -> &'a Exp<Sym> {
     while let Exp::Var(sym) = exp {
         let Some(definition) = prefix.definition(*sym) else { break };
         exp = definition;
@@ -74,7 +77,10 @@ fn resolve<'a, 'prefix: 'a, B: BV>(mut exp: &'a Exp<Sym>, prefix: &PathCondition
 }
 
 // 只在布尔前提中沿缩写查找源表达式。原生翻译和候选锚点保留真实声明。
-fn resolve_guard<'a, 'prefix: 'a, B: BV>(mut exp: &'a Exp<Sym>, prefix: &PathConditions<'prefix, B>) -> &'a Exp<Sym> {
+fn resolve_guard<'a, 'prefix: 'a, B: BV>(
+    mut exp: &'a Exp<Sym>,
+    prefix: &PathConditions<'prefix, B, impl TraceEventLookup<'prefix, B>>,
+) -> &'a Exp<Sym> {
     loop {
         exp = resolve(exp, prefix);
         let Exp::Var(sym) = exp else { return exp };
@@ -637,17 +643,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 只在这次重试的作用域内建立索引，后续的保存点操作走同一入口。
     pub(crate) fn with_finite_domain<T>(&mut self, use_domain: impl FnOnce(&mut Self) -> T) -> T {
         assert!(self.finite_prefix.is_none(), "有限域索引必须只安装一次");
+        let trace_events = TraceEvents::new(&self.trace);
         let mut segments: Vec<_> =
             std::iter::successors(Some(&self.trace), |trace| trace.tail.as_ref().as_ref()).collect();
         let mut index = PrefixIndex::new(self.ctx);
         for trace in segments.drain(..).rev() {
             for (offset, event) in trace.head_events().enumerate() {
-                index.push(trace.checkpoints, offset, event, trace, &[]);
+                index.push(trace.checkpoints, offset, event, &trace_events, &[]);
             }
         }
         for (offset, event) in self.transaction_events.iter().enumerate() {
-            index.push(BUFFERED, offset, event, &self.trace, &self.transaction_events);
+            index.push(BUFFERED, offset, event, &trace_events, &self.transaction_events);
         }
+        drop(trace_events);
         self.finite_prefix = Some(index);
         let result = use_domain(self);
         self.finite_prefix = None;

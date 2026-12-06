@@ -4156,7 +4156,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let _ = &cost_scope;
         self.add_event_internal(&event);
         if let Some(prefix) = &mut self.finite_prefix {
-            prefix.push(self.trace.checkpoints, self.trace.head.len(), &event, &self.trace, &[]);
+            let trace = finite_domain::TraceEvents::new(&self.trace);
+            prefix.push(self.trace.checkpoints, self.trace.head.len(), &event, &trace, &[]);
         }
         self.trace.head.push(event);
     }
@@ -4174,11 +4175,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             || matches!(event.as_ref(), Event::Smt(Def::DefineEnum(..), ..))
         {
             if let Some(prefix) = &mut self.finite_prefix {
+                let trace = finite_domain::TraceEvents::new(&self.trace);
                 prefix.push(
                     finite_domain::BUFFERED,
                     self.transaction_events.len(),
                     &event,
-                    &self.trace,
+                    &trace,
                     &self.transaction_events,
                 );
             }
@@ -4294,11 +4296,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
         }
         assert!(checkpoints.len() == num);
+        let trace_events = trace.as_ref().as_ref().map(finite_domain::TraceEvents::new);
         for (segment, trace) in checkpoints.into_iter().rev().enumerate() {
             for (offset, event) in trace.head_events().enumerate() {
                 self.add_event_internal(event);
                 if let Some(prefix) = &mut self.finite_prefix {
-                    prefix.push(segment, offset, event, trace, &[]);
+                    prefix.push(segment, offset, event, trace_events.as_ref().unwrap(), &[]);
                 }
             }
         }

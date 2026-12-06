@@ -342,7 +342,7 @@ impl<'ctx> PrefixIndex<'ctx> {
         segment: usize,
         offset: usize,
         event: &Event<B>,
-        trace: &Trace<B>,
+        trace: &TraceEvents<'_, B>,
         buffered: &[Arc<Event<B>>],
     ) {
         #[cfg(test)]
@@ -532,12 +532,15 @@ impl<'ctx> PrefixIndex<'ctx> {
         buffered: &[Arc<Event<B>>],
     ) {
         let retained = self.assertions.partition_point(|p| *p < Position(BUFFERED, offset));
-        self.bound_index.truncate(retained);
+        // 分类读取已有绑定和断言，生成的形状直接写入取出的上界索引。
+        let mut bounds = std::mem::take(&mut self.bound_index);
+        bounds.truncate(retained);
+        let view = PathConditions::from_parts(self, TraceEvents::new(trace), buffered, &[]);
         for i in retained..self.assertions.len() {
-            let view = PathConditions::from_parts(self, trace, buffered, &[]);
             let shape = bound_index::classify(view.ordinary_assertion(i), &view, false);
-            self.bound_index.push(shape);
+            bounds.push(shape);
         }
+        self.bound_index = bounds;
     }
 
     fn clear_candidate_caches(&mut self, preserve: usize) {
@@ -730,17 +733,54 @@ impl<'ctx> PrefixIndex<'ctx> {
     }
 }
 
-pub(super) struct PathConditions<'a, B> {
+pub(super) struct PathConditions<'a, B, E = TraceEvents<'a, B>> {
     pub(super) index: &'a PrefixIndex<'a>,
-    current: SegmentEvents<'a, B>,
+    trace: E,
     buffered: &'a [Arc<Event<B>>],
     guards: &'a [Exp<Sym>],
+}
+
+/// 读取单次查询或登记批次涉及的轨迹位置，按需为每段建立冻结块索引。
+pub(in crate::smt) struct TraceEvents<'a, B> {
+    current: SegmentEvents<'a, B>,
     published: OnceCell<Vec<SegmentEvents<'a, B>>>,
+}
+
+pub(super) trait TraceEventLookup<'a, B> {
+    fn event(&self, segment: usize, offset: usize) -> &'a Event<B>;
+}
+
+impl<'a, B> TraceEvents<'a, B> {
+    pub(in crate::smt) fn new(trace: &'a Trace<B>) -> Self {
+        Self { current: SegmentEvents::new(trace), published: OnceCell::new() }
+    }
+}
+
+impl<'a, 'trace: 'a, B> TraceEventLookup<'a, B> for TraceEvents<'trace, B> {
+    fn event(&self, segment: usize, offset: usize) -> &'a Event<B> {
+        let trace = self.current.trace;
+        if segment == trace.checkpoints {
+            self.current.event(offset)
+        } else {
+            self.published.get_or_init(|| {
+                std::iter::successors(trace.tail.as_ref().as_ref(), |trace| trace.tail.as_ref().as_ref())
+                    .map(SegmentEvents::new)
+                    .collect()
+            })[trace.checkpoints - 1 - segment]
+                .event(offset)
+        }
+    }
+}
+
+impl<'a, B, E: TraceEventLookup<'a, B>> TraceEventLookup<'a, B> for &E {
+    fn event(&self, segment: usize, offset: usize) -> &'a Event<B> {
+        E::event(self, segment, offset)
+    }
 }
 
 struct SegmentEvents<'a, B> {
     trace: &'a Trace<B>,
-    // 只在当前前缀视图实际读取冻结投影时登记块引用。
+    // 只在首次读取本段的冻结投影时登记块引用。
     projected: OnceCell<Vec<&'a error_snapshot::Segment<B>>>,
 }
 
@@ -754,38 +794,62 @@ impl<'a, B> SegmentEvents<'a, B> {
     }
 }
 
-impl<'a, B: BV> PathConditions<'a, B> {
-    fn from_parts(
-        index: &'a PrefixIndex<'a>,
-        trace: &'a Trace<B>,
-        buffered: &'a [Arc<Event<B>>],
-        guards: &'a [Exp<Sym>],
-    ) -> Self {
-        Self { index, current: SegmentEvents::new(trace), buffered, guards, published: OnceCell::new() }
-    }
-
-    pub(super) fn new(solver: &'a Solver<'_, B>) -> Option<Self> {
-        let index = solver.finite_prefix.as_ref()?;
-        // 已发布断言保留发布时的绑定，不能用重绑后的符号表解释。
-        (index.rebindings == 0)
-            .then(|| Self::from_parts(index, &solver.trace, &solver.transaction_events, &solver.transaction_conditions))
+impl<'a, B: BV, E: TraceEventLookup<'a, B>> PathConditions<'a, B, E> {
+    fn from_parts(index: &'a PrefixIndex<'a>, trace: E, buffered: &'a [Arc<Event<B>>], guards: &'a [Exp<Sym>]) -> Self {
+        Self { index, trace, buffered, guards }
     }
 
     fn event(&self, position: Position) -> &'a Event<B> {
         let Position(segment, offset) = position;
         if segment == BUFFERED {
             &self.buffered[offset]
-        } else if segment == self.current.trace.checkpoints {
-            self.current.event(offset)
         } else {
-            let trace = self.current.trace;
-            self.published.get_or_init(|| {
-                std::iter::successors(trace.tail.as_ref().as_ref(), |trace| trace.tail.as_ref().as_ref())
-                    .map(SegmentEvents::new)
-                    .collect()
-            })[trace.checkpoints - 1 - segment]
-                .event(offset)
+            self.trace.event(segment, offset)
         }
+    }
+
+    pub(super) fn definition(&self, sym: Sym) -> Option<&'a Exp<Sym>> {
+        match self.event(*self.index.symbols.get(&sym)?) {
+            Event::Smt(Def::DefineConst(_, exp), ..) => Some(exp),
+            _ => self.abbreviation(sym, DefAttrs::is_value_abbreviation),
+        }
+    }
+
+    pub(super) fn guard_abbreviation(&self, sym: Sym) -> Option<&'a Exp<Sym>> {
+        self.abbreviation(sym, DefAttrs::is_guard_abbreviation)
+    }
+
+    fn abbreviation(&self, sym: Sym, matches: impl FnOnce(DefAttrs) -> bool) -> Option<&'a Exp<Sym>> {
+        let Event::Smt(Def::Assert(equality), attrs, _) = self.event(*self.index.abbreviations.get(&sym)?) else {
+            unreachable!("缩写位置必须引用等式断言");
+        };
+        matches(*attrs).then(|| abbreviation_parts(equality).1)
+    }
+
+    fn assertion(&self, position: Position) -> &'a Exp<Sym> {
+        match self.event(position) {
+            Event::Smt(Def::Assert(exp), ..) => exp,
+            _ => unreachable!("断言索引必须指向断言"),
+        }
+    }
+
+    pub(super) fn ordinary_assertion(&self, index: usize) -> &'a Exp<Sym> {
+        self.assertion(self.index.assertions[index])
+    }
+}
+
+impl<'a, B: BV> PathConditions<'a, B> {
+    pub(super) fn new(solver: &'a Solver<'_, B>) -> Option<Self> {
+        let index = solver.finite_prefix.as_ref()?;
+        // 已发布断言保留发布时的绑定，不能用重绑后的符号表解释。
+        (index.rebindings == 0).then(|| {
+            Self::from_parts(
+                index,
+                TraceEvents::new(&solver.trace),
+                &solver.transaction_events,
+                &solver.transaction_conditions,
+            )
+        })
     }
 
     pub(super) fn known_choice(&self, solver: &Solver<'_, B>, guard: &Exp<Sym>) -> Option<bool> {
@@ -809,24 +873,6 @@ impl<'a, B: BV> PathConditions<'a, B> {
 
     pub(super) fn definition_inputs(&self, sym: Sym) -> Option<&'a [Sym]> {
         self.index.definition_inputs.get(&sym).map(Box::as_ref)
-    }
-
-    pub(super) fn definition(&self, sym: Sym) -> Option<&'a Exp<Sym>> {
-        match self.event(*self.index.symbols.get(&sym)?) {
-            Event::Smt(Def::DefineConst(_, exp), ..) => Some(exp),
-            _ => self.abbreviation(sym, DefAttrs::is_value_abbreviation),
-        }
-    }
-
-    pub(super) fn guard_abbreviation(&self, sym: Sym) -> Option<&'a Exp<Sym>> {
-        self.abbreviation(sym, DefAttrs::is_guard_abbreviation)
-    }
-
-    fn abbreviation(&self, sym: Sym, matches: impl FnOnce(DefAttrs) -> bool) -> Option<&'a Exp<Sym>> {
-        let Event::Smt(Def::Assert(equality), attrs, _) = self.event(*self.index.abbreviations.get(&sym)?) else {
-            unreachable!("缩写位置必须引用等式断言");
-        };
-        matches(*attrs).then(|| abbreviation_parts(equality).1)
     }
 
     pub(super) fn assertions(&self) -> impl Iterator<Item = &'a Exp<Sym>> + '_ {
@@ -877,10 +923,6 @@ impl<'a, B: BV> PathConditions<'a, B> {
             total = intersect(total, bound(guard, subject, self, false, &mut memo));
         }
         total
-    }
-
-    pub(super) fn ordinary_assertion(&self, index: usize) -> &'a Exp<Sym> {
-        self.assertion(self.index.assertions[index])
     }
 
     pub(super) fn ordinary_assertion_count(&self) -> usize {
@@ -1026,13 +1068,6 @@ impl<'a, B: BV> PathConditions<'a, B> {
             }
         }
         false
-    }
-
-    fn assertion(&self, position: Position) -> &'a Exp<Sym> {
-        match self.event(position) {
-            Event::Smt(Def::Assert(exp), ..) => exp,
-            _ => unreachable!("断言索引必须指向断言"),
-        }
     }
 
     /// 活动臂条件及已发布的路径断言。缓冲内可能包含尚待认证的出口约束。

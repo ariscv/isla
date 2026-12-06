@@ -153,6 +153,39 @@ fn finite_domain_reads_frozen_definitions_across_sparse_blocks() {
 }
 
 #[test]
+fn finite_domain_checkpoint_replay_indexes_frozen_blocks_once() {
+    configure_tastic(Tactic::Qfaufbv);
+    let mut config = Config::new();
+    config.solver_options.finite_domain_enumeration = true;
+    let context = Context::new(config);
+    let mut source = Solver::<B64>::new(&context);
+    let location = SourceLoc::unknown();
+    let input = source.declare_bitvector(8, location);
+    let entry = checkpoint(&mut source);
+    source.start_transaction();
+    let oldest = source.define_bitvector(bits64(7, 8), location);
+    for _ in 1..256 {
+        source.cycle_count();
+    }
+    let equality = Exp::Eq(Box::new(Exp::Var(input)), Box::new(Exp::Var(oldest)));
+    source.assert(equality.clone());
+    let selected: Vec<_> = (0..=256).map(|i| i % 64 == 0).collect();
+    let projected = error_snapshot::SnapshotBlocks::default().project(&source.transaction_events, &selected);
+    // 首条断言在第五个冻结块，其余三条在后续检查点，均引用最旧块中的定义。
+    let mut trace = Trace {
+        checkpoints: entry.num + 1,
+        head: vec![Event::Smt(Def::Assert(equality), DefAttrs::default(), location); 3],
+        tail: Arc::new(Some(Trace { checkpoints: entry.num, projected, tail: entry.trace, ..Trace::new() })),
+        ..Trace::new()
+    };
+
+    error_snapshot::PROJECTED_BLOCK_VISITS.set(0);
+    let replayed = Solver::<B64>::from_checkpoint(&context, trace.checkpoint(source.next_var));
+    assert_eq!(error_snapshot::PROJECTED_BLOCK_VISITS.get(), 5, "整个检查点重放批次只扫描一次冻结块链");
+    values(&replayed, input, &[7]);
+}
+
+#[test]
 fn finite_domain_prefix_shares_fork_candidates_and_does_not_revisit_events() {
     configure_tastic(Tactic::Qfaufbv);
     let context = Context::new(Config::new());
