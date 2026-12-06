@@ -1421,7 +1421,7 @@ fn exceptional_cross_page_store_fills_the_rest_of_a_partially_written_slot() {
 
     const VA: u64 = 0x2000_0ffc;
     const PA: u64 = 0x8240_0ffc;
-    let (mut sample, mut platform) = load_with_leaf_mapping(PA, 0, 0x43, Some("E_Store_Access_Fault"));
+    let (mut sample, mut platform) = load_with_leaf_mapping(PA, 0, 0x43, Some("E_SAMO_Access_Fault"));
     set_scalar_instruction(&mut sample, Access::Store, 8, false);
     sample.pre_registers.insert("x2".into(), json!({"bits": format!("{:064b}", 0x2211u64)}));
     platform.isla["scenario"]["instructions"] = json!([0x0020_b023]);
