@@ -1,7 +1,57 @@
-use super::ground::{eval_assertion, AstEvaluator};
+use super::ground::{eval_assertion, fold_shallow, AstEvaluator};
 use super::*;
 use std::rc::Rc;
 use Exp::*;
+
+#[test]
+fn shallow_fold_preserves_literal_widths_and_exact_ast_results() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let guard = solver.declare_const(Ty::Bool, loc);
+    let guard = solver.translate_exp(&Var(guard));
+    let symbol = solver.declare_bitvector(8, loc);
+    let symbol = solver.translate_exp(&Var(symbol));
+    let truth = Ast::mk_bool(&ctx, true);
+    let falsity = Ast::mk_bool(&ctx, false);
+    let one = Ast::mk_bv_u64(&ctx, 8, 1);
+    let two = Ast::mk_bv_u64(&ctx, 8, 2);
+    let three = Ast::mk_bv_u64(&ctx, 8, 3);
+    let composite = one.mk_bvadd(&two);
+    let id = solver.get_enum(Name::from_u32(903), 2);
+    let member = Ast::mk_enum_member(&solver.enums, id, 0);
+    let bits129 = Ast::mk_bv(&ctx, 129, &(0..129).map(|i| i == 128).collect::<Vec<_>>());
+    let bits130 = Ast::mk_bv_u64(&ctx, 130, 0);
+    for literal in [truth.clone(), falsity.clone(), one.clone(), bits129.clone()] {
+        assert_eq!(fold_shallow(&literal).unwrap().z3_ast, literal.z3_ast);
+    }
+    for (input, expected) in [
+        (truth.mk_not(), &falsity),
+        (symbol.mk_eq(&symbol), &truth),
+        (member.mk_eq(&member), &truth),
+        (composite.clone(), &three),
+        (three.extract(0, 0), &Ast::mk_bv_u64(&ctx, 1, 1)),
+        (truth.ite(&one, &symbol), &one),
+        (falsity.ite(&symbol, &two), &two),
+        (guard.ite(&two, &two), &two),
+        (guard.ite(&bits129, &bits129), &bits129),
+    ] {
+        assert_eq!(fold_shallow(&input).unwrap().z3_ast, expected.z3_ast);
+    }
+    for input in [
+        symbol.clone(),
+        member,
+        bits130,
+        guard.ite(&one, &two),
+        truth.ite(&composite, &two),
+        symbol.mk_bvadd(&one),
+        composite.mk_bvadd(&one),
+        two.mk_bvudiv(&one),
+    ] {
+        assert!(fold_shallow(&input).is_none());
+    }
+}
 
 #[test]
 fn finite_domain_witness_short_circuit_skips_single_assertion_simplification() {
