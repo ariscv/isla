@@ -20,6 +20,11 @@ PROPERTY = HERE.parent / "property"
 MODES = ("off", "recursive", "flat")
 PROFILES = ("default", "long")
 BITVECTORS = ("64", "129")
+THREAD_MATRIX = (1, 2, 4)
+REMOVED_PATH_MERGE_OPTIONS = {
+    "min_arm_instructions", "arm_cost_ratio_percent", "min_error_leaves",
+    "max_fragments", "step_budget", "max_merge_depth",
+}
 LOOP_COUNTERS = ("symbolic_loop_decisions", "decided_read_ite_refs")
 LOOP_CHECKS = (*LOOP_COUNTERS, "round_guard", "read_data_ite")
 KEBAB_NAME = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
@@ -61,6 +66,7 @@ DEFAULTS = {
     "refutation_windows": None,
     "capability_xfails": None,
     "finite_merge": False,
+    "thread_matrix": False,
     **dict.fromkeys(LOOP_CHECKS),
 }
 
@@ -314,7 +320,7 @@ def read_scene(path):
     expected = scene["expected_outcomes"]
     require(isinstance(expected, list), "expected_outcomes 须逐项列出输入、值和事件")
     access_spec = any(isinstance(row, dict) and "accesses" in row for row in expected)
-    for key in ("sequential_ram", "reverse_region_ready", "finite_merge"):
+    for key in ("sequential_ram", "reverse_region_ready", "finite_merge", "thread_matrix"):
         require(type(scene[key]) is bool, f"{key} 须是布尔值")
     ordered_primitives = scene["ordered_primitives"]
     require(isinstance(ordered_primitives, list) and all(map(is_name, ordered_primitives))
@@ -357,6 +363,9 @@ def read_scene(path):
                                                for key, value in overrides.items())
             and not (overrides.keys() & {"enabled", "strategy"}),
             "path_merge 须逐项设置路径合并标量选项，enabled 和 strategy 由运行模式指定")
+    if group == "parallel" or scene["thread_matrix"]:
+        removed = overrides.keys() & REMOVED_PATH_MERGE_OPTIONS
+        require(not removed, f"线程矩阵使用了已删除的路径合并选项 {sorted(removed)}")
     rejection = scene["root_rejection"]
     require(rejection is None or (isinstance(rejection, dict)
             and rejection.keys() == {"function", "branch_pc", "pc", "stage", "reason"}
@@ -859,6 +868,7 @@ class ModeResult:
     capability_failures: dict = field(default_factory=dict)
     expected_failures: dict = field(default_factory=dict)
     shape_capture: tuple | None = None
+    threads: int | None = None
 
 
 def reason_key(reason):
@@ -870,7 +880,7 @@ def rejects_as(row, reason):
     return reason_key(row.get("reason")) == reason_key(reason)
 
 
-def config_text(scene, profile, mode):
+def config_text(scene, profile, mode, *, threads=None):
     enabled = mode != "off"
     includes = [str(ROOT / "configs/plain.toml")]
     if profile == "long":
@@ -881,6 +891,8 @@ def config_text(scene, profile, mode):
     if scene["assertion_inputs"] is not None:
         options["arm_error_leaf"] = True
     diagnostics = {}
+    if threads == 1:
+        diagnostics["progress"] = True
     if enabled and scene["report_native_checks"] is not None:
         diagnostics["probe_query_timings"] = True
     options.update(scene["path_merge"])
@@ -1182,8 +1194,10 @@ def record_diagnostic(result, name, observe):
         result.errors.append(f"{name} {error}")
 
 
-def run_mode(scene, source, profile, mode, binary, directory, seconds, *, reverse=False, expected_failures=None, capture_shape=False):
-    result = ModeResult()
+def run_mode(scene, source, profile, mode, binary, directory, seconds, *, reverse=False, expected_failures=None,
+             capture_shape=False, threads=None):
+    result = ModeResult(threads=threads)
+    model = (directory.parent if threads is None else directory.parent.parent) / "model.ir"
     output_name = f"{mode}-reverse" if reverse else mode
     target = directory / f"{output_name}.paths.{"jsonl" if capture_shape else "json"}"
     stats = directory / f"{output_name}.stats.json"
@@ -1204,13 +1218,13 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
     try:
         target.unlink(missing_ok=True)
         stats.unlink(missing_ok=True)
-        config.write_text(config_text(scene, profile, mode), encoding="utf-8")
-        command = [str(binary), "-A", str(directory.parent / "model.ir"), "-C", str(config)]
+        config.write_text(config_text(scene, profile, mode, threads=threads), encoding="utf-8")
+        command = [str(binary), "-A", str(model), "-C", str(config)]
         detailed = (local_rejections is not None or prefix_rejection or root_rejection or rejection_specs
                     or root_rejection_count is not None or read_data_ite)
         diagnostic_level = "detail" if detailed else (
             "summary" if loop_observations else None)
-        command.extend(["-p", "prop", "-T", "2",
+        command.extend(["-p", "prop", "-T", str(threads if threads is not None else 2),
                    "--dump-paths", str(target), "--scenario-observations",
                    "--scenario-stats", str(stats),
                    *(["--dump-paths-jsonl"] if capture_shape else []),
@@ -1236,6 +1250,11 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
                 result.diagnostics.update(observed_stats)
             else:
                 result.errors.append("stats 统计 JSON 须为对象")
+        if threads == 1:
+            claimed = process.stderr.splitlines().count("[REGION_ARM] worker_claimed")
+            result.diagnostics["worker_claimed"] = claimed
+            if claimed != 0:
+                result.errors.append(f"worker_claimed 期望 0 次，实际 {claimed} 次")
         with target.open(encoding="utf-8") as stream:
             paths = [json.loads(line) for line in stream] if capture_shape else json.load(stream)
         require(isinstance(paths, list) and all(isinstance(path, dict) for path in paths),
@@ -1264,7 +1283,7 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
         if enabled and scene["report_native_checks"] is not None:
             spec = scene["report_native_checks"]
             record_diagnostic(result, "report_native_checks", lambda: report_native_checks(
-                spec, source, directory.parent / "model.ir", process.stderr))
+                spec, source, model, process.stderr))
             if "report_native_checks" in result.diagnostics and result.diagnostics["report_native_checks"] != spec["count"]:
                 result.errors.append(f"report_native_checks 第 {spec['line']} 行期望 {spec['count']} 次，"
                                      f"实际 {result.diagnostics['report_native_checks']} 次")
@@ -1337,11 +1356,15 @@ def run_mode(scene, source, profile, mode, binary, directory, seconds, *, revers
     return result
 
 
-def run_profile(scene, source, profile, binary, directory, seconds, *, bitvector="64", capture_shape=False):
+def run_profile(scene, source, profile, binary, directory, seconds, *, bitvector="64", capture_shape=False,
+                threads=None):
+    if threads is not None:
+        directory /= f"T{threads}"
     directory.mkdir(parents=True, exist_ok=True)
     markers = scene["capability_xfails"] or {}
     results = {mode: run_mode(scene, source, profile, mode, binary, directory, seconds,
-                              expected_failures=markers.get((bitvector, profile, mode)), capture_shape=capture_shape)
+                              expected_failures=markers.get((bitvector, profile, mode)), capture_shape=capture_shape,
+                              threads=threads)
                for mode in MODES}
     for mode, result in results.items():
         result.expected_failures = markers.get((bitvector, profile, mode), {})
@@ -1351,7 +1374,7 @@ def run_profile(scene, source, profile, binary, directory, seconds, *, bitvector
         for mode in ("recursive", "flat"):
             forward = results[mode]
             reverse = run_mode(scene, source, profile, mode, binary, directory, seconds, reverse=True,
-                               expected_failures=forward.expected_failures)
+                               expected_failures=forward.expected_failures, threads=threads)
             forward.reverse_diagnostics = reverse.diagnostics
             forward.errors.extend(reverse.errors)
             forward.assertions.extend(reverse.assertions)
@@ -1410,17 +1433,38 @@ def run_scene(scene, source, binaries, plugin, directory, seconds, *, shape_chec
         except (CheckError, OSError) as error:
             status, errors = "FAIL", [str(error)]
     records = []
+    matrix = THREAD_MATRIX if scene["group"] == "parallel" or scene["thread_matrix"] else (None,)
     for width, binary in binaries.items():
         for profile in PROFILES:
-            if scene["status"] == "todo" or errors:
-                results = {mode: ModeResult(status=status, errors=errors.copy()) for mode in MODES}
-            else:
-                results = run_profile(scene, source, profile, binary, directory / f"B{width}-{profile}", seconds,
-                                      bitvector=width, capture_shape=shape_check)
-            records.append((scene, f"B{width}", profile, results))
+            for threads in matrix:
+                if scene["status"] == "todo" or errors:
+                    results = {mode: ModeResult(status=status, errors=errors.copy(), threads=threads) for mode in MODES}
+                else:
+                    results = run_profile(scene, source, profile, binary, directory / f"B{width}-{profile}", seconds,
+                                          bitvector=width, capture_shape=shape_check, threads=threads)
+                    if threads == 1:
+                        baseline = results
+                    elif threads is not None:
+                        verify_thread_equivalence(baseline, results)
+                records.append((scene, f"B{width}", profile, results))
     if shape_check and scene["status"] != "todo" and not errors:
         verify_shapes(scene, source, directory, records, seconds, bless)
     yield from records
+
+
+def verify_thread_equivalence(baseline, results):
+    for mode, result in results.items():
+        serial = baseline[mode]
+        if serial.observations is None or result.observations is None:
+            result.errors.append("无法与 -T 1 的逐输入观测比较")
+        elif serial.observations[0] != result.observations[0]:
+            result.errors.append(f"-T 1 与 -T {result.threads} 的逐输入观测不同")
+        elif serial.observations[1] != result.observations[1]:
+            result.errors.append(f"-T 1 与 -T {result.threads} 的完成路径输入划分不同")
+        if ((serial.diagnostics or {}).get("join_probes") != (result.diagnostics or {}).get("join_probes")):
+            result.errors.append(f"-T 1 与 -T {result.threads} 的汇合探针输入划分不同")
+        if result.errors:
+            result.status = "FAIL"
 
 
 def verify_shapes(scene, source, directory, records, seconds, bless):
@@ -1430,12 +1474,13 @@ def verify_shapes(scene, source, directory, records, seconds, bless):
     target = source.with_suffix(".shape.kdl")
     allowed = tuple(dict.fromkeys((scene["observe"], *scene["registers"])))
     actual_source = source.read_text(encoding="utf-8")
-    all_results = {(width, profile, mode): result for _, width, profile, results in records
+    all_results = {(width, profile, mode, result.threads): result for _, width, profile, results in records
                    for mode, result in results.items()}
 
     def fail(cell, message):
         result = all_results[cell]
-        result.errors.append(f"形状 {source.stem} {cell[0]}/{cell[1]}/{cell[2]} > {message}")
+        thread = f"/T{cell[3]}" if cell[3] is not None else ""
+        result.errors.append(f"形状 {source.stem} {cell[0]}/{cell[1]}/{cell[2]}{thread} > {message}")
         result.status = "FAIL"
 
     observe = allowed
@@ -1480,7 +1525,7 @@ def verify_shapes(scene, source, directory, records, seconds, bless):
     comparison = Comparison(scene["inputs"], domain, seconds, replay, query, equivalence, output_dir=directory)
     generated = {}
     for key, cell in cells.items():
-        width, profile, mode = key
+        width, profile, mode, threads = key
         try:
             require(key not in malformed, malformed.get(key))
             result = all_results[key]
@@ -1497,7 +1542,7 @@ def verify_shapes(scene, source, directory, records, seconds, bless):
                 expected = generated.get(key_mode)
                 if expected is None:
                     expected = draft_tree(actual, comparison.guards, outcomes)
-                comparison.check(expected, actual, f"mode {mode} 的共用位宽期望")
+                comparison.check(expected, actual, f"mode {mode} 的共用形状期望")
                 generated[key_mode] = expected
             else:
                 expected, context = select_mode(modes, profile, mode)
@@ -1506,6 +1551,8 @@ def verify_shapes(scene, source, directory, records, seconds, bless):
             fail(key, str(error))
 
     if bless and generated:
+        if any(result.threads is not None and result.status not in {"PASS", "XFAIL"} for result in all_results.values()):
+            return
         content = render_file(scene["id"], observe, generated)
         try:
             modes, _ = parse(content, scene["id"])
@@ -1532,9 +1579,12 @@ def summary(records):
             "| --- | --- | --- | --- | --- | --- |"]
     for scene, width, profile, results in records:
         cells = [result.status for result in results.values()]
-        rows.append("| " + " | ".join([scene["id"], width, profile, *cells]) + " |")
+        threads = results[MODES[0]].threads
+        config = profile if threads is None else f"{profile} / T{threads}"
+        rows.append("| " + " | ".join([scene["id"], width, config, *cells]) + " |")
     stale = [
-        f"- XPASS {scene['id']} / {width} / {profile} / {mode} / {check}（{reason}）"
+        f"- XPASS {scene['id']} / {width} / {profile} / {mode}"
+        f"{f' / T{result.threads}' if result.threads is not None else ''} / {check}（{reason}）"
         for scene, width, profile, results in records
         for mode, result in results.items()
         for check, reason in sorted(stale_capability_checks(result).items())
@@ -1560,7 +1610,8 @@ def details(records):
                 messages = "\n".join([*result.errors, *result.assertions, *checks])
                 if scene["reason"] and result.status in ("FAIL", "XFAIL"):
                     messages += f"\n{scene['reason']}"
-                yield f"{scene['id']} / {width} / {profile} / {mode} / {result.status}\n{messages}{suffix}".rstrip()
+                threads = f" / T{result.threads}" if result.threads is not None else ""
+                yield f"{scene['id']} / {width} / {profile} / {mode}{threads} / {result.status}\n{messages}{suffix}".rstrip()
 
 
 def write_results(directory, records):
@@ -1571,6 +1622,8 @@ def write_results(directory, records):
                    "status": result.status, "diagnostics": result.diagnostics,
                    "reverse_diagnostics": result.reverse_diagnostics,
                    "errors": result.errors, "shape_differences": result.assertions}
+            if result.threads is not None:
+                row["threads"] = result.threads
             if has_loop_checks(scene) or finite_merge_capability(scene) or result.capability_failures:
                 row["capability_failures"] = result.capability_failures
                 row["expected_capability_failures"] = result.expected_failures
@@ -1600,7 +1653,7 @@ def write_report(path, scenes, table, diagnostics):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--path-merge-filter", default=".", help="场景名称正则")
+    parser.add_argument("--path-merge-filter", default=".", help="场景名称或分组/场景名称正则")
     parser.add_argument("--property-bin-dir", type=Path, default=ROOT / "target/debug")
     parser.add_argument("--plugin", type=Path, default=ROOT / "isla-sail/plugin.cmxs")
     parser.add_argument("--scenarios-dir", type=Path, default=HERE / "scenarios")
@@ -1616,7 +1669,8 @@ def main():
         scenes = []
         names = set()
         for source in sorted(args.scenarios_dir.resolve().glob("*/*.sail")):
-            if selector.search(source.stem) and (args.bless is None or source.stem in args.bless):
+            if (selector.search(source.stem) or selector.search(f"{source.parent.name}/{source.stem}")) and (
+                    args.bless is None or source.stem in args.bless):
                 require(source.stem not in names, f"场景名重复：{source.stem}")
                 names.add(source.stem)
                 try:

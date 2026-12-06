@@ -77,10 +77,13 @@ def structure(nodes, observe):
         if kind == "join":
             resumed = [target for target in parked if target == at]
             parked = [target for target in parked if target != at]
-            # KDL 无显式 catch 目标。结构比较会核对抛出股实际在哪个汇合点恢复。
-            if None in parked and location[2] != "end":
-                resumed.extend(target for target in parked if target is None)
-                parked = [target for target in parked if target is not None]
+            # 普通前沿先满足来股数。挂起异常可越过内部汇合，实际捕获位置由结构比较核对。
+            required = sum(len(group.args) for group in node.children) if node.children else 2
+            missing = max(0, required - fronts - len(resumed))
+            if location[2] != "end":
+                for _ in range(min(missing, parked.count(None))):
+                    parked.remove(None)
+                    resumed.append(None)
             available = fronts + len(resumed)
             check(available >= 2, f"{context} 没有至少两股可以汇合")
             if node.children:

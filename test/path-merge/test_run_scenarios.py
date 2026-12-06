@@ -18,6 +18,30 @@ from run_scenarios import (CheckError, DEFAULTS, ModeResult, config_text, count_
 
 
 class ShapeExpectations(unittest.TestCase):
+    def test_throw_stays_parked_across_normal_arm_join(self):
+        from shape_expectations import parse
+
+        modes, _ = parse("""shape caught
+mode merged {
+    fork choose at="callee:1" {
+        arm "a" { throw fail at="callee:2"; }
+        arm "(not a)" {
+            fork choose-normal at="callee:3" {
+                arm "b"
+                arm "(not b)"
+            }
+        }
+    }
+    join normal at="callee:4"
+    join caught at="prop:5"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+    }
+}
+""", "caught")
+        self.assertEqual([node.args[0] for node in modes["default", "merged"]], ["choose", "normal", "caught", "done"])
+
     @staticmethod
     def symbolic_leaves(nodes, smtlib, reachable):
         from shape_expectations import LeafEvidence
@@ -920,6 +944,80 @@ class SceneConfiguration(unittest.TestCase):
                     'finite_merge = true\nexpected_outcomes = [{input = [], values = {out_value = "true"}, accesses = []}]',
                     path)))
                 self.assertTrue(has_loop_checks(parse_scene("symbolic_loop_decisions = 0", path)))
+
+
+class ThreadMatrix(unittest.TestCase):
+    def exercise(self, claimed="", *, scenario="parallel/diamond", header="", different=False):
+        scene = parse_scene(header, scenario)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            calls = []
+
+            def run_property(command, seconds, *, cwd, **kwargs):
+                if command[0] == "sail":
+                    (cwd / "model.ir").touch()
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                threads = int(command[command.index("-T") + 1])
+                model = Path(command[command.index("-A") + 1])
+                config = Path(command[command.index("-C") + 1])
+                paths = Path(command[command.index("--dump-paths") + 1])
+                stats = Path(command[command.index("--scenario-stats") + 1])
+                self.assertEqual(model, root / "model.ir")
+                for output in (config, paths, stats):
+                    self.assertEqual(output.parent, cwd)
+                    self.assertNotIn(output, [item for call in calls for item in call[2]])
+                self.assertFalse(config.with_suffix(".log").is_file())
+                options = tomllib.loads(config.read_text())["execution_limits"]["path_merge"]
+                self.assertEqual(options.pop("diagnostics", {}), {"progress": True} if threads == 1 else {})
+                self.assertEqual(set(options), {"enabled", "strategy"})
+                calls.append((threads, cwd.relative_to(root).parts, (config, paths, stats)))
+                paths.write_text(json.dumps([{"value": different and threads == 4}]))
+                stats.write_text(json.dumps({"region_attempts": threads, "native_z3_checks": threads}))
+                return SimpleNamespace(returncode=0, stdout="ok\n",
+                                       stderr=claimed if threads in (1, 2) else "")
+
+            def observations(paths, *args, **kwargs):
+                return {(0,): paths[0]["value"]}, [((0,),)]
+
+            with patch("run_scenarios.run", side_effect=run_property), patch(
+                    "run_scenarios.summarize_paths", side_effect=observations):
+                records = list(run_scene(scene, Path("diamond.sail"), {"64": Path("property")},
+                                         Path("plugin"), root, 1))
+            for _, _, (config, paths, stats) in calls:
+                self.assertTrue(all(output.is_file() for output in (config, paths, stats, config.with_suffix(".log"))))
+            return calls, [result for _, _, _, modes in records for result in modes.values()]
+
+    def test_matrix_keeps_artifacts_in_per_thread_directories(self):
+        calls, results = self.exercise()
+        self.assertEqual([(threads, path) for threads, path, _ in calls],
+                         [(threads, (f"B64-{profile}", f"T{threads}"))
+                          for profile in ("default", "long") for threads in (1, 2, 4) for _ in range(3)])
+        self.assertEqual([result.status for result in results], ["PASS"] * 18)
+        self.assertEqual([result.diagnostics.get("worker_claimed") for result in results],
+                         ([0] * 3 + [None] * 6) * 2)
+
+    def test_matrix_is_opt_in_outside_parallel_directory(self):
+        calls, results = self.exercise(scenario="branches/diamond")
+        self.assertEqual([(threads, path) for threads, path, _ in calls],
+                         [(2, (f"B64-{profile}",)) for profile in ("default", "long") for _ in range(3)])
+        self.assertEqual([result.status for result in results], ["PASS"] * 6)
+        calls, _ = self.exercise(scenario="branches/diamond", header="thread_matrix = true")
+        self.assertEqual([threads for threads, _, _ in calls], ([1] * 3 + [2] * 3 + [4] * 3) * 2)
+
+    def test_one_thread_rejects_any_claim(self):
+        _, results = self.exercise("[REGION_ARM] worker_claimed\n")
+        serial = [result for result in results if result.threads == 1]
+        self.assertEqual([result.status for result in serial], ["FAIL"] * 6)
+        for result in serial:
+            self.assertEqual(result.diagnostics["worker_claimed"], 1)
+            self.assertIn("worker_claimed 期望 0 次，实际 1 次", result.errors)
+
+    def test_matrix_rejects_cross_thread_semantic_difference(self):
+        _, results = self.exercise(different=True)
+        four = [result for result in results if result.threads == 4]
+        self.assertEqual([result.status for result in four], ["FAIL"] * 6)
+        for result in four:
+            self.assertIn("逐输入观测不同", "\n".join(result.errors))
 
 
 class ExpectedShapeFailure(unittest.TestCase):
