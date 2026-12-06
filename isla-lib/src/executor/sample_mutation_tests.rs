@@ -157,6 +157,114 @@ fn mutation_a_mutates_an_active_boolean_field() {
 }
 
 #[test]
+fn mutation_recurses_through_symbolic_ctor_and_guarded_pre_state() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let mut shared = SharedState::empty(crate::ir::Symtab::new());
+    let left = shared.symtab.intern("zleft");
+    let right = shared.symtab.intern("zright");
+    let tag = solver.declare_const(crate::ir::Name::smt_ty(), SourceLoc::unknown());
+    let guard = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+    let ctor_payload = solver.declare_bitvector(8, SourceLoc::unknown());
+    let guarded_payload = solver.declare_bitvector(8, SourceLoc::unknown());
+    let plain = solver.declare_bitvector(8, SourceLoc::unknown());
+    solver.assert(Exp::Eq(Box::new(Exp::Var(tag)), Box::new(left.to_smt())));
+    solver.assert(Exp::Var(guard));
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([
+            (
+                "conditional".into(),
+                Val::Guarded(guard, Box::new((Val::Symbolic(guarded_payload), Val::Bits(B64::zeros(8))))),
+            ),
+            (
+                "instruction".into(),
+                Val::SymbolicCtor(
+                    tag,
+                    [(left, Val::Symbolic(ctor_payload)), (right, Val::Bits(B64::zeros(8)))].into_iter().collect(),
+                ),
+            ),
+            ("plain".into(), Val::Symbolic(plain)),
+        ]),
+        post: BTreeMap::new(),
+        result: Val::Vector(vec![Val::Symbolic(ctor_payload), Val::Symbolic(guarded_payload), Val::Symbolic(plain)]),
+        memory: Vec::new(),
+        memory_guards: BTreeMap::new(),
+    };
+    assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
+    let parent = path.materialize(&mut Model::new(&solver), &shared, "merge", 1, Some(0)).unwrap();
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]);
+
+    let mut constructor_random = [2, 0].into_iter();
+    let constructor = mutator
+        .generate(&path, &mut solver, &shared, &parent, "", false, &mut || {
+            constructor_random.next().unwrap_or(u64::MAX)
+        })
+        .unwrap()
+        .expect("SymbolicCtor 的活动构造子载荷必须可变异");
+    assert_eq!(constructor.changes[0]["field"], format!("pre.instruction.{left}"));
+
+    let mut guarded_random = [2, 1].into_iter();
+    let guarded = mutator
+        .generate(&path, &mut solver, &shared, &parent, "", false, &mut || guarded_random.next().unwrap_or(u64::MAX))
+        .unwrap()
+        .expect("Guarded 的活动分支载荷必须可变异");
+    assert_eq!(guarded.changes[0]["field"], "pre.conditional");
+
+    let mut plain_random = [0, 1].into_iter();
+    let plain = mutator
+        .generate(&path, &mut solver, &shared, &parent, "", false, &mut || plain_random.next().unwrap_or(u64::MAX))
+        .unwrap()
+        .expect("含复合前态的样本仍必须可变异普通字段");
+    assert_eq!(plain.changes[0]["field"], "pre.plain");
+}
+
+#[test]
+fn mutation_a_allows_new_input_with_a_historical_field_value() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let x = solver.declare_bitvector(1, SourceLoc::unknown());
+    let y = solver.declare_bitvector(1, SourceLoc::unknown());
+    let path = SamplePath {
+        terminal: Default::default(),
+        pre: BTreeMap::from([("x".into(), Val::Symbolic(x)), ("y".into(), Val::Symbolic(y))]),
+        post: BTreeMap::new(),
+        result: Val::Vector(vec![Val::Symbolic(x), Val::Symbolic(y)]),
+        memory: Vec::new(),
+        memory_guards: BTreeMap::new(),
+    };
+    let shared = SharedState::empty(crate::ir::Symtab::new());
+    let parent = |x_value, y_value, solver: &mut Solver<B64>| {
+        let transaction = solver.start_transaction_with_guard(Some(Exp::Bool(true)));
+        solver.assert(Exp::Eq(Box::new(Exp::Var(x)), Box::new(bits64(x_value, 1))));
+        solver.assert(Exp::Eq(Box::new(Exp::Var(y)), Box::new(bits64(y_value, 1))));
+        assert!(solver.check_sat(SourceLoc::unknown()).is_sat().unwrap());
+        let sample = path.materialize(&mut Model::new(solver), &shared, "merge", 1, Some(0)).unwrap();
+        solver.rollback_transaction(transaction);
+        sample
+    };
+    let mut mutator = mutation::PathMutator::new(&path, &solver, &[]);
+    let mut random = || u64::MAX;
+    let first_parent = parent(0, 0, &mut solver);
+    let first = mutator
+        .generate(&path, &mut solver, &shared, &first_parent, "", false, &mut random)
+        .unwrap()
+        .expect("必须先记录历史完整输入");
+    assert_eq!(first.sample.pre_registers["x"], json!({"bits":"1"}));
+    assert_eq!(first.sample.pre_registers["y"], json!({"bits":"0"}));
+
+    let second_parent = parent(0, 1, &mut solver);
+    let second = mutator
+        .generate(&path, &mut solver, &shared, &second_parent, "", false, &mut random)
+        .unwrap()
+        .expect("与历史字段值相同但完整输入全新的候选必须可生成");
+    assert_eq!(second.sample.pre_registers["x"], json!({"bits":"1"}));
+    assert_eq!(second.sample.pre_registers["y"], json!({"bits":"1"}));
+}
+
+#[test]
 fn mutation_b_opens_only_bits_related_to_different_guards() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let context = Context::new(Config::new());

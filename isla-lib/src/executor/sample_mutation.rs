@@ -40,7 +40,7 @@ pub struct PathMutator<B: BV> {
     guards: Vec<Exp<Sym>>,
     guard_atoms: Vec<Atoms>,
     constraints: Vec<Atoms>,
-    // 每类保留所有输入字段的具体取值，用于整解阻断及字段排重。
+    // 每类保留所有输入字段的具体取值，用于整解阻断及字段值优先级。
     history: BTreeMap<String, Vec<Vec<Exp<Sym>>>>,
     records: Vec<super::super::RegionMergeRecord<B>>,
     order: Vec<usize>,
@@ -137,6 +137,7 @@ impl<B: BV> PathMutator<B> {
         fn leaves<B: BV>(
             name: String,
             value: &Val<B>,
+            active: Exp<Sym>,
             out: &mut Vec<(String, Exp<Sym>, Exp<Sym>)>,
             shared_name: impl Fn(crate::ir::Name) -> String + Copy,
         ) {
@@ -145,26 +146,49 @@ impl<B: BV> PathMutator<B> {
                     let mut fields = fields.iter().collect::<Vec<_>>();
                     fields.sort_by_key(|(n, _)| **n);
                     for (field, value) in fields {
-                        leaves(format!("{name}.{}", shared_name(*field)), value, out, shared_name);
+                        leaves(format!("{name}.{}", shared_name(*field)), value, active.clone(), out, shared_name);
                     }
                 }
-                Val::Ctor(n, value) => leaves(format!("{name}.{}", shared_name(*n)), value, out, shared_name),
+                Val::Ctor(n, value) => leaves(format!("{name}.{}", shared_name(*n)), value, active, out, shared_name),
+                Val::SymbolicCtor(tag, possibilities) => {
+                    out.push((format!("{name}.tag"), Exp::Var(*tag), active.clone()));
+                    let mut possibilities = possibilities.iter().collect::<Vec<_>>();
+                    possibilities.sort_by_key(|(n, _)| **n);
+                    for (ctor, payload) in possibilities {
+                        leaves(
+                            format!("{name}.{}", shared_name(*ctor)),
+                            payload,
+                            conjunction([active.clone(), Exp::Eq(Box::new(Exp::Var(*tag)), Box::new(ctor.to_smt()))]),
+                            out,
+                            shared_name,
+                        );
+                    }
+                }
                 Val::Vector(values) | Val::List(values) => {
                     for (i, value) in values.iter().enumerate() {
-                        leaves(format!("{name}[{i}]"), value, out, shared_name);
+                        leaves(format!("{name}[{i}]"), value, active.clone(), out, shared_name);
                     }
                 }
-                _ if !value.symbolic_variables().is_empty() => out.push((
-                    name,
-                    smt_value(value, SourceLoc::unknown()).expect("变异前态必须支持 SMT 等式"),
-                    Exp::Bool(true),
-                )),
+                Val::Guarded(guard, values) => {
+                    out.push((format!("{name}.guard"), Exp::Var(*guard), active.clone()));
+                    leaves(name.clone(), &values.0, conjunction([active.clone(), Exp::Var(*guard)]), out, shared_name);
+                    leaves(
+                        name,
+                        &values.1,
+                        conjunction([active, Exp::Not(Box::new(Exp::Var(*guard)))]),
+                        out,
+                        shared_name,
+                    );
+                }
+                _ if !value.symbolic_variables().is_empty() => {
+                    out.push((name, smt_value(value, SourceLoc::unknown()).expect("变异前态必须支持 SMT 等式"), active))
+                }
                 _ => (),
             }
         }
         // 结构字段使用 IR 名字编号；路径内稳定，JSON 同时保留完整寄存器字段。
         for (name, value) in &path.pre {
-            leaves(format!("pre.{name}"), value, &mut values, |n| n.to_string());
+            leaves(format!("pre.{name}"), value, Exp::Bool(true), &mut values, |n| n.to_string());
         }
         for (i, event) in path.memory.iter().enumerate() {
             if let Event::ReadMem { value, .. } = event {
@@ -362,8 +386,13 @@ impl<B: BV> PathMutator<B> {
             let mut conditions = common.clone();
             if let Some(i) = selected {
                 conditions.push(different(self.fields[i].expression.clone(), baseline[i].clone()));
-                for solution in &previous {
-                    conditions.push(different(self.fields[i].expression.clone(), solution[i].clone()));
+                let unseen = conjunction(
+                    previous.iter().map(|solution| different(self.fields[i].expression.clone(), solution[i].clone())),
+                );
+                if !previous.is_empty()
+                    && query(solver, &conjunction(conditions.iter().cloned().chain([unseen.clone()])))?
+                {
+                    conditions.push(unseen);
                 }
             }
             for (i, field) in self.fields.iter().enumerate() {
