@@ -850,6 +850,8 @@ witness_eval = true
 
 `--z3-memory-budget=32G` 为进程中的 Z3 分配设置回收水位。低于水位时保留常驻线程的热回放缓存，达到水位后按空闲时间、臂数和阻塞状态回收缓存。缺省水位为 `0`，沿用定期回收。可在 `[execution_limits.path_merge.memory]` 中设置水位及回收间隔，命令行参数优先。[参数说明](specs/isarch-cli.md)
 
+等待子臂的线程在阻塞时让出一个活跃名额。若已有待办且常驻线程均在执行栈内，短命替补线程立即接手待办。等待者醒来后优先于新普通任务取得名额。
+
 纯包装调用后的定长汇合默认开启。使用 `--width-closed-continuation=false`，或在 `[execution_limits.path_merge]` 设置 `width_closed_continuation = false` 可关闭。执行器保留各臂位宽，在变长局部值用完或收束为定长后汇合。指令需要访问寄存器、内存，或生成模型事件时，延续在该指令前结束。
 
 Jump 的条件恒值折叠默认开启，可用 `--prune-constant-branches=false` 或在 `[execution_limits.path_merge]` 设置 `prune_constant_branches = false` 关闭。求值后，执行器先用表达式结构和已启用的有限域前缀识别恒真／恒假，再作分支限制决策。能判定时只执行可达侧，未知时沿用原规则。不查询 SMT、不取模型，也不重复求值 IR；普通执行、defer、跳过分支检查及无 SMT 均适用。启用执行统计时，`folded_true_conditions`／`folded_false_conditions` 记录包括回滚尝试在内的折叠次数。

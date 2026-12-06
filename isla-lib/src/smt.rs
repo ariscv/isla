@@ -1276,6 +1276,15 @@ pub use crate::config::path_merge::SolverOptions;
 
 static SOLVER_OPTIONS: OnceLock<SolverOptions> = OnceLock::new();
 
+impl SolverOptions {
+    pub(crate) fn current() -> Self {
+        let options = SOLVER_OPTIONS.get().copied().unwrap_or_default();
+        #[cfg(test)]
+        let options = test_queries::solver_options().unwrap_or(options);
+        options
+    }
+}
+
 /// CLI 在启动 worker 前设置；单测通过 Config 独立设置，避免全局交叉影响。
 pub fn configure_solver_options(options: SolverOptions) {
     assert_eq!(*SOLVER_OPTIONS.get_or_init(|| options), options, "求解选项不能在运行中改变");
@@ -1305,9 +1314,7 @@ unsafe fn z3_global_bool(name: &CStr) -> bool {
 
 impl Config {
     pub fn new() -> Self {
-        let solver_options = SOLVER_OPTIONS.get().copied().unwrap_or_default();
-        #[cfg(test)]
-        let solver_options = test_queries::solver_options().unwrap_or(solver_options);
+        let solver_options = SolverOptions::current();
         let _lock = Z3_GLOBAL_CONFIG_LOCK.lock().unwrap();
         unsafe {
             Config {

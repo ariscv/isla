@@ -25,8 +25,10 @@ pub(super) fn entry<'a, 'ir: 'a, 'task, B: BV>(
         return None;
     }
     let scheduler = sink.arm_scheduler()?;
-    let slot = scheduler.threads.reserve();
-    if slot.is_none() && !scheduler.queue.has_helper() {
+    // 仅余一个名额时，优先交给同任务的等待者，复用它的执行栈。
+    let helper_capacity = scheduler.queue.helper_capacity(scheduler.threads);
+    let slot = if helper_capacity == 1 { None } else { scheduler.threads.reserve() };
+    if slot.is_none() && helper_capacity == 0 {
         region_arm::observe(state, "no_slot").expect("名额观察点不可失败");
         return None;
     }
@@ -443,7 +445,7 @@ pub(super) fn with_slice_workers<'ir, B: BV, T, K>(
                 self.scheduler.queue.retire(cell);
             }
             for (_, cell) in &self.cells {
-                cell.wait_for_worker();
+                cell.wait_for_worker(self.scheduler.threads);
             }
         }
     }
@@ -558,9 +560,11 @@ pub(super) fn receive<'ir, 'task, B: BV>(
             || {
                 let memory = solver.memory_config();
                 if memory.budget_mb != 0 && memory.under_pressure(crate::smt::memory_reclaim::estimated_bytes()) {
+                    scheduler.threads.wake_idle_caches();
                     solver.reclaim_transient_caches_for_sleep();
                 }
             },
+            Some(scheduler.threads),
             state,
         );
     }

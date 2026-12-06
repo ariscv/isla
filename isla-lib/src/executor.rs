@@ -1477,11 +1477,47 @@ impl<'scope, 'env, 'ir: 'scope, 'task: 'scope, 'collector: 'scope, B: BV, R: Sen
         }
         self.runtime.try_reserve_thread().then(|| region_arm::ThreadSlot {
             tid: self.runtime.next_tid.fetch_add(1, Ordering::Relaxed),
-            release: Some(Box::new(|| {
-                self.runtime.active_threads.fetch_sub(1, Ordering::AcqRel);
-                self.runtime.try_refill_threads(self.scope);
-            })),
+            release: Some(Box::new(|| self.runtime.release_thread(self.scope))),
         })
+    }
+
+    fn suspend(&self) -> Option<Box<dyn FnOnce() + '_>> {
+        let (_, failed) = {
+            let mut permits = self.runtime.permits.lock().unwrap();
+            permits.active -= 1;
+            permits.sleeping += 1;
+            self.runtime.refill(self.scope, &mut permits, false)
+        };
+        // 启动失败需要唤醒臂的等待者，调用方须先放开自己持有的等待锁。
+        (!failed.is_empty()).then(|| Box::new(|| WorkerQueue::cancel_failed_starts(failed)) as Box<dyn FnOnce()>)
+    }
+
+    fn resume(&self) {
+        let (_, failed) = {
+            let mut permits = self.runtime.permits.lock().unwrap();
+            permits.resuming += 1;
+            #[cfg(test)]
+            self.runtime.resume_cv.notify_all();
+            let mut permits = self.runtime.resume_cv.wait_while(permits, |p| p.active == self.runtime.limit).unwrap();
+            permits.active += 1;
+            permits.resuming -= 1;
+            permits.sleeping -= 1;
+            self.runtime.refill(self.scope, &mut permits, false)
+        };
+        WorkerQueue::cancel_failed_starts(failed);
+    }
+
+    fn helper_capacity(&self) -> usize {
+        let permits = self.runtime.permits.lock().unwrap();
+        if permits.resuming == 0 {
+            self.runtime.limit - permits.active
+        } else {
+            0
+        }
+    }
+
+    fn wake_idle_caches(&self) {
+        self.runtime.workers.as_ref().unwrap().wake_idle_caches();
     }
 
     fn enqueue_reserved(
@@ -1491,14 +1527,19 @@ impl<'scope, 'env, 'ir: 'scope, 'task: 'scope, 'collector: 'scope, B: BV, R: Sen
     ) -> Option<region_arm::QueuedArm<'ir, B>> {
         let workers = self.runtime.workers.as_ref().expect("并行臂必须由执行线程池领取");
         work.cell.worker_enqueued();
-        workers.push(WorkerJob::Arm(WorkerArm {
-            work,
-            state: self.state,
-            stop: self.stop,
-            queue: Arc::clone(self.arms.as_ref().unwrap()),
-        }));
-        // 队列接管已预留的名额，由执行线程在交付或取消后释放。
-        drop(slot.release.take().expect("执行名额只能移交一次"));
+        let (_, failed) = {
+            let mut permits = self.runtime.permits.lock().unwrap();
+            workers.push(WorkerJob::Arm(WorkerArm {
+                work,
+                state: self.state,
+                stop: self.stop,
+                queue: Arc::clone(self.arms.as_ref().unwrap()),
+            }));
+            // 队列接管已预留的名额，由执行线程在交付或取消后释放。
+            drop(slot.release.take().expect("执行名额只能移交一次"));
+            self.runtime.refill(self.scope, &mut permits, false)
+        };
+        WorkerQueue::cancel_failed_starts(failed);
         None
     }
 }
@@ -1507,23 +1548,56 @@ mod arm_workers;
 pub mod program_control;
 use arm_workers::{WorkerArm, WorkerJob, WorkerQueue};
 
+struct ThreadPermits<'ir, 'task, B: BV> {
+    active: usize,
+    sleeping: usize,
+    resuming: usize,
+    pending_tasks: usize,
+    queued_tasks: VecDeque<Task<'ir, 'task, B>>,
+}
+
 struct MultiRuntime<'ir, 'task, 'collector, B: BV, R> {
     limit: usize,
     timeout: PathTimeout,
-    active_threads: AtomicUsize,
-    pending_tasks: AtomicUsize,
+    permits: Mutex<ThreadPermits<'ir, 'task, B>>,
     next_tid: AtomicUsize,
-    refill_owner: AtomicBool,
-    queued_tasks: Mutex<VecDeque<Task<'ir, 'task, B>>>,
     workers: Option<WorkerQueue<'ir, 'task, B>>,
-    finished_mu: Mutex<()>,
+    resume_cv: Condvar,
     finished_cv: Condvar,
     shared_state: &'collector SharedState<'ir, B>,
     collected: Arc<R>,
     collector: &'collector ScopedCollector<'ir, 'collector, B, R>,
 }
 
-impl<'ir, 'task, 'collector, B: BV + Send + Sync, R: Send + Sync> MultiRuntime<'ir, 'task, 'collector, B, R> {
+impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'collector, B, R> {
+    fn new(
+        limit: usize,
+        timeout: PathTimeout,
+        use_pool: bool,
+        shared_state: &'collector SharedState<'ir, B>,
+        collected: Arc<R>,
+        collector: &'collector ScopedCollector<'ir, 'collector, B, R>,
+    ) -> Self {
+        Self {
+            limit,
+            timeout,
+            permits: Mutex::new(ThreadPermits {
+                active: 0,
+                sleeping: 0,
+                resuming: 0,
+                pending_tasks: 0,
+                queued_tasks: VecDeque::new(),
+            }),
+            next_tid: AtomicUsize::new(if use_pool { limit } else { 0 }),
+            workers: use_pool.then(|| WorkerQueue::new(limit)),
+            resume_cv: Condvar::new(),
+            finished_cv: Condvar::new(),
+            shared_state,
+            collected,
+            collector,
+        }
+    }
+
     fn submit<'scope, 'env>(self: &Arc<Self>, scope: &'scope thread::Scope<'scope, 'env>, task: Task<'ir, 'task, B>)
     where
         'ir: 'scope,
@@ -1533,30 +1607,38 @@ impl<'ir, 'task, 'collector, B: BV + Send + Sync, R: Send + Sync> MultiRuntime<'
         if task.discard_on_stop() {
             return;
         }
-        self.pending_tasks.fetch_add(1, Ordering::AcqRel);
         self.shared_state.execution_stats.task_submitted();
-        if self.try_reserve_thread() {
-            self.spawn_reserved_task(scope, task);
-        } else {
-            let mut queued = self.queued_tasks.lock().unwrap();
-            queued.push_back(task);
-            self.shared_state.execution_stats.task_queue_changed(queued.len());
-        }
+        let (_, failed) = {
+            let mut permits = self.permits.lock().unwrap();
+            permits.pending_tasks += 1;
+            permits.queued_tasks.push_back(task);
+            if permits.active == self.limit || permits.resuming != 0 {
+                self.shared_state.execution_stats.task_queue_changed(permits.queued_tasks.len());
+            }
+            self.refill(scope, &mut permits, false)
+        };
+        WorkerQueue::cancel_failed_starts(failed);
     }
 
     fn try_reserve_thread(&self) -> bool {
-        loop {
-            let active = self.active_threads.load(Ordering::Acquire);
-            if active >= self.limit {
-                return false;
-            }
-            if self.active_threads.compare_exchange(active, active + 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                return true;
-            }
+        let mut permits = self.permits.lock().unwrap();
+        if permits.active == self.limit || permits.resuming != 0 {
+            return false;
         }
+        permits.active += 1;
+        true
     }
 
-    fn spawn_reserved_task<'scope, 'env>(
+    #[cfg(test)]
+    fn wait_for_resume_request_for_test(&self) {
+        let (permits, _) = self
+            .resume_cv
+            .wait_timeout_while(self.permits.lock().unwrap(), Duration::from_secs(5), |permits| permits.resuming == 0)
+            .unwrap();
+        assert_eq!(permits.resuming, 1);
+    }
+
+    fn spawn_task_without_pool<'scope, 'env>(
         self: &Arc<Self>,
         scope: &'scope thread::Scope<'scope, 'env>,
         task: Task<'ir, 'task, B>,
@@ -1565,17 +1647,13 @@ impl<'ir, 'task, 'collector, B: BV + Send + Sync, R: Send + Sync> MultiRuntime<'
         'task: 'scope,
         'collector: 'scope,
     {
-        if let Some(workers) = &self.workers {
-            workers.push(WorkerJob::Task(task));
-            return;
-        }
         let tid = self.next_tid.fetch_add(1, Ordering::Relaxed);
         let runtime = Arc::clone(self);
         scope.spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 Arc::clone(&runtime).execute_task(scope, tid, task);
             }));
-            runtime.on_task_finished(scope);
+            runtime.finish_job(scope, true, false);
             if let Err(payload) = result {
                 std::panic::resume_unwind(payload);
             }
@@ -1631,103 +1709,117 @@ impl<'ir, 'task, 'collector, B: BV + Send + Sync, R: Send + Sync> MultiRuntime<'
         drop(memory_task);
     }
 
-    fn on_task_finished<'scope, 'env>(self: &Arc<Self>, scope: &'scope thread::Scope<'scope, 'env>)
+    fn release_thread<'scope, 'env>(self: &Arc<Self>, scope: &'scope thread::Scope<'scope, 'env>)
     where
         'ir: 'scope,
         'task: 'scope,
         'collector: 'scope,
     {
-        self.shared_state.execution_stats.task_completed();
-        self.active_threads.fetch_sub(1, Ordering::AcqRel);
-        let remaining = self.pending_tasks.fetch_sub(1, Ordering::AcqRel) - 1;
-
-        if remaining == 0 {
-            let _finished = self.finished_mu.lock().unwrap();
-            self.finished_cv.notify_all();
-            return;
-        }
-
-        self.try_refill_threads(scope);
+        self.finish_job(scope, false, false);
     }
 
-    fn try_refill_threads<'scope, 'env>(self: &Arc<Self>, scope: &'scope thread::Scope<'scope, 'env>)
+    fn finish_job<'scope, 'env>(
+        self: &Arc<Self>,
+        scope: &'scope thread::Scope<'scope, 'env>,
+        task: bool,
+        reuse_spare: bool,
+    ) -> Option<WorkerJob<'ir, 'task, B>>
     where
         'ir: 'scope,
         'task: 'scope,
         'collector: 'scope,
     {
-        if self.refill_owner.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            return;
+        let (next, failed) = {
+            let mut permits = self.permits.lock().unwrap();
+            permits.active -= 1;
+            if task {
+                self.shared_state.execution_stats.task_completed();
+                permits.pending_tasks -= 1;
+            }
+            self.refill(scope, &mut permits, reuse_spare)
+        };
+        WorkerQueue::cancel_failed_starts(failed);
+        next
+    }
+
+    // 唯一的派发入口。名额锁可以进入线程池锁，不能进入臂队列锁或交付单元锁。
+    fn refill<'scope, 'env>(
+        self: &Arc<Self>,
+        scope: &'scope thread::Scope<'scope, 'env>,
+        permits: &mut ThreadPermits<'ir, 'task, B>,
+        reuse_spare: bool,
+    ) -> (Option<WorkerJob<'ir, 'task, B>>, Vec<WorkerArm<'ir, 'task, B>>)
+    where
+        'ir: 'scope,
+        'task: 'scope,
+        'collector: 'scope,
+    {
+        let queued_before = permits.queued_tasks.len();
+        if permits.queued_tasks.back().is_some_and(|task| task.state.stopping()) {
+            permits.queued_tasks.retain(|task| !task.discard_on_stop());
+            permits.pending_tasks -= queued_before - permits.queued_tasks.len();
         }
 
-        let mut to_spawn = Vec::new();
-        {
-            let mut queued = self.queued_tasks.lock().unwrap();
-            if queued.back().is_some_and(|task| task.state.stopping()) {
-                let before = queued.len();
-                queued.retain(|task| !task.discard_on_stop());
-                self.pending_tasks.fetch_sub(before - queued.len(), Ordering::AcqRel);
-                self.shared_state.execution_stats.task_queue_changed(queued.len());
-            }
-            loop {
-                let queued_len = queued.len();
-                if queued_len == 0 {
-                    break;
-                }
-
-                let active = self.active_threads.load(Ordering::Acquire);
-                if active >= self.limit {
-                    break;
-                }
-
-                let available = self.limit - active;
-                let batch = queued_len.min(available);
-                if batch == 0 {
-                    break;
-                }
-
-                if self
-                    .active_threads
-                    .compare_exchange(active, active + batch, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    for _ in 0..batch {
-                        // 优先继续最近分叉，避免宽前沿同时驻留；所有兄弟任务仍完整保留。
-                        to_spawn.push(queued.pop_back().unwrap());
+        // 已预留名额的臂由线程池优先派发。唤醒请求先于尚未取得名额的普通任务。
+        let mut next = None;
+        let mut failed = Vec::new();
+        loop {
+            if let Some(workers) = &self.workers {
+                if reuse_spare || permits.sleeping != 0 {
+                    if let Some(job) = workers.take_pending_for_spare() {
+                        if reuse_spare && next.is_none() {
+                            next = Some(job);
+                        } else if let Err(job) = self.spawn_spare(scope, job) {
+                            permits.active -= 1;
+                            match job {
+                                WorkerJob::Arm(arm) => failed.push(arm),
+                                WorkerJob::Task(_) => {
+                                    self.shared_state.execution_stats.task_completed();
+                                    permits.pending_tasks -= 1;
+                                }
+                            }
+                        }
+                        continue;
                     }
-                    self.shared_state.execution_stats.task_queue_changed(queued.len());
-                    break;
                 }
             }
+            if permits.active == self.limit || permits.resuming != 0 {
+                break;
+            }
+            // 优先继续最近分叉，避免宽前沿同时驻留。
+            let Some(task) = permits.queued_tasks.pop_back() else { break };
+            permits.active += 1;
+            if let Some(workers) = &self.workers {
+                workers.push(WorkerJob::Task(task));
+            } else {
+                self.spawn_task_without_pool(scope, task);
+            }
         }
-
-        self.refill_owner.store(false, Ordering::Release);
-
-        for task in to_spawn {
-            self.spawn_reserved_task(scope, task);
+        if queued_before != permits.queued_tasks.len() {
+            self.shared_state.execution_stats.task_queue_changed(permits.queued_tasks.len());
         }
-
-        if self.pending_tasks.load(Ordering::Acquire) == 0 {
-            let _finished = self.finished_mu.lock().unwrap();
+        if permits.resuming != 0 && permits.active < self.limit {
+            self.resume_cv.notify_all();
+        }
+        if permits.pending_tasks == 0 && permits.active == 0 && permits.sleeping == 0 {
             self.finished_cv.notify_all();
         }
+        (next, failed)
     }
 
     fn wait_until_finished(&self) {
-        let mut finished = self.finished_mu.lock().unwrap();
-        while self.pending_tasks.load(Ordering::Acquire) != 0 {
+        let mut permits = self.permits.lock().unwrap();
+        while permits.pending_tasks != 0 || permits.active != 0 || permits.sleeping != 0 {
             if stats::memory_stats::enabled() {
-                let queued = self.queued_tasks.lock().unwrap();
-                stats::memory_stats::queue_sample(queued.iter(), self.active_threads.load(Ordering::Acquire));
-                drop(queued);
-                finished = self.finished_cv.wait_timeout(finished, Duration::from_secs(15)).unwrap().0;
+                stats::memory_stats::queue_sample(permits.queued_tasks.iter(), permits.active);
+                permits = self.finished_cv.wait_timeout(permits, Duration::from_secs(15)).unwrap().0;
             } else {
-                finished = self.finished_cv.wait(finished).unwrap();
+                permits = self.finished_cv.wait(permits).unwrap();
             }
         }
+        assert!(permits.queued_tasks.is_empty() && permits.resuming == 0);
         if stats::memory_stats::enabled() {
-            let queued = self.queued_tasks.lock().unwrap();
-            stats::memory_stats::queue_sample(queued.iter(), self.active_threads.load(Ordering::Acquire));
+            stats::memory_stats::queue_sample(permits.queued_tasks.iter(), permits.active);
         }
     }
 }
@@ -4489,52 +4581,33 @@ pub fn start_multi<'ir, 'collector, B: BV, R>(
         return;
     }
 
-    thread::scope(|scope| {
+    let runtime = thread::scope(|scope| {
         let use_pool = num_threads > 1
             && tasks
                 .iter()
                 .any(|task| task.state.execution_limits.as_ref().is_some_and(ExecutionLimits::uses_arm_workers));
-        let runtime = Arc::new(MultiRuntime {
-            limit: num_threads,
-            timeout,
-            active_threads: AtomicUsize::new(0),
-            pending_tasks: AtomicUsize::new(0),
-            next_tid: AtomicUsize::new(0),
-            refill_owner: AtomicBool::new(false),
-            queued_tasks: Mutex::new(VecDeque::new()),
-            workers: use_pool.then(|| WorkerQueue::new(num_threads)),
-            finished_mu: Mutex::new(()),
-            finished_cv: Condvar::new(),
-            shared_state,
-            collected,
-            collector,
-        });
-
-        let mut workers = Vec::new();
+        let runtime = Arc::new(MultiRuntime::new(num_threads, timeout, use_pool, shared_state, collected, collector));
         if use_pool {
-            for _ in 0..num_threads {
+            for tid in 0..num_threads {
                 let runtime = Arc::clone(&runtime);
-                let tid = runtime.next_tid.fetch_add(1, Ordering::Relaxed);
-                workers.push(scope.spawn(move || runtime.worker_loop(scope, tid)));
+                scope.spawn(move || runtime.worker_loop(scope, tid));
             }
         }
         for task in tasks {
             runtime.submit(scope, task);
         }
 
-        runtime.try_refill_threads(scope);
         runtime.wait_until_finished();
-        debug_assert_eq!(runtime.active_threads.load(Ordering::Acquire), 0);
         if let Some(queue) = &runtime.workers {
             queue.close();
-            for worker in workers {
-                worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            }
-            if let Some(panic) = queue.panic.lock().unwrap().take() {
-                std::panic::resume_unwind(panic);
-            }
         }
-    })
+        runtime
+    });
+    if let Some(queue) = &runtime.workers {
+        if let Some(panic) = queue.panic.lock().unwrap().take() {
+            std::panic::resume_unwind(panic);
+        }
+    }
 }
 
 type Spawner<'ir, 'task, B, R> = dyn Fn(&R) -> Vec<Task<'ir, 'task, B>>;

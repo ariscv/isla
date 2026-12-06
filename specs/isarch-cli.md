@@ -125,6 +125,8 @@ isarch -A <ir> -C <config> solve-state --clause=STORE
 
 在 `[execution_limits.path_merge]` 中，`arms_as_tasks` 缺省为 `true`。区域 B 臂可使用空闲线程或等候子臂的协助线程；当求解配置支持时，根错误叶认证按空闲名额分摊并按原序交付。设为 `false` 可关闭这两项派发。循环切片沿用独立的调度条件。所有区域执行线程共用 `-T` 上限，`region_progress` 继续统计实际步数和回边。
 
+`-T` 限制同时使用的活跃名额。等待子臂的线程阻塞后会让出名额，恢复请求优先于新普通任务。待办优先由空闲常驻线程接手，常驻线程全在执行栈内时用短命替补线程推进。替补在待办清空或达到 Z3 内存水位时退出。`-T 1` 在本线程推进区域臂。
+
 Z3 内存参数按 CLI、`--execution-limits-config`、`-C`、缺省值的次序生效：
 
 ```toml

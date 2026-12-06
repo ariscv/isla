@@ -43,6 +43,18 @@ impl Cancellation {
 pub(super) trait ArmThreads<'ir, B: BV>: Sync {
     fn reserve(&self) -> Option<ThreadSlot<'_>>;
 
+    fn suspend(&self) -> Option<Box<dyn FnOnce() + '_>> {
+        None
+    }
+
+    fn resume(&self) {}
+
+    fn helper_capacity(&self) -> usize {
+        usize::MAX
+    }
+
+    fn wake_idle_caches(&self) {}
+
     fn enqueue_reserved(&self, work: QueuedArm<'ir, B>, _slot: &mut ThreadSlot<'_>) -> Option<QueuedArm<'ir, B>> {
         Some(work)
     }
@@ -88,9 +100,13 @@ impl<'ir, B: BV> ArmQueue<'ir, B> {
         Self { inner: Mutex::new((0, Default::default())), changed: Condvar::new() }
     }
 
-    pub(super) fn has_helper(&self) -> bool {
+    pub(super) fn helper_capacity(&self, threads: &dyn ArmThreads<'ir, B>) -> usize {
         let queue = self.inner.lock().unwrap();
-        queue.0 > queue.1.len()
+        if queue.0 > queue.1.len() {
+            threads.helper_capacity()
+        } else {
+            0
+        }
     }
 
     pub(super) fn enqueue(&self, work: QueuedArm<'ir, B>) {
@@ -115,7 +131,7 @@ impl<'ir, B: BV> ArmQueue<'ir, B> {
         execute: impl FnMut(QueuedArm<'ir, B>),
         state: &TaskState<B>,
     ) {
-        self.help_until_with(cell, execute, || {}, state);
+        self.help_until_with(cell, execute, || {}, None, state);
     }
 
     pub(super) fn help_until_with(
@@ -123,23 +139,44 @@ impl<'ir, B: BV> ArmQueue<'ir, B> {
         cell: &ArmCell<'ir, B>,
         mut execute: impl FnMut(QueuedArm<'ir, B>),
         mut before_wait: impl FnMut(),
+        threads: Option<&dyn ArmThreads<'ir, B>>,
         state: &TaskState<B>,
     ) {
         let mut queue = self.inner.lock().unwrap();
-        while cell.state() == ArmJobState::Claimed {
+        loop {
+            let target = cell.inner.lock().unwrap();
+            if target.0 != ArmJobState::Claimed {
+                break;
+            }
             // 优先协助最新入队的子臂，让等待它的上层臂尽早恢复。
             if let Some(work) = queue.1.pop_back() {
+                drop(target);
                 drop(queue);
                 execute(work);
                 queue = self.inner.lock().unwrap();
             } else {
                 before_wait();
+                let failed = threads.and_then(ArmThreads::suspend);
+                drop(target);
                 queue.0 += 1;
                 #[cfg(test)]
                 observe(state, "idle_helper").expect("等待名额观察点不可失败");
                 let _ = state;
-                queue = self.changed.wait(queue).unwrap();
+                if let Some(cleanup) = failed {
+                    drop(queue);
+                    cleanup();
+                    queue = self.inner.lock().unwrap();
+                }
+                queue = self
+                    .changed
+                    .wait_while(queue, |queue| queue.1.is_empty() && cell.state() == ArmJobState::Claimed)
+                    .unwrap();
                 queue.0 -= 1;
+                drop(queue);
+                if let Some(threads) = threads {
+                    threads.resume();
+                }
+                queue = self.inner.lock().unwrap();
             }
         }
     }
@@ -191,8 +228,17 @@ impl<T> JoinCell<T> {
         self.changed.notify_all();
     }
 
-    pub(super) fn wait_for_worker(&self) {
-        drop(self.changed.wait_while(self.inner.lock().unwrap(), |slot| slot.2).unwrap());
+    pub(super) fn wait_for_worker<'ir, B: BV>(&self, threads: &dyn ArmThreads<'ir, B>) {
+        let mut slot = self.inner.lock().unwrap();
+        if slot.2 {
+            if let Some(cleanup) = threads.suspend() {
+                drop(slot);
+                cleanup();
+                slot = self.inner.lock().unwrap();
+            }
+            drop(self.changed.wait_while(slot, |slot| slot.2).unwrap());
+            threads.resume();
+        }
     }
 
     pub(crate) fn try_claim(&self) -> bool {
