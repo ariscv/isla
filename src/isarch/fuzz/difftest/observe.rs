@@ -17,7 +17,7 @@ pub(super) fn known_bug_rules() -> Vec<Value> {
     ]
 }
 
-pub(super) fn mismatch_key(generated: &Generated, observation: &Value) -> Value {
+pub(super) fn mismatch_key(sample: &Sample, generated: &Generated, observation: &Value) -> Value {
     let ptes: Vec<_> = generated
         .pte_addresses
         .iter()
@@ -27,7 +27,16 @@ pub(super) fn mismatch_key(generated: &Generated, observation: &Value) -> Value 
             json!({"level":level,"address":address,"value":format!("0x{:016x}",word.value)})
         })
         .collect();
-    json!({"ptes":ptes,"xs_cause":observation["xs_cause"],"nemu_cause":observation["nemu_cause"],"isla_consistent_side":observation["isla_consistent_side"]})
+    let no_page_table_walk = ptes.is_empty();
+    let mut key = json!({"ptes":ptes,"xs_cause":observation["xs_cause"],"nemu_cause":observation["nemu_cause"],"isla_consistent_side":observation["isla_consistent_side"]});
+    if no_page_table_walk {
+        key["instruction"] = json!(format!("0x{:08x}", generated.instruction.word));
+        key["effective_address"] = json!(format!(
+            "0x{:016x}",
+            generated.instruction.effective_address(&sample.pre_registers).expect("样本缺少空 PTE 指令的有效地址")
+        ));
+    }
+    key
 }
 
 pub(super) fn root_cause_key(
@@ -169,12 +178,17 @@ impl MismatchTable {
             } else {
                 assert!(object.contains_key("key"));
                 let key = item["key"].as_object().unwrap();
-                assert_eq!(key.len(), 4);
+                let ptes = item["key"]["ptes"].as_array().unwrap();
+                assert_eq!(key.len(), if ptes.is_empty() { 6 } else { 4 });
                 assert!(["ptes", "xs_cause", "nemu_cause", "isla_consistent_side"]
                     .iter()
                     .all(|name| key.contains_key(*name)));
-                let ptes = item["key"]["ptes"].as_array().unwrap();
-                assert!(!ptes.is_empty());
+                if ptes.is_empty() {
+                    let instruction = item["key"]["instruction"].as_str().unwrap();
+                    let effective_address = item["key"]["effective_address"].as_str().unwrap();
+                    assert!(Regex::new(r"^0x[0-9a-f]{8}$").unwrap().is_match(instruction));
+                    assert!(Regex::new(r"^0x[0-9a-f]{16}$").unwrap().is_match(effective_address));
+                }
                 assert!(item["key"]["xs_cause"].is_number() && item["key"]["nemu_cause"].is_number());
                 assert!(matches!(
                     item["key"]["isla_consistent_side"].as_str().unwrap(),
@@ -202,7 +216,7 @@ impl MismatchTable {
         observation: &Value,
         sample_ref: &str,
     ) -> Value {
-        let key = mismatch_key(generated, observation);
+        let key = mismatch_key(sample, generated, observation);
         let identity = super::io::canonical_json(&key);
         let allowed_rule = (observation["suspected_fault_priority"] == true)
             .then_some(FAULT_PRIORITY_RULE)

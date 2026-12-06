@@ -112,7 +112,7 @@ impl Mutator for ReplayMutator {
     }
 }
 
-pub fn prepare(options: &Options, corpus: &[Sample]) -> (Vec<Sample>, Vec<Value>, Value) {
+pub fn prepare(options: &Options, corpus: &[Sample], source_corpus: &[Sample]) -> (Vec<Sample>, Vec<Value>, Value) {
     if matches!(options.mode, Mode::JudgeOnly) {
         let samples =
             SampleChecker::load_judge_inputs(options.inputs.as_ref().unwrap()).expect("读取 mutant 失败").samples;
@@ -123,7 +123,7 @@ pub fn prepare(options: &Options, corpus: &[Sample]) -> (Vec<Sample>, Vec<Value>
         return (samples, records, json!({"mode":"judge-only","fcsr_patched":0}));
     }
     let path = options.mutations.as_ref().unwrap();
-    let records: Vec<Value> =
+    let mut records: Vec<Value> =
         serde_json::from_reader(std::fs::File::open(path).expect("读取变异记录失败")).expect("变异记录损坏");
     let files = if let Some(path) = &options.inputs {
         vec![path.clone()]
@@ -144,7 +144,11 @@ pub fn prepare(options: &Options, corpus: &[Sample]) -> (Vec<Sample>, Vec<Value>
             .collect()
     };
     assert!(!files.is_empty(), "未找到历史 mutant 输入");
-    let parents: BTreeMap<_, _> = corpus.iter().map(|s| ((s.path_signature, s.class_id.unwrap()), s)).collect();
+    let source_parents: BTreeMap<_, _> = source_corpus
+        .iter()
+        .map(|sample| ((sample.path_signature, sample.class_id.unwrap()), sample.sample_id))
+        .collect();
+    let parents: BTreeMap<_, _> = corpus.iter().map(|sample| (sample.sample_id, sample)).collect();
     let records_by_id: BTreeMap<_, _> = records.iter().map(|r| (r["sample_id"].as_u64().unwrap(), r)).collect();
     assert_eq!(records_by_id.len(), records.len(), "mutant 编号重复");
     let mut witnesses = BTreeMap::new();
@@ -155,10 +159,10 @@ pub fn prepare(options: &Options, corpus: &[Sample]) -> (Vec<Sample>, Vec<Value>
             let original: Value = serde_json::from_str(line).unwrap();
             let id = original["sample_id"].as_u64().unwrap();
             let record = records_by_id[&id];
-            let parent = parents[&(
+            let parent = parents[&source_parents[&(
                 record["parent_path_signature"].as_u64().unwrap(),
                 record["parent_class_id"].as_u64().unwrap() as usize,
-            )];
+            )]];
             let mut input = original.clone();
             let pre_missing = input["pre_registers"].get("fcsr").is_none();
             let isa_missing = input["isa_state"].get("fcsr").is_none();
@@ -184,13 +188,12 @@ pub fn prepare(options: &Options, corpus: &[Sample]) -> (Vec<Sample>, Vec<Value>
     }
     assert_eq!(witnesses.len(), records.len());
     let mutator = ReplayMutator { witnesses };
-    let mut records = records;
     records.sort_by_key(|r| r["sample_id"].as_u64().unwrap());
     let samples = records
         .iter()
         .map(|r| {
-            let parent = parents
-                [&(r["parent_path_signature"].as_u64().unwrap(), r["parent_class_id"].as_u64().unwrap() as usize)];
+            let parent = parents[&source_parents
+                [&(r["parent_path_signature"].as_u64().unwrap(), r["parent_class_id"].as_u64().unwrap() as usize)]];
             mutator.mutate(
                 parent,
                 r,
@@ -198,6 +201,13 @@ pub fn prepare(options: &Options, corpus: &[Sample]) -> (Vec<Sample>, Vec<Value>
             )
         })
         .collect();
+    for record in &mut records {
+        let source_parent_id = source_parents[&(
+            record["parent_path_signature"].as_u64().unwrap(),
+            record["parent_class_id"].as_u64().unwrap() as usize,
+        )];
+        record["parent_class_id"] = json!(parents[&source_parent_id].class_id.unwrap());
+    }
     let count = records.len();
     // 来源哈希原样保留在记录内，不用它们判定有效性。
     (

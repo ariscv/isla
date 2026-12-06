@@ -444,6 +444,18 @@ fn resolve_witness_randomization(cli: Option<&str>, config: Option<&toml::Value>
     Ok(seed)
 }
 
+fn resolve_fuzz_witness_randomization(cli: Option<&str>, fuzz_seed: Option<u64>) -> Result<Option<u64>, String> {
+    match cli {
+        None => Ok(None),
+        Some("auto") => {
+            let seed = fuzz_seed.unwrap_or_else(rand::random);
+            eprintln!("见证随机种子 {seed}");
+            Ok(Some(seed))
+        }
+        _ => resolve_witness_randomization(cli, None),
+    }
+}
+
 fn program_timeout(cli: Option<String>, config: Option<&toml::Value>) -> Result<Duration, String> {
     let configured = if let Some(value) = config {
         let table = value.as_table().ok_or("[run_control] 必须是表")?;
@@ -566,7 +578,7 @@ fn isla_main() -> i32 {
     opts.optopt(
         "",
         "witness-randomization",
-        "solve-state 的 gen 代表值及样本导出随机化，接受 off、auto 或固定随机种子",
+        "solve-state/fuzz 的 gen 代表值及样本导出随机化，接受 off、auto 或固定随机种子；fuzz 的 auto 可复用 --fuzz-seed",
         "<mode>",
     );
     opts.optopt("", "trace-output", "ftrace/btrace 的输出文件；与 --itrace 共用时路径须一致", "<path>");
@@ -641,8 +653,10 @@ fn isla_main() -> i32 {
         return 0;
     }
 
-    if matches.opt_present("witness-randomization") && !matches!(subcommand, Subcommand::SolveState { .. }) {
-        eprintln!("--witness-randomization 仅用于 solve-state");
+    if matches.opt_present("witness-randomization")
+        && !matches!(subcommand, Subcommand::SolveState { .. } | Subcommand::Fuzz { .. })
+    {
+        eprintln!("--witness-randomization 仅用于 solve-state 和 fuzz");
         return 1;
     }
     let fuzz_options = if matches!(subcommand, Subcommand::Fuzz { .. }) {
@@ -713,19 +727,23 @@ fn isla_main() -> i32 {
             }
         }
     }
-    let witness_randomization_seed = if matches!(subcommand, Subcommand::SolveState { .. }) {
-        match resolve_witness_randomization(
+    let witness_randomization_seed = match subcommand {
+        Subcommand::SolveState { .. } => resolve_witness_randomization(
             matches.opt_str("witness-randomization").as_deref(),
             merged_config.get("witness_randomization"),
-        ) {
-            Ok(seed) => seed,
-            Err(error) => {
-                eprintln!("{error}");
-                return 1;
-            }
+        ),
+        Subcommand::Fuzz { .. } => resolve_fuzz_witness_randomization(
+            matches.opt_str("witness-randomization").as_deref(),
+            matches.opt_present("fuzz-seed").then(|| fuzz_options.as_ref().unwrap().random_seed),
+        ),
+        _ => Ok(None),
+    };
+    let witness_randomization_seed = match witness_randomization_seed {
+        Ok(seed) => seed,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
         }
-    } else {
-        None
     };
 
     if matches!(subcommand, Subcommand::SolveState { .. } | Subcommand::Fuzz { .. }) {
@@ -1047,6 +1065,13 @@ mod tests {
                 run_all: false
             }
         );
+    }
+
+    #[test]
+    fn fuzz_见证随机化复用显式_fuzz_种子() {
+        assert_eq!(resolve_fuzz_witness_randomization(None, Some(19)).unwrap(), None);
+        assert_eq!(resolve_fuzz_witness_randomization(Some("23"), Some(19)).unwrap(), Some(23));
+        assert_eq!(resolve_fuzz_witness_randomization(Some("auto"), Some(19)).unwrap(), Some(19));
     }
 
     fn make_matches(args: &[&str]) -> getopts::Matches {

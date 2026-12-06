@@ -172,7 +172,7 @@ fn external_exact_key_is_filtered_without_a_rule_id() {
     super::super::io::write_json(
         &path,
         &json!([{
-            "key": super::observe::mismatch_key(&generated, &fixture["result"]),
+            "key": super::observe::mismatch_key(&sample, &generated, &fixture["result"]),
             "reason": "外部精确已知输入"
         }]),
     );
@@ -181,6 +181,51 @@ fn external_exact_key_is_filtered_without_a_rule_id() {
     let mismatch = table.record(&sample, &generated, &platform, &fixture["result"], "外部");
     assert_eq!(mismatch["filtered"], true);
     assert_eq!(mismatch["known_rule"], Value::Null);
+}
+
+#[test]
+fn external_exact_key_accepts_bare_or_machine_mode_empty_ptes() {
+    let key = json!({
+        "ptes": [],
+        "instruction": "0x00002003",
+        "effective_address": "0x0000000080001000",
+        "xs_cause": 5,
+        "nemu_cause": 5,
+        "isla_consistent_side": "both"
+    });
+    let table = MismatchTable::new(
+        &[],
+        &[json!({"key":key,"reason":"Bare/M 态精确规则"})],
+        crate::isarch::fuzz::KnownBugPolicy::Filter,
+    );
+    assert_eq!(table.summary()["known_bug_entries"], 1);
+}
+
+#[test]
+fn empty_pte_exact_key_uses_instruction_effective_address() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures");
+    let fixture: Value = serde_json::from_reader(std::fs::File::open(root.join("000.json")).unwrap()).unwrap();
+    let sample = legacy_sample(&fixture);
+    let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
+    let mut generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    generated.pte_addresses.clear();
+    let observation = json!({"xs_cause":5,"nemu_cause":5,"isla_consistent_side":"both"});
+    let key = super::observe::mismatch_key(&sample, &generated, &observation);
+    let mut table = MismatchTable::new(
+        &[],
+        &[json!({"key":key,"reason":"按有效地址匹配的空 PTE 精确规则"})],
+        crate::isarch::fuzz::KnownBugPolicy::Filter,
+    );
+
+    let mut changed_sample = sample.clone();
+    changed_sample
+        .pre_registers
+        .insert("x1".into(), json!({"bits":"0000000000000000000000001000000000000000000000000000000000000000"}));
+    let changed = super::observe::mismatch_key(&changed_sample, &generated, &observation);
+
+    assert_ne!(key["effective_address"], changed["effective_address"]);
+    assert_eq!(table.record(&sample, &generated, &platform, &observation, "原有效地址")["filtered"], true);
+    assert_eq!(table.record(&changed_sample, &generated, &platform, &observation, "另一有效地址")["filtered"], false);
 }
 
 #[test]
@@ -194,7 +239,7 @@ fn split_mismatch_tables_apply_allowed_and_known_bug_policies() {
     let sample = legacy_sample(&fixture);
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     let generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
-    let key = super::observe::mismatch_key(&generated, &fixture["result"]);
+    let key = super::observe::mismatch_key(&sample, &generated, &fixture["result"]);
     let allowed = vec![json!({"key":key,"reason":"规范允许的历史差异","issue":"RISC-V 规范"})];
     for policy in [
         crate::isarch::fuzz::KnownBugPolicy::Filter,

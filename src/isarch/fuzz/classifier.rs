@@ -371,6 +371,11 @@ pub fn run<B: BV>(
             return Err(error);
         }
     };
+    // 外部语料的类号只用于定位其来源；认证后所有执行路径均使用本地连续类号。
+    let source_corpus = corpus.clone();
+    for sample in &mut corpus {
+        sample.class_id = Some(directory.local_class_id(sample.sample_id));
+    }
     if let Some((temporary_path, path, enumerations, stopped_by_class_limit, started)) = generated_initial_corpus.take()
     {
         std::fs::rename(&temporary_path, &path).expect("原子发布初始 corpus 失败");
@@ -462,6 +467,7 @@ pub fn run<B: BV>(
             super::campaign::run(
                 options,
                 &corpus,
+                &source_corpus,
                 &directory,
                 &paths,
                 &facts,
@@ -472,7 +478,7 @@ pub fn run<B: BV>(
                 threads,
             )
         } else {
-            let (samples, records, audit) = super::replay::prepare(options, &corpus);
+            let (samples, records, audit) = super::replay::prepare(options, &corpus, &source_corpus);
             write_json(&output.join("input-audit.json"), &audit);
             let judged = classify(&mut executor, &samples, options.certify_all, MODEL_BATCH_SIZE);
             (samples, records, judged, Value::Null)
