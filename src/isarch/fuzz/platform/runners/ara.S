@@ -33,7 +33,7 @@ _start:
 {registers}payload_ins:
     .4byte {instruction}
 after_test:
-    li a0, {retired}
+{post_checks}    li a0, {retired}
     j _exit
 
 .balign 4
@@ -51,6 +51,12 @@ observation_trap:
     j _exit
 unknown_trap:
     li a0, {unknown_trap}
+    j _exit
+rd_mismatch:
+    li a0, {rd_mismatch}
+    j _exit
+memory_mismatch:
+    li a0, {memory_mismatch}
     j _exit
 
 .balign 4
@@ -77,6 +83,9 @@ exit_target: .byte 0
 .balign 8
 initial_memory:
 {memory}initial_memory_end:
+.balign 8
+expected_memory:
+{expected_memory}expected_memory_end:
 
 .section .stack, "aw", @nobits
 .balign 16

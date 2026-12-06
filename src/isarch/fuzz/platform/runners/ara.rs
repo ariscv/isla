@@ -24,6 +24,8 @@ const RETIRED: u64 = 64;
 const INIT_TRAP: u64 = 65;
 const OBSERVATION_TRAP: u64 = 66;
 const UNKNOWN_TRAP: u64 = 67;
+const RD_MISMATCH: u64 = 68;
+const MEMORY_MISMATCH: u64 = 69;
 const TRAP_BASE: u64 = 128;
 const GCC_FLAGS: &[&str] = &["-nostdlib", "-nostartfiles", "-static", "-fno-pic", "-march=rv64gc", "-mabi=lp64d"];
 
@@ -214,6 +216,34 @@ impl PlatformRunner for AraRunner {
         for word in &case.memory_writes {
             writeln!(memory, "    .dword {:#x}, {:#x}", word.address, word.value).unwrap();
         }
+        let mut post_checks = String::new();
+        let mut expected_memory = String::new();
+        if case.expected.cause == 0 {
+            let rd = riscv.instruction.register;
+            if let Some(expected) = case.expected.rd.filter(|_| rd != 0) {
+                let scratch = if rd == 5 { "t1" } else { "t0" };
+                writeln!(post_checks, "    li {scratch}, {expected:#x}\n    bne x{rd}, {scratch}, rd_mismatch")
+                    .unwrap();
+            }
+            if !case.memory_writes.is_empty() {
+                for word in &case.memory_writes {
+                    writeln!(expected_memory, "    .dword {:#x}, {:#x}", word.address, word.expected_value).unwrap();
+                }
+                post_checks.push_str(
+                    "    la t0, expected_memory
+    la t1, expected_memory_end
+3:  beq t0, t1, 4f
+    ld t2, 0(t0)
+    ld t3, 8(t0)
+    ld t4, 0(t2)
+    bne t4, t3, memory_mismatch
+    addi t0, t0, 16
+    j 3b
+4:
+",
+                );
+            }
+        }
         let assembly = format!(
             include_str!("ara.S"),
             status = format_args!("{:#x}", riscv.status),
@@ -222,11 +252,15 @@ impl PlatformRunner for AraRunner {
                 format_args!("{:#010x}", u32::from_le_bytes(case.instruction_bytes.as_slice().try_into().unwrap())),
             registers = registers,
             memory = memory,
+            post_checks = post_checks,
+            expected_memory = expected_memory,
             retired = RETIRED,
             trap_base = TRAP_BASE,
             init_trap = INIT_TRAP,
             observation_trap = OBSERVATION_TRAP,
             unknown_trap = UNKNOWN_TRAP,
+            rd_mismatch = RD_MISMATCH,
+            memory_mismatch = MEMORY_MISMATCH,
         );
         let [base, end] = self.load_window;
         let linker = format!(
@@ -286,7 +320,8 @@ SECTIONS {{
         let (dut, dut_evidence) = run_side(&mut ara, &ara_dir, stop, self.timeout, Backend::Ara)?;
         let (reference, ref_evidence) = run_side(&mut spike, &spike_dir, stop, self.timeout, Backend::Spike)?;
         let isla = if case.expected.cause == 0 { Outcome::Retired } else { Outcome::Trap(case.expected.cause) };
-        let side = match (dut == isla, reference == isla) {
+        let matches_expected = |outcome: Outcome| outcome.cause() == isla.cause() && outcome.reason().is_none();
+        let side = match (matches_expected(dut), matches_expected(reference)) {
             (true, true) => SideStatus::Both,
             (true, false) => SideStatus::Dut,
             (false, true) => SideStatus::Ref,
@@ -302,7 +337,7 @@ SECTIONS {{
             Some(Failure::Assertion) => "framework-abort",
             Some(_) => "other-failure",
             None if agree => "agree",
-            None if dut == reference => "dut!=expected",
+            None if matches!(side, SideStatus::Neither) => "dut!=expected",
             None => "dut!=ref",
         };
         let instruction = &case.riscv().instruction;
@@ -324,7 +359,7 @@ SECTIONS {{
         observation.evidence.extend([
             ("phase".into(), json!("execute")),
             ("elf_sha256".into(), json!(elf_sha256)),
-            ("reason".into(), json!(failure.map(Failure::label))),
+            ("reason".into(), json!(failure.map(Failure::label).or(dut.reason()).or(reference.reason()))),
             ("command".into(), dut_evidence["command"].clone()),
             ("log".into(), dut_evidence["log"].clone()),
             ("exit_code".into(), dut_evidence["process"]["exit_code"].clone()),
@@ -374,6 +409,8 @@ impl Failure {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Retired,
+    RdMismatch,
+    MemoryMismatch,
     Trap(u64),
     Unobserved(Failure),
 }
@@ -381,7 +418,7 @@ enum Outcome {
 impl Outcome {
     fn cause(self) -> Option<u64> {
         match self {
-            Self::Retired => Some(0),
+            Self::Retired | Self::RdMismatch | Self::MemoryMismatch => Some(0),
             Self::Trap(cause) => Some(cause),
             Self::Unobserved(_) => None,
         }
@@ -394,11 +431,20 @@ impl Outcome {
         }
     }
 
+    fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::RdMismatch => Some("rd"),
+            Self::MemoryMismatch => Some("memory"),
+            Self::Unobserved(failure) => Some(failure.label()),
+            _ => None,
+        }
+    }
+
     fn label(self) -> String {
         match self {
             Self::Retired => "retired".into(),
             Self::Trap(cause) => format!("trap:{cause}"),
-            Self::Unobserved(failure) => failure.label().into(),
+            _ => self.reason().expect("失配或未观测到的结果必须有原因").into(),
         }
     }
 }
@@ -441,7 +487,8 @@ fn run_side(
     Ok((
         observed,
         json!({
-            "command":arguments,"log":log_path,"process":process,"elapsed":elapsed,"outcome":observed.label()
+            "command":arguments,"log":log_path,"process":process,"elapsed":elapsed,
+            "outcome":observed.label(),"reason":observed.reason()
         }),
     ))
 }
@@ -483,6 +530,8 @@ fn decode_exit(log: &str, status: i64, backend: Backend) -> Outcome {
         INIT_TRAP => Outcome::Unobserved(Failure::InitTrap),
         OBSERVATION_TRAP => Outcome::Unobserved(Failure::ObservationTrap),
         UNKNOWN_TRAP => Outcome::Unobserved(Failure::UnknownTrap),
+        RD_MISMATCH => Outcome::RdMismatch,
+        MEMORY_MISMATCH => Outcome::MemoryMismatch,
         TRAP_BASE..=191 => Outcome::Trap(code - TRAP_BASE),
         _ => Outcome::Unobserved(Failure::InvalidExit),
     }

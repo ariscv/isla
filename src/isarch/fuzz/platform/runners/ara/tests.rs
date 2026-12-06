@@ -159,6 +159,103 @@ fn emits_and_verifies_the_shared_elf_layout() {
 }
 
 #[test]
+fn ara_emit_case_checks_rd_and_handles_t0_target() {
+    let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
+    let runner = AraRunner::new(Arc::new(config()), &CliOverrides::default()).unwrap();
+    let mut sample = sample();
+    for (rd, scratch) in [(3, "t0"), (5, "t1"), (0, "")] {
+        sample.isa_state.insert("$instruction".into(), format!("lbu x{rd}, 0(x1)"));
+        sample.post_registers.insert(format!("x{rd}"), json!({"bits":format!("{:064b}", 42)}));
+        let mut case = platform.isa().lower(&sample).unwrap();
+        let starts_at = |scratch| {
+            format!("after_test:\n    li {scratch}, 0x2a\n    bne x{rd}, {scratch}, rd_mismatch\n    la t0, expected_memory\n")
+        };
+        let assembly = runner.emit_case(&case).unwrap().assembly;
+        assert_eq!(assembly.matches(&starts_at(scratch)).count(), usize::from(rd != 0));
+        assert_eq!(assembly.matches("    li a0, 68\n    j _exit\n").count(), 1);
+        case.expected.rd = None;
+        assert_eq!(runner.emit_case(&case).unwrap().assembly.matches(", rd_mismatch\n").count(), 0);
+    }
+}
+
+fn store_sample() -> Sample {
+    let mut sample = sample();
+    sample.isa_state.insert("$instruction".into(), "sb x3, 0(x1)".into());
+    sample.pre_registers.insert("x3".into(), json!({"bits":format!("{:064b}", 93)}));
+    sample.post_memory[0].value = Some(93);
+    sample
+}
+
+#[test]
+fn ara_emit_case_checks_expected_memory_writes() {
+    let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
+    let runner = AraRunner::new(Arc::new(config()), &CliOverrides::default()).unwrap();
+    let mut case = platform.isa().lower(&store_sample()).unwrap();
+    let assembly = runner.emit_case(&case).unwrap().assembly;
+    for sequence in [
+        "initial_memory:\n    .dword 0x80100000, 0x5a5a5a5a5a5a5a2a\ninitial_memory_end:\n",
+        "expected_memory:\n    .dword 0x80100000, 0x5a5a5a5a5a5a5a5d\nexpected_memory_end:\n",
+        "after_test:\n    la t0, expected_memory\n    la t1, expected_memory_end\n3:  beq t0, t1, 4f\n    ld t2, 0(t0)\n    ld t3, 8(t0)\n    ld t4, 0(t2)\n    bne t4, t3, memory_mismatch\n    addi t0, t0, 16\n    j 3b\n4:\n    li a0, 64\n    j _exit\n",
+        "memory_mismatch:\n    li a0, 69\n    j _exit\n",
+    ] {
+        assert_eq!(assembly.matches(sequence).count(), 1);
+    }
+    case.expected.cause = 7;
+    case.expected.rd = Some(93);
+    let assembly = runner.emit_case(&case).unwrap().assembly;
+    assert_eq!(assembly.matches("after_test:\n    li a0, 64\n    j _exit\n").count(), 1);
+    assert_eq!(assembly.matches("expected_memory:\nexpected_memory_end:\n").count(), 1);
+}
+
+#[test]
+fn ara_classify_rd_and_memory_mismatch_verdicts() {
+    let directory = work_dir("post-checks");
+    let built = artifact(&directory);
+    let mut settings = config();
+    settings.dut.executable = directory.join("dut");
+    settings.reference.executable = directory.join("reference");
+    let settings = Arc::new(settings);
+    let runner = AraRunner::new(Arc::clone(&settings), &CliOverrides::default()).unwrap();
+    let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
+    let sample = sample();
+    let case = platform.isa().lower(&sample).unwrap();
+    for (index, (dut_code, ref_code, bucket, side, reason, dut_reason, ref_reason)) in [
+        (68, 64, "dut!=ref", "ref", "rd", Some("rd"), None),
+        (64, 68, "dut!=ref", "dut", "rd", None, Some("rd")),
+        (69, 64, "dut!=ref", "ref", "memory", Some("memory"), None),
+        (64, 69, "dut!=ref", "dut", "memory", None, Some("memory")),
+        (68, 68, "dut!=expected", "neither", "rd", Some("rd"), Some("rd")),
+        (69, 69, "dut!=expected", "neither", "memory", Some("memory"), Some("memory")),
+        (68, 69, "dut!=expected", "neither", "rd", Some("rd"), Some("memory")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (path, prefix, code) in
+            [(&settings.dut.executable, "Core Test ", dut_code), (&settings.reference.executable, "", ref_code)]
+        {
+            fs::write(path, format!("#!/bin/sh\necho '{prefix}*** FAILED *** (tohost = {code})'\nexit {code}\n"))
+                .unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let run = directory.join(index.to_string());
+        fs::create_dir(&run).unwrap();
+        let result = runner.execute(&sample, &case, &built, &run, &AtomicBool::new(false)).unwrap();
+        let observation = serde_json::to_value(result.observation).unwrap();
+        assert_eq!(observation["agree"], false);
+        assert_eq!(observation["bucket"], bucket);
+        assert_eq!(observation["isla_consistent_side"], side);
+        assert_eq!(observation["isla_cause"], 0);
+        assert_eq!(observation["dut_cause"], 0);
+        assert_eq!(observation["ref_cause"], 0);
+        assert_eq!(observation["reason"], reason);
+        assert_eq!(observation["ara"]["reason"], json!(dut_reason));
+        assert_eq!(observation["spike"]["reason"], json!(ref_reason));
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn rejects_overlapping_loads_and_aliased_exit_selector() {
     let runner = AraRunner::new(Arc::new(config()), &CliOverrides::default()).unwrap();
     let directory = work_dir("load-ranges");
@@ -225,9 +322,9 @@ fn executes_and_compares_observed_outcomes() {
             "*** FAILED *** (tohost = 64)",
             128,
             64,
-            false,
-            "dut!=ref",
-            "ref",
+            true,
+            "agree",
+            "both",
             Some(0),
             Some(0),
             "trap:0",
