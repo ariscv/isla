@@ -1,6 +1,7 @@
 //! 独立模型副本的见证求值；只有完整前提为真才证明SAT，不能据此判断UNSAT。
-use super::rewrite::application;
+use super::rewrite::{application, sort_kind_raw};
 use super::*;
+use crate::executor::program_control;
 
 pub(super) struct Bank<'ctx> {
     ctx: &'ctx Context,
@@ -397,6 +398,31 @@ mod tests {
         assert!(solver.short_control_seed(&guard, &reduced, 250, "test", info).unwrap().is_none());
         assert_eq!(test_query_count() - before, 1);
         assert!(solver.stashed_model.is_none());
+    }
+
+    #[test]
+    fn short_control_witness_skips_uninterpreted_function_models() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let flag = solver.declare_const(Ty::Bool, info);
+        let function = solver.fresh();
+        solver.add(Def::DeclareFun(function, vec![Ty::Bool], Ty::Bool));
+        let guard = solver.translate_exp(&Exp::Var(flag));
+        let short = solver.translate_exp(&Exp::App(function, vec![Exp::Var(flag)]));
+        let word = solver.declare_const(Ty::BitVec(8), info);
+        let word = solver.translate_exp(&Exp::Var(word));
+        let reduced = short.mk_and(&long_seed_premise(&word, 7));
+        let reached = guard.mk_and(&reduced);
+
+        let before = test_query_count();
+        let result =
+            solver.short_control_witness(&guard, &reduced, &reached, (250, 1_000), ("seed", "completion"), info);
+        assert_eq!(test_query_count() - before, 1, "只执行一次短查询，补全查询为零次");
+        assert_eq!(result, None);
+        assert!(solver.stashed_model.is_none());
+        assert!(solver.shadow_witnesses.models.is_empty());
     }
 
     #[test]
@@ -1130,12 +1156,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let source = self.ctx.z3_ctx;
         let z3 = isolated.z3_ctx;
         let query = unsafe {
-            // 一次翻译保留各断言共享的节点，再逐条断言以保持原顺序。
-            let count = small.len().try_into().expect("短前提过多");
-            let conjunction = owned_ast(self.ctx, Z3_mk_and(source, count, small.as_ptr()));
-            let copied = owned_ast(&isolated, Z3_translate(source, conjunction.z3_ast, z3));
-            let app = Z3_to_app(z3, copied.z3_ast);
-            let assertions: Vec<_> = (0..count).map(|index| Z3_get_app_arg(z3, app, index)).collect();
+            let mut translated = Vec::with_capacity(small.len());
+            for &term in &small {
+                if program_control::stopping() {
+                    return Err(SmtError::ProgramStopped);
+                }
+                translated.push(owned_ast(&isolated, Z3_translate(source, term, z3)));
+            }
+            let assertions: Vec<_> = translated.iter().map(|term| term.z3_ast).collect();
             self.query_from_assertions_in(&isolated, &assertions)
         };
         query.set_timeout_ms(timeout_ms);
@@ -1143,7 +1171,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let _scope = crate::executor::stats::region_progress::QueryScope::enter(purpose);
             timeout_Z3_solver_check_assumptions(z3, query.z3_solver, &[], info)
         };
-        if crate::executor::program_control::stopping() {
+        if program_control::stopping() {
             return Err(SmtError::ProgramStopped);
         }
         if !matches!(result, Ok(Z3_L_TRUE)) {
@@ -1152,9 +1180,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut inputs = Vec::new();
         unsafe {
             let model = query_model(&isolated, query.z3_solver);
+            if Z3_model_get_num_funcs(z3, model.model) > 0 {
+                return Ok(None);
+            }
             let free = self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(source);
             let mut seen = HashSet::new();
             while let Some(node) = small.pop() {
+                if program_control::stopping() {
+                    return Err(SmtError::ProgramStopped);
+                }
                 if !seen.insert(node) {
                     continue;
                 }
@@ -1173,9 +1207,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     continue;
                 }
                 let sort = Z3_get_sort(source, node);
-                let value = match Z3_get_sort_kind(source, sort) {
-                    SortKind::Bool | SortKind::BV => owned_ast(self.ctx, Z3_translate(z3, value, source)),
-                    SortKind::Datatype => {
+                let value = match sort_kind_raw(source, sort) {
+                    kind if kind == SortKind::Bool as u32 || kind == SortKind::BV as u32 => {
+                        owned_ast(self.ctx, Z3_translate(z3, value, source))
+                    }
+                    kind if kind == SortKind::Datatype as u32 => {
                         let constructors = 0..Z3_get_datatype_sort_num_constructors(source, sort);
                         if constructors.clone().any(|index| {
                             Z3_get_arity(source, Z3_get_datatype_sort_constructor(source, sort, index)) != 0
@@ -1195,6 +1231,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 };
                 inputs.push((owned_ast(self.ctx, node), value));
             }
+        }
+        if program_control::stopping() {
+            return Err(SmtError::ProgramStopped);
         }
         Ok((!inputs.is_empty()).then_some(inputs))
     }
