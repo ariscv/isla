@@ -16,19 +16,7 @@ impl Default for RegionOptions {
 }
 
 impl RegionOptions {
-    pub fn merge_depth_limit(&self) -> Option<usize> {
-        match self.max_merge_depth {
-            None => None,
-            Some(-1) => None,
-            Some(value) => Some(usize::try_from(value).expect("区域嵌套配置必须已校验")),
-        }
-    }
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(value) = self.max_merge_depth {
-            if value != -1 && (value <= 0 || usize::try_from(value).is_err()) {
-                return Err("max_merge_depth 必须为正整数或 -1（不设区域上限）".into());
-            }
-        }
         if self.no_smt_keep_bool_proofs && (!self.no_smt || self.skip_bool_proofs) {
             return Err("no_smt_keep_bool_proofs 需要 no_smt=true 且 skip_bool_proofs=false".into());
         }

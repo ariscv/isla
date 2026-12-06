@@ -1,5 +1,4 @@
 //! 普通任务与远端臂共用固定执行线程及原有的全局名额。
-use super::arm_cost::ArmCpu;
 use super::*;
 use crate::smt::ArmReplay;
 use region_merge::parallel_arms::{arm_context, execute_job};
@@ -171,10 +170,8 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
             };
             next = {
                 let options = arm.work.job.options;
-                let startup = arm.work.job.cost.as_ref().map(|_| ArmCpu::start());
                 let ctx = arm_context(options);
                 let mut replay = ArmReplay::new(&ctx);
-                let mut startup = startup.map(|timer| timer.elapsed());
                 let mut leased_jobs = 0;
                 loop {
                     let task = arm.work.job.task;
@@ -191,7 +188,6 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                         execute_job(
                             arm.work,
                             &mut replay,
-                            startup.take().unwrap_or_default(),
                             tid,
                             sink.arm_scheduler(),
                             arm.state,

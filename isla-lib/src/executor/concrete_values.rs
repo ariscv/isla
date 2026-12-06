@@ -199,7 +199,7 @@ pub(super) fn retry<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     {
         frame.pending_retry_operand.get_or_insert((frame.pc, Val::Unit));
         if resume {
-            super::region_engine::prefix_resume::split_operand([positive, negative], frame, solver)?;
+            super::region_engine::prefix_resume::split_operand([positive, negative], frame, solver);
         } else {
             region_merge::separate_nested_retry(
                 RetryOperandKind::GuardedValue,
@@ -208,7 +208,7 @@ pub(super) fn retry<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 state,
                 shared,
                 solver,
-            )?;
+            );
         }
         for (side, part) in frame.region_arrivals.iter_mut().enumerate() {
             cost::make_mut(&mut part.local_state).concrete_choices.as_mut().unwrap().insert(guard, side == 0);

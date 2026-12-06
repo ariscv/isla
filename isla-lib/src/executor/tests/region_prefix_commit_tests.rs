@@ -357,7 +357,7 @@ fn prefix_routes_all_rejection_reasons_at_a_safe_instruction_boundary() {
     use SpeculativeRejectReason::*;
     // 在同一可撤销原语上注入标签，含目前无生产发射点的标签。
     // 这里只验证安全边界的路由。真实求解器策略、准入、到限、外部效应与汇合分别由专测覆盖。
-    const ROUTES: [(SpeculativeRejectReason, bool); 45] = [
+    const ROUTES: [(SpeculativeRejectReason, bool); 42] = [
         (UnknownFiniteDomain, true),
         (UnknownZ3, true),
         (Z3Timeout, true),
@@ -371,9 +371,6 @@ fn prefix_routes_all_rejection_reasons_at_a_safe_instruction_boundary() {
         (ExceptionCheck, true),
         (RegionEscaped, true),
         (StackEscaped, false),
-        (StepBudget, false),
-        (NestingLimit, true),
-        (FragmentLimit, false),
         (HostIo, true),
         (UnknownExtern, true),
         (RecursiveEffect, false),

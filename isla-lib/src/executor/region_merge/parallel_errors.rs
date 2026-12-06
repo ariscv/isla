@@ -15,11 +15,10 @@ pub(super) fn publish<'ir, 'task, B: BV>(
     }
     let prepared = prepare(&errors, solver);
     let parallel = scheduler.and_then(|scheduler| {
-        let limits = errors.first()?.state.execution_limits.as_ref()?;
-        let minimum = limits.parallel.min_error_leaves.get();
-        (count >= minimum.max(2)).then_some(())?;
+        let limits = errors[0].state.execution_limits.as_ref()?;
+        (count > 1 && limits.can_schedule_region_arm()).then_some(())?;
         let config = solver.arm_error_worker_config()?;
-        let slots: Vec<_> = (1..count / (minimum / 2).max(1)).map_while(|_| scheduler.threads.reserve()).collect();
+        let slots: Vec<_> = (1..count).map_while(|_| scheduler.threads.reserve()).collect();
         (!slots.is_empty()).then_some((slots, config))
     });
     let Some((slots, config)) = parallel else {
@@ -32,20 +31,18 @@ pub(super) fn publish<'ir, 'task, B: BV>(
     };
 
     // 每个 Context 回放一段连续的错误叶，保留相邻失败点共享的 SMT 前缀。
-    let chunks = slots.len() + 1;
-    let size = count.div_ceil(chunks);
+    let worker_count = slots.len() + 1;
+    let base = count / worker_count;
+    let rem = count % worker_count;
     let stop = AtomicBool::new(false);
     let purpose = stats::region_progress::query_label();
     std::thread::scope(|scope| {
         let _stop_on_panic = StopOnPanic(&stop);
         let mut tasks = errors.into_iter().zip(prepared);
-        let local: Vec<_> = tasks.by_ref().take(size).collect();
+        let local: Vec<_> = tasks.by_ref().take(base + usize::from(rem != 0)).collect();
         let mut workers = Vec::new();
-        for slot in slots {
-            let leaves: Vec<_> = tasks.by_ref().take(size).collect();
-            if leaves.is_empty() {
-                break;
-            }
+        for (index, slot) in slots.into_iter().enumerate() {
+            let leaves: Vec<_> = tasks.by_ref().take(base + usize::from(index + 1 < rem)).collect();
             let (config, stop) = (&config, &stop);
             workers.push(scope.spawn(move || {
                 let _slot = slot;
@@ -68,7 +65,6 @@ pub(super) fn publish<'ir, 'task, B: BV>(
             }));
         }
         assert_eq!(tasks.len(), 0, "分批必须覆盖所有错误叶");
-        let worker_count = workers.len();
         let mut queries = solver.arm_error_queries(local.len().max(2)).unwrap();
         for (task, result) in local {
             if stop.load(Ordering::Acquire) {
@@ -90,7 +86,7 @@ pub(super) fn publish<'ir, 'task, B: BV>(
             eprintln!(
                 "{}",
                 serde_json::json!({"kind":"region_error_certification",
-                "root_attempt":diagnostics::root_attempt(),"leaves":count,"chunks":1+worker_count})
+                "root_attempt":diagnostics::root_attempt(),"leaves":count,"chunks":worker_count})
             );
         }
     });

@@ -92,9 +92,6 @@ fn flat_deep_nesting_records_logical_depth() {
                 assert_eq!(merged[0].records.iter().map(|record| record.depth).max(), Some(count));
             },
         );
-        assert!(shared.execution_stats.merge_json()["failure_reasons"]
-            .get("SpeculativeRejectReason::NestingLimit")
-            .is_none());
     });
 }
 
@@ -452,8 +449,8 @@ fn assert_independent_scan(wrapped: bool) {
 }
 
 #[test]
-fn flat_loop_unbounded_rejects_and_restores_root() {
-    if !flat_child("flat_loop_unbounded_rejects_and_restores_root") {
+fn flat_loop_path_timeout_restores_root() {
+    if !flat_child("flat_loop_path_timeout_restores_root") {
         return;
     }
     let mut shared = empty_shared_state();
@@ -470,7 +467,7 @@ fn flat_loop_unbounded_rejects_and_restores_root() {
     ]);
     let condition = solver.declare_const(smtlib::Ty::Bool, info());
     frame.vars_mut().insert(test_name(900), UVal::Init(Val::Symbolic(condition)));
-    let state = TaskState::new().with_execution_limits(limits(true)).with_region_step_budget(12);
+    let state = TaskState::new().with_execution_limits(limits(true));
     let queue = Worker::new_lifo();
     let result = region_merge::try_region(
         condition,
@@ -478,7 +475,7 @@ fn flat_loop_unbounded_rejects_and_restores_root() {
         0,
         TaskId::fresh(),
         &mut Fraction::one(),
-        PathTimeout::unlimited(),
+        PathTimeout::from_seconds(Some(0)),
         None,
         &SingleForkSink { queue: &queue },
         &mut frame,

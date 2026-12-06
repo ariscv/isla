@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use toml::Value;
 
 use super::{
-    allowed_table_keys, parse_merge_enumeration, parse_region_step_budget, required_u32, sample_bias,
-    source_region_spec, validate_merge_policy_conflicts, zencode, BranchRegionLimitConfig, ExecutionLimitsConfig,
-    MergeEnumerationConfig, MergeMode, MergePolicyConfig, MergePolicySelectorConfig, RegionForkLimitConfig,
+    allowed_table_keys, parse_merge_enumeration, required_u32, sample_bias, source_region_spec,
+    validate_merge_policy_conflicts, zencode, BranchRegionLimitConfig, ExecutionLimitsConfig, MergeEnumerationConfig,
+    MergeMode, MergePolicyConfig, MergePolicySelectorConfig, RegionForkLimitConfig,
 };
 use crate::source_loc::SourceRegionSpec;
 
@@ -192,16 +192,6 @@ fn cli_bool(flag: &str, text: &str) -> Result<bool, String> {
     text.parse().map_err(|_| format!("--{flag} 必须是 true 或 false"))
 }
 
-fn cli_integer(flag: &str, text: &str) -> Result<i64, String> {
-    text.parse().map_err(|_| format!("--{flag} 必须为整数"))
-}
-
-fn cli_step_budget(flag: &str, text: &str) -> Result<Option<i64>, String> {
-    let value = cli_integer(flag, text)?;
-    parse_region_step_budget(value)?;
-    Ok(Some(value))
-}
-
 fn cli_sites(_: &str, text: &str) -> Result<Vec<String>, String> {
     Ok(if text.is_empty() { Vec::new() } else { text.split(',').map(str::to_owned).collect() })
 }
@@ -287,19 +277,6 @@ define_path_merge_fields! {
         shared {}
     }
 
-    #[derive(Copy)]
-    PathMergeParallelConfig at (path_merge.parallel) {
-        config {
-            min_arm_instructions: usize = 32, "区域内的 IR 指令数加直接被调函数的大小，0 关闭门槛。";
-            arm_cost_ratio_percent: u32 = 200, "B 正文至少达到入口与导入 CPU 的百分比。0 关闭自适应门槛。";
-            min_error_leaves: std::num::NonZeroUsize = std::num::NonZeroUsize::new(isize::MAX as usize).unwrap(),
-                "开始并行认证的错误叶数。缺省 isize::MAX，实际走串行认证。";
-        }
-        region {}
-        solver {}
-        shared {}
-    }
-
     PathMergeConfig at (path_merge) {
         config {
             solver: PathMergeSolverConfig = Default::default(), "路径合并求解参数。";
@@ -307,13 +284,9 @@ define_path_merge_fields! {
                 => value("merge-strategy", "recursive|flat", None, |_, text: &str| text.parse().map(Some));
             enabled: Option<bool> = None, "启用自适应区域路径合并（省略时沿用入口缺省）"
                 => toggle("path-merging", "no-path-merging", "关闭区域路径合并");
-            arms_as_tasks: bool = false, "区域臂和根错误叶认证可使用空闲线程，缺省关闭。";
-            parallel: PathMergeParallelConfig = Default::default(), "区域臂并行参数。";
-            max_fragments: Option<i64> = None, "区域因局部汇合失败可保留的片段上限。缺省或 -1 不限。";
+            arms_as_tasks: bool = true, "区域臂和根错误叶认证可使用空闲线程，缺省开启。";
             merge_poison_slots: bool = true, "只消除已证明不可观察的局部未初始化槽位或载荷。缺省开启"
                 => boolean("merge-poison-slots");
-            step_budget: Option<i64> = None, "区域合并步数预算，缺省或 -1 不限"
-                => value("region-step-budget", "<正整数|-1>", None, cli_step_budget);
             merge_concrete_values: bool = true, "用守卫保留不同的具体字符串和机器整数。缺省开启"
                 => boolean("merge-concrete-values");
             defer_call_effect_checks: bool = true, "在实际到达指令时检查普通被调函数的传递效应。缺省开启"
@@ -324,8 +297,6 @@ define_path_merge_fields! {
             enumeration: Option<MergeEnumerationConfig> = None, "合并终态的枚举配置。";
         }
         region {
-            max_merge_depth: Option<i64> = None, "区域嵌套上限，缺省或 -1 不限"
-                => value("region-max-merge-depth", "正整数|-1", None, |flag, text| cli_integer(flag, text).map(Some));
             symbolic_scalar_resolver: bool = true, "按当前臂的定义和断言解析符号标量。缺省开启"
                 => boolean("symbolic-scalar-resolver");
             defer_range_proofs: bool = true, "延后推演时，范围证明转为出口待证义务。缺省开启"
@@ -388,21 +359,7 @@ impl PathMergeConfig {
             .collect()
     }
 
-    pub fn fragment_limit(&self) -> Result<Option<usize>, String> {
-        match self.max_fragments {
-            None | Some(-1) => Ok(None),
-            Some(value) if value > 0 => usize::try_from(value)
-                .map(Some)
-                .map_err(|_| "execution_limits.path_merge.max_fragments 超出 usize 范围".into()),
-            _ => Err("execution_limits.path_merge.max_fragments 必须为正整数或 -1（不限）".into()),
-        }
-    }
-
     pub fn validate(&self) -> Result<(), String> {
-        self.fragment_limit()?;
-        if let Some(value) = self.step_budget {
-            parse_region_step_budget(value)?;
-        }
         if self.regions.as_ref().is_some_and(Vec::is_empty) {
             return Err("execution_limits.path_merge.regions 不能为空".into());
         }

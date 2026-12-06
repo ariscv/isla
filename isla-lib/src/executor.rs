@@ -1503,7 +1503,6 @@ impl<'scope, 'env, 'ir: 'scope, 'task: 'scope, 'collector: 'scope, B: BV, R: Sen
     }
 }
 
-mod arm_cost;
 mod arm_workers;
 pub mod program_control;
 use arm_workers::{WorkerArm, WorkerJob, WorkerQueue};
@@ -2580,12 +2579,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
             return Ok(Run::Suspended);
         }
         stats::memory_stats::poll(frame, solver);
-        let region_step = region_merge::step(frame);
-        if matches!(&region_step, Err(ExecError::SpeculativeReject { reason: SpeculativeRejectReason::StepBudget, .. }))
-        {
-            stats::region_progress::exhausted(frame, &shared_state.symtab);
-        }
-        if region_step? {
+        if region_merge::step(frame)? {
             return Ok(Run::Suspended);
         }
         let entry_boundary = frame.shared_entry_boundary();
@@ -2949,7 +2943,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                                             || (reason.verified_prefix(crate::config::RegionOptions::current())
                                                 && !region_merge::prefix_commit::can_capture(frame, reason)))
                                     {
-                                        region_merge::separate_nested_branch(v, *target, frame, solver)?;
+                                        region_merge::separate_nested_branch(v, *target, frame, solver);
                                         region_merge::record_local_rejection(frame, task_state, shared_state, &error);
                                         return Ok(Run::Suspended);
                                     }
@@ -3033,7 +3027,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                             });
 
                             if frame.region_execution.is_some() && (prefix_resume || tracks_policy_forks) {
-                                region_merge::separate_nested_branch(v, *target, frame, solver)?;
+                                region_merge::separate_nested_branch(v, *target, frame, solver);
                                 if !tracks_policy_forks {
                                     for (side, part) in frame.region_arrivals.iter_mut().enumerate() {
                                         cost::make_mut(&mut part.execution_limit_state)
@@ -4139,7 +4133,7 @@ fn run_loop_inner<'ir, 'task, B: BV>(
                     if has_remainder {
                         if frame.region_execution.is_some() && region_engine::prefix_resume::active(frame) {
                             let selected = Eq(Box::new(Var(v)), Box::new(result_exp));
-                            region_engine::prefix_resume::split_operand([selected, remainder], frame, solver)?;
+                            region_engine::prefix_resume::split_operand([selected, remainder], frame, solver);
                             return Ok(Run::Suspended);
                         }
                         branch_decision(frame, task_state, SpeculativeRejectReason::Monomorphize)?;
@@ -18043,7 +18037,7 @@ fn zmemreadfork(zu) {
     #[test]
     fn diamond_unsupported_stats_control_flow_preserves_previous_location_and_bounds() {
         // 迁移：旧数值窗口作废；区域分析拒绝回边，动态预算单独覆盖。
-        region_merge_tests::check_region_rejection_locations_and_budget();
+        region_merge_tests::check_region_rejection_locations_and_timeout();
     }
 
     #[test]

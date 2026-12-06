@@ -77,7 +77,6 @@ fn loop_record_retention_counts_nested_early_returns() {
                 &shared,
                 6,
                 ExecutionLimits::default().with_path_merging(merge).with_region_loop_analysis(true),
-                128,
                 crate::memory::Memory::new(),
                 |frame| {
                     for (offset, slot) in [(0, choices_a), (1, choices_b)] {

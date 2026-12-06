@@ -624,8 +624,6 @@ fn 独占数据写由另一工作线程导入事件及数组版本() {
         .unwrap();
     let mut limits = ExecutionLimits::default().with_path_merging(true);
     limits.arms_as_tasks = true;
-    limits.parallel.min_arm_instructions = 0;
-    limits.parallel.arm_cost_ratio_percent = 0;
     let mut state = TaskState::new().with_execution_limits(limits);
     let imports = require_remote_write_import(&mut state);
     let shared = empty_shared_state();
@@ -765,8 +763,6 @@ fn local_and_remote_arms_deliver_fresh_symbols_and_ordered_events() {
         ]);
         let mut limits = ExecutionLimits::default().with_path_merging(true);
         limits.arms_as_tasks = parallel;
-        limits.parallel.min_arm_instructions = 0;
-        limits.parallel.arm_cost_ratio_percent = 0;
         let mut state = TaskState::new().with_execution_limits(limits);
         let (claim, claimed) = std::sync::mpsc::channel();
         let claimed = Mutex::new(claimed);
@@ -942,8 +938,6 @@ fn 自定义设备的两个槽位随远端写入臂导入() {
     add_symbolic_device(&mut frame, &mut solver);
     let mut limits = ExecutionLimits::default().with_path_merging(true);
     limits.arms_as_tasks = true;
-    limits.parallel.min_arm_instructions = 0;
-    limits.parallel.arm_cost_ratio_percent = 0;
     let mut state = TaskState::new().with_execution_limits(limits);
     let imports = require_remote_write_import(&mut state);
     let output = Arc::new(Mutex::new(Vec::new()));
@@ -1388,9 +1382,8 @@ fn effects155_empty_tagged_data_dispatches_to_device() {
         kind: crate::ir::regions::RegionKind::Reconvergent,
         local_variables: Default::default(),
     });
-    let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
     let mut speculative =
-        region_merge::prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, &state, info());
+        region_merge::prepare_region_base(&frame, &region, 1, crate::config::MergeMode::Adaptive, info());
     assert!(matches!(
         primitives["platform_write_memt"](data_args.clone(), &mut solver, &mut speculative, info()),
         Err(ExecError::SpeculativeReject { reason: SpeculativeRejectReason::HostIo, .. })

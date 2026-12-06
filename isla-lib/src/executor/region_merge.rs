@@ -1,8 +1,8 @@
 //! 区域推演只调用真实执行循环；此模块负责边界、事务与状态合并。
 use super::concrete_values::ConsumerRetry;
 use super::region_engine::{
-    advance_arm, append_loop_exit, branch_arm, charge_fragment_growth, finish_arrivals, finish_prepared_region,
-    finish_region, finish_register_state, loop_exit_guard, publish_committed_records, publish_region_records,
+    advance_arm, append_loop_exit, branch_arm, finish_arrivals, finish_prepared_region, finish_region,
+    finish_register_state, loop_exit_guard, publish_committed_records, publish_region_records,
     record_projected_arrival, LoopDependencies, ReadyFragments, WaveOrder,
 };
 use super::region_summary::{function_effect_summaries, instruction_effect, CachedReject, FunctionEffect};
@@ -77,9 +77,6 @@ impl<'ir, 'task, B: BV> ForkSink<'ir, 'task, B> for ScheduledErrors<'_, 'ir, 'ta
     }
 }
 
-/// 普通区域的两臂与调用共享预算；可收敛的循环按完整轮核算，单轮仍受限。
-/// 这只限制一次合并尝试，不截断普通符号执行的路径；配置 -1 时不创建或续配计数器。
-pub const DEFAULT_REGION_STEP_BUDGET: Option<usize> = None;
 pub(super) static NEXT_RECORD: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn next_region_record() -> usize {
@@ -100,10 +97,6 @@ pub(super) struct RegionExecution {
     pub entry_depth: usize,
     pub catch_return: Option<usize>,
     pub depth: usize,
-    pub remaining: Option<Arc<AtomicUsize>>,
-    pub iteration_budget: Option<usize>,
-    /// 与根区域共享：局部汇合失败额外产生的片段从同一个上限扣除。
-    pub additional_fragments: Option<Arc<AtomicUsize>>,
     pub mode: MergeMode,
     pub origin: (Name, usize, SourceLoc),
     pub(super) handles_loop_branches: bool,
@@ -429,7 +422,7 @@ pub(super) fn branch_feasibility<B: BV>(
                 // 子事务尚未创建，父臂保留此前的推演和两个续接片段。
                 shared.execution_stats.merge_rejected(frame.function_name, frame.pc, &error);
                 state.speculation_stats.record_reject(reason);
-                separate_nested_branch(condition, target, frame, solver)?;
+                separate_nested_branch(condition, target, frame, solver);
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -537,8 +530,6 @@ pub(super) fn step<B: BV>(frame: &mut LocalFrame<B>) -> Result<bool, ExecError> 
         {
             return Ok(true);
         }
-        // 重访入口本身不授予新预算；只有完整轮次与退出前沿收敛后，
-        // execute_loop_region才可为下一轮更新预算。
         if !execution.region.nodes.contains(&frame.pc)
             && !(execution.region.has_back_edge && frame.pc == execution.region.branch_pc)
         {
@@ -551,25 +542,10 @@ pub(super) fn step<B: BV>(frame: &mut LocalFrame<B>) -> Result<bool, ExecError> 
             }
         }
     }
-    if let Some(remaining) = &execution.remaining {
-        if remaining.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| remaining.checked_sub(1)).is_err() {
-            return Err(reject(frame, SpeculativeRejectReason::StepBudget));
-        }
-    }
     let location = frame.instrs.get(frame.pc).and_then(stats::instr_source_loc).unwrap_or(SourceLoc::unknown());
     let log = cost::make_mut(&mut frame.local_state).speculative_access.as_mut().expect("区域推演必须启用访问记录");
     log.function = frame.function_name;
     log.location = location;
-    // 回边这一步仍须先成功扣费；只有当前轮确已完成，才授予下一轮预算。
-    // 即使后续条件已具体化、不再产生pending_branch，也不能丢掉轮次边界。
-    if let Some(budget) = execution.iteration_budget {
-        if depth == execution.entry_depth
-            && log.writes.modified_regs.is_empty()
-            && matches!(frame.instrs.get(frame.pc), Some(Instr::Goto(target)) if *target <= frame.pc)
-        {
-            execution.remaining.as_ref().expect("逐轮续配必须有有限预算").store(budget, Ordering::Relaxed);
-        }
-    }
     Ok(false)
 }
 
@@ -883,16 +859,14 @@ pub(super) fn separate_nested_fragments<'ir, B: BV>(
     frame: &mut LocalFrame<'ir, B>,
     solver: &mut Solver<B>,
     branches: [(usize, smtlib::Exp<Sym>); 2],
-) -> Result<(), ExecError> {
+) {
     assert!(frame.region_execution.is_some(), "仅嵌套区域可保留普通分叉片段");
     assert!(frame.region_arrivals.is_empty(), "区域入口不能已有未交付片段");
     let parent = frame.region_arm.expect("嵌套区域入口必须属于祖先逻辑臂");
-    charge_fragment_growth(frame, 1)?;
     frame.region_arrivals = branches
         .into_iter()
         .map(|(pc, guard)| branch_arm(frame, pc, guard, solver.new_logical_arm(Some(parent))))
         .collect();
-    Ok(())
 }
 
 pub(super) fn separate_nested_branch<'ir, B: BV>(
@@ -900,19 +874,14 @@ pub(super) fn separate_nested_branch<'ir, B: BV>(
     target: usize,
     frame: &mut LocalFrame<'ir, B>,
     solver: &mut Solver<B>,
-) -> Result<(), ExecError> {
+) {
     use smtlib::Exp::{Not, Var};
-    separate_nested_fragments(
-        frame,
-        solver,
-        [(target, Var(condition)), (frame.pc + 1, Not(Box::new(Var(condition))))],
-    )?;
+    separate_nested_fragments(frame, solver, [(target, Var(condition)), (frame.pc + 1, Not(Box::new(Var(condition))))]);
     for (side, part) in frame.region_arrivals.iter_mut().enumerate() {
         if part.execution_limit_state.has_staged_jump_fork() {
             cost::make_mut(&mut part.execution_limit_state).consume_jump_fork(side == 0);
         }
     }
-    Ok(())
 }
 
 /// 局部拆分后保留原拒绝原因及其出错位置。
@@ -960,13 +929,12 @@ pub(super) fn separate_nested_retry<B: BV>(
     state: &TaskState<B>,
     shared: &SharedState<B>,
     solver: &mut Solver<B>,
-) -> Result<(), ExecError> {
+) {
     let pc = frame.pc;
-    separate_nested_fragments(frame, solver, guards.map(|guard| (pc, guard)))?;
+    separate_nested_fragments(frame, solver, guards.map(|guard| (pc, guard)));
     let error =
         reject_with_detail(frame, SpeculativeRejectReason::RetryOperand, RejectionDetail::RetryOperand(operand));
     record_local_rejection(frame, state, shared, &error);
-    Ok(())
 }
 
 /// 零编码退出按原始路径交付回调。仍可执行公告的续行需要保留成员。
@@ -1051,7 +1019,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
     if loop_control::recursive_queries(frame, solver, shared) {
         loop_control::report_recursive_unproven(frame, info, shared);
         if can_split_nested_branch(frame, state) {
-            separate_nested_branch(condition, target, frame, solver)?;
+            separate_nested_branch(condition, target, frame, solver);
             return Ok(RegionResult::Separate {
                 reason: SpeculativeRejectReason::RecursiveEffect,
                 merged_groups: false,
@@ -1065,7 +1033,7 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
     let nested = frame.region_execution.is_some();
     let entry_signatures = frame.execution_limit_state.path_signatures();
     if normal_continuation::crosses_pause(frame, state, shared, mode) {
-        separate_nested_branch(condition, target, frame, solver)?;
+        separate_nested_branch(condition, target, frame, solver);
         return Ok(RegionResult::Suspended);
     }
     // 有环组织者接收同一调用层、同一出口的分叉。其他组织者直接运行嵌套区域。
@@ -1221,195 +1189,176 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                 cost::make_mut(&mut frame.local_state).loop_attempt_seen = true;
             }
             shared.execution_stats.merge_candidate();
-            if crate::config::RegionOptions::current().merge_depth_limit().is_some_and(|limit| depth > limit) {
-                let mut error = reject(frame, SpeculativeRejectReason::NestingLimit);
-                let ExecError::SpeculativeReject { provenance, .. } = &mut error else { unreachable!() };
-                provenance.stage = RejectionStage::StaticAdmission;
-                diagnostics::emit_rejection(
-                    || {
-                        serde_json::json!({"stage":"region_admission",
-                    "region_depth":depth,"call_depth":frame.backtrace.len(),"transaction_depth":solver.transaction_depth(),
-                    "difference":SpeculativeRejectReason::NestingLimit})
+            let record_start = frame.region_merge_records.len();
+            failure_phase = FailurePhase::ArmExecution;
+            let mut candidate_frame =
+                (solver.validates_candidates() || frame.has_shared_entries()).then(|| frame.clone());
+            let arm_task_entry = parallel_arms::entry(sink, frame, state, &region, solver);
+            let tx = solver.start_transaction();
+            let defer = solver.defer_region_checks();
+            // 开启义务作用域的这一层认证出口；借用父作用域的层把义务留给其所有者。
+            let owns_obligations = defer && !solver.region_queries_deferred();
+            let probe_context = (!nested && crate::smt::probe_query_timings_enabled()).then(|| {
+                serde_json::json!({
+                "attempt":super::stats::region_progress::probe_attempt_id(),"task":task_id.as_usize(),
+                "call_instance":frame.local_state.call_instance,
+                "function":zencode::decode(shared.symtab.to_str(frame.function_name)), "branch_pc":key.1})
+            });
+            let log_phase = |phase: &str, result: Option<&SmtResult>| {
+                if let Some(context) = &probe_context {
+                    crate::smt::probe_query_event(|| {
+                        serde_json::json!({"type":phase,"region":context,
+                        "result":result.map(|r|format!("{r:?}"))})
+                    });
+                }
+            };
+            let execute = |solver: &mut Solver<B>| {
+                log_phase("execute_start", None);
+                let output = execute_region(
+                    condition,
+                    target,
+                    frame.pc + 1,
+                    arm_task_entry,
+                    None,
+                    &mut [],
+                    region,
+                    depth,
+                    mode,
+                    tid,
+                    task_id,
+                    fraction,
+                    timeout,
+                    stop,
+                    &ScheduledErrors { errors: &pending_errors, scheduler: sink.arm_scheduler() },
+                    match &mut candidate_frame {
+                        Some(candidate) => candidate,
+                        None => &mut *frame,
                     },
-                    &error,
-                    &shared.symtab,
-                    RejectionStage::StaticAdmission,
+                    state,
+                    shared,
+                    solver,
+                    info,
                 );
-                Err(error)
-            } else {
-                let record_start = frame.region_merge_records.len();
-                failure_phase = FailurePhase::ArmExecution;
-                let mut candidate_frame =
-                    (solver.validates_candidates() || frame.has_shared_entries()).then(|| frame.clone());
-                let arm_task_entry = parallel_arms::entry(sink, frame, state, &region, shared, solver);
-                let tx = solver.start_transaction();
-                let defer = solver.defer_region_checks();
-                // 开启义务作用域的这一层认证出口；借用父作用域的层把义务留给其所有者。
-                let owns_obligations = defer && !solver.region_queries_deferred();
-                let probe_context = (!nested && crate::smt::probe_query_timings_enabled()).then(|| {
-                    serde_json::json!({
-                    "attempt":super::stats::region_progress::probe_attempt_id(),"task":task_id.as_usize(),
-                    "call_instance":frame.local_state.call_instance,
-                    "function":zencode::decode(shared.symtab.to_str(frame.function_name)), "branch_pc":key.1})
-                });
-                let log_phase = |phase: &str, result: Option<&SmtResult>| {
-                    if let Some(context) = &probe_context {
-                        crate::smt::probe_query_event(|| {
-                            serde_json::json!({"type":phase,"region":context,
-                            "result":result.map(|r|format!("{r:?}"))})
-                        });
+                log_phase("execute_end", None);
+                if state.stopping() {
+                    return Err(ExecError::ProgramStopped);
+                }
+                if let Ok(RegionResult::VerifiedPrefix(error)) = &output {
+                    let reason = error.rejection_reason().expect("切点必须记录拒绝原因");
+                    state.speculation_stats.record_reject(reason);
+                    shared.execution_stats.merge_rejected(key.0, key.1, error);
+                    diagnostics::emit_rejection(
+                        || {
+                            serde_json::json!({
+                                "stage":"verified_prefix_candidate", "difference":"verified_prefix_candidate",
+                                "cause":error.query_failure().map(|cause|cause.diagnostic()),
+                                "error":error.to_string(), "location":error.source_loc(),
+                            })
+                        },
+                        error,
+                        &shared.symtab,
+                        RejectionStage::CandidateRetry,
+                    );
+                    failure_phase = FailurePhase::ExitCertification;
+                    let candidate = candidate_frame.as_mut().expect("切点必须有可认证候选");
+                    prefix_commit::certify_groups(candidate, solver, info, timeout)?;
+                    prefix_dead = candidate.region_arrivals.is_empty();
+                } else if owns_obligations && output.is_ok() {
+                    failure_phase = FailurePhase::ExitObligation;
+                    log_phase("obligation_start", None);
+                    let _scope = stats::region_progress::QueryScope::enter("exit_obligations");
+                    let checked = solver.check_deferred_assertions(info);
+                    log_phase("obligation_end", checked.as_ref());
+                    match checked {
+                        None | Some(SmtResult::Unsat) => (),
+                        Some(SmtResult::Sat) => return Err(reject(frame, SpeculativeRejectReason::SymbolicAssertion)),
+                        Some(SmtResult::Unproven(cause)) => return Err(reject_query(frame, cause)),
+                        Some(SmtResult::Error(cause))
+                            if cause.z3_query_failure().is_some() && solver.exploration_on_unknown().is_some() =>
+                        {
+                            return Err(reject_query(frame, cause));
+                        }
+                        Some(SmtResult::Error(error)) => return Err(ExecError::Smt(error)),
                     }
-                };
-                let execute = |solver: &mut Solver<B>| {
-                    log_phase("execute_start", None);
-                    let output = execute_region(
-                        condition,
-                        target,
-                        frame.pc + 1,
-                        arm_task_entry,
-                        None,
-                        &mut [],
-                        region,
-                        depth,
-                        mode,
-                        tid,
+                }
+                output
+            };
+            let result = if defer { solver.with_deferred_region_queries(execute) } else { execute(solver) };
+            // 完成义务认证后才检查本作用域的正常出口，子层交付仍带原守卫。
+            let result = if owns_obligations
+                && result
+                    .as_ref()
+                    .is_ok_and(|output| !matches!(output, RegionResult::Dead | RegionResult::VerifiedPrefix(_)))
+            {
+                failure_phase = FailurePhase::ExitCertification;
+                log_phase("exit_check_start", None);
+                let _scope = stats::region_progress::QueryScope::enter("region_exit");
+                let partitioned_errors = pending_errors
+                    .tasks
+                    .get_mut()
+                    .unwrap()
+                    .iter()
+                    .any(|task| task.frame.arm_error_slice.and_then(|slice| slice.key()).is_some());
+                let checked = solver.check_region_exit(info, partitioned_errors, condition);
+                log_phase("exit_check_end", checked.as_ref());
+                match checked {
+                    None | Some(SmtResult::Sat) => result,
+                    // 分段可能还有继续前沿；退出前沿为空不代表整次调用为空。
+                    Some(SmtResult::Unsat)
+                        if !matches!(result, Ok(RegionResult::GuardedExits))
+                            && !pending_errors.tasks.get_mut().unwrap().is_empty() =>
+                    {
+                        Ok(RegionResult::Dead)
+                    }
+                    Some(SmtResult::Unsat) => Err(reject(frame, SpeculativeRejectReason::ExitUnsat)),
+                    Some(SmtResult::Unproven(cause)) => Err(reject_query(frame, cause)),
+                    Some(SmtResult::Error(cause))
+                        if cause.z3_query_failure().is_some() && solver.exploration_on_unknown().is_some() =>
+                    {
+                        Err(reject_query(frame, cause))
+                    }
+                    Some(SmtResult::Error(error)) => Err(ExecError::Smt(error)),
+                }
+            } else {
+                result
+            };
+            match &result {
+                Ok(_) => {
+                    assert!(!solver.transaction_invalid(), "区域提交前保存点必须有效");
+                    log_phase("commit_start", None);
+                    segmented = matches!(result, Ok(RegionResult::GuardedExits));
+                    if let Some(candidate) = candidate_frame {
+                        *frame = candidate;
+                    }
+                    let output = result.as_ref().unwrap();
+                    delivery::finish(
+                        output,
+                        frame,
+                        entry_signatures,
+                        record_start,
+                        &mut pending_errors,
                         task_id,
                         fraction,
-                        timeout,
                         stop,
-                        &ScheduledErrors { errors: &pending_errors, scheduler: sink.arm_scheduler() },
-                        match &mut candidate_frame {
-                            Some(candidate) => candidate,
-                            None => &mut *frame,
-                        },
+                        sink,
                         state,
                         shared,
                         solver,
                         info,
                     );
-                    log_phase("execute_end", None);
-                    if state.stopping() {
-                        return Err(ExecError::ProgramStopped);
-                    }
-                    if let Ok(RegionResult::VerifiedPrefix(error)) = &output {
-                        let reason = error.rejection_reason().expect("切点必须记录拒绝原因");
-                        state.speculation_stats.record_reject(reason);
-                        shared.execution_stats.merge_rejected(key.0, key.1, error);
-                        diagnostics::emit_rejection(
-                            || {
-                                serde_json::json!({
-                                    "stage":"verified_prefix_candidate", "difference":"verified_prefix_candidate",
-                                    "cause":error.query_failure().map(|cause|cause.diagnostic()),
-                                    "error":error.to_string(), "location":error.source_loc(),
-                                })
-                            },
-                            error,
-                            &shared.symtab,
-                            RejectionStage::CandidateRetry,
+                    log_phase("commit_end", None);
+                    if !nested && !matches!(output, RegionResult::VerifiedPrefix(_)) {
+                        crate::smt::probe_query_event(
+                            || serde_json::json!({"type":"region_commit", "function":zencode::decode(shared.symtab.to_str(frame.function_name)), "branch_pc":key.1, "call_instance":frame.local_state.call_instance,"region":probe_context}),
                         );
-                        failure_phase = FailurePhase::ExitCertification;
-                        let candidate = candidate_frame.as_mut().expect("切点必须有可认证候选");
-                        prefix_commit::certify_groups(candidate, solver, info, timeout)?;
-                        prefix_dead = candidate.region_arrivals.is_empty();
-                    } else if owns_obligations && output.is_ok() {
-                        failure_phase = FailurePhase::ExitObligation;
-                        log_phase("obligation_start", None);
-                        let _scope = stats::region_progress::QueryScope::enter("exit_obligations");
-                        let checked = solver.check_deferred_assertions(info);
-                        log_phase("obligation_end", checked.as_ref());
-                        match checked {
-                            None | Some(SmtResult::Unsat) => (),
-                            Some(SmtResult::Sat) => {
-                                return Err(reject(frame, SpeculativeRejectReason::SymbolicAssertion))
-                            }
-                            Some(SmtResult::Unproven(cause)) => return Err(reject_query(frame, cause)),
-                            Some(SmtResult::Error(cause))
-                                if cause.z3_query_failure().is_some() && solver.exploration_on_unknown().is_some() =>
-                            {
-                                return Err(reject_query(frame, cause));
-                            }
-                            Some(SmtResult::Error(error)) => return Err(ExecError::Smt(error)),
-                        }
-                    }
-                    output
-                };
-                let result = if defer { solver.with_deferred_region_queries(execute) } else { execute(solver) };
-                // 完成义务认证后才检查本作用域的正常出口，子层交付仍带原守卫。
-                let result = if owns_obligations
-                    && result
-                        .as_ref()
-                        .is_ok_and(|output| !matches!(output, RegionResult::Dead | RegionResult::VerifiedPrefix(_)))
-                {
-                    failure_phase = FailurePhase::ExitCertification;
-                    log_phase("exit_check_start", None);
-                    let _scope = stats::region_progress::QueryScope::enter("region_exit");
-                    let partitioned_errors = pending_errors
-                        .tasks
-                        .get_mut()
-                        .unwrap()
-                        .iter()
-                        .any(|task| task.frame.arm_error_slice.and_then(|slice| slice.key()).is_some());
-                    let checked = solver.check_region_exit(info, partitioned_errors, condition);
-                    log_phase("exit_check_end", checked.as_ref());
-                    match checked {
-                        None | Some(SmtResult::Sat) => result,
-                        // 分段可能还有继续前沿；退出前沿为空不代表整次调用为空。
-                        Some(SmtResult::Unsat)
-                            if !matches!(result, Ok(RegionResult::GuardedExits))
-                                && !pending_errors.tasks.get_mut().unwrap().is_empty() =>
-                        {
-                            Ok(RegionResult::Dead)
-                        }
-                        Some(SmtResult::Unsat) => Err(reject(frame, SpeculativeRejectReason::ExitUnsat)),
-                        Some(SmtResult::Unproven(cause)) => Err(reject_query(frame, cause)),
-                        Some(SmtResult::Error(cause))
-                            if cause.z3_query_failure().is_some() && solver.exploration_on_unknown().is_some() =>
-                        {
-                            Err(reject_query(frame, cause))
-                        }
-                        Some(SmtResult::Error(error)) => Err(ExecError::Smt(error)),
-                    }
-                } else {
-                    result
-                };
-                match &result {
-                    Ok(_) => {
-                        assert!(!solver.transaction_invalid(), "区域提交前保存点必须有效");
-                        log_phase("commit_start", None);
-                        segmented = matches!(result, Ok(RegionResult::GuardedExits));
-                        if let Some(candidate) = candidate_frame {
-                            *frame = candidate;
-                        }
-                        let output = result.as_ref().unwrap();
-                        delivery::finish(
-                            output,
-                            frame,
-                            entry_signatures,
-                            record_start,
-                            &mut pending_errors,
-                            task_id,
-                            fraction,
-                            stop,
-                            sink,
-                            state,
-                            shared,
-                            solver,
-                            info,
-                        );
-                        log_phase("commit_end", None);
-                        if !nested && !matches!(output, RegionResult::VerifiedPrefix(_)) {
-                            crate::smt::probe_query_event(
-                                || serde_json::json!({"type":"region_commit", "function":zencode::decode(shared.symtab.to_str(frame.function_name)), "branch_pc":key.1, "call_instance":frame.local_state.call_instance,"region":probe_context}),
-                            );
-                        }
-                    }
-                    Err(_) => {
-                        solver.rollback_transaction(tx);
-                        arm_execution_rolled_back = true;
                     }
                 }
-                result
+                Err(_) => {
+                    solver.rollback_transaction(tx);
+                    arm_execution_rolled_back = true;
+                }
             }
+            result
         }
     };
     // 延长的区域可能发现初始范围之外的恢复点。保存点已回滚，保留入口分支条件重试。
@@ -1436,16 +1385,12 @@ pub(super) fn try_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>
                 }) =>
         {
             let reason = error.rejection_reason().unwrap();
-            // 仍在父臂的分叉点，完整互补守卫和预算一起交给父组织者。
+            // 仍在父臂的分叉点，完整互补守卫交给父组织者。
             // 回滚撤销的子事务义务、事件和错误叶由两个片段重新建立。
-            match separate_nested_branch(condition, target, frame, solver) {
-                Ok(()) => {
-                    pending_errors.discard();
-                    record_local_rejection(frame, state, shared, &error);
-                    Ok(RegionResult::Separate { reason, merged_groups: false })
-                }
-                Err(error) => Err(error),
-            }
+            separate_nested_branch(condition, target, frame, solver);
+            pending_errors.discard();
+            record_local_rejection(frame, state, shared, &error);
+            Ok(RegionResult::Separate { reason, merged_groups: false })
         }
         result => result,
     };
@@ -1606,22 +1551,15 @@ pub(super) fn publish_arm_errors<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> +
     });
 }
 
-/// 组织者共享的区域入口帧、调用范围和预算。
+/// 组织者共享的区域入口帧与调用范围。
 pub(super) fn prepare_region_base<'ir, B: BV>(
     frame: &LocalFrame<'ir, B>,
     region: &Arc<Region>,
     depth: usize,
     mode: MergeMode,
-    state: &TaskState<B>,
     info: SourceLoc,
 ) -> LocalFrame<'ir, B> {
     let parent = frame.region_execution.clone();
-    let iterative = region.has_back_edge
-        && can_fold_iterations(state, mode)
-        && match region.join {
-            RegionPoint::FunctionExit => true,
-            RegionPoint::Instruction(pc) => matches!(frame.instrs.get(pc), Some(Instr::End)),
-        };
     let execution = RegionExecution {
         remote_cancel: parent.as_ref().and_then(|execution| execution.remote_cancel.clone()),
         region: region.clone(),
@@ -1637,28 +1575,7 @@ pub(super) fn prepare_region_base<'ir, B: BV>(
         ordinary_effect: None,
         entry_depth: frame.backtrace.len(),
         catch_return: None,
-        // 可按轮收敛的子循环独立核算单轮预算；非循环仍共享调用者预算。
-        // 总路径限时仍生效，未完成的一轮仍会正常拒绝，不据此猜测循环会终止。
-        remaining: if iterative {
-            state.region_step_budget().map(|budget| Arc::new(AtomicUsize::new(budget)))
-        } else {
-            parent.as_ref().map_or_else(
-                || state.region_step_budget().map(|budget| Arc::new(AtomicUsize::new(budget))),
-                |execution| execution.remaining.clone(),
-            )
-        },
         depth,
-        iteration_budget: iterative.then(|| state.region_step_budget()).flatten(),
-        additional_fragments: parent.as_ref().map_or_else(
-            || {
-                state
-                    .execution_limits
-                    .as_ref()
-                    .and_then(|limits| limits.max_region_fragments)
-                    .map(|limit| Arc::new(AtomicUsize::new(limit - 1)))
-            },
-            |execution| execution.additional_fragments.clone(),
-        ),
         mode,
         origin: if mode == MergeMode::Force {
             parent
@@ -2014,7 +1931,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     condition: Sym,
     target: usize,
     fallthrough: usize,
-    arm_task_entry: Option<parallel_arms::Entry<'_, B>>,
+    arm_task_entry: Option<(Option<region_arm::ThreadSlot<'_>>, Checkpoint<B>)>,
     consumer: Option<ConsumerRetry>,
     exit_slices: &mut [LoopExitSlice],
     region: Arc<Region>,
@@ -2049,7 +1966,7 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         boundary
     };
     let record_id = next_region_record();
-    let mut base = prepare_region_base(frame, &region, depth, mode, state, info);
+    let mut base = prepare_region_base(frame, &region, depth, mode, info);
     let mut control_retry = if matches!(consumer, Some(ConsumerRetry::LoopControl { .. })) {
         // 入口重试只属于尚未消费的片，不随汇合后的基帧继续。
         frame.loop_control_retry = None;
@@ -2063,22 +1980,13 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             shared, solver, info,
         );
     }
-    if control_retry.is_some() {
-        charge_fragment_growth(&base, 1)?;
-        // 没有真实入口 Jump，循环的真实回边继续使用共享预算。
-        let execution = base.region_execution.as_mut().unwrap();
-        execution.iteration_budget = None;
-        if control_retry.as_ref().is_some_and(loop_control::Retry::is_local) {
-            execution.local_control_slice = Some(loop_control::ControlSlice::new(
-                base.function_name,
-                base.backtrace.len(),
-                &region,
-                base.loop_control_sites.as_deref(),
-            ));
-        }
-        if let Some(parent) = &frame.region_execution {
-            execution.remaining = parent.remaining.clone();
-        }
+    if control_retry.as_ref().is_some_and(loop_control::Retry::is_local) {
+        base.region_execution.as_mut().unwrap().local_control_slice = Some(loop_control::ControlSlice::new(
+            base.function_name,
+            base.backtrace.len(),
+            &region,
+            base.loop_control_sites.as_deref(),
+        ));
     }
     let catcher = (consumer.is_none() && region.join == RegionPoint::FunctionExit)
         .then(|| exception_continuation::find_catcher(frame, &region, shared))
@@ -2171,11 +2079,9 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             .take(sides),
     );
     let live_forks = stats::merge_timing::LiveForks::start();
-    let (cost, remote) = arm_task_entry
-        .filter(|_| {
-            catcher.is_none() && continuation.is_none() && !ordinary_effect_exits && entry_boundary_exit.is_none()
-        })
-        .map_or((None, None), |entry| (entry.cost, entry.remote));
+    let remote = arm_task_entry.filter(|_| {
+        catcher.is_none() && continuation.is_none() && !ordinary_effect_exits && entry_boundary_exit.is_none()
+    });
     let initial_state = remote.as_ref().map(|_| base.local_state.clone());
     let scheduler = sink.arm_scheduler();
     let job = remote.map(|(slot, checkpoint)| {
@@ -2185,7 +2091,6 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         remote_base.path_timing = super::path_timing::PathTiming::from_snapshot(base.path_timing.fork_snapshot());
         let job = region_arm::ArmJob {
             slice: None,
-            cost: cost.clone(),
             checkpoint,
             options: solver.arm_context_options(),
             base: remote_base,
@@ -2232,7 +2137,6 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         tid,
                         stop,
                         shared,
-                        cost.as_deref(),
                         None,
                     )? {
                         parallel_arms::Received::Dead => continue,
@@ -2281,19 +2185,6 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 let bound = if side == 0 { &values[..1] } else { &values[1..] };
                 solver.set_operand_bound(*sym, info, bound.to_vec());
             }
-            let slice_cost = (side == 0 && control_retry.is_some() && scheduler.is_some())
-                .then(|| {
-                    let limits = state.execution_limits.as_ref().unwrap();
-                    (limits.parallel.arm_cost_ratio_percent != 0)
-                        .then(|| state.arm_costs.site(base.function_name, region.branch_pc))
-                })
-                .flatten();
-            let sampled_cost = slice_cost.as_ref().or_else(|| cost.as_ref().filter(|_| side == 1));
-            let sample = sampled_cost.map(|_| super::arm_cost::ArmCpu::start());
-            #[cfg(test)]
-            if sample.is_some() {
-                region_arm::observe(state, "serial_body_sample").expect("采样观察点不可失败");
-            }
             let prepared = if side == 1 && hot_initial.as_ref().is_some_and(|old| Arc::ptr_eq(old, &base.local_state)) {
                 hot
             } else {
@@ -2322,11 +2213,6 @@ fn execute_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     info,
                 )
             })?;
-            if let (Some(cost), Some(sample)) = (sampled_cost, sample) {
-                if (arm.region_arrivals.is_empty() || slice_cost.is_some()) && !prefix_commit::is_cut(&arm) {
-                    super::arm_cost::ArmCost::sample(&cost.body, sample.elapsed());
-                }
-            }
             if live {
                 if arm.region_arrivals.is_empty() {
                     promote_initials(&mut base, &arm, solver);
@@ -2754,7 +2640,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<RegionResult, ExecError> {
-    use smtlib::Exp::{And, Not, Var};
+    use smtlib::Exp::{Not, Var};
     base.region_execution.as_mut().unwrap().handles_loop_branches = true;
     let iterative = can_fold_iterations(state, base.region_execution.as_ref().unwrap().mode)
         && match region.join {
@@ -2776,13 +2662,8 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     let arm_start = solver.loop_arm_count();
     let root_branch = region.branch_pc;
     let root_region = region.clone();
-    let remaining = base.region_execution.as_ref().unwrap().remaining.clone();
     let original_base = base.clone();
     let original_frame = frame.clone();
-    let mut last_boundary = 0;
-    let mut largest_round = 0;
-    let mut continuation: Option<LocalFrame<'ir, B>> = None;
-    let mut return_guard = None;
     let live_forks = stats::merge_timing::LiveForks::start();
     let (mut pending, mut frontier) = LoopDependencies::new(LoopWork {
         original: frame.clone(),
@@ -2807,7 +2688,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     (1 - work.completed.min(1)).max(slots) + work.continuations.len()
                 })
                 .sum::<usize>();
-            live_forks.set(suspended + exit_prefix.len() + usize::from(continuation.is_some()));
+            live_forks.set(suspended + exit_prefix.len());
         }
         super::stats::memory_stats::poll(frame, solver);
         if pending.work(frontier).completed == 2 {
@@ -2817,7 +2698,6 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
             if parent.is_none() && compact_exits == Some(false) && !exit_prefix.is_empty() {
                 // 保留最后一轮的原始成员，和早期轮次一起做精确分组。
-                assert!(continuation.is_none(), "闭合重分组只接收已到真实出口的成员");
                 exit_prefix.extend(work.arms.into_iter().flatten());
                 let guard = loop_exit_guard(&exit_prefix);
                 let condition = solver.define_const(guard.clone(), info);
@@ -2854,26 +2734,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 }
                 return Ok(result);
             }
-            let finishing_segment = parent.is_none() && continuation.is_some();
-            let mut guard = work.base.local_state.speculative_access.as_ref().unwrap().guard.clone();
-            if let Some(returned) = return_guard {
-                guard = Some(match guard {
-                    Some(parent) => And(Box::new(parent), Box::new(Var(returned))),
-                    None => Var(returned),
-                });
-            }
-            let owner = if finishing_segment {
-                // 退出组暂时保留访问记录，最后连同继续片段交给父层或普通调度器。
-                let owner = solver.new_logical_arm(work.parent_arm);
-                work.original.region_execution = work.base.region_execution.clone();
-                work.original.region_arm = Some(owner);
-                let mut access = work.base.local_state.speculative_access.as_ref().unwrap().clone();
-                access.guard = guard.clone();
-                cost::make_mut(&mut work.original.local_state).speculative_access = Some(access);
-                Some(owner)
-            } else {
-                work.parent_arm
-            };
+            let guard = work.base.local_state.speculative_access.as_ref().unwrap().guard.clone();
             // 子循环段已提交为完整条件保护的约束；汇合时也保留所属臂条件。
             let finish = |solver: &mut Solver<B>| {
                 finish_arrivals(
@@ -2895,7 +2756,7 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                 Some(guard) => solver.with_transaction_condition(&guard, finish),
                 None => finish(solver),
             };
-            let result = match owner {
+            let result = match work.parent_arm {
                 Some(owner) => solver.with_logical_arm(owner, finish_with_guard),
                 None => finish_with_guard(solver),
             }?;
@@ -2931,30 +2792,6 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                     parent.active_arm = None;
                 }
             } else {
-                if let Some(mut continued) = continuation.take() {
-                    assert!(exit_prefix.is_empty(), "预算续配时累计出口须仍在循环依赖中");
-                    let mut groups = match result {
-                        RegionResult::Merged => vec![work.original],
-                        RegionResult::Dead => Vec::new(),
-                        RegionResult::Separate { .. } => std::mem::take(&mut work.original.region_arrivals),
-                        _ => panic!("分段出口必须已经收尾"),
-                    };
-                    if original_frame.region_execution.is_none() {
-                        // 普通调度器在继续 PC 投影这组的事件；此片段尚未到达真实循环出口。
-                        let continuation_region =
-                            Region { join: RegionPoint::Instruction(continued.pc), ..(*root_region).clone() };
-                        record_projected_arrival(&mut continued, &original_base, &continuation_region, solver, info);
-                    } else if !groups.is_empty() {
-                        charge_fragment_growth(&original_base, 1)?;
-                    }
-                    groups.push(continued);
-                    for group in &mut groups {
-                        group.region_execution = original_frame.region_execution.clone();
-                        group.speculation_mode = original_frame.speculation_mode;
-                    }
-                    frame.region_arrivals = groups;
-                    return Ok(RegionResult::GuardedExits);
-                }
                 if let RegionResult::Separate { .. } = result {
                     if original_frame.region_execution.is_none() {
                         for exit in &mut exit_prefix {
@@ -3024,10 +2861,8 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
             continue;
         }
-        let completed_exits = pending.ancestors(frontier).count();
-        let single_work = completed_exits == 1;
+        let single_work = pending.ancestors(frontier).nth(1).is_none();
         let exit_spine = iterative
-            && continuation.is_none()
             && pending.ancestors(frontier).all(|work| {
                 work.completed == 1
                     && work.continuations.len() == 0
@@ -3088,15 +2923,6 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             }
             let branch = arm.region_execution.as_mut().unwrap().pending_branch.take();
             if let Some((condition, target, region, info)) = branch {
-                let used = state.region_step_budget().map(|budget| {
-                    budget.saturating_sub(remaining.as_ref().expect("有限预算必须有计数器").load(Ordering::Relaxed))
-                });
-                if let Some(used) = used {
-                    if region.branch_pc == root_branch {
-                        largest_round = largest_round.max(used.saturating_sub(last_boundary));
-                        last_boundary = used;
-                    }
-                }
                 if iterative && (single_work || expanded) && exit_spine && region.branch_pc == root_branch {
                     let children = pending.drain_spine(&mut frontier);
                     let work = pending.work_mut(frontier);
@@ -3219,17 +3045,11 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                             serde_json::json!({"kind":"loop_iteration_fold","task":task_id.as_usize(),"root_attempt":diagnostics::root_attempt(),
                             "function":diagnostics::name_string(original_frame.function_name,&shared.symtab),
                             "pc":root_branch,"call_instance":original_frame.local_state.call_instance,
-                            "steps_since_budget_renewal":used,"step_budget_unlimited":remaining.is_none(),"logical_frontiers":exit_prefix.len() + 1,
+                            "logical_frontiers":exit_prefix.len() + 1,
                             "returned_records":exit_prefix.iter().map(|exit| exit.region_merge_records.len()).sum::<usize>(),
                             "continuation_records":next.region_merge_records.len(),
                             "savepoint_depth":solver.transaction_depth()})
                         );
-                    }
-                    // 写入回边本身不续配。只有本轮已交付新的退出域才允许下一轮继续。
-                    if !next.local_state.speculative_access.as_ref().unwrap().writes.modified_regs.is_empty() {
-                        if let (Some(remaining), Some(budget)) = (&remaining, state.region_step_budget()) {
-                            remaining.store(budget, Ordering::Relaxed);
-                        }
                     }
                     let parent_arm = next.region_arm;
                     *work = LoopWork {
@@ -3246,46 +3066,8 @@ fn execute_loop_region<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
                         parent_arm,
                         active_arm: None,
                     };
-                    // 预算由实际回边更新；此处只收敛前沿，避免半轮重复授予预算。
-                    last_boundary = 0;
-                    largest_round = 0;
                     continue;
                 }
-                if exit_prefix.is_empty()
-                    && exit_spine
-                    && region.branch_pc == root_branch
-                    && largest_round > 0
-                    && remaining
-                        .as_ref()
-                        .is_some_and(|remaining| remaining.load(Ordering::Relaxed) <= largest_round.saturating_mul(2))
-                {
-                    let continued_guard = arm
-                        .local_state
-                        .speculative_access
-                        .as_ref()
-                        .unwrap()
-                        .guard
-                        .clone()
-                        .expect("继续臂必须有完整条件");
-                    let returned = solver.define_const(Not(Box::new(continued_guard.clone())), info);
-                    if diagnostics::enabled() {
-                        let _log = crate::executor::stats::path_account::Scope::enter(
-                            crate::executor::stats::path_account::Category::Log,
-                        );
-                        eprintln!(
-                            "{}",
-                            serde_json::json!({"kind":"loop_segment","function":diagnostics::name_string(original_frame.function_name,&shared.symtab),"pc":root_branch,"call_instance":original_frame.local_state.call_instance,"steps":used,"remaining":remaining.as_ref().map(|remaining| remaining.load(Ordering::Relaxed)),"completed_exits":completed_exits,"continuation_pc":arm.pc})
-                        );
-                    }
-                    arm.pending_retry_operand = Some((arm.pc, Val::Symbolic(condition)));
-                    continuation = Some(arm);
-                    return_guard = Some(returned);
-                    // 继续臂单独保存；当前层只折叠已完成出口，两类片段在本层边界一起交付。
-                    work.completed += 1;
-                    work.active_arm = None;
-                    continue;
-                }
-
                 let record_id = NEXT_RECORD
                     .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                     .expect("合并记录编号溢出");
@@ -3350,6 +3132,13 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
     {
         return Ok(None);
     }
+    if solver.region_queries_deferred()
+        && frame.region_execution.as_ref().is_some_and(|execution| execution.remote_cancel.is_some())
+        && matches!(&retry, ConsumerRetry::Choice(_) | ConsumerRetry::Operand { split: Some(_), .. })
+    {
+        // 具体值的后续切分依赖组织者的活动保存点。独立重放不能据此增加切分。
+        return Err(reject(frame, SpeculativeRejectReason::IncompatibleState));
+    }
     let pc = frame.pc;
     let control = matches!(&retry, ConsumerRetry::LoopControl { .. });
     let nested = frame.region_execution.is_some();
@@ -3359,12 +3148,6 @@ pub(super) fn concrete_consumer<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + 
         && crate::config::RegionOptions::current().partial_commit_retry_operand
         && !matches!(&retry, ConsumerRetry::Operand { split: Some(_), .. });
     let depth = frame.region_execution.as_ref().map_or(1, |parent| parent.depth + 1);
-    if crate::config::RegionOptions::current().merge_depth_limit().is_some_and(|limit| depth > limit) {
-        if nested && !control {
-            return Err(reject(frame, SpeculativeRejectReason::NestingLimit));
-        }
-        return Ok(None);
-    }
     let region = if let ConsumerRetry::LoopControl { region, .. } = &retry {
         region.clone()
     } else {

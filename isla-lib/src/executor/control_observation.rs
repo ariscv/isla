@@ -34,6 +34,34 @@ impl ControlObservation {
         self.tail = node.id;
         nodes.push(node);
     }
+
+    /// 派发时预选的片只提供执行入口。交付时沿用组织者实际展开的控制前缀。
+    pub(super) fn rebase_slice(&mut self, entry: &Self, local: &Self, mapped: &mut HashMap<usize, usize>) {
+        assert!(Arc::ptr_eq(&self.nodes, &entry.nodes) && Arc::ptr_eq(&self.nodes, &local.nodes));
+        assert_eq!(*mapped.entry(entry.tail).or_insert(local.tail), local.tail);
+        let mut nodes = self.nodes.lock().unwrap();
+        let mut suffix = BTreeSet::new();
+        let mut pending = vec![self.tail];
+        while let Some(id) = pending.pop() {
+            if !mapped.contains_key(&id) && suffix.insert(id) {
+                assert!(id > entry.tail, "远端循环片的控制图必须继承派发入口");
+                pending.extend(nodes[id].parents.iter().flatten().copied());
+            }
+        }
+        for id in suffix {
+            let mut node = nodes[id];
+            node.id = nodes.len();
+            node.parents = node.parents.map(|parent| parent.map(|parent| mapped[&parent]));
+            mapped.insert(id, node.id);
+            nodes.push(node);
+        }
+        let mut selectors = local.selectors.clone();
+        for (&id, &selector) in self.selectors.iter().filter(|(id, _)| **id > entry.tail) {
+            Arc::make_mut(&mut selectors).insert(mapped[&id], selector);
+        }
+        self.selectors = selectors;
+        self.tail = mapped[&self.tail];
+    }
 }
 
 impl<B> LocalFrame<'_, B> {

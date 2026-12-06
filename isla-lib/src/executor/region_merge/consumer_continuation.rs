@@ -98,7 +98,7 @@ pub(super) fn try_join_after_last_use<'ir, 'task, B: BV>(
     let mut candidate = frame.clone();
     let mut arrivals = original_arrivals.clone();
     frame.region_arrivals = original_arrivals;
-    let mut base = prepare_region_base(&candidate, &region, depth, mode, state, info);
+    let mut base = prepare_region_base(&candidate, &region, depth, mode, info);
     for part in &mut arrivals {
         part.region_execution = base.region_execution.clone();
         part.speculation_mode = base.speculation_mode;

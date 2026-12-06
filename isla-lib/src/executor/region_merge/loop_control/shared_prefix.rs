@@ -178,11 +178,7 @@ pub(in crate::executor::region_merge) fn try_shared_prefix<'ir, 'task, B: BV>(
         _ => return Ok(None),
     };
     let execution = base.region_execution.as_ref().unwrap();
-    if base.pending_loop_split.is_some()
-        || execution.remote_cancel.is_some()
-        || execution.remaining.is_some()
-        || execution.additional_fragments.is_some()
-    {
+    if base.pending_loop_split.is_some() || execution.remote_cancel.is_some() {
         return Ok(None);
     }
     let sites = base.loop_control_sites.as_ref().expect("局部拆片必须已计算循环站点");

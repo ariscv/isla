@@ -62,7 +62,7 @@ impl<B: BV> TaskState<B> {
 }
 
 /// 从格底 Pure 开始，按调用图的 SCC 逆拓扑序处理；分量内迭代到最小不动点。
-/// 递归边只传播已知效应，不凭空增加效应；实际递归仍受共享推演步数预算约束。
+/// 递归边只传播已知效应。
 pub(super) fn function_effect_summaries<B: BV>(shared: &SharedState<B>) -> HashMap<Name, FunctionEffect> {
     // 函数假设可以跳过实际函数体，原字面量返回不能代表这些调用的结果。
     let assumed: HashSet<_> =

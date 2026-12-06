@@ -94,7 +94,7 @@ impl TransactionFootprint {
 /// 事务句柄只用于定位保存点，必须按后进先出顺序回滚。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SolverTransaction {
-    id: u64,
+    pub(super) id: u64,
     has_parent: bool,
     pub(super) head_len: usize,
 }
@@ -153,7 +153,7 @@ pub(super) enum DeclarationUndo<'ctx> {
 }
 
 pub(super) struct SolverSavepoint<'ctx, B> {
-    token: SolverTransaction,
+    pub(super) token: SolverTransaction,
     pub(super) operand_bound: Option<Box<finite_domain::OperandBound>>,
     pub(super) loop_slice: Option<Box<finite_domain::LoopSlice>>,
     pub(super) refutation_start: Option<usize>,

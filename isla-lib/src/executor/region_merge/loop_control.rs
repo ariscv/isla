@@ -528,25 +528,16 @@ pub(super) fn slice_jobs<'a, 'ir: 'a, 'task, B: BV>(
     let execution = arm.region_execution.as_ref().unwrap();
     if state.reverse_region_ready
         || !limits.can_schedule_slices()
-        || state.region_step_budget().is_some()
         || execution.remote_cancel.is_some()
-        || execution.remaining.is_some()
-        || execution.additional_fragments.is_some()
         || execution.mode != MergeMode::Adaptive
         || state.stopping()
     {
         return Vec::new();
     }
     let Some(scheduler) = sink.arm_scheduler() else { return Vec::new() };
-    let percent = limits.parallel.arm_cost_ratio_percent;
-    let cost = (percent != 0).then(|| state.arm_costs.site(arm.function_name, execution.region.branch_pc));
-    if cost.as_ref().is_some_and(|cost| !cost.admits(percent)) {
-        return Vec::new();
-    }
     let mut jobs = Vec::new();
     let mut rest = None;
     let mut checkpoint = None;
-    let dispatch = cost.as_ref().map(|_| super::super::arm_cost::ArmCpu::start());
     for index in range.clone() {
         let Some(slot) = scheduler.threads.reserve() else { break };
         let (parent, rest) = rest.get_or_insert_with(|| {
@@ -589,7 +580,6 @@ pub(super) fn slice_jobs<'a, 'ir: 'a, 'task, B: BV>(
             slice: Some((index, solver.region_queries_deferred())),
             pc: base.pc,
             base,
-            cost: cost.clone(),
             checkpoint,
             options: solver.arm_context_options(),
             guard,
@@ -599,11 +589,6 @@ pub(super) fn slice_jobs<'a, 'ir: 'a, 'task, B: BV>(
             info,
         };
         jobs.push((key, Some(slot), job));
-    }
-    if let (Some(cost), Some(timer)) = (cost, dispatch) {
-        if !jobs.is_empty() {
-            super::super::arm_cost::ArmCost::sample(&cost.dispatch, timer.elapsed());
-        }
     }
     jobs
 }
@@ -791,7 +776,7 @@ pub(in crate::executor) fn resume<B: BV>(
     let guard = retry.candidates.guard();
     let pc = frame.pc;
     let remainder = retry.remainder_guard().unwrap_or_else(|| Not(Box::new(guard.clone())));
-    separate_nested_fragments(frame, solver, [(pc, guard), (pc, remainder)])?;
+    separate_nested_fragments(frame, solver, [(pc, guard), (pc, remainder)]);
     let mut first = retry.clone();
     first.candidates.restrict(true);
     retry.candidates.restrict(false);
@@ -1557,18 +1542,6 @@ fn partition<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     shared: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
 ) -> Result<Option<bool>, ExecError> {
-    let remaining = frame
-        .region_execution
-        .as_ref()
-        .and_then(|parent| parent.additional_fragments.as_ref())
-        .map(|remaining| remaining.load(Ordering::Relaxed))
-        .or_else(|| state.execution_limits.as_ref().and_then(|limits| limits.max_region_fragments.map(|n| n - 1)));
-    if remaining.is_some_and(|left| match &candidates {
-        Candidates::Finite { range, .. } => left < range.len() - 1,
-        Candidates::Bits { remaining, .. } => 1usize.checked_shl(*remaining).is_none_or(|size| left < size - 1),
-    }) {
-        return Ok(None);
-    }
     let retry = Retry {
         function: frame.function_name,
         pc: frame.pc,

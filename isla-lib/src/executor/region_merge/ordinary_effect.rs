@@ -63,7 +63,7 @@ pub(in crate::executor) fn pause<'ir, B: BV>(
                                 frame,
                                 solver,
                                 [(pc, Var(selector)), (pc, Not(Box::new(Var(selector))))],
-                            )?;
+                            );
                             suspend(&mut frame.region_arrivals[0], reason);
                             return Ok(Some(Run::Suspended));
                         }

@@ -241,7 +241,7 @@ fn check_region_retry_and_rollback(partial_commit: bool) {
     ]);
     let summaries = region_summary::function_effect_summaries(&shared);
     let region = region_merge::region(&frame, &shared, &summaries, false).unwrap();
-    let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, &state, info());
+    let base = region_merge::prepare_region_base(&frame, &region, 1, MergeMode::Adaptive, info());
     let queue = Worker::new_lifo();
     let mut fraction = Fraction::one();
     let mut retry = |solver: &mut Solver<B64>, arm: &mut LocalFrame<'static, B64>| {

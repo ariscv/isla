@@ -48,7 +48,6 @@ enum Body {
     ThreeLevels,
     OverwrittenDiamond,
     ThreeLevelsAssert,
-    Large,
     OrderedReads,
     Loop,
     ErrorLeaf,
@@ -63,31 +62,6 @@ fn diamond_case(
     body: Body,
     timeout: Option<u64>,
 ) -> (Vec<Observation>, serde_json::Value) {
-    diamond_case_with_gate(workers, enabled, hook, body, timeout, false)
-}
-
-fn diamond_case_with_gate(
-    workers: usize,
-    enabled: bool,
-    hook: Option<Hook>,
-    body: Body,
-    timeout: Option<u64>,
-    default_gate: bool,
-) -> (Vec<Observation>, serde_json::Value) {
-    diamond_case_repeated(workers, enabled, hook, body, timeout, default_gate, None, 1)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn diamond_case_repeated(
-    workers: usize,
-    enabled: bool,
-    hook: Option<Hook>,
-    body: Body,
-    timeout: Option<u64>,
-    default_gate: bool,
-    body_sample: Option<Duration>,
-    repeats: usize,
-) -> (Vec<Observation>, serde_json::Value) {
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
     let mut limits = ExecutionLimits::default().with_path_merging(true);
@@ -95,15 +69,9 @@ fn diamond_case_repeated(
     if body == Body::OverwrittenDiamond {
         limits.merge_concrete_values = false;
     }
-    if !default_gate {
-        limits.parallel.min_arm_instructions = 0;
-    }
     limits.region_loop_analysis = body == Body::Loop;
     let mut state = TaskState::new().with_execution_limits(limits);
     state.arm_test_hook = hook;
-    if body_sample.is_none() {
-        state.execution_limits.as_mut().unwrap().parallel.arm_cost_ratio_percent = 0;
-    }
     let ctx = Context::new(Config::new());
     let mut solver = Solver::new(&ctx);
     let c = solver.declare_const(smtlib::Ty::Bool, info());
@@ -150,11 +118,6 @@ fn diamond_case_repeated(
                 ]
             }
             Body::Call => vec![set(b_result), Instr::End],
-            Body::Large => {
-                let mut code = vec![set(b_result); 96];
-                code.push(Instr::End);
-                code
-            }
             Body::Nested | Body::ErrorLeaf | Body::ErrorInB => vec![
                 Instr::Jump(Exp::Id(input), 3, info()),
                 if body == Body::ErrorInB {
@@ -275,7 +238,6 @@ fn diamond_case_repeated(
     }
     code.push(Instr::End);
     let mut frame = make_frame(code);
-    let arm_cost = body_sample.map(|sample| (state.arm_costs.site(frame.function_name, 0), sample));
     let third_sym = matches!(body, Body::ThreeLevels | Body::ThreeLevelsAssert | Body::OverwrittenDiamond)
         .then(|| solver.declare_const(smtlib::Ty::Bool, info()));
     if let Some(choice) = third_sym {
@@ -289,96 +251,77 @@ fn diamond_case_repeated(
     }
     let output = Arc::new(Mutex::new(Vec::new()));
     let entry = checkpoint(&mut solver);
-    for _ in 0..repeats {
-        let task = frame.task_with_checkpoint(TaskId::fresh(), &state, entry.clone());
-        start_multi(workers, timeout, vec![task], &shared, output.clone(), &|_, _, result, _, mut solver, output| {
-            let (value, frame) = match result {
-                Ok((Run::Finished(value), frame)) => (value, frame),
-                Err((ExecError::Type(..), frame))
-                    if matches!(body, Body::ErrorLeaf | Body::ErrorInB | Body::WriteThenError) =>
-                {
-                    assert!(frame.arm_error_certified());
-                    if body == Body::WriteThenError {
-                        assert_eq!(
-                            solver.trace().events_with_guards_rev().filter(|(e, _)| e.is_memory_write()).count(),
-                            1
-                        );
-                    }
-                    // 单独收集错误叶的输入域，约定其观察值为 true。
-                    (Val::Bool(true), frame)
+    let task = frame.task_with_checkpoint(TaskId::fresh(), &state, entry);
+    start_multi(workers, timeout, vec![task], &shared, output.clone(), &|_, _, result, _, mut solver, output| {
+        let (value, frame) = match result {
+            Ok((Run::Finished(value), frame)) => (value, frame),
+            Err((ExecError::Type(..), frame))
+                if matches!(body, Body::ErrorLeaf | Body::ErrorInB | Body::WriteThenError) =>
+            {
+                assert!(frame.arm_error_certified());
+                if body == Body::WriteThenError {
+                    assert_eq!(solver.trace().events_with_guards_rev().filter(|(e, _)| e.is_memory_write()).count(), 1);
                 }
-                _ => panic!("菱形程序应正常完成或交付已认证的错误叶"),
-            };
-            let (remap, events) = observable_trace(&solver);
-            let records = frame
-                .region_merge_records
-                .iter()
-                .map(|r| {
-                    let parent = r
-                        .parent_record
-                        .map(|id| frame.region_merge_records.iter().position(|p| p.record_id == id).unwrap());
-                    let r = r.remap_symbols(&remap);
-                    let values: BTreeSet<_> = r.value_symbols.iter().map(|s| s.as_u32()).collect();
-                    let inputs: BTreeSet<_> = r.input_symbols.iter().map(|s| s.as_u32()).collect();
-                    format!(
-                        "{parent:?}/{:?}",
-                        (
-                            r.arm,
-                            r.function,
-                            r.branch_pc,
-                            r.join,
-                            r.condition,
-                            r.source_loc,
-                            r.depth,
-                            r.outcome,
-                            values,
-                            inputs,
-                            &r.single_arm_reads,
-                            &r.memory_reads
-                        )
+                // 单独收集错误叶的输入域，约定其观察值为 true。
+                (Val::Bool(true), frame)
+            }
+            _ => panic!("菱形程序应正常完成或交付已认证的错误叶"),
+        };
+        let (remap, events) = observable_trace(&solver);
+        let records = frame
+            .region_merge_records
+            .iter()
+            .map(|r| {
+                let parent = r
+                    .parent_record
+                    .map(|id| frame.region_merge_records.iter().position(|p| p.record_id == id).unwrap());
+                let r = r.remap_symbols(&remap);
+                let values: BTreeSet<_> = r.value_symbols.iter().map(|s| s.as_u32()).collect();
+                let inputs: BTreeSet<_> = r.input_symbols.iter().map(|s| s.as_u32()).collect();
+                format!(
+                    "{parent:?}/{:?}",
+                    (
+                        r.arm,
+                        r.function,
+                        r.branch_pc,
+                        r.join,
+                        r.condition,
+                        r.source_loc,
+                        r.depth,
+                        r.outcome,
+                        values,
+                        inputs,
+                        &r.single_arm_reads,
+                        &r.memory_reads
                     )
-                })
-                .collect();
-            let events = events
-                .into_iter()
-                .map(|(e, g)| format!("{:?}/{:?}", remap.event(e), g.map(|g| remap.exp(g))))
-                .collect();
-            let mut results = BTreeSet::new();
-            use smtlib::Exp::{And, Bool, Eq, Var};
-            for flag in [true, false] {
-                for input in [true, false] {
-                    for ret in [true, false] {
-                        let equals = |x, y| Eq(Box::new(x), Box::new(Bool(y)));
-                        let args = And(Box::new(equals(Var(c), flag)), Box::new(equals(Var(x), input)));
-                        let query = And(Box::new(args), Box::new(equals(smt_value(&value, info()).unwrap(), ret)));
-                        if let Some(choice) = third_sym {
-                            for third in [false, true] {
-                                let with_choice = And(Box::new(query.clone()), Box::new(equals(Var(choice), third)));
-                                let expected = if flag { !input } else { input || third };
-                                assert_eq!(
-                                    solver.check_sat_with(&with_choice, info()).is_sat().unwrap(),
-                                    ret == expected
-                                );
-                            }
+                )
+            })
+            .collect();
+        let events =
+            events.into_iter().map(|(e, g)| format!("{:?}/{:?}", remap.event(e), g.map(|g| remap.exp(g)))).collect();
+        let mut results = BTreeSet::new();
+        use smtlib::Exp::{And, Bool, Eq, Var};
+        for flag in [true, false] {
+            for input in [true, false] {
+                for ret in [true, false] {
+                    let equals = |x, y| Eq(Box::new(x), Box::new(Bool(y)));
+                    let args = And(Box::new(equals(Var(c), flag)), Box::new(equals(Var(x), input)));
+                    let query = And(Box::new(args), Box::new(equals(smt_value(&value, info()).unwrap(), ret)));
+                    if let Some(choice) = third_sym {
+                        for third in [false, true] {
+                            let with_choice = And(Box::new(query.clone()), Box::new(equals(Var(choice), third)));
+                            let expected = if flag { !input } else { input || third };
+                            assert_eq!(solver.check_sat_with(&with_choice, info()).is_sat().unwrap(), ret == expected);
                         }
-                        if solver.check_sat_with(&query, info()).is_sat().unwrap() {
-                            results.insert((flag, input, ret));
-                        }
+                    }
+                    if solver.check_sat_with(&query, info()).is_sat().unwrap() {
+                        results.insert((flag, input, ret));
                     }
                 }
             }
-            output.lock().unwrap().push(Observation { records, events, results });
-        });
-        if let Some((cost, body_sample)) = &arm_cost {
-            assert_ne!(cost.body.load(Ordering::Relaxed), 0, "串行 B 臂必须先记下正文样本");
-            // 保留采样和派发流程，用固定的臂成本检验下一轮门槛。
-            let overhead = arm_cost::ArmCost::default();
-            cost.body.store(u64::try_from(body_sample.as_nanos()).unwrap(), Ordering::Relaxed);
-            cost.dispatch.store(overhead.dispatch.into_inner(), Ordering::Relaxed);
-            cost.restore.store(overhead.restore.into_inner(), Ordering::Relaxed);
-            cost.import.store(overhead.import.into_inner(), Ordering::Relaxed);
         }
-    }
+        output.lock().unwrap().push(Observation { records, events, results });
+    });
     let observations = std::mem::take(&mut *output.lock().unwrap());
     (observations, shared.execution_stats.merge_json())
 }
@@ -396,6 +339,29 @@ fn wait_for_arm_claim() -> impl Fn(&str) {
                 .unwrap();
             assert!(claims.remove(id), "B 未认领 {id}");
         }
+    }
+}
+
+#[test]
+fn region_arm_first_small_diamond_respects_thread_limit() {
+    let serial = diamond(1, false, None).0;
+    let enabled = ExecutionLimits::default().arms_as_tasks;
+    for (threads, enabled, expected) in [(1, enabled, (0, 0)), (2, enabled, (1, 1)), (2, false, (0, 0))] {
+        let points = Arc::new(Mutex::new((0, 0)));
+        let counts = Arc::clone(&points);
+        let observe_claim = wait_for_arm_claim();
+        let hook = Arc::new(move |point: &str| {
+            observe_claim(point);
+            match point {
+                "worker_claimed" => counts.lock().unwrap().0 += 1,
+                "imported" => counts.lock().unwrap().1 += 1,
+                _ => (),
+            }
+            Ok(())
+        });
+        let observed = diamond(threads, enabled, Some(hook)).0;
+        assert_eq!(*points.lock().unwrap(), expected);
+        assert_eq!(observed, serial);
     }
 }
 
@@ -464,7 +430,6 @@ fn queued_test_arm<'ir>(
     region_arm::QueuedArm {
         job: region_arm::ArmJob {
             slice: None,
-            cost: None,
             checkpoint: entry.clone(),
             options: (Default::default(), false),
             base: frame.clone(),
@@ -532,8 +497,6 @@ fn effects155_visible_read_order_in_local_and_remote_continuation() {
         let mut limits = ExecutionLimits::default().with_path_merging(true);
         limits.merge_concrete_values = false;
         limits.arms_as_tasks = parallel;
-        limits.parallel.min_arm_instructions = 0;
-        limits.parallel.arm_cost_ratio_percent = 0;
         let mut state = TaskState::new().with_execution_limits(limits);
         let imports = Arc::new(AtomicUsize::new(0));
         if parallel {
@@ -759,8 +722,6 @@ fn region_arm_sequential_groups_preserve_parallel_delivery() {
         let mut limits = ExecutionLimits::default().with_path_merging(true);
         limits.merge_concrete_values = false;
         limits.arms_as_tasks = parallel;
-        limits.parallel.min_arm_instructions = 0;
-        limits.parallel.arm_cost_ratio_percent = 0;
         let mut state = TaskState::new().with_execution_limits(limits);
         let imports = Arc::new(AtomicUsize::new(0));
         if parallel {
@@ -1048,8 +1009,6 @@ fn check_deferred_indices(nested: bool, name: &str) {
         frame.lets_mut().insert(refs, UVal::Init(Val::Vector(regs.into_iter().map(Val::Ref).collect())));
         let mut limits = ExecutionLimits::default().with_path_merging(true);
         limits.arms_as_tasks = parallel;
-        limits.parallel.min_arm_instructions = 0;
-        limits.parallel.arm_cost_ratio_percent = 0;
         let mut state = TaskState::new().with_execution_limits(limits);
         let (tx, rx) = std::sync::mpsc::channel();
         let rx = Mutex::new(rx);
@@ -1240,7 +1199,7 @@ fn region_arm_nested_loop_observes_cancellation_and_path_deadline() {
     });
     let state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
     let mode = crate::config::MergeMode::Adaptive;
-    let mut outer = region_merge::prepare_region_base(&frame, &region, 1, mode, &state, info());
+    let mut outer = region_merge::prepare_region_base(&frame, &region, 1, mode, info());
     let cancel = Arc::new(AtomicBool::new(false));
     outer.region_execution.as_mut().unwrap().remote_cancel = Some(region_arm::Cancellation::new(cancel.clone(), None));
     outer.path_timing = path_timing::PathTiming::from_totals(path_timing::PathTimeTotals {
@@ -1248,7 +1207,7 @@ fn region_arm_nested_loop_observes_cancellation_and_path_deadline() {
         ..Default::default()
     });
     let loop_region = Arc::new(Region { has_back_edge: true, ..(*region).clone() });
-    let mut nested = region_merge::prepare_region_base(&outer, &loop_region, 2, mode, &state, info());
+    let mut nested = region_merge::prepare_region_base(&outer, &loop_region, 2, mode, info());
     let execution = nested.region_execution.as_mut().unwrap();
     execution.remote_cancel =
         Some(region_arm::Cancellation::new(Arc::new(AtomicBool::new(false)), execution.remote_cancel.take()));
@@ -1304,43 +1263,6 @@ fn region_arm_waiter_runs_nested_b_without_another_thread() {
     let helpers: Vec<_> = log.iter().filter(|(p, _)| p == "helping").map(|(_, id)| *id).collect();
     assert_eq!(helpers, [root]);
     assert_eq!(log.iter().filter(|(p, _)| p == "imported").count(), 2);
-}
-
-#[test]
-fn region_arm_adaptive_gate_samples_then_claims_only_the_large_site() {
-    if !crate::run_in_test_process(concat!(
-        module_path!(),
-        "::region_arm_adaptive_gate_samples_then_claims_only_the_large_site"
-    )) {
-        return;
-    }
-    configure_tastic(Tactic::Qfaufbv);
-    const REPEATS: usize = 4;
-    for (body, body_sample, expected_claims) in
-        [(Body::Inline, Duration::from_nanos(1), 0), (Body::Large, Duration::from_millis(100), 3)]
-    {
-        let claims = Arc::new(AtomicUsize::new(0));
-        let count = claims.clone();
-        let serial_samples = Arc::new(AtomicUsize::new(0));
-        let samples = serial_samples.clone();
-        let wait_for_claim = wait_for_arm_claim();
-        let hook = Arc::new(move |point: &str| {
-            wait_for_claim(point);
-            if point == "worker_claimed" {
-                count.fetch_add(1, Ordering::Relaxed);
-            }
-            if point == "serial_body_sample" {
-                samples.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(())
-        });
-        let (observed, _) = diamond_case_repeated(2, true, Some(hook), body, None, false, Some(body_sample), REPEATS);
-        let serial = &diamond_case(1, false, None, body, None).0;
-        assert_eq!(observed.len(), REPEATS);
-        assert!(observed.iter().all(|row| row == &serial[0]));
-        assert_eq!(claims.load(Ordering::Relaxed), expected_claims, "小臂门槛或大臂预热不符合预期");
-        assert_eq!(serial_samples.load(Ordering::Relaxed), REPEATS - expected_claims, "串行采样次数不符合预期");
-    }
 }
 
 #[test]
@@ -1401,7 +1323,7 @@ fn region_arm_nested_worker_panic_wakes_parent() {
 #[ignore = "比较同线程数的真实菱形程序墙钟"]
 fn region_arm_nested_wall_time() {
     for (name, body) in [("two", Body::Nested), ("three", Body::ThreeLevels)] {
-        let baseline = diamond_case_with_gate(4, false, None, body, None, true).0;
+        let baseline = diamond_case(4, false, None, body, None).0;
         assert_eq!(baseline.len(), 1);
         eprintln!(
             "fixture {name} records={} events={} reads={}",
@@ -1421,31 +1343,12 @@ fn region_arm_nested_wall_time() {
                     Ok(())
                 });
                 let now = Instant::now();
-                let observed = diamond_case_with_gate(4, parallel, Some(hook), body, None, true).0;
+                let observed = diamond_case(4, parallel, Some(hook), body, None).0;
                 let elapsed = now.elapsed().as_micros();
                 assert_eq!(observed, baseline);
                 eprintln!("diamond {name} {round} {parallel} {elapsed} {}", imported.load(Ordering::Relaxed));
             }
         }
-    }
-}
-
-#[test]
-fn region_arm_default_gate_skips_small_and_schedules_large() {
-    for (body, expected) in [(Body::Nested, 0), (Body::ThreeLevels, 0), (Body::Large, 1)] {
-        let imports = Arc::new(AtomicUsize::new(0));
-        let count = imports.clone();
-        let observe_claim = wait_for_arm_claim();
-        let hook = Arc::new(move |point: &str| {
-            observe_claim(point);
-            if point == "imported" {
-                count.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(())
-        });
-        let parallel = diamond_case_with_gate(4, true, Some(hook), body, None, true).0;
-        assert_eq!(parallel, diamond_case_with_gate(4, false, None, body, None, true).0);
-        assert_eq!(imports.load(Ordering::Relaxed), expected);
     }
 }
 
@@ -1474,6 +1377,7 @@ fn certification_fixture_child(test: &str) -> bool {
 struct CertificationOutcome {
     leaves: Vec<(u64, u32, bool, u64)>,
     workers: usize,
+    chunks: Vec<Vec<u32>>,
     drops: stats::solver_failures::SolverPathDrops,
     panic: Option<String>,
 }
@@ -1534,14 +1438,18 @@ fn run_error_certification_fixture(
     let entry = checkpoint(&mut solver);
     let config = toml::from_str(execution_limits).unwrap();
     let limits = ExecutionLimits::default().with_config(&config, &shared.symtab).with_path_merging(true);
-    assert!(limits.arms_as_tasks);
     let mut state = TaskState::new().with_execution_limits(limits);
     let workers = Arc::new(Mutex::new(HashSet::new()));
     let used = workers.clone();
+    let checked = Arc::new(Mutex::new(HashMap::<_, Vec<u32>>::new()));
+    let checks = Arc::clone(&checked);
     state.arm_test_hook = Some(Arc::new(move |point| {
         if point == "certification_worker" {
             used.lock().unwrap().insert(std::thread::current().id());
             assert!(!worker_panic, "认证线程注入 panic");
+        }
+        if let Some(index) = point.strip_prefix("certification_check/") {
+            checks.lock().unwrap().entry(std::thread::current().id()).or_default().push(index.parse().unwrap());
         }
         if inject {
             let reason = match point {
@@ -1599,25 +1507,33 @@ fn run_error_certification_fixture(
             .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
             .unwrap()
     });
-    CertificationOutcome { leaves: observed, workers: count, drops, panic }
+    let mut chunks: Vec<_> = checked.lock().unwrap().values().cloned().collect();
+    chunks.sort_unstable();
+    CertificationOutcome { leaves: observed, workers: count, chunks, drops, panic }
 }
 
 #[test]
-fn region_arm_error_certification_requires_explicit_threshold() {
-    if !certification_fixture_child("region_arm_error_certification_requires_explicit_threshold") {
+fn region_arm_error_certification_balances_contiguous_chunks() {
+    if !certification_fixture_child("region_arm_error_certification_balances_contiguous_chunks") {
         return;
     }
-    assert!(!ExecutionLimits::default().arms_as_tasks);
-    let run =
-        |config| run_error_certification_fixture(72, 3, crate::config::PathFailureAction::Dead, false, false, config);
-    let serial = run("[path_merge]\narms_as_tasks = true");
-    let parallel = run("[path_merge]\narms_as_tasks = true\n[path_merge.parallel]\nmin_error_leaves = 16");
-    assert_eq!(serial.panic, None);
-    assert_eq!(parallel.panic, None);
-    assert_eq!(serial.leaves.len(), 48);
-    assert_eq!(serial.leaves, parallel.leaves);
-    assert_eq!(serial.workers, 0, "省略门槛时，根错误叶应串行认证");
-    assert_eq!(parallel.workers, 3, "显式降低门槛后启动的认证线程数");
+    use crate::config::PathFailureAction;
+    let run = |leaves, slots, config| {
+        run_error_certification_fixture(leaves, slots, PathFailureAction::Dead, false, false, config)
+    };
+    let parallel = run(5, 3, "");
+    let serial = run(5, 0, "");
+    let disabled = run(5, 3, "[path_merge]\narms_as_tasks = false");
+    let one = run(1, 3, "");
+    assert_eq!(parallel.chunks, [vec![0, 1], vec![2], vec![3], vec![4]]);
+    assert_eq!(serial.chunks, [vec![0, 1, 2, 3, 4]]);
+    assert_eq!(disabled.chunks, serial.chunks);
+    assert_eq!((parallel.workers, serial.workers, disabled.workers, one.workers), (3, 0, 0, 0));
+    assert_eq!(parallel.leaves.iter().map(|(_, index, _, _)| *index).collect::<Vec<_>>(), [0, 2, 3]);
+    assert_eq!(parallel.leaves, serial.leaves);
+    assert_eq!(disabled.leaves, serial.leaves);
+    assert_eq!(one.chunks, [vec![0]]);
+    assert_eq!(one.leaves.iter().map(|(_, index, _, _)| *index).collect::<Vec<_>>(), [0]);
 }
 
 /// 用同一根的失败点交付，覆盖认证为真及被丢弃的叶，并保留实际发布次序。
@@ -1629,14 +1545,7 @@ fn region_arm_error_certification_preserves_leaf_order() {
     use crate::config::PathFailureAction;
 
     let run = |leaves, slots, policy, inject, worker_panic| {
-        run_error_certification_fixture(
-            leaves,
-            slots,
-            policy,
-            inject,
-            worker_panic,
-            "[path_merge]\narms_as_tasks = true\n[path_merge.parallel]\nmin_error_leaves = 64",
-        )
+        run_error_certification_fixture(leaves, slots, policy, inject, worker_panic, "")
     };
     let serial = run(72, 0, PathFailureAction::Dead, false, false);
     let parallel = run(72, 3, PathFailureAction::Dead, false, false);
@@ -1647,8 +1556,8 @@ fn region_arm_error_certification_preserves_leaf_order() {
     assert_eq!(parallel.leaves, serial.leaves);
     assert_eq!((serial.workers, serial.drops.count, parallel.drops.count), (0, 0, 0));
     assert_eq!((serial.panic, parallel.panic), (None, None));
-    assert_eq!(parallel.workers, 1, "大根启动的远端认证线程数");
-    assert_eq!(run(12, 3, PathFailureAction::Dead, false, false).workers, 0);
+    assert_eq!(parallel.workers, 3, "大根启动的远端认证线程数");
+    assert_eq!(run(12, 3, PathFailureAction::Dead, false, false).workers, 3);
 
     let serial = run(72, 0, PathFailureAction::Dead, true, false);
     let parallel = run(72, 3, PathFailureAction::Dead, true, false);

@@ -482,8 +482,7 @@ pin_value = "0x0000000a00000000"
 通用符号探索使用 `solve-state --clause=LOAD` 或 `--clause=STORE`，不传 `--instruction-bits`，
 也不固定通用寄存器的 `--prestate`。指令的寄存器索引、立即数等字段由原生接口建立符号变量；
 `setup_pre_state` 已将 x1–x31 的初值全量符号化，无需额外声明某个通用寄存器。
-`solve-state`（含 DAG 导出）和 `isla-execute-function` 缺省尝试自适应区域合并，并启用循环区域分析。用 `[execution_limits.path_merge] enabled = false` 或 `--no-path-merging` 显式关闭。通用探索省略分支、路径、回跳、比例及区域额度即不限。加载 workaround 时，其中显式设置的额度仍可生效。显式有限预算触发的截断或具体化会缩小探索范围。
-区域合并步数、嵌套深度、片段数均缺省不限，`-1` 与省略等价。步数也可由 `--region-step-budget` 覆盖 TOML。[CLI 规范](specs/isarch-cli.md)
+`solve-state`（含 DAG 导出）和 `isla-execute-function` 缺省尝试自适应区域合并，并启用循环区域分析。用 `[execution_limits.path_merge] enabled = false` 或 `--no-path-merging` 显式关闭。通用探索省略分支、路径、回跳、比例及局部额度即不限。加载 workaround 时，其中显式设置的额度仍可生效。显式有限预算触发的截断或具体化会缩小探索范围。
 慢 SMT 查询可用 `--slow-query-dump-dir queries --slow-query-threshold 20s --slow-query-dump-limit 5` 导出完整公式与统计，默认关闭；用法和边界见 [CLI规范](specs/isarch-cli.md#慢-smt-查询导出)。
 当符号下标引起算子重试拆分时，沿用求解器原生无偏的模型候选顺序，严禁强加任何确定性重试偏好；跨进程由判定阶段的标准语义识别。完整语法及边界见 [CLI 规范](specs/isarch-cli.md)。
 
@@ -847,9 +846,7 @@ witness_eval = true
 
 `partial_commit_prefix` 和九个部分提交原因开关默认开启。在允许的切点可保留已认证的子合并，从拒绝指令继续执行。可用 `--partial-commit-prefix=false` 关闭已认证前缀的恢复。[前缀固化配置](specs/isarch-cli.md#探索路径的限时与求解失败)
 
-在 `[execution_limits.path_merge]` 中，`arms_as_tasks` 缺省为 `false`，设为 `true` 可尝试并行执行区域 B 臂。`[execution_limits.path_merge.parallel]` 的 `min_arm_instructions` 缺省为 32，按区域中的 IR 指令和直接被调函数的指令数估算。设为 0 可取消指令数门槛。`arm_cost_ratio_percent` 缺省为 200。每个函数的区域入口 PC 先串行取样，预计 B 正文 CPU 大于入口与 A 导入开销的 2 倍时才尝试派发。两个门槛均设为 0 可强制尝试并行。任务规模过小或没有可用线程时，当前执行线程继续处理。
-
-`[execution_limits.path_merge.parallel].min_error_leaves` 设置根错误叶并行认证的最小叶数。缺省为 `isize::MAX`（64 位平台为 `9223372036854775807`），实际走串行认证。两轮本机 LOAD（`-T 64`、600 秒）中，P-G 开启后用串行认证，相对关闭 P-G 的 CPU 比值由 1.19–1.20 降至 1.00–1.02，`translateDataAddr@6` 成功根分别增加 1 个和 2 个。开启 `arms_as_tasks` 后，可显式设 `min_error_leaves = 64`，在求解配置支持且有空闲线程时对达到阈值的根并行认证。
+在 `[execution_limits.path_merge]` 中，`arms_as_tasks` 缺省为 `true`。区域 B 臂可以使用空闲线程或等候子臂的协助线程；符合求解配置要求的根错误叶可以使用空闲线程认证。错误叶按连续块分配，结果按原序交付。设为 `false` 可关闭区域 B 臂派发和根错误叶并行认证。循环切片沿用独立的调度条件，执行线程共用 `-T` 上限。
 
 纯包装调用后的定长汇合默认开启。使用 `--width-closed-continuation=false`，或在 `[execution_limits.path_merge]` 设置 `width_closed_continuation = false` 可关闭。执行器保留各臂位宽，在变长局部值用完或收束为定长后汇合。指令需要访问寄存器、内存，或生成模型事件时，延续在该指令前结束。
 
@@ -859,14 +856,14 @@ Jump 的条件恒值折叠默认开启，可用 `--prune-constant-branches=false
 
 延迟 Z3 作用域使用 `lazy_z3_scope = true` 或 `--region-lazy-z3-scope=true`，默认关闭；只有同时启用 `defer_exit_check` 且正在 defer 推演内才生效，未启用 defer 时静默无效。它延迟临时条件的 Z3 push/pop，实际查询仍使用完整条件，不再读取 `ISLA_REGION_LAZY_Z3_SCOPE`。开启后可能占用更多内存：历史 STORE 两分钟探针峰值约 10.4 GiB（关闭侧约 8.9 GiB），PMP=2 的有限 judge 曾达约 68.8 GiB，62 GiB 上限不足；这些是特定窗口的测量，不是内存上界。
 
-区域嵌套和片段数均缺省不限，显式 `-1` 与省略等价。有限深度对照可用 `[execution_limits.path_merge] max_merge_depth = 16` 或 `--region-max-merge-depth=16`。`--merge-diagnostics=summary|detail` 输出每次区域尝试的累计深度分布与最大深度。保存点深度不限，调用深度另计。正整数 `max_fragments` 限制每次根区域尝试因局部汇合失败保留的片段，超限计为 `SpeculativeRejectReason::FragmentLimit`，后续可走普通分叉。
+`--merge-diagnostics=summary|detail` 输出每次区域尝试的累计深度分布与最大深度，调用深度另计。
 
 `defer_range_proofs` 和 `defer_ctor_checks` 默认开启。进入延后推演时，仍需证明的范围和构造子标签条件登记为出口义务。比如五位符号值零扩展后减一，取值范围是 `[-1, 30]`，窄化到 i64 无需查询或登记义务。有 SMT 时，出口在原到达域下检查反例，未获 UNSAT 的区域会回滚。无 SMT 时沿用义务登记流程，候选仍未认证。可在 `[execution_limits.path_merge]` 中设为 `false`，也可用 `--region-defer-range-proofs=false` 或 `--region-defer-ctor-checks=false` 覆盖。
 
 局部未初始化槽位和 Poison 载荷的消除默认开启，可用 `--merge-poison-slots=false` 或在 `[execution_limits.path_merge]` 设置 `merge_poison_slots = false` 关闭。普通局部槽的默认初始化结果为 Poison，且静态证明旧内容不会被读取时，才跳过合并。可正常初始化的槽保留带守卫的值。联合载荷须先证明不活动，且后续读取必须受标签检查保护。返回值、地址被引用的槽位、全局状态和其余活跃槽沿用原合并规则。
 ### 无 SMT 候选 DAG 实验
 
-以下开关默认关闭，供定位求解成本使用。它们不修改 Sail 模型或区域步数预算。
+以下开关默认关闭，供定位求解成本使用。
 
 - `--skip-branch-checks`：符号分支两臂都作为候选，保留完整守卫，不登记为已证明 SAT；其它查询照常。
 - `--skip-bool-proofs`：停止可选布尔恒值证明，保留符号表达式；必需安全查询照常。
@@ -890,6 +887,6 @@ no_smt = true
 
 区域臂读取本臂最新的寄存器和变量值。两种策略均按寄存器与字段合并前态读足迹。
 
-区域步数、嵌套深度与片段数缺省不限。循环的可配置步数预算及切段规则由两个组织者共用。旧 `[execution_limits]` 下的策略字段和旧 `region_options` 配置位置报错。
+旧 `[execution_limits]` 下的策略字段和旧 `region_options` 配置位置报错。
 
 缺省启用三条通用等价改写 `data-ite-eq`、`mask-and` 和 `sign-bound`。可用 `--bv-rewrite=mask-and,sign-bound` 选择规则，或用 `--bv-rewrite=false` 关闭。TOML 在 `[execution_limits.solver]` 下接受 `bv_rewrite = true`、`false` 或规则名列表，空列表也可关闭。CLI 的显式值覆盖 TOML。加 `--memory-stats` 可查看进程累计命中次数。

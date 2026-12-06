@@ -245,15 +245,15 @@ fn union_vector_wrong_tag_keeps_success_and_error_input_domains() {
 
 #[test]
 fn union_vector_rejected_region_restores_frame_trace_and_solver() {
-    check_union_vector_delivery(Some(1));
+    check_union_vector_delivery(true);
 }
 
 #[test]
 fn union_vector_incompatible_returns_keep_both_guarded_updates() {
-    check_union_vector_delivery(None);
+    check_union_vector_delivery(false);
 }
 
-fn check_union_vector_delivery(fragment_limit: Option<usize>) {
+fn check_union_vector_delivery(reject_region: bool) {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
     let ctx = Context::new(Config::new());
     let mut solver = Solver::<B64>::new(&ctx);
@@ -274,7 +274,17 @@ fn check_union_vector_delivery(fragment_limit: Option<usize>) {
             info(),
         ),
         Instr::Copy(Loc::Id(RETURN), Exp::String("different".into()), info()),
-        Instr::Goto(6),
+        if reject_region {
+            Instr::PrimopReset(
+                Loc::Id(test_name(1514)),
+                Arc::new(|_, _, _| Err(ExecError::Timeout)),
+                primop::Effect::Pure,
+                None,
+                info(),
+            )
+        } else {
+            Instr::Goto(6)
+        },
         Instr::End,
     ]);
     let initial = Val::Vector(vec![empty(), empty()]);
@@ -301,8 +311,7 @@ fn check_union_vector_delivery(fragment_limit: Option<usize>) {
     assert!(symbols.iter().all(|sym| solver.scalar_sort(*sym).is_none()));
     assert_eq!(solver.scalar_sort(index), Some(smtlib::Ty::BitVec(128)));
     assert_eq!(format!("{:?}", solver.trace().to_vec()), before);
-    let mut limits = ExecutionLimits::default().with_path_merging(true);
-    limits.max_region_fragments = fragment_limit;
+    let limits = ExecutionLimits::default().with_path_merging(true);
     let state = TaskState::new().with_execution_limits(limits);
     let mut shared = empty_shared_state();
     shared.execution_stats = Arc::new(stats::ExecutionStats::new(true));
@@ -324,7 +333,7 @@ fn check_union_vector_delivery(fragment_limit: Option<usize>) {
         info(),
     )
     .unwrap();
-    if fragment_limit.is_none() {
+    if !reject_region {
         assert!(matches!(outcome, region_merge::RegionResult::Merged));
         let task = queue.pop().expect("两个不兼容组必须分别交付");
         assert!(queue.is_empty());
