@@ -188,7 +188,7 @@ fn store_sample() -> Sample {
     sample
 }
 
-fn vector_sample(vlen_bits: usize, vstart: u64) -> Sample {
+fn vector_sample(vlen_bits: usize, vstart: u64, vl: u64) -> Sample {
     let mut sample = sample();
     sample.isa_state.clear();
     sample.pre_memory.clear();
@@ -207,9 +207,10 @@ fn vector_sample(vlen_bits: usize, vstart: u64) -> Sample {
         }}}),
     );
     sample.pre_registers.extend([
+        ("mstatus".into(), json!({"struct":{"bits":{"bits":format!("{:064b}", 0x600)}}})),
         ("vstart".into(), json!({"bits":format!("{vstart:064b}")})),
         ("vtype".into(), json!({"struct":{"bits":{"bits":format!("{:064b}", 0x18)}}})),
-        ("vl".into(), json!({"bits":format!("{:064b}", 4)})),
+        ("vl".into(), json!({"bits":format!("{vl:064b}")})),
         ("vr1".into(), json!({"bits":"1000000001111111".repeat(vlen_bits / 16)})),
         ("vr2".into(), json!({"bits":"0011010000010010".repeat(vlen_bits / 16)})),
     ]);
@@ -221,7 +222,7 @@ fn ara_lowers_vector_sample_with_exact_instruction_bytes() {
     let mut settings = config();
     settings.harness["vlen_bits"] = toml::Value::Integer(128);
     let platform = Platform::from_config(settings, &CliOverrides::default()).unwrap();
-    let sample = vector_sample(128, 1);
+    let sample = vector_sample(128, 1, 2);
     let case = platform.isa().lower(&sample).unwrap();
     assert_eq!(case.instruction_bytes, [0xd7, 0x81, 0x20, 0x02]);
     assert_eq!(case.expected.cause, 0);
@@ -229,7 +230,7 @@ fn ara_lowers_vector_sample_with_exact_instruction_bytes() {
     let expected = RiscvVectorState {
         vstart: 1,
         vtype: 0x18,
-        vl: 4,
+        vl: 2,
         vregs: BTreeMap::from([(1, [0x7f, 0x80].repeat(8)), (2, [0x12, 0x34].repeat(8))]),
     };
     assert_eq!(case.riscv().vector.as_ref(), Some(&expected));
@@ -253,6 +254,14 @@ fn ara_lowers_vector_sample_with_exact_instruction_bytes() {
 }
 
 #[test]
+fn ara_rejects_retired_vector_sample_when_vs_is_off() {
+    let platform = Platform::from_config(config(), &CliOverrides::default()).unwrap();
+    let mut sample = vector_sample(2048, 0, 4);
+    sample.pre_registers.get_mut("mstatus").unwrap()["struct"]["bits"]["bits"] = json!("0".repeat(64));
+    assert_eq!(platform.isa().lower(&sample).unwrap_err().to_string(), "预期正常退休的向量样本要求 mstatus.VS 非 Off");
+}
+
+#[test]
 fn ara_emit_case_replays_vector_state_and_rejects_bad_vlen() {
     use crate::isarch::fuzz::platform::runners::{build_elf, BuildTools};
 
@@ -263,25 +272,34 @@ fn ara_emit_case_replays_vector_state_and_rejects_bad_vlen() {
     };
     let platform = Platform::from_config(settings(), &CliOverrides::default()).unwrap();
     let runner = AraRunner::new(Arc::new(settings()), &CliOverrides::default()).unwrap();
-    let mut case = platform.isa().lower(&vector_sample(128, 1)).unwrap();
+    let mut case = platform.isa().lower(&vector_sample(128, 1, 2)).unwrap();
     case.registers.insert("x5".into(), 0x1234);
     assert_eq!(
         case.riscv_mut().vector.replace(RiscvVectorState {
             vstart: 1,
             vtype: 0x18,
-            vl: 4,
+            vl: 2,
             vregs: BTreeMap::from([(1, vec![0xa5; 16]), (2, vec![0x3c; 16])]),
         }),
         Some(RiscvVectorState {
             vstart: 1,
             vtype: 0x18,
-            vl: 4,
+            vl: 2,
             vregs: BTreeMap::from([(1, [0x7f, 0x80].repeat(8)), (2, [0x12, 0x34].repeat(8))]),
         })
     );
     let prepared = runner.emit_case(&case).unwrap();
     for sequence in [
-        "    li t0, 16\n    li t1, 0\n    .4byte 0x8062f057\n    la t0, init_vreg_1\n    .4byte 0x02028087\n    la t0, init_vreg_2\n    .4byte 0x02028107\n    li t0, 0x4\n    li t1, 0x18\n    .4byte 0x8062f057\n    li t0, 0x1\n    csrw 0x008, t0\n    li t0, 0\n    li t1, 0\n    la sp, _stack_top\n    li x5, 0x1234\npayload_ins:\n    .4byte 0x022081d7\n",
+        concat!(
+            "    li t0, 16\n    li t1, 0\n    .4byte 0x8062f057\n",
+            "    la t0, init_vreg_1\n    .4byte 0x02028087\n    la t0, init_vreg_2\n    .4byte 0x02028107\n",
+            "    li t0, 0x2\n    li t1, 0x18\n    .4byte 0x8062f057\n    li t0, 0x1\n    csrw 0x008, t0\n",
+            "    csrr t0, 0xc22\n    li t1, 16\n    bne t0, t1, init_trap\n",
+            "    csrr t0, 0xc20\n    li t1, 0x2\n    bne t0, t1, init_trap\n",
+            "    csrr t0, 0xc21\n    li t1, 0x18\n    bne t0, t1, init_trap\n",
+            "    csrr t0, 0x008\n    li t1, 0x1\n    bne t0, t1, init_trap\n",
+            "    li t0, 0\n    li t1, 0\n    la sp, _stack_top\n    li x5, 0x1234\npayload_ins:\n    .4byte 0x022081d7\n",
+        ),
         ".balign 16\ninit_vreg_1:\n    .byte 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5\n",
         ".balign 16\ninit_vreg_2:\n    .byte 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c\n",
     ] {
@@ -357,9 +375,10 @@ fn ara_real_backends_check_scalar_and_vector_cases() {
     let cases = [
         (sample(), true, "agree", "both", 64, "retired", None),
         (store_sample(), true, "agree", "both", 64, "retired", None),
-        (vector_sample(2048, 0), true, "agree", "both", 64, "retired", None),
+        (vector_sample(2048, 0, 4), true, "agree", "both", 64, "retired", None),
         (rd_mismatch, false, "dut!=expected", "neither", 68, "rd", Some("rd")),
         (memory_mismatch, false, "dut!=expected", "neither", 69, "memory", Some("memory")),
+        (vector_sample(2048, 0, 65), false, "other-failure", "unobserved", 65, "init-trap", Some("init-trap")),
     ];
     for (index, (sample, agree, bucket, side, code, outcome, reason)) in cases.into_iter().enumerate() {
         let result = platform.run_case(&output, index, &sample, &AtomicBool::new(false));
@@ -510,9 +529,9 @@ fn executes_and_compares_observed_outcomes() {
             "*** FAILED *** (tohost = 64)",
             128,
             64,
-            true,
-            "agree",
-            "both",
+            false,
+            "dut!=ref",
+            "ref",
             Some(0),
             Some(0),
             "trap:0",

@@ -240,8 +240,28 @@ impl PlatformRunner for AraRunner {
             }
             writeln!(
                 vector_setup,
-                "    li t0, {:#x}\n    li t1, {:#x}\n    .4byte {VSETVL:#010x}\n    li t0, {:#x}\n    csrw 0x008, t0\n    li t0, 0\n    li t1, 0",
-                vector.vl, vector.vtype, vector.vstart,
+                "    li t0, {vl:#x}
+    li t1, {vtype:#x}
+    .4byte {VSETVL:#010x}
+    li t0, {vstart:#x}
+    csrw 0x008, t0
+    csrr t0, 0xc22
+    li t1, {vlen_bytes}
+    bne t0, t1, init_trap
+    csrr t0, 0xc20
+    li t1, {vl:#x}
+    bne t0, t1, init_trap
+    csrr t0, 0xc21
+    li t1, {vtype:#x}
+    bne t0, t1, init_trap
+    csrr t0, 0x008
+    li t1, {vstart:#x}
+    bne t0, t1, init_trap
+    li t0, 0
+    li t1, 0",
+                vl = vector.vl,
+                vtype = vector.vtype,
+                vstart = vector.vstart,
             )
             .unwrap();
         }
@@ -362,8 +382,7 @@ SECTIONS {{
         let (dut, dut_evidence) = run_side(&mut ara, &ara_dir, stop, self.timeout, Backend::Ara)?;
         let (reference, ref_evidence) = run_side(&mut spike, &spike_dir, stop, self.timeout, Backend::Spike)?;
         let isla = if case.expected.cause == 0 { Outcome::Retired } else { Outcome::Trap(case.expected.cause) };
-        let matches_expected = |outcome: Outcome| outcome.cause() == isla.cause() && outcome.reason().is_none();
-        let side = match (matches_expected(dut), matches_expected(reference)) {
+        let side = match (dut == isla, reference == isla) {
             (true, true) => SideStatus::Both,
             (true, false) => SideStatus::Dut,
             (false, true) => SideStatus::Ref,

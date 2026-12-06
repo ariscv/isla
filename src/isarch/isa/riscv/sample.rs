@@ -674,6 +674,9 @@ pub(super) fn prepare(
         if cause != 0 || !sample.pre_memory.is_empty() || !sample.post_memory.is_empty() {
             return Err("向量算术样本必须正常退休且无访存".into());
         }
+        if status & (0b11 << 9) == 0 {
+            return Err("预期正常退休的向量样本要求 mstatus.VS 非 Off".into());
+        }
         let vector = vector::prestate(pre, platform.harness.vlen_bits)?;
         return Ok(LoweredCase {
             registers,
