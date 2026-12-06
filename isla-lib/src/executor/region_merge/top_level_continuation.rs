@@ -480,28 +480,12 @@ mod tests {
             _: &[crate::memory::Region<B64>],
             solver: &mut Solver<B64>,
             result: Sym,
-            _: &Val<B64>,
-            address: &Val<B64>,
-            _: &Val<B64>,
-            _: u32,
-            _: &Option<Val<B64>>,
-            _: &crate::smt::WriteOpts,
-        ) -> bool {
+            request: &crate::memory::WriteRequest<B64>,
+        ) -> Result<bool, crate::memory::MemoryWriteError> {
+            request.require_host_io()?;
             assert_eq!(solver.transaction_depth(), 0, "不透明回调必须由普通任务执行");
-            solver.assert_eq(smtlib::Exp::Var(result), smtlib::Exp::Bool(matches!(address, Val::Bits(_))));
-            false
-        }
-
-        fn symbolic_write_tag(
-            &mut self,
-            _: &[crate::memory::Region<B64>],
-            _: &mut Solver<B64>,
-            _: Sym,
-            _: &Val<B64>,
-            _: &Val<B64>,
-            _: &Val<B64>,
-        ) {
-            panic!("本夹具只写数据")
+            solver.assert_eq(smtlib::Exp::Var(result), smtlib::Exp::Bool(matches!(request.address, Val::Bits(_))));
+            Ok(false)
         }
     }
 

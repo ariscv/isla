@@ -37,11 +37,11 @@ use isla_lib::bitvector::{bzhi_u64, BV};
 use isla_lib::error::ExecError;
 use isla_lib::ir::Val;
 use isla_lib::log;
-use isla_lib::memory::{CustomRegion, Memory};
-use isla_lib::primop_util::{length_bits, smt_sbits};
+use isla_lib::memory::{CustomRegion, Memory, MemoryWriteError, WriteRequest};
+use isla_lib::primop_util::smt_sbits;
 use isla_lib::smt::{
     smtlib::{bits64, Exp, Ty},
-    Event, ReadOpts, Solver, Sym, WriteOpts,
+    Event, ReadOpts, Solver, Sym,
 };
 use isla_lib::source_loc::SourceLoc;
 
@@ -954,28 +954,26 @@ impl<B: BV> CustomRegion<B> for ImmutablePageTables<B> {
 
     fn write(
         &mut self,
-        write_kind: Val<B>,
+        request: WriteRequest<B>,
         addr: u64,
-        write_desc: Val<B>,
         solver: &mut Solver<B>,
-        tag: Option<Val<B>>,
-    ) -> Result<Val<B>, ExecError> {
-        log!(log::MEMORY, &format!("Page table write: 0x{:x} <- {:?}", addr, write_desc));
+    ) -> Result<Val<B>, MemoryWriteError> {
+        log!(log::MEMORY, &format!("Page table write: 0x{:x} <- {:?}", addr, request.data));
 
         let table_addr = addr & !0xFFF;
-        let write_len_bits = length_bits(&write_desc, solver, SourceLoc::unknown())?;
 
         // Ensure page table writes are also 8 bytes and aligned
-        if (addr & 0b111) != 0 || write_len_bits != 64 || table_addr < self.base_addr {
-            return Err(ExecError::BadWrite("unaligned page table write"));
+        if (addr & 0b111) != 0 || request.bytes != 8 || table_addr < self.base_addr {
+            return Err(ExecError::BadWrite("unaligned page table write").into());
         }
+        let write_desc = request.data.expect("页表写入必须提供描述符");
 
         let offset = ((addr & 0xFFF) >> 3) as usize;
         let i = ((table_addr - self.base_addr) >> 12) as usize;
 
         let current_desc: Val<B> = match self.tables.get(i) {
             Some(PageTable { table }) => table[offset].to_val(solver),
-            None => return Err(ExecError::BadWrite("page table index out of bounds")),
+            None => return Err(ExecError::BadWrite("page table index out of bounds").into()),
         };
 
         let (skip_sat_check, query) = match (current_desc, &write_desc) {
@@ -984,9 +982,9 @@ impl<B: BV> CustomRegion<B> for ImmutablePageTables<B> {
             (Val::Symbolic(d1), Val::Bits(d2)) => (false, Exp::Eq(Box::new(Exp::Var(d1)), Box::new(smt_sbits(*d2)))),
             (Val::Symbolic(d1), Val::Symbolic(d2)) => (false, Exp::Eq(Box::new(Exp::Var(d1)), Box::new(Exp::Var(*d2)))),
             (Val::Bits(_), Val::Bits(_)) => {
-                return Err(ExecError::BadWrite("page table write trivially unsatisfiable"))
+                return Err(ExecError::BadWrite("page table write trivially unsatisfiable").into())
             }
-            (_, _) => return Err(ExecError::BadWrite("ill-typed descriptor")),
+            (_, _) => return Err(ExecError::BadWrite("ill-typed descriptor").into()),
         };
 
         let satisfiable = skip_sat_check || solver.check_sat_with(&query, SourceLoc::unknown()).is_sat()?;
@@ -995,17 +993,17 @@ impl<B: BV> CustomRegion<B> for ImmutablePageTables<B> {
             let value = solver.declare_const(Ty::Bool, SourceLoc::unknown());
             solver.add_event(Event::WriteMem {
                 value,
-                write_kind,
+                write_kind: request.kind,
                 address: Val::Bits(B::from_u64(addr)),
                 data: write_desc,
                 bytes: 8,
-                tag_value: tag,
-                opts: WriteOpts::default(),
+                tag_value: request.tag,
+                opts: request.opts,
                 region: self.region,
             });
             Ok(Val::Symbolic(value))
         } else {
-            Err(ExecError::BadWrite("page table write unsatisfiable"))
+            Err(ExecError::BadWrite("page table write unsatisfiable").into())
         }
     }
 

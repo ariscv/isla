@@ -4199,30 +4199,12 @@ impl crate::memory::MemoryCallbacks<B64> for F4ReadConstraint {
     }
     fn symbolic_write(
         &mut self,
-        regions: &[crate::memory::Region<B64>],
-        solver: &mut Solver<B64>,
-        value: Sym,
-        kind: &Val<B64>,
-        address: &Val<B64>,
-        data: &Val<B64>,
-        bytes: u32,
-        tag: &Option<Val<B64>>,
-        opts: &crate::smt::WriteOpts,
-    ) -> bool {
-        let _ = (regions, solver, value, kind, address, data, bytes, tag, opts);
-        panic!("测试只允许读取")
-    }
-    fn symbolic_write_tag(
-        &mut self,
-        regions: &[crate::memory::Region<B64>],
-        solver: &mut Solver<B64>,
-        value: Sym,
-        kind: &Val<B64>,
-        address: &Val<B64>,
-        tag: &Val<B64>,
-    ) {
-        let _ = (regions, solver, value, kind, address, tag);
-        panic!("测试只允许读取")
+        _: &[crate::memory::Region<B64>],
+        _: &mut Solver<B64>,
+        _: Sym,
+        _: &crate::memory::WriteRequest<B64>,
+    ) -> Result<bool, crate::memory::MemoryWriteError> {
+        panic!("本夹具只读内存")
     }
 }
 

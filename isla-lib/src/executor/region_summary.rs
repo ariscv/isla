@@ -36,7 +36,6 @@ pub(super) fn direct_effect<B: BV>(instr: &Instr<Name, B>, shared: &SharedState<
     match instr {
         Instr::Call(_, _, function, _, _) if !shared.functions.contains_key(function) => match *function {
             REG_DEREF | READ_REGISTER_FROM_VECTOR => Effect::ReadsState,
-            RESET_REGISTERS if !shared.reset_registers.is_empty() => Effect::HostIo,
             WRITE_REGISTER_FROM_VECTOR
             | RESET_REGISTERS
             | INTERRUPT_PENDING

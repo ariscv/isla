@@ -352,14 +352,12 @@ impl isla_lib::memory::CustomRegion<B64> for DiamondWriteDevice {
     }
     fn write(
         &mut self,
-        kind: Val<B64>,
-        address: u64,
-        data: Val<B64>,
-        solver: &mut Solver<B64>,
-        tag: Option<Val<B64>>,
-    ) -> Result<Val<B64>, isla_lib::error::ExecError> {
-        let _ = (kind, address, solver, tag);
-        let Val::Bits(data) = data else { panic!("设备测试只写具体字节") };
+        request: isla_lib::memory::WriteRequest<B64>,
+        _: u64,
+        _: &mut Solver<B64>,
+    ) -> Result<Val<B64>, isla_lib::memory::MemoryWriteError> {
+        request.require_host_io()?;
+        let Some(Val::Bits(data)) = request.data else { panic!("设备测试只写具体字节") };
         self.value = data.lower_u8();
         Ok(Val::Bool(true))
     }

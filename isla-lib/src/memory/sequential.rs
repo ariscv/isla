@@ -25,27 +25,32 @@
 //! 的 API 有差异，按本仓源码改写）。
 //!
 use super::{
-    project_region_address, smt_excluded_constraint, symbolic_region_matches, Memory, MemoryCallbacks, Region,
+    project_region_address, smt_excluded_constraint, symbolic_region_matches, Memory, MemoryCallbacks,
+    MemoryWriteError, Region, WriteRequest,
 };
 use crate::bitvector::BV;
 use crate::ir::Val;
 use crate::log;
 use crate::primop_util::{length_bits, smt_value};
 use crate::smt::smtlib::{bits64, Def, Exp, Ty};
-use crate::smt::{ReadOpts, Solver, Sym, WriteOpts};
+use crate::smt::{ReadOpts, Solver, Sym};
 use crate::source_loc::SourceLoc;
 
 /// 顺序内存回调：持有当前数组常量。每次符号写把数组重定义为新常量并更新此记录；
 /// 读路径只读，依赖 `Clone` 快照与执行路径的 fork 语义保持各路径独立。
 #[derive(Debug, Clone)]
 pub struct SeqMemory {
-    initial_memory_var: Sym,
-    memory_var: Sym,
+    state: [Sym; 3],
     addr_size: u32,
     exclusive_writes_succeed: bool,
 }
 
-/// 在 solver 中声明初始数组常量 `(Array (_ BitVec addr_size) (_ BitVec 8))`
+// 字节初值供受约束区域读取，当前字节和标签数组随访存推进。
+const INITIAL_BYTES: usize = 0;
+pub(super) const BYTES: usize = 1;
+const TAGS: usize = 2;
+
+/// 在 solver 中声明初始字节和标签数组常量。字节数组类型为 `(Array (_ BitVec addr_size) (_ BitVec 8))`
 /// 并把回调装入 `memory`。必须在生成后续 checkpoint 之前调用，使所有执行
 /// 路径共享初始数组定义。
 pub fn install_seq_memory<B: BV>(
@@ -57,9 +62,10 @@ pub fn install_seq_memory<B: BV>(
     assert!(addr_size > 0, "数组索引位宽必须为正");
     let memory_var = solver.fresh();
     solver.add(Def::DeclareConst(memory_var, Ty::Array(Box::new(Ty::BitVec(addr_size)), Box::new(Ty::BitVec(8)))));
+    let tags =
+        solver.declare_const(Ty::Array(Box::new(Ty::BitVec(addr_size)), Box::new(Ty::BitVec(1))), SourceLoc::unknown());
     memory.set_client_info(Box::new(SeqMemory {
-        initial_memory_var: memory_var,
-        memory_var,
+        state: [memory_var, memory_var, tags],
         addr_size,
         exclusive_writes_succeed,
     }));
@@ -102,12 +108,12 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         true
     }
 
-    fn ram_version(&self) -> Option<Sym> {
-        Some(self.memory_var)
+    fn symbolic_state(&self) -> &[Sym] {
+        &self.state
     }
 
-    fn set_ram_version(&mut self, version: Sym) {
-        self.memory_var = version;
+    fn symbolic_state_mut(&mut self) -> &mut [Sym] {
+        &mut self.state
     }
 
     fn constrains_symbolic_writes(&self) -> bool {
@@ -156,8 +162,14 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         tag: &Option<Val<B>>,
         _opts: &ReadOpts,
     ) -> (Val<B>, bool) {
-        assert!(tag.is_none(), "顺序数组内存不支持带 capability tag 的符号读");
         let array_addr = self.array_address(address, solver);
+        if let Some(tag) = tag {
+            let version = solver.select_ram_for_read(self.state[TAGS]);
+            solver.assert_eq(
+                smt_value(tag, SourceLoc::unknown()).expect("读标签必须具有 SMT 表示"),
+                Exp::Select(Box::new(Exp::Var(version)), Box::new(array_addr.clone())),
+            );
+        }
 
         // 只约束本次查询涉及的初始字节；Store 链仍可覆盖初值，不能钉死当前数组。
         // 沿用 Memory 的区域优先级，前序区域遮蔽后续区域的初值。
@@ -227,7 +239,7 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
                     };
                     if let Some(initial_byte) = initial_byte {
                         let initial =
-                            Exp::Select(Box::new(Exp::Var(self.initial_memory_var)), Box::new(Exp::Var(byte_addr)));
+                            Exp::Select(Box::new(Exp::Var(self.state[INITIAL_BYTES])), Box::new(Exp::Var(byte_addr)));
                         solver.assert(Exp::Or(
                             Box::new(Exp::Not(Box::new(selected))),
                             Box::new(Exp::Eq(Box::new(initial), Box::new(initial_byte))),
@@ -237,7 +249,7 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
             }
         }
 
-        let version = solver.select_ram_for_read(self.memory_var);
+        let version = solver.select_ram_for_read(self.state[BYTES]);
         if matches!(address, Val::Bits(_)) {
             if let Some(data) = solver.concrete_ram_read(version, &array_addr, self.addr_size, bytes) {
                 return (Val::Bits(data), false);
@@ -258,57 +270,48 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
         _: &[Region<B>],
         solver: &mut Solver<B>,
         value: Sym,
-        _write_kind: &Val<B>,
-        address: &Val<B>,
-        data: &Val<B>,
-        bytes: u32,
-        _: &Option<Val<B>>,
-        opts: &WriteOpts,
-    ) -> bool {
-        if bytes == 0 {
-            return false;
+        request: &WriteRequest<B>,
+    ) -> Result<bool, MemoryWriteError> {
+        let info = SourceLoc::unknown();
+        let addr = self.array_address(&request.address, solver);
+        let exclusive = request.opts.is_exclusive();
+        if exclusive && self.exclusive_writes_succeed {
+            solver.assert(Exp::Var(value));
         }
-        let data_exp = smt_value(data, SourceLoc::unknown())
-            .unwrap_or_else(|err| panic!("符号写数据不是位向量 {:?}: {}", data, err));
-        let array_addr = self.array_address(address, solver);
-
-        // 小端逐字节 Store 链：第 i 字节写到 addr+i
-        let mut mem_exp = Exp::Store(
-            Box::new(Exp::Var(self.memory_var)),
-            Box::new(array_addr.clone()),
-            Box::new(Exp::Extract(7, 0, Box::new(data_exp.clone()))),
-        );
-        for i in 1..bytes {
-            mem_exp = Exp::Store(
-                Box::new(mem_exp),
-                Box::new(Exp::Bvadd(Box::new(array_addr.clone()), Box::new(bits64(u64::from(i), self.addr_size)))),
-                Box::new(Exp::Extract(i * 8 + 7, i * 8, Box::new(data_exp.clone()))),
-            );
-        }
-        // 独占写的返回布尔值表示是否提交。已由调用者确认成功的请求可直接更新数组。
-        let next_exp = if opts.is_exclusive() && !self.exclusive_writes_succeed {
-            Exp::Ite(Box::new(Exp::Var(value)), Box::new(mem_exp), Box::new(Exp::Var(self.memory_var)))
-        } else {
-            if opts.is_exclusive() {
-                solver.add(Def::Assert(Exp::Var(value)));
-            }
-            mem_exp
+        // 同一提交条件同时控制本次访问的全部数据和标签。
+        let mut update = |previous, updated| {
+            let next = if exclusive && !self.exclusive_writes_succeed {
+                Exp::Ite(Box::new(Exp::Var(value)), Box::new(updated), Box::new(Exp::Var(previous)))
+            } else {
+                updated
+            };
+            solver.define_const(next, info)
         };
-        self.memory_var = solver.fresh();
-        solver.add(Def::DefineConst(self.memory_var, next_exp));
-
-        false
-    }
-
-    // 标签由 Memory 作为带守卫的事件交付，顺序数组只保存数据字节。
-    fn symbolic_write_tag(
-        &mut self,
-        _regions: &[Region<B>],
-        _solver: &mut Solver<B>,
-        _value: Sym,
-        _write_kind: &Val<B>,
-        _address: &Val<B>,
-        _tag: &Val<B>,
-    ) {
+        if request.bytes != 0 {
+            let data = request.data.as_ref().expect("有数据字节的写必须提供数据");
+            let data = smt_value(data, info).expect("写数据必须具有 SMT 表示");
+            let previous = self.state[BYTES];
+            let mut stored = Exp::Var(previous);
+            for i in 0..request.bytes {
+                let index = if i == 0 {
+                    addr.clone()
+                } else {
+                    Exp::Bvadd(Box::new(addr.clone()), Box::new(bits64(u64::from(i), self.addr_size)))
+                };
+                stored = Exp::Store(
+                    Box::new(stored),
+                    Box::new(index),
+                    Box::new(Exp::Extract(i * 8 + 7, i * 8, Box::new(data.clone()))),
+                );
+            }
+            self.state[BYTES] = update(previous, stored);
+        }
+        if let Some(tag) = &request.tag {
+            let tag = smt_value(tag, info).expect("写标签必须具有 SMT 表示");
+            let previous = self.state[TAGS];
+            let stored = Exp::Store(Box::new(Exp::Var(previous)), Box::new(addr), Box::new(tag));
+            self.state[TAGS] = update(previous, stored);
+        }
+        Ok(false)
     }
 }

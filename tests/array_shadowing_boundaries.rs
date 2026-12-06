@@ -23,12 +23,10 @@ impl CustomRegion<B64> for UnreachableDevice {
 
     fn write(
         &mut self,
-        _: Val<B64>,
+        _: isla_lib::memory::WriteRequest<B64>,
         _: u64,
-        _: Val<B64>,
         _: &mut Solver<B64>,
-        _: Option<Val<B64>>,
-    ) -> Result<Val<B64>, ExecError> {
+    ) -> Result<Val<B64>, isla_lib::memory::MemoryWriteError> {
         panic!("遮蔽区域或拆分前不得调用设备写")
     }
 

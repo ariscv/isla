@@ -779,7 +779,7 @@ pub(crate) fn attach_rejection(record: &mut Value, error: &ExecError, symtab: &S
     record["reason"] = json!(reason);
     record["subreason"] = match &provenance.detail {
         RejectionDetail::General => json!(reason),
-        RejectionDetail::HostMemory(cause) => json!(cause),
+        RejectionDetail::HostMemory => json!("host_memory_write"),
         RejectionDetail::RetryOperand(operand) => json!(operand),
         RejectionDetail::StaticPrimitive(primitive) => {
             record["primitive"] = json!(primitive.as_ref());

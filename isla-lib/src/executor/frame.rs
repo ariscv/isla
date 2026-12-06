@@ -428,13 +428,7 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         assert!(self.region_arrivals.is_empty(), "远端到达帧不得携带内层片段");
         assert!(self.arm_error.is_none(), "远端到达帧不得携带错误叶");
         cost::make_mut(&mut self.local_state).remap_symbols(remap);
-        // 只读远端臂也可能因选边或再次汇合得到新的数组版本。
-        if let Some(version) = self.memory.ram_version() {
-            let imported = remap.get(version);
-            if imported != version {
-                self.memory_mut().set_ram_version(imported);
-            }
-        }
+        Memory::map_symbolic_state(&mut self.memory, |symbol| remap.get(symbol));
         if let Some(execution) = &mut self.region_execution {
             execution.remap_symbols(remap);
         }
@@ -759,18 +753,18 @@ impl<'ir, B: BV> LocalFrame<'ir, B> {
         solver: &mut Solver<B>,
         opts: crate::smt::WriteOpts,
     ) -> Result<Val<B>, ExecError> {
-        if self.local_state.speculative_access.is_some() {
-            if let Some(reason) =
-                self.memory.speculative_ram_write_rejection(&address, data.as_ref(), tag.as_ref(), solver)?
-            {
-                return Err(super::region_merge::reject_with_detail(
+        use crate::memory::MemoryWriteError;
+        let speculative = self.local_state.speculative_access.is_some();
+        self.memory_mut().write_request(kind, address, data, solver, tag, opts, speculative).map_err(
+            |error| match error {
+                MemoryWriteError::Execution(error) => error,
+                MemoryWriteError::HostIo => super::region_merge::reject_with_detail(
                     self,
                     super::SpeculativeRejectReason::HostIo,
-                    super::RejectionDetail::HostMemory(reason),
-                ));
-            }
-        }
-        self.memory_mut().write_request(kind, address, data, solver, tag, opts)
+                    super::RejectionDetail::HostMemory,
+                ),
+            },
+        )
     }
 
     pub fn set_memory(&mut self, memory: Memory<B>) -> &mut Self {
@@ -1151,12 +1145,10 @@ pub(super) mod tests {
         }
         fn write(
             &mut self,
-            _: Val<B64>,
+            _: crate::memory::WriteRequest<B64>,
             _: u64,
-            _: Val<B64>,
             _: &mut Solver<B64>,
-            _: Option<Val<B64>>,
-        ) -> Result<Val<B64>, ExecError> {
+        ) -> Result<Val<B64>, crate::memory::MemoryWriteError> {
             panic!("本测试不写设备")
         }
         fn initial_value(&self, _: u64, _: u32) -> Option<B64> {
@@ -1230,25 +1222,9 @@ pub(super) mod tests {
             _: &[crate::memory::Region<B64>],
             _: &mut Solver<B64>,
             _: Sym,
-            _: &Val<B64>,
-            _: &Val<B64>,
-            _: &Val<B64>,
-            _: u32,
-            _: &Option<Val<B64>>,
-            _: &crate::smt::WriteOpts,
-        ) -> bool {
+            _: &crate::memory::WriteRequest<B64>,
+        ) -> Result<bool, crate::memory::MemoryWriteError> {
             panic!("本测试不写数组内存")
-        }
-        fn symbolic_write_tag(
-            &mut self,
-            _: &[crate::memory::Region<B64>],
-            _: &mut Solver<B64>,
-            _: Sym,
-            _: &Val<B64>,
-            _: &Val<B64>,
-            _: &Val<B64>,
-        ) {
-            panic!("本测试不写标签")
         }
     }
 

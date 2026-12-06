@@ -188,8 +188,7 @@ pub(super) fn exits_always_compatible<B: BV>(
                 (*slot, sort.filter(|sort| values.iter().all(|value| value_sort(value).as_ref() == Some(sort))))
             }
             Instr::PrimopVariadic(Loc::Id(slot), f, ..)
-                if base.memory.has_mergeable_ram_writes()
-                    && primop::variadic_effect(*f) == Some(primop::Effect::WritesMemory) =>
+                if primop::variadic_effect(*f) == Some(primop::Effect::WritesMemory) =>
             {
                 (*slot, Some((Sort::Bool, false)))
             }

@@ -4,6 +4,7 @@ use super::stats::merge_diagnostics as diagnostics;
 use super::*;
 use crate::executor::stats::region_cost as cost;
 use crate::ir::regions::{Region, RegionPoint};
+use crate::memory::Memory;
 use crate::primop_util::{build_join_ite, merge_terms::MergeTerms, merge_val_mode, symbolic_terms};
 use std::borrow::Cow;
 
@@ -917,23 +918,10 @@ fn prepare_state<'ir, B: BV>(
     } else if merged.local_state.cycles != left.local_state.cycles {
         cost::make_mut(&mut merged.local_state).cycles = left.local_state.cycles.clone();
     }
-    let (left_ram, right_ram) = (left.memory.ram_version(), right.memory.ram_version());
-    match (left_ram, right_ram) {
-        (Some(a), Some(b)) if a == b => {
-            // 两臂已选到同一个当前版本时，直接继承其内存快照。
-            merged.memory = left.memory.clone();
-        }
-        (Some(a), Some(b)) => {
-            use smtlib::Exp::{Ite, Var};
-            let version =
-                solver.define_join(Ite(Box::new(Var(condition)), Box::new(Var(a)), Box::new(Var(b))), false, info);
-            merged.memory_mut().set_ram_version(version);
-        }
-        (None, None) if Arc::ptr_eq(&left.memory, &right.memory) => merged.memory = left.memory.clone(),
-        // 宿主侧回调状态视为与路径无关，合并帧沿用区域入口的回调。
-        (None, None) => (),
-        _ => panic!("同一分支区域的内存回调必须具有相同的版本契约"),
-    }
+    Memory::join_symbolic_state(&mut merged.memory, &left.memory, &right.memory, |a, b| {
+        use smtlib::Exp::{Ite, Var};
+        solver.define_join(Ite(Box::new(Var(condition)), Box::new(Var(a)), Box::new(Var(b))), false, info)
+    });
     let lhs = left.local_state.speculative_access.as_ref().unwrap();
     let rhs = right.local_state.speculative_access.as_ref().unwrap();
     let limits = state.execution_limits.as_ref();

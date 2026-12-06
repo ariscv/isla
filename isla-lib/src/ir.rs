@@ -772,9 +772,21 @@ pub enum UVal<'ir, B> {
 }
 
 /// A [URVal] is a potentially uninitialized [Val] used by the register reset functionality
+#[derive(Clone)]
 pub enum URVal<B> {
     Uninit(Ty<Name>),
     Init(Val<B>),
+}
+
+impl<B: BV> URVal<B> {
+    pub(crate) fn resolve(&self, typedefs: Typedefs, solver: &mut Solver<B>) -> Result<Val<B>, ExecError> {
+        match self {
+            Self::Init(value) => Ok(value.clone()),
+            Self::Uninit(ty) => {
+                crate::primop_util::symbolic_from_typedefs(ty, typedefs, solver, SourceLoc::command_line())
+            }
+        }
+    }
 }
 
 /// A map from identifers to potentially uninitialized values.
@@ -1420,7 +1432,7 @@ pub struct SharedState<'ir, B> {
     pub trace: TraceHandler,
     /// `reset_registers` are reset values for each register
     /// derived from the ISA config
-    pub reset_registers: Vec<(Loc<Name>, Reset<B>)>,
+    pub reset_registers: Vec<(Loc<Name>, URVal<B>)>,
     /// `reset_constraints` are added as assertions at the reset_registers builtin
     /// derived from the ISA config
     pub reset_constraints: Vec<smtlib::Exp<Loc<String>>>,
@@ -1542,7 +1554,7 @@ impl<'ir, B: BV> SharedState<'ir, B> {
         probes: HashSet<Name>,
         probe_functions: HashSet<Name>,
         trace_functions: HashSet<Name>,
-        reset_registers: Vec<(Loc<Name>, Reset<B>)>,
+        reset_registers: Vec<(Loc<Name>, URVal<B>)>,
         reset_constraints: Vec<smtlib::Exp<Loc<String>>>,
         function_assumptions: Vec<(String, Vec<Option<smtlib::Exp<Loc<String>>>>, smtlib::Exp<Loc<String>>)>,
     ) -> Self {

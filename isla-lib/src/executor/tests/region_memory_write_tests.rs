@@ -32,6 +32,15 @@ fn read_byte(dst: Name, address: u64) -> Instr<Name, B64> {
     )
 }
 
+fn read_byte_and_tag(dst: Name) -> Instr<Name, B64> {
+    Instr::PrimopVariadic(
+        Loc::Id(dst),
+        primop::variadic_primops()["platform_read_memt"],
+        vec![Exp::Unit, Exp::Bits(B64::new(BASE, 64)), Exp::I128(1)],
+        info(),
+    )
+}
+
 fn tagged_store(dst: Name, value: u64) -> Instr<Name, B64> {
     Instr::PrimopVariadic(
         Loc::Id(dst),
@@ -585,7 +594,7 @@ fn 独占数据写由另一工作线程导入事件及数组版本() {
         exclusive_store("platform_write_mem_exclusive", returned, BASE, Exp::Bits(B64::new(0xB2, 8))),
         Instr::Goto(6),
         Instr::Copy(Loc::Id(returned), Exp::Bool(false), info()),
-        read_byte(RETURN, BASE),
+        read_byte_and_tag(RETURN),
         Instr::End,
     ]);
     frame.vars_mut().extend([
@@ -637,7 +646,9 @@ fn 独占数据写由另一工作线程导入事件及数组版本() {
     assert_eq!(frame.region_merge_records().iter().map(|record| record.branch_pc).collect::<Vec<_>>(), [0]);
     let UVal::Init(wrote) = &frame.vars()[&returned] else { panic!("远端独占写须交付返回值") };
     let wrote = smt_value(wrote, info()).unwrap();
-    let value = smt_value(value, info()).unwrap();
+    let Val::Struct(pair) = value else { panic!("带标签读必须返回数据与标签") };
+    let value = smt_value(&pair[&BV_BIT_LEFT], info()).unwrap();
+    let tag = smt_value(&pair[&BV_BIT_RIGHT], info()).unwrap();
     let version = Formula::Var(frame.memory().ram_version().unwrap());
     let byte = Formula::Select(Box::new(version), Box::new(bits64(0x1000, 64)));
     for (skipped, committed, ram, expected) in [
@@ -664,6 +675,9 @@ fn 独占数据写由另一工作线程导入事件及数组版本() {
         assert_memory_events(&mut verify, point.trace().as_ref().unwrap(), expected, Some(&wrote));
         assert_equivalent(&mut verify, byte.clone(), bits64(ram, 8));
         assert_equivalent(&mut verify, value.clone(), bits64(ram, 8));
+        if !skipped {
+            assert_equivalent(&mut verify, tag.clone(), bits64(1, 1));
+        }
     }
 }
 
@@ -807,6 +821,371 @@ fn local_and_remote_arms_deliver_fresh_symbols_and_ordered_events() {
 #[derive(Clone)]
 pub(super) struct CountingDevice(pub(super) Arc<AtomicUsize>);
 
+#[derive(Clone)]
+struct SymbolicWriteDevice;
+
+impl crate::memory::CustomRegion<B64> for SymbolicWriteDevice {
+    fn read(&self, _: Val<B64>, _: u64, _: u32, _: &mut Solver<B64>, _: bool) -> Result<Val<B64>, ExecError> {
+        unreachable!("此夹具只检查设备写入")
+    }
+
+    fn write(
+        &mut self,
+        request: crate::memory::WriteRequest<B64>,
+        address: u64,
+        solver: &mut Solver<B64>,
+    ) -> Result<Val<B64>, crate::memory::MemoryWriteError> {
+        let value = solver.declare_const(smtlib::Ty::Bool, info());
+        solver.add_event(Event::WriteMem {
+            value,
+            write_kind: request.kind,
+            address: Val::Bits(B64::new(address, 64)),
+            data: request.data.unwrap_or_else(|| Val::Bits(B64::zero_width())),
+            bytes: request.bytes,
+            tag_value: request.tag,
+            opts: request.opts,
+            region: "symbolic device",
+        });
+        Ok(Val::Symbolic(value))
+    }
+
+    fn initial_value(&self, _: u64, _: u32) -> Option<B64> {
+        None
+    }
+    fn region_name(&self) -> &'static str {
+        "symbolic device"
+    }
+    fn clone_dyn(&self) -> Box<dyn Send + Sync + crate::memory::CustomRegion<B64>> {
+        Box::new(self.clone())
+    }
+}
+
+#[test]
+fn region_symbolic_device_joins_and_rolls_back() {
+    memory_join_and_rollback(false);
+}
+
+#[test]
+fn region_symbolic_tags_join_and_roll_back() {
+    memory_join_and_rollback(true);
+}
+
+#[test]
+fn 顺序内存的独占写同时提交数据与标签() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    for no_smt in [false, true] {
+        let mut config = Config::new();
+        config.solver_options.no_smt = no_smt;
+        let ctx = Context::new(config);
+        let mut solver = Solver::<B64>::new(&ctx);
+        let mut memory = crate::memory::Memory::new();
+        crate::memory::install_seq_memory(&mut memory, 64, &mut solver, false);
+        let address = Val::Bits(B64::new(BASE, 64));
+        memory
+            .write(
+                Val::Unit,
+                address.clone(),
+                Val::Bits(B64::new(0x37, 8)),
+                &mut solver,
+                Some(Val::Bits(B64::new(1, 1))),
+                WriteOpts::default(),
+            )
+            .unwrap();
+        let Val::Symbolic(commit) = memory
+            .write(
+                Val::Unit,
+                address.clone(),
+                Val::Bits(B64::new(0x42, 8)),
+                &mut solver,
+                Some(Val::Bits(B64::new(0, 1))),
+                WriteOpts::exclusive(),
+            )
+            .unwrap()
+        else {
+            panic!("独占写须返回符号提交条件")
+        };
+        let Val::Struct(pair) =
+            memory.read(Val::Unit, address, Val::I128(1), &mut solver, true, ReadOpts::default()).unwrap()
+        else {
+            panic!("带标签读须交付数据与标签")
+        };
+        let ctx = Context::new(Config::new());
+        let point = checkpoint(&mut solver);
+        for (committed, data, tag) in [(false, 0x37, 1), (true, 0x42, 0)] {
+            let mut verify = Solver::from_checkpoint(&ctx, point.clone());
+            assert_direction(&mut verify, commit, committed);
+            assert_equivalent(&mut verify, smt_value(&pair[&BV_BIT_LEFT], info()).unwrap(), bits64(data, 8));
+            assert_equivalent(&mut verify, smt_value(&pair[&BV_BIT_RIGHT], info()).unwrap(), bits64(tag, 1));
+        }
+    }
+}
+
+fn memory_join_and_rollback(tags: bool) {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    for no_smt in [false, true] {
+        for rollback in [false, true] {
+            let mut config = Config::new();
+            config.solver_options.no_smt = no_smt;
+            let ctx = Context::new(config);
+            let mut solver = Solver::<B64>::new(&ctx);
+            let cond = solver.declare_const(smtlib::Ty::Bool, info());
+            let [input, dst, address_id] = [2940, 2941, 2943].map(test_name);
+            let address = Exp::Bits(B64::new(BASE, 64));
+            let (left, right) = if tags {
+                (
+                    Instr::PrimopVariadic(
+                        Loc::Id(dst),
+                        primop::variadic_primops()["platform_write_tag"],
+                        vec![Exp::Unit, address, Exp::Bits(B64::new(0, 1))],
+                        info(),
+                    ),
+                    tagged_store(dst, 0x42),
+                )
+            } else {
+                (
+                    store(dst, Exp::Id(address_id), 1, 0x41),
+                    exclusive_store("platform_write_mem_exclusive", dst, BASE, Exp::Bits(B64::new(0x42, 8))),
+                )
+            };
+            let mut frame = make_frame(vec![
+                Instr::Jump(Exp::Id(input), 4, info()),
+                left,
+                if tags { read_byte_and_tag(RETURN) } else { Instr::Copy(Loc::Id(RETURN), Exp::Id(dst), info()) },
+                Instr::Goto(7),
+                right,
+                if tags { read_byte_and_tag(RETURN) } else { Instr::Copy(Loc::Id(RETURN), Exp::Id(dst), info()) },
+                if rollback { store(dst, Exp::Bits(B64::new(BASE + 8, 64)), 1, 0x43) } else { Instr::Goto(7) },
+                Instr::End,
+            ]);
+            let device_address = solver.define_bitvector(bits64(BASE, 64), info());
+            frame.vars_mut().extend([
+                (input, UVal::Init(Val::Symbolic(cond))),
+                (dst, UVal::Init(Val::Bool(false))),
+                (address_id, UVal::Init(Val::Symbolic(device_address))),
+                (RETURN, UVal::Init(Val::Unit)),
+            ]);
+            if tags {
+                crate::memory::install_seq_memory(frame.memory_mut(), 64, &mut solver, false);
+                frame
+                    .memory_mut()
+                    .write(
+                        Val::Unit,
+                        Val::Bits(B64::new(BASE, 64)),
+                        Val::Bits(B64::new(0x37, 8)),
+                        &mut solver,
+                        Some(Val::Bits(B64::new(1, 1))),
+                        WriteOpts::default(),
+                    )
+                    .unwrap();
+            } else {
+                frame
+                    .memory_mut()
+                    .add_region(crate::memory::Region::Custom(BASE..BASE + 1, Box::new(SymbolicWriteDevice)));
+                assert_eq!(frame.memory().ram_version(), None);
+            }
+            let attempts = Arc::new(AtomicUsize::new(0));
+            if rollback {
+                frame.memory_mut().add_region(crate::memory::Region::Custom(
+                    BASE + 8..BASE + 9,
+                    Box::new(CountingDevice(attempts.clone())),
+                ));
+            }
+            let mut state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+            state.speculation_stats = speculation::SpeculationStats::new(true);
+            try_write_fixture(cond, 4, rollback, &mut frame, &state, &empty_shared_state(), &mut solver);
+            assert_eq!(attempts.load(Ordering::Relaxed), 0);
+            let pair = tags.then(|| {
+                let Val::Struct(pair) = frame
+                    .memory()
+                    .read(
+                        Val::Unit,
+                        Val::Bits(B64::new(BASE, 64)),
+                        Val::I128(1),
+                        &mut solver,
+                        true,
+                        ReadOpts::default(),
+                    )
+                    .unwrap()
+                else {
+                    panic!("带标签读必须返回数据与标签")
+                };
+                pair
+            });
+            let ctx = Context::new(Config::new());
+            let point = checkpoint(&mut solver);
+            for direction in [false, true] {
+                let mut verify = Solver::from_checkpoint(&ctx, point.clone());
+                assert_direction(&mut verify, cond, direction);
+                if let Some(pair) = &pair {
+                    let byte = bits64(if direction && !rollback { 0x42 } else { 0x37 }, 8);
+                    let tag = bits64(u64::from(direction || rollback), 1);
+                    assert_equivalent(&mut verify, smt_value(&pair[&BV_BIT_LEFT], info()).unwrap(), byte.clone());
+                    assert_equivalent(&mut verify, smt_value(&pair[&BV_BIT_RIGHT], info()).unwrap(), tag.clone());
+                    if !rollback {
+                        let UVal::Init(Val::Struct(arm_read)) = &frame.vars()[&RETURN] else {
+                            panic!("区域须交付本臂的标签读");
+                        };
+                        assert_equivalent(&mut verify, smt_value(&arm_read[&BV_BIT_LEFT], info()).unwrap(), byte);
+                        assert_equivalent(&mut verify, smt_value(&arm_read[&BV_BIT_RIGHT], info()).unwrap(), tag);
+                    }
+                } else {
+                    let (expected, committed): (&[_], _) = match (rollback, direction) {
+                        (true, _) => (&[], None),
+                        (false, false) => (&[(Access::Write, BASE, 1, 0x41)], None),
+                        (false, true) => {
+                            let UVal::Init(result) = &frame.vars()[&RETURN] else {
+                                panic!("区域须交付写返回值")
+                            };
+                            (&[(Access::Exclusive, BASE, 1, 0x42)], Some(smt_value(result, info()).unwrap()))
+                        }
+                    };
+                    assert_memory_events(&mut verify, point.trace().as_ref().unwrap(), expected, committed.as_ref());
+                }
+            }
+        }
+    }
+}
+
+fn try_write_fixture<'ir>(
+    cond: Sym,
+    target: usize,
+    rollback: bool,
+    frame: &mut LocalFrame<'ir, B64>,
+    state: &TaskState<B64>,
+    shared: &SharedState<'ir, B64>,
+    solver: &mut Solver<B64>,
+) {
+    let queue = Worker::new_lifo();
+    let result = region_merge::try_region(
+        cond,
+        target,
+        0,
+        TaskId::fresh(),
+        &mut Fraction::one(),
+        PathTimeout::unlimited(),
+        None,
+        &SingleForkSink { queue: &queue },
+        frame,
+        state,
+        shared,
+        solver,
+        info(),
+    )
+    .unwrap();
+    if rollback {
+        assert!(matches!(result, region_merge::RegionResult::Rejected));
+        assert_eq!(state.speculation_stats().reject_json()["reason_counts"]["SpeculativeRejectReason::HostIo"], 1);
+    } else {
+        assert!(matches!(result, region_merge::RegionResult::Merged));
+    }
+    assert!(queue.is_empty());
+    assert_eq!(solver.transaction_depth(), 0);
+}
+
+fn assert_direction(solver: &mut Solver<B64>, cond: Sym, direction: bool) {
+    solver.assert(if direction { Formula::Var(cond) } else { Formula::Not(Box::new(Formula::Var(cond))) });
+    assert_eq!(solver.check_sat(info()), SmtResult::Sat);
+}
+
+#[test]
+fn region_toml_reset_joins_and_rolls_back() {
+    crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
+    let (mut shared, regs, _) = shared_state_and_bindings_from_ir("register zfixed : %bool\nregister zfresh : %bool");
+    let fixed = shared.symtab.lookup("zfixed");
+    let fresh = shared.symtab.lookup("zfresh");
+    shared.reset_registers = crate::config::toml_reset_registers(
+        &toml::from_str("fixed = true\nfresh = 'undefined : %bool'").unwrap(),
+        &shared.symtab,
+        &shared.type_info,
+    )
+    .unwrap();
+    for no_smt in [false, true] {
+        for rollback in [false, true] {
+            let mut config = Config::new();
+            config.solver_options.no_smt = no_smt;
+            let ctx = Context::new(config);
+            let mut solver = Solver::<B64>::new(&ctx);
+            let cond = solver.declare_const(smtlib::Ty::Bool, info());
+            let input = test_name(2942);
+            let mut frame = make_frame(vec![
+                Instr::Jump(Exp::Id(input), 2, info()),
+                Instr::Goto(3),
+                Instr::Call(Loc::Id(RETURN), false, RESET_REGISTERS, vec![], info()),
+                Instr::End,
+            ]);
+            frame.vars_mut().extend([(input, UVal::Init(Val::Symbolic(cond))), (RETURN, UVal::Init(Val::Unit))]);
+            frame.add_regs(&regs);
+            for reg in [fixed, fresh] {
+                frame.regs_mut().assign(reg, Val::Bool(false), &shared);
+            }
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let mut state = TaskState::new().with_execution_limits(ExecutionLimits::default().with_path_merging(true));
+            if rollback {
+                let attempts = attempts.clone();
+                let reset: crate::ir::Reset<B64> = Arc::new(move |_, _, _| {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    Ok(Val::Bool(true))
+                });
+                state = state.with_reset_registers(HashMap::from([(Loc::Id(fresh), reset)]));
+            }
+            state.speculation_stats = speculation::SpeculationStats::new(true);
+            try_write_fixture(cond, 2, rollback, &mut frame, &state, &shared, &mut solver);
+            assert_eq!(attempts.load(Ordering::Relaxed), 0);
+            let ctx = Context::new(Config::new());
+            let point = checkpoint(&mut solver);
+            for direction in [false, true] {
+                let mut verify = Solver::from_checkpoint(&ctx, point.clone());
+                assert_direction(&mut verify, cond, direction);
+                let trace = point.trace().as_ref().unwrap();
+                let events: Vec<_> = trace
+                    .events_with_guards_rev()
+                    .filter_map(|(event, guard)| {
+                        let Event::AssumeReg(reg, _, value) = event else { return None };
+                        if guard.is_some_and(|guard| verify.check_sat_with(guard, info()) == SmtResult::Unsat) {
+                            return None;
+                        }
+                        Some((*reg, value.clone()))
+                    })
+                    .collect();
+                let mut read = |reg| {
+                    get_loc_and_initialize(
+                        &Loc::Id(reg),
+                        cost::make_mut(&mut frame.local_state),
+                        &shared,
+                        &mut verify,
+                        &mut Vec::new(),
+                        info(),
+                        false,
+                    )
+                    .unwrap()
+                };
+                let fixed_value = read(fixed);
+                let fresh_value = read(fresh);
+                assert_equivalent(
+                    &mut verify,
+                    smt_value(&fixed_value, info()).unwrap(),
+                    Formula::Bool(direction && !rollback),
+                );
+                if direction && !rollback {
+                    let [(reg, Val::Symbolic(symbol)), (constant, Val::Bool(true))] = events.as_slice() else {
+                        panic!("缺少精确的重置事件：{events:?}")
+                    };
+                    assert_eq!((*reg, *constant), (fresh, fixed));
+                    assert_equivalent(&mut verify, smt_value(&fresh_value, info()).unwrap(), Formula::Var(*symbol));
+                    assert_eq!(verify.check_sat_with(&Formula::Var(*symbol), info()), SmtResult::Sat);
+                    assert_eq!(
+                        verify.check_sat_with(&Formula::Not(Box::new(Formula::Var(*symbol))), info()),
+                        SmtResult::Sat
+                    );
+                } else {
+                    assert!(events.is_empty());
+                    assert_equivalent(&mut verify, smt_value(&fresh_value, info()).unwrap(), Formula::Bool(false));
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn effects155_empty_tagged_data_dispatches_to_device() {
     crate::smt::configure_tastic(crate::smt::Tactic::Qfaufbv);
@@ -836,18 +1215,19 @@ fn effects155_empty_tagged_data_dispatches_to_device() {
         primitives["platform_write_memt"](data_args.clone(), &mut solver, &mut speculative, info()),
         Err(ExecError::SpeculativeReject { reason: SpeculativeRejectReason::HostIo, .. })
     ));
+    let tag_args = vec![Val::Unit, address, tag];
+    assert!(matches!(
+        primitives["platform_write_tag"](tag_args.clone(), &mut solver, &mut speculative, info()),
+        Err(ExecError::SpeculativeReject { reason: SpeculativeRejectReason::HostIo, .. })
+    ));
     assert_eq!(writes.load(Ordering::Relaxed), 0);
     assert_eq!(
         primitives["platform_write_memt"](data_args, &mut solver, &mut frame, info()).unwrap(),
         Val::Bool(false)
     );
-    assert!(matches!(
-        primitives["platform_write_tag"](vec![Val::Unit, address, tag], &mut solver, &mut frame, info()).unwrap(),
-        Val::Symbolic(_)
-    ));
-    assert_eq!(writes.load(Ordering::Relaxed), 1);
-    let writes: Vec<_> = solver.trace().events_with_guards_rev().filter(|(event, _)| event.is_memory_write()).collect();
-    assert!(matches!(writes.as_slice(), [(Event::WriteMem { bytes: 0, tag_value: Some(_), .. }, None)]));
+    assert_eq!(primitives["platform_write_tag"](tag_args, &mut solver, &mut frame, info()).unwrap(), Val::Bool(false));
+    assert_eq!(writes.load(Ordering::Relaxed), 2);
+    assert!(solver.trace().events_with_guards_rev().all(|(event, _)| !event.is_memory_write()));
 }
 
 #[test]
@@ -929,12 +1309,11 @@ impl crate::memory::CustomRegion<B64> for CountingDevice {
 
     fn write(
         &mut self,
-        _: Val<B64>,
+        request: crate::memory::WriteRequest<B64>,
         _: u64,
-        _: Val<B64>,
         _: &mut Solver<B64>,
-        _: Option<Val<B64>>,
-    ) -> Result<Val<B64>, ExecError> {
+    ) -> Result<Val<B64>, crate::memory::MemoryWriteError> {
+        request.require_host_io()?;
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(Val::Bool(false))
     }
