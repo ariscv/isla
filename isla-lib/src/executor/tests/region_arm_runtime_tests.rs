@@ -400,6 +400,88 @@ fn wait_for_arm_claim() -> impl Fn(&str) {
 }
 
 #[test]
+fn arm_queue_helper_runs_most_recent_arm_first() {
+    let ctx = Context::new(Config::new());
+    let state = TaskState::new();
+    let mut solver = Solver::new(&ctx);
+    let frame = make_frame(vec![Instr::End]);
+    let entry = checkpoint(&mut solver);
+    let queue = region_arm::ArmQueue::new();
+    for pc in [1, 2, 3] {
+        queue.enqueue(queued_test_arm(&frame, &entry, pc));
+    }
+    let waiting = region_arm::ArmCell::new();
+    assert!(waiting.try_claim());
+    let mut order = Vec::new();
+    queue.help_until(
+        &waiting,
+        |work| {
+            order.push(work.job.pc);
+            if order.len() == 3 {
+                waiting.deliver(Ok(None));
+            }
+        },
+        &state,
+    );
+    assert_eq!(order, [3, 2, 1]);
+}
+
+#[test]
+fn worker_queue_prioritizes_pending_arms_when_all_workers_are_busy() {
+    let ctx = Context::new(Config::new());
+    let state = TaskState::new();
+    let mut solver = Solver::new(&ctx);
+    let frame = make_frame(vec![Instr::End]);
+    let entry = checkpoint(&mut solver);
+    let queue = WorkerQueue::new(1);
+    let arms = Arc::new(region_arm::ArmQueue::new());
+    for id in [0, 1, 2] {
+        queue.push(WorkerJob::Task(frame.task_with_checkpoint(TaskId::from_usize(id), &state, entry.clone())));
+    }
+    for pc in [3, 4] {
+        queue.push(WorkerJob::Arm(WorkerArm {
+            work: queued_test_arm(&frame, &entry, pc),
+            state: &state,
+            stop: None,
+            queue: Arc::clone(&arms),
+        }));
+    }
+    let order: Vec<_> = (0..5)
+        .map(|_| match queue.take(0, false).unwrap() {
+            WorkerJob::Task(task) => task.id.as_usize(),
+            WorkerJob::Arm(arm) => arm.work.job.pc,
+        })
+        .collect();
+    assert_eq!(order, [0, 3, 4, 1, 2]);
+    queue.close();
+}
+
+fn queued_test_arm<'ir>(
+    frame: &LocalFrame<'ir, B64>,
+    entry: &Checkpoint<B64>,
+    pc: usize,
+) -> region_arm::QueuedArm<'ir, B64> {
+    region_arm::QueuedArm {
+        job: region_arm::ArmJob {
+            slice: None,
+            cost: None,
+            checkpoint: entry.clone(),
+            options: (Default::default(), false),
+            base: frame.clone(),
+            pc,
+            guard: smtlib::Exp::Bool(true),
+            task: TaskId::fresh(),
+            fraction: Fraction::one(),
+            timeout: PathTimeout::unlimited(),
+            info: info(),
+        },
+        cell: Arc::new(region_arm::ArmCell::new()),
+        failure: ExecError::Type("测试区域臂".into(), info()),
+        parent_attempt: None,
+    }
+}
+
+#[test]
 fn effects155_visible_read_order_in_local_and_remote_continuation() {
     use smtlib::Exp::{Bool, Eq, Not, Var};
 

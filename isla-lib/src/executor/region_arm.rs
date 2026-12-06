@@ -117,7 +117,8 @@ impl<'ir, B: BV> ArmQueue<'ir, B> {
     ) {
         let mut queue = self.inner.lock().unwrap();
         while cell.state() == ArmJobState::Claimed {
-            if let Some(work) = queue.1.pop_front() {
+            // 优先协助最新入队的子臂，让等待它的上层臂尽早恢复。
+            if let Some(work) = queue.1.pop_back() {
                 drop(queue);
                 execute(work);
                 queue = self.inner.lock().unwrap();

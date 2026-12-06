@@ -29,7 +29,8 @@ struct WorkerPlace<'ir, 'task, B: BV> {
 
 struct WorkerSlots<'ir, 'task, B: BV> {
     closed: bool,
-    pending: VecDeque<WorkerJob<'ir, 'task, B>>,
+    pending_arms: VecDeque<WorkerJob<'ir, 'task, B>>,
+    pending_tasks: VecDeque<WorkerJob<'ir, 'task, B>>,
     places: Vec<WorkerPlace<'ir, 'task, B>>,
 }
 
@@ -44,7 +45,8 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
         Self {
             inner: Mutex::new(WorkerSlots {
                 closed: false,
-                pending: VecDeque::new(),
+                pending_arms: VecDeque::new(),
+                pending_tasks: VecDeque::new(),
                 places: (0..count).map(|_| WorkerPlace { idle: true, affinity: None, assigned: None }).collect(),
             }),
             ready: (0..count).map(|_| Condvar::new()).collect(),
@@ -78,7 +80,10 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
             worker.idle = false;
             self.ready[index].notify_one();
         } else {
-            state.pending.push_back(job);
+            match job {
+                WorkerJob::Arm(_) => state.pending_arms.push_back(job),
+                WorkerJob::Task(_) => state.pending_tasks.push_back(job),
+            }
         }
     }
 
@@ -90,10 +95,13 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
         worker.idle = true;
     }
 
-    fn take(&self, tid: usize, cached: bool) -> Option<WorkerJob<'ir, 'task, B>> {
+    pub(super) fn take(&self, tid: usize, cached: bool) -> Option<WorkerJob<'ir, 'task, B>> {
         let ready = &self.ready[tid];
         let no_work = |state: &mut WorkerSlots<'ir, 'task, B>| {
-            !state.closed && state.pending.is_empty() && state.places[tid].assigned.is_none()
+            !state.closed
+                && state.pending_arms.is_empty()
+                && state.pending_tasks.is_empty()
+                && state.places[tid].assigned.is_none()
         };
         let state = self.inner.lock().unwrap();
         let mut state = if cached {
@@ -108,32 +116,22 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
         };
         let worker = &mut state.places[tid];
         let assigned = worker.assigned.take();
-        let affinity = worker.affinity.take();
+        worker.affinity = None;
         worker.idle = false;
         if let Some(job) = assigned {
             return Some(job);
         }
-        if let Some((task, checkpoint)) = affinity {
-            let best = state
-                .pending
-                .iter()
-                .enumerate()
-                .filter_map(|(index, job)| {
-                    let WorkerJob::Arm(arm) = job else { return None };
-                    (arm.work.job.task == task)
-                        .then(|| (checkpoint.shared_arm_depth(&arm.work.job.checkpoint), std::cmp::Reverse(index)))
-                })
-                .max();
-            if let Some((_, std::cmp::Reverse(index))) = best {
-                return state.pending.remove(index);
-            }
-        }
-        state.pending.pop_front()
+        // 先推进可能阻塞区域汇合的臂，同类待办按入队顺序领取。
+        state.pending_arms.pop_front().or_else(|| state.pending_tasks.pop_front())
     }
 
     pub(super) fn close(&self) {
         let mut state = self.inner.lock().unwrap();
-        assert!(state.pending.is_empty() && state.places.iter().all(|worker| worker.assigned.is_none()));
+        assert!(
+            state.pending_arms.is_empty()
+                && state.pending_tasks.is_empty()
+                && state.places.iter().all(|worker| worker.assigned.is_none())
+        );
         state.closed = true;
         for ready in &self.ready {
             ready.notify_all();
