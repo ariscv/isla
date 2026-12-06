@@ -623,7 +623,10 @@ impl<B: BV> Checkpoint<B> {
             let mut num = original.num;
             for segment in suffix.iter().rev() {
                 // 已封存的段只复制链接，事件、守卫和投影继续共享。
-                trace = Arc::new(Some(Trace { checkpoints: num, tail: trace, ..(*segment).clone() }));
+                let mut segment = (*segment).clone();
+                segment.checkpoints = num;
+                segment.tail = trace;
+                trace = Arc::new(Some(segment));
                 num += 1;
             }
             Checkpoint { num, next_var: self.next_var, trace, cycles: self.cycles }
@@ -1051,6 +1054,20 @@ pub struct Trace<B> {
     head_prefix: Option<Arc<TraceHead<B>>>,
     projected: Option<Arc<error_snapshot::Segment<B>>>,
     tail: Arc<Option<Trace<B>>>,
+}
+
+impl<B> Drop for Trace<B> {
+    fn drop(&mut self) {
+        if self.tail.is_none() {
+            return;
+        }
+        // 同一轮释放共用一个空尾。共享节点由最后释放引用的一方接着拆除。
+        let empty_tail = Arc::new(None);
+        let mut tail = mem::replace(&mut self.tail, empty_tail.clone());
+        while let Some(Some(mut segment)) = Arc::into_inner(tail) {
+            tail = mem::replace(&mut segment.tail, empty_tail.clone());
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -6319,17 +6336,54 @@ mod tests {
                 chains.extend([Arc::as_ptr(&restored.trace), Arc::as_ptr(&first.tail)]);
 
                 // 与原接法逐项比较。事件和守卫走消费者使用的有序迭代器。
-                let mut old_first =
-                    Trace { checkpoints: original.num, tail: original.trace.clone(), ..source_first.clone() };
+                let mut old_first = source_first.clone();
+                old_first.checkpoints = original.num;
+                old_first.tail = original.trace.clone();
                 Arc::make_mut(old_first.sealed_head.as_mut().unwrap());
-                let mut old =
-                    Trace { checkpoints: original.num + 1, tail: Arc::new(Some(old_first)), ..source.clone() };
+                let mut old = source.clone();
+                old.checkpoints = original.num + 1;
+                old.tail = Arc::new(Some(old_first));
                 Arc::make_mut(old.sealed_head.as_mut().unwrap());
                 for ((actual, actual_guard), (expected, expected_guard)) in
                     first.events_with_guards_rev().zip(old.events_with_guards_rev())
                 {
                     assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
                     assert_eq!(actual_guard, expected_guard);
+                }
+                if length == 4 {
+                    let flag = Sym::from_u32(0);
+                    let encoding = Sym::from_u32(1);
+                    let result = Sym::from_u32(2);
+                    let attrs = DefAttrs::default();
+                    let expected: [(Event<B64>, Option<Exp<Sym>>); 8] = [
+                        (Event::Cycle, None),
+                        (Event::Cycle, None),
+                        (
+                            Event::Instr(Val::Vector(vec![Val::I64(1), Val::Symbolic(result)])),
+                            Some(And(Box::new(Var(flag)), Box::new(Bool(true)))),
+                        ),
+                        (
+                            Event::Instr(Val::Vector(vec![Val::I64(0), Val::Symbolic(result)])),
+                            Some(And(Box::new(Var(flag)), Box::new(Bool(false)))),
+                        ),
+                        (
+                            Event::Smt(
+                                Def::DefineConst(result, bits64(42, 8)),
+                                DefAttrs::uninteresting().sail_bitvector(),
+                                loc,
+                            ),
+                            None,
+                        ),
+                        (Event::Smt(Def::DefineConst(encoding, bits64(index as u64, 8)), attrs, loc), None),
+                        (Event::Smt(Def::Assert(Var(flag)), attrs, loc), None),
+                        (Event::Smt(Def::DeclareConst(flag, Ty::Bool), attrs, loc), None),
+                    ];
+                    let actual: Vec<_> = first.events_with_guards_rev().collect();
+                    assert_eq!(actual.len(), expected.len());
+                    for ((event, guard), (expected_event, expected_guard)) in actual.into_iter().zip(&expected) {
+                        assert_eq!(format!("{event:?}"), format!("{expected_event:?}"));
+                        assert_eq!(guard, expected_guard.as_ref());
+                    }
                 }
                 let mut expected_counts = if index % 2 == 0 { vec![2, 1] } else { vec![2, 1, 0] };
                 expected_counts.extend([length, 1]);
@@ -6363,6 +6417,43 @@ mod tests {
             assert_eq!(events.len(), event_count, "各编码必须共用一份后缀事件");
             assert_eq!(guards.len(), guard_count, "各编码必须共用一份守卫");
         }
+    }
+
+    #[test]
+    fn shared_suffix_drops_deep_restored_checkpoints_on_a_small_stack() {
+        const DEPTH: usize = 16_384;
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut trace = Trace::<B64>::new();
+                for _ in 1..DEPTH {
+                    trace.checkpoint(0);
+                }
+                let original = trace.checkpoint(0);
+                for _ in 1..DEPTH {
+                    trace.checkpoint(0);
+                }
+                let candidate = trace.checkpoint(0);
+                let originals = [original.clone(), original.clone(), original.clone()];
+                let restored: Vec<_> = candidate.append_suffix_to(&original, &originals).collect();
+                assert_eq!(restored.len(), 3);
+                assert!(restored.iter().all(|point| point.num == 2 * DEPTH));
+                let ancestor = Arc::downgrade(&original.trace);
+                drop(originals);
+                drop(original);
+                drop(trace);
+                let mut restored = restored.into_iter();
+                drop(restored.next().unwrap());
+                assert_eq!(ancestor.strong_count(), 3);
+                drop(candidate);
+                drop(restored.next().unwrap());
+                assert_eq!(ancestor.strong_count(), 1);
+                drop(restored.next().unwrap());
+                assert_eq!(ancestor.strong_count(), 0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

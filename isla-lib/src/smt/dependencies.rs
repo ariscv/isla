@@ -190,12 +190,12 @@ mod tests {
         let unused = source.define_const(Exp::Not(Box::new(Exp::Var(input))), info);
         let events = &source.transaction_events;
         let projected = error_snapshot::SnapshotBlocks::default().project(events, &[true, true]);
-        let point = Checkpoint {
-            num: entry.num + 1,
-            next_var: source.next_var,
-            trace: Arc::new(Some(Trace { checkpoints: entry.num, projected, tail: entry.trace, ..Trace::new() })),
-            cycles: 0,
-        };
+        let mut trace = Trace::new();
+        trace.checkpoints = entry.num;
+        trace.projected = projected;
+        trace.tail = entry.trace;
+        let point =
+            Checkpoint { num: entry.num + 1, next_var: source.next_var, trace: Arc::new(Some(trace)), cycles: 0 };
         let (slice, [body, _], omitted) = point.obligation_slice(&Exp::Var(target), 0);
         assert_eq!(omitted, 0);
         assert_eq!(body, 1, "出口片应只保留依赖的定义");
