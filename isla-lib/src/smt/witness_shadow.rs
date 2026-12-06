@@ -256,6 +256,149 @@ mod tests {
     use super::*;
     use crate::bitvector::b64::B64;
 
+    fn long_seed_premise<'ctx>(word: &Ast<'ctx>, expected: u64) -> Ast<'ctx> {
+        let one = Ast::mk_bv_u64(word.ctx, 8, 1);
+        let sum = (0..20).fold(word.clone(), |sum, _| sum.mk_bvadd(&one));
+        sum.mk_eq(&Ast::mk_bv_u64(word.ctx, 8, expected + 20))
+    }
+
+    #[test]
+    fn short_control_seed_recovers_original_declarations_and_completes_missing_input() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let flag = solver.declare_const(Ty::Bool, info);
+        let guard = solver.translate_exp(&Exp::Var(flag));
+        let same_name = unsafe {
+            let z3 = ctx.z3_ctx;
+            let text = CStr::from_ptr(Z3_ast_to_string(z3, guard.z3_ast)).to_owned();
+            let symbol = Z3_mk_string_symbol(z3, text.as_ptr());
+            let other = owned_ast(&ctx, Z3_mk_const(z3, symbol, Z3_mk_bool_sort(z3)));
+            assert_eq!(CStr::from_ptr(Z3_ast_to_string(z3, other.z3_ast)), text.as_c_str());
+            assert_ne!(guard.z3_ast, other.z3_ast);
+            other
+        };
+        let replacement = solver.declare_const(Ty::Bool, info);
+        solver.add(Def::DefineConst(flag, Exp::Var(replacement)));
+        let replacement = solver.translate_exp(&Exp::Var(replacement));
+        assert_eq!(solver.translate_exp(&Exp::Var(flag)).z3_ast, replacement.z3_ast);
+
+        let word = solver.declare_const(Ty::BitVec(8), info);
+        let word = solver.translate_exp(&Exp::Var(word));
+        let word_value = Ast::mk_bv_u64(&ctx, 8, 0xa5);
+        let enum_binding = |solver: &mut Solver<'_, B64>, name, member| {
+            let enum_id = solver.get_enum(Name::from_u32(name), 2);
+            let symbol = solver.declare_const(Ty::Enum(enum_id), info);
+            (Exp::Var(symbol), Exp::Enum(EnumMember { enum_id, member }))
+        };
+        let (enum_a, value_a) = enum_binding(&mut solver, 610, 1);
+        let (enum_b, value_b) = enum_binding(&mut solver, 611, 0);
+        let enum_a = solver.translate_exp(&enum_a);
+        let enum_b = solver.translate_exp(&enum_b);
+        let value_a = solver.translate_exp(&value_a);
+        let value_b = solver.translate_exp(&value_b);
+        let missing = solver.declare_const(Ty::BitVec(8), info);
+        let missing = solver.translate_exp(&Exp::Var(missing));
+        let yes = Ast::mk_bool(&ctx, true);
+        let no = Ast::mk_bool(&ctx, false);
+        let reduced = same_name
+            .mk_not()
+            .mk_and(&word.mk_eq(&word_value))
+            .mk_and(&enum_a.mk_eq(&value_a))
+            .mk_and(&enum_b.mk_eq(&value_b))
+            .mk_and(&long_seed_premise(&missing, 7));
+        let before = test_query_count();
+        let inputs = solver.short_control_seed(&guard, &reduced, 250, "test", info).unwrap().unwrap();
+        assert_eq!(test_query_count() - before, 1);
+        let bindings: HashMap<_, _> = inputs.iter().map(|(input, value)| (input.z3_ast, value.z3_ast)).collect();
+        assert_eq!(
+            bindings,
+            HashMap::from([
+                (guard.z3_ast, yes.z3_ast),
+                (same_name.z3_ast, no.z3_ast),
+                (word.z3_ast, word_value.z3_ast),
+                (enum_a.z3_ast, value_a.z3_ast),
+                (enum_b.z3_ast, value_b.z3_ast),
+            ])
+        );
+        let original = guard.mk_and(&reduced);
+        let (focus, inputs) = compatible_bindings(&original, inputs).unwrap();
+        assert_eq!(inputs.len(), 5);
+        assert_eq!(solver.check_field_witness(&inputs, &focus, &original, 1_000, "test", info), Some(Sat));
+        assert_eq!(test_query_count() - before, 2);
+        let model = solver.stashed_model.unwrap();
+        unsafe {
+            assert_eq!(evaluate_bool(&ctx, model, original.z3_ast, false), Some(true));
+            let expected = missing.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 7));
+            assert_eq!(evaluate_bool(&ctx, model, expected.z3_ast, false), Some(true));
+        }
+    }
+
+    #[test]
+    fn short_control_witness_rejects_conflicts_and_checks_original_polarity() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let guard = solver.declare_const(Ty::Bool, info);
+        let guard = solver.translate_exp(&Exp::Var(guard));
+        let word = solver.declare_const(Ty::BitVec(8), info);
+        let word = solver.translate_exp(&Exp::Var(word));
+        let short = word.mk_eq(&Ast::mk_bv_u64(&ctx, 8, 9));
+        let conflicting = short.mk_and(&long_seed_premise(&word, 7));
+        let before = test_query_count();
+        assert_eq!(
+            solver.short_control_witness(
+                &guard,
+                &conflicting,
+                &conflicting,
+                (250, 1_000),
+                ("seed", "completion"),
+                info
+            ),
+            None
+        );
+        assert_eq!(test_query_count() - before, 1);
+        assert!(solver.stashed_model.is_none());
+
+        let missing = solver.declare_const(Ty::BitVec(8), info);
+        let missing = solver.translate_exp(&Exp::Var(missing));
+        let reduced = short.mk_and(&long_seed_premise(&missing, 7));
+        let opposite = guard.mk_not().mk_and(&reduced);
+        let before = test_query_count();
+        assert_eq!(
+            solver.short_control_witness(&guard, &reduced, &opposite, (250, 1_000), ("seed", "completion"), info),
+            None
+        );
+        assert_eq!(test_query_count() - before, 2);
+        assert!(solver.stashed_model.is_none());
+    }
+
+    #[test]
+    fn short_control_seed_skips_array_interpretations() {
+        configure_tastic(Tactic::Qfaufbv);
+        let ctx = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&ctx);
+        let info = SourceLoc::unknown();
+        let flag = solver.declare_const(Ty::Bool, info);
+        let guard = solver.translate_exp(&Exp::Var(flag));
+        let array = solver.declare_const(Ty::Array(Box::new(Ty::Bool), Box::new(Ty::Bool)), info);
+        let array = solver.translate_exp(&Exp::Var(array));
+        let word = solver.declare_const(Ty::BitVec(8), info);
+        let word = solver.translate_exp(&Exp::Var(word));
+        let short = unsafe {
+            let z3 = ctx.z3_ctx;
+            let key = Ast::mk_bool(&ctx, true);
+            owned_ast(&ctx, Z3_mk_select(z3, array.z3_ast, key.z3_ast))
+        };
+        let reduced = short.mk_and(&long_seed_premise(&word, 7));
+        let before = test_query_count();
+        assert!(solver.short_control_seed(&guard, &reduced, 250, "test", info).unwrap().is_none());
+        assert_eq!(test_query_count() - before, 1);
+        assert!(solver.stashed_model.is_none());
+    }
+
     #[test]
     fn depth0_second_branch_uses_pool_without_native_check() {
         configure_tastic(Tactic::Qfaufbv);
@@ -983,11 +1126,22 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         // 遍历合取用栈，反转后先提交守卫，再按原顺序提交这些前提。
         small.push(guard.z3_ast);
         small.reverse();
-        let query = self.query_from_assertions(&small);
+        let isolated = Context::new(Config::new());
+        let source = self.ctx.z3_ctx;
+        let z3 = isolated.z3_ctx;
+        let query = unsafe {
+            // 一次翻译保留各断言共享的节点，再逐条断言以保持原顺序。
+            let count = small.len().try_into().expect("短前提过多");
+            let conjunction = owned_ast(self.ctx, Z3_mk_and(source, count, small.as_ptr()));
+            let copied = owned_ast(&isolated, Z3_translate(source, conjunction.z3_ast, z3));
+            let app = Z3_to_app(z3, copied.z3_ast);
+            let assertions: Vec<_> = (0..count).map(|index| Z3_get_app_arg(z3, app, index)).collect();
+            self.query_from_assertions_in(&isolated, &assertions)
+        };
         query.set_timeout_ms(timeout_ms);
         let result = {
             let _scope = crate::executor::stats::region_progress::QueryScope::enter(purpose);
-            timeout_Z3_solver_check_assumptions(self.ctx.z3_ctx, query.z3_solver, &[], info)
+            timeout_Z3_solver_check_assumptions(z3, query.z3_solver, &[], info)
         };
         if crate::executor::program_control::stopping() {
             return Err(SmtError::ProgramStopped);
@@ -995,10 +1149,53 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if !matches!(result, Ok(Z3_L_TRUE)) {
             return Ok(None);
         }
-        let inputs = unsafe {
-            let model = query_model(self.ctx, query.z3_solver);
-            model_bindings(self.ctx, model.model)
-        };
+        let mut inputs = Vec::new();
+        unsafe {
+            let model = query_model(&isolated, query.z3_solver);
+            let free = self.ctx.small_simplifications.borrow_mut().uninterpreted_kind(source);
+            let mut seen = HashSet::new();
+            while let Some(node) = small.pop() {
+                if !seen.insert(node) {
+                    continue;
+                }
+                let Some((app, kind)) = application(source, node) else { continue };
+                let args = Z3_get_app_num_args(source, app);
+                if args != 0 || kind != free {
+                    small.extend((0..args).map(|i| Z3_get_app_arg(source, app, i)));
+                    continue;
+                }
+
+                // 用原公式中的常量反查译后的声明，保留符号身份和改绑前的引用。
+                let local = owned_ast(&isolated, Z3_translate(source, node, z3));
+                let decl = Z3_get_app_decl(z3, Z3_to_app(z3, local.z3_ast));
+                let value = Z3_model_get_const_interp(z3, model.model, decl);
+                if value.is_null() {
+                    continue;
+                }
+                let sort = Z3_get_sort(source, node);
+                let value = match Z3_get_sort_kind(source, sort) {
+                    SortKind::Bool | SortKind::BV => owned_ast(self.ctx, Z3_translate(z3, value, source)),
+                    SortKind::Datatype => {
+                        let constructors = 0..Z3_get_datatype_sort_num_constructors(source, sort);
+                        if constructors.clone().any(|index| {
+                            Z3_get_arity(source, Z3_get_datatype_sort_constructor(source, sort, index)) != 0
+                        }) {
+                            return Ok(None);
+                        }
+                        let local_sort = Z3_get_range(z3, decl);
+                        let local_constructor = Z3_get_app_decl(z3, Z3_to_app(z3, value));
+                        let index = constructors
+                            .into_iter()
+                            .find(|&index| Z3_get_datatype_sort_constructor(z3, local_sort, index) == local_constructor)
+                            .expect("无字段枚举的解释必须是该类型的构造子");
+                        let constructor = Z3_get_datatype_sort_constructor(source, sort, index);
+                        owned_ast(self.ctx, Z3_mk_app(source, constructor, 0, std::ptr::null()))
+                    }
+                    _ => return Ok(None),
+                };
+                inputs.push((owned_ast(self.ctx, node), value));
+            }
+        }
         Ok((!inputs.is_empty()).then_some(inputs))
     }
 

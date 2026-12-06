@@ -471,18 +471,23 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub(super) fn query_from_assertions(&self, assertions: &[Z3_ast]) -> QuerySolver<'ctx> {
+        self.query_from_assertions_in(self.ctx, assertions)
+    }
+
+    pub(super) fn query_from_assertions_in<'query>(
+        &self,
+        ctx: &'query Context,
+        assertions: &[Z3_ast],
+    ) -> QuerySolver<'query> {
         let _setup = WorkTimer::start(WorkKind::QuerySetup);
         let config = SMT_CONFIG.get().expect("查询前必须初始化SMT");
         unsafe {
-            let z3_solver = new_z3_solver(
-                self.ctx.z3_ctx,
-                config.tactic.as_c_str(),
-                self.seed.map(|seed| (config.seed_param, seed)),
-            );
+            let z3_solver =
+                new_z3_solver(ctx.z3_ctx, config.tactic.as_c_str(), self.seed.map(|seed| (config.seed_param, seed)));
             for &assertion in assertions {
-                Z3_solver_assert(self.ctx.z3_ctx, z3_solver, assertion);
+                Z3_solver_assert(ctx.z3_ctx, z3_solver, assertion);
             }
-            QuerySolver { ctx: self.ctx, z3_solver, independent: true }
+            QuerySolver { ctx, z3_solver, independent: true }
         }
     }
 
