@@ -1,5 +1,10 @@
 //! 公共命令选项与模式约束。
-use std::path::{Path, PathBuf};
+use super::difftest::{Config, Selection};
+use super::platform::{CliOverrides, Platform, PlatformConfig};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub(super) fn difftest_source_dir(manifest: &Path) -> PathBuf {
     manifest
@@ -59,7 +64,8 @@ pub enum DifftestBackend {
 }
 
 /// 已知硬件缺陷在差分 campaign 中的处置方式。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum KnownBugPolicy {
     Filter,
     Guide,
@@ -130,7 +136,7 @@ pub struct Options {
     pub certify_all: bool,
     pub feedback: bool,
     pub known_bug_policy: KnownBugPolicy,
-    pub difftest: Option<super::difftest::Config>,
+    pub difftest: Option<Selection>,
 }
 impl Options {
     pub fn parse(matches: &getopts::Matches) -> Result<Self, String> {
@@ -163,6 +169,23 @@ impl Options {
         }
         if matches.opt_present("fuzz-avoid-known-ppn-overflow") {
             return Err("选项 --fuzz-avoid-known-ppn-overflow 已被废弃与严厉禁止：SMT 求解必须保持无偏，不为单个硬件 bug 定制求解偏好".into());
+        }
+        let option = |name: &str| matches.opt_defined(name).then(|| matches.opt_str(name)).flatten();
+        let platform_dir = option("platform-dir").map(PathBuf::from);
+        let executor = option("executor");
+        let unified = if matches!(mode, Mode::Campaign)
+            && executor.as_deref() != Some("model")
+            && option("difftest-profile").is_none()
+        {
+            option("config")
+                .map(|path| PlatformConfig::load(Path::new(&path), platform_dir.as_deref()))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        if platform_dir.is_some() && unified.is_none() {
+            return Err("--platform-dir 需要在 campaign 中使用带 [platform] 的 -C 配置".into());
         }
         let options = Self {
             mode,
@@ -208,9 +231,57 @@ impl Options {
                 Some(_) => return Err("--fuzz-feedback 必须为 coverage 或 none".into()),
             },
             known_bug_policy,
-            difftest: match matches.opt_str("executor").as_deref() {
-                None | Some("model") => None,
-                Some("difftest") => {
+            difftest: match (executor.as_deref(), unified) {
+                (None | Some("difftest"), Some(config)) => {
+                    if ["difftest-lock", "difftest-files", "difftest-worker"].iter().any(|name| option(name).is_some())
+                    {
+                        return Err("旧版差分资产参数需要同时指定 --difftest-profile".into());
+                    }
+                    if option("difftest-backend").is_some_and(|value| value != "rust")
+                        || option("difftest-host").is_some_and(|value| value != "local")
+                    {
+                        return Err("统一平台配置使用本机原生执行器".into());
+                    }
+                    let host = EmuHost::Local;
+                    let workers = option("difftest-workers")
+                        .map(|value| value.parse::<usize>())
+                        .transpose()
+                        .map_err(|error| error.to_string())?
+                        .unwrap_or_else(|| host.default_workers());
+                    let timeout = option("difftest-timeout")
+                        .map(|value| value.parse::<u64>())
+                        .transpose()
+                        .map_err(|error| error.to_string())?;
+                    let max_cycles = option("difftest-max-cycles")
+                        .map(|value| value.parse::<u64>())
+                        .transpose()
+                        .map_err(|error| error.to_string())?;
+                    if !(1..=host.max_workers()).contains(&workers)
+                        || timeout.is_some_and(|value| !(1..=600).contains(&value))
+                    {
+                        return Err(format!("当前宿主并发为 1..{}，单例超时为 1..600 秒", host.max_workers()));
+                    }
+                    if max_cycles == Some(0) {
+                        return Err("周期上限必须大于零".into());
+                    }
+                    let overrides = CliOverrides {
+                        compiler: option("testcase-compiler").map(PathBuf::from),
+                        entry_mode: option("testcase-entry-mode")
+                            .map(|_| TestcaseOptions::parse(matches).map(|options| options.entry_mode))
+                            .transpose()?,
+                        observer: option("difftest-observer").map(PathBuf::from),
+                        toolchain: option("toolchain"),
+                        allowed_mismatches: option("difftest-allowed-mismatches").map(PathBuf::from),
+                        known_bugs: known_bugs.or(known_mismatches),
+                        known_bug_policy,
+                        max_cycles,
+                        timeout,
+                    };
+                    let platform = Arc::new(Platform::from_config(config, &overrides)?);
+                    Some(Selection::Unified { platform, workers })
+                }
+                (None | Some("model"), None) => None,
+                (Some("difftest"), None) => {
                     let source = source.map_or_else(|| difftest_source_dir(manifest), Path::to_path_buf);
                     let base = source.parent().unwrap_or(&source).join("output/ecfg4b");
                     let path = |name: &str, default: PathBuf| -> Result<PathBuf, String> {
@@ -317,7 +388,7 @@ impl Options {
                         })
                     };
                     let files = if local { asset("difftest-files", files_default)? } else { files_default };
-                    Some(super::difftest::Config {
+                    Some(Selection::Legacy(Config {
                         backend,
                         host,
                         testcase,
@@ -333,9 +404,9 @@ impl Options {
                         output: PathBuf::from(required("fuzz-output")?).join("difftest"),
                         workers,
                         timeout,
-                    })
+                    }))
                 }
-                Some(_) => return Err("--executor 必须为 model 或 difftest".into()),
+                _ => return Err("--executor 必须为 model 或 difftest".into()),
             },
         };
         if options.corpus.is_none() && !matches.opt_present("path-cache-read") {
@@ -479,7 +550,7 @@ mod cache_fuzz_tests {
     #[test]
     fn local_difftest_defaults_to_four_workers() {
         let options = parse_local_difftest(&[]).unwrap();
-        assert_eq!(options.difftest.unwrap().workers, 4);
+        assert_eq!(options.difftest.unwrap().into_legacy().workers, 4);
     }
 
     #[test]
@@ -503,7 +574,7 @@ mod cache_fuzz_tests {
     fn local_difftest_parses_split_mismatch_tables_and_known_bug_policy() {
         let options = parse_local_difftest(&[]).unwrap();
         assert_eq!(options.known_bug_policy, KnownBugPolicy::Filter);
-        assert_eq!(options.difftest.unwrap().known_bugs, None);
+        assert_eq!(options.difftest.unwrap().into_legacy().known_bugs, None);
 
         let options = parse_local_difftest(&[
             "--difftest-allowed-mismatches",
@@ -515,13 +586,13 @@ mod cache_fuzz_tests {
         ])
         .unwrap();
         assert_eq!(options.known_bug_policy, KnownBugPolicy::Seed);
-        let difftest = options.difftest.unwrap();
+        let difftest = options.difftest.unwrap().into_legacy();
         assert_eq!(difftest.allowed_mismatches, Some(PathBuf::from("allowed.json")));
         assert_eq!(difftest.known_bugs, Some(PathBuf::from("known.json")));
         assert_eq!(difftest.known_bug_policy, KnownBugPolicy::Seed);
 
         let options = parse_local_difftest(&["--difftest-known-mismatches", "legacy.json"]).unwrap();
-        assert_eq!(options.difftest.unwrap().known_bugs, Some(PathBuf::from("legacy.json")));
+        assert_eq!(options.difftest.unwrap().into_legacy().known_bugs, Some(PathBuf::from("legacy.json")));
     }
 
     #[test]

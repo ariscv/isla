@@ -1,4 +1,4 @@
-//! P1b 同口径的类命中、转移和统计；特征内容只由此适配层定义。
+//! 差分观测、报告和覆盖统计。
 use super::corpus::{ClassIdentity, Directory};
 use super::io::{write_json, write_lines};
 use super::{Feedback, Options};
@@ -14,16 +14,18 @@ pub(super) fn difftest_observation(raw: &Value) -> Value {
             "bucket",
             "reason",
             "isla_cause",
-            "xs_cause",
-            "nemu_cause",
+            "dut_name",
+            "dut_cause",
+            "ref_name",
+            "ref_cause",
             "isla_consistent_side",
             "phase",
             "mismatch",
             "elapsed",
             "exit_code",
             "signal",
-            "emu_path",
-            "nemu_path",
+            "dut_path",
+            "ref_path",
             "elf_sha256",
             "command",
             "log",
@@ -50,8 +52,8 @@ pub(super) fn group_finding(groups: &mut BTreeMap<String, Value>, finding: &mut 
             observed["bucket"],
             observed["reason"],
             finding["isla_cause"],
-            finding["xs_cause"],
-            finding["nemu_cause"],
+            finding["dut_cause"],
+            finding["ref_cause"],
             finding["rule_id"]
         ]);
     }

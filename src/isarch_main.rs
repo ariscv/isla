@@ -532,7 +532,8 @@ fn isla_main() -> i32 {
         "campaign 从 replay-log 记录池抽取对照的百分比，默认 5；纯路径引导设 0",
         "<number>",
     );
-    opts.optopt("", "executor", "campaign 执行器：model 或 difftest，默认 model", "<executor>");
+    opts.optopt("", "executor", "campaign 执行器：model 或 difftest，默认由 -C 是否声明平台决定", "<executor>");
+    opts.optopt("", "platform-dir", "统一平台配置的相对执行资产所在目录", "<dir>");
     opts.optopt("", "difftest-workers", "执行池并发数，本机默认 4、上限按可用核心数计算，scheduler 固定 1", "<number>");
     opts.optopt("", "difftest-backend", "差分后端：rust（默认）或 python（显式备份）", "<backend>");
     opts.optopt("", "difftest-host", "emu 执行位置：local（默认）或 scheduler", "<host>");

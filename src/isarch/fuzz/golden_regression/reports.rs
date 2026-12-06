@@ -23,23 +23,23 @@ fn project(rows: &[Value], fields: &[&str]) -> Value {
     Value::Array(rows.iter().map(|row| fields.iter().map(|field| row[*field].clone()).collect()).collect())
 }
 
-fn mismatch(cause: u64, xs_cause: u64, rule: Option<&str>, category: &str, filtered: bool, elf: &str) -> Value {
-    json!({"agree":false,"bucket":"xs!=nemu","reason":"cause","phase":"execute",
-        "isla_cause":cause,"xs_cause":xs_cause,"nemu_cause":cause,"isla_consistent_side":"nemu","elf_sha256":elf,
+fn mismatch(cause: u64, dut_cause: u64, rule: Option<&str>, category: &str, filtered: bool, elf: &str) -> Value {
+    json!({"agree":false,"bucket":"dut!=ref","reason":"cause","phase":"execute",
+        "isla_cause":cause,"dut_cause":dut_cause,"ref_cause":cause,"isla_consistent_side":"ref","elf_sha256":elf,
         "mismatch":{"category":category,"filtered":filtered,"known_rule":rule,
-            "root_cause_key":{"isla_cause":cause,"xs_cause":xs_cause,"nemu_cause":cause,"isla_consistent_side":"nemu",
+            "root_cause_key":{"isla_cause":cause,"dut_cause":dut_cause,"ref_cause":cause,"isla_consistent_side":"ref",
                 "known_rule":rule,"leaf_level":0,"leaf_rsw60t59b_nonzero":false,"leaf_pa_region":"ram"}}})
 }
 
 #[test]
 fn golden_difftest_oracle_and_reports_exact() {
-    let path = std::env::temp_dir().join(format!("f24-p0-golden-report-{}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("golden-difftest-report-{}", std::process::id()));
     fs::create_dir(&path).unwrap();
     let output = ReportDirectory(path);
     let path = &output.0;
 
     let agree = json!({"agree":true,"bucket":"agree","reason":null,"phase":"execute",
-        "isla_cause":13,"xs_cause":13,"nemu_cause":13,"isla_consistent_side":"both"});
+        "isla_cause":13,"dut_cause":13,"ref_cause":13,"isla_consistent_side":"both"});
     let mut known_filtered = mismatch(
         13,
         5,
@@ -49,11 +49,12 @@ fn golden_difftest_oracle_and_reports_exact() {
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0001",
     );
     known_filtered["mismatch"]["policy"] = json!("filter");
+    known_filtered["mismatch"]["rule_id"] = json!("R-XS-001");
     let mut known_kept = known_filtered.clone();
     known_kept["mismatch"]["policy"] = json!("keep");
     known_kept["mismatch"]["filtered"] = json!(false);
     known_kept["elf_sha256"] = json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0002");
-    let allowed = mismatch(
+    let mut allowed = mismatch(
         4,
         5,
         Some(difftest::FAULT_PRIORITY_RULE),
@@ -61,10 +62,16 @@ fn golden_difftest_oracle_and_reports_exact() {
         true,
         "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc0001",
     );
+    allowed["mismatch"]["rule_id"] = json!("R-DIFF-001");
+    allowed["mismatch"]["classification"] = json!("suspected-fault-priority");
     let unknown = mismatch(13, 4, None, "unknown", false, DIFFERENT_ELF);
     let outside = difftest::failure_result(6, "outside-common-ram", "访存在共同 RAM 区域外".into());
     let timeout = difftest::failure_result(7, "timeout", "模拟执行超时".into());
     let mut observations = vec![agree, known_filtered, known_kept, allowed, unknown.clone(), unknown, outside, timeout];
+    for row in &mut observations {
+        row["dut_name"] = json!("XiangShan");
+        row["ref_name"] = json!("NEMU");
+    }
     let samples = observations
         .iter_mut()
         .enumerate()
@@ -89,7 +96,7 @@ fn golden_difftest_oracle_and_reports_exact() {
         *classifications.entry(classification).or_default() += 1;
     }
     assert_eq!(rows.len(), 8);
-    assert_eq!(buckets, BTreeMap::from([("agree", 1), ("outside-common-ram", 1), ("timeout", 1), ("xs!=nemu", 5)]));
+    assert_eq!(buckets, BTreeMap::from([("agree", 1), ("outside-common-ram", 1), ("timeout", 1), ("dut!=ref", 5)]));
     assert_eq!(
         classifications,
         BTreeMap::from([
@@ -109,16 +116,29 @@ fn golden_difftest_oracle_and_reports_exact() {
         ),
         json!([
             [0, "both", null, null, false, false],
-            [1, "nemu", "suspected-known", null, false, false],
-            [2, "nemu", "suspected-known", null, false, false],
-            [3, "nemu", "suspected-fault-priority", null, false, false],
-            [4, "nemu", "disagreement", null, false, false],
-            [5, "nemu", "duplicate", 4, false, false],
+            [1, "ref", "suspected-known", null, false, false],
+            [2, "ref", "suspected-known", null, false, false],
+            [3, "ref", "suspected-fault-priority", null, false, false],
+            [4, "ref", "disagreement", null, false, false],
+            [5, "ref", "duplicate", 4, false, false],
             [6, "unobserved", "outside-common-ram", null, false, false],
             [7, "unobserved", "infrastructure", null, true, true],
         ])
     );
 
+    assert_eq!(
+        project(&rows, &["dut_name", "ref_name"]),
+        json!([
+            ["XiangShan", "NEMU"],
+            ["XiangShan", "NEMU"],
+            ["XiangShan", "NEMU"],
+            ["XiangShan", "NEMU"],
+            ["XiangShan", "NEMU"],
+            ["XiangShan", "NEMU"],
+            ["XiangShan", "NEMU"],
+            ["XiangShan", "NEMU"]
+        ]),
+    );
     let findings = read_rows(&path.join("findings.jsonl"));
     assert_eq!(
         project(
@@ -132,8 +152,8 @@ fn golden_difftest_oracle_and_reports_exact() {
                 "duplicate",
                 "duplicate_of",
                 "isla_cause",
-                "xs_cause",
-                "nemu_cause",
+                "dut_cause",
+                "ref_cause",
                 "infrastructure",
                 "known_bug_policy",
             ]
@@ -154,13 +174,13 @@ fn golden_difftest_oracle_and_reports_exact() {
     assert_eq!(
         root_groups,
         json!([
-            {"key":{"isla_cause":13,"xs_cause":5,"nemu_cause":13,"isla_consistent_side":"nemu",
-                "known_rule":"xs_leaf_ppn_af_over_permission_pf","leaf_level":0,"leaf_rsw60t59b_nonzero":false,"leaf_pa_region":"ram"},
-                "count":2,"filtered_samples":1,"representative":1},
-            {"key":{"isla_cause":13,"xs_cause":4,"nemu_cause":13,"isla_consistent_side":"nemu",
+            {"key":{"isla_cause":13,"dut_cause":4,"ref_cause":13,"isla_consistent_side":"ref",
                 "known_rule":null,"leaf_level":0,"leaf_rsw60t59b_nonzero":false,"leaf_pa_region":"ram"},
                 "count":2,"filtered_samples":0,"representative":4},
-            {"key":{"isla_cause":4,"xs_cause":5,"nemu_cause":4,"isla_consistent_side":"nemu",
+            {"key":{"isla_cause":13,"dut_cause":5,"ref_cause":13,"isla_consistent_side":"ref",
+                "known_rule":"xs_leaf_ppn_af_over_permission_pf","leaf_level":0,"leaf_rsw60t59b_nonzero":false,"leaf_pa_region":"ram"},
+                "count":2,"filtered_samples":1,"representative":1},
+            {"key":{"isla_cause":4,"dut_cause":5,"ref_cause":4,"isla_consistent_side":"ref",
                 "known_rule":"misaligned_access_fault_priority","leaf_level":0,"leaf_rsw60t59b_nonzero":false,"leaf_pa_region":"ram"},
                 "count":1,"filtered_samples":1,"representative":3},
         ])
@@ -176,7 +196,7 @@ fn golden_difftest_oracle_and_reports_exact() {
     let duplicate_group = groups.iter().find(|group| group["representative"] == 4).unwrap();
     let key = json!({"target_class":{"scenario_config_id":"黄金回归","path_signature":123,"guard_vector":"0"},
         "fields":["cause"],"phase":"execute","elf_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0001",
-        "outcome":["xs!=nemu","cause",13,4,13,null]});
+        "outcome":["dut!=ref","cause",13,4,13,null]});
     assert_eq!(duplicate_group, &json!({"key":key,"count":2,"representative":4}));
     assert_eq!(findings[3]["group_key"], key);
     assert_eq!(findings[4]["group_key"], key);

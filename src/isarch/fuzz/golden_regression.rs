@@ -1,4 +1,4 @@
-//! F24 平台重构前冻结的香山测试用例、差分报告和配置基线。
+//! 香山测试用例、差分报告和配置的黄金回归。
 use super::testcase::{self, EntryMode, Generated, Platform};
 use isla_lib::executor::samples::Sample;
 use serde::{de::DeserializeOwned, Deserialize};
@@ -29,12 +29,12 @@ fn load_fixture(name: &str, profile: &str) -> (Sample, Platform) {
 }
 
 fn codegen_fields(name: &str, generated: &Generated) -> Value {
-    let instruction = &generated.instruction;
+    let instruction = &generated.riscv().instruction;
     json!({
         "name": name,
-        "satp": generated.satp,
-        "menvcfg": generated.menvcfg,
-        "status": generated.status,
+        "satp": generated.riscv().satp,
+        "menvcfg": generated.riscv().menvcfg,
+        "status": generated.riscv().status,
         "registers": generated.registers,
         "instruction": {
             "access": instruction.access,
@@ -47,8 +47,8 @@ fn codegen_fields(name: &str, generated: &Generated) -> Value {
             "assembly": instruction.assembly,
         },
         "expected": generated.expected,
-        "writes": generated.writes,
-        "pte_addresses": generated.pte_addresses,
+        "writes": generated.memory_writes,
+        "pte_addresses": generated.riscv().pte_addresses,
         "assembly": generated.assembly,
         "linker": generated.linker,
     })
@@ -254,4 +254,24 @@ fn golden_legacy_platform_configs_parse_without_platform_section() {
     assert_eq!(macos["os"].as_str(), Some("macos"));
     assert_eq!(macos["arch"].as_str(), Some("aarch64"));
     assert_eq!(macos["assembler"].as_str(), Some("riscv64-elf-as"));
+}
+
+#[test]
+fn unified_platform_configuration_reuses_architecture_settings() {
+    use super::platform::{CliOverrides, Platform, PlatformConfig};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let assets = root.join(".tmp/assets");
+    for file in ["riscv64.toml", "riscv64_xiangshan_fullsym.toml"] {
+        assert!(PlatformConfig::load(&root.join("configs").join(file), None).unwrap().is_none());
+    }
+    let config = PlatformConfig::load(&root.join("configs/riscv64_xiangshan.toml"), Some(&assets)).unwrap().unwrap();
+    assert_eq!(config.isa, "riscv64");
+    assert_eq!(config.runner, "xiangshan");
+    assert_eq!(config.dut.executable, assets.join("emu"));
+    assert_eq!(config.reference.name, "NEMU");
+    assert_eq!(config.architecture["const_primops"]["sys_pmp_count"].as_str(), Some("64 : %i64"));
+    assert_eq!(config.architecture["pma_regions"].as_array().unwrap().len(), 9);
+    assert_eq!(config.rules.known_bugs[0]["rule_id"], "R-XS-001");
+    let platform = Platform::from_config(config, &CliOverrides::default()).unwrap();
+    assert_eq!(platform.config().dut.name, "XiangShan");
 }

@@ -593,7 +593,7 @@ fn judge_only_does_not_invent_a_parent_class_transition() {
 fn difftest_oracle_keeps_unknown_causes_and_counts_rule_identity() {
     let oracle = super::oracle::ThreeWayOracle;
     let expected = json!({"isla_cause":15});
-    let observed = json!({"agree":false,"bucket":"xs!=nemu","phase":"execute","isla_cause":15,"xs_cause":7,"nemu_cause":15,"isla_consistent_side":"nemu","mismatch":{"category":"known_bug","policy":"filter","filtered":true,"known_rule":"xs_leaf_ppn_af_over_permission_pf","group_key":{"ptes":[]}}});
+    let observed = json!({"agree":false,"bucket":"dut!=ref","phase":"execute","isla_cause":15,"dut_cause":7,"ref_cause":15,"isla_consistent_side":"ref","mismatch":{"category":"known_bug","policy":"filter","filtered":true,"rule_id":"R-XS-001","known_rule":"xs_leaf_ppn_af_over_permission_pf","group_key":{"ptes":[]}}});
     let finding = oracle.compare(&expected, &observed).unwrap();
     assert_eq!(finding["fields"], json!(["cause"]));
     assert_eq!(finding["rule_id"], "R-XS-001");
@@ -602,6 +602,7 @@ fn difftest_oracle_keeps_unknown_causes_and_counts_rule_identity() {
     unknown["mismatch"]["policy"] = Value::Null;
     unknown["mismatch"]["filtered"] = json!(false);
     unknown["mismatch"]["known_rule"] = Value::Null;
+    unknown["mismatch"]["rule_id"] = Value::Null;
     assert_eq!(oracle.compare(&expected, &unknown).unwrap()["rule_id"], Value::Null);
     let mut exact_known = unknown.clone();
     exact_known["mismatch"]["category"] = json!("known_bug");
@@ -614,8 +615,8 @@ fn difftest_oracle_keeps_unknown_causes_and_counts_rule_identity() {
     let mut agree = observed;
     agree["agree"] = json!(true);
     agree["isla_consistent_side"] = json!("both");
-    agree["xs_cause"] = json!(15);
-    agree["nemu_cause"] = json!(15);
+    agree["dut_cause"] = json!(15);
+    agree["ref_cause"] = json!(15);
     assert!(oracle.compare(&expected, &agree).is_none());
 }
 
@@ -631,7 +632,7 @@ fn difftest_groups_identical_programs_without_hiding_distinct_elfs_or_causes() {
         (12, "乙", 13, Value::Null, "disagreement"),
         (13, "甲", 5, Value::Null, "disagreement"),
     ] {
-        let raw = json!({"agree":false,"bucket":"xs!=expected","phase":"execute","elf_sha256":elf,"xs_cause":xs,"nemu_cause":15});
+        let raw = json!({"agree":false,"bucket":"dut!=expected","phase":"execute","elf_sha256":elf,"dut_cause":xs,"ref_cause":15});
         let mut finding = oracle.compare(&expected, &raw).unwrap();
         super::report::group_finding(&mut groups, &mut finding, &identity, id);
         assert_eq!(finding["duplicate_of"], repeated);

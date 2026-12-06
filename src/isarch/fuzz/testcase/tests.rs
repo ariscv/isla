@@ -209,11 +209,11 @@ fn trap_handler_only_saves_load_rd_for_expected_load_exceptions() {
     assert!(!successful_trap.starts_with("trap_handler:\n    mv x31, x5\n"));
     assert!(successful.assembly.contains(&format!(
         "payload_ins:\n    .4byte {:#010x}\n    mv x31, x5\ns_return:\n    ecall",
-        successful.instruction.word
+        successful.riscv().instruction.word
     )));
 
     sample.result = json!({"ctor":"Memory_Exception","value":{"struct":{
-        "tuple#%bv64_%union zExceptionType0":json!({"bits":format!("{:064b}", successful.instruction.effective_address(&sample.pre_registers).unwrap())}),
+        "tuple#%bv64_%union zExceptionType0":json!({"bits":format!("{:064b}", successful.riscv().instruction.effective_address(&sample.pre_registers).unwrap())}),
         "tuple#%bv64_%union zExceptionType1":{"ctor":"E_Load_Page_Fault","value":{"unit":true}}
     }}});
     sample.post_registers.insert("x5".into(), sample.pre_registers["x5"].clone());
@@ -246,7 +246,7 @@ fn machine_mode_sv39_load_uses_physical_address_without_ptes() {
     }
 
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
-    assert!(generated.pte_addresses.is_empty());
+    assert!(generated.riscv().pte_addresses.is_empty());
     assert_eq!(generated.expected.rd, Some(VALUE));
 }
 
@@ -269,8 +269,8 @@ fn bare_narrow_load_fills_its_word_and_empty_successful_store_is_rejected() {
         memory.push(MemoryCell { address: PA, value: Some(0x44), bytes: 1 });
     }
     let generated = generate(&load, &platform, EntryMode::Mprv).unwrap();
-    assert!(generated.pte_addresses.is_empty());
-    assert!(generated.writes.iter().any(|word| word.address == PA && word.value & 0xff == 0x44));
+    assert!(generated.riscv().pte_addresses.is_empty());
+    assert!(generated.memory_writes.iter().any(|word| word.address == PA && word.value & 0xff == 0x44));
 
     let mut store = load;
     set_scalar_instruction(&mut store, Access::Store, 8, false);
@@ -290,8 +290,8 @@ fn bare_machine_and_unconstrained_scenarios_generate_replayable_loads() {
     bare_platform.isla["scenario"].as_object_mut().unwrap().remove("va");
     bare_platform.isla["scenario"].as_object_mut().unwrap().remove("satp_modes");
     let generated = generate(&bare, &bare_platform, EntryMode::Mprv).unwrap();
-    assert_eq!(generated.satp >> 60, 0);
-    assert!(generated.pte_addresses.is_empty());
+    assert_eq!(generated.riscv().satp >> 60, 0);
+    assert!(generated.riscv().pte_addresses.is_empty());
 
     let (mut machine, mut machine_platform, _) = load("sv39-load-0");
     machine.pre_registers.insert("cur_privilege".into(), json!({"enum":"Machine"}));
@@ -315,7 +315,7 @@ fn bare_access_skips_cold_tlb_validation() {
     platform.isla["scenario"]["va"] = json!(PA);
 
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
-    assert!(generated.pte_addresses.is_empty());
+    assert!(generated.riscv().pte_addresses.is_empty());
     assert_eq!(generated.expected.cause, 0);
 }
 
@@ -335,8 +335,8 @@ fn mprv_machine_prestate_uses_mpp_for_translated_access() {
     platform.isla["scenario"]["mstatus_value"] = json!(0);
 
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
-    assert_eq!(generated.status, MPRV | MPP_SUPERVISOR);
-    assert_eq!(generated.pte_addresses.len(), 3);
+    assert_eq!(generated.riscv().status, MPRV | MPP_SUPERVISOR);
+    assert_eq!(generated.riscv().pte_addresses.len(), 3);
 }
 
 #[test]
@@ -402,9 +402,9 @@ fn s_entry_accepts_bare_supervisor_samples_without_fetch_page_tables() {
     platform.isla["scenario"]["va"] = json!(PA);
 
     let generated = generate(&sample, &platform, EntryMode::S).unwrap();
-    assert_eq!(generated.satp, 0);
-    assert!(generated.pte_addresses.is_empty());
-    assert_eq!((generated.status >> 11) & 3, 1);
+    assert_eq!(generated.riscv().satp, 0);
+    assert!(generated.riscv().pte_addresses.is_empty());
+    assert_eq!((generated.riscv().status >> 11) & 3, 1);
     assert!(generated.assembly.contains("    mret\ns_entry:"));
 }
 
@@ -422,7 +422,7 @@ fn access_fault_without_memory_writes_generates_an_empty_initialization_table() 
     sample.post_registers.insert("x2".into(), sample.pre_registers["x2"].clone());
 
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
-    assert!(generated.writes.is_empty());
+    assert!(generated.memory_writes.is_empty());
     assert!(generated
         .assembly
         .contains("initial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n"));
@@ -454,7 +454,7 @@ fn menvcfg_allows_absent_or_null_symbolic_prestate_and_emits_it_to_assembly() {
         }
 
         let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
-        assert_eq!(generated.menvcfg, PBMTE);
+        assert_eq!(generated.riscv().menvcfg, PBMTE);
         assert!(generated.assembly.contains("    li t0, 0x4000000000000000\n    csrw 0x30a, t0\n"));
     }
 }
@@ -470,7 +470,7 @@ fn menvcfg_mask_allows_symbolic_prestate_and_preserves_fixed_bits() {
     csr_init.insert("menvcfg_value".into(), json!(PBMTE));
 
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
-    assert_eq!(generated.menvcfg, PBMTE);
+    assert_eq!(generated.riscv().menvcfg, PBMTE);
     assert!(generated.assembly.contains("    li t0, 0x4000000000000000\n    csrw 0x30a, t0\n"));
 }
 
@@ -498,7 +498,7 @@ fn menvcfg_mask_allows_writable_bits_outside_the_mask() {
     csr_init.insert("menvcfg_value".into(), json!(0));
 
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
-    assert_eq!(generated.menvcfg, PBMTE);
+    assert_eq!(generated.riscv().menvcfg, PBMTE);
     assert!(generated.assembly.contains("    li t0, 0x4000000000000000\n    csrw 0x30a, t0\n"));
 }
 
@@ -565,14 +565,14 @@ fn golden_semantics_for_twenty_real_samples() {
         let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
         let old = std::fs::read_to_string(fixtures().join(&name).join("old.S")).unwrap();
         assert_eq!(serde_json::to_value(&generated.registers).unwrap(), golden["registers"], "{name}");
-        assert_eq!(generated.satp, golden["satp"].as_u64().unwrap(), "{name}");
-        assert_eq!(serde_json::to_value(&generated.instruction).unwrap(), golden["instruction"], "{name}");
+        assert_eq!(generated.riscv().satp, golden["satp"].as_u64().unwrap(), "{name}");
+        assert_eq!(serde_json::to_value(&generated.riscv().instruction).unwrap(), golden["instruction"], "{name}");
         assert_eq!(serde_json::to_value(&generated.expected).unwrap(), golden["expected"], "{name}");
-        assert_eq!(serde_json::to_value(&generated.pte_addresses).unwrap(), golden["pte_addresses"], "{name}");
+        assert_eq!(serde_json::to_value(&generated.riscv().pte_addresses).unwrap(), golden["pte_addresses"], "{name}");
         let expected_words: Vec<Word> = serde_json::from_value(golden["writes"].clone()).unwrap();
         let expected_words: Vec<_> =
             expected_words.into_iter().filter(|word| word.value != 0xa55a_a55a_a55a_a55a).collect();
-        assert_eq!(generated.writes, expected_words, "{name}");
+        assert_eq!(generated.memory_writes, expected_words, "{name}");
         // 逐项核对冻结旧汇编的真实操作数，而不是只比较两份元数据。
         for (register, value) in &generated.registers {
             assert!(old.contains(&format!("    li {register}, {value:#x}\n")));
@@ -604,9 +604,9 @@ fn golden_semantics_for_twenty_real_samples() {
         );
         let set_status = prologue.find("    csrw mstatus, t0").unwrap();
         assert!(!prologue[set_status..].contains("    ld "), "MPRV 启用后不读取寄存器表");
-        assert!(old.contains(&format!("payload_ins:\n    {}\n", generated.instruction.assembly)));
-        assert!(generated.assembly.contains(&format!("    .4byte {:#010x}\n", generated.instruction.word)));
-        for word in &generated.writes {
+        assert!(old.contains(&format!("payload_ins:\n    {}\n", generated.riscv().instruction.assembly)));
+        assert!(generated.assembly.contains(&format!("    .4byte {:#010x}\n", generated.riscv().instruction.word)));
+        for word in &generated.memory_writes {
             assert!(old.contains(&format!(
                 "    li t0, {:#x}\n    ld t2, 0(t0)\n    li t1, {:#x}\n    bne t2, t1, fail_memory",
                 word.address, word.expected_value
@@ -634,7 +634,7 @@ fn golden_semantics_for_twenty_real_samples() {
             "{name}"
         );
         *counts
-            .entry((generated.instruction.access, generated.satp >> 60, generated.expected.cause == 0))
+            .entry((generated.riscv().instruction.access, generated.riscv().satp >> 60, generated.expected.cause == 0))
             .or_insert(0) += 1;
     }
     assert_eq!(counts.len(), 8, "LOAD/STORE、Sv39/Sv48、正常/页异常均须覆盖");
@@ -644,7 +644,7 @@ fn golden_semantics_for_twenty_real_samples() {
 fn memory_initialization_uses_one_table_loop_for_high_and_low_addresses() {
     let (sample, platform, _) = load("sv39-load-0");
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
-    assert!(generated.writes.iter().any(|word| word.address == 0x501e4000000));
+    assert!(generated.memory_writes.iter().any(|word| word.address == 0x501e4000000));
     assert!(!generated.linker.contains(".sample"));
     assert!(generated.assembly.contains(
         "initial_memory_loop:\n    bgeu t0, t3, initial_memory_done\n    ld t1, 0(t0)\n    ld t2, 8(t0)\n    sd t2, 0(t1)\n    addi t0, t0, 16\n    bne t0, t3, initial_memory_loop\ninitial_memory_done:\n"
@@ -655,8 +655,8 @@ fn memory_initialization_uses_one_table_loop_for_high_and_low_addresses() {
         .lines()
         .map(|line| u64::from_str_radix(line.trim().strip_prefix(".dword 0x").unwrap(), 16).unwrap())
         .collect();
-    assert_eq!(table.len(), generated.writes.len() * 2);
-    for (pair, word) in table.chunks_exact(2).zip(&generated.writes) {
+    assert_eq!(table.len(), generated.memory_writes.len() * 2);
+    for (pair, word) in table.chunks_exact(2).zip(&generated.memory_writes) {
         assert_eq!(pair, [word.address, word.value]);
     }
 }
@@ -700,17 +700,17 @@ fn s_entry_maps_fetch_without_overwriting_sample() {
             continue;
         }
         let generated = generate(&sample, &platform, EntryMode::S).unwrap();
-        assert_eq!(generated.status & (1 << 17), 0);
+        assert_eq!(generated.riscv().status & (1 << 17), 0);
         assert!(generated.assembly.contains("    mret\ns_entry:"));
         assert!(generated.assembly.contains("s_return:\n    ecall"));
-        let root = (generated.satp & ((1 << 44) - 1)) << 12;
-        let fetch_table = if generated.satp >> 60 == 8 {
+        let root = (generated.riscv().satp & ((1 << 44) - 1)) << 12;
+        let fetch_table = if generated.riscv().satp >> 60 == 8 {
             root
         } else {
-            let root_word = generated.writes.iter().find(|word| word.address == root).unwrap();
+            let root_word = generated.memory_writes.iter().find(|word| word.address == root).unwrap();
             ((root_word.value >> 10) & ((1 << 44) - 1)) << 12
         };
-        assert!(generated.writes.iter().any(|word| word.address == fetch_table + 16));
+        assert!(generated.memory_writes.iter().any(|word| word.address == fetch_table + 16));
         build(&generated, &TestcaseOptions::default(), &output.join(name)).unwrap();
     }
     let (mut sample, platform, _) = load("sv39-load-0");
@@ -733,7 +733,7 @@ fn binds_historical_assembly_with_or_without_space_after_comma() {
             sample.pre_registers.remove("$instruction");
             sample.isa_state.insert("$instruction".into(), format!("{mnemonic} x2{separator}0(x1)"));
             let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
-            assert_eq!(serde_json::to_value(&generated.instruction).unwrap(), golden["instruction"]);
+            assert_eq!(serde_json::to_value(&generated.riscv().instruction).unwrap(), golden["instruction"]);
         }
     }
 }
@@ -751,7 +751,7 @@ fn unknown_store_bytes_are_complements_of_expected_bytes() {
     assert!(sample.pre_memory.iter().any(|cell| cell.value.is_none()));
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
     for cell in sample.pre_memory.iter().filter(|cell| cell.value.is_none()) {
-        let word = generated.writes.iter().find(|word| word.address == cell.address & !7).unwrap();
+        let word = generated.memory_writes.iter().find(|word| word.address == cell.address & !7).unwrap();
         let shift = 8 * (cell.address & 7);
         assert_eq!(((word.value >> shift) as u8) ^ 255, (word.expected_value >> shift) as u8);
     }
@@ -780,8 +780,8 @@ fn encodes_signed_immediates_and_preserves_scratch_destination_registers() {
                 };
                 platform.isla["scenario"]["instructions"] = json!([word]);
                 let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
-                assert_eq!(generated.instruction.word, word);
-                assert_eq!(generated.instruction.offset, offset);
+                assert_eq!(generated.riscv().instruction.word, word);
+                assert_eq!(generated.riscv().instruction.offset, offset);
                 if load {
                     let saved = if register == 31 { "x30" } else { "x31" };
                     assert!(generated.assembly.contains(&format!("    mv {saved}, x{register}\n")));
@@ -860,12 +860,12 @@ fn omitted_or_null_instruction_domain_accepts_all_scalar_memory_encodings() {
             }
 
             let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
-            assert_eq!(generated.instruction.access, access);
-            assert_eq!(generated.instruction.width, width);
-            assert_eq!(generated.instruction.unsigned, unsigned);
-            assert_eq!(generated.instruction.offset, offset);
-            assert_eq!(generated.instruction.base, base);
-            assert_eq!(generated.instruction.register, register);
+            assert_eq!(generated.riscv().instruction.access, access);
+            assert_eq!(generated.riscv().instruction.width, width);
+            assert_eq!(generated.riscv().instruction.unsigned, unsigned);
+            assert_eq!(generated.riscv().instruction.offset, offset);
+            assert_eq!(generated.riscv().instruction.base, base);
+            assert_eq!(generated.riscv().instruction.register, register);
             let funct3 = match (width, unsigned) {
                 (1, false) => 0,
                 (1, true) => 4,
@@ -887,11 +887,12 @@ fn omitted_or_null_instruction_domain_accepts_all_scalar_memory_encodings() {
                     | ((immediate & 31) << 7)
                     | 0x23
             };
-            assert_eq!(generated.instruction.word, word);
+            assert_eq!(generated.riscv().instruction.word, word);
             if access == Access::Load {
                 assert_eq!(generated.expected.rd, Some(expected_value));
             } else {
-                let target = generated.writes.iter().find(|word| word.address == target_address.unwrap()).unwrap();
+                let target =
+                    generated.memory_writes.iter().find(|word| word.address == target_address.unwrap()).unwrap();
                 assert_eq!(target.expected_value, expected_value);
             }
         }
@@ -965,7 +966,7 @@ fn rejects_s_fetch_mapping_that_overwrites_sample_memory() {
 fn rejects_store_without_concrete_source_and_honors_platform_window() {
     let (mut sample, mut platform, _) = load("sv39-store-1");
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
-    let source = format!("x{}", generated.instruction.register);
+    let source = format!("x{}", generated.riscv().instruction.register);
     assert_ne!(source, "x0");
     let value = sample.pre_registers.remove(&source).unwrap();
     assert!(generate(&sample, &platform, EntryMode::Mprv).is_err());
@@ -980,8 +981,8 @@ fn distinguishes_memory_outside_common_ram_from_other_invalid_samples() {
     let (mut sample, platform, _) = load("sv39-store-1");
     sample.pre_memory[0].address = 0x800_0000_0000;
     assert!(matches!(
-        generate_for_difftest(&sample, &platform, EntryMode::Mprv),
-        Err(GenerateError::OutsideCommonRam(0x800_0000_0000))
+        Riscv64Isa::with_replay(platform.clone(), EntryMode::Mprv).lower(&sample),
+        Err(crate::isarch::isa::LowerError::OutsideCommonRam(0x800_0000_0000))
     ));
     assert_eq!(
         generate(&sample, &platform, EntryMode::Mprv).unwrap_err(),
@@ -1004,10 +1005,10 @@ fn rejects_nonleaf_pte_that_points_to_device_memory() {
         }
     }
 
-    let Err(error) = generate_for_difftest(&sample, &platform, EntryMode::Mprv) else {
+    let Err(error) = Riscv64Isa::with_replay(platform.clone(), EntryMode::Mprv).lower(&sample) else {
         panic!("非叶 PTE 指向 device 区仍能生成用例");
     };
-    assert!(matches!(error, GenerateError::OutsideCommonRam(0x0200_0800)));
+    assert!(matches!(error, crate::isarch::isa::LowerError::OutsideCommonRam(0x0200_0800)));
 }
 
 fn load_with_leaf_mapping(pa: u64, level: usize, flags: u64, exception: Option<&str>) -> (Sample, Platform) {
@@ -1062,7 +1063,7 @@ fn pmp_denied_first_page_table_entry_accepts_access_fault_without_pte_bytes() {
 
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
     assert_eq!(generated.expected.cause, 5);
-    assert!(generated.pte_addresses.is_empty());
+    assert!(generated.riscv().pte_addresses.is_empty());
 }
 
 #[test]
@@ -1077,10 +1078,13 @@ fn rejects_translated_device_addresses_without_memory_records() {
             .iter()
             .chain(&sample.post_memory)
             .all(|cell| platform.contains("ram", cell.address & !7)));
-        let Err(error) = generate_for_difftest(&sample, &platform, EntryMode::Mprv) else {
+        let Err(error) = Riscv64Isa::with_replay(platform.clone(), EntryMode::Mprv).lower(&sample) else {
             panic!("设备地址 {pa:#x} 仍能生成用例");
         };
-        assert!(matches!(error, GenerateError::OutsideCommonRam(address) if address == pa), "{pa:#x}: {error:?}");
+        assert!(
+            matches!(error, crate::isarch::isa::LowerError::OutsideCommonRam(address) if address == pa),
+            "{pa:#x}: {error:?}"
+        );
         assert_eq!(
             generate(&sample, &platform, EntryMode::Mprv).unwrap_err(),
             format!("访存地址 {pa:#x} 不在两侧共同 RAM 区域")
@@ -1099,7 +1103,7 @@ fn accepts_translated_ram_holes_and_device_permission_faults() {
         let (sample, platform) = load_with_leaf_mapping(pa, 0, flags, exception);
         let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
         assert_eq!(generated.expected.cause, cause, "{pa:#x}");
-        assert_eq!(generated.pte_addresses.len(), 3, "{pa:#x}");
+        assert_eq!(generated.riscv().pte_addresses.len(), 3, "{pa:#x}");
     }
 }
 
@@ -1146,7 +1150,8 @@ fn svnapot_64k_lw_uses_the_virtual_subpage_offset() {
 
     let word = generate(&sample, &platform, EntryMode::Mprv)
         .unwrap()
-        .writes
+        .lowered
+        .memory_writes
         .into_iter()
         .find(|word| word.address == PA_SLOT)
         .unwrap();
@@ -1247,7 +1252,8 @@ fn natural_lw_and_sw_fill_the_rest_of_their_eight_byte_slots() {
     }
     let load_word = generate(&load_sample, &load_platform, EntryMode::Mprv)
         .unwrap()
-        .writes
+        .lowered
+        .memory_writes
         .into_iter()
         .find(|word| word.address == LOAD_PA_SLOT)
         .unwrap();
@@ -1271,7 +1277,8 @@ fn natural_lw_and_sw_fill_the_rest_of_their_eight_byte_slots() {
     store_sample.post_memory.extend(bytes(STORE_PA_SLOT, 0xdead_beef));
     let store_word = generate(&store_sample, &store_platform, EntryMode::Mprv)
         .unwrap()
-        .writes
+        .lowered
+        .memory_writes
         .into_iter()
         .find(|word| word.address == STORE_PA_SLOT)
         .unwrap();
@@ -1300,12 +1307,12 @@ fn unaligned_lw_and_sw_fill_every_crossed_eight_byte_slot() {
     }
     let load = generate(&load_sample, &load_platform, EntryMode::Mprv).unwrap();
     assert_eq!(load.expected.cause, 0);
-    assert!(load.writes.contains(&Word {
+    assert!(load.memory_writes.contains(&Word {
         address: PA & !7,
         value: 0x2211_5a5a_5a5a_5a5a,
         expected_value: 0x2211_5a5a_5a5a_5a5a,
     }));
-    assert!(load.writes.contains(&Word {
+    assert!(load.memory_writes.contains(&Word {
         address: (PA & !7) + 8,
         value: 0x5a5a_5a5a_5a5a_4433,
         expected_value: 0x5a5a_5a5a_5a5a_4433,
@@ -1324,12 +1331,12 @@ fn unaligned_lw_and_sw_fill_every_crossed_eight_byte_slot() {
     }
     let store = generate(&store_sample, &store_platform, EntryMode::Mprv).unwrap();
     assert_eq!(store.expected.cause, 0);
-    assert!(store.writes.contains(&Word {
+    assert!(store.memory_writes.contains(&Word {
         address: PA & !7,
         value: 0x4110_5a5a_5a5a_5a5a,
         expected_value: 0xbeef_5a5a_5a5a_5a5a,
     }));
-    assert!(store.writes.contains(&Word {
+    assert!(store.memory_writes.contains(&Word {
         address: (PA & !7) + 8,
         value: 0x5a5a_5a5a_5a5a_2152,
         expected_value: 0x5a5a_5a5a_5a5a_dead,
@@ -1361,8 +1368,8 @@ fn alignment_fault_needs_no_pte_bytes_and_accepts_subaccess_tval() {
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
     assert_eq!(generated.expected.cause, 4);
     assert_eq!(generated.expected.tval, tval);
-    assert!(generated.pte_addresses.is_empty());
-    assert!(generated.writes.is_empty());
+    assert!(generated.riscv().pte_addresses.is_empty());
+    assert!(generated.memory_writes.is_empty());
 }
 
 #[test]
@@ -1412,7 +1419,7 @@ fn exceptional_store_accepts_unknown_prewrite_bytes() {
 
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
     assert_eq!(generated.expected.cause, 7);
-    assert!(generated.writes.contains(&Word { address: 0x8010_0000, value: u64::MAX, expected_value: 0 }));
+    assert!(generated.memory_writes.contains(&Word { address: 0x8010_0000, value: u64::MAX, expected_value: 0 }));
 }
 
 #[test]
@@ -1436,7 +1443,7 @@ fn exceptional_cross_page_store_fills_the_rest_of_a_partially_written_slot() {
 
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
     assert_eq!(generated.expected.tval, VA);
-    assert!(generated.writes.contains(&Word {
+    assert!(generated.memory_writes.contains(&Word {
         address: PA & !7,
         value: 0x5a5a_ddee_5a5a_5a5a,
         expected_value: 0x5a5a_2211_5a5a_5a5a,
@@ -1448,10 +1455,10 @@ fn page_walk_does_not_initialize_an_adjacent_pte_decoy_slot() {
     let (sample, platform, _) = load("sv39-load-1");
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
 
-    for address in generated.pte_addresses {
+    for &address in &generated.riscv().pte_addresses {
         let adjacent = address + 8;
         assert!(
-            !generated.writes.iter().any(|word| word.address == adjacent && word.value == 0xa55a_a55a_a55a_a55a),
+            !generated.memory_writes.iter().any(|word| word.address == adjacent && word.value == 0xa55a_a55a_a55a_a55a),
             "页表项 {address:#x} 的相邻槽不应被注入诱饵"
         );
     }
@@ -1497,8 +1504,8 @@ fn unaligned_cross_page_access_recovers_both_page_table_paths_and_rejects_device
     }
     let load = generate(&load_sample, &load_platform, EntryMode::Mprv).unwrap();
     assert_eq!(load.expected.cause, 0);
-    assert!(load.pte_addresses.contains(&sample::pte_address(BOTTOM_TABLE, VA, 0)));
-    assert!(load.pte_addresses.contains(&sample::pte_address(BOTTOM_TABLE, VA + 4, 0)));
+    assert!(load.riscv().pte_addresses.contains(&sample::pte_address(BOTTOM_TABLE, VA, 0)));
+    assert!(load.riscv().pte_addresses.contains(&sample::pte_address(BOTTOM_TABLE, VA + 4, 0)));
 
     let (mut store_sample, mut store_platform) = load_with_leaf_mapping(FIRST_PA, 0, 0x43, None);
     set_scalar_instruction(&mut store_sample, Access::Store, 8, false);
@@ -1508,8 +1515,8 @@ fn unaligned_cross_page_access_recovers_both_page_table_paths_and_rejects_device
         add_leaf(memory, VA + 4, 0x0200_1000);
     }
     assert!(matches!(
-        generate_for_difftest(&store_sample, &store_platform, EntryMode::Mprv),
-        Err(GenerateError::OutsideCommonRam(0x0200_1000))
+        Riscv64Isa::with_replay(store_platform.clone(), EntryMode::Mprv).lower(&store_sample),
+        Err(crate::isarch::isa::LowerError::OutsideCommonRam(0x0200_1000))
     ));
 }
 
@@ -1552,7 +1559,7 @@ fn cross_page_faults_stop_at_the_faulting_segment_and_deduplicate_shared_ptes() 
     }
     let generated = generate(&first_fault, &first_platform, EntryMode::Mprv).unwrap();
     assert_eq!(generated.expected.tval, VA);
-    assert!(!generated.pte_addresses.contains(&sample::pte_address(BOTTOM_TABLE, VA + 4, 0)));
+    assert!(!generated.riscv().pte_addresses.contains(&sample::pte_address(BOTTOM_TABLE, VA + 4, 0)));
 
     // 第一页中的子访问地址同样必须停止遍历，不能索取尾页的设备映射。
     let (mut first_subaccess_fault, first_subaccess_platform) =
@@ -1565,7 +1572,7 @@ fn cross_page_faults_stop_at_the_faulting_segment_and_deduplicate_shared_ptes() 
     }
     let generated = generate(&first_subaccess_fault, &first_subaccess_platform, EntryMode::Mprv).unwrap();
     assert_eq!(generated.expected.tval, VA + 1);
-    assert!(!generated.pte_addresses.contains(&sample::pte_address(BOTTOM_TABLE, VA + 4, 0)));
+    assert!(!generated.riscv().pte_addresses.contains(&sample::pte_address(BOTTOM_TABLE, VA + 4, 0)));
 
     // 尾页故障的 tval 是尾页起始地址，且两页共用的上层 PTE 只保留一次。
     let (mut second_fault, second_platform) = load_with_leaf_mapping(FIRST_PA, 0, 0x43, Some("E_Load_Page_Fault"));
@@ -1577,7 +1584,23 @@ fn cross_page_faults_stop_at_the_faulting_segment_and_deduplicate_shared_ptes() 
     }
     let generated = generate(&second_fault, &second_platform, EntryMode::Mprv).unwrap();
     assert_eq!(generated.expected.tval, VA + 4);
-    assert_eq!(generated.pte_addresses.len(), 4);
-    assert_eq!(generated.pte_addresses.iter().filter(|&&address| address == generated.pte_addresses[0]).count(), 1);
-    assert_eq!(generated.pte_addresses.iter().filter(|&&address| address == generated.pte_addresses[1]).count(), 1);
+    assert_eq!(generated.riscv().pte_addresses.len(), 4);
+    assert_eq!(
+        generated
+            .riscv()
+            .pte_addresses
+            .iter()
+            .filter(|&&address| address == generated.riscv().pte_addresses[0])
+            .count(),
+        1
+    );
+    assert_eq!(
+        generated
+            .riscv()
+            .pte_addresses
+            .iter()
+            .filter(|&&address| address == generated.riscv().pte_addresses[1])
+            .count(),
+        1
+    );
 }
