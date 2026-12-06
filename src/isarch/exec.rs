@@ -1,10 +1,6 @@
-use super::clause::{get_extension_clauses, normalize_clause_name};
+use super::clause::normalize_clause_name;
 use super::encoding::encoding_paths;
-use super::memory_builder;
-use super::memory_model;
 use super::solve_summary::SolveSummary;
-#[cfg(test)]
-use super::target::riscv::INSTRUCTION_CODECS;
 use super::target::{validate_fixed_prestate_value, InstructionCodec, Target};
 use super::timeout_report::TimeoutReporter;
 pub use super::timeout_report::{TimeoutReportConfig, TimeoutSmtOutput};
@@ -20,7 +16,8 @@ use isla_lib::fmtval::FmtVal;
 use isla_lib::ir::*;
 use isla_lib::ir_lexer::new_ir_lexer;
 use isla_lib::log;
-use isla_lib::primop_util::symbolic;
+use isla_lib::memory::MemoryByteOrder;
+use isla_lib::primop_util::{smt_value, symbolic};
 use isla_lib::register::RegisterBindings;
 use isla_lib::smt::smtlib::Exp;
 #[cfg(test)]
@@ -56,24 +53,22 @@ impl<B: BV> Default for FixedSolveInputs<B> {
     }
 }
 
-pub fn parse_fixed_instruction_bits(text: &str) -> Result<FixedInstruction, String> {
+pub fn parse_fixed_instruction_bits<B: BV>(text: &str, target: &dyn Target<B>) -> Result<FixedInstruction, String> {
     let digits = text.strip_prefix("0x").ok_or_else(|| "--instruction-bits 需要 0x 前缀".to_string())?;
-    let width = match digits.len() {
-        4 => 16,
-        8 => 32,
-        _ => return Err("--instruction-bits 只接受四位或八位十六进制编码".to_string()),
-    };
+    if digits.is_empty() || digits.len() > 16 {
+        return Err("--instruction-bits 需要 1 至 16 位十六进制编码".to_string());
+    }
+    let bits = u64::from_str_radix(digits, 16).map_err(|_| "--instruction-bits 含非十六进制字符".to_string())?;
     if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("--instruction-bits 含非十六进制字符".to_string());
     }
-    let bits = u64::from_str_radix(digits, 16).expect("已验证的十六进制编码应可解析");
-    if !super::target::riscv::instruction_width_matches(FixedInstruction { bits, width }) {
-        return Err("--instruction-bits 的编码长度与低两位不符".to_string());
-    }
-    Ok(FixedInstruction { bits, width })
+    let instruction = FixedInstruction { bits, width: (digits.len() * 4) as u32 };
+    target.validate_fixed_instruction(instruction)?;
+    Ok(instruction)
 }
 
 pub fn parse_fixed_prestate<B: BV>(
+    target: &dyn Target<B>,
     args: &[String],
     shared_state: &SharedState<B>,
     regs: &RegisterBindings<B>,
@@ -94,7 +89,12 @@ pub fn parse_fixed_prestate<B: BV>(
         if fixed.contains_key(&reg_id) {
             return Err(format!("--prestate 重复指定寄存器 {}", reg_name));
         }
-        validate_fixed_prestate_value(&reg_name, reg_id, &value, ty, shared_state, lets, regs)?;
+        let declared_width = if matches!(ty, Ty::AnyBits) {
+            target.register_bit_width(&reg_name, lets, &shared_state.symtab)
+        } else {
+            None
+        };
+        validate_fixed_prestate_value(&reg_name, reg_id, &value, ty, shared_state, declared_width, regs)?;
         fixed.insert(reg_id, value);
     }
     Ok(fixed)
@@ -337,25 +337,6 @@ pub(crate) fn encdec_guard_roundtrip_ok<B: BV>(
     Ok(decoded.is_some_and(|ctor| ctor == instruction_ctor))
 }
 
-/// P3：是否保留 encdec 守卫外的编码变体（默认过滤）。故意测试保留编码
-/// 的场景（非法编码的译码/trap 行为）设 `ISLA_RISCV_ALLOW_RESERVED_ENCODINGS=1`。
-pub(crate) fn parse_allow_reserved_encodings(raw: Option<&str>) -> bool {
-    match raw {
-        None => false,
-        Some("1") => true,
-        Some("0") => false,
-        Some(other) => panic!("ISLA_RISCV_ALLOW_RESERVED_ENCODINGS 仅支持 0 或 1，实际为 '{}'", other),
-    }
-}
-
-fn allow_reserved_encodings() -> bool {
-    match std::env::var("ISLA_RISCV_ALLOW_RESERVED_ENCODINGS") {
-        Ok(value) => parse_allow_reserved_encodings(Some(&value)),
-        Err(std::env::VarError::NotPresent) => parse_allow_reserved_encodings(None),
-        Err(err) => panic!("读取环境变量 ISLA_RISCV_ALLOW_RESERVED_ENCODINGS 失败: {}", err),
-    }
-}
-
 /// 执行轨迹中访存事件（Event::ReadMem/WriteMem）的物化结果。
 /// 地址、读值、写数据和写入结果必须由同一最终求解模型取得；失败时整例拒绝。
 /// 同一事件可能跨路径重复，按 trace 顺序原样输出，不去重。
@@ -383,7 +364,7 @@ fn fmt_val_str<B: BV>(
 }
 
 /// pre/post 内存输出的稀疏记录：address 是连续段起始地址，bytes 是段长（不超过 8），
-/// value 是把段内字节按小端拼成位向量后的 FmtVal 十六进制（如 `32'h1122_3344`）；
+/// value 是把段内字节按目标字节序拼成位向量后的 FmtVal 十六进制（如 `32'h1122_3344`）；
 /// 首触是写入时，未被观测的旧字节 value 为 null。
 #[derive(Serialize, Deserialize, Clone)]
 struct MemorySpanJson {
@@ -405,7 +386,7 @@ fn memory_events_chronological<B: BV>(trace: &Trace<B>) -> Vec<&Event<B>> {
 
 /// 单条访存事件物化后的重放输入。
 ///
-/// payload 是读事件的读值或写事件的写数据按小端拆出的字节序列，长度等于事件
+/// payload 是读事件的读值或写事件的写数据按目标字节序拆出的字节序列，长度等于事件
 /// 的 bytes；地址或数值分量查不到模型具体值时对应字段为 None（不编造）。
 struct ReplayAccess {
     is_read: bool,
@@ -431,10 +412,11 @@ struct ReplayMemory {
 
 /// 按真实执行顺序重放访存事件，维护"字节 → 当前内容"映射。
 ///
-/// 读事件把读值按小端拆到 `addr..addr+bytes`，写事件把写数据拆进去（覆盖），
-/// 小端字节序与数组内存模型（`memory_model.rs` 的 Select/Store 链）一致。
+/// 读写载荷按目标字节序拆分为地址递增的字节。
 /// 地址未知的事件整体跳过并计数。
-fn replay_memory(accesses: &[ReplayAccess]) -> ReplayMemory {
+fn replay_memory(address_width: u32, accesses: &[ReplayAccess]) -> ReplayMemory {
+    assert!((1..=64).contains(&address_width), "输出内存地址位宽须在 1 至 64 位之间");
+    let address_mask = u64::MAX >> (64 - address_width);
     let mut replay = ReplayMemory { pre: BTreeMap::new(), post: BTreeMap::new(), unknown_components: 0 };
     for access in accesses {
         if !access.is_read && access.is_exclusive {
@@ -444,7 +426,7 @@ fn replay_memory(accesses: &[ReplayAccess]) -> ReplayMemory {
                     replay.unknown_components += 1;
                     if let Some(address) = access.address {
                         for index in 0..access.bytes {
-                            let byte_address = address.wrapping_add(u64::from(index));
+                            let byte_address = address.wrapping_add(u64::from(index)) & address_mask;
                             replay.pre.entry(byte_address).or_insert(None);
                             replay.post.insert(byte_address, None);
                         }
@@ -468,7 +450,7 @@ fn replay_memory(accesses: &[ReplayAccess]) -> ReplayMemory {
             }
         };
         for index in 0..access.bytes as usize {
-            let byte_address = address.wrapping_add(index as u64);
+            let byte_address = address.wrapping_add(index as u64) & address_mask;
             let byte = payload.get(index).copied();
             // 首触是读：pre 取读值对应字节；首触是写：初值自由记 None，
             // 不拿写数据编造初值；首触分量查不到模型值（byte 为 None）同样记 None
@@ -479,7 +461,7 @@ fn replay_memory(accesses: &[ReplayAccess]) -> ReplayMemory {
     replay
 }
 
-/// 小端字节序列（不超过 8 字节）转 u64；超长返回 None（RV64 地址恒 64 位）。
+/// 小端字节序列（不超过 8 字节）转 u64；超长返回 None。
 fn le_bytes_to_u64(bytes: &[u8]) -> Option<u64> {
     if bytes.len() > 8 {
         return None;
@@ -496,46 +478,26 @@ fn le_bytes_from_bits(bits: &[bool]) -> Vec<u8> {
         .collect()
 }
 
-/// 经 model 把位向量 Val 物化为小端字节序列。
+/// 使用求解模型将位向量具体化为小端字节序列。
 ///
 /// 支持 Symbolic / Bits / MixedBits；模型取值失败保留原错误，类型不符报错。
-fn materialize_le_bytes<B: BV>(val: &Val<B>, model: &mut Model<'_, B>) -> Result<Vec<u8>, ExecError> {
+fn concretize_le_bytes<B: BV>(val: &Val<B>, model: &mut Model<'_, B>) -> Result<Vec<u8>, ExecError> {
     let invalid = || ExecError::Type(format!("访存值不是具体位向量: {:?}", val), SourceLoc::unknown());
-    match val {
-        Val::Symbolic(sym) => match model.get_var(*sym)? {
-            ModelVal::Exp(Exp::Bits64(bv)) => Ok(bv.to_le_bytes()),
-            ModelVal::Exp(Exp::Bits(ref bits)) => Ok(le_bytes_from_bits(bits)),
-            _ => Err(invalid()),
-        },
-        Val::Bits(bv) => Ok(bv.to_le_bytes()),
-        Val::MixedBits(segments) => {
-            let mut bits = Vec::new();
-            for segment in segments {
-                match segment {
-                    BitsSegment::Concrete(bv) => {
-                        for index in 0..bv.len() {
-                            bits.push(bv.slice(index, 1).expect("混合位串索引必须有效").lower_u64() == 1);
-                        }
-                    }
-                    BitsSegment::Symbolic(sym) => match model.get_var(*sym)? {
-                        ModelVal::Exp(Exp::Bits64(bv)) => {
-                            for index in 0..bv.len() {
-                                bits.push(bv.slice(index, 1).expect("模型位串索引必须有效").lower_u64() == 1);
-                            }
-                        }
-                        ModelVal::Exp(Exp::Bits(ref part)) => bits.extend(part.iter().copied()),
-                        _ => return Err(invalid()),
-                    },
-                }
-            }
-            Ok(le_bytes_from_bits(&bits))
-        }
+    let concrete = match val {
+        Val::Bits(bv) => return Ok(bv.to_le_bytes()),
+        Val::Symbolic(sym) => model.get_var(*sym)?,
+        Val::MixedBits(_) => model.get_exp(&smt_value(val, SourceLoc::unknown())?)?,
+        _ => return Err(invalid()),
+    };
+    match &concrete {
+        ModelVal::Exp(Exp::Bits64(bv)) => Ok(bv.to_le_bytes()),
+        ModelVal::Exp(Exp::Bits(bits)) => Ok(le_bytes_from_bits(bits)),
         _ => Err(invalid()),
     }
 }
 
 /// 将一条事件的必需地址和载荷具体化；错误保留原 SMT Timeout/Type 分类。
-fn materialize_replay_access<B: BV>(
+fn concretize_replay_access<B: BV>(
     is_read: bool,
     is_exclusive: bool,
     write_success: Option<bool>,
@@ -543,17 +505,26 @@ fn materialize_replay_access<B: BV>(
     address: &Val<B>,
     bytes: u32,
     model: &mut Model<'_, B>,
+    byte_order: MemoryByteOrder,
 ) -> Result<ReplayAccess, ExecError> {
-    let address = le_bytes_to_u64(&materialize_le_bytes(address, model)?)
+    let address = le_bytes_to_u64(&concretize_le_bytes(address, model)?)
         .ok_or_else(|| ExecError::Type("访存地址超过64位".to_string(), SourceLoc::unknown()))?;
-    let payload = materialize_le_bytes(payload, model)?;
+    let mut payload = concretize_le_bytes(payload, model)?;
+    if byte_order == MemoryByteOrder::Big {
+        payload.reverse();
+    }
     assert_eq!(payload.len(), bytes as usize, "访存事件的载荷位宽必须与 bytes 一致");
     Ok(ReplayAccess { is_read, is_exclusive, write_success, address: Some(address), bytes, payload: Some(payload) })
 }
 
 /// 把重放得到的字节映射序列化为稀疏连续段：相邻字节且已知性一致时合并为一段，
 /// 段长封顶 8 字节（FmtVal 位向量以 64 位为限）。
-fn memory_spans_json<B: BV>(bytes: &BTreeMap<u64, Option<u8>>, shared_state: &SharedState<B>) -> Vec<MemorySpanJson> {
+fn memory_spans_json<B: BV>(
+    bytes: &BTreeMap<u64, Option<u8>>,
+    shared_state: &SharedState<B>,
+    address_width: u32,
+    byte_order: MemoryByteOrder,
+) -> Vec<MemorySpanJson> {
     let fmt_bits = |value: u64, len: u32| -> String {
         FmtVal::from_exp(&Exp::Bits64(isla_lib::bitvector::b64::B64::new(value, len)))
             .expect("FmtVal 必须能格式化 64 位以内的具体位向量")
@@ -578,13 +549,14 @@ fn memory_spans_json<B: BV>(bytes: &BTreeMap<u64, Option<u8>>, shared_state: &Sh
         let value = if first.is_some() {
             let mut value = 0u64;
             for (index, byte) in run.iter().enumerate() {
-                value |= u64::from(byte.expect("已知段内的字节内容必须存在")) << (8 * index);
+                let bit = byte_order.value_byte_index(index as u32, run.len() as u32) * 8;
+                value |= u64::from(byte.expect("已知段内的字节内容必须存在")) << bit;
             }
             Some(fmt_bits(value, (run.len() * 8) as u32))
         } else {
             None
         };
-        spans.push(MemorySpanJson { address: fmt_bits(address, 64), bytes: run.len() as u32, value });
+        spans.push(MemorySpanJson { address: fmt_bits(address, address_width), bytes: run.len() as u32, value });
     }
     spans
 }
@@ -592,6 +564,7 @@ fn memory_spans_json<B: BV>(bytes: &BTreeMap<u64, Option<u8>>, shared_state: &Sh
 /// 一次模型求值同时取得访存事件及其前后态。只有首次写入且从未读过的旧字节
 /// 没有观测值；地址、读值、写数据和写入结果均是必需字段。
 fn materialize_memory_witness<B: BV>(
+    target: &dyn Target<B>,
     events: &[(Event<B>, Option<Exp<Sym>>)],
     model: &mut Model<'_, B>,
     shared_state: &SharedState<B>,
@@ -601,6 +574,7 @@ fn materialize_memory_witness<B: BV>(
     };
     let mut memory_events = Vec::with_capacity(events.len());
     let mut replay_accesses = Vec::with_capacity(events.len());
+    let byte_order = target.memory_byte_order();
     for (index, (event, guard)) in events.iter().enumerate() {
         if let Some(guard) = guard {
             match model.get_exp(guard)? {
@@ -611,7 +585,7 @@ fn materialize_memory_witness<B: BV>(
         }
         match event {
             Event::ReadMem { value, address, bytes, region, opts, .. } => {
-                let access = materialize_replay_access(true, false, None, value, address, *bytes, model)?;
+                let access = concretize_replay_access(true, false, None, value, address, *bytes, model, byte_order)?;
                 if access.address.is_none() {
                     return Err(invalid(index, "address"));
                 }
@@ -634,7 +608,7 @@ fn materialize_memory_witness<B: BV>(
                     ModelVal::Exp(Exp::Bool(result)) => result,
                     _ => return Err(invalid(index, "write-result")),
                 };
-                let access = materialize_replay_access(
+                let access = concretize_replay_access(
                     false,
                     opts.is_exclusive(),
                     if opts.is_exclusive() { Some(result) } else { None },
@@ -642,6 +616,7 @@ fn materialize_memory_witness<B: BV>(
                     address,
                     *bytes,
                     model,
+                    byte_order,
                 )?;
                 if access.address.is_none() {
                     return Err(invalid(index, "address"));
@@ -667,9 +642,14 @@ fn materialize_memory_witness<B: BV>(
             _ => panic!("materialize_memory_witness 仅接收访存事件"),
         }
     }
-    let replay = replay_memory(&replay_accesses);
+    let address_width = target.memory_address_width();
+    let replay = replay_memory(address_width, &replay_accesses);
     assert_eq!(replay.unknown_components, 0, "已完整具体化的访存事件不得产生未知分量");
-    Ok((memory_events, memory_spans_json(&replay.pre, shared_state), memory_spans_json(&replay.post, shared_state)))
+    Ok((
+        memory_events,
+        memory_spans_json(&replay.pre, shared_state, address_width, byte_order),
+        memory_spans_json(&replay.post, shared_state, address_width, byte_order),
+    ))
 }
 
 #[allow(non_camel_case_types)]
@@ -912,15 +892,6 @@ impl SolveCollectorState {
     /// P3：encdec 守卫回环拒绝一条非法编码变体路径。
     fn record_encdec_guard_reject(&mut self) {
         self.encdec_guard_rejects += 1;
-    }
-}
-
-fn dump_unsat_path<B: BV>(solver: &mut Solver<B>, clause: &str, thread: usize) {
-    if let Ok(dir) = std::env::var("ISLA_RISCV_DUMP_UNSAT_DIR") {
-        std::fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("创建 Unsat dump 目录 {} 失败: {}", dir, error));
-        let path = format!("{}/unsat_{}_t{}.smt2", dir, clause, thread);
-        solver.dump_solver(&path);
-        log!(log::SYM_EXEC, &format!("已导出 Unsat 路径求解器: {}", path));
     }
 }
 
@@ -1336,7 +1307,7 @@ pub fn solve_state_main<'ir, B: BV>(
 
     // 添加扩展对应的 clause
     for ext in extensions {
-        let ext_clauses = get_extension_clauses(ext);
+        let ext_clauses = target.extension_clauses(ext);
         if ext_clauses.is_empty() {
             log!(log::SYM_EXEC, &format!("警告: 未知扩展 '{}'", ext));
             success = false;
@@ -1346,7 +1317,7 @@ pub fn solve_state_main<'ir, B: BV>(
 
     // 根据汇编指令名查找对应的 clause
     if !instruction_names.is_empty() {
-        let instruction_map = list_instructions(shared_state, regs, lets);
+        let instruction_map = list_instructions(target, shared_state, regs, lets);
         for inst_name in instruction_names {
             let mut found = false;
             for (clause_display_name, names) in &instruction_map {
@@ -1364,7 +1335,7 @@ pub fn solve_state_main<'ir, B: BV>(
 
     // --all 模式：执行所有 clause
     if run_all {
-        clause_set.extend(get_all_clause_names(shared_state));
+        clause_set.extend(get_all_clause_names(target, shared_state));
     }
 
     #[cfg(not(feature = "tracetool"))]
@@ -1455,7 +1426,7 @@ pub fn solve_state_main<'ir, B: BV>(
                 let conflict = encoding_slices
                     .iter()
                     .filter(|slice| normalize_clause_name(&slice.clause) == clause)
-                    .any(|slice| slice.prestate.contains_key(&csr.name));
+                    .any(|slice| slice.prestate.contains_key(csr.register_name()));
                 conflict.then(|| {
                     format!(
                         "编码分片 prestate 钉值 {} 与 [symbolic_registers] 同名冲突（符号化 CSR 不能再钉具体值）",
@@ -1492,7 +1463,6 @@ pub fn solve_state_main<'ir, B: BV>(
                 memory_regions,
                 shared_state,
                 regs,
-                lets,
                 &fixed_inputs.prestate,
             ) {
                 Ok(batches) => batches,
@@ -1853,29 +1823,8 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
     let mut solver = Solver::new(&ctx);
     let mut symbolic_regs = regs.clone();
 
-    // 数组内存模型装配：同址读写一致。数组常量必须在下方生成 checkpoint
-    // 之前声明，使所有执行路径共享初始数组定义；每个 clause 的内存克隆通过
-    // Clone 快照保留回调，各路径独立持有数组状态。
-    // ISLA_RISCV_MEMORY_MODEL=array（默认）启用，fresh 退回旧的独立变量行为。
-    // 默认全符号化——符号读写地址全域自由、内容来自字节数组，
-    // 可访问性/trap 交给模型自身 PMA/PMP，成功与 fault 路径并存；
-    // [[memory_regions]] 的 excluded（判死）区域把"落到这段就 Unsat"的语义
-    // 下推到内存层（符号地址 NOT 链 + 立即判死，具体地址直接 Err）。
-    // 零配置（未声明 [[memory_regions]]）语义：地址与数组内容全部符号化，
-    // 不再依赖默认区域救活；
-    // ISLA_RISCV_DEFAULT_SYM_RAM=1 可显式要求补默认符号 RAM（对齐
-    // riscv64_difftest_mem.toml 的 sym_ram，供 difftest 重放兜底）。
-    let initial_memory = if memory_model::array_model_enabled() {
-        initial_memory.map(|mut memory| {
-            // Sail 的 Mem_read_request/Mem_write_request 地址固定为 bits(64)。
-            // RV32 的物理地址先从 34 位零扩到 64 位，不能用 XLEN 声明数组索引。
-            memory = memory_builder::ensure_solve_state_memory(memory, memory_builder::default_sym_ram_enabled());
-            memory_model::install_seq_memory(&mut memory, 64, &mut solver);
-            memory
-        })
-    } else {
-        initial_memory
-    };
+    // 数组和其他目标回调须先于 checkpoint 声明共享符号。
+    let initial_memory = target.initialize_memory(initial_memory, &mut solver);
 
     // pre-state 主动符号化：遍历 target 提供的寄存器、按类型符号化并覆盖，返回 PreStateCtx 供求解后取 pre-state。
     target.setup_pre_state(&mut symbolic_regs, lets, shared_state, &mut solver, &fixed_inputs.prestate)?;
@@ -1887,14 +1836,14 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
     // （isarch_main 已给出用户友好报错，此处是防御兜底）。
     if !target.symbolic_csrs().is_empty() {
         for csr in target.symbolic_csrs() {
-            let Some(name) = shared_state.symtab.get(&zencode::encode(&csr.name)) else {
+            let Some(name) = shared_state.symtab.get(&zencode::encode(csr.register_name())) else {
                 panic!("防御性编程：符号化 CSR {} 不在当前 IR symtab", csr.name);
             };
             if fixed_inputs.prestate.contains_key(&name) {
                 panic!("防御性编程：--prestate {} 与 [symbolic_registers] 同名冲突", csr.name);
             }
         }
-        target.apply_symbolic_csrs_to_registers(&mut symbolic_regs, shared_state, &mut solver)?;
+        target.apply_symbolic_csrs_to_registers(&mut symbolic_regs, shared_state, lets, &mut solver)?;
     }
 
     // target 的执行期初始化须先于首次 SAT 与 checkpoint，声明由后续所有路径共享。
@@ -1908,11 +1857,6 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         &mut solver,
         SourceLoc::unknown(),
     )?;
-
-    //不要删掉这个注释！！！留着以后改pmp的时候用
-    /* if target.pmp_symbolic() {
-        target.apply_symbolic_pmp_to_registers(&shared_state.symtab, &mut symbolic_regs, shared_state, &mut solver)?;
-    } */
 
     // 先区分互相矛盾的前态与真正的空编码域，求解不确定仍作为错误传播。
     match solver.check_candidate_sat(SourceLoc::unknown()) {
@@ -2459,7 +2403,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                         match solver.check_sat(SourceLoc::unknown()) {
                             isla_lib::smt::SmtResult::Sat => (),
                             isla_lib::smt::SmtResult::Unsat => {
-                                dump_unsat_path(&mut solver, instruction_name, thread);
+                                target.dump_unsat_path(&mut solver, instruction_name, thread);
                                 return;
                             }
                             other => {
@@ -2612,7 +2556,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                             }
                             if smt_result != isla_lib::smt::SmtResult::Sat {
                                 if smt_result == isla_lib::smt::SmtResult::Unsat {
-                                    dump_unsat_path(&mut solver, instruction_name, thread);
+                                    target.dump_unsat_path(&mut solver, instruction_name, thread);
                                     return;
                                 }
                                 let error = match smt_result {
@@ -2694,6 +2638,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                                 concrete_regs.assign(*name, concrete, shared_state);
                                             }
                                             let asm_opt = match try_get_assembly_name(
+                                                target,
                                                 arg_val.clone(),
                                                 shared_state,
                                                 &concrete_regs,
@@ -2733,7 +2678,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                                     // mapping 成功后，分别处理无编码和编码格式化失败。
                                                     match encoded {
                                                         Some(val) => {
-                                                            if !allow_reserved_encodings() {
+                                                            if !target.allow_reserved_encodings() {
                                                                 let expected_ctor = match &arg_val {
                                                                     Val::Ctor(ctor, _) => *ctor,
                                                                     other => {
@@ -2969,7 +2914,8 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
                                             return;
                                         }
                                     };
-                                    let witness = materialize_memory_witness(&trace_events, &mut model, shared_state);
+                                    let witness =
+                                        materialize_memory_witness(target, &trace_events, &mut model, shared_state);
                                     (memory_events, pre_memory, post_memory) = match witness {
                                         Ok(witness) => witness,
                                         Err(error) => {
@@ -3184,7 +3130,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
         log!(
             log::SYM_EXEC,
             &format!(
-                "{} encdec 守卫过滤拒绝 {} 条非法编码变体（execute 域越过 encdec 守卫，ISLA_RISCV_ALLOW_RESERVED_ENCODINGS=1 可保留）",
+                "{} encdec 守卫过滤拒绝 {} 条非法编码变体（execute 域越过 encdec 守卫）",
                 instruction_name, state.encdec_guard_rejects
             )
         );
@@ -3267,6 +3213,7 @@ pub(super) fn run_symbolic_execute_with_target<'ir, B: BV>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::target::riscv::INSTRUCTION_CODECS;
     use super::*;
     use isla_lib::bitvector::b129::B129;
     use isla_lib::bitvector::b64::B64;
@@ -3598,14 +3545,18 @@ mod tests {
 
     #[test]
     fn fixed_instruction_bits保留压缩和普通编码宽度() {
-        assert_eq!(parse_fixed_instruction_bits("0x6008").unwrap(), FixedInstruction { bits: 0x6008, width: 16 });
+        let target = super::super::target::RV64::<B64>::default();
         assert_eq!(
-            parse_fixed_instruction_bits("0x0000b183").unwrap(),
+            parse_fixed_instruction_bits("0x6008", &target).unwrap(),
+            FixedInstruction { bits: 0x6008, width: 16 }
+        );
+        assert_eq!(
+            parse_fixed_instruction_bits("0x0000b183", &target).unwrap(),
             FixedInstruction { bits: 0x0000b183, width: 32 }
         );
-        assert!(parse_fixed_instruction_bits("0x6").is_err());
-        assert!(parse_fixed_instruction_bits("0x00006008").is_err());
-        assert!(parse_fixed_instruction_bits("6008").is_err());
+        assert!(parse_fixed_instruction_bits("0x6", &target).is_err());
+        assert!(parse_fixed_instruction_bits("0x00006008", &target).is_err());
+        assert!(parse_fixed_instruction_bits("6008", &target).is_err());
     }
 
     /// 译码守卫读寄存器的最小 IR 函数：`return = (mstatus != 0x600)`。
@@ -3695,8 +3646,8 @@ mod tests {
         regs.insert(register, false, UVal::Uninit(shared.registers.get(&register).unwrap()));
         let config = isla_lib::config::SymbolicRegisterConfig {
             name: "cur_privilege".into(),
-            pin_mask: 0,
-            pin_value: 0,
+            pin_mask: 0u64.into(),
+            pin_value: 0u64.into(),
             nonzero_groups: vec![],
             derive_bit: None,
             allowed: Some(vec!["User".into(), "Supervisor".into()]),
@@ -4053,6 +4004,12 @@ mod tests {
             renamed: Option<(Name, Name)>,
         }
         impl Target<B64> for EncodingTarget {
+            fn instruction_union(&self) -> &'static str {
+                "zTestInstruction"
+            }
+            fn assembly_function(&self) -> &'static str {
+                "zTestAssembly"
+            }
             fn instruction_codecs(&self) -> &'static [InstructionCodec] {
                 INSTRUCTION_CODECS
             }
@@ -4113,7 +4070,7 @@ mod tests {
         }
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let mut symtab = Symtab::new();
-        let instruction = symtab.intern("zinstruction");
+        let instruction = symtab.intern("zTestInstruction");
         let result_type = symtab.intern("zExecutionResult");
         let clause =
             if store { "zSTORE".to_string() } else { format!("zENCODING_GUARD_{}_{}", std::process::id(), mode as u8) };
@@ -4123,7 +4080,7 @@ mod tests {
         let execute_as = symtab.intern(if renamed { "zResumeWith" } else { "zExecuteAs" });
         let payload = symtab.intern("zENCODING_PAYLOAD");
         let execute = symtab.intern(if renamed { "zdispatch_instruction" } else { "zexecute" });
-        let assembly = symtab.intern("zassembly_forwards");
+        let assembly = symtab.intern("zTestAssembly");
         let normal = symtab.intern("zencdec_forwards");
         let compressed = symtab.intern("zencdec_compressed_forwards");
         let argument = symtab.intern("zargument");
@@ -4544,7 +4501,7 @@ mod tests {
                 serde_json::from_reader(std::fs::File::open(cache_dir.join("manifest.json")).unwrap()).unwrap();
             assert_eq!(manifest["normal_paths"], 1);
             assert_eq!(manifest["model_exception_paths"], 0);
-            assert_eq!(manifest["schema_version"], 10);
+            assert_eq!(manifest["schema_version"], super::super::path_cache::CACHE_SCHEMA_VERSION);
             assert_eq!(manifest["completeness"], "complete");
             for summary in [&manifest["errors"], &data["summary"]] {
                 let fields = summary.as_object().unwrap();
@@ -4790,12 +4747,17 @@ mod tests {
     #[test]
     fn collector_concretizes_wide_vector_pre_and_post_state() {
         use super::super::target::{PreStateCtx, Target};
-        use isla_lib::bitvector::bit_vector_from_str;
 
         struct VectorTarget {
             pre_state: PreStateCtx<B129>,
         }
         impl Target<B129> for VectorTarget {
+            fn instruction_union(&self) -> &'static str {
+                "zTestInstruction"
+            }
+            fn assembly_function(&self) -> &'static str {
+                "zTestAssembly"
+            }
             fn instruction_codecs(&self) -> &'static [InstructionCodec] {
                 INSTRUCTION_CODECS
             }
@@ -4811,8 +4773,29 @@ mod tests {
             fn xlen(&self) -> &'static str {
                 "64"
             }
+            fn register_bit_width(&self, name: &str, lets: &Bindings<B129>, symtab: &Symtab) -> Option<u32> {
+                assert_eq!(name, "vec_reg0");
+                let value = &lets[&symtab.lookup("zslot_width")];
+                let UVal::Init(Val::I64(width)) = value else { panic!("缺少槽位宽度") };
+                Some(u32::try_from(*width).unwrap())
+            }
+            fn constrain_pre_state<'ir>(
+                &mut self,
+                lets: &Bindings<'ir, B129>,
+                shared: &SharedState<'ir, B129>,
+                solver: &mut Solver<B129>,
+            ) -> Result<(), ExecError> {
+                let width = self.register_bit_width("vec_reg0", lets, &shared.symtab).unwrap();
+                let mut bits = vec![false; width as usize];
+                bits[1] = true;
+                bits[4] = true;
+                bits[width as usize - 1] = true;
+                let value = self.pre_state.get_from_str("vec_reg0", &shared.symtab).unwrap();
+                solver.assert_eq(isla_lib::primop_util::smt_value(value, SourceLoc::unknown())?, Exp::Bits(bits));
+                Ok(())
+            }
             fn reg_list(&self) -> Vec<String> {
-                vec!["vr0".to_string()]
+                vec!["vec_reg0".to_string()]
             }
             fn pre_state(&self) -> &PreStateCtx<B129> {
                 &self.pre_state
@@ -4823,22 +4806,27 @@ mod tests {
         }
 
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-        for width in [128_u32, 129, 256, 512] {
+        for (width, expected_pre, expected_post) in [
+            (128, "128'h8000_0000_0000_0000_0000_0000_0000_0012", "128'h7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffed"),
+            (129, "129'h1_0000_0000_0000_0000_0000_0000_0000_0012", "129'h0_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffed"),
+            (256, "256'h8000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0012", "256'h7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffed"),
+            (512, "512'h8000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0012", "512'h7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffed"),
+        ] {
             let mut symtab = Symtab::new();
-            let instruction = symtab.intern("zinstruction");
+            let instruction = symtab.intern("zTestInstruction");
             let result = symtab.intern("zExecutionResult");
             let clause = format!("zWIDE_STATE_{}_{}", std::process::id(), width);
             let requested = symtab.intern(&clause);
             let retire = symtab.intern("zRetire_Success");
-            let assembly = symtab.intern("zassembly_forwards");
+            let assembly = symtab.intern("zTestAssembly");
             let encoder = symtab.intern("zencdec_forwards");
             let execute = symtab.intern("zexecute");
             let argument = symtab.intern("zargument");
-            let vr0 = symtab.intern("zvr0");
-            let vlen = symtab.intern("zvlen");
+            let vector_reg = symtab.intern("zvec_reg0");
+            let slot_width = symtab.intern("zslot_width");
             let info = SourceLoc::unknown();
             let mut defs = vec![
-                Def::Register(vr0, Ty::AnyBits, vec![]),
+                Def::Register(vector_reg, Ty::AnyBits, vec![]),
                 Def::Union(instruction, vec![(requested, Ty::Unit)]),
                 Def::Union(result, vec![(retire, Ty::Unit)]),
                 Def::Val(execute, vec![Ty::Union(instruction)], Ty::Union(result)),
@@ -4847,9 +4835,9 @@ mod tests {
                     vec![argument],
                     vec![
                         Instr::PrimopUnary(
-                            Loc::Id(vr0),
+                            Loc::Id(vector_reg),
                             isla_lib::primop::unary_primops::<B129>()["not_bits"],
-                            isla_lib::ir::Exp::Id(vr0),
+                            isla_lib::ir::Exp::Id(vector_reg),
                             info,
                         ),
                         Instr::Call(Loc::Id(RETURN), false, retire, vec![isla_lib::ir::Exp::Unit], info),
@@ -4886,9 +4874,9 @@ mod tests {
                 directory: PathBuf::new(),
             });
             let mut regs = RegisterBindings::new();
-            regs.insert(vr0, false, UVal::Uninit(&Ty::AnyBits));
+            regs.insert(vector_reg, false, UVal::Uninit(&Ty::AnyBits));
             let mut lets = Bindings::default();
-            lets.insert(vlen, UVal::Init(Val::I64(i64::from(width))));
+            lets.insert(slot_width, UVal::Init(Val::I64(i64::from(width))));
             let mut target = VectorTarget { pre_state: PreStateCtx::new() };
             let outcome = run_symbolic_execute_with_target(
                 &mut target,
@@ -4912,16 +4900,8 @@ mod tests {
             .unwrap();
             let json = batch_json(&outcome);
             assert_eq!(json["gen"].as_array().unwrap().len(), 1, "宽度{width}不能静默丢掉完成路径");
-            let state_bits = |field: &str| {
-                let text = json["gen"][0][field]["vr0"].as_str().unwrap();
-                let (size, hex) = text.split_once("'h").unwrap();
-                assert_eq!(size, width.to_string());
-                let bits = bit_vector_from_str(&format!("0x{}", hex.replace('_', ""))).unwrap();
-                bits[..width as usize].to_vec()
-            };
-            let pre = state_bits("isa-state-complete");
-            let post = state_bits("isa-state-post");
-            assert_eq!(post, pre.into_iter().map(|bit| !bit).collect::<Vec<_>>());
+            assert_eq!(json["gen"][0]["isa-state-complete"], serde_json::json!({"vec_reg0": expected_pre}));
+            assert_eq!(json["gen"][0]["isa-state-post"], serde_json::json!({"vec_reg0": expected_post}));
             assert_eq!(json["gen"][0]["test-ins-encdec"], "32'h0000_0013");
         }
     }
@@ -4936,6 +4916,12 @@ mod tests {
             expected: Option<B64>,
         }
         impl Target<B64> for ConstrainedTarget {
+            fn instruction_union(&self) -> &'static str {
+                "zTestInstruction"
+            }
+            fn assembly_function(&self) -> &'static str {
+                "zTestAssembly"
+            }
             fn instruction_codecs(&self) -> &'static [InstructionCodec] {
                 INSTRUCTION_CODECS
             }
@@ -4982,13 +4968,13 @@ mod tests {
 
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let mut symtab = Symtab::new();
-        let instruction = symtab.intern("zinstruction");
+        let instruction = symtab.intern("zTestInstruction");
         let result = symtab.intern("zExecutionResult");
         // 官方浮点clause触发真实collector中的见证偏好，不直接调用生产helper。
         let clause = "zF_BIN_RM_TYPE_S".to_string();
         let requested = symtab.intern(&clause);
         let retire = symtab.intern("zRetire_Success");
-        let assembly = symtab.intern("zassembly_forwards");
+        let assembly = symtab.intern("zTestAssembly");
         let encoder = symtab.intern("zencdec_forwards");
         let execute = symtab.intern("zexecute");
         let argument = symtab.intern("zargument");
@@ -5105,13 +5091,13 @@ mod tests {
         {
             let clause = format!("zCATALOG_RESULT_{}_{}", std::process::id(), index);
             let mut symtab = Symtab::new();
-            let instruction = symtab.intern("zinstruction");
+            let instruction = symtab.intern(super::super::target::RV64::<B64>::default().instruction_union());
             let result = symtab.intern("zExecutionResult");
             let requested = symtab.intern(&clause);
             let returned_name = zencode::encode(result_name);
             let returned = symtab.intern(&returned_name);
             let execute = symtab.intern("zexecute");
-            let assembly = symtab.intern("zassembly_forwards");
+            let assembly = symtab.intern(super::super::target::RV64::<B64>::default().assembly_function());
             let encoder = symtab.intern("zencdec_forwards");
             let argument = symtab.intern("zargument");
             let fork = symtab.intern("zfork");
@@ -5620,7 +5606,13 @@ mod tests {
         if let Event::WriteMem { value, .. } = &mut write {
             *value = write_result;
         }
-        let (events, pre, post) = materialize_memory_witness(&[(write, None)], &mut model, &shared_state).unwrap();
+        let (events, pre, post) = materialize_memory_witness(
+            &super::super::target::RV64::default(),
+            &[(write, None)],
+            &mut model,
+            &shared_state,
+        )
+        .unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(pre.len(), 1);
         assert_eq!(pre[0].value, None);
@@ -5629,7 +5621,13 @@ mod tests {
         if let Event::ReadMem { address, .. } = &mut invalid_read {
             *address = Val::Symbolic(Sym::from_u32(999));
         }
-        assert!(materialize_memory_witness(&[(invalid_read, None)], &mut model, &shared_state).is_err());
+        assert!(materialize_memory_witness(
+            &super::super::target::RV64::default(),
+            &[(invalid_read, None)],
+            &mut model,
+            &shared_state
+        )
+        .is_err());
     }
 
     /// 轨迹是逆时间序（smt.rs Trace::to_vec 先最新段、段内反向），
@@ -5673,7 +5671,7 @@ mod tests {
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);
         let mut memory = Memory::<B64>::new();
-        memory_model::install_seq_memory(&mut memory, 64, &mut solver);
+        isla_lib::memory::install_seq_memory(&mut memory, 64, &mut solver, true);
         let address = Val::Bits(B64::new(0x8000_1000, 64));
         let before =
             memory.read(Val::Unit, address.clone(), Val::I128(1), &mut solver, false, ReadOpts::default()).unwrap();
@@ -5697,22 +5695,37 @@ mod tests {
         let accesses: Vec<_> = trace
             .into_iter()
             .map(|event| match event {
-                Event::ReadMem { value, address, bytes, .. } => {
-                    materialize_replay_access(true, false, None, value, address, *bytes, &mut model).unwrap()
-                }
-                Event::WriteMem { address, data, bytes, opts, .. } => {
-                    materialize_replay_access(false, opts.is_exclusive(), None, data, address, *bytes, &mut model)
-                        .unwrap()
-                }
+                Event::ReadMem { value, address, bytes, .. } => concretize_replay_access(
+                    true,
+                    false,
+                    None,
+                    value,
+                    address,
+                    *bytes,
+                    &mut model,
+                    MemoryByteOrder::Little,
+                )
+                .unwrap(),
+                Event::WriteMem { address, data, bytes, opts, .. } => concretize_replay_access(
+                    false,
+                    opts.is_exclusive(),
+                    None,
+                    data,
+                    address,
+                    *bytes,
+                    &mut model,
+                    MemoryByteOrder::Little,
+                )
+                .unwrap(),
                 other => panic!("非访存事件: {:?}", other),
             })
             .collect();
-        let replay = replay_memory(&accesses);
+        let replay = replay_memory(64, &accesses);
         assert_eq!(replay.pre, BTreeMap::from([(0x8000_1000, Some(0x11))]));
         assert_eq!(replay.post, BTreeMap::from([(0x8000_1000, Some(0xA5))]));
         assert_eq!(replay.unknown_components, 0);
         let shared_state: SharedState<B64> = SharedState::empty(Symtab::new());
-        let spans = memory_spans_json(&replay.post, &shared_state);
+        let spans = memory_spans_json(&replay.post, &shared_state, 64, MemoryByteOrder::Little);
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].value.as_deref(), Some("8'ha5"));
     }
@@ -5723,10 +5736,13 @@ mod tests {
 
     #[test]
     fn replay_memory_先读后写() {
-        let replay = replay_memory(&[
-            replay_access(true, Some(0x100), 4, Some(vec![0xDD, 0xCC, 0xBB, 0xAA])),
-            replay_access(false, Some(0x100), 4, Some(vec![0x44, 0x33, 0x22, 0x11])),
-        ]);
+        let replay = replay_memory(
+            64,
+            &[
+                replay_access(true, Some(0x100), 4, Some(vec![0xDD, 0xCC, 0xBB, 0xAA])),
+                replay_access(false, Some(0x100), 4, Some(vec![0x44, 0x33, 0x22, 0x11])),
+            ],
+        );
 
         // 首触是读：pre 取读值对应字节（小端拆分）
         assert_eq!(
@@ -5743,10 +5759,13 @@ mod tests {
 
     #[test]
     fn replay_memory_写后再读同地址() {
-        let replay = replay_memory(&[
-            replay_access(false, Some(0x100), 4, Some(vec![0x44, 0x33, 0x22, 0x11])),
-            replay_access(true, Some(0x100), 4, Some(vec![0x44, 0x33, 0x22, 0x11])),
-        ]);
+        let replay = replay_memory(
+            64,
+            &[
+                replay_access(false, Some(0x100), 4, Some(vec![0x44, 0x33, 0x22, 0x11])),
+                replay_access(true, Some(0x100), 4, Some(vec![0x44, 0x33, 0x22, 0x11])),
+            ],
+        );
 
         // 首触是写：该字节初值自由，pre 输出 null，不拿写数据编造初值
         assert_eq!(replay.pre, BTreeMap::from([(0x100, None), (0x101, None), (0x102, None), (0x103, None)]));
@@ -5759,10 +5778,13 @@ mod tests {
 
     #[test]
     fn replay_memory_四字节写后读中间一字节() {
-        let replay = replay_memory(&[
-            replay_access(false, Some(0x100), 4, Some(vec![0xDD, 0xCC, 0xBB, 0xAA])),
-            replay_access(true, Some(0x102), 1, Some(vec![0xBB])),
-        ]);
+        let replay = replay_memory(
+            64,
+            &[
+                replay_access(false, Some(0x100), 4, Some(vec![0xDD, 0xCC, 0xBB, 0xAA])),
+                replay_access(true, Some(0x102), 1, Some(vec![0xBB])),
+            ],
+        );
 
         // 0x102 首触是写：pre 为 null；读回值等于写数据第 2 字节（小端）
         assert_eq!(replay.pre, BTreeMap::from([(0x100, None), (0x101, None), (0x102, None), (0x103, None)]));
@@ -5777,7 +5799,7 @@ mod tests {
         let mut failed_write = replay_access(false, Some(0x100), 1, Some(vec![0xA5]));
         failed_write.is_exclusive = true;
         failed_write.write_success = Some(false);
-        let replay = replay_memory(&[replay_access(true, Some(0x100), 1, Some(vec![0x11])), failed_write]);
+        let replay = replay_memory(64, &[replay_access(true, Some(0x100), 1, Some(vec![0x11])), failed_write]);
         assert_eq!(replay.pre, BTreeMap::from([(0x100, Some(0x11))]));
         assert_eq!(replay.post, BTreeMap::from([(0x100, Some(0x11))]));
     }
@@ -5786,7 +5808,7 @@ mod tests {
     fn replay_memory_普通写返回假仍提交() {
         let mut ordinary_write = replay_access(false, Some(0x100), 1, Some(vec![0xA5]));
         ordinary_write.write_success = Some(false);
-        let replay = replay_memory(&[replay_access(true, Some(0x100), 1, Some(vec![0x11])), ordinary_write]);
+        let replay = replay_memory(64, &[replay_access(true, Some(0x100), 1, Some(vec![0x11])), ordinary_write]);
         assert_eq!(replay.pre, BTreeMap::from([(0x100, Some(0x11))]));
         assert_eq!(replay.post, BTreeMap::from([(0x100, Some(0xA5))]));
     }
@@ -5796,7 +5818,7 @@ mod tests {
         let mut unknown_write = replay_access(false, Some(0x100), 1, Some(vec![0xA5]));
         unknown_write.is_exclusive = true;
         unknown_write.write_success = None;
-        let replay = replay_memory(&[replay_access(true, Some(0x100), 1, Some(vec![0x11])), unknown_write]);
+        let replay = replay_memory(64, &[replay_access(true, Some(0x100), 1, Some(vec![0x11])), unknown_write]);
         assert_eq!(replay.pre, BTreeMap::from([(0x100, Some(0x11))]));
         assert_eq!(replay.post, BTreeMap::from([(0x100, None)]));
         assert_eq!(replay.unknown_components, 1);
@@ -5804,10 +5826,10 @@ mod tests {
 
     #[test]
     fn replay_memory_未知分量计数() {
-        let replay = replay_memory(&[
-            replay_access(true, None, 4, Some(vec![0, 0, 0, 0])),
-            replay_access(false, Some(0x100), 2, None),
-        ]);
+        let replay = replay_memory(
+            64,
+            &[replay_access(true, None, 4, Some(vec![0, 0, 0, 0])), replay_access(false, Some(0x100), 2, None)],
+        );
 
         // 地址未知：整条事件无法定位字节；数据未知：字节计入触碰但内容为 null
         assert_eq!(replay.unknown_components, 2);
@@ -5817,7 +5839,7 @@ mod tests {
 
     #[test]
     fn replay_memory_无区域时地址按位向量回绕() {
-        let replay = replay_memory(&[replay_access(true, Some(u64::MAX), 2, Some(vec![0x11, 0x22]))]);
+        let replay = replay_memory(64, &[replay_access(true, Some(u64::MAX), 2, Some(vec![0x11, 0x22]))]);
         assert_eq!(replay.pre, BTreeMap::from([(0, Some(0x22)), (u64::MAX, Some(0x11))]));
         assert_eq!(replay.post, replay.pre);
     }
@@ -5832,7 +5854,7 @@ mod tests {
         bytes.insert(0x103, None);
         bytes.insert(0x110, Some(0xAB));
 
-        let spans = memory_spans_json(&bytes, &shared_state);
+        let spans = memory_spans_json(&bytes, &shared_state, 64, MemoryByteOrder::Little);
 
         assert_eq!(spans.len(), 3, "已知/未知混排时按已知性切分连续段");
         assert_eq!(
@@ -5850,7 +5872,7 @@ mod tests {
     }
 
     #[test]
-    fn materialize_le_bytes_物化符号与具体值() {
+    fn concretize_le_bytes_符号与具体值() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);
@@ -5863,14 +5885,70 @@ mod tests {
 
         let mut model = Model::new(&solver);
         assert_eq!(
-            materialize_le_bytes(&Val::Bits(B64::new(0x11223344, 32)), &mut model).unwrap(),
+            concretize_le_bytes(&Val::Bits(B64::new(0x11223344, 32)), &mut model).unwrap(),
             vec![0x44, 0x33, 0x22, 0x11]
         );
-        assert_eq!(materialize_le_bytes(&Val::Symbolic(sym), &mut model).unwrap(), vec![0xDD, 0xCC, 0xBB, 0xAA]);
+        assert_eq!(concretize_le_bytes(&Val::Symbolic(sym), &mut model).unwrap(), vec![0xDD, 0xCC, 0xBB, 0xAA]);
     }
 
     #[test]
-    fn materialize_le_bytes_宽混合位串不截断高位() {
+    fn 混合位串见证按目标字节序拆分() {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), isla_lib::smt::SmtResult::Sat);
+        let mut model = Model::new(&solver);
+        let payload =
+            Val::MixedBits(vec![BitsSegment::Concrete(B64::new(0x12, 8)), BitsSegment::Concrete(B64::new(0x34, 8))]);
+        for (order, expected) in [(MemoryByteOrder::Big, [0x12, 0x34]), (MemoryByteOrder::Little, [0x34, 0x12])] {
+            let access = concretize_replay_access(
+                true,
+                false,
+                None,
+                &payload,
+                &Val::Bits(B64::new(0x1000, 64)),
+                2,
+                &mut model,
+                order,
+            )
+            .unwrap();
+            assert_eq!(access.payload.as_deref(), Some(expected.as_slice()));
+        }
+    }
+
+    #[test]
+    fn 大端直接读取具体区域的值与见证字节一致() {
+        use super::super::input_plan_tests::TestTarget;
+        use isla_lib::memory::Memory;
+        use isla_lib::smt::{ReadOpts, SmtResult};
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut memory = Memory::new();
+        memory.add_concrete_region(0x1000..0x1002, HashMap::from([(0x1000, 0x12), (0x1001, 0x34)]));
+        let target = TestTarget::default();
+        let memory = target.initialize_memory(Some(memory), &mut solver).unwrap();
+        let address = Val::Bits(B64::new(0x1000, 32));
+        let value =
+            memory.read(Val::Unit, address.clone(), Val::I128(2), &mut solver, false, ReadOpts::ifetch()).unwrap();
+        assert_eq!(value, Val::Bits(B64::new(0x1234, 16)));
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
+        let access = concretize_replay_access(
+            true,
+            false,
+            None,
+            &value,
+            &address,
+            2,
+            &mut Model::new(&solver),
+            target.memory_byte_order(),
+        )
+        .unwrap();
+        assert_eq!(access.payload.as_deref(), Some([0x12, 0x34].as_slice()));
+    }
+
+    #[test]
+    fn concretize_le_bytes_宽混合位串不截断高位() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         use isla_lib::bitvector::b129::B129;
         let context = Context::new(Config::new());
@@ -5878,7 +5956,7 @@ mod tests {
         assert_eq!(solver.check_sat(SourceLoc::unknown()), isla_lib::smt::SmtResult::Sat);
         let mut model = Model::new(&solver);
         let value = Val::MixedBits(vec![BitsSegment::Concrete(B129::ones(80))]);
-        assert_eq!(materialize_le_bytes(&value, &mut model).unwrap(), vec![0xff; 10]);
+        assert_eq!(concretize_le_bytes(&value, &mut model).unwrap(), vec![0xff; 10]);
     }
 
     #[test]
@@ -6046,6 +6124,7 @@ mod tests {
     fn encdec_guard_继承策略与固定前置权限() {
         let (mut shared, regs, lets) = encdec_guard_env();
         let fixed = parse_fixed_prestate(
+            &super::super::target::RV64::default(),
             &[
                 "cur_privilege=Supervisor".into(),
                 "mstatus={bits=0x0000000a00040000}".into(),
@@ -6282,19 +6361,5 @@ mod tests {
         )
         .expect_err("非位向量编码必须报错");
         assert!(err.to_string().contains("非位向量"), "实际: {}", err);
-    }
-
-    /// P3：保留编码开关默认关（过滤启用），"1" 开，"0" 关，非法值硬失败。
-    #[test]
-    fn parse_allow_reserved_encodings_三态解析() {
-        assert!(!parse_allow_reserved_encodings(None));
-        assert!(!parse_allow_reserved_encodings(Some("0")));
-        assert!(parse_allow_reserved_encodings(Some("1")));
-    }
-
-    #[test]
-    #[should_panic(expected = "仅支持 0 或 1")]
-    fn parse_allow_reserved_encodings_非法值硬失败() {
-        parse_allow_reserved_encodings(Some("yes"));
     }
 }

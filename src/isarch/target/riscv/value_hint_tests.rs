@@ -194,14 +194,13 @@ fn materialize_pins_widths_and_validation() {
     reg_bindings.insert(x5_name, false, UVal::Uninit(&x5_ty));
     reg_bindings.insert(vr0_name, false, UVal::Uninit(&vr0_ty));
     reg_bindings.insert(vr1_name, false, UVal::Uninit(&vr1_ty));
-    let lets = Bindings::default();
 
     let pins = vec![
         ("x5".to_string(), 0x8000_0001, PinWidth::Exact),
         ("vr0".to_string(), 0xA5A5_A5A5_A5A5_A5A5, PinWidth::RepeatToFill),
         ("vr1".to_string(), 0xA5A5_A5A5_A5A5_A5A4, PinWidth::RepeatToFill),
     ];
-    let fixed = materialize_pins::<B129>(&pins, &shared_state, &lets, &reg_bindings).unwrap();
+    let fixed = materialize_pins::<B129>(&pins, &shared_state, &reg_bindings).unwrap();
 
     assert_eq!(fixed.get(&x5_name), Some(&Val::Bits(B129::new(0x8000_0001, 64))));
     let vr0 = match fixed.get(&vr0_name) {
@@ -220,11 +219,11 @@ fn materialize_pins_widths_and_validation() {
 
     // Exact 超宽：128 位候选值钉 64 位寄存器必须报错
     let overflow = vec![("x5".to_string(), 0x1_0000_0000_0000_0000, PinWidth::Exact)];
-    assert!(materialize_pins::<B129>(&overflow, &shared_state, &lets, &reg_bindings).is_err());
+    assert!(materialize_pins::<B129>(&overflow, &shared_state, &reg_bindings).is_err());
 
     // 未知寄存器报错
     let unknown = vec![("x99".to_string(), 1, PinWidth::Exact)];
-    assert!(materialize_pins::<B129>(&unknown, &shared_state, &lets, &reg_bindings).is_err());
+    assert!(materialize_pins::<B129>(&unknown, &shared_state, &reg_bindings).is_err());
 
     // 64 位后端对 128 位寄存器报错（宽度超后端上限）
     let mut symtab64 = Symtab::new();
@@ -234,7 +233,7 @@ fn materialize_pins_widths_and_validation() {
     shared_state64.registers.insert(vr0_name64, Ty::Bits(128));
     let reg_bindings64 = RegisterBindings::new();
     let pins64 = vec![("vr0".to_string(), 0xA5A5_A5A5_A5A5_A5A5, PinWidth::RepeatToFill)];
-    assert!(materialize_pins::<B64>(&pins64, &shared_state64, &Bindings::default(), &reg_bindings64).is_err());
+    assert!(materialize_pins::<B64>(&pins64, &shared_state64, &reg_bindings64).is_err());
 }
 
 /// 批计划：首批恒为自由批；hint 批按候选展开并构造具体值钉值；CLI --prestate
@@ -255,7 +254,6 @@ fn plan_solve_batches_free_first_and_materialized() {
         shared_state.registers.insert(name, Ty::Bits(128));
     }
     let reg_bindings = RegisterBindings::new();
-    let lets = Bindings::default();
     let mut target = RV64::<B129>::default();
     target.platform.pma_regions = Some(vec![PmaRegionConfig {
         name: "ram".to_string(),
@@ -269,16 +267,14 @@ fn plan_solve_batches_free_first_and_materialized() {
     // 无匹配 hint：只有自由批
     let no_hints: Vec<ValueHintConfig> = Vec::new();
     let batches =
-        plan_solve_batches(&target, &no_hints, "zSTORE", None, &shared_state, &reg_bindings, &lets, &HashMap::new())
-            .unwrap();
+        plan_solve_batches(&target, &no_hints, "zSTORE", None, &shared_state, &reg_bindings, &HashMap::new()).unwrap();
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].label, None);
 
     // base:misaligned 4 候选 + 自由批
     let hints = vec![hint(ValueHintTarget::Base, &[ValuePattern::Misaligned], &[], Some(&["zSTORE"]))];
     let batches =
-        plan_solve_batches(&target, &hints, "zSTORE", None, &shared_state, &reg_bindings, &lets, &HashMap::new())
-            .unwrap();
+        plan_solve_batches(&target, &hints, "zSTORE", None, &shared_state, &reg_bindings, &HashMap::new()).unwrap();
     assert_eq!(batches.len(), 5, "自由批 + 4 个错位候选批");
     assert_eq!(batches[0].label, None);
     assert_eq!(batches[1].label.as_deref(), Some("Base/Misaligned:0x80000001"));
@@ -296,13 +292,11 @@ fn plan_solve_batches_free_first_and_materialized() {
     // CLI --prestate 冲突硬失败
     let mut cli_prestate = HashMap::new();
     cli_prestate.insert(x5_name, Val::Bits(B129::new(0, 128)));
-    assert!(plan_solve_batches(&target, &hints, "zSTORE", None, &shared_state, &reg_bindings, &lets, &cli_prestate)
-        .is_err());
+    assert!(plan_solve_batches(&target, &hints, "zSTORE", None, &shared_state, &reg_bindings, &cli_prestate).is_err());
 
     // 作用域外 clause：只有自由批（且不要求锚点）
     let batches =
-        plan_solve_batches(&target, &hints, "zVSSEGTYPE", None, &shared_state, &reg_bindings, &lets, &HashMap::new())
-            .unwrap();
+        plan_solve_batches(&target, &hints, "zVSSEGTYPE", None, &shared_state, &reg_bindings, &HashMap::new()).unwrap();
     assert_eq!(batches.len(), 1);
 
     // 两条 hint 同候选（同 label）去重
@@ -311,7 +305,7 @@ fn plan_solve_batches_free_first_and_materialized() {
         hint(ValueHintTarget::Base, &[ValuePattern::Misaligned], &[], None),
     ];
     let batches =
-        plan_solve_batches(&target, &duplicated, "zSTORE", None, &shared_state, &reg_bindings, &lets, &HashMap::new())
+        plan_solve_batches(&target, &duplicated, "zSTORE", None, &shared_state, &reg_bindings, &HashMap::new())
             .unwrap();
     assert_eq!(batches.len(), 5, "重复候选按 label 去重");
 }

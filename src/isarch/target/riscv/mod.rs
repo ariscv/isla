@@ -1,7 +1,13 @@
 //! RISC-V target 的配置、模型初始化与已有 RV32／RV64 实现。
 use super::*;
+use isla_lib::log;
+mod clause;
 pub(in crate::isarch) mod execution;
 mod input_plan;
+mod memory_builder;
+mod memory_model;
+pub use memory_builder::MemoryBuilder;
+pub use memory_model::{array_model_enabled, install_seq_memory};
 mod platform;
 pub mod pma;
 mod pmp;
@@ -9,6 +15,167 @@ pub mod vector_primops;
 pub(crate) use input_plan::{instruction_width_matches, INSTRUCTION_CODECS};
 pub use platform::RiscvPlatformConfig;
 pub use pmp::{PmpConfig, PmpMode};
+
+pub(super) fn reject_platform_config(merged: &toml::Value, target_name: &str) -> Result<(), String> {
+    if merged.get("pma_regions").is_some() {
+        return Err(format!("{} 不接受 RISC-V target 配置", target_name));
+    }
+    Ok(())
+}
+
+/// 旧版缓存清单只写 PMA 区域名，读取时补齐目标键。
+pub(in crate::isarch) fn legacy_cache_bindings(
+    manifest: &mut serde_json::Map<String, serde_json::Value>,
+) -> Vec<(String, u32)> {
+    let regions: Vec<(String, u32)> =
+        serde_json::from_value(manifest.remove("pma_sizes").expect("旧缓存清单缺少区域绑定"))
+            .expect("旧缓存区域绑定损坏");
+    regions.into_iter().map(|(region, sym)| (format!("pma_regions.{region}.size"), sym)).collect()
+}
+
+fn is_vector_register_name(reg_name: &str) -> bool {
+    reg_name.strip_prefix("vr").is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn integer_let_from_lets<B: BV>(lets: &Bindings<B>, symtab: &Symtab, let_name: &str) -> i128 {
+    let name =
+        symtab.get(&zencode::encode(let_name)).unwrap_or_else(|| panic!("防御性编程：IR 中缺少 let {}", let_name));
+    let value = lets.get(&name).unwrap_or_else(|| panic!("防御性编程：let {} 未初始化", let_name));
+    match value {
+        UVal::Init(Val::I64(value)) => *value as i128,
+        UVal::Init(Val::I128(value)) => *value,
+        UVal::Init(value) => panic!("防御性编程：let {} 不是整数值: {:?}", let_name, value),
+        UVal::Uninit(ty) => panic!("防御性编程：let {} 仍未求值，类型 {:?}", let_name, ty),
+    }
+}
+
+fn vector_register_width<B: BV>(name: &str, lets: &Bindings<B>, symtab: &Symtab) -> Option<u32> {
+    is_vector_register_name(name)
+        .then(|| u32::try_from(integer_let_from_lets(lets, symtab, "vlen")).expect("let vlen 必须是有效的位向量宽度"))
+}
+
+const PPN_MASK: u64 = 0xFFF_FFFF_FFF;
+
+#[derive(Debug)]
+pub struct RiscvPte {
+    pub bits: u64,
+}
+
+impl RiscvPte {
+    pub fn new(ppn: u64, flags: u64) -> Self {
+        Self { bits: ((ppn & PPN_MASK) << 10) | (flags & 0xFF) }
+    }
+
+    pub fn ppn(&self) -> u64 {
+        (self.bits >> 10) & PPN_MASK
+    }
+
+    pub fn flags(&self) -> u64 {
+        self.bits & 0xFF
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.bits & 1 != 0
+    }
+
+    pub fn has_read(&self) -> bool {
+        self.bits & 2 != 0
+    }
+
+    pub fn has_write(&self) -> bool {
+        self.bits & 4 != 0
+    }
+
+    pub fn has_execute(&self) -> bool {
+        self.bits & 8 != 0
+    }
+
+    pub fn to_bytes(&self) -> [u8; 8] {
+        self.bits.to_le_bytes()
+    }
+}
+
+fn encode_napot(base: u64, size: u64) -> u64 {
+    (base >> 2) | ((size >> 3) - 1)
+}
+
+fn encode_pmpcfg_byte(mode: PmpMode, permissions: &str, locked: bool) -> u8 {
+    let mode_bits = match mode {
+        PmpMode::Tor => 0b01,
+        PmpMode::Na4 => 0b10,
+        PmpMode::Napot => 0b11,
+    };
+
+    let mut cfg = 0u8;
+    if permissions.contains('r') {
+        cfg |= 1 << 0;
+    }
+    if permissions.contains('w') {
+        cfg |= 1 << 1;
+    }
+    if permissions.contains('x') {
+        cfg |= 1 << 2;
+    }
+    cfg |= mode_bits << 3;
+    if locked {
+        cfg |= 1 << 7;
+    }
+    cfg
+}
+
+fn insert_register<B: BV>(
+    symtab: &Symtab,
+    default_registers: &mut HashMap<Name, Val<B>>,
+    register_name: &str,
+    value: Val<B>,
+) -> Result<(), String> {
+    if let Some(name) = symtab.get(&zencode::encode(register_name)) {
+        default_registers.insert(name, value);
+        Ok(())
+    } else {
+        Err(format!("Could not find register {} when applying PMP configuration", register_name))
+    }
+}
+
+fn insert_symbolic_register<'ir, B: BV>(
+    symtab: &Symtab,
+    default_registers: &mut RegisterBindings<'ir, B>,
+    shared_state: &SharedState<'ir, B>,
+    register_name: &str,
+    value: Val<B>,
+) {
+    if let Some(name) = symtab.get(&zencode::encode(register_name)) {
+        default_registers.assign(name, value, shared_state);
+    }
+}
+
+/// P3：是否保留 encdec 守卫外的编码变体（默认过滤）。故意测试保留编码
+/// 的场景（非法编码的译码/trap 行为）设 `ISLA_RISCV_ALLOW_RESERVED_ENCODINGS=1`。
+fn parse_allow_reserved_encodings(raw: Option<&str>) -> bool {
+    match raw {
+        None => false,
+        Some("1") => true,
+        Some("0") => false,
+        Some(other) => panic!("ISLA_RISCV_ALLOW_RESERVED_ENCODINGS 仅支持 0 或 1，实际为 '{}'", other),
+    }
+}
+
+fn allow_reserved_encodings() -> bool {
+    match std::env::var("ISLA_RISCV_ALLOW_RESERVED_ENCODINGS") {
+        Ok(value) => parse_allow_reserved_encodings(Some(&value)),
+        Err(std::env::VarError::NotPresent) => parse_allow_reserved_encodings(None),
+        Err(err) => panic!("读取环境变量 ISLA_RISCV_ALLOW_RESERVED_ENCODINGS 失败: {}", err),
+    }
+}
+
+fn dump_unsat_path<B: BV>(solver: &mut Solver<B>, clause: &str, thread: usize) {
+    if let Ok(dir) = std::env::var("ISLA_RISCV_DUMP_UNSAT_DIR") {
+        std::fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("创建 Unsat dump 目录 {} 失败: {}", dir, error));
+        let path = format!("{}/unsat_{}_t{}.smt2", dir, clause, thread);
+        solver.dump_solver(&path);
+        log!(log::SYM_EXEC, &format!("已导出 Unsat 路径求解器: {}", path));
+    }
+}
 
 fn validate_initial_state(entries: &[InitialRegisterConfig]) -> Result<(), String> {
     if entries.iter().any(|entry| entry.name == "x0") {
@@ -19,6 +186,8 @@ fn validate_initial_state(entries: &[InitialRegisterConfig]) -> Result<(), Strin
 
 #[cfg(test)]
 mod encoding_slice_tests;
+#[cfg(test)]
+mod initial_constraints_tests;
 #[cfg(test)]
 mod value_hint_tests;
 
@@ -126,6 +295,11 @@ pub trait RISCV<B: BV>: Target<B> {
         Ok(())
     }
 
+    //不要删掉这个注释！！！留着以后改pmp的时候用
+    /* if target.pmp_symbolic() {
+        target.apply_symbolic_pmp_to_registers(&shared_state.symtab, &mut symbolic_regs, shared_state, &mut solver)?;
+    } */
+
     fn apply_symbolic_pmp_to_registers<'ir>(
         &self,
         symtab: &Symtab,
@@ -180,6 +354,18 @@ impl<B: BV> Default for RV32<B> {
 }
 
 impl<B: BV> Target<B> for RV32<B> {
+    fn instruction_union(&self) -> &'static str {
+        "zinstruction"
+    }
+
+    fn assembly_function(&self) -> &'static str {
+        "zassembly_forwards"
+    }
+
+    fn register_bit_width(&self, name: &str, lets: &Bindings<B>, symtab: &Symtab) -> Option<u32> {
+        vector_register_width(name, lets, symtab)
+    }
+
     fn instruction_codecs(&self) -> &'static [InstructionCodec] {
         INSTRUCTION_CODECS
     }
@@ -187,6 +373,26 @@ impl<B: BV> Target<B> for RV32<B> {
     fn encoding_slice_layout(&self, clause: &str) -> Option<EncodingLayout> {
         input_plan::clause_layout(clause)
     }
+    fn extension_clauses(&self, extension: &str) -> Vec<String> {
+        clause::extension_clauses(extension)
+    }
+
+    fn dump_unsat_path(&self, solver: &mut Solver<B>, clause: &str, thread: usize) {
+        dump_unsat_path(solver, clause, thread);
+    }
+
+    fn allow_reserved_encodings(&self) -> bool {
+        allow_reserved_encodings()
+    }
+
+    fn validate_fixed_instruction(&self, instruction: FixedInstruction) -> Result<(), String> {
+        match instruction.width {
+            16 | 32 if instruction_width_matches(instruction) => Ok(()),
+            16 | 32 => Err("--instruction-bits 的编码长度与低两位不符".into()),
+            _ => Err("--instruction-bits 只接受四位或八位十六进制编码".into()),
+        }
+    }
+
     fn validate_slice_encoding(&self, instruction: FixedInstruction) -> Result<(), String> {
         input_plan::validate_slice_encoding(instruction)
     }
@@ -238,6 +444,18 @@ impl<B: BV> Target<B> for RV32<B> {
         self.model_bindings.clear();
         self.platform.configure_model(self, symtab, type_info, defaults)
     }
+    fn memory_address_width(&self) -> u32 {
+        memory_model::ADDRESS_WIDTH
+    }
+
+    fn memory_byte_order(&self) -> MemoryByteOrder {
+        memory_model::BYTE_ORDER
+    }
+
+    fn install_memory_callbacks(&self, memory: Option<Memory<B>>, solver: &mut Solver<B>) -> Option<Memory<B>> {
+        memory_model::initialize(memory, solver)
+    }
+
     fn initialize_execution<'ir>(
         &mut self,
         regs: &mut RegisterBindings<'ir, B>,
@@ -322,6 +540,18 @@ impl<B: BV> Default for RV64<B> {
 }
 
 impl<B: BV> Target<B> for RV64<B> {
+    fn instruction_union(&self) -> &'static str {
+        "zinstruction"
+    }
+
+    fn assembly_function(&self) -> &'static str {
+        "zassembly_forwards"
+    }
+
+    fn register_bit_width(&self, name: &str, lets: &Bindings<B>, symtab: &Symtab) -> Option<u32> {
+        vector_register_width(name, lets, symtab)
+    }
+
     fn instruction_codecs(&self) -> &'static [InstructionCodec] {
         INSTRUCTION_CODECS
     }
@@ -329,6 +559,26 @@ impl<B: BV> Target<B> for RV64<B> {
     fn encoding_slice_layout(&self, clause: &str) -> Option<EncodingLayout> {
         input_plan::clause_layout(clause)
     }
+    fn extension_clauses(&self, extension: &str) -> Vec<String> {
+        clause::extension_clauses(extension)
+    }
+
+    fn dump_unsat_path(&self, solver: &mut Solver<B>, clause: &str, thread: usize) {
+        dump_unsat_path(solver, clause, thread);
+    }
+
+    fn allow_reserved_encodings(&self) -> bool {
+        allow_reserved_encodings()
+    }
+
+    fn validate_fixed_instruction(&self, instruction: FixedInstruction) -> Result<(), String> {
+        match instruction.width {
+            16 | 32 if instruction_width_matches(instruction) => Ok(()),
+            16 | 32 => Err("--instruction-bits 的编码长度与低两位不符".into()),
+            _ => Err("--instruction-bits 只接受四位或八位十六进制编码".into()),
+        }
+    }
+
     fn validate_slice_encoding(&self, instruction: FixedInstruction) -> Result<(), String> {
         input_plan::validate_slice_encoding(instruction)
     }
@@ -384,6 +634,18 @@ impl<B: BV> Target<B> for RV64<B> {
         self.model_bindings.clear();
         self.platform.configure_model(self, symtab, type_info, defaults)
     }
+    fn memory_address_width(&self) -> u32 {
+        memory_model::ADDRESS_WIDTH
+    }
+
+    fn memory_byte_order(&self) -> MemoryByteOrder {
+        memory_model::BYTE_ORDER
+    }
+
+    fn install_memory_callbacks(&self, memory: Option<Memory<B>>, solver: &mut Solver<B>) -> Option<Memory<B>> {
+        memory_model::initialize(memory, solver)
+    }
+
     fn initialize_execution<'ir>(
         &mut self,
         regs: &mut RegisterBindings<'ir, B>,
@@ -466,3 +728,42 @@ impl<B: BV> RV64<B> {
 
 #[cfg(test)]
 mod reservation_tests;
+
+#[cfg(test)]
+mod reserved_encodings_tests {
+    use super::parse_allow_reserved_encodings;
+    #[test]
+    fn parse_allow_reserved_encodings_三态解析() {
+        assert!(!parse_allow_reserved_encodings(None));
+        assert!(!parse_allow_reserved_encodings(Some("0")));
+        assert!(parse_allow_reserved_encodings(Some("1")));
+    }
+
+    #[test]
+    #[should_panic(expected = "仅支持 0 或 1")]
+    fn parse_allow_reserved_encodings_非法值硬失败() {
+        parse_allow_reserved_encodings(Some("yes"));
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use isla_lib::bitvector::b64::B64;
+    use serde_json::{json, Map};
+
+    #[test]
+    fn 旧清单的区域绑定还原为目标模型键() {
+        let mut manifest = Map::from_iter([("pma_sizes".into(), json!([["ram.first", 19]]))]);
+        let decoded = legacy_cache_bindings(&mut manifest);
+        assert_eq!(decoded, vec![("pma_regions.ram.first.size".to_string(), 19)]);
+        let mut target = RV64::<B64>::default();
+        target.platform = RiscvPlatformConfig::from_merged_toml(
+            &"[[pma_regions]]\nname='ram.first'\nbase=0\nsize='symbolic'\nattr='ram'".parse().unwrap(),
+        )
+        .unwrap();
+        let bindings = decoded.into_iter().map(|(key, id)| (key, Sym::from_u32(id))).collect::<Vec<_>>();
+        target.restore_model_bindings(&bindings).unwrap();
+        assert_eq!(target.model_bindings(), &[("pma_regions.ram.first.size".to_string(), Sym::from_u32(19))]);
+    }
+}

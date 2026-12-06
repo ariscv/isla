@@ -232,7 +232,6 @@ pub fn plan_solve_batches<'ir, B: BV>(
     memory_regions: Option<&[MemoryRegionConfig]>,
     shared_state: &SharedState<'ir, B>,
     regs: &RegisterBindings<'ir, B>,
-    lets: &Bindings<'ir, B>,
     cli_prestate: &HashMap<Name, Val<B>>,
 ) -> Result<Vec<SolveBatch<B>>, String> {
     let mut batches = vec![SolveBatch {
@@ -258,7 +257,7 @@ pub fn plan_solve_batches<'ir, B: BV>(
             }
             detect_prestate_conflicts(&pin_set.pins, cli_prestate, &shared_state.symtab)?;
             let mut prestate = cli_prestate.clone();
-            prestate.extend(materialize_pins(&pin_set.pins, shared_state, lets, regs)?);
+            prestate.extend(materialize_pins(&pin_set.pins, shared_state, regs)?);
             batches.push(SolveBatch {
                 label: Some(pin_set.label),
                 prestate,
@@ -276,7 +275,6 @@ pub fn plan_solve_batches<'ir, B: BV>(
 pub fn materialize_pins<B: BV>(
     pins: &[(String, u128, PinWidth)],
     shared_state: &SharedState<B>,
-    lets: &Bindings<B>,
     regs: &RegisterBindings<B>,
 ) -> Result<HashMap<Name, Val<B>>, String> {
     let mut fixed = HashMap::new();
@@ -291,7 +289,7 @@ pub fn materialize_pins<B: BV>(
         };
         let bits = bits_from_candidate::<B>(*value, *width_kind, *width)?;
         let value = Val::Bits(bits);
-        super::target::validate_fixed_prestate_value(reg_name, reg_id, &value, ty, shared_state, lets, regs)?;
+        super::target::validate_fixed_prestate_value(reg_name, reg_id, &value, ty, shared_state, None, regs)?;
         fixed.insert(reg_id, value);
     }
     Ok(fixed)

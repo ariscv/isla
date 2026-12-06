@@ -33,6 +33,7 @@ use isla_lib::{dlog, log, zencode};
 use isla_lib::{ir::*, smt};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use target::Target;
 
 /// arbitrary 的 Poison 保留 Sail 异常值、源码调用位置及路径身份。
 fn poison_diagnostic<B: BV>(frame: &LocalFrame<B>, shared_state: &SharedState<B>) -> String {
@@ -72,12 +73,13 @@ fn configure_nested_timeout_smt_dump<'ir, B: BV>(
  * instruction list gen
  */
 pub fn get_assembly_name<B: BV>(
+    target: &dyn Target<B>,
     arg: Val<B>,
     shared_state: &SharedState<B>,
     regs: &RegisterBindings<B>,
     lets: &Bindings<B>,
 ) -> Option<String> {
-    try_get_assembly_name(arg, shared_state, regs, lets)
+    try_get_assembly_name(target, arg, shared_state, regs, lets)
         .unwrap_or_else(|error| panic!("get_assembly_name failed: {}", error))
 }
 
@@ -245,12 +247,13 @@ fn run_mapping<B: BV>(
 }
 
 pub fn try_get_assembly_name<B: BV>(
+    target: &dyn Target<B>,
     arg: Val<B>,
     shared_state: &SharedState<B>,
     regs: &RegisterBindings<B>,
     lets: &Bindings<B>,
 ) -> Result<Option<String>, ExecError> {
-    match run_mapping("zassembly_forwards", arg, shared_state, regs, lets)? {
+    match run_mapping(target.assembly_function(), arg, shared_state, regs, lets)? {
         Some(Val::String(value)) => Ok(Some(value)),
         Some(other) => Err(ExecError::Type(format!("assembly printer returned {other:?}"), SourceLoc::unknown())),
         None => Ok(None),
@@ -258,22 +261,24 @@ pub fn try_get_assembly_name<B: BV>(
 }
 
 pub fn get_assembly_encdec<B: BV>(
+    target: &dyn Target<B>,
     arg: Val<B>,
     shared_state: &SharedState<B>,
     regs: &RegisterBindings<B>,
     lets: &Bindings<B>,
 ) -> Option<Val<B>> {
-    try_get_assembly_encdec(arg, shared_state, regs, lets)
+    try_get_assembly_encdec(target, arg, shared_state, regs, lets)
         .unwrap_or_else(|error| panic!("get_assembly_encdec failed: {}", error))
 }
 
 pub fn try_get_assembly_encdec<B: BV>(
+    target: &dyn Target<B>,
     arg: Val<B>,
     shared_state: &SharedState<B>,
     regs: &RegisterBindings<B>,
     lets: &Bindings<B>,
 ) -> Result<Option<Val<B>>, ExecError> {
-    try_encode_instruction(target::riscv::INSTRUCTION_CODECS, arg, shared_state, regs, lets)
+    try_encode_instruction(target.instruction_codecs(), arg, shared_state, regs, lets)
 }
 
 fn try_encode_instruction<B: BV>(
@@ -328,6 +333,7 @@ pub fn generate_default_value<B: BV>(ty: &Ty<Name>, shared_state: &SharedState<B
     }
 }
 pub fn get_default_arg_all<'ir, B: BV>(
+    target: &dyn Target<B>,
     instruction_name: &str, //like "zRTYPE/zMRET/zSTORE"
     shared_state: &'ir SharedState<'ir, B>,
     _: &RegisterBindings<B>,
@@ -338,10 +344,10 @@ pub fn get_default_arg_all<'ir, B: BV>(
     let ctor_name = shared_state.symtab.lookup(&encoded_name);
 
     // 从 union 类型信息中获取构造函数的参数类型
-    let instruction_union = shared_state.type_info.unions.get(&shared_state.symtab.lookup("zinstruction"));
+    let instruction_union = shared_state.type_info.unions.get(&shared_state.symtab.lookup(target.instruction_union()));
 
     let Some(union_members) = instruction_union else {
-        panic!("get_assembly_names_all: 在symtab中没找到符号'zinstruction'");
+        panic!("IR 中缺少目标声明的指令联合类型 {}", target.instruction_union());
     };
 
     // 查找当前构造函数的类型
@@ -619,6 +625,7 @@ pub fn generate_symbolic_value<B: BV>(
 }
 
 pub fn get_symbolic_arg_all<'ir, B: BV>(
+    target: &dyn Target<B>,
     instruction_name: &str, //like "zRTYPE/zMRET/zSTORE"
     shared_state: &'ir SharedState<'ir, B>,
     _: &RegisterBindings<B>,
@@ -629,10 +636,10 @@ pub fn get_symbolic_arg_all<'ir, B: BV>(
     let ctor_name = shared_state.symtab.lookup(&encoded_name);
 
     // 从 union 类型信息中获取构造函数的参数类型
-    let instruction_union = shared_state.type_info.unions.get(&shared_state.symtab.lookup("zinstruction"));
+    let instruction_union = shared_state.type_info.unions.get(&shared_state.symtab.lookup(target.instruction_union()));
 
     let Some(union_members) = instruction_union else {
-        panic!("get_assembly_names_all: 在symtab中没找到符号'zinstruction'");
+        panic!("IR 中缺少目标声明的指令联合类型 {}", target.instruction_union());
     };
 
     // 查找当前构造函数的类型
@@ -651,6 +658,7 @@ pub fn get_symbolic_arg_all<'ir, B: BV>(
 /// 获取指令的所有可能汇编名称
 /// 探索所有枚举值的可能性，返回所有可能的汇编名称列表
 pub fn get_assembly_names_all<B: BV>(
+    target: &dyn Target<B>,
     instruction_name: &str,
     shared_state: &SharedState<B>,
     regs: &RegisterBindings<B>,
@@ -661,10 +669,10 @@ pub fn get_assembly_names_all<B: BV>(
     let ctor_name = shared_state.symtab.lookup(&encoded_name);
 
     // 从 union 类型信息中获取构造函数的参数类型
-    let instruction_union = shared_state.type_info.unions.get(&shared_state.symtab.lookup("zinstruction"));
+    let instruction_union = shared_state.type_info.unions.get(&shared_state.symtab.lookup(target.instruction_union()));
 
     let Some(union_members) = instruction_union else {
-        panic!("get_assembly_names_all: 在symtab中没找到符号'zinstruction'");
+        panic!("IR 中缺少目标声明的指令联合类型 {}", target.instruction_union());
     };
 
     // 查找当前构造函数的类型
@@ -677,7 +685,7 @@ pub fn get_assembly_names_all<B: BV>(
     // 使用 enumerate_possible_values 来获取所有可能的值
 
     // 对于复杂类型，先尝试获取枚举值并探索所有可能性
-    let arg_values_and_checkpoints = get_symbolic_arg_all(instruction_name, shared_state, regs, lets);
+    let arg_values_and_checkpoints = get_symbolic_arg_all(target, instruction_name, shared_state, regs, lets);
     // 对于每个可能的值，执行一次
     for ArgStruct { arg_value, checkpoint, .. } in arg_values_and_checkpoints {
         dlog!("{}：Ctor是有参数的{:?},\n{}", instruction_name, ctor_ty, arg_value.to_str_fmt(shared_state));
@@ -694,7 +702,7 @@ pub fn get_assembly_names_all<B: BV>(
         let collected: Arc<Mutex<Vec<_>>> = Arc::new(Mutex::new(collected));
 
         isla_lib::executor::execute_ir_function_with_checkpoint(
-            "zassembly_forwards",
+            target.assembly_function(),
             &[instr_value],
             shared_state,
             regs,
@@ -709,8 +717,8 @@ pub fn get_assembly_names_all<B: BV>(
                             _task_id,
                             ret_val.clone().to_str_fmt(&shared_state)
                         );
-                        if let Err(error) = print_frame_args("zassembly_forwards", &frame, shared_state, solver) {
-                            log!(log::SYM_EXEC, &format!("zassembly_forwards 参数求解失败: {}", error));
+                        if let Err(error) = print_frame_args(target.assembly_function(), &frame, shared_state, solver) {
+                            log!(log::SYM_EXEC, &format!("{} 参数求解失败: {}", target.assembly_function(), error));
                         }
                         collected.lock().unwrap().push(ret_val.clone().to_str_fmt(&shared_state));
                         *result.lock().unwrap() = Some(ret_val);
@@ -743,6 +751,7 @@ pub fn get_assembly_names_all<B: BV>(
 
 #[allow(non_snake_case)]
 pub fn symbolic_execute_assembly_names<'ir, B: BV>(
+    target: &dyn Target<B>,
     instruction_name: &str,
     shared_state: &'ir SharedState<'ir, B>,
     regs: &RegisterBindings<B>,
@@ -753,10 +762,10 @@ pub fn symbolic_execute_assembly_names<'ir, B: BV>(
     let ctor_name = shared_state.symtab.lookup(&encoded_name);
 
     // 从 union 类型信息中获取构造函数的参数类型
-    let instruction_union = shared_state.type_info.unions.get(&shared_state.symtab.lookup("zinstruction"));
+    let instruction_union = shared_state.type_info.unions.get(&shared_state.symtab.lookup(target.instruction_union()));
 
     let Some(union_members) = instruction_union else {
-        panic!("get_assembly_names_all: 在symtab中没找到符号'zinstruction'");
+        panic!("IR 中缺少目标声明的指令联合类型 {}", target.instruction_union());
     };
 
     // 查找当前构造函数的类型
@@ -767,7 +776,7 @@ pub fn symbolic_execute_assembly_names<'ir, B: BV>(
     // 使用 enumerate_possible_values 来获取所有可能的值
 
     // 对于复杂类型，先尝试获取枚举值并探索所有可能性
-    let arg_values_and_checkpoints = get_symbolic_arg_all(instruction_name, shared_state, regs, lets);
+    let arg_values_and_checkpoints = get_symbolic_arg_all(target, instruction_name, shared_state, regs, lets);
     // 对于每个可能的值，执行一次
     for ArgStruct { arg_value, checkpoint, .. } in arg_values_and_checkpoints {
         // clone arg_value 以避免闭包中的生命周期问题
@@ -779,7 +788,7 @@ pub fn symbolic_execute_assembly_names<'ir, B: BV>(
         let collected: Arc<Mutex<Vec<(String, Checkpoint<B>)>>> = Arc::new(Mutex::new(Vec::new()));
 
         isla_lib::executor::execute_ir_function_with_checkpoint(
-            "zassembly_forwards",
+            target.assembly_function(),
             &[instr_value],
             &shared_state,
             regs,
@@ -912,12 +921,13 @@ pub fn merge_assembly_name_results<'ir, B: BV>(
 ///给yaml用的
 #[allow(non_snake_case)]
 pub fn ir_assembly_names_to_InstructionMap<'ir, B: BV>(
+    target: &dyn Target<B>,
     instruction_name: &str,
     shared_state: &'ir SharedState<'ir, B>,
     regs: &RegisterBindings<B>,
     lets: &Bindings<B>,
 ) -> InstructionMap<'ir, B> {
-    let execution_results = symbolic_execute_assembly_names(instruction_name, shared_state, regs, lets);
+    let execution_results = symbolic_execute_assembly_names(target, instruction_name, shared_state, regs, lets);
     merge_assembly_name_results(instruction_name, shared_state, regs, lets, execution_results)
 }
 /// 提取类型的参数信息，返回 (参数名列表, 约束列表)
@@ -966,7 +976,7 @@ pub fn ir_assembly_names_to_InstructionMap<'ir, B: BV>(
         let mut results: Vec<(Option<String>, (Name, Ty<Name>, String, Vec<String>, Vec<(String, String)>))> = Vec::new();
 
     for (n, ty) in shared_state.type_info.unions.get(
-        &shared_state.symtab.lookup("zinstruction")
+        &shared_state.symtab.lookup(target.instruction_union())
     ).unwrap().iter() {
         let inst_union_name_str = String::from_str(shared_state.symtab.to_str(*n)).unwrap();
         let s = &inst_union_name_str;
@@ -978,7 +988,7 @@ pub fn ir_assembly_names_to_InstructionMap<'ir, B: BV>(
         let info = SourceLoc::unknown();
 
         // 获取所有可能的汇编名称
-        let assembly_names = get_assembly_names_all(s, shared_state, regs, lets);
+        let assembly_names = get_assembly_names_all(target, s, shared_state, regs, lets);
 
         // 获取参数类型信息
         let (params, constraints) = extract_type_params(ty, shared_state, &mut solver, info).unwrap_or((vec![], vec![]));
@@ -1013,7 +1023,7 @@ pub fn ir_assembly_names_to_InstructionMap<'ir, B: BV>(
         eprintln!("警告: 以下 {} 个指令没有汇编名称映射:", no_assembly.len());
         for name in &no_assembly {
             // 调试：检查指令类型
-            if let Some(union_members) = shared_state.type_info.unions.get(&shared_state.symtab.lookup("zinstruction")) {
+            if let Some(union_members) = shared_state.type_info.unions.get(&shared_state.symtab.lookup(target.instruction_union())) {
                 if let Some((_, ty)) = union_members.iter().find(|(n, _)| shared_state.symtab.to_str(*n) == *name) {
                     eprintln!("  - {} (类型: {:?})", name, ty);
                 } else {
@@ -1033,6 +1043,7 @@ pub fn ir_assembly_names_to_InstructionMap<'ir, B: BV>(
  */
 
 pub fn test_instruction_list_main<B: BV>(
+    target: &dyn Target<B>,
     shared_state: &SharedState<B>,
     regs: &RegisterBindings<B>,
     lets: &Bindings<B>,
@@ -1040,7 +1051,7 @@ pub fn test_instruction_list_main<B: BV>(
 ) {
     log!(log::SYM_EXEC, "test_instruction_list_main");
 
-    let assembly_names = get_assembly_names_all(clause, shared_state, regs, lets);
+    let assembly_names = get_assembly_names_all(target, clause, shared_state, regs, lets);
 
     /* assembly_names.iter().for_each(|name| {
         println!("{}", name);
@@ -1107,16 +1118,17 @@ fn enumerate_concrete_values<B: BV>(ty: &Ty<Name>, shared_state: &SharedState<B>
     }
 }
 
-/// 从 zinstruction union 中提取所有 clause，对每个 clause 解析汇编指令名
+/// 从指令联合类型中提取所有 clause，对每个 clause 解析汇编指令名
 /// 枚举枚举类型参数的所有组合，使用具体默认值快速获取指令名
 pub fn list_instructions<B: BV>(
+    target: &dyn Target<B>,
     shared_state: &SharedState<B>,
     regs: &RegisterBindings<B>,
     lets: &Bindings<B>,
 ) -> Vec<(String, Vec<String>)> {
-    let instruction_union = shared_state.type_info.unions.get(&shared_state.symtab.lookup("zinstruction"));
+    let instruction_union = shared_state.type_info.unions.get(&shared_state.symtab.lookup(target.instruction_union()));
     let Some(union_members) = instruction_union else {
-        panic!("list_instructions: 在symtab中没找到符号'zinstruction'");
+        panic!("IR 中缺少目标声明的指令联合类型 {}", target.instruction_union());
     };
 
     let mut clause_names: Vec<String> =
@@ -1138,7 +1150,7 @@ pub fn list_instructions<B: BV>(
         let mut inst_names: HashSet<String> = HashSet::new();
         for arg_value in &arg_combos {
             let instr_value = Val::Ctor(ctor_name, Box::new(arg_value.clone()));
-            if let Some(asm_str) = get_assembly_name(instr_value, shared_state, regs, lets) {
+            if let Some(asm_str) = get_assembly_name(target, instr_value, shared_state, regs, lets) {
                 if let Some(mnemonic) = asm_str.split_whitespace().next() {
                     inst_names.insert(mnemonic.to_string());
                 }
@@ -1152,12 +1164,10 @@ pub fn list_instructions<B: BV>(
     result
 }
 
-/// 获取所有 clause 名称（编码后的原始名称，从 zinstruction union 中提取）
-pub fn get_all_clause_names<B: BV>(shared_state: &SharedState<B>) -> Vec<String> {
-    let instruction_union = shared_state.type_info.unions.get(&shared_state.symtab.lookup("zinstruction"));
-    let Some(union_members) = instruction_union else {
-        return vec![];
-    };
+/// 获取所有 clause 名称（编码后的原始名称，从指令联合类型中提取）
+pub fn get_all_clause_names<B: BV>(target: &dyn Target<B>, shared_state: &SharedState<B>) -> Vec<String> {
+    let Some(union) = shared_state.symtab.get(target.instruction_union()) else { return vec![] };
+    let Some(union_members) = shared_state.type_info.unions.get(&union) else { return vec![] };
     union_members.iter().map(|(n, _)| shared_state.symtab.to_str(*n).to_string()).collect()
 }
 
@@ -1228,7 +1238,7 @@ mod tests {
     fn assembly_mapping_success_cannot_hide_an_error_branch() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let mut symtab = Symtab::new();
-        let function = symtab.intern("zassembly_forwards");
+        let function = symtab.intern(target::RV64::<B64>::default().assembly_function());
         let argument = symtab.intern("zargument");
         let condition = symtab.intern("zcondition");
         let source = SourceLoc::unknown();
@@ -1258,7 +1268,13 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let result = try_get_assembly_name(Val::Unit, &shared_state, &RegisterBindings::new(), &Bindings::default());
+        let result = try_get_assembly_name(
+            &target::RV64::default(),
+            Val::Unit,
+            &shared_state,
+            &RegisterBindings::new(),
+            &Bindings::default(),
+        );
         assert!(matches!(result, Err(ExecError::AssertionFailure(_, _))));
     }
 
@@ -1266,7 +1282,7 @@ mod tests {
     fn nested_mapping_match_failure_is_not_a_top_level_rejection() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let mut symtab = Symtab::new();
-        let function = symtab.intern("zassembly_forwards");
+        let function = symtab.intern(target::RV64::<B64>::default().assembly_function());
         let helper = symtab.intern("zhelper_mapping");
         let argument = symtab.intern("zargument");
         let condition = symtab.intern("zcondition");
@@ -1300,7 +1316,13 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let result = try_get_assembly_name(Val::Unit, &shared_state, &RegisterBindings::new(), &Bindings::default());
+        let result = try_get_assembly_name(
+            &target::RV64::default(),
+            Val::Unit,
+            &shared_state,
+            &RegisterBindings::new(),
+            &Bindings::default(),
+        );
         assert!(matches!(result, Err(ExecError::MatchFailure(_))));
     }
 
@@ -1308,7 +1330,7 @@ mod tests {
     fn inline_mapping_match_failure_is_not_default_rejection() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let mut symtab = Symtab::new();
-        let function = symtab.intern("zassembly_forwards");
+        let function = symtab.intern(target::RV64::<B64>::default().assembly_function());
         let argument = symtab.intern("zargument");
         let source = SourceLoc::unknown();
         let defs: Vec<Def<Name, B64>> = vec![
@@ -1337,7 +1359,13 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let result = try_get_assembly_name(Val::Unit, &shared_state, &RegisterBindings::new(), &Bindings::default());
+        let result = try_get_assembly_name(
+            &target::RV64::default(),
+            Val::Unit,
+            &shared_state,
+            &RegisterBindings::new(),
+            &Bindings::default(),
+        );
         assert!(matches!(result, Err(ExecError::MatchFailure(_))));
     }
     #[test]
@@ -1386,7 +1414,13 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let result = try_get_assembly_encdec(Val::Unit, &shared_state, &RegisterBindings::new(), &Bindings::default());
+        let result = try_get_assembly_encdec(
+            &target::RV64::default(),
+            Val::Unit,
+            &shared_state,
+            &RegisterBindings::new(),
+            &Bindings::default(),
+        );
         println!("带断言的编码拒绝: {result:?}");
         assert!(
             matches!(result, Ok(Some(Val::Bits(bits))) if bits == B64::new(1,16)),
@@ -1439,7 +1473,13 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let result = try_get_assembly_encdec(Val::Unit, &shared_state, &RegisterBindings::new(), &Bindings::default());
+        let result = try_get_assembly_encdec(
+            &target::RV64::default(),
+            Val::Unit,
+            &shared_state,
+            &RegisterBindings::new(),
+            &Bindings::default(),
+        );
         println!("带断言的编码拒绝: {result:?}");
         assert!(matches!(result, Err(ExecError::AssertionFailure(_, _))), "失败的编码断言必须传播: {result:?}");
     }

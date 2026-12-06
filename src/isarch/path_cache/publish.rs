@@ -175,25 +175,20 @@ pub fn save<B: BV>(
     let mut conversion = Phase::new(stages, "convert");
     let mut validation = Phase::new(stages, "validate");
     let mut writing = Phase::new(stages, "write");
-    let (plan, checkpoints, names, pre_state, pma_sizes) = conversion.measure(|| {
+    let (plan, checkpoints, names, pre_state, model_bindings) = conversion.measure(|| {
         assert_eq!(paths.len(), facts.len(), "缓存事实与路径数不同");
         let mut plan = TracePlan::default();
         let checkpoints = paths.iter().map(|path| plan.capture(&path.checkpoint)).collect::<Vec<_>>();
         let names = NameEnvironment::capture(&shared.symtab, &shared.type_info);
         let mut pre_state = target.pre_state().iter().map(|(n, v)| (*n, v.clone().into())).collect::<Vec<_>>();
         pre_state.sort_by_key(|(n, _)| *n);
-        let pma_sizes = target
-            .model_bindings()
-            .iter()
-            .map(|(name, sym)| {
-                let region = name
-                    .strip_prefix("pma_regions.")
-                    .and_then(|name| name.strip_suffix(".size"))
-                    .expect("当前缓存格式只能保存 PMA size 模型绑定");
-                (region.to_string(), sym.as_u32())
-            })
-            .collect::<Vec<_>>();
-        (plan, checkpoints, names, pre_state, pma_sizes)
+        // 零路径没有检查点声明可供恢复。
+        let model_bindings = if paths.is_empty() {
+            Vec::new()
+        } else {
+            target.model_bindings().iter().map(|(key, sym)| (key.clone(), sym.as_u32())).collect()
+        };
+        (plan, checkpoints, names, pre_state, model_bindings)
     });
     timing.paths = paths.len();
     timing.segments = plan.segments().len();
@@ -215,7 +210,7 @@ pub fn save<B: BV>(
     let batch_id =
         format!("{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
 
-    let mut validator = PathValidator::new(&names, &pre_state, &pma_sizes);
+    let mut validator = PathValidator::new(&names, &pre_state, &model_bindings);
     let entries = (0..timing.segments).map(|id| {
         let segment = conversion.measure(|| plan.segment(id));
         validation.measure(|| validator.segment(&segment));
@@ -278,7 +273,7 @@ pub fn save<B: BV>(
         model_exception_paths,
         execution_error_paths,
         pre_state,
-        pma_sizes,
+        model_bindings,
         names,
     };
     writing.measure(|| {

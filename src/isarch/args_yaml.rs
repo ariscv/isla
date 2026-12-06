@@ -221,20 +221,21 @@ pub fn write_instruction_map_to_yaml<'ir, B: BV>(
 }
 
 pub fn test_clause_args_yaml_main<B: BV>(
+    target: &dyn super::target::Target<B>,
     shared_state: &SharedState<B>,
     regs: &RegisterBindings<B>,
     lets: &Bindings<B>,
 ) {
     println!("test_clause_args_yaml_main");
 
-    for (n, _) in shared_state.type_info.unions.get(&shared_state.symtab.lookup("zinstruction")).unwrap() {
+    for (n, _) in shared_state.type_info.unions.get(&shared_state.symtab.lookup(target.instruction_union())).unwrap() {
         let inst_union_name_str = shared_state.symtab.to_str(*n);
         let clause_name = &inst_union_name_str;
 
-        let out = ir_assembly_names_to_InstructionMap(clause_name, shared_state, regs, lets);
+        let out = ir_assembly_names_to_InstructionMap(target, clause_name, shared_state, regs, lets);
 
         // 将结果写入 YAML 文件
-        let file_name = &format!("profiles/riscv/args_{}.yaml", clause_name);
+        let file_name = &format!("profiles/{}/args_{}.yaml", target.arch_name(), clause_name);
         match write_instruction_map_to_yaml(&out, file_name) {
             Ok(_) => println!("YAML 文件已成功写入到 {}", file_name),
             Err(e) => eprintln!("写入 YAML 文件({})失败: {}", file_name, e),

@@ -299,8 +299,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.select_join_symbol(version, &mut selection)
     }
 
-    /// 已选定的数组中，按小端读取能从确定地址的 Store 链直接证明的字节。
-    pub(crate) fn concrete_ram_read(&mut self, version: Sym, address: &Exp<Sym>, width: u32, bytes: u32) -> Option<B> {
+    /// 已选定的数组中，按指定字节序读取能从确定地址的 Store 链直接证明的字节。
+    pub(crate) fn concrete_ram_read(
+        &mut self,
+        version: Sym,
+        address: &Exp<Sym>,
+        width: u32,
+        bytes: u32,
+        byte_order: crate::memory::MemoryByteOrder,
+    ) -> Option<B> {
         use super::finite_domain::ground::fold_shallow;
 
         if bytes == 0 || bytes > B::MAX_WIDTH / 8 {
@@ -328,7 +335,10 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 let written_index = fold_shallow(&written_index)?;
                 if index.z3_ast == written_index.z3_ast {
                     let byte = fold_shallow(&data)?.get_numeral_u64().ok()?;
-                    value = value.set_slice(8 * offset, B::from_u8(u8::try_from(byte).unwrap()));
+                    value = value.set_slice(
+                        8 * byte_order.value_byte_index(offset, bytes),
+                        B::from_u8(u8::try_from(byte).unwrap()),
+                    );
                     break;
                 }
                 array = previous;
