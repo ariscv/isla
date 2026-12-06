@@ -4584,7 +4584,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             None
         };
         let sat_query = if matches!(purpose, query::QueryPurpose::EntryBranchFeasibility(_)) {
-            self.entry_sat_query(&ast, &assumptions)
+            self.sat_lowering_query(Some(&ast), &assumptions)
         } else {
             None
         };
@@ -4750,9 +4750,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return result;
             }
         }
+        let sat_query = control.and_then(|_| self.sat_lowering_query(None, &assumptions));
+        let lowered = sat_query.is_some();
         // 已有错误叶来自具体控制片时，汇合后的正常域要同时覆盖这些互斥片。
         // 完整前提一次装入，避免增量假设使位向量首查失去预处理。
-        let query =
+        let query = sat_query.unwrap_or_else(|| {
             if partitioned_errors && !self.incremental_checks && SMT_CONFIG.get().unwrap().tactic == Tactic::Default {
                 if crate::executor::stats::region_progress::needs_footprint() {
                     self.profile_query_footprint(&assumptions);
@@ -4761,8 +4763,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 self.independent_query(&assumptions, None)
             } else {
                 self.query_solver(&assumptions, false)
-            };
-        let shadow = self.shadow_probe(query.z3_solver, query.assumptions(&assumptions));
+            }
+        });
+        let shadow = if lowered { None } else { self.shadow_probe(query.z3_solver, query.assumptions(&assumptions)) };
         let slow_query = self.slow_query_begin(query.z3_solver);
         let resource_budget = query.resource_budget(None);
         let depth0 = self.depth0_probe(&assumptions, info, SmtOperation::CheckSat);
