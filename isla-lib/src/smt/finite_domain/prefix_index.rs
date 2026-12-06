@@ -1,8 +1,11 @@
 use super::scalar::{ArmFacts, ScalarLayout};
 use super::*;
 use std::cell::OnceCell;
+use std::collections::hash_map::Entry;
+use std::rc::Rc;
 
 pub(in crate::smt) const BUFFERED: usize = usize::MAX;
+pub(super) const ORDINARY_PROJECTION_AST_WATERMARK: usize = 32_768;
 
 // 已发布的段号在建检查点后保持不变；缓冲区使用单独的段号。
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -92,6 +95,7 @@ struct ScalarUpperBound {
 }
 
 type DefinitionProjection = (Exp<Sym>, Option<Exp<Sym>>);
+type AffectedDefinitions = (Box<[Sym]>, Arc<ahash::AHashSet<Sym>>);
 
 pub(in crate::smt) struct PrefixIndex<'ctx> {
     pub(super) arm_facts: RefCell<ArmFacts>,
@@ -99,6 +103,7 @@ pub(in crate::smt) struct PrefixIndex<'ctx> {
     symbols: ahash::AHashMap<Sym, Position>,
     definition_inputs: ahash::AHashMap<Sym, Box<[Sym]>>,
     definition_users: ahash::AHashMap<Sym, Vec<Sym>>,
+    affected_definitions: RefCell<Option<AffectedDefinitions>>,
     abbreviations: HashMap<Sym, Position>,
     symbol_upper_bounds: RefCell<HashMap<Sym, ScalarUpperBound>>,
     rebindings: usize,
@@ -140,15 +145,42 @@ pub(super) struct ProjectionCache {
 #[cfg(test)]
 thread_local! {
     pub(super) static ORDINARY_ANCHOR_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static DEFINITION_DEPENDENCY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Default)]
 pub(super) struct ProjectionLayer {
-    first: projection::FirstOccurrence,
-    pub(super) anchors: HashMap<Z3_ast, AnchorFacts>,
+    pub(super) anchors: ProjectionAnchors,
 }
 
 #[derive(Default)]
+pub(super) struct ProjectionAnchors {
+    graph: Rc<RefCell<projection::FirstOccurrence>>,
+    facts: HashMap<Z3_ast, AnchorFacts>,
+}
+
+pub(super) struct AnchorEntry<'a> {
+    entry: Entry<'a, Z3_ast, AnchorFacts>,
+    graph: &'a Rc<RefCell<projection::FirstOccurrence>>,
+}
+
+impl ProjectionAnchors {
+    pub(super) fn entry(&mut self, anchor: Z3_ast) -> AnchorEntry<'_> {
+        AnchorEntry { entry: self.facts.entry(anchor), graph: &self.graph }
+    }
+}
+
+impl<'a> AnchorEntry<'a> {
+    pub(super) fn or_default(self) -> &'a mut AnchorFacts {
+        self.entry.or_insert_with(|| AnchorFacts {
+            projection: AnchorProjection::new(Rc::clone(self.graph)),
+            indexed: 0,
+            related: Vec::new(),
+            candidates: HashMap::new(),
+        })
+    }
+}
+
 pub(super) struct AnchorFacts {
     pub(super) projection: AnchorProjection,
     indexed: usize,
@@ -299,6 +331,7 @@ impl<'ctx> PrefixIndex<'ctx> {
             symbols: Default::default(),
             definition_inputs: Default::default(),
             definition_users: Default::default(),
+            affected_definitions: RefCell::default(),
             abbreviations: Default::default(),
             symbol_upper_bounds: Default::default(),
             rebindings: 0,
@@ -320,6 +353,7 @@ impl<'ctx> PrefixIndex<'ctx> {
     }
 
     fn record_inputs(&mut self, output: Sym, exp: &Exp<Sym>) {
+        self.affected_definitions.get_mut().take();
         let inputs = direct_inputs(exp);
         for &input in &inputs {
             self.definition_users.entry(input).or_default().push(output);
@@ -328,6 +362,7 @@ impl<'ctx> PrefixIndex<'ctx> {
     }
 
     fn remove_inputs(&mut self, output: Sym) {
+        self.affected_definitions.get_mut().take();
         for input in self.definition_inputs.remove(&output).expect("定义必须已登记直接输入") {
             let users = self.definition_users.get_mut(&input).unwrap();
             assert_eq!(users.pop(), Some(output), "定义须按相反顺序撤销");
@@ -551,10 +586,12 @@ impl<'ctx> PrefixIndex<'ctx> {
         cache.complete_assertions = cache.complete_assertions.min(preserve);
         cache.visible_assertions.truncate(cache.visible_assertions.partition_point(|&index| index < preserve));
         if preserve < cache.assertions.len() {
-            cache.ordinary.first = Default::default();
-            for facts in cache.ordinary.anchors.values_mut() {
+            let mut graph = cache.ordinary.anchors.graph.borrow_mut();
+            *graph = Default::default();
+            graph.add_roots(cache.visible_assertions.iter().map(|&i| cache.assertions[i].unwrap()));
+            for facts in cache.ordinary.anchors.facts.values_mut() {
                 // 依赖索引含有被删根的子节点，先丢掉裸指针再释放根引用。
-                facts.projection = AnchorProjection::default();
+                facts.projection.clear();
                 let retained_related = facts.related.partition_point(|&(index, _)| index < preserve);
                 facts.candidates.retain(|_, check| match check {
                     BranchCheck::ExcludedAt(index) => *index < preserve,
@@ -587,9 +624,10 @@ impl<'ctx> PrefixIndex<'ctx> {
         let cache = self.projection.get_mut();
         cache.active = ProjectionLayer::default();
         // 与普通纯改写用相同数量级的软水位，释放缓存中跨臂累积的锚点和候选。
-        const ORDINARY_PROJECTION_AST_WATERMARK: usize = 32_768;
         if self.ordinary_asts.retained_count() > ORDINARY_PROJECTION_AST_WATERMARK {
             cache.ordinary = ProjectionLayer::default();
+            let mut graph = cache.ordinary.anchors.graph.borrow_mut();
+            graph.add_roots(cache.visible_assertions.iter().map(|&i| cache.assertions[i].unwrap()));
             self.ordinary_asts.release_all();
         }
         cache.guards.clear();
@@ -663,10 +701,11 @@ impl<'ctx> PrefixIndex<'ctx> {
             + [&cache.ordinary, &cache.active]
                 .into_iter()
                 .map(|layer| {
-                    map_bytes::<Z3_ast, usize>(layer.first.nodes.capacity())
-                        + map_bytes::<Z3_ast, AnchorFacts>(layer.anchors.capacity())
+                    layer.anchors.graph.borrow().heap_bytes()
+                        + map_bytes::<Z3_ast, AnchorFacts>(layer.anchors.facts.capacity())
                         + layer
                             .anchors
+                            .facts
                             .values()
                             .map(|facts| {
                                 facts.projection.heap_bytes()
@@ -700,6 +739,9 @@ impl<'ctx> PrefixIndex<'ctx> {
             + map_bytes::<Sym, Position>(self.symbols.capacity())
             + map_bytes::<Sym, Vec<Sym>>(self.definition_users.capacity())
             + self.definition_users.values().map(|users| users.capacity() * size_of::<Sym>()).sum::<usize>()
+            + self.affected_definitions.borrow().as_ref().map_or(0, |(inputs, affected)| {
+                std::mem::size_of_val(&**inputs) + map_bytes::<Sym, ()>(affected.capacity())
+            })
             + map_bytes::<Sym, Box<[Sym]>>(self.definition_inputs.capacity())
             + self.definition_inputs.values().map(|inputs| std::mem::size_of_val(&**inputs)).sum::<usize>()
             + map_bytes::<Sym, ScalarUpperBound>(self.symbol_upper_bounds.borrow().capacity())
@@ -858,16 +900,28 @@ impl<'a, B: BV> PathConditions<'a, B> {
     }
 
     /// 赋值只会影响原始定义图中可从这些输入到达的消费方。
-    pub(super) fn affected_definitions(&self, inputs: impl IntoIterator<Item = Sym>) -> ahash::AHashSet<Sym> {
-        let mut affected = ahash::AHashSet::default();
-        let mut pending: Vec<_> = inputs.into_iter().collect();
+    pub(super) fn affected_definitions(&self, inputs: impl IntoIterator<Item = Sym>) -> Arc<ahash::AHashSet<Sym>> {
+        let mut inputs: Vec<_> = inputs.into_iter().collect();
+        inputs.sort_unstable_by_key(|sym| sym.as_u32());
+        inputs.dedup();
+        let mut cached = self.index.affected_definitions.borrow_mut();
+        if let Some((_, affected)) = cached.as_ref().filter(|(known, _)| known.as_ref() == inputs.as_slice()) {
+            return affected.clone();
+        }
+        let mut affected: ahash::AHashSet<_> = inputs.iter().copied().collect();
+        let mut pending = inputs.clone();
         while let Some(sym) = pending.pop() {
-            if affected.insert(sym) {
-                if let Some(users) = self.index.definition_users.get(&sym) {
-                    pending.extend(users.iter().copied());
-                }
+            #[cfg(test)]
+            DEFINITION_DEPENDENCY_VISITS.set(DEFINITION_DEPENDENCY_VISITS.get() + 1);
+            if let Some(users) = self.index.definition_users.get(&sym) {
+                pending.extend(users.iter().copied().filter(|&user| affected.insert(user)));
             }
         }
+        let affected = Arc::new(affected);
+        // 缓存一个输入集合，定义图改变时清除。大集合只在调用方的证明期间保留。
+        const AFFECTED_DEFINITION_WATERMARK: usize = 32_768;
+        *cached =
+            (affected.len() <= AFFECTED_DEFINITION_WATERMARK).then(|| (inputs.into_boxed_slice(), affected.clone()));
         affected
     }
 
@@ -943,6 +997,7 @@ impl<'a, B: BV> PathConditions<'a, B> {
             self.index.ordinary_asts.release_all();
         }
         cache.assertions.resize(self.index.assertions.len(), None);
+        let previous = cache.visible_assertions.len();
         for index in cache.complete_assertions..self.index.assertions.len() {
             let exp = self.assertion(self.index.assertions[index]);
             if slice.is_some() && solver.assertion_excluded_by_loop_slice(exp) {
@@ -952,6 +1007,12 @@ impl<'a, B: BV> PathConditions<'a, B> {
                 .get_or_insert_with(|| self.index.asts.keep_stable(solver.translate_projection_assertion(exp)));
             cache.visible_assertions.push(index);
         }
+        cache
+            .ordinary
+            .anchors
+            .graph
+            .borrow_mut()
+            .add_roots(cache.visible_assertions[previous..].iter().map(|&i| cache.assertions[i].unwrap()));
         cache.complete_assertions = cache.assertions.len();
         self.translate_projection_guards(solver, cache);
     }
@@ -970,10 +1031,12 @@ impl<'a, B: BV> PathConditions<'a, B> {
     }
 
     pub(super) fn translate_projection_guards(&self, solver: &Solver<'_, B>, cache: &mut ProjectionCache) {
+        let previous = cache.guards.len();
         for guard in &self.guards[cache.guards.len()..] {
             let ast = solver.translate_projection_assertion(guard);
             cache.guards.push(self.index.asts.keep(ast));
         }
+        cache.active.anchors.graph.borrow_mut().add_roots(cache.guards[previous..].iter().copied());
     }
 
     pub(super) fn scalar_proof_prefix(&self, sym: Sym, savepoint: usize) -> Option<usize> {
@@ -1019,34 +1082,39 @@ impl<'a, B: BV> PathConditions<'a, B> {
         let ProjectionCache { assertions, visible_assertions, guards, ordinary, active, .. } = &mut *cache;
         let mut rebuilt = HashMap::new();
         for (is_guard, layer, owners) in [(true, active, asts), (false, ordinary, &self.index.ordinary_asts)] {
+            let graph = Rc::clone(&layer.anchors.graph);
             let facts = layer.anchors.entry(owners.keep(anchor.clone())).or_default();
             let checked = match facts.candidates.get(&value.z3_ast) {
                 Some(BranchCheck::ExcludedAt(_)) => return true,
                 Some(BranchCheck::Checked(count)) => *count,
                 None => 0,
             };
-            if !is_guard && facts.indexed < visible_assertions.len() {
-                let Some(first) = layer.first.first_possible(anchor, visible_assertions, assertions) else {
+            let count = if is_guard { guards.len() } else { visible_assertions.len() };
+            let keys = (0..count).map(|position| {
+                if is_guard {
+                    (position, guards[position])
+                } else {
+                    let index = visible_assertions[position];
+                    (index, assertions[index].expect("可见普通断言必须已翻译"))
+                }
+            });
+            if facts.indexed < count {
+                if facts.projection.index_dependencies(anchor, value).is_none() {
                     return false;
-                };
-                facts.indexed = facts.indexed.max(first);
+                }
+                facts.indexed = facts.indexed.max(graph.borrow().first_possible(anchor.z3_ast));
             }
-            let mut independent = HashSet::new();
-            let keys = visible_assertions
-                .iter()
-                .copied()
-                .filter(|_| !is_guard)
-                .map(|index| (index, assertions[index].unwrap()))
-                .chain(guards.iter().copied().enumerate().filter(|_| is_guard));
             for (index, key) in keys.skip(facts.indexed) {
                 #[cfg(test)]
                 if !is_guard {
                     ORDINARY_ANCHOR_CHECKS.set(ORDINARY_ANCHOR_CHECKS.get() + 1);
                 }
-                let Some(related) = facts.projection.contains_anchor(key, anchor, value, &mut independent) else {
+                if stopping() {
                     return false;
-                };
-                if related && !facts.projection.has_independent_witness(solver.ctx, key, anchor.z3_ast) {
+                }
+                if facts.projection.contains_indexed_anchor(key)
+                    && !facts.projection.has_independent_witness(solver.ctx, key, anchor.z3_ast)
+                {
                     facts.related.push((index, key));
                 }
                 facts.indexed += 1;

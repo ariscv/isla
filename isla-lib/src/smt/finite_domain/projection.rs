@@ -1,6 +1,9 @@
 //! 单锚点投影的依赖索引、稀疏代入和布尔常量折叠。
 use super::*;
 use prefix_index::ProjectionAsts;
+use std::collections::hash_map::Entry;
+use std::num::NonZeroU32;
+use std::rc::Rc;
 
 pub(super) enum AstChildren {
     Application(Z3_app, u32),
@@ -56,57 +59,131 @@ pub(super) fn may_contain_anchor(root: &Ast, anchor: &Ast) -> Option<bool> {
     (!stopping()).then_some(false)
 }
 
-/// 每个原生子项第一次出现在第几条可见普通断言中。已登记断言的根保活其子项。
+/// 可见断言的原生 DAG。反向边按登记顺序追加，根保活其中的全部节点。
 #[derive(Default)]
 pub(super) struct FirstOccurrence {
-    pub(super) nodes: ahash::AHashMap<Z3_ast, usize>,
+    roots: Vec<Z3_ast>,
+    // 只在首个锚点查询时分配节点表。仅记录断言的求解器只持有根列表。
+    graph: Option<Box<DependencyGraph>>,
+}
+
+#[derive(Default)]
+struct DependencyGraph {
+    ids: ahash::AHashMap<Z3_ast, u32>,
+    nodes: Vec<IndexedNode>,
+    parents: Vec<ParentEdge>,
+    opaque: Vec<u32>,
+    pending: Vec<u32>,
     indexed: usize,
-    opaque: Option<usize>,
+}
+
+struct IndexedNode {
+    raw: Z3_ast,
+    first: u32,
+    parents: Option<NonZeroU32>,
+}
+
+struct ParentEdge {
+    child: u32,
+    parent: u32,
+    next: Option<NonZeroU32>,
 }
 
 impl FirstOccurrence {
-    pub(super) fn first_possible(
-        &mut self,
-        anchor: &Ast,
-        visible: &[usize],
-        assertions: &[Option<Z3_ast>],
-    ) -> Option<usize> {
-        let z3 = anchor.ctx.z3_ctx;
-        let mut pending = Vec::new();
-        for (position, &index) in visible.iter().enumerate().skip(self.indexed) {
-            pending.push(assertions[index].expect("可见普通断言必须已翻译"));
-            while let Some(node) = pending.pop() {
-                if stopping() {
-                    // 即使稍后恢复，也不能把半棵树当作已经完整登记。
-                    *self = Self::default();
-                    return None;
-                }
-                let std::collections::hash_map::Entry::Vacant(entry) = self.nodes.entry(node) else { continue };
-                entry.insert(position);
-                unsafe {
-                    match ast_children(z3, node) {
-                        AstChildren::Leaf => (),
-                        AstChildren::Application(app, arity) => {
-                            pending.extend((0..arity).map(|i| Z3_get_app_arg(z3, app, i)));
-                        }
-                        AstChildren::Opaque => {
-                            // 绑定器内可能含锚点，由原有代入检查处理。
-                            self.opaque.get_or_insert(position);
-                        }
-                    }
-                }
-            }
-        }
-        self.indexed = visible.len();
-        Some(self.nodes.get(&anchor.z3_ast).copied().unwrap_or(self.indexed).min(self.opaque.unwrap_or(self.indexed)))
+    pub(super) fn add_roots(&mut self, roots: impl IntoIterator<Item = Z3_ast>) {
+        self.roots.extend(roots);
+    }
+
+    pub(super) fn first_possible(&self, anchor: Z3_ast) -> usize {
+        let graph = self.graph.as_ref().expect("查询首次位置前必须已登记可见断言");
+        graph
+            .ids
+            .get(&anchor)
+            .into_iter()
+            .chain(graph.opaque.first())
+            .map(|&id| graph.nodes[id as usize].first as usize)
+            .min()
+            .unwrap_or(graph.indexed)
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        // 每层分别拥有一个 Rc 分配，其内容由该层的所有锚点共享。
+        2 * size_of::<usize>()
+            + size_of::<RefCell<Self>>()
+            + self.roots.capacity() * size_of::<Z3_ast>()
+            + self.graph.as_ref().map_or(0, |graph| size_of::<DependencyGraph>() + graph.heap_bytes())
     }
 }
 
-#[derive(Default)]
+impl DependencyGraph {
+    fn index(&mut self, z3: Z3_context, roots: &[Z3_ast]) -> Option<()> {
+        while let Some(&root) = roots.get(self.indexed) {
+            let position = u32::try_from(self.indexed).expect("可见断言位置须能表示为 u32");
+            // 中断时保留当前根的待访问节点，下次从同一条断言继续。
+            if self.pending.is_empty() {
+                self.register(root, position);
+            }
+            while let Some(&id) = self.pending.last() {
+                if stopping() {
+                    return None;
+                }
+                self.pending.pop();
+                let raw = self.nodes[id as usize].raw;
+                unsafe {
+                    match ast_children(z3, raw) {
+                        AstChildren::Leaf => (),
+                        AstChildren::Application(app, arity) => {
+                            for i in 0..arity {
+                                let child = self.register(Z3_get_app_arg(z3, app, i), position);
+                                let entry = &mut self.nodes[child as usize].parents;
+                                if entry.is_some_and(|edge| self.parents[edge.get() as usize - 1].parent == id) {
+                                    continue;
+                                }
+                                self.parents.push(ParentEdge { child, parent: id, next: *entry });
+                                let number = u32::try_from(self.parents.len()).expect("依赖边序号须能表示为 u32");
+                                *entry = NonZeroU32::new(number);
+                            }
+                        }
+                        AstChildren::Opaque => self.opaque.push(id),
+                    }
+                }
+            }
+            self.indexed += 1;
+        }
+        Some(())
+    }
+
+    fn register(&mut self, raw: Z3_ast, first: u32) -> u32 {
+        match self.ids.entry(raw) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let id = u32::try_from(self.nodes.len()).expect("原生节点序号须能表示为 u32");
+                entry.insert(id);
+                self.nodes.push(IndexedNode { raw, first, parents: None });
+                self.pending.push(id);
+                id
+            }
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        use crate::executor::stats::memory_stats::map_bytes;
+        use std::mem::size_of;
+        map_bytes::<Z3_ast, u32>(self.ids.capacity())
+            + self.nodes.capacity() * size_of::<IndexedNode>()
+            + self.parents.capacity() * size_of::<ParentEdge>()
+            + (self.opaque.capacity() + self.pending.capacity()) * size_of::<u32>()
+    }
+}
+
 pub(super) struct AnchorProjection {
-    dependencies: HashMap<Z3_ast, bool>,
-    // 仅持久保留通向锚点的节点，均由已登记的断言或臂条件保活。
-    affected: HashSet<Z3_ast>,
+    graph: Rc<RefCell<FirstOccurrence>>,
+    // 仅保留通向锚点的节点，均由已登记的断言或臂条件保活。
+    affected: ahash::AHashSet<Z3_ast>,
+    indexed: usize,
+    edges: usize,
+    opaque: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -123,66 +200,82 @@ pub(super) enum ProjectionPurpose {
 }
 
 impl AnchorProjection {
-    pub(super) fn contains_anchor(
-        &mut self,
-        root: Z3_ast,
-        anchor: &Ast,
-        probe: &Ast,
-        independent: &mut HashSet<Z3_ast>,
-    ) -> Option<bool> {
-        if let Some(&found) = self.dependencies.get(&root) {
-            return Some(found);
+    pub(super) fn new(graph: Rc<RefCell<FirstOccurrence>>) -> Self {
+        Self { graph, affected: Default::default(), indexed: 0, edges: 0, opaque: 0 }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.affected = Default::default();
+        self.indexed = 0;
+        self.edges = 0;
+        self.opaque = 0;
+    }
+
+    pub(super) fn index_dependencies(&mut self, anchor: &Ast, probe: &Ast) -> Option<()> {
+        if self.indexed == self.graph.borrow().roots.len() {
+            return Some(());
         }
         let ctx = anchor.ctx;
         let z3 = ctx.z3_ctx;
-        // 栈项的子项数为零时访问节点，非零时合并已完成的子项结果。
-        // 归并阶段消费布尔结果，无需重新分类原生节点或再次读取子项。
-        let mut pending = vec![(root, 0)];
-        let mut results = Vec::new();
-        while let Some((node, children)) = pending.pop() {
+        let graph = Rc::clone(&self.graph);
+        let mut state = graph.borrow_mut();
+        let FirstOccurrence { roots, graph } = &mut *state;
+        let graph = graph.get_or_insert_with(Box::default);
+        graph.index(z3, roots)?;
+        let mut pending = Vec::new();
+        pending.extend(graph.ids.get(&anchor.z3_ast).copied());
+        for &id in &graph.opaque[self.opaque..] {
             if stopping() {
                 return None;
             }
-            let found = if children != 0 {
-                let start = results.len() - children;
-                let found = results[start..].contains(&true);
-                results.truncate(start);
-                found
-            } else if independent.contains(&node) {
-                results.push(false);
-                continue;
-            } else if self.affected.contains(&node) {
-                results.push(true);
-                continue;
-            } else if node == anchor.z3_ast {
-                true
-            } else {
-                unsafe {
-                    match ast_children(z3, node) {
-                        AstChildren::Leaf => false,
-                        AstChildren::Application(app, arity) => {
-                            pending.push((node, arity as usize));
-                            pending.extend((0..arity).map(|i| (Z3_get_app_arg(z3, app, i), 0)));
-                            continue;
-                        }
-                        // 带绑定器的子树由 Z3 处理绑定深度及量词模式。
-                        AstChildren::Opaque => {
-                            Z3_inc_ref(z3, node);
-                            (Ast { ctx, z3_ast: node }).substitute(anchor, probe)?.z3_ast != node
-                        }
-                    }
+            let raw = graph.nodes[id as usize].raw;
+            if raw != anchor.z3_ast {
+                // 带绑定器的子树由 Z3 处理绑定深度及量词模式。
+                unsafe { Z3_inc_ref(z3, raw) };
+                if (Ast { ctx, z3_ast: raw }).substitute(anchor, probe)?.z3_ast != raw {
+                    pending.push(id);
                 }
-            };
-            if found {
-                self.affected.insert(node);
-            } else {
-                independent.insert(node);
             }
-            results.push(found);
         }
-        let found = results.pop().unwrap();
-        self.dependencies.insert(root, found);
-        Some(found)
+        if !self.affected.is_empty() {
+            // 新断言才会给旧节点增加父边。只从新增边跨入新子图。
+            for edge in &graph.parents[self.edges..] {
+                if stopping() {
+                    return None;
+                }
+                if self.affected.contains(&graph.nodes[edge.child as usize].raw) {
+                    pending.push(edge.parent);
+                }
+            }
+        }
+        while let Some(id) = pending.pop() {
+            if stopping() {
+                self.clear();
+                return None;
+            }
+            let node = &graph.nodes[id as usize];
+            if self.affected.insert(node.raw) {
+                let mut parent = node.parents;
+                while let Some(edge) = parent {
+                    let edge = &graph.parents[edge.get() as usize - 1];
+                    pending.push(edge.parent);
+                    parent = edge.next;
+                }
+            }
+        }
+        self.indexed = graph.indexed;
+        self.edges = graph.parents.len();
+        self.opaque = graph.opaque.len();
+        Some(())
+    }
+
+    pub(super) fn contains_indexed_anchor(&self, root: Z3_ast) -> bool {
+        self.affected.contains(&root)
+    }
+
+    pub(super) fn contains_anchor(&mut self, root: Z3_ast, anchor: &Ast, probe: &Ast) -> Option<bool> {
+        self.index_dependencies(anchor, probe)?;
+        Some(self.contains_indexed_anchor(root))
     }
 
     /// 若一个独立的析取项有见证，代入锚点的任何值都不能把整条断言变成假。
@@ -307,7 +400,7 @@ impl AnchorProjection {
 
     pub(super) fn heap_bytes(&self) -> usize {
         use crate::executor::stats::memory_stats::map_bytes;
-        map_bytes::<Z3_ast, bool>(self.dependencies.capacity()) + map_bytes::<Z3_ast, ()>(self.affected.capacity())
+        map_bytes::<Z3_ast, ()>(self.affected.capacity())
     }
 }
 

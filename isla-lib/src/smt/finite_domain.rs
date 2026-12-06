@@ -1206,7 +1206,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let ordinary =
             &mut ordinary.anchors.entry(prefix.index.ordinary_asts.keep(anchor.clone())).or_default().projection;
         let active = &mut active.anchors.entry(asts.keep(anchor.clone())).or_default().projection;
-        let mut independent = HashSet::new();
         let mut common = ProjectionLiterals::new();
         let empty = HashMap::new();
         let mut dependent = Vec::new();
@@ -1222,7 +1221,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 return FiniteDomain::Unknown;
             }
             if let Some(probe) = &probe {
-                let Some(related) = facts.contains_anchor(key, &anchor, probe, &mut independent) else {
+                let Some(related) = facts.contains_anchor(key, &anchor, probe) else {
                     return FiniteDomain::Unknown;
                 };
                 if related {

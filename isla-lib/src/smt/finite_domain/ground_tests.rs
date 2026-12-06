@@ -1,5 +1,6 @@
 use super::ground::{eval_assertion, AstEvaluator};
 use super::*;
+use std::rc::Rc;
 use Exp::*;
 
 #[test]
@@ -75,13 +76,15 @@ fn anchor_projection_visits_each_native_node_once() {
     let root = shared.mk_or(&shared.mk_not());
     let value = Ast::mk_bool(&ctx, false);
     let asts = prefix_index::ProjectionAsts::new(&ctx);
-    let mut projection = AnchorProjection::default();
-    let mut independent = HashSet::new();
+    let graph = Rc::new(RefCell::new(projection::FirstOccurrence::default()));
+    let mut projection = AnchorProjection::new(Rc::clone(&graph));
 
     let before = projection::AST_CHILDREN_VISITS.get();
-    assert_eq!(projection.contains_anchor(root.z3_ast, &anchor, &value, &mut independent), Some(true));
-    assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, 4, "每个非锚点原生节点只读取一次子项");
-    assert_eq!(projection.contains_anchor(other.z3_ast, &anchor, &value, &mut independent), Some(false));
+    graph.borrow_mut().add_roots([root.z3_ast, other.z3_ast]);
+    projection.index_dependencies(&anchor, &value).unwrap();
+    assert!(projection.contains_indexed_anchor(root.z3_ast));
+    assert!(!projection.contains_indexed_anchor(other.z3_ast));
+    assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, 5, "每个原生节点只读取一次子项");
 
     let fact = projection
         .project_assertion(&asts, root.z3_ast, &anchor, &value, &mut HashMap::new(), ProjectionPurpose::Exact)
@@ -115,25 +118,21 @@ fn anchor_projection_preserves_both_parents_of_a_shared_subgraph() {
     assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, 3, "首次命中锚点即结束遍历");
     assert_eq!(projection::may_contain_anchor(&left, &right_input), Some(false));
 
+    let graph = Rc::new(RefCell::new(projection::FirstOccurrence::default()));
+    graph.borrow_mut().add_roots([root.z3_ast]);
+    let before = projection::AST_CHILDREN_VISITS.get();
+    let mut first = AnchorProjection::new(Rc::clone(&graph));
+    first.index_dependencies(&anchor, &Ast::mk_bool(&ctx, false)).unwrap();
+    assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, 8, "共享子图只登记一次");
     for concrete_anchor in [false, true] {
         let value = Ast::mk_bool(&ctx, concrete_anchor);
-        let mut projection = AnchorProjection::default();
-        let mut independent = HashSet::new();
+        let mut projection = AnchorProjection::new(Rc::clone(&graph));
         let before = projection::AST_CHILDREN_VISITS.get();
-        assert_eq!(projection.contains_anchor(root.z3_ast, &anchor, &value, &mut independent), Some(true));
-        // 根、两个父节点、共享子图和三个独立变量各读取一次，锚点无需读取。
-        assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, 7);
-        assert_eq!(
-            projection.contains_anchor(left.z3_ast, &anchor, &value, &mut independent),
-            Some(true),
-            "左父节点依赖锚点 {concrete_anchor}"
-        );
-        assert_eq!(
-            projection.contains_anchor(right.z3_ast, &anchor, &value, &mut independent),
-            Some(true),
-            "右父节点依赖锚点 {concrete_anchor}"
-        );
-        assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, 7, "查询父节点应命中依赖缓存");
+        projection.index_dependencies(&anchor, &value).unwrap();
+        assert!(projection.contains_indexed_anchor(root.z3_ast));
+        assert!(projection.contains_indexed_anchor(left.z3_ast), "左父节点依赖锚点 {concrete_anchor}");
+        assert!(projection.contains_indexed_anchor(right.z3_ast), "右父节点依赖锚点 {concrete_anchor}");
+        assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, 0, "查询父节点应复用反向边");
 
         let mut rebuilt = HashMap::new();
         let fact = projection
@@ -395,10 +394,12 @@ fn ground_call_site_timings() {
         let values = (0..32).map(|n| Ast::mk_bv_u64(&ctx, 64, n)).collect::<Vec<_>>();
         let roots = exp.iter().map(|exp| asts.keep(solver.translate_exp(exp))).collect::<Vec<_>>();
         let folded = (0..1024).map(|n| solver.translate_exp(&formula(bits64(n, 64), 3 * n + 1))).collect::<Vec<_>>();
-        let mut projection = AnchorProjection::default();
-        let mut independent = HashSet::new();
+        let graph = Rc::new(RefCell::new(projection::FirstOccurrence::default()));
+        graph.borrow_mut().add_roots(roots.iter().copied());
+        let mut projection = AnchorProjection::new(graph);
+        projection.index_dependencies(&anchor, &values[0]).unwrap();
         for &root in &roots {
-            assert!(projection.contains_anchor(root, &anchor, &values[0], &mut independent).unwrap());
+            assert!(projection.contains_indexed_anchor(root));
         }
         let timed = |operation: &str, mut call: std::boxed::Box<dyn FnMut() -> usize + '_>| {
             let now = Instant::now();

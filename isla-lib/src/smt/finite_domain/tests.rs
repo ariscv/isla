@@ -724,6 +724,46 @@ fn projection_cache_tracks_rollback_rewritten_guard_and_new_context() {
     values(&solver, x, &[0, 1]);
 }
 
+fn check_projection_after_ordinary_ast_watermark(append_assertion: bool, expected: &[u64]) {
+    configure_tastic(Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let info = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, info);
+    solver.assert(Exp::Or(Box::new(equal(x, 0)), Box::new(equal(x, 1))));
+    values(&solver, x, &[0, 1]);
+
+    let anchor = solver.translate_exp(&Exp::Var(x));
+    let excluded = solver.translate_exp(&bits64(2, 8));
+    let allowed = solver.translate_exp(&bits64(0, 8));
+    let ordinary_asts = &solver.finite_prefix.as_ref().unwrap().ordinary_asts;
+    for n in 0..=prefix_index::ORDINARY_PROJECTION_AST_WATERMARK as u64 {
+        ordinary_asts.keep(solver.translate_exp(&bits64(n, 32)));
+    }
+
+    solver.start_transaction_with_guard(Some(Exp::Bool(true)));
+    assert_eq!(solver.finite_prefix.as_ref().unwrap().ordinary_asts.retained_count(), 0);
+    if append_assertion {
+        solver.assert(not(equal(x, 1)));
+    }
+    let prefix = PathConditions::new(&solver).unwrap();
+    assert!(prefix.excludes_branch_candidate(&solver, &anchor, &excluded));
+    assert!(!prefix.excludes_branch_candidate(&solver, &anchor, &allowed));
+    let candidates = (0..3).map(|n| bits64(n, 8)).collect();
+    let expected = FiniteDomain::Known(expected.iter().map(|&n| bits64(n, 8)).collect());
+    assert_eq!(solver.project_finite_values(&prefix, x, x, candidates), expected);
+}
+
+#[test]
+fn projection_watermark_preserves_ordinary_roots_without_append() {
+    check_projection_after_ordinary_ast_watermark(false, &[0, 1]);
+}
+
+#[test]
+fn projection_watermark_preserves_ordinary_roots_with_append() {
+    check_projection_after_ordinary_ast_watermark(true, &[0]);
+}
+
 #[test]
 fn projection_related_candidates_share_a_dag_and_reuse_results() {
     configure_tastic(Tactic::Qfaufbv);

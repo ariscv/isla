@@ -15,6 +15,17 @@ struct Rebuilt {
 type ByNode = ahash::AHashMap<Z3_ast, Rebuilt>;
 type ByAssertion = HashMap<Z3_ast, Narrowed>;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SUBGRAPH_ARGUMENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+unsafe fn subgraph_argument(z3: Z3_context, app: Z3_app, index: u32) -> Z3_ast {
+    #[cfg(test)]
+    SUBGRAPH_ARGUMENT_READS.set(SUBGRAPH_ARGUMENT_READS.get() + 1);
+    Z3_get_app_arg(z3, app, index)
+}
+
 #[derive(Clone, Copy)]
 struct Narrowed {
     unchanged: bool,
@@ -373,15 +384,29 @@ impl<'ctx> SubgraphRewrites<'ctx> {
         let fold = fold_booleans && original.ctx.has_unbounded_rewriting();
         enum Step {
             Visit(Z3_ast, u128),
-            Rebuild(Z3_ast, Z3_app, u32, Option<usize>),
+            Rebuild(Z3_ast, Z3_app, usize, Option<usize>),
+        }
+        struct Argument {
+            raw: Z3_ast,
+            affected: bool,
+            truth: Option<bool>,
         }
         use std::collections::hash_map::Entry;
 
         let table_indices = &mut self.by_fold[usize::from(fold)];
+        // 一项替换时，任何受影响的子式都使用同一张表。
+        let single_table = (replacements.len() == 1).then(|| table_indices.get(replacements).copied()).flatten();
+        if let Some(&cached) = single_table.and_then(|index| self.tables[index].get(&root)) {
+            return (!stopping()).then(|| {
+                unsafe { Z3_inc_ref(z3, cached.raw) };
+                (Ast { ctx: original.ctx, z3_ast: cached.raw }, cached.truth)
+            });
+        }
         let scratch = ProjectionAsts::new(original.ctx);
         let mut groups = ahash::AHashMap::new();
         let mut done: ByNode = ahash::AHashMap::new();
         let mut pending = vec![Step::Visit(root, root_mask)];
+        let mut arguments = Vec::new();
         let mut inline_args = [ptr::null_mut(); 8];
         let mut wide_args = Vec::new();
         while let Some(step) = pending.pop() {
@@ -390,49 +415,53 @@ impl<'ctx> SubgraphRewrites<'ctx> {
             }
             let (node, table, result) = match step {
                 Step::Visit(node, mask) => {
-                    if done.contains_key(&node) {
-                        continue;
-                    }
+                    let Entry::Vacant(entry) = done.entry(node) else { continue };
                     // 命中父节点即结束，恒等替换也遮住其后代。新值不再参与本次代入。
                     if let Some(&(_, to)) = replacements.iter().find(|&&(from, _)| from == node) {
-                        done.insert(node, Rebuilt { raw: to, truth: None });
+                        entry.insert(Rebuilt { raw: to, truth: None });
                         continue;
                     }
-                    let table = *groups.entry(mask).or_insert_with(|| {
-                        let local = replacements
-                            .iter()
-                            .copied()
-                            .filter(|(from, _)| dependencies.anchors[from].0 & mask != 0)
-                            .collect::<Vec<_>>();
-                        match table_indices.entry(local) {
-                            Entry::Occupied(entry) => Some(*entry.get()),
-                            Entry::Vacant(entry) if self.remaining > entry.key().len() => {
-                                for &(from, to) in entry.key() {
-                                    self.asts.retain(from);
-                                    self.asts.retain(to);
+                    let table = single_table.or_else(|| {
+                        *groups.entry(mask).or_insert_with(|| {
+                            let local = replacements
+                                .iter()
+                                .copied()
+                                .filter(|(from, _)| dependencies.anchors[from].0 & mask != 0)
+                                .collect::<Vec<_>>();
+                            match table_indices.entry(local) {
+                                Entry::Occupied(entry) => Some(*entry.get()),
+                                Entry::Vacant(entry) if self.remaining > entry.key().len() => {
+                                    for &(from, to) in entry.key() {
+                                        self.asts.retain(from);
+                                        self.asts.retain(to);
+                                    }
+                                    self.remaining -= entry.key().len();
+                                    let index = self.tables.len();
+                                    self.tables.push(ByNode::new());
+                                    entry.insert(index);
+                                    Some(index)
                                 }
-                                self.remaining -= entry.key().len();
-                                let index = self.tables.len();
-                                self.tables.push(ByNode::new());
-                                entry.insert(index);
-                                Some(index)
+                                Entry::Vacant(_) => None,
                             }
-                            Entry::Vacant(_) => None,
-                        }
+                        })
                     });
                     if let Some(&cached) = table.and_then(|index| self.tables[index].get(&node)) {
-                        done.insert(node, cached);
+                        entry.insert(cached);
                         continue;
                     }
                     let raw = unsafe {
                         match ast_children(z3, node) {
                             AstChildren::Application(app, count) => {
-                                pending.push(Step::Rebuild(node, app, count, table));
-                                pending.extend((0..count).filter_map(|i| {
-                                    let child = Z3_get_app_arg(z3, app, i);
+                                pending.push(Step::Rebuild(node, app, arguments.len(), table));
+                                for i in 0..count {
+                                    let child = subgraph_argument(z3, app, i);
                                     let mask = dependencies.nodes[&child] & active;
-                                    (mask != 0).then_some(Step::Visit(child, mask))
-                                }));
+                                    let affected = mask != 0;
+                                    arguments.push(Argument { raw: child, affected, truth: None });
+                                    if affected {
+                                        pending.push(Step::Visit(child, mask));
+                                    }
+                                }
                                 continue;
                             }
                             AstChildren::Opaque if Z3_get_ast_kind(z3, node) == AstKind::Quantifier => {
@@ -445,46 +474,51 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                     };
                     (node, table, Rebuilt { raw, truth: None })
                 }
-                Step::Rebuild(node, app, count, table) => unsafe {
-                    let count_usize = count as usize;
-                    let args = if count_usize <= inline_args.len() {
-                        &mut inline_args[..count_usize]
+                Step::Rebuild(node, app, start, table) => unsafe {
+                    // 子应用已弹出自己的参数，只留下当前应用的原始子项。
+                    let children = &mut arguments[start..];
+                    let args = if children.len() <= inline_args.len() {
+                        &mut inline_args[..children.len()]
                     } else {
-                        wide_args.resize(count_usize, ptr::null_mut());
+                        wide_args.resize(children.len(), ptr::null_mut());
                         &mut wide_args[..]
                     };
                     let mut changed = false;
-                    for (i, arg) in args.iter_mut().enumerate() {
-                        let child = Z3_get_app_arg(z3, app, i as u32);
-                        *arg = done.get(&child).map_or(child, |known| known.raw);
-                        changed |= *arg != child;
+                    for (arg, child) in args.iter_mut().zip(children.iter_mut()) {
+                        if child.affected {
+                            let known = done[&child.raw];
+                            *arg = known.raw;
+                            child.truth = known.truth;
+                            changed |= known.raw != child.raw;
+                        } else {
+                            *arg = child.raw;
+                        }
                     }
+                    let count = children.len().try_into().expect("应用子项数须能表示为 u32");
                     let truth = if fold {
                         projection::fold_bool(
                             z3,
                             app,
                             count,
                             |i| args[i],
-                            |i| {
-                                let child = Z3_get_app_arg(z3, app, i as u32);
-                                done.get(&child)
-                                    .and_then(|known| known.truth)
-                                    .or_else(|| projection::literal_bool(z3, args[i]))
-                            },
+                            |i| children[i].truth.or_else(|| projection::literal_bool(z3, args[i])),
                         )
                     } else {
                         None
                     };
                     let raw = if changed { Z3_update_term(z3, node, count, args.as_ptr()) } else { node };
+                    arguments.truncate(start);
                     (node, table, Rebuilt { raw, truth })
                 },
             };
             if let Some(index) = table.filter(|_| self.remaining != 0) {
                 self.asts.retain(node);
-                self.asts.retain(result.raw);
+                if result.raw != node {
+                    self.asts.retain(result.raw);
+                }
                 self.remaining -= 1;
                 self.tables[index].insert(node, result);
-            } else {
+            } else if result.raw != node {
                 scratch.retain(result.raw);
             }
             #[cfg(test)]
@@ -492,8 +526,9 @@ impl<'ctx> SubgraphRewrites<'ctx> {
             done.insert(node, result);
         }
         let result = done[&root];
-        scratch.retain(result.raw);
-        let result = (scratch.get(result.raw), result.truth);
-        (!stopping()).then_some(result)
+        (!stopping()).then(|| {
+            unsafe { Z3_inc_ref(z3, result.raw) };
+            (Ast { ctx: original.ctx, z3_ast: result.raw }, result.truth)
+        })
     }
 }
