@@ -309,6 +309,17 @@ fn fill_access_slots(
     Ok(())
 }
 
+fn fill_touched_slots(filled: &mut BTreeMap<u64, Option<u8>>, expected_memory: &mut BTreeMap<u64, Option<u8>>) {
+    let slots = filled.keys().chain(expected_memory.keys()).map(|address| address & !7).collect::<BTreeSet<_>>();
+    for slot in slots {
+        for offset in 0..8 {
+            let address = slot + offset;
+            filled.entry(address).or_insert(Some(0x5a));
+            expected_memory.entry(address).or_insert(Some(0x5a));
+        }
+    }
+}
+
 fn access_details(access: Access, width: u64, unsigned: bool) -> Result<(u32, &'static str), String> {
     match (access, width, unsigned) {
         (Access::Load, 1, false) => Ok((0, "lb")),
@@ -524,12 +535,11 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     if mode == EntryMode::S && current_privilege != "Supervisor" {
         return Err("真 S 态入口要求 Supervisor 前态".into());
     }
+    if mode == EntryMode::S && status & (1 << 17) != 0 {
+        return Err("真 S 态入口不支持 MPRV=1：mret 会清除 MPRV，无法等价回放".into());
+    }
     let menvcfg = bits(&pre.get("menvcfg").ok_or("缺少 menvcfg")?["struct"]["bits"], 64)?;
-    let effective_privilege_bits = if current_privilege == "Machine" && status & (1 << 17) != 0 {
-        (status >> 11) & 3
-    } else {
-        current_privilege_bits
-    };
+    let effective_privilege_bits = if status & (1 << 17) != 0 { (status >> 11) & 3 } else { current_privilege_bits };
     let effective_privilege = match effective_privilege_bits {
         0 => "User",
         1 => "Supervisor",
@@ -586,15 +596,12 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         None => &Value::Null,
     };
     if let Some(allowed) = scenario.get("privilege_domain") {
-        if !allowed
-            .as_array()
-            .ok_or("privilege_domain 必须为数组")?
-            .contains(&Value::String(effective_privilege.into()))
+        if !allowed.as_array().ok_or("privilege_domain 必须为数组")?.contains(&Value::String(current_privilege.into()))
         {
             return Err("特权级不满足场景约束".into());
         }
     } else if let Some(required) = scenario.get("privilege") {
-        if effective_privilege != required.as_str().expect("平台特权级必须为字符串") {
+        if current_privilege != required.as_str().expect("平台特权级必须为字符串") {
             return Err("特权级不满足场景约束".into());
         }
     }
@@ -668,7 +675,11 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         }
     }
     let cause = memory_cause(&sample.result).ok_or("不支持此样本结果")?;
-    let relevant_medeleg = if cause == 0 { 0 } else { 1 << cause } | if mode == EntryMode::S { 1 << 9 } else { 0 };
+    let relevant_medeleg = if cause == 0 || current_privilege == "Machine" {
+        0
+    } else {
+        (1 << cause) | if mode == EntryMode::S { 1 << 9 } else { 0 }
+    };
     if relevant_medeleg != 0 {
         if integer(&platform.csr_init["medeleg"])? & relevant_medeleg != 0 {
             return Err("机器态出口要求平台相关 medeleg 位为 0".into());
@@ -688,8 +699,9 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         if !matches!((instruction.access, cause), (Access::Load, 4 | 5 | 13) | (Access::Store, 6 | 7 | 15)) {
             return Err("不支持此访存异常类型".into());
         }
-        let access_end = va.checked_add(instruction.width).ok_or("目标访存地址范围溢出")?;
-        if !(va..access_end).contains(&tval) {
+        if (va % instruction.width == 0 && tval != va)
+            || (va % instruction.width != 0 && tval.wrapping_sub(va) >= instruction.width)
+        {
             return Err("样本异常地址与有效地址不一致".into());
         }
         tval
@@ -756,7 +768,8 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     }
     let va_bits = 12 + 9 * levels;
     let root = (satp & ((1 << 44) - 1)) << 12;
-    let page_vas = if physical_access || matches!(cause, 4 | 6) {
+    let fault_in_first_page = cause != 0 && crosses_page && expected.tval.wrapping_sub(va) < 4096 - (va & 0xfff);
+    let page_vas = if physical_access {
         vec![]
     } else if crosses_page {
         vec![va, second_page_va]
@@ -765,7 +778,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     };
     for (page_index, path_va) in page_vas.into_iter().enumerate() {
         if !is_canonical(path_va, va_bits) {
-            if cause != 0 && expected.tval == path_va {
+            if cause != 0 && (expected.tval == path_va || (page_index == 0 && fault_in_first_page)) {
                 break;
             }
             continue;
@@ -780,6 +793,9 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         let mut table = root;
         for level in (0..levels).rev() {
             let address = pte_address(table, path_va, level);
+            if matches!(cause, 4 | 6) && (0..8).all(|i| !memory.contains_key(&(address + i))) {
+                break;
+            }
             if platform.contains("device", address & !7) {
                 return Err(GenerateError::OutsideCommonRam(address));
             }
@@ -828,10 +844,11 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
             }
             table = ppn << 12;
         }
-        if cause != 0 && expected.tval == path_va {
+        if cause != 0 && (expected.tval == path_va || (page_index == 0 && fault_in_first_page)) {
             break;
         }
     }
+    fill_touched_slots(&mut filled, &mut expected_memory);
     let addresses = filled.keys().map(|address| address & !7).collect::<BTreeSet<_>>();
     let mut writes = addresses
         .into_iter()

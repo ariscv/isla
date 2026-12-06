@@ -177,6 +177,26 @@ fn exit_layout_accepts_empty_memory_check_block() {
 }
 
 #[test]
+fn exit_layout_rejects_direct_jump_to_good_from_empty_memory_check_block() {
+    let mut symbols =
+        BTreeMap::from([("check_memory".into(), 0x10), ("good_trap".into(), 0x10), ("good_trap_ins".into(), 0x14)]);
+    let mut disassembly = String::from(
+        "0000000c: 0040006f j 0x10\n00000010: 00000513 addi a0,zero,0\n00000014: 0005006b .word 0x0005006b\n",
+    );
+    for (index, reason) in FAILURE_REASONS.iter().enumerate() {
+        let address = 0x20 + index as u64 * 8;
+        symbols.insert(format!("fail_{reason}"), address);
+        symbols.insert(format!("fail_{reason}_trap"), address + 4);
+        disassembly.push_str(&format!(
+            "{address:08x}: 00100513 addi a0,zero,1\n{:08x}: 0005006b .word 0x0005006b\n",
+            address + 4
+        ));
+    }
+
+    assert!(check_exit_layout(&disassembly, &symbols).unwrap_err().contains("绕过内存检查"));
+}
+
+#[test]
 fn trap_handler_only_saves_load_rd_for_expected_load_exceptions() {
     let (mut sample, mut platform, _) = load("sv39-load-1");
     let fields = &mut sample.pre_registers.get_mut("$instruction").unwrap()["value"]["struct"];
@@ -317,6 +337,47 @@ fn mprv_machine_prestate_uses_mpp_for_translated_access() {
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
     assert_eq!(generated.status, MPRV | MPP_SUPERVISOR);
     assert_eq!(generated.pte_addresses.len(), 3);
+}
+
+#[test]
+fn mprv_supervisor_prestate_checks_scenario_against_current_privilege() {
+    const MPRV: u64 = 1 << 17;
+
+    let (mut sample, mut platform) = load_with_leaf_mapping(0x8240_0000, 0, 0x43, None);
+    sample.pre_registers.get_mut("mstatus").unwrap()["struct"]["bits"] = json!({"bits": format!("{:064b}", MPRV)});
+    platform.isla["scenario"]["privilege_domain"] = json!(["User"]);
+    platform.csr_init["mstatus_mask"] = json!(0);
+    platform.csr_init["mstatus_value"] = json!(0);
+    platform.isla["scenario"]["mstatus_mask"] = json!(0);
+    platform.isla["scenario"]["mstatus_value"] = json!(0);
+
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("特权级不满足场景约束"));
+}
+
+#[test]
+fn s_entry_rejects_mprv_that_mret_cannot_replay() {
+    const MPRV: u64 = 1 << 17;
+
+    let (mut sample, mut platform) = load_with_leaf_mapping(0x8240_0000, 0, 0x43, None);
+    sample.pre_registers.get_mut("mstatus").unwrap()["struct"]["bits"] = json!({"bits": format!("{MPRV:064b}")});
+    platform.csr_init["mstatus_mask"] = json!(0);
+    platform.csr_init["mstatus_value"] = json!(0);
+    platform.isla["scenario"]["mstatus_mask"] = json!(0);
+    platform.isla["scenario"]["mstatus_value"] = json!(0);
+
+    assert!(generate(&sample, &platform, EntryMode::S).unwrap_err().contains("MPRV"));
+}
+
+#[test]
+fn machine_exception_skips_medeleg_checks() {
+    let (mut sample, mut platform) = load_with_leaf_mapping(0x8240_0000, 0, 0x43, Some("E_Load_Access_Fault"));
+    sample.pre_registers.insert("cur_privilege".into(), json!({"enum":"Machine"}));
+    sample.pre_registers.insert("medeleg".into(), json!({"bits": format!("{:064b}", 1u64 << 5)}));
+    platform.csr_init["medeleg"] = json!(1u64 << 5);
+    platform.isla["scenario"].as_object_mut().unwrap().remove("privilege_domain");
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.expected.cause, 5);
 }
 
 #[test]
@@ -1305,6 +1366,34 @@ fn alignment_fault_needs_no_pte_bytes_and_accepts_subaccess_tval() {
 }
 
 #[test]
+fn natural_alignment_fault_requires_the_effective_address_as_tval() {
+    let (mut sample, mut platform) = load_with_leaf_mapping(0x8240_0000, 0, 0x43, Some("E_Load_Addr_Align"));
+    set_scalar_instruction(&mut sample, Access::Load, 4, false);
+    platform.isla["scenario"]["instructions"] = json!([0x0000_a103]);
+    let va = sample::instruction(&sample).unwrap().effective_address(&sample.pre_registers).unwrap();
+    sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"] =
+        json!({"bits": format!("{:064b}", va + 1)});
+
+    assert!(generate(&sample, &platform, EntryMode::Mprv).unwrap_err().contains("异常地址"));
+}
+
+#[test]
+fn unaligned_alignment_fault_accepts_wrapped_subaccess_tval() {
+    let (mut sample, mut platform) = load_with_leaf_mapping(0x8240_0000, 0, 0x43, Some("E_Load_Addr_Align"));
+    set_scalar_instruction(&mut sample, Access::Load, 2, false);
+    sample.pre_registers.insert("x1".into(), json!({"bits": format!("{:064b}", u64::MAX)}));
+    sample.post_registers.insert("x1".into(), json!({"bits": format!("{:064b}", u64::MAX)}));
+    sample.pre_memory.clear();
+    sample.post_memory.clear();
+    platform.isla["scenario"]["va"] = json!(u64::MAX);
+    platform.isla["scenario"]["instructions"] = json!([0x0000_9103]);
+    sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"] = json!({"bits": format!("{:064b}", 0)});
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.expected.tval, 0);
+}
+
+#[test]
 fn exceptional_store_accepts_unknown_prewrite_bytes() {
     let (mut sample, mut platform, golden) = load("sv48-store-0");
     let va = sample::instruction(&sample).unwrap().effective_address(&sample.pre_registers).unwrap();
@@ -1324,6 +1413,34 @@ fn exceptional_store_accepts_unknown_prewrite_bytes() {
     let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
     assert_eq!(generated.expected.cause, 7);
     assert!(generated.writes.contains(&Word { address: 0x8010_0000, value: u64::MAX, expected_value: 0 }));
+}
+
+#[test]
+fn exceptional_cross_page_store_fills_the_rest_of_a_partially_written_slot() {
+    use isla_lib::executor::samples::MemoryCell;
+
+    const VA: u64 = 0x2000_0ffc;
+    const PA: u64 = 0x8240_0ffc;
+    let (mut sample, mut platform) = load_with_leaf_mapping(PA, 0, 0x43, Some("E_Store_Access_Fault"));
+    set_scalar_instruction(&mut sample, Access::Store, 8, false);
+    sample.pre_registers.insert("x2".into(), json!({"bits": format!("{:064b}", 0x2211u64)}));
+    platform.isla["scenario"]["instructions"] = json!([0x0020_b023]);
+    for (memory, known) in [(&mut sample.pre_memory, false), (&mut sample.post_memory, true)] {
+        memory.retain(|cell| cell.address & !7 != PA & !7);
+        memory.extend([0x11, 0x22].into_iter().enumerate().map(|(offset, value)| MemoryCell {
+            address: PA + offset as u64,
+            value: known.then_some(value),
+            bytes: 1,
+        }));
+    }
+
+    let generated = generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.expected.tval, VA);
+    assert!(generated.writes.contains(&Word {
+        address: PA & !7,
+        value: 0x5a5a_ddee_5a5a_5a5a,
+        expected_value: 0x5a5a_2211_5a5a_5a5a,
+    }));
 }
 
 #[test]
@@ -1435,6 +1552,19 @@ fn cross_page_faults_stop_at_the_faulting_segment_and_deduplicate_shared_ptes() 
     }
     let generated = generate(&first_fault, &first_platform, EntryMode::Mprv).unwrap();
     assert_eq!(generated.expected.tval, VA);
+    assert!(!generated.pte_addresses.contains(&sample::pte_address(BOTTOM_TABLE, VA + 4, 0)));
+
+    // 第一页中的子访问地址同样必须停止遍历，不能索取尾页的设备映射。
+    let (mut first_subaccess_fault, first_subaccess_platform) =
+        load_with_leaf_mapping(FIRST_PA, 0, 0x43, Some("E_Load_Page_Fault"));
+    set_scalar_instruction(&mut first_subaccess_fault, Access::Load, 8, false);
+    first_subaccess_fault.result = page_fault(VA + 1);
+    for memory in [&mut first_subaccess_fault.pre_memory, &mut first_subaccess_fault.post_memory] {
+        add_leaf(memory, VA + 4, 0x0200_1000);
+        set_pte(memory, sample::pte_address(BOTTOM_TABLE, VA, 0), 0);
+    }
+    let generated = generate(&first_subaccess_fault, &first_subaccess_platform, EntryMode::Mprv).unwrap();
+    assert_eq!(generated.expected.tval, VA + 1);
     assert!(!generated.pte_addresses.contains(&sample::pte_address(BOTTOM_TABLE, VA + 4, 0)));
 
     // 尾页故障的 tval 是尾页起始地址，且两页共用的上层 PTE 只保留一次。

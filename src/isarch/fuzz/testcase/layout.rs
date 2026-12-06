@@ -76,7 +76,7 @@ pub fn check_exit_layout(disassembly: &str, symbols: &BTreeMap<String, u64>) -> 
                 ((immediate << 11) as i32) >> 11
             };
             let destination = pc.wrapping_add(offset as u64);
-            if check < destination && destination <= trap {
+            if destination == good || destination == trap || (check < destination && destination <= trap) {
                 return Err("出口静态检查：跳转绕过内存检查".into());
             }
             if check <= *pc && *pc < good && (opcode != 0x63 || !failure_addresses.contains(&destination)) {
