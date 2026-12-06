@@ -250,7 +250,7 @@ impl<'ctx> Rewrites<'ctx> {
 
 // 根由本次联合查询持有。取模碰撞只多标记依赖，不漏掉实际的替换。
 pub(super) struct InputDependencies {
-    anchors: HashMap<Z3_ast, (u128, bool)>,
+    anchors: ahash::AHashMap<Z3_ast, (u128, bool)>,
     nodes: ahash::AHashMap<Z3_ast, u128>,
 }
 
@@ -265,7 +265,7 @@ impl InputDependencies {
     }
 
     pub(super) fn with_required(inputs: impl Iterator<Item = (usize, Z3_ast, bool)>) -> Self {
-        let mut anchors = HashMap::new();
+        let mut anchors = ahash::AHashMap::new();
         for (index, anchor, required) in inputs {
             let (mask, always_replaced) = anchors.entry(anchor).or_insert((0, false));
             *mask |= arithmetic::input_bit(index);
@@ -285,23 +285,29 @@ impl InputDependencies {
             if stopping() {
                 return None;
             }
-            if children == 0 {
-                if let Some(&cached) = self.nodes.get(&node) {
-                    masks.push(cached);
+            if children != 0 {
+                // 合并栈上的本节点及其子项掩码。
+                let first = masks.len() - children as usize - 1;
+                let mask = masks[first..].iter().fold(0, |union, child| union | child);
+                masks.truncate(first);
+                self.nodes.insert(node, mask);
+                masks.push(mask);
+                continue;
+            }
+            let entry = match self.nodes.entry(node) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    masks.push(*entry.get());
                     continue;
                 }
-            }
+                std::collections::hash_map::Entry::Vacant(entry) => entry,
+            };
             let (mut mask, required) = self.anchors.get(&node).copied().unwrap_or_default();
-            if children != 0 {
-                let first = masks.len() - children as usize;
-                for child in masks.drain(first..) {
-                    mask |= child;
-                }
-            } else if mask == 0 || !(required || single_anchor) {
+            if mask == 0 || !(required || single_anchor) {
                 // 同时代入在命中的节点处结束。该锚点生效时，无需记录它后代的依赖。
                 unsafe {
                     match ast_children(z3, node) {
                         AstChildren::Application(app, arity) => {
+                            masks.push(mask);
                             pending.push((node, arity));
                             pending.extend((0..arity).map(|i| (Z3_get_app_arg(z3, app, i), 0)));
                             continue;
@@ -312,7 +318,7 @@ impl InputDependencies {
                     }
                 }
             }
-            self.nodes.insert(node, mask);
+            entry.insert(mask);
             masks.push(mask);
         }
         Some(masks.pop().expect("根节点必须已有依赖掩码"))
@@ -331,7 +337,8 @@ impl InputDependencies {
 /// 同一证明内共享原生改写。预算花完后，当前根仍用原有的逐根工作表。
 pub(super) struct SubgraphRewrites<'ctx> {
     asts: ProjectionAsts<'ctx>,
-    by_fold: [ahash::AHashMap<Vec<Replacement>, ByNode>; 2],
+    by_fold: [ahash::AHashMap<Vec<Replacement>, usize>; 2],
+    tables: Vec<ByNode>,
     remaining: usize,
 }
 
@@ -339,7 +346,12 @@ impl<'ctx> SubgraphRewrites<'ctx> {
     pub(super) fn new(ctx: &'ctx Context) -> Self {
         // 每个节点记录和首次登记的替换对各占一个额度。
         const SUBGRAPH_BUDGET: usize = 262_144;
-        Self { asts: ProjectionAsts::new(ctx), by_fold: Default::default(), remaining: SUBGRAPH_BUDGET }
+        Self {
+            asts: ProjectionAsts::new(ctx),
+            by_fold: Default::default(),
+            tables: Vec::new(),
+            remaining: SUBGRAPH_BUDGET,
+        }
     }
 
     pub(super) fn substitute(
@@ -354,68 +366,104 @@ impl<'ctx> SubgraphRewrites<'ctx> {
         let z3 = original.ctx.z3_ctx;
         let root = original.z3_ast;
         let active = dependencies.replacement_mask(replacements);
-        if dependencies.mask(root, z3)? & active == 0 {
+        let root_mask = dependencies.mask(root, z3)? & active;
+        if root_mask == 0 {
             return (!stopping()).then(|| (original.clone(), None));
         }
         let fold = fold_booleans && original.ctx.has_unbounded_rewriting();
-        let tables = &mut self.by_fold[usize::from(fold)];
+        enum Step {
+            Visit(Z3_ast, u128),
+            Rebuild(Z3_ast, Z3_app, u32, Option<usize>),
+        }
+        use std::collections::hash_map::Entry;
+
+        let table_indices = &mut self.by_fold[usize::from(fold)];
         let scratch = ProjectionAsts::new(original.ctx);
-        let mut vectors = ahash::AHashMap::new();
-        let mut done = ahash::AHashMap::new();
-        let mut pending = vec![(root, false)];
-        while let Some((node, expanded)) = pending.pop() {
+        let mut groups = ahash::AHashMap::new();
+        let mut done: ByNode = ahash::AHashMap::new();
+        let mut pending = vec![Step::Visit(root, root_mask)];
+        let mut inline_args = [ptr::null_mut(); 8];
+        let mut wide_args = Vec::new();
+        while let Some(step) = pending.pop() {
             if stopping() {
                 return None;
             }
-            if done.contains_key(&node) {
-                continue;
-            }
-            let mask = dependencies.nodes[&node] & active;
-            if mask == 0 {
-                continue;
-            }
-            // 命中父节点即结束，恒等替换也遮住其后代。新值不再参与本次代入。
-            if let Some(&(_, to)) = replacements.iter().find(|&&(from, _)| from == node) {
-                done.insert(node, Rebuilt { raw: to, truth: None });
-                continue;
-            }
-            let local = vectors.entry(mask).or_insert_with(|| {
-                replacements
-                    .iter()
-                    .copied()
-                    .filter(|(from, _)| dependencies.anchors[from].0 & mask != 0)
-                    .collect::<Vec<_>>()
-            });
-            let table = tables.get_mut(local.as_slice());
-            if let Some(&cached) = table.as_deref().and_then(|table| table.get(&node)) {
-                done.insert(node, cached);
-                continue;
-            }
-            let result = unsafe {
-                let children = ast_children(z3, node);
-                if let AstChildren::Application(app, count) = children {
-                    let children = (0..count).map(|i| Z3_get_app_arg(z3, app, i));
-                    if !expanded {
-                        pending.push((node, true));
-                        pending.extend(
-                            children
-                                .filter(|child| dependencies.nodes[child] & active != 0)
-                                .map(|child| (child, false)),
-                        );
+            let (node, table, result) = match step {
+                Step::Visit(node, mask) => {
+                    if done.contains_key(&node) {
                         continue;
                     }
+                    // 命中父节点即结束，恒等替换也遮住其后代。新值不再参与本次代入。
+                    if let Some(&(_, to)) = replacements.iter().find(|&&(from, _)| from == node) {
+                        done.insert(node, Rebuilt { raw: to, truth: None });
+                        continue;
+                    }
+                    let table = *groups.entry(mask).or_insert_with(|| {
+                        let local = replacements
+                            .iter()
+                            .copied()
+                            .filter(|(from, _)| dependencies.anchors[from].0 & mask != 0)
+                            .collect::<Vec<_>>();
+                        match table_indices.entry(local) {
+                            Entry::Occupied(entry) => Some(*entry.get()),
+                            Entry::Vacant(entry) if self.remaining > entry.key().len() => {
+                                for &(from, to) in entry.key() {
+                                    self.asts.retain(from);
+                                    self.asts.retain(to);
+                                }
+                                self.remaining -= entry.key().len();
+                                let index = self.tables.len();
+                                self.tables.push(ByNode::new());
+                                entry.insert(index);
+                                Some(index)
+                            }
+                            Entry::Vacant(_) => None,
+                        }
+                    });
+                    if let Some(&cached) = table.and_then(|index| self.tables[index].get(&node)) {
+                        done.insert(node, cached);
+                        continue;
+                    }
+                    let raw = unsafe {
+                        match ast_children(z3, node) {
+                            AstChildren::Application(app, count) => {
+                                pending.push(Step::Rebuild(node, app, count, table));
+                                pending.extend((0..count).filter_map(|i| {
+                                    let child = Z3_get_app_arg(z3, app, i);
+                                    let mask = dependencies.nodes[&child] & active;
+                                    (mask != 0).then_some(Step::Visit(child, mask))
+                                }));
+                                continue;
+                            }
+                            AstChildren::Opaque if Z3_get_ast_kind(z3, node) == AstKind::Quantifier => {
+                                let (from, to): (Vec<_>, Vec<_>) = replacements.iter().copied().unzip();
+                                scratch.retain(node);
+                                scratch.keep(scratch.get(node).substitute_many(&from, &to)?)
+                            }
+                            _ => node,
+                        }
+                    };
+                    (node, table, Rebuilt { raw, truth: None })
+                }
+                Step::Rebuild(node, app, count, table) => unsafe {
+                    let count_usize = count as usize;
+                    let args = if count_usize <= inline_args.len() {
+                        &mut inline_args[..count_usize]
+                    } else {
+                        wide_args.resize(count_usize, ptr::null_mut());
+                        &mut wide_args[..]
+                    };
                     let mut changed = false;
-                    let args: Vec<_> = children
-                        .map(|child| {
-                            let value = done.get(&child).map_or(child, |known| known.raw);
-                            changed |= value != child;
-                            value
-                        })
-                        .collect();
+                    for (i, arg) in args.iter_mut().enumerate() {
+                        let child = Z3_get_app_arg(z3, app, i as u32);
+                        *arg = done.get(&child).map_or(child, |known| known.raw);
+                        changed |= *arg != child;
+                    }
                     let truth = if fold {
                         projection::fold_bool(
                             z3,
                             app,
+                            count,
                             |i| args[i],
                             |i| {
                                 let child = Z3_get_app_arg(z3, app, i as u32);
@@ -428,32 +476,14 @@ impl<'ctx> SubgraphRewrites<'ctx> {
                         None
                     };
                     let raw = if changed { Z3_update_term(z3, node, count, args.as_ptr()) } else { node };
-                    Rebuilt { raw, truth }
-                } else if matches!(children, AstChildren::Opaque) && Z3_get_ast_kind(z3, node) == AstKind::Quantifier {
-                    let (from, to): (Vec<_>, Vec<_>) = replacements.iter().copied().unzip();
-                    scratch.retain(node);
-                    Rebuilt { raw: scratch.keep(scratch.get(node).substitute_many(&from, &to)?), truth: None }
-                } else {
-                    Rebuilt { raw: node, truth: None }
-                }
+                    (node, table, Rebuilt { raw, truth })
+                },
             };
-            let table = match table {
-                Some(table) if self.remaining != 0 => Some(table),
-                None if self.remaining > local.len() => {
-                    for &(from, to) in local.iter() {
-                        self.asts.retain(from);
-                        self.asts.retain(to);
-                    }
-                    self.remaining -= local.len();
-                    Some(tables.entry(local.clone()).or_default())
-                }
-                _ => None,
-            };
-            if let Some(table) = table {
+            if let Some(index) = table.filter(|_| self.remaining != 0) {
                 self.asts.retain(node);
                 self.asts.retain(result.raw);
                 self.remaining -= 1;
-                table.insert(node, result);
+                self.tables[index].insert(node, result);
             } else {
                 scratch.retain(result.raw);
             }

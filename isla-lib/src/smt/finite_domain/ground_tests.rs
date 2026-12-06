@@ -62,6 +62,11 @@ fn anchor_projection_preserves_both_parents_of_a_shared_subgraph() {
     let root = left.mk_and(&right);
     let asts = prefix_index::ProjectionAsts::new(&ctx);
 
+    let before = projection::AST_CHILDREN_VISITS.get();
+    assert_eq!(projection::may_contain_anchor(&root, &anchor), Some(true));
+    assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, 3, "首次命中锚点即结束遍历");
+    assert_eq!(projection::may_contain_anchor(&left, &right_input), Some(false));
+
     for concrete_anchor in [false, true] {
         let value = Ast::mk_bool(&ctx, concrete_anchor);
         let mut projection = AnchorProjection::default();

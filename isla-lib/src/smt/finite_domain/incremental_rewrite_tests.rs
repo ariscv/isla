@@ -83,6 +83,11 @@ fn joint_sparse_rebuild_preserves_simultaneous_pairs_and_binders() {
         })
         .collect();
     let pairs = [(x.z3_ast, y.z3_ast), (y.z3_ast, z.z3_ast)];
+    assert!(matches!(
+        unsafe { projection::ast_children(ctx.z3_ctx, quantified.z3_ast) },
+        projection::AstChildren::Opaque
+    ));
+    assert_eq!(projection::may_contain_anchor(&quantified, &z), Some(true));
     let rewrites = rewrites::Rewrites::new(&ctx);
     PROJECT_SUBSTITUTIONS.set(0);
     let mut deps = rewrites::InputDependencies::new(pairs.iter().map(|&(from, _)| from).enumerate());
@@ -108,7 +113,7 @@ fn joint_sparse_rebuild_preserves_simultaneous_pairs_and_binders() {
 }
 
 #[test]
-fn input_dependencies_preserve_float_literal_boundaries() {
+fn input_dependencies_include_float_literal_children() {
     let ctx = Context::new(native_config());
     let mut solver = Solver::<B64>::new(&ctx);
     let symbol = solver.declare_bitvector(23, SourceLoc::unknown());
@@ -124,10 +129,87 @@ fn input_dependencies_preserve_float_literal_boundaries() {
     };
     let literal = float(&fraction);
     let application = float(&input);
+    unsafe {
+        assert!(matches!(projection::ast_children(z3, literal.z3_ast), projection::AstChildren::Application(_, 3)));
+        assert!(matches!(projection::ast_children(z3, application.z3_ast), projection::AstChildren::Application(_, 3)));
+    }
     let mut dependencies = rewrites::InputDependencies::new([(0, fraction.z3_ast), (1, input.z3_ast)].into_iter());
     assert_eq!(dependencies.mask(fraction.z3_ast, z3), Some(1));
-    assert_eq!(dependencies.mask(literal.z3_ast, z3), Some(0));
+    assert_eq!(dependencies.mask(literal.z3_ast, z3), Some(1));
     assert_eq!(dependencies.mask(application.z3_ast, z3), Some(2));
+}
+
+#[test]
+fn joint_substitution_replaces_a_float_literal_fraction() {
+    let ctx = Context::new(native_config());
+    let z3 = ctx.z3_ctx;
+    let sign = Ast::mk_bv_u64(&ctx, 1, 0);
+    let exponent = Ast::mk_bv_u64(&ctx, 8, 127);
+    let fraction = Ast::mk_bv_u64(&ctx, 23, 1);
+    let replacement = Ast::mk_bv_u64(&ctx, 23, 2);
+    let float = |fraction: &Ast<'_>| unsafe {
+        let z3_ast = Z3_mk_fpa_fp(z3, sign.z3_ast, exponent.z3_ast, fraction.z3_ast);
+        Z3_inc_ref(z3, z3_ast);
+        Ast { ctx: &ctx, z3_ast }
+    };
+    let root = float(&fraction).mk_eq(&float(&replacement));
+    assert_eq!(root.clone().reference_structural_bool(), Some(false));
+
+    let mut reference = unsafe {
+        let z3_ast = Z3_substitute(z3, root.z3_ast, 1, &fraction.z3_ast, &replacement.z3_ast);
+        Z3_inc_ref(z3, z3_ast);
+        Ast { ctx: &ctx, z3_ast }
+    };
+    assert_eq!(reference.reference_structural_bool(), Some(true));
+
+    let mut dependencies = rewrites::InputDependencies::new([(0, fraction.z3_ast)].into_iter());
+    let pairs = [(fraction.z3_ast, replacement.z3_ast)];
+    let mut rewrites = rewrites::SubgraphRewrites::new(&ctx);
+    let (mut actual, _) = rewrites.substitute(&root, &pairs, &mut dependencies, false).unwrap();
+    assert_eq!(actual.reference_structural_bool(), reference.get_bool_value());
+}
+
+#[test]
+fn joint_substitution_reads_shared_nodes_once_at_both_arities() {
+    let ctx = Context::new(native_config());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let z3 = ctx.z3_ctx;
+    let mut boolean = || {
+        let symbol = solver.declare_const(Ty::Bool, SourceLoc::unknown());
+        solver.translate_exp(&Var(symbol))
+    };
+    let x = boolean();
+    let y = boolean();
+    let shared = x.mk_or(&y);
+    let others: Vec<_> = (0..9).map(|_| shared.mk_or(&boolean())).collect();
+    let mut dependencies = rewrites::InputDependencies::new([(0, x.z3_ast), (1, y.z3_ast)].into_iter());
+    let mut rewrites = rewrites::SubgraphRewrites::new(&ctx);
+    let yes = Ast::mk_bool(&ctx, true);
+    let no = Ast::mk_bool(&ctx, false);
+
+    for (arity, choices, mask_reads, rewrite_reads) in
+        [(8, [&yes, &no], 20, 10), (9, [&no, &yes], 3, 11), (9, [&no, &yes], 0, 0)]
+    {
+        let args: Vec<_> = others[..arity].iter().map(|term| term.z3_ast).collect();
+        let root = unsafe {
+            let z3_ast = Z3_mk_and(z3, arity as u32, args.as_ptr());
+            Z3_inc_ref(z3, z3_ast);
+            Ast { ctx: &ctx, z3_ast }
+        };
+        let pairs = [(x.z3_ast, choices[0].z3_ast), (y.z3_ast, choices[1].z3_ast)];
+        // 保活重建前的根，同时预热本证明共用的输入掩码。
+        let before = projection::AST_CHILDREN_VISITS.get();
+        assert_eq!(dependencies.mask(root.z3_ast, z3), Some(3));
+        assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, mask_reads);
+        let before = projection::AST_CHILDREN_VISITS.get();
+        let (actual, truth) = rewrites.substitute(&root, &pairs, &mut dependencies, false).unwrap();
+        let reads = projection::AST_CHILDREN_VISITS.get() - before;
+        let expected = root.substitute_many(&[x.z3_ast, y.z3_ast], &[choices[0].z3_ast, choices[1].z3_ast]).unwrap();
+        assert_eq!(truth, None);
+        let difference = actual.mk_eq(&expected).mk_not();
+        assert_eq!(unsafe { Z3_solver_check_assumptions(z3, solver.z3_solver, 1, &difference.z3_ast) }, Z3_L_FALSE);
+        assert_eq!(reads, rewrite_reads);
+    }
 }
 
 #[test]

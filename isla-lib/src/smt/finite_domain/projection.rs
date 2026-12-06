@@ -18,23 +18,42 @@ pub(super) unsafe fn ast_children(z3: Z3_context, node: Z3_ast) -> AstChildren {
     AST_CHILDREN_VISITS.set(AST_CHILDREN_VISITS.get() + 1);
     if Z3_is_app(z3, node) {
         let app = Z3_to_app(z3, node);
-        let arity = Z3_get_app_num_args(z3, app);
-        if arity == 0 {
-            return AstChildren::Leaf;
-        }
-        // 布尔及位向量应用的数值叶子均为零元。其他排序仍由 Z3 区分应用和数值，
-        // 例如原生浮点数值可以带三个具体位向量操作数。
-        let sort = rewrite::sort_kind_raw(z3, Z3_get_sort(z3, node));
-        if sort == SortKind::Bool as u32 || sort == SortKind::BV as u32 || Z3_get_ast_kind(z3, node) == AstKind::App {
-            AstChildren::Application(app, arity)
-        } else {
-            AstChildren::Leaf
+        match Z3_get_app_num_args(z3, app) {
+            0 => AstChildren::Leaf,
+            arity => AstChildren::Application(app, arity),
         }
     } else if Z3_get_ast_kind(z3, node) == AstKind::Var {
         AstChildren::Leaf
     } else {
         AstChildren::Opaque
     }
+}
+
+// 只需证明独立时，遇到锚点或绑定器即可结束。根保活遍历中的全部节点。
+pub(super) fn may_contain_anchor(root: &Ast, anchor: &Ast) -> Option<bool> {
+    let z3 = root.ctx.z3_ctx;
+    let mut pending = vec![root.z3_ast];
+    let mut seen = ahash::AHashSet::new();
+    while let Some(node) = pending.pop() {
+        if stopping() {
+            return None;
+        }
+        if node == anchor.z3_ast {
+            return Some(true);
+        }
+        if seen.insert(node) {
+            unsafe {
+                match ast_children(z3, node) {
+                    AstChildren::Application(app, arity) => {
+                        pending.extend((0..arity).rev().map(|i| Z3_get_app_arg(z3, app, i)));
+                    }
+                    AstChildren::Leaf => (),
+                    AstChildren::Opaque => return Some(true),
+                }
+            }
+        }
+    }
+    (!stopping()).then_some(false)
 }
 
 /// 每个原生子项第一次出现在第几条可见普通断言中。已登记断言的根保活其子项。
@@ -255,6 +274,7 @@ impl AnchorProjection {
                 let folded = fold_bool(
                     z3,
                     app,
+                    arity,
                     |i| args[i],
                     |i| {
                         let original = Z3_get_app_arg(z3, app, i as u32);
@@ -296,6 +316,7 @@ pub(super) unsafe fn literal_bool(z3: Z3_context, node: Z3_ast) -> Option<bool> 
 pub(super) unsafe fn fold_bool(
     z3: Z3_context,
     app: Z3_app,
+    count: u32,
     arg: impl Fn(usize) -> Z3_ast,
     child: impl Fn(usize) -> Option<bool>,
 ) -> Option<bool> {
@@ -314,7 +335,7 @@ pub(super) unsafe fn fold_bool(
     } else if kind == DeclKind::AND as u32 || kind == DeclKind::OR as u32 {
         let absorbing = kind == DeclKind::OR as u32;
         let mut all_constant = true;
-        for i in 0..Z3_get_app_num_args(z3, app) as usize {
+        for i in 0..count as usize {
             match child(i) {
                 Some(b) if b == absorbing => return Some(b),
                 None => all_constant = false,

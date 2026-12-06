@@ -703,7 +703,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let anchor = self.translate_exp(subject);
             let mut result = None;
             let mut undecided = false;
-            let mut independent = None;
+            let mut anchor_dependency = None;
             let mut independent_truth = None;
             for candidate in candidates {
                 if stopping() {
@@ -713,13 +713,18 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 if *candidate.excluded.get_or_insert_with(|| prefix.excludes_branch_candidate(self, &anchor, &value)) {
                     continue;
                 }
-                let truth = if *independent.get_or_insert_with(|| {
-                    let mut dependencies = rewrites::InputDependencies::new(std::iter::once((0, anchor.z3_ast)));
-                    dependencies.mask(predicate.z3_ast, self.ctx.z3_ctx) == Some(0)
-                }) {
-                    *independent_truth.get_or_insert_with(|| predicate.clone().structural_bool())
-                } else {
+                let depends_on_anchor = match anchor_dependency {
+                    Some(found) => found,
+                    None => {
+                        let found = projection::may_contain_anchor(&predicate, &anchor)?;
+                        anchor_dependency = Some(found);
+                        found
+                    }
+                };
+                let truth = if depends_on_anchor {
                     predicate.substitute(&anchor, &value)?.structural_bool()
+                } else {
+                    *independent_truth.get_or_insert_with(|| predicate.clone().structural_bool())
                 };
                 match truth {
                     Some(current) if result.is_none() || result == Some(current) => result = Some(current),
