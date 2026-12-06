@@ -1347,24 +1347,3 @@ impl<B: BV> Solver<'_, B> {
         }
     }
 }
-
-impl<B: BV> Checkpoint<B> {
-    /// 错误快照的投影片段后只有活动臂断言。保持原有的“前缀、写、断言”顺序，
-    /// 在此失败叶自己的符号空间产生定义；其它任务即使复用编号也不会引用它们。
-    pub(crate) fn finish_error_writes(&mut self, context: &Context, write: impl FnOnce(&mut Solver<B>)) {
-        let mut prefix = std::mem::replace(self, Checkpoint::new());
-        let trace = Arc::make_mut(&mut prefix.trace).as_mut().expect("错误叶必须有检查点");
-        assert!(trace.head.is_empty(), "错误叶的局部事件必须封存");
-        let conditions = match &mut trace.sealed_head {
-            Some(head) if !head.events.is_empty() => std::mem::take(&mut Arc::make_mut(head).events),
-            _ => Vec::new(),
-        };
-        assert!(conditions.iter().all(|event| matches!(event, Event::Smt(Def::Assert(_), ..))));
-        let mut solver = Solver::from_checkpoint(context, prefix);
-        write(&mut solver);
-        for event in conditions {
-            solver.add_event(event);
-        }
-        *self = solver.region_group_checkpoint();
-    }
-}

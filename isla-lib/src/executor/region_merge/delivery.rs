@@ -119,7 +119,7 @@ fn publish_join_groups<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
             Event::Fork(id, selector, u32::try_from(index).expect("汇合组编号溢出"), info)
         });
         solver.select_region_group(effects);
-        publish_register_writes(&mut group, shared, solver);
+        finish_register_state(&mut group, shared, solver, info);
         if verified_prefix {
             // 前缀没有到达外层汇合点。只发布真正完成的子记录，访存守卫随迹发布。
             publish_region_records(&mut group, record_start, task_id, shared, solver);

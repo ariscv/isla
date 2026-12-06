@@ -176,11 +176,6 @@ impl SymRemap {
             },
             ReadReg(name, accessors, value) => ReadReg(*name, accessors.clone(), value.remap_symbols(self)),
             WriteReg(name, accessors, value) => WriteReg(*name, accessors.clone(), value.remap_symbols(self)),
-            ScenarioWriteReg { register, data, selected } => ScenarioWriteReg {
-                register: *register,
-                data: data.remap_symbols(self),
-                selected: selected.map(|sym| self.get(sym)),
-            },
             AssumeReg(name, accessors, value) => AssumeReg(*name, accessors.clone(), value.remap_symbols(self)),
             ReadMem { value, read_kind, address, bytes, tag_value, opts, region } => ReadMem {
                 value: value.remap_symbols(self),
@@ -798,12 +793,6 @@ pub enum Event<B> {
         name: Name,
         occurrence: usize,
     },
-    /// 场景观测的实际赋值。根区域补发的寄存器写入摘要不在此列。
-    ScenarioWriteReg {
-        register: Name,
-        data: Val<B>,
-        selected: Option<Sym>,
-    },
     AssumeReg(Name, Vec<Accessor>, Val<B>),
     ReadMem {
         value: Val<B>,
@@ -1267,22 +1256,12 @@ impl<B: BV> Trace<B> {
     }
 }
 
-static SCENARIO_ACCESS_EVENTS: OnceLock<()> = OnceLock::new();
 static SCENARIO_JOIN_PROBES: OnceLock<HashSet<Name>> = OnceLock::new();
 static SCENARIO_JOIN_PROBE_ID: AtomicUsize = AtomicUsize::new(0);
 
 /// property 在启动 worker 前指定需要观测的 Sail 函数。
 pub fn enable_scenario_join_probes(probes: HashSet<Name>) {
     assert!(SCENARIO_JOIN_PROBES.set(probes).is_ok(), "场景汇合探针只能设置一次");
-}
-
-/// property 在启动场景执行前启用实际寄存器写入及抽象原语的事件观测。
-pub fn enable_scenario_access_events() {
-    SCENARIO_ACCESS_EVENTS.get_or_init(|| ());
-}
-
-pub(crate) fn scenario_access_events_enabled() -> bool {
-    SCENARIO_ACCESS_EVENTS.get().is_some()
 }
 
 pub use crate::config::path_merge::SolverOptions;
@@ -4163,7 +4142,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     /// 保存点内的全部事件共用缓冲出口；只有最外层提交才发布到迹。
-    pub fn add_event(&mut self, mut event: Event<B>) {
+    pub fn add_event(&mut self, event: Event<B>) {
+        self.add_event_with_guard(event, None);
+    }
+
+    /// 事件自身的条件随保存点提交，与各层逻辑臂守卫合取。
+    pub(crate) fn add_event_with_guard(&mut self, mut event: Event<B>, guard: Option<Exp<Sym>>) {
+        assert!(guard.is_none() || event.has_trace_guard());
         // 所有携带执行值的事件在入迹前展开向量，定义与事件落在同一事务。
         let mut materialize = |value: &mut Val<B>| {
             crate::primop_util::materialize_overlays(value, self, SourceLoc::unknown())
@@ -4171,7 +4156,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         };
         match &mut event {
             Event::ReadReg(_, _, value)
-            | Event::ScenarioWriteReg { data: value, .. }
             | Event::WriteReg(_, _, value)
             | Event::AssumeReg(_, _, value)
             | Event::Instr(value)
@@ -4205,6 +4189,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         }
         if !self.savepoints.is_empty() {
             self.add_buffered_event(Arc::new(event));
+            if let Some(guard) = guard {
+                *self.transaction_event_guards.last_mut().unwrap() = Some(EventGuard::new(guard));
+            }
             return;
         }
         let cost_scope = crate::executor::stats::region_cost::Scope::enter(
@@ -4215,6 +4202,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if let Some(prefix) = &mut self.finite_prefix {
             let trace = finite_domain::TraceEvents::new(&self.trace);
             prefix.push(self.trace.checkpoints, self.trace.head.len(), &event, &trace, &[]);
+        }
+        if let Some(guard) = guard {
+            self.trace.event_guards.push((self.trace.head.len(), guard));
         }
         self.trace.head.push(event);
     }

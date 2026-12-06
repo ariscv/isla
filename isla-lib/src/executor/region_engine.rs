@@ -82,7 +82,7 @@ pub(super) fn advance_arm<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized
                 && (assertion || is_arm_execution_error(error)));
         if keep_error {
             let reach = arm.local_state.speculative_access.as_ref().unwrap().guard.as_ref().unwrap();
-            buffer_error(error, reach, arm, task_id, fraction, stop, sink, state, shared, solver);
+            buffer_error(error, reach, arm, task_id, fraction, stop, sink, state, solver);
             // 正常域排除此臂。失败守卫已在独立前缀冻结，后续断言不会改变它。
             solver.commit_dead_transaction();
             return Ok(Some(false));
@@ -106,7 +106,6 @@ fn buffer_error<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
     stop: Option<&'task StopConditions>,
     sink: &S,
     state: &'task TaskState<B>,
-    shared: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
 ) {
     if !solver.arm_error_guard_is_dead(reach) {
@@ -114,16 +113,7 @@ fn buffer_error<'ir, 'task, B: BV, S: ForkSink<'ir, 'task, B> + ?Sized>(
         let location = error.source_loc();
         let selector = solver.define_const(reach.clone(), location);
         let mut failed = arm.clone();
-        // 认证只依赖失败点的断言。含向量的写入冻结，
-        // 在失败叶实际交付时才生成外部寄存器值。
-        let defer_writes =
-            failed.local_state.speculative_access.as_ref().unwrap().writes.register_write_order.iter().any(|reg| {
-                !shared.untraced_registers.contains(reg)
-                    && failed.regs().get_last_if_initialized(*reg).is_some_and(Val::contains_overlay_vector)
-            });
-        if !defer_writes {
-            publish_register_writes(&mut failed, shared, solver);
-        }
+        cost::make_mut(&mut failed.local_state).speculative_access = None;
         let mut reads = Vec::new();
         let remote = failed.region_execution.as_ref().is_some_and(|execution| execution.remote_cancel.is_some());
         let (checkpoint, memory_guards) = solver.freeze_arm_error(owner, remote.then_some(&mut reads));
@@ -160,7 +150,6 @@ pub(super) fn split_assertion<'ir, 'task, B: BV>(
     stop: Option<&'task StopConditions>,
     sink: &dyn ForkSink<'ir, 'task, B>,
     state: &'task TaskState<B>,
-    shared: &SharedState<'ir, B>,
     solver: &mut Solver<B>,
     info: SourceLoc,
 ) -> Result<bool, ExecError> {
@@ -193,7 +182,7 @@ pub(super) fn split_assertion<'ir, 'task, B: BV>(
     if let Some(access) = &frame.local_state.speculative_access {
         let reach = And(Box::new(access.guard.clone().unwrap()), Box::new(failure.clone()));
         let tx = solver.start_transaction_with_guard(Some(failure));
-        buffer_error(&error, &reach, frame, task_id, fraction, stop, sink, state, shared, solver);
+        buffer_error(&error, &reach, frame, task_id, fraction, stop, sink, state, solver);
         solver.rollback_transaction(tx);
     } else {
         let id = cost::make_mut(&mut frame.execution_limit_state).record_fork();
@@ -693,14 +682,16 @@ pub(super) fn finish_prepared_region<'ir, B: BV>(
     }
     let record = merged.region_merge_records.last_mut().expect("成功合并必须有记录");
     Arc::make_mut(&mut record.value_symbols).extend(symbols);
-    cost::make_mut(&mut merged.local_state).speculative_access.as_mut().unwrap().guard =
-        frame.local_state.speculative_access.as_ref().and_then(|access| access.guard.clone());
+    let access = &mut cost::make_mut(&mut merged.local_state).speculative_access;
+    if frame.region_execution.is_some() {
+        access.as_mut().unwrap().guard =
+            frame.local_state.speculative_access.as_ref().and_then(|access| access.guard.clone());
+    } else {
+        finish_register_state(&mut merged, shared, solver, info);
+    }
     merged.region_execution = frame.region_execution.clone();
     merged.region_arm = frame.region_arm;
     merged.speculation_mode = frame.speculation_mode;
-    if merged.region_execution.is_none() {
-        publish_register_writes(&mut merged, shared, solver);
-    }
     if let Some(owner) = merged.region_arm {
         solver.join_logical_arm(owner, sources.into_iter().flatten());
     }
@@ -711,18 +702,18 @@ pub(super) fn finish_prepared_region<'ir, B: BV>(
     Ok(RegionResult::Merged)
 }
 
-/// 读取已条件缓冲；离开根区域时补发所选汇合组的最终寄存器写入。
-pub(super) fn publish_register_writes<B: BV>(
+/// 根出口结束臂内状态，沿用普通执行所需的向量读取缓存。
+pub(super) fn finish_register_state<B: BV>(
     frame: &mut LocalFrame<B>,
     shared: &SharedState<B>,
     solver: &mut Solver<B>,
+    info: SourceLoc,
 ) {
-    let access = cost::make_mut(&mut frame.local_state).speculative_access.take().unwrap();
-    for reg in access.writes.register_write_order {
+    let local = cost::make_mut(&mut frame.local_state);
+    let access = local.speculative_access.take().unwrap();
+    for reg in access.writes.modified_regs {
         if !shared.untraced_registers.contains(&reg) {
-            frame.regs_mut().prepare_write_event(reg, solver, SourceLoc::unknown());
-            let value = frame.regs().get_last_if_initialized(reg).unwrap().clone();
-            solver.add_event(Event::WriteReg(reg, Vec::new(), value));
+            local.regs.prepare_read_event(reg, solver, info);
         }
     }
 }
@@ -1351,9 +1342,6 @@ fn prepare_state<'ir, B: BV>(
     access.writes.modified_vars.extend(&rhs.writes.modified_vars);
     access.writes.read_regs.extend(&rhs.writes.read_regs);
     access.writes.modified_regs.extend(&rhs.writes.modified_regs);
-    access.writes.register_write_order.extend(&rhs.writes.register_write_order);
-    access.writes.register_write_order.sort_unstable();
-    access.writes.register_write_order.dedup();
     local.speculative_access = Some(access);
     merged.pc = left.pc;
     if let Some(reason) = policy_mismatch {

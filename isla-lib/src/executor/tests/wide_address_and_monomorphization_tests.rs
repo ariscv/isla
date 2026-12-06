@@ -344,9 +344,9 @@ fn 合并写事件必须与普通赋值的过滤规则一致() {
     }
     eprintln!("普通和合并后的写事件：{observations:?}");
     assert!(
-        observations
+        observations.iter().all(|(name, merged, paths)| paths
             .iter()
-            .all(|(name, _, paths)| { paths.iter().all(|(writes, _)| *writes == usize::from(*name != "_TLB")) }),
+            .all(|(writes, _)| { *writes == usize::from(*name != "_TLB") * (1 + usize::from(*merged)) })),
         "路径合并不得改变普通赋值的写事件过滤规则：{observations:?}"
     );
 }

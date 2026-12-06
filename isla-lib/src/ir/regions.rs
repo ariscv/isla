@@ -21,7 +21,7 @@ use crate::bitvector::BV;
 use crate::primop;
 
 mod constants;
-pub(crate) use constants::{indirect_destination, known_boolean};
+pub(crate) use constants::known_boolean;
 pub(crate) mod loop_control;
 mod poison_slots;
 pub(crate) use poison_slots::SlotProjection;

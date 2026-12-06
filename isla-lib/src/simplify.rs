@@ -71,12 +71,6 @@ where
             renumber_val(return_value, f)
         }
         ReadReg(_, _, value) | WriteReg(_, _, value) | Instr(value) | AssumeReg(_, _, value) => renumber_val(value, f),
-        ScenarioWriteReg { data, selected, .. } => {
-            renumber_val(data, f);
-            if let Some(selected) = selected {
-                *selected = Sym { id: f(selected.id) };
-            }
-        }
         AddressAnnounce { address } => renumber_val(address, f),
         Branch { address } => renumber_val(address, f),
         ReadMem { value, read_kind, address, bytes: _, tag_value, opts: _, region: _ } => {
@@ -380,12 +374,6 @@ fn calculate_more_uses<B, E: Borrow<Event<B>>>(events: &[E], uses: &mut HashMap<
             }
             ReadReg(_, _, val) => uses_in_value(uses, val),
             WriteReg(_, _, val) => uses_in_value(uses, val),
-            ScenarioWriteReg { data, selected, .. } => {
-                uses_in_value(uses, data);
-                if let Some(selected) = selected {
-                    *uses.entry(*selected).or_default() += 1;
-                }
-            }
             ReadMem { value: val, read_kind, address, bytes: _, tag_value, opts: _, region: _ } => {
                 uses_in_value(uses, val);
                 uses_in_value(uses, read_kind);
@@ -467,12 +455,6 @@ fn calculate_required_uses<B, E: Borrow<Event<B>>>(events: &[E]) -> HashMap<Sym,
             }
             ReadReg(_, _, val) => uses_in_value(&mut uses, val),
             WriteReg(_, _, val) => uses_in_value(&mut uses, val),
-            ScenarioWriteReg { data, selected, .. } => {
-                uses_in_value(&mut uses, data);
-                if let Some(selected) = selected {
-                    *uses.entry(*selected).or_default() += 1;
-                }
-            }
             ReadMem { value: val, read_kind, address, bytes: _, tag_value, opts: _, region: _ } => {
                 uses_in_value(&mut uses, val);
                 uses_in_value(&mut uses, read_kind);
@@ -1774,7 +1756,7 @@ pub fn write_events_in_context<B: BV>(
                 write!(buf, ")")
             }
 
-            ScenarioWriteReg { .. } | ScenarioJoinProbe { .. } => continue,
+            ScenarioJoinProbe { .. } => continue,
             ReadReg(n, ..) if *n == HAVE_EXCEPTION => continue,
             ReadReg(n, acc, v) => {
                 write!(

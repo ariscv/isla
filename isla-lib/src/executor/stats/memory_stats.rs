@@ -247,7 +247,6 @@ pub fn event_heap_bytes<B: BV>(event: &Event<B>) -> usize {
         ReadReg(_, a, v) | WriteReg(_, a, v) | AssumeReg(_, a, v) => {
             a.capacity() * size_of::<crate::smt::Accessor>() + value_heap_bytes(v)
         }
-        ScenarioWriteReg { data, .. } => value_heap_bytes(data),
         Abstract { args, return_value, .. }
         | AssumeFun { args, return_value, .. }
         | UseFunAssumption { args, return_value, .. } => {

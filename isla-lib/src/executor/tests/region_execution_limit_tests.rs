@@ -203,44 +203,98 @@ fn continuation_contract_sequential_delivers_register_write() {
     let access: Vec<_> =
         merged[0].events.iter().filter(|e| matches!(e, Event::WriteReg(..) | Event::ReadReg(..))).collect();
     assert!(
-        matches!(access.as_slice(), [Event::WriteReg(w, _, Val::Bool(true)), Event::ReadReg(r, _, Val::Bool(true))] if *w == reg && *r == reg)
+        matches!(access.as_slice(), [Event::WriteReg(a, _, Val::Bool(true)), Event::WriteReg(b, _, Val::Bool(true)), Event::ReadReg(r, _, Val::Bool(true))] if *a == reg && *b == reg && *r == reg)
     );
 }
 
 #[test]
 fn continuation_contract_sequential_keeps_visible_writes_in_order() {
-    check_sequential_events(false);
+    use smtlib::Exp::{Bool, Not, Var};
+    let mut shared = empty_shared_state();
+    let a = shared.symtab.intern("zsequential_a");
+    let b = shared.symtab.intern("zsequential_b");
+    shared.registers.extend([(a, Ty::Bool), (b, Ty::Bool)]);
+    let [label, result] = [910, 911].map(test_name);
+    let copy = |slot, exp| Instr::Copy(Loc::Id(slot), exp, info());
+    let program = vec![
+        Instr::Decl(label, Ty::String, info()),
+        Instr::Jump(input(0), 6, info()),
+        copy(label, Exp::String("left".into())),
+        copy(a, Exp::Bool(true)),
+        copy(b, Exp::Bool(true)),
+        Instr::Goto(9),
+        copy(label, Exp::String("right".into())),
+        copy(b, Exp::Bool(false)),
+        copy(a, Exp::Bool(false)),
+        copy(a, Exp::Bool(false)),
+        Instr::Jump(input(1), 13, info()),
+        Instr::PrimopBinary(Loc::Id(result), primop::eq_string, Exp::Id(label), Exp::String("left".into()), info()),
+        Instr::Goto(14),
+        copy(result, Exp::Bool(false)),
+        copy(RETURN, Exp::Id(result)),
+        Instr::End,
+    ];
+    let run = |merge, strategy| {
+        let mut limits = ExecutionLimits::default().with_path_merging(merge);
+        limits.merge_concrete_values = false;
+        limits.merge_strategy = strategy;
+        paths_with_state(program.clone(), &shared, 2, limits, crate::memory::Memory::new(), |frame| {
+            frame.vars_mut().insert(result, UVal::Init(Val::Bool(false)));
+            for reg in [a, b] {
+                frame.regs_mut().assign(reg, Val::Bool(false), &shared);
+            }
+        })
+    };
+    for strategy in [crate::config::MergeStrategy::Recursive, crate::config::MergeStrategy::Flat] {
+        let plain = run(false, strategy);
+        let merged = run(true, strategy);
+        assert_eq!(equivalent_paths(&plain, &merged, 2, true), (4, 1), "{strategy:?}");
+        assert!(merged[0].records.iter().any(|record| {
+            record.branch_pc == 1 && record.join == crate::ir::regions::RegionPoint::Instruction(14)
+        }));
+        equivalent_register_paths(&plain, &merged, 2);
+        for (branch, expected) in
+            [(false, [(a, true), (b, true), (a, false)]), (true, [(b, false), (a, false), (a, false)])]
+        {
+            let context = Context::new(Config::new());
+            let mut solver = Solver::from_checkpoint(&context, merged[0].checkpoint.clone());
+            solver.assert_eq(Var(Sym::from_u32(0)), Bool(branch));
+            assert_eq!(solver.check_sat(info()), SmtResult::Sat);
+            let trace = solver.trace().clone();
+            let mut writes = Vec::new();
+            for (event, guard) in trace.events_with_guards_rev() {
+                if let Event::WriteReg(reg, accessors, Val::Bool(value)) = event {
+                    let guard = guard.expect("两组顺序续行须保留原臂守卫");
+                    assert!(accessors.is_empty());
+                    if solver.check_sat_with(guard, info()) == SmtResult::Sat {
+                        assert_eq!(solver.check_sat_with(&Not(Box::new(guard.clone())), info()), SmtResult::Unsat);
+                        writes.push((*reg, *value));
+                    }
+                }
+            }
+            writes.reverse();
+            assert_eq!(writes, expected);
+        }
+    }
 }
 
 #[test]
 fn continuation_contract_sequential_keeps_call_and_return_together() {
-    check_sequential_events(true);
-}
-
-fn check_sequential_events(trace_call: bool) {
     let mut shared = empty_shared_state();
-    let reg = shared.symtab.intern("zsequential_register");
     let callee = shared.symtab.intern("zsequential_callee");
     let [label, result, unused] = [910, 911, 912].map(test_name);
     let copy = |slot, exp| Instr::Copy(Loc::Id(slot), exp, info());
-    let suffix = if trace_call {
-        shared.trace_functions.insert(callee);
-        let body = Box::leak(Box::new([copy(RETURN, Exp::Unit), Instr::End]));
-        shared.functions.insert(callee, (vec![], &Ty::Unit, body));
-        [Instr::Call(Loc::Id(unused), false, callee, vec![], info()), copy(unused, Exp::Unit)]
-    } else {
-        shared.registers.insert(reg, Ty::Bool);
-        [copy(reg, Exp::Bool(false)), copy(reg, Exp::Bool(true))]
-    };
-    let [first, second] = suffix;
+    shared.trace_functions.insert(callee);
+    let body = Box::leak(Box::new([copy(RETURN, Exp::Unit), Instr::End]));
+    shared.functions.insert(callee, (vec![], &Ty::Unit, body));
     let program = vec![
         Instr::Decl(label, Ty::String, info()),
         Instr::Jump(input(0), 4, info()),
         copy(label, Exp::String("left".into())),
         Instr::Goto(5),
         copy(label, Exp::String("right".into())),
-        first,
-        second,
+        Instr::Call(Loc::Id(unused), false, callee, vec![], info()),
+        copy(unused, Exp::Unit),
         Instr::Jump(input(1), 10, info()),
         Instr::PrimopBinary(Loc::Id(result), primop::eq_string, Exp::Id(label), Exp::String("left".into()), info()),
         Instr::Goto(11),
@@ -252,25 +306,21 @@ fn check_sequential_events(trace_call: bool) {
     limits.merge_concrete_values = false;
     let paths = paths_with_state(program, &shared, 2, limits, crate::memory::Memory::new(), |frame| {
         frame.vars_mut().extend([(result, UVal::Init(Val::Bool(false))), (unused, UVal::Init(Val::Unit))]);
-        if !trace_call {
-            frame.regs_mut().insert(reg, false, UVal::Init(Val::Bool(true)));
-        }
     });
-    assert!(!paths.is_empty());
-    for path in paths {
-        let events: Vec<_> = path.events.iter().filter(|event| event.is_function() || event.is_write_reg()).collect();
-        if trace_call {
-            assert!(
-                matches!(events.as_slice(), [Event::Function { name: enter, call: true }, Event::Function { name: exit, call: false }] if *enter == callee && *exit == callee),
-                "{events:?}"
-            );
-        } else {
-            assert!(
-                matches!(events.as_slice(), [Event::WriteReg(first, a, Val::Bool(false)), Event::WriteReg(second, b, Val::Bool(true))] if *first == reg && *second == reg && a.is_empty() && b.is_empty()),
-                "{events:?}"
-            );
-        }
+    assert_eq!(paths.len(), 1);
+    let trace = paths[0].checkpoint.trace().as_ref().unwrap();
+    let calls = trace
+        .events_with_guards_rev()
+        .filter_map(|(event, guard)| match event {
+            Event::Function { name, call } if *name == callee => Some((*call, guard.expect("续行中的调用须带组守卫"))),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 4);
+    for pair in calls.chunks_exact(2) {
+        assert_eq!(pair, [(false, pair[0].1), (true, pair[0].1)]);
     }
+    assert_ne!(calls[0].1, calls[2].1);
 }
 
 #[test]

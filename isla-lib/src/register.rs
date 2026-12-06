@@ -323,11 +323,6 @@ pub struct Iter<'a, 'ir, B> {
     iterator: hash_map::Iter<'a, Name, Register<'ir, B>>,
 }
 
-#[cfg(test)]
-thread_local! {
-    pub(crate) static EXPANDED_REGISTER_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 impl<'ir, B: BV> RegisterBindings<'ir, B> {
     pub(crate) fn remap_symbols(&mut self, remap: &crate::smt::SymRemap) {
         for register in cost::make_mut(&mut self.map).values_mut() {
@@ -346,18 +341,15 @@ impl<'ir, B: BV> RegisterBindings<'ir, B> {
         }
     }
 
-    /// 覆写表示时保留 relaxed 寄存器的历史和初始化条件。
-    pub(crate) fn prepare_write_event(&mut self, name: Name, solver: &mut Solver<B>, info: SourceLoc) {
+    /// 给后续读取缓存普通向量槽，同时保留符号下标读取使用的写日志。
+    pub(crate) fn prepare_read_event(&mut self, name: Name, solver: &mut Solver<B>, info: SourceLoc) {
         if !self.get_last_if_initialized(name).is_some_and(Val::contains_overlay_vector) {
             return;
         }
-        #[cfg(test)]
-        EXPANDED_REGISTER_WRITES.set(EXPANDED_REGISTER_WRITES.get() + 1);
         let register = cost::make_mut(&mut self.map).get_mut(&name).unwrap();
         let RelaxedVal::Init { last_write, last_read, .. } = &mut register.value else { unreachable!() };
         let same_read = last_read.as_ref() == Some(last_write);
-        crate::primop_util::prepare_register_event(last_write, solver, info)
-            .expect("已验证的向量写日志必须能在寄存器出口展开");
+        crate::primop_util::prepare_register_event(last_write, solver, info).expect("汇合后的向量写日志必须能展开");
         if same_read {
             *last_read = Some(last_write.clone());
         }
