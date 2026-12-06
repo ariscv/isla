@@ -17,7 +17,7 @@ use isla_lib::ir::*;
 use isla_lib::ir_lexer::new_ir_lexer;
 use isla_lib::log;
 use isla_lib::memory::MemoryByteOrder;
-use isla_lib::primop_util::symbolic;
+use isla_lib::primop_util::{smt_value, symbolic};
 use isla_lib::register::RegisterBindings;
 use isla_lib::smt::smtlib::Exp;
 #[cfg(test)]
@@ -386,7 +386,7 @@ fn memory_events_chronological<B: BV>(trace: &Trace<B>) -> Vec<&Event<B>> {
 
 /// 单条访存事件物化后的重放输入。
 ///
-/// payload 是读事件的读值或写事件的写数据按小端拆出的字节序列，长度等于事件
+/// payload 是读事件的读值或写事件的写数据按目标字节序拆出的字节序列，长度等于事件
 /// 的 bytes；地址或数值分量查不到模型具体值时对应字段为 None（不编造）。
 struct ReplayAccess {
     is_read: bool,
@@ -478,46 +478,26 @@ fn le_bytes_from_bits(bits: &[bool]) -> Vec<u8> {
         .collect()
 }
 
-/// 经 model 把位向量 Val 物化为小端字节序列。
+/// 使用求解模型将位向量具体化为小端字节序列。
 ///
 /// 支持 Symbolic / Bits / MixedBits；模型取值失败保留原错误，类型不符报错。
-fn materialize_le_bytes<B: BV>(val: &Val<B>, model: &mut Model<'_, B>) -> Result<Vec<u8>, ExecError> {
+fn concretize_le_bytes<B: BV>(val: &Val<B>, model: &mut Model<'_, B>) -> Result<Vec<u8>, ExecError> {
     let invalid = || ExecError::Type(format!("访存值不是具体位向量: {:?}", val), SourceLoc::unknown());
-    match val {
-        Val::Symbolic(sym) => match model.get_var(*sym)? {
-            ModelVal::Exp(Exp::Bits64(bv)) => Ok(bv.to_le_bytes()),
-            ModelVal::Exp(Exp::Bits(ref bits)) => Ok(le_bytes_from_bits(bits)),
-            _ => Err(invalid()),
-        },
-        Val::Bits(bv) => Ok(bv.to_le_bytes()),
-        Val::MixedBits(segments) => {
-            let mut bits = Vec::new();
-            for segment in segments {
-                match segment {
-                    BitsSegment::Concrete(bv) => {
-                        for index in 0..bv.len() {
-                            bits.push(bv.slice(index, 1).expect("混合位串索引必须有效").lower_u64() == 1);
-                        }
-                    }
-                    BitsSegment::Symbolic(sym) => match model.get_var(*sym)? {
-                        ModelVal::Exp(Exp::Bits64(bv)) => {
-                            for index in 0..bv.len() {
-                                bits.push(bv.slice(index, 1).expect("模型位串索引必须有效").lower_u64() == 1);
-                            }
-                        }
-                        ModelVal::Exp(Exp::Bits(ref part)) => bits.extend(part.iter().copied()),
-                        _ => return Err(invalid()),
-                    },
-                }
-            }
-            Ok(le_bytes_from_bits(&bits))
-        }
+    let concrete = match val {
+        Val::Bits(bv) => return Ok(bv.to_le_bytes()),
+        Val::Symbolic(sym) => model.get_var(*sym)?,
+        Val::MixedBits(_) => model.get_exp(&smt_value(val, SourceLoc::unknown())?)?,
+        _ => return Err(invalid()),
+    };
+    match &concrete {
+        ModelVal::Exp(Exp::Bits64(bv)) => Ok(bv.to_le_bytes()),
+        ModelVal::Exp(Exp::Bits(bits)) => Ok(le_bytes_from_bits(bits)),
         _ => Err(invalid()),
     }
 }
 
 /// 将一条事件的必需地址和载荷具体化；错误保留原 SMT Timeout/Type 分类。
-fn materialize_replay_access<B: BV>(
+fn concretize_replay_access<B: BV>(
     is_read: bool,
     is_exclusive: bool,
     write_success: Option<bool>,
@@ -527,9 +507,9 @@ fn materialize_replay_access<B: BV>(
     model: &mut Model<'_, B>,
     byte_order: MemoryByteOrder,
 ) -> Result<ReplayAccess, ExecError> {
-    let address = le_bytes_to_u64(&materialize_le_bytes(address, model)?)
+    let address = le_bytes_to_u64(&concretize_le_bytes(address, model)?)
         .ok_or_else(|| ExecError::Type("访存地址超过64位".to_string(), SourceLoc::unknown()))?;
-    let mut payload = materialize_le_bytes(payload, model)?;
+    let mut payload = concretize_le_bytes(payload, model)?;
     if byte_order == MemoryByteOrder::Big {
         payload.reverse();
     }
@@ -605,7 +585,7 @@ fn materialize_memory_witness<B: BV>(
         }
         match event {
             Event::ReadMem { value, address, bytes, region, opts, .. } => {
-                let access = materialize_replay_access(true, false, None, value, address, *bytes, model, byte_order)?;
+                let access = concretize_replay_access(true, false, None, value, address, *bytes, model, byte_order)?;
                 if access.address.is_none() {
                     return Err(invalid(index, "address"));
                 }
@@ -628,7 +608,7 @@ fn materialize_memory_witness<B: BV>(
                     ModelVal::Exp(Exp::Bool(result)) => result,
                     _ => return Err(invalid(index, "write-result")),
                 };
-                let access = materialize_replay_access(
+                let access = concretize_replay_access(
                     false,
                     opts.is_exclusive(),
                     if opts.is_exclusive() { Some(result) } else { None },
@@ -4768,7 +4748,6 @@ mod tests {
     #[test]
     fn collector_concretizes_wide_vector_pre_and_post_state() {
         use super::super::target::{PreStateCtx, Target};
-        use isla_lib::bitvector::bit_vector_from_str;
 
         struct VectorTarget {
             pre_state: PreStateCtx<B129>,
@@ -4801,6 +4780,21 @@ mod tests {
                 let UVal::Init(Val::I64(width)) = value else { panic!("缺少槽位宽度") };
                 Some(u32::try_from(*width).unwrap())
             }
+            fn constrain_pre_state<'ir>(
+                &mut self,
+                lets: &Bindings<'ir, B129>,
+                shared: &SharedState<'ir, B129>,
+                solver: &mut Solver<B129>,
+            ) -> Result<(), ExecError> {
+                let width = self.register_bit_width("vec_reg0", lets, &shared.symtab).unwrap();
+                let mut bits = vec![false; width as usize];
+                bits[1] = true;
+                bits[4] = true;
+                bits[width as usize - 1] = true;
+                let value = self.pre_state.get_from_str("vec_reg0", &shared.symtab).unwrap();
+                solver.assert_eq(isla_lib::primop_util::smt_value(value, SourceLoc::unknown())?, Exp::Bits(bits));
+                Ok(())
+            }
             fn reg_list(&self) -> Vec<String> {
                 vec!["vec_reg0".to_string()]
             }
@@ -4813,7 +4807,12 @@ mod tests {
         }
 
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
-        for width in [128_u32, 129, 256, 512] {
+        for (width, expected_pre, expected_post) in [
+            (128, "128'h8000_0000_0000_0000_0000_0000_0000_0012", "128'h7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffed"),
+            (129, "129'h1_0000_0000_0000_0000_0000_0000_0000_0012", "129'h0_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffed"),
+            (256, "256'h8000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0012", "256'h7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffed"),
+            (512, "512'h8000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0012", "512'h7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffed"),
+        ] {
             let mut symtab = Symtab::new();
             let instruction = symtab.intern("zTestInstruction");
             let result = symtab.intern("zExecutionResult");
@@ -4902,16 +4901,8 @@ mod tests {
             .unwrap();
             let json = batch_json(&outcome);
             assert_eq!(json["gen"].as_array().unwrap().len(), 1, "宽度{width}不能静默丢掉完成路径");
-            let state_bits = |field: &str| {
-                let text = json["gen"][0][field]["vec_reg0"].as_str().unwrap();
-                let (size, hex) = text.split_once("'h").unwrap();
-                assert_eq!(size, width.to_string());
-                let bits = bit_vector_from_str(&format!("0x{}", hex.replace('_', ""))).unwrap();
-                bits[..width as usize].to_vec()
-            };
-            let pre = state_bits("isa-state-complete");
-            let post = state_bits("isa-state-post");
-            assert_eq!(post, pre.into_iter().map(|bit| !bit).collect::<Vec<_>>());
+            assert_eq!(json["gen"][0]["isa-state-complete"], serde_json::json!({"vec_reg0": expected_pre}));
+            assert_eq!(json["gen"][0]["isa-state-post"], serde_json::json!({"vec_reg0": expected_post}));
             assert_eq!(json["gen"][0]["test-ins-encdec"], "32'h0000_0013");
         }
     }
@@ -5705,7 +5696,7 @@ mod tests {
         let accesses: Vec<_> = trace
             .into_iter()
             .map(|event| match event {
-                Event::ReadMem { value, address, bytes, .. } => materialize_replay_access(
+                Event::ReadMem { value, address, bytes, .. } => concretize_replay_access(
                     true,
                     false,
                     None,
@@ -5716,7 +5707,7 @@ mod tests {
                     MemoryByteOrder::Little,
                 )
                 .unwrap(),
-                Event::WriteMem { address, data, bytes, opts, .. } => materialize_replay_access(
+                Event::WriteMem { address, data, bytes, opts, .. } => concretize_replay_access(
                     false,
                     opts.is_exclusive(),
                     None,
@@ -5882,7 +5873,7 @@ mod tests {
     }
 
     #[test]
-    fn materialize_le_bytes_物化符号与具体值() {
+    fn concretize_le_bytes_符号与具体值() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         let context = Context::new(Config::new());
         let mut solver = Solver::<B64>::new(&context);
@@ -5895,14 +5886,70 @@ mod tests {
 
         let mut model = Model::new(&solver);
         assert_eq!(
-            materialize_le_bytes(&Val::Bits(B64::new(0x11223344, 32)), &mut model).unwrap(),
+            concretize_le_bytes(&Val::Bits(B64::new(0x11223344, 32)), &mut model).unwrap(),
             vec![0x44, 0x33, 0x22, 0x11]
         );
-        assert_eq!(materialize_le_bytes(&Val::Symbolic(sym), &mut model).unwrap(), vec![0xDD, 0xCC, 0xBB, 0xAA]);
+        assert_eq!(concretize_le_bytes(&Val::Symbolic(sym), &mut model).unwrap(), vec![0xDD, 0xCC, 0xBB, 0xAA]);
     }
 
     #[test]
-    fn materialize_le_bytes_宽混合位串不截断高位() {
+    fn 混合位串见证按目标字节序拆分() {
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), isla_lib::smt::SmtResult::Sat);
+        let mut model = Model::new(&solver);
+        let payload =
+            Val::MixedBits(vec![BitsSegment::Concrete(B64::new(0x12, 8)), BitsSegment::Concrete(B64::new(0x34, 8))]);
+        for (order, expected) in [(MemoryByteOrder::Big, [0x12, 0x34]), (MemoryByteOrder::Little, [0x34, 0x12])] {
+            let access = concretize_replay_access(
+                true,
+                false,
+                None,
+                &payload,
+                &Val::Bits(B64::new(0x1000, 64)),
+                2,
+                &mut model,
+                order,
+            )
+            .unwrap();
+            assert_eq!(access.payload.as_deref(), Some(expected.as_slice()));
+        }
+    }
+
+    #[test]
+    fn 大端直接读取具体区域的值与见证字节一致() {
+        use super::super::input_plan_tests::TestTarget;
+        use isla_lib::memory::Memory;
+        use isla_lib::smt::{ReadOpts, SmtResult};
+        isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+        let context = Context::new(Config::new());
+        let mut solver = Solver::<B64>::new(&context);
+        let mut memory = Memory::new();
+        memory.add_concrete_region(0x1000..0x1002, HashMap::from([(0x1000, 0x12), (0x1001, 0x34)]));
+        let target = TestTarget::default();
+        let memory = target.initialize_memory(Some(memory), &mut solver).unwrap();
+        let address = Val::Bits(B64::new(0x1000, 32));
+        let value =
+            memory.read(Val::Unit, address.clone(), Val::I128(2), &mut solver, false, ReadOpts::ifetch()).unwrap();
+        assert_eq!(value, Val::Bits(B64::new(0x1234, 16)));
+        assert_eq!(solver.check_sat(SourceLoc::unknown()), SmtResult::Sat);
+        let access = concretize_replay_access(
+            true,
+            false,
+            None,
+            &value,
+            &address,
+            2,
+            &mut Model::new(&solver),
+            target.memory_byte_order(),
+        )
+        .unwrap();
+        assert_eq!(access.payload.as_deref(), Some([0x12, 0x34].as_slice()));
+    }
+
+    #[test]
+    fn concretize_le_bytes_宽混合位串不截断高位() {
         isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
         use isla_lib::bitvector::b129::B129;
         let context = Context::new(Config::new());
@@ -5910,7 +5957,7 @@ mod tests {
         assert_eq!(solver.check_sat(SourceLoc::unknown()), isla_lib::smt::SmtResult::Sat);
         let mut model = Model::new(&solver);
         let value = Val::MixedBits(vec![BitsSegment::Concrete(B129::ones(80))]);
-        assert_eq!(materialize_le_bytes(&value, &mut model).unwrap(), vec![0xff; 10]);
+        assert_eq!(concretize_le_bytes(&value, &mut model).unwrap(), vec![0xff; 10]);
     }
 
     #[test]

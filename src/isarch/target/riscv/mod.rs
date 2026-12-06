@@ -452,7 +452,7 @@ impl<B: BV> Target<B> for RV32<B> {
         memory_model::BYTE_ORDER
     }
 
-    fn initialize_memory(&self, memory: Option<Memory<B>>, solver: &mut Solver<B>) -> Option<Memory<B>> {
+    fn install_memory_callbacks(&self, memory: Option<Memory<B>>, solver: &mut Solver<B>) -> Option<Memory<B>> {
         memory_model::initialize(memory, solver)
     }
 
@@ -642,7 +642,7 @@ impl<B: BV> Target<B> for RV64<B> {
         memory_model::BYTE_ORDER
     }
 
-    fn initialize_memory(&self, memory: Option<Memory<B>>, solver: &mut Solver<B>) -> Option<Memory<B>> {
+    fn install_memory_callbacks(&self, memory: Option<Memory<B>>, solver: &mut Solver<B>) -> Option<Memory<B>> {
         memory_model::initialize(memory, solver)
     }
 

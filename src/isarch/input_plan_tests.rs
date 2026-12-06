@@ -63,7 +63,7 @@ impl Target<B64> for TestTarget {
     fn memory_byte_order(&self) -> isla_lib::memory::MemoryByteOrder {
         isla_lib::memory::MemoryByteOrder::Big
     }
-    fn initialize_memory(
+    fn install_memory_callbacks(
         &self,
         memory: Option<isla_lib::memory::Memory<B64>>,
         solver: &mut isla_lib::smt::Solver<B64>,
@@ -347,6 +347,39 @@ fn 目标内存使用大端字节序和声明的索引位宽() {
         solver.check_sat_with(&Exp::Neq(Box::new(final_value), Box::new(bits64(0xabcd, 16))), loc),
         SmtResult::Unsat
     );
+}
+
+#[test]
+fn 窄地址原址与别名的区域分派相同且事件保留原始地址() {
+    use isla_lib::memory::Memory;
+    use isla_lib::smt::{smtlib::bits64, Config, Context, Event, ReadOpts, Solver, WriteOpts};
+    isla_lib::smt::configure_tastic(isla_lib::smt::Tactic::Qfaufbv);
+    let context = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&context);
+    let mut memory = Memory::new();
+    memory.add_concrete_region(0x1000..0x1001, HashMap::from([(0x1000, 0x12)]));
+    memory.add_excluded_region(0x1001000..0x1001001);
+    let mut memory = TestTarget::default().initialize_memory(Some(memory), &mut solver).unwrap();
+    let loc = SourceLoc::unknown();
+    let original = Val::Bits(B64::new(0x1000, 32));
+    let alias = Val::Bits(B64::new(0x1001000, 32));
+    let symbolic_alias = Val::Symbolic(solver.define_const(bits64(0x1001000, 32), loc));
+    let expected = Val::Bits(B64::new(0x12, 8));
+    for address in [original, alias, symbolic_alias] {
+        assert_eq!(
+            memory.read(Val::Unit, address.clone(), Val::I128(1), &mut solver, false, ReadOpts::ifetch()).unwrap(),
+            expected
+        );
+        memory.read(Val::Unit, address.clone(), Val::I128(1), &mut solver, false, ReadOpts::default()).unwrap();
+        assert!(matches!(
+            solver.trace().events_with_guards_rev().next(),
+            Some((Event::ReadMem { address: event_address, region: "concrete", .. }, _)) if event_address == &address
+        ));
+        memory.write(Val::Unit, address.clone(), expected.clone(), &mut solver, None, WriteOpts::default()).unwrap();
+        assert!(solver.trace().events_with_guards_rev().any(
+            |(event, _)| matches!(event, Event::WriteMem { address: event_address, .. } if event_address == &address)
+        ));
+    }
 }
 
 #[test]

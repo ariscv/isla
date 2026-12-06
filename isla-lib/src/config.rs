@@ -3756,6 +3756,8 @@ kind = "fork_limit"
         "#;
         let registers = get_symbolic_registers(&config.parse().unwrap(), &symtab, &defaults).unwrap();
         assert_eq!(registers[0].name, "vec_reg0");
+        assert_eq!(registers[0].pin_mask, BigUint::from(0x8000_0000_0000_0000_0000_0000_0000_0001u128));
+        assert_eq!(registers[0].pin_value, BigUint::from(0x8000_0000_0000_0000_0000_0000_0000_0000u128));
         assert_eq!(registers[0].nonzero_groups, vec![vec![65, 66]]);
         assert_eq!(registers[0].derive_bit, Some(DerivedBitConfig { bit: 126, groups: vec![vec![100, 101]] }));
     }

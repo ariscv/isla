@@ -182,8 +182,12 @@ pub fn save<B: BV>(
         let names = NameEnvironment::capture(&shared.symtab, &shared.type_info);
         let mut pre_state = target.pre_state().iter().map(|(n, v)| (*n, v.clone().into())).collect::<Vec<_>>();
         pre_state.sort_by_key(|(n, _)| *n);
-        let model_bindings =
-            target.model_bindings().iter().map(|(key, sym)| (key.clone(), sym.as_u32())).collect::<Vec<_>>();
+        // 零路径没有检查点声明可供恢复。
+        let model_bindings = if paths.is_empty() {
+            Vec::new()
+        } else {
+            target.model_bindings().iter().map(|(key, sym)| (key.clone(), sym.as_u32())).collect()
+        };
         (plan, checkpoints, names, pre_state, model_bindings)
     });
     timing.paths = paths.len();

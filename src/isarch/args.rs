@@ -126,36 +126,14 @@ use crate::isarch::{get_symbolic_arg_all, ir_assembly_names_to_InstructionMap};
 
 pub fn test_clause_args_main<B: BV>(
     target: &dyn super::target::Target<B>,
+    symbolic_clause: &str,
+    assembly_clause: &str,
     shared_state: &SharedState<B>,
     regs: &RegisterBindings<B>,
     lets: &Bindings<B>,
 ) {
     println!("test_clause_args_main");
 
-    /* {
-        let func_id = shared_state.symtab.lookup("zMRET");
-        let (func_args, ret, instr) = shared_state.functions.get(&func_id).unwrap();
-
-        dlog!("{:?}", (func_args, ret, instr.len()));
-    } */
-    get_symbolic_arg_all(target, "zRTYPE", shared_state, regs, lets);
-    // let assembly_names = get_assembly_names_all("zSTORE", shared_state, regs, lets);
-
-    /* assembly_names.iter().for_each(|name| {
-        println!("{}", name);
-    }); */
-    //println!("{:#?}", assembly_names);
-
-    //let yaml_str = fs::read_to_string("conf.yml").unwrap();
-    //let map: HashMap<String, serde_saphyr::Value> = serde_saphyr::from_str(&yaml_str)?;
-
-    //let yaml = serde_saphyr::to_string(
-    //    &assembly_names.iter().map(|x| YAMLSerializerBuilder_PerInst::from_ArgStruct(x)).collect::<Vec<_>>(),
-    //)
-    //.unwrap();
-    //println!("{}", yaml);
-
-    ir_assembly_names_to_InstructionMap(target, "zSTORE", shared_state, regs, lets);
-
-    ()
+    get_symbolic_arg_all(target, symbolic_clause, shared_state, regs, lets);
+    ir_assembly_names_to_InstructionMap(target, assembly_clause, shared_state, regs, lets);
 }

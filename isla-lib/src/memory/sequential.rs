@@ -23,9 +23,7 @@
 //! 范式来源：上游 isla-testgen 的 `SeqMemory`（esop22 谱系，与本仓 f06371f
 //! 的 API 有差异，按本仓源码改写）。
 //!
-use super::{
-    project_region_address, smt_excluded_constraint, symbolic_region_matches, Memory, MemoryCallbacks, Region,
-};
+use super::{project_address, smt_excluded_constraint, symbolic_region_matches, Memory, MemoryCallbacks, Region};
 use crate::bitvector::BV;
 use crate::ir::Val;
 use crate::log;
@@ -34,8 +32,9 @@ use crate::smt::smtlib::{bits64, Def, Exp, Ty};
 use crate::smt::{ReadOpts, Solver, Sym, WriteOpts};
 use crate::source_loc::SourceLoc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MemoryByteOrder {
+    #[default]
     Little,
     Big,
 }
@@ -80,7 +79,7 @@ pub fn install_seq_memory_with_order<B: BV>(
     solver: &mut Solver<B>,
     exclusive_writes_succeed: bool,
 ) {
-    assert!(addr_size > 0, "数组索引位宽必须为正");
+    memory.set_address_layout(addr_size, byte_order);
     let memory_var = solver.fresh();
     solver.add(Def::DeclareConst(memory_var, Ty::Array(Box::new(Ty::BitVec(addr_size)), Box::new(Ty::BitVec(8)))));
     memory.set_client_info(Box::new(SeqMemory {
@@ -112,13 +111,7 @@ impl SeqMemory {
     fn array_address<B: BV>(&self, address: &Val<B>, solver: &mut Solver<B>) -> Exp<Sym> {
         let width = length_bits(address, solver, SourceLoc::unknown()).expect("数组地址必须是位向量");
         let address = smt_value(address, SourceLoc::unknown()).expect("数组地址必须具有 SMT 表示");
-        if width > self.addr_size {
-            Exp::Extract(self.addr_size - 1, 0, Box::new(address))
-        } else if width < self.addr_size {
-            Exp::ZeroExtend(self.addr_size - width, Box::new(address))
-        } else {
-            address
-        }
+        project_address(address, width, self.addr_size)
     }
 }
 
@@ -195,7 +188,7 @@ impl<B: BV> MemoryCallbacks<B> for SeqMemory {
                     Exp::Bvadd(Box::new(array_addr.clone()), Box::new(bits64(u64::from(i), self.addr_size))),
                     SourceLoc::unknown(),
                 );
-                let region_addr = project_region_address(Exp::Var(byte_addr), self.addr_size);
+                let region_addr = project_address(Exp::Var(byte_addr), self.addr_size, 64);
                 for (region_index, region, selected) in symbolic_region_matches(regions, &region_addr) {
                     let initial_byte = if let Region::Concrete(_, contents) = region {
                         let mut initial_byte = bits64(0, 8);

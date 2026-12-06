@@ -361,9 +361,12 @@ impl<'a, B: BV> PathValidator<'a, B> {
         }
         // 空缓存可以保留符号前态，此时没有任何路径为原型值提供声明作用域。
         if paths.is_empty() {
+            validator.select_scope(None);
+            for (_, symbol) in model_bindings {
+                validator.state.constant(*symbol);
+            }
             for (_, value) in pre_state {
                 if let Some((data, len, cap)) = value.legacy_sym_bits() {
-                    validator.select_scope(None);
                     validator.state.reject_sym_bits(data, len, cap);
                 }
             }
@@ -531,6 +534,13 @@ impl<'a, B: BV> PathValidator<'a, B> {
 mod tests {
     use super::*;
     use crate::{bitvector::b64::B64, source_loc::SourceLoc};
+
+    #[test]
+    #[should_panic(expected = "缓存引用未声明的常量 v19")]
+    fn 零路径仍拒绝未声明的模型绑定() {
+        let names = NameEnvironment { symbols: vec![], mangled_names: vec![], enums: vec![], files: vec![] };
+        PathValidator::<B64>::validate_read(&names, &[], &[("devices.timer.limit".into(), 19)], &[], &[]);
+    }
 
     #[test]
     fn rec94_validate_exp() {

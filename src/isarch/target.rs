@@ -192,7 +192,15 @@ where
         MemoryByteOrder::Little
     }
 
-    fn initialize_memory(&self, memory: Option<Memory<B>>, _: &mut Solver<B>) -> Option<Memory<B>> {
+    fn initialize_memory(&self, memory: Option<Memory<B>>, solver: &mut Solver<B>) -> Option<Memory<B>> {
+        let memory = memory.map(|mut memory| {
+            memory.set_address_layout(self.memory_address_width(), self.memory_byte_order());
+            memory
+        });
+        self.install_memory_callbacks(memory, solver)
+    }
+
+    fn install_memory_callbacks(&self, memory: Option<Memory<B>>, _: &mut Solver<B>) -> Option<Memory<B>> {
         memory
     }
 
