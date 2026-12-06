@@ -2,6 +2,52 @@ use super::ground::{eval_assertion, AstEvaluator};
 use super::*;
 use Exp::*;
 
+#[test]
+fn finite_domain_witness_short_circuit_skips_single_assertion_simplification() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, loc);
+    let p = solver.declare_const(Ty::Bool, loc);
+    let selected = Ite(Box::new(Var(p)), Box::new(bits64(1, 8)), Box::new(bits64(0, 8)));
+    solver.assert(Eq(Box::new(Bvadd(Box::new(Var(x)), Box::new(selected))), Box::new(bits64(2, 8))));
+    let anchor = solver.translate_exp(&Var(x));
+    let one = Ast::mk_bv_u64(&ctx, 8, 1);
+    let zero = Ast::mk_bv_u64(&ctx, 8, 0);
+    let prefix = PathConditions::new(&solver).unwrap();
+
+    let before = AST_SIMPLIFY_CALLS.get();
+    assert!(!prefix.excludes_branch_candidate(&solver, &anchor, &one));
+    assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0, "复杂断言有真值见证");
+    assert!(prefix.excludes_branch_candidate(&solver, &anchor, &zero), "断言代入零后恒假");
+}
+
+#[test]
+fn finite_domain_witness_short_circuit_preserves_joint_contradictions() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let mut solver = Solver::<B64>::new(&ctx);
+    let loc = SourceLoc::unknown();
+    let x = solver.declare_bitvector(8, loc);
+    let p = solver.declare_const(Ty::Bool, loc);
+    let selected = Eq(Box::new(Var(x)), Box::new(bits64(1, 8)));
+    solver.assert(And(Box::new(selected.clone()), Box::new(Var(p))));
+    solver.assert(And(Box::new(selected), Box::new(Not(Box::new(Var(p))))));
+    let anchor = solver.translate_exp(&Var(x));
+    let one = Ast::mk_bv_u64(&ctx, 8, 1);
+    let prefix = PathConditions::new(&solver).unwrap();
+
+    let before = AST_SIMPLIFY_CALLS.get();
+    assert!(!prefix.excludes_branch_candidate(&solver, &anchor, &one));
+    assert_eq!(AST_SIMPLIFY_CALLS.get() - before, 0, "两条断言各自有真值见证");
+    assert_eq!(
+        solver.project_finite_values(&prefix, x, x, vec![bits64(1, 8)]),
+        FiniteDomain::Known(Vec::new()),
+        "同一候选的联合投影必须保留互相矛盾的两个残余"
+    );
+}
+
 fn random(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -37,7 +83,9 @@ fn anchor_projection_visits_each_native_node_once() {
     assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, 4, "每个非锚点原生节点只读取一次子项");
     assert_eq!(projection.contains_anchor(other.z3_ast, &anchor, &value, &mut independent), Some(false));
 
-    let fact = projection.project_assertion(&asts, root.z3_ast, &anchor, &value, &mut HashMap::new()).unwrap();
+    let fact = projection
+        .project_assertion(&asts, root.z3_ast, &anchor, &value, &mut HashMap::new(), ProjectionPurpose::Exact)
+        .unwrap();
     assert_eq!(fact.truth, Some(true));
     assert!(!fact.unchanged);
     let mut reference = root.substitute(&anchor, &value).unwrap();
@@ -88,7 +136,9 @@ fn anchor_projection_preserves_both_parents_of_a_shared_subgraph() {
         assert_eq!(projection::AST_CHILDREN_VISITS.get() - before, 7, "查询父节点应命中依赖缓存");
 
         let mut rebuilt = HashMap::new();
-        let fact = projection.project_assertion(&asts, root.z3_ast, &anchor, &value, &mut rebuilt).unwrap();
+        let fact = projection
+            .project_assertion(&asts, root.z3_ast, &anchor, &value, &mut rebuilt, ProjectionPurpose::Exact)
+            .unwrap();
         assert_eq!(fact.truth, None, "锚点取 {concrete_anchor} 时投影仍含符号值");
         assert!(!fact.unchanged);
         for (name, original) in [("左父节点", &left), ("右父节点", &right), ("根节点", &root)] {
@@ -264,7 +314,7 @@ fn ground_branch_exclusions_preserve_candidate_order() {
     let (sparse_only, sparse_checks) = run(false);
     assert_eq!(direct, [false, true]);
     assert_eq!(direct, sparse_only);
-    assert_eq!((direct_checks, sparse_checks), (0, 2), "直接求值与稀疏重写各自的结构判定次数");
+    assert_eq!((direct_checks, sparse_checks), (0, 1), "直接求值与稀疏重写各自的结构判定次数");
 }
 
 #[test]
@@ -403,7 +453,10 @@ fn ground_call_site_timings() {
                         roots
                             .iter()
                             .filter(|&&r| {
-                                projection.project_assertion(asts, r, &anchor, v, &mut rebuilt).unwrap().truth
+                                projection
+                                    .project_assertion(asts, r, &anchor, v, &mut rebuilt, ProjectionPurpose::Exact)
+                                    .unwrap()
+                                    .truth
                                     == Some(true)
                             })
                             .count()

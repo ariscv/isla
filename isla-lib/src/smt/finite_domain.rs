@@ -13,7 +13,7 @@ mod rewrites;
 mod scalar;
 use prefix_index::{BranchCandidates, Candidate, PathConditions, ProjectionCache, TraceEventLookup};
 pub(super) use prefix_index::{PrefixIndex, TraceEvents, BUFFERED};
-use projection::{AnchorProjection, ProjectedFact};
+use projection::{AnchorProjection, ProjectedFact, ProjectionPurpose};
 pub(crate) use scalar::{OperandBounds, ScalarChoice, ScalarLayout};
 
 #[derive(Clone)]
@@ -1240,7 +1240,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let path_facts = dependent.iter().map(|&(key, is_guard)| {
                 let facts = if is_guard { &mut *active } else { &mut *ordinary };
                 prefix.index.rewrites.for_assertion(is_guard).single(anchor.z3_ast, value.z3_ast, key, || {
-                    facts.project_assertion(asts, key, &anchor, &value, &mut rebuilt)
+                    facts.project_assertion(asts, key, &anchor, &value, &mut rebuilt, ProjectionPurpose::Exact)
                 })
             });
             let mut literals = ProjectionLiterals::new();
