@@ -1,4 +1,4 @@
-//! 区域合并候选及诊断的 CLI 配置。
+//! 区域合并、诊断和 Z3 内存回收的 CLI 配置。
 use isla_lib::config::path_merge::{PathMergeCli, PATH_MERGE_CLI};
 use isla_lib::config::{ExecutionLimitsConfig, RegionOptions};
 

@@ -759,12 +759,10 @@ fn isla_main() -> i32 {
         isa_config.trace_functions.extend(symtab.all_names());
     }
 
-    if let Some(config) = execution_limits_override {
-        isa_config.execution_limits = Some(config);
-    }
-
-    let had_limits = isa_config.execution_limits.is_some();
-    let mut limits = isa_config.execution_limits.take().unwrap_or_default();
+    // 独立文件整体覆盖平台执行配置，随后 CLI 覆盖指定字段（包括 Z3 内存水位）。
+    let limits = execution_limits_override.or(isa_config.execution_limits.take());
+    let had_limits = limits.is_some();
+    let mut limits = limits.unwrap_or_default();
     limits.filter_match_failures |= matches.opt_present("filter-match-failures");
     if let Err(error) = isarch::region_options::apply_cli(&matches, &mut limits) {
         eprintln!("{error}");

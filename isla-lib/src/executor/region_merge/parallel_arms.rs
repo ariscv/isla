@@ -547,13 +547,19 @@ pub(super) fn receive<'ir, 'task, B: BV>(
     if let Some(scheduler) = sink.arm_scheduler() {
         let context = std::cell::OnceCell::new();
         let mut replay = None;
-        scheduler.queue.help_until(
+        scheduler.queue.help_until_with(
             cell,
             |work| {
                 region_arm::observe(state, "helping").expect("帮助执行观察点不可失败");
                 let context = context.get_or_init(|| arm_context(work.job.options));
                 let replay = replay.get_or_insert_with(|| ArmReplay::new(context));
                 execute_job(work, replay, tid, Some(scheduler), state, stop, shared);
+            },
+            || {
+                let memory = solver.memory_config();
+                if memory.budget_mb != 0 && memory.under_pressure(crate::smt::memory_reclaim::estimated_bytes()) {
+                    solver.reclaim_transient_caches_for_sleep();
+                }
             },
             state,
         );

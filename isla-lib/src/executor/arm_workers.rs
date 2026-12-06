@@ -1,12 +1,9 @@
 //! 普通任务与远端臂共用固定执行线程及原有的全局名额。
 use super::*;
-use crate::smt::ArmReplay;
+use crate::config::PathMergeMemoryConfig;
+use crate::smt::{memory_reclaim, ArmReplay};
 use region_merge::parallel_arms::{arm_context, execute_job};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-
-// 退还名额后只短暂保留入口。繁忙的线程也定期重建 Context，释放 Z3 的原生表和作用域。
-const CACHE_IDLE: Duration = Duration::from_secs(1);
-const CACHE_JOBS: usize = 128;
 
 pub(super) struct WorkerArm<'ir, 'task, B: BV> {
     pub work: region_arm::QueuedArm<'ir, B>,
@@ -86,7 +83,7 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
         }
     }
 
-    fn advertise(&self, tid: usize, affinity: Option<(TaskId, Checkpoint<B>)>) {
+    pub(super) fn advertise(&self, tid: usize, affinity: Option<(TaskId, Checkpoint<B>)>) {
         let mut state = self.inner.lock().unwrap();
         let worker = &mut state.places[tid];
         assert!(!worker.idle && worker.assigned.is_none());
@@ -94,7 +91,25 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
         worker.idle = true;
     }
 
+    fn wake_idle_caches(&self) {
+        let state = self.inner.lock().unwrap();
+        for (index, worker) in state.places.iter().enumerate() {
+            if worker.idle && worker.affinity.is_some() {
+                self.ready[index].notify_one();
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn take(&self, tid: usize, cached: bool) -> Option<WorkerJob<'ir, 'task, B>> {
+        self.take_with_cache(tid, cached.then(PathMergeMemoryConfig::default))
+    }
+
+    pub(super) fn take_with_cache(
+        &self,
+        tid: usize,
+        cache: Option<PathMergeMemoryConfig>,
+    ) -> Option<WorkerJob<'ir, 'task, B>> {
         let ready = &self.ready[tid];
         let no_work = |state: &mut WorkerSlots<'ir, 'task, B>| {
             !state.closed
@@ -103,13 +118,26 @@ impl<'ir, 'task, B: BV> WorkerQueue<'ir, 'task, B> {
                 && state.places[tid].assigned.is_none()
         };
         let state = self.inner.lock().unwrap();
-        let mut state = if cached {
-            let (mut state, wait) = ready.wait_timeout_while(state, CACHE_IDLE, no_work).unwrap();
-            if wait.timed_out() && no_work(&mut state) {
-                state.places[tid].affinity = None;
-                return None;
+        let mut state = if let Some(cache) = cache {
+            if let Some(timeout) = cache.idle_cache_timeout(memory_reclaim::estimated_bytes()) {
+                let (mut state, wait) = ready.wait_timeout_while(state, timeout, no_work).unwrap();
+                if wait.timed_out() && no_work(&mut state) {
+                    state.places[tid].affinity = None;
+                    return None;
+                }
+                state
+            } else {
+                let mut state = ready
+                    .wait_while(state, |state| {
+                        no_work(state) && !cache.under_pressure(memory_reclaim::estimated_bytes())
+                    })
+                    .unwrap();
+                if no_work(&mut state) {
+                    state.places[tid].affinity = None;
+                    return None;
+                }
+                state
             }
-            state
         } else {
             ready.wait_while(state, no_work).unwrap()
         };
@@ -170,7 +198,7 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
         'collector: 'scope,
     {
         let queue = self.workers.as_ref().unwrap();
-        let mut next = queue.take(tid, false);
+        let mut next = queue.take_with_cache(tid, None);
         while let Some(job) = next {
             let mut arm = match job {
                 WorkerJob::Arm(arm) => arm,
@@ -179,12 +207,13 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                     queue.record_panic(result);
                     queue.advertise(tid, None);
                     self.on_task_finished(scope);
-                    next = queue.take(tid, false);
+                    next = queue.take_with_cache(tid, None);
                     continue;
                 }
             };
             next = {
                 let options = arm.work.job.options;
+                let memory = options.0.memory;
                 let ctx = arm_context(options);
                 let mut replay = ArmReplay::new(&ctx);
                 let mut leased_jobs = 0;
@@ -212,7 +241,11 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                     }));
                     let failed = queue.record_panic(result);
                     leased_jobs += 1;
-                    let recycle = leased_jobs == CACHE_JOBS;
+                    let bytes = memory_reclaim::estimated_bytes();
+                    let recycle = memory.recycle_worker(bytes, leased_jobs);
+                    if memory.under_pressure(bytes) {
+                        queue.wake_idle_caches();
+                    }
                     queue.advertise(tid, (!failed && !recycle).then_some((task, checkpoint)));
                     self.active_threads.fetch_sub(1, Ordering::AcqRel);
                     self.try_refill_threads(scope);
@@ -220,14 +253,14 @@ impl<'ir, 'task, 'collector, B: BV, R: Send + Sync> MultiRuntime<'ir, 'task, 'co
                     if failed || recycle {
                         break None;
                     }
-                    match queue.take(tid, true) {
+                    match queue.take_with_cache(tid, Some(memory)) {
                         Some(WorkerJob::Arm(job)) if job.work.job.options == options => arm = job,
                         other => break other,
                     }
                 }
             };
             if next.is_none() {
-                next = queue.take(tid, false);
+                next = queue.take_with_cache(tid, None);
             }
         }
     }

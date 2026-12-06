@@ -108,10 +108,21 @@ impl<'ir, B: BV> ArmQueue<'ir, B> {
         self.changed.notify_all();
     }
 
+    #[cfg(test)]
     pub(super) fn help_until(
         &self,
         cell: &ArmCell<'ir, B>,
+        execute: impl FnMut(QueuedArm<'ir, B>),
+        state: &TaskState<B>,
+    ) {
+        self.help_until_with(cell, execute, || {}, state);
+    }
+
+    pub(super) fn help_until_with(
+        &self,
+        cell: &ArmCell<'ir, B>,
         mut execute: impl FnMut(QueuedArm<'ir, B>),
+        mut before_wait: impl FnMut(),
         state: &TaskState<B>,
     ) {
         let mut queue = self.inner.lock().unwrap();
@@ -122,6 +133,7 @@ impl<'ir, B: BV> ArmQueue<'ir, B> {
                 execute(work);
                 queue = self.inner.lock().unwrap();
             } else {
+                before_wait();
                 queue.0 += 1;
                 #[cfg(test)]
                 observe(state, "idle_helper").expect("等待名额观察点不可失败");

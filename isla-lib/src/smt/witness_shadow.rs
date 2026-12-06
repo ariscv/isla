@@ -8,6 +8,11 @@ pub(super) struct Bank<'ctx> {
     models: Vec<Z3_model>,
 }
 impl<'ctx> Bank<'ctx> {
+    #[cfg(test)]
+    pub(super) fn len_for_test(&self) -> usize {
+        self.models.len()
+    }
+
     pub fn new(ctx: &'ctx Context) -> Self {
         Self { ctx, models: Vec::new() }
     }

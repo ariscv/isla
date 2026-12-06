@@ -279,6 +279,14 @@ pub(super) struct RegionQuery<'ctx> {
     base_len: usize,
 }
 
+#[cfg(test)]
+impl<'ctx> RegionQuery<'ctx> {
+    pub(super) fn empty_for_test(ctx: &'ctx Context) -> Self {
+        let z3_solver = unsafe { new_z3_solver(ctx.z3_ctx, Tactic::Qfaufbv.as_c_str(), None) };
+        Self { ctx, z3_solver, prefix: Vec::new(), base_len: 0 }
+    }
+}
+
 impl Drop for RegionQuery<'_> {
     fn drop(&mut self) {
         unsafe { Z3_solver_dec_ref(self.ctx.z3_ctx, self.z3_solver) };

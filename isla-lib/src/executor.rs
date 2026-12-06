@@ -5136,6 +5136,7 @@ mod tests {
     mod nested_merge_failure_tests;
     mod read_size_tests;
     mod region_any_depth_tests;
+    mod region_arm_budget_and_handoff_tests;
     mod region_arm_runtime_tests;
     mod region_arm_tests;
     mod region_join_plan_tests;
