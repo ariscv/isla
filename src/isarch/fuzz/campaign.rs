@@ -1,7 +1,7 @@
 //! 按输入安排变异，硬件结果完成即提交覆盖与评分。
 use super::{
     corpus::{ClassIdentity, Directory},
-    difftest::{self, DifftestExecutor},
+    difftest::{self, DifftestExecutor, Selection},
     feedback::{CoverageFeedback, Feature},
     generation::Job,
     random_stream, Executor, Feedback, LogFeedback, Mode, Mutator, Options, Oracle, Scheduler,
@@ -490,6 +490,7 @@ impl Results<'_> {
         classes: &[ClassIdentity],
         schedule: &Mutex<Schedule>,
         hardware: &mut DifftestExecutor,
+        isa: &dyn crate::isarch::isa::Isa,
         prepared: Receiver<Prepared>,
         workers: usize,
     ) -> f64 {
@@ -517,7 +518,7 @@ impl Results<'_> {
                     "known_rule":raw["mismatch"]["known_rule"]}));
                 let mut observed = super::report::difftest_observation(&raw);
                 let sample = &self.judged[index].as_ref().unwrap()["sample"];
-                let cause = super::testcase::memory_cause(&sample["result"]);
+                let cause = isa.expected_cause(&sample["result"]);
                 if let Some(mut finding) =
                     super::oracle::ThreeWayOracle.compare(&json!({"isla_cause":cause}), &observed)
                 {
@@ -619,13 +620,15 @@ pub(super) fn run<B: BV>(
     threads: usize,
 ) -> (Vec<Sample>, Vec<Value>, Vec<Option<Value>>, Value) {
     let started = Instant::now();
-    let feedback_platform = options.difftest.as_ref().and_then(|config| {
-        config.profile.is_file().then(|| {
-            serde_json::from_reader(std::fs::File::open(&config.profile).expect("读取反馈平台配置失败"))
-                .expect("反馈平台配置协议错误")
-        })
-    });
-    let feedback_platform = feedback_platform.as_ref();
+    let legacy_isa = match options.difftest.as_ref() {
+        Some(Selection::Legacy(config)) => Some(super::platform::legacy::feedback_isa(config)),
+        _ => None,
+    };
+    let isa = match options.difftest.as_ref() {
+        Some(Selection::Unified { platform, .. }) => Some(platform.isa()),
+        Some(Selection::Legacy(_)) => legacy_isa.as_ref().map(|isa| isa as &dyn crate::isarch::isa::Isa),
+        None => target.sample_isa(),
+    };
     {
         let classes = directory.classes.keys().cloned().collect::<Vec<_>>();
         let initial_identities = corpus
@@ -636,7 +639,9 @@ pub(super) fn run<B: BV>(
             corpus
                 .iter()
                 .zip(&initial_identities)
-                .map(|(sample, identity)| super::feedback::extract(sample, identity, feedback_platform))
+                .map(|(sample, identity)| {
+                    super::feedback::extract(sample, identity, isa.expect("覆盖反馈需要指令集实现"))
+                })
                 .collect()
         } else {
             initial_identities
@@ -689,11 +694,11 @@ pub(super) fn run<B: BV>(
         let guided_budget =
             options.budget.map(|budget| budget - ((budget as u128 * options.control_percent as u128) / 100) as usize);
         let model_cancellation = options.difftest.is_none().then(difftest::CampaignCancellation::new);
-        let mut hardware = options.difftest.clone().map(DifftestExecutor::new);
+        let mut hardware = options.difftest.clone().map(|settings| settings.start(&options.output));
         let producer_threads = options
             .fuzz_producers
             .unwrap_or_else(|| threads.max(1).min(options.budget.unwrap_or(threads.max(1)).max(1)));
-        let workers = options.difftest.as_ref().map_or(threads, |config| config.workers);
+        let workers = options.difftest.as_ref().map_or(threads, Selection::workers);
         let prepared_capacity = prepared_capacity(workers, producer_threads);
         let stop = ProducerStop::default();
 
@@ -707,7 +712,10 @@ pub(super) fn run<B: BV>(
             observations: Vec::new(),
             corpus_log: BufWriter::new(std::fs::File::create(options.output.join("corpus-added.jsonl")).unwrap()),
             log_feedback: feedback,
-            difftest: DifftestResults { rules: BTreeMap::from([("R-XS-001".into(), 0)]), ..Default::default() },
+            difftest: DifftestResults {
+                rules: options.difftest.as_ref().into_iter().flat_map(Selection::rule_ids).map(|id| (id, 0)).collect(),
+                ..Default::default()
+            },
         };
         let (prepared_tx, prepared_rx) = crossbeam::channel::bounded(prepared_capacity);
         #[cfg(test)]
@@ -722,9 +730,17 @@ pub(super) fn run<B: BV>(
             #[cfg(test)]
             let test_executor = &test_executor;
             let consumer = if let Some(hardware) = &mut hardware {
-                let workers = options.difftest.as_ref().unwrap().workers;
+                let workers = options.difftest.as_ref().unwrap().workers();
                 Some(scope.spawn(move || {
-                    results.receive_hardware(options, &classes, &schedule, hardware, prepared_rx, workers)
+                    results.receive_hardware(
+                        options,
+                        &classes,
+                        &schedule,
+                        hardware,
+                        isa.expect("差分执行需要指令集实现"),
+                        prepared_rx,
+                        workers,
+                    )
                 }))
             } else {
                 Some(scope.spawn(move || {
@@ -929,7 +945,7 @@ pub(super) fn run<B: BV>(
                         let feature = actual.as_ref().map(|identity| {
                             if options.feedback {
                                 let concrete_sample = serde_json::from_value(judged.as_ref().unwrap()["sample"].clone()).unwrap();
-                                super::feedback::extract(&concrete_sample, identity, feedback_platform)
+                                super::feedback::extract(&concrete_sample, identity, isa.expect("覆盖反馈需要指令集实现"))
                             } else {
                                 Feature { identity: identity.clone(), buckets: BTreeSet::new(), potential: 0, mismatch: None }
                             }

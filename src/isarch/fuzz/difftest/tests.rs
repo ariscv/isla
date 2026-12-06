@@ -1,5 +1,5 @@
 use super::classify::classify_log;
-use super::observe::{finish_result, MismatchTable};
+use super::observe::{finish_result, MismatchRules, MismatchTable};
 use super::*;
 use crate::isarch::fuzz::testcase::{self, EntryMode, Platform};
 use std::collections::BTreeMap;
@@ -60,8 +60,9 @@ fn historical_classification_and_three_way_match_frozen_results() {
     let mut failures = Vec::new();
     let mut known = 0;
     for row in &manifest {
-        let fixture: Value =
+        let mut fixture: Value =
             serde_json::from_reader(std::fs::File::open(root.join(row["name"].as_str().unwrap())).unwrap()).unwrap();
+        normalize_legacy_observation(&mut fixture);
         let expected = &fixture["result"];
         let symbols: BTreeMap<String, u64> = serde_json::from_value(fixture["symbols"].clone()).unwrap();
         let log =
@@ -112,7 +113,7 @@ fn historical_classification_and_three_way_match_frozen_results() {
             None,
             crate::isarch::fuzz::KnownBugPolicy::Filter,
         );
-        for key in ["bucket", "agree", "isla_cause", "xs_cause", "nemu_cause", "isla_consistent_side"] {
+        for key in ["bucket", "agree", "isla_cause", "dut_cause", "ref_cause", "isla_consistent_side"] {
             if actual[key] != expected[key] {
                 failures.push(format!("{} 三方 {key}: {:?} != {:?}", row["source"], actual[key], expected[key]));
             }
@@ -121,6 +122,7 @@ fn historical_classification_and_three_way_match_frozen_results() {
         mismatch.as_object_mut().unwrap().remove("root_cause_key");
         mismatch.as_object_mut().unwrap().remove("category");
         mismatch.as_object_mut().unwrap().remove("policy");
+        mismatch.as_object_mut().unwrap().remove("rule_id");
         if mismatch != expected["mismatch"] {
             failures.push(format!("{} 三方 mismatch: {:?} != {:?}", row["source"], mismatch, expected["mismatch"]));
         }
@@ -136,9 +138,9 @@ fn log_classification_preserves_failure_priority_and_hash_binding() {
     let symbols = BTreeMap::from([("good_trap_ins".into(), 0x80000000), ("fail_cause_trap".into(), 0x80000010)]);
     let cases = [
         ("HIT GOOD TRAP at pc = 0x80000000", Some(0), "agree"),
-        ("HIT BAD TRAP at pc = 0x80000010", Some(1), "xs!=expected"),
-        ("HIT GOOD TRAP at pc = 0x80000010", Some(0), "xs!=expected"),
-        ("HIT GOOD TRAP at pc = 0x80000000\nABORT", Some(0), "xs!=nemu"),
+        ("HIT BAD TRAP at pc = 0x80000010", Some(1), "dut!=expected"),
+        ("HIT GOOD TRAP at pc = 0x80000010", Some(0), "dut!=expected"),
+        ("HIT GOOD TRAP at pc = 0x80000000\nABORT", Some(0), "dut!=ref"),
         ("L2TLB resp test abc failed\nABORT", Some(1), "framework-abort"),
         ("L2TLB resp test abc failed\nHIT BAD TRAP at pc = 0x80000010", Some(1), "framework-abort"),
         ("EXCEEDING CYCLE/INSTR LIMIT\nABORT", Some(1), "limit"),
@@ -162,13 +164,15 @@ fn mismatch_table_counts_exact_inputs_and_keeps_representatives() {
     let manifest: Vec<Value> =
         serde_json::from_reader(std::fs::File::open(root.join("manifest.json")).unwrap()).unwrap();
     let row = manifest.iter().find(|r| r["rule"].is_string()).unwrap();
-    let fixture: Value =
+    let mut fixture: Value =
         serde_json::from_reader(std::fs::File::open(root.join(row["name"].as_str().unwrap())).unwrap()).unwrap();
+    normalize_legacy_observation(&mut fixture);
     let sample = legacy_sample(&fixture);
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     let generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
-    let mut table =
-        MismatchTable::new(&[], &super::observe::known_bug_rules(), crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let rules =
+        MismatchRules::new(&[], &super::observe::known_bug_rules(), crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let mut table = MismatchTable::new(&rules);
     let observation = &fixture["result"];
     assert_eq!(
         table.record(&sample, &generated, &platform, observation, "第一份")["known_rule"],
@@ -180,17 +184,19 @@ fn mismatch_table_counts_exact_inputs_and_keeps_representatives() {
     assert_eq!(summary["filtered_samples"], 2);
     assert_eq!(summary["groups"][0]["representative"], "第一份");
     let exact = json!({"key": fixture["result"]["mismatch"]["group_key"], "reason": "精确历史输入"});
-    let mut exact_table = MismatchTable::new(&[], &[exact], crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let exact_rules = MismatchRules::new(&[], &[exact], crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let mut exact_table = MismatchTable::new(&exact_rules);
     assert_eq!(exact_table.record(&sample, &generated, &platform, observation, "第三份")["filtered"], true);
     let mut changed = fixture["result"].clone();
-    changed["xs_cause"] = json!(13);
+    changed["dut_cause"] = json!(13);
     assert_eq!(table.record(&sample, &generated, &platform, &changed, "不同 cause")["filtered"], false);
 }
 
 #[test]
 fn external_exact_key_is_filtered_without_a_rule_id() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures");
-    let fixture: Value = serde_json::from_reader(std::fs::File::open(root.join("000.json")).unwrap()).unwrap();
+    let mut fixture: Value = serde_json::from_reader(std::fs::File::open(root.join("000.json")).unwrap()).unwrap();
+    normalize_legacy_observation(&mut fixture);
     let sample = legacy_sample(&fixture);
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     let generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
@@ -204,10 +210,35 @@ fn external_exact_key_is_filtered_without_a_rule_id() {
         }]),
     );
     let known = super::observe::mismatch_entries(vec![], Some(&path), "已知硬件缺陷");
-    let mut table = MismatchTable::new(&[], &known, crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let rules = MismatchRules::new(&[], &known, crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let mut table = MismatchTable::new(&rules);
     let mismatch = table.record(&sample, &generated, &platform, &fixture["result"], "外部");
     assert_eq!(mismatch["filtered"], true);
     assert_eq!(mismatch["known_rule"], Value::Null);
+    assert_eq!(mismatch["rule_id"], Value::Null);
+}
+
+#[test]
+fn exact_key_keeps_rule_id_and_counts_matches() {
+    let mut fixture: Value =
+        serde_json::from_str(include_str!("../../../../tests/difftest_fixtures/008.json")).unwrap();
+    normalize_legacy_observation(&mut fixture);
+    let sample = legacy_sample(&fixture);
+    let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
+    let generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
+    let observation = &fixture["result"];
+    let exact = json!({"key":observation["mismatch"]["group_key"],"reason":"精确历史输入","rule_id":"R-EXACT-001"});
+    let rules = MismatchRules::new(&[], &[exact], crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let mut table = MismatchTable::new(&rules);
+    for sample_ref in ["第一份", "第二份"] {
+        let mismatch = table.record(&sample, &generated, &platform, observation, sample_ref);
+        assert_eq!(mismatch["category"], "known_bug");
+        assert_eq!(mismatch["rule_id"], "R-EXACT-001");
+    }
+    let summary = table.summary();
+    assert_eq!(summary["known_bug_entries"], 1);
+    assert_eq!(summary["mismatch_samples"], 2);
+    assert_eq!(summary["filtered_samples"], 2);
 }
 
 #[test]
@@ -216,33 +247,36 @@ fn external_exact_key_accepts_bare_or_machine_mode_empty_ptes() {
         "ptes": [],
         "instruction": "0x00002003",
         "effective_address": "0x0000000080001000",
-        "xs_cause": 5,
-        "nemu_cause": 5,
+        "dut_cause": 5,
+        "ref_cause": 5,
         "isla_consistent_side": "both"
     });
-    let table = MismatchTable::new(
+    let rules = MismatchRules::new(
         &[],
         &[json!({"key":key,"reason":"Bare/M 态精确规则"})],
         crate::isarch::fuzz::KnownBugPolicy::Filter,
     );
+    let table = MismatchTable::new(&rules);
     assert_eq!(table.summary()["known_bug_entries"], 1);
 }
 
 #[test]
 fn empty_pte_exact_key_uses_instruction_effective_address() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures");
-    let fixture: Value = serde_json::from_reader(std::fs::File::open(root.join("000.json")).unwrap()).unwrap();
+    let mut fixture: Value = serde_json::from_reader(std::fs::File::open(root.join("000.json")).unwrap()).unwrap();
+    normalize_legacy_observation(&mut fixture);
     let sample = legacy_sample(&fixture);
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     let mut generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
-    generated.pte_addresses.clear();
-    let observation = json!({"xs_cause":5,"nemu_cause":5,"isla_consistent_side":"both"});
+    generated.riscv_mut().pte_addresses.clear();
+    let observation = json!({"dut_cause":5,"ref_cause":5,"isla_consistent_side":"both"});
     let key = super::observe::mismatch_key(&sample, &generated, &observation);
-    let mut table = MismatchTable::new(
+    let rules = MismatchRules::new(
         &[],
         &[json!({"key":key,"reason":"按有效地址匹配的空 PTE 精确规则"})],
         crate::isarch::fuzz::KnownBugPolicy::Filter,
     );
+    let mut table = MismatchTable::new(&rules);
 
     let mut changed_sample = sample.clone();
     changed_sample
@@ -261,8 +295,9 @@ fn split_mismatch_tables_apply_allowed_and_known_bug_policies() {
     let manifest: Vec<Value> =
         serde_json::from_reader(std::fs::File::open(root.join("manifest.json")).unwrap()).unwrap();
     let row = manifest.iter().find(|row| row["rule"].is_string()).unwrap();
-    let fixture: Value =
+    let mut fixture: Value =
         serde_json::from_reader(std::fs::File::open(root.join(row["name"].as_str().unwrap())).unwrap()).unwrap();
+    normalize_legacy_observation(&mut fixture);
     let sample = legacy_sample(&fixture);
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     let generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
@@ -273,7 +308,8 @@ fn split_mismatch_tables_apply_allowed_and_known_bug_policies() {
         crate::isarch::fuzz::KnownBugPolicy::Guide,
         crate::isarch::fuzz::KnownBugPolicy::Seed,
     ] {
-        let mut table = MismatchTable::new(&allowed, &super::observe::known_bug_rules(), policy);
+        let rules = MismatchRules::new(&allowed, &super::observe::known_bug_rules(), policy);
+        let mut table = MismatchTable::new(&rules);
         let mismatch = table.record(&sample, &generated, &platform, &fixture["result"], "允许");
         assert_eq!(mismatch["category"], "allowed_mismatch");
         assert_eq!(mismatch["filtered"], true);
@@ -284,7 +320,8 @@ fn split_mismatch_tables_apply_allowed_and_known_bug_policies() {
         (crate::isarch::fuzz::KnownBugPolicy::Guide, "guide", false),
         (crate::isarch::fuzz::KnownBugPolicy::Seed, "seed", false),
     ] {
-        let mut table = MismatchTable::new(&[], &super::observe::known_bug_rules(), policy);
+        let rules = MismatchRules::new(&[], &super::observe::known_bug_rules(), policy);
+        let mut table = MismatchTable::new(&rules);
         let mismatch = table.record(&sample, &generated, &platform, &fixture["result"], label);
         assert_eq!(mismatch["category"], "known_bug");
         assert_eq!(mismatch["policy"], label);
@@ -297,7 +334,8 @@ fn cancellation_results_match_historical_worker_failures() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures/failures.json");
     let failures: Vec<Value> = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
     assert_eq!(failures.len(), 8, "冻结历史取消结果总数");
-    for row in failures {
+    for mut row in failures {
+        normalize_legacy_observation(&mut row);
         let expected = &row["result"];
         let mut actual = super::failure_result(
             expected["sample_id"].as_u64().unwrap(),
@@ -348,8 +386,9 @@ fn native_result_keeps_both_log_streams_and_process_evidence() {
     let signal_lock = SIGNAL_TEST_LOCK.lock().unwrap();
     use std::os::unix::fs::PermissionsExt;
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let fixture: Value =
+    let mut fixture: Value =
         serde_json::from_reader(std::fs::File::open(root.join("tests/difftest_fixtures/000.json")).unwrap()).unwrap();
+    normalize_legacy_observation(&mut fixture);
     let sample = legacy_sample(&fixture);
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let directory = root.join(format!("output/fuzz-unit/native-result-{nonce}"));
@@ -417,8 +456,8 @@ fn native_result_keeps_both_log_streams_and_process_evidence() {
         assert_eq!(observed["signal"], signal);
         assert_eq!(observed["terminated"], terminated);
         assert_eq!(observed["log_complete"], true);
-        assert_eq!(observed["emu_path"], json!(emu));
-        assert_eq!(observed["nemu_path"], json!(nemu));
+        assert_eq!(observed["dut_path"], json!(emu));
+        assert_eq!(observed["ref_path"], json!(nemu));
         assert_eq!(result["command"][2], json!(directory.join(format!("input-{index:06}/program.elf"))));
         assert_eq!(
             std::fs::read_to_string(directory.join(format!("input-{index:06}/difftest.log"))).unwrap(),
@@ -446,7 +485,7 @@ fn scheduler_launcher_resolves_the_elf_and_records_the_bundle_binaries() {
     let script = root.join("launch-emu.py");
     let elf = root.join("program.elf");
     let observer = root.join("observer.so");
-    std::fs::write(&script, include_str!("launch_emu.py")).unwrap();
+    std::fs::write(&script, include_str!("../platform/runners/launch_emu.py")).unwrap();
     for path in [&elf, &observer, &nemu] {
         std::fs::write(path, "fixture").unwrap();
     }
@@ -480,14 +519,15 @@ fn known_rule_does_not_filter_structural_or_successful_leaf_cases() {
     let manifest: Vec<Value> =
         serde_json::from_reader(std::fs::File::open(root.join("manifest.json")).unwrap()).unwrap();
     let row = manifest.iter().find(|r| r["rule"].is_string()).unwrap();
-    let fixture: Value =
+    let mut fixture: Value =
         serde_json::from_reader(std::fs::File::open(root.join(row["name"].as_str().unwrap())).unwrap()).unwrap();
+    normalize_legacy_observation(&mut fixture);
     let sample = legacy_sample(&fixture);
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     for mutation in ["invalid", "reserved", "no_overflow", "permission_success"] {
         let mut generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
-        let address = *generated.pte_addresses.last().unwrap();
-        let word = generated.writes.iter_mut().find(|word| word.address == address).unwrap();
+        let address = *generated.riscv().pte_addresses.last().unwrap();
+        let word = generated.memory_writes.iter_mut().find(|word| word.address == address).unwrap();
         match mutation {
             "invalid" => word.value &= !1,
             "reserved" => word.value |= 1 << 54,
@@ -499,8 +539,9 @@ fn known_rule_does_not_filter_structural_or_successful_leaf_cases() {
             }
             _ => unreachable!(),
         }
-        let mut table =
-            MismatchTable::new(&[], &super::observe::known_bug_rules(), crate::isarch::fuzz::KnownBugPolicy::Filter);
+        let rules =
+            MismatchRules::new(&[], &super::observe::known_bug_rules(), crate::isarch::fuzz::KnownBugPolicy::Filter);
+        let mut table = MismatchTable::new(&rules);
         assert_eq!(
             table.record(&sample, &generated, &platform, &fixture["result"], mutation)["filtered"],
             false,
@@ -515,22 +556,24 @@ fn known_rule_finds_the_second_cross_page_leaf() {
     let manifest: Vec<Value> =
         serde_json::from_reader(std::fs::File::open(root.join("manifest.json")).unwrap()).unwrap();
     let row = manifest.iter().find(|row| row["rule"].is_string()).unwrap();
-    let fixture: Value =
+    let mut fixture: Value =
         serde_json::from_reader(std::fs::File::open(root.join(row["name"].as_str().unwrap())).unwrap()).unwrap();
+    normalize_legacy_observation(&mut fixture);
     let sample = legacy_sample(&fixture);
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     let mut generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
-    let tail = generated.pte_addresses.len() - 1;
+    let tail = generated.riscv().pte_addresses.len() - 1;
     let first_leaf = 0x8010_1ff8;
-    generated.pte_addresses.insert(tail, first_leaf);
-    generated.pte_levels.insert(tail, 0);
-    generated.writes.push(testcase::Word {
+    generated.riscv_mut().pte_addresses.insert(tail, first_leaf);
+    generated.riscv_mut().pte_levels.insert(tail, 0);
+    generated.memory_writes.push(testcase::Word {
         address: first_leaf,
         value: crate::isarch::target::RiscvPte::new(0x80200, 0x53).bits,
         expected_value: crate::isarch::target::RiscvPte::new(0x80200, 0x53).bits,
     });
-    let mut table =
-        MismatchTable::new(&[], &super::observe::known_bug_rules(), crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let rules =
+        MismatchRules::new(&[], &super::observe::known_bug_rules(), crate::isarch::fuzz::KnownBugPolicy::Filter);
+    let mut table = MismatchTable::new(&rules);
     let mismatch = table.record(&sample, &generated, &platform, &fixture["result"], "跨页尾叶");
     assert_eq!(mismatch["known_rule"], "xs_leaf_ppn_af_over_permission_pf");
     assert_eq!(mismatch["filtered"], true);
@@ -548,20 +591,20 @@ fn observer_separates_guided_dut_cause_from_independent_nemu() {
     trace[1]["pc"] = json!(104);
     trace[1]["mcause"] = json!(5);
     let observation = super::observe::observe_run(&symbols, 13, &good, &trace, log);
-    assert_eq!(observation["isla_consistent_side"], "xs");
-    assert_eq!(observation["nemu_cause"], 5);
-    let bad = json!({"agree":false,"bucket":"xs!=expected","abort":false});
+    assert_eq!(observation["isla_consistent_side"], "dut");
+    assert_eq!(observation["ref_cause"], 5);
+    let bad = json!({"agree":false,"bucket":"dut!=expected","abort":false});
     assert_eq!(super::observe::observe_run(&symbols, 13, &bad, &trace, log)["isla_consistent_side"], "neither");
     trace[1]["pc"] = json!(100);
     trace[1]["mcause"] = json!(13);
-    assert_eq!(super::observe::observe_run(&symbols, 13, &bad, &trace, log)["isla_consistent_side"], "nemu");
-    let aborted = json!({"agree":false,"bucket":"xs!=nemu","abort":true});
+    assert_eq!(super::observe::observe_run(&symbols, 13, &bad, &trace, log)["isla_consistent_side"], "ref");
+    let aborted = json!({"agree":false,"bucket":"dut!=ref","abort":true});
     assert_eq!(super::observe::observe_run(&symbols, 13, &aborted, &trace, log)["isla_consistent_side"], "unobserved");
     let guided="ECFG3_NATIVE child_status=0\nmcause different at pc = 0x80, right = 0xd, wrong = 0x7\nECFG3_GUIDE force=1 cause=5\n";
     let observation = super::observe::observe_run(&symbols, 13, &aborted, &trace, guided);
-    assert_eq!(observation["xs_cause"], 5);
-    assert_eq!(observation["nemu_cause"], 13);
-    assert_eq!(observation["isla_consistent_side"], "nemu");
+    assert_eq!(observation["dut_cause"], 5);
+    assert_eq!(observation["ref_cause"], 13);
+    assert_eq!(observation["isla_consistent_side"], "ref");
     let mut guided_trace = trace.clone();
     guided_trace[0]["guided_exec"] = json!(true);
     assert!(std::panic::catch_unwind(|| super::observe::observe_run(&symbols, 13, &good, &guided_trace, log)).is_err());
@@ -578,7 +621,8 @@ fn observer_separates_guided_dut_cause_from_independent_nemu() {
 #[test]
 fn fault_priority_requires_a_misaligned_payload_and_matching_trap_pc() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/difftest_fixtures/000.json");
-    let fixture: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let mut fixture: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    normalize_legacy_observation(&mut fixture);
     let mut sample = legacy_sample(&fixture);
     let platform: Platform = serde_json::from_value(fixture["profile"].clone()).unwrap();
     let mut generated = testcase::generate(&sample, &platform, EntryMode::Mprv).unwrap();
@@ -589,9 +633,9 @@ fn fault_priority_requires_a_misaligned_payload_and_matching_trap_pc() {
         json!({"event":"step","pc":100,"mcause":4,"mepc":80}),
     ];
     let result =
-        json!({"agree":false,"bucket":"xs!=expected","reason":"cause","trap_symbol":"fail_cause_trap","abort":false});
+        json!({"agree":false,"bucket":"dut!=expected","reason":"cause","trap_symbol":"fail_cause_trap","abort":false});
     let log = "ECFG3_NATIVE child_status=0\nECFG3_REF pc=0x90 mcause=5 mtval=0x1001 mepc=0x50\n";
-    generated.instruction.access = testcase::Access::Load;
+    generated.riscv_mut().instruction.access = testcase::Access::Load;
     generated.expected.cause = 4;
     for (width, va, pc, expected) in [
         (4, 0x2000_0004, 80, Value::Null),
@@ -601,11 +645,11 @@ fn fault_priority_requires_a_misaligned_payload_and_matching_trap_pc() {
         (1, 0x2000_0001, 80, Value::Null),
         (4, 0x2000_0006, 84, Value::Null),
     ] {
-        generated.instruction.width = width;
+        generated.riscv_mut().instruction.width = width;
         generated.expected.tval = va;
         sample.pre_registers.insert(
-            format!("x{}", generated.instruction.base),
-            json!({"bits":format!("{:064b}", va.wrapping_sub_signed(i64::from(generated.instruction.offset)))}),
+            format!("x{}", generated.riscv().instruction.base),
+            json!({"bits":format!("{:064b}", va.wrapping_sub_signed(i64::from(generated.riscv().instruction.offset)))}),
         );
         trace[1]["mepc"] = json!(pc);
         let observed = finish_result(
@@ -625,11 +669,11 @@ fn fault_priority_requires_a_misaligned_payload_and_matching_trap_pc() {
         assert_eq!(observed["agree"], false);
     }
 
-    generated.instruction.width = 4;
+    generated.riscv_mut().instruction.width = 4;
     generated.expected.tval = 0x2000;
     sample.pre_registers.insert(
-        format!("x{}", generated.instruction.base),
-        json!({"bits":format!("{:064b}", 0x1ffeu64.wrapping_sub_signed(i64::from(generated.instruction.offset)))}),
+        format!("x{}", generated.riscv().instruction.base),
+        json!({"bits":format!("{:064b}", 0x1ffeu64.wrapping_sub_signed(i64::from(generated.riscv().instruction.offset)))}),
     );
     trace[1]["mepc"] = json!(80);
     let observed = finish_result(
@@ -687,7 +731,7 @@ int main(int argc,char **argv){
     assert!(Command::new("gcc").arg("-o").arg(&executable).arg(&driver).arg("-ldl").status().unwrap().success());
     for (label, source, observed) in [
         ("old", "tests/difftest_fixtures/observer.c", false),
-        ("new", "src/isarch/fuzz/difftest/nemu_observer.c", true),
+        ("new", "src/isarch/fuzz/platform/runners/nemu_observer.c", true),
     ] {
         let observer = directory.join(format!("{label}.so"));
         assert!(Command::new("gcc")
@@ -799,13 +843,16 @@ with tarfile.open(p,'w:gz') as a:
             ("fail_memory_trap".into(), 104),
         ]),
         build_command: vec![],
+        disassembly: String::new(),
     };
-    let probe = super::host::run(&host, &config, &built, &json!({}), &directory, &AtomicBool::new(false)).unwrap();
+    let probe =
+        super::host::run(&host, &HostSettings::from(&config), &built, &json!({}), &directory, &AtomicBool::new(false))
+            .unwrap();
     assert_eq!(probe.outcome.code(), Some(0));
     assert_eq!(probe.elapsed, 1.2);
     assert_eq!(
         serde_json::to_value(probe.paths.unwrap()).unwrap(),
-        json!({"emu_path":"/node/bundle/emu","nemu_path":"/node/bundle/nemu.so"})
+        json!({"dut_path":"/node/bundle/emu","ref_path":"/node/bundle/nemu.so"})
     );
     assert_eq!(std::fs::read_to_string(directory.join("difftest.log")).unwrap(), "HIT GOOD TRAP at pc = 0x64\n");
     assert!(directory.join("native-nemu-trace.jsonl").exists());
@@ -814,7 +861,15 @@ with tarfile.open(p,'w:gz') as a:
     for name in ["case-cancel", "case-cancel-assigned"] {
         let cancelled = root.join(name);
         std::fs::create_dir(&cancelled).unwrap();
-        let probe = super::host::run(&host, &config, &built, &json!({}), &cancelled, &AtomicBool::new(false)).unwrap();
+        let probe = super::host::run(
+            &host,
+            &HostSettings::from(&config),
+            &built,
+            &json!({}),
+            &cancelled,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert!(probe.outcome.cancelled);
         assert!(!cancelled.join("scheduler-artifacts.tar.gz").exists());
     }
@@ -830,8 +885,9 @@ fn live_scheduler_local_and_4090_five_samples_match_original() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let evidence = root.join("output/testcase-review-port");
     let live: Value = serde_json::from_reader(std::fs::File::open(evidence.join("live-config.json")).unwrap()).unwrap();
-    let original: Value =
+    let mut original: Value =
         serde_json::from_reader(std::fs::File::open(live["original_results"].as_str().unwrap()).unwrap()).unwrap();
+    normalize_legacy_observation(&mut original);
     let requested_node = live["node"].as_str();
     assert!(matches!(requested_node, None | Some("public-Super-Server" | "public-4090server")));
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -851,9 +907,10 @@ fn live_scheduler_local_and_4090_five_samples_match_original() {
     );
     for (index, previous) in replay.iter().enumerate() {
         let name = previous["fixture"]["name"].as_str().unwrap();
-        let fixture: Value =
+        let mut fixture: Value =
             serde_json::from_reader(std::fs::File::open(root.join("tests/difftest_fixtures").join(name)).unwrap())
                 .unwrap();
+        normalize_legacy_observation(&mut fixture);
         let sample = legacy_sample(&fixture);
         let case = output.join(format!("case-{index:02}"));
         std::fs::create_dir(&case).unwrap();
@@ -914,7 +971,7 @@ fn live_scheduler_local_and_4090_five_samples_match_original() {
                 }
             };
             drop(executor);
-            for key in ["bucket", "agree", "isla_cause", "xs_cause", "nemu_cause", "isla_consistent_side", "mismatch"] {
+            for key in ["bucket", "agree", "isla_cause", "dut_cause", "ref_cause", "isla_consistent_side", "mismatch"] {
                 if result[key] != previous[label][key] {
                     differences.push(format!("{name} {label} {key}"));
                 }
@@ -938,6 +995,6 @@ fn harness_return_ecall_is_not_the_payload_cause() {
     let log = "ECFG3_NATIVE child_status=0\nECFG3_REF pc=0x64 mcause=9 mtval=0x0 mepc=0x54\n";
     let actual = super::observe::observe_run(&symbols, 0, &good, &trace, log);
     assert_eq!(actual["isla_consistent_side"], "both");
-    assert_eq!(actual["xs_cause"], 0);
-    assert_eq!(actual["nemu_cause"], 0);
+    assert_eq!(actual["dut_cause"], 0);
+    assert_eq!(actual["ref_cause"], 0);
 }

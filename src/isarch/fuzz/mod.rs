@@ -10,6 +10,7 @@ mod io;
 mod mutator;
 mod options;
 mod oracle;
+pub mod platform;
 mod replay;
 mod report;
 pub mod testcase;
@@ -86,6 +87,11 @@ impl Session {
                 "validity":"当前模型语义重新确认；来源哈希仅记录，不作为门槛"
             }),
         );
+        if let Some(difftest::Selection::Unified { platform, workers }) = &options.difftest {
+            let mut manifest = platform.manifest().clone();
+            manifest["workers"] = serde_json::json!(workers);
+            io::write_json(&options.output.join("run-manifest.json"), &manifest);
+        }
         Ok(Self { options: options.clone(), corpus })
     }
 }

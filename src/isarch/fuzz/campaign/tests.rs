@@ -256,8 +256,9 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
     }
     drop(sender);
 
+    let isa = crate::isarch::isa::riscv::Riscv64Isa::new();
     let (mut hardware, submissions) = DifftestExecutor::with_mock_observations(observations);
-    results.receive_hardware(&options, &[identity], &schedule, &mut hardware, prepared, 1);
+    results.receive_hardware(&options, &[identity], &schedule, &mut hardware, &isa, prepared, 1);
     drop(hardware);
     assert_eq!(
         submissions.into_iter().map(|(index, sample)| (index, sample.sample_id)).collect::<Vec<_>>(),
@@ -266,6 +267,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
     results.difftest.write_summary(output);
     super::super::report::write(
         &options,
+        Some(&isa),
         &directory,
         &results.samples,
         &results.records,
@@ -278,7 +280,7 @@ pub(in crate::isarch::fuzz) fn write_golden_reports(output: &Path, samples: Vec<
 fn root_cause_groups_merge_distinct_pte_keys() {
     let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("output/fuzz-unit/root-cause-groups");
     std::fs::create_dir_all(&output).unwrap();
-    let key = json!({"isla_cause":5,"xs_cause":13,"nemu_cause":13,"isla_consistent_side":"nemu","known_rule":null,
+    let key = json!({"isla_cause":5,"dut_cause":13,"ref_cause":13,"isla_consistent_side":"nemu","known_rule":null,
         "leaf_level":2,"leaf_rsw60t59b_nonzero":true,"leaf_pa_region":"hole"});
     let mut results = DifftestResults::default();
     for pte in ["0x0123456789abcdef", "0xfedcba9876543210"] {
@@ -643,7 +645,7 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
         certify_all,
         feedback: true,
         known_bug_policy,
-        difftest: Some(DifftestConfig {
+        difftest: Some(Selection::Legacy(DifftestConfig {
             backend: DifftestBackend::Python,
             host: EmuHost::Local,
             testcase: TestcaseOptions::default(),
@@ -659,7 +661,7 @@ row=dict(sample_id=i,agree=False,bucket='mismatch',reason='cause',isla_consisten
             output: output.join("difftest"),
             workers: 2,
             timeout: 5,
-        }),
+        })),
     };
     let identity =
         ClassIdentity { scenario_config_id: "场景".into(), path_signature: 123, guard_vector: String::new() };

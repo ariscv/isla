@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import time
 
-from evaluate_feedback import compress_logs
+from evaluate_feedback import compress_logs, difference_causes
 from validate_corpus_feedback import canonical, lines, validate
 
 SCENARIOS = ('sv39-store', 'sv39-load', 'sv48-store', 'sv48-load')
@@ -117,8 +117,7 @@ def report(args):
                 prestate=case['prestate_context'], target_class=records[index].get('target_identity'),
                 actual_class=records[index]['actual_identity'],
                 pte_chain=[e for e in case['decoded']['entries'] if e['role'] != 'data'],
-                isla_cause=finding['isla_cause'], xs_cause=finding['xs_cause'], nemu_cause=finding['nemu_cause'],
-                input=str((output/'mutants.jsonl').relative_to(root))))
+                input=str((output/'mutants.jsonl').relative_to(root)), **difference_causes(finding)))
         def context_rows(counter):
             return [dict(privilege=p, sum=s, mxr=m, count=n) for (p, s, m), n in sorted(counter.items())]
         def proportions(counter):

@@ -1,25 +1,32 @@
 //! 有界差分执行池；默认直接执行 Rust 构建与判定，取消时清理进程树。
-mod classify;
-mod host;
-mod native;
-mod observe;
-pub(super) use observe::FAULT_PRIORITY_RULE;
+#[cfg(test)]
+use super::platform::runners::process::{run_command, stop_process};
+use super::platform::{legacy, Platform};
+#[cfg(test)]
+pub(super) use legacy::FAULT_PRIORITY_RULE;
+#[cfg(test)]
+use legacy::{
+    classify, host, native, normalize_legacy_observation, normalize_legacy_python_mismatch, observe, HostSettings,
+};
 
+#[cfg(test)]
 use super::io;
 use crossbeam::channel::{RecvTimeoutError, Select};
 use isla_lib::executor::samples::Sample;
 use serde_json::{json, Value};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+#[cfg(test)]
+use std::os::unix::process::CommandExt;
 use std::{
     path::PathBuf,
-    process::{Command, ExitStatus},
     sync::{
         atomic::{AtomicBool, AtomicI32, Ordering},
         Arc,
     },
     thread::JoinHandle,
-    time::{Duration, Instant},
+    time::Duration,
 };
+#[cfg(test)]
+use std::{process::Command, time::Instant};
 
 static CANCELLED: AtomicI32 = AtomicI32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -46,6 +53,46 @@ pub struct Config {
     pub output: PathBuf,
     pub workers: usize,
     pub timeout: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum Selection {
+    Legacy(Config),
+    Unified { platform: Arc<Platform>, workers: usize },
+}
+
+impl Selection {
+    pub(super) fn workers(&self) -> usize {
+        match self {
+            Self::Legacy(config) => config.workers,
+            Self::Unified { workers, .. } => *workers,
+        }
+    }
+
+    pub(super) fn start(self, output: &std::path::Path) -> DifftestExecutor {
+        match self {
+            Self::Legacy(config) => DifftestExecutor::new(config),
+            Self::Unified { platform, workers } => {
+                let output = output.join("difftest");
+                DifftestExecutor::spawn(workers, move |index, sample, stop| {
+                    platform.run_case(&output, index, sample, stop)
+                })
+            }
+        }
+    }
+
+    pub(super) fn rule_ids(&self) -> Vec<String> {
+        match self {
+            Self::Legacy(config) => legacy::known_rule_ids(config),
+            Self::Unified { platform, .. } => platform.rule_ids().to_vec(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_legacy(self) -> Config {
+        let Self::Legacy(config) = self else { panic!("需要旧版差分配置") };
+        config
+    }
 }
 
 pub(super) fn cancelled_requested() -> bool {
@@ -111,249 +158,8 @@ pub struct DifftestExecutor {
     subreaper: i32,
 }
 
-// 子进程可能自行 setsid；只杀 worker 所在进程组不能覆盖 emu。
-fn descendants(pid: i32, out: &mut Vec<i32>) {
-    let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
-        Ok(tasks) => tasks,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        Err(error) => panic!("读取所属进程的线程失败：{error}"),
-    };
-    for task in tasks {
-        let path = task.unwrap().path().join("children");
-        match std::fs::read_to_string(path) {
-            Ok(children) => {
-                for child in children.split_whitespace() {
-                    let child = child.parse::<i32>().unwrap();
-                    descendants(child, out);
-                    out.push(child);
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => panic!("读取所属进程树失败：{error}"),
-        }
-    }
-}
-
-fn stop_process(child: &mut std::process::Child) -> ExitStatus {
-    let mut owned = Vec::new();
-    descendants(child.id() as i32, &mut owned);
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
-    }
-    let grace = Instant::now();
-    while grace.elapsed() < Duration::from_millis(500) {
-        if child.try_wait().unwrap().is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    for pid in &owned {
-        unsafe {
-            libc::kill(*pid, libc::SIGKILL);
-        }
-    }
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    let status = child.wait().expect("回收差分子进程失败");
-    let started = Instant::now();
-    for pid in owned {
-        loop {
-            let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
-            if result == pid || result == -1 {
-                break;
-            }
-            assert!(started.elapsed() < Duration::from_secs(5), "子进程未能退出：{pid}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    status
-}
-
-fn run_python(config: &Config, index: usize, sample: &Sample, stop: &AtomicBool) -> Value {
-    let directory = config.output.join(format!("input-{index:06}"));
-    std::fs::create_dir_all(&config.output).unwrap();
-    std::fs::create_dir(&directory).expect("差分输入目录必须全新，禁止覆盖既有证据");
-    let directory = directory.canonicalize().unwrap();
-    let input = directory.join("certified.jsonl");
-    io::write_lines(&input, &[sample]);
-    let failure = |bucket: &str, reason: String| failure_result(sample.sample_id, bucket, reason);
-    let files = directory.join("files.json");
-    let mut manifest: Value =
-        serde_json::from_reader(std::fs::File::open(&config.files).expect("无法打开差分工具清单"))
-            .expect("差分工具清单 JSON 损坏");
-    let paths = match host::local_executables(&manifest) {
-        Ok(paths) => paths,
-        Err(reason) => {
-            let result = failure("worker-error", reason);
-            io::write_json(&directory.join("result.json"), &result);
-            return result;
-        }
-    };
-    manifest["emu"] = json!(paths.emu_path);
-    manifest["nemu"] = json!(paths.nemu_path);
-    io::write_json(&files, &manifest);
-    let worker_log = directory.join("worker.log");
-    let log = std::fs::File::create(&worker_log).unwrap();
-    let mut command = Command::new("python3");
-    super::options::configure_python_paging_tools(&mut command);
-    command
-        .arg(&config.worker)
-        .args(["--input"])
-        .arg(&input)
-        .arg("--profile")
-        .arg(&config.profile)
-        .arg("--lock")
-        .arg(&config.lock)
-        .arg("--files")
-        .arg(&files)
-        .arg("--observer")
-        .arg(&config.observer)
-        .arg("--output")
-        .arg(&directory)
-        .arg("--timeout")
-        .arg(config.timeout.to_string())
-        .arg("--compiler")
-        .arg(&config.testcase.compiler)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("TMPDIR", &directory)
-        .stdout(log.try_clone().unwrap())
-        .stderr(log);
-    let started = Instant::now();
-    let mut result = match run_command(&mut command, Some(stop), Duration::from_secs(config.timeout + 30)) {
-        Ok(outcome) => {
-            if outcome.code() == Some(0) {
-                let mut value: Value = serde_json::from_reader(
-                    std::fs::File::open(directory.join("result.json")).expect("worker 缺少 result.json"),
-                )
-                .expect("worker 结果 JSON 损坏");
-                normalize_legacy_python_mismatch(&mut value);
-                assert_eq!(value["sample_id"], sample.sample_id);
-                if value["log"].is_string() {
-                    // Python 在读取整个合并日志并完成分类后才发布 result.json。
-                    assert_eq!(value["command"][0], json!(paths.emu_path));
-                    let status = value["returncode"].as_i64();
-                    let finished = ProcessOutcome { status, timed_out: value["bucket"] == "timeout", cancelled: false };
-                    value.as_object_mut().unwrap().extend(finished.evidence().as_object().unwrap().clone());
-                    value["log_complete"] = json!(true);
-                    value["emu_path"] = json!(paths.emu_path);
-                    value["nemu_path"] = json!(paths.nemu_path);
-                }
-                value
-            } else {
-                let mut result = if outcome.cancelled {
-                    failure("cancelled", "差分执行已取消，已清理进程树".into())
-                } else if outcome.timed_out {
-                    failure("timeout", "Python worker 超时，已清理进程树".into())
-                } else {
-                    failure("worker-error", format!("Python worker 退出 {:?}，见 worker.log", outcome.status))
-                };
-                result["elapsed"] = json!(started.elapsed().as_secs_f64());
-                result.as_object_mut().unwrap().extend(outcome.evidence().as_object().unwrap().clone());
-                result["worker_status"] = json!(outcome.status);
-                result
-            }
-        }
-        Err(error) => failure("worker-error", error),
-    };
-    if result["log"].is_null() {
-        result["log"] = json!(worker_log);
-        result["log_complete"] = json!(true);
-    }
-    io::write_json(&directory.join("result.json"), &result);
-    result
-}
-
-pub(super) fn normalize_legacy_python_mismatch(result: &mut Value) {
-    let Some(mismatch) = result.get_mut("mismatch") else {
-        return;
-    };
-    let mismatch = mismatch.as_object_mut().expect("Python 结果的 mismatch 必须是对象");
-    if mismatch.contains_key("category") {
-        return;
-    }
-    let rule =
-        mismatch.get("rule_id").and_then(Value::as_str).or_else(|| mismatch.get("known_rule").and_then(Value::as_str));
-    let (category, policy) = match rule {
-        None => ("unknown", None),
-        Some("R-XS-001" | "xs_leaf_ppn_af_over_permission_pf") => ("known_bug", Some("filter")),
-        Some("R-DIFF-001" | FAULT_PRIORITY_RULE) => ("allowed_mismatch", None),
-        Some(rule) => panic!("Python 备份后端返回未登记规则：{rule}"),
-    };
-    mismatch.insert("category".into(), json!(category));
-    if let Some(policy) = policy {
-        mismatch.insert("policy".into(), json!(policy));
-    }
-}
-
 pub(super) fn failure_result(sample_id: u64, bucket: &str, reason: String) -> Value {
-    json!({"sample_id":sample_id,"bucket":bucket,"reason":reason,"agree":false,"isla_cause":Value::Null,"xs_cause":Value::Null,"nemu_cause":Value::Null,"isla_consistent_side":"unobserved","phase":"worker","mismatch":{"category":"unknown","filtered":false,"known_rule":Value::Null,"group_key":Value::Null},"elf_sha256":Value::Null})
-}
-
-pub(super) struct ProcessOutcome {
-    pub status: Option<i64>,
-    pub cancelled: bool,
-    pub timed_out: bool,
-}
-
-impl ProcessOutcome {
-    fn signed_status(status: ExitStatus) -> i64 {
-        status.code().map(i64::from).unwrap_or_else(|| -i64::from(status.signal().unwrap()))
-    }
-
-    pub fn code(&self) -> Option<i64> {
-        self.status.filter(|_| !self.cancelled && !self.timed_out)
-    }
-
-    fn evidence(&self) -> Value {
-        let signal = self.status.filter(|code| *code < 0).map(i64::abs);
-        json!({"exit_code":self.status.filter(|code| *code >= 0),"signal":signal,
-            "terminated":self.cancelled || self.timed_out || signal.is_some(),"cancelled":self.cancelled,"timed_out":self.timed_out})
-    }
-}
-
-/// 本机子进程共用父进程死亡信号、进程组与取消回收；远端生命周期由 scheduler 监督。
-pub(super) fn run_command(
-    command: &mut Command,
-    stop: Option<&AtomicBool>,
-    timeout: Duration,
-) -> Result<ProcessOutcome, String> {
-    command.process_group(0);
-    let parent_pid = std::process::id() as libc::pid_t;
-    unsafe {
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::getppid() != parent_pid {
-                libc::_exit(1);
-            }
-            Ok(())
-        });
-    }
-    if stop.is_some_and(|stop| stop.load(Ordering::SeqCst) || cancelled_requested()) {
-        return Ok(ProcessOutcome { status: None, cancelled: true, timed_out: false });
-    }
-    let mut child = command.spawn().map_err(|e| format!("启动外部进程失败：{e}"))?;
-    let started = Instant::now();
-    loop {
-        if stop.is_some_and(|stop| stop.load(Ordering::SeqCst) || cancelled_requested()) {
-            let status = ProcessOutcome::signed_status(stop_process(&mut child));
-            return Ok(ProcessOutcome { status: Some(status), cancelled: true, timed_out: false });
-        }
-        if started.elapsed() > timeout {
-            let status = ProcessOutcome::signed_status(stop_process(&mut child));
-            return Ok(ProcessOutcome { status: Some(status), cancelled: false, timed_out: true });
-        }
-        if let Some(status) = child.try_wait().unwrap() {
-            return Ok(ProcessOutcome {
-                status: Some(ProcessOutcome::signed_status(status)),
-                cancelled: false,
-                timed_out: false,
-            });
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    json!({"sample_id":sample_id,"bucket":bucket,"reason":reason,"agree":false,"isla_cause":Value::Null,"dut_cause":Value::Null,"ref_cause":Value::Null,"isla_consistent_side":"unobserved","phase":"worker","mismatch":{"category":"unknown","filtered":false,"known_rule":Value::Null,"group_key":Value::Null},"elf_sha256":Value::Null})
 }
 
 impl DifftestExecutor {
@@ -370,38 +176,30 @@ impl DifftestExecutor {
             assert_eq!(config.testcase.entry_mode, super::testcase::EntryMode::Mprv);
         }
         assert!((1..=600).contains(&config.timeout));
-        let cached_profile = (config.backend == super::options::DifftestBackend::Rust)
-            .then(|| Arc::new(native::load_cached_profile(&config, &config.host)));
+        Self::spawn(config.workers, legacy::launch(config))
+    }
+
+    fn spawn(workers: usize, run: impl Fn(usize, &Sample, &AtomicBool) -> Value + Send + Sync + 'static) -> Self {
+        let run = Arc::new(run);
         let cancellation = CampaignCancellation::new();
         let mut subreaper = 0;
         unsafe {
             assert_eq!(libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut subreaper), 0);
             assert_eq!(libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1), 0);
         }
-        let (input_tx, input_rx) = crossbeam::channel::bounded::<(usize, Sample)>(config.workers * 2);
+        let (input_tx, input_rx) = crossbeam::channel::bounded::<(usize, Sample)>(workers * 2);
         let (output_tx, output) = crossbeam::channel::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
-        let workers = (0..config.workers)
+        let workers = (0..workers)
             .map(|_| {
-                let host = config.host.clone();
                 let input_rx = input_rx.clone();
                 let output_tx = output_tx.clone();
                 let stop = stop.clone();
-                let config = config.clone();
-                let cached_profile = cached_profile.clone();
+                let run = run.clone();
                 std::thread::spawn(move || {
                     for (index, sample) in input_rx {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match config.backend {
-                            super::options::DifftestBackend::Rust => native::run(
-                                &config,
-                                &host,
-                                cached_profile.as_deref().expect("Rust 后端必须有已验证的平台缓存"),
-                                index,
-                                &sample,
-                                &stop,
-                            ),
-                            super::options::DifftestBackend::Python => run_python(&config, index, &sample, &stop),
-                        }));
+                        let result =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(index, &sample, &stop)));
                         match result {
                             Ok(result) => {
                                 if output_tx.send((index, result)).is_err() {

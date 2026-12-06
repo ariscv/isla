@@ -1,10 +1,11 @@
 //! 只恢复实际访存路径上的 PTE 地址；期望结果直接取样本，不重做模型裁决。
 use super::*;
-use crate::isarch::target::RiscvPte;
 use isla_lib::executor::samples::{MemoryCell, Terminal};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-#[derive(Debug, Deserialize)]
-pub struct Platform {
+#[derive(Clone, Debug, Deserialize)]
+pub struct RiscvReplayConfig {
     pub regions: Vec<Region>,
     pub harness: Harness,
     #[serde(default)]
@@ -12,9 +13,15 @@ pub struct Platform {
     pub isa: PagingIsa,
     pub csr_init: Value,
     pub isla: Value,
+    #[serde(default = "misaligned_enabled")]
+    pub misaligned_access: bool,
 }
 
-#[derive(Debug, Deserialize)]
+fn misaligned_enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct Pmp {
     pub entries: usize,
@@ -31,33 +38,34 @@ impl Default for Pmp {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct PmpEntry {
+pub(crate) struct PmpEntry {
     pub address: u64,
     pub cfg: u8,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Region {
     pub base: u64,
     pub size: u64,
     pub kind: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Harness {
     pub reserved: [u64; 2],
-    pub xs_leaf_ppn_bits: Option<u32>,
+    #[serde(alias = "xs_leaf_ppn_bits")]
+    pub leaf_ppn_bits: Option<u32>,
 }
 
 impl Harness {
-    pub(in crate::isarch::fuzz) fn xs_leaf_ppn_bits(&self) -> u32 {
-        let width = self.xs_leaf_ppn_bits.unwrap_or(36);
-        assert!((1..=44).contains(&width), "XiangShan 叶 PPN 位宽必须在 1..=44");
+    pub(crate) fn leaf_ppn_bits(&self) -> u32 {
+        let width = self.leaf_ppn_bits.unwrap_or(36);
+        assert!((1..=44).contains(&width), "平台叶 PPN 位宽必须在 1..=44");
         width
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PagingIsa {
     pub svrsw60t59b: bool,
     pub standard_paging: bool,
@@ -68,19 +76,19 @@ pub struct PagingIsa {
     pub svadu: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct PagingExtension {
     pub platform: bool,
     pub model: bool,
 }
 
-pub(in crate::isarch::fuzz) fn pte_ppn(pte: &RiscvPte) -> u64 {
+pub(crate) fn pte_ppn(pte: &RiscvPte) -> u64 {
     // 重放需要保留标准 PTE 的全部 44 个 PPN 位，包括超出 DUT 地址宽度的位。
     (pte.bits >> 10) & ((1 << 44) - 1)
 }
 
 impl PagingIsa {
-    pub(in crate::isarch::fuzz) fn pte_kind(&self, pte: &RiscvPte, level: usize, menvcfg: u64) -> (bool, bool) {
+    pub(crate) fn pte_kind(&self, pte: &RiscvPte, level: usize, menvcfg: u64) -> (bool, bool) {
         let nonleaf = !(pte.has_read() || pte.has_write() || pte.has_execute());
         let n = pte.bits >> 63 != 0;
         let pbmt = (pte.bits >> 61) & 3;
@@ -97,8 +105,8 @@ impl PagingIsa {
     }
 }
 
-impl Platform {
-    pub(super) fn contains(&self, kind: &str, address: u64) -> bool {
+impl RiscvReplayConfig {
+    pub(crate) fn contains(&self, kind: &str, address: u64) -> bool {
         self.regions.iter().any(|region| {
             region.kind == kind
                 && region.base <= address
@@ -106,7 +114,7 @@ impl Platform {
         })
     }
 
-    pub(super) fn ram(&self, address: u64) -> bool {
+    fn ram(&self, address: u64) -> bool {
         (address.saturating_add(8) <= self.harness.reserved[0] || address >= self.harness.reserved[1])
             && self.contains("ram", address)
     }
@@ -124,7 +132,7 @@ impl Platform {
     }
 }
 
-fn pmp_entries(pre: &BTreeMap<String, Value>, platform: &Platform) -> Result<Vec<PmpEntry>, String> {
+fn pmp_entries(pre: &BTreeMap<String, Value>, platform: &RiscvReplayConfig) -> Result<Vec<PmpEntry>, String> {
     if platform.pmp.entries == 0 || platform.pmp.entries > 64 {
         return Err("平台 PMP 条目数必须在 1..=64".into());
     }
@@ -252,7 +260,7 @@ fn pmp_allows_s_instruction_fetch(entries: &[PmpEntry], grain: u8, start: u64, e
     pmp_allows_s_access(entries, grain, start, end - start, 4)
 }
 
-pub(in crate::isarch::fuzz) fn bits(value: &Value, width: usize) -> Result<u64, String> {
+pub(crate) fn bits(value: &Value, width: usize) -> Result<u64, String> {
     let text = value["bits"].as_str().ok_or("缺少具体位串")?;
     if text.len() != width || !text.bytes().all(|b| b == b'0' || b == b'1') {
         return Err(format!("要求 {width} 位具体位串"));
@@ -268,7 +276,7 @@ fn integer(value: &Value) -> Result<u64, String> {
     }
 }
 
-pub(in crate::isarch::fuzz) fn memory(cells: &[MemoryCell]) -> Result<BTreeMap<u64, Option<u8>>, String> {
+pub(crate) fn memory(cells: &[MemoryCell]) -> Result<BTreeMap<u64, Option<u8>>, String> {
     let mut memory = BTreeMap::new();
     for cell in cells {
         if cell.bytes != 1 || memory.insert(cell.address, cell.value).is_some() {
@@ -278,7 +286,7 @@ pub(in crate::isarch::fuzz) fn memory(cells: &[MemoryCell]) -> Result<BTreeMap<u
     Ok(memory)
 }
 
-pub(in crate::isarch::fuzz) fn read_word(memory: &BTreeMap<u64, Option<u8>>, address: u64) -> Result<u64, String> {
+pub(crate) fn read_word(memory: &BTreeMap<u64, Option<u8>>, address: u64) -> Result<u64, String> {
     let mut bytes = [0; 8];
     for (offset, byte) in bytes.iter_mut().enumerate() {
         *byte = memory
@@ -338,7 +346,7 @@ fn access_details(access: Access, width: u64, unsigned: bool) -> Result<(u32, &'
     }
 }
 
-pub(in crate::isarch::fuzz) fn instruction(sample: &Sample) -> Result<Instruction, String> {
+pub(crate) fn instruction(sample: &Sample) -> Result<Instruction, String> {
     let (access, width, unsigned, offset, base, register) = if let Some(ctor) = sample.pre_registers.get("$instruction")
     {
         let access = match ctor["ctor"].as_str() {
@@ -453,20 +461,20 @@ fn register_value(values: &BTreeMap<String, Value>, index: u8) -> Result<u64, St
 }
 
 impl Instruction {
-    pub(in crate::isarch::fuzz) fn effective_address(&self, pre: &BTreeMap<String, Value>) -> Result<u64, String> {
+    pub(crate) fn effective_address(&self, pre: &BTreeMap<String, Value>) -> Result<u64, String> {
         Ok(register_value(pre, self.base)?.wrapping_add_signed(i64::from(self.offset)))
     }
 }
 
-pub(in crate::isarch::fuzz) fn is_canonical(va: u64, va_bits: usize) -> bool {
+pub(crate) fn is_canonical(va: u64, va_bits: usize) -> bool {
     va == (((va << (64 - va_bits)) as i64) >> (64 - va_bits)) as u64
 }
 
-pub(in crate::isarch::fuzz) fn pte_address(table: u64, va: u64, level: usize) -> u64 {
+pub(crate) fn pte_address(table: u64, va: u64, level: usize) -> u64 {
     table + ((va >> (12 + 9 * level)) & 511) * 8
 }
 
-pub(in crate::isarch::fuzz) fn memory_cause(result: &Value) -> Option<u64> {
+pub fn memory_cause(result: &Value) -> Option<u64> {
     match result["ctor"].as_str()? {
         "Retire_Success" if result["value"] == serde_json::json!({"unit":true}) => Some(0),
         "Memory_Exception" => {
@@ -488,7 +496,11 @@ pub(in crate::isarch::fuzz) fn memory_cause(result: &Value) -> Option<u64> {
     }
 }
 
-pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> Result<Generated, GenerateError> {
+pub(super) fn prepare(
+    sample: &Sample,
+    platform: &Arc<RiscvReplayConfig>,
+    mode: EntryMode,
+) -> Result<LoweredCase, LowerError> {
     if sample.schema_version != 1 || sample.truncated || sample.terminal != Terminal::Normal {
         return Err("要求返回完整执行结果的 samples v1 样本".into());
     }
@@ -501,7 +513,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     {
         return Err("平台代码窗口必须按 4 字节对齐且位于 DRAM".into());
     }
-    let xs_leaf_ppn_bits = platform.harness.xs_leaf_ppn_bits();
+    let leaf_ppn_bits = platform.harness.leaf_ppn_bits();
     let instruction = instruction(sample)?;
     let pre = &sample.pre_registers;
     let pmp_entries = pmp_entries(pre, platform)?;
@@ -692,6 +704,9 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     }
     let crosses_page = (va & 0xfff) + instruction.width > 4096;
     let second_page_va = va.wrapping_add(4096 - (va & 0xfff));
+    if cause == 0 && va % instruction.width != 0 && !platform.misaligned_access {
+        return Err("平台未启用非对齐访存，无法回放成功的非对齐样本".into());
+    }
     let exception_tval = if cause == 0 {
         0
     } else {
@@ -709,7 +724,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     if instruction.access == Access::Load && cause != 0 {
         register_value(pre, instruction.register)?;
     }
-    let expected = Expected {
+    let expected = ExpectedOutcome {
         cause,
         tval: exception_tval,
         rd: if instruction.access == Access::Load {
@@ -721,7 +736,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     let memory = memory(&sample.pre_memory)?;
     let post = self::memory(&sample.post_memory)?;
     if let Some(address) = memory.keys().chain(post.keys()).find(|address| !platform.contains("ram", *address & !7)) {
-        return Err(GenerateError::OutsideCommonRam(*address));
+        return Err(LowerError::OutsideCommonRam(*address));
     }
     if memory.keys().ne(post.keys())
         || post.values().any(Option::is_none)
@@ -759,7 +774,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         }
         let access_end = va.checked_add(instruction.width).ok_or("目标访存地址范围溢出")?;
         if !platform.ram_range(va, instruction.width) {
-            return Err(GenerateError::OutsideCommonRam(va));
+            return Err(LowerError::OutsideCommonRam(va));
         }
         if (va..access_end).any(|address| !memory.contains_key(&address)) {
             return Err("成功物理访存的目标访存字节足迹不完整".into());
@@ -797,7 +812,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
                 break;
             }
             if platform.contains("device", address & !7) {
-                return Err(GenerateError::OutsideCommonRam(address));
+                return Err(LowerError::OutsideCommonRam(address));
             }
             if (0..8).all(|i| !memory.contains_key(&(address + i)))
                 && platform.contains("hole", address)
@@ -818,10 +833,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
             if !platform.isa.standard_paging && nonleaf && pte.bits & 0xd0 != 0 {
                 return Err("旧平台不接受指针 U/A/D 非零".into());
             }
-            if !platform.isa.standard_paging
-                && pte.is_valid()
-                && ppn >= 1 << xs_leaf_ppn_bits
-                && matches!(cause, 13 | 15)
+            if !platform.isa.standard_paging && pte.is_valid() && ppn >= 1 << leaf_ppn_bits && matches!(cause, 13 | 15)
             {
                 return Err("旧平台高 PPN 与页异常优先级尚未签收".into());
             }
@@ -833,7 +845,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
                     (ppn << 12) | (path_va & ((1u64 << page_shift) - 1))
                 };
                 if platform.contains("device", pa & !7) {
-                    return Err(GenerateError::OutsideCommonRam(pa));
+                    return Err(LowerError::OutsideCommonRam(pa));
                 }
                 if cause == 0 {
                     fill_access_slots(&mut filled, &mut expected_memory, pa, access_bytes)?;
@@ -853,7 +865,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
     let mut writes = addresses
         .into_iter()
         .map(|address| {
-            Ok(Word {
+            Ok(MemoryWrite {
                 address,
                 value: read_word(&filled, address)?,
                 expected_value: read_word(&expected_memory, address)?,
@@ -880,7 +892,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
                 if !platform.ram(address) {
                     return Err("S 态取指页表不在 DRAM".into());
                 }
-                writes.push(Word { address, value, expected_value: value });
+                writes.push(MemoryWrite { address, value, expected_value: value });
             } else if let Some(word) = writes.iter().find(|word| word.address == address) {
                 let pte = RiscvPte { bits: word.value };
                 let (invalid, nonleaf) = platform.isa.pte_kind(&pte, level, menvcfg);
@@ -908,7 +920,7 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
                 if !platform.ram(address) {
                     return Err("S 态取指页表不在 DRAM".into());
                 }
-                writes.push(Word { address, value, expected_value: value });
+                writes.push(MemoryWrite { address, value, expected_value: value });
                 table = page;
             }
         }
@@ -924,18 +936,20 @@ pub(super) fn prepare(sample: &Sample, platform: &Platform, mode: EntryMode) -> 
         }
         EntryMode::Mprv => status & !(1 << 3),
     };
-    Ok(Generated {
+    Ok(LoweredCase {
         registers,
-        satp,
-        status,
-        menvcfg,
-        pmp_entries,
-        instruction,
+        memory_writes: writes,
+        instruction_bytes: instruction.word.to_le_bytes().to_vec(),
         expected,
-        writes,
-        pte_addresses,
-        pte_levels,
-        assembly: String::new(),
-        linker: String::new(),
+        sys: IsaSystemState::Riscv(RiscvSystemState {
+            satp,
+            status,
+            menvcfg,
+            pmp_entries,
+            instruction,
+            pte_addresses,
+            pte_levels,
+            replay: Arc::clone(platform),
+        }),
     })
 }

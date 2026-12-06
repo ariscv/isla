@@ -1,0 +1,8 @@
+[
+  {
+    "rule_id": "R-XS-001",
+    "rule": "xs_leaf_ppn_af_over_permission_pf",
+    "predicate": "leaf_ppn_access_fault_before_permission",
+    "reason": "已上报的 XiangShan 缺陷。叶 PPN 溢出导致的访问异常覆盖了本应先报出的权限或 A/D 位页异常。"
+  }
+]
