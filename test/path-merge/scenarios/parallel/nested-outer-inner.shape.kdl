@@ -1,0 +1,68 @@
+shape nested-outer-inner
+observe out_r
+
+mode off {
+    fork choose-v-a at="prop:34" {
+        arm "(= in_a #b0)" {
+            fork inner-left at="prop:35" {
+                arm "(= in_b #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= in_a #b0) (= in_b #b0))"
+                        return "true"
+                        reg out_r "#x01"
+                    }
+                }
+                arm "(= in_b #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= in_a #b0) (= in_b #b1))"
+                        return "true"
+                        reg out_r "#x02"
+                    }
+                }
+            }
+        }
+        arm "(= in_a #b1)" {
+            fork inner-right at="prop:39" {
+                arm "(= in_b #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= in_a #b1) (= in_b #b0))"
+                        return "true"
+                        reg out_r "#x03"
+                    }
+                }
+                arm "(= in_b #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= in_a #b1) (= in_b #b1))"
+                        return "true"
+                        reg out_r "#x04"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-v-a at="prop:34" {
+        arm "(= in_a #b0)" {
+            fork inner-left at="prop:35" {
+                arm "(= in_b #b0)"
+                arm "(= in_b #b1)"
+            }
+            join inner-left at="prop:36"
+        }
+        arm "(= in_a #b1)" {
+            fork inner-right at="prop:39" {
+                arm "(= in_b #b0)"
+                arm "(= in_b #b1)"
+            }
+            join inner-right at="prop:40"
+        }
+    }
+    join outer at="prop:43"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_r "(ite (and (= in_a #b0) (= in_b #b0)) #x01 (ite (and (= in_a #b0) (= in_b #b1)) #x02 (ite (and (= in_a #b1) (= in_b #b0)) #x03 #x04)))"
+    }
+}

@@ -1,0 +1,55 @@
+shape exception-and-normal-arm
+observe out_r
+
+mode off {
+    fork choose-a-b0 at="run_body:30" {
+        arm "(= in_a #b0)" {
+            throw raise-a-b0 at="run_body:30" {
+                leaf done at="prop:end" kind="normal" {
+                    guard "(= in_a #b0)"
+                    return "true"
+                    reg out_r "#xee"
+                }
+            }
+        }
+        arm "(= in_a #b1)" {
+            fork choose-v-b at="run_body:31" {
+                arm "(= in_b #b0)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= in_a #b1) (= in_b #b0))"
+                        return "true"
+                        reg out_r "#x01"
+                    }
+                }
+                arm "(= in_b #b1)" {
+                    leaf done at="prop:end" kind="normal" {
+                        guard "(and (= in_a #b1) (= in_b #b1))"
+                        return "true"
+                        reg out_r "#x02"
+                    }
+                }
+            }
+        }
+    }
+}
+
+mode merged {
+    fork choose-a-b0 at="run_body:30" {
+        arm "(= in_a #b0)" {
+            throw raise-a-b0 at="run_body:30"
+        }
+        arm "(= in_a #b1)" {
+            fork choose-v-b at="run_body:31" {
+                arm "(= in_b #b0)"
+                arm "(= in_b #b1)"
+            }
+        }
+    }
+    join resume-probe-ok-v at="run_body:32"
+    join resume-try at="prop:38"
+    leaf done at="prop:end" kind="normal" {
+        guard "true"
+        return "true"
+        reg out_r "(ite (= in_a #b0) #xee (ite (and (= in_a #b1) (= in_b #b0)) #x01 #x02))"
+    }
+}
