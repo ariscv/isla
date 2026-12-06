@@ -243,10 +243,18 @@ pub fn extract(sample: &Sample, identity: &ClassIdentity, platform: Option<&Plat
     let mut entries = Vec::with_capacity(levels * 2);
     let mut page_vas = vec![va];
     if (va & 0xfff) + instruction.width > 4096 {
-        page_vas.push(va.checked_add(4096 - (va & 0xfff)).expect("跨页访问的尾页地址溢出"));
+        page_vas.push(va.wrapping_add(4096 - (va & 0xfff)));
     }
+    let fault_tval = memory_cause(&sample.result).filter(|&cause| cause != 0).map(|_| {
+        bits(&sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"], 64)
+            .expect("访存异常地址必须为具体 64 位值")
+    });
     for page_va in page_vas {
+        let stop_after_page = fault_tval == Some(page_va);
         if !is_canonical(page_va, 12 + 9 * levels) {
+            if stop_after_page {
+                break;
+            }
             continue;
         }
         let mut table = root;
@@ -295,17 +303,23 @@ pub fn extract(sample: &Sample, identity: &ClassIdentity, platform: Option<&Plat
             }
             table = ppn << 12;
         }
+        if stop_after_page {
+            break;
+        }
     }
 
+    let ppn_potential = if platform.is_some() { 6 } else { 9 };
+    let mut potential_levels = BTreeSet::new();
     for &(level, _, value, ppn) in &entries {
         for (field, shift, width) in FIELDS {
             let bucket = (value >> shift) & ((1 << width) - 1);
             feature.buckets.insert(format!(r#"[{level},"{field}",{bucket}]"#));
-            feature.potential += 1 << width;
         }
         let bucket = ppn_bucket(&entries, root, ppn, platform);
         feature.buckets.insert(format!(r#"[{level},"PPN","{bucket}"]"#));
-        feature.potential += 9;
+        if potential_levels.insert(level) {
+            feature.potential += FIELDS.iter().map(|&(_, _, width)| 1 << width).sum::<usize>() + ppn_potential;
+        }
     }
     feature
 }

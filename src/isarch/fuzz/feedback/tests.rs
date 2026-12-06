@@ -285,13 +285,13 @@ fn extract_uses_platform_isa_ram_and_reserved_window() {
     sample.pre_registers.remove("pma_regions");
 
     let reserved = extract(&sample, &identity, Some(&platform));
-    assert_eq!(reserved.potential, 142);
+    assert_eq!(reserved.potential, 136);
     assert!(reserved.buckets.contains(r#"[1,"PPN","harness"]"#));
 
     sample.pre_memory.truncate(8);
     sample.pre_memory.extend(word(0x0010_3000, (0x0010_4000 >> 2) | 0x9));
     let ram = extract(&sample, &identity, Some(&platform));
-    assert_eq!(ram.potential, 142);
+    assert_eq!(ram.potential, 136);
     assert!(ram.buckets.contains(r#"[1,"PPN","ram"]"#));
 }
 
@@ -310,10 +310,48 @@ fn extract_records_tail_page_pte_buckets_for_cross_page_access() {
         Some("E_Load_Page_Fault"),
     );
     set_scalar_instruction(&mut sample, Access::Load, 4);
+    sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"] = bits(0x8000_1000, 64);
 
     let feature = extract(&sample, &identity, None);
 
-    assert_eq!(feature.potential, 426);
+    assert_eq!(feature.potential, 213);
     assert!(feature.buckets.contains(r#"[0,"R",0]"#));
     assert!(feature.buckets.contains(r#"[0,"R",1]"#));
+}
+
+#[test]
+fn extract_stops_before_tail_page_when_first_page_faults() {
+    let identity = Feature::example("first-fault", "").identity;
+    let mut sample = sample(
+        8,
+        0x8000_0fff,
+        &[
+            (0x8020_0010, (0x8030_0000 >> 2) | 1),
+            (0x8030_0000, (0x8040_0000 >> 2) | 1),
+            (0x8040_0000, 0),
+            (0x8040_0008, 0xb),
+        ],
+        Some("E_Load_Page_Fault"),
+    );
+    set_scalar_instruction(&mut sample, Access::Load, 4);
+
+    let feature = extract(&sample, &identity, None);
+
+    assert_eq!(feature.potential, 213);
+    assert!(feature.buckets.contains(r#"[0,"R",0]"#));
+    assert!(!feature.buckets.contains(r#"[0,"R",1]"#));
+}
+
+#[test]
+fn extract_wraps_tail_page_after_highest_virtual_address() {
+    let identity = Feature::example("highest-page", "").identity;
+    let mut sample = sample(10, u64::MAX, &[(0x8020_0ff8, 0x9), (0x8020_0000, 0xb)], Some("E_Load_Page_Fault"));
+    set_scalar_instruction(&mut sample, Access::Load, 4);
+    sample.result["value"]["struct"]["tuple#%bv64_%union zExceptionType0"] = bits(0, 64);
+
+    let feature = extract(&sample, &identity, None);
+
+    assert_eq!(feature.potential, 71);
+    assert!(feature.buckets.contains(r#"[4,"R",0]"#));
+    assert!(feature.buckets.contains(r#"[4,"R",1]"#));
 }
