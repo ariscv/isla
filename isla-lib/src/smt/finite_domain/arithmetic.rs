@@ -262,7 +262,8 @@ impl<'a, 'ctx, B: BV> Graph<'a, '_, 'ctx, B> {
                 name.and_then(|name| self.solver.symbol_namer.decode_symbol(anchor.ctx, name)).is_some_and(|sym| {
                     #[cfg(test)]
                     GUARD_DECLARATION_VISITS.set(GUARD_DECLARATION_VISITS.get() + 1);
-                    self.prefix.declares_bool(sym) && self.solver.decls[&sym].current_ast().z3_ast == anchor.z3_ast
+                    self.prefix.declares_bool(sym)
+                        && self.solver.constant_binding(sym).unwrap().current_ast().z3_ast == anchor.z3_ast
                 });
             let index = self.state.inputs.len();
             let guard_symbol = if let Var(sym) = guard { Some(*sym) } else { None };
@@ -1098,7 +1099,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             }
             facts = Some(prepared);
             for sym in prefix.bool_symbols() {
-                let atom = self.decls[&sym].ast();
+                let atom = self.constant_binding(sym).unwrap().ast();
                 let negative = atom.mk_not();
                 literals.insert(atom.z3_ast, (sym, true));
                 literals.insert(negative.z3_ast, (sym, false));

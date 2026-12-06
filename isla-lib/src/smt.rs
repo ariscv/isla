@@ -2458,6 +2458,9 @@ impl PerformanceInfo {
 thread_local! {
     pub(crate) static REPLAY_SOLVERS: Cell<usize> = const { Cell::new(0) };
     pub(crate) static REPLAY_SMT_EVENTS: Cell<usize> = const { Cell::new(0) };
+    static ARM_ENTRY_ASSERT_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
+    static ARM_ENTRY_CONST_TRANSLATIONS: Cell<usize> = const { Cell::new(0) };
+    static ARM_ENTRY_UNTRANSLATED_DROPS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The Solver type handles all interaction with Z3. It mimics
@@ -2775,7 +2778,7 @@ impl<'ctx, B: BV> Model<'ctx, B> {
         if let Some(value) = self.concrete_cache.get(&var) {
             return Ok(value.clone());
         }
-        let var_ast = match self.solver.decls.get(&var) {
+        let var_ast = match self.solver.constant_binding(var) {
             None => return Err(ExecError::Type(format!("Unbound variable {:?}", &var), SourceLoc::unknown())),
             Some(binding) => binding.ast(),
         };
@@ -2788,7 +2791,7 @@ impl<'ctx, B: BV> Model<'ctx, B> {
 
     /// 只读取输出多样化支持的 enum、bool 和 bitvector；其它合法 SMT sort 不参与取值选择。
     pub fn get_finite_domain_var(&mut self, var: Sym) -> Result<Option<ModelVal>, ExecError> {
-        let Some(binding) = self.solver.decls.get(&var) else {
+        let Some(binding) = self.solver.constant_binding(var) else {
             return Err(ExecError::Type(format!("Unbound variable {:?}", &var), SourceLoc::unknown()));
         };
         let sort_kind = unsafe { Z3_get_sort_kind(self.ctx.z3_ctx, binding.sort()) };
@@ -3609,22 +3612,33 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn translate_exp(&self, exp: &Exp<Sym>) -> Ast<'ctx> {
+        self.translate_exp_with_replay(exp, self.replay_mode != ReplayMode::None)
+    }
+
+    fn note_arm_entry_expression(&self, exp: &Exp<Sym>) {
+        if !self.floating_point_seen.get() && exp.subexpressions().any(Exp::is_floating_point_operation) {
+            self.floating_point_seen.set(true);
+        }
+    }
+
+    fn translate_exp_with_replay(&self, exp: &Exp<Sym>, replay: bool) -> Ast<'ctx> {
+        self.translate_exp_with_rebindings(exp, replay, &[])
+    }
+
+    fn translate_exp_with_rebindings(
+        &self,
+        exp: &Exp<Sym>,
+        replay: bool,
+        rebindings: &[arm_replay::EntryRebinding<'ctx>],
+    ) -> Ast<'ctx> {
+        use arm_replay::EntryRebinding;
         let cost_scope =
             crate::executor::stats::region_cost::Scope::enter(crate::executor::stats::region_cost::Category::Translate);
         let _ = &cost_scope;
         exp.try_fold(|exp, children| {
         crate::executor::stats::region_cost::count(crate::executor::stats::region_cost::Category::Translate, 1, 0);
         use Exp::*;
-        if matches!(
-            exp,
-            FPConstant(..)
-                | FPRoundingMode(..)
-                | FPUnary(..)
-                | FPRoundingUnary(..)
-                | FPBinary(..)
-                | FPRoundingBinary(..)
-                | FPfma(..)
-        ) {
+        if exp.is_floating_point_operation() {
             self.floating_point_seen.set(true);
         }
         let operands: &[Ast<'ctx>] = children.as_slice();
@@ -3635,11 +3649,19 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             apply(left, right)
         };
         let ast = match exp {
-            Var(v) => match self.decls.get(v) {
-                None => panic!("Could not get Z3 func_decl {}", *v),
-                Some(binding) if self.replay_mode != ReplayMode::None => return Ok(binding.raw_ast()),
-                Some(binding) => binding.ast(),
-            },
+            Var(v) => {
+                if let Some(ast) = rebindings.iter().find_map(|binding| match binding {
+                    EntryRebinding::Constant(symbol, ast) if v == symbol => Some(ast),
+                    _ => None,
+                }) {
+                    return Ok(ast.clone());
+                }
+                let binding = self.constant_binding(*v).expect("翻译表达式时必须存在常量绑定");
+                if replay {
+                    return Ok(binding.raw_ast());
+                }
+                binding.ast()
+            }
             Bits(bv) => Ast::mk_bv(self.ctx, bv.len().try_into().unwrap(), bv),
             Bits64(bv) => Ast::mk_bv_u64(self.ctx, bv.len(), bv.lower_u64()),
             Enum(e) => Ast::mk_enum_member(&self.enums, e.enum_id, e.member),
@@ -3685,10 +3707,11 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             Concat(_, _) => Ast::mk_concat(&operands[0], &operands[1]),
             Ite(_, _, _) => operands[0].ite(&operands[1], &operands[2]),
             App(f, _) => {
-                match self.func_decls.get(f) {
-                    None => panic!("Could not get Z3 func_decl {}", *f),
-                    Some(fd) => Ast::mk_app(fd, operands),
-                }
+                let fd = rebindings.iter().find_map(|binding| match binding {
+                    EntryRebinding::Function(symbol, fd) if f == symbol => Some(fd),
+                    _ => None,
+                }).or_else(|| self.func_decls.get(f)).expect("翻译调用时必须存在函数声明");
+                Ast::mk_app(fd, operands)
             }
             Select(_, _) => Ast::mk_select(&operands[0], &operands[1]),
             Store(_, _, _) => {
@@ -3785,7 +3808,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let rewrite_definition = || self.replay_mode == ReplayMode::None && self.ctx.has_unbounded_rewriting();
         if matches!(exp, Exp::Not(_) | Exp::And(..) | Exp::Or(..)) && rewrite_definition() {
             let operand = |exp: &Exp<Sym>| match exp {
-                Exp::Var(sym) => Some(self.decls[sym].current_ast()),
+                Exp::Var(sym) => Some(self.constant_binding(*sym).unwrap().current_ast()),
                 Exp::Bool(value) => Some(Ast::mk_bool(self.ctx, *value)),
                 _ => None,
             };
@@ -3809,7 +3832,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 // 外层只保存位向量分支。首次读取整个数据值时再一起化简嵌套选择链。
                 let data = |exp: &Exp<Sym>| {
                     if let Exp::Var(sym) = exp {
-                        let current = self.decls[sym].current_ast();
+                        let current = self.constant_binding(*sym).unwrap().current_ast();
                         if current.rewrite_kind(DeclKind::ITE) {
                             return current;
                         }
@@ -3823,7 +3846,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if let Exp::Extract(hi, lo, operand) = exp {
             if let Exp::Var(sym) = operand.as_ref() {
                 if rewrite_definition() {
-                    let value = self.decls[sym].current_ast();
+                    let value = self.constant_binding(*sym).unwrap().current_ast();
                     if let Some(zero) = value.zero_extension_slice(*hi, *lo) {
                         return zero;
                     }
@@ -3845,7 +3868,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let native = self.replay_assertions.is_none() && !arm_entry && self.ctx.has_unbounded_rewriting();
         let mut ast = match dedup::literal(exp).filter(|_| native) {
             Some((sym, positive)) => {
-                let value = self.decls[&sym].current_ast();
+                let value = self.constant_binding(sym).unwrap().current_ast();
                 if positive {
                     value
                 } else {
@@ -3912,7 +3935,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
                 // 活动保存点只缓冲断言，查询通过 assumptions 看到它们；
                 // Z3 push/pop 只承载臂条件，回滚不会留下臂内约束。
-                if self.savepoints.is_empty() {
+                if self.arm_entry_z3.replaying {
+                    self.defer_arm_entry_assertion(exp);
+                } else if self.savepoints.is_empty() {
                     self.z3_assert(exp)
                 }
             }
@@ -3935,6 +3960,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     self.performance_info.add_var_node(*v, info);
                 }
                 let fd = FuncDecl::new(self.ctx, *v, &self.enums, arg_tys, result_ty, &self.symbol_namer);
+                if self.func_decls.contains_key(v) {
+                    self.freeze_arm_entry_binding(*v, true);
+                }
                 let previous = self.func_decls.insert(*v, fd);
                 if previous.is_some() {
                     self.invalidate_deferred_prefix();
@@ -3946,8 +3974,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 }
             }
             Def::DefineConst(v, exp) => {
-                // DefineConst 将定义时翻译的表达式绑定到符号表，臂退出后仍可读取。
-                // 提交发布定义日志，检查点重放按同样方式重建绑定。
                 if cfg!(feature = "smtperf") {
                     self.performance_info.add_var_node(*v, info);
                     for used in exp.variables().iter() {
@@ -3958,18 +3984,30 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                 // 翻译时冻结操作数的绑定，重放保留未折叠的原始表达式。
                 let join = self.def_attrs.attrs & 8 != 0;
                 let relation = self.choice_relation(exp, join);
-                let ast = self.definition_ast(exp);
-                let keep_replay = self.replay_mode == ReplayMode::ArmEntry && self.replay_assertions.is_some();
-                let choice = (join && matches!(exp, Exp::Ite(..)))
-                    .then(|| std::rc::Rc::new(join_selection::JoinChoice::new(self, exp, &ast)));
-                let guard =
-                    (join && matches!(exp, Exp::Var(_))).then(|| std::rc::Rc::new(self.register_join_guard(exp, &ast)));
-                // 活动事务的义务前缀共享上一锚点的原生合取。重放沿用普通定义绑定。
-                let raw_prefix = !self.savepoints.is_empty() && self.def_attrs.is_deferred_prefix();
-                let mut binding = ConstBinding::new(ast, !raw_prefix, keep_replay);
+                let arm_entry = self.arm_entry_z3.replaying;
+                let mut binding = if arm_entry && !join && !self.decls.contains_key(v) {
+                    self.note_arm_entry_expression(exp);
+                    ConstBinding::deferred(self.ctx, exp)
+                } else {
+                    #[cfg(test)]
+                    if arm_entry {
+                        ARM_ENTRY_CONST_TRANSLATIONS.set(ARM_ENTRY_CONST_TRANSLATIONS.get() + 1);
+                    }
+                    let ast = self.definition_ast(exp);
+                    let keep_replay =
+                        arm_entry || (self.replay_mode == ReplayMode::ArmEntry && self.replay_assertions.is_some());
+                    let choice = (join && matches!(exp, Exp::Ite(..)))
+                        .then(|| std::rc::Rc::new(join_selection::JoinChoice::new(self, exp, &ast)));
+                    let guard = (join && matches!(exp, Exp::Var(_)))
+                        .then(|| std::rc::Rc::new(self.register_join_guard(exp, &ast)));
+                    // 活动事务的义务前缀共享上一锚点的原生合取。重放沿用普通定义绑定。
+                    let raw_prefix = !self.savepoints.is_empty() && self.def_attrs.is_deferred_prefix();
+                    let mut binding = ConstBinding::new(ast, !raw_prefix, keep_replay);
+                    binding.join_choice = choice;
+                    binding.join_guard = guard;
+                    binding
+                };
                 binding.choice_relation = relation;
-                binding.join_choice = choice;
-                binding.join_guard = guard;
                 self.bind_constant(*v, binding);
                 if self.def_attrs.is_sail_bitvector() {
                     self.tag_bitvector(*v);
@@ -3986,7 +4024,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
                     // value's own sort.
                     let members: Vec<Sym> = (0..*size).map(|_| self.fresh()).collect();
                     self.enums.add_enum(*name, &members, &self.symbol_namer);
-                    if self.replay_assertions.is_some() {
+                    if self.replay_assertions.is_some() || self.arm_entry_z3.replaying {
                         self.declaration_undo.push(DeclarationUndo::ReplayEnum(*name));
                     } else if let Some(enums) = &mut self.arm_body_enums {
                         enums.push(*name);
@@ -3997,13 +4035,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub fn length(&self, v: Sym) -> Option<u32> {
-        let sort = self.decls.get(&v)?.sort();
+        let sort = self.constant_binding(v)?.sort();
         let ctx = self.ctx.z3_ctx;
         unsafe { (Z3_get_sort_kind(ctx, sort) == SortKind::BV).then(|| Z3_get_bv_sort_size(ctx, sort)) }
     }
 
     pub fn is_bool(&self, v: Sym) -> bool {
-        let sort = self.decls.get(&v).expect("布尔类型查询必须引用已声明符号").sort();
+        let sort = self.constant_binding(v).expect("布尔类型查询必须引用已声明符号").sort();
         unsafe { Z3_get_sort_kind(self.ctx.z3_ctx, sort) == SortKind::Bool }
     }
 
@@ -4015,13 +4053,13 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     /// 只读查询标量 sort，供原语准入和复合值结构检查复用。
     pub(crate) fn scalar_sort(&self, v: Sym) -> Option<Ty> {
-        let sort = self.decls.get(&v)?.sort();
+        let sort = self.constant_binding(v)?.sort();
         self.sort_type(sort, false)
     }
 
     /// 汇合计划也需要查询内存数组的索引和元素类型。
     pub(crate) fn constant_sort(&self, v: Sym) -> Option<Ty> {
-        let sort = self.decls.get(&v)?.sort();
+        let sort = self.constant_binding(v)?.sort();
         self.sort_type(sort, true)
     }
 
@@ -4046,8 +4084,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     pub fn is_bitvector(&mut self, v: Sym) -> bool {
-        self.decls
-            .get(&v)
+        self.constant_binding(v)
             .is_some_and(|binding| unsafe { Z3_get_sort_kind(self.ctx.z3_ctx, binding.sort()) == SortKind::BV })
     }
 
@@ -4094,7 +4131,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         match guard {
             Exp::Bool(_) => false,
             Exp::Var(sym) => {
-                let ast = self.decls[sym].current_ast();
+                let ast = self.constant_binding(*sym).unwrap().current_ast();
                 ast.get_bool_value().is_none() && !ast.is_open_branch_atom()
             }
             _ => true,
@@ -4112,7 +4149,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     /// 冻结跨段携带的非原子标量。断言的右侧仍供投影和重放读取。
     pub(crate) fn abbreviate_value(&mut self, source: Sym, info: SourceLoc) -> Option<Sym> {
         // 入口重放保存的是原始表达式；片内新建的绑定沿用串行边界处的当前 AST。
-        let binding = &self.decls[&source];
+        let binding = self.constant_binding(source).unwrap();
         let ast = if source.id < self.arm_entry_end { binding.ast() } else { binding.current_ast() };
         let z3 = self.ctx.z3_ctx;
         if unsafe { !Z3_is_app(z3, ast.z3_ast) || Z3_get_app_num_args(z3, Z3_to_app(z3, ast.z3_ast)) == 0 } {
@@ -4139,11 +4176,14 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     }
 
     fn tracks_declarations(&self) -> bool {
-        !self.savepoints.is_empty() || self.replay_assertions.is_some()
+        !self.savepoints.is_empty() || self.replay_assertions.is_some() || self.arm_entry_z3.replaying
     }
 
     fn bind_constant(&mut self, sym: Sym, binding: ConstBinding<'ctx>) {
         // 改绑可能改变缓冲断言的含义，清除已有见证。
+        if (self.arm_entry_z3.replaying || self.arm_body_enums.is_some()) && self.decls.contains_key(&sym) {
+            self.freeze_arm_entry_binding(sym, false);
+        }
         let previous = self.decls.insert(sym, binding);
         if previous.is_some() {
             self.invalidate_deferred_prefix();

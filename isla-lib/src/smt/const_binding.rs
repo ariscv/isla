@@ -1,14 +1,18 @@
 //! 常量绑定保存定义时的表达式，首次取值时化简并保留结果。
-use super::{finite_domain::ground, Ast, Context, Name, Sym, Z3_ast, Z3_dec_ref, Z3_get_sort, Z3_inc_ref, Z3_sort};
+use super::{
+    finite_domain::ground, Ast, Context, Exp, Name, Solver, Sym, Z3_ast, Z3_dec_ref, Z3_get_sort, Z3_inc_ref, Z3_sort,
+};
+use crate::bitvector::BV;
 use crate::executor::program_control::stopping;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, Ref, RefCell};
 use std::rc::Rc;
 
 pub(super) struct ConstBinding<'ctx> {
     ctx: &'ctx Context,
     value: Cell<Z3_ast>,
     pending: Cell<bool>,
-    replay_ast: Option<Ast<'ctx>>,
+    replay_ast: Cell<Z3_ast>,
+    deferred_exp: RefCell<Option<Box<Exp<Sym>>>>,
     identity: OnceCell<Rc<()>>,
     pub(super) choice_relation: Option<Ast<'ctx>>,
     pub(super) join_guard: Option<Rc<super::join_selection::JoinSelector<'ctx>>>,
@@ -17,26 +21,53 @@ pub(super) struct ConstBinding<'ctx> {
 }
 
 impl<'ctx> ConstBinding<'ctx> {
-    pub(super) fn new(value: Ast<'ctx>, pending: bool, keep_replay: bool) -> Self {
-        let replay_ast = keep_replay.then(|| value.clone());
-        // 定义时仅折叠已可确定的浅层值。复杂表达式仍在首次消费时化简。
-        let folded = (pending && value.ctx.has_unbounded_rewriting()).then(|| ground::fold_shallow(&value)).flatten();
-        let pending = pending && folded.is_none();
-        let value = folded.unwrap_or(value);
-        let binding = Self {
-            ctx: value.ctx,
-            value: Cell::new(value.z3_ast),
-            pending: Cell::new(pending),
-            replay_ast,
+    fn empty(ctx: &'ctx Context, deferred_exp: Option<Box<Exp<Sym>>>) -> Self {
+        Self {
+            ctx,
+            value: Cell::new(std::ptr::null_mut()),
+            pending: Cell::new(false),
+            replay_ast: Cell::new(std::ptr::null_mut()),
+            deferred_exp: RefCell::new(deferred_exp),
             identity: OnceCell::new(),
             choice_relation: None,
             join_guard: None,
             join_choice: None,
             ctor_test: None,
-        };
-        // 将 AST 引用移交给绑定，保存点移动绑定时也一并移交。
-        std::mem::forget(value);
+        }
+    }
+
+    pub(super) fn new(value: Ast<'ctx>, pending: bool, keep_replay: bool) -> Self {
+        let binding = Self::empty(value.ctx, None);
+        binding.initialize(value, pending, keep_replay);
         binding
+    }
+
+    pub(super) fn deferred(ctx: &'ctx Context, exp: &Exp<Sym>) -> Self {
+        Self::empty(ctx, Some(Box::new(exp.clone())))
+    }
+
+    pub(super) fn is_deferred(&self) -> bool {
+        self.value.get().is_null()
+    }
+
+    pub(super) fn deferred_exp(&self) -> Ref<'_, Exp<Sym>> {
+        Ref::map(self.deferred_exp.borrow(), |exp| exp.as_deref().expect("待翻译绑定必须保存定义表达式"))
+    }
+
+    pub(super) fn initialize(&self, value: Ast<'ctx>, pending: bool, keep_replay: bool) {
+        assert!(self.is_deferred(), "绑定只能初始化一次");
+        if keep_replay {
+            unsafe { Z3_inc_ref(self.ctx.z3_ctx, value.z3_ast) };
+            self.replay_ast.set(value.z3_ast);
+        }
+        self.deferred_exp.borrow_mut().take();
+        // 定义时仅折叠已可确定的浅层值。复杂表达式仍在首次消费时化简。
+        let folded = (pending && value.ctx.has_unbounded_rewriting()).then(|| ground::fold_shallow(&value)).flatten();
+        self.pending.set(pending && folded.is_none());
+        let value = folded.unwrap_or(value);
+        // 将 AST 引用移交给绑定，保存点移动绑定时也一并移交。
+        self.value.set(value.z3_ast);
+        std::mem::forget(value);
     }
 
     pub(super) fn identity(&self) -> Rc<()> {
@@ -48,11 +79,17 @@ impl<'ctx> ConstBinding<'ctx> {
     }
 
     pub(super) fn raw_ast(&self) -> Ast<'ctx> {
-        self.replay_ast.clone().unwrap_or_else(|| self.current_ast())
+        let z3_ast = self.replay_ast.get();
+        if z3_ast.is_null() {
+            return self.current_ast();
+        }
+        unsafe { Z3_inc_ref(self.ctx.z3_ctx, z3_ast) };
+        Ast { ctx: self.ctx, z3_ast }
     }
 
     pub(super) fn current_ast(&self) -> Ast<'ctx> {
         let z3_ast = self.value.get();
+        assert!(!z3_ast.is_null(), "读取当前 AST 前必须翻译定义");
         // 绑定与调用方各自持有一个引用，化简可以独立替换任一引用。
         unsafe { Z3_inc_ref(self.ctx.z3_ctx, z3_ast) };
         Ast { ctx: self.ctx, z3_ast }
@@ -102,13 +139,57 @@ impl<'ctx> ConstBinding<'ctx> {
 
     pub(super) fn sort(&self) -> Z3_sort {
         // Z3 sort 由绑定持有的 AST 保活，化简不会改变 sort。
-        unsafe { Z3_get_sort(self.ctx.z3_ctx, self.value.get()) }
+        let z3_ast = self.value.get();
+        assert!(!z3_ast.is_null(), "读取 sort 前必须翻译定义");
+        unsafe { Z3_get_sort(self.ctx.z3_ctx, z3_ast) }
     }
 }
 
 impl Drop for ConstBinding<'_> {
     fn drop(&mut self) {
-        unsafe { Z3_dec_ref(self.ctx.z3_ctx, self.value.get()) };
+        #[cfg(test)]
+        if self.deferred_exp.get_mut().is_some() {
+            super::ARM_ENTRY_UNTRANSLATED_DROPS.set(super::ARM_ENTRY_UNTRANSLATED_DROPS.get() + 1);
+        }
+        for ast in [self.value.get(), self.replay_ast.get()] {
+            if !ast.is_null() {
+                unsafe { Z3_dec_ref(self.ctx.z3_ctx, ast) };
+            }
+        }
+    }
+}
+
+impl<'ctx, B: BV> Solver<'ctx, B> {
+    /// AST 消费者通过这里取得绑定。只读取身份或选择关系时可直接访问符号表。
+    pub(super) fn constant_binding(&self, sym: Sym) -> Option<&ConstBinding<'ctx>> {
+        let binding = self.decls.get(&sym)?;
+        if binding.is_deferred() {
+            self.translate_deferred_bindings(sym);
+        }
+        Some(binding)
+    }
+
+    pub(super) fn translate_deferred_bindings(&self, sym: Sym) {
+        // 定义只引用此前出现的符号。父定义翻译时，操作数已经由此栈翻译完毕。
+        let mut pending = vec![(sym, false)];
+        while let Some((sym, ready)) = pending.pop() {
+            let binding = &self.decls[&sym];
+            if !binding.is_deferred() {
+                continue;
+            }
+            if ready {
+                let ast = self.translate_exp_with_replay(&binding.deferred_exp(), true);
+                binding.initialize(ast, true, true);
+                #[cfg(test)]
+                super::ARM_ENTRY_CONST_TRANSLATIONS.set(super::ARM_ENTRY_CONST_TRANSLATIONS.get() + 1);
+            } else {
+                pending.push((sym, true));
+                pending.extend(binding.deferred_exp().subexpressions().filter_map(|exp| match exp {
+                    Exp::Var(dep) if self.decls[dep].is_deferred() => Some((*dep, false)),
+                    _ => None,
+                }));
+            }
+        }
     }
 }
 

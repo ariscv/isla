@@ -21,7 +21,8 @@ pub(crate) struct ArmReplay<'ctx, B> {
 
 #[derive(Default)]
 pub(super) struct ArmEntryZ3Sync<'ctx> {
-    pub(super) desired: Vec<Ast<'ctx>>,
+    desired: Vec<EntryAssertion<'ctx>>,
+    pub(super) replaying: bool,
     /// 每个原生作用域的起始断言偏移。回滚最多重装一个保留片段的 AST。
     scopes: RefCell<Vec<usize>>,
     installed: Cell<usize>,
@@ -30,15 +31,112 @@ pub(super) struct ArmEntryZ3Sync<'ctx> {
     pub(super) dirty: Cell<bool>,
 }
 
-impl<'ctx> ArmEntryZ3Sync<'ctx> {
-    /// 入口假设直接借用当前快照的后缀，重放后必须重新同步才能读取。
-    pub(super) fn assumptions(&self) -> &[Ast<'ctx>] {
-        assert!(!self.dirty.get(), "必须同步入口断言后再收集查询假设");
-        &self.desired[self.installed.get()..]
+struct EntryAssertion<'ctx> {
+    ctx: &'ctx Context,
+    exp: Exp<Sym>,
+    ast: Cell<Z3_ast>,
+    rebindings: Vec<EntryRebinding<'ctx>>,
+}
+
+#[derive(Clone)]
+pub(super) enum EntryRebinding<'ctx> {
+    Constant(Sym, Ast<'ctx>),
+    Function(Sym, FuncDecl<'ctx>),
+}
+
+impl<'ctx> EntryAssertion<'ctx> {
+    fn cached_ast(&self) -> Ast<'ctx> {
+        let z3_ast = self.ast.get();
+        assert!(!z3_ast.is_null(), "必须先翻译入口断言");
+        unsafe { Z3_inc_ref(self.ctx.z3_ctx, z3_ast) };
+        Ast { ctx: self.ctx, z3_ast }
     }
 }
 
-impl<B> Solver<'_, B> {
+impl Drop for EntryAssertion<'_> {
+    fn drop(&mut self) {
+        let z3_ast = self.ast.get();
+        if !z3_ast.is_null() {
+            unsafe { Z3_dec_ref(self.ctx.z3_ctx, z3_ast) };
+        }
+    }
+}
+
+impl<'ctx> ArmEntryZ3Sync<'ctx> {
+    /// 入口假设直接借用当前快照的后缀，重放后必须重新同步才能读取。
+    pub(super) fn assumptions(&self) -> impl ExactSizeIterator<Item = Ast<'ctx>> + '_ {
+        assert!(!self.dirty.get(), "必须同步入口断言后再收集查询假设");
+        self.desired[self.installed.get()..].iter().map(EntryAssertion::cached_ast)
+    }
+}
+
+impl<'ctx, B: BV> Solver<'ctx, B> {
+    pub(super) fn defer_arm_entry_assertion(&mut self, exp: &Exp<Sym>) {
+        self.note_arm_entry_expression(exp);
+        self.arm_entry_z3.desired.push(EntryAssertion {
+            ctx: self.ctx,
+            exp: exp.clone(),
+            ast: Cell::new(std::ptr::null_mut()),
+            rebindings: Vec::new(),
+        });
+    }
+
+    fn translate_entry_assertion(&self, entry: &EntryAssertion<'ctx>) -> Z3_ast {
+        if entry.ast.get().is_null() {
+            #[cfg(test)]
+            ARM_ENTRY_ASSERT_TRANSLATIONS.set(ARM_ENTRY_ASSERT_TRANSLATIONS.get() + 1);
+            let ast = self.translate_exp_with_rebindings(&entry.exp, true, &entry.rebindings);
+            entry.ast.set(ast.z3_ast);
+            std::mem::forget(ast);
+        }
+        entry.ast.get()
+    }
+
+    pub(super) fn observe_arm_entry_assertions(&self) -> Vec<Ast<'ctx>> {
+        self.arm_entry_z3
+            .desired
+            .iter()
+            .map(|entry| {
+                self.translate_entry_assertion(entry);
+                entry.cached_ast()
+            })
+            .collect()
+    }
+
+    /// 改绑前冻结直接依赖旧声明的定义。入口断言只保留被覆盖的操作数。
+    pub(super) fn freeze_arm_entry_binding(&mut self, symbol: Sym, function: bool) {
+        if !self.arm_entry_z3.replaying && self.arm_body_enums.is_none() {
+            return;
+        }
+        let references = |exp: &Exp<Sym>| match exp {
+            Exp::Var(sym) => !function && *sym == symbol,
+            Exp::App(sym, ..) => function && *sym == symbol,
+            _ => false,
+        };
+        for (&sym, binding) in &self.decls {
+            if binding.is_deferred() && binding.deferred_exp().subexpressions().any(references) {
+                self.translate_deferred_bindings(sym);
+            }
+        }
+        let needs_binding = |entry: &EntryAssertion<'ctx>| {
+            entry.ast.get().is_null()
+                && !entry.rebindings.iter().any(|binding| match binding {
+                    EntryRebinding::Constant(sym, _) => !function && *sym == symbol,
+                    EntryRebinding::Function(sym, _) => function && *sym == symbol,
+                })
+                && entry.exp.subexpressions().any(references)
+        };
+        let Some(first) = self.arm_entry_z3.desired.iter().position(needs_binding) else { return };
+        let binding = if function {
+            EntryRebinding::Function(symbol, self.func_decls[&symbol].clone())
+        } else {
+            EntryRebinding::Constant(symbol, self.constant_binding(symbol).unwrap().raw_ast())
+        };
+        for entry in self.arm_entry_z3.desired[first..].iter_mut().filter(|entry| needs_binding(entry)) {
+            entry.rebindings.push(binding.clone());
+        }
+    }
+
     pub(super) fn sync_arm_entry_z3(&self) {
         let entry = &self.arm_entry_z3;
         if !entry.dirty.get() {
@@ -70,12 +168,16 @@ impl<B> Solver<'_, B> {
                         Z3_solver_push(ctx, native);
                     }
                     let end = (scopes.last().unwrap() + ASSERTIONS_PER_SCOPE).min(stable_end);
-                    for ast in &entry.desired[installed..end] {
-                        Z3_solver_assert(ctx, native, ast.z3_ast);
+                    for assertion in &entry.desired[installed..end] {
+                        let ast = self.translate_entry_assertion(assertion);
+                        Z3_solver_assert(ctx, native, ast);
                     }
                     installed = end;
                 }
             }
+        }
+        for assertion in &entry.desired[installed..] {
+            self.translate_entry_assertion(assertion);
         }
         entry.installed.set(installed);
         entry.common_prefix.set(installed);
@@ -205,14 +307,13 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
             }
         }
         self.marks.truncate(common);
-        let mut assertions = std::mem::take(&mut solver.arm_entry_z3.desired);
-        assertions.truncate(mark.assertions);
+        solver.arm_entry_z3.desired.truncate(mark.assertions);
         solver.asserts_since_check = mark.assertions;
         solver.floating_point_seen.set(mark.floating_point);
         solver.next_var = mark.enum_next;
         solver.knowledge = dedup::Knowledge::default();
         solver.replay_mode = ReplayMode::ArmEntry;
-        solver.replay_assertions = Some(assertions);
+        solver.arm_entry_z3.replaying = true;
         let trace_events = new.last().copied().map(finite_domain::TraceEvents::new);
         for (index, trace) in new.iter().enumerate().skip(segment) {
             let start = if index == segment { offset } else { 0 };
@@ -223,7 +324,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
                 }
                 self.marks.push(Mark {
                     declarations: solver.declaration_undo.len(),
-                    assertions: solver.replay_assertions.as_ref().unwrap().len(),
+                    assertions: solver.arm_entry_z3.desired.len(),
                     enum_next: solver.next_var,
                     floating_point: solver.floating_point_seen.get(),
                 });
@@ -233,7 +334,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         solver.replay_mode = ReplayMode::None;
         self.undo = std::mem::take(&mut solver.declaration_undo);
         let entry = &mut solver.arm_entry_z3;
-        entry.desired = solver.replay_assertions.take().unwrap();
+        entry.replaying = false;
         entry.common_prefix.set(entry.common_prefix.get().min(mark.assertions));
         entry.dirty.set(true);
 

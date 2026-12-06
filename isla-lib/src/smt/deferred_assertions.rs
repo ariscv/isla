@@ -458,7 +458,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
     fn guard_proves_tag(&self, condition: &Exp<Sym>) -> bool {
         let Exp::Eq(left, right) = condition else { return false };
         let (Exp::Var(tag), Exp::Bits64(label)) = (&**left, &**right) else { return false };
-        let tag = self.decls[tag].current_ast();
+        let tag = self.constant_binding(*tag).unwrap().current_ast();
         let label = Ast::mk_bv_u64(self.ctx, label.len(), label.lower_u64());
         if tag.z3_ast == label.z3_ast {
             return true;
@@ -468,7 +468,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         self.transaction_conditions.iter().zip(&self.transaction_condition_scopes).rev().any(|(guard, frozen)| {
             let Some(frozen) = frozen else { return false };
             let Some((sym, positive)) = dedup::literal(guard) else { return false };
-            let current = self.decls[&sym].current_ast();
+            let current = self.constant_binding(sym).unwrap().current_ast();
             let active = if positive { current } else { current.mk_not() };
             if active.z3_ast != frozen.z3_ast {
                 return false;
@@ -650,7 +650,8 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if crate::executor::program_control::stopping() {
             return Error(SmtError::ProgramStopped);
         }
-        let roots: Vec<_> = obligations.iter().map(|item| self.decls[&item.bad].current_ast()).collect();
+        let roots: Vec<_> =
+            obligations.iter().map(|item| self.constant_binding(item.bad).unwrap().current_ast()).collect();
         let mut groups = Vec::<(Option<Ast<'ctx>>, Vec<usize>)>::new();
         if prove_local_reach {
             let local_reach: Vec<_> =

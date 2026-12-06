@@ -596,7 +596,7 @@ impl AstEvaluator<'_> {
 
 impl<B: BV> Solver<'_, B> {
     pub(crate) fn has_concrete_value_arms(&self, sym: Sym) -> bool {
-        let ast = self.decls[&sym].current_ast();
+        let ast = self.constant_binding(sym).unwrap().current_ast();
         AstEvaluator::new(self.ctx).has_concrete_value_arms(ast.z3_ast)
     }
 }

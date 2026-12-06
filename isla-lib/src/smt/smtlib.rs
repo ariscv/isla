@@ -684,6 +684,20 @@ impl<V> Exp<V> {
         })
     }
 
+    pub(crate) fn is_floating_point_operation(&self) -> bool {
+        use Exp::*;
+        matches!(
+            self,
+            FPConstant(..)
+                | FPRoundingMode(..)
+                | FPUnary(..)
+                | FPRoundingUnary(..)
+                | FPBinary(..)
+                | FPRoundingBinary(..)
+                | FPfma(..)
+        )
+    }
+
     /// 子项结果依次放在同一结果栈的末尾，父节点可以直接取走这些值。
     pub(crate) fn try_fold<'a, T, E>(
         &'a self,
