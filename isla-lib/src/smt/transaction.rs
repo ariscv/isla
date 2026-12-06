@@ -1224,8 +1224,9 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
 
     fn index_published_suffix(&mut self, start: usize) {
         if let Some(prefix) = &mut self.finite_prefix {
+            let trace = finite_domain::TraceEvents::new(&self.trace);
             for (offset, event) in self.trace.head.iter().enumerate().skip(start) {
-                prefix.push(self.trace.checkpoints, offset, event, &self.trace, &[]);
+                prefix.push(self.trace.checkpoints, offset, event, &trace, &[]);
             }
         }
     }

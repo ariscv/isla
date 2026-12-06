@@ -154,12 +154,13 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
         solver.knowledge = dedup::Knowledge::default();
         solver.replay_mode = ReplayMode::ArmEntry;
         solver.replay_assertions = Some(std::mem::take(&mut self.assertions));
+        let trace_events = new.last().copied().map(finite_domain::TraceEvents::new);
         for (index, trace) in new.iter().enumerate().skip(segment) {
             let start = if index == segment { offset } else { 0 };
             for (i, event) in trace.head_events().enumerate().skip(start) {
                 solver.add_event_internal(event);
                 if let Some(prefix) = &mut solver.finite_prefix {
-                    prefix.push(index, i, event, trace, &[]);
+                    prefix.push(index, i, event, trace_events.as_ref().unwrap(), &[]);
                 }
                 self.marks.push(Mark {
                     declarations: solver.declaration_undo.len(),
@@ -169,6 +170,7 @@ impl<'ctx, B: BV> ArmReplay<'ctx, B> {
                 });
             }
         }
+        drop(trace_events);
         solver.replay_mode = ReplayMode::None;
         self.undo = std::mem::take(&mut solver.declaration_undo);
         self.assertions = solver.replay_assertions.take().unwrap();
