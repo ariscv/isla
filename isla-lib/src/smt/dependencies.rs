@@ -131,7 +131,7 @@ impl<B: BV> Checkpoint<B> {
     }
 }
 
-fn support(exp: &Exp<Sym>) -> impl Iterator<Item = Sym> + '_ {
+pub(super) fn support(exp: &Exp<Sym>) -> impl Iterator<Item = Sym> + '_ {
     exp.subexpressions().filter_map(|part| match part {
         Exp::Var(sym) | Exp::App(sym, _) => Some(*sym),
         _ => None,

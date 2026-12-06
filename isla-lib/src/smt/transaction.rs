@@ -808,7 +808,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             .collect()
     }
 
-    /// 同值同序号的读取可共用位置，前提是移动时经过的事件在该来源的守卫下不可见。
+    /// 同值同序号的读取可共用位置，前提是该位置已有守卫依赖，且经过的事件在守卫下不可见。
     /// 错误叶的读取保留与所有已选非 SMT 事件的相对顺序。
     fn project_register_reads(
         &self,
@@ -818,6 +818,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut reads: HashMap<_, Vec<RegisterReadSelection<'_, B>>> = HashMap::new();
         let mut projected = HashMap::<usize, Option<Arc<EventGuard>>>::new();
         let mut timeline = BTreeSet::new();
+        let mut definitions: HashMap<_, _, ahash::RandomState> = HashMap::default();
         for (index, ((event, guard), (selected, _, occurrence))) in self
             .transaction_events
             .iter()
@@ -828,7 +829,15 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         {
             let Some(occurrence) = occurrence else {
                 let barrier = match projection {
-                    RegisterReadProjection::PublishedTrace => event.has_trace_guard(),
+                    RegisterReadProjection::PublishedTrace => {
+                        // 首次读取前的定义对所有候选位置都可见。
+                        if !reads.is_empty() {
+                            if let Some(symbol) = event.defines() {
+                                definitions.insert(symbol, index);
+                            }
+                        }
+                        event.has_trace_guard()
+                    }
                     RegisterReadProjection::ErrorLeaf => !event.is_smt(),
                 };
                 if selected && barrier {
@@ -853,21 +862,30 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             let guard = guard.as_ref();
             let can_share = match projection {
                 RegisterReadProjection::PublishedTrace => {
+                    // 析取后的守卫在较早位置使用，必须已经声明其常量和函数。
+                    let guard_available = earlier == index
+                        || guard.is_none_or(|guard| {
+                            guard
+                                .layers()
+                                .flat_map(dependencies::support)
+                                .all(|symbol| definitions.get(&symbol).is_none_or(|position| *position < earlier))
+                        });
                     let mut expression = None;
-                    timeline.range((Excluded(earlier), Unbounded)).rev().all(|previous| {
-                        let other =
-                            projected.get(previous).unwrap_or(&self.transaction_event_guards[*previous]).as_ref();
-                        match (guard, other) {
-                            (Some(guard), Some(other)) => {
-                                let guard = expression.get_or_insert_with(|| guard.expression());
-                                self.structural_bool(&Exp::And(
-                                    Box::new(guard.as_ref().clone()),
-                                    Box::new(other.expression().into_owned()),
-                                )) == Some(false)
+                    guard_available
+                        && timeline.range((Excluded(earlier), Unbounded)).rev().all(|previous| {
+                            let other =
+                                projected.get(previous).unwrap_or(&self.transaction_event_guards[*previous]).as_ref();
+                            match (guard, other) {
+                                (Some(guard), Some(other)) => {
+                                    let guard = expression.get_or_insert_with(|| guard.expression());
+                                    self.structural_bool(&Exp::And(
+                                        Box::new(guard.as_ref().clone()),
+                                        Box::new(other.expression().into_owned()),
+                                    )) == Some(false)
+                                }
+                                _ => false,
                             }
-                            _ => false,
-                        }
-                    })
+                        })
                 }
                 RegisterReadProjection::ErrorLeaf => {
                     // 同值保证读取的数据符号已可用。守卫为空或与较早位置相同，

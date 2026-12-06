@@ -40,7 +40,7 @@ impl EventGuard {
         exp
     }
 
-    fn layers(&self) -> impl Iterator<Item = &Exp<Sym>> {
+    pub(super) fn layers(&self) -> impl Iterator<Item = &Exp<Sym>> {
         let mut current = Some(self);
         std::iter::from_fn(move || match current.take()? {
             Self::Expression(exp) => Some(exp),
