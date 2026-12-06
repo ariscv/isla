@@ -6,6 +6,124 @@ use smtlib::Exp::*;
 
 #[cfg(not(feature = "smtperf"))]
 #[test]
+fn arm_replay_translates_only_consumed_entry_expressions() {
+    const DEPTH: u64 = 2_048;
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let bits = |n| Bits64(B64::new(n, 32));
+    let mut parent = Solver::<B64>::new(&ctx);
+    let input = parent.declare_const(Ty::BitVec(32), info);
+    parent.assert_eq(Var(input), bits(7));
+    let short = parent.arm_entry_checkpoint();
+    let read = parent.define_const(bits(9), info);
+    let mut last = input;
+    for _ in 0..DEPTH {
+        last = parent.define_const(Bvadd(Box::new(Var(last)), Box::new(bits(1))), info);
+    }
+    let mut dead = Vec::new();
+    for n in 0..200 {
+        dead.push(parent.define_const(Bvnot(Box::new(bits(n))), info));
+        parent.assert(Bvugt(Box::new(bits(n + 1)), Box::new(bits(n))));
+    }
+    let long = parent.arm_entry_checkpoint();
+    let worker = Context::new(Config::new());
+    let mut replay = ArmReplay::new(&worker);
+    let counts = || (ARM_ENTRY_ASSERT_TRANSLATIONS.get(), ARM_ENTRY_CONST_TRANSLATIONS.get());
+    let start = counts();
+    let (solver, _) = replay.restore(long.clone());
+    assert_eq!(counts(), start, "恢复入口期间翻译的断言和常量必须均为零");
+    let queries = z3_timeout::test_query_count();
+    solver.with_deferred_region_queries(|solver| {
+        let tx = solver.start_transaction();
+        assert_eq!(solver.translate_exp(&Var(read)).get_numeral_u64().unwrap(), 9);
+        solver.rollback_transaction(tx);
+    });
+    assert_eq!(counts(), (start.0, start.1 + 1));
+    assert_eq!(z3_timeout::test_query_count(), queries);
+    replay.finish();
+
+    let mut eager = Solver::from_arm_checkpoint(&worker, long.clone());
+    let start = counts();
+    let (solver, _) = replay.restore(long);
+    for current in [solver, &mut eager] {
+        assert_eq!(current.length(last), Some(32));
+        assert_eq!(current.check_sat(info), Sat);
+        assert_eq!(Model::new(current).get_var(last).unwrap().unwrap_exp(), bits(DEPTH + 7));
+        let different = Neq(Box::new(Var(last)), Box::new(bits(DEPTH + 7)));
+        assert_eq!(current.check_sat_with(&different, info), Unsat);
+    }
+    assert_eq!(counts(), (start.0 + 201, start.1 + DEPTH as usize));
+    replay.finish();
+
+    let discarded = ARM_ENTRY_UNTRANSLATED_DROPS.get();
+    let (solver, _) = replay.restore(short);
+    assert!(dead.iter().all(|sym| !solver.decls.contains_key(sym)));
+    assert_eq!(ARM_ENTRY_UNTRANSLATED_DROPS.get() - discarded, 200);
+    assert_eq!(counts(), (start.0 + 201, start.1 + DEPTH as usize), "回退时不翻译未读的定义");
+    replay.finish();
+}
+
+#[cfg(not(feature = "smtperf"))]
+#[test]
+fn arm_replay_freezes_entry_expressions_before_rebinding() {
+    configure_tastic(Tactic::Qfaufbv);
+    let ctx = Context::new(Config::new());
+    let info = SourceLoc::unknown();
+    let bits = |n| Bits64(B64::new(n, 8));
+    let mut parent = Solver::<B64>::new(&ctx);
+    let input = parent.declare_const(Ty::BitVec(8), info);
+    let before = parent.define_const(Bvadd(Box::new(Var(input)), Box::new(bits(1))), info);
+    let function = parent.fresh();
+    let applied = || App(function, vec![bits(0)]);
+    parent.add(DeclareFun(function, vec![Ty::BitVec(8)], Ty::BitVec(8)));
+    let value = parent.define_const(applied(), info);
+    parent.assert_eq(applied(), bits(5));
+    parent.assert_eq(Var(input), bits(3));
+    let short = parent.arm_entry_checkpoint();
+    parent.add(DefineConst(input, Bvadd(Box::new(Var(input)), Box::new(bits(10)))));
+    parent.add(DeclareFun(function, vec![Ty::BitVec(8)], Ty::Bool));
+    parent.assert(applied());
+    let after = parent.define_const(Bvadd(Box::new(Var(input)), Box::new(bits(1))), info);
+    parent.assert_eq(Var(after), bits(14));
+    let long = parent.arm_entry_checkpoint();
+
+    let worker = Context::new(Config::new());
+    let mut replay = ArmReplay::new(&worker);
+    let assert_translations = ARM_ENTRY_ASSERT_TRANSLATIONS.get();
+    let (solver, _) = replay.restore(long.clone());
+    assert_eq!(ARM_ENTRY_ASSERT_TRANSLATIONS.get() - assert_translations, 0);
+    assert_eq!(solver.check_sat(info), Sat);
+    assert_eq!(Model::new(solver).get_var(before).unwrap().unwrap_exp(), bits(4));
+    assert_eq!(Model::new(solver).get_var(after).unwrap().unwrap_exp(), bits(14));
+    assert_eq!(Model::new(solver).get_var(value).unwrap().unwrap_exp(), bits(5));
+    replay.finish();
+
+    let mut body = ArmReplay::new(&worker);
+    let (solver, _) = body.restore(short);
+    let tx = solver.start_transaction();
+    let assert_translations = ARM_ENTRY_ASSERT_TRANSLATIONS.get();
+    solver.add(DefineConst(input, bits(20)));
+    solver.add(DeclareFun(function, vec![Ty::BitVec(8)], Ty::Bool));
+    solver.assert(applied());
+    assert_eq!(ARM_ENTRY_ASSERT_TRANSLATIONS.get() - assert_translations, 0);
+    assert_eq!(solver.check_sat(info), Sat);
+    assert_eq!(Model::new(solver).get_var(before).unwrap().unwrap_exp(), bits(4));
+    assert_eq!(Model::new(solver).get_var(input).unwrap().unwrap_exp(), bits(20));
+    assert_eq!(Model::new(solver).get_var(value).unwrap().unwrap_exp(), bits(5));
+    solver.rollback_transaction(tx);
+    assert_eq!(solver.check_sat(info), Sat);
+    assert_eq!(Model::new(solver).get_var(input).unwrap().unwrap_exp(), bits(3));
+    body.finish();
+
+    let (solver, _) = replay.restore(long);
+    assert_eq!(solver.check_sat(info), Sat);
+    assert_eq!(Model::new(solver).get_var(after).unwrap().unwrap_exp(), bits(14));
+    replay.finish();
+}
+
+#[cfg(not(feature = "smtperf"))]
+#[test]
 fn arm_replay_defers_native_entry_scopes_until_needed() {
     const CHILD: &str = "ISLA_ARM_REPLAY_SYNC_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {

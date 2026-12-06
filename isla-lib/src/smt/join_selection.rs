@@ -77,7 +77,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let term = |exp: &Exp<Sym>| match exp {
             Var(sym) => {
                 let binding = &self.decls[sym];
-                binding.choice_relation.clone().or_else(|| Some(binding.current_ast()))
+                binding.choice_relation.clone().or_else(|| Some(self.constant_binding(*sym).unwrap().current_ast()))
             }
             Bits64(bits) => Some(Ast::mk_bv_u64(self.ctx, bits.len(), bits.lower_u64())),
             Bits(bits) => Some(Ast::mk_bv(self.ctx, bits.len().try_into().unwrap(), bits)),
@@ -130,7 +130,12 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         match exp {
             Exp::Var(sym) => {
                 let binding = &self.decls[sym];
-                Some(binding.choice_relation.clone().unwrap_or_else(|| binding.current_ast()))
+                Some(
+                    binding
+                        .choice_relation
+                        .clone()
+                        .unwrap_or_else(|| self.constant_binding(*sym).unwrap().current_ast()),
+                )
             }
             _ => self.choice_relation(exp, false),
         }
@@ -232,7 +237,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
             return None;
         }
         let (root, native_truth) = match dedup::literal(guard) {
-            Some((symbol, positive)) => (self.decls[&symbol].current_ast(), truth == positive),
+            Some((symbol, positive)) => (self.constant_binding(symbol).unwrap().current_ast(), truth == positive),
             None => (self.translate_exp(guard), truth),
         };
         let mut selection = BranchSelection::default();
@@ -313,7 +318,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         if bytes == 0 || bytes > B::MAX_WIDTH / 8 {
             return None;
         }
-        let array = self.decls[&version].current_ast();
+        let array = self.constant_binding(version).unwrap().current_ast();
         if !array.rewrite_kind(DeclKind::STORE) {
             return None;
         }

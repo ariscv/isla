@@ -568,12 +568,7 @@ fn serial_retry_paths_zero_duplicate_effects() {
     if !crate::run_in_test_process(concat!(module_path!(), "::serial_retry_paths_zero_duplicate_effects")) {
         return;
     }
-    crate::config::RegionOptions {
-        arm_error_leaf: true,
-        defer_exit_check: true,
-        ..Default::default()
-    }
-    .configure();
+    crate::config::RegionOptions { arm_error_leaf: true, defer_exit_check: true, ..Default::default() }.configure();
     use region_merge_tests::input;
     let set_ret = |value| Instr::Copy(Loc::Id(RETURN), Exp::Bool(value), info());
     for (case, a, remote_retry, merge_concrete_values) in [

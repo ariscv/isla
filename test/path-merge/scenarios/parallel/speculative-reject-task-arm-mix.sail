@@ -3,7 +3,7 @@
 // intent = "外层一臂调用 HostIo 拒绝合并并退回普通 fork 产生 2 个普通 Task，随后各 Task 调用含独立菱形的 inner(b) 派发区域 Arm，验证 Task 与 Arm 混跑一致性。"
 // inputs = { in_a = 1, in_b = 1 }
 // observe = "out_r"
-// path_merge = { partial_commit_prefix = false }
+// # 前缀提交使用当前默认行为。
 // must_merge = "外层普通 fork 后，两条路径各自的内层菱形均合并。"
 // status = "ready"
 // expected_outcomes = [

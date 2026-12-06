@@ -9,7 +9,7 @@ impl<B: BV> Solver<'_, B> {
     fn observation_term(&self, exp: &Exp<Sym>, depth: u8) -> Option<Ast<'_>> {
         let depth = depth.checked_sub(1)?;
         Some(match exp {
-            Exp::Var(sym) => self.decls.get(sym)?.current_ast(),
+            Exp::Var(sym) => self.constant_binding(*sym)?.current_ast(),
             Exp::Bits(bits) => Ast::mk_bv(self.ctx, bits.len().try_into().unwrap(), bits),
             Exp::Bits64(bits) => Ast::mk_bv_u64(self.ctx, bits.len(), bits.lower_u64()),
             Exp::Bool(value) => Ast::mk_bool(self.ctx, *value),
@@ -37,7 +37,7 @@ impl<B: BV> Solver<'_, B> {
         let ctx = self.ctx.z3_ctx;
         let entry = &self.arm_entry_z3;
         let mut roots = if entry.dirty.get() {
-            entry.desired.clone()
+            self.observe_arm_entry_assertions()
         } else {
             unsafe {
                 let assertions = Z3_solver_get_assertions(ctx, self.z3_solver);
@@ -50,7 +50,7 @@ impl<B: BV> Solver<'_, B> {
                     })
                     .collect::<Vec<_>>();
                 Z3_ast_vector_dec_ref(ctx, assertions);
-                roots.extend(entry.assumptions().iter().cloned());
+                roots.extend(entry.assumptions());
                 roots
             }
         };
@@ -100,7 +100,7 @@ impl<B: BV> Solver<'_, B> {
         }
         let inputs: BTreeMap<_, _> = registers
             .filter_map(|(name, sym)| {
-                let ast = self.decls.get(&sym)?.current_ast();
+                let ast = self.constant_binding(sym)?.current_ast();
                 let width = ast.bv_width()?;
                 // 输入须是自由位向量。不能把读值、常量或计算式当作预期守卫的输入。
                 unsafe {
@@ -170,7 +170,7 @@ impl<B: BV> Solver<'_, B> {
         }
 
         let values: Vec<_> =
-            symbols.iter().filter_map(|sym| self.decls.get(sym).map(|binding| binding.current_ast())).collect();
+            symbols.iter().filter_map(|sym| self.constant_binding(*sym).map(|binding| binding.current_ast())).collect();
         complete &= values.len() == symbols.len();
         let roots_set: HashSet<_> = values.iter().map(|ast| ast.z3_ast).collect();
         let mut pending: Vec<_> = roots_set.iter().copied().collect();

@@ -1141,7 +1141,7 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let mut bool_atoms = Vec::new();
         let mut bool_literals = HashMap::new();
         for sym in prefix.bool_symbols() {
-            let atom = self.decls[&sym].ast();
+            let atom = self.constant_binding(sym).unwrap().ast();
             let negative = Ast::mk_not(&atom);
             bool_literals.insert(atom.z3_ast, (sym, true));
             bool_literals.insert(negative.z3_ast, (sym, false));

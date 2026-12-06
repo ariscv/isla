@@ -1174,8 +1174,6 @@ impl<'ctx, B: BV> Solver<'ctx, B> {
         let assertions = self
             .arm_entry_z3
             .assumptions()
-            .iter()
-            .cloned()
             .chain(buffered)
             .chain(self.transaction_condition_scopes.iter().flatten().cloned())
             .collect();

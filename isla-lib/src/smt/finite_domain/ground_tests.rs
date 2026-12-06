@@ -321,29 +321,29 @@ fn ground_joint_narrowing_preserves_candidates_and_certification() {
     let base = vec![(bits64(2, 8), true), (bits64(3, 8), true)];
     let guarded = vec![(bits64(3, 8), true)];
     let result = candidate_fixture(|solver, x, _, joint| {
-            let collect = |solver: &Solver<'_, B64>| {
-                let prefix = PathConditions::new(solver).unwrap();
-                let mut combined = Vec::new();
-                solver
-                    .combined_values(&prefix, &Var(joint), |mut ast, exact| {
-                        combined.push((ast.finite_bits().unwrap(), exact));
-                        true
-                    })
-                    .unwrap();
-                combined
-            };
-            let mut results = vec![collect(solver), collect(solver)];
-            let y_is_two = Eq(Box::new(Bvsub(Box::new(Var(joint)), Box::new(Var(x)))), Box::new(bits64(2, 8)));
-            let tx = solver.start_transaction_with_guard(Some(y_is_two));
-            results.extend([collect(solver), collect(solver)]);
-            solver.rollback_transaction(tx);
-            results.push(collect(solver));
+        let collect = |solver: &Solver<'_, B64>| {
+            let prefix = PathConditions::new(solver).unwrap();
+            let mut combined = Vec::new();
+            solver
+                .combined_values(&prefix, &Var(joint), |mut ast, exact| {
+                    combined.push((ast.finite_bits().unwrap(), exact));
+                    true
+                })
+                .unwrap();
+            combined
+        };
+        let mut results = vec![collect(solver), collect(solver)];
+        let y_is_two = Eq(Box::new(Bvsub(Box::new(Var(joint)), Box::new(Var(x)))), Box::new(bits64(2, 8)));
+        let tx = solver.start_transaction_with_guard(Some(y_is_two));
+        results.extend([collect(solver), collect(solver)]);
+        solver.rollback_transaction(tx);
+        results.push(collect(solver));
 
-            // 独立断言不改变候选的可行性。
-            let loc = SourceLoc::unknown();
-            let independent = solver.declare_const(Ty::Bool, loc);
-            solver.assert(Var(independent));
-            let impossible = Eq(Box::new(Var(x)), Box::new(bits64(2, 8)));
+        // 独立断言不改变候选的可行性。
+        let loc = SourceLoc::unknown();
+        let independent = solver.declare_const(Ty::Bool, loc);
+        solver.assert(Var(independent));
+        let impossible = Eq(Box::new(Var(x)), Box::new(bits64(2, 8)));
         (results, solver.check_sat_with(&impossible, loc))
     });
     let expected = (vec![base.clone(), base.clone(), guarded.clone(), guarded, base], Unsat);
