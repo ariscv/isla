@@ -63,6 +63,8 @@ def parse_node(node):
 def structure(nodes, observe):
     """核对落出股的数量和挂起的返回；捕获位置由实际图核对。"""
     fronts, parked = 1, []
+    # 挂起异常未写明目标，可行数量构成闭区间。
+    min_throws = max_throws = 0
     for index, node in enumerate(nodes):
         kind = node.kind
         check(kind in EVENTS, f"序列内的非法节点 {kind}")
@@ -77,27 +79,31 @@ def structure(nodes, observe):
         if kind == "join":
             resumed = [target for target in parked if target == at]
             parked = [target for target in parked if target != at]
-            # 普通前沿先满足来股数。挂起异常可越过内部汇合，实际捕获位置由结构比较核对。
-            required = sum(len(group.args) for group in node.children) if node.children else 2
-            missing = max(0, required - fronts - len(resumed))
-            if location[2] != "end":
-                for _ in range(min(missing, parked.count(None))):
-                    parked.remove(None)
-                    resumed.append(None)
             available = fronts + len(resumed)
-            check(available >= 2, f"{context} 没有至少两股可以汇合")
+            can_catch = location[2] != "end"
+            catch_capacity = max_throws if can_catch else 0
+            check(available + catch_capacity >= 2, f"{context} 没有至少两股可以汇合")
             if node.children:
                 check(len(node.children) >= 2, f"{context} 单组汇合应省略 group")
-                check(sum(len(group.args) for group in node.children) == available,
-                      f"{context} 的分组须恰好划分全部来股")
+                caught = sum(len(group.args) for group in node.children) - available
+                check(0 <= caught <= catch_capacity, f"{context} 的分组须恰好划分全部来股")
+                min_throws = max(0, min_throws - caught)
+                max_throws -= caught
                 fronts = 0
                 for group in node.children:
                     check(group.kind == "group" and group.args and not group.props,
                           f"{context} 只允许带臂条件的 group")
-                    tail, suspended = structure(group.children, observe)
+                    tail, suspended, lower, upper = structure(group.children, observe)
                     fronts += tail
                     parked.extend(suspended)
+                    min_throws += lower
+                    max_throws += upper
             else:
+                # 无 group 的汇合只给出来股下限。保留各种可行的挂起异常数，
+                # 具体在哪个汇合恢复由实际形状核对。
+                if can_catch:
+                    min_throws = 0
+                    max_throws -= max(0, 2 - available)
                 fronts = 1
             continue
         check(fronts == 1, f"{context} 前缺少汇合，或前面的节点应在序列最后")
@@ -107,9 +113,11 @@ def structure(nodes, observe):
             for arm in node.children:
                 check(arm.kind == "arm" and len(arm.args) == 1 and arm.args[0] and not arm.props,
                       f"{context} 只允许带一个条件的 arm")
-                tail, suspended = structure(arm.children, observe)
+                tail, suspended, lower, upper = structure(arm.children, observe)
                 fronts += tail
                 parked.extend(suspended)
+                min_throws += lower
+                max_throws += upper
             continue
         check(index == len(nodes) - 1, f"{context} 只能是序列最后一个节点")
         fronts = 0
@@ -135,11 +143,16 @@ def structure(nodes, observe):
                   and (terminal == "normal" or ("return", None) not in fact_keys),
                   f"{context} 须有 guard，正常终态还须有 return")
         elif node.children:
-            fronts, suspended = structure(node.children, observe)
+            fronts, suspended, lower, upper = structure(node.children, observe)
             parked.extend(suspended)
+            min_throws += lower
+            max_throws += upper
+        elif kind == "ret":
+            parked.append(f"{location[1]}:end")
         else:
-            parked.append(f"{location[1]}:end" if kind == "ret" else None)
-    return fronts, parked
+            min_throws += 1
+            max_throws += 1
+    return fronts, parked, min_throws, max_throws
 
 
 def parse(contents, scenario):
@@ -163,8 +176,9 @@ def parse(contents, scenario):
         profile = "long" if mode.props else "default"
         key = profile, mode.args[0]
         check(key not in modes, f"重复的 mode {key}")
-        fronts, parked = structure(mode.children, observe)
-        check(not fronts and not parked, f"{key} 在入口块末尾仍有落出股或挂起股 {parked}")
+        fronts, parked, min_throws, _ = structure(mode.children, observe)
+        check(not fronts and not parked and not min_throws,
+              f"{key} 在入口块末尾仍有落出股或挂起股 {parked}，至少 {min_throws} 股异常")
         modes[key] = mode.children
     for profile in ("default", "long"):
         check(not ((profile, "merged") in modes and

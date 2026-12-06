@@ -69,22 +69,22 @@ def prepare(paths, reachability, outcomes, edge_observer):
             native_edges[edge].update(values)
     try:
         graph = control_graph(paths)
-        analysis = Reconstructor(graph)
+        edges = {}
+        for identifier, node in graph.nodes.items():
+            for edge in graph.inputs[identifier]:
+                data = node.detail
+                if node.kind == "leaf":
+                    edges[edge] = set(reachability[data["path_index"]])
+                elif "incoming" in data:
+                    edges[edge] = native_edges[tuple(data["incoming"][edge.slot])]
+                else:
+                    edges[edge] = native_edges[identifier, edge.slot]
+        analysis = Reconstructor(graph, edges)
         tree = analysis.run()
         if tree is None:
             raise ShapeError(f"实际 DAG 无法写成第七稿结构 {analysis.explanation()}")
     except (AssertionError, RecursionError) as error:
         raise ShapeError(f"控制边不符合第七稿 {error}") from error
-    edges = {}
-    for identifier, node in graph.nodes.items():
-        for edge in graph.inputs[identifier]:
-            data = node.detail
-            if node.kind == "leaf":
-                edges[edge] = set(reachability[data["path_index"]])
-            elif "incoming" in data:
-                edges[edge] = native_edges[tuple(data["incoming"][edge.slot])]
-            else:
-                edges[edge] = native_edges[identifier, edge.slot]
     return graph, tree, edges
 
 
